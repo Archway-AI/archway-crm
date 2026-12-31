@@ -1,18 +1,23 @@
 'use client';
 
+import { CrmSelect } from './CrmSelect';
+import { Notice } from './Notice';
+import { Button, Disclosure, Card, CardHeader, CardTitle, CardDescription, Switch, Popover, PopoverTrigger, PopoverContent } from '@archwayai/ui/ui';
+import { useSettingsReview } from './SettingsReview';
+import {ListRefresh} from './Settings';
+import {PageActions} from '@archwayai/ui/frame';
+import {useDraftNavigation} from '@/lib/draft-navigation';
+
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { ArrowDown, ArrowUp, Database, HeartHandshake, Layers, RefreshCw } from 'lucide-react';
+import { GripVertical, HeartHandshake, Layers, RefreshCw } from 'lucide-react';
 import type { EnrichmentPolicyUpsert, EnrichmentProviderSlug } from '@archwayai/crm-contracts';
 import { asObject, asText, crmRequest, errorMessage, type JsonObject } from '@/components/RevenueAgentDrawer';
 import {
-  CARD,
   Field,
-  LIST,
   PanelHeading,
   PanelStatus,
   ROW,
   SPREAD_ROW,
-  TabButtons,
   WRAP_PILL,
   WRAP_ROW,
   asRows,
@@ -20,6 +25,9 @@ import {
 } from '@/components/KnowledgeSkillsPanel';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
+
+const intervalLabel = (days: number) => days === 1 ? '1 day' : days + ' days';
+const intervals = Array.from({length:365}, (_, i) => ({value:String(i + 1), label:intervalLabel(i + 1)}));
 
 const SECRET_REF_RE = /^(connect|env|vault|custody|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}$/;
 
@@ -37,42 +45,42 @@ const PROVIDER_META: Record<
   { label: string; hint: string; needsCredential: boolean; needsEndpoint: boolean; credentialPlaceholder: string }
 > = {
   apollo: {
-    label: 'Apollo.io',
+    label: 'Apollo',
     hint: 'B2B organization & contact firmographics via API key reference.',
     needsCredential: true,
     needsEndpoint: false,
     credentialPlaceholder: 'env:APOLLO_API_KEY or connect:apollo/api',
   },
   pdl: {
-    label: 'People Data Labs (PDL)',
+    label: 'People Data Labs',
     hint: 'Person role history, social profiles, and company headcount bands.',
     needsCredential: true,
     needsEndpoint: false,
     credentialPlaceholder: 'env:PDL_API_KEY',
   },
   clearbit: {
-    label: 'Clearbit / Breeze',
+    label: 'Clearbit',
     hint: 'Domain resolution, funding stage, HQ region, and brand logos.',
     needsCredential: true,
     needsEndpoint: false,
     credentialPlaceholder: 'env:CLEARBIT_API_KEY',
   },
   webhook: {
-    label: 'Custom Webhook',
+    label: 'Your own service',
     hint: 'Customer HTTPS enrichment service with optional bearer credential reference.',
     needsCredential: true,
     needsEndpoint: true,
     credentialPlaceholder: 'env:CUSTOM_ENRICH_TOKEN (optional)',
   },
   live_domain: {
-    label: 'Live Domain Inspector',
+    label: 'Company website',
     hint: 'Zero-key public website metadata, schema.org tags, and DNS signals.',
     needsCredential: false,
     needsEndpoint: false,
     credentialPlaceholder: '',
   },
   deterministic: {
-    label: 'Deterministic Fallback',
+    label: 'Domain and name matching',
     hint: 'Zero-key normalization and domain heuristic fallback when external APIs skip.',
     needsCredential: false,
     needsEndpoint: false,
@@ -105,15 +113,15 @@ export interface RelationshipStatusSummary {
 }
 
 export interface EmbeddingStatusSummary {
-  total_chunks: number;
+  total_chunks: number | null;
   by_kind: Record<string, number>;
   models: string[];
   last_indexed_at: string | null;
   last_reindex?: {
-    indexed_chunks: number;
+    indexed_chunks: number | null;
     model: string;
     dimensions: number;
-    used_api: boolean;
+    used_api: boolean | null;
   } | null;
 }
 
@@ -223,11 +231,11 @@ function parseEmbeddingStats(json: JsonObject): EmbeddingStatusSummary {
   const byKind: Record<string, number> = {};
   for (const [k, v] of Object.entries(rawByKind)) {
     const n = Number(v);
-    if (Number.isFinite(n) && n >= 0) byKind[k] = n;
+    if (v != null && v !== '' && Number.isFinite(n) && n >= 0) byKind[k] = n;
   }
   const models = Array.isArray(stats.models) ? stats.models.map((m) => String(m)).filter(Boolean) : [];
   return {
-    total_chunks: Number(stats.total_chunks ?? 0) || 0,
+    total_chunks: typeof stats.total_chunks === 'number' && Number.isFinite(stats.total_chunks) ? stats.total_chunks : null,
     by_kind: byKind,
     models,
     last_indexed_at: asText(stats.last_indexed_at) || null,
@@ -250,18 +258,18 @@ export function validateEnrichmentDraft(draft: EnrichmentPolicyDraft): string | 
     if (meta.needsEndpoint) {
       const endpoint = cfg.endpoint_url.trim();
       if (cfg.enabled && !endpoint) {
-        return 'Custom Webhook requires an https:// endpoint URL when enabled.';
+        return 'Your own service requires an https:// endpoint URL when enabled.';
       }
       if (endpoint) {
         let parsed: URL;
         try {
           parsed = new URL(endpoint);
         } catch {
-          return 'Custom Webhook endpoint must be a valid https:// URL.';
+          return 'Your own service endpoint must be a valid https:// URL.';
         }
-        if (parsed.protocol !== 'https:') return 'Custom Webhook endpoint must start with https://.';
+        if (parsed.protocol !== 'https:') return 'Your own service endpoint must start with https://.';
         if (parsed.username || parsed.password) {
-          return 'Remove credentials from the Custom Webhook URL and use a credential reference instead.';
+          return 'Remove credentials from your service URL and use a credential reference instead.';
         }
       }
     }
@@ -319,8 +327,14 @@ export function EnrichmentProvidersPanel({
   const initialKey = initialData ? stableInitialJsonKey('enrichment/policy', initialData) : null;
   const initialSlices = extractInitialSlices(initialData);
 
+  const { review, dialog } = useSettingsReview();
   const [draft, setDraft] = useState<EnrichmentPolicyDraft>(() => initialSlices.policy ?? defaultPolicyDraft());
+  const [saved,setSaved]=useState(draft);
+  const dirty=JSON.stringify(saved)!==JSON.stringify(draft);
+  useDraftNavigation(dirty);
+  const accept=(value:typeof draft)=>{setSaved(value);setDraft(value);};
   const [relStatus, setRelStatus] = useState<RelationshipStatusSummary | null>(() => initialSlices.relationships);
+  const [recordLimit, setRecordLimit] = useState('150');
   const [embStatus, setEmbStatus] = useState<EmbeddingStatusSummary | null>(() => initialSlices.embeddings);
   const [loaded, setLoaded] = useState<boolean>(() => initialSlices.policy !== null);
   const [loading, setLoading] = useState<boolean>(() => !initialSlices.policy && !deferLoad);
@@ -342,9 +356,9 @@ export function EnrichmentProvidersPanel({
         crmRequest('search/embeddings/stats').catch(() => null),
       ]);
       if (id !== latestLoad.current) return;
-      setDraft(parseEnrichmentPolicy(policyJson));
+      accept(parseEnrichmentPolicy(policyJson));
       if (relJson) setRelStatus(parseRelationshipStatus(relJson));
-      if (embJson) setEmbStatus(parseEmbeddingStats(embJson));
+      setEmbStatus(embJson ? parseEmbeddingStats(embJson) : null);
       setLoaded(true);
       setLoadError(null);
     } catch (err) {
@@ -359,7 +373,7 @@ export function EnrichmentProvidersPanel({
       if (appliedInitialKey.current !== initialKey && initialDataRef.current) {
         appliedInitialKey.current = initialKey;
         const slices = extractInitialSlices(initialDataRef.current);
-        if (slices.policy) setDraft(slices.policy);
+        if (slices.policy) accept(slices.policy);
         if (slices.relationships) setRelStatus(slices.relationships);
         if (slices.embeddings) setEmbStatus(slices.embeddings);
         setLoaded(slices.policy !== null);
@@ -376,16 +390,18 @@ export function EnrichmentProvidersPanel({
     };
   }, [initialKey, deferLoad, reload]);
 
-  const moveProvider = (index: number, delta: -1 | 1) => {
-    setDraft((prev) => {
-      const target = index + delta;
-      if (target < 0 || target >= prev.provider_order.length) return prev;
-      const nextOrder = [...prev.provider_order];
-      const current = nextOrder[index]!;
-      nextOrder[index] = nextOrder[target]!;
-      nextOrder[target] = current;
-      return { ...prev, provider_order: nextOrder };
-    });
+  const [editing, setEditing] = useState<EnrichmentProviderSlug | null>(null);
+  const [showMatching, setShowMatching] = useState(false);
+  const dragging = useRef<EnrichmentProviderSlug | null>(null);
+  const showAll = showMatching || draft.providers_config.deterministic.enabled;
+  const order = draft.provider_order.filter(slug => showAll || slug !== 'deterministic');
+  const moveProvider = (slug: EnrichmentProviderSlug, target: number) => {
+    if (busy !== null || !order[target]) return;
+    const moved = order.filter(item => item !== slug);
+    moved.splice(target, 0, slug);
+    let index = 0;
+    setDraft({...draft, provider_order:draft.provider_order.map(item =>
+      !showAll && item === 'deterministic' ? item : moved[index++]!)});
   };
 
   const updateProvider = (slug: EnrichmentProviderSlug, patch: Partial<ProviderDraftConfig>) => {
@@ -401,16 +417,30 @@ export function EnrichmentProvidersPanel({
     }));
   };
 
-  const savePolicy = (e: FormEvent) => {
+  const savePolicy = async (e: FormEvent) => {
     e.preventDefault();
+    if(!loaded || !dirty || loading || busy!==null) return;
+    const sources = draft.provider_order.filter(slug => draft.providers_config[slug].enabled).map(slug=>PROVIDER_META[slug].label);
+    const when = draft.auto_enrich_on_create
+      ? 'When a record is made' + (draft.auto_enrich_on_capture ? ' or mail brings a new contact' : '')
+      : 'When mail brings a new contact';
+    if ((draft.auto_enrich_on_create || draft.auto_enrich_on_capture) && !await review('Turn on lookups')([
+      'Look up company details automatically?',
+      when + ', CRM asks enabled sources for missing company details. Review the sources before turning this on.',
+      sources.length > 1 && 'CRM tries these sources in order: ' + sources.join(', ') + '.',
+      'Source tried first · '+(sources[0] || 'None'),
+      draft.auto_enrich_on_create && 'Trigger · New record',
+      draft.auto_enrich_on_capture && 'Trigger · Mail brings a new contact',
+      'Check again after · '+intervalLabel(draft.refresh_after_days),
+    ].filter(Boolean).join('\n'))) return;
     void run('save', async () => {
       const problem = validateEnrichmentDraft(draft);
       if (problem) throw new Error(problem);
       const payload = toEnrichmentPayload(draft);
       const json = await crmRequest('enrichment/policy', 'PUT', payload as unknown as JsonObject);
-      setDraft(parseEnrichmentPolicy(json));
+      accept(parseEnrichmentPolicy(json));
       setLoaded(true);
-      return 'Enrichment waterfall policy saved.';
+      return 'Saved company lookup settings.';
     });
   };
 
@@ -427,48 +457,34 @@ export function EnrichmentProvidersPanel({
       return `Relationship intelligence recomputed (${companies} companies, ${people} people scored).`;
     });
 
-  const reindexEmbeddings = () =>
+  const reindexEmbeddings = (event: FormEvent) => {
+    event.preventDefault();
+    const limit = Number(recordLimit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) return;
     void run('reindex', async () => {
-      const json = await crmRequest('search/embeddings/reindex', 'POST', { limit: 150 });
-      const indexedChunks = Number(json.indexed_chunks ?? 0) || 0;
-      const model = asText(json.model) || 'deterministic-hash-v2';
-      const dimensions = Number(json.dimensions ?? 0) || 0;
-      const usedApi = json.used_api === true;
-
-      const statsJson = await crmRequest('search/embeddings/stats').catch(() => null);
-      setEmbStatus((prev) => {
-        const base = statsJson
-          ? parseEmbeddingStats(statsJson)
-          : prev ?? { total_chunks: indexedChunks, by_kind: {}, models: [model], last_indexed_at: new Date().toISOString() };
-        return {
-          ...base,
-          last_indexed_at: base.last_indexed_at ?? new Date().toISOString(),
-          last_reindex: { indexed_chunks: indexedChunks, model, dimensions, used_api: usedApi },
-        };
+      const json = await crmRequest('search/embeddings/reindex', 'POST', { limit });
+      const indexed = typeof json.indexed_chunks === 'number' ? json.indexed_chunks : null;
+      const model = asText(json.model);
+      const stats = await crmRequest('search/embeddings/stats').catch(() => null);
+      setEmbStatus({
+        ...parseEmbeddingStats(stats ?? {}),
+        last_reindex: {
+          indexed_chunks: indexed, model, dimensions: Number(json.dimensions) || 0,
+          used_api: typeof json.used_api === 'boolean' ? json.used_api : null,
+        },
       });
-      return `Indexed ${indexedChunks} semantic chunks (${model}${dimensions ? `, ${dimensions}d` : ''}).`;
+      return 'Search index refreshed. Chunks indexed · ' + (indexed ?? 'Not known');
     });
+  };
 
   const enabledCount = draft.provider_order.filter((slug) => draft.providers_config[slug].enabled).length;
 
   return (
-    <section className="crm-card" style={CARD} aria-label="Always-on enrichment waterfall and intelligence" aria-busy={loading}>
-      <PanelHeading icon={<Layers size={16} aria-hidden="true" />} title="Always-On Enrichment Waterfall & Providers">
-        <span className="crm-pill crm-num">{enabledCount} of {draft.provider_order.length} active</span>
-        <button
-          type="button"
-          className="crm-btn crm-btn-sm"
-          disabled={loading || busy !== null}
-          onClick={() => void reload()}
-        >
-          <RefreshCw size={12} aria-hidden="true" /> {loading ? 'Loading...' : loaded ? 'Refresh' : 'Load Policy'}
-        </button>
-      </PanelHeading>
-
-      <p className="crm-muted" style={{ margin: 0 }}>
-        Order commercial and zero-key providers into a deterministic fallback waterfall. External credentials stay behind secretRef bindings.
-      </p>
-
+    <section className="crm-lookups" aria-label="Company details" aria-busy={loading}>
+      {dialog}
+      <PageActions title="Mail and services">
+        <button type="submit" form="service-settings" className="crm-btn crm-btn-primary" disabled={!loaded || !dirty || loading || busy!==null}>Save</button>
+      </PageActions>
       <PanelStatus
         loading={loading}
         loadError={loadError}
@@ -477,119 +493,74 @@ export function EnrichmentProvidersPanel({
         notice={notice}
       />
 
-      <form onSubmit={savePolicy} className="crm-form-panel">
-        <div className="crm-form-grid" style={{ alignItems: 'stretch' }}>
-          <div style={{ ...ROW, backgroundColor: 'var(--ds-card)' }}>
-            <div style={SPREAD_ROW}>
-              <div style={{ minWidth: 0 }}>
-                <strong style={{ fontSize: '0.8125rem' }}>Auto-enrich on create</strong>
-                <div className="crm-dim">Run waterfall when new companies or contacts are created.</div>
-              </div>
-              <TabButtons
-                label="Auto-enrich on create"
-                options={[
-                  { id: 'on', label: 'On' },
-                  { id: 'off', label: 'Off' },
-                ]}
-                value={draft.auto_enrich_on_create ? 'on' : 'off'}
-                disabled={busy !== null}
-                onChange={(v) => setDraft((prev) => ({ ...prev, auto_enrich_on_create: v === 'on' }))}
-              />
-            </div>
+      <form id="service-settings" onSubmit={savePolicy}>
+        <Card>
+          <CardHeader><CardTitle>Fill in missing details</CardTitle></CardHeader>
+          <label className="crm-lookup-row">When a record is made
+            <Switch checked={draft.auto_enrich_on_create} disabled={!!busy} onCheckedChange={value=>setDraft(prev=>({...prev,auto_enrich_on_create:value}))}/>
+          </label>
+          <label className="crm-lookup-row">When mail brings a new contact
+            <Switch checked={draft.auto_enrich_on_capture} disabled={!!busy} onCheckedChange={value=>setDraft(prev=>({...prev,auto_enrich_on_capture:value}))}/>
+          </label>
+          <div className="crm-lookup-row">
+            <label htmlFor="enrich-refresh-days">Check again after</label>
+            <CrmSelect id="enrich-refresh-days" ariaLabel="Check again after" searchable options={intervals}
+              style={{width:'7rem',fontSize:13,fontWeight:500}} value={String(draft.refresh_after_days)} disabled={!!busy}
+              onChange={value=>setDraft(prev=>({...prev,refresh_after_days:Number(value)}))}/>
           </div>
-
-          <div style={{ ...ROW, backgroundColor: 'var(--ds-card)' }}>
-            <div style={SPREAD_ROW}>
-              <div style={{ minWidth: 0 }}>
-                <strong style={{ fontSize: '0.8125rem' }}>Auto-enrich on capture</strong>
-                <div className="crm-dim">Enrich records captured from inbound mail, calendar, and Clipper.</div>
-              </div>
-              <TabButtons
-                label="Auto-enrich on capture"
-                options={[
-                  { id: 'on', label: 'On' },
-                  { id: 'off', label: 'Off' },
-                ]}
-                value={draft.auto_enrich_on_capture ? 'on' : 'off'}
-                disabled={busy !== null}
-                onChange={(v) => setDraft((prev) => ({ ...prev, auto_enrich_on_capture: v === 'on' }))}
-              />
-            </div>
-          </div>
-
-          <div style={{ ...ROW, backgroundColor: 'var(--ds-card)' }}>
-            <Field label="Refresh stale records after (days)" htmlFor="enrich-refresh-days">
-              <input
-                id="enrich-refresh-days"
-                className="crm-input crm-num"
-                type="number"
-                min={1}
-                max={365}
-                step={1}
-                value={Number.isNaN(draft.refresh_after_days) ? '' : draft.refresh_after_days}
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    refresh_after_days: e.target.value === '' ? Number.NaN : Number(e.target.value),
-                  }))
-                }
-              />
-            </Field>
-          </div>
-        </div>
-
-        <ol style={LIST} aria-label="Ordered enrichment provider waterfall">
-          {draft.provider_order.map((slug, index) => {
+        </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle>Sources, tried from the top</CardTitle>
+            <CardDescription>The next one is used when one finds nothing</CardDescription>
+          </CardHeader>
+          <ol aria-label="Sources in lookup order">
+          {order.map((slug, index) => {
             const meta = PROVIDER_META[slug];
             const cfg = draft.providers_config[slug];
+            const configured = meta.needsEndpoint ? cfg.endpoint_url.trim() : cfg.credential_ref.trim();
             return (
-              <li key={slug} style={{ ...ROW, backgroundColor: 'var(--ds-card)' }}>
-                <div style={SPREAD_ROW}>
-                  <div style={{ ...WRAP_ROW, flex: '1 1 12rem' }}>
-                    <span className="crm-pill crm-num">#{index + 1}</span>
-                    <strong style={{ fontSize: '0.875rem', minWidth: 0 }}>{meta.label}</strong>
-                    <span className="crm-pill crm-mono">{slug}</span>
-                    {cfg.enabled && meta.needsCredential && !meta.needsEndpoint && !cfg.credential_ref.trim() && (
-                      <span className="crm-pill crm-pill-warn">Needs $secretRef</span>
-                    )}
-                  </div>
-                  <div style={WRAP_ROW}>
-                    <label className="crm-checkbox-label">
-                      <input
-                        type="checkbox"
-                        checked={cfg.enabled}
-                        disabled={busy !== null}
-                        aria-label={`Enable ${meta.label}`}
-                        onChange={(e) => updateProvider(slug, { enabled: e.target.checked })}
-                      />
-                      <span className={`crm-pill ${cfg.enabled ? 'crm-pill-ok' : ''}`}>
-                        {cfg.enabled ? 'Enabled' : 'Disabled'}
-                      </span>
-                    </label>
-                    <button
-                      type="button"
-                      className="crm-btn crm-btn-sm"
-                      aria-label={`Move ${meta.label} up`}
-                      disabled={index === 0 || busy !== null}
-                      onClick={() => moveProvider(index, -1)}
-                    >
-                      <ArrowUp size={12} aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      className="crm-btn crm-btn-sm"
-                      aria-label={`Move ${meta.label} down`}
-                      disabled={index === draft.provider_order.length - 1 || busy !== null}
-                      onClick={() => moveProvider(index, 1)}
-                    >
-                      <ArrowDown size={12} aria-hidden="true" />
-                    </button>
-                  </div>
+              <li key={slug} className="crm-provider-row"
+                onDragOver={event=>{if (dragging.current) event.preventDefault()}}
+                onDrop={event=>{
+                  if (!dragging.current) return;
+                  event.preventDefault();
+                  moveProvider(dragging.current,index);
+                  dragging.current = null;
+                }}>
+                <div className="crm-lookup-row">
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <button type="button" className="crm-source-handle" aria-label={'Move '+meta.label} disabled={!!busy}
+                        draggable onDragStart={event=>{
+                          dragging.current = slug;
+                          event.dataTransfer.setData('text/plain', slug);
+                        }}
+                        onDragEnd={()=>{dragging.current = null}}
+                        onKeyDown={event=>{
+                          if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+                          event.preventDefault();
+                          moveProvider(slug,index + (event.key === 'ArrowUp' ? -1 : 1));
+                        }}><GripVertical size={16} aria-hidden/></button>
+                    </PopoverTrigger>
+                    <PopoverContent align="start">
+                      <button type="button" className="crm-btn" disabled={!index || !!busy} onClick={()=>moveProvider(slug,index-1)}>Move up</button>
+                      <button type="button" className="crm-btn" disabled={index===order.length-1 || !!busy} onClick={()=>moveProvider(slug,index+1)}>Move down</button>
+                    </PopoverContent>
+                  </Popover>
+                  <span style={{flex:1}}>{meta.label}
+                    <small>{configured ? (meta.needsEndpoint ? 'Address added' : 'Key reference added')
+                      : meta.needsEndpoint ? 'Needs an address' : meta.needsCredential ? 'Needs your key' : 'Free, no key'}</small>
+                  </span>
+                  {(meta.needsEndpoint || meta.needsCredential) && <button type="button" className="crm-btn crm-btn-sm"
+                    aria-expanded={editing===slug} onClick={()=>setEditing(editing===slug ? null : slug)}>
+                    {editing===slug ? 'Close' : configured || cfg.credential_ref ? 'Edit' : 'Add'}
+                  </button>}
+                  <Switch checked={cfg.enabled} disabled={busy !== null} aria-label={'Enable '+meta.label}
+                    onCheckedChange={enabled => updateProvider(slug, {enabled})}/>
                 </div>
-
-                <div className="crm-dim">{meta.hint}</div>
-
-                {(meta.needsCredential || meta.needsEndpoint) && (
+                {editing === slug && <div className="crm-source-fields">
+                  <div className="crm-dim">{meta.hint}</div>
                   <div className="crm-form-grid">
                     {meta.needsCredential && (
                       <Field label="Credential Ref ($secretRef)" htmlFor={`enrich-cred-${slug}`}>
@@ -604,11 +575,11 @@ export function EnrichmentProvidersPanel({
                       </Field>
                     )}
                     {meta.needsEndpoint && (
-                      <Field label="Custom Webhook URL" htmlFor={`enrich-endpoint-${slug}`}>
+                      <Field label="Your own service URL" htmlFor={`enrich-endpoint-${slug}`}>
                         <input
                           id={`enrich-endpoint-${slug}`}
                           className="crm-input crm-mono"
-                          type="url"
+                          type="password" autoComplete="new-password"
                           placeholder="https://enrich.example.com/v1/lookup"
                           value={cfg.endpoint_url}
                           onChange={(e) => updateProvider(slug, { endpoint_url: e.target.value })}
@@ -616,24 +587,49 @@ export function EnrichmentProvidersPanel({
                       </Field>
                     )}
                   </div>
-                )}
+                </div>}
               </li>
             );
           })}
-        </ol>
-
-        <div className="crm-form-footer">
-          {draft.updated_at ? (
-            <span className="crm-dim">Policy updated {formatRelativeTime(draft.updated_at)}</span>
-          ) : (
-            <span className="crm-dim">Waterfall evaluates enabled providers top to bottom until fields resolve.</span>
-          )}
-          <button type="submit" className="crm-btn crm-btn-primary" disabled={busy !== null}>
-            {busy === 'save' ? 'Saving...' : 'Save Enrichment Policy'}
-          </button>
-        </div>
+          </ol>
+        </Card>
       </form>
 
+      <Card>
+        <CardHeader><CardTitle>Search index</CardTitle></CardHeader>
+        <form onSubmit={reindexEmbeddings} aria-label="Search index" style={{padding:'12px 16px',gap:10}}>
+          <div>
+            <div style={{fontWeight:500}}>Company and deal search</div>
+            {embStatus?.last_indexed_at && <p className="crm-help">Updated {formatRelativeTime(embStatus.last_indexed_at)}</p>}
+          </div>
+          {!loading && !embStatus?.last_indexed_at && <Notice warning title="Last check unavailable." />}
+          <Field label="Records to refresh" htmlFor="search-record-limit">
+            <input className="crm-input" type="number" id="search-record-limit" required min={1} max={500}
+              step={1} value={recordLimit} onChange={event => setRecordLimit(event.target.value)} />
+          </Field>
+          <p className="crm-help">Administrators can refresh 1–500 per source. Includes companies, people, deals, activities (emails, notes and transcripts), account memories, buyer room comments and workspace files.</p>
+          <Button type="submit" variant="ink" disabled={loading || busy !== null}>
+            {busy === 'reindex' ? 'Refreshing…' : 'Refresh search index'}
+          </Button>
+          <Disclosure summary="For developers">
+            <p>Chunks indexed · {embStatus?.total_chunks ?? 'Not known'}</p>
+            {embStatus?.models.map(model => <code key={model}>{model}</code>)}
+            {Object.entries(embStatus?.by_kind ?? {}).map(([kind, count]) =>
+              <p key={kind}>{formatHumanLabel(kind)} · {count}</p>)}
+            {embStatus?.last_reindex && <p>Last run · {embStatus.last_reindex.indexed_chunks ?? 'Not known'}
+              {' · '}{embStatus.last_reindex.model || 'Not known'}
+              {embStatus.last_reindex.dimensions ? ' · ' + embStatus.last_reindex.dimensions + 'd' : ''}
+              {embStatus.last_reindex.used_api == null ? '' : embStatus.last_reindex.used_api ? ' · API' : ' · Local'}
+            </p>}
+          </Disclosure>
+        </form>
+      </Card>
+      <details><summary>More</summary>
+      <ListRefresh disabled={dirty || loading || busy!==null} refresh={reload}/>
+      {dirty && <button type="button" className="crm-btn" disabled={busy!==null} onClick={()=>setDraft(saved)}>Discard</button>}
+      {!draft.providers_config.deterministic.enabled && <button type="button" className="crm-btn"
+        onClick={()=>setShowMatching(!showMatching)}>{showMatching ? 'Hide' : 'Show'} domain and name matching</button>}
+      {draft.updated_at && <p>Policy updated {formatRelativeTime(draft.updated_at)}</p>}
       <div
         style={{
           display: 'grid',
@@ -653,9 +649,12 @@ export function EnrichmentProvidersPanel({
               disabled={busy !== null}
               onClick={recomputeRelationships}
             >
-              <RefreshCw size={12} aria-hidden="true" /> {busy === 'recompute' ? 'Recomputing...' : 'Recompute'}
+              {busy === 'recompute' ? 'Recomputing...' : 'Recompute'}
             </button>
           </div>
+          <p className="crm-dim" style={{ margin: 0 }}>
+            Scores company and contact warmth, response latency, and strongest internal warm-intro paths from recent interactions.
+          </p>
           {relStatus ? (
             <>
               <div style={WRAP_ROW}>
@@ -665,7 +664,7 @@ export function EnrichmentProvidersPanel({
                 {relStatus.people_scored !== null && (
                   <span className="crm-pill crm-pill-agent crm-num">{relStatus.people_scored} people scored</span>
                 )}
-                <span className="crm-pill crm-num">{relStatus.tracked_count} recent scores</span>
+                <span className="crm-num">{relStatus.tracked_count} recent scores</span>
                 {relStatus.last_computed_at && (
                   <span className="crm-dim">Updated {formatRelativeTime(relStatus.last_computed_at)}</span>
                 )}
@@ -674,7 +673,7 @@ export function EnrichmentProvidersPanel({
                 <div style={WRAP_ROW}>
                   {relStatus.top_tiers.map((item, idx) => (
                     <span key={`${item.object_slug}-${idx}`} className={`crm-pill ${tierTone(item.tier)}`} style={WRAP_PILL}>
-                      {formatHumanLabel(item.object_slug)}, {formatHumanLabel(item.tier)} ({item.score})
+                      {formatHumanLabel(item.object_slug)} · {formatHumanLabel(item.tier)} ({item.score})
                     </span>
                   ))}
                 </div>
@@ -685,55 +684,8 @@ export function EnrichmentProvidersPanel({
           )}
         </div>
 
-        <div style={ROW} aria-label="Semantic embedding reindex status">
-          <div style={SPREAD_ROW}>
-            <strong style={{ fontSize: '0.875rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-              <Database size={15} aria-hidden="true" /> Semantic Embeddings
-            </strong>
-            <button
-              type="button"
-              className="crm-btn crm-btn-sm"
-              disabled={busy !== null}
-              onClick={reindexEmbeddings}
-            >
-              <RefreshCw size={12} aria-hidden="true" /> {busy === 'reindex' ? 'Reindexing...' : 'Reindex Corpus'}
-            </button>
-          </div>
-          {embStatus ? (
-            <>
-              <div style={WRAP_ROW}>
-                <span className="crm-pill crm-pill-ok crm-num">{embStatus.total_chunks} chunks indexed</span>
-                {embStatus.models.map((m) => (
-                  <span key={m} className="crm-pill crm-mono" style={WRAP_PILL}>
-                    {m}
-                  </span>
-                ))}
-                {embStatus.last_reindex && (
-                  <span className="crm-pill crm-pill-agent crm-num">
-                    Last run: +{embStatus.last_reindex.indexed_chunks}
-                    {embStatus.last_reindex.dimensions ? ` (${embStatus.last_reindex.dimensions}d)` : ''}
-                    {embStatus.last_reindex.used_api ? ', API' : ', Local'}
-                  </span>
-                )}
-              </div>
-              {Object.keys(embStatus.by_kind).length > 0 && (
-                <div style={WRAP_ROW}>
-                  {Object.entries(embStatus.by_kind).map(([kind, count]) => (
-                    <span key={kind} className="crm-pill crm-num">
-                      {formatHumanLabel(kind)}: {count}
-                    </span>
-                  ))}
-                </div>
-              )}
-              {embStatus.last_indexed_at && (
-                <div className="crm-dim">Last indexed {formatRelativeTime(embStatus.last_indexed_at)}</div>
-              )}
-            </>
-          ) : (
-            <div className="crm-dim">Click Load Policy or Reindex Corpus to inspect or rebuild vector chunks.</div>
-          )}
-        </div>
       </div>
+      </details>
     </section>
   );
 }

@@ -18,10 +18,17 @@ const els = {
   form: document.getElementById('clipForm'),
   submitBtn: document.getElementById('submitBtn'),
   status: document.getElementById('status'),
+  uncertain: document.getElementById('uncertain'),
+  clipSummary: document.getElementById('clipSummary'),
+  checkCrm: document.getElementById('checkCrm'),
+  reviewClip: document.getElementById('reviewClip'),
+  recordLink: document.getElementById('recordLink'),
   cfg: document.getElementById('cfg'),
 };
 
-const UNKNOWN_OUTCOME = 'This may have been saved. Check in the CRM before saving again.';
+function unknownOutcome(args) {
+  return `This may have been saved. Find the ${args.company ? 'company' : 'contact'} in CRM before saving again.`;
+}
 
 let pageUrl = '';
 
@@ -67,11 +74,11 @@ async function callTool(apiUrl, headers, name, args) {
     reply = await res.json();
   } catch (err) {
     if (res && !res.ok && res.status < 500) throw new Error(`Error ${res.status}`);
-    throw new Error(`${UNKNOWN_OUTCOME} ${err.message}`);
+    throw new Error(`${unknownOutcome(args)} ${err.message}`);
   }
   if (!res.ok) {
     const message = reply?.error?.message || `Error ${res.status}`;
-    throw new Error(res.status >= 500 ? `${UNKNOWN_OUTCOME} ${message}` : message);
+    throw new Error(res.status >= 500 ? `${unknownOutcome(args)} ${message}` : message);
   }
   if (reply.error) throw new Error(reply.error.message || 'MCP request failed');
   if (reply.result?.isError) {
@@ -89,7 +96,7 @@ async function callTool(apiUrl, headers, name, args) {
     // The record and its note are separate writes, so the record can be in.
     throw new Error(args.note ? `Part of this may have been saved. Check before saving again. ${message}` : message);
   }
-  if (!reply.result?.structuredContent) throw new Error(UNKNOWN_OUTCOME);
+  if (!reply.result?.structuredContent) throw new Error(unknownOutcome(args));
   return reply.result.structuredContent;
 }
 
@@ -104,16 +111,38 @@ function offerHost(url) {
   if (!/^https?:$/.test(url.protocol)) return;
   const host = url.hostname.replace(/^www\./, '');
   if (!host.includes('.') || host.length > els.domain.maxLength) return;
-  els.useHost.textContent = `Use ${host}`;
+  document.getElementById('currentSite').textContent = host;
+  document.getElementById('hostLabel').textContent = `Use ${host}`;
   els.hostOffer.hidden = false;
-  els.useHost.addEventListener('click', () => {
-    els.domain.value = host;
+  const labelHost = () => {
+    document.getElementById('hostLabel').textContent = els.companyName.value.trim()
+      ? `${host} belongs to ${els.companyName.value.trim()}` : `Use ${host}`;
+  };
+  els.companyName.addEventListener('input', labelHost);
+  if (els.companyName.value.trim()) labelHost();
+  els.useHost.addEventListener('change', () => {
+    if (els.useHost.checked) els.domain.value = host;
+    else if (els.domain.value === host) els.domain.value = '';
+  });
+  els.domain.addEventListener('input', () => {
+    if (els.domain.value !== host) els.useHost.checked = false;
   });
 }
 
+const fullName = document.getElementById('fullName');
+fullName.addEventListener('input', () => {
+  const [first, ...rest] = fullName.value.trim().split(/\s+/);
+  els.firstName.value = first;
+  els.lastName.value = rest.join(' ');
+});
 els.kind.addEventListener('change', () => {
   const isCompany = els.kind.value === 'company';
+  els.submitBtn.textContent = isCompany ? 'Save company' : 'Save contact';
+  document.getElementById('blockedSave').textContent = els.submitBtn.textContent;
   els.personFields.style.display = isCompany ? 'none' : 'block';
+  document.getElementById('companyDetails').hidden = !isCompany;
+  document.getElementById('personTitle').hidden = isCompany;
+  els.email.disabled = isCompany;
   els.companyFields.style.display = isCompany ? 'block' : 'none';
 });
 
@@ -137,6 +166,7 @@ chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       const tokens = (namePart || '').trim().split(/\s+/);
       if (tokens[0]) prefill(els.firstName, tokens[0]);
       if (tokens.length > 1) prefill(els.lastName, tokens.slice(1).join(' '));
+      fullName.value = [els.firstName.value, els.lastName.value].filter(Boolean).join(' ');
       if (rolePart) prefill(els.title, rolePart.trim());
     } else {
       prefill(els.companyName, cleanTitle || url.hostname.replace(/^www\./, ''));
@@ -144,8 +174,15 @@ chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
   } catch {}
 });
 
+els.reviewClip.addEventListener('click', () => {
+  els.uncertain.hidden = true;
+  els.form.hidden = false;
+});
+
 els.form.addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (els.submitBtn.disabled || els.form.hidden) return;
+  els.recordLink.hidden = true;
   const apiUrl = els.apiUrl.value.trim().replace(/\/+$/, '');
   const apiToken = els.apiToken.value.trim();
   const orgId = els.orgId.value.trim();
@@ -167,6 +204,10 @@ els.form.addEventListener('submit', async (e) => {
     email: els.email.value.trim().toLowerCase(),
     title: els.title.value.trim(),
   });
+  if (!isCompany && (els.firstName.value.length > 120 || els.lastName.value.length > 120)) {
+    setStatus('Use at most 120 characters each for the first and last name.', true);
+    return;
+  }
   if (isCompany && !company.name) {
     setStatus('Enter a company name.', true);
     return;
@@ -195,7 +236,7 @@ els.form.addEventListener('submit', async (e) => {
     if (orgId) headers['x-archway-org-id'] = orgId;
     const saved = await callTool(apiUrl, headers, 'crm_clip_upsert', args);
     const record = isCompany ? saved.company : saved.person;
-    if (!record?.id) throw new Error(UNKNOWN_OUTCOME);
+    if (!record?.id) throw new Error(unknownOutcome(args));
     const missing = [];
     if (isCompany && company.domain && !record.domain_norm) missing.push('domain');
     if (isCompany && company.industry && record.industry !== company.industry) missing.push('industry');
@@ -213,7 +254,22 @@ els.form.addEventListener('submit', async (e) => {
     if (renamed) parts.push(`The CRM kept the name it had: ${stored}.`);
     if (missing.length > 0) parts.push(`Not stored: ${missing.join(', ')}.`);
     setStatus(parts.join(' '));
+    if (apiUrl === 'https://api.crm.archwayai.com') {
+      els.recordLink.href = `https://app.crm.archwayai.com/records/${isCompany ? 'company' : 'person'}/${encodeURIComponent(record.id)}`;
+      els.recordLink.hidden = false;
+    }
   } catch (err) {
+    if (err.message?.includes('may have been saved')) {
+      els.clipSummary.textContent = (isCompany
+        ? [company.name, company.domain, company.industry]
+        : [[person.first_name, person.last_name].filter(Boolean).join(' '), person.email, person.title]
+      ).filter(Boolean).join('\n');
+      els.cfg.open = false;
+      document.getElementById('clipCompany').textContent = isCompany ? company.name : 'Not known';
+      els.checkCrm.hidden = apiUrl !== 'https://api.crm.archwayai.com';
+      els.uncertain.hidden = false;
+      els.form.hidden = true;
+    }
     setStatus(err.message || 'Network error', true);
   } finally {
     els.submitBtn.disabled = false;

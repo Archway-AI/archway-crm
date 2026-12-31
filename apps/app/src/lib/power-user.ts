@@ -30,7 +30,7 @@ export const MAX_COL_WIDTH = 520;
 
 export const GO_SHORTCUTS: readonly GoShortcutDef[] = [
   { key: 't', label: 'Today', href: '/today' },
-  { key: 'a', label: 'Ask & Act', href: '/ask' },
+  { key: 'a', label: 'Assistant', href: '/ask' },
   { key: 'i', label: 'Inbox', href: '/inbox' },
   { key: 'p', label: 'Pipeline', href: '/pipeline' },
   { key: 'c', label: 'Companies', href: '/directory/company' },
@@ -38,9 +38,9 @@ export const GO_SHORTCUTS: readonly GoShortcutDef[] = [
   { key: 'd', label: 'Deals', href: '/directory/deal' },
   { key: 'l', label: 'Lists', href: '/directory/lists' },
   { key: 'r', label: 'Reports', href: '/reports' },
-  { key: 'k', label: 'Knowledge & Skills', href: '/catalog?tab=knowledge' },
-  { key: 's', label: 'Catalog & Settings', href: '/catalog' },
-  { key: 'g', label: 'Governance', href: '/governance' },
+  { key: 'k', label: 'Playbooks', href: '/catalog?tab=knowledge' },
+  { key: 's', label: 'CRM settings', href: '/catalog' },
+  { key: 'g', label: 'Agents', href: '/governance' },
 ];
 
 export function resolveGoShortcut(key: string): GoShortcutDef | null {

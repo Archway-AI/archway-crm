@@ -94,6 +94,28 @@ describe('Wave I website and product intent tracker (archway.js)', () => {
     assert.equal('content' in generic, false);
   });
 
+  it('keeps unknown currencies explicit through Slack and webhook delivery', () => {
+    for (const currency of [undefined, '', 'invalid']) {
+      const digest = buildExecutivePipelineDigest({
+        quarter: '2026-Q4', currency,
+        measures: { closed_won_revenue_cents: 34200000, weighted_pipeline_cents: 14625000 },
+        board: { columns: [{ deals: [{ id: 'd1', title: 'Renewal', is_rotting: true, amount_cents: 12500000 }] }] },
+      });
+      const properties = { headline: digest.headline, message: digest.slack_summary };
+      const deliver = target => JSON.parse(formatWebhookBodyForTarget(
+        target, { properties }, 'crm_executive_digest_published', properties,
+      ));
+      const slack = deliver('https://hooks.slack.com/services/example').text;
+      const webhook = deliver('https://example.test/receive').properties.message;
+      for (const text of [slack, webhook, digest.markdown]) {
+        assert.match(text, /146,250 · Currency unavailable/);
+        assert.match(text, /125,000 · Currency unavailable/);
+        assert.doesNotMatch(text, /USD|\$/);
+      }
+      assert.equal(digest.currency, null);
+    }
+  });
+
   it('builds a board-ready executive pipeline digest with at-risk deals and weekly actions', () => {
     const digest = buildExecutivePipelineDigest({
       quarter: '2026-Q4',
@@ -208,6 +230,7 @@ describe('Wave I website and product intent tracker (archway.js)', () => {
           id: 'co_1',
           name: 'Northstar Roasters',
           arr_cents: 12_000_000,
+          currency: 'USD',
           owner_id: 'alice',
           lifecycle_stage: 'customer',
           custom_fields: { renewal_date: '2027-01-10' },
@@ -217,6 +240,7 @@ describe('Wave I website and product intent tracker (archway.js)', () => {
           id: 'co_2',
           name: 'Cobalt Cloud',
           arr_cents: 24_000_000,
+          currency: 'USD',
           owner_id: 'marcus',
           lifecycle_stage: 'customer',
           custom_fields: { renewal_date: '2026-12-10' },
@@ -230,6 +254,7 @@ describe('Wave I website and product intent tracker (archway.js)', () => {
           stage_slug: 'proposal',
           status: 'open',
           amount_cents: 4_800_000,
+          currency: 'USD',
           company_id: 'co_1',
           owner_id: 'alice',
         },
@@ -239,6 +264,7 @@ describe('Wave I website and product intent tracker (archway.js)', () => {
           stage_slug: 'negotiation',
           status: 'open',
           amount_cents: 24_000_000,
+          currency: 'USD',
           close_date: '2026-12-10',
           company_id: 'co_2',
           owner_id: 'marcus',
@@ -355,4 +381,39 @@ describe('Wave I website and product intent tracker (archway.js)', () => {
     assert.equal(noDrift.has_changes, false);
     assert.equal(noDrift.changes.length, 0);
   });
+});
+
+it('keeps an explicit zero yearly discount through pricing and defaults only missing values', async () => {
+  const { annualDiscount } = await import('@archwayai/crm-contracts');
+  for (const value of [0, '0']) {
+    const item = SAAS_PRICING_PACKAGES[0];
+    const result = computeEstimatorTotals([item], [{ package_id: item.id, quantity: 1 }], 'annual', annualDiscount(value));
+    assert.equal(result.quote_total_cents, item.unit_price_cents * 12);
+  }
+  for (const missing of ['', undefined, null, 'invalid']) assert.equal(annualDiscount(missing), 15);
+});
+
+const account = {id:'active', name:'Active', arr_cents:10000, currency:'USD'};
+const lost = {id:'lost', title:'Renewal', stage_slug:'lost', status:'lost', amount_cents:10000, currency:'USD'};
+for (const [name, companies, deals, expected] of [
+  ['no accounts', [], [], null],
+  ['no starting amount', [{...account,arr_cents:0}], [], null],
+  ['expansion without a base', [], [{...lost, title:'Expansion',status:'won'}], null],
+  ['growth on existing revenue', [], [{...lost,title:'Initial',status:'won'}, {...lost,id:'more',title:'Expansion',status:'won',amount_cents:2500}], 12500],
+  ['one active account', [account], [], 10000],
+  ['mixed currencies', [account, {...account,id:'second',currency:'CAD'}], [], null],
+  ['mixed churn currency', [account], [{...lost,currency:'CAD'}], null],
+  ['only account left', [], [lost], 0],
+  ['one of two accounts left', [account], [lost], 5000],
+]) {
+  it('retention with ' + name, () => {
+    assert.equal(computeRenewalRadar({companies,deals}).net_dollar_retention_bps, expected);
+  });
+}
+
+it('reports unavailable rates without routed leads or closed deals', async () => {
+  const {computeOriginBucketAnalytics} = await import('../dist/gtm-router.js');
+  const report = computeOriginBucketAnalytics({companies:[],people:[],deals:[],activities:[]});
+  assert.equal(report.totals.overall_win_rate_bps, null);
+  assert.equal(report.motion_lanes.high_share_pct, null);
 });

@@ -224,9 +224,9 @@ const appendOnly = ['public.crm_audit_events', 'public.crm_config_revisions'];
 const tenantTables = [
   'crm_account_memories', 'crm_activities', 'crm_agent_ask_sessions', 'crm_agent_ask_threads',
   'crm_agent_eval_runs', 'crm_agent_leases', 'crm_agent_principals', 'crm_agent_proposals',
-  'crm_agent_runs', 'crm_audit_events', 'crm_bookings', 'crm_bulk_jobs', 'crm_cadence_runs',
+  'crm_agent_runs', 'crm_audit_events', 'crm_bookings', 'crm_bulk_jobs', 'crm_cadence_dispatch_claims', 'crm_cadence_runs',
   'crm_calendar_connections', 'crm_capture_policies', 'crm_capture_suggestions', 'crm_companies',
-  'crm_config_revisions', 'crm_custom_records', 'crm_deal_attribution_touches',
+  'crm_config_revisions', 'crm_connections_outbox', 'crm_custom_records', 'crm_deal_attribution_touches',
   'crm_deal_documents', 'crm_deal_line_items', 'crm_deal_room_comments',
   'crm_deal_room_milestones', 'crm_deals', 'crm_document_blobs', 'crm_email_templates',
   'crm_email_tracking_events', 'crm_enrichment_policies', 'crm_excluded_activities',
@@ -247,6 +247,11 @@ const tenantTables = [
   'crm_worker_heartbeats', 'crm_workspace_files', 'crm_workspace_policies',
 ].map(name => 'public.' + name);
 const expectedTables = [...tenantTables, ledger].sort();
+const claims = 'public.crm_cadence_dispatch_claims';
+const claimColumns = {
+  acknowledged_at: 'UPDATE', org_id: 'INSERT', receipt_id: 'UPDATE',
+  run_id: 'INSERT', step_index: 'INSERT', transport: 'INSERT',
+};
 
 function requireAccess(path, object, allowed, owner, ownerRights) {
   assert.equal(object.owner, owner, path + '.owner');
@@ -272,9 +277,19 @@ function enforce(m) {
   assert.deepEqual(m.role, flags, 'role');
   assert.deepEqual(m.memberships, [], 'memberships');
   assert.deepEqual(m.access, [], 'access');
-  for (const key of ['columns', 'sequences']) {
-    const [name] = Object.keys(m[key]);
-    assert.deepEqual(m[key], {}, name ? key + '.' + name : key);
+  const [sequence] = Object.keys(m.sequences);
+  assert.deepEqual(m.sequences, {}, sequence ? 'sequences.' + sequence : 'sequences');
+  const expectedColumns = new Set(Object.keys(claimColumns).map(name => claims + '.' + name));
+  for (const name of Object.keys(m.columns)) {
+    assert.ok(expectedColumns.has(name), 'columns.' + name);
+  }
+  for (const [column, privilege] of Object.entries(claimColumns)) {
+    const name = claims + '.' + column;
+    // SELECT is inherited from the table. Only the narrower writes have column grants.
+    assert.deepEqual(m.columns[name], {
+      kind: 'c', owner: creator, implicit: false, public: [],
+      effective: ['SELECT', privilege].sort(), grants: [[creator, app, privilege, false]],
+    }, 'columns.' + name);
   }
   assert.deepEqual(Object.keys(m.database), ['database']);
   requireAccess('database', m.database.database, ['CONNECT'], creator, rights.database);
@@ -300,7 +315,7 @@ function enforce(m) {
     const path = 'tables.' + name;
     const tenant = name !== ledger;
     const immutable = appendOnly.includes(name);
-    const allowed = immutable ? ['INSERT', 'SELECT'] : ['DELETE', 'INSERT', 'SELECT', 'UPDATE'];
+    const allowed = name === claims ? ['SELECT'] : immutable ? ['INSERT', 'SELECT'] : ['DELETE', 'INSERT', 'SELECT', 'UPDATE'];
     requireAccess(path, table, tenant ? allowed : [], creator, rights.tables);
     assert.equal(table.relkind, 'r', path + '.relkind');
     assert.equal(table.relispartition, false, path + '.relispartition');
@@ -318,6 +333,7 @@ function enforce(m) {
 
   const functions = {
     'public.archway_org_id()': 'pg_catalog',
+    'public.crm_connections_due_orgs(text)': 'pg_catalog, pg_temp',
     'public.crm_cosine_similarity(real[], real[])': 'pg_catalog, pg_temp',
     'public.crm_discover_active_orgs(integer)': 'pg_catalog, pg_temp',
     'public.crm_reject_immutable_change()': 'pg_catalog, pg_temp',
@@ -328,7 +344,8 @@ function enforce(m) {
     const path = 'routines.' + name;
     requireAccess(path, fn, name === 'public.crm_reject_immutable_change()' ? [] : ['EXECUTE'], creator, rights.routines);
     assert.equal(fn.prokind, 'f', path);
-    assert.equal(fn.prosecdef, name === 'public.crm_discover_active_orgs(integer)', path);
+    const discovery = name === 'public.crm_discover_active_orgs(integer)' || name === 'public.crm_connections_due_orgs(text)';
+    assert.equal(fn.prosecdef, discovery, path);
     assert.deepEqual(fn.proconfig, ['search_path=' + search], path + '.proconfig');
   }
 }

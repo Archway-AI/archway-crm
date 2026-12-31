@@ -110,6 +110,10 @@ export function formatCrmEventToast(evt: CrmStreamEvent): string {
       return `Deal moved to ${String(props.to_stage ?? 'new stage').replace(/_/g, ' ')}`;
     case 'crm_lead_routed':
       return `Inbound lead routed to ${String(props.assigned_owner_id ?? 'rep')}`;
+    case 'crm_lead_scored_v1':
+      return `${props.simulated ? 'Simulated lead' : 'Lead'} scored ${String(props.score)}/100 in ${String(props.motion_lane)} lane`;
+    case 'crm_lead_form_context_v1':
+      return props.qualification_grade ? `Web lead qualified at grade ${String(props.qualification_grade)}` : 'Web lead attribution recorded';
     case 'crm_booking_created':
       return `Meeting booked with ${String(props.guest_name ?? 'buyer')}`;
     case 'crm_record_merged':

@@ -1,3 +1,4 @@
+import { withdrawConsent } from './withdraw-consent.js';
 import type { Pool } from 'pg';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
@@ -249,6 +250,28 @@ export function computeHybridRrfRanking(
   };
 }
 
+const supportedCurrencies = new Set(Intl.supportedValuesOf('currency'));
+const centCurrencies = new Map<string, boolean>();
+
+// Build the whole subtitle before role masking. Only cents-based currencies have an unambiguous scale here.
+function searchSubtitle(slug: HybridSearchObjectSlug, subtitle: string, metadata: Record<string, unknown>): string {
+  if (slug !== 'deal' && slug !== 'quote') return subtitle;
+  const cents = slug === 'deal' ? metadata.amount_cents : metadata.total_cents;
+  const currency = metadata.currency;
+  if (typeof cents !== 'number' || !Number.isSafeInteger(cents) || cents < 0) return subtitle;
+  if (typeof currency !== 'string' || !supportedCurrencies.has(currency)) return subtitle;
+  if (!centCurrencies.has(currency)) {
+    const format = new Intl.NumberFormat('en-US', { style: 'currency', currency });
+    centCurrencies.set(currency, format.resolvedOptions().maximumFractionDigits === 2);
+  }
+  if (!centCurrencies.get(currency)) return subtitle;
+
+  // Split the integer before formatting so a large amount never rounds away its last cent.
+  const units = Math.floor(cents / 100).toLocaleString('en-US');
+  const fraction = String(cents % 100).padStart(2, '0');
+  return `${subtitle} · ${currency} ${units}.${fraction}`;
+}
+
 export class CrmWave6Repository {
   constructor(private readonly pool: Pool) {}
 
@@ -316,7 +339,7 @@ export class CrmWave6Repository {
              d.id::text AS record_id,
              ('/records/deal/' || d.id::text) AS href,
              d.title AS title,
-             (COALESCE(c.name, 'Deal') || ' · ' || d.stage_slug || ' · $' || ROUND(d.amount_cents / 100.0)::text) AS subtitle,
+             (COALESCE(c.name, 'Deal') || ' · ' || d.stage_slug) AS subtitle,
              (d.title || ' (' || d.pipeline_slug || ' / ' || d.stage_slug || ')') AS snippet,
              (d.title || ' ' || COALESCE(c.name, '') || ' ' || d.stage_slug || ' ' || d.pipeline_slug || ' ' || COALESCE(d.custom_fields::text, '')) AS searchable_text,
              ts_rank_cd(
@@ -464,7 +487,7 @@ export class CrmWave6Repository {
              qt.id::text AS record_id,
              ('/records/deal/' || qt.deal_id::text) AS href,
              qt.title AS title,
-             ('Quote v' || qt.version_num::text || ' · ' || qt.status || ' · $' || ROUND(qt.total_cents / 100.0)::text) AS subtitle,
+             ('Quote v' || qt.version_num::text || ' · ' || qt.status) AS subtitle,
              (qt.title || ' (' || qt.status || COALESCE(' · ' || qt.recipient_email, '') || ')') AS snippet,
              (qt.title || ' ' || COALESCE(qt.recipient_email, '') || ' ' || qt.status || ' quote proposal') AS searchable_text,
              ts_rank_cd(to_tsvector('english', COALESCE(qt.title, '')), q.tsq)::double precision AS fts_score,
@@ -552,7 +575,7 @@ export class CrmWave6Repository {
       record_id: row.record_id,
       href: row.href,
       title: row.title || row.record_id,
-      subtitle: row.subtitle,
+      subtitle: searchSubtitle(row.object_slug, row.subtitle, row.metadata_json ?? {}),
       snippet: row.snippet,
       searchableText: row.searchable_text,
       ftsScore: Number(row.fts_score ?? 0),
@@ -661,6 +684,7 @@ export class CrmWave6Repository {
     proposalId: string,
     opts: {
       status: 'approved' | 'declined' | 'executed';
+      recipient?: { email: string; personId: string };
       declineReason?: string | null;
       ledgerActionId?: string | null;
       ledgerReceiptId?: string | null;
@@ -668,6 +692,33 @@ export class CrmWave6Repository {
     },
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      if (opts.recipient) {
+        // Match withdrawal's lock order. Keep the recipient eligible until the decision commits.
+        const { rows: [person] } = await client.query<{ id: string; consent_state: string }>(
+          `SELECT id, consent_state FROM public.crm_people
+           WHERE primary_email_norm = $1 AND archived_at IS NULL FOR SHARE`,
+          [opts.recipient.email.trim().toLowerCase()],
+        );
+        if (!person || person.id !== opts.recipient.personId) {
+          throw new CrmDomainError(409, 'RECIPIENT_CHANGED', 'The recipient changed. Review the contact before sending.');
+        }
+        if (person.consent_state === 'withdrawn') {
+          throw new CrmDomainError(403, 'CONSENT_WITHDRAWN', 'The recipient withdrew consent.');
+        }
+
+        if (person.consent_state !== 'granted') {
+          throw new CrmDomainError(403, 'CONSENT_REQUIRED', 'Confirm the contact has granted consent before sending.');
+        }
+
+        // Mailbox expiry can already hold the draft and need this contact for scoring.
+        const draft = await client.query(
+          'SELECT id FROM public.crm_agent_proposals WHERE id = $1 FOR UPDATE SKIP LOCKED',
+          [proposalId],
+        );
+        if (!draft.rowCount) {
+          throw new CrmDomainError(409, 'PROPOSAL_UNAVAILABLE', 'This proposal is being updated. Refresh to review it.');
+        }
+      }
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_agent_proposals SET
            status = $2,
@@ -677,7 +728,11 @@ export class CrmWave6Repository {
            decided_by = $6,
            decided_at = now(),
            updated_at = now()
-         WHERE id = $1
+         WHERE id = $1 AND (
+           ($2 IN ('approved', 'declined') AND status = 'pending')
+           OR ($2 = 'executed' AND status = 'approved' AND decided_by = $6
+             AND ledger_action_id IS NOT DISTINCT FROM $4)
+         )
          RETURNING *`,
         [
           proposalId,
@@ -690,7 +745,17 @@ export class CrmWave6Repository {
       );
       const row = res.rows[0];
       if (!row) {
-        throw new CrmDomainError(404, 'PROPOSAL_NOT_FOUND', `Agent proposal '${proposalId}' not found`);
+        const current = await client.query(
+          `SELECT status FROM public.crm_agent_proposals WHERE id = $1`,
+          [proposalId],
+        );
+        if (!current.rowCount) {
+          throw new CrmDomainError(404, 'PROPOSAL_NOT_FOUND', `Agent proposal '${proposalId}' not found`);
+        }
+        if (current.rows[0].status === 'expired') {
+          throw new CrmDomainError(409, 'PROPOSAL_EXPIRED', 'This suggestion expired. Refresh to review the latest reply.');
+        }
+        throw new CrmDomainError(409, 'PROPOSAL_ALREADY_DECIDED', 'This proposal already has a decision. Refresh to review it.');
       }
 
       if (opts.activitySummary) {
@@ -746,58 +811,7 @@ export class CrmWave6Repository {
     personId: string,
     opts: { reason: string; dealId?: string | null },
   ): Promise<{ personUpdated: boolean; stoppedCadenceIds: string[] }> {
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      const pRes = await client.query<{ id: string }>(
-        `UPDATE public.crm_people
-         SET consent_state = 'withdrawn', updated_at = now()
-         WHERE id = $1
-         RETURNING id`,
-        [personId],
-      );
-      const stoppedRes = await client.query<{ id: string }>(
-        `UPDATE public.crm_cadence_runs
-         SET status = 'stopped_consent',
-             stopped_reason = $2,
-             updated_at = now()
-         WHERE person_id = $1 AND status = 'active'
-         RETURNING id`,
-        [personId, opts.reason],
-      );
-      await client.query(
-        `INSERT INTO public.crm_activities
-           (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id)
-         VALUES ($1, 'person', $2, 'note', $3, $4, $5)`,
-        [
-          ctx.orgId,
-          personId,
-          `Auto-enforced opt-out compliance: consent set to 'withdrawn' (${stoppedRes.rows.length} active cadence(s) stopped)`,
-          ctx.actorKind,
-          ctx.actorId,
-        ],
-      );
-      await client.query(
-        `INSERT INTO public.crm_audit_events
-           (org_id, actor_kind, actor_id, source_kind, object_slug, record_id, action, field_changes_json)
-         VALUES ($1, $2, $3, $4, 'person', $5, 'person.consent_withdrawn', $6::jsonb)`,
-        [
-          ctx.orgId,
-          ctx.actorKind,
-          ctx.actorId,
-          ctx.sourceKind,
-          personId,
-          JSON.stringify({
-            consent_state: { after: 'withdrawn' },
-            stopped_cadence_ids: stoppedRes.rows.map((r) => r.id),
-            reason: opts.reason,
-            deal_id: opts.dealId ?? null,
-          }),
-        ],
-      );
-      return {
-        personUpdated: pRes.rows.length > 0,
-        stoppedCadenceIds: stoppedRes.rows.map((r) => r.id),
-      };
-    });
+    return withOrgTx(this.pool, ctx.orgId, client => withdrawConsent(client, ctx, personId, opts));
   }
 
   /**

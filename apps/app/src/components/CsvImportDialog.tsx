@@ -1,7 +1,13 @@
 'use client';
 
+import { useDirectoryAccess } from './TitleTools';
+
+import { DirectoryTask } from './DirectoryTask';
+import { Steps } from '@archwayai/ui/ui';
+import { useDraftNavigation } from '@/lib/draft-navigation';
+import { failureFile, parsePreviewCsv, type ImportFailure } from '@/lib/csv-import';
 import { useId, useMemo, useRef, useState } from 'react';
-import { FileSpreadsheet, Upload, X } from 'lucide-react';
+import { FileSpreadsheet } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
 
 interface PreviewRow {
@@ -22,7 +28,7 @@ interface PreviewResponse {
   possibleDuplicates: number;
   invalid: number;
   preview: PreviewRow[];
-  job?: { id: string; status: string; processed_rows: number; failed_rows: number };
+  job?: { id: string; status: string; processed_rows: number; failed_rows: number; error_summary_json?: { rowIndex: number; message: string }[] };
 }
 
 const SAMPLE_CSV_BY_OBJECT: Record<string, { uniqueField: string; csv: string }> = {
@@ -30,7 +36,7 @@ const SAMPLE_CSV_BY_OBJECT: Record<string, { uniqueField: string; csv: string }>
     uniqueField: 'domain_norm',
     csv: [
       'Company Name,Domain,Industry,Annual Revenue',
-      'Northstar Roasters,northstarroasters.com,Specialty Beverage,450000',
+      'Northstar Roasters,example.com,Specialty Beverage,450000',
       'Blue Ridge Goods,blueridgegoods.co,Wholesale Retail,820000',
     ].join('\n'),
   },
@@ -39,7 +45,7 @@ const SAMPLE_CSV_BY_OBJECT: Record<string, { uniqueField: string; csv: string }>
     csv: [
       'First Name,Last Name,Email,Title',
       'Jordan,Kim,jordan@blueridgegoods.co,Head of Merchandising',
-      'Maya,Chen,maya@northstarroasters.com,VP of Wholesale Buying',
+      'Maya,Chen,maya@example.com,VP of Wholesale Buying',
     ].join('\n'),
   },
 };
@@ -65,6 +71,7 @@ export function CsvImportDialog({
   onClose: () => void;
   onImported?: () => void;
 }) {
+  const access = useDirectoryAccess();
   const fieldId = useId();
   const defaults = SAMPLE_CSV_BY_OBJECT[objectSlug] ?? SAMPLE_CSV_BY_OBJECT.company!;
   const fileRef = useRef<HTMLInputElement>(null);
@@ -84,7 +91,14 @@ export function CsvImportDialog({
       .filter(Boolean);
   }, [csvText]);
 
+  const sent = useRef(false);
+  const [failed, setFailed] = useState<ImportFailure[]>([]);
+  const dirty = csvText !== defaults.csv || uniqueField !== defaults.uniqueField;
+  useDraftNavigation(open && dirty && !doneMessage);
   if (!open) return null;
+  const close = () => {
+    if (!loading && (doneMessage || !dirty || window.confirm('Discard this import?'))) onClose();
+  };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -98,6 +112,8 @@ export function CsvImportDialog({
   };
 
   const runCsv = async (dryRun: boolean) => {
+    if (loading || sent.current || (!dryRun && (!preview || !access.canWrite()))) return;
+    if (!dryRun) sent.current = true;
     setLoading(true);
     setError(null);
     setDoneMessage(null);
@@ -118,9 +134,9 @@ export function CsvImportDialog({
       } else if (dryRun) {
         setPreview(json);
       } else {
-        setDoneMessage(
-          `Imported ${json.job?.processed_rows ?? json.totalRows} row(s) (${json.job?.failed_rows ?? 0} failed).`,
-        );
+        if (!json.job) throw new Error('Import unconfirmed. Check the records before trying again.');
+        setDoneMessage(`Processed ${json.job.processed_rows}. Failed ${json.job.failed_rows}.`);
+        setFailed((json.job.error_summary_json ?? []).map(item => ({row: item.rowIndex + 1, reason: item.message})));
         onImported?.();
       }
     } catch (err) {
@@ -131,58 +147,20 @@ export function CsvImportDialog({
   };
 
   return (
-    <div
-      className="crm-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="CSV Bulk Import"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        className="crm-modal crm-modal-lg"
-        style={{ maxHeight: '86vh', display: 'flex', flexDirection: 'column', minWidth: 0 }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '0.75rem',
-            padding: '1.125rem 1.375rem',
-            borderBottom: '1px solid var(--ds-line)',
-            flexShrink: 0,
-          }}
-        >
-          <div>
-            <h2 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600 }}>
-              CSV Bulk Import ({formatHumanLabel(objectSlug)})
-            </h2>
-            <p className="crm-muted" style={{ margin: '0.1875rem 0 0', fontSize: '0.8125rem' }}>
-              Rows are normalized and checked for duplicates before anything is saved.
-            </p>
-          </div>
-          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={onClose} aria-label="Close">
-            <X size={16} />
-          </button>
-        </div>
-
-        <div
-          style={{
-            padding: '1rem 1.375rem',
-            display: 'grid',
-            gap: '0.875rem',
-            overflowY: 'auto',
-            minWidth: 0,
-          }}
-        >
+    <DirectoryTask objectSlug={objectSlug} title={'Import '+formatHumanLabel(objectSlug)} busy={loading} onClose={close}>
+        <p>Matching keys can replace mapped fields on existing records.</p>
+        <Steps items={['File','Columns','Check']} current={preview ? 3 : csvText ? 2 : 1} />
+        <div>
+          {failed.length > 0 && <>
+            <a download="rows-to-check.csv" href={'data:text/csv;charset=utf-8,' + encodeURIComponent(failureFile(parsePreviewCsv(csvText), failed))}>Download failed rows</a>
+            {failed.map(item => <p key={item.row}>Data row {item.row} · {item.reason}</p>)}
+          </>}
           {/* File upload & column mapping summary */}
           <div className="crm-subtle-banner">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
               <FileSpreadsheet size={15} style={{ color: 'var(--ds-foreground)' }} />
               <strong style={{ color: 'var(--ds-foreground)' }}>{fileName}</strong>
-              <span className="crm-dim crm-mono">Upsert key: {uniqueField}</span>
+              <span className="crm-dim crm-mono">Match by {formatHumanLabel(uniqueField)}</span>
             </span>
             <div>
               <input
@@ -192,7 +170,7 @@ export function CsvImportDialog({
                 style={{ display: 'none' }}
                 onChange={handleFileChange}
               />
-              <button type="button" className="crm-btn crm-btn-sm" onClick={() => fileRef.current?.click()}>
+              <button type="button" className="crm-btn crm-btn-sm" disabled={loading || sent.current} onClick={() => fileRef.current?.click()}>
                 Upload .csv file
               </button>
             </div>
@@ -215,7 +193,7 @@ export function CsvImportDialog({
                 id={`${fieldId}-unique-field`}
                 className="crm-input crm-mono"
                 value={uniqueField}
-                onChange={(e) => setUniqueField(e.target.value)}
+                disabled={loading || sent.current} onChange={event => { setPreview(null); setUniqueField(event.target.value); }}
               />
             </div>
             <div className="crm-form-field">
@@ -225,7 +203,7 @@ export function CsvImportDialog({
                 className="crm-textarea crm-mono"
                 style={{ minHeight: '6.5rem', fontSize: '0.8125rem' }}
                 value={csvText}
-                onChange={(e) => setCsvText(e.target.value)}
+                disabled={loading || sent.current} onChange={event => { setPreview(null); setCsvText(event.target.value); }}
               />
             </div>
           </div>
@@ -326,23 +304,22 @@ export function CsvImportDialog({
           className="crm-cmd-footer"
           style={{ padding: '0.875rem 1.375rem', flexWrap: 'wrap', gap: '0.625rem', flexShrink: 0 }}
         >
-          <span>Possible duplicates and invalid rows are never overwritten automatically.</span>
+          <button className="crm-btn" onClick={close}>Close</button>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <button type="button" className="crm-btn" disabled={loading} onClick={() => runCsv(true)}>
-              Preview dedupe
+            <button type="button" className="crm-btn" disabled={loading || sent.current} onClick={() => runCsv(true)}>
+              Check for duplicates
             </button>
             <button
               type="button"
               className="crm-btn crm-btn-primary"
-              disabled={loading}
+              disabled={access.paused || loading || sent.current || !preview}
               onClick={() => runCsv(false)}
             >
-              <Upload size={14} />
+
               Run import
             </button>
           </div>
         </div>
-      </div>
-    </div>
+    </DirectoryTask>
   );
 }

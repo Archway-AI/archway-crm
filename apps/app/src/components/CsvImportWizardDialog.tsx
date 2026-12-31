@@ -1,10 +1,15 @@
 'use client';
 
+import { useDirectoryAccess } from './TitleTools';
+
+import { TriangleAlert, Upload } from 'lucide-react';
+import { DirectoryTask } from './DirectoryTask';
 import { useMemo, useRef, useState } from 'react';
-import { Check, FileSpreadsheet, GitBranch, Upload, X } from 'lucide-react';
-import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
+import { Button, Popover, PopoverTrigger, PopoverContent, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle, SelectField, type SelectFieldOption, Steps } from '@archwayai/ui/ui';
+import { useDraftNavigation } from '@/lib/draft-navigation';
+
 import {
-  autoMapCsvHeaders,
+  autoMapCsvHeaders, normalizeCellValue, failureFile, type ImportFailure,
   buildNormalizedCsv,
   CSV_TARGET_FIELDS,
   extractGtmRouterRows,
@@ -14,19 +19,21 @@ import {
   type CsvImportSource,
 } from '@/lib/csv-import';
 
-const SOURCE_OPTIONS: readonly CrmSelectOption[] = [
-  { value: 'generic', label: 'Generic / Clay / Apollo CSV (auto-map columns)' },
+const SOURCE_OPTIONS: readonly SelectFieldOption[] = [
+  { value: 'generic', label: 'Any CSV, columns matched for you' },
   { value: 'hubspot', label: 'HubSpot Export CSV' },
   { value: 'salesforce', label: 'Salesforce Export CSV' },
   { value: 'folk', label: 'Folk CRM Export CSV' },
 ];
 
-const BATCH_ORIGIN_BUCKET_OPTIONS: readonly CrmSelectOption[] = [
+const BATCH_ORIGIN_BUCKET_OPTIONS: readonly SelectFieldOption[] = [
   { value: 'linkedin_post_engager', label: 'LinkedIn Post Engager' },
   { value: 'linkedin_profile_viewer', label: 'LinkedIn Profile Viewer' },
   { value: 'linkedin_connection', label: 'LinkedIn New Connection' },
   { value: 'linkedin_dm', label: 'LinkedIn Inbound DM' },
   { value: 'linkedin_company_page', label: 'LinkedIn Company Page' },
+  { value: 'newsletter_sub', label: 'Newsletter signup' },
+  { value: 'demo_or_early_access', label: 'Demo or early access request' },
   { value: 'website_form', label: 'Website Lead Form / Webinar' },
   { value: 'referral', label: 'Referral / Partner List' },
   { value: 'cold_outbound', label: 'Outbound Sequence List' },
@@ -43,23 +50,28 @@ export function CsvImportWizardDialog({
   onClose: () => void;
   onImported: (summary: string) => void;
 }) {
+  const access = useDirectoryAccess();
+  const [fileName, setFileName] = useState('');
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [source, setSource] = useState<CsvImportSource>('generic');
   const [importMode, setImportMode] = useState<'standard' | 'gtm_router'>('standard');
-  const [originBucket, setOriginBucket] = useState<string>('linkedin_post_engager');
+  const [originBucket, setOriginBucket] = useState('');
   const [csvRaw, setCsvRaw] = useState('');
   const [customMapping, setCustomMapping] = useState<Record<string, string>>({});
   const [importing, setImporting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [discardOpen, setDiscardOpen] = useState(false);
 
   const dedupKey = objectSlug === 'company' ? 'domain_norm' : objectSlug === 'person' ? 'primary_email_norm' : 'title';
   const targetFields = CSV_TARGET_FIELDS[objectSlug];
-  const targetFieldOptions = useMemo<CrmSelectOption[]>(
+  const targetFieldOptions = useMemo<SelectFieldOption[]>(
     () => [
-      { value: '', label: 'Skip column' },
-      ...targetFields.map((f) => ({ value: f.slug, label: f.label })),
+      { value: '__skip', label: 'Skip this column' },
+      ...targetFields.map((f) => ({ value: f.slug, label: objectSlug === 'company'
+        ? ({name:'Company name',domain_norm:'Website',owner_id:'Owner',arr_cents:'Yearly revenue',lifecycle_stage:'Lifecycle'} as Record<string,string>)[f.slug] ?? f.label
+        : f.label })),
     ],
-    [targetFields],
+    [targetFields, objectSlug],
   );
 
   const parsed = useMemo(() => parsePreviewCsv(csvRaw), [csvRaw]);
@@ -80,18 +92,53 @@ export function CsvImportWizardDialog({
     [effectiveMapping, importMode, objectSlug, originBucket, parsed],
   );
 
+  const [step, setStep] = useState(1);
+  const [result, setResult] = useState('');
+  const [failures, setFailures] = useState<ImportFailure[]>([]);
+  const submitted = useRef(false);
+  useDraftNavigation(open && !!csvRaw && !result);
   if (!open) return null;
+
+  const close = () => {
+    if (importing) return;
+    if (!result && csvRaw) {setDiscardOpen(true); return;}
+    onClose();
+  };
+  const keyName = objectSlug === 'company' ? 'domain' : objectSlug === 'person' ? 'email' : 'title';
+  const preset = !gtmBatch && source !== 'generic';
+  const keyIndex = parsed.headers.findIndex(header => effectiveMapping[header] === dedupKey);
+  const skipped: ImportFailure[] = [];
+  const submittedRows: number[] = [];
+  const seen = new Set<string>();
+  if (!preset) parsed.rows.forEach((row, index) => {
+    const key = normalizeCellValue(dedupKey, row[keyIndex] ?? '').toLowerCase();
+    const reason = !key || (gtmBatch && !key.includes('@')) ? 'Missing or invalid ' + keyName :
+      gtmBatch && seen.has(key) ? 'Duplicate email' :
+      gtmBatch && submittedRows.length >= 100 ? 'Beyond the first 100 contacts' : '';
+    if (reason) skipped.push({ row: index + 1, reason });
+    else { seen.add(key); submittedRows.push(index + 1); }
+  });
+  const count = gtmBatch?.rows.length ?? (preset ? parsed.rows.length : normalized.validRowCount);
+  const plural = objectSlug === 'company' ? 'companies' : objectSlug === 'person' ? 'people' : 'deals';
+  const finish = (summary: string, failed: ImportFailure[] = []) => {
+    setResult(summary);
+    setFailures([...skipped, ...failed]);
+    onImported(summary);
+  };
 
   const handleFileChange = async (file: File | null) => {
     if (!file) return;
     setErrorMsg(null);
     const text = await file.text();
+    setFileName(file.name);
     setCsvRaw(text);
     setCustomMapping({});
   };
 
   const handleLoadSample = () => {
+    setFileName('Sample CSV');
     setErrorMsg(null);
+    if (importMode === 'gtm_router') setOriginBucket('linkedin_post_engager');
     setCsvRaw(
       objectSlug === 'person' && importMode === 'gtm_router'
         ? SAMPLE_LINKEDIN_AUDIENCE_CSV
@@ -101,10 +148,13 @@ export function CsvImportWizardDialog({
   };
 
   const handleImport = async () => {
+    if (!access.canWrite() || submitted.current || !count) return;
+    submitted.current = true;
+    const failed: ImportFailure[] = [];
     if (objectSlug === 'person' && importMode === 'gtm_router') {
       const batchRows = gtmBatch?.rows ?? [];
       if (batchRows.length === 0) {
-        setErrorMsg('No valid rows with a mapped work email found for GTM Router routing.');
+        setErrorMsg('Map a work email column and add at least one valid address before routing leads.');
         return;
       }
       setImporting(true);
@@ -116,7 +166,11 @@ export function CsvImportWizardDialog({
       let promotedCount = 0;
       let draftsQueued = 0;
       try {
-        for (const payload of batchRows) {
+        for (const [index, payload] of batchRows.entries()) {
+          if (!access.canWrite()) {
+            failed.push({ row: submittedRows[index]!, reason: 'Permissions unavailable' });
+            continue;
+          }
           const res = await fetch('/api/crm/gtm/capture', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
@@ -131,28 +185,27 @@ export function CsvImportWizardDialog({
             : null;
           if (res?.ok && json?.ok) {
             routed += 1;
-            const lane = json.router?.motion_lane ?? 'LOW';
+            const lane = json.router?.motion_lane;
             if (lane === 'HIGH') highCount += 1;
             else if (lane === 'MID') midCount += 1;
             else lowCount += 1;
             if (json.router?.promoted) promotedCount += 1;
             if (json.proposal_queued) draftsQueued += 1;
+          } else {
+            failed.push({ row: submittedRows[index]!, reason: res ? 'Request failed (' + res.status + ')' : 'No confirmation' });
           }
         }
-        onImported(
-          `Routed ${routed} leads via GTM Router (origin=${originBucket}): ${highCount} HIGH, ${midCount} MID, ${lowCount} LOW${promotedCount > 0 ? `, ${promotedCount} promoted` : ''}${draftsQueued > 0 ? `, ${draftsQueued} Today drafts queued` : ''}.`,
-        );
-        onClose();
+        finish(`Routed ${routed} of ${batchRows.length}. Personal follow-up ${highCount}, review ${midCount}, nurture ${lowCount}. Promoted ${promotedCount}. Drafts queued ${draftsQueued}.`, failed);
       } catch {
-        setErrorMsg('Network error routing batch through GTM capture.');
+        setErrorMsg('Routing unconfirmed. Check People before starting another import.');
       } finally {
         setImporting(false);
       }
       return;
     }
 
-    if (normalized.validRowCount === 0) {
-      setErrorMsg(`No valid rows with a mapped "${dedupKey}" column found to import.`);
+    if (!count) {
+      setErrorMsg(`No valid rows with a mapped "${keyName}" column found to import.`);
       return;
     }
     setImporting(true);
@@ -182,85 +235,52 @@ export function CsvImportWizardDialog({
         });
       }
 
-      const json = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        imported?: number;
-        processed?: number;
-        upserted?: number;
-        summary?: { companies?: number; people?: number; deals?: number };
-        error?: { message?: string };
-      } | null;
-
+      const json = await res.json();
       if (!res.ok || !json?.ok) {
-        if (res.status === 503 || res.status === 401) {
-          onImported(`Validated ${normalized.validRowCount} ${objectSlug} rows in preview mode. Connect live CRM API credentials to persist.`);
-          onClose();
-          return;
-        }
-        setErrorMsg(json?.error?.message ?? `Import failed (${res.status}).`);
+        setErrorMsg(json?.error?.message ?? 'Import unconfirmed. Check records before trying again.');
         return;
       }
-
-      const count =
-        json.processed ??
-        json.upserted ??
-        json.imported ??
-        json.summary?.companies ??
-        json.summary?.people ??
-        json.summary?.deals ??
-        normalized.validRowCount;
-      onImported(`Imported ${count} ${objectSlug} ${count === 1 ? 'record' : 'records'} via ${source.toUpperCase()} wizard (deduped on ${dedupKey}).`);
-      onClose();
+      if (preset) {
+        const total = json.imported?.[objectSlug === 'company' ? 'companies' : objectSlug === 'person' ? 'people' : 'deals'];
+        if (typeof total !== 'number') throw new Error();
+        finish(`Imported ${total} records from ${parsed.rows.length} rows. ${(json.warnings ?? []).join(' ')}`);
+      } else {
+        if (typeof json.processedRows !== 'number' || typeof json.failedRows !== 'number') throw new Error();
+        for (const [index, , reason] of parsePreviewCsv(json.errorCsv ?? '').rows) {
+          failed.push({ row: submittedRows[Number(index) - 1] ?? Number(index), reason: reason || 'Rejected' });
+        }
+        const rejected = json.failedRows + skipped.length;
+        finish(`${json.processedRows} ${json.processedRows === 1 ? objectSlug : plural} imported.` +
+          (rejected ? ` ${rejected} ${rejected === 1 ? 'row needs' : 'rows need'} changes.` : ''), failed);
+      }
     } catch {
-      setErrorMsg('Network error importing CSV records.');
+      setErrorMsg('Import unconfirmed. Check records before starting another import.');
     } finally {
       setImporting(false);
     }
   };
 
+  const issues = result ? failures : skipped;
+  const reasons = new Map(skipped.map(issue => [issue.row, issue.reason]));
+  const nameColumn = parsed.headers.findIndex(header => effectiveMapping[header] === (objectSlug === 'company'
+    ? 'name' : objectSlug === 'deal' ? 'title' : 'first_name'));
+  const lastNameColumn = objectSlug === 'person'
+    ? parsed.headers.findIndex(header => effectiveMapping[header] === 'last_name') : -1;
+  const ambiguous = !preset && (new Set(normalized.mappedColumns).size !== normalized.mappedColumns.length ||
+    new Set(parsed.headers).size !== parsed.headers.length);
+  const nextDisabled = !parsed.rows.length || (gtmBatch !== null && !originBucket) || (step === 2 && (!count || ambiguous));
+  const back = <Button variant="secondary" onClick={() => setStep(step - 1)}>Back</Button>;
+  const next = <Button variant="ink" disabled={nextDisabled} onClick={() => setStep(step + 1)}>Next</Button>;
+  const cancel = <Button variant="secondary" disabled={importing} onClick={close}>
+    {result ? 'Back to ' + plural : submitted.current ? 'Close' : 'Cancel'}
+  </Button>;
   return (
-    <div
-      className="crm-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Import ${objectSlug} CSV`}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        className="crm-modal-card"
-        style={{
-          width: 'min(94vw, 52rem)',
-          maxHeight: '88vh',
-          overflowY: 'auto',
-          display: 'grid',
-          gap: '0.875rem',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-            <FileSpreadsheet size={16} />
-            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>
-              Quick-Import {objectSlug === 'company' ? 'Companies' : objectSlug === 'person' ? 'People' : 'Deals'} from CSV
-            </h2>
-          </div>
-          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={onClose} aria-label="Close CSV import wizard">
-            <X size={14} />
-          </button>
-        </div>
-
-        <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-          Upload or paste exports from HubSpot, Salesforce, Folk, Apollo, or Clay. Columns auto-map with deduplication on{' '}
-          <span className="crm-mono">{dedupKey}</span> before anything is saved.
-        </p>
-
-        {errorMsg && (
-          <div className="crm-gate-callout" role="alert">
-            {errorMsg}
-          </div>
-        )}
-
+    <DirectoryTask objectSlug={objectSlug} title={'Import ' + plural} busy={importing} onClose={close}
+      menu={step === 2 && cancel}
+      actions={step === 2 && <>{back}{next}</>}>
+        <Steps items={['File', 'Columns', 'Check']} current={step} />
+        {errorMsg && <p role="alert">{errorMsg}</p>}
+        {step === 1 && <>
         {objectSlug === 'person' && (
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }} role="tablist" aria-label="Import pipeline mode">
             <button
@@ -271,7 +291,7 @@ export function CsvImportWizardDialog({
               data-active={importMode === 'standard' ? 'true' : undefined}
               onClick={() => setImportMode('standard')}
             >
-              Standard Bulk Upsert
+              Import people
             </button>
             <button
               type="button"
@@ -281,36 +301,42 @@ export function CsvImportWizardDialog({
               data-active={importMode === 'gtm_router' ? 'true' : undefined}
               onClick={() => setImportMode('gtm_router')}
             >
-              <GitBranch size={12} /> GTM Router Batch (Lock Origin + 3-Lane Score)
+               Route leads
             </button>
           </div>
         )}
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 14rem), 1fr))', gap: '0.625rem', alignItems: 'end' }}>
+        <div style={{ display: 'grid', gap: '0.625rem', alignItems: 'end' }}>
           {objectSlug === 'person' && importMode === 'gtm_router' ? (
             <div className="crm-form-field">
-              <label htmlFor="csv-origin-bucket" className="crm-form-label">Immutable first-touch origin bucket</label>
-              <CrmSelect
+              <label htmlFor="csv-origin-bucket" className="crm-form-label">Where the leads came from</label>
+              <SelectField
                 id="csv-origin-bucket"
-                ariaLabel="Immutable origin bucket"
+                aria-label="Original source"
                 value={originBucket}
                 options={BATCH_ORIGIN_BUCKET_OPTIONS}
-                onChange={setOriginBucket}
+                    placeholder="Choose a source"
+                onValueChange={setOriginBucket}
               />
             </div>
           ) : (
             <div className="crm-form-field">
-              <label htmlFor="csv-source" className="crm-form-label">Export source preset</label>
-              <CrmSelect
+              <label htmlFor="csv-source" className="crm-form-label">Where the file comes from</label>
+              <SelectField
                 id="csv-source"
-                ariaLabel="CSV export source"
+                aria-label="CSV export source"
                 value={source}
                 options={SOURCE_OPTIONS}
-                onChange={(val) => setSource(val as CsvImportSource)}
+                onValueChange={(val) => setSource(val as CsvImportSource)}
               />
+              <small>HubSpot, Salesforce and Folk exports have their own matching.</small>
             </div>
           )}
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+          <div className="crm-csv-drop" onDragOver={event => event.preventDefault()} onDrop={event => {
+            event.preventDefault();
+            void handleFileChange(event.dataTransfer.files[0] ?? null);
+          }}>
+            <Upload aria-hidden="true" size={18}/><strong>{fileName || 'Drop a CSV file here'}</strong>
             <input
               ref={fileRef}
               type="file"
@@ -319,120 +345,174 @@ export function CsvImportWizardDialog({
               onChange={(e) => void handleFileChange(e.target.files?.[0] ?? null)}
             />
             <button type="button" className="crm-btn crm-btn-sm" onClick={() => fileRef.current?.click()}>
-              <Upload size={13} /> Choose .csv File
+               Choose file
             </button>
-            <button type="button" className="crm-btn crm-btn-sm" onClick={handleLoadSample}>
-              Load Sample CSV
+            <button type="button" className="crm-btn crm-btn-sm crm-btn-ghost" onClick={handleLoadSample}>
+              Use a sample file
             </button>
           </div>
         </div>
 
         <div className="crm-form-field">
-          <label htmlFor="csv-paste" className="crm-form-label">Paste CSV data</label>
+          <label htmlFor="csv-paste" className="crm-form-label">Or paste the rows</label>
           <textarea
             id="csv-paste"
             className="crm-input crm-mono"
-            rows={5}
-            placeholder={`Paste headers and rows here, or click "Load Sample CSV" above...`}
+            rows={4}
+            placeholder={objectSlug === 'company' ? 'name,domain,industry,owner' : 'Paste headers and rows here'}
             value={csvRaw}
             onChange={(e) => {
+              setFileName('Pasted rows');
               setCsvRaw(e.target.value);
               setCustomMapping({});
             }}
-            style={{ fontSize: '0.75rem', lineHeight: 1.45, resize: 'vertical' }}
+            style={{ lineHeight: 1.45, resize: 'vertical' }}
           />
         </div>
 
-        {parsed.headers.length > 0 && (
-          <div style={{ display: 'grid', gap: '0.75rem', padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)' }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-              <strong style={{ fontSize: '0.8125rem' }}>Column Mapping &amp; Dry-Run Validation</strong>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-                <span className="crm-pill crm-pill-ok crm-num">{normalized.validRowCount} ready</span>
-                {normalized.duplicateKeyCount > 0 && (
-                  <span className="crm-pill crm-pill-warn crm-num">{normalized.duplicateKeyCount} duplicate keys (will upsert)</span>
-                )}
-                {normalized.missingDedupCount > 0 && (
-                  <span className="crm-pill crm-pill-danger crm-num">{normalized.missingDedupCount} missing {dedupKey}</span>
-                )}
-              </div>
+          {objectSlug === 'company' && !preset && <p>A company with the same website is updated, not added twice.</p>}
+        </>}
+        {step > 1 && !result && <>
+          {step === 2 && <div className="crm-figures">
+            <span>Rows in the file<strong>{parsed.rows.length}</strong>{fileName}</span>
+            <span>New {plural}<strong>—</strong></span>
+            <span>Already here, will update<strong>—</strong></span>
+            <span>Cannot be read<strong>{preset ? '—' : skipped.length}</strong>{skipped[0]?.reason}</span>
+          </div>}
+          {step === 3 && !preset && <div className="crm-import-context">
+            <div className="crm-form-field">
+              <label className="crm-form-label" htmlFor="review-mode">Import as</label>
+              <SelectField id="review-mode" aria-label="Import as" value={importMode}
+                disabled={importing || objectSlug !== 'person'}
+                options={[{value:'standard',label:plural[0]!.toUpperCase() + plural.slice(1)},
+                  ...(objectSlug === 'person' ? [{value:'gtm_router',label:'Incoming leads'}] : [])]}
+                onValueChange={value => {
+                  setImportMode(value === 'gtm_router' ? 'gtm_router' : 'standard');
+                  setStep(value === 'gtm_router' && !originBucket ? 1 : 2);
+                }}/>
             </div>
+            <div className="crm-form-field">
+              <label className="crm-form-label" htmlFor="review-source">Source</label>
+              <SelectField id="review-source" aria-label="Source" disabled={importing}
+                value={gtmBatch ? originBucket : source}
+                options={gtmBatch ? BATCH_ORIGIN_BUCKET_OPTIONS : SOURCE_OPTIONS}
+                onValueChange={value => {
+                  if (gtmBatch) setOriginBucket(value);
+                  else setSource(value as CsvImportSource);
+                  setStep(2);
+                }}/>
+            </div>
+            {gtmBatch && <p>Routing scores, assigns and can schedule follow-up.</p>}
+          </div>}
+          {preset ? <p>The source controls matching. The original file goes to the importer. It may update existing records or add new ones.</p> :
+            <p>Matching {keyName} values can update existing records. Mapped fields can replace saved values.
+              {gtmBatch ? ' Only the first 100 different contacts are routed. Their source is saved once. This can queue drafts.' :
+                normalized.duplicateKeyCount ? ' Repeated keys in this file: ' + normalized.duplicateKeyCount + '.' : ''}</p>}
+          {ambiguous && <p role="alert">Use different column names and map each field once.</p>}
+          {step === 2 && !preset && <>
 
-            {source === 'generic' && (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr))', gap: '0.5rem' }}>
-                {parsed.headers.map((header) => (
-                  <div key={header} style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
-                    <span className="crm-dim crm-mono" style={{ fontSize: '0.75rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={header}>
-                      {header}
-                    </span>
-                    <CrmSelect
-                      ariaLabel={`Map column ${header}`}
-                      size="sm"
-                      value={effectiveMapping[header] ?? ''}
-                      options={targetFieldOptions}
-                      onChange={(val) => setCustomMapping((prev) => ({ ...prev, [header]: val }))}
-                    />
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {normalized.previewRows.length > 0 && (
-              <div className="crm-table-wrap" style={{ boxShadow: 'none' }}>
-                <table className="crm-table">
-                  <thead>
-                    <tr>
-                      {normalized.mappedColumns.map((col) => (
-                        <th key={col} className="crm-mono">{col}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {normalized.previewRows.map((row, idx) => (
-                      <tr key={idx}>
-                        {normalized.mappedColumns.map((col) => (
-                          <td key={col}>{row[col] || '—'}</td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
+              <div className="crm-table-wrap">
+                <table className="crm-table crm-csv-map">
+                  <thead><tr><th scope="col">Column in your file</th><th scope="col">First row</th><th scope="col">Goes to</th></tr></thead>
+                  <tbody>{parsed.headers.map((header, index) => {
+                    const chosen = effectiveMapping[header];
+                    const duplicate = chosen && parsed.headers.some((other, position) => position !== index && effectiveMapping[other] === chosen);
+                    return <tr key={`${header}-${index}`}>
+                      <td>{header}</td>
+                      <td>{parsed.rows[0]?.[index] || '—'}</td>
+                      <td>
+                        <div style={{width:'fit-content', maxWidth:'100%'}}><SelectField aria-label={`Map column ${header}`} value={chosen || '__skip'} options={targetFieldOptions}
+                          onValueChange={value => setCustomMapping(prev => ({...prev, [header]:value === '__skip' ? '' : value}))}/></div>
+                        {duplicate && <p role="alert">This field is mapped more than once.</p>}
+                      </td>
+                    </tr>;
+                  })}</tbody>
                 </table>
               </div>
-            )}
-          </div>
-        )}
+          </>}
 
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', paddingTop: '0.25rem' }}>
-          <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
-            Existing records matching <span className="crm-mono">{dedupKey}</span> update cleanly with full audit logs.
-          </span>
-          <div style={{ display: 'inline-flex', gap: '0.5rem' }}>
-            <button type="button" className="crm-btn crm-btn-sm" onClick={onClose}>
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="crm-btn crm-btn-primary crm-btn-sm"
-              disabled={
-                importing ||
-                (objectSlug === 'person' && importMode === 'gtm_router'
-                  ? (gtmBatch?.rows.length ?? 0) === 0
-                  : normalized.validRowCount === 0)
-              }
-              onClick={() => void handleImport()}
-            >
-              <Check size={13} />{' '}
-              {importing
-                ? importMode === 'gtm_router'
-                  ? 'Routing...'
-                  : 'Importing...'
-                : objectSlug === 'person' && importMode === 'gtm_router'
-                  ? `Route ${gtmBatch?.rows.length ?? 0} Leads via GTM Router`
-                  : `Import ${normalized.validRowCount} Records`}
-            </button>
+          {step === 3 && !preset && <>
+            <div className="crm-table-wrap">
+              <table className="crm-table crm-import-check">
+                <thead><tr><th>Row</th><th>{objectSlug === 'company' ? 'Company' : objectSlug === 'person' ? 'Person' : 'Deal'}</th>
+                  {objectSlug !== 'deal' && <th>{objectSlug === 'company' ? 'Website' : 'Email'}</th>}<th>Result</th></tr></thead>
+                <tbody>{parsed.rows.map((row, index) => {
+                  const reason = reasons.get(index + 1);
+                  return <tr key={index}><td>{index + 1}</td>
+                    <td><Popover>
+                      <PopoverTrigger asChild>
+                        <button type="button" className="text-left hover:underline" title="Review mapped fields">
+                          {[row[nameColumn], row[lastNameColumn]].filter(Boolean).join(' ') || '—'}
+                        </button>
+                      </PopoverTrigger>
+                      <PopoverContent className="crm-view-options">
+                      <dl>{parsed.headers.map((header, column) => {
+                        const field = effectiveMapping[header];
+                        return field && <div key={header}>
+                          <dt>{targetFieldOptions.find(option => option.value === field)?.label ?? header}</dt>
+                          <dd>{normalizeCellValue(field, row[column] ?? '') || '—'}</dd>
+                        </div>;
+                      })}</dl>
+                    </PopoverContent>
+                    </Popover></td>
+                    {objectSlug !== 'deal' && <td>{row[keyIndex] || '—'}</td>}
+                    <td><span className="crm-state" data-tone={reason ? "warn" : "ok"}>{reason ?? 'Ready'}</span></td></tr>;
+                })}</tbody>
+              </table>
+              <p className="crm-dim" style={{padding:16}}>{parsed.rows.length} rows in the file · {count} ready · {skipped.length} need changes</p>
+            </div>
+          </>}
+        </>}
+        {(result || issues.length > 0) && <>
+          <div className="crm-subtle-banner crm-sample-note crm-import-result">
+            <TriangleAlert size={16} aria-hidden/>
+            <span role="status">{result ? <><strong>{result.split('.')[0]}.</strong>{result.slice(result.indexOf('.') + 1)}</> : `${issues.length} rows need changes.`}</span>
+            {issues.length > 0 && <a className="crm-btn crm-btn-sm" download="rows-to-check.csv"
+              href={'data:text/csv;charset=utf-8,' + encodeURIComponent(failureFile(parsed, issues))}>
+              {result ? 'Download failed rows' : 'Download rows to check'}
+            </a>}
           </div>
+          {issues.length > 0 && <div className="crm-table-wrap">
+            <table className="crm-table" aria-label="Rows to check">
+              <thead><tr><th scope="col">Row</th><th scope="col">{objectSlug === 'company' ? 'Company' : objectSlug === 'person' ? 'Person' : 'Deal'}</th>
+                <th scope="col">Reason</th></tr></thead>
+              <tbody>{issues.map(({row, reason}, index) => {
+                const source = parsed.rows[row - 1];
+                const label = [source?.[nameColumn], source?.[lastNameColumn]].filter(Boolean).join(' ');
+                return <tr key={index}><td>{row}</td><td>{label || 'Name unavailable'}</td><td>{reason}</td></tr>;
+              })}</tbody>
+            </table>
+          </div>}
+        </>}
+        <div className="crm-panel-buttons">
+          {result && cancel}
+          {result && <Button variant="secondary" onClick={() => {
+            submitted.current = false;
+            setStep(1); setFileName(''); setCsvRaw(''); setCustomMapping({});
+            setFailures([]); setResult(''); setErrorMsg(null);
+          }}>Import another file</Button>}
+          {step === 1 && next}
+          {!submitted.current && step === 3 && <>{back}
+            <Button variant="ink" disabled={access.paused || !count || ambiguous} onClick={handleImport}>{gtmBatch ? `Route ${count} ${count === 1 ? 'lead' : 'leads'}` : `Import ${count} ${count === 1 ? 'row' : 'rows'}`}</Button>
+          </>}
+          {!result && step !== 2 && cancel}
+          {importing && <span role="status">Importing…</span>}
         </div>
-      </div>
-    </div>
+        <Dialog open={discardOpen} onOpenChange={setDiscardOpen}>
+          <DialogContent onEscapeKeyDown={event => event.stopPropagation()}>
+            {access.recovery}
+            <DialogTitle>Discard this import?</DialogTitle>
+            <DialogDescription>The file and column choices will be lost. No new records will be imported.</DialogDescription>
+            <dl className="crm-plain-facts">
+              <dt>File</dt><dd>{fileName || 'Pasted rows'}</dd>
+              <dt>Rows checked</dt><dd>{parsed.rows.length}</dd>
+            </dl>
+            <DialogFooter>
+              <Button variant="secondary" onClick={() => setDiscardOpen(false)}>Keep editing</Button>
+              <Button variant="ink" onClick={onClose}>Discard import</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+    </DirectoryTask>
   );
 }

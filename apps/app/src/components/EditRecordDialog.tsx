@@ -1,9 +1,15 @@
 'use client';
 
+import { Disclosure } from '@archwayai/ui/ui';
+import { Notice } from './Notice';
+import { WorkDateInput } from './WorkDateInput';
+import { RecordPanel } from './RecordPanel';
+import { parseMoneyToCents } from '@/lib/directory-inline-csv';
+
 import { useRouter } from 'next/navigation';
 import { useEffect, useId, useMemo, useState } from 'react';
-import { Save, X } from 'lucide-react';
-import { formatHumanLabel } from '@/lib/format';
+import { ownerChoices, ownerPatch, type OwnerEdit } from '@/lib/owner-display';
+import { formatCurrencyCents, formatWorkDate, formatHumanLabel, recordOwnerLabel } from '@/lib/format';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 interface LookupOption {
@@ -29,7 +35,7 @@ const LIFECYCLE_SELECT_OPTIONS: readonly CrmSelectOption[] = LIFECYCLE_OPTIONS.m
 
 const CONSENT_SELECT_OPTIONS: readonly CrmSelectOption[] = CONSENT_OPTIONS.map((c) => ({
   value: c,
-  label: formatHumanLabel(c),
+  label: c === 'withdrawn' ? 'Opted out' : formatHumanLabel(c),
 }));
 
 const DEAL_STATUS_SELECT_OPTIONS: readonly CrmSelectOption[] = DEAL_STATUS_OPTIONS.map((st) => ({
@@ -50,14 +56,6 @@ function centsToInput(raw: unknown): string {
   return String(Math.round(num) / 100);
 }
 
-function parseCurrencyToCents(raw: string): number | null {
-  const cleaned = raw.replace(/[$,\s]/g, '').trim();
-  if (!cleaned) return null;
-  const num = Number(cleaned);
-  if (!Number.isFinite(num) || num < 0) return null;
-  return Math.round(num * 100);
-}
-
 function toDateInput(raw: unknown): string {
   if (!raw) return '';
   const s = String(raw);
@@ -71,12 +69,14 @@ export function EditRecordDialog({
   record,
   onClose,
   onSaved,
+  ownerOptions = [],
 }: {
   open: boolean;
   slug: string;
   objectMeta: Record<string, unknown>;
   record: Record<string, unknown>;
   onClose: () => void;
+  ownerOptions?: CrmSelectOption[];
   onSaved: (updated: Record<string, unknown>) => void;
 }) {
   const router = useRouter();
@@ -87,7 +87,10 @@ export function EditRecordDialog({
   const [people, setPeople] = useState<LookupOption[]>([]);
 
   // Shared
-  const [ownerId, setOwnerId] = useState('');
+  const [conflict, setConflict] = useState(false);
+  const [currentDeal, setCurrentDeal] = useState<Record<string, unknown> | null>(null);
+  const [ownerEdit, setOwnerEdit] = useState<OwnerEdit>({ mode: 'keep' });
+  const [manualOwner, setManualOwner] = useState(false);
 
   // Person
   const [firstName, setFirstName] = useState('');
@@ -107,6 +110,7 @@ export function EditRecordDialog({
 
   // Deal
   const [dealTitle, setDealTitle] = useState('');
+  const [editingAmount, setEditingAmount] = useState(false);
   const [dealAmount, setDealAmount] = useState('');
   const [dealCurrency, setDealCurrency] = useState('USD');
   const [dealCloseDate, setDealCloseDate] = useState('');
@@ -138,7 +142,10 @@ export function EditRecordDialog({
     if (!open) return;
     setError(null);
     setSubmitting(false);
-    setOwnerId(record.owner_id ? String(record.owner_id) : '');
+    setConflict(false);
+    setCurrentDeal(null);
+    setManualOwner(false);
+    setOwnerEdit({ mode: 'keep' });
 
     setFirstName(record.first_name ? String(record.first_name) : '');
     setLastName(record.last_name ? String(record.last_name) : '');
@@ -180,14 +187,6 @@ export function EditRecordDialog({
     setCustomValues(initialCustom);
   }, [open, record, slug]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
 
   useEffect(() => {
     if (!open || (slug !== 'person' && slug !== 'deal')) return;
@@ -273,8 +272,27 @@ export function EditRecordDialog({
 
   if (!open) return null;
 
+  const recordUrl = `/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(String(record.id))}`;
+  const reloadDeal = async () => {
+    setSubmitting(true);
+    try {
+      const response = await fetch(recordUrl, { cache: 'no-store' });
+      const result = await response.json();
+      if (!response.ok || !result.ok || result.record?.id !== record.id) {
+        throw new Error('Could not verify the current deal.');
+      }
+      setCurrentDeal(result.record);
+      setError(null);
+    } catch {
+      setError('Could not reload this deal. Your edits are still here.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (conflict || submitting) return;
     setError(null);
     let patch: Record<string, unknown> = {};
 
@@ -290,11 +308,15 @@ export function EditRecordDialog({
         title: jobTitle.trim() || null,
         consent_state: consentState,
         company_id: personCompanyId || null,
-        owner_id: ownerId.trim() || null,
       };
     } else if (slug === 'company') {
       if (!companyName.trim()) {
         setError('Company name is required.');
+        return;
+      }
+      const revenue = companyArr.trim() ? parseMoneyToCents(companyArr) : null;
+      if (revenue && !revenue.ok) {
+        setError(revenue.error);
         return;
       }
       patch = {
@@ -302,28 +324,31 @@ export function EditRecordDialog({
         domain_norm: companyDomain.trim() || null,
         industry: companyIndustry.trim() || null,
         lifecycle_stage: companyLifecycle,
-        arr_cents: parseCurrencyToCents(companyArr),
+        arr_cents: revenue?.cents ?? null,
         currency: companyCurrency,
-        owner_id: ownerId.trim() || null,
       };
     } else if (slug === 'deal') {
       if (!dealTitle.trim()) {
-        setError('Deal title is required.');
+        setError('Deal name is required.');
+        return;
+      }
+      const amount = parseMoneyToCents(dealAmount.trim() || '0');
+      if (!amount.ok) {
+        setError(amount.error);
         return;
       }
       patch = {
         title: dealTitle.trim(),
-        amount_cents: parseCurrencyToCents(dealAmount) ?? 0,
+        amount_cents: amount.cents,
         currency: dealCurrency,
         close_date: dealCloseDate || null,
         status: dealStatus,
         company_id: dealCompanyId || null,
         primary_person_id: dealPersonId || null,
-        owner_id: ownerId.trim() || null,
       };
     } else {
       if (!customDisplayName.trim()) {
-        setError('Display name is required.');
+        setError('Name is required.');
         return;
       }
       const nextVals: Record<string, unknown> = {};
@@ -332,7 +357,12 @@ export function EditRecordDialog({
         if (!rawVal) {
           nextVals[f.slug] = null;
         } else if (f.field_type === 'money') {
-          nextVals[f.slug] = parseCurrencyToCents(rawVal);
+          const money = parseMoneyToCents(rawVal);
+          if (!money.ok) {
+            setError(money.error);
+            return;
+          }
+          nextVals[f.slug] = money.cents;
         } else if (f.field_type === 'number') {
           const num = Number(rawVal);
           nextVals[f.slug] = Number.isFinite(num) ? num : null;
@@ -344,21 +374,22 @@ export function EditRecordDialog({
       }
       patch = {
         display_name: customDisplayName.trim(),
-        owner_id: ownerId.trim() || null,
         values_json: nextVals,
       };
     }
 
-    setSubmitting(true);
     try {
+      Object.assign(patch, ownerPatch(ownerEdit));
+      setSubmitting(true);
       const res = await fetch(
-        `/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(String(record.id))}`,
+        recordUrl,
         {
           method: 'PATCH',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(patch),
         },
       );
+      if (slug === 'deal' && (res.status === 409 || res.status === 412)) setConflict(true);
       const json = (await res.json()) as {
         ok?: boolean;
         previewMode?: boolean;
@@ -367,6 +398,10 @@ export function EditRecordDialog({
       };
       if (!res.ok || !json.ok || !json.record) {
         setError(json.error?.message ?? `Failed to save changes (${res.status}).`);
+        return;
+      }
+      if (json.record.id !== record.id) {
+        setError('Save unconfirmed. The response did not identify this record.');
         return;
       }
       onSaved(json.record);
@@ -379,56 +414,67 @@ export function EditRecordDialog({
     }
   };
 
-  return (
-    <div
-      className="crm-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Edit ${singularLabel}`}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+  const displayName = slug === 'person' ? [record.first_name, record.last_name].filter(Boolean).join(' ')
+    : record.name || record.title || record.display_name;
+  const selectedOwner = ownerEdit.mode !== 'replace' ? ownerEdit.mode
+    : manualOwner ? 'replace' : 'owner:' + ownerEdit.id;
+  const ownerField = <>
+    <label htmlFor={fieldId + '-owner'} className="crm-form-label">Owner</label>
+    <CrmSelect
+      id={fieldId + '-owner'}
+      ariaLabel="Owner"
+      value={selectedOwner}
+      options={[
+        ...ownerChoices(record),
+        ...ownerOptions.filter(option => option.value && option.value !== record.owner_id)
+          .map(option => ({ ...option, value: 'owner:' + option.value })),
+      ]}
+      onChange={value => {
+        setManualOwner(value === 'replace');
+        if (value === 'keep' || value === 'clear') setOwnerEdit({ mode: value });
+        else if (value === 'replace') setOwnerEdit({ mode: 'replace', id: '' });
+        else if (value.startsWith('owner:')) setOwnerEdit({ mode: 'replace', id: value.slice(6) });
       }}
-    >
-      <div
-        className="crm-modal crm-modal-lg"
-        style={{ maxHeight: '86vh', display: 'flex', flexDirection: 'column', minWidth: 0 }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '0.75rem',
-            padding: '1.125rem 1.375rem',
-            borderBottom: '1px solid var(--ds-line)',
-            flexShrink: 0,
-          }}
-        >
-          <div>
-            <h2 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600 }}>Edit {singularLabel}</h2>
-            <p className="crm-muted" style={{ margin: '0.1875rem 0 0', fontSize: '0.8125rem' }}>
-              Field changes append an immutable diff to the record audit history.
-            </p>
-          </div>
-          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={onClose} aria-label="Close">
-            <X size={16} />
-          </button>
-        </div>
+    />
+    {manualOwner && ownerEdit.mode === 'replace' && <>
+      <label htmlFor={fieldId + '-new-owner'} className="crm-form-label">New owner ID</label>
+      <input id={fieldId + '-new-owner'} className="crm-input" value={ownerEdit.id} required autoComplete="off"
+        onChange={e => setOwnerEdit({ mode: 'replace', id: e.target.value })}/>
+    </>}
+  </>;
 
-        <form
-          onSubmit={handleSubmit}
-          style={{ display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1 }}
-        >
+  return (
+    <RecordPanel editing={!conflict} title={`Edit ${displayName || singularLabel.toLowerCase()}`} submit="Save" busy={submitting} blocked={conflict}
+      subtitle={slug === 'company' ? 'Each change is kept in the history of this company.' : undefined}
+      submitVariant={conflict ? 'secondary' : 'ink'}
+      footerControl={conflict && <button className="crm-btn crm-btn-primary crm-reload-deal" type="button" disabled={submitting} onClick={reloadDeal}>Reload deal</button>} onClose={onClose} onSubmit={handleSubmit}>
           <div
             style={{
-              padding: '1rem 1.375rem',
+
               display: 'grid',
               gap: '0.875rem',
-              overflowY: 'auto',
+
               minWidth: 0,
             }}
           >
-            {error && (
+            {conflict && <div className="crm-runs" role="status">
+              <Notice title="The deal changed."/>
+              <p className="crm-help">Your edits are still here. {currentDeal
+                ? 'Compare them with the current values. Reopen the deal to edit the latest version.'
+                : 'Reload the deal before saving again.'}</p>
+
+              {currentDeal && <>
+                <strong>Current values</strong>
+                <dl className="crm-plain-facts">
+                  <dt>Deal name</dt><dd>{String(currentDeal.title ?? 'Not known')}</dd>
+                  <dt>Amount</dt><dd>{currentDeal.amount_cents == null ? 'Not known' : formatCurrencyCents(Number(currentDeal.amount_cents), String(currentDeal.currency ?? ''))}</dd>
+                  <dt>Expected close</dt><dd>{currentDeal.close_date ? formatWorkDate(currentDeal.close_date) : 'Not known'}</dd>
+                  <dt>Owner</dt><dd>{recordOwnerLabel(currentDeal.owner_id, currentDeal.owner_name)}</dd>
+                  <dt>Outcome</dt><dd>{formatHumanLabel(String(currentDeal.status ?? ''),'Not known')}</dd>
+                </dl>
+              </>}
+            </div>}
+            {error && error !== (conflict ? 'The deal changed.' : '') && (
               <div className="crm-gate-callout" role="alert">
                 {error}
               </div>
@@ -436,7 +482,7 @@ export function EditRecordDialog({
 
             {slug === 'person' && (
               <div style={{ display: 'grid', gap: '0.75rem' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.75rem' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9rem), 1fr))', gap: '0.75rem' }}>
                   <div className="crm-form-field">
                     <label htmlFor={`${fieldId}-first-name`} className="crm-form-label">First name</label>
                     <input
@@ -457,8 +503,8 @@ export function EditRecordDialog({
                     />
                   </div>
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.75rem' }}>
-                  <div className="crm-form-field">
+                <div className="crm-runs">
+                  <div className="crm-form-field" style={{gridColumn:"1 / -1"}}>
                     <label htmlFor={`${fieldId}-work-email`} className="crm-form-label">Work email</label>
                     <input
                       id={`${fieldId}-work-email`}
@@ -477,8 +523,6 @@ export function EditRecordDialog({
                       onChange={(e) => setJobTitle(e.target.value)}
                     />
                   </div>
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.75rem' }}>
                   <div className="crm-form-field">
                     <label htmlFor={`${fieldId}-person-company`} className="crm-form-label">Company</label>
                     <CrmSelect
@@ -490,6 +534,11 @@ export function EditRecordDialog({
                       style={{ width: '100%' }}
                     />
                   </div>
+                </div>
+                <div className="crm-runs">
+                  <div className="crm-form-field">
+                    {ownerField}
+                  </div>
                   <div className="crm-form-field">
                     <label htmlFor={`${fieldId}-person-consent`} className="crm-form-label">Email consent</label>
                     <CrmSelect
@@ -500,15 +549,7 @@ export function EditRecordDialog({
                       onChange={setConsentState}
                       style={{ width: '100%' }}
                     />
-                  </div>
-                  <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-person-owner`} className="crm-form-label">Owner</label>
-                    <input
-                      id={`${fieldId}-person-owner`}
-                      className="crm-input"
-                      value={ownerId}
-                      onChange={(e) => setOwnerId(e.target.value)}
-                    />
+                    <small>Opting out stops sequence and marketing email to this person. Consent alone does not override other sending restrictions.</small>
                   </div>
                 </div>
               </div>
@@ -516,8 +557,8 @@ export function EditRecordDialog({
 
             {slug === 'company' && (
               <div style={{ display: 'grid', gap: '0.75rem' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.75rem' }}>
-                  <div className="crm-form-field">
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9rem), 1fr))', gap: '0.75rem' }}>
+                  <div className="crm-form-field" style={{gridColumn:"1 / -1"}}>
                     <label htmlFor={`${fieldId}-company-name`} className="crm-form-label">Company name</label>
                     <input
                       id={`${fieldId}-company-name`}
@@ -529,7 +570,7 @@ export function EditRecordDialog({
                     />
                   </div>
                   <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-company-domain`} className="crm-form-label">Website domain</label>
+                    <label htmlFor={`${fieldId}-company-domain`} className="crm-form-label">Website</label>
                     <input
                       id={`${fieldId}-company-domain`}
                       className="crm-input crm-mono"
@@ -537,8 +578,6 @@ export function EditRecordDialog({
                       onChange={(e) => setCompanyDomain(e.target.value)}
                     />
                   </div>
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.75rem' }}>
                   <div className="crm-form-field">
                     <label htmlFor={`${fieldId}-company-industry`} className="crm-form-label">Industry</label>
                     <input
@@ -549,10 +588,10 @@ export function EditRecordDialog({
                     />
                   </div>
                   <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-company-lifecycle`} className="crm-form-label">Lifecycle stage</label>
+                    <label htmlFor={`${fieldId}-company-lifecycle`} className="crm-form-label">Lifecycle</label>
                     <CrmSelect
                       id={`${fieldId}-company-lifecycle`}
-                      ariaLabel="Lifecycle stage"
+                      ariaLabel="Lifecycle"
                       value={companyLifecycle}
                       options={LIFECYCLE_SELECT_OPTIONS}
                       onChange={setCompanyLifecycle}
@@ -560,23 +599,17 @@ export function EditRecordDialog({
                     />
                   </div>
                   <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-company-owner`} className="crm-form-label">Owner</label>
-                    <input
-                      id={`${fieldId}-company-owner`}
-                      className="crm-input"
-                      value={ownerId}
-                      onChange={(e) => setOwnerId(e.target.value)}
-                    />
+                    {ownerField}
                   </div>
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(9.5rem, 1fr))', gap: '0.75rem' }}>
                   <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-company-arr`} className="crm-form-label">Annual revenue / ARR</label>
+                    <label htmlFor={`${fieldId}-company-arr`} className="crm-form-label">Yearly revenue</label>
                     <input
                       id={`${fieldId}-company-arr`}
                       type="number"
                       min="0"
-                      step="1"
+                      step="0.01"
                       className="crm-input crm-num"
                       value={companyArr}
                       onChange={(e) => setCompanyArr(e.target.value)}
@@ -601,7 +634,7 @@ export function EditRecordDialog({
             {slug === 'deal' && (
               <div style={{ display: 'grid', gap: '0.75rem' }}>
                 <div className="crm-form-field">
-                  <label htmlFor={`${fieldId}-deal-title`} className="crm-form-label">Deal title</label>
+                  <label htmlFor={`${fieldId}-deal-title`} className="crm-form-label">Deal name</label>
                   <input
                     id={`${fieldId}-deal-title`}
                     autoFocus
@@ -616,11 +649,12 @@ export function EditRecordDialog({
                     <label htmlFor={`${fieldId}-deal-amount`} className="crm-form-label">Amount</label>
                     <input
                       id={`${fieldId}-deal-amount`}
-                      type="number"
+                      type={editingAmount ? 'number' : 'text'}
                       min="0"
-                      step="1"
-                      className="crm-input crm-num"
-                      value={dealAmount}
+                      step="0.01"
+                      className="crm-input crm-num crm-deal-amount"
+                      onFocus={() => setEditingAmount(true)} onBlur={() => setEditingAmount(false)}
+                      value={editingAmount || !dealAmount ? dealAmount : formatCurrencyCents(Math.round(Number(dealAmount)*100), dealCurrency)}
                       onChange={(e) => setDealAmount(e.target.value)}
                     />
                   </div>
@@ -630,35 +664,48 @@ export function EditRecordDialog({
                       id={`${fieldId}-deal-currency`}
                       ariaLabel="Currency"
                       value={dealCurrency}
-                      options={CURRENCY_SELECT_OPTIONS}
+                      options={CURRENCY_OPTIONS.map(value => ({value, label:value === 'USD' ? 'US dollar' : new Intl.DisplayNames('en', {type:'currency'}).of(value) ?? value}))}
                       onChange={setDealCurrency}
-                      mono
                       style={{ width: '100%' }}
                     />
                   </div>
-                  <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-deal-close-date`} className="crm-form-label">Expected close date</label>
-                    <input
+                  <div className="crm-form-field" style={{gridColumn:"1 / -1"}}>
+                    <label htmlFor={`${fieldId}-deal-close-date`} className="crm-form-label">Expected close</label>
+                    <WorkDateInput
                       id={`${fieldId}-deal-close-date`}
-                      type="date"
                       className="crm-input crm-num"
                       value={dealCloseDate}
                       onChange={(e) => setDealCloseDate(e.target.value)}
                     />
                   </div>
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))', gap: '0.75rem' }}>
+                <div className="crm-runs">
                   <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-deal-status`} className="crm-form-label">Status</label>
+                    <label htmlFor={`${fieldId}-deal-person`} className="crm-form-label">Contact</label>
+                    <CrmSelect
+                      id={`${fieldId}-deal-person`}
+                      ariaLabel="Contact"
+                      value={dealPersonId}
+                      options={dealPersonSelectOptions}
+                      onChange={setDealPersonId}
+                      style={{ width: '100%' }}
+                    />
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-deal-status`} className="crm-form-label">Outcome</label>
                     <CrmSelect
                       id={`${fieldId}-deal-status`}
-                      ariaLabel="Status"
+                      ariaLabel="Outcome"
                       value={dealStatus}
                       options={DEAL_STATUS_SELECT_OPTIONS}
                       onChange={setDealStatus}
                       style={{ width: '100%' }}
                     />
                   </div>
+                  <div className="crm-form-field">
+                    {ownerField}
+                  </div>
+                  <Disclosure summary="More" openOnError>
                   <div className="crm-form-field">
                     <label htmlFor={`${fieldId}-deal-company`} className="crm-form-label">Company</label>
                     <CrmSelect
@@ -670,35 +717,16 @@ export function EditRecordDialog({
                       style={{ width: '100%' }}
                     />
                   </div>
-                  <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-deal-person`} className="crm-form-label">Primary contact</label>
-                    <CrmSelect
-                      id={`${fieldId}-deal-person`}
-                      ariaLabel="Primary contact"
-                      value={dealPersonId}
-                      options={dealPersonSelectOptions}
-                      onChange={setDealPersonId}
-                      style={{ width: '100%' }}
-                    />
-                  </div>
-                  <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-deal-owner`} className="crm-form-label">Owner</label>
-                    <input
-                      id={`${fieldId}-deal-owner`}
-                      className="crm-input"
-                      value={ownerId}
-                      onChange={(e) => setOwnerId(e.target.value)}
-                    />
-                  </div>
+                  </Disclosure>
                 </div>
               </div>
             )}
 
             {slug !== 'person' && slug !== 'company' && slug !== 'deal' && (
               <div style={{ display: 'grid', gap: '0.75rem' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.75rem' }}>
+                <div className="crm-runs">
                   <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-custom-name`} className="crm-form-label">Display name</label>
+                    <label htmlFor={`${fieldId}-custom-name`} className="crm-form-label">Name</label>
                     <input
                       id={`${fieldId}-custom-name`}
                       autoFocus
@@ -709,17 +737,11 @@ export function EditRecordDialog({
                     />
                   </div>
                   <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-custom-owner`} className="crm-form-label">Owner</label>
-                    <input
-                      id={`${fieldId}-custom-owner`}
-                      className="crm-input"
-                      value={ownerId}
-                      onChange={(e) => setOwnerId(e.target.value)}
-                    />
+                    {ownerField}
                   </div>
                 </div>
                 {customFields.length > 0 && (
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.75rem' }}>
+                  <div className="crm-runs">
                     {customFields.map((field) => {
                       const val = customValues[field.slug] ?? '';
                       const setVal = (next: string) =>
@@ -743,6 +765,7 @@ export function EditRecordDialog({
                             <CrmSelect
                               id={inputId}
                               ariaLabel={field.label}
+                              className="crm-custom-field"
                               value={val}
                               options={fieldSelectOptions}
                               onChange={setVal}
@@ -758,6 +781,7 @@ export function EditRecordDialog({
                             <CrmSelect
                               id={inputId}
                               ariaLabel={field.label}
+                              className="crm-custom-field"
                               value={val}
                               options={BOOLEAN_SELECT_OPTIONS}
                               onChange={setVal}
@@ -775,6 +799,8 @@ export function EditRecordDialog({
                           <input
                             id={inputId}
                             type={field.field_type === 'date' ? 'date' : field.field_type === 'number' || field.field_type === 'money' ? 'number' : 'text'}
+                            min={field.field_type === 'money' ? '0' : undefined}
+                            step={field.field_type === 'money' ? '0.01' : undefined}
                             className={`crm-input ${field.field_type === 'money' || field.field_type === 'number' || field.field_type === 'date' ? 'crm-num' : ''}`}
                             value={val}
                             onChange={(e) => setVal(e.target.value)}
@@ -788,23 +814,8 @@ export function EditRecordDialog({
             )}
           </div>
 
-          <div
-            className="crm-cmd-footer"
-            style={{ padding: '0.875rem 1.375rem', flexWrap: 'wrap', gap: '0.625rem', flexShrink: 0 }}
-          >
-            <span>Stage moves with approval gates stay governed on Pipeline.</span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <button type="button" className="crm-btn" onClick={onClose} disabled={submitting}>
-                Cancel
-              </button>
-              <button type="submit" className="crm-btn crm-btn-primary" disabled={submitting}>
-                <Save size={14} />
-                {submitting ? 'Saving...' : 'Save changes'}
-              </button>
-            </div>
-          </div>
-        </form>
-      </div>
-    </div>
+        {conflict && <div><span className="crm-latest-change">Latest change</span><p className="crm-help">This deal was edited since you opened it.</p></div>}
+        {slug === 'deal' && <p className="crm-help">To move the deal to another stage, open Pipeline. Some moves require approval.</p>}
+    </RecordPanel>
   );
 }

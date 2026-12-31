@@ -5,6 +5,7 @@ import { applyCrmMigrations, createCrmPool, CrmRepository } from '@archwayai/crm
 import { SandboxMailTransport } from '@archwayai/crm-mail';
 import { CRM_MCP_TOOLS } from '@archwayai/crm-mcp';
 import { createCrmApp } from '../dist/index.js';
+import { FixtureEvents } from './fixture-events.mjs';
 
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
 const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
@@ -414,7 +415,10 @@ describe('agent principals are default-deny over REST and MCP', { skip: !ADMIN_U
     url.username = scratch;
     url.password = appPassword;
     const replicaPoolB = createCrmPool(url.toString());
+    const replicaEvents = new FixtureEvents();
     const replicaAppB = createCrmApp({
+      events: replicaEvents,
+      webhookFetch: async () => new Response(null, { status: 204 }),
       repo: new CrmRepository(replicaPoolB),
       mail: new SandboxMailTransport(),
       mailFrom: 'quotes@archway.example',
@@ -467,7 +471,11 @@ describe('agent principals are default-deny over REST and MCP', { skip: !ADMIN_U
       assert.equal(afterKill.status, 403);
       assert.equal(afterKill.body.error.code, 'AGENT_KILLED');
     } finally {
-      await replicaPoolB.end();
+      try {
+        await replicaEvents.settleHooks();
+      } finally {
+        await replicaPoolB.end();
+      }
     }
   });
 });

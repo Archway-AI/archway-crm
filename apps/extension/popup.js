@@ -119,11 +119,9 @@ function offerHost(host) {
 
 function setSelectedOriginBucket(bucket) {
   state.originBucket = bucket || defaultOriginBucketForSourceKind(state.sourceKind);
-  const group = $('origin-bucket-group');
-  if (!group) return;
-  for (const btn of group.querySelectorAll?.('button[data-bucket]') ?? []) {
-    const active = btn.getAttribute('data-bucket') === state.originBucket;
-    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  $('origin-bucket-group').value = state.originBucket;
+  for (const [id, prefix] of Object.entries({web:'website_', linkedin:'linkedin_', gmail:'gmail_'})) {
+    $('source-' + id).setAttribute('aria-pressed', String(state.originBucket.startsWith(prefix)));
   }
 }
 
@@ -133,9 +131,11 @@ function populateForm(context) {
   setSelectedOriginBucket(context?.origin_bucket || defaultOriginBucketForSourceKind(state.sourceKind));
 
   $('source-kind-pill').textContent = SOURCE_KIND_LABELS[state.sourceKind] || 'Webpage';
-  $('source-url-preview').textContent = state.sourceUrl || 'No active URL';
+  $('source-address').value = state.sourceUrl;
 
-  $('person-full-name').value = context?.person?.full_name || '';
+  const names = splitPersonName(context?.person?.full_name || '');
+  $('person-first-name').value = context?.person?.first_name || names.first_name || '';
+  $('person-last-name').value = context?.person?.last_name || names.last_name || '';
   $('person-email').value = context?.person?.email || '';
   $('person-title').value = context?.person?.title || '';
   $('person-linkedin').value = context?.person?.linkedin_url || '';
@@ -150,20 +150,24 @@ function populateForm(context) {
   $('clip-note').value = context?.note || '';
 }
 
+function personName() {
+  return [$('person-first-name').value.trim(), $('person-last-name').value.trim()].filter(Boolean).join(' ');
+}
+
 function nameOnForm() {
-  return $('person-full-name').value.trim() || $('company-name').value.trim();
+  return personName() || $('company-name').value.trim();
 }
 
 function collectPayloadFromForm() {
-  const fullName = $('person-full-name').value.trim();
-  const split = splitPersonName(fullName);
+  const fullName = personName();
+
   return buildClipperPayload({
-    source_url: state.sourceUrl || 'https://app.crm.archwayai.com/',
+    source_url: $('source-address').value.trim(),
     source_kind: state.sourceKind,
     origin_bucket: state.originBucket,
     person: {
-      first_name: split.first_name,
-      last_name: split.last_name,
+      first_name: $('person-first-name').value.trim(),
+      last_name: $('person-last-name').value.trim(),
       full_name: fullName,
       email: $('person-email').value.trim(),
       title: $('person-title').value.trim(),
@@ -279,7 +283,7 @@ async function runDuplicateLookup() {
   } catch (err) {
     if (seq !== state.lookupSeq) return;
     const detail = err instanceof ArchwayApiError
-      ? `${err.code}: ${err.message}`
+      ? err.message
       : (err?.message || 'Unable to reach Archway CRM API');
     setBanner(banner, 'is-error', 'Duplicate lookup failed', detail);
   }
@@ -287,6 +291,8 @@ async function runDuplicateLookup() {
 
 /** The payload builder drops what it cannot use, so a typed value is checked first. */
 function rejectedInput() {
+  const address = $('source-address').value.trim();
+  if (!/^https?:[/][/]/i.test(address) || !URL.canParse(address)) return 'Enter a web address for the source page.';
   const email = $('person-email').value.trim();
   if (email && !normalizeEmail(email)) return `Email "${email}" is not valid. Correct it or leave it empty.`;
   const domain = $('company-domain').value.trim();
@@ -304,16 +310,21 @@ async function handleClipSubmit(event) {
   event.preventDefault();
   const submitBanner = $('submit-status');
   const submitBtn = $('save-clip-btn');
+  if (submitBtn.disabled) return;
+  const link = $('saved-record');
+  link.classList.add('hidden');
 
   if (!state.config.bearerToken) {
     setBanner(submitBanner, 'is-warn', 'Connection required', 'Add your agent key in Settings before saving.');
     $('settings-panel').classList.remove('hidden');
+    $('settings-toggle-btn').textContent = 'Settings';
     $('settings-toggle-btn').setAttribute('aria-expanded', 'true');
     return;
   }
 
   const rejected = rejectedInput();
   if (rejected) {
+    $('clipper-form').querySelector?.('details')?.setAttribute('open', '');
     setBanner(submitBanner, 'is-error', 'Nothing was saved', rejected);
     return;
   }
@@ -330,17 +341,24 @@ async function handleClipSubmit(event) {
 
   try {
     const client = new ArchwayCrmExtensionClient(state.config);
-    const outcome = describeClipResult(await client.upsertClip(payload));
+    const saved = await client.upsertClip(payload);
+    const outcome = describeClipResult(saved);
+    const record = saved.person || saved.company;
+    if (record?.id && state.config.baseUrl.replace(/\/+$/, '') === DEFAULT_BASE_URL) {
+      link.href = `https://app.crm.archwayai.com/records/${saved.person ? 'person' : 'company'}/${encodeURIComponent(record.id)}`;
+      link.textContent = saved.person ? 'Open contact' : 'Open company';
+      link.classList.remove('hidden');
+    }
     setBanner(submitBanner, outcome.complete ? 'is-success' : 'is-warn', outcome.title, outcome.detail);
     scheduleDuplicateLookup(150);
   } catch (err) {
     const detail = err instanceof ArchwayApiError
-      ? `${err.code}: ${err.message}`
+      ? err.message
       : (err?.message || 'Clip save failed');
     setBanner(submitBanner, 'is-error', 'Save failed', detail);
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = 'Save to Archway CRM';
+    submitBtn.textContent = 'Save contact';
   }
 }
 
@@ -349,6 +367,7 @@ function bindEvents() {
     const panel = $('settings-panel');
     const isHidden = panel.classList.toggle('hidden');
     $('settings-toggle-btn').setAttribute('aria-expanded', String(!isHidden));
+    $('settings-toggle-btn').textContent = 'Settings';
   });
 
   $('save-settings-btn').addEventListener('click', () => {
@@ -378,19 +397,17 @@ function bindEvents() {
     }
   });
 
-  for (const fieldId of ['person-email', 'company-domain', 'person-full-name', 'company-name']) {
+  for (const fieldId of ['person-email', 'company-domain', 'person-first-name', 'person-last-name', 'company-name']) {
     $(fieldId).addEventListener('input', () => scheduleDuplicateLookup(350));
   }
 
+  $('source-web').addEventListener('click', () => setSelectedOriginBucket('website_intent'));
+  $('source-gmail').addEventListener('click', () => setSelectedOriginBucket('gmail_thread'));
+  $('source-linkedin').addEventListener('click', () => {
+    if (!state.originBucket.startsWith('linkedin_')) setSelectedOriginBucket('linkedin_profile_viewer');
+  });
   const bucketGroup = $('origin-bucket-group');
-  if (bucketGroup) {
-    bucketGroup.addEventListener('click', (event) => {
-      const target = event.target?.closest?.('button[data-bucket]');
-      if (!target) return;
-      const nextBucket = target.getAttribute('data-bucket');
-      if (nextBucket) setSelectedOriginBucket(nextBucket);
-    });
-  }
+  bucketGroup.addEventListener('change', () => setSelectedOriginBucket(bucketGroup.value));
 
   $('clipper-form').addEventListener('submit', handleClipSubmit);
 }

@@ -10,7 +10,7 @@ Status: **Prod Preview Ready (Pre-Announcement)**. All engineering, security, cl
 - [x] `agent-pack/archway.manifest.json` hashes verified against `AGENTS.md`, `permissions.json`, `mcp.json`, and `config.json`.
 
 ## Security, Multi-Tenancy & Commercial Eligibility Gates
-- [x] All 89 tenant tables across `sql/0001_init.sql`..`sql/0022_default_deny_agent_principals.sql` enforce `ENABLE` + `FORCE ROW LEVEL SECURITY` scoped to `current_setting('app.org_id', true)`.
+- [x] All 91 tenant tables across `sql/0001_init.sql`..`sql/0026_cadence_dispatch_claims.sql` enforce `ENABLE` + `FORCE ROW LEVEL SECURITY` scoped to `public.archway_org_id()`.
 - [x] Runtime enforces least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`) and refuses superuser/BYPASSRLS roles on startup.
 - [x] Agent principals default to deny (exact-name `allowed_tools` allowlists; writes routed through `/v1/mcp`; `403 AGENT_SCOPED_TO_MCP` on REST writes).
 - [x] Every user/LLM filter compiles exclusively through `crm-kernel` WASM (`0` raw SQL interpolation).

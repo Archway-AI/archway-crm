@@ -45,26 +45,40 @@ assert.equal(CRM_REVENUE_GROUP.holdsPlatformClaims, false);
 
 // 4. Validate agent-pack manifest & files
 const agentManifest = JSON.parse(readFileSync(path.join(ROOT, 'agent-pack/archway.manifest.json'), 'utf8'));
-assert.ok(agentManifest.name || agentManifest.slug || agentManifest.schema);
+assert.equal(agentManifest.schema, 'archway.agent_pack.v1');
 for (const f of ['AGENTS.md', 'permissions.json', 'mcp.json', 'config.json']) {
-  assert.ok(existsSync(path.join(ROOT, 'agent-pack', f)), `missing agent-pack/${f}`);
+  const bytes = readFileSync(path.join(ROOT, 'agent-pack', f));
+  assert.equal(agentManifest.files[f]?.bytes, bytes.length, f);
+  assert.equal(agentManifest.files[f].sha256, 'sha256:' + createHash('sha256').update(bytes).digest('hex'), f);
 }
 
 // 5. Optional live cross-repo verification when sibling archway-flows is built locally
-const siblingFlowsExt = path.resolve(ROOT, '../archway-flows/packages/extensions/dist/index.js');
+const flowsRoot = process.env.ARCHWAY_FLOWS_DIR
+  ? path.resolve(process.env.ARCHWAY_FLOWS_DIR)
+  : path.resolve(ROOT, '../archway-flows');
+const siblingFlowsExt = path.join(flowsRoot, 'packages/extensions/dist/index.js');
+if (process.env.ARCHWAY_FLOWS_DIR !== undefined || process.env.CRM_REQUIRE_FLOWS === '1') {
+  assert.ok(existsSync(siblingFlowsExt), 'Build the paired Flows checkout before running the required Estate checks');
+}
 let siblingChecked = false;
 if (existsSync(siblingFlowsExt)) {
   const { createEstateExtensionRegistry, validateFlowExtensionManifest } = await import(siblingFlowsExt);
   const { simulateFlowDryRun, validateFlowDefinition } = await import(
-    path.resolve(ROOT, '../archway-flows/packages/config/dist/index.js')
+    path.join(flowsRoot, 'packages/config/dist/index.js')
   );
   const { validateFlowWithSchemas } = await import(
-    path.resolve(ROOT, '../archway-flows/packages/kernel-wasm/dist/index.js')
+    path.join(flowsRoot, 'packages/kernel-wasm/dist/index.js')
   );
   const mv = validateFlowExtensionManifest(flowManifest);
   assert.equal(mv.ok, true, JSON.stringify(mv.findings));
-  const reg = createEstateExtensionRegistry();
-  reg.register(flowManifest);
+  const reg = createEstateExtensionRegistry('providers');
+  const sourceManifest = JSON.parse(readFileSync(path.join(flowsRoot, 'packages/extensions/src/manifests/crm.manifest.json'), 'utf8'));
+  assert.deepEqual(sourceManifest, flowManifest, 'Flows must vendor the CRM provider contract exactly');
+  assert.deepEqual(reg.getManifest('crm'), sourceManifest, 'Rebuild Flows extensions after updating provider contracts');
+  // Replace the existing entry atomically. register() rejects duplicate slugs.
+  const { nextSha256 } = reg.replace(flowManifest);
+  assert.equal(nextSha256, mv.manifest_sha256);
+  assert.deepEqual(reg.getManifest('crm'), flowManifest);
   const schemas = reg.exportKernelToolSchemas();
   for (const tpl of templates) {
     assert.equal(validateFlowDefinition(tpl).ok, true, tpl.slug);

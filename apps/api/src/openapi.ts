@@ -17,7 +17,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     info: {
       title: 'Archway CRM API',
       version: '2.5.0',
-      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (62 tables), 57-tool MCP server, cadence lifecycle controls, real-time SSE notifications, durable worker heartbeats and multi-org discovery, live IMAP/SMTP/CalDAV vault runtime, complete custom RBAC enforcement, direct public HMAC call transcript webhooks, SSRF-hardened live web and DNS enrichment, reusable sequence templates, Deal Desk Autopilot, Buyer Deal Room 2.0 with live refresh, live Estate revenue graph signals, Agent Eval Promotion Bench, declarative playbook rules, bounded custom analytics, multi-agent leases, sealed OAuth 2.0 connectors, CPQ, and Action Ledger governance.',
+      summary: 'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics and MCP tools. Organization access is enforced by roles and PostgreSQL 18 FORCE RLS. Governed actions require Action Ledger approval.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers: [
@@ -558,7 +558,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           security: bearerSecurity,
           summary: 'Generate an AI-ready Executive Pipeline Review & Weekly GTM Digest with optional Slack/Discord/webhook dispatch',
           requestBody: jsonBody('Executive digest options', { type: 'object' }),
-          responses: okResponse('Executive GTM digest'),
+          responses: okResponse('Digest with source_incomplete and incomplete_reason for renewals'),
         },
       },
       '/v1/products': {
@@ -983,7 +983,9 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
       },
       '/v1/sequence-templates': {
         get: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'List reusable multi-step sequence templates with live enrollment and reply-rate metrics', responses: okResponse('Sequence templates') },
-        post: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'Create or update a reusable multi-step sequence template (1 to 10 steps)', requestBody: jsonBody('Sequence template', { type: 'object', required: ['slug', 'name', 'steps'] }), responses: okResponse('Saved sequence template') },
+        post: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'Create or update a reusable multi-step sequence template (1 to 10 steps)', requestBody: jsonBody('Sequence template', {
+          type: 'object', required: ['slug', 'name', 'steps'], properties: { slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' } },
+        }), responses: okResponse('Saved sequence template') },
       },
       '/v1/sequence-templates/{slug}': {
         delete: {
@@ -1674,6 +1676,15 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Saved dashboard'),
         },
       },
+      '/v1/reports/dashboards/{slug}/preview-digest': {
+        get: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'Preview a dashboard digest without delivery',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Digest preview'),
+        },
+      },
       '/v1/reports/dashboards/{slug}/send-digest': {
         post: {
           tags: ['Analytics'],
@@ -1907,9 +1918,9 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['GTM Router'],
           security: bearerSecurity,
-          summary: 'Record closed-deal outcome return stroke',
+          summary: 'Record feedback for the current closed deal outcome',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-          responses: okResponse('Deal outcome'),
+          responses: { ...okResponse('Deal outcome'), '409': { description: 'The recorded outcome conflicts with the deal. Move it to the matching closed stage first.' } },
         },
       },
       '/v1/gtm/capture': {
@@ -2005,15 +2016,31 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           tags: ['GTM Router'],
           security: bearerSecurity,
           summary: 'Run daily GTM command sweep',
-          responses: okResponse('Command sweep'),
+          responses: okResponse('Sweep with source_incomplete and incomplete_reason for renewals'),
+        },
+      },
+      '/v1/cadences/preview-batch': {
+        post: {
+          tags: ['Mail'],
+          security: bearerSecurity,
+          summary: 'Preview assignments and obtain template_id and template_revision for enrollment',
+          responses: { ...okResponse('Batch preview'), '409': { description: 'Inactive sequence' } },
         },
       },
       '/v1/cadences/enroll-batch': {
         post: {
           tags: ['Mail'],
           security: bearerSecurity,
-          summary: 'Batch enroll contacts with multi-inbox rotation',
-          responses: okResponse('Batch enrollment'),
+          summary: 'Enroll with multi-inbox rotation using template_id and template_revision from preview-batch',
+          responses: { '201': { description: 'Batch enrollment' }, '409': { description: 'Preview the sequence again' } },
+        },
+      },
+      '/v1/cadences/enroll-reviewed': {
+        post: {
+          tags: ['Mail'],
+          security: bearerSecurity,
+          summary: 'Enroll for step approval using template_id and template_revision from preview-batch',
+          responses: { '201': { description: 'Batch enrollment' }, '409': { description: 'Preview the sequence again' } },
         },
       },
       '/v1/agent/ask/apply-pipeline': {

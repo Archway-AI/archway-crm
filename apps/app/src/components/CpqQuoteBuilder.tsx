@@ -1,10 +1,14 @@
 'use client';
 
+import { Disclosure } from '@archwayai/ui/ui';
+import { Notice } from './Notice';
+import { useDraftNavigation, mayLeaveDraft } from '@/lib/draft-navigation';
 import Link from 'next/link';
 import { useEffect, useId, useMemo, useState } from 'react';
-import { Calculator, Plus, Trash2 } from 'lucide-react';
+import { Trash2 } from 'lucide-react';
 import { formatCurrencyCents } from '@/lib/format';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
+import { PageActions } from '@archwayai/ui/frame';
 
 export interface CatalogProduct {
   id: string;
@@ -59,10 +63,16 @@ interface PricedPreview {
 
 const CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD'] as const;
 
+const currencyNames = new Intl.DisplayNames(['en'], {type:'currency'});
 const CURRENCY_SELECT_OPTIONS: readonly CrmSelectOption[] = CURRENCIES.map((c) => ({
   value: c,
-  label: c,
+  label: `${c === 'USD' ? 'US dollar' : currencyNames.of(c)} (${c})`,
 }));
+
+export function customUnitCents(price: string) {
+  const cents = Math.round(Number(price) * 100);
+  return price.trim() && Number(price) >= 0 && Number.isSafeInteger(cents) ? cents : null;
+}
 
 export function CpqQuoteBuilder({
   dealId,
@@ -70,13 +80,19 @@ export function CpqQuoteBuilder({
   defaultCurrency = 'USD',
   nextVersionNum,
   onCreated,
+  onCheckQuotes,
+  onCancel,
 }: {
   dealId: string;
   dealTitle: string;
   defaultCurrency?: string;
   nextVersionNum: number;
+  onCancel: () => void;
+  onCheckQuotes: () => Promise<Array<Record<string, unknown>>>;
   onCreated: (quote: Record<string, unknown>) => void;
 }) {
+  const [dirty, setDirty] = useState(false);
+  useDraftNavigation(dirty);
   const fieldId = useId();
   const [products, setProducts] = useState<CatalogProduct[]>([]);
   const [priceBooks, setPriceBooks] = useState<CatalogPriceBook[]>([]);
@@ -100,6 +116,9 @@ export function CpqQuoteBuilder({
   const [pricingBusy, setPricingBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState<{title: string; version: number} | null>(null);
+  const [checkingQuotes, setCheckingQuotes] = useState(false);
+  const [checkNotice, setCheckNotice] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -146,7 +165,7 @@ export function CpqQuoteBuilder({
 
   const priceBookOptions = useMemo<CrmSelectOption[]>(
     () => [
-      { value: '', label: 'Standard List Price' },
+      { value: '', label: 'List price' },
       ...priceBooks.map((pb) => ({
         value: pb.slug,
         label: `${pb.name} (${pb.currency})`,
@@ -159,7 +178,7 @@ export function CpqQuoteBuilder({
     () => [
       ...products.map((p) => ({
         value: p.sku,
-        label: `${p.name} (${p.sku})`,
+        label: p.name, hint: formatCurrencyCents(p.default_unit_price_cents, p.currency),
       })),
       { value: '__custom__', label: 'Custom line item...' },
     ],
@@ -167,6 +186,8 @@ export function CpqQuoteBuilder({
   );
 
   useEffect(() => {
+    setPreview(null);
+    setPricingBusy(catalogLines.length > 0);
     if (catalogLines.length === 0) {
       setPreview(null);
       setPreviewError(null);
@@ -199,14 +220,18 @@ export function CpqQuoteBuilder({
           pricing?: PricedPreview;
           error?: { message?: string };
         };
-        if (!res.ok || !json.ok || !json.pricing) {
+        if (controller.signal.aborted) return;
+        if (!res.ok || !json.ok || !json.pricing || !Number.isFinite(json.pricing.total_cents) ||
+            !Array.isArray(json.pricing.line_items) || json.pricing.line_items.length !== catalogLines.length ||
+            json.pricing.line_items.some(line => !line || ![line.unit_price_cents, line.line_subtotal_cents,
+              line.line_total_cents, line.effective_discount_bps].every(Number.isFinite))) {
           setPreview(null);
           setPreviewError(json.error?.message ?? 'Unable to compute CPQ preview (check FX rate for target currency).');
           return;
         }
         setPreview(json.pricing);
       } catch {
-        // Aborted or offline
+        if (!controller.signal.aborted) setPreviewError('Pricing unavailable. Check your connection and try again.');
       } finally {
         if (!controller.signal.aborted) setPricingBusy(false);
       }
@@ -251,7 +276,8 @@ export function CpqQuoteBuilder({
           volume_discount_bps: p.volume_discount_bps,
         });
       } else {
-        const unitCents = Math.max(0, Math.round((Number(line.unitDollars) || 0) * 100));
+        const unitCents = customUnitCents(line.unitDollars);
+        if (unitCents === null) return null;
         const discBps = Math.min(10000, Math.max(0, Math.round((Number(line.extraDiscountPct) || 0) * 100)));
         const sub = unitCents * qty;
         const tot = Math.round((sub * (10000 - discBps)) / 10000);
@@ -302,8 +328,8 @@ export function CpqQuoteBuilder({
     );
   };
 
-  const addLine = () => {
-    const first = products[0];
+  const addLine = (custom: boolean) => {
+    const first = custom ? undefined : products[0];
     setLines((prev) => [
       ...prev,
       first
@@ -323,7 +349,7 @@ export function CpqQuoteBuilder({
             sku: '',
             name: '',
             quantity: 1,
-            unitDollars: '0',
+            unitDollars: '',
             extraDiscountPct: '0',
             billingInterval: 'one_time',
           },
@@ -334,13 +360,40 @@ export function CpqQuoteBuilder({
     setLines((prev) => (prev.length <= 1 ? prev : prev.filter((l) => l.key !== key)));
   };
 
+  const currencySign = /^[A-Z]{3}$/.test(currency)
+    ? new Intl.NumberFormat('en', {style:'currency',currency}).formatToParts(0).find(part=>part.type==='currency')?.value
+    : currency;
+  const blocked = !computedSummary || saving || Boolean(unconfirmed) || pricingBusy || (catalogLines.length > 0 && !preview) || !lines.length;
+  const checkQuotes = async () => {
+    if (!unconfirmed || checkingQuotes) return;
+    setCheckingQuotes(true);
+    setCheckNotice(null);
+    try {
+      const versions = await onCheckQuotes();
+      const possible = versions.find(quote =>
+        Number(quote.version_num) >= unconfirmed.version && quote.title === unconfirmed.title,
+      );
+      if (possible) {
+        setSaveError(`Quote ${String(possible.version_num)} already uses the submitted title. Open Quotes to check its contents before creating another draft.`);
+      } else {
+        setUnconfirmed(null);
+        setSaveError(null);
+        setCheckNotice('Quotes refreshed. No new version matched this draft’s title. You can try saving again.');
+      }
+    } catch {
+      setSaveError('Could not check Quotes. Your draft is still here. Refresh Quotes before trying to save again.');
+    } finally {
+      setCheckingQuotes(false);
+    }
+  };
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (computedSummary.resolvedItems.length === 0) return;
+    if (blocked || computedSummary.resolvedItems.length === 0) return;
     setSaving(true);
     setSaveError(null);
+    setCheckNotice(null);
+    const finalTitle = quoteTitle.trim() || `${dealTitle} · Quote v${nextVersionNum}`;
     try {
-      const finalTitle = quoteTitle.trim() || `${dealTitle} · Quote v${nextVersionNum}`;
       const res = await fetch(`/api/crm/deals/${encodeURIComponent(dealId)}/quotes`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -364,46 +417,42 @@ export function CpqQuoteBuilder({
         line_items?: Array<Record<string, unknown>>;
         error?: { message?: string };
       };
-      if (!res.ok || !json.ok) {
-        setSaveError(json.error?.message ?? `Could not create draft quote (${res.status}).`);
+      if (!res.ok || !json.ok || !json.quote?.id || json.quote.deal_id !== dealId || json.quote.total_cents == null) {
+        if (res.ok || res.status >= 500) setUnconfirmed({title:finalTitle,version:nextVersionNum});
+        setSaveError(json.error?.message === 'Could not reach Archway CRM API.'
+          ? 'Could not reach Archway CRM.'
+          : json.error?.message ?? 'Draft unconfirmed. Check Quotes before trying again.');
         return;
       }
-      const created = json.quote ?? {
-        id: `local-q-${Date.now()}`,
-        version_num: nextVersionNum,
-        title: finalTitle,
-        status: 'draft',
-        total_cents: computedSummary.totalCents,
-        currency,
-        synced_to_deal: true,
-        created_at: new Date().toISOString(),
-      };
-      onCreated({
-        ...created,
-        line_items: json.line_items ?? computedSummary.resolvedItems,
-      });
+      onCreated({ ...json.quote, line_items: json.line_items });
       setQuoteTitle('');
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : 'Network error creating quote.');
+      setUnconfirmed({title:finalTitle,version:nextVersionNum});
+      setSaveError('Draft unconfirmed. Check Quotes before trying again.');
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <form className="crm-card" onSubmit={handleSubmit} style={{ display: 'grid', gap: '0.875rem' }}>
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-        <div>
-          <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-            <Calculator size={14} /> Interactive CPQ Quote Builder
-          </h3>
-        </div>
-        <Link href="/catalog" className="crm-btn crm-btn-ghost crm-btn-sm">
-          Manage Catalog &amp; FX →
-        </Link>
-      </div>
+    <form id={fieldId} className="crm-quote-form" onSubmit={handleSubmit} onChange={() => setDirty(true)}
+      onClick={event => {
+        if ((event.target as Element).closest('[role=option],button[type=button]:not([data-cancel])')) setDirty(true);
+      }}>
+      <PageActions title={`Quote ${nextVersionNum}`} back={{label:dealTitle, href:`/records/deal/${encodeURIComponent(dealId)}?tab=timeline`}}>
+          <button type="submit" form={fieldId} className={blocked ? 'crm-btn' : 'crm-btn crm-btn-primary crm-quote-save'} disabled={blocked}>{saving ? 'Saving…' : 'Save draft'}</button>
 
-      <div style={{ display: 'grid', gap: '0.75rem' }}>
+      </PageActions>
+      <div className="crm-quote-editor">
+        <div className="crm-runs">
+
+      {saveError && !unconfirmed && <p role="alert">{saveError}</p>}
+      {unconfirmed && <Notice error title="Save is unconfirmed." action={<button type="button" className="crm-btn" disabled={checkingQuotes} onClick={() => void checkQuotes()}>
+        {checkingQuotes ? 'Checking…' : 'Check Quotes'}
+      </button>}>Check Quotes for quote {unconfirmed.version} before trying again. {saveError}</Notice>}
+      {checkNotice && <p role="status">{checkNotice}</p>}
+      {previewError && <p role="alert">{previewError}</p>}
+      <div className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
         <div className="crm-form-field">
           <label htmlFor={`${fieldId}-quote-title`} className="crm-form-label">Quote title</label>
           <input
@@ -414,12 +463,12 @@ export function CpqQuoteBuilder({
             onChange={(e) => setQuoteTitle(e.target.value)}
           />
         </div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 7.5rem', gap: '0.75rem' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2,minmax(0, 1fr))', gap: '0.75rem' }}>
           <div className="crm-form-field">
-            <label htmlFor={`${fieldId}-price-book`} className="crm-form-label">Price book</label>
+            <label htmlFor={`${fieldId}-price-book`} className="crm-form-label">Price list</label>
             <CrmSelect
               id={`${fieldId}-price-book`}
-              ariaLabel="Price book"
+              ariaLabel="Price list"
               value={priceBookSlug}
               options={priceBookOptions}
               onChange={setPriceBookSlug}
@@ -434,7 +483,6 @@ export function CpqQuoteBuilder({
               value={currency}
               options={CURRENCY_SELECT_OPTIONS}
               onChange={setCurrency}
-              mono
               align="right"
               style={{ width: '100%' }}
             />
@@ -442,36 +490,32 @@ export function CpqQuoteBuilder({
         </div>
       </div>
 
-      <div style={{ display: 'grid', gap: '0.5rem' }}>
+      <div className="crm-card crm-quote-lines">
+        <table aria-label="Quote lines">
+          <thead>
+            <tr><th>Item</th><th>Qty</th><th>Unit price</th><th>Off %</th><th>Line total</th><th aria-label="Remove" /></tr>
+          </thead>
+          <tbody>
         {lines.map((line, idx) => {
-          const resolved = computedSummary.resolvedItems[idx];
+          const resolved = computedSummary?.resolvedItems[idx];
           return (
-            <div
-              key={line.key}
-              style={{
-                display: 'grid',
-                gap: '0.5rem',
-                minWidth: 0,
-                padding: '0.6875rem 0.75rem',
-                borderRadius: '8px',
-                border: '1px solid var(--ds-line)',
-                backgroundColor: 'var(--ds-subtle)',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', minWidth: 0 }}>
+            <tr key={line.key}>
+              <td>
+              <div className="crm-product-name">
                 {products.length > 0 ? (
                   <CrmSelect
                     ariaLabel={`Line ${idx + 1} catalog SKU`}
-                    size="sm"
+                    size="sm" variant="subtle"
+                    className={line.mode === 'custom' ? 'crm-custom-product' : 'crm-catalog-product'}
                     value={line.mode === 'catalog' ? line.sku : '__custom__'}
                     options={productSkuOptions}
                     onChange={(val) => handleSelectSku(line.key, val)}
-                    style={{ flex: 1, minWidth: 0, width: '100%' }}
+                    style={line.mode === 'custom' ? {width:'1.75rem', padding:0} : {flex:1, minWidth:0, width:'100%', paddingInline:0}}
                   />
                 ) : (
                   <input
                     className="crm-input"
-                    style={{ flex: 1, minWidth: 0, width: '100%', minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
+                    style={{ flex: 1, minWidth: 0, width: '100%', minHeight: 'var(--crm-ctrl-sm)', backgroundColor: 'var(--ds-card)' }}
                     required
                     placeholder="Line item description"
                     value={line.name}
@@ -482,21 +526,11 @@ export function CpqQuoteBuilder({
                     }
                   />
                 )}
-                <button
-                  type="button"
-                  className="crm-btn crm-btn-ghost crm-btn-sm"
-                  disabled={lines.length <= 1}
-                  aria-label="Remove line item"
-                  onClick={() => removeLine(line.key)}
-                >
-                  <Trash2 size={12} />
-                </button>
-              </div>
 
               {products.length > 0 && line.mode === 'custom' && (
                 <input
                   className="crm-input"
-                  style={{ width: '100%', minWidth: 0, minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
+                  style={{ width: '100%', minWidth: 0, minHeight: 'var(--crm-ctrl-sm)', backgroundColor: 'var(--ds-card)' }}
                   required
                   placeholder="Line item description"
                   value={line.name}
@@ -507,16 +541,10 @@ export function CpqQuoteBuilder({
                   }
                 />
               )}
-
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'minmax(0, 0.7fr) minmax(0, 1fr) minmax(0, 0.75fr) minmax(5.5rem, auto)',
-                  gap: '0.5rem',
-                  alignItems: 'end',
-                }}
-              >
-                <div className="crm-form-field">
+              </div>
+              {line.sku && <small className="crm-muted">{line.sku}</small>}
+              </td>
+              <td>
                   <label htmlFor={`${fieldId}-qty-${line.key}`} className="crm-form-label" style={{ fontSize: '0.6875rem' }}>
                     Qty
                   </label>
@@ -524,7 +552,7 @@ export function CpqQuoteBuilder({
                     id={`${fieldId}-qty-${line.key}`}
                     aria-label={`Line ${idx + 1} quantity`}
                     className="crm-input crm-num"
-                    style={{ width: '100%', minWidth: 0, minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem', padding: '0.25rem 0.5rem', backgroundColor: 'var(--ds-card)' }}
+                    style={{ width: '100%', minWidth: 0, minHeight: 'var(--crm-ctrl-sm)', padding: '0.25rem 0.5rem', backgroundColor: 'var(--ds-card)' }}
                     type="number"
                     min="1"
                     value={line.quantity}
@@ -536,43 +564,47 @@ export function CpqQuoteBuilder({
                       )
                     }
                   />
-                </div>
+              </td>
 
-                <div className="crm-form-field">
+              <td>
                   <label htmlFor={`${fieldId}-unit-${line.key}`} className="crm-form-label" style={{ fontSize: '0.6875rem' }}>
-                    Unit ({currency})
+                    Unit price
                   </label>
-                  <input
-                    id={`${fieldId}-unit-${line.key}`}
-                    aria-label={`Line ${idx + 1} unit price`}
-                    className="crm-input crm-num"
-                    style={{ width: '100%', minWidth: 0, minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem', padding: '0.25rem 0.5rem', backgroundColor: 'var(--ds-card)' }}
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    disabled={line.mode === 'catalog' && Boolean(preview)}
-                    value={
-                      line.mode === 'catalog' && resolved
-                        ? (resolved.unit_price_cents / 100).toFixed(2)
-                        : line.unitDollars
-                    }
-                    onChange={(e) =>
-                      setLines((prev) =>
-                        prev.map((l) => (l.key === line.key ? { ...l, unitDollars: e.target.value } : l)),
-                      )
-                    }
-                  />
-                </div>
+                  <div className="crm-unit-price">
+                    <span aria-hidden="true">{currencySign}</span>
+                    <input
+                      id={`${fieldId}-unit-${line.key}`}
+                      aria-label={`Line ${idx + 1} unit price`} aria-description={currency}
+                      className="crm-input crm-num"
+                      style={{ width: '100%', minWidth: 0, minHeight: 'var(--crm-ctrl-sm)', padding: '0.25rem 0.5rem', paddingInlineStart: `calc(.55rem + ${currencySign?.length ?? 0}ch)`, backgroundColor: 'var(--ds-card)' }}
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      required readOnly={line.mode === 'catalog'}
+                      title={line.mode === 'catalog' ? 'Set by the price list' : undefined}
+                      value={
+                        line.mode === 'catalog' && resolved
+                          ? (resolved.unit_price_cents / 100).toFixed(2)
+                          : line.unitDollars
+                      }
+                      onChange={(e) =>
+                        setLines((prev) =>
+                          prev.map((l) => (l.key === line.key ? { ...l, unitDollars: e.target.value } : l)),
+                        )
+                      }
+                    />
+                  </div>
+              </td>
 
-                <div className="crm-form-field">
+              <td>
                   <label htmlFor={`${fieldId}-disc-${line.key}`} className="crm-form-label" style={{ fontSize: '0.6875rem' }}>
-                    Extra %
+                    Extra discount (0–100%)
                   </label>
                   <input
                     id={`${fieldId}-disc-${line.key}`}
                     aria-label={`Line ${idx + 1} extra discount percent`}
                     className="crm-input crm-num"
-                    style={{ width: '100%', minWidth: 0, minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem', padding: '0.25rem 0.5rem', backgroundColor: 'var(--ds-card)' }}
+                    style={{ width: '100%', minWidth: 0, minHeight: 'var(--crm-ctrl-sm)', padding: '0.25rem 0.5rem', backgroundColor: 'var(--ds-card)' }}
                     type="number"
                     min="0"
                     max="100"
@@ -586,55 +618,62 @@ export function CpqQuoteBuilder({
                       )
                     }
                   />
-                </div>
+              </td>
 
-                <div style={{ textAlign: 'right', paddingBottom: '0.25rem' }}>
-                  <div className="crm-num" style={{ fontSize: '0.8125rem', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                    {formatCurrencyCents(resolved?.line_total_cents ?? 0, currency)}
+              <td style={{textAlign:"right"}}>
+                  <div className="crm-num" style={{ whiteSpace: 'nowrap' }}>
+                    {(line.mode === 'catalog' && !preview) || resolved?.line_total_cents == null ? '—' : formatCurrencyCents(resolved.line_total_cents, currency, true)}
                   </div>
-                  {Boolean(resolved?.volume_discount_bps) && (
-                    <div className="crm-num" style={{ fontSize: '0.6875rem', color: 'var(--ds-success)', whiteSpace: 'nowrap' }}>
-                      -{(resolved!.volume_discount_bps! / 100).toFixed(1)}% tier
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
+              </td>
+              <td>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-ghost crm-btn-sm"
+                  disabled={lines.length <= 1}
+                  aria-label="Remove line item"
+                  onClick={() => removeLine(line.key)}
+                >
+                  <Trash2 size={12} />
+                </button>
+              </td>
+            </tr>
           );
         })}
+          </tbody>
+        </table>
       </div>
 
-      {previewError && (
-        <div className="crm-gate-callout" style={{ padding: '0.5rem 0.75rem', fontSize: '0.75rem' }}>
-          {previewError}
+      <div className="crm-panel-buttons">
+        {products.length > 0 && <button type="button" className="crm-btn" onClick={() => addLine(false)}>+ Add a product</button>}
+        <button type="button" className="crm-btn crm-btn-ghost" onClick={() => addLine(true)}>Add your own line</button>
+      </div>
         </div>
-      )}
-      {saveError && (
-        <div className="crm-gate-callout" style={{ padding: '0.5rem 0.75rem', fontSize: '0.75rem' }}>
-          {saveError}
-        </div>
-      )}
-
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', paddingTop: '0.25rem', borderTop: '1px solid var(--ds-line)' }}>
-        <button type="button" className="crm-btn crm-btn-sm" onClick={addLine}>
-          <Plus size={12} /> Add Line Item
-        </button>
-
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.875rem' }}>
-          <div style={{ textAlign: 'right', fontSize: '0.75rem' }}>
-            {computedSummary.savingsCents > 0 && (
-              <div style={{ color: 'var(--ds-success)' }} className="crm-num">
-                Savings −{formatCurrencyCents(computedSummary.savingsCents, currency)}
-              </div>
-            )}
-            <div style={{ fontWeight: 600, fontSize: '0.9375rem' }} className="crm-num">
-              {pricingBusy ? 'Pricing...' : formatCurrencyCents(computedSummary.totalCents, currency)}
-            </div>
-          </div>
-          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={saving || Boolean(previewError)}>
-            <Plus size={13} /> {saving ? 'Creating...' : `Create Quote v${nextVersionNum}`}
-          </button>
-        </div>
+        <aside className="crm-runs">
+          <section className="crm-card"><strong>Total</strong>
+          {computedSummary && (!catalogLines.length || preview) && <dl className="crm-plain-facts">
+            <dt>At list price</dt><dd>{formatCurrencyCents(computedSummary.subtotalCents, currency, true)}</dd>
+            <dt>Discount{computedSummary.subtotalCents > 0 && `, ${Number((100 * computedSummary.savingsCents / computedSummary.subtotalCents).toFixed(2))}%`}</dt><dd>{computedSummary.savingsCents > 0 && '−'}{formatCurrencyCents(computedSummary.savingsCents, currency, true)}</dd>
+          </dl>}
+        <div className="crm-section-head"><span className="crm-help">Quote total</span><strong aria-live="polite">
+          {computedSummary && (!catalogLines.length || preview) ? formatCurrencyCents(computedSummary.totalCents, currency, true) :
+            pricingBusy ? 'Checking prices…' : 'Total unavailable'}
+        </strong></div>
+          </section>
+          <section className="crm-card"><strong>Approval</strong>
+            <p className="crm-help">Saving updates the deal amount and currency. It sends no email. Earlier links still show their original quote until they expire.</p>
+            <p className="crm-help">Save draft does not send the quote for approval. Review this version in Quotes when it’s ready.</p>
+          </section>
+          <section className="crm-card"><strong><Link href="/catalog" title="Prices and exchange rates">Volume prices</Link></strong>
+            {products.filter(product => lines.some(line => line.mode==='catalog' && line.sku===product.sku))
+              .map(product => product.volume_tiers_json?.map(tier =>
+                <div className="crm-volume-tier" key={product.id+':'+tier.min_qty}>
+                  <span>{product.name}, {tier.min_qty} or more</span>
+                  <span>{tier.discount_bps / 100}% off</span>
+                </div>))}
+          </section>
+          <Disclosure summary="More"><button type="button" data-cancel className="crm-btn crm-btn-ghost" disabled={saving}
+            onClick={() => { if (mayLeaveDraft()) onCancel(); }}>Discard draft</button></Disclosure>
+        </aside>
       </div>
     </form>
   );

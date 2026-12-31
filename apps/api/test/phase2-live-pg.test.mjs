@@ -7,6 +7,7 @@ import {
   assertNonPrivilegedRuntimeRole,
   createCrmPool,
   CrmRepository,
+  withOrgTx,
 } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
 import { createCrmApp } from '../dist/app.js';
@@ -272,6 +273,16 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(acceptRoom.json.quote.status, 'accepted');
     assert.ok(events.emitted.some((e) => e.event.event_name === 'crm_deal_won'));
 
+    const rooms = await api('GET', '/v1/portals/tokens?kind=quote_room');
+    const issued = rooms.json.portals.find(row => row.id === quoteTok.json.portal.id);
+    assert.equal(issued.quote_title, getRoom.json.quote.title);
+    assert.equal(issued.version_num, getRoom.json.quote.version_num);
+    assert.equal(issued.company_name, getRoom.json.company?.name ?? null);
+    const revokeRoom = await api('DELETE', `/v1/portals/tokens/${issued.id}`);
+    assert.equal(revokeRoom.json.revoked, true);
+    const closed = await api('GET', `/v1/public/quotes/${rawQuoteToken}`, undefined, { unauth: true });
+    assert.equal(closed.status, 404);
+
     // Public B2B Lead Application Form -> deterministic routing + Lane 2 auto-reply
     const formTok = await api('POST', '/v1/portals/tokens', {
       kind: 'lead_form',
@@ -409,6 +420,14 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(saasLeadSubmit.status, 201, `Expected 201 for SaaS demo lead submit: ${JSON.stringify(saasLeadSubmit.json)}`);
     assert.equal(saasLeadSubmit.json.qualification_queued, true);
     assert.equal('qualification_grade' in saasLeadSubmit.json, false);
+    const formEvents = events.emitted.map(e => e.event)
+      .filter(e => e.properties.person_id === saasLeadSubmit.json.person_id);
+    const assignment = formEvents.find(e => e.event_name === 'crm_lead_routed');
+    assert.equal(assignment.properties.assigned_owner_id, saasLeadSubmit.json.assigned_owner_id);
+    assert.equal('utm_campaign' in assignment.properties, false);
+    const context = formEvents.find(e => e.event_name === 'crm_lead_form_context_v1');
+    assert.equal(context.properties.utm_campaign, 'q1_revops');
+    assert.equal(context.properties.occurred_at, assignment.properties.occurred_at);
     assert.ok(String(saasLeadSubmit.json.booking_handoff_url).includes('email=elena%40velocitycloud.io'));
 
     const proposals = await api('GET', '/v1/agent-proposals');
@@ -663,7 +682,8 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
       dispatch_webhooks: true,
     });
     assert.equal(execDigest.status, 200, `Expected 200 generating executive digest: ${JSON.stringify(execDigest.json)}`);
-    assert.equal(execDigest.json.webhooks_dispatched, true);
+    assert.equal(execDigest.json.webhooks_dispatched, false);
+    assert.equal(execDigest.json.webhook_status, 'unconfirmed');
     assert.ok(String(execDigest.json.digest.headline).includes('2026-Q4'));
     assert.ok(execDigest.json.digest.kpis.hot_intent_signals >= 1);
     assert.ok(execDigest.json.digest.kpis.grade_a_leads >= 1);
@@ -779,6 +799,80 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(renewalsRes.status, 200, `Expected 200 loading renewal radar: ${JSON.stringify(renewalsRes.json)}`);
     assert.ok(renewalsRes.json.renewals.active_arr_cents > 0);
     assert.ok(renewalsRes.json.renewals.implied_mrr_cents > 0);
+
+    for (const limit of ['companies', 'deals']) {
+      await t.test(`renewal totals stay available at the ${limit} limit and warn on overflow`, async () => {
+        const orgId = `p2_renewal_${limit}_${Date.now()}`;
+        const read = async () => {
+          const res = await api('GET', '/v1/analytics/renewals', undefined, { orgId });
+          assert.equal(res.status, 200);
+          return res.json.renewals;
+        };
+        await withOrgTx(appPool, orgId, async client => {
+          await client.query(`INSERT INTO crm_companies (org_id, name, arr_cents, currency)
+            SELECT $1, 'Customer ' || i, 10000, 'USD' FROM generate_series(1, 200) i`, [orgId]);
+          if (limit === 'deals') {
+            await client.query(`INSERT INTO crm_deals (org_id, title, amount_cents, currency)
+              SELECT $1, 'Renewal ' || i, 10000, 'USD' FROM generate_series(1, 300) i`, [orgId]);
+          }
+        });
+        const complete = await read();
+        assert.equal(complete.active_arr_cents, 2_000_000);
+        assert.equal(complete.net_dollar_retention_bps, 10_000);
+        assert.equal(complete.renewal_pipeline_cents, limit === 'deals' ? 3_000_000 : 0);
+
+        await withOrgTx(appPool, orgId, async client => {
+          if (limit === 'companies') {
+            await client.query(`WITH extra AS (
+              INSERT INTO crm_companies (org_id, name, arr_cents, currency)
+              VALUES ($1, 'Customer 201', 0, 'EUR') RETURNING id
+            )
+            INSERT INTO crm_deals (org_id, company_id, title, status, amount_cents, currency)
+            SELECT $1, id, 'Annual renewal', 'won', 10000, 'EUR' FROM extra`, [orgId]);
+          } else {
+            await client.query(`INSERT INTO crm_deals (org_id, title, amount_cents, currency, updated_at)
+              VALUES ($1, 'Renewal 301', 10000, 'EUR', now() - interval '1 day')`, [orgId]);
+          }
+        });
+        const incomplete = await read();
+        assert.equal(incomplete.active_arr_cents, null);
+        assert.equal(incomplete.renewal_pipeline_cents, null);
+        assert.equal(incomplete.net_dollar_retention_bps, null);
+        assert.equal(incomplete.retention_unavailable_reason, 'Incomplete company or deal data');
+      });
+    }
+
+    await t.test('the digest and sweep warn when a renewal falls beyond the deal sample', async () => {
+      const orgId = 'p2_renewal_reports';
+      const reports = async () => {
+        const digest = await api('POST', '/v1/reports/executive-digest', {}, { orgId });
+        const sweep = await api('POST', '/v1/gtm/command-sweep', { dry_run: true }, { orgId });
+        assert.equal(digest.status, 200);
+        assert.equal(sweep.status, 200);
+        return [digest.json.digest, sweep.json.sweep];
+      };
+      await withOrgTx(appPool, orgId, client => client.query(
+        `INSERT INTO public.crm_deals (org_id, title, amount_cents, currency, close_date, updated_at)
+         VALUES ($1, 'Annual renewal', 5000, 'USD', current_date + 9, now() - interval '1 day')`, [orgId],
+      ));
+      const [digest, sweep] = await reports();
+      assert.equal(digest.source_incomplete, false);
+      assert.equal(sweep.source_incomplete, false);
+      assert.equal(digest.kpis.upcoming_renewals_90d, 1);
+      assert.equal(sweep.counts.renewals_upcoming_90d, 1);
+      assert.doesNotMatch(digest.markdown + JSON.stringify(sweep.top_actions), /partial|sample limit/i);
+      await withOrgTx(appPool, orgId, client => client.query(
+        `INSERT INTO public.crm_deals (org_id, title, amount_cents, currency)
+         SELECT $1, 'New sale ' || i, 10000, 'USD' FROM generate_series(1, 300) i`, [orgId],
+      ));
+      const [partialDigest, partialSweep] = await reports();
+      assert.equal(partialDigest.source_incomplete, true);
+      assert.equal(partialSweep.source_incomplete, true);
+      assert.equal(partialDigest.kpis.upcoming_renewals_90d, 0);
+      assert.equal(partialSweep.counts.renewals_upcoming_90d, 0);
+      assert.match(partialDigest.markdown, /renewal counts are partial.*sample limit/i);
+      assert.match(JSON.stringify(partialSweep.top_actions), /renewal counts are partial.*sample limit/i);
+    });
 
     const queueRenewals = await api('POST', '/v1/renewals/queue-proposals', { max_days: 90, max_count: 3 });
     assert.equal(queueRenewals.status, 200, `Expected 200 queueing renewal proposals: ${JSON.stringify(queueRenewals.json)}`);
@@ -946,9 +1040,19 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(secondCap.json.router.motion_lane, 'HIGH');
     assert.equal(secondCap.json.router.promoted, true);
     assert.equal(secondCap.json.proposal_queued, true);
+    const scored = events.emitted.find(({ event }) =>
+      event.event_name === 'crm_lead_scored_v1' && event.properties.person_id === secondCap.json.person.id);
+    assert.equal(scored.event.properties.simulated, false);
+    assert.equal(scored.event.properties.score, secondCap.json.router.total_score);
 
-    // 4-Field Closed-Deal Return Stroke on an existing deal
-    const outcomeRes = await api('POST', `/v1/deals/${dealId}/outcome`, {
+    // Outcome feedback must agree with the closed pipeline state.
+    const lossDeal = await api('POST', '/v1/objects/deal/records', {
+      title: 'Closed lost opportunity', stage_slug: 'closed_lost', status: 'lost',
+    });
+    assert.equal(lossDeal.status, 201);
+    const lossId = lossDeal.json.record.id;
+    assert.equal((await api('POST', `/v1/deals/${lossId}/outcome`, { deal_outcome: 'won' })).status, 409);
+    const outcomeRes = await api('POST', `/v1/deals/${lossId}/outcome`, {
       deal_outcome: 'lost',
       reason_for_loss: 'Buyer locked into a 2-year Salesforce renewal until Q4 2027.',
       origin_bucket: 'linkedin_dm',
@@ -970,6 +1074,42 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
       ),
     );
 
+    // Active rows beyond all three former sample limits must contribute to the same report.
+    const largeOrg = `gtm_${Date.now()}`;
+    await withOrgTx(appPool, largeOrg, async client => {
+      await client.query(`INSERT INTO crm_companies (org_id, name, custom_fields)
+        SELECT $1, 'Firm ' || i, '{"origin_bucket":"referral"}'::jsonb FROM generate_series(1,301) i`, [largeOrg]);
+      await client.query(`INSERT INTO crm_people (org_id, company_id)
+        SELECT $1, id FROM crm_companies ORDER BY name`, [largeOrg]);
+      await client.query(`INSERT INTO crm_people (org_id) SELECT $1 FROM generate_series(1,200)`, [largeOrg]);
+      await client.query(`INSERT INTO crm_deals (org_id, title, status, currency, amount_cents)
+        SELECT $1, 'Sale ' || i, 'won', 'EUR', 1000 FROM generate_series(1,401) i`, [largeOrg]);
+      await client.query(`INSERT INTO crm_fx_rates (org_id, from_currency, to_currency, rate_micros)
+        VALUES ($1,'EUR','USD',1200000)`, [largeOrg]);
+    });
+    const full = await api('GET', '/v1/analytics/origin-buckets', undefined, { orgId: largeOrg });
+    assert.equal(full.status, 200, JSON.stringify(full.json));
+    const { totals, buckets } = full.json.origin_buckets;
+    assert.equal(totals.total_leads, 501);
+    assert.equal(buckets.find(b => b.bucket === 'referral').leads_count, 301);
+    assert.equal(totals.total_won_deals, 401);
+    assert.equal(totals.total_won_revenue_cents, 401 * 1200);
+
+    // Only deals with the same status contribute to a monetary measure.
+    const mixedOrg = 'org_p2_mixed_revenue';
+    await withOrgTx(appPool, mixedOrg, client => client.query(
+      `INSERT INTO crm_deals (org_id, title, status, currency, amount_cents, probability_bps)
+       VALUES ($1, 'First', 'open', 'GBP', 5000, 2000), ($1, 'Second', 'open', 'USD', 10000, 5000),
+              ($1, 'Third', 'won', 'GBP', 700, 10000)`, [mixedOrg],
+    ));
+    const mixedRevenue = await api('GET', '/v1/analytics/revenue', undefined, { orgId: mixedOrg });
+    assert.equal(mixedRevenue.status, 200);
+    const mixedMeasures = mixedRevenue.json.measures;
+    assert.equal(mixedMeasures.deals_created, 3);
+    assert.equal(mixedMeasures.open_pipeline_cents, null);
+    assert.equal(mixedMeasures.weighted_pipeline_cents, null);
+    assert.equal(mixedMeasures.closed_won_revenue_cents, 700);
+
     // 5g. Wave R: Closed-Lost Revival Radar, Revival Proposal Queue & Zero-PII Evidence Drop under FORCE RLS
     const revivalComp = await api('POST', '/v1/objects/company/records', {
       name: 'Revival Window Co',
@@ -978,6 +1118,7 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(revivalComp.status, 201);
     const revivalDeal = await api('POST', '/v1/objects/deal/records', {
       title: 'Revival Window Enterprise Pilot',
+      stage_slug: 'closed_lost', status: 'lost',
       company_id: revivalComp.json.record.id,
       amount_cents: 4_500_000,
     });
@@ -1078,6 +1219,10 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(simRes.json.promoted, true);
     assert.equal(simRes.json.proposal_queued, true);
     assert.equal(simRes.json.steps.length, 3);
+    assert.equal(simRes.json.notification_status, 'dispatched');
+    assert.ok(events.emitted.some(({ event }) =>
+      event.event_name === 'crm_lead_scored_v1' && event.properties.person_id === simRes.json.person_id &&
+      event.properties.simulated === true));
 
     // 5j. Wave U: Multi-Inbox Sequence Rotation, Morning GTM Command Sweep & Unified Executive Digest under FORCE RLS
     const mbRotA = await api('POST', '/v1/mailboxes', {
@@ -1122,7 +1267,22 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(rotP1.status, 201);
     assert.equal(rotP2.status, 201);
 
+    const preview = await api('POST', '/v1/cadences/preview-batch', {
+      sequence_slug: 'wave_u_rotation_test',
+      person_ids: [rotP1.json.record.id, rotP2.json.record.id],
+    });
+    assert.equal(preview.status, 200);
+    assert.deepEqual(new Set(preview.json.assigned), new Set([rotP1.json.record.id, rotP2.json.record.id]));
+
+    const confirmation = {
+      template_id: preview.json.template_id,
+      template_revision: preview.json.template_revision,
+    };
+    assert.equal(confirmation.template_id, seqTpl.json.template.id);
+    assert.ok(confirmation.template_revision);
+
     const batchEnroll = await api('POST', '/v1/cadences/enroll-batch', {
+      ...confirmation,
       sequence_slug: 'wave_u_rotation_test',
       person_ids: [rotP1.json.record.id, rotP2.json.record.id],
     });
@@ -1135,6 +1295,7 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     );
 
     const batchReplay = await api('POST', '/v1/cadences/enroll-batch', {
+      ...confirmation,
       sequence_slug: 'wave_u_rotation_test',
       person_ids: [rotP1.json.record.id],
     });
@@ -1156,6 +1317,243 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(waveUExecDigest.status, 200, `Expected 200 generating unified executive digest: ${JSON.stringify(waveUExecDigest.json)}`);
     assert.ok(waveUExecDigest.json.digest.gtm_command_center.single_threaded_deals >= 1);
     assert.match(waveUExecDigest.json.digest.markdown, /GTM Command Center/);
+
+    await withOrgTx(appPool, 'org_p2_a', async client => {
+      await client.query("UPDATE public.crm_cadence_runs SET status = 'paused' WHERE id = $1", [batchEnroll.json.enrolled[1].run_id]);
+      await client.query(
+        `INSERT INTO public.crm_cadence_runs (org_id, cadence_slug, mailbox_id, person_id, status, started_by, started_at)
+         SELECT org_id, 'unrelated', mailbox_id, person_id, 'completed', started_by, started_at + interval '1 day'
+         FROM public.crm_cadence_runs CROSS JOIN generate_series(1, 101) WHERE id = $1`,
+        [batchEnroll.json.enrolled[0].run_id],
+      );
+    });
+    for (const endpoint of ['preview-batch', 'enroll-reviewed']) {
+      const older = await api('POST', '/v1/cadences/' + endpoint, {
+        ...confirmation, sequence_slug: 'wave_u_rotation_test',
+        person_ids: [rotP1.json.record.id, rotP2.json.record.id],
+      });
+      assert.equal(older.status, endpoint === 'preview-batch' ? 200 : 201);
+      assert.deepEqual(older.json.skipped.map(row => row.reason), ['ALREADY_ENROLLED', 'ALREADY_ENROLLED']);
+    }
+
+    await t.test('replayed automation and MCP calls leave one open run each', async t => {
+      const person = rotP1.json.record.id;
+      const trigger = 'crm_test_enroll';
+      const title = 'Enrollment replay processed';
+      const rule = await api('POST', '/v1/playbook-rules', {
+        slug: 'rule_replay', name: 'Enrollment replay', trigger_event: trigger,
+        actions_json: [
+          { type: 'enroll_cadence', cadence_slug: 'rule_intro' },
+          { type: 'create_task', title },
+        ],
+      });
+      assert.equal(rule.status, 201);
+      for (const count of [1, 2]) {
+        await events.emit('org_p2_a', trigger, { person_id: person });
+        await t.waitFor(async () => {
+          const tasks = await withOrgTx(appPool, 'org_p2_a', client =>
+            client.query('SELECT id FROM public.crm_tasks WHERE title = $1', [title]));
+          assert.equal(tasks.rowCount, count);
+        }, { timeout: 5000 });
+      }
+
+      const enroll = id => api('POST', '/v1/mcp', {
+        jsonrpc: '2.0', id, method: 'tools/call',
+        params: { name: 'crm_enroll_cadence', arguments: {
+          person_id: person, mailbox_id: mbRotA.json.mailbox.id, cadence_slug: 'mcp_intro',
+          steps: [{ subject: 'Welcome', body_text: 'Hello.' }],
+        } },
+      });
+      const first = await enroll(1);
+      assert.equal(first.status, 200);
+      assert.equal(first.json.result.structuredContent.run.cadence_slug, 'mcp_intro');
+      const replay = await enroll(2);
+      assert.equal(replay.status, 200);
+      assert.equal(replay.json.result.isError, true);
+      assert.equal(JSON.parse(replay.json.result.content[0].text).code, 'ALREADY_ENROLLED');
+      const open = await withOrgTx(appPool, 'org_p2_a', client => client.query(
+        `SELECT cadence_slug FROM public.crm_cadence_runs
+         WHERE person_id = $1 AND cadence_slug IN ('rule_intro', 'mcp_intro')
+           AND status IN ('active', 'paused') ORDER BY cadence_slug`, [person],
+      ));
+      assert.deepEqual(open.rows.map(row => row.cadence_slug), ['mcp_intro', 'rule_intro']);
+    });
+
+    await t.test('Inbox, Directory and batch share a locked template and one open run per person', async () => {
+      const template = {
+        slug: 'intro_', name: 'Intro',
+        steps: [{ delay_days: 0, subject: 'Welcome', body_template: 'Hello.' }],
+      };
+      const save = async fields => {
+        const result = await api('POST', '/v1/sequence-templates', { ...template, ...fields });
+        assert.equal(result.status, 201);
+        return result.json.template;
+      };
+      const original = await save({});
+      const inbox = await api('GET', '/v1/inbox/bootstrap');
+      assert.equal(inbox.status, 200);
+      const selected = inbox.json.sequence_templates.find(row => row.id === original.id);
+      assert.ok(selected.template_revision);
+      const saved = {
+        sequence_slug: selected.slug, template_id: selected.id, template_revision: selected.template_revision,
+      };
+      const single = (person, fields = {}) => api('POST', '/v1/cadences/enroll', {
+        ...saved, mailbox_id: mbRotA.json.mailbox.id, person_id: person.id, ...fields,
+      });
+      const batch = person => api('POST', '/v1/cadences/enroll-batch', { ...saved, person_ids: [person.id] });
+      const first = rotP1.json.record;
+      const second = rotP2.json.record;
+      const directory = await single(first, { cadence_slug: 'intro' });
+      assert.equal(directory.status, 201);
+      assert.equal(directory.json.run.cadence_slug, 'intro_');
+      const retry = await single(first);
+      assert.equal(retry.status, 409);
+      assert.equal(retry.json.error.code, 'ALREADY_ENROLLED');
+      const replay = await batch(first);
+      assert.equal(replay.status, 201);
+      assert.equal(replay.json.enrolled_count, 0);
+      assert.equal(replay.json.skipped[0].reason, 'ALREADY_ENROLLED');
+
+      const [one, many] = await Promise.all([single(second, { cadence_slug: 'intro' }), batch(second)]);
+      assert.equal(many.status, 201);
+      if (one.status === 201) {
+        assert.equal(one.json.run.cadence_slug, 'intro_');
+        assert.equal(many.json.enrolled_count, 0);
+        assert.equal(many.json.skipped[0].reason, 'ALREADY_ENROLLED');
+      } else {
+        assert.equal(one.status, 409);
+        assert.equal(one.json.error.code, 'ALREADY_ENROLLED');
+        assert.equal(many.json.enrolled_count, 1);
+      }
+
+      const rejectStale = async () => {
+        const result = await single(first);
+        assert.equal(result.status, 409);
+        assert.equal(result.json.error.code, 'CADENCE_TEMPLATE_CHANGED');
+      };
+      for (const fields of [
+        { steps: [{ ...template.steps[0], subject: 'Changed' }] }, { status: 'paused' }, { status: 'archived' },
+      ]) {
+        await save(fields);
+        await rejectStale();
+      }
+      assert.equal((await api('DELETE', '/v1/sequence-templates/intro_')).status, 200);
+      await rejectStale();
+      assert.notEqual((await save({})).id, selected.id);
+      await rejectStale();
+
+      const open = await withOrgTx(appPool, 'org_p2_a', client => client.query(
+        `SELECT person_id, cadence_slug FROM public.crm_cadence_runs
+         WHERE cadence_slug IN ('intro', 'intro_') AND status IN ('active', 'paused') ORDER BY person_id`,
+      ));
+      assert.deepEqual(open.rows, [first.id, second.id].sort().map(person_id => ({ person_id, cadence_slug: 'intro_' })));
+    });
+
+    await t.test('historical active and paused enrollments block single and batch duplicates', async () => {
+      const people = [];
+      for (const status of ['active', 'paused']) {
+        const res = await api('POST', '/v1/objects/person/records', { first_name: status, email: status + '@legacy.example' });
+        assert.equal(res.status, 201);
+        people.push(res.json.record.id);
+      }
+      const save = async (slug, status = 'active') => {
+        const res = await api('POST', '/v1/sequence-templates', {
+          slug, status, name: slug, steps: [{ delay_days: 0, subject: 'Welcome', body_template: 'Hello.' }],
+        });
+        assert.equal(res.status, 201);
+      };
+      const seed = alias => withOrgTx(appPool, 'org_p2_a', client => client.query(
+        `INSERT INTO public.crm_cadence_runs (org_id, cadence_slug, mailbox_id, person_id, status, started_by)
+         VALUES ('org_p2_a', $1, $2, $3, 'active', 'alice'), ('org_p2_a', $1, $2, $4, 'paused', 'alice')`,
+        [alias, mbRotA.json.mailbox.id, ...people],
+      ));
+      const blocked = async (sequence_slug, reason) => {
+        const preview = await api('POST', '/v1/cadences/preview-batch', { sequence_slug, person_ids: people });
+        assert.equal(preview.status, 200);
+        assert.deepEqual(preview.json.assigned, []);
+        assert.deepEqual(preview.json.skipped.map(row => row.reason), [reason, reason]);
+        const { template_id, template_revision } = preview.json;
+        const saved = { sequence_slug, template_id, template_revision };
+        for (const person_id of people) {
+          const single = await api('POST', '/v1/cadences/enroll', { ...saved, person_id, mailbox_id: mbRotA.json.mailbox.id });
+          assert.equal(single.status, 409);
+          assert.equal(single.json.error.code, reason);
+        }
+        for (const endpoint of ['enroll-batch', 'enroll-reviewed']) {
+          const batch = await api('POST', '/v1/cadences/' + endpoint, { ...saved, person_ids: people });
+          assert.equal(batch.status, 201);
+          assert.equal(batch.json.enrolled_count, 0);
+          assert.deepEqual(batch.json.skipped.map(row => row.reason), [reason, reason]);
+        }
+      };
+      await seed('intro');
+      await blocked('intro_', 'ALREADY_ENROLLED');
+      const long = 'a'.repeat(63);
+      await save(long);
+      await seed(long.slice(0, 62));
+      await blocked(long, 'ALREADY_ENROLLED');
+      await save('intro', 'archived');
+      await blocked('intro_', 'CADENCE_LEGACY_ALIAS_AMBIGUOUS');
+      await save(long.slice(0, 62) + 'b', 'paused');
+      await blocked(long, 'CADENCE_LEGACY_ALIAS_AMBIGUOUS');
+      const stored = await withOrgTx(appPool, 'org_p2_a', client => client.query(
+        'SELECT cadence_slug FROM public.crm_cadence_runs WHERE person_id = ANY($1::uuid[]) ORDER BY cadence_slug', [people],
+      ));
+      assert.deepEqual(stored.rows.map(row => row.cadence_slug), [long.slice(0, 62), long.slice(0, 62), 'intro', 'intro']);
+    });
+
+    await t.test('concurrent detached requests create one open run until it completes', async () => {
+      const person = rotP1.json.record.id;
+      const enroll = person_id => api('POST', '/v1/cadences/enroll', {
+        person_id, mailbox_id: mbRotA.json.mailbox.id, cadence_slug: 'detached_intro',
+        steps: [{ subject: 'Hi', body_text: 'Welcome.' }],
+      });
+      const attempts = await Promise.all([enroll(person), enroll(person.toUpperCase())]);
+      assert.deepEqual(attempts.map(row => row.status).sort(), [201, 409]);
+      assert.equal(attempts.find(row => row.status === 409).json.error.code, 'ALREADY_ENROLLED');
+      const run = attempts.find(row => row.status === 201).json.run;
+      const changeStatus = status => withOrgTx(appPool, 'org_p2_a', client => client.query(
+        'UPDATE public.crm_cadence_runs SET status = $1 WHERE id = $2', [status, run.id],
+      ));
+      await changeStatus('paused');
+      const replay = await enroll(person);
+      assert.equal(replay.status, 409);
+      assert.equal(replay.json.error.code, 'ALREADY_ENROLLED');
+      assert.equal((await enroll(rotP2.json.record.id)).status, 201);
+      await changeStatus('completed');
+      assert.equal((await enroll(person)).status, 201);
+      const stored = await withOrgTx(appPool, 'org_p2_a', client => client.query(
+        `SELECT status FROM public.crm_cadence_runs
+         WHERE person_id = $1 AND cadence_slug = 'detached_intro' ORDER BY status`, [person],
+      ));
+      assert.deepEqual(stored.rows.map(row => row.status), ['active', 'completed']);
+    });
+
+    await t.test('hyphenated templates cannot be created, updated, previewed or enrolled', async () => {
+      const template = {
+        slug: 'intro-test', name: 'Legacy intro', steps: [{ delay_days: 0, subject: 'Hi', body_template: 'Hello' }],
+      };
+      const reject = async (path, body) => {
+        const res = await api('POST', path, body);
+        assert.equal(res.status, 422);
+        assert.equal(res.json.error.code, 'INVALID_CADENCE_SLUG');
+      };
+      await reject('/v1/sequence-templates', template);
+      await withOrgTx(appPool, 'org_p2_a', client => client.query(
+        `INSERT INTO public.crm_sequence_templates (org_id, slug, name, steps_json, created_by)
+         VALUES ('org_p2_a', $1, $2, $3, 'alice')`,
+        [template.slug, template.name, JSON.stringify(template.steps)],
+      ));
+      await reject('/v1/sequence-templates', { ...template, name: 'Changed' });
+      const catalog = await api('GET', '/v1/sequence-templates');
+      const legacy = catalog.json.templates.find(row => row.slug === template.slug);
+      assert.equal(legacy.name, template.name);
+      const saved = { sequence_slug: legacy.slug, template_id: legacy.id, template_revision: legacy.template_revision };
+      for (const endpoint of ['preview-batch', 'enroll-batch', 'enroll-reviewed']) {
+        await reject('/v1/cadences/' + endpoint, { ...saved, person_ids: [rotP1.json.record.id] });
+      }
+      await reject('/v1/cadences/enroll', { ...saved, person_id: rotP1.json.record.id, mailbox_id: mbRotA.json.mailbox.id });
+    });
 
     // 5k. Wave V: Capture Idempotency (HTTP + Durable Postgres submission_id), Consumer-Domain Hygiene & Execution-Time Commercial Eligibility Interlock
     const idemKey = 'wave-v-capture-idem-001';
@@ -1243,6 +1641,7 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(escTicket.status, 200, `Expected 200 syncing urgent Helpdesk escalation: ${JSON.stringify(escTicket.json)}`);
 
     const guardBatch = await api('POST', '/v1/cadences/enroll-batch', {
+      ...confirmation,
       sequence_slug: 'wave_u_rotation_test',
       person_ids: [custPerson.json.record.id, escPerson.json.record.id],
     });
@@ -1266,12 +1665,16 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
       company_id: convComp.json.record.id,
     });
     assert.equal(convPerson.status, 201);
-    const convEnroll = await api('POST', '/v1/cadences/enroll-batch', {
+    const enrollConverted = () => api('POST', '/v1/cadences/enroll-batch', {
+      ...confirmation,
       sequence_slug: 'wave_u_rotation_test',
       person_ids: [convPerson.json.record.id],
     });
-    assert.equal(convEnroll.status, 201);
-    assert.equal(convEnroll.json.enrolled_count, 1);
+    const attempts = await Promise.all([enrollConverted(), enrollConverted()]);
+    assert.deepEqual(attempts.map(result => result.status), [201, 201]);
+    assert.deepEqual(attempts.map(result => result.json.enrolled_count).sort(), [0, 1]);
+    assert.equal(attempts.flatMap(result => result.json.skipped)[0].reason, 'ALREADY_ENROLLED');
+    const convEnroll = attempts.find(result => result.json.enrolled_count === 1);
     const convRunId = convEnroll.json.enrolled[0].run_id;
 
     // Convert company to paying customer AFTER enrollment
@@ -1311,3 +1714,79 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     await appPool.end();
   }
 });
+
+test('historical saved runs block MCP and playbooks and report both ambiguous owners',
+  { skip: !ADMIN_URL && !REQUIRE_PG }, async t => {
+    assert.ok(ADMIN_URL);
+    const admin = createCrmPool(ADMIN_URL);
+    try {
+      await applyCrmMigrations(admin, { appRole: 'crm_app', appPassword: APP_PW });
+    } finally {
+      await admin.end();
+    }
+    const pool = createCrmPool(makeAppUrl(ADMIN_URL));
+    t.after(() => pool.end());
+    const org = 'legacy_' + crypto.randomUUID();
+    const events = new ConnectionsEventEmitter();
+    const { app } = createCrmApp({
+      repo: new CrmRepository(pool), mail: new SandboxMailTransport(), events,
+      auth: { standaloneToken: 'test', defaultOrgId: org },
+    });
+    const post = async (path, body, status = 201) => {
+      const response = await app.request('/v1/' + path, {
+        method: 'POST', headers: { authorization: 'Bearer test', 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(response.status, status);
+      return response.json();
+    };
+    const recipient = await withOrgTx(pool, org, async client => {
+      const person = await client.query("INSERT INTO public.crm_people (org_id, first_name) VALUES ($1, 'Pat') RETURNING id", [org]);
+      const mailbox = await client.query(
+        `INSERT INTO public.crm_mailboxes (org_id, owner_id, email_address, provider)
+         VALUES ($1, 'alice', 'rep@legacy.example', 'imap_smtp') RETURNING id`, [org]);
+      await client.query(
+        `INSERT INTO public.crm_cadence_runs (org_id, cadence_slug, mailbox_id, person_id, status, started_by)
+         VALUES ($1, 'intro', $2, $3, 'paused', 'alice')`, [org, mailbox.rows[0].id, person.rows[0].id]);
+      return { person_id: person.rows[0].id, mailbox_id: mailbox.rows[0].id };
+    });
+    const save = slug => post('sequence-templates', {
+      slug, name: slug, status: 'active', steps: [{ delay_days: 0, subject: 'Welcome', body_template: 'Hello.' }],
+    });
+    const blocked = async (slug, reason) => {
+      const { result } = await post('mcp', {
+        jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'crm_enroll_cadence', arguments: {
+          ...recipient, cadence_slug: slug, steps: [{ subject: 'Welcome', body_text: 'Hello.' }],
+        } },
+      }, 200);
+      assert.equal(result.isError, true);
+      assert.equal(JSON.parse(result.content[0].text).code, reason);
+      const { template_id, template_revision } = await post('cadences/preview-batch', {
+        sequence_slug: slug, person_ids: [recipient.person_id],
+      }, 200);
+      const single = await post('cadences/enroll', { ...recipient, sequence_slug: slug, template_id, template_revision }, 409);
+      assert.equal(single.error.code, reason);
+    };
+    const trigger = 'crm_legacy_enroll';
+    const title = 'Legacy enrollment processed';
+    await save('intro_');
+    await post('playbook-rules', {
+      slug: 'legacy_enroll', name: 'Historical enrollment', trigger_event: trigger,
+      actions_json: [{ type: 'enroll_cadence', cadence_slug: 'intro_' }, { type: 'create_task', title }],
+    });
+    const playbook = async count => {
+      await events.emit(org, trigger, { person_id: recipient.person_id });
+      await t.waitFor(async () => {
+        const tasks = await withOrgTx(pool, org, client => client.query('SELECT id FROM public.crm_tasks WHERE title = $1', [title]));
+        assert.equal(tasks.rowCount, count);
+      }, { timeout: 5000 });
+      const runs = await withOrgTx(pool, org, client => client.query('SELECT cadence_slug, status FROM public.crm_cadence_runs'));
+      assert.deepEqual(runs.rows, [{ cadence_slug: 'intro', status: 'paused' }]);
+    };
+    await blocked('intro_', 'ALREADY_ENROLLED');
+    await playbook(1);
+    await save('intro');
+    await blocked('intro', 'CADENCE_LEGACY_ALIAS_AMBIGUOUS');
+    await blocked('intro_', 'CADENCE_LEGACY_ALIAS_AMBIGUOUS');
+    await playbook(2);
+  });

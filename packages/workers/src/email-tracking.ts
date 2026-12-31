@@ -313,7 +313,7 @@ export function resolveSequenceStepVariant(
 }
 
 function effectiveReplyRate(row: EmailTrackingStatsRow): number {
-  if (Number.isFinite(row.reply_rate_pct)) return row.reply_rate_pct;
+  if (row.reply_rate_pct != null && Number.isFinite(row.reply_rate_pct)) return row.reply_rate_pct;
   return row.sent > 0 ? Number(((row.replies / row.sent) * 100).toFixed(1)) : 0;
 }
 

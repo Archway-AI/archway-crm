@@ -8,6 +8,9 @@ const SRC_URL = new URL('../src/', import.meta.url);
 const CANONICAL_SRC_ROOT = realpathSync(path.resolve(fileURLToPath(SRC_URL)));
 const CONTRACTS = '@archwayai/crm-contracts';
 const contractsUrl = import.meta.resolve(CONTRACTS);
+const frameUrl = import.meta.resolve('@archwayai/ui/frame');
+const uiUrl = import.meta.resolve('@archwayai/ui/ui');
+const decisionUrl = import.meta.resolve('@archwayai/ui/decision');
 
 let registered = false;
 
@@ -59,6 +62,9 @@ export function registerAppTsxLoader() {
   registerHooks({
     resolve: (specifier, context, next) => {
       // The contracts package only exports an `import` condition, which require() does not use.
+      if (specifier === '@archwayai/ui/frame') return { url: frameUrl, format: 'module', shortCircuit: true };
+      if (specifier === '@archwayai/ui/ui') return { url: uiUrl, format: 'module', shortCircuit: true };
+      if (specifier === '@archwayai/ui/decision') return { url: decisionUrl, format: 'module', shortCircuit: true };
       if (specifier === CONTRACTS) {
         return { url: contractsUrl, format: 'module', shortCircuit: true };
       }
@@ -99,6 +105,13 @@ export function registerAppTsxLoader() {
           : new URL(specifier, context.parentURL);
         if (candidateUrl.protocol === 'file:') {
           const lexicalPath = path.resolve(fileURLToPath(candidateUrl));
+          if (isInsideCanonicalSrc(lexicalPath) && !path.extname(lexicalPath)) {
+            for (const ext of ['.ts', '.tsx']) {
+              if (!pathExistsOrSymlink(lexicalPath + ext)) continue;
+              const target = resolveCanonicalTsTarget(lexicalPath + ext, specifier);
+              return { url: pathToFileURL(target).href, format: 'commonjs', shortCircuit: true };
+            }
+          }
           if (isInsideCanonicalSrc(lexicalPath) && pathExistsOrSymlink(lexicalPath)) {
             resolveCanonicalTsTarget(lexicalPath, specifier);
           }

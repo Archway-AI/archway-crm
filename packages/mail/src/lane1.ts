@@ -60,6 +60,20 @@ function normalizeAddr(raw: string): string {
   return (m ? m[1]! : raw).trim().toLowerCase();
 }
 
+export function mailboxReplyContent(
+  msg: Pick<SyncedEmailMessage, 'subject' | 'bodyText'>,
+  tier: MailboxPrivacyTier,
+) {
+  return {
+    subject: tier === 'subject_and_metadata' || tier === 'full_content'
+      ? msg.subject.replace(RAW_SECRET_REDACT, '[REDACTED]').slice(0, 240)
+      : '',
+    bodyText: tier === 'full_content' && msg.bodyText
+      ? msg.bodyText.replace(RAW_SECRET_REDACT, '[REDACTED]').slice(0, 12000)
+      : '',
+  };
+}
+
 /**
  * Enforces mailbox privacy tier before anything is persisted to crm_activities.
  * Default is `metadata_only`: preserves participant relationship graph without storing content.
@@ -86,7 +100,8 @@ export function applyPrivacyTier(
     };
   }
 
-  const cleanSubject = msg.subject.replace(RAW_SECRET_REDACT, '[REDACTED]').slice(0, 240) || '(no subject)';
+  const content = mailboxReplyContent(msg, tier);
+  const cleanSubject = content.subject || '(no subject)';
   if (tier === 'subject_and_metadata') {
     return {
       externalMessageId: msg.externalMessageId,
@@ -101,9 +116,6 @@ export function applyPrivacyTier(
     };
   }
 
-  const cleanBody = msg.bodyText
-    ? msg.bodyText.replace(RAW_SECRET_REDACT, '[REDACTED]').slice(0, 12000)
-    : null;
   return {
     externalMessageId: msg.externalMessageId,
     threadId: msg.threadId ?? null,
@@ -111,7 +123,7 @@ export function applyPrivacyTier(
     fromEmail,
     toEmails,
     summary: `${directionLabel}: ${cleanSubject}`,
-    bodyText: cleanBody,
+    bodyText: content.bodyText || null,
     visibilityLevel: 'full_content',
     occurredAt: msg.occurredAt,
   };

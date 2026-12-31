@@ -410,4 +410,51 @@ describe('Wave 9 Live Postgres 18 FORCE RLS E2E: Custom RBAC, Playbook Rules, Cu
       .then((r) => r.json());
     assert.equal(mcpCall.result.structuredContent.result.rows[0].value, 2);
   });
+
+  it('requires visible first-touch fields to promote a deal and preserves unrelated hidden fields', async () => {
+    const request = (path, body, actor) => app.request('/v1/' + path, {
+      method: body ? 'POST' : 'GET',
+      headers: actor ? authHeaders(ORG_B, actor, 'rep') : authHeaders(ORG_B),
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const json = (path, body) => request(path, body).then(response => response.json());
+    const { record: contact } = await json('objects/person/records', {
+      first_name: 'Lee', email: 'lee@buyer.example',
+      custom_fields: { origin_bucket: 'website_form', origin_captured_at: '2026-02-01T00:00:00Z' },
+    });
+    const createDeal = async fields => (await json('objects/deal/records', {
+      title: 'Pilot', pipeline_slug: 'wholesale', stage_slug: 'proposal', primary_person_id: contact.id,
+      custom_fields: fields,
+    })).record;
+    const direct = await createDeal({ origin_bucket: 'referral', origin_captured_at: '2026-01-01T00:00:00Z', internal_note: 'Private' });
+    const inherited = await createDeal({});
+    const promote = (deal, actor) => request('records/deal/' + deal.id + '/promote-lane', { target_lane: 'HIGH' }, actor);
+    const read = async deal => (await json('objects/deal/records/' + deal.id)).record.custom_fields;
+    const restrictedRep = async (object, field) => {
+      const actor = object + '_' + field;
+      const role = await request('rbac/policies', {
+        slug: actor, name: actor, base_role: 'rep', assigned_actor_ids_json: [actor],
+        rules_json: { [object]: { hidden_fields: [field] } },
+      });
+      assert.equal(role.status, 201);
+      return actor;
+    };
+    for (const [deal, object, field] of [
+      [direct, 'deal', 'origin_bucket'], [direct, 'deal', 'custom_fields'],
+      [inherited, 'person', 'origin_captured_at'], [inherited, 'person', 'first_seen_at'],
+    ]) {
+      const response = await promote(deal, await restrictedRep(object, field));
+      assert.equal(response.status, 403);
+      const { error } = await response.json();
+      assert.equal(error.code, 'RBAC_FIELD_FORBIDDEN');
+      assert.doesNotMatch(JSON.stringify(error), /referral|website_form|2026-|Private/);
+      assert.deepEqual(await read(deal), deal.custom_fields);
+    }
+    const { proposals } = await json('agent-proposals');
+    assert.ok(!proposals.some(p => p.deal_id === direct.id || p.deal_id === inherited.id));
+    const allowed = await promote(direct, await restrictedRep('deal', 'internal_note'));
+    assert.equal(allowed.status, 200);
+    assert.equal((await allowed.json()).record.custom_fields.internal_note, undefined);
+    assert.equal((await read(direct)).internal_note, 'Private');
+  });
 });

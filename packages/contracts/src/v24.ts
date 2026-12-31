@@ -251,6 +251,8 @@ export const gtmOriginBucketSchema = z.enum([
   'linkedin_dm',
   'linkedin_company_page',
   'website_intent',
+  'newsletter_sub',
+  'demo_or_early_access',
   'website_form',
   'pricing_estimator',
   'mcp_install',
@@ -262,8 +264,20 @@ export const gtmOriginBucketSchema = z.enum([
 
 export const gtmMotionLaneSchema = z.enum(['HIGH', 'MID', 'LOW']);
 
+// Normalize acquisition feed labels at the HTTP boundary. Stored values and
+// output contracts always use one canonical name per origin.
+const captureOrigins = new Map<string, GtmOriginBucket>([
+  ['li_page_follower', 'linkedin_company_page'],
+  ['li_connection', 'linkedin_connection'],
+  ['li_profile_viewer', 'linkedin_profile_viewer'],
+  ['li_post_engager', 'linkedin_post_engager'],
+  ['li_dm', 'linkedin_dm'],
+  ['web_visitor', 'website_intent'],
+]);
+
 export const gtmCaptureRequestSchema = z.object({
-  origin_bucket: gtmOriginBucketSchema,
+  origin_bucket: z.preprocess(value =>
+    typeof value === 'string' ? captureOrigins.get(value) ?? value : value, gtmOriginBucketSchema),
   event_type: z.string().min(1).max(80).default('signal_captured'),
   source_url: z.string().url().max(1000).optional(),
   person: z.object({

@@ -271,8 +271,8 @@ export function computeOnboardingSteps(input: OnboardingInput) {
   const steps: OnboardingStep[] = [
     {
       id: 'mailbox',
-      title: 'Connect rep mailbox or BCC',
-      href: '/governance',
+      title: 'Connect your inbox or set up email forwarding',
+      href: '/governance?section=mailboxes',
       done: input.mailboxCount > 0,
     },
     {
@@ -283,7 +283,7 @@ export function computeOnboardingSteps(input: OnboardingInput) {
     },
     {
       id: 'agent_eval',
-      title: 'Mint an agent principal and pass a shadow eval',
+      title: 'Set up an agent and run a practice review',
       href: '/governance',
       done: input.agentCount > 0 && input.evalRunCount > 0,
     },

@@ -1,6 +1,7 @@
+import { percent, rateBps, roundedPercent } from './report-rates.js';
 import type { GtmDreamingProposal, ThreadingGapsReport } from './gtm-dreaming.js';
 import type { OriginBucketAnalyticsReport } from './gtm-router.js';
-import type { RenewalRadarSummary } from './renewal-radar.js';
+import { renewalSourceStatus, type RenewalRadarSummary, type RenewalSourceStatus } from './renewal-radar.js';
 import type { RevivalRadarSummary } from './revival-and-evidence.js';
 
 export interface ExecutiveDigestDealRisk {
@@ -13,26 +14,30 @@ export interface ExecutiveDigestDealRisk {
   reason: string;
 }
 
-export interface ExecutiveDigestOutput {
+export interface ExecutiveDigestOutput extends RenewalSourceStatus {
   quarter: string;
-  currency: string;
+  currency: string | null;
   generated_at: string;
   headline: string;
   kpis: {
-    open_pipeline_cents: number;
-    weighted_pipeline_cents: number;
-    closed_won_cents: number;
+    open_pipeline_cents: number | null;
+    weighted_pipeline_cents: number | null;
+    closed_won_cents: number | null;
     commit_cents: number;
-    win_rate_bps: number;
-    quote_acceptance_bps: number;
+    win_rate_bps: number | null;
+    quote_acceptance_bps: number | null;
     qualified_web_leads: number;
     grade_a_leads: number;
     hot_intent_signals: number;
     bookings_confirmed: number;
-    active_arr_cents: number;
-    implied_mrr_cents: number;
+    active_arr_cents: number | null;
+    active_arr_currency: string | null;
+    implied_mrr_cents: number | null;
+    implied_mrr_currency: string | null;
     upcoming_renewals_90d: number;
-    at_risk_renewal_arr_cents: number;
+    renewals_incomplete: boolean;
+    at_risk_renewal_arr_cents: number | null;
+    at_risk_renewal_arr_currency: string | null;
   };
   self_reported_sources: Array<{
     bucket: string;
@@ -53,10 +58,12 @@ export interface ExecutiveDigestOutput {
     grade: string | null;
   }>;
   gtm_command_center: {
-    high_lane_share_pct: number;
+    high_lane_share_pct: number | null;
     top_origin_bucket: string | null;
-    revivable_pipeline_cents: number;
-    ready_revivals: number;
+    revivable_pipeline_currency: string | null;
+    missing_fx_pairs: string[];
+    revivable_pipeline_cents: number | null;
+    ready_revivals: number | null;
     single_threaded_deals: number;
     threading_at_risk_cents: number;
     dreaming_has_drift: boolean;
@@ -66,12 +73,18 @@ export interface ExecutiveDigestOutput {
   slack_summary: string;
 }
 
-function fmtUsd(cents: number, currency = 'USD'): string {
+function revenueCents(measure: unknown, forecast: unknown): number | null {
+  return measure === null ? null : Number(measure ?? forecast ?? 0);
+}
+
+function formatAmount(cents: number | null, currency: string | null): string {
+  if (cents === null || !Number.isFinite(cents)) return 'Unavailable';
+  if (!currency) return (cents / 100).toLocaleString('en-US') + ' · Currency unavailable';
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
-    currency: /^[A-Z]{3}$/.test(currency) ? currency : 'USD',
+    currency,
     maximumFractionDigits: 0,
-  }).format((Number.isFinite(cents) ? cents : 0) / 100);
+  }).format(cents / 100);
 }
 
 export function buildExecutivePipelineDigest(input: {
@@ -89,26 +102,33 @@ export function buildExecutivePipelineDigest(input: {
   dreamingProposal?: GtmDreamingProposal | null;
   nowIso?: string;
 }): ExecutiveDigestOutput {
-  const currency = input.currency && /^[A-Z]{3}$/.test(input.currency) ? input.currency : 'USD';
+  const currency = input.currency && /^[A-Z]{3}$/.test(input.currency) ? input.currency : null;
   const generatedAt = input.nowIso ?? new Date().toISOString();
   const m = input.measures ?? {};
   const fcTotals = ((input.forecast?.totals ?? {}) as Record<string, unknown>) ?? {};
   const f = input.funnel ?? {};
 
-  const openPipelineCents = Number(m.open_pipeline_cents ?? fcTotals.pipeline_cents ?? 0);
-  const weightedPipelineCents = Number(m.weighted_pipeline_cents ?? fcTotals.weighted_pipeline_cents ?? 0);
-  const closedWonCents = Number(m.closed_won_revenue_cents ?? fcTotals.closed_won_cents ?? 0);
+  const openPipelineCents = revenueCents(m.open_pipeline_cents, fcTotals.pipeline_cents);
+  const weightedPipelineCents = revenueCents(m.weighted_pipeline_cents, fcTotals.weighted_pipeline_cents);
+  const closedWonCents = revenueCents(m.closed_won_revenue_cents, fcTotals.closed_won_cents);
   const commitCents = Number(fcTotals.commit_cents ?? 0);
-  const winRateBps = Number(m.win_rate_bps ?? 0);
-  const quoteAcceptanceBps = Number(m.quote_acceptance_rate_bps ?? 0);
+  const winRateBps = rateBps(m.win_rate_bps);
+  const quoteAcceptanceBps = rateBps(m.quote_acceptance_rate_bps);
   const qualifiedWebLeads = Number(f.qualified_web_leads ?? 0);
   const gradeALeads = Number(f.grade_a_leads ?? 0);
   const hotIntentSignals = Number(f.hot_intent_signals ?? 0);
   const bookingsConfirmed = Number(f.bookings_confirmed ?? m.bookings_confirmed ?? 0);
-  const activeArrCents = Number(input.renewals?.active_arr_cents ?? 0);
-  const impliedMrrCents = Number(input.renewals?.implied_mrr_cents ?? 0);
-  const upcomingRenewals90d = Number(input.renewals?.counts?.total_upcoming ?? 0);
-  const atRiskRenewalArrCents = Number(input.renewals?.at_risk_renewal_arr_cents ?? 0);
+  const activeArrCents = input.renewals?.active_arr_cents ?? null;
+  const activeArrCurrency = input.renewals?.active_arr_currency ?? null;
+  const impliedMrrCents = input.renewals?.implied_mrr_cents ?? null;
+  const impliedMrrCurrency = input.renewals?.implied_mrr_currency ?? null;
+  const renewalStatus = renewalSourceStatus(input.renewals);
+  const upcomingRenewals90d = input.renewals?.counts.total_upcoming ?? 0;
+  const atRiskRenewalArrCents = input.renewals?.at_risk_renewal_arr_cents ?? null;
+  const atRiskRenewalArrCurrency = input.renewals?.at_risk_renewal_arr_currency ?? null;
+  const renewalNoun = upcomingRenewals90d === 1 ? 'renewal' : 'renewals';
+  const renewalRisk = `${formatAmount(atRiskRenewalArrCents, atRiskRenewalArrCurrency)} at risk`;
+  const renewalSummary = renewalStatus.incomplete_reason ?? `${upcomingRenewals90d} upcoming ${renewalNoun} (${renewalRisk})`;
   const selfReportedSources = Array.isArray(f.self_reported_sources)
     ? (f.self_reported_sources as Array<Record<string, unknown>>).slice(0, 5).map((s) => ({
         bucket: String(s.bucket ?? 'Other'),
@@ -184,13 +204,15 @@ export function buildExecutivePipelineDigest(input: {
     grade: typeof s.grade === 'string' ? s.grade : null,
   }));
 
-  const highLaneSharePct = input.originBuckets?.motion_lanes.high_share_pct ?? 0;
-  const topOriginRow =
+  const highLaneSharePct = input.originBuckets?.motion_lanes.high_share_pct ?? null;
+  const missingPairs = input.originBuckets?.missing_fx_pairs ?? [];
+  const topOriginRow = missingPairs.length ? null :
     input.originBuckets?.buckets.find((b) => b.won_deals_count > 0) ??
     input.originBuckets?.buckets.find((b) => b.leads_count > 0) ??
     null;
-  const revivablePipelineCents = input.revivalRadar?.total_revivable_pipeline_cents ?? 0;
-  const readyRevivals = input.revivalRadar?.counts.ready_now ?? 0;
+  const revivalCurrency = input.revivalRadar?.currency ?? null;
+  const revivablePipelineCents = input.revivalRadar?.total_revivable_pipeline_cents ?? null;
+  const readyRevivals = input.revivalRadar?.counts.ready_now ?? null;
   const singleThreadedDeals = input.threadingGaps?.single_threaded_count ?? 0;
   const threadingAtRiskCents = input.threadingGaps?.at_risk_pipeline_cents ?? 0;
   const dreamingHasDrift = Boolean(input.dreamingProposal?.changed);
@@ -199,17 +221,17 @@ export function buildExecutivePipelineDigest(input: {
   if (topRisks.length > 0) {
     const leadRisk = topRisks[0]!;
     recommendedActions.push(
-      `Unblock "${leadRisk.title}" (${fmtUsd(leadRisk.amount_cents, currency)}, ${leadRisk.reason}) with a direct Mutual Action Plan check-in.`,
+      `Unblock "${leadRisk.title}" (${formatAmount(leadRisk.amount_cents, currency)}, ${leadRisk.reason}) with a direct Mutual Action Plan check-in.`,
     );
   }
   if (singleThreadedDeals > 0) {
     recommendedActions.push(
-      `Multi-thread ${singleThreadedDeals} high-value single-threaded ${singleThreadedDeals === 1 ? 'deal' : 'deals'} (${fmtUsd(threadingAtRiskCents, currency)} at risk) by queuing executive intros on /today.`,
+      `Multi-thread ${singleThreadedDeals} high-value single-threaded ${singleThreadedDeals === 1 ? 'deal' : 'deals'} (${formatAmount(threadingAtRiskCents, currency)} at risk) by queuing executive intros on /today.`,
     );
   }
-  if (readyRevivals > 0) {
+  if (readyRevivals !== null && readyRevivals > 0) {
     recommendedActions.push(
-      `Re-engage ${readyRevivals} closed-lost ${readyRevivals === 1 ? 'account' : 'accounts'} whose revival window opened (${fmtUsd(revivablePipelineCents, currency)} revivable pipeline).`,
+      `Re-engage ${readyRevivals} closed-lost ${readyRevivals === 1 ? 'account' : 'accounts'} whose revival window opened (${formatAmount(revivablePipelineCents, revivalCurrency)} revivable pipeline).`,
     );
   }
   if (dreamingHasDrift) {
@@ -223,21 +245,22 @@ export function buildExecutivePipelineDigest(input: {
     );
   }
   if (upcomingRenewals90d > 0) {
+    const scope = renewalStatus.source_incomplete ? 'in the partial sample' : `(${renewalRisk})`;
     recommendedActions.push(
-      `Review ${upcomingRenewals90d} upcoming 90-day ${upcomingRenewals90d === 1 ? 'renewal' : 'renewals'} (${fmtUsd(atRiskRenewalArrCents, currency)} at risk) and approve renewal check-in drafts on /today.`,
+      `Review ${upcomingRenewals90d} upcoming 90-day ${renewalNoun} ${scope} and approve renewal check-in drafts on /today.`,
     );
   }
   if (topChannels.length > 0) {
     const best = topChannels[0]!;
     recommendedActions.push(
-      `Double down on top-performing channel "${best.channel}" (${best.deal_count} deals, ${fmtUsd(best.closed_won_credit_cents + best.open_pipeline_credit_cents, currency)} influenced).`,
+      `Double down on top-performing channel "${best.channel}" (${best.deal_count} deals, ${formatAmount(best.closed_won_credit_cents + best.open_pipeline_credit_cents, currency)} influenced).`,
     );
   }
   if (recommendedActions.length === 0) {
     recommendedActions.push('Keep pipeline stages current, review open /today decisions, and publish a web lead form to accelerate inbound.');
   }
 
-  const headline = `${input.quarter} GTM Review: ${fmtUsd(closedWonCents, currency)} Closed Won · ${fmtUsd(weightedPipelineCents, currency)} Weighted Pipeline · ${(winRateBps / 100).toFixed(1)}% Win Rate`;
+  const headline = `${input.quarter} GTM Review: ${formatAmount(closedWonCents, currency)} Closed Won · ${formatAmount(weightedPipelineCents, currency)} Weighted Pipeline · ${winRateBps == null ? 'Unavailable' : (winRateBps / 100).toFixed(1) + '%'} Win Rate`;
 
   const lines: string[] = [
     `# Executive GTM Pipeline Digest (${input.quarter})`,
@@ -245,10 +268,10 @@ export function buildExecutivePipelineDigest(input: {
     `**${headline}**`,
     '',
     '## Pipeline & Revenue KPIs',
-    `- **Closed Won:** ${fmtUsd(closedWonCents, currency)} (${(winRateBps / 100).toFixed(1)}% win rate)`,
-    `- **Open / Weighted Pipeline:** ${fmtUsd(openPipelineCents, currency)} open · ${fmtUsd(weightedPipelineCents, currency)} weighted · ${fmtUsd(commitCents, currency)} commit`,
-    `- **Quote Acceptance:** ${(quoteAcceptanceBps / 100).toFixed(1)}%`,
-    `- **Recurring Revenue & Renewals:** ${fmtUsd(activeArrCents, currency)} ARR (${fmtUsd(impliedMrrCents, currency)}/mo MRR) · ${upcomingRenewals90d} upcoming renewals (${fmtUsd(atRiskRenewalArrCents, currency)} at risk)`,
+    `- **Closed Won:** ${formatAmount(closedWonCents, currency)} (${winRateBps == null ? 'Unavailable' : (winRateBps / 100).toFixed(1) + '%'} win rate)`,
+    `- **Open / Weighted Pipeline:** ${formatAmount(openPipelineCents, currency)} open · ${formatAmount(weightedPipelineCents, currency)} weighted · ${formatAmount(commitCents, currency)} commit`,
+    `- **Quote Acceptance:** ${quoteAcceptanceBps == null ? 'Unavailable' : (quoteAcceptanceBps / 100).toFixed(1) + '%'}`,
+    `- **Recurring Revenue & Renewals:** ${formatAmount(activeArrCents, activeArrCurrency)} ARR (${formatAmount(impliedMrrCents, impliedMrrCurrency)}/mo MRR) · ${renewalSummary}`,
     `- **Website & Intent Funnel:** ${qualifiedWebLeads} qualified leads (${gradeALeads} Grade A) · ${hotIntentSignals} hot archway.js signals · ${bookingsConfirmed} meetings booked`,
     ...(selfReportedSources.length > 0
       ? [
@@ -257,9 +280,11 @@ export function buildExecutivePipelineDigest(input: {
       : []),
     '',
     '## GTM Command Center (Origin Buckets, Revivals & Multi-Threading)',
-    `- **Top Origin Bucket:** ${topOriginRow ? `${topOriginRow.label} (${fmtUsd(topOriginRow.revenue_per_lead_cents, currency)}/lead · ${Math.round(topOriginRow.win_rate_bps / 100)}% win rate)` : 'Awaiting routed leads'} · HIGH lane share ${highLaneSharePct}%`,
-    `- **Closed-Lost Revival Radar:** ${readyRevivals} ready now · ${fmtUsd(revivablePipelineCents, currency)} total revivable pipeline`,
-    `- **Buying Committee Multi-Threading:** ${singleThreadedDeals} single-threaded high-value deals (${fmtUsd(threadingAtRiskCents, currency)} at risk)`,
+    `- **Top Origin Bucket:** ${topOriginRow ? `${topOriginRow.label} (${formatAmount(topOriginRow.revenue_per_lead_cents, input.originBuckets?.currency ?? null)}/lead · ${percent(roundedPercent(topOriginRow.win_rate_bps))} win rate)` : missingPairs.length ? `Missing exchange rates for ${missingPairs.join(', ')}` : 'Awaiting routed leads'} · HIGH lane share ${percent(highLaneSharePct)}`,
+    readyRevivals === null
+      ? '- **Closed-Lost Revival Radar:** Unavailable'
+      : `- **Closed-Lost Revival Radar:** ${readyRevivals} ready now · ${formatAmount(revivablePipelineCents, revivalCurrency)} total revivable pipeline`,
+    `- **Buying Committee Multi-Threading:** ${singleThreadedDeals} single-threaded high-value deals (${formatAmount(threadingAtRiskCents, currency)} at risk)`,
     `- **Knowledge Dreaming Status:** ${dreamingHasDrift ? `Unsynced learnings ready (+${input.dreamingProposal?.lines_added ?? 0} lines for gtm-learnings.md)` : 'Knowledge file aligned with live telemetry'}`,
     '',
     '## Deals Requiring Executive Coaching',
@@ -268,7 +293,7 @@ export function buildExecutivePipelineDigest(input: {
     lines.push('- All open pipeline deals are inside SLA with clean close hygiene.');
   } else {
     for (const r of topRisks) {
-      lines.push(`- **${r.title}** (${fmtUsd(r.amount_cents, currency)} · ${r.stage_name}) — ${r.reason}`);
+      lines.push(`- **${r.title}** (${formatAmount(r.amount_cents, currency)} · ${r.stage_name}) — ${r.reason}`);
     }
   }
   lines.push('', '## Priority Actions This Week');
@@ -276,12 +301,15 @@ export function buildExecutivePipelineDigest(input: {
     lines.push(`- ${act}`);
   }
 
-  const slackSummary = `${headline} | ${singleThreadedDeals} single-threaded · ${readyRevivals} revivals ready · ${gradeALeads} Grade A leads. Top priority: ${recommendedActions[0]}`;
+  const revivalSummary = readyRevivals === null ? 'Revival data unavailable' : `${readyRevivals} revivals ready`;
+  const renewalWarning = renewalStatus.incomplete_reason ? ` ${renewalStatus.incomplete_reason}` : '';
+  const slackSummary = `${headline} | ${singleThreadedDeals} single-threaded · ${revivalSummary} · ${gradeALeads} Grade A leads.${renewalWarning} Top priority: ${recommendedActions[0]}`;
 
   return {
     quarter: input.quarter,
     currency,
     generated_at: generatedAt,
+    ...renewalStatus,
     headline,
     kpis: {
       open_pipeline_cents: openPipelineCents,
@@ -295,9 +323,13 @@ export function buildExecutivePipelineDigest(input: {
       hot_intent_signals: hotIntentSignals,
       bookings_confirmed: bookingsConfirmed,
       active_arr_cents: activeArrCents,
+      active_arr_currency: activeArrCurrency,
       implied_mrr_cents: impliedMrrCents,
+      implied_mrr_currency: impliedMrrCurrency,
       upcoming_renewals_90d: upcomingRenewals90d,
+      renewals_incomplete: renewalStatus.source_incomplete,
       at_risk_renewal_arr_cents: atRiskRenewalArrCents,
+      at_risk_renewal_arr_currency: atRiskRenewalArrCurrency,
     },
     self_reported_sources: selfReportedSources,
     at_risk_deals: topRisks,
@@ -307,6 +339,8 @@ export function buildExecutivePipelineDigest(input: {
       high_lane_share_pct: highLaneSharePct,
       top_origin_bucket: topOriginRow?.label ?? null,
       revivable_pipeline_cents: revivablePipelineCents,
+      revivable_pipeline_currency: revivalCurrency,
+      missing_fx_pairs: missingPairs,
       ready_revivals: readyRevivals,
       single_threaded_deals: singleThreadedDeals,
       threading_at_risk_cents: threadingAtRiskCents,

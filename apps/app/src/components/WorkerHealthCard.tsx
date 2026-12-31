@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Activity, RefreshCw } from 'lucide-react';
+import { Activity, RefreshCw, TriangleAlert } from 'lucide-react';
 import { formatRelativeTime } from '@/lib/format';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
 
@@ -29,10 +29,10 @@ export function formatWorkerHealthSummary(heartbeat: WorkerHeartbeat | null, now
     stale,
     shadowMode: heartbeat?.shadow_mode === true,
     metrics: [
-      { label: 'Cadences Sent', value: Number(heartbeat?.cadences_advanced ?? 0) },
-      { label: 'Mailboxes Polled', value: Number(heartbeat?.mailboxes_polled ?? 0) },
-      { label: 'Webhooks Delivered', value: Number(heartbeat?.webhooks_delivered ?? 0) },
-      { label: 'Rotting Escalated', value: Number(heartbeat?.rotting_escalated ?? 0) },
+      { label: 'Cadences Sent', value: heartbeat?.cadences_advanced ?? null },
+      { label: 'Mailboxes Polled', value: heartbeat?.mailboxes_polled ?? null },
+      { label: 'Webhooks Delivered', value: heartbeat?.webhooks_delivered ?? null },
+      { label: 'Stalled deals escalated', value: heartbeat?.rotting_escalated ?? null },
     ],
   };
 }
@@ -40,9 +40,11 @@ export function formatWorkerHealthSummary(heartbeat: WorkerHeartbeat | null, now
 export function WorkerHealthCard({
   initialStatus,
   deferLoad = false,
+  children,
 }: {
   initialStatus?: { ok?: boolean; heartbeat?: WorkerHeartbeat | null } | null;
   deferLoad?: boolean;
+  children?: React.ReactNode;
 } = {}) {
   const initialKey = initialStatus?.ok ? stableInitialJsonKey('workers/status', initialStatus) : null;
   /** `undefined` until the first successful load. `null` means no worker has reported. */
@@ -91,9 +93,23 @@ export function WorkerHealthCard({
     return () => requestRef.current?.abort();
   }, [load, initialKey, deferLoad]);
 
-  const summary = heartbeat === undefined ? null : formatWorkerHealthSummary(heartbeat);
+  const summary = failed || heartbeat === undefined ? null : formatWorkerHealthSummary(heartbeat);
 
-  return (
+  const needsAttention = !failed && (!summary || summary.label !== 'Healthy' || !!heartbeat?.last_error || summary.shadowMode);
+  return <>
+    {failed && (
+    <div className="crm-subtle-banner crm-read-notice" role="alert">
+      <TriangleAlert size={15} color="var(--ds-danger)" aria-hidden="true" />
+      <span><strong style={{fontSize:14}}>Worker status is unavailable.</strong> You can still review record holds and agent notes.</span>
+      <button type="button" className="crm-btn crm-btn-sm" disabled={loading} onClick={() => void load()}>
+        {loading ? 'Checking…' : 'Try again'}
+      </button>
+    </div>
+    )}
+    <details key={failed ? "failed" : "worker"} className="crm-worker-details" open={needsAttention}>
+      <summary>{needsAttention
+        ? 'Background service · ' + (summary?.label ?? 'Checking') : 'For developers'}</summary>
+      {!failed && (
     <section
       className="crm-card"
       style={{ gridTemplateColumns: 'minmax(0, 1fr)' }}
@@ -102,7 +118,7 @@ export function WorkerHealthCard({
     >
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
         <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-          <Activity size={16} aria-hidden="true" /> Durable Worker
+          <Activity size={16} aria-hidden="true" /> Background service
         </h2>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
           {summary?.shadowMode && <span className="crm-pill crm-pill-agent">Shadow Mode</span>}
@@ -113,19 +129,14 @@ export function WorkerHealthCard({
             </span>
           )}
           <button type="button" className="crm-btn crm-btn-sm" disabled={loading} onClick={() => void load()}>
-            <RefreshCw size={12} aria-hidden="true" /> {loading ? 'Loading...' : 'Refresh'}
+            <RefreshCw size={12} aria-hidden="true" /> {loading ? 'Checking…' : 'Refresh'}
           </button>
         </div>
       </div>
 
-      {failed && (
-        <div className="crm-subtle-banner" role="alert">
-          <span>Could not load worker status. Refresh to try again.</span>
-        </div>
-      )}
-      {!summary && !failed && (
+      {!summary && (
         <p className="crm-muted" style={{ margin: 0 }}>
-          Loading worker status...
+          <span role="status" aria-label="Loading worker status">Service status · ···</span>
         </p>
       )}
       {heartbeat === null && (
@@ -148,7 +159,7 @@ export function WorkerHealthCard({
               <div key={metric.label} style={{ display: 'grid', gap: '0.125rem', minWidth: 0 }}>
                 <span className="crm-kpi-label">{metric.label}</span>
                 <span className="crm-kpi-value" style={{ fontSize: '1.125rem', overflowWrap: 'anywhere' }}>
-                  {metric.value.toLocaleString('en-US')}
+                  {metric.value?.toLocaleString('en-US') ?? 'Unavailable'}
                 </span>
               </div>
             ))}
@@ -160,6 +171,8 @@ export function WorkerHealthCard({
           )}
         </>
       )}
-    </section>
-  );
+    </section>)}
+      {children}
+    </details>
+  </>;
 }

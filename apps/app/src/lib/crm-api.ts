@@ -59,7 +59,7 @@ function getApiConfig() {
 export async function crmServerFetch<T>(
   apiPath: string,
   init?: RequestInit,
-): Promise<{ ok: true; data: T } | { ok: false; status: number; error: string }> {
+): Promise<{ ok: true; data: T } | { ok: false; status: number; error: string; retryAfter?: string | null }> {
   const { baseUrl, token, orgId, actorId } = getApiConfig();
   if (!baseUrl) {
     return { ok: false, status: 503, error: 'CRM_API_URL not configured' };
@@ -91,8 +91,8 @@ export async function crmServerFetch<T>(
       },
     });
     const json = (await res.json()) as T & { ok?: boolean; error?: { message?: string } };
-    if (!res.ok) {
-      return { ok: false, status: res.status, error: json?.error?.message ?? `HTTP ${res.status}` };
+    if (!res.ok || json?.ok === false) {
+      return { ok: false, status: res.status, retryAfter: res.headers.get('retry-after'), error: json?.error?.message ?? `HTTP ${res.status}` };
     }
     return { ok: true, data: json };
   } catch (err) {
@@ -159,7 +159,9 @@ async function loadShellSummaryLive() {
     }>;
     unreadNotificationsCount?: number;
   }>('/v1/shell');
-  if (!live.ok) return null;
+  if (!live.ok || !live.data || !Array.isArray(live.data.customObjects) ||
+      !Number.isInteger(live.data.pendingDecisionsCount) || live.data.pendingDecisionsCount < 0 ||
+      !Number.isInteger(live.data.unreadNotificationsCount) || Number(live.data.unreadNotificationsCount) < 0 || !Array.isArray(live.data.notifications)) return null;
   return {
     pendingDecisionsCount: live.data.pendingDecisionsCount,
     customObjects: live.data.customObjects,
@@ -169,8 +171,12 @@ async function loadShellSummaryLive() {
   };
 }
 
+export class ReadFailure extends Error {
+  constructor(readonly status: number, readonly retryAfter?: string | null) { super('CRM read failed'); }
+}
+
 export const fetchMetadata = cache(async () => {
-  const scopeKey = await computeSsrAuthScopeKey(false);
+  const scopeKey = await computeSsrAuthScopeKey(true);
   if (scopeKey) {
     const hit = metadataSsrCache.get(scopeKey);
     if (hit && hit.expiresAt > Date.now()) return hit.value;
@@ -181,6 +187,7 @@ export const fetchMetadata = cache(async () => {
     if (scopeKey) setBoundedSsrCache(metadataSsrCache, scopeKey, val, METADATA_SSR_CACHE_TTL_MS);
     return val;
   }
+  if (getApiConfig().baseUrl) throw new ReadFailure(live.status);
   return { ...DEMO_METADATA, source: 'preview' as const };
 });
 
@@ -195,6 +202,9 @@ export const fetchShellSummary = cache(async () => {
     if (scopeKey) setBoundedSsrCache(shellSsrCache, scopeKey, live, SHELL_SSR_CACHE_TTL_MS);
     return live;
   }
+  if (getApiConfig().baseUrl) return {
+    source: 'failed' as const, pendingDecisionsCount: undefined, customObjects: [], notifications: undefined, unreadNotificationsCount: undefined,
+  };
   const demoToday = getDemoTodayBriefing();
   const now = Date.now();
   return {
@@ -236,9 +246,17 @@ export const fetchShellSummary = cache(async () => {
   };
 });
 
+// The preview has a labelled USD subtotal. The API leaves cross-currency amounts unavailable.
+type LiveToday = Omit<ReturnType<typeof getDemoTodayBriefing>, 'source'>;
+type LiveBoard = Omit<ReturnType<typeof getDemoPipelineBoard>, 'source'>;
+type NullableFields<T, K extends keyof T> = Omit<T, K> & { [P in K]: T[P] | null };
+
 export const fetchTodayBriefing = cache(async () => {
-  const live = await crmServerFetch<Omit<ReturnType<typeof getDemoTodayBriefing>, 'source'>>('/v1/today');
+  const live = await crmServerFetch<Omit<LiveToday, 'summary'> & {
+    summary: NullableFields<LiveToday['summary'], 'openPipelineCents' | 'weightedPipelineCents' | 'currency'>;
+  }>('/v1/today');
   if (live.ok) return { ...live.data, source: 'live' as const };
+  if (getApiConfig().baseUrl) throw new ReadFailure(live.status);
   return getDemoTodayBriefing();
 });
 
@@ -246,7 +264,10 @@ export const fetchPipelineBoard = cache(async (pipelineSlug?: string) => {
   const path = pipelineSlug
     ? `/v1/pipelines/${encodeURIComponent(pipelineSlug)}/board`
     : '/v1/pipelines/board';
-  const live = await crmServerFetch<Omit<ReturnType<typeof getDemoPipelineBoard>, 'source'>>(path);
+  const live = await crmServerFetch<Omit<LiveBoard, 'totals' | 'columns'> & {
+    totals: NullableFields<LiveBoard['totals'], 'rawCents' | 'weightedCents' | 'currency'>;
+    columns: NullableFields<LiveBoard['columns'][number], 'rawCents' | 'weightedCents'>[];
+  }>(path);
   if (live.ok) return { ...live.data, source: 'live' as const };
   if (live.status === 404) {
     return {
@@ -257,15 +278,19 @@ export const fetchPipelineBoard = cache(async (pipelineSlug?: string) => {
       columns: [],
     };
   }
+  if (getApiConfig().baseUrl) throw new ReadFailure(live.status);
   return getDemoPipelineBoard();
 });
 
 export const fetchRecordContext = cache(async (slug: string, id: string) => {
-  const live = await crmServerFetch<Omit<ReturnType<typeof getDemoRecordContext>, 'source'>>(
+  const live = await crmServerFetch<Omit<NonNullable<ReturnType<typeof getDemoRecordContext>>, 'source'>>(
     `/v1/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(id)}/context`,
   );
   if (live.ok) return { ...live.data, source: 'live' as const };
-  return getDemoRecordContext(slug, id);
+  if (getApiConfig().baseUrl) throw new ReadFailure(live.status);
+  const sample = getDemoRecordContext(slug, id);
+  if (!sample) throw new ReadFailure(404);
+  return sample;
 });
 
 export const fetchEstateSignals = cache(async (slug: string, id: string) => {
@@ -373,7 +398,8 @@ export async function fetchDirectoryRecords(slug: string, filter?: unknown, sort
       body: JSON.stringify({ filter: filter ?? null, sort: sort ?? null, limit: 50 }),
     },
   );
-  if (live.ok) return { rows: live.data.rows, source: 'live' as const };
+  if (live.ok) return { rows: live.data.rows, hasMore: Boolean(live.data.nextCursor), source: 'live' as const };
+  if (getApiConfig().baseUrl) throw new ReadFailure(live.status, live.retryAfter);
   const rows =
     slug === 'company'
       ? DEMO_COMPANIES
@@ -382,5 +408,5 @@ export async function fetchDirectoryRecords(slug: string, filter?: unknown, sort
         : slug === 'deal'
           ? DEMO_DEALS
           : DEMO_CUSTOM_CONTRACTS;
-  return { rows, source: 'preview' as const };
+  return { rows, hasMore: false, source: 'preview' as const };
 }

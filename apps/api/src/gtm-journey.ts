@@ -67,11 +67,12 @@ function readLane(cf: Record<string, unknown>): GtmMotionLane | null {
   return null;
 }
 
-function readExplicitBucket(cf: Record<string, unknown>): GtmOriginBucket | null {
-  if (typeof cf.origin_bucket === 'string' && cf.origin_bucket.trim()) {
-    return normalizeOriginBucket(cf.origin_bucket);
-  }
-  return null;
+function nonBlank(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+export function hasGtmOrigin(customFields: unknown): boolean {
+  return nonBlank(asObj(customFields).origin_bucket) !== null;
 }
 
 export function buildAccountGtmJourney(input: {
@@ -85,20 +86,15 @@ export function buildAccountGtmJourney(input: {
   const personCf = asObj(input.relatedPerson?.custom_fields);
   const compCf = asObj(input.relatedCompany?.custom_fields);
 
-  const originBucket =
-    readExplicitBucket(recCf) ?? readExplicitBucket(personCf) ?? readExplicitBucket(compCf);
+  const origin = [recCf, personCf, compCf].find(hasGtmOrigin);
+  const originBucket = origin ? normalizeOriginBucket(origin.origin_bucket) : null;
   const originLabel = originBucket ? getOriginBucketMeta(originBucket).label : null;
-  const originCapturedAt =
-    (typeof recCf.origin_captured_at === 'string' && recCf.origin_captured_at) ||
-    (typeof personCf.origin_captured_at === 'string' && personCf.origin_captured_at) ||
-    (typeof compCf.origin_captured_at === 'string' && compCf.origin_captured_at) ||
-    null;
-
-  const firstSeenAt =
-    (typeof recCf.first_seen_at === 'string' && recCf.first_seen_at) ||
-    (typeof personCf.first_seen_at === 'string' && personCf.first_seen_at) ||
-    originCapturedAt ||
-    (typeof input.record.created_at === 'string' ? input.record.created_at : null);
+  const originCapturedAt = origin
+    ? nonBlank(origin.origin_captured_at)
+    : nonBlank(recCf.origin_captured_at) ?? nonBlank(personCf.origin_captured_at) ?? nonBlank(compCf.origin_captured_at);
+  const firstSeenAt = origin
+    ? nonBlank(origin.first_seen_at) ?? originCapturedAt
+    : nonBlank(recCf.first_seen_at) ?? nonBlank(personCf.first_seen_at) ?? originCapturedAt ?? nonBlank(input.record.created_at);
 
   const lastSeenAt =
     (typeof recCf.last_seen_at === 'string' && recCf.last_seen_at) ||

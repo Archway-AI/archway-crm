@@ -1,5 +1,8 @@
 ---
+import { buyerError } from '../../lib/buyer-errors';
+import { sampleBrand } from '../../lib/portal-client';
 import PortalLayout from '../../layouts/PortalLayout.astro';
+import PortalReadIssue from '../../components/PortalReadIssue.astro';
 import { getCrmApiUrl, type PublicPortalBranding } from '../../lib/portal-client';
 
 interface PublicFormConfig {
@@ -25,19 +28,19 @@ interface PublicFormConfig {
 const DEFAULT_DEMO_FORM: PublicFormConfig = {
   slug: 'wholesale-intake',
   preset: 'wholesale_intake',
-  eyebrow: 'Partner & Wholesale Intake',
+  eyebrow: 'Wholesale application',
   title: 'Apply for B2B Wholesale & Partnerships',
   description:
-    'Share a few details about your organization. Inquiries route directly to your regional account lead with no manual handoffs.',
-  submit_label: 'Submit Application',
-  success_message: 'Your inquiry was routed cleanly. Expect a direct reply within 2 business hours.',
-  budget_label: 'Estimated Annual Volume (USD)',
+    'Tell us about your business. We’ll use these details to review your application.',
+  submit_label: 'Send application',
+  success_message: 'Thank you for your application.',
+  budget_label: 'Yearly order amount',
   show_budget: true,
-  show_company_website: true,
-  show_job_title: false,
+  show_company_website: false,
+  show_job_title: true,
   show_self_reported_attribution: true,
   self_reported_label: 'How did you hear about us?',
-  notes_label: 'Additional Notes',
+  notes_label: 'Anything else',
   notes_placeholder: 'Store locations, preferred delivery cadence, or Net-30 terms...',
   redirect_url: null,
   turnstile_required: false,
@@ -55,8 +58,8 @@ const utmTerm = Astro.url.searchParams.get('utm_term')?.trim() ?? '';
 const headerReferrer = Astro.request.headers.get('referer')?.trim() ?? '';
 
 let formConfig: PublicFormConfig = DEFAULT_DEMO_FORM;
-let branding: PublicPortalBranding | null = null;
-let invalidFormError: string | null = null;
+let branding: PublicPortalBranding | null = token === 'demo' ? sampleBrand : null;
+let readIssue: 'expired' | 'unavailable' | null = token === 'demo' ? null : 'unavailable';
 
 if (apiUrl && token && token !== 'demo') {
   try {
@@ -72,21 +75,24 @@ if (apiUrl && token && token !== 'demo') {
           ...DEFAULT_DEMO_FORM,
           ...cfgJson.form,
         };
+        readIssue = null;
       }
       if (cfgJson.branding) branding = cfgJson.branding;
     } else if (cfgRes.status === 401 || cfgRes.status === 404) {
-      invalidFormError = 'This lead capture form link is invalid, expired, or has been revoked.';
+      readIssue = 'expired';
     }
   } catch {
-    // Keep graceful fallback if backend is transiently unreachable during preview
+    // Keep the unavailable state when the read fails.
   }
 }
 
 let submitted: { assignedOwner: string; routingReason: string; message?: string; bookingUrl?: string | null } | null = null;
 let errorMsg: string | null = null;
 
-if (Astro.request.method === 'POST' && !invalidFormError) {
-  const form = await Astro.request.formData();
+const form = Astro.request.method === 'POST' && !readIssue ? await Astro.request.formData() : null;
+const draftValue = (name: string) => errorMsg ? String(form?.get(name) ?? '') : '';
+
+if (form) {
   const estRaw = Number(form.get('estimated_volume') ?? 0);
   const payload: Record<string, unknown> = {
     first_name: String(form.get('first_name') ?? '').trim(),
@@ -113,92 +119,90 @@ if (Astro.request.method === 'POST' && !invalidFormError) {
   };
 
   if (apiUrl && token !== 'demo') {
-    const res = await fetch(`${apiUrl}/v1/public/forms/${encodeURIComponent(token)}/submit`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const json = (await res.json()) as {
-      ok?: boolean;
-      assigned_owner_id?: string;
-      routing_reason?: string;
-      success_message?: string;
-      redirect_url?: string;
-      booking_handoff_url?: string;
-      error?: { message?: string };
-    };
-    if (!res.ok || !json.ok) {
-      errorMsg = json.error?.message ?? 'Form submission failed.';
-    } else if (json.redirect_url && json.redirect_url.startsWith('https://')) {
-      return Astro.redirect(json.redirect_url, 303);
-    } else {
-      let handoff = json.booking_handoff_url && json.booking_handoff_url.startsWith('https://') ? json.booking_handoff_url : null;
-      if (handoff && embed) {
-        try {
-          const u = new URL(handoff);
-          u.searchParams.set('embed', '1');
-          handoff = u.toString();
-        } catch {
-          // keep original URL
-        }
-      }
-      submitted = {
-        assignedOwner: json.assigned_owner_id ?? 'our team',
-        routingReason: json.routing_reason ?? 'deterministic_routing',
-        message: json.success_message ?? formConfig.success_message,
-        bookingUrl: handoff,
+    try {
+      const res = await fetch(`${apiUrl}/v1/public/forms/${encodeURIComponent(token)}/submit`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        assigned_owner_id?: string;
+        routing_reason?: string;
+        success_message?: string;
+        redirect_url?: string;
+        booking_handoff_url?: string;
+        error?: { message?: string };
       };
+      if (!res.ok || !json.ok) {
+        errorMsg = buyerError(json.error?.message) ?? 'Form submission failed.';
+      } else if (json.redirect_url && json.redirect_url.startsWith('https://')) {
+        return Astro.redirect(json.redirect_url, 303);
+      } else {
+        let handoff = json.booking_handoff_url && json.booking_handoff_url.startsWith('https://') ? json.booking_handoff_url : null;
+        if (handoff && embed) {
+          try {
+            const u = new URL(handoff);
+            u.searchParams.set('embed', '1');
+            handoff = u.toString();
+          } catch {
+            // keep original URL
+          }
+        }
+        submitted = {
+          assignedOwner: json.assigned_owner_id ?? 'our team',
+          routingReason: json.routing_reason ?? 'deterministic_routing',
+          message: json.success_message ?? formConfig.success_message,
+          bookingUrl: handoff,
+        };
+      }
+    } catch {
+      errorMsg = 'The application may already have been received. Check with the recipient before sending again.';
     }
   } else if (payload.email && payload.first_name) {
     submitted = {
       assignedOwner: 'alice',
       routingReason: 'preview_round_robin',
+      bookingUrl: token === 'demo' ? '/book/demo' : null,
       message: formConfig.success_message,
     };
   } else {
     errorMsg = 'First name and work email are required.';
   }
 }
+const emailError = errorMsg?.startsWith('Enter a valid work email');
 ---
-<PortalLayout title={formConfig.title} eyebrow={formConfig.eyebrow} embed={embed} branding={branding}>
-  {invalidFormError && (
-    <section class="banner-err">
-      <strong>Form unavailable</strong>
-      <p>{invalidFormError}</p>
-    </section>
-  )}
+<PortalLayout kind="form" title={readIssue ? "Link unavailable" : formConfig.title} eyebrow={readIssue ? "Customer portal" : formConfig.eyebrow} embed={embed} branding={branding}>
+  {readIssue && <PortalReadIssue resource="the application" issue={readIssue} />}
   {submitted && (
-    <section class="banner-ok">
-      <strong>{formConfig.preset === 'wholesale_intake' ? 'Application Received' : 'Inquiry Received'}</strong>
-      <p>
-        {submitted.message ?? `Your inquiry was routed to ${submitted.assignedOwner}.`}
-        {submitted.assignedOwner && !submitted.message?.includes(submitted.assignedOwner)
-          ? ` Routed to ${submitted.assignedOwner}.`
-          : ''}
-      </p>
+    <section class="booking-confirmation" role="status">
+      <span class="booking-confirmation-mark" aria-hidden="true">✓</span>
+      <h1>{formConfig.preset === 'wholesale_intake' ? 'We have your application' : 'We have your inquiry'}</h1>
+      <p>{token === 'demo' ? 'Sample only. Nothing was sent.' : submitted.message} Contact email · {String(form?.get('email') ?? '')}</p>
       {submitted.bookingUrl && (
         <div style="margin-top: 0.5rem;">
           <a href={submitted.bookingUrl} class="btn" style="display: inline-flex; text-decoration: none;">
-            Pick a Time on Our Calendar Now →
+            Pick a time to talk now
           </a>
         </div>
       )}
     </section>
   )}
-  {errorMsg && (
-    <section class="banner-err">
-      <strong>Could not submit inquiry</strong>
-      <p>{errorMsg}</p>
-    </section>
-  )}
-
-  {!invalidFormError && (
+  {!readIssue && !submitted && (
     <section class="card">
       <div>
-        <div class="eyebrow">{formConfig.eyebrow}</div>
+        {formConfig.eyebrow && formConfig.eyebrow !== DEFAULT_DEMO_FORM.eyebrow && <div>{formConfig.eyebrow}</div>}
+        {token === 'demo' && <span class="pill">Sample form</span>}
         <h1 style="margin-top: 0.375rem;">{formConfig.title}</h1>
         <p style="margin-top: 0.5rem;">{formConfig.description}</p>
       </div>
+
+      {errorMsg && (
+        <section class="buyer-warning" role="alert">
+          <strong>We could not send your application.</strong>
+          {emailError ? 'Check your work email and try again.' : <p>{errorMsg}</p>}
+        </section>
+      )}
 
       <form method="post" class="portal-form">
         <input type="hidden" name="utm_source" value={utmSource} />
@@ -218,81 +222,109 @@ if (Astro.request.method === 'POST' && !invalidFormError) {
 
         <div class="grid-2">
           <label class="field">
-            <span class="field-label">First Name</span>
-            <input type="text" name="first_name" required placeholder="Maya" autocomplete="given-name" />
+            <span class="field-label">First name</span>
+            <input type="text" name="first_name" value={draftValue('first_name')} required placeholder="Maya" autocomplete="given-name" />
           </label>
           <label class="field">
-            <span class="field-label">Last Name <span class="field-optional">(optional)</span></span>
-            <input type="text" name="last_name" placeholder="Chen" autocomplete="family-name" />
+            <span class="field-label">Last name</span>
+            <input type="text" name="last_name" value={draftValue('last_name')} placeholder="Chen" autocomplete="family-name" />
+            <span class="field-optional">Optional</span>
           </label>
           <label class="field">
-            <span class="field-label">Work Email</span>
-            <input type="email" name="email" required placeholder="maya@company.com" autocomplete="email" />
+            <span class="field-label">Work email</span>
+            <input type="email" name="email" aria-invalid={emailError || undefined} aria-describedby={emailError ? 'email-error' : undefined} value={draftValue('email')} required placeholder="maya@example.com" autocomplete="email" />
+            {emailError && <span id="email-error" style="color:var(--danger)">Enter a full email address.</span>}
           </label>
           <label class="field">
             <span class="field-label">
-              Company Name {formConfig.preset === 'website_contact' ? <span class="field-optional">(optional)</span> : null}
+              Company
             </span>
             <input
               type="text"
-              name="company_name"
+              name="company_name" value={draftValue('company_name')}
               required={formConfig.preset !== 'website_contact'}
               placeholder="Northstar Roasters"
               autocomplete="organization"
             />
+            {formConfig.preset === 'website_contact' && <span class="field-optional">Optional</span>}
           </label>
           {formConfig.show_job_title && (
             <label class="field">
-              <span class="field-label">Role / Job Title <span class="field-optional">(optional)</span></span>
-              <input type="text" name="title" placeholder="VP of Growth" autocomplete="organization-title" />
-            </label>
+              <span class="field-label">Job title</span>
+              <input type="text" name="title" value={draftValue('title')} placeholder="VP of Growth" autocomplete="organization-title" />
+              <span class="field-optional">Optional</span>
+          </label>
           )}
           {formConfig.show_company_website && (
             <label class="field">
-              <span class="field-label">Company Website <span class="field-optional">(optional)</span></span>
-              <input type="text" name="domain" placeholder="northstarroasters.com" />
-            </label>
+              <span class="field-label">Company website</span>
+              <input type="text" name="domain" value={draftValue('domain')} placeholder="example.com" />
+              <span class="field-optional">Optional</span>
+          </label>
           )}
           <label class="field">
-            <span class="field-label">Industry <span class="field-optional">(optional)</span></span>
-            <input type="text" name="industry" placeholder="B2B SaaS" />
+            <span class="field-label">Industry</span>
+            <input type="text" name="industry" value={draftValue('industry')} placeholder="B2B SaaS" />
+            <span class="field-optional">Optional</span>
           </label>
         </div>
 
-        <hr class="form-divider" />
-
         {formConfig.show_budget && (
           <label class="field">
-            <span class="field-label">{formConfig.budget_label} <span class="field-optional">(optional)</span></span>
-            <div class="input-prefix-wrap">
-              <span class="input-prefix">$</span>
-              <input type="number" name="estimated_volume" min="0" step="100" placeholder="50000" />
-            </div>
+            <span class="field-label">{formConfig.budget_label}</span>
+            <input type="number" name="estimated_volume" value={draftValue('estimated_volume')} min="0" step="100" placeholder="$50,000" />
+            <script>
+              const volume = document.querySelector<HTMLInputElement>('input[name="estimated_volume"]');
+              if (volume) {
+                const format = () => {
+                  if (!volume.value || !volume.validity.valid || volume.type !== 'number') return;
+                  const dollars = volume.valueAsNumber;
+                  volume.type = 'text';
+                  volume.value = '$' + dollars.toLocaleString('en-US');
+                };
+                volume.addEventListener('focus', () => {
+                  if (volume.type !== 'text') return;
+                  volume.value = volume.value.replace(/[$,]/g, '');
+                  volume.type = 'number';
+                });
+                volume.addEventListener('blur', format);
+                volume.form?.addEventListener('formdata', event => {
+                  if (volume.type === 'text') event.formData.set(volume.name, volume.value.replace(/[$,]/g, ''));
+                });
+                format();
+              }
+            </script>
+            <span class="field-optional">Optional</span>
           </label>
         )}
 
         <label class="field">
-          <span class="field-label">{formConfig.notes_label} <span class="field-optional">(optional)</span></span>
-          <textarea name="notes" placeholder={formConfig.notes_placeholder}></textarea>
-        </label>
+          <span class="field-label">{formConfig.notes_label}</span>
+          <textarea name="notes" placeholder={formConfig.notes_placeholder}>{draftValue('notes')}</textarea>
+          <span class="field-optional">Optional</span>
+          </label>
 
         {formConfig.show_self_reported_attribution && (
           <label class="field">
-            <span class="field-label">{formConfig.self_reported_label} <span class="field-optional">(optional)</span></span>
+            <span class="field-label">{formConfig.self_reported_label}</span>
             <input
               type="text"
-              name="heard_about_us"
+              name="heard_about_us" value={draftValue('heard_about_us')}
               placeholder="YouTube walkthrough, X / Twitter, ChatGPT / Claude, podcast, or referral..."
             />
+            <span class="field-optional">Optional</span>
           </label>
         )}
 
-        <div class="turnstile-slot" data-turnstile-slot>
-          <span>Anti-abuse verification ready</span>
-        </div>
+        {formConfig.turnstile_required && <div class="turnstile-slot" data-turnstile-slot>
+          <span>Verification required</span>
+          <span class="mono" style="font-size: 0.75rem; color: var(--dim);">
+            Cloudflare Turnstile
+          </span>
+        </div>}
 
         <div class="form-actions">
-          <span class="trust-note">Instant CRM routing. Multi-touch attribution enabled.</span>
+          <span class="trust-note">{token === 'demo' ? 'Sample only. No details will be sent.' : 'We use these details to answer you.'}</span>
           <button type="submit" class="btn">{formConfig.submit_label}</button>
         </div>
       </form>

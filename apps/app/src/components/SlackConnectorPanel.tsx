@@ -1,28 +1,40 @@
 'use client';
 
+import { channelDestination, channelLabel, isChannelId } from './slack-channel';
+
+import { Notice } from './Notice';
+import { useSettingsReview } from './SettingsReview';
+import { Button, SidePanel, Card, CardHeader, CardTitle, Checkbox } from '@archwayai/ui/ui';
+import {PageActions} from '@archwayai/ui/frame';
+import {useDraftNavigation} from '@/lib/draft-navigation';
+
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { BellRing, Check, Copy, Hash, MessageSquare, RefreshCw, Send } from 'lucide-react';
+import { Check, Copy } from 'lucide-react';
 import type { SlackConnectionUpsert } from '@archwayai/crm-contracts';
 import { asObject, asText, crmRequest, errorMessage, type JsonObject } from '@/components/RevenueAgentDrawer';
 import {
-  CARD,
   ConfirmButton,
   Field,
-  PanelHeading,
   PanelStatus,
   ROW,
   SPREAD_ROW,
-  TabButtons,
-  WRAP_PILL,
   WRAP_ROW,
   asId,
   asRows,
   useCrmAction,
 } from '@/components/KnowledgeSkillsPanel';
-import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { formatHumanLabel, formatRelativeTime, formatShortDate } from '@/lib/format';
+import { deliveryStatusLabel } from './delivery-status';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
 
 const SECRET_REF_RE = /^(connect|env|vault|custody|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}$/;
+
+const channels = [
+  ['meeting_prep_channel_id', 'Channel for meeting notes', 'prep', '#sales-meetings'],
+  ['approvals_channel_id', 'Channel for approvals', 'approvals', '#approvals'],
+  ['deal_alerts_channel_id', 'Channel for deals', 'alerts', '#sales'],
+  ['default_channel_id', 'Channel for everything else', 'default', '#sales'],
+] as const;
 
 export interface SlackConnectionDraft {
   workspace_name: string;
@@ -56,6 +68,7 @@ export interface SlackConnectorState {
 }
 
 export interface SlackConnectorPanelProps {
+  proposal?: {title: string; recipient: string; sending: boolean; submit: () => Promise<void>; close: () => void};
   apiBaseUrl?: string;
   orgId?: string;
   initialData?: JsonObject | null;
@@ -100,8 +113,8 @@ export function parseSlackDelivery(raw: unknown): SlackDeliveryItem | null {
   return {
     id: id || `${eventKind}:${asText(row.created_at)}`,
     event_kind: eventKind || 'deal_alert',
-    channel_id: asText(row.channel_id) || 'default',
-    status: asText(row.status) || 'queued',
+    channel_id: asText(row.channel_id),
+    status: asText(row.status) || 'unconfirmed',
     error_message: asText(row.error_message) || null,
     created_at: asText(row.created_at),
   };
@@ -190,6 +203,7 @@ function deliveryStatusTone(status: string): string {
 }
 
 export function SlackConnectorPanel({
+  proposal,
   apiBaseUrl = 'https://api.crm.archwayai.com',
   orgId = 'org_demo',
   initialData = null,
@@ -198,7 +212,12 @@ export function SlackConnectorPanel({
   const fallbackCallbackUrl = buildFallbackCallbackUrl(apiBaseUrl, orgId);
   const initialParsed = initialData ? parseSlackConnectorState(initialData, fallbackCallbackUrl) : null;
 
+  const { review, dialog } = useSettingsReview();
   const [draft, setDraft] = useState<SlackConnectionDraft>(() => initialParsed?.draft ?? { ...DEFAULT_DRAFT });
+  const [saved,setSaved]=useState(draft);
+  const dirty=JSON.stringify(saved)!==JSON.stringify(draft);
+  useDraftNavigation(dirty);
+  const accept=(value:typeof draft)=>{setSaved(value);setDraft(value);};
   const [configured, setConfigured] = useState<boolean>(() => initialParsed?.configured ?? false);
   const [deliveries, setDeliveries] = useState<SlackDeliveryItem[]>(() => initialParsed?.deliveries ?? []);
   const initialKey = initialData
@@ -211,6 +230,7 @@ export function SlackConnectorPanel({
   const [loaded, setLoaded] = useState<boolean>(() => initialParsed !== null);
   const [loading, setLoading] = useState<boolean>(() => !initialParsed && !deferLoad);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const showHistory = loaded && !loading && !loadError;
   const [copied, setCopied] = useState(false);
 
   const { busy, error, notice, run } = useCrmAction();
@@ -226,7 +246,7 @@ export function SlackConnectorPanel({
       const json = await crmRequest('integrations/slack');
       if (id !== latestLoad.current) return;
       const parsed = parseSlackConnectorState(json, fallbackCallbackUrl);
-      setDraft(parsed.draft);
+      accept(parsed.draft);
       setConfigured(parsed.configured);
       setDeliveries(parsed.deliveries);
       setCallbackUrl(parsed.interaction_webhook_url);
@@ -245,7 +265,7 @@ export function SlackConnectorPanel({
       if (appliedInitialKey.current !== initialKey && initialDataRef.current) {
         appliedInitialKey.current = initialKey;
         const parsed = parseSlackConnectorState(initialDataRef.current, fallbackCallbackUrl);
-        setDraft(parsed.draft);
+        accept(parsed.draft);
         setConfigured(parsed.configured);
         setDeliveries(parsed.deliveries);
         setCallbackUrl(parsed.interaction_webhook_url);
@@ -274,11 +294,23 @@ export function SlackConnectorPanel({
     }
   };
 
-  const saveConnection = (e: FormEvent) => {
+  const [editingWorkspace, setEditingWorkspace] = useState(false);
+  const options = useRef<HTMLDetailsElement>(null);
+  const saveConnection = async (e: FormEvent) => {
     e.preventDefault();
+    if(!loaded || !dirty || loading || busy!==null) return;
+    if (draft.enabled && !await review('Enable delivery')([
+      'Send future messages to ' + draft.workspace_name + '?',
+      'Meeting briefs · ' + channelDestination(draft.meeting_prep_channel_id || draft.default_channel_id),
+      'Alerts · ' + channelDestination(draft.deal_alerts_channel_id || draft.default_channel_id),
+      'Approvals · ' + channelDestination(draft.approvals_channel_id || draft.default_channel_id),
+    ].join('\n'))) return;
     void run('save', async () => {
       const problem = validateSlackDraft(draft);
-      if (problem) throw new Error(problem);
+      if (problem) {
+        if (options.current) options.current.open = true;
+        throw new Error(problem);
+      }
       const payload = toSlackPayload(draft);
       const json = await crmRequest('integrations/slack', 'PUT', payload as unknown as JsonObject);
       const next = parseSlackConnectorState(
@@ -289,7 +321,8 @@ export function SlackConnectorPanel({
         },
         fallbackCallbackUrl,
       );
-      setDraft(next.draft);
+      accept(next.draft);
+      setEditingWorkspace(false);
       setConfigured(next.configured);
       setCallbackUrl(next.interaction_webhook_url);
       setUpdatedAt(next.updated_at);
@@ -305,48 +338,93 @@ export function SlackConnectorPanel({
         event_kind: 'test',
         headline: 'Archway CRM Slack Connectivity Check',
         body_markdown:
-          'Test alert dispatched from Governance > Native Slack Connector. Block Kit briefs and Action Ledger callbacks are online.',
+          'This is a test alert from CRM. No action is needed.',
         ...(channelId ? { channel_id: channelId } : {}),
       };
+      if (!await review('Send test', false, true)([
+        'Slack delivery','Workspace · '+saved.workspace_name,'Destination · '+channelDestination(channelId),
+        'Delivery · '+(saved.enabled?'Live':'Paused'),
+        deliveries[0]?.status==='failed' && '⚠ The last delivery failed. Check the channel before sending again.',
+        'Send a test to '+channelDestination(channelId)+'?',body.headline,body.body_markdown,
+      ].filter(Boolean).join('\n'))) return 'Test cancelled.';
       const json = await crmRequest('integrations/slack/notify', 'POST', body);
       const item = parseSlackDelivery(json.delivery);
       if (item) {
         setDeliveries((prev) => [item, ...prev.filter((d) => d.id !== item.id)].slice(0, 20));
       }
       setLoaded(true);
-      return item
-        ? `Test alert ${item.status} to channel ${item.channel_id}.`
-        : 'Test alert dispatched to Slack.';
+      return item && item.status !== 'unconfirmed'
+        ? `Test alert ${item.status} to ${channelLabel(item.channel_id)}.`
+        : 'Delivery unconfirmed. Check the channel before trying again.';
     });
 
   const removeConnection = () =>
     void run('delete', async () => {
       await crmRequest('integrations/slack', 'DELETE');
-      setDraft({ ...DEFAULT_DRAFT });
+      accept({ ...DEFAULT_DRAFT });
       setConfigured(false);
       setUpdatedAt(null);
       setLoaded(true);
       return 'Slack integration disconnected.';
     });
 
+  const channelField = ([key, label, id, placeholder]: typeof channels[number]) => (
+            <Field key={key} label={label} htmlFor={'slack-' + id + '-channel'}>
+              {isChannelId(saved[key]) ? <small>Channel name unavailable. Check the ID under More.</small> :
+                <input className="crm-input" id={'slack-' + id + '-channel'} maxLength={65} placeholder={placeholder}
+                  value={draft[key] ? '#' + draft[key].replace(/^#/, '') : ''}
+                  onChange={e => setDraft({ ...draft, [key]: e.target.value.replace(/^#/, '').slice(0, 64) })} />}
+            </Field>
+          );
+
+  if (proposal) {
+    const pending = busy !== null || proposal.sending;
+    const destination = saved.approvals_channel_id || saved.default_channel_id || '#crm-notifications';
+    const close = () => { if (!pending) proposal.close(); };
+    return <SidePanel title="Slack delivery" onClose={close} footer={<div className="crm-panel-buttons">
+      <Button variant="ink" disabled={pending || !loaded || !configured || !saved.enabled} onClick={() => void proposal.submit()}>
+        {proposal.sending ? 'Sending…' : 'Send proposal to Slack'}
+      </Button>
+      <Button variant="secondary" disabled={pending} onClick={close}>Close</Button>
+    </div>}>
+      {dialog}
+      <PanelStatus loading={loading} loadError={loadError} onReload={() => void reload()} error={error} notice={notice}/>
+      {loaded && !configured && <p>Connect Slack in Mail and services before sending.</p>}
+      {loaded && configured && <div className="crm-setting-stack">
+        <dl className="crm-plain-facts">
+          <dt>Workspace</dt><dd>{saved.workspace_name}</dd>
+          <dt>Destination</dt><dd style={{fontSize:".875rem"}}>{channelDestination(destination)}</dd>
+          <dt>Delivery</dt><dd>{saved.enabled ? 'Live' : 'Paused'}</dd>
+        </dl>
+        <span><span className="font-medium">Proposal</span><small style={{display:'block'}}>{proposal.title}</small></span>
+        <span><span className="font-medium">Recipient if approved</span><small style={{display:'block'}}>{proposal.recipient}</small></span>
+        {deliveries[0]?.status === 'failed' && <>
+          <Notice error title="The last delivery failed."/>
+          <p className="crm-dim" style={{fontSize:".8125rem"}}>Check the channel before sending the proposal again.</p>
+        </>}
+        <button type="button" className="crm-btn" disabled={pending} onClick={sendTestAlert}>Send test</button>
+        <ConfirmButton label="Disconnect" subject={saved.workspace_name+' and stop briefs, alerts and approvals here'}
+          disabled={pending} onConfirm={removeConnection}/>
+      </div>}
+    </SidePanel>;
+  }
+
   return (
-    <section className="crm-card" style={CARD} aria-label="Native Slack connector" aria-busy={loading}>
-      <PanelHeading icon={<MessageSquare size={16} aria-hidden="true" />} title="Native Slack Connector">
-        <span className={`crm-pill ${configured && draft.enabled ? 'crm-pill-ok' : configured ? 'crm-pill-warn' : ''}`}>
-          <span className="crm-pill-dot" aria-hidden="true" />
-          {!loaded ? 'Not loaded' : configured ? (draft.enabled ? 'Enabled' : 'Paused') : 'Not configured'}
-        </span>
-        <button
-          type="button"
-          className="crm-btn crm-btn-sm"
-          disabled={loading || busy !== null}
-          onClick={() => void reload()}
-        >
-          <RefreshCw size={12} aria-hidden="true" /> {loading ? 'Loading...' : loaded ? 'Refresh' : 'Load Config'}
-        </button>
-      </PanelHeading>
+    <section className="crm-setting-stack" aria-label="Native Slack connector" aria-busy={loading}>
+      {dialog}
+      <PageActions title="Mail and services">
+            {configured && (
+              <ConfirmButton
+                label="Disconnect"
+                subject={saved.workspace_name+' and stop briefs, alerts and approvals here'}
+                disabled={busy !== null}
+                onConfirm={removeConnection}
+              />
+            )}
 
-
+        {dirty && <button className="crm-btn" disabled={busy!==null} onClick={()=>setDraft(saved)}>Discard</button>}
+        <button type="submit" form="service-settings" className="crm-btn crm-btn-primary" disabled={!loaded || !dirty || loading || busy!==null}>Save</button>
+      </PageActions>
       <PanelStatus
         loading={loading}
         loadError={loadError}
@@ -355,65 +433,14 @@ export function SlackConnectorPanel({
         notice={notice}
       />
 
-      <div style={ROW}>
-        <div style={SPREAD_ROW}>
-          <span className="crm-kpi-label">Slack Interactivity Callback URL</span>
-          <button type="button" className="crm-btn crm-btn-sm" onClick={() => void copyCallbackUrl()}>
-            {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-            {copied ? 'Copied' : 'Copy URL'}
-          </button>
-        </div>
-        <code className="crm-mono" style={{ fontSize: '0.75rem', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-          {callbackUrl}
-        </code>
-        <span className="crm-dim">
-          Paste this into Slack App Settings &gt; Interactivity &amp; Shortcuts &gt; Request URL. Requests are verified with your signing secret reference.
-        </span>
-      </div>
-
-      <form onSubmit={saveConnection} className="crm-form-panel">
-        <div style={SPREAD_ROW}>
-          <div style={{ minWidth: 0 }}>
-            <strong style={{ fontSize: '0.875rem' }}>Delivery Status</strong>
-            <div className="crm-dim">
-              {updatedAt ? `Last updated ${formatRelativeTime(updatedAt)}` : 'Configure credentials via secretRef — raw tokens are never stored.'}
-            </div>
-          </div>
-          <TabButtons
-            label="Slack connector status"
-            options={[
-              { id: 'enabled', label: 'Enabled' },
-              { id: 'paused', label: 'Paused' },
-            ]}
-            value={draft.enabled ? 'enabled' : 'paused'}
-            disabled={busy !== null}
-            onChange={(v) => setDraft((prev) => ({ ...prev, enabled: v === 'enabled' }))}
-          />
-        </div>
-
-        <div className="crm-form-grid">
-          <Field label="Workspace Name" htmlFor="slack-workspace-name">
-            <input
-              id="slack-workspace-name"
-              className="crm-input"
-              required
-              maxLength={120}
-              placeholder="Acme Revenue Slack"
-              value={draft.workspace_name}
-              onChange={(e) => setDraft((prev) => ({ ...prev, workspace_name: e.target.value }))}
-            />
-          </Field>
-          <Field label="Slack Team ID" htmlFor="slack-team-id">
-            <input
-              id="slack-team-id"
-              className="crm-input crm-mono"
-              maxLength={64}
-              placeholder="T0123456789"
-              value={draft.team_id}
-              onChange={(e) => setDraft((prev) => ({ ...prev, team_id: e.target.value }))}
-            />
-          </Field>
-          <Field label="Meeting Prep Lead (minutes)" htmlFor="slack-prep-lead">
+      <div className="crm-brand-review">
+      <form id="service-settings" onSubmit={saveConnection} className="crm-setting-stack">
+      <span className="crm-state" data-live={showHistory && configured && saved.enabled} data-tone={showHistory && configured && saved.enabled ? 'ok' : undefined}>
+        {!showHistory ? 'Not known' : configured ? (saved.enabled ? 'Connected to ' : 'Paused · ') + saved.workspace_name : 'Not set up'}
+      </span>
+        <div className="crm-pairs">
+          {channelField(channels[0])}
+          <Field label="Minutes before a meeting" htmlFor="slack-prep-lead">
             <input
               id="slack-prep-lead"
               className="crm-input crm-num"
@@ -430,7 +457,58 @@ export function SlackConnectorPanel({
               }
             />
           </Field>
+          {channelField(channels[1])}
+          {channelField(channels[2])}
         </div>
+        {channelField(channels[3])}
+        <small>Approve and reject buttons work from Slack when interactive delivery is configured.</small>
+        {(!configured || editingWorkspace) && <>
+          <Field label="Workspace" htmlFor="slack-workspace-name">
+            <input
+              id="slack-workspace-name"
+              className="crm-input"
+              required
+              maxLength={120}
+              placeholder="Acme Revenue Slack"
+              value={draft.workspace_name}
+              onChange={(e) => setDraft((prev) => ({ ...prev, workspace_name: e.target.value }))}
+            />
+          </Field>
+        </>}
+        <details ref={options} open={!configured || !draft.workspace_name.trim()} onInvalidCapture={e=>{e.currentTarget.open=true}}>
+          <summary>More</summary>
+          {configured && !editingWorkspace && <button type="button" className="crm-btn" onClick={()=>setEditingWorkspace(true)}>Edit workspace name</button>}
+          <div className="crm-setting-stack">
+        <label className="crm-checkbox-label">
+          <Checkbox checked={draft.enabled} disabled={busy !== null}
+            onCheckedChange={checked => setDraft({ ...draft, enabled: checked === true })} /> Send future messages
+        </label>
+          <Field label="Slack Team ID" htmlFor="slack-team-id">
+            <input
+              id="slack-team-id"
+              className="crm-input crm-mono"
+              maxLength={64}
+              placeholder="T0123456789"
+              value={draft.team_id}
+              onChange={(e) => setDraft((prev) => ({ ...prev, team_id: e.target.value }))}
+            />
+          </Field>
+
+      <div style={ROW}>
+        <div style={SPREAD_ROW}>
+          <span className="crm-kpi-label">Slack Interactivity Callback URL</span>
+          <button type="button" className="crm-btn crm-btn-sm" onClick={() => void copyCallbackUrl()}>
+            {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+            {copied ? 'Copied' : 'Copy URL'}
+          </button>
+        </div>
+        <code className="crm-mono" style={{ fontSize: '0.75rem', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+          {callbackUrl}
+        </code>
+        <span className="crm-dim">
+          Paste this into Slack App Settings &gt; Interactivity &amp; Shortcuts &gt; Request URL. Requests are verified with your signing secret reference.
+        </span>
+      </div>
 
         <div className="crm-form-grid">
           <Field label="Bot Credential Ref ($secretRef)" htmlFor="slack-bot-ref">
@@ -465,135 +543,51 @@ export function SlackConnectorPanel({
           </Field>
         </div>
 
-        <div className="crm-form-grid">
-          <Field label="Default Channel ID" htmlFor="slack-default-channel">
-            <input
-              id="slack-default-channel"
-              className="crm-input crm-mono"
-              maxLength={64}
-              placeholder="C0123DEFAULT"
-              value={draft.default_channel_id}
-              onChange={(e) => setDraft((prev) => ({ ...prev, default_channel_id: e.target.value }))}
-            />
-          </Field>
-          <Field label="Meeting Prep Channel ID" htmlFor="slack-prep-channel">
-            <input
-              id="slack-prep-channel"
-              className="crm-input crm-mono"
-              maxLength={64}
-              placeholder="C0123PREP"
-              value={draft.meeting_prep_channel_id}
-              onChange={(e) => setDraft((prev) => ({ ...prev, meeting_prep_channel_id: e.target.value }))}
-            />
-          </Field>
-          <Field label="Approvals Channel ID" htmlFor="slack-approvals-channel">
-            <input
-              id="slack-approvals-channel"
-              className="crm-input crm-mono"
-              maxLength={64}
-              placeholder="C0123APPROVALS"
-              value={draft.approvals_channel_id}
-              onChange={(e) => setDraft((prev) => ({ ...prev, approvals_channel_id: e.target.value }))}
-            />
-          </Field>
-          <Field label="Deal Alerts Channel ID" htmlFor="slack-alerts-channel">
-            <input
-              id="slack-alerts-channel"
-              className="crm-input crm-mono"
-              maxLength={64}
-              placeholder="C0123DEALS"
-              value={draft.deal_alerts_channel_id}
-              onChange={(e) => setDraft((prev) => ({ ...prev, deal_alerts_channel_id: e.target.value }))}
-            />
-          </Field>
-        </div>
+          {updatedAt && <p>Last updated {formatRelativeTime(updatedAt)}</p>}
+          {channels.map(([key, label, id]) => (
+            <Field key={key} label={label + ' · ID or name'} htmlFor={'slack-' + id + '-id'}>
+              <input className="crm-input" id={'slack-' + id + '-id'} maxLength={64} value={draft[key]}
+                onChange={e => setDraft({ ...draft, [key]: e.target.value })} />
+            </Field>
+          ))}
 
         <div className="crm-form-footer">
           <div style={WRAP_ROW}>
             <button
               type="button"
               className="crm-btn"
-              disabled={busy !== null}
+              disabled={busy !== null || dirty || !configured}
               onClick={sendTestAlert}
             >
-              <Send size={13} aria-hidden="true" /> {busy === 'test' ? 'Sending...' : 'Send Test Alert'}
+              {busy === 'test' ? 'Sending...' : 'Send test'}
             </button>
-            {configured && (
-              <ConfirmButton
-                label="Disconnect"
-                subject={draft.workspace_name}
-                disabled={busy !== null}
-                onConfirm={removeConnection}
-              />
-            )}
           </div>
-          <button type="submit" className="crm-btn crm-btn-primary" disabled={busy !== null}>
-            {busy === 'save' ? 'Saving...' : 'Save Slack Connector'}
-          </button>
         </div>
+          <button type="button" className="crm-btn" disabled={dirty || loading || busy!==null} onClick={()=>void reload()}>Refresh</button>
+          </div>
+        </details>
       </form>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.5rem', minWidth: 0 }}>
-        <div style={SPREAD_ROW}>
-          <strong style={{ fontSize: '0.875rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-            <BellRing size={14} aria-hidden="true" /> Recent Deliveries
-          </strong>
-          <span className="crm-dim crm-num">{deliveries.length.toLocaleString()} logged</span>
-        </div>
-
+      <Card>
+        <CardHeader><CardTitle>Recent messages</CardTitle></CardHeader>
         {deliveries.length === 0 ? (
           <p className="crm-muted" style={{ margin: 0 }}>
-            {loaded
-              ? 'No Slack deliveries logged yet. Send a test alert to verify channel routing.'
-              : 'Click Load Config to inspect saved Slack settings and recent deliveries.'}
+            {showHistory && '0 logged. No Slack deliveries yet. Send a test alert to verify channel routing.'}
           </p>
         ) : (
-          <div className="crm-table-wrap" style={{ boxShadow: 'none' }}>
-            <table className="crm-table" aria-label="Recent Slack deliveries">
-              <thead>
-                <tr>
-                  <th>Event</th>
-                  <th>Channel</th>
-                  <th>Status</th>
-                  <th style={{ textAlign: 'right' }}>Timestamp</th>
-                </tr>
-              </thead>
-              <tbody>
-                {deliveries.map((d) => (
-                  <tr key={d.id}>
-                    <td>
-                      <span className="crm-pill" style={WRAP_PILL}>
-                        {formatHumanLabel(d.event_kind)}
-                      </span>
-                    </td>
-                    <td className="crm-mono" style={{ fontSize: '0.75rem' }}>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                        <Hash size={11} aria-hidden="true" />
-                        {d.channel_id}
-                      </span>
-                    </td>
-                    <td>
-                      <div style={{ display: 'grid', gap: '0.25rem' }}>
-                        <span className={`crm-pill ${deliveryStatusTone(d.status)}`} style={{ justifySelf: 'start' }}>
-                          <span className="crm-pill-dot" aria-hidden="true" />
-                          {formatHumanLabel(d.status)}
-                        </span>
-                        {d.error_message && <span className="crm-dim">{d.error_message}</span>}
-                      </div>
-                    </td>
-                    <td
-                      className="crm-dim crm-num"
-                      title={d.created_at || undefined}
-                      style={{ textAlign: 'right', whiteSpace: 'nowrap' }}
-                    >
-                      {d.created_at ? formatRelativeTime(d.created_at) : '—'}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <ul className="crm-setting-stack" style={{padding:"1rem",margin:0,listStyle:"none"}} aria-label="Recent Slack deliveries">
+            {deliveries.map(d=><li key={d.id}>
+              <div style={SPREAD_ROW}>
+                <span className="crm-state">{formatHumanLabel(d.event_kind)} · {deliveryStatusLabel(d.status)}</span>
+                <small>{d.created_at ? formatShortDate(d.created_at) : '—'}</small>
+              </div>
+              <small className="crm-help">{channelLabel(d.channel_id)}</small>
+              {isChannelId(d.channel_id) && <details><summary>For developers</summary>{d.channel_id}</details>}
+              {d.error_message && <p>{d.error_message}</p>}
+            </li>)}
+          </ul>
         )}
+      </Card>
       </div>
     </section>
   );

@@ -585,6 +585,44 @@
       "relrowsecurity": true,
       "relforcerowsecurity": true
     },
+    "public.crm_cadence_dispatch_claims": {
+      "kind": "r",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "@creator", "DELETE", false],
+        ["@creator", "@creator", "INSERT", false],
+        ["@creator", "@creator", "MAINTAIN", false],
+        ["@creator", "@creator", "REFERENCES", false],
+        ["@creator", "@creator", "SELECT", false],
+        ["@creator", "@creator", "TRIGGER", false],
+        ["@creator", "@creator", "TRUNCATE", false],
+        ["@creator", "@creator", "UPDATE", false],
+        ["@creator", "crm_app", "SELECT", false]
+      ],
+      "public": [],
+      "relkind": "r",
+      "implicit": false,
+      "policies": [
+        [
+          "tenant_isolation",
+          "*",
+          true,
+          [
+            "PUBLIC"
+          ],
+          "(org_id = ( SELECT public.archway_org_id() AS archway_org_id))",
+          "(org_id = ( SELECT public.archway_org_id() AS archway_org_id))"
+        ]
+      ],
+      "triggers": [],
+      "effective": [
+        "SELECT"
+      ],
+      "reloptions": null,
+      "relispartition": false,
+      "relrowsecurity": true,
+      "relforcerowsecurity": true
+    },
     "public.crm_cadence_runs": {
       "kind": "r",
       "owner": "@creator",
@@ -848,6 +886,50 @@
       "effective": [
         "INSERT",
         "SELECT"
+      ],
+      "reloptions": null,
+      "relispartition": false,
+      "relrowsecurity": true,
+      "relforcerowsecurity": true
+    },
+    "public.crm_connections_outbox": {
+      "kind": "r",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "@creator", "DELETE", false],
+        ["@creator", "@creator", "INSERT", false],
+        ["@creator", "@creator", "MAINTAIN", false],
+        ["@creator", "@creator", "REFERENCES", false],
+        ["@creator", "@creator", "SELECT", false],
+        ["@creator", "@creator", "TRIGGER", false],
+        ["@creator", "@creator", "TRUNCATE", false],
+        ["@creator", "@creator", "UPDATE", false],
+        ["@creator", "crm_app", "DELETE", false],
+        ["@creator", "crm_app", "INSERT", false],
+        ["@creator", "crm_app", "SELECT", false],
+        ["@creator", "crm_app", "UPDATE", false]
+      ],
+      "public": [],
+      "relkind": "r",
+      "implicit": false,
+      "policies": [
+        [
+          "tenant_isolation",
+          "*",
+          true,
+          [
+            "PUBLIC"
+          ],
+          "(org_id = ( SELECT public.archway_org_id() AS archway_org_id))",
+          "(org_id = ( SELECT public.archway_org_id() AS archway_org_id))"
+        ]
+      ],
+      "triggers": [],
+      "effective": [
+        "DELETE",
+        "INSERT",
+        "SELECT",
+        "UPDATE"
       ],
       "reloptions": null,
       "relispartition": false,
@@ -4023,6 +4105,24 @@
       ],
       "prosecdef": false
     },
+    "public.crm_connections_due_orgs(text)": {
+      "kind": "f",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "@creator", "EXECUTE", false],
+        ["@creator", "crm_app", "EXECUTE", false]
+      ],
+      "public": [],
+      "prokind": "f",
+      "implicit": false,
+      "effective": [
+        "EXECUTE"
+      ],
+      "proconfig": [
+        "search_path=pg_catalog, pg_temp"
+      ],
+      "prosecdef": true
+    },
     "public.crm_cosine_similarity(real[], real[])": {
       "kind": "f",
       "owner": "@creator",
@@ -4075,7 +4175,86 @@
       "prosecdef": false
     }
   },
-  "columns": {},
+  "columns": {
+    "public.crm_cadence_dispatch_claims.acknowledged_at": {
+      "kind": "c",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "crm_app", "UPDATE", false]
+      ],
+      "public": [],
+      "implicit": false,
+      "effective": [
+        "SELECT",
+        "UPDATE"
+      ]
+    },
+    "public.crm_cadence_dispatch_claims.org_id": {
+      "kind": "c",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "crm_app", "INSERT", false]
+      ],
+      "public": [],
+      "implicit": false,
+      "effective": [
+        "INSERT",
+        "SELECT"
+      ]
+    },
+    "public.crm_cadence_dispatch_claims.receipt_id": {
+      "kind": "c",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "crm_app", "UPDATE", false]
+      ],
+      "public": [],
+      "implicit": false,
+      "effective": [
+        "SELECT",
+        "UPDATE"
+      ]
+    },
+    "public.crm_cadence_dispatch_claims.run_id": {
+      "kind": "c",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "crm_app", "INSERT", false]
+      ],
+      "public": [],
+      "implicit": false,
+      "effective": [
+        "INSERT",
+        "SELECT"
+      ]
+    },
+    "public.crm_cadence_dispatch_claims.step_index": {
+      "kind": "c",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "crm_app", "INSERT", false]
+      ],
+      "public": [],
+      "implicit": false,
+      "effective": [
+        "INSERT",
+        "SELECT"
+      ]
+    },
+    "public.crm_cadence_dispatch_claims.transport": {
+      "kind": "c",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "crm_app", "INSERT", false]
+      ],
+      "public": [],
+      "implicit": false,
+      "effective": [
+        "INSERT",
+        "SELECT"
+      ]
+    }
+  },
   "defaults": {
     "@creator/public/S": {
       "kind": "S",

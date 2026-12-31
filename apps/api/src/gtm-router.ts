@@ -1,25 +1,8 @@
-/**
- * Middle-Out Agentic GTM Router, Immutable Origin-Bucket Attribution,
- * 3-Lane Dynamic Motion Scoring (HIGH / MID / LOW), and 4-Field Closed-Deal Return Stroke.
- *
- * Pure zero-dependency TypeScript so API routes, Postgres 18 tests, and unit tests
- * share deterministic scoring and calibration logic.
- */
+import { convertCurrencyCents, forecastOutcome, type OriginBucketSourceData } from '@archwayai/crm-db';
+export type { OriginBucketSourceData } from '@archwayai/crm-db';
 
-export type GtmOriginBucket =
-  | 'linkedin_profile_viewer'
-  | 'linkedin_post_engager'
-  | 'linkedin_connection'
-  | 'linkedin_dm'
-  | 'linkedin_company_page'
-  | 'website_intent'
-  | 'website_form'
-  | 'pricing_estimator'
-  | 'mcp_install'
-  | 'cold_outbound'
-  | 'gmail_thread'
-  | 'referral'
-  | 'other';
+import type { GtmOriginBucket } from '@archwayai/crm-contracts';
+export type { GtmOriginBucket } from '@archwayai/crm-contracts';
 
 export type GtmMotionLane = 'HIGH' | 'MID' | 'LOW';
 
@@ -44,6 +27,8 @@ export const GTM_ORIGIN_BUCKET_CATALOG: readonly GtmBucketMeta[] = [
   { bucket: 'linkedin_company_page', label: 'LinkedIn Company Page', category: 'linkedin_company', baseIntentPoints: 22 },
   { bucket: 'pricing_estimator', label: 'Interactive Pricing Estimator', category: 'website', baseIntentPoints: 40 },
   { bucket: 'website_form', label: 'Website Lead Form', category: 'website', baseIntentPoints: 34 },
+  { bucket: 'newsletter_sub', label: 'Newsletter signup', category: 'website', baseIntentPoints: 12 },
+  { bucket: 'demo_or_early_access', label: 'Demo or early access request', category: 'website', baseIntentPoints: 34 },
   { bucket: 'website_intent', label: 'Website Intent (archway.js)', category: 'website', baseIntentPoints: 28 },
   { bucket: 'mcp_install', label: 'MCP / CLI Install', category: 'product_other', baseIntentPoints: 32 },
   { bucket: 'referral', label: 'Referral / Partner', category: 'product_other', baseIntentPoints: 36 },
@@ -150,6 +135,7 @@ export interface ImmutableOriginMergeResult {
   capture_event_count: number;
   distinct_bucket_count: number;
   previous_motion_lane: GtmMotionLane | null;
+  prior_touch: GtmCaptureHistoryEntry | null;
 }
 
 /**
@@ -237,6 +223,7 @@ export function mergeImmutableOriginBucket(
     capture_event_count: nextCount,
     distinct_bucket_count: distinctBuckets.size,
     previous_motion_lane: previousMotionLane,
+    prior_touch: prevHistory.at(-1) ?? null,
   };
 }
 
@@ -249,8 +236,8 @@ export interface GtmRouterScoringInput {
   companyName?: string | null;
   firstName?: string | null;
   estimatedBudgetCents?: number | null;
-  distinctBucketCount: number;
-  captureEventCount: number;
+  capturedAt: string;
+  priorTouch: Pick<GtmCaptureHistoryEntry, 'bucket' | 'captured_at'> | null;
   previousMotionLane: GtmMotionLane | null;
   priorScore?: number | null;
   note?: string | null;
@@ -270,6 +257,7 @@ export interface GtmRouterDecision {
   fit_score: number;
   intent_score: number;
   recency_bonus: number;
+  score_adjustment: number;
   total_score: number;
   motion_lane: GtmMotionLane;
   previous_motion_lane: GtmMotionLane | null;
@@ -340,23 +328,27 @@ export function computeGtmRouterDecision(input: GtmRouterScoringInput): GtmRoute
 
   const latestMeta = getOriginBucketMeta(input.latestBucket);
   const originMeta = getOriginBucketMeta(input.originBucket);
-  let intentScore = latestMeta.baseIntentPoints;
+  fitScore = Math.min(60, fitScore);
+  const intentScore = latestMeta.baseIntentPoints;
   reasons.push(`Captured via ${latestMeta.label}`);
 
-  // Multi-touch / cross-bucket momentum boosts dynamic promotion from LOW/MID -> HIGH.
-  let recencyBonus = 0;
-  if (input.distinctBucketCount >= 2) {
-    recencyBonus += 14;
-    reasons.push(`Cross-channel engagement (${input.distinctBucketCount} capture buckets)`);
-  } else if (input.captureEventCount >= 2) {
-    recencyBonus += 8;
-    reasons.push(`Repeat touch (${input.captureEventCount} captured events)`);
+  // Both momentum and carryover expire after 30 days. Use the last observed touch,
+  // never the lifetime channel count, which includes the immutable first touch.
+  const ageMs = Date.parse(input.capturedAt) - Date.parse(input.priorTouch?.captured_at ?? '');
+  const weight = ageMs >= 0 ? Math.max(0, 1 - ageMs / (30 * 86_400_000)) : 0;
+  const crossChannel = input.priorTouch?.bucket !== input.latestBucket;
+  const recencyBonus = Math.round((crossChannel ? 14 : 8) * weight);
+  if (recencyBonus) {
+    reasons.push(`${crossChannel ? 'Cross-channel engagement' : 'Repeat touch'} (+${recencyBonus})`);
   }
-
-  const computedTotal = Math.max(10, Math.min(99, fitScore + intentScore + recencyBonus));
-  const priorScore = typeof input.priorScore === 'number' && Number.isFinite(input.priorScore) ? input.priorScore : 0;
-  // Never demote below a decayed floor on a fresh positive signal.
-  const totalScore = Math.max(computedTotal, Math.min(99, Math.round(priorScore * 0.85) + 6));
+  const subtotal = fitScore + intentScore + recencyBonus;
+  const priorScore = typeof input.priorScore === 'number' && Number.isFinite(input.priorScore)
+    ? Math.min(99, input.priorScore) : 0;
+  const floor = Math.round((priorScore * 0.85 + 6) * weight);
+  const totalScore = Math.min(99, Math.max(subtotal, floor));
+  const adjustment = totalScore - subtotal;
+  if (adjustment > 0) reasons.push(`Recent score carryover (+${adjustment})`);
+  if (adjustment < 0) reasons.push(`Score capped at 99 (${adjustment})`);
 
   const motionLane: GtmMotionLane =
     totalScore >= highMin ? 'HIGH' : totalScore >= midMin ? 'MID' : 'LOW';
@@ -395,9 +387,10 @@ export function computeGtmRouterDecision(input: GtmRouterScoringInput): GtmRoute
   const draftReplyText = `Hi ${greeting},\n\nSaw your recent interaction (${latestMeta.label.toLowerCase()}) and wanted to reach out directly.${noteSnippet} Happy to share concrete numbers, a 1:1 buyer workspace, or jump on a quick 15-minute live walkthrough whenever timing works.\n\nBest,\nYour Archway Team`;
 
   return {
-    fit_score: Math.min(60, fitScore),
+    fit_score: fitScore,
     intent_score: intentScore,
     recency_bonus: recencyBonus,
+    score_adjustment: adjustment,
     total_score: totalScore,
     motion_lane: motionLane,
     previous_motion_lane: input.previousMotionLane,
@@ -420,35 +413,18 @@ export function computeTimeInMotionDays(
   return Math.max(0, Math.round((endMs - startMs) / (1000 * 60 * 60 * 24)));
 }
 
-export interface OriginBucketSourceData {
-  people: Array<{
-    id: string;
-    primary_email_norm: string | null;
-    first_name: string | null;
-    last_name: string | null;
-    company_id: string | null;
-    custom_fields: Record<string, unknown>;
-    created_at: string;
-  }>;
-  companies: Array<{
-    id: string;
-    name: string;
-    domain_norm: string | null;
-    custom_fields: Record<string, unknown>;
-    created_at: string;
-  }>;
-  deals: Array<{
-    id: string;
-    title: string;
-    stage_slug: string;
-    status: 'open' | 'won' | 'lost';
-    amount_cents: number;
-    company_id: string | null;
-    primary_person_id: string | null;
-    custom_fields: Record<string, unknown>;
-    created_at: string;
-    updated_at: string;
-  }>;
+export function originMoney(source: OriginBucketSourceData) {
+  const rates = new Map((source.fx ?? []).map(r => [`${r.from_currency}->${r.to_currency}`, r.rate_micros]));
+  const missingPairs = new Set<string>();
+  return {
+    missingPairs,
+    amount(deal: OriginBucketSourceData['deals'][number]) {
+      const fx = convertCurrencyCents(Math.max(0, deal.amount_cents), deal.currency ?? 'USD', 'USD', rates);
+      if (fx.ok) return fx.convertedCents;
+      missingPairs.add(fx.missingPair);
+      return 0;
+    },
+  };
 }
 
 export interface OriginBucketMetricRow {
@@ -465,7 +441,7 @@ export interface OriginBucketMetricRow {
   won_deals_count: number;
   won_revenue_cents: number;
   lost_deals_count: number;
-  win_rate_bps: number;
+  win_rate_bps: number | null;
   revenue_per_lead_cents: number;
   avg_won_days_in_motion: number | null;
   avg_lost_days_in_motion: number | null;
@@ -491,10 +467,12 @@ export interface LossReasonEntry {
 }
 
 export interface OriginBucketAnalyticsReport {
+  currency: 'USD';
+  missing_fx_pairs: string[];
   generated_at: string;
   motion_lanes: {
     high_count: number;
-    high_share_pct: number;
+    high_share_pct: number | null;
     target_high_share_pct: number;
     mid_count: number;
     low_count: number;
@@ -507,7 +485,7 @@ export interface OriginBucketAnalyticsReport {
     total_won_deals: number;
     total_lost_deals: number;
     total_won_revenue_cents: number;
-    overall_win_rate_bps: number;
+    overall_win_rate_bps: number | null;
   };
   buckets: OriginBucketMetricRow[];
   calibration_alerts: CalibrationAlert[];
@@ -539,6 +517,7 @@ function readLaneFromCustomFields(cf: Record<string, unknown> | null | undefined
 }
 
 export function computeOriginBucketAnalytics(source: OriginBucketSourceData): OriginBucketAnalyticsReport {
+  const money = originMoney(source);
   const personById = new Map(source.people.map((p) => [p.id, p]));
   const companyById = new Map(source.companies.map((c) => [c.id, c]));
 
@@ -631,21 +610,8 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
       readBucketFromCustomFields(comp?.custom_fields) ??
       'other';
     const acc = ensure(bucket);
-    const amountCents = Math.max(0, Number(deal.amount_cents ?? 0) || 0);
-
-    const outcomeField = typeof deal.custom_fields?.deal_outcome === 'string'
-      ? deal.custom_fields.deal_outcome.toLowerCase()
-      : null;
-    const isWon =
-      outcomeField === 'won'
-        ? true
-        : outcomeField === 'lost'
-          ? false
-          : deal.status === 'won' || deal.stage_slug === 'closed_won';
-    const isLost =
-      outcomeField === 'lost'
-        ? true
-        : !isWon && (deal.status === 'lost' || deal.stage_slug === 'closed_lost');
+    const amountCents = money.amount(deal);
+    const outcome = forecastOutcome(deal);
 
     const firstSeenIso =
       (typeof person?.custom_fields?.first_seen_at === 'string' && person.custom_fields.first_seen_at) ||
@@ -662,14 +628,14 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
       deal.updated_at;
     const daysInMotion = explicitDays ?? computeTimeInMotionDays(firstSeenIso, closedAtIso);
 
-    if (isWon) {
+    if (outcome === 'won') {
       acc.won_deals_count += 1;
       acc.won_revenue_cents += amountCents;
       acc.won_days_sum += daysInMotion;
       acc.won_days_n += 1;
       totalWonDeals += 1;
       totalWonRevenueCents += amountCents;
-    } else if (isLost) {
+    } else if (outcome === 'lost') {
       acc.lost_deals_count += 1;
       acc.lost_days_sum += daysInMotion;
       acc.lost_days_n += 1;
@@ -704,7 +670,7 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
     .map(([bucket, acc]) => {
       const meta = getOriginBucketMeta(bucket);
       const decided = acc.won_deals_count + acc.lost_deals_count;
-      const winRateBps = decided > 0 ? Math.round((acc.won_deals_count / decided) * 10000) : 0;
+      const winRateBps = decided > 0 ? Math.round((acc.won_deals_count / decided) * 10000) : null;
       const revPerLead = acc.leads_count > 0 ? Math.round(acc.won_revenue_cents / acc.leads_count) : 0;
       return {
         bucket,
@@ -733,12 +699,12 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
     });
 
   const totalRouted = highCount + midCount + lowCount;
-  const highSharePct = totalRouted > 0 ? Math.round((highCount / totalRouted) * 100) : 0;
+  const highSharePct = totalRouted > 0 ? Math.round((highCount / totalRouted) * 100) : null;
   const decidedTotal = totalWonDeals + totalLostDeals;
-  const overallWinRateBps = decidedTotal > 0 ? Math.round((totalWonDeals / decidedTotal) * 10000) : 0;
+  const overallWinRateBps = decidedTotal > 0 ? Math.round((totalWonDeals / decidedTotal) * 10000) : null;
 
   const calibrationAlerts: CalibrationAlert[] = [];
-  if (totalRouted >= 5 && highSharePct > 15) {
+  if (totalRouted >= 5 && highSharePct != null && highSharePct > 15) {
     calibrationAlerts.push({
       severity: 'warn',
       code: 'HIGH_LANE_OVERLOADED',
@@ -769,7 +735,14 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
   const topEfficiencyBucket = buckets
     .filter((b) => b.won_deals_count > 0 && b.leads_count > 0)
     .sort((a, b) => b.revenue_per_lead_cents - a.revenue_per_lead_cents)[0];
-  if (topEfficiencyBucket) {
+  if (money.missingPairs.size) {
+    calibrationAlerts.push({
+      severity: 'warn',
+      code: 'MISSING_FX',
+      title: 'Revenue totals are incomplete',
+      detail: `Deal counts include all currencies. Amounts exclude missing exchange rates for ${[...money.missingPairs].sort().join(', ')}.`,
+    });
+  } else if (topEfficiencyBucket) {
     calibrationAlerts.push({
       severity: 'info',
       code: 'TOP_EFFICIENCY_BUCKET',
@@ -782,6 +755,8 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
 
   return {
     generated_at: new Date().toISOString(),
+    currency: 'USD',
+    missing_fx_pairs: [...money.missingPairs].sort(),
     motion_lanes: {
       high_count: highCount,
       high_share_pct: highSharePct,

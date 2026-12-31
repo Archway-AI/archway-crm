@@ -28,5 +28,11 @@ export default async function AskPage({
   const live = await crmServerFetch<AskBootstrapInput>(`/v1/ask/bootstrap${query}`);
   const bootstrap: AskBootstrapInput = live.ok ? live.data : EMPTY_ASK_BOOTSTRAP;
 
-  return <AskWorkspace initialBootstrap={bootstrap} />;
+  const thread = (bootstrap.active_thread as { thread?: { id?: string } } | null)?.thread;
+  const missing = !!rawThreadId && thread?.id !== rawThreadId;
+  return <>
+    {!live.ok && process.env.CRM_API_URL && <p role="alert">Could not load conversations or field runs.</p>}
+    <AskWorkspace key={rawThreadId} missingThreadId={missing ? rawThreadId : undefined}
+      initialBootstrap={missing ? { ...bootstrap, active_thread: null } : bootstrap} />
+  </>;
 }

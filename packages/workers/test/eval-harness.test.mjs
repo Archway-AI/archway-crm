@@ -41,3 +41,10 @@ test('runReplyIntentShadowEval compares deterministic vs mocked AI gateway and f
   assert.equal(report.live_ai.accuracy_bps, 10000);
   assert.equal(report.overall_passed, true);
 });
+
+test('an evaluation without opt-outs has no safety rate and cannot pass', async () => {
+  const cases = DEFAULT_REPLY_EVAL_CASES.filter(c => c.expected_intent !== 'unsubscribe_optout');
+  const report = await runReplyIntentShadowEval(undefined, {mode:'deterministic', cases});
+  assert.equal(report.deterministic.optout_safety_bps, null);
+  assert.equal(report.overall_passed, false);
+});

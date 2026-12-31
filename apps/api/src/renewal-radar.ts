@@ -1,6 +1,7 @@
 export interface RenewalRadarCompanyInput {
   id: string;
   name: string;
+  currency?: string | null;
   domain_norm?: string | null;
   arr_cents: number;
   owner_id?: string | null;
@@ -12,6 +13,7 @@ export interface RenewalRadarCompanyInput {
 export interface RenewalRadarDealInput {
   id: string;
   title: string;
+  currency?: string | null;
   stage_slug: string;
   status: 'open' | 'won' | 'lost';
   amount_cents: number;
@@ -32,7 +34,8 @@ export interface UpcomingRenewalItem {
   deal_title: string | null;
   primary_person_id: string | null;
   owner_id: string | null;
-  arr_cents: number;
+  arr_cents: number | null;
+  currency: string | null;
   renewal_date: string;
   days_until_renewal: number;
   window: 'overdue' | '30d' | '60d' | '90d';
@@ -41,16 +44,29 @@ export interface UpcomingRenewalItem {
   has_open_renewal_deal: boolean;
 }
 
-export interface RenewalRadarSummary {
+export interface RenewalSourceStatus {
+  source_incomplete: boolean;
+  incomplete_reason?: string | null;
+}
+
+export interface RenewalRadarSummary extends RenewalSourceStatus {
   generated_at: string;
-  active_arr_cents: number;
-  implied_mrr_cents: number;
-  expansion_pipeline_cents: number;
-  renewal_pipeline_cents: number;
-  at_risk_renewal_arr_cents: number;
-  net_dollar_retention_bps: number;
+  active_arr_cents: number | null;
+  active_arr_currency: string | null;
+  implied_mrr_cents: number | null;
+  implied_mrr_currency: string | null;
+  expansion_pipeline_cents: number | null;
+  expansion_pipeline_currency: string | null;
+  renewal_pipeline_cents: number | null;
+  renewal_pipeline_currency: string | null;
+  at_risk_renewal_arr_cents: number | null;
+  at_risk_renewal_arr_currency: string | null;
+  net_dollar_retention_bps: number | null;
+  retention_unavailable_reason: string | null;
   customer_count: number;
   counts: {
+    open_renewals: number;
+    open_expansions: number;
     overdue: number;
     next_30d: number;
     next_60d: number;
@@ -60,8 +76,48 @@ export interface RenewalRadarSummary {
   upcoming_renewals: UpcomingRenewalItem[];
 }
 
+const SAMPLE_LIMIT_WARNING = 'Renewal counts are partial because company or deal data exceeded the sample limit.';
+
+export function renewalSourceStatus(radar?: RenewalRadarSummary | null): RenewalSourceStatus {
+  if (!radar) return { source_incomplete: true, incomplete_reason: 'Renewal counts are unavailable.' };
+  return {
+    source_incomplete: radar.source_incomplete,
+    incomplete_reason: radar.source_incomplete ? radar.incomplete_reason ?? SAMPLE_LIMIT_WARNING : null,
+  };
+}
+
 const RENEWAL_HINT_RE = /\b(renew|renewal|retainer|annual|subscription|contract)\b/i;
 const EXPANSION_HINT_RE = /\b(expand|expansion|upsell|upgrade|add-?on|seats|tier)\b/i;
+
+type Amount =
+  | { cents: number; currency: string | null }
+  | { cents: null; currency: null; reason: 'Multiple currencies' | 'Currency unavailable' | 'Incomplete company or deal data' | 'Ambiguous renewal amount' };
+
+const empty: Amount = { cents: 0, currency: null };
+
+function amount(cents: number | null, currency?: string | null): Amount {
+  if (cents === 0) return empty;
+  const code = currency?.trim().toUpperCase();
+  return cents !== null && code && /^[A-Z]{3}$/.test(code)
+    ? { cents, currency: code }
+    : { cents: null, currency: null, reason: 'Currency unavailable' };
+}
+
+function combine(a: Amount, b: Amount, operation: 'add' | 'subtract' | 'max' = 'add'): Amount {
+  if (a.cents === null) return a;
+  if (b.cents === null) return b;
+  if (a.currency && b.currency && a.currency !== b.currency) {
+    return { cents: null, currency: null, reason: 'Multiple currencies' };
+  }
+  const cents = operation === 'max' ? Math.max(a.cents, b.cents)
+    : operation === 'subtract' ? a.cents - b.cents : a.cents + b.cents;
+  return { cents, currency: a.currency ?? b.currency };
+}
+
+function recurringAmount(deal: RenewalRadarDealInput): Amount {
+  const cents = (deal.recurring_arr_cents ?? 0) > 0 ? Number(deal.recurring_arr_cents) : Number(deal.amount_cents ?? 0);
+  return amount(cents, deal.currency);
+}
 
 function parseIsoDateOnly(raw: unknown): Date | null {
   if (typeof raw !== 'string') return null;
@@ -90,6 +146,7 @@ function formatDateOnly(d: Date): string {
 export function computeRenewalRadar(input: {
   companies: readonly RenewalRadarCompanyInput[];
   deals: readonly RenewalRadarDealInput[];
+  source_incomplete?: boolean;
   nowIso?: string;
 }): RenewalRadarSummary {
   const now = input.nowIso ? new Date(input.nowIso) : new Date();
@@ -101,16 +158,27 @@ export function computeRenewalRadar(input: {
   }
 
   // Group deals by company so we never double-count ARR and can detect active renewal / expansion motions
-  const wonArrByCompany = new Map<string, number>();
+  const wonArrByCompany = new Map<string, Amount>();
   const latestWonDealByCompany = new Map<string, RenewalRadarDealInput>();
-  const openRenewalDealByCompany = new Map<string, RenewalRadarDealInput>();
+  const openRenewalDealByCompany = new Map<string, { deal: RenewalRadarDealInput; dueDay: number; pipeline: Amount; multiple: boolean }>();
   const customerCompanyIds = new Set<string>();
 
-  let standaloneWonArrCents = 0;
-  let expansionPipelineCents = 0;
-  let renewalPipelineCents = 0;
-  let expansionWonCents = 0;
-  let churnLostCents = 0;
+  const incompleteReason = input.source_incomplete
+    ? SAMPLE_LIMIT_WARNING
+    : input.deals.some(d => d.company_id && !companyById.has(d.company_id))
+      ? 'Renewal counts are partial because some linked companies are missing.'
+      : null;
+  const incomplete = incompleteReason !== null;
+  const initialTotal: Amount = incomplete
+    ? { cents: null, currency: null, reason: 'Incomplete company or deal data' }
+    : empty;
+  let activeArr: Amount = initialTotal;
+  let expansionPipeline: Amount = initialTotal;
+  let renewalPipeline: Amount = initialTotal;
+  let openRenewals = 0;
+  let openExpansions = 0;
+  let expansionWon: Amount = initialTotal;
+  let churnLost: Amount = initialTotal;
 
   for (const c of input.companies) {
     if ((c.arr_cents ?? 0) > 0 || c.lifecycle_stage === 'customer') {
@@ -119,7 +187,7 @@ export function computeRenewalRadar(input: {
   }
 
   for (const d of input.deals) {
-    const recurringValue = (d.recurring_arr_cents ?? 0) > 0 ? Number(d.recurring_arr_cents) : Number(d.amount_cents ?? 0);
+    const recurringValue = recurringAmount(d);
     const isRenewal =
       Boolean(d.subscription_contract_id) ||
       RENEWAL_HINT_RE.test(d.title) ||
@@ -127,26 +195,28 @@ export function computeRenewalRadar(input: {
     const isExpansion = EXPANSION_HINT_RE.test(d.title) || EXPANSION_HINT_RE.test(d.stage_slug);
 
     if (d.status === 'won') {
+      if (isExpansion) expansionWon = combine(expansionWon, recurringValue);
       if (d.company_id) {
         customerCompanyIds.add(d.company_id);
-        wonArrByCompany.set(d.company_id, (wonArrByCompany.get(d.company_id) ?? 0) + recurringValue);
+        wonArrByCompany.set(d.company_id, combine(wonArrByCompany.get(d.company_id) ?? empty, recurringValue));
         const existing = latestWonDealByCompany.get(d.company_id);
-        if (!existing || String(d.close_date ?? d.updated_at ?? '') > String(existing.close_date ?? existing.updated_at ?? '')) {
+        const date = d.close_date ?? d.updated_at ?? '';
+        const previousDate = existing?.close_date ?? existing?.updated_at ?? '';
+        if (!existing || date > previousDate || (date === previousDate && d.id < existing.id)) {
           latestWonDealByCompany.set(d.company_id, d);
         }
       } else {
-        standaloneWonArrCents += recurringValue;
+        activeArr = combine(activeArr, recurringValue);
       }
-      if (isExpansion) expansionWonCents += recurringValue;
     } else if (d.status === 'lost' && isRenewal) {
-      churnLostCents += recurringValue;
+      churnLost = combine(churnLost, recurringValue);
     }
   }
 
   // Second pass for open deals now that customerCompanyIds is populated
   for (const d of input.deals) {
     if (d.status !== 'open') continue;
-    const val = (d.recurring_arr_cents ?? 0) > 0 ? Number(d.recurring_arr_cents) : Number(d.amount_cents ?? 0);
+    const val = recurringAmount(d);
     const isRenewal =
       Boolean(d.subscription_contract_id) ||
       RENEWAL_HINT_RE.test(d.title) ||
@@ -154,35 +224,38 @@ export function computeRenewalRadar(input: {
     const isExpansion = EXPANSION_HINT_RE.test(d.title) || EXPANSION_HINT_RE.test(d.stage_slug);
 
     if (isRenewal) {
-      renewalPipelineCents += val;
+      openRenewals += 1;
+      renewalPipeline = combine(renewalPipeline, val);
       if (d.company_id) {
         const existing = openRenewalDealByCompany.get(d.company_id);
-        if (!existing || val > existing.amount_cents) {
-          openRenewalDealByCompany.set(d.company_id, d);
-        }
+        const pipeline = combine(existing?.pipeline ?? empty, val);
+        const date = parseIsoDateOnly(d.close_date);
+        const days = date ? daysBetweenUtc(todayUtc, date) : Infinity;
+        const dueDay = Math.abs(days) <= 90 ? days : Infinity;
+        const selected = !existing || dueDay < existing.dueDay || (dueDay === existing.dueDay && d.id < existing.deal.id)
+          ? { deal: d, dueDay } : existing;
+        openRenewalDealByCompany.set(d.company_id, { ...selected, pipeline, multiple: Boolean(existing) });
       }
     } else if (isExpansion || (d.company_id && customerCompanyIds.has(d.company_id))) {
-      expansionPipelineCents += val;
+      openExpansions += 1;
+      expansionPipeline = combine(expansionPipeline, val);
     }
   }
 
-  let activeArrCents = standaloneWonArrCents;
   const upcoming: UpcomingRenewalItem[] = [];
   const seenKeys = new Set<string>();
 
   for (const c of input.companies) {
-    const companyArr = Math.max(Number(c.arr_cents ?? 0), wonArrByCompany.get(c.id) ?? 0);
-    if (companyArr > 0) {
-      activeArrCents += companyArr;
-    }
+    const companyArr = combine(amount(Number(c.arr_cents ?? 0), c.currency), wonArrByCompany.get(c.id) ?? empty, 'max');
+    activeArr = combine(activeArr, companyArr);
 
-    const openRenewal = openRenewalDealByCompany.get(c.id) ?? null;
+    const open = openRenewalDealByCompany.get(c.id);
+    const openRenewal = open?.deal;
     const latestWon = latestWonDealByCompany.get(c.id) ?? null;
     const cf = c.custom_fields ?? {};
 
-    let renewalDate: Date | null =
-      parseIsoDateOnly(cf.renewal_date ?? cf.contract_renewal_date ?? cf.next_renewal_date) ??
-      (openRenewal ? parseIsoDateOnly(openRenewal.close_date) : null);
+    const companyDate = parseIsoDateOnly(cf.renewal_date ?? cf.contract_renewal_date ?? cf.next_renewal_date);
+    let renewalDate = companyDate ?? parseIsoDateOnly(openRenewal?.close_date);
 
     if (!renewalDate && latestWon) {
       const wonDate = parseIsoDateOnly(latestWon.close_date) ?? parseIsoDateOnly(latestWon.updated_at);
@@ -195,8 +268,15 @@ export function computeRenewalRadar(input: {
     const daysUntil = daysBetweenUtc(todayUtc, renewalDate);
     if (daysUntil > 90 || daysUntil < -90) continue;
 
-    const arrValue = companyArr > 0 ? companyArr : openRenewal ? Number(openRenewal.amount_cents ?? 0) : 0;
-    if (arrValue <= 0) continue;
+    let arrValue = companyArr;
+    if (companyArr.cents === 0) {
+      if (!companyDate && (!open || !Number.isFinite(open.dueDay) || open.pipeline.cents === 0)) continue;
+      if (!open || (open.multiple && !Number.isFinite(open.dueDay))) {
+        arrValue = { cents: null, currency: null, reason: 'Ambiguous renewal amount' };
+      } else {
+        arrValue = open.pipeline.cents === null ? open.pipeline : recurringAmount(open.deal);
+      }
+    }
 
     const window: UpcomingRenewalItem['window'] =
       daysUntil < 0 ? 'overdue' : daysUntil <= 30 ? '30d' : daysUntil <= 60 ? '60d' : '90d';
@@ -227,7 +307,8 @@ export function computeRenewalRadar(input: {
       deal_title: openRenewal?.title ?? latestWon?.title ?? null,
       primary_person_id: openRenewal?.primary_person_id ?? latestWon?.primary_person_id ?? null,
       owner_id: openRenewal?.owner_id ?? c.owner_id ?? latestWon?.owner_id ?? null,
-      arr_cents: arrValue,
+      arr_cents: arrValue.cents,
+      currency: arrValue.currency,
       renewal_date: formatDateOnly(renewalDate),
       days_until_renewal: daysUntil,
       window,
@@ -247,8 +328,8 @@ export function computeRenewalRadar(input: {
     if (!closeDate) continue;
     const daysUntil = daysBetweenUtc(todayUtc, closeDate);
     if (daysUntil > 90 || daysUntil < -90) continue;
-    const arrValue = (d.recurring_arr_cents ?? 0) > 0 ? Number(d.recurring_arr_cents) : Number(d.amount_cents ?? 0);
-    if (arrValue <= 0) continue;
+    const arrValue = recurringAmount(d);
+    if (arrValue.cents === 0) continue;
     const comp = d.company_id ? companyById.get(d.company_id) : null;
     const window: UpcomingRenewalItem['window'] =
       daysUntil < 0 ? 'overdue' : daysUntil <= 30 ? '30d' : daysUntil <= 60 ? '60d' : '90d';
@@ -259,7 +340,8 @@ export function computeRenewalRadar(input: {
       deal_title: d.title,
       primary_person_id: d.primary_person_id ?? null,
       owner_id: d.owner_id ?? comp?.owner_id ?? null,
-      arr_cents: arrValue,
+      arr_cents: arrValue.cents,
+      currency: arrValue.currency,
       renewal_date: formatDateOnly(closeDate),
       days_until_renewal: daysUntil,
       window,
@@ -269,9 +351,13 @@ export function computeRenewalRadar(input: {
     });
   }
 
-  upcoming.sort((a, b) => a.days_until_renewal - b.days_until_renewal || b.arr_cents - a.arr_cents);
+  upcoming.sort((a, b) => a.days_until_renewal - b.days_until_renewal ||
+    (a.currency ?? '').localeCompare(b.currency ?? '') || (b.arr_cents ?? 0) - (a.arr_cents ?? 0) ||
+    (a.deal_id ?? a.company_id ?? '').localeCompare(b.deal_id ?? b.company_id ?? ''));
 
   const counts = {
+    open_renewals: openRenewals,
+    open_expansions: openExpansions,
     overdue: upcoming.filter((u) => u.window === 'overdue').length,
     next_30d: upcoming.filter((u) => u.window === '30d').length,
     next_60d: upcoming.filter((u) => u.window === '60d').length,
@@ -279,24 +365,32 @@ export function computeRenewalRadar(input: {
     total_upcoming: upcoming.length,
   };
 
-  const atRiskRenewalArrCents = upcoming
+  const atRisk = upcoming
     .filter((u) => u.risk_level === 'high' || u.risk_level === 'medium')
-    .reduce((sum, u) => sum + u.arr_cents, 0);
+    .reduce<Amount>((sum, u) => combine(sum, amount(u.arr_cents, u.currency)), initialTotal);
 
-  const ndrBase = activeArrCents + churnLostCents;
-  const ndrBps =
-    ndrBase > 0
-      ? Math.max(0, Math.min(20000, Math.round(((activeArrCents + expansionWonCents - churnLostCents) / ndrBase) * 10000)))
-      : 10000;
+  // Active ARR already includes won expansions and excludes lost renewals.
+  const ndrBase = combine(combine(activeArr, expansionWon, 'subtract'), churnLost);
+  const reason = ndrBase.cents === null ? ndrBase.reason : ndrBase.cents <= 0 ? 'No starting amount' : null;
+  const ndrBps = activeArr.cents !== null && ndrBase.cents !== null && ndrBase.cents > 0
+    ? Math.round(activeArr.cents / ndrBase.cents * 10000) : null;
 
   return {
     generated_at: now.toISOString(),
-    active_arr_cents: activeArrCents,
-    implied_mrr_cents: Math.round(activeArrCents / 12),
-    expansion_pipeline_cents: expansionPipelineCents,
-    renewal_pipeline_cents: renewalPipelineCents,
-    at_risk_renewal_arr_cents: atRiskRenewalArrCents,
+    source_incomplete: incomplete,
+    incomplete_reason: incompleteReason,
+    active_arr_cents: activeArr.cents,
+    active_arr_currency: activeArr.currency,
+    implied_mrr_cents: activeArr.cents === null ? null : Math.round(activeArr.cents / 12),
+    implied_mrr_currency: activeArr.currency,
+    expansion_pipeline_cents: expansionPipeline.cents,
+    expansion_pipeline_currency: expansionPipeline.currency,
+    renewal_pipeline_cents: renewalPipeline.cents,
+    renewal_pipeline_currency: renewalPipeline.currency,
+    at_risk_renewal_arr_cents: atRisk.cents,
+    at_risk_renewal_arr_currency: atRisk.currency,
     net_dollar_retention_bps: ndrBps,
+    retention_unavailable_reason: reason,
     customer_count: customerCompanyIds.size,
     counts,
     upcoming_renewals: upcoming.slice(0, 20),
@@ -309,18 +403,20 @@ export function buildRenewalCheckinProposal(item: UpcomingRenewalItem): {
   draftSubject: string;
   draftReplyText: string;
 } {
-  const arrLabel = new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency: 'USD',
-    maximumFractionDigits: 0,
-  }).format(item.arr_cents / 100);
+  const arrLabel = item.arr_cents !== null && item.currency
+    ? new Intl.NumberFormat('en-US', {
+        style: 'currency',
+        currency: item.currency,
+        maximumFractionDigits: 0,
+      }).format(item.arr_cents / 100)
+    : null;
   const timing =
     item.days_until_renewal < 0
       ? `${Math.abs(item.days_until_renewal)} days past renewal (${item.renewal_date})`
       : `renews in ${item.days_until_renewal} days (${item.renewal_date})`;
 
-  const headline = `Renewal check-in: ${item.company_name} (${arrLabel} ARR, ${timing})`;
-  const rationale = `${item.company_name} has ${arrLabel} ARR and ${timing}. ${item.risk_reasons.join(' · ')}. Human approval required before sending renewal outreach.`;
+  const headline = `Renewal check-in: ${item.company_name} (${arrLabel ? `${arrLabel} ARR, ` : ''}${timing})`;
+  const rationale = `${item.company_name} ${arrLabel ? `has ${arrLabel} ARR and ` : ''}${timing}. ${item.risk_reasons.join(' · ')}. Human approval required before sending renewal outreach.`;
   const draftSubject = `Checking in ahead of ${item.company_name} renewal (${item.renewal_date})`;
   const draftReplyText = `Hi team at ${item.company_name},\n\nWanted to check in ahead of our upcoming renewal date (${item.renewal_date}) to review outcomes from the past term and see if your team needs any scope adjustments or additional seats for the next cycle.\n\nWould a quick 20-minute QBR this week or next work to align on priorities?\n\nBest,\n${item.owner_id ?? 'Your Account Team'}`;
 

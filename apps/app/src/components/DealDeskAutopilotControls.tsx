@@ -1,8 +1,9 @@
 'use client';
 
+import { SidePanel } from '@archwayai/ui/ui';
 import Link from 'next/link';
 import { useId, useState, type CSSProperties, type FormEvent, type ReactNode, type SyntheticEvent } from 'react';
-import { BadgePercent, LifeBuoy, ShieldAlert } from 'lucide-react';
+import { LifeBuoy, ShieldAlert } from 'lucide-react';
 import { formatCurrencyCents } from '@/lib/format';
 
 type Json = Record<string, unknown>;
@@ -31,7 +32,7 @@ function readOutcome(status: number, ok: boolean, body: Json): AutopilotOutcome 
     return { kind: 'consent_blocked', message: reason || 'The primary contact has withdrawn consent.' };
   }
   if (!ok || body.ok === false || outcome.startsWith('blocked')) {
-    return { kind: 'blocked', message: reason || `Autopilot request failed (${status}).` };
+    return { kind: 'blocked', message: reason || `Draft request failed (${status}).` };
   }
   if (!QUEUED_OUTCOMES.has(outcome) || result.queued === null) {
     return { kind: 'blocked', message: reason || 'The server did not confirm a queued proposal. Nothing was sent.' };
@@ -49,7 +50,7 @@ async function runAutopilot(recipe: 'stale-deal-rescue' | 'pricing-objection', b
     const json: unknown = await res.json().catch(() => null);
     return readOutcome(res.status, res.ok, isJson(json) ? json : {});
   } catch {
-    return { kind: 'blocked', message: 'Network error reaching the Deal Desk Autopilot.' };
+    return { kind: 'blocked', message: 'Could not reach the drafting service.' };
   }
 }
 
@@ -94,12 +95,14 @@ export function StaleDealRescueButton({
   dealTitle,
   buyerEmail,
   compact = false,
+  label,
   onQueued,
 }: {
   dealId: string;
   dealTitle?: string;
   buyerEmail?: string;
   compact?: boolean;
+  label?: string;
   onQueued?: (result: Record<string, unknown>) => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -132,14 +135,14 @@ export function StaleDealRescueButton({
           type="button"
           className="crm-btn crm-btn-sm"
           disabled={busy}
-          aria-label={`Rescue stale deal${dealTitle ? ` ${dealTitle}` : ''}`}
+          aria-label={`${label ?? 'Rescue stale deal'}${dealTitle ? ` · ${dealTitle}` : ''}`}
           onClick={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            void handleRescue();
+            if (window.confirm('Queue a follow-up draft for ' + (dealTitle || 'this deal') + ' in Today for approval? This does not send an email.')) void handleRescue();
           }}
         >
-          <LifeBuoy size={12} /> {busy ? 'Drafting...' : compact ? 'Rescue' : 'Rescue Stale Deal'}
+          {!label && <LifeBuoy size={12} />} {busy ? 'Drafting...' : label ?? (compact ? 'Rescue' : 'Rescue Stale Deal')}
         </button>
       )}
       {outcome?.kind === 'queued' && (
@@ -207,6 +210,9 @@ function CounterOfferResult({
 }
 
 export function PricingCounterOfferDrawer({
+  quote,
+  companyName,
+  onFollowUp,
   dealId,
   dealTitle,
   defaultBuyerEmail,
@@ -214,6 +220,9 @@ export function PricingCounterOfferDrawer({
   currency,
   onQueued,
 }: {
+  quote?: Record<string, unknown>;
+  companyName?: string;
+  onFollowUp?: () => void;
   dealId: string;
   dealTitle: string;
   defaultBuyerEmail?: string;
@@ -273,27 +282,29 @@ export function PricingCounterOfferDrawer({
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          setOpen((v) => !v);
+          setOpen(true);
         }}
       >
-        <BadgePercent size={12} /> Draft Counter-Offer
+        Draft a counteroffer
       </button>
 
       {open && (
+        <SidePanel title="Draft a price reply" onClose={() => {if (!busy) setOpen(false);}}
+          footer={<div className="crm-panel-buttons">
+            <button type="submit" form={idPrefix + '-reply'} className="crm-btn crm-btn-primary" disabled={busy}>
+              {busy ? 'Simulating…' : 'Queue reply for review'}
+            </button>
+            <button type="button" className="crm-btn" disabled={busy} onClick={() => setOpen(false)}>Cancel</button>
+          </div>}>
         <form
-          className="crm-form-panel"
+          className="crm-runs"
+          id={idPrefix + '-reply'}
           aria-label={`Draft counter-offer for ${dealTitle}`}
           onSubmit={(e) => void handleSubmit(e)}
         >
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-            <strong style={{ fontSize: '0.875rem' }}>{dealTitle}</strong>
-            {currentAmountCents !== undefined && (
-              <span className="crm-dim crm-num">Current value {formatCurrencyCents(currentAmountCents, currency)}</span>
-            )}
-          </div>
-          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10rem), 1fr))' }}>
-            <div className="crm-form-field">
-              <label htmlFor={`${idPrefix}-email`} className="crm-form-label">Buyer Email</label>
+          <div className="crm-field-pair">
+            <div className="crm-form-field" style={{gridColumn:'1/-1'}}>
+              <label htmlFor={`${idPrefix}-email`} className="crm-form-label">To</label>
               <input
                 id={`${idPrefix}-email`}
                 className="crm-input"
@@ -304,7 +315,8 @@ export function PricingCounterOfferDrawer({
               />
             </div>
             <div className="crm-form-field">
-              <label htmlFor={`${idPrefix}-requested`} className="crm-form-label">Requested Discount %</label>
+              <label htmlFor={`${idPrefix}-requested`} className="crm-form-label">Asked for</label>
+              <div className="crm-percent-field">
               <input
                 id={`${idPrefix}-requested`}
                 className="crm-input crm-num"
@@ -316,9 +328,12 @@ export function PricingCounterOfferDrawer({
                 value={requestedPct}
                 onChange={(e) => setRequestedPct(e.target.value)}
               />
+                <span>% off</span>
+              </div>
             </div>
             <div className="crm-form-field">
-              <label htmlFor={`${idPrefix}-ceiling`} className="crm-form-label">Policy Ceiling %</label>
+              <label htmlFor={`${idPrefix}-ceiling`} className="crm-form-label">Most we can offer</label>
+              <div className="crm-percent-field">
               <input
                 id={`${idPrefix}-ceiling`}
                 className="crm-input crm-num"
@@ -330,10 +345,13 @@ export function PricingCounterOfferDrawer({
                 value={ceilingPct}
                 onChange={(e) => setCeilingPct(e.target.value)}
               />
+                <span>%</span>
+              </div>
             </div>
           </div>
           <div className="crm-form-field">
-            <label htmlFor={`${idPrefix}-objection`} className="crm-form-label">Buyer Objection Summary</label>
+            <small>Enter percentages. Asked for 1–50%, offer limit 0–50%.</small>
+            <label htmlFor={`${idPrefix}-objection`} className="crm-form-label">Buyer’s request</label>
             <textarea
               id={`${idPrefix}-objection`}
               className="crm-textarea"
@@ -344,17 +362,22 @@ export function PricingCounterOfferDrawer({
               onChange={(e) => setObjection(e.target.value)}
             />
           </div>
-          <div className="crm-form-footer">
-            <span className="crm-dim">Queued for approval in /today — never auto-sent to the buyer.</span>
-            <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
-              {busy ? 'Simulating...' : 'Simulate & Queue Counter-Offer'}
-            </button>
-          </div>
+          {quote && <div>
+            <strong className="font-medium">Quote {String(quote.version_num)}</strong>
+            <p className="crm-muted">{[quote.total_cents == null ? 'Not known' :
+              formatCurrencyCents(Number(quote.total_cents), String(quote.currency ?? '')), companyName].filter(Boolean).join(' · ')}</p>
+          </div>}
+          <p className="crm-help">The draft waits in Today. Nothing is emailed when you queue it.</p>
+          {onFollowUp && <button type="button" className="crm-btn" disabled={busy} onClick={() => {
+            setOpen(false);
+            onFollowUp();
+          }}>Draft a follow-up instead</button>}
           {outcome?.kind === 'queued' && (
             <CounterOfferResult result={outcome.result} currentAmountCents={currentAmountCents} currency={currency} />
           )}
           {outcome && outcome.kind !== 'queued' && <BlockedBanner outcome={outcome} />}
         </form>
+        </SidePanel>
       )}
     </div>
   );

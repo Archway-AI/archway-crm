@@ -1,10 +1,39 @@
+import { withdrawConsent } from './withdraw-consent.js';
 import type { Pool } from 'pg';
 import { normalizeDomain, normalizeEmail } from '@archwayai/crm-contracts';
 import { initKernel } from '@archwayai/crm-kernel-wasm';
 import { withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import { CrmDomainError, type ActorContext, type CrmRepository } from './repository.js';
 
+interface AttributionRecord {
+  id: string;
+  custom_fields: Record<string, unknown>;
+}
+
+export interface OriginBucketSourceData {
+  fx: Array<{ from_currency: string; to_currency: string; rate_micros: number }>;
+  people: Array<AttributionRecord & { company_id: string | null; created_at: string }>;
+  companies: Array<AttributionRecord & { name: string }>;
+  deals: Array<AttributionRecord & {
+    title: string;
+    status: 'open' | 'won' | 'lost';
+    forecast_category: string | null;
+    amount_cents: number;
+    currency: string;
+    company_id: string | null;
+    primary_person_id: string | null;
+    created_at: string;
+    updated_at: string;
+  }>;
+}
+
+export interface IngestedInbound {
+  personId: string | null;
+  withdrawal?: Awaited<ReturnType<typeof withdrawConsent>>;
+}
+
 export interface RedactedSyncMessageInput {
+  explicitOptOut?: boolean;
   externalMessageId: string;
   direction: 'inbound' | 'outbound';
   fromEmail: string;
@@ -108,11 +137,13 @@ export class CrmPhase2Repository {
     mailboxId: string,
     messages: RedactedSyncMessageInput[],
     nextCursor?: Record<string, unknown>,
-  ): Promise<{ syncedCount: number; deduplicatedCount: number; updatedPeopleIds: string[] }> {
+  ): Promise<{ syncedCount: number; deduplicatedCount: number; updatedPeopleIds: string[]; inbound: Map<string, IngestedInbound> }> {
     const kernel = await initKernel();
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const inbound = new Map<string, IngestedInbound>();
+      // Serialize cursor advancement and deduplication within this mailbox only.
       const mbRes = await client.query<Record<string, unknown>>(
-        `SELECT id, email_address, privacy_tier, cursor_json FROM public.crm_mailboxes WHERE id = $1`,
+        `SELECT id, email_address, privacy_tier, cursor_json FROM public.crm_mailboxes WHERE id = $1 FOR NO KEY UPDATE`,
         [mailboxId],
       );
       const mailbox = mbRes.rows[0];
@@ -145,7 +176,7 @@ export class CrmPhase2Repository {
             [mailboxId, JSON.stringify(nextCursor)],
           );
         }
-        return { syncedCount: 0, deduplicatedCount, updatedPeopleIds: [] };
+        return { syncedCount: 0, deduplicatedCount, updatedPeopleIds: [], inbound };
       }
 
       // 1 single query: check already-synced external_message_ids AND match people/companies in bulk
@@ -250,7 +281,9 @@ export class CrmPhase2Repository {
               actItems.map((x) => x.item.activityTargetId!),
               actItems.map((x) => x.item.msg.summary),
               actItems.map((x) => x.item.msg.bodyText),
-              actItems.map((x) => x.item.msg.visibilityLevel),
+              // Activities and mailbox sync events use different names for the subject-only tier.
+              actItems.map(({ item }) => item.msg.visibilityLevel === 'subject_and_metadata'
+                ? 'subject_only' : item.msg.visibilityLevel),
               actItems.map((x) => x.item.msg.occurredAt),
               mailboxEmail,
             ],
@@ -281,6 +314,38 @@ export class CrmPhase2Repository {
             toInsert.map((x) => x.msg.occurredAt),
           ],
         );
+
+        // Consent and its audit must commit with the message, before any optional AI work.
+        const optedOut = new Map<string, Awaited<ReturnType<typeof withdrawConsent>>>();
+        const personIds = toInsert.flatMap(({ personId, msg }) =>
+          personId && msg.direction === 'inbound' && msg.explicitOptOut ? [personId] : []);
+        for (const personId of [...new Set(personIds)].sort()) {
+          optedOut.set(personId, await withdrawConsent(client, ctx, personId, { reason: 'Inbound opt-out reply' }));
+        }
+        for (const { personId, msg } of toInsert) {
+          if (msg.direction !== 'inbound') continue;
+          const withdrawal = personId ? optedOut.get(personId) : undefined;
+          if (withdrawal && !msg.explicitOptOut) continue;
+          inbound.set(msg.externalMessageId, { personId, withdrawal });
+        }
+        const replies = toInsert.filter(x => x.personId && x.msg.direction === 'inbound');
+        if (replies.length) {
+          await client.query(
+            `WITH latest_reply AS (
+               SELECT person_id, max(occurred_at) AS replied_at
+               FROM unnest($2::uuid[], $3::timestamptz[]) AS r(person_id, occurred_at)
+               GROUP BY person_id
+             )
+             UPDATE public.crm_agent_proposals p
+             SET status = 'expired', updated_at = now()
+             FROM latest_reply r
+             WHERE p.org_id = $1 AND p.person_id = r.person_id
+               AND p.kind = 'reply_response' AND p.status = 'pending'
+               AND p.intent IN ('inbound_lead_qualification', 'gtm_router_high_lane')
+               AND p.created_at <= r.replied_at`,
+            [ctx.orgId, replies.map(x => x.personId), replies.map(x => x.msg.occurredAt)],
+          );
+        }
       }
 
       // Refresh Warmest Intro relationship scores in bulk (2 queries total instead of 2N)
@@ -332,7 +397,7 @@ export class CrmPhase2Repository {
         );
       }
 
-      return { syncedCount: toInsert.length, deduplicatedCount, updatedPeopleIds: touchedIds };
+      return { syncedCount: toInsert.length, deduplicatedCount, updatedPeopleIds: touchedIds, inbound };
     });
   }
 
@@ -449,6 +514,29 @@ export class CrmPhase2Repository {
     ctx: ActorContext,
     kind?: 'quote_room' | 'lead_form' | 'booking_link',
   ): Promise<Array<Record<string, unknown>>> {
+    if (kind === 'quote_room') {
+      const rooms = await withOrgReadQuery<Record<string, unknown>>(
+        this.pool,
+        ctx.orgId,
+        `WITH links AS (
+           SELECT id, org_id, kind, slug, target_object_slug, target_record_id, config_json,
+                  access_count, last_accessed_at, expires_at, revoked_at, created_by, created_at,
+                  row_number() OVER (ORDER BY created_at DESC, id DESC) AS position
+           FROM public.crm_portal_tokens
+           WHERE kind = 'quote_room'
+         )
+         SELECT l.id, l.kind, l.slug, l.target_object_slug, l.target_record_id, l.config_json,
+                l.access_count, l.last_accessed_at, l.expires_at, l.revoked_at, l.created_by, l.created_at,
+                q.title AS quote_title, q.version_num, c.name AS company_name
+         FROM links l
+         LEFT JOIN public.crm_quotes q ON q.org_id = l.org_id AND q.id = l.target_record_id
+         LEFT JOIN public.crm_deals d ON d.org_id = q.org_id AND d.id = q.deal_id
+         LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id
+         WHERE l.position <= 100 OR (l.revoked_at IS NULL AND (l.expires_at IS NULL OR l.expires_at > now()))
+         ORDER BY l.position`,
+      );
+      return rooms.rows;
+    }
     const res = kind
       ? await withOrgReadQuery<Record<string, unknown>>(
           this.pool,
@@ -1279,10 +1367,12 @@ export class CrmPhase2Repository {
 
   /** Reads companies, deals, and recurring line-item values in 1-RTT under FORCE RLS for SaaS Renewal & Expansion Radar. */
   async getRenewalRadarSourceData(ctx: ActorContext): Promise<{
+    source_incomplete: boolean;
     companies: Array<{
       id: string;
       name: string;
       domain_norm: string | null;
+      currency: string | null;
       arr_cents: number;
       owner_id: string | null;
       lifecycle_stage: string;
@@ -1294,6 +1384,7 @@ export class CrmPhase2Repository {
       title: string;
       stage_slug: string;
       status: 'open' | 'won' | 'lost';
+      currency: string | null;
       amount_cents: number;
       recurring_arr_cents: number;
       close_date: string | null;
@@ -1305,12 +1396,15 @@ export class CrmPhase2Repository {
       updated_at: string;
     }>;
   }> {
+    const companyLimit = 200;
+    const dealLimit = 300;
     const res = await withOrgReadQuery<{
       payload: {
         companies: Array<{
           id: string;
           name: string;
           domain_norm: string | null;
+          currency: string | null;
           arr_cents: number;
           owner_id: string | null;
           lifecycle_stage: string;
@@ -1322,6 +1416,7 @@ export class CrmPhase2Repository {
           title: string;
           stage_slug: string;
           status: 'open' | 'won' | 'lost';
+          currency: string | null;
           amount_cents: number;
           recurring_arr_cents: number;
           close_date: string | null;
@@ -1342,18 +1437,19 @@ export class CrmPhase2Repository {
              'id', c.id,
              'name', c.name,
              'domain_norm', c.domain_norm,
+             'currency', c.currency,
              'arr_cents', COALESCE(c.arr_cents, 0)::bigint,
              'owner_id', c.owner_id,
              'lifecycle_stage', c.lifecycle_stage,
              'custom_fields', COALESCE(c.custom_fields, '{}'::jsonb),
              'updated_at', c.updated_at
-           ) ORDER BY COALESCE(c.arr_cents, 0) DESC, c.updated_at DESC)
+           ) ORDER BY COALESCE(c.arr_cents, 0) DESC, c.updated_at DESC, c.id)
            FROM (
-             SELECT id, name, domain_norm, arr_cents, owner_id, lifecycle_stage, custom_fields, updated_at
+             SELECT id, name, domain_norm, currency, arr_cents, owner_id, lifecycle_stage, custom_fields, updated_at
              FROM public.crm_companies
              WHERE archived_at IS NULL
-             ORDER BY COALESCE(arr_cents, 0) DESC, updated_at DESC
-             LIMIT 200
+             ORDER BY COALESCE(arr_cents, 0) DESC, updated_at DESC, id
+             LIMIT $1
            ) c
          ), '[]'::jsonb),
          'deals', COALESCE((
@@ -1362,6 +1458,7 @@ export class CrmPhase2Repository {
              'title', d.title,
              'stage_slug', d.stage_slug,
              'status', d.status,
+             'currency', d.currency,
              'amount_cents', COALESCE(d.amount_cents, 0)::bigint,
              'recurring_arr_cents', COALESCE(li.recurring_arr_cents, 0)::bigint,
              'close_date', d.close_date,
@@ -1371,13 +1468,13 @@ export class CrmPhase2Repository {
              'subscription_contract_id', d.subscription_contract_id,
              'custom_fields', COALESCE(d.custom_fields, '{}'::jsonb),
              'updated_at', d.updated_at
-           ) ORDER BY d.updated_at DESC)
+           ) ORDER BY d.updated_at DESC, d.id)
            FROM (
-             SELECT id, title, stage_slug, status, amount_cents, close_date, company_id, primary_person_id, owner_id, subscription_contract_id, custom_fields, updated_at
+             SELECT id, title, stage_slug, status, currency, amount_cents, close_date, company_id, primary_person_id, owner_id, subscription_contract_id, custom_fields, updated_at
              FROM public.crm_deals
              WHERE archived_at IS NULL
-             ORDER BY updated_at DESC
-             LIMIT 300
+             ORDER BY updated_at DESC, id
+             LIMIT $2
            ) d
            LEFT JOIN (
              SELECT
@@ -1393,134 +1490,68 @@ export class CrmPhase2Repository {
            ) li ON li.deal_id = d.id
          ), '[]'::jsonb)
        ) AS payload`,
+      [companyLimit + 1, dealLimit + 1],
     );
-    return res.rows[0]?.payload ?? { companies: [], deals: [] };
+    const { companies, deals } = res.rows[0]!.payload;
+    return {
+      source_incomplete: companies.length > companyLimit || deals.length > dealLimit,
+      companies: companies.slice(0, companyLimit),
+      deals: deals.slice(0, dealLimit),
+    };
   }
 
-  /** Reads people, companies, and deals in 1-RTT under FORCE RLS for GTM Origin-Bucket ROI and Motion Lane Calibration. */
-  async getGtmOriginBucketSourceData(ctx: ActorContext): Promise<{
-    people: Array<{
-      id: string;
-      primary_email_norm: string | null;
-      first_name: string | null;
-      last_name: string | null;
-      company_id: string | null;
-      custom_fields: Record<string, unknown>;
-      created_at: string;
-    }>;
-    companies: Array<{
-      id: string;
-      name: string;
-      domain_norm: string | null;
-      custom_fields: Record<string, unknown>;
-      created_at: string;
-    }>;
-    deals: Array<{
-      id: string;
-      title: string;
-      stage_slug: string;
-      status: 'open' | 'won' | 'lost';
-      amount_cents: number;
-      company_id: string | null;
-      primary_person_id: string | null;
-      custom_fields: Record<string, unknown>;
-      created_at: string;
-      updated_at: string;
-    }>;
-  }> {
-    const res = await withOrgReadQuery<{
-      payload: {
-        people: Array<{
-          id: string;
-          primary_email_norm: string | null;
-          first_name: string | null;
-          last_name: string | null;
-          company_id: string | null;
-          custom_fields: Record<string, unknown>;
-          created_at: string;
-        }>;
-        companies: Array<{
-          id: string;
-          name: string;
-          domain_norm: string | null;
-          custom_fields: Record<string, unknown>;
-          created_at: string;
-        }>;
-        deals: Array<{
-          id: string;
-          title: string;
-          stage_slug: string;
-          status: 'open' | 'won' | 'lost';
-          amount_cents: number;
-          company_id: string | null;
-          primary_person_id: string | null;
-          custom_fields: Record<string, unknown>;
-          created_at: string;
-          updated_at: string;
-        }>;
-      };
-    }>(
+  /** Read one consistent population. Project only attribution and revival fields, excluding full capture histories. */
+  async getGtmOriginBucketSourceData(ctx: ActorContext): Promise<OriginBucketSourceData> {
+    const res = await withOrgReadQuery<{ payload: OriginBucketSourceData }>(
       this.pool,
       ctx.orgId,
       `SELECT jsonb_build_object(
+         'fx', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'from_currency', from_currency, 'to_currency', to_currency, 'rate_micros', rate_micros
+           )) FROM public.crm_fx_rates
+           WHERE from_currency = 'USD' OR to_currency = 'USD'
+         ), '[]'::jsonb),
          'people', COALESCE((
            SELECT jsonb_agg(jsonb_build_object(
-             'id', p.id,
-             'primary_email_norm', p.primary_email_norm,
-             'first_name', p.first_name,
-             'last_name', p.last_name,
-             'company_id', p.company_id,
-             'custom_fields', COALESCE(p.custom_fields, '{}'::jsonb),
-             'created_at', p.created_at
-           ) ORDER BY p.created_at DESC)
-           FROM (
-             SELECT id, primary_email_norm, first_name, last_name, company_id, custom_fields, created_at
-             FROM public.crm_people
-             WHERE archived_at IS NULL
-             ORDER BY created_at DESC
-             LIMIT 500
-           ) p
+             'id', p.id, 'company_id', p.company_id, 'created_at', p.created_at,
+             'custom_fields', jsonb_build_object(
+               'origin_bucket', p.custom_fields->'origin_bucket', 'source_kind', p.custom_fields->'source_kind',
+               'web_form_slug', p.custom_fields->'web_form_slug', 'estimator_slug', p.custom_fields->'estimator_slug',
+               'tracker_slug', p.custom_fields->'tracker_slug', 'gtm_motion_lane', p.custom_fields->'gtm_motion_lane',
+               'gtm_tier', p.custom_fields->'gtm_tier', 'gtm_promoted', p.custom_fields->'gtm_promoted',
+               'first_seen_at', p.custom_fields->'first_seen_at'
+             )
+           )) FROM public.crm_people p WHERE p.archived_at IS NULL
          ), '[]'::jsonb),
          'companies', COALESCE((
            SELECT jsonb_agg(jsonb_build_object(
-             'id', c.id,
-             'name', c.name,
-             'domain_norm', c.domain_norm,
-             'custom_fields', COALESCE(c.custom_fields, '{}'::jsonb),
-             'created_at', c.created_at
-           ) ORDER BY c.created_at DESC)
-           FROM (
-             SELECT id, name, domain_norm, custom_fields, created_at
-             FROM public.crm_companies
-             WHERE archived_at IS NULL
-             ORDER BY created_at DESC
-             LIMIT 300
-           ) c
+             'id', c.id, 'name', c.name,
+             'custom_fields', jsonb_build_object(
+               'origin_bucket', c.custom_fields->'origin_bucket', 'source_kind', c.custom_fields->'source_kind',
+               'web_form_slug', c.custom_fields->'web_form_slug', 'estimator_slug', c.custom_fields->'estimator_slug',
+               'tracker_slug', c.custom_fields->'tracker_slug', 'gtm_motion_lane', c.custom_fields->'gtm_motion_lane',
+               'gtm_tier', c.custom_fields->'gtm_tier', 'first_seen_at', c.custom_fields->'first_seen_at'
+             )
+           )) FROM public.crm_companies c WHERE c.archived_at IS NULL
          ), '[]'::jsonb),
          'deals', COALESCE((
            SELECT jsonb_agg(jsonb_build_object(
-             'id', d.id,
-             'title', d.title,
-             'stage_slug', d.stage_slug,
-             'status', d.status,
-             'amount_cents', COALESCE(d.amount_cents, 0)::bigint,
-             'company_id', d.company_id,
-             'primary_person_id', d.primary_person_id,
-             'custom_fields', COALESCE(d.custom_fields, '{}'::jsonb),
-             'created_at', d.created_at,
-             'updated_at', d.updated_at
-           ) ORDER BY d.updated_at DESC)
-           FROM (
-             SELECT id, title, stage_slug, status, amount_cents, company_id, primary_person_id, custom_fields, created_at, updated_at
-             FROM public.crm_deals
-             WHERE archived_at IS NULL
-             ORDER BY updated_at DESC
-             LIMIT 400
-           ) d
+             'id', d.id, 'title', d.title, 'status', d.status, 'forecast_category', d.forecast_category,
+             'amount_cents', d.amount_cents, 'currency', d.currency, 'company_id', d.company_id,
+             'primary_person_id', d.primary_person_id, 'created_at', d.created_at, 'updated_at', d.updated_at,
+             'custom_fields', jsonb_build_object(
+               'origin_bucket', d.custom_fields->'origin_bucket', 'source_kind', d.custom_fields->'source_kind',
+               'web_form_slug', d.custom_fields->'web_form_slug', 'estimator_slug', d.custom_fields->'estimator_slug',
+               'tracker_slug', d.custom_fields->'tracker_slug', 'time_in_motion_days', d.custom_fields->'time_in_motion_days',
+               'outcome_recorded_at', d.custom_fields->'outcome_recorded_at', 'reason_for_loss', d.custom_fields->'reason_for_loss',
+               'competitor', d.custom_fields->'competitor'
+             )
+           )) FROM public.crm_deals d WHERE d.archived_at IS NULL
          ), '[]'::jsonb)
        ) AS payload`,
     );
-    return res.rows[0]?.payload ?? { people: [], companies: [], deals: [] };
+    return res.rows[0]!.payload;
   }
 
   /** Reads open deals and their linked person committee roles in 1-RTT under FORCE RLS for multi-threading risk alerts. */
@@ -1881,23 +1912,23 @@ export class CrmPhase2Repository {
     basis: 'business';
     generatedAt: string;
     measures: {
-      open_pipeline_cents: number;
-      weighted_pipeline_cents: number;
-      closed_won_revenue_cents: number;
+      open_pipeline_cents: number | null;
+      weighted_pipeline_cents: number | null;
+      closed_won_revenue_cents: number | null;
       deals_created: number;
       deals_won: number;
       deals_lost: number;
-      win_rate_bps: number;
+      win_rate_bps: number | null;
       quotes_issued: number;
       quotes_accepted: number;
-      quote_acceptance_rate_bps: number;
+      quote_acceptance_rate_bps: number | null;
       bookings_confirmed: number;
     };
   }> {
     const res = await withOrgReadQuery<{
-      open_pipeline_cents: string;
-      weighted_pipeline_cents: string;
-      closed_won_revenue_cents: string;
+      open_pipeline_cents: string | null;
+      weighted_pipeline_cents: string | null;
+      closed_won_revenue_cents: string | null;
       deals_created: string;
       deals_won: string;
       deals_lost: string;
@@ -1919,9 +1950,15 @@ export class CrmPhase2Repository {
          b.cnt AS bookings_confirmed
        FROM (
          SELECT
-           COALESCE(SUM(amount_cents) FILTER (WHERE status = 'open'), 0)::text AS open_pipeline_cents,
-           COALESCE(SUM(ROUND((amount_cents * probability_bps) / 10000.0)) FILTER (WHERE status = 'open'), 0)::text AS weighted_pipeline_cents,
-           COALESCE(SUM(amount_cents) FILTER (WHERE status = 'won'), 0)::text AS closed_won_revenue_cents,
+           CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'open') <= 1
+             THEN COALESCE(SUM(amount_cents) FILTER (WHERE status = 'open'), 0)::text
+           END AS open_pipeline_cents,
+           CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'open') <= 1
+             THEN COALESCE(SUM(ROUND((amount_cents * probability_bps) / 10000.0)) FILTER (WHERE status = 'open'), 0)::text
+           END AS weighted_pipeline_cents,
+           CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'won') <= 1
+             THEN COALESCE(SUM(amount_cents) FILTER (WHERE status = 'won'), 0)::text
+           END AS closed_won_revenue_cents,
            COUNT(*)::text AS deals_created,
            COUNT(*) FILTER (WHERE status = 'won')::text AS deals_won,
            COUNT(*) FILTER (WHERE status = 'lost')::text AS deals_lost
@@ -1952,16 +1989,16 @@ export class CrmPhase2Repository {
       basis: 'business',
       generatedAt: new Date().toISOString(),
       measures: {
-        open_pipeline_cents: Number(row.open_pipeline_cents),
-        weighted_pipeline_cents: Number(row.weighted_pipeline_cents),
-        closed_won_revenue_cents: Number(row.closed_won_revenue_cents),
+        open_pipeline_cents: row.open_pipeline_cents === null ? null : Number(row.open_pipeline_cents),
+        weighted_pipeline_cents: row.weighted_pipeline_cents === null ? null : Number(row.weighted_pipeline_cents),
+        closed_won_revenue_cents: row.closed_won_revenue_cents === null ? null : Number(row.closed_won_revenue_cents),
         deals_created: Number(row.deals_created),
         deals_won: won,
         deals_lost: lost,
-        win_rate_bps: closed > 0 ? Math.round((won * 10000) / closed) : 0,
+        win_rate_bps: closed > 0 ? Math.round((won * 10000) / closed) : null,
         quotes_issued: issued,
         quotes_accepted: accepted,
-        quote_acceptance_rate_bps: issued > 0 ? Math.round((accepted * 10000) / issued) : 0,
+        quote_acceptance_rate_bps: issued > 0 ? Math.round((accepted * 10000) / issued) : null,
         bookings_confirmed: Number(row.bookings_confirmed ?? 0),
       },
     };

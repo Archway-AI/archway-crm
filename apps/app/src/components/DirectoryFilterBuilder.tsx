@@ -1,9 +1,11 @@
 'use client';
 
-import { useId, useMemo, useState } from 'react';
-import { ListFilter, Plus, X } from 'lucide-react';
+import { useId, useState } from 'react';
+import { Plus, X } from 'lucide-react';
 import type { FilterNode } from '@archwayai/crm-contracts';
 import {
+  buildFilterAstFromRules,
+  evaluateRecordAgainstAst,
   isListOperator,
   isNullOperator,
   joinListInput,
@@ -17,6 +19,7 @@ import {
   type FilterFieldType,
   type FilterOperator,
   type FilterRuleSet,
+  type NestedRule,
 } from '@/lib/directory-filter-ast';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
@@ -26,7 +29,7 @@ const OPERATOR_LABELS: Record<FilterOperator, string> = {
   neq: 'is not',
   contains: 'contains',
   starts_with: 'starts with',
-  gt: 'is over',
+  gt: 'is more than',
   gte: 'is at least',
   lt: 'is under',
   lte: 'is at most',
@@ -42,6 +45,35 @@ const DATE_OPERATOR_LABELS: Partial<Record<FilterOperator, string>> = {
   lt: 'is before',
   lte: 'is on or before',
 };
+
+export function filterDescription(rule: ConditionRule | NestedRule, fields: FilterField[]) {
+  if (rule.kind !== 'condition') return 'Filter group';
+  const field = fields.find(item => item.key === rule.field);
+  const values = rule.values.map(value => field?.type === 'money' && value.trim() && Number.isFinite(Number(value))
+    ? '$' + Number(value).toLocaleString('en-US') : value);
+  return [field?.label ?? formatHumanLabel(rule.field), operatorLabel(rule.op, field?.type), ...values].join(' ');
+}
+
+export function suggestedFilters(set: FilterRuleSet, fields: FilterField[]) {
+  const labels: string[] = [];
+  for (let i = 0; i < set.rules.length; i++) {
+    const rule = set.rules[i]!;
+    const next = set.rules[i + 1];
+    if (set.combinator === 'and' && rule.kind === 'condition' && rule.field === 'close_date' && rule.op === 'gte' &&
+        next?.kind === 'condition' && next.field === rule.field && next.op === 'lte' && /^\d{4}-\d{2}-01$/.test(rule.values[0] ?? '')) {
+      const start = new Date(rule.values[0]!);
+      const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0));
+      if (Number.isFinite(end.getTime()) && next.values[0] === end.toISOString().slice(0,10)) {
+        labels.push('Closes in ' + start.toLocaleDateString('en-US', {month:'long', timeZone:'UTC',
+          year:start.getUTCFullYear() === new Date().getUTCFullYear() ? undefined : 'numeric'}));
+        i++;
+        continue;
+      }
+    }
+    labels.push(filterDescription(rule, fields).replace(/^Amount is more than /, 'Amount over '));
+  }
+  return labels;
+}
 
 const MAX_SUGGESTIONS = 50;
 
@@ -79,110 +111,136 @@ function describeNode(node: FilterNode, fields: readonly FilterField[]): string 
 }
 
 interface Draft {
-  ruleId: string | null;
+  kind: 'condition';
+  id: string;
   field: string;
   op: FilterOperator;
   text: string;
   picked: string[];
 }
 
+function toDraft(rule: ConditionRule): Draft {
+  return {
+    ...rule,
+    text: isListOperator(rule.op) ? joinListInput(rule.values) : (rule.values[0] ?? ''),
+    picked: isListOperator(rule.op) ? rule.values : [],
+  };
+}
+
+function optionsFor(field?: FilterField) {
+  return field?.type === 'boolean' ? ['true', 'false'] : field?.options;
+}
+
+function toRule(draft: Draft, fields: FilterField[]): ConditionRule {
+  return {
+    kind: 'condition',
+    id: draft.id,
+    field: draft.field,
+    op: draft.op,
+    values: isNullOperator(draft.op) ? []
+      : isListOperator(draft.op)
+        ? optionsFor(fields.find(field => field.key === draft.field)) ? draft.picked : splitListInput(draft.text)
+        : [draft.text.trim()],
+  };
+}
+
 export function DirectoryFilterBuilder({
   fields,
   ruleSet,
   sampleRows,
+  recordLabel,
   onChange,
 }: {
   fields: FilterField[];
   ruleSet: FilterRuleSet;
-  sampleRows: Array<Record<string, unknown>>;
+  sampleRows: Array<Record<string, unknown>> | null;
+  recordLabel: string;
   onChange: (next: FilterRuleSet) => void;
 }) {
-  const [draft, setDraft] = useState<Draft | null>(null);
-  const suggestionsId = useId();
-  const { combinator, rules } = ruleSet;
-
-  const draftField = draft ? fields.find((f) => f.key === draft.field) : undefined;
-  const draftOptions = draftField?.type === 'boolean' ? ['true', 'false'] : draftField?.options;
-
-  const fieldOptions = useMemo<CrmSelectOption[]>(
-    () => fields.map((f) => ({ value: f.key, label: f.label })),
-    [fields],
-  );
-
-  const toRule = (d: Draft): ConditionRule => ({
-    kind: 'condition',
-    id: d.ruleId ?? nextRuleId(rules),
-    field: d.field,
-    op: d.op,
-    values: isNullOperator(d.op)
-      ? []
-      : isListOperator(d.op)
-        ? draftOptions
-          ? d.picked
-          : splitListInput(d.text)
-        : [d.text.trim()],
+  const [drafts, setDrafts] = useState<Array<Draft | NestedRule>>(() =>
+    ruleSet.rules.map(rule => rule.kind === 'condition' ? toDraft(rule) : rule));
+  const [combinator, setCombinator] = useState(ruleSet.combinator);
+  const rules = drafts.map(draft => draft.kind === 'condition' ? toRule(draft, fields) : draft);
+  const complete = rules.every(rule => {
+    if (rule.kind === 'condition' && rule.field === 'lifecycle_stage' && !isListOperator(rule.op) && !isNullOperator(rule.op)) {
+      const options = fields.find(field => field.key === rule.field)?.options;
+      if (options && !options.includes(rule.values[0] ?? '')) return false;
+    }
+    return ruleToNode(rule, fields) !== null;
   });
+  const ast = complete ? buildFilterAstFromRules({ combinator, rules }, fields) : null;
+  const matching = complete && sampleRows ? sampleRows.filter(row => evaluateRecordAgainstAst(row, ast)).length : null;
+  const first = fields[0];
+  const firstOperator = first ? operatorsForType(first.type)[0] : undefined;
 
-  const draftComplete = draft !== null && ruleToNode(toRule(draft), fields) !== null;
+  return (
+    <form className="crm-filter-builder" aria-label="Filters" onSubmit={event => {
+      event.preventDefault();
+      if (complete) onChange({ combinator, rules });
+    }}>
+      <div className="crm-filter-heading">
+        <strong>Show {recordLabel} where</strong>
+        <CrmSelect ariaLabel="Match all or any rules" size="sm" value={combinator}
+          options={[{value:'and', label:'All of these'}, {value:'or', label:'Any of these'}]}
+          onChange={value => { if (value === 'and' || value === 'or') setCombinator(value); }}/>
+      </div>
+      {drafts.map(draft => {
+        const remove = () => setDrafts(current => current.filter(rule => rule.id !== draft.id));
+        if (draft.kind === 'condition') return <FilterRuleEditor key={draft.id} draft={draft}
+          fields={fields} sampleRows={sampleRows ?? []} onRemove={remove}
+          onChange={next => setDrafts(current => current.map(rule => rule.id === draft.id ? next : rule))}/>;
+        const node = ruleToNode(draft, fields);
+        return <div key={draft.id} className="crm-filter-heading">
+          <span>{node ? describeNode(node, fields) : 'Incomplete rule group'}</span>
+          <button type="button" aria-label="Remove rule group" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={remove}><X size={14}/></button>
+        </div>;
+      })}
+      <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm crm-filter-add" disabled={!first || !firstOperator}
+        onClick={() => {
+          if (first && firstOperator) setDrafts(current => [...current, {
+            kind:'condition', id:nextRuleId(current.map(rule => rule.kind === 'condition' ? toRule(rule, fields) : rule)),
+            field:first.key, op:firstOperator, text:'', picked:[],
+          }]);
+        }}><Plus size={14}/> Add a rule</button>
+      <div className="crm-filter-footer">
+        <span className="crm-muted">
+          {!complete ? 'Finish entering the rules' : !sampleRows ? 'Match count unavailable' :
+            `${matching} of ${sampleRows.length} loaded records match`}
+        </span>
+        <div className="crm-panel-buttons">
+          <button type="button" className="crm-btn crm-btn-sm" onClick={() => { setDrafts([]); setCombinator('and'); }}>Clear</button>
+          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={!complete}>Apply</button>
+        </div>
+      </div>
+    </form>
+  );
+}
 
-  const startAdding = () => {
-    const first = fields[0]!;
-    setDraft({ ruleId: null, field: first.key, op: operatorsForType(first.type)[0]!, text: '', picked: [] });
-  };
-
-  const startEditing = (rule: ConditionRule) => {
-    setDraft({
-      ruleId: rule.id,
-      field: rule.field,
-      op: rule.op,
-      text: isListOperator(rule.op) ? joinListInput(rule.values) : (rule.values[0] ?? ''),
-      picked: isListOperator(rule.op) ? rule.values : [],
-    });
-  };
-
-  const changeField = (key: string) => {
-    const next = fields.find((f) => f.key === key);
-    if (!draft || !next) return;
-    const offered = operatorsForType(next.type);
-    setDraft({
-      ...draft,
-      field: key,
-      op: offered.includes(draft.op) ? draft.op : offered[0]!,
-      text: '',
-      picked: [],
-    });
-  };
-
-  const commitDraft = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!draft || !draftComplete) return;
-    const rule = toRule(draft);
-    onChange({
-      combinator,
-      rules: draft.ruleId ? rules.map((r) => (r.id === rule.id ? rule : r)) : [...rules, rule],
-    });
-    setDraft(null);
-  };
-
-  const removeRule = (id: string) => {
-    if (draft?.ruleId === id) setDraft(null);
-    onChange({ combinator, rules: rules.filter((r) => r.id !== id) });
-  };
-
+function FilterRuleEditor({ draft, fields, sampleRows, onChange, onRemove }: {
+  draft: Draft;
+  fields: FilterField[];
+  sampleRows: Array<Record<string, unknown>>;
+  onChange: (value: Draft) => void;
+  onRemove: () => void;
+}) {
+  const suggestionsId = useId();
+  const [editing, setEditing] = useState(false);
+  const field = fields.find(option => option.key === draft.field);
+  const draftOptions = optionsFor(field);
   const renderValueControl = (d: Draft, field: FilterField) => {
     if (isNullOperator(d.op)) return null;
 
     if (draftOptions && isListOperator(d.op)) {
       const choices = [...new Set([...draftOptions, ...d.picked])];
       return (
-        <fieldset className="crm-filter-options" aria-label={`${field.label} values`}>
+        <fieldset className="crm-filter-values" aria-label={`${field.label} values`}>
           {choices.map((option) => (
             <label key={option}>
               <input
                 type="checkbox"
                 checked={d.picked.includes(option)}
                 onChange={() =>
-                  setDraft({
+                  onChange({
                     ...d,
                     picked: d.picked.includes(option)
                       ? d.picked.filter((v) => v !== option)
@@ -197,6 +255,14 @@ export function DirectoryFilterBuilder({
       );
     }
 
+    if (draftOptions && field.key === 'lifecycle_stage') {
+      return <>
+        <input className="crm-input" aria-label="Filter value" list={suggestionsId}
+          value={d.text ? d.text[0]!.toUpperCase() + d.text.slice(1) : ''}
+          onChange={event => onChange({...d,text:event.target.value.toLowerCase()})}/>
+        <datalist id={suggestionsId}>{draftOptions.map(value => <option key={value} value={formatHumanLabel(value)}/>)}</datalist>
+      </>;
+    }
     if (draftOptions) {
       const choices = d.text && !draftOptions.includes(d.text) ? [...draftOptions, d.text] : draftOptions;
       const valueOptions: CrmSelectOption[] = choices.map((option) => ({
@@ -210,12 +276,15 @@ export function DirectoryFilterBuilder({
           placeholder="Choose a value"
           value={d.text}
           options={valueOptions}
-          style={{ minWidth: '9.5rem' }}
-          onChange={(val) => setDraft({ ...d, text: val })}
+          onChange={(val) => onChange({ ...d, text: val })}
         />
       );
     }
 
+    const display = !editing && d.text && !isListOperator(d.op)
+      ? field.type === 'money' && Number.isFinite(Number(d.text)) ? formatCurrencyCents(Math.round(Number(d.text) * 100))
+        : isDateType(field.type) ? formatShortDate(d.text) : null
+      : null;
     const isNumeric = field.type === 'number' || field.type === 'money';
     const suggestions =
       isNumeric || isDateType(field.type)
@@ -232,16 +301,15 @@ export function DirectoryFilterBuilder({
         <input
           aria-label="Filter value"
           className={isNumeric || isDateType(field.type) ? 'crm-input crm-num' : 'crm-input'}
-          style={{ minHeight: 'var(--crm-ctrl-sm)', minWidth: '10rem' }}
-          type={isNumeric ? 'number' : isDateType(field.type) ? 'date' : 'text'}
+          onFocus={() => setEditing(true)} onBlur={() => setEditing(false)}
+          type={display ? 'text' : isNumeric ? 'number' : isDateType(field.type) ? 'date' : 'text'}
           step={field.type === 'money' ? '0.01' : isNumeric ? 'any' : undefined}
           placeholder={
             isListOperator(d.op) ? 'Separate values with commas' : field.type === 'money' ? 'Amount in dollars' : 'Value'
           }
           list={suggestions.length > 0 ? suggestionsId : undefined}
-          value={isDateType(field.type) ? d.text.slice(0, 10) : d.text}
-          autoFocus
-          onChange={(e) => setDraft({ ...d, text: e.target.value })}
+          value={display ?? (isDateType(field.type) ? d.text.slice(0, 10) : d.text)}
+          onChange={(e) => onChange({ ...d, text: e.target.value })}
         />
         {suggestions.length > 0 && (
           <datalist id={suggestionsId}>
@@ -254,109 +322,29 @@ export function DirectoryFilterBuilder({
     );
   };
 
-  const draftOperators = draftField ? operatorsForType(draftField.type) : [];
-
+  const operators = field ? operatorsForType(field.type) : [];
+  const offered = operators.includes(draft.op) ? operators : [...operators, draft.op];
+  const fieldOptions: CrmSelectOption[] = fields.map(option => ({value:option.key, label:option.label}));
+  if (!field) fieldOptions.push({value:draft.field, label:'Field unavailable'});
   return (
-    <div className="crm-filter-builder" role="group" aria-label="Filters">
-      <div className="crm-filter-bar">
-        <ListFilter size={14} className="crm-filter-icon" aria-hidden="true" />
-        <div className="crm-tabs" role="group" aria-label="Match all or any filters">
-          {(['and', 'or'] as const).map((op) => (
-            <button
-              key={op}
-              type="button"
-              className="crm-tab"
-              data-active={combinator === op}
-              aria-pressed={combinator === op}
-              title={op === 'and' ? 'Records must match every filter' : 'Records can match any filter'}
-              onClick={() => combinator !== op && onChange({ combinator: op, rules })}
-            >
-              {op.toUpperCase()}
-            </button>
-          ))}
-        </div>
-
-        {rules.map((rule) => {
-          const node = ruleToNode(rule, fields);
-          const label = node ? describeNode(node, fields) : 'Incomplete filter';
-          return (
-            <span key={rule.id} className="crm-chip crm-filter-chip" data-editing={draft?.ruleId === rule.id}>
-              {rule.kind === 'condition' ? (
-                <button
-                  type="button"
-                  className="crm-filter-chip-label"
-                  title={label}
-                  aria-label={`Edit filter ${label}`}
-                  onClick={() => startEditing(rule)}
-                >
-                  {label}
-                </button>
-              ) : (
-                <span className="crm-filter-chip-label" title={label}>
-                  ({label})
-                </span>
-              )}
-              <button type="button" aria-label={`Remove filter ${label}`} onClick={() => removeRule(rule.id)}>
-                <X size={12} />
-              </button>
-            </span>
-          );
-        })}
-
-        <button type="button" className="crm-btn crm-btn-sm" aria-expanded={draft !== null} onClick={startAdding}>
-          <Plus size={12} /> Add Filter
-        </button>
-        {rules.length > 0 && (
-          <button
-            type="button"
-            className="crm-btn crm-btn-ghost crm-btn-sm"
-            onClick={() => {
-              setDraft(null);
-              onChange({ combinator: 'and', rules: [] });
-            }}
-          >
-            Clear
-          </button>
-        )}
-      </div>
-
-      {draft && draftField && (
-        <form
-          className="crm-filter-editor"
-          aria-label={draft.ruleId ? 'Edit filter' : 'New filter'}
-          onSubmit={commitDraft}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') setDraft(null);
-          }}
-        >
-          <CrmSelect
-            ariaLabel="Filter field"
-            size="sm"
-            value={draft.field}
-            options={fieldOptions}
-            style={{ minWidth: '8.5rem' }}
-            onChange={changeField}
-          />
-          <CrmSelect
-            ariaLabel="Filter operator"
-            size="sm"
-            value={draft.op}
-            options={(draftOperators.includes(draft.op) ? draftOperators : [...draftOperators, draft.op]).map((op) => ({
-              value: op,
-              label: operatorLabel(op, draftField.type),
-            }))}
-            style={{ minWidth: '8rem' }}
-            onChange={(val) => setDraft({ ...draft, op: val as FilterOperator })}
-          />
-          {renderValueControl(draft, draftField)}
-          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={!draftComplete}>
-            Apply
-          </button>
-          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setDraft(null)}>
-            Cancel
-          </button>
-        </form>
-      )}
+    <div className="crm-filter-rule">
+      <CrmSelect ariaLabel="Filter field" size="sm" value={draft.field} options={fieldOptions}
+        onChange={value => {
+          const next = fields.find(option => option.key === value);
+          if (!next) return;
+          const nextOperators = operatorsForType(next.type);
+          const op = nextOperators.includes(draft.op) ? draft.op : nextOperators[0];
+          if (op) onChange({...draft, field:value, op, text:'', picked:[]});
+        }}/>
+      <CrmSelect ariaLabel="Filter operator" size="sm" value={draft.op} disabled={!field}
+        options={offered.map(op => ({value:op, label:operatorLabel(op, field?.type)}))}
+        onChange={value => {
+          const op = offered.find(option => option === value);
+          if (op) onChange({...draft, op});
+        }}/>
+      <div className="crm-filter-value">{field ? renderValueControl(draft, field) : 'Unavailable'}</div>
+      <button type="button" aria-label={`Remove ${field?.label ?? 'unavailable'} rule`}
+        className="crm-btn crm-btn-ghost crm-btn-sm" onClick={onRemove}><X size={14}/></button>
     </div>
   );
 }

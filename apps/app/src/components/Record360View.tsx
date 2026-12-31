@@ -1,65 +1,54 @@
 'use client';
 
+import { Initials } from './Initials';
+import { Notice } from './Notice';
+import { Disclosure } from '@archwayai/ui/ui';
+import { BuyerLinkAccess } from './BuyerLinkAccess';
+
+import { EmailRetry } from './EmailRetry';
+
+import { CreateRecordDialog } from './CreateRecordDialog';
+import { RecordPanel } from './RecordPanel';
+import { NewRecord, RememberRecord } from './TitleTools';
+import { Changes, RecordHistory } from './RecordEvents';
+import { emailFailure, unconfirmedEmail } from '@/lib/delivery';
+import { PageActions } from '@archwayai/ui/frame';
+import { Badge, Button, Checkbox, DataTable, SidePanel, Tabs, TabsList, TabsTrigger } from '@archwayai/ui/ui';
+
+import { savedTask, saveReply } from '@/lib/save-reply';
+
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
   useEffect,
   useId,
   useRef,
   useState,
+  useContext,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
-import { ReceiptAuditSection } from '@archwayai/ui/decision';
-import {
-  Archive,
-  ArrowLeft,
-  ArrowRightLeft,
-  Brain,
-  CalendarPlus,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  Circle,
-  Copy,
-  Download,
-  ExternalLink,
-  FileText,
-  Flag,
-  FolderOpen,
-  Handshake,
-  History,
-  LayoutGrid,
-  Link2,
-  Lock,
-  Mail,
-  MessageSquarePlus,
-  MoreHorizontal,
-  Pencil,
-  Plus,
-  Send,
-  Share2,
-  Star,
-  Users,
-  Wand2,
-  X,
-  MessageSquare,
-} from 'lucide-react';
+import { Dialog, DialogTitle, DialogContent, DialogDescription, DialogFooter } from '@archwayai/ui/ui';
+import { Brain, Upload, ChevronDown, ChevronUp, Plus, Users, X } from 'lucide-react';
+import { extractTemplateVariables, renderTemplateVariables } from '@archwayai/crm-contracts';
 import {
   isFavoriteRecord,
   toggleFavoriteRecord,
 } from '@/lib/favorites';
 import {
-  formatCurrencyCents,
+  percentFromBps, formatCurrencyCents,
   formatHumanLabel,
   formatRelativeTime,
   formatShortDate,
+  formatWorkDate,
+  pipelineSum,
+  recordOwnerLabel,
   recordDisplayTitle,
 } from '@/lib/format';
 import { computeDealHealthScore } from '@/lib/deal-health';
+import { useDraftTabGuard } from '@/lib/draft-navigation';
 import { CpqQuoteBuilder } from './CpqQuoteBuilder';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { PricingCounterOfferDrawer, StaleDealRescueButton } from './DealDeskAutopilotControls';
@@ -72,7 +61,7 @@ import { MeetingPrepPanel } from './MeetingPrepPanel';
 import { RelationshipHealthCard, type RelationshipScoreData } from './RelationshipHealthCard';
 import { RecordLayoutEditorDrawer, getDefaultRecordLayout, type RecordLayoutConfig } from './RecordLayoutEditorDrawer';
 import { DealTransferPipelineDialog } from './DealTransferPipelineDialog';
-import { DealOutcomeDialog } from './DealOutcomeDialog';
+import { DealOutcomeButton, DealOutcomeDialog, resolveClosedDealOutcome } from './DealOutcomeDialog';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
 interface RecordContextData {
@@ -104,9 +93,9 @@ const INSPECTOR_MIN_WIDTH = 280;
 const INSPECTOR_MAX_WIDTH = 520;
 
 const ACTIVITY_KIND_OPTIONS: readonly CrmSelectOption[] = [
-  { value: 'note', label: 'Note' },
   { value: 'call', label: 'Call' },
   { value: 'meeting', label: 'Meeting' },
+  { value: 'note', label: 'Note' },
 ];
 
 const DOC_KIND_LABELS: Record<string, string> = { w9: 'W-9', msa: 'MSA', soc2: 'SOC 2', proposal_pdf: 'Proposal PDF', order_form: 'Order form', other: 'Other' };
@@ -128,16 +117,16 @@ const MEMORY_CATEGORY_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'stakeholder_preference', label: 'Preference' },
 ];
 
+function quoteStateLabel(status: string) {
+  return status === 'pending_approval' ? 'Waiting for approval' : formatHumanLabel(status);
+}
+
 function clampInspectorWidth(width: number): number {
   return Math.min(INSPECTOR_MAX_WIDTH, Math.max(INSPECTOR_MIN_WIDTH, Math.round(width)));
 }
 
-function indefiniteArticle(phrase: string): string {
-  return /^[aeiou]/i.test(phrase.trim()) ? 'an' : 'a';
-}
-
 function formatCustomFieldValue(field: Record<string, unknown>, val: unknown): string {
-  if (val === undefined || val === null || val === '') return '—';
+  if (val === undefined || val === null || val === '') return '-';
   const fType = String(field.field_type ?? '');
   if (fType === 'money' && typeof val === 'number') {
     return formatCurrencyCents(val);
@@ -168,190 +157,51 @@ interface PinnedFact {
   titleAttr?: string;
 }
 
-function buildRecordNarrative({
-  slug,
-  isCustom,
-  title,
-  object,
-  record,
-  related,
-  links,
-  activities,
-  quotes,
-  tasks,
-  relationship,
-  relationshipBreakdown,
-  customFields,
-  customValues,
-}: {
-  slug: string;
-  isCustom: boolean;
-  title: string;
-  object: Record<string, unknown>;
-  record: Record<string, unknown>;
-  related: RecordContextData['related'];
-  links: Array<Record<string, unknown>>;
-  activities: Array<Record<string, unknown>>;
-  quotes: Array<Record<string, unknown>>;
-  tasks: Array<Record<string, unknown>>;
-  relationship: RelationshipScoreData | null | undefined;
-  relationshipBreakdown: { score: number; band: string } | null;
-  customFields: Array<Record<string, unknown>>;
-  customValues: Record<string, unknown>;
-}): string {
-  const latestHeadline = activities[0]?.summary ? String(activities[0].summary).trim() : '';
-
-  if (slug === 'deal') {
-    const stageLabel = formatHumanLabel(String(record.stage_slug ?? 'open'));
-    const status = String(record.status ?? 'open').toLowerCase();
-    const amount = formatCurrencyCents(Number(record.amount_cents ?? 0), String(record.currency ?? 'USD'));
-    const probPct = Math.round(Number(record.probability_bps ?? 0) / 100);
-    const daysRaw = record.days_in_stage;
-    const daysNum =
-      typeof daysRaw === 'number' || (typeof daysRaw === 'string' && daysRaw.trim() !== '')
-        ? Number(daysRaw)
-        : null;
-    const companyName = related.company?.name
-      ? String(related.company.name)
-      : record.company_name
-        ? String(record.company_name)
-        : '';
-    const isRotting = Boolean(record.is_rotting);
-    const committeeCount = related.people.length;
-
-    const statusLead =
-      status === 'won' || String(record.stage_slug ?? '') === 'closed_won'
-        ? 'Closed-won'
-        : status === 'lost' || String(record.stage_slug ?? '') === 'closed_lost'
-          ? 'Closed-lost'
-          : 'Active';
-    const stageDetails = [
-      `${probPct}% probability`,
-      daysNum !== null && Number.isFinite(daysNum) ? `${daysNum}d in stage` : null,
-      isRotting ? 'aging past SLA' : null,
-    ]
-      .filter(Boolean)
-      .join(', ');
-
-    const sentence1 = `${statusLead} ${amount} ${companyName ? `opportunity with ${companyName}` : 'opportunity'} in ${stageLabel} (${stageDetails}).`;
-    const committeePart =
-      committeeCount > 0
-        ? `${committeeCount} buying committee ${committeeCount === 1 ? 'stakeholder' : 'stakeholders'} linked`
-        : 'No buying committee stakeholders linked yet';
-    const activityPart = latestHeadline
-      ? `; latest activity: "${latestHeadline}"`
-      : quotes.length > 0
-        ? `; ${quotes.length} ${quotes.length === 1 ? 'quote' : 'quotes'} on file`
-        : '; no timeline activity logged yet';
-
-    return `${sentence1} ${committeePart}${activityPart}.`;
-  }
-
-  if (slug === 'person') {
-    const personTitle = record.title ? String(record.title).trim() : '';
-    const companyName = related.company?.name ? String(related.company.name).trim() : '';
-    const warmthScore =
-      relationship?.score ??
-      relationshipBreakdown?.score ??
-      (typeof record.relationship_score === 'number' ? record.relationship_score : null);
-    const warmthBand = relationship?.tier ?? relationshipBreakdown?.band ?? null;
-    const openDealsCount = related.deals.filter((d) => String(d.status ?? 'open') === 'open').length;
-
-    let identityPart: string;
-    if (personTitle && companyName) {
-      identityPart = `${title} is ${personTitle} at ${companyName}`;
-    } else if (personTitle) {
-      identityPart = `${title} is ${personTitle}`;
-    } else if (companyName) {
-      identityPart = `${title} is a contact at ${companyName}`;
-    } else {
-      identityPart = `${title} is tracked as a workspace contact`;
+function FileDownload({id, title}: {id: string; title: string}) {
+  const [failed, setFailed] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const download = async () => {
+    setLoading(true);
+    setFailed(false);
+    try {
+      const response = await fetch('/api/crm/documents/' + encodeURIComponent(id) + '/download');
+      if (!response.ok || response.headers.get('content-type')?.includes('application/json')) throw Error();
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.download = title;
+      link.href = url;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    } catch {
+      setFailed(true);
+    } finally {
+      setLoading(false);
     }
+  };
+  return <div>
+    <Button variant="secondary" size="sm" disabled={loading} onClick={download}>{loading ? 'Downloading…' : 'Download'}</Button>
+    {failed && <p role="alert">Could not download this file.</p>}
+  </div>;
+}
 
-    const warmthClause =
-      warmthScore !== null && Number.isFinite(warmthScore)
-        ? `, with relationship warmth at ${Math.round(warmthScore)}/100${warmthBand ? ` (${formatHumanLabel(warmthBand)})` : ''}`
-        : '';
-    const sentence1 = `${identityPart}${warmthClause}.`;
+type MemoryRead = 'loading' | 'failed' | 'ready';
 
-    const dealsPart =
-      openDealsCount > 0
-        ? `Linked to ${openDealsCount} open ${openDealsCount === 1 ? 'deal' : 'deals'}`
-        : related.deals.length > 0
-          ? `Associated with ${related.deals.length} ${related.deals.length === 1 ? 'deal' : 'deals'}`
-          : 'No open deals linked yet';
-    const activityPart = latestHeadline
-      ? `; latest touchpoint: "${latestHeadline}"`
-      : '; no timeline activity logged yet';
-
-    return `${sentence1} ${dealsPart}${activityPart}.`;
-  }
-
-  if (slug === 'company') {
-    const industry = record.industry ? String(record.industry).trim() : '';
-    const domain = record.domain_norm ? String(record.domain_norm).trim() : '';
-    const arrCents = Number(record.arr_cents ?? 0);
-    const arrStr =
-      Number.isFinite(arrCents) && arrCents > 0
-        ? formatCurrencyCents(arrCents, String(record.currency ?? 'USD'))
-        : '';
-    const lifecycle = formatHumanLabel(String(record.lifecycle_stage ?? 'prospect')).toLowerCase();
-    const peopleCount = related.people.length;
-    const openDealsCount = related.deals.filter((d) => String(d.status ?? 'open') === 'open').length;
-
-    const sentence1 = `${title} is ${indefiniteArticle(lifecycle)} ${lifecycle} account${industry ? ` in ${industry}` : ''}${domain ? ` (${domain})` : ''}${arrStr ? ` with ${arrStr} ARR` : ''}.`;
-    const graphPart = `Tracking ${peopleCount} ${peopleCount === 1 ? 'contact' : 'contacts'} and ${openDealsCount} open ${openDealsCount === 1 ? 'deal' : 'deals'}`;
-    const activityPart = latestHeadline ? `; latest activity: "${latestHeadline}"` : '';
-
-    return `${sentence1} ${graphPart}${activityPart}.`;
-  }
-
-  // Custom objects
-  const objectLabel = String(object.singular_name ?? formatHumanLabel(slug)).toLowerCase();
-  const filledPairs: Array<{ label: string; value: string }> =
-    customFields.length > 0
-      ? customFields
-          .map((f) => {
-            const fSlug = String(f.slug);
-            const raw = customValues[fSlug];
-            const formatted = formatCustomFieldValue(f, raw);
-            return formatted !== '—' ? { label: String(f.label ?? fSlug), value: formatted } : null;
-          })
-          .filter((entry): entry is { label: string; value: string } => entry !== null)
-      : Object.entries(customValues)
-          .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== '')
-          .map(([k, v]) => ({ label: formatHumanLabel(k), value: String(v) }));
-
-  const sentence1 =
-    filledPairs.length > 0
-      ? `${title} is ${indefiniteArticle(objectLabel)} ${objectLabel} record (${filledPairs
-          .slice(0, 3)
-          .map((p) => `${p.label}: ${p.value}`)
-          .join(', ')}).`
-      : `${title} is ${indefiniteArticle(objectLabel)} ${objectLabel} record owned by ${String(record.owner_id ?? 'Unassigned')}.`;
-
-  const linksPart =
-    links.length > 0
-      ? `Connected to ${links.length} linked ${links.length === 1 ? 'record' : 'records'}`
-      : isCustom
-        ? 'No linked records yet'
-        : 'Tracked in workspace';
-  const tailPart = latestHeadline
-    ? `; latest activity: "${latestHeadline}"`
-    : `; ${activities.length} timeline ${activities.length === 1 ? 'entry' : 'entries'} and ${tasks.length} ${tasks.length === 1 ? 'task' : 'tasks'}`;
-
-  return `${sentence1} ${linksPart}${tailPart}.`;
+export function MemoryStatus({status, retry}: {status:MemoryRead; retry:() => void}) {
+  if (status === 'failed') return <p role="alert">Unavailable <Button variant="secondary" size="sm" onClick={retry}>Try again</Button></p>;
+  return <p>{status === 'loading' ? 'Loading…' : 'No notes saved.'}</p>;
 }
 
 export function Record360View({
   slug,
   initialContext,
   initialEstateSignals = null,
+  companyReviewQuote,
   portalsBaseUrl = 'https://portals.crm.archwayai.com',
 }: {
   slug: string;
   initialContext: RecordContextData;
   initialEstateSignals?: EstateSignalsPayload | null;
+  companyReviewQuote?: Record<string, unknown>;
   portalsBaseUrl?: string;
 }) {
   const router = useRouter();
@@ -359,6 +209,7 @@ export function Record360View({
   const [record, setRecord] = useState(initialContext.record);
   const [related, setRelated] = useState(initialContext.related);
   const [links, setLinks] = useState(initialContext.links);
+  const [newDeal, setNewDeal] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [layoutOpen, setLayoutOpen] = useState(false);
   const [recordLayout, setRecordLayout] = useState<RecordLayoutConfig>(
@@ -370,16 +221,35 @@ export function Record360View({
   };
   const [linkOpen, setLinkOpen] = useState(false);
   const [outcomeOpen, setOutcomeOpen] = useState(false);
+  const closedDealOutcome = slug === 'deal' ? resolveClosedDealOutcome(record) : null;
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [crudNotice, setCrudNotice] = useState<string | null>(null);
-  const [tab, setTab] = useState<'timeline' | 'quotes' | 'deal_room' | 'documents' | 'tasks' | 'history'>('timeline');
+  const searchParams = useSearchParams();
+  const requestedTab = searchParams?.get('tab');
+  const requestedQuote = requestedTab === 'quotes' ? searchParams?.get('quote') : null;
+  const [healthOpen, setHealthOpen] = useState(false);
+  const [signalRefresh, setSignalRefresh] = useState(0);
+  const [signalFooter, setSignalFooter] = useState<HTMLDivElement | null>(null);
+  const [signalsOpen, setSignalsOpen] = useState(false);
+  const [tab, setTab] = useState<'timeline' | 'quotes' | 'deal_room' | 'documents' | 'tasks' | 'history' | 'signals' | 'details' | 'deals' | 'people' | 'orders' | 'tickets'>(slug === 'deal' && requestedTab === 'quotes' ? 'quotes' : 'timeline');
   const [activities, setActivities] = useState(initialContext.activities);
   const [quotes, setQuotes] = useState(initialContext.related.quotes);
+  const visibleQuotes = requestedQuote ? quotes.filter(quote => String(quote.id) === requestedQuote) : quotes;
+  const [historyApp, setHistoryApp] = useState('');
+  const [openedQuote, setOpenedQuote] = useState('');
+  const [sharingQuote, setSharingQuote] = useState('');
+  const activityApp = (item: Record<string,unknown>) => String(item.source_app || 'CRM');
+  const historyApps = [...new Set(activities.map(activityApp))];
+  const pendingQuote = visibleQuotes.find(quote => quote.status === 'pending_approval') ?? companyReviewQuote;
   const [tasks, setTasks] = useState(initialContext.tasks ?? []);
   const [documents, setDocuments] = useState<Array<Record<string, unknown>>>(initialContext.documents ?? []);
+  const [memoryRead, setMemoryRead] = useState<MemoryRead>(initialContext.source === 'live' && !initialContext.memories ? 'loading' : 'ready');
+  const [memoryAttempt, setMemoryAttempt] = useState(0);
+  const memoryStatus = <MemoryStatus status={memoryRead} retry={() => setMemoryAttempt(value => value + 1)}/>;
   const [memories, setMemories] = useState<Array<Record<string, unknown>>>(initialContext.memories ?? []);
-  const [showComposer, setShowComposer] = useState(false);
+  const [logOpen, setLogOpen] = useState(false);
+  const [showComposer, setShowComposer] = useState(searchParams?.get('compose') === 'email' && slug === 'person');
   const [emailTo, setEmailTo] = useState(
     String(
       initialContext.record.primary_email_norm ??
@@ -390,30 +260,43 @@ export function Record360View({
   const [emailSubject, setEmailSubject] = useState('');
   const [emailBody, setEmailBody] = useState('');
   const [emailNotice, setEmailNotice] = useState<string | null>(null);
+  const [emailTemplates, setEmailTemplates] = useState<Array<{slug:string; name:string; subject_template:string; body_template:string}>>([]);
+  const [emailTemplate, setEmailTemplate] = useState('');
+  const [emailTemplatesUnavailable, setEmailTemplatesUnavailable] = useState(false);
+  const [retainedEmail, setRetainedEmail] = useState<{to_email:string; subject:string; text:string} | null>(null);
+  const unresolvedEmailFields = extractTemplateVariables(`${emailSubject}\n${emailBody}`);
+  const uploadPicker = useRef<HTMLInputElement>(null);
+  const [fileOpen, setFileOpen] = useState(false);
+  const [upload, setUpload] = useState<File | null>(null);
+  const [factOpen, setFactOpen] = useState(false);
   const [docTitle, setDocTitle] = useState('');
   const [docKind, setDocKind] = useState<'w9' | 'msa' | 'soc2' | 'proposal_pdf' | 'order_form' | 'other'>('msa');
   const [docRef, setDocRef] = useState('');
-  const [docSharePortal, setDocSharePortal] = useState(true);
+  const [docSharePortal, setDocSharePortal] = useState(false);
   const [memCategory, setMemCategory] = useState<'objection' | 'concession' | 'competitor' | 'commitment' | 'stakeholder_preference'>('objection');
   const [memSummary, setMemSummary] = useState('');
   const [enrichNotice, setEnrichNotice] = useState<string | null>(null);
   const [noteKind, setNoteKind] = useState<'note' | 'call' | 'meeting'>('note');
   const [noteSummary, setNoteSummary] = useState('');
   const [noteBody, setNoteBody] = useState('');
+  const taskTitleInput = useRef<HTMLInputElement>(null);
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [busy, setBusy] = useState(false);
   const [transcriptText, setTranscriptText] = useState('');
   const [transcriptOpen, setTranscriptOpen] = useState(false);
   const [proposals, setProposals] = useState<Array<{ headline: string; rationale: string; risk: string }>>([]);
-  const [quoteNotice, setQuoteNotice] = useState<string | null>(null);
-  const [sharedPortal, setSharedPortal] = useState<{ label: string; url: string; copied: boolean } | null>(null);
+  const [buildingQuote, setBuildingQuote] = useState(false);
+  const [linkKind, setLinkKind] = useState('room');
+  const [sharedPortal, setSharedPortal] = useState<{
+    label: string; url: string; copied: boolean; copyFailed?: boolean; quote: boolean; expires?: string; quoteId?: string;
+  } | null>(null);
   const [mintingPortal, setMintingPortal] = useState(false);
   const [transferOpen, setTransferOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [inspectorWidth, setInspectorWidth] = useState<number>(INSPECTOR_DEFAULT_WIDTH);
   const [resizingInspector, setResizingInspector] = useState(false);
-  const [showMoreProps, setShowMoreProps] = useState(false);
+
   const [isPinned, setIsPinned] = useState(false);
   const inspectorWidthRef = useRef<number>(INSPECTOR_DEFAULT_WIDTH);
   inspectorWidthRef.current = inspectorWidth;
@@ -422,6 +305,11 @@ export function Record360View({
   const { object, history, relationshipBreakdown } = initialContext;
   const title = recordDisplayTitle(slug, record);
   const recordId = String(record.id);
+  const remember = useContext(RememberRecord);
+  const owner = recordOwnerLabel(record.owner_id, record.owner_name);
+  const recentDetail = [record.lifecycle_stage ? formatHumanLabel(String(record.lifecycle_stage)) : undefined, record.company_name, owner === 'Assigned owner' || owner === 'Unassigned' ? record.domain_norm : owner]
+    .filter(value => typeof value === 'string' && value.trim()).join(', ');
+  useEffect(() => { remember?.(slug, recordId, title, recentDetail); }, [remember, slug, recordId, title, recentDetail]);
   const isCustom = String(object.kind ?? '') === 'custom';
   const customValues = (record.values_json as Record<string, unknown> | undefined) ?? {};
   const customFields = (object.fields as Array<Record<string, unknown>> | undefined) ?? [];
@@ -568,7 +456,8 @@ export function Record360View({
     const res = await fetch(`/api/crm/records/links/${encodeURIComponent(linkId)}`, {
       method: 'DELETE',
     }).catch(() => null);
-    if (res && res.ok) {
+    if (!(await saveReply(res))) return setCrudNotice('Could not remove the link.');
+    {
       setRelated((prev) => ({
         ...prev,
         people: prev.people.filter((p) => String(p.id) !== personId),
@@ -580,46 +469,99 @@ export function Record360View({
 
   useEffect(() => {
     if (initialContext.source !== 'live') return;
-    if (Array.isArray(initialContext.memories) && Array.isArray(initialContext.documents)) return;
-    let cancelled = false;
-    Promise.all([
-      fetch(`/api/crm/memory?object_slug=${encodeURIComponent(slug)}&record_id=${encodeURIComponent(recordId)}`)
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null),
-      fetch(`/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(recordId)}/documents`)
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null),
-    ]).then(([memJson, docJson]) => {
-      if (cancelled) return;
-      if (memJson?.ok && Array.isArray(memJson.memories)) setMemories(memJson.memories);
-      if (docJson?.ok && Array.isArray(docJson.documents)) setDocuments(docJson.documents);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [initialContext.source, initialContext.memories, initialContext.documents, slug, recordId]);
+    if (Array.isArray(initialContext.memories)) {
+      setMemoryRead('ready');
+      return;
+    }
+    const controller = new AbortController();
+    setMemoryRead('loading');
+    fetch(`/api/crm/memory?object_slug=${encodeURIComponent(slug)}&record_id=${encodeURIComponent(recordId)}`, {signal:controller.signal})
+      .then(response => response.ok ? response.json() : null)
+      .catch(() => null)
+      .then(data => {
+        if (controller.signal.aborted) return;
+        if (!data?.ok || !Array.isArray(data.memories)) return setMemoryRead('failed');
+        setMemories(data.memories);
+        setMemoryRead('ready');
+      });
+    return () => controller.abort();
+  }, [initialContext.source, initialContext.memories, slug, recordId, memoryAttempt]);
 
-  const handleSendInlineEmail = async (e: React.FormEvent) => {
-    e.preventDefault();
+  useEffect(() => {
+    if (initialContext.source !== 'live' || Array.isArray(initialContext.documents)) return;
+    const controller = new AbortController();
+    fetch(`/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(recordId)}/documents`, {signal:controller.signal})
+      .then(response => response.ok ? response.json() : null)
+      .catch(() => null)
+      .then(data => {
+        if (!controller.signal.aborted && data?.ok && Array.isArray(data.documents)) setDocuments(data.documents);
+      });
+    return () => controller.abort();
+  }, [initialContext.source, initialContext.documents, slug, recordId]);
+
+  useEffect(() => {
+    if (!showComposer) return;
+    const controller = new AbortController();
+    fetch('/api/crm/email-templates', {signal:controller.signal})
+      .then(async response => {
+        const payload = await response.json();
+        if (!response.ok || !payload.ok || !Array.isArray(payload.templates)) throw new Error();
+        if (!controller.signal.aborted) {
+          setEmailTemplates(payload.templates);
+          setEmailTemplatesUnavailable(false);
+        }
+      }).catch(() => {if (!controller.signal.aborted) setEmailTemplatesUnavailable(true);});
+    return () => controller.abort();
+  }, [showComposer]);
+
+  const insertEmailTemplate = (key: string) => {
+    const template = emailTemplates.find(option => option.slug === key);
+    if (!template || retainedEmail || busy) return;
+    if ((emailSubject.trim() || emailBody.trim()) && !window.confirm('Replace the message you have written with this template?')) return;
+    const recipient = slug === 'person' ? record : related.people.find(person => person.primary_email_norm === emailTo);
+    const variables = {
+      first_name: recipient?.first_name ? String(recipient.first_name) : undefined,
+      last_name: recipient?.last_name ? String(recipient.last_name) : undefined,
+      'company.name': slug === 'company' ? String(record.name ?? '') : String(related.company?.name ?? ''),
+      'deal.title': slug === 'deal' ? String(record.title ?? '') : undefined,
+    };
+    setEmailTemplate(key);
+    setEmailSubject(renderTemplateVariables(template.subject_template, variables));
+    setEmailBody(renderTemplateVariables(template.body_template, variables));
+  };
+
+  const handleSendInlineEmail = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (busy || unresolvedEmailFields.length || (e && retainedEmail)) return;
     if (!emailTo.trim() || !emailSubject.trim() || !emailBody.trim()) return;
+    const submission = retainedEmail ?? {to_email:emailTo.trim(), subject:emailSubject.trim(), text:emailBody.trim()};
     setBusy(true);
     setEmailNotice(null);
     try {
       const res = await fetch(`/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(recordId)}/compose-email`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ to_email: emailTo.trim(), subject: emailSubject.trim(), text: emailBody.trim() }),
+        body: JSON.stringify(submission),
       });
-      const json = (await res.json()) as { ok?: boolean; activity?: Record<string, unknown>; provider?: string; error?: { message?: string } };
-      if (!res.ok || !json.ok) {
-        setEmailNotice(json.error?.message ?? 'Unable to send email.');
+      const json = (await res.json()) as { ok?: boolean; providerMessageId?: string; activity?: Record<string, unknown>; provider?: string; error?: { message?: string } };
+      const failure = emailFailure(res, json);
+      if (failure) {
+        if (failure === unconfirmedEmail) setRetainedEmail(submission);
+        setEmailNotice(failure);
         return;
       }
       if (json.activity) setActivities((prev) => [json.activity!, ...prev]);
-      setEmailNotice(`Sent to ${emailTo.trim()} via ${json.provider ?? 'mail transport'} and logged to timeline.`);
+      setEmailNotice(initialContext.source === 'preview' || json.provider === 'sandbox'
+        ? 'Sample email. No message sent.'
+        : json.activity ? 'Email submitted and logged.' : 'Email submitted. Logging was not confirmed.');
       setEmailSubject('');
       setEmailBody('');
+      setEmailTemplate('');
+      setRetainedEmail(null);
       setShowComposer(false);
+    } catch {
+      setRetainedEmail(submission);
+      setEmailNotice(unconfirmedEmail);
     } finally {
       setBusy(false);
     }
@@ -627,7 +569,16 @@ export function Record360View({
 
   const handleAttachDocument = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
+    if (upload) return handleUploadDocumentFile(upload);
     if (!docTitle.trim() || !docRef.trim()) return;
+    try {
+      const url = new URL(docRef.trim());
+      if (url.protocol !== 'https:' || url.username || url.password) throw new Error();
+    } catch {
+      setCrudNotice('Enter an HTTPS address for this file.');
+      return;
+    }
     setBusy(true);
     try {
       const res = await fetch(`/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(recordId)}/documents`, {
@@ -641,11 +592,14 @@ export function Record360View({
         }),
       });
       const json = (await res.json()) as { ok?: boolean; document?: Record<string, unknown> };
-      if (res.ok && json.document) {
+      if (!res.ok || !json.ok || !json.document) return setCrudNotice('Could not save this document.');
+      {
         setDocuments((prev) => [json.document!, ...prev]);
         setDocTitle('');
-        setDocRef('');
+        setDocRef(''); setUpload(null); setFileOpen(false); setDocSharePortal(false);
       }
+    } catch {
+      setCrudNotice('No confirmation received. Check the record before retrying.');
     } finally {
       setBusy(false);
     }
@@ -701,7 +655,7 @@ export function Record360View({
       }
       setDocuments((prev) => [json.document!, ...prev]);
       setDocTitle('');
-      setDocRef('');
+      setDocRef(''); setUpload(null); setFileOpen(false); setDocSharePortal(false);
     } finally {
       setBusy(false);
     }
@@ -723,9 +677,10 @@ export function Record360View({
         }),
       });
       const json = (await res.json()) as { ok?: boolean; memory?: Record<string, unknown> };
-      if (res.ok && json.memory) {
+      if (!res.ok || !json.ok || !json.memory) return setCrudNotice('Could not save this memory.');
+      {
         setMemories((prev) => [json.memory!, ...prev]);
-        setMemSummary('');
+        setMemSummary(''); setFactOpen(false);
       }
     } finally {
       setBusy(false);
@@ -745,12 +700,15 @@ export function Record360View({
         ok?: boolean;
         enrichment?: { used_llm: boolean; firmographics: { summary: string }; memory?: Record<string, unknown> };
       };
-      if (res.ok && json.enrichment) {
+      if (!res.ok || !json.ok || !json.enrichment) return setEnrichNotice('Could not save this enrichment.');
+      {
         if (json.enrichment.memory) setMemories((prev) => [json.enrichment!.memory!, ...prev]);
         setEnrichNotice(
           `${json.enrichment.used_llm ? 'AI Gateway + domain' : 'Domain'} enrichment saved: ${json.enrichment.firmographics.summary}`,
         );
       }
+    } catch {
+      setEnrichNotice('No confirmation received. Check the record before retrying.');
     } finally {
       setBusy(false);
     }
@@ -773,21 +731,15 @@ export function Record360View({
           body_text: noteBody.trim() || undefined,
         }),
       });
-      const json = (await res.json()) as { activity?: Record<string, unknown> };
-      setActivities((prev) => [
-        json.activity ?? {
-          id: `local-${Date.now()}`,
-          kind: noteKind,
-          summary,
-          body_text: noteBody.trim() || null,
-          actor_kind: 'person',
-          actor_id: 'operator',
-          occurred_at: new Date().toISOString(),
-        },
-        ...prev,
-      ]);
+      const reply = await saveReply(res);
+      const activity = reply?.activity as Record<string, unknown> | undefined;
+      if (!activity?.id) return setCrudNotice('Could not log this activity.');
+      setActivities(prev => [activity, ...prev]);
+      setLogOpen(false);
       setNoteSummary('');
       setNoteBody('');
+    } catch {
+      setCrudNotice('No confirmation received. Check the record before retrying.');
     } finally {
       setBusy(false);
     }
@@ -797,34 +749,38 @@ export function Record360View({
     e.preventDefault();
     const taskTitle = newTaskTitle.trim();
     if (!taskTitle) return;
-    setNewTaskTitle('');
     const res = await fetch('/api/crm/tasks', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ object_slug: slug, record_id: recordId, title: taskTitle, priority: 'normal' }),
     }).catch(() => null);
-    const json = res && res.ok ? ((await res.json()) as { task?: Record<string, unknown> }) : null;
-    setTasks((prev) => [
-      json?.task ?? { id: `local-task-${Date.now()}`, title: taskTitle, priority: 'normal', status: 'open' },
-      ...prev,
-    ]);
+    const task = await savedTask(res);
+    if (!task) return setCrudNotice('Could not save this task. Check your access and try again.');
+    setNewTaskTitle(current => current.trim() === taskTitle ? '' : current);
+    setTasks(prev => [task, ...prev]);
   };
 
   const toggleTask = async (task: Record<string, unknown>) => {
     const tid = String(task.id);
     const nextStatus = task.status === 'completed' ? 'open' : 'completed';
-    await fetch(`/api/crm/tasks/${encodeURIComponent(tid)}`, {
+    const response = await fetch(`/api/crm/tasks/${encodeURIComponent(tid)}`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ status: nextStatus }),
-    }).catch(() => {});
-    setTasks((prev) => prev.map((t) => (String(t.id) === tid ? { ...t, status: nextStatus } : t)));
+    }).catch(() => null);
+    const updated = await savedTask(response, tid);
+    if (updated?.status !== nextStatus) return setCrudNotice('The task change was not confirmed.');
+    setTasks(prev => prev.map(t => String(t.id) === tid ? { ...t, ...updated } : t));
   };
 
-  const handleIssueQuoteGoverned = (q: Record<string, unknown>) => {
-    setQuoteNotice(
-      `Quote v${String(q.version_num)} (${formatCurrencyCents(Number(q.total_cents ?? 0), String(q.currency ?? 'USD'))}) queued for Action Ledger approval in Today.`,
-    );
+  const maySwitchTab = useDraftTabGuard();
+  const changeTab = (next: typeof tab) => {
+    if (next === 'signals') {setSignalsOpen(true); return true;}
+    if (next === tab) return true;
+    if (!maySwitchTab()) return false;
+    setBuildingQuote(false);
+    setTab(next);
+    return true;
   };
 
   const handleMintPortalLink = async (opts: {
@@ -850,6 +806,7 @@ export function Record360View({
         ok?: boolean;
         portal_path?: string;
         portal_url?: string;
+        portal?: { expires_at?: string };
         error?: { message?: string };
       };
       if (!res.ok || !json.ok || (!json.portal_url && !json.portal_path)) {
@@ -857,14 +814,9 @@ export function Record360View({
         return;
       }
       const url = json.portal_url ?? `${portalsBaseUrl.replace(/\/+$/, '')}${json.portal_path}`;
-      let copied = false;
-      try {
-        await navigator.clipboard.writeText(url);
-        copied = true;
-      } catch {
-        copied = false;
-      }
-      setSharedPortal({ label: opts.label, url, copied });
+      if (opts.kind === 'quote_room') setSharingQuote('');
+      setLinkKind(opts.kind === 'booking_link' ? 'booking' : 'room');
+      setSharedPortal({ label: opts.label, quoteId: opts.kind === 'quote_room' ? opts.targetRecordId : undefined, url, copied: false, quote: opts.kind === 'quote_room', expires: json.portal?.expires_at });
     } catch (err) {
       setCrudNotice(err instanceof Error ? err.message : 'Network error minting portal link.');
     } finally {
@@ -888,25 +840,15 @@ export function Record360View({
       const json = (await res.json().catch(() => null)) as {
         ok?: boolean;
         portal_url?: string;
+        portal?: { expires_at?: string };
         error?: { message?: string };
       } | null;
       if (!res.ok || !json?.ok || !json.portal_url) {
-        if (res.status === 503 || res.status === 401) {
-          const demoUrl = `${portalsBaseUrl.replace(/\/+$/, '')}/q/demo`;
-          setSharedPortal({ label: `1:1 ABM Buyer Room for ${title} (preview)`, url: demoUrl, copied: false });
-          return;
-        }
         setCrudNotice(json?.error?.message ?? 'Could not generate 1:1 ABM Buyer Room.');
         return;
       }
-      let copied = false;
-      try {
-        await navigator.clipboard.writeText(json.portal_url);
-        copied = true;
-      } catch {
-        copied = false;
-      }
-      setSharedPortal({ label: `1:1 ABM Buyer Room for ${title}`, url: json.portal_url, copied });
+      setLinkKind('room');
+      setSharedPortal({ label: `Buyer room for ${title}`, url: json.portal_url, copied: false, quote: true, expires: json.portal?.expires_at });
     } catch (err) {
       setCrudNotice(err instanceof Error ? err.message : 'Network error creating 1:1 ABM Buyer Room.');
     } finally {
@@ -918,9 +860,9 @@ export function Record360View({
     if (!sharedPortal) return;
     try {
       await navigator.clipboard.writeText(sharedPortal.url);
-      setSharedPortal({ ...sharedPortal, copied: true });
+      setSharedPortal(previous => previous?.url === sharedPortal.url ? {...previous, copied: true, copyFailed: false} : previous);
     } catch {
-      // Clipboard blocked in headless/non-secure context; link remains visible for copy
+      setSharedPortal(previous => previous?.url === sharedPortal.url ? {...previous, copyFailed: true} : previous);
     }
   };
 
@@ -941,11 +883,6 @@ export function Record360View({
       document.removeEventListener('mousedown', handleMouseDown);
     };
   }, [menuOpen]);
-
-  const latestReceipt =
-    activities.find((a) => Boolean(a.ledger_receipt_id)) ??
-    history.find((h) => Boolean(h.ledger_receipt_id)) ??
-    null;
 
   const handleIngestTranscript = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -981,23 +918,6 @@ export function Record360View({
   const consentRaw = record.consent_state ? String(record.consent_state) : '';
   const consentKey = consentRaw.trim().toLowerCase();
 
-  const narrative = buildRecordNarrative({
-    slug,
-    isCustom,
-    title,
-    object,
-    record,
-    related,
-    links,
-    activities,
-    quotes,
-    tasks,
-    relationship: initialContext.relationship,
-    relationshipBreakdown,
-    customFields,
-    customValues,
-  });
-
   const customPropRows: DetailPropRow[] = isCustom
     ? customFields.length > 0
       ? customFields.map((f) => {
@@ -1014,7 +934,7 @@ export function Record360View({
       : Object.entries(customValues).map(([k, v]) => ({
           key: k,
           label: formatHumanLabel(k),
-          value: String(v ?? '—'),
+          value: String(v ?? '-'),
         }))
     : [];
 
@@ -1025,66 +945,61 @@ export function Record360View({
   const warmthBandForPinned = initialContext.relationship?.tier ?? relationshipBreakdown?.band ?? null;
   const warmthPinnedLabel =
     warmthScoreForPinned !== null && Number.isFinite(warmthScoreForPinned)
-      ? `${Math.round(warmthScoreForPinned)}/100${warmthBandForPinned ? `, ${formatHumanLabel(warmthBandForPinned)}` : ''}`
-      : '—';
+      ? `${Math.round(warmthScoreForPinned)}/100${warmthBandForPinned ? ` · ${formatHumanLabel(warmthBandForPinned)}` : ''}`
+      : '-';
 
+  const contact = related.people[0];
+  const buyer = slug === 'person' ? record : related.people.find(person => !!record.primary_person_id && person.id === record.primary_person_id);
+  const sharedQuote = sharedPortal?.quoteId ? quotes.find(row => row.id === sharedPortal.quoteId) : null;
+  const showIssuedLink = sharedPortal?.quoteId || linkKind === (sharedPortal?.quote ? 'room' : 'booking');
+  const relatedOpenDeals = related.deals.filter(deal => deal.status === 'open');
+  const latestContact = activities.find(activity => ['email', 'call', 'meeting', 'buyer_reply'].includes(String(activity.kind)));
+  const lastContactAt = record.last_contacted_at ?? latestContact?.occurred_at;
+  const lastContact = lastContactAt ? formatWorkDate(lastContactAt) : '—';
+  const openDealTotal = relatedOpenDeals.length ? pipelineSum(relatedOpenDeals, 'amount_cents') : 'None';
+  const daysLeft = record.close_date ? Math.ceil((Date.parse(String(record.close_date).slice(0,10)) - Date.parse(new Date().toISOString().slice(0,10))) / 86400000) : NaN;
+  const contactNotes: Record<string, string> = {
+    'Open deals': relatedOpenDeals.length === 1
+      ? ['1 deal', relatedOpenDeals[0].stage_slug && formatHumanLabel(String(relatedOpenDeals[0].stage_slug))].filter(Boolean).join(', ')
+      : relatedOpenDeals.length + ' deals',
+    'Last contact': record.last_contact_kind ? formatHumanLabel(String(record.last_contact_kind)) : latestContact && latestContact.occurred_at === lastContactAt ? formatHumanLabel(String(latestContact.kind)) : '',
+    Owner: record.owner_since ? 'Since ' + formatShortDate(String(record.owner_since)) : '',
+  };
+  const dealNotes: Record<string, string> = {
+    Amount: 'Expected ' + (record.amount_cents == null || record.weighted_cents == null ? '—' : formatCurrencyCents(Number(record.weighted_cents), String(record.currency))) +
+      (record.probability_bps == null ? '' : ', ' + Number(record.probability_bps) / 100 + '%'),
+    Stage: record.days_in_stage == null ? 'Time unavailable' : `${record.days_in_stage} days${record.rotting_days == null ? '' : ', limit ' + record.rotting_days}`,
+    Closes: Number.isFinite(daysLeft) ? (daysLeft < 0 ? Math.abs(daysLeft)+' days ago' : 'In '+daysLeft+' days') : 'No close date',
+    Owner: 'Contact ' + (contact ? [contact.first_name,contact.last_name].filter(Boolean).join(' ') || emailTo || '—' : emailTo || '—'),
+  };
   const pinnedFacts: PinnedFact[] =
     slug === 'deal'
       ? [
-          { label: 'Stage', value: formatHumanLabel(String(record.stage_slug ?? '—')) },
           {
             label: 'Amount',
-            value: formatCurrencyCents(Number(record.amount_cents ?? 0), String(record.currency ?? 'USD')),
+            value: record.amount_cents == null ? 'No amount' : formatCurrencyCents(Number(record.amount_cents), String(record.currency ?? '')),
             valueClass: 'crm-num',
           },
+          { label: 'Stage', value: formatHumanLabel(String(record.stage_slug ?? '-')) },
           {
-            label: 'Close date',
+            label: 'Closes',
             value: formatShortDate(record.close_date ? String(record.close_date) : null),
             valueClass: 'crm-num',
           },
-          { label: 'Owner', value: String(record.owner_id ?? 'Unassigned') },
+          { label: 'Owner', value: owner },
         ]
       : slug === 'person'
         ? [
-            {
-              label: 'Company',
-              node: related.company ? (
-                <Link
-                  href={`/records/company/${String(related.company.id)}`}
-                  style={{ color: 'inherit', textDecoration: 'none' }}
-                >
-                  {String(related.company.name)}
-                </Link>
-              ) : (
-                '—'
-              ),
-            },
-            { label: 'Title', value: String(record.title ?? '—') },
-            { label: 'Warmth', value: warmthPinnedLabel, valueClass: 'crm-num' },
-            {
-              label: 'Email',
-              value: String(record.primary_email_norm ?? '—'),
-              valueClass: 'crm-mono',
-              titleAttr: record.primary_email_norm ? String(record.primary_email_norm) : undefined,
-            },
+            {label:'Open deals', value:openDealTotal},
+            {label:'Last contact', value:lastContact},
+            {label:'Owner', value:owner},
           ]
         : slug === 'company'
           ? [
-              {
-                label: 'Domain',
-                value: String(record.domain_norm ?? '—'),
-                valueClass: 'crm-mono',
-                titleAttr: record.domain_norm ? String(record.domain_norm) : undefined,
-              },
-              {
-                label: 'ARR',
-                value: record.arr_cents
-                  ? formatCurrencyCents(Number(record.arr_cents), String(record.currency ?? 'USD'))
-                  : '—',
-                valueClass: 'crm-num',
-              },
-              { label: 'Lifecycle', value: formatHumanLabel(String(record.lifecycle_stage ?? 'prospect')) },
-              { label: 'Owner', value: String(record.owner_id ?? 'Unassigned') },
+              { label: 'Bought in the last 12 months', value: '—' },
+              { label: 'Open deals', value: openDealTotal },
+              { label: 'Last contact', value: lastContact },
+              { label: 'Owner', value: owner },
             ]
           : [
               ...customPropRows.slice(0, 3).map((row) => ({
@@ -1092,43 +1007,26 @@ export function Record360View({
                 node: row.value,
                 valueClass: row.valueClass,
               })),
-              { label: 'Owner', value: String(record.owner_id ?? 'Unassigned') },
+              { label: 'Owner', value: owner },
             ];
 
-  const primaryProps: DetailPropRow[] = [{ key: 'owner', label: 'Owner', value: String(record.owner_id ?? 'Unassigned') }];
   const secondaryProps: DetailPropRow[] = [];
-
   if (slug === 'deal') {
-    primaryProps.push(
-      { key: 'stage', label: 'Stage', value: formatHumanLabel(String(record.stage_slug ?? '')) },
-      {
-        key: 'amount',
-        label: 'Amount',
-        value: formatCurrencyCents(Number(record.amount_cents ?? 0), String(record.currency ?? 'USD')),
-        valueClass: 'crm-num',
-      },
-      {
-        key: 'close_date',
-        label: 'Close date',
-        value: formatShortDate(record.close_date ? String(record.close_date) : null),
-        valueClass: 'crm-num',
-      },
-    );
     secondaryProps.push(
       { key: 'pipeline', label: 'Pipeline', value: formatHumanLabel(String(record.pipeline_slug ?? '')) },
       { key: 'status', label: 'Status', value: formatHumanLabel(String(record.status ?? 'open')) },
       {
         key: 'probability',
-        label: 'Probability',
-        value: `${Math.round(Number(record.probability_bps ?? 0) / 100)}%`,
+        label: 'Chance to win',
+        value: `${percentFromBps(Number(record.probability_bps ?? 0))}%`,
         valueClass: 'crm-num',
       },
     );
     if (record.weighted_cents !== undefined && record.weighted_cents !== null) {
       secondaryProps.push({
         key: 'weighted',
-        label: 'Weighted',
-        value: formatCurrencyCents(Number(record.weighted_cents), String(record.currency ?? 'USD')),
+        label: 'Expected',
+        value: record.amount_cents == null || record.weighted_cents == null ? 'Unavailable' : formatCurrencyCents(Number(record.weighted_cents), String(record.currency ?? '')),
         valueClass: 'crm-num',
       });
     }
@@ -1141,30 +1039,12 @@ export function Record360View({
       });
     }
   } else if (slug === 'company') {
-    primaryProps.push(
-      {
-        key: 'domain',
-        label: 'Domain',
-        value: String(record.domain_norm ?? '—'),
-        valueClass: 'crm-mono crm-dl-nowrap',
-        valueStyle: { fontSize: '0.75rem' },
-        titleAttr: record.domain_norm ? String(record.domain_norm) : undefined,
-      },
-      { key: 'industry', label: 'Industry', value: String(record.industry ?? '—') },
-      {
-        key: 'arr',
-        label: 'ARR',
-        value: record.arr_cents
-          ? formatCurrencyCents(Number(record.arr_cents), String(record.currency ?? 'USD'))
-          : '—',
-        valueClass: 'crm-num',
-      },
+    secondaryProps.push(
+      {key:'domain',label:'Domain',value:String(record.domain_norm ?? 'Not recorded')},
+      {key:'type',label:'Type',value:formatHumanLabel(String(record.lifecycle_stage ?? ''),'Not recorded')},
+      {key:'revenue',label:'Yearly revenue',value:record.arr_cents == null ? 'Not recorded' : formatCurrencyCents(Number(record.arr_cents), String(record.currency ?? ''))},
+      {key:'industry', label:'Industry', value:String(record.industry ?? 'Not recorded')},
     );
-    secondaryProps.push({
-      key: 'lifecycle',
-      label: 'Lifecycle',
-      value: formatHumanLabel(String(record.lifecycle_stage ?? 'prospect')),
-    });
     if (record.created_at) {
       secondaryProps.push({
         key: 'created_at',
@@ -1174,23 +1054,9 @@ export function Record360View({
       });
     }
   } else if (slug === 'person') {
-    primaryProps.push(
-      {
-        key: 'email',
-        label: 'Email',
-        value: String(record.primary_email_norm ?? '—'),
-        valueClass: 'crm-mono crm-dl-nowrap',
-        valueStyle: { fontSize: '0.75rem' },
-        titleAttr: record.primary_email_norm ? String(record.primary_email_norm) : undefined,
-      },
-      { key: 'title', label: 'Title', value: String(record.title ?? '—') },
-      {
-        key: 'last_contact',
-        label: 'Last contact',
-        value: formatRelativeTime(record.last_contacted_at ? String(record.last_contacted_at) : null),
-        valueClass: 'crm-mono',
-      },
-    );
+    secondaryProps.push({key:'owner', label:'Owner', value:owner}, {
+      key:'last_contact', label:'Last contact', value:formatRelativeTime(String(record.last_contacted_at ?? ''))
+    });
     secondaryProps.push({
       key: 'consent',
       label: 'Consent',
@@ -1212,61 +1078,51 @@ export function Record360View({
       });
     }
   } else if (isCustom) {
-    primaryProps.push(...customPropRows.slice(0, 3));
     secondaryProps.push(...customPropRows.slice(3));
   }
 
-  const hiddenPropsCount = secondaryProps.length + 1;
-
   return (
-    <div className="crm-page crm-page-wide">
+    <div className="crm-page crm-page-wide crm-record-view" data-record-type={slug} data-editing={showComposer || layoutOpen || logOpen}>
       {/* Subtle Merged Record Redirect banner */}
       {initialContext.redirectedFrom && (
-        <div className="crm-redirect-banner" role="status">
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-            <span className="crm-pill crm-pill-agent" style={{ borderRadius: '4px', backgroundColor: 'var(--ds-card)' }}>
-              Merged record
-            </span>
-            <span>
-              Redirected from merged duplicate{' '}
-              <span className="crm-mono">{initialContext.redirectedFrom.slice(0, 8)}…</span>. Timeline, quotes, and
-              receipts are preserved on this record.
-            </span>
-          </div>
-          <button
-            type="button"
-            className="crm-btn crm-btn-ghost crm-btn-sm"
-            style={{ color: 'var(--ds-info)' }}
-            onClick={() => setTab('history')}
-          >
-            View merge audit →
-          </button>
-        </div>
+        <Notice title={`A record was merged into ${title}.`} action={
+          <button type="button" className="crm-btn crm-btn-sm" onClick={() => changeTab('history')}>View merge details</button>
+        }>{title} now holds the history and links from the merged record.</Notice>
       )}
 
-      {/* Header & breadcrumb */}
-      <div className="crm-section-head">
-        <div style={{ display: 'grid', gap: '0.25rem' }}>
-          <Link
-            href={slug === 'deal' ? '/pipeline' : `/directory/${slug}`}
-            className="crm-muted"
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', textDecoration: 'none', fontSize: '0.75rem' }}
-          >
-            <ArrowLeft size={13} />
-            Back to{' '}
-            {slug === 'deal'
-              ? 'Pipeline'
-              : slug === 'company'
-                ? 'Companies'
-                : slug === 'person'
-                  ? 'People'
-                  : String(object.plural_name ?? slug)}
-          </Link>
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-            <h1 style={{ margin: 0, fontSize: '1.375rem', fontWeight: 600, letterSpacing: '-0.02em' }}>{title}</h1>
+      {!buildingQuote && <PageActions title={title} titleBadge={
+        <span className="crm-record-subtitle crm-dim">{slug === 'deal' ? related.company?.name as string | undefined
+          : slug === 'person' ? String(record.primary_email_norm ?? '') : String(record.domain_norm ?? '')}</span>
+      } back={{ label:String(object.plural_name ?? formatHumanLabel(slug)), href:`/directory/${slug}` }}>
+        <Button variant="secondary" onClick={() => {setNoteKind('call'); setLogOpen(true);}}>Log a call</Button>
+        <Button variant="secondary" onClick={() => {if (!changeTab('timeline')) return; if (!showComposer && emailNotice !== unconfirmedEmail) setEmailNotice(null); setShowComposer(true);}}>Write email</Button>
+        {slug === 'person' ? (
+          <Button variant="secondary" disabled={mintingPortal} onClick={() => handleMintPortalLink({
+            kind:'booking_link', label:`Booking link for ${title}`, targetObjectSlug:slug, targetRecordId:recordId,
+          })}>Book a time</Button>
+        ) : slug === 'company' ? <Button variant="secondary" onClick={() => setNewDeal(true)}>New deal</Button>
+          : slug !== 'deal' && <Button variant="secondary" onClick={() => setEditOpen(true)}>Edit</Button>}
+            {slug === 'deal' && (
+              <DealOutcomeButton deal={record} onOpen={() => setOutcomeOpen(true)}/>
+            )}
+            <div className="crm-menu-anchor" ref={menuRef}>
+              <Button variant="secondary"
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                aria-label="More record actions"
+                onClick={() => setMenuOpen((prev) => !prev)}
+              >
+                More <ChevronDown size={13} className="crm-muted" aria-hidden/>
+              </Button>
+              {menuOpen && (
+                <div className="crm-menu-popover crm-record-menu" role="menu" onClick={() => setMenuOpen(false)} aria-label="More record actions">
+                  {(slug === 'deal' || slug === 'company') && <button type="button" className="crm-menu-item" aria-label="Edit" onClick={() => setEditOpen(true)}>Edit {slug}</button>}
+                  <button type="button" className="crm-menu-item" onClick={() => {
+                    if (changeTab('tasks')) requestAnimationFrame(() => taskTitleInput.current?.focus());
+                  }}>New task</button>
             <button
               type="button"
-              className="crm-star-btn"
+              className="crm-menu-item"
               data-pinned={isPinned ? 'true' : undefined}
               aria-pressed={isPinned}
               aria-label={isPinned ? `Unpin ${title} from Favorites` : `Pin ${title} to Favorites`}
@@ -1276,84 +1132,11 @@ export function Record360View({
                 setIsPinned(res.pinned);
               }}
             >
-              <Star size={15} fill={isPinned ? 'currentColor' : 'none'} aria-hidden="true" />
+              {isPinned ? 'Remove from favorites' : 'Add to favorites'}
             </button>
-            <span className="crm-pill" style={{ backgroundColor: 'var(--ds-card)' }}>
-              {String(object.singular_name ?? slug)}
-            </span>
-            {slug === 'deal' && (
-              <span className="crm-pill crm-pill-brand">
-                {formatHumanLabel(String(record.stage_slug ?? ''))}, {Math.round(Number(record.probability_bps ?? 0) / 100)}%
-              </span>
-            )}
-            {slug === 'person' && Boolean(consentKey) && consentKey !== 'unknown' && (
-              <span
-                className={`crm-pill ${
-                  consentKey === 'granted'
-                    ? 'crm-pill-ok'
-                    : consentKey === 'revoked'
-                      ? 'crm-pill-danger'
-                      : ''
-                }`}
-              >
-                {formatHumanLabel(consentRaw)}
-              </span>
-            )}
-            {slug === 'company' && (
-              <span className={`crm-pill ${String(record.lifecycle_stage ?? '') === 'customer' ? 'crm-pill-ok' : ''}`}>
-                {formatHumanLabel(String(record.lifecycle_stage ?? 'prospect'))}
-              </span>
-            )}
-            {typeof (record.custom_fields as Record<string, unknown> | undefined)?.gtm_motion_lane === 'string' && (
-              <span
-                className={`crm-pill ${
-                  String((record.custom_fields as Record<string, unknown>).gtm_motion_lane) === 'HIGH'
-                    ? 'crm-pill-brand'
-                    : String((record.custom_fields as Record<string, unknown>).gtm_motion_lane) === 'MID'
-                      ? 'crm-pill-agent'
-                      : ''
-                }`}
-              >
-                {String((record.custom_fields as Record<string, unknown>).gtm_motion_lane)} Lane
-              </span>
-            )}
-            {typeof (record.custom_fields as Record<string, unknown> | undefined)?.origin_bucket === 'string' && (
-              <span className="crm-pill crm-mono" title="Immutable first-touch origin bucket">
-                Origin: {formatHumanLabel(String((record.custom_fields as Record<string, unknown>).origin_bucket))}
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.75rem' }}>
-          {slug === 'deal' && (
-            <div style={{ textAlign: 'right' }}>
-              <div className="crm-kpi-value" style={{ fontSize: '1.375rem' }}>
-                {formatCurrencyCents(Number(record.amount_cents ?? 0), String(record.currency ?? 'USD'))}
-              </div>
-              <div className="crm-dim crm-num">
-                Close {formatShortDate(record.close_date ? String(record.close_date) : null)}
-                {record.weighted_cents
-                  ? `, Wt ${formatCurrencyCents(Number(record.weighted_cents), String(record.currency ?? 'USD'))}`
-                  : ''}
-              </div>
-            </div>
-          )}
-          {slug === 'company' && Boolean(record.arr_cents) && (
-            <div style={{ textAlign: 'right' }}>
-              <div className="crm-kpi-value" style={{ fontSize: '1.375rem' }}>
-                {formatCurrencyCents(Number(record.arr_cents), String(record.currency ?? 'USD'))}
-              </div>
-              <div className="crm-dim">Annual recurring revenue</div>
-            </div>
-          )}
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-            <button type="button" className="crm-btn crm-btn-sm" onClick={() => setEditOpen(true)}>
-              <Pencil size={13} /> Edit
-            </button>
-            <button
+            {slug !== 'person' && <button
               type="button"
-              className="crm-btn crm-btn-sm"
+              className="crm-menu-item"
               disabled={mintingPortal}
               onClick={() =>
                 handleMintPortalLink({
@@ -1364,25 +1147,16 @@ export function Record360View({
                 })
               }
             >
-              <CalendarPlus size={13} /> Share Booking
-            </button>
+               Book a time
+            </button>}
             {(slug === 'company' || slug === 'deal') && (
               <button
                 type="button"
-                className="crm-btn crm-btn-sm"
+                className="crm-menu-item"
                 disabled={mintingPortal}
                 onClick={() => void handleMintAbmRoom()}
               >
-                <Link2 size={13} /> 1:1 Buyer Room
-              </button>
-            )}
-            {slug === 'deal' && (
-              <button
-                type="button"
-                className="crm-btn crm-btn-sm"
-                onClick={() => setOutcomeOpen(true)}
-              >
-                <Flag size={13} /> Log Outcome
+                 Share buyer room
               </button>
             )}
             {slug === 'deal' && Boolean(record.is_rotting) && (
@@ -1393,19 +1167,7 @@ export function Record360View({
                 compact
               />
             )}
-            <div className="crm-menu-anchor" ref={menuRef}>
-              <button
-                type="button"
-                className="crm-btn crm-btn-sm"
-                aria-haspopup="menu"
-                aria-expanded={menuOpen}
-                aria-label="More record actions"
-                onClick={() => setMenuOpen((prev) => !prev)}
-              >
-                <MoreHorizontal size={14} />
-              </button>
-              {menuOpen && (
-                <div className="crm-menu-popover" role="menu" aria-label="More record actions">
+
                   <button
                     type="button"
                     className="crm-menu-item"
@@ -1421,8 +1183,10 @@ export function Record360View({
                       });
                     }}
                   >
-                    <MessageSquare size={13} /> Ask Revenue Agent
+                    Ask Assistant
                   </button>
+                  {!isCustom && slug !== 'deal' && <button className="crm-menu-item" role="menuitem" onClick={() => changeTab('signals')}>Signals</button>}
+                  {!isCustom && slug !== 'deal' && <button className="crm-menu-item" role="menuitem" onClick={() => changeTab('details')}>Details</button>}
                   <button
                     type="button"
                     className="crm-menu-item"
@@ -1432,7 +1196,7 @@ export function Record360View({
                       setLinkOpen(true);
                     }}
                   >
-                    <Link2 size={13} /> Link record
+                     Link a record
                   </button>
                   {slug === 'deal' && (
                     <button
@@ -1444,7 +1208,7 @@ export function Record360View({
                         setTransferOpen(true);
                       }}
                     >
-                      <ArrowRightLeft size={13} /> Transfer pipeline
+                       Transfer pipeline
                     </button>
                   )}
                   <button
@@ -1456,73 +1220,81 @@ export function Record360View({
                       setLayoutOpen(true);
                     }}
                   >
-                    <LayoutGrid size={13} /> Customize layout
+                     Arrange page
                   </button>
-                  <hr className="crm-menu-divider" />
+                  {slug !== 'deal' && <button className="crm-menu-item" onClick={() => changeTab('history')}>Changes</button>}
+                  {slug !== 'deal' && <NewRecord/>}
                   <button
                     type="button"
-                    className="crm-menu-item crm-menu-item-danger"
+                    className="crm-menu-item"
                     role="menuitem"
                     onClick={() => {
                       setMenuOpen(false);
                       setArchiveOpen(true);
                     }}
                   >
-                    <Archive size={13} /> Archive record
+                     Archive
                   </button>
                 </div>
               )}
             </div>
-          </div>
+      </PageActions>}
+      {sharedPortal && <SidePanel title={sharedPortal.label.startsWith('Buyer link for quote ') ? sharedPortal.label.replace('Buyer link for', 'Share') : 'Share with ' + (buyer ? [buyer.first_name, buyer.last_name].filter(Boolean).join(' ') || 'buyer' : 'buyer')} onClose={() => setSharedPortal(null)} footer={
+        <div className="crm-panel-buttons">
+          {showIssuedLink && <Button variant="ink" onClick={() => void handleCopySharedPortal()}>{sharedPortal.copied ? 'Copied' : 'Copy link'}</Button>}
+          {sharedPortal.quoteId && <a href={sharedPortal.url} target="_blank" rel="noreferrer" className="crm-btn">Open as buyer</a>}
+          <Button variant="secondary" onClick={() => setSharedPortal(null)}>Done</Button>
         </div>
-      </div>
-
-      {sharedPortal && (
-        <div
-          className="crm-subtle-banner"
-          role="status"
-          style={{
-            backgroundColor: 'var(--ds-success-soft)',
-            borderColor: 'color-mix(in srgb, var(--ds-success) 28%, transparent)',
-            color: 'var(--ds-success)',
-            flexWrap: 'wrap',
-          }}
-        >
-          <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0 }}>
-            <strong>
-              {sharedPortal.label} {sharedPortal.copied ? '(copied to clipboard)' : '(ready to share)'}
-            </strong>
-            <span className="crm-mono" style={{ fontSize: '0.75rem', wordBreak: 'break-all' }}>
-              {sharedPortal.url}
-            </span>
+      }>
+        <div className="crm-record-form">
+          <div><span className="font-medium">{title}</span><p className="crm-help">{[
+            related.company?.name,
+            sharedQuote && 'Quote ' + String(sharedQuote.version_num),
+            sharedQuote?.total_cents != null && formatCurrencyCents(Number(sharedQuote.total_cents), String(sharedQuote.currency ?? '')),
+          ].filter(Boolean).join(' · ')}</p></div>
+          {!sharedPortal.quoteId && (slug === 'company' || slug === 'deal') && <div className="crm-form-field">
+            <span className="crm-form-label">Link to</span>
+            <CrmSelect ariaLabel="Link to" value={linkKind} disabled={mintingPortal} onChange={setLinkKind}
+              options={[{value:'room',label:'Buyer room'},{value:'booking',label:'Booking'}]} />
+          </div>}
+          {!showIssuedLink ? <>
+            <p>The previous link stays active. Create a new link to share it.</p>
+            <Button variant="secondary" disabled={mintingPortal} onClick={() => linkKind === 'room' ? void handleMintAbmRoom() :
+              void handleMintPortalLink({kind:'booking_link', label:`Booking link for ${title}`, targetObjectSlug:slug, targetRecordId:recordId})}>
+              {linkKind === 'room' ? 'Create buyer room' : 'Create booking link'}
+            </Button>
+            {crudNotice && <p role="alert">{crudNotice}</p>}
+          </> : <>
+          <label className="crm-form-field">
+            <span className="crm-form-label">{sharedPortal.quoteId ? 'Share link' : 'Link'}</span>
+            <input className="crm-input" value={sharedPortal.url} readOnly onFocus={event => event.currentTarget.select()}/>
+          </label>
+          {sharedPortal.copyFailed && <p role="alert">Could not copy the link. Select the address to copy it manually.</p>}
+          {sharedPortal.quoteId ? <dl className="crm-plain-facts">
+            <dt>Expires</dt><dd>{sharedPortal.expires && Number.isFinite(Date.parse(sharedPortal.expires)) ? formatShortDate(sharedPortal.expires) : 'Not known'}</dd>
+            <dt>Access</dt><dd>Anyone with the link</dd>
+          </dl> : <label className="crm-form-field"><span className="crm-form-label">Good until</span>
+            <input className="crm-input" readOnly value={sharedPortal.expires && Number.isFinite(Date.parse(sharedPortal.expires)) ? formatShortDate(sharedPortal.expires) : 'Not known'} />
+          </label>}
+          <Notice title={sharedPortal.quoteId ? sharedPortal.label.replace('Buyer link for', 'This link opens') + '.' : 'Anyone with the link can open it.'} />
+          <div>
+            {sharedPortal.quoteId && <h3 className="font-medium">Share access</h3>}
+            {sharedPortal.quote && <div className="crm-help"><BuyerLinkAccess expires={sharedPortal.expires}/></div>}
+            <p className="crm-help">Closing this panel leaves the link active.</p>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', flexShrink: 0 }}>
-            <button type="button" className="crm-btn crm-btn-sm" onClick={handleCopySharedPortal}>
-              {sharedPortal.copied ? <Check size={12} /> : <Copy size={12} />}
-              {sharedPortal.copied ? 'Copied' : 'Copy'}
-            </button>
-            <a
-              href={sharedPortal.url}
-              target="_blank"
-              rel="noreferrer"
-              className="crm-btn crm-btn-sm"
-              style={{ textDecoration: 'none' }}
-            >
-              <ExternalLink size={12} /> Open
-            </a>
-            <button
-              type="button"
-              className="crm-btn crm-btn-ghost crm-btn-sm"
-              onClick={() => setSharedPortal(null)}
-              aria-label="Dismiss shared portal link"
-            >
-              <X size={13} />
-            </button>
-          </div>
+          {sharedPortal.quoteId && <p className="crm-help">Check the version and recipient before sharing.</p>}
+          {!sharedPortal.quoteId && <a href={sharedPortal.url} target="_blank" rel="noreferrer" className="crm-btn">Open as buyer</a>}
+          {!sharedPortal.quoteId && (slug === 'company' || slug === 'deal') && <>
+            <Button variant="secondary" disabled={mintingPortal} onClick={() => void handleMintPortalLink({
+              kind:'booking_link', label:`Booking link for ${title}`, targetObjectSlug:slug, targetRecordId:recordId,
+            })}>Create booking link</Button>
+            {crudNotice && <p role="alert">{crudNotice}</p>}
+          </>}
+          </>}
         </div>
-      )}
+      </SidePanel>}
 
-      {crudNotice && (
+      {crudNotice && !sharingQuote && (
         <div className="crm-subtle-banner" role="status">
           <span>{crudNotice}</span>
           <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setCrudNotice(null)} aria-label="Dismiss">
@@ -1531,253 +1303,74 @@ export function Record360View({
         </div>
       )}
 
-      <div
-        className="crm-360-doc-grid"
-        style={{ '--crm-inspector-w': `${inspectorWidth}px` } as CSSProperties}
-      >
-        {/* Left document column (~70%): Narrative Overview + Pinned Strip + Underline Tabs */}
-        <div className="crm-360-doc-main">
-          <section className="crm-doc-summary" aria-label="Record overview">
-            <p
-              style={{
-                margin: 0,
-                fontSize: '0.875rem',
-                lineHeight: 1.55,
-                color: 'var(--ds-muted)',
-              }}
-            >
-              {narrative}
-            </p>
-            <div className="crm-doc-pinned" aria-label="Pinned fields">
-              {pinnedFacts.map((fact) => (
-                <span key={fact.label} className="crm-doc-pinned-item">
-                  <span className="crm-dim">{fact.label}</span>
-                  <span
-                    className={fact.valueClass}
-                    style={{
-                      fontWeight: 500,
-                      color: 'var(--ds-foreground)',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                      maxWidth: '18rem',
-                    }}
-                    title={fact.titleAttr}
-                  >
-                    {fact.node ?? fact.value}
-                  </span>
-                </span>
-              ))}
-            </div>
-          </section>
-
-          {slug === 'deal' && (() => {
-            const dealHealth = computeDealHealthScore({
-              title,
-              stageSlug: String(record.stage_slug ?? ''),
-              status: String(record.status ?? 'open'),
-              amountCents: Number(record.amount_cents ?? 0),
-              closeDate: record.close_date ? String(record.close_date) : null,
-              daysInStage: Number(record.days_in_stage ?? 0),
-              rottingDays: Number(record.rotting_days ?? 14),
-              isRotting: Boolean(record.is_rotting),
-              committeeCount: related.people.length,
-              recentActivityCount: activities.length,
-              latestActivityAt: activities[0]?.occurred_at ? String(activities[0].occurred_at) : null,
-              quotesCount: quotes.length,
-              intentMemoryCount: memories.filter((m) => String(m.category ?? '') === 'enrichment').length,
-              openTasksCount: tasks.filter((t) => String(t.status ?? '') !== 'completed').length,
-            });
-            return (
-              <section
-                className="crm-card"
-                aria-label="Deal health and coaching brief"
-                style={{ gap: '0.75rem', padding: '0.875rem 1rem' }}
-              >
-                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                    <strong style={{ fontSize: '0.875rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                      <Brain size={15} /> AI Deal Health &amp; Coaching Brief
-                    </strong>
-                    <span
-                      className={`crm-pill crm-num ${
-                        dealHealth.band === 'healthy'
-                          ? 'crm-pill-ok'
-                          : dealHealth.band === 'watch'
-                            ? 'crm-pill-warn'
-                            : 'crm-pill-danger'
-                      }`}
-                    >
-                      {dealHealth.score}/100, {dealHealth.label}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="crm-btn crm-btn-sm"
-                    onClick={() =>
-                      dispatchRevenueAgentAsk({
-                        question: dealHealth.agentPrompt,
-                        routeContext: `/records/deal/${recordId}`,
-                        recordObjectSlug: 'deal',
-                        recordId,
-                        recordTitle: title,
-                      })
-                    }
-                  >
-                    <MessageSquare size={12} /> Ask Agent to Coach
-                  </button>
-                </div>
-
-                <div style={{ height: '0.375rem', borderRadius: '999px', backgroundColor: 'var(--ds-subtle)', overflow: 'hidden' }}>
-                  <div
-                    style={{
-                      width: `${dealHealth.score}%`,
-                      height: '100%',
-                      backgroundColor:
-                        dealHealth.band === 'healthy'
-                          ? 'var(--ds-success)'
-                          : dealHealth.band === 'watch'
-                            ? 'var(--ds-warning)'
-                            : 'var(--ds-danger)',
-                    }}
-                  />
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr))', gap: '0.5rem' }}>
-                  {dealHealth.dimensions.map((dim) => (
-                    <div
-                      key={dim.key}
-                      style={{
-                        padding: '0.5rem 0.625rem',
-                        borderRadius: '8px',
-                        border: '1px solid var(--ds-line)',
-                        backgroundColor: 'var(--ds-subtle)',
-                        display: 'grid',
-                        gap: '0.1875rem',
-                        minWidth: 0,
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.25rem' }}>
-                        <span className="crm-dim" style={{ fontSize: '0.75rem' }}>{dim.label}</span>
-                        <span
-                          className={`crm-pill ${
-                            dim.status === 'good' ? 'crm-pill-ok' : dim.status === 'warn' ? 'crm-pill-warn' : 'crm-pill-danger'
-                          }`}
-                          style={{ fontSize: '0.625rem', padding: '0 0.3125rem' }}
-                        >
-                          {dim.status === 'good' ? 'Good' : dim.status === 'warn' ? 'Watch' : 'Risk'}
-                        </span>
-                      </div>
-                      <span style={{ fontSize: '0.75rem', fontWeight: 500, overflowWrap: 'anywhere' }}>{dim.detail}</span>
-                    </div>
-                  ))}
-                </div>
-
-                <ul style={{ margin: 0, paddingLeft: '1.125rem', display: 'grid', gap: '0.25rem', fontSize: '0.8125rem', color: 'var(--ds-muted)' }}>
-                  {dealHealth.recommendations.map((rec, i) => (
-                    <li key={i}>{rec}</li>
-                  ))}
-                </ul>
-              </section>
-            );
-          })()}
-
-          <section style={{ display: 'grid', gap: '0.875rem', minWidth: 0 }}>
-            <div className="crm-underline-bar">
-              <div className="crm-underline-tabs" role="tablist">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === 'timeline'}
-                  className="crm-underline-tab"
-                  data-active={tab === 'timeline'}
-                  onClick={() => setTab('timeline')}
-                >
-                  <MessageSquarePlus size={13} />
-                  Timeline ({activities.length})
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === 'documents'}
-                  className="crm-underline-tab"
-                  data-active={tab === 'documents'}
-                  onClick={() => setTab('documents')}
-                >
-                  <FolderOpen size={13} />
-                  Documents ({documents.length})
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === 'tasks'}
-                  className="crm-underline-tab"
-                  data-active={tab === 'tasks'}
-                  onClick={() => setTab('tasks')}
-                >
-                  <CheckCircle2 size={13} />
-                  Tasks ({tasks.length})
-                </button>
-                {slug === 'deal' && (
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === 'quotes'}
-                    className="crm-underline-tab"
-                    data-active={tab === 'quotes'}
-                    onClick={() => setTab('quotes')}
-                  >
-                    <FileText size={13} />
-                    Quotes ({quotes.length})
-                  </button>
-                )}
-                {slug === 'deal' && (
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === 'deal_room'}
-                    className="crm-underline-tab"
-                    data-active={tab === 'deal_room'}
-                    onClick={() => setTab('deal_room')}
-                  >
-                    <Handshake size={13} />
-                    Deal Room
-                  </button>
-                )}
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === 'history'}
-                  className="crm-underline-tab"
-                  data-active={tab === 'history'}
-                  onClick={() => setTab('history')}
-                >
-                  <History size={13} />
-                  History &amp; Audit ({history.length})
-                </button>
+          {!buildingQuote && pendingQuote && (
+            <div className="crm-quote-review" role="status">
+              {slug === 'company' ? <span className="crm-decision">Waiting for your decision</span>
+                : <span>Quote {String(pendingQuote.version_num)} waits for your approval.</span>}
+              <div>
+              {slug === 'company' && <div>Quote {String(pendingQuote.version_num)}{pendingQuote.total_cents != null &&
+                ', ' + formatCurrencyCents(Number(pendingQuote.total_cents), String(pendingQuote.currency ?? ''))}</div>}
+              {pendingQuote.discount_bps != null && <span>{Number(pendingQuote.discount_bps)/100}% below list price. </span>}
+              {typeof pendingQuote.requested_by_name === 'string' && pendingQuote.requested_at != null
+                ? <span>{pendingQuote.requested_by_name} asked {formatRelativeTime(String(pendingQuote.requested_at))}. </span>
+                : slug !== 'company' && pendingQuote.created_at != null && <span>{formatWorkDate(pendingQuote.created_at)} · </span>}
               </div>
-              <button
-                type="button"
-                className="crm-btn crm-btn-sm"
-                style={{ marginBottom: '0.375rem' }}
-                aria-expanded={tab === 'timeline' && showComposer}
-                onClick={() => {
-                  if (tab !== 'timeline') {
-                    setTab('timeline');
-                    setShowComposer(true);
-                  } else {
-                    setShowComposer((prev) => !prev);
-                  }
-                }}
-              >
-                <Mail size={13} />
-                {tab === 'timeline' && showComposer ? 'Close email' : 'Email'}
-              </button>
+              <p className="crm-muted" style={{overflowWrap:'anywhere'}}>
+                Recipient · {typeof pendingQuote.recipient_email === 'string' && pendingQuote.recipient_email.trim()
+                  ? quoteRecipient(related.people, pendingQuote.recipient_email) : 'Not known'}
+                <br/>{initialContext.source === 'preview' ? 'Sample data. No email will be sent.'
+                  : typeof pendingQuote.recipient_email === 'string' && pendingQuote.recipient_email.trim() ? 'Approval sends the quote by email.' : 'A recipient is required to send this quote.'}
+              </p>
+              <Link className="crm-btn" href={`/today?reviewQuote=${encodeURIComponent(String(pendingQuote.id))}`}>
+                Review quote
+              </Link>
             </div>
+          )}
+          {!buildingQuote && slug !== 'person' && <dl className="crm-record-facts">
+            {pinnedFacts.map(fact => <div key={fact.label}>
+              <dt>{slug === 'deal' && ['Amount', 'Stage'].includes(fact.label)
+                ? <button className="crm-fact-link" aria-label={fact.label === 'Amount' ? 'Details' : 'Signals'} title={fact.label === 'Amount' ? 'Details' : 'Signals'}
+                    onClick={() => changeTab(fact.label === 'Amount' ? 'details' : 'signals')}>{fact.label}</button>
+                : fact.label}</dt><dd title={fact.titleAttr}>{fact.node ?? fact.value}</dd>
+              {slug === 'company' && contactNotes[fact.label] && <small className="crm-muted">{contactNotes[fact.label]}</small>}
+              {slug === 'deal' && <small className="crm-muted">{dealNotes[fact.label]}</small>}
+            </div>)}
+          </dl>}
+
+          <div className="crm-record-main">
+          <section className="crm-record-primary">
+            {slug === 'person' && <dl className="crm-record-facts">{pinnedFacts.map(fact => <div key={fact.label}>
+              <dt>{fact.label}</dt><dd>{fact.node ?? fact.value}</dd>
+              {contactNotes[fact.label] && <small className="crm-muted">{contactNotes[fact.label]}</small>}
+            </div>)}</dl>}
+            {!buildingQuote && <div className="crm-history-tabs"><Tabs value={tab} onValueChange={value => changeTab(value as typeof tab)}>
+              <TabsList variant="page" aria-label="Record sections">
+                <TabsTrigger value="timeline">History</TabsTrigger>
+                <TabsTrigger value="tasks" count={tasks.length}>Tasks</TabsTrigger>
+                {(slug === 'company' || slug === 'person') && <TabsTrigger value="deals" count={related.deals.length}>Deals</TabsTrigger>}
+                {slug === 'company' && <TabsTrigger value="people" count={related.people.length}>People</TabsTrigger>}
+                {slug === 'deal' && <TabsTrigger value="quotes" count={quotes.length}>Quotes</TabsTrigger>}
+                {slug === 'deal' && <TabsTrigger value="deal_room">Buyer room</TabsTrigger>}
+                {slug === 'company' && <TabsTrigger value="orders">Orders</TabsTrigger>}
+                {slug === 'company' && <TabsTrigger value="tickets">Tickets</TabsTrigger>}
+                <TabsTrigger value="documents" count={documents.length}>Files</TabsTrigger>
+                {(slug === 'deal' || tab === 'history') && <TabsTrigger value="history">Changes</TabsTrigger>}
+
+                {tab === 'details' && <TabsTrigger value="details">Details</TabsTrigger>}
+              </TabsList>
+            </Tabs>
+            {slug === 'company' && tab === 'timeline' && historyApps.length > 0 &&
+              <CrmSelect ariaLabel="History app" variant="subtle" value={historyApp}
+                options={[{value:'',label:'All apps'}, ...historyApps.map(value => ({value,label:value}))]}
+                onChange={setHistoryApp}/>}
+            </div>}
+
+          {tab === 'orders' && <p className="crm-card" role="status">Purchase history is unavailable for this company.</p>}
+          {tab === 'tickets' && <p className="crm-card" role="status">Support history is unavailable for this company.</p>}
 
           {tab === 'timeline' && (
             <div style={{ display: 'grid', gap: '0.875rem' }}>
-              {emailNotice && (
+              {emailNotice && !showComposer && (
                 <div className="crm-subtle-banner" role="status">
                   <span>{emailNotice}</span>
                   <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setEmailNotice(null)}>
@@ -1785,242 +1378,116 @@ export function Record360View({
                   </button>
                 </div>
               )}
-              {showComposer && (
-                <form className="crm-card" onSubmit={handleSendInlineEmail}>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                    <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>1:1 Email Composer</h3>
-                    <span className="crm-dim">Consent-guarded. Signed Reply-To.</span>
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(13rem, 1fr))', gap: '0.75rem' }}>
-                    <div className="crm-form-field">
-                      <label htmlFor={`${formId}-email-to`} className="crm-form-label">Recipient email</label>
-                      <input
-                        id={`${formId}-email-to`}
-                        className="crm-input crm-mono"
-                        type="email"
-                        required
-                        placeholder="maya@northstarroasters.com"
-                        value={emailTo}
-                        onChange={(e) => setEmailTo(e.target.value)}
-                      />
-                    </div>
-                    <div className="crm-form-field">
-                      <label htmlFor={`${formId}-email-subject`} className="crm-form-label">Subject</label>
-                      <input
-                        id={`${formId}-email-subject`}
-                        className="crm-input"
-                        required
-                        placeholder="Subject line"
-                        value={emailSubject}
-                        onChange={(e) => setEmailSubject(e.target.value)}
-                      />
-                    </div>
-                  </div>
-                  <div className="crm-form-field">
-                    <label htmlFor={`${formId}-email-body`} className="crm-form-label">Message</label>
-                    <textarea
-                      id={`${formId}-email-body`}
-                      className="crm-textarea"
-                      required
-                      placeholder="Write your 1:1 follow-up..."
-                      value={emailBody}
-                      onChange={(e) => setEmailBody(e.target.value)}
-                    />
-                  </div>
-                  <div className="crm-form-footer" style={{ justifyContent: 'flex-end' }}>
-                    <button type="button" className="crm-btn crm-btn-sm" onClick={() => setShowComposer(false)} disabled={busy}>
-                      Cancel
-                    </button>
-                    <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
-                      <Send size={13} /> Send &amp; Log
-                    </button>
-                  </div>
-                </form>
-              )}
-              <form className="crm-card" onSubmit={handleLogActivity}>
-                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                  <CrmSelect
-                    ariaLabel="Activity type"
-                    size="sm"
-                    value={noteKind}
-                    options={ACTIVITY_KIND_OPTIONS}
-                    onChange={(val) => setNoteKind(val as 'note' | 'call' | 'meeting')}
-                    style={{ minWidth: '7.25rem' }}
-                  />
-                  <input
-                    className="crm-input"
-                    style={{ flex: 1, minWidth: '13rem', minHeight: 'var(--crm-ctrl-sm)' }}
-                    aria-label="Activity summary"
-                    placeholder="Log a call summary, objection, or next step..."
-                    value={noteSummary}
-                    onChange={(e) => setNoteSummary(e.target.value)}
-                  />
-                  <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
-                    <Plus size={13} /> Log
-                  </button>
-                </div>
-                <textarea
-                  className="crm-textarea"
-                  aria-label="Activity details"
-                  placeholder="Optional details..."
-                  value={noteBody}
-                  onChange={(e) => setNoteBody(e.target.value)}
-                />
-              </form>
-
-              <div className="crm-card">
-                {activities.length === 0 ? (
-                  <p className="crm-muted" style={{ margin: 0 }}>
-                    No timeline activity recorded yet.
-                  </p>
-                ) : (
-                  activities.map((a, idx) => {
-                    const kind = String(a.kind ?? 'note');
-                    const isMetadataOnlyEmail = kind === 'email' && !a.body_text;
-                    const kindPill =
-                      kind === 'stage_change' || a.actor_kind === 'flow'
-                        ? 'crm-pill-agent'
-                        : kind === 'call'
-                          ? 'crm-pill-ok'
-                          : kind === 'helpdesk_ticket'
-                            ? 'crm-pill-warn'
-                            : '';
-                    return (
-                      <div
-                        key={String(a.id)}
-                        style={{
-                          display: 'grid',
-                          gap: '0.25rem',
-                          paddingTop: idx > 0 ? '0.75rem' : 0,
-                          borderTop: idx > 0 ? '1px solid var(--ds-line)' : 'none',
-                        }}
-                      >
-                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                          <span className={`crm-pill ${kindPill}`}>{formatHumanLabel(kind)}</span>
-                          {isMetadataOnlyEmail && (
-                            <span className="crm-pill" style={{ borderRadius: '4px', fontSize: '0.6875rem' }}>
-                              Body hidden
-                            </span>
-                          )}
-                          <strong style={{ fontSize: '0.8125rem' }}>{String(a.summary)}</strong>
-                          <span className="crm-dim crm-num" style={{ marginLeft: 'auto' }}>
-                            {formatHumanLabel(String(a.actor_kind ?? 'system'))}, {formatRelativeTime(String(a.occurred_at))}
-                          </span>
-                        </div>
-                        {Boolean(a.body_text) ? (
-                          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-                            {String(a.body_text)}
-                          </p>
-                        ) : isMetadataOnlyEmail ? (
-                          <p className="crm-dim" style={{ margin: 0 }}>
-                            Email body omitted under workspace privacy policy.
-                          </p>
-                        ) : null}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
+              <RecordHistory activities={slug === 'company' && historyApp ? activities.filter(item => activityApp(item) === historyApp) : activities} compact={slug === 'person'}/>
             </div>
           )}
 
-          {tab === 'quotes' && slug === 'deal' && (
-            <div style={{ display: 'grid', gap: '0.875rem' }}>
-              {quoteNotice && (
-                <div className="crm-subtle-banner" style={{ backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}>
-                  <span>{quoteNotice}</span>
-                  <Link href="/today" className="crm-btn crm-btn-sm">
-                    Open Today →
-                  </Link>
-                </div>
-              )}
+          {tab === 'deals' && <DataTable label="Related deals" compactColumns={['name','stage','owner','amount']} rows={related.deals} rowId={row => String(row.id)}
+            rowHref={row => `/records/deal/${encodeURIComponent(String(row.id))}`} LinkComponent={Link}
+            columns={[
+              {id:'name', label:'Deal', phone:'primary', cell:row => String(row.title)},
+              {id:'stage', label:'Stage', phone:'state', cell:row => formatHumanLabel(String(row.stage_slug ?? ''))},
+              {id:'owner', label:'Owner', phone:'secondary', cell:row => recordOwnerLabel(row.owner_id, row.owner_name)},
+              {id:'amount', label:'Amount', phone:'value', align:'right', cell:row =>
+                row.amount_cents == null ? 'No amount' : formatCurrencyCents(Number(row.amount_cents), String(row.currency ?? ''))},
+            ]}/>}
+          {tab === 'people' && <DataTable label="Related people" compactColumns={['name','role','email']} rows={related.people} rowId={row => String(row.id)}
+            rowHref={row => `/records/person/${encodeURIComponent(String(row.id))}`} LinkComponent={Link}
+            columns={[
+              {id:'name', label:'Person', phone:'primary', cell:row => recordDisplayTitle('person', row)},
+              {id:'role', label:'Title', phone:'secondary', cell:row => String(row.title ?? '—')},
+              {id:'email', label:'Email', phone:'state', cell:row => String(row.primary_email_norm ?? '—')},
+            ]}/>}
 
+          {tab === 'quotes' && slug === 'deal' && (
+            <div className="crm-quote-versions">
+              {buildingQuote ? (
               <CpqQuoteBuilder
                 dealId={recordId}
                 dealTitle={title}
                 defaultCurrency={String(record.currency ?? 'USD')}
-                nextVersionNum={quotes.length + 1}
-                onCreated={(createdQuote) => setQuotes((prev) => [createdQuote, ...prev])}
+                nextVersionNum={Math.max(0, ...quotes.map(quote => Number(quote.version_num) || 0)) + 1}
+                onCancel={() => setBuildingQuote(false)}
+                onCheckQuotes={async () => {
+                  const response = await fetch(`/api/crm/objects/deal/records/${encodeURIComponent(recordId)}/context`, {cache:'no-store'});
+                  const result = await saveReply(response);
+                  const context = result as {record?: {id?: string}; related?: {quotes?: typeof quotes}} | null;
+                  const versions = context?.related?.quotes;
+                  if (context?.record?.id !== recordId || !Array.isArray(versions)) throw new Error('Quote read unavailable');
+                  setQuotes(versions);
+                  return versions;
+                }}
+                onCreated={(createdQuote) => {
+                  setQuotes(prev => [createdQuote, ...prev]);
+                  setBuildingQuote(false);
+                }}
               />
+              ) : <>
+              {requestedQuote && <Link href="?tab=quotes">All quote versions</Link>}
+              {requestedQuote && visibleQuotes.length === 0 && <p role="status">This quote version is unavailable.</p>}
+              {!requestedQuote && quotes.length === 0 && <p>No quotes yet.</p>}
 
-              <PricingCounterOfferDrawer
-                dealId={recordId}
-                dealTitle={title}
-                defaultBuyerEmail={emailTo || undefined}
-                currentAmountCents={Number(record.amount_cents ?? 0)}
-                currency={String(record.currency ?? 'USD')}
-              />
+              {visibleQuotes.length > 0 && (
+                  <DataTable
+                  label="Quote versions"
+                  rows={visibleQuotes}
+                  rowId={quote => String(quote.id)}
+                  rowLabel={quote => `Quote ${String(quote.version_num)}`}
+                  columns={[
+                    {id: 'version', label: 'Quote', width:'30%', phone: 'primary',
+                      cell: quote => 'Quote ' + String(quote.version_num),
+                      detail: quote => {
+                        const day = formatWorkDate(quote.created_at);
+                        const time = day === 'Today' && typeof quote.created_at === 'string'
+                          ? new Date(quote.created_at).toLocaleTimeString('en-GB',{hour:'numeric',minute:'2-digit',timeZone:'UTC'}) : null;
+                        return [day, time, quote.created_by_name ?? quote.requested_by_name].filter(Boolean).join(', ');
+                      }},
+                    {id: 'state', label: 'State', width:'22%', phone: 'state', cell: quote => {
+                      const state = String(quote.status ?? 'draft');
+                      const tone = state === 'pending_approval' ? 'warn'
+                        : state === 'accepted' || state === 'sent' ? 'ok'
+                        : state === 'rejected' || state === 'expired' ? 'bad' : 'idle';
+                      return <Badge tone={tone}>{quoteStateLabel(state)}</Badge>;
+                    }},
+                    {id: 'until', label: 'Good until', width:'14%', phone: 'extra',
+                      cell: quote => quote.expires_at ? formatShortDate(String(quote.expires_at)) : '—'},
+                    {id: 'total', label: 'Total', width:'12%', phone: 'value', align: 'right',
+                      cell: quote => quote.total_cents == null ? '—'
+                        : formatCurrencyCents(Number(quote.total_cents), String(quote.currency ?? 'USD'))},
+                  ]}
+                  rowActions={quote => <>
+                    <Button variant="secondary" onClick={() => setOpenedQuote(String(quote.id))}>Open</Button>
+                    {quote.status === 'sent' && <Button variant="secondary" onClick={() => { setCrudNotice(null); setSharingQuote(String(quote.id)); }}>Share</Button>}
+                  </>}
+                />
+              )}
+              {visibleQuotes.filter(q => String(q.id) === sharingQuote && q.status === 'sent').map(quote =>
+                <SidePanel key={String(quote.id)} title={'Share quote ' + String(quote.version_num)} onClose={() => setSharingQuote('')}
+                  footer={<div className="crm-panel-buttons">
+                    {crudNotice && <p role="alert" className="crm-help" style={{flexBasis:'100%'}}>{crudNotice}</p>}
+                    <Button variant="secondary" disabled={mintingPortal} onClick={() => void handleMintPortalLink({
+                      kind: 'quote_room',
+                      label: `Buyer link for quote ${String(quote.version_num)}`,
+                      targetObjectSlug: 'quote',
+                      targetRecordId: String(quote.id),
+                    })}>Create buyer link</Button>
+                    <Button variant="secondary" onClick={() => setSharingQuote('')}>Cancel</Button>
+                  </div>}>
+                  <BuyerLinkAccess days={7}/>
+                </SidePanel>)}
+              {visibleQuotes.filter(q => String(q.id) === openedQuote).map(q => {
+                    const items = Array.isArray(q.line_items) ? q.line_items : [];
 
-              {quotes.map((q) => {
-                const items = (q.line_items as Array<Record<string, unknown>> | undefined) ?? [];
-                const status = String(q.status ?? 'draft');
-                const quoteCurrency = String(q.currency ?? 'USD');
-                const canIssue = status === 'draft' || status === 'pending_approval';
-                const hasDiscounts = items.some((li) => Number(li.discount_bps ?? 0) > 0);
-                const statusPillClass =
-                  status === 'sent' || status === 'accepted'
-                    ? 'crm-pill-ok'
-                    : status === 'pending_approval'
-                      ? 'crm-pill-warn'
-                      : status === 'rejected' || status === 'expired'
-                        ? 'crm-pill-danger'
-                        : '';
-                return (
-                  <div key={String(q.id)} className="crm-card">
-                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                        <span className="crm-pill crm-num" style={{ borderRadius: '6px' }}>
-                          v{String(q.version_num)}
-                        </span>
-                        <strong style={{ fontSize: '0.875rem' }}>{String(q.title)}</strong>
-                        <span className={`crm-pill ${statusPillClass}`}>
-                          <span className="crm-pill-dot" />
-                          {formatHumanLabel(status)}
-                        </span>
-                      </div>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                        <span className="crm-num" style={{ fontWeight: 600, fontSize: '0.9375rem' }}>
-                          {formatCurrencyCents(Number(q.total_cents ?? 0), quoteCurrency)}
-                        </span>
-                        <button
-                          type="button"
-                          className="crm-btn crm-btn-sm"
-                          disabled={mintingPortal}
-                          onClick={() =>
-                            handleMintPortalLink({
-                              kind: 'quote_room',
-                              label: `Buyer Quote Room · v${String(q.version_num)}`,
-                              targetObjectSlug: 'quote',
-                              targetRecordId: String(q.id),
-                            })
-                          }
-                        >
-                          <Share2 size={12} /> Share Quote Room
-                        </button>
-                        <a
-                          href={`/api/crm/quotes/${encodeURIComponent(String(q.id))}/pdf`}
-                          className="crm-btn crm-btn-sm"
-                        >
-                          <Download size={12} /> PDF
-                        </a>
-                        {canIssue && (
-                          <button
-                            type="button"
-                            className="crm-btn crm-btn-primary crm-btn-sm"
-                            onClick={() => handleIssueQuoteGoverned(q)}
-                          >
-                            <Lock size={12} /> Issue (Governed)
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                    {items.length > 0 && (
-                      <div className="crm-table-wrap" style={{ boxShadow: 'none' }}>
+                    const quoteCurrency = String(q.currency ?? 'USD');
+                    const hasDiscounts = items.some(li => Number(li.discount_bps ?? 0) > 0);
+                    return <SidePanel key={String(q.id)} title={'Quote ' + String(q.version_num)} onClose={() => setOpenedQuote('')}>
+                      <p className="crm-help">{quoteStateLabel(String(q.status))} · Recipient {String(q.recipient_email || 'Not known')}</p>
+                      {!items.length ? <p>No line items available.</p> :
+                      <div className="crm-table-wrap crm-open-quote">
                         <table className="crm-table">
                           <thead>
                             <tr>
                               <th>Line item</th>
-                              <th>SKU</th>
                               <th style={{ textAlign: 'right' }}>Qty</th>
                               <th style={{ textAlign: 'right' }}>Unit price</th>
                               {hasDiscounts && <th style={{ textAlign: 'right' }}>Discount</th>}
@@ -2033,9 +1500,10 @@ export function Record360View({
                               const interval = String(li.billing_interval ?? '');
                               return (
                                 <tr key={String(li.id ?? i)}>
-                                  <td style={{ fontWeight: 500 }}>
+                                  <td>
                                     <span style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-                                      <span>{String(li.name)}</span>
+                                      <span>{String(li.name || li.sku || 'Line item')}</span>
+                                      {!!li.name && !!li.sku && <small className="crm-help">Product number {String(li.sku)}</small>}
                                       {interval && interval !== 'one_time' && (
                                         <span className="crm-pill" style={{ fontSize: '0.6875rem' }}>
                                           {formatHumanLabel(interval)}
@@ -2043,14 +1511,11 @@ export function Record360View({
                                       )}
                                     </span>
                                   </td>
-                                  <td className="crm-mono crm-dim" style={{ fontSize: '0.75rem', whiteSpace: 'nowrap' }}>
-                                    {li.sku ? String(li.sku) : '—'}
-                                  </td>
                                   <td className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                                     {String(li.quantity)}
                                   </td>
                                   <td className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                                    {formatCurrencyCents(Number(li.unit_price_cents ?? 0), quoteCurrency)}
+                                    {li.unit_price_cents == null ? '—' : formatCurrencyCents(Number(li.unit_price_cents), quoteCurrency)}
                                   </td>
                                   {hasDiscounts && (
                                     <td className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
@@ -2059,12 +1524,12 @@ export function Record360View({
                                           −{(discBps / 100).toFixed(1)}%
                                         </span>
                                       ) : (
-                                        <span className="crm-dim">—</span>
+                                        <span className="crm-dim">-</span>
                                       )}
                                     </td>
                                   )}
                                   <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                                    {formatCurrencyCents(Number(li.line_total_cents ?? 0), quoteCurrency)}
+                                    {li.line_total_cents == null ? '—' : formatCurrencyCents(Number(li.line_total_cents), quoteCurrency)}
                                   </td>
                                 </tr>
                               );
@@ -2073,20 +1538,39 @@ export function Record360View({
                         </table>
                         <div className="crm-table-footer">
                           <span className="crm-num">
-                            {items.length} line {items.length === 1 ? 'item' : 'items'}, <span className="crm-mono">{quoteCurrency}</span>
+                            {items.length} line {items.length === 1 ? 'item' : 'items'} · <span className="crm-mono">{quoteCurrency}</span>
                           </span>
                           <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: '0.5rem' }}>
                             <span>Quote total</span>
                             <strong className="crm-num" style={{ color: 'var(--ds-foreground)', fontSize: '0.8125rem' }}>
-                              {formatCurrencyCents(Number(q.total_cents ?? 0), quoteCurrency)}
+                              {q.total_cents == null ? 'Total unavailable' : formatCurrencyCents(Number(q.total_cents), quoteCurrency)}
                             </strong>
                           </span>
                         </div>
                       </div>
-                    )}
-                  </div>
-                );
+                      }
+                <PricingCounterOfferDrawer
+                  quote={q}
+                  companyName={related.company?.name ? String(related.company.name) : undefined}
+                  onFollowUp={() => {
+                    if (emailNotice !== unconfirmedEmail) setEmailNotice(null);
+                    setShowComposer(true);
+                  }}
+                  dealId={recordId}
+                  dealTitle={title}
+                  defaultBuyerEmail={emailTo || undefined}
+                  currentAmountCents={record.amount_cents == null ? undefined : Number(record.amount_cents)}
+                  currency={String(record.currency ?? '')}
+                />
+                    </SidePanel>;
               })}
+              <div className="crm-panel-buttons">
+                <Button variant={sharedPortal || sharingQuote || openedQuote ? "secondary" : "ink"} onClick={() => setBuildingQuote(true)}>New quote</Button>
+                <span className="crm-muted">Review and send each saved quote from its own version.</span>
+                {visibleQuotes.some(quote => quote.status === 'draft') && <Link href="/today">Review drafts in Today</Link>}
+              </div>
+
+              </>}
             </div>
           )}
 
@@ -2106,27 +1590,55 @@ export function Record360View({
 
           {tab === 'documents' && (
             <div style={{ display: 'grid', gap: '0.875rem' }}>
-              <form className="crm-card" onSubmit={handleAttachDocument}>
-                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                  <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Upload or Attach Deal Document</h3>
-                  <label className="crm-btn crm-btn-sm" style={{ cursor: 'pointer' }}>
-                    <Plus size={12} /> Upload File (≤ 5 MB)
-                    <input
-                      type="file"
-                      accept=".pdf,.png,.jpg,.jpeg,.txt,.csv,.docx,.xlsx"
-                      style={{ display: 'none' }}
-                      disabled={busy}
-                      onChange={(e) => {
-                        const f = e.target.files?.[0] ?? null;
-                        void handleUploadDocumentFile(f);
-                        e.target.value = '';
-                      }}
-                    />
-                  </label>
+
+              <p className="crm-help">Buyer visibility is read-only here. Yes means the file is shared in the buyer room.</p>
+              <DataTable label="Files" compactColumns={['title','kind','visibility']} rows={documents} rowId={doc => String(doc.id)}
+                message="Upload a file or add an HTTPS link."
+                columns={[
+                  {id:'title', label:'File', width:'40%', phone:'primary', cell:doc => <span tabIndex={0} className="crm-table-name" title={String(doc.title)}><span>{String(doc.title)}</span>
+                    {doc.byte_size != null && <small className="crm-dim block">{Number(doc.byte_size) >= 1024 ** 2
+                      ? (Number(doc.byte_size) / 1024 ** 2).toFixed(1) + ' MiB' : Math.ceil(Number(doc.byte_size) / 1024) + ' KiB'}</small>}</span>},
+                  {id:'kind', label:'Kind', width:'15.5%', phone:'secondary', cell:doc => DOC_KIND_LABELS[String(doc.doc_kind)] ?? formatHumanLabel(String(doc.doc_kind ?? ''))},
+                  {id:'visibility', label:'Buyer can see it', width:'14.5%', phone:'extra', cell:doc =>
+                    doc.share_with_buyer_portal == null ? 'Visibility unknown' : doc.share_with_buyer_portal ? 'Yes' : 'No'},
+                  {id:'date', label:'Added', phone:'extra', cell:doc => [formatWorkDate(doc.created_at), doc.created_by_name].filter(Boolean).join(', ')},
+                ]}
+                rowActions={doc => {
+                  const address = String(doc.storage_ref ?? '').trim();
+                  if (address.startsWith('blob:')) return <FileDownload id={String(doc.id)} title={String(doc.title)}/>;
+                  if (URL.canParse(address) && new URL(address).protocol === 'https:') return <a className="crm-btn crm-btn-sm"
+                    href={address} target="_blank" rel="noopener noreferrer">Open link</a>;
+                  return <span className="crm-dim">File unavailable</span>;
+                }}/>
+              {!fileOpen && <div className="crm-attach-controls">
+                <label className="crm-form-field">Title
+                  <input className="crm-input" placeholder="Name of the file" value={docTitle} onChange={event => setDocTitle(event.target.value)}/>
+                </label>
+                <div className="crm-form-field"><span className="crm-form-label">Kind</span>
+                  <CrmSelect ariaLabel="Document kind" value={docKind} options={DOC_KIND_OPTIONS}
+                    onChange={value => setDocKind(value as typeof docKind)}/>
                 </div>
+                <Button variant="secondary" disabled={busy} onClick={() => uploadPicker.current?.click()}><Upload size={14}/>Upload a file</Button>
+                <input hidden ref={uploadPicker} type="file" accept=".pdf,.png,.jpg,.jpeg,.txt,.csv,.docx,.xlsx"
+                  onChange={event => {
+                    const file = event.target.files?.[0];
+                    if (!file) return;
+                    setUpload(file);
+                    if (!docTitle.trim()) setDocTitle(file.name);
+                    setCrudNotice(null);
+                    setFileOpen(true);
+                  }}/>
+                <Button variant="ghost" disabled={busy} onClick={() => {setCrudNotice(null); setFileOpen(true);}}>Add a link</Button>
+                <small>Up to 5 MiB each.</small>
+              </div>}
+              {fileOpen && <RecordPanel title="Add a file" submit="Add file" busy={busy}
+                onSubmit={handleAttachDocument} onClose={() => {
+                  setFileOpen(false); setUpload(null); setDocTitle(''); setDocRef(''); setDocSharePortal(false);
+                }}>
+                {crudNotice && <p role="alert">{crudNotice}</p>}
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.625rem', alignItems: 'end' }}>
                   <div className="crm-form-field">
-                    <label htmlFor={`${formId}-doc-title`} className="crm-form-label">Document title</label>
+                    <label htmlFor={`${formId}-doc-title`} className="crm-form-label">Title</label>
                     <input
                       id={`${formId}-doc-title`}
                       className="crm-input"
@@ -2138,7 +1650,7 @@ export function Record360View({
                     />
                   </div>
                   <div className="crm-form-field">
-                    <label htmlFor={`${formId}-doc-kind`} className="crm-form-label">Document kind</label>
+                    <label htmlFor={`${formId}-doc-kind`} className="crm-form-label">Kind</label>
                     <CrmSelect
                       id={`${formId}-doc-kind`}
                       ariaLabel="Document kind"
@@ -2150,257 +1662,230 @@ export function Record360View({
                     />
                   </div>
                   <div className="crm-form-field">
-                    <label htmlFor={`${formId}-doc-ref`} className="crm-form-label">External URI</label>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                      <label className="crm-btn crm-btn-sm" style={{ cursor: 'pointer', width:'100%' }}>
+                        Choose file
+                        <input
+                          type="file"
+                          accept=".pdf,.png,.jpg,.jpeg,.txt,.csv,.docx,.xlsx"
+                          style={{ display: 'none' }}
+                          disabled={busy}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0] ?? null;
+                            if (f) {
+                              setUpload(f);
+                              if (!docTitle.trim()) setDocTitle(f.name);
+                            }
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                    </div>
+                    {upload && <Button variant="secondary" onClick={() => setUpload(null)}>Remove {upload.name}</Button>}
+                    <label htmlFor={`${formId}-doc-ref`} className="crm-form-label">Or paste an address</label>
                     <input
                       id={`${formId}-doc-ref`}
                       className="crm-input crm-mono"
                       style={{ minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem' }}
-                      required
-                      placeholder="r2://crm-docs/msa-2026.pdf"
+                      required={!upload} disabled={!!upload}
+                      type="url"
+                      placeholder="https://"
                       value={docRef}
                       onChange={(e) => setDocRef(e.target.value)}
                     />
+                    <small>Use an HTTPS address or a file up to 5 MiB.</small>
                   </div>
                 </div>
-                <div className="crm-form-footer">
-                  <label className="crm-checkbox-label" style={{ fontSize: '0.75rem' }}>
+                <div className="crm-runs crm-file-visibility">
+                  {slug === 'deal' && <label className="crm-checkbox-label">
                     <input
                       type="checkbox"
                       checked={docSharePortal}
                       onChange={(e) => setDocSharePortal(e.target.checked)}
                     />
-                    Share in Buyer Quote Room
-                  </label>
-                  <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
-                    <Plus size={13} /> Attach URI
-                  </button>
+                    Show in the buyer room
+                  </label>}
+                  {slug === 'deal' && docSharePortal && <Notice title="The buyer can see shared files."/>}
                 </div>
-              </form>
-              <div className="crm-card">
-                {documents.length === 0 ? (
-                  <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-                    No documents attached yet. Upload PDF/PNG/DOCX files directly or link an external vault URI.
-                  </p>
-                ) : (
-                  <div style={{ display: 'grid', gap: '0.5rem' }}>
-                    {documents.map((doc) => {
-                      const isBlob = String(doc.storage_ref ?? '').startsWith('blob:');
-                      const bytes = Number(doc.byte_size ?? 0);
-                      return (
-                        <div
-                          key={String(doc.id)}
-                          style={{
-                            display: 'flex',
-                            flexWrap: 'wrap',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: '0.75rem',
-                            paddingTop: '0.5rem',
-                            borderTop: '1px solid var(--ds-line)',
-                          }}
-                        >
-                          <div>
-                            <div style={{ fontWeight: 600, fontSize: '0.8125rem' }}>{String(doc.title)}</div>
-                            <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
-                              {DOC_KIND_LABELS[String(doc.doc_kind)] ?? formatHumanLabel(String(doc.doc_kind))}
-                              {bytes > 0 ? `, ${Math.max(1, Math.round(bytes / 1024))} KB` : ''}, {String(doc.storage_ref)}
-                            </div>
-                          </div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                            {Boolean(doc.share_with_buyer_portal) && (
-                              <span className="crm-pill crm-pill-ok">Shared in Quote Room</span>
-                            )}
-                            {isBlob && (
-                              <a
-                                href={`/api/crm/documents/${encodeURIComponent(String(doc.id))}/download`}
-                                className="crm-btn crm-btn-sm"
-                              >
-                                <Download size={12} /> Download
-                              </a>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+              </RecordPanel>}
             </div>
           )}
 
           {tab === 'tasks' && (
-            <div className="crm-card">
-              <form onSubmit={handleAddTask} style={{ display: 'flex', gap: '0.5rem' }}>
+            <div className="crm-list-controls">
+              <span className="crm-help">{tasks.filter(task => task.status !== 'completed').length} unfinished of {tasks.length}</span>
+              <DataTable label="Tasks" compactColumns={['task','owner','due']} rows={tasks} rowId={task => String(task.id)}
+                message="Add a task for this record."
+                columns={[
+                  {id:'task', label:'Task', width:'71%', phone:'primary', cell:task => {
+                    const done = task.status === 'completed';
+                    const name = String(task.title);
+                    return <label className={`crm-record-task ${done ? 'crm-dim' : ''}`}>
+                      <Checkbox checked={done} onCheckedChange={() => void toggleTask(task)}
+                        aria-label={`Toggle task ${name}`} />
+                      <span style={{overflowWrap:'anywhere'}}>{name}</span>
+                      {task.priority === 'urgent' && !done && <Badge tone="warn">Urgent</Badge>}
+                    </label>;
+                  }},
+                  {id:'owner', label:'Owner', width:'16%', phone:'secondary', cell:task => <><Initials name={recordOwnerLabel(task.assignee_id, task.assignee_name)}/>{recordOwnerLabel(task.assignee_id, task.assignee_name)}</>},
+                  {id:'due', label:'Due', phone:'state', cell:task => task.status !== 'completed' && typeof task.due_at === 'string' && Date.parse(task.due_at) < Date.now()
+                    ? <span className="crm-job-failed">Overdue · {formatWorkDate(task.due_at)}</span>
+                    : formatWorkDate(task.due_at)},
+                ]}/>
+              <form onSubmit={handleAddTask} className="crm-record-task-entry">
                 <input
                   className="crm-input"
-                  style={{ flex: 1 }}
-                  placeholder={`Add a task linked to ${title}...`}
+                  ref={taskTitleInput} aria-label="Task title"
+                  placeholder={`Add a task for this ${slug === 'deal' ? 'deal' : 'record'}`}
                   value={newTaskTitle}
                   onChange={(e) => setNewTaskTitle(e.target.value)}
                 />
-                <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm">
-                  <Plus size={13} /> Add task
-                </button>
+                <Button type="submit" variant="secondary" size="sm" disabled={!newTaskTitle.trim()}>Add task</Button>
               </form>
-              {tasks.length === 0 ? (
-                <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-                  No tasks linked to this record yet.
-                </p>
-              ) : (
-                <div style={{ display: 'grid', gap: '0.5rem' }}>
-                  {tasks.map((t) => {
-                    const done = t.status === 'completed';
-                    const priority = String(t.priority ?? 'normal');
-                    return (
-                      <div
-                        key={String(t.id)}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '0.75rem',
-                          paddingTop: '0.625rem',
-                          borderTop: '1px solid var(--ds-line)',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', minWidth: 0 }}>
-                          <button
-                            type="button"
-                            className="crm-btn crm-btn-ghost"
-                            style={{ padding: '0.125rem', minHeight: 'auto' }}
-                            aria-label={`Toggle task ${String(t.title)}`}
-                            onClick={() => toggleTask(t)}
-                          >
-                            {done ? (
-                              <CheckCircle2 size={16} style={{ color: 'var(--ds-success)' }} />
-                            ) : (
-                              <Circle size={16} style={{ color: 'var(--ds-dim)' }} />
-                            )}
-                          </button>
-                          <span
-                            style={{
-                              fontSize: '0.8125rem',
-                              fontWeight: 500,
-                              textDecoration: done ? 'line-through' : 'none',
-                              color: done ? 'var(--ds-dim)' : 'var(--ds-foreground)',
-                            }}
-                          >
-                            {String(t.title)}
-                          </span>
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}>
-                          {!done && (
-                            <span
-                              className={`crm-pill ${
-                                priority === 'urgent'
-                                  ? 'crm-pill-danger'
-                                  : priority === 'high'
-                                    ? 'crm-pill-warn'
-                                    : ''
-                              }`}
-                            >
-                              {formatHumanLabel(priority)}
-                            </span>
-                          )}
-                          {Boolean(t.due_at) && (
-                            <span className="crm-dim crm-num">{formatShortDate(String(t.due_at))}</span>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
             </div>
           )}
 
           {tab === 'history' && (
-            <div style={{ display: 'grid', gap: '0.875rem' }}>
-              {latestReceipt && (
-                <ReceiptAuditSection
-                  title="Action Ledger Governance Receipt"
-                  audit={{
-                    requestId: String(latestReceipt.ledger_action_id ?? latestReceipt.id),
-                    revision: history.length,
-                    previewDigest: `sha256:${String(latestReceipt.ledger_receipt_id ?? recordId).replace(/[^a-zA-Z0-9]/g, '').slice(0, 24)}`,
-                    policyBundle: 'archway.crm.stage-gate.v1',
-                    receiptId: String(latestReceipt.ledger_receipt_id ?? ''),
-                  }}
-                />
-              )}
+            <Changes history={history} activities={activities} currency={String(record.currency ?? '')}/>
+          )}
+          {healthOpen && slug === 'person' && <SidePanel title={title} onClose={() => setHealthOpen(false)}
+            footer={<Button variant="secondary" onClick={() => setHealthOpen(false)}>Close</Button>}>
+            <RelationshipHealthCard objectSlug={slug} recordId={recordId}
+              initialScore={initialContext.relationship ?? null} fallbackBreakdown={relationshipBreakdown}/>
+            <Button variant="secondary" onClick={() => {setHealthOpen(false); changeTab('timeline');}}>Open record</Button>
+          </SidePanel>}
+          {signalsOpen && <SidePanel title={'Signals for ' + title} onClose={() => setSignalsOpen(false)}
+            footer={<div className="crm-panel-buttons"><div ref={setSignalFooter}/><Button variant="secondary" onClick={() => setSignalsOpen(false)}>Close</Button></div>}>
+          <div className="crm-signals">
 
-              <div className="crm-card">
-                <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>
-                  Immutable Property History
-                </h3>
-                {history.length === 0 ? (
-                  <p className="crm-muted" style={{ margin: 0 }}>
-                    No audit events recorded yet.
-                  </p>
-                ) : (
-                  history.map((h, idx) => {
-                    const changes = (h.field_changes_json as Record<string, unknown> | undefined) ?? {};
-                    return (
-                      <div
-                        key={String(h.id)}
-                        style={{
-                          display: 'grid',
-                          gap: '0.375rem',
-                          paddingTop: idx > 0 ? '0.75rem' : 0,
-                          borderTop: idx > 0 ? '1px solid var(--ds-line)' : 'none',
-                        }}
-                      >
-                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', alignItems: 'center' }}>
-                          <span className="crm-pill crm-mono">{String(h.action)}</span>
-                          <span className="crm-dim">
-                            via {String(h.source_kind)}, {formatHumanLabel(String(h.actor_kind ?? 'system'))}:{String(h.actor_id)}
-                          </span>
-                          <span className="crm-dim crm-num" style={{ marginLeft: 'auto' }}>
-                            {formatRelativeTime(String(h.occurred_at))}
-                          </span>
-                        </div>
-                        <pre
-                          className="crm-mono"
-                          style={{
-                            margin: 0,
-                            padding: '0.5rem 0.75rem',
-                            borderRadius: '6px',
-                            backgroundColor: 'var(--ds-subtle)',
-                            fontSize: '0.75rem',
-                            overflowX: 'auto',
-                          }}
-                        >
-                          {JSON.stringify(changes, null, 2)}
-                        </pre>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
+          {slug === 'deal' && (() => {
+            const dealHealth = computeDealHealthScore({
+              title,
+              stageSlug: String(record.stage_slug ?? ''),
+              status: String(record.status ?? 'open'),
+              amountCents: Number(record.amount_cents ?? 0),
+              closeDate: record.close_date ? String(record.close_date) : null,
+              daysInStage: Number(record.days_in_stage ?? 0),
+              rottingDays: Number(record.rotting_days ?? 14),
+              isRotting: typeof record.is_rotting === 'boolean' ? record.is_rotting : undefined,
+              committeeCount: related.people.length,
+              recentActivityCount: activities.length,
+              latestActivityAt: activities[0]?.occurred_at ? String(activities[0].occurred_at) : null,
+              quotesCount: quotes.length,
+              intentMemoryCount: memories.filter((m) => String(m.category ?? '') === 'enrichment').length,
+              openTasksCount: tasks.filter((t) => String(t.status ?? '') !== 'completed').length,
+            });
+            return (
+              <section
+                className="crm-inspector-section"
+                aria-label="Deal health and coaching brief"
+                style={{ gap: '0.75rem', padding: '0.875rem 1rem' }}
+              >
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: '0.875rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                      <Brain size={15} /> Deal health
+                    </strong>
+                    <span>{dealHealth.label} · {dealHealth.topCue}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="crm-btn crm-btn-sm"
+                    onClick={() =>
+                      dispatchRevenueAgentAsk({
+                        question: dealHealth.agentPrompt,
+                        routeContext: `/records/deal/${recordId}`,
+                        recordObjectSlug: 'deal',
+                        recordId,
+                        recordTitle: title,
+                      })
+                    }
+                  >
+                     Ask Assistant
+                  </button>
+                </div>
+
+                <Disclosure summary={<>How the score was calculated ({dealHealth.score}/100)</>}>
+                  {dealHealth.dimensions.map(dim => <p key={dim.key}>{dim.label} · {dim.detail}</p>)}
+                </Disclosure>
+                <ul style={{ margin: 0, paddingLeft: '1.125rem', display: 'grid', gap: '0.25rem', fontSize: '0.8125rem', color: 'var(--ds-muted)' }}>
+                  {dealHealth.recommendations.map((rec, i) => (
+                    <li key={i}>{rec}</li>
+                  ))}
+                </ul>
+              </section>
+            );
+          })()}
+          {/* 4. Living GTM Journey & Signal Brief + Account Signals */}
+          {!isCustom && (
+            <div className="crm-inspector-section">
+              <AccountSignalBriefCard
+                objectSlug={slug}
+                recordId={recordId}
+                footer={signalFooter}
+                refreshCommerce={() => setSignalRefresh(value => value + 1)}
+                relationship={(slug === 'company' || slug === 'person') && isSectionVisible('relationship_health') &&
+                  <RelationshipHealthCard objectSlug={slug} recordId={recordId}
+                    initialScore={initialContext.relationship ?? null} fallbackBreakdown={relationshipBreakdown}/>}
+                commerce={isSectionVisible('estate_signals') ? (expanded, warning) =>
+                  <EstateSignalsCard warning={warning} expanded={expanded} key={signalRefresh} objectSlug={slug} recordId={recordId} initialSignals={signalRefresh ? null : initialEstateSignals} /> : undefined}
+                companyAction={slug === 'company' && isSectionVisible('institutional_memory') && <>
+                  <Button variant="secondary" disabled={busy} onClick={() => void handleWaterfallEnrich()}>Fill in company details</Button>
+                  {enrichNotice && <p role="status">{enrichNotice}</p>}
+                </>}
+                onLanePromoted={(lane) => {
+                  setRecord((prev) => ({
+                    ...prev,
+                    custom_fields: {
+                      ...((prev.custom_fields as Record<string, unknown> | undefined) ?? {}),
+                      gtm_motion_lane: lane,
+                      gtm_promoted: true,
+                    },
+                  }));
+                }}
+              />
             </div>
           )}
+
+          </div>
+          </SidePanel>}
           </section>
-        </div>
-
-        {/* Center interactive vertical resize handle */}
+          {slug === 'person' && <aside className="crm-record-about" aria-label="About this person">
+            <section className="crm-card">
+              <div className="crm-section-head"><h2>About</h2><Button variant="secondary" size="sm" onClick={() => setEditOpen(true)}>Edit</Button></div>
+              <dl className="crm-plain-facts">
+                <dt>Company</dt><dd>{related.company ? <Link href={`/records/company/${encodeURIComponent(String(related.company.id))}`}>{String(related.company.name)}</Link> : 'None linked'}</dd>
+                <dt>Title</dt><dd>{String(record.title || 'Not known')}</dd>
+                <dt>Phone</dt><dd>{String(record.phone || record.phone_norm || 'Not known')}</dd>
+                {!record.primary_email_norm && <><dt>Email</dt><dd>Not known</dd></>}
+                <dt>May we email?</dt><dd>{consentKey === 'granted' ? <span className="crm-result-ok">Allowed</span> : formatHumanLabel(consentRaw, 'Not known')}</dd>
+                <dt>Came from</dt><dd>{formatHumanLabel(String(record.origin_bucket ?? (record.custom_fields as Record<string,unknown>)?.origin_bucket ?? record.source ?? ''),'Not known')}</dd>
+              </dl>
+            </section>
+            <section className="crm-card">
+              <div className="crm-section-head"><h2>How warm</h2>
+                <button className="crm-btn crm-btn-ghost crm-btn-sm" disabled={!isSectionVisible('relationship_health')}
+                  aria-label="See relationship details" onClick={() => setHealthOpen(true)}>
+                  {warmthBandForPinned === 'strong' ? <span className="crm-result-ok">Warm</span> : formatHumanLabel(warmthBandForPinned, 'Not known')}
+                </button>
+              </div>
+              <dl className="crm-plain-facts">
+                <dt>Last reply</dt><dd>{formatWorkDate(activities.find(item => item.direction === 'inbound')?.occurred_at).replace(/^[-—]$/, 'Not known')}</dd>
+                <dt>Answers within</dt><dd>{initialContext.relationship?.median_reply_hours == null ? 'Not known' : `${initialContext.relationship.median_reply_hours} hours (median)`}</dd>
+                <dt>Best introducer</dt><dd>{initialContext.relationship?.strongest_actor_id ? recordOwnerLabel(initialContext.relationship.strongest_actor_id, undefined) : 'Not known'}</dd>
+              </dl>
+            </section>
+            {isSectionVisible('institutional_memory') && <section className="crm-card">
+              <h2>Remember</h2>{memories.length ? <p>{String(memories[0]?.summary ?? 'Not known')}</p> : memoryStatus}
+            </section>}
+          </aside>}
+          </div>
+      <div hidden={!isCustom && tab !== 'details'}>
         <div
-          className="crm-360-resizer"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize details panel"
-          aria-valuemin={INSPECTOR_MIN_WIDTH}
-          aria-valuemax={INSPECTOR_MAX_WIDTH}
-          aria-valuenow={inspectorWidth}
-          tabIndex={0}
-          title="Drag to resize details panel (double-click to reset)"
-          data-dragging={resizingInspector ? 'true' : undefined}
-          onPointerDown={handleResizerPointerDown}
-          onKeyDown={handleResizerKeyDown}
-          onDoubleClick={handleResizerDoubleClick}
-        />
-
-        {/* Right Hairline Inspector: flat hairline-separated Details & Intelligence */}
-        <aside className="crm-360-inspector" aria-label="Details and intelligence">
+        className="crm-360-doc-grid"
+        style={{ '--crm-inspector-w': `${inspectorWidth}px` } as CSSProperties}
+      >
+        <div className="crm-360-doc-main">
           {/* 1. Details / Properties */}
           {isSectionVisible('properties') && (
             <section className="crm-inspector-section">
@@ -2408,24 +1893,9 @@ export function Record360View({
                 <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>
                   {isCustom ? 'Schema fields' : 'Details'}
                 </h2>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                  {isCustom && <span className="crm-dim crm-mono">{slug}</span>}
-                  <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setEditOpen(true)}>
-                    Edit
-                  </button>
-                </div>
               </div>
               <dl className="crm-dl">
-                {primaryProps.map((prop) => (
-                  <div key={prop.key} style={{ display: 'contents' }}>
-                    <dt>{prop.label}</dt>
-                    <dd className={prop.valueClass} style={prop.valueStyle} title={prop.titleAttr}>
-                      {prop.value}
-                    </dd>
-                  </div>
-                ))}
-                {showMoreProps &&
-                  secondaryProps.map((prop) => (
+                  {secondaryProps.map((prop) => (
                     <div key={prop.key} style={{ display: 'contents' }}>
                       <dt>{prop.label}</dt>
                       <dd className={prop.valueClass} style={prop.valueStyle} title={prop.titleAttr}>
@@ -2434,48 +1904,9 @@ export function Record360View({
                     </div>
                   ))}
               </dl>
-              {showMoreProps && (
-                <div className="crm-record-id-footer">
-                  <span>Record ID</span>
-                  <span className="crm-mono" title={recordId}>
-                    {recordId.slice(0, 8)}…{recordId.slice(-6)}
-                  </span>
-                </div>
-              )}
-              {hiddenPropsCount > 0 && (
-                <button
-                  type="button"
-                  className="crm-btn crm-btn-ghost crm-btn-sm"
-                  style={{ justifySelf: 'start', paddingInline: '0.25rem', color: 'var(--ds-muted)' }}
-                  aria-expanded={showMoreProps}
-                  onClick={() => setShowMoreProps((prev) => !prev)}
-                >
-                  {showMoreProps ? (
-                    <>
-                      <ChevronUp size={13} /> Show less
-                    </>
-                  ) : (
-                    <>
-                      <ChevronDown size={13} /> See more <span className="crm-dim">({hiddenPropsCount})</span>
-                    </>
-                  )}
-                </button>
-              )}
+              <Disclosure summary="For developers">Record ID · {recordId}</Disclosure>
             </section>
           )}
-
-          {/* 2. Relationship Health */}
-          {(slug === 'company' || slug === 'person') && isSectionVisible('relationship_health') && (
-            <div className="crm-inspector-section">
-              <RelationshipHealthCard
-                objectSlug={slug}
-                recordId={recordId}
-                initialScore={initialContext.relationship ?? null}
-                fallbackBreakdown={relationshipBreakdown}
-              />
-            </div>
-          )}
-
           {/* 3. Related Records: Company / Buying Committee / Related Deals / Linked Records */}
           {related.company && isSectionVisible('company') && (
             <section className="crm-inspector-section">
@@ -2493,7 +1924,7 @@ export function Record360View({
                   {String(related.company.name)}
                 </Link>
                 <div className="crm-dim crm-mono">
-                  {String(related.company.domain_norm ?? 'No domain')}, {String(related.company.industry ?? 'B2B')}
+                  {String(related.company.domain_norm ?? 'No domain')} · {String(related.company.industry ?? 'B2B')}
                 </div>
               </div>
             </section>
@@ -2517,7 +1948,7 @@ export function Record360View({
                     {slug === 'deal' ? 'Buying Committee' : 'People'}
                   </h2>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                    <span className="crm-dim crm-num">{related.people.length}</span>
+                    <span className="crm-dim crm-mono">{related.people.length}</span>
                     <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
                       + Link
                     </button>
@@ -2532,12 +1963,6 @@ export function Record360View({
                     {related.people.map((p, idx) => {
                       const role = p.committee_role ? String(p.committee_role) : '';
                       const linkId = p.link_id ? String(p.link_id) : '';
-                      const rolePillClass =
-                        role === 'champion'
-                          ? 'crm-pill-ok'
-                          : role === 'blocker'
-                            ? 'crm-pill-danger'
-                            : 'crm-pill-brand';
                       return (
                         <div
                           key={String(p.id)}
@@ -2561,7 +1986,7 @@ export function Record360View({
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem', flexShrink: 0 }}>
                             {Boolean(role) && (
-                              <span className={`crm-pill ${rolePillClass}`}>{formatHumanLabel(role)}</span>
+                              <span >{formatHumanLabel(role)}</span>
                             )}
                             {Boolean(linkId) && (
                               <button
@@ -2589,7 +2014,7 @@ export function Record360View({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                 <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Related Deals</h2>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                  <span className="crm-dim crm-num">{related.deals.length}</span>
+                  <span className="crm-dim crm-mono">{related.deals.length}</span>
                   <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
                     + Link
                   </button>
@@ -2615,7 +2040,7 @@ export function Record360View({
                       {String(d.title)}
                     </Link>
                     <span className="crm-num" style={{ fontSize: '0.8125rem', fontWeight: 600 }}>
-                      {formatCurrencyCents(Number(d.amount_cents ?? 0), String(d.currency ?? 'USD'))}
+                      {d.amount_cents == null ? 'No amount' : formatCurrencyCents(Number(d.amount_cents), String(d.currency ?? ''))}
                     </span>
                   </div>
                 ))}
@@ -2628,7 +2053,7 @@ export function Record360View({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                 <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Linked Records</h2>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                  <span className="crm-dim crm-num">{links.length}</span>
+                  <span className="crm-dim crm-mono">{links.length}</span>
                   <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
                     + Link
                   </button>
@@ -2660,7 +2085,7 @@ export function Record360View({
                           href={`/records/${peerSlug}/${peerId}`}
                           style={{ fontSize: '0.8125rem', fontWeight: 500, textDecoration: 'none' }}
                         >
-                          {formatHumanLabel(peerSlug)} <span className="crm-mono">{peerId.slice(0, 8)}</span>
+                          {formatHumanLabel(peerSlug)} · <span className="crm-mono">{peerId.slice(0, 8)}</span>
                         </Link>
                         <button
                           type="button"
@@ -2679,36 +2104,31 @@ export function Record360View({
             </section>
           )}
 
-          {/* 4. Living GTM Journey & Signal Brief + Account Signals */}
-          {!isCustom && (
-            <div className="crm-inspector-section">
-              <AccountSignalBriefCard
-                objectSlug={slug}
-                recordId={recordId}
-                onLanePromoted={(lane) => {
-                  setRecord((prev) => ({
-                    ...prev,
-                    custom_fields: {
-                      ...((prev.custom_fields as Record<string, unknown> | undefined) ?? {}),
-                      gtm_motion_lane: lane,
-                      gtm_promoted: true,
-                    },
-                  }));
-                }}
-              />
-            </div>
-          )}
+        </div>
+        {/* Center interactive vertical resize handle */}
+        <div
+          className="crm-360-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize details panel"
+          aria-valuemin={INSPECTOR_MIN_WIDTH}
+          aria-valuemax={INSPECTOR_MAX_WIDTH}
+          aria-valuenow={inspectorWidth}
+          tabIndex={0}
+          title="Drag to resize details panel (double-click to reset)"
+          data-dragging={resizingInspector ? 'true' : undefined}
+          onPointerDown={handleResizerPointerDown}
+          onKeyDown={handleResizerKeyDown}
+          onDoubleClick={handleResizerDoubleClick}
+        />
 
-          {!isCustom && isSectionVisible('estate_signals') && (
-            <div className="crm-inspector-section">
-              <EstateSignalsCard objectSlug={slug} recordId={recordId} initialSignals={initialEstateSignals} />
-            </div>
-          )}
-
+        {/* Right Hairline Inspector: flat hairline-separated Details & Intelligence */}
+        <aside className="crm-360-inspector" aria-label="Details and intelligence">
           {/* 5. Meeting Prep */}
           {!isCustom && isSectionVisible('meeting_prep') && (
             <div className="crm-inspector-section">
               <MeetingPrepPanel
+                companyName={slug === 'company' ? title : undefined}
                 objectSlug={slug}
                 recordId={recordId}
                 compact={true}
@@ -2717,7 +2137,7 @@ export function Record360View({
             </div>
           )}
 
-          {/* 6. Institutional Memory + collapsed Transcript extract disclosure */}
+          {/* 6. Memory + collapsed Transcript extract disclosure */}
           {!isCustom && isSectionVisible('institutional_memory') && (
             <section className="crm-inspector-section">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
@@ -2731,7 +2151,7 @@ export function Record360View({
                     gap: '0.375rem',
                   }}
                 >
-                  <Brain size={14} /> Institutional Memory
+                  <Brain size={14} /> Memory
                 </h2>
                 <button
                   type="button"
@@ -2739,7 +2159,7 @@ export function Record360View({
                   disabled={busy}
                   onClick={handleWaterfallEnrich}
                 >
-                  <Wand2 size={12} /> Enrich
+                   Enrich
                 </button>
               </div>
               {enrichNotice && (
@@ -2747,7 +2167,7 @@ export function Record360View({
                   {enrichNotice}
                 </div>
               )}
-              {memories.length === 0 ? (
+              {memoryRead !== 'ready' && !memories.length ? memoryStatus : memories.length === 0 ? (
                 <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
                   Track objections, pricing concessions, competitors, and AI enrichments so every rep and agent starts informed.
                 </p>
@@ -2771,38 +2191,20 @@ export function Record360View({
                   ))}
                 </div>
               )}
-              <form
-                onSubmit={handleAddMemory}
-                style={{ display: 'grid', gap: '0.5rem', paddingTop: '0.625rem', borderTop: '1px solid var(--ds-line)' }}
-              >
-                <input
-                  className="crm-input"
-                  aria-label="Institutional memory summary"
-                  style={{ minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem', width: '100%', minWidth: 0 }}
-                  placeholder="e.g. Requires Net-30 + SOC 2..."
-                  value={memSummary}
-                  onChange={(e) => setMemSummary(e.target.value)}
-                />
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                  <CrmSelect
-                    ariaLabel="Memory category"
-                    size="sm"
-                    align="right"
-                    value={memCategory}
-                    options={MEMORY_CATEGORY_OPTIONS}
-                    onChange={(val) => setMemCategory(val as typeof memCategory)}
-                    style={{ flex: 1, minWidth: 0 }}
-                  />
-                  <button
-                    type="submit"
-                    className="crm-btn crm-btn-sm"
-                    style={{ flexShrink: 0 }}
-                    disabled={busy || !memSummary.trim()}
-                  >
-                    <Plus size={12} /> Save
-                  </button>
-                </div>
-              </form>
+              <Button variant="secondary" onClick={() => {setCrudNotice(null); setFactOpen(true);}}>Add a team fact</Button>
+              {factOpen && <RecordPanel title={`Remember something about ${title}`} submit="Save for the team" busy={busy} blocked={!memSummary.trim()}
+                onSubmit={handleAddMemory} onClose={() => {setMemSummary(''); setFactOpen(false);}}>
+                <div><span className="font-medium">Shared fact</span><div className="crm-help">{title} · Visible to the team</div></div>
+                {crudNotice && <p role="alert">{crudNotice}</p>}
+                <label className="crm-form-field">What to remember
+                  <textarea className="crm-textarea" rows={5} value={memSummary}
+                    onChange={event => setMemSummary(event.target.value)} />
+                </label>
+                <div><span className="font-medium">Source</span><div className="crm-help">Entered by you</div></div>
+                <p className="crm-help">Use Assistant memory for your own writing preferences.</p>
+                <Disclosure summary="More"><CrmSelect ariaLabel="Memory category" size="sm" value={memCategory}
+                    options={MEMORY_CATEGORY_OPTIONS} onChange={val => setMemCategory(val as typeof memCategory)} /></Disclosure>
+              </RecordPanel>}
             </section>
           )}
 
@@ -2848,7 +2250,7 @@ export function Record360View({
                       <strong style={{ color: 'var(--ds-warning)' }}>Draft updates queued</strong>
                       {proposals.map((p, idx) => (
                         <div key={idx}>
-                          <strong>{p.headline}</strong> — {p.rationale}
+                          <strong>{p.headline}</strong> - {p.rationale}
                         </div>
                       ))}
                     </div>
@@ -2861,8 +2263,103 @@ export function Record360View({
             </section>
           )}
         </aside>
+        </div>
       </div>
 
+      {showComposer && <RecordPanel title="New email" cancelLabel="Discard" busy={busy}
+        footerChanged={Boolean(emailTemplate)}
+        footerControl={emailTemplates.length > 0 && <CrmSelect size="sm" className="crm-email-template" ariaLabel="Email template" value={emailTemplate}
+          placeholder="Choose a template" options={emailTemplates.map(template => ({value:template.slug,label:template.name}))}
+          onChange={insertEmailTemplate} disabled={Boolean(retainedEmail) || busy}/>} submit={initialContext.source === 'preview' ? 'Test email' : 'Send'}
+        blocked={Boolean(retainedEmail) || unresolvedEmailFields.length > 0}
+        onSubmit={handleSendInlineEmail} onClose={() => {
+          setShowComposer(false);
+          if (!retainedEmail) {setEmailBody(''); setEmailSubject(''); setEmailTemplate('');}
+        }}>
+        {initialContext.source === 'preview' && <p>Sample data. No email will be sent.</p>}
+        {emailTemplatesUnavailable && <p role="status">Templates could not load. You can still write your email.</p>}
+                  <div className="crm-runs">
+                    <div className="crm-form-field">
+                      <label htmlFor={`${formId}-email-to`} className="crm-form-label">To</label>
+                      <input
+                        list={formId + '-recipients'}
+                        id={`${formId}-email-to`}
+                        className="crm-input crm-recipient"
+                        type="email"
+                        required
+                        placeholder="Email address"
+                        value={emailTo}
+                        readOnly={Boolean(retainedEmail) || busy}
+                        onChange={(e) => setEmailTo(e.target.value)}
+                      />
+                      <datalist id={formId + '-recipients'}>{(slug === 'person' ? [record] : related.people).filter(person => person.primary_email_norm).map(person =>
+                        <option key={String(person.id)} value={String(person.primary_email_norm)}>{[person.first_name,person.last_name].filter(Boolean).join(' ')}</option>)}</datalist>
+                    </div>
+                    <div className="crm-form-field">
+                      <label htmlFor={`${formId}-email-subject`} className="crm-form-label">Subject</label>
+                      <input
+                        id={`${formId}-email-subject`}
+                        className="crm-input"
+                        required
+                        placeholder="Subject line"
+                        value={emailSubject}
+                        readOnly={Boolean(retainedEmail) || busy}
+                        onChange={(e) => setEmailSubject(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${formId}-email-body`} className="crm-form-label">Message</label>
+                    <textarea
+                      id={`${formId}-email-body`}
+                      className="crm-textarea"
+                      required
+                      placeholder="Write your 1:1 follow-up..."
+                      value={emailBody}
+                      readOnly={Boolean(retainedEmail) || busy}
+                      onChange={(e) => setEmailBody(e.target.value)}
+                    />
+                  </div>
+        <div className="crm-section-head crm-email-notice">{(() => {
+          const people = slug === 'person' ? [record] : related.people;
+          const consent = emailConsent(people,emailTo);
+          const match = people.find(person => String(person.primary_email_norm).toLowerCase() === emailTo.trim().toLowerCase());
+          const name = recipientName(people, emailTo) || 'the recipient';
+          return <>
+            {consent === 'Allows email' ? <span className="crm-muted crm-result-ok">{String(match?.first_name || emailTo)} allows email</span> : <span>{consent}</span>}
+            <span className="crm-muted">{initialContext.source === 'preview'
+              ? `Would send to ${name} and record this email in History.`
+              : `Sends to ${name} and records this email in History.`}</span>
+          </>;
+        })()}
+        </div>
+        {unresolvedEmailFields.length > 0 && <p role="status">Fill in the remaining template fields before sending.</p>}
+        {retainedEmail && <EmailRetry recipient={retainedEmail.to_email} subject={retainedEmail.subject} busy={busy}
+          historyHref={`/records/${encodeURIComponent(slug)}/${encodeURIComponent(recordId)}`} onConfirm={() => handleSendInlineEmail()} />}
+        {emailNotice && emailNotice !== unconfirmedEmail && <p role="alert">{emailNotice}</p>}
+      </RecordPanel>}
+      {logOpen && <RecordPanel title={noteKind === 'call' ? `Log a call with ${title}` : `Log activity with ${title}`} busy={busy} submit="Save"
+        onSubmit={handleLogActivity} onClose={() => {setLogOpen(false); setNoteSummary(''); setNoteBody('');}}>
+                  <Tabs value={noteKind} onValueChange={val => setNoteKind(val as 'note' | 'call' | 'meeting')}>
+                    <TabsList aria-label="Activity type">
+                      {ACTIVITY_KIND_OPTIONS.map(option => <TabsTrigger key={option.value} value={option.value}>{option.label}</TabsTrigger>)}
+                    </TabsList>
+                  </Tabs>
+        <div className="crm-form-field">
+          <label className="crm-form-label" htmlFor={formId + "-summary"}>Summary</label>
+          <input className="crm-input" id={formId + "-summary"} aria-label="Activity summary"
+            required placeholder="Summary" value={noteSummary} onChange={e => setNoteSummary(e.target.value)} />
+        </div>
+        <div className="crm-form-field">
+          <label className="crm-form-label" htmlFor={formId + "-details"}>Details</label>
+          <textarea id={formId + "-details"} className="crm-textarea" aria-label="Activity details"
+            value={noteBody} onChange={e => setNoteBody(e.target.value)} />
+          <small>Optional</small>
+        </div>
+        {crudNotice && <p role="alert">{crudNotice}</p>}
+      </RecordPanel>}
+      {newDeal && <CreateRecordDialog open initialObjectSlug="deal" initialCompany={{id: recordId, name: title}}
+        defaultOpenRecord onClose={() => setNewDeal(false)} />}
       <EditRecordDialog
         open={editOpen}
         slug={slug}
@@ -2871,7 +2368,7 @@ export function Record360View({
         onClose={() => setEditOpen(false)}
         onSaved={(updated) => {
           setRecord(updated);
-          setCrudNotice('Saved changes.');
+          setCrudNotice(initialContext.source === 'preview' ? 'Sample updated for this session.' : 'Saved changes.');
         }}
       />
 
@@ -2880,6 +2377,12 @@ export function Record360View({
         slug={slug}
         recordId={recordId}
         recordTitle={title}
+        currentCompany={slug === 'person' ? related.company : undefined}
+        onCompanyUnlinked={() => {
+          setRelated(prev => ({...prev, company:null}));
+          setRecord(prev => ({...prev, company_id:null}));
+          setCrudNotice('Company unlinked. Both records are available.');
+        }}
         onClose={() => setLinkOpen(false)}
         onLinked={({ kind, target, role, linkId }) => {
           if (kind === 'deal_stakeholder') {
@@ -2892,6 +2395,7 @@ export function Record360View({
             }));
           } else if (kind === 'person_company') {
             setRelated((prev) => ({ ...prev, company: target }));
+            setRecord(prev => ({...prev, company_id:target.id}));
           } else if (kind === 'company_person') {
             setRelated((prev) => ({
               ...prev,
@@ -2919,64 +2423,16 @@ export function Record360View({
         }}
       />
 
-      {archiveOpen && (
-        <div
-          className="crm-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Archive ${title}`}
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !archiving) setArchiveOpen(false);
-          }}
-        >
-          <div className="crm-modal">
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '1.125rem 1.375rem',
-                borderBottom: '1px solid var(--ds-line)',
-              }}
-            >
-              <h2 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600 }}>Archive {title}?</h2>
-              <button
-                type="button"
-                className="crm-btn crm-btn-ghost"
-                onClick={() => setArchiveOpen(false)}
-                disabled={archiving}
-                aria-label="Close"
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div style={{ padding: '1rem 1.375rem', fontSize: '0.875rem', color: 'var(--ds-muted)' }}>
-              Archiving removes this record from active Directory, Pipeline, and Search views while preserving its
-              immutable audit trail and receipts.
-            </div>
-            <div
-              className="crm-cmd-footer"
-              style={{ padding: '0.875rem 1.375rem', flexWrap: 'wrap', gap: '0.625rem' }}
-            >
-              <span>Audit history and receipts stay preserved.</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <button type="button" className="crm-btn" onClick={() => setArchiveOpen(false)} disabled={archiving}>
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="crm-btn crm-btn-danger"
-                  disabled={archiving}
-                  onClick={handleArchiveRecord}
-                >
-                  <Archive size={14} />
-                  {archiving ? 'Archiving...' : 'Archive record'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <Dialog open={archiveOpen} onOpenChange={open => {if (!archiving) setArchiveOpen(open);}}>
+        <DialogContent onCloseAutoFocus={event => {event.preventDefault(); menuRef.current?.querySelector('button')?.focus();}}>
+          <DialogTitle>Archive {title}?</DialogTitle>
+          <DialogDescription>This removes the record from active lists. Its history stays available.</DialogDescription>
+          <DialogFooter>
+            <Button variant="secondary" disabled={archiving} onClick={() => setArchiveOpen(false)}>Cancel</Button>
+            <Button variant="ink" disabled={archiving} onClick={handleArchiveRecord}>{archiving ? 'Archiving…' : 'Archive record'}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <RecordLayoutEditorDrawer
         open={layoutOpen}
         objectSlug={slug}
@@ -3011,11 +2467,9 @@ export function Record360View({
           open={outcomeOpen}
           dealId={recordId}
           dealTitle={title}
-          defaultOutcome={
-            String(record.status ?? '') === 'won' || String(record.stage_slug ?? '') === 'closed_won'
-              ? 'won'
-              : 'lost'
-          }
+          amount={record.amount_cents == null ? undefined : formatCurrencyCents(Number(record.amount_cents), String(record.currency ?? ''))}
+          defaultOutcome={closedDealOutcome ?? 'lost'}
+          closedOutcome={closedDealOutcome}
           existingCustomFields={(record.custom_fields as Record<string, unknown> | undefined) ?? undefined}
           onClose={() => setOutcomeOpen(false)}
           onRecorded={(res) => {
@@ -3032,11 +2486,35 @@ export function Record360View({
                 outcome_recorded_at: res.recorded_at,
               },
             }));
-            setCrudNotice(`Recorded ${res.deal_outcome === 'won' ? 'Closed Won' : 'Closed Lost'} return stroke (${res.origin_bucket}, ${res.time_in_motion_days}d in motion).`);
+            setCrudNotice(res.deal_outcome === 'won' ? 'Recorded a win.' : 'Recorded a loss.');
             router.refresh();
           }}
         />
       )}
     </div>
   );
+}
+
+function matchingRecipients(people: Record<string, unknown>[], address: string) {
+  return people.filter(person => address.trim() &&
+    String(person.primary_email_norm ?? '').toLowerCase() === address.trim().toLowerCase());
+}
+
+function quoteRecipient(people: Record<string, unknown>[], address: string) {
+  const name = recipientName(people, address);
+  return name === address.trim() ? name : name + ' · ' + address.trim();
+}
+
+export function recipientName(people: Record<string, unknown>[], address: string) {
+  const matches = matchingRecipients(people, address);
+  const person = matches.length === 1 ? matches[0] : null;
+  return [person?.first_name, person?.last_name].filter(Boolean).join(' ') || address.trim();
+}
+
+export function emailConsent(people: Record<string, unknown>[], address: string) {
+  const matches = matchingRecipients(people, address);
+  const state = matches.length === 1 ? matches[0]?.consent_state : null;
+  if (state === 'granted') return 'Allows email';
+  if (state === 'withdrawn') return 'Opted out';
+  return 'Permission unknown for this address';
 }

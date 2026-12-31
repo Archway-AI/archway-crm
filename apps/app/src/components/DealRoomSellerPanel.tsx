@@ -1,27 +1,15 @@
 'use client';
 
+import { Notice } from './Notice';
+import { BuyerLinks } from './BuyerLinks';
+
+import { mayLeaveDraft, useDraftNavigation } from '@/lib/draft-navigation';
+import { Button, Checkbox, SidePanel } from '@archwayai/ui/ui';
+import { BuyerLinkAccess } from './BuyerLinkAccess';
+
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, FormEvent, ReactNode } from 'react';
-import {
-  ArrowDown,
-  ArrowUp,
-  Check,
-  CheckCircle2,
-  Circle,
-  CircleDot,
-  Copy,
-  ExternalLink,
-  Link2,
-  ListChecks,
-  Lock,
-  MessagesSquare,
-  OctagonAlert,
-  PenLine,
-  Plus,
-  RefreshCw,
-  Send,
-  Trash2,
-} from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, CheckCircle2, Copy, Link2, ListChecks, Lock, MessagesSquare, OctagonAlert, PenLine, RefreshCw, Trash2 } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
   MAP_TEMPLATE_CATALOG,
@@ -39,7 +27,7 @@ import type {
   SignerInput,
   SignerRole,
 } from '@/lib/deal-room-helpers';
-import { formatHumanLabel, formatRelativeTime, formatShortDate } from '@/lib/format';
+import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 
 interface Milestone extends MilestoneInput {
   id: string;
@@ -80,13 +68,6 @@ const STATUS_LABELS: Record<MilestoneStatus, string> = {
   in_progress: 'In progress',
   completed: 'Done',
   blocked: 'Blocked',
-};
-const STATUS_ICONS = { pending: Circle, in_progress: CircleDot, completed: CheckCircle2, blocked: OctagonAlert } as const;
-const STATUS_COLORS: Record<MilestoneStatus, string> = {
-  pending: 'var(--ds-dim)',
-  in_progress: 'var(--ds-warning)',
-  completed: 'var(--ds-success)',
-  blocked: 'var(--ds-danger)',
 };
 const OWNER_LABELS: Record<MilestoneOwnerSide, string> = { buyer: 'Buyer', seller: 'Deal Team', joint: 'Joint' };
 const SIGNER_PILL = { pending: '', signed: 'crm-pill-ok', declined: 'crm-pill-danger' } as const;
@@ -199,8 +180,8 @@ function Section({
   return (
     <section className="crm-card" aria-label={title} aria-busy={busy}>
       <div style={{ ...rowStyle, justifyContent: 'space-between' }}>
-        <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-          {icon} {title}
+        <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 500, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+          {title}
         </h2>
         {aside}
       </div>
@@ -209,7 +190,7 @@ function Section({
   );
 }
 
-function ErrorBanner({ children, onRetry, retryLabel = 'Retry' }: { children: ReactNode; onRetry?: () => void; retryLabel?: string }) {
+function ErrorBanner({ children, onRetry, retryLabel = 'Try again' }: { children: ReactNode; onRetry?: () => void; retryLabel?: string }) {
   return (
     <div
       className="crm-subtle-banner"
@@ -251,12 +232,16 @@ export function DealRoomSellerPanel({
   primaryContactEmail?: string;
   primaryContactName?: string;
 }) {
+  const [adding, setAdding] = useState(false);
   return (
-    <div key={dealId} role="group" aria-label={`Deal room for ${dealTitle}`} style={{ display: 'grid', gap: '0.875rem', minWidth: 0 }}>
-      <ShareDealRoomSection dealTitle={dealTitle} quotes={quotes} />
-      <ActionPlanSection dealId={dealId} />
-      <SignerChainSection quotes={quotes} contactName={primaryContactName} contactEmail={primaryContactEmail} />
+    <div className="crm-buyer-room" key={dealId} role="group" aria-label={`Deal room for ${dealTitle}`} style={{ display: 'grid', gap: '0.875rem', minWidth: 0 }}>
+      <div>
+      <ActionPlanSection dealId={dealId} adding={adding} setAdding={setAdding}/>
       <QuestionsSection dealId={dealId} contactName={primaryContactName} />
+      </div>
+      <div>
+      <ShareDealRoomSection dealTitle={dealTitle} quotes={quotes} addPlan={()=>setAdding(true)} contactName={primaryContactName} contactEmail={primaryContactEmail} />
+      </div>
     </div>
   );
 }
@@ -265,19 +250,20 @@ export function DealRoomSellerPanel({
 // SHARE BUYER DEAL ROOM LINK
 // ===========================================================================
 
-function ShareDealRoomSection({ dealTitle, quotes }: { dealTitle: string; quotes: Array<Record<string, unknown>> }) {
+function ShareDealRoomSection({ dealTitle, quotes, contactEmail, contactName, addPlan }: { dealTitle: string; contactEmail?: string; contactName?: string; addPlan:()=>void; quotes: Array<Record<string, unknown>> }) {
   const quoteOptions = useMemo<CrmSelectOption[]>(
     () =>
-      quotes.map((q, idx) => ({
+      quotes.map((q) => ({
         value: String(q.id ?? ''),
-        label: `v${Number(q.version_num ?? idx + 1)}: ${String(q.title ?? dealTitle)}`,
+        label: `${q.version_num == null ? 'Version unknown' : 'v' + q.version_num} · ${String(q.title ?? dealTitle)}`,
       })),
     [dealTitle, quotes],
   );
   const [selectedQuoteId, setSelectedQuoteId] = useState(() => String(quotes[0]?.id ?? ''));
   const [bookingUrl, setBookingUrl] = useState('');
   const [minting, setMinting] = useState(false);
-  const [mintedLinks, setMintedLinks] = useState<{ portalUrl: string; embedUrl: string } | null>(null);
+  const [linkOpen,setLinkOpen] = useState(false);
+  const [mintedLinks, setMintedLinks] = useState<{ id?: string; quote: string; portalUrl: string; embedUrl: string; expires?: string } | null>(null);
   const [copied, setCopied] = useState<'portal' | 'embed' | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -285,9 +271,22 @@ function ShareDealRoomSection({ dealTitle, quotes }: { dealTitle: string; quotes
     if (!selectedQuoteId && quotes[0]?.id) setSelectedQuoteId(String(quotes[0].id));
   }, [quotes, selectedQuoteId]);
 
-  if (quotes.length === 0) return null;
+  const selected = quotes.find(item => item.id === selectedQuoteId);
+  const quote = toQuoteOptions(quotes).find(item=>item.id===selectedQuoteId);
+  const summary = selected && <>
+    <p className="crm-help">
+      {selected.version_num == null ? 'Version unknown' : 'Quote ' + selected.version_num} · {formatHumanLabel(String(selected.status ?? 'Not known'))} · {typeof selected.total_cents === 'number'
+        ? formatCurrencyCents(selected.total_cents, String(selected.currency ?? '')) : 'Amount not known'}
+    </p>
+    {(quote?.status === 'draft' || quote?.status === 'pending_approval') && <Notice warning title="Wait for approval before sharing. Anyone with the link may see this version now."/>}
+  </>;
+  if (!quote) return <Muted>No quotes on this deal yet. Create a quote, then choose who signs it and in what order.</Muted>;
 
   const handleMintRoom = async () => {
+    if (!quotes.some(quote => quote.id === selectedQuoteId)) {
+      setError('Choose an available quote first.');
+      return;
+    }
     const cleanBooking = bookingUrl.trim();
     if (cleanBooking && !cleanBooking.startsWith('https://')) {
       setError('Booking call URL must start with https://');
@@ -302,7 +301,7 @@ function ShareDealRoomSection({ dealTitle, quotes }: { dealTitle: string; quotes
         body: JSON.stringify({
           kind: 'quote_room',
           target_object_slug: 'quote',
-          target_record_id: selectedQuoteId || String(quotes[0]?.id ?? ''),
+          target_record_id: selectedQuoteId,
           expires_in_hours: 24 * 30,
           config: cleanBooking ? { booking_url: cleanBooking } : {},
         }),
@@ -310,6 +309,7 @@ function ShareDealRoomSection({ dealTitle, quotes }: { dealTitle: string; quotes
       const json = (await res.json().catch(() => null)) as {
         ok?: boolean;
         portal_url?: string;
+        portal?: { id?: string; expires_at?: string };
         embed_iframe_url?: string;
         error?: { message?: string };
       } | null;
@@ -317,8 +317,12 @@ function ShareDealRoomSection({ dealTitle, quotes }: { dealTitle: string; quotes
         setError(json?.error?.message ?? `Could not mint deal room link (${res.status}).`);
         return;
       }
+      setLinkOpen(true);
       setMintedLinks({
+        id: json.portal?.id,
+        quote: quoteOptions.find(option => option.value === selectedQuoteId)?.label ?? 'Version unknown',
         portalUrl: json.portal_url,
+        expires: json.portal?.expires_at,
         embedUrl: json.embed_iframe_url ?? `${json.portal_url}?embed=1`,
       });
     } catch (err) {
@@ -338,68 +342,75 @@ function ShareDealRoomSection({ dealTitle, quotes }: { dealTitle: string; quotes
     }
   };
 
-  return (
-    <Section title="Share Buyer Deal Room" icon={<Link2 size={16} />} busy={minting}>
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))',
-          gap: '0.5rem',
-          alignItems: 'end',
-        }}
-      >
-        <div style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
-          <span className="crm-form-label">Quote version</span>
-          <CrmSelect
-            ariaLabel="Quote version for deal room"
-            size="sm"
-            value={selectedQuoteId}
-            options={quoteOptions}
-            onChange={setSelectedQuoteId}
-          />
-        </div>
-        <div style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
-          <span className="crm-form-label">Kickoff / Q&amp;A booking link (optional)</span>
-          <input
-            className="crm-input"
-            style={{ ...controlStyle, height: '2rem', fontSize: '0.8125rem' }}
-            placeholder="https://portals.crm.archwayai.com/book/..."
-            value={bookingUrl}
-            onChange={(e) => setBookingUrl(e.target.value)}
-          />
-        </div>
-        <button type="button" className="crm-btn crm-btn-primary crm-btn-sm" disabled={minting} onClick={() => void handleMintRoom()}>
-          <Link2 size={12} /> {minting ? 'Minting...' : 'Mint Deal Room Link'}
-        </button>
+  const access = mintedLinks && linkOpen ? {
+    close: () => setLinkOpen(false),
+    addPlan,
+    fields: <>
+      {error && <ErrorBanner>{error}</ErrorBanner>}
+      <label className="crm-form-field">Quote shown<input className="crm-input" readOnly value={mintedLinks.quote}/></label>
+      {summary}
+      <label className="crm-form-field">Meeting<input className="crm-input" readOnly value={bookingUrl || 'None'}/></label>
+      <label className="crm-form-field">Hosted link<input className="crm-input" readOnly aria-label="Buyer link" value={mintedLinks.portalUrl}/></label>
+      <label className="crm-form-field">Embed address<input className="crm-input" readOnly value={mintedLinks.embedUrl}/></label>
+      <label className="crm-form-field">Expires<input className="crm-input" readOnly value={mintedLinks.expires ? formatShortDate(mintedLinks.expires) : "Not known"}/></label>
+      <Notice warning title="The link allows viewing and signing."><BuyerLinkAccess expires={mintedLinks.expires}/></Notice>
+      <button type="button" className="crm-btn" onClick={()=>void copyLink('portal', mintedLinks.portalUrl)}>{copied==='portal'?'Copied':'Copy link'}</button>
+      <button type="button" className="crm-btn" onClick={()=>void copyLink('embed', mintedLinks.embedUrl)}>{copied==='embed'?'Copied':'Copy embed address'}</button>
+      <a className="crm-btn" href={mintedLinks.portalUrl} target="_blank" rel="noreferrer">Open as buyer</a>
+    </>,
+  } : undefined;
+  return <>
+    <Section title="Link" icon={<Link2 size={16}/>} busy={minting}>
+      <div className="crm-form-field">
+        <span className="crm-form-label">Quote shown</span>
+        <CrmSelect disabled={minting} ariaLabel="Quote version for deal room" size="sm"
+          value={selectedQuoteId} options={quoteOptions}
+          onChange={value=>{if(mayLeaveDraft()){setMintedLinks(null);setSelectedQuoteId(value);}}}/>
       </div>
       {error && <ErrorBanner>{error}</ErrorBanner>}
-      {mintedLinks && (
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', paddingTop: '0.25rem' }}>
-          <a className="crm-btn crm-btn-sm" href={mintedLinks.portalUrl} target="_blank" rel="noreferrer">
-            <ExternalLink size={12} /> Open Buyer Room
-          </a>
-          <button type="button" className="crm-btn crm-btn-sm" onClick={() => void copyLink('portal', mintedLinks.portalUrl)}>
-            {copied === 'portal' ? <Check size={12} /> : <Copy size={12} />}
-            {copied === 'portal' ? 'Copied Link' : 'Copy Buyer Link'}
-          </button>
-          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => void copyLink('embed', mintedLinks.embedUrl)}>
-            {copied === 'embed' ? <Check size={12} /> : <Copy size={12} />}
-            {copied === 'embed' ? 'Copied Embed URL' : 'Copy ?embed=1 URL'}
-          </button>
+      {summary}
+      {quote.status === 'pending_approval' && quotes.filter(item => item.status === 'sent').map(item =>
+        <p className="crm-help" key={String(item.id)}>Already sent · {item.version_num == null ? 'Version unknown' : 'Quote ' + item.version_num}
+          {typeof item.total_cents === 'number' && ' · ' + formatCurrencyCents(item.total_cents, String(item.currency ?? ''))}</p>)}
+      {mintedLinks ? <>
+        <div style={rowStyle}>
+          <button className="crm-btn" onClick={()=>void copyLink('portal',mintedLinks.portalUrl)}>{copied==='portal'?'Copied':'Copy link'}</button>
+          <a className="crm-btn" href={mintedLinks.portalUrl} target="_blank" rel="noreferrer">Open as buyer</a>
         </div>
-      )}
+        <div style={{fontSize:"0.8125rem"}}><BuyerLinkAccess expires={mintedLinks.expires}/></div>
+      </> : <>
+        <label className="crm-form-field">Meeting (optional)
+          <input className="crm-input" type="url" placeholder="https://…" value={bookingUrl}
+            disabled={minting} onChange={event=>setBookingUrl(event.target.value)}/>
+        </label>
+        <BuyerLinkAccess days={30}/>
+        <button type="button" className="crm-btn crm-btn-primary" disabled={minting} onClick={()=>void handleMintRoom()}>
+          {minting?'Creating…':'Create link'}
+        </button>
+      </>}
+      {mintedLinks && <button type="button" className="crm-btn" onClick={()=>setLinkOpen(true)}>Buyer access</button>}
+        <BuyerLinks key={mintedLinks?.id ?? selectedQuoteId} quoteId={selectedQuoteId}
+          onRevoked={id=>{if(id===mintedLinks?.id)setMintedLinks(null)}} currentId={mintedLinks?.id}>
+
+        {mintedLinks && <>
+          <label className="crm-form-field">Embed address<input className="crm-input" readOnly value={mintedLinks.embedUrl}/></label>
+          <button type="button" className="crm-btn" onClick={()=>{setMintedLinks(null);setCopied(null)}}>Set up another link</button>
+        </>}
+      </BuyerLinks>
     </Section>
-  );
+    <Section title="Who signs, in order" icon={<PenLine size={16}/>} busy={false}>
+      <SignerChain key={quote.id} quote={quote} access={access} contactName={contactName} contactEmail={contactEmail}/>
+    </Section>
+  </>;
 }
 
 // ===========================================================================
 // MUTUAL ACTION PLAN
 // ===========================================================================
 
-function ActionPlanSection({ dealId }: { dealId: string }) {
+function ActionPlanSection({ dealId, adding, setAdding }: { dealId: string; adding: boolean; setAdding: React.Dispatch<React.SetStateAction<boolean>> }) {
   const url = dealUrl(dealId, 'milestones');
   const { state, reload, update } = useApiList<Milestone>('milestones', url);
-  const [adding, setAdding] = useState(false);
   const [templateId, setTemplateId] = useState<MapTemplateId>('enterprise');
   const [loadingTemplate, setLoadingTemplate] = useState(false);
   const [templateError, setTemplateError] = useState<string | null>(null);
@@ -435,42 +446,23 @@ function ActionPlanSection({ dealId }: { dealId: string }) {
 
   return (
     <Section
-      title="Mutual Action Plan"
+      title="Plan you share"
       icon={<ListChecks size={16} />}
       busy={state.status === 'loading' || loadingTemplate}
       aside={
-        progress.blocked > 0 && (
+        <>{state.status==='ready' && <button type="button" className="crm-btn crm-btn-sm" aria-expanded={adding}
+          onClick={()=>setAdding(open=>!open)}>{adding?'Cancel':'Add a step'}</button>}
+        {progress.blocked > 0 && (
           <span className="crm-pill crm-pill-danger">
             <OctagonAlert size={11} /> {progress.blocked} blocked
           </span>
-        )
+        )}</>
       }
     >
       {state.status === 'loading' && <Muted>Loading milestones...</Muted>}
       {state.status === 'error' && <ErrorBanner onRetry={reload}>Could not load milestones. {state.message}</ErrorBanner>}
 
-      {progress.total > 0 && (
-        <div style={{ display: 'grid', gap: '0.375rem' }}>
-          <div className="crm-dim" style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem' }}>
-            <span>
-              {progress.done} of {progress.total} done
-            </span>
-            <span className="crm-num">{progress.pct}%</span>
-          </div>
-          <div
-            role="progressbar"
-            aria-label="Mutual Action Plan progress"
-            aria-valuemin={0}
-            aria-valuemax={progress.total}
-            aria-valuenow={progress.done}
-            aria-valuetext={`${progress.done} of ${progress.total} done`}
-            style={{ height: '0.375rem', borderRadius: '999px', backgroundColor: 'var(--ds-line)', overflow: 'hidden' }}
-          >
-            <div style={{ width: `${progress.pct}%`, height: '100%', backgroundColor: 'var(--ds-success)', transition: 'width 160ms ease' }} />
-          </div>
-        </div>
-      )}
-
+      {progress.total > 0 && <small>{progress.done} of {progress.total} done. The buyer can tick their own steps.</small>}
       {statusError && <ErrorBanner>Could not update the milestone. {statusError}</ErrorBanner>}
 
       {milestones.length > 0 && (
@@ -503,14 +495,14 @@ function ActionPlanSection({ dealId }: { dealId: string }) {
             <>
               <div style={{ minWidth: '12.5rem' }}>
                 <CrmSelect
-                  ariaLabel="Mutual Action Plan template"
+                  ariaLabel="Plan you share template"
                   size="sm"
                   value={templateId}
                   options={MAP_TEMPLATE_OPTIONS}
                   onChange={(val) => setTemplateId(val as MapTemplateId)}
                 />
               </div>
-              <button type="button" className="crm-btn crm-btn-primary crm-btn-sm" disabled={loadingTemplate} onClick={() => void loadTemplate()}>
+              <button type="button" className="crm-btn crm-btn-sm" disabled={loadingTemplate} onClick={() => void loadTemplate()}>
                 <ListChecks size={12} />
                 {loadingTemplate
                   ? `Loading ${milestones.length} of ${activeTemplate.milestones.length}...`
@@ -518,9 +510,6 @@ function ActionPlanSection({ dealId }: { dealId: string }) {
               </button>
             </>
           )}
-          <button type="button" className="crm-btn crm-btn-sm" aria-expanded={adding} onClick={() => setAdding((open) => !open)}>
-            <Plus size={12} /> Add milestone
-          </button>
         </div>
       )}
       {state.status === 'ready' && adding && <MilestoneForm url={url} onCreated={append} onClose={() => setAdding(false)} />}
@@ -542,7 +531,6 @@ function MilestoneRow({
   const [saving, setSaving] = useState(false);
   const { status } = milestone;
   const done = status === 'completed';
-  const Icon = STATUS_ICONS[status];
 
   const setStatus = async (next: MilestoneStatus) => {
     setSaving(true);
@@ -560,36 +548,23 @@ function MilestoneRow({
 
   return (
     <li style={itemStyle}>
-      <button
-        type="button"
-        className="crm-btn crm-btn-ghost crm-btn-sm"
-        style={{ padding: '0.25rem', color: STATUS_COLORS[status] }}
+      <Checkbox checked={done} disabled={saving}
         aria-label={`${done ? 'Reopen' : 'Mark done'}: ${milestone.title}`}
-        title={done ? 'Reopen' : 'Mark done'}
-        disabled={saving}
-        onClick={() => void setStatus(done ? 'in_progress' : 'completed')}
-      >
-        <Icon size={18} />
-      </button>
-      <div style={{ flex: '1 1 10rem', minWidth: 0, display: 'grid', gap: '0.25rem' }}>
+        onCheckedChange={() => void setStatus(done ? 'in_progress' : 'completed')} />
+      <div className="crm-plan-step" style={{display:"grid",gap:2}}>
         <span
           style={{
-            fontSize: '0.8125rem',
-            fontWeight: 600,
+            fontSize: '0.875rem',
+            fontWeight: 500,
             overflowWrap: 'anywhere',
-            ...(done ? { color: 'var(--ds-muted)', textDecoration: 'line-through' } : {}),
+
           }}
         >
           {milestone.title}
         </span>
-        <span className="crm-dim" style={{ ...rowStyle, gap: '0.375rem' }}>
-          <span className="crm-pill" style={{ fontSize: '0.6875rem' }}>
-            {OWNER_LABELS[milestone.owner_side]}
-          </span>
-          {milestone.owner_name && <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{milestone.owner_name}</span>}
-          {milestone.due_date && <span className="crm-num">Due {formatShortDate(milestone.due_date)}</span>}
-        </span>
+        <small className="crm-dim">{milestone.owner_name || OWNER_LABELS[milestone.owner_side]}</small>
       </div>
+      <div style={{textAlign:"right"}} className={!done && !milestone.due_date && status !== 'blocked' ? 'crm-plan-waiting' : undefined}>
       <CrmSelect
         ariaLabel={`Status of ${milestone.title}`}
         size="xs"
@@ -597,9 +572,11 @@ function MilestoneRow({
         value={status}
         options={MILESTONE_STATUS_OPTIONS}
         disabled={saving}
-        style={{ minWidth: '7.75rem' }}
+        style={{width:'auto',border:0,background:'transparent',boxShadow:'none',fontSize:'.8125rem',color:status==='blocked'?'var(--ds-warning)':'var(--ds-muted)'}}
+        triggerLabel={status==='blocked'?'Blocked':milestone.due_date ? (done?'':'Due ')+formatShortDate(milestone.due_date) : done?'Done':'Waiting'}
         onChange={(val) => void setStatus(val as MilestoneStatus)}
       />
+      </div>
     </li>
   );
 }
@@ -683,8 +660,8 @@ function MilestoneForm({ url, onCreated, onClose }: { url: string; onCreated: (m
       </div>
       {error && <ErrorBanner>Could not add the milestone. {error}</ErrorBanner>}
       <div className="crm-form-footer" style={{ justifyContent: 'flex-start' }}>
-        <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={saving || !title.trim()}>
-          <Plus size={12} /> {saving ? 'Adding...' : 'Add to plan'}
+        <button type="submit" className="crm-btn crm-btn-sm" disabled={saving || !title.trim()}>
+           {saving ? 'Adding...' : 'Add to plan'}
         </button>
         <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={onClose}>
           Close
@@ -709,75 +686,25 @@ function toQuoteOptions(quotes: Array<Record<string, unknown>>): QuoteOption[] {
     .sort((a, b) => b.version - a.version);
 }
 
-function SignerChainSection({
-  quotes,
-  contactName,
-  contactEmail,
-}: {
-  quotes: Array<Record<string, unknown>>;
-  contactName?: string;
-  contactEmail?: string;
-}) {
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const quoteSelectId = useId();
-  const options = useMemo(() => toQuoteOptions(quotes), [quotes]);
-  const quoteSelectOptions = useMemo<CrmSelectOption[]>(
-    () =>
-      options.map((q) => ({
-        value: q.id,
-        label: `v${q.version}: ${q.title}`,
-        hint: formatHumanLabel(q.status),
-      })),
-    [options],
-  );
-  const quote =
-    options.find((q) => q.id === selectedId) ??
-    options.find((q) => q.status !== 'expired' && q.status !== 'superseded') ??
-    options[0];
+type BuyerAccess = { fields: ReactNode; close: () => void; addPlan: () => void };
 
-  return (
-    <Section title="Quote Signers" icon={<PenLine size={16} />} busy={false}>
-      {!quote ? (
-        <Muted>No quotes on this deal yet. Create a quote, then choose who signs it and in what order.</Muted>
-      ) : (
-        <>
-          <div className="crm-form-field">
-            <label htmlFor={quoteSelectId} className="crm-form-label">Quote</label>
-            <CrmSelect
-              id={quoteSelectId}
-              ariaLabel="Quote"
-              value={quote.id}
-              options={quoteSelectOptions}
-              onChange={setSelectedId}
-            />
-          </div>
-          <SignerChain key={quote.id} quote={quote} contactName={contactName} contactEmail={contactEmail} />
-        </>
-      )}
-    </Section>
-  );
-}
-
-function SignerChain({ quote, contactName, contactEmail }: { quote: QuoteOption; contactName?: string; contactEmail?: string }) {
+function SignerChain({ quote, contactName, contactEmail, access }: { quote: QuoteOption; contactName?: string; contactEmail?: string; access?: BuyerAccess }) {
   const url = `/api/crm/quotes/${encodeURIComponent(quote.id)}/signers`;
   const { state, reload, update } = useApiList<QuoteSigner>('signers', url);
 
-  if (state.status === 'loading') return <Muted>Loading signers...</Muted>;
-  if (state.status === 'error') return <ErrorBanner onRetry={reload}>Could not load signers. {state.message}</ErrorBanner>;
-
-  const signingStarted = state.data.some((s) => s.status !== 'pending');
-  if (signingStarted || LOCKED_QUOTE_STATUSES.includes(quote.status)) {
-    return <LockedSignerChain quote={quote} signers={state.data} signingStarted={signingStarted} />;
+  const signingStarted = state.status==='ready' && state.data.some(s=>s.status!=='pending');
+  if (state.status==='ready' && !signingStarted && !LOCKED_QUOTE_STATUSES.includes(quote.status)) {
+    return <SignerChainEditor url={url} saved={state.data} access={access}
+      contact={{name:contactName,email:contactEmail}} onSaved={signers=>update(()=>signers)} onReload={reload}/>;
   }
-  return (
-    <SignerChainEditor
-      url={url}
-      saved={state.data}
-      contact={{ name: contactName, email: contactEmail }}
-      onSaved={(signers) => update(() => signers)}
-      onReload={reload}
-    />
-  );
+  const content = state.status==='loading' ? <Muted>Loading signers...</Muted>
+    : state.status==='error' ? <ErrorBanner onRetry={reload}>Could not load signers. {state.message}</ErrorBanner>
+    : <LockedSignerChain quote={quote} signers={state.data} signingStarted={signingStarted}/>;
+  return access ? <SidePanel title="Buyer access" onClose={access.close} footer={<Button variant="secondary" onClick={access.close}>Close</Button>}>
+    <div className="crm-setting-stack">{access.fields}{content}
+      <button className="crm-btn" onClick={()=>{access.close();access.addPlan()}}>Add plan step</button>
+    </div>
+  </SidePanel> : content;
 }
 
 function LockedSignerChain({ quote, signers, signingStarted }: { quote: QuoteOption; signers: QuoteSigner[]; signingStarted: boolean }) {
@@ -797,12 +724,12 @@ function LockedSignerChain({ quote, signers, signingStarted }: { quote: QuoteOpt
         <ol style={listStyle}>
           {signers.map((signer, index) => (
             <li key={signer.id} style={itemStyle}>
-              <span className="crm-dim crm-num">{index + 1}</span>
+              <span className="crm-dim crm-mono">{index + 1}</span>
               <div style={{ flex: '1 1 10rem', minWidth: 0, display: 'grid', gap: '0.125rem' }}>
                 <strong style={{ fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>{signer.signer_name}</strong>
                 <span className="crm-dim" style={{ overflowWrap: 'anywhere' }}>
-                  {formatHumanLabel(signer.signer_role)}, {signer.signer_email}
-                  {signer.po_number ? `, PO ${signer.po_number}` : ''}
+                  {signer.signer_role && formatHumanLabel(signer.signer_role) + ' · '}{signer.signer_email}
+                  {signer.po_number ? ` · PO ${signer.po_number}` : ''}
                 </span>
               </div>
               <span className={`crm-pill ${SIGNER_PILL[signer.status]}`}>
@@ -829,6 +756,7 @@ function chainFingerprint(signers: readonly SignerInput[]): string {
 }
 
 function SignerChainEditor({
+  access,
   url,
   saved,
   contact,
@@ -836,6 +764,7 @@ function SignerChainEditor({
   onReload,
 }: {
   url: string;
+  access?: BuyerAccess;
   saved: QuoteSigner[];
   contact: { name?: string; email?: string };
   onSaved: (signers: QuoteSigner[]) => void;
@@ -847,9 +776,11 @@ function SignerChainEditor({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const formId = useId();
   const chain = normalizeSignerSequence(rows);
   const dirty = chainFingerprint(rows) !== chainFingerprint(saved);
 
+  useDraftNavigation(dirty);
   const edit = (next: SignerDraft[]) => {
     setRows(next);
     setNotice(null);
@@ -887,25 +818,32 @@ function SignerChainEditor({
     }
   };
 
-  return (
-    <form onSubmit={handleSave} noValidate style={{ display: 'grid', gap: '0.75rem', minWidth: 0 }}>
+  const editor = (
+    <form id={formId} onSubmit={handleSave} noValidate style={{ display: 'grid', gap: '0.75rem', minWidth: 0 }}>
       {rows.length === 0 ? (
         <Muted>
           {dirty
             ? 'No signers left. Save to clear the chain, so the quote needs one signature.'
-            : 'No signer chain yet, so this quote needs one signature. Apply the preset or add steps to require more.'}
+            : 'No signer chain yet, so this quote needs one signature. Use the suggested order or add steps to require more.'}
         </Muted>
       ) : (
-        <ol style={listStyle}>
+        <ol className={access ? "crm-signing-order" : undefined} style={listStyle}>
+          {access && <li className="crm-dim" style={{display:'grid',gridTemplateColumns:'42% 1fr'}}><span>Signing order</span><span>Name</span></li>}
           {rows.map((row, index) => {
             const step = index + 1;
             const roleId = `${row.key}-role`;
             const nameId = `${row.key}-name`;
             const emailId = `${row.key}-email`;
             return (
-              <li key={row.key} className="crm-form-panel" style={{ gap: '0.625rem', padding: '0.75rem 0.875rem' }}>
+              <li key={row.key}>
+                <details open={showErrors || !row.signer_email || !row.signer_name}>
+                  <summary style={{display:'grid',alignItems:'center',gridTemplateColumns:access?'42% 1fr auto':'2rem 1fr auto',cursor:'pointer',paddingBlock:'.35rem',borderBottom:'1px solid var(--ds-line)'}}>
+                    <span className="crm-dim" style={{fontSize:".8125rem"}}>{access ? formatHumanLabel(row.signer_role) : step}</span>
+                    <span>{row.signer_name || 'New signer'}{!access && <small className="crm-dim" style={{display:'block'}}>{formatHumanLabel(row.signer_role)}</small>}</span>
+                    {access ? <span className="crm-btn crm-btn-sm">Move</span> : <span className="crm-muted" style={{fontSize:".8125rem"}}>Waiting</span>}
+                  </summary>
                 <div style={{ ...rowStyle, justifyContent: 'space-between' }}>
-                  <span className="crm-pill crm-num">Step {step}</span>
+                  <span className="crm-pill crm-mono">Step {step}</span>
                   <span style={{ display: 'inline-flex', gap: '0.25rem' }}>
                     <button
                       type="button"
@@ -927,7 +865,7 @@ function SignerChainEditor({
                     </button>
                     <button
                       type="button"
-                      className="crm-btn crm-btn-danger-ghost crm-btn-sm"
+                      className="crm-btn crm-btn-sm"
                       aria-label={`Remove step ${step}`}
                       disabled={saving}
                       onClick={() => edit(rows.filter((r) => r.key !== row.key))}
@@ -968,13 +906,22 @@ function SignerChainEditor({
                       aria-label={`Step ${step} signer email`}
                       className="crm-input"
                       type="email"
-                      placeholder="name@company.com"
+                      placeholder="name@example.com"
                       value={row.signer_email}
                       disabled={saving}
                       onChange={(e) => editRow(row.key, { signer_email: e.target.value })}
                     />
                   </div>
                 </div>
+                {index === 0 && <button
+          type="button"
+          className="crm-btn crm-btn-sm"
+          disabled={saving}
+          onClick={() => edit(buildDefaultSignerChain(rows, contact).map(toDraft))}
+        >
+          Use legal, finance, then business
+        </button>}
+                </details>
               </li>
             );
           })}
@@ -1000,29 +947,42 @@ function SignerChainEditor({
       )}
 
       <div style={rowStyle}>
-        <button
+        {rows.length === 0 && <button
           type="button"
           className="crm-btn crm-btn-sm"
           disabled={saving}
           onClick={() => edit(buildDefaultSignerChain(rows, contact).map(toDraft))}
         >
-          Apply Legal → Finance → Business Preset
-        </button>
+          Use legal, finance, then business
+        </button>}
         <button
           type="button"
-          className="crm-btn crm-btn-sm"
+          className={access ? 'crm-btn crm-btn-sm' : 'crm-btn crm-btn-sm crm-add-signer'}
           disabled={saving}
+          style={{width:access ? "100%" : undefined}}
           onClick={() => edit([...rows, toDraft({ signer_role: 'business', signer_name: '', signer_email: '' })])}
         >
-          <Plus size={12} /> Add signer
+           {access ? "Add signer" : "Add"}
         </button>
-        <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={saving || !dirty}>
-          {saving ? 'Saving...' : 'Save Signer Chain'}
-        </button>
+        {!access && dirty && <button type="submit" className="crm-btn crm-btn-sm" disabled={saving || !dirty}>
+          {saving ? 'Saving...' : 'Save signer order'}
+        </button>}
         {dirty && <span className="crm-dim">Unsaved changes</span>}
       </div>
     </form>
   );
+  if (!access) return editor;
+  const close = () => { if (!saving) access.close(); };
+  return <SidePanel title="Buyer access" onClose={close} footer={<div className="crm-panel-buttons">
+    <Button variant="ink" type="submit" form={formId} disabled={saving || !dirty}>{saving?'Saving…':'Save signer order'}</Button>
+    <Button variant="secondary" onClick={close} disabled={saving}>Close</Button>
+  </div>}>
+    <div className="crm-setting-stack">
+      {access.fields}
+      {editor}
+      <button className="crm-btn" disabled={saving} onClick={()=>{close();access.addPlan()}}>Add plan step</button>
+    </div>
+  </SidePanel>;
 }
 
 // ===========================================================================
@@ -1062,15 +1022,16 @@ function QuestionsSection({ dealId, contactName }: { dealId: string; contactName
 
   return (
     <Section
-      title="Deal Room Q&A"
+      title="Questions from the buyer"
       icon={<MessagesSquare size={16} />}
       busy={state.status === 'loading'}
       aside={
         <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" disabled={state.status === 'loading' || sendingId !== null} onClick={reload}>
-          <RefreshCw size={11} /> Refresh
+           Refresh
         </button>
       }
     >
+      <small className="crm-dim" style={{fontSize:".8125rem"}}>Also in your inbox</small>
       {state.status === 'loading' && <Muted>Loading messages...</Muted>}
       {state.status === 'error' && <ErrorBanner onRetry={reload}>Could not load messages. {state.message}</ErrorBanner>}
       {state.status === 'ready' && comments.length === 0 && (
@@ -1094,17 +1055,16 @@ function QuestionsSection({ dealId, contactName }: { dealId: string; contactName
                   display: 'grid',
                   gap: '0.375rem',
                   minWidth: 0,
-                  padding: '0.75rem',
-                  border: '1px solid var(--ds-line)',
-                  borderRadius: 'var(--ds-radius-md)',
-                  backgroundColor: fromBuyer ? 'var(--ds-subtle)' : 'var(--ds-card)',
+                  paddingBlock: '0.375rem',
+
                 }}
               >
                 <div style={rowStyle}>
-                  <span className={`crm-pill ${fromBuyer ? 'crm-pill-ok' : 'crm-pill-agent'}`}>{fromBuyer ? 'Buyer' : 'Deal Team'}</span>
+                  <span className="crm-initials" aria-hidden="true">{comment.author_name.trim().split(/\s+/).slice(0,2).map(part => part[0]).join('').toUpperCase()}</span>
                   <strong style={{ fontSize: '0.8125rem', minWidth: 0, overflowWrap: 'anywhere' }}>{comment.author_name}</strong>
-                  <span className="crm-dim" style={{ marginLeft: 'auto' }}>
-                    {comment.id === sendingId ? 'Sending...' : formatRelativeTime(comment.created_at)}
+                  <span className="crm-muted">{fromBuyer ? 'Buyer' : 'Deal team'}</span>
+                  <span className="crm-help">
+                    {comment.id === sendingId ? 'Sending...' : formatShortDate(comment.created_at)}
                   </span>
                 </div>
                 <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
@@ -1117,7 +1077,7 @@ function QuestionsSection({ dealId, contactName }: { dealId: string; contactName
       )}
 
       <div style={{ paddingTop: '0.75rem', borderTop: '1px solid var(--ds-line)' }}>
-        <DealRoomReplyComposer placeholder={contactName ? `Reply to ${contactName}...` : 'Reply to the buyer...'} onSend={sendReply} />
+        <DealRoomReplyComposer placeholder="Reply. Everyone with the link sees it." onSend={sendReply} />
       </div>
     </Section>
   );
@@ -1144,7 +1104,7 @@ function rememberAuthorName(name: string): void {
  *
  * The name is always sent, because the API would otherwise show the buyer a raw user id.
  */
-export function DealRoomReplyComposer({ placeholder, onSend }: { placeholder: string; onSend: (reply: DealRoomReply) => Promise<void> }) {
+export function DealRoomReplyComposer({ placeholder, onSend, roomTitle, roomSubtitle, onEmail, onClose }: { roomSubtitle?: string; onEmail?:()=>void; roomTitle?: string; onClose?: () => void; placeholder: string; onSend: (reply: DealRoomReply) => Promise<void> }) {
   const [authorName, setAuthorName] = useState(DEFAULT_AUTHOR_NAME);
   const [body, setBody] = useState('');
   const [sending, setSending] = useState(false);
@@ -1170,12 +1130,40 @@ export function DealRoomReplyComposer({ placeholder, onSend }: { placeholder: st
     }
   };
 
-  return (
-    <form onSubmit={handleSubmit} style={{ display: 'grid', gap: '0.625rem', minWidth: 0 }}>
-      <textarea
+  useDraftNavigation(!!onClose && !!body.trim());
+  const close = () => {
+    if (!sending && (!body.trim() || window.confirm('Discard your unsent buyer room reply?'))) onClose?.();
+  };
+  const author = (
+        <span className={onClose ? 'crm-form-field' : undefined}
+          style={onClose ? {width:'100%'} : { ...rowStyle, flex: '1 1 12rem' }}>
+          <label htmlFor={nameId} className="crm-form-label">
+            Buyer sees
+          </label>
+          <input
+            id={nameId}
+            className="crm-input"
+            style={onClose ? {width:'100%'} : { flex: '1 1 7rem', minWidth: 0, maxWidth: '14rem' }}
+            placeholder={DEFAULT_AUTHOR_NAME}
+            maxLength={160}
+            value={authorName}
+            disabled={sending}
+            onChange={(e) => setAuthorName(e.target.value)}
+          />
+        </span>
+  );
+  const composer = (
+    <form id={nameId + '-reply'} onSubmit={handleSubmit} style={{ display: 'grid', gap: '0.625rem', minWidth: 0 }}>
+      {onEmail && <div className="crm-form-field"><label className="crm-form-label" htmlFor={nameId + '-channel'}>Reply by</label>
+        <CrmSelect id={nameId + '-channel'} ariaLabel="Reply by" disabled={sending} value="room" options={[{value:'room',label:'Buyer room'},{value:'email',label:'Email'}]}
+          onChange={value=>{if(value==='email' && (!body.trim() || window.confirm('Discard your unsent buyer room reply?')))onEmail()}} />
+      </div>}
+      {onClose && <label className="crm-form-label" htmlFor={nameId + '-message'}>Reply</label>}
+      <textarea id={nameId + '-message'}
         aria-label="Deal room reply"
         className="crm-textarea"
-        style={controlStyle}
+        style={{...controlStyle, fontSize:'.875rem', ...(!onClose && {minHeight:'2.25rem'})}}
+        rows={onClose ? 3 : 1}
         required
         maxLength={5000}
         placeholder={placeholder}
@@ -1183,26 +1171,26 @@ export function DealRoomReplyComposer({ placeholder, onSend }: { placeholder: st
         disabled={sending}
         onChange={(e) => setBody(e.target.value)}
       />
+      {onClose && <p className="crm-muted">Everyone with the buyer room link can read this. Team notes stay in CRM.</p>}
       {error && <ErrorBanner>Your reply was not posted. {error}</ErrorBanner>}
-      <div style={{ ...rowStyle, justifyContent: 'space-between' }}>
-        <span style={{ ...rowStyle, flex: '1 1 12rem' }}>
-          <label htmlFor={nameId} className="crm-dim">
-            Buyer sees
-          </label>
-          <input
-            id={nameId}
-            className="crm-input"
-            style={{ flex: '1 1 7rem', minWidth: 0, maxWidth: '14rem', minHeight: '1.875rem', fontSize: '0.75rem' }}
-            maxLength={160}
-            value={authorName}
-            disabled={sending}
-            onChange={(e) => setAuthorName(e.target.value)}
-          />
-        </span>
-        <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={sending || !body.trim()}>
-          <Send size={13} /> {sending ? 'Posting...' : 'Post Reply'}
-        </button>
-      </div>
+      {(onClose || body.trim()) && <div style={{ ...rowStyle, justifyContent: 'space-between' }}>
+        {author}
+        {!onClose && <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={sending || !body.trim()}>
+           {sending ? 'Posting...' : 'Post to buyer room'}
+        </button>}
+      </div>}
     </form>
   );
+  if (!onClose) return composer;
+  return <SidePanel title="Reply in buyer room" onClose={close} footer={<div className="crm-panel-buttons">
+    <Button variant="ink" type="submit" form={nameId + '-reply'} disabled={sending || !body.trim()}>
+      {sending ? 'Posting…' : 'Post to buyer room'}
+    </Button>
+    <Button variant="secondary" disabled={sending} onClick={close}>Cancel</Button>
+  </div>}>
+    <div><span className="font-medium">{roomTitle}</span>{roomSubtitle && <p className="crm-muted">{roomSubtitle}</p>}</div>
+    <Notice title="Shared with the buyer." />
+    {composer}
+
+  </SidePanel>;
 }

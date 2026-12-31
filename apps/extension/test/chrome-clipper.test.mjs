@@ -128,7 +128,8 @@ describe('chrome-clipper popup', () => {
   const companyPopup = (reply) => {
     const popup = openPopup({ url: 'https://northstar.example/about', title: 'Northstar Roasters', reply });
     popup.$('kind').value = 'company';
-    popup.$('useHost').dispatch('click');
+    popup.$('useHost').checked = true;
+    popup.$('useHost').dispatch('change');
     popup.$('industry').value = 'Specialty Beverage';
     popup.$('note').value = '  Met at the roastery.  ';
     return popup;
@@ -181,11 +182,15 @@ describe('chrome-clipper popup', () => {
 
     assert.equal(popup.$('domain').value, '');
     assert.equal(popup.$('hostOffer').hidden, false);
-    assert.equal(popup.$('useHost').textContent, 'Use directory.example');
-    assert.equal(popup.$('useHost').type, 'button', 'choosing the host must not save the clip');
+    assert.equal(popup.$('hostLabel').textContent, 'Use directory.example');
+    assert.equal(popup.$('useHost').type, 'checkbox', 'choosing the host must not save the clip');
 
-    popup.$('useHost').dispatch('click');
+    popup.$('useHost').checked = true;
+    popup.$('useHost').dispatch('change');
     assert.equal(popup.$('domain').value, 'directory.example');
+    popup.$('useHost').checked = false;
+    popup.$('useHost').dispatch('change');
+    assert.equal(popup.$('domain').value, '');
   });
 
   const LONG_HOST = `https://${`${'a'.repeat(60)}.`.repeat(4)}example/`;
@@ -351,4 +356,48 @@ describe('chrome-clipper popup', () => {
       assert.equal(popup.$('submitBtn').disabled, false);
     });
   }
+});
+
+it('shows the uncertain clip and requires a deliberate return before another save', async () => {
+  const popup = openPopup({ url: 'https://example.test/', reply: () => json({}, 503) });
+  popup.$('firstName').value = 'Alex';
+  await popup.save();
+  assert.equal(popup.$('clipForm').hidden, true);
+  assert.match(popup.$('clipSummary').textContent, /Alex/);
+  assert.match(popup.$("status").textContent, /Find the contact in CRM before saving again/);
+  await popup.save();
+  assert.equal(popup.calls.length, 1);
+  popup.$('reviewClip').dispatch('click');
+  assert.equal(popup.$('clipForm').hidden, false);
+  assert.equal(popup.$('firstName').value, 'Alex');
+});
+
+it('splits a contact name without creating a company from the current site', async () => {
+  const popup = openPopup({ url: 'https://directory.example', reply: () => toolValue({}) });
+  popup.$('fullName').value = 'Elena de Silva';
+  popup.$('fullName').dispatch('input');
+  await popup.save();
+  assert.equal(popup.calls[0].args.person.first_name, 'Elena');
+  assert.equal(popup.calls[0].args.person.last_name, 'de Silva');
+  assert.equal(popup.calls[0].args.company, undefined);
+});
+
+it('shows company-only inputs only when saving a company and summarizes only submitted fields', async () => {
+  const popup = openPopup({ url:'https://example.test', title:'Company from tab', reply:() => { throw new Error('network'); } });
+  assert.equal(popup.$('companyDetails').hidden, true);
+  popup.$('kind').value = 'company';
+  popup.$('kind').dispatch('change');
+  assert.equal(popup.$('companyDetails').hidden, false);
+  popup.$('companyName').value = 'Unsaved company';
+  popup.$('kind').value = 'person';
+  popup.$('kind').dispatch('change');
+  assert.equal(popup.$('companyDetails').hidden, true);
+  popup.$('email').value = 'buyer@example.test';
+  await popup.save();
+  assert.match(popup.$('clipSummary').textContent, /buyer@example.test/);
+  assert.doesNotMatch(popup.$('clipSummary').textContent, /Unsaved company/);
+  assert.equal(popup.$('currentSite').textContent, 'example.test');
+  assert.equal(popup.$('clipCompany').textContent, 'Not known');
+  assert.equal(popup.$('cfg').open, false);
+  assert.equal(popup.calls[0].args.company, undefined);
 });

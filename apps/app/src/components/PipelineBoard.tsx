@@ -1,5 +1,12 @@
 'use client';
 
+import { WorkDateInput } from './WorkDateInput';
+import { Initials } from './Initials';
+import { Notice } from './Notice';
+import { Disclosure, Popover, PopoverContent, PopoverTrigger } from '@archwayai/ui/ui';
+import { PageActions } from '@archwayai/ui/frame';
+import { Button, CardContent, EmptyState, Card, CardHeader, CardTitle, SidePanel, MetricStrip, Tabs, TabsList, TabsTrigger, DataTable, SelectField } from '@archwayai/ui/ui';
+
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
@@ -10,11 +17,9 @@ import {
   BarChart3,
   Building2,
   Calendar,
-  Check,
   Clock,
   DollarSign,
   ExternalLink,
-  FlaskConical,
   GripVertical,
   Kanban,
   List,
@@ -24,19 +29,18 @@ import {
   Radio,
   Settings2,
   ShieldCheck,
+  MessageSquare,
   TrendingUp,
   User,
   Users,
-  X,
-  MessageSquare,
 } from 'lucide-react';
-import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
+import { stageAge, pipelineSum, targetShare, stageRule, quarterLabel, percentFromBps, formatCurrencyCents, formatHumanLabel, formatShortDate, formatWorkDate, recordOwnerLabel } from '@/lib/format';
 import { computeDealHealthScore } from '@/lib/deal-health';
 import { hasOpenModalDialog, isTypingTarget } from '@/lib/power-user';
 import { useCrmStream } from '@/lib/use-crm-stream';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
-import { DealOutcomeDialog } from './DealOutcomeDialog';
+import { DealOutcomeButton, DealOutcomeDialog, resolveClosedDealOutcome } from './DealOutcomeDialog';
 import { StaleDealRescueButton } from './DealDeskAutopilotControls';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
@@ -48,8 +52,6 @@ const PipelineBuilderDrawer = dynamic(
 interface StageColumn {
   stage: Record<string, unknown>;
   dealCount: number;
-  rawCents: number;
-  weightedCents: number;
   deals: Array<Record<string, unknown>>;
 }
 
@@ -57,7 +59,6 @@ interface BoardData {
   source: 'live' | 'preview';
   pipeline: Record<string, unknown>;
   availablePipelines: Array<{ slug: string; name: string; is_default: boolean }>;
-  totals: { dealCount: number; rawCents: number; weightedCents: number; currency: string };
   columns: StageColumn[];
 }
 
@@ -99,192 +100,65 @@ function sentenceCase(text: string): string {
   return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
 }
 
-function StageProgressRing({
-  probabilityBps,
-  stageCategory,
-}: {
-  probabilityBps: number;
-  stageCategory: string;
-}) {
-  if (stageCategory === 'won') {
-    return (
-      <svg
-        width={14}
-        height={14}
-        viewBox="0 0 16 16"
-        aria-hidden="true"
-        style={{ flexShrink: 0 }}
-      >
-        <circle cx="8" cy="8" r="6.5" fill="var(--ds-success)" />
-        <path
-          d="M5.1 8.2 7 10.1 11 6.1"
-          fill="none"
-          stroke="#ffffff"
-          strokeWidth="1.75"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      </svg>
-    );
-  }
-
-  if (stageCategory === 'lost') {
-    return (
-      <svg
-        width={14}
-        height={14}
-        viewBox="0 0 16 16"
-        aria-hidden="true"
-        style={{ flexShrink: 0 }}
-      >
-        <circle cx="8" cy="8" r="6" fill="none" stroke="var(--ds-dim)" strokeWidth="1.4" />
-        <line
-          x1="4.6"
-          y1="11.4"
-          x2="11.4"
-          y2="4.6"
-          stroke="var(--ds-dim)"
-          strokeWidth="1.4"
-          strokeLinecap="round"
-        />
-      </svg>
-    );
-  }
-
-  const pct = Math.max(0, Math.min(100, Math.round(probabilityBps / 100)));
-  if (pct === 0) {
-    return (
-      <svg
-        width={14}
-        height={14}
-        viewBox="0 0 16 16"
-        aria-hidden="true"
-        style={{ flexShrink: 0 }}
-      >
-        <circle
-          cx="8"
-          cy="8"
-          r="6"
-          fill="none"
-          stroke="var(--ds-dim)"
-          strokeWidth="1.4"
-          strokeDasharray="2 2"
-        />
-      </svg>
-    );
-  }
-
-  if (pct >= 100) {
-    return (
-      <svg
-        width={14}
-        height={14}
-        viewBox="0 0 16 16"
-        aria-hidden="true"
-        style={{ flexShrink: 0 }}
-      >
-        <circle cx="8" cy="8" r="6" fill="none" stroke="var(--ds-success)" strokeWidth="1.35" />
-        <circle cx="8" cy="8" r="4.3" fill="var(--ds-success)" />
-      </svg>
-    );
-  }
-
-  const angle = (pct / 100) * Math.PI * 2 - Math.PI / 2;
-  const r = 4.3;
-  const x = 8 + r * Math.cos(angle);
-  const y = 8 + r * Math.sin(angle);
-  const largeArc = pct > 50 ? 1 : 0;
-  const piePath = `M 8 8 L 8 ${(8 - r).toFixed(2)} A ${r} ${r} 0 ${largeArc} 1 ${x.toFixed(2)} ${y.toFixed(2)} Z`;
-
-  return (
-    <svg
-      width={14}
-      height={14}
-      viewBox="0 0 16 16"
-      aria-hidden="true"
-      style={{ flexShrink: 0 }}
-    >
-      <circle
-        cx="8"
-        cy="8"
-        r="6"
-        fill="none"
-        stroke="color-mix(in srgb, var(--ds-success) 45%, var(--ds-line-strong))"
-        strokeWidth="1.35"
-      />
-      <path d={piePath} fill="var(--ds-success)" />
-    </svg>
-  );
-}
-
-function DealStageSelect({
-  dealTitle,
-  stageSlug,
-  stages,
-  disabled,
-  onChange,
-}: {
-  dealTitle: string;
-  stageSlug: string;
-  stages: Array<{ slug: string; name: string }>;
-  disabled: boolean;
-  onChange: (nextSlug: string) => void;
-}) {
-  const options = useMemo<CrmSelectOption[]>(
-    () => stages.map((s) => ({ value: s.slug, label: s.name })),
-    [stages],
-  );
-
-  return (
-    <CrmSelect
-      ariaLabel={`Move ${dealTitle} stage`}
-      size="xs"
-      variant="pill"
-      stopPropagation
-      disabled={disabled}
-      value={stageSlug}
-      options={options}
-      style={{ width: '100%' }}
-      onChange={onChange}
-    />
-  );
-}
-
 const FORECAST_QUARTERS = ['2026-Q4', '2027-Q1', '2027-Q2', '2027-Q3', '2027-Q4'] as const;
 
-type PastelTone = 'emerald' | 'blue' | 'amber' | 'rose' | 'purple' | 'slate';
 
-const BRAND_AVATAR_SWATCHES: ReadonlyArray<{ bg: string; fg: string }> = [
-  { bg: 'color-mix(in srgb, var(--ds-info) 16%, var(--ds-card))', fg: 'var(--ds-info)' },
-  { bg: 'color-mix(in srgb, var(--ds-success) 16%, var(--ds-card))', fg: 'var(--ds-success)' },
-  { bg: 'color-mix(in srgb, var(--ds-warning) 18%, var(--ds-card))', fg: 'var(--ds-warning)' },
-  { bg: 'color-mix(in srgb, #7c3aed 16%, var(--ds-card))', fg: '#7c3aed' },
-  { bg: 'color-mix(in srgb, var(--ds-danger) 15%, var(--ds-card))', fg: 'var(--ds-danger)' },
-  { bg: 'var(--ds-subtle)', fg: 'var(--ds-foreground)' },
-];
-
-function brandAvatarMeta(seed: string): { monogram: string; bg: string; fg: string } {
-  const cleaned = seed.trim();
-  const words = cleaned.split(/\s+/).filter(Boolean);
-  const monogram =
-    words.length >= 2
-      ? `${words[0]![0] ?? ''}${words[1]![0] ?? ''}`.toUpperCase()
-      : (cleaned.slice(0, 2) || 'DL').toUpperCase();
-  let hash = 0;
-  for (let i = 0; i < cleaned.length; i += 1) {
-    hash = (hash * 31 + cleaned.charCodeAt(i)) >>> 0;
-  }
-  const swatch = BRAND_AVATAR_SWATCHES[hash % BRAND_AVATAR_SWATCHES.length]!;
-  return { monogram, bg: swatch.bg, fg: swatch.fg };
+function nextStep(deal: Record<string, unknown>) {
+  const value = (deal.custom_fields as Record<string, unknown> | undefined)?.next_step;
+  return typeof value === 'string' && value.trim() ? value : 'No next step listed';
 }
 
-function stagePastelTone(stageCategory: string, probabilityBps: number): PastelTone {
-  if (stageCategory === 'won') return 'emerald';
-  if (stageCategory === 'lost') return 'slate';
-  if (probabilityBps >= 7500) return 'amber';
-  if (probabilityBps >= 5000) return 'purple';
-  if (probabilityBps >= 2500) return 'blue';
-  return 'slate';
+function nextStepDue(deal: Record<string, unknown>) {
+  const fields = deal.custom_fields as Record<string, unknown> | undefined;
+  return formatWorkDate(fields?.next_step_due_at ?? fields?.next_step_due_date);
+}
+
+function nextQuarter(quarter: string) {
+  const match = /^(\d{4})-Q([1-4])$/.exec(quarter);
+  if (!match) return null;
+  const start = new Date(Date.UTC(Number(match[1]), Number(match[2]) * 3, 1));
+  const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 3, 1));
+  return {
+    label: quarterLabel(`${start.getUTCFullYear()}-Q${start.getUTCMonth() / 3 + 1}`),
+    start: start.toISOString().slice(0, 10),
+    end: end.toISOString().slice(0, 10),
+  };
+}
+
+type PipelineListRow =
+  | { kind: 'stage'; column: StageColumn }
+  | { kind: 'deal'; column: StageColumn; deal: Record<string, unknown> };
+
+function StageChecklist({ stage, deal }: {
+  stage?: Record<string, unknown>;
+  deal: Record<string, unknown>;
+}) {
+  if (!stage) return <p>Winning stage requirements unavailable.</p>;
+  const gate = (stage.stage_gate_json ?? {}) as {
+    required_fields?: string[];
+    required_link_roles?: string[];
+    rules?: Array<{ id?: string; message?: string }>;
+    requires_approval?: boolean;
+  };
+  const { required_fields: fields, required_link_roles: roles, rules, requires_approval: approval } = gate;
+  if (!fields?.length && !roles?.length && !rules?.length && !approval) {
+    return <p>No additional requirements listed for {String(stage.name)}.</p>;
+  }
+  return <div className="crm-runs">
+    {fields?.map(field => {
+      const ready = isDealFieldSatisfied(deal, field);
+      return <div key={field} className="crm-section-head">
+        <label className="crm-panel-buttons">
+          <input className="crm-condition" type="checkbox" checked={ready} disabled />
+          {field === 'amount_cents' ? 'Deal amount' : sentenceCase(formatHumanLabel(field).toLowerCase())}
+        </label>
+        <span className="sr-only">{ready ? 'Ready' : 'Missing'}</span>
+      </div>;
+    })}
+    {roles?.map(role => <span key={role}>Check for a linked contact · {formatHumanLabel(role)}</span>)}
+    {rules?.map((rule, index) => <span key={rule.id ?? index}>{stageRule(rule.message ?? formatHumanLabel(rule.id ?? 'gate_rule'))}</span>)}
+    {approval && <span>Action Ledger approval is required.</span>}
+  </div>;
 }
 
 function isDealFieldSatisfied(deal: Record<string, unknown>, field: string): boolean {
@@ -305,11 +179,12 @@ function fieldInputMeta(field: string): { label: string; type: 'date' | 'currenc
   if (field === 'probability_bps') {
     return { label: 'Win probability (%)', type: 'percent', placeholder: '60' };
   }
-  return { label: formatHumanLabel(field), type: 'text', placeholder: `Enter ${formatHumanLabel(field).toLowerCase()}` };
+  return { label: sentenceCase(formatHumanLabel(field).toLowerCase()), type: 'text', placeholder: `Enter ${formatHumanLabel(field).toLowerCase()}` };
 }
 
 interface ForecastPayload {
   fiscal_quarter: string;
+  missing_fx_pairs?: string[];
   date_range: { start: string; end: string };
   currency: string;
   totals: {
@@ -325,6 +200,7 @@ interface ForecastPayload {
   };
   reps: Array<{
     owner_id: string;
+    owner_name?: string | null;
     quota_cents: number;
     closed_won_cents: number;
     commit_cents: number;
@@ -337,21 +213,44 @@ interface ForecastPayload {
   }>;
 }
 
-interface AttributionChannel {
-  channel: string;
-  touch_count: number;
-  deal_count: number;
-  closed_won_credit_cents: number;
-  open_pipeline_credit_cents: number;
+function DealContacts({id}: {id: string}) {
+  const [names, setNames] = useState<string[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch('/api/crm/objects/deal/records/' + encodeURIComponent(id) + '/context', {signal: controller.signal})
+      .then(async response => {
+        const data = await response.json();
+        if (!response.ok || !data.ok || !Array.isArray(data.related?.people)) throw Error();
+        if (!controller.signal.aborted) setNames(data.related.people.map((person: Record<string,unknown>) =>
+          [person.first_name, person.last_name].filter(Boolean).join(' ') || String(person.display_name ?? 'Name unavailable')));
+      })
+      .catch(() => {if (!controller.signal.aborted) setFailed(true);});
+    return () => controller.abort();
+  }, [id]);
+  return <>{failed ? 'Not known' : names ? names.join(', ') || 'None linked' : 'Loading…'}</>;
+}
+
+function forecastOwner(name: string) {
+  if (name === 'Assigned owner' || name === 'Unassigned') return name;
+  const initials = name.trim().split(/\s+/).slice(0, 2).map(word => word[0]).join('');
+  return <span className="crm-owner crm-forecast-owner"><span aria-hidden="true">{initials}</span><bdi>{name}</bdi></span>;
+}
+
+function forecastShare(row: Pick<ForecastPayload['totals'], 'quota_cents' | 'closed_won_cents' | 'commit_cents'>) {
+  if (!(row.quota_cents > 0)) return targetShare(row);
+  const share = (Number(row.closed_won_cents) + Number(row.commit_cents)) / row.quota_cents;
+  return <span className="crm-forecast-share">
+    <meter aria-label="Share of target" min={0} max={1} value={Math.max(0, Math.min(share, 1))}/>
+    {share < 1 && share >= .995 ? targetShare(row) : Math.round(share * 100) + "%"}
+  </span>;
 }
 
 export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const router = useRouter();
   const [viewMode, setViewMode] = useState<'board' | 'list' | 'forecast'>('board');
-  const [selectedDealId, setSelectedDealId] = useState<string | null>(() => {
-    const first = initialBoard.columns.flatMap((c) => c.deals)[0];
-    return first ? String(first.id) : null;
-  });
+  const [owner, setOwner] = useState('');
+  const [selectedDealId, setSelectedDealId] = useState<string | null>(null);
   const [kbdDealId, setKbdDealId] = useState<string | null>(null);
   const [forecastQuarter, setForecastQuarter] = useState<string>(() => {
     const now = new Date();
@@ -359,7 +258,8 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     return `${now.getUTCFullYear()}-Q${q}`;
   });
   const [forecast, setForecast] = useState<ForecastPayload | null>(null);
-  const [attribution, setAttribution] = useState<AttributionChannel[]>([]);
+  const [forecastError, setForecastError] = useState('');
+  const [forecastAttempt, setForecastAttempt] = useState(0);
   const [loadingForecast, setLoadingForecast] = useState(false);
   const [columns, setColumns] = useState<StageColumn[]>(initialBoard.columns);
   const [feedback, setFeedback] = useState<GateFeedback | null>(null);
@@ -370,6 +270,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const [busyDealId, setBusyDealId] = useState<string | null>(null);
   const [draggingDealId, setDraggingDealId] = useState<string | null>(null);
   const [dragOverStage, setDragOverStage] = useState<string | null>(null);
+
   const [createDealOpen, setCreateDealOpen] = useState(false);
   const [createTargetStage, setCreateTargetStage] = useState<string | null>(null);
   const [builderOpen, setBuilderOpen] = useState(false);
@@ -377,6 +278,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const [outcomePrompt, setOutcomePrompt] = useState<{
     dealId: string;
     dealTitle: string;
+    amount?: string;
     defaultOutcome: 'won' | 'lost';
     existingCustomFields?: Record<string, unknown>;
   } | null>(null);
@@ -410,25 +312,25 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     if (viewMode !== 'forecast') return;
     let cancelled = false;
     setLoadingForecast(true);
-    Promise.all([
-      fetch(`/api/crm/forecast?quarter=${encodeURIComponent(forecastQuarter)}`)
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null),
-      fetch('/api/crm/analytics/attribution').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-    ]).then(([fJson, aJson]) => {
-      if (cancelled) return;
-      if (fJson?.ok && fJson.forecast) {
-        setForecast(fJson.forecast as ForecastPayload);
-      }
-      if (aJson?.ok && Array.isArray(aJson.attribution?.by_channel)) {
-        setAttribution(aJson.attribution.by_channel as AttributionChannel[]);
-      }
-      setLoadingForecast(false);
-    });
+    setForecast(null);
+    setForecastError('');
+    fetch(`/api/crm/forecast?quarter=${encodeURIComponent(forecastQuarter)}`)
+      .then(async response => {
+        if (cancelled) return;
+        if ([401,403].includes(response.status)) {
+          setForecastError('You don’t have access to this forecast.');
+          return;
+        }
+        const result = await response.json();
+        if (!response.ok || !result.ok || !result.forecast?.totals || !Array.isArray(result.forecast.reps)) throw Error();
+        if (!cancelled) setForecast(result.forecast);
+      })
+      .catch(() => { if (!cancelled) setForecastError('Could not load the forecast.'); })
+      .finally(() => { if (!cancelled) setLoadingForecast(false); });
     return () => {
       cancelled = true;
     };
-  }, [viewMode, forecastQuarter]);
+  }, [viewMode, forecastQuarter, forecastAttempt]);
 
   useEffect(() => {
     return () => {
@@ -444,6 +346,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     },
   });
 
+  const [cardMenuId, setCardMenuId] = useState<string | null>(null);
   const stageList = useMemo(
     () =>
       columns.map((c) => ({
@@ -475,7 +378,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     if (forecastQuarter && !quarters.includes(forecastQuarter)) {
       quarters.unshift(forecastQuarter);
     }
-    return quarters.map((q) => ({ value: q, label: q }));
+    return quarters.map((q) => ({ value: q, label: quarterLabel(q) }));
   }, [forecastQuarter]);
 
   const dialogStageList = useMemo(() => {
@@ -530,8 +433,6 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
         return {
           ...col,
           dealCount: nextDeals.length,
-          rawCents: nextDeals.reduce((sum, d) => sum + Number(d.amount_cents ?? 0), 0),
-          weightedCents: nextDeals.reduce((sum, d) => sum + Number(d.weighted_cents ?? 0), 0),
           deals: nextDeals,
         };
       }),
@@ -589,41 +490,42 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
         };
       };
 
-      if (!res.ok || !json.ok) {
+      if (!res.ok || !json.ok || !json.record || json.record.stage_slug !== targetStageSlug) {
+        setSelectedDealId(null);
         const violations = json.error?.details?.violations;
         const mergedDeal = { ...deal, ...extraPatch };
         setFeedback({
-          kind: res.status === 403 ? 'approval_required' : 'gate_failed',
+          kind: ['APPROVAL_REQUIRED', 'WARRANT_REQUIRED'].includes(json.error?.code ?? '') ? 'approval_required' : 'gate_failed',
           dealId,
           dealTitle: String(deal.title),
           deal: mergedDeal,
           targetStageSlug,
           targetStage: stageNameOf(targetStageSlug),
-          message: json.error?.message ?? `Stage transition blocked (${res.status})`,
+          message: res.status === 403 && !['APPROVAL_REQUIRED','WARRANT_REQUIRED'].includes(json.error?.code ?? '')
+            ? 'You don’t have access to change this stage.'
+            : json.error?.message?.replace(/warrants?/gi, 'approval') ?? 'The stage change was not confirmed.',
           violations,
         });
         seedRemediationDefaults(mergedDeal, violations);
         return;
       }
 
+      setSelectedDealId(null);
       setFeedback(null);
       setRemediateValues({});
       applyOptimisticStageMove(deal, targetStageSlug, { ...extraPatch, ...(json.record ?? {}) });
-      const targetMeta = stageList.find((s) => s.slug === targetStageSlug);
-      const isWon = targetMeta?.stageCategory === 'won' || targetStageSlug === 'closed_won';
-      const isLost =
-        !isWon &&
-        (targetMeta?.stageCategory === 'lost' ||
-          targetStageSlug === 'closed_lost' ||
-          targetStageSlug === 'declined');
-      if (isWon || isLost) {
+      const outcome = resolveClosedDealOutcome(json.record);
+      if (outcome) {
         setOutcomePrompt({
           dealId,
-          dealTitle: String(deal.title ?? 'Deal'),
-          defaultOutcome: isWon ? 'won' : 'lost',
+          dealTitle: [deal.company_name, deal.title ?? 'Deal'].filter(Boolean).join(', '),
+          defaultOutcome: outcome,
           existingCustomFields: ((json.record?.custom_fields ?? deal.custom_fields) as Record<string, unknown> | undefined) ?? undefined,
         });
       }
+    } catch {
+      setFeedback({ kind:'gate_failed', dealId, dealTitle:String(deal.title), deal, targetStageSlug,
+        targetStage:stageNameOf(targetStageSlug), message:'Could not confirm this change. Check the deal before retrying.' });
     } finally {
       setBusyDealId(null);
     }
@@ -714,7 +616,8 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
         record?: Record<string, unknown>;
         error?: { message?: string };
       };
-      if (!res.ok || !json.ok) {
+      if (!res.ok || !json.ok || !(json.status === 'pending_approval' ||
+        (json.status === 'approved' && json.record?.stage_slug === feedback.targetStageSlug))) {
         setFeedback((prev) =>
           prev
             ? {
@@ -763,22 +666,21 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   };
 
   const allDeals = useMemo(() => columns.flatMap((c) => c.deals), [columns]);
-  const dealIds = useMemo(() => allDeals.map((d) => String(d.id)), [allDeals]);
-  const selectedDeal = allDeals.find((d) => String(d.id) === selectedDealId) ?? allDeals[0] ?? null;
+  const visibleColumns = useMemo(() => owner && allDeals.some(deal => deal.owner_id === owner) ? columns.map(column => {
+    const deals = column.deals.filter(deal => deal.owner_id === owner);
+    return {...column, deals, dealCount: deals.length};
+  }) : columns, [allDeals, columns, owner]);
+  const dealIds = useMemo(() => visibleColumns.flatMap(column => column.deals.map(deal => String(deal.id))), [visibleColumns]);
+  const selectedDeal = allDeals.find((d) => String(d.id) === selectedDealId) ?? null;
   const activeSelectedDealId = selectedDeal ? String(selectedDeal.id) : null;
   const activeKbdDealId = kbdDealId && dealIds.includes(kbdDealId) ? kbdDealId : null;
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (builderOpen || createDealOpen || menuOpen || hasOpenModalDialog()) return;
+      if (builderOpen || createDealOpen || menuOpen || hasOpenModalDialog() || document.querySelector('.crm-record-form, .crm-deal-menu[data-state="open"]')) return;
 
-      const targetEl = e.target instanceof Element ? e.target : null;
-      const targetTag = targetEl?.tagName.toUpperCase() ?? '';
-      const inSplitList = Boolean(targetEl?.closest('.crm-pipeline-split-list'));
-      const bypassListboxGuard =
-        inSplitList && targetTag !== 'INPUT' && targetTag !== 'TEXTAREA' && targetTag !== 'SELECT';
-      if (!bypassListboxGuard && isTypingTarget(e.target)) return;
+      if (isTypingTarget(e.target)) return;
 
       const key = e.key;
       const lower = key.toLowerCase();
@@ -786,6 +688,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
       if (key === '1') {
         if (e.repeat) return;
         e.preventDefault();
+        setSelectedDealId(null);
         setViewMode('board');
         return;
       }
@@ -838,9 +741,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
 
       if (key === 'Enter') {
         if (e.repeat) return;
-        const isInteractiveOutsideList =
-          !inSplitList && Boolean(targetEl?.closest('a, button, [role="button"], [role="menuitem"], [role="tab"]'));
-        if (isInteractiveOutsideList) return;
+        if (e.target instanceof Element && e.target.closest('a, button, [role="button"], [role="menuitem"], [role="tab"]')) return;
         const activeId = viewMode === 'list' ? (activeKbdDealId ?? activeSelectedDealId) : activeKbdDealId;
         if (!activeId) return;
         e.preventDefault();
@@ -876,113 +777,30 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const handleStageChange = (deal: Record<string, unknown>, nextSlug: string) => {
     void moveDealStage(deal, nextSlug);
   };
-  const nonLostColumns = columns.filter((col) => String(col.stage.stage_category ?? 'open') !== 'lost');
-  const liveRawCents = nonLostColumns.reduce((sum, col) => sum + col.rawCents, 0);
-  const liveWeightedCents = nonLostColumns.reduce((sum, col) => sum + col.weightedCents, 0);
+  const ownerNames = new Map<string, string>();
+  for (const deal of allDeals) {
+    if (typeof deal.owner_id !== 'string' || !deal.owner_id) continue;
+    const label = recordOwnerLabel(deal.owner_id, deal.owner_name);
+    if (label !== 'Assigned owner' && label !== 'Unassigned') ownerNames.set(deal.owner_id, label);
+  }
+  const ownerOptions = [...ownerNames]
+    .map(([value,label]) => ({value,label})).sort((a,b) => a.label.localeCompare(b.label));
+  const openDeals = visibleColumns.flatMap(column => column.deals)
+    .filter(deal => deal.status === 'open');
+  const listRows = visibleColumns.flatMap<PipelineListRow>(column => column.deals.length ? [
+    ...(outcomePrompt ? [] : [{ kind: 'stage' as const, column }]),
+    ...column.deals.map(deal => ({ kind: 'deal' as const, column, deal })),
+  ] : []);
+  const followingQuarter = nextQuarter(forecastQuarter);
+  const closingNextQuarter = followingQuarter ? openDeals.filter(deal =>
+    typeof deal.close_date === 'string' &&
+    deal.close_date >= followingQuarter.start && deal.close_date < followingQuarter.end,
+  ).sort((a,b) => String(a.close_date).localeCompare(String(b.close_date))) : [];
+  const pipelineName = String(initialBoard.pipeline.name);
+  const forecastOwnerId = ownerNames.has(owner) ? owner : '';
+  const reps = forecast?.reps.filter(rep => !forecastOwnerId || rep.owner_id === forecastOwnerId) ?? [];
 
-  return (
-    <div className="crm-page crm-page-wide">
-      {/* Single-row pipeline toolbar */}
-      <div className="crm-pipeline-toolbar">
-        <div className="crm-pipeline-toolbar-left">
-          <CrmSelect
-            ariaLabel="Select pipeline"
-            size="sm"
-            value={String(initialBoard.pipeline.slug)}
-            options={pipelineOptions}
-            style={{ fontSize: '0.8125rem', fontWeight: 600, minWidth: '10.5rem' }}
-            onChange={(val) => router.push(`/pipeline?pipeline=${encodeURIComponent(val)}`)}
-          />
-
-          <button
-            type="button"
-            className="crm-btn crm-btn-sm"
-            onClick={() => {
-              setBuilderView('customize');
-              setBuilderOpen(true);
-            }}
-          >
-            <Settings2 size={13} /> Manage
-          </button>
-
-          <span className="crm-toolbar-divider" aria-hidden="true" />
-
-          <div className="crm-pipeline-metrics">
-            <span className="crm-pipeline-metric">
-              <span>Open</span>
-              <strong className="crm-num">
-                {formatCurrencyCents(liveRawCents, initialBoard.totals.currency)}
-              </strong>
-            </span>
-            <span className="crm-pipeline-metric">
-              <span>Weighted</span>
-              <strong className="crm-num">
-                {formatCurrencyCents(liveWeightedCents, initialBoard.totals.currency)}
-              </strong>
-            </span>
-            <span className="crm-pipeline-metric crm-num" style={{ fontSize: '0.75rem' }}>
-              {allDeals.length} {allDeals.length === 1 ? 'deal' : 'deals'}
-            </span>
-            {initialBoard.source === 'live' &&
-              (stream.connected ? (
-                <span
-                  className="crm-live-dot"
-                  title="Live updates connected"
-                  aria-label="Live updates connected"
-                />
-              ) : (
-                <span
-                  className="crm-pill crm-pill-warn"
-                  style={{ fontSize: '0.6875rem', padding: '0.0625rem 0.4375rem' }}
-                  title="Reconnecting to live updates"
-                >
-                  <span className="crm-live-dot crm-live-dot-warn" aria-hidden="true" />
-                  Reconnecting
-                </span>
-              ))}
-          </div>
-        </div>
-
-        <div className="crm-pipeline-toolbar-right">
-          <div className="crm-tabs" role="tablist" aria-label="Pipeline view mode">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'board'}
-              className="crm-tab"
-              data-active={viewMode === 'board'}
-              onClick={() => setViewMode('board')}
-            >
-              <Kanban size={13} />
-              Board
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'list'}
-              className="crm-tab"
-              data-active={viewMode === 'list'}
-              onClick={() => {
-                if (activeKbdDealId) setSelectedDealId(activeKbdDealId);
-                setViewMode('list');
-              }}
-            >
-              <List size={13} />
-              List
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'forecast'}
-              className="crm-tab"
-              data-active={viewMode === 'forecast'}
-              onClick={() => setViewMode('forecast')}
-            >
-              <BarChart3 size={13} />
-              Forecast
-            </button>
-          </div>
-
+  const pipelineMenu = (
           <div className="crm-menu-anchor" ref={menuRef}>
             <button
               type="button"
@@ -1021,8 +839,10 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                     });
                   }}
                 >
-                  <MessageSquare size={13} /> Ask Agent about slipping deals
+                  <MessageSquare size={13} /> Ask Assistant about slipping deals
                 </button>
+                <Link href="/reports?tab=attribution" role="menuitem" className="crm-menu-item"
+                  onClick={() => setMenuOpen(false)}>View attribution in Reports</Link>
                 <div className="crm-menu-divider" role="separator" />
                 <Link
                   href="/directory/deal"
@@ -1032,20 +852,76 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                 >
                   <ArrowUpRight size={13} /> View all in Directory
                 </Link>
+                {allDeals.length > 0 && (viewMode === 'board' || viewMode === 'list') && (
+                  <Disclosure summary="Keyboard shortcuts">
+                    <div className="crm-runs">
+                      <span>J / K · Move</span>
+                      <span>Enter · Open</span>
+                      <span>1 / 2 / 3 · Change view</span>
+                      <span>C · New deal</span>
+                    </div>
+                  </Disclosure>
+                )}
               </div>
             )}
           </div>
+  );
+  return (
+    <div className="crm-page crm-page-wide">
+      <PageActions titleBadge={ownerOptions.length > 0 && <CrmSelect ariaLabel="Owner" prefix="Owner" size="sm" className={selectedDeal || createDealOpen || viewMode === 'forecast' ? "crm-filter-select crm-preview-owner" : "crm-filter-select crm-board-owner"}
+        value={ownerNames.has(owner) ? owner : ''} options={[{value:'',label:'Everyone'}, ...ownerOptions]}
+        onChange={value => {setOwner(value); setSelectedDealId(null);}}/>}>
+        {viewMode === 'forecast' && pipelineMenu}
+        {(builderOpen || selectedDeal || viewMode === 'forecast') && <Button size="sm" variant="secondary" onClick={() => {
+          router.push(`/pipeline/stages?pipeline=${encodeURIComponent(String(initialBoard.pipeline.slug))}`);
+        }}>Edit stages</Button>}
+        <Button variant={cardMenuId || builderOpen || createDealOpen || selectedDeal || outcomePrompt || feedback ? 'secondary' : 'ink'} onClick={() => { setSelectedDealId(null); setCreateTargetStage(null); setCreateDealOpen(true); }}>New deal</Button>
+      </PageActions>
+      {(!selectedDeal || outcomePrompt) && <MetricStrip className="crm-pipeline-totals" data-outcome={Boolean(outcomePrompt)} data-forecast={viewMode === 'forecast'} label="Pipeline totals" items={[
+        {label:'Open deals',value:pipelineSum(openDeals, 'amount_cents'), delta: openDeals.length + (openDeals.length === 1 ? ' deal' : ' deals')},
+        {label:'Expected',value:pipelineSum(openDeals, 'weighted_cents'),
+          delta:'Each deal times its chance to win'},
+      ]} />}
+      <div className="crm-pipeline-toolbar">
+        <Tabs value={viewMode} onValueChange={value => {
+          if (value === 'list' && activeKbdDealId) setSelectedDealId(activeKbdDealId);
+          if (value !== 'list') setSelectedDealId(null);
+          setViewMode(value as typeof viewMode);
+        }}>
+          <TabsList variant="page" aria-label="Pipeline view mode">
+            <TabsTrigger value="board">Board</TabsTrigger>
+            <TabsTrigger value="list">List</TabsTrigger>
+            <TabsTrigger value="forecast">Forecast</TabsTrigger>
+          </TabsList>
+        </Tabs>
+        <div className="crm-pipeline-toolbar-right" hidden={Boolean(selectedDeal || feedback)}>
+          {initialBoard.source === 'live' &&
+              (stream.connected ? (
+                <span
+                  className="crm-live-dot"
+                  title="Live updates connected"
+                  aria-label="Live updates connected"
+                />
+              ) : (
+                <span
+                  className="crm-pill crm-pill-warn"
+                  style={{ fontSize: '0.6875rem', padding: '0.0625rem 0.4375rem' }}
+                  title="Reconnecting to live updates"
+                >
+                  <span className="crm-live-dot crm-live-dot-warn" aria-hidden="true" />
+                  Reconnecting
+                </span>
+              ))}
+          {viewMode !== 'forecast' && <CrmSelect ariaLabel="Select pipeline" prefix="Pipeline"
+            className="crm-filter-select" size="sm" value={String(initialBoard.pipeline.slug)}
+            options={pipelineOptions} onChange={val => router.push(`/pipeline?pipeline=${encodeURIComponent(val)}`)}
+          />}
+          {!builderOpen && !selectedDeal && viewMode !== 'forecast' && <Button size="sm" variant="secondary" onClick={() => {
+            router.push(`/pipeline/stages?pipeline=${encodeURIComponent(String(initialBoard.pipeline.slug))}`);
+          }}>Edit stages</Button>}
 
-          <button
-            type="button"
-            className="crm-btn crm-btn-primary crm-btn-sm"
-            onClick={() => {
-              setCreateTargetStage(null);
-              setCreateDealOpen(true);
-            }}
-          >
-            <Plus size={13} /> New Deal
-          </button>
+          {viewMode !== 'forecast' && pipelineMenu}
+
         </div>
       </div>
 
@@ -1061,36 +937,27 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
         </div>
       )}
 
-      {/* Structured Stage-Gate remediation callout or Action Ledger approval prompt */}
+      {/* Structured Stage remediation callout or Action Ledger approval prompt */}
       {feedback && (() => {
         const missingFields = Array.from(
           new Set((feedback.violations ?? []).map((v) => v.field).filter((f): f is string => Boolean(f))),
         );
         const hasViolations = Boolean(feedback.violations && feedback.violations.length > 0);
-        const elevateDealLink = feedback.kind === 'gate_failed' && missingFields.length === 0;
+        const amount = feedback.deal.amount_cents != null && feedback.deal.currency
+          ? formatCurrencyCents(Number(feedback.deal.amount_cents), String(feedback.deal.currency)) : 'Not known';
+        const purchaseOrder = remediateValues.purchase_order_number ?? feedback.deal.purchase_order_number;
+        const canRepair = feedback.kind === 'gate_failed' && missingFields.length > 0;
+        const elevateDealLink = feedback.kind === 'gate_failed' && !canRepair;
+        const destination = columns.find(col => col.stage.slug === feedback.targetStageSlug);
+        const gate = destination?.stage.stage_gate_json as {required_fields?: string[]} | undefined;
+        const original = allDeals.find(deal => String(deal.id) === feedback.dealId);
+        const complete = gate?.required_fields?.filter(field =>
+          original && !missingFields.includes(field) && isDealFieldSatisfied(original, field));
+        const close = () => { if (!remediating && !requestingApproval) setFeedback(null); };
         return (
-          <div className={feedback.kind === 'approval_required' ? 'crm-approval-callout' : 'crm-gate-callout'} role="alert">
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
-                <strong
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '0.375rem',
-                    color: feedback.kind === 'approval_required' ? 'var(--ds-warning)' : 'var(--ds-danger)',
-                  }}
-                >
-                  {feedback.kind === 'approval_required' ? <Lock size={14} /> : <AlertTriangle size={14} />}
-                  <span>
-                    {feedback.kind === 'approval_required' ? 'Approval required' : 'Stage-Gate blocked'}
-                  </span>
-                </strong>
-                <span className="crm-gate-route">
-                  {feedback.dealTitle} → {feedback.targetStage}
-                </span>
-              </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-                {feedback.kind === 'approval_required' ? (
+          <SidePanel title={feedback.kind === 'approval_required' ? `Preview move to ${feedback.targetStage}` : `Move ${feedback.deal.company_name || feedback.dealTitle} to ${feedback.targetStage}`}
+            onClose={close} footer={<div className="crm-panel-buttons">
+                {feedback.kind === 'approval_required' && (
                   feedback.approvalRequest?.approvalUrl ? (
                     <a
                       href={feedback.approvalRequest.approvalUrl}
@@ -1108,94 +975,54 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                       disabled={requestingApproval}
                       onClick={handleRequestStageApproval}
                     >
-                      {requestingApproval ? 'Requesting approval...' : 'Request Action Ledger approval'}
+                      {requestingApproval ? 'Requesting approval...' : 'Request approval'}
                     </button>
                   )
-                ) : (
-                  <Link
-                    href={`/records/deal/${encodeURIComponent(feedback.dealId)}`}
-                    className={`crm-btn crm-btn-sm ${elevateDealLink ? 'crm-btn-primary' : ''}`}
-                  >
-                    Open Deal 360 →
-                  </Link>
                 )}
-                <button
-                  type="button"
-                  className="crm-btn crm-btn-sm"
-                  disabled={simulating}
-                  onClick={handleSimulateMove}
-                  title="Zero-write dry-run simulation of stage gate, forecast delta, and Action Ledger policy"
-                >
-                  <FlaskConical size={12} />
-                  {simulating ? 'Simulating...' : 'Simulate impact'}
-                </button>
-                <button
-                  type="button"
-                  className="crm-btn crm-btn-ghost crm-btn-sm"
-                  style={{ padding: '0.25rem' }}
-                  aria-label="Dismiss"
-                  onClick={() => setFeedback(null)}
-                >
-                  <X size={14} />
-                </button>
-              </div>
-            </div>
-
-            {!hasViolations && (
-              <div style={{ fontSize: '0.8125rem' }}>{feedback.message}</div>
-            )}
-
-            {hasViolations && (
-              <ul className="crm-gate-violations">
-                {feedback.violations!.map((v, i) => (
-                  <li key={i}>{sentenceCase(v.message)}</li>
-                ))}
-              </ul>
-            )}
-
+              {canRepair && <button type="submit" form="stage-repair" className="crm-btn crm-btn-primary" disabled={remediating}>
+                {remediating ? 'Saving…' : `Save and move to ${feedback.targetStage}`}
+              </button>}
+              <Button variant="secondary" disabled={remediating || requestingApproval} onClick={close}>Cancel</Button>
+            </div>}>
+          <div className="crm-runs crm-stage-feedback">
+            <dl className="crm-plain-facts">
+              <dt>Deal</dt><dd>
+                {feedback.simulation && feedback.deal.company_name ? String(feedback.deal.company_name) + ' · ' : ''}
+                {feedback.dealTitle}
+                {!feedback.simulation && <> · {amount}</>}
+              </dd>
+              {feedback.simulation && <><dt>Amount</dt><dd>{amount}</dd></>}
+              {feedback.simulation && <>
+                <dt>Expected before move</dt><dd>{feedback.simulation.impact.weighted_before_cents != null && feedback.simulation.impact.currency
+                  ? formatCurrencyCents(feedback.simulation.impact.weighted_before_cents, feedback.simulation.impact.currency) : 'Not known'}</dd>
+                <dt>Expected at {feedback.targetStage}</dt><dd>{feedback.simulation.impact.weighted_after_cents != null && feedback.simulation.impact.currency
+                  ? formatCurrencyCents(feedback.simulation.impact.weighted_after_cents, feedback.simulation.impact.currency) : 'Not known'}</dd>
+                {typeof purchaseOrder === 'string' && purchaseOrder.trim() && <>
+                  <dt>Purchase order</dt><dd>{purchaseOrder}</dd>
+                </>}
+              </>}
+              {!feedback.simulation && <>
+                <dt>From</dt><dd>{stageNameOf(String(feedback.deal.stage_slug ?? ''))}</dd>
+                <dt>To</dt><dd>{feedback.targetStage}</dd>
+              </>}
+            </dl>
+            <Notice title={feedback.kind === 'approval_required' ? 'Approval needed.' : 'Move blocked.'}>
+              <span className="crm-stage-reason">{hasViolations ? feedback.violations!.map(v => stageRule(sentenceCase(v.message))).join(' ') : feedback.message}</span>
+            </Notice>
             {feedback.simulation && (
-              <div
-                style={{
-                  padding: '0.5rem 0.75rem',
-                  borderRadius: 'var(--ds-radius-sm)',
-                  border: '1px solid var(--ds-line)',
-                  backgroundColor: 'var(--ds-card)',
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
-                  gap: '0.625rem',
-                  fontSize: '0.75rem',
-                }}
-              >
-                <span className="crm-pill crm-pill-agent crm-mono">Zero-Write Dry-Run</span>
-                <span className="crm-num">
-                  Weighted Δ:{' '}
-                  <strong>
-                    {(feedback.simulation.impact.weighted_delta_cents ?? 0) >= 0 ? '+' : ''}
-                    {formatCurrencyCents(
-                      feedback.simulation.impact.weighted_delta_cents ?? 0,
-                      feedback.simulation.impact.currency ?? 'USD',
-                    )}
-                  </strong>
-                </span>
-                <span className="crm-pill crm-mono">
-                  Ledger: {feedback.simulation.ledger_verdict.verdict} ({feedback.simulation.ledger_verdict.source})
-                </span>
-                <span className="crm-dim crm-mono">
-                  Flows: {feedback.simulation.downstream_flows.join(', ')}
-                </span>
-                <span className="crm-dim crm-mono" style={{ marginLeft: 'auto' }}>
-                  {feedback.simulation.simulation_digest.slice(0, 20)}…
-                </span>
+              <div className="crm-runs">
+                <span className="crm-help">The deal stays in {stageNameOf(String(feedback.deal.stage_slug))} while the request waits.</span>
+                {feedback.simulation.ledger_verdict.verdict !== 'require_approval' &&
+                  <span>Decision · {sentenceCase(formatHumanLabel(feedback.simulation.ledger_verdict.verdict).toLowerCase())}</span>}
+                <div className="crm-automation"><strong>Automation</strong><span>{feedback.simulation.downstream_flows.length > 0
+                  ? feedback.simulation.downstream_flows.join(', ')
+                  : 'None reported'}</span></div>
               </div>
             )}
 
             {feedback.approvalRequest?.status === 'pending_approval' && (
               <div style={{ fontSize: '0.8125rem', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                <span className="crm-pill crm-pill-warn crm-mono">
-                  Action {feedback.approvalRequest.actionId ?? 'pending'}
-                </span>
-                <span>Approval requested in Action Ledger. Once approved, this deal moves automatically.</span>
+                <span>Approval requested in Action Ledger. Check the deal after the decision.</span>
               </div>
             )}
             {feedback.approvalRequest?.status === 'error' && (
@@ -1204,20 +1031,8 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               </div>
             )}
 
-            {/* 3-Second Inline Stage-Gate Remediation Drawer */}
-            {feedback.kind === 'gate_failed' && missingFields.length > 0 && (
-              <form
-                onSubmit={handleInlineRemediate}
-                style={{
-                  marginTop: '0.375rem',
-                  paddingTop: '0.625rem',
-                  borderTop: '1px solid color-mix(in srgb, var(--ds-danger) 20%, transparent)',
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  alignItems: 'flex-end',
-                  gap: '0.625rem',
-                }}
-              >
+            {canRepair && (
+              <form id="stage-repair" className="crm-runs" onSubmit={handleInlineRemediate}>
                 {missingFields.map((field) => {
                   const meta = fieldInputMeta(field);
                   const inputId = `gate-remediate-${feedback.dealId}-${field}`;
@@ -1227,14 +1042,16 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                       className="crm-form-field"
                       style={{ minWidth: '11rem', flex: '0 1 13rem' }}
                     >
-                      <label htmlFor={inputId} className="crm-form-label" style={{ color: 'var(--ds-foreground)' }}>
+                      <label htmlFor={inputId} className="crm-form-label" style={{ color: 'var(--ds-foreground)', fontSize: '.8125rem' }}>
                         {meta.label}
                       </label>
-                      <input
+                      {meta.type === 'date' ? <WorkDateInput id={inputId} className="crm-input" required
+                        value={remediateValues[field] ?? ''} onChange={event => setRemediateValues({...remediateValues, [field]:event.target.value})}/>
+                        : <input
                         id={inputId}
-                        className={`crm-input${meta.type === 'date' || meta.type === 'currency' || meta.type === 'percent' ? ' crm-num' : ''}`}
-                        style={{ minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.8125rem', backgroundColor: 'var(--ds-card)' }}
-                        type={meta.type === 'date' ? 'date' : meta.type === 'currency' || meta.type === 'percent' ? 'number' : 'text'}
+                        className={`crm-input${meta.type === 'currency' || meta.type === 'percent' ? ' crm-num' : ''}`}
+                        style={{ fontSize: '.875rem', backgroundColor: 'var(--ds-card)' }}
+                        type={meta.type === 'currency' || meta.type === 'percent' ? 'number' : 'text'}
                         min={meta.type === 'currency' || meta.type === 'percent' ? 0 : undefined}
                         max={meta.type === 'percent' ? 100 : undefined}
                         step={meta.type === 'currency' ? '100' : '1'}
@@ -1247,37 +1064,50 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                             [field]: e.target.value,
                           }))
                         }
-                      />
+                      />}
                     </div>
                   );
                 })}
-                <button
-                  type="submit"
-                  className="crm-btn crm-btn-primary crm-btn-sm"
-                  disabled={remediating}
-                >
-                  <Check size={13} />
-                  {remediating ? 'Saving & advancing...' : `Save & move to ${feedback.targetStage}`}
-                </button>
               </form>
             )}
+            {canRepair && complete?.map(field => <label key={field} className="crm-panel-buttons">
+              <input className="crm-condition" type="checkbox" checked disabled /> {fieldInputMeta(field).label}
+            </label>)}
+            <div className="crm-panel-buttons">
+                {elevateDealLink && (
+                  <Link
+                    href={`/records/deal/${encodeURIComponent(feedback.dealId)}`}
+                    className="crm-btn crm-btn-sm crm-btn-primary"
+                  >
+                    Open deal
+                  </Link>
+                )}
+                {!feedback.simulation && <button
+                  type="button"
+                  className="crm-btn" style={{width:"100%"}}
+                  disabled={simulating}
+                  onClick={handleSimulateMove}
+                  title="Zero-write dry-run simulation of stage requirements, forecast delta, and Action Ledger policy"
+                >
+
+                  {simulating ? 'Simulating...' : 'Preview move'}
+                </button>}
+            </div>
+            {feedback.approvalRequest?.actionId && <Disclosure summary="For developers">
+              {feedback.simulation && <pre>{JSON.stringify(feedback.simulation, null, 2)}</pre>}
+              {feedback.approvalRequest?.actionId}
+            </Disclosure>}
           </div>
+          </SidePanel>
         );
       })()}
 
-      {allDeals.length === 0 ? (
-        <div className="crm-empty-card">
-          <div className="crm-empty-icon" aria-hidden="true">
-            <TrendingUp size={20} />
-          </div>
-          <h2 style={{ margin: 0, fontSize: '1.125rem', fontWeight: 600 }}>
-            Start your {String(initialBoard.pipeline.name)} pipeline
-          </h2>
-          <p className="crm-muted" style={{ margin: 0, maxWidth: '28rem' }}>
-            {columns.length} stages are configured and ready.
-          </p>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginTop: '0.375rem' }}>
-            <Link href="/directory/deal" className="crm-btn crm-btn-primary">
+      {viewMode !== 'forecast' && allDeals.length === 0 ? (
+        <div className="crm-runs">
+          <EmptyState icon={<TrendingUp />} title={`Start your ${String(initialBoard.pipeline.name)} pipeline`}
+            description={`${columns.length} stages are configured and ready.`} />
+          <div className="crm-panel-buttons">
+            <Link href="/directory/deal" className="crm-btn">
               Browse Deals
             </Link>
             <Link href="/directory/company" className="crm-btn">
@@ -1286,22 +1116,14 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
           </div>
         </div>
       ) : viewMode === 'board' ? (
-        <div className="crm-board">
-          {columns.map((col) => {
+        <div className="crm-board" data-preview={Boolean(selectedDeal)} data-compact={Boolean(selectedDeal || feedback)}>
+          {visibleColumns.map((col) => {
             const st = col.stage;
-            const gate = (st.stage_gate_json ?? {}) as {
-              required_fields?: string[];
-              required_link_roles?: string[];
-              requires_approval?: boolean;
-            };
-            const hasGate =
-              Boolean(gate.requires_approval) ||
-              (gate.required_fields?.length ?? 0) > 0 ||
-              (gate.required_link_roles?.length ?? 0) > 0;
+            if (!draggingDealId && !col.deals.length && (st.stage_category === 'won' || st.stage_category === 'lost')) return null;
             const rottingDays = st.rotting_days ? Number(st.rotting_days) : null;
             const stageSlug = String(st.slug);
             const stageCategory = String(st.stage_category ?? 'open');
-            const probPct = stageCategory === 'lost' ? 0 : Math.round(Number(st.probability_bps ?? 0) / 100);
+            const probPct = stageCategory === 'lost' ? 0 : percentFromBps(Number(st.probability_bps ?? 0));
             const isDropTarget = dragOverStage === stageSlug && draggingDealId !== null;
             return (
               <div
@@ -1332,57 +1154,16 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                 }}
               >
                 <div className="crm-stage-head">
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.375rem', minWidth: 0 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', minWidth: 0, flex: 1 }}>
-                      <StageProgressRing
-                        probabilityBps={Number(st.probability_bps ?? 0)}
-                        stageCategory={stageCategory}
-                      />
-                      <span
-                        title={String(st.name)}
-                        style={{
-                          fontWeight: 600,
-                          fontSize: '0.8125rem',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          minWidth: 0,
-                        }}
-                      >
-                        {String(st.name)}
-                      </span>
-                      <span
-                        className="crm-dim crm-num"
-                        style={{
-                          fontSize: '0.6875rem',
-                          fontWeight: 500,
-                          padding: '0.0625rem 0.375rem',
-                          borderRadius: 'var(--ds-radius-pill)',
-                          backgroundColor: 'var(--ds-subtle)',
-                          flexShrink: 0,
-                        }}
-                      >
-                        {col.dealCount}
-                      </span>
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem', flexShrink: 0 }}>
-                      {hasGate && (
-                        <span
-                          className={`crm-pill ${gate.requires_approval ? 'crm-pill-warn' : ''}`}
-                          style={{ fontSize: '0.625rem', padding: '0.0625rem 0.375rem', gap: '0.25rem' }}
-                          title={
-                            gate.requires_approval
-                              ? 'Stage requires Action Ledger approval'
-                              : 'Stage-Gate Blueprint active'
-                          }
-                        >
-                          {gate.requires_approval ? <Lock size={9} /> : <ShieldCheck size={9} />}
-                          {gate.requires_approval ? 'Approval' : 'Gate'}
-                        </span>
-                      )}
+
+                  <div className="crm-stage-line">
+                    <strong title={String(st.name)}>{String(st.name)} <span className="crm-muted">{col.dealCount}</span></strong>
+                    <span>{pipelineSum(col.deals, 'amount_cents')}</span>
+                  </div>
+                  <div className="crm-stage-line crm-muted">
+                    <span>{probPct}% chance to win</span>
                       <button
                         type="button"
-                        className="crm-btn crm-btn-ghost crm-btn-sm"
+                        className="crm-stage-add crm-btn crm-btn-ghost crm-btn-sm"
                         style={{
                           padding: 0,
                           minHeight: '1.375rem',
@@ -1399,44 +1180,6 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                       >
                         <Plus size={13} />
                       </button>
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.375rem', minWidth: 0 }}>
-                    <span
-                      className="crm-num"
-                      style={{
-                        fontSize: '0.75rem',
-                        fontWeight: 600,
-                        color: stageCategory === 'lost' ? 'var(--ds-muted)' : 'var(--ds-foreground)',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {formatCurrencyCents(col.rawCents, initialBoard.totals.currency)}
-                    </span>
-                    <span
-                      className="crm-dim crm-num"
-                      style={{
-                        fontSize: '0.6875rem',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {stageCategory !== 'lost' && col.dealCount > 0 && (
-                        <>
-                          <span style={{ marginRight: '0.5rem' }}>
-                            Wt {formatCurrencyCents(col.weightedCents, initialBoard.totals.currency)}
-                          </span>{' '}
-                        </>
-                      )}
-                      <span>{probPct}%</span>
-                      {rottingDays !== null && (
-                        <>
-                          {' '}
-                          <span style={{ marginLeft: '0.5rem' }}>{rottingDays}d SLA</span>
-                        </>
-                      )}
-                    </span>
                   </div>
                 </div>
 
@@ -1445,11 +1188,6 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                     <span className="crm-muted" style={{ fontSize: '0.75rem', fontWeight: 500 }}>
                       {isDropTarget ? 'Drop here' : 'No deals'}
                     </span>
-                    {gate.requires_approval && (
-                      <span className="crm-dim" style={{ fontSize: '0.6875rem' }}>
-                        Requires approval
-                      </span>
-                    )}
                   </div>
                 ) : (
                   col.deals.map((deal) => {
@@ -1462,32 +1200,24 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                         : undefined;
                     const companyName = deal.company_name ? String(deal.company_name).trim() : '';
                     const amountCents = Number(deal.amount_cents ?? 0);
-                    const hasAmount =
-                      deal.amount_cents !== null && deal.amount_cents !== undefined && amountCents > 0;
+                    const hasAmount = deal.amount_cents != null && Number.isFinite(amountCents);
                     const closeDate = deal.close_date ? String(deal.close_date) : null;
-                    const ownerLabel = deal.owner_id ? String(deal.owner_id).trim() : 'Unassigned';
-                    const daysInStage = Number(deal.days_in_stage ?? 0);
-                    const linkedCount = Number(deal.linked_count ?? 0);
-                    const health = computeDealHealthScore({
-                      title: String(deal.title ?? ''),
-                      stageSlug: String(deal.stage_slug ?? col.stage.slug ?? ''),
-                      status: String(deal.status ?? 'open'),
-                      amountCents,
-                      closeDate: closeDate ? String(closeDate) : null,
-                      daysInStage,
-                      rottingDays: Number(col.stage.rotting_days ?? 14),
-                      isRotting: Boolean(deal.is_rotting),
-                      committeeCount: linkedCount,
-                    });
+                    const ownerLabel = recordOwnerLabel(deal.owner_id, deal.owner_name);
+
                     return (
                       <article
                         key={dealId}
                         className="crm-deal-card"
-                        data-highlight={highlight}
+                        data-selected={selectedDealId === dealId}
+                        data-highlight={highlight ?? (deal.is_rotting ? 'danger' : undefined)}
                         data-kbd-active={activeKbdDealId === dealId ? 'true' : undefined}
                         data-dragging={draggingDealId === dealId ? 'true' : undefined}
                         draggable={busyDealId !== dealId}
-                        onClick={() => setKbdDealId(dealId)}
+                        onClick={event => {
+                          if ((event.target as HTMLElement).closest('.crm-deal-menu,[aria-haspopup="dialog"]')) return;
+                          setKbdDealId(dealId);
+                          if (!(event.target as HTMLElement).closest('a,button,input,[role=combobox],.crm-deal-menu')) setSelectedDealId(dealId);
+                        }}
                         onDragStart={(e) => {
                           setDraggingDealId(dealId);
                           e.dataTransfer.effectAllowed = 'move';
@@ -1498,167 +1228,40 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                           setDragOverStage(null);
                         }}
                       >
-                        <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.375rem', minWidth: 0 }}>
-                          <Link
-                            href={`/records/deal/${dealId}`}
-                            style={{
-                              fontWeight: 600,
-                              fontSize: '0.8125rem',
-                              lineHeight: 1.35,
-                              color: 'var(--ds-foreground)',
-                              textDecoration: 'none',
-                              overflowWrap: 'anywhere',
-                              minWidth: 0,
-                            }}
-                          >
-                            {String(deal.title)}
-                          </Link>
-                          <span
-                            className="crm-dim"
-                            aria-hidden="true"
-                            title="Drag card onto another stage column"
-                            style={{ flexShrink: 0, paddingTop: '0.125rem', opacity: 0.45 }}
-                          >
-                            <GripVertical size={13} />
+
+                        <div className="crm-stage-line crm-card-heading">
+                          <button className="crm-card-title crm-name-line" title={companyName || String(deal.title)} onClick={() => setSelectedDealId(dealId)}
+                            aria-label={`Preview ${String(deal.title)}`}>{companyName || String(deal.title)}</button>
+                          <Popover open={cardMenuId === dealId} onOpenChange={open => setCardMenuId(open ? dealId : null)}>
+                            <PopoverTrigger asChild>
+                              <Button variant="ghost" size="sm" aria-label={`Actions for ${String(deal.title)}`}>
+                                <MoreHorizontal size={15} aria-hidden />
+                              </Button>
+                            </PopoverTrigger>
+                            <PopoverContent align="end" className="crm-view-options crm-deal-menu">
+                              <Link href={`/records/deal/${encodeURIComponent(dealId)}`}>Open {companyName || String(deal.title)}</Link>
+                              {stageList.filter(stage => stage.slug !== stageSlug).map(stage =>
+                                <Button key={stage.slug} variant="ghost" disabled={busyDealId === dealId}
+                                  onClick={() => {
+                                    setCardMenuId(null);
+                                    handleStageChange(deal, stage.slug);
+                                  }}>Move to {stage.name}</Button>)}
+                              {Boolean(deal.is_rotting) && <StaleDealRescueButton dealId={dealId} dealTitle={String(deal.title)} label="Draft a follow-up" compact />}
+                            </PopoverContent>
+                          </Popover>
+                        </div>
+                        {companyName && <span className="crm-muted crm-name-line" title={String(deal.title)}>{String(deal.title)}</span>}
+                        <div className="crm-stage-line">
+                          <strong>{hasAmount ? formatCurrencyCents(amountCents, String(deal.currency ?? '')) : 'No amount'}</strong>
+                          <span>{closeDate ? 'Closes ' + formatShortDate(closeDate) : 'No close date'}</span>
+                        </div>
+                        <span className="crm-name-line" title={nextStep(deal)}>{nextStep(deal)}{nextStepDue(deal) !== '—' && <span className="crm-dim">, due {nextStepDue(deal)}</span>}</span>
+                        <div className="crm-stage-line">
+                          <span style={deal.is_rotting ? {color:'var(--ds-danger)', fontWeight:500} : undefined}>
+                            {stageAge(deal, '', rottingDays, 'limit')}
                           </span>
+                          <Initials name={ownerLabel}/>
                         </div>
-
-                        <div style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', minWidth: 0 }}>
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '0.375rem',
-                              color: companyName ? 'var(--ds-muted)' : 'var(--ds-dim)',
-                              minWidth: 0,
-                            }}
-                          >
-                            <Building2 size={12} style={{ flexShrink: 0, color: 'var(--ds-dim)' }} />
-                            <span
-                              style={{
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                                minWidth: 0,
-                              }}
-                              title={companyName || undefined}
-                            >
-                              {companyName || 'No company'}
-                            </span>
-                          </div>
-
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', minWidth: 0 }}>
-                            <DollarSign size={12} style={{ flexShrink: 0, color: 'var(--ds-dim)' }} />
-                            {hasAmount ? (
-                              <span
-                                className="crm-num"
-                                style={{ fontWeight: 600, fontSize: '0.8125rem', color: 'var(--ds-foreground)' }}
-                              >
-                                {formatCurrencyCents(amountCents, String(deal.currency ?? 'USD'))}
-                              </span>
-                            ) : (
-                              <span className="crm-dim">No amount</span>
-                            )}
-                          </div>
-
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', minWidth: 0 }}>
-                            <Calendar size={12} style={{ flexShrink: 0, color: 'var(--ds-dim)' }} />
-                            {closeDate ? (
-                              <span className="crm-num" style={{ color: 'var(--ds-muted)' }}>
-                                {formatShortDate(closeDate)}
-                              </span>
-                            ) : (
-                              <span className="crm-dim">No close date</span>
-                            )}
-                          </div>
-
-                          <div
-                            style={{
-                              display: 'flex',
-                              flexWrap: 'wrap',
-                              alignItems: 'center',
-                              gap: '0.375rem 0.625rem',
-                              paddingTop: '0.125rem',
-                              color: 'var(--ds-dim)',
-                              fontSize: '0.6875rem',
-                              minWidth: 0,
-                            }}
-                          >
-                            <span
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '0.25rem',
-                                maxWidth: '8rem',
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                              }}
-                              title={ownerLabel}
-                            >
-                              <User size={11} style={{ flexShrink: 0 }} />
-                              {ownerLabel}
-                            </span>
-
-                            {Boolean(deal.is_rotting) ? (
-                              <span
-                                className="crm-pill crm-pill-danger crm-num"
-                                style={{ fontSize: '0.6875rem', padding: '0 0.375rem', gap: '0.25rem' }}
-                              >
-                                <Clock size={10} />
-                                {daysInStage}d rotting
-                              </span>
-                            ) : (
-                              <span className="crm-num" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                                <Clock size={11} />
-                                {daysInStage}d
-                              </span>
-                            )}
-
-                            {linkedCount > 0 && (
-                              <span
-                                className="crm-num"
-                                style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
-                                title={`${linkedCount} buying committee ${linkedCount === 1 ? 'contact' : 'contacts'}`}
-                              >
-                                <Users size={11} />
-                                {linkedCount}
-                              </span>
-                            )}
-
-                            <span
-                              className={`crm-pill crm-num ${
-                                health.band === 'healthy'
-                                  ? 'crm-pill-ok'
-                                  : health.band === 'watch'
-                                    ? 'crm-pill-warn'
-                                    : 'crm-pill-danger'
-                              }`}
-                              style={{ fontSize: '0.6875rem', padding: '0 0.375rem', marginLeft: 'auto' }}
-                              title={`Deal Health ${health.score}/100 (${health.label}): ${health.topCue}`}
-                            >
-                              {health.score}
-                            </span>
-                          </div>
-                        </div>
-
-                        {Boolean(deal.is_rotting) && (
-                          <div style={{ display: 'flex', justifyContent: 'flex-start' }}>
-                            <StaleDealRescueButton
-                              dealId={dealId}
-                              dealTitle={String(deal.title)}
-                              compact
-                            />
-                          </div>
-                        )}
-
-                        <DealStageSelect
-                          dealTitle={String(deal.title)}
-                          stageSlug={String(deal.stage_slug)}
-                          stages={stageList}
-                          disabled={busyDealId === dealId}
-                          onChange={(nextSlug) => void moveDealStage(deal, nextSlug)}
-                        />
                       </article>
                     );
                   })
@@ -1669,580 +1272,214 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
         </div>
       ) : viewMode === 'forecast' ? (
         <div style={{ display: 'grid', gap: '1rem' }}>
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-            <span className="crm-muted" style={{ fontSize: '0.8125rem' }}>
-              Quarterly Commit, Best Case, Rep Quota Attainment &amp; Multi-Touch Attribution
-            </span>
+          <div className="crm-section-head">
+            <div className="crm-panel-buttons">
             <CrmSelect
-              ariaLabel="Select fiscal quarter"
+              ariaLabel="Select fiscal quarter" className="crm-quarter"
               size="sm"
-              mono
               align="right"
               value={forecastQuarter}
-              options={forecastQuarterOptions}
+              prefix="Quarter" options={forecastQuarterOptions}
               style={{ minWidth: '7.25rem' }}
               onChange={setForecastQuarter}
             />
-          </div>
-          {loadingForecast && !forecast ? (
-            <div className="crm-card" style={{ padding: '1.5rem', textAlign: 'center' }}>
-              <span className="crm-muted">Loading quarterly forecast, quotas, and attribution...</span>
+            <CrmSelect ariaLabel="Select pipeline" size="sm" value={String(initialBoard.pipeline.slug)}
+              options={pipelineOptions.map(option => ({...option, label: 'Pipeline · ' + option.label}))}
+              onChange={value => router.push(`/pipeline?pipeline=${encodeURIComponent(value)}`)}/>
             </div>
-          ) : (
+            <span className="crm-dim" style={{fontSize:13}}>Commit is what the owner expects to close. Best case adds what could still close.</span>
+          </div>
+          {loadingForecast ? <>
+            <MetricStrip label="Quarter totals" items={['Won', 'Commit', 'Best case', 'Expected'].map(label => ({label, value:'···'}))}/>
+            <DataTable<never> label="Forecast by owner" rows={[]} rowId={() => ''} state="loading" loadingRows={5}
+              columns={['Owner', 'Deals closing', 'Target', 'Won', 'Commit', 'Best case', 'Won and commit, of target'].map(label =>
+                ({id:label, label, cell:() => null}))}/>
+          </> : !forecast ? <div className="crm-subtle-banner">
+            <span role="alert">{forecastError}</span>
+            <Button variant="secondary" size="sm" onClick={() => setForecastAttempt(attempt => attempt + 1)}>Try again</Button>
+          </div> : (
             <>
-              <div className="crm-kpi-strip">
-                <div className="crm-kpi-card">
-                  <div className="crm-kpi-label">Closed Won ({forecast?.fiscal_quarter ?? 'Current Quarter'})</div>
-                  <div className="crm-kpi-value">
-                    {formatCurrencyCents(forecast?.totals.closed_won_cents ?? 0, forecast?.currency ?? initialBoard.totals.currency)}
-                  </div>
-                  <div className="crm-kpi-sub crm-num">
-                    {forecast?.totals.attainment_bps !== null && forecast?.totals.attainment_bps !== undefined
-                      ? `${(forecast.totals.attainment_bps / 100).toFixed(1)}% of team quota`
-                      : 'No team quota set for this quarter'}
-                  </div>
-                </div>
-                <div className="crm-kpi-card">
-                  <div className="crm-kpi-label">Commit Forecast</div>
-                  <div className="crm-kpi-value">
-                    {formatCurrencyCents(forecast?.totals.commit_cents ?? 0, forecast?.currency ?? initialBoard.totals.currency)}
-                  </div>
-                  <div className="crm-kpi-sub crm-num">
-                    Manager call: {formatCurrencyCents(forecast?.totals.manager_commit_cents ?? 0, forecast?.currency ?? initialBoard.totals.currency)}
-                  </div>
-                </div>
-                <div className="crm-kpi-card">
-                  <div className="crm-kpi-label">Best Case</div>
-                  <div className="crm-kpi-value">
-                    {formatCurrencyCents(forecast?.totals.best_case_cents ?? 0, forecast?.currency ?? initialBoard.totals.currency)}
-                  </div>
-                  <div className="crm-kpi-sub">
-                    Mid-to-late probability deals
-                  </div>
-                </div>
-                <div className="crm-kpi-card">
-                  <div className="crm-kpi-label">Open Pipeline (Weighted)</div>
-                  <div className="crm-kpi-value">
-                    {formatCurrencyCents(forecast?.totals.weighted_pipeline_cents ?? liveWeightedCents, forecast?.currency ?? initialBoard.totals.currency)}
-                  </div>
-                  <div className="crm-kpi-sub crm-num">
-                    Raw: {formatCurrencyCents(forecast?.totals.pipeline_cents ?? liveRawCents, forecast?.currency ?? initialBoard.totals.currency)}
-                  </div>
-                </div>
-              </div>
-
-              <div className="crm-table-wrap">
-                <table className="crm-table">
-                  <thead>
-                    <tr>
-                      <th>Owner</th>
-                      <th style={{ textAlign: 'right' }}>Deals</th>
-                      <th style={{ textAlign: 'right' }}>Quota</th>
-                      <th style={{ textAlign: 'right' }}>Closed Won</th>
-                      <th style={{ textAlign: 'right' }}>Commit</th>
-                      <th style={{ textAlign: 'right' }}>Best Case</th>
-                      <th style={{ textAlign: 'right' }}>Commit Attainment</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(forecast?.reps ?? []).length === 0 ? (
-                      <tr>
-                        <td colSpan={7} className="crm-muted" style={{ textAlign: 'center', padding: '1rem' }}>
-                          No forecast rows in this quarter yet.
-                        </td>
-                      </tr>
-                    ) : (
-                      (forecast?.reps ?? []).map((rep) => (
-                        <tr key={rep.owner_id}>
-                          <td style={{ fontWeight: 600 }}>{rep.owner_id}</td>
-                          <td className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>{rep.deal_count}</td>
-                          <td className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                            {formatCurrencyCents(rep.quota_cents, forecast?.currency ?? 'USD')}
-                          </td>
-                          <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                            {formatCurrencyCents(rep.closed_won_cents, forecast?.currency ?? 'USD')}
-                          </td>
-                          <td className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                            {formatCurrencyCents(rep.commit_cents, forecast?.currency ?? 'USD')}
-                          </td>
-                          <td className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                            {formatCurrencyCents(rep.best_case_cents, forecast?.currency ?? 'USD')}
-                          </td>
-                          <td className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                            {rep.commit_attainment_bps !== null ? (
-                              <span
-                                className={`crm-pill crm-num ${
-                                  rep.commit_attainment_bps >= 10000
-                                    ? 'crm-pill-ok'
-                                    : rep.commit_attainment_bps < 7000
-                                      ? 'crm-pill-warn'
-                                      : ''
-                                }`}
-                              >
-                                {(rep.commit_attainment_bps / 100).toFixed(1)}%
-                              </span>
-                            ) : (
-                              <span className="crm-dim">—</span>
-                            )}
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-
-              {attribution.length > 0 && (
-                <div className="crm-card" style={{ padding: '1rem' }}>
-                  <div className="crm-kpi-label" style={{ marginBottom: '0.625rem' }}>
-                    Multi-Touch Channel Revenue Attribution
-                  </div>
-                  <div style={{ display: 'grid', gap: '0.5rem' }}>
-                    {attribution.map((row) => (
-                      <div
-                        key={row.channel}
-                        style={{
-                          display: 'flex',
-                          flexWrap: 'wrap',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '0.5rem 0.75rem',
-                          fontSize: '0.8125rem',
-                        }}
-                      >
-                        <span style={{ fontWeight: 600 }}>
-                          {formatHumanLabel(row.channel)}{' '}
-                          <span className="crm-dim crm-num" style={{ fontWeight: 400 }}>
-                            ({row.deal_count} deals, {row.touch_count} touches)
-                          </span>
-                        </span>
-                        <span className="crm-num" style={{ whiteSpace: 'nowrap' }}>
-                          Won <strong>{formatCurrencyCents(row.closed_won_credit_cents, forecast?.currency ?? 'USD')}</strong>, pipeline{' '}
-                          {formatCurrencyCents(row.open_pipeline_credit_cents, forecast?.currency ?? 'USD')}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+              {openDeals.filter(deal => deal.amount_cents != null && String(deal.currency ?? '').trim() === '').map(deal =>
+                <p key={String(deal.id)}>Board deal · {String(deal.title)} · {formatCurrencyCents(Number(deal.amount_cents), '')}</p>)}
+              {!!forecast.missing_fx_pairs?.length && <p role="alert">Incomplete forecast. Missing exchange rates for {forecast.missing_fx_pairs.join(', ')}.</p>}
+              <span className="crm-dim">Forecast by owner · All pipelines · {forecast.currency}</span>
+              <DataTable label="Forecast by owner" compactColumns={['owner','won','commit','best']} rows={reps} rowId={row => row.owner_id}
+                totals={forecastOwnerId ? undefined : {scope:'all', cells:{
+                  count:reps.every(rep => Number.isFinite(rep.deal_count)) ? reps.reduce((sum, rep) => sum + rep.deal_count, 0) : '—',
+                  quota:forecast.totals.quota_cents > 0 ? formatCurrencyCents(forecast.totals.quota_cents, forecast.currency) : 'No target set',
+                  won:formatCurrencyCents(forecast.totals.closed_won_cents, forecast.currency),
+                  commit:formatCurrencyCents(forecast.totals.commit_cents, forecast.currency),
+                  best:formatCurrencyCents(forecast.totals.best_case_cents, forecast.currency),
+                  share:forecastShare(forecast.totals),
+                }}}
+                columns={[
+                  {id:'owner', label:'Owner', phone:'primary', cell:row => forecastOwner(recordOwnerLabel(row.owner_id, row.owner_name || ownerNames.get(row.owner_id)))},
+                  {id:'count', label:'Deals closing', align:'right', phone:'extra', cell:row => row.deal_count ?? '—'},
+                  {id:'quota', label:'Target', phone:'extra', align:'right', cell:row => formatCurrencyCents(row.quota_cents, forecast.currency)},
+                  {id:'won', label:'Won', phone:'extra', align:'right', cell:row => formatCurrencyCents(row.closed_won_cents, forecast.currency)},
+                  {id:'commit', label:'Commit', phone:'extra', align:'right', cell:row => formatCurrencyCents(row.commit_cents, forecast.currency)},
+                  {id:'best', label:'Best case', phone:'extra', align:'right', cell:row => formatCurrencyCents(row.best_case_cents, forecast.currency)},
+                  {id:'share', label:'Won and commit, of target', phone:'state', width:'22%', cell:forecastShare},
+                ]}/>
+              {forecast.totals.manager_commit_cents != null && <span className="crm-dim">
+                Manager forecast {formatCurrencyCents(forecast.totals.manager_commit_cents, forecast.currency)}
+              </span>}
+              {followingQuarter && <Card aria-label={`Closing in ${followingQuarter.label}`}>
+                <CardHeader className="flex-row flex-wrap items-center justify-between">
+                  <CardTitle>Closing in {followingQuarter.label}</CardTitle>
+                  <span className="crm-dim">{pipelineName} · {closingNextQuarter.length} {closingNextQuarter.length === 1 ? 'deal' : 'deals'}
+                    {closingNextQuarter.length > 0 && <>, {pipelineSum(closingNextQuarter, 'amount_cents')}, expected {pipelineSum(closingNextQuarter, 'weighted_cents')}</>}
+                  </span>
+                </CardHeader>
+                <DataTable label="Deals closing next quarter" compactColumns={['title','stage','closes','amount']} rows={closingNextQuarter} rowId={row => String(row.id)}
+                  rowHref={row => `/records/deal/${encodeURIComponent(String(row.id))}`}
+                  LinkComponent={Link}
+                  columns={[
+                    {id:'title', label:'Deal', width:'36%', phone:'primary', cell:row => String(row.title)},
+                    {id:'stage', label:'Stage', phone:'secondary', cell:row => stageNameOf(String(row.stage_slug))},
+                    {id:'closes', label:'Closes', phone:'extra', cell:row => formatShortDate(String(row.close_date))},
+                    {id:'owner', label:'Owner', phone:'extra', cell:row => forecastOwner(recordOwnerLabel(row.owner_id, row.owner_name))},
+                    {id:'amount', label:'Amount', phone:'value', align:'right', cell:row => row.amount_cents == null ? '—' : formatCurrencyCents(Number(row.amount_cents), String(row.currency ?? ''))},
+                    {id:'expected', label:'Expected', phone:'extra', align:'right', cell:row => row.amount_cents == null || row.weighted_cents == null ? '—' : formatCurrencyCents(Number(row.weighted_cents), String(row.currency ?? ''))},
+                  ]}/>
+              </Card>}
             </>
           )}
         </div>
       ) : (
-        <div className="crm-pipeline-split">
-          <div className="crm-pipeline-split-list" role="listbox" aria-label="Pipeline deals">
-            {allDeals.map((deal) => {
-              const dealId = String(deal.id);
-              const dealTitle = String(deal.title ?? 'Untitled deal');
-              const companyName = deal.company_name ? String(deal.company_name).trim() : 'No company';
-              const stageSlug = String(deal.stage_slug ?? '');
-              const stageMeta = stageList.find((s) => s.slug === stageSlug);
-              const stageCategory = stageMeta?.stageCategory ?? 'open';
-              const probBps = Number(deal.probability_bps ?? stageMeta?.probabilityBps ?? 0);
-              const tone = stagePastelTone(stageCategory, probBps);
-              const avatar = brandAvatarMeta(companyName !== 'No company' ? companyName : dealTitle);
-              const amountCents = Number(deal.amount_cents ?? 0);
-              const daysInStage = Number(deal.days_in_stage ?? 0);
-              const isRotting = Boolean(deal.is_rotting);
-              const isSelected = activeSelectedDealId === dealId;
+        <DataTable label="Pipeline deals" compactColumns={['title', outcomePrompt ? 'stage' : 'days', 'owner', 'amount']} rows={listRows}
+          rowId={row => row.kind === 'stage' ? 'stage-' + String(row.column.stage.slug) : String(row.deal.id)}
+          columns={[
+            {id:'title', label:'Deal', phone:'primary', width:outcomePrompt ? '38%' : '28%', cell:row => {
+              if (row.kind === 'stage') return <><strong className="crm-stage-total">{String(row.column.stage.name)}</strong> <span className="crm-help">
+                {row.column.stage.probability_bps == null ? 'Chance unavailable' : percentFromBps(Number(row.column.stage.probability_bps)) + '% chance to win'}</span></>;
+              const id = String(row.deal.id);
+              const title = String(row.deal.title);
+              const name = String(row.deal.company_name || title);
+              return <button className="crm-card-title crm-table-name" title={name} aria-label={`Preview ${title}`}
+                data-kbd-active={activeKbdDealId === id ? 'true' : undefined}
+                onClick={() => {setSelectedDealId(id); setKbdDealId(id);}}>
+                <span>{name}</span>
+              </button>;
+            }, detail: row => row.kind === 'stage'
+              ? ''
+              : <>
+                  {row.deal.company_name ? String(row.deal.title) : ''}
+                  {outcomePrompt && Boolean(row.deal.is_rotting) && <span className="crm-stage-late">
+                    {stageAge(row.deal, '', row.column.stage.rotting_days, 'limit')}
+                  </span>}
+                </>},
+            ...(outcomePrompt ? [{
+              id:'stage', label:'Stage', phone:'secondary' as const,
+              cell:(row: PipelineListRow) => String(row.column.stage.name),
+            }] : []),
+            {id:'next', label:'Next step', phone:'extra', cell:row => row.kind === 'deal' &&
+              <span className="crm-name-line" title={nextStep(row.deal)}>{nextStep(row.deal)}</span>},
+            {id:'due', label:'Due', phone:'extra', cell:row => row.kind === 'deal' && nextStepDue(row.deal)},
+            {id:'days', label:'In this stage', phone:'extra', cell:row => row.kind === 'deal' &&
+              <span style={row.deal.is_rotting ? { color: 'var(--ds-danger)' } : undefined}>
+                {stageAge(row.deal, '', row.column.stage.rotting_days, 'limit')}
+              </span>},
+            {id:'date', label:'Closes', phone:'extra', cell:row => row.kind === 'deal' &&
+              formatShortDate(row.deal.close_date ? String(row.deal.close_date) : null)},
+            {id:'owner', label:'Owner', phone:'extra', cell:row => row.kind === 'deal' &&
+              <><Initials name={recordOwnerLabel(row.deal.owner_id, row.deal.owner_name)}/>{recordOwnerLabel(row.deal.owner_id, row.deal.owner_name)}</>},
+            {id:'amount', label:'Amount', phone:'value', align:'right', cell:row => row.kind === 'stage'
+              ? <strong className="crm-stage-total">{pipelineSum(row.column.deals, 'amount_cents')}</strong>
+              : row.deal.amount_cents == null ? 'No amount'
+              : formatCurrencyCents(Number(row.deal.amount_cents), String(row.deal.currency ?? ''))},
+          ]}/>
+      )}
 
-              return (
-                <button
-                  key={dealId}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  className="crm-pipeline-split-row"
-                  data-selected={isSelected ? 'true' : undefined}
-                  data-kbd-active={activeKbdDealId === dealId ? 'true' : undefined}
-                  onClick={() => {
-                    setSelectedDealId(dealId);
-                    setKbdDealId(dealId);
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', minWidth: 0, flex: 1 }}>
-                    <span
-                      className="crm-brand-avatar"
-                      style={{ backgroundColor: avatar.bg, color: avatar.fg }}
-                      aria-hidden="true"
-                    >
-                      {avatar.monogram}
-                    </span>
-                    <div style={{ display: 'grid', gap: '0.25rem', minWidth: 0, flex: 1 }}>
-                      <span
-                        style={{
-                          fontWeight: 600,
-                          fontSize: '0.8125rem',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {dealTitle}
-                      </span>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem', minWidth: 0 }}>
-                        <span
-                          className="crm-pastel-tag"
-                          data-tone={tone}
-                          style={{ fontSize: '0.6875rem', padding: '0.0625rem 0.4375rem' }}
-                        >
-                          {stageNameOf(stageSlug)}
-                        </span>
-                        <span
-                          className="crm-dim"
-                          style={{
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                            minWidth: 0,
-                          }}
-                        >
-                          {companyName}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                  <div style={{ display: 'grid', justifyItems: 'end', gap: '0.25rem', flexShrink: 0 }}>
-                    <span className="crm-num" style={{ fontWeight: 600, fontSize: '0.8125rem' }}>
-                      {formatCurrencyCents(amountCents, String(deal.currency ?? initialBoard.totals.currency))}
-                    </span>
-                    {isRotting ? (
-                      <span
-                        className="crm-pastel-tag crm-num"
-                        data-tone="rose"
-                        style={{ fontSize: '0.6875rem', padding: '0.0625rem 0.4375rem' }}
-                      >
-                        Rotting, {daysInStage}d
-                      </span>
-                    ) : stageCategory === 'lost' ? (
-                      <span
-                        className="crm-pastel-tag"
-                        data-tone="slate"
-                        style={{ fontSize: '0.6875rem', padding: '0.0625rem 0.4375rem' }}
-                      >
-                        Closed lost
-                      </span>
-                    ) : (
-                      <span
-                        className="crm-pastel-tag"
-                        data-tone="emerald"
-                        style={{ fontSize: '0.6875rem', padding: '0.0625rem 0.4375rem' }}
-                        title="Healthy deal momentum inside stage SLA"
-                      >
-                        ⚡ {stageCategory === 'won' ? 'Won' : 'Moving'}
-                      </span>
-                    )}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-
-          {selectedDeal && (() => {
+      {selectedDeal && !outcomePrompt && !createDealOpen && viewMode !== 'forecast' && (() => {
             const dealId = String(selectedDeal.id);
             const dealTitle = String(selectedDeal.title ?? 'Untitled deal');
             const companyName = selectedDeal.company_name ? String(selectedDeal.company_name).trim() : 'Unlinked company';
             const stageSlug = String(selectedDeal.stage_slug ?? '');
             const currentColIdx = columns.findIndex((c) => String(c.stage.slug) === stageSlug);
-            const currentCol = currentColIdx >= 0 ? columns[currentColIdx] : columns[0];
-            const nextCol =
-              currentColIdx >= 0 && currentColIdx + 1 < columns.length
-                ? columns[currentColIdx + 1]
-                : currentCol;
+            const currentCol = columns[currentColIdx];
+            const wonStage = columns.find(col => col.stage.stage_category === 'won' || col.stage.slug === 'closed_won')?.stage;
             const stageCategory = String(currentCol?.stage.stage_category ?? 'open');
-            const probBps = Number(selectedDeal.probability_bps ?? currentCol?.stage.probability_bps ?? 0);
-            const probPct = stageCategory === 'lost' ? 0 : Math.round(probBps / 100);
-            const currency = String(selectedDeal.currency ?? initialBoard.totals.currency);
+            const probability = selectedDeal.probability_bps ?? currentCol?.stage.probability_bps;
+            const probBps = Number(probability);
+            const probPct = stageCategory === 'lost' ? 0 : percentFromBps(probBps);
+            const currency = String(selectedDeal.currency ?? '');
             const amountCents = Number(selectedDeal.amount_cents ?? 0);
             const weightedCents = Number(selectedDeal.weighted_cents ?? Math.round((amountCents * probBps) / 10000));
             const closeDate = selectedDeal.close_date ? String(selectedDeal.close_date) : null;
             const daysInStage = Number(selectedDeal.days_in_stage ?? 0);
             const rottingSla = currentCol?.stage.rotting_days ? Number(currentCol.stage.rotting_days) : null;
-            const isRotting = Boolean(selectedDeal.is_rotting);
-            const ownerLabel = selectedDeal.owner_id ? String(selectedDeal.owner_id).trim() : 'unassigned';
+            const isRotting = typeof selectedDeal.is_rotting === 'boolean' ? selectedDeal.is_rotting
+              : (stageCategory === 'open' && selectedDeal.status === 'open' && rottingSla !== null && daysInStage >= rottingSla);
+            const ownerLabel = recordOwnerLabel(selectedDeal.owner_id, selectedDeal.owner_name);
             const linkedCount = Number(selectedDeal.linked_count ?? 0);
-            const avatar = brandAvatarMeta(companyName !== 'Unlinked company' ? companyName : dealTitle);
+            const health = computeDealHealthScore({
+              title:dealTitle, stageSlug, status:String(selectedDeal.status ?? 'open'), amountCents,
+              closeDate, daysInStage, rottingDays:rottingSla ?? 14, isRotting, committeeCount:linkedCount,
+            });
             const stageName = stageNameOf(stageSlug);
 
-            const targetStageObj = nextCol?.stage ?? currentCol?.stage;
-            const targetStageName = targetStageObj ? String(targetStageObj.name) : stageName;
-            const isNextDifferent = Boolean(targetStageObj && String(targetStageObj.slug) !== stageSlug);
-            const targetGate = ((targetStageObj?.stage_gate_json ?? {}) as {
-              required_fields?: string[];
-              required_link_roles?: string[];
-              rules?: Array<{ id?: string; field?: string; message?: string }>;
-              requires_approval?: boolean;
-            });
-            const reqFields = targetGate.required_fields ?? [];
-            const reqRoles = targetGate.required_link_roles ?? [];
-            const gateRules = targetGate.rules ?? [];
-            const requiresApproval = Boolean(targetGate.requires_approval);
-            const hasGateRules = reqFields.length > 0 || reqRoles.length > 0 || gateRules.length > 0 || requiresApproval;
-
-            const amountText = formatCurrencyCents(amountCents, currency);
-            const stakeholderPhrase =
-              linkedCount === 0
-                ? 'no linked buying committee stakeholders yet'
-                : `${linkedCount} linked buying committee ${linkedCount === 1 ? 'stakeholder' : 'stakeholders'}`;
-            const closePhrase = closeDate
-              ? `Target close is ${formatShortDate(closeDate)}`
-              : 'No target close date is set yet';
-            const slaPhrase = isRotting
-              ? `At ${daysInStage} days in ${stageName}${rottingSla ? ` (past the ${rottingSla}-day stage SLA)` : ''}, this deal is flagged as rotting and needs immediate re-engagement.`
-              : `Momentum is healthy at ${daysInStage} ${daysInStage === 1 ? 'day' : 'days'} in ${stageName}${rottingSla ? ` (inside the ${rottingSla}-day SLA)` : ''}.`;
-            const narrativeSummary = `${dealTitle} (${amountText}) with ${companyName} is currently in ${stageName} (${probPct}% probability), owned by ${ownerLabel} with ${stakeholderPhrase}. ${closePhrase}. ${slaPhrase}`;
-
+            const nextStage = currentCol && columns[currentColIdx + 1]?.stage;
+            const amountText = selectedDeal.amount_cents == null ? 'No amount' : formatCurrencyCents(amountCents, currency);
             return (
-              <section className="crm-pipeline-split-detail" aria-label={`Overview for ${dealTitle}`}>
-                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.75rem' }}>
-                  <div style={{ display: 'grid', gap: '0.375rem', minWidth: 0, flex: '1 1 16rem' }}>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                      <span className="crm-kpi-label">
-                        Overview
-                      </span>
-                      {isRotting ? (
-                        <span className="crm-pastel-tag crm-num" data-tone="rose">
-                          Rotting, {daysInStage}d{rottingSla ? ` / ${rottingSla}d SLA` : ''}
-                        </span>
-                      ) : (
-                        <span className="crm-pastel-tag" data-tone="emerald">
-                          ⚡ Healthy momentum
-                        </span>
-                      )}
-                    </div>
-                    <h2 style={{ margin: 0, fontSize: '1.125rem', fontWeight: 600, letterSpacing: '-0.015em', overflowWrap: 'anywhere' }}>
-                      {dealTitle}
-                    </h2>
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.8125rem', color: 'var(--ds-muted)' }}>
-                      <span
-                        className="crm-brand-avatar"
-                        style={{ backgroundColor: avatar.bg, color: avatar.fg }}
-                        aria-hidden="true"
-                      >
-                        {avatar.monogram}
-                      </span>
-                      <span>{companyName}</span>{' '}
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                        <User size={12} aria-hidden="true" /> {ownerLabel}
-                      </span>{' '}
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                        <Users size={12} aria-hidden="true" /> {linkedCount} {linkedCount === 1 ? 'stakeholder' : 'stakeholders'}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                    <CrmSelect
-                      ariaLabel={`Change stage for ${dealTitle}`}
-                      size="sm"
-                      align="right"
-                      disabled={busyDealId === dealId}
-                      value={stageSlug}
-                      options={stageSelectOptions}
-                      style={{ fontWeight: 500, minWidth: '9.5rem' }}
-                      onChange={(val) => handleStageChange(selectedDeal, val)}
-                    />
-                    <Link href={`/records/deal/${encodeURIComponent(dealId)}`} className="crm-btn crm-btn-sm">
-                      Open Deal 360 →
-                    </Link>
-                  </div>
+              <SidePanel title={[selectedDeal.company_name, dealTitle].filter(Boolean).join(', ')} recordKey={dealId} onClose={() => setSelectedDealId(null)}
+                footer={<div className="crm-panel-buttons">
+                  <Link href={`/records/deal/${encodeURIComponent(dealId)}`} className="crm-btn crm-btn-primary crm-preview-open">Open deal</Link>
+                  <DealOutcomeButton deal={selectedDeal} onOpen={outcome => setOutcomePrompt({
+                    dealId, dealTitle: [selectedDeal.company_name, dealTitle].filter(Boolean).join(', '),
+                    amount: amountText, defaultOutcome: outcome,
+                    existingCustomFields: selectedDeal.custom_fields as Record<string, unknown> | undefined,
+                  })}/>
+                  <Button variant="secondary" onClick={() => dispatchRevenueAgentAsk({
+                    question:`Review ${dealTitle} and suggest the next step.`, routeContext:'/pipeline',
+                    recordObjectSlug:'deal',recordId:dealId,recordTitle:dealTitle,
+                  })}>Ask</Button>
+                </div>}>
+                <div className="crm-list-controls crm-deal-preview">
+                  <strong>{amountText}</strong>
+                  <span className="crm-help">Expected {selectedDeal.amount_cents == null || (probability == null && selectedDeal.weighted_cents == null) ? 'unavailable' : formatCurrencyCents(weightedCents, currency)}, {probability == null ? 'chance unavailable' : probPct + '% chance to win'}</span>
+                  <span style={{color:isRotting ? 'var(--ds-danger)' : undefined}}>
+                    {isRotting && '● '}{stageAge(selectedDeal, stageName, rottingSla, 'limit')}
+                    {!isRotting && rottingSla != null && ` · limit ${rottingSla} days`}
+                  </span>
+                  <dl className="crm-plain-facts crm-bordered">
+                    <dt>Owner</dt><dd>{ownerLabel}</dd>
+                    <dt>Closes</dt><dd>{closeDate ? formatShortDate(closeDate) : 'No date set'}</dd>
+                    <dt>Contact</dt><dd><DealContacts key={dealId} id={dealId}/></dd>
+                    <dt>Next step</dt><dd>{nextStep(selectedDeal)}</dd>
+                    <dt>Last contact</dt><dd>{selectedDeal.last_contacted_at ? formatShortDate(String(selectedDeal.last_contacted_at)) : 'Not known'}</dd>
+                  </dl>
+                  <Card>
+                    <CardHeader><CardTitle>Before it can be won</CardTitle></CardHeader>
+                    <CardContent><StageChecklist stage={wonStage} deal={selectedDeal}/></CardContent>
+                  </Card>
+                  <Disclosure summary="More">
+                    <p>Deal health · {health.label} · {health.topCue.replaceAll('SLA', 'limit')}</p>
+                    {nextStage && nextStage !== wonStage && <>
+                      <h4>Before it can move to {String(nextStage.name)}</h4>
+                      <StageChecklist stage={nextStage} deal={selectedDeal}/>
+                    </>}
+                    <CrmSelect ariaLabel={`Change stage for ${dealTitle}`} value={stageSlug} options={stageSelectOptions}
+                      disabled={busyDealId === dealId} onChange={val => handleStageChange(selectedDeal,val)} />
+                    {isRotting && <StaleDealRescueButton dealId={dealId} dealTitle={dealTitle} compact />}
+                  </Disclosure>
                 </div>
-
-                {/* Clean 3-stat strip */}
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(9rem, 1fr))',
-                    gap: '0.75rem',
-                    paddingBlock: '0.875rem',
-                    borderTop: '1px solid var(--ds-line)',
-                    borderBottom: '1px solid var(--ds-line)',
-                  }}
-                >
-                  <div style={{ display: 'grid', gap: '0.1875rem' }}>
-                    <span className="crm-kpi-label">Amount</span>
-                    <span className="crm-num" style={{ fontSize: '1.125rem', fontWeight: 600 }}>
-                      {amountText}
-                    </span>
-                    <span className="crm-dim">{currency} gross value</span>
-                  </div>
-                  <div style={{ display: 'grid', gap: '0.1875rem' }}>
-                    <span className="crm-kpi-label">Weighted ({probPct}%)</span>
-                    <span className="crm-num" style={{ fontSize: '1.125rem', fontWeight: 600 }}>
-                      {formatCurrencyCents(weightedCents, currency)}
-                    </span>
-                    <span className="crm-dim">{stageName} probability</span>
-                  </div>
-                  <div style={{ display: 'grid', gap: '0.1875rem' }}>
-                    <span className="crm-kpi-label">Close date &amp; Days in stage</span>
-                    <span className="crm-num" style={{ fontSize: '1.125rem', fontWeight: 600 }}>
-                      {closeDate ? formatShortDate(closeDate) : 'Unset'}
-                    </span>
-                    <span className="crm-dim crm-num">
-                      {daysInStage}d in stage{rottingSla ? `, ${rottingSla}d SLA` : ''}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Narrative Summary */}
-                <div style={{ display: 'grid', gap: '0.375rem' }}>
-                  <h3 style={{ margin: 0, fontSize: '0.8125rem', fontWeight: 600 }}>Summary</h3>
-                  <p style={{ margin: 0, fontSize: '0.875rem', lineHeight: 1.55, color: 'var(--ds-foreground)' }}>
-                    {narrativeSummary}
-                  </p>
-                </div>
-
-                {/* Stage-Gate Readiness */}
-                <div
-                  style={{
-                    display: 'grid',
-                    gap: '0.625rem',
-                    paddingTop: '0.875rem',
-                    borderTop: '1px solid var(--ds-line)',
-                  }}
-                >
-                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                      {requiresApproval ? (
-                        <Lock size={14} style={{ color: 'var(--ds-warning)' }} aria-hidden="true" />
-                      ) : (
-                        <ShieldCheck size={14} style={{ color: 'var(--ds-success)' }} aria-hidden="true" />
-                      )}
-                      <h3 style={{ margin: 0, fontSize: '0.8125rem', fontWeight: 600 }}>
-                        Stage-Gate Readiness {isNextDifferent ? `for ${targetStageName}` : `(${targetStageName})`}
-                      </h3>
-                    </div>
-                    <span className="crm-pastel-tag" data-tone={requiresApproval ? 'amber' : 'emerald'}>
-                      {requiresApproval ? 'Action Ledger approval required' : 'Auto-eligible entry'}
-                    </span>
-                  </div>
-
-                  {!hasGateRules ? (
-                    <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-                      No extra entry restrictions configured for {targetStageName}. Ready to advance when confirmed.
-                    </p>
-                  ) : (
-                    <div style={{ display: 'grid', gap: '0.375rem', fontSize: '0.8125rem' }}>
-                      {reqFields.map((field) => {
-                        const ok = isDealFieldSatisfied(selectedDeal, field);
-                        const label = field === 'amount_cents' ? 'Deal amount' : formatHumanLabel(field);
-                        return (
-                          <div key={field} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                            <span>Required field: <strong>{label}</strong></span>
-                            <span className="crm-pastel-tag" data-tone={ok ? 'emerald' : 'rose'}>
-                              {ok ? 'Ready' : 'Missing'}
-                            </span>
-                          </div>
-                        );
-                      })}
-                      {reqRoles.map((role) => {
-                        const ok = linkedCount > 0;
-                        return (
-                          <div key={role} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                            <span>Required stakeholder role: <strong>{formatHumanLabel(role)}</strong></span>
-                            <span className="crm-pastel-tag" data-tone={ok ? 'blue' : 'amber'}>
-                              {ok ? `${linkedCount} linked` : 'Needs link'}
-                            </span>
-                          </div>
-                        );
-                      })}
-                      {gateRules.map((rule, idx) => (
-                        <div key={rule.id ?? idx} className="crm-muted" style={{ fontSize: '0.75rem' }}>
-                          Rule: {rule.message ?? formatHumanLabel(rule.id ?? 'gate_rule')}
-                        </div>
-                      ))}
-                      {requiresApproval && (
-                        <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
-                          Entering {targetStageName} triggers an audited Action Ledger approval before advancing.
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', marginTop: '0.25rem' }}>
-                    <button
-                      type="button"
-                      className="crm-btn crm-btn-primary crm-btn-sm"
-                      onClick={() =>
-                        dispatchRevenueAgentAsk({
-                          question: `Review deal "${dealTitle}" (${amountText}, ${stageName}) for stage-gate readiness, risks, and the highest-leverage next step.`,
-                          routeContext: '/pipeline',
-                          recordObjectSlug: 'deal',
-                          recordId: dealId,
-                          recordTitle: dealTitle,
-                        })
-                      }
-                    >
-                      <MessageSquare size={13} aria-hidden="true" /> Ask Agent
-                    </button>
-                    {isRotting && (
-                      <StaleDealRescueButton
-                        dealId={dealId}
-                        dealTitle={dealTitle}
-                        compact
-                      />
-                    )}
-                    <Link href={`/records/deal/${encodeURIComponent(dealId)}`} className="crm-btn crm-btn-ghost crm-btn-sm">
-                      Inspect timeline →
-                    </Link>
-                  </div>
-                </div>
-              </section>
+              </SidePanel>
             );
           })()}
-        </div>
-      )}
-
-      {allDeals.length > 0 && (viewMode === 'board' || viewMode === 'list') && (
-        <div
-          className="crm-dim crm-kbd-hint-bar"
-          aria-label="Keyboard shortcuts"
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            gap: '0.5rem 0.75rem',
-            paddingTop: '0.25rem',
-            fontSize: '0.75rem',
-          }}
-        >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3125rem' }}>
-            <span className="crm-kbd-pair">
-              <kbd className="crm-kbd">J</kbd>
-              <kbd className="crm-kbd">K</kbd>
-            </span>
-            <span>move</span>
-          </span>{' '}
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3125rem' }}>
-            <kbd className="crm-kbd">Enter</kbd>
-            <span>open</span>
-          </span>{' '}
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3125rem' }}>
-            <span className="crm-kbd-pair">
-              <kbd className="crm-kbd">1</kbd>
-              <kbd className="crm-kbd">2</kbd>
-              <kbd className="crm-kbd">3</kbd>
-            </span>
-            <span>view</span>
-          </span>{' '}
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3125rem' }}>
-            <kbd className="crm-kbd">C</kbd>
-            <span>new deal</span>
-          </span>
-        </div>
-      )}
 
       <CreateRecordDialog
         open={createDealOpen}
         initialObjectSlug="deal"
-        allowSwitchObject={false}
+        ownerOptions={ownerOptions}
         defaultPipelineSlug={String(initialBoard.pipeline.slug)}
         pipelineStages={dialogStageList}
         onClose={() => {
           setCreateDealOpen(false);
           setCreateTargetStage(null);
         }}
-        onCreated={(_slug, rec) => {
+        onCreated={(slug, rec) => {
+          if (slug !== "deal") return;
           const targetStage = String(rec.stage_slug ?? stageList[0]?.slug ?? 'qualification');
           const targetMeta = stageList.find((s) => s.slug === targetStage);
           const amt = Number(rec.amount_cents ?? 0);
@@ -2266,8 +1503,6 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                 ...col,
                 deals: nextDeals,
                 dealCount: nextDeals.length,
-                rawCents: col.rawCents + amt,
-                weightedCents: col.weightedCents + weighted,
               };
             }),
           );
@@ -2297,6 +1532,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
           open={Boolean(outcomePrompt)}
           dealId={outcomePrompt.dealId}
           dealTitle={outcomePrompt.dealTitle}
+          amount={outcomePrompt.amount}
           defaultOutcome={outcomePrompt.defaultOutcome}
           existingCustomFields={outcomePrompt.existingCustomFields}
           onClose={() => setOutcomePrompt(null)}

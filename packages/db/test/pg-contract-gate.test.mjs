@@ -271,10 +271,10 @@ describe(
           AND c.relkind IN ('r', 'p')
         ORDER BY c.relname
       `);
-      assert.ok(tablesRes.rows.length >= 90, `expected >= 90 public tables (89 tenant + ledger), found ${tablesRes.rows.length}`);
+      assert.ok(tablesRes.rows.length >= 92, `expected >= 92 public tables (91 tenant + ledger), found ${tablesRes.rows.length}`);
 
       const tenantTables = tablesRes.rows.filter((r) => r.tablename !== 'crm_schema_migrations');
-      assert.ok(tenantTables.length >= 89, `expected >= 89 tenant tables, found ${tenantTables.length}`);
+      assert.ok(tenantTables.length >= 91, `expected >= 91 tenant tables, found ${tenantTables.length}`);
 
       const missingRls = tenantTables
         .filter((r) => !r.relrowsecurity || !r.relforcerowsecurity)
@@ -687,7 +687,7 @@ describe(
           null,
         );
 
-        // Adopt pre-ledger DB and apply 0024 + setup-app-role.sql.
+        // Adopt pre-ledger DB and apply 0024 onward + setup-app-role.sql.
         await applyCrmMigrations(prePool, { appRole: preRole, appPassword });
 
         const adoptedRows = (

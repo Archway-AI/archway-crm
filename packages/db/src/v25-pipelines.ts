@@ -15,9 +15,17 @@ import {
 } from '@archwayai/crm-contracts';
 import { initKernel, type GateViolation, type StageGateSpec } from '@archwayai/crm-kernel-wasm';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
-import { CrmDomainError, type ActorContext, type CrmRepository } from './repository.js';
+import { CrmDomainError, type ActorContext, type BeforeRecordCommit, type CrmRepository } from './repository.js';
 
 const ORG_LEVEL_AUDIT_ID = '00000000-0000-0000-0000-000000000000';
+
+export type DealPipelineTransfer = {
+  deal: Record<string, unknown>;
+  from_pipeline_slug: string;
+  from_stage_slug: string;
+  to_pipeline_slug: string;
+  to_stage_slug: string;
+};
 
 export interface PipelineStageRecord {
   id: string;
@@ -1053,17 +1061,11 @@ export class CrmPipelineAdminRepository {
     dealId: string,
     targetPipelineSlug: string,
     targetStageSlug: string,
-    opts: { hasApprovalWarrant?: boolean; notes?: string } = {},
-  ): Promise<{
-    deal: Record<string, unknown>;
-    from_pipeline_slug: string;
-    from_stage_slug: string;
-    to_pipeline_slug: string;
-    to_stage_slug: string;
-  }> {
+    opts: { hasApprovalWarrant?: boolean; notes?: string; beforeCommit?: BeforeRecordCommit<DealPipelineTransfer> } = {},
+  ): Promise<DealPipelineTransfer> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const dealRes = await client.query<Record<string, unknown>>(
-        `SELECT * FROM public.crm_deals WHERE id = $1::uuid AND archived_at IS NULL LIMIT 1`,
+        `SELECT * FROM public.crm_deals WHERE id = $1::uuid AND archived_at IS NULL LIMIT 1 FOR NO KEY UPDATE`,
         [dealId],
       );
       const existingDeal = dealRes.rows[0];
@@ -1187,13 +1189,15 @@ export class CrmPipelineAdminRepository {
         [ctx.orgId, dealId, summary, ctx.actorKind, ctx.actorId],
       );
 
-      return {
+      const transfer = {
         deal: updatedDeal,
         from_pipeline_slug: fromPipeline,
         from_stage_slug: fromStage,
         to_pipeline_slug: targetPipelineSlug,
         to_stage_slug: targetStageSlug,
       };
+      await opts.beforeCommit?.(client, transfer);
+      return transfer;
     });
   }
 }

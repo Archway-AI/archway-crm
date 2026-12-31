@@ -43,22 +43,38 @@ export class CrmPhase4Repository {
   ): Promise<{ snapshotDate: string; capturedDeals: number }> {
     const dateStr = snapshotDate ?? new Date().toISOString().slice(0, 10);
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      // Serialize saves for one organization and date. A separate statement lets the
+      // subsequent READ COMMITTED query see a concurrent capture after waiting.
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('crm_pipeline_snapshots:' || public.archway_org_id()),
+                                      $1::date - DATE '2000-01-01')`,
+        [dateStr],
+      );
       const res = await client.query<{ cnt: string }>(
         `WITH upserted AS (
            INSERT INTO public.crm_pipeline_snapshots
-             (org_id, snapshot_date, pipeline_slug, deal_id, title, stage_slug, status, amount_cents, currency, probability_bps)
+             (org_id, snapshot_date, pipeline_slug, deal_id, title, stage_slug, status, amount_cents, currency, probability_bps, captured_at)
            SELECT
-             org_id, $1::date, pipeline_slug, id, title, stage_slug, status, amount_cents, currency, probability_bps
+             org_id, $1::date, pipeline_slug, id, title, stage_slug, status, amount_cents, currency, probability_bps, statement_timestamp()
            FROM public.crm_deals
            WHERE archived_at IS NULL
            ON CONFLICT (org_id, snapshot_date, deal_id) DO UPDATE SET
              title = EXCLUDED.title,
+             pipeline_slug = EXCLUDED.pipeline_slug,
+             currency = EXCLUDED.currency,
              stage_slug = EXCLUDED.stage_slug,
              status = EXCLUDED.status,
              amount_cents = EXCLUDED.amount_cents,
              probability_bps = EXCLUDED.probability_bps,
-             captured_at = now()
-           RETURNING id
+             captured_at = EXCLUDED.captured_at,
+             superseded_at = NULL
+           RETURNING deal_id
+         ), superseded AS (
+           UPDATE public.crm_pipeline_snapshots s
+           SET superseded_at = statement_timestamp()
+           WHERE s.snapshot_date = $1::date
+             AND s.superseded_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM upserted u WHERE u.deal_id = s.deal_id)
          )
          SELECT COUNT(*)::text AS cnt FROM upserted`,
         [dateStr],
@@ -96,27 +112,26 @@ export class CrmPhase4Repository {
       orgId,
       `SELECT deal_id, pipeline_slug, stage_slug, status, amount_cents::text, probability_bps, title, currency
        FROM public.crm_pipeline_snapshots
-       WHERE snapshot_date = $1::date
+       WHERE snapshot_date = $1::date AND superseded_at IS NULL
        ORDER BY deal_id ASC`,
       [snapshotDate],
     );
     return res.rows.map((r) => ({ ...r, amount_cents: Number(r.amount_cents) }));
   }
 
-  async exportSnapshotsNdjson(orgId: string, limit = 5000): Promise<string> {
+  async listSnapshotExportRows(orgId: string, limit = 5000): Promise<Record<string, unknown>[]> {
     const res = await withOrgReadQuery<Record<string, unknown>>(
       this.pool,
       orgId,
       `SELECT snapshot_date::text, pipeline_slug, deal_id, title, stage_slug, status,
               amount_cents::text, currency, probability_bps, captured_at
        FROM public.crm_pipeline_snapshots
+       WHERE superseded_at IS NULL
        ORDER BY snapshot_date DESC, deal_id ASC
        LIMIT $1`,
       [Math.min(limit, 25000)],
     );
-    return res.rows
-      .map((r) => JSON.stringify({ ...r, amount_cents: Number(r.amount_cents) }))
-      .join('\n');
+    return res.rows.map((r) => ({ ...r, amount_cents: Number(r.amount_cents) }));
   }
 
   // =========================================================================

@@ -137,3 +137,35 @@ describe('@archwayai/crm-workers Buyer Reply-Intent Classifier', () => {
     assert.equal(fallbackOut.classification.intent, 'pricing_objection');
   });
 });
+
+describe('Buyer instructions versus quoted history', () => {
+  const input = { fromEmail: 'buyer@example.com', subject: 'Re: Offer' };
+  for (const bodyText of [
+    'Please send the quote.\n> To unsubscribe click here',
+    'Send terms.\nOn Tuesday, Sales wrote:\nPlease unsubscribe',
+    'Send terms.\n-----Original Message-----\nRemove me',
+    'Please do not unsubscribe me.',
+    'I don’t want to opt out.',
+    'Please send a quote.\nTo unsubscribe click here',
+    'The unsubscribe link is broken.',
+    'I no longer want to unsubscribe.',
+    'I changed my mind about opting out.',
+    'Click here to unsubscribe.',
+  ]) {
+    it('leaves consent alone for ' + JSON.stringify(bodyText), () => {
+      assert.notEqual(classifyBuyerReplyIntent({ ...input, bodyText }).intent, 'unsubscribe_optout');
+    });
+  }
+  for (const bodyText of ['Unsubscribe', 'I am writing to unsubscribe.', 'Please opt out', 'No thanks, remove me from your list.',
+    'Do not contact me.\n> Please send a quote.', 'Please stop emailing me', 'Could you take me off this list?']) {
+    it('recognizes ' + JSON.stringify(bodyText), () => {
+      assert.equal(classifyBuyerReplyIntent({ ...input, bodyText }).intent, 'unsubscribe_optout');
+    });
+  }
+  it('does not allow a model to infer withdrawal from a quoted footer', async () => {
+    const ai = { completeJson: async () => ({ json: { intent: 'unsubscribe_optout' } }) };
+    const result = await classifyBuyerReplyWithAi(ai, { ...input, bodyText: 'Send quote.\n> Unsubscribe' });
+    assert.notEqual(result.classification.intent, 'unsubscribe_optout');
+    assert.equal(result.aiMeta.usedLlm, false);
+  });
+});

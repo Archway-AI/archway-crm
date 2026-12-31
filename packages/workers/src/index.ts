@@ -1,3 +1,4 @@
+import { prepareMailboxMessage } from './reply-intent.js';
 import type { Pool } from 'pg';
 import { parseCsvRecords } from '@archwayai/crm-contracts';
 import {
@@ -5,6 +6,7 @@ import {
   CrmOAuthVaultRepository,
   CrmPhase2Repository,
   CrmRepository,
+  openSequenceRuns,
   withOrgReadQuery,
   withOrgTx,
   type ActorContext,
@@ -20,8 +22,9 @@ import {
   type RepMailboxAdapter,
   type RepMailboxProvider,
 } from '@archwayai/crm-mail';
+import { publicCadenceRun } from './cadence-view.js';
 import type { CrmAiClient } from './ai-gateway.js';
-import { sendViaSealedImapSmtp, syncSealedImapMailbox } from './imap-runtime.js';
+import { prepareSealedImapSmtpSend, syncSealedImapMailbox } from './imap-runtime.js';
 
 export const CRM_TEMPORAL_TASK_QUEUE = 'archway-crm-workers' as const;
 
@@ -260,7 +263,7 @@ export async function runOrgMailboxSyncSweep(
             selfAddresses: [String(mb.email_address)],
           },
         );
-        const redacted = syncOut.messages.map((m) => applyPrivacyTier(m, tier));
+        const redacted = syncOut.messages.map((m) => prepareMailboxMessage(m, tier));
         const ingested = await deps.phase2.ingestMailboxMessages(actor, String(mb.id), redacted, syncOut.nextCursor);
         messagesSynced += ingested.syncedCount;
         deduplicated += ingested.deduplicatedCount;
@@ -278,7 +281,7 @@ export async function runOrgMailboxSyncSweep(
     if ((provider === 'gmail' || provider === 'm365') && !accessToken) continue;
     mailboxesPolled += 1;
     const syncOut = await adapter.sync((mb.cursor_json as Record<string, unknown>) ?? {}, { accessToken });
-    const redacted = syncOut.messages.map((m) => applyPrivacyTier(m, tier));
+    const redacted = syncOut.messages.map((m) => prepareMailboxMessage(m, tier));
     const ingested = await deps.phase2.ingestMailboxMessages(actor, String(mb.id), redacted, syncOut.nextCursor);
     messagesSynced += ingested.syncedCount;
     deduplicated += ingested.deduplicatedCount;
@@ -326,6 +329,14 @@ export async function enrollRepCadence(
     throw new CrmDomainError(422, 'EMPTY_CADENCE', 'Cadence requires at least one step');
   }
   return withOrgTx(deps.pool, ctx.orgId, async (client) => {
+    const open = await openSequenceRuns(client, ctx.orgId, [input.person_id], input.cadence_slug, 'enroll');
+    if (open.some(row => row.legacy_alias_ambiguous)) {
+      throw new CrmDomainError(409, 'CADENCE_LEGACY_ALIAS_AMBIGUOUS',
+        'Multiple saved sequences match an open historical enrollment. Ask an administrator to reconcile it before retrying.');
+    }
+    if (open.length) {
+      throw new CrmDomainError(409, 'ALREADY_ENROLLED', 'This person is already in the sequence.');
+    }
     const firstDelay = input.steps[0]?.delay_hours ?? 0;
     const res = await client.query<Record<string, unknown>>(
       `INSERT INTO public.crm_cadence_runs
@@ -344,7 +355,7 @@ export async function enrollRepCadence(
         ctx.actorId,
       ],
     );
-    return res.rows[0]!;
+    return publicCadenceRun(res.rows[0]!);
   });
 }
 
@@ -361,14 +372,22 @@ export async function listCadenceRuns(
      ORDER BY r.started_at DESC
      LIMIT 100`,
   );
-  return res.rows;
+  return res.rows.map(publicCadenceRun);
 }
 
 export async function advanceRepCadenceStep(
   deps: CrmWorkerDeps,
   ctx: ActorContext,
   cadenceRunId: string,
-  opts: { hasApprovalWarrant?: boolean; now?: Date; env?: Record<string, string | undefined> } = {},
+  opts: {
+    hasApprovalWarrant?: boolean;
+    now?: Date;
+    env?: Record<string, string | undefined>;
+    /** Recheck the worker's due list. Explicit manual advances may run early. */
+    scheduled?: boolean;
+    /** Stop checks only, even if a concurrent manual advance changed the selected step. */
+    approvalCheckOnly?: boolean;
+  } = {},
 ): Promise<{
   cadenceRunId: string;
   outcome:
@@ -390,7 +409,8 @@ export async function advanceRepCadenceStep(
 
   const snapshot = await withOrgTx(deps.pool, ctx.orgId, async (client) => {
     const runRes = await client.query<Record<string, unknown>>(
-      `SELECT * FROM public.crm_cadence_runs WHERE id = $1`,
+      `SELECT *, (next_run_at IS NULL OR next_run_at <= now()) AS is_due
+       FROM public.crm_cadence_runs WHERE id = $1`,
       [cadenceRunId],
     );
     const run = runRes.rows[0];
@@ -416,9 +436,7 @@ export async function advanceRepCadenceStep(
       [run.person_id],
     );
     const person = personRes.rows[0];
-    if (!person || !person.primary_email_norm) {
-      throw new CrmDomainError(422, 'MISSING_EMAIL', 'Person has no normalized email address');
-    }
+    if (!person) throw new CrmDomainError(404, 'PERSON_NOT_FOUND', 'Cadence recipient no longer exists');
 
     // Stop Condition 1: Inbound reply received after cadence started
     const replyRes = await client.query<{ id: string }>(
@@ -480,34 +498,33 @@ export async function advanceRepCadenceStep(
   });
 
   const { run, person, hasInboundReply, dealClosed, isExistingCustomer, hasOpenCriticalSupport } = snapshot;
-  if (run.status !== 'active') {
+  if (run.status !== 'active' || (opts.scheduled && !run.is_due)) {
     return { cadenceRunId, outcome: 'noop' };
   }
 
+  const stepIdx = Number(run.current_step ?? 0);
   const markStopped = async (
     status: 'stopped_reply' | 'stopped_consent' | 'stopped_deal_closed',
     reason: string,
   ) => {
-    await withOrgTx(deps.pool, ctx.orgId, async (client) => {
-      await client.query(
-        `UPDATE public.crm_cadence_runs SET status = $2, stopped_reason = $3, updated_at = now() WHERE id = $1`,
-        [cadenceRunId, status, reason],
-      );
-    });
-    return { cadenceRunId, outcome: status };
+    const result = await withOrgTx(deps.pool, ctx.orgId, client => client.query(
+      `UPDATE public.crm_cadence_runs SET status = $2, stopped_reason = $3, updated_at = now()
+       WHERE id = $1 AND status = 'active' AND current_step = $4`,
+      [cadenceRunId, status, reason, stepIdx],
+    ));
+    return { cadenceRunId, outcome: result.rowCount ? status : 'noop' as const };
   };
 
   const markPausedForEligibility = async (
     outcome: 'paused_outbound_interlock' | 'paused_existing_customer' | 'paused_support_escalation',
     reason: string,
   ) => {
-    await withOrgTx(deps.pool, ctx.orgId, async (client) => {
-      await client.query(
-        `UPDATE public.crm_cadence_runs SET status = 'paused', stopped_reason = $2, updated_at = now() WHERE id = $1`,
-        [cadenceRunId, reason],
-      );
-    });
-    return { cadenceRunId, outcome };
+    const result = await withOrgTx(deps.pool, ctx.orgId, client => client.query(
+      `UPDATE public.crm_cadence_runs SET status = 'paused', stopped_reason = $2, updated_at = now()
+       WHERE id = $1 AND status = 'active' AND current_step = $3`,
+      [cadenceRunId, reason, stepIdx],
+    ));
+    return { cadenceRunId, outcome: result.rowCount ? outcome : 'noop' as const };
   };
 
   // Enforce fail-closed outbound interlock + stop & commercial eligibility checks BEFORE sending anything
@@ -540,16 +557,17 @@ export async function advanceRepCadenceStep(
   }
 
   const steps = (run.steps_json as CadenceStepSpec[]) ?? [];
-  const stepIdx = Number(run.current_step ?? 0);
   const step = steps[stepIdx];
+  if (opts.approvalCheckOnly) {
+    return { cadenceRunId, outcome: step?.requires_approval ? 'awaiting_approval' : 'noop' };
+  }
   if (!step) {
-    await withOrgTx(deps.pool, ctx.orgId, async (client) => {
-      await client.query(
-        `UPDATE public.crm_cadence_runs SET status = 'completed', updated_at = now() WHERE id = $1`,
-        [cadenceRunId],
-      );
-    });
-    return { cadenceRunId, outcome: 'completed' };
+    const result = await withOrgTx(deps.pool, ctx.orgId, client => client.query(
+      `UPDATE public.crm_cadence_runs SET status = 'completed', updated_at = now()
+       WHERE id = $1 AND status = 'active' AND current_step = $2`,
+      [cadenceRunId, stepIdx],
+    ));
+    return { cadenceRunId, outcome: result.rowCount ? 'completed' : 'noop' };
   }
 
   if (step.requires_approval && !opts.hasApprovalWarrant) {
@@ -557,8 +575,12 @@ export async function advanceRepCadenceStep(
   }
 
   const mailboxId = String(run.mailbox_id);
-  const toEmail = person.primary_email_norm!;
+  const toEmail = person.primary_email_norm;
+  if (!toEmail) throw new CrmDomainError(422, 'MISSING_EMAIL', 'Person has no normalized email address');
   const state = await deps.phase2.getRecipientConsentAndDailyCount(ctx, mailboxId, toEmail);
+  if (state.recipientConsentState === 'withdrawn') {
+    return markStopped('stopped_consent', 'Recipient withdrew consent');
+  }
   try {
     enforceRepSendPolicy({
       dailySentCount: state.dailySentCount,
@@ -569,13 +591,12 @@ export async function advanceRepCadenceStep(
   } catch (err) {
     if (err instanceof MailPolicyError && err.code === 'DAILY_SEND_CAP_REACHED') {
       // Defer cleanly by 12 hours instead of failing hard
-      await withOrgTx(deps.pool, ctx.orgId, async (client) => {
-        await client.query(
-          `UPDATE public.crm_cadence_runs SET next_run_at = $2::timestamptz + interval '12 hours', updated_at = now() WHERE id = $1`,
-          [cadenceRunId, now.toISOString()],
-        );
-      });
-      return { cadenceRunId, outcome: 'deferred_daily_cap' };
+      const result = await withOrgTx(deps.pool, ctx.orgId, client => client.query(
+        `UPDATE public.crm_cadence_runs SET next_run_at = $2::timestamptz + interval '12 hours', updated_at = now()
+         WHERE id = $1 AND status = 'active' AND current_step = $3`,
+        [cadenceRunId, now.toISOString(), stepIdx],
+      ));
+      return { cadenceRunId, outcome: result.rowCount ? 'deferred_daily_cap' : 'noop' };
     }
     throw err;
   }
@@ -596,15 +617,63 @@ export async function advanceRepCadenceStep(
   const renderedBody = renderVars(step.body_text);
 
   const provider = String(state.mailbox.provider) as RepMailboxProvider;
-  const idempotencyKey = `cadence_${cadenceRunId}_step_${stepIdx}`;
-  let externalMessageId = `cadence_sbx_${idempotencyKey}`;
-  if (deps.shadow?.enabled) {
-    if (provider === 'bcc') {
+  const accessToken =
+    !deps.shadow?.enabled && deps.adapters?.[provider] && state.mailbox.connect_binding_ref && deps.resolveConnectToken
+      ? await deps.resolveConnectToken(String(state.mailbox.connect_binding_ref), ctx.orgId)
+      : undefined;
+
+  const sealedSend =
+    !deps.shadow?.enabled && provider === 'imap_smtp' && !deps.adapters?.imap_smtp &&
+    state.mailbox.connect_binding_ref && deps.vaultMasterKey
+      ? await prepareSealedImapSmtpSend(
+          { vault: new CrmOAuthVaultRepository(deps.pool), vaultMasterKey: deps.vaultMasterKey },
+          { orgId: ctx.orgId, bindingRef: String(state.mailbox.connect_binding_ref) },
+        )
+      : undefined;
+
+  const adapter = accessToken || provider === 'imap_smtp' ? deps.adapters?.[provider] : undefined;
+  const transport = deps.shadow?.enabled ? 'shadow' : sealedSend || adapter ? 'adapter' : 'sandbox';
+  const idempotencyKey = `cadence_${run.id}_step_${stepIdx}`;
+
+  // Commit the unique claim before transport. A timeout or crash never releases it.
+  const decision = await withOrgTx(deps.pool, ctx.orgId, async client => {
+    const { rows: [current] } = await client.query<{
+      status: string; current_step: number; consent_state: string; has_inbound_reply: boolean;
+    }>(
+      `SELECT r.status, r.current_step, p.consent_state,
+              EXISTS (SELECT 1 FROM public.crm_mailbox_sync_events m
+                      WHERE m.person_id = r.person_id AND m.direction = 'inbound'
+                        AND m.occurred_at >= r.started_at) AS has_inbound_reply
+       FROM public.crm_cadence_runs r
+       JOIN public.crm_people p ON p.org_id = r.org_id AND p.id = r.person_id
+       WHERE r.id = $1 AND r.person_id = $2 AND r.mailbox_id = $3
+         AND p.primary_email_norm = $4 AND p.archived_at IS NULL
+         AND (NOT $5::boolean OR r.next_run_at IS NULL OR r.next_run_at <= now())
+       FOR UPDATE OF r SKIP LOCKED`,
+      [cadenceRunId, run.person_id, mailboxId, toEmail, opts.scheduled === true],
+    );
+    if (!current || current.status !== 'active' || current.current_step !== stepIdx) return 'noop';
+    if (current.consent_state === 'withdrawn') return 'stopped_consent';
+    if (current.has_inbound_reply) return 'stopped_reply';
+    if (transport === 'shadow' && provider === 'bcc') {
       throw new MailPolicyError(
         'BCC_CAPTURE_ONLY',
         'Cloudflare BCC mailbox is capture-only; connect Gmail, M365, or IMAP/SMTP for Lane 1 outbound sends',
       );
     }
+    const claim = await client.query(
+      `INSERT INTO public.crm_cadence_dispatch_claims (org_id, run_id, step_index, transport)
+       VALUES ($1, $2, $3, $4) ON CONFLICT (org_id, run_id, step_index) DO NOTHING`,
+      [ctx.orgId, cadenceRunId, stepIdx, transport],
+    );
+    return claim.rowCount === 1 ? 'claimed' : 'noop';
+  });
+  if (decision === 'noop') return { cadenceRunId, outcome: 'noop' };
+  if (decision === 'stopped_consent') return markStopped(decision, 'Recipient withdrew consent');
+  if (decision === 'stopped_reply') return markStopped(decision, 'Inbound reply detected on mailbox timeline');
+
+  let externalMessageId: string;
+  if (deps.shadow?.enabled) {
     const sunk = await dispatchCrmShadowWebhook(
       deps.shadow,
       'cadence_send',
@@ -628,41 +697,32 @@ export async function advanceRepCadenceStep(
       throw new Error(sunk.error ?? 'CRM shadow cadence send failed');
     }
     externalMessageId = sunk.receiptId;
-  } else if (provider === 'imap_smtp' && !deps.adapters?.imap_smtp && state.mailbox.connect_binding_ref && deps.vaultMasterKey) {
-    const sent = await sendViaSealedImapSmtp(
-      { vault: new CrmOAuthVaultRepository(deps.pool), vaultMasterKey: deps.vaultMasterKey },
-      {
-        orgId: ctx.orgId,
-        bindingRef: String(state.mailbox.connect_binding_ref),
-        message: {
-          fromEmail: String(state.mailbox.email_address),
-          toEmail,
-          subject: renderedSubject,
-          text: renderedBody,
-          idempotencyKey,
-        },
-      },
-    );
+  } else if (sealedSend || adapter) {
+    const message = {
+      fromEmail: String(state.mailbox.email_address),
+      toEmail,
+      subject: renderedSubject,
+      text: renderedBody,
+      idempotencyKey,
+    };
+    const sent = sealedSend ? await sealedSend(message) : await adapter!.send(message, { accessToken });
     externalMessageId = sent.externalMessageId;
-  } else if (deps.adapters?.[provider]) {
-    const accessToken =
-      state.mailbox.connect_binding_ref && deps.resolveConnectToken
-        ? await deps.resolveConnectToken(String(state.mailbox.connect_binding_ref), ctx.orgId)
-        : undefined;
-    if (accessToken || provider === 'imap_smtp') {
-      const sent = await deps.adapters[provider]!.send(
-        {
-          fromEmail: String(state.mailbox.email_address),
-          toEmail,
-          subject: renderedSubject,
-          text: renderedBody,
-          idempotencyKey,
-        },
-        { accessToken },
-      );
-      externalMessageId = sent.externalMessageId;
-    }
+  } else {
+    externalMessageId = `cadence_sbx_${idempotencyKey}`;
   }
+
+  // Save the acknowledgement independently of history ingestion and advancement.
+  if (typeof externalMessageId !== 'string' || !externalMessageId.trim()) {
+    throw new Error('Missing cadence dispatch receipt');
+  }
+  await withOrgTx(deps.pool, ctx.orgId, async client => {
+    const receipt = await client.query(
+      `UPDATE public.crm_cadence_dispatch_claims SET receipt_id = $3, acknowledged_at = clock_timestamp()
+       WHERE run_id = $1 AND step_index = $2 AND receipt_id IS NULL`,
+      [cadenceRunId, stepIdx, externalMessageId],
+    );
+    if (receipt.rowCount !== 1) throw new Error('Cadence dispatch receipt could not be recorded');
+  });
 
   const tier = String(state.mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
   const redacted = applyPrivacyTier(
@@ -683,21 +743,20 @@ export async function advanceRepCadenceStep(
   const isDone = nextIdx >= steps.length;
   const nextDelayHours = steps[nextIdx]?.delay_hours ?? 0;
 
-  await withOrgTx(deps.pool, ctx.orgId, async (client) => {
-    await client.query(
-      `UPDATE public.crm_cadence_runs
-       SET current_step = $2,
-           status = CASE WHEN status = 'active' THEN $3 ELSE status END,
-           next_run_at = $4::timestamptz + make_interval(hours => $5),
-           updated_at = now()
-       WHERE id = $1`,
-      [cadenceRunId, nextIdx, isDone ? 'completed' : 'active', now.toISOString(), nextDelayHours],
-    );
-  });
+  const progress = await withOrgTx(deps.pool, ctx.orgId, client => client.query(
+    `UPDATE public.crm_cadence_runs
+     SET current_step = $2,
+         scheduler_polled_at = NULL,
+         status = $3,
+         next_run_at = $4::timestamptz + make_interval(hours => $5),
+         updated_at = now()
+     WHERE id = $1 AND status = 'active' AND current_step = $6`,
+    [cadenceRunId, nextIdx, isDone ? 'completed' : 'active', now.toISOString(), nextDelayHours, stepIdx],
+  ));
 
   return {
     cadenceRunId,
-    outcome: isDone ? 'completed' : 'sent',
+    outcome: isDone && progress.rowCount === 1 ? 'completed' : 'sent',
     stepExecuted: stepIdx,
     externalMessageId,
   };
@@ -770,7 +829,12 @@ export * from './playbooks.js';
 export * from './rule-evaluator.js';
 export * from './deal-desk-autopilot.js';
 export * from './transcript-connectors.js';
-export * from './imap-runtime.js';
+export {
+  createSealedImapMailboxAdapter, querySealedCalDavFreeBusy, resolveSealedImapSmtpCredentials,
+  sendViaSealedImapSmtp, syncSealedImapMailbox,
+  type ImapVaultStore, type SealedBindingInput, type SealedCalDavDeps, type SealedCredentialDeps,
+  type SealedImapMailboxAdapterOptions, type SealedImapMailboxDeps,
+} from './imap-runtime.js';
 export * from './live-domain-enricher.js';
 export * from './public-transcript-ingress.js';
 export * from './cadence-controls.js';

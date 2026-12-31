@@ -549,13 +549,15 @@ export class CrmV17Repository {
       const hasGrouping = Boolean(timeExpr || dimExpr);
       const groupByClause = timeExpr && dimExpr ? 'GROUP BY 1, 2' : hasGrouping ? 'GROUP BY 1' : '';
 
+      const recordCount = metric.fn === 'WIN_RATE'
+        ? "COUNT(*) FILTER (WHERE r.status IN ('won','lost'))" : 'COUNT(*)';
       let valueExpr = 'COUNT(*)';
       let currencyExpr = `'{}'::text[]`;
       if (metric.fn === 'WIN_RATE') {
         if (meta.storageTable !== 'crm_deals') {
           throw new CrmDomainError(422, 'ANALYTICS_METRIC_UNSUPPORTED', `Metric 'win_rate' is only available for 'deal'`);
         }
-        valueExpr = `CASE WHEN COUNT(*) = 0 THEN 0 ELSE (COUNT(*) FILTER (WHERE r.status = 'won'))::numeric * 100 / COUNT(*) END`;
+        valueExpr = `(COUNT(*) FILTER (WHERE r.status = 'won'))::numeric * 100 / NULLIF(${recordCount}, 0)`;
       } else if (metric.field) {
         const customType = meta.customFieldsBySlug.get(metric.field)?.fieldType;
         if (table.moneyColumn === metric.field) {
@@ -587,10 +589,11 @@ export class CrmV17Repository {
       const sql = `SELECT ${groupExpr} AS group_key,
                 ${seriesExpr} AS series_key,
                 ROUND(COALESCE(${valueExpr}, 0)) AS value,
-                COUNT(*) AS record_count,
+                ${recordCount} AS record_count,
                 ${currencyExpr} AS currencies
          ${fromWhereWithJoin}${rowScopeSql}
          ${groupByClause}
+         ${metric.fn === 'WIN_RATE' ? 'HAVING ' + recordCount + ' > 0' : ''}
          ${orderClause}
          LIMIT ${bind(query.limit + 1)}::integer`;
 

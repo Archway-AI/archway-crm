@@ -1,3 +1,4 @@
+import { selectCadenceBatch, type DueCadence } from './cadence-selection.js';
 import {
   assertNonPrivilegedRuntimeRole,
   createCrmPool,
@@ -7,6 +8,7 @@ import {
   CrmV21WorkerRepository,
   CrmV22Repository,
   withOrgReadQuery,
+  withOrgWriteQuery,
   type ActorContext,
 } from '@archwayai/crm-db';
 import {
@@ -47,6 +49,7 @@ export async function runWorkerTickForOrg(
   webhookMasterSecret: string,
   opts: { shadow?: CrmShadowConfig; shadowFetch?: typeof fetch } = {},
 ): Promise<WorkerTickSummary> {
+  const cadenceBatchSize = 20;
   const effectiveShadow = opts.shadow ?? deps.shadow;
   const v22 = new CrmV22Repository(deps.pool);
   const [wh, rot, mail, dueCadences, reopenedThreads] = await Promise.all([
@@ -71,16 +74,32 @@ export async function runWorkerTickForOrg(
       messagesSynced: 0,
       deduplicated: 0,
     })),
-    withOrgReadQuery<{ id: string }>(
+    withOrgReadQuery<DueCadence>(
       deps.pool,
       orgId,
-      `SELECT id FROM public.crm_cadence_runs
-       WHERE status = 'active' AND (next_run_at IS NULL OR next_run_at <= now())
-       ORDER BY next_run_at ASC NULLS FIRST
-       LIMIT 20`,
+      `WITH due AS NOT MATERIALIZED (
+         SELECT r.id, r.current_step, GREATEST(r.scheduler_polled_at, r.next_run_at) AS priority,
+                COALESCE(r.steps_json -> r.current_step -> 'requires_approval' = 'true'::jsonb, false) AS approval_check
+         FROM public.crm_cadence_runs r
+         WHERE r.status = 'active' AND (r.next_run_at IS NULL OR r.next_run_at <= now())
+           AND NOT EXISTS (
+             SELECT 1 FROM public.crm_cadence_dispatch_claims c
+             WHERE c.org_id = r.org_id AND c.run_id = r.id AND c.step_index = r.current_step
+           )
+       )
+       (SELECT id, current_step, approval_check, priority
+        FROM due WHERE NOT approval_check ORDER BY priority NULLS FIRST, id LIMIT $1)
+       UNION ALL
+       (SELECT id, current_step, approval_check, priority
+        FROM due WHERE approval_check ORDER BY priority NULLS FIRST, id LIMIT $1)
+       ORDER BY approval_check, priority NULLS FIRST, id`,
+      [cadenceBatchSize + 1],
     )
-      .then((res) => res.rows.map((r) => r.id))
-      .catch(() => []),
+      .then(res => res.rows)
+      .catch(() => {
+        console.error('CRM cadence selection failed', { orgId });
+        return [];
+      }),
     v22.reopenExpiredSnoozedThreads(orgId).catch(() => []),
   ]);
 
@@ -91,10 +110,36 @@ export async function runWorkerTickForOrg(
     sourceKind: 'flow',
     role: 'admin',
   };
+  const { batch, hasBacklog } = selectCadenceBatch(dueCadences, cadenceBatchSize);
+  const stalled: DueCadence[] = [];
   let cadencesAdvanced = 0;
-  for (const runId of dueCadences) {
-    const res = await advanceRepCadenceStep(deps, sysActor, runId).catch(() => null);
-    if (res && res.outcome !== 'noop') cadencesAdvanced += 1;
+  for (const row of batch) {
+    const res = await advanceRepCadenceStep(deps, sysActor, row.id, {
+      scheduled: true, approvalCheckOnly: row.approval_check,
+    }).catch(() => {
+      console.error('CRM cadence advancement failed', { orgId, runId: row.id });
+      return null;
+    });
+    if (res && res.outcome !== 'noop' && res.outcome !== 'awaiting_approval') {
+      cadencesAdvanced += 1;
+    } else if (hasBacklog(row)) {
+      stalled.push(row);
+    }
+  }
+
+  // A failed call may already have dispatched. Never rotate a committed claim.
+  if (stalled.length) {
+    await withOrgWriteQuery(deps.pool, orgId,
+      `UPDATE public.crm_cadence_runs r SET scheduler_polled_at = statement_timestamp()
+       FROM unnest($1::uuid[], $2::int[]) AS polled(id, step)
+       WHERE r.id = polled.id AND r.current_step = polled.step AND r.status = 'active'
+         AND r.next_run_at <= now()
+         AND NOT EXISTS (
+           SELECT 1 FROM public.crm_cadence_dispatch_claims c
+           WHERE c.org_id = r.org_id AND c.run_id = r.id AND c.step_index = r.current_step
+         )`,
+      [stalled.map(row => row.id), stalled.map(row => row.current_step)],
+    );
   }
 
   for (const reopened of reopenedThreads) {

@@ -200,13 +200,13 @@ describe('Wave 22 Live Postgres 18 FORCE RLS v2.4.0 Agent-First Platform Parity 
     await adminPool?.end();
   });
 
-  it('1. verifies 89 FORCE RLS tables and dense semantic embedding recall with cross-org isolation', async () => {
+  it('1. verifies 91 FORCE RLS tables and dense semantic embedding recall with cross-org isolation', async () => {
     const rlsRes = await adminPool.query(
       `SELECT count(*)::int AS n FROM pg_class c
        JOIN pg_namespace n ON n.oid = c.relnamespace
        WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname LIKE 'crm_%' AND c.relforcerowsecurity = true`,
     );
-    assert.ok(rlsRes.rows[0].n >= 89, `Expected >= 89 FORCE RLS tables, got ${rlsRes.rows[0].n}`);
+    assert.ok(rlsRes.rows[0].n >= 91, `Expected >= 91 FORCE RLS tables, got ${rlsRes.rows[0].n}`);
 
     const reindex = await apiJson('/v1/search/embeddings/reindex', {
       method: 'POST',
@@ -589,6 +589,14 @@ describe('Wave 22 Live Postgres 18 FORCE RLS v2.4.0 Agent-First Platform Parity 
       }),
     });
     assert.equal(terr.status, 201);
+    const collision = await apiJson('/v1/admin/territories?create_only=true', {
+      method: 'POST',
+      headers: authHeaders(ORG_A),
+      body: JSON.stringify({ slug: 'logistics_rr', name: 'Another rule' }),
+    });
+    assert.equal(collision.status, 409);
+    assert.match(collision.json.error.message, /Logistics Round Robin/);
+
 
     const c1 = await apiJson('/v1/objects/company/records', {
       method: 'POST',

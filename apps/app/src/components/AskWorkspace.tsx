@@ -1,31 +1,23 @@
 'use client';
 
+import { Notice } from './Notice';
+import { Disclosure, Popover, PopoverContent, PopoverTrigger } from '@archwayai/ui/ui';
+import { PageActions } from '@archwayai/ui/frame';
+import { SidePanel, Button, DataTable, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@archwayai/ui/ui';
+import { useDraftNavigation } from '@/lib/draft-navigation';
+import { confirmedRecord, ProposalChanges, reviewProposal, sendProposal, type ProposalRequest } from './ProposalChanges';
+
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import type {
   AskArtifactChart,
   AskArtifactTable,
   AskSchemaProposal,
   AskToolTrace,
 } from '@archwayai/crm-contracts';
-import {
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Database,
-  Layers,
-  ListPlus,
-  MessageSquare,
-  PanelLeft,
-  Play,
-  Plus,
-  RefreshCw,
-  Send,
-  Square,
-  Trash2,
-  Wrench,
-} from 'lucide-react';
-import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { Check, ChevronDown, ChevronRight, Database, Ellipsis, PanelLeft, MessageSquare, Trash2 } from 'lucide-react';
+import { formatHumanLabel, formatShortDate, formatRelativeTime } from '@/lib/format';
 import { recordRecentChat } from '@/lib/recent-chats';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
@@ -46,6 +38,7 @@ import {
   errorMessage,
   parseAiMeta,
   parseCitations,
+  receiptText as formatActionReceipt,
   type AgentAiMeta,
   type AgentCitation,
   type JsonObject,
@@ -59,6 +52,7 @@ export interface AskBootstrapInput {
 }
 
 export interface AskWorkspaceProps {
+  missingThreadId?: string;
   initialBootstrap?: AskBootstrapInput | null;
 }
 
@@ -112,6 +106,7 @@ interface AskPipelineProposalItem {
 }
 
 interface AskTurnModel {
+  sessionRecord?: string | null;
   id: string;
   thread_id: string | null;
   turn_index: number;
@@ -132,7 +127,7 @@ interface BackfillProposalItem {
   record_id: string;
   record_title: string;
   proposed_value: unknown;
-  confidence: number;
+  confidence: number | null;
   evidence: string;
   applied: boolean;
 }
@@ -144,13 +139,21 @@ interface BackfillJobModel {
   prompt: string;
   mode: 'propose' | 'apply';
   status: 'queued' | 'running' | 'completed' | 'failed';
-  total_records: number;
-  processed_records: number;
-  proposed_count: number;
-  applied_count: number;
+  creator: string;
+  processed_records: number | null;
+  proposed_count: number | null;
+  applied_count: number | null;
   proposals: BackfillProposalItem[];
   error_message: string | null;
   created_at: string;
+}
+
+interface BackfillRequest {
+  object_slug: string;
+  field_slug: string;
+  prompt: string;
+  mode: 'propose' | 'apply';
+  max_records: number;
 }
 
 interface EmbeddingStatsModel {
@@ -176,14 +179,9 @@ const QUICK_PROMPTS: readonly string[] = [
 const FIELD_SLUG_RE = /^[a-z][a-z0-9_]{0,62}$/;
 
 const BACKFILL_OBJECT_OPTIONS: readonly CrmSelectOption[] = [
-  { value: 'deal', label: 'Deal' },
-  { value: 'company', label: 'Company' },
-  { value: 'person', label: 'Person' },
-];
-
-const BACKFILL_MODE_OPTIONS: readonly CrmSelectOption[] = [
-  { value: 'propose', label: 'Propose (review first)', hint: 'Writes zero records until approved' },
-  { value: 'apply', label: 'Apply (auto-write ≥70%)', hint: 'Writes high-confidence extractions immediately' },
+  { value: 'deal', label: 'Deals' },
+  { value: 'company', label: 'Companies' },
+  { value: 'person', label: 'People' },
 ];
 
 function parseThreadSummary(raw: unknown): AskThreadSummary | null {
@@ -251,6 +249,7 @@ function parseArtifact(raw: unknown): AskArtifact | null {
     const unit: AskArtifactChart['unit'] =
       rawUnit === 'currency_cents' || rawUnit === 'percent' ? rawUnit : 'count';
     const series = r.series.map(asObject).flatMap((s) => {
+      if (s.value == null || typeof s.value === 'boolean' || String(s.value).trim() === '') return [];
       const label = asText(s.label);
       const value = typeof s.value === 'number' && Number.isFinite(s.value) ? s.value : Number(s.value);
       if (!label || !Number.isFinite(value)) return [];
@@ -266,7 +265,7 @@ function parseArtifact(raw: unknown): AskArtifact | null {
       kind: 'chart',
       chart_type: chartType,
       title,
-      ...(asText(r.subtitle) ? { subtitle: asText(r.subtitle) } : {}),
+      subtitle: [asText(r.subtitle), series.length < r.series.length ? 'Some values are unavailable.' : ''].filter(Boolean).join(' · '),
       unit,
       series,
     };
@@ -313,11 +312,6 @@ function parseSchemaProposal(raw: unknown): AskSchemaProposal | null {
   };
 }
 
-function formatActionReceipt(status: string, mode: ActionRunMode, summary: string): string {
-  const queued = mode === 'queue_autopilot' || /queued|pending/.test(status);
-  return `${queued ? 'Queued in Autopilot' : 'Executed'}. ${summary}`;
-}
-
 function parseProposedAction(raw: unknown, executedRows: JsonObject[]): AskProposedActionItem | null {
   const a = asObject(raw);
   const id = asText(a.id, a.action_id);
@@ -335,7 +329,7 @@ function parseProposedAction(raw: unknown, executedRows: JsonObject[]): AskPropo
     object_slug: asText(a.object_slug) || null,
     record_id: asText(a.record_id) || null,
     payload: asObject(a.payload),
-    receipt: run ? formatActionReceipt(asText(run.status), runMode, asText(run.summary) || title) : null,
+    receipt: run ? formatActionReceipt(asText(run.status) || (run.mode === 'queue_autopilot' ? 'queued_autopilot' : ''), runMode, asText(run.summary) || title) : null,
   };
 }
 
@@ -358,6 +352,7 @@ function parseTurn(raw: unknown): AskTurnModel | null {
     latencyMs: r.latency_ms,
   };
   return {
+    sessionRecord: asText(r.record_id),
     id: id || `turn_${Date.now()}`,
     thread_id: asText(r.thread_id) || null,
     turn_index: typeof r.turn_index === 'number' ? r.turn_index : Number(r.turn_index ?? 0),
@@ -398,13 +393,13 @@ function parseBackfillJob(raw: unknown): BackfillJobModel | null {
   const proposals: BackfillProposalItem[] = rawProposals.map(asObject).flatMap((p) => {
     const recordId = asText(p.record_id);
     if (!recordId) return [];
-    const conf = typeof p.confidence === 'number' ? p.confidence : Number(p.confidence ?? 0);
+    const conf = p.confidence == null ? NaN : Number(p.confidence);
     return [
       {
         record_id: recordId,
-        record_title: asText(p.record_title) || recordId.slice(0, 8),
+        record_title: asText(p.record_title) || 'Record name unavailable',
         proposed_value: p.proposed_value ?? null,
-        confidence: Number.isFinite(conf) ? conf : 0,
+        confidence: Number.isFinite(conf) ? conf : null,
         evidence: asText(p.evidence),
         applied: p.applied === true,
       },
@@ -420,13 +415,13 @@ function parseBackfillJob(raw: unknown): BackfillJobModel | null {
     prompt: asText(r.prompt),
     mode: r.mode === 'apply' ? 'apply' : 'propose',
     status,
-    total_records: Number(r.total_records ?? 0),
-    processed_records: Number(r.processed_records ?? 0),
-    proposed_count: Number(r.proposed_count ?? 0),
-    applied_count: Number(r.applied_count ?? 0),
+    creator: asText(r.created_by_name),
+    processed_records: typeof r.processed_records === 'number' && Number.isFinite(r.processed_records) ? r.processed_records : null,
+    proposed_count: typeof r.proposed_count === 'number' && Number.isFinite(r.proposed_count) ? r.proposed_count : null,
+    applied_count: typeof r.applied_count === 'number' && Number.isFinite(r.applied_count) ? r.applied_count : null,
     proposals,
     error_message: asText(r.error_message) || null,
-    created_at: asText(r.created_at) || new Date().toISOString(),
+    created_at: asText(r.created_at),
   };
 }
 
@@ -501,29 +496,45 @@ function formatProposedValue(value: unknown): string {
   if (typeof value === 'boolean') return value ? 'Yes' : 'No';
   if (typeof value === 'number') return new Intl.NumberFormat('en-US').format(value);
   if (typeof value === 'string') return value;
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
+  if (Array.isArray(value)) return value.map(formatProposedValue).join(', ');
+  return Object.entries(value).map(([name, item]) => formatHumanLabel(name) + ' · ' + formatProposedValue(item)).join(', ');
 }
 
-export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
+function confirmAutomaticSave(limit: number) {
+  return window.confirm(`Automatically replace current values on up to ${limit} records at 70% confidence or higher without reviewing each one?`);
+}
+
+export function AskWorkspace({ initialBootstrap, missingThreadId }: AskWorkspaceProps) {
   const initialParsed = useRef(parseBootstrap(initialBootstrap));
 
-  const [activeTab, setActiveTab] = useState<'ask' | 'backfill'>('ask');
+  const params = useSearchParams();
+  const activeTab = params?.get('view') === 'fill' ? 'backfill' : 'ask';
+  const setActiveTab = (tab: 'ask' | 'backfill') => {
+    if (tab === activeTab) return;
+    const url = new URL(window.location.href);
+    if (tab === 'backfill') url.searchParams.set('view', 'fill');
+    else url.searchParams.delete('view');
+    window.history.pushState(null, '', url);
+  };
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   const [threads, setThreads] = useState<AskThreadSummary[]>(() => initialParsed.current.threads);
-  const [activeThreadId, setActiveThreadId] = useState<string | null>(() => initialParsed.current.activeThreadId);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(() => missingThreadId ?? initialParsed.current.activeThreadId);
   const [turns, setTurns] = useState<AskTurnModel[]>(() => initialParsed.current.turns);
   const [loadingThreadId, setLoadingThreadId] = useState<string | null>(null);
   const [deletingThreadId, setDeletingThreadId] = useState<string | null>(null);
 
+  const [currencyEdit, setCurrencyEdit] = useState('');
+  const [websiteEdit, setWebsiteEdit] = useState<string | null>(null);
+  const [dismissed, setDismissed] = useState<string[]>([]);
+  const [reviewKey, setReviewKey] = useState<string | null>(null);
   const [composer, setComposer] = useState('');
   const [streamingTurn, setStreamingTurn] = useState<AskTurnModel | null>(null);
   const [streamStatus, setStreamStatus] = useState<string | null>(null);
-  const [askError, setAskError] = useState<string | null>(null);
+  const [failedQuestion, setFailedQuestion] = useState('');
+  const [askError, setAskError] = useState<string | null>(missingThreadId
+    ? 'This question is unavailable. Its answer and proposed changes could not be loaded.'
+    : null);
 
   const [actionStates, setActionStates] = useState<Record<string, ActionRunState>>({});
   const runningActions = useRef(new Set<string>());
@@ -544,7 +555,10 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
   const [bfSubmitting, setBfSubmitting] = useState(false);
   const [bfRefreshing, setBfRefreshing] = useState(false);
   const [bfApplyingJobId, setBfApplyingJobId] = useState<string | null>(null);
-  const [bfNotice, setBfNotice] = useState<string | null>(null);
+  const [bfSelectedJobId, setBfSelectedJobId] = useState<string | null>(null);
+  const [bfOverwrite, setBfOverwrite] = useState<BackfillRequest | null>(null);
+  const [discardedRuns, setDiscardedRuns] = useState<string[]>([]);
+  const [submittedPrompt, setSubmittedPrompt] = useState('');
   const [bfError, setBfError] = useState<string | null>(null);
 
   // Zero client mount requests when initialBootstrap is provided.
@@ -582,13 +596,18 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
     });
   }, []);
 
-  const startNewThread = () => {
+  const startNewThread = (question?: string) => {
+    if (loadingThreadId) return;
+    if (composer.trim() && !window.confirm('Start a new question and discard your draft?')) return;
     abortRef.current?.abort();
     abortRef.current = null;
     setStreamingTurn(null);
     setStreamStatus(null);
     setAskError(null);
+    setFailedQuestion('');
     setActiveThreadId(null);
+    setReviewKey(null);
+    setComposer(question ?? '');
     setTurns([]);
     setActiveTab('ask');
     setMobileSidebarOpen(false);
@@ -596,7 +615,8 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
   };
 
   const selectThread = async (threadId: string) => {
-    if (threadId === activeThreadId && !streamingTurn) {
+    if (loadingThreadId) return;
+    if (threadId === activeThreadId && !streamingTurn && !askError) {
       setActiveTab('ask');
       setMobileSidebarOpen(false);
       return;
@@ -606,6 +626,9 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
     setStreamingTurn(null);
     setStreamStatus(null);
     setAskError(null);
+    setFailedQuestion('');
+    setTurns([]);
+    setActiveThreadId(threadId);
     setLoadingThreadId(threadId);
     setActiveTab('ask');
     setMobileSidebarOpen(false);
@@ -614,13 +637,9 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
       const loadedThread = parseThreadSummary(json.thread);
       const loadedTurns = (Array.isArray(json.turns) ? json.turns : [])
         .map(parseTurn)
-        .filter((t): t is AskTurnModel => t !== null);
-      if (loadedThread) {
-        setActiveThreadId(loadedThread.id);
-        upsertThread(loadedThread);
-      } else {
-        setActiveThreadId(threadId);
-      }
+        .filter((t): t is AskTurnModel => t !== null && (!t.thread_id || t.thread_id === threadId));
+      if (loadedThread?.id !== threadId) throw new Error('This conversation is unavailable.');
+      upsertThread(loadedThread);
       setTurns(loadedTurns);
     } catch (err) {
       setAskError(errorMessage(err));
@@ -652,7 +671,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
       const json = await crmRequest('search/embeddings/reindex', 'POST', { limit: 150 });
       const indexedChunks = Number(json.indexed_chunks ?? 0);
       const model = asText(json.model) || 'local-hash-v1';
-      setReindexNotice(`Indexed ${indexedChunks} chunks with ${model}`);
+      setReindexNotice(`Indexed ${indexedChunks} chunks · ${model}`);
       const statsRes = await crmRequest('search/embeddings/stats').catch(() => null);
       if (statsRes?.stats) {
         setEmbeddingStats(parseEmbeddingStats(statsRes.stats));
@@ -673,11 +692,12 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
 
   const submitQuestion = async (rawText: string) => {
     const question = rawText.trim();
-    if (!question || streamingTurn) return;
+    if (!question || abortRef.current || loadingThreadId || (activeThreadId && askError && !failedQuestion && turns.length === 0)) return;
 
     setActiveTab('ask');
     setMobileSidebarOpen(false);
     setAskError(null);
+    setFailedQuestion('');
     setComposer('');
 
     const controller = new AbortController();
@@ -719,7 +739,9 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
         enable_tools: true,
         stream: false,
       });
+      if (abortRef.current !== controller || controller.signal.aborted) return;
       const returnedThread = parseThreadSummary(json.thread);
+      if (activeThreadId && returnedThread && returnedThread.id !== activeThreadId) throw new Error('The answer belongs to a different conversation. Ask again.');
       if (returnedThread) {
         setActiveThreadId(returnedThread.id);
         upsertThread(returnedThread);
@@ -763,6 +785,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
       let buffer = '';
 
       const processFrame = (frame: { event: string; data: string }) => {
+        if (abortRef.current !== controller || controller.signal.aborted) return;
         let parsed: JsonObject;
         try {
           parsed = asObject(JSON.parse(frame.data));
@@ -774,6 +797,9 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
         if (frame.event === 'thread' || parsed.thread) {
           const threadSummary = parseThreadSummary(parsed.thread);
           const sessionId = asText(parsed.session_id);
+          if (activeThreadId && threadSummary && threadSummary.id !== activeThreadId) {
+            throw new Error('The answer belongs to a different conversation. Ask again.');
+          }
           if (threadSummary) {
             setActiveThreadId(threadSummary.id);
             upsertThread(threadSummary);
@@ -910,33 +936,35 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
         }
       }
 
+      if (abortRef.current !== controller) return;
       if (receivedDone || currentTurn.answer_markdown.trim() !== '') {
         setTurns((prev) => [...prev, currentTurn]);
       } else {
         await runJsonFallback();
       }
     } catch (err) {
+      if (abortRef.current !== controller) return;
       if (controller.signal.aborted) {
-        if (currentTurn.answer_markdown.trim() !== '') {
-          setTurns((prev) => [...prev, currentTurn]);
-        }
+        setTurns(prev => [...prev, {...currentTurn, proposed_actions:[], schema_proposals:[], pipeline_proposals:[]}]);
       } else {
         try {
           await runJsonFallback();
         } catch (fallbackErr) {
+          if (abortRef.current !== controller || controller.signal.aborted) return;
           setComposer(question);
+          setFailedQuestion(question);
           setAskError(errorMessage(fallbackErr));
         }
       }
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
+        setStreamingTurn(null);
+        setStreamStatus(null);
+        setTimeout(() => {
+          streamEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }, 40);
       }
-      setStreamingTurn(null);
-      setStreamStatus(null);
-      setTimeout(() => {
-        streamEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      }, 40);
     }
   };
 
@@ -953,7 +981,15 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
   };
 
   const handleSchemaApplied = useCallback((result: SchemaProposalAppliedResult) => {
-    if (!result.backfill_job) return;
+    if (!result.backfill_job) {
+      if (result.prompt) {
+        setBfFieldSlug(result.field_slug);
+        setBfObjectSlug(result.object_slug);
+        setBfPrompt(result.prompt);
+        setBfMode('propose');
+      }
+      return;
+    }
     const parsedJob = parseBackfillJob(result.backfill_job);
     if (!parsedJob) return;
     setBackfillJobs((prev) => [parsedJob, ...prev.filter((j) => j.id !== parsedJob.id)]);
@@ -962,68 +998,59 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
   const executeProposedAction = async (
     turnId: string,
     action: AskProposedActionItem,
-    mode: ActionRunMode,
+    request: ProposalRequest,
   ) => {
+    const mode = request.body.mode === 'queue_autopilot' && request.path === 'agent/ask/execute' ? 'queue_autopilot' : 'execute';
     const key = `${turnId}:${action.id}`;
     if (runningActions.current.has(key)) return;
+    if (mode === 'execute' && action.kind === 'start_field_backfill' && request.body.mode === 'apply' &&
+        !confirmAutomaticSave(typeof request.body.max_records === 'number' ? request.body.max_records : 50)) return;
     runningActions.current.add(key);
     const setState = (state: ActionRunState) => setActionStates((prev) => ({ ...prev, [key]: state }));
     setState({ phase: 'busy', mode });
 
     try {
+      const json = await sendProposal(request, crmRequest);
+      const status = asText(json.status, asObject(json.receipt).status);
+      if (json.applied === false || /refused|denied|rejected|fail|error/.test(status)) {
+        throw new Error(asText(json.reason, json.message, json.summary, asObject(json.receipt).summary) || 'Change not applied.');
+      }
+      if (/queued|pending|accepted/.test(status)) {
+        setState({ phase: 'done', receipt: formatActionReceipt(status, mode, asText(json.summary, json.message) || action.title) });
+        return;
+      }
       if (mode === 'execute' && action.kind === 'propose_schema_field') {
-        const p = action.payload;
-        const json = await crmRequest('agent/ask/apply-schema', 'POST', {
-          object_slug: asText(p.object_slug, action.object_slug),
-          field_slug: asText(p.field_slug),
-          label: asText(p.label, p.field_slug),
-          field_type: asText(p.field_type) || 'text',
-          ...(Array.isArray(p.options) ? { options: p.options } : {}),
-          run_backfill: false,
-        });
+        if (typeof asObject(json.applied).revision !== 'number' || json.field_slug !== request.body.field_slug ||
+            json.object_slug !== request.body.object_slug) throw new Error('Field change unconfirmed.');
         setState({
           phase: 'done',
           receipt: formatActionReceipt(
             'executed',
             'execute',
-            `Applied field ${asText(json.object_slug)}.${asText(json.field_slug)}`,
+            `Added ${formatHumanLabel(asText(json.field_slug))} to ${formatHumanLabel(asText(json.object_slug)).toLowerCase()} records`,
           ),
         });
         return;
       }
 
       if (mode === 'execute' && action.kind === 'start_field_backfill') {
-        const p = action.payload;
-        const json = await crmRequest('agents/backfill-field', 'POST', {
-          object_slug: asText(p.object_slug, action.object_slug) || 'deal',
-          field_slug: asText(p.field_slug),
-          prompt: asText(p.prompt) || action.rationale,
-          mode: p.mode === 'apply' ? 'apply' : 'propose',
-          max_records: typeof p.max_records === 'number' ? p.max_records : 50,
-        });
         const job = parseBackfillJob(json.job);
-        if (job) {
-          setBackfillJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
-        }
+        if (!job) throw new Error('Field run unconfirmed.');
+        setBackfillJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
         setState({
           phase: 'done',
           receipt: formatActionReceipt(
             'executed',
             'execute',
-            job
-              ? `Backfill job created (${job.proposed_count} proposed / ${job.processed_records} scanned)`
-              : action.title,
+            `Backfill job created (${job.proposed_count ?? 'Not known'} proposed / ${job.processed_records ?? 'Not known'} scanned)`,
           ),
         });
         return;
       }
 
       if (mode === 'execute' && action.kind === 'enrich_record' && action.object_slug && action.record_id) {
-        const json = await crmRequest(`objects/${encodeURIComponent(action.object_slug)}/enrich-batch`, 'POST', {
-          record_ids: [action.record_id],
-          apply_fields: action.payload.apply_fields !== false,
-        });
-        const enrichedCount = Number(json.enriched ?? json.processed ?? 1);
+        const enrichedCount = json.enriched ?? json.processed;
+        if (typeof enrichedCount !== 'number') throw new Error('Enrichment unconfirmed.');
         setState({
           phase: 'done',
           receipt: formatActionReceipt('executed', 'execute', `Enriched ${enrichedCount} ${action.object_slug} record`),
@@ -1032,50 +1059,33 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
       }
 
       if (mode === 'execute' && action.kind === 'create_record' && action.object_slug) {
-        const draftFields = asObject(action.payload.fields ?? action.payload.record);
-        if (Object.keys(draftFields).length > 0) {
-          const json = await crmRequest(`objects/${encodeURIComponent(action.object_slug)}/records`, 'POST', draftFields);
-          const createdId = asText(asObject(json.record).id);
-          setState({
-            phase: 'done',
-            receipt: formatActionReceipt(
-              'executed',
-              'execute',
-              `Created ${action.object_slug}${createdId ? ` (${createdId.slice(0, 8)})` : ''}`,
-            ),
-          });
-          return;
-        }
+        const createdId = confirmedRecord(json);
+        if (!createdId) throw new Error('Creation unconfirmed. Check the directory before trying again.');
+        setState({
+          phase: 'done',
+          receipt: formatActionReceipt(
+            'executed',
+            'execute',
+            `Created ${action.object_slug}${createdId ? ` (${createdId.slice(0, 8)})` : ''}`,
+          ),
+        });
+        return;
       }
 
       if (mode === 'execute' && action.kind === 'update_record' && action.object_slug && action.record_id) {
-        const patch = asObject(action.payload.patch ?? action.payload.fields);
-        if (Object.keys(patch).length > 0) {
-          await crmRequest(
-            `objects/${encodeURIComponent(action.object_slug)}/records/${encodeURIComponent(action.record_id)}`,
-            'PATCH',
-            patch,
-          );
-          setState({
-            phase: 'done',
-            receipt: formatActionReceipt('executed', 'execute', `Updated ${action.object_slug} fields`),
-          });
-          return;
-        }
+        if (!confirmedRecord(json, action.record_id)) throw new Error('Edit unconfirmed. Check the record before trying again.');
+        setState({
+          phase: 'done',
+          receipt: formatActionReceipt('executed', 'execute', `Updated ${action.object_slug} fields`),
+        });
+        return;
       }
 
-      const effectiveMode: ActionRunMode =
-        action.kind === 'create_record' || action.kind === 'update_record' ? 'queue_autopilot' : mode;
-      const json = await crmRequest('agent/ask/execute', 'POST', {
-        session_id: turnId,
-        action_id: action.id,
-        mode: effectiveMode,
-      });
       const receipt = asObject(json.receipt);
       const summary = asText(json.summary, receipt.summary, json.message) || action.title;
       setState({
         phase: 'done',
-        receipt: formatActionReceipt(asText(json.status, receipt.status), effectiveMode, summary),
+        receipt: formatActionReceipt(asText(json.status, receipt.status), mode, summary),
       });
     } catch (err) {
       setState({ phase: 'failed', message: errorMessage(err) });
@@ -1100,7 +1110,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
     }
   };
 
-  const launchBackfillJob = async (e: FormEvent) => {
+  const launchBackfillJob = (e: FormEvent) => {
     e.preventDefault();
     const cleanField = bfFieldSlug.trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_');
     const cleanPrompt = bfPrompt.trim();
@@ -1113,25 +1123,32 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
       return;
     }
 
+    if (bfSubmitting || bfOverwrite) return;
+    const request: BackfillRequest = {
+      object_slug: bfObjectSlug,
+      field_slug: cleanField,
+      prompt: cleanPrompt,
+      mode: bfMode,
+      max_records: Math.max(1, Math.min(250, Number(bfMaxRecords) || 50)),
+    };
+    if (request.mode === 'apply') {
+      setBfOverwrite(request);
+      return;
+    }
+    void runBackfill(request);
+  };
+
+  const runBackfill = async (request: BackfillRequest) => {
     setBfSubmitting(true);
+    setBfOverwrite(null);
     setBfError(null);
-    setBfNotice(null);
     try {
-      const json = await crmRequest('agents/backfill-field', 'POST', {
-        object_slug: bfObjectSlug,
-        field_slug: cleanField,
-        prompt: cleanPrompt,
-        mode: bfMode,
-        max_records: Math.max(1, Math.min(250, Number(bfMaxRecords) || 50)),
-      });
+      const json = await crmRequest('agents/backfill-field', 'POST', {...request});
       const job = parseBackfillJob(json.job);
-      if (job) {
-        setBackfillJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
-        setBfNotice(
-          `Backfill job completed for ${job.object_slug}.${job.field_slug}: ${job.proposed_count} proposed, ${job.applied_count} applied.`,
-        );
-      }
-      setBfPrompt('');
+      if (!job) throw new Error('Could not confirm this run. Refresh runs before trying again.');
+      setBackfillJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+      setBfSelectedJobId(job.id);
+      setSubmittedPrompt(request.prompt);
     } catch (err) {
       setBfError(errorMessage(err));
     } finally {
@@ -1139,18 +1156,23 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
     }
   };
 
-  const applyHighConfidenceJob = async (jobId: string, minConfidence = 0.7) => {
+  const applyHighConfidenceJob = async (jobId: string, proposals: BackfillProposalItem[], minConfidence: number) => {
+    if (bfApplyingJobId || !window.confirm(`Save the ${proposals.length === 1 ? 'shown value' : proposals.length + ' shown values'}? This replaces any current value for this field.`)) return;
     setBfApplyingJobId(jobId);
     setBfError(null);
-    setBfNotice(null);
     try {
       const json = await crmRequest(`agents/backfill-jobs/${encodeURIComponent(jobId)}/apply`, 'POST', {
         min_confidence: minConfidence,
+        record_ids: proposals.map(proposal => proposal.record_id),
       });
       const updated = parseBackfillJob(json.job);
-      if (updated) {
+      if (updated?.id === jobId) {
         setBackfillJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
-        setBfNotice(`Applied high-confidence proposals on ${updated.object_slug}.${updated.field_slug} (${updated.applied_count} total applied).`);
+        if (!proposals.every(proposal => updated.proposals.some(row => row.record_id === proposal.record_id && row.applied))) {
+          setBfError('Some values were not confirmed. Check the saved rows before trying again.');
+        }
+      } else {
+        throw new Error('The saved values were not confirmed. Refresh runs before trying again.');
       }
     } catch (err) {
       setBfError(errorMessage(err));
@@ -1159,127 +1181,27 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
     }
   };
 
+  useDraftNavigation(Boolean(composer || bfPrompt.trim() !== submittedPrompt));
   const visibleTurns = streamingTurn ? [...turns, streamingTurn] : turns;
+  const selectedJob = backfillJobs.find(job => job.id === bfSelectedJobId) ?? backfillJobs[0];
+  const discarded = selectedJob && discardedRuns.includes(selectedJob.id);
+  const values = selectedJob?.proposals.filter(proposal => !discarded || proposal.applied) ?? [];
+  const qualifying = values.filter(proposal => !proposal.applied && proposal.proposed_value != null &&
+    proposal.confidence != null && proposal.confidence >= 0.7 && proposal.proposed_value !== '');
+  const selectedTitle = threads.find(thread => thread.id === activeThreadId)?.title ?? "Not known";
+  const missingThread = activeThreadId && askError && !failedQuestion && turns.length === 0;
 
   return (
-    <div className="crm-page" style={{ maxWidth: '84rem', gap: '1rem', minWidth: 0 }}>
-      <header
-        className="flex lg:hidden flex-wrap items-center justify-between gap-3 min-w-0"
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', minWidth: 0 }}>
-          <button
-            type="button"
-            className="crm-btn crm-btn-sm"
-            aria-expanded={mobileSidebarOpen}
-            aria-controls="ask-workspace-sidebar"
-            onClick={() => setMobileSidebarOpen((v) => !v)}
-          >
-            <PanelLeft size={14} aria-hidden="true" />
-            <span>Threads ({threads.length})</span>
-          </button>
-        </div>
-      </header>
-
-      <div className="grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)] gap-4 items-start min-w-0 w-full">
-        {/* Left Sidebar */}
-        <aside
-          id="ask-workspace-sidebar"
-          aria-label="Ask workspace sidebar"
-          className={`${mobileSidebarOpen ? 'grid' : 'hidden'} lg:grid gap-3 min-w-0`}
-          style={{ alignContent: 'start' }}
-        >
-          <button
-            type="button"
-            className="crm-btn crm-btn-primary"
-            style={{ width: '100%' }}
-            onClick={startNewThread}
-          >
-            <Plus size={14} aria-hidden="true" /> New Thread
-          </button>
-
-          {/* Threads list */}
-          <section className="crm-card" style={{ padding: '0.75rem', gap: '0.5rem' }} aria-label="Conversation threads">
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-              <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--ds-muted)' }}>Threads</span>
-              <span className="crm-dim crm-num">{threads.length}</span>
-            </div>
-
-            {threads.length === 0 ? (
-              <p className="crm-dim" style={{ margin: 0, lineHeight: 1.45 }}>
-                Your multi-turn threads appear here once you ask your first question.
-              </p>
-            ) : (
-              <div style={{ display: 'grid', gap: '0.3125rem', maxHeight: '18.5rem', overflowY: 'auto' }}>
-                {threads.map((thread) => {
-                  const isActive = thread.id === activeThreadId;
-                  const isLoading = loadingThreadId === thread.id;
-                  const isDeleting = deletingThreadId === thread.id;
-                  return (
-                    <div
-                      key={thread.id}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '0.25rem',
-                        padding: '0.375rem 0.5rem',
-                        borderRadius: 'var(--ds-radius-sm)',
-                        border: `1px solid ${isActive ? 'var(--ds-foreground)' : 'transparent'}`,
-                        backgroundColor: isActive ? 'var(--ds-subtle)' : 'transparent',
-                        minWidth: 0,
-                      }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => void selectThread(thread.id)}
-                        disabled={isLoading || isDeleting}
-                        style={{
-                          all: 'unset',
-                          flex: 1,
-                          minWidth: 0,
-                          cursor: 'pointer',
-                          display: 'grid',
-                          gap: '0.125rem',
-                        }}
-                      >
-                        <span
-                          style={{
-                            fontSize: '0.8125rem',
-                            fontWeight: isActive ? 600 : 500,
-                            color: 'var(--ds-foreground)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {thread.title}
-                        </span>
-                        <span className="crm-dim" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                          <span className="crm-num">
-                            {thread.turn_count} {thread.turn_count === 1 ? 'turn' : 'turns'}
-                          </span>{' '}
-                          <span>{isLoading ? 'Loading…' : formatRelativeTime(thread.last_message_at)}</span>
-                        </span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="crm-btn crm-btn-ghost crm-btn-sm"
-                        style={{ minHeight: '1.625rem', padding: '0.1875rem', color: 'var(--ds-dim)', flexShrink: 0 }}
-                        aria-label={`Delete thread ${thread.title}`}
-                        disabled={isDeleting}
-                        onClick={() => void deleteThread(thread.id)}
-                      >
-                        <Trash2 size={13} aria-hidden="true" />
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-
-          {/* Semantic Index Status Widget */}
-          <section className="crm-card" style={{ padding: '0.75rem', gap: '0.5rem' }} aria-label="Semantic index status">
+    <div className="crm-assistant" style={{ display:'grid', gridTemplateColumns:'minmax(0,1fr)', maxWidth: '84rem', gap: '1rem', minWidth: 0 }}>
+      <PageActions title={activeTab === 'ask' ? 'Assistant' : 'Fill a field'}
+        back={activeTab === 'ask' ? undefined : { label: 'Assistant', href: params?.get('thread_id') ? '/ask?thread_id=' + encodeURIComponent(params.get('thread_id')!) : '/ask' }}>
+        {activeTab === 'ask' && <>
+          <Button variant="secondary" onClick={() => setActiveTab('backfill')}>Fill a field</Button>
+          <Popover>
+            <PopoverTrigger asChild><Button variant="ghost" aria-label="More"><Ellipsis size={16} /></Button></PopoverTrigger>
+            <PopoverContent align="end" style={{ maxHeight:'70vh',overflow:'auto' }}>
+              <strong>For developers</strong>
+              <section className="crm-card" style={{ padding: '0.75rem', gap: '0.5rem' }} aria-label="Semantic index status">
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', fontSize: '0.75rem', fontWeight: 600 }}>
                 <Database size={13} aria-hidden="true" style={{ color: 'var(--ds-accent)' }} />
@@ -1316,7 +1238,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
               disabled={reindexing}
               onClick={() => void handleReindexCorpus()}
             >
-              <RefreshCw size={12} aria-hidden="true" />
+
               {reindexing ? 'Reindexing corpus…' : 'Reindex Corpus'}
             </button>
 
@@ -1326,49 +1248,150 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
               </div>
             )}
           </section>
-        </aside>
+          {visibleTurns.map(turn => <section key={turn.id}>
+            <strong>{turn.question}</strong>
+            {turn.tool_calls.length > 0 && <ToolTraceStrip traces={turn.tool_calls} />}
+            {streamingTurn?.id !== turn.id && <p>{aiEngineLabel(turn.ai_meta)} · {turn.ai_model} · {turn.ai_meta.latencyMs} ms</p>}
+          </section>)}
+
+            </PopoverContent>
+          </Popover>
+        </>}
+        {activeTab === 'backfill' && <Popover>
+          <PopoverTrigger asChild><Button variant="ghost" aria-label="More"><Ellipsis size={16} /></Button></PopoverTrigger>
+          <PopoverContent align="end"><Button variant="secondary" disabled={bfRefreshing} onClick={()=>void refreshBackfillJobs()}>Refresh runs</Button></PopoverContent>
+        </Popover>}
+      </PageActions>
+      {activeTab === 'ask' &&
+      <header
+        className="flex lg:hidden flex-wrap items-center justify-between gap-3 min-w-0"
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', minWidth: 0 }}>
+          <button
+            type="button"
+            className="crm-btn crm-btn-sm"
+            aria-expanded={mobileSidebarOpen}
+            aria-controls="ask-workspace-sidebar"
+            onClick={() => setMobileSidebarOpen((v) => !v)}
+          >
+            <PanelLeft size={14} aria-hidden="true" />
+            <span>Earlier</span>
+          </button>
+        </div>
+      </header>}
+
+      <div className={activeTab === 'ask' ? 'crm-ask-grid' : 'crm-field-page'}>
+        {/* Left Sidebar */}
+        {activeTab === 'ask' && <aside
+          id="ask-workspace-sidebar"
+          aria-label="Ask workspace sidebar"
+          className={`${mobileSidebarOpen ? 'grid' : 'hidden'} lg:grid gap-3 min-w-0`}
+          style={{ alignContent: 'start' }}
+        >
+          <button
+            type="button"
+            className="crm-btn"
+            style={{ width: '100%' }}
+            onClick={() => startNewThread()}
+          >
+             New question
+          </button>
+
+          {/* Threads list */}
+          <section className="grid gap-1" aria-label="Conversation threads">
+            <h2 className="crm-dim px-2">Earlier</h2>
+
+
+            {missingThread && !threads.some(thread => thread.id === activeThreadId) &&
+              <span className="crm-thread-chip" aria-current="true">{selectedTitle}</span>}
+            {streamingTurn && !activeThreadId && <span className="crm-thread-chip" aria-current="true">{streamingTurn.question}</span>}
+            {threads.length === 0 && !missingThread && !streamingTurn ? (
+              <p className="crm-dim" style={{ margin: 0, lineHeight: 1.45 }}>
+                No earlier questions.
+              </p>
+            ) : (
+              <div style={{ display: 'grid', gap: '0.3125rem', maxHeight: '18.5rem', overflowY: 'auto' }}>
+                {[...threads].sort((a,b) => Number(b.id === activeThreadId) - Number(a.id === activeThreadId)).map((thread) => {
+                  const isActive = thread.id === activeThreadId;
+                  const isLoading = loadingThreadId === thread.id;
+                  const isDeleting = deletingThreadId === thread.id;
+                  return (
+                    <div
+                      key={thread.id} className="crm-history-item" aria-current={isActive || undefined}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '0.25rem',
+                        padding: '0.2rem 0.5rem',
+                        borderRadius: 'var(--ds-radius-sm)',
+
+                        backgroundColor: isActive ? 'var(--ds-subtle)' : 'transparent',
+                        minWidth: 0,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        title={thread.turn_count + " · " + formatRelativeTime(thread.last_message_at)}
+                        onClick={() => void selectThread(thread.id)}
+                        disabled={isLoading || isDeleting}
+                        style={{
+                          all: 'unset',
+                          flex: 1,
+                          minWidth: 0,
+                          cursor: 'pointer',
+                          display: 'grid',
+                          gap: '0.125rem',
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontSize: '0.8125rem',
+                            fontWeight: isActive ? 500 : 400,
+                            color: isActive ? 'var(--ds-foreground)' : 'var(--ds-muted)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {thread.title}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="crm-btn crm-btn-ghost crm-btn-sm"
+                        style={{ minHeight: '1.625rem', padding: '0.1875rem', color: 'var(--ds-dim)', flexShrink: 0 }}
+                        aria-label={`Delete thread ${thread.title}`}
+                        disabled={isDeleting}
+                        onClick={() => void deleteThread(thread.id)}
+                      >
+                        <Trash2 size={13} aria-hidden="true" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+
+        </aside>}
 
         {/* Main Workspace Pane */}
-        <main className="grid gap-3 min-w-0" style={{ gridTemplateColumns: 'minmax(0, 1fr)' }}>
-          {/* Calm Underline Tabs */}
-          <div className="crm-underline-bar">
-            <div className="crm-underline-tabs" role="tablist" aria-label="Ask workspace views">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'ask'}
-                data-active={activeTab === 'ask'}
-                className="crm-underline-tab"
-                onClick={() => setActiveTab('ask')}
-              >
-                <MessageSquare size={14} aria-hidden="true" />
-                <span>Ask &amp; Act</span>
-                {visibleTurns.length > 0 && <span className="crm-dim crm-num">({visibleTurns.length})</span>}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'backfill'}
-                data-active={activeTab === 'backfill'}
-                className="crm-underline-tab"
-                onClick={() => setActiveTab('backfill')}
-              >
-                <Layers size={14} aria-hidden="true" />
-                <span>AI Field Backfill Jobs</span>
-                <span className="crm-dim crm-num">({backfillJobs.length})</span>
-              </button>
-            </div>
-          </div>
-
+        <div style={{minWidth:0}}>
           {activeTab === 'ask' ? (
-            <section className="grid gap-3 min-w-0" style={{ gridTemplateColumns: 'minmax(0, 1fr)' }} aria-label="Ask and Act stream">
-              {askError && (
-                <div className="crm-gate-callout" role="alert" style={{ overflowWrap: 'anywhere' }}>
-                  {askError}
-                </div>
-              )}
+            <section className="grid gap-3 min-w-0" style={{ gridTemplateColumns: 'minmax(0, 1fr)' }} aria-label="Assistant conversation">
+              {missingThread && <div className="crm-question">{selectedTitle}</div>}
+              {askError && <Notice error title={missingThread ? 'This question is unavailable.' : 'Request failed.'}
+                action={missingThread && activeThreadId ? <>
+                  <Button variant="secondary" size="sm" onClick={() => void selectThread(activeThreadId)}>Try again</Button>
+                  <Button variant="secondary" size="sm" onClick={() => startNewThread()}>New question</Button>
+                </> : failedQuestion && composer.trim() === failedQuestion &&
+                  <Button variant="secondary" size="sm" onClick={() => void submitQuestion(failedQuestion)}>Try again</Button>}>
+                {askError.replace(/^This question is unavailable\. /, '')}
+              </Notice>}
 
-              {visibleTurns.length === 0 ? (
+              {missingThread ? null : visibleTurns.length === 0 ? (
                 <div
                   className="crm-card"
                   style={{
@@ -1387,8 +1410,11 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                   </div>
                   <div style={{ display: 'grid', gap: '0.375rem', width: '100%', maxWidth: '34rem', minWidth: 0 }}>
                     <h2 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600, letterSpacing: '-0.015em', overflowWrap: 'anywhere' }}>
-                      Ask across your CRM, transcripts, and relationships
+                      What would you like to know?
                     </h2>
+                    <p className="crm-muted" style={{ margin: 0, lineHeight: 1.55, overflowWrap: 'anywhere' }}>
+                      Review suggested changes before you approve them.
+                    </p>
                   </div>
                   <div
                     style={{
@@ -1430,7 +1456,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                 <div
                   aria-live="polite"
                   aria-busy={streamingTurn !== null}
-                  style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '1rem', minWidth: 0 }}
+                  style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: streamingTurn ? '0.25rem' : '1rem', minWidth: 0 }}
                 >
                   {visibleTurns.map((turn, idx) => {
                     const isStreamingThis = streamingTurn !== null && turn.id === streamingTurn.id;
@@ -1440,71 +1466,32 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                         style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', minWidth: 0 }}
                       >
                         {/* User Prompt */}
-                        <div
-                          style={{
-                            padding: '0.75rem 1rem',
-                            border: '1px solid var(--ds-line)',
-                            borderRadius: 'var(--ds-radius-md)',
-                            backgroundColor: 'var(--ds-subtle)',
-                            display: 'grid',
-                            gap: '0.25rem',
-                            minWidth: 0,
-                          }}
-                        >
-                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                            <span className="crm-dim" style={{ fontWeight: 600 }}>
-                              You, turn {idx + 1}
-                            </span>
-                            {turn.created_at && (
-                              <span className="crm-dim">{formatRelativeTime(turn.created_at)}</span>
-                            )}
-                          </div>
-                          <p style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 500, lineHeight: 1.45, overflowWrap: 'anywhere' }}>
+                        <div className="crm-question">
+                          <p style={{ margin: 0, fontSize: '0.875rem', fontWeight: 400, lineHeight: 1.45, overflowWrap: 'anywhere' }}>
                             {turn.question}
                           </p>
                         </div>
 
                         {/* Agent Response */}
                         <div
-                          className="crm-card"
+                          className="crm-runs"
                           style={{ gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.875rem', minWidth: 0 }}
                         >
-                          {isStreamingThis && streamStatus && (
-                            <div
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '0.5rem',
-                                fontSize: '0.75rem',
-                                color: 'var(--ds-accent)',
-                                fontWeight: 500,
-                              }}
-                            >
-                              <span className="crm-live-dot" style={{ backgroundColor: 'var(--ds-accent)' }} aria-hidden="true" />
-                              <span>{streamStatus}</span>
-                            </div>
-                          )}
-
-                          {/* Collapsible tool-call trace chips */}
-                          {turn.tool_calls.length > 0 && (
-                            <ToolTraceStrip traces={turn.tool_calls} />
-                          )}
-
-                          {/* Streamed markdown answer */}
+                          {isStreamingThis && <div className="crm-answer-progress">
+                            <progress aria-label="Preparing an answer" />
+                            {streamStatus?.startsWith('Falling back') ? 'Trying another way to read the records…' : 'Looking through your pipeline and recent messages…'}
+                            <Button variant="secondary" onClick={() => abortRef.current?.abort()}>Stop</Button>
+                          </div>}
                           {turn.answer_markdown ? (
-                            <AgentAnswer markdown={turn.answer_markdown} />
-                          ) : isStreamingThis ? (
-                            <div className="crm-muted" style={{ fontSize: '0.8125rem' }}>
-                              Synthesizing grounded response…
-                            </div>
-                          ) : (
+                            <div className="crm-answer"><span aria-hidden="true">A</span><AgentAnswer markdown={turn.answer_markdown} /></div>
+                          ) : isStreamingThis ? null : (
                             <p className="crm-muted" style={{ margin: 0 }}>
-                              The agent returned no answer.
+                              The Assistant returned no answer.
                             </p>
                           )}
 
                           {/* Grounded clickable citations */}
-                          <CitationChips citations={turn.citations} />
+
 
                           {/* Inline interactive tables & SVG charts */}
                           {turn.artifacts.length > 0 && (
@@ -1525,47 +1512,41 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                               {turn.pipeline_proposals.map((prop, pIdx) => {
                                 const pKey = `pipeline:${turn.id}:${prop.action}:${prop.pipeline_slug}:${pIdx}`;
                                 const pState = actionStates[pKey];
+                                const creating = prop.action === 'create_pipeline';
+                                const currency = currencyEdit || prop.currency || 'USD';
+                                const request = creating ? {
+                                  action: prop.action, pipeline_slug: prop.pipeline_slug, pipeline_name: prop.pipeline_name,
+                                  currency, description: prop.description, is_default: prop.is_default, stages: prop.stages,
+                                } : prop;
                                 return (
-                                  <div
-                                    key={pKey}
-                                    style={{
-                                      padding: '0.75rem 0.875rem',
-                                      border: '1px solid var(--ds-line)',
-                                      borderRadius: 'var(--ds-radius-sm)',
-                                      backgroundColor: 'var(--ds-subtle)',
-                                      display: 'grid',
-                                      gap: '0.4375rem',
-                                      minWidth: 0,
-                                    }}
-                                  >
-                                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                                      <strong style={{ fontSize: '0.8125rem', fontWeight: 600 }}>
-                                        Pipeline proposal: {prop.action.replace(/_/g, ' ')} ({prop.pipeline_name ?? prop.pipeline_slug})
-                                      </strong>
-                                      <span className="crm-pill crm-mono">{prop.pipeline_slug}</span>
-                                    </div>
-                                    {prop.rationale && (
-                                      <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
-                                        {prop.rationale}
-                                      </p>
-                                    )}
-                                    {Array.isArray(prop.stages) && prop.stages.length > 0 && (
-                                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-                                        {prop.stages.map((st) => (
-                                          <span key={st.slug} className="crm-pill">
-                                            {st.name} ({Math.round((st.probability_bps ?? 0) / 100)}%)
-                                          </span>
-                                        ))}
-                                      </div>
-                                    )}
-                                    {prop.stage && (
-                                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-                                        <span className="crm-pill">
-                                          Stage: {prop.stage.name} ({Math.round((prop.stage.probability_bps ?? 0) / 100)}%)
-                                        </span>
-                                      </div>
-                                    )}
-                                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+                                  <div key={pKey} className="crm-change-card">
+                                    <span>{creating ? 'Create a pipeline' : formatHumanLabel(prop.action)} · {prop.pipeline_name ?? prop.pipeline_slug}</span>
+                                    <Button variant="secondary" onClick={() => {setCurrencyEdit(''); setReviewKey(pKey);}}>Review pipeline</Button>
+                                    {reviewKey === pKey && <SidePanel title={creating ? 'Create a pipeline' : 'Review pipeline'} onClose={() => {
+                                      if (pState?.phase !== 'busy') setReviewKey(null);
+                                    }}>
+                                    <div className="crm-change-card">
+                                      {creating ? <>
+                                        <strong>{prop.pipeline_name || formatHumanLabel(prop.pipeline_slug)}</strong>
+                                        {prop.description && <p>{prop.description}</p>}
+                                        {prop.is_default && <p>This will be the default pipeline.</p>}
+                                        <div className="crm-form-field crm-form-label">Currency
+                                          <CrmSelect ariaLabel="Currency" value={currency} onChange={setCurrencyEdit}
+                                            disabled={pState?.phase === 'busy' || pState?.phase === 'done'}
+                                            options={Array.from(new Set(['USD','EUR','GBP','CAD','AUD',currency])).map(value=>({
+                                              value,label:value === 'USD' ? 'US dollar' : value === 'EUR' ? 'Euro' : value
+                                            }))}/>
+                                        </div>
+                                        <div className="crm-table-wrap"><table className="crm-table">
+                                          <thead><tr><th>Stage</th><th>Chance</th></tr></thead>
+                                          <tbody>{prop.stages?.map(stage=><tr key={stage.slug}><td>{stage.name}
+                                            {Object.entries(stage).filter(([key])=>!['slug','name','probability_bps'].includes(key)).map(([key,value])=>
+                                              <div key={key} className="crm-muted">{formatHumanLabel(key)} · {formatProposedValue(value)}</div>)}
+                                          </td><td>{stage.probability_bps == null ? '—' : stage.probability_bps/100+'%'}</td></tr>)}</tbody>
+                                        </table></div>
+                                        <Disclosure summary="For developers"><pre>{JSON.stringify(request,null,2)}</pre></Disclosure>
+                                      </> : <ProposalChanges kind={prop.action} payload={{...prop}} />}
+                                      {prop.rationale && <p className="crm-muted">{prop.rationale}</p>}
                                       <button
                                         type="button"
                                         className="crm-btn crm-btn-primary crm-btn-sm"
@@ -1573,7 +1554,10 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                                         onClick={async () => {
                                           setActionStates((prev) => ({ ...prev, [pKey]: { phase: 'busy', mode: 'execute' } }));
                                           try {
-                                            await crmRequest('agent/ask/apply-pipeline', 'POST', prop as unknown as Record<string, unknown>);
+                                            const result = await crmRequest('agent/ask/apply-pipeline', 'POST', {...request});
+                                            if (result.applied !== true || asObject(result.pipeline).slug !== prop.pipeline_slug) {
+                                              throw Error('Pipeline change unconfirmed.');
+                                            }
                                             setActionStates((prev) => ({
                                               ...prev,
                                               [pKey]: {
@@ -1581,7 +1565,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                                                 receipt: formatActionReceipt(
                                                   'executed',
                                                   'execute',
-                                                  `Applied ${prop.action} on pipeline ${prop.pipeline_slug}`,
+                                                  `Applied ${formatHumanLabel(prop.action)} on ${prop.pipeline_name || formatHumanLabel(prop.pipeline_slug)}`,
                                                 ),
                                               },
                                             }));
@@ -1600,7 +1584,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                                           ? 'Applying…'
                                           : pState?.phase === 'done'
                                             ? 'Applied'
-                                            : 'Apply Pipeline Change'}
+                                            : creating ? 'Create pipeline' : 'Apply pipeline change'}
                                       </button>
                                       {pState?.phase === 'done' && (
                                         <Link
@@ -1613,7 +1597,9 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                                       {pState?.phase === 'failed' && (
                                         <span style={{ fontSize: '0.75rem', color: 'var(--ds-danger)' }}>{pState.message}</span>
                                       )}
+                                      <Button variant="secondary" disabled={pState?.phase === 'busy'} onClick={()=>setReviewKey(null)}>{pState?.phase === 'done' ? 'Close' : 'Cancel'}</Button>
                                     </div>
+                                    </SidePanel>}
                                   </div>
                                 );
                               })}
@@ -1634,55 +1620,34 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                           )}
 
                           {/* Governed proposed actions */}
-                          {turn.proposed_actions.length > 0 && (
+                          {turn.proposed_actions.some(action => !dismissed.includes(turn.id + ":" + action.id)) && (
                             <section
                               aria-label="Proposed actions"
+                              className={turn.proposed_actions.every(action => action.kind === 'create_record') ? "crm-record-proposals" : "crm-proposal-list"}
                               style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.5rem', minWidth: 0 }}
                             >
-                              <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--ds-muted)' }}>
-                                Governed Actions
+                              <span>
+                                Suggested next steps
                               </span>
+                              <p className="crm-muted">Nothing changes until you approve. Hide removes a suggestion for this visit.</p>
                               <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.5rem', minWidth: 0 }}>
                                 {turn.proposed_actions.map((action) => {
                                   const stateKey = `${turn.id}:${action.id}`;
+                                  if (dismissed.includes(stateKey)) return null;
                                   const state =
                                     actionStates[stateKey] ??
                                     (action.receipt ? { phase: 'done' as const, receipt: action.receipt } : undefined);
+                                  const review = reviewProposal(action, turn);
+                                  const fields = review.request.body;
+                                  const createCompany = action.kind === 'create_record' && action.object_slug === 'company' && review.allowed && !action.requires_approval &&
+                                    typeof fields.name === 'string' && typeof fields.domain === 'string' && Object.values(fields).every(value=>typeof value === 'string');
+                                  const draft = Boolean(action.payload.draft_reply_text || action.payload.draft_email_body);
+                                  const record = turn.artifacts.flatMap(item => item.kind === 'table' ? item.rows : []).find(row => row.id === action.record_id);
+                                  const company = asText(record?.company_name);
                                   const busyMode = state?.phase === 'busy' ? state.mode : null;
-                                  return (
-                                    <div
-                                      key={action.id}
-                                      style={{
-                                        padding: '0.75rem 0.875rem',
-                                        border: '1px solid var(--ds-line)',
-                                        borderRadius: 'var(--ds-radius-sm)',
-                                        backgroundColor: 'var(--ds-subtle)',
-                                        display: 'grid',
-                                        gap: '0.4375rem',
-                                        minWidth: 0,
-                                      }}
-                                    >
-                                      <div
-                                        style={{
-                                          display: 'flex',
-                                          flexWrap: 'wrap',
-                                          alignItems: 'center',
-                                          justifyContent: 'space-between',
-                                          gap: '0.5rem',
-                                        }}
-                                      >
-                                        <strong style={{ fontSize: '0.8125rem', fontWeight: 600, overflowWrap: 'anywhere' }}>
-                                          {action.title}
-                                        </strong>
-                                        <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.3125rem' }}>
-                                          <span className="crm-pill">{formatHumanLabel(action.kind)}</span>
-                                          <span className={`crm-pill ${askActionRiskTone(action.risk)}`}>
-                                            {action.risk === 'high' ? 'High risk' : 'Standard'}
-                                          </span>
-                                        </div>
-                                      </div>
-
-                                      {action.rationale && (
+                                  const changes = <>
+                                      <ProposalChanges inline={reviewKey !== stateKey} review={review} kind={action.kind} payload={action.payload} />
+                                      {action.rationale && !review.conflict && !review.task && (
                                         <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>
                                           {action.rationale}
                                         </p>
@@ -1694,6 +1659,8 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                                         </div>
                                       )}
 
+                                  </>;
+                                  const controls = <>
                                       {state?.phase === 'done' ? (
                                         <div
                                           className="crm-subtle-banner"
@@ -1710,25 +1677,113 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                                         </div>
                                       ) : (
                                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4375rem' }}>
-                                          <button
-                                            type="button"
-                                            className="crm-btn crm-btn-primary crm-btn-sm"
-                                            disabled={busyMode !== null || isStreamingThis}
-                                            onClick={() => void executeProposedAction(turn.id, action, 'execute')}
-                                          >
-                                            <Play size={12} aria-hidden="true" />
-                                            {busyMode === 'execute' ? 'Executing…' : 'Execute'}
-                                          </button>
-                                          <button
+                                          {!action.requires_approval && review.request!==review.queue && <button
                                             type="button"
                                             className="crm-btn crm-btn-sm"
-                                            disabled={busyMode !== null || isStreamingThis}
-                                            onClick={() => void executeProposedAction(turn.id, action, 'queue_autopilot')}
+                                            disabled={!review.allowed || busyMode !== null || isStreamingThis}
+                                            onClick={() => void executeProposedAction(turn.id, action, review.request)}
                                           >
-                                            <ListPlus size={12} aria-hidden="true" />
-                                            {busyMode === 'queue_autopilot' ? 'Queuing…' : 'Queue to Autopilot'}
+
+                                            {busyMode === 'execute' ? 'Executing…' : 'Approve and run'}
+                                          </button>}
+                                          <button
+                                            type="button"
+                                            className={action.requires_approval && !review.conflict ? 'crm-btn crm-btn-primary' : 'crm-btn crm-btn-sm'}
+                                            disabled={!review.queueAllowed || busyMode !== null || isStreamingThis}
+                                            onClick={() => void executeProposedAction(turn.id, action, review.queue)}
+                                          >
+
+                                            {busyMode === 'queue_autopilot' ? 'Queuing…' : review.conflict ? 'Approve change' : action.requires_approval ? 'Request approval' : 'Queue for later'}
                                           </button>
                                         </div>
+                                      )}
+                                      {!review.allowed && <Button variant="secondary" onClick={() => startNewThread(turn.question)}>Ask again</Button>}
+                                  </>;
+                                  return (
+                                    <div
+                                      key={action.id}
+                                      className={createCompany ? "crm-change-card" : undefined}
+                                      style={createCompany ? undefined : {
+                                        padding: '.75rem', borderTop:'1px solid var(--ds-line)',
+                                        display: 'flex', flexWrap:'wrap',alignItems:'center',justifyContent:'space-between',
+                                        gap: '0.4375rem',
+                                        minWidth: 0,
+                                      }}
+                                    >
+                                      <div
+                                        style={{
+                                          display: 'flex',
+                                          flexWrap: 'wrap',
+                                          alignItems: 'center',
+                                          justifyContent: 'space-between',
+                                          gap: '0.5rem',
+                                        }}
+                                      >
+                                        <strong style={{ fontSize: '0.875rem', fontWeight: 500, overflowWrap: 'anywhere' }}>
+                                          {action.title}
+                                          {review.task && !review.conflict && <span className="crm-step-detail">{company && company + ', '}{review.task.target} · New task. {review.task.due ? 'Due ' + review.task.due : 'No due date'}</span>}
+                                          {draft && <span className="crm-step-detail">Open the draft to review its recipient and full text.</span>}
+                                        </strong>
+                                        <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.3125rem' }}>
+                                          {action.risk === 'high' && <span className="crm-state">High risk</span>}
+                                        </div>
+                                      </div>
+
+                                      <div className="crm-step-buttons">
+                                        {state?.phase !== 'done' && <Button variant="secondary" disabled={busyMode !== null}
+                                          onClick={() => setDismissed(prev => [...prev,stateKey])}>Hide</Button>}
+                                        <Button variant="secondary" onClick={() => {setWebsiteEdit(null);setReviewKey(stateKey);}}>
+                                          {state?.phase === 'done' ? 'View result' : review.task ? 'Approve task' : draft ? 'Read draft' : 'Review change'}
+                                        </Button>
+                                      </div>
+                                      {reviewKey === stateKey && createCompany ? (
+                                        <SidePanel title="Create a record" onClose={()=>{if (!busyMode) setReviewKey(null);}}>
+                                          <div className="crm-change-card">
+                                            <strong>{asText(fields.name)}</strong>
+                                            <dl className="crm-plain-facts">
+                                              <dt>Record type</dt><dd>Company</dd>
+                                              {Object.entries(fields).filter(([key])=>key !== 'name' && key !== 'domain').map(([key,value])=>
+                                                <div key={key} style={{display:'contents'}}><dt>{formatHumanLabel(key)}</dt><dd>{String(value) || 'Empty'}</dd></div>)}
+                                            </dl>
+                                            <label className="crm-form-field">Website
+                                              <input className="crm-input" value={websiteEdit ?? asText(fields.domain)} disabled={!!busyMode || state?.phase === 'done'}
+                                                onChange={event=>setWebsiteEdit(event.target.value)} />
+                                            </label>
+                                            {state?.phase === 'failed' && <p role="alert">{state.message}</p>}
+                                            {state?.phase === 'done' ? <p role="status">{state.receipt}</p> : <>
+                                              <Button variant="ink" disabled={!!busyMode} onClick={()=>void executeProposedAction(turn.id,action,{
+                                                ...review.request,body:{...fields,domain:websiteEdit ?? fields.domain}
+                                              })}>Create company</Button>
+                                              <Button variant="secondary" disabled={!!busyMode} onClick={()=>setReviewKey(null)}>Cancel</Button>
+                                              <Button variant="secondary" disabled={!review.queueAllowed || !!busyMode || (websiteEdit !== null && websiteEdit !== fields.domain)}
+                                                onClick={()=>void executeProposedAction(turn.id,action,review.queue)}>Queue original for later</Button>
+                                              {websiteEdit !== null && websiteEdit !== fields.domain && <p className="crm-muted">Only the original website can be queued.</p>}
+                                            </>}
+                                          </div>
+                                        </SidePanel>
+                                      ) : reviewKey === stateKey ? (
+                                        <SidePanel title="Review change" onClose={() => setReviewKey(null)}
+                                          footer={<div className="crm-panel-buttons">
+                                            {controls}
+                                            {!review.conflict && <Button variant="secondary" disabled={busyMode !== null} onClick={() => setReviewKey(null)}>
+                                              {state?.phase === 'done' ? 'Close' : 'Cancel'}
+                                            </Button>}
+                                          </div>}>
+                                          {!review.conflict && <h3 className="text-sm font-medium">{action.kind === 'create_task' ? 'Add a task' : action.title}</h3>}
+                                          {review.task && !review.conflict && <p className="crm-help" style={{marginTop:"-.75rem"}}>{company && company + ' · '}{review.task.target}</p>}
+                                          {changes}
+                                        </SidePanel>
+                                      ) : !action.requires_approval && (action.kind !== 'create_record' || !review.allowed) ? (
+                                        <div className="crm-section" style={{ width:'100%' }}>
+                                          {changes}
+                                          {controls}
+                                        </div>
+                                      ) : state?.phase === 'failed' ? (
+                                        <p role="alert" className="crm-gate-callout">{state.message}</p>
+                                      ) : !review.allowed && (
+                                        <p role="alert" className="crm-muted">
+                                          {review.conflict ? 'The target changed.' : review.heading || 'No changes available to review'}
+                                        </p>
                                       )}
                                     </div>
                                   );
@@ -1737,16 +1792,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                             </section>
                           )}
 
-                          {/* Footer meta */}
-                          {!isStreamingThis && (
-                            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem', paddingTop: '0.25rem' }}>
-                              <span className="crm-pill crm-pill-agent">{aiEngineLabel(turn.ai_meta)}</span>
-                              {turn.ai_model && <span className="crm-dim crm-mono">{turn.ai_model}</span>}
-                              {turn.ai_meta.latencyMs != null && turn.ai_meta.latencyMs > 0 && (
-                                <span className="crm-pill crm-num">{Math.round(turn.ai_meta.latencyMs)} ms</span>
-                              )}
-                            </div>
-                          )}
+                          <CitationChips showFrom citations={turn.citations} />
                         </div>
                       </article>
                     );
@@ -1758,57 +1804,23 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
               {/* Bottom Composer */}
               <form
                 onSubmit={handleComposerSubmit}
-                className="crm-card"
-                style={{
-                  padding: '0.75rem',
-                  gap: '0.5rem',
-                  minWidth: 0,
-                  maxWidth: '100%',
-                }}
+                className="crm-question-field"
               >
                 <textarea
                   ref={composerRef}
-                  aria-label="Ask the Revenue Agent"
+                  aria-label="Ask the Assistant"
+                  disabled={Boolean(missingThread)}
                   className="crm-textarea"
-                  rows={2}
-                  style={{ width: '100%', minHeight: '3.25rem', maxHeight: '10rem', resize: 'vertical' }}
-                  placeholder="Ask about pipeline by stage, warm intros, transcript objections, or propose a new custom field…"
+                  rows={1}
+                  placeholder="Ask about deals, people or replies"
                   value={composer}
                   onChange={(e) => setComposer(e.target.value)}
                   onKeyDown={handleComposerKeyDown}
                 />
-                <div
-                  style={{
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '0.5rem',
-                  }}
-                >
-                  <span className="crm-dim">
-                    {activeThreadId ? 'Continuing multi-turn thread' : 'New thread'}. Enter to send, Shift+Enter for newline
-                  </span>
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4375rem' }}>
-                    {streamingTurn && (
-                      <button
-                        type="button"
-                        className="crm-btn crm-btn-sm"
-                        onClick={() => abortRef.current?.abort()}
-                      >
-                        <Square size={12} aria-hidden="true" /> Stop
-                      </button>
-                    )}
-                    <button
-                      type="submit"
-                      className="crm-btn crm-btn-primary crm-btn-sm"
-                      disabled={streamingTurn !== null || !composer.trim()}
-                    >
-                      <Send size={13} aria-hidden="true" />
-                      {streamingTurn ? 'Streaming…' : 'Send'}
-                    </button>
-                  </div>
-                </div>
+                <Button type="submit" variant="ink" size="sm"
+                  disabled={Boolean(missingThread) || loadingThreadId !== null || streamingTurn !== null || !composer.trim()}>
+                  Ask
+                </Button>
               </form>
             </section>
           ) : (
@@ -1816,79 +1828,40 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
             <section
               className="grid gap-3 min-w-0"
               style={{ gridTemplateColumns: 'minmax(0, 1fr)' }}
-              aria-label="AI Field Backfill Jobs"
+              aria-label="Fill a field"
             >
-              {/* Launch Governed Backfill Form */}
-              <section className="crm-card" style={{ gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.875rem' }}>
-                <div className="crm-section-head">
-                  <div>
-                    <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>
-                      Launch Governed AI Field Backfill
-                    </h2>
-                  </div>
-                  <span className="crm-pill crm-pill-agent">Evidence-grounded</span>
-                </div>
-
-                <form onSubmit={launchBackfillJob} className="crm-form-panel">
-                  <div className="crm-form-grid">
-                    <div className="crm-form-field">
-                      <label htmlFor="ask-bf-object" className="crm-form-label">Target object</label>
-                      <CrmSelect
-                        id="ask-bf-object"
-                        ariaLabel="Target object"
-                        value={bfObjectSlug}
-                        options={BACKFILL_OBJECT_OPTIONS}
-                        onChange={setBfObjectSlug}
-                      />
-                    </div>
-
-                    <div className="crm-form-field">
-                      <label htmlFor="ask-bf-field" className="crm-form-label">Field slug</label>
-                      <input
-                        id="ask-bf-field"
-                        className="crm-input crm-mono"
-                        placeholder="e.g. competitor"
-                        value={bfFieldSlug}
-                        onChange={(e) => setBfFieldSlug(e.target.value)}
-                      />
-                    </div>
-
-                    <div className="crm-form-field">
-                      <label htmlFor="ask-bf-mode" className="crm-form-label">Execution mode</label>
-                      <CrmSelect
-                        id="ask-bf-mode"
-                        ariaLabel="Execution mode"
-                        value={bfMode}
-                        options={BACKFILL_MODE_OPTIONS}
-                        onChange={(val) => setBfMode(val === 'apply' ? 'apply' : 'propose')}
-                      />
-                    </div>
-
-                    <div className="crm-form-field">
-                      <label htmlFor="ask-bf-max" className="crm-form-label">Max records</label>
-                      <input
-                        id="ask-bf-max"
-                        type="number"
-                        min={1}
-                        max={250}
-                        className="crm-input crm-num"
-                        value={bfMaxRecords}
-                        onChange={(e) => setBfMaxRecords(Number(e.target.value))}
-                      />
-                    </div>
-                  </div>
-
+              <div className="crm-fill-grid">
+              <section>
+                <form onSubmit={launchBackfillJob} className="crm-runs">
                   <div className="crm-form-field">
-                    <label htmlFor="ask-bf-prompt" className="crm-form-label">Extraction prompt</label>
-                    <textarea
-                      id="ask-bf-prompt"
-                      className="crm-textarea"
-                      rows={2}
-                      placeholder="Extract the primary incumbent competitor mentioned in call transcripts, buyer emails, or deal notes."
-                      value={bfPrompt}
-                      onChange={(e) => setBfPrompt(e.target.value)}
-                    />
+                    <label htmlFor="ask-bf-object" className="crm-form-label">Records</label>
+                    <CrmSelect id="ask-bf-object" ariaLabel="Records" value={bfObjectSlug}
+                      options={BACKFILL_OBJECT_OPTIONS} onChange={setBfObjectSlug} />
                   </div>
+                  <label className="crm-form-field">
+                    <span className="crm-form-label">Field</span>
+                    <input className="crm-input" value={bfFieldSlug} required maxLength={63}
+                      onChange={event => setBfFieldSlug(event.target.value)} />
+                  </label>
+                  <label className="crm-form-field">
+                    <span className="crm-form-label">What to look for</span>
+                    <textarea className="crm-textarea" rows={3} required minLength={3} maxLength={2000}
+                      placeholder="Describe what to find in emails, call notes and history."
+                      value={bfPrompt} onChange={event => setBfPrompt(event.target.value)} />
+                  </label>
+                  <fieldset className="crm-backfill-modes">
+                    <legend className="crm-form-label">When it finds a value</legend>
+                    <label><input type="radio" name="backfill-mode" checked={bfMode === 'propose'}
+                      onChange={() => setBfMode('propose')} /> Ask me first</label>
+                    <label><input type="radio" name="backfill-mode" checked={bfMode === 'apply'}
+                      onChange={() => setBfMode('apply')} /> Save it when it is 70% sure or more</label>
+                  </fieldset>
+                  <label className="crm-form-field">
+                    <span className="crm-form-label">Up to</span>
+                    <span className="crm-record-limit"><input type="number" required min={1} max={250} className="crm-input crm-num"
+                      value={bfMaxRecords} onChange={event => setBfMaxRecords(Number(event.target.value))} /><span aria-hidden="true">records</span></span>
+                    <span className="crm-help">1 to 250 records</span>
+                  </label>
 
                   {bfError && (
                     <div className="crm-gate-callout" role="alert" style={{ fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>
@@ -1896,232 +1869,101 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                     </div>
                   )}
 
-                  {bfNotice && (
-                    <div
-                      className="crm-subtle-banner"
-                      role="status"
-                      style={{
-                        backgroundColor: 'var(--ds-success-soft)',
-                        color: 'var(--ds-success)',
-                        justifyContent: 'flex-start',
-                        gap: '0.375rem',
-                      }}
-                    >
-                      <Check size={14} aria-hidden="true" />
-                      <span style={{ overflowWrap: 'anywhere' }}>{bfNotice}</span>
-                    </div>
-                  )}
-
-                  <div className="crm-form-footer">
-                    <span className="crm-dim">
-                      Propose mode writes zero records until you apply high-confidence proposals.
-                    </span>
-                    <button
-                      type="submit"
-                      className="crm-btn crm-btn-primary crm-btn-sm"
-                      disabled={bfSubmitting}
-                    >
-                      <Play size={13} aria-hidden="true" />
-                      {bfSubmitting ? 'Running backfill…' : 'Start AI Backfill Job'}
-                    </button>
-                  </div>
+                  <Button type="submit" variant={bfOverwrite ? "secondary" : "ink"} disabled={bfSubmitting}>
+                    {bfSubmitting ? 'Looking for values…' : 'Start'}
+                  </Button>
+                  <span className="crm-dim">
+                    {bfMode === 'propose' ? 'It reads emails, call notes and history. With "Ask me first", nothing is written until you say so.'
+                      : 'Automatic saving can replace values at 70% confidence or higher.'}
+                  </span>
                 </form>
               </section>
 
-              {/* Backfill Jobs List */}
-              <div className="crm-section-head">
-                <h2>Backfill Jobs ({backfillJobs.length})</h2>
-                <button
-                  type="button"
-                  className="crm-btn crm-btn-sm"
-                  disabled={bfRefreshing}
-                  onClick={() => void refreshBackfillJobs()}
-                >
-                  <RefreshCw size={12} aria-hidden="true" />
-                  {bfRefreshing ? 'Refreshing…' : 'Refresh'}
-                </button>
+              <div className="crm-runs">
+              <div className="crm-table-wrap">
+                <table className="crm-table crm-run-table" aria-label="Runs" aria-busy={bfRefreshing}>
+                  <thead><tr><th>Run</th><th>Read</th><th>Found</th><th>Saved</th><th>State</th></tr></thead>
+                  <tbody>
+                    {backfillJobs.map(job => {
+                      const pending = job.status === 'completed' && job.proposals.some(item => !item.applied && item.proposed_value != null && item.proposed_value !== '');
+                      const hidden = discardedRuns.includes(job.id);
+                      return <tr key={job.id} aria-selected={selectedJob?.id === job.id}>
+                        <td><button type="button" onClick={()=>setBfSelectedJobId(job.id)}>
+                          <strong>{formatHumanLabel(job.field_slug)}, {job.object_slug === 'person' ? 'people' : formatHumanLabel(job.object_slug).toLowerCase()+'s'}</strong>
+                          <span className="crm-muted">{job.created_at ? formatShortDate(job.created_at) : '—'}{job.creator && ', '+job.creator}</span>
+                        </button></td>
+                        <td>{job.processed_records ?? '—'}</td><td>{job.proposed_count ?? '—'}</td><td>{job.applied_count ?? '—'}</td>
+                        <td data-pending={pending && !hidden} className={job.status === 'failed' ? 'crm-job-failed' : ''}>{pending ? hidden ? 'Discarded here' : 'Waiting for you' : job.status === 'completed' ? 'Done' : formatHumanLabel(job.status)}</td>
+                      </tr>;
+                    })}
+                    {!backfillJobs.length && <tr><td colSpan={5}>{bfRefreshing ? 'Loading…' : 'Start a run to see values and evidence here.'}</td></tr>}
+                  </tbody>
+                </table>
               </div>
-
-              {backfillJobs.length === 0 ? (
-                <div className="crm-empty-card">
-                  <div className="crm-empty-icon">
-                    <Layers size={18} aria-hidden="true" />
-                  </div>
-                  <strong style={{ fontSize: '0.9375rem' }}>No AI field backfill jobs yet</strong>
-                  <p className="crm-muted" style={{ margin: 0, maxWidth: '30rem' }}>
-                    Launch a batch backfill above or approve a schema evolution proposal from Ask &amp; Act to populate
-                    custom fields with confidence scores and transcript evidence.
-                  </p>
+              {selectedJob && <section className="crm-runs" aria-label="Run results">
+                {selectedJob.error_message && <JobFailure reason={selectedJob.error_message} />}
+                <div className="crm-found-values">
+                {(!discarded || values.length > 0) && <DataTable label="Values found" compactColumns={['record','value','confidence','evidence']} rows={values} rowId={proposal => proposal.record_id}
+                  rowHref={proposal => sanitizeSafeRelativePath(`/records/${selectedJob.object_slug}/${proposal.record_id}`) ?? '/directory'}
+                  LinkComponent={Link}
+                  columns={[
+                    {id:'record', width:'27%', label:'Record', phone:'primary', cell:proposal => <span className="crm-name-line" title={proposal.record_title}>{proposal.record_title}</span>},
+                    {id:'value', width:'17%', label:'Found value', phone:'secondary', cell:proposal => formatProposedValue(proposal.proposed_value)},
+                    {id:'confidence', width:'4.5rem', align:'right', label:'Sure', phone:'value', cell:proposal => proposal.confidence == null ? '—' : `${Math.round(proposal.confidence * 100)}%`},
+                    {id:'evidence', label:'Where it says so', phone:'extra', cell:proposal => {
+                      const [line,...source] = proposal.evidence.split('\n');
+                      return <>{line || '—'}{source.length > 0 && <div className="crm-help">{source.join(' ')}</div>}</>;
+                    }},
+                    {id:'saved', label:'State', phone:'state', cell:proposal => proposal.applied ? 'Saved' : 'Pending'},
+                  ]}
+                  rowActions={proposal => proposal.applied ? <span className="hidden md:inline">Saved</span> : proposal.proposed_value != null && proposal.proposed_value !== '' && (
+                    <Button variant="secondary" size="sm" disabled={bfApplyingJobId !== null}
+                      onClick={() => void applyHighConfidenceJob(selectedJob.id, [proposal], 0)}>Save</Button>
+                  )}/>}
+                {discarded ? <p role="status">Discarded pending values for this visit. <button className="font-medium text-ds-muted" onClick={()=>setDiscardedRuns(ids=>ids.filter(id=>id!==selectedJob.id))}>Show again</button></p> :
+                  <p className="crm-muted">{selectedJob.proposed_count ?? 'Not known'} found in {selectedJob.processed_records ?? 'Not known'} records.</p>}
                 </div>
-              ) : (
-                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.75rem', minWidth: 0 }}>
-                  {backfillJobs.map((job) => {
-                    const highConfidencePending = job.proposals.filter(
-                      (p) => !p.applied && p.proposed_value !== null && p.confidence >= 0.7,
-                    );
-                    const eligiblePending =
-                      highConfidencePending.length > 0
-                        ? highConfidencePending
-                        : job.proposals.filter((p) => !p.applied && p.proposed_value !== null && p.confidence >= 0.5);
-                    const applyThreshold = highConfidencePending.length > 0 ? 0.7 : 0.5;
-                    const statusTone =
-                      job.status === 'completed'
-                        ? 'crm-pill crm-pill-ok'
-                        : job.status === 'failed'
-                          ? 'crm-pill crm-pill-danger'
-                          : 'crm-pill crm-pill-warn';
-
-                    return (
-                      <article
-                        key={job.id}
-                        className="crm-card"
-                        style={{ gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.75rem', minWidth: 0 }}
-                      >
-                        <div
-                          style={{
-                            display: 'flex',
-                            flexWrap: 'wrap',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: '0.5rem',
-                          }}
-                        >
-                          <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.4375rem', minWidth: 0 }}>
-                            <strong className="crm-mono" style={{ fontSize: '0.875rem', overflowWrap: 'anywhere' }}>
-                              {job.object_slug}.{job.field_slug}
-                            </strong>
-                            <span className={statusTone}>{formatHumanLabel(job.status)}</span>
-                            <span className="crm-pill">{job.mode === 'apply' ? 'Auto-apply' : 'Propose'}</span>
-                          </div>
-                          <span className="crm-dim">{formatRelativeTime(job.created_at)}</span>
-                        </div>
-
-                        {job.prompt && (
-                          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>
-                            {job.prompt}
-                          </p>
-                        )}
-
-                        <div
-                          style={{
-                            display: 'flex',
-                            flexWrap: 'wrap',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: '0.5rem',
-                          }}
-                        >
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', fontSize: '0.75rem' }}>
-                            <span className="crm-chip crm-num">
-                              Scanned {job.processed_records}/{job.total_records}
-                            </span>
-                            <span className="crm-chip crm-num">Proposed {job.proposed_count}</span>
-                            <span className="crm-chip crm-num">Applied {job.applied_count}</span>
-                          </div>
-
-                          {eligiblePending.length > 0 && (
-                            <button
-                              type="button"
-                              className="crm-btn crm-btn-primary crm-btn-sm"
-                              disabled={bfApplyingJobId === job.id}
-                              onClick={() => void applyHighConfidenceJob(job.id, applyThreshold)}
-                            >
-                              <Check size={12} aria-hidden="true" />
-                              {bfApplyingJobId === job.id
-                                ? 'Applying…'
-                                : `Apply High-Confidence Proposals (${eligiblePending.length})`}
-                            </button>
-                          )}
-                        </div>
-
-                        {job.error_message && (
-                          <div className="crm-gate-callout" role="alert" style={{ fontSize: '0.8125rem' }}>
-                            {job.error_message}
-                          </div>
-                        )}
-
-                        {job.proposals.length > 0 && (
-                          <div className="crm-table-wrap">
-                            <table className="crm-table">
-                              <thead>
-                                <tr>
-                                  <th scope="col">Record</th>
-                                  <th scope="col">Proposed Value</th>
-                                  <th scope="col">Confidence</th>
-                                  <th scope="col">Evidence</th>
-                                  <th scope="col" style={{ textAlign: 'right' }}>Status</th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {job.proposals.map((prop) => {
-                                  const recordHref = sanitizeSafeRelativePath(
-                                    `/records/${job.object_slug}/${prop.record_id}`,
-                                  );
-                                  const pct = Math.round(prop.confidence * 100);
-                                  const confTone =
-                                    prop.confidence >= 0.7
-                                      ? 'crm-pill crm-pill-ok crm-num'
-                                      : prop.confidence >= 0.5
-                                        ? 'crm-pill crm-pill-warn crm-num'
-                                        : 'crm-pill crm-num';
-                                  return (
-                                    <tr key={prop.record_id}>
-                                      <td style={{ fontWeight: 500, whiteSpace: 'nowrap' }}>
-                                        {recordHref ? (
-                                          <Link
-                                            href={recordHref}
-                                            style={{
-                                              color: 'var(--ds-foreground)',
-                                              textDecoration: 'underline',
-                                              textUnderlineOffset: '2px',
-                                            }}
-                                          >
-                                            {prop.record_title}
-                                          </Link>
-                                        ) : (
-                                          prop.record_title
-                                        )}
-                                      </td>
-                                      <td className="crm-num" style={{ fontSize: '0.75rem', whiteSpace: 'nowrap' }}>
-                                        {formatProposedValue(prop.proposed_value)}
-                                      </td>
-                                      <td style={{ whiteSpace: 'nowrap' }}>
-                                        <span className={confTone}>{pct}%</span>
-                                      </td>
-                                      <td style={{ color: 'var(--ds-muted)', minWidth: '14rem', maxWidth: '26rem', overflowWrap: 'anywhere' }}>
-                                        {prop.evidence || '—'}
-                                      </td>
-                                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                                        {prop.applied ? (
-                                          <span className="crm-pill crm-pill-ok">
-                                            <span className="crm-pill-dot" aria-hidden="true" />
-                                            Applied
-                                          </span>
-                                        ) : (
-                                          <span className="crm-pill">Pending</span>
-                                        )}
-                                      </td>
-                                    </tr>
-                                  );
-                                })}
-                              </tbody>
-                            </table>
-                            <div className="crm-table-footer">
-                              <span className="crm-num">
-                                {job.proposals.length} proposal{job.proposals.length === 1 ? '' : 's'}, {job.applied_count} applied
-                              </span>
-                              <span>Records apply automatically at ≥ 70% confidence in Apply mode.</span>
-                            </div>
-                          </div>
-                        )}
-                      </article>
-                    );
-                  })}
+                <div className="crm-panel-buttons">
+                  {!discarded && (qualifying.length > 0 ? <Button variant="ink" disabled={bfApplyingJobId !== null}
+                    onClick={() => void applyHighConfidenceJob(selectedJob.id, qualifying, 0.7)}>
+                    {bfApplyingJobId ? 'Saving…' : `Save the ${qualifying.length} it is 70% sure of`}
+                  </Button> : <span className="crm-dim">No pending values at 70% confidence or higher.</span>)}
+                  {values.some(item=>!item.applied && item.proposed_value != null) && <>
+                    <Button variant="secondary" disabled={bfApplyingJobId !== null} onClick={()=>{
+                      if (window.confirm('Discard all pending values for this visit? The run stays in CRM. Saved values will not change.')) {
+                        setDiscardedRuns(ids=>[...ids,selectedJob.id]);
+                      }
+                    }}>Discard all</Button>
+                    <span className="text-[13px] text-ds-muted">This visit only</span>
+                  </>}
                 </div>
-              )}
+              </section>}
+              <Dialog open={bfOverwrite !== null} onOpenChange={open => {
+                if (!open) {setBfOverwrite(null); setBfMode('propose');}
+              }}>
+                <DialogContent>
+                  <DialogTitle>Save new values automatically?</DialogTitle>
+                  {bfOverwrite && <><DialogDescription>
+                    Update {formatHumanLabel(bfOverwrite.field_slug)} on up to {bfOverwrite.max_records} {bfOverwrite.max_records === 1 ? 'record' : 'records'}.
+                    Values at 70% confidence or higher replace existing values without individual review.
+                  </DialogDescription>
+                  <dl className="crm-plain-facts">
+                    <dt>Field</dt><dd>{formatHumanLabel(bfOverwrite.field_slug)}</dd>
+                    <dt>Records</dt><dd>{BACKFILL_OBJECT_OPTIONS.find(option => option.value === bfOverwrite.object_slug)?.label ?? formatHumanLabel(bfOverwrite.object_slug)}</dd>
+                    <dt>Limit</dt><dd>Up to {bfOverwrite.max_records}</dd>
+                  </dl></>}
+                  <DialogFooter>
+                    <Button variant="secondary" onClick={() => {setBfOverwrite(null); setBfMode('propose');}}>Cancel</Button>
+                    <Button variant="ink" disabled={!bfOverwrite || bfSubmitting}
+                      onClick={() => {if (bfOverwrite) void runBackfill(bfOverwrite);}}>Start and save values</Button>
+                  </DialogFooter>
+                </DialogContent>
+              </Dialog>
+              </div>
+              </div>
             </section>
           )}
-        </main>
+        </div>
       </div>
     </div>
   );
@@ -2170,7 +2012,7 @@ function ToolTraceStrip({ traces }: { traces: AskToolTrace[] }) {
               ) : (
                 <ChevronRight size={12} aria-hidden="true" style={{ flexShrink: 0 }} />
               )}
-              <Wrench size={11} aria-hidden="true" style={{ color: 'var(--ds-accent)', flexShrink: 0 }} />
+
               <span className="crm-mono" style={{ fontWeight: 600, flexShrink: 0 }}>
                 {trace.tool}
               </span>
@@ -2227,4 +2069,11 @@ function ToolTraceStrip({ traces }: { traces: AskToolTrace[] }) {
       })}
     </div>
   );
+}
+
+
+export function JobFailure({reason}: {reason: string}) {
+  return <div className="crm-gate-callout" role="alert" style={{ fontSize: '0.8125rem' }}>
+    Could not complete this job. {reason}
+  </div>;
 }

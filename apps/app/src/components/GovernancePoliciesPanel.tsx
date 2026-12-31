@@ -1,18 +1,22 @@
 'use client';
 
+import { useSettingsReview } from './SettingsReview';
+import {PageActions} from '@archwayai/ui/frame';
+import {Button, Card, CardHeader, CardTitle, CardDescription, DataTable, Disclosure, SidePanel, Switch} from '@archwayai/ui/ui';
+import {SectionTabs, SettingsPanel} from './Settings';
+import {mayLeaveDraft, useDraftNavigation} from '@/lib/draft-navigation';
+
+
 import { useState, type FormEvent } from 'react';
 import { Bot, Lock, Plug, Plus, RotateCcw, Search, ShieldCheck, Trash2 } from 'lucide-react';
 import { asObject, asText, crmRequest, type JsonObject } from '@/components/RevenueAgentDrawer';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
-  CARD,
   ConfirmButton,
   Field,
   LIST,
-  PanelHeading,
   PanelStatus,
   ROW,
-  SPREAD_ROW,
   TabButtons,
   WRAP_PILL,
   WRAP_ROW,
@@ -22,19 +26,21 @@ import {
   useCrmAction,
   useCrmLoad,
 } from '@/components/KnowledgeSkillsPanel';
-import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { formatShortDate, formatHumanLabel, formatRelativeTime } from '@/lib/format';
 
 export const POLICY_DOMAINS = [
-  { id: 'data_model', label: 'Data Model', hint: 'Objects, fields, and pipelines' },
+  { id: 'data_model', label: 'Fields and stages', hint: 'Objects, fields, and pipelines' },
   { id: 'playbooks', label: 'Playbooks', hint: 'Create and change playbooks' },
-  { id: 'connectors', label: 'Connectors', hint: 'Add and remove connections' },
-  { id: 'deletion', label: 'Deletion', hint: 'Move records to Deleted Items' },
+  { id: 'connectors', label: 'Connections', hint: 'Add and remove connections' },
+  { id: 'deletion', label: 'Archive records', hint: 'Move records to Archived' },
 ] as const;
 
+const policyRows = [...POLICY_DOMAINS, {id:'records',label:'Edit records',hint:'Set record access in Roles'}] as const;
+
 export const POLICY_CHANNELS = [
-  { id: 'in_app', label: 'In App' },
-  { id: 'agents', label: 'Agents' },
-  { id: 'api', label: 'API' },
+  { id: 'in_app', label: 'In the app' },
+  { id: 'agents', label: 'By agents' },
+  { id: 'api', label: 'By other software' },
 ] as const;
 
 const POLICY_LEVELS: Record<string, string> = {
@@ -116,51 +122,54 @@ export function GovernancePoliciesPanel({
   );
 }
 
-function ChannelPolicySection({ initialJson, deferLoad }: { initialJson?: JsonObject | null; deferLoad?: boolean }) {
-  const { data: matrix, setData: setMatrix, loadError, reload } = useCrmLoad('governance/policies', parsePolicyMatrix, {
+export function ChannelPolicySection({ initialJson, deferLoad }: { initialJson?: JsonObject | null; deferLoad?: boolean }) {
+  const { data: original, setData: setOriginal, loadError, reload } = useCrmLoad('governance/policies', parsePolicyMatrix, {
     initialJson,
     defer: deferLoad,
   });
   const { busy, error, notice, run } = useCrmAction();
 
+  const { review, dialog } = useSettingsReview();
+  const [draft,setDraft] = useState<PolicyMatrix>({});
+  const matrix = original && {...original,...draft};
+  const dirty = Object.keys(draft).some(key=>draft[key]!==original?.[key]);
+  useDraftNavigation(dirty);
   const save = () =>
     run('save', async () => {
       const policies = POLICY_DOMAINS.flatMap(({ id: domain }) =>
         POLICY_CHANNELS.flatMap(({ id: channel }) => {
           const level = matrix?.[cellKey(domain, channel)];
-          return level ? [{ domain, channel, level }] : [];
+          return level && level !== original?.[cellKey(domain,channel)] ? [{ domain, channel, level }] : [];
         }),
       );
+      const changes = policies.map(p => [
+        POLICY_DOMAINS.find(d => d.id === p.domain)?.label,
+        POLICY_CHANNELS.find(c => c.id === p.channel)?.label,
+        formatPolicyLevel(p.level),
+      ].join(' · '));
+      if (!await review('Save changes')(['Change organization rules?', 'Changes apply immediately to the selected channels.', ...changes].join('\n'))) return 'Changes not saved.';
       await crmSend('governance/policies', 'PUT', { policies });
-      return 'Channel policy saved.';
+      setOriginal(matrix); setDraft({});
+      return 'Change rules saved.';
     });
 
   return (
-    <section className="crm-card" style={CARD} aria-label="Channel governance policy">
-      <PanelHeading icon={<ShieldCheck size={16} aria-hidden="true" />} title="Channel Governance Policy" />
-      <p className="crm-muted" style={{ margin: 0 }}>Choose who can make each kind of change, by channel.</p>
+    <section aria-label="Channel governance policy">
+      {dialog}
+      <PageActions title="Roles">
+        {dirty && <Button variant="secondary" disabled={!!busy} onClick={()=>setDraft({})}>Discard</Button>}
+        <Button variant="ink" disabled={!dirty || !!busy} onClick={()=>void save()}>Save</Button>
+      </PageActions>
+
       <PanelStatus loading={!matrix} loadError={loadError} onReload={() => void reload()} error={error} notice={notice} />
       {matrix && (
-        <div className="crm-form-panel">
-          <div style={LIST}>
-            {POLICY_DOMAINS.map((domain) => (
-              <div
-                key={domain.id}
-                role="group"
-                aria-label={domain.label}
-                className="crm-form-grid"
-                style={{
-                  ...ROW,
-                  backgroundColor: 'var(--ds-card)',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr))',
-                  alignItems: 'end',
-                }}
-              >
-                <div style={{ minWidth: 0, alignSelf: 'center' }}>
-                  <strong style={{ fontSize: '0.875rem' }}>{domain.label}</strong>
-                  <div className="crm-dim">{domain.hint}</div>
-                </div>
-                {POLICY_CHANNELS.map((channel) => {
+        <DataTable label="Organization rules" rows={[...policyRows]} rowId={d=>d.id} columns={[
+            {id:'change',label:'Change',width:'42%',phone:'primary',cell:d=><span title={d.hint}>{d.label}</span>},
+            ...POLICY_CHANNELS.map(channel=>({
+              id:channel.id,label:channel.label,phone:'extra' as const,
+              cell:(domain:typeof policyRows[number])=>{
+                  if (domain.id === 'records') return channel.id === 'in_app'
+                    ? <a className="crm-btn crm-btn-sm" href="/catalog?tab=rbac&view=Roles">Roles</a> : '—';
                   const key = cellKey(domain.id, channel.id);
                   const level = matrix[key] ?? '';
                   const cellOptions: readonly CrmSelectOption[] =
@@ -169,31 +178,23 @@ function ChannelPolicySection({ initialJson, deferLoad }: { initialJson?: JsonOb
                       : POLICY_LEVEL_OPTIONS;
                   const selectId = `gov-policy-${domain.id}-${channel.id}`;
                   return (
-                    <Field key={channel.id} label={channel.label} htmlFor={selectId}>
+                    <>
                       <CrmSelect
                         id={selectId}
                         ariaLabel={`${domain.label}, ${channel.label}`}
                         size="sm"
-                        style={{ width: '100%' }}
+                        style={{ width: 'fit-content', maxWidth:'100%', fontSize:13, fontWeight:500 }}
                         value={level}
                         options={cellOptions}
                         placeholder="Not set"
                         disabled={busy !== null}
-                        onChange={(value) => setMatrix({ ...matrix, [key]: value })}
+                        onChange={(value) => setDraft({ ...draft, [key]: value })}
                       />
-                    </Field>
+                    </>
                   );
-                })}
-              </div>
-            ))}
-          </div>
-          <div className="crm-form-footer">
-            <span className="crm-dim">Changes apply immediately across In App, Agents, and API traffic.</span>
-            <button type="button" className="crm-btn crm-btn-primary" disabled={busy !== null || Object.keys(matrix).length === 0} onClick={() => void save()}>
-              {busy ? 'Saving...' : 'Save Channel Policy'}
-            </button>
-          </div>
-        </div>
+              }
+            }))
+          ]}/>
       )}
     </section>
   );
@@ -201,7 +202,7 @@ function ChannelPolicySection({ initialJson, deferLoad }: { initialJson?: JsonOb
 
 const AUTONOMY_SETTINGS = [
   { id: 'record_edits', label: 'Record edits', auto: 'auto_run', autoLabel: 'Auto-run' },
-  { id: 'external_calls', label: 'External HTTP & MCP calls', auto: 'auto_approve', autoLabel: 'Auto-approve' },
+  { id: 'external_calls', label: 'Calls to other services', auto: 'auto_approve', autoLabel: 'Auto-approve' },
 ] as const;
 
 type AutonomySettings = Record<(typeof AUTONOMY_SETTINGS)[number]['id'], string>;
@@ -215,7 +216,7 @@ function parseAutonomy(json: JsonObject): AutonomySettings {
   };
 }
 
-function AgentAutonomySection({ initialJson, deferLoad }: { initialJson?: JsonObject | null; deferLoad?: boolean }) {
+export function AgentAutonomySection({ initialJson, deferLoad }: { initialJson?: JsonObject | null; deferLoad?: boolean }) {
   const { data: settings, setData, loadError, reload } = useCrmLoad('agent/settings', parseAutonomy, {
     initialJson,
     defer: deferLoad,
@@ -224,34 +225,32 @@ function AgentAutonomySection({ initialJson, deferLoad }: { initialJson?: JsonOb
 
   const change = (label: string, next: AutonomySettings) =>
     run('save', async () => {
-      await crmSend('agent/settings', 'PUT', next);
+      const changes = Object.fromEntries(Object.entries(next).filter(([key,value])=>settings?.[key as keyof AutonomySettings]!==value));
+      await crmSend('agent/settings', 'PUT', changes);
       setData(next);
       return `${label} updated.`;
     });
 
   return (
-    <section className="crm-card" style={CARD} aria-label="My agent autonomy">
-      <PanelHeading icon={<Bot size={16} aria-hidden="true" />} title="My Agent Autonomy" />
-      <p className="crm-muted" style={{ margin: 0 }}>These settings apply only to agents acting for you.</p>
+    <>
+    <Card aria-label="My agent autonomy">
+      <CardHeader><CardTitle>Agents acting for you</CardTitle><CardDescription>Only for you</CardDescription></CardHeader>
       <PanelStatus loading={!settings} loadError={loadError} onReload={() => void reload()} error={error} notice={notice} />
       {settings &&
         AUTONOMY_SETTINGS.map((s) => (
-          <div key={s.id} style={SPREAD_ROW}>
-            <span style={{ fontSize: '0.875rem', fontWeight: 500, minWidth: 0 }}>{s.label}</span>
-            <TabButtons
-              label={s.label}
-              options={[{ id: 'ask', label: 'Ask every time' }, { id: s.auto as string, label: s.autoLabel }]}
-              value={settings[s.id]}
-              disabled={busy !== null}
-              onChange={(value) => void change(s.label, { ...settings, [s.id]: value })}
-            />
-          </div>
+          <label key={s.id} className="crm-lookup-row">
+            <span>Ask me every time<small>{s.id === 'record_edits'
+              ? 'Before an agent changes records in your name'
+              : 'Before an agent calls another service in your name'}</small></span>
+              <Switch aria-label={s.label+' · Ask every time'} checked={settings[s.id]==='ask'} disabled={busy!==null}
+                onCheckedChange={ask=>{
+                  if(ask || window.confirm('Allow '+s.label+' without asking you first?')) void change(s.label,{...settings,[s.id]:ask?'ask':s.auto});
+                }}/>
+          </label>
         ))}
-      <div className="crm-subtle-banner" style={{ justifyContent: 'flex-start', flexWrap: 'nowrap' }}>
-        <Lock size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
-        <span style={{ minWidth: 0 }}>Deletes always require confirmation and soft-delete to Deleted Items.</span>
-      </div>
-    </section>
+    </Card>
+    <p className="crm-dim">Archiving always asks first. Archived records can be brought back.</p>
+    </>
   );
 }
 
@@ -261,22 +260,30 @@ interface McpConnector {
   endpoint: string;
   transport: string;
   credentialRef: string;
-  toolCount: number | null;
+  toolsFound: string;
   allowInPlaybooks: boolean;
+}
+
+export function toolSummary(row: JsonObject): string {
+  const tools = row.discovered_tools ?? row.discovered_tools_json ?? row.tools;
+  if (Array.isArray(tools)) {
+    const names = tools.map(tool => typeof tool === 'string' ? tool : asText(asObject(tool).name)).filter(Boolean);
+    return String(tools.length) + (names.length ? ' · ' + names.join(', ') : '');
+  }
+  const count = row.discovered_tool_count ?? row.tool_count;
+  return (typeof count === 'number' || typeof count === 'string') && /^\d+$/.test(String(count)) ? String(count) : 'Not known';
 }
 
 function parseConnectors(json: JsonObject): McpConnector[] {
   return asRows(json.connectors, json.items)
     .map((row) => {
-      const tools = row.discovered_tools ?? row.discovered_tools_json ?? row.tools;
-      const count = row.discovered_tool_count ?? row.tool_count;
       return {
         slug: asText(row.slug),
         name: asText(row.name) || asText(row.slug),
         endpoint: asText(row.endpoint_url, row.endpoint, row.url),
         transport: asText(row.transport),
         credentialRef: asText(row.credential_ref),
-        toolCount: Array.isArray(tools) ? tools.length : count == null ? null : Number(count) || 0,
+        toolsFound: toolSummary(row),
         allowInPlaybooks: row.allow_in_playbooks === true,
       };
     })
@@ -285,14 +292,17 @@ function parseConnectors(json: JsonObject): McpConnector[] {
 
 const EMPTY_CONNECTOR = { slug: '', name: '', endpointUrl: '', credentialRef: '' };
 
-function McpConnectorsSection({ initialJson, deferLoad }: { initialJson?: JsonObject | null; deferLoad?: boolean }) {
+export function McpConnectorsSection({ initialJson, deferLoad }: { initialJson?: JsonObject | null; deferLoad?: boolean }) {
   const { data: connectors, loadError, reload } = useCrmLoad('connectors/mcp', parseConnectors, {
     initialJson,
     defer: deferLoad,
   });
   const { busy, error, notice, run } = useCrmAction();
+  const [selected, setSelected] = useState<string | null>(null);
+  const tool = connectors?.find(c=>c.slug === selected);
   const [draft, setDraft] = useState<typeof EMPTY_CONNECTOR | null>(null);
 
+  useDraftNavigation(!!draft && Object.values(draft).some(Boolean));
   const register = async (e: FormEvent) => {
     e.preventDefault();
     if (!draft) return;
@@ -325,18 +335,16 @@ function McpConnectorsSection({ initialJson, deferLoad }: { initialJson?: JsonOb
     });
 
   return (
-    <section className="crm-card" style={CARD} aria-label="Outbound MCP connectors">
-      <PanelHeading icon={<Plug size={16} aria-hidden="true" />} title="Outbound MCP Connectors">
-        <button type="button" className="crm-btn crm-btn-sm" aria-expanded={draft !== null} disabled={busy !== null} onClick={() => setDraft(draft ? null : EMPTY_CONNECTOR)}>
-          {draft ? 'Cancel' : <><Plus size={13} aria-hidden="true" /> Register MCP Connector</>}
-        </button>
-      </PanelHeading>
+    <section aria-label="Other tools">
+      <PageActions title="Mail and services">
+        <Button variant="ink" disabled={!!draft || busy!==null} onClick={()=>setDraft(EMPTY_CONNECTOR)}>Add a tool</Button>
+      </PageActions>
       <PanelStatus loading={!connectors} loadError={loadError} onReload={() => void reload()} error={error} notice={notice} />
 
       {draft && (
-        <form onSubmit={(e) => void register(e)} className="crm-form-panel" aria-label="Register MCP connector">
+        <SettingsPanel title="Add a tool" submit={register} close={()=>setDraft(null)} dirty={draft!==EMPTY_CONNECTOR} busy={!!busy} error={error} action="Register connector">
           <div className="crm-form-grid">
-            <Field label="Slug" htmlFor="mcp-conn-slug">
+            <Field label="Short name" htmlFor="mcp-conn-slug">
               <input id="mcp-conn-slug" className="crm-input crm-mono" required placeholder="helpdesk" value={draft.slug} onChange={(e) => setDraft({ ...draft, slug: e.target.value })} />
             </Field>
             <Field label="Name" htmlFor="mcp-conn-name">
@@ -353,7 +361,7 @@ function McpConnectorsSection({ initialJson, deferLoad }: { initialJson?: JsonOb
                 onChange={(e) => setDraft({ ...draft, endpointUrl: e.target.value })}
               />
             </Field>
-            <Field label="Credential reference (optional)" htmlFor="mcp-conn-cred">
+            <Disclosure summary="For developers"><Field label="Credential reference (optional)" htmlFor="mcp-conn-cred">
               <input
                 id="mcp-conn-cred"
                 className="crm-input crm-mono"
@@ -363,46 +371,41 @@ function McpConnectorsSection({ initialJson, deferLoad }: { initialJson?: JsonOb
                 onChange={(e) => setDraft({ ...draft, credentialRef: e.target.value })}
               />
             </Field>
+            <p>Use connect:profile/binding or env:NAME, never the key itself.</p></Disclosure>
           </div>
-          <div className="crm-form-footer">
-            <span className="crm-dim">Enter a reference such as connect:profile/binding or env:NAME, never the key itself.</span>
-            <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null}>
-              {busy === 'register' ? 'Registering...' : 'Register connector'}
-            </button>
-          </div>
-        </form>
+        </SettingsPanel>
       )}
 
-      {connectors?.length === 0 && <p className="crm-muted" style={{ margin: 0 }}>No MCP connectors registered.</p>}
+      {connectors?.length === 0 && <p className="crm-muted" style={{ margin: 0 }}>No other services yet.</p>}
       {connectors && connectors.length > 0 && (
-        <ul style={LIST}>
-          {connectors.map((c) => (
-            <li key={c.slug} style={ROW}>
-              <div style={SPREAD_ROW}>
-                <strong style={{ minWidth: 0, fontSize: '0.875rem' }}>{c.name}</strong>
-                <span className={`crm-pill ${c.allowInPlaybooks ? 'crm-pill-ok' : ''}`}>
-                  {c.allowInPlaybooks ? 'Allowed in Playbooks' : 'Not allowed in Playbooks'}
-                </span>
-              </div>
-              <div className="crm-dim crm-mono">{c.endpoint}</div>
-              <div style={WRAP_ROW}>
-                {c.transport && <span className="crm-pill">{c.transport}</span>}
-                <span className="crm-pill crm-mono" style={WRAP_PILL}>
-                  {/* A stored value that is not a reference could be a raw key, so it is never shown. */}
-                  {!c.credentialRef ? 'No credential' : SECRET_REF_RE.test(c.credentialRef) ? c.credentialRef : 'Credential hidden'}
-                </span>
-                <span className="crm-pill crm-num">{c.toolCount === null ? 'Tools not discovered' : `${c.toolCount} tool${c.toolCount === 1 ? '' : 's'}`}</span>
-              </div>
-              <div style={WRAP_ROW}>
-                <button type="button" className="crm-btn crm-btn-sm" aria-label={`Discover tools for ${c.name}`} disabled={busy !== null} onClick={() => void discover(c)}>
-                  <Search size={12} aria-hidden="true" /> {busy === `discover:${c.slug}` ? 'Discovering...' : 'Discover Tools'}
-                </button>
-                <ConfirmButton label="Remove" subject={c.name} disabled={busy !== null} onConfirm={() => void remove(c)} />
-              </div>
-            </li>
-          ))}
-        </ul>
+        <DataTable label="Other tools" rows={connectors} rowId={c=>c.slug} onOpen={c=>setSelected(c.slug)} columns={[
+          {id:'tool',label:'Tool the Assistant can use',width:'30%',phone:'primary',cell:c=>c.transport !== 'archway_estate' ? c.name : c.name.replace(/\s+\([a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+\)$/, '') || c.name},
+          {id:'address',label:'Address',width:'31%',phone:'secondary',cell:c=>URL.canParse(c.endpoint)?new URL(c.endpoint).origin:'—'},
+          {id:'key',label:'Key',width:'14%',phone:'value',cell:c=>c.credentialRef?'Stored':'None'},
+        ]} rowActions={c=><>
+            <Button variant="secondary" disabled={busy!==null} onClick={()=>void discover(c)}>See what it can do</Button>
+            <ConfirmButton label="Remove" subject={c.name+' and stop access to its tools'} disabled={busy!==null} onConfirm={()=>void remove(c)}/>
+          </>}/>
       )}
+      {tool && <SidePanel title="Outside tools" onClose={()=>{if(!busy)setSelected(null)}}>
+        <div className="crm-setting-stack">
+          <label className="crm-form-field">Service<input className="crm-input" readOnly value={tool.name}/></label>
+          <label className="crm-form-field">Address<input className="crm-input" readOnly value={URL.canParse(tool.endpoint) ? new URL(tool.endpoint).origin : 'Not known'}/></label>
+          <div style={{fontWeight:500}}>Tools found<p className="crm-help" style={{fontWeight:400}}>{tool.toolsFound}</p></div>
+          {error && <p role="alert">{error}</p>}
+          {notice && <p role="status">{notice}</p>}
+          <button type="button" className="crm-btn" disabled={busy!==null} onClick={()=>void discover(tool)}>Discover tools</button>
+          <ConfirmButton label="Remove access" subject={tool.name+' and stop access to its tools'} disabled={busy!==null} onConfirm={()=>void remove(tool)}/>
+          <Disclosure summary="For developers">
+            <dl className="crm-access-metrics">
+              <dt>Full name</dt><dd>{tool.name}</dd>
+              <dt>Identifier</dt><dd>{tool.slug}</dd>
+              <dt>Transport</dt><dd>{tool.transport || 'Not known'}</dd>
+              <dt>Allowed in playbooks</dt><dd>{tool.allowInPlaybooks ? 'Yes' : 'No'}</dd>
+            </dl>
+          </Disclosure>
+        </div>
+      </SidePanel>}
     </section>
   );
 }
@@ -425,44 +428,36 @@ function parseDeletedItems(json: JsonObject): DeletedItem[] {
     .filter((i) => i.id && i.objectSlug);
 }
 
-function DeletedItemsSection({ initialJson, deferLoad }: { initialJson?: JsonObject | null; deferLoad?: boolean }) {
+export function DeletedItemsSection({ initialJson, deferLoad }: { initialJson?: JsonObject | null; deferLoad?: boolean }) {
   const { data: items, loadError, reload } = useCrmLoad('deleted-items', parseDeletedItems, {
     initialJson,
     defer: deferLoad,
   });
   const { busy, error, notice, run } = useCrmAction();
 
+  const { review, dialog } = useSettingsReview();
   const restore = (item: DeletedItem) =>
     run(`${item.objectSlug}:${item.id}`, async () => {
-      await crmRequest(`objects/${encodeURIComponent(item.objectSlug)}/records/${encodeURIComponent(item.id)}/restore`, 'POST');
-      await reload();
+      try {
+        await crmRequest(`objects/${encodeURIComponent(item.objectSlug)}/records/${encodeURIComponent(item.id)}/restore`, 'POST');
+      } finally {
+        await reload();
+      }
       return `Restored ${item.title}.`;
     });
 
-  return (
-    <section className="crm-card" style={CARD} aria-label="Deleted items">
-      <PanelHeading icon={<Trash2 size={16} aria-hidden="true" />} title="Deleted Items" />
-      <PanelStatus loading={!items} loadError={loadError} onReload={() => void reload()} error={error} notice={notice} />
-      {items?.length === 0 && <p className="crm-muted" style={{ margin: 0 }}>Nothing has been deleted.</p>}
-      {items && items.length > 0 && (
-        <ul style={LIST}>
-          {items.map((item) => {
-            const key = `${item.objectSlug}:${item.id}`;
-            return (
-              <li key={key} style={{ ...ROW, ...SPREAD_ROW }}>
-                <div style={{ ...WRAP_ROW, flex: '1 1 12rem' }}>
-                  <span className="crm-pill">{formatHumanLabel(item.objectSlug)}</span>
-                  <strong style={{ minWidth: 0, fontSize: '0.875rem' }}>{item.title}</strong>
-                  <span className="crm-dim" title={item.deletedAt || undefined}>{formatDeletedAge(item.deletedAt)}</span>
-                </div>
-                <button type="button" className="crm-btn crm-btn-sm" aria-label={`Restore ${item.title}`} disabled={busy !== null} onClick={() => void restore(item)}>
-                  <RotateCcw size={12} aria-hidden="true" /> {busy === key ? 'Restoring...' : 'Restore'}
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </section>
-  );
+  return <>
+    {dialog}
+    <PanelStatus loading={!items} loadError={loadError} onReload={()=>void reload()} error={error} notice={notice}/>
+    {items && (items.length ? <DataTable label="Archived" rows={items} rowId={r=>r.objectSlug+r.id} columns={[
+      {id:'name',label:'Record',phone:'primary',cell:r=>r.title},
+      {id:'kind',label:'Kind',phone:'secondary',cell:r=>formatHumanLabel(r.objectSlug)},
+      {id:'when',label:'When',phone:'value',cell:r=>formatShortDate(r.deletedAt)},
+      {id:'restore',align:'right',width:'12%',label:'',phone:'state',cell:r=><Button variant="secondary" disabled={!!busy} aria-label={'Restore '+r.title} onClick={async()=>{const kind=formatHumanLabel(r.objectSlug);
+        if(await review('Restore '+kind.toLowerCase())([
+          'Restore '+r.title+'?', 'This '+kind.toLowerCase()+' will return to '+(r.objectSlug==='person'?'People':'the active list')+'. Refresh the list if somebody else has already restored it.',
+          'Record type · '+kind,'Archived · '+(r.deletedAt?formatShortDate(r.deletedAt):'Not known'),
+        ].join('\n')))void restore(r);}}>Restore</Button>},
+    ]}/> : <p>Nothing archived yet.</p>)}
+  </>;
 }

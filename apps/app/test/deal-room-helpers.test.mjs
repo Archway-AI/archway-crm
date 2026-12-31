@@ -155,8 +155,8 @@ describe('normalizeSignerSequence', () => {
 describe('computeMapProgress', () => {
   const withStatuses = (...statuses) => statuses.map((status) => ({ status }));
 
-  it('returns zeroes for an empty plan', () => {
-    assert.deepEqual(computeMapProgress([]), { total: 0, done: 0, blocked: 0, pct: 0 });
+  it('returns counts without a percentage for an empty plan', () => {
+    assert.deepEqual(computeMapProgress([]), { total: 0, done: 0, blocked: 0, pct: null });
   });
 
   it('counts completed and blocked milestones and rounds the percentage', () => {

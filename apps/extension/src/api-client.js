@@ -118,12 +118,12 @@ function namesKept({ company, person }, saved) {
 /** Turns an `upsertClip` result into the banner text shown after a save. */
 export function describeClipResult({ person, company, notStored, keptNames, noDomain, origin_bucket, origin_locked, router }) {
   const lanePart = router?.motion_lane
-    ? `Lane ${router.motion_lane} (${router.total_score ?? 0}/100${router.promoted ? ', PROMOTED' : ''})`
+    ? `Lane ${String(router.motion_lane).replaceAll('_', ' ')} (${router.total_score == null ? 'score unknown' : router.total_score + '/100'}${router.promoted ? ', PROMOTED' : ''})`
     : '';
   const originPart = origin_bucket
-    ? `Origin: ${origin_bucket}${origin_locked ? ' (locked)' : ''}`
+    ? `Source · ${String(origin_bucket).replaceAll('_', ' ')}${origin_locked ? ' (locked)' : ''}`
     : '';
-  const summaryBits = [person && `Person ${person.id}`, company && `Company ${company.id}`, lanePart, originPart].filter(Boolean);
+  const summaryBits = [person && ([person.first_name, person.last_name].filter(Boolean).join(' ') || person.email || 'Contact'), company && (company.name || 'Company'), lanePart, originPart].filter(Boolean);
   const lines = [`${summaryBits.join(' • ')}.`];
   if (noDomain) lines.push('No domain was stored.');
   if (keptNames.length > 0) lines.push(`The CRM kept the name it had: ${keptNames.join(', ')}.`);

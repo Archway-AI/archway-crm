@@ -14,19 +14,19 @@ export interface CsvTargetField {
 export const CSV_TARGET_FIELDS: Record<'company' | 'person' | 'deal', readonly CsvTargetField[]> = {
   company: [
     { slug: 'name', label: 'Company Name', required: true },
-    { slug: 'domain_norm', label: 'Domain (dedup key)', required: true },
+    { slug: 'domain_norm', label: 'Domain (used to match records)', required: true },
     { slug: 'industry', label: 'Industry' },
-    { slug: 'arr_cents', label: 'Annual Revenue / ARR (USD or cents)' },
+    { slug: 'arr_cents', label: 'Annual recurring revenue (USD or cents)' },
     { slug: 'lifecycle_stage', label: 'Lifecycle Stage' },
     { slug: 'owner_id', label: 'Owner ID' },
   ],
   person: [
-    { slug: 'primary_email_norm', label: 'Work Email (dedup key)', required: true },
+    { slug: 'primary_email_norm', label: 'Work Email (used to match records)', required: true },
     { slug: 'first_name', label: 'First Name', required: true },
     { slug: 'last_name', label: 'Last Name' },
     { slug: 'title', label: 'Job Title' },
-    { slug: 'company_name', label: 'Company Name (GTM Router)' },
-    { slug: 'domain_norm', label: 'Company Domain (GTM Router)' },
+    { slug: 'company_name', label: 'Company Name (lead routing)' },
+    { slug: 'domain_norm', label: 'Company Domain (lead routing)' },
     { slug: 'linkedin_url', label: 'LinkedIn Profile URL' },
     { slug: 'phone', label: 'Phone' },
     { slug: 'owner_id', label: 'Owner ID' },
@@ -191,7 +191,7 @@ function escapeCsvCell(val: string): string {
   return val;
 }
 
-function normalizeCellValue(targetField: string, raw: string): string {
+export function normalizeCellValue(targetField: string, raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   if (targetField === 'domain_norm') {
@@ -360,3 +360,13 @@ Devon,Brooks,devon@northstarstudio.co,Managing Partner,marcus`,
 Velocity Cloud Annual Platform,$68000,proposal,2027-02-15,alice
 Northstar Website Redesign Sprint,$28000,discovery,2027-01-30,marcus`,
 };
+
+export type ImportFailure = { row: number; reason: string };
+
+export function failureFile(input: ParsedCsvPreview, failures: ImportFailure[]) {
+  const cell = (text: string) => escapeCsvCell(/^[\s]*[=+@-]/.test(text) ? "'" + text : text);
+  return [
+    ['Row', 'Reason', ...input.headers],
+    ...failures.map(({row, reason}) => [String(row), reason, ...(input.rows[row - 1] ?? [])]),
+  ].map(row => row.map(cell).join(',')).join('\r\n');
+}

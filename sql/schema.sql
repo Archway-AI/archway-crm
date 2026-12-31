@@ -42,6 +42,20 @@ $$;
 COMMENT ON FUNCTION public.archway_org_id() IS 'Returns the transaction-local Archway CRM org_id GUC or NULL (fail-closed) for PG18 InitPlan RLS policies.';
 
 --
+-- Name: crm_connections_due_orgs(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.crm_connections_due_orgs(destination text) RETURNS TABLE(org_id text)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+  SELECT o.org_id FROM public.crm_connections_outbox o
+  WHERE (o.destination_sha256 = destination AND o.next_attempt_at <= now())
+     OR (o.next_attempt_at IS NULL AND o.updated_at < now() - interval '7 days')
+  GROUP BY o.org_id ORDER BY min(o.next_attempt_at), o.org_id LIMIT 8
+$$;
+
+--
 -- Name: crm_cosine_similarity(real[], real[]); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -517,6 +531,33 @@ ALTER TABLE ONLY public.crm_bulk_jobs FORCE ROW LEVEL SECURITY;
 COMMENT ON TABLE public.crm_bulk_jobs IS 'Asynchronous bulk CSV/JSON ingest and export jobs with Temporal workflow links and R2 artifact keys.';
 
 --
+-- Name: crm_cadence_dispatch_claims; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_cadence_dispatch_claims (
+    org_id text NOT NULL,
+    run_id uuid NOT NULL,
+    step_index integer NOT NULL,
+    transport text NOT NULL,
+    claimed_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    receipt_id text,
+    acknowledged_at timestamp with time zone,
+    CONSTRAINT crm_cadence_dispatch_claims_check CHECK (((receipt_id IS NULL) = (acknowledged_at IS NULL))),
+    CONSTRAINT crm_cadence_dispatch_claims_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_cadence_dispatch_claims_receipt_id_check CHECK ((btrim(receipt_id) <> ''::text)),
+    CONSTRAINT crm_cadence_dispatch_claims_step_index_check CHECK ((step_index >= 0)),
+    CONSTRAINT crm_cadence_dispatch_claims_transport_check CHECK ((transport = ANY (ARRAY['adapter'::text, 'sandbox'::text, 'shadow'::text])))
+);
+
+ALTER TABLE ONLY public.crm_cadence_dispatch_claims FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_cadence_dispatch_claims; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_cadence_dispatch_claims IS 'One delivery claim and its optional receipt for each cadence run step.';
+
+--
 -- Name: crm_cadence_runs; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -537,6 +578,7 @@ CREATE TABLE public.crm_cadence_runs (
     stopped_reason text,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     variant_key text DEFAULT 'A'::text NOT NULL,
+    scheduler_polled_at timestamp with time zone,
     CONSTRAINT crm_cadence_runs_cadence_slug_check CHECK ((cadence_slug ~ '^[a-z][a-z0-9_]{1,62}$'::text)),
     CONSTRAINT crm_cadence_runs_current_step_check CHECK ((current_step >= 0)),
     CONSTRAINT crm_cadence_runs_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
@@ -715,6 +757,37 @@ ALTER TABLE ONLY public.crm_config_revisions FORCE ROW LEVEL SECURITY;
 --
 
 COMMENT ON TABLE public.crm_config_revisions IS 'Append-only immutable history of applied archway.crm.config.v1 configuration-as-code snapshots.';
+
+--
+-- Name: crm_connections_outbox; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_connections_outbox (
+    org_id text NOT NULL,
+    event_id text NOT NULL,
+    destination_sha256 text NOT NULL,
+    payload text,
+    status text DEFAULT 'pending'::text NOT NULL,
+    attempts integer DEFAULT 1 NOT NULL,
+    lease_id uuid DEFAULT uuidv7(),
+    next_attempt_at timestamp with time zone DEFAULT (now() + '00:01:00'::interval),
+    http_status integer,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_connections_outbox_attempts_check CHECK ((attempts > 0)),
+    CONSTRAINT crm_connections_outbox_check CHECK (((payload IS NULL) = (status = 'delivered'::text))),
+    CONSTRAINT crm_connections_outbox_check1 CHECK (((next_attempt_at IS NULL) = (status = ANY (ARRAY['delivered'::text, 'dead_letter'::text])))),
+    CONSTRAINT crm_connections_outbox_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_connections_outbox_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'retrying'::text, 'delivered'::text, 'dead_letter'::text])))
+);
+
+ALTER TABLE ONLY public.crm_connections_outbox FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_connections_outbox; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_connections_outbox IS 'Outbound CRM events, destination hashes and retry state for Connections delivery.';
 
 --
 -- Name: crm_custom_records; Type: TABLE; Schema: public; Owner: -
@@ -1706,6 +1779,7 @@ CREATE TABLE public.crm_pipeline_snapshots (
     currency text DEFAULT 'USD'::text NOT NULL,
     probability_bps smallint DEFAULT 0 NOT NULL,
     captured_at timestamp with time zone DEFAULT now() NOT NULL,
+    superseded_at timestamp with time zone,
     CONSTRAINT crm_pipeline_snapshots_amount_cents_check CHECK ((amount_cents >= 0)),
     CONSTRAINT crm_pipeline_snapshots_currency_check CHECK ((currency ~ '^[A-Z]{3}$'::text)),
     CONSTRAINT crm_pipeline_snapshots_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
@@ -1720,6 +1794,12 @@ ALTER TABLE ONLY public.crm_pipeline_snapshots FORCE ROW LEVEL SECURITY;
 --
 
 COMMENT ON TABLE public.crm_pipeline_snapshots IS 'Daily point-in-time deal pipeline snapshots for historical trend and slippage analytics.';
+
+--
+-- Name: COLUMN crm_pipeline_snapshots.superseded_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_pipeline_snapshots.superseded_at IS 'Time a new capture for this same date excluded the deal. NULL for current members.';
 
 --
 -- Name: crm_pipeline_stages; Type: TABLE; Schema: public; Owner: -
@@ -3007,6 +3087,13 @@ ALTER TABLE ONLY public.crm_bulk_jobs
     ADD CONSTRAINT crm_bulk_jobs_pkey PRIMARY KEY (id);
 
 --
+-- Name: crm_cadence_dispatch_claims crm_cadence_dispatch_claims_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_cadence_dispatch_claims
+    ADD CONSTRAINT crm_cadence_dispatch_claims_pkey PRIMARY KEY (org_id, run_id, step_index);
+
+--
 -- Name: crm_cadence_runs crm_cadence_runs_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -3082,6 +3169,13 @@ ALTER TABLE ONLY public.crm_config_revisions
 
 ALTER TABLE ONLY public.crm_config_revisions
     ADD CONSTRAINT crm_config_revisions_pkey PRIMARY KEY (id);
+
+--
+-- Name: crm_connections_outbox crm_connections_outbox_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_connections_outbox
+    ADD CONSTRAINT crm_connections_outbox_pkey PRIMARY KEY (org_id, event_id);
 
 --
 -- Name: crm_custom_records crm_custom_records_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
@@ -4183,6 +4277,18 @@ CREATE INDEX crm_companies_org_owner_idx ON public.crm_companies USING btree (or
 CREATE INDEX crm_config_revisions_latest_idx ON public.crm_config_revisions USING btree (org_id, applied_at DESC);
 
 --
+-- Name: crm_connections_outbox_due_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_connections_outbox_due_idx ON public.crm_connections_outbox USING btree (destination_sha256, next_attempt_at, org_id) WHERE (next_attempt_at IS NOT NULL);
+
+--
+-- Name: crm_connections_outbox_retention_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_connections_outbox_retention_idx ON public.crm_connections_outbox USING btree (updated_at, org_id) WHERE (next_attempt_at IS NULL);
+
+--
 -- Name: crm_custom_records_org_obj_created_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4598,6 +4704,13 @@ ALTER TABLE ONLY public.crm_bookings
     ADD CONSTRAINT crm_bookings_org_id_portal_token_id_fkey FOREIGN KEY (org_id, portal_token_id) REFERENCES public.crm_portal_tokens(org_id, id) ON DELETE SET NULL;
 
 --
+-- Name: crm_cadence_dispatch_claims crm_cadence_dispatch_claims_org_id_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_cadence_dispatch_claims
+    ADD CONSTRAINT crm_cadence_dispatch_claims_org_id_run_id_fkey FOREIGN KEY (org_id, run_id) REFERENCES public.crm_cadence_runs(org_id, id) ON DELETE CASCADE;
+
+--
 -- Name: crm_cadence_runs crm_cadence_runs_org_id_mailbox_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4859,6 +4972,12 @@ ALTER TABLE public.crm_bookings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.crm_bulk_jobs ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: crm_cadence_dispatch_claims; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_cadence_dispatch_claims ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: crm_cadence_runs; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -4893,6 +5012,12 @@ ALTER TABLE public.crm_companies ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.crm_config_revisions ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: crm_connections_outbox; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_connections_outbox ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: crm_custom_records; Type: ROW SECURITY; Schema: public; Owner: -
@@ -5393,6 +5518,12 @@ CREATE POLICY tenant_isolation ON public.crm_bookings USING ((org_id = ( SELECT 
 CREATE POLICY tenant_isolation ON public.crm_bulk_jobs USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
+-- Name: crm_cadence_dispatch_claims tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_cadence_dispatch_claims USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
 -- Name: crm_cadence_runs tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
@@ -5427,6 +5558,12 @@ CREATE POLICY tenant_isolation ON public.crm_companies USING ((org_id = ( SELECT
 --
 
 CREATE POLICY tenant_isolation ON public.crm_config_revisions USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_connections_outbox tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_connections_outbox USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_custom_records tenant_isolation; Type: POLICY; Schema: public; Owner: -

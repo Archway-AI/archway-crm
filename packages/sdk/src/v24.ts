@@ -539,9 +539,9 @@ export interface EmailTrackingStats {
   replies: number;
   bounces: number;
   unsubscribes: number;
-  open_rate_pct: number;
-  click_rate_pct: number;
-  reply_rate_pct: number;
+  open_rate_pct: number | null;
+  click_rate_pct: number | null;
+  reply_rate_pct: number | null;
 }
 
 /** Needs at least one of `company` and `person`. */

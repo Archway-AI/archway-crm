@@ -1,10 +1,11 @@
+import { workingHoursOnly, type CalendarEvidence } from './booking-hours.js';
 import { createHash } from 'node:crypto';
 import type { Pool } from 'pg';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import type { ActorContext } from './repository.js';
 import {
-  computeSequenceMetrics,
-  type SequenceTemplateRow,
+  sequenceTemplatesWithMetrics,
+  type StoredSequence,
   type SequenceTemplateWithMetrics,
 } from './v20-collab-sequences.js';
 
@@ -171,7 +172,7 @@ export class CrmWorkspaceRepository {
     const res = await withOrgReadQuery(
       this.pool,
       ctx.orgId,
-      `SELECT * FROM public.crm_calendar_connections ORDER BY updated_at DESC`,
+      `SELECT * FROM public.crm_calendar_connections ORDER BY updated_at DESC, id DESC`,
     );
     return res.rows;
   }
@@ -203,11 +204,11 @@ export class CrmWorkspaceRepository {
         ? `SELECT id, owner_id, provider, calendar_email, connect_binding_ref, timezone, meeting_link_template
            FROM public.crm_calendar_connections
            WHERE owner_id = $1 AND status = 'active'
-           ORDER BY updated_at DESC LIMIT 1`
+           ORDER BY updated_at DESC, id DESC LIMIT 1`
         : `SELECT id, owner_id, provider, calendar_email, connect_binding_ref, timezone, meeting_link_template
            FROM public.crm_calendar_connections
            WHERE status = 'active'
-           ORDER BY updated_at DESC LIMIT 1`,
+           ORDER BY updated_at DESC, id DESC LIMIT 1`,
       hostOwnerId ? [hostOwnerId] : undefined,
     );
     return res.rows[0] ?? null;
@@ -220,17 +221,21 @@ export class CrmWorkspaceRepository {
       daysAhead?: number;
       maxSlots?: number;
       fromDate?: Date;
+      observedProvider?: string | null;
       externalBusy?: Array<{ start: string; end: string }>;
     } = {},
   ): Promise<{
     host_owner_id: string;
     timezone: string;
     meeting_link_template: string | null;
+    working_hours_only: boolean;
     slots: FreeBusySlot[];
   }> {
     const availRes = await withOrgReadQuery<{
       payload: {
+        calendarHistory: CalendarEvidence[];
         cal: {
+          provider: string;
           owner_id: string;
           timezone: string;
           working_hours_json: WorkingHoursRule;
@@ -243,17 +248,25 @@ export class CrmWorkspaceRepository {
       this.pool,
       orgId,
       `WITH cal AS (
-         SELECT owner_id, timezone, working_hours_json, meeting_link_template
+         SELECT owner_id, timezone, working_hours_json, meeting_link_template, provider
          FROM public.crm_calendar_connections
          WHERE status = 'active'
            AND ($1::text IS NULL OR owner_id = $1::text)
-         ORDER BY updated_at DESC
+         ORDER BY updated_at DESC, id DESC
          LIMIT 1
        ),
        eff AS (
          SELECT COALESCE((SELECT owner_id FROM cal LIMIT 1), $1::text, 'sales_team') AS host
        )
        SELECT jsonb_build_object(
+         'calendarHistory', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'owner_id', owner_id, 'provider', provider, 'status', status,
+             'unbound', connect_binding_ref IS NULL
+           ))
+           FROM public.crm_calendar_connections
+           WHERE owner_id = $1::text
+         ), '[]'::jsonb),
          'cal', (SELECT row_to_json(cal) FROM cal LIMIT 1),
          'effectiveHost', (SELECT host FROM eff LIMIT 1),
          'bookings', COALESCE((
@@ -271,6 +284,7 @@ export class CrmWorkspaceRepository {
       [hostOwnerId],
     );
     const data = availRes.rows[0]?.payload ?? {
+      calendarHistory: undefined,
       cal: null,
       effectiveHost: hostOwnerId ?? 'sales_team',
       bookings: [],
@@ -300,6 +314,7 @@ export class CrmWorkspaceRepository {
 
     return {
       host_owner_id: data.effectiveHost,
+      working_hours_only: workingHoursOnly(hostOwnerId, data.calendarHistory, data.cal, opts.observedProvider),
       timezone,
       meeting_link_template: data.cal?.meeting_link_template ?? null,
       slots,
@@ -823,7 +838,7 @@ export class CrmWorkspaceRepository {
       payload: {
         templates: Array<Record<string, unknown>>;
         cadences: Array<Record<string, unknown>>;
-        seq_templates: SequenceTemplateRow[];
+        seq_templates: StoredSequence[];
         seq_runs: Array<{ cadence_name: string; status: string; count: number }>;
         bindings: Array<Record<string, unknown>>;
         mailboxes: Array<Record<string, unknown>>;
@@ -852,7 +867,8 @@ export class CrmWorkspaceRepository {
            ) c
          ), '[]'::jsonb),
          'seq_templates', COALESCE((
-           SELECT jsonb_agg(row_to_json(st.*) ORDER BY st.updated_at DESC, st.id DESC)
+           SELECT jsonb_agg(to_jsonb(st) || jsonb_build_object('revision_time', extract(epoch FROM st.updated_at)::text)
+                            ORDER BY st.updated_at DESC, st.id DESC)
            FROM public.crm_sequence_templates st
          ), '[]'::jsonb),
          'seq_runs', COALESCE((
@@ -881,32 +897,16 @@ export class CrmWorkspaceRepository {
            FROM (SELECT * FROM public.crm_mailboxes ORDER BY created_at DESC) mb
          ), '[]'::jsonb),
          'calendars', COALESCE((
-           SELECT jsonb_agg(row_to_json(cal) ORDER BY cal.updated_at DESC)
-           FROM (SELECT * FROM public.crm_calendar_connections ORDER BY updated_at DESC) cal
+           SELECT jsonb_agg(row_to_json(cal) ORDER BY cal.updated_at DESC, cal.id DESC)
+           FROM (SELECT * FROM public.crm_calendar_connections ORDER BY updated_at DESC, id DESC) cal
          ), '[]'::jsonb)
        ) AS payload`,
     );
     const p = res.rows[0]?.payload;
-    const seqTemplates = p?.seq_templates ?? [];
-    const seqRuns = p?.seq_runs ?? [];
-    const hydratedSeqTemplates: SequenceTemplateWithMetrics[] = seqTemplates.map((template) => {
-      const matching = seqRuns
-        .filter((run) => run.cadence_name === template.slug || run.cadence_name === template.name)
-        .map((run) => ({ ...run, cadence_name: template.slug }));
-      const metrics = computeSequenceMetrics(matching)[template.slug] ?? {
-        enrolled: 0,
-        active: 0,
-        replied: 0,
-        completed: 0,
-        opted_out: 0,
-        reply_rate_bps: 0,
-      };
-      return { ...template, metrics };
-    });
     return {
       templates: p?.templates ?? [],
       cadences: p?.cadences ?? [],
-      sequence_templates: hydratedSeqTemplates,
+      sequence_templates: sequenceTemplatesWithMetrics(p?.seq_templates ?? [], p?.seq_runs ?? []),
       bindings: p?.bindings ?? [],
       mailboxes: p?.mailboxes ?? [],
       calendars: p?.calendars ?? [],
