@@ -23,6 +23,14 @@ export interface WarrantVerificationBinding {
   inputDigest?: string;
 }
 
+export interface GovernedWarrantBinding {
+  action: string;
+  target: string;
+  subject: string;
+  input: Record<string, unknown>;
+  inputDigest: string;
+}
+
 export interface WarrantVerificationResult {
   valid: boolean;
   actionId: string;
@@ -78,6 +86,63 @@ function canonicalizeValue(value: unknown): unknown {
 
 export function computeCanonicalInputDigest(input: unknown): string {
   return sha256Hex(JSON.stringify(canonicalizeValue(input)) ?? 'null');
+}
+
+export function buildWarrantBinding(spec: {
+  action: string;
+  target: string;
+  subject: string;
+  input: Record<string, unknown>;
+}): GovernedWarrantBinding {
+  return {
+    ...spec,
+    inputDigest: computeCanonicalInputDigest(spec.input),
+  };
+}
+
+export function buildQuoteIssueWarrantBinding(
+  quote: {
+    id?: unknown;
+    deal_id?: unknown;
+    version_num?: unknown;
+    total_cents?: unknown;
+    currency?: unknown;
+  },
+  recipientEmail: string,
+): GovernedWarrantBinding {
+  const quoteId = String(quote.id ?? '');
+  const dealId = String(quote.deal_id ?? '');
+  return buildWarrantBinding({
+    action: 'crm.issue_quote',
+    target: `quote:${quoteId}`,
+    subject: `deal:${dealId}`,
+    input: {
+      quote_id: quoteId,
+      deal_id: dealId,
+      version_num: Number(quote.version_num ?? 1),
+      recipient_email: recipientEmail.trim().toLowerCase(),
+      total_cents: Number(quote.total_cents ?? 0),
+      currency: String(quote.currency ?? 'USD'),
+    },
+  });
+}
+
+export function buildRecordUpdateWarrantBinding(opts: {
+  objectSlug: string;
+  recordId: string;
+  subject: string;
+  patch: Record<string, unknown>;
+}): GovernedWarrantBinding {
+  return buildWarrantBinding({
+    action: `crm.update.${opts.objectSlug}`,
+    target: `${opts.objectSlug}:${opts.recordId}`,
+    subject: opts.subject,
+    input: {
+      object_slug: opts.objectSlug,
+      record_id: opts.recordId,
+      patch: opts.patch,
+    },
+  });
 }
 
 /**

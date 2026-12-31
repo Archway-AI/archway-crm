@@ -186,6 +186,9 @@ import {
   type TransactionalMailTransport,
 } from '@archwayai/crm-mail';
 import {
+  buildQuoteIssueWarrantBinding,
+  buildRecordUpdateWarrantBinding,
+  buildWarrantBinding,
   computeCanonicalInputDigest,
   CRM_MCP_TOOLS,
   executeGovernedQuoteSend,
@@ -973,17 +976,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     portalsBaseUrl,
     ledger: cfg.ledger,
     assembleBrief: async (ctx: ActorContext, objectSlug: string, recordId: string) => {
-      const policy = await assertMcpRecordScope(ctx, objectSlug, recordId, 'read');
-      const brief = await assembleMeetingBrief(workerDeps, ctx, objectSlug, recordId);
-      return brief && typeof brief === 'object' && 'record' in brief
-        ? filterAndMaskRecordContext(
-            brief as unknown as Record<string, unknown>,
-            objectSlug,
-            policy,
-            ctx.actorId,
-            ctx.teamIds ?? [],
-          )
-        : brief;
+      await assertMcpRecordScope(ctx, objectSlug, recordId, 'read');
+      return assembleMeetingBrief({ ...workerDeps, repo: mcpRepo }, ctx, objectSlug, recordId);
     },
     hybridSearch: async (ctx: ActorContext, input: Parameters<CrmWave6Repository['hybridSearch']>[1]) => {
       const [result, policy] = await Promise.all([
@@ -1196,13 +1190,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
     runDealDeskAutopilot: async (ctx: ActorContext, input: Record<string, unknown>) => {
       const recipe = String(input.recipe ?? 'pricing_objection');
       const dealId = String(input.deal_id ?? '');
+      await assertMcpRecordScope(ctx, 'deal', dealId, 'read');
+      if (typeof input.person_id === 'string' && input.person_id.trim()) {
+        await assertMcpRecordScope(ctx, 'person', input.person_id.trim(), 'read');
+      }
       const memories = (await workspace.listAccountMemories(ctx, { objectSlug: 'deal', recordId: dealId }).catch(() => []))
         .map((m) => ({ category: String(m.category ?? 'enrichment'), summary: String(m.summary ?? '') }));
       if (recipe === 'stale_deal_rescue') {
-        const { record: deal } = await cfg.repo.getRecord(ctx, 'deal', dealId);
+        const { record: deal } = await mcpRepo.getRecord(ctx, 'deal', dealId);
         let primaryContact: { id?: string; name?: string; email?: string; consentState?: string } | null = null;
         if (deal.primary_person_id) {
-          const p = await cfg.repo.getRecord(ctx, 'person', String(deal.primary_person_id)).catch(() => null);
+          const p = await mcpRepo.getRecord(ctx, 'person', String(deal.primary_person_id)).catch(() => null);
           if (p) {
             primaryContact = {
               id: String(p.record.id),
@@ -2184,7 +2182,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         assertObjectAccess(policy, 'person', 'update');
         assertFieldWriteAllowed(input.person as unknown as Record<string, unknown>, policy, 'person');
       }
-      const res = await storeClip(cfg.repo, ctx, input);
+      const res = await storeClip(mcpRepo, ctx, input);
       return {
         ...res,
         company: res.company ? applyReadFieldMask(res.company, policy, 'company') : res.company,
@@ -3799,10 +3797,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
     let hasApprovalWarrant = false;
     let ledgerActionId: string | null = null;
     if (warrantToken && cfg.ledger) {
-      const verified = await cfg.ledger.verifyWarrant(warrantToken, `crm.update.${slug}`, {
-        target: `${slug}:${id}`,
-        subject: actor.actorId,
-        inputDigest: computeCanonicalInputDigest({ object_slug: slug, record_id: id, patch: body }),
+      const binding = buildRecordUpdateWarrantBinding({
+        objectSlug: slug,
+        recordId: existing?.id ? String(existing.id) : id,
+        subject: `org:${actor.orgId}`,
+        patch: body,
+      });
+      const verified = await cfg.ledger.verifyWarrant(warrantToken, binding.action, {
+        target: binding.target,
+        subject: binding.subject,
+        inputDigest: binding.inputDigest,
       });
       if (!verified.valid) {
         throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? 'Invalid warrant');
@@ -3901,21 +3905,22 @@ export function createCrmApp(cfg: CrmApiConfig) {
       );
     }
 
+    const patch = { ...(body.patch ?? {}), stage_slug: targetStage };
+    const binding = buildRecordUpdateWarrantBinding({
+      objectSlug: 'deal',
+      recordId: String(deal.id),
+      subject: `org:${actor.orgId}`,
+      patch,
+    });
     const proposal = await cfg.ledger.propose({
-      action: 'crm.update.deal',
-      target: `deal:${String(deal.id)}`,
-      subject: actor.actorId,
-      input: {
-        deal_id: String(deal.id),
-        deal_title: String(deal.title ?? ''),
-        from_stage: String(deal.stage_slug ?? ''),
-        to_stage: targetStage,
-        patch: body.patch ?? {},
-      },
+      action: binding.action,
+      target: binding.target,
+      subject: binding.subject,
+      input: binding.input,
       risk: 'high',
       amountCents: Number(deal.amount_cents ?? 0),
       currency: String(deal.currency ?? 'USD'),
-      idempotencyKey: `crm_stage_req_${actor.orgId}_${String(deal.id)}_${targetStage}`,
+      idempotencyKey: `crm_stage_req_${actor.orgId}_${String(deal.id)}_${targetStage}_${binding.inputDigest.slice(0, 16)}`,
     });
 
     if (proposal.status === 'denied') {
@@ -3954,7 +3959,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       actor,
       'deal',
       dealId,
-      { ...(body.patch ?? {}), stage_slug: targetStage },
+      patch,
       { hasApprovalWarrant: true },
     );
     const receipt = await cfg.ledger.complete(
@@ -4175,18 +4180,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
         return c.json({ ok: true, status: 'sent', ...out });
       }
 
+      const binding = buildQuoteIssueWarrantBinding(quote, recipient);
       const proposal = await cfg.ledger.propose({
-        action: 'crm.issue_quote',
-        target: `quote:${String(quote.id)}`,
-        subject: actor.actorId,
-        input: {
-          quote_id: String(quote.id),
-          deal_id: String(quote.deal_id),
-          version_num: Number(quote.version_num),
-          recipient_email: recipient,
-          total_cents: Number(quote.total_cents),
-          currency: String(quote.currency),
-        },
+        action: binding.action,
+        target: binding.target,
+        subject: binding.subject,
+        input: binding.input,
         risk: 'high',
         amountCents: Number(quote.total_cents),
         currency: String(quote.currency),
@@ -9424,17 +9423,23 @@ export function createCrmApp(cfg: CrmApiConfig) {
       if (!cfg.ledger) {
         throw new CrmDomainError(403, 'LEDGER_REQUIRED', 'Action Ledger is required to approve this proposal.');
       }
-      const { input, idempotencyKey } = proposalReview({
+      const review = proposalReview({
         orgId: actor.orgId, proposalId, kind: String(proposal.kind), intent: String(proposal.intent),
         ...(approval.kind === 'reply' ? { reply: { ...approval, sender: cfg.mailFrom } } : {}),
       });
-      const ledgerRes = await cfg.ledger.propose({
+      const binding = buildWarrantBinding({
         action: 'crm.agent_proposal.execute',
         target: `proposal:${proposalId}`,
-        subject: actor.actorId,
-        input,
+        subject: `org:${actor.orgId}`,
+        input: review.input,
+      });
+      const ledgerRes = await cfg.ledger.propose({
+        action: binding.action,
+        target: binding.target,
+        subject: binding.subject,
+        input: binding.input,
         risk: 'high',
-        idempotencyKey,
+        idempotencyKey: review.idempotencyKey,
       });
       if (ledgerRes.status === 'denied') {
         throw new CrmDomainError(403, 'ACTION_DENIED', ledgerRes.reason);
@@ -9455,14 +9460,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
       if (!warrant?.trim() || !ledgerRes.actionId?.trim()) {
         throw new CrmDomainError(403, 'INVALID_WARRANT', 'Missing approval warrant or action.');
       }
-      const verified = await cfg.ledger.verifyWarrant(warrant, 'crm.agent_proposal.execute', {
-        target: `proposal:${proposalId}`,
-        subject: `org:${actor.orgId}`,
-        inputDigest: computeCanonicalInputDigest({
-          proposal_id: proposalId,
-          kind: String(proposal.kind),
-          intent: String(proposal.intent),
-        }),
+      const verified = await cfg.ledger.verifyWarrant(warrant, binding.action, {
+        target: binding.target,
+        subject: binding.subject,
+        inputDigest: binding.inputDigest,
       });
       if (verified.valid !== true || verified.actionId !== ledgerRes.actionId || verified.warrantToken !== warrant) {
         throw new CrmDomainError(403, 'INVALID_WARRANT', 'This warrant does not authorize the current proposal.');

@@ -629,4 +629,161 @@ describe('@archwayai/crm-mcp', () => {
     assert.equal(legacyOk.valid, true);
     assert.equal(legacyOk.actionId, 'act_legacy');
   });
+
+  it('round-trips crm_issue_quote, crm_advance_deal_stage, and crm_propose_merge through a strict binding ledger', async () => {
+    let seq = 0;
+    const warrants = new Map();
+    const tokenByAction = new Map();
+    const strictLedger = {
+      async propose(req) {
+        seq += 1;
+        const actionId = `act_mcp_${seq}`;
+        const warrantToken = `war_v1.mcp_${seq}`;
+        warrants.set(warrantToken, {
+          actionId,
+          action: req.action,
+          target: req.target,
+          subject: req.subject,
+          inputDigest: computeCanonicalInputDigest(req.input),
+        });
+        tokenByAction.set(actionId, warrantToken);
+        return { status: 'pending_approval', actionId, approvalUrl: `https://ledger.example/${actionId}` };
+      },
+      async verifyWarrant(token, expectedAction, binding) {
+        const entry = warrants.get(token);
+        if (
+          !entry ||
+          entry.action !== expectedAction ||
+          entry.target !== binding?.target ||
+          entry.subject !== binding?.subject ||
+          entry.inputDigest !== binding?.inputDigest
+        ) {
+          return { valid: false, actionId: entry?.actionId ?? '', warrantToken: token, reason: 'binding mismatch' };
+        }
+        return { valid: true, actionId: entry.actionId, warrantToken: token };
+      },
+      async complete(actionId, _token, outcome) {
+        return { receiptId: `rcpt_${actionId}`, status: outcome };
+      },
+    };
+    const runtime = {
+      repo: {
+        getQuote: async (_ctx, id) => ({
+          id,
+          deal_id: 'd_1',
+          version_num: 2,
+          title: 'Q2',
+          total_cents: 120000,
+          currency: 'USD',
+        }),
+        markQuotePendingApproval: async (_ctx, id) => ({ id, status: 'pending_approval' }),
+        markQuoteIssued: async (_ctx, id) => ({ id, status: 'sent' }),
+        getRecord: async (_ctx, _slug, id) => ({
+          record: { id, stage_slug: 'proposal', amount_cents: 120000, currency: 'USD' },
+        }),
+        updateRecord: async (_ctx, _slug, id, patch, opts) => {
+          if (!opts?.hasApprovalWarrant && patch.stage_slug === 'closed_won') {
+            throw new CrmDomainError(403, 'APPROVAL_REQUIRED', 'Approval needed');
+          }
+          return { id, ...patch, amount_cents: 120000, currency: 'USD' };
+        },
+        mergeRecords: async (_ctx, _slug, winnerId, loserId) => ({ winnerId, loserId, redirectRecorded: true }),
+      },
+      mail: new SandboxMailTransport(),
+      mailFrom: 'quotes@archway.example',
+      replyToDomain: 'inbound.archway.example',
+      replySigningSecret: 'secret_1234567890_secret_1234567890',
+      ledger: strictLedger,
+    };
+
+    // Quote round-trip + tampered recipient rejection
+    const qPending = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4001,
+      method: 'tools/call',
+      params: { name: 'crm_issue_quote', arguments: { quote_id: 'q_1', recipient_email: 'buyer@northstar.io' } },
+    });
+    const qWarrant = tokenByAction.get(qPending.result.structuredContent.actionId);
+    const qTampered = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4002,
+      method: 'tools/call',
+      params: {
+        name: 'crm_issue_quote',
+        arguments: { quote_id: 'q_1', recipient_email: 'attacker@evil.io', warrant_token: qWarrant },
+      },
+    });
+    assert.equal(qTampered.result.isError, true);
+    const qOk = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4003,
+      method: 'tools/call',
+      params: {
+        name: 'crm_issue_quote',
+        arguments: { quote_id: 'q_1', recipient_email: 'buyer@northstar.io', warrant_token: qWarrant },
+      },
+    });
+    assert.equal(qOk.result.isError, undefined);
+    assert.equal(qOk.result.structuredContent.status, 'sent');
+
+    // Deal stage advance round-trip + tampered deal rejection
+    const dPending = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4004,
+      method: 'tools/call',
+      params: { name: 'crm_advance_deal_stage', arguments: { deal_id: 'd_1', stage_slug: 'closed_won' } },
+    });
+    const dWarrant = tokenByAction.get(dPending.result.structuredContent.actionId);
+    const dWrongTarget = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4005,
+      method: 'tools/call',
+      params: {
+        name: 'crm_advance_deal_stage',
+        arguments: { deal_id: 'd_2', stage_slug: 'closed_won', warrant_token: dWarrant },
+      },
+    });
+    assert.equal(dWrongTarget.result.isError, true);
+    const dOk = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4006,
+      method: 'tools/call',
+      params: {
+        name: 'crm_advance_deal_stage',
+        arguments: { deal_id: 'd_1', stage_slug: 'closed_won', warrant_token: dWarrant },
+      },
+    });
+    assert.equal(dOk.result.isError, undefined);
+    assert.equal(dOk.result.structuredContent.record.stage_slug, 'closed_won');
+
+    // Merge round-trip + cross-target rejection
+    const mPending = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4007,
+      method: 'tools/call',
+      params: { name: 'crm_propose_merge', arguments: { object: 'company', winner_id: 'w_1', loser_id: 'l_1' } },
+    });
+    const mWarrant = tokenByAction.get(mPending.result.structuredContent.actionId);
+    const mWrongTarget = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4008,
+      method: 'tools/call',
+      params: {
+        name: 'crm_propose_merge',
+        arguments: { object: 'company', winner_id: 'w_1', loser_id: 'l_2', warrant_token: mWarrant },
+      },
+    });
+    assert.equal(mWrongTarget.result.isError, true);
+    const mOk = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4009,
+      method: 'tools/call',
+      params: {
+        name: 'crm_propose_merge',
+        arguments: { object: 'company', winner_id: 'w_1', loser_id: 'l_1', warrant_token: mWarrant },
+      },
+    });
+    assert.equal(mOk.result.isError, undefined);
+    assert.equal(mOk.result.structuredContent.redirectRecorded, true);
+  });
 });

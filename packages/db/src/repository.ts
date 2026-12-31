@@ -1893,9 +1893,21 @@ export class CrmRepository {
     rawValue: string,
     data: Record<string, unknown>,
     revise?: ReviseUpdate,
+    opts?: {
+      beforeUpdateMatch?: (objectSlug: string, stored: Record<string, unknown>, patch: Record<string, unknown>) => void;
+    },
   ): Promise<{ action: 'created' | 'updated'; record: Record<string, unknown> }> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      return this.upsertByUniqueFieldTx(client, ctx, objectSlug, uniqueField, rawValue, data, revise);
+      return this.upsertByUniqueFieldTx(
+        client,
+        ctx,
+        objectSlug,
+        uniqueField,
+        rawValue,
+        data,
+        revise,
+        opts?.beforeUpdateMatch,
+      );
     });
   }
 
@@ -1907,6 +1919,7 @@ export class CrmRepository {
     rawValue: string,
     data: Record<string, unknown>,
     revise?: ReviseUpdate,
+    beforeUpdateMatch?: (objectSlug: string, stored: Record<string, unknown>, patch: Record<string, unknown>) => void,
   ): Promise<{ action: 'created' | 'updated'; record: Record<string, unknown> }> {
     const meta = await loadObjectMeta(client, objectSlug, ctx.orgId);
     if (!meta) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${objectSlug}'`);
@@ -1915,11 +1928,19 @@ export class CrmRepository {
       const norm = normalizeDomain(rawValue);
       if (!norm) throw new CrmDomainError(422, 'INVALID_UNIQUE_VALUE', `Invalid domain '${rawValue}'`);
       const found = await client.query<{ id: string }>(
-        `SELECT id FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1${revise ? ' FOR NO KEY UPDATE' : ''}`,
+        `SELECT id FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1${revise || beforeUpdateMatch ? ' FOR NO KEY UPDATE' : ''}`,
         [norm],
       );
       if (found.rows[0]) {
-        const record = await this.updateMatchTx(client, ctx, 'company', found.rows[0].id, { ...data, domain_norm: norm }, revise);
+        const record = await this.updateMatchTx(
+          client,
+          ctx,
+          'company',
+          found.rows[0].id,
+          { ...data, domain_norm: norm },
+          revise,
+          beforeUpdateMatch,
+        );
         return { action: 'updated', record };
       }
       const record = await this.createRecordTx(client, ctx, 'company', { ...data, domain_norm: norm });
@@ -1930,11 +1951,19 @@ export class CrmRepository {
       const norm = normalizeEmail(rawValue);
       if (!norm) throw new CrmDomainError(422, 'INVALID_UNIQUE_VALUE', `Invalid email '${rawValue}'`);
       const found = await client.query<{ id: string }>(
-        `SELECT id FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1${revise ? ' FOR NO KEY UPDATE' : ''}`,
+        `SELECT id FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1${revise || beforeUpdateMatch ? ' FOR NO KEY UPDATE' : ''}`,
         [norm],
       );
       if (found.rows[0]) {
-        const record = await this.updateMatchTx(client, ctx, 'person', found.rows[0].id, { ...data, primary_email_norm: norm }, revise);
+        const record = await this.updateMatchTx(
+          client,
+          ctx,
+          'person',
+          found.rows[0].id,
+          { ...data, primary_email_norm: norm },
+          revise,
+          beforeUpdateMatch,
+        );
         return { action: 'updated', record };
       }
       const record = await this.createRecordTx(client, ctx, 'person', { ...data, primary_email_norm: norm });
@@ -1953,7 +1982,15 @@ export class CrmRepository {
       );
       const mergedData = { ...data, [uniqueField]: rawValue };
       if (found.rows[0]) {
-        const record = await this.updateMatchTx(client, ctx, objectSlug, found.rows[0].record_id, mergedData, revise);
+        const record = await this.updateMatchTx(
+          client,
+          ctx,
+          objectSlug,
+          found.rows[0].record_id,
+          mergedData,
+          revise,
+          beforeUpdateMatch,
+        );
         return { action: 'updated', record };
       }
       const record = await this.createRecordTx(client, ctx, objectSlug, mergedData);
@@ -1970,12 +2007,21 @@ export class CrmRepository {
     recordId: string,
     patch: Record<string, unknown>,
     revise?: ReviseUpdate,
+    beforeUpdateMatch?: (objectSlug: string, stored: Record<string, unknown>, patch: Record<string, unknown>) => void,
   ): Promise<Record<string, unknown>> {
-    if (!revise) return this.updateRecordTx(client, ctx, objectSlug, recordId, patch);
+    if (!revise && !beforeUpdateMatch) return this.updateRecordTx(client, ctx, objectSlug, recordId, patch);
     const { record: stored } = await this.getRecordTx(client, ctx, objectSlug, recordId, undefined, {
       forNoKeyUpdate: true,
     });
-    return this.updateRecordTx(client, ctx, objectSlug, recordId, revise(stored, patch), { lockedExisting: stored });
+    beforeUpdateMatch?.(objectSlug, stored, patch);
+    return this.updateRecordTx(
+      client,
+      ctx,
+      objectSlug,
+      recordId,
+      revise ? revise(stored, patch) : patch,
+      { lockedExisting: stored },
+    );
   }
 
   /**
@@ -2461,6 +2507,9 @@ export class CrmRepository {
   async executeComposite(
     ctx: ActorContext,
     req: CompositeRequest,
+    opts?: {
+      beforeUpdateMatch?: (objectSlug: string, stored: Record<string, unknown>, patch: Record<string, unknown>) => void;
+    },
   ): Promise<{ results: Record<string, Record<string, unknown>> }> {
     const resolveRefs = (
       val: unknown,
@@ -2506,6 +2555,8 @@ export class CrmRepository {
             op.uniqueField,
             rawVal,
             resolvedData,
+            undefined,
+            opts?.beforeUpdateMatch,
           );
           results[op.refId] = upserted.record;
         } else if (op.op === 'update') {
@@ -2513,7 +2564,15 @@ export class CrmRepository {
             throw new CrmDomainError(422, 'MISSING_UPDATE_TARGET', `Op '${op.refId}' requires object and recordId`);
           }
           const resolvedId = String(resolveRefs(op.recordId, results));
-          results[op.refId] = await this.updateRecordTx(client, ctx, op.object, resolvedId, resolvedData);
+          results[op.refId] = await this.updateMatchTx(
+            client,
+            ctx,
+            op.object,
+            resolvedId,
+            resolvedData,
+            undefined,
+            opts?.beforeUpdateMatch,
+          );
         } else if (op.op === 'link') {
           results[op.refId] = await this.createLinkTx(client, ctx, {
             relation_slug: String(resolvedData.relation_slug),

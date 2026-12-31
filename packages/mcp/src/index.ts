@@ -44,7 +44,12 @@ import {
 } from '@archwayai/crm-db';
 import { initKernel, type FilterNode, type SortSpec } from '@archwayai/crm-kernel-wasm';
 import { buildSignedRecordReplyTo, type TransactionalMailTransport } from '@archwayai/crm-mail';
-import { computeCanonicalInputDigest, type ActionLedgerPort } from './ledger.js';
+import {
+  buildQuoteIssueWarrantBinding,
+  buildRecordUpdateWarrantBinding,
+  buildWarrantBinding,
+  type ActionLedgerPort,
+} from './ledger.js';
 
 export * from './ledger.js';
 
@@ -2671,16 +2676,12 @@ async function dispatchTool(
 
     const warrantToken = args.warrant_token ? String(args.warrant_token) : null;
     if (!warrantToken) {
+      const binding = buildQuoteIssueWarrantBinding(quote, recipientEmail);
       const proposal = await runtime.ledger.propose({
-        action: 'crm.issue_quote',
-        target: `quote:${quoteId}`,
-        subject: `deal:${String(quote.deal_id)}`,
-        input: {
-          quoteId,
-          recipientEmail,
-          totalCents: Number(quote.total_cents),
-          currency: String(quote.currency),
-        },
+        action: binding.action,
+        target: binding.target,
+        subject: binding.subject,
+        input: binding.input,
         risk: 'high',
         amountCents: Number(quote.total_cents),
         currency: String(quote.currency),
@@ -2733,6 +2734,12 @@ async function dispatchTool(
     const patch = { ...extraPatch, stage_slug: targetStage };
     const before = (await runtime.repo.getRecord(ctx, 'deal', dealId)).record;
     const warrantToken = args.warrant_token ? String(args.warrant_token) : null;
+    const binding = buildRecordUpdateWarrantBinding({
+      objectSlug: 'deal',
+      recordId: String(before.id ?? dealId),
+      subject: `org:${ctx.orgId}`,
+      patch,
+    });
 
     let hasApprovalWarrant = false;
     let ledgerActionId: string | null = null;
@@ -2740,15 +2747,10 @@ async function dispatchTool(
       if (!runtime.ledger) {
         throw new CrmDomainError(403, 'LEDGER_REQUIRED', 'Action Ledger is required to verify deal stage warrants');
       }
-      const verified = await runtime.ledger.verifyWarrant(warrantToken, 'crm.update.deal', {
-        target: `deal:${dealId}`,
-        subject: `deal:${dealId}`,
-        inputDigest: computeCanonicalInputDigest({
-          dealId,
-          fromStage: before.stage_slug,
-          toStage: targetStage,
-          patch,
-        }),
+      const verified = await runtime.ledger.verifyWarrant(warrantToken, binding.action, {
+        target: binding.target,
+        subject: binding.subject,
+        inputDigest: binding.inputDigest,
       });
       if (!verified.valid) {
         throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? 'Invalid warrant');
@@ -2781,14 +2783,14 @@ async function dispatchTool(
           );
         }
         const proposal = await runtime.ledger.propose({
-          action: 'crm.update.deal',
-          target: `deal:${dealId}`,
-          subject: `deal:${dealId}`,
-          input: { dealId, fromStage: before.stage_slug, toStage: targetStage, patch },
+          action: binding.action,
+          target: binding.target,
+          subject: binding.subject,
+          input: binding.input,
           risk: 'high',
           amountCents: Number(before.amount_cents ?? 0),
           currency: String(before.currency ?? 'USD'),
-          idempotencyKey: `crm:advance_stage:${dealId}:${targetStage}`,
+          idempotencyKey: `crm:advance_stage:${dealId}:${targetStage}:${binding.inputDigest.slice(0, 16)}`,
         });
         if (proposal.status === 'pending_approval') {
           await emitMcpEvent(runtime, ctx.orgId, 'crm_approval_requested', {
@@ -2842,12 +2844,18 @@ async function dispatchTool(
     }
 
     const warrantToken = args.warrant_token ? String(args.warrant_token) : null;
+    const binding = buildWarrantBinding({
+      action: 'crm.merge_records',
+      target: `${objectSlug}:${winnerId}`,
+      subject: `${objectSlug}:${loserId}`,
+      input: { objectSlug, winnerId, loserId, reason: reason ?? null },
+    });
     if (!warrantToken) {
       const proposal = await runtime.ledger.propose({
-        action: 'crm.merge_records',
-        target: `${objectSlug}:${winnerId}`,
-        subject: `${objectSlug}:${loserId}`,
-        input: { objectSlug, winnerId, loserId, reason: reason ?? null },
+        action: binding.action,
+        target: binding.target,
+        subject: binding.subject,
+        input: binding.input,
         risk: 'high',
         idempotencyKey: `crm:merge:${objectSlug}:${winnerId}:${loserId}`,
       });
@@ -2886,10 +2894,10 @@ async function dispatchTool(
       return { ...merged, ledgerActionId: proposal.actionId, ledgerReceiptId: completion.receiptId };
     }
 
-    const verified = await runtime.ledger.verifyWarrant(warrantToken, 'crm.merge_records', {
-      target: `${objectSlug}:${winnerId}`,
-      subject: `${objectSlug}:${loserId}`,
-      inputDigest: computeCanonicalInputDigest({ objectSlug, winnerId, loserId, reason: reason ?? null }),
+    const verified = await runtime.ledger.verifyWarrant(warrantToken, binding.action, {
+      target: binding.target,
+      subject: binding.subject,
+      inputDigest: binding.inputDigest,
     });
     if (!verified.valid) {
       throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? 'Invalid merge warrant');
@@ -2931,15 +2939,11 @@ export async function executeGovernedQuoteSend(
   if (!runtime.ledger) {
     throw new CrmDomainError(403, 'LEDGER_REQUIRED', 'Action Ledger is required for governed quote issuance');
   }
-  const verified = await runtime.ledger.verifyWarrant(warrantToken, 'crm.issue_quote', {
-    target: `quote:${String(quote.id)}`,
-    subject: `deal:${String(quote.deal_id)}`,
-    inputDigest: computeCanonicalInputDigest({
-      quoteId: String(quote.id),
-      recipientEmail,
-      totalCents: Number(quote.total_cents),
-      currency: String(quote.currency),
-    }),
+  const binding = buildQuoteIssueWarrantBinding(quote, recipientEmail);
+  const verified = await runtime.ledger.verifyWarrant(warrantToken, binding.action, {
+    target: binding.target,
+    subject: binding.subject,
+    inputDigest: binding.inputDigest,
   });
   if (!verified.valid) {
     throw new CrmDomainError(403, 'INVALID_WARRANT', `Warrant verification failed: ${verified.reason ?? 'invalid'}`);

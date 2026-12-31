@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { after, before, describe, it } from 'node:test';
 import {
@@ -190,6 +190,32 @@ describe('PR-1 Security Hardening Live Postgres 18 Suite (MCP RBAC, Search Visib
         body: JSON.stringify({ name: 'Bob Tea Co', domain_norm: 'bobtea.example', owner_id: 'rep_bob' }),
       })
     ).json.record;
+    const personAlice = (
+      await apiJson('/v1/objects/person/records', {
+        method: 'POST',
+        headers: authHeaders('rep_alice', 'rep'),
+        body: JSON.stringify({
+          first_name: 'Alice',
+          last_name: 'Buyer',
+          primary_email_norm: 'alice@alicecoffee.example',
+          company_id: co1.id,
+          owner_id: 'rep_alice',
+        }),
+      })
+    ).json.record;
+    const personBob = (
+      await apiJson('/v1/objects/person/records', {
+        method: 'POST',
+        headers: authHeaders('rep_bob', 'rep'),
+        body: JSON.stringify({
+          first_name: 'Bob',
+          last_name: 'Seller',
+          primary_email_norm: 'bob@bobtea.example',
+          company_id: co2.id,
+          owner_id: 'rep_bob',
+        }),
+      })
+    ).json.record;
 
     const dealAlice = (
       await apiJson('/v1/objects/deal/records', {
@@ -201,6 +227,7 @@ describe('PR-1 Security Hardening Live Postgres 18 Suite (MCP RBAC, Search Visib
           stage_slug: 'inbound_application',
           amount_cents: 500_000,
           company_id: co1.id,
+          primary_person_id: personAlice.id,
           owner_id: 'rep_alice',
         }),
       })
@@ -215,6 +242,7 @@ describe('PR-1 Security Hardening Live Postgres 18 Suite (MCP RBAC, Search Visib
           stage_slug: 'inbound_application',
           amount_cents: 9_900_000,
           company_id: co2.id,
+          primary_person_id: personBob.id,
           owner_id: 'rep_bob',
         }),
       })
@@ -237,6 +265,12 @@ describe('PR-1 Security Hardening Live Postgres 18 Suite (MCP RBAC, Search Visib
             row_scope: 'owned',
           },
           company: {
+            object_access: { read: true, create: true, update: true, delete: false },
+            hidden_fields: ['arr_cents'],
+            readonly_fields: [],
+            row_scope: 'owned',
+          },
+          person: {
             object_access: { read: true, create: true, update: true, delete: false },
             hidden_fields: [],
             readonly_fields: [],
@@ -323,6 +357,145 @@ describe('PR-1 Security Hardening Live Postgres 18 Suite (MCP RBAC, Search Visib
       body: JSON.stringify({ record_ids: [co2.id], apply_fields: false }),
     });
     assert.equal(batchDenied.status, 403);
+
+    // 10. crm_run_deal_desk_autopilot enforces row_scope on both recipes and masks hidden amount_cents
+    const autopilotPricingBob = await mcpCall(
+      'crm_run_deal_desk_autopilot',
+      {
+        recipe: 'pricing_objection',
+        deal_id: dealBob.id,
+        buyer_email: 'bob@bobtea.example',
+        requested_discount_bps: 800,
+        objection_summary: 'Asking for 8% off',
+      },
+      aliceHdr,
+    );
+    assert.equal(autopilotPricingBob.json.result.isError, true);
+    assert.equal(JSON.parse(autopilotPricingBob.json.result.content[0].text).code, 'RBAC_ROW_FORBIDDEN');
+
+    const autopilotRescueBob = await mcpCall(
+      'crm_run_deal_desk_autopilot',
+      { recipe: 'stale_deal_rescue', deal_id: dealBob.id, days_since_activity: 20 },
+      aliceHdr,
+    );
+    assert.equal(autopilotRescueBob.json.result.isError, true);
+    assert.equal(JSON.parse(autopilotRescueBob.json.result.content[0].text).code, 'RBAC_ROW_FORBIDDEN');
+
+    const autopilotRescueAlice = await mcpCall(
+      'crm_run_deal_desk_autopilot',
+      { recipe: 'stale_deal_rescue', deal_id: dealAlice.id, days_since_activity: 20 },
+      aliceHdr,
+    );
+    assert.equal(autopilotRescueAlice.json.result.isError, undefined);
+    const aliceRescueRationale = String(autopilotRescueAlice.json.result.structuredContent?.proposal?.rationale ?? '');
+    assert.ok(!aliceRescueRationale.includes('5,000'), 'Hidden deal amount_cents must not leak into autopilot rationale');
+
+    // 11. crm_clip_upsert blocks overwriting or reading another rep's company/person by domain_norm or primary_email_norm
+    const clipBobCo = await mcpCall(
+      'crm_clip_upsert',
+      {
+        source_url: 'https://bobtea.example/about',
+        company: { name: 'Hijacked Bob Tea', domain: 'bobtea.example' },
+      },
+      aliceHdr,
+    );
+    assert.equal(clipBobCo.json.result.isError, true);
+    assert.equal(JSON.parse(clipBobCo.json.result.content[0].text).code, 'RBAC_ROW_FORBIDDEN');
+
+    const clipBobPerson = await mcpCall(
+      'crm_clip_upsert',
+      {
+        source_url: 'https://bobtea.example/team',
+        person: { full_name: 'Hijacked Bob', email: 'bob@bobtea.example', title: 'Intruder' },
+      },
+      aliceHdr,
+    );
+    assert.equal(clipBobPerson.json.result.isError, true);
+    assert.equal(JSON.parse(clipBobPerson.json.result.content[0].text).code, 'RBAC_ROW_FORBIDDEN');
+
+    const clipAliceCo = await mcpCall(
+      'crm_clip_upsert',
+      {
+        source_url: 'https://alicecoffee.example/about',
+        company: { name: 'Alice Coffee Co', domain: 'alicecoffee.example' },
+      },
+      aliceHdr,
+    );
+    assert.equal(clipAliceCo.json.result.isError, undefined);
+    assert.equal(clipAliceCo.json.result.structuredContent.company.id, co1.id);
+    assert.equal('arr_cents' in clipAliceCo.json.result.structuredContent.company, false);
+
+    // 12. crm_composite upsert blocks overwriting another rep's company or person and rolls back cleanly
+    const compositeBobCo = await mcpCall(
+      'crm_composite',
+      {
+        operations: [
+          {
+            refId: 'hijack_co',
+            op: 'upsert',
+            object: 'company',
+            uniqueField: 'domain_norm',
+            data: { name: 'Composite Hijacked Tea', domain_norm: 'bobtea.example' },
+          },
+        ],
+      },
+      aliceHdr,
+    );
+    assert.equal(compositeBobCo.json.result.isError, true);
+    assert.equal(JSON.parse(compositeBobCo.json.result.content[0].text).code, 'RBAC_ROW_FORBIDDEN');
+
+    const compositeBobPerson = await mcpCall(
+      'crm_composite',
+      {
+        operations: [
+          {
+            refId: 'hijack_person',
+            op: 'upsert',
+            object: 'person',
+            uniqueField: 'primary_email_norm',
+            data: { first_name: 'Hijacked', primary_email_norm: 'bob@bobtea.example' },
+          },
+        ],
+      },
+      aliceHdr,
+    );
+    assert.equal(compositeBobPerson.json.result.isError, true);
+    assert.equal(JSON.parse(compositeBobPerson.json.result.content[0].text).code, 'RBAC_ROW_FORBIDDEN');
+
+    // Verify Bob's company and person remained completely untouched in DB
+    const bobCoAfter = (await apiJson(`/v1/objects/company/records/${co2.id}`, { headers: authHeaders() })).json.record;
+    assert.equal(bobCoAfter.name, 'Bob Tea Co');
+    const bobPersonAfter = (await apiJson(`/v1/objects/person/records/${personBob.id}`, { headers: authHeaders() })).json.record;
+    assert.equal(bobPersonAfter.first_name, 'Bob');
+    assert.equal(bobPersonAfter.last_name, 'Seller');
+
+    const compositeAliceOk = await mcpCall(
+      'crm_composite',
+      {
+        operations: [
+          {
+            refId: 'own_co',
+            op: 'upsert',
+            object: 'company',
+            uniqueField: 'domain_norm',
+            data: { name: 'Alice Coffee Co Updated', domain_norm: 'alicecoffee.example' },
+          },
+        ],
+      },
+      aliceHdr,
+    );
+    assert.equal(compositeAliceOk.json.result.isError, undefined);
+    assert.equal(compositeAliceOk.json.result.structuredContent.results.own_co.id, co1.id);
+    assert.equal('arr_cents' in compositeAliceOk.json.result.structuredContent.results.own_co, false);
+
+    // 13. crm_get_meeting_brief blocks Bob's deal and runs through masked mcpRepo on Alice's deal
+    const briefBob = await mcpCall('crm_get_meeting_brief', { object: 'deal', id: dealBob.id }, aliceHdr);
+    assert.equal(briefBob.json.result.isError, true);
+    assert.equal(JSON.parse(briefBob.json.result.content[0].text).code, 'RBAC_ROW_FORBIDDEN');
+
+    const briefAlice = await mcpCall('crm_get_meeting_brief', { object: 'deal', id: dealAlice.id }, aliceHdr);
+    assert.equal(briefAlice.json.result.isError, undefined);
+    assert.equal(briefAlice.json.result.structuredContent.recordId, dealAlice.id);
   });
 
   it('enforces activity private visibility_level and company/person/deal visibility_scope in hybridSearch', async () => {
@@ -783,5 +956,492 @@ describe('PR-1 Security Hardening Live Postgres 18 Suite (MCP RBAC, Search Visib
     });
     assert.equal(replayCb.status, 200);
     assert.match(replayCb.json.text ?? '', /Duplicate Slack interaction ignored/);
+  });
+
+  it('binds Action Ledger propose() and verifyWarrant() verbatim across all 4 REST flows and rejects tampered/cross-target replays', async () => {
+    const canonicalize = (val) => {
+      if (val === null || typeof val !== 'object') return val;
+      if (Array.isArray(val)) return val.map(canonicalize);
+      const out = {};
+      for (const key of Object.keys(val).sort()) {
+        if (val[key] !== undefined) out[key] = canonicalize(val[key]);
+      }
+      return out;
+    };
+    const strictDigest = (val) =>
+      createHash('sha256').update(JSON.stringify(canonicalize(val)) ?? 'null').digest('hex');
+
+    // Strict mock ActionLedgerPort that enforces exact (action, target, subject, inputDigest) matching.
+    let seq = 0;
+    let mode = 'pending_approval';
+    const byIdempotency = new Map();
+    const warrants = new Map();
+    const tokenByActionId = new Map();
+
+    const strictLedger = {
+      async propose(req) {
+        if (byIdempotency.has(req.idempotencyKey)) {
+          const existing = byIdempotency.get(req.idempotencyKey);
+          return mode === 'approved'
+            ? { status: 'approved', actionId: existing.actionId, warrantToken: existing.warrantToken }
+            : {
+                status: 'pending_approval',
+                actionId: existing.actionId,
+                approvalUrl: `https://ledger.example/requests/${existing.actionId}`,
+              };
+        }
+        seq += 1;
+        const actionId = `act_strict_${seq}`;
+        const warrantToken = `war_v1.strict_${seq}`;
+        const entry = {
+          actionId,
+          warrantToken,
+          action: req.action,
+          target: req.target,
+          subject: req.subject,
+          inputDigest: strictDigest(req.input),
+        };
+        byIdempotency.set(req.idempotencyKey, entry);
+        warrants.set(warrantToken, entry);
+        tokenByActionId.set(actionId, warrantToken);
+        return mode === 'approved'
+          ? { status: 'approved', actionId, warrantToken }
+          : {
+              status: 'pending_approval',
+              actionId,
+              approvalUrl: `https://ledger.example/requests/${actionId}`,
+            };
+      },
+      async verifyWarrant(token, expectedAction, binding) {
+        const entry = warrants.get(token);
+        if (!entry) return { valid: false, actionId: '', warrantToken: token, reason: 'unknown warrant' };
+        if (!binding?.target || !binding?.subject || !binding?.inputDigest) {
+          return { valid: false, actionId: entry.actionId, warrantToken: token, reason: 'missing strict binding' };
+        }
+        if (entry.action !== expectedAction) {
+          return { valid: false, actionId: entry.actionId, warrantToken: token, reason: `action mismatch: ${entry.action} != ${expectedAction}` };
+        }
+        if (entry.target !== binding.target) {
+          return { valid: false, actionId: entry.actionId, warrantToken: token, reason: `target mismatch: ${entry.target} != ${binding.target}` };
+        }
+        if (entry.subject !== binding.subject) {
+          return { valid: false, actionId: entry.actionId, warrantToken: token, reason: `subject mismatch: ${entry.subject} != ${binding.subject}` };
+        }
+        if (entry.inputDigest !== binding.inputDigest) {
+          return { valid: false, actionId: entry.actionId, warrantToken: token, reason: 'inputDigest mismatch' };
+        }
+        return {
+          valid: true,
+          actionId: entry.actionId,
+          warrantToken: token,
+          target: entry.target,
+          subject: entry.subject,
+          inputDigest: entry.inputDigest,
+        };
+      },
+      async complete(actionId, _token, outcome) {
+        return { receiptId: `rcpt_${actionId}`, status: outcome };
+      },
+    };
+
+    const REST_AGENT_TOKEN = 'strict_rest_agent_token_32_bytes_minimum_ok';
+    const strictApp = createCrmApp({
+      repo,
+      mail: new SandboxMailTransport(),
+      mailFrom: 'quotes@archwayai.com',
+      replyToDomain: 'inbound.crm.archwayai.com',
+      replySigningSecret: 'pr1_reply_signing_secret_32_bytes_minimum_ok',
+      portalSigningSecret: 'pr1_portal_signing_secret_32_bytes_minimum_ok',
+      webhookMasterSecret: WEBHOOK_SECRET,
+      ledger: strictLedger,
+      auth: {
+        standaloneToken: TOKEN,
+        defaultOrgId: ORG_A,
+        verifyToken: async (tok) =>
+          tok === REST_AGENT_TOKEN
+            ? {
+                orgId: ORG_A,
+                actorId: 'strict_rest_agent',
+                actorKind: 'agent',
+                sourceKind: 'agent',
+                role: 'admin',
+                teamIds: [],
+              }
+            : null,
+      },
+    }).app;
+
+    const strictApi = async (path, init = {}) => {
+      const res = await strictApp.fetch(new Request(`http://local${path}`, init));
+      const json = await res.json().catch(() => null);
+      return { status: res.status, headers: res.headers, json };
+    };
+    const restAgentHeaders = () => ({
+      authorization: `Bearer ${REST_AGENT_TOKEN}`,
+      'content-type': 'application/json',
+    });
+
+    // Seed shared company + consented contact for all 4 strict round-trips
+    const co = (
+      await strictApi('/v1/objects/company/records', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ name: 'Strict Ledger Co', domain_norm: `strict-${suffix}.example` }),
+      })
+    ).json.record;
+    const contact = (
+      await strictApi('/v1/objects/person/records', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          first_name: 'Clara',
+          last_name: 'Buyer',
+          primary_email_norm: `clara-${suffix}@strict.example`,
+          company_id: co.id,
+          consent_state: 'granted',
+        }),
+      })
+    ).json.record;
+
+    // --- Flow 1a: POST /v1/agent-proposals/:id/decide ---
+    mode = 'pending_approval';
+    const prop1 = (
+      await strictApi('/v1/agent-proposals', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          kind: 'reply_response',
+          intent: 'pricing_objection',
+          risk: 'high',
+          object_slug: 'person',
+          record_id: contact.id,
+          person_id: contact.id,
+          headline: 'Send revised quote terms 1',
+          rationale: 'Strict ledger test 1',
+          draft_reply_subject: 'Terms 1',
+          draft_reply_text: 'Original body 1',
+          payload: { from_email: contact.primary_email_norm },
+        }),
+      })
+    ).json.proposal;
+    const prop2 = (
+      await strictApi('/v1/agent-proposals', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          kind: 'reply_response',
+          intent: 'pricing_objection',
+          risk: 'high',
+          object_slug: 'person',
+          record_id: contact.id,
+          person_id: contact.id,
+          headline: 'Send revised quote terms 2',
+          rationale: 'Strict ledger test 2',
+          draft_reply_subject: 'Terms 2',
+          draft_reply_text: 'Original body 2',
+          payload: { from_email: contact.primary_email_norm },
+        }),
+      })
+    ).json.proposal;
+
+    const propPending = await strictApi(`/v1/agent-proposals/${prop1.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        decision: 'approve',
+        edited_reply_subject: 'Reviewed Subject',
+        edited_reply_text: 'Reviewed Body',
+      }),
+    });
+    assert.equal(propPending.status, 202, JSON.stringify(propPending.json));
+    const propWarrant = tokenByActionId.get(propPending.json.actionId);
+    assert.ok(propWarrant);
+
+    const propTamperedInput = await strictApi(`/v1/agent-proposals/${prop1.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        decision: 'approve',
+        edited_reply_subject: 'Reviewed Subject',
+        edited_reply_text: 'Tampered Body',
+        warrant_token: propWarrant,
+      }),
+    });
+    assert.equal(propTamperedInput.status, 403);
+
+    const propWrongTarget = await strictApi(`/v1/agent-proposals/${prop2.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        decision: 'approve',
+        edited_reply_subject: 'Reviewed Subject',
+        edited_reply_text: 'Reviewed Body',
+        warrant_token: propWarrant,
+      }),
+    });
+    assert.equal(propWrongTarget.status, 403);
+
+    const propOk = await strictApi(`/v1/agent-proposals/${prop1.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        decision: 'approve',
+        edited_reply_subject: 'Reviewed Subject',
+        edited_reply_text: 'Reviewed Body',
+        warrant_token: propWarrant,
+      }),
+    });
+    assert.equal(propOk.status, 200, JSON.stringify(propOk.json));
+    assert.equal(propOk.json.status, 'executed');
+
+    // --- Flow 1b: routes-v25-pipelines.ts (enforceAgentWarrant & POST /v1/deals/:id/transfer-pipeline) ---
+    const makeReadyDeal = async (title) => {
+      const d = (
+        await strictApi('/v1/objects/deal/records', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({
+            title,
+            pipeline_slug: 'wholesale',
+            stage_slug: 'inbound_application',
+            amount_cents: 1_200_000,
+            company_id: co.id,
+            close_date: '2027-09-01',
+          }),
+        })
+      ).json.record;
+      const link = await strictApi('/v1/records/links', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          relation_slug: 'deal_buying_committee',
+          source_object_slug: 'deal',
+          source_record_id: d.id,
+          target_object_slug: 'person',
+          target_record_id: contact.id,
+          role: 'champion',
+        }),
+      });
+      assert.equal(link.status, 201);
+      return d;
+    };
+
+    const pipeDeal1 = await makeReadyDeal('Strict Pipeline Deal 1');
+    const pipeDeal2 = await makeReadyDeal('Strict Pipeline Deal 2');
+
+    const pipePending = await strictApi(`/v1/deals/${pipeDeal1.id}/transfer-pipeline`, {
+      method: 'POST',
+      headers: restAgentHeaders(),
+      body: JSON.stringify({
+        pipeline_slug: 'wholesale',
+        stage_slug: 'closed_won',
+        notes: 'Approved close 1',
+      }),
+    });
+    assert.equal(pipePending.status, 403, JSON.stringify(pipePending.json));
+    assert.equal(pipePending.json.governed, 'pending_approval');
+    const pipeWarrant = tokenByActionId.get(pipePending.json.actionId);
+    assert.ok(pipeWarrant);
+
+    // Tampered notes -> 403 INVALID_WARRANT
+    const pipeTampered = await strictApi(`/v1/deals/${pipeDeal1.id}/transfer-pipeline`, {
+      method: 'POST',
+      headers: restAgentHeaders(),
+      body: JSON.stringify({
+        pipeline_slug: 'wholesale',
+        stage_slug: 'closed_won',
+        notes: 'Tampered notes',
+        warrant_token: pipeWarrant,
+      }),
+    });
+    assert.equal(pipeTampered.status, 403);
+    assert.equal(pipeTampered.json.error.code, 'INVALID_WARRANT');
+
+    // Cross-deal replay -> 403 INVALID_WARRANT
+    const pipeWrongDeal = await strictApi(`/v1/deals/${pipeDeal2.id}/transfer-pipeline`, {
+      method: 'POST',
+      headers: restAgentHeaders(),
+      body: JSON.stringify({
+        pipeline_slug: 'wholesale',
+        stage_slug: 'closed_won',
+        notes: 'Approved close 1',
+        warrant_token: pipeWarrant,
+      }),
+    });
+    assert.equal(pipeWrongDeal.status, 403);
+    assert.equal(pipeWrongDeal.json.error.code, 'INVALID_WARRANT');
+
+    // Exact match via REST agent (enforceAgentWarrant) -> 200 OK
+    const pipeOk = await strictApi(`/v1/deals/${pipeDeal1.id}/transfer-pipeline`, {
+      method: 'POST',
+      headers: restAgentHeaders(),
+      body: JSON.stringify({
+        pipeline_slug: 'wholesale',
+        stage_slug: 'closed_won',
+        notes: 'Approved close 1',
+        warrant_token: pipeWarrant,
+      }),
+    });
+    assert.equal(pipeOk.status, 200, JSON.stringify(pipeOk.json));
+    assert.equal(pipeOk.json.to_stage_slug, 'closed_won');
+
+    // Non-agent human redeeming a warrant proposed for pipeDeal2 also passes verbatim & rejects tampered notes
+    const pipe2Pending = await strictApi(`/v1/deals/${pipeDeal2.id}/transfer-pipeline`, {
+      method: 'POST',
+      headers: restAgentHeaders(),
+      body: JSON.stringify({
+        pipeline_slug: 'wholesale',
+        stage_slug: 'closed_won',
+        notes: 'Human handoff',
+      }),
+    });
+    const pipe2Warrant = tokenByActionId.get(pipe2Pending.json.actionId);
+    const humanTampered = await strictApi(`/v1/deals/${pipeDeal2.id}/transfer-pipeline`, {
+      method: 'POST',
+      headers: authHeaders('rep_handoff', 'rep'),
+      body: JSON.stringify({
+        pipeline_slug: 'wholesale',
+        stage_slug: 'closed_won',
+        notes: 'Altered handoff',
+        warrant_token: pipe2Warrant,
+      }),
+    });
+    assert.equal(humanTampered.status, 403);
+    const humanOk = await strictApi(`/v1/deals/${pipeDeal2.id}/transfer-pipeline`, {
+      method: 'POST',
+      headers: authHeaders('rep_handoff', 'rep'),
+      body: JSON.stringify({
+        pipeline_slug: 'wholesale',
+        stage_slug: 'closed_won',
+        notes: 'Human handoff',
+        warrant_token: pipe2Warrant,
+      }),
+    });
+    assert.equal(humanOk.status, 200, JSON.stringify(humanOk.json));
+
+    // --- Flow 1c: POST /v1/quotes/:quoteId/decide -> executeGovernedQuoteSend ---
+    const quoteDeal = await makeReadyDeal('Strict Quote Deal');
+    const q1 = (
+      await strictApi(`/v1/deals/${quoteDeal.id}/quotes`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          title: 'Strict Quote v1',
+          recipient_email: contact.primary_email_norm,
+          currency: 'USD',
+          line_items: [{ sku: 'SKU-1', name: 'Beans', quantity: 10, unit_price_cents: 5000 }],
+        }),
+      })
+    ).json.quote;
+    const q2 = (
+      await strictApi(`/v1/deals/${quoteDeal.id}/quotes`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          title: 'Strict Quote v2',
+          recipient_email: contact.primary_email_norm,
+          currency: 'USD',
+          line_items: [{ sku: 'SKU-2', name: 'Roast', quantity: 20, unit_price_cents: 5000 }],
+        }),
+      })
+    ).json.quote;
+
+    // Auto-approved decide round-trip proves propose() and executeGovernedQuoteSend() verifyWarrant() match verbatim
+    mode = 'approved';
+    const q1Auto = await strictApi(`/v1/quotes/${q1.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ decision: 'approve', recipient_email: contact.primary_email_norm }),
+    });
+    assert.equal(q1Auto.status, 200, JSON.stringify(q1Auto.json));
+    assert.equal(q1Auto.json.status, 'sent');
+
+    // Pending approval -> reject tampered recipient + cross-quote replay -> accept exact match
+    mode = 'pending_approval';
+    const q2Pending = await strictApi(`/v1/quotes/${q2.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ decision: 'approve', recipient_email: contact.primary_email_norm }),
+    });
+    assert.equal(q2Pending.status, 202, JSON.stringify(q2Pending.json));
+    const q2Warrant = tokenByActionId.get(q2Pending.json.actionId);
+    assert.ok(q2Warrant);
+
+    const q2TamperedRecipient = await strictApi(`/v1/quotes/${q2.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        decision: 'approve',
+        recipient_email: 'attacker@evil.example',
+        warrant_token: q2Warrant,
+      }),
+    });
+    assert.equal(q2TamperedRecipient.status, 403);
+    assert.equal(q2TamperedRecipient.json.error.code, 'INVALID_WARRANT');
+
+    const qWrongTarget = await strictApi(`/v1/quotes/${q1.id}/issue`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ recipient_email: contact.primary_email_norm, warrant_token: q2Warrant }),
+    });
+    assert.equal(qWrongTarget.status, 403);
+    assert.equal(qWrongTarget.json.error.code, 'INVALID_WARRANT');
+
+    const q2Ok = await strictApi(`/v1/quotes/${q2.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        decision: 'approve',
+        recipient_email: contact.primary_email_norm,
+        warrant_token: q2Warrant,
+      }),
+    });
+    assert.equal(q2Ok.status, 200, JSON.stringify(q2Ok.json));
+    assert.equal(q2Ok.json.status, 'sent');
+
+    // --- Flow 1d: POST /v1/deals/:dealId/request-stage-approval -> PATCH /v1/objects/deal/records/:id ---
+    const stageDeal1 = await makeReadyDeal('Strict Stage Deal 1');
+    const stageDeal2 = await makeReadyDeal('Strict Stage Deal 2');
+
+    mode = 'pending_approval';
+    const stagePending = await strictApi(`/v1/deals/${stageDeal1.id}/request-stage-approval`, {
+      method: 'POST',
+      headers: authHeaders('rep_stage', 'rep'),
+      body: JSON.stringify({
+        target_stage: 'closed_won',
+        patch: { title: 'Strict Stage Deal 1 Signed' },
+      }),
+    });
+    assert.equal(stagePending.status, 202, JSON.stringify(stagePending.json));
+    const stageWarrant = tokenByActionId.get(stagePending.json.actionId);
+    assert.ok(stageWarrant);
+
+    // Cross-deal replay -> 403 INVALID_WARRANT
+    const stageWrongDeal = await strictApi(`/v1/objects/deal/records/${stageDeal2.id}`, {
+      method: 'PATCH',
+      headers: authHeaders('rep_stage', 'rep', { 'x-archway-warrant': stageWarrant }),
+      body: JSON.stringify({ stage_slug: 'closed_won', title: 'Strict Stage Deal 1 Signed' }),
+    });
+    assert.equal(stageWrongDeal.status, 403);
+    assert.equal(stageWrongDeal.json.error.code, 'INVALID_WARRANT');
+
+    // Tampered patch -> 403 INVALID_WARRANT
+    const stageTamperedPatch = await strictApi(`/v1/objects/deal/records/${stageDeal1.id}`, {
+      method: 'PATCH',
+      headers: authHeaders('rep_stage', 'rep', { 'x-archway-warrant': stageWarrant }),
+      body: JSON.stringify({ stage_slug: 'closed_won', title: 'Tampered Title' }),
+    });
+    assert.equal(stageTamperedPatch.status, 403);
+    assert.equal(stageTamperedPatch.json.error.code, 'INVALID_WARRANT');
+
+    // Exact match (even with reordered JSON keys) -> 200 OK
+    const stageOk = await strictApi(`/v1/objects/deal/records/${stageDeal1.id}`, {
+      method: 'PATCH',
+      headers: authHeaders('rep_stage', 'rep', { 'x-archway-warrant': stageWarrant }),
+      body: JSON.stringify({ title: 'Strict Stage Deal 1 Signed', stage_slug: 'closed_won' }),
+    });
+    assert.equal(stageOk.status, 200, JSON.stringify(stageOk.json));
+    assert.equal(stageOk.json.record.stage_slug, 'closed_won');
+    assert.equal(stageOk.json.record.title, 'Strict Stage Deal 1 Signed');
   });
 });

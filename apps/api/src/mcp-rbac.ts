@@ -288,6 +288,30 @@ export function createRbacEnforcedRepo(deps: RbacEnforcementDeps): CrmRepository
       return applyReadFieldMask(updated, policy, objectSlug);
     },
 
+    async upsertByUniqueField(ctx, objectSlug, uniqueField, rawValue, data, revise, opts) {
+      const policy = await resolveActorPolicy(ctx);
+      assertObjectAccess(policy, objectSlug, 'create');
+      assertObjectAccess(policy, objectSlug, 'update');
+      assertFieldWriteAllowed(data, policy, objectSlug);
+      if (repo.pool) {
+        await phase4.assertRecordQuotaAvailable(ctx.orgId, 1);
+      }
+      const out = await repo.upsertByUniqueField(ctx, objectSlug, uniqueField, rawValue, data, revise, {
+        ...opts,
+        beforeUpdateMatch: (slug, stored, patch) => {
+          if (!matchesRowScope(stored, policy, slug, ctx.actorId, ctx.teamIds ?? [])) {
+            throw new CrmDomainError(
+              403,
+              'RBAC_ROW_FORBIDDEN',
+              `Role policy restricts updating '${slug}' record '${String(stored.id ?? '')}'`,
+            );
+          }
+          opts?.beforeUpdateMatch?.(slug, stored, patch);
+        },
+      });
+      return { ...out, record: applyReadFieldMask(out.record, policy, objectSlug) };
+    },
+
     async mergeRecords(ctx, objectSlug, winnerId, loserId, reason, winningFields) {
       await assertMergeAllowed(deps, ctx, objectSlug, winnerId, loserId, winningFields);
       return repo.mergeRecords(ctx, objectSlug, winnerId, loserId, reason, winningFields);
@@ -333,7 +357,17 @@ export function createRbacEnforcedRepo(deps: RbacEnforcementDeps): CrmRepository
       if (creates > 0 && repo.pool) {
         await phase4.assertRecordQuotaAvailable(ctx.orgId, creates);
       }
-      const out = await repo.executeComposite(ctx, input);
+      const out = await repo.executeComposite(ctx, input, {
+        beforeUpdateMatch: (slug, stored) => {
+          if (!matchesRowScope(stored, policy, slug, ctx.actorId, ctx.teamIds ?? [])) {
+            throw new CrmDomainError(
+              403,
+              'RBAC_ROW_FORBIDDEN',
+              `Role policy restricts updating '${slug}' record '${String(stored.id ?? '')}'`,
+            );
+          }
+        },
+      });
       const objectByRef = new Map<string, string>();
       for (const op of input.operations) {
         if (op.object) objectByRef.set(op.refId, op.object);
