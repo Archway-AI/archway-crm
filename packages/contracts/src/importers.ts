@@ -1,7 +1,7 @@
 import { parseCsvRecords } from './csv.js';
-import { slugify } from './normalize.js';
+import { normalizeDomain, normalizeEmail, slugify } from './normalize.js';
 
-export type MigrationSource = 'salesforce' | 'hubspot' | 'folk';
+export type MigrationSource = 'salesforce' | 'hubspot' | 'folk' | 'attio' | 'apollo';
 
 export interface NormalizedMigrationBundle {
   source: MigrationSource;
@@ -24,7 +24,7 @@ function mapStageName(raw: unknown): { stageSlug: string; status: 'open' | 'won'
 
 function parseMoneyCents(raw: unknown): number {
   if (typeof raw === 'number' && Number.isFinite(raw)) return Math.round(raw);
-  const cleaned = String(raw ?? '').replace(/[$,\s]/g, '');
+  const cleaned = String(raw ?? '').replace(/[$€£¥,\s]/g, '');
   const n = Number(cleaned);
   return Number.isFinite(n) ? Math.round(n * 100) : 0;
 }
@@ -35,8 +35,48 @@ function splitFullName(full: string): { first_name: string; last_name?: string }
   return { first_name: parts[0]!, last_name: parts.slice(1).join(' ') };
 }
 
+function extractFirstDomain(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  for (const token of raw.split(/[;,|\s]+/)) {
+    const cleaned = token.trim();
+    if (!cleaned) continue;
+    const norm = normalizeDomain(cleaned);
+    if (norm) return norm;
+  }
+  return undefined;
+}
+
+function extractFirstEmail(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  for (const segment of raw.split(/[;,|]+/)) {
+    const trimmed = segment.trim();
+    if (!trimmed) continue;
+    const angle = trimmed.match(/<\s*([^>\s]+@[^>\s]+)\s*>/);
+    const candidate = angle ? angle[1] : trimmed;
+    const norm = normalizeEmail(candidate);
+    if (norm) return norm;
+    const inline = trimmed.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+    if (inline) {
+      const inlineNorm = normalizeEmail(inline[0]);
+      if (inlineNorm) return inlineNorm;
+    }
+  }
+  return undefined;
+}
+
+function firstNonEmpty(row: Record<string, unknown>, keys: readonly string[]): string {
+  for (const key of keys) {
+    const val = row[key];
+    if (val !== undefined && val !== null) {
+      const s = String(val).trim();
+      if (s) return s;
+    }
+  }
+  return '';
+}
+
 /**
- * Deterministic one-click migration normalizer for Salesforce, HubSpot, and Folk CRM exports.
+ * Deterministic one-click migration normalizer for Salesforce, HubSpot, Folk, and Attio CRM exports.
  * Preserves unknown columns safely in `custom_fields` and external IDs in `external_refs`.
  */
 export function parseIncumbentCrmExport(
@@ -57,32 +97,41 @@ export function parseIncumbentCrmExport(
 
   if (files.companiesCsv?.trim()) {
     const parsed = parseCsvRecords(files.companiesCsv, 'raw_import');
+    const knownKeys = new Set([
+      'name', 'account_name', 'company_name', 'company', 'record_name', 'organization_name',
+      'domains', 'primary_domain', 'domain', 'domain_norm', 'website', 'company_domain_name',
+      'urls', 'web_url', 'company_website', 'industry', 'categories', 'category', 'sector',
+      'annualrevenue', 'annual_revenue', 'arr', 'estimated_arr', 'estimated_arr_usd',
+      'id', 'account_id', 'company_id', 'record_id', 'attio_id', 'apollo_id', 'object_record_id', 'external_id__c',
+      'lifecycle_stage', 'type', 'status', 'customer_status',
+    ]);
     for (const r of parsed.rows) {
-      const name = String(r.name ?? r.account_name ?? r.company_name ?? r.company ?? '').trim();
-      const domain = String(
-        r.website ?? r.company_domain_name ?? r.domain ?? r.domain_norm ?? r.urls ?? '',
-      ).trim();
+      const name = firstNonEmpty(r, ['name', 'account_name', 'company_name', 'company', 'record_name', 'organization_name']);
+      const domainRaw = firstNonEmpty(r, [
+        'domains', 'primary_domain', 'domain', 'domain_norm', 'website', 'company_domain_name', 'urls', 'web_url', 'company_website',
+      ]);
+      const domain = extractFirstDomain(domainRaw);
       if (!name && !domain) {
         warnings.push(`${source}: skipped empty company row`);
         continue;
       }
-      const extId = String(r.id ?? r.account_id ?? r.record_id ?? r.external_id__c ?? '').trim();
-      const arr = parseMoneyCents(r.annualrevenue ?? r.annual_revenue ?? r.arr ?? 0);
-      const knownKeys = new Set([
-        'name', 'account_name', 'company_name', 'company', 'website', 'company_domain_name',
-        'domain', 'domain_norm', 'urls', 'industry', 'annualrevenue', 'annual_revenue', 'arr',
-        'id', 'account_id', 'record_id', 'external_id__c', 'lifecycle_stage', 'type',
-      ]);
+      const extId = firstNonEmpty(r, ['id', 'record_id', 'account_id', 'company_id', 'attio_id', 'apollo_id', 'object_record_id', 'external_id__c']);
+      const arr = parseMoneyCents(
+        r.annualrevenue ?? r.annual_revenue ?? r.arr ?? r.estimated_arr ?? r.estimated_arr_usd ?? 0,
+      );
+      const industry = firstNonEmpty(r, ['industry', 'categories', 'category', 'sector']) || undefined;
+      const stageRaw = firstNonEmpty(r, ['lifecycle_stage', 'type', 'status', 'customer_status']);
+
       const customFields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(r)) {
         if (!knownKeys.has(k) && v !== undefined && v !== '') customFields[k] = v;
       }
       companies.push({
         name: name || domain,
-        domain_norm: domain || undefined,
-        industry: r.industry ? String(r.industry) : undefined,
+        domain_norm: domain,
+        industry,
         arr_cents: arr > 0 ? arr : undefined,
-        lifecycle_stage: /customer|client/i.test(String(r.lifecycle_stage ?? r.type ?? '')) ? 'customer' : 'prospect',
+        lifecycle_stage: /customer|client/i.test(stageRaw) ? 'customer' : 'prospect',
         external_refs: extId ? { [`${source}_id`]: extId } : {},
         custom_fields: customFields,
       });
@@ -91,45 +140,53 @@ export function parseIncumbentCrmExport(
 
   if (files.peopleCsv?.trim()) {
     const parsed = parseCsvRecords(files.peopleCsv, 'raw_import');
+    const knownKeys = new Set([
+      'email', 'primary_email', 'primary_email_address', 'email_address', 'email_addresses', 'emails',
+      'firstname', 'first_name', 'lastname', 'last_name', 'full_name', 'name', 'person_name',
+      'title', 'job_title', 'role', 'headline',
+      'company_domain', 'company_domains', 'associated_company_domain', 'primary_company_domain', 'company_website', 'website',
+      'account_name', 'associated_company', 'primary_company', 'company', 'company_name', 'organization',
+      'groups', 'folk_groups', 'lists', 'list', 'list_name', 'attio_lists', 'collections',
+      'id', 'record_id', 'contact_id', 'person_id', 'attio_id', 'apollo_id', 'object_record_id',
+    ]);
     for (const r of parsed.rows) {
-      const email = String(r.email ?? r.primary_email ?? r.email_address ?? r.emails ?? '').split(/[;,]/)[0]!.trim();
+      const email = extractFirstEmail(
+        firstNonEmpty(r, ['email', 'primary_email', 'primary_email_address', 'email_address', 'email_addresses', 'emails']),
+      );
       if (!email) {
         warnings.push(`${source}: skipped contact row without email`);
         continue;
       }
-      let firstName = String(r.firstname ?? r.first_name ?? '').trim();
-      let lastName = String(r.lastname ?? r.last_name ?? '').trim();
-      if (!firstName && (r.full_name || r.name)) {
-        const split = splitFullName(String(r.full_name ?? r.name));
+      let firstName = firstNonEmpty(r, ['firstname', 'first_name']);
+      let lastName = firstNonEmpty(r, ['lastname', 'last_name']);
+      const fullName = firstNonEmpty(r, ['full_name', 'name', 'person_name']);
+      if (!firstName && fullName) {
+        const split = splitFullName(fullName);
         firstName = split.first_name;
         lastName = split.last_name ?? '';
       }
-      const companyDomain = String(
-        r.company_domain ?? r.associated_company_domain ?? r.website ?? '',
-      ).trim() || undefined;
-      const companyName = String(
-        r.account_name ?? r.associated_company ?? r.company ?? r.company_name ?? '',
-      ).trim() || undefined;
+      const companyDomain = extractFirstDomain(
+        firstNonEmpty(r, [
+          'company_domain', 'company_domains', 'associated_company_domain', 'primary_company_domain', 'company_website', 'website',
+        ]),
+      );
+      const companyName =
+        firstNonEmpty(r, ['account_name', 'associated_company', 'primary_company', 'company', 'company_name', 'organization']) ||
+        undefined;
+      const extId = firstNonEmpty(r, ['id', 'record_id', 'contact_id', 'person_id', 'attio_id', 'apollo_id', 'object_record_id']);
 
-      // Folk CRM groups -> Archway CRM curated lists
-      const groupsRaw = String(r.groups ?? r.folk_groups ?? r.list ?? '').trim();
+      // Folk groups & Attio/HubSpot lists -> Archway CRM curated lists
+      const groupsRaw = firstNonEmpty(r, ['groups', 'folk_groups', 'lists', 'list', 'list_name', 'attio_lists', 'collections']);
       if (groupsRaw) {
         for (const g of groupsRaw.split(/[;,|]/).map((x) => x.trim()).filter(Boolean)) {
           listAssignments.push({
             listSlug: slugify(g, { prefix: 'l', maxLength: 62, fallback: 'imported_list', collapseUnderscores: true }),
             listName: g,
-            email: email.toLowerCase(),
+            email,
           });
         }
       }
 
-      const knownKeys = new Set([
-        'email', 'primary_email', 'email_address', 'emails', 'firstname', 'first_name',
-        'lastname', 'last_name', 'full_name', 'name', 'title', 'job_title', 'role',
-        'company_domain', 'associated_company_domain', 'website', 'account_name',
-        'associated_company', 'company', 'company_name', 'groups', 'folk_groups', 'list',
-        'id', 'record_id', 'contact_id',
-      ]);
       const customFields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(r)) {
         if (!knownKeys.has(k) && v !== undefined && v !== '') customFields[k] = v;
@@ -139,9 +196,10 @@ export function parseIncumbentCrmExport(
         first_name: firstName || undefined,
         last_name: lastName || undefined,
         primary_email_norm: email,
-        title: String(r.title ?? r.job_title ?? r.role ?? '').trim() || undefined,
+        title: firstNonEmpty(r, ['title', 'job_title', 'role', 'headline']) || undefined,
         company_domain: companyDomain,
         company_name: companyName,
+        external_refs: extId ? { [`${source}_id`]: extId } : {},
         custom_fields: customFields,
       });
     }
@@ -149,19 +207,49 @@ export function parseIncumbentCrmExport(
 
   if (files.dealsCsv?.trim()) {
     const parsed = parseCsvRecords(files.dealsCsv, 'raw_import');
+    const knownKeys = new Set([
+      'name', 'opportunity_name', 'deal_name', 'title', 'record_name',
+      'stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage',
+      'amount', 'deal_value', 'value', 'estimated_value', 'deal_amount',
+      'currency', 'deal_currency',
+      'closedate', 'close_date', 'expected_close_date', 'target_close_date',
+      'company_domain', 'account_domain', 'associated_company_domain', 'associated_company_domains', 'domains',
+      'account_name', 'associated_company', 'associated_company_name', 'company', 'company_name',
+      'contact_email', 'primary_contact_email', 'associated_people', 'associated_person_email', 'associated_contacts', 'people_emails', 'email',
+      'id', 'record_id', 'deal_id', 'opportunity_id', 'attio_id', 'apollo_id', 'object_record_id',
+    ]);
     for (const r of parsed.rows) {
-      const title = String(r.name ?? r.opportunity_name ?? r.deal_name ?? r.title ?? '').trim();
+      const title = firstNonEmpty(r, ['name', 'opportunity_name', 'deal_name', 'title', 'record_name']);
       if (!title) {
         warnings.push(`${source}: skipped deal row without title`);
         continue;
       }
-      const mapped = mapStageName(r.stagename ?? r.deal_stage ?? r.stage ?? r.status);
-      const amountCents = parseMoneyCents(r.amount ?? r.deal_value ?? r.value ?? 0);
-      const closeRaw = String(r.closedate ?? r.close_date ?? '').trim();
+      const mapped = mapStageName(firstNonEmpty(r, ['stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage']));
+      const amountCents = parseMoneyCents(
+        r.amount ?? r.deal_value ?? r.value ?? r.estimated_value ?? r.deal_amount ?? 0,
+      );
+      const currencyRaw = firstNonEmpty(r, ['currency', 'deal_currency']).toUpperCase();
+      const currency = /^[A-Z]{3}$/.test(currencyRaw) ? currencyRaw : 'USD';
+      const closeRaw = firstNonEmpty(r, ['closedate', 'close_date', 'expected_close_date', 'target_close_date']);
       const closeDate = /^\d{4}-\d{2}-\d{2}/.test(closeRaw) ? closeRaw.slice(0, 10) : undefined;
-      const companyDomain = String(r.company_domain ?? r.account_domain ?? '').trim() || undefined;
-      const companyName = String(r.account_name ?? r.associated_company ?? r.company ?? '').trim() || undefined;
-      const contactEmail = String(r.contact_email ?? r.primary_contact_email ?? '').trim() || undefined;
+      const companyDomain = extractFirstDomain(
+        firstNonEmpty(r, ['company_domain', 'account_domain', 'associated_company_domain', 'associated_company_domains', 'domains']),
+      );
+      const companyName =
+        firstNonEmpty(r, ['account_name', 'associated_company', 'associated_company_name', 'company', 'company_name']) ||
+        undefined;
+      const contactEmail = extractFirstEmail(
+        firstNonEmpty(r, [
+          'contact_email', 'primary_contact_email', 'associated_people', 'associated_person_email',
+          'associated_contacts', 'people_emails', 'email',
+        ]),
+      );
+      const extId = firstNonEmpty(r, ['id', 'record_id', 'deal_id', 'opportunity_id', 'attio_id', 'apollo_id', 'object_record_id']);
+
+      const customFields: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(r)) {
+        if (!knownKeys.has(k) && v !== undefined && v !== '') customFields[k] = v;
+      }
 
       deals.push({
         title,
@@ -169,10 +257,13 @@ export function parseIncumbentCrmExport(
         stage_slug: mapped.stageSlug,
         status: mapped.status,
         amount_cents: amountCents,
+        currency,
         close_date: closeDate,
         company_domain: companyDomain,
         company_name: companyName,
         contact_email: contactEmail,
+        external_refs: extId ? { [`${source}_id`]: extId } : {},
+        custom_fields: customFields,
       });
     }
   }

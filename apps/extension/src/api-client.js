@@ -287,7 +287,8 @@ export class ArchwayCrmExtensionClient {
    * records were not confirmed saved. A save is never retried.
    */
   async upsertClip(payload) {
-    const clip = buildClipperPayload(payload);
+    const originFallback = `${new URL(this.baseUrl).origin}/`;
+    const clip = buildClipperPayload(payload, { fallbackSourceUrl: originFallback });
     if (!clip.person && !clip.company) {
       throw new ArchwayApiError('Nothing to save. Add a person name or email, or a company name.', {
         code: 'INVALID_REQUEST',
@@ -319,7 +320,8 @@ export class ArchwayCrmExtensionClient {
    * locking immutable `origin_bucket` and evaluating dynamic HIGH / MID / LOW motion lanes.
    */
   async captureToRouter(payload, { idempotencyKey = undefined } = {}) {
-    const strict = buildClipperPayload(payload);
+    const originFallback = `${new URL(this.baseUrl).origin}/`;
+    const strict = buildClipperPayload(payload, { fallbackSourceUrl: originFallback });
     const originBucket = strict.origin_bucket ?? defaultOriginBucketForSourceKind(strict.source_kind);
     const body = {
       origin_bucket: originBucket,
@@ -418,7 +420,7 @@ export class ArchwayCrmExtensionClient {
     const id = encodeURIComponent(String(recordId ?? '').trim());
     if (!slug || !id) return null;
     try {
-      const res = await this.request('GET', `/v1/relationships/${slug}/${id}`);
+      const res = await this.request('GET', `/v1/objects/${slug}/records/${id}/relationship`);
       return res?.relationship ?? res?.score_row ?? res ?? null;
     } catch (err) {
       if (err instanceof ArchwayApiError && err.status === 404) {

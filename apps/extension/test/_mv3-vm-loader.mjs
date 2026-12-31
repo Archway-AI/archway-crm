@@ -5,7 +5,6 @@ import vm from 'node:vm';
 
 const CANONICAL_ALLOWED_ROOTS = [
   realpathSync(path.resolve(fileURLToPath(new URL('..', import.meta.url)))),
-  realpathSync(path.resolve(fileURLToPath(new URL('../../../extensions/chrome-clipper', import.meta.url)))),
 ];
 
 function isInsideRoot(targetPath, rootDir) {
@@ -17,9 +16,8 @@ function isInsideRoot(targetPath, rootDir) {
  * Executes a real MV3 browser extension script inside a `node:vm` context for
  * behavioral DOM/chrome-API testing.
  *
- * Strictly restricts loading to canonical `.js` files inside canonical
- * `apps/extension/` or `extensions/chrome-clipper/`, returns void, and never
- * exposes raw source text.
+ * Strictly restricts loading to canonical `.js` files inside `apps/extension/`,
+ * returns void, and never exposes raw source text.
  */
 export function runExtensionScriptInContext(scriptUrl, context, options = {}) {
   if (!(scriptUrl instanceof URL) || scriptUrl.protocol !== 'file:') {

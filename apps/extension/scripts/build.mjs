@@ -27,7 +27,12 @@ export const RUNTIME_FILES = Object.freeze([
   'sidepanel.js',
   'styles.css',
   'src/extractors.js',
+  'src/dom-snapshot.js',
   'src/api-client.js',
+  'icons/icon-16.png',
+  'icons/icon-32.png',
+  'icons/icon-48.png',
+  'icons/icon-128.png',
 ]);
 
 function collectManifestReferencedFiles(manifest) {

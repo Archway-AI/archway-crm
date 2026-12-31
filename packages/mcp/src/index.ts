@@ -784,6 +784,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
         domain: { type: 'string' },
         email: { type: 'string' },
         apply_fields: { type: 'boolean' },
+        overwrite: { type: 'boolean' },
       },
       required: ['object_slug', 'record_id'],
     },
@@ -1284,7 +1285,7 @@ export interface CrmMcpRuntime extends CrmMcpV24Runtime, V25PipelineToolRuntime 
     ctx: ActorContext,
     objectSlug: string,
     recordId: string,
-    input: { domain?: string; email?: string; apply_fields: boolean },
+    input: { domain?: string; email?: string; apply_fields: boolean; overwrite?: boolean },
   ) => Promise<unknown>;
   listAgentPrincipals?: (ctx: ActorContext) => Promise<unknown>;
   priceQuotePreview?: (
@@ -1936,6 +1937,7 @@ async function dispatchTool(
       domain: args.domain,
       email: args.email,
       apply_fields: args.apply_fields,
+      overwrite: args.overwrite,
     });
     return runtime.enrichRecord(ctx, objectSlug, recordId, parsed);
   }

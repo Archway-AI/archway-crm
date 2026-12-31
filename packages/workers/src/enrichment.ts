@@ -15,15 +15,26 @@ const CONSUMER_DOMAINS = new Set([
   'aol.com',
 ]);
 
+export interface ExternalEnrichmentFields {
+  industry?: string;
+  employee_band?: string;
+  employee_count?: number;
+  hq_region?: string;
+  funding_stage?: string;
+  summary?: string;
+  title?: string;
+  linkedin_url?: string;
+  logo_url?: string;
+  phone?: string;
+}
+
 export interface ExternalEnrichmentProvider {
   name: string;
-  lookup(input: { domain?: string | null; email?: string | null; name?: string | null }): Promise<{
-    industry?: string;
-    employee_band?: string;
-    hq_region?: string;
-    summary?: string;
-    title?: string;
-  } | null>;
+  lookup(input: {
+    domain?: string | null;
+    email?: string | null;
+    name?: string | null;
+  }): Promise<ExternalEnrichmentFields | null>;
 }
 
 export interface RecordEnrichmentResult {
@@ -33,11 +44,20 @@ export interface RecordEnrichmentResult {
   sources_used: string[];
   used_llm: boolean;
   applied_fields: Record<string, unknown>;
+  commercial_fields?: ExternalEnrichmentFields;
   firmographics: {
     industry: string | null;
     segment: string;
     summary: string;
     buying_committee_hints: string[];
+    employee_band?: string;
+    employee_count?: number;
+    hq_region?: string;
+    funding_stage?: string;
+    title?: string;
+    linkedin_url?: string;
+    logo_url?: string;
+    phone?: string;
   };
   /** Null when live lookup was off, failed, or the record has no business domain. */
   live_signals: LiveDomainSignals | null;
@@ -49,6 +69,12 @@ export interface LiveDomainEnrichmentDeps {
   domainInspector?: (domain: string) => Promise<LiveDomainSignals | null>;
   /** Defaults to true unless `CRM_LIVE_DOMAIN_ENRICH=0`. */
   liveDomainFetch?: boolean;
+}
+
+function isBlankValue(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value === 'string') return value.trim().length === 0;
+  return false;
 }
 
 function hasLiveFacts(signals: LiveDomainSignals | null): signals is LiveDomainSignals {
@@ -134,7 +160,7 @@ export async function enrichRecordWaterfall(
   ctx: ActorContext,
   objectSlug: string,
   recordId: string,
-  input: { domain?: string; email?: string; apply_fields?: boolean } = {},
+  input: { domain?: string; email?: string; apply_fields?: boolean; overwrite?: boolean } = {},
 ): Promise<RecordEnrichmentResult> {
   const recOut = await deps.repo.getRecord(ctx, objectSlug, recordId);
   const record = recOut.record;
@@ -162,7 +188,7 @@ export async function enrichRecordWaterfall(
   const liveFacts = hasLiveFacts(liveSignals) ? liveSignals : null;
   if (liveFacts) sourcesUsed.push('live_web_dns');
 
-  let firmographics = inferDeterministicFirmographics({
+  const firmographics: RecordEnrichmentResult['firmographics'] = inferDeterministicFirmographics({
     name: displayName,
     domain: businessDomain,
     existingIndustry: record.industry ? String(record.industry) : null,
@@ -170,6 +196,7 @@ export async function enrichRecordWaterfall(
     liveSignals: liveFacts,
   });
 
+  const commercialFields: ExternalEnrichmentFields = {};
   const providersToRun: ExternalEnrichmentProvider[] = [
     ...(deps.enrichmentProviders ?? []),
     ...(deps.enrichmentProvider ? [deps.enrichmentProvider] : []),
@@ -178,12 +205,38 @@ export async function enrichRecordWaterfall(
     const ext = await provider
       .lookup({ domain: businessDomain, email: rawEmail, name: displayName })
       .catch(() => null);
-    if (ext) {
-      sourcesUsed.push(provider.name);
-      if (ext.industry) firmographics.industry = ext.industry;
-      if (ext.employee_band) firmographics.segment = ext.employee_band;
-      if (ext.summary) firmographics.summary = ext.summary;
+    if (!ext) continue;
+    sourcesUsed.push(provider.name);
+
+    const capture = <K extends keyof ExternalEnrichmentFields>(key: K) => {
+      if (commercialFields[key] === undefined && ext[key] !== undefined) {
+        commercialFields[key] = ext[key];
+      }
+    };
+    capture('industry');
+    capture('employee_band');
+    capture('employee_count');
+    capture('hq_region');
+    capture('funding_stage');
+    capture('summary');
+    capture('title');
+    capture('linkedin_url');
+    capture('logo_url');
+    capture('phone');
+
+    if (ext.industry) firmographics.industry = ext.industry;
+    if (ext.employee_band) {
+      firmographics.segment = ext.employee_band;
+      firmographics.employee_band = ext.employee_band;
     }
+    if (ext.employee_count !== undefined) firmographics.employee_count = ext.employee_count;
+    if (ext.hq_region) firmographics.hq_region = ext.hq_region;
+    if (ext.funding_stage) firmographics.funding_stage = ext.funding_stage;
+    if (ext.summary) firmographics.summary = ext.summary;
+    if (ext.title) firmographics.title = ext.title;
+    if (ext.linkedin_url) firmographics.linkedin_url = ext.linkedin_url;
+    if (ext.logo_url) firmographics.logo_url = ext.logo_url;
+    if (ext.phone) firmographics.phone = ext.phone;
   }
 
   let usedLlm = false;
@@ -227,19 +280,81 @@ export async function enrichRecordWaterfall(
     }
   }
 
+  const overwrite = input.overwrite === true;
+  const existingCustomFields: Record<string, unknown> =
+    record.custom_fields && typeof record.custom_fields === 'object' && !Array.isArray(record.custom_fields)
+      ? { ...(record.custom_fields as Record<string, unknown>) }
+      : {};
+
   const appliedFields: Record<string, unknown> = {};
   if (input.apply_fields !== false && objectSlug === 'company') {
-    if (!record.industry && firmographics.industry) {
+    if ((overwrite || isBlankValue(record.industry)) && firmographics.industry) {
       appliedFields.industry = firmographics.industry;
     }
-    if (!record.domain_norm && businessDomain) {
+    if ((overwrite || isBlankValue(record.domain_norm)) && businessDomain) {
       appliedFields.domain = businessDomain;
     }
+    const customPatch: Record<string, unknown> = {};
+    const companyCustomKeys = [
+      'employee_band',
+      'employee_count',
+      'hq_region',
+      'funding_stage',
+      'logo_url',
+      'linkedin_url',
+      'phone',
+    ] as const;
+    for (const key of companyCustomKeys) {
+      const candidate = commercialFields[key];
+      if (candidate !== undefined && (overwrite || isBlankValue(existingCustomFields[key]))) {
+        customPatch[key] = candidate;
+      }
+    }
+    if (Object.keys(customPatch).length > 0) {
+      appliedFields.custom_fields = customPatch;
+    }
     if (Object.keys(appliedFields).length > 0) {
-      await deps.repo.updateRecord(ctx, 'company', recordId, appliedFields);
+      const updatePayload: Record<string, unknown> = { ...appliedFields };
+      if (Object.keys(customPatch).length > 0) {
+        updatePayload.custom_fields = { ...existingCustomFields, ...customPatch };
+      }
+      await deps.repo.updateRecord(ctx, 'company', recordId, updatePayload);
+    }
+  } else if (input.apply_fields !== false && objectSlug === 'person') {
+    if (commercialFields.title && (overwrite || isBlankValue(record.title))) {
+      appliedFields.title = commercialFields.title;
+    }
+    const customPatch: Record<string, unknown> = {};
+    const hasExistingPhone =
+      !isBlankValue(existingCustomFields.phone) ||
+      (Array.isArray(record.phones_json) && record.phones_json.length > 0);
+    if (commercialFields.phone && (overwrite || !hasExistingPhone)) {
+      customPatch.phone = commercialFields.phone;
+    }
+    const hasExistingLinkedin =
+      !isBlankValue(existingCustomFields.linkedin_url) || !isBlankValue(record.linkedin_url_norm);
+    if (commercialFields.linkedin_url && (overwrite || !hasExistingLinkedin)) {
+      customPatch.linkedin_url = commercialFields.linkedin_url;
+    }
+    if (commercialFields.summary && (overwrite || isBlankValue(existingCustomFields.summary))) {
+      customPatch.summary = commercialFields.summary;
+    }
+    if (commercialFields.hq_region && (overwrite || isBlankValue(existingCustomFields.hq_region))) {
+      customPatch.hq_region = commercialFields.hq_region;
+    }
+    if (Object.keys(customPatch).length > 0) {
+      appliedFields.custom_fields = customPatch;
+    }
+    if (Object.keys(appliedFields).length > 0) {
+      const updatePayload: Record<string, unknown> = { ...appliedFields };
+      if (Object.keys(customPatch).length > 0) {
+        updatePayload.custom_fields = { ...existingCustomFields, ...customPatch };
+      }
+      await deps.repo.updateRecord(ctx, 'person', recordId, updatePayload);
     }
   }
 
+  const hasCommercialFields = Object.keys(commercialFields).length > 0;
   const memory = await workspace.createAccountMemory(ctx, {
     object_slug: objectSlug,
     record_id: recordId,
@@ -253,6 +368,7 @@ export async function enrichRecordWaterfall(
       buying_committee_hints: firmographics.buying_committee_hints,
       sources_used: sourcesUsed,
       applied_fields: appliedFields,
+      ...(hasCommercialFields ? { commercial_fields: commercialFields, ...commercialFields } : {}),
       ...(liveFacts ? { live_signals: liveFacts } : {}),
     },
     confidence_bps: usedLlm ? 8800 : 7500,
@@ -275,6 +391,7 @@ export async function enrichRecordWaterfall(
     sources_used: sourcesUsed,
     used_llm: usedLlm,
     applied_fields: appliedFields,
+    ...(hasCommercialFields ? { commercial_fields: commercialFields } : {}),
     firmographics,
     live_signals: liveSignals,
     memory,

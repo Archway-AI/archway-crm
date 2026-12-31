@@ -2,7 +2,8 @@
  * Gmail & LinkedIn Record 360 Sidebar controller for Archway CRM Manifest V3 extension.
  */
 
-import { defaultOriginBucketForSourceKind, detectPageContext, domainToCompanyName, pageHost } from './src/extractors.js';
+import { defaultOriginBucketForSourceKind, domainToCompanyName, pageHost } from './src/extractors.js';
+import { extractTabPageContext } from './src/dom-snapshot.js';
 import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL, describeClipResult } from './src/api-client.js';
 
 const STORAGE_KEY = 'archwayCrmConfig';
@@ -343,14 +344,7 @@ async function syncActiveTab() {
   if (typeof chrome !== 'undefined' && chrome.tabs?.query) {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (tab?.url && /^https?:\/\//i.test(tab.url)) {
-      const virtualDoc = {
-        title: tab.title ?? '',
-        URL: tab.url,
-        location: { href: tab.url },
-        querySelector: () => null,
-        querySelectorAll: () => [],
-      };
-      detected = detectPageContext(virtualDoc, tab.url);
+      detected = await extractTabPageContext(tab, chrome.scripting);
     }
   }
 

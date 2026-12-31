@@ -57,10 +57,11 @@ try {
   assert.equal(hJson.service, 'archway-crm-portals');
 
   const getRoutes = [
-    ['/', 'Buyer quote room'],
+    ['/', 'Pricing estimator'],
     ['/q/demo', 'Winter coffee selection'],
     ['/apply/demo', 'Apply for B2B Wholesale'],
     ['/book/demo', 'Book a B2B Discovery Call'],
+    ['/estimate/demo', 'Price your order'],
   ];
 
   for (const [route, expected] of getRoutes) {
@@ -228,7 +229,14 @@ try {
   const estimate = await (await fetch(`${baseUrl}/estimate/demo`)).text();
   assert.ok(estimate.includes('Pay yearly') && estimate.includes('Pay monthly'));
 
-  console.log(`Astro Portals Smoke OK: 5 GET pages + form/booking/quote embed modes + 3 POST buyer flows + Quote PDF + /api/health passed on ${baseUrl}.`);
+  const estimateEmbedRes = await fetch(`${baseUrl}/estimate/demo?embed=1`);
+  assert.equal(estimateEmbedRes.status, 200);
+  assert.equal(estimateEmbedRes.headers.get('x-frame-options'), null);
+  assert.ok(String(estimateEmbedRes.headers.get('content-security-policy') ?? '').includes('frame-ancestors'));
+  const estimateEmbedHtml = await estimateEmbedRes.text();
+  assert.ok(estimateEmbedHtml.includes('data-embed="true"'));
+
+  console.log(`Astro Portals Smoke OK: 5 GET pages + form/booking/quote/estimator embed modes + 3 POST buyer flows + Quote PDF + /api/health passed on ${baseUrl}.`);
 } catch (err) {
   console.error('Astro Portals smoke failed:', err);
   if (logs) console.error('Astro server output:\n', logs);

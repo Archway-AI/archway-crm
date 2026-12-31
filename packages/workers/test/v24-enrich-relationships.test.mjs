@@ -5,8 +5,12 @@ import {
   createClearbitBreezeAdapter,
   createCustomWebhookEnrichmentAdapter,
   createPeopleDataLabsAdapter,
+  enrichRecordWithOrgPolicy,
+  resolveApolloApiKeyFromPolicy,
   resolveEnrichmentProvidersFromPolicy,
+  resolveEnrichmentProvidersFromPolicyAsync,
   runBatchEnrichment,
+  searchApolloProspects,
 } from '../dist/enrichment-providers.js';
 import {
   classifyRelationshipTier,
@@ -523,6 +527,294 @@ describe('Commercial enrichment providers', () => {
         ['rec-1', 'Cold-Chain Logistics'],
         ['rec-2', 'Biotechnology'],
       ],
+    );
+  });
+
+  it('persists all 10 commercial enrichment fields, writes back company and person fields safely, and resolves connect:/vault: refs', async () => {
+    const companyUpdates = [];
+    const personUpdates = [];
+    const memories = [];
+    const client = {
+      query: async (sql, params) => {
+        if (sql.includes('INSERT INTO public.crm_account_memories')) {
+          const row = { id: `mem-${memories.length + 1}`, summary: params[4], details: JSON.parse(params[5]) };
+          memories.push(row);
+          return { rows: [row] };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    };
+
+    const companyRecord = {
+      id: 'co-1',
+      name: 'Northstar Roasters',
+      domain_norm: 'northstarroasters.com',
+      industry: null,
+      custom_fields: { manual_tag: 'vip', hq_region: 'Portland, OR' },
+    };
+    const personRecord = {
+      id: 'pe-1',
+      first_name: 'Maya',
+      last_name: 'Lin',
+      primary_email_norm: 'maya@northstarroasters.com',
+      title: 'Existing Manual Title',
+      custom_fields: { note_source: 'event' },
+    };
+
+    const fetchImpl = async (url) => {
+      if (String(url).includes('/organizations/enrich')) {
+        return jsonResponse({
+          organization: {
+            industry: 'Specialty Coffee',
+            estimated_num_employees: 140,
+            city: 'Duluth',
+            state: 'MN',
+            country: 'United States',
+            latest_funding_stage: 'Series B',
+            short_description: 'Wholesale specialty coffee roaster.',
+            linkedin_url: 'https://www.linkedin.com/company/northstar',
+            logo_url: 'https://cdn.northstar.example/logo.png',
+            sanitized_phone: '+12185550199',
+          },
+        });
+      }
+      if (String(url).includes('/people/match')) {
+        return jsonResponse({
+          person: {
+            title: 'VP of Supply Chain',
+            headline: 'Leading cold-chain wholesale logistics.',
+            linkedin_url: 'https://www.linkedin.com/in/maya-lin',
+            phone_numbers: [{ sanitized_number: '+12185550101' }],
+            organization: {
+              industry: 'Specialty Coffee',
+              estimated_num_employees: 140,
+              city: 'Duluth',
+              state: 'MN',
+              country: 'US',
+              latest_funding_stage: 'Series B',
+              logo_url: 'https://cdn.northstar.example/logo.png',
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    };
+
+    const policy = {
+      org_id: 'org_v24',
+      auto_enrich_on_create: true,
+      auto_enrich_on_capture: true,
+      refresh_after_days: 30,
+      provider_order: ['apollo', 'deterministic'],
+      providers_config: {
+        apollo: { enabled: true, credential_ref: 'connect:apollo/prod' },
+        live_domain: { enabled: false },
+      },
+      updated_by: 'u1',
+      updated_at: '2026-12-24T00:00:00.000Z',
+    };
+
+    const resolvedAsync = await resolveEnrichmentProvidersFromPolicyAsync(policy, {
+      resolveConnectToken: async (ref, orgId) => (ref === 'connect:apollo/prod' && orgId === 'org_v24' ? 'ap-connect-token' : undefined),
+      orgId: 'org_v24',
+      fetchImpl,
+    });
+    assert.deepEqual(resolvedAsync.map((p) => p.name), ['apollo']);
+
+    const deps = {
+      pool: { connect: async () => client },
+      repo: {
+        getRecord: async (_ctx, slug) => ({ record: slug === 'company' ? companyRecord : personRecord }),
+        updateRecord: async (_ctx, slug, _id, patch) => {
+          if (slug === 'company') companyUpdates.push(patch);
+          else personUpdates.push(patch);
+          return patch;
+        },
+      },
+      phase2: {},
+      v24: { getEnrichmentPolicy: async () => policy },
+      resolveConnectToken: async (ref) => (ref === 'connect:apollo/prod' ? 'ap-connect-token' : undefined),
+      fetchImpl,
+    };
+    const ctx = { orgId: 'org_v24', actorId: 'u1', actorKind: 'person', sourceKind: 'api', role: 'admin' };
+
+    const compOut = await enrichRecordWithOrgPolicy(deps, ctx, 'company', 'co-1', { apply_fields: true });
+    assert.ok(compOut.sources_used.includes('apollo'));
+    assert.equal(compOut.commercial_fields.employee_count, 140);
+    assert.equal(compOut.commercial_fields.funding_stage, 'Series B');
+    assert.equal(compOut.commercial_fields.logo_url, 'https://cdn.northstar.example/logo.png');
+    assert.equal(memories[0].details.funding_stage, 'Series B');
+    assert.equal(memories[0].details.employee_count, 140);
+    assert.equal(companyUpdates[0].industry, 'Specialty Coffee');
+    assert.equal(companyUpdates[0].custom_fields.manual_tag, 'vip');
+    assert.equal(companyUpdates[0].custom_fields.hq_region, 'Portland, OR');
+    assert.equal(companyUpdates[0].custom_fields.employee_band, '51-200');
+    assert.equal(companyUpdates[0].custom_fields.employee_count, 140);
+    assert.equal(companyUpdates[0].custom_fields.funding_stage, 'Series B');
+    assert.equal(companyUpdates[0].custom_fields.logo_url, 'https://cdn.northstar.example/logo.png');
+
+    const personOut = await enrichRecordWithOrgPolicy(deps, ctx, 'person', 'pe-1', { apply_fields: true });
+    assert.equal(personOut.commercial_fields.title, 'VP of Supply Chain');
+    assert.equal(personOut.commercial_fields.phone, '+12185550101');
+    assert.equal(personUpdates[0].title, undefined);
+    assert.equal(personUpdates[0].custom_fields.note_source, 'event');
+    assert.equal(personUpdates[0].custom_fields.phone, '+12185550101');
+    assert.equal(personUpdates[0].custom_fields.linkedin_url, 'https://www.linkedin.com/in/maya-lin');
+    assert.equal(personUpdates[0].custom_fields.summary, 'Leading cold-chain wholesale logistics.');
+
+    await enrichRecordWithOrgPolicy(deps, ctx, 'person', 'pe-1', { apply_fields: true, overwrite: true });
+    assert.equal(personUpdates[1].title, 'VP of Supply Chain');
+  });
+
+  it('searchApolloProspects calls mixed_people/api_search with q_organization_domains_list array and strips locked placeholder emails', async () => {
+    const calls = [];
+    const out = await searchApolloProspects({
+      apiKey: 'apollo-byo-key',
+      query: {
+        q_keywords: 'cold chain',
+        person_titles: ['VP Operations', 'Head of Supply Chain'],
+        q_organization_domains: ['northstarroasters.com', 'fjordcold.example'],
+        page: 1,
+        per_page: 10,
+      },
+      fetchImpl: async (url, init) => {
+        calls.push({ url: String(url), method: init.method, headers: init.headers, body: JSON.parse(init.body) });
+        return jsonResponse({
+          people: [
+            {
+              id: 'ap_person_1',
+              first_name: 'Elena',
+              last_name: 'Vasquez',
+              name: 'Elena Vasquez',
+              title: 'VP Operations',
+              email: 'Elena@NorthstarRoasters.com',
+              email_status: 'verified',
+              linkedin_url: 'https://www.linkedin.com/in/elena-vasquez',
+              city: 'Austin',
+              state: 'TX',
+              country: 'US',
+              phone_numbers: [{ sanitized_number: '+15125550177' }],
+              organization: {
+                name: 'Northstar Roasters',
+                primary_domain: 'northstarroasters.com',
+                industry: 'Food & Beverage',
+                estimated_num_employees: 180,
+                linkedin_url: 'https://www.linkedin.com/company/northstar',
+                logo_url: 'https://cdn.northstar.example/logo.png',
+              },
+            },
+            {
+              id: 'ap_person_locked_1',
+              first_name: 'Locked',
+              last_name: 'Buyer',
+              name: 'Locked Buyer',
+              title: 'Director of Supply',
+              email: 'email_not_unlocked@domain.com',
+              email_status: 'verified',
+              organization: {
+                name: 'Mystery Co',
+              },
+            },
+            {
+              id: 'ap_person_locked_2',
+              first_name: 'Unavailable',
+              last_name: 'Lead',
+              name: 'Unavailable Lead',
+              title: 'COO',
+              email: 'hidden@fjordcold.example',
+              email_status: 'unavailable',
+              organization: {
+                name: 'Fjord Cold',
+                primary_domain: 'fjordcold.example',
+              },
+            },
+          ],
+          pagination: { page: 1, per_page: 10, total_entries: 42, total_pages: 5 },
+        });
+      },
+    });
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://api.apollo.io/api/v1/mixed_people/api_search');
+    assert.equal(calls[0].method, 'POST');
+    assert.equal(calls[0].headers['x-api-key'], 'apollo-byo-key');
+    assert.deepEqual(calls[0].body.person_titles, ['VP Operations', 'Head of Supply Chain']);
+    assert.deepEqual(calls[0].body.q_organization_domains_list, ['northstarroasters.com', 'fjordcold.example']);
+    assert.equal(calls[0].body.q_organization_domains, undefined);
+    assert.equal(out.pagination.total_entries, 42);
+    assert.equal(out.prospects.length, 3);
+    assert.equal(out.prospects[0].email, 'elena@northstarroasters.com');
+    assert.equal(out.prospects[0].company.employee_band, '51-200');
+    assert.equal(out.prospects[0].phone, '+15125550177');
+    assert.equal(out.prospects[1].email, null, 'email_not_unlocked@domain.com must be stripped to null');
+    assert.equal(
+      out.prospects[1].company?.domain,
+      null,
+      'email_not_unlocked@domain.com must not pollute company.domain with domain.com',
+    );
+    assert.equal(out.prospects[2].email, null, 'email_status=unavailable must strip email to null');
+    assert.equal(out.prospects[2].company?.domain, 'fjordcold.example');
+
+    await assert.rejects(
+      () =>
+        searchApolloProspects({
+          apiKey: 'bad-key',
+          query: { q_keywords: 'test' },
+          fetchImpl: async () => new Response('unauthorized', { status: 401 }),
+        }),
+      (err) => err?.code === 'APOLLO_AUTH_FAILED',
+    );
+  });
+
+  it('resolveApolloApiKeyFromPolicy requires org enablement and credential_ref with no global env fallback', async () => {
+    const basePolicy = {
+      org_id: 'org_isolated',
+      auto_enrich_on_capture: true,
+      refresh_after_days: 30,
+      provider_order: ['live_domain', 'deterministic'],
+      providers_config: {},
+      updated_at: new Date().toISOString(),
+    };
+    const envWithGlobalKey = { CRM_ENRICH_APOLLO_KEY: 'global-secret-must-not-leak' };
+
+    assert.equal(
+      await resolveApolloApiKeyFromPolicy(basePolicy, { env: envWithGlobalKey }),
+      undefined,
+      'unconfigured org must not inherit global CRM_ENRICH_APOLLO_KEY',
+    );
+    assert.equal(
+      await resolveApolloApiKeyFromPolicy(
+        {
+          ...basePolicy,
+          providers_config: { apollo: { enabled: false, credential_ref: 'env:CRM_ENRICH_APOLLO_KEY' } },
+        },
+        { env: envWithGlobalKey },
+      ),
+      undefined,
+      'disabled Apollo provider must return undefined',
+    );
+    assert.equal(
+      await resolveApolloApiKeyFromPolicy(
+        {
+          ...basePolicy,
+          providers_config: { apollo: { enabled: true } },
+        },
+        { env: envWithGlobalKey },
+      ),
+      undefined,
+      'enabled Apollo without credential_ref must not fall back to global env key',
+    );
+    assert.equal(
+      await resolveApolloApiKeyFromPolicy(
+        {
+          ...basePolicy,
+          providers_config: { apollo: { enabled: true, credential_ref: 'env:CRM_ENRICH_APOLLO_KEY' } },
+        },
+        { env: envWithGlobalKey },
+      ),
+      'global-secret-must-not-leak',
+      'enabled Apollo with explicit credential_ref resolves cleanly',
     );
   });
 });

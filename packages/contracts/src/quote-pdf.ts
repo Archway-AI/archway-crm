@@ -19,115 +19,367 @@ export interface QuotePdfInput {
   currency: string;
   totalCents: number;
   expiresAt?: string | null;
+  notes?: string | null;
   lineItems: QuotePdfLineItem[];
 }
 
-function pdfEscape(raw: string): string {
-  return raw
-    .replace(/[^\x20-\x7e]/g, ' ')
-    .replace(/\\/g, '\\\\')
-    .replace(/\(/g, '\\(')
-    .replace(/\)/g, '\\)');
+const WINANSI_SPECIAL_TO_BYTE = new Map<number, number>([
+  [0x20ac, 0x80], // €
+  [0x201a, 0x82], // ‚
+  [0x0192, 0x83], // ƒ
+  [0x201e, 0x84], // „
+  [0x2026, 0x85], // …
+  [0x2020, 0x86], // †
+  [0x2021, 0x87], // ‡
+  [0x02c6, 0x88], // ˆ
+  [0x2030, 0x89], // ‰
+  [0x0160, 0x8a], // Š
+  [0x2039, 0x8b], // ‹
+  [0x0152, 0x8c], // Œ
+  [0x017d, 0x8e], // Ž
+  [0x2018, 0x91], // ‘
+  [0x2019, 0x92], // ’
+  [0x201c, 0x93], // “
+  [0x201d, 0x94], // ”
+  [0x2022, 0x95], // •
+  [0x2013, 0x96], // –
+  [0x2014, 0x97], // —
+  [0x02dc, 0x98], // ˜
+  [0x2122, 0x99], // ™
+  [0x0161, 0x9a], // š
+  [0x203a, 0x9b], // ›
+  [0x0153, 0x9c], // œ
+  [0x017e, 0x9e], // ž
+  [0x0178, 0x9f], // Ÿ
+]);
+
+const WINANSI_BYTE_TO_UNICODE = new Map<number, number>(
+  Array.from(WINANSI_SPECIAL_TO_BYTE.entries()).map(([cp, byte]) => [byte, cp]),
+);
+
+const NON_WINANSI_TRANSLITERATIONS: Record<string, string> = {
+  '−': '-',
+  '‐': '-',
+  '‑': '-',
+  '‒': '-',
+  '―': '—',
+  'Ł': 'L',
+  'ł': 'l',
+  'Đ': 'D',
+  'đ': 'd',
+  'Ħ': 'H',
+  'ħ': 'h',
+  'ı': 'i',
+  'İ': 'I',
+  'ĸ': 'k',
+  'Ŋ': 'N',
+  'ŋ': 'n',
+  'Ŧ': 'T',
+  'ŧ': 't',
+  '₹': 'INR ',
+  '₩': 'KRW ',
+  '₪': 'ILS ',
+  '₽': 'RUB ',
+  '₺': 'TRY ',
+  '₴': 'UAH ',
+  '฿': 'THB ',
+  '₫': 'VND ',
+  '₱': 'PHP ',
+};
+
+function unicodeToWinAnsiByte(codePoint: number): number | undefined {
+  if (codePoint >= 0x20 && codePoint <= 0x7e) return codePoint;
+  if (codePoint >= 0xa0 && codePoint <= 0xff) return codePoint;
+  return WINANSI_SPECIAL_TO_BYTE.get(codePoint);
+}
+
+function transliterateToWinAnsiBytes(
+  raw: string,
+  face?: Record<number, { width: number; path: string; unicode?: number }>,
+): number[] {
+  const bytes: number[] = [];
+  const pushChar = (ch: string) => {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) return;
+    if (cp === 0x09 || cp === 0x0a || cp === 0x0d) {
+      bytes.push(0x20);
+      return;
+    }
+    const direct = unicodeToWinAnsiByte(cp);
+    if (direct !== undefined && (!face || face[direct])) {
+      bytes.push(direct);
+      return;
+    }
+    const mapped = NON_WINANSI_TRANSLITERATIONS[ch];
+    if (mapped) {
+      for (const piece of mapped) {
+        const mappedCp = piece.codePointAt(0);
+        const mappedByte = mappedCp !== undefined ? unicodeToWinAnsiByte(mappedCp) : undefined;
+        if (mappedByte !== undefined && (!face || face[mappedByte])) {
+          bytes.push(mappedByte);
+        } else if (mappedCp !== undefined && mappedCp >= 0x20 && mappedCp <= 0x7e) {
+          bytes.push(mappedCp);
+        }
+      }
+      return;
+    }
+    const decomposed = ch.normalize('NFKD').replace(/\p{M}+/gu, '');
+    let emitted = false;
+    for (const piece of decomposed) {
+      const pieceCp = piece.codePointAt(0);
+      if (pieceCp === undefined) continue;
+      const pieceByte = unicodeToWinAnsiByte(pieceCp);
+      if (pieceByte !== undefined && (!face || face[pieceByte])) {
+        bytes.push(pieceByte);
+        emitted = true;
+      }
+    }
+    if (!emitted) {
+      bytes.push(0x3f); // '?'
+    }
+  };
+
+  for (const ch of raw) {
+    pushChar(ch);
+  }
+  return bytes;
+}
+
+function encodePdfBytes(bytes: number[]): string {
+  let out = '';
+  for (const byte of bytes) {
+    if (byte === 0x5c) out += '\\\\';
+    else if (byte === 0x28) out += '\\(';
+    else if (byte === 0x29) out += '\\)';
+    else if (byte >= 0x20 && byte <= 0x7e) out += String.fromCharCode(byte);
+    else out += `\\${byte.toString(8).padStart(3, '0')}`;
+  }
+  return out;
 }
 
 function formatCents(cents: number, currency: string): string {
-  return `${currency === 'USD' ? '$' : currency+' '}${(cents / 100).toLocaleString('en-US', {
+  const code = (currency || 'USD').toUpperCase();
+  const negative = cents < 0;
+  const absFormatted = (Math.abs(cents) / 100).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
-  })}`;
+  });
+  const prefix =
+    code === 'USD'
+      ? '$'
+      : code === 'EUR'
+        ? '€'
+        : code === 'GBP'
+          ? '£'
+          : code === 'JPY'
+            ? '¥'
+            : `${code} `;
+  return `${negative ? '-' : ''}${prefix}${absFormatted}`;
+}
+
+function formatDiscountPct(discountBps: number): string {
+  const pct = discountBps / 100;
+  return Number.isInteger(pct) ? String(pct) : pct.toFixed(2).replace(/\.?0+$/, '');
+}
+
+function wrapWords(value: string, maxChars: number): string[] {
+  const paragraphs = value.replace(/\r\n/g, '\n').split('\n');
+  const lines: string[] = [];
+
+  for (const rawParagraph of paragraphs) {
+    const cleaned = rawParagraph.replace(/[ \t]+/g, ' ').trim();
+    if (!cleaned) continue;
+    const words = cleaned.split(' ');
+    let current = '';
+
+    for (const word of words) {
+      if (!current) {
+        if (word.length <= maxChars) {
+          current = word;
+        } else {
+          const chars = Array.from(word);
+          for (let i = 0; i < chars.length; i += maxChars) {
+            const chunk = chars.slice(i, i + maxChars).join('');
+            if (i + maxChars < chars.length) lines.push(chunk);
+            else current = chunk;
+          }
+        }
+        continue;
+      }
+
+      if (current.length + 1 + word.length <= maxChars) {
+        current += ' ' + word;
+      } else {
+        lines.push(current);
+        if (word.length <= maxChars) {
+          current = word;
+        } else {
+          current = '';
+          const chars = Array.from(word);
+          for (let i = 0; i < chars.length; i += maxChars) {
+            const chunk = chars.slice(i, i + maxChars).join('');
+            if (i + maxChars < chars.length) lines.push(chunk);
+            else current = chunk;
+          }
+        }
+      }
+    }
+    if (current) lines.push(current);
+  }
+
+  return lines.length > 0 ? lines : [''];
 }
 
 function embedFace(objects: string[], index: number, codes: Set<number>) {
   const face = faces[index];
-  if (!face) return;
+  if (!face || codes.size === 0) return;
   function stream(data: string) {
     const id = objects.length + 1;
     objects.push(`${id} 0 obj\n<< /Length ${Buffer.byteLength(data)} >>\nstream\n${data}\nendstream\nendobj\n`);
     return `${id} 0 R`;
   }
-  const names = [], mappings = [], glyphs = [];
-  const widths = Array<number>(184).fill(0);
-  for (const code of codes) {
-    const {width, path} = face[code]!;
-    widths[code] = width;
-    const hex = code.toString(16).toUpperCase();
-    mappings.push(`<${hex}> <00${hex}>`);
-    names.push(`${code} /uni00${hex}`);
-    glyphs.push(`/uni00${hex} ${stream(width + ' 0 d0 ' + path + ' f')}`);
+  const names: string[] = [];
+  const mappings: string[] = [];
+  const glyphs: string[] = [];
+  const widths = Array<number>(256).fill(0);
+  const sortedCodes = Array.from(codes).sort((a, b) => a - b);
+  for (const code of sortedCodes) {
+    const glyph = face[code];
+    if (!glyph) continue;
+    widths[code] = glyph.width;
+    const byteHex = code.toString(16).toUpperCase().padStart(2, '0');
+    const unicodePoint = glyph.unicode ?? WINANSI_BYTE_TO_UNICODE.get(code) ?? code;
+    const unicodeHex = unicodePoint.toString(16).toUpperCase().padStart(4, '0');
+    const glyphName = `uni${unicodeHex}`;
+    mappings.push(`<${byteHex}> <${unicodeHex}>`);
+    names.push(`${code} /${glyphName}`);
+    glyphs.push(`/${glyphName} ${stream(glyph.width + ' 0 d0 ' + glyph.path + ' f')}`);
+  }
+  const bfcharBlocks: string[] = [];
+  for (let i = 0; i < mappings.length; i += 100) {
+    const chunk = mappings.slice(i, i + 100);
+    bfcharBlocks.push(`${chunk.length} beginbfchar\n${chunk.join('\n')}\nendbfchar`);
   }
   const unicode = stream(`/CIDInit /ProcSet findresource begin
 12 dict begin begincmap
 /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
 /CMapName /InstrumentSans def /CMapType 2 def
 1 begincodespacerange <00> <FF> endcodespacerange
-${codes.size} beginbfchar
-${mappings.join('\n')}
-endbfchar endcmap CMapName currentdict /CMap defineresource pop end end`);
+${bfcharBlocks.join('\n')}
+endcmap CMapName currentdict /CMap defineresource pop end end`);
   const name = index ? 'InstrumentSans-Semibold' : 'InstrumentSans-Regular';
   objects[index + 2] = `${index + 3} 0 obj
 << /Type /Font /Subtype /Type3 /Name /${name} /BaseFont /${name}
  /FontDescriptor << /Type /FontDescriptor /FontName /${name} /FontWeight ${index ? 600 : 400} /Flags 32 /ItalicAngle 0 >>
  /FontBBox [-500 -500 1800 1300] /FontMatrix [0.001 0 0 0.001 0 0]
- /CharProcs << ${glyphs.join(' ')} >> /Encoding << /Type /Encoding /Differences [${names.join(' ')}] >>
- /FirstChar 0 /LastChar 183 /Widths [${widths.join(' ')}] /Resources << >> /ToUnicode ${unicode} >>
+ /CharProcs << ${glyphs.join(' ')} >> /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [${names.join(' ')}] >>
+ /FirstChar 0 /LastChar 255 /Widths [${widths.join(' ')}] /Resources << >> /ToUnicode ${unicode} >>
 endobj\n`;
 }
 
-// Helvetica widths for the digits, punctuation and labels in right-aligned columns.
-function columnWidth(value:string, size:number) {
-  const widths: Record<string,number> = {
-    ' ':278, ',':278, '.':278, Q:778, t:278, y:500, U:722, n:556, i:222, p:556,
-    r:333, c:500, e:556, T:611, o:556, a:556, l:222, L:556,
+// Helvetica widths for digits, punctuation, and labels in right-aligned columns.
+function columnWidth(bytes: number[], size: number): number {
+  const widths: Record<number, number> = {
+    0x20: 278,
+    0x2c: 278,
+    0x2d: 333,
+    0x2e: 278,
+    0x51: 778,
+    0x74: 278,
+    0x79: 500,
+    0x55: 722,
+    0x6e: 556,
+    0x69: 222,
+    0x70: 556,
+    0x72: 333,
+    0x63: 500,
+    0x65: 556,
+    0x54: 611,
+    0x6f: 556,
+    0x61: 556,
+    0x6c: 222,
+    0x4c: 556,
+    0x80: 556,
+    0xa3: 556,
+    0xa5: 556,
   };
-  return Array.from(value).reduce((width,char)=>width+(widths[char] ?? (/[A-Z]/.test(char)?722:556)),0)*size/1000;
+  let total = 0;
+  for (const b of bytes) {
+    total += widths[b] ?? (b >= 0x41 && b <= 0x5a ? 722 : 556);
+  }
+  return (total * size) / 1000;
 }
+
 export function renderQuotePdfBuffer(input: QuotePdfInput): Uint8Array {
   const pages: string[][] = [];
   const used = [new Set<number>(), new Set<number>()] as const;
-  const wrap = (value: string, width: number) => value.replace(/\s+/g, ' ').match(new RegExp('.{1,' + width + '}(?:\\s|$)|.{1,' + width + '}', 'g')) ?? [''];
   let y = 0;
+  let tableOpen = false;
+
   function write(x: number, value: string, size = 10, right = false) {
-    const text = value.trim().split('·').map(pdfEscape).join('\\267');
+    const trimmed = value.trim();
     const index = size > 10 ? 1 : 0;
     const face = faces[index];
+    const bytes = transliterateToWinAnsiBytes(trimmed, face);
     let width = 0;
-    for (const char of value.trim()) {
-      const point = char.charCodeAt(0);
-      const code = point === 183 || (point >= 32 && point <= 126) ? point : 32;
+    for (const code of bytes) {
       used[index].add(code);
       width += face?.[code]?.width ?? 0;
     }
-    const left = right ? x - (face ? width * size / 1000 : columnWidth(value.trim(), size)) : x;
-    pages[pages.length - 1]!.push(`q BT ${size === 8.625 ? '0.47 0.44 0.42 rg' : size < 10 || (value === 'Help' && y === 752) ? '0.34 0.325 0.306 rg' : '0.11 0.098 0.09 rg'} /${size>10?'F2':'F1'} ${size} Tf ${left.toFixed(2)} ${y} Td (${text}) Tj ET Q`);
+    const text = encodePdfBytes(bytes);
+    const left = right ? x - (face ? (width * size) / 1000 : columnWidth(bytes, size)) : x;
+    const color =
+      size === 8.625
+        ? '0.47 0.44 0.42 rg'
+        : size < 10 || (trimmed === 'Help' && y === 752)
+          ? '0.34 0.325 0.306 rg'
+          : '0.11 0.098 0.09 rg';
+    pages[pages.length - 1]!.push(
+      `q BT ${color} /${index ? 'F2' : 'F1'} ${size} Tf ${left.toFixed(2)} ${y} Td (${text}) Tj ET Q`,
+    );
   }
+
   let top = 0;
   const brand = input.brandName?.trim() || 'Quote';
+  const brandHeader = Array.from(brand).slice(0, 50).join('');
   const support = input.supportEmail?.trim();
+
   function rule() {
     pages.at(-1)!.push(`0.88 G 0.5 w 40 ${y} m 572 ${y} l S`);
   }
+
   function finishTable(bottom: number) {
-    pages.at(-1)!.push(`0.88 G 0.5 w 48 ${top} m 564 ${top} l 572 ${top} 572 ${top-8} v
-      572 ${bottom+8} l 572 ${bottom} 564 ${bottom} v
-      48 ${bottom} l 40 ${bottom} 40 ${bottom+8} v
-      40 ${top-8} l 40 ${top} 48 ${top} v S`);
+    if (!tableOpen) return;
+    tableOpen = false;
+    pages.at(-1)!.push(`0.88 G 0.5 w 48 ${top} m 564 ${top} l 572 ${top} 572 ${top - 8} v
+      572 ${bottom + 8} l 572 ${bottom} 564 ${bottom} v
+      48 ${bottom} l 40 ${bottom} 40 ${bottom + 8} v
+      40 ${top - 8} l 40 ${top} 48 ${top} v S`);
   }
-  function newPage() {
-    if (pages.length) finishTable(y + 10);
+
+  function startPageChrome() {
     pages.push([]);
     y = 752;
-    write(40, brand.slice(0, 50), 10.8);
+    write(40, brandHeader, 10.8);
     if (support && support.length <= 36) write(564, 'Help', 10, true);
     y -= 15;
     rule();
-    y -= 38;
-    for (const line of wrap(input.quoteTitle, 34)) {
+    y -= 28;
+  }
+
+  function newTablePage() {
+    if (pages.length) finishTable(y + 10);
+    startPageChrome();
+    y -= 10;
+    for (const line of wrapWords(input.quoteTitle, 34)) {
       write(48, line, 17.25);
       y -= 24;
     }
-    write(48,'Quote '+input.versionNum+' · '+(input.currency==='USD'?'US dollars':input.currency), 9.35);
+    const currencyDisplay = input.currency === 'USD' ? 'US dollars' : input.currency;
+    write(48, `Quote ${input.versionNum} · ${currencyDisplay}`, 9.35);
     y -= 18;
     top = y;
+    tableOpen = true;
     y -= 18;
     write(48, 'Item', 8.625);
     write(328, 'Quantity', 8.625, true);
@@ -138,41 +390,99 @@ export function renderQuotePdfBuffer(input: QuotePdfInput): Uint8Array {
     y -= 20;
   }
 
-  newPage();
+  newTablePage();
   for (const item of input.lineItems) {
-    const lines = wrap(item.name, 23);
-    if (item.discount_bps) lines.push((item.discount_bps / 100) + '% discount');
-    if (y < 125 + lines.length * 14 && y < top - 50) newPage();
-    else if (y < top - 50) { y += 20; rule(); y -= 20; }
+    const lines = wrapWords(item.name, 26);
+    if (item.discount_bps && item.discount_bps > 0) {
+      lines.push(`${formatDiscountPct(item.discount_bps)}% discount`);
+    }
+    if (y < 125 + lines.length * 14 && y < top - 50) newTablePage();
+    else if (y < top - 50) {
+      y += 20;
+      rule();
+      y -= 20;
+    }
     write(328, String(item.quantity), 10, true);
     write(436, formatCents(item.unit_price_cents, input.currency), 10, true);
     write(564, formatCents(item.line_total_cents, input.currency), 10, true);
     for (const line of lines) {
-      if (y < 125) newPage();
+      if (y < 125) newTablePage();
       write(48, line);
       y -= 14;
     }
     y -= 16;
   }
   finishTable(y + 20);
-  y -= 12;
+
+  const grossSubtotalCents = input.lineItems.reduce(
+    (sum, item) => sum + Math.round(item.quantity * item.unit_price_cents),
+    0,
+  );
+  const totalDiscountCents = Math.max(0, grossSubtotalCents - input.totalCents);
+  const hasDiscounts =
+    totalDiscountCents > 0 || input.lineItems.some((item) => (item.discount_bps ?? 0) > 0);
+
+  const summaryHeight = hasDiscounts ? 66 : 36;
+  if (y - summaryHeight < 60) {
+    startPageChrome();
+  }
+
+  if (hasDiscounts) {
+    y -= 10;
+    write(436, 'Subtotal', 9.5, true);
+    write(564, formatCents(grossSubtotalCents, input.currency), 9.5, true);
+    y -= 15;
+    write(436, 'Total discounts', 9.5, true);
+    write(564, formatCents(-totalDiscountCents, input.currency), 9.5, true);
+    y -= 18;
+  } else {
+    y -= 12;
+  }
   write(564, 'Total  ' + formatCents(input.totalCents, input.currency), 17.25, true);
+
+  if (input.notes?.trim()) {
+    y -= 22;
+    if (y < 56) startPageChrome();
+    write(48, 'Notes', 9.35);
+    y -= 14;
+    for (const line of wrapWords(input.notes, 76)) {
+      if (y < 36) startPageChrome();
+      write(48, line, 9.35);
+      y -= 14;
+    }
+  }
 
   y -= 16;
   const expiry = input.expiresAt?.slice(0, 10);
-  const valid = expiry && !Number.isNaN(Date.parse(expiry))
-    ? new Date(expiry).toLocaleDateString('en-GB', {day:'numeric', month:'short', year:'numeric', timeZone:'UTC'})
-    : expiry;
+  const valid =
+    expiry && !Number.isNaN(Date.parse(expiry))
+      ? new Date(expiry).toLocaleDateString('en-GB', {
+          day: 'numeric',
+          month: 'short',
+          year: 'numeric',
+          timeZone: 'UTC',
+        })
+      : expiry;
 
-  const details = ['Quote ' + input.versionNum, input.status !== 'sent' && input.status.replace(/[_-]/g, ' ').replace(/^./, c => c.toUpperCase()), input.companyName, valid && 'Valid through ' + valid];
-  for (const text of [details.filter(Boolean).join(' · '), support ? brand + '. Need help? ' + support : brand]) {
-    for (const line of wrap(text, 76)) {
+  const details = [
+    'Quote ' + input.versionNum,
+    input.status !== 'sent' && input.status.replace(/[_-]/g, ' ').replace(/^./, (c) => c.toUpperCase()),
+    input.companyName,
+    valid && 'Valid through ' + valid,
+  ];
+  const detailLine = details.filter(Boolean).join(' · ');
+  const footerLine = support ? `${brand}. Need help? ${support}` : brand;
+
+  for (const text of [detailLine, footerLine]) {
+    for (const line of wrapWords(text, 76)) {
       y -= 14;
-      if (y < 28) { pages.push([]); y = 736; }
+      if (y < 28) {
+        startPageChrome();
+      }
       write(48, line, 9.35);
     }
     y -= 12;
-    if (y > 28 && text === details.filter(Boolean).join(' · ')) rule();
+    if (y > 28 && text === detailLine) rule();
   }
 
   const kids = pages.map((_, i) => `${5 + 2 * i} 0 R`).join(' ');

@@ -3,7 +3,7 @@
  * Registers Side Panel behavior and routes extension messages.
  */
 
-import { detectPageContext } from './src/extractors.js';
+import { extractTabPageContext } from './src/dom-snapshot.js';
 import { ArchwayCrmExtensionClient, DEFAULT_BASE_URL } from './src/api-client.js';
 
 const STORAGE_KEY = 'archwayCrmConfig';
@@ -51,15 +51,7 @@ async function getActiveTabContext() {
     };
   }
 
-  const virtualDoc = {
-    title: tab.title ?? '',
-    URL: tab.url,
-    location: { href: tab.url },
-    querySelector: () => null,
-    querySelectorAll: () => [],
-  };
-
-  const context = detectPageContext(virtualDoc, tab.url);
+  const context = await extractTabPageContext(tab, chrome?.scripting);
   return {
     ok: true,
     tab: {
