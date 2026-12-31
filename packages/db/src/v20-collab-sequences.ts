@@ -47,6 +47,8 @@ export interface SequenceStep {
   delay_days: number;
   subject: string;
   body_template: string;
+  subject_b?: string;
+  body_template_b?: string;
 }
 
 export interface SequenceMetrics {
@@ -68,6 +70,7 @@ export interface SequenceTemplateRow {
   steps_json: SequenceStep[];
   stop_on_reply: boolean;
   stop_on_deal_close: boolean;
+  ab_enabled?: boolean;
   created_by: string;
   created_at: Date;
   updated_at: Date;
@@ -130,7 +133,7 @@ export async function openSequenceRuns(
 function versionedSequence({ revision_time, ...template }: StoredSequence): VersionedSequence {
   const revision = createHash('sha256').update(JSON.stringify([
     revision_time, template.name, template.description, template.status, template.steps_json,
-    template.stop_on_reply, template.stop_on_deal_close,
+    template.stop_on_reply, template.stop_on_deal_close, Boolean(template.ab_enabled),
   ])).digest('hex');
   return { ...template, template_revision: revision };
 }
@@ -144,6 +147,7 @@ export interface UpsertSequenceTemplateInput {
   status?: SequenceTemplateStatus;
   stop_on_reply?: boolean;
   stop_on_deal_close?: boolean;
+  ab_enabled?: boolean;
 }
 
 const NOTIFICATION_KINDS: readonly NotificationKind[] = [
@@ -236,7 +240,22 @@ export function normalizeSequenceSteps(rawSteps: unknown): SequenceStep[] {
     if (!body || body.length > MAX_STEP_BODY) {
       throw invalidSteps(`${label}: body_template is required and must be at most ${MAX_STEP_BODY} characters`);
     }
-    return { step_number: idx + 1, delay_days: delay, subject, body_template: body };
+    const subjectB = trimmed(step.subject_b);
+    if (subjectB && subjectB.length > MAX_SUBJECT) {
+      throw invalidSteps(`${label}: subject_b must be at most ${MAX_SUBJECT} characters`);
+    }
+    const bodyB = trimmed(step.body_template_b ?? step.body_text_b);
+    if (bodyB && bodyB.length > MAX_STEP_BODY) {
+      throw invalidSteps(`${label}: body_template_b must be at most ${MAX_STEP_BODY} characters`);
+    }
+    return {
+      step_number: idx + 1,
+      delay_days: delay,
+      subject,
+      body_template: body,
+      ...(subjectB ? { subject_b: subjectB } : {}),
+      ...(bodyB ? { body_template_b: bodyB } : {}),
+    };
   });
 }
 
@@ -559,7 +578,7 @@ export class CrmV20Repository {
     if (input.status !== undefined && !TEMPLATE_STATUSES.includes(input.status)) {
       throw invalidTemplate(`status must be one of ${TEMPLATE_STATUSES.join(', ')}`);
     }
-    for (const field of ['stop_on_reply', 'stop_on_deal_close'] as const) {
+    for (const field of ['stop_on_reply', 'stop_on_deal_close', 'ab_enabled'] as const) {
       if (input[field] !== undefined && typeof input[field] !== 'boolean') {
         throw invalidTemplate(`${field} must be true or false`);
       }
@@ -568,9 +587,9 @@ export class CrmV20Repository {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const res = await client.query<SequenceTemplateRow>(
         `INSERT INTO public.crm_sequence_templates AS t
-          (org_id, slug, name, description, status, steps_json, stop_on_reply, stop_on_deal_close, created_by)
+          (org_id, slug, name, description, status, steps_json, stop_on_reply, stop_on_deal_close, ab_enabled, created_by)
          VALUES ($1, $2, $3, $4, COALESCE($5::text, 'active'), $6::jsonb,
-                 COALESCE($7::boolean, true), COALESCE($8::boolean, true), $9)
+                 COALESCE($7::boolean, true), COALESCE($8::boolean, true), COALESCE($11::boolean, false), $9)
          ON CONFLICT (org_id, slug) DO UPDATE SET
            name = EXCLUDED.name,
            description = CASE WHEN $10::boolean THEN EXCLUDED.description ELSE t.description END,
@@ -578,6 +597,7 @@ export class CrmV20Repository {
            steps_json = EXCLUDED.steps_json,
            stop_on_reply = COALESCE($7::boolean, t.stop_on_reply),
            stop_on_deal_close = COALESCE($8::boolean, t.stop_on_deal_close),
+           ab_enabled = COALESCE($11::boolean, t.ab_enabled),
            updated_at = now()
          RETURNING *`,
         [
@@ -591,6 +611,7 @@ export class CrmV20Repository {
           input.stop_on_deal_close ?? null,
           ctx.actorId,
           input.description !== undefined,
+          input.ab_enabled ?? null,
         ],
       );
       return res.rows[0]!;

@@ -137,6 +137,42 @@ describe('@archwayai/crm-mail shadow safety fence', () => {
       () => resolveCrmMailTransportFromEnv({ NODE_ENV: 'production', CRM_MAIL_PROVIDER: 'typo_provider' }),
       /Invalid CRM_MAIL_PROVIDER/,
     );
+
+    // Fail-closed in NODE_ENV=production when resend or ses is configured without credentials
+    assert.throws(
+      () => resolveCrmMailTransportFromEnv({ NODE_ENV: 'production', CRM_MAIL_PROVIDER: 'resend' }),
+      /requires RESEND_API_KEY/,
+    );
+    assert.throws(
+      () => resolveCrmMailTransportFromEnv({ NODE_ENV: 'production', CRM_MAIL_PROVIDER: 'ses' }),
+      /requires AWS_SES_ACCESS_KEY_ID and AWS_SES_SECRET_ACCESS_KEY/,
+    );
+    assert.throws(
+      () =>
+        resolveCrmMailTransportFromEnv({
+          NODE_ENV: 'production',
+          CRM_MAIL_PROVIDER: 'ses',
+          AWS_SES_ACCESS_KEY_ID: 'AKIA_ONLY_KEY_ID',
+        }),
+      /requires AWS_SES_ACCESS_KEY_ID and AWS_SES_SECRET_ACCESS_KEY/,
+    );
+
+    // Live providers resolve when credentials are present; non-production sandbox remains available
+    const prodResend = resolveCrmMailTransportFromEnv({
+      NODE_ENV: 'production',
+      CRM_MAIL_PROVIDER: 'resend',
+      RESEND_API_KEY: 're_live_configured_key',
+    });
+    assert.equal(prodResend.mail.provider, 'resend');
+    const prodSes = resolveCrmMailTransportFromEnv({
+      NODE_ENV: 'production',
+      CRM_MAIL_PROVIDER: 'ses',
+      AWS_SES_ACCESS_KEY_ID: 'AKIA_CONFIGURED',
+      AWS_SES_SECRET_ACCESS_KEY: 'secret_configured',
+    });
+    assert.equal(prodSes.mail.provider, 'ses');
+    const devSandbox = resolveCrmMailTransportFromEnv({ NODE_ENV: 'development', CRM_MAIL_PROVIDER: 'sandbox' });
+    assert.equal(devSandbox.mail.provider, 'sandbox');
   });
 
   it('routes ShadowSinkMailTransport to /resend/emails with zero unbounded retention and blocks cold_outbound', async () => {

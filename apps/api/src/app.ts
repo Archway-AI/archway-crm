@@ -263,6 +263,7 @@ import { storeClip } from './clipper.js';
 import { registerV24Routes } from './routes-v24.js';
 import { registerV25PipelineRoutes } from './routes-v25-pipelines.js';
 import { handleCommercePaymentWebhook, registerGtmCompatRoutes } from './routes-gtm-compat.js';
+import { registerMailWebhookRoutes } from './mail-webhooks.js';
 import {
   buildAgentCard,
   buildErrorRemediation,
@@ -323,6 +324,7 @@ export interface CrmApiConfig {
   webhookMasterSecret?: string;
   commerceWebhookSecret?: string;
   stripeWebhookSecret?: string;
+  resendWebhookSecret?: string;
   webhookFetch?: typeof fetch;
   enrichmentFetch?: typeof fetch;
   allowPrivateWebhookUrls?: boolean;
@@ -642,7 +644,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
           const personId = String(ev.properties.person_id ?? '');
           if (!personId) return;
           const mailboxes = await phase2.listMailboxes(sysActor).catch(() => []);
-          const activeMailbox = mailboxes.find((m) => String(m.status ?? 'active') === 'active') ?? mailboxes[0];
+          const activeMailbox = mailboxes.find(
+            (m) => String(m.status ?? 'active') === 'active' && String(m.provider ?? '').toLowerCase() !== 'bcc',
+          );
           if (!activeMailbox?.id) return;
           await enrollRepCadence(workerDeps, sysActor, {
             cadence_slug: action.cadence_slug,
@@ -665,6 +669,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       });
     });
   }
+  const trackingSecret = process.env.CRM_TRACKING_SECRET ?? webhookMasterSecret;
   const workerDeps: CrmWorkerDeps = {
     pool: cfg.repo.pool,
     repo: cfg.repo,
@@ -674,6 +679,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     shadow,
     shadowFetch: cfg.shadowFetch,
     vaultMasterKey: cfg.vaultMasterKey,
+    trackingSecret,
+    publicBaseUrl,
     resolveConnectToken: (bindingRef, targetOrgId) =>
       oauthBroker.resolveAccessToken(targetOrgId ?? cfg.auth.defaultOrgId ?? 'org_demo', bindingRef),
     onEvent: async (orgId, eventName, props) => {
@@ -797,7 +804,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       if (cfg.mailboxAdapters?.[provider] || resolvedToken || provider === 'bcc' || provider === 'imap_smtp') {
         const adapterRes = await mailboxAdapters[provider]!.sync(
           (mailbox.cursor_json as Record<string, unknown>) ?? {},
-          { accessToken: resolvedToken },
+          { accessToken: resolvedToken, privacyTier: tier },
         );
         rawMessages = adapterRes.messages.map((m) => ({
           externalMessageId: m.externalMessageId,
@@ -2678,6 +2685,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       c.req.path === '/v1/extensions/templates' ||
       c.req.path === '/v1/mail/inbound/bcc' ||
       c.req.path === '/v1/mail/inbound/reply' ||
+      c.req.path === '/v1/mail/webhooks/resend' ||
       c.req.path === '/v1/commerce/payments/webhook' ||
       c.req.path === '/v1/oauth/google/callback' ||
       c.req.path === '/v1/oauth/microsoft/callback' ||
@@ -3836,6 +3844,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ...quoteMessage(quote),
       category: 'quote_proposal',
       idempotencyKey: `quote_direct_${String(quote.id)}_v${String(quote.version_num)}`,
+      orgId: actor.orgId,
+      tags: { org_id: actor.orgId, quote_id: String(quote.id), deal_id: String(quote.deal_id) },
     });
     const directReceiptId = `direct_rcpt_${Date.now()}`;
     await cfg.repo.markQuoteIssued(actor, quoteId, {
@@ -5607,6 +5617,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ...quoteMessage(out.quote, parsed.signer_name),
       category: 'quote_proposal',
       idempotencyKey: `quote_accept_${String(out.quote.id)}`,
+      orgId: verified.orgId,
+      tags: { org_id: verified.orgId, quote_id: String(out.quote.id), deal_id: out.dealId },
     });
 
     await events.emit(verified.orgId, 'crm_deal_won', {
@@ -6116,6 +6128,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
         ...applicationMessage(portalCfg, inferredCompany, parsed.first_name, bookingHandoffUrl),
         category: 'form_auto_reply',
         idempotencyKey: `form_reply_${String(routed.person.id)}_${String(portal.id)}`,
+        orgId: verified.orgId,
+        tags: { org_id: verified.orgId },
       }).catch(() => console.error('CRM form auto-reply failed after assignment'));
     }
 
@@ -6243,6 +6257,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ...bookingMessage(parsed.guest_name, parsed.duration_minutes, parsed.slot_start_at, parsed.timezone, calendarEvent?.meetingLink),
       category: 'booking_confirmation',
       idempotencyKey: `booking_${String(out.booking.id)}`,
+      orgId: verified.orgId,
+      tags: { org_id: verified.orgId },
     });
 
     const pausedCadences = out.personId
@@ -8368,6 +8384,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     delay_hours: step.delay_days * 24,
     subject: step.subject,
     body_text: step.body_template,
+    ...(step.subject_b ? { subject_b: step.subject_b } : {}),
+    ...(step.body_template_b ? { body_text_b: step.body_template_b } : {}),
     requires_approval: requiresApproval,
   }));
 
@@ -8446,6 +8464,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
             mailbox_id: assignment.mailbox_id,
             person_id: assignment.person_id,
             steps,
+            ab_enabled: tpl.ab_enabled,
           });
           enrolled.push({
             run_id: String(run.id),
@@ -8510,7 +8529,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           throw new CrmDomainError(409, 'ALREADY_ENROLLED', 'This person is already in the sequence.');
         }
         return enrollRepCadence(workerDeps, actor, {
-          ...input, cadence_slug: tpl.slug, steps: savedSteps(tpl.steps_json, false),
+          ...input, cadence_slug: tpl.slug, steps: savedSteps(tpl.steps_json, false), ab_enabled: tpl.ab_enabled,
         });
       });
       return c.json({ ok: true, run }, 201);
@@ -9033,6 +9052,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
           text: approval.text,
           category: 'quote_proposal',
           idempotencyKey: `agent_prop_${proposalId}`,
+          orgId: actor.orgId,
+          tags: { org_id: actor.orgId, proposal_id: proposalId },
         });
         if (!sent.messageId?.trim()) throw new Error('Missing delivery acknowledgement');
         mailResult = { provider: sent.provider, messageId: sent.messageId };
@@ -9442,7 +9463,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       text: parsed.text,
       category: 'quote_proposal',
       idempotencyKey: stableKey,
-      tags: { object_slug: slug, record_id: recordId },
+      orgId: actor.orgId,
+      tags: { org_id: actor.orgId, object_slug: slug, record_id: recordId },
     });
 
     const activity = await cfg.repo.createActivity(actor, {
@@ -11268,6 +11290,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
     trackingSecret: process.env.CRM_TRACKING_SECRET ?? webhookMasterSecret,
     slackMasterSigningSecret: process.env.CRM_SLACK_SIGNING_SECRET ?? webhookMasterSecret,
     buildAskSnapshot: buildAskSnapshotForActor,
+    emitEvent: async (orgId, eventType, payload) => {
+      await events.emit(orgId, eventType, payload);
+    },
+  });
+
+  registerMailWebhookRoutes(app, {
+    repo: cfg.repo,
+    wave6,
+    trackingSecret,
+    replySigningSecret: cfg.replySigningSecret,
+    resendWebhookSecret: cfg.resendWebhookSecret,
     emitEvent: async (orgId, eventType, payload) => {
       await events.emit(orgId, eventType, payload);
     },

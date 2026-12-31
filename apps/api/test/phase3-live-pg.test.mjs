@@ -44,6 +44,17 @@ test('Phase 3 Live Postgres 18 FORCE RLS E2E: Idempotent Rotting Sweep, Stop-on-
     mailFrom: 'quotes@crm.archway.local',
     replyToDomain: 'inbound.archway.local',
     replySigningSecret: 'p3_secret_2026',
+    connectBrokerUrl: 'https://connect.fixture.invalid',
+    oauthFetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/v1/bindings/')) {
+        return new Response(JSON.stringify({ access_token: 'tok_p3_gmail_fixture' }), { status: 200 });
+      }
+      if (u.includes('/users/me/messages/send')) {
+        return new Response(JSON.stringify({ id: 'gm_p3_sent_1', threadId: 'thr_p3_1' }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    },
     events,
     auth: { standaloneToken: 'phase3_token', defaultOrgId: 'org_p3_a' },
   });

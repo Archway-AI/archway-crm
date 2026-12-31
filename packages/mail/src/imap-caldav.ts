@@ -16,13 +16,14 @@ import net from 'node:net';
 import tls from 'node:tls';
 import type { CalendarBusyInterval } from './calendar.js';
 import { MailPolicyError } from './index.js';
-import type {
-  MailboxPrivacyTier,
-  MailboxSyncResult,
-  RepMailboxAdapter,
-  RepOutboundEmailInput,
-  RepOutboundResult,
-  SyncedEmailMessage,
+import {
+  sanitizeOutboundHeaders,
+  type MailboxPrivacyTier,
+  type MailboxSyncResult,
+  type RepMailboxAdapter,
+  type RepOutboundEmailInput,
+  type RepOutboundResult,
+  type SyncedEmailMessage,
 } from './lane1.js';
 import { sealJsonEnvelope, unsealJsonEnvelope, type SealedEnvelope } from './oauth.js';
 
@@ -1224,6 +1225,8 @@ export class ImapSmtpMailboxAdapter implements RepMailboxAdapter {
       to: [input.toEmail],
       subject: input.subject,
       text: input.text,
+      ...(input.html ? { html: input.html } : {}),
+      ...(input.headers ? { headers: input.headers } : {}),
       idempotencyKey: input.idempotencyKey,
       ...(input.inReplyTo ? { inReplyTo: input.inReplyTo, references: [input.inReplyTo] } : {}),
     });
@@ -1341,6 +1344,7 @@ export interface SmtpOutboundMessage {
   subject: string;
   text: string;
   html?: string;
+  headers?: Record<string, string>;
   inReplyTo?: string;
   references?: string[];
   /** Explicit Message-ID; defaults to a value derived from `idempotencyKey`. */
@@ -1392,6 +1396,7 @@ export function buildRfc5322Message(
   const references = (msg.references ?? []).map((r) => normalizeMessageId(r, 'References'));
   if (inReplyTo && !references.includes(inReplyTo)) references.push(inReplyTo);
 
+  const extraHeaders = sanitizeOutboundHeaders(msg.headers);
   const displayName = msg.fromName ? encodeDisplayName(msg.fromName, 'From name') : '';
   const headers: string[] = [
     `Date: ${formatRfc5322Date(opts.now ?? new Date())}`,
@@ -1405,6 +1410,7 @@ export function buildRfc5322Message(
     ...(references.length ? [`References: ${references.join('\r\n ')}`] : []),
     'MIME-Version: 1.0',
     'X-Mailer: Archway CRM',
+    ...extraHeaders.map(([name, value]) => `${name}: ${value}`),
   ];
 
   const textPart = encodeQuotedPrintable(msg.text ?? '');

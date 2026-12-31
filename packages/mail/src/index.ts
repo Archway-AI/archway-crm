@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
 export type MailCategory =
   | 'quote_proposal'
@@ -18,6 +18,7 @@ export interface TransactionalMailMessage {
   html?: string;
   category: MailCategory;
   idempotencyKey: string;
+  orgId?: string;
   tags?: Record<string, string>;
 }
 
@@ -248,6 +249,24 @@ export function verifyResendSvixSignature(
   return false;
 }
 
+export function resolveTransactionalMailTags(
+  msg: Pick<TransactionalMailMessage, 'orgId' | 'tags'>,
+): Array<{ name: string; value: string }> | undefined {
+  const merged: Record<string, string> = {};
+  if (msg.orgId?.trim()) {
+    merged.org_id = msg.orgId.trim();
+  }
+  if (msg.tags) {
+    for (const [rawName, rawValue] of Object.entries(msg.tags)) {
+      const name = rawName.trim();
+      const value = String(rawValue).trim();
+      if (name && value) merged[name] = value;
+    }
+  }
+  const entries = Object.entries(merged);
+  return entries.length > 0 ? entries.map(([name, value]) => ({ name, value })) : undefined;
+}
+
 export class ResendMailTransport implements TransactionalMailTransport {
   readonly provider = 'resend' as const;
   private readonly baseUrl: string;
@@ -277,9 +296,7 @@ export class ResendMailTransport implements TransactionalMailTransport {
         subject: msg.subject,
         text: msg.text,
         html: msg.html,
-        tags: msg.tags
-          ? Object.entries(msg.tags).map(([name, value]) => ({ name, value }))
-          : undefined,
+        tags: resolveTransactionalMailTags(msg),
       }),
     });
     if (!res.ok) {
@@ -290,9 +307,166 @@ export class ResendMailTransport implements TransactionalMailTransport {
   }
 }
 
+export interface AwsSigV4Input {
+  method: string;
+  url: string;
+  region: string;
+  service: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+  headers?: Record<string, string>;
+  body?: string | Uint8Array;
+  now?: Date;
+  includeContentSha256Header?: boolean;
+}
+
+export interface AwsSigV4SignedRequest {
+  amzDate: string;
+  dateStamp: string;
+  credentialScope: string;
+  signedHeaders: string;
+  payloadHash: string;
+  canonicalRequest: string;
+  stringToSign: string;
+  signature: string;
+  authorization: string;
+  headers: Record<string, string>;
+}
+
+function awsUriEncode(value: string, encodeSlash = true): string {
+  let out = '';
+  for (const byte of Buffer.from(value, 'utf8')) {
+    const ch = String.fromCharCode(byte);
+    const isUnreserved =
+      (byte >= 0x41 && byte <= 0x5a) ||
+      (byte >= 0x61 && byte <= 0x7a) ||
+      (byte >= 0x30 && byte <= 0x39) ||
+      ch === '-' ||
+      ch === '_' ||
+      ch === '.' ||
+      ch === '~' ||
+      (!encodeSlash && ch === '/');
+    out += isUnreserved ? ch : `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+  }
+  return out;
+}
+
+function safeDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function canonicalizeAwsUri(pathname: string): string {
+  if (!pathname || pathname === '/') return '/';
+  return pathname
+    .split('/')
+    .map((segment) => awsUriEncode(safeDecodeUriComponent(segment), true))
+    .join('/');
+}
+
+function canonicalizeAwsQuery(rawSearch: string): string {
+  const query = rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch;
+  if (!query) return '';
+  const pairs: Array<[string, string]> = [];
+  for (const part of query.split('&')) {
+    if (!part) continue;
+    const eqIdx = part.indexOf('=');
+    const rawKey = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
+    const rawVal = eqIdx >= 0 ? part.slice(eqIdx + 1) : '';
+    pairs.push([
+      awsUriEncode(safeDecodeUriComponent(rawKey), true),
+      awsUriEncode(safeDecodeUriComponent(rawVal), true),
+    ]);
+  }
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  return pairs.map(([k, v]) => `${k}=${v}`).join('&');
+}
+
+function hmacSha256Raw(key: string | Buffer, data: string): Buffer {
+  return createHmac('sha256', key).update(data, 'utf8').digest();
+}
+
+export function signAwsSigV4(input: AwsSigV4Input): AwsSigV4SignedRequest {
+  const parsed = new URL(input.url);
+  const method = input.method.trim().toUpperCase();
+  const now = input.now ?? new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const payloadHash = createHash('sha256')
+    .update(input.body ?? '')
+    .digest('hex');
+
+  const headerMap = new Map<string, string>();
+  for (const [k, v] of Object.entries(input.headers ?? {})) {
+    const lower = k.trim().toLowerCase();
+    if (!lower) continue;
+    headerMap.set(lower, v.trim().replace(/[ \t]+/g, ' '));
+  }
+  if (!headerMap.has('host')) {
+    headerMap.set('host', parsed.host);
+  }
+  headerMap.set('x-amz-date', amzDate);
+  if (input.includeContentSha256Header !== false) {
+    headerMap.set('x-amz-content-sha256', payloadHash);
+  }
+  if (input.sessionToken) {
+    headerMap.set('x-amz-security-token', input.sessionToken.trim());
+  }
+
+  const sortedHeaderKeys = [...headerMap.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const canonicalHeaders = sortedHeaderKeys.map((k) => `${k}:${headerMap.get(k)}\n`).join('');
+  const signedHeaders = sortedHeaderKeys.join(';');
+  const canonicalUri = canonicalizeAwsUri(parsed.pathname);
+  const canonicalQuery = canonicalizeAwsQuery(parsed.search);
+
+  const canonicalRequest = [
+    method,
+    canonicalUri,
+    canonicalQuery,
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join('\n');
+
+  const credentialScope = `${dateStamp}/${input.region}/${input.service}/aws4_request`;
+  const canonicalRequestHash = createHash('sha256').update(canonicalRequest, 'utf8').digest('hex');
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, credentialScope, canonicalRequestHash].join('\n');
+
+  const kDate = hmacSha256Raw(`AWS4${input.secretAccessKey}`, dateStamp);
+  const kRegion = hmacSha256Raw(kDate, input.region);
+  const kService = hmacSha256Raw(kRegion, input.service);
+  const kSigning = hmacSha256Raw(kService, 'aws4_request');
+  const signature = hmacSha256Raw(kSigning, stringToSign).toString('hex');
+
+  const authorization = `AWS4-HMAC-SHA256 Credential=${input.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+  const headers: Record<string, string> = {};
+  for (const k of sortedHeaderKeys) {
+    headers[k] = headerMap.get(k)!;
+  }
+  headers.authorization = authorization;
+
+  return {
+    amzDate,
+    dateStamp,
+    credentialScope,
+    signedHeaders,
+    payloadHash,
+    canonicalRequest,
+    stringToSign,
+    signature,
+    authorization,
+    headers,
+  };
+}
+
 export class AmazonSesMailTransport implements TransactionalMailTransport {
   readonly provider = 'ses' as const;
   private readonly fetchImpl: typeof fetch;
+  private readonly now: () => Date;
 
   constructor(
     private readonly config: {
@@ -300,10 +474,12 @@ export class AmazonSesMailTransport implements TransactionalMailTransport {
       endpointUrl?: string;
       accessKeyId: string;
       secretAccessKey: string;
+      sessionToken?: string;
     },
-    opts: { fetch?: typeof fetch } = {},
+    opts: { fetch?: typeof fetch; now?: () => Date } = {},
   ) {
     this.fetchImpl = opts.fetch ?? fetch;
+    this.now = opts.now ?? (() => new Date());
   }
 
   async send(msg: TransactionalMailMessage): Promise<MailSendResult> {
@@ -312,7 +488,6 @@ export class AmazonSesMailTransport implements TransactionalMailTransport {
       this.config.endpointUrl ??
       `https://email.${this.config.region}.amazonaws.com/v2/email/outbound-emails`;
 
-    // Minimal SigV4-ready envelope (for local/proxy testing and BYO-AWS relay)
     const bodyStr = JSON.stringify({
       FromEmailAddress: msg.from,
       Destination: { ToAddresses: msg.to },
@@ -328,20 +503,25 @@ export class AmazonSesMailTransport implements TransactionalMailTransport {
       },
     });
 
-    const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, '');
-    const dateStamp = amzDate.slice(0, 8);
-    const payloadHash = createHmac('sha256', this.config.secretAccessKey)
-      .update(`${dateStamp}:${this.config.region}:ses:${bodyStr}`)
-      .digest('hex');
+    const signed = signAwsSigV4({
+      method: 'POST',
+      url: endpoint,
+      region: this.config.region,
+      service: 'ses',
+      accessKeyId: this.config.accessKeyId,
+      secretAccessKey: this.config.secretAccessKey,
+      sessionToken: this.config.sessionToken,
+      headers: {
+        'content-type': 'application/json',
+        'x-archway-idempotency-key': msg.idempotencyKey,
+      },
+      body: bodyStr,
+      now: this.now(),
+    });
 
     const res = await this.fetchImpl(endpoint, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-amz-date': amzDate,
-        'x-archway-idempotency-key': msg.idempotencyKey,
-        authorization: `AWS4-HMAC-SHA256 Credential=${this.config.accessKeyId}/${dateStamp}/${this.config.region}/ses/aws4_request, Signature=${payloadHash}`,
-      },
+      headers: signed.headers,
       body: bodyStr,
     });
     if (!res.ok) {
@@ -352,9 +532,17 @@ export class AmazonSesMailTransport implements TransactionalMailTransport {
   }
 }
 
+export const DEFAULT_SANDBOX_MAX_SENT = 500;
+
 export class SandboxMailTransport implements TransactionalMailTransport {
   readonly provider = 'sandbox' as const;
   readonly sent: Array<TransactionalMailMessage & { messageId: string }> = [];
+  private readonly maxSent: number;
+  private sequence = 0;
+
+  constructor(opts: { maxSent?: number } = {}) {
+    this.maxSent = Math.max(1, Math.trunc(opts.maxSent ?? DEFAULT_SANDBOX_MAX_SENT));
+  }
 
   async send(msg: TransactionalMailMessage): Promise<MailSendResult> {
     assertTransactionalPolicy(msg);
@@ -362,8 +550,12 @@ export class SandboxMailTransport implements TransactionalMailTransport {
     if (existing) {
       return { provider: 'sandbox', messageId: existing.messageId, replyTo: existing.replyTo ?? null };
     }
-    const messageId = `sbx_${this.sent.length + 1}_${msg.idempotencyKey.slice(0, 12)}`;
+    this.sequence += 1;
+    const messageId = `sbx_${this.sequence}_${msg.idempotencyKey.slice(0, 12)}`;
     this.sent.push({ ...msg, messageId });
+    if (this.sent.length > this.maxSent) {
+      this.sent.splice(0, this.sent.length - this.maxSent);
+    }
     return { provider: 'sandbox', messageId, replyTo: msg.replyTo ?? null };
   }
 }

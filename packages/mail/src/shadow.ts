@@ -4,6 +4,7 @@ import {
   assertTransactionalPolicy,
   MailPolicyError,
   ResendMailTransport,
+  resolveTransactionalMailTags,
   SandboxMailTransport,
   type MailSendResult,
   type TransactionalMailMessage,
@@ -221,9 +222,7 @@ export class ShadowSinkMailTransport implements TransactionalMailTransport {
         subject: msg.subject,
         text: msg.text,
         html: msg.html,
-        tags: msg.tags
-          ? Object.entries(msg.tags).map(([name, value]) => ({ name, value }))
-          : undefined,
+        tags: resolveTransactionalMailTags(msg),
         category: msg.category,
         shadow: true,
         service: 'archway-crm',
@@ -294,25 +293,43 @@ export function resolveCrmMailTransportFromEnv(
     };
   }
 
-  if (rawProvider === 'resend' && env.RESEND_API_KEY) {
-    return {
-      shadow,
-      mail: new ResendMailTransport(env.RESEND_API_KEY, { fetch: opts.fetch }),
-    };
+  const isProduction = env.NODE_ENV === 'production';
+
+  if (rawProvider === 'resend') {
+    const apiKey = env.RESEND_API_KEY?.trim();
+    if (apiKey) {
+      return {
+        shadow,
+        mail: new ResendMailTransport(apiKey, { fetch: opts.fetch }),
+      };
+    }
+    if (isProduction) {
+      throw new Error("CRM_MAIL_PROVIDER='resend' requires RESEND_API_KEY in NODE_ENV=production");
+    }
   }
 
-  if (rawProvider === 'ses' && env.AWS_SES_ACCESS_KEY_ID && env.AWS_SES_SECRET_ACCESS_KEY) {
-    return {
-      shadow,
-      mail: new AmazonSesMailTransport(
-        {
-          region: env.AWS_SES_REGION ?? 'us-east-1',
-          accessKeyId: env.AWS_SES_ACCESS_KEY_ID,
-          secretAccessKey: env.AWS_SES_SECRET_ACCESS_KEY,
-        },
-        { fetch: opts.fetch },
-      ),
-    };
+  if (rawProvider === 'ses') {
+    const accessKeyId = env.AWS_SES_ACCESS_KEY_ID?.trim();
+    const secretAccessKey = env.AWS_SES_SECRET_ACCESS_KEY?.trim();
+    if (accessKeyId && secretAccessKey) {
+      return {
+        shadow,
+        mail: new AmazonSesMailTransport(
+          {
+            region: env.AWS_SES_REGION?.trim() || 'us-east-1',
+            accessKeyId,
+            secretAccessKey,
+            sessionToken: env.AWS_SES_SESSION_TOKEN?.trim() || undefined,
+          },
+          { fetch: opts.fetch },
+        ),
+      };
+    }
+    if (isProduction) {
+      throw new Error(
+        "CRM_MAIL_PROVIDER='ses' requires AWS_SES_ACCESS_KEY_ID and AWS_SES_SECRET_ACCESS_KEY in NODE_ENV=production",
+      );
+    }
   }
 
   return { shadow, mail: new SandboxMailTransport() };
@@ -448,6 +465,8 @@ export function wrapShadowRepMailboxAdapter(
           toEmail: input.toEmail,
           subject: input.subject,
           text: input.text,
+          ...(input.html ? { html: input.html } : {}),
+          ...(input.headers ? { headers: input.headers } : {}),
           inReplyTo: input.inReplyTo ?? null,
           idempotencyKey: input.idempotencyKey,
         },

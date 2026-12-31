@@ -29,7 +29,11 @@ import {
   type CrmWorkerDeps,
 } from './index.js';
 import { OAuthTokenBroker } from './oauth-broker.js';
-import { evaluateAndRunPlaybooks } from './playbooks.js';
+import {
+  drainQueuedPlaybookRuns,
+  evaluateAndRunPlaybooks,
+  runCustomPlaybookRulesForEvent,
+} from './playbooks.js';
 
 export interface WorkerTickSummary {
   orgId: string;
@@ -40,6 +44,12 @@ export interface WorkerTickSummary {
   cadencesAdvanced: number;
   snoozedReopened: number;
   capturesFound: number;
+  queuedPlaybooksDrained: number;
+  errors: string[];
+}
+
+function errMsg(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 export async function runWorkerTickForOrg(
@@ -52,28 +62,42 @@ export async function runWorkerTickForOrg(
   const cadenceBatchSize = 20;
   const effectiveShadow = opts.shadow ?? deps.shadow;
   const v22 = new CrmV22Repository(deps.pool);
-  const [wh, rot, mail, dueCadences, reopenedThreads] = await Promise.all([
+  const errors: string[] = [];
+  const recordSubsystemError = (subsystem: string, err: unknown) => {
+    const message = errMsg(err);
+    errors.push(`${subsystem}: ${message}`);
+    console.error(JSON.stringify({ worker_subsystem_error: subsystem, orgId, error: message }));
+  };
+
+  const [wh, rot, mail, dueCadences, reopenedThreads, drainedPlaybooks] = await Promise.all([
     enterprise
       .sweepRetryableWebhookDeliveries(orgId, webhookMasterSecret, {
         ...(effectiveShadow ? { shadow: effectiveShadow } : {}),
         ...(opts.shadowFetch ? { fetchImpl: opts.shadowFetch } : {}),
       })
-      .catch(() => ({
-        attempted: 0,
-        delivered: 0,
-        failed: 0,
-      })),
-    runRottingDealSweep(deps, orgId).catch(() => ({
-      checkedCount: 0,
-      escalatedCount: 0,
-      skippedExistingCount: 0,
-      createdTaskIds: [],
-    })),
-    runOrgMailboxSyncSweep(deps, orgId).catch(() => ({
-      mailboxesPolled: 0,
-      messagesSynced: 0,
-      deduplicated: 0,
-    })),
+      .catch((err) => {
+        recordSubsystemError('webhook_retry_sweep', err);
+        return { attempted: 0, delivered: 0, failed: 0 };
+      }),
+    runRottingDealSweep(deps, orgId).catch((err) => {
+      recordSubsystemError('rotting_deal_sweep', err);
+      return {
+        checkedCount: 0,
+        escalatedCount: 0,
+        skippedExistingCount: 0,
+        createdTaskIds: [],
+      };
+    }),
+    runOrgMailboxSyncSweep(deps, orgId).catch((err) => {
+      recordSubsystemError('mailbox_sync_sweep', err);
+      return {
+        mailboxesPolled: 0,
+        messagesSynced: 0,
+        deduplicated: 0,
+        inboundClassified: 0,
+        errors: [],
+      };
+    }),
     withOrgReadQuery<DueCadence>(
       deps.pool,
       orgId,
@@ -96,12 +120,26 @@ export async function runWorkerTickForOrg(
       [cadenceBatchSize + 1],
     )
       .then(res => res.rows)
-      .catch(() => {
-        console.error('CRM cadence selection failed', { orgId });
+      .catch((err) => {
+        recordSubsystemError('cadence_selection', err);
         return [];
       }),
-    v22.reopenExpiredSnoozedThreads(orgId).catch(() => []),
+    v22.reopenExpiredSnoozedThreads(orgId).catch((err) => {
+      recordSubsystemError('reopen_snoozed_threads', err);
+      return [];
+    }),
+    drainQueuedPlaybookRuns(deps, orgId, { webhookMasterSecret }).catch((err) => {
+      recordSubsystemError('drain_queued_playbooks', err);
+      return { claimed: 0, completed: 0, skipped: 0, failed: 0, errors: [] };
+    }),
   ]);
+
+  for (const mbErr of mail.errors ?? []) {
+    errors.push(`mailbox_sync(${mbErr.provider}/${mbErr.mailboxId}): ${mbErr.error}`);
+  }
+  for (const pbErr of drainedPlaybooks.errors ?? []) {
+    errors.push(pbErr);
+  }
 
   const sysActor: ActorContext = {
     orgId,
@@ -116,8 +154,9 @@ export async function runWorkerTickForOrg(
   for (const row of batch) {
     const res = await advanceRepCadenceStep(deps, sysActor, row.id, {
       scheduled: true, approvalCheckOnly: row.approval_check,
-    }).catch(() => {
-      console.error('CRM cadence advancement failed', { orgId, runId: row.id });
+    }).catch((err) => {
+      errors.push(`cadence_advance(${row.id}): ${errMsg(err)}`);
+      console.error('CRM cadence advancement failed', { orgId, runId: row.id, error: errMsg(err) });
       return null;
     });
     if (res && res.outcome !== 'noop' && res.outcome !== 'awaiting_approval') {
@@ -148,20 +187,25 @@ export async function runWorkerTickForOrg(
       object_slug: reopened.object_slug,
       record_id: reopened.record_id,
       assignee_actor_id: reopened.assignee_actor_id,
-    }).catch(() => {});
+    }).catch((err) => {
+      recordSubsystemError('unsnooze_event', err);
+    });
   }
 
   const captureScan = await scanOrgAutoCaptureSuggestions(deps.pool, orgId, {
     lookbackDays: 30,
     limit: 50,
-  }).catch(() => ({
-    scannedActivities: 0,
-    scannedBookings: 0,
-    scannedSyncEvents: 0,
-    suggestionsCreated: 0,
-    suggestionsUpdated: 0,
-    suggestions: [],
-  }));
+  }).catch((err) => {
+    recordSubsystemError('auto_capture_scan', err);
+    return {
+      scannedActivities: 0,
+      scannedBookings: 0,
+      scannedSyncEvents: 0,
+      suggestionsCreated: 0,
+      suggestionsUpdated: 0,
+      suggestions: [],
+    };
+  });
 
   return {
     orgId,
@@ -172,6 +216,29 @@ export async function runWorkerTickForOrg(
     cadencesAdvanced,
     snoozedReopened: reopenedThreads.length,
     capturesFound: captureScan.suggestionsCreated,
+    queuedPlaybooksDrained: drainedPlaybooks.completed + drainedPlaybooks.skipped,
+    errors,
+  };
+}
+
+export function buildWorkerHeartbeatFromTick(
+  summary: WorkerTickSummary,
+  opts: { workerVersion: string; shadowMode: boolean },
+) {
+  const status: 'ok' | 'degraded' = summary.errors.length > 0 ? 'degraded' : 'ok';
+  const lastError = summary.errors.length > 0 ? summary.errors.join(' | ') : null;
+  return {
+    status,
+    workerVersion: opts.workerVersion,
+    shadowMode: opts.shadowMode,
+    webhooksRetried: summary.webhooksRetried,
+    webhooksDelivered: summary.webhooksDelivered,
+    rottingEscalated: summary.rottingEscalated,
+    mailboxesPolled: summary.mailboxesPolled,
+    cadencesAdvanced: summary.cadencesAdvanced,
+    snoozedReopened: summary.snoozedReopened,
+    capturesFound: summary.capturesFound,
+    lastError,
   };
 }
 
@@ -246,6 +313,8 @@ async function main() {
     ai,
     shadow,
     vaultMasterKey: process.env.CRM_VAULT_MASTER_KEY,
+    trackingSecret: process.env.CRM_TRACKING_SECRET ?? webhookMasterSecret,
+    publicBaseUrl,
     adapters: {
       gmail: wrapShadowRepMailboxAdapter(new GmailWorkspaceAdapter(), shadow, { topic: 'cadence_send' }),
       m365: wrapShadowRepMailboxAdapter(new Microsoft365GraphAdapter(), shadow, { topic: 'cadence_send' }),
@@ -264,6 +333,7 @@ async function main() {
       await Promise.allSettled([
         enterprise.dispatchWebhookEvent(orgId, event, webhookMasterSecret, { shadow }),
         evaluateAndRunPlaybooks(deps, event),
+        runCustomPlaybookRulesForEvent(deps, event, { webhookMasterSecret }),
       ]);
     },
   };
@@ -296,21 +366,12 @@ async function main() {
       if (stopping) break;
       try {
         const summary = await runWorkerTickForOrg(deps, enterprise, orgId, webhookMasterSecret);
-        await workerHeartbeats
-          .recordHeartbeat(orgId, {
-            status: 'ok',
-            workerVersion: WORKER_VERSION,
-            shadowMode: shadow.enabled,
-            webhooksRetried: summary.webhooksRetried,
-            webhooksDelivered: summary.webhooksDelivered,
-            rottingEscalated: summary.rottingEscalated,
-            mailboxesPolled: summary.mailboxesPolled,
-            cadencesAdvanced: summary.cadencesAdvanced,
-            snoozedReopened: summary.snoozedReopened,
-            capturesFound: summary.capturesFound,
-          })
-          .catch(() => null);
-        console.log(JSON.stringify({ tick: summary, at: new Date().toISOString() }));
+        const heartbeat = buildWorkerHeartbeatFromTick(summary, {
+          workerVersion: WORKER_VERSION,
+          shadowMode: shadow.enabled,
+        });
+        await workerHeartbeats.recordHeartbeat(orgId, heartbeat).catch(() => null);
+        console.log(JSON.stringify({ tick: summary, status: heartbeat.status, at: new Date().toISOString() }));
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         await workerHeartbeats

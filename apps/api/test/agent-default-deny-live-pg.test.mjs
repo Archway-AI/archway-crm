@@ -49,6 +49,7 @@ const OPEN_TO_AGENT_KEYS = [
   'POST /v1/commerce/payments/webhook',
   'POST /v1/mail/inbound/bcc',
   'POST /v1/mail/inbound/reply',
+  'POST /v1/mail/webhooks/resend',
   'POST /v1/public/bookings/:token',
   'POST /v1/public/estimator/:token/submit',
   'POST /v1/public/forms/:token/submit',
@@ -59,6 +60,7 @@ const OPEN_TO_AGENT_KEYS = [
   'POST /v1/public/quotes/:token/milestones/:milestoneId',
   'POST /v1/public/slack/interactions/:orgId',
   'POST /v1/public/tracker/:token/events',
+  'POST /v1/public/unsubscribe/:token',
   'POST /v1/public/webhooks/transcripts/:orgId/:provider',
 ];
 

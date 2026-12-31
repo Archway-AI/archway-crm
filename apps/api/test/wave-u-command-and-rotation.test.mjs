@@ -210,3 +210,36 @@ it('keeps paused runs and revoked consent out of reviewed enrollment', () => {
   assert.deepEqual(plan.assignments, []);
   assert.deepEqual(plan.skipped.map(item => item.reason), ['ALREADY_ENROLLED','CONSENT_WITHDRAWN']);
 });
+
+it('excludes capture-only BCC mailboxes from multi-inbox cadence rotation', () => {
+  const plan = planMultiInboxBatchEnrollment({
+    cadenceSlug: 'outbound_q1',
+    mailboxes: [
+      { id: 'mb_bcc', email_address: 'bcc-capture@archwayai.com', provider: 'bcc', status: 'active', daily_send_cap: 500, sent_today: 0 },
+      { id: 'mb_gmail', email_address: 'rep@archwayai.com', provider: 'gmail', status: 'active', daily_send_cap: 2, sent_today: 1 },
+    ],
+    people: [
+      { id: 'p1', primary_email_norm: 'one@acme.io', consent_state: 'granted' },
+      { id: 'p2', primary_email_norm: 'two@acme.io', consent_state: 'granted' },
+    ],
+    existingRuns: [],
+  });
+  assert.equal(plan.mailbox_summary.length, 1);
+  assert.equal(plan.mailbox_summary[0].mailbox_id, 'mb_gmail');
+  assert.equal(plan.assignments.length, 1);
+  assert.equal(plan.assignments[0].mailbox_id, 'mb_gmail');
+  assert.deepEqual(plan.skipped, [{ person_id: 'p2', reason: 'MAILBOX_CAPACITY_EXHAUSTED' }]);
+
+  const bccOnly = planMultiInboxBatchEnrollment({
+    cadenceSlug: 'outbound_q1',
+    mailboxes: [
+      { id: 'mb_bcc', email_address: 'bcc-capture@archwayai.com', provider: 'bcc', status: 'active', daily_send_cap: 100, sent_today: 0 },
+    ],
+    mailboxIds: ['mb_bcc'],
+    people: [{ id: 'p1', primary_email_norm: 'one@acme.io', consent_state: 'granted' }],
+    existingRuns: [],
+  });
+  assert.equal(bccOnly.assignments.length, 0);
+  assert.equal(bccOnly.mailbox_summary.length, 0);
+  assert.deepEqual(bccOnly.skipped, [{ person_id: 'p1', reason: 'MAILBOX_CAPACITY_EXHAUSTED' }]);
+});
