@@ -78,7 +78,7 @@ export function parseMeetingPrep(value: unknown): MeetingPrep {
       const label = asText(s, source.label, source.title, source.path) || href;
       return label ? [{ label, href }] : [];
     }),
-    corrections: list(row.corrections, row.corrections_json),
+    corrections: list(row.user_corrections_json, row.corrections, row.corrections_json),
     generatedAt: asText(row.generated_at, row.updated_at, row.created_at),
   };
 }

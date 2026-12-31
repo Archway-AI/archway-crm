@@ -10,7 +10,7 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 
 const shorten = (value: unknown, max: number): string => {
   const s = typeof value === 'string' ? value.trim() : '';
-  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+  return s.length > max ? `${s.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '')}…` : s;
 };
 
 const byteLength = (value: string): number => Buffer.byteLength(value);
