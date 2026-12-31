@@ -88,6 +88,53 @@ describe('Wave 14 Live Postgres 18 FORCE RLS E2E: v2.3.0 Dual-Mode KB/Skills, Us
     await adminPool?.end();
   });
 
+  async function prepRequest(method, path, body, status = 200) {
+    const res = await app.request('/v1/' + path, { method, headers: authHeaders(), body: JSON.stringify(body) });
+    assert.equal(res.status, status, method + ' ' + path);
+    return res.json();
+  }
+
+  async function meetingFor(name) {
+    const { record } = await prepRequest('POST', 'objects/company/records', { name }, 201);
+    const input = { object_slug: 'company', record_id: record.id, title: name };
+    return async () => (await prepRequest('POST', 'meetings/prep', input, 201)).prep;
+  }
+
+  it('quotes only the document named by each meeting prep citation', async () => {
+    const docs = [
+      { path: 'knowledge/workspace/freight.md', title: 'OrchardPilot shipping', text: 'Refrigerate freight.' },
+      { path: 'knowledge/workspace/billing.md', title: 'OrchardPilot billing', text: 'Net thirty days.' },
+    ];
+    for (const doc of docs) {
+      await prepRequest('PUT', 'filesystem/' + doc.path, { title: doc.title, content_markdown: doc.text });
+    }
+    const generate = await meetingFor('OrchardPilot');
+    const prep = await generate();
+    assert.equal(prep.sources.length, docs.length);
+    for (const doc of docs) {
+      const source = prep.sources.find((s) => s.id === doc.path);
+      assert.equal(source.title, doc.title);
+      assert.equal(source.excerpt, doc.text);
+      assert.ok(prep.brief_markdown.includes(doc.text));
+    }
+  });
+
+  it('keeps rep corrections through unedited briefs and confines them to the corrected record', async () => {
+    const generate = await meetingFor('Redwood');
+    const other = await meetingFor('Cypress');
+    const original = await generate();
+    const correction = 'Confirm the Q2 launch window.';
+    await prepRequest('PATCH', 'meetings/prep/' + original.id + '/correction', { correction, section: 'talking_points' });
+    assert.ok(!(await other()).brief_markdown.includes(correction));
+    for (let i = 1; i <= 4; i++) {
+      const prep = await generate();
+      assert.ok(prep.brief_markdown.includes(correction), 'missing correction in later brief ' + i);
+    }
+    const latest = await generate();
+    assert.ok(latest.brief_markdown.includes('talking_points: ' + correction));
+    assert.ok(!latest.talking_points_json.includes(correction));
+  });
+
   it('proves all 9 v2.3.0 capabilities end-to-end under live Postgres 18 FORCE RLS', async () => {
     // Seed Company, Person, Deal in ORG_A
     const company = (
