@@ -649,7 +649,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
               },
             ],
           }).catch(error => {
-            if (!(error instanceof CrmDomainError && error.code === 'ALREADY_ENROLLED')) throw error;
+            if (!(error instanceof CrmDomainError) ||
+                (error.code !== 'ALREADY_ENROLLED' && error.code !== 'CADENCE_LEGACY_ALIAS_AMBIGUOUS')) throw error;
           });
         },
       });

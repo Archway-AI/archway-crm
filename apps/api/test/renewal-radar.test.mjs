@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { SandboxMailTransport } from '@archwayai/crm-mail';
+import { createCrmApp } from '../dist/app.js';
 import { buildGtmCommandSweepSummary, summarizeCadenceRunHealth } from '../dist/cadence-rotation.js';
 import { buildExecutivePipelineDigest } from '../dist/executive-digest.js';
 import { buildRenewalCheckinProposal, computeRenewalRadar } from '../dist/renewal-radar.js';
@@ -177,6 +179,54 @@ for (const [scenario, selected, other, companyArr, expected] of [
       assert.equal(draft.headline, `Renewal check-in: Account (${label}, renews in 9 days (2026-12-10))`);
       assert.ok(draft.rationale.includes(label));
       assert.doesNotMatch(draft.rationale, /\$(1,000|400|200) ARR/);
+    }
+  });
+}
+
+for (const field of ['renewal_date', 'contract_renewal_date', 'next_renewal_date']) {
+  test(`${field} keeps the company in the forecast and proposal queue with undated deals`, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse(nowIso) });
+    const company = { id: 'account', name: 'Account', arr_cents: 0, currency: 'USD', custom_fields: { [field]: '2026-12-10' } };
+    const sole = { ...renewal, company_id: company.id, close_date: null, amount_cents: 5_000 };
+    const other = { ...sole, id: 'second', amount_cents: 40_000 };
+    for (const deals of [[sole], [sole, other], [other, sole]]) {
+      const source = { companies: [company], deals };
+      const renewals = computeRenewalRadar(source);
+      const expected = deals.length === 1 ? 5_000 : null;
+      assert.equal(renewals.counts.next_30d, 1);
+      assert.equal(renewals.at_risk_renewal_arr_cents, expected);
+      const [row] = renewals.upcoming_renewals;
+      assert.equal(row.days_until_renewal, 9);
+      assert.equal(row.arr_cents, expected);
+      assert.equal(row.currency, expected ? 'USD' : null);
+      if (expected) assert.equal(row.deal_id, sole.id);
+      const digest = buildExecutivePipelineDigest({ quarter: '2026-Q4', renewals });
+      const sweep = buildGtmCommandSweepSummary({
+        dryRun: true, cadenceHealth: summarizeCadenceRunHealth([]), queuedRevivals: 0, queuedThreading: 0, renewals,
+      });
+      assert.equal(digest.kpis.upcoming_renewals_90d, 1);
+      assert.equal(digest.kpis.at_risk_renewal_arr_cents, expected);
+      assert.equal(sweep.counts.renewals_upcoming_90d, 1);
+      assert.ok(sweep.top_actions.some(action => action.href === '/reports?tab=renewals'));
+
+      const headlines = [];
+      const query = async (sql, params) => {
+        if (sql.includes('FROM public.crm_companies')) return { rows: [{ payload: source }] };
+        if (sql.includes('INSERT INTO public.crm_agent_proposals')) {
+          headlines.push(params[10]);
+          return { rows: [{ id: 'draft' }] };
+        }
+        return { rows: [] };
+      };
+      const { app } = createCrmApp({
+        repo: { pool: { connect: async () => ({ query, release() {} }) } },
+        mail: new SandboxMailTransport(), auth: { standaloneToken: 'test' },
+      });
+      const response = await app.request('/v1/renewals/queue-proposals', {
+        method: 'POST', headers: { authorization: 'Bearer test' },
+      });
+      assert.deepEqual(await response.json(), { ok: true, queued: 1, skipped: 0, eligible_count: 1 });
+      assert.match(headlines[0], expected ? /\$50 ARR/ : /Account \(renews in 9 days/);
     }
   });
 }
