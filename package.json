@@ -9,6 +9,16 @@
     "pnpm": ">=10.0.0"
   },
   "scripts": {
+    "dev": "pnpm --parallel --filter @archwayai/crm-api --filter @archwayai/crm-workers --filter @archwayai/crm-app --filter @archwayai/crm-portals dev",
+    "dev:api": "pnpm --filter @archwayai/crm-api dev",
+    "dev:worker": "pnpm --filter @archwayai/crm-workers dev",
+    "dev:app": "pnpm --filter @archwayai/crm-app dev",
+    "dev:portals": "pnpm --filter @archwayai/crm-portals dev",
+    "start": "pnpm --parallel --filter @archwayai/crm-api --filter @archwayai/crm-workers --filter @archwayai/crm-app --filter @archwayai/crm-portals start",
+    "start:api": "pnpm --filter @archwayai/crm-api start",
+    "start:worker": "pnpm --filter @archwayai/crm-workers start",
+    "start:app": "pnpm --filter @archwayai/crm-app start",
+    "start:portals": "pnpm --filter @archwayai/crm-portals start",
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r --workspace-concurrency=1 test",

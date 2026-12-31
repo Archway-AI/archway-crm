@@ -12,6 +12,8 @@
     }
   },
   "scripts": {
+    "dev": "tsc -b && node --watch dist/runner.js",
+    "start": "node dist/runner.js",
     "build": "tsc -b",
     "typecheck": "tsc -b",
     "test": "tsc -b && node --test test/*.test.mjs"

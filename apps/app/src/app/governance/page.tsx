@@ -19,11 +19,11 @@ export default async function GovernancePage({searchParams}:{searchParams:Promis
   ]);
   // Stored signing material must never cross the server component boundary.
   const safeData=publicGovernanceData(initialData);
-  const configuredPublic = process.env.CRM_PUBLIC_API_URL?.trim();
+  const configuredPublic = process.env.CRM_PUBLIC_API_URL?.trim() || process.env.CRM_PUBLIC_BASE_URL?.trim();
   const configuredApi = process.env.CRM_API_URL?.trim();
   const apiBaseUrl =
     configuredPublic ||
-    (configuredApi && !configuredApi.includes('://crm-api') ? configuredApi : 'https://api.crm.archwayai.com');
+    (configuredApi && !configuredApi.includes('://crm-api') ? configuredApi : 'http://127.0.0.1:4201');
   const view = <GovernanceView key={section+params.view} section={section} initialView={params.view}
     apiBaseUrl={apiBaseUrl.replace(/\/+$/, '')} initialData={safeData} />;
   if (section !== 'agents' || activity?.length === 0) return view;

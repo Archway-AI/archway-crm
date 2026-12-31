@@ -55,4 +55,6 @@ COPY --from=node-builder --chown=node:node /app/package.json /app/pnpm-workspace
 COPY --from=node-builder --chown=node:node /app/node_modules ./node_modules
 COPY --from=node-builder --chown=node:node /app/packages ./packages
 USER node
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD ["node", "-e", "import('node:fs').then(f=>{const ok=f.readdirSync('/proc').some(p=>{if(!/^[0-9]+$/.test(p)||p===String(process.pid))return false;try{return f.readFileSync('/proc/'+p+'/cmdline','utf8').split(String.fromCharCode(0)).some(a=>a==='packages/workers/dist/runner.js'||a.endsWith('/runner.js'))}catch{return false}});process.exit(ok?0:1)}).catch(()=>process.exit(1))"]
 CMD ["node", "packages/workers/dist/runner.js"]

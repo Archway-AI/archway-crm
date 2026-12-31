@@ -1,5 +1,16 @@
-export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
+export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json', appBaseUrl?: string): string {
   const safeSpecPath = JSON.stringify(specPath).replace(/</g, '\\u003c');
+  const rawAppUrl = (
+    appBaseUrl?.trim() ||
+    process.env.CRM_APP_URL?.trim() ||
+    process.env.CRM_APP_PUBLIC_URL?.trim() ||
+    'http://127.0.0.1:3020'
+  ).replace(/\/+$/, '');
+  const safeAppUrl = (/^https?:\/\//i.test(rawAppUrl) ? rawAppUrl : 'http://127.0.0.1:3020')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 
   return `<!doctype html>
 <html lang="en">
@@ -489,7 +500,7 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
       </div>
       <div class="topbar-links">
         <a class="topbar-link" id="raw-spec-link" href="/v1/openapi.json" target="_blank" rel="noopener">openapi.json</a>
-        <a class="topbar-link" href="https://crm.archwayai.com" target="_blank" rel="noopener">Workspace</a>
+        <a class="topbar-link" href="${safeAppUrl}" target="_blank" rel="noopener">Workspace</a>
       </div>
     </div>
   </header>

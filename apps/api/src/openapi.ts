@@ -1,4 +1,4 @@
-export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com'): Record<string, unknown> {
+export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record<string, unknown> {
   const bearerSecurity = [{ bearerAuth: [] }];
   const jsonBody = (description: string, schema: Record<string, unknown>) => ({
     required: true,
@@ -17,13 +17,16 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     info: {
       title: 'Archway CRM API',
       version: '2.5.0',
-      summary: 'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics and MCP tools. Organization access is enforced by roles and PostgreSQL 18 FORCE RLS. Governed actions require Action Ledger approval.',
+      summary: 'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS and Action Ledger approvals.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
-    servers: [
-      { url: serverUrl, description: 'Archway CRM API' },
-      { url: 'http://127.0.0.1:4201', description: 'Local standalone development' },
-    ],
+    servers:
+      serverUrl === 'http://127.0.0.1:4201'
+        ? [{ url: 'http://127.0.0.1:4201', description: 'Local standalone development' }]
+        : [
+            { url: serverUrl, description: 'Archway CRM API' },
+            { url: 'http://127.0.0.1:4201', description: 'Local standalone development' },
+          ],
     components: {
       securitySchemes: {
         bearerAuth: {
@@ -77,14 +80,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
       '/v1/agent-card.json': {
         get: {
           tags: ['Agent Discovery'],
-          summary: 'A2A-compatible Agent Card describing MCP, auth schemes, budget headers, client profiles, and safety invariants',
+          summary: 'A2A Agent Card with MCP, auth schemes, budget headers, and safety invariants',
           responses: okResponse('Agent Card JSON'),
         },
       },
       '/v1/llms.txt': {
         get: {
           tags: ['Agent Discovery'],
-          summary: 'Plain-text quick-connect specification for autonomous bots (OpenClaw, Hermes, Grok Bot, Eve, and Estate agents)',
+          summary: 'Plain-text quick-connect spec for autonomous agents',
           responses: {
             '200': {
               description: 'Plain-text llms.txt specification',
@@ -119,7 +122,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['Config'],
           security: bearerSecurity,
-          summary: 'Apply an archway.crm.config.v1 config pack with optional expectedPlanHash / expectedRevision CAS guards (Estate standard alias)',
+          summary: 'Apply an archway.crm.config.v1 pack with optional CAS guards',
           requestBody: jsonBody('Config pack apply request', { type: 'object' }),
           responses: okResponse('Config apply result'),
         },
@@ -365,7 +368,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['Agent Governance'],
           security: bearerSecurity,
-          summary: 'One-click org-wide emergency kill switch revoking all active agent principals immediately',
+          summary: 'Org-wide kill switch revoking all active agent principals',
           responses: okResponse('Kill switch result'),
         },
       },
@@ -373,7 +376,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['Agent Governance'],
           security: bearerSecurity,
-          summary: 'Zero-write Agent Simulation Sandbox (stage gates, forecast delta, merge blast radius, Action Ledger dry-run)',
+          summary: 'Zero-write simulation sandbox (stage gates, forecast delta, merge blast radius)',
           responses: okResponse('Simulation result'),
         },
       },
@@ -381,13 +384,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['Agent Governance'],
           security: bearerSecurity,
-          summary: 'List pending or decided human-approval proposals queued for the operator /today inbox',
+          summary: 'List pending or decided proposals queued for /today',
           responses: okResponse('Agent proposals'),
         },
         post: {
           tags: ['Agent Governance'],
           security: bearerSecurity,
-          summary: 'Queue a structured human-approval proposal into /today (permitted even for shadow_mode agents)',
+          summary: 'Queue a human-approval proposal into /today',
           requestBody: jsonBody('Agent proposal', {
             type: 'object',
             required: ['kind', 'object_slug', 'record_id', 'headline', 'rationale'],
@@ -405,7 +408,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['Multi-Agent Coordination'],
           security: bearerSecurity,
-          summary: 'Claim or renew an exclusive time-bounded lease on a CRM record (returns 409 RECORD_LEASE_HELD if owned by another bot)',
+          summary: 'Claim or renew an exclusive time-bounded record lease',
           requestBody: jsonBody('Lease claim', {
             type: 'object',
             required: ['object_slug', 'record_id', 'purpose'],
@@ -429,7 +432,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['Multi-Agent Coordination'],
           security: bearerSecurity,
-          summary: 'List recent cross-bot execution traces and handoffs (filterable by agent_slug or handoff_to_agent)',
+          summary: 'List recent cross-bot runs and handoffs',
           responses: okResponse('Agent runs'),
         },
         post: {
@@ -447,7 +450,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['Agent Governance'],
           security: bearerSecurity,
-          summary: 'Run deterministic vs live AI Gateway shadow-evaluation suite on B2B reply classification & opt-out safety',
+          summary: 'Run deterministic vs live AI shadow-evaluation suite',
           responses: okResponse('Shadow-eval scorecard'),
         },
       },
@@ -455,7 +458,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['Revenue & CPQ'],
           security: bearerSecurity,
-          summary: 'Quarterly revenue forecast rollup (Commit / Best Case / Pipeline / Closed Won, rep quotas, multi-currency FX)',
+          summary: 'Quarterly revenue forecast rollup with quotas and FX',
           parameters: [
             { name: 'quarter', in: 'query', schema: { type: 'string', example: '2026-Q4' } },
             { name: 'currency', in: 'query', schema: { type: 'string', default: 'USD' } },
@@ -470,26 +473,26 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Multi-touch campaign & channel revenue attribution report', responses: okResponse('Attribution breakdown') },
       },
       '/v1/analytics/web-funnel': {
-        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Website lead capture, archway.js hot buying intent signals, self-reported attribution, and booking funnel rollup', responses: okResponse('Website funnel analytics') },
+        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Website lead capture, intent signals, attribution, and booking funnel', responses: okResponse('Website funnel analytics') },
       },
       '/v1/analytics/renewals': {
-        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Recurring revenue (ARR/MRR), expansion pipeline, net dollar retention, and 30/60/90-day renewal radar', responses: okResponse('Renewal radar analytics') },
+        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'ARR/MRR, expansion pipeline, NRR, and renewal radar', responses: okResponse('Renewal radar analytics') },
       },
       '/v1/renewals/queue-proposals': {
         post: {
           tags: ['Revenue & CPQ'],
           security: bearerSecurity,
-          summary: 'Queue deduplicated human-in-the-loop renewal check-in proposals to /today for upcoming 30-60 day renewals',
+          summary: 'Queue deduplicated renewal check-in proposals to /today',
           requestBody: jsonBody('Renewal queue options', { type: 'object' }),
           responses: okResponse('Queued renewal proposals'),
         },
       },
       '/v1/workspace/gtm-scoring': {
-        get: { tags: ['Portals & Capture'], security: bearerSecurity, summary: 'Read workspace 2026-2027 GTM ICP scoring rules, key buyer pages for Viewed/Skipped call prep, and Speed-to-Lead toggles', responses: okResponse('GTM scoring policy') },
+        get: { tags: ['Portals & Capture'], security: bearerSecurity, summary: 'Read workspace GTM ICP scoring rules and key buyer pages', responses: okResponse('GTM scoring policy') },
         put: {
           tags: ['Portals & Capture'],
           security: bearerSecurity,
-          summary: 'Update workspace GTM ICP scoring weights, Tier 1/2 cutoffs, key buyer pages, and Speed-to-Lead webhook alerts (admin only)',
+          summary: 'Update workspace GTM ICP scoring policy (admin only)',
           requestBody: jsonBody('GTM scoring policy', { type: 'object' }),
           responses: okResponse('Saved GTM scoring policy'),
         },
@@ -498,7 +501,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['Portals & Capture'],
           security: bearerSecurity,
-          summary: 'First-15-minutes workspace live sync readiness (mailboxes, calendars, auto-enrichment, Slack HITL, and website capture)',
+          summary: 'Workspace live sync readiness summary',
           responses: okResponse('Workspace sync readiness'),
         },
       },
@@ -506,7 +509,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['Portals & Capture'],
           security: bearerSecurity,
-          summary: 'Generate a 1:1 ABM personalized Buyer Quote Room microsite with starter Mutual Action Plan for any Company or Deal record',
+          summary: 'Generate a personalized 1:1 ABM Buyer Quote Room',
           requestBody: jsonBody('ABM room config', { type: 'object' }),
           responses: okResponse('Generated 1:1 ABM Buyer Room'),
         },

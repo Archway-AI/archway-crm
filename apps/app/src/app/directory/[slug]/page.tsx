@@ -28,7 +28,7 @@ export default async function DirectorySlugPage({
     const portalsBaseUrl = (
       process.env.PORTALS_URL?.trim() ||
       process.env.CRM_PORTALS_URL?.trim() ||
-      'https://portals.crm.archwayai.com'
+      'http://127.0.0.1:4321'
     ).replace(/\/+$/, '');
 
     // Exclude session tokens and expiry so renewing a login keeps the same directory.

@@ -664,7 +664,7 @@ function Directory({
   initialReadError = '',
   initialRetryAfter,
   dataSource,
-  portalsBaseUrl = 'https://portals.crm.archwayai.com',
+  portalsBaseUrl = 'http://127.0.0.1:4321',
 }: {
   activeSlug: string;
   objects: Array<Record<string, unknown>>;

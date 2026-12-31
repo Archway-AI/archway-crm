@@ -202,7 +202,7 @@ function agentTime(value: string, note = false) {
 }
 
 export function GovernanceView({
-  apiBaseUrl = 'https://api.crm.archwayai.com',
+  apiBaseUrl = 'http://127.0.0.1:4201',
   initialData = null,
   section = 'agents',
   initialView,

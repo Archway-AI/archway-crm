@@ -271,4 +271,13 @@ describe('Buyer portals Turnstile, estimator embed, checkout CTA, and upstream e
     assert.equal(docDrop.status, 502);
     assert.equal(await docDrop.text(), 'Document unavailable');
   });
+
+  it('derives self-hosted discovery links in /llms.txt fallback without hardcoded archwayai.com URLs', async () => {
+    const res = await fetch(`${portalBaseUrl}/llms.txt`);
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    assert.ok(body.includes(`- Buyer Portals: ${portalBaseUrl}`), body);
+    assert.ok(body.includes('- Workspace UI: http://127.0.0.1:3020'), body);
+    assert.equal(body.includes('archwayai.com'), false, body);
+  });
 });

@@ -8,6 +8,8 @@
   "types": "./dist/index.d.ts",
   "exports": "./dist/index.js",
   "scripts": {
+    "dev": "tsc -b && node --watch dist/server.js",
+    "start": "node dist/server.js",
     "build": "tsc -b",
     "typecheck": "tsc -b",
     "test": "tsc -b && node --test --test-concurrency=1 test/*.test.mjs"

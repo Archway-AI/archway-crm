@@ -1,0 +1,37 @@
+name: Feature request
+description: Propose a new feature or improvement for Archway CRM
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Keep estate boundaries in mind: DAG workflows belong in archway-flows,
+        B2C CDP in archway-connections, bulk campaigns in archway-campaigns,
+        and ticket SLA desks in archway-helpdesk.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: Describe the workflow gap or friction you want to solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the API, UI, CLI, or MCP behavior you want.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Note any workarounds or trade-offs.
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope check
+      options:
+        - label: This feature fits clean-room Apache-2.0 open source and stays within CRM scope.
+          required: true

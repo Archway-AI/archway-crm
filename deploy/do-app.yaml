@@ -180,7 +180,7 @@ workers:
         scope: RUN_TIME
         type: SECRET
       - key: ARCHWAY_CRM_WORKER_ORGS
-        value: org_archwayai
+        value: org_default
       - key: ARCHWAY_CRM_WORKER_INTERVAL_MS
         value: "120000"
       - key: ARCHWAY_CRM_REPLY_SECRET
@@ -220,8 +220,11 @@ jobs:
     source_dir: /
     instance_count: 1
     instance_size_slug: apps-s-1vcpu-0.5gb
-    run_command: sh -c 'node packages/cli/dist/index.js migrate --database-url "$ADMIN_DATABASE_URL"'
+    run_command: sh -c 'node packages/cli/dist/index.js migrate --database-url "$ADMIN_DATABASE_URL" --app-password "$CRM_APP_PASSWORD"'
     envs:
       - key: ADMIN_DATABASE_URL
+        scope: RUN_TIME
+        type: SECRET
+      - key: CRM_APP_PASSWORD
         scope: RUN_TIME
         type: SECRET
