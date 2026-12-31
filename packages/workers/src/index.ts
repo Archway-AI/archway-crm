@@ -6,7 +6,7 @@ import {
   CrmOAuthVaultRepository,
   CrmPhase2Repository,
   CrmRepository,
-  openCadenceRuns,
+  openSequenceRuns,
   withOrgReadQuery,
   withOrgTx,
   type ActorContext,
@@ -329,7 +329,11 @@ export async function enrollRepCadence(
     throw new CrmDomainError(422, 'EMPTY_CADENCE', 'Cadence requires at least one step');
   }
   return withOrgTx(deps.pool, ctx.orgId, async (client) => {
-    const open = await openCadenceRuns(client, ctx.orgId, [input.person_id], [input.cadence_slug], 'enroll');
+    const open = await openSequenceRuns(client, ctx.orgId, [input.person_id], input.cadence_slug, 'enroll');
+    if (open.some(row => row.legacy_alias_ambiguous)) {
+      throw new CrmDomainError(409, 'CADENCE_LEGACY_ALIAS_AMBIGUOUS',
+        'Multiple saved sequences match an open historical enrollment. Ask an administrator to reconcile it before retrying.');
+    }
     if (open.length) {
       throw new CrmDomainError(409, 'ALREADY_ENROLLED', 'This person is already in the sequence.');
     }

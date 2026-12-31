@@ -105,21 +105,26 @@ export async function openCadenceRuns(
   return result.rows;
 }
 
-async function openSequenceRuns(
-  client: PoolClient, orgId: string, personIds: string[], slug: string, mode: 'preview' | 'enroll',
+export async function openSequenceRuns(
+  client: PoolClient, orgId: string, personIds: string[], sequence: VersionedSequence | string, mode: 'preview' | 'enroll',
 ): Promise<OpenSequenceRun[]> {
+  const slug = typeof sequence === 'string' ? sequence : sequence.slug;
+  if (typeof sequence === 'string') {
+    const saved = await client.query('SELECT slug FROM public.crm_sequence_templates WHERE slug = $1', [slug]);
+    if (!saved.rows.length) return openCadenceRuns(client, orgId, personIds, [slug], mode);
+  }
   const alias = slugify(slug);
   const hasAlias = alias !== slug && slugSchema.safeParse(alias).success;
   const runs = await openCadenceRuns(client, orgId, personIds, hasAlias ? [slug, alias] : [slug], mode);
-  if (!hasAlias || !runs.some(row => row.cadence_slug === alias)) return runs;
+  if (!runs.length) return runs;
 
   const templates = await client.query<{ slug: string }>(
     'SELECT slug FROM public.crm_sequence_templates WHERE slug <> $1', [slug],
   );
-  const ambiguous = templates.rows.some(other => other.slug === alias || slugify(other.slug) === alias);
-  return runs.map(row => row.cadence_slug === alias
-    ? { ...row, cadence_slug: slug, legacy_alias_ambiguous: ambiguous }
-    : row);
+  const otherSlugs = new Set(templates.rows.flatMap(other => [other.slug, slugify(other.slug)]));
+  return runs.map(row => ({
+    ...row, cadence_slug: slug, legacy_alias_ambiguous: otherSlugs.has(row.cadence_slug),
+  }));
 }
 
 function versionedSequence({ revision_time, ...template }: StoredSequence): VersionedSequence {
@@ -538,7 +543,7 @@ export class CrmV20Repository {
         throw new CrmDomainError(409, 'CADENCE_TEMPLATE_CHANGED', 'This sequence has changed or is inactive. Preview it again before enrolling.');
       }
       cadenceSlug(template.slug);
-      return run(template, people => openSequenceRuns(client, ctx.orgId, people, template.slug, expected ? 'enroll' : 'preview'));
+      return run(template, people => openSequenceRuns(client, ctx.orgId, people, template, expected ? 'enroll' : 'preview'));
     }, { readOnly: expected === null });
   }
 
