@@ -23,7 +23,7 @@
     "pg": "^8.14.0"
   },
   "devDependencies": {
-    "@types/node": "^22.15.0",
+    "@types/node": "^26.6.12",
     "@types/pg": "^8.11.11",
     "typescript": "^5.8.0"
   }
