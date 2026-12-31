@@ -23,6 +23,7 @@ import {
   type VisibilityContext,
 } from '@archwayai/crm-kernel-wasm';
 import { withOrgRead, withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
+import { UPCOMING_BOOKINGS_SQL } from './upcoming-bookings.js';
 import {
   getCachedObjectMeta,
   invalidateOrgSchemaMeta,
@@ -3836,15 +3837,8 @@ export class CrmRepository {
              ) t
            ), '[]'::jsonb),
            'upcomingBookings', COALESCE((
-             SELECT jsonb_agg(row_to_json(t))
-             FROM (
-               SELECT id, host_owner_id, guest_email_norm, guest_name, company_name,
-                      person_id, company_id, deal_id, slot_start_at, slot_end_at, timezone, status, notes
-               FROM public.crm_bookings
-               WHERE status = 'confirmed'
-               ORDER BY slot_start_at ASC
-               LIMIT 20
-             ) t
+             SELECT jsonb_agg(row_to_json(t) ORDER BY t.slot_start_at, t.id)
+             FROM (${UPCOMING_BOOKINGS_SQL}) t
            ), '[]'::jsonb),
            'agentProposals', COALESCE((
              SELECT jsonb_agg(row_to_json(t))
