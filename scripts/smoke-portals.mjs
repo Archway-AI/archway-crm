@@ -203,7 +203,11 @@ try {
   assert.equal(bookEmbedRes.headers.get('x-frame-options'), null);
   assert.ok(String(bookEmbedRes.headers.get('content-security-policy') ?? '').includes('frame-ancestors'));
   const bookEmbedHtml = await bookEmbedRes.text();
-  assert.match(bookEmbedHtml, /<select name="timezone".*value="America\/New_York" selected.*value="America\/Chicago".*value="America\/Los_Angeles".*value="UTC"/s);
+  const invitationZone = bookEmbedHtml.match(/<select\b[^>]*\sname="timezone"[^>]*>.*?<\/select>/s)?.[0];
+  assert.ok(invitationZone, 'Missing invitation time zone selector');
+  assert.match(bookEmbedHtml, /<label\b[^>]*\sfor="invitation-zone"[^>]*>Time zone for the invitation<\/label>/);
+  assert.match(invitationZone, /<select\b[^>]*\sid="invitation-zone"/);
+  assert.match(invitationZone, /<option\b[^>]*value="America\/New_York" selected.*value="America\/Chicago".*value="America\/Los_Angeles".*value="UTC"/s);
   assert.ok(bookEmbedHtml.includes('data-embed="true"'));
   assert.ok(bookEmbedHtml.includes('value="Maya Chen"'));
   assert.ok(bookEmbedHtml.includes('value="maya@northstar.io"'));
