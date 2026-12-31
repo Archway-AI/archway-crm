@@ -1,7 +1,7 @@
 # Phase 3 Verification Evidence — Temporal Workers, Cadences, Deploy Kit, Seed CLI & Estate Contracts
 
 Date: 2026-12-22
-Repository: `/Users/archwayai/Projects/archwayai/archway-crm`
+Repository: `Archway-AI/archway-crm`
 
 ## Scope Delivered
 

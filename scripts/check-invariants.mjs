@@ -56,6 +56,11 @@ const ALLOWED_SPDX_EXCEPTIONS = new Set([
 const MONEY_COL_RE =
   /(?:^|_)(?:amount|price|cost|fee|total|subtotal|discount|tax|revenue|arr|mrr|quota|budget|balance|cents)(?:$|_)/i;
 
+const LOCAL_WORKSTATION_PATH_RE = new RegExp(
+  '(?:file:///' + 'Users/|(?:^|[^A-Za-z0-9._/-])/' + 'Users/)',
+);
+const LOCAL_PATH_SKIP_DIRS = new Set(['node_modules', 'target', '.git', '.next', 'dist', '.astro']);
+
 function tokenizeSpdx(expr, { allowCargoSlash = false } = {}) {
   const tokens = [];
   let i = 0;
@@ -202,6 +207,52 @@ export function checkNoEnterpriseDirs(root = ROOT) {
         errors.push(`[oss-only] Forbidden enterprise directory ${path.relative(root, full)}. Keep all code Apache-2.0 open source.`);
       } else {
         stack.push(full);
+      }
+    }
+  }
+  return errors;
+}
+
+function collectLocalPathCandidateFiles(root) {
+  if (existsSync(path.join(root, '.git'))) {
+    const raw = execFileSync('git', ['ls-files', '-z'], {
+      cwd: root,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    return raw.split('\0').filter(Boolean);
+  }
+  const files = [];
+  const stack = [root];
+  while (stack.length) {
+    const dir = stack.pop();
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (LOCAL_PATH_SKIP_DIRS.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile()) {
+        files.push(path.relative(root, full).split(path.sep).join('/'));
+      }
+    }
+  }
+  return files.sort();
+}
+
+export function checkNoLocalWorkstationPaths(root = ROOT) {
+  const errors = [];
+  for (const relPath of collectLocalPathCandidateFiles(root)) {
+    const full = path.join(root, relPath);
+    const stat = statSync(full, { throwIfNoEntry: false });
+    if (!stat?.isFile()) continue;
+    const buf = readFileSync(full);
+    if (buf.includes(0)) continue;
+    const lines = buf.toString('utf8').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      if (LOCAL_WORKSTATION_PATH_RE.test(lines[i])) {
+        errors.push(
+          `[no-local-paths] ${relPath}:${i + 1} contains a local workstation path. Use a relative repository link or neutral reference instead.`,
+        );
       }
     }
   }
@@ -478,6 +529,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const rust = skipCargo ? { count: null, errors: [] } : checkRustLicenses(rootArg);
   const allErrors = [
     ...checkNoEnterpriseDirs(rootArg),
+    ...checkNoLocalWorkstationPaths(rootArg),
     ...checkSqlMultiTenancyAndCredentials(sqlDirArg),
     ...checkAgentPackIntegrity(rootArg),
     ...npm.errors,
@@ -488,5 +540,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.exit(1);
   }
   const rustSummary = rust.count === null ? 'Rust license audit skipped (cargo not on PATH; set CRM_REQUIRE_CARGO=1 to require)' : `${rust.count} Rust crates`;
-  console.log(`Invariants OK: SQL FORCE RLS + frozen migrations + role checks, 0 enterprise dirs, ${npm.count} npm packages, ${rustSummary}.`);
+  console.log(`Invariants OK: SQL FORCE RLS + frozen migrations + role checks, 0 enterprise dirs, 0 local paths, ${npm.count} npm packages, ${rustSummary}.`);
 }

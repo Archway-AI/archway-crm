@@ -22,7 +22,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     },
     servers: [
       { url: serverUrl, description: 'Archway CRM API' },
-      { url: 'http://127.0.0.1:4100', description: 'Local standalone development' },
+      { url: 'http://127.0.0.1:4201', description: 'Local standalone development' },
     ],
     components: {
       securitySchemes: {
