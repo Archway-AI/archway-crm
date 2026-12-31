@@ -2147,6 +2147,20 @@ export class CrmV23Repository {
     return res.rows;
   }
 
+  /** Take the three most recently corrected briefs, even if newer ones have no feedback. */
+  async listMeetingPrepCorrections(ctx: ActorContext, objectSlug: string, recordId: string): Promise<MeetingPrepCorrection[]> {
+    const res = await withOrgReadQuery<Pick<MeetingPrepRow, 'user_corrections_json'>>(
+      this.pool,
+      ctx.orgId,
+      `SELECT user_corrections_json FROM public.crm_meeting_preps
+       WHERE object_slug = $1 AND record_id = $2 AND user_corrections_json <> '[]'::jsonb
+       ORDER BY user_corrections_json -> -1 ->> 'created_at' DESC NULLS LAST, updated_at DESC, id
+       LIMIT 3`,
+      [objectSlug, requiredUuid(recordId, 'INVALID_MEETING_PREP', 'record_id')],
+    );
+    return res.rows.flatMap((row) => row.user_corrections_json);
+  }
+
   async getMeetingPrep(ctx: ActorContext, id: string): Promise<MeetingPrepRow | null> {
     if (!UUID_RE.test(id)) return null;
     const res = await withOrgReadQuery<MeetingPrepRow>(

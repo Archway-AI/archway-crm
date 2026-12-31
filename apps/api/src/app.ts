@@ -2158,8 +2158,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const title =
       input.title?.trim() ||
       `Meeting Prep: ${String(rec.title ?? rec.name ?? (`${String(rec.first_name ?? '')} ${String(rec.last_name ?? '')}`.trim() || input.record_id))}`;
-    const [existingPreps, kbPacket, recMemories, companyMemories] = await Promise.all([
-      v23.listMeetingPreps(ctx, { object_slug: input.object_slug, record_id: input.record_id, limit: 3 }).catch(() => []),
+    const [priorCorrections, kbPacket, recMemories, companyMemories] = await Promise.all([
+      v23.listMeetingPrepCorrections(ctx, input.object_slug, input.record_id),
       kbBridge.getContextPacket(ctx, title, { limit: 4 }).catch(() => null),
       workspace
         .listAccountMemories(ctx, { objectSlug: input.object_slug, recordId: input.record_id })
@@ -2177,11 +2177,6 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ...(Array.isArray(recMemories) ? (recMemories as Array<Record<string, unknown>>) : []),
       ...(Array.isArray(companyMemories) ? (companyMemories as Array<Record<string, unknown>>) : []),
     ]);
-    const priorCorrections = existingPreps.flatMap((p) =>
-      Array.isArray(p.user_corrections_json)
-        ? p.user_corrections_json.map((c) => (typeof c === 'string' ? c : c.text)).filter(Boolean)
-        : [],
-    );
     const relatedPeople = (Array.isArray(rel.people) ? rel.people : []) as Array<Record<string, unknown>>;
     const rawDeals = (Array.isArray(rel.deals) ? rel.deals : []) as Array<Record<string, unknown>>;
     const dealRow = input.object_slug === 'deal' ? rec : (rawDeals[0] ?? null);
@@ -2239,7 +2234,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       knowledge: (kbPacket?.sources ?? []).map((s) => ({
         id: s.ref,
         title: s.title,
-        excerpt: kbPacket?.markdown?.slice(0, 400) || s.title,
+        excerpt: s.excerpt,
         kind: s.ref.startsWith('skills/') ? 'skill' : 'knowledge',
         status: 'active',
         href: null,
