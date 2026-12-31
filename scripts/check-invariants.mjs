@@ -6,12 +6,188 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const HARD_DISALLOWED_LICENSE = /\b(AGPL|GPL-[23]|SSPL|SUL|BSL-1\.1|ELv2|Commons-Clause)\b/i;
-const LGPL_LICENSE = /\bLGPL-[23]\b/i;
-const PERMISSIVE_LICENSE = /\b(MIT|Apache-2\.0|BSD-|ISC|0BSD|Unlicense|Zlib|Unicode-3\.0|MPL-2\.0|CDLA-Permissive|BSL-1\.0|CC0-1\.0|CC-BY-4\.0|BlueOak-1\.0\.0|Python-2\.0|WTFPL|Public Domain|OpenSSL|PostgreSQL|LLVM-exception)\b/i;
 const VERIFIED_MIT_LICENSE_FILE_SHA256 = new Map([
   ['zod-to-ts@1.2.0', '901eb546213d344758178277346c83df776b3566895c507a82ee36447c6662ba'],
 ]);
+
+const ALLOWED_SPDX_LICENSES = new Set([
+  'mit',
+  'mit-0',
+  'apache-2.0',
+  'bsd-1-clause',
+  'bsd-2-clause',
+  'bsd-2-clause-patent',
+  'bsd-3-clause',
+  'bsd-3-clause-clear',
+  'isc',
+  '0bsd',
+  'unlicense',
+  'zlib',
+  'unicode-3.0',
+  'unicode-dfs-2016',
+  'mpl-2.0',
+  'cdla-permissive-1.0',
+  'cdla-permissive-2.0',
+  'bsl-1.0',
+  'cc0-1.0',
+  'cc-by-4.0',
+  'blueoak-1.0.0',
+  'python-2.0',
+  'wtfpl',
+  'openssl',
+  'postgresql',
+]);
+
+const ALLOWED_LGPL_LICENSES = new Set([
+  'lgpl-2.1',
+  'lgpl-2.1-only',
+  'lgpl-2.1-or-later',
+  'lgpl-3.0',
+  'lgpl-3.0-only',
+  'lgpl-3.0-or-later',
+]);
+
+const ALLOWED_SPDX_EXCEPTIONS = new Set([
+  'llvm-exception',
+  'swift-exception',
+  'u-boot-exception-2.0',
+]);
+
+const MONEY_COL_RE =
+  /(?:^|_)(?:amount|price|cost|fee|total|subtotal|discount|tax|revenue|arr|mrr|quota|budget|balance|cents)(?:$|_)/i;
+
+function tokenizeSpdx(expr, { allowCargoSlash = false } = {}) {
+  const tokens = [];
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i += 1;
+      continue;
+    }
+    if (ch === '(') {
+      tokens.push({ type: 'LPAREN', value: '(' });
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      tokens.push({ type: 'RPAREN', value: ')' });
+      i += 1;
+      continue;
+    }
+    if (ch === '/') {
+      if (!allowCargoSlash) return null;
+      tokens.push({ type: 'OR', value: '/' });
+      i += 1;
+      continue;
+    }
+    if (/[A-Za-z0-9]/.test(ch)) {
+      const start = i;
+      while (i < expr.length && /[A-Za-z0-9.-]/.test(expr[i])) i += 1;
+      const base = expr.slice(start, i);
+      let hasPlus = false;
+      if (expr[i] === '+') {
+        hasPlus = true;
+        i += 1;
+        if (i < expr.length && /[A-Za-z0-9.+-]/.test(expr[i])) return null;
+      }
+      const upper = base.toUpperCase();
+      if (!hasPlus && (upper === 'AND' || upper === 'OR' || upper === 'WITH')) {
+        tokens.push({ type: upper, value: base });
+      } else {
+        tokens.push({ type: 'ID', value: base, hasPlus });
+      }
+      continue;
+    }
+    return null;
+  }
+  return tokens;
+}
+
+export function evaluateSpdxLicense(expression, { allowLgpl = false, allowCargoSlash = false } = {}) {
+  if (typeof expression !== 'string' || !expression.trim()) {
+    return { allowed: false, valid: false, reason: 'empty license expression' };
+  }
+  const normalized = expression.trim();
+  if (/^public\s+domain$/i.test(normalized)) {
+    return { allowed: true, valid: true };
+  }
+  const tokens = tokenizeSpdx(normalized, { allowCargoSlash });
+  if (!tokens || tokens.length === 0) {
+    return { allowed: false, valid: false, reason: 'invalid SPDX token syntax' };
+  }
+  let pos = 0;
+  let syntaxError = null;
+  const peek = () => tokens[pos];
+
+  function parseOr() {
+    let result = parseAnd();
+    while (!syntaxError && peek()?.type === 'OR') {
+      pos += 1;
+      const right = parseAnd();
+      result = result || right;
+    }
+    return result;
+  }
+
+  function parseAnd() {
+    let result = parseAtom();
+    while (!syntaxError && peek()?.type === 'AND') {
+      pos += 1;
+      const right = parseAtom();
+      result = result && right;
+    }
+    return result;
+  }
+
+  function parseAtom() {
+    const tok = peek();
+    if (!tok) {
+      syntaxError = 'unexpected end of SPDX expression';
+      return false;
+    }
+    if (tok.type === 'LPAREN') {
+      pos += 1;
+      const inner = parseOr();
+      if (syntaxError) return false;
+      if (peek()?.type !== 'RPAREN') {
+        syntaxError = 'unclosed parenthesis in SPDX expression';
+        return false;
+      }
+      pos += 1;
+      return inner;
+    }
+    if (tok.type !== 'ID') {
+      syntaxError = `unexpected token "${tok.value}"`;
+      return false;
+    }
+    pos += 1;
+    const baseKey = tok.value.toLowerCase();
+    const baseAllowed = ALLOWED_SPDX_LICENSES.has(baseKey) || (allowLgpl && ALLOWED_LGPL_LICENSES.has(baseKey));
+    if (peek()?.type === 'WITH') {
+      pos += 1;
+      const exc = peek();
+      if (!exc || exc.type !== 'ID' || exc.hasPlus) {
+        syntaxError = 'expected SPDX exception identifier after WITH';
+        return false;
+      }
+      pos += 1;
+      return baseAllowed && ALLOWED_SPDX_EXCEPTIONS.has(exc.value.toLowerCase());
+    }
+    return baseAllowed;
+  }
+
+  const allowed = parseOr();
+  if (syntaxError) return { allowed: false, valid: false, reason: syntaxError };
+  if (pos !== tokens.length) return { allowed: false, valid: false, reason: `unexpected trailing token "${tokens[pos].value}"` };
+  return { allowed, valid: true };
+}
+
+function stripSqlComments(sql) {
+  return sql
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/--[^\n]*/g, '');
+}
 
 export function checkNoEnterpriseDirs(root = ROOT) {
   const errors = [];
@@ -56,10 +232,38 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
     const seq = Number(prefix);
     if (seq <= prevSeq) {
       errors.push(`[sql-migrations] Migration sql/${file} is not strictly ascending after ${String(prevSeq).padStart(4, '0')}.`);
+    } else if (prevSeq > 0 && seq !== prevSeq + 1) {
+      errors.push(`[sql-migrations] Non-contiguous migration sql/${file}: expected ${String(prevSeq + 1).padStart(4, '0')}_<name>.sql after ${String(prevSeq).padStart(4, '0')}.`);
     }
     seenPrefixes.set(prefix, file);
     prevSeq = seq;
   }
+
+  // Frozen historical migration SHA-256 verification (prevents ledger checksum drift such as private 0026 edits).
+  const frozenPath = path.join(sqlDir, 'frozen-migrations.json');
+  if (existsSync(frozenPath)) {
+    let frozen;
+    try {
+      frozen = JSON.parse(readFileSync(frozenPath, 'utf8'));
+    } catch (err) {
+      errors.push(`[sql-frozen] Invalid sql/frozen-migrations.json: ${err instanceof Error ? err.message : String(err)}`);
+      frozen = null;
+    }
+    if (frozen && typeof frozen === 'object' && !Array.isArray(frozen)) {
+      for (const [filename, expectedDigest] of Object.entries(frozen)) {
+        const target = path.join(sqlDir, filename);
+        if (!existsSync(target)) {
+          errors.push(`[sql-frozen] Frozen historical migration sql/${filename} is missing. Restore it and add a new forward-only migration instead.`);
+          continue;
+        }
+        const actualDigest = createHash('sha256').update(readFileSync(target, 'utf8')).digest('hex');
+        if (actualDigest !== expectedDigest) {
+          errors.push(`[sql-frozen] Historical migration sql/${filename} was modified (expected ${expectedDigest}, got ${actualDigest}). Never edit frozen migrations listed in sql/frozen-migrations.json; add a new forward-only migration instead.`);
+        }
+      }
+    }
+  }
+
   const migrationAndRoleFiles = files.filter((f) => f !== 'schema.sql');
   const combined = migrationAndRoleFiles.map(f => readFileSync(path.join(sqlDir, f), 'utf8')).join('\n');
   const tables = new Set();
@@ -107,7 +311,11 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
   for (const file of migrationAndRoleFiles) {
     if (file === 'setup-app-role.sql' || file === 'setup-backup-role.sql') continue;
     const text = readFileSync(path.join(sqlDir, file), 'utf8');
-    for (const match of text.matchAll(/(?:CREATE\s+TABLE[\s\S]*?\([\s\S]*?\);|ALTER\s+TABLE[^;]*ADD\s+COLUMN[^;]*;)/gi)) {
+    const sqlNoComments = stripSqlComments(text);
+    const seqMatch = /^(\d{4})_/.exec(file);
+    const seqNum = seqMatch ? Number(seqMatch[1]) : 0;
+
+    for (const match of sqlNoComments.matchAll(/(?:CREATE\s+TABLE[\s\S]*?\([\s\S]*?\);|ALTER\s+TABLE[^;]*ADD\s+COLUMN[^;]*;)/gi)) {
       const ddl = match[0];
       if (/^CREATE\s+TABLE/i.test(ddl) && !/org_id\s+text\s+(?:NOT\s+NULL|PRIMARY\s+KEY)\s+CHECK\s*\(\s*org_id\s*~/i.test(ddl)) {
         errors.push(`[sql-org-check] sql/${file} defines a table without org_id regex CHECK constraint.`);
@@ -115,6 +323,47 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
       const bad = ddl.match(forbiddenColumn);
       if (bad && !new RegExp(`\\b${bad[1]}_(?:ref|hash|sha256)\\b`, 'i').test(ddl)) {
         errors.push(`[no-provider-creds] sql/${file} defines potential raw credential column "${bad[1]}". Store third-party credentials behind *_ref or *_hash columns only.`);
+      }
+      // Reject naive timestamp without time zone columns.
+      if (/\btimestamp(?:\s*\(\s*\d+\s*\))?\s+without\s+time\s+zone\b/i.test(ddl) || /\btimestamp\b(?!\s*(?:\(\s*\d+\s*\)\s*)?with\s+time\s+zone\b)(?!tz\b)/i.test(ddl)) {
+        errors.push(`[sql-timestamp] sql/${file} defines a naive timestamp column without time zone. Use timestamptz instead.`);
+      }
+      // Reject floating-point types on monetary columns.
+      for (const colDef of ddl.matchAll(/\b([a-z][a-z0-9_]*)\s+(real|double\s+precision|float4|float8)\b/gi)) {
+        if (MONEY_COL_RE.test(colDef[1])) {
+          errors.push(`[sql-money] sql/${file} defines monetary column "${colDef[1]}" with floating-point type "${colDef[2]}". Store integer minor units (bigint/integer) instead.`);
+        }
+      }
+    }
+
+    // Migrations >= 0020 must pin search_path and revoke PUBLIC on every SECURITY DEFINER function.
+    if (seqNum >= 20) {
+      for (const fnMatch of sqlNoComments.matchAll(/CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:public\.)?([a-z0-9_]+)\s*\(([^)]*)\)([\s\S]*?)\bAS\s+\$/gi)) {
+        const fnName = fnMatch[1];
+        const header = fnMatch[3];
+        if (!/\bSECURITY\s+DEFINER\b/i.test(header)) continue;
+        if (!/\bSET\s+search_path\s*=\s*pg_catalog\s*,\s*pg_temp\b/i.test(header)) {
+          errors.push(`[sql-definer] sql/${file} defines SECURITY DEFINER function public.${fnName} without SET search_path = pg_catalog, pg_temp.`);
+        }
+        const escapedFn = fnName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const revokeRe = new RegExp(`REVOKE\\s+ALL\\s+ON\\s+FUNCTION\\s+(?:public\\.)?${escapedFn}\\s*\\([^)]*\\)\\s+FROM\\s+PUBLIC`, 'i');
+        if (!revokeRe.test(sqlNoComments)) {
+          errors.push(`[sql-definer] sql/${file} defines SECURITY DEFINER function public.${fnName} without REVOKE ALL ON FUNCTION public.${fnName}(...) FROM PUBLIC.`);
+        }
+      }
+    }
+
+    // Forward migrations >= 0025 must use (SELECT public.archway_org_id()) and document every new crm_* table.
+    if (seqNum >= 25) {
+      if (/(?:CREATE|ALTER)\s+POLICY[\s\S]{0,400}current_setting\s*\(\s*'app\.org_id'/i.test(sqlNoComments)) {
+        errors.push(`[sql-rls-helper] sql/${file} uses raw current_setting('app.org_id', ...) in a policy. Use (SELECT public.archway_org_id()) for PG18 InitPlan optimization.`);
+      }
+      for (const tblMatch of sqlNoComments.matchAll(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?(crm_[a-z0-9_]+)/gi)) {
+        const tbl = tblMatch[1];
+        const escapedTbl = tbl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (!new RegExp(`COMMENT\\s+ON\\s+TABLE\\s+(?:public\\.)?${escapedTbl}\\s+IS\\s+'`, 'i').test(sqlNoComments)) {
+          errors.push(`[sql-comments] sql/${file} creates public.${tbl} without a COMMENT ON TABLE description.`);
+        }
       }
     }
   }
@@ -180,10 +429,9 @@ export function checkNpmLicenses(root = ROOT) {
   }
   for (const [pkg, lic] of seen) {
     if (!lic) { errors.push(`[npm-licenses] ${pkg} has no declared license.`); continue; }
-    const clauses = lic.split(/\s+OR\s+/i).map(c => c.replace(/[()]/g, '').trim());
-    const hasPermissive = clauses.some(c => !HARD_DISALLOWED_LICENSE.test(c) && !LGPL_LICENSE.test(c) && PERMISSIVE_LICENSE.test(c));
-    if (hasPermissive) continue;
-    if (pkg.startsWith('@img/sharp-libvips-') && LGPL_LICENSE.test(lic) && !HARD_DISALLOWED_LICENSE.test(lic)) continue;
+    const allowLgpl = pkg.startsWith('@img/sharp-libvips-');
+    const evalResult = evaluateSpdxLicense(lic, { allowLgpl });
+    if (evalResult.allowed) continue;
     errors.push(`[npm-licenses] ${pkg} uses disallowed license "${lic}". Replace with a permissive OSS dependency.`);
   }
   return { count: seen.size, errors };
@@ -208,9 +456,8 @@ export function checkRustLicenses(root = ROOT) {
       errors.push(`[rust-licenses] ${pkg.name}@${pkg.version} has no SPDX license expression.`);
       continue;
     }
-    const clauses = lic.split(/\s+OR\s+/i).map(c => c.replace(/[()]/g, '').trim());
-    const hasPermissive = clauses.some(c => !HARD_DISALLOWED_LICENSE.test(c) && !LGPL_LICENSE.test(c) && PERMISSIVE_LICENSE.test(c));
-    if (!hasPermissive) {
+    const evalResult = evaluateSpdxLicense(lic, { allowCargoSlash: true });
+    if (!evalResult.allowed) {
       errors.push(`[rust-licenses] ${pkg.name}@${pkg.version} uses disallowed license "${lic}".`);
     }
   }
@@ -218,12 +465,21 @@ export function checkRustLicenses(root = ROOT) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const npm = checkNpmLicenses();
-  const rust = checkRustLicenses();
+  const args = process.argv.slice(2);
+  const argVal = (flag) => {
+    const idx = args.indexOf(flag);
+    return idx >= 0 && idx + 1 < args.length ? path.resolve(args[idx + 1]) : undefined;
+  };
+  const rootArg = argVal('--root') ?? ROOT;
+  const sqlDirArg = argVal('--sql-dir') ?? path.join(rootArg, 'sql');
+  const skipCargo = args.includes('--skip-cargo');
+  const skipNpm = args.includes('--skip-npm');
+  const npm = skipNpm ? { count: 0, errors: [] } : checkNpmLicenses(rootArg);
+  const rust = skipCargo ? { count: null, errors: [] } : checkRustLicenses(rootArg);
   const allErrors = [
-    ...checkNoEnterpriseDirs(),
-    ...checkSqlMultiTenancyAndCredentials(),
-    ...checkAgentPackIntegrity(),
+    ...checkNoEnterpriseDirs(rootArg),
+    ...checkSqlMultiTenancyAndCredentials(sqlDirArg),
+    ...checkAgentPackIntegrity(rootArg),
     ...npm.errors,
     ...rust.errors,
   ];
@@ -232,5 +488,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.exit(1);
   }
   const rustSummary = rust.count === null ? 'Rust license audit skipped (cargo not on PATH; set CRM_REQUIRE_CARGO=1 to require)' : `${rust.count} Rust crates`;
-  console.log(`Invariants OK: SQL FORCE RLS + role checks, 0 enterprise dirs, ${npm.count} npm packages, ${rustSummary}.`);
+  console.log(`Invariants OK: SQL FORCE RLS + frozen migrations + role checks, 0 enterprise dirs, ${npm.count} npm packages, ${rustSummary}.`);
 }

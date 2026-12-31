@@ -55,7 +55,9 @@ jobs:
       - name: Verify repository invariants and Rust/npm license allowlist
         env:
           CRM_REQUIRE_CARGO: "1"
-        run: node scripts/check-invariants.mjs
+        run: |
+          node scripts/check-invariants.mjs
+          node --test scripts/check-invariants.test.mjs
 
   next-app:
     name: Next.js production build, checks and SSR

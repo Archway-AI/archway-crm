@@ -15,6 +15,7 @@
     "test:source-grep-ratchet": "node scripts/check-source-grep-tests.mjs",
     "test:source-grep-ratchet:unit": "node --test scripts/check-source-grep-tests.test.mjs",
     "check": "node scripts/check-invariants.mjs",
+    "check:test": "node --test scripts/check-invariants.test.mjs",
     "verify:estate": "node scripts/verify-estate-contracts.mjs",
     "smoke:app": "node scripts/smoke-ssr.mjs",
     "smoke:portals": "node scripts/smoke-portals.mjs",
