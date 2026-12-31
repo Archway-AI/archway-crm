@@ -428,7 +428,10 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
       assert.equal((await poll({ fixture: 0 })).messagesSynced, 1);
       assert.equal((await read('person', record.id)).consent_state, before);
       messages[0] = stop;
-      await assert.rejects(poll({ invalid: 1n }), TypeError);
+      const failed = await poll({ invalid: 1n });
+      assert.equal(failed.messagesSynced, 0);
+      assert.equal(failed.errors.length, 1);
+      assert.match(failed.errors[0].error, /BigInt|serialize/i);
       assert.equal((await read('person', record.id)).consent_state, before, 'failed cursor rolls back withdrawal');
       const polls = await Promise.all([poll(), poll()]);
       assert.equal(polls.reduce((n, r) => n + r.messagesSynced, 0), 1);

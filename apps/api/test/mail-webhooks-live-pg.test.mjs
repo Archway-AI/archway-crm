@@ -420,6 +420,57 @@ test(
     );
     assert.deepEqual(bounceCounts.rows[0], { track_n: 1, audit_n: 1 });
 
+    // Multi-recipient bounce for a second recipient on the same email_id records its own tracking + audit row, then deduplicates on retry
+    const secondBouncedPerson = await api('POST', '/v1/objects/person/records', {
+      first_name: 'BounceTwo',
+      email: 'bounce-user-2@acme.example',
+    });
+    assert.equal(secondBouncedPerson.status, 201);
+    const secondBounceBody = JSON.stringify({
+      type: 'email.bounced',
+      data: {
+        email_id: 're_email_bounce_1',
+        to: ['bounce-user-2@acme.example'],
+        bounce: { type: 'Permanent', message: '550 5.1.1 Mailbox unavailable' },
+        tags: [
+          { name: 'org_id', value: orgId },
+          { name: 'template_slug', value: 'bounce_test_seq' },
+        ],
+      },
+    });
+    const secondBounceRes = await app.request('/v1/mail/webhooks/resend', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...signSvix(secondBounceBody, resendSecret) },
+      body: secondBounceBody,
+    });
+    assert.equal(secondBounceRes.status, 200);
+    assert.equal((await secondBounceRes.json()).deduplicated, false);
+
+    const secondBounceRetryRes = await app.request('/v1/mail/webhooks/resend', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...signSvix(secondBounceBody, resendSecret) },
+      body: secondBounceBody,
+    });
+    assert.equal(secondBounceRetryRes.status, 200);
+    assert.equal((await secondBounceRetryRes.json()).deduplicated, true);
+
+    const multiBounceCounts = await withOrgReadQuery(
+      appPool,
+      orgId,
+      `SELECT
+         (SELECT count(*)::int FROM public.crm_email_tracking_events WHERE org_id = $1 AND message_ref = 're_email_bounce_1' AND event_type = 'bounce') AS total_track_n,
+         (SELECT count(*)::int FROM public.crm_email_tracking_events WHERE org_id = $1 AND message_ref = 're_email_bounce_1' AND event_type = 'bounce' AND recipient_email = 'bounce-user-2@acme.example') AS second_track_n,
+         (SELECT count(*)::int FROM public.crm_audit_events WHERE org_id = $1 AND record_id = $2 AND action = 'person.email_bounced') AS first_audit_n,
+         (SELECT count(*)::int FROM public.crm_audit_events WHERE org_id = $1 AND record_id = $3 AND action = 'person.email_bounced') AS second_audit_n`,
+      [orgId, bouncedPerson.json.record.id, secondBouncedPerson.json.record.id],
+    );
+    assert.deepEqual(multiBounceCounts.rows[0], {
+      total_track_n: 2,
+      second_track_n: 1,
+      first_audit_n: 1,
+      second_audit_n: 1,
+    });
+
     // Valid Svix email.bounced resolving org_id strictly from HMAC-verified signed reply_to when tags omit org_id
     const replySignedPerson = await api('POST', '/v1/objects/person/records', {
       first_name: 'SignedReply',

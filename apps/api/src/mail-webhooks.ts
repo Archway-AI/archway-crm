@@ -383,16 +383,26 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
       const trackingEventType = isComplaint ? 'unsubscribe' : 'bounce';
       const trackingAgent = isComplaint ? 'resend_complaint' : 'resend_bounce';
       await client.query(
-        `SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2 || ':' || $3, 0))`,
-        [orgId, messageRef, trackingEventType],
+        `SELECT pg_advisory_xact_lock(lock_id)
+         FROM (
+           SELECT DISTINCT hashtextextended($1 || ':' || $2 || ':' || $3 || ':' || recipient, 0) AS lock_id
+           FROM unnest($4::text[]) AS recipient
+           ORDER BY lock_id
+         ) keys`,
+        [orgId, messageRef, trackingEventType, recipientEmails],
       );
-      const existingTracking = await client.query<{ id: string }>(
-        `SELECT id FROM public.crm_email_tracking_events
-         WHERE org_id = $1 AND message_ref = $2 AND event_type = $3
-         LIMIT 1`,
-        [orgId, messageRef, trackingEventType],
+      const existingTracking = await client.query<{ recipient_email: string }>(
+        `SELECT DISTINCT lower(recipient_email) AS recipient_email
+         FROM public.crm_email_tracking_events
+         WHERE org_id = $1
+           AND message_ref = $2
+           AND event_type = $3
+           AND lower(recipient_email) = ANY($4::text[])`,
+        [orgId, messageRef, trackingEventType, recipientEmails],
       );
-      const deduplicated = existingTracking.rows.length > 0;
+      const seenRecipients = new Set(existingTracking.rows.map((r) => r.recipient_email));
+      const newRecipients = recipientEmails.filter((email) => !seenRecipients.has(email));
+      const deduplicated = newRecipients.length === 0;
 
       const peopleRes = await client.query<{ id: string; primary_email_norm: string }>(
         `SELECT id, primary_email_norm
@@ -402,6 +412,9 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
       );
       const personByEmail = new Map(peopleRes.rows.map((p) => [p.primary_email_norm.toLowerCase(), p.id]));
       const personIds = peopleRes.rows.map((p) => p.id);
+      const newPersonIds = peopleRes.rows
+        .filter((p) => !seenRecipients.has(p.primary_email_norm.toLowerCase()))
+        .map((p) => p.id);
 
       let pausedCadenceIds: string[] = [];
       if (personIds.length > 0) {
@@ -444,7 +457,7 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
         );
         pausedCadenceIds = cadenceRes.rows.map((r) => r.id);
 
-        if (!deduplicated) {
+        if (newPersonIds.length > 0) {
           const auditAction = isComplaint ? 'person.email_complained' : 'person.email_bounced';
           const auditPayload = JSON.stringify({
             event_type: eventType,
@@ -459,12 +472,12 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
                (org_id, actor_kind, actor_id, source_kind, object_slug, record_id, action, field_changes_json)
              SELECT $1, 'sync', 'resend_webhook', 'sync', 'person', u.person_id, $3, $4::jsonb
              FROM unnest($2::uuid[]) AS u(person_id)`,
-            [orgId, personIds, auditAction, auditPayload],
+            [orgId, newPersonIds, auditAction, auditPayload],
           );
         }
       }
 
-      if (!deduplicated) {
+      if (newRecipients.length > 0) {
         await client.query(
           `INSERT INTO public.crm_email_tracking_events (
              org_id, message_ref, template_slug, variant_key,
@@ -484,21 +497,21 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
             variantKey,
             trackingEventType,
             trackingAgent,
-            recipientEmails,
-            recipientEmails.map((email) => personByEmail.get(email) ?? null),
+            newRecipients,
+            newRecipients.map((email) => personByEmail.get(email) ?? null),
           ],
         );
       }
 
-      return { personIds, pausedCadenceIds, deduplicated };
+      return { personIds, newPersonIds, newRecipients, pausedCadenceIds, deduplicated };
     });
 
     if (deps.emitEvent && !outcome.deduplicated) {
       await deps
         .emitEvent(orgId, isComplaint ? 'crm_email_complained' : 'crm_email_bounced', {
           email_id: messageRef,
-          recipients: recipientEmails,
-          person_ids: outcome.personIds,
+          recipients: outcome.newRecipients,
+          person_ids: outcome.newPersonIds,
           paused_cadence_ids: outcome.pausedCadenceIds,
           reason: reasonDetail,
           occurred_at: nowIso,
