@@ -1148,6 +1148,76 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
+  if (joined === 'config' && req.method === 'GET') {
+    const previewPack = {
+      schema: 'archway.crm.config.v1',
+      schema_version: '1',
+      resources: {
+        objects: DEMO_METADATA.objects.map((o) => ({
+          slug: o.slug,
+          singular_name: o.singular_name,
+          plural_name: o.plural_name,
+          kind: o.kind,
+          fields: (o.fields ?? []).map((f) => ({
+            slug: f.slug,
+            label: f.label,
+            field_type: f.field_type,
+            is_required: Boolean(f.is_required),
+            is_unique: Boolean(f.is_unique),
+            is_indexed: Boolean(f.is_indexed),
+            pii_class: 'none',
+          })),
+          validation_rules: [],
+        })),
+        relations: DEMO_METADATA.relations.map((r) => ({
+          slug: r.slug,
+          source_object: r.source_object_slug,
+          target_object: r.target_object_slug,
+          cardinality: r.cardinality,
+          roles: r.role_enum_json,
+        })),
+        pipelines: DEMO_METADATA.pipelines.map((p) => ({
+          slug: p.slug,
+          name: p.name,
+          is_default: Boolean(p.is_default),
+          stages: p.stages.map((s) => ({
+            slug: s.slug,
+            name: s.name,
+            position: s.position,
+            probability_bps: s.probability_bps,
+            stage_category: s.stage_category,
+            ...(s.rotting_days != null ? { rotting_days: s.rotting_days } : {}),
+            ...(s.stage_gate_json && Object.keys(s.stage_gate_json).length > 0 ? { stage_gate: s.stage_gate_json } : {}),
+          })),
+        })),
+        views: DEMO_METADATA.views.map((v) => ({
+          slug: String(v.slug),
+          name: String(v.name),
+          object_slug: String(v.object_slug),
+          view_type: String(v.view_type ?? 'table'),
+          ...(v.filter_ast_json ? { filter_ast: v.filter_ast_json } : {}),
+          visibility: String(v.visibility ?? 'workspace'),
+        })),
+        lists: DEMO_METADATA.lists.map((l) => ({
+          slug: l.slug,
+          name: l.name,
+          target_object: l.target_object_slug,
+        })),
+        teams: [],
+        mail_transports: [],
+      },
+    };
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      config: {
+        revision: 'cfg_preview',
+        content_sha256: `sha256:${'0'.repeat(64)}`,
+        pack: previewPack,
+      },
+    });
+  }
+
   if (joined === 'config' && req.method === 'PUT') {
     return NextResponse.json({
       ok: true,

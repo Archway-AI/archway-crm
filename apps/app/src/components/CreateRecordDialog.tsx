@@ -680,6 +680,8 @@ export function CreateRecordDialog({
           setTypesOpen(false);
           if (value === slug || !confirmSwitch()) return;
           setSlug(value);
+          setCustomValues({});
+          setCustomDisplayName('');
           setError(null);
         };
         return <div className="crm-panel-buttons">

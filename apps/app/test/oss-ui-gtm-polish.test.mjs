@@ -82,6 +82,8 @@ const {
   shiftQuarter,
 } = require('../src/lib/quarters.ts');
 const {
+  buildCustomObjectValuesPatch,
+  buildStandardCustomFieldsPatch,
   extractFieldSelectOptions,
   getEditableCustomFields,
   initCustomFieldStrings,
@@ -92,7 +94,21 @@ const {
   autoMapCsvHeaders,
   formatMigrateImportSummary,
   getCsvTargetFields,
+  getUniqueCustomFields,
+  resolveCsvUniqueField,
 } = require('../src/lib/csv-import.ts');
+const {
+  applyMergedConfigPack,
+  canRequireCustomField,
+  mergeCustomObjectIntoPack,
+  mergeFieldIntoPack,
+  mergeListIntoPack,
+} = require('../src/lib/config-pack-merge.ts');
+const {
+  assertFieldWriteAllowed,
+  crmConfigPackSchema,
+  resolveEffectiveRolePolicy,
+} = require('@archwayai/crm-contracts');
 const { CreateRecordDialog } = require('../src/components/CreateRecordDialog.tsx');
 const { EditRecordDialog } = require('../src/components/EditRecordDialog.tsx');
 const { Record360View } = require('../src/components/Record360View.tsx');
@@ -290,28 +306,69 @@ describe('CSV import migrate formatting and custom object support', () => {
     assert.equal(formatMigrateImportSummary(null, 'company', 1), null);
   });
 
-  it('supports custom object target fields and renders CsvImportWizardDialog for custom objects', () => {
+  it('supports custom object target fields, unique field selection, and no-unique-field guard in CsvImportWizardDialog', () => {
+    const uniqueCustomFields = [
+      { slug: 'contract_code', label: 'Contract Code', is_unique: true, is_required: true },
+      { slug: 'external_ref', label: 'External Ref', is_unique: true },
+      { slug: 'plan_name', label: 'Plan Name', is_unique: false },
+    ];
+    assert.deepEqual(
+      getUniqueCustomFields(uniqueCustomFields).map((f) => f.slug),
+      ['contract_code', 'external_ref'],
+    );
+    assert.equal(resolveCsvUniqueField('company'), 'domain_norm');
+    assert.equal(resolveCsvUniqueField('person'), 'primary_email_norm');
+    assert.equal(resolveCsvUniqueField('deal'), 'title');
+    assert.equal(resolveCsvUniqueField('subscription', uniqueCustomFields), 'contract_code');
+    assert.equal(resolveCsvUniqueField('subscription', uniqueCustomFields, 'external_ref'), 'external_ref');
+    assert.equal(resolveCsvUniqueField('subscription', uniqueCustomFields, 'plan_name'), 'contract_code');
+    assert.equal(resolveCsvUniqueField('subscription', [{ slug: 'plan_name', label: 'Plan Name' }]), null);
+
     const fields = getCsvTargetFields('subscription', [{ slug: 'plan_name', label: 'Plan Name' }]);
     assert.deepEqual(
       fields.map((f) => f.slug),
       ['name', 'plan_name'],
     );
-    const mapped = autoMapCsvHeaders(['Display Name', 'Plan Name'], 'subscription', [
-      { slug: 'plan_name', label: 'Plan Name' },
-    ]);
-    assert.deepEqual(mapped, { 'Display Name': 'name', 'Plan Name': 'plan_name' });
+    const uniqueTargetFields = getCsvTargetFields('subscription', uniqueCustomFields, 'contract_code');
+    assert.equal(
+      uniqueTargetFields.find((f) => f.slug === 'contract_code')?.label,
+      'Contract Code (used to match records)',
+    );
+    const mapped = autoMapCsvHeaders(['Display Name', 'Contract Code', 'Plan Name'], 'subscription', uniqueCustomFields);
+    assert.deepEqual(mapped, {
+      'Display Name': 'name',
+      'Contract Code': 'contract_code',
+      'Plan Name': 'plan_name',
+    });
 
-    const html = renderToStaticMarkup(
+    const withUniqueHtml = renderToStaticMarkup(
       createElement(CsvImportWizardDialog, {
         open: true,
         objectSlug: 'subscription',
         objectLabel: 'Subscriptions',
-        customFields: [{ slug: 'plan_name', label: 'Plan Name' }],
+        customFields: uniqueCustomFields,
         onClose: () => {},
         onImported: () => {},
       }),
     );
-    assert.match(html, /Import subscriptions/);
+    assert.match(withUniqueHtml, /Import subscriptions/);
+    assert.match(withUniqueHtml, /Unique field for matching/);
+    assert.match(withUniqueHtml, /Contract Code \(contract_code\)/);
+    assert.doesNotMatch(withUniqueHtml, /Add a unique field in Studio/);
+
+    const withoutUniqueHtml = renderToStaticMarkup(
+      createElement(CsvImportWizardDialog, {
+        open: true,
+        objectSlug: 'subscription',
+        objectLabel: 'Subscriptions',
+        customFields: [{ slug: 'plan_name', label: 'Plan Name', is_unique: false }],
+        onClose: () => {},
+        onImported: () => {},
+      }),
+    );
+    assert.match(withoutUniqueHtml, /role="alert"/);
+    assert.match(withoutUniqueHtml, /Add a unique field in Studio/);
+    assert.match(withoutUniqueHtml, /<button\b[^>]*disabled[^>]*>Next<\/button>/);
   });
 });
 
@@ -427,6 +484,29 @@ describe('Inbox standalone compose, Directory lists + Load more, Governance sect
     assert.doesNotMatch(composeBtn, /\sdisabled(?:=|\s|>)/);
     assert.doesNotMatch(html, /Mailboxes could not load/);
     assert.doesNotMatch(html, /post_sample_followup|wholesale tasting kit/i);
+
+    const inactiveMailboxHtml = renderToStaticMarkup(
+      createElement(InboxWorkspace, {
+        initialData: {
+          ok: true,
+          threads: [],
+          templates: [],
+          cadences: [],
+          mailboxes: [
+            { id: 'mb_bcc', email_address: 'bcc@acme.io', provider: 'bcc', status: 'active' },
+            { id: 'mb_err', email_address: 'broken@acme.io', provider: 'gmail', status: 'error' },
+            { id: 'mb_paused', email_address: 'paused@acme.io', provider: 'outlook', status: 'disconnected' },
+          ],
+          people: [],
+          deals: [],
+          sequence_templates: [],
+          integrations: { mail_transport: {} },
+        },
+      }),
+    );
+    const disabledComposeBtn = inactiveMailboxHtml.match(/<button\b[^>]*>Compose email<\/button>/)?.[0] ?? '';
+    assert.ok(disabledComposeBtn, 'Compose email button missing for inactive mailboxes');
+    assert.match(disabledComposeBtn, /\sdisabled(?:=|\s|>)/);
 
     const quoteHtml = renderToStaticMarkup(
       createElement(CpqQuoteBuilder, {
@@ -587,8 +667,382 @@ describe('CRM API proxy SSE streaming and header forwarding', () => {
       const delJson = await delRes.json();
       assert.equal(delJson.ok, true);
       assert.equal(delJson.removed, true);
+
+      const { GET } = require('../src/app/api/crm/[...path]/route.ts');
+      const cfgRes = await GET(
+        {
+          method: 'GET',
+          nextUrl: new URL('https://app.crm.example/api/crm/config'),
+          headers: new Headers(),
+          cookies: { get: () => undefined },
+        },
+        { params: Promise.resolve({ path: ['config'] }) },
+      );
+      assert.equal(cfgRes.status, 200);
+      const cfgJson = await cfgRes.json();
+      assert.equal(cfgJson.ok, true);
+      assert.equal(crmConfigPackSchema.safeParse(cfgJson.config.pack).success, true);
     } finally {
       if (prevBase !== undefined) process.env.CRM_API_URL = prevBase;
     }
+  });
+});
+
+describe('live-API regression guards: standard required fields, config pack merge, and EditRecordDialog custom_fields diff', () => {
+  const existingFullPack = {
+    schema: 'archway.crm.config.v1',
+    schema_version: '1',
+    pack_slug: 'acme_crm',
+    content_sha256: `sha256:${'a'.repeat(64)}`,
+    resources: {
+      objects: [
+        {
+          slug: 'company',
+          singular_name: 'Company',
+          plural_name: 'Companies',
+          kind: 'standard',
+          fields: [
+            {
+              slug: 'segment',
+              label: 'Segment',
+              field_type: 'select',
+              is_required: false,
+              is_unique: false,
+              is_indexed: true,
+              pii_class: 'none',
+              options: ['Enterprise', 'SMB'],
+            },
+          ],
+          validation_rules: [],
+        },
+        {
+          slug: 'contract',
+          singular_name: 'Contract',
+          plural_name: 'Contracts',
+          kind: 'custom',
+          fields: [
+            {
+              slug: 'contract_code',
+              label: 'Contract Code',
+              field_type: 'text',
+              is_required: true,
+              is_unique: true,
+              is_indexed: true,
+              pii_class: 'none',
+            },
+          ],
+          validation_rules: [],
+        },
+      ],
+      relations: [
+        {
+          slug: 'deal_buying_committee',
+          source_object: 'deal',
+          target_object: 'person',
+          cardinality: 'N:M',
+          roles: ['champion'],
+        },
+      ],
+      pipelines: [
+        {
+          slug: 'sales',
+          name: 'Sales',
+          is_default: true,
+          stages: [
+            {
+              slug: 'qualification',
+              name: 'Qualification',
+              position: 0,
+              probability_bps: 2000,
+              stage_category: 'open',
+            },
+          ],
+        },
+      ],
+      views: [
+        {
+          slug: 'all_companies',
+          name: 'All Companies',
+          object_slug: 'company',
+          view_type: 'table',
+          visibility: 'workspace',
+        },
+      ],
+      lists: [{ slug: 'vip', name: 'VIP Accounts', target_object: 'company' }],
+      teams: [{ slug: 'west', name: 'West Team' }],
+      mail_transports: [
+        {
+          provider: 'resend',
+          from_email: 'sales@acme.io',
+          credential_ref: { $secretRef: 'env:RESEND_API_KEY' },
+          allow_cold_outbound: false,
+        },
+      ],
+    },
+  };
+
+  it('prevents is_required=true and is_unique=true on standard objects while allowing them on custom objects', () => {
+    assert.equal(canRequireCustomField({ slug: 'company', kind: 'standard' }), false);
+    assert.equal(canRequireCustomField({ slug: 'person', kind: 'standard' }), false);
+    assert.equal(canRequireCustomField({ slug: 'deal', kind: 'standard' }), false);
+    assert.equal(canRequireCustomField({ slug: 'company', kind: 'custom' }), false);
+    assert.equal(canRequireCustomField({ slug: 'contract', kind: 'custom' }), true);
+
+    const stdMerged = mergeFieldIntoPack(
+      existingFullPack,
+      { slug: 'company', singular_name: 'Company', plural_name: 'Companies', kind: 'standard' },
+      {
+        slug: 'tier',
+        label: 'Tier',
+        field_type: 'text',
+        is_required: true,
+        is_unique: true,
+        is_indexed: true,
+        pii_class: 'none',
+      },
+    );
+    assert.equal(stdMerged.ok, true);
+    assert.equal(crmConfigPackSchema.safeParse(stdMerged.pack).success, true);
+    const companyObj = stdMerged.pack.resources.objects.find((o) => o.slug === 'company');
+    const addedStd = companyObj.fields.find((f) => f.slug === 'tier');
+    assert.equal(addedStd.is_required, false);
+    assert.equal(addedStd.is_unique, false);
+    assert.equal(companyObj.fields.length, 2, 'must preserve existing company fields');
+
+    const customMerged = mergeFieldIntoPack(
+      existingFullPack,
+      { slug: 'contract', singular_name: 'Contract', plural_name: 'Contracts', kind: 'custom' },
+      {
+        slug: 'external_id',
+        label: 'External ID',
+        field_type: 'text',
+        is_required: true,
+        is_unique: true,
+        is_indexed: true,
+        pii_class: 'none',
+      },
+    );
+    assert.equal(customMerged.ok, true);
+    assert.equal(crmConfigPackSchema.safeParse(customMerged.pack).success, true);
+    const contractObj = customMerged.pack.resources.objects.find((o) => o.slug === 'contract');
+    const addedCustom = contractObj.fields.find((f) => f.slug === 'external_id');
+    assert.equal(addedCustom.is_required, true);
+    assert.equal(addedCustom.is_unique, true);
+    assert.equal(contractObj.fields.length, 2);
+  });
+
+  it('fetches GET /api/crm/config, strips content_sha256, preserves all resources on PUT, and aborts on GET failure', async () => {
+    const calls = [];
+    const mockFetch = async (url, init = {}) => {
+      calls.push({ url, method: init.method ?? 'GET', body: init.body ? JSON.parse(init.body) : null });
+      if ((init.method ?? 'GET') === 'GET') {
+        return new Response(
+          JSON.stringify({ ok: true, config: { revision: 'cfg_rev_1', pack: existingFullPack } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, planHash: 'sha256:plan' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const listRes = await applyMergedConfigPack({
+      mutate: (pack) =>
+        mergeListIntoPack(pack, { slug: 'q2_targets', name: 'Q2 Targets', target_object: 'company' }),
+      readFetch: mockFetch,
+      writeFetch: mockFetch,
+    });
+    assert.equal(listRes.ok, true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].method, 'GET');
+    assert.equal(calls[1].method, 'PUT');
+    assert.equal(calls[1].body.expectedRevision, 'cfg_rev_1');
+    assert.equal(calls[1].body.dryRun, false);
+    assert.equal(calls[1].body.prune, false);
+    const sentPack = calls[1].body.pack;
+    assert.equal('content_sha256' in sentPack, false);
+    assert.equal(crmConfigPackSchema.safeParse(sentPack).success, true);
+    assert.equal(sentPack.resources.objects.length, 2);
+    assert.equal(sentPack.resources.relations.length, 1);
+    assert.equal(sentPack.resources.pipelines.length, 1);
+    assert.equal(sentPack.resources.views.length, 1);
+    assert.equal(sentPack.resources.teams.length, 1);
+    assert.equal(sentPack.resources.mail_transports.length, 1);
+    assert.deepEqual(
+      sentPack.resources.lists.map((l) => l.slug),
+      ['vip', 'q2_targets'],
+    );
+
+    const objMerged = mergeCustomObjectIntoPack(existingFullPack, {
+      slug: 'asset',
+      singular_name: 'Asset',
+      plural_name: 'Assets',
+      kind: 'custom',
+      fields: [
+        {
+          slug: 'name',
+          label: 'Name',
+          field_type: 'text',
+          is_required: true,
+          is_unique: false,
+          is_indexed: true,
+          pii_class: 'none',
+        },
+      ],
+      validation_rules: [],
+    });
+    assert.equal(objMerged.ok, true);
+    assert.equal(objMerged.pack.resources.lists.length, 1);
+    assert.equal(objMerged.pack.resources.pipelines.length, 1);
+    assert.equal(objMerged.pack.resources.objects.length, 3);
+    assert.equal(crmConfigPackSchema.safeParse(objMerged.pack).success, true);
+
+    let putAttempted = false;
+    const failingGet = async (_url, init = {}) => {
+      if ((init.method ?? 'GET') === 'PUT') putAttempted = true;
+      return new Response(JSON.stringify({ ok: false, error: { message: 'Upstream 503' } }), {
+        status: 503,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    const failed = await applyMergedConfigPack({
+      mutate: (pack) =>
+        mergeListIntoPack(pack, { slug: 'never_written', name: 'Never', target_object: 'company' }),
+      readFetch: failingGet,
+      writeFetch: failingGet,
+    });
+    assert.equal(failed.ok, false);
+    assert.equal(putAttempted, false, 'must never PUT when GET /api/crm/config fails');
+  });
+
+  it('omits custom_fields on unrelated edits and never echoes readonly attribution keys on custom-field edits', () => {
+    const editableFields = [
+      { slug: 'persona_tier', label: 'Persona Tier', field_type: 'select', options: ['Champion', 'Exec'] },
+      { slug: 'target_budget', label: 'Target Budget', field_type: 'money' },
+      { slug: 'renewal_date', label: 'Renewal Date', field_type: 'date' },
+    ];
+    const existingCustomFields = {
+      origin_bucket: 'demo_or_early_access',
+      origin_captured_at: '2026-01-10T12:00:00Z',
+      first_seen_at: '2026-01-10T12:00:00Z',
+      capture_history: [{ bucket: 'demo_or_early_access', captured_at: '2026-01-10T12:00:00Z' }],
+      capture_event_count: 1,
+      distinct_bucket_count: 1,
+      last_seen_at: '2026-01-10T12:00:00Z',
+      latest_capture_bucket: 'demo_or_early_access',
+      secret_readonly: 'do_not_echo',
+      persona_tier: 'Champion',
+      target_budget: 75000,
+      renewal_date: '2027-03-01T00:00:00Z',
+      phone: '+1 415 555 0100',
+    };
+    const initialStrings = initCustomFieldStrings(editableFields, existingCustomFields);
+
+    // 1. Unrelated edit (e.g. changing first_name; no editable custom field changed)
+    const unchanged = buildStandardCustomFieldsPatch({
+      existingCustomFields,
+      editableFields,
+      initialValues: initialStrings,
+      currentValues: { ...initialStrings, target_budget: '750.00' },
+      extraFields: [
+        { key: 'phone', initial: '+1 415 555 0100', current: '+1 415 555 0100' },
+        { key: 'linkedin_url', initial: '', current: '' },
+      ],
+    });
+    assert.deepEqual(unchanged, { ok: true });
+    assert.equal('customFields' in unchanged, false);
+
+    // Verify the resulting PATCH passes RBAC when origin_bucket & secret_readonly are readonly
+    const policy = resolveEffectiveRolePolicy(
+      [
+        {
+          slug: 'restrict_origin',
+          base_role: 'rep',
+          assigned_actor_ids_json: ['rep_1'],
+          rules_json: {
+            person: {
+              readonly_fields: ['origin_bucket', 'origin_captured_at', 'first_seen_at', 'capture_history', 'secret_readonly'],
+            },
+          },
+        },
+      ],
+      'rep_1',
+      'rep',
+    );
+    assert.throws(
+      () => assertFieldWriteAllowed({ first_name: 'Ada', custom_fields: existingCustomFields }, policy, 'person'),
+      (err) => err?.code === 'RBAC_FIELD_FORBIDDEN',
+    );
+    const unrelatedPatch = {
+      first_name: 'Ada',
+      ...(unchanged.customFields !== undefined ? { custom_fields: unchanged.customFields } : {}),
+    };
+    assert.equal(assertFieldWriteAllowed(unrelatedPatch, policy, 'person').allowed, true);
+
+    // 2. Editing phone on a record with attribution + sibling custom fields:
+    // strips backend-preserved immutable attribution keys while preserving sibling custom fields
+    const { secret_readonly: _omittedSecret, ...cfWithAttribution } = existingCustomFields;
+    const phoneEdit = buildStandardCustomFieldsPatch({
+      existingCustomFields: cfWithAttribution,
+      editableFields,
+      initialValues: initialStrings,
+      currentValues: initialStrings,
+      extraFields: [
+        { key: 'phone', initial: '+1 415 555 0100', current: '+1 415 555 0199' },
+        { key: 'linkedin_url', initial: '', current: '' },
+      ],
+    });
+    assert.equal(phoneEdit.ok, true);
+    assert.equal(phoneEdit.customFields.phone, '+1 415 555 0199');
+    assert.equal(phoneEdit.customFields.persona_tier, 'Champion');
+    assert.equal(phoneEdit.customFields.target_budget, 75000);
+    assert.equal('origin_bucket' in phoneEdit.customFields, false);
+    assert.equal('origin_captured_at' in phoneEdit.customFields, false);
+    assert.equal('first_seen_at' in phoneEdit.customFields, false);
+    assert.equal('capture_history' in phoneEdit.customFields, false);
+    const phoneOnlyPolicy = resolveEffectiveRolePolicy(
+      [
+        {
+          slug: 'restrict_attr',
+          base_role: 'rep',
+          assigned_actor_ids_json: ['rep_1'],
+          rules_json: {
+            person: {
+              readonly_fields: ['origin_bucket', 'origin_captured_at', 'first_seen_at', 'capture_history'],
+            },
+          },
+        },
+      ],
+      'rep_1',
+      'rep',
+    );
+    assert.equal(
+      assertFieldWriteAllowed({ first_name: 'Ada', custom_fields: phoneEdit.customFields }, phoneOnlyPolicy, 'person').allowed,
+      true,
+    );
+
+    // 3. Custom object values_json diff emits ONLY changed keys (since repository.ts merges values_json)
+    const customObjFields = [
+      { slug: 'contract_code', label: 'Contract Code', field_type: 'text', is_required: true },
+      { slug: 'tier', label: 'Tier', field_type: 'text' },
+    ];
+    const customInitial = { contract_code: 'C-100', tier: 'Silver' };
+    assert.deepEqual(
+      buildCustomObjectValuesPatch({
+        editableFields: customObjFields,
+        initialValues: customInitial,
+        currentValues: { ...customInitial },
+      }),
+      { ok: true },
+    );
+    assert.deepEqual(
+      buildCustomObjectValuesPatch({
+        editableFields: customObjFields,
+        initialValues: customInitial,
+        currentValues: { contract_code: 'C-100', tier: 'Gold' },
+      }),
+      { ok: true, values: { tier: 'Gold' } },
+    );
   });
 });

@@ -11,10 +11,11 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { ownerChoices, ownerPatch, type OwnerEdit } from '@/lib/owner-display';
 import { formatCurrencyCents, formatWorkDate, formatHumanLabel, recordOwnerLabel } from '@/lib/format';
 import {
+  buildCustomObjectValuesPatch,
+  buildStandardCustomFieldsPatch,
   extractFieldSelectOptions,
   getEditableCustomFields,
   initCustomFieldStrings,
-  parseCustomFieldValues,
   type ObjectFieldMeta,
 } from '@/lib/record-custom-fields';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
@@ -394,38 +395,29 @@ export function EditRecordDialog({
 
     const existingCustomFields: Record<string, unknown> =
       record.custom_fields && typeof record.custom_fields === 'object' && !Array.isArray(record.custom_fields)
-        ? { ...(record.custom_fields as Record<string, unknown>) }
+        ? (record.custom_fields as Record<string, unknown>)
         : {};
-    const mergeStandardCustomFields = (
-      extraOverrides?: Record<string, string | null>,
-    ): { ok: true; customFields?: Record<string, unknown> } | { ok: false; error: string } => {
-      const parsedCustom = parseCustomFieldValues(customFields, customValues, { includeEmptyAsNull: true });
-      if (!parsedCustom.ok) return parsedCustom;
-      const hasEdits =
-        customFields.length > 0 || (extraOverrides && Object.keys(extraOverrides).length > 0);
-      if (!hasEdits) return { ok: true };
-      const merged: Record<string, unknown> = { ...existingCustomFields };
-      for (const [k, v] of Object.entries(parsedCustom.values)) {
-        if (v === null) delete merged[k];
-        else merged[k] = v;
-      }
-      if (extraOverrides) {
-        for (const [k, v] of Object.entries(extraOverrides)) {
-          if (v === null) delete merged[k];
-          else merged[k] = v;
-        }
-      }
-      return { ok: true, customFields: merged };
-    };
+    const initialCustomSource = isStandardObject
+      ? existingCustomFields
+      : ((record.values_json as Record<string, unknown> | undefined) ?? {});
+    const initialCustomStrings = initCustomFieldStrings(customFields, initialCustomSource);
+    const initialPhone = String(record.phone ?? record.phone_norm ?? existingCustomFields.phone ?? '');
+    const initialLinkedin = String(record.linkedin_url ?? existingCustomFields.linkedin_url ?? '');
 
     if (slug === 'person') {
       if (!firstName.trim() && !lastName.trim() && !email.trim()) {
         setError('Provide at least a name or work email.');
         return;
       }
-      const nextCf = mergeStandardCustomFields({
-        phone: phone.trim() || null,
-        linkedin_url: linkedinUrl.trim() || null,
+      const nextCf = buildStandardCustomFieldsPatch({
+        existingCustomFields,
+        editableFields: customFields,
+        initialValues: initialCustomStrings,
+        currentValues: customValues,
+        extraFields: [
+          { key: 'phone', initial: initialPhone, current: phone },
+          { key: 'linkedin_url', initial: initialLinkedin, current: linkedinUrl },
+        ],
       });
       if (!nextCf.ok) {
         setError(nextCf.error);
@@ -450,7 +442,12 @@ export function EditRecordDialog({
         setError(revenue.error);
         return;
       }
-      const nextCf = mergeStandardCustomFields();
+      const nextCf = buildStandardCustomFieldsPatch({
+        existingCustomFields,
+        editableFields: customFields,
+        initialValues: initialCustomStrings,
+        currentValues: customValues,
+      });
       if (!nextCf.ok) {
         setError(nextCf.error);
         return;
@@ -474,7 +471,12 @@ export function EditRecordDialog({
         setError(amount.error);
         return;
       }
-      const nextCf = mergeStandardCustomFields();
+      const nextCf = buildStandardCustomFieldsPatch({
+        existingCustomFields,
+        editableFields: customFields,
+        initialValues: initialCustomStrings,
+        currentValues: customValues,
+      });
       if (!nextCf.ok) {
         setError(nextCf.error);
         return;
@@ -494,14 +496,18 @@ export function EditRecordDialog({
         setError('Name is required.');
         return;
       }
-      const parsedCustom = parseCustomFieldValues(customFields, customValues, { includeEmptyAsNull: true });
-      if (!parsedCustom.ok) {
-        setError(parsedCustom.error);
+      const nextVals = buildCustomObjectValuesPatch({
+        editableFields: customFields,
+        initialValues: initialCustomStrings,
+        currentValues: customValues,
+      });
+      if (!nextVals.ok) {
+        setError(nextVals.error);
         return;
       }
       patch = {
         display_name: customDisplayName.trim(),
-        values_json: parsedCustom.values,
+        ...(nextVals.values !== undefined ? { values_json: nextVals.values } : {}),
       };
     }
 

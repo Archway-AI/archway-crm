@@ -1,5 +1,23 @@
+import { gtmOriginBucketSchema } from '@archwayai/crm-contracts';
 import { parseMoneyToCents } from './directory-inline-csv';
 import { formatHumanLabel } from './format';
+
+const RECOGNIZED_ORIGIN_BUCKETS: ReadonlySet<string> = new Set(gtmOriginBucketSchema.options);
+
+/**
+ * Attribution keys preserved monotonically by `packages/db/src/repository.ts`
+ * (`preserveImmutableOriginInCustomFields`). Never echo them back on edits.
+ */
+export const IMMUTABLE_ATTRIBUTION_KEYS: ReadonlySet<string> = new Set([
+  'origin_bucket',
+  'origin_captured_at',
+  'first_seen_at',
+  'capture_history',
+  'capture_event_count',
+  'distinct_bucket_count',
+  'last_seen_at',
+  'latest_capture_bucket',
+]);
 
 export type FieldOptionInput = { value: string; label?: string } | string;
 
@@ -179,4 +197,127 @@ export function parseSelectOptionsCsv(raw: string): string[] {
     out.push(trimmed);
   }
   return out;
+}
+
+function hasPreservedAttributionState(cf: Record<string, unknown>): boolean {
+  const originRaw = typeof cf.origin_bucket === 'string' ? cf.origin_bucket.trim().toLowerCase() : '';
+  if (originRaw.length > 0 && RECOGNIZED_ORIGIN_BUCKETS.has(originRaw)) return true;
+  if (Array.isArray(cf.capture_history) && cf.capture_history.length > 0) return true;
+  if (typeof cf.capture_event_count === 'number' && Number.isFinite(cf.capture_event_count) && cf.capture_event_count > 0) {
+    return true;
+  }
+  if (
+    typeof cf.distinct_bucket_count === 'number' &&
+    Number.isFinite(cf.distinct_bucket_count) &&
+    cf.distinct_bucket_count > 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export interface ExtraCustomFieldEdit {
+  key: string;
+  initial: string;
+  current: string;
+}
+
+/**
+ * Diffs user-editable custom fields against their initial record values.
+ *
+ * - Returns `{ ok: true, customFields: undefined }` when no editable field changed
+ *   so callers omit `custom_fields` completely (preventing 403 RBAC rejections on
+ *   readonly/hidden keys and avoiding unnecessary custom_fields rewrites).
+ * - When an editable field DID change, preserves sibling non-attribution keys
+ *   (because `packages/db/src/repository.ts` replaces `custom_fields` rather than
+ *   doing JSONB `||` merge) while omitting backend-preserved immutable attribution
+ *   keys (`origin_bucket`, `capture_history`, etc.) so they are never echoed back.
+ */
+export function buildStandardCustomFieldsPatch(input: {
+  existingCustomFields: Record<string, unknown>;
+  editableFields: readonly ObjectFieldMeta[];
+  initialValues: Record<string, string>;
+  currentValues: Record<string, string>;
+  extraFields?: readonly ExtraCustomFieldEdit[];
+}): { ok: true; customFields?: Record<string, unknown> } | { ok: false; error: string } {
+  const candidateFields = input.editableFields.filter(
+    (field) => (input.currentValues[field.slug] ?? '').trim() !== (input.initialValues[field.slug] ?? '').trim(),
+  );
+
+  const changedValues: Record<string, unknown> = {};
+  if (candidateFields.length > 0) {
+    const parsedNext = parseCustomFieldValues(candidateFields, input.currentValues, { includeEmptyAsNull: true });
+    if (!parsedNext.ok) return parsedNext;
+    const parsedInitial = parseCustomFieldValues(candidateFields, input.initialValues, { includeEmptyAsNull: true });
+    for (const field of candidateFields) {
+      const nextVal = parsedNext.values[field.slug];
+      const initVal = parsedInitial.ok ? parsedInitial.values[field.slug] : Symbol('unparsed');
+      if (!Object.is(nextVal, initVal)) {
+        changedValues[field.slug] = nextVal;
+      }
+    }
+  }
+
+  for (const extra of input.extraFields ?? []) {
+    const nextTrimmed = extra.current.trim();
+    const initTrimmed = extra.initial.trim();
+    if (nextTrimmed !== initTrimmed) {
+      changedValues[extra.key] = nextTrimmed || null;
+    }
+  }
+
+  if (Object.keys(changedValues).length === 0) {
+    return { ok: true };
+  }
+
+  const stripAttribution = hasPreservedAttributionState(input.existingCustomFields);
+  const merged: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(input.existingCustomFields)) {
+    if (v === undefined) continue;
+    if (stripAttribution && IMMUTABLE_ATTRIBUTION_KEYS.has(k)) continue;
+    merged[k] = v;
+  }
+  for (const [k, v] of Object.entries(changedValues)) {
+    if (v === null) delete merged[k];
+    else merged[k] = v;
+  }
+  return { ok: true, customFields: merged };
+}
+
+/**
+ * Diffs custom-object `values_json` fields against initial values.
+ * Because `packages/db/src/repository.ts` merges `values_json` (`{ ...curVals, ...patchVals }`),
+ * only changed keys are emitted (omitting `values_json` entirely when unchanged).
+ */
+export function buildCustomObjectValuesPatch(input: {
+  editableFields: readonly ObjectFieldMeta[];
+  initialValues: Record<string, string>;
+  currentValues: Record<string, string>;
+}): { ok: true; values?: Record<string, unknown> } | { ok: false; error: string } {
+  for (const field of input.editableFields) {
+    if (field.is_required && !(input.currentValues[field.slug] ?? '').trim()) {
+      return { ok: false, error: `${field.label} is required.` };
+    }
+  }
+  const candidateFields = input.editableFields.filter(
+    (field) => (input.currentValues[field.slug] ?? '').trim() !== (input.initialValues[field.slug] ?? '').trim(),
+  );
+  if (candidateFields.length === 0) {
+    return { ok: true };
+  }
+  const parsedNext = parseCustomFieldValues(candidateFields, input.currentValues, { includeEmptyAsNull: true });
+  if (!parsedNext.ok) return parsedNext;
+  const parsedInitial = parseCustomFieldValues(candidateFields, input.initialValues, { includeEmptyAsNull: true });
+  const changed: Record<string, unknown> = {};
+  for (const field of candidateFields) {
+    const nextVal = parsedNext.values[field.slug];
+    const initVal = parsedInitial.ok ? parsedInitial.values[field.slug] : Symbol('unparsed');
+    if (!Object.is(nextVal, initVal)) {
+      changed[field.slug] = nextVal;
+    }
+  }
+  if (Object.keys(changed).length === 0) {
+    return { ok: true };
+  }
+  return { ok: true, values: changed };
 }

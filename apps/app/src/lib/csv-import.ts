@@ -11,6 +11,35 @@ export interface CsvTargetField {
   required?: boolean;
 }
 
+export interface CsvCustomFieldMeta {
+  slug: string;
+  label: string;
+  is_unique?: boolean;
+  is_required?: boolean;
+}
+
+export function getUniqueCustomFields(
+  customFields?: readonly CsvCustomFieldMeta[],
+): CsvCustomFieldMeta[] {
+  return (customFields ?? []).filter((f) => Boolean(f?.slug) && Boolean(f.is_unique));
+}
+
+export function resolveCsvUniqueField(
+  objectSlug: string,
+  customFields?: readonly CsvCustomFieldMeta[],
+  selectedUniqueField?: string,
+): string | null {
+  if (objectSlug === 'company') return 'domain_norm';
+  if (objectSlug === 'person') return 'primary_email_norm';
+  if (objectSlug === 'deal') return 'title';
+  const uniqueFields = getUniqueCustomFields(customFields);
+  if (uniqueFields.length === 0) return null;
+  if (selectedUniqueField && uniqueFields.some((f) => f.slug === selectedUniqueField)) {
+    return selectedUniqueField;
+  }
+  return uniqueFields[0]!.slug;
+}
+
 export const CSV_TARGET_FIELDS: Record<'company' | 'person' | 'deal', readonly CsvTargetField[]> = {
   company: [
     { slug: 'name', label: 'Company Name', required: true },
@@ -165,7 +194,8 @@ export function parsePreviewCsv(rawText: string): ParsedCsvPreview {
 
 export function getCsvTargetFields(
   objectSlug: string,
-  customFields?: readonly { slug: string; label: string }[],
+  customFields?: readonly CsvCustomFieldMeta[],
+  selectedUniqueField?: string,
 ): readonly CsvTargetField[] {
   if (objectSlug === 'company' || objectSlug === 'person' || objectSlug === 'deal') {
     const base = CSV_TARGET_FIELDS[objectSlug];
@@ -176,12 +206,25 @@ export function getCsvTargetFields(
       .map((f) => ({ slug: f.slug, label: f.label || f.slug }));
     return [...base, ...extras];
   }
-  const fields: CsvTargetField[] = [{ slug: 'name', label: 'Name (used to match records)', required: true }];
+  const uniqueSlug = resolveCsvUniqueField(objectSlug, customFields, selectedUniqueField);
+  const fields: CsvTargetField[] = [
+    {
+      slug: 'name',
+      label: uniqueSlug === 'name' ? 'Name (used to match records)' : 'Name',
+      ...(uniqueSlug === 'name' ? { required: true } : {}),
+    },
+  ];
   const seen = new Set(['name']);
   for (const f of customFields ?? []) {
     if (!f.slug || seen.has(f.slug)) continue;
     seen.add(f.slug);
-    fields.push({ slug: f.slug, label: f.label || f.slug });
+    const isMatchKey = uniqueSlug === f.slug;
+    const baseLabel = f.label || f.slug;
+    fields.push({
+      slug: f.slug,
+      label: isMatchKey ? `${baseLabel} (used to match records)` : baseLabel,
+      ...(isMatchKey || f.is_required ? { required: true } : {}),
+    });
   }
   return fields;
 }

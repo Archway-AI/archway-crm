@@ -89,6 +89,7 @@ import { AiReasoningCell, deriveAccountGrade, type PastelTone } from './AiReason
 import { AutoCaptureQueueCard } from './AutoCaptureQueueCard';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { CsvImportWizardDialog } from './CsvImportWizardDialog';
+import { applyMergedConfigPack, mergeListIntoPack } from '@/lib/config-pack-merge';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { DirectoryCalendarView } from './DirectoryCalendarView';
 import { recordActivitySummary } from './RecordEvents';
@@ -1739,6 +1740,8 @@ function Directory({
       if (res.status === 404 || res.status === 410) {
         setVisibleRows([]);
         setSampleRows(null);
+        setNextCursor(null);
+        setTruncated(false);
         setReadError('Could not load these records.');
         return;
       }
@@ -1793,6 +1796,12 @@ function Directory({
       });
       if (seq !== querySeq.current) return;
       if (res.status === 401 || res.status === 403) return refuseQuery(filterAst, lastSort.current);
+      if (res.status === 404 || res.status === 410) {
+        setNextCursor(null);
+        setTruncated(false);
+        setBulkNotice('Could not load more records.');
+        return;
+      }
       const json = (await res.json().catch(() => null)) as {
         ok?: boolean;
         rows?: Array<Record<string, unknown>>;
@@ -2422,34 +2431,17 @@ function Directory({
     setCreatingList(true);
     setCreateListError('');
     try {
-      const res = await write('/api/crm/config', {
-        method: 'PUT',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          pack: {
-            schema: 'archway.crm.config.v1',
-            schema_version: '1',
-            resources: {
-              objects: [],
-              relations: [],
-              pipelines: [],
-              views: [],
-              lists: [{ slug: listSlug, name: trimmedName, target_object: newListTarget }],
-              teams: [],
-              mail_transports: [],
-            },
-          },
-          dryRun: false,
-          prune: false,
-        }),
+      const result = await applyMergedConfigPack({
+        mutate: (currentPack) =>
+          mergeListIntoPack(currentPack, {
+            slug: listSlug,
+            name: trimmedName,
+            target_object: newListTarget,
+          }),
+        writeFetch: write,
       });
-      const json = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        previewMode?: boolean;
-        error?: { message?: string };
-      } | null;
-      if (!res.ok || !json?.ok) {
-        setCreateListError(json?.error?.message ?? `Could not create list (${res.status}).`);
+      if (!result.ok) {
+        setCreateListError(result.error);
         return;
       }
       setListsState((prev) => [
@@ -2465,7 +2457,7 @@ function Directory({
       setCreateListOpen(false);
       setNewListName('');
       setBulkNotice(`Created list "${trimmedName}".`);
-      if (!json.previewMode) router.refresh();
+      if (!result.previewMode) router.refresh();
     } catch {
       setCreateListError('Could not confirm list creation. Refresh before trying again.');
     } finally {
@@ -3696,7 +3688,12 @@ function Directory({
       <CsvImportWizardDialog
         objectSlug={activeSlug}
         objectLabel={plural}
-        customFields={customFields.map((f) => ({ slug: String(f.slug), label: String(f.label ?? f.slug) }))}
+        customFields={customFields.map((f) => ({
+          slug: String(f.slug),
+          label: String(f.label ?? f.slug),
+          is_unique: Boolean(f.is_unique),
+          is_required: Boolean(f.is_required),
+        }))}
         open={csvOpen}
         onClose={() => showTask(null)}
         onImported={(summary) => {

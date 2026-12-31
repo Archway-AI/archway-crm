@@ -11,6 +11,13 @@ import {Button, DataTable, Tabs, TabsList, TabsTrigger} from '@archwayai/ui/ui';
 import { Zap } from 'lucide-react';
 import { slugify } from '@archwayai/crm-contracts';
 import { formatHumanLabel } from '@/lib/format';
+import {
+  applyMergedConfigPack,
+  canRequireCustomField,
+  mergeCustomObjectIntoPack,
+  mergeFieldIntoPack,
+  type MutableConfigPack,
+} from '@/lib/config-pack-merge';
 import { extractFieldSelectOptions, parseSelectOptionsCsv } from '@/lib/record-custom-fields';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
@@ -61,6 +68,7 @@ export function WorkspaceStudioPanel() {
   const [fieldType, setFieldType] = useState('text');
   const [fieldOptions, setFieldOptions] = useState('');
   const [fieldRequired, setFieldRequired] = useState(false);
+  const [fieldUnique, setFieldUnique] = useState(false);
   const [fieldIndexed, setFieldIndexed] = useState(true);
 
 
@@ -89,19 +97,17 @@ export function WorkspaceStudioPanel() {
     void loadData();
   }, [loadData]);
 
-  const applyPackPatch = async (pack: Record<string, unknown>, successMsg: string) => {
+  const applyConfigMutation = async (
+    mutate: (currentPack: unknown) => { ok: true; pack: MutableConfigPack } | { ok: false; error: string },
+    successMsg: string,
+  ) => {
     setBusy(true);
     setErrorMsg(null);
     setNotice(null);
     try {
-      const res = await fetch('/api/crm/config', {
-        method: 'PUT',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ pack, dryRun: false, prune: false }),
-      });
-      const json = (await res.json()) as { ok?: boolean; planHash?: string; error?: { message?: string } };
-      if (!res.ok || !json.ok) {
-        setErrorMsg(json.error?.message ?? `Schema update rejected (${res.status}).`);
+      const result = await applyMergedConfigPack({ mutate });
+      if (!result.ok) {
+        setErrorMsg(result.error);
         return false;
       }
       setNotice(successMsg);
@@ -131,39 +137,28 @@ export function WorkspaceStudioPanel() {
       kind: 'custom',
       fields: [{ slug: 'name', label: 'Name', field_type: 'text', is_required: true, is_indexed: true }],
     };
-    const pack = {
-      schema: 'archway.crm.config.v1',
-      schema_version: '1',
-      resources: {
-        objects: [
-          {
-            slug: newObj.slug,
-            singular_name: newObj.singular_name,
-            plural_name: newObj.plural_name,
-            kind: 'custom',
-            fields: [
-              {
-                slug: 'name',
-                label: 'Name',
-                field_type: 'text',
-                is_required: true,
-                is_unique: false,
-                is_indexed: true,
-                pii_class: 'none',
-              },
-            ],
-            validation_rules: [],
-          },
-        ],
-        relations: [],
-        pipelines: [],
-        views: [],
-        lists: [],
-        teams: [],
-        mail_transports: [],
-      },
-    };
-    const ok = await applyPackPatch(pack, `Created custom object "${plural}"`);
+    const ok = await applyConfigMutation(
+      (currentPack) =>
+        mergeCustomObjectIntoPack(currentPack, {
+          slug: newObj.slug,
+          singular_name: newObj.singular_name,
+          plural_name: newObj.plural_name,
+          kind: 'custom',
+          fields: [
+            {
+              slug: 'name',
+              label: 'Name',
+              field_type: 'text',
+              is_required: true,
+              is_unique: false,
+              is_indexed: true,
+              pii_class: 'none',
+            },
+          ],
+          validation_rules: [],
+        }),
+      `Created custom object "${plural}"`,
+    );
     if (ok) {
       setPanel(null);
       setObjects((prev) => [...prev.filter((o) => o.slug !== newObj.slug), newObj]);
@@ -188,58 +183,51 @@ export function WorkspaceStudioPanel() {
       setErrorMsg('Enter at least one choice (comma-separated) for a select field.');
       return;
     }
-    const nextFields = [
-      {
-        slug: fSlug,
-        label: fieldLabel.trim(),
-        field_type: fieldType,
-        is_required: fieldRequired,
-        is_unique: false,
-        is_indexed: fieldIndexed,
-        pii_class: 'none',
-        ...(fieldType === 'select' ? { options: selectOptions } : {}),
-      },
-    ];
-    const pack = {
-      schema: 'archway.crm.config.v1',
-      schema_version: '1',
-      resources: {
-        objects: [
+    const allowRequiredAndUnique = canRequireCustomField(obj);
+    const nextField = {
+      slug: fSlug,
+      label: fieldLabel.trim(),
+      field_type: fieldType,
+      is_required: allowRequiredAndUnique ? fieldRequired : false,
+      is_unique: allowRequiredAndUnique ? fieldUnique : false,
+      is_indexed: fieldIndexed,
+      pii_class: 'none',
+      ...(fieldType === 'select' ? { options: selectOptions } : {}),
+    };
+    const ok = await applyConfigMutation(
+      (currentPack) =>
+        mergeFieldIntoPack(
+          currentPack,
           {
             slug: obj.slug,
             singular_name: obj.singular_name,
             plural_name: obj.plural_name,
             kind: obj.kind,
-            fields: nextFields,
-            validation_rules: obj.validation_rules_json ?? [],
           },
-        ],
-        relations: [],
-        pipelines: [],
-        views: [],
-        lists: [],
-        teams: [],
-        mail_transports: [],
-      },
-    };
-    const ok = await applyPackPatch(pack, `Added field "${fieldLabel.trim()}" to ${obj.plural_name}`);
+          nextField,
+        ),
+      `Added field "${fieldLabel.trim()}" to ${obj.plural_name}`,
+    );
     if (ok) {
       setPanel(null);
       const localField: FieldMeta = {
-        ...nextFields[0]!,
+        ...nextField,
         ...(fieldType === 'select' ? { config_json: { options: selectOptions } } : {}),
       };
       setObjects(prev => prev.map(o => o.slug !== obj.slug || o.fields?.some(f=>f.slug===fSlug) ? o : {...o, fields:[...(o.fields ?? []), localField]}));
       setFieldLabel('');
       setFieldSlug('');
       setFieldOptions('');
+      setFieldRequired(false);
+      setFieldUnique(false);
     }
   };
   const selected = objects.find(o=>o.slug === targetObjSlug);
+  const selectedAllowsCustomConstraints = canRequireCustomField(selected);
   const flag = (value?:boolean) => value == null ? '—' : value ? 'Yes' : 'No';
   const open = (kind:'field'|'object') => {
     setErrorMsg(null); setNotice(null);
-    setFieldLabel(''); setFieldSlug(''); setFieldType('text'); setFieldOptions(''); setFieldRequired(false); setFieldIndexed(true);
+    setFieldLabel(''); setFieldSlug(''); setFieldType('text'); setFieldOptions(''); setFieldRequired(false); setFieldUnique(false); setFieldIndexed(true);
     setObjSingular(''); setObjPlural(''); setObjSlug(''); setPanel(kind);
   };
   return <>
@@ -270,7 +258,7 @@ export function WorkspaceStudioPanel() {
       {!panel && <FormulaFields/>}
     </>}
     {panel && <SettingsPanel stackActions={panel==='field'} title={panel === 'object' ? 'New record type':'Field on '+selected?.plural_name} action={panel==='field'?'Add field':'Create'} busy={busy}
-      dirty={Boolean(objSingular || objPlural || objSlug || fieldLabel || fieldSlug || fieldType !== 'text' || fieldOptions || fieldRequired || !fieldIndexed)}
+      dirty={Boolean(objSingular || objPlural || objSlug || fieldLabel || fieldSlug || fieldType !== 'text' || fieldOptions || fieldRequired || fieldUnique || !fieldIndexed)}
       close={()=>{setPanel(null);setErrorMsg(null);}} error={errorMsg} submit={panel === 'object' ? handleCreateCustomObject : handleAddField}>
       {panel === 'object' ? <>
         <p className="crm-help">It gets its own list, record page and search.</p>
@@ -365,10 +353,20 @@ export function WorkspaceStudioPanel() {
               </div>
             )}
             <div style={{ display:'grid', gap:'.625rem' }}>
-              <label className="crm-checkbox-label" style={{ fontSize: '0.75rem' }}>
-                <Checkbox checked={fieldRequired} onCheckedChange={checked => setFieldRequired(checked === true)} />
-                Required
-              </label>
+              {selectedAllowsCustomConstraints ? (
+                <>
+                  <label className="crm-checkbox-label" style={{ fontSize: '0.75rem' }}>
+                    <Checkbox checked={fieldRequired} onCheckedChange={checked => setFieldRequired(checked === true)} />
+                    Required
+                  </label>
+                  <label className="crm-checkbox-label" style={{ fontSize: '0.75rem' }}>
+                    <Checkbox checked={fieldUnique} onCheckedChange={checked => setFieldUnique(checked === true)} />
+                    Unique (can match CSV imports)
+                  </label>
+                </>
+              ) : (
+                <p className="crm-dim" style={{ margin: 0 }}>Custom fields on standard objects are optional.</p>
+              )}
               <label className="crm-checkbox-label" style={{ fontSize: '0.75rem' }}>
                 <Checkbox checked={fieldIndexed} onCheckedChange={checked => setFieldIndexed(checked === true)} />
                 Searchable

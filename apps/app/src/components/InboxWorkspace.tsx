@@ -338,7 +338,7 @@ export function InboxWorkspace({
   const initialCadences = hasInitial && Array.isArray(initialData!.cadences) ? (initialData!.cadences as CadenceRunRow[]) : [];
   const initialMailboxes =
     hasInitial && Array.isArray(initialData!.mailboxes)
-      ? (initialData!.mailboxes as Array<{ id: string; email_address: string; provider: string }>)
+      ? (initialData!.mailboxes as Array<{ id: string; email_address: string; provider: string; status?: string }>)
       : [];
   const initialPeople =
     hasInitial && Array.isArray(initialData!.people)
@@ -368,7 +368,7 @@ export function InboxWorkspace({
   const [cadences, setCadences] = useState<CadenceRunRow[]>(initialCadences);
   const [liveCadenceCount, setLiveCadenceCount] = useState<number | null>(null);
   const [transport, setTransport] = useState(() => asObject(asObject(initialData?.integrations).mail_transport));
-  const [mailboxes, setMailboxes] = useState<Array<{ id: string; email_address: string; provider: string }>>(initialMailboxes);
+  const [mailboxes, setMailboxes] = useState<Array<{ id: string; email_address: string; provider: string; status?: string }>>(initialMailboxes);
   const [people, setPeople] = useState<InboxPerson[]>(initialPeople);
   const [deals, setDeals] = useState<InboxDeal[]>(initialDeals);
   const [loading, setLoading] = useState(!hasInitial);
@@ -993,7 +993,7 @@ export function InboxWorkspace({
   useDraftNavigation(Object.values(replyDrafts).some(draft => !!(draft.body || draft.subject || draft.recipient !== undefined)) ||
     Object.values(noteDrafts).some(Boolean));
   const sendableMailboxes = useMemo(
-    () => mailboxes.filter((m) => m.provider !== 'bcc'),
+    () => mailboxes.filter((m) => m.provider !== 'bcc' && (m.status ?? 'active') === 'active'),
     [mailboxes],
   );
   const canComposeStandalone = sendableMailboxes.length > 0 || Boolean(senderEmail);
@@ -1759,7 +1759,7 @@ function NewEmailPanel({
   onSent,
 }: {
   people: readonly InboxPerson[];
-  mailboxes: readonly { id: string; email_address: string; provider: string }[];
+  mailboxes: readonly { id: string; email_address: string; provider: string; status?: string }[];
   templates: readonly EmailTemplateRow[];
   workspaceSender: string;
   onClose: () => void;

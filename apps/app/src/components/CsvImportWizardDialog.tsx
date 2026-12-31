@@ -4,9 +4,10 @@ import { useDirectoryAccess } from './TitleTools';
 
 import { TriangleAlert, Upload } from 'lucide-react';
 import { DirectoryTask } from './DirectoryTask';
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Popover, PopoverTrigger, PopoverContent, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle, SelectField, type SelectFieldOption, Steps } from '@archwayai/ui/ui';
 import { useDraftNavigation } from '@/lib/draft-navigation';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 import {
   autoMapCsvHeaders,
@@ -14,6 +15,9 @@ import {
   failureFile,
   formatMigrateImportSummary,
   getCsvTargetFields,
+  getUniqueCustomFields,
+  resolveCsvUniqueField,
+  type CsvCustomFieldMeta,
   type ImportFailure,
   buildNormalizedCsv,
   extractGtmRouterRows,
@@ -55,7 +59,7 @@ export function CsvImportWizardDialog({
   open: boolean;
   objectSlug: string;
   objectLabel?: string;
-  customFields?: Array<{ slug: string; label: string }>;
+  customFields?: CsvCustomFieldMeta[];
   onClose: () => void;
   onImported: (summary: string) => void;
 }) {
@@ -72,10 +76,28 @@ export function CsvImportWizardDialog({
   const [discardOpen, setDiscardOpen] = useState(false);
 
   const isStandardObject = objectSlug === 'company' || objectSlug === 'person' || objectSlug === 'deal';
-  const dedupKey = objectSlug === 'company' ? 'domain_norm' : objectSlug === 'person' ? 'primary_email_norm' : objectSlug === 'deal' ? 'title' : 'name';
+  const uniqueFields = useMemo(() => getUniqueCustomFields(customFields), [customFields]);
+  const [selectedUniqueField, setSelectedUniqueField] = useState<string>(() => uniqueFields[0]?.slug ?? '');
+  useEffect(() => {
+    if (isStandardObject) return;
+    setSelectedUniqueField((prev) =>
+      uniqueFields.some((f) => f.slug === prev) ? prev : (uniqueFields[0]?.slug ?? ''),
+    );
+  }, [isStandardObject, uniqueFields]);
+
+  const dedupKey = resolveCsvUniqueField(objectSlug, customFields, selectedUniqueField);
+  const missingCustomUniqueField = !isStandardObject && !dedupKey;
+  const uniqueFieldOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      uniqueFields.map((f) => ({
+        value: f.slug,
+        label: f.label && f.label !== f.slug ? `${f.label} (${f.slug})` : f.slug,
+      })),
+    [uniqueFields],
+  );
   const targetFields = useMemo(
-    () => getCsvTargetFields(objectSlug, customFields),
-    [customFields, objectSlug],
+    () => getCsvTargetFields(objectSlug, customFields, dedupKey ?? undefined),
+    [customFields, dedupKey, objectSlug],
   );
   const targetFieldOptions = useMemo<SelectFieldOption[]>(
     () => [
@@ -94,7 +116,7 @@ export function CsvImportWizardDialog({
   }, [customFields, customMapping, objectSlug, parsed.headers]);
 
   const normalized = useMemo(
-    () => buildNormalizedCsv(parsed, effectiveMapping, dedupKey),
+    () => buildNormalizedCsv(parsed, effectiveMapping, dedupKey ?? ''),
     [dedupKey, effectiveMapping, parsed],
   );
   const gtmBatch = useMemo(
@@ -117,14 +139,21 @@ export function CsvImportWizardDialog({
     if (!result && csvRaw) {setDiscardOpen(true); return;}
     onClose();
   };
-  const keyName = objectSlug === 'company' ? 'domain' : objectSlug === 'person' ? 'email' : objectSlug === 'deal' ? 'title' : 'name';
+  const keyName =
+    objectSlug === 'company'
+      ? 'domain'
+      : objectSlug === 'person'
+        ? 'email'
+        : objectSlug === 'deal'
+          ? 'title'
+          : (uniqueFields.find((f) => f.slug === dedupKey)?.label ?? dedupKey ?? 'unique field');
   const preset = isStandardObject && !gtmBatch && source !== 'generic';
-  const keyIndex = parsed.headers.findIndex(header => effectiveMapping[header] === dedupKey);
+  const keyIndex = dedupKey ? parsed.headers.findIndex(header => effectiveMapping[header] === dedupKey) : -1;
   const skipped: ImportFailure[] = [];
   const submittedRows: number[] = [];
   const seen = new Set<string>();
   if (!preset) parsed.rows.forEach((row, index) => {
-    const key = normalizeCellValue(dedupKey, row[keyIndex] ?? '').toLowerCase();
+    const key = dedupKey && keyIndex >= 0 ? normalizeCellValue(dedupKey, row[keyIndex] ?? '').toLowerCase() : '';
     const reason = !key || (gtmBatch && !key.includes('@')) ? 'Missing or invalid ' + keyName :
       gtmBatch && seen.has(key) ? 'Duplicate email' :
       gtmBatch && submittedRows.length >= 100 ? 'Beyond the first 100 contacts' : '';
@@ -162,7 +191,9 @@ export function CsvImportWizardDialog({
     const standardSample =
       objectSlug === 'company' || objectSlug === 'person' || objectSlug === 'deal'
         ? SAMPLE_CSV_BY_OBJECT[objectSlug]
-        : `name\nSample ${formatHumanLabel(objectSlug)} 1\nSample ${formatHumanLabel(objectSlug)} 2`;
+        : dedupKey && dedupKey !== 'name'
+          ? `name,${dedupKey}\nSample ${formatHumanLabel(objectSlug)} 1,${objectSlug.toUpperCase()}-001\nSample ${formatHumanLabel(objectSlug)} 2,${objectSlug.toUpperCase()}-002`
+          : `name\nSample ${formatHumanLabel(objectSlug)} 1\nSample ${formatHumanLabel(objectSlug)} 2`;
     setCsvRaw(
       objectSlug === 'person' && importMode === 'gtm_router'
         ? SAMPLE_LINKEDIN_AUDIENCE_CSV
@@ -172,7 +203,7 @@ export function CsvImportWizardDialog({
   };
 
   const handleImport = async () => {
-    if (!access.canWrite() || submitted.current || !count) return;
+    if (!access.canWrite() || submitted.current || !count || missingCustomUniqueField || !dedupKey) return;
     submitted.current = true;
     const failed: ImportFailure[] = [];
     if (objectSlug === 'person' && importMode === 'gtm_router') {
@@ -305,7 +336,12 @@ export function CsvImportWizardDialog({
     ? parsed.headers.findIndex(header => effectiveMapping[header] === 'last_name') : -1;
   const ambiguous = !preset && (new Set(normalized.mappedColumns).size !== normalized.mappedColumns.length ||
     new Set(parsed.headers).size !== parsed.headers.length);
-  const nextDisabled = !parsed.rows.length || (gtmBatch !== null && !originBucket) || (step === 2 && (!count || ambiguous));
+  const missingMappedKey = !preset && !gtmBatch && keyIndex === -1;
+  const nextDisabled =
+    missingCustomUniqueField ||
+    !parsed.rows.length ||
+    (gtmBatch !== null && !originBucket) ||
+    (step === 2 && (!count || ambiguous || missingMappedKey));
   const back = <Button variant="secondary" onClick={() => setStep(step - 1)}>Back</Button>;
   const next = <Button variant="ink" disabled={nextDisabled} onClick={() => setStep(step + 1)}>Next</Button>;
   const cancel = <Button variant="secondary" disabled={importing} onClick={close}>
@@ -368,7 +404,23 @@ export function CsvImportWizardDialog({
               />
               <small>HubSpot, Salesforce and Folk exports have their own matching.</small>
             </div>
-          ) : null}
+          ) : missingCustomUniqueField ? (
+            <div className="crm-gate-callout" role="alert">
+              CSV import for {plural} requires a unique field to match records. Add a unique field in Studio (Settings → Fields and objects) before importing.
+            </div>
+          ) : (
+            <div className="crm-form-field">
+              <label htmlFor="csv-unique-field" className="crm-form-label">Unique field for matching</label>
+              <CrmSelect
+                id="csv-unique-field"
+                ariaLabel="Unique field for matching"
+                value={dedupKey ?? ''}
+                options={uniqueFieldOptions}
+                onChange={setSelectedUniqueField}
+              />
+              <small>Rows with the same value in this unique field update existing {plural} instead of creating duplicates.</small>
+            </div>
+          )}
           <div className="crm-csv-drop" onDragOver={event => event.preventDefault()} onDrop={event => {
             event.preventDefault();
             void handleFileChange(event.dataTransfer.files[0] ?? null);
@@ -446,6 +498,9 @@ export function CsvImportWizardDialog({
               {gtmBatch ? ' Only the first 100 different contacts are routed. Their source is saved once. This can queue drafts.' :
                 normalized.duplicateKeyCount ? ' Repeated keys in this file: ' + normalized.duplicateKeyCount + '.' : ''}</p>}
           {ambiguous && <p role="alert">Use different column names and map each field once.</p>}
+          {step === 2 && missingMappedKey && (
+            <p role="alert">Map a CSV column to {keyName} before continuing.</p>
+          )}
           {step === 2 && !preset && <>
 
               <div className="crm-table-wrap">
@@ -511,7 +566,7 @@ export function CsvImportWizardDialog({
           </div>
           {issues.length > 0 && <div className="crm-table-wrap">
             <table className="crm-table" aria-label="Rows to check">
-              <thead><tr><th scope="col">Row</th><th scope="col">{objectSlug === 'company' ? 'Company' : objectSlug === 'person' ? 'Person' : 'Deal'}</th>
+              <thead><tr><th scope="col">Row</th><th scope="col">{objectSlug === 'company' ? 'Company' : objectSlug === 'person' ? 'Person' : objectSlug === 'deal' ? 'Deal' : formatHumanLabel(objectSlug)}</th>
                 <th scope="col">Reason</th></tr></thead>
               <tbody>{issues.map(({row, reason}, index) => {
                 const source = parsed.rows[row - 1];
@@ -530,7 +585,7 @@ export function CsvImportWizardDialog({
           }}>Import another file</Button>}
           {step === 1 && next}
           {!submitted.current && step === 3 && <>{back}
-            <Button variant="ink" disabled={access.paused || !count || ambiguous} onClick={handleImport}>{gtmBatch ? `Route ${count} ${count === 1 ? 'lead' : 'leads'}` : `Import ${count} ${count === 1 ? 'row' : 'rows'}`}</Button>
+            <Button variant="ink" disabled={access.paused || !count || ambiguous || missingCustomUniqueField || missingMappedKey} onClick={handleImport}>{gtmBatch ? `Route ${count} ${count === 1 ? 'lead' : 'leads'}` : `Import ${count} ${count === 1 ? 'row' : 'rows'}`}</Button>
           </>}
           {!result && step !== 2 && cancel}
           {importing && <span role="status">Importing…</span>}
