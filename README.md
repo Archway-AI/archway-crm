@@ -18,7 +18,7 @@ cd archway-crm
 ./deploy/single-host/up.sh --seed
 ```
 
-`./deploy/single-host/up.sh --seed` generates random local secrets in `deploy/.env` (mode `0600`), including `CRM_VAULT_MASTER_KEY`, `ARCHWAY_CRM_SESSION_SECRET`, `CRM_PORTAL_SIGNING_SECRET`, and `CRM_REPLY_SIGNING_SECRET`. It runs migrations `0001` through `0028` as `crm_admin` to provision the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`), seeds sample companies, people, deals, quotes, and signed buyer portal links as `crm_app`, and starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`. Pass `--profile temporal` to Docker Compose to start the optional local Temporal dev server.
+`./deploy/single-host/up.sh --seed` generates random local secrets in `deploy/.env` (mode `0600`), including `CRM_VAULT_MASTER_KEY`, `CRM_PORTAL_SIGNING_SECRET`, and `CRM_REPLY_SIGNING_SECRET`. It runs migrations `0001` through `0028` as `crm_admin` to provision the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`), seeds sample companies, people, deals, quotes, and signed buyer portal links as `crm_app`, and starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`. Pass `--profile temporal` to Docker Compose to start the optional local Temporal dev server.
 
 Open the local endpoints after boot:
 
@@ -84,7 +84,7 @@ This table compares what Archway CRM ships today against common solo-founder GTM
 | Browser clipping | Zero-dependency Manifest V3 Chromium Browser Clipper (`apps/extension`) with DOM extraction for LinkedIn profiles, LinkedIn company pages, Gmail threads, and arbitrary web pages. | Clips over `/v1/mcp` (`crm_clip_upsert`) with duplicate lookup and Record 360 sidebar. |
 | Quotes, CPQ, and buyer rooms | Multi-pipeline CPQ quotes with BigInt FX, volume tiers, multi-page Unicode Quote PDFs, and signed Buyer Deal Rooms (`/q/`, `/apply/`, `/book/`, `/estimate/`). | Buyer rooms run on `apps/portals` (`@astrojs/node`) and verify HMAC-signed tokens minted with `CRM_PORTAL_SIGNING_SECRET`. |
 | Email deliverability and sync | AWS SES SigV4 and Resend transactional mail with bounce suppression and RFC 8058 one-click unsubscribe, plus Gmail, Microsoft 365, IMAP/SMTP, and Cloudflare BCC rep mailboxes. | Bulk marketing campaigns stay out of scope (transactional Lane 2 blocks cold outbound). New single-host installs start with `CRM_DISABLE_AUTOMATED_OUTBOUND=1`. |
-| Auth, SSO, and AI approvals | Standalone operator auth (email and password or operator token) and PostgreSQL-backed local approval warrants, plus optional Archway Console OIDC and external Action Ledger. | The Enterprise SSO panel manages the SAML and OIDC provider directory. Interactive OIDC sign-in runs via Archway Console or reverse-proxy SSO. |
+| Auth, SSO, and AI approvals | Standalone mode authenticates with `ARCHWAY_CRM_TOKEN` on loopback (`127.0.0.1`), or with Archway Console OAuth 2.1 PKCE for multi-user deployments. High-risk governed agent approvals verify `war_v1` warrants from Archway Action Ledger (`ARCHWAY_ACTION_LEDGER_URL`). | Place standalone deployments behind reverse-proxy authentication before exposing them beyond localhost. The Enterprise SSO panel manages the SAML and OIDC provider directory. Interactive browser OIDC sign-in runs via Archway Console or reverse-proxy SSO. |
 
 ## Architecture
 

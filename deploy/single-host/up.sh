@@ -36,7 +36,6 @@ CRM_REPLY_SIGNING_SECRET=$(openssl rand -hex 24)
 CRM_PORTAL_SIGNING_SECRET=$(openssl rand -hex 24)
 CRM_COMMERCE_WEBHOOK_SECRET=$(openssl rand -hex 24)
 CRM_VAULT_MASTER_KEY=$(openssl rand -hex 32)
-ARCHWAY_CRM_SESSION_SECRET=$(openssl rand -hex 32)
 CRM_PUBLIC_BASE_URL=http://127.0.0.1:4201
 CRM_PUBLIC_API_URL=http://127.0.0.1:4201
 PORTALS_URL=http://127.0.0.1:4321

@@ -31,7 +31,7 @@ Local endpoints after boot
 
 ### Manual Docker Compose steps
 
-If you manage `.env` externally, set `POSTGRES_ADMIN_PASSWORD`, `CRM_APP_PASSWORD`, `ARCHWAY_CRM_TOKEN`, `CRM_REPLY_SIGNING_SECRET`, `CRM_PORTAL_SIGNING_SECRET`, `CRM_VAULT_MASTER_KEY`, and `ARCHWAY_CRM_SESSION_SECRET`, then run the following commands.
+If you manage `.env` externally, set `POSTGRES_ADMIN_PASSWORD`, `CRM_APP_PASSWORD`, `ARCHWAY_CRM_TOKEN`, `CRM_REPLY_SIGNING_SECRET`, `CRM_PORTAL_SIGNING_SECRET`, and `CRM_VAULT_MASTER_KEY`, then run the following commands.
 
 ```sh
 set -a && . ./deploy/.env && set +a
