@@ -36,7 +36,7 @@ import {
 import { useCrmStream } from '@/lib/use-crm-stream';
 import { AutoCaptureQueueCard } from './AutoCaptureQueueCard';
 import { StaleDealRescueButton } from './DealDeskAutopilotControls';
-import { MeetingPrepPanel } from './MeetingPrepPanel';
+import { bookingRecord, MeetingPrepPanel } from './MeetingPrepPanel';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 import { SETUP_DISMISSED_KEY, TodayOnboardingChecklist } from './TodayOnboardingChecklist';
 
@@ -1353,10 +1353,8 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
         </section>
         {briefing && <SidePanel title={briefing.kind === 'booking' ? 'Meeting briefing' : 'Meeting briefs'} onClose={() => setBriefing(null)}>
           {briefing.kind === 'booking' && (() => {
-            const row = briefing.booking;
-            const slug = row.deal_id ? 'deal' : row.person_id ? 'person' : null;
-            const id = row.deal_id ?? row.person_id;
-            return slug && id ? <Link className="crm-btn crm-btn-sm" href={`/records/${slug}/${encodeURIComponent(String(id))}`}>Open record</Link> : null;
+            const record = bookingRecord(briefing.booking);
+            return record ? <Link className="crm-btn crm-btn-sm" href={`/records/${record.object_slug}/${encodeURIComponent(record.record_id)}`}>Open record</Link> : null;
           })()}
           <MeetingPrepPanel bookings={briefing.kind === 'booking' ? [briefing.booking] : bookings}
             bookingId={briefing.kind === 'booking' ? String(briefing.booking.id) : undefined}
