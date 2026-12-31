@@ -164,6 +164,21 @@ describe('Meeting prep helpers', () => {
     assert.equal(formatPrepCorrectionCount([{}, {}]), '2 corrections');
   });
 
+  it('counts saved meeting corrections in the response and after a reload', () => {
+    const first = { section: 'timing', text: 'Launch in Q2.' };
+    const saved = { id: 'p1', user_corrections_json: [first] };
+    const reloaded = { ...saved, user_corrections_json: [first, { text: 'Bring the quote.' }] };
+    for (const [response, expected] of [
+      [saved, '1 correction'],
+      [reloaded, '2 corrections'],
+      [{ id: 'p1', corrections_json: [first] }, '1 correction'],
+    ]) {
+      const html = render(MeetingPrepBrief, { prep: parseMeetingPrep(response), busy: null, onCorrect: async () => true });
+      assert.ok(html.includes(expected), 'expected ' + expected);
+      assert.doesNotMatch(html, /No corrections yet/);
+    }
+  });
+
   it('renders a brief without trusting its HTML or links', () => {
     const prep = parseMeetingPrep({
       id: 'p1',
