@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { after, before, describe, it } from 'node:test';
 import {
   applyCrmMigrations,
   createCrmPool,
+  CrmPhase4Repository,
   CrmRepository,
+  withOrgTx,
 } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
 import { createCrmApp } from '../dist/index.js';
@@ -81,6 +84,44 @@ describe('Wave 17 Live Postgres 18 FORCE RLS Zero-Waterfall Pass (v2.3.3): SSR-C
   after(async () => {
     await appPool?.end();
     await adminPool?.end();
+  });
+
+  it('keeps ongoing and future meetings visible after twenty older confirmed bookings', async () => {
+    const orgId = 'today_' + randomUUID();
+    const [first, second] = [randomUUID(), randomUUID()].sort();
+    await withOrgTx(appPool, orgId, async client => {
+      await client.query(
+        `INSERT INTO public.crm_bookings
+           (org_id, host_owner_id, guest_email_norm, guest_name, slot_start_at, slot_end_at)
+         SELECT $1, 'admin_a', 'past@example.test', 'Past',
+                now() - n * interval '1 day' - interval '1 hour', now() - n * interval '1 day'
+         FROM generate_series(0, 19) AS days(n)`,
+        [orgId],
+      );
+      await client.query(
+        `INSERT INTO public.crm_bookings
+           (id, org_id, host_owner_id, guest_email_norm, guest_name, slot_start_at, slot_end_at, status)
+         SELECT id, $1, 'admin_a', 'guest@example.test', name, now() + offset_hours * interval '1 hour',
+                now() + (offset_hours + 2) * interval '1 hour', status
+         FROM (VALUES
+            ($3::uuid, 'Second', 3, 'confirmed'),
+            ($2::uuid, 'First', 3, 'confirmed'),
+            (uuidv7(), 'Cancelled', 1, 'cancelled'),
+            (uuidv7(), 'Moved', 2, 'rescheduled'),
+            (uuidv7(), 'Ongoing', -1, 'confirmed')
+         ) AS slots(id, name, offset_hours, status)`,
+        [orgId, first, second],
+      );
+    });
+
+    const response = await app.request('/v1/today', { headers: authHeaders(orgId) });
+    assert.equal(response.status, 200);
+    const today = await response.json();
+    const calendar = new CrmPhase4Repository(appPool, new CrmRepository(appPool));
+    const bookings = await calendar.listUpcomingBookings(orgId);
+    const expected = ['Ongoing', 'First', 'Second'];
+    assert.deepEqual(today.upcomingBookings.map(row => row.guest_name), expected);
+    assert.deepEqual(bookings.map(row => row.guest_name), expected);
   });
 
   it('proves 1-RTT /v1/today captures+preps, 1-RTT Record 360 memories+documents+preps, and pre-evaluated /v1/reports/bootstrap widgets under FORCE RLS', async () => {
