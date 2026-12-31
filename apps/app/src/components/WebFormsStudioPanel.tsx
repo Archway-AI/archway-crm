@@ -276,8 +276,8 @@ function FormSettings({reset}:{reset:()=>void}) {
   const [pipelines, setPipelines] = useState<PipelineOptionRow[]>([]);
   const [buyerCount,setBuyerCount] = useState<number>();
   const [portals, setPortals] = useState<PortalTokenRow[]>([]);
-  const [portalsBaseUrl, setPortalsBaseUrl] = useState('https://portals.crm.archwayai.com');
-  const [apiBaseUrl, setApiBaseUrl] = useState('https://api.crm.archwayai.com');
+  const [portalsBaseUrl, setPortalsBaseUrl] = useState('http://127.0.0.1:4321');
+  const [apiBaseUrl, setApiBaseUrl] = useState('http://127.0.0.1:4201');
   const [loading, setLoading] = useState(true);
   const [minting, setMinting] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
@@ -1228,7 +1228,7 @@ function FormSettings({reset}:{reset:()=>void}) {
             {offerMeeting && <div className="crm-form-field">
               <label htmlFor="wf-booking-handoff">Meeting address (HTTPS)</label>
               <input id="wf-booking-handoff" form="form-settings" className="crm-input" type="url" required
-                placeholder="https://portals.crm.archwayai.com/book/..."
+                placeholder="https://portals.example.com/book/..."
                 value={bookingHandoffUrl} onChange={e => setBookingHandoffUrl(e.target.value)} />
             </div>}
           </div>

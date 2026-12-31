@@ -163,7 +163,7 @@ function SigningKey({config}:{config:DirectWebhookProviderConfig}) {
 }
 
 export function TranscriptConnectorsPanel({
-  apiBaseUrl = 'https://api.crm.archwayai.com',
+  apiBaseUrl = 'http://127.0.0.1:4201',
   initialConfig,
 }: {
   apiBaseUrl?: string;

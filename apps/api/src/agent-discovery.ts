@@ -1,5 +1,11 @@
-export function buildAgentCard(baseUrl: string): Record<string, unknown> {
+export function buildAgentCard(baseUrl: string, appBaseUrl?: string): Record<string, unknown> {
   const origin = baseUrl.replace(/\/+$/, '');
+  const resolvedAppUrl = (
+    appBaseUrl?.trim() ||
+    process.env.CRM_APP_URL?.trim() ||
+    process.env.CRM_APP_PUBLIC_URL?.trim() ||
+    'http://127.0.0.1:3020'
+  ).replace(/\/+$/, '');
   return {
     schema: 'archway.agent-card.v1',
     protocol: 'a2a-mcp-hybrid',
@@ -42,7 +48,7 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
           scheme: 'bearer',
           kind: 'scoped_agent_key',
           format: 'acrm_ag.<org_id>.<hex>',
-          mint_ui: 'https://crm.archwayai.com/governance',
+          mint_ui: `${resolvedAppUrl}/governance`,
         },
         {
           type: 'http',
@@ -120,7 +126,7 @@ export function buildLlmsTxt(baseUrl: string): string {
   return [
     '# Archway CRM',
     '',
-    '> Agent-first, Apache-2.0 B2B CRM backed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS (75 tables), 90-tool MCP, Dual-Mode archway.kb.v1 Knowledge and Skills virtual filesystem, private per-user cross-chat memory, three-channel governance policies, soft delete and restore, mailbox capture modes with reversible exclusion quarantine, outbound MCP client connectors, cross-record validation rules and computed formula/rollup fields, durable held-run playbooks, autonomous CRM-first meeting prep, grounded Ask & Act Revenue Agent, zero-entry auto-capture, Collaborative Inbox 2.0 with AI Copilot, cadence controls, real-time SSE notifications, TypeScript and Python SDKs, and Action Ledger governance.',
+    '> Agent-first, Apache-2.0 B2B CRM backed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS (91 tables), 94-tool MCP, Dual-Mode archway.kb.v1 Knowledge and Skills virtual filesystem, private per-user cross-chat memory, three-channel governance policies, soft delete and restore, mailbox capture modes with reversible exclusion quarantine, outbound MCP client connectors, cross-record validation rules and computed formula/rollup fields, durable held-run playbooks, autonomous CRM-first meeting prep, grounded Ask & Act Revenue Agent, zero-entry auto-capture, Collaborative Inbox 2.0 with AI Copilot, cadence controls, real-time SSE notifications, TypeScript and Python SDKs, and Action Ledger governance.',
     '',
     '## Quick connect',
     `- MCP JSON-RPC 2.0 (Streamable HTTP): ${origin}/v1/mcp`,

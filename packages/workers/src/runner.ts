@@ -275,7 +275,7 @@ async function main() {
     console.error('[crm-worker] DATABASE_URL is required');
     process.exit(1);
   }
-  const orgs = (process.env.ARCHWAY_CRM_WORKER_ORGS ?? process.env.ARCHWAY_CRM_ORG_ID ?? 'org_archwayai')
+  const orgs = (process.env.ARCHWAY_CRM_WORKER_ORGS ?? process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
@@ -295,7 +295,7 @@ async function main() {
   const publicBaseUrl =
     process.env.CRM_PUBLIC_BASE_URL ??
     process.env.ARCHWAY_CONSOLE_RESOURCE_URI ??
-    'https://api.crm.archwayai.com';
+    'http://127.0.0.1:4201';
   const oauthBroker = new OAuthTokenBroker({
     pool,
     vaultMasterKey: process.env.CRM_VAULT_MASTER_KEY,

@@ -1,0 +1,56 @@
+name: Bug report
+description: Report a bug in Archway CRM
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Do not report security or tenant-isolation vulnerabilities in a public issue.
+        Follow SECURITY.md to report them privately.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the expected behavior and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include exact commands, API requests, or UI steps.
+      placeholder: |
+        1. Run ./deploy/single-host/up.sh --seed
+        2. Open http://127.0.0.1:3020/today
+        3. Observe error...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Control Plane API (apps/api)
+        - Operator Workspace (apps/app)
+        - Buyer Portals (apps/portals)
+        - Background Worker (packages/workers)
+        - CLI or SDK (packages/cli, packages/sdk, packages/sdk-python)
+        - Rust/WASM Kernel (crates/crm-kernel)
+        - Database or Migrations (sql/, packages/db)
+        - Deploy or Docker (deploy/)
+        - Browser Extension (apps/extension)
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Deployment mode, OS, Docker/Node/PostgreSQL versions, and commit SHA.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or output
+      render: shell

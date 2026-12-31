@@ -82,11 +82,11 @@ export function journeyOutcome(result: SimulatedJourneyResult) {
 const SAMPLE_GTM_BUNDLE = {
   schema: 'archway.gtm.bundle.v1',
   portal_branding: {
-    brand_name: 'Archway AI',
+    brand_name: 'Example Co',
     logo_url: '',
     accent_color: '#0f766e',
-    support_email: 'sales@archwayai.com',
-    footer_text: 'Archway AI · Verified Buyer Portal',
+    support_email: 'sales@example.com',
+    footer_text: 'Example Co · Verified Buyer Portal',
   },
   gtm_scoring_rules: {
     tier1_min_score: 76,

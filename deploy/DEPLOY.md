@@ -31,7 +31,7 @@ Local endpoints after boot
 
 ### Manual Docker Compose steps
 
-If you manage `.env` externally, set `POSTGRES_ADMIN_PASSWORD`, `CRM_APP_PASSWORD`, `ARCHWAY_CRM_TOKEN`, `CRM_REPLY_SIGNING_SECRET`, and `CRM_PORTAL_SIGNING_SECRET`, then run the following commands.
+If you manage `.env` externally, set `POSTGRES_ADMIN_PASSWORD`, `CRM_APP_PASSWORD`, `ARCHWAY_CRM_TOKEN`, `CRM_REPLY_SIGNING_SECRET`, `CRM_PORTAL_SIGNING_SECRET`, `CRM_VAULT_MASTER_KEY`, and `ARCHWAY_CRM_SESSION_SECRET`, then run the following commands.
 
 ```sh
 set -a && . ./deploy/.env && set +a
@@ -72,10 +72,10 @@ Deploy [deploy/do-app.yaml](./do-app.yaml), which defines `crm-api` (Hono + Rust
 doctl apps create --spec deploy/do-app.yaml
 ```
 
-Set encrypted secrets in DigitalOcean App Platform (`DATABASE_URL`, `ADMIN_DATABASE_URL`, `ARCHWAY_CRM_TOKEN`, `CRM_REPLY_SIGNING_SECRET`, `CRM_PORTAL_SIGNING_SECRET`, `ARCHWAY_CRM_REPLY_SECRET`, `RESEND_API_KEY`, `ARCHWAY_ACTION_LEDGER_API_KEY`, and optionally `GEMINI_API_KEY` or `CRM_COMMERCE_WEBHOOK_SECRET`), then attach custom domains.
+Set encrypted secrets in DigitalOcean App Platform (`DATABASE_URL`, `ADMIN_DATABASE_URL`, `CRM_APP_PASSWORD`, `ARCHWAY_CRM_TOKEN`, `CRM_REPLY_SIGNING_SECRET`, `CRM_PORTAL_SIGNING_SECRET`, `CRM_VAULT_MASTER_KEY`, `ARCHWAY_CRM_REPLY_SECRET`, `RESEND_API_KEY`, `ARCHWAY_ACTION_LEDGER_API_KEY`, and optionally `GEMINI_API_KEY` or `CRM_COMMERCE_WEBHOOK_SECRET`), then attach custom domains.
 
 - `api.crm.archwayai.com` routes `/v1` (including `/v1/docs`, `/v1/openapi.json`, `/v1/llms-full.txt`, and `/v1/mcp`), `/.well-known/agent-card.json`, `/llms.txt`, `/llms-full.txt`, `/docs`, `/healthz`, and `/readyz` to `crm-api`.
-- `portals.crm.archwayai.com` routes `/` to `crm-portals` (or deploy `apps/portals` to Cloudflare Workers with `apps/portals/wrangler.jsonc`).
+- `portals.crm.archwayai.com` routes `/` to `crm-portals`. `apps/portals` uses `@astrojs/node` in standalone mode and runs on Docker, DigitalOcean App Platform, or any Node 24 host. Only `workers/bcc-router` deploys to Cloudflare Workers.
 
 ### 3. Operator workspace on Vercel
 

@@ -204,7 +204,7 @@ function deliveryStatusTone(status: string): string {
 
 export function SlackConnectorPanel({
   proposal,
-  apiBaseUrl = 'https://api.crm.archwayai.com',
+  apiBaseUrl = 'http://127.0.0.1:4201',
   orgId = 'org_demo',
   initialData = null,
   deferLoad = true,

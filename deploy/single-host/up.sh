@@ -35,6 +35,13 @@ ARCHWAY_CRM_TOKEN=$(openssl rand -hex 24)
 CRM_REPLY_SIGNING_SECRET=$(openssl rand -hex 24)
 CRM_PORTAL_SIGNING_SECRET=$(openssl rand -hex 24)
 CRM_COMMERCE_WEBHOOK_SECRET=$(openssl rand -hex 24)
+CRM_VAULT_MASTER_KEY=$(openssl rand -hex 32)
+ARCHWAY_CRM_SESSION_SECRET=$(openssl rand -hex 32)
+CRM_PUBLIC_BASE_URL=http://127.0.0.1:4201
+CRM_PUBLIC_API_URL=http://127.0.0.1:4201
+PORTALS_URL=http://127.0.0.1:4321
+CRM_APP_URL=http://127.0.0.1:3020
+CRM_APP_PUBLIC_URL=http://127.0.0.1:3020
 ARCHWAY_CRM_ORG_ID=org_demo
 ARCHWAY_CRM_WORKER_ORGS=org_demo
 CRM_MAIL_PROVIDER=sandbox
@@ -67,6 +74,8 @@ if [[ "${SEED_DEMO}" -eq 1 ]]; then
   docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" run --rm --no-deps \
     -e APP_DATABASE_URL="postgres://crm_app:${CRM_APP_PASSWORD}@postgres:5432/archway_crm" \
     -e SEED_ORG_ID="${ORG_ID}" \
+    -e CRM_PORTAL_SIGNING_SECRET="${CRM_PORTAL_SIGNING_SECRET}" \
+    -e CRM_REPLY_SIGNING_SECRET="${CRM_REPLY_SIGNING_SECRET}" \
     crm-api \
     sh -c 'node packages/cli/dist/index.js seed --database-url "$APP_DATABASE_URL" --org "$SEED_ORG_ID"'
 fi

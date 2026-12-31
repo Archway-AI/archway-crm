@@ -382,6 +382,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(cardJson.version, '2.5.0');
     assert.equal(cardJson.capabilities.mcp_tools, 94);
     assert.equal(cardJson.endpoints.mcp, 'https://api.crm.archwayai.com/v1/mcp');
+    assert.equal(cardJson.authentication.schemes[0].mint_ui, 'http://127.0.0.1:3020/governance');
 
     const wellKnownCard = await app.fetch(new Request('http://local/.well-known/agent-card.json'));
     assert.equal(wellKnownCard.status, 200);
@@ -391,6 +392,8 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     const llmsTxt = await llmsRes.text();
     assert.ok(llmsTxt.includes('/v1/mcp'));
     assert.ok(llmsTxt.includes('Idempotency-Key'));
+    assert.ok(llmsTxt.includes('94-tool MCP'));
+    assert.equal(llmsTxt.includes('75 tables'), false);
 
     // Interactive OpenAPI explorer renders without Bearer auth and /docs redirects to /v1/docs
     const docsRes = await app.fetch(new Request('http://local/v1/docs'));
@@ -400,6 +403,8 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     const docsHtml = await docsRes.text();
     assert.ok(docsHtml.includes('/v1/openapi.json'));
     assert.ok(docsHtml.includes('Archway CRM API Explorer'));
+    assert.ok(docsHtml.includes('href="http://127.0.0.1:3020"'));
+    assert.equal(docsHtml.includes('https://crm.archwayai.com'), false);
 
     const docsRedirect = await app.fetch(new Request('http://local/docs'));
     assert.equal(docsRedirect.status, 302);

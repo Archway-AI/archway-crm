@@ -55,4 +55,6 @@ COPY --from=node-builder --chown=node:node /app/package.json /app/pnpm-workspace
 COPY --from=node-builder --chown=node:node /app/node_modules ./node_modules
 COPY --from=node-builder --chown=node:node /app/packages ./packages
 USER node
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD ["node", "-e", "import('node:fs').then(f=>process.exit(f.readFileSync('/proc/1/cmdline','utf8').includes('runner.js')?0:1)).catch(()=>process.exit(1))"]
 CMD ["node", "packages/workers/dist/runner.js"]

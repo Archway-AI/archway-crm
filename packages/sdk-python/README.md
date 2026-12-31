@@ -1,6 +1,6 @@
 # Archway CRM Python SDK
 
-A Python client for the Archway CRM API. It needs Python 3.9 or later and has no third-party runtime dependencies. Licensed under Apache-2.0.
+A Python client for the Archway CRM API. It needs Python 3.10 or later and has no third-party runtime dependencies. Licensed under Apache-2.0.
 
 ## Install
 

@@ -197,7 +197,7 @@ export function Record360View({
   initialContext,
   initialEstateSignals = null,
   companyReviewQuote,
-  portalsBaseUrl = 'https://portals.crm.archwayai.com',
+  portalsBaseUrl = 'http://127.0.0.1:4321',
 }: {
   slug: string;
   initialContext: RecordContextData;

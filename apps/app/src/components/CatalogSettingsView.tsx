@@ -917,7 +917,7 @@ export function CatalogSettingsView({
                     id="cal-link"
                     aria-label="Meeting link template"
                     className="crm-input"
-                    placeholder="e.g. https://meet.google.com/archway-intro"
+                    placeholder="e.g. https://meet.google.com/team-intro"
                     value={calMeetingLink}
                     onChange={(e) => setCalMeetingLink(e.target.value)}
                   />

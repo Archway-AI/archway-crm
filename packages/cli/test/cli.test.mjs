@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
-import { runCli } from '../dist/index.js';
+import { mintSignedPortalToken, verifySignedPortalToken } from '@archwayai/crm-contracts/server';
+import { resolveApiUrl, resolveSeedPortalSecret, runCli } from '../dist/index.js';
 
 const CLI = fileURLToPath(new URL('../dist/index.js', import.meta.url));
 const PACK = fileURLToPath(new URL('../../../packs/b2b-wholesale-commerce.crm.json', import.meta.url));
@@ -240,6 +241,129 @@ describe('archway-crm ask and fs credentials', () => {
       const out = await run(args, { ARCHWAY_CRM_AGENT_KEY: AGENT_KEY, ARCHWAY_CRM_TOKEN: PERSON });
       assert.equal(out.code, 0, out.stderr);
       assert.deepEqual(seen, [`GET Bearer ${AGENT_KEY}`], args.join(' '));
+    }
+  });
+});
+
+describe('CLI portal secret and default local API URL safety', () => {
+  it('signs seeded portal tokens with CRM_PORTAL_SIGNING_SECRET ahead of CRM_REPLY_SIGNING_SECRET and honors --portal-secret', () => {
+    const portalSecret = 'portal_secret_distinct_from_reply_0123456789abcdef';
+    const replySecret = 'reply_secret_different_value_0123456789abcdef0123';
+    const flagSecret = 'explicit_cli_flag_secret_value_0123456789abcdef01';
+
+    const fromEnv = resolveSeedPortalSecret({}, {
+      CRM_PORTAL_SIGNING_SECRET: portalSecret,
+      CRM_REPLY_SIGNING_SECRET: replySecret,
+    });
+    assert.equal(fromEnv, portalSecret);
+
+    const minted = mintSignedPortalToken('org_demo', fromEnv);
+    const verifiedWithPortal = verifySignedPortalToken(minted.rawToken, portalSecret);
+    assert.equal(verifiedWithPortal.ok, true);
+    if (verifiedWithPortal.ok) {
+      assert.equal(verifiedWithPortal.orgId, 'org_demo');
+      assert.equal(verifiedWithPortal.tokenSha256, minted.tokenSha256);
+    }
+    const verifiedWithReply = verifySignedPortalToken(minted.rawToken, replySecret);
+    assert.equal(verifiedWithReply.ok, false);
+
+    assert.equal(
+      resolveSeedPortalSecret({}, { CRM_REPLY_SIGNING_SECRET: replySecret }),
+      replySecret,
+    );
+    assert.equal(
+      resolveSeedPortalSecret({ 'portal-secret': flagSecret }, { CRM_PORTAL_SIGNING_SECRET: portalSecret }),
+      flagSecret,
+    );
+    assert.equal(resolveSeedPortalSecret({}, {}), 'dev_reply_signing_secret_only');
+  });
+
+  it('defaults API URL to http://127.0.0.1:4201 across all subcommands and honors ARCHWAY_CRM_API_URL', async () => {
+    assert.equal(resolveApiUrl({}, {}), 'http://127.0.0.1:4201');
+    assert.equal(
+      resolveApiUrl({}, { ARCHWAY_CRM_API_URL: 'http://127.0.0.1:4999/' }),
+      'http://127.0.0.1:4999',
+    );
+    assert.equal(
+      resolveApiUrl({}, { CRM_API_URL: 'http://127.0.0.1:4888/' }),
+      'http://127.0.0.1:4888',
+    );
+    assert.equal(
+      resolveApiUrl(
+        { 'api-url': 'http://127.0.0.1:4777/' },
+        { ARCHWAY_CRM_API_URL: 'http://127.0.0.1:4999', CRM_API_URL: 'http://127.0.0.1:4888' },
+      ),
+      'http://127.0.0.1:4777',
+    );
+
+    const hitPaths = [];
+    const server = createServer((req, res) => {
+      hitPaths.push(`${req.method} ${req.url}`);
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/v1/mcp') {
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } }));
+        return;
+      }
+      if (req.url === '/v1/agents/eval') {
+        res.end(JSON.stringify({ ok: true, report: { overall_passed: true } }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true }));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const apiUrl = `http://127.0.0.1:${server.address().port}`;
+    const baseEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([k]) => !/^(ARCHWAY_CRM_|CRM_API_URL$)/.test(k)),
+    );
+
+    try {
+      const subcommands = [
+        ['ask', 'open deals'],
+        ['fs', 'ls'],
+        ['pipelines', 'list'],
+        ['gtm', 'buckets'],
+        ['eval'],
+      ];
+      for (const cmdArgs of subcommands) {
+        const res = await new Promise((resolve) => {
+          execFile(
+            process.execPath,
+            [CLI, ...cmdArgs],
+            { env: { ...baseEnv, ARCHWAY_CRM_API_URL: apiUrl, ARCHWAY_CRM_TOKEN: 'local_tok' } },
+            (err, _stdout, stderr) => resolve({ code: err?.code ?? 0, stderr }),
+          );
+        });
+        assert.equal(res.code, 0, `${cmdArgs.join(' ')} failed: ${res.stderr}`);
+      }
+
+      const mcpOut = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [CLI, 'mcp-stdio'], {
+          env: { ...baseEnv, ARCHWAY_CRM_API_URL: apiUrl, ARCHWAY_CRM_TOKEN: 'local_tok' },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (d) => { stdout += d.toString(); });
+        child.stderr.on('data', (d) => { stderr += d.toString(); });
+        child.on('error', reject);
+        child.on('close', (code) => resolve({ code, stdout, stderr }));
+        child.stdin.end(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })}\n`);
+      });
+      assert.equal(mcpOut.code, 0, mcpOut.stderr);
+      assert.match(mcpOut.stdout, /"tools":\[\]/);
+
+      assert.deepEqual(hitPaths, [
+        'POST /v1/agent/ask',
+        'GET /v1/filesystem',
+        'GET /v1/pipelines',
+        'GET /v1/analytics/origin-buckets',
+        'POST /v1/agents/eval',
+        'POST /v1/mcp',
+      ]);
+    } finally {
+      server.closeAllConnections?.();
+      server.close();
     }
   });
 });

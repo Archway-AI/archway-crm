@@ -438,7 +438,7 @@ function transportTone(transport: string): string {
 export function EnterpriseAdminPanel({
   routing = false,
   page,
-  apiBaseUrl = 'https://api.crm.archwayai.com',
+  apiBaseUrl = 'http://127.0.0.1:4201',
   initialData = null,
   deferLoad = true,
 }: EnterpriseAdminPanelProps = {}) {
@@ -1546,6 +1546,9 @@ export function EnterpriseAdminPanel({
         <div className="crm-identity-list">
           <Card className="crm-identity-card">
             <CardHeader><CardTitle>Company sign-in</CardTitle><CardDescription>One sign-in for your team</CardDescription></CardHeader>
+            <p className="crm-help" style={{ margin: '0 0 0.75rem' }}>
+              This panel manages the SAML and OpenID Connect provider directory. Interactive OIDC sign-in runs through Archway Console or reverse-proxy SSO, while standalone self-hosting uses built-in email and password sign-in.
+            </p>
             <div className="crm-identity-row">
               <span>Single sign-on<small>{!known.providers ? 'Status unavailable' : ssoProviders.length ? ssoProviders.length + ' configured' : 'Not set up'}. SAML or OpenID Connect.</small></span>
               <Button variant="secondary" aria-expanded={showSignIn} onClick={() => setShowSignIn(!showSignIn)}>{showSignIn ? 'Close' : 'Set up'}</Button>

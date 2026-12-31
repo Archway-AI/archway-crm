@@ -6,11 +6,11 @@
 [![PostgreSQL 18](https://img.shields.io/badge/PostgreSQL-18_FORCE_RLS-336791.svg)](docs/database.md)
 [![Rust / WASM](https://img.shields.io/badge/Kernel-Rust_%2F_WASM-dea584.svg)](crates/crm-kernel)
 
-Archway CRM is an Apache-2.0, self-hosted B2B AI CRM built on Rust and WebAssembly (`crates/crm-kernel`), TypeScript and Hono, PostgreSQL 18 with `FORCE ROW LEVEL SECURITY` across 91 tenant tables, Next.js 16, Astro 5, and optional Temporal. Every query compiles through the Rust/WASM kernel with zero raw SQL interpolation, every tenant table fails closed under the least-privilege `crm_app` role, and every high-risk AI action requires an explicit approval warrant. Analytical snapshots and semantic rollup queries export in DuckDB-compatible NDJSON and SQL formats.
+Archway CRM is an Apache-2.0, self-hosted B2B CRM built on Rust and WebAssembly (`crates/crm-kernel`), TypeScript and Hono, PostgreSQL 18 with `FORCE ROW LEVEL SECURITY` across 91 tenant tables, Next.js 16, Astro 5, and optional Temporal. Every query compiles through the Rust and WASM kernel with zero raw SQL interpolation. Every tenant table fails closed under the least-privilege `crm_app` role, and every high-risk AI action requires an explicit approval warrant.
 
 ## Quickstart
 
-Install Docker and OpenSSL, then clone the repository and boot the full self-hosted stack with a seeded B2B workspace (`org_demo`). See [database bootstrap timing](docs/database.md#database-bootstrap-timing) for measured install times and full-stack timing instructions.
+Install Docker and OpenSSL, then clone the repository and start the self-hosted stack with a seeded B2B workspace (`org_demo`). See [database bootstrap timing](docs/database.md#database-bootstrap-timing) for measured install times and timing instructions.
 
 ```sh
 git clone https://github.com/Archway-AI/archway-crm.git
@@ -18,16 +18,16 @@ cd archway-crm
 ./deploy/single-host/up.sh --seed
 ```
 
-`./deploy/single-host/up.sh --seed` generates random local secrets in `deploy/.env` (mode `0600`), runs migrations `0001` through `0028` as `crm_admin` to provision the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`), and seeds sample companies, people, deals, quotes, and buyer portal links as `crm_app`. It then starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`. Pass `--profile temporal` to Docker Compose to start the optional local Temporal dev server.
+`./deploy/single-host/up.sh --seed` generates random local secrets in `deploy/.env` (mode `0600`), including `CRM_VAULT_MASTER_KEY`, `ARCHWAY_CRM_SESSION_SECRET`, `CRM_PORTAL_SIGNING_SECRET`, and `CRM_REPLY_SIGNING_SECRET`. It runs migrations `0001` through `0028` as `crm_admin` to provision the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`), seeds sample companies, people, deals, quotes, and signed buyer portal links as `crm_app`, and starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`. Pass `--profile temporal` to Docker Compose to start the optional local Temporal dev server.
 
-Open the running local endpoints after boot:
+Open the local endpoints after boot:
 
 - Operator workspace at `http://127.0.0.1:3020/today`
 - Interactive OpenAPI 3.1 explorer at `http://127.0.0.1:4201/v1/docs`
 - Public buyer portals at `http://127.0.0.1:4321/`
 - Temporal UI at `http://127.0.0.1:8233/` (optional, when started with `--profile temporal`)
 
-Query the seeded companies over the `/v1/mcp` JSON-RPC 2.0 endpoint, compiled by `crm-kernel` WASM and enforced by PostgreSQL 18 `FORCE RLS`:
+Query the seeded companies over the `/v1/mcp` JSON-RPC 2.0 endpoint:
 
 ```sh
 TOKEN=$(awk -F= '/^ARCHWAY_CRM_TOKEN=/{print $2}' deploy/.env)
@@ -37,7 +37,7 @@ curl -fsS http://127.0.0.1:4201/v1/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"crm_query_records","arguments":{"object":"company","compact":true,"limit":5}}}'
 ```
 
-To query the same companies from Python, follow the [Python SDK quickstart](packages/sdk-python/README.md#install). It also shows how to call MCP with a scoped agent key.
+To query the same companies from Python, follow the [Python SDK quickstart](packages/sdk-python/README.md#install).
 
 To verify both the API and the `/today` workspace in one command, run `node --env-file=deploy/.env scripts/smoke-standalone.mjs`.
 
@@ -46,6 +46,45 @@ Stop the local stack:
 ```sh
 docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml down
 ```
+
+## Local development
+
+Run the services directly with Node 24, pnpm 10+, Rust, and local PostgreSQL 18 (`127.0.0.1:5441`):
+
+```sh
+pnpm install --frozen-lockfile
+cp .env.example .env
+docker compose up -d postgres
+pnpm run wasm:build
+pnpm run build
+set -a && source .env && set +a
+node packages/cli/dist/index.js migrate --database-url "$POSTGRES_ADMIN_URL" --app-password "$CRM_APP_PASSWORD"
+node packages/cli/dist/index.js seed --database-url "$DATABASE_URL" --org "$ARCHWAY_CRM_ORG_ID"
+pnpm run dev
+```
+
+Start individual services with `pnpm run dev:api`, `pnpm run dev:worker`, `pnpm run dev:app`, or `pnpm run dev:portals`.
+
+Run the verification suite and Python SDK tests:
+
+```sh
+pnpm run verify
+pnpm run test
+PYTHONPATH=packages/sdk-python python3 -m unittest discover -s packages/sdk-python/tests -v
+```
+
+## Solo-founder GTM compatibility
+
+This table compares what Archway CRM ships today against common solo-founder GTM stacks (HubSpot, Attio, Apollo, and Folk).
+
+| Workflow | What ships in Archway CRM today | Scope notes and prerequisites |
+| --- | --- | --- |
+| Prospecting and enrichment | Enrichment waterfall across Apollo, People Data Labs, Clearbit and Breeze, live domain fetch, and custom webhooks, plus Apollo people prospecting search and CSV import (`salesforce`, `hubspot`, `folk`, `attio`, `apollo`). | Bring your own Apollo API key (`$secretRef`) for Apollo enrichment and prospecting search. No built-in proprietary B2B contact database is bundled. |
+| Connectors and data sync | Native Slack connector (Block Kit deal alerts, meeting briefs, and interactive approvals), native Stripe webhook verification, outbound MCP connectors, and DuckDB-compatible NDJSON snapshot exports. | Segment, Intercom, and Snowflake ship as connector catalog recipes backed by signed webhooks and NDJSON exports rather than proprietary vendor sync daemons. |
+| Browser clipping | Zero-dependency Manifest V3 Chromium Browser Clipper (`apps/extension`) with DOM extraction for LinkedIn profiles, LinkedIn company pages, Gmail threads, and arbitrary web pages. | Clips over `/v1/mcp` (`crm_clip_upsert`) with duplicate lookup and Record 360 sidebar. |
+| Quotes, CPQ, and buyer rooms | Multi-pipeline CPQ quotes with BigInt FX, volume tiers, multi-page Unicode Quote PDFs, and signed Buyer Deal Rooms (`/q/`, `/apply/`, `/book/`, `/estimate/`). | Buyer rooms run on `apps/portals` (`@astrojs/node`) and verify HMAC-signed tokens minted with `CRM_PORTAL_SIGNING_SECRET`. |
+| Email deliverability and sync | AWS SES SigV4 and Resend transactional mail with bounce suppression and RFC 8058 one-click unsubscribe, plus Gmail, Microsoft 365, IMAP/SMTP, and Cloudflare BCC rep mailboxes. | Bulk marketing campaigns stay out of scope (transactional Lane 2 blocks cold outbound). New single-host installs start with `CRM_DISABLE_AUTOMATED_OUTBOUND=1`. |
+| Auth, SSO, and AI approvals | Standalone operator auth (email and password or operator token) and PostgreSQL-backed local approval warrants, plus optional Archway Console OIDC and external Action Ledger. | The Enterprise SSO panel manages the SAML and OIDC provider directory. Interactive OIDC sign-in runs via Archway Console or reverse-proxy SSO. |
 
 ## Architecture
 
@@ -70,19 +109,19 @@ flowchart LR
 
 ## Capabilities
 
-- **Default-deny 94-tool MCP server, multi-agent coordination, and SDKs.** `/v1/mcp` exposes 94 tools (9 Action Ledger warrant-gated), 6 `crm://*` resources, and 4 workflow prompts. Mint scoped agent keys (`acrm_ag.<org>.<hex>`) with exact-name tool allowlists (zero tools until explicitly named, with all persistent writes routed through `/v1/mcp`), claim per-record leases (`crm_claim_record`), log cross-bot handoffs (`crm_log_handoff`), enforce hourly mutation budgets, and integrate with `@archwayai/crm-sdk` or `packages/sdk-python`.
-- **Middle-out GTM capture router, GitOps config, and commercial safety.** Capture inbound leads from [acquisition feeds](docs/GTM-CAPTURE.md) via `POST /v1/gtm/capture` with immutable origin-bucket locking, deterministic `Idempotency-Key` and `submission_id` deduplication, consumer-domain protection (`gmail.com`, `hey.com`, `pm.me`), declarative `LOW`/`MID`/`HIGH` motion-lane routing, 4-field closed-deal return strokes, and version-controlled GTM config (`export`, `diff`, `apply`). Fail-closed commercial eligibility pauses outbound sequences for existing customers and accounts with unresolved critical support escalations, backed by `CRM_DISABLE_AUTOMATED_OUTBOUND=1` and `CRM_SHADOW_MODE=1`.
-- **Multi-pipeline customization, Stage-Gate Builder, and governed agent authoring.** Create unlimited pipelines (with starter templates for New Business, Renewals and Expansion, Partner Channel, and Wholesale and Enterprise), edit stages with probabilities, rotting SLAs, and Stage-Gate Blueprints from `/pipeline`, `/catalog`, `/ask`, CLI, SDKs, or MCP, transfer deals across pipelines atomically, and protect destructive edits behind workspace policies and Action Ledger warrants.
-- **Full-screen streaming Ask and Act (`/ask`) and governed AI backfill.** Run persisted multi-turn Ask threads with SSE token streaming, live CRM tool calls, inline sortable tables, inline SVG charts, chat-proposed schema updates, and warrant-gated batch AI field backfills under full human RBAC enforcement.
-- **Dense semantic embeddings and Hybrid RRF search.** Store normalized `real[]` embeddings in `crm_semantic_embeddings` with pure PostgreSQL 18 SQL `crm_cosine_similarity` (zero extension dependency), supporting OpenAI, OpenRouter, and Gemini `/v1/embeddings` plus a deterministic 256-dimension fallback.
+- **Default-deny 94-tool MCP server, multi-agent coordination, and SDKs.** `/v1/mcp` exposes 94 tools (9 warrant-gated), 6 `crm://*` resources, and 4 workflow prompts. Mint scoped agent keys (`acrm_ag.<org>.<hex>`) with exact-name tool allowlists (zero tools until granted, with persistent writes routed through `/v1/mcp`), claim per-record leases (`crm_claim_record`), log cross-bot handoffs (`crm_log_handoff`), enforce hourly mutation budgets, and integrate with `@archwayai/crm-sdk` or `packages/sdk-python`.
+- **Middle-out GTM capture router, GitOps config, and commercial safety.** Capture inbound leads from [acquisition feeds](docs/GTM-CAPTURE.md) via `POST /v1/gtm/capture` with immutable origin-bucket locking, deterministic `Idempotency-Key` and `submission_id` deduplication, consumer-domain protection (`gmail.com`, `hey.com`, `pm.me`), `LOW`, `MID`, and `HIGH` motion-lane routing, 4-field closed-deal return strokes, and version-controlled GTM config (`export`, `diff`, `apply`). Commercial eligibility checks pause outbound sequences for existing customers and accounts with unresolved critical support escalations, paired with `CRM_DISABLE_AUTOMATED_OUTBOUND=1` and `CRM_SHADOW_MODE=1`.
+- **Multi-pipeline customization, Stage-Gate Builder, and governed agent authoring.** Create multiple pipelines with starter templates (New Business, Renewals and Expansion, Partner Channel, and Wholesale and Enterprise), edit stages with probabilities, rotting SLAs, and Stage-Gate Blueprints from `/pipeline`, `/catalog`, `/ask`, CLI, SDKs, or MCP, transfer deals across pipelines atomically, and protect destructive edits behind workspace policies and approval warrants.
+- **Full-screen streaming Ask and Act (`/ask`) and governed AI backfill.** Run persisted multi-turn Ask threads with SSE token streaming, live CRM tool calls, inline sortable tables, inline SVG charts, chat-proposed schema updates, and warrant-gated batch AI field backfills under human RBAC enforcement.
+- **Dense semantic embeddings and Hybrid RRF search.** Store normalized `real[]` embeddings in `crm_semantic_embeddings` with pure PostgreSQL 18 SQL `crm_cosine_similarity` (zero extension dependency), with support for OpenAI, OpenRouter, and Gemini `/v1/embeddings` plus a deterministic 256-dimension fallback.
 - **Revival radar, buying-committee threading gaps, and knowledge dreaming.** Detect closed-lost deals entering their revival window, flag single-threaded high-value deals missing buying-committee roles, queue warm drafts directly into `/today`, synthesize recurring GTM learnings into `knowledge/workspace/gtm-learnings.md` with diff preview and human approval, generate zero-PII quarterly Evidence Drops, and run 3-step buyer journey simulations.
 - **Knowledge and skills virtual filesystem and per-user memory.** Manage sales skills and workspace docs standalone at `/v1/filesystem/*` with private cross-chat memory (`crm_user_agent_memories`), or pair with an external `archway.kb.v1` knowledge server.
 - **Native Slack connector and interactive approvals.** Deliver Block Kit meeting briefs, deal alerts, and interactive Approve and Reject cards verified with per-org derived HMAC-SHA256 signing secrets, `hooks.slack.com` host pinning, `team_id` binding, and replay deduplication.
 - **Enrichment waterfall and relationship intelligence.** Chain Apollo, People Data Labs, Clearbit and Breeze, and custom webhook enrichers with SSRF guards and auto-enrich on create. Compute 0 to 100 recency-decayed relationship strength scores, median reply hours, 30-day trends, and warm-intro team paths excluding `private` activities.
 - **Spreadsheet-grade Directory, custom Record 360 layouts, and collaborative Inbox 2.0.** Resize columns, pin primary columns, navigate grids with Arrow and Enter keys, customize per-object Record 360 layouts with account GTM journey briefs, manage shared inbox triage with private `@mention` notes and AI Copilot reply drafts, and run opt-in open and click tracking with Sequence A/B variants and multi-inbox rotation.
-- **Interactive SVG analytics, forecasting, CPQ, and Buyer Deal Rooms.** Build multi-tab dashboards with `line`, `area`, `stacked_bar`, `bar`, `funnel`, and `pivot` SVG charts, time buckets, RBAC-scoped cross-object Company joins, `win_rate`, quarterly forecasts, multi-touch attribution, CPQ quotes with BigInt FX, DuckDB-compatible NDJSON snapshot exports, and live Buyer Quote Rooms and Pricing Estimators (`apps/portals`).
+- **Interactive SVG analytics, forecasting, CPQ, and Buyer Deal Rooms.** Build multi-tab dashboards with `line`, `area`, `stacked_bar`, `bar`, `funnel`, and `pivot` SVG charts, time buckets, RBAC-scoped cross-object Company joins, `win_rate`, quarterly forecasts, multi-touch attribution, CPQ quotes with BigInt FX and multi-page Unicode Quote PDFs, DuckDB-compatible NDJSON snapshot exports, and live Buyer Quote Rooms and Pricing Estimators (`apps/portals`).
 - **Chromium Browser Clipper extension (`apps/extension/`).** Clip Gmail threads, LinkedIn profiles, and company pages into Archway CRM over `/v1/mcp` (`crm_clip_upsert`) from a zero-dependency Apache-2.0 Manifest V3 popup and sidepanel.
-- **Enterprise standalone administration.** Configure hierarchical sales teams, round-robin territory auto-assignment rules, custom RBAC policies, three-channel governance matrices, reversible soft-delete restore, SAML and OIDC SSO providers, RFC 7643 and 7644 SCIM 2.0 provisioning (`crm_scim_*`), and a 6-app connector catalog (Stripe, Linear, Slack, Segment, Intercom, Snowflake).
+- **Enterprise standalone administration.** Configure hierarchical sales teams, round-robin territory auto-assignment rules, custom RBAC policies, three-channel governance matrices, reversible soft-delete restore, SAML and OIDC SSO provider records, RFC 7643 and 7644 SCIM 2.0 provisioning (`crm_scim_*`), and a 6-app connector catalog (Stripe, Linear, Slack, Segment, Intercom, Snowflake).
 
 ## Documentation
 
@@ -92,22 +131,22 @@ flowchart LR
 - [docs/RFC-PHASE-0.md](docs/RFC-PHASE-0.md) covers architecture, spike results, custom objects, and email lanes.
 - [DESIGN.md](DESIGN.md) defines design tokens and component rules.
 - [docs/OSS-RELEASE-CHECKLIST.md](docs/OSS-RELEASE-CHECKLIST.md) tracks open-source release verification gates.
-- [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), and [CONTRIBUTING.md](CONTRIBUTING.md) cover release history, security boundaries, and contributor rules.
+- [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) cover release history, security boundaries, contributor rules, and community standards.
 
 ## Workspace packages
 
 - `crates/crm-kernel` compiles Filter ASTs to parameterized PostgreSQL SQL, evaluates Stage-Gate Blueprints and formulas, scores dedupe and relationship warmth, computes RFC 8785 digests, and scans for raw secrets.
 - `packages/kernel-wasm` loads the WebAssembly build of `crm-kernel` in Node and browsers.
-- `packages/contracts` holds Zod request schemas, natural-language filter parsing, CSV and incumbent CRM importers, signed portal tokens, quote PDF rendering, and OIDC JWT verification.
+- `packages/contracts` holds Zod request schemas, natural-language filter parsing, CSV and incumbent CRM importers, signed portal tokens, multi-page Unicode quote PDF rendering, and OIDC JWT verification.
 - `packages/db` and `sql/` contain migrations `0001` through `0028` (91 `FORCE RLS` tables), least-privilege role setup, 1-RTT CTE repositories, multi-pipeline administration, commercial eligibility lookups, hybrid RRF and semantic search, zero-write simulation, multi-agent leases, webhooks, RBAC, forecasting, CPQ, calendars, documents, and enterprise admin repositories.
 - `packages/config` plans and applies `archway.crm.config.v1` starter packs with `$secretRef` validation.
-- `packages/mail` implements 4 rep email adapters (Gmail, Microsoft 365, IMAP/SMTP, Cloudflare BCC) and 2 transactional transports (Resend, Amazon SES) with cold-outbound blocking.
+- `packages/mail` implements 4 rep email adapters (Gmail, Microsoft 365, IMAP/SMTP, Cloudflare BCC) and 2 transactional transports (Resend, Amazon SES SigV4) with cold-outbound blocking.
 - `packages/semantic-layer` exports the `crm_revenue` metrics group, integer-cents Pipeline Waterfall analytics, and DuckDB-compatible rollup SQL.
 - `packages/flow-extension` ships the workflow extension manifest and 3 starter automation templates.
 - `packages/mcp` runs the 94-tool JSON-RPC 2.0 MCP server and Action Ledger v2 client.
 - `packages/sdk` exports `@archwayai/crm-sdk` (typed TypeScript client with automatic `Idempotency-Key` retries, agent budget tracking, and HMAC-SHA256 webhook signature verification).
-- [`packages/sdk-python`](packages/sdk-python/README.md) exports the zero-dependency Python 3.9+ `archway-crm` SDK covering core, v2.4, v2.5 multi-pipeline, and GTM Command Center routes.
-- `packages/cli` provides `archway-crm` commands (`migrate`, `seed`, `import`, `validate`, `plan`, `apply`, `export`, `query`, `ask`, `fs`, `pipelines`, `gtm <export|diff|apply|capture|buckets|revivals|evidence|dream|threading|simulate|sweep>`, `eval`, `mcp-stdio`).
+- [`packages/sdk-python`](packages/sdk-python/README.md) exports the zero-dependency Python 3.10+ `archway-crm` SDK for core, v2.4, v2.5 multi-pipeline, and GTM Command Center routes.
+- `packages/cli` provides `archway-crm` commands (`migrate`, `seed`, `import`, `validate`, `plan`, `apply`, `export`, `query`, `ask`, `fs`, `pipelines`, `gtm`, `eval`, `mcp-stdio`). All API commands default to `http://127.0.0.1:4201`.
 - `packages/workers` runs the durable worker loop, execution-time commercial eligibility and outbound interlock checks, Temporal workflow specs, Ask v2.4, field backfills, dense embeddings, Slack connector, enrichment waterfalls, relationship intelligence, email tracking, enterprise admin, playbooks, reply-intent classification, transcript extraction, meeting prep, and AI shadow evaluations.
 - `workers/bcc-router` forwards signed BCC mail from Cloudflare Email Routing to `/v1/mail/inbound/bcc`.
 - `agent-pack/` bundles the verified `AGENTS.md`, `permissions.json`, `mcp.json`, `config.json`, and `archway.manifest.json`.
@@ -115,15 +154,3 @@ flowchart LR
 - `apps/app` serves the Next.js 16 operator app (`/ask`, `/today`, `/pipeline`, `/inbox`, `/directory/[slug]`, `/records/[slug]/[id]`, `/reports`, `/catalog`, `/governance`) on port `3020`.
 - `apps/portals` serves the Astro 5 buyer portals (`/q/[token]`, `/apply/[token]`, `/book/[token]`, `/estimate/[token]`) on port `4321`.
 - `apps/extension` builds the zero-dependency Apache-2.0 Manifest V3 Chromium Browser Clipper extension.
-
-## Local development and verification
-
-Start local dev PostgreSQL 18 (`127.0.0.1:5441`) and Temporal (`127.0.0.1:7235` and `8235`) with root `docker-compose.yml` and `.env.example`, or run the workspace checks directly:
-
-```sh
-pnpm install --frozen-lockfile
-pnpm run wasm:build
-pnpm run verify
-pnpm run test
-PYTHONPATH=packages/sdk-python python3 -m unittest discover -s packages/sdk-python/tests -v
-```

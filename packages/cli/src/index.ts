@@ -50,6 +50,31 @@ function parseArgs(argv: string[]) {
   return { command: positionals[0] ?? 'help', args: positionals.slice(1), flags };
 }
 
+export function resolveApiUrl(
+  flags: Record<string, string | boolean>,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const raw =
+    (typeof flags['api-url'] === 'string' && flags['api-url'].trim()) ||
+    env.ARCHWAY_CRM_API_URL?.trim() ||
+    env.CRM_API_URL?.trim() ||
+    'http://127.0.0.1:4201';
+  return raw.replace(/\/+$/, '');
+}
+
+export function resolveSeedPortalSecret(
+  flags: Record<string, string | boolean>,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const fromFlag = typeof flags['portal-secret'] === 'string' ? flags['portal-secret'].trim() : '';
+  if (fromFlag) return fromFlag;
+  return (
+    env.CRM_PORTAL_SIGNING_SECRET?.trim() ||
+    env.CRM_REPLY_SIGNING_SECRET?.trim() ||
+    'dev_reply_signing_secret_only'
+  );
+}
+
 // REST refuses writes from agent keys.
 const canWriteOverRest = (token: string): boolean => token !== '' && !token.startsWith('acrm_ag.');
 const needsPersonToken = (command: string): string =>
@@ -214,15 +239,24 @@ export async function runCli(argv: string[]): Promise<number> {
   if (command === 'seed') {
     const dbUrl = typeof flags['database-url'] === 'string' ? flags['database-url'] : process.env.DATABASE_URL;
     if (!dbUrl) {
-      console.error('Usage: archway-crm seed --database-url <appUrl> [--org <orgId>] [--pack <slug>]');
+      console.error(
+        'Usage: archway-crm seed --database-url <appUrl> [--org <orgId>] [--pack <slug>] [--portal-secret <secret>]',
+      );
       return 2;
     }
     const orgId = typeof flags.org === 'string' ? flags.org : (process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo');
     const packSlug = typeof flags.pack === 'string' ? flags.pack : 'b2b-wholesale-commerce';
-    const portalSecret =
-      typeof flags['portal-secret'] === 'string'
-        ? flags['portal-secret']
-        : (process.env.CRM_REPLY_SIGNING_SECRET ?? 'dev_reply_signing_secret_only');
+    const portalSecret = resolveSeedPortalSecret(flags);
+
+    const SEED_DEAL_NS_TITLE = 'Northstar Q1 Regional Wholesale Rollout';
+    const SEED_DEAL_PC_TITLE = 'Pacific Craft 2027 Annual Private Label Renewal';
+    const SEED_QUOTE_TITLE = 'Northstar Q1 Wholesale Rollout — Net-30 Tier';
+    const SEED_TASK_NS_TITLE = 'Confirm Q1 cold-chain delivery window with Maya Chen';
+    const SEED_TASK_PC_TITLE = 'Share revised Net-30 tier schedule for Pacific Craft renewal';
+    const SEED_ACT_CALL_SUMMARY = 'Discovery call with Maya Chen — confirmed 20-pallet Q1 rollout and Net-30 terms';
+    const SEED_ACT_AGENT_SUMMARY =
+      'Drafted Quote v1 ($48,000) with 5.0% pallet discount — queued for Action Ledger approval';
+    const SEED_ACT_FLOW_SUMMARY = 'Flagged Pacific Craft renewal (19d in Quote & Terms, 10d SLA threshold)';
 
     const packPath = fileURLToPath(new URL(`../../../packs/${packSlug}.crm.json`, import.meta.url));
     const pack = JSON.parse(readFileSync(packPath, 'utf8'));
@@ -240,7 +274,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
       await repo.applyConfigPack(ctx, pack, { dryRun: false });
 
-      const comp = await repo.executeComposite(ctx, {
+      const baseComp = await repo.executeComposite(ctx, {
         rollbackOnFail: true,
         operations: [
           {
@@ -271,143 +305,270 @@ export async function runCli(argv: string[]): Promise<number> {
             uniqueField: 'primary_email_norm',
             data: { first_name: 'Devon', last_name: 'Patel', primary_email_norm: 'devon@pacificcraft.co', title: 'Director of Merchandising', company_id: '@pacific.id', relationship_score: 74 },
           },
-          {
-            refId: 'deal_ns',
-            op: 'create',
-            object: 'deal',
-            data: {
-              title: 'Northstar Q1 Regional Wholesale Rollout',
-              pipeline_slug: 'wholesale',
-              stage_slug: 'proposal',
-              amount_cents: 4_800_000,
-              probability_bps: 6000,
-              close_date: '2027-01-30',
-              company_id: '@northstar.id',
-              primary_person_id: '@maya.id',
-            },
-          },
-          {
-            refId: 'deal_pc',
-            op: 'create',
-            object: 'deal',
-            data: {
-              title: 'Pacific Craft 2027 Annual Private Label Renewal',
-              pipeline_slug: 'wholesale',
-              stage_slug: 'proposal',
-              amount_cents: 12_500_000,
-              probability_bps: 8000,
-              close_date: '2027-01-15',
-              company_id: '@pacific.id',
-              primary_person_id: '@devon.id',
-            },
-          },
-          {
-            refId: 'link_ns',
-            op: 'link',
-            data: {
-              relation_slug: 'deal_buying_committee',
-              source_object_slug: 'deal',
-              source_record_id: '@deal_ns.id',
-              target_object_slug: 'person',
-              target_record_id: '@maya.id',
-              role: 'champion',
-            },
-          },
         ],
       });
 
-      const northstarId = String(comp.results.northstar!.id);
-      const dealNsId = String(comp.results.deal_ns!.id);
-      const dealPcId = String(comp.results.deal_pc!.id);
+      const northstarId = String(baseComp.results.northstar!.id);
+      const pacificId = String(baseComp.results.pacific!.id);
+      const mayaId = String(baseComp.results.maya!.id);
+      const devonId = String(baseComp.results.devon!.id);
 
-      // Backdate Pacific Craft's stage_entered_at by 19 days so /today demonstrates live rotting SLA alerts
-      await withOrgTx(pool, orgId, async (client) => {
-        await client.query(
-          `UPDATE public.crm_deals SET stage_entered_at = now() - interval '19 days' WHERE id = $1`,
-          [dealPcId],
+      const existing = await withOrgTx(pool, orgId, async (client) => {
+        const dealsRes = await client.query<{ id: string; title: string }>(
+          `SELECT id, title FROM public.crm_deals
+           WHERE title = ANY($1::text[]) AND archived_at IS NULL
+           ORDER BY created_at ASC`,
+          [[SEED_DEAL_NS_TITLE, SEED_DEAL_PC_TITLE]],
         );
+        const dealsByTitle = new Map<string, string>();
+        for (const row of dealsRes.rows) {
+          if (!dealsByTitle.has(row.title)) dealsByTitle.set(row.title, String(row.id));
+        }
+
+        const dealNsExisting = dealsByTitle.get(SEED_DEAL_NS_TITLE) ?? null;
+        const dealPcExisting = dealsByTitle.get(SEED_DEAL_PC_TITLE) ?? null;
+
+        const [linkRes, quoteRes, tasksRes, actsRes, tokensRes] = await Promise.all([
+          dealNsExisting
+            ? client.query<{ id: string }>(
+                `SELECT id FROM public.crm_record_links
+                 WHERE relation_slug = 'deal_buying_committee'
+                   AND source_record_id = $1 AND target_record_id = $2
+                 LIMIT 1`,
+                [dealNsExisting, mayaId],
+              )
+            : Promise.resolve({ rows: [] as Array<{ id: string }> }),
+          dealNsExisting
+            ? client.query<{ id: string }>(
+                `SELECT id FROM public.crm_quotes
+                 WHERE deal_id = $1 AND title = $2
+                 ORDER BY version_num ASC LIMIT 1`,
+                [dealNsExisting, SEED_QUOTE_TITLE],
+              )
+            : Promise.resolve({ rows: [] as Array<{ id: string }> }),
+          client.query<{ title: string }>(
+            `SELECT title FROM public.crm_tasks WHERE title = ANY($1::text[])`,
+            [[SEED_TASK_NS_TITLE, SEED_TASK_PC_TITLE]],
+          ),
+          client.query<{ summary: string }>(
+            `SELECT summary FROM public.crm_activities WHERE summary = ANY($1::text[])`,
+            [[SEED_ACT_CALL_SUMMARY, SEED_ACT_AGENT_SUMMARY, SEED_ACT_FLOW_SUMMARY]],
+          ),
+          client.query<{ id: string; kind: string; slug: string | null; target_record_id: string | null }>(
+            `SELECT id, kind, slug, target_record_id FROM public.crm_portal_tokens
+             WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
+               AND (kind = 'quote_room' OR slug = ANY($1::text[]))`,
+            [['wholesale_application', 'alice_discovery']],
+          ),
+        ]);
+
+        return {
+          dealNsId: dealNsExisting,
+          dealPcId: dealPcExisting,
+          hasDealNsLink: linkRes.rows.length > 0,
+          quoteId: quoteRes.rows[0] ? String(quoteRes.rows[0].id) : null,
+          taskTitles: new Set(tasksRes.rows.map((r) => r.title)),
+          activitySummaries: new Set(actsRes.rows.map((r) => r.summary)),
+          portalTokens: tokensRes.rows,
+        };
       });
 
-      const quote = await repo.createQuote(ctx, dealNsId, {
-        title: 'Northstar Q1 Wholesale Rollout — Net-30 Tier',
-        currency: 'USD',
-        recipient_email: 'maya@northstarroasters.com',
-        line_items: [
-          { name: 'Single-Origin Wholesale Pallet (Case x48)', sku: 'SKU-ROAST-48', quantity: 20, unit_price_cents: 220_000, discount_bps: 500 },
-          { name: 'Cold Chain Regional Delivery & Merchandising Kit', sku: 'SKU-LOG-01', quantity: 1, unit_price_cents: 620_000 },
-        ],
-      });
+      let dealNsId = existing.dealNsId;
+      let dealPcId = existing.dealPcId;
+      let dealsCreated = 0;
+      const missingOps: Array<
+        | { refId: string; op: 'create'; object: 'deal'; data: Record<string, unknown> }
+        | { refId: string; op: 'link'; data: Record<string, unknown> }
+      > = [];
 
-      // Seed realistic open tasks & timeline/awareness activity so /today and Record 360 look complete out of the box
-      await repo.createTask(ctx, {
-        object_slug: 'deal',
-        record_id: dealNsId,
-        title: 'Confirm Q1 cold-chain delivery window with Maya Chen',
-        priority: 'high',
-        assignee_id: 'alice',
-        due_at: new Date(Date.now() + 2 * 86_400_000).toISOString(),
-      });
-      await repo.createTask(ctx, {
-        object_slug: 'deal',
-        record_id: dealPcId,
-        title: 'Share revised Net-30 tier schedule for Pacific Craft renewal',
-        priority: 'normal',
-        assignee_id: 'alice',
-        due_at: new Date(Date.now() + 4 * 86_400_000).toISOString(),
-      });
-      await repo.createActivity(ctx, {
-        object_slug: 'company',
-        record_id: northstarId,
-        kind: 'call',
-        summary: 'Discovery call with Maya Chen — confirmed 20-pallet Q1 rollout and Net-30 terms',
-        body_text: 'Maya approved sample roast profile across 14 regional stores; requested finalized quote PDF for procurement sign-off.',
-      });
-      await repo.createActivity(
-        { ...ctx, actorKind: 'agent', actorId: 'revenue-agent', sourceKind: 'agent' },
-        {
+      if (!dealNsId) {
+        missingOps.push({
+          refId: 'deal_ns',
+          op: 'create',
+          object: 'deal',
+          data: {
+            title: SEED_DEAL_NS_TITLE,
+            pipeline_slug: 'wholesale',
+            stage_slug: 'proposal',
+            amount_cents: 4_800_000,
+            probability_bps: 6000,
+            close_date: '2027-01-30',
+            company_id: northstarId,
+            primary_person_id: mayaId,
+          },
+        });
+        dealsCreated += 1;
+      }
+      if (!dealPcId) {
+        missingOps.push({
+          refId: 'deal_pc',
+          op: 'create',
+          object: 'deal',
+          data: {
+            title: SEED_DEAL_PC_TITLE,
+            pipeline_slug: 'wholesale',
+            stage_slug: 'proposal',
+            amount_cents: 12_500_000,
+            probability_bps: 8000,
+            close_date: '2027-01-15',
+            company_id: pacificId,
+            primary_person_id: devonId,
+          },
+        });
+        dealsCreated += 1;
+      }
+      if (!existing.hasDealNsLink) {
+        missingOps.push({
+          refId: 'link_ns',
+          op: 'link',
+          data: {
+            relation_slug: 'deal_buying_committee',
+            source_object_slug: 'deal',
+            source_record_id: dealNsId ?? '@deal_ns.id',
+            target_object_slug: 'person',
+            target_record_id: mayaId,
+            role: 'champion',
+          },
+        });
+      }
+
+      if (missingOps.length > 0) {
+        const dealComp = await repo.executeComposite(ctx, {
+          rollbackOnFail: true,
+          operations: missingOps,
+        });
+        if (!dealNsId && dealComp.results.deal_ns?.id) {
+          dealNsId = String(dealComp.results.deal_ns.id);
+        }
+        if (!dealPcId && dealComp.results.deal_pc?.id) {
+          dealPcId = String(dealComp.results.deal_pc.id);
+          await withOrgTx(pool, orgId, async (client) => {
+            await client.query(
+              `UPDATE public.crm_deals SET stage_entered_at = now() - interval '19 days' WHERE id = $1`,
+              [dealPcId],
+            );
+          });
+        }
+      }
+
+      let quoteId = existing.quoteId;
+      let quotesCreated = 0;
+      if (!quoteId) {
+        const quote = await repo.createQuote(ctx, dealNsId!, {
+          title: SEED_QUOTE_TITLE,
+          currency: 'USD',
+          recipient_email: 'maya@northstarroasters.com',
+          line_items: [
+            { name: 'Single-Origin Wholesale Pallet (Case x48)', sku: 'SKU-ROAST-48', quantity: 20, unit_price_cents: 220_000, discount_bps: 500 },
+            { name: 'Cold Chain Regional Delivery & Merchandising Kit', sku: 'SKU-LOG-01', quantity: 1, unit_price_cents: 620_000 },
+          ],
+        });
+        quoteId = String(quote.quote.id);
+        quotesCreated = 1;
+      }
+
+      if (!existing.taskTitles.has(SEED_TASK_NS_TITLE)) {
+        await repo.createTask(ctx, {
           object_slug: 'deal',
-          record_id: dealNsId,
-          kind: 'note',
-          summary: 'Drafted Quote v1 ($48,000) with 5.0% pallet discount — queued for Action Ledger approval',
-        },
-      );
-      await repo.createActivity(
-        { ...ctx, actorKind: 'flow', actorId: 'rotting-deal-sweep', sourceKind: 'flow' },
-        {
+          record_id: dealNsId!,
+          title: SEED_TASK_NS_TITLE,
+          priority: 'high',
+          assignee_id: 'alice',
+          due_at: new Date(Date.now() + 2 * 86_400_000).toISOString(),
+        });
+      }
+      if (!existing.taskTitles.has(SEED_TASK_PC_TITLE)) {
+        await repo.createTask(ctx, {
           object_slug: 'deal',
-          record_id: dealPcId,
-          kind: 'note',
-          summary: 'Flagged Pacific Craft renewal (19d in Quote & Terms, 10d SLA threshold)',
-        },
-      );
+          record_id: dealPcId!,
+          title: SEED_TASK_PC_TITLE,
+          priority: 'normal',
+          assignee_id: 'alice',
+          due_at: new Date(Date.now() + 4 * 86_400_000).toISOString(),
+        });
+      }
+
+      if (!existing.activitySummaries.has(SEED_ACT_CALL_SUMMARY)) {
+        await repo.createActivity(ctx, {
+          object_slug: 'company',
+          record_id: northstarId,
+          kind: 'call',
+          summary: SEED_ACT_CALL_SUMMARY,
+          body_text: 'Maya approved sample roast profile across 14 regional stores; requested finalized quote PDF for procurement sign-off.',
+        });
+      }
+      if (!existing.activitySummaries.has(SEED_ACT_AGENT_SUMMARY)) {
+        await repo.createActivity(
+          { ...ctx, actorKind: 'agent', actorId: 'revenue-agent', sourceKind: 'agent' },
+          {
+            object_slug: 'deal',
+            record_id: dealNsId!,
+            kind: 'note',
+            summary: SEED_ACT_AGENT_SUMMARY,
+          },
+        );
+      }
+      if (!existing.activitySummaries.has(SEED_ACT_FLOW_SUMMARY)) {
+        await repo.createActivity(
+          { ...ctx, actorKind: 'flow', actorId: 'rotting-deal-sweep', sourceKind: 'flow' },
+          {
+            object_slug: 'deal',
+            record_id: dealPcId!,
+            kind: 'note',
+            summary: SEED_ACT_FLOW_SUMMARY,
+          },
+        );
+      }
 
       const expiresAt = new Date(Date.now() + 14 * 86_400_000).toISOString();
-      const qTok = mintSignedPortalToken(orgId, portalSecret);
-      await phase2.createPortalToken(ctx, {
-        kind: 'quote_room',
-        target_object_slug: 'quote',
-        target_record_id: String(quote.quote.id),
-        tokenSha256: qTok.tokenSha256,
-        expiresAt,
-      });
+      const hasQuoteToken = existing.portalTokens.some(
+        (t) => t.kind === 'quote_room' && String(t.target_record_id ?? '') === quoteId,
+      );
+      const hasFormToken = existing.portalTokens.some(
+        (t) => t.kind === 'lead_form' && t.slug === 'wholesale_application',
+      );
+      const hasBookToken = existing.portalTokens.some(
+        (t) => t.kind === 'booking_link' && t.slug === 'alice_discovery',
+      );
 
-      const fTok = mintSignedPortalToken(orgId, portalSecret);
-      await phase2.createPortalToken(ctx, {
-        kind: 'lead_form',
-        slug: 'wholesale_application',
-        tokenSha256: fTok.tokenSha256,
-        expiresAt,
-        config: { pipeline_slug: 'wholesale', round_robin_pool: ['alice', 'marcus'] },
-      });
+      let quoteRoomPath: string | null = null;
+      if (!hasQuoteToken) {
+        const qTok = mintSignedPortalToken(orgId, portalSecret);
+        await phase2.createPortalToken(ctx, {
+          kind: 'quote_room',
+          target_object_slug: 'quote',
+          target_record_id: quoteId!,
+          tokenSha256: qTok.tokenSha256,
+          expiresAt,
+        });
+        quoteRoomPath = `/q/${qTok.rawToken}`;
+      }
 
-      const bTok = mintSignedPortalToken(orgId, portalSecret);
-      await phase2.createPortalToken(ctx, {
-        kind: 'booking_link',
-        slug: 'alice_discovery',
-        tokenSha256: bTok.tokenSha256,
-        expiresAt,
-        config: { host_owner_id: 'alice' },
-      });
+      let formPath: string | null = null;
+      if (!hasFormToken) {
+        const fTok = mintSignedPortalToken(orgId, portalSecret);
+        await phase2.createPortalToken(ctx, {
+          kind: 'lead_form',
+          slug: 'wholesale_application',
+          tokenSha256: fTok.tokenSha256,
+          expiresAt,
+          config: { pipeline_slug: 'wholesale', round_robin_pool: ['alice', 'marcus'] },
+        });
+        formPath = `/apply/${fTok.rawToken}`;
+      }
+
+      let bookPath: string | null = null;
+      if (!hasBookToken) {
+        const bTok = mintSignedPortalToken(orgId, portalSecret);
+        await phase2.createPortalToken(ctx, {
+          kind: 'booking_link',
+          slug: 'alice_discovery',
+          tokenSha256: bTok.tokenSha256,
+          expiresAt,
+          config: { host_owner_id: 'alice' },
+        });
+        bookPath = `/book/${bTok.rawToken}`;
+      }
 
       console.log(
         JSON.stringify(
@@ -415,16 +576,19 @@ export async function runCli(argv: string[]): Promise<number> {
             ok: true,
             orgId,
             pack: packSlug,
+            idempotent_reused: Boolean(existing.dealNsId && existing.dealPcId && existing.quoteId),
             seeded: {
               companies: 2,
               people: 2,
               deals: 2,
               quotes: 1,
+              deals_created: dealsCreated,
+              quotes_created: quotesCreated,
             },
             portals: {
-              quote_room: `/q/${qTok.rawToken}`,
-              wholesale_application: `/apply/${fTok.rawToken}`,
-              booking_link: `/book/${bTok.rawToken}`,
+              quote_room: quoteRoomPath,
+              wholesale_application: formPath,
+              booking_link: bookPath,
             },
           },
           null,
@@ -466,7 +630,7 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (command === 'eval') {
-    const apiUrl = (typeof flags['api-url'] === 'string' ? flags['api-url'] : process.env.CRM_API_URL ?? 'http://127.0.0.1:4201').replace(/\/+$/, '');
+    const apiUrl = resolveApiUrl(flags);
     const token = typeof flags.token === 'string' ? flags.token : (process.env.ARCHWAY_CRM_TOKEN ?? '');
     const mode = typeof flags.mode === 'string' ? flags.mode : 'both';
     const res = await fetch(`${apiUrl}/v1/agents/eval`, {
@@ -483,11 +647,7 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (command === 'mcp-stdio') {
-    const apiUrl = (
-      typeof flags['api-url'] === 'string'
-        ? flags['api-url']
-        : process.env.CRM_API_URL ?? 'https://api.crm.archwayai.com'
-    ).replace(/\/+$/, '');
+    const apiUrl = resolveApiUrl(flags);
     const token =
       typeof flags.token === 'string'
         ? flags.token
@@ -533,11 +693,7 @@ export async function runCli(argv: string[]): Promise<number> {
       console.error('Usage: archway-crm ask "<question>" [--api-url <url>] [--token <token>] [--org <orgId>] [--format json|jsonl|yaml|pretty] [--transform <path>]');
       return 2;
     }
-    const apiUrl = (
-      typeof flags['api-url'] === 'string'
-        ? flags['api-url']
-        : process.env.CRM_API_URL ?? 'https://api.crm.archwayai.com'
-    ).replace(/\/+$/, '');
+    const apiUrl = resolveApiUrl(flags);
     const token = typeof flags.token === 'string' ? flags.token : (process.env.ARCHWAY_CRM_TOKEN ?? '');
     const orgId = typeof flags.org === 'string' ? flags.org : process.env.ARCHWAY_CRM_ORG_ID;
     if (!canWriteOverRest(token)) {
@@ -565,11 +721,7 @@ export async function runCli(argv: string[]): Promise<number> {
   if (command === 'fs') {
     const sub = args[0] ?? 'ls';
     const targetPath = args[1] ?? '';
-    const apiUrl = (
-      typeof flags['api-url'] === 'string'
-        ? flags['api-url']
-        : process.env.CRM_API_URL ?? 'https://api.crm.archwayai.com'
-    ).replace(/\/+$/, '');
+    const apiUrl = resolveApiUrl(flags);
     const isWrite = sub === 'put' || sub === 'rm';
     const token =
       typeof flags.token === 'string'
@@ -633,7 +785,7 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (command === 'pipelines') {
-    const apiUrl = String(flags['api-url'] ?? process.env.CRM_API_URL ?? 'http://127.0.0.1:4201').replace(/\/+$/, '');
+    const apiUrl = resolveApiUrl(flags);
     const token = String(flags.token ?? process.env.ARCHWAY_CRM_TOKEN ?? '');
     if (!token) {
       console.error('Missing token: pass --token or set ARCHWAY_CRM_TOKEN');
@@ -694,7 +846,7 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (command === 'gtm') {
-    const apiUrl = String(flags['api-url'] ?? process.env.CRM_API_URL ?? 'http://127.0.0.1:4201').replace(/\/+$/, '');
+    const apiUrl = resolveApiUrl(flags);
     const token = String(flags.token ?? process.env.ARCHWAY_CRM_TOKEN ?? '');
     if (!token) {
       console.error('Missing token: pass --token or set ARCHWAY_CRM_TOKEN');
@@ -861,8 +1013,8 @@ export async function runCli(argv: string[]): Promise<number> {
       version: '2.5.0',
       commands: [
         'migrate --database-url <adminUrl> --app-password <secret>',
-        'seed --database-url <appUrl> [--org org_demo]',
-        'import --source salesforce|hubspot|folk --database-url <appUrl> [--companies ... --people ... --deals ...]',
+        'seed --database-url <appUrl> [--org org_demo] [--portal-secret <secret>]',
+        'import --source salesforce|hubspot|folk|attio --database-url <appUrl> [--companies ... --people ... --deals ...]',
         'validate <pack.json>',
         'plan <pack.json> [--prune]',
         'apply <pack.json> --dry-run=false',
