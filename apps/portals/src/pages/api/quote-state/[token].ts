@@ -15,6 +15,8 @@ export const GET: APIRoute = async ({ params }) => {
   const snapshot = {
     ok: true,
     status: quote.status,
+    version: quote.version_num,
+    payment: quote.payment_status ?? 'unpaid',
     milestones: milestones.map(({ id, title, owner_side, owner_name, due_date, status }) => ({
       id,
       title,
@@ -42,7 +44,7 @@ export const GET: APIRoute = async ({ params }) => {
         signed_at,
       }))
       .sort((a, b) => a.signing_order - b.signing_order),
-    progress_pct: milestones.length > 0 ? Math.round((completed / milestones.length) * 100) : 0,
+    progress_pct: milestones.length > 0 ? Math.round((completed / milestones.length) * 100) : null,
   };
   return new Response(JSON.stringify(snapshot), { status: 200, headers });
 };

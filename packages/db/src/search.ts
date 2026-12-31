@@ -249,6 +249,28 @@ export function computeHybridRrfRanking(
   };
 }
 
+const supportedCurrencies = new Set(Intl.supportedValuesOf('currency'));
+const centCurrencies = new Map<string, boolean>();
+
+// Build the whole subtitle before role masking. Only cents-based currencies have an unambiguous scale here.
+function searchSubtitle(slug: HybridSearchObjectSlug, subtitle: string, metadata: Record<string, unknown>): string {
+  if (slug !== 'deal' && slug !== 'quote') return subtitle;
+  const cents = slug === 'deal' ? metadata.amount_cents : metadata.total_cents;
+  const currency = metadata.currency;
+  if (typeof cents !== 'number' || !Number.isSafeInteger(cents) || cents < 0) return subtitle;
+  if (typeof currency !== 'string' || !supportedCurrencies.has(currency)) return subtitle;
+  if (!centCurrencies.has(currency)) {
+    const format = new Intl.NumberFormat('en-US', { style: 'currency', currency });
+    centCurrencies.set(currency, format.resolvedOptions().maximumFractionDigits === 2);
+  }
+  if (!centCurrencies.get(currency)) return subtitle;
+
+  // Split the integer before formatting so a large amount never rounds away its last cent.
+  const units = Math.floor(cents / 100).toLocaleString('en-US');
+  const fraction = String(cents % 100).padStart(2, '0');
+  return `${subtitle} · ${currency} ${units}.${fraction}`;
+}
+
 export class CrmWave6Repository {
   constructor(private readonly pool: Pool) {}
 
@@ -316,7 +338,7 @@ export class CrmWave6Repository {
              d.id::text AS record_id,
              ('/records/deal/' || d.id::text) AS href,
              d.title AS title,
-             (COALESCE(c.name, 'Deal') || ' · ' || d.stage_slug || ' · $' || ROUND(d.amount_cents / 100.0)::text) AS subtitle,
+             (COALESCE(c.name, 'Deal') || ' · ' || d.stage_slug) AS subtitle,
              (d.title || ' (' || d.pipeline_slug || ' / ' || d.stage_slug || ')') AS snippet,
              (d.title || ' ' || COALESCE(c.name, '') || ' ' || d.stage_slug || ' ' || d.pipeline_slug || ' ' || COALESCE(d.custom_fields::text, '')) AS searchable_text,
              ts_rank_cd(
@@ -464,7 +486,7 @@ export class CrmWave6Repository {
              qt.id::text AS record_id,
              ('/records/deal/' || qt.deal_id::text) AS href,
              qt.title AS title,
-             ('Quote v' || qt.version_num::text || ' · ' || qt.status || ' · $' || ROUND(qt.total_cents / 100.0)::text) AS subtitle,
+             ('Quote v' || qt.version_num::text || ' · ' || qt.status) AS subtitle,
              (qt.title || ' (' || qt.status || COALESCE(' · ' || qt.recipient_email, '') || ')') AS snippet,
              (qt.title || ' ' || COALESCE(qt.recipient_email, '') || ' ' || qt.status || ' quote proposal') AS searchable_text,
              ts_rank_cd(to_tsvector('english', COALESCE(qt.title, '')), q.tsq)::double precision AS fts_score,
@@ -552,7 +574,7 @@ export class CrmWave6Repository {
       record_id: row.record_id,
       href: row.href,
       title: row.title || row.record_id,
-      subtitle: row.subtitle,
+      subtitle: searchSubtitle(row.object_slug, row.subtitle, row.metadata_json ?? {}),
       snippet: row.snippet,
       searchableText: row.searchable_text,
       ftsScore: Number(row.fts_score ?? 0),

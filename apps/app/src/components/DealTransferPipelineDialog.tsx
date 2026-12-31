@@ -1,7 +1,8 @@
 'use client';
 
 import { useEffect, useId, useMemo, useState } from 'react';
-import { AlertTriangle, ArrowRightLeft, Lock, ShieldCheck, X } from 'lucide-react';
+import { AlertTriangle, Lock, ShieldCheck } from 'lucide-react';
+import { RecordPanel } from './RecordPanel';
 import { formatHumanLabel } from '@/lib/format';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
@@ -230,17 +231,6 @@ export function DealTransferPipelineDialog({
     };
   }, [open, dealId, currentPipelineSlug, currentStageSlug]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, submitting, onClose]);
-
   const selectedPipeline = useMemo(
     () => pipelines.find((p) => p.slug === targetPipelineSlug) ?? null,
     [pipelines, targetPipelineSlug],
@@ -265,7 +255,8 @@ export function DealTransferPipelineDialog({
     () =>
       pipelines.map((p) => ({
         value: p.slug,
-        label: `${p.name} (${p.currency})${p.slug === currentPipelineSlug ? ', current' : ''}${p.is_default ? ', default' : ''}`,
+        label: p.name,
+        hint: [p.currency, p.slug === currentPipelineSlug && 'Current', p.is_default && 'Default'].filter(Boolean).join(' · '),
       })),
     [pipelines, currentPipelineSlug],
   );
@@ -284,10 +275,11 @@ export function DealTransferPipelineDialog({
             }`,
           );
         }
-        const gateSuffix = gateParts.length > 0 ? `, ${gateParts.join(', ')}` : '';
+        const gateSuffix = gateParts.length > 0 ? ` · ${gateParts.join(', ')}` : '';
         return {
           value: st.slug,
-          label: `${st.name}, ${formatHumanLabel(st.stage_category)}, ${Math.round(st.probability_bps / 100)}%${gateSuffix}`,
+          label: st.name,
+          hint: `${formatHumanLabel(st.stage_category)} · ${Math.round(st.probability_bps / 100)}%${gateSuffix}`,
         };
       }),
     [selectedPipeline],
@@ -342,16 +334,11 @@ export function DealTransferPipelineDialog({
         return;
       }
 
-      const toPipeline =
-        typeof json?.to_pipeline_slug === 'string' && json.to_pipeline_slug
-          ? json.to_pipeline_slug
-          : targetPipelineSlug;
-      const toStage =
-        typeof json?.to_stage_slug === 'string' && json.to_stage_slug
-          ? json.to_stage_slug
-          : targetStageSlug;
-
-      onTransferred({ to_pipeline_slug: toPipeline, to_stage_slug: toStage });
+      if (json?.ok !== true || json.to_pipeline_slug !== targetPipelineSlug || json.to_stage_slug !== targetStageSlug) {
+        setFeedback({kind:'error', message:'Transfer unconfirmed. Check the deal before trying again.', violations:[]});
+        return;
+      }
+      onTransferred({to_pipeline_slug: targetPipelineSlug, to_stage_slug: targetStageSlug});
       onClose();
     } catch (err) {
       setFeedback({
@@ -370,110 +357,18 @@ export function DealTransferPipelineDialog({
   const stageHasRequiredRoles = (selectedStage?.stage_gate.required_link_roles.length ?? 0) > 0;
 
   return (
-    <div
-      className="crm-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={titleId}
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !submitting) onClose();
-      }}
-    >
-      <div
-        className="crm-modal"
-        style={{
-          maxHeight: '84vh',
-          display: 'flex',
-          flexDirection: 'column',
-          minWidth: 0,
-        }}
-      >
-        {/* Modal Header */}
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'flex-start',
-            justifyContent: 'space-between',
-            gap: '0.75rem',
-            padding: '1.125rem 1.25rem',
-            borderBottom: '1px solid var(--ds-line)',
-            flexShrink: 0,
-          }}
-        >
-          <div style={{ display: 'grid', gap: '0.1875rem', minWidth: 0 }}>
-            <h2
-              id={titleId}
-              style={{
-                margin: 0,
-                fontSize: '1rem',
-                fontWeight: 600,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '0.5rem',
-              }}
-            >
-              <ArrowRightLeft size={16} style={{ color: 'var(--ds-brand)', flexShrink: 0 }} />
-              Transfer Deal Pipeline
-            </h2>
-            <p
-              className="crm-muted"
-              style={{
-                margin: 0,
-                fontSize: '0.8125rem',
-                overflowWrap: 'anywhere',
-              }}
-            >
-              Move <strong style={{ color: 'var(--ds-foreground)' }}>{dealTitle}</strong> into another pipeline and stage under Stage-Gate enforcement.
-            </p>
-          </div>
-          <button
-            type="button"
-            className="crm-btn crm-btn-ghost crm-btn-sm"
-            disabled={submitting}
-            aria-label="Close transfer dialog"
-            onClick={onClose}
-          >
-            <X size={16} />
-          </button>
-        </div>
-
-        {/* Form Body & Footer */}
-        <form
-          onSubmit={handleSubmit}
-          style={{
-            display: 'flex',
-            flexDirection: 'column',
-            minHeight: 0,
-            flex: 1,
-          }}
-        >
-          <div
-            style={{
-              padding: '1rem 1.25rem',
-              display: 'grid',
-              gap: '0.875rem',
-              overflowY: 'auto',
-              minWidth: 0,
-            }}
-          >
-            {/* Current Pipeline / Stage Context */}
-            <div className="crm-subtle-banner" style={{ justifyContent: 'flex-start', gap: '0.5rem' }}>
-              <span className="crm-dim" style={{ fontWeight: 500 }}>Current:</span>
-              <span className="crm-pill" style={{ fontSize: '0.75rem' }}>
-                {currentPipeline?.name ?? formatHumanLabel(currentPipelineSlug)}
-              </span>
-              <span className="crm-dim">/</span>
-              <span className="crm-pill crm-pill-brand" style={{ fontSize: '0.75rem' }}>
-                {currentStage?.name ?? formatHumanLabel(currentStageSlug)}
-              </span>
-            </div>
+    <RecordPanel title="Transfer deal" submit="Transfer deal" busy={submitting}
+      blocked={!canSubmit} onSubmit={handleSubmit} onClose={onClose}>
+            <dl className="crm-plain-facts">
+              <dt>Deal</dt><dd style={{overflowWrap:"anywhere"}}>{dealTitle}</dd>
+              <dt>Current pipeline</dt><dd>{currentPipeline?.name || 'Name unavailable'}</dd>
+              <dt>Stage</dt><dd>{currentStage?.name || 'Name unavailable'}</dd>
+            </dl>
 
             {/* Inline 422 Stage-Gate Violation or 403 Approval Notice */}
             {feedback && (
               <div
-                className={
-                  feedback.kind === 'approval_required' ? 'crm-approval-callout' : 'crm-gate-callout'
-                }
+                className="crm-runs"
                 role="alert"
                 style={{ fontSize: '0.8125rem' }}
               >
@@ -488,7 +383,7 @@ export function DealTransferPipelineDialog({
                       {feedback.kind === 'approval_required'
                         ? 'Action Ledger approval required'
                         : feedback.kind === 'gate_violation'
-                          ? 'Stage-Gate Blueprint blocked this transfer'
+                          ? 'The destination requires more information'
                           : 'Transfer failed'}
                     </span>
                     <span style={{ color: 'var(--ds-foreground)', overflowWrap: 'anywhere' }}>
@@ -500,7 +395,7 @@ export function DealTransferPipelineDialog({
                           <li key={`${v.field ?? 'gate'}-${idx}`} style={{ color: 'var(--ds-foreground)' }}>
                             {v.field && (
                               <span className="crm-mono" style={{ fontWeight: 600, marginRight: '0.375rem' }}>
-                                {formatHumanLabel(v.field)} ({v.field}):
+                                {formatHumanLabel(v.field)} ·
                               </span>
                             )}
                             {v.message}
@@ -527,13 +422,13 @@ export function DealTransferPipelineDialog({
                 <div
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))',
+                    gridTemplateColumns: 'minmax(0, 1fr)',
                     gap: '0.75rem',
                     minWidth: 0,
                   }}
                 >
                   <div className="crm-form-field">
-                    <label htmlFor={`${titleId}-pipeline`} className="crm-form-label">Target pipeline</label>
+                    <label htmlFor={`${titleId}-pipeline`} className="crm-form-label">Move to</label>
                     <CrmSelect
                       id={`${titleId}-pipeline`}
                       ariaLabel="Target pipeline"
@@ -546,7 +441,7 @@ export function DealTransferPipelineDialog({
                   </div>
 
                   <div className="crm-form-field">
-                    <label htmlFor={`${titleId}-stage`} className="crm-form-label">Target stage</label>
+                    <label htmlFor={`${titleId}-stage`} className="crm-form-label">Stage</label>
                     <CrmSelect
                       id={`${titleId}-stage`}
                       ariaLabel="Target stage"
@@ -562,51 +457,27 @@ export function DealTransferPipelineDialog({
                   </div>
                 </div>
 
-                {/* Selected Stage Metadata & Stage-Gate Badges */}
+                <div className="crm-form-field">
+                  <label htmlFor={`${titleId}-notes`} className="crm-form-label">Reason</label>
+                  <textarea
+                    id={`${titleId}-notes`}
+                    className="crm-textarea"
+                    style={{ width: '100%', minWidth: 0, minHeight: '4.25rem' }}
+                    maxLength={1000}
+                    disabled={submitting}
+                    placeholder="Optional"
+                    value={notes}
+                    onChange={(e) => setNotes(e.target.value)}
+                  />
+                </div>
+                <p className="crm-help">The deal must meet the destination stage’s requirements.</p>
                 {selectedStage && (
-                  <div
-                    style={{
-                      padding: '0.75rem 0.875rem',
-                      border: '1px solid var(--ds-line)',
-                      borderRadius: 'var(--ds-radius-md)',
-                      backgroundColor: 'var(--ds-subtle)',
-                      display: 'grid',
-                      gap: '0.5rem',
-                      minWidth: 0,
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        flexWrap: 'wrap',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '0.375rem',
-                      }}
-                    >
-                      <span style={{ fontSize: '0.8125rem', fontWeight: 600, color: 'var(--ds-foreground)' }}>
-                        {selectedStage.name}
-                      </span>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-                        <span
-                          className={
-                            selectedStage.stage_category === 'won'
-                              ? 'crm-pill crm-pill-ok'
-                              : selectedStage.stage_category === 'lost'
-                                ? 'crm-pill crm-pill-danger'
-                                : 'crm-pill'
-                          }
-                          style={{ fontSize: '0.6875rem' }}
-                        >
-                          {formatHumanLabel(selectedStage.stage_category)}
-                        </span>
-                        <span className="crm-pill crm-num" style={{ fontSize: '0.6875rem' }}>
-                          {Math.round(selectedStage.probability_bps / 100)}% win prob
-                        </span>
+                  <div className="crm-runs">
+                    <div className="crm-panel-buttons">
                         {stageRequiresApproval && (
                           <span className="crm-pill crm-pill-warn" style={{ fontSize: '0.6875rem' }}>
                             <Lock size={10} />
-                            {selectedStage.stage_gate.requires_approval ? 'Approval gate' : 'Approval (Closed Won)'}
+                            {selectedStage.stage_gate.requires_approval ? 'Needs approval' : 'Approval to mark won'}
                           </span>
                         )}
                         {stageHasRequiredFields && (
@@ -623,7 +494,6 @@ export function DealTransferPipelineDialog({
                           </span>
                         )}
                       </div>
-                    </div>
 
                     {(stageHasRequiredFields || stageHasRequiredRoles) && (
                       <div className="crm-dim" style={{ display: 'grid', gap: '0.25rem', overflowWrap: 'anywhere' }}>
@@ -631,7 +501,7 @@ export function DealTransferPipelineDialog({
                           <span>
                             Required fields:{' '}
                             <span className="crm-mono" style={{ color: 'var(--ds-foreground)' }}>
-                              {selectedStage.stage_gate.required_fields.join(', ')}
+                              {selectedStage.stage_gate.required_fields.map(field => formatHumanLabel(field)).join(', ')}
                             </span>
                           </span>
                         )}
@@ -639,7 +509,7 @@ export function DealTransferPipelineDialog({
                           <span>
                             Required committee roles:{' '}
                             <span className="crm-mono" style={{ color: 'var(--ds-foreground)' }}>
-                              {selectedStage.stage_gate.required_link_roles.join(', ')}
+                              {selectedStage.stage_gate.required_link_roles.map(role => formatHumanLabel(role)).join(', ')}
                             </span>
                           </span>
                         )}
@@ -648,19 +518,7 @@ export function DealTransferPipelineDialog({
                   </div>
                 )}
 
-                <div className="crm-form-field">
-                  <label htmlFor={`${titleId}-notes`} className="crm-form-label">Transfer reason note (optional)</label>
-                  <textarea
-                    id={`${titleId}-notes`}
-                    className="crm-textarea"
-                    style={{ width: '100%', minWidth: 0, minHeight: '4.25rem' }}
-                    maxLength={1000}
-                    disabled={submitting}
-                    placeholder="Optional handoff context logged to the deal timeline and audit trail..."
-                    value={notes}
-                    onChange={(e) => setNotes(e.target.value)}
-                  />
-                </div>
+
 
                 {isSameDestination && (
                   <p className="crm-dim" style={{ margin: 0 }}>
@@ -669,39 +527,6 @@ export function DealTransferPipelineDialog({
                 )}
               </>
             )}
-          </div>
-
-          <div
-            className="crm-cmd-footer"
-            style={{
-              padding: '0.875rem 1.25rem',
-              flexWrap: 'wrap',
-              gap: '0.5rem',
-              flexShrink: 0,
-            }}
-          >
-            <span className="crm-dim">Checked against Stage-Gate rules</span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <button
-                type="button"
-                className="crm-btn crm-btn-sm"
-                disabled={submitting}
-                onClick={onClose}
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="crm-btn crm-btn-primary crm-btn-sm"
-                disabled={!canSubmit}
-              >
-                <ArrowRightLeft size={13} />
-                {submitting ? 'Transferring...' : 'Transfer deal'}
-              </button>
-            </div>
-          </div>
-        </form>
-      </div>
-    </div>
+    </RecordPanel>
   );
 }

@@ -197,7 +197,8 @@ test('Phase 4 Live Postgres 18 FORCE RLS E2E: SFDC/Folk Importers, Transcript/Br
     assert.equal(pdfRes.headers.get('content-type'), 'application/pdf');
     const pdfText = new TextDecoder().decode(pdfRes.buf);
     assert.ok(pdfText.startsWith('%PDF-1.4\n'));
-    assert.ok(pdfText.includes('USD 60,000.00'));
+    assert.ok(pdfText.includes('US dollars'));
+    assert.ok(pdfText.includes('Total  $60,000.00'));
 
     const formTok = await api('POST', '/v1/portals/tokens', { kind: 'lead_form', slug: 'turnstile_test' });
     const noTurnstile = await api(

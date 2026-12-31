@@ -85,7 +85,7 @@ export function planMultiInboxBatchEnrollment(input: {
 
   const activeEnrolledPeople = new Set(
     input.existingRuns
-      .filter((r) => r.cadence_slug === input.cadenceSlug && r.status === 'active')
+      .filter((r) => r.cadence_slug === input.cadenceSlug && (r.status === 'active' || r.status === 'paused'))
       .map((r) => r.person_id),
   );
 
@@ -124,7 +124,7 @@ export function planMultiInboxBatchEnrollment(input: {
       skipped.push({ person_id: person.id, reason: 'MISSING_EMAIL' });
       continue;
     }
-    if ((person.consent_state ?? 'unknown').toLowerCase() === 'withdrawn') {
+    if (['withdrawn', 'revoked', 'unsubscribed', 'do_not_contact'].includes((person.consent_state ?? 'unknown').toLowerCase().trim().replace(/[\s-]+/g, '_'))) {
       skipped.push({ person_id: person.id, reason: 'CONSENT_WITHDRAWN' });
       continue;
     }
@@ -184,7 +184,7 @@ export interface CadenceHealthSummary {
   stopped_deal_closed: number;
   stopped_consent: number;
   completed: number;
-  reply_pause_rate_pct: number;
+  reply_pause_rate_pct: number | null;
 }
 
 export function summarizeCadenceRunHealth(runs: readonly Record<string, unknown>[]): CadenceHealthSummary {
@@ -206,7 +206,7 @@ export function summarizeCadenceRunHealth(runs: readonly Record<string, unknown>
   }
 
   const total = runs.length;
-  const replyPauseRatePct = total > 0 ? Math.round((stoppedReply / total) * 1000) / 10 : 0;
+  const replyPauseRatePct = total > 0 ? Math.round((stoppedReply / total) * 1000) / 10 : null;
 
   return {
     total,

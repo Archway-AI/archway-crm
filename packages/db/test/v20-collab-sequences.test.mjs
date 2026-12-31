@@ -102,6 +102,7 @@ describe('computeSequenceMetrics', () => {
       other: { enrolled: 3, active: 0, replied: 3, completed: 0, opted_out: 0, reply_rate_bps: 10000 },
     });
     assert.deepEqual(computeSequenceMetrics([]), {});
+    assert.equal(computeSequenceMetrics([{cadence_name:"empty",status:"active",count:0}]).empty.reply_rate_bps, null);
   });
 
   it('is safe for cadences named like object members', () => {

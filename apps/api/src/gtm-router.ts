@@ -443,6 +443,7 @@ export interface OriginBucketSourceData {
     stage_slug: string;
     status: 'open' | 'won' | 'lost';
     amount_cents: number;
+    currency?: string | null;
     company_id: string | null;
     primary_person_id: string | null;
     custom_fields: Record<string, unknown>;
@@ -464,8 +465,9 @@ export interface OriginBucketMetricRow {
   open_pipeline_cents: number;
   won_deals_count: number;
   won_revenue_cents: number;
+  won_amounts_by_currency: Array<{ currency: string; amount_cents: number }> | null;
   lost_deals_count: number;
-  win_rate_bps: number;
+  win_rate_bps: number | null;
   revenue_per_lead_cents: number;
   avg_won_days_in_motion: number | null;
   avg_lost_days_in_motion: number | null;
@@ -487,6 +489,7 @@ export interface LossReasonEntry {
   competitor: string | null;
   time_in_motion_days: number;
   amount_cents: number;
+  stored_currency: string | null;
   recorded_at: string;
 }
 
@@ -494,7 +497,7 @@ export interface OriginBucketAnalyticsReport {
   generated_at: string;
   motion_lanes: {
     high_count: number;
-    high_share_pct: number;
+    high_share_pct: number | null;
     target_high_share_pct: number;
     mid_count: number;
     low_count: number;
@@ -507,7 +510,7 @@ export interface OriginBucketAnalyticsReport {
     total_won_deals: number;
     total_lost_deals: number;
     total_won_revenue_cents: number;
-    overall_win_rate_bps: number;
+    overall_win_rate_bps: number | null;
   };
   buckets: OriginBucketMetricRow[];
   calibration_alerts: CalibrationAlert[];
@@ -538,7 +541,23 @@ function readLaneFromCustomFields(cf: Record<string, unknown> | null | undefined
   return null;
 }
 
-export function computeOriginBucketAnalytics(source: OriginBucketSourceData): OriginBucketAnalyticsReport {
+const currencies = new Set(Intl.supportedValuesOf('currency'));
+
+function storedCurrency(deal: OriginBucketSourceData['deals'][number]) {
+  // An empty price is persisted as zero. The two cases cannot be distinguished here.
+  if (!Number.isSafeInteger(deal.amount_cents) || deal.amount_cents <= 0) return null;
+  const code = typeof deal.currency === 'string' ? deal.currency.trim().toUpperCase() : '';
+  if (!currencies.has(code)) return null;
+  const digits = new Intl.NumberFormat('en', { style: 'currency', currency: code }).resolvedOptions().maximumFractionDigits;
+  return digits === 2 ? code : null;
+}
+
+export function computeOriginBucketAnalytics(
+  source: OriginBucketSourceData,
+  dealRule?: { object_access: { read: boolean }; row_scope: string; hidden_fields: string[] },
+): OriginBucketAnalyticsReport {
+  const showStoredAmounts = dealRule?.object_access.read && dealRule.row_scope === 'all' &&
+    !dealRule.hidden_fields.includes('amount_cents') && !dealRule.hidden_fields.includes('currency');
   const personById = new Map(source.people.map((p) => [p.id, p]));
   const companyById = new Map(source.companies.map((c) => [c.id, c]));
 
@@ -552,6 +571,7 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
     open_pipeline_cents: number;
     won_deals_count: number;
     won_revenue_cents: number;
+    winsByCurrency: Map<string, number> | null;
     lost_deals_count: number;
     won_days_sum: number;
     won_days_n: number;
@@ -573,6 +593,7 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
         open_pipeline_cents: 0,
         won_deals_count: 0,
         won_revenue_cents: 0,
+        winsByCurrency: showStoredAmounts ? new Map() : null,
         lost_deals_count: 0,
         won_days_sum: 0,
         won_days_n: 0,
@@ -665,6 +686,13 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
     if (isWon) {
       acc.won_deals_count += 1;
       acc.won_revenue_cents += amountCents;
+      // A partial sum must never stand in for all wins in this source.
+      if (acc.winsByCurrency) {
+        const currency = storedCurrency(deal);
+        const sum = currency ? (acc.winsByCurrency.get(currency) ?? 0) + deal.amount_cents : null;
+        if (currency && sum !== null && Number.isSafeInteger(sum)) acc.winsByCurrency.set(currency, sum);
+        else acc.winsByCurrency = null;
+      }
       acc.won_days_sum += daysInMotion;
       acc.won_days_n += 1;
       totalWonDeals += 1;
@@ -691,6 +719,7 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
               : null,
           time_in_motion_days: daysInMotion,
           amount_cents: amountCents,
+          stored_currency: showStoredAmounts ? storedCurrency(deal) : null,
           recorded_at: closedAtIso,
         });
       }
@@ -704,7 +733,7 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
     .map(([bucket, acc]) => {
       const meta = getOriginBucketMeta(bucket);
       const decided = acc.won_deals_count + acc.lost_deals_count;
-      const winRateBps = decided > 0 ? Math.round((acc.won_deals_count / decided) * 10000) : 0;
+      const winRateBps = decided > 0 ? Math.round((acc.won_deals_count / decided) * 10000) : null;
       const revPerLead = acc.leads_count > 0 ? Math.round(acc.won_revenue_cents / acc.leads_count) : 0;
       return {
         bucket,
@@ -719,6 +748,9 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
         open_pipeline_cents: acc.open_pipeline_cents,
         won_deals_count: acc.won_deals_count,
         won_revenue_cents: acc.won_revenue_cents,
+        won_amounts_by_currency: acc.winsByCurrency
+          ? Array.from(acc.winsByCurrency, ([currency, amount_cents]) => ({ currency, amount_cents }))
+          : null,
         lost_deals_count: acc.lost_deals_count,
         win_rate_bps: winRateBps,
         revenue_per_lead_cents: revPerLead,
@@ -733,12 +765,12 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
     });
 
   const totalRouted = highCount + midCount + lowCount;
-  const highSharePct = totalRouted > 0 ? Math.round((highCount / totalRouted) * 100) : 0;
+  const highSharePct = totalRouted > 0 ? Math.round((highCount / totalRouted) * 100) : null;
   const decidedTotal = totalWonDeals + totalLostDeals;
-  const overallWinRateBps = decidedTotal > 0 ? Math.round((totalWonDeals / decidedTotal) * 10000) : 0;
+  const overallWinRateBps = decidedTotal > 0 ? Math.round((totalWonDeals / decidedTotal) * 10000) : null;
 
   const calibrationAlerts: CalibrationAlert[] = [];
-  if (totalRouted >= 5 && highSharePct > 15) {
+  if (totalRouted >= 5 && highSharePct != null && highSharePct > 15) {
     calibrationAlerts.push({
       severity: 'warn',
       code: 'HIGH_LANE_OVERLOADED',

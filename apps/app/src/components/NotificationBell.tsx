@@ -1,10 +1,12 @@
 'use client';
 
+import { Notice } from './Notice';
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import Link from 'next/link';
-import { Bell, RefreshCw } from 'lucide-react';
-import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { Bell, Calendar, Check, FileText, Mail, RefreshCw, Users } from 'lucide-react';
+import { Button, DataTable } from '@archwayai/ui/ui';
+import { formatRelativeTime } from '@/lib/format';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
 import { subscribeCrmStream } from '@/lib/use-crm-stream';
 
@@ -18,14 +20,14 @@ interface NotificationItem {
   created_at: string;
 }
 
-const KIND_PILLS: Record<string, { label: string; tone: string }> = {
-  deal_room_question: { label: 'Deal Room Q&A', tone: 'crm-pill-warn' },
-  quote_signed: { label: 'Quote Signed', tone: 'crm-pill-ok' },
-  mention: { label: 'Mention', tone: 'crm-pill-brand' },
-  buyer_reply: { label: 'Buyer Reply', tone: 'crm-pill-agent' },
-  transcript_review: { label: 'Transcript', tone: '' },
-  booking_created: { label: 'Booking', tone: 'crm-pill-ok' },
-  autopilot_queued: { label: 'Autopilot', tone: 'crm-pill-agent' },
+const NOTICE_KINDS = {
+  deal_room_question: { label: 'Buyer room question', icon: Mail },
+  quote_signed: { label: 'Quote signed', icon: Check },
+  mention: { label: 'Mention', icon: Users },
+  buyer_reply: { label: 'Buyer reply', icon: Mail },
+  transcript_review: { label: 'Transcript', icon: FileText },
+  booking_created: { label: 'Booking', icon: Calendar },
+  autopilot_queued: { label: 'Draft ready', icon: FileText },
 };
 
 const POLL_MS = 60_000;
@@ -81,6 +83,8 @@ export function NotificationBell({
   );
   const [failure, setFailure] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [marking, setMarking] = useState(false);
   const [position, setPosition] = useState<{ top: number; right: number }>({ top: 0, right: EDGE_PX });
   const buttonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -97,13 +101,16 @@ export function NotificationBell({
     try {
       const res = await fetch('/api/crm/notifications?limit=20', { signal: controller.signal });
       const json = (await res.json()) as { ok?: boolean; notifications?: NotificationItem[]; unread_count?: number };
-      if (!res.ok || !json.ok || !Array.isArray(json.notifications)) throw new Error('Notifications unavailable');
+      if (!res.ok || !json.ok || !Number.isInteger(json.unread_count) || !Array.isArray(json.notifications)) throw new Error('Notifications unavailable');
       if (controller.signal.aborted) return;
       setItems(json.notifications);
       setUnread(json.unread_count ?? 0);
       setFailure(null);
     } catch {
-      if (!controller.signal.aborted) setFailure('Could not load notifications.');
+      if (!controller.signal.aborted) {
+        setFailure('Notices are not available');
+        if (document.getElementById('crm-today-notice-failure')) setOpen(false);
+      }
     }
   }, []);
 
@@ -198,32 +205,53 @@ export function NotificationBell({
   }, [open, close]);
 
   const markRead = async (target: { ids: string[] } | { all: true }) => {
+    if (marking) return;
+    setMarking(true);
     // A poll already in flight would bring the old unread state back.
     requestRef.current?.abort();
     const readAt = new Date().toISOString();
     const ids = 'ids' in target ? target.ids : null;
-    setItems((prev) => prev?.map((n) => (!n.read_at && (!ids || ids.includes(n.id)) ? { ...n, read_at: readAt } : n)) ?? prev);
-    setUnread((count) => (ids ? Math.max(0, count - ids.length) : 0));
     const res = await fetch('/api/crm/notifications/read', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(target),
       keepalive: true,
     }).catch(() => null);
-    // Reloading on failure puts the true unread state back.
-    if (!res?.ok || dataSource === 'live') await load();
-    if (!res?.ok) setFailure('Could not mark notifications as read.');
+    if (res?.ok) {
+      setItems((prev) => prev?.map((n) => (!n.read_at && (!ids || ids.includes(n.id)) ? { ...n, read_at: readAt } : n)) ?? prev);
+      if (dataSource === 'live') await load();
+      else setUnread(count => ids ? Math.max(0, count - ids.length) : 0);
+    } else {
+      setFailure('Could not mark notifications as read.');
+    }
+    setMarking(false);
   };
 
-  const badge = formatNotificationBadge(unread);
+  useEffect(() => {
+    const showNotices = () => {
+      if (location.hash === '#notices') {
+        setOpen(true);
+        void load();
+        history.replaceState(history.state, '', location.pathname + location.search);
+      }
+    };
+    showNotices();
+    window.addEventListener('hashchange', showNotices);
+    return () => window.removeEventListener('hashchange', showNotices);
+  }, [load]);
+
+  const badge = failure ? null : formatNotificationBadge(unread);
+  const selected = selectedId ? items?.find(item => item.id === selectedId) : items?.[0];
+  const failureTarget = failure === 'Notices are not available' ? document.getElementById('crm-today-notice-failure') : null;
 
   return (
     <>
-      <button
+      {!failureTarget && <Button
+        id="notices"
         ref={buttonRef}
         type="button"
-        className="crm-btn crm-btn-ghost crm-bell-btn"
-        aria-label={unread > 0 ? `Notifications, ${unread} unread` : 'Notifications'}
+        variant="secondary"
+        aria-label={!failure && unread > 0 ? `Notifications, ${unread} unread` : 'Notifications'}
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => {
@@ -233,13 +261,21 @@ export function NotificationBell({
       >
         <Bell size={16} aria-hidden="true" />
         {badge && (
-          <span className="crm-num crm-bell-badge" aria-hidden="true">
+          <span className="crm-num" aria-hidden="true">
             {badge}
           </span>
         )}
-      </button>
+      </Button>}
 
-      {open &&
+      {failureTarget && createPortal(
+        <Notice error title="Notices could not load." action={<Button variant="secondary" size="sm" onClick={() => void load()}>Try again</Button>}>
+          You can still review tasks and decisions.
+        </Notice>, failureTarget,
+      )}
+      {failure && !failureTarget && !open && <Button variant="secondary" size="sm" onClick={() => void load()}>
+        Notices could not load · Try again
+      </Button>}
+      {open && !failureTarget &&
         createPortal(
           <div
             ref={panelRef}
@@ -251,8 +287,8 @@ export function NotificationBell({
               ...position,
               zIndex: 60,
               boxSizing: 'border-box',
-              width: '22rem',
-              maxWidth: 'min(22rem, calc(100vw - 1.5rem))',
+              width: '25rem',
+              maxWidth: 'calc(100vw - 1.5rem)',
               maxHeight: `calc(100dvh - ${position.top + EDGE_PX}px)`,
               overflowY: 'auto',
               border: '1px solid var(--crm-line-control)',
@@ -273,30 +309,26 @@ export function NotificationBell({
                 padding: '0.5rem 0.875rem',
               }}
             >
-              <h2 id={titleId} style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>
+              <h2 id={titleId} style={{ margin: 0, fontSize: '0.875rem', fontWeight: 500 }}>
                 Notifications
               </h2>
-              {unread > 0 && (
-                <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => void markRead({ all: true })}>
+              {!failure && unread > 0 && (
+                <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" style={{color:"var(--ds-muted)"}} disabled={marking} onClick={() => void markRead({ all: true })}>
                   Mark all read
                 </button>
               )}
             </div>
 
-            {failure && (
+            {failure && !failureTarget && (
               <div className="crm-subtle-banner" role="alert" style={{ margin: '0 0.875rem 0.75rem' }}>
                 <span>{failure}</span>
                 <button type="button" className="crm-btn crm-btn-sm" onClick={() => void load()}>
-                  <RefreshCw size={11} /> Retry
+                  <RefreshCw size={11} /> Try again
                 </button>
               </div>
             )}
-            {!items && !failure && (
-              <p className="crm-muted" style={{ margin: 0, padding: '0 0.875rem 0.875rem' }}>
-                Loading notifications...
-              </p>
-            )}
-            {items?.length === 0 && (
+            {!items && !failure && <DataTable<never> label="Notifications" rows={[]} columns={[]} rowId={() => ''} state="loading"/>}
+            {!failure && items?.length === 0 && (
               <p className="crm-muted" style={{ margin: 0, padding: '0 0.875rem 0.875rem' }}>
                 No notifications yet. Buyer replies, signatures, and @mentions appear here.
               </p>
@@ -307,14 +339,20 @@ export function NotificationBell({
                 <li key={item.id} style={{ borderTop: '1px solid var(--ds-line)' }}>
                   <NotificationEntry
                     item={item}
-                    onSelect={() => {
-                      if (!item.read_at) void markRead({ ids: [item.id] });
-                      if (item.href) close(false);
-                    }}
+                    selected={selected?.id === item.id}
+                    onSelect={() => setSelectedId(item.id)}
                   />
                 </li>
               ))}
             </ul>
+            {selected && <div className="crm-notice-footer">
+              <Button variant="ghost" size="sm" disabled={marking || !!selected.read_at}
+                onClick={() => void markRead({ids:[selected.id]})}>Mark selected read</Button>
+              {selected.href && <Link className="crm-btn crm-btn-ghost crm-btn-sm" href={selected.href} style={{color:"var(--ds-muted)"}} onClick={() => {
+                if (!selected.read_at) void markRead({ids:[selected.id]});
+                close(false);
+              }}>Open notice</Link>}
+            </div>}
           </div>,
           document.body,
         )}
@@ -336,47 +374,22 @@ const ENTRY_STYLE: CSSProperties = {
   cursor: 'pointer',
 };
 
-function NotificationEntry({ item, onSelect }: { item: NotificationItem; onSelect: () => void }) {
-  const pill = KIND_PILLS[item.kind] ?? { label: formatHumanLabel(item.kind), tone: '' };
-  const style = { ...ENTRY_STYLE, backgroundColor: item.read_at ? 'transparent' : 'var(--ds-subtle)' };
-  const content = (
-    <>
-      <span style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-        <span className={`crm-pill ${pill.tone}`}>
-          {!item.read_at && <span className="crm-pill-dot" role="img" aria-label="Unread" />}
-          {pill.label}
-        </span>
-        <span className="crm-dim crm-num" style={{ marginLeft: 'auto', whiteSpace: 'nowrap' }}>
-          {formatRelativeTime(item.created_at)}
-        </span>
+function NotificationEntry({ item, selected, onSelect }: { item: NotificationItem; selected: boolean; onSelect: () => void }) {
+  const kind = Object.entries(NOTICE_KINDS).find(([key]) => key === item.kind)?.[1];
+  const Icon = kind?.icon ?? Bell;
+  return (
+    <button type="button" className="crm-notice-entry" style={{
+      ...ENTRY_STYLE, backgroundColor: selected ? 'var(--ds-subtle)' : 'transparent',
+    }} aria-pressed={selected} onClick={onSelect}>
+      <span className="crm-notice-icon" title={kind?.label ?? 'Notice'}><Icon size={15} aria-hidden="true"/></span>
+      <span className="crm-notice-copy">
+        <span style={{ fontWeight: item.read_at ? 400 : 500 }}>{item.title}</span>
+        {item.body && <span className="crm-muted">{item.body}</span>}
       </span>
-      <span style={{ fontSize: '0.8125rem', fontWeight: item.read_at ? 400 : 600, overflowWrap: 'anywhere' }}>
-        {item.title}
+      <span className="crm-notice-time">
+        <time className="crm-dim" dateTime={item.created_at}>{formatRelativeTime(item.created_at)}</time>
+        {!item.read_at && <span className="crm-notice-unread" role="img" aria-label="Unread"/>}
       </span>
-      {item.body && (
-        <span
-          className="crm-muted"
-          style={{
-            display: '-webkit-box',
-            WebkitBoxOrient: 'vertical',
-            WebkitLineClamp: 2,
-            overflow: 'hidden',
-            fontSize: '0.75rem',
-            overflowWrap: 'anywhere',
-          }}
-        >
-          {item.body}
-        </span>
-      )}
-    </>
-  );
-  return item.href ? (
-    <Link href={item.href} style={style} onClick={onSelect}>
-      {content}
-    </Link>
-  ) : (
-    <button type="button" style={style} onClick={onSelect}>
-      {content}
     </button>
   );
 }

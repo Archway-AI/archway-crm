@@ -98,7 +98,7 @@ describe('parseAskSession', () => {
       ai_provider: 'deterministic',
       latency_ms: 12,
     });
-    assert.deepEqual(session.actions.map((a) => a.receipt), ['Queued in Autopilot. Call logged', null, null]);
+    assert.deepEqual(session.actions.map((a) => a.receipt), ['Queued. Call logged', null, null]);
     assert.deepEqual(session.citations, [{ href: '/records/deal/d1', label: 'Deal' }]);
     assert.equal(session.aiMeta.usedLlm, false);
     assert.equal(session.aiMeta.latencyMs, 12);
@@ -126,7 +126,7 @@ describe('AgentAnswer', () => {
 
 describe('Auto-capture helpers', () => {
   it('formats and clamps confidence', () => {
-    for (const [value, text] of [[0.92, '92%'], [0, '0%'], [1.4, '100%'], [-1, '0%'], [NaN, '0%']]) {
+    for (const [value, text] of [[0.92, '92%'], [0, '0%'], [1.4, '100%'], [-1, '0%'], [NaN, 'Unavailable']]) {
       assert.equal(formatCaptureConfidence(value), text);
     }
   });
@@ -217,11 +217,11 @@ describe('server rendering', () => {
 
   it('renders the auto-capture loading state', () => {
     const html = renderToStaticMarkup(createElement(AutoCaptureQueueCard, { compact: true }));
-    assert.match(html, /Zero-Entry Auto-Capture/);
+    assert.match(html, /Suggested contacts/);
     assert.match(html, /Loading suggestions/);
   });
 
   it('opens the inbox on the Open filter', () => {
-    assert.match(renderToStaticMarkup(createElement(InboxWorkspace)), /aria-pressed="true"[^>]*>Open /);
+    assert.match(renderToStaticMarkup(createElement(InboxWorkspace)), /aria-pressed="true"[^>]*>Open(?:\s|<)/);
   });
 });

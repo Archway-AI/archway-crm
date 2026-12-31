@@ -26,6 +26,7 @@ import {
   runRottingDealSweep,
   type CrmWorkerDeps,
 } from './index.js';
+import { DUE_CADENCE_RUNS_SQL } from './cadence-selection.js';
 import { OAuthTokenBroker } from './oauth-broker.js';
 import { evaluateAndRunPlaybooks } from './playbooks.js';
 
@@ -74,10 +75,7 @@ export async function runWorkerTickForOrg(
     withOrgReadQuery<{ id: string }>(
       deps.pool,
       orgId,
-      `SELECT id FROM public.crm_cadence_runs
-       WHERE status = 'active' AND (next_run_at IS NULL OR next_run_at <= now())
-       ORDER BY next_run_at ASC NULLS FIRST
-       LIMIT 20`,
+      DUE_CADENCE_RUNS_SQL,
     )
       .then((res) => res.rows.map((r) => r.id))
       .catch(() => []),
@@ -94,7 +92,7 @@ export async function runWorkerTickForOrg(
   let cadencesAdvanced = 0;
   for (const runId of dueCadences) {
     const res = await advanceRepCadenceStep(deps, sysActor, runId).catch(() => null);
-    if (res && res.outcome !== 'noop') cadencesAdvanced += 1;
+    if (res && res.outcome !== 'noop' && res.outcome !== 'awaiting_approval') cadencesAdvanced += 1;
   }
 
   for (const reopened of reopenedThreads) {

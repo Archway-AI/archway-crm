@@ -1,3 +1,4 @@
+import { workingHoursOnly, type CalendarEvidence } from './booking-hours.js';
 import { createHash } from 'node:crypto';
 import type { Pool } from 'pg';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
@@ -171,7 +172,7 @@ export class CrmWorkspaceRepository {
     const res = await withOrgReadQuery(
       this.pool,
       ctx.orgId,
-      `SELECT * FROM public.crm_calendar_connections ORDER BY updated_at DESC`,
+      `SELECT * FROM public.crm_calendar_connections ORDER BY updated_at DESC, id DESC`,
     );
     return res.rows;
   }
@@ -203,11 +204,11 @@ export class CrmWorkspaceRepository {
         ? `SELECT id, owner_id, provider, calendar_email, connect_binding_ref, timezone, meeting_link_template
            FROM public.crm_calendar_connections
            WHERE owner_id = $1 AND status = 'active'
-           ORDER BY updated_at DESC LIMIT 1`
+           ORDER BY updated_at DESC, id DESC LIMIT 1`
         : `SELECT id, owner_id, provider, calendar_email, connect_binding_ref, timezone, meeting_link_template
            FROM public.crm_calendar_connections
            WHERE status = 'active'
-           ORDER BY updated_at DESC LIMIT 1`,
+           ORDER BY updated_at DESC, id DESC LIMIT 1`,
       hostOwnerId ? [hostOwnerId] : undefined,
     );
     return res.rows[0] ?? null;
@@ -220,17 +221,21 @@ export class CrmWorkspaceRepository {
       daysAhead?: number;
       maxSlots?: number;
       fromDate?: Date;
+      observedProvider?: string | null;
       externalBusy?: Array<{ start: string; end: string }>;
     } = {},
   ): Promise<{
     host_owner_id: string;
     timezone: string;
     meeting_link_template: string | null;
+    working_hours_only: boolean;
     slots: FreeBusySlot[];
   }> {
     const availRes = await withOrgReadQuery<{
       payload: {
+        calendarHistory: CalendarEvidence[];
         cal: {
+          provider: string;
           owner_id: string;
           timezone: string;
           working_hours_json: WorkingHoursRule;
@@ -243,17 +248,25 @@ export class CrmWorkspaceRepository {
       this.pool,
       orgId,
       `WITH cal AS (
-         SELECT owner_id, timezone, working_hours_json, meeting_link_template
+         SELECT owner_id, timezone, working_hours_json, meeting_link_template, provider
          FROM public.crm_calendar_connections
          WHERE status = 'active'
            AND ($1::text IS NULL OR owner_id = $1::text)
-         ORDER BY updated_at DESC
+         ORDER BY updated_at DESC, id DESC
          LIMIT 1
        ),
        eff AS (
          SELECT COALESCE((SELECT owner_id FROM cal LIMIT 1), $1::text, 'sales_team') AS host
        )
        SELECT jsonb_build_object(
+         'calendarHistory', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'owner_id', owner_id, 'provider', provider, 'status', status,
+             'unbound', connect_binding_ref IS NULL
+           ))
+           FROM public.crm_calendar_connections
+           WHERE owner_id = $1::text
+         ), '[]'::jsonb),
          'cal', (SELECT row_to_json(cal) FROM cal LIMIT 1),
          'effectiveHost', (SELECT host FROM eff LIMIT 1),
          'bookings', COALESCE((
@@ -271,6 +284,7 @@ export class CrmWorkspaceRepository {
       [hostOwnerId],
     );
     const data = availRes.rows[0]?.payload ?? {
+      calendarHistory: undefined,
       cal: null,
       effectiveHost: hostOwnerId ?? 'sales_team',
       bookings: [],
@@ -300,6 +314,7 @@ export class CrmWorkspaceRepository {
 
     return {
       host_owner_id: data.effectiveHost,
+      working_hours_only: workingHoursOnly(hostOwnerId, data.calendarHistory, data.cal, opts.observedProvider),
       timezone,
       meeting_link_template: data.cal?.meeting_link_template ?? null,
       slots,
@@ -881,8 +896,8 @@ export class CrmWorkspaceRepository {
            FROM (SELECT * FROM public.crm_mailboxes ORDER BY created_at DESC) mb
          ), '[]'::jsonb),
          'calendars', COALESCE((
-           SELECT jsonb_agg(row_to_json(cal) ORDER BY cal.updated_at DESC)
-           FROM (SELECT * FROM public.crm_calendar_connections ORDER BY updated_at DESC) cal
+           SELECT jsonb_agg(row_to_json(cal) ORDER BY cal.updated_at DESC, cal.id DESC)
+           FROM (SELECT * FROM public.crm_calendar_connections ORDER BY updated_at DESC, id DESC) cal
          ), '[]'::jsonb)
        ) AS payload`,
     );
@@ -899,7 +914,7 @@ export class CrmWorkspaceRepository {
         replied: 0,
         completed: 0,
         opted_out: 0,
-        reply_rate_bps: 0,
+        reply_rate_bps: null,
       };
       return { ...template, metrics };
     });

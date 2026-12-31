@@ -1,9 +1,10 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import {Disclosure, Card, CardHeader, CardTitle, CardContent} from '@archwayai/ui/ui';
+import { CrmSelect } from './CrmSelect';
+import { useEffect, useState } from 'react';
 import { Check, Copy, FileText } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
-import { stableInitialJsonKey } from '@/lib/hydration-key';
 import {
   SAMPLE_B2B_CALL,
   TRANSCRIPT_PROVIDER_PRESETS,
@@ -55,14 +56,13 @@ function Quote({ quote, speaker }: { quote: string; speaker: string | null }) {
   );
 }
 
-function ExtractionReport({ result }: { result: ExtractionResult }) {
+function ExtractionReport({ result, details = false }: { result: ExtractionResult; details?: boolean }) {
   const { meddpicc, stageGateDiffProposal: proposal } = result;
   const found = SIGNAL_FIELDS.filter(([key]) => (meddpicc[key]?.length ?? 0) > 0);
   const missing = SIGNAL_FIELDS.filter(([key]) => (meddpicc[key]?.length ?? 0) === 0);
   const risks = meddpicc.risk_flags ?? [];
 
-  return (
-    <div role="status" style={{ display: 'grid', gap: '0.75rem', minWidth: 0 }}>
+  if (details) return <>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
         <span className="crm-pill crm-pill-agent crm-num">
           {found.length} of {SIGNAL_FIELDS.length} fields heard
@@ -70,7 +70,7 @@ function ExtractionReport({ result }: { result: ExtractionResult }) {
         {meddpicc.confidence_bps !== undefined && (
           <span className="crm-pill crm-num">{Math.round(meddpicc.confidence_bps / 100)}% confidence</span>
         )}
-        {result.activity_id && <span className="crm-pill crm-pill-ok">Call logged on the deal</span>}
+
       </div>
 
       {found.length > 0 && (
@@ -108,28 +108,17 @@ function ExtractionReport({ result }: { result: ExtractionResult }) {
         </div>
       )}
 
-      {proposal && (
-        <div className="crm-subtle-banner">
-          <div style={{ display: 'grid', gap: '0.375rem', minWidth: 0 }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-              <span className={`crm-pill ${result.queued_proposal ? 'crm-pill-ok' : ''}`}>
-                {result.queued_proposal ? 'Queued for review in Today' : 'Proposal preview'}
-              </span>
-              <strong style={{ overflowWrap: 'anywhere' }}>{proposal.headline}</strong>
-            </div>
-            {(proposal.payload?.field_diff ?? []).map((fill) => (
-              <span key={fill.field} style={{ overflowWrap: 'anywhere' }}>
-                {formatHumanLabel(fill.field)}: {fill.proposed_value}
-              </span>
-            ))}
-            {(proposal.payload?.still_missing?.length ?? 0) > 0 && (
-              <span className="crm-dim">
-                Still missing: {proposal.payload!.still_missing!.map((field) => formatHumanLabel(field)).join(', ')}
-              </span>
-            )}
-          </div>
-        </div>
-      )}
+      {proposal && <strong>{proposal.headline}</strong>}
+      </>;
+  return (
+    <div role="status" style={{ display: 'grid', gap: '0.75rem', minWidth: 0 }}>
+      {result.activity_id && <span className="crm-state" data-live="true">Call logged on the deal</span>}
+      {risks.map(risk=><span key={risk.flag}>Risk: {risk.quote || formatHumanLabel(risk.flag)}</span>)}
+      {!!proposal?.payload?.still_missing?.length && <span>Still missing: {proposal.payload.still_missing.map(field=>field.replaceAll('_',' ')).join(', ')}</span>}
+      {result.queued_proposal && <span className="crm-dim">1 change waits on Today for your yes</span>}
+
+      {proposal && !result.queued_proposal && <span>Proposal preview</span>}
+      {proposal?.payload?.field_diff?.map(fill=><span key={fill.field}>{formatHumanLabel(fill.field)}: {fill.proposed_value}</span>)}
     </div>
   );
 }
@@ -139,70 +128,82 @@ interface DirectWebhookProviderConfig {
   public_webhook_url: string;
   signature_headers: string[];
   signing_secret_prefix: string;
-  signing_secret?: string;
+  canReveal?: boolean;
+}
+
+function SigningKey({config}:{config:DirectWebhookProviderConfig}) {
+  const [key,setKey]=useState('');
+  const [busy,setBusy]=useState(false);
+  const [message,setMessage]=useState('');
+  async function reveal() {
+    setBusy(true);
+    setMessage('');
+    try {
+      const response=await fetch('/api/crm/webhooks/transcripts/config',{cache:'no-store'});
+      const data=await response.json();
+      const secret=data.providers?.find((item:DirectWebhookProviderConfig)=>item.provider===config.provider)?.signing_secret;
+      if (!response.ok || !data.ok || typeof secret!=='string' || !secret) throw Error();
+      setKey(secret);
+    } catch {setMessage('Could not show this key. Check your administrator access.');}
+    finally {setBusy(false);}
+  }
+  async function copy() {
+    try {await navigator.clipboard.writeText(key);setMessage('Copied');}
+    catch {setMessage('Could not copy. Select the key and copy it by hand.');}
+  }
+  return <div className="crm-setting-stack">
+    <span>Signing key · {config.signing_secret_prefix}</span>
+    {config.canReveal && (key ? <>
+      <input className="crm-input" aria-label="Signing key" readOnly value={key} onFocus={e=>e.currentTarget.select()}/>
+      <button className="crm-btn" type="button" onClick={copy}>Copy key</button>
+      <button className="crm-btn" type="button" onClick={()=>{setKey('');setMessage('');}}>Hide key</button>
+    </> : <button type="button" className="crm-btn" disabled={busy} onClick={reveal}>Show key</button>)}
+    {message && <span role="status">{message}</span>}
+  </div>;
 }
 
 export function TranscriptConnectorsPanel({
   apiBaseUrl = 'https://api.crm.archwayai.com',
   initialConfig,
-  deferLoad = false,
 }: {
   apiBaseUrl?: string;
   initialConfig?: { ok?: boolean; providers?: DirectWebhookProviderConfig[] } | null;
-  deferLoad?: boolean;
 }) {
-  const initialKey =
-    initialConfig?.ok && Array.isArray(initialConfig.providers)
-      ? stableInitialJsonKey('webhooks/transcripts/config', initialConfig.providers)
-      : null;
   const [preset, setPreset] = useState<TranscriptProviderPreset>(TRANSCRIPT_PROVIDER_PRESETS[0]!);
-  const [directConfig, setDirectConfig] = useState<Record<string, DirectWebhookProviderConfig>>(() => {
-    const byProvider: Record<string, DirectWebhookProviderConfig> = {};
-    if (initialConfig?.ok && Array.isArray(initialConfig.providers)) {
-      for (const item of initialConfig.providers) byProvider[item.provider] = item;
-    }
-    return byProvider;
-  });
-  const initialConfigRef = useRef(initialConfig);
-  initialConfigRef.current = initialConfig;
-  const appliedInitialKey = useRef<string | null>(initialKey);
   const [copied, setCopied] = useState(false);
-  const [copiedSecret, setCopiedSecret] = useState(false);
   const [dealId, setDealId] = useState('');
+  const [deals, setDeals] = useState<{value:string; label:string}[]>([]);
+  const [dealReadFailed, setDealReadFailed] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    async function readDeals() {
+      try {
+        const response = await fetch('/api/crm/objects/deal/query', {
+          method: 'POST', signal: controller.signal,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ filter: null, limit: 50 }),
+        });
+        const data = await response.json();
+        if (!response.ok || !Array.isArray(data.rows)) throw Error();
+        const rows: {id:string; title:string}[] = data.rows;
+        if (!controller.signal.aborted) setDeals(rows.filter(row => row.id && row.title)
+          .map(row => ({value: row.id, label: row.title})));
+      } catch {
+        if (!controller.signal.aborted) setDealReadFailed(true);
+      }
+    }
+    void readDeals();
+    return () => controller.abort();
+  }, []);
+  const selectedDeal = deals.find(deal => deal.value === dealId.trim());
+
   const [missingFields, setMissingFields] = useState('');
   const [transcript, setTranscript] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ExtractionResult | null>(null);
 
-  useEffect(() => {
-    if (initialKey !== null) {
-      if (appliedInitialKey.current !== initialKey && initialConfigRef.current?.ok && Array.isArray(initialConfigRef.current.providers)) {
-        appliedInitialKey.current = initialKey;
-        const byProvider: Record<string, DirectWebhookProviderConfig> = {};
-        for (const item of initialConfigRef.current.providers) byProvider[item.provider] = item;
-        setDirectConfig(byProvider);
-      }
-      return;
-    }
-    appliedInitialKey.current = null;
-    if (deferLoad) return;
-    let active = true;
-    fetch('/api/crm/webhooks/transcripts/config')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((json: { ok?: boolean; providers?: DirectWebhookProviderConfig[] } | null) => {
-        if (!active || !json?.ok || !Array.isArray(json.providers)) return;
-        const byProvider: Record<string, DirectWebhookProviderConfig> = {};
-        for (const item of json.providers) byProvider[item.provider] = item;
-        setDirectConfig(byProvider);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [initialKey, deferLoad]);
-
-  const activeDirect = directConfig[preset.id];
+  const activeDirect = initialConfig?.providers?.find(item=>item.provider===preset.id);
   const webhookUrl = activeDirect?.public_webhook_url ?? `${apiBaseUrl.replace(/\/+$/, '')}${preset.webhookPath}`;
 
   const handleCopy = async () => {
@@ -215,18 +216,10 @@ export function TranscriptConnectorsPanel({
     }
   };
 
-  const handleCopySecret = async () => {
-    if (!activeDirect?.signing_secret) return;
-    try {
-      await navigator.clipboard.writeText(activeDirect.signing_secret);
-      setCopiedSecret(true);
-      setTimeout(() => setCopiedSecret(false), 1500);
-    } catch {
-      setError('Could not copy signing secret.');
-    }
-  };
 
   const handleExtract = async () => {
+    const target = selectedDeal ? selectedDeal.label + ' (' + selectedDeal.value + ')' : dealId.trim();
+    if (target && !window.confirm('Log this call on deal ' + target + ' and allow CRM to propose changes?')) return;
     setBusy(true);
     setError(null);
     setResult(null);
@@ -257,35 +250,69 @@ export function TranscriptConnectorsPanel({
   };
 
   return (
-    <section className="crm-card" aria-label="Call transcript connectors">
-      <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-        <FileText size={16} /> Call Transcript Connectors
-      </h2>
+    <section className="crm-brand-review" aria-label="Call transcript connectors">
+      <div className="crm-setting-stack">
+        <label className="crm-form-label" htmlFor="transcript-source">Where transcripts come from</label>
+        <CrmSelect id="transcript-source" ariaLabel="Where transcripts come from" disabled={busy}
+          value={preset.id} options={TRANSCRIPT_PROVIDER_PRESETS.map(p=>({value:p.id,label:p.label}))}
+          onChange={id=>{
+            const option=TRANSCRIPT_PROVIDER_PRESETS.find(p=>p.id===id);
+            if (!option) return;
+            setPreset(option);
+            setCopied(false);
+            setError(null);
+            setResult(null);
+          }}/>
+      <div style={{ display: 'grid', gap: '0.375rem', minWidth: 0 }}>
+        <span className="crm-form-label">Signed delivery</span>
+        <span className="crm-help">{activeDirect?.signing_secret_prefix
+          ? 'Set by an administrator outside CRM'
+          : 'Ask your administrator to set up the signing key outside CRM.'}</span>
 
-      <div className="crm-tabs" role="group" aria-label="Transcript provider" style={{ justifySelf: 'start' }}>
-        {TRANSCRIPT_PROVIDER_PRESETS.map((option) => (
-          <button
-            key={option.id}
-            type="button"
-            className="crm-tab"
-            data-active={option.id === preset.id}
-            aria-pressed={option.id === preset.id}
-            disabled={busy}
-            onClick={() => {
-              setPreset(option);
-              setCopied(false);
-              setError(null);
-              setResult(null);
-            }}
-          >
-            {option.label}
-          </button>
-        ))}
       </div>
 
-      <div style={{ display: 'grid', gap: '0.375rem', minWidth: 0 }}>
+        <div className="crm-form-field">
+          <label className="crm-form-label" htmlFor="transcript-deal">Try it on a deal</label>
+          <CrmSelect id="transcript-deal" ariaLabel="Try it on a deal" value={dealId.trim()} disabled={busy}
+            options={[
+              {value:'', label:'Preview only'},
+              ...deals,
+              ...(!selectedDeal && dealId.trim() ? [{value:dealId.trim(),label:'Deal entered by ID'}] : []),
+            ]}
+            onChange={value=>{setDealId(value);setResult(null);}}/>
+          {dealReadFailed && <p role="alert">Could not load deals. Preview the transcript or enter a deal ID under For developers.</p>}
+
+        </div>
+        <p className="crm-dim" style={{ margin: 0, fontSize: '0.75rem' }}>
+          Selecting a deal logs the call and saves its findings after confirmation. Missing fields it can fill are queued for review.
+        </p>
+        <label style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
+          <span className="crm-form-label">Transcript</span>
+          <textarea
+            className="crm-textarea"
+            style={{ width: '100%', minWidth: 0, minHeight: '8rem', fontSize: '0.8125rem' }}
+            placeholder="Speaker name: what they said"
+            value={transcript}
+            disabled={busy}
+            onChange={(e) => setTranscript(e.target.value)}
+          />
+        </label>
+        <div className="crm-panel-buttons">
+        <button
+          type="button"
+          className="crm-btn crm-btn-primary"
+          style={{ justifySelf: 'start' }}
+          disabled={busy || !transcript.trim()}
+          onClick={() => void handleExtract()}
+        >
+          {busy ? 'Reading…' : dealId.trim() ? 'Log call on deal' : 'Preview'}
+        </button>
+        <button type="button" className="crm-role-name crm-muted" style={{fontSize:13}} disabled={busy} onClick={()=>{setTranscript(SAMPLE_B2B_CALL);setResult(null)}}>Use an example</button>
+        </div>
+        <Disclosure summary="For developers">
+        {result && <ExtractionReport result={result} details/>}
         <span className="crm-kpi-label">
-          {activeDirect ? 'Direct public webhook URL (zero middleware)' : 'Production webhook URL'}
+          Webhook address
         </span>
         <div className="crm-subtle-banner">
           <code className="crm-mono" style={{ flex: '1 1 14rem', minWidth: 0, wordBreak: 'break-all', fontSize: '0.75rem' }}>
@@ -295,18 +322,7 @@ export function TranscriptConnectorsPanel({
             {copied ? <Check size={12} /> : <Copy size={12} />} {copied ? 'Copied' : 'Copy URL'}
           </button>
         </div>
-        {activeDirect && (
-          <div className="crm-subtle-banner">
-            <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
-              Org HMAC secret: <code className="crm-mono">{activeDirect.signing_secret_prefix}</code>
-            </span>
-            {activeDirect.signing_secret && (
-              <button type="button" className="crm-btn crm-btn-sm" onClick={() => void handleCopySecret()}>
-                {copiedSecret ? <Check size={12} /> : <Copy size={12} />} {copiedSecret ? 'Copied secret' : 'Copy HMAC Secret'}
-              </button>
-            )}
-          </div>
-        )}
+        {activeDirect && <SigningKey key={webhookUrl} config={activeDirect}/>}
         <ol className="crm-muted" style={{ margin: 0, paddingLeft: '1.25rem', listStyle: 'decimal', fontSize: '0.8125rem' }}>
           {(activeDirect
             ? [
@@ -323,68 +339,35 @@ export function TranscriptConnectorsPanel({
           <code className="crm-mono">{preset.signatureHeaders[0]}</code> (or{' '}
           <code className="crm-mono">{preset.signatureHeaders[1]}</code>). A wrong signature is rejected.
         </p>
-      </div>
-
-      <div style={{ display: 'grid', gap: '0.625rem', paddingTop: '0.75rem', borderTop: '1px solid var(--ds-line)', minWidth: 0 }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-          <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Test Transcript Extraction</h3>
-          <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={() => setTranscript(SAMPLE_B2B_CALL)}>
-            Insert Sample B2B Call
-          </button>
-        </div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 14rem), 1fr))', gap: '0.625rem' }}>
           <label style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
-            <span className="crm-kpi-label">Deal ID (optional)</span>
-            <input
-              className="crm-input crm-mono"
-              style={{ width: '100%', minWidth: 0 }}
-              value={dealId}
-              disabled={busy}
-              onChange={(e) => setDealId(e.target.value)}
-            />
-          </label>
-          <label style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
-            <span className="crm-kpi-label">Missing stage-gate fields (optional)</span>
+            <span className="crm-kpi-label">Deal ID</span>
             <input
               className="crm-input"
               style={{ width: '100%', minWidth: 0 }}
-              placeholder="economic_buyer, decision_process"
+              value={dealId}
+              disabled={busy}
+              onChange={(e) => {setDealId(e.target.value);setResult(null);}}
+            />
+          </label>
+          <label style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
+            <span className="crm-kpi-label">Missing fields for this stage (optional)</span>
+            <input
+              className="crm-input"
+              style={{ width: '100%', minWidth: 0 }}
+              placeholder="Separate field names with commas"
               value={missingFields}
               disabled={busy}
               onChange={(e) => setMissingFields(e.target.value)}
             />
           </label>
-        </div>
-        <p className="crm-dim" style={{ margin: 0, fontSize: '0.75rem' }}>
-          With a deal ID, this logs the call and saves its signals to that deal. Missing fields it can fill are queued for review.
-        </p>
-        <label style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
-          <span className="crm-kpi-label">Transcript</span>
-          <textarea
-            className="crm-textarea"
-            style={{ width: '100%', minWidth: 0, minHeight: '8rem', fontSize: '0.8125rem' }}
-            placeholder="Speaker name: what they said"
-            value={transcript}
-            disabled={busy}
-            onChange={(e) => setTranscript(e.target.value)}
-          />
-        </label>
-        <button
-          type="button"
-          className="crm-btn crm-btn-primary"
-          style={{ justifySelf: 'start' }}
-          disabled={busy || !transcript.trim()}
-          onClick={() => void handleExtract()}
-        >
-          <FileText size={13} /> {busy ? 'Extracting...' : 'Extract MEDDPICC Signals'}
-        </button>
+        </Disclosure>
         {error && (
           <div className="crm-subtle-banner" role="alert" style={{ borderColor: 'var(--ds-danger)' }}>
             <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{error}</span>
           </div>
         )}
-        {result && <ExtractionReport result={result} />}
       </div>
+      {result && <Card><CardHeader><CardTitle className="crm-agent-card-title">What it found</CardTitle></CardHeader><CardContent><ExtractionReport result={result} /></CardContent></Card>}
     </section>
   );
 }

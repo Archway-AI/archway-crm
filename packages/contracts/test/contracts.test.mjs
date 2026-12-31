@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { crmConfigPackSchema, compositeRequestSchema, createQuoteRequestSchema } from '../dist/index.js';
+import { listEntryRequestSchema, crmConfigPackSchema, compositeRequestSchema, createQuoteRequestSchema } from '../dist/index.js';
 
 describe('@archwayai/crm-contracts', () => {
   it('validates archway.crm.config.v1 packs and rejects cold outbound on Lane 2 mail', () => {
@@ -98,4 +98,19 @@ describe('@archwayai/crm-contracts', () => {
     });
     assert.equal(quote.success, true);
   });
+});
+
+it('allows adding a list member without replacing existing column values', () => {
+  const record_id = '01944444-3000-7000-8000-000000000001';
+  assert.equal(listEntryRequestSchema.parse({record_id, add_only:true}).add_only, true);
+  assert.equal(listEntryRequestSchema.safeParse({record_id, values:{}}).success, false);
+});
+
+it('binds the reviewed recipient and limits an edited reply to a single subject line', async () => {
+  const { decideAgentProposalRequestSchema: schema } = await import('../dist/index.js');
+  const draft = {decision:'approve',expected_recipient:'buyer@example.test',edited_reply_subject:'Lunch',edited_reply_text:'Hi'};
+  assert.deepEqual(schema.parse(draft),draft);
+  for (const subject of ['','  ','Hello\nBcc: example','a'.repeat(301)]) {
+    assert.equal(schema.safeParse({...draft, edited_reply_subject:subject}).success,false);
+  }
 });

@@ -2,7 +2,10 @@
 
 import { useRouter } from 'next/navigation';
 import { useEffect, useId, useMemo, useState } from 'react';
-import { Link2, X } from 'lucide-react';
+import { Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@archwayai/ui/ui';
+import { Search } from 'lucide-react';
+import { Initials } from './Initials';
+import { RecordPanel } from './RecordPanel';
 import { formatHumanLabel } from '@/lib/format';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
@@ -10,6 +13,7 @@ interface LookupRow {
   id: string;
   label: string;
   sublabel?: string;
+  lifecycle?: string;
   raw: Record<string, unknown>;
 }
 
@@ -45,8 +49,8 @@ function defaultModesFor(slug: string): Array<{ mode: LinkMode; label: string }>
   if (slug === 'deal') return [{ mode: 'deal_stakeholder', label: 'Buying Committee Contact' }];
   if (slug === 'person') {
     return [
-      { mode: 'person_deal', label: 'Link to Deal' },
-      { mode: 'person_company', label: 'Set Company' },
+      { mode: 'person_company', label: 'Company' },
+      { mode: 'person_deal', label: 'Deal' },
     ];
   }
   if (slug === 'company') {
@@ -63,6 +67,8 @@ export function LinkRecordDialog({
   slug,
   recordId,
   recordTitle,
+  currentCompany,
+  onCompanyUnlinked,
   onClose,
   onLinked,
 }: {
@@ -70,6 +76,8 @@ export function LinkRecordDialog({
   slug: string;
   recordId: string;
   recordTitle: string;
+  currentCompany?: Record<string, unknown> | null;
+  onCompanyUnlinked?: () => void;
   onClose: () => void;
   onLinked: (result: { kind: LinkMode; target: Record<string, unknown>; role?: string; linkId?: string }) => void;
 }) {
@@ -78,11 +86,13 @@ export function LinkRecordDialog({
   const modes = defaultModesFor(slug);
   const [mode, setMode] = useState<LinkMode>(modes[0]!.mode);
   const [customTargetSlug, setCustomTargetSlug] = useState<'company' | 'person' | 'deal'>('company');
+  const [search, setSearch] = useState('');
   const [targetId, setTargetId] = useState('');
   const [role, setRole] = useState('champion');
   const [options, setOptions] = useState<LookupRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [reviewUnlink, setReviewUnlink] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -92,15 +102,6 @@ export function LinkRecordDialog({
     setRole('champion');
     setError(null);
   }, [open, slug]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
 
   const querySlug =
     mode === 'deal_stakeholder' || mode === 'company_person'
@@ -132,7 +133,7 @@ export function LinkRecordDialog({
               const name = `${String(r.first_name ?? '')} ${String(r.last_name ?? '')}`.trim();
               return {
                 id: String(r.id),
-                label: name || String(r.primary_email_norm ?? r.id),
+                label: name || String(r.primary_email_norm ?? 'Name unavailable'),
                 sublabel: r.primary_email_norm ? String(r.primary_email_norm) : undefined,
                 raw: r,
               };
@@ -140,23 +141,27 @@ export function LinkRecordDialog({
             if (querySlug === 'company') {
               return {
                 id: String(r.id),
-                label: String(r.name ?? r.domain_norm ?? r.id),
+                label: String(r.name ?? r.domain_norm ?? 'Company name unavailable'),
+                lifecycle: formatHumanLabel(String(r.lifecycle_stage ?? ''), '—'),
                 sublabel: r.domain_norm ? String(r.domain_norm) : undefined,
                 raw: r,
               };
             }
             return {
               id: String(r.id),
-              label: String(r.title ?? r.id),
+              label: String(r.title ?? 'Deal name unavailable'),
               sublabel: r.stage_slug ? formatHumanLabel(String(r.stage_slug)) : undefined,
               raw: r,
             };
           });
         setOptions(mapped);
-        if (mapped.length > 0) setTargetId(mapped[0]!.id);
+        if (!json?.ok) setError('Could not load available records. Close and reopen this panel to try again.');
       })
       .catch(() => {
-        if (!cancelled) setOptions([]);
+        if (!cancelled) {
+          setOptions([]);
+          setError('Could not load available records. Close and reopen this panel to try again.');
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -217,9 +222,9 @@ export function LinkRecordDialog({
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ company_id: targetId }),
         });
-        const json = (await res.json()) as { ok?: boolean; previewMode?: boolean; error?: { message?: string } };
-        if (!res.ok || !json.ok) {
-          setError(json.error?.message ?? `Could not set company (${res.status}).`);
+        const json = (await res.json()) as {ok?: boolean; previewMode?: boolean; record?: {id?: string; company_id?: string}; error?: {message?: string}};
+        if (!res.ok || !json.ok || json.record?.id !== recordId || json.record.company_id !== targetId) {
+          setError(json.error?.message ?? 'Company change unconfirmed. Check the record before trying again.');
           return;
         }
         isPreview = Boolean(json.previewMode);
@@ -271,57 +276,39 @@ export function LinkRecordDialog({
     }
   };
 
-  return (
-    <div
-      className="crm-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Link record"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="crm-modal">
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '0.75rem',
-            padding: '1.125rem 1.375rem',
-            borderBottom: '1px solid var(--ds-line)',
-          }}
-        >
-          <div>
-            <h2 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600 }}>Link Record</h2>
-            <p className="crm-muted" style={{ margin: '0.1875rem 0 0', fontSize: '0.8125rem' }}>
-              Associate another CRM record with <strong>{recordTitle}</strong>.
-            </p>
-          </div>
-          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={onClose} aria-label="Close">
-            <X size={16} />
-          </button>
-        </div>
+  const companyLabel = String(currentCompany?.name ?? 'Current company');
+  const unlinkCompany = async () => {
+    if (submitting || !currentCompany) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/crm/objects/person/records/${encodeURIComponent(recordId)}`, {
+        method:'PATCH', headers:{'content-type':'application/json'}, body:JSON.stringify({company_id:null}),
+      });
+      const json = await res.json();
+      if (!res.ok || json.ok !== true || json.record?.id !== recordId || json.record.company_id !== null) {
+        setError(json.error?.message ?? 'Could not confirm the company was unlinked.');
+        return;
+      }
+      onCompanyUnlinked?.();
+      onClose();
+      if (!json.previewMode) router.refresh();
+    } catch {
+      setError('Could not confirm the company was unlinked. Check the person record before trying again.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
-        <form onSubmit={handleSubmit}>
-          <div style={{ padding: '1rem 1.375rem', display: 'grid', gap: '0.875rem' }}>
-            {modes.length > 1 && (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-                {modes.map((m) => (
-                  <button
-                    key={m.mode}
-                    type="button"
-                    className={`crm-btn crm-btn-sm ${mode === m.mode ? 'crm-btn-primary' : ''}`}
-                    onClick={() => {
-                      setMode(m.mode);
-                      setError(null);
-                    }}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-            )}
+  return (
+    <RecordPanel title={`Link ${recordTitle}`} submit={mode === 'person_company' ? 'Link company' : 'Link record'}
+      busy={submitting} blocked={loading || !targetId || (mode === 'person_company' && targetId === currentCompany?.id)}
+      onSubmit={handleSubmit} onClose={onClose}>
+            {modes.length > 1 && <label className="crm-form-field"><span className="crm-form-label">Record type</span>
+              <CrmSelect ariaLabel="Record type" value={mode} disabled={submitting}
+                options={modes.map(item => ({value:item.mode, label:item.label}))}
+                onChange={value => {setMode(value as LinkMode); setError(null); setSearch(''); setTargetId('');}}/>
+            </label>}
 
             {mode === 'custom_link' && (
               <div className="crm-form-field">
@@ -345,17 +332,36 @@ export function LinkRecordDialog({
 
             <div className="crm-form-field">
               <label htmlFor={`${fieldId}-target-record`} className="crm-form-label">
-                Select {formatHumanLabel(querySlug)}
+                {mode === 'person_company' ? 'Search' : 'Select ' + formatHumanLabel(querySlug)}
               </label>
+              {mode === 'person_company' ? <>
+                <div className="relative">
+                  <Search size={14} aria-hidden="true" className="absolute top-1/2 left-2 -translate-y-1/2" />
+                  <input id={`${fieldId}-target-record`} type="search" className="crm-input" style={{paddingLeft:'2rem'}} placeholder="Search companies"
+                    value={search} disabled={submitting} onChange={e => {setSearch(e.target.value); setTargetId('');}}/>
+                </div>
+                <div className="crm-framed crm-link-results"><table className="crm-table"><thead><tr><th>Company</th><th style={{width:'38%'}}>Type</th></tr></thead>
+                  <tbody>{options.filter(item => [item.label, item.sublabel].join(' ').toLowerCase().includes(search.trim().toLowerCase())).map(item =>
+                    <tr key={item.id}>
+                      <td><button type="button" className="crm-panel-buttons" aria-pressed={targetId === item.id}
+                        disabled={submitting} onClick={() => setTargetId(item.id)}>
+                        <Initials name={item.label}/>{item.label}{item.id === targetId && ' ✓'}
+                      </button></td>
+                      <td>{item.lifecycle || '—'}</td>
+                    </tr>)}</tbody>
+                </table></div>
+              </> : (
               <CrmSelect
                 id={`${fieldId}-target-record`}
                 ariaLabel={`Select ${formatHumanLabel(querySlug)}`}
-                disabled={loading || options.length === 0}
+                disabled={submitting || loading || options.length === 0}
                 value={targetId}
                 options={targetSelectOptions}
+                placeholder={`Choose a ${formatHumanLabel(querySlug).toLowerCase()}`}
                 onChange={setTargetId}
                 style={{ width: '100%' }}
               />
+              )}
             </div>
 
             {(mode === 'deal_stakeholder' || mode === 'person_deal') && (
@@ -373,28 +379,24 @@ export function LinkRecordDialog({
                 />
               </div>
             )}
-          </div>
-
-          <div
-            className="crm-cmd-footer"
-            style={{ padding: '0.875rem 1.375rem', flexWrap: 'wrap', gap: '0.625rem', justifyContent: 'flex-end' }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <button type="button" className="crm-btn" onClick={onClose} disabled={submitting}>
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="crm-btn crm-btn-primary"
-                disabled={submitting || loading || !targetId}
-              >
-                <Link2 size={14} />
-                {submitting ? 'Linking...' : 'Link record'}
-              </button>
-            </div>
-          </div>
-        </form>
-      </div>
-    </div>
+      {mode === 'person_company' && currentCompany && <>
+        <dl className="crm-plain-facts crm-link-facts">
+          <dt>Current company</dt><dd>{companyLabel}</dd>
+          <dt>Relationship</dt><dd>Primary company</dd>
+        </dl>
+        <p className="crm-help">Choosing a different company replaces the primary company. Unlink removes the relationship and keeps both records.</p>
+        <Button variant="secondary" disabled={submitting} onClick={() => setReviewUnlink(true)}>Unlink current company</Button>
+      </>}
+      <Dialog open={reviewUnlink} onOpenChange={setReviewUnlink}>
+        <DialogContent>
+          <DialogTitle>Unlink {companyLabel}?</DialogTitle>
+          <DialogDescription>{recordTitle} and {companyLabel} will keep their own history.</DialogDescription>
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setReviewUnlink(false)}>Cancel</Button>
+            <Button variant="ink" disabled={submitting} onClick={() => {setReviewUnlink(false); void unlinkCompany();}}>Unlink company</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </RecordPanel>
   );
 }

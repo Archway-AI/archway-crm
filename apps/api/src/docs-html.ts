@@ -9,19 +9,19 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
   <title>Archway CRM API Explorer</title>
   <style>
     :root {
-      --bg: #f8f7f4;
+      --bg: #ffffff;
       --surface: #ffffff;
-      --surface-subtle: #f2efe9;
+      --surface-subtle: #fafafa;
       --border: #e5e2db;
       --border-strong: #d4cfc5;
       --ink: #18181b;
       --ink-secondary: #52525b;
       --ink-muted: #71717a;
-      --accent: #0d9488;
-      --accent-hover: #0f766e;
+      --accent: #202020;
+      --accent-hover: #414141;
       --accent-soft: #f0fdfa;
       --accent-border: #99f6e4;
-      --get-fg: #0f766e;
+      --get-fg: #414141;
       --get-bg: #f0fdfa;
       --get-bd: #99f6e4;
       --post-fg: #1d4ed8;
@@ -418,6 +418,64 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
       font-size: 12px;
       color: var(--ink-muted);
     }
+    .request-columns {display:grid;grid-template-columns:minmax(0, 3fr) minmax(0, 2fr)}
+    .request-columns > div + div {padding:1rem;min-width:0;overflow:auto;border-left:1px solid var(--border)}
+    .topbar {background:var(--surface)}
+    .ep-card,.panel,.hero {box-shadow:none;background:var(--surface);border-radius:6px}
+    @media(max-width:760px){.request-columns {grid-template-columns:100%}.ep-summary{flex-wrap:wrap}}
+    @media(prefers-color-scheme:dark){
+      :root {color-scheme:dark;--bg:#171717;--surface:#202020;--surface-subtle:#292929;--border:#383838;--border-strong:#505050;--ink:#fafafa;--ink-secondary:#ddd;--ink-muted:#bbb;--accent:#eee;--accent-hover:#ccc}
+      .btn-primary,.brand-mark,.pill-teal{color:#151515}
+    }
+    .view-switch {display:flex;gap:16px;border-bottom:1px solid var(--border)}
+    .view-switch button {font:inherit;padding:10px 0;border:none;color:inherit;background:none;cursor:pointer}
+    .view-switch [aria-pressed=true] {border-bottom:2px solid currentColor}
+    .shell {display:block;max-width:1150px}
+    .pickers {display:flex;gap:10px;align-items:start;flex-wrap:wrap}
+    .pickers > .input {width:auto;max-width:100%}
+    .hero {border:0;padding:8px;color:var(--ink-muted)}
+    .hero[open] {width:100%}
+    .main:not(.reference) .ep-summary,.reference #endpoint-picker,#endpoint-count,#spec-version {display:none}
+    .ep-card {border:none}
+    .ep-card .ep-body {padding:0;border:0;background:transparent}
+    .request-columns {gap:18px;grid-template-columns:minmax(0, 2fr) minmax(0, 1fr)}
+    .request-columns > div + div {padding:0;border:none}
+    @media(max-width:760px){.request-columns {grid-template-columns:100%}}
+    .ep-body p {color:var(--ink-muted);font-size:13px}
+    .reference .request-columns,.reference .hero {display:none}
+    .ep-body .btn-primary {width:100%;justify-content:center}
+    .ep-body .action-row {display:grid;gap:10px}
+    .ep-body strong {display:block;margin-top:12px}
+    .hero summary,.action-row summary {cursor:pointer}
+    .request-columns table {border:1px solid var(--border);border-radius:6px;width:100%;text-align:left}
+    .request-columns :is(td,th) {padding:10px;overflow-wrap:anywhere}
+    #request-view {font-size:14px;font-weight:500}
+    #endpoint-picker,.request-columns td {font-size:14px}
+    .hero summary,.request-columns dl {font-size:13px}
+    @media(prefers-color-scheme:light){.hero summary,.request-columns dt {color:#57534e}}
+    .ep-body .btn-primary, #search-toggle {font-size:13px;font-weight:500}
+    .ep-body .btn-primary:not(:hover) {background:var(--ink);color:var(--surface)}
+    .field-label {font-size:13px;font-weight:500;color:var(--ink)}
+    .field-label .input {font-weight:400;margin-top:6px}
+    .pickers #endpoint-picker {width:14rem}
+    select.input {
+      appearance:none;
+      padding-right:28px;
+      background-image:linear-gradient(45deg,transparent 49%,var(--ink-muted) 50% 64%,transparent 65%),
+        linear-gradient(135deg,transparent 36%,var(--ink-muted) 37% 51%,transparent 52%);
+      background-size:5px 5px;
+      background-position:right 14px center,right 9px center;
+      background-repeat:no-repeat;
+    }
+    .hero summary {list-style:none}
+    .hero summary::-webkit-details-marker {display:none}
+    .hero summary::before {content:"";display:inline-block;width:5px;height:5px;margin:0 10px 3px 0;border:solid currentColor;border-width:0 1px 1px 0;transform:rotate(45deg)}
+    .hero[open] summary::before {transform:rotate(225deg)}
+    #search-input[hidden], #search-toggle[hidden] {display:none}
+    .request-columns th {font-size:12px;font-weight:400;color:var(--ink-muted);border-bottom:1px solid var(--border)}
+    .request-columns dl {display:grid;grid-template-columns:auto 1fr;gap:12px}
+    .request-columns dd {text-align:right;overflow-wrap:anywhere}
+    .request-columns .input {font-family:inherit}
   </style>
 </head>
 <body>
@@ -425,7 +483,7 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
     <div class="topbar-inner">
       <div class="brand">
         <span class="brand-mark">A</span>
-        <span class="brand-title">Archway CRM API</span>
+        <span class="brand-title">Developers</span>
         <span class="pill pill-teal" id="spec-version">OpenAPI 3.1</span>
         <span class="pill" id="endpoint-count">Loading</span>
       </div>
@@ -437,11 +495,17 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
   </header>
 
   <div class="shell">
-    <aside class="sidebar">
-      <section class="panel">
-        <h2 class="panel-title">Filter endpoints</h2>
-        <input class="input" id="search-input" type="search" placeholder="Search path, tag, or summary" autocomplete="off" />
-      </section>
+    <main class="main">
+      <nav class="view-switch" aria-label="Developers">
+        <button type="button" aria-pressed="false" id="reference-view">Reference</button>
+        <button type="button" aria-pressed="true" id="request-view">Try an endpoint</button>
+      </nav>
+      <div class="pickers">
+        <button type="button" class="btn" id="search-toggle" aria-controls="search-input">Search endpoints</button>
+        <input hidden class="input" id="search-input" type="search" placeholder="Search endpoints" aria-label="Search endpoints" />
+        <select class="input" id="endpoint-picker" aria-label="Endpoint"></select>
+        <details class="hero"><summary>For developers</summary>
+        <div id="request-tools"></div>
       <section class="panel">
         <h2 class="panel-title">Categories</h2>
         <div class="tag-list" id="tag-list"></div>
@@ -452,10 +516,7 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
           Tokens stay in page memory only. Supports Console OIDC JWTs, standalone operator tokens, and org-scoped agent keys (<code>acrm_ag.&lt;org&gt;.&lt;hex&gt;</code>).
         </p>
       </section>
-    </aside>
 
-    <main class="main">
-      <section class="hero">
         <h1 id="spec-title">Archway CRM API Explorer</h1>
         <p id="spec-summary">Loading OpenAPI 3.1 schema from the live control plane.</p>
         <div class="auth-grid">
@@ -476,7 +537,7 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
           <span class="pill" id="auth-status">Unauthenticated (public endpoints ready)</span>
           <span class="meta-note" id="server-origin"></span>
         </div>
-      </section>
+      </details></div>
 
       <section class="endpoints" id="endpoints"></section>
     </main>
@@ -515,6 +576,17 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
         }
         return node;
       }
+
+      const referenceView = document.getElementById('reference-view');
+      const requestView = document.getElementById('request-view');
+      function switchView(reference) {
+        document.querySelector('.main').classList.toggle('reference', reference);
+        renderEndpoints();
+        referenceView.setAttribute('aria-pressed', String(reference));
+        requestView.setAttribute('aria-pressed', String(!reference));
+      }
+      referenceView.addEventListener('click', () => switchView(true));
+      requestView.addEventListener('click', () => switchView(false));
 
       function defaultBodyFor(path, op) {
         if (path === '/v1/mcp') {
@@ -625,27 +697,47 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
           );
         });
 
+        const picker = document.getElementById('endpoint-picker');
+        const tools = document.getElementById('request-tools');
+        tools.replaceChildren();
+        const selected = picker.value;
+        picker.replaceChildren(...filtered.map(op => new Option(op.summary || op.path, op.method + ' ' + op.path)));
+        if (filtered.some(op => op.method + ' ' + op.path === selected)) picker.value = selected;
+        picker.onchange = renderEndpoints;
         if (filtered.length === 0) {
           root.appendChild(el('div', { className: 'empty-state', text: 'No endpoints match this filter.' }));
           return;
         }
 
-        filtered.forEach((op, idx) => {
-          const details = el('details', { className: 'ep-card' });
-          if (idx === 0 && !q && state.activeTag === 'All') {
-            details.setAttribute('open', '');
-          }
+        filtered.forEach((op) => {
+          const reference = document.querySelector('.main').classList.contains('reference');
+          if (!reference && op.method + ' ' + op.path !== picker.value) return;
+          const details = el('div', { className: 'ep-card' });
 
-          const summary = el('summary', { className: 'ep-summary' }, [
+          const summary = el('div', { className: 'ep-summary' }, [
             el('span', { className: 'method m-' + op.method, text: op.method }),
             el('span', { className: 'ep-path', text: op.path }),
             el('span', { className: 'ep-desc', text: op.summary }),
             el('span', { className: op.requiresAuth ? 'pill' : 'pill pill-teal', text: op.requiresAuth ? 'Bearer' : 'Public' }),
             el('span', { className: 'pill', text: op.tag }),
           ]);
-          details.appendChild(summary);
+          if (reference) {
+            root.appendChild(summary);
+            return;
+          }
 
           const body = el('div', { className: 'ep-body' });
+          for (const [label, value] of [['Method', op.method], ['Path', op.path]]) {
+            body.appendChild(el('label', { className: 'field-label' }, [
+              label, label === 'Method'
+                ? el('select', {className:'input', onchange: e => {
+                    picker.value = e.target.value + ' ' + op.path;
+                    renderEndpoints();
+                  }}, filtered.filter(item => item.path === op.path).map(item =>
+                    new Option(item.method, item.method, false, item === op)))
+                : el('input', { className: 'input', readonly: '', value }),
+            ]));
+          }
           const paramValues = {};
 
           if (op.parameters.length > 0) {
@@ -674,10 +766,10 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
 
           let bodyTextarea = null;
           if (op.hasBody) {
-            bodyTextarea = el('textarea', { className: 'input input-mono', spellcheck: 'false' });
+            bodyTextarea = el('textarea', { className: 'input input-mono', spellcheck: 'false', 'aria-label': 'Request body' });
             bodyTextarea.value = defaultBodyFor(op.path, op.raw);
             body.appendChild(el('div', null, [
-              el('label', { className: 'field-label', text: 'JSON request body' }),
+              el('label', { className: 'field-label', text: 'Request body' }),
               bodyTextarea,
             ]));
           }
@@ -687,12 +779,13 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
           const tryBtn = el('button', {
             type: 'button',
             className: 'btn btn-primary btn-sm',
-            text: 'Try it',
+            text: 'Try request',
             onClick: async () => {
               const url = buildResolvedUrl(op, paramValues);
               const headers = {};
               if (state.token) headers['authorization'] = 'Bearer ' + state.token;
               if (state.orgId) headers['x-archway-org-id'] = state.orgId;
+              tools.replaceChildren(curlBtn);
               const init = { method: op.method, headers };
               if (op.hasBody && bodyTextarea) {
                 headers['content-type'] = 'application/json';
@@ -711,13 +804,32 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
                   try { formatted = JSON.stringify(JSON.parse(text), null, 2); } catch {}
                 }
                 responseSlot.textContent = '';
-                responseSlot.appendChild(el('div', { className: 'response-box' }, [
-                  el('div', { className: 'response-head' }, [
-                    el('span', { className: 'pill ' + (res.ok ? 'status-ok' : 'status-err'), text: res.status + ' ' + (res.statusText || '') }),
-                    el('span', { text: elapsed + ' ms' }),
-                  ]),
-                  el('pre', { className: 'code-out', text: formatted || '(empty response)' }),
+                responseSlot.appendChild(el('table', null, [
+                  el('thead', null, [el('tr', null, [el('th', {text:'Response'}), el('th', {text:'Status'})])]),
+                  el('tbody', null, [el('tr', null, [
+                    el('td', {text:op.summary || op.path}),
+                    el('td', {text:res.status === 200 ? 'OK' : res.status + ' ' + res.statusText}),
+                  ])]),
                 ]));
+                let result;
+                try { result = JSON.parse(text); } catch {}
+                const rows = result?.rows ?? result?.data?.rows;
+                const matches = el('dl');
+                if (res.ok && Array.isArray(rows)) {
+                  rows.slice(0, 2).forEach((row, index) => {
+                    if (typeof row?.name !== 'string') return;
+                    matches.append(el('dt', {text:index ? 'Second match' : 'First match'}), el('dd', {text:row.name}));
+                  });
+                }
+                const raw = el('details', null, [
+                  el('summary', {text:'Raw response'}),
+                  el('p', {text:elapsed + ' ms'}),
+                  el('pre', {className:'code-out', text:formatted || '(empty response)'}),
+                ]);
+                raw.open = !matches.childElementCount;
+                responseSlot.append(matches);
+                if (raw.open) responseSlot.append(raw);
+                else if (curlBtn.isConnected) tools.append(raw);
               } catch (err) {
                 responseSlot.textContent = '';
                 responseSlot.appendChild(el('div', { className: 'response-box' }, [
@@ -728,7 +840,7 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
                 ]));
               } finally {
                 tryBtn.disabled = false;
-                tryBtn.textContent = 'Try it';
+                tryBtn.textContent = 'Try request';
               }
             },
           });
@@ -754,9 +866,17 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
             },
           });
 
-          body.appendChild(el('div', { className: 'action-row' }, [tryBtn, curlBtn]));
-          body.appendChild(responseSlot);
-          details.appendChild(body);
+          body.appendChild(el('p', {text:'The request uses the organization and access you supply. Review the method before sending.'}));
+          body.appendChild(el('div', { className: 'action-row' }, [
+            tryBtn,
+          ]));
+          if (!['GET', 'HEAD', 'OPTIONS'].includes(op.method)) {
+            body.insertBefore(el('p', { text: 'This request can change records using the access you entered.' }), body.lastChild);
+          }
+          tools.appendChild(curlBtn);
+          const columns = el('div', { className: 'request-columns' }, [body, responseSlot]);
+          responseSlot.appendChild(el('p', { text: 'Response' }));
+          details.appendChild(columns);
           root.appendChild(details);
         });
       }
@@ -765,7 +885,24 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
         document.getElementById('raw-spec-link').setAttribute('href', SPEC_PATH);
         document.getElementById('server-origin').textContent = 'Target origin: ' + window.location.origin;
 
-        document.getElementById('search-input').addEventListener('input', (e) => {
+        const search = document.getElementById('search-input');
+        const toggle = document.getElementById('search-toggle');
+        toggle.addEventListener('click', () => {
+          toggle.hidden = true;
+          search.hidden = false;
+          search.focus();
+        });
+        search.addEventListener('keydown', (event) => {
+          if (event.key !== 'Escape') return;
+          event.preventDefault();
+          search.value = '';
+          state.query = '';
+          renderEndpoints();
+          search.hidden = true;
+          toggle.hidden = false;
+          toggle.focus();
+        });
+        search.addEventListener('input', (e) => {
           state.query = e.target.value;
           renderEndpoints();
         });
@@ -821,7 +958,7 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
             }
           }
           state.operations = ops;
-          document.getElementById('endpoint-count').textContent = ops.length + ' operations';
+          document.getElementById('endpoint-count').textContent = ops.length + (ops.length === 1 ? ' operation' : ' operations');
           renderTags();
           renderEndpoints();
         } catch (err) {
@@ -839,4 +976,24 @@ export function renderOpenApiDocsHtml(specPath = '/v1/openapi.json'): string {
   </script>
 </body>
 </html>`;
+}
+
+export function unavailableTrackingLink(): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>This link no longer works</title>
+    <style>
+      :root{color-scheme:light dark;font:15px system-ui}
+      body{margin:0}header{border-bottom:1px solid #8885;padding:1rem;font-weight:600}
+      main{max-width:40rem;margin:1rem auto 0;padding:1rem 1rem 1.5rem}h1{font-size:24px;font-weight:600;color:light-dark(#1c1917,#fafaf9)}
+      main p{font-size:13px;color:light-dark(#57534e,#d6d3d1)}
+      strong{font-size:14px;font-weight:500;color:light-dark(#1c1917,#fafaf9)}
+      p{padding:1rem;background:#8881;border-radius:.5rem}
+      button{background:CanvasText;color:Canvas;border:none;border-radius:.35rem;font:500 13px system-ui;padding:.5rem .875rem}
+    </style></head>
+    <body><header>Customer portal</header><main>
+      <h1>This link no longer works</h1>
+      <p><span aria-hidden="true" style="color:#b56b17">⚠</span> <strong>The link could not be opened.</strong> Ask the sender for a new link.</p>
+      <button onclick="navigator.clipboard.writeText('Please send me a new link. This one no longer works.').then(()=>this.textContent='Request copied',()=>this.textContent='Could not copy. Reply to the original email.')">Copy request</button>
+    </main><footer style="margin:auto;max-width:40rem;padding:1rem;border-top:1px solid #8885">Need help? Reply to the original email.</footer></body></html>`;
 }

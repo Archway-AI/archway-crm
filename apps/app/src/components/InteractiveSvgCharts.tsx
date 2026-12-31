@@ -198,6 +198,7 @@ function buildGroupedModel(rows: ChartDatum[], metric: string): {
   for (const row of rows) {
     const gKey = row.group_key == null || row.group_key.trim() === '' ? '__unassigned__' : row.group_key;
     const sKey = row.series_key == null || row.series_key.trim() === '' ? '__default__' : row.series_key;
+    if (metric === 'win_rate' && (!Number.isFinite(row.value) || !(row.record_count > 0))) continue;
     const safeVal = Number.isFinite(row.value) ? row.value : 0;
     const safeCount = Number.isFinite(row.record_count) ? Math.max(0, row.record_count) : 0;
 
@@ -403,7 +404,7 @@ export function InteractiveSvgChart({
   const model = useMemo(() => buildGroupedModel(rows, metric), [rows, metric]);
   const { groups, seriesOrder, seriesColors, primaryCurrency, hasMultipleSeries } = model;
 
-  if (rows.length === 0) {
+  if (groups.length === 0) {
     return (
       <div
         role="region"
@@ -453,7 +454,7 @@ export function InteractiveSvgChart({
       if (g) {
         if (pivotFocus.colKey === '__total__') {
           pivotTooltip = {
-            label: `${g.label}, row total`,
+            label: `${g.label} · Row Total`,
             valueText: formatMetricValue(g.totalValue, metric, g.currency),
             recordCount: g.totalRecords,
             series: hasMultipleSeries ? g.series : undefined,
@@ -464,7 +465,7 @@ export function InteractiveSvgChart({
             label: `${g.label} × ${
               pivotFocus.colKey === '__default__' ? formatHumanLabel(metric) : formatChartKey(pivotFocus.colKey)
             }`,
-            valueText: formatMetricValue(slice?.value ?? 0, metric, g.currency),
+            valueText: slice ? formatMetricValue(slice.value, metric, g.currency) : 'Unavailable',
             recordCount: slice?.recordCount ?? 0,
           };
         }
@@ -597,18 +598,15 @@ export function InteractiveSvgChart({
     const widthFor = (val: number) =>
       minFunnelW + (Math.max(0, val) / maxStageVal) * (maxFunnelW - minFunnelW);
 
+    const conversion = (value: number, base: number) =>
+      base > 0 ? Math.round(value / base * 100) + '%' : 'Unavailable';
+
     let funnelTooltip: TooltipState | null = null;
     if (activeIndex !== null && stages[activeIndex]) {
       const stage = stages[activeIndex]!;
       const prev = activeIndex > 0 ? stages[activeIndex - 1]! : null;
-      const stepConv =
-        activeIndex === 0
-          ? 100
-          : prev && prev.totalValue > 0
-            ? Math.round((stage.totalValue / prev.totalValue) * 100)
-            : 0;
-      const overallConv =
-        firstStageVal > 0 ? Math.round((stage.totalValue / firstStageVal) * 100) : 0;
+      const stepConv = conversion(stage.totalValue, prev?.totalValue ?? firstStageVal);
+      const overallConv = conversion(stage.totalValue, firstStageVal);
       funnelTooltip = {
         label: stage.label,
         valueText: formatMetricValue(stage.totalValue, metric, stage.currency),
@@ -616,7 +614,7 @@ export function InteractiveSvgChart({
         metaText:
           activeIndex === 0
             ? 'Stage 1 baseline'
-            : `${stepConv}% from prev, ${overallConv}% overall`,
+            : `${stepConv} from prev · ${overallConv} overall`,
         series: hasMultipleSeries ? stage.series : undefined,
       };
     }
@@ -638,12 +636,7 @@ export function InteractiveSvgChart({
               ? widthFor(nextStage.totalValue)
               : Math.max(minFunnelW * 0.82, topW * 0.88);
             const prevStage = idx > 0 ? stages[idx - 1] : null;
-            const convPct =
-              idx === 0
-                ? 100
-                : prevStage && prevStage.totalValue > 0
-                  ? Math.round((stage.totalValue / prevStage.totalValue) * 100)
-                  : 0;
+            const convPct = conversion(stage.totalValue, prevStage?.totalValue ?? firstStageVal);
             const isActive = activeIndex === idx;
             const baseOpacity = Math.max(0.45, 0.92 - idx * 0.09);
             const points = [
@@ -659,7 +652,7 @@ export function InteractiveSvgChart({
                 key={stage.groupKey}
                 tabIndex={0}
                 role="button"
-                aria-label={`${stage.label}: ${formatMetricValue(stage.totalValue, metric, stage.currency)}, ${stage.totalRecords} records, ${convPct}% conversion`}
+                aria-label={`${stage.label}: ${formatMetricValue(stage.totalValue, metric, stage.currency)}, ${stage.totalRecords} records, ${convPct} conversion`}
                 style={{ cursor: 'pointer', outline: 'none' }}
                 onMouseEnter={() => setActiveIndex(idx)}
                 onMouseLeave={() => setActiveIndex(null)}
@@ -667,7 +660,7 @@ export function InteractiveSvgChart({
                 onBlur={() => setActiveIndex(null)}
               >
                 <title>
-                  {`${stage.label}: ${formatMetricValue(stage.totalValue, metric, stage.currency)} (${stage.totalRecords} records, ${convPct}%)`}
+                  {`${stage.label}: ${formatMetricValue(stage.totalValue, metric, stage.currency)} (${stage.totalRecords} records, ${convPct})`}
                 </title>
                 <text
                   x={8}
@@ -704,7 +697,7 @@ export function InteractiveSvgChart({
                   fontWeight={idx === 0 ? 500 : 600}
                   style={{ fontVariantNumeric: 'tabular-nums' }}
                 >
-                  {idx === 0 ? '100%' : `→ ${convPct}%`}
+                  {idx === 0 ? convPct : `→ ${convPct}`}
                 </text>
               </g>
             );
@@ -756,7 +749,7 @@ export function InteractiveSvgChart({
         ? focusedSlice.value
         : g.totalValue;
     cartesianTooltip = {
-      label: focusedSlice && hasMultipleSeries ? `${g.label}, ${focusedSlice.label}` : g.label,
+      label: focusedSlice && hasMultipleSeries ? `${g.label} · ${focusedSlice.label}` : g.label,
       valueText: formatMetricValue(displayVal, metric, g.currency),
       recordCount: focusedSlice ? focusedSlice.recordCount : g.totalRecords,
       metaText:
@@ -780,8 +773,9 @@ export function InteractiveSvgChart({
           seriesKey: sKey,
           label: sKey === '__default__' ? formatHumanLabel(metric) : formatChartKey(sKey, 'Other'),
           color: seriesColors.get(sKey) ?? SERIES_PALETTE[0],
-          points: groups.map((g, idx) => {
+          points: groups.flatMap((g, idx) => {
             const slice = g.series.find((s) => s.seriesKey === sKey);
+            if (!slice && metric === 'win_rate') return [];
             const val = slice?.value ?? 0;
             return {
               idx,
@@ -954,7 +948,7 @@ export function InteractiveSvgChart({
                   }}
                 >
                   <title>
-                    {`${pt.group.label}${hasMultipleSeries ? `, ${line.label}` : ''}: ${formatMetricValue(pt.value, metric, pt.group.currency)} (${pt.recordCount} records)`}
+                    {`${pt.group.label}${hasMultipleSeries ? ` · ${line.label}` : ''}: ${formatMetricValue(pt.value, metric, pt.group.currency)} (${pt.recordCount} records)`}
                   </title>
                 </circle>
               );
@@ -1079,7 +1073,7 @@ export function InteractiveSvgChart({
                       }}
                     >
                       <title>
-                        {`${g.label}, ${slice.label}: ${formatMetricValue(slice.value, metric, g.currency)} (${slice.recordCount} records)`}
+                        {`${g.label} · ${slice.label}: ${formatMetricValue(slice.value, metric, g.currency)} (${slice.recordCount} records)`}
                       </title>
                     </rect>
                   );

@@ -57,8 +57,8 @@ try {
   assert.equal(hJson.service, 'archway-crm-portals');
 
   const getRoutes = [
-    ['/', 'Buyer Quote Room'],
-    ['/q/demo', 'Northstar Q1 Regional Wholesale Rollout'],
+    ['/', 'Buyer quote room'],
+    ['/q/demo', 'Winter coffee selection'],
     ['/apply/demo', 'Apply for B2B Wholesale'],
     ['/book/demo', 'Book a B2B Discovery Call'],
   ];
@@ -70,15 +70,29 @@ try {
     assert.equal(res.headers.get('x-frame-options'), 'DENY');
     const html = await res.text();
     assert.ok(html.includes(expected), `${route} missing "${expected}"`);
+    if (route === "/q/demo") assert.match(html, /name="submitted_by_email"/);
   }
 
   // Test POST flows (Quote acceptance, Wholesale application, Discovery booking)
+  const unchecked = await fetch(`${baseUrl}/q/demo`, {
+    method: 'POST',
+    body: new URLSearchParams({ signer_name: 'Maya Chen', signer_email: 'maya@example.test' }),
+  });
+  const refusal = await unchecked.text();
+  assert.ok(refusal.includes('Job title (optional)'));
+  assert.ok(refusal.includes('Purchase order number (optional)'));
+  assert.doesNotMatch(refusal, /Quote Accepted/);
+  assert.match(refusal, /Confirm that you accept this quote/);
+  assert.match(refusal, /name="accept_quote"[^>]*required/);
+  assert.match(refusal, /value="Maya Chen"/);
+
   const quotePost = await fetch(`${baseUrl}/q/demo`, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
+      accept_quote: 'yes',
       signer_name: 'Maya Chen',
-      signer_email: 'maya@northstarroasters.com',
+      signer_email: 'maya@example.com',
       po_number: 'PO-2026-991',
     }),
   });
@@ -111,19 +125,62 @@ try {
     }),
   });
   assert.equal(applyPost.status, 200);
-  assert.ok((await applyPost.text()).includes('Application Received'));
+  const receipt = await applyPost.text();
+  assert.ok(receipt.includes('We have your application'));
+  assert.ok(receipt.includes('Sample only. Nothing was sent.'));
+  assert.ok(receipt.includes('href="/book/demo"'));
 
   const bookPost = await fetch(`${baseUrl}/book/demo`, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
       guest_name: 'Maya Chen',
-      guest_email: 'maya@northstarroasters.com',
+      guest_email: 'maya@example.com',
       slot_start_at: '2026-12-23T15:00:00.000Z',
     }),
   });
   assert.equal(bookPost.status, 200);
-  assert.ok((await bookPost.text()).includes('Meeting Confirmed'));
+  const booked = await bookPost.text();
+  assert.ok(booked.includes('Your call is booked'));
+  assert.match(booked, /10:00 AM EST.*10:30 AM EST.*Booked for maya@example.com/s);
+  assert.ok(booked.includes('This is a sample confirmation.'));
+  assert.match(booked, /booking-confirmation-mark.*Your call is booked.*Booked for.*Book another time.*<dt>Host.*<dt>Length<\/dt>\s*<dd>30 minutes<\/dd>.*<dt>Where/s);
+  assert.match(booked, /<dt>Host<\/dt>\s*<dd>Not known<\/dd>/);
+  assert.doesNotMatch(booked, /Open calendar link/);
+
+  const unavailable = await fetch(`${baseUrl}/book/unavailable`);
+  const unavailableHtml = await unavailable.text();
+  assert.ok(unavailableHtml.includes('We could not check the calendar.'));
+  assert.doesNotMatch(unavailableHtml, /name="slot_start_at"/);
+
+  for (const [route, resource] of [
+    ['/apply/unavailable', 'the application'],
+    ['/estimate/unavailable', 'the estimate'],
+    ['/q/unavailable', 'the quote'],
+  ]) {
+    const html = await (await fetch(baseUrl + route)).text();
+    assert.ok(html.includes('We could not load ' + resource));
+    assert.ok(html.includes('Try again'));
+    assert.doesNotMatch(html, /<form method="post"/);
+  }
+
+  const refreshed = await fetch(`${baseUrl}/book/unavailable`, {
+    method: 'POST',
+    body: new URLSearchParams({
+      intent: 'check-times',
+      guest_name: 'Example Buyer',
+      guest_email: 'buyer@example.test',
+      company_name: 'Example Company',
+      notes: 'Discuss delivery windows.',
+    }),
+  });
+  const refreshedHtml = await refreshed.text();
+  assert.match(refreshedHtml, /We could not check the calendar\./);
+  assert.match(refreshedHtml, /value="Example Buyer"/);
+  assert.match(refreshedHtml, /value="buyer@example.test"/);
+  assert.match(refreshedHtml, /value="Example Company"/);
+  assert.match(refreshedHtml, /Discuss delivery windows\./);
+  assert.doesNotMatch(refreshedHtml, /name="slot_start_at"|Your call is booked/);
 
   const pdfRes = await fetch(`${baseUrl}/api/quote-pdf/demo`);
   assert.equal(pdfRes.status, 200);
@@ -146,6 +203,11 @@ try {
   assert.equal(bookEmbedRes.headers.get('x-frame-options'), null);
   assert.ok(String(bookEmbedRes.headers.get('content-security-policy') ?? '').includes('frame-ancestors'));
   const bookEmbedHtml = await bookEmbedRes.text();
+  const invitationZone = bookEmbedHtml.match(/<select\b[^>]*\sname="timezone"[^>]*>.*?<\/select>/s)?.[0];
+  assert.ok(invitationZone, 'Missing invitation time zone selector');
+  assert.match(bookEmbedHtml, /<label\b[^>]*\sfor="invitation-zone"[^>]*>Time zone for the invitation<\/label>/);
+  assert.match(invitationZone, /<select\b[^>]*\sid="invitation-zone"/);
+  assert.match(invitationZone, /<option\b[^>]*value="America\/New_York" selected.*value="America\/Chicago".*value="America\/Los_Angeles".*value="UTC"/s);
   assert.ok(bookEmbedHtml.includes('data-embed="true"'));
   assert.ok(bookEmbedHtml.includes('value="Maya Chen"'));
   assert.ok(bookEmbedHtml.includes('value="maya@northstar.io"'));
@@ -156,9 +218,21 @@ try {
   assert.ok(String(quoteEmbedRes.headers.get('content-security-policy') ?? '').includes('frame-ancestors'));
   const quoteEmbedHtml = await quoteEmbedRes.text();
   assert.ok(quoteEmbedHtml.includes('data-embed="true"'));
-  assert.ok(quoteEmbedHtml.includes('Book Q&amp;A / Kickoff'));
+  assert.ok(quoteEmbedHtml.includes('Book a call'));
+  assert.ok(quoteEmbedHtml.includes('Plan and questions'));
+  assert.ok(quoteEmbedHtml.includes('Signing order'));
+  assert.ok(quoteEmbedHtml.includes('Share a file or link with us'));
+  assert.ok(quoteEmbedHtml.includes('Everyone with this link can read questions.'));
+  const room = await (await fetch(`${baseUrl}/q/demo`)).text();
+  assert.match(room, /<select[^>]+aria-label="Quote step"/);
+  for (const target of ['quote-review', 'documents', 'signature']) {
+    assert.ok(room.includes(`value="#${target}"`) && room.includes(`id="${target}"`));
+  }
+  assert.ok(!quoteEmbedHtml.includes('role="progressbar"'));
+  const estimate = await (await fetch(`${baseUrl}/estimate/demo`)).text();
+  assert.ok(estimate.includes('Pay yearly') && estimate.includes('Pay monthly'));
 
-  console.log(`Astro Portals Smoke OK: 4 GET pages + form/booking/quote embed modes + 3 POST buyer flows + Quote PDF + /api/health passed on ${baseUrl}.`);
+  console.log(`Astro Portals Smoke OK: 5 GET pages + form/booking/quote embed modes + 3 POST buyer flows + Quote PDF + /api/health passed on ${baseUrl}.`);
 } catch (err) {
   console.error('Astro Portals smoke failed:', err);
   if (logs) console.error('Astro server output:\n', logs);

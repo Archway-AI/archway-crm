@@ -18,9 +18,9 @@
     }
   },
   "scripts": {
-    "build": "tsc -b",
-    "typecheck": "tsc -b",
-    "test": "tsc -b && node --test test/*.test.mjs"
+    "build": "node prepare-quote.mjs && tsc -b",
+    "typecheck": "node prepare-quote.mjs && tsc -b",
+    "test": "node prepare-quote.mjs && tsc -b && node --test test/*.test.mjs"
   },
   "dependencies": {
     "zod": "^3.24.4"

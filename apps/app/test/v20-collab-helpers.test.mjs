@@ -12,6 +12,7 @@ const { NotificationBell, formatNotificationBadge } = require('../src/components
 const {
   STARTER_B2B_SEQUENCE_STEPS,
   SequenceTemplatesPanel,
+  previewSequenceText,
   slugifySequenceName,
   validateSequenceDraft,
 } = require('../src/components/SequenceTemplatesPanel.tsx');
@@ -87,6 +88,39 @@ describe('server render', () => {
   it('renders the sequence panel with the builder collapsed', () => {
     const html = renderToStaticMarkup(createElement(SequenceTemplatesPanel));
     assert.match(html, /Loading sequences/);
-    assert.match(html, /<div hidden="">.*Load 3-Step B2B Follow-Up Preset/s);
+    assert.match(html, /<div hidden="">.*role="combobox" aria-label="Start from"/s);
   });
+});
+
+it('previews the enrolled contact without substituting a sample company', () => {
+  const run = { first_name: 'Alex', last_name: 'Lee', person_email: 'alex@example.test' };
+  assert.equal(previewSequenceText('Hi {{ first_name }} · {{full_name}} · {{email}}', run), 'Hi Alex · Alex Lee · alex@example.test');
+  assert.equal(previewSequenceText('{{company_name}}', run), '[Company unavailable]');
+  assert.equal(previewSequenceText('{{company_name}}', { ...run, company_name: null }), 'your team');
+  assert.equal(previewSequenceText('{{company_name}}', { ...run, company_name: 'Sample' }), 'Sample');
+});
+
+it('shows who will receive automatic emails, with an unchecked confirmation before start', () => {
+  const { SequenceStartReview } = require('../src/components/SequenceStartReview.tsx');
+  const props = {
+    sender: 'rep@example.test', recipient: 'contact@example.test',
+    sequence: { name: 'Check in', subjects: ['Welcome', 'Next steps'], firstDelay: 0 }, busy: false, unconfirmed: false,
+    onStart() { assert.fail('Rendering must not enroll anyone'); },
+  };
+  const render = overrides => renderToStaticMarkup(createElement(SequenceStartReview, { ...props, ...overrides }));
+  const html = render({});
+  const held = render({ unconfirmed: true, sender: 'Another sender' });
+  assert.match(held, /Enrollment in Check in was not confirmed/);
+  assert.match(held, /Automatic emails may already be scheduled/);
+  assert.ok(held.includes('href="/inbox?tab=sequences"'));
+  assert.doesNotMatch(held, /Start sequence|checkbox|I agree/);
+  assert.match(html, /From rep@example.test to contact@example.test/);
+  assert.match(html, /can go out immediately/);
+  assert.match(html, /Email 1 · Welcome.*Email 2 · Next steps/);
+  assert.match(html, /aria-checked="false"/);
+  assert.match(html, /<button[^>]*disabled[^>]*>Start sequence/);
+  assert.match(render({ sequence: { ...props.sequence, firstDelay: 2 } }), /in 2 days/);
+  for (const missing of [{ sender: '' }, { recipient: '' }, { sequence: { ...props.sequence, subjects: [''] } }, { sequence: { ...props.sequence, firstDelay: null } }]) {
+    assert.doesNotMatch(render(missing), /Start sequence/);
+  }
 });

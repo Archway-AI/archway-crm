@@ -1,8 +1,14 @@
 'use client';
 
+import { channelDestination, channelLabel } from './slack-channel';
+
+import { Button, Checkbox, Disclosure } from '@archwayai/ui/ui';
+
+import { SidePanel } from '@archwayai/ui/ui';
+import { useSettingsReview } from './SettingsReview';
 import { useId, useMemo, useState, type FormEvent } from 'react';
 import Link from 'next/link';
-import { CalendarClock, FileText, Send } from 'lucide-react';
+import { CalendarClock } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { AgentAnswer, asObject, asText, crmRequest, sanitizeCitationHref, type JsonObject } from '@/components/RevenueAgentDrawer';
 import {
@@ -29,8 +35,6 @@ export function formatPrepCorrectionCount(corrections?: unknown[]): string {
   const count = corrections?.length ?? 0;
   return count === 0 ? 'No corrections yet' : `${count} correction${count === 1 ? '' : 's'}`;
 }
-
-const WARMTH_TONES: Record<string, string> = { strong: 'crm-pill-ok', warm: 'crm-pill-ok', fading: 'crm-pill-warn', cold: 'crm-pill-danger' };
 
 interface MeetingPrep {
   id: string;
@@ -86,14 +90,16 @@ function parsePreps(json: JsonObject): MeetingPrep[] {
 const COMPACT_BOOKINGS = 3;
 
 export interface MeetingPrepPanelProps {
+  companyName?: string;
   bookings?: Array<Record<string, unknown>>;
+  bookingId?: string;
   objectSlug?: string;
   recordId?: string;
   compact?: boolean;
   initialPreps?: Array<Record<string, unknown>>;
 }
 
-export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact = false, initialPreps }: MeetingPrepPanelProps) {
+export function MeetingPrepPanel({ companyName, bookings = [], bookingId, objectSlug, recordId, compact = false, initialPreps }: MeetingPrepPanelProps) {
   const record = objectSlug && recordId ? { object_slug: objectSlug, record_id: recordId } : null;
   const initialJson = useMemo(
     () => (Array.isArray(initialPreps) ? ({ preps: initialPreps } as JsonObject) : null),
@@ -105,15 +111,18 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
     { initialJson },
   );
   const { busy, error, notice, run } = useCrmAction();
+  const [panelOpen, setPanelOpen] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
-  const [transcriptOpen, setTranscriptOpen] = useState(false);
+  const [transcriptOpen, setTranscriptOpen] = useState(compact);
   const [transcriptText, setTranscriptText] = useState('');
   const [transcriptTitle, setTranscriptTitle] = useState('');
+  const { review, dialog } = useSettingsReview();
   const briefSelectId = useId();
   const transcriptAreaId = useId();
 
   const upcoming = bookings.map((b) => ({ row: b, id: asId(b.id) })).filter((b) => b.id);
-  const current = preps?.find((p) => p.id === openId) ?? preps?.[0];
+  const current = bookingId ? preps?.find(prep => prep.bookingId === bookingId)
+    : preps?.find(prep => prep.id === openId) ?? preps?.[0];
   const prepOptions = useMemo<CrmSelectOption[]>(
     () =>
       (preps ?? []).map((p) => ({
@@ -145,8 +154,21 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
 
   const sendToSlack = (prep: MeetingPrep) =>
     run(`slack:${prep.id}`, async () => {
-      await crmRequest(`integrations/slack/meeting-prep/${encodeURIComponent(prep.id)}/send`, 'POST', {});
-      return 'Sent Meeting Prep brief (with Viewed/Skipped site cues) to Slack.';
+      const connection = asObject((await crmRequest('integrations/slack')).connection);
+      const channel = asText(connection.meeting_prep_channel_id, connection.default_channel_id);
+      if (!channel) throw new Error('Check the Slack channel in Mail and services before sending.');
+      if (!await review('Send to Slack')([
+        'Send the brief to Slack?', 'Send the meeting brief to '+channelDestination(channel)+'. It includes the following details.', 'Meeting · '+prep.title,
+        ...(companyName ? ['Company · '+companyName] : []),
+        'Attendees · '+(prep.attendees.map(a=>a.name).join(', ') || 'Not listed'),
+        'Brief · '+prep.brief, ...prep.talkingPoints.map(point=>'Talking point · '+point),
+        ...prep.risks.map(risk=>'Risk · '+risk),
+      ].join('\n'))) return 'Send cancelled.';
+      const result = await crmRequest(`integrations/slack/meeting-prep/${encodeURIComponent(prep.id)}/send`, 'POST', {});
+      const delivery = asObject(result.delivery);
+      if (delivery.status === 'simulated') return 'Preview only. No message was sent.';
+      if (delivery.status !== 'sent') throw new Error('Could not confirm delivery. Check the channel before sending again.');
+      return 'Brief sent to ' + channelLabel(asText(delivery.channel_id) || channel) + '.';
     });
 
   const submitTranscript = async (e: FormEvent) => {
@@ -164,92 +186,75 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
     if (ok) {
       setTranscriptText('');
       setTranscriptTitle('');
-      setTranscriptOpen(false);
+      setTranscriptOpen(compact);
     }
   };
 
-  return (
-    <section className="crm-card" style={CARD} aria-label="Meeting prep" aria-busy={busy !== null}>
-      {compact ? (
-        <div style={SPREAD_ROW}>
-          <h2
-            style={{
-              margin: 0,
-              fontSize: '0.875rem',
-              fontWeight: 600,
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '0.375rem',
-            }}
-          >
-            <CalendarClock size={14} aria-hidden="true" /> Meeting Prep
-          </h2>
-          {record && (
-            <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-              <button
-                type="button"
-                className="crm-btn crm-btn-sm"
-                disabled={busy !== null}
-                onClick={() => setTranscriptOpen((prev) => !prev)}
-              >
-                <FileText size={12} aria-hidden="true" /> {transcriptOpen ? 'Hide transcript' : 'Paste transcript'}
-              </button>
-              <button
-                type="button"
-                className="crm-btn crm-btn-sm"
-                disabled={busy !== null || !preps}
-                onClick={() => void generate('record', record)}
-              >
-                <FileText size={12} aria-hidden="true" /> {busy === 'record' ? 'Preparing...' : 'Prepare brief'}
-              </button>
-            </div>
-          )}
-        </div>
-      ) : (
-        <PanelHeading icon={<CalendarClock size={16} aria-hidden="true" />} title="Meeting Prep">
+  const content = (
+    <section className="crm-card" style={compact ? {...CARD, padding: 0, border: 0} : CARD} aria-label="Meeting prep" aria-busy={busy !== null}>
+      {dialog}
+      {!compact && (
+        <PanelHeading icon={<CalendarClock size={16} aria-hidden="true" />} title="Meeting preparation">
           {record && (
             <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
               <button type="button" className="crm-btn crm-btn-sm" disabled={busy !== null} onClick={() => setTranscriptOpen((prev) => !prev)}>
-                <FileText size={13} aria-hidden="true" /> {transcriptOpen ? 'Hide transcript' : 'Paste transcript'}
+                 {transcriptOpen ? 'Hide transcript' : 'Paste transcript'}
               </button>
               <button type="button" className="crm-btn crm-btn-sm" disabled={busy !== null || !preps} onClick={() => void generate('record', record)}>
-                <FileText size={13} aria-hidden="true" /> {busy === 'record' ? 'Preparing...' : 'Prepare brief'}
+                 {busy === 'record' ? 'Preparing...' : 'Prepare brief'}
               </button>
             </div>
           )}
         </PanelHeading>
       )}
-      <PanelStatus loading={!preps} loadError={loadError} onReload={() => void reload()} error={error} notice={notice} />
+      <PanelStatus loading={!preps} loadError={loadError} onReload={() => void reload()} error={error} notice={compact && current && notice === 'Meeting brief ready.' ? '' : notice} />
+
+      {preps && preps.length > (compact ? 0 : 1) && !bookingId && (
+        <div className="crm-form-field">
+          <label htmlFor={briefSelectId} className="crm-form-label">Meeting</label>
+          <CrmSelect
+            id={briefSelectId}
+            ariaLabel="Meeting brief"
+            value={current?.id ?? ''}
+            options={prepOptions}
+            style={{ width: '100%' }}
+            onChange={setOpenId}
+          />
+          {compact && current && <small className="crm-dim">{current.attendees.map(a=>a.name).join(' and ')}</small>}
+        </div>
+      )}
 
       {transcriptOpen && record && (
-        <form onSubmit={(e) => void submitTranscript(e)} className="crm-form-panel">
+        <form id={transcriptAreaId+"-form"} onSubmit={(e) => void submitTranscript(e)} className={compact?"crm-setting-stack":"crm-form-panel"}>
           <div className="crm-form-field">
-            <label htmlFor={`${transcriptAreaId}-title`} className="crm-form-label">Call title (Zoom, Google Meet, or Teams)</label>
-            <input
-              id={`${transcriptAreaId}-title`}
-              className="crm-input"
-              placeholder="Q1 Technical Discovery & Pricing Walkthrough"
-              value={transcriptTitle}
-              onChange={(e) => setTranscriptTitle(e.target.value)}
-            />
-          </div>
-          <div className="crm-form-field">
-            <label htmlFor={transcriptAreaId} className="crm-form-label">Call transcript or raw notes</label>
+            <label htmlFor={transcriptAreaId} className="crm-form-label">Transcript or notes</label>
             <textarea
               id={transcriptAreaId}
               className="crm-textarea"
               style={{ minHeight: '5rem' }}
-              placeholder="Paste speaker-diarized Zoom, Meet, or Teams transcript to extract MEDDPICC cues and queue follow-up drafts..."
+              placeholder="Paste the transcript or your notes"
               value={transcriptText}
               onChange={(e) => setTranscriptText(e.target.value)}
             />
           </div>
-          <div className="crm-form-footer">
+          {!compact && <>
+          <div className="crm-form-field">
+            <label htmlFor={`${transcriptAreaId}-title`} className="crm-form-label">Call title (optional)</label>
+            <input
+              id={`${transcriptAreaId}-title`}
+              className="crm-input"
+              placeholder="Discovery Call Transcript"
+              value={transcriptTitle}
+              onChange={(e) => setTranscriptTitle(e.target.value)}
+            />
+          </div>
+          <div className="crm-setting-stack">
             <span className="crm-dim">Extracts pain, budget, champion, and next steps into record memory.</span>
-            <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null || !transcriptText.trim()}>
-              <FileText size={12} aria-hidden="true" /> {busy === 'transcript' ? 'Analyzing...' : 'Extract MEDDPICC & Log'}
+            <button type="submit" form={transcriptAreaId+"-form"} className="crm-btn" disabled={busy !== null || !transcriptText.trim()}>
+               {busy === 'transcript' ? 'Analyzing...' : 'Extract call notes'}
             </button>
           </div>
+          </>}
         </form>
       )}
 
@@ -262,10 +267,10 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
             return (
               <li key={id} style={{ ...ROW, ...SPREAD_ROW }}>
                 <div style={{ flex: '1 1 10rem', minWidth: 0 }}>
-                  <strong style={{ fontSize: '0.875rem' }}>{[guest, asText(row.company_name)].filter(Boolean).join(', ')}</strong>
-                  {slot.day && <div className="crm-dim">{slot.day}, {slot.time} UTC</div>}
+                  <strong style={{ fontSize: '0.875rem' }}>{[guest, asText(row.company_name)].filter(Boolean).join(' · ')}</strong>
+                  {slot.day && <div className="crm-dim">{slot.day} · {slot.time} UTC</div>}
                 </div>
-                <button
+                {(!bookingId || !existing) && <button
                   type="button"
                   className="crm-btn crm-btn-sm"
                   aria-label={`${existing ? 'Open' : 'Prepare'} brief for ${guest}`}
@@ -273,53 +278,79 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
                   onClick={() => (existing ? setOpenId(existing.id) : void generate(id, { booking_id: id }))}
                 >
                   {busy === id ? 'Preparing...' : existing ? 'Open brief' : 'Prepare brief'}
-                </button>
+                </button>}
               </li>
             );
           })}
         </ul>
       )}
 
-      {preps && preps.length > 1 && !compact && (
-        <div className="crm-form-field">
-          <label htmlFor={briefSelectId} className="crm-form-label">Brief</label>
-          <CrmSelect
-            id={briefSelectId}
-            ariaLabel="Meeting brief"
-            value={current?.id ?? ''}
-            options={prepOptions}
-            style={{ width: '100%' }}
-            onChange={setOpenId}
-          />
-        </div>
-      )}
-
       {preps?.length === 0 && (
         <p className="crm-muted" style={{ margin: 0, fontSize: compact ? '0.8125rem' : undefined }}>
           {upcoming.length > 0 || record
-            ? 'Synthesize stakeholders, open quotes, and account risks before your next call.'
+            ? 'Review contacts, open quotes and risks before your next call.'
             : 'No meeting briefs yet.'}
         </p>
       )}
       {current && (
         <MeetingPrepBrief
           key={current.id}
+          compact={compact && !!record}
           prep={current}
           busy={busy}
           onCorrect={(text) => correct(current, text)}
           onSendSlack={() => sendToSlack(current)}
         />
       )}
+      {compact && record && <>
+          <div className="crm-setting-stack">
+            <small className="crm-dim">Saves extracted notes to record memory.</small>
+            <button type="submit" form={transcriptAreaId+"-form"} className="crm-btn" disabled={busy !== null || !transcriptText.trim()}>
+               {busy === 'transcript' ? 'Analyzing...' : 'Extract call notes'}
+            </button>
+          </div>
+          {current && <>
+            <button className="crm-btn" disabled={busy!==null} onClick={()=>void sendToSlack(current)}>Send to Slack</button>
+          </>}
+        <Disclosure summary="More" openOnError>
+          {current && <>
+            {current.attendees.map((a,i)=><p key={i}>{a.name}, {formatAttendeeWarmthBadge(a.band)}</p>)}
+          </>}
+          <div className="crm-form-field">
+            <label htmlFor={`${transcriptAreaId}-title`} className="crm-form-label">Call title (optional)</label>
+            <input
+              id={`${transcriptAreaId}-title`}
+              className="crm-input"
+              placeholder="Discovery Call Transcript"
+              value={transcriptTitle}
+              onChange={(e) => setTranscriptTitle(e.target.value)}
+            />
+          </div>
+        </Disclosure>
+      </>}
     </section>
   );
+  if (!record || !compact) return content;
+  return <>
+    <button type="button" className="crm-btn crm-btn-sm" onClick={() => setPanelOpen(true)}>Meeting preparation</button>
+    {panelOpen && <SidePanel title="Meeting preparation" onClose={() => { if (!busy) setPanelOpen(false); }}
+      footer={<div className="crm-panel-buttons">
+        <Button variant="ink" disabled={busy !== null || !preps} onClick={() => void generate('record', record)}>
+          {busy === 'record' ? 'Preparing...' : 'Prepare brief'}
+        </Button>
+        <Button variant="secondary" disabled={busy !== null} onClick={() => setPanelOpen(false)}>Close</Button>
+      </div>}>{content}</SidePanel>}
+  </>;
 }
 
 export function MeetingPrepBrief({
+  compact = false,
   prep,
   busy,
   onCorrect,
   onSendSlack,
 }: {
+  compact?: boolean;
   prep: MeetingPrep;
   busy: string | null;
   onCorrect: (correction: string) => Promise<boolean>;
@@ -334,8 +365,9 @@ export function MeetingPrepBrief({
   };
 
   return (
-    <article style={{ ...ROW, gap: '0.75rem' }} aria-label={prep.title}>
-      <div style={SPREAD_ROW}>
+    <article style={{ ...(compact ? {display:'grid'} : ROW), gap: '0.75rem' }} aria-label={prep.title}>
+      {compact && prep.generatedAt && <span className="crm-dim">Prepared {formatRelativeTime(prep.generatedAt)}</span>}
+      {!compact && <><div style={SPREAD_ROW}>
         <h3 style={{ margin: 0, minWidth: 0, fontSize: '0.9375rem', fontWeight: 600 }}>{prep.title}</h3>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}>
           {prep.generatedAt && <span className="crm-dim">Prepared {formatRelativeTime(prep.generatedAt)}</span>}
@@ -346,7 +378,7 @@ export function MeetingPrepBrief({
               disabled={busy !== null}
               onClick={() => void onSendSlack()}
             >
-              <Send size={12} aria-hidden="true" /> {busy === `slack:${prep.id}` ? 'Sending...' : 'Send to Slack'}
+               {busy === `slack:${prep.id}` ? 'Sending...' : 'Send to Slack'}
             </button>
           )}
         </div>
@@ -354,28 +386,29 @@ export function MeetingPrepBrief({
 
       {prep.attendees.length > 0 && (
         <div style={WRAP_ROW} role="group" aria-label="Attendees">
+          <strong>Attendees</strong>
           {prep.attendees.map((a, i) => (
-            <span key={i} className={`crm-pill ${WARMTH_TONES[a.band] ?? ''}`} style={WRAP_PILL}>
+            <span key={i} className="crm-pill" style={WRAP_PILL}>
               {a.name}, {formatAttendeeWarmthBadge(a.band)}
             </span>
           ))}
         </div>
       )}
+      </>}
       {prep.risks.length > 0 && (
-        <div style={WRAP_ROW} role="group" aria-label="Risk flags">
-          {prep.risks.map((risk, i) => <span key={i} className="crm-pill crm-pill-warn" style={WRAP_PILL}>{risk}</span>)}
+        <div style={{display:"grid", gap:4}} role="group" aria-label="Risk flags">
+          <strong className="crm-brief-label">Risk</strong>
+          <span className="crm-muted">{prep.risks.join(" · ")}</span>
         </div>
       )}
 
-      {prep.brief && <AgentAnswer markdown={prep.brief} />}
-
       {prep.talkingPoints.length > 0 && (
         <fieldset style={{ margin: 0, padding: 0, border: 0, minWidth: 0 }}>
-          <legend className="crm-kpi-label" style={{ padding: 0, marginBottom: '0.375rem' }}>Talking points</legend>
+          <legend className="crm-brief-label" style={{ padding: 0, marginBottom: '0.375rem' }}>Ask</legend>
           <div style={LIST}>
             {prep.talkingPoints.map((point, i) => (
-              <label key={i} style={{ display: 'flex', alignItems: 'baseline', gap: '0.5rem', fontSize: '0.875rem', cursor: 'pointer' }}>
-                <input type="checkbox" style={{ flexShrink: 0 }} />
+              compact ? <span className="crm-muted" key={i}>{point}</span> : <label key={i} style={{ display: 'flex', alignItems: 'baseline', gap: '0.5rem', fontSize: '0.875rem', cursor: 'pointer' }}>
+                <Checkbox style={{ flexShrink: 0 }} />
                 <span style={{ minWidth: 0 }}>{point}</span>
               </label>
             ))}
@@ -383,22 +416,26 @@ export function MeetingPrepBrief({
         </fieldset>
       )}
 
+      {prep.brief && !prep.risks.includes(prep.brief) && <AgentAnswer markdown={prep.brief} />}
+
       {prep.sources.length > 0 && (
         <div style={WRAP_ROW} role="group" aria-label="Sources">
+          {!compact && <strong>Sources</strong>}
           {prep.sources.map((s, i) =>
             // Only same-origin pages become links. Other sources keep their label.
             s.href && sanitizeCitationHref(s.href) === s.href ? (
-              <Link key={i} href={s.href} className="crm-chip" style={{ ...WRAP_PILL, textDecoration: 'none' }}>{s.label}</Link>
+              <Link key={i} href={s.href} className="crm-btn" style={{ width:"100%", textDecoration: 'none' }}>{s.label}</Link>
             ) : (
-              <span key={i} className="crm-pill" style={WRAP_PILL}>{s.label}</span>
+              <span key={i} className="crm-dim">{s.label}</span>
             ),
           )}
         </div>
       )}
 
+      <details open={!compact}><summary className="crm-btn" style={{width:"100%"}}>Correct the brief</summary>
       <form onSubmit={(e) => void submit(e)} className="crm-form-panel">
         <div className="crm-form-field">
-          <label htmlFor={correctionId} className="crm-form-label">Correct &amp; Teach Future Preps</label>
+          <label htmlFor={correctionId} className="crm-form-label">Correction</label>
           <textarea
             id={correctionId}
             className="crm-textarea"
@@ -414,7 +451,7 @@ export function MeetingPrepBrief({
             {busy === `correct:${prep.id}` ? 'Saving...' : 'Save correction'}
           </button>
         </div>
-      </form>
+      </form></details>
     </article>
   );
 }

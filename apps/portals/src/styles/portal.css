@@ -27,8 +27,8 @@
   --radius-md: 12px;
   --radius-lg: 16px;
   --shadow-card: 0 1px 2px rgb(28 25 23 / 0.03), 0 4px 14px -6px rgb(28 25 23 / 0.04);
-  --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: "Instrument Sans Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 *,
@@ -45,7 +45,7 @@ body {
   background: var(--ground);
   color: var(--ink);
   font-family: var(--font-sans);
-  font-size: 15px;
+  font-size: 1rem;
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -55,19 +55,17 @@ a {
   color: inherit;
 }
 
-.mono {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
+.mono,
 .num {
-  font-family: var(--font-sans);
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
 .tabular {
   font-variant-numeric: tabular-nums;
 }
+
+body { font-size: .875rem; }
 
 /* Page Frame */
 .portal-shell {
@@ -144,10 +142,226 @@ a {
   color: var(--muted);
 }
 
+.portal-shell-booking {
+  --booking-width: 640px;
+  background: var(--card);
+}
+
+.portal-shell-booking .portal-topbar-inner {
+  max-width: none;
+  min-height: 64px;
+  padding-inline: clamp(1rem, 2.25vw, 2rem);
+}
+
+.portal-shell-booking .portal-help {
+  font-size: 0.875rem;
+  color: var(--muted);
+}
+
+.portal-shell-booking .portal-main {
+  box-sizing: content-box;
+  width: auto;
+  max-width: var(--booking-width);
+  margin-inline: max(1rem, calc((100% - var(--booking-width)) / 2));
+  padding: clamp(1.5rem, 4vw, 48px) 0 1.5rem;
+  flex: none;
+}
+
+.portal-shell-booking .portal-footer {
+  width: auto;
+  max-width: var(--booking-width);
+  margin-inline: max(1rem, calc((100% - var(--booking-width)) / 2));
+  padding-inline: 0;
+  justify-content: flex-start;
+}
+
+.booking-heading h1,
+.booking-confirmation h1 {
+  font-size: 1.5rem;
+}
+
+.booking-heading .pill {
+  margin-bottom: 0.5rem;
+}
+
+.booking-heading p {
+  margin-top: 0.375rem;
+}
+
+.booking-confirmation-mark {
+  display: grid;
+  width: 2.5rem;
+  height: 2.5rem;
+  margin-bottom: 10px;
+  place-items: center;
+  border-radius: var(--radius-sm);
+  background: var(--subtle);
+}
+
+.booking-confirmation h1 { line-height: 30px; }
+
+.booking-confirmation p {
+  margin-top: 10px;
+  max-width: 30rem;
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.booking-confirmation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+
+.portal-read-issue {
+  display: grid;
+  justify-items: center;
+  gap: 0.5rem;
+  padding-block: clamp(3rem, 12vh, 7rem);
+  text-align: center;
+}
+
+.portal-read-issue-mark {
+  display: grid;
+  width: 2.5rem;
+  height: 2.5rem;
+  place-items: center;
+  border-radius: var(--radius-sm);
+  background: var(--subtle);
+}
+
+.portal-read-issue h1 {
+  font-size: .9375rem;
+}
+
+.portal-read-issue p {
+  max-width: 30ch;
+  margin: 0;
+}
+
+.booking-form {
+  gap: 1.5rem;
+}
+
+.booking-form .field input {
+  min-height: 36px;
+}
+
+.booking-form .field textarea {
+  min-height: 56px;
+}
+
+.booking-form .form-actions {
+  justify-content: flex-start;
+}
+
+.booking-form button:disabled, #signature button:disabled {
+  background: var(--card);
+  color: var(--ink);
+  border-color: var(--line-strong);
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+.booking-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--subtle);
+}
+
+.booking-notice svg {
+  color: var(--warn);
+  flex: none;
+}
+
+.booking-notice > div {
+  flex: 1 1 15rem;
+  min-width: 0;
+}
+
+.booking-notice strong {
+  font-weight: 500;
+}
+
+.booking-notice p {
+  font-size: 13px;
+  line-height: 18px;
+  margin: 0;
+}
+
+@media (min-width: 640px) {
+  .booking-notice p {
+    display: inline;
+    margin-inline-start: 0.625rem;
+  }
+}
+
+.booking-times {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.booking-day + .booking-day {
+  margin-top: 1.5rem;
+}
+
+.booking-day > strong {
+  display: block;
+  font-weight: 500;
+  font-size: 0.875rem;
+  margin-bottom: 0.5rem;
+}
+.booking-times .trust-note { margin-top: 24px; }
+.booking-confirmation .payment-details {
+  margin-top: 30px;
+  padding: 8px 16px 14px;
+  gap: 12px;
+  font-size: 13px;
+  line-height: 18px;
+}
+.portal-shell-booking .portal-footer { gap: 4px; padding-top: 14px; }
+.portal-help:not(:hover), .portal-footer a:not(:hover) { text-decoration: none; }
+.booking-summary { font-size: 13px; overflow-wrap: anywhere; }
+.booking-summary:empty { display: none; }
+@media (max-width: 640px) {
+  .booking-form[data-step] .booking-summary { display: none; }
+}
+
+.booking-timezone { font-size: 13px; color: var(--muted); }
+.booking-timezone select {
+  display: block;
+  margin-top: 6px;
+  width: 100%;
+  max-width: 20rem;
+  min-height: 36px;
+  padding-block: 6px;
+}
+
+@media (max-width: 640px) {
+  [data-kind='booking'] .portal-topbar-inner { min-height: 52px; }
+  [data-kind='booking'] .portal-main { padding-top: 16px; }
+  [data-kind='booking'] .booking-confirmation { padding-top: 16px; }
+  .booking-form .btn,
+  .booking-confirmation .btn {
+    min-height: 44px;
+  }
+}
+
 /* Typography */
 .eyebrow {
   font-size: 0.6875rem;
   font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -162,10 +376,10 @@ h1 {
 
 h2 {
   margin: 0;
-  font-size: 1.125rem;
-  line-height: 1.3;
+  font-size: .875rem;
+  line-height: 1.25rem;
   letter-spacing: -0.018em;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--ink);
 }
 
@@ -257,8 +471,8 @@ p {
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--subtle);
-  font-size: 0.75rem;
-  font-weight: 500;
+  font-size: 0.8125rem;
+  font-weight: 400;
   line-height: 1.2;
   color: var(--ink-soft);
   text-decoration: none;
@@ -336,11 +550,11 @@ p {
 }
 
 .quote-total-figure {
-  font-family: var(--font-sans);
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 1.75rem;
-  line-height: 1.15;
-  font-weight: 700;
+  font-size: 1.5rem;
+  line-height: 1.25;
+  font-weight: 600;
   letter-spacing: -0.03em;
   color: var(--ink);
 }
@@ -383,9 +597,9 @@ td {
 
 thead th {
   font-size: 0.75rem;
-  font-weight: 500;
+  font-weight: 400;
   color: var(--dim);
-  background: var(--subtle);
+  background: var(--ground);
   white-space: nowrap;
 }
 
@@ -406,7 +620,7 @@ tfoot td {
 
 .num-col {
   text-align: right;
-  font-family: var(--font-sans);
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -485,15 +699,9 @@ tfoot td {
   gap: 1.125rem;
 }
 
-.form-divider {
-  height: 1px;
-  background: var(--line);
-  border: 0;
-  margin: 0.25rem 0;
-}
-
 .grid-2 {
   display: grid;
+  align-items: start;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1rem;
 }
@@ -506,10 +714,10 @@ tfoot td {
 
 .field {
   display: grid;
-  gap: 0.4375rem;
+  gap: .375rem;
   font-size: 0.8125rem;
   font-weight: 500;
-  color: var(--ink-soft);
+  color: var(--ink);
 }
 
 .field-label {
@@ -519,10 +727,11 @@ tfoot td {
 }
 
 .field-optional {
-  color: var(--muted);
+  color: var(--dim);
   font-weight: 400;
 }
 
+input[type="url"],
 input[type="text"],
 input[type="email"],
 input[type="number"],
@@ -536,7 +745,7 @@ textarea {
   background: var(--card);
   color: var(--ink);
   font-family: var(--font-sans);
-  font-size: 0.9375rem;
+  font-size: 0.875rem;
   line-height: 1.4;
   transition: border-color 120ms ease, box-shadow 120ms ease;
 }
@@ -578,14 +787,14 @@ textarea {
   position: absolute;
   left: 0.8125rem;
   color: var(--muted);
-  font-family: var(--font-sans);
+  font-family: var(--font-mono);
   font-size: 0.875rem;
   pointer-events: none;
 }
 
 .input-prefix-wrap input {
   padding-left: 1.75rem;
-  font-family: var(--font-sans);
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
@@ -597,9 +806,8 @@ textarea {
 }
 
 @media (max-width: 720px) {
-  .slot-grid {
-    grid-template-columns: 1fr;
-  }
+  .slot-grid { gap: 8px; }
+  .slot-option .slot-card { padding-inline: 3px; font-size: 13px; overflow-wrap: anywhere; }
 }
 
 .slot-option {
@@ -617,11 +825,15 @@ textarea {
 
 .slot-card {
   display: grid;
-  gap: 0.25rem;
-  padding: 0.875rem 1rem;
+  place-items: center;
+  min-height: 44px;
+  height: 100%;
+  padding: 0.55rem 0.75rem;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
   background: var(--card);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
   transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
 }
 
@@ -632,30 +844,12 @@ textarea {
 
 .slot-option input[type="radio"]:checked + .slot-card {
   border-color: var(--ink);
-  background: var(--tint);
-  box-shadow: inset 0 0 0 1px var(--ink);
+  background: var(--ink);
+  color: var(--on-brand);
 }
 
 .slot-option input[type="radio"]:focus-visible + .slot-card {
   box-shadow: 0 0 0 3px rgba(24, 23, 21, 0.16), inset 0 0 0 1px var(--ink);
-}
-
-.slot-day {
-  font-size: 0.75rem;
-  font-weight: 600;
-  color: var(--muted);
-}
-
-.slot-time {
-  font-size: 0.9375rem;
-  font-weight: 600;
-  color: var(--ink);
-  font-variant-numeric: tabular-nums;
-}
-
-.slot-duration {
-  font-size: 0.75rem;
-  color: var(--muted);
 }
 
 /* Buttons */
@@ -680,8 +874,8 @@ textarea {
   background: var(--brand);
   color: var(--on-brand);
   font-family: var(--font-sans);
-  font-size: 0.875rem;
-  font-weight: 600;
+  font-size: .8125rem;
+  font-weight: 500;
   letter-spacing: -0.005em;
   cursor: pointer;
   text-decoration: none;
@@ -790,4 +984,254 @@ body[data-embed='true'] {
   overflow: hidden;
   opacity: 0;
   pointer-events: none;
+}
+
+.portal-shell[data-kind='quote'] { --booking-width: 900px; }
+[data-kind='form'] h1 { font-size: 24px; }
+[data-kind='form'] .portal-form, [data-kind='form'] .grid-2 { gap: 18px 12px; }
+[data-kind='form'] .field { gap: 6px; color: var(--ink); font-size: 13px; }
+
+[data-kind='form'] .field :is(input, textarea), .room-editors .field :is(input, select) {
+  padding-block: 7px;
+  border-color: color-mix(in srgb, var(--ink) 45%, var(--card));
+}
+.portal-shell[data-kind='form'] .portal-main > section.card { gap: 12px; }
+@media (min-width: 641px) {
+  [data-kind='form'] .btn, .booking-form .btn, .booking-confirmation .btn, .room-editors .btn {
+    min-height: 32px;
+    padding: 5px 12px;
+    font-size: 13px;
+    font-weight: 500;
+  }
+}
+.portal-shell:is([data-kind='quote'], [data-kind='form']) .portal-main > .card {
+  box-shadow: none;
+  border: 0;
+  padding: 0;
+  gap: 1rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.portal-shell[data-kind='quote'] .portal-main > .card + .card {
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  padding-top: 1.25rem;
+}
+.portal-shell[data-kind='form'] .form-actions { justify-content: flex-start; }
+.portal-shell[data-kind='form'] .form-actions .btn { order: -1; }
+.portal-shell[data-kind='form'] .field input { min-height: 2rem; }
+.portal-shell[data-kind='form'] .field textarea { min-height: 5rem; }
+.sample-note { color: var(--muted); font-size: .8125rem; }
+.buyer-steps, .booking-choice, .booking-next, #quote-reload[hidden] { display: none; }
+@media (max-width: 640px) {
+  .buyer-steps {
+    display: flex;
+    justify-content: space-between;
+    gap: .5rem;
+    flex-wrap: wrap;
+    position: sticky;
+    bottom: 0;
+    background: var(--card);
+    border-block: 1px solid var(--line);
+    padding: .875rem 0;
+    font-size: .8125rem;
+    z-index: 1;
+  }
+  .buyer-steps a { color: var(--ink); }
+  .booking-form[data-step='time'] > :not(.booking-times, .booking-next, [role='alert']) { display: none; }
+  .booking-form[data-step='time'] .booking-next { display: flex; margin-top: auto; }
+  .booking-form[data-step='time'] { min-height: calc(100svh - 16rem); }
+  .booking-form, .booking-form .grid-2 { gap: 12px; }
+  .booking-confirmation-actions a { width: 100%; }
+  .booking-heading:has(+ .booking-form[data-step='details']) { display: none; }
+  .booking-choice #change-time { order: -1; border: 0; }
+  .booking-choice #chosen-time { flex: 1; }
+  .booking-heading h1, .booking-confirmation h1 { font-size: 19px; }
+  .booking-form[data-step='details'] .booking-times { display: none; }
+  .booking-form[data-step='details'] .booking-choice {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: .5rem;
+  }
+}
+.payment-details {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: .875rem;
+  margin: 0;
+}
+.payment-details dt { color: var(--muted); }
+.payment-details dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+
+.quote-next { display: none; }
+@media (max-width: 640px) {
+  .quote-next { display: flex; }
+  .portal-main[data-quote-step] section { scroll-margin-top: 7.5rem; }
+  .portal-main[data-quote-step] .buyer-steps { position: sticky; top: 4rem; bottom: auto; }
+  .portal-main[data-quote-step='quote'] :is(#action-plan, #documents, #deal-room-qa, #signer-order, #signature),
+  .portal-main[data-quote-step='plan'] :is(#signer-order, #signature),
+  .portal-main[data-quote-step='sign'] :is(#action-plan, #documents, #deal-room-qa) { display: none; }
+  .portal-main:is([data-quote-step='plan'], [data-quote-step='sign']) #quote-review > :not(.quote-head, #quote-reload),
+  .portal-main:is([data-quote-step='plan'], [data-quote-step='sign']) .quote-head :is(.quote-total-box, .quote-subtitle, h1) { display: none; }
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --ground: #171717;
+    --card: #1d1d1d;
+    --subtle: #262626;
+    --tint: #292929;
+    --line: #383838;
+    --line-strong: #565656;
+    --ink: #fafafa;
+    --ink-soft: #dedede;
+    --muted: #c5c5c5;
+    --dim: #adadad;
+    --brand: #fafafa;
+    --brand-hover: #dedede;
+    --on-brand: #191919;
+    --ok: #a4e7bb;
+    --ok-bg: #173023;
+    --ok-line: #386a4a;
+    --warn: #ffd498;
+    --warn-bg: #382918;
+    --warn-line: #6f5029;
+    --danger: #ffb7ad;
+    --danger-bg: #3a201e;
+    --danger-line: #793931;
+  }
+  .portal-topbar { background: var(--card); }
+}
+
+[data-kind='quote'] :is(.quote-total-box, .table-wrap, .pill, .mobile-line-row, .mobile-total) {
+  background: transparent;
+  border: 0;
+  padding-inline: 0;
+  color: var(--ink);
+}
+[data-kind='quote'] :is(.mono, .num-col, .sku-cell, .quote-total-figure) {
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+}
+[data-kind='quote'] :is(th, tfoot td) { background: transparent; }
+[data-kind='quote'] .quote-total-actions { justify-content: flex-start; margin: 0; }
+[data-kind='quote'] .portal-main :is(#documents, #deal-room-qa, #signature, #action-plan).card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 1rem;
+}
+.payment-options { display: grid; gap: .625rem; padding: 0; border: 0; margin: 0; }
+.payment-options legend { margin-bottom: .75rem; }
+.portal-shell :is(input[type='radio'], input[type='checkbox']) { accent-color: var(--ink); }
+.billing-choice > div { display: flex; gap: .25rem; flex-wrap: wrap; }
+.billing-choice label { color: var(--muted); padding: .45rem .75rem; font-size: .8125rem; border-radius: .4rem; }
+.billing-choice label:has(:checked) { background: var(--subtle); color: var(--ink); }
+.billing-choice label:focus-within { outline: 2px solid var(--ink); }
+.billing-choice input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+[data-pkg-row], #estimator-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+}
+[data-pkg-row] label { display: flex; align-items: center; gap: .75rem; flex: 1; cursor: pointer; }
+.package-price { font-size: .8125rem; }
+.choice-notice, #estimator-summary { background: var(--subtle); padding: .875rem 1rem; border-radius: .5rem; }
+@media (max-width: 640px) {
+  [data-pkg-row] { display: grid; grid-template-columns: 1fr auto; }
+  .package-price { grid-column: 1; padding-left: 1.5rem; }
+  [data-pkg-row] > div { grid-column: 2; grid-row: 1 / 3; }
+  .portal-main[data-quote-step] .buyer-steps { order: -1; top: 0; }
+  .portal-main[data-quote-step] .quote-next { position: static; width: 100%; }
+}
+
+.portal-shell :is(.btn-secondary, .slot-option input:not(:checked) + .slot-card) {
+  background: var(--card);
+  border: 1px solid var(--line-strong);
+}
+.portal-shell .btn-secondary:hover { background: var(--subtle); }
+.portal-shell input[aria-invalid=true] { border-color: var(--danger); }
+.portal-shell .input-prefix-wrap input { font-family: inherit; }
+.buyer-warning:not([hidden]) {
+  display: flex;
+  align-items: baseline;
+  gap: .625rem;
+  background: var(--subtle);
+  padding: .875rem 1rem;
+  border-radius: .5rem;
+  font-size: .875rem;
+}
+.buyer-warning::before { content: '⚠'; color: var(--warn); }
+.buyer-warning[role=alert]::before { color: var(--danger); }
+.buyer-warning a { margin-left: auto; }
+[data-kind='quote'] .portal-main :is(.line-items-desktop, #signer-order, .payment-card) { padding: .75rem; border: 1px solid var(--line); border-radius: var(--radius-md); }
+.package-list { border: 1px solid var(--line); border-radius: var(--radius-md); overflow: hidden; }
+.package-list #estimator-summary { border: 0; border-radius: 0; }
+@media (max-width: 640px) {
+  .booking-form .form-actions button, #signature button { width: 100%; }
+}
+
+.shared-file, .shared-file span { display:flex; align-items:center; gap:.5rem; overflow-wrap:anywhere; }
+.shared-file { justify-content:space-between; padding-block:.625rem; }
+.shared-file svg { flex:none; }
+[data-kind='quote'] .item-title, [data-kind='quote'] .sku-cell { font-weight:400; font-size:inherit; color:var(--ink); }
+.quote-step-label { display:none; }
+@media (max-width:640px) {
+  .quote-step-label { display:block; color:var(--muted); font-size:13px; }
+  .portal-topbar-inner:has(.quote-step-label) > .portal-help,
+  .has-quote-menu[data-quote-step=plan]:not(.show-files) #documents,
+  .has-quote-menu:not([data-quote-step=quote]) .quote-meta-row { display:none; }
+  .portal-main.has-quote-menu .buyer-steps { position:static; order:2; font-size:12px; border:none; }
+  .has-quote-menu .buyer-steps a { color:var(--muted); padding-block:.5rem; }
+  .has-quote-menu .quote-head > div:first-child {display:contents}
+  .has-quote-menu .quote-head {gap:.375rem}
+  .has-quote-menu .quote-total-box {order:1; padding:0}
+  .has-quote-menu .quote-total-box .room-meta {display:none}
+  .has-quote-menu .quote-subtitle {order:2}
+}
+#quote-reload .btn { flex: none; white-space: nowrap; }
+
+.billing-choice label:has(:checked) { font-weight:500; }
+#milestone-count { color:var(--muted); }
+#signature h2 { font-size:.9375rem; font-weight:600; }
+[data-kind='quote'] .portal-main :is(.line-items-desktop,#signer-order) { padding:0; }
+#signer-order .room-head { padding:1rem; }
+.booking-step-label { display:none; }
+input[data-pkg-toggle] { appearance:none; width:16px; height:16px; flex:none; border:1px solid var(--dim); border-radius:4px; display:grid; place-items:center; padding:0; }
+input[data-pkg-toggle]:checked { background:var(--ink); border-color:var(--ink); }
+input[data-pkg-toggle]:checked::after { content:''; width:5px; height:9px; border:solid var(--card); border-width:0 2px 2px 0; transform:translateY(-1px) rotate(45deg); }
+@media (max-width:640px) {
+  .booking-step-label { display:block; font-size:13px; color:var(--muted); }
+  .portal-topbar-inner:has(.booking-step-label) .portal-help { display:none; }
+  .portal-main[data-quote-step], .booking-form[data-step=time] { padding-bottom:calc(5rem + env(safe-area-inset-bottom)); }
+  .portal-main[data-quote-step] #quote-review .quote-next, .booking-form[data-step=time] .booking-next {
+    position:fixed; inset:auto 16px calc(16px + env(safe-area-inset-bottom)); z-index:5; width:auto; min-height:44px; box-shadow:0 0 0 16px var(--card);
+  }
+  [data-kind='quote'] .portal-main :is(#action-plan,#deal-room-qa,#signature).card { padding:0; border:none; }
+  #action-plan h2, #deal-room-qa h2 { font-size:15px; font-weight:600; }
+  #signature h2 { font-size:18px; font-weight:600; }
+  .mobile-line-top strong { font-weight:400; }
+  .line-items-mobile { overflow:visible; border:none; }
+}
+
+.buyer-warning:not([hidden]), .payment-card p, .payment-card dt { font-size: 13px; color: var(--muted); }
+.buyer-warning strong { font-size:14px; font-weight: 500; color: var(--ink); }
+.portal-main .payment-card h2 { font-size: 15px; font-weight: 600; }
+@media (max-width:640px) {
+  .portal-main.has-quote-menu .buyer-steps { display: none; }
+  .portal-topbar-inner select.quote-step-label { width:auto; min-width:0; border:0; background-color:transparent; }
+  .mobile-totals { background:transparent; padding-inline:0; }
+}
+
+#email-error { font-weight:400; }
+.payment-card.method dt { font-weight:500; color:var(--ink); }
+
+.shared-file a.btn { white-space: nowrap; flex-shrink: 0; }
+#est-total { white-space: nowrap; }
+@media (max-width: 640px) {
+  #estimator-summary { flex-wrap: wrap; }
+  [data-kind='quote'] .portal-main:not([data-quote-step]) { box-sizing: border-box; padding-inline: 1rem; }
 }

@@ -449,6 +449,29 @@ export class CrmPhase2Repository {
     ctx: ActorContext,
     kind?: 'quote_room' | 'lead_form' | 'booking_link',
   ): Promise<Array<Record<string, unknown>>> {
+    if (kind === 'quote_room') {
+      const rooms = await withOrgReadQuery<Record<string, unknown>>(
+        this.pool,
+        ctx.orgId,
+        `WITH links AS (
+           SELECT id, org_id, kind, slug, target_object_slug, target_record_id, config_json,
+                  access_count, last_accessed_at, expires_at, revoked_at, created_by, created_at,
+                  row_number() OVER (ORDER BY created_at DESC, id DESC) AS position
+           FROM public.crm_portal_tokens
+           WHERE kind = 'quote_room'
+         )
+         SELECT l.id, l.kind, l.slug, l.target_object_slug, l.target_record_id, l.config_json,
+                l.access_count, l.last_accessed_at, l.expires_at, l.revoked_at, l.created_by, l.created_at,
+                q.title AS quote_title, q.version_num, c.name AS company_name
+         FROM links l
+         LEFT JOIN public.crm_quotes q ON q.org_id = l.org_id AND q.id = l.target_record_id
+         LEFT JOIN public.crm_deals d ON d.org_id = q.org_id AND d.id = q.deal_id
+         LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id
+         WHERE l.position <= 100 OR (l.revoked_at IS NULL AND (l.expires_at IS NULL OR l.expires_at > now()))
+         ORDER BY l.position`,
+      );
+      return rooms.rows;
+    }
     const res = kind
       ? await withOrgReadQuery<Record<string, unknown>>(
           this.pool,
@@ -1283,6 +1306,7 @@ export class CrmPhase2Repository {
       id: string;
       name: string;
       domain_norm: string | null;
+      currency: string | null;
       arr_cents: number;
       owner_id: string | null;
       lifecycle_stage: string;
@@ -1294,6 +1318,7 @@ export class CrmPhase2Repository {
       title: string;
       stage_slug: string;
       status: 'open' | 'won' | 'lost';
+      currency: string | null;
       amount_cents: number;
       recurring_arr_cents: number;
       close_date: string | null;
@@ -1311,6 +1336,7 @@ export class CrmPhase2Repository {
           id: string;
           name: string;
           domain_norm: string | null;
+          currency: string | null;
           arr_cents: number;
           owner_id: string | null;
           lifecycle_stage: string;
@@ -1322,6 +1348,7 @@ export class CrmPhase2Repository {
           title: string;
           stage_slug: string;
           status: 'open' | 'won' | 'lost';
+          currency: string | null;
           amount_cents: number;
           recurring_arr_cents: number;
           close_date: string | null;
@@ -1342,6 +1369,7 @@ export class CrmPhase2Repository {
              'id', c.id,
              'name', c.name,
              'domain_norm', c.domain_norm,
+             'currency', c.currency,
              'arr_cents', COALESCE(c.arr_cents, 0)::bigint,
              'owner_id', c.owner_id,
              'lifecycle_stage', c.lifecycle_stage,
@@ -1349,7 +1377,7 @@ export class CrmPhase2Repository {
              'updated_at', c.updated_at
            ) ORDER BY COALESCE(c.arr_cents, 0) DESC, c.updated_at DESC)
            FROM (
-             SELECT id, name, domain_norm, arr_cents, owner_id, lifecycle_stage, custom_fields, updated_at
+             SELECT id, name, domain_norm, currency, arr_cents, owner_id, lifecycle_stage, custom_fields, updated_at
              FROM public.crm_companies
              WHERE archived_at IS NULL
              ORDER BY COALESCE(arr_cents, 0) DESC, updated_at DESC
@@ -1362,6 +1390,7 @@ export class CrmPhase2Repository {
              'title', d.title,
              'stage_slug', d.stage_slug,
              'status', d.status,
+             'currency', d.currency,
              'amount_cents', COALESCE(d.amount_cents, 0)::bigint,
              'recurring_arr_cents', COALESCE(li.recurring_arr_cents, 0)::bigint,
              'close_date', d.close_date,
@@ -1373,7 +1402,7 @@ export class CrmPhase2Repository {
              'updated_at', d.updated_at
            ) ORDER BY d.updated_at DESC)
            FROM (
-             SELECT id, title, stage_slug, status, amount_cents, close_date, company_id, primary_person_id, owner_id, subscription_contract_id, custom_fields, updated_at
+             SELECT id, title, stage_slug, status, currency, amount_cents, close_date, company_id, primary_person_id, owner_id, subscription_contract_id, custom_fields, updated_at
              FROM public.crm_deals
              WHERE archived_at IS NULL
              ORDER BY updated_at DESC
@@ -1421,6 +1450,7 @@ export class CrmPhase2Repository {
       stage_slug: string;
       status: 'open' | 'won' | 'lost';
       amount_cents: number;
+      currency: string | null;
       company_id: string | null;
       primary_person_id: string | null;
       custom_fields: Record<string, unknown>;
@@ -1452,6 +1482,7 @@ export class CrmPhase2Repository {
           stage_slug: string;
           status: 'open' | 'won' | 'lost';
           amount_cents: number;
+          currency: string | null;
           company_id: string | null;
           primary_person_id: string | null;
           custom_fields: Record<string, unknown>;
@@ -1504,6 +1535,7 @@ export class CrmPhase2Repository {
              'stage_slug', d.stage_slug,
              'status', d.status,
              'amount_cents', COALESCE(d.amount_cents, 0)::bigint,
+             'currency', d.currency,
              'company_id', d.company_id,
              'primary_person_id', d.primary_person_id,
              'custom_fields', COALESCE(d.custom_fields, '{}'::jsonb),
@@ -1511,7 +1543,7 @@ export class CrmPhase2Repository {
              'updated_at', d.updated_at
            ) ORDER BY d.updated_at DESC)
            FROM (
-             SELECT id, title, stage_slug, status, amount_cents, company_id, primary_person_id, custom_fields, created_at, updated_at
+             SELECT id, title, stage_slug, status, amount_cents, currency, company_id, primary_person_id, custom_fields, created_at, updated_at
              FROM public.crm_deals
              WHERE archived_at IS NULL
              ORDER BY updated_at DESC
@@ -1887,10 +1919,10 @@ export class CrmPhase2Repository {
       deals_created: number;
       deals_won: number;
       deals_lost: number;
-      win_rate_bps: number;
+      win_rate_bps: number | null;
       quotes_issued: number;
       quotes_accepted: number;
-      quote_acceptance_rate_bps: number;
+      quote_acceptance_rate_bps: number | null;
       bookings_confirmed: number;
     };
   }> {
@@ -1958,10 +1990,10 @@ export class CrmPhase2Repository {
         deals_created: Number(row.deals_created),
         deals_won: won,
         deals_lost: lost,
-        win_rate_bps: closed > 0 ? Math.round((won * 10000) / closed) : 0,
+        win_rate_bps: closed > 0 ? Math.round((won * 10000) / closed) : null,
         quotes_issued: issued,
         quotes_accepted: accepted,
-        quote_acceptance_rate_bps: issued > 0 ? Math.round((accepted * 10000) / issued) : 0,
+        quote_acceptance_rate_bps: issued > 0 ? Math.round((accepted * 10000) / issued) : null,
         bookings_confirmed: Number(row.bookings_confirmed ?? 0),
       },
     };

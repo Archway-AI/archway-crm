@@ -60,7 +60,7 @@ try {
   // 2. All operator workspace routes + plural Console deep links + Custom Object 360
   const routes = [
     ['/today', 'Needs your decision'],
-    ['/ask', 'Ask &amp; Act'],
+    ['/ask', 'Assistant'],
     ['/pipeline', 'B2B Wholesale'],
     ['/inbox', 'Inbox'],
     ['/directory/deal', 'Northstar Q1 Regional Wholesale Rollout'],
@@ -71,12 +71,12 @@ try {
     ['/directory/lists', 'Q1 Target Wholesale Accounts'],
     ['/directory/wholesale_contract', 'WC-2026-014'],
     ['/reports', 'Reports'],
-    ['/catalog', 'Catalog &amp; Settings'],
-    ['/catalog?tab=forms', 'Web Forms &amp; Embeds'],
-    ['/governance', 'Governance'],
+    ['/catalog', 'CRM settings'],
+    ['/catalog?tab=forms', 'Web forms'],
+    ['/governance', 'Agents'],
     ['/records/deal/01944444-3000-7000-8000-000000000001', 'Buying Committee'],
-    ['/records/company/01944444-1000-7000-8000-000000000001', 'northstarroasters.com'],
-    ['/records/person/01944444-2000-7000-8000-000000000001', 'Relationship Health'],
+    ['/records/company/01944444-1000-7000-8000-000000000001', 'example.com'],
+    ['/records/person/01944444-2000-7000-8000-000000000001', 'See relationship details'],
     ['/records/wholesale_contract/01944444-4000-7000-8000-000000000001', 'Contract Code'],
   ];
 
@@ -92,6 +92,22 @@ try {
   }
 
   // 3. BFF Proxy routes (SSE stream handshake, NL filter, CSV dedupe preview, Stage-Gate 403 approval gate)
+  for (const [path, key] of [['webhooks', 'subscriptions'], ['portals/tokens', 'portals']]) {
+    const response = await fetch(`${baseUrl}/api/crm/${path}`);
+    const data = await response.json();
+    assert.equal(data.previewMode, true);
+    assert.ok(Array.isArray(data[key]), path);
+  }
+  const preview = await fetch(`${baseUrl}/api/crm/gtm/config/diff`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ bundle: { portal_branding: { brand_name: 'Sales' } } }),
+  });
+  const { diff } = await preview.json();
+  assert.equal(diff.sample, true);
+  assert.equal(diff.summary.added, 1);
+  assert.equal(diff.changes[0].section, 'portal_branding');
+
   const sseRes = await fetch(`${baseUrl}/api/crm/events/stream`);
   assert.equal(sseRes.status, 200);
   assert.match(sseRes.headers.get('content-type') ?? '', /text\/event-stream/);
@@ -131,7 +147,7 @@ try {
   const gateJson = await gateRes.json();
   assert.equal(gateJson.error.code, 'APPROVAL_REQUIRED');
 
-  console.log(`SSR Smoke OK: ${routes.length} routes + /api/health + 4 BFF proxy checks passed on ${baseUrl}.`);
+  console.log(`SSR Smoke OK: ${routes.length} routes + /api/health + 7 BFF proxy checks passed on ${baseUrl}.`);
 } catch (err) {
   console.error('SSR smoke failed:', err);
   if (logs) console.error('Next server output:\n', logs);

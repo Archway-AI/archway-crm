@@ -17,7 +17,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     info: {
       title: 'Archway CRM API',
       version: '2.5.0',
-      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (62 tables), 57-tool MCP server, cadence lifecycle controls, real-time SSE notifications, durable worker heartbeats and multi-org discovery, live IMAP/SMTP/CalDAV vault runtime, complete custom RBAC enforcement, direct public HMAC call transcript webhooks, SSRF-hardened live web and DNS enrichment, reusable sequence templates, Deal Desk Autopilot, Buyer Deal Room 2.0 with live refresh, live Estate revenue graph signals, Agent Eval Promotion Bench, declarative playbook rules, bounded custom analytics, multi-agent leases, sealed OAuth 2.0 connectors, CPQ, and Action Ledger governance.',
+      summary: 'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics and MCP tools. Organization access is enforced by roles and PostgreSQL 18 FORCE RLS. Governed actions require Action Ledger approval.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers: [
@@ -1672,6 +1672,15 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           security: bearerSecurity,
           summary: 'Create or update a custom report dashboard tab',
           responses: okResponse('Saved dashboard'),
+        },
+      },
+      '/v1/reports/dashboards/{slug}/preview-digest': {
+        get: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'Preview a dashboard digest without delivery',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Digest preview'),
         },
       },
       '/v1/reports/dashboards/{slug}/send-digest': {

@@ -1,8 +1,10 @@
 'use client';
 
+import { Disclosure } from '@archwayai/ui/ui';
+import { ProposalChanges, reviewProposal, sendProposal, type ProposalRequest } from './ProposalChanges';
 import { Fragment, useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react';
 import Link from 'next/link';
-import { Check, History, ListPlus, Play, Send } from 'lucide-react';
+import { Check, History, MessageSquare } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import {
   dispatchRevenueAgentAsk,
@@ -24,15 +26,21 @@ export interface AgentAiMeta {
 }
 
 export interface ProposedAction {
+  record_id?: string;
+  object_slug?: string;
+  kind: string;
+  payload: JsonObject;
   id: string;
   title: string;
   rationale: string;
   risk: string;
+  requiresApproval?: boolean;
   /** Set when the action already ran or was queued, so an answer opened from history cannot run it again. */
   receipt: string | null;
 }
 
 export interface AskSession {
+  sessionRecord?: string;
   id: string;
   question: string;
   answer: string;
@@ -146,6 +154,12 @@ export function asText(...values: unknown[]): string {
   return values.find((v): v is string => typeof v === 'string' && v.trim() !== '') ?? '';
 }
 
+export class CrmRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 /** Calls the CRM API and throws an `Error` with a readable message unless the response is `{ ok: true }`. */
 export async function crmRequest(path: string, method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE' = 'GET', body?: JsonObject): Promise<JsonObject> {
   const res = await fetch(`/api/crm/${path}`, {
@@ -155,7 +169,7 @@ export async function crmRequest(path: string, method: 'GET' | 'POST' | 'PATCH' 
   if (!res) throw new Error('Could not reach the server. Check your connection and try again.');
   const json = asObject(await res.json().catch(() => null));
   if (!res.ok || json.ok !== true) {
-    throw new Error(asText(asObject(json.error).message) || `The request failed (${res.status}).`);
+    throw new CrmRequestError(res.status, asText(asObject(json.error).message) || `The request failed (${res.status}).`);
   }
   return json;
 }
@@ -195,6 +209,7 @@ export function parseAskSession(value: unknown, fallbackQuestion = ''): AskSessi
   const storedProvider = asText(row.ai_provider);
   const storedMeta = { usedLlm: storedProvider !== '' && storedProvider !== 'deterministic', provider: storedProvider, latencyMs: row.latency_ms };
   return {
+    sessionRecord: asText(row.record_id),
     id: asText(row.session_id, row.id),
     question: asText(row.question) || fallbackQuestion,
     answer: asText(row.answer_markdown),
@@ -208,9 +223,14 @@ export function parseAskSession(value: unknown, fallbackQuestion = ''): AskSessi
       return [{
         id,
         title,
+        kind: asText(a.kind),
+        record_id: asText(a.record_id),
+        object_slug: asText(a.object_slug),
+        payload: asObject(a.payload),
         rationale: asText(a.rationale),
+        requiresApproval: a.requires_approval === true,
         risk: asText(a.risk, a.risk_level) || 'standard',
-        receipt: run ? receiptText(asText(run.status), mode, asText(run.summary) || title) : null,
+        receipt: run ? receiptText(asText(run.status) || (run.mode === 'queue_autopilot' ? 'queued_autopilot' : ''), mode, asText(run.summary) || title) : null,
       }];
     }),
     aiMeta: parseAiMeta(row.ai_meta ?? storedMeta),
@@ -218,9 +238,13 @@ export function parseAskSession(value: unknown, fallbackQuestion = ''): AskSessi
   };
 }
 
-function receiptText(status: string, mode: ExecuteMode, summary: string): string {
+export function receiptText(status: string, mode: ExecuteMode, summary: string): string {
+  if (!status) return 'Outcome unconfirmed';
+  if (/refused|denied|rejected|fail|error/.test(status)) return 'Not applied · ' + summary;
+  if (status === 'accepted') return 'Accepted for review · ' + summary;
+  if (!/^(queued_autopilot|queued|pending|executed|applied|completed)$/.test(status)) return 'Outcome unconfirmed · ' + summary;
   const queued = mode === 'queue_autopilot' || /queued|pending/.test(status);
-  return `${queued ? 'Queued in Autopilot' : 'Executed'}. ${summary}`;
+  return `${queued ? 'Queued' : 'Executed'}. ${summary}`;
 }
 
 const INLINE_RE = /\*\*(.+?)\*\*|`([^`]+)`|\[([^\]]+)\]\(([^)\s]+)\)/g;
@@ -298,10 +322,11 @@ const WRAP_ROW: CSSProperties = { display: 'flex', flexWrap: 'wrap', alignItems:
 const WRAP_TEXT: CSSProperties = { maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere', textAlign: 'left' };
 const ONE_COLUMN: CSSProperties = { gridTemplateColumns: 'minmax(0, 1fr)' };
 
-export function CitationChips({ citations }: { citations: AgentCitation[] }) {
+export function CitationChips({ citations, showFrom = false }: { citations: AgentCitation[]; showFrom?: boolean }) {
   if (citations.length === 0) return null;
   return (
     <div style={WRAP_ROW} role="group" aria-label="Sources">
+      {showFrom && <span className="crm-muted">From</span>}
       {citations.map((c, i) => (
         <Link key={`${c.href}:${i}`} href={sanitizeCitationHref(c.href)} className="crm-chip" style={{ ...WRAP_TEXT, textDecoration: 'none' }}>
           {c.label}
@@ -361,7 +386,7 @@ export function RevenueAgentDrawer({
         record_id: recordId ?? undefined,
       });
       if (askId !== latestAsk.current) return;
-      setSession(parseAskSession({ ...json, ...asObject(json.session) }, text));
+      setSession(parseAskSession({record_id:recordId, ...json, ...asObject(json.session) }, text));
       setQuestion('');
       void loadHistory();
     } catch (err) {
@@ -384,14 +409,15 @@ export function RevenueAgentDrawer({
     }
   });
 
-  const runAction = async (sessionId: string, action: ProposedAction, mode: ExecuteMode) => {
+  const runAction = async (sessionId: string, action: ProposedAction, request: ProposalRequest) => {
+    const mode = request.body.mode==='queue_autopilot' ? 'queue_autopilot':'execute';
     const key = `${sessionId}:${action.id}`;
     if (runningActions.current.has(key)) return;
     runningActions.current.add(key);
     const setState = (state: ActionState) => setActionStates((prev) => ({ ...prev, [key]: state }));
     setState({ phase: 'busy', mode });
     try {
-      const json = await crmRequest('agent/ask/execute', 'POST', { session_id: sessionId, action_id: action.id, mode });
+      const json = await sendProposal(request,crmRequest);
       const receipt = asObject(json.receipt);
       const summary = asText(json.summary, receipt.summary, json.message) || action.title;
       setState({ phase: 'done', receipt: receiptText(asText(json.status, receipt.status), mode, summary) });
@@ -418,132 +444,138 @@ export function RevenueAgentDrawer({
   const busy = asking !== null;
 
   return (
-    <section className="crm-section" aria-label="Revenue Agent">
-      <div style={WRAP_ROW}>
-        <span className="crm-pill crm-pill-agent" style={WRAP_TEXT}>
-          {agentScopeLabel(pathname, recordObjectSlug, recordTitle)}
-        </span>
-      </div>
+    <section className="crm-section crm-agent-drawer" aria-label="Assistant">
+      <div className="crm-section crm-agent-thread">
+        <div className="sr-only">
+          <span className="crm-pill crm-pill-agent" style={WRAP_TEXT}>
+            <MessageSquare size={12} aria-hidden="true" style={{ flexShrink: 0 }} /> {agentScopeLabel(pathname, recordObjectSlug, recordTitle)}
+          </span>
+        </div>
 
-      <div style={WRAP_ROW} role="group" aria-label="Suggested questions">
-        {buildContextualStarters(pathname, recordTitle).map((starter) => (
-          <button key={starter} type="button" className="crm-btn crm-btn-sm" style={WRAP_TEXT} disabled={busy} onClick={() => void ask(starter)}>
-            {starter}
-          </button>
-        ))}
-      </div>
+        <div aria-live="polite" aria-busy={busy} style={{ display: 'grid', ...ONE_COLUMN, gap: '0.75rem' }}>
+          {error && <div className="crm-gate-callout" role="alert">{error}
+            <button className="crm-btn" disabled={!question.trim()} onClick={()=>void ask(question)}>Try again</button>
+          </div>}
+          {asking && (
+            <div className="crm-section" style={ONE_COLUMN}>
+              <strong style={{ fontSize: '0.875rem', overflowWrap: 'anywhere' }}>{asking}</strong>
+              <span className="crm-muted">Reading your CRM records...</span>
+            </div>
+          )}
 
-      <form onSubmit={handleSubmit} style={{ display: 'flex', gap: '0.5rem', minWidth: 0 }}>
+          {session && (
+            <article className="crm-section" style={ONE_COLUMN}>
+              <span className="crm-question" style={{ fontSize: '0.875rem', overflowWrap: 'anywhere' }}>{session.question}</span>
+              {session.answer ? <AgentAnswer markdown={session.answer} /> : <p className="crm-muted" style={{ margin: 0 }}>The agent returned no answer.</p>}
+              <CitationChips citations={session.citations} />
+            </article>
+          )}
+
+          <div className="grid gap-2" role="group" aria-label="Suggested questions">
+            <small className="crm-dim">Ask next</small>
+            {(session && recordObjectSlug === 'company' ? ['What did they order before?', 'Draft a reply to the last message'] : buildContextualStarters(pathname, recordTitle)).map((starter) => (
+              <button key={starter} type="button" className="crm-btn crm-btn-sm" style={WRAP_TEXT} disabled={busy} onClick={() => void ask(starter)}>
+                {starter}
+              </button>
+            ))}
+          </div>
+
+          {session && session.actions.length > 0 && (
+            <section className="crm-section" aria-label="Proposed Actions">
+              {session.actions.map((action) => (
+                <ProposedActionCard
+                  key={action.id}
+                  action={action}
+                  review={reviewProposal(action, {id:session.id,citations:session.citations, recordId, recordTitle, recordObjectSlug, sessionRecord:session.sessionRecord, sessionOnly:true})}
+                  state={actionStates[`${session.id}:${action.id}`] ?? (action.receipt ? { phase: 'done', receipt: action.receipt } : undefined)}
+                  onRun={(mode) => void runAction(session.id, action, mode)}
+                />
+              ))}
+            </section>
+          )}
+        </div>
+
+        <Disclosure open={historyFailed || undefined} summary="More">
+          {session && <p className="crm-muted">{aiEngineLabel(session.aiMeta)}{session.aiMeta.latencyMs != null && ' · '+Math.round(session.aiMeta.latencyMs)+' ms'}</p>}
+          <strong><History size={13} aria-hidden="true" style={{display:'inline'}} /> Recent Questions</strong>
+          <div style={{ display: 'grid', ...ONE_COLUMN, gap: '0.375rem', marginTop: '0.5rem' }}>
+            {historyFailed ? (
+              <div style={WRAP_ROW}>
+                <span className="crm-muted">Could not load recent questions.</span>
+                <button type="button" className="crm-btn crm-btn-sm" onClick={() => void loadHistory()}>Try again</button>
+              </div>
+            ) : !history ? (
+              <span className="crm-muted">Loading recent questions...</span>
+            ) : history.length === 0 ? (
+              <span className="crm-muted">Questions you ask appear here.</span>
+            ) : (
+              history.map((past, i) => (
+                <button
+                  key={past.id || i}
+                  type="button"
+                  className="crm-btn crm-btn-sm"
+                  style={{ justifyContent: 'space-between', gap: '0.75rem', minWidth: 0 }}
+                  onClick={() => openPastSession(past)}
+                >
+                  <span style={{ minWidth: 0, textAlign: 'left', overflowWrap: 'anywhere' }}>{past.question}</span>
+                  <span className="crm-dim" style={{ flexShrink: 0 }}>{formatRelativeTime(past.createdAt)}</span>
+                </button>
+              ))
+            )}
+          </div>
+        </Disclosure>
+      </div>
+      <form className="crm-question-field" onSubmit={handleSubmit} style={{ display: 'flex', gap: '0.5rem', minWidth: 0 }}>
         <input
-          aria-label="Ask the Revenue Agent"
+          aria-label="Ask the Assistant"
           className="crm-input"
           style={{ flex: 1, minWidth: 0 }}
-          placeholder="Ask about deals, contacts, or replies..."
+          placeholder={recordTitle ? 'Ask about '+recordTitle : 'Ask about this page…'}
           value={question}
           onChange={(e) => setQuestion(e.target.value)}
         />
         <button type="submit" className="crm-btn crm-btn-primary" disabled={busy || !question.trim()}>
-          <Send size={13} aria-hidden="true" /> {busy ? 'Asking...' : 'Ask'}
+           {busy ? 'Asking...' : 'Ask'}
         </button>
       </form>
 
-      {error && <div className="crm-gate-callout" role="alert" style={{ overflowWrap: 'anywhere' }}>{error}</div>}
-
-      <div aria-live="polite" aria-busy={busy} style={{ display: 'grid', ...ONE_COLUMN, gap: '0.75rem' }}>
-        {asking && (
-          <div className="crm-card" style={ONE_COLUMN}>
-            <strong style={{ fontSize: '0.875rem', overflowWrap: 'anywhere' }}>{asking}</strong>
-            <span className="crm-muted">Reading your CRM records...</span>
-          </div>
-        )}
-
-        {session && (
-          <article className="crm-card" style={ONE_COLUMN}>
-            <strong style={{ fontSize: '0.875rem', overflowWrap: 'anywhere' }}>{session.question}</strong>
-            {session.answer ? <AgentAnswer markdown={session.answer} /> : <p className="crm-muted" style={{ margin: 0 }}>The agent returned no answer.</p>}
-            <CitationChips citations={session.citations} />
-            <div style={WRAP_ROW}>
-              <span className="crm-pill crm-pill-agent" style={WRAP_TEXT}>{aiEngineLabel(session.aiMeta)}</span>
-              {session.aiMeta.latencyMs != null && <span className="crm-pill crm-num">{Math.round(session.aiMeta.latencyMs)} ms</span>}
-            </div>
-          </article>
-        )}
-
-        {session && session.actions.length > 0 && (
-          <section className="crm-section" aria-label="Proposed Actions">
-            <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Proposed Actions</h3>
-            {session.actions.map((action) => (
-              <ProposedActionCard
-                key={action.id}
-                action={action}
-                state={actionStates[`${session.id}:${action.id}`] ?? (action.receipt ? { phase: 'done', receipt: action.receipt } : undefined)}
-                onRun={(mode) => void runAction(session.id, action, mode)}
-              />
-            ))}
-          </section>
-        )}
-      </div>
-
-      <details>
-        <summary style={{ cursor: 'pointer', fontSize: '0.8125rem', fontWeight: 600 }}>
-          <History size={13} aria-hidden="true" style={{ display: 'inline', verticalAlign: '-2px' }} /> Recent Questions
-        </summary>
-        <div style={{ display: 'grid', ...ONE_COLUMN, gap: '0.375rem', marginTop: '0.5rem' }}>
-          {historyFailed ? (
-            <div style={WRAP_ROW}>
-              <span className="crm-muted">Could not load recent questions.</span>
-              <button type="button" className="crm-btn crm-btn-sm" onClick={() => void loadHistory()}>Retry</button>
-            </div>
-          ) : !history ? (
-            <span className="crm-muted">Loading recent questions...</span>
-          ) : history.length === 0 ? (
-            <span className="crm-muted">Questions you ask appear here.</span>
-          ) : (
-            history.map((past, i) => (
-              <button
-                key={past.id || i}
-                type="button"
-                className="crm-btn crm-btn-sm"
-                style={{ justifyContent: 'space-between', gap: '0.75rem', minWidth: 0 }}
-                onClick={() => openPastSession(past)}
-              >
-                <span style={{ minWidth: 0, textAlign: 'left', overflowWrap: 'anywhere' }}>{past.question}</span>
-                <span className="crm-dim" style={{ flexShrink: 0 }}>{formatRelativeTime(past.createdAt)}</span>
-              </button>
-            ))
-          )}
-        </div>
-      </details>
     </section>
   );
 }
 
-function ProposedActionCard({ action, state, onRun }: { action: ProposedAction; state?: ActionState; onRun: (mode: ExecuteMode) => void }) {
+function ProposedActionCard({ action, review, state, onRun }: { review: ReturnType<typeof reviewProposal>; action: ProposedAction; state?: ActionState; onRun: (request: ProposalRequest) => void }) {
+  const executed = state?.phase === 'done' && state.receipt.startsWith('Executed · ');
   const busyMode = state?.phase === 'busy' ? state.mode : null;
   return (
-    <div className="crm-card" style={{ ...ONE_COLUMN, gap: '0.5rem' }}>
+    <div className="crm-agent-step" style={{ ...ONE_COLUMN, gap: '0.5rem' }}>
       <div style={{ ...WRAP_ROW, justifyContent: 'space-between' }}>
-        <strong style={{ minWidth: 0, fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>{action.title}</strong>
-        <span className={`crm-pill ${askActionRiskTone(action.risk)}`}>{action.risk === 'high' ? 'High risk' : 'Standard'}</span>
+        <strong style={{ minWidth: 0, fontSize: '0.875rem', fontWeight:500, overflowWrap: 'anywhere' }}>{review.task ? 'Proposed task' : action.title}</strong>
+        {action.risk === 'high' && <span className="crm-state">High risk</span>}
       </div>
-      {action.rationale && <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>{action.rationale}</p>}
+      {review.task && review.allowed ? <>
+        <p>{review.task.target}</p>
+        <p>{review.task.title} · {review.task.due ? 'Due ' + review.task.due : 'No due date'}</p>
+        <p>Assigned to {review.task.assignee}{review.task.priority !== 'Normal' && ' · '+review.task.priority}</p>
+        {review.queueProblem && <p role="alert">{review.queueProblem}</p>}
+      </> : <ProposalChanges inline review={review} kind={action.kind} payload={action.payload} />}
+      {action.rationale && !review.task && <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>{action.rationale}</p>}
       {state?.phase === 'failed' && <div className="crm-gate-callout" role="alert" style={{ overflowWrap: 'anywhere' }}>{state.message}</div>}
       {state?.phase === 'done' ? (
         <div
           className="crm-subtle-banner"
           role="status"
-          style={{ justifyContent: 'flex-start', gap: '0.375rem', backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}
+          style={{ justifyContent: 'flex-start', gap: '0.375rem', backgroundColor: executed ? 'var(--ds-success-soft)' : 'var(--ds-subtle)', color: executed ? 'var(--ds-success)' : 'inherit' }}
         >
-          <Check size={13} aria-hidden="true" />
+          {executed && <Check size={13} aria-hidden="true" />}
           <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{state.receipt}</span>
         </div>
       ) : (
         <div style={WRAP_ROW}>
-          <button type="button" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busyMode !== null} onClick={() => onRun('execute')}>
-            <Play size={12} aria-hidden="true" /> {busyMode === 'execute' ? 'Running...' : 'Approve & Run'}
-          </button>
-          <button type="button" className="crm-btn crm-btn-sm" disabled={busyMode !== null} onClick={() => onRun('queue_autopilot')}>
-            <ListPlus size={12} aria-hidden="true" /> {busyMode === 'queue_autopilot' ? 'Queuing...' : 'Queue in Autopilot'}
+          {!action.requiresApproval && review.request!==review.queue && <button type="button" className="crm-btn crm-btn-sm" disabled={!review.allowed || busyMode !== null} onClick={() => onRun(review.request)}>
+             {busyMode === 'execute' ? 'Running...' : review.task ? 'Approve task' : 'Approve and run'}
+          </button>}
+          <button type="button" className="crm-btn crm-btn-sm" disabled={!review.queueAllowed || busyMode !== null} onClick={() => onRun(review.queue)}>
+             {busyMode === 'queue_autopilot' ? 'Queuing...' : action.requiresApproval ? 'Request approval' : 'Queue for later'}
           </button>
         </div>
       )}

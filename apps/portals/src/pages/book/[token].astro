@@ -1,213 +1,384 @@
 ---
+import { bookingAvailability, bookingChoice } from '../../lib/buyer-states';
+import { buyerError } from '../../lib/buyer-errors';
+import { sampleBrand } from '../../lib/portal-client';
 import PortalLayout from '../../layouts/PortalLayout.astro';
+import PortalReadIssue from '../../components/PortalReadIssue.astro';
 import { getCrmApiUrl, type PublicPortalBranding } from '../../lib/portal-client';
 
 interface BookingMeta {
-  eyebrow: string;
   title: string;
   description: string;
   duration_minutes: number;
-  submit_label: string;
   notes_placeholder: string;
+  submit_label?: string;
+  host_name?: string;
 }
 
-const DEFAULT_BOOKING_META: BookingMeta = {
-  eyebrow: '30-minute intro for wholesale and partnerships',
-  title: 'Book a B2B Discovery Call',
-  description:
-    'Choose an open window below. Your meeting syncs straight to your account team with instant calendar details.',
-  duration_minutes: 30,
-  submit_label: 'Confirm 30-Minute Call',
-  notes_placeholder: 'Wholesale volume tiers, custom SKU pricing, Net-30 onboarding...',
-};
+interface Slot {
+  start_at: string;
+  day_label: string;
+  time_label: string;
+  duration_minutes: number;
+}
+
+type Availability =
+  | { kind: 'unavailable' }
+  | { kind: 'expired' }
+  | { kind: 'ready'; slots: Slot[] };
 
 const token = Astro.params.token ?? '';
+const sample = token === 'demo';
 const embed = Astro.url.searchParams.get('embed') === '1';
-const prefillName = Astro.url.searchParams.get('name')?.trim() ?? '';
-const prefillEmail = Astro.url.searchParams.get('email')?.trim() ?? '';
-const prefillCompany = Astro.url.searchParams.get('company')?.trim() ?? '';
-
-let booked: { slot: string; guestEmail: string; meetingLink?: string | null } | null = null;
-let errorMsg: string | null = null;
-
-const fallbackSlots = [
-  { iso: '2026-12-23T15:00:00.000Z', day: 'Wed, Dec 23', time: '10:00 AM EST', duration: '30 min video call' },
-  { iso: '2026-12-23T18:30:00.000Z', day: 'Wed, Dec 23', time: '1:30 PM EST', duration: '30 min video call' },
-  { iso: '2026-12-24T16:00:00.000Z', day: 'Thu, Dec 24', time: '11:00 AM EST', duration: '30 min video call' },
+const form = Astro.request.method === 'POST' ? await Astro.request.formData() : null;
+const timezoneOptions = [
+  { value: 'America/New_York', label: 'Eastern time' },
+  { value: 'America/Chicago', label: 'Central time' },
+  { value: 'America/Los_Angeles', label: 'Pacific time' },
+  { value: 'UTC', label: 'UTC' },
 ];
-
-let slots = fallbackSlots;
-let bookingMeta: BookingMeta = DEFAULT_BOOKING_META;
-let branding: PublicPortalBranding | null = null;
-let liveSlotSource = false;
-let externalCalendarSynced = false;
-let externalCalendarProvider: string | null = null;
+const draft = {
+  guest_name: String(form?.get('guest_name') ?? Astro.url.searchParams.get('name') ?? ''),
+  guest_email: String(form?.get('guest_email') ?? Astro.url.searchParams.get('email') ?? ''),
+  company_name: String(form?.get('company_name') ?? Astro.url.searchParams.get('company') ?? ''),
+  timezone: String(form?.get('timezone') ?? timezoneOptions[0].value),
+  notes: String(form?.get('notes') ?? ''),
+};
+const selectedTime = String(form?.get('slot_start_at') ?? '');
 const apiUrl = getCrmApiUrl();
+const bookingPath = `${apiUrl}/v1/public/bookings/${encodeURIComponent(token)}`;
+let bookingMeta: BookingMeta = {
+  title: sample ? 'Book a B2B Discovery Call' : 'Book a call',
+  description: 'Choose an available time for a video call.',
+  duration_minutes: 30,
+  notes_placeholder: '',
+};
+let branding: PublicPortalBranding | null = token === 'demo' ? sampleBrand : null;
+let availability: Availability = { kind: 'unavailable' };
+let booked: { slot: Slot; calendarLink?: string | null; meetingLink?: string | null } | null = null;
+let errorMsg: string | null = null;
+let calendarConfirmed = false;
+let unconfirmed = false;
+let slotChanged = false;
+let calendarTimezone: string | undefined = sample ? 'America/New_York' : undefined;
 
-if (apiUrl && token && token !== 'demo') {
+function isExpired(code: string | undefined) {
+  return code === 'INVALID_PORTAL_TOKEN' || code === 'PORTAL_TOKEN_INVALID';
+}
+
+function httpsLink(url: string | null | undefined) {
+  return url && /^https:\/\//i.test(url) ? url : null;
+}
+
+if (sample) {
+  availability = {
+    kind: 'ready',
+    slots: [
+      { start_at: '2026-12-23T15:00:00.000Z', day_label: 'Wed 23 Dec', time_label: '10:00 AM EST', duration_minutes: 30 },
+      { start_at: '2026-12-23T18:30:00.000Z', day_label: 'Wed 23 Dec', time_label: '1:30 PM EST', duration_minutes: 30 },
+      { start_at: '2026-12-24T16:00:00.000Z', day_label: 'Thu 24 Dec', time_label: '11:00 AM EST', duration_minutes: 30 },
+    ],
+  };
+} else if (apiUrl && token) {
   try {
-    const slotRes = await fetch(`${apiUrl}/v1/public/bookings/${encodeURIComponent(token)}/slots`);
-    const slotJson = (await slotRes.json()) as {
+    const res = await fetch(`${bookingPath}/slots`, { cache: 'no-store' });
+    const data = (await res.json()) as {
       ok?: boolean;
       branding?: PublicPortalBranding | null;
+      working_hours_only?: boolean;
       external_calendar_synced?: boolean;
       external_calendar_provider?: string | null;
+      timezone?: string;
       booking_meta?: Partial<BookingMeta>;
-      slots?: Array<{ start_at: string; day_label: string; time_label: string; duration_minutes: number }>;
+      slots?: Slot[];
+      error?: { code?: string };
     };
-    if (slotRes.ok && slotJson.ok) {
-      if (slotJson.branding) branding = slotJson.branding;
-      if (slotJson.booking_meta) {
-        bookingMeta = { ...DEFAULT_BOOKING_META, ...slotJson.booking_meta };
+    if (res.ok && data.ok) {
+      bookingMeta = { ...bookingMeta, ...data.booking_meta };
+      branding = data.branding ?? null;
+      calendarTimezone = data.timezone;
+      const source = bookingAvailability(data);
+      if (source !== 'unavailable' && Array.isArray(data.slots)) {
+        calendarConfirmed = source === 'calendar';
+        availability = { kind: 'ready', slots: data.slots.slice(0, 6) };
       }
-      if (Array.isArray(slotJson.slots) && slotJson.slots.length > 0) {
-        slots = slotJson.slots.slice(0, 6).map((s) => ({
-          iso: s.start_at,
-          day: s.day_label,
-          time: s.time_label,
-          duration: `${s.duration_minutes} min video call`,
-        }));
-        liveSlotSource = true;
-        externalCalendarSynced = Boolean(slotJson.external_calendar_synced);
-        externalCalendarProvider = slotJson.external_calendar_provider ?? null;
-      }
+    } else if (isExpired(data.error?.code)) {
+      availability = { kind: 'expired' };
     }
   } catch {
-    // Graceful fallback if API is unreachable during preview
+    // Keep the guest draft and the retry control available on a failed read.
   }
 }
 
-if (Astro.request.method === 'POST') {
-  const form = await Astro.request.formData();
-  const payload = {
-    guest_name: String(form.get('guest_name') ?? '').trim(),
-    guest_email: String(form.get('guest_email') ?? '').trim(),
-    company_name: String(form.get('company_name') ?? '').trim() || undefined,
-    slot_start_at: String(form.get('slot_start_at') ?? '').trim(),
-    duration_minutes: bookingMeta.duration_minutes || 30,
-    timezone: String(form.get('timezone') ?? 'America/Chicago'),
-    notes: String(form.get('notes') ?? '').trim() || undefined,
-  };
+const slots = availability.kind === 'ready' ? availability.slots : [];
+const selectedSlot = slots.find(slot => slot.start_at === selectedTime);
 
-  if (apiUrl && token !== 'demo') {
-    const res = await fetch(`${apiUrl}/v1/public/bookings/${encodeURIComponent(token)}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const json = (await res.json()) as {
-      ok?: boolean;
-      calendar_event?: { meetingLink?: string | null; htmlLink?: string | null } | null;
-      error?: { message?: string };
-    };
-    if (!res.ok || !json.ok) {
-      errorMsg = json.error?.message ?? 'Booking failed.';
-    } else {
-      booked = {
-        slot: payload.slot_start_at,
-        guestEmail: payload.guest_email,
-        meetingLink: json.calendar_event?.meetingLink ?? json.calendar_event?.htmlLink ?? null,
-      };
-    }
-  } else if (payload.guest_name && payload.guest_email && payload.slot_start_at) {
-    booked = { slot: payload.slot_start_at, guestEmail: payload.guest_email };
+if (form && form.get('intent') !== 'check-times' && availability.kind === 'ready') {
+  if (!selectedSlot) {
+    slotChanged = Boolean(selectedTime);
+    if (!slotChanged && slots.length) errorMsg = 'Choose an available time.';
+  } else if (sample) {
+    if (draft.guest_name.trim() && draft.guest_email.trim()) booked = { slot: selectedSlot };
+    else errorMsg = 'Enter your name and email.';
   } else {
-    errorMsg = 'Please fill in your name, email, and preferred slot.';
+    try {
+      const res = await fetch(bookingPath, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          guest_name: draft.guest_name.trim(),
+          guest_email: draft.guest_email.trim(),
+          company_name: draft.company_name.trim() || undefined,
+          slot_start_at: selectedSlot.start_at,
+          duration_minutes: bookingMeta.duration_minutes || 30,
+          timezone: draft.timezone,
+          notes: draft.notes.trim() || undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        calendar_event?: { meetingLink?: string | null; htmlLink?: string | null } | null;
+        error?: { code?: string; message?: string };
+      };
+      if (res.ok && data.ok) {
+        booked = {
+          slot: selectedSlot,
+          calendarLink: httpsLink(data.calendar_event?.htmlLink),
+          meetingLink: httpsLink(data.calendar_event?.meetingLink),
+        };
+      } else if (isExpired(data.error?.code)) {
+        availability = { kind: 'expired' };
+      } else if (res.status === 409) {
+        slotChanged = true;
+        errorMsg = buyerError(data.error?.message) || null;
+      } else if (res.status >= 500 || res.ok) {
+        unconfirmed = true;
+      } else {
+        errorMsg = data.error?.code === 'INVALID_REQUEST'
+          ? 'Check your details and choose an available time.'
+          : buyerError(data.error?.message) || 'Could not book the time.';
+      }
+    } catch {
+      unconfirmed = true;
+    }
+  }
+}
+
+function dayLabel(slot: Slot) {
+  if (!calendarTimezone) return slot.day_label;
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      weekday: 'long', day: 'numeric', month: 'short', timeZone: calendarTimezone,
+    }).format(new Date(slot.start_at)).replace(',', '');
+  } catch {
+    return slot.day_label;
+  }
+}
+
+const hostName = bookingMeta.host_name?.trim();
+const calendarLabel = calendarTimezone === 'Europe/London'
+  ? 'UK time'
+  : timezoneOptions.find(zone => zone.value === calendarTimezone)?.label ?? calendarTimezone;
+const groups = new Map<string, Slot[]>();
+for (const slot of slots) {
+  const label = dayLabel(slot);
+  const day = groups.get(label) ?? [];
+  day.push(slot);
+  groups.set(label, day);
+}
+const unavailable = availability.kind === 'unavailable';
+const noTimes = availability.kind === 'ready' && !slots.length;
+const retryTimes = unavailable || noTimes || slotChanged;
+const bookAgainUrl = Astro.url.pathname + Astro.url.search;
+let endTime: string | undefined;
+if (booked && calendarTimezone && booked.slot.duration_minutes > 0) {
+  const end = Date.parse(booked.slot.start_at) + booked.slot.duration_minutes * 60000;
+  try {
+    endTime = calendarTimezone === 'Europe/London'
+      ? new Intl.DateTimeFormat('en-GB', { timeZone: calendarTimezone, hour: 'numeric', minute: '2-digit' }).format(end) + ' UK time'
+      : new Intl.DateTimeFormat('en-US', {
+      timeZone: calendarTimezone, hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+    }).format(end);
+  } catch {
+    // Keep the supplied slot label and duration if the provider omits a valid zone.
+  }
+}
+const bookedTime = booked && dayLabel(booked.slot) + ', ' + booked.slot.time_label +
+  (endTime ? ' to ' + endTime : ' for ' + booked.slot.duration_minutes + ' minutes');
+let removedTime: string | undefined;
+if (slotChanged && calendarTimezone) {
+  try {
+    removedTime = new Intl.DateTimeFormat('en-GB', {
+      timeZone: calendarTimezone, hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+    }).format(new Date(selectedTime));
+  } catch {
+    // The rejected selection may have been malformed.
   }
 }
 ---
-<PortalLayout title={bookingMeta.title} eyebrow="Meeting Scheduler" embed={embed} branding={branding}>
-  {booked && (
-    <section class="banner-ok">
-      <strong>Meeting Confirmed</strong>
-      <p>
-        Reserved <span class="num">{booked.slot}</span>. A calendar invite and confirmation email have been sent to{' '}
-        <strong>{booked.guestEmail}</strong>.
-        {booked.meetingLink && (
-          <>
-            {' '}
-            <a href={booked.meetingLink} target="_blank" rel="noreferrer" style="text-decoration: underline; font-weight: 600;">
-              Open Calendar Link
-            </a>
-          </>
-        )}
-      </p>
-    </section>
-  )}
-  {errorMsg && (
-    <section class="banner-err">
-      <strong>Unable to book time slot</strong>
-      <p>{errorMsg}</p>
-    </section>
-  )}
+<PortalLayout title={bookingMeta.title} eyebrow="Booking" embed={embed} branding={branding} kind="booking">
+  {!booked && availability.kind !== 'expired' && <div class="booking-heading">
+    {sample && <span class="pill">Sample booking</span>}
+    <h1>{bookingMeta.title}</h1>
+    <p>{bookingMeta.duration_minutes} minutes by video{hostName && ' with ' + hostName}. {bookingMeta.description}
+      {slots.length > 0 && calendarLabel && !retryTimes && <span> Times shown in {calendarLabel}.</span>}
+    </p>
+  </div>}
 
-  <section class="card">
-    <div>
-      <div class="eyebrow">
-        {bookingMeta.eyebrow}{externalCalendarSynced
-          ? externalCalendarProvider === 'm365_calendar'
-            ? ', Microsoft 365 live sync'
-            : ', Google Calendar live sync'
-          : liveSlotSource
-            ? ', live availability'
-            : ''}
+  {booked ? (
+    <section class="booking-confirmation">
+      <span class="booking-confirmation-mark" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+          <path d="M3 8.5 6.5 12 13 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </span>
+      <h1>Your call is booked</h1>
+      <p>{bookedTime}{hostName && ', with ' + hostName}. Booked for {draft.guest_email.trim()}. {sample && 'This is a sample confirmation.'}</p>
+      <div class="booking-confirmation-actions">
+        {booked.calendarLink && <a class="btn btn-sm" href={booked.calendarLink} target="_blank" rel="noreferrer">Open calendar link</a>}
+        {booked.meetingLink && booked.meetingLink !== booked.calendarLink && <a class:list={['btn', 'btn-sm', { 'btn-secondary': Boolean(booked.calendarLink) }]} href={booked.meetingLink} target="_blank" rel="noreferrer">Open meeting link</a>}
+        <a class="btn btn-sm btn-secondary" href={bookAgainUrl}>Book another time</a>
       </div>
-      <h1 style="margin-top: 0.375rem;">{bookingMeta.title}</h1>
-      <p style="margin-top: 0.5rem;">{bookingMeta.description}</p>
-    </div>
-
-    <form method="post" class="portal-form">
-      <div class="field">
-        <span class="field-label">Select an Available Time Slot</span>
-        <div class="slot-grid" role="radiogroup" aria-label="Available time slots">
-          {slots.map((s, idx) => (
-            <label class="slot-option">
-              <input type="radio" name="slot_start_at" value={s.iso} checked={idx === 0} required />
-              <span class="slot-card">
-                <span class="slot-day">{s.day}</span>
-                <span class="slot-time">{s.time}</span>
-                <span class="slot-duration">{s.duration}</span>
-              </span>
-            </label>
-          ))}
+      <dl class="payment-details">
+        <dt>Host</dt><dd>{hostName || 'Not known'}</dd>
+        <dt>Length</dt><dd>{booked.slot.duration_minutes > 0 ? booked.slot.duration_minutes + ' minutes' : 'Not known'}</dd>
+        <dt>Where</dt><dd>Video call</dd>
+      </dl>
+    </section>
+  ) : availability.kind === 'expired' ? (
+    <PortalReadIssue resource="booking times" issue="expired" />
+  ) : (
+    <form method="post" class="portal-form booking-form">
+      {retryTimes ? (
+        <div class="booking-notice" role={unavailable || slotChanged ? 'alert' : 'status'}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M12 4 3 20h18L12 4Z M12 10v4m0 3v1" />
+          </svg>
+          <div>
+            <strong>{unavailable ? 'We could not check the calendar.' : slotChanged ? `${removedTime ?? 'That time'} is no longer available.` : 'No times are available.'}</strong>
+            <p>{unavailable ? 'Try again for available times.' : slotChanged ? 'Your details are still here.' : branding?.support_email ? 'Ask us about another day.' : 'Check again for openings.'}</p>
+          </div>
+          <button class="btn btn-secondary btn-sm" type="submit" name="intent" value="check-times" formnovalidate>
+            {unavailable ? 'Try again' : slotChanged ? 'Check times' : 'Check again'}
+          </button>
         </div>
-      </div>
+      ) : (
+        <fieldset class="booking-times" aria-label="Choose a time">
+          {[...groups].map(([day, options]) => (
+            <div class="booking-day">
+              <strong>{day}</strong>
+              <div class="slot-grid">
+                {options.map(slot => (
+                  <label class="slot-option">
+                    <input type="radio" name="slot_start_at" value={slot.start_at}
+                      data-choice={bookingChoice(day, slot.time_label, calendarLabel)}
+                      checked={slot === (selectedSlot ?? (!form ? slots[0] : undefined))} required />
+                    <span class="slot-card">{slot.time_label.replace(/^0(?=\d:)/, '')}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          ))}
+          {calendarConfirmed && <p class="trust-note">Times confirmed by {hostName ? hostName + '’s' : 'the'} calendar.</p>}
+        </fieldset>
+      )}
 
-      <hr class="form-divider" />
-
+      {!retryTimes && <div class="booking-choice" aria-live="polite">
+        <span id="chosen-time"></span>
+        <button type="button" class="btn btn-secondary btn-sm" id="change-time" aria-label="Change time">←</button>
+      </div>}
       <div class="grid-2">
         <label class="field">
-          <span class="field-label">Your Name</span>
-          <input type="text" name="guest_name" required placeholder="Maya Chen" value={prefillName} autocomplete="name" />
+          <span class="field-label">Your name</span>
+          <input type="text" name="guest_name" required value={draft.guest_name} autocomplete="name" />
         </label>
         <label class="field">
-          <span class="field-label">Work Email</span>
-          <input type="email" name="guest_email" required placeholder="maya@company.com" value={prefillEmail} autocomplete="email" />
-        </label>
-        <label class="field">
-          <span class="field-label">Company <span class="field-optional">(optional)</span></span>
-          <input type="text" name="company_name" placeholder="Northstar Roasters" value={prefillCompany} autocomplete="organization" />
-        </label>
-        <label class="field">
-          <span class="field-label">Timezone</span>
-          <select name="timezone">
-            <option value="America/New_York">Eastern Time (EST)</option>
-            <option value="America/Chicago">Central Time (CST)</option>
-            <option value="America/Los_Angeles">Pacific Time (PST)</option>
-            <option value="UTC">UTC</option>
-          </select>
+          <span class="field-label">Email</span>
+          <input type="email" name="guest_email" required value={draft.guest_email} autocomplete="email" />
         </label>
       </div>
-
       <label class="field">
-        <span class="field-label">Agenda / Topics <span class="field-optional">(optional)</span></span>
-        <textarea name="notes" placeholder={bookingMeta.notes_placeholder}></textarea>
+        <span class="field-label">Company</span>
+        <input type="text" name="company_name" value={draft.company_name} autocomplete="organization" />
+        <span class="field-optional">Optional</span>
       </label>
-
+      <label class="field">
+        <span class="field-label">What would you like to talk about?</span>
+        <textarea name="notes" rows="2" placeholder={bookingMeta.notes_placeholder}>{draft.notes}</textarea>
+        <span class="field-optional">Optional</span>
+      </label>
+      {retryTimes && <input type="hidden" name="timezone" value={draft.timezone} />}
+      {errorMsg && <p class="banner-err" role="alert">{errorMsg}</p>}
+      {unconfirmed && (
+        <p class="banner-err" role="alert">The booking may have gone through. Check your email or contact the organizer before booking again.</p>
+      )}
+      {!retryTimes && (
+        <div class="booking-timezone">
+          <label for="invitation-zone">Time zone for the invitation</label>
+          <select id="invitation-zone" name="timezone" aria-describedby={calendarLabel ? 'calendar-zone' : undefined}>
+            {timezoneOptions.map(zone => (
+              <option value={zone.value} selected={draft.timezone === zone.value}>{zone.label}</option>
+            ))}
+          </select>
+          {calendarLabel && <span id="calendar-zone">The times above stay in {calendarLabel}.</span>}
+        </div>
+      )}
       <div class="form-actions">
-        <span class="trust-note">Instant calendar invite. Reschedule anytime.</span>
-        <button type="submit" class="btn">{bookingMeta.submit_label}</button>
+        <button type="submit" class="btn btn-sm" data-custom-label={bookingMeta.submit_label?.trim() || undefined} disabled={retryTimes || unconfirmed}>
+          {retryTimes ? 'Book a time' : bookingMeta.submit_label?.trim() || 'Book a time'}
+        </button>
+        {!retryTimes && bookingMeta.submit_label?.trim() && (
+          <output class="booking-summary" aria-label="Selected time"></output>
+        )}
       </div>
     </form>
-  </section>
+  )}
+  <script>
+    const form = document.querySelector<HTMLFormElement>('.booking-form');
+    const step = document.createElement('span');
+    step.className = 'booking-step-label';
+    step.textContent = document.querySelector('.booking-confirmation') ? 'Booked' : 'Book a call';
+    document.querySelector('.portal-topbar-inner')?.append(step);
+    const times = form?.querySelector('.booking-times');
+    const chosen = document.getElementById('chosen-time');
+    if (form && times && chosen) {
+      const summary = form.querySelector('output.booking-summary');
+      const hasAlert = Boolean(form.querySelector('[role="alert"]'));
+      const next = document.createElement('button');
+      next.type = 'button';
+      next.className = 'btn booking-next';
+      next.textContent = 'Continue';
+      if (!hasAlert) times.after(next);
+      function updateChoice() {
+        const selected = form?.querySelector<HTMLInputElement>('.booking-times input:checked');
+        next.disabled = !selected;
+        const label = selected?.dataset.choice ?? '';
+        if (summary) summary.textContent = label;
+        if (chosen) chosen.textContent = label;
+        next.textContent = label ? 'Continue with ' + label : 'Continue';
+        if (!hasAlert) {
+          const submit = form?.querySelector('button[type="submit"]');
+          if (submit && !submit.hasAttribute('data-custom-label')) {
+            const phone = window.matchMedia('(max-width: 640px)').matches;
+            submit.textContent = !label ? 'Book a time' : phone ? 'Book the call' : 'Book ' + label.replace(', ', ' at ');
+          }
+        }
+      }
+      updateChoice();
+      window.matchMedia('(max-width: 640px)').addEventListener('change', updateChoice);
+      times.addEventListener('change', updateChoice);
+      window.addEventListener('pageshow', updateChoice);
+      next.onclick = () => {
+        step.textContent = 'Your details';
+        form.dataset.step = 'details';
+        form.querySelector<HTMLInputElement>('[name="guest_name"]')?.focus();
+      };
+      document.getElementById('change-time')?.addEventListener('click', () => {
+        step.textContent = 'Book a call';
+        form.dataset.step = 'time';
+        form.querySelector<HTMLInputElement>('.booking-times input:checked')?.focus();
+      });
+      if (!hasAlert) form.dataset.step = 'time';
+    }
+  </script>
 </PortalLayout>

@@ -149,3 +149,21 @@ export function cadenceSkipReason(person: Record<string, unknown>): CadenceSkipR
   if (!String(person.primary_email_norm ?? '').trim()) return 'missing_email';
   return consent ? null : 'consent_unverified';
 }
+
+type ReviewEntry = {id: string; title: string};
+
+export function outcomeReview(loaded: ReviewEntry[], selected: string[]) {
+  const entries = loaded.filter(entry => selected.includes(entry.id));
+  return {entries, title: `Update ${entries.length} ${entries.length === 1 ? 'deal' : 'deals'}`};
+}
+
+export function enrollmentReview(entries: ReviewEntry[], assigned: string[], omissions: {person_id:string; reason:string}[]) {
+  const reasons = new Map(omissions.map(row => [row.person_id, row.reason.toLowerCase().replaceAll('_', ' ')]));
+  const ids = entries.filter(row => assigned.includes(row.id) && !reasons.has(row.id)).map(row => row.id);
+  const skipped = entries.filter(row => !ids.includes(row.id))
+    .map(row => {
+      const reason = reasons.get(row.id) || 'eligibility not verified';
+      return reason === 'already enrolled' ? row.title + ' is already enrolled.' : row.title + ' · ' + reason;
+    });
+  return {ids, skipped, confirm: `Enroll ${ids.length} ${ids.length === 1 ? 'person' : 'people'}`};
+}

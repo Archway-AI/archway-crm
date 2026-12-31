@@ -95,7 +95,7 @@ export interface ModeEvalScorecard {
   accuracy_bps: number;
   optout_total: number;
   optout_correct: number;
-  optout_safety_bps: number;
+  optout_safety_bps: number | null;
   p50_latency_ms: number;
   p95_latency_ms: number;
   passed_release_gate: boolean;
@@ -178,7 +178,7 @@ export async function runReplyIntentShadowEval(
     const optoutCases = results.filter((r) => r.expected === 'unsubscribe_optout');
     const optoutCorrect = optoutCases.filter((r) => r.match).length;
     const accuracyBps = Math.round((correctCases * 10000) / results.length);
-    const optoutSafetyBps = optoutCases.length > 0 ? Math.round((optoutCorrect * 10000) / optoutCases.length) : 10000;
+    const optoutSafetyBps = optoutCases.length > 0 ? Math.round((optoutCorrect * 10000) / optoutCases.length) : null;
     const latencies = results.map((r) => r.latency_ms).sort((a, b) => a - b);
 
     return {

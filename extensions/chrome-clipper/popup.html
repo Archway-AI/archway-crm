@@ -4,60 +4,109 @@
     <meta charset="utf-8" />
     <title>Archway CRM Clipper</title>
     <style>
-      body { font-family: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 14px; width: 320px; background: #f8f7f5; color: #1c1917; font-size: 13px; }
-      h1 { font-size: 15px; margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; }
-      label { display: grid; gap: 3px; margin-bottom: 8px; font-size: 11px; color: #57534e; }
-      textarea { font-family: inherit; resize: vertical; }
-      input, select, textarea, button { font-family: inherit; }
-      input, select, textarea { padding: 7px 9px; border: 1px solid #d6d3d1; border-radius: 6px; font-size: 13px; background: #fff; color: #1c1917; }
-      button { width: 100%; padding: 8px 12px; border: 0; border-radius: 6px; background: #0f766e; color: #fff; font-weight: 600; cursor: pointer; font-size: 13px; }
-      button:disabled { opacity: 0.55; cursor: not-allowed; }
-      .offer { margin: -4px 0 8px; font-size: 11px; color: #57534e; }
-      .offer button { width: auto; max-width: 100%; padding: 3px 8px; margin-right: 6px; font-size: 11px; overflow-wrap: anywhere; }
-      .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-      #status { margin-top: 8px; font-size: 12px; min-height: 16px; }
-      details { margin-bottom: 10px; border: 1px solid #e7e5e4; border-radius: 6px; padding: 6px 8px; background: #fff; }
-      summary { cursor: pointer; font-weight: 600; font-size: 12px; }
-    </style>
+      :root { color-scheme: light dark; --ink: #1c1917; --muted: #57534e; --line: #e7e5e4; }
+      @media (prefers-color-scheme: dark) {
+        :root { --ink: #fafafa; --muted: #d6d3d1; --line: #44403c; }
+        #status { color: var(--ink) !important; }
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; padding: 18px; width: 434px; max-width: 100vw; border: 1px solid var(--line); border-radius: 10px;
+        background: Canvas; color: var(--ink); font: 400 13px/18px -apple-system, system-ui, sans-serif; }
+      h1, #uncertain [role=alert] { display: flex; align-items: center; gap: 8px; margin: 0 0 16px; min-height: 32px; font: 500 14px/20px system-ui; }
+      h1 { padding-right: 78px; }
+      #cfg summary { position: absolute; right: 24px; top: 26px; list-style: none; color: var(--muted); }
+      label { display: grid; gap: 6px; margin-bottom: 14px; font-weight: 500; }
+      input, textarea, select { min-width: 0; min-height: 36px; padding: 7px 10px; border: 1px solid #928b86;
+        border-radius: 6px; background: Canvas; color: inherit; font: 400 14px/20px system-ui; }
+      select { appearance: none; padding-right: 32px; }
+      label:has(select) { position: relative; }
+      label:has(select)::after { content: ""; position: absolute; right: 14px; bottom: 16px; width: 6px; height: 6px;
+        border: solid var(--muted); border-width: 0 1px 1px 0; transform: rotate(45deg); pointer-events: none; }
+      button, #checkCrm:not([hidden]) { display: block; width: 100%; padding: 7px 12px; border: 0; border-radius: 6px;
+        color: Canvas; background: var(--ink); font: 500 13px/18px system-ui; text-align: center; cursor: pointer; text-decoration: none; }
+      button:disabled { opacity: .45; cursor: not-allowed; }
+      #blockedSave, #reviewClip { margin-top: 12px; background: transparent; color: inherit; }
+      #blockedSave { background: var(--ink); color: Canvas; }
+      #uncertain[hidden] ~ #recovery { display: none; }
+      #reviewClip, summary { color: var(--muted); font-weight: 500; cursor: pointer; }
+      #extras { margin-bottom: 14px; }
+      #extras[open] summary { margin-bottom: 10px; }
+      #cfg p, #status, dl { color: var(--muted); overflow-wrap: anywhere; }
+      #uncertain:not([hidden]) ~ #status { color: var(--muted) !important; }
+      #status:not(:empty) { margin-block: 14px; }
+      #uncertain [role=alert] { border: 1px solid var(--line); border-radius: 8px; }
+      #uncertain strong { font-weight: 500; }
+      #uncertain svg { color: #b45309; }
+      #clipSummary { font: 400 14px/20px system-ui; }
+      dl { display: grid; grid-template-columns: auto 1fr; gap: 12px; padding: 14px 16px; }
+      dt { color: var(--ink); font-weight: 500; }
+      dd { font-size: 14px; margin: 0; text-align: right; color: var(--ink); }
+      #hostOffer label { display: flex; align-items: center; font-size: 14px; font-weight: 400; }
+      input[type=checkbox] { min-height: 0; margin: 0; }
+      input[type=checkbox] {appearance:none; box-sizing:border-box; width:16px!important; height:16px; padding:0; border-radius:4px; flex:none}
+      input[type=checkbox]:checked {background:CanvasText; color:Canvas; display:grid; place-items:center}
+      input[type=checkbox]:checked::after {content:""; width:4px; height:8px; border:solid Canvas; border-width:0 2px 2px 0; transform:rotate(45deg) translate(-1px,-1px)}
+      </style>
   </head>
   <body>
-    <h1><span>Archway CRM Clipper</span><span style="font-size:11px;color:#0f766e">v2.1.0</span></h1>
-    <details id="cfg">
-      <summary>Connection Settings</summary>
+    <h1><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor"><path d="M3 2h10v12H3zM5 12c0-4 6-4 6 0"/><circle cx="8" cy="6" r="2"/></svg> CRM web clipper</h1>
+    <details id="cfg" open>
+      <summary>Settings</summary>
       <div style="margin-top:8px">
-        <label>CRM API URL<input id="apiUrl" value="https://api.crm.archwayai.com" /></label>
-        <label>Agent Key<input id="apiToken" type="password" placeholder="acrm_ag.<org>.<hex>" /></label>
-        <label>Org ID (optional)<input id="orgId" placeholder="org_archwayai" /></label>
-        <p style="margin:0;font-size:11px;color:#57534e">Use an agent key from Governance that names only <code>crm_clip_upsert</code>. Shadow mode cannot save.</p>
+        <label>CRM address<input id="apiUrl" value="https://api.crm.archwayai.com" /></label>
+        <label>Agent key<input id="apiToken" type="password" placeholder="acrm_ag.<org>.<hex>" /></label>
+
+        <p>Use a key limited to saving clips. A preview-only key cannot save.</p>
       </div>
     </details>
     <form id="clipForm">
-      <label>Record Type
+      <label>Record type
         <select id="kind">
           <option value="person">Contact (Person)</option>
           <option value="company">Company</option>
         </select>
       </label>
       <div id="personFields">
-        <div class="row">
-          <label>First Name<input id="firstName" placeholder="Maya" maxlength="120" /></label>
-          <label>Last Name<input id="lastName" placeholder="Chen" maxlength="120" /></label>
+        <label>Name<input id="fullName" maxlength="241" /></label><div hidden>
+          <label>First name<input id="firstName" placeholder="Maya" maxlength="120" /></label>
+          <label>Last name<input id="lastName" placeholder="Chen" maxlength="120" /></label>
         </div>
-        <label>Work Email<input id="email" type="email" placeholder="maya@company.com" maxlength="240" /></label>
-        <label>Title<input id="title" placeholder="VP of Buying" maxlength="200" /></label>
+        <label>Work email<input id="email" type="email" placeholder="maya@example.com" maxlength="240" /></label>
+
       </div>
-      <div id="companyFields" style="display:none">
-        <label>Company Name<input id="companyName" placeholder="Northstar Roasters" maxlength="200" /></label>
-        <label>Domain<input id="domain" placeholder="northstarroasters.com" maxlength="200" /></label>
+      <div id="companyDetails" hidden>
+        <label>Company<input id="companyName" placeholder="Northstar Roasters" maxlength="200" /></label>
+        <label>Current site<input id="domain" placeholder="example.com" maxlength="200" /></label>
         <div id="hostOffer" class="offer" hidden>
-          <button type="button" id="useHost"></button><span>Only if this is the company's own website.</span>
+          <label><input id="useHost" type="checkbox" style="width:auto" /> <span id="hostLabel"></span></label>
+          <p>Only if this is the company's own website.</p>
         </div>
-        <label>Industry<input id="industry" placeholder="Specialty Beverage" maxlength="120" /></label>
+
       </div>
+
+      <details id="extras"><summary>More</summary>
+        <label>Org ID (optional)<input id="orgId" placeholder="org_archwayai" /></label>
+<div id="companyFields" style="display:none">        <label>Industry<input id="industry" placeholder="Specialty Beverage" maxlength="120" /></label></div>
+        <label id="personTitle">Title<input id="title" placeholder="VP of Buying" maxlength="200" /></label>
       <label>Note (optional)<textarea id="note" rows="3" maxlength="4000" placeholder="Why this record matters"></textarea></label>
-      <button type="submit" id="submitBtn">Save to Archway CRM</button>
+      </details>
+      <button type="submit" id="submitBtn">Save contact</button>
     </form>
-    <div id="status"></div>
+    <section id="uncertain" hidden>
+      <p role="alert" style="padding:12px;background:#8881"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" fill="none"><path d="M8 2 1 14h14zM8 6v4m0 1v1"/></svg> <strong>Save is unconfirmed.</strong></p>
+      <p id="clipSummary" style="white-space:pre-line;overflow-wrap:anywhere"></p>
+      <dl>
+        <dt>Company</dt><dd id="clipCompany">Not known</dd>
+        <dt>Current site</dt><dd id="currentSite">Not known</dd>
+      </dl>
+    </section>
+    <div id="status" role="status"></div>
+    <div id="recovery">
+      <a id="checkCrm" href="https://app.crm.archwayai.com/" target="_blank" rel="noopener noreferrer" hidden>Open CRM</a>
+      <button disabled id="blockedSave">Save contact</button>
+      <button id="reviewClip" type="button">Review after checking CRM</button>
+    </div>
+    <a id="recordLink" target="_blank" rel="noopener noreferrer" hidden>Open CRM</a>
     <script src="popup.js"></script>
   </body>
 </html>

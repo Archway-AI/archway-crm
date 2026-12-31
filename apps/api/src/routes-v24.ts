@@ -1,5 +1,7 @@
+import { approvalCard, slackDecision } from './slack-decision.js';
+import { unavailableTrackingLink } from './docs-html.js';
 import { createHash } from 'node:crypto';
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import {
   applyFieldBackfillJobSchema,
   applyReadFieldMask,
@@ -39,7 +41,6 @@ import {
 import {
   applyFieldBackfillProposals,
   applyScimPatchOperations,
-  buildApprovalCardSlackBlocks,
   buildDealAlertSlackBlocks,
   buildMeetingPrepSlackBlocks,
   CRM_CONNECTOR_CATALOG,
@@ -619,9 +620,11 @@ export function registerV24Routes(
       const authHeadline = String(proposal.headline ?? parsed.headline);
       const authRationale = String(proposal.rationale ?? parsed.body_markdown);
       text = `${authHeadline} — ${authRationale.slice(0, 180)}`;
-      blocks = buildApprovalCardSlackBlocks({
+      blocks = approvalCard({
         id: String(proposal.id),
         headline: authHeadline,
+        payload_json: proposal.payload_json,
+        action_kind: proposal.kind === 'quote_revision' ? 'quote_revision' : undefined,
         rationale: authRationale,
         object_slug: proposal.object_slug ? String(proposal.object_slug) : parsed.related_object_slug,
         record_id: proposal.record_id ? String(proposal.record_id) : parsed.related_record_id,
@@ -737,6 +740,7 @@ export function registerV24Routes(
     }
 
     let decisionResult: Record<string, unknown> | null = null;
+    let card: ReturnType<typeof slackDecision> | undefined;
     if (parsed.proposal_decision) {
       const decActor: ActorContext = {
         orgId,
@@ -750,8 +754,7 @@ export function registerV24Routes(
       if (String(existingProposal.status) !== 'pending') {
         return c.json({
           ok: true,
-          replace_original: false,
-          text: `Proposal ${parsed.proposal_decision.proposal_id.slice(0, 8)} is already ${String(existingProposal.status)}.`,
+          ...slackDecision(existingProposal, deps.appBaseUrl),
           decision: existingProposal,
         });
       }
@@ -761,6 +764,7 @@ export function registerV24Routes(
         activitySummary: `Decided via Slack by ${parsed.slack_user_name ?? parsed.slack_user_id ?? 'operator'}`,
       });
       decisionResult = decided as unknown as Record<string, unknown>;
+      card = slackDecision({ ...existingProposal, ...decisionResult, status: decisionResult.status, decisionName: parsed.slack_user_name }, deps.appBaseUrl);
     }
 
     await v24.recordSlackDelivery(systemActor, {
@@ -774,10 +778,7 @@ export function registerV24Routes(
 
     return c.json({
       ok: true,
-      replace_original: false,
-      text: parsed.proposal_decision
-        ? `Proposal ${parsed.proposal_decision.proposal_id.slice(0, 8)} marked ${parsed.proposal_decision.decision} by ${parsed.slack_user_name ?? 'Slack user'}.`
-        : 'Interaction acknowledged by Archway CRM.',
+      ...(card ?? { replace_original: false, text: 'Interaction acknowledged by Archway CRM.' }),
       decision: decisionResult,
     });
   });
@@ -936,15 +937,15 @@ export function registerV24Routes(
     return c.json({ ok: true, deleted });
   });
 
-  app.post('/v1/reports/dashboards/:slug/send-digest', async (c) => {
+  const dashboardDigest = async (c: Context<{ Variables: { actor: ActorContext; scimScopes?: string[] } }>, slug: string) => {
     const actor = c.get('actor');
     assertNotReadOnly(actor, 'send report digests');
-    const slug = c.req.param('slug');
     const [dashboards, widgets] = await Promise.all([
       v24.listReportDashboards(actor),
       v17.listReportWidgets(actor),
     ]);
     const dash = dashboards.find((d) => d.slug === slug);
+    if (!dash && slug !== 'overview') throw new CrmDomainError(404, 'DASHBOARD_NOT_FOUND', 'This dashboard is unavailable.');
     const matchingWidgets = widgets.filter((w) => ((w as unknown as { dashboard_slug?: string }).dashboard_slug ?? 'overview') === slug);
     const summaryLines: string[] = [];
     for (const w of matchingWidgets.slice(0, 8)) {
@@ -961,11 +962,27 @@ export function registerV24Routes(
           limit: 5,
         })
         .catch(() => null);
-      const total = q ? q.rows.reduce((sum, r) => sum + r.value, 0) : 0;
-      summaryLines.push(`• *${w.title}* (${w.object_slug} ${w.metric}): ${total.toLocaleString()}`);
+      const values = q?.rows.filter(row => Number.isFinite(row.value) && row.record_count > 0).map(row => {
+        const label = [row.group_key, row.series_key].filter(Boolean).join(' · ').replace(/_/g, ' ');
+        const currency = row.currencies?.length === 1 && /^[A-Z]{3}$/.test(row.currencies[0]!) ? row.currencies[0] : null;
+        const value = w.metric.endsWith('_cents')
+          ? currency ? new Intl.NumberFormat('en', {style:'currency',currency}).format(row.value / 100) : 'Currency unavailable'
+          : w.metric === 'win_rate' ? `${row.value.toLocaleString('en', {maximumFractionDigits:1})}%`
+            : row.value.toLocaleString('en');
+        return label ? `${label} ${value}` : value;
+      });
+      summaryLines.push(`${w.title} · ${values?.length ? values.join(' / ') : 'Unavailable'}`);
     }
-    const headline = `${dash?.name ?? slug} Digest`;
+    const headline = `${dash?.name ?? 'Overview'} summary`;
     const bodyMd = summaryLines.length > 0 ? summaryLines.join('\n') : 'No saved widgets on this dashboard yet.';
+    if (c.req.method !== 'POST' || c.req.query('preview') === '1') {
+      return c.json({ok: true, previewOnly: true, preview: {headline, body: bodyMd}});
+    }
+    const submission = await c.req.json<{expected_preview?: {headline: string; body: string}}>().catch(() => null);
+    if (submission?.expected_preview &&
+        (submission.expected_preview.headline !== headline || submission.expected_preview.body !== bodyMd)) {
+      throw new CrmDomainError(409, 'DIGEST_CHANGED', 'This summary changed. Review it again before sending.');
+    }
     const delivery = await dispatchSlackMessage(
       { v24, appBaseUrl: deps.appBaseUrl },
       actor,
@@ -976,9 +993,11 @@ export function registerV24Routes(
         blocks: buildDealAlertSlackBlocks({ headline, body_markdown: bodyMd, appBaseUrl: deps.appBaseUrl }),
       },
     );
-    if (dash) await v24.markDashboardDigestSent(actor, slug);
+    if (dash && delivery.status === 'sent') await v24.markDashboardDigestSent(actor, slug);
     return c.json({ ok: true, dashboard_slug: slug, widget_count: matchingWidgets.length, delivery });
-  });
+  };
+  app.get('/v1/reports/dashboards/:slug/preview-digest', c => dashboardDigest(c, c.req.param('slug')));
+  app.post('/v1/reports/dashboards/:slug/send-digest', c => dashboardDigest(c, c.req.param('slug')));
 
   // =========================================================================
   // 8. EMAIL ENGAGEMENT TRACKING, MAILBOX LIMITS & A/B STATS
@@ -1077,10 +1096,18 @@ export function registerV24Routes(
     const token = c.req.param('token');
     const payload = verifyTrackingToken(token, deps.trackingSecret);
     if (!payload || payload.kind !== 'click' || !payload.target_url || !ORG_ID_RE.test(payload.org_id)) {
+      if (c.req.header('accept')?.includes('text/html')) {
+        c.header('Cache-Control', 'no-store');
+        return c.html(unavailableTrackingLink(), 400);
+      }
       return c.json({ ok: false, error: { code: 'INVALID_TRACKING_TOKEN', message: 'Invalid or expired tracking link' } }, 400);
     }
     const safeUrl = validateRedirectTargetUrl(payload.target_url);
     if (!safeUrl) {
+      if (c.req.header('accept')?.includes('text/html')) {
+        c.header('Cache-Control', 'no-store');
+        return c.html(unavailableTrackingLink(), 400);
+      }
       return c.json({ ok: false, error: { code: 'UNSAFE_REDIRECT_TARGET', message: 'Redirect target is not permitted' } }, 400);
     }
     const sysActor: ActorContext = {
@@ -1205,7 +1232,7 @@ export function registerV24Routes(
     const actor = c.get('actor');
     assertHumanAdmin(actor, 'manage territory assignment rules');
     const parsed = territoryRuleUpsertSchema.parse(await c.req.json().catch(() => ({})));
-    const rule = await v24.upsertTerritoryRule(actor, parsed);
+    const rule = await v24.upsertTerritoryRule(actor, parsed, c.req.query('create_only') === 'true');
     return c.json({ ok: true, rule }, 201);
   });
 

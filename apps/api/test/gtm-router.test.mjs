@@ -219,3 +219,49 @@ describe('Wave Q Middle-Out GTM Router, Immutable Origin Bucket & Return Stroke'
     assert.equal(overrideReport.recent_loss_reasons[0].reason_for_loss, 'Budget frozen after Q4 audit.');
   });
 });
+
+describe('lead source amounts', () => {
+  const win = { status: 'won', currency: 'usd', amount_cents: 200, custom_fields: {} };
+  const rule = { object_access: { read: true }, row_scope: 'all', hidden_fields: [] };
+  const report = (deals, access = rule) => computeOriginBucketAnalytics({ people: [], companies: [], deals }, access);
+  const amounts = deals => report(deals).buckets[0].won_amounts_by_currency;
+
+  it('groups stored wins, respects outcome overrides and keeps separate currencies', () => {
+    const deals = [win, { ...win, currency: ' USD ' }, { ...win, currency: 'EUR', amount_cents: 120 },
+      { ...win, amount_cents: 0, custom_fields: { deal_outcome: 'lost', reason_for_loss: 'Budget' } }];
+    assert.deepEqual(amounts(deals), [{ currency: 'USD', amount_cents: 400 }, { currency: 'EUR', amount_cents: 120 }]);
+    assert.equal(report(deals).recent_loss_reasons[0].stored_currency, null);
+    assert.equal(report(deals).buckets[0].won_deals_count, 3);
+    assert.deepEqual(amounts([{ ...win, status: 'open' }]), []);
+  });
+
+  it('withholds a source containing a blank saved as 0 USD, even alongside paid wins', () => {
+    const blank = { ...win, amount_cents: 0, currency: 'USD' };
+    const imported = { ...win, amount_cents: 120000, currency: 'USD' };
+    assert.equal(amounts([blank]), null);
+    assert.equal(amounts([imported, blank, win]), null);
+    assert.deepEqual(amounts([imported]), [{ currency: 'USD', amount_cents: 120000 }]);
+  });
+
+  it('withholds incomplete sources even when other wins have valid prices', () => {
+    for (const invalid of [
+      { currency: null }, { currency: 'JPY' }, { currency: 'BHD' }, { currency: 'ZZZ' },
+      { amount_cents: -1 }, { amount_cents: 0.12 }, { amount_cents: null },
+      { amount_cents: '5' }, { amount_cents: Number.MAX_SAFE_INTEGER }, { amount_cents: 2 ** 53 },
+    ]) {
+      assert.equal(amounts([win, { ...win, ...invalid }, win]), null);
+    }
+  });
+
+  it('only includes stored currency details with access to both deal fields and all rows', () => {
+    const deals = [win, { ...win, status: 'lost', custom_fields: { reason_for_loss: 'Budget' } }];
+    const source = { people: [], companies: [], deals };
+    for (const access of [undefined, { ...rule, object_access: { read: false } }, { ...rule, row_scope: 'team' },
+      { ...rule, hidden_fields: ['amount_cents'] }, { ...rule, hidden_fields: ['currency'] }]) {
+      const result = computeOriginBucketAnalytics(source, access);
+      assert.equal(result.buckets[0].won_amounts_by_currency, null);
+      assert.equal(result.recent_loss_reasons[0].stored_currency, null);
+    }
+    assert.equal(report(deals).recent_loss_reasons[0].stored_currency, 'USD');
+  });
+});

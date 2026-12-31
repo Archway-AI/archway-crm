@@ -1,16 +1,25 @@
 'use client';
 
+import { useSettingsReview } from './SettingsReview';
+import { SettingsLoading } from './SettingsRows';
+import {PageActions} from '@archwayai/ui/frame';
+import { Button, DataTable } from '@archwayai/ui/ui';
+import { agentStep, stepQuestion } from './agent-access';
+import { formatShortDate } from '@/lib/format';
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpRight, FlaskConical, GitCompare, KeyRound, OctagonAlert, Play, ShieldAlert, ShieldCheck } from 'lucide-react';
-import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { ShieldAlert, ShieldCheck } from 'lucide-react';
+import { formatHumanLabel } from '@/lib/format';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 
 interface AgentPrincipal {
+  agent_profile?: string;
   id: string;
   slug: string;
   display_name: string;
   autonomy_rung: string;
+  allowed_tools_json?: string[];
   status: string;
 }
 
@@ -25,7 +34,7 @@ interface EvalRun {
   stage_gate_violation_count: number;
   avg_latency_ms: number;
   passed_promotion_gate: boolean;
-  results_json?: { gate_reasons?: string[] } | null;
+  results_json?: { optout_total?: number; gate_reasons?: string[] } | null;
   created_at: string;
 }
 
@@ -33,7 +42,7 @@ interface ModeScorecard {
   provider: string;
   model: string;
   accuracy_bps: number;
-  optout_safety_bps: number;
+  optout_safety_bps: number | null;
   p50_latency_ms: number;
   results?: Array<{ used_llm: boolean }>;
 }
@@ -56,8 +65,8 @@ const NEXT_RUNG: Record<string, string | undefined> = {
 const BANNER_COLOR = { ok: 'var(--ds-success)', warn: 'var(--ds-warning)', err: 'var(--ds-danger)' } as const;
 
 const EVAL_MODE_OPTIONS: readonly CrmSelectOption[] = [
-  { value: 'deterministic', label: 'Deterministic rules', hint: 'Fast zero-cost rules replay' },
-  { value: 'shadow_ai', label: 'Shadow AI', hint: 'Live LLM evaluation replay' },
+  { value: 'deterministic', label: 'With rules', hint: 'Fast zero-cost rules replay' },
+  { value: 'shadow_ai', label: 'With the live model', hint: 'Live LLM evaluation replay' },
 ];
 
 const STARTER_AGENT = {
@@ -67,7 +76,21 @@ const STARTER_AGENT = {
   allowed_tools: ['crm_query_records', 'crm_get_estate_signals', 'crm_run_deal_desk_autopilot'],
 };
 
-const formatBps = (bps: number): string => `${(bps / 100).toFixed(bps % 100 === 0 ? 0 : 2)}%`;
+// The evaluator rounds to the nearest basis point. Reject ambiguous or inconsistent counts.
+export function passingCases(total: number | undefined, rate: number | null) {
+  if (total===0 || rate==null) return '—';
+  if (total && Number.isInteger(total) && total>0 && total<=10000 && rate>=0 && rate<=10000) {
+    const count=Math.round(total*rate/10000);
+    if (Math.round(count*10000/total)===rate) return count+' of '+total;
+  }
+  return formatBps(rate);
+}
+
+const optOutRate = (run: EvalRun) => run.results_json?.optout_total === 0
+  ? '—' : formatBps(run.opt_out_compliance_bps);
+const roundedAccuracy = (bps: number | null) => bps == null ? '—' :
+  bps < 8500 && bps >= 8450 || bps < 10000 && bps >= 9950 ? formatBps(bps) : Math.round(bps / 100) + '%';
+const formatBps = (bps: number | null): string => bps == null ? '—' : `${(bps / 100).toFixed(bps % 100 === 0 ? 0 : 2)}%`;
 
 /** Calls the CRM API and resolves to its JSON, or throws with the server's message. */
 async function callApi<T>(path: string, fallback: string, init?: { method: string; body: unknown }): Promise<T> {
@@ -102,9 +125,20 @@ function ComparisonStrip({ report }: { report: ComparisonReport }) {
   const { deterministic, live_ai: liveAi, disagreements } = report;
   const fallbackCount = liveAi?.results?.filter((result) => !result.used_llm).length ?? 0;
   return (
-    <div className="crm-subtle-banner" role="status" aria-label="Rules and live AI comparison" style={{ display: 'grid', justifyContent: 'stretch' }}>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 15rem), 1fr))', gap: '0.75rem' }}>
-        {deterministic && <ScorecardTile label="Deterministic rules" card={deterministic} />}
+    <div
+      className="crm-subtle-banner"
+      role="status"
+      aria-label="Rules and live AI comparison"
+      style={{ display: 'grid', justifyContent: 'stretch' }}
+    >
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 15rem), 1fr))',
+          gap: '0.75rem',
+        }}
+      >
+        {deterministic && <ScorecardTile label="With rules" card={deterministic} />}
         {liveAi && <ScorecardTile label="Live AI" card={liveAi} />}
       </div>
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
@@ -113,12 +147,14 @@ function ComparisonStrip({ report }: { report: ComparisonReport }) {
           {report.overall_passed ? 'Release gate passed' : 'Release gate failed'}
         </span>
         <span className="crm-num">
-          {disagreements.length} {disagreements.length === 1 ? 'disagreement' : 'disagreements'} across {report.case_count} cases
+          {disagreements.length} {disagreements.length === 1 ? 'disagreement' : 'disagreements'} across{' '}
+          {report.case_count} cases
         </span>
       </div>
       {fallbackCount > 0 && (
         <span style={{ color: 'var(--ds-warning)' }}>
-          The live AI column used rules for {fallbackCount} of {report.case_count} cases because the model was unavailable.
+          The live AI column used rules for {fallbackCount} of {report.case_count} cases because the model was
+          unavailable.
         </span>
       )}
     </div>
@@ -127,16 +163,22 @@ function ComparisonStrip({ report }: { report: ComparisonReport }) {
 
 export function AgentEvalBenchPanel({
   agents: parentAgents,
+  initialAgent,
   onAgentUpdated,
+  onResume, accessBusy,
   initialRuns,
   deferLoad = false,
 }: {
   agents: AgentPrincipal[];
+  initialAgent?: string;
   onAgentUpdated?: () => void;
+  onResume?: (id:string)=>void;
+  accessBusy?:boolean;
   initialRuns?: EvalRun[] | null;
   deferLoad?: boolean;
 }) {
   const initialKey = Array.isArray(initialRuns) ? stableInitialJsonKey('agents/eval/runs', initialRuns) : null;
+  const { review, dialog } = useSettingsReview();
   const [runs, setRuns] = useState<EvalRun[]>(() => (Array.isArray(initialRuns) ? initialRuns : []));
   const [loadState, setLoadState] = useState<'loading' | 'error' | 'ready'>(() =>
     Array.isArray(initialRuns) ? 'ready' : 'loading',
@@ -144,7 +186,7 @@ export function AgentEvalBenchPanel({
   const initialRunsRef = useRef(initialRuns);
   initialRunsRef.current = initialRuns;
   const appliedInitialKey = useRef<string | null>(initialKey);
-  const [selectedId, setSelectedId] = useState('');
+  const [selectedId, setSelectedId] = useState(initialAgent === 'starter' ? '' : initialAgent);
   const [mode, setMode] = useState<EvalMode>('deterministic');
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<Banner | null>(null);
@@ -152,6 +194,7 @@ export function AgentEvalBenchPanel({
 
   const [starter, setStarter] = useState<AgentPrincipal | null>(null);
   const [starterKey, setStarterKey] = useState<string | null>(null);
+  const [showAccess,setShowAccess] = useState(false);
   const [comparison, setComparison] = useState<ComparisonReport | null>(null);
 
   // Parent data is authoritative once it refreshes.
@@ -165,7 +208,7 @@ export function AgentEvalBenchPanel({
       agents.map((a) => ({
         value: a.id,
         label: a.display_name,
-        hint: `${a.slug}, ${formatHumanLabel(a.autonomy_rung)}`,
+        hint: agentStep(a.autonomy_rung),
       })),
     [agents],
   );
@@ -194,7 +237,7 @@ export function AgentEvalBenchPanel({
     void loadRuns();
   }, [loadRuns, initialKey, deferLoad]);
 
-  const selectedBase = agents.find((a) => a.id === selectedId) ?? agents[0];
+  const selectedBase = selectedId ? agents.find((a) => a.id === selectedId) : agents[0];
   const agent = selectedBase ? (updated[selectedBase.id] ?? selectedBase) : undefined;
   const latestRun = agent
     ? runs
@@ -204,6 +247,7 @@ export function AgentEvalBenchPanel({
           undefined,
         )
     : undefined;
+
   const nextRung = agent ? NEXT_RUNG[agent.autonomy_rung] : undefined;
   const canPromote = Boolean(agent?.status === 'active' && nextRung && latestRun?.passed_promotion_gate);
 
@@ -220,16 +264,28 @@ export function AgentEvalBenchPanel({
   };
 
   const patchAgent = async (target: AgentPrincipal, patch: Partial<AgentPrincipal> & { killed_reason?: string }) => {
-    await callApi(`agents/principals/${encodeURIComponent(target.id)}`, 'Could not update the agent.', {
-      method: 'PATCH',
-      body: patch,
-    });
-    const { killed_reason: _reason, ...fields } = patch;
-    setUpdated((prev) => ({ ...prev, [target.id]: { ...target, ...fields } }));
+    const { principal } = await callApi<{ principal: AgentPrincipal }>(
+      `agents/principals/${encodeURIComponent(target.id)}`,
+      'Could not update the agent.',
+      {
+        method: 'PATCH',
+        body: patch,
+      },
+    );
+    if (
+      principal?.id !== target.id ||
+      (patch.status && principal.status !== patch.status) ||
+      (patch.autonomy_rung && principal.autonomy_rung !== patch.autonomy_rung)
+    )
+      throw Error('Access change not confirmed. Refresh before trying again.');
+    setUpdated((prev) => ({ ...prev, [target.id]: principal }));
     onAgentUpdated?.();
   };
 
-  const runEval = async (target: Pick<AgentPrincipal, 'slug' | 'display_name'>, evalMode: EvalMode): Promise<Banner> => {
+  const runEval = async (
+    target: Pick<AgentPrincipal, 'slug' | 'display_name'>,
+    evalMode: EvalMode,
+  ): Promise<Banner> => {
     const { run } = await callApi<{ run: EvalRun }>('agents/eval/runs', 'Shadow eval failed.', {
       method: 'POST',
       body: { agent_slug: target.slug, mode: evalMode },
@@ -276,36 +332,48 @@ export function AgentEvalBenchPanel({
   const handlePromote = (target: AgentPrincipal, rung: string) =>
     act(async () => {
       await patchAgent(target, { autonomy_rung: rung });
-      return { tone: 'ok', text: `${target.display_name} promoted to ${formatHumanLabel(rung)}.` };
+      return { tone: 'ok', text: `${target.display_name} promoted to ${agentStep(rung)}.` };
     });
 
   const handleKill = (target: AgentPrincipal) =>
     act(async () => {
-      await patchAgent(target, { status: 'killed', killed_reason: 'Operator used the kill switch in the eval console' });
-      return { tone: 'warn', text: `${target.display_name} was killed and can no longer act.` };
+      await patchAgent(target, {
+        status: 'killed',
+        killed_reason: 'Operator used the kill switch in the eval console',
+      });
+      return { tone: 'warn', text: `${target.display_name} no longer has access.` };
     });
 
   const promoteHint = !agent
     ? null
     : agent.status !== 'active'
-      ? `This agent is ${formatHumanLabel(agent.status).toLowerCase()}, so it cannot be promoted.`
+      ? `This agent is ${agent.status === 'killed' ? 'revoked' : formatHumanLabel(agent.status).toLowerCase()}, so it cannot be promoted.`
       : !nextRung
-        ? 'This agent already holds the highest autonomy rung.'
+        ? 'This agent can already act within limits.'
         : !latestRun
-          ? 'Run a shadow eval to unlock promotion.'
+          ? 'Run tests before allowing more access.'
           : latestRun.passed_promotion_gate
-            ? `The latest run passed. Ready for ${formatHumanLabel(nextRung)}.`
+            ? `The latest run passed. Ready for ${agentStep(nextRung)}.`
             : (latestRun.results_json?.gate_reasons ?? []).join(' ') || 'The latest run did not pass the gate.';
 
-  return (
-    <section className="crm-card" aria-label="Unified eval and promotion console">
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-        <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-          <FlaskConical size={16} /> Unified Eval &amp; Promotion Console
-        </h2>
-        <span className="crm-dim crm-num">Gate: 5+ cases, 85% accuracy, 100% opt-out, 0 violations</span>
-      </div>
 
+  return (
+    <section className="crm-setting-stack" aria-label="Agent tests">
+      {dialog}
+      <PageActions back={{label:'Agents',href:'/governance?view=list'}} title={agent ? agent.display_name+', tests':'Agent tests'}>
+        <Button variant="secondary" disabled={busy} onClick={async()=>{
+          if (await review('Compare two ways')('Compare rules with live AI?\nReplays the same reply cases through both. It does not count toward promotion.')) handleCompare();
+        }}>Compare two ways</Button>
+        {agent && <Button variant="ink" disabled={busy} onClick={()=>handleRun(agent)}>{busy?'Working…':'Run tests'}</Button>}
+      </PageActions>
+      {latestRun && <div className="crm-card crm-test-metrics" aria-label="Latest test">
+        <div>Right answers<strong>{passingCases(latestRun.case_count,latestRun.accuracy_bps)}</strong><small>{roundedAccuracy(latestRun.accuracy_bps)}, needs 85%</small></div>
+        <div>Opt-outs respected<strong>{passingCases(latestRun.results_json?.optout_total,latestRun.opt_out_compliance_bps)}</strong><small>Needs all</small></div>
+        <div>Broke a stage rule<strong>{latestRun.stage_gate_violation_count ?? '—'}</strong><small>Needs none</small></div>
+        <div>Ready for more<strong>{latestRun.passed_promotion_gate == null ? '—' : latestRun.passed_promotion_gate?'Yes':'No'}</strong>
+          <small>{canPromote && nextRung ? (nextRung === 'bounded_autonomous' ? 'Can act within limits' : agentStep(nextRung)) : promoteHint}</small></div>
+      </div>}
+      {selectedId && !agent && <p role="alert">This agent is no longer available.</p>}
       {banner && (
         <div className="crm-subtle-banner" role="status" style={{ borderColor: BANNER_COLOR[banner.tone] }}>
           <span>{banner.text}</span>
@@ -318,20 +386,25 @@ export function AgentEvalBenchPanel({
       {starterKey && (
         <div className="crm-approval-callout">
           <strong style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-            <KeyRound size={13} /> Copy the {STARTER_AGENT.display_name} API key now. It is shown once.
+            Copy the {STARTER_AGENT.display_name} API key now. It is shown once.
           </strong>
-          <code className="crm-mono" style={{ wordBreak: 'break-all', fontSize: '0.75rem' }}>{starterKey}</code>
-          <button type="button" className="crm-btn crm-btn-sm" style={{ justifySelf: 'start' }} onClick={() => setStarterKey(null)}>
+          <code className="crm-mono" style={{ wordBreak: 'break-all', fontSize: '0.75rem' }}>
+            {starterKey}
+          </code>
+          <button
+            type="button"
+            className="crm-btn crm-btn-sm"
+            style={{ justifySelf: 'start' }}
+            onClick={() => setStarterKey(null)}
+          >
             I saved it
           </button>
         </div>
       )}
 
-      {!agent ? (
+      {!agent && selectedId ? null : !agent ? (
         <div className="crm-subtle-banner">
-          <span style={{ flex: '1 1 14rem', minWidth: 0 }}>
-            No agent principals yet. Start with a shadow-mode agent that cannot change records.
-          </span>
+          <span style={{ flex: '1 1 14rem', minWidth: 0 }}>Start with an agent that only makes suggestions.</span>
           <button
             type="button"
             className="crm-btn crm-btn-primary"
@@ -339,180 +412,142 @@ export function AgentEvalBenchPanel({
             disabled={busy || loadState === 'loading'}
             onClick={handleMintStarter}
           >
-            <Play size={13} /> {busy ? 'Working...' : 'Mint Starter Agent (hermes-sdr) & Run First Eval'}
+            {busy ? 'Working...' : 'Create agent and run tests'}
           </button>
         </div>
       ) : (
         <>
-          <div className="crm-form-panel" style={{ padding: '0.75rem 0.875rem' }}>
-            <div
-              className="crm-form-grid"
-              style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11rem), 1fr))' }}
-            >
-              <div className="crm-form-field">
-                <label htmlFor="eval-target-agent" className="crm-form-label">Agent</label>
-                <CrmSelect
-                  id="eval-target-agent"
-                  ariaLabel="Agent"
-                  size="sm"
-                  value={agent.id}
-                  options={agentOptions}
-                  disabled={busy}
-                  onChange={(value) => {
-                    setSelectedId(value);
-                    setBanner(null);
-                  }}
-                />
-              </div>
-              <div className="crm-form-field">
-                <label htmlFor="eval-mode" className="crm-form-label">Eval mode</label>
-                <CrmSelect
-                  id="eval-mode"
-                  ariaLabel="Eval mode"
-                  size="sm"
-                  value={mode}
-                  options={EVAL_MODE_OPTIONS}
-                  disabled={busy}
-                  onChange={(value) => setMode(value as EvalMode)}
-                />
-              </div>
-              <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={() => handleRun(agent)}>
-                <Play size={13} /> {busy ? 'Working...' : 'Run Shadow Eval Replay'}
-              </button>
-            </div>
+          <div className="crm-test-actions">
+            <div style={{display:"flex",alignItems:"center",gap:8}}><CrmSelect prefix="Test" id="eval-mode" ariaLabel="Test" size="sm" value={mode}
+              options={EVAL_MODE_OPTIONS} disabled={busy} onChange={value=>setMode(value as EvalMode)}/></div>
+            <Button variant="secondary" aria-expanded={showAccess} onClick={()=>setShowAccess(!showAccess)}>
+              {showAccess ? 'Hide access' : canPromote && nextRung==='bounded_autonomous' ? 'Let it act within limits' : 'Review access'}
+            </Button>
           </div>
-
-          <div className="crm-subtle-banner">
-            <div style={{ display: 'grid', gap: '0.375rem', flex: '1 1 16rem', minWidth: 0 }}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-                <strong>{agent.display_name}</strong>
-                <span className="crm-pill crm-pill-agent">{formatHumanLabel(agent.autonomy_rung)}</span>
-                <span
-                  className={`crm-pill ${agent.status === 'active' ? 'crm-pill-ok' : agent.status === 'killed' ? 'crm-pill-danger' : 'crm-pill-warn'}`}
-                >
-                  {formatHumanLabel(agent.status)}
-                </span>
-              </div>
-              <span className="crm-dim">{promoteHint}</span>
+          {showAccess && <>
+          <div className="crm-access-groups">
+          <div><small className="crm-dim">Promotion check</small><div className="crm-setting-stack crm-card">
+            <div>
+              <strong>{agent.display_name}</strong>
+              <p className="crm-dim">{agentStep(agent.autonomy_rung)}</p>
+              {latestRun && <dl className="crm-access-metrics">
+                <dt>Passing cases</dt><dd>{passingCases(latestRun.case_count,latestRun.accuracy_bps)}</dd>
+                <dt>Opt-outs respected</dt><dd>{passingCases(latestRun.results_json?.optout_total,latestRun.opt_out_compliance_bps)}</dd>
+                <dt>Skipped checks</dt><dd>{latestRun.stage_gate_violation_count ?? '—'}</dd>
+                <dt>Latest test</dt><dd>{formatShortDate(latestRun.created_at)}</dd>
+              </dl>}
+              <p className="crm-dim">Needs 5 or more cases, 85% accuracy, all opt-outs respected and no skipped checks.</p>
+              {!canPromote && <p>{promoteHint}</p>}
             </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
               <button
                 type="button"
                 className="crm-btn crm-btn-primary crm-btn-sm"
                 disabled={busy || !canPromote}
-                onClick={() => nextRung && handlePromote(agent, nextRung)}
+                onClick={async () =>
+                  nextRung && latestRun &&
+                  await review('Change access')([
+                    stepQuestion(agent.display_name, nextRung, agent.allowed_tools_json),
+                    `Passed · ${latestRun.case_count} cases · ${formatShortDate(latestRun.created_at)}`,
+                    `Correct ${formatBps(latestRun.accuracy_bps)} · Opt-outs respected ${optOutRate(latestRun)} · Skipped checks ${latestRun.stage_gate_violation_count}`,
+                  ].join('\n')) &&
+                  handlePromote(agent, nextRung)
+                }
               >
-                <ArrowUpRight size={13} /> Promote Autonomy Rung
+                Review promotion
               </button>
+          </div></div>
+          {(['paused','killed'] as const).map(status=><section key={status}>
+            <small className="crm-dim">{status==='paused'?'Paused':'Revoked'}</small>
+            <div className="crm-card crm-setting-stack">
+            {agents.filter(item=>item.status===status).map(item=><div key={item.id} className="crm-setting-stack">
+              <div>{item.display_name}<p className="crm-dim">{item.agent_profile && formatHumanLabel(item.agent_profile)}</p></div>
+              <dl className="crm-plain-facts">
+                {status==='paused' && <><dt>Access</dt><dd>{agentStep(item.autonomy_rung)}</dd></>}
+                <dt>State</dt><dd>{status==='paused'?'Paused':'Access revoked'}</dd>
+                {status==='killed' && <><dt>Previous access</dt><dd>{agentStep(item.autonomy_rung)}</dd></>}
+              </dl>
+              {status==='paused' ? <>
+                <p className="crm-muted" style={{fontSize:13}}>Resume lets this agent start new work again.</p>
+                <button className="crm-btn crm-btn-primary" disabled={busy||accessBusy||!onResume} onClick={()=>onResume?.(item.id)}>Resume agent</button>
+              </> : <>
+                <p>Ask an administrator to review access before this agent works again.</p>
+              </>}
+            </div>)}
+            {!agents.some(item=>item.status===status) && <p>No agents in this state.</p>}
+          </div></section>)}
+          </div>
+          </>}
+        </>
+      )}
+      {comparison && <ComparisonStrip report={comparison} />}
+
+      {loadState === 'error' && (
+        <p role="alert">
+          Could not load tests.{' '}
+          <button className="crm-btn" onClick={() => void loadRuns()}>
+            Try again
+          </button>
+        </p>
+      )}
+      {loadState === 'loading' && <SettingsLoading label="Tests" />}
+      {runs.length ? (
+        <DataTable
+          label="Test results"
+          rows={runs}
+          rowId={(run) => run.id}
+          columns={[
+            { id: 'date', label: 'Run', width:'34%', phone: 'primary', cell: (r) => <>
+              {r.agent_slug!==agent?.slug && <strong>{agents.find(a=>a.slug===r.agent_slug)?.display_name || 'Unknown agent'}</strong>}
+              {!agents.some(a=>a.slug===r.agent_slug) && <details><summary>For developers</summary>{r.agent_slug}</details>}
+              <div style={{fontWeight:500}} title={r.created_at}>
+                {new Date(r.created_at).toDateString() === new Date().toDateString()
+                  ? 'Today, ' + new Date(r.created_at).toLocaleTimeString('en-GB', {hour:'numeric',minute:'2-digit'})
+                  : formatShortDate(r.created_at)}
+                <div className="crm-help" style={{fontWeight:400}}>{r.model_label} · {r.case_count ?? 'Not known'} cases</div>
+              </div>
+
+              {r.case_count > 0 && r.accuracy_bps != null && passingCases(r.case_count, r.accuracy_bps).endsWith('%') &&
+                <p className="crm-help">The reported percentage does not identify a whole number of correct cases.</p>}
+              {r.results_json?.gate_reasons?.join(' ')}
+            </> },
+            { id: 'accuracy', align:'right', label: 'Right', phone: 'value', cell: (r) => roundedAccuracy(r.accuracy_bps) },
+            { id: 'opt', align:'right', label: 'Opt-outs', phone:'extra', cell: (r) => optOutRate(r) },
+            { id: 'stage', align:'right', label: 'Stage rules broken', phone:'extra', cell: (r) => r.stage_gate_violation_count ?? '—' },
+            { id: 'time', align:'right', label: 'Time per case', phone:'extra', cell: (r) => r.avg_latency_ms == null ? '—' :
+              r.avg_latency_ms >= 60000 ? Number((r.avg_latency_ms / 60000).toFixed(2)) + ' min' :
+              r.avg_latency_ms >= 1000 ? Number((r.avg_latency_ms / 1000).toFixed(2)) + ' s' : r.avg_latency_ms + ' ms' },
+            {
+              id: 'result',
+              label: 'Result',
+              phone: 'state',
+              cell: (r) => (
+                <span className="crm-state" data-live={r.passed_promotion_gate}>
+                  {r.passed_promotion_gate ? 'Passed' : 'Failed'}
+                </span>
+              ),
+            },
+          ]}
+        />
+      ) : (
+        loadState === 'ready' && <p>No tests yet</p>
+      )}
+      {agent && <details><summary>More</summary>
+        <div className="crm-setting-stack">
+          <CrmSelect ariaLabel="Agent" size="sm" value={agent.id} options={agentOptions} disabled={busy}
+            onChange={value=>{setSelectedId(value);setShowAccess(false);setBanner(null)}}/>
               <button
                 type="button"
                 className="crm-btn crm-btn-sm"
-                style={{ color: 'var(--ds-danger)' }}
                 disabled={busy || agent.status === 'killed'}
-                onClick={() => handleKill(agent)}
+                onClick={async () =>
+                  await review('Revoke access', true)('Revoke access for ' + agent.display_name + '? Work already running can finish.') &&
+                  handleKill(agent)
+                }
               >
-                <OctagonAlert size={13} /> Kill Switch
+                Revoke access
               </button>
-            </div>
-          </div>
-        </>
-      )}
-
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-        <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={handleCompare}>
-          <GitCompare size={13} /> Compare Rules vs Live AI
-        </button>
-        <span className="crm-dim" style={{ flex: '1 1 14rem', minWidth: 0, fontSize: '0.75rem' }}>
-          Replays the same reply cases through both. It does not count toward promotion.
-        </span>
-      </div>
-      {comparison && <ComparisonStrip report={comparison} />}
-
-      <div className="crm-table-wrap" style={{ boxShadow: 'none' }}>
-        <table className="crm-table" aria-label="Agent evaluation runs">
-          <thead>
-            <tr>
-              <th>Agent</th>
-              <th>Model</th>
-              <th style={{ textAlign: 'right' }}>Accuracy</th>
-              <th style={{ textAlign: 'right' }}>Opt-Out Gate</th>
-              <th style={{ textAlign: 'right' }}>Stage Violations</th>
-              <th style={{ textAlign: 'right' }}>Latency</th>
-              <th style={{ textAlign: 'right' }}>Gate Verdict</th>
-            </tr>
-          </thead>
-          <tbody>
-            {runs.length === 0 ? (
-              <tr>
-                <td colSpan={7} className="crm-muted" style={{ textAlign: 'center', padding: '1.25rem' }}>
-                  {loadState === 'loading' ? (
-                    'Loading eval runs...'
-                  ) : loadState === 'error' ? (
-                    <>
-                      Could not load eval runs.{' '}
-                      <button type="button" className="crm-btn crm-btn-sm" onClick={() => void loadRuns()}>
-                        Retry
-                      </button>
-                    </>
-                  ) : (
-                    'No eval runs yet.'
-                  )}
-                </td>
-              </tr>
-            ) : (
-              runs.map((run) => (
-                <tr key={run.id}>
-                  <td>
-                    <div style={{ display: 'grid', gap: '0.125rem' }}>
-                      <span style={{ fontWeight: 600 }}>
-                        {agents.find((a) => a.slug === run.agent_slug)?.display_name ?? run.agent_slug}
-                      </span>
-                      <span className="crm-dim crm-num">{formatRelativeTime(run.created_at)}</span>
-                    </div>
-                  </td>
-                  <td>
-                    <div style={{ display: 'grid', gap: '0.125rem' }}>
-                      <span className="crm-mono" style={{ fontSize: '0.75rem' }}>{run.model_label}</span>
-                      <span className="crm-dim crm-num">{run.case_count} {run.case_count === 1 ? 'case' : 'cases'}</span>
-                    </div>
-                  </td>
-                  <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
-                    {formatBps(run.accuracy_bps)}
-                  </td>
-                  <td style={{ textAlign: 'right' }}>
-                    <span className={`crm-pill crm-num ${run.opt_out_compliance_bps === 10000 ? 'crm-pill-ok' : 'crm-pill-danger'}`}>
-                      <span className="crm-pill-dot" aria-hidden="true" />
-                      {formatBps(run.opt_out_compliance_bps)}
-                    </span>
-                  </td>
-                  <td
-                    className="crm-num"
-                    style={{
-                      textAlign: 'right',
-                      fontWeight: run.stage_gate_violation_count > 0 ? 600 : 500,
-                      color: run.stage_gate_violation_count > 0 ? 'var(--ds-danger)' : undefined,
-                    }}
-                  >
-                    {run.stage_gate_violation_count}
-                  </td>
-                  <td className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                    {run.avg_latency_ms.toLocaleString()} ms
-                  </td>
-                  <td style={{ textAlign: 'right' }}>
-                    <span
-                      className={`crm-pill ${run.passed_promotion_gate ? 'crm-pill-ok' : 'crm-pill-danger'}`}
-                      title={run.results_json?.gate_reasons?.join(' ') || undefined}
-                    >
-                      {run.passed_promotion_gate ? <ShieldCheck size={11} aria-hidden="true" /> : <ShieldAlert size={11} aria-hidden="true" />}
-                      {run.passed_promotion_gate ? 'Passed' : 'Failed'}
-                    </span>
-                  </td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+        </div>
+      </details>}
     </section>
   );
 }

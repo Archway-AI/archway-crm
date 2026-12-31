@@ -589,6 +589,14 @@ describe('Wave 22 Live Postgres 18 FORCE RLS v2.4.0 Agent-First Platform Parity 
       }),
     });
     assert.equal(terr.status, 201);
+    const collision = await apiJson('/v1/admin/territories?create_only=true', {
+      method: 'POST',
+      headers: authHeaders(ORG_A),
+      body: JSON.stringify({ slug: 'logistics_rr', name: 'Another rule' }),
+    });
+    assert.equal(collision.status, 409);
+    assert.match(collision.json.error.message, /Logistics Round Robin/);
+
 
     const c1 = await apiJson('/v1/objects/company/records', {
       method: 'POST',

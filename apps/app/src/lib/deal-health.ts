@@ -93,7 +93,7 @@ export function computeDealHealthScore(input: DealHealthInput): DealHealthAssess
   // 1. Stage Velocity & Rotting SLA
   const daysInStage = Math.max(0, Number(input.daysInStage ?? 0));
   const rottingDays = Math.max(1, Number(input.rottingDays ?? 14));
-  const isRotting = Boolean(input.isRotting || daysInStage >= rottingDays);
+  const isRotting = input.isRotting ?? daysInStage >= rottingDays;
   let velocityDim: DealHealthDimension;
   if (isRotting) {
     score -= 22;

@@ -167,12 +167,12 @@ export function computeMapProgress(milestones: ReadonlyArray<{ status: Milestone
   total: number;
   done: number;
   blocked: number;
-  pct: number;
+  pct: number | null;
 } {
   const total = milestones.length;
   const done = milestones.filter((m) => m.status === 'completed').length;
   const blocked = milestones.filter((m) => m.status === 'blocked').length;
-  return { total, done, blocked, pct: total === 0 ? 0 : Math.round((done / total) * 100) };
+  return { total, done, blocked, pct: total === 0 ? null : Math.round((done / total) * 100) };
 }
 
 /** These openings are written by `CrmDealRoomRepository.addComment`. Emails on the same deal never use them. */

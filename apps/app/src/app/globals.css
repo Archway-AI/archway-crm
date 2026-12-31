@@ -10,89 +10,6 @@
   --font-mono: var(--font-geist-mono), "Geist Mono", ui-monospace, monospace;
 }
 
-/* Directory filter builder */
-.crm-filter-builder {
-  display: grid;
-  gap: 0.5rem;
-  min-width: 0;
-}
-
-.crm-filter-bar,
-.crm-filter-editor {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.375rem;
-  min-width: 0;
-}
-
-.crm-filter-icon {
-  flex-shrink: 0;
-  color: var(--ds-dim);
-}
-
-.crm-filter-chip {
-  max-width: 100%;
-  min-width: 0;
-}
-
-.crm-filter-chip[data-editing='true'] {
-  border-color: var(--ds-foreground);
-}
-
-.crm-filter-chip .crm-filter-chip-label {
-  display: block;
-  max-width: 22rem;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--ds-foreground);
-  font: inherit;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.crm-filter-chip button.crm-filter-chip-label:hover {
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-
-.crm-filter-note {
-  margin-left: auto;
-}
-
-.crm-filter-editor {
-  padding: 0.5rem 0.625rem;
-  border: 1px solid var(--ds-line);
-  border-radius: var(--ds-radius-sm);
-  background-color: var(--ds-subtle);
-}
-
-.crm-filter-editor .crm-input,
-.crm-filter-editor .crm-select {
-  min-height: 1.875rem;
-  max-width: 100%;
-  padding-block: 0.1875rem;
-  font-size: 0.75rem;
-}
-
-.crm-filter-options {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.375rem 0.75rem;
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  font-size: 0.75rem;
-}
-
-.crm-filter-options label {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.3125rem;
-  cursor: pointer;
-}
-
 /* Directory row grouping */
 .crm-group-picker {
   display: inline-flex;
@@ -127,7 +44,8 @@
 }
 
 .crm-group-name {
-  font-weight: 600;
+  font-size: .875rem;
+  font-weight: 500;
 }
 
 .crm-group-total {
@@ -197,10 +115,10 @@
 
 .crm-cal-weekday {
   padding: 0.375rem 0.5rem;
-  background-color: var(--ds-subtle);
+  background-color: var(--ds-card);
   color: var(--ds-dim);
   font-size: 0.75rem;
-  font-weight: 500;
+  font-weight: 400;
 }
 
 .crm-cal-day {
@@ -208,7 +126,7 @@
   flex-direction: column;
   gap: 0.25rem;
   min-width: 0;
-  min-height: 6.5rem;
+  min-height: 7.875rem;
   padding: 0.375rem;
   background-color: var(--ds-card);
 }
@@ -225,7 +143,7 @@
   align-self: flex-start;
   padding: 0 0.3125rem;
   border-radius: var(--ds-radius-pill);
-  color: var(--ds-muted);
+  color: var(--ds-foreground);
   font-size: 0.75rem;
 }
 
@@ -288,8 +206,8 @@
 }
 
 .crm-cal-chip-meta {
-  color: var(--ds-muted);
-  font-size: 0.6875rem;
+  color: var(--ds-dim);
+  font-size: .75rem;
 }
 
 .crm-cal-chip-meta > span + span::before {
@@ -319,7 +237,6 @@
 
   .crm-cal-weekday,
   .crm-cal-day[data-empty='true'],
-  .crm-cal-day[data-outside='true'],
   .crm-cal-date-short {
     display: none;
   }

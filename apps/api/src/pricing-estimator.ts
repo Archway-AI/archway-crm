@@ -1,82 +1,7 @@
 import type { PricingEstimatorPackage } from '@archwayai/crm-contracts';
 
-export const SAAS_PRICING_PACKAGES: readonly PricingEstimatorPackage[] = [
-  {
-    id: 'platform_core',
-    name: 'Platform Workspace (Core)',
-    description: 'Unlimited records, Postgres 18 FORCE RLS isolation, MCP server, and white-label portals.',
-    unit_label: 'workspace',
-    unit_price_cents: 99_000,
-    billing_interval: 'monthly',
-    min_qty: 1,
-    max_qty: 10,
-    default_qty: 1,
-    included_by_default: true,
-  },
-  {
-    id: 'revenue_seats',
-    name: 'GTM & Revenue Seats',
-    description: 'Full Pipeline, Ask & Act copilot, Deal Rooms, and sequence automation per team member.',
-    unit_label: 'seat',
-    unit_price_cents: 9_500,
-    billing_interval: 'monthly',
-    min_qty: 0,
-    max_qty: 500,
-    default_qty: 10,
-    included_by_default: true,
-  },
-  {
-    id: 'onboarding_migration',
-    name: 'White-Glove Migration & Collison Setup',
-    description: 'Live 1:1 data migration from HubSpot or Salesforce, Slack HITL setup, and custom playbooks.',
-    unit_label: 'package',
-    unit_price_cents: 350_000,
-    billing_interval: 'one_time',
-    min_qty: 0,
-    max_qty: 1,
-    default_qty: 1,
-    included_by_default: false,
-  },
-];
-
-export const AGENCY_RETAINER_PACKAGES: readonly PricingEstimatorPackage[] = [
-  {
-    id: 'growth_retainer',
-    name: 'Monthly Growth & GTM Engineering Retainer',
-    description: 'Dedicated GTM engineer, weekly funnel sprints, attribution reporting, and CRM workflows.',
-    unit_label: 'month',
-    unit_price_cents: 650_000,
-    billing_interval: 'monthly',
-    min_qty: 1,
-    max_qty: 12,
-    default_qty: 1,
-    included_by_default: true,
-  },
-  {
-    id: 'site_redesign',
-    name: 'Conversion Website & Portal Launch',
-    description: 'Custom high-speed marketing site wired directly to CRM lead forms, booking, and intent tracking.',
-    unit_label: 'project',
-    unit_price_cents: 1_200_000,
-    billing_interval: 'one_time',
-    min_qty: 0,
-    max_qty: 5,
-    default_qty: 1,
-    included_by_default: false,
-  },
-  {
-    id: 'abm_microsites',
-    name: '1:1 ABM Microsite & Deal Room Pack',
-    description: 'Five tailored prospect microsites with interactive pricing estimators and Mutual Action Plans.',
-    unit_label: 'pack',
-    unit_price_cents: 250_000,
-    billing_interval: 'one_time',
-    min_qty: 0,
-    max_qty: 10,
-    default_qty: 1,
-    included_by_default: false,
-  },
-];
+import { SAAS_PRICING_PACKAGES, AGENCY_RETAINER_PACKAGES, annualDiscount } from '@archwayai/crm-contracts';
+export { SAAS_PRICING_PACKAGES, AGENCY_RETAINER_PACKAGES };
 
 export interface ComputedEstimatorLineItem {
   name: string;
@@ -119,7 +44,7 @@ export function resolveEstimatorPackages(raw: unknown, preset?: string): Pricing
         billing_interval: interval,
         min_qty: Math.max(0, Math.round(Number(r.min_qty ?? 0) || 0)),
         max_qty: Math.max(1, Math.round(Number(r.max_qty ?? 100) || 100)),
-        default_qty: Math.max(0, Math.round(Number(r.default_qty ?? 1) || 1)),
+        default_qty: Math.max(0, Math.round(Number.isFinite(Number(r.default_qty ?? 1)) ? Number(r.default_qty ?? 1) : 1)),
         included_by_default: Boolean(r.included_by_default),
       });
     }
@@ -135,7 +60,7 @@ export function computeEstimatorTotals(
   annualDiscountPct = 15,
 ): ComputedEstimatorResult {
   const pkgMap = new Map(packages.map((p) => [p.id, p]));
-  const safeDiscountPct = Math.max(0, Math.min(40, Math.round(annualDiscountPct)));
+  const safeDiscountPct = annualDiscount(annualDiscountPct);
   const discountBps = billingCycle === 'annual' ? safeDiscountPct * 100 : 0;
 
   let monthlyRecurringCents = 0;

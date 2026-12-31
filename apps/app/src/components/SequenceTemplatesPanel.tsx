@@ -1,9 +1,15 @@
 'use client';
 
+import { enrollmentStyles } from './sequence-enrollments';
+
+import { Popover, PopoverTrigger, PopoverContent, DataTable, Disclosure, Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, SidePanel } from '@archwayai/ui/ui';
+import { SettingsLoading } from './SettingsRows';
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { ChevronDown, ChevronUp, ListOrdered, Mail, Pause, Play, Plus, RefreshCw, Square, StepForward, Trash2, ListPlus } from 'lucide-react';
+import { CrmSelect } from './CrmSelect';
 import { slugify } from '@archwayai/crm-contracts';
-import { formatHumanLabel } from '@/lib/format';
+import { deliveryError, sequenceAdvanceHold, unconfirmedEmail } from '@/lib/delivery';
+import { useDraftNavigation } from '@/lib/draft-navigation';
+import { formatBookingSlot, formatShortDate, formatHumanLabel } from '@/lib/format';
 
 export interface SequenceStepDraft {
   /** NaN while the field is empty. */
@@ -22,9 +28,9 @@ interface EmailTrackingStat {
   clicks: number;
   replies: number;
   bounces: number;
-  open_rate_pct: number;
-  click_rate_pct: number;
-  reply_rate_pct: number;
+  open_rate_pct: number | null;
+  click_rate_pct: number | null;
+  reply_rate_pct: number | null;
 }
 
 export interface SequenceDraft {
@@ -44,24 +50,25 @@ interface SequenceTemplate {
   steps_json: Array<SequenceStepDraft & { step_number: number }>;
   stop_on_reply: boolean;
   stop_on_deal_close: boolean;
-  metrics?: { enrolled: number; active: number; replied: number; opted_out: number; reply_rate_bps: number };
+  metrics?: { enrolled: number; active: number; replied: number; opted_out: number; reply_rate_bps: number | null };
 }
 
 type LoadState = { status: 'loading' } | { status: 'error' } | { status: 'ready'; templates: SequenceTemplate[] };
 
 const MAX_STEPS = 10;
-const VARIABLES = ['{{first_name}}', '{{company_name}}', '{{company}}', '{{title}}'];
+const VARIABLES = ['{{first_name}}', '{{company_name}}', '{{last_name}}', '{{full_name}}', '{{email}}'];
 
 const SAMPLE_RECIPIENT = {
   full_name: 'Maya Chen',
   first_name: 'Maya',
+  last_name: 'Chen',
   company: 'Northstar Roasters',
   company_name: 'Northstar Roasters',
   title: 'VP of Wholesale Buying',
-  email: 'maya@northstarroasters.com',
+  email: 'maya@example.com',
 } as const;
 
-const TOKEN_PATTERN = /(\{\{\s*(?:first_name|company_name|company|title)\s*\}\})/gi;
+const TOKEN_PATTERN = /(\{\{\s*(?:first_name|company_name|last_name|full_name|email)\s*\}\})/gi;
 
 function renderInterpolatedText(template: string, emptyFallback: string): ReactNode {
   if (!template.trim()) {
@@ -69,9 +76,9 @@ function renderInterpolatedText(template: string, emptyFallback: string): ReactN
   }
   const parts = template.split(TOKEN_PATTERN);
   return parts.map((part, idx) => {
-    const match = /^\{\{\s*(first_name|company_name|company|title)\s*\}\}$/i.exec(part);
+    const match = /^\{\{\s*(first_name|company_name|last_name|full_name|email)\s*\}\}$/i.exec(part);
     if (!match) return <span key={idx}>{part}</span>;
-    const key = match[1]!.toLowerCase() as 'first_name' | 'company_name' | 'company' | 'title';
+    const key = match[1]!.toLowerCase() as keyof typeof SAMPLE_RECIPIENT;
     const value = SAMPLE_RECIPIENT[key];
     return (
       <span
@@ -94,8 +101,13 @@ function renderInterpolatedText(template: string, emptyFallback: string): ReactN
 
 function formatWaitConnector(delayDays: number): string {
   const safe = Number.isFinite(delayDays) && delayDays >= 0 ? Math.trunc(delayDays) : 0;
-  if (safe === 0) return 'Wait 0 days, same day';
+  if (safe === 0) return 'Wait 0 days · Same day';
   return `Wait ${safe} ${safe === 1 ? 'day' : 'days'}`;
+}
+
+function stepTitle(subject: string) {
+  return subject.trim().replace(TOKEN_PATTERN, token =>
+    '[' + formatHumanLabel(token.slice(2, -2).trim()) + ']') || 'Untitled subject';
 }
 
 function SequenceTimelineStepper({
@@ -104,7 +116,7 @@ function SequenceTimelineStepper({
   onSelect,
   stepHasError,
 }: {
-  steps: ReadonlyArray<{ delay_days: number; subject: string }>;
+  steps: ReadonlyArray<{ delay_days: number; subject: string; body_template?: string }>;
   activeIndex: number;
   onSelect: (index: number) => void;
   stepHasError?: (index: number) => boolean;
@@ -114,12 +126,12 @@ function SequenceTimelineStepper({
       {steps.map((step, idx) => {
         const isActive = idx === activeIndex;
         const hasError = stepHasError ? stepHasError(idx) : false;
-        const title = step.subject.trim() || 'Untitled subject';
+        const title = stepTitle(step.subject);
         return (
           <div key={idx}>
             {idx > 0 && (
               <div className="crm-seq-wait" aria-hidden="true">
-                <span>⏱ {formatWaitConnector(step.delay_days)}</span>
+                <span>{formatWaitConnector(step.delay_days)}</span>
               </div>
             )}
             <button
@@ -132,24 +144,24 @@ function SequenceTimelineStepper({
               onClick={() => onSelect(idx)}
             >
               <span
-                className="crm-pastel-tag crm-num"
-                data-tone={hasError ? 'rose' : isActive ? 'blue' : 'slate'}
-                style={{ flexShrink: 0, fontWeight: 600 }}
+                className="crm-num"
+                style={{ flexShrink: 0, fontWeight: 400, color: hasError ? 'var(--ds-danger)' : undefined }}
               >
                 {idx + 1}
               </span>
               <span style={{ display: 'grid', gap: '0.125rem', minWidth: 0, flex: 1 }}>
                 <span
                   style={{
-                    fontWeight: isActive ? 600 : 500,
+                    fontWeight: 500,
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  Step {idx + 1}: {title}
+                  {title}
+                  {step.body_template && <small style={{display:"block",overflow:"hidden",textOverflow:"ellipsis",fontWeight:400}}>{step.body_template}</small>}
                 </span>
-                <span className="crm-dim" style={{ fontSize: '0.6875rem' }}>
+                <span className="crm-dim" style={{ fontSize: '0.8125rem' }}>
                   {describeDelay(Number.isFinite(step.delay_days) ? step.delay_days : 0, idx === 0)}
                 </span>
               </span>
@@ -179,9 +191,7 @@ function RecipientPreviewCard({
   return (
     <div
       style={{
-        border: '1px solid var(--ds-line)',
-        borderRadius: 'var(--ds-radius-md)',
-        backgroundColor: 'var(--ds-card)',
+
         overflow: 'hidden',
         display: 'grid',
       }}
@@ -196,7 +206,7 @@ function RecipientPreviewCard({
           gap: '0.5rem',
           padding: '0.625rem 0.875rem',
           borderBottom: '1px solid var(--ds-line)',
-          backgroundColor: 'var(--ds-subtle)',
+
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
@@ -212,16 +222,16 @@ function RecipientPreviewCard({
           </span>
           <div style={{ display: 'grid', minWidth: 0 }}>
             <span style={{ fontSize: '0.8125rem', fontWeight: 600 }}>
-              {SAMPLE_RECIPIENT.full_name}, {SAMPLE_RECIPIENT.company}
+              {SAMPLE_RECIPIENT.full_name} · {SAMPLE_RECIPIENT.company}
             </span>
-            <span className="crm-dim" style={{ fontSize: '0.6875rem' }}>
-              {SAMPLE_RECIPIENT.title}, {SAMPLE_RECIPIENT.email}
+            <span className="crm-dim" style={{ fontSize: '0.8125rem' }}>
+              {SAMPLE_RECIPIENT.title} · {SAMPLE_RECIPIENT.email}
             </span>
           </div>
         </div>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', flexWrap: 'wrap' }}>
-          <span className="crm-pastel-tag" data-tone="emerald">
-            Recipient Preview
+          <span className="crm-muted">
+            Sample recipient preview
           </span>
           {hasVariantB && (
             <>
@@ -248,7 +258,7 @@ function RecipientPreviewCard({
 
       <div style={{ padding: '0.875rem', display: 'grid', gap: '0.625rem', minWidth: 0 }}>
         <div style={{ display: 'grid', gap: '0.1875rem', paddingBottom: '0.625rem', borderBottom: '1px solid var(--ds-line)' }}>
-          <span className="crm-kpi-label">Step {stepNumber} subject</span>
+          <span className="crm-kpi-label">Subject · Step {stepNumber}</span>
           <div style={{ fontSize: '0.875rem', fontWeight: 600, overflowWrap: 'anywhere' }}>
             {renderInterpolatedText(subjectText, 'Enter a subject line to preview...')}
           </div>
@@ -262,7 +272,7 @@ function RecipientPreviewCard({
             color: 'var(--ds-foreground)',
           }}
         >
-          {renderInterpolatedText(bodyText, 'Write a message body using {{first_name}}, {{company}}, or {{title}} to preview live personalization...')}
+          {renderInterpolatedText(bodyText, 'Write a message to see how it looks for this sample contact.')}
         </div>
       </div>
     </div>
@@ -304,7 +314,7 @@ export const VERTICAL_SEQUENCE_PRESETS: ReadonlyArray<{
     id: 'saas_demo',
     label: 'SaaS Demo Follow-Up (A/B)',
     defaultName: 'SaaS Demo Follow-Up',
-    description: '3-step SaaS inbound demo conversion cadence with A/B subject tests. Auto-pauses on reply or booked call.',
+    description: '3-step SaaS inbound demo conversion sequence with A/B subject tests.',
     steps: [
       {
         delay_days: 0,
@@ -359,7 +369,7 @@ export const VERTICAL_SEQUENCE_PRESETS: ReadonlyArray<{
     id: 'stalled_reengage',
     label: 'Stalled Deal Re-Engage',
     defaultName: 'Stalled Deal Re-Engagement',
-    description: 'Gentle 3-step revival cadence for post-demo deals that went quiet.',
+    description: 'Gentle 3-step revival sequence for post-demo deals that went quiet.',
     steps: [
       {
         delay_days: 0,
@@ -447,6 +457,12 @@ const blankDraft = (): BuilderDraft => ({
   steps: [keyed({ delay_days: 0, subject: '', body_template: '' })],
 });
 
+function sequenceValues(draft: BuilderDraft) {
+  return JSON.stringify({...draft, steps: draft.steps.map(({key, ...step}) => step)});
+}
+
+export const deliveryRules = "A reply, an opt-out or a closed deal stops the sequence. A stopped run cannot be resumed. The run pauses until someone resumes it for an existing customer, when the latest ticket in the past 30 days is open and high priority or urgent, or while sending is off. Only the daily limit makes it wait 12 hours.";
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init).catch(() => null);
   if (!res) throw new Error('Could not reach the CRM. Check your connection and try again.');
@@ -474,9 +490,23 @@ interface CadenceRunItem {
   status: string;
   current_step?: number;
   current_step_idx?: number;
-  steps_json?: Array<{ subject?: string }>;
+  company_name?: string | null;
+  steps_json?: Array<{ subject?: string; body_text?: string; delay_hours?: number; requires_approval?: boolean }>;
+  next_run_at?: string | null;
   stopped_reason?: string | null;
   stop_reason?: string | null;
+}
+
+export function previewSequenceText(text: string, run: Pick<CadenceRunItem, 'first_name'|'last_name'|'company_name'|'person_email'>) {
+  const first = run.first_name?.trim() || 'there';
+  const values: Record<string, string> = {
+    first_name: first,
+    last_name: run.last_name?.trim() || '',
+    full_name: [run.first_name, run.last_name].filter(Boolean).join(' ').trim() || first,
+    company_name: run.company_name?.trim() || (run.company_name === undefined ? '[Company unavailable]' : 'your team'),
+    email: run.person_email || '[Email unavailable]',
+  };
+  return text.replace(TOKEN_PATTERN, token => values[token.slice(2, -2).trim().toLowerCase()] ?? token);
 }
 
 interface CadenceHealthView {
@@ -487,7 +517,7 @@ interface CadenceHealthView {
   stopped_deal_closed: number;
   stopped_consent: number;
   completed: number;
-  reply_pause_rate_pct: number;
+  reply_pause_rate_pct: number | null;
 }
 
 interface RotationMailboxView {
@@ -499,31 +529,62 @@ interface RotationMailboxView {
   sent_today?: number;
 }
 
+function nextStepTime(iso: string) {
+  const {day,time} = formatBookingSlot(iso);
+  return <time dateTime={iso} title={day+" · "+time+" UTC"}>{formatShortDate(iso)}</time>;
+}
+
 function ActiveCadenceRotationPanel({
+  options,
+  onRead,
+  sequence,
   onChanged,
   onRunsLoaded,
   refreshSignal = 0,
 }: {
+  options: ReactNode;
+  onRead: (runs: CadenceRunItem[] | null) => void;
+  sequence?: SequenceTemplate;
   onChanged?: () => void;
   onRunsLoaded?: (count: number) => void;
   refreshSignal?: number;
 }) {
+  const [review, setReview] = useState<{ id: string; action: 'advance' | 'cancel' | 'preview' } | null>(null);
+  const [showAll, setShowAll] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [uncertain, setUncertain] = useState<Record<string, 'refresh' | 'history' | undefined>>({});
   const [runs, setRuns] = useState<CadenceRunItem[]>([]);
   const [health, setHealth] = useState<CadenceHealthView | null>(null);
   const [mailboxes, setMailboxes] = useState<RotationMailboxView[]>([]);
   const [loadingRuns, setLoadingRuns] = useState(true);
+  const runRead = useRef(0);
   const [busyRunId, setBusyRunId] = useState<string | null>(null);
   const [runNotice, setRunNotice] = useState<string | null>(null);
 
   const loadRunsAndMailboxes = useCallback(async () => {
+    setReview(null);
+    const request = ++runRead.current;
     setLoadingRuns(true);
+    onRead(null);
     try {
       const [cadRes, mbRes] = await Promise.all([
         fetch('/api/crm/cadences').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/mailboxes').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
+      if (request !== runRead.current) return;
+      const unavailable = !Array.isArray(cadRes?.runs) || !Array.isArray(mbRes?.mailboxes);
+      setFailed(unavailable);
+      if (unavailable) return;
       const nextRuns = Array.isArray(cadRes?.runs) ? (cadRes.runs as CadenceRunItem[]) : [];
       setRuns(nextRuns);
+      setUncertain(previous => {
+        const updated = { ...previous };
+        for (const run of nextRuns) {
+          if (updated[run.id] === 'refresh') updated[run.id] = 'history';
+        }
+        return updated;
+      });
+      onRead(nextRuns);
       onRunsLoaded?.(nextRuns.length);
       if (cadRes?.health) {
         setHealth(cadRes.health as CadenceHealthView);
@@ -538,20 +599,21 @@ function ActiveCadenceRotationPanel({
           stopped_deal_closed: nextRuns.filter((r) => r.status === 'stopped_deal_closed').length,
           stopped_consent: nextRuns.filter((r) => r.status === 'stopped_consent').length,
           completed: nextRuns.filter((r) => r.status === 'completed').length,
-          reply_pause_rate_pct: nextRuns.length > 0 ? Math.round((stoppedReply / nextRuns.length) * 1000) / 10 : 0,
+          reply_pause_rate_pct: nextRuns.length > 0 ? Math.round((stoppedReply / nextRuns.length) * 1000) / 10 : null,
         });
       }
       setMailboxes(Array.isArray(mbRes?.mailboxes) ? (mbRes.mailboxes as RotationMailboxView[]) : []);
     } finally {
-      setLoadingRuns(false);
+      if (request === runRead.current) setLoadingRuns(false);
     }
-  }, [onRunsLoaded]);
+  }, [onRunsLoaded, onRead]);
 
   useEffect(() => {
     void loadRunsAndMailboxes();
   }, [loadRunsAndMailboxes, refreshSignal]);
 
   const actOnRun = async (runId: string, action: 'pause' | 'resume' | 'advance' | 'cancel') => {
+    if (action === 'advance' && uncertain[runId]) return;
     setBusyRunId(`${runId}:${action}`);
     setRunNotice(null);
     try {
@@ -560,249 +622,266 @@ function ActiveCadenceRotationPanel({
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({}),
       });
-      if (res.ok) {
-        setRunNotice(
-          action === 'pause'
-            ? 'Paused sequence run.'
-            : action === 'resume'
-              ? 'Resumed sequence run.'
-              : action === 'advance'
-                ? 'Evaluated and advanced sequence step.'
-                : 'Cancelled sequence run.',
-        );
-        await loadRunsAndMailboxes();
-        onChanged?.();
+      const result = await res.json();
+      if (!res.ok || !result.ok || (action === 'advance' && !result.outcome)) {
+        throw new Error(deliveryError(res.status, result.error?.message));
       }
+      setRunNotice(action === 'advance' ? formatHumanLabel(result.outcome) : 'Request accepted. Check the updated status below.');
+      await loadRunsAndMailboxes();
+      onChanged?.();
+    } catch (error) {
+      if (action === 'advance' && (!(error instanceof Error) || error.message === unconfirmedEmail || error instanceof SyntaxError || error instanceof TypeError)) {
+        // A read started before the unconfirmed result cannot verify what happened.
+        runRead.current++;
+        setLoadingRuns(false);
+        setUncertain(prev => ({ ...prev, [runId]: 'refresh' }));
+      } else setRunNotice('Could not confirm this change. Refresh and check the status.');
     } finally {
       setBusyRunId(null);
     }
   };
 
+  const visibleRuns = sequence && !showAll
+    ? runs.filter(run => run.cadence_slug === sequence.slug)
+    : runs;
   const activeMailboxes = mailboxes.filter((m) => (m.status ?? 'active') === 'active');
-  const remainingDailyCap = activeMailboxes.reduce(
+  const capKnown = activeMailboxes.every(m => m.daily_send_cap != null && m.sent_today != null);
+  const remainingDailyCap = capKnown ? activeMailboxes.reduce(
     (sum, m) => sum + Math.max(0, Number(m.daily_send_cap ?? 100) - Number(m.sent_today ?? 0)),
     0,
-  );
+  ) : 'Unknown';
   const mailboxById = new Map(mailboxes.map((m) => [m.id, m.email_address]));
 
   return (
-    <div
-      style={{
-        display: 'grid',
-        gridTemplateColumns: 'minmax(0, 1fr)',
-        gap: '0.625rem',
-        padding: '0.875rem',
-        borderRadius: 'var(--ds-radius-sm)',
-        border: '1px solid var(--ds-line)',
-        backgroundColor: 'var(--ds-subtle)',
-      }}
-    >
-      <div style={{ ...ROW, justifyContent: 'space-between', alignItems: 'flex-start' }}>
-        <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0, flex: '1 1 24rem' }}>
-          <div style={ROW}>
-            <strong style={{ fontSize: '0.875rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-              <Mail size={14} style={{ color: 'var(--ds-brand)' }} />
-              <span>Active Sequence Runs &amp; Multi-Inbox Rotation</span>
-            </strong>
-            <span className="crm-pill crm-pill-ok" style={{ fontSize: '0.75rem' }}>
-              Customer &amp; Support Guard
-            </span>
-          </div>
-          <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
-            Round-robins outbound steps across connected work mailboxes with automatic stop on reply, opt-out, deal close, existing-customer conversion, and critical Helpdesk escalations.
-          </span>
-        </div>
-        <button
-          type="button"
-          className="crm-btn crm-btn-sm"
-          style={{ flexShrink: 0 }}
-          disabled={loadingRuns}
-          onClick={() => void loadRunsAndMailboxes()}
-        >
-          <RefreshCw size={12} /> {loadingRuns ? 'Refreshing...' : 'Refresh Runs'}
-        </button>
-      </div>
-
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr))', gap: '0.5rem' }}>
-        <div style={{ padding: '0.625rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-card)', display: 'grid', gap: '0.125rem' }}>
-          <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Active Runs</span>
-          <strong className="crm-num" style={{ fontSize: '1rem' }}>{health?.active ?? 0}</strong>
-        </div>
-        <div style={{ padding: '0.625rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-card)', display: 'grid', gap: '0.125rem' }}>
-          <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Auto-Paused on Reply</span>
-          <strong className="crm-num" style={{ fontSize: '1rem', color: 'var(--ds-success)' }}>{health?.stopped_reply ?? 0}</strong>
-        </div>
-        <div style={{ padding: '0.625rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-card)', display: 'grid', gap: '0.125rem' }}>
-          <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Reply Pause Rate</span>
-          <strong className="crm-num" style={{ fontSize: '1rem' }}>{health?.reply_pause_rate_pct ?? 0}%</strong>
-        </div>
-        <div style={{ padding: '0.625rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-card)', display: 'grid', gap: '0.125rem' }}>
-          <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Sender Pool Headroom</span>
-          <strong className="crm-num" style={{ fontSize: '1rem', color: 'var(--ds-brand)' }}>
-            {remainingDailyCap}{' '}
-            <span style={{ fontSize: '0.75rem', fontWeight: 500 }}>
-              ({activeMailboxes.length} {activeMailboxes.length === 1 ? 'inbox' : 'inboxes'})
-            </span>
-          </strong>
-        </div>
-      </div>
-
-      {activeMailboxes.length > 0 && (
-        <div style={ROW}>
-          {activeMailboxes.slice(0, 6).map((mb) => (
-            <span key={mb.id} className="crm-pill crm-num" style={{ fontSize: '0.75rem' }}>
-              {mb.email_address}, {Number(mb.sent_today ?? 0)}/{Number(mb.daily_send_cap ?? 100)}
-            </span>
-          ))}
-        </div>
-      )}
-
+    <div className="crm-setting-stack">
+      {failed && <p role="alert">Could not load sequences or mailboxes. Refresh to try again.</p>}
       {runNotice && (
-        <div className="crm-subtle-banner" role="status" style={{ backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}>
+        <div className="crm-subtle-banner" role="status" >
           <span>{runNotice}</span>
         </div>
       )}
 
-      {runs.length === 0 ? (
+      {failed || loadingRuns ? null : visibleRuns.length === 0 ? (
         <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
-          No contacts enrolled in sequences yet. Select contacts on People Directory or enroll below to start rotating sends.
+          No people in this selection. Choose Add a contact to start.
         </p>
       ) : (
-        <div style={{ display: 'grid', gap: '0.375rem' }}>
-          {runs.slice(0, 8).map((run) => {
+        <div className={showAll?'crm-enrollment-cards':'crm-enrollment-list'}>
+          {!showAll && <div className="crm-enrollment-head"><span>Person</span><span>Next step</span><span>When</span></div>}
+          {visibleRuns.map((run) => {
             const stepCount = Array.isArray(run.steps_json) ? run.steps_json.length : 0;
             const curStep = Number(run.current_step ?? run.current_step_idx ?? 0) + 1;
             const contactLabel =
-              [run.first_name, run.last_name].filter(Boolean).join(' ').trim() || run.person_email || run.person_id;
-            const senderEmail = mailboxById.get(run.mailbox_id);
+              [run.first_name, run.last_name].filter(Boolean).join(' ').trim() || run.person_email || 'Unnamed contact';
+            const senderEmail = mailboxById.get(run.mailbox_id)?.trim();
+            const advanceHold = sequenceAdvanceHold(run.status, senderEmail, run.steps_json?.[curStep - 1]);
+            const advanceDisabled = busyRunId !== null || advanceHold !== null || Boolean(uncertain[run.id]);
+            const subject = previewSequenceText(run.steps_json?.[curStep - 1]?.subject || '', run);
+            const name = sequence?.slug === run.cadence_slug ? sequence.name : formatHumanLabel(run.cadence_slug);
             const reason = run.stopped_reason ?? run.stop_reason;
-            const pillClass =
-              run.status === 'stopped_reply'
-                ? 'crm-pill crm-pill-ok'
-                : run.status === 'active'
-                  ? 'crm-pill crm-pill-agent'
-                  : run.status === 'paused'
-                    ? 'crm-pill crm-pill-warn'
-                    : 'crm-pill';
+
             const reasonLower = (reason ?? '').toLowerCase();
-            const statusText =
+            const statusText = run.status === 'cancelled' ? 'Stopped' :
               run.status === 'stopped_reply'
-                ? 'Auto-Paused on Reply'
+                ? 'Stopped'
                 : run.status === 'stopped_deal_closed'
-                  ? 'Stopped, deal closed'
+                  ? 'Stopped · Deal Closed'
                   : run.status === 'stopped_consent'
-                    ? 'Stopped, opt-out'
+                    ? 'Stopped · Opt-Out'
                     : run.status === 'paused' && reasonLower.includes('existing customer')
-                      ? 'Paused, existing customer'
+                      ? 'Paused · Existing Customer'
                       : run.status === 'paused' && reasonLower.includes('support escalation')
-                        ? 'Paused, support escalation'
+                        ? 'Paused · Support Escalation'
                         : run.status === 'paused' && reasonLower.includes('outbound interlock')
-                          ? 'Paused, outbound interlock'
+                          ? 'Paused · Sending off'
                           : formatHumanLabel(run.status);
 
+            const stopped = run.status.startsWith('stopped') || run.status==='cancelled';
+            const preview = <button type="button" onClick={()=>setReview({id:run.id,action:'preview'})}>Preview</button>;
+            const advance = <button type="button" disabled={advanceDisabled}
+              onClick={()=>setReview({id:run.id,action:'advance'})}>Advance</button>;
+            const stop = <Button variant="secondary" disabled={busyRunId!==null}
+              onClick={()=>setReview({id:run.id,action:'cancel'})}>Stop</Button>;
+            const actions = <>
+              {run.status==='active' && <>
+                {showAll ? <details className="crm-more">
+                  <summary className="crm-btn">Advance ⌄</summary>
+                  <div className="crm-menu-popover">{advance}{stop}</div>
+                </details> : advance}
+                <button type="button" disabled={busyRunId!==null} onClick={()=>void actOnRun(run.id,'pause')}>Pause</button>
+              </>}
+              {run.status==='paused' && <button type="button" disabled={busyRunId!==null}
+                onClick={()=>void actOnRun(run.id,'resume')}>Resume</button>}
+              {showAll && run.status==='paused' && stop}
+            </>;
+            const why = reasonLower.includes('inbound reply') ? 'They replied.' : reason?.replaceAll('_',' ');
             return (
-              <div
-                key={run.id}
-                style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '0.5rem',
-                  padding: '0.5625rem 0.75rem',
-                  borderRadius: '8px',
-                  border: '1px solid var(--ds-line)',
-                  backgroundColor: 'var(--ds-card)',
-                }}
-              >
-                <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0, flex: '1 1 16rem' }}>
-                  <div style={ROW}>
-                    <strong style={{ fontSize: '0.8125rem' }}>{contactLabel}</strong>
-                    <span className={pillClass}>{statusText}</span>
-                    <span className="crm-pill crm-mono">{run.cadence_slug}</span>
+              <div key={run.id} className="crm-enrollment-wrap">
+                {showAll && <h4>{run.status==='active'?'Running':statusText}</h4>}
+                <div className="crm-enrollment">
+                <div>
+                  <details className="crm-more">
+                    <summary className="crm-role-name" aria-label={'Actions for '+contactLabel}>
+                      {!showAll && <span className="crm-brand-avatar" aria-hidden="true">{[run.first_name?.[0],run.last_name?.[0]].join('')}</span>}
+                      <span>{contactLabel}</span>
+                      <small>{[run.company_name,showAll && name].filter(Boolean).join(' · ')}</small>
+                    </summary>
+                    <div className="crm-menu-popover" onClick={e=>{if((e.target as HTMLElement).closest('button'))e.currentTarget.closest('details')?.removeAttribute('open')}}>
+                      <span>{run.person_email || 'Not known'}</span>
+                      {run.next_run_at && <span>{formatBookingSlot(run.next_run_at).day} · {formatBookingSlot(run.next_run_at).time} UTC</span>}
+                      <span>From {senderEmail || 'Not known'}</span>
+                      <span>{stepCount ? `Step ${Math.min(curStep,stepCount)} of ${stepCount}` : 'Step unavailable'}</span>
+                      {preview}
+                      {!showAll && actions}
+                    </div>
+                  </details>
+                  {!showAll && why && <small>{why}</small>}
+                </div>
+                <div>{showAll && <small>Next email</small>}
+                  <span>{run.status==='active' || run.status==='paused' ? subject || 'Subject unavailable' : 'None'}</span>
+                </div>
+                <div>{showAll && <small>Scheduled</small>}
+                  <span>{run.status==='active' ? run.next_run_at ? nextStepTime(run.next_run_at) : 'Not known' : run.status==='paused' && showAll ? 'On hold' : statusText}</span>
+                </div>
+                {showAll && <div><small>From</small><span>{senderEmail || 'Not known'}</span></div>}
+                {showAll && (why || stopped) && <small>{why} {stopped && 'Start a new enrollment to send again.'}</small>}
+                {(run.status==='active' || run.status==='paused') && <div className="crm-enrollment-actions">{showAll ? actions : stop}</div>}
+                </div>
+                {run.status === 'active' && advanceHold && <p className="crm-dim">{advanceHold}</p>}
+                {uncertain[run.id] && <div className="crm-email-retry">
+                  <p role="alert">{unconfirmedEmail} The sequence may have moved to another step.</p>
+                  <div className="crm-panel-buttons">
+                    {run.person_id && <a target="_blank" rel="noopener noreferrer"
+                      href={'/records/person/' + encodeURIComponent(run.person_id)}>Check history</a>}
+                    {uncertain[run.id] === 'refresh' ?
+                      <Button type="button" variant="secondary" disabled={busyRunId !== null}
+                        onClick={() => void loadRunsAndMailboxes()}>Refresh people</Button> :
+                      <Button type="button" variant="secondary" disabled={busyRunId !== null}
+                        onClick={() => setUncertain(prev => ({ ...prev, [run.id]: undefined }))}>I checked history</Button>}
                   </div>
-                  <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
-                    Step {Math.min(curStep, Math.max(1, stepCount))} of {Math.max(1, stepCount)}
-                    {senderEmail ? `, via ${senderEmail}` : ''}
-                    {reason ? `, ${reason}` : ''}
-                  </span>
-                </div>
-                <div style={ROW}>
-                  {run.status === 'active' && (
-                    <>
-                      <button
-                        type="button"
-                        className="crm-btn crm-btn-sm"
-                        disabled={busyRunId !== null}
-                        onClick={() => void actOnRun(run.id, 'advance')}
-                      >
-                        <StepForward size={12} /> Advance
-                      </button>
-                      <button
-                        type="button"
-                        className="crm-btn crm-btn-sm"
-                        disabled={busyRunId !== null}
-                        onClick={() => void actOnRun(run.id, 'pause')}
-                      >
-                        <Pause size={12} /> Pause
-                      </button>
-                    </>
-                  )}
-                  {run.status === 'paused' && (
-                    <button
-                      type="button"
-                      className="crm-btn crm-btn-sm"
-                      disabled={busyRunId !== null}
-                      onClick={() => void actOnRun(run.id, 'resume')}
-                    >
-                      <Play size={12} /> Resume
-                    </button>
-                  )}
-                  {(run.status === 'active' || run.status === 'paused') && (
-                    <button
-                      type="button"
-                      className="crm-btn crm-btn-ghost crm-btn-sm"
-                      disabled={busyRunId !== null}
-                      onClick={() => void actOnRun(run.id, 'cancel')}
-                    >
-                      <Square size={11} /> Stop
-                    </button>
-                  )}
-                </div>
+                </div>}
+                {review?.id === run.id && (review.action === 'preview' ?
+                  <SidePanel footer={<Button variant="secondary" onClick={()=>setReview(null)}>Back</Button>} title={`Preview ${name} for ${contactLabel}`} onClose={() => setReview(null)}>
+                    <dl className="crm-plain-facts"><dt>Recipient</dt><dd>{run.person_email || contactLabel}</dd><dt>From</dt><dd>{senderEmail || "Not known"}</dd></dl>
+                    <table className="crm-table">
+                      <thead><tr><th>Email</th><th>When</th><th>Approval</th></tr></thead>
+                      <tbody>{run.steps_json?.map((step, i) => <tr key={i}>
+                        <td>{previewSequenceText(step.subject || 'Subject unavailable', run)}</td>
+                        <td>{step.delay_hours == null ? '—' : !step.delay_hours ? (i===0?'Day 0':'Same day') :
+                          step.delay_hours % 24 ? step.delay_hours + ' hours' : step.delay_hours / 24 + ' days later'}</td>
+                        <td>{step.requires_approval === true ? 'Required' : step.requires_approval === false ? 'Not required' : 'Automatic by default'}</td>
+                      </tr>)}</tbody>
+                    </table>
+                    {run.steps_json?.map((step, i) => <div key={i}>
+                      <strong>{i===0?"First email":"Email "+(i+1)}</strong>
+                      <p style={{whiteSpace:'pre-wrap', overflowWrap:'anywhere'}}>{previewSequenceText(step.body_text || 'Message unavailable', run)}</p>
+                    </div>)}
+                    <p>{deliveryRules}</p>
+                  </SidePanel> :
+                  <Dialog open onOpenChange={open => { if (!open) setReview(null); }}>
+                    <DialogContent>
+                      <DialogHeader>
+                        <DialogTitle>{review.action === 'advance' ? 'Advance ' + contactLabel + '’s sequence?' : 'Stop ' + contactLabel + '’s enrollment?'}</DialogTitle>
+                        <DialogDescription>{review.action === 'advance' ?
+                          'This can send step ' + curStep + ', “' + (subject || 'Next step') + '”, now. ' + deliveryRules :
+                          name + ' stops for this contact. This enrollment cannot be resumed.'}</DialogDescription>
+                      </DialogHeader>
+                      <dl className="crm-plain-facts">
+                        <dt>Sequence</dt><dd>{name}</dd>
+                        <dt>From</dt><dd>{senderEmail || 'Not known'}</dd>
+                        <dt>Contact</dt><dd>{run.person_email || contactLabel}</dd>
+                      </dl>
+                      <DialogFooter>
+                        <Button variant="secondary" onClick={() => setReview(null)}>Cancel</Button>
+                        <Button variant={review.action === 'advance' ? 'ink' : 'danger'}
+                          disabled={review.action === 'advance' ? advanceDisabled : busyRunId !== null}
+                          onClick={() => {
+                            if (review.action === 'preview') return;
+                            setReview(null);
+                            void actOnRun(run.id, review.action);
+                          }}>{review.action === 'advance' ? 'Advance sequence' : 'Stop enrollment'}</Button>
+                      </DialogFooter>
+                    </DialogContent>
+                  </Dialog>)}
               </div>
             );
           })}
         </div>
       )}
+      <details className="crm-sequence-options">
+        <summary>More</summary>
+        <div className="crm-setting-stack">
+          {options}
+            {sequence && <button type="button" className="crm-btn crm-btn-sm" onClick={event=>{setShowAll(!showAll);event.currentTarget.closest("details")?.removeAttribute("open")}}>
+              {showAll ? 'Show this sequence' : 'Show all sequences'}
+            </button>}
+        <button
+          type="button"
+          className="crm-btn crm-btn-sm"
+          style={{ flexShrink: 0 }}
+          disabled={loadingRuns || busyRunId !== null}
+          onClick={() => void loadRunsAndMailboxes()}
+        >
+           {loadingRuns ? 'Refreshing...' : 'Refresh people'}
+        </button>
+          <p>{deliveryRules} Pause holds one contact until resumed. Stop ends their remaining steps.
+            Changing or deleting a template leaves enrolled contacts on their original steps.</p>
+      {health && !failed && <p className="crm-dim">Across all sequences · Latest {runs.length} enrollments · {health.active} active · {health.stopped_reply} stopped on reply ({health.reply_pause_rate_pct == null ? 'Rate unavailable' : health.reply_pause_rate_pct + '%'}) · {remainingDailyCap} daily sends left across {activeMailboxes.length} mailboxes</p>}
+
+      {activeMailboxes.length > 0 && (
+        <div style={ROW}>
+          {activeMailboxes.slice(0, 6).map((mb) => (
+            <span key={mb.id} className="crm-pill crm-mono" style={{ fontSize: '0.75rem' }}>
+              {mb.email_address} · {mb.sent_today ?? 'Unknown'}/{mb.daily_send_cap ?? 'Unknown'}
+            </span>
+          ))}
+        </div>
+      )}
+
+        </div>
+      </details>
     </div>
   );
 }
 
 /** `onEnrolled` runs after a sequence is saved, so the host can refresh what reps can enroll into. */
 export function SequenceTemplatesPanel({
+  mailboxTools,
+  enrolling = false,
+  editor,
   onEnrolled,
   onRunsLoaded,
   refreshSignal = 0,
 }: {
+  mailboxTools?: ReactNode;
+  enrolling?: boolean;
+  editor?: {open: boolean; setOpen: (open: boolean) => void};
   onEnrolled?: () => void;
   onRunsLoaded?: (count: number) => void;
   refreshSignal?: number;
 }) {
   const [state, setState] = useState<LoadState>({ status: 'loading' });
-  const [builderOpen, setBuilderOpen] = useState(false);
+  const [edit, setEdit] = useState<{template: SequenceTemplate; append: boolean} | null>(null);
+  const [localOpen, setLocalOpen] = useState(false);
+  const builderOpen = editor?.open ?? localOpen;
+  const setBuilderOpen = editor?.setOpen ?? setLocalOpen;
   const [notice, setNotice] = useState<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
+  const [deleteReview, setDeleteReview] = useState<SequenceTemplate | null>(null);
+  const [loadedRuns, setLoadedRuns] = useState<CadenceRunItem[] | null>(null);
   const [deletingSlug, setDeletingSlug] = useState<string | null>(null);
   const [trackingStats, setTrackingStats] = useState<EmailTrackingStat[] | null>(null);
   const [loadingStats, setLoadingStats] = useState(false);
 
   const loadTrackingStats = async () => {
     setLoadingStats(true);
+    setFailure(null);
     try {
       const json = await requestJson<{ stats?: EmailTrackingStat[] }>('/api/crm/email-tracking/stats');
       setTrackingStats(Array.isArray(json.stats) ? json.stats : []);
     } catch {
-      setTrackingStats([]);
+      setFailure('Could not load opens and clicks. Try again.');
+      setTrackingStats(null);
     } finally {
       setLoadingStats(false);
     }
@@ -822,7 +901,7 @@ export function SequenceTemplatesPanel({
   }, [load]);
 
   const handleDelete = async (template: SequenceTemplate) => {
-    if (!window.confirm(`Delete the "${template.name}" sequence? People already enrolled keep their remaining steps.`)) return;
+    setDeleteReview(null);
     setDeletingSlug(template.slug);
     setFailure(null);
     setNotice(null);
@@ -842,29 +921,25 @@ export function SequenceTemplatesPanel({
   };
 
   const templates = state.status === 'ready' ? state.templates : [];
-
+  const [selectedSlug, selectSequence] = useState('');
+  const current = templates.find(t => t.slug === selectedSlug) ?? templates[0];
   return (
-    <section className="crm-card" aria-label="Sequence templates" aria-busy={state.status === 'loading'}>
-      <div style={{ ...ROW, justifyContent: 'space-between' }}>
-        <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-          <ListOrdered size={16} /> Sequence Templates
-        </h2>
+    <section className="crm-runs" aria-label="Sequence templates" aria-busy={state.status === 'loading'}>
+      {enrolling && state.status === 'ready' && templates.length > 0 &&
+        <DataTable label="Sequences" rows={templates} rowId={row => row.slug} columns={[
+          {id:'sequence', label:'Sequence', phone:'primary', cell:row => row.name,
+            detail:row => sequenceDuration(row, true)},
+          {id:'active', label:'Active', phone:'state', align:'right', cell:row => row.metrics?.active ?? '—'},
+        ]}/>}
+      <div hidden={enrolling}>
         <div style={ROW}>
           <button
             type="button"
             className="crm-btn crm-btn-sm"
-            disabled={loadingStats}
-            onClick={() => void loadTrackingStats()}
+            hidden={!!editor} aria-expanded={builderOpen}
+            onClick={() => setBuilderOpen(!builderOpen)}
           >
-            <RefreshCw size={12} /> {loadingStats ? 'Loading stats...' : 'A/B Open & Click Stats'}
-          </button>
-          <button
-            type="button"
-            className="crm-btn crm-btn-sm"
-            aria-expanded={builderOpen}
-            onClick={() => setBuilderOpen((open) => !open)}
-          >
-            {builderOpen ? <ChevronUp size={12} /> : <Plus size={12} />} New Sequence Template
+            {builderOpen ? 'Close editor' : 'New sequence'}
           </button>
         </div>
       </div>
@@ -880,21 +955,23 @@ export function SequenceTemplatesPanel({
         </div>
       )}
 
-      {trackingStats && (
+      {trackingStats && <SidePanel title="Email activity" onClose={()=>setTrackingStats(null)}
+        footer={<Button variant="secondary" onClick={()=>setTrackingStats(null)}>Close</Button>}>
         <div style={{ padding: '0.625rem 0.75rem', border: '1px solid var(--ds-line)', borderRadius: '0.5rem', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.375rem' }}>
-          <div style={{ fontSize: '0.75rem', fontWeight: 600 }}>Opt-In A/B Email Engagement Stats</div>
+          <div style={{ fontSize: '0.75rem', fontWeight: 600 }}>Opens and clicks by template</div>
+          <p>Tracking applies to opted-in mailboxes. An open is a signal. It can come from an email preview or scanner and does not confirm anyone read the message.</p>
           {trackingStats.length === 0 ? (
             <span className="crm-dim" style={{ fontSize: '0.75rem' }}>No tracked open or click events recorded yet. Enable opt-in tracking on a connected mailbox to measure A/B lift.</span>
           ) : (
-            <div className="crm-table-wrap">
+            <div className="crm-table-wrap" style={{overflowX:"auto"}}>
               <table className="crm-table">
                 <thead>
                   <tr>
                     <th>Template</th>
                     <th>Variant</th>
                     <th style={{ textAlign: 'right' }}>Sent</th>
-                    <th style={{ textAlign: 'right' }}>Open %</th>
-                    <th style={{ textAlign: 'right' }}>Click %</th>
+                    <th style={{ textAlign: 'right' }}>Opens</th>
+                    <th style={{ textAlign: 'right' }}>Clicks</th>
                     <th style={{ textAlign: 'right' }}>Reply %</th>
                     <th style={{ textAlign: 'right' }}>Bounces</th>
                   </tr>
@@ -902,12 +979,12 @@ export function SequenceTemplatesPanel({
                 <tbody>
                   {trackingStats.map((st) => (
                     <tr key={`${st.template_slug}:${st.variant_key}`}>
-                      <td className="crm-mono">{st.template_slug}</td>
+                      <td >{templates.find(t=>t.slug===st.template_slug)?.name ?? formatHumanLabel(st.template_slug)}</td>
                       <td><span className="crm-pill">{st.variant_key}</span></td>
                       <td className="crm-num" style={{ textAlign: 'right' }}>{st.sent}</td>
-                      <td className="crm-num" style={{ textAlign: 'right' }}>{st.open_rate_pct}%</td>
-                      <td className="crm-num" style={{ textAlign: 'right' }}>{st.click_rate_pct}%</td>
-                      <td className="crm-num" style={{ textAlign: 'right' }}>{st.reply_rate_pct}%</td>
+                      <td className="crm-num" style={{ textAlign: 'right' }}>{st.opens ?? '—'} · {st.open_rate_pct == null ? '—' : st.open_rate_pct + '%'}</td>
+                      <td className="crm-num" style={{ textAlign: 'right' }}>{st.clicks ?? '—'} · {st.click_rate_pct == null ? '—' : st.click_rate_pct + '%'}</td>
+                      <td className="crm-num" style={{ textAlign: 'right' }}>{st.reply_rate_pct == null ? '—' : st.reply_rate_pct + '%'}</td>
                       <td className="crm-num" style={{ textAlign: 'right' }}>{st.bounces}</td>
                     </tr>
                   ))}
@@ -916,11 +993,20 @@ export function SequenceTemplatesPanel({
             </div>
           )}
         </div>
-      )}
+      </SidePanel>}
 
       {/* Hidden rather than unmounted, so collapsing the builder keeps the draft. */}
+      {edit && <SequenceBuilder open editing={edit.template} append={edit.append} existingSlugs={[]}
+        onClose={() => setEdit(null)} onSaved={name => {
+          setEdit(null);
+          setNotice('Saved "' + name + '".');
+          void load();
+          onEnrolled?.();
+        }} />}
       <div hidden={!builderOpen}>
         <SequenceBuilder
+          open={builderOpen}
+          onClose={() => setBuilderOpen(false)}
           existingSlugs={templates.map((t) => t.slug)}
           onSaved={(name) => {
             setBuilderOpen(false);
@@ -932,18 +1018,16 @@ export function SequenceTemplatesPanel({
         />
       </div>
 
-      <ActiveCadenceRotationPanel onChanged={onEnrolled} onRunsLoaded={onRunsLoaded} refreshSignal={refreshSignal} />
+
 
       {state.status === 'loading' && (
-        <p className="crm-muted" style={{ margin: 0 }}>
-          Loading sequences...
-        </p>
+        <SettingsLoading label="Sequences" />
       )}
       {state.status === 'error' && (
         <div className="crm-subtle-banner" role="alert">
           <span>Could not load sequence templates.</span>
           <button type="button" className="crm-btn crm-btn-sm" onClick={() => void load()}>
-            <RefreshCw size={11} /> Retry
+             Try again
           </button>
         </div>
       )}
@@ -952,18 +1036,48 @@ export function SequenceTemplatesPanel({
           No sequences yet. Create one to reuse the same follow-up steps across deals.
         </p>
       )}
-      {templates.length > 0 && (
-        <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'grid', gap: '0.875rem' }}>
-          {templates.map((template) => (
-            <SequenceTemplateItem
-              key={template.slug}
-              template={template}
-              deleting={deletingSlug === template.slug}
-              onDelete={() => void handleDelete(template)}
-            />
-          ))}
-        </ul>
-      )}
+      <style>{enrollmentStyles}</style>
+      <div hidden={enrolling} className={current && !enrolling ? "crm-sequences" : undefined}>
+        {current && <div><div className="crm-card">
+          <div style={{display:'flex',justifyContent:'space-between',padding:'.7rem'}}><span>Sequence</span><span>Active</span></div>
+          {templates.map(t => <button key={t.slug} type="button" aria-pressed={t === current}
+            onClick={()=>selectSequence(t.slug)}><span style={{float:'right'}}>{t.metrics?.active ?? '—'}</span>{t.name}<small className="crm-help" style={{display:'block'}}>{sequenceDuration(t, true)}</small></button>)}
+          </div><p className="crm-dim" style={{padding:'.75rem'}}>A reply, an opt-out or a closed deal stops the sequence.</p>
+        </div>}
+        <section className="crm-runs">{current && <ul className="crm-card" style={{margin:0,listStyle:'none'}}>
+          <SequenceTemplateItem key={current.slug} template={current} deleting={deletingSlug===current.slug}
+            onEdit={append => setEdit({template:current, append})} />
+        </ul>}
+      <Dialog open={!!deleteReview} onOpenChange={open => {if (!open) setDeleteReview(null);}}>
+        {deleteReview && <DialogContent>
+          <DialogTitle>Delete {deleteReview.name}?</DialogTitle>
+          <dl className="crm-plain-facts">
+            <dt>Steps</dt><dd>{sequenceDuration(deleteReview)}</dd>
+            {deleteReview.metrics?.active != null
+              ? <><dt>Active enrollments</dt><dd>{deleteReview.metrics.active}</dd></>
+              : <><dt>Active in loaded enrollments</dt><dd>{loadedRuns?.filter(r => r.cadence_slug === deleteReview.slug && r.status === 'active').length ?? 'Not known'}</dd></>}
+          </dl>
+          <DialogDescription className="text-[13px]">People already enrolled keep their steps. This deletion cannot be undone.</DialogDescription>
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setDeleteReview(null)}>Cancel</Button>
+            <Button variant="danger" disabled={!!deletingSlug} onClick={() => void handleDelete(deleteReview)}>Delete sequence</Button>
+          </DialogFooter>
+        </DialogContent>}
+      </Dialog>
+      <ActiveCadenceRotationPanel options={<>
+        {mailboxTools}
+          <button
+            type="button"
+            className="crm-btn crm-btn-sm"
+            disabled={loadingStats}
+            onClick={() => void loadTrackingStats()}
+          >
+             {loadingStats ? 'Loading stats...' : 'Opens and clicks'}
+          </button>
+        {current && <Button variant="secondary" disabled={!!deletingSlug} onClick={()=>setDeleteReview(current)}>Delete {current.name}</Button>}
+      </>} onRead={setLoadedRuns} sequence={current} onChanged={onEnrolled} onRunsLoaded={onRunsLoaded} refreshSignal={refreshSignal} />
+        </section>
+      </div>
     </section>
   );
 }
@@ -971,112 +1085,101 @@ export function SequenceTemplatesPanel({
 function SequenceTemplateItem({
   template,
   deleting,
-  onDelete,
+  onEdit,
 }: {
   template: SequenceTemplate;
   deleting: boolean;
-  onDelete: () => void;
+  onEdit: (append: boolean) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [previewOpen,setPreviewOpen] = useState(false);
   const [selectedStepIdx, setSelectedStepIdx] = useState(0);
   const stepsId = useId();
   const { metrics, steps_json: steps } = template;
   const safeIdx = Math.min(selectedStepIdx, Math.max(0, steps.length - 1));
   const activeStep = steps[safeIdx];
   const stats: Array<[string, string]> = [
-    ['Enrolled', String(metrics?.enrolled ?? 0)],
-    ['Active', String(metrics?.active ?? 0)],
-    ['Replied', String(metrics?.replied ?? 0)],
-    ['Opted Out', String(metrics?.opted_out ?? 0)],
-    ['Reply %', `${((metrics?.reply_rate_bps ?? 0) / 100).toFixed(1)}%`],
+    ['Enrolled', String(metrics?.enrolled ?? '—')],
+    ['Active', String(metrics?.active ?? '—')],
+    ['Replied', String(metrics?.replied ?? '—')],
+    ['Opted Out', String(metrics?.opted_out ?? '—')],
+    ['Reply %', metrics?.reply_rate_bps==null?'—':`${(metrics.reply_rate_bps / 100).toFixed(1)}%`],
   ];
 
   return (
-    <li style={{ display: 'grid', gap: '0.625rem', minWidth: 0, paddingTop: '0.875rem', borderTop: '1px solid var(--ds-line)' }}>
-      <div style={ROW}>
-        <strong style={{ fontSize: '0.875rem', overflowWrap: 'anywhere' }}>{template.name}</strong>
-        <span className="crm-pill">
-          {steps.length} step{steps.length === 1 ? '' : 's'}
-        </span>
-        {template.stop_on_reply && <span className="crm-pill crm-pill-ok">Stop on Reply</span>}
-        {template.stop_on_deal_close && <span className="crm-pill">Stop on Deal Close</span>}
-        {template.status !== 'active' && (
-          <span className="crm-pill crm-pill-warn">{formatHumanLabel(template.status)}</span>
-        )}
-      </div>
-      <span className="crm-dim crm-mono" style={{ overflowWrap: 'anywhere' }}>{template.slug}</span>
-      {template.description && (
-        <span className="crm-muted" style={{ fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>{template.description}</span>
-      )}
-
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(5rem, 1fr))', gap: '0.75rem' }}>
-        {stats.map(([label, value]) => (
-          <div key={label} style={{ display: 'grid', gap: '0.125rem', minWidth: 0 }}>
-            <span className="crm-kpi-label">{label}</span>
-            <span className="crm-kpi-value" style={{ fontSize: '1rem' }}>{value}</span>
-          </div>
-        ))}
-      </div>
-
-      <div style={ROW}>
-        <button
-          type="button"
-          className="crm-btn crm-btn-ghost crm-btn-sm"
-          aria-expanded={expanded}
-          aria-controls={stepsId}
-          onClick={() => setExpanded((open) => !open)}
-        >
-          {expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />} {expanded ? 'Hide Steps' : 'Expand Steps'}
+    <li className="crm-runs crm-sequence-summary">
+      <div style={{...ROW,justifyContent:'space-between',borderBottom:'1px solid var(--ds-line)',paddingBottom:12}}>
+        <button className="crm-role-name" type="button" onClick={()=>setPreviewOpen(true)}>
+          <span>{template.name}</span><small style={{display:"block",textAlign:"left"}}>Sent from the selected mailbox</small>
         </button>
-        <button
-          type="button"
-          className="crm-btn crm-btn-ghost crm-btn-sm"
-          style={{ color: 'var(--ds-danger)' }}
-          aria-label={`Delete ${template.name}`}
-          disabled={deleting}
-          onClick={onDelete}
-        >
-          <Trash2 size={12} /> {deleting ? 'Deleting...' : 'Delete'}
-        </button>
+        {template.status!=='active' && <span>{formatHumanLabel(template.status)}</span>}
+        <Button variant="secondary" disabled={deleting} onClick={()=>onEdit(false)}>Edit</Button>
       </div>
-
-      <div id={stepsId} hidden={!expanded}>
-        {steps.length > 0 && activeStep && (
-          <div className="crm-seq-split" style={{ paddingTop: '0.375rem' }}>
-            <SequenceTimelineStepper
-              steps={steps}
-              activeIndex={safeIdx}
-              onSelect={setSelectedStepIdx}
-            />
-            <div style={{ display: 'grid', gap: '0.625rem', minWidth: 0 }}>
-              <RecipientPreviewCard key={activeStep.step_number} stepNumber={activeStep.step_number} step={activeStep} />
-            </div>
-          </div>
-        )}
+      <div id={stepsId}>
+        {steps.length>0 && <SequenceTimelineStepper steps={steps} activeIndex={safeIdx}
+          onSelect={index=>{setSelectedStepIdx(index);setPreviewOpen(true)}}/>}
+        {steps.length<MAX_STEPS && <Button variant="ghost" disabled={deleting} onClick={()=>onEdit(true)}>+ Add step</Button>}
       </div>
+      {previewOpen && <SidePanel title={template.name} onClose={()=>setPreviewOpen(false)}>
+        <div className="crm-setting-stack">
+          {template.description && <p>{template.description}</p>}
+          {metrics && <small>{stats.map(([label,value])=>label+' '+value).join(' · ')}</small>}
+          <span>Short name · {template.slug}</span>
+          {template.stop_on_reply && <span>Stops on reply</span>}
+          {template.stop_on_deal_close && <span>Stops when the deal closes</span>}
+          {activeStep && <RecipientPreviewCard key={activeStep.step_number} stepNumber={activeStep.step_number} step={activeStep}/>}
+        </div>
+      </SidePanel>}
     </li>
   );
 }
 
+function sequenceDuration(template: SequenceTemplate, includeUnit = false) {
+  const count = template.steps_json.length;
+  const days = template.steps_json.reduce((total, step) => total + step.delay_days, 0);
+  const unit = includeUnit ? (count === 1 ? ' email' : ' emails') : '';
+  return count + unit + (days ? ' over ' + days + (days === 1 ? ' day' : ' days') : '');
+}
+
 function describeDelay(days: number, first: boolean): string {
-  if (days === 0) return first ? 'Sends on enrollment' : 'Same day as the previous step';
-  return `${days} day${days === 1 ? '' : 's'} after ${first ? 'enrollment' : 'the previous step'}`;
+  if (days === 0) return first ? 'Day 0' : 'Same day';
+  return `After ${days} ${first ? '' : 'more '}day${days===1?'':'s'}`;
 }
 
 function Labeled({ label, error, children }: { label: string; error?: string; children: ReactNode }) {
   return (
     <label style={{ display: 'grid', alignContent: 'start', gap: '0.25rem', minWidth: 0 }}>
-      <span className="crm-kpi-label">{label}</span>
+      <span className="crm-form-label">{label}</span>
       {children}
       {error && <span style={{ color: 'var(--ds-danger)', fontSize: '0.75rem' }}>{error}</span>}
     </label>
   );
 }
 
-function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; onSaved: (name: string) => void }) {
-  const [draft, setDraft] = useState<BuilderDraft>(blankDraft);
-  const [activeStepIdx, setActiveStepIdx] = useState(0);
-  const [slugEdited, setSlugEdited] = useState(false);
+function draftFromTemplate(template: SequenceTemplate): BuilderDraft {
+  return {
+    slug: template.slug, name: template.name, description: template.description ?? '',
+    stop_on_reply: template.stop_on_reply, stop_on_deal_close: template.stop_on_deal_close,
+    steps: template.steps_json.map(keyed),
+  };
+}
+
+function SequenceBuilder({ existingSlugs, onSaved, open, onClose, editing, append }: {
+  open: boolean;
+  onClose: () => void;
+  existingSlugs: string[];
+  onSaved: (name: string) => void;
+  editing?: SequenceTemplate;
+  append?: boolean;
+}) {
+  const [original] = useState(() => editing ? draftFromTemplate(editing) : blankDraft());
+  const [draft, setDraft] = useState<BuilderDraft>(() => append ? {
+    ...original, steps: [...original.steps, keyed({ delay_days: 3, subject: '', body_template: '' })],
+  } : original);
+  const dirty = sequenceValues(draft) !== sequenceValues(original);
+  useDraftNavigation(dirty);
+  const [activeStepIdx, setActiveStepIdx] = useState(append ? original.steps.length : 0);
+  const [slugEdited, setSlugEdited] = useState(!!editing);
+  const formId = useId();
   const [showErrors, setShowErrors] = useState(false);
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
@@ -1091,9 +1194,11 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
   const updateStep = (key: number, patch: Partial<SequenceStepDraft>) =>
     setDraft((prev) => ({ ...prev, steps: prev.steps.map((s) => (s.key === key ? { ...s, ...patch } : s)) }));
 
+  const [presetId,setPresetId] = useState('');
   const loadPreset = () => {
     const hasText = draft.steps.some((s) => s.subject.trim() || s.body_template.trim());
     if (hasText && !window.confirm('Replace your current steps with the 3-step preset?')) return;
+    setPresetId("starter");
     update({ steps: STARTER_B2B_SEQUENCE_STEPS.map(keyed) });
     setActiveStepIdx(0);
     if (!draft.name.trim()) rename('3-Step B2B Follow-Up');
@@ -1102,6 +1207,7 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
   const loadVerticalPreset = (preset: (typeof VERTICAL_SEQUENCE_PRESETS)[number]) => {
     const hasText = draft.steps.some((s) => s.subject.trim() || s.body_template.trim());
     if (hasText && !window.confirm(`Replace your current steps with "${preset.defaultName}"?`)) return;
+    setPresetId(preset.id);
     update({
       steps: preset.steps.map(keyed),
       description: preset.description,
@@ -1118,7 +1224,8 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
 
   const removeStep = (key: number) => {
     update({ steps: draft.steps.filter((s) => s.key !== key) });
-    setActiveStepIdx((idx) => Math.max(0, Math.min(idx, draft.steps.length - 2)));
+    const removed = draft.steps.findIndex(step => step.key === key);
+    setActiveStepIdx(idx => Math.min(idx > removed ? idx - 1 : idx, draft.steps.length - 2));
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -1135,8 +1242,17 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
       if (firstBadStep >= 0) setActiveStepIdx(firstBadStep);
       return;
     }
+    if (editing && !window.confirm('Save changes to ' + editing.name + '? New enrollments will use these steps. People already enrolled keep their remaining steps.')) return;
     setSaving(true);
     try {
+      if (editing) {
+        const {templates} = await requestJson<{templates: SequenceTemplate[]}>('/api/crm/sequence-templates');
+        const latest = templates.find(row => row.slug === editing.slug);
+        if (!latest || sequenceValues(draftFromTemplate(latest)) !== sequenceValues(original)) {
+          setFailure('This sequence changed or was removed. Refresh and review it before saving.');
+          return;
+        }
+      }
       const name = draft.name.trim();
       await requestJson('/api/crm/sequence-templates', {
         method: 'POST',
@@ -1172,31 +1288,14 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
   const stepHasError = (idx: number) =>
     Boolean(errors[`steps.${idx}.delay_days`] || errors[`steps.${idx}.subject`] || errors[`steps.${idx}.body_template`]);
 
-  return (
+  const form = (
     <form
-      onSubmit={handleSubmit}
+      id={formId} onSubmit={handleSubmit}
       noValidate
-      aria-label="New sequence template"
-      style={{ display: 'grid', gap: '0.875rem', minWidth: 0, paddingTop: '0.875rem', borderTop: '1px solid var(--ds-line)' }}
+      aria-label={editing ? 'Edit sequence template' : 'New sequence template'}
+      className="crm-sequence-editor"
+      style={{ display: 'grid', gap: '0.625rem', minWidth: 0 }}
     >
-      <div style={{ ...ROW, gap: '0.375rem' }}>
-        <button type="button" className="crm-btn crm-btn-sm" disabled={saving} onClick={loadPreset}>
-          <ListPlus size={12} /> Load 3-Step B2B Follow-Up Preset
-        </button>
-        {VERTICAL_SEQUENCE_PRESETS.map((preset) => (
-          <button
-            key={preset.id}
-            type="button"
-            className="crm-btn crm-btn-ghost crm-btn-sm"
-            disabled={saving}
-            onClick={() => loadVerticalPreset(preset)}
-          >
-            <ListPlus size={12} /> {preset.label}
-          </button>
-        ))}
-      </div>
-
-      <div style={FIELD_GRID}>
         <Labeled label="Name" error={errors.name}>
           <input
             className="crm-input"
@@ -1206,70 +1305,79 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
             onChange={(e) => rename(e.target.value)}
           />
         </Labeled>
-        <Labeled label="Slug" error={errors.slug}>
-          <input
-            className="crm-input crm-mono"
-            style={FULL_WIDTH}
-            value={draft.slug}
-            aria-invalid={Boolean(errors.slug)}
-            onChange={(e) => {
-              setSlugEdited(e.target.value !== '');
-              update({ slug: e.target.value });
-            }}
-          />
-        </Labeled>
-      </div>
-      <Labeled label="Description (optional)" error={errors.description}>
-        <input
-          className="crm-input"
-          style={FULL_WIDTH}
-          value={draft.description}
-          aria-invalid={Boolean(errors.description)}
-          onChange={(e) => update({ description: e.target.value })}
-        />
-      </Labeled>
-
-      <div style={{ ...ROW, gap: '0.5rem 1.25rem', fontSize: '0.8125rem' }}>
+        <div style={{display:"flex",alignItems:"center",gap:8}}><CrmSelect prefix="Start from" ariaLabel="Start from" value={presetId} disabled={saving}
+            options={[{value:'',label:editing?.name || 'Current steps'},{value:'starter',label:'Three follow-up emails'},
+              ...VERTICAL_SEQUENCE_PRESETS.map(p=>({value:p.id,label:p.label}))]}
+            onChange={value=>{
+              if (value==='starter') loadPreset();
+              else {
+                const preset=VERTICAL_SEQUENCE_PRESETS.find(p=>p.id===value);
+                if (preset) loadVerticalPreset(preset);
+                else setPresetId('');
+              }
+            }}/>
+        </div>
+      <div style={{ display:'grid', gap: '0.5rem', fontSize: '0.875rem' }}>
         <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-          <input type="checkbox" checked={draft.stop_on_reply} onChange={(e) => update({ stop_on_reply: e.target.checked })} />
-          Stop on reply
+          <Checkbox checked={draft.stop_on_reply} onCheckedChange={checked => update({ stop_on_reply: checked === true })} />
+          Stop when they reply
         </label>
         <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-          <input
-            type="checkbox"
+          <Checkbox
             checked={draft.stop_on_deal_close}
-            onChange={(e) => update({ stop_on_deal_close: e.target.checked })}
+            onCheckedChange={checked => update({ stop_on_deal_close: checked === true })}
           />
           Stop on deal close
         </label>
-        <span className="crm-pill crm-pill-ok" style={{ fontSize: '0.75rem' }}>
-          Auto-pauses on booked meeting
+        <span className="crm-dim">
+          Emails send automatically by default. To require approval for individual steps, choose them in Inbox when enrolling a contact. Mailbox limits still apply.
         </span>
       </div>
 
-      <div className="crm-seq-split">
-        <div style={{ display: 'grid', gap: '0.625rem', alignContent: 'start', minWidth: 0 }}>
-          <SequenceTimelineStepper
-            steps={draft.steps}
-            activeIndex={safeActiveIdx}
-            onSelect={setActiveStepIdx}
-            stepHasError={stepHasError}
-          />
+      <div className="crm-setting-stack">
+        <div className="crm-setting-stack">
+          <div className="crm-enrollment-steps"><table className="crm-table crm-sequence-steps" aria-label="Sequence steps">
+            <thead><tr><th style={{width:"56%"}}>Step</th><th style={{width:"18%"}}>Wait</th><th>Approval</th></tr></thead>
+            <tbody>{draft.steps.map((step,index)=><tr key={step.key}>
+              <td><div style={{display:"flex", alignItems:"center", justifyContent:"space-between"}}>
+                <button type="button" aria-pressed={safeActiveIdx===index}
+                  onClick={()=>setActiveStepIdx(index)}>
+                  {stepTitle(step.subject)}
+                  {stepHasError(index) && <span style={{color:'var(--ds-danger)'}}> · Check fields</span>}
+                </button>
+                {draft.steps.length > 1 && <Popover>
+                  <PopoverTrigger asChild>
+                    <Button type="button" variant="ghost" size="sm" aria-label={`Actions for step ${index + 1}`}>…</Button>
+                  </PopoverTrigger>
+                  <PopoverContent className="crm-view-options">
+                    <Button type="button" variant="ghost" aria-label={`Remove step ${index + 1}`}
+                      onClick={() => removeStep(step.key)}>Remove step</Button>
+                  </PopoverContent>
+                </Popover>}
+              </div></td>
+              <td><label style={{display:"flex",gap:3}}>{step.delay_days===0 && 'Day'}<input type="number" min={0} max={90} step={1} aria-label={'Wait in days for step '+(index+1)}
+                style={{width:step.delay_days>=10?"2.3ch":"1.3ch",padding:0,minWidth:0,appearance:"textfield"}} placeholder="Days"
+                value={Number.isFinite(step.delay_days)?step.delay_days:''}
+                aria-invalid={!!errors[`steps.${index}.delay_days`]}
+                onChange={event=>updateStep(step.key,{delay_days:event.target.valueAsNumber})}/>{step.delay_days>0 && (step.delay_days===1?"day":"days")}</label>
+                {errors[`steps.${index}.delay_days`] && <small role="alert">{errors[`steps.${index}.delay_days`]}</small>}</td>
+              <td>Automatic by default</td>
+            </tr>)}</tbody>
+          </table></div>
           <button
             type="button"
             className="crm-btn crm-btn-sm"
-            style={{ justifySelf: 'start' }}
+            style={{ width:'100%', color:'var(--ds-muted)' }}
             disabled={saving || draft.steps.length >= MAX_STEPS}
             onClick={addStep}
           >
-            <Plus size={13} /> Add Step
+             Add step
           </button>
         </div>
 
         <div style={{ display: 'grid', gap: '0.75rem', minWidth: 0 }}>
           {activeStep && (
             <>
-              <RecipientPreviewCard key={activeStep.key} stepNumber={safeActiveIdx + 1} step={activeStep} />
               <StepEditor
                 key={activeStep.key}
                 number={safeActiveIdx + 1}
@@ -1280,8 +1388,33 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
                   body_template: errors[`steps.${safeActiveIdx}.body_template`],
                 }}
                 onChange={(patch) => updateStep(activeStep.key, patch)}
-                onRemove={draft.steps.length > 1 ? () => removeStep(activeStep.key) : undefined}
-              />
+                invalidOptions={!!(errors.slug || errors.description)}
+              >
+
+                <Labeled label="Slug" error={errors.slug}>
+                  <input
+                    className="crm-input crm-mono"
+                    style={FULL_WIDTH}
+                    readOnly={!!editing} value={draft.slug}
+                    aria-invalid={Boolean(errors.slug)}
+                    onChange={(e) => {
+                      setSlugEdited(e.target.value !== '');
+                      update({ slug: e.target.value });
+                    }}
+                  />
+                </Labeled>
+                <Labeled label="Description (optional)" error={errors.description}>
+                  <input
+                    className="crm-input"
+                    style={FULL_WIDTH}
+                    value={draft.description}
+                    aria-invalid={Boolean(errors.description)}
+                    onChange={(e) => update({ description: e.target.value })}
+                  />
+                </Labeled>
+
+                <RecipientPreviewCard key={activeStep.key} stepNumber={safeActiveIdx+1} step={activeStep}/>
+              </StepEditor>
             </>
           )}
         </div>
@@ -1293,27 +1426,31 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
         </div>
       )}
 
-      <div style={ROW}>
-        <button type="submit" className="crm-btn crm-btn-primary" disabled={saving}>
-          {saving ? 'Saving...' : 'Save Sequence'}
-        </button>
-      </div>
+      {!open && <button type="submit" className="crm-btn" disabled={saving}>Save sequence</button>}
     </form>
   );
+  const close = () => {
+    if (!saving && (!editing || !dirty || window.confirm('Discard your unsaved changes?'))) onClose();
+  };
+  return open ? <SidePanel title={editing ? 'Edit ' + editing.name : 'New sequence'} onClose={close} footer={<div className="crm-panel-buttons">
+    <Button variant="ink" type="submit" form={formId} disabled={saving}>{saving?'Saving…':'Save sequence'}</Button>
+    <Button variant="secondary" onClick={close} disabled={saving}>Cancel</Button>
+  </div>}>{form}</SidePanel> : form;
 }
 
 function StepEditor({
+  children, invalidOptions,
   number,
   step,
   errors,
   onChange,
-  onRemove,
 }: {
+  children: ReactNode;
+  invalidOptions: boolean;
   number: number;
   step: SequenceStepDraft;
   errors: Partial<Record<keyof SequenceStepDraft, string>>;
   onChange: (patch: Partial<SequenceStepDraft>) => void;
-  onRemove?: () => void;
 }) {
   const bodyRef = useRef<HTMLTextAreaElement>(null);
 
@@ -1330,33 +1467,9 @@ function StepEditor({
   };
 
   return (
-    <fieldset
-      style={{
-        display: 'grid',
-        gap: '0.625rem',
-        minWidth: 0,
-        margin: 0,
-        padding: '0.75rem',
-        border: '1px solid var(--ds-line)',
-        borderRadius: 'var(--ds-radius-md)',
-      }}
-    >
-      <legend style={{ padding: '0 0.25rem', fontSize: '0.8125rem', fontWeight: 600 }}>Step {number}</legend>
-      <div style={{ display: 'grid', gridTemplateColumns: '5.5rem minmax(0, 1fr)', gap: '0.625rem' }}>
-        <Labeled label="Delay days" error={errors.delay_days}>
-          <input
-            type="number"
-            min={0}
-            max={90}
-            step={1}
-            className="crm-input"
-            style={FULL_WIDTH}
-            value={Number.isNaN(step.delay_days) ? '' : step.delay_days}
-            aria-invalid={Boolean(errors.delay_days)}
-            onChange={(e) => onChange({ delay_days: e.target.valueAsNumber })}
-          />
-        </Labeled>
-        <Labeled label="Subject" error={errors.subject}>
+    <fieldset className="crm-setting-stack" style={{border:0,padding:0,margin:0,minWidth:0}} aria-label={'Step '+number}>
+      <div className="crm-setting-stack">
+        <Labeled label="Email subject" error={errors.subject}>
           <input
             className="crm-input"
             style={FULL_WIDTH}
@@ -1366,7 +1479,7 @@ function StepEditor({
           />
         </Labeled>
       </div>
-      <Labeled label="Body template" error={errors.body_template}>
+      <Labeled label="Email body" error={errors.body_template}>
         <textarea
           ref={bodyRef}
           className="crm-textarea"
@@ -1377,49 +1490,41 @@ function StepEditor({
           onChange={(e) => onChange({ body_template: e.target.value })}
         />
       </Labeled>
-      <details style={{ fontSize: '0.75rem' }}>
-        <summary className="crm-dim" style={{ cursor: 'pointer' }}>Optional A/B Test Variant B</summary>
-        <div style={{ display: 'grid', gap: '0.5rem', marginTop: '0.5rem' }}>
+      <Labeled label="Alternate subject">
           <input
             className="crm-input"
-            placeholder="Variant B subject line (optional)"
+            aria-label="Alternate subject" placeholder="Alternate subject"
             value={step.variant_b_subject ?? ''}
             onChange={(e) => onChange({ variant_b_subject: e.target.value })}
           />
+      </Labeled>
+      <Labeled label="Alternate body">
           <textarea
             className="crm-textarea"
             rows={3}
-            placeholder="Variant B body template (optional)"
+            aria-label="Alternate body" placeholder="Alternate body"
             value={step.variant_b_body ?? ''}
             onChange={(e) => onChange({ variant_b_body: e.target.value })}
           />
+      </Labeled>
+      <Disclosure summary="For developers" openOnError open={invalidOptions || undefined}>
+        <span>Insert a field</span>
+        <div style={ROW}>
+          {VARIABLES.map((variable) => (
+            <button
+              key={variable}
+              type="button"
+              className="crm-chip crm-mono"
+              style={{ cursor: 'pointer' }}
+              aria-label={`Insert ${variable} into the step ${number} body`}
+              onClick={() => insertVariable(variable)}
+            >
+              {variable}
+            </button>
+          ))}
         </div>
-      </details>
-      <div style={ROW}>
-        {VARIABLES.map((variable) => (
-          <button
-            key={variable}
-            type="button"
-            className="crm-chip crm-mono"
-            style={{ cursor: 'pointer' }}
-            aria-label={`Insert ${variable} into the step ${number} body`}
-            onClick={() => insertVariable(variable)}
-          >
-            {variable}
-          </button>
-        ))}
-        {onRemove && (
-          <button
-            type="button"
-            className="crm-btn crm-btn-ghost crm-btn-sm"
-            style={{ marginLeft: 'auto' }}
-            aria-label={`Remove step ${number}`}
-            onClick={onRemove}
-          >
-            <Trash2 size={12} /> Remove Step
-          </button>
-        )}
-      </div>
+        {children}
+      </Disclosure>
     </fieldset>
   );
 }

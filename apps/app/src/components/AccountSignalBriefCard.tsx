@@ -1,7 +1,9 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, ArrowUpRight, Check, Eye, EyeOff, GitBranch, Lock, RefreshCw } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { Button, Disclosure } from '@archwayai/ui/ui';
+import { AlertTriangle, Check, Eye, EyeOff, GitBranch } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 
 export interface AccountJourneyTouch {
@@ -47,13 +49,20 @@ export interface AccountGtmJourneyPayload {
 export function AccountSignalBriefCard({
   objectSlug,
   recordId,
-  onLanePromoted,
+  onLanePromoted, footer, companyAction, commerce, relationship, refreshCommerce,
 }: {
   objectSlug: string;
   recordId: string;
+  footer?: HTMLDivElement | null;
+  relationship?: React.ReactNode;
+  commerce?: (expanded: boolean, warning?: string) => React.ReactNode;
+  refreshCommerce?: () => void;
+  companyAction?: React.ReactNode;
   onLanePromoted?: (lane: 'HIGH' | 'MID' | 'LOW') => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const [journey, setJourney] = useState<AccountGtmJourneyPayload | null>(null);
+  const [failed, setFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [promoting, setPromoting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -64,6 +73,7 @@ export function AccountSignalBriefCard({
       return;
     }
     setLoading(true);
+    setFailed(false);
     try {
       const res = await fetch(
         `/api/crm/records/${encodeURIComponent(objectSlug)}/${encodeURIComponent(recordId)}/gtm-journey`,
@@ -74,9 +84,9 @@ export function AccountSignalBriefCard({
       } | null;
       if (res.ok && json?.ok && json.journey) {
         setJourney(json.journey);
-      }
+      } else setFailed(true);
     } catch {
-      // Non-blocking inspector widget
+      setFailed(true);
     } finally {
       setLoading(false);
     }
@@ -91,6 +101,7 @@ export function AccountSignalBriefCard({
   }
 
   const handlePromoteHigh = async () => {
+    if (!window.confirm('Move this account to manual outreach? A person will take over follow-up. Review any proposed draft in Today.')) return;
     setPromoting(true);
     setNotice(null);
     try {
@@ -120,14 +131,14 @@ export function AccountSignalBriefCard({
                 previous_motion_lane: prev.motion_lane,
                 motion_lane: 'HIGH',
                 promoted: true,
-                gtm_score: Math.max(prev.gtm_score ?? 0, 90),
+
               }
             : prev,
         );
         setNotice(
           json.proposal_queued
-            ? 'Promoted to HIGH manual lane and queued a human-approval outreach draft on /today.'
-            : 'Promoted to HIGH manual lane.',
+            ? 'Moved to manual outreach. Review the draft on Today.'
+            : 'Moved to manual outreach.',
         );
         onLanePromoted?.('HIGH');
       } else {
@@ -138,106 +149,45 @@ export function AccountSignalBriefCard({
     }
   };
 
+  const warning = journey?.stuck_signal?.replace(/^Repeated (\d+)x views on (.+) without completing step$/, 'Visited $2 $1 times without finishing.');
   return (
     <section
       aria-label="Living Account Journey and Signal Brief"
       style={{ display: 'grid', gap: '0.625rem', minWidth: 0 }}
     >
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.375rem' }}>
-        <h2
-          style={{
-            margin: 0,
-            fontSize: '0.875rem',
-            fontWeight: 600,
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '0.375rem',
-          }}
-        >
-          <GitBranch size={14} />
-          <span>GTM Journey &amp; Signal Brief</span>
-        </h2>
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-          {journey && journey.motion_lane !== 'HIGH' && (
-            <button
-              type="button"
-              className="crm-btn crm-btn-primary crm-btn-sm"
-              disabled={promoting}
-              onClick={() => void handlePromoteHigh()}
-            >
-              <ArrowUpRight size={12} /> {promoting ? 'Promoting...' : 'Promote to HIGH'}
-            </button>
-          )}
-          <button
-            type="button"
-            className="crm-btn crm-btn-sm"
-            aria-label="Refresh GTM journey"
-            disabled={loading}
-            onClick={() => void loadJourney()}
-          >
-            <RefreshCw size={11} />
-          </button>
-        </div>
-      </div>
-
       {notice && (
         <div
           className="crm-subtle-banner"
           role="status"
-          style={{ backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}
         >
           <span>{notice}</span>
         </div>
       )}
 
+      {failed && <p role="alert">Could not refresh signals.</p>}
       {loading && !journey ? (
         <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
-          Loading GTM journey signals...
+          Loading account signals...
         </p>
-      ) : !journey ? (
+      ) : !journey ? failed ? null : (
         <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
-          No GTM routing signals recorded on this record yet.
+          No routing signals recorded on this record yet.
         </p>
       ) : (
         <div style={{ display: 'grid', gap: '0.5rem', minWidth: 0 }}>
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-            <span
-              className={`crm-pill ${
-                journey.motion_lane === 'HIGH'
-                  ? 'crm-pill-brand'
-                  : journey.motion_lane === 'MID'
-                    ? 'crm-pill-agent'
-                    : ''
-              }`}
-            >
-              {journey.motion_lane} Lane
-              {journey.gtm_score !== null ? `, ${journey.gtm_score}/100` : ''}
-            </span>
-            {journey.promoted && (
-              <span className="crm-pill crm-pill-ok">
-                <Check size={10} /> Promoted
-                {journey.previous_motion_lane ? ` from ${journey.previous_motion_lane}` : ''}
-              </span>
-            )}
-            {journey.origin_label && (
-              <span className="crm-pill" title="Immutable first-touch origin bucket">
-                <Lock size={10} /> {journey.origin_label}
-              </span>
-            )}
-            {journey.heard_about_us && (
-              <span className="crm-pill">Dark Social: {journey.heard_about_us}</span>
-            )}
-          </div>
-
-          {journey.stuck_signal && (
-            <div
-              className="crm-subtle-banner"
-              style={{ backgroundColor: 'var(--ds-warning-soft)', color: 'var(--ds-warning)' }}
-            >
-              <AlertTriangle size={13} style={{ flexShrink: 0 }} />
-              <span>{journey.stuck_signal}</span>
-            </div>
-          )}
+          <dl className="crm-plain-facts">
+            <dt>First found through</dt><dd>{journey.origin_label || 'Not known'}</dd>
+            <dt>Follow-up</dt><dd>{journey.motion_lane === 'HIGH' ? 'Manual outreach' :
+              journey.motion_lane === 'MID' ? 'Assisted outreach' : journey.motion_lane === 'LOW' ? 'Nurture' : 'Not known'}</dd>
+            <dt>Pages visited</dt><dd>{journey.viewed_paths.join(', ') || 'Not known'}</dd>
+            <dt>Last visit</dt><dd>{journey.last_seen_at ? formatRelativeTime(journey.last_seen_at) : 'Not known'}</dd>
+          </dl>
+          {expanded && <>
+          {journey.heard_about_us && <p>Heard about us through · {journey.heard_about_us}</p>}
+          <dl className="crm-plain-facts">
+            {journey.gtm_score != null && <><dt>Fit score</dt><dd>{journey.gtm_score} out of 100</dd></>}
+            {journey.promoted && <><dt>Promoted</dt><dd>{journey.previous_motion_lane ? 'From ' + formatHumanLabel(journey.previous_motion_lane.toLowerCase()) : 'Yes'}</dd></>}
+          </dl>
 
           {(journey.viewed_paths.length > 0 || journey.skipped_paths.length > 0) && (
             <div
@@ -247,7 +197,6 @@ export function AccountSignalBriefCard({
                 padding: '0.5rem 0.625rem',
                 borderRadius: '8px',
                 border: '1px solid var(--ds-line)',
-                backgroundColor: 'var(--ds-subtle)',
                 fontSize: '0.75rem',
               }}
             >
@@ -280,7 +229,6 @@ export function AccountSignalBriefCard({
                 padding: '0.5rem 0.625rem',
                 borderRadius: '8px',
                 border: '1px solid var(--ds-line)',
-                backgroundColor: 'var(--ds-subtle)',
                 display: 'grid',
                 gap: '0.1875rem',
                 fontSize: '0.75rem',
@@ -291,7 +239,7 @@ export function AccountSignalBriefCard({
                   <Check size={10} /> {journey.return_stroke.deal_outcome === 'won' ? 'Closed Won' : 'Closed Lost'} Return Stroke
                 </span>
                 {journey.return_stroke.time_in_motion_days !== null && (
-                  <span className="crm-dim crm-num">{journey.return_stroke.time_in_motion_days}d in motion</span>
+                  <span className="crm-dim crm-mono">{journey.return_stroke.time_in_motion_days}d in motion</span>
                 )}
                 {journey.return_stroke.competitor && (
                   <span className="crm-pill">vs. {journey.return_stroke.competitor}</span>
@@ -308,21 +256,35 @@ export function AccountSignalBriefCard({
           {journey.touches.length > 0 && (
             <div style={{ display: 'grid', gap: '0.3125rem' }}>
               <span className="crm-dim" style={{ fontSize: '0.75rem', fontWeight: 600 }}>
-                Multi-Touch Capture Timeline ({journey.capture_event_count} events, {journey.distinct_bucket_count} buckets)
+                Multi-Touch Capture Timeline ({journey.capture_event_count} events · {journey.distinct_bucket_count} buckets)
               </span>
               <ol style={{ margin: 0, paddingLeft: '1rem', display: 'grid', gap: '0.25rem', fontSize: '0.75rem' }}>
                 {journey.touches.slice(-5).map((t, idx) => (
                   <li key={`${t.bucket}:${t.captured_at}:${idx}`}>
-                    <strong>{t.bucket_label}</strong>, {formatHumanLabel(t.event)}
+                    <strong>{t.bucket_label}</strong> · {formatHumanLabel(t.event)}
                     {t.signal_score !== null ? ` (${t.signal_score}/100)` : ''}
-                    <span className="crm-dim">, {formatRelativeTime(t.captured_at)}</span>
+                    <span className="crm-dim"> · {formatRelativeTime(t.captured_at)}</span>
                   </li>
                 ))}
               </ol>
             </div>
           )}
+          </>}
         </div>
       )}
+      {commerce ? commerce(expanded, warning) : warning && <div className="crm-signal-warning" role="alert"><AlertTriangle size={13}/>{warning}</div>}
+      <Button variant="secondary" disabled={loading} onClick={() => {refreshCommerce?.(); void loadJourney();}}>{failed ? 'Try again' : 'Refresh signals'}</Button>
+      {companyAction}
+      {journey && journey.motion_lane !== 'HIGH' && <>
+        <p className="crm-help">Manual outreach moves future follow-up to the owner. Review any proposed draft in Today.</p>
+        {footer && createPortal(
+          <Button variant="ink" disabled={promoting || loading || failed} onClick={() => void handlePromoteHigh()}>
+            {promoting ? 'Promoting...' : 'Review manual outreach'}
+          </Button>, footer)}
+      </>}
+      <Disclosure summary="More" onToggle={event => setExpanded(event.currentTarget.open)}>
+        {expanded && relationship}
+      </Disclosure>
     </section>
   );
 }

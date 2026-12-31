@@ -1,7 +1,10 @@
 'use client';
 
+import { Checkbox, Disclosure } from '@archwayai/ui/ui';
 import { useMemo, useState, type CSSProperties } from 'react';
 import Link from 'next/link';
+import {Button, SidePanel} from '@archwayai/ui/ui';
+
 import type {
   AskArtifactChart,
   AskArtifactTable,
@@ -10,13 +13,8 @@ import type {
 import {
   ArrowDown,
   ArrowUp,
-  ArrowUpDown,
-  BarChart3,
   Check,
-  Database,
   ExternalLink,
-  Table2,
-  Plus,
 } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 import { asObject, asText, crmRequest, errorMessage } from './RevenueAgentDrawer';
@@ -38,6 +36,11 @@ function sanitizeSafeChartHref(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const path = raw.trim();
   if (!path || path.startsWith('//') || /^\/api(\/|$)/i.test(path)) return null;
+  const stage = /^\/deals\?stage=([a-z0-9_-]+)$/.exec(path)?.[1];
+  if (stage && !['null','empty'].includes(stage)) {
+    return '/directory/deal?q=' + encodeURIComponent('status:open stage:' + stage);
+  }
+  if (path.startsWith('/deals?')) return null;
   return SAFE_CHART_HREF_RE.test(path) ? path : null;
 }
 
@@ -145,47 +148,21 @@ export function AskArtifactTableCard({ artifact }: { artifact: AskArtifactTable 
     });
   }, [artifact.columns, artifact.rows, sortDir, sortKey]);
 
+  const stageSummary = artifact.object_slug === 'deal' &&
+    /^title,stage,(days|days_in_stage),owner,amount$/.test(artifact.columns.map(col => col.key).join(','));
   return (
     <section
       className="crm-table-wrap"
       aria-label={artifact.title}
       style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)' }}
     >
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '0.5rem',
-          padding: '0.6875rem 0.9375rem',
-          borderBottom: '1px solid var(--ds-line)',
-          backgroundColor: 'var(--ds-card)',
-        }}
-      >
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
-          <Table2 size={14} aria-hidden="true" style={{ color: 'var(--ds-accent)', flexShrink: 0 }} />
-          <strong style={{ fontSize: '0.8125rem', fontWeight: 600, overflowWrap: 'anywhere' }}>
-            {artifact.title}
-          </strong>
-        </div>
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', flexShrink: 0 }}>
-          {artifact.object_slug && (
-            <span className="crm-pill">{formatHumanLabel(artifact.object_slug)}</span>
-          )}
-          <span className="crm-dim crm-num">
-            {artifact.rows.length} {artifact.rows.length === 1 ? 'row' : 'rows'}
-          </span>
-        </div>
-      </div>
-
       <div style={{ width: '100%', maxWidth: '100%', overflowX: 'auto' }}>
-        <table className="crm-table" style={{ fontSize: '0.8125rem' }}>
+        <table className={stageSummary ? "crm-table crm-stage-summary" : "crm-table"} style={{ fontSize: stageSummary ? '0.875rem' : '0.8125rem' }}>
           <thead>
             <tr>
               {artifact.columns.map((col) => {
                 const isActive = sortKey === col.key;
-                const isNumeric = col.format === 'currency_cents' || col.format === 'number';
+                const isNumeric = col.format === 'currency_cents' || (col.format === 'number' && !['days','days_in_stage'].includes(col.key));
                 return (
                   <th
                     key={col.key}
@@ -201,19 +178,17 @@ export function AskArtifactTableCard({ artifact }: { artifact: AskArtifactTable 
                         justifyContent: isNumeric ? 'flex-end' : 'flex-start',
                         width: '100%',
                         color: isActive ? 'var(--ds-foreground)' : undefined,
-                        fontWeight: isActive ? 600 : 500,
+                        fontWeight: isActive ? 500 : 400,
                       }}
                     >
-                      <span>{col.label}</span>
+                      <span>{artifact.object_slug === 'deal' && ['days','days_in_stage'].includes(col.key) ? 'In this stage' : col.label}</span>
                       {isActive ? (
                         sortDir === 'asc' ? (
                           <ArrowUp size={12} aria-hidden="true" />
                         ) : (
                           <ArrowDown size={12} aria-hidden="true" />
                         )
-                      ) : (
-                        <ArrowUpDown size={11} aria-hidden="true" style={{ opacity: 0.45 }} />
-                      )}
+                      ) : null}
                     </button>
                   </th>
                 );
@@ -234,6 +209,21 @@ export function AskArtifactTableCard({ artifact }: { artifact: AskArtifactTable 
                   <tr key={rowKey}>
                     {artifact.columns.map((col) => {
                       const rawVal = row[col.key];
+                      if (artifact.object_slug === 'deal') {
+                        if (['days','days_in_stage'].includes(col.key)) {
+                          const days = toFiniteNumber(rawVal);
+                          const limit = toFiniteNumber(row.rotting_days ?? row.stage_limit_days);
+                          return <td key={col.key} style={{textAlign:'left',color:days !== null && limit !== null && days > limit ? 'var(--ds-danger)' : undefined}}>
+                            {days === null ? '—' : days + (days === 1 ? ' day' : ' days') + (limit === null ? '' : ', limit ' + limit)}
+                          </td>;
+                        }
+                        if (col.key === 'owner' && typeof rawVal === 'string' && rawVal.trim()) {
+                          return <td key={col.key}><span className="crm-initials" aria-hidden>{rawVal.trim().split(/\s+/).slice(0,2).map(word=>word[0]).join('')}</span>{rawVal}</td>;
+                        }
+                        if (col.key === 'title' && typeof rawVal === 'string' && row.company_name && col.format !== 'link') {
+                          return <td key={col.key}><span>{asText(row.company_name)}</span><div className="crm-muted">{rawVal}</div></td>;
+                        }
+                      }
                       if (col.format === 'link') {
                         const { label, href } = extractLinkCell(row, col.key);
                         return (
@@ -295,7 +285,7 @@ export function AskArtifactTableCard({ artifact }: { artifact: AskArtifactTable 
                       }
                       const text = rawVal === null || rawVal === undefined || String(rawVal).trim() === '' ? '—' : String(rawVal);
                       return (
-                        <td key={col.key} style={{ color: 'var(--ds-muted)', maxWidth: '16rem', overflowWrap: 'anywhere' }}>
+                        <td key={col.key} style={{ color: stageSummary ? 'var(--ds-foreground)' : 'var(--ds-muted)', maxWidth: '16rem', overflowWrap: 'anywhere' }}>
                           {text}
                         </td>
                       );
@@ -344,12 +334,30 @@ function formatSecondarySummary(secondaryValue: number, unit: AskArtifactChart['
 
 export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart }) {
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
-  const series = artifact.series;
+  const series = artifact.series.filter(item => Number.isFinite(item.value));
+  const missing = artifact.series.filter(item => !Number.isFinite(item.value));
+  const destinations = new Set(series.map(item => sanitizeSafeChartHref(item.href)));
+  const [destination] = destinations;
+  const pipeline = destinations.size === 1 && destination?.startsWith('/directory/deal?q=') ? destination : null;
   const hasSecondary = series.some((s) => typeof s.secondary_value === 'number' && Number.isFinite(s.secondary_value));
   const activeItem = activeIndex !== null ? series[activeIndex] ?? null : null;
   const activeHref = activeItem ? sanitizeSafeChartHref(activeItem.href) : null;
 
+  const horizontal = artifact.chart_type === 'bar' && series.length > 0 && series.every(item => item.value >= 0);
   const chartBody = (() => {
+    if (horizontal) {
+      const maximum = Math.max(1, ...series.map(item => item.value));
+      return series.map((item, index) => {
+        const href = sanitizeSafeChartHref(item.href);
+        const pipeline = href?.startsWith('/directory/deal?q=');
+        return <div className="crm-stage-bar" key={index}>
+          {href ? <Link href={href} aria-label={(pipeline ? 'Open pipeline · ' : 'Open · ') + item.label}>{item.label}</Link> : <span>{item.label}</span>}
+          <div><div style={{width:item.value / maximum * 100 + '%'}}/></div>
+          <span>{typeof item.secondary_value === 'number' && formatSecondarySummary(item.secondary_value, artifact.unit)}</span>
+          <strong>{formatChartValue(item.value, artifact.unit)}</strong>
+        </div>;
+      });
+    }
     if (series.length === 0) {
       return (
         <div className="crm-muted" style={{ padding: '1.5rem 0', textAlign: 'center' }}>
@@ -427,7 +435,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   fontSize="11"
                   fontWeight={600}
                   fill="var(--ds-foreground)"
-                  className="crm-num"
+                  style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
                 >
                   {formatChartValue(item.value, artifact.unit)} ({pct}%)
                 </text>
@@ -512,7 +520,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   fontSize="11"
                   fontWeight={isActive ? 600 : 500}
                   fill="var(--ds-foreground)"
-                  className="crm-num"
+                  style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
                 >
                   {formatChartValue(item.value, artifact.unit)}
                 </text>
@@ -597,7 +605,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   textAnchor="end"
                   fontSize="10"
                   fill="var(--ds-dim)"
-                  className="crm-num"
+                  style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
                 >
                   {formatAxisTick(maxVal * t, artifact.unit)}
                 </text>
@@ -672,7 +680,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                     fontSize="10.5"
                     fontWeight={600}
                     fill="var(--ds-foreground)"
-                    className="crm-num"
+                    style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
                   >
                     {formatChartValue(item.value, artifact.unit)}
                   </text>
@@ -726,7 +734,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                 textAnchor="end"
                 fontSize="10"
                 fill="var(--ds-dim)"
-                className="crm-num"
+                style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
               >
                 {formatAxisTick(maxVal * t, artifact.unit)}
               </text>
@@ -786,7 +794,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   fontSize="10.5"
                   fontWeight={600}
                   fill="var(--ds-foreground)"
-                  className="crm-num"
+                  style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
                 >
                   {formatChartValue(isStacked ? primaryVal + secondaryVal : primaryVal, artifact.unit)}
                 </text>
@@ -834,8 +842,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
       >
         <div style={{ display: 'grid', gap: '0.1875rem', minWidth: 0 }}>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
-            <BarChart3 size={14} aria-hidden="true" style={{ color: 'var(--ds-accent)', flexShrink: 0 }} />
-            <strong style={{ fontSize: '0.8125rem', fontWeight: 600, overflowWrap: 'anywhere' }}>
+            <strong style={{ fontSize: '0.9375rem', fontWeight: 600, overflowWrap: 'anywhere' }}>
               {artifact.title}
             </strong>
           </div>
@@ -846,7 +853,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
           )}
         </div>
         <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-          <span className="crm-pill">{formatHumanLabel(artifact.chart_type)}</span>
+          {pipeline && <Link className="crm-btn crm-btn-sm" href={pipeline}>Open pipeline</Link>}
           {activeItem && (
             <span
               className="crm-pill"
@@ -886,9 +893,12 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
         </div>
       </div>
 
-      <div style={{ width: '100%', minWidth: 0 }}>{chartBody}</div>
+      <div style={{ display:'grid', gap:'.5rem', width: '100%', minWidth: 0 }}>{chartBody}</div>
 
-      {series.length > 0 && (
+      {missing.map((item, index) => <div className="crm-section-head" key={index}>
+        <span>{item.label}</span><strong>Unavailable</strong>
+      </div>)}
+      {!horizontal && series.length > 0 && (
         <div
           style={{
             display: 'flex',
@@ -974,6 +984,7 @@ export interface SchemaProposalAppliedResult {
   field_slug: string;
   already_exists: boolean;
   revision: number | null;
+  prompt?: string;
   backfill_job: Record<string, unknown> | null;
 }
 
@@ -990,6 +1001,9 @@ export function AskSchemaProposalCard({
   proposal: AskSchemaProposal;
   onApplied?: (result: SchemaProposalAppliedResult) => void;
 }) {
+  const [prompt, setPrompt] = useState(proposal.backfill_prompt ?? '');
+  const [findNow, setFindNow] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
   const [state, setState] = useState<ApplySchemaState>({ phase: 'idle' });
 
   const applySchema = async (runBackfill: boolean) => {
@@ -1002,9 +1016,11 @@ export function AskSchemaProposalCard({
         field_type: proposal.field_type,
         ...(proposal.options && proposal.options.length > 0 ? { options: proposal.options } : {}),
         run_backfill: runBackfill,
-        ...(runBackfill && proposal.backfill_prompt ? { backfill_prompt: proposal.backfill_prompt } : {}),
+        ...(runBackfill && prompt.trim() ? { backfill_prompt: prompt.trim() } : {}),
       });
       const appliedObj = asObject(json.applied);
+      if (json.object_slug !== proposal.object_slug || json.field_slug !== proposal.field_slug ||
+          typeof appliedObj.revision !== 'number') throw Error('Field change unconfirmed.');
       const rawJob = json.backfill_job && typeof json.backfill_job === 'object' && !Array.isArray(json.backfill_job)
         ? (json.backfill_job as Record<string, unknown>)
         : null;
@@ -1013,6 +1029,7 @@ export function AskSchemaProposalCard({
         field_slug: asText(json.field_slug) || proposal.field_slug,
         already_exists: appliedObj.already_exists === true,
         revision: typeof appliedObj.revision === 'number' ? appliedObj.revision : null,
+        prompt: prompt.trim(),
         backfill_job: rawJob,
       };
       setState({ phase: 'done', result });
@@ -1025,45 +1042,17 @@ export function AskSchemaProposalCard({
   const isBusy = state.phase === 'busy';
 
   return (
-    <section
-      className="crm-card"
-      aria-label={`Schema proposal: ${proposal.label}`}
-      style={{
-        gridTemplateColumns: 'minmax(0, 1fr)',
-        gap: '0.625rem',
-        borderColor: 'color-mix(in srgb, var(--ds-accent) 32%, var(--ds-line))',
-      }}
-    >
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '0.5rem',
-        }}
-      >
-        <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.4375rem', minWidth: 0 }}>
-          <span className="crm-pill crm-pill-agent">
-            <Database size={12} aria-hidden="true" /> Schema Evolution
-          </span>
-          <strong style={{ fontSize: '0.875rem', fontWeight: 600, overflowWrap: 'anywhere' }}>
-            {proposal.label}
-          </strong>
-          <code className="crm-mono crm-dim" style={{ fontSize: '0.75rem' }}>
-            {proposal.object_slug}.{proposal.field_slug}
-          </code>
-        </div>
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-          <span className="crm-pill">{formatHumanLabel(proposal.object_slug)}</span>
-          <span className="crm-pill crm-mono">{proposal.field_type}</span>
-        </div>
-      </div>
-
-      <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem', lineHeight: 1.5, overflowWrap: 'anywhere' }}>
-        {proposal.rationale}
-      </p>
-
+    <section className="crm-change-card" aria-label={`Schema proposal: ${proposal.label}`}>
+      <span>New field · {proposal.label}</span>
+      <Button variant="secondary" onClick={() => setReviewing(true)}>Review field</Button>
+      {reviewing && <SidePanel title="Add a field" onClose={() => {if (!isBusy) setReviewing(false);}}>
+      <div className="crm-change-card">
+        <strong>{proposal.label}</strong>
+        <dl className="crm-plain-facts">
+          <dt>Record type</dt><dd>{formatHumanLabel(proposal.object_slug)}</dd>
+          <dt>Field type</dt><dd>{formatHumanLabel(proposal.field_type)}</dd>
+          <dt>Required</dt><dd>No</dd>
+        </dl>
       {proposal.options && proposal.options.length > 0 && (
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.3125rem' }}>
           <span className="crm-dim">Options:</span>
@@ -1075,18 +1064,12 @@ export function AskSchemaProposalCard({
         </div>
       )}
 
-      {proposal.backfill_prompt && (
-        <div
-          className="crm-subtle-banner"
-          style={{ justifyContent: 'flex-start', alignItems: 'flex-start', gap: '0.5rem', fontSize: '0.75rem' }}
-        >
-          <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-            <strong style={{ color: 'var(--ds-foreground)' }}>Backfill prompt:</strong>{' '}
-            <span>{proposal.backfill_prompt}</span>
-          </div>
-        </div>
-      )}
-
+      <label className="crm-form-field">Find values later
+        <textarea className="crm-textarea" rows={2} value={prompt} disabled={isBusy || state.phase === 'done'} onChange={event=>setPrompt(event.target.value)} />
+      </label>
+      {state.phase !== 'done' && <label className="crm-checkbox-label"><Checkbox checked={findNow} disabled={isBusy}
+        onCheckedChange={value=>setFindNow(value === true)} /> Find values now for up to 50 records, for review</label>}
+      <Disclosure summary="For developers"><code>{proposal.object_slug}.{proposal.field_slug}</code><p>{proposal.rationale}</p></Disclosure>
       {state.phase === 'failed' && (
         <div className="crm-gate-callout" role="alert" style={{ overflowWrap: 'anywhere', fontSize: '0.8125rem' }}>
           {state.message}
@@ -1108,35 +1091,22 @@ export function AskSchemaProposalCard({
           <Check size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
           <span style={{ overflowWrap: 'anywhere' }}>
             {state.result.already_exists
-              ? `Field ${state.result.object_slug}.${state.result.field_slug} already exists`
-              : `Added field ${state.result.object_slug}.${state.result.field_slug}`}
+              ? `${proposal.label} already exists`
+              : `Added ${proposal.label}`}
             {state.result.revision !== null ? ` (config rev ${state.result.revision})` : ''}
             {state.result.backfill_job
-              ? `, 1 backfill job created (${Number(state.result.backfill_job.proposed_count ?? 0)} proposed across ${Number(state.result.backfill_job.processed_records ?? 0)} records)`
-              : ', 0 backfill jobs created'}
+              ? ` · 1 backfill job created (${state.result.backfill_job.proposed_count ?? 'Not known'} proposed across ${state.result.backfill_job.processed_records ?? 'Not known'} records)`
+              : ' · No backfill job returned'}
           </span>
         </div>
       ) : (
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-          <button
-            type="button"
-            className="crm-btn crm-btn-sm"
-            disabled={isBusy}
-            onClick={() => void applySchema(false)}
-          >
-            {isBusy && !state.withBackfill ? 'Adding field…' : 'Add Field Only'}
-          </button>
-          <button
-            type="button"
-            className="crm-btn crm-btn-primary crm-btn-sm"
-            disabled={isBusy}
-            onClick={() => void applySchema(true)}
-          >
-            <Plus size={12} aria-hidden="true" />{' '}
-            {isBusy && state.withBackfill ? 'Adding field & running backfill…' : 'Add Field + Run AI Backfill'}
-          </button>
-        </div>
+        <Button variant="ink" disabled={isBusy} onClick={() => void applySchema(findNow)}>
+          {isBusy ? 'Adding field…' : findNow ? 'Add field and find values' : 'Add field'}
+        </Button>
       )}
+      <Button variant="secondary" disabled={isBusy} onClick={()=>setReviewing(false)}>{state.phase === 'done' ? 'Close' : 'Cancel'}</Button>
+      </div>
+      </SidePanel>}
     </section>
   );
 }
