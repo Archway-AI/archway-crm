@@ -154,6 +154,10 @@ jobs:
         run: |
           node scripts/check-db-loop-queries.mjs
           node --test scripts/check-db-loop-queries.test.mjs
+      - name: Check canonical contracts helpers ratchet
+        run: |
+          node scripts/check-canonical-helpers.mjs
+          node --test scripts/check-canonical-helpers.test.mjs
       - name: Run Postgres 18 FORCE RLS, API, MCP, Mail, and Phase 0/1 Proving Flow tests
         env:
           CRM_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/postgres

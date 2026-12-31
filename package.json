@@ -16,6 +16,8 @@
     "test:source-grep-ratchet:unit": "node --test scripts/check-source-grep-tests.test.mjs",
     "test:db-loop-ratchet": "node scripts/check-db-loop-queries.mjs",
     "test:db-loop-ratchet:unit": "node --test scripts/check-db-loop-queries.test.mjs",
+    "test:canonical-helpers-ratchet": "node scripts/check-canonical-helpers.mjs",
+    "test:canonical-helpers-ratchet:unit": "node --test scripts/check-canonical-helpers.test.mjs",
     "check": "node scripts/check-invariants.mjs",
     "check:test": "node --test scripts/check-invariants.test.mjs",
     "verify:estate": "node scripts/verify-estate-contracts.mjs",
