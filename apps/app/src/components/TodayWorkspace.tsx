@@ -10,7 +10,7 @@ import { SequenceStartReview } from './SequenceStartReview';
 import { PageActions } from '@archwayai/ui/frame';
 import { Notices } from './TitleTools';
 import { RecordPanel } from './RecordPanel';
-import { deliveryError, unconfirmedEmail } from '@/lib/delivery';
+import { deliveryError, enrollmentKey, enrollmentOutcome, unconfirmedEmail } from '@/lib/delivery';
 import { Button, Card, CardHeader, CardTitle, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle, Popover, PopoverContent, PopoverTrigger, SidePanel } from '@archwayai/ui/ui';
 
 import { savedTask } from '@/lib/save-reply';
@@ -132,6 +132,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
   const enrollmentRead = useRef(0);
   const [selectedSeqSlug, setSelectedSeqSlug] = useState('');
   const [selectedMailboxId, setSelectedMailboxId] = useState('');
+  const [unconfirmedEnrollments, setUnconfirmedEnrollments] = useState<Set<string>>(new Set());
   const [submittingEnroll, setSubmittingEnroll] = useState(false);
   const [taskOpen, setTaskOpen] = useState(false);
   const [savingTask, setSavingTask] = useState(false);
@@ -470,6 +471,12 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
       setErrorBanner('Choose both a sequence template and a connected mailbox to enroll.');
       return;
     }
+    const key = enrollmentKey(personId, selectedSeqSlug);
+    if (unconfirmedEnrollments.has(key)) return;
+    const holdEnrollment = () => {
+      setUnconfirmedEnrollments(previous => new Set(previous).add(key));
+      setErrorBanner('Enrollment was not confirmed. Check Sequences before starting again.');
+    };
     setSubmittingEnroll(true);
     setStatusBanner(null);
     setErrorBanner(null);
@@ -484,11 +491,10 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
           ...(proposal.deal_id ? { deal_id: String(proposal.deal_id) } : {}),
         }),
       });
-      const json = (await res.json().catch(() => null)) as { ok?: boolean; run?: {id?: string}; error?: { message?: string } } | null;
-      if (!res.ok || !json?.ok || !json.run?.id) {
-        setErrorBanner(res.status >= 400 && res.status < 500 && json?.error?.message
-          ? json.error.message
-          : 'Enrollment was not confirmed. Check Sequences before trying again.');
+      const outcome = enrollmentOutcome(res.status, await res.json());
+      if (outcome.kind === 'uncertain') return holdEnrollment();
+      if (outcome.kind === 'rejected') {
+        setErrorBanner(outcome.message);
         return;
       }
       const seqLabel = selectedSequence.name;
@@ -498,7 +504,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
         text: `Enrolled ${String(proposal.person_name || proposal.person_email || 'buyer')} into "${seqLabel}". Check Sequences for delivery status.`,
       });
     } catch {
-      setErrorBanner('Enrollment was not confirmed. Check Sequences before trying again.');
+      holdEnrollment();
     } finally {
       setSubmittingEnroll(false);
     }
@@ -944,6 +950,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
                             </div>
                             <SequenceStartReview
                               key={JSON.stringify([pid, prop.person_id, prop.person_email, selectedMailboxId, selectedSender, selectedSequence])}
+                              unconfirmed={unconfirmedEnrollments.has(enrollmentKey(String(prop.person_id), selectedSeqSlug))}
                               sequence={selectedSequence}
                               sender={selectedSender}
                               recipient={typeof prop.person_email === 'string' ? prop.person_email : undefined}

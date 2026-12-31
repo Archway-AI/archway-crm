@@ -1,16 +1,26 @@
 'use client';
 
 import { Button, Checkbox } from '@archwayai/ui/ui';
+import Link from 'next/link';
 import { useState } from 'react';
 
-export function SequenceStartReview({ sender, recipient, sequence, busy, onStart }: {
+export function SequenceStartReview({ sender, recipient, sequence, busy, unconfirmed, onStart }: {
   sender?: string;
   recipient?: string;
   sequence?: { name: string; subjects: string[]; firstDelay: number | null };
   busy: boolean;
+  unconfirmed: boolean;
   onStart: () => void;
 }) {
   const [confirmed, setConfirmed] = useState(false);
+  if (unconfirmed) {
+    return (
+      <div role="alert" style={{ gridColumn: '1 / -1', overflowWrap: 'anywhere' }}>
+        Enrollment in {sequence?.name} was not confirmed. Automatic emails may already be scheduled.{' '}
+        <Link href="/inbox?tab=sequences">Check Sequences</Link> before starting again.
+      </div>
+    );
+  }
   if (!sender?.trim() || !recipient?.trim() || !sequence?.subjects.length || sequence.subjects.some(subject => !subject) || sequence.firstDelay == null) {
     return <p role="alert">Check the contact email, sender, timing and email subjects before starting this sequence.</p>;
   }

@@ -26,3 +26,23 @@ export function sequenceAdvanceHold(
   if (!sender?.trim()) return 'Sender unknown. Scheduled emails can still go out. Pause to hold this sequence or refresh people to check the mailbox.';
   return null;
 }
+
+// A different sender or proposal can still enroll the same person twice.
+export function enrollmentKey(personId: string, slug: string) {
+  return JSON.stringify([personId, slug.trim()]);
+}
+
+export function enrollmentOutcome(status: number, reply: {
+  ok?: boolean; run?: { id?: unknown }; error?: { message?: unknown };
+} | null) {
+  const id = reply?.run?.id;
+  if (status >= 200 && status < 300 && reply?.ok === true && typeof id === 'string' && id.trim()) {
+    return { kind: 'confirmed' } as const;
+  }
+  const message = reply?.error?.message;
+  if ([400, 401, 403, 404, 409, 422].includes(status) && !reply?.ok && !id &&
+      typeof message === 'string' && message.trim()) {
+    return { kind: 'rejected', message } as const;
+  }
+  return { kind: 'uncertain' } as const;
+}

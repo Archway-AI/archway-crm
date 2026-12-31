@@ -104,11 +104,16 @@ it('shows who will receive automatic emails, with an unchecked confirmation befo
   const { SequenceStartReview } = require('../src/components/SequenceStartReview.tsx');
   const props = {
     sender: 'rep@example.test', recipient: 'contact@example.test',
-    sequence: { name: 'Check in', subjects: ['Welcome', 'Next steps'], firstDelay: 0 }, busy: false,
+    sequence: { name: 'Check in', subjects: ['Welcome', 'Next steps'], firstDelay: 0 }, busy: false, unconfirmed: false,
     onStart() { assert.fail('Rendering must not enroll anyone'); },
   };
   const render = overrides => renderToStaticMarkup(createElement(SequenceStartReview, { ...props, ...overrides }));
   const html = render({});
+  const held = render({ unconfirmed: true, sender: 'Another sender' });
+  assert.match(held, /Enrollment in Check in was not confirmed/);
+  assert.match(held, /Automatic emails may already be scheduled/);
+  assert.ok(held.includes('href="/inbox?tab=sequences"'));
+  assert.doesNotMatch(held, /Start sequence|checkbox|I agree/);
   assert.match(html, /From rep@example.test to contact@example.test/);
   assert.match(html, /can go out immediately/);
   assert.match(html, /Email 1 · Welcome.*Email 2 · Next steps/);
