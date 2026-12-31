@@ -19,7 +19,10 @@ export type CrmEventListener = (event: CrmDomainEvent) => void;
 type DeliveryPhase = 'enqueue' | 'send' | 'settle';
 
 // Receipt metadata is local to the caller. It never changes the signed envelope.
-type EventReceipt = CrmDomainEvent & { deliveryFailure?: DeliveryPhase };
+type EventReceipt = CrmDomainEvent & {
+  deliveryFailure?: DeliveryPhase;
+  connectionsStatus?: 'accepted' | 'queued';
+};
 export type PublishEvent = () => Promise<EventReceipt>;
 
 type PreparedEvent = { event: CrmDomainEvent; raw: string; signature: string | null };
@@ -42,7 +45,7 @@ export function signConnectionsEvent(rawBody: string, secret: string, nowSec = M
 }
 
 class ConnectionsDeliveryError extends Error {
-  constructor(readonly phase: DeliveryPhase, message: string) {
+  constructor(readonly phase: DeliveryPhase, message: string, readonly retryQueued = false) {
     super(message);
   }
 }
@@ -155,7 +158,8 @@ export class ConnectionsEventEmitter implements EventEmitterPort {
         outcome: delivery ? outcome : 'no_outbox',
       });
       const reason = status === null ? 'transport failure' : `HTTP ${status}`;
-      throw new ConnectionsDeliveryError('send', `Connections event ${eventId}: ${reason} (${delivery ? outcome : 'no outbox'})`);
+      throw new ConnectionsDeliveryError('send', `Connections event ${eventId}: ${reason} (${delivery ? outcome : 'no outbox'})`,
+        !!delivery && outcome === 'retrying');
     }
   }
 
@@ -269,9 +273,10 @@ export class ConnectionsEventEmitter implements EventEmitterPort {
       } else {
         try {
           await this.deliver(event.event_id, raw, signature, delivery);
+          if (mode === 'committed') return { ...event, connectionsStatus: 'accepted' };
         } catch (error) {
           if (mode === 'strict' || !(error instanceof ConnectionsDeliveryError)) throw error;
-          return { ...event, deliveryFailure: error.phase };
+          return { ...event, deliveryFailure: error.phase, connectionsStatus: error.retryQueued ? 'queued' : undefined };
         }
       }
     }

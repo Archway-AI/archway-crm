@@ -12,6 +12,18 @@ export interface CrmClientConfig {
   fetchImpl?: typeof fetch;
 }
 
+export interface CadenceBatchInput {
+  sequence_slug: string;
+  person_ids: string[];
+  mailbox_ids?: string[];
+  max_batch_size?: number;
+}
+
+export interface CadenceTemplateConfirmation {
+  template_id: string;
+  template_revision: string;
+}
+
 export interface AgentBudgetSnapshot {
   slug: string | null;
   autonomyRung: string | null;
@@ -583,12 +595,12 @@ export function createCrmClient(cfg: CrmClientConfig) {
     } = {}) => request('POST', '/v1/gtm/simulate-journey', { body: opts }),
     runGtmCommandSweep: (opts: { dry_run?: boolean; max_per_category?: number } = {}) =>
       request('POST', '/v1/gtm/command-sweep', { body: opts }),
-    enrollCadenceBatch: (input: {
-      sequence_slug: string;
-      person_ids: string[];
-      mailbox_ids?: string[];
-      max_batch_size?: number;
-    }) => request('POST', '/v1/cadences/enroll-batch', { body: input }),
+    previewCadenceBatch: (input: CadenceBatchInput) =>
+      request<CadenceTemplateConfirmation & { assigned: string[]; skipped: Array<{ person_id: string; reason: string }> }>(
+        'POST', '/v1/cadences/preview-batch', { body: input },
+      ),
+    enrollCadenceBatch: (input: CadenceBatchInput & CadenceTemplateConfirmation) =>
+      request('POST', '/v1/cadences/enroll-batch', { body: input }),
     getRenewalRadar: () => request('GET', '/v1/analytics/renewals'),
     queueRenewalProposals: (opts: { max_days?: number; max_count?: number } = {}) =>
       request('POST', '/v1/renewals/queue-proposals', { body: opts }),

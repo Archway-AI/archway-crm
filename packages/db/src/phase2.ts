@@ -1367,6 +1367,7 @@ export class CrmPhase2Repository {
 
   /** Reads companies, deals, and recurring line-item values in 1-RTT under FORCE RLS for SaaS Renewal & Expansion Radar. */
   async getRenewalRadarSourceData(ctx: ActorContext): Promise<{
+    source_incomplete: boolean;
     companies: Array<{
       id: string;
       name: string;
@@ -1395,6 +1396,8 @@ export class CrmPhase2Repository {
       updated_at: string;
     }>;
   }> {
+    const companyLimit = 200;
+    const dealLimit = 300;
     const res = await withOrgReadQuery<{
       payload: {
         companies: Array<{
@@ -1440,13 +1443,13 @@ export class CrmPhase2Repository {
              'lifecycle_stage', c.lifecycle_stage,
              'custom_fields', COALESCE(c.custom_fields, '{}'::jsonb),
              'updated_at', c.updated_at
-           ) ORDER BY COALESCE(c.arr_cents, 0) DESC, c.updated_at DESC)
+           ) ORDER BY COALESCE(c.arr_cents, 0) DESC, c.updated_at DESC, c.id)
            FROM (
              SELECT id, name, domain_norm, currency, arr_cents, owner_id, lifecycle_stage, custom_fields, updated_at
              FROM public.crm_companies
              WHERE archived_at IS NULL
-             ORDER BY COALESCE(arr_cents, 0) DESC, updated_at DESC
-             LIMIT 200
+             ORDER BY COALESCE(arr_cents, 0) DESC, updated_at DESC, id
+             LIMIT $1
            ) c
          ), '[]'::jsonb),
          'deals', COALESCE((
@@ -1465,13 +1468,13 @@ export class CrmPhase2Repository {
              'subscription_contract_id', d.subscription_contract_id,
              'custom_fields', COALESCE(d.custom_fields, '{}'::jsonb),
              'updated_at', d.updated_at
-           ) ORDER BY d.updated_at DESC)
+           ) ORDER BY d.updated_at DESC, d.id)
            FROM (
              SELECT id, title, stage_slug, status, currency, amount_cents, close_date, company_id, primary_person_id, owner_id, subscription_contract_id, custom_fields, updated_at
              FROM public.crm_deals
              WHERE archived_at IS NULL
-             ORDER BY updated_at DESC
-             LIMIT 300
+             ORDER BY updated_at DESC, id
+             LIMIT $2
            ) d
            LEFT JOIN (
              SELECT
@@ -1487,8 +1490,14 @@ export class CrmPhase2Repository {
            ) li ON li.deal_id = d.id
          ), '[]'::jsonb)
        ) AS payload`,
+      [companyLimit + 1, dealLimit + 1],
     );
-    return res.rows[0]?.payload ?? { companies: [], deals: [] };
+    const { companies, deals } = res.rows[0]!.payload;
+    return {
+      source_incomplete: companies.length > companyLimit || deals.length > dealLimit,
+      companies: companies.slice(0, companyLimit),
+      deals: deals.slice(0, dealLimit),
+    };
   }
 
   /** Read one consistent population. Project only attribution and revival fields, excluding full capture histories. */
@@ -1645,19 +1654,31 @@ export class CrmPhase2Repository {
            SELECT 1
            FROM public.crm_activities a
            LEFT JOIN LATERAL regexp_matches(
-             a.summary, '^Helpdesk \\[(low|normal|high|urgent)(?: · (open|escalated|resolved))?\\] #(.+)$', 'i'
+             CASE WHEN a.helpdesk_ticket_json IS NULL THEN a.summary END,
+             '^Helpdesk \\[(low|normal|high|urgent)(?: · (open|escalated|resolved))?\\](?: #(.+))?', 'i'
            ) AS ticket(parts) ON true
+           CROSS JOIN LATERAL (SELECT string_to_array(ticket.parts[3], ': ') AS fields) legacy
            WHERE a.kind = 'helpdesk_ticket'
              AND a.occurred_at >= now() - interval '30 days'
              AND (
                (a.object_slug = 'person' AND a.record_id = p.id)
                OR (p.company_id IS NOT NULL AND a.object_slug = 'company' AND a.record_id = p.company_id)
              )
-           GROUP BY split_part(ticket.parts[3], ': ', 1)
+           -- Only one separator identifies a legacy ticket. Ambiguous holds expire per activity.
+           GROUP BY COALESCE(
+             'ticket:' || (a.helpdesk_ticket_json->>'ticket_id'),
+             CASE WHEN cardinality(legacy.fields) = 2 AND legacy.fields[1] <> '' AND legacy.fields[2] <> ''
+               THEN 'ticket:' || legacy.fields[1] END,
+             'activity:' || a.id::text
+           )
            HAVING max(a.occurred_at) = max(a.occurred_at) FILTER (
-             WHERE CASE WHEN ticket.parts IS NULL
-               THEN a.summary ~* 'Helpdesk \\[(HIGH|URGENT)' AND a.summary !~* 'resolved\\]'
-               ELSE lower(ticket.parts[1]) IN ('high', 'urgent') AND lower(ticket.parts[2]) IS DISTINCT FROM 'resolved'
+             WHERE CASE
+               WHEN a.helpdesk_ticket_json IS NOT NULL THEN
+                 a.helpdesk_ticket_json->>'priority' IN ('high', 'urgent')
+                 AND a.helpdesk_ticket_json->>'status' IS DISTINCT FROM 'resolved'
+               WHEN ticket.parts IS NOT NULL THEN
+                 lower(ticket.parts[1]) IN ('high', 'urgent') AND lower(ticket.parts[2]) IS DISTINCT FROM 'resolved'
+               ELSE a.summary ~* 'Helpdesk \\[(HIGH|URGENT)'
              END
            )
          ) AS has_open_critical_support
@@ -1867,6 +1888,7 @@ export class CrmPhase2Repository {
       const person = pRes.rows[0] ?? null;
       let loggedActivities = 0;
       const summary = `Helpdesk [${input.priority.toUpperCase()} · ${input.status}] #${input.ticket_id}: ${input.subject}`;
+      const ticket = JSON.stringify({ ticket_id: input.ticket_id, priority: input.priority, status: input.status });
 
       if (person) {
         if (input.helpdesk_contact_id) {
@@ -1876,17 +1898,17 @@ export class CrmPhase2Repository {
           );
         }
         await client.query(
-          `INSERT INTO public.crm_activities (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id)
-           VALUES ($1, 'person', $2, 'helpdesk_ticket', $3, 'sync', 'archway-helpdesk')`,
-          [ctx.orgId, person.id, summary],
+          `INSERT INTO public.crm_activities (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id, helpdesk_ticket_json)
+           VALUES ($1, 'person', $2, 'helpdesk_ticket', $3, 'sync', 'archway-helpdesk', $4::jsonb)`,
+          [ctx.orgId, person.id, summary, ticket],
         );
         loggedActivities += 1;
 
         if (person.company_id) {
           await client.query(
-            `INSERT INTO public.crm_activities (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id)
-             VALUES ($1, 'company', $2, 'helpdesk_ticket', $3, 'sync', 'archway-helpdesk')`,
-            [ctx.orgId, person.company_id, summary],
+            `INSERT INTO public.crm_activities (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id, helpdesk_ticket_json)
+             VALUES ($1, 'company', $2, 'helpdesk_ticket', $3, 'sync', 'archway-helpdesk', $4::jsonb)`,
+            [ctx.orgId, person.company_id, summary, ticket],
           );
           loggedActivities += 1;
         }

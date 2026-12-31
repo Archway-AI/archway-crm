@@ -264,7 +264,15 @@ interface CadenceRun {
   steps_json?: Array<Partial<CadenceStep>>;
 }
 
+type EnrollmentPreview = ReturnType<typeof enrollmentReview> & {
+  template_id: string;
+  template_revision: string;
+  template_name: string;
+};
+
 interface SequenceTemplateOption {
+  id: string;
+  template_revision: string;
   slug: string;
   name: string;
   status?: string;
@@ -822,7 +830,7 @@ function Directory({
   const [sequenceSlug, setSequenceSlug] = useState('');
   const [mailboxes, setMailboxes] = useState<MailboxOption[]>([]);
   const [reviewSender, setReviewSender] = useState('');
-  const [plan, setPlan] = useState<{key:string; review?:ReturnType<typeof enrollmentReview>; error?:string} | null>(null);
+  const [plan, setPlan] = useState<{key:string; review?:EnrollmentPreview; error?:string} | null>(null);
   const reviewEntries = bulkReview?.sequence ? bulkReview.entries : undefined;
   const planKey = JSON.stringify([sequenceSlug, reviewSender, reviewEntries]);
   const currentPlan = plan?.key === planKey ? plan : null;
@@ -843,11 +851,17 @@ function Directory({
         mailbox_ids:reviewSender ? [reviewSender] : undefined}),
     }).then(async response => {
       const data = await response.json();
-      if (!response.ok || !data.ok || !Array.isArray(data.assigned) || !Array.isArray(data.skipped)) {
+      if (!response.ok || !data.ok || !Array.isArray(data.assigned) || !Array.isArray(data.skipped) ||
+          !data.template_id || !data.template_revision || !data.template_name) {
         throw new Error(data.error?.message || 'Could not verify enrollment eligibility.');
       }
       const omitted = reviewEntries.filter(entry => entry.detail).map(entry => ({person_id:entry.id, reason:entry.detail!}));
-      const review = enrollmentReview(reviewEntries, data.assigned, [...data.skipped, ...omitted]);
+      const review = {
+        ...enrollmentReview(reviewEntries, data.assigned, [...data.skipped, ...omitted]),
+        template_id: data.template_id,
+        template_revision: data.template_revision,
+        template_name: data.template_name,
+      };
       if (!controller.signal.aborted) setPlan({key:planKey,review});
     }).catch(error => {
       if (!controller.signal.aborted) setPlan({key:planKey,error:error.message});
@@ -2560,8 +2574,9 @@ function Directory({
     }
   };
 
-  const runBulkEnrollMultiInbox = async (ids: string[], template: SequenceTemplateOption, skipped: number) => {
-    if (!automaticConfirmed || ids.length === 0 || activeSlug !== 'person') return;
+  const runBulkEnrollMultiInbox = async (preview: EnrollmentPreview, skipped: number) => {
+    const { ids, template_id, template_revision, template_name } = preview;
+    if (preview !== confirmedPreview || ids.length === 0 || activeSlug !== 'person') return;
     setBulkBusy(true);
     setBulkNotice(null);
     try {
@@ -2569,7 +2584,9 @@ function Directory({
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          sequence_slug: template.slug,
+          sequence_slug: sequenceSlug,
+          template_id,
+          template_revision,
           person_ids: ids,
           mailbox_ids: reviewSender ? [reviewSender] : undefined,
         }),
@@ -2587,7 +2604,7 @@ function Directory({
       }
       const usedInboxes = json.mailbox_summary?.filter((m) => Number(m.assigned_now ?? 0) > 0).length;
       setBulkNotice(
-        `Enrolled ${json.enrolled_count} contacts in ${template.name}. ${skipped + json.skipped_count!} skipped. ${ids.length - json.enrolled_count! - json.skipped_count!} failed.${usedInboxes == null ? '' : ` ${usedInboxes} sender mailboxes used.`}`,
+        `Enrolled ${json.enrolled_count} contacts in ${template_name}. ${skipped + json.skipped_count!} skipped. ${ids.length - json.enrolled_count! - json.skipped_count!} failed.${usedInboxes == null ? '' : ` ${usedInboxes} sender mailboxes used.`}`,
       );
       setSelectedIds([]);
     } finally {
@@ -2653,8 +2670,7 @@ function Directory({
   };
 
   const sequenceTemplate = sequenceTemplates.find((t) => t.slug === sequenceSlug);
-  // Template slugs may contain hyphens but cadence slugs may not, so both sources are normalized.
-  const cadenceSlug = slugify(sequenceTemplate?.slug ?? cadenceName, { prefix: 'v', maxLength: 62 });
+  const cadenceSlug = sequenceTemplate?.slug ?? slugify(cadenceName, { prefix: 'v', maxLength: 62 });
   const cadenceTemplate = cadenceRuns.find((r) => r.cadence_slug === cadenceSlug && r.steps_json?.length);
   const cadenceSteps = toBulkCadenceSteps(cadenceTemplate?.steps_json ?? DEFAULT_CADENCE_STEPS);
 
@@ -2700,8 +2716,11 @@ function Directory({
             cadence_slug: cadenceSlug,
             mailbox_id: mailbox.id,
             person_id: id,
-            // The API expands `sequence_slug` itself and rejects a request that also sends steps.
-            ...(sequenceTemplate ? { sequence_slug: sequenceTemplate.slug } : { steps: cadenceSteps }),
+            ...(sequenceTemplate ? {
+              sequence_slug: sequenceTemplate.slug,
+              template_id: sequenceTemplate.id,
+              template_revision: sequenceTemplate.template_revision,
+            } : { steps: cadenceSteps }),
           }),
         }).catch(() => null);
         if ((await saveReply(res))?.run) {
@@ -3594,7 +3613,7 @@ function Directory({
       const {submit} = bulkReview;
       setBulkReview(null);
       if (bulkReview.sequence && enrollment && sequenceTemplate) {
-        void runBulkEnrollMultiInbox(enrollment.ids,sequenceTemplate,selectedIds.length - enrollment.ids.length);
+        void runBulkEnrollMultiInbox(enrollment, selectedIds.length - enrollment.ids.length);
       } else if (bulkReview.field) {
         void runBulkPatch({[bulkReview.field]:bulkStatusVal}, bulkReview.confirm, bulkReview.entries.map(entry => entry.id));
       } else if (bulkReview.list) void runBulkAddToList(bulkReview.entries);
@@ -4361,7 +4380,7 @@ function Directory({
                   </> : bulkReview.sequence ? <>
                     <dl className="crm-plain-facts">
                       <dt>Selected</dt><dd>{bulkReview.entries.map(entry => entry.title).join(', ')}</dd>
-                      <dt>Sequence</dt><dd>{sequenceTemplate?.name ?? 'Not chosen'}</dd>
+                      <dt>Sequence</dt><dd>{enrollment?.template_name ?? sequenceTemplate?.name ?? 'Not chosen'}</dd>
                       <dt>Mailbox</dt><dd>{reviewSender ? mailboxOptions.find(option => option.value === reviewSender)?.label || 'Not chosen' : 'Available mailboxes'}</dd>
                     </dl>
                     <Notice title="Starting a sequence can send email."/>

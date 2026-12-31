@@ -69,6 +69,8 @@ interface TodayData {
 }
 
 interface GtmSweepView {
+  source_incomplete?: boolean;
+  incomplete_reason?: string | null;
   generated_at: string;
   dry_run: boolean;
   counts: {
@@ -77,6 +79,7 @@ interface GtmSweepView {
     single_threaded_deals: number;
     threading_at_risk_cents: number;
     renewals_upcoming_90d: number;
+    renewals_incomplete?: boolean;
     dreaming_has_drift: boolean;
     dreaming_lines_added: number;
   };
@@ -124,7 +127,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
   const [enrollingProposalId, setEnrollingProposalId] = useState<string | null>(null);
   const [slackReview, setSlackReview] = useState<string | null>(null);
   const [sendingSlackProposalId, setSendingSlackProposalId] = useState<string | null>(null);
-  const [sequenceCatalog, setSequenceCatalog] = useState<Array<{ slug: string; name: string }> | null>(null);
+  const [sequenceCatalog, setSequenceCatalog] = useState<Array<{ id: string; slug: string; name: string; template_revision: string }> | null>(null);
   const [mailboxCatalog, setMailboxCatalog] = useState<Array<{ id: string; email_address: string }> | null>(null);
   const [loadingEnrollMeta, setLoadingEnrollMeta] = useState(false);
   const [selectedSeqSlug, setSelectedSeqSlug] = useState('');
@@ -436,7 +439,10 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
       const tpls = Array.isArray(tplRes?.templates)
         ? (tplRes.templates as Array<Record<string, unknown>>)
             .filter((t) => String(t.status ?? 'active') === 'active')
-            .map((t) => ({ slug: String(t.slug), name: String(t.name ?? t.slug) }))
+            .map((t) => ({
+              id: String(t.id), slug: String(t.slug), name: String(t.name ?? t.slug),
+              template_revision: String(t.template_revision),
+            }))
         : [];
       const mbs = Array.isArray(mbRes?.mailboxes)
         ? (mbRes.mailboxes as Array<Record<string, unknown>>).map((m) => ({
@@ -457,7 +463,8 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
     if (submittingEnroll || busyProposalId || enrollingProposalId !== String(proposal.id) ||
         !proposals.includes(proposal) || !eligibleForSequence(proposal)) return;
     const personId = proposal.person_id ? String(proposal.person_id) : '';
-    if (!personId || !selectedSeqSlug || !selectedMailboxId) {
+    const sequence = sequenceCatalog?.find(s => s.slug === selectedSeqSlug);
+    if (!personId || !sequence || !selectedMailboxId) {
       setErrorBanner('Choose both a sequence template and a connected mailbox to enroll.');
       return;
     }
@@ -469,7 +476,9 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          sequence_slug: selectedSeqSlug,
+          sequence_slug: sequence.slug,
+          template_id: sequence.id,
+          template_revision: sequence.template_revision,
           mailbox_id: selectedMailboxId,
           person_id: personId,
           ...(proposal.deal_id ? { deal_id: String(proposal.deal_id) } : {}),
@@ -477,14 +486,18 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
       });
       const json = (await res.json().catch(() => null)) as { ok?: boolean; run?: {id?: string}; error?: { message?: string } } | null;
       if (!res.ok || !json?.ok || !json.run?.id) {
+        if (res.status === 409) {
+          setSequenceCatalog(null);
+          setEnrollingProposalId(null);
+          setSelectedSeqSlug('');
+        }
         setErrorBanner(json?.error?.message ?? `Could not enroll contact in sequence (${res.status}).`);
         return;
       }
-      const seqLabel = sequenceCatalog?.find((s) => s.slug === selectedSeqSlug)?.name ?? selectedSeqSlug;
       setEnrollingProposalId(null);
       setStatusBanner({
         tone: 'success',
-        text: `Enrolled ${String(proposal.person_name || proposal.person_email || 'buyer')} into "${seqLabel}". Auto-pauses on reply or booked meeting.`,
+        text: `Enrolled ${String(proposal.person_name || proposal.person_email || 'buyer')} into "${sequence.name}". Auto-pauses on reply or booked meeting.`,
       });
     } catch {
       setErrorBanner('Could not reach Archway CRM API. Sequence enrollment did not complete.');

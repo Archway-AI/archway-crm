@@ -394,12 +394,19 @@ describe('Wave 11 Live Postgres 18 FORCE RLS E2E: Full-Surface RBAC, Direct Publ
     assert.equal(mbRes.status, 201);
     const mailbox = (await mbRes.json()).mailbox;
 
+    const catalog = await (
+      await app.fetch(new Request('http://local/v1/sequence-templates', { headers: authHeaders(ORG_A) }))
+    ).json();
+    const selected = catalog.templates.find(t => t.slug === 'wholesale_post_demo');
+
     const enrollRes = await app.fetch(
       new Request('http://local/v1/cadences/enroll', {
         method: 'POST',
         headers: authHeaders(ORG_A),
         body: JSON.stringify({
           sequence_slug: 'wholesale_post_demo',
+          template_id: selected.id,
+          template_revision: selected.template_revision,
           mailbox_id: mailbox.id,
           person_id: person.id,
           deal_id: mayaDeal.id,

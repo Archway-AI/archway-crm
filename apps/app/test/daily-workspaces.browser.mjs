@@ -834,6 +834,21 @@ export async function checkReview(browser, origin, name) {
       await dialog.getByText('For Northstar Roasters').waitFor();
     }
     if (name === 'enrollment') {
+      const bootstrap = await page.request.get(origin + '/api/crm/inbox/bootstrap');
+      const [template] = (await bootstrap.json()).sequence_templates;
+      const requests = [];
+      await page.route('**/api/crm/cadences/enroll', route => {
+        requests.push(route.request().postDataJSON());
+        const code = requests.length === 1 ? 'CADENCE_TEMPLATE_CHANGED' : 'ALREADY_ENROLLED';
+        return route.fulfill({status:409, json:{ok:false, error:{code, message:'Enrollment declined ' + requests.length}}});
+      });
+      const start = async () => {
+        const attempt = requests.length + 1;
+        await button('Start sequence').click();
+        await page.getByText('Enrollment declined ' + attempt, {exact:true}).waitFor();
+        assert.equal(requests.length, attempt);
+        return requests.at(-1);
+      };
       await page.goto(origin + '/inbox?tab=sequences');
       await button('Add a contact').click();
       await page.getByRole('combobox', {name:'Contact', exact:true}).click();
@@ -848,9 +863,31 @@ export async function checkReview(browser, origin, name) {
       await button('Preview sequence').click();
       await button('Start sequence').waitFor();
       await button('Cancel').waitFor();
+      const saved = await start();
+      assert.equal(saved.sequence_slug, template.slug);
+      assert.equal(saved.template_id, template.id);
+      assert.equal(saved.template_revision, template.template_revision);
+      assert.equal('steps' in saved, false);
+      assert.deepEqual(await start(), saved);
+
+      await page.getByLabel('First email template').fill('Personal note');
+      await page.getByRole('dialog', {name:/Preview custom sequence/}).waitFor();
+      const custom = await start();
+      assert.notEqual(custom.cadence_slug, template.slug);
+      assert.equal(custom.steps[0].body_text, 'Personal note');
+      for (const field of ['sequence_slug', 'template_id', 'template_revision']) assert.equal(field in custom, false);
+
       await button('Back').click();
+      await page.getByRole('combobox', {name:'Sequence', exact:true}).click();
+      await page.getByRole('option').first().click();
       await page.getByRole('dialog').last().getByText('Edit steps', {exact:true}).click();
-      await page.getByLabel('Step 1 subject').waitFor();
+      await page.getByLabel('Step 1 subject').fill('Custom subject');
+      await button('Preview sequence').click();
+      await page.getByRole('dialog', {name:/Preview custom sequence/}).waitFor();
+      const edited = await start();
+      assert.equal(edited.steps[0].subject, 'Custom subject');
+      assert.equal('sequence_slug' in edited, false);
+      await button('Back').click();
       await page.getByLabel('Sequence identifier').fill('');
       await page.getByRole('dialog').last().getByText('Edit steps', {exact:true}).click();
       assert.equal(await page.getByLabel('Sequence identifier').isVisible(), false);

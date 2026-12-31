@@ -6,8 +6,10 @@ import {
   CrmOAuthVaultRepository,
   CrmPhase2Repository,
   CrmRepository,
+  openSequenceRuns,
   withOrgReadQuery,
   withOrgTx,
+  withOrgWriteQuery,
   type ActorContext,
 } from '@archwayai/crm-db';
 import {
@@ -328,6 +330,14 @@ export async function enrollRepCadence(
     throw new CrmDomainError(422, 'EMPTY_CADENCE', 'Cadence requires at least one step');
   }
   return withOrgTx(deps.pool, ctx.orgId, async (client) => {
+    const open = await openSequenceRuns(client, ctx.orgId, [input.person_id], input.cadence_slug, 'enroll');
+    if (open.some(row => row.legacy_alias_ambiguous)) {
+      throw new CrmDomainError(409, 'CADENCE_LEGACY_ALIAS_AMBIGUOUS',
+        'Multiple saved sequences match an open historical enrollment. Ask an administrator to reconcile it before retrying.');
+    }
+    if (open.length) {
+      throw new CrmDomainError(409, 'ALREADY_ENROLLED', 'This person is already in the sequence.');
+    }
     const firstDelay = input.steps[0]?.delay_hours ?? 0;
     const res = await client.query<Record<string, unknown>>(
       `INSERT INTO public.crm_cadence_runs
@@ -398,6 +408,14 @@ export async function advanceRepCadenceStep(
 }> {
   const now = opts.now ?? new Date();
 
+  const commercialHold = async (personId: string) => {
+    const flags = (await deps.phase2.getCommercialEligibilityFlags(ctx, [personId]))[personId];
+    if (!flags) return 'noop' as const;
+    if (flags.is_existing_customer) return 'paused_existing_customer' as const;
+    if (flags.has_open_critical_support) return 'paused_support_escalation' as const;
+    return null;
+  };
+
   const snapshot = await withOrgTx(deps.pool, ctx.orgId, async (client) => {
     const runRes = await client.query<Record<string, unknown>>(
       `SELECT *, (next_run_at IS NULL OR next_run_at <= now()) AS is_due
@@ -424,8 +442,8 @@ export async function advanceRepCadenceStep(
     );
     const person = personRes.rows[0];
     if (!person) throw new CrmDomainError(404, 'PERSON_NOT_FOUND', 'Cadence recipient no longer exists');
-    const eligibility = (await deps.phase2.getCommercialEligibilityFlags(ctx, [person.id]))[person.id];
-    if (!eligibility) return null;
+    const hold = await commercialHold(person.id);
+    if (hold === 'noop') return null;
 
     // Stop Condition 1: Inbound reply received after cadence started
     const replyRes = await client.query<{ id: string }>(
@@ -450,13 +468,12 @@ export async function advanceRepCadenceStep(
       person,
       hasInboundReply: Boolean(replyRes.rows[0]),
       dealClosed,
-      isExistingCustomer: eligibility.is_existing_customer,
-      hasOpenCriticalSupport: eligibility.has_open_critical_support,
+      hold,
     };
   });
 
   if (!snapshot) return { cadenceRunId, outcome: 'noop' };
-  const { run, person, hasInboundReply, dealClosed, isExistingCustomer, hasOpenCriticalSupport } = snapshot;
+  const { run, person, hasInboundReply, dealClosed, hold } = snapshot;
   if (run.status !== 'active' || (opts.scheduled && !run.is_due)) {
     return { cadenceRunId, outcome: 'noop' };
   }
@@ -474,24 +491,23 @@ export async function advanceRepCadenceStep(
     return { cadenceRunId, outcome: result.rowCount ? status : 'noop' as const };
   };
 
-  const markPausedForEligibility = async (
-    outcome: 'paused_outbound_interlock' | 'paused_existing_customer' | 'paused_support_escalation',
-    reason: string,
-  ) => {
-    const result = await withOrgTx(deps.pool, ctx.orgId, client => client.query(
+  const pauseReasons = {
+    paused_outbound_interlock: 'Commercial outbound interlock active (CRM_DISABLE_AUTOMATED_OUTBOUND)',
+    paused_existing_customer: 'Commercial eligibility hold: existing customer account',
+    paused_support_escalation: 'Commercial eligibility hold: open critical support escalation',
+  };
+  const markPausedForEligibility = async (outcome: keyof typeof pauseReasons) => {
+    const result = await withOrgWriteQuery(deps.pool, ctx.orgId,
       `UPDATE public.crm_cadence_runs SET status = 'paused', stopped_reason = $2, updated_at = now()
        WHERE id = $1 AND status = 'active' AND current_step = $3`,
-      [cadenceRunId, reason, stepIdx],
-    ));
+      [cadenceRunId, pauseReasons[outcome], stepIdx],
+    );
     return { cadenceRunId, outcome: result.rowCount ? outcome : 'noop' as const };
   };
 
   // Enforce fail-closed outbound interlock + stop & commercial eligibility checks BEFORE sending anything
   if (isAutomatedOutboundInterlocked(opts.env)) {
-    return markPausedForEligibility(
-      'paused_outbound_interlock',
-      'Commercial outbound interlock active (CRM_DISABLE_AUTOMATED_OUTBOUND)',
-    );
+    return markPausedForEligibility('paused_outbound_interlock');
   }
   if (person.consent_state === 'withdrawn') {
     return markStopped('stopped_consent', 'Recipient withdrew consent');
@@ -502,18 +518,7 @@ export async function advanceRepCadenceStep(
   if (dealClosed) {
     return markStopped('stopped_deal_closed', 'Associated deal is no longer open');
   }
-  if (isExistingCustomer) {
-    return markPausedForEligibility(
-      'paused_existing_customer',
-      'Commercial eligibility hold: existing customer account',
-    );
-  }
-  if (hasOpenCriticalSupport) {
-    return markPausedForEligibility(
-      'paused_support_escalation',
-      'Commercial eligibility hold: open critical support escalation',
-    );
-  }
+  if (hold) return markPausedForEligibility(hold);
 
   const steps = (run.steps_json as CadenceStepSpec[]) ?? [];
   const step = steps[stepIdx];
@@ -614,6 +619,9 @@ export async function advanceRepCadenceStep(
     if (!current || current.status !== 'active' || current.current_step !== stepIdx) return 'noop';
     if (current.consent_state === 'withdrawn') return 'stopped_consent';
     if (current.has_inbound_reply) return 'stopped_reply';
+    const latestHold = await commercialHold(person.id);
+    if (latestHold === 'noop') return 'noop';
+    if (latestHold) return (await markPausedForEligibility(latestHold)).outcome;
     if (transport === 'shadow' && provider === 'bcc') {
       throw new MailPolicyError(
         'BCC_CAPTURE_ONLY',
@@ -627,9 +635,9 @@ export async function advanceRepCadenceStep(
     );
     return claim.rowCount === 1 ? 'claimed' : 'noop';
   });
-  if (decision === 'noop') return { cadenceRunId, outcome: 'noop' };
   if (decision === 'stopped_consent') return markStopped(decision, 'Recipient withdrew consent');
   if (decision === 'stopped_reply') return markStopped(decision, 'Inbound reply detected on mailbox timeline');
+  if (decision !== 'claimed') return { cadenceRunId, outcome: decision };
 
   let externalMessageId: string;
   if (deps.shadow?.enabled) {

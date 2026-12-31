@@ -1,3 +1,5 @@
+import { formatCurrencyCents } from './format.ts';
+
 // Reports may return a sample of the rows counted in a time window.
 export function windowTotal(values: (number | null)[], count: number): number | null {
   if (values.length !== count) return null;
@@ -22,6 +24,16 @@ export function windowAmount(values: (number | null)[], count: number, mixed: bo
   if (total === null) return '— · Amount unavailable';
   if (total === 0) return '0';
   return (total / 100).toLocaleString('en-US', {maximumFractionDigits: 2}) + ' · Currency unavailable';
+}
+
+export function renewalWindowAmount(rows: { arr_cents: number | null; currency?: string | null }[], count: number) {
+  const values = rows.map(row => row.arr_cents);
+  if (!rows.length || count !== rows.length) return windowAmount(values, count, false);
+  const codes = rows.map(row => row.currency?.trim().toUpperCase() ?? '');
+  if (codes.some(code => !/^[A-Z]{3}$/.test(code))) return '— · Currency unavailable';
+  if (new Set(codes).size > 1) return 'Multiple currencies';
+  const total = windowTotal(values, count);
+  return total === null ? '— · Amount unavailable' : formatCurrencyCents(total, codes[0]);
 }
 
 /** A preview request and an unconfirmed response must never look like saved figures. */
