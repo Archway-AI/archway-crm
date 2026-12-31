@@ -4,6 +4,7 @@ import {
   type MigrationSource,
 } from '@archwayai/crm-contracts';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
+import { UPCOMING_BOOKINGS_SQL } from './upcoming-bookings.js';
 import { CrmDomainError, type ActorContext, type CrmRepository } from './repository.js';
 
 export interface OrgQuotaPolicy {
@@ -604,12 +605,7 @@ export class CrmPhase4Repository {
     const res = await withOrgReadQuery<Record<string, unknown>>(
       this.pool,
       orgId,
-      `SELECT id, host_owner_id, guest_email_norm, guest_name, company_name,
-              person_id, company_id, deal_id, slot_start_at, slot_end_at, timezone, status, notes
-       FROM public.crm_bookings
-       WHERE status = 'confirmed'
-       ORDER BY slot_start_at ASC
-       LIMIT 20`,
+      UPCOMING_BOOKINGS_SQL,
     );
     return res.rows;
   }
