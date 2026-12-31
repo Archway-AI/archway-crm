@@ -118,6 +118,7 @@ import {
   CrmPhase2Repository,
   CrmPhase4Repository,
   CrmRevenueRepository,
+  CrmStandaloneAuthRepository,
   forecastOutcome,
   CrmV17Repository,
   CrmV20Repository,
@@ -194,6 +195,8 @@ import {
   executeGovernedQuoteSend,
   handleCrmMcpRequest,
   isMcpToolReadOnly,
+  PostgresLocalActionLedger,
+  runWithLocalLedgerActor,
   type ActionLedgerPort,
   type JsonRpcRequest,
 } from '@archwayai/crm-mcp';
@@ -325,6 +328,11 @@ import {
 import { computeWebLeadQualification, findStarterPack, WORKSPACE_STARTER_PACKS } from './starter-packs.js';
 import { resolveProposalApproval } from './proposal-reply.js';
 import { computeWebIntentSignal, parseTrackerEvents, renderArchwayTrackerScript } from './web-tracker.js';
+import {
+  authenticateStandaloneUserBearer,
+  registerStandaloneAuthAndWarrantRoutes,
+  type RequestAuthMeta,
+} from './standalone-auth.js';
 
 export interface CrmApiConfig {
   repo: CrmRepository;
@@ -333,6 +341,9 @@ export interface CrmApiConfig {
   replyToDomain: string;
   replySigningSecret: string;
   portalSigningSecret?: string;
+  standaloneAuthSecret?: string;
+  localWarrantSigningSecret?: string;
+  disableLocalLedger?: boolean;
   webhookMasterSecret?: string;
   commerceWebhookSecret?: string;
   stripeWebhookSecret?: string;
@@ -408,6 +419,7 @@ function extractClientIp(c: Context): string {
 type ApiVariables = {
   actor: ActorContext;
   scimScopes?: string[];
+  authMeta?: RequestAuthMeta;
 };
 
 export function createCrmApp(cfg: CrmApiConfig) {
@@ -531,7 +543,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
       resolveEffectiveRolePolicy([], actor.actorId, actor.role),
     );
   };
-  const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret;
+  const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret ?? '';
+  const standaloneAuthSecret = (cfg.standaloneAuthSecret ?? portalSecret).trim();
+  const localWarrantSecret = (cfg.localWarrantSigningSecret ?? portalSecret).trim();
   const webhookMasterSecret = cfg.webhookMasterSecret ?? cfg.replySigningSecret;
   const commerceWebhookSecret = cfg.commerceWebhookSecret ?? webhookMasterSecret;
   const stripeWebhookSecret = (
@@ -543,6 +557,18 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const portalsBaseUrl = (cfg.portalsBaseUrl ?? 'https://portals.crm.archwayai.com').replace(/\/+$/, '');
   const publicBaseUrl = (cfg.publicBaseUrl ?? 'https://api.crm.archwayai.com').replace(/\/+$/, '');
   const appBaseUrl = (cfg.appBaseUrl ?? 'https://crm.archwayai.com').replace(/\/+$/, '');
+  const standaloneAuthRepo =
+    cfg.repo.pool && standaloneAuthSecret ? new CrmStandaloneAuthRepository(cfg.repo.pool) : null;
+  const localLedger =
+    !cfg.ledger && cfg.repo.pool && cfg.disableLocalLedger !== true && localWarrantSecret
+      ? new PostgresLocalActionLedger({
+          pool: cfg.repo.pool,
+          signingSecret: localWarrantSecret,
+          defaultOrgId: cfg.auth.defaultOrgId ?? 'org_demo',
+          approvalBaseUrl: appBaseUrl,
+        })
+      : null;
+  const effectiveLedger: ActionLedgerPort | undefined = cfg.ledger ?? localLedger ?? undefined;
   const rawMailboxAdapters: Partial<Record<RepMailboxProvider, RepMailboxAdapter>> = {
     gmail: new GmailWorkspaceAdapter({ fetch: cfg.oauthFetch }),
     m365: new Microsoft365GraphAdapter({ fetch: cfg.oauthFetch }),
@@ -925,8 +951,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     return { ok: true, privacy_tier: tier, ...result, inbound_classifications: inboundClassifications };
   };
-  const ledgerDryRun: LedgerDryRunFn | undefined = cfg.ledger?.dryRun
-    ? (input) => cfg.ledger!.dryRun!(input)
+  const ledgerDryRun: LedgerDryRunFn | undefined = effectiveLedger?.dryRun
+    ? (input) => effectiveLedger.dryRun!(input)
     : undefined;
   const rbacDeps = {
     repo: cfg.repo,
@@ -974,7 +1000,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     replySigningSecret: cfg.replySigningSecret,
     portalSigningSecret: portalSecret,
     portalsBaseUrl,
-    ledger: cfg.ledger,
+    ledger: effectiveLedger,
     assembleBrief: async (ctx: ActorContext, objectSlug: string, recordId: string) => {
       await assertMcpRecordScope(ctx, objectSlug, recordId, 'read');
       return assembleMeetingBrief({ ...workerDeps, repo: mcpRepo }, ctx, objectSlug, recordId);
@@ -2506,9 +2532,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
       readOnlyHint: readOnly,
       warrantToken,
       verifyWarrant:
-        !readOnly && cfg.ledger
+        !readOnly && effectiveLedger
           ? async (tok, expectedAction) => {
-              const v = await cfg.ledger!.verifyWarrant(tok, expectedAction, {
+              const v = await effectiveLedger.verifyWarrant(tok, expectedAction, {
                 target: `connector:${slug}:${toolName}`,
                 subject: `org:${ctx.orgId}`,
                 inputDigest: computeCanonicalInputDigest({ connector: slug, tool: toolName, arguments: args }),
@@ -3037,6 +3063,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
   // Public signed-token routes (/v1/public/* and /v1/mail/inbound/bcc) verify HMAC signatures before any DB access.
   app.use('/v1/*', async (c, next) => {
     const isUnauthPublicOrWebhook =
+      c.req.path === '/v1/auth/standalone/status' ||
+      c.req.path === '/v1/auth/standalone/setup' ||
+      c.req.path === '/v1/auth/standalone/login' ||
       c.req.path === '/v1/mail/inbound/bcc' ||
       c.req.path === '/v1/mail/inbound/reply' ||
       c.req.path === '/v1/mail/webhooks/resend' ||
@@ -3100,15 +3129,36 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     let actor: ActorContext | null = null;
+    let authMeta: RequestAuthMeta | undefined;
     const channelHeader = c.req.header('x-archway-channel');
     const sourceKind: ActorContext['sourceKind'] = channelHeader === 'in_app' ? 'ui' : 'api';
-    if (token.startsWith('acrm_ag.')) {
+    const allowStandaloneFallback =
+      !cfg.auth.consoleAuth ||
+      cfg.auth.allowStandaloneFallback === true ||
+      process.env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK === '1';
+    if (token.startsWith('acrm_usr.')) {
+      if (!allowStandaloneFallback || !standaloneAuthRepo) {
+        return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Standalone user authentication is disabled' } }, 401);
+      }
+      const userAuth = await authenticateStandaloneUserBearer(token, {
+        signingSecret: standaloneAuthSecret,
+        repo: standaloneAuthRepo,
+        requestedOrgHeader: c.req.header('x-archway-org-id'),
+        sourceKind,
+      });
+      if (!userAuth.ok) {
+        return c.json({ ok: false, error: { code: userAuth.code, message: userAuth.message } }, userAuth.status);
+      }
+      actor = userAuth.actor;
+      authMeta = userAuth.meta;
+    } else if (token.startsWith('acrm_ag.')) {
       const agentAuth = await enterprise.authenticateAgentToken(token);
       if (!agentAuth.ok) {
         const status = agentAuth.code === 'AGENT_KILLED' || agentAuth.code === 'AGENT_PAUSED' ? 403 : 401;
         return c.json({ ok: false, error: { code: agentAuth.code, message: agentAuth.message } }, status);
       }
       actor = agentAuth.actor;
+      authMeta = { mode: 'agent', name: agentAuth.actor.agentPrincipal?.slug ?? agentAuth.actor.actorId };
     } else if (token.startsWith('crm_scim_') && c.req.path.startsWith('/v1/scim/v2/')) {
       const scimOrgId = c.req.header('x-archway-org-id') ?? cfg.auth.defaultOrgId ?? '';
       if (scimOrgId && cfg.repo.pool) {
@@ -3123,10 +3173,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
             role: 'admin',
             teamIds: [],
           };
+          authMeta = { mode: 'scim', name: `scim:${verifiedScim.id}` };
         }
       }
     } else if (cfg.auth.verifyToken) {
       actor = await cfg.auth.verifyToken(token, c.req.raw.headers);
+      if (actor) authMeta = { mode: 'custom', name: actor.actorId };
     } else if (cfg.auth.consoleAuth) {
       const verified = await verifyConsoleJwt(token, cfg.auth.consoleAuth);
       if (verified.ok) {
@@ -3138,12 +3190,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
           role: verified.crmRole,
           teamIds: [],
         };
+        authMeta = { mode: 'console_jwt', email: verified.email ?? null, name: verified.name ?? verified.subject };
       }
     }
-    const allowStandaloneFallback =
-      !cfg.auth.consoleAuth ||
-      cfg.auth.allowStandaloneFallback === true ||
-      process.env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK === '1';
     if (
       !actor &&
       allowStandaloneFallback &&
@@ -3165,6 +3214,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         role,
         teamIds,
       };
+      authMeta = { mode: 'standalone_token', name: actorId };
     }
 
     if (!actor) {
@@ -3183,6 +3233,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
         p.startsWith('/v1/governance/bootstrap/') ||
         p.startsWith('/v1/admin') ||
         p.startsWith('/v1/scim/') ||
+        p.startsWith('/v1/warrants') ||
+        p.startsWith('/v1/auth/standalone/users') ||
         p === '/v1/config' ||
         p.startsWith('/v1/config/');
       if (isGovernanceAdminPath) {
@@ -3329,6 +3381,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     bucket.count += 1;
 
     c.set('actor', actor);
+    if (authMeta) c.set('authMeta', authMeta);
 
     const idemKey = c.req.header('idempotency-key')?.trim();
     const isIdempotentWrite =
@@ -3407,7 +3460,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
       let settledValue: { status: number; contentType: string; responseText: string } | null = null;
       try {
-        await next();
+        await runWithLocalLedgerActor(actor, () => next());
         if (c.res.status >= 200 && c.res.status < 300) {
           const resText = await c.res.clone().text().catch(() => '');
           const contentType = c.res.headers.get('content-type') ?? 'application/json; charset=utf-8';
@@ -3434,7 +3487,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
       return;
     }
 
-    await next();
+    await runWithLocalLedgerActor(actor, () => next());
+  });
+
+  registerStandaloneAuthAndWarrantRoutes(app, {
+    standaloneAuthRepo,
+    standaloneAuthSecret,
+    standaloneAuthEnabled:
+      Boolean(standaloneAuthRepo) &&
+      (!cfg.auth.consoleAuth ||
+        cfg.auth.allowStandaloneFallback === true ||
+        process.env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK === '1'),
+    defaultOrgId: cfg.auth.defaultOrgId ?? 'org_demo',
+    localLedger,
   });
 
   // =========================================================================
@@ -3793,17 +3858,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const before = slug === 'deal' ? existing : null;
 
     // Optional Action Ledger warrant header for approval-gated stage moves
-    const warrantToken = c.req.header('x-archway-warrant') ?? undefined;
+    let warrantToken = c.req.header('x-archway-warrant') ?? undefined;
     let hasApprovalWarrant = false;
     let ledgerActionId: string | null = null;
-    if (warrantToken && cfg.ledger) {
+    if (warrantToken && effectiveLedger) {
       const binding = buildRecordUpdateWarrantBinding({
         objectSlug: slug,
         recordId: existing?.id ? String(existing.id) : id,
         subject: `org:${actor.orgId}`,
         patch: body,
       });
-      const verified = await cfg.ledger.verifyWarrant(warrantToken, binding.action, {
+      const verified = await effectiveLedger.verifyWarrant(warrantToken, binding.action, {
         target: binding.target,
         subject: binding.subject,
         inputDigest: binding.inputDigest,
@@ -3813,20 +3878,75 @@ export function createCrmApp(cfg: CrmApiConfig) {
       }
       hasApprovalWarrant = true;
       ledgerActionId = verified.actionId;
+    } else if (
+      !warrantToken &&
+      localLedger &&
+      !cfg.ledger &&
+      slug === 'deal' &&
+      body.stage_slug !== undefined &&
+      !isAgentActor(actor) &&
+      actor.role === 'admin'
+    ) {
+      const dealRecord = existing ?? (await cfg.repo.getRecord(actor, 'deal', id).catch(() => null))?.record ?? null;
+      const pipelineSlug = String(body.pipeline_slug ?? dealRecord?.pipeline_slug ?? '');
+      const targetPip = pipelineSlug
+        ? await pipelinesRepo.getPipeline(actor, pipelineSlug).catch(() => null)
+        : (await pipelinesRepo.listPipelines(actor).catch(() => [])).find((p) => p.is_default) ?? null;
+      const targetStage = targetPip?.stages.find((s) => s.slug === String(body.stage_slug));
+      const needsApproval =
+        Boolean(targetStage?.stage_gate_json?.requires_approval) || targetStage?.stage_category === 'won';
+      if (needsApproval) {
+        const canonicalId = dealRecord?.id ? String(dealRecord.id) : id;
+        const binding = buildRecordUpdateWarrantBinding({
+          objectSlug: slug,
+          recordId: canonicalId,
+          subject: `org:${actor.orgId}`,
+          patch: body,
+        });
+        const proposal = await localLedger.propose({
+          action: binding.action,
+          target: binding.target,
+          subject: binding.subject,
+          input: binding.input,
+          risk: 'high',
+          amountCents: Number(dealRecord?.amount_cents ?? 0),
+          currency: String(dealRecord?.currency ?? 'USD'),
+          idempotencyKey: `crm_stage_direct_${actor.orgId}_${canonicalId}_${String(body.stage_slug)}_${binding.inputDigest.slice(0, 16)}`,
+        });
+        if (proposal.status === 'approved') {
+          const verified = await localLedger.verifyWarrant(proposal.warrantToken, binding.action, {
+            target: binding.target,
+            subject: binding.subject,
+            inputDigest: binding.inputDigest,
+          });
+          if (verified.valid) {
+            hasApprovalWarrant = true;
+            ledgerActionId = verified.actionId;
+            warrantToken = proposal.warrantToken;
+          }
+        }
+      }
     }
 
     const record = await mutateWithRecordEvent(events, actor.orgId, 'crm_deal_stage_changed',
       async beforeCommit => {
-        const updated = await cfg.repo.updateRecord(actor, slug, id, body, {
-          hasApprovalWarrant,
-          preloadedExisting: existing ?? undefined,
-          // A verified warrant must complete in the external Action Ledger before publication.
-          beforeCommit: !hasApprovalWarrant && slug === 'deal' && body.stage_slug !== undefined ? beforeCommit : undefined,
-        });
-        if (warrantToken && ledgerActionId && cfg.ledger) {
-          await cfg.ledger.complete(ledgerActionId, warrantToken, 'succeeded', String(updated.id));
+        try {
+          const updated = await cfg.repo.updateRecord(actor, slug, id, body, {
+            hasApprovalWarrant,
+            preloadedExisting: existing ?? undefined,
+            // A verified warrant must complete in the external Action Ledger before publication.
+            beforeCommit: !hasApprovalWarrant && slug === 'deal' && body.stage_slug !== undefined ? beforeCommit : undefined,
+          });
+          if (warrantToken && ledgerActionId && effectiveLedger) {
+            await effectiveLedger.complete(ledgerActionId, warrantToken, 'succeeded', String(updated.id));
+          }
+          return updated;
+        } catch (err) {
+          if (warrantToken && ledgerActionId && effectiveLedger) {
+            await effectiveLedger.complete(ledgerActionId, warrantToken, 'failed').catch(() => {});
+          }
+          throw err;
         }
-        return updated;
       },
       (record, locked) => {
         const original = locked ?? before;
@@ -3897,7 +4017,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     const { record: deal } = await cfg.repo.getRecord(actor, 'deal', dealId);
-    if (!cfg.ledger) {
+    if (!effectiveLedger) {
       throw new CrmDomainError(
         403,
         'LEDGER_REQUIRED',
@@ -3912,7 +4032,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       subject: `org:${actor.orgId}`,
       patch,
     });
-    const proposal = await cfg.ledger.propose({
+    const proposal = await effectiveLedger.propose({
       action: binding.action,
       target: binding.target,
       subject: binding.subject,
@@ -3955,6 +4075,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
       );
     }
 
+    if (effectiveLedger === localLedger && localLedger) {
+      const verified = await localLedger.verifyWarrant(proposal.warrantToken, binding.action, {
+        target: binding.target,
+        subject: binding.subject,
+        inputDigest: binding.inputDigest,
+      });
+      if (!verified.valid) {
+        throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? 'Invalid local warrant');
+      }
+    }
+
     const updated = await cfg.repo.updateRecord(
       actor,
       'deal',
@@ -3962,7 +4093,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       patch,
       { hasApprovalWarrant: true },
     );
-    const receipt = await cfg.ledger.complete(
+    const receipt = await effectiveLedger.complete(
       proposal.actionId,
       proposal.warrantToken,
       'succeeded',
@@ -4163,7 +4294,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(422, 'MISSING_RECIPIENT', 'recipient_email is required to approve & send quote');
     }
 
-    if (cfg.ledger) {
+    if (effectiveLedger) {
       const explicitWarrant = body.warrant_token ?? c.req.header('x-archway-warrant') ?? undefined;
       if (explicitWarrant) {
         const out = await executeGovernedQuoteSend(mcpRuntime, actor, quote, recipient, explicitWarrant);
@@ -4181,7 +4312,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       }
 
       const binding = buildQuoteIssueWarrantBinding(quote, recipient);
-      const proposal = await cfg.ledger.propose({
+      const proposal = await effectiveLedger.propose({
         action: binding.action,
         target: binding.target,
         subject: binding.subject,
@@ -4298,7 +4429,23 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const recipient = body.recipient_email ?? (quote.recipient_email ? String(quote.recipient_email) : '');
     if (!recipient) throw new CrmDomainError(422, 'MISSING_RECIPIENT', 'recipient_email is required to issue quote');
 
-    const warrantToken = body.warrant_token ?? c.req.header('x-archway-warrant');
+    let warrantToken = body.warrant_token ?? c.req.header('x-archway-warrant');
+    if (!warrantToken && localLedger && !cfg.ledger && !isAgentActor(actor) && actor.role === 'admin') {
+      const binding = buildQuoteIssueWarrantBinding(quote, recipient);
+      const proposal = await localLedger.propose({
+        action: binding.action,
+        target: binding.target,
+        subject: binding.subject,
+        input: binding.input,
+        risk: 'high',
+        amountCents: Number(quote.total_cents),
+        currency: String(quote.currency),
+        idempotencyKey: `crm_quote_issue_${actor.orgId}_${String(quote.id)}_v${String(quote.version_num)}`,
+      });
+      if (proposal.status === 'approved') {
+        warrantToken = proposal.warrantToken;
+      }
+    }
     if (!warrantToken) {
       throw new CrmDomainError(403, 'WARRANT_REQUIRED', 'Issuing a quote requires a verified Action Ledger warrant');
     }
@@ -8987,8 +9134,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const warrantToken = c.req.header('x-archway-warrant') ?? undefined;
     let hasApprovalWarrant = false;
     const cadenceId = c.req.param('id');
-    if (warrantToken && cfg.ledger) {
-      const verified = await cfg.ledger.verifyWarrant(warrantToken, 'crm.send.cadence_email', {
+    if (warrantToken && effectiveLedger) {
+      const verified = await effectiveLedger.verifyWarrant(warrantToken, 'crm.send.cadence_email', {
         target: `cadence:${cadenceId}`,
         subject: actor.actorId,
         inputDigest: computeCanonicalInputDigest({ cadence_id: cadenceId }),
@@ -9420,7 +9567,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     let grant: { ledger: ActionLedgerPort; actionId: string; warrant: string } | undefined;
     if (approval.kind === 'reply' || proposal.risk === 'high') {
-      if (!cfg.ledger) {
+      if (!effectiveLedger) {
         throw new CrmDomainError(403, 'LEDGER_REQUIRED', 'Action Ledger is required to approve this proposal.');
       }
       const review = proposalReview({
@@ -9433,7 +9580,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         subject: `org:${actor.orgId}`,
         input: review.input,
       });
-      const ledgerRes = await cfg.ledger.propose({
+      const ledgerRes = await effectiveLedger.propose({
         action: binding.action,
         target: binding.target,
         subject: binding.subject,
@@ -9460,7 +9607,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       if (!warrant?.trim() || !ledgerRes.actionId?.trim()) {
         throw new CrmDomainError(403, 'INVALID_WARRANT', 'Missing approval warrant or action.');
       }
-      const verified = await cfg.ledger.verifyWarrant(warrant, binding.action, {
+      const verified = await effectiveLedger.verifyWarrant(warrant, binding.action, {
         target: binding.target,
         subject: binding.subject,
         inputDigest: binding.inputDigest,
@@ -9468,7 +9615,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       if (verified.valid !== true || verified.actionId !== ledgerRes.actionId || verified.warrantToken !== warrant) {
         throw new CrmDomainError(403, 'INVALID_WARRANT', 'This warrant does not authorize the current proposal.');
       }
-      grant = { ledger: cfg.ledger, actionId: verified.actionId, warrant };
+      grant = { ledger: effectiveLedger, actionId: verified.actionId, warrant };
     }
 
     const completeLedger = async (outcome: 'succeeded' | 'failed' | 'unknown') => {
@@ -11766,7 +11913,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     v23,
     wave6,
     events,
-    ledger: cfg.ledger,
+    ledger: effectiveLedger,
+    isLocalLedger: Boolean(localLedger && !cfg.ledger),
     resolveActorPolicy,
   });
 

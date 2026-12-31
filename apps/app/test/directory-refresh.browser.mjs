@@ -129,6 +129,7 @@ export async function checkDirectoryRefresh(browser) {
         // Keep local Next environment files from redirecting this synthetic app to Console.
         ARCHWAY_CONSOLE_URL: '',
         CRM_API_URL: 'http://' + host + ':' + port,
+        ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL: '1',
         ARCHWAY_CRM_TOKEN: 'directory-fixture', ARCHWAY_CRM_ORG_ID: 'org_directory_fixture',
         ARCHWAY_CRM_ACTOR_ID: 'alice',
       },

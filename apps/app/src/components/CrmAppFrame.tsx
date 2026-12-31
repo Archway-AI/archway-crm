@@ -138,6 +138,7 @@ interface CrmAppFrameProps {
   consoleConfigured?: boolean;
   consoleState?: FrameConsole | 'unavailable' | 'none';
   signedIn?: boolean;
+  standaloneSignedIn?: boolean;
   accountName?: string;
   accountEmail?: string;
   children: ReactNode;
@@ -162,6 +163,7 @@ function WorkspaceFrame({
   consoleConfigured = false,
   consoleState = 'none',
   signedIn = false,
+  standaloneSignedIn = false,
   accountName,
   accountEmail,
   children,
@@ -170,6 +172,7 @@ function WorkspaceFrame({
   const pathname = usePathname() || '/today';
   const router = useRouter();
   const signOutRef = useRef<HTMLFormElement>(null);
+  const standaloneSignOutRef = useRef<HTMLFormElement>(null);
   const [mode, setMode] = useState<'light' | 'dark' | 'auto'>('auto');
   const [createOpen, setCreateOpen] = useState(false);
   const [draftLink, setDraftLink] = useState<DraftLinkRequest | null>(null);
@@ -517,10 +520,12 @@ function WorkspaceFrame({
           ? [{ label: 'Sign out', icon: 'arrow' as const, onSelect: () => { if (mayLeaveDraft()) signOutRef.current?.requestSubmit(); } }]
           : consoleConfigured
             ? [{ label: 'Sign in with Archway Console', icon: 'arrow' as const, href: signInHref }]
-            : []),
+            : standaloneSignedIn
+              ? [{ label: 'Sign out', icon: 'arrow' as const, onSelect: () => { if (mayLeaveDraft()) standaloneSignOutRef.current?.requestSubmit(); } }]
+              : []),
       ],
     }),
-    [accountEmail, accountName, consoleConfigured, mode, signInHref, signedIn],
+    [accountEmail, accountName, consoleConfigured, mode, signInHref, signedIn, standaloneSignedIn],
   );
 
   const routeRecordScope = useMemo(() => {
@@ -618,6 +623,10 @@ function WorkspaceFrame({
 
       {consoleConfigured && signedIn && (
         <form ref={signOutRef} method="post" action="/api/auth/sign-out" style={{ display: 'none' }} aria-hidden="true" />
+      )}
+
+      {!consoleConfigured && standaloneSignedIn && (
+        <form ref={standaloneSignOutRef} method="post" action="/api/auth/standalone/logout" style={{ display: 'none' }} aria-hidden="true" />
       )}
 
       {goChordActive ? (

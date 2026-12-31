@@ -52,6 +52,7 @@ import {
 } from './ledger.js';
 
 export * from './ledger.js';
+export * from './local-ledger.js';
 
 export interface McpToolDefinition {
   name: string;

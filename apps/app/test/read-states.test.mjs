@@ -22,19 +22,33 @@ for (const [status, expected] of [[403, /You do not have access to this page.*ad
 
 test('unreachable upstream cannot impersonate an empty account', async t => {
   const original = process.env.CRM_API_URL;
+  const originalAllowLocal = process.env.ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL;
   t.after(() => {
     if (original === undefined) delete process.env.CRM_API_URL;
     else process.env.CRM_API_URL = original;
+    if (originalAllowLocal === undefined) delete process.env.ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL;
+    else process.env.ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL = originalAllowLocal;
   });
   process.env.CRM_API_URL = 'http://localhost';
+  delete process.env.ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL;
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('offline'); });
+
+  // Unauthenticated proxy call fails closed with 401 AUTH_REQUIRED when CRM_API_URL is set
+  const unauthRes = await GET(new NextRequest('http://localhost/api/crm/tasks'), { params: Promise.resolve({path:['tasks']}) });
+  assert.equal(unauthRes.status, 401);
+  assert.equal((await unauthRes.json()).error.code, 'AUTH_REQUIRED');
+
+  // With local opt-in enabled, unreachable upstream returns 503 UPSTREAM_UNAVAILABLE and never preview data
+  process.env.ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL = '1';
   const shell = await fetchShellSummary();
   assert.equal(shell.source, 'failed');
   assert.equal(shell.pendingDecisionsCount, undefined);
   assert.equal(shell.unreadNotificationsCount, undefined);
   const response = await GET(new NextRequest('http://localhost/api/crm/tasks'), { params: Promise.resolve({path:['tasks']}) });
   assert.equal(response.status, 503);
-  assert.equal((await response.json()).ok, false);
+  const body = await response.json();
+  assert.equal(body.ok, false);
+  assert.equal(body.error.code, 'UPSTREAM_UNAVAILABLE');
 });
 
 test('a send without confirmation warns of possible delivery', () => {

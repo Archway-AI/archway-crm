@@ -99,6 +99,8 @@ DECLARE
     'crm_sso_providers',
     'crm_scim_tokens',
     'crm_scim_users',
+    'crm_local_users',
+    'crm_local_warrants',
     'crm_audit_events',
     'crm_config_revisions'
   ];

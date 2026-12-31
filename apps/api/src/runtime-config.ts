@@ -9,6 +9,7 @@ export interface ResolvedApiSecrets {
   commerceWebhookSecret: string;
   webhookMasterSecret?: string;
   standaloneToken?: string;
+  standaloneAuthSecret?: string;
   bccForwardSecret?: string;
 }
 
@@ -51,6 +52,9 @@ export function resolveApiSecretsFromEnv(env: NodeJS.ProcessEnv = process.env): 
     const standaloneToken = assertProductionSecret('ARCHWAY_CRM_TOKEN', env.ARCHWAY_CRM_TOKEN, {
       required: false,
     });
+    const standaloneAuthSecret = assertProductionSecret('CRM_STANDALONE_AUTH_SECRET', env.CRM_STANDALONE_AUTH_SECRET, {
+      required: false,
+    });
     const bccForwardSecret = assertProductionSecret('CRM_BCC_FORWARD_SECRET', rawBccForwardSecret, {
       required: false,
     });
@@ -61,6 +65,7 @@ export function resolveApiSecretsFromEnv(env: NodeJS.ProcessEnv = process.env): 
       commerceWebhookSecret,
       webhookMasterSecret,
       standaloneToken,
+      standaloneAuthSecret,
       bccForwardSecret,
     };
   }
@@ -70,6 +75,7 @@ export function resolveApiSecretsFromEnv(env: NodeJS.ProcessEnv = process.env): 
   const commerceWebhookSecret = env.CRM_COMMERCE_WEBHOOK_SECRET?.trim() || replySigningSecret;
   const webhookMasterSecret = env.CRM_WEBHOOK_MASTER_SECRET?.trim() || undefined;
   const standaloneToken = env.ARCHWAY_CRM_TOKEN?.trim() || undefined;
+  const standaloneAuthSecret = env.CRM_STANDALONE_AUTH_SECRET?.trim() || undefined;
 
   return {
     replySigningSecret,
@@ -77,6 +83,7 @@ export function resolveApiSecretsFromEnv(env: NodeJS.ProcessEnv = process.env): 
     commerceWebhookSecret,
     webhookMasterSecret,
     standaloneToken,
+    standaloneAuthSecret,
     bccForwardSecret: rawBccForwardSecret,
   };
 }

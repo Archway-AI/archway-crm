@@ -9,6 +9,7 @@ export default async function InboxPage() {
     fetchInboxBootstrap(),
   ]);
   const currentActorId =
-    auth.session?.actor.subject ?? process.env.ARCHWAY_CRM_ACTOR_ID ?? 'operator';
+    auth.session?.actor.subject ??
+    (auth.standaloneSession ? `user:${auth.standaloneSession.user.id}` : process.env.ARCHWAY_CRM_ACTOR_ID ?? 'operator');
   return <InboxWorkspace currentActorId={currentActorId} initialData={initialData} />;
 }

@@ -67,6 +67,7 @@ async function main() {
     replyToDomain: nonEmpty(process.env.CRM_MAIL_REPLY_TO_DOMAIN) ?? 'inbound.crm.archwayai.com',
     replySigningSecret: secrets.replySigningSecret,
     portalSigningSecret: secrets.portalSigningSecret,
+    standaloneAuthSecret: secrets.standaloneAuthSecret,
     webhookMasterSecret: secrets.webhookMasterSecret,
     commerceWebhookSecret: secrets.commerceWebhookSecret,
     stripeWebhookSecret: nonEmpty(process.env.STRIPE_WEBHOOK_SECRET) ?? nonEmpty(process.env.CRM_STRIPE_WEBHOOK_SECRET),
