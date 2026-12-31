@@ -7,7 +7,10 @@ target
 **/.astro
 **/dist
 **/*.tsbuildinfo
-.env
-.env.*
+**/.env*
+**/test-results
+**/playwright-report
+**/coverage
+**/.cache
 *.log
 .DS_Store

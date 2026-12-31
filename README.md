@@ -1,16 +1,16 @@
 # Archway CRM
 
-[![CI](https://github.com/Archway-AI/archway-crm/actions/workflows/ci.yml/badge.svg)](https://github.com/Archway-AI/archway-crm/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/Archway-AI/archway-crm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Archway-AI/archway-crm/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Live Demo](https://img.shields.io/badge/Live_Demo-crm.archwayai.com-0d9488.svg)](https://crm.archwayai.com)
 [![PostgreSQL 18](https://img.shields.io/badge/PostgreSQL-18_FORCE_RLS-336791.svg)](docs/database.md)
 [![Rust / WASM](https://img.shields.io/badge/Kernel-Rust_%2F_WASM-dea584.svg)](crates/crm-kernel)
 
-Archway CRM is an Apache-2.0, self-hosted B2B AI CRM built on Rust and WebAssembly (`crates/crm-kernel`), TypeScript and Hono, PostgreSQL 18 with `FORCE ROW LEVEL SECURITY` across 91 tenant tables, Next.js 16, Astro 5, and Temporal. Every query compiles through the Rust/WASM kernel with zero raw SQL interpolation, every tenant table fails closed under the least-privilege `crm_app` role, and every high-risk AI action requires an explicit approval warrant. Analytical snapshots and semantic rollup queries export in DuckDB-compatible NDJSON and SQL formats.
+Archway CRM is an Apache-2.0, self-hosted B2B AI CRM built on Rust and WebAssembly (`crates/crm-kernel`), TypeScript and Hono, PostgreSQL 18 with `FORCE ROW LEVEL SECURITY` across 91 tenant tables, Next.js 16, Astro 5, and optional Temporal. Every query compiles through the Rust/WASM kernel with zero raw SQL interpolation, every tenant table fails closed under the least-privilege `crm_app` role, and every high-risk AI action requires an explicit approval warrant. Analytical snapshots and semantic rollup queries export in DuckDB-compatible NDJSON and SQL formats.
 
-## Quickstart (2 minutes)
+## Quickstart
 
-Install Docker and OpenSSL, then clone the repository and boot the full self-hosted stack with a seeded B2B workspace (`org_demo`).
+Install Docker and OpenSSL, then clone the repository and boot the full self-hosted stack with a seeded B2B workspace (`org_demo`). See [database bootstrap timing](docs/database.md#database-bootstrap-timing) for measured install times and full-stack timing instructions.
 
 ```sh
 git clone https://github.com/Archway-AI/archway-crm.git
@@ -18,14 +18,14 @@ cd archway-crm
 ./deploy/single-host/up.sh --seed
 ```
 
-`./deploy/single-host/up.sh --seed` generates random local secrets in `deploy/.env` (mode `0600`), runs migrations `0001` through `0028` with least-privilege `crm_app`, seeds sample companies, people, deals, quotes, and buyer portal links, and starts `crm-api`, `crm-worker`, `crm-app`, `crm-portals`, and `temporal`.
+`./deploy/single-host/up.sh --seed` generates random local secrets in `deploy/.env` (mode `0600`), runs migrations `0001` through `0028` as `crm_admin` to provision the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`), and seeds sample companies, people, deals, quotes, and buyer portal links as `crm_app`. It then starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`. Pass `--profile temporal` to Docker Compose to start the optional local Temporal dev server.
 
 Open the running local endpoints after boot:
 
 - Operator workspace at `http://127.0.0.1:3020/today`
 - Interactive OpenAPI 3.1 explorer at `http://127.0.0.1:4201/v1/docs`
 - Public buyer portals at `http://127.0.0.1:4321/`
-- Temporal UI at `http://127.0.0.1:8233/`
+- Temporal UI at `http://127.0.0.1:8233/` (optional, when started with `--profile temporal`)
 
 Query the seeded companies over the `/v1/mcp` JSON-RPC 2.0 endpoint, compiled by `crm-kernel` WASM and enforced by PostgreSQL 18 `FORCE RLS`:
 
@@ -39,6 +39,12 @@ curl -fsS http://127.0.0.1:4201/v1/mcp \
 
 To verify both the API and the `/today` workspace in one command, run `node --env-file=deploy/.env scripts/smoke-standalone.mjs`.
 
+Stop the local stack:
+
+```sh
+docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml down
+```
+
 ## Architecture
 
 ```mermaid
@@ -49,7 +55,7 @@ flowchart LR
   API --> KERNEL["crm-kernel (Rust / WASM)"]
   API --> PG[("PostgreSQL 18 (91 FORCE RLS tables)")]
   API --> LEDGER["Approval Gate (Action Ledger warrants)"]
-  WORKER["Durable Worker (Temporal)"] --> PG
+  WORKER["Background Worker (PostgreSQL polling)"] --> PG
   WORKER --> MAIL["Mail and Sync (Gmail, M365, IMAP, Resend, SES)"]
   PG -.-> EXPORT["NDJSON Snapshots (DuckDB / Parquet export)"]
 ```

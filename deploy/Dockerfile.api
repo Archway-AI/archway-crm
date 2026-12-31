@@ -11,21 +11,48 @@ WORKDIR /work
 RUN rustup target add wasm32-unknown-unknown
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
-RUN cargo build -p crm-kernel --target wasm32-unknown-unknown --release --locked
+RUN --mount=type=cache,id=archway-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=archway-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=archway-cargo-target,target=/work/target,sharing=locked \
+    cargo build -p crm-kernel --target wasm32-unknown-unknown --release --locked \
+    && mkdir -p /out \
+    && cp /work/target/wasm32-unknown-unknown/release/crm_kernel.wasm /out/crm_kernel.wasm
 
 FROM ${NODE_IMAGE} AS node-builder
 WORKDIR /app
 ENV CI=true
 RUN corepack enable && corepack prepare pnpm@10 --activate
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
-COPY packages/ ./packages/
+COPY packages/cli/package.json ./packages/cli/
+COPY packages/config/package.json ./packages/config/
+COPY packages/contracts/package.json ./packages/contracts/
+COPY packages/db/package.json ./packages/db/
+COPY packages/flow-extension/package.json ./packages/flow-extension/
+COPY packages/kernel-wasm/package.json ./packages/kernel-wasm/
+COPY packages/mail/package.json ./packages/mail/
+COPY packages/mcp/package.json ./packages/mcp/
+COPY packages/semantic-layer/package.json ./packages/semantic-layer/
+COPY packages/workers/package.json ./packages/workers/
+COPY apps/api/package.json ./apps/api/
+RUN --mount=type=cache,id=archway-pnpm-store,target=/pnpm/store \
+    pnpm install --frozen-lockfile --ignore-scripts --store-dir /pnpm/store --filter @archwayai/crm-api... --filter @archwayai/crm-cli...
+COPY packages/cli/ ./packages/cli/
+COPY packages/config/ ./packages/config/
+COPY packages/contracts/ ./packages/contracts/
+COPY packages/db/ ./packages/db/
+COPY packages/flow-extension/ ./packages/flow-extension/
+COPY packages/kernel-wasm/ ./packages/kernel-wasm/
+COPY packages/mail/ ./packages/mail/
+COPY packages/mcp/ ./packages/mcp/
+COPY packages/semantic-layer/ ./packages/semantic-layer/
+COPY packages/workers/ ./packages/workers/
 COPY apps/api/ ./apps/api/
 COPY sql/ ./sql/
 COPY packs/ ./packs/
-RUN pnpm install --frozen-lockfile --ignore-scripts --filter @archwayai/crm-api... --filter @archwayai/crm-cli...
 RUN mkdir -p packages/kernel-wasm/dist
-COPY --from=wasm-builder /work/target/wasm32-unknown-unknown/release/crm_kernel.wasm packages/kernel-wasm/dist/crm_kernel.wasm
-RUN pnpm --filter @archwayai/crm-api... build && pnpm --filter @archwayai/crm-cli... build
+COPY --from=wasm-builder /out/crm_kernel.wasm packages/kernel-wasm/dist/crm_kernel.wasm
+RUN pnpm --filter @archwayai/crm-api... build && pnpm --filter @archwayai/crm-cli... build \
+    && rm -rf packages/*/test apps/api/test
 
 FROM ${NODE_IMAGE} AS runtime
 LABEL org.opencontainers.image.title="archway-crm-api" \
@@ -36,6 +63,7 @@ WORKDIR /app
 ENV NODE_ENV=production \
     CRM_API_HOST=0.0.0.0 \
     CRM_API_PORT=4201
+COPY --chown=node:node LICENSE NOTICE ./
 COPY --from=node-builder --chown=node:node /app/package.json /app/pnpm-workspace.yaml ./
 COPY --from=node-builder --chown=node:node /app/node_modules ./node_modules
 COPY --from=node-builder --chown=node:node /app/packages ./packages
@@ -44,6 +72,6 @@ COPY --from=node-builder --chown=node:node /app/sql ./sql
 COPY --from=node-builder --chown=node:node /app/packs ./packs
 USER node
 EXPOSE 4201
-HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --retries=5 \
+HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --start-interval=2s --retries=5 \
   CMD ["node", "-e", "const p=process.env.CRM_API_PORT||process.env.PORT||'4201';fetch('http://127.0.0.1:'+p+'/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 CMD ["node", "apps/api/dist/server.js"]

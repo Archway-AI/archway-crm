@@ -143,7 +143,7 @@ describe('Archway CRM shadow safety fence (API + Webhooks + Workers + Calendar)'
     const repo = {
       pool: fakePool,
       async getRecord(_actor, slug, id) {
-        return { id, object_slug: slug, title: 'Magic Story Enterprise' };
+        return { id, object_slug: slug, title: 'Fieldwork Goods Enterprise' };
       },
       async createActivity(_actor, input) {
         return { id: 'act_shadow_1', ...input };
@@ -180,7 +180,7 @@ describe('Archway CRM shadow safety fence (API + Webhooks + Workers + Calendar)'
           'content-type': 'application/json',
         },
         body: JSON.stringify({
-          to_email: 'vp@magicstory.example',
+          to_email: 'vp@fieldwork.example',
           subject: 'Deal Room Proposal & E-Sign',
           text: 'Please review the enterprise agreement.',
         }),
@@ -392,7 +392,7 @@ describe('Archway CRM shadow safety fence (API + Webhooks + Workers + Calendar)'
       summary: 'Discovery Call',
       startAt: '2026-12-24T15:00:00.000Z',
       endAt: '2026-12-24T15:30:00.000Z',
-      attendeeEmail: 'guest@magicstory.example',
+      attendeeEmail: 'guest@fieldwork.example',
     });
     assert.equal(calendarCreateCalls, 0);
     assert.equal(created.provider, 'google_calendar');
