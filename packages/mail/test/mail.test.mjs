@@ -42,9 +42,11 @@ describe('@archwayai/crm-mail', () => {
     });
 
     let capturedHeaders = {};
+    let capturedBody = null;
     const resend = new ResendMailTransport('re_test_key_mock', {
       fetch: async (_url, init) => {
         capturedHeaders = init?.headers ?? {};
+        capturedBody = JSON.parse(String(init?.body ?? '{}'));
         return new Response(JSON.stringify({ id: 'email_resend_123' }), { status: 200 });
       },
     });
@@ -56,9 +58,15 @@ describe('@archwayai/crm-mail', () => {
       text: 'Attached quote for Q1.',
       category: 'quote_proposal',
       idempotencyKey: 'act_warrant_999',
+      orgId: 'org_acme',
+      tags: { quote_id: 'q_123' },
     });
     assert.equal(out.messageId, 'email_resend_123');
     assert.equal(capturedHeaders['idempotency-key'], 'act_warrant_999');
+    assert.deepEqual(capturedBody.tags, [
+      { name: 'org_id', value: 'org_acme' },
+      { name: 'quote_id', value: 'q_123' },
+    ]);
 
     // Svix signature check
     const rawBody = JSON.stringify({ type: 'email.delivered', data: { email_id: 'email_resend_123' } });

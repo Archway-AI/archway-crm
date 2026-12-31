@@ -378,20 +378,28 @@ export async function runOrgMailboxSyncSweep(
       continue;
     }
 
-    const accessToken =
-      mb.connect_binding_ref && deps.resolveConnectToken
-        ? await deps.resolveConnectToken(String(mb.connect_binding_ref), orgId)
-        : undefined;
-    mailboxesPolled += 1;
-    const syncOut = await adapter.sync((mb.cursor_json as Record<string, unknown>) ?? {}, {
-      accessToken,
-      privacyTier: tier,
-    });
-    const redacted = syncOut.messages.map((m) => prepareMailboxMessage(m, tier));
-    const ingested = await deps.phase2.ingestMailboxMessages(actor, mailboxId, redacted, syncOut.nextCursor);
-    messagesSynced += ingested.syncedCount;
-    deduplicated += ingested.deduplicatedCount;
-    await classifySyncedInbound(mailboxId, provider, tier, syncOut.messages, ingested.inbound);
+    try {
+      const accessToken =
+        mb.connect_binding_ref && deps.resolveConnectToken
+          ? await deps.resolveConnectToken(String(mb.connect_binding_ref), orgId)
+          : undefined;
+      mailboxesPolled += 1;
+      const syncOut = await adapter.sync((mb.cursor_json as Record<string, unknown>) ?? {}, {
+        accessToken,
+        privacyTier: tier,
+      });
+      const redacted = syncOut.messages.map((m) => prepareMailboxMessage(m, tier));
+      const ingested = await deps.phase2.ingestMailboxMessages(actor, mailboxId, redacted, syncOut.nextCursor);
+      messagesSynced += ingested.syncedCount;
+      deduplicated += ingested.deduplicatedCount;
+      await classifySyncedInbound(mailboxId, provider, tier, syncOut.messages, ingested.inbound);
+    } catch (err) {
+      errors.push({
+        mailboxId,
+        provider,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   return { mailboxesPolled, messagesSynced, deduplicated, inboundClassified, errors };

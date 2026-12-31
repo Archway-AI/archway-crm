@@ -4,6 +4,7 @@ import {
   assertTransactionalPolicy,
   MailPolicyError,
   ResendMailTransport,
+  resolveTransactionalMailTags,
   SandboxMailTransport,
   type MailSendResult,
   type TransactionalMailMessage,
@@ -221,9 +222,7 @@ export class ShadowSinkMailTransport implements TransactionalMailTransport {
         subject: msg.subject,
         text: msg.text,
         html: msg.html,
-        tags: msg.tags
-          ? Object.entries(msg.tags).map(([name, value]) => ({ name, value }))
-          : undefined,
+        tags: resolveTransactionalMailTags(msg),
         category: msg.category,
         shadow: true,
         service: 'archway-crm',

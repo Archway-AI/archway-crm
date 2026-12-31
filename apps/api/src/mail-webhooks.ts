@@ -6,7 +6,7 @@ import {
   withOrgTx,
   type ActorContext,
 } from '@archwayai/crm-db';
-import { verifyResendSvixSignature } from '@archwayai/crm-mail';
+import { verifyResendSvixSignature, verifySignedRecordReplyTo } from '@archwayai/crm-mail';
 import { verifyUnsubscribeToken } from '@archwayai/crm-workers';
 
 const ORG_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -15,8 +15,8 @@ export interface MailWebhookRoutesDeps {
   repo: CrmRepository;
   wave6: CrmWave6Repository;
   trackingSecret: string;
+  replySigningSecret?: string;
   resendWebhookSecret?: string;
-  defaultOrgId?: string;
   emitEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<void>;
 }
 
@@ -67,6 +67,72 @@ function extractResendTags(rawTags: unknown): Map<string, string> {
     }
   }
   return map;
+}
+
+function extractEmailAddresses(raw: unknown): string[] {
+  const rawItems: string[] = [];
+  if (typeof raw === 'string') {
+    rawItems.push(raw);
+  } else if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (typeof entry === 'string') rawItems.push(entry);
+    }
+  }
+  const addrs: string[] = [];
+  for (const item of rawItems) {
+    for (const part of item.split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const bracketMatch = /<([^>]+)>/.exec(trimmed);
+      const addr = (bracketMatch ? bracketMatch[1]! : trimmed).trim();
+      if (addr) addrs.push(addr);
+    }
+  }
+  return addrs;
+}
+
+function extractReplyToCandidates(data: { reply_to?: unknown; headers?: unknown } | undefined): string[] {
+  if (!data) return [];
+  const candidates: string[] = [];
+  candidates.push(...extractEmailAddresses(data.reply_to));
+  const rawHeaders = data.headers;
+  if (Array.isArray(rawHeaders)) {
+    for (const item of rawHeaders) {
+      if (item && typeof item === 'object' && 'name' in item && 'value' in item) {
+        const name = String((item as { name?: unknown }).name ?? '').trim().toLowerCase();
+        if (name === 'reply-to') {
+          candidates.push(...extractEmailAddresses((item as { value?: unknown }).value));
+        }
+      }
+    }
+  } else if (rawHeaders && typeof rawHeaders === 'object') {
+    for (const [k, v] of Object.entries(rawHeaders as Record<string, unknown>)) {
+      if (k.trim().toLowerCase() === 'reply-to') {
+        candidates.push(...extractEmailAddresses(v));
+      }
+    }
+  }
+  return [...new Set(candidates)];
+}
+
+function resolveSignedResendOrgId(
+  data: { tags?: unknown; reply_to?: unknown; headers?: unknown } | undefined,
+  tags: Map<string, string>,
+  replySigningSecret?: string,
+): string | null {
+  const tagOrgId = (tags.get('org_id') ?? '').trim();
+  if (tagOrgId) {
+    return ORG_ID_RE.test(tagOrgId) ? tagOrgId : null;
+  }
+  const secret = (replySigningSecret ?? '').trim();
+  if (!secret) return null;
+  for (const candidate of extractReplyToCandidates(data)) {
+    const verified = verifySignedRecordReplyTo(candidate, secret);
+    if (verified.ok && ORG_ID_RE.test(verified.orgId)) {
+      return verified.orgId;
+    }
+  }
+  return null;
 }
 
 function wantsHtml(c: Context): boolean {
@@ -148,6 +214,10 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
 
     const messageRef = payload.message_ref || `unsub_${payload.cadence_run_id ?? emailNorm ?? 'direct'}`;
     await withOrgTx(deps.repo.pool, payload.org_id, async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2 || ':unsubscribe', 0))`,
+        [payload.org_id, messageRef],
+      );
       const existing = await client.query<{ id: string }>(
         `SELECT id FROM public.crm_email_tracking_events
          WHERE org_id = $1 AND message_ref = $2 AND event_type = 'unsubscribe'
@@ -250,6 +320,8 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
         email_id?: string;
         to?: string | string[];
         from?: string;
+        reply_to?: unknown;
+        headers?: unknown;
         subject?: string;
         bounce?: { message?: string; type?: string };
         tags?: unknown;
@@ -267,9 +339,18 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
     }
 
     const tags = extractResendTags(parsed.data?.tags);
-    const orgId = (tags.get('org_id') || c.req.header('x-archway-org-id') || deps.defaultOrgId || '').trim();
-    if (!orgId || !ORG_ID_RE.test(orgId)) {
-      return c.json({ ok: true, handled: false, reason: 'missing_org_context', event_type: eventType }, 202);
+    const orgId = resolveSignedResendOrgId(parsed.data, tags, deps.replySigningSecret);
+    if (!orgId) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'MISSING_ORG_ID',
+            message: 'Signed Resend webhook payload must contain a valid org_id tag or verified signed reply-to address',
+          },
+        },
+        422,
+      );
     }
 
     const rawRecipients = Array.isArray(parsed.data?.to)
@@ -299,6 +380,20 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
     const nowIso = new Date().toISOString();
 
     const outcome = await withOrgTx(deps.repo.pool, orgId, async (client) => {
+      const trackingEventType = isComplaint ? 'unsubscribe' : 'bounce';
+      const trackingAgent = isComplaint ? 'resend_complaint' : 'resend_bounce';
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2 || ':' || $3, 0))`,
+        [orgId, messageRef, trackingEventType],
+      );
+      const existingTracking = await client.query<{ id: string }>(
+        `SELECT id FROM public.crm_email_tracking_events
+         WHERE org_id = $1 AND message_ref = $2 AND event_type = $3
+         LIMIT 1`,
+        [orgId, messageRef, trackingEventType],
+      );
+      const deduplicated = existingTracking.rows.length > 0;
+
       const peopleRes = await client.query<{ id: string; primary_email_norm: string }>(
         `SELECT id, primary_email_norm
          FROM public.crm_people
@@ -349,54 +444,56 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
         );
         pausedCadenceIds = cadenceRes.rows.map((r) => r.id);
 
-        const auditAction = isComplaint ? 'person.email_complained' : 'person.email_bounced';
-        const auditPayload = JSON.stringify({
-          event_type: eventType,
-          email_id: messageRef,
-          reason: reasonDetail,
-          consent_state: { after: 'withdrawn' },
-          suppressed: true,
-          paused_cadence_ids: pausedCadenceIds,
-        });
+        if (!deduplicated) {
+          const auditAction = isComplaint ? 'person.email_complained' : 'person.email_bounced';
+          const auditPayload = JSON.stringify({
+            event_type: eventType,
+            email_id: messageRef,
+            reason: reasonDetail,
+            consent_state: { after: 'withdrawn' },
+            suppressed: true,
+            paused_cadence_ids: pausedCadenceIds,
+          });
+          await client.query(
+            `INSERT INTO public.crm_audit_events
+               (org_id, actor_kind, actor_id, source_kind, object_slug, record_id, action, field_changes_json)
+             SELECT $1, 'sync', 'resend_webhook', 'sync', 'person', u.person_id, $3, $4::jsonb
+             FROM unnest($2::uuid[]) AS u(person_id)`,
+            [orgId, personIds, auditAction, auditPayload],
+          );
+        }
+      }
+
+      if (!deduplicated) {
         await client.query(
-          `INSERT INTO public.crm_audit_events
-             (org_id, actor_kind, actor_id, source_kind, object_slug, record_id, action, field_changes_json)
-           SELECT $1, 'sync', 'resend_webhook', 'sync', 'person', u.person_id, $3, $4::jsonb
-           FROM unnest($2::uuid[]) AS u(person_id)`,
-          [orgId, personIds, auditAction, auditPayload],
+          `INSERT INTO public.crm_email_tracking_events (
+             org_id, message_ref, template_slug, variant_key,
+             object_slug, record_id, recipient_email, event_type, user_agent
+           )
+           SELECT $1, $2, $3, $4,
+                  CASE WHEN u.person_id IS NOT NULL THEN 'person' ELSE NULL END,
+                  u.person_id,
+                  u.recipient_email,
+                  $5,
+                  $6
+           FROM unnest($7::text[], $8::uuid[]) AS u(recipient_email, person_id)`,
+          [
+            orgId,
+            messageRef,
+            templateSlug,
+            variantKey,
+            trackingEventType,
+            trackingAgent,
+            recipientEmails,
+            recipientEmails.map((email) => personByEmail.get(email) ?? null),
+          ],
         );
       }
 
-      const trackingEventType = isComplaint ? 'unsubscribe' : 'bounce';
-      const trackingAgent = isComplaint ? 'resend_complaint' : 'resend_bounce';
-      await client.query(
-        `INSERT INTO public.crm_email_tracking_events (
-           org_id, message_ref, template_slug, variant_key,
-           object_slug, record_id, recipient_email, event_type, user_agent
-         )
-         SELECT $1, $2, $3, $4,
-                CASE WHEN u.person_id IS NOT NULL THEN 'person' ELSE NULL END,
-                u.person_id,
-                u.recipient_email,
-                $5,
-                $6
-         FROM unnest($7::text[], $8::uuid[]) AS u(recipient_email, person_id)`,
-        [
-          orgId,
-          messageRef,
-          templateSlug,
-          variantKey,
-          trackingEventType,
-          trackingAgent,
-          recipientEmails,
-          recipientEmails.map((email) => personByEmail.get(email) ?? null),
-        ],
-      );
-
-      return { personIds, pausedCadenceIds };
+      return { personIds, pausedCadenceIds, deduplicated };
     });
 
-    if (deps.emitEvent) {
+    if (deps.emitEvent && !outcome.deduplicated) {
       await deps
         .emitEvent(orgId, isComplaint ? 'crm_email_complained' : 'crm_email_bounced', {
           email_id: messageRef,
@@ -413,6 +510,7 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
       {
         ok: true,
         handled: true,
+        deduplicated: outcome.deduplicated,
         event_type: eventType,
         org_id: orgId,
         affected_emails: recipientEmails,

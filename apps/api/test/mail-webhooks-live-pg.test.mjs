@@ -14,7 +14,7 @@ import {
   withOrgReadQuery,
   withOrgTx,
 } from '@archwayai/crm-db';
-import { SandboxMailTransport } from '@archwayai/crm-mail';
+import { buildSignedRecordReplyTo, SandboxMailTransport } from '@archwayai/crm-mail';
 import {
   drainQueuedPlaybookRuns,
   runCustomPlaybookRulesForEvent,
@@ -330,6 +330,53 @@ test(
     });
     assert.equal(unauthWebhook.status, 401);
 
+    // Reject unsigned x-archway-org-id header when signed Svix payload lacks org_id tag and signed reply-to (422 MISSING_ORG_ID)
+    const unsignedHeaderBody = JSON.stringify({
+      type: 'email.bounced',
+      data: {
+        email_id: 're_email_no_org_1',
+        to: ['bounce-user@acme.example'],
+      },
+    });
+    const unsignedHeaderRes = await app.request('/v1/mail/webhooks/resend', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-archway-org-id': orgId,
+        ...signSvix(unsignedHeaderBody, resendSecret),
+      },
+      body: unsignedHeaderBody,
+    });
+    assert.equal(unsignedHeaderRes.status, 422);
+    const unsignedHeaderJson = await unsignedHeaderRes.json();
+    assert.equal(unsignedHeaderJson.error.code, 'MISSING_ORG_ID');
+
+    // Reject tampered reply+ address in data.reply_to with 422 MISSING_ORG_ID
+    const tamperedReplyBody = JSON.stringify({
+      type: 'email.bounced',
+      data: {
+        email_id: 're_email_tampered_reply_1',
+        to: ['bounce-user@acme.example'],
+        reply_to: [`reply+${orgId}.q.aaaaaaaabbbbbbbbcccccccccc.2222222222222@inbound.archway.local`],
+      },
+    });
+    const tamperedReplyRes = await app.request('/v1/mail/webhooks/resend', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...signSvix(tamperedReplyBody, resendSecret) },
+      body: tamperedReplyBody,
+    });
+    assert.equal(tamperedReplyRes.status, 422);
+    assert.equal((await tamperedReplyRes.json()).error.code, 'MISSING_ORG_ID');
+
+    // Verify zero mutation happened to bounce-user from the rejected webhooks
+    const beforeValidBounce = await withOrgReadQuery(
+      appPool,
+      orgId,
+      `SELECT consent_state FROM public.crm_people WHERE id = $1`,
+      [bouncedPerson.json.record.id],
+    );
+    assert.notEqual(beforeValidBounce.rows[0].consent_state, 'withdrawn');
+
     // Valid Svix email.bounced webhook suppresses person, pauses active cadence & logs bounce event
     const bounceBody = JSON.stringify({
       type: 'email.bounced',
@@ -351,7 +398,58 @@ test(
     assert.equal(bounceRes.status, 200);
     const bounceJson = await bounceRes.json();
     assert.equal(bounceJson.handled, true);
+    assert.equal(bounceJson.deduplicated, false);
     assert.deepEqual(bounceJson.paused_cadence_ids, [bouncedRun.json.run.id]);
+
+    // Svix retry of the same email.bounced event is deduplicated (no double-counted bounce tracking or audit row)
+    const bounceRetryRes = await app.request('/v1/mail/webhooks/resend', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...signSvix(bounceBody, resendSecret) },
+      body: bounceBody,
+    });
+    assert.equal(bounceRetryRes.status, 200);
+    assert.equal((await bounceRetryRes.json()).deduplicated, true);
+
+    const bounceCounts = await withOrgReadQuery(
+      appPool,
+      orgId,
+      `SELECT
+         (SELECT count(*)::int FROM public.crm_email_tracking_events WHERE org_id = $1 AND message_ref = 're_email_bounce_1' AND event_type = 'bounce') AS track_n,
+         (SELECT count(*)::int FROM public.crm_audit_events WHERE org_id = $1 AND record_id = $2 AND action = 'person.email_bounced') AS audit_n`,
+      [orgId, bouncedPerson.json.record.id],
+    );
+    assert.deepEqual(bounceCounts.rows[0], { track_n: 1, audit_n: 1 });
+
+    // Valid Svix email.bounced resolving org_id strictly from HMAC-verified signed reply_to when tags omit org_id
+    const replySignedPerson = await api('POST', '/v1/objects/person/records', {
+      first_name: 'SignedReply',
+      email: 'signed-reply-bounce@acme.example',
+    });
+    assert.equal(replySignedPerson.status, 201);
+    const signedReplyTo = buildSignedRecordReplyTo(
+      orgId,
+      'person',
+      replySignedPerson.json.record.id,
+      'inbound.archway.local',
+      'mw_reply_secret_2026_32_bytes_ok!',
+    );
+    const replyBounceBody = JSON.stringify({
+      type: 'email.bounced',
+      data: {
+        email_id: 're_email_reply_bounce_1',
+        to: ['signed-reply-bounce@acme.example'],
+        headers: [{ name: 'Reply-To', value: `Archway CRM <${signedReplyTo}>` }],
+      },
+    });
+    const replyBounceRes = await app.request('/v1/mail/webhooks/resend', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...signSvix(replyBounceBody, resendSecret) },
+      body: replyBounceBody,
+    });
+    assert.equal(replyBounceRes.status, 200);
+    const replyBounceJson = await replyBounceRes.json();
+    assert.equal(replyBounceJson.org_id, orgId);
+    assert.deepEqual(replyBounceJson.affected_person_ids, [replySignedPerson.json.record.id]);
 
     const bouncedDb = await withOrgReadQuery(
       appPool,
@@ -367,7 +465,7 @@ test(
     assert.equal(bouncedDb.rows[0].custom_fields.email_suppressed, true);
     assert.equal(bouncedDb.rows[0].cadence_status, 'paused');
 
-    // Valid Svix email.complained webhook stops cadence and records complaint
+    // Valid Svix email.complained webhook stops cadence and records complaint, deduplicated on retry
     const complaintBody = JSON.stringify({
       type: 'email.complained',
       data: {
@@ -382,6 +480,21 @@ test(
       body: complaintBody,
     });
     assert.equal(complaintRes.status, 200);
+    const complaintRetryRes = await app.request('/v1/mail/webhooks/resend', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...signSvix(complaintBody, resendSecret) },
+      body: complaintBody,
+    });
+    assert.equal(complaintRetryRes.status, 200);
+    assert.equal((await complaintRetryRes.json()).deduplicated, true);
+    const complaintCounts = await withOrgReadQuery(
+      appPool,
+      orgId,
+      `SELECT count(*)::int AS track_n FROM public.crm_email_tracking_events
+       WHERE org_id = $1 AND message_ref = 're_email_complaint_1' AND event_type = 'unsubscribe'`,
+      [orgId],
+    );
+    assert.equal(complaintCounts.rows[0].track_n, 1);
     const complaintDb = await withOrgReadQuery(
       appPool,
       orgId,

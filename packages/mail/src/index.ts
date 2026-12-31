@@ -18,6 +18,7 @@ export interface TransactionalMailMessage {
   html?: string;
   category: MailCategory;
   idempotencyKey: string;
+  orgId?: string;
   tags?: Record<string, string>;
 }
 
@@ -248,6 +249,24 @@ export function verifyResendSvixSignature(
   return false;
 }
 
+export function resolveTransactionalMailTags(
+  msg: Pick<TransactionalMailMessage, 'orgId' | 'tags'>,
+): Array<{ name: string; value: string }> | undefined {
+  const merged: Record<string, string> = {};
+  if (msg.orgId?.trim()) {
+    merged.org_id = msg.orgId.trim();
+  }
+  if (msg.tags) {
+    for (const [rawName, rawValue] of Object.entries(msg.tags)) {
+      const name = rawName.trim();
+      const value = String(rawValue).trim();
+      if (name && value) merged[name] = value;
+    }
+  }
+  const entries = Object.entries(merged);
+  return entries.length > 0 ? entries.map(([name, value]) => ({ name, value })) : undefined;
+}
+
 export class ResendMailTransport implements TransactionalMailTransport {
   readonly provider = 'resend' as const;
   private readonly baseUrl: string;
@@ -277,9 +296,7 @@ export class ResendMailTransport implements TransactionalMailTransport {
         subject: msg.subject,
         text: msg.text,
         html: msg.html,
-        tags: msg.tags
-          ? Object.entries(msg.tags).map(([name, value]) => ({ name, value }))
-          : undefined,
+        tags: resolveTransactionalMailTags(msg),
       }),
     });
     if (!res.ok) {

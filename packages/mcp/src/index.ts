@@ -2917,7 +2917,8 @@ export async function executeGovernedQuoteSend(
       text: `Hello,\n\nPlease review Quote v${quote.version_num} (${quote.title}) for ${quote.currency} ${(Number(quote.total_cents) / 100).toFixed(2)}.\nReply directly to this email to log feedback on the deal timeline.\n`,
       category: 'quote_proposal',
       idempotencyKey: verified.actionId,
-      tags: { deal_id: String(quote.deal_id), quote_id: String(quote.id) },
+      orgId: ctx.orgId,
+      tags: { org_id: ctx.orgId, deal_id: String(quote.deal_id), quote_id: String(quote.id) },
     });
 
     const completion = await runtime.ledger.complete(

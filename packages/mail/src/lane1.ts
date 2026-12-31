@@ -109,6 +109,72 @@ function wrapBase64Lines(text: string): string {
   return lines.join('\r\n');
 }
 
+function encodeRfc2047Subject(subject: string): string {
+  if (/^[\x20-\x7e]*$/.test(subject) && subject.length <= 900) return subject;
+  const words: string[] = [];
+  let chunk = '';
+  for (const ch of subject) {
+    if (Buffer.byteLength(chunk + ch, 'utf8') > 45) {
+      words.push(chunk);
+      chunk = '';
+    }
+    chunk += ch;
+  }
+  if (chunk) words.push(chunk);
+  return words.map((w) => `=?UTF-8?B?${Buffer.from(w, 'utf8').toString('base64')}?=`).join('\r\n ');
+}
+
+function buildRepOutboundMimeMessage(
+  input: RepOutboundEmailInput,
+  extraHeaders: Array<[string, string]>,
+  boundaryPrefix: string,
+): string {
+  const fromEmail = assertSafeHeaderValue(input.fromEmail, 'From').trim();
+  const toEmail = assertSafeHeaderValue(input.toEmail, 'To').trim();
+  const subject = encodeRfc2047Subject(assertSafeHeaderValue(input.subject, 'Subject'));
+  const inReplyTo = input.inReplyTo ? assertSafeHeaderValue(input.inReplyTo, 'In-Reply-To').trim() : undefined;
+
+  const headerLines = [
+    `From: ${fromEmail}`,
+    `To: ${toEmail}`,
+    `Subject: ${subject}`,
+    ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`] : []),
+    'MIME-Version: 1.0',
+    ...extraHeaders.map(([name, value]) => `${name}: ${value}`),
+  ];
+
+  if (input.html) {
+    const boundary = `=_acrm_${boundaryPrefix}_${createHash('sha256')
+      .update(`${input.idempotencyKey}:${randomBytes(8).toString('hex')}`)
+      .digest('hex')
+      .slice(0, 24)}`;
+    return [
+      ...headerLines,
+      `Content-Type: multipart/alternative; boundary="${boundary}"`,
+      '',
+      `--${boundary}`,
+      'Content-Type: text/plain; charset="UTF-8"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      wrapBase64Lines(input.text),
+      `--${boundary}`,
+      'Content-Type: text/html; charset="UTF-8"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      wrapBase64Lines(input.html),
+      `--${boundary}--`,
+      '',
+    ].join('\r\n');
+  }
+
+  return [
+    ...headerLines,
+    'Content-Type: text/plain; charset="UTF-8"',
+    '',
+    input.text.replace(/\r?\n/g, '\r\n'),
+  ].join('\r\n');
+}
+
 function stripHtmlToPlainText(html: string): string {
   return html
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
@@ -423,52 +489,8 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
     if (!opts.accessToken) {
       throw new MailPolicyError('MISSING_CONNECT_TOKEN', 'Gmail send requires a runtime token resolved from connect_binding_ref');
     }
-    const fromEmail = assertSafeHeaderValue(input.fromEmail, 'From').trim();
-    const toEmail = assertSafeHeaderValue(input.toEmail, 'To').trim();
-    const subject = assertSafeHeaderValue(input.subject, 'Subject');
-    const inReplyTo = input.inReplyTo ? assertSafeHeaderValue(input.inReplyTo, 'In-Reply-To').trim() : undefined;
     const extraHeaders = sanitizeOutboundHeaders(input.headers);
-
-    const headerLines = [
-      `From: ${fromEmail}`,
-      `To: ${toEmail}`,
-      `Subject: ${subject}`,
-      ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`] : []),
-      'MIME-Version: 1.0',
-      ...extraHeaders.map(([name, value]) => `${name}: ${value}`),
-    ];
-
-    let mimeMessage: string;
-    if (input.html) {
-      const boundary = `=_acrm_gm_${createHash('sha256')
-        .update(`${input.idempotencyKey}:${randomBytes(8).toString('hex')}`)
-        .digest('hex')
-        .slice(0, 24)}`;
-      mimeMessage = [
-        ...headerLines,
-        `Content-Type: multipart/alternative; boundary="${boundary}"`,
-        '',
-        `--${boundary}`,
-        'Content-Type: text/plain; charset="UTF-8"',
-        'Content-Transfer-Encoding: base64',
-        '',
-        wrapBase64Lines(input.text),
-        `--${boundary}`,
-        'Content-Type: text/html; charset="UTF-8"',
-        'Content-Transfer-Encoding: base64',
-        '',
-        wrapBase64Lines(input.html),
-        `--${boundary}--`,
-        '',
-      ].join('\r\n');
-    } else {
-      mimeMessage = [
-        ...headerLines,
-        'Content-Type: text/plain; charset="UTF-8"',
-        '',
-        input.text,
-      ].join('\r\n');
-    }
+    const mimeMessage = buildRepOutboundMimeMessage(input, extraHeaders, 'gm');
     const raw = Buffer.from(mimeMessage, 'utf8').toString('base64url');
 
     const res = await this.fetchImpl(`${this.baseUrl}/users/me/messages/send`, {
@@ -486,6 +508,12 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
 }
 
 const MAX_M365_DELTA_PAGES = 5;
+const MAX_M365_PAGE_SIZE = 50;
+
+function withRemainingTop(url: string, remaining: number): string {
+  const pageSize = Math.max(1, Math.min(MAX_M365_PAGE_SIZE, remaining));
+  return url.replace(/([?&]\$top=)\d+/i, (_match, prefix: string) => `${prefix}${pageSize}`);
+}
 
 /**
  * Adapter 2: Microsoft 365 / Outlook (Microsoft Graph v1.0).
@@ -507,17 +535,24 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
   ): Promise<{ messages: SyncedEmailMessage[]; deltaLink: string | null }> {
     const messages: SyncedEmailMessage[] = [];
     let nextUrl: string | null = startUrl;
-    let deltaLink: string | null = null;
+    let resumableCursor: string | null = null;
     let pages = 0;
 
     while (nextUrl && pages < MAX_M365_DELTA_PAGES && messages.length < opts.maxMessages) {
       pages += 1;
-      const res = await this.fetchImpl(nextUrl, {
-        headers: { authorization: `Bearer ${opts.accessToken}`, accept: 'application/json' },
+      const remaining = opts.maxMessages - messages.length;
+      const pageSize = Math.max(1, Math.min(MAX_M365_PAGE_SIZE, remaining));
+      const requestUrl = withRemainingTop(nextUrl, pageSize);
+      const res = await this.fetchImpl(requestUrl, {
+        headers: {
+          authorization: `Bearer ${opts.accessToken}`,
+          accept: 'application/json',
+          prefer: `odata.maxpagesize=${pageSize}`,
+        },
       });
       if (!res.ok) {
         if (opts.allowNotFound && res.status === 404) {
-          return { messages, deltaLink };
+          return { messages, deltaLink: resumableCursor };
         }
         throw new Error(`Microsoft Graph sync failed (${res.status}): ${await res.text()}`);
       }
@@ -537,8 +572,11 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
         }>;
       };
 
-      for (const m of body.value ?? []) {
-        if (messages.length >= opts.maxMessages) break;
+      const rawItems = body.value ?? [];
+      const truncated = rawItems.length > remaining;
+      const consumedItems = truncated ? rawItems.slice(0, remaining) : rawItems;
+
+      for (const m of consumedItems) {
         let bodyText: string | null = m.bodyPreview ?? null;
         if (opts.fullContent && m.body?.content) {
           bodyText =
@@ -560,17 +598,24 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
         });
       }
 
+      if (truncated) {
+        // Never advance the cursor past a page whose tail was discarded by maxMessages.
+        nextUrl = null;
+        break;
+      }
+
       if (body['@odata.deltaLink']) {
-        deltaLink = body['@odata.deltaLink'];
+        resumableCursor = body['@odata.deltaLink'];
         nextUrl = null;
       } else if (body['@odata.nextLink']) {
+        resumableCursor = body['@odata.nextLink'];
         nextUrl = body['@odata.nextLink'];
       } else {
         nextUrl = null;
       }
     }
 
-    return { messages, deltaLink };
+    return { messages, deltaLink: resumableCursor };
   }
 
   async sync(
@@ -580,14 +625,15 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     if (!opts.accessToken) {
       throw new MailPolicyError('MISSING_CONNECT_TOKEN', 'M365 Graph sync requires a runtime token resolved from connect_binding_ref');
     }
-    const maxMessages = opts.maxMessages ?? 50;
+    const maxMessages = Math.max(1, Math.trunc(opts.maxMessages ?? MAX_M365_PAGE_SIZE));
+    const initialPageSize = Math.min(MAX_M365_PAGE_SIZE, maxMessages);
     const fullContent = opts.privacyTier === 'full_content';
     const inboxDelta = typeof cursor.deltaLink === 'string' && cursor.deltaLink.trim() ? cursor.deltaLink.trim() : null;
     const sentDelta =
       typeof cursor.sentDeltaLink === 'string' && cursor.sentDeltaLink.trim() ? cursor.sentDeltaLink.trim() : null;
 
-    const inboxUrl = inboxDelta ?? `${this.baseUrl}/me/mailFolders/inbox/messages/delta?$top=${maxMessages}`;
-    const sentUrl = sentDelta ?? `${this.baseUrl}/me/mailFolders/sentitems/messages/delta?$top=${maxMessages}`;
+    const inboxUrl = inboxDelta ?? `${this.baseUrl}/me/mailFolders/inbox/messages/delta?$top=${initialPageSize}`;
+    const sentUrl = sentDelta ?? `${this.baseUrl}/me/mailFolders/sentitems/messages/delta?$top=${initialPageSize}`;
 
     const inboxOut = await this.syncFolderDelta(inboxUrl, 'inbound', {
       accessToken: opts.accessToken,
@@ -627,8 +673,29 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     if (!opts.accessToken) {
       throw new MailPolicyError('MISSING_CONNECT_TOKEN', 'M365 Graph send requires a runtime token resolved from connect_binding_ref');
     }
-    const subject = assertSafeHeaderValue(input.subject, 'Subject');
     const extraHeaders = sanitizeOutboundHeaders(input.headers);
+    const hasNonXHeaders = extraHeaders.some(([name]) => !name.toLowerCase().startsWith('x-'));
+
+    if (hasNonXHeaders || input.inReplyTo) {
+      const mimeMessage = buildRepOutboundMimeMessage(input, extraHeaders, 'm365');
+      const mimeBase64 = Buffer.from(mimeMessage, 'utf8').toString('base64');
+      const res = await this.fetchImpl(`${this.baseUrl}/me/sendMail`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${opts.accessToken}`,
+          'content-type': 'text/plain',
+        },
+        body: mimeBase64,
+      });
+      if (!res.ok) throw new Error(`Microsoft Graph send failed (${res.status}): ${await res.text()}`);
+      return {
+        provider: 'm365',
+        externalMessageId: `m365_${input.idempotencyKey}`,
+        threadId: null,
+      };
+    }
+
+    const subject = assertSafeHeaderValue(input.subject, 'Subject');
     const internetMessageHeaders = extraHeaders.map(([name, value]) => ({ name, value }));
 
     const res = await this.fetchImpl(`${this.baseUrl}/me/sendMail`, {

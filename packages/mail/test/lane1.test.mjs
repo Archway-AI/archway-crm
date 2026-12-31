@@ -296,13 +296,16 @@ test('Gmail sync fetches real /users/me/profile historyId, extracts full_content
   assert.match(smtpBuilt.data, /Content-Type: multipart\/alternative/);
 });
 
-test('M365 sync follows @odata.nextLink pagination, syncs Sent Items outbound, and sends HTML + internetMessageHeaders', async () => {
-  let capturedSendBody = null;
+test('M365 sync follows @odata.nextLink pagination, syncs Sent Items outbound, sends base64 MIME for non-X headers, and JSON for X-only headers', async () => {
+  const capturedSends = [];
   const m365 = new Microsoft365GraphAdapter({
     fetch: async (url, init) => {
       const u = String(url);
       if (u.includes('/sendMail')) {
-        capturedSendBody = JSON.parse(String(init?.body ?? '{}'));
+        const headers = Object.fromEntries(
+          Object.entries(init?.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]),
+        );
+        capturedSends.push({ contentType: headers['content-type'] ?? '', body: String(init?.body ?? '') });
         return new Response(null, { status: 202 });
       }
       if (u.includes('/mailFolders/inbox/messages/delta')) {
@@ -373,6 +376,7 @@ test('M365 sync follows @odata.nextLink pagination, syncs Sent Items outbound, a
   assert.equal(syncOut.nextCursor.deltaLink, 'https://graph.microsoft.com/v1.0/inbox-delta-final');
   assert.equal(syncOut.nextCursor.sentDeltaLink, 'https://graph.microsoft.com/v1.0/sent-delta-final');
 
+  // 1. Non-X headers (List-Unsubscribe / List-Unsubscribe-Post) must use base64 RFC 5322 MIME with Content-Type: text/plain
   await m365.send(
     {
       fromEmail: 'rep@archway.io',
@@ -383,15 +387,245 @@ test('M365 sync follows @odata.nextLink pagination, syncs Sent Items outbound, a
       headers: {
         'List-Unsubscribe': '<https://api.crm.archwayai.com/v1/public/unsubscribe/tok456>',
         'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+        'X-Archway-Campaign': 'q1_outreach',
       },
       idempotencyKey: 'ms_html_1',
     },
     { accessToken: 'tok_ms_2' },
   );
-  assert.equal(capturedSendBody.message.body.contentType, 'HTML');
-  assert.equal(capturedSendBody.message.body.content, '<p>Hello HTML</p>');
-  assert.deepEqual(capturedSendBody.message.internetMessageHeaders, [
-    { name: 'List-Unsubscribe', value: '<https://api.crm.archwayai.com/v1/public/unsubscribe/tok456>' },
-    { name: 'List-Unsubscribe-Post', value: 'List-Unsubscribe=One-Click' },
-  ]);
+  assert.equal(capturedSends.length, 1);
+  assert.equal(capturedSends[0].contentType, 'text/plain');
+  assert.throws(() => JSON.parse(capturedSends[0].body), 'non-X headers must not be sent as JSON internetMessageHeaders');
+  const decodedMime = Buffer.from(capturedSends[0].body, 'base64').toString('utf8');
+  assert.match(decodedMime, /From: rep@archway\.io\r\n/);
+  assert.match(decodedMime, /To: lead1@acme\.io\r\n/);
+  assert.match(decodedMime, /Subject: HTML \+ Unsub\r\n/);
+  assert.match(decodedMime, /List-Unsubscribe: <https:\/\/api\.crm\.archwayai\.com\/v1\/public\/unsubscribe\/tok456>\r\n/);
+  assert.match(decodedMime, /List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n/);
+  assert.match(decodedMime, /X-Archway-Campaign: q1_outreach\r\n/);
+  assert.match(decodedMime, /Content-Type: multipart\/alternative; boundary=/);
+  assert.match(decodedMime, /Content-Type: text\/plain; charset="UTF-8"/);
+  assert.match(decodedMime, /Content-Type: text\/html; charset="UTF-8"/);
+
+  // 2. X-only custom headers continue to use JSON /me/sendMail with internetMessageHeaders
+  await m365.send(
+    {
+      fromEmail: 'rep@archway.io',
+      toEmail: 'lead1@acme.io',
+      subject: 'X-header JSON only',
+      text: 'Plain fallback',
+      html: '<p>Hello JSON</p>',
+      headers: {
+        'X-Archway-Trace': 'trace_99',
+      },
+      idempotencyKey: 'ms_json_x_1',
+    },
+    { accessToken: 'tok_ms_2' },
+  );
+  assert.equal(capturedSends.length, 2);
+  assert.equal(capturedSends[1].contentType, 'application/json');
+  const jsonPayload = JSON.parse(capturedSends[1].body);
+  assert.equal(jsonPayload.message.body.contentType, 'HTML');
+  assert.equal(jsonPayload.message.body.content, '<p>Hello JSON</p>');
+  assert.deepEqual(jsonPayload.message.internetMessageHeaders, [{ name: 'X-Archway-Trace', value: 'trace_99' }]);
+});
+
+test('M365 delta pagination resumes across >50 messages and >5 pages without wedging or skipping messages', async () => {
+  // 7 pages x 10 messages = 70 total inbox messages (exceeds MAX_M365_DELTA_PAGES=5 and default maxMessages=50)
+  const totalMessages = 70;
+  const allInbox = Array.from({ length: totalMessages }, (_, idx) => ({
+    id: `m365_msg_${String(idx + 1).padStart(3, '0')}`,
+    subject: `Message ${idx + 1}`,
+    bodyPreview: `Body ${idx + 1}`,
+    from: { emailAddress: { address: `lead${idx + 1}@acme.io` } },
+    toRecipients: [{ emailAddress: { address: 'rep@archway.io' } }],
+  }));
+
+  const inboxUrlsRequested = [];
+  const m365 = new Microsoft365GraphAdapter({
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/mailFolders/sentitems/')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/sentitems/messages/delta?$deltatoken=empty',
+            value: [],
+          }),
+          { status: 200 },
+        );
+      }
+      inboxUrlsRequested.push(u);
+      const parsed = new URL(u);
+      const skip = Number(parsed.searchParams.get('$skiptoken') ?? '0');
+      const requestedTop = Number(parsed.searchParams.get('$top') ?? '10');
+      const pageSize = Math.min(10, requestedTop);
+      const slice = allInbox.slice(skip, skip + pageSize);
+      const nextSkip = skip + slice.length;
+      if (nextSkip < allInbox.length) {
+        return new Response(
+          JSON.stringify({
+            '@odata.nextLink': `https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$top=${requestedTop}&$skiptoken=${nextSkip}`,
+            value: slice,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=done70',
+          value: slice,
+        }),
+        { status: 200 },
+      );
+    },
+  });
+
+  // Sync 1: consumes pages 1..5 (50 messages) and saves page 6 @odata.nextLink as resumable cursor
+  const sync1 = await m365.sync({}, { accessToken: 'tok_ms_page', maxMessages: 100 });
+  assert.equal(sync1.messages.length, 50);
+  assert.equal(
+    sync1.nextCursor.deltaLink,
+    'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$top=50&$skiptoken=50',
+  );
+
+  // Sync 2: resumes directly at $skiptoken=50, consumes remaining 20 messages, and stores final @odata.deltaLink
+  const sync2 = await m365.sync(sync1.nextCursor, { accessToken: 'tok_ms_page', maxMessages: 100 });
+  assert.equal(sync2.messages.length, 20);
+  assert.equal(
+    sync2.nextCursor.deltaLink,
+    'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=done70',
+  );
+
+  const collectedIds = [...sync1.messages, ...sync2.messages].map((m) => m.externalMessageId);
+  assert.deepEqual(
+    collectedIds,
+    allInbox.map((m) => m.id),
+  );
+  // Page 1 was never re-fetched on sync 2 (no wedge)
+  assert.equal(inboxUrlsRequested.filter((u) => !u.includes('$skiptoken=')).length, 1);
+});
+
+test('M365 delta adjusts $top to remaining capacity and refuses to advance cursor past a truncated page', async () => {
+  // Part A: Server honoring $top receives remaining capacity (50, then 15 for maxMessages=65)
+  const seenTops = [];
+  const allItems = Array.from({ length: 80 }, (_, idx) => ({
+    id: `cap_msg_${idx + 1}`,
+    subject: `Cap ${idx + 1}`,
+    from: { emailAddress: { address: `u${idx + 1}@acme.io` } },
+    toRecipients: [{ emailAddress: { address: 'rep@archway.io' } }],
+  }));
+  const honoringAdapter = new Microsoft365GraphAdapter({
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/mailFolders/sentitems/')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/sentitems/messages/delta?$deltatoken=ok',
+            value: [],
+          }),
+          { status: 200 },
+        );
+      }
+      const parsed = new URL(u);
+      const top = Number(parsed.searchParams.get('$top') ?? '50');
+      const skip = Number(parsed.searchParams.get('$skiptoken') ?? '0');
+      seenTops.push(top);
+      const slice = allItems.slice(skip, skip + top);
+      const nextSkip = skip + slice.length;
+      if (nextSkip < allItems.length) {
+        return new Response(
+          JSON.stringify({
+            '@odata.nextLink': `https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$top=50&$skiptoken=${nextSkip}`,
+            value: slice,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=cap_done',
+          value: slice,
+        }),
+        { status: 200 },
+      );
+    },
+  });
+
+  const capSync1 = await honoringAdapter.sync({}, { accessToken: 'tok_cap', maxMessages: 65 });
+  assert.equal(capSync1.messages.length, 65);
+  assert.deepEqual(seenTops, [50, 15]);
+  assert.equal(
+    capSync1.nextCursor.deltaLink,
+    'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$top=50&$skiptoken=65',
+  );
+  const capSync2 = await honoringAdapter.sync(capSync1.nextCursor, { accessToken: 'tok_cap', maxMessages: 65 });
+  assert.equal(capSync2.messages.length, 15);
+  assert.deepEqual(seenTops, [50, 15, 50]);
+  assert.equal(
+    capSync2.nextCursor.deltaLink,
+    'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=cap_done',
+  );
+  assert.deepEqual(
+    [...capSync1.messages, ...capSync2.messages].map((m) => m.externalMessageId),
+    allItems.map((m) => m.id),
+  );
+
+  // Part B: If server ignores $top and returns more items than remaining on the final @odata.deltaLink page,
+  // @odata.deltaLink MUST NOT be stored so the truncated tail is recovered on the next sync.
+  const page1Items = Array.from({ length: 4 }, (_, i) => ({
+    id: `trunc_${i + 1}`,
+    subject: `Trunc ${i + 1}`,
+    from: { emailAddress: { address: 'a@acme.io' } },
+    toRecipients: [{ emailAddress: { address: 'rep@archway.io' } }],
+  }));
+  const page2Items = Array.from({ length: 4 }, (_, i) => ({
+    id: `trunc_${i + 5}`,
+    subject: `Trunc ${i + 5}`,
+    from: { emailAddress: { address: 'a@acme.io' } },
+    toRecipients: [{ emailAddress: { address: 'rep@archway.io' } }],
+  }));
+  const oversizedPageAdapter = new Microsoft365GraphAdapter({
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/mailFolders/sentitems/')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/sentitems/messages/delta?$deltatoken=ok',
+            value: [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u === 'https://graph.microsoft.com/v1.0/trunc-page-2') {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/trunc-delta-final',
+            value: page2Items,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          '@odata.nextLink': 'https://graph.microsoft.com/v1.0/trunc-page-2',
+          value: page1Items,
+        }),
+        { status: 200 },
+      );
+    },
+  });
+
+  // maxMessages=6: page 1 (4) fully consumed, page 2 (4) truncated to 2 -> cursor stays on trunc-page-2, NOT trunc-delta-final
+  const trunc1 = await oversizedPageAdapter.sync({}, { accessToken: 'tok_trunc', maxMessages: 6 });
+  assert.deepEqual(
+    trunc1.messages.map((m) => m.externalMessageId),
+    ['trunc_1', 'trunc_2', 'trunc_3', 'trunc_4', 'trunc_5', 'trunc_6'],
+  );
+  assert.equal(trunc1.nextCursor.deltaLink, 'https://graph.microsoft.com/v1.0/trunc-page-2');
+
+  // Next sync replays trunc-page-2 (4 <= 6), consumes trunc_5..trunc_8, and advances to trunc-delta-final
+  const trunc2 = await oversizedPageAdapter.sync(trunc1.nextCursor, { accessToken: 'tok_trunc', maxMessages: 6 });
+  assert.equal(trunc2.nextCursor.deltaLink, 'https://graph.microsoft.com/v1.0/trunc-delta-final');
+  const recoveredUnique = [...new Set([...trunc1.messages, ...trunc2.messages].map((m) => m.externalMessageId))];
+  assert.deepEqual(recoveredUnique, ['trunc_1', 'trunc_2', 'trunc_3', 'trunc_4', 'trunc_5', 'trunc_6', 'trunc_7', 'trunc_8']);
 });

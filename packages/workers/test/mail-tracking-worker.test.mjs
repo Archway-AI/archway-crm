@@ -470,3 +470,81 @@ test('runWorkerTickForOrg captures subsystem errors instead of swallowing them a
   assert.equal(okHeartbeat.status, 'ok');
   assert.equal(okHeartbeat.lastError, null);
 });
+
+test('runOrgMailboxSyncSweep isolates throwing custom imap_smtp adapter without aborting remaining mailboxes', async () => {
+  const out = await runOrgMailboxSyncSweep(
+    {
+      pool: { connect: async () => { throw new Error('unused'); } },
+      repo: {},
+      phase2: {
+        async listMailboxes() {
+          return [
+            {
+              id: 'mb_broken_imap',
+              provider: 'imap_smtp',
+              status: 'active',
+              email_address: 'broken-imap@archway.example',
+              connect_binding_ref: 'connect:imap/broken',
+              privacy_tier: 'metadata_only',
+              cursor_json: {},
+            },
+            {
+              id: 'mb_healthy_gmail',
+              provider: 'gmail',
+              status: 'active',
+              email_address: 'healthy-gm@archway.example',
+              connect_binding_ref: 'connect:google/healthy',
+              privacy_tier: 'metadata_only',
+              cursor_json: {},
+            },
+          ];
+        },
+        async ingestMailboxMessages(_ctx, mailboxId, msgs) {
+          assert.equal(mailboxId, 'mb_healthy_gmail');
+          return { syncedCount: msgs.length, deduplicatedCount: 0, updatedPeopleIds: [], inbound: new Map() };
+        },
+      },
+      resolveConnectToken: async (ref) => `tok_${ref}`,
+      adapters: {
+        imap_smtp: {
+          provider: 'imap_smtp',
+          async sync() {
+            throw new Error('IMAP TLS handshake reset');
+          },
+          async send() {
+            throw new Error('unused');
+          },
+        },
+        gmail: {
+          provider: 'gmail',
+          async sync() {
+            return {
+              messages: [
+                {
+                  externalMessageId: 'gm_after_imap_err_1',
+                  direction: 'inbound',
+                  fromEmail: 'buyer@acme.example',
+                  toEmails: ['healthy-gm@archway.example'],
+                  subject: 'Still synced',
+                  occurredAt: now.toISOString(),
+                },
+              ],
+              nextCursor: { historyId: '501' },
+            };
+          },
+          async send() {
+            throw new Error('unused');
+          },
+        },
+      },
+    },
+    'org_mail_test',
+  );
+
+  assert.equal(out.mailboxesPolled, 2);
+  assert.equal(out.messagesSynced, 1);
+  assert.equal(out.errors.length, 1);
+  assert.equal(out.errors[0].mailboxId, 'mb_broken_imap');
+  assert.equal(out.errors[0].provider, 'imap_smtp');
+  assert.match(out.errors[0].error, /IMAP TLS handshake reset/);
+});

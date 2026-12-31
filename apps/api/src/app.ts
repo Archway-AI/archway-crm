@@ -644,7 +644,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
           const personId = String(ev.properties.person_id ?? '');
           if (!personId) return;
           const mailboxes = await phase2.listMailboxes(sysActor).catch(() => []);
-          const activeMailbox = mailboxes.find((m) => String(m.status ?? 'active') === 'active') ?? mailboxes[0];
+          const activeMailbox = mailboxes.find(
+            (m) => String(m.status ?? 'active') === 'active' && String(m.provider ?? '').toLowerCase() !== 'bcc',
+          );
           if (!activeMailbox?.id) return;
           await enrollRepCadence(workerDeps, sysActor, {
             cadence_slug: action.cadence_slug,
@@ -3842,6 +3844,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ...quoteMessage(quote),
       category: 'quote_proposal',
       idempotencyKey: `quote_direct_${String(quote.id)}_v${String(quote.version_num)}`,
+      orgId: actor.orgId,
+      tags: { org_id: actor.orgId, quote_id: String(quote.id), deal_id: String(quote.deal_id) },
     });
     const directReceiptId = `direct_rcpt_${Date.now()}`;
     await cfg.repo.markQuoteIssued(actor, quoteId, {
@@ -5613,6 +5617,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ...quoteMessage(out.quote, parsed.signer_name),
       category: 'quote_proposal',
       idempotencyKey: `quote_accept_${String(out.quote.id)}`,
+      orgId: verified.orgId,
+      tags: { org_id: verified.orgId, quote_id: String(out.quote.id), deal_id: out.dealId },
     });
 
     await events.emit(verified.orgId, 'crm_deal_won', {
@@ -6122,6 +6128,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
         ...applicationMessage(portalCfg, inferredCompany, parsed.first_name, bookingHandoffUrl),
         category: 'form_auto_reply',
         idempotencyKey: `form_reply_${String(routed.person.id)}_${String(portal.id)}`,
+        orgId: verified.orgId,
+        tags: { org_id: verified.orgId },
       }).catch(() => console.error('CRM form auto-reply failed after assignment'));
     }
 
@@ -6249,6 +6257,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ...bookingMessage(parsed.guest_name, parsed.duration_minutes, parsed.slot_start_at, parsed.timezone, calendarEvent?.meetingLink),
       category: 'booking_confirmation',
       idempotencyKey: `booking_${String(out.booking.id)}`,
+      orgId: verified.orgId,
+      tags: { org_id: verified.orgId },
     });
 
     const pausedCadences = out.personId
@@ -9042,6 +9052,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
           text: approval.text,
           category: 'quote_proposal',
           idempotencyKey: `agent_prop_${proposalId}`,
+          orgId: actor.orgId,
+          tags: { org_id: actor.orgId, proposal_id: proposalId },
         });
         if (!sent.messageId?.trim()) throw new Error('Missing delivery acknowledgement');
         mailResult = { provider: sent.provider, messageId: sent.messageId };
@@ -9451,7 +9463,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       text: parsed.text,
       category: 'quote_proposal',
       idempotencyKey: stableKey,
-      tags: { object_slug: slug, record_id: recordId },
+      orgId: actor.orgId,
+      tags: { org_id: actor.orgId, object_slug: slug, record_id: recordId },
     });
 
     const activity = await cfg.repo.createActivity(actor, {
@@ -11286,8 +11299,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     repo: cfg.repo,
     wave6,
     trackingSecret,
+    replySigningSecret: cfg.replySigningSecret,
     resendWebhookSecret: cfg.resendWebhookSecret,
-    defaultOrgId: cfg.auth.defaultOrgId,
     emitEvent: async (orgId, eventType, payload) => {
       await events.emit(orgId, eventType, payload);
     },
