@@ -72,6 +72,6 @@ COPY --from=node-builder --chown=node:node /app/sql ./sql
 COPY --from=node-builder --chown=node:node /app/packs ./packs
 USER node
 EXPOSE 4201
-HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --start-interval=2s --retries=5 \
+HEALTHCHECK --interval=5s --timeout=3s --start-period=15s --retries=5 \
   CMD ["node", "-e", "const p=process.env.CRM_API_PORT||process.env.PORT||'4201';fetch('http://127.0.0.1:'+p+'/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 CMD ["node", "apps/api/dist/server.js"]
