@@ -4,12 +4,14 @@ import { describe, it } from 'node:test';
 import { createCrmClient, verifyArchwayWebhookSignature } from '../dist/index.js';
 
 describe('@archwayai/crm-sdk', () => {
-  it('retries transient 503 writes with the same Idempotency-Key and tracks agent budget headers', async () => {
+  it('retries 503 writes with the original body and Idempotency-Key and tracks agent budget headers', async () => {
     const seenKeys = [];
+    const seenBodies = [];
     let calls = 0;
     const mockFetch = async (_url, init) => {
       calls += 1;
       seenKeys.push(init.headers['idempotency-key']);
+      seenBodies.push(init.body);
       if (calls === 1) {
         return new Response(JSON.stringify({ ok: false, error: { code: 'UNAVAILABLE', message: 'busy' } }), {
           status: 503,
@@ -34,11 +36,16 @@ describe('@archwayai/crm-sdk', () => {
       fetchImpl: mockFetch,
     });
 
-    const out = await client.createRecord('company', { name: 'Northstar' });
+    const company = { name: 'Northstar', address: { city: 'Chicago' } };
+    const original = JSON.stringify(company);
+    const pending = client.createRecord('company', company);
+    company.address.city = 'Denver';
+    const out = await pending;
     assert.equal(out.record.id, 'co_1');
     assert.equal(calls, 2);
     assert.equal(seenKeys[0], seenKeys[1]);
     assert.ok(seenKeys[0]);
+    assert.deepEqual(seenBodies, [original, original]);
     assert.equal(client.lastAgentBudget.slug, 'hermes-ops');
     assert.equal(client.lastAgentBudget.remaining, 118);
   });
@@ -75,22 +82,26 @@ describe('@archwayai/crm-sdk', () => {
     });
   }
 
-  it('retries a rate-limited MCP request with the original JSON-RPC ID', async () => {
+  it('retries a rate-limited MCP call with the original arguments and JSON-RPC ID', async () => {
     const calls = [];
     const client = createCrmClient({
       baseUrl: 'https://crm.example.com',
       token: 'test',
       fetchImpl: async (_url, init) => {
-        calls.push(JSON.parse(init.body));
+        calls.push(init.body);
         return calls.length === 1
           ? Response.json({}, { status: 429 })
-          : Response.json({ jsonrpc: '2.0', id: calls[0].id, result: {} });
+          : Response.json({ jsonrpc: '2.0', id: JSON.parse(calls[0]).id, result: {} });
       },
     });
 
-    await client.mcp('tools/list');
+    const args = { data: { name: 'Northstar' } };
+    const pending = client.mcp('tools/call', { name: 'crm_create_record', arguments: args });
+    args.data.name = 'Changed';
+    await pending;
     assert.equal(calls.length, 2);
-    assert.deepEqual(calls[1], calls[0]);
+    assert.equal(JSON.parse(calls[0]).params.arguments.data.name, 'Northstar');
+    assert.equal(calls[1], calls[0]);
   });
 
   it('verifies Archway HMAC-SHA256 webhook signatures and rejects tampered or expired payloads', () => {

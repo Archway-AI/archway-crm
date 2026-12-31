@@ -91,6 +91,7 @@ export function createCrmClient(cfg: CrmClientConfig) {
     const isWrite = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
     const isMcp = path === '/v1/mcp';
     const idemKey = opts.idempotencyKey ?? (isWrite && !isMcp ? randomUUID() : undefined);
+    const body = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
 
     let attempt = 0;
     while (true) {
@@ -100,12 +101,12 @@ export function createCrmClient(cfg: CrmClientConfig) {
       if (cfg.actorId) headers['x-archway-actor-id'] = cfg.actorId;
       if (cfg.role) headers['x-archway-role'] = cfg.role;
       if (idemKey) headers['idempotency-key'] = idemKey;
-      if (opts.body !== undefined) headers['content-type'] = 'application/json';
+      if (body !== undefined) headers['content-type'] = 'application/json';
 
       const res = await fetchFn(`${baseUrl}${path}`, {
         method,
         headers,
-        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        body,
       });
 
       const slugHeader = res.headers.get('x-agent-slug');
