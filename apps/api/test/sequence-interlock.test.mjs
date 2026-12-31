@@ -250,7 +250,17 @@ test('saved enrollment resolves prior client slugs without guessing at shared al
   };
   const templates = [template];
   const runs = [];
+  const events = new ConnectionsEventEmitter();
+  const createTask = t.mock.fn();
+  const rule = {
+    slug: 'legacy_enroll', enabled: true, trigger_event: 'crm_legacy_enroll', filter_json: null,
+    actions_json: [
+      { type: 'enroll_cadence', cadence_slug: template.slug },
+      { type: 'create_task', title: 'Legacy enrollment processed' },
+    ],
+  };
   const query = async (sql, params) => {
+    if (sql.includes('FROM public.crm_playbook_rules')) return { rows: [rule] };
     if (sql.includes('FROM public.crm_sequence_templates')) {
       const matches = sql.includes('slug = $1');
       return { rows: templates.filter(row => (row.slug === params[0]) === matches) };
@@ -268,8 +278,8 @@ test('saved enrollment resolves prior client slugs without guessing at shared al
     return { rows: [] };
   };
   const { app } = createCrmApp({
-    repo: { pool: { connect: async () => ({ query, release() {} }) }, getRecordsByIds: async () => [person] },
-    mail: new SandboxMailTransport(), auth: { standaloneToken: 'test' }, events: { emit: async () => {} },
+    repo: { pool: { connect: async () => ({ query, release() {} }) }, getRecordsByIds: async () => [person], createTask },
+    mail: new SandboxMailTransport(), auth: { standaloneToken: 'test', defaultOrgId: 'org_legacy' }, events,
   });
   const post = async (endpoint, confirmation = {}) => {
     const response = await app.request('/v1/cadences/' + endpoint, {
@@ -284,8 +294,9 @@ test('saved enrollment resolves prior client slugs without guessing at shared al
   for (const [slug, alias, status, other] of [
     ['intro_', 'intro', 'active'], ['intro_', 'intro', 'paused'], ['a'.repeat(63), 'a'.repeat(62), 'paused'],
     ['intro_', 'intro', 'active', 'intro'], ['intro_', 'intro', 'paused', 'intro__'],
+    ['intro', 'intro', 'active', 'intro_'],
   ]) {
-    await t.test(slug + ' with ' + status + ' run and ' + (other ?? 'no other owner'), async () => {
+    await t.test(slug + ' with ' + status + ' run and ' + (other ?? 'no other owner'), async t => {
       template.slug = slug;
       templates.length = 1;
       if (other) templates.push({ slug: other, status: 'archived' });
@@ -305,6 +316,26 @@ test('saved enrollment resolves prior client slugs without guessing at shared al
         assert.equal(batch.body.enrolled_count, 0);
         assert.deepEqual(batch.body.skipped, preview.body.skipped);
       }
+      const mcp = await app.request('/v1/mcp', {
+        method: 'POST', headers: { authorization: 'Bearer test', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0', id: 1, method: 'tools/call',
+          params: { name: 'crm_enroll_cadence', arguments: {
+            person_id: person.id, mailbox_id: mailbox.id, cadence_slug: slug,
+            steps: [{ subject: 'Intro', body_text: 'Welcome' }],
+          } },
+        }),
+      });
+      assert.equal(mcp.status, 200);
+      const { result } = await mcp.json();
+      assert.equal(result.isError, true);
+      assert.equal(JSON.parse(result.content[0].text).code, reason);
+      assert.deepEqual(runs, [historical]);
+
+      rule.actions_json[0].cadence_slug = slug;
+      const before = createTask.mock.callCount();
+      await events.emit('org_legacy', rule.trigger_event, { person_id: person.id });
+      await t.waitFor(() => assert.equal(createTask.mock.callCount(), before + 1));
       assert.deepEqual(runs, [historical]);
     });
   }

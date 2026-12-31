@@ -1714,3 +1714,79 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     await appPool.end();
   }
 });
+
+test('historical saved runs block MCP and playbooks and report both ambiguous owners',
+  { skip: !ADMIN_URL && !REQUIRE_PG }, async t => {
+    assert.ok(ADMIN_URL);
+    const admin = createCrmPool(ADMIN_URL);
+    try {
+      await applyCrmMigrations(admin, { appRole: 'crm_app', appPassword: APP_PW });
+    } finally {
+      await admin.end();
+    }
+    const pool = createCrmPool(makeAppUrl(ADMIN_URL));
+    t.after(() => pool.end());
+    const org = 'legacy_' + crypto.randomUUID();
+    const events = new ConnectionsEventEmitter();
+    const { app } = createCrmApp({
+      repo: new CrmRepository(pool), mail: new SandboxMailTransport(), events,
+      auth: { standaloneToken: 'test', defaultOrgId: org },
+    });
+    const post = async (path, body, status = 201) => {
+      const response = await app.request('/v1/' + path, {
+        method: 'POST', headers: { authorization: 'Bearer test', 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(response.status, status);
+      return response.json();
+    };
+    const recipient = await withOrgTx(pool, org, async client => {
+      const person = await client.query("INSERT INTO public.crm_people (org_id, first_name) VALUES ($1, 'Pat') RETURNING id", [org]);
+      const mailbox = await client.query(
+        `INSERT INTO public.crm_mailboxes (org_id, owner_id, email_address, provider)
+         VALUES ($1, 'alice', 'rep@legacy.example', 'imap_smtp') RETURNING id`, [org]);
+      await client.query(
+        `INSERT INTO public.crm_cadence_runs (org_id, cadence_slug, mailbox_id, person_id, status, started_by)
+         VALUES ($1, 'intro', $2, $3, 'paused', 'alice')`, [org, mailbox.rows[0].id, person.rows[0].id]);
+      return { person_id: person.rows[0].id, mailbox_id: mailbox.rows[0].id };
+    });
+    const save = slug => post('sequence-templates', {
+      slug, name: slug, status: 'active', steps: [{ delay_days: 0, subject: 'Welcome', body_template: 'Hello.' }],
+    });
+    const blocked = async (slug, reason) => {
+      const { result } = await post('mcp', {
+        jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'crm_enroll_cadence', arguments: {
+          ...recipient, cadence_slug: slug, steps: [{ subject: 'Welcome', body_text: 'Hello.' }],
+        } },
+      }, 200);
+      assert.equal(result.isError, true);
+      assert.equal(JSON.parse(result.content[0].text).code, reason);
+      const { template_id, template_revision } = await post('cadences/preview-batch', {
+        sequence_slug: slug, person_ids: [recipient.person_id],
+      }, 200);
+      const single = await post('cadences/enroll', { ...recipient, sequence_slug: slug, template_id, template_revision }, 409);
+      assert.equal(single.error.code, reason);
+    };
+    const trigger = 'crm_legacy_enroll';
+    const title = 'Legacy enrollment processed';
+    await save('intro_');
+    await post('playbook-rules', {
+      slug: 'legacy_enroll', name: 'Historical enrollment', trigger_event: trigger,
+      actions_json: [{ type: 'enroll_cadence', cadence_slug: 'intro_' }, { type: 'create_task', title }],
+    });
+    const playbook = async count => {
+      await events.emit(org, trigger, { person_id: recipient.person_id });
+      await t.waitFor(async () => {
+        const tasks = await withOrgTx(pool, org, client => client.query('SELECT id FROM public.crm_tasks WHERE title = $1', [title]));
+        assert.equal(tasks.rowCount, count);
+      }, { timeout: 5000 });
+      const runs = await withOrgTx(pool, org, client => client.query('SELECT cadence_slug, status FROM public.crm_cadence_runs'));
+      assert.deepEqual(runs.rows, [{ cadence_slug: 'intro', status: 'paused' }]);
+    };
+    await blocked('intro_', 'ALREADY_ENROLLED');
+    await playbook(1);
+    await save('intro');
+    await blocked('intro', 'CADENCE_LEGACY_ALIAS_AMBIGUOUS');
+    await blocked('intro_', 'CADENCE_LEGACY_ALIAS_AMBIGUOUS');
+    await playbook(2);
+  });
