@@ -14,6 +14,7 @@ import { canEnrollProposal, proposalApprovalBody, proposalRecipient } from '@/li
 import { Button, Card, CardHeader, CardTitle, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle, Popover, PopoverContent, PopoverTrigger, SidePanel } from '@archwayai/ui/ui';
 
 import { savedTask } from '@/lib/save-reply';
+import { consoleSignInPrompt } from '@/lib/sign-in';
 
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
@@ -685,6 +686,9 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
   }
   const ownerOptions = [...ownerNames]
     .map(([value, label]) => ({value, label})).sort((a,b) => a.label.localeCompare(b.label));
+  const authPrompt = searchParams?.get('auth')
+    ? consoleSignInPrompt('/today', searchParams.toString())
+    : null;
   const visibleTasks = tasks.filter(task => !owner || task.assignee_id === owner);
   const visibleDeals = rottingDeals.filter(deal => !owner || deal.owner_id === owner);
   const visibleQuotes = quotes.filter(quote => !owner || quote.deal_owner_id === owner);
@@ -913,8 +917,8 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
                                 ? 'Connect a rep mailbox first to send sequence steps.'
                                 : 'Create a vertical sequence template first (SaaS Demo Follow-Up or Agency Audit).'}
                             </span>
-                            <Link href="/catalog?tab=playbooks" className="crm-btn crm-btn-sm">
-                              Open Sequences &amp; Playbooks
+                            <Link href="/inbox?tab=sequences" className="crm-btn crm-btn-sm">
+                              Open Sequences
                             </Link>
                           </div>
                         ) : (
@@ -1054,6 +1058,12 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
         {!showSetup && <Button variant="ghost" ref={reviewAll} aria-label="More Today actions" onClick={() => setToolsOpen(true)}><Ellipsis size={16}/></Button>}
         {!showSetup && <Button variant="secondary" className="crm-new-task" onClick={() => setTaskOpen(true)}>New task</Button>}
       </PageActions>
+      {authPrompt?.message && <div className="crm-subtle-banner crm-sample-note" role="alert">
+        <AlertTriangle size={16} aria-hidden="true"/>
+        <span><strong>Sign-in did not finish.</strong> {authPrompt.message}</span>
+        <a className="crm-btn crm-btn-sm" href={authPrompt.href}>Sign in again</a>
+        <Link className="crm-btn crm-btn-ghost crm-btn-sm" href="/today" replace>Dismiss</Link>
+      </div>}
       {searchParams?.get('missing') === 'record' && <div className="crm-subtle-banner crm-sample-note" role="alert">
         <AlertTriangle size={16} aria-hidden="true"/>
         <span><strong>That item is no longer available.</strong> The link may refer to an item that was moved or removed.</span>

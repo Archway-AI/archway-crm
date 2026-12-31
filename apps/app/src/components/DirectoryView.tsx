@@ -90,7 +90,6 @@ import { AutoCaptureQueueCard } from './AutoCaptureQueueCard';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { CsvImportWizardDialog } from './CsvImportWizardDialog';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
-import { CsvImportDialog } from './CsvImportDialog';
 import { DirectoryCalendarView } from './DirectoryCalendarView';
 import { recordActivitySummary } from './RecordEvents';
 import { suggestedFilters } from './DirectoryFilterBuilder';
@@ -265,6 +264,7 @@ interface CadenceRun {
 }
 
 type EnrollmentPreview = ReturnType<typeof enrollmentReview> & {
+  sequence_slug: string;
   template_id: string;
   template_revision: string;
   template_name: string;
@@ -657,6 +657,7 @@ function Directory({
   initialFilterAst,
   initialSort = null,
   initialHasMore = false,
+  initialNextCursor = null,
   canCreate = true,
   policyKey,
   initialReadError = '',
@@ -675,6 +676,7 @@ function Directory({
   initialFilterAst: FilterNode | null;
   initialSort?: unknown;
   initialHasMore?: boolean;
+  initialNextCursor?: unknown;
   canCreate?: boolean;
   policyKey?: string | null;
   initialReadError?: string;
@@ -721,6 +723,17 @@ function Directory({
   const [groupBy, setGroupBy] = useState('');
   const [collapsedGroups, setCollapsedGroups] = useState<string[]>([]);
   const [truncated, setTruncated] = useState(initialHasMore);
+  const [nextCursor, setNextCursor] = useState<unknown>(initialNextCursor);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [listsState, setListsState] = useState(lists);
+  useEffect(() => {
+    setListsState(lists);
+  }, [lists]);
+  const [createListOpen, setCreateListOpen] = useState(false);
+  const [newListName, setNewListName] = useState('');
+  const [newListTarget, setNewListTarget] = useState('company');
+  const [creatingList, setCreatingList] = useState(false);
+  const [createListError, setCreateListError] = useState('');
   const querySeq = useRef(0);
   const searchSeq = useRef<number | null>(null);
   const lastSort = useRef<unknown>(initialSort);
@@ -858,6 +871,7 @@ function Directory({
       const omitted = reviewEntries.filter(entry => entry.detail).map(entry => ({person_id:entry.id, reason:entry.detail!}));
       const review = {
         ...enrollmentReview(reviewEntries, data.assigned, [...data.skipped, ...omitted]),
+        sequence_slug: sequenceSlug,
         template_id: data.template_id,
         template_revision: data.template_revision,
         template_name: data.template_name,
@@ -1639,8 +1653,8 @@ function Directory({
   );
 
   const eligibleLists = useMemo(
-    () => lists.filter((l) => String(l.target_object_slug ?? '') === activeSlug),
-    [lists, activeSlug],
+    () => listsState.filter((l) => String(l.target_object_slug ?? '') === activeSlug),
+    [listsState, activeSlug],
   );
 
   const eligibleListOptions = useMemo<CrmSelectOption[]>(
@@ -1753,11 +1767,64 @@ function Directory({
       setVisibleRows(preview && nextFilter
         ? preview.filter(row => evaluateRecordAgainstAst(row, nextFilter))
         : preview ?? json.rows);
+      setNextCursor(json.nextCursor ?? null);
       setTruncated(Boolean(json.nextCursor));
     } catch {
       if (seq === querySeq.current) setReadError('Could not load these records.');
     } finally {
       if (seq === querySeq.current) finishQuery();
+    }
+  };
+
+  const loadMoreRows = async () => {
+    if (loadingMore || loading || nextCursor == null || retryAt) return;
+    const seq = querySeq.current;
+    setLoadingMore(true);
+    try {
+      const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/query`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          filter: filterAst,
+          sort: lastSort.current,
+          cursor: nextCursor,
+          limit: TABLE_LIMIT,
+        }),
+      });
+      if (seq !== querySeq.current) return;
+      if (res.status === 401 || res.status === 403) return refuseQuery(filterAst, lastSort.current);
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        rows?: Array<Record<string, unknown>>;
+        nextCursor?: unknown;
+        error?: { code?: string; message?: string };
+      } | null;
+      if (seq !== querySeq.current) return;
+      if (res.status === 429 || json?.error?.code === 'RATE_LIMIT_EXCEEDED') {
+        setThrottled('records');
+        setRetryAt(retryTime(res.headers.get('Retry-After')));
+        return;
+      }
+      if (!res.ok || !json?.ok || !Array.isArray(json.rows)) {
+        setBulkNotice(json?.error?.message ?? 'Could not load more records.');
+        return;
+      }
+      const incoming = json.rows;
+      const appendUnique = (prev: Rows) => {
+        const seen = new Set(prev.map((row) => String(row.id)));
+        const additions = incoming.filter((row) => !seen.has(String(row.id)));
+        return additions.length > 0 ? [...prev, ...additions] : prev;
+      };
+      setVisibleRows(appendUnique);
+      if (!filterAst) {
+        setSampleRows((prev) => (prev ? appendUnique(prev) : prev));
+      }
+      setNextCursor(json.nextCursor ?? null);
+      setTruncated(Boolean(json.nextCursor));
+    } catch {
+      if (seq === querySeq.current) setBulkNotice('Could not load more records.');
+    } finally {
+      if (seq === querySeq.current) setLoadingMore(false);
     }
   };
 
@@ -2301,7 +2368,7 @@ function Directory({
       const res = await write('/api/crm/portals/tokens', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ kind: 'lead_form', slug: 'wholesale-intake', expires_in_hours: 720 }),
+        body: JSON.stringify({ kind: 'lead_form', slug: 'lead-intake', expires_in_hours: 720 }),
       });
       const json = (await res.json()) as { ok?: boolean; portal_url?: string; portal_path?: string };
       if (!res.ok || !json.ok || (!json.portal_url && !json.portal_path)) return setBulkNotice('Could not create an intake link.');
@@ -2323,7 +2390,88 @@ function Directory({
 
   const singular = activeSlug === 'person' ? 'person' : String(activeObject?.singular_name ?? formatHumanLabel(activeSlug)).toLowerCase();
   const plural = activeSlug === 'person' ? 'People' : String(activeObject?.plural_name ?? formatHumanLabel(activeSlug));
-  const activeList = lists.find((l) => String(l.slug) === selectedListSlug) ?? null;
+  const activeList = listsState.find((l) => String(l.slug) === selectedListSlug) ?? null;
+  const listTargetOptions = useMemo<CrmSelectOption[]>(() => {
+    const base: CrmSelectOption[] = [
+      { value: 'company', label: 'Companies' },
+      { value: 'person', label: 'People' },
+      { value: 'deal', label: 'Deals' },
+    ];
+    const custom = objects
+      .filter((o) => String(o.kind ?? '') === 'custom' && o.slug)
+      .map((o) => ({
+        value: String(o.slug),
+        label: String(o.plural_name ?? formatHumanLabel(String(o.slug))),
+      }));
+    return [...base, ...custom];
+  }, [objects]);
+
+  const handleCreateList = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (creatingList || paused) return;
+    const trimmedName = newListName.trim();
+    const listSlug = slugify(trimmedName, { prefix: 'list', maxLength: 62 });
+    if (!trimmedName || listSlug.length < 2) {
+      setCreateListError('Enter a name for the list.');
+      return;
+    }
+    if (listsState.some((l) => String(l.slug) === listSlug)) {
+      setCreateListError('A list with this name already exists. Choose another name.');
+      return;
+    }
+    setCreatingList(true);
+    setCreateListError('');
+    try {
+      const res = await write('/api/crm/config', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          pack: {
+            schema: 'archway.crm.config.v1',
+            schema_version: '1',
+            resources: {
+              objects: [],
+              relations: [],
+              pipelines: [],
+              views: [],
+              lists: [{ slug: listSlug, name: trimmedName, target_object: newListTarget }],
+              teams: [],
+              mail_transports: [],
+            },
+          },
+          dryRun: false,
+          prune: false,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        previewMode?: boolean;
+        error?: { message?: string };
+      } | null;
+      if (!res.ok || !json?.ok) {
+        setCreateListError(json?.error?.message ?? `Could not create list (${res.status}).`);
+        return;
+      }
+      setListsState((prev) => [
+        ...prev,
+        {
+          slug: listSlug,
+          name: trimmedName,
+          target_object_slug: newListTarget,
+          entry_count: 0,
+          entries: [],
+        },
+      ]);
+      setCreateListOpen(false);
+      setNewListName('');
+      setBulkNotice(`Created list "${trimmedName}".`);
+      if (!json.previewMode) router.refresh();
+    } catch {
+      setCreateListError('Could not confirm list creation. Refresh before trying again.');
+    } finally {
+      setCreatingList(false);
+    }
+  };
   const activeListTarget = String(activeList?.target_object_slug ?? 'company');
   const [members, setMembers] = useState<CuratedListEntry[] | string | null>(null);
   useEffect(() => {
@@ -2575,7 +2723,7 @@ function Directory({
   };
 
   const runBulkEnrollMultiInbox = async (preview: EnrollmentPreview, skipped: number) => {
-    const { ids, template_id, template_revision, template_name } = preview;
+    const { ids, sequence_slug, template_id, template_revision, template_name } = preview;
     if (preview !== confirmedPreview || ids.length === 0 || activeSlug !== 'person') return;
     setBulkBusy(true);
     setBulkNotice(null);
@@ -2584,7 +2732,7 @@ function Directory({
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          sequence_slug: sequenceSlug,
+          sequence_slug,
           template_id,
           template_revision,
           person_ids: ids,
@@ -3544,22 +3692,17 @@ function Directory({
   </div>;
   const access = { paused, canWrite, recovery };
   if (csvOpen || dupOpen) return <DirectoryAccess.Provider value={access}><div className="crm-page crm-import-page">
-    {!csvOpen ? null : activeSlug === 'company' || activeSlug === 'person' || activeSlug === 'deal' ? (
+    {csvOpen && (
       <CsvImportWizardDialog
         objectSlug={activeSlug}
+        objectLabel={plural}
+        customFields={customFields.map((f) => ({ slug: String(f.slug), label: String(f.label ?? f.slug) }))}
         open={csvOpen}
         onClose={() => showTask(null)}
         onImported={(summary) => {
           setBulkNotice(summary);
           void runQuery(filterAst);
         }}
-      />
-    ) : (
-      <CsvImportDialog
-        objectSlug={activeSlug}
-        open={csvOpen}
-        onClose={() => showTask(null)}
-        onImported={() => runQuery(filterAst)}
       />
     )}
 
@@ -3675,7 +3818,7 @@ function Directory({
           }}
         >
           <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0 }}>
-            <strong>Wholesale Intake Portal {intakeLink.copied ? '(copied to clipboard)' : '(ready to share)'}</strong>
+            <strong>Lead Intake Portal {intakeLink.copied ? '(copied to clipboard)' : '(ready to share)'}</strong>
             <span className="crm-mono" style={{ fontSize: '0.75rem', wordBreak: 'break-all' }}>
               {intakeLink.url}
             </span>
@@ -3747,23 +3890,79 @@ function Directory({
 
 
       {activeSlug === 'lists' ? (
-        lists.length === 0 ? (
-          <EmptyState icon={<ListPlus/>} title="No lists yet" description="Sync a group from Connections."
-            primaryHref="/directory/company" primaryLabel="Browse companies"/>
-        ) : !activeList ? (
-          <DataTable label="Lists" compactColumns={['list','count']} rows={lists} rowId={row => String(row.slug)}
-            onOpen={row => { setMembers(null); router.push('/directory/lists?list=' + encodeURIComponent(String(row.slug))); }}
-            rowLabel={row => String(row.name)}
-            columns={[
-              {id:'list', label:'List', width:'44%', phone:'primary', cell:row => String(row.name),
-                detail:row => row.description ? String(row.description) : Array.isArray(row.columns) && row.columns.length
-                  ? 'Own columns: ' + row.columns.join(', ') : null},
-              {id:'type', label:'Holds', phone:'secondary', cell:row => listKind(String(row.target_object_slug))},
-              {id:'count', label:'Records', phone:'value', align:'right', cell:row => String(row.entry_count ?? '—')},
-              {id:'creator', label:'Made by', cell:row => row.created_by_name ? String(row.created_by_name) : '—'},
-              {id:'changed', label:'Changed', align:'right', cell:row => row.updated_at ? formatShortDate(String(row.updated_at)) : '—'},
-            ]}/>
-        ) : (
+        <>
+          {!activeList && (
+            <PageActions title="Lists">
+              <Button
+                variant="ink"
+                disabled={paused}
+                onClick={() => {
+                  setCreateListError('');
+                  setNewListName('');
+                  setNewListTarget('company');
+                  setCreateListOpen(true);
+                }}
+              >
+                Create list
+              </Button>
+            </PageActions>
+          )}
+          <Dialog open={createListOpen} onOpenChange={(open) => { if (!open && !creatingList) setCreateListOpen(false); }}>
+            <DialogContent>
+              {recovery}
+              <DialogTitle>Create list</DialogTitle>
+              <DialogDescription>Group companies, people, or deals into a curated list with shared tracking.</DialogDescription>
+              <form onSubmit={handleCreateList} style={{ display: 'grid', gap: '0.75rem', marginTop: '0.5rem' }}>
+                {createListError && <p role="alert">{createListError}</p>}
+                <div className="crm-form-field">
+                  <label htmlFor="crm-create-list-name" className="crm-form-label">List name</label>
+                  <input
+                    id="crm-create-list-name"
+                    className="crm-input"
+                    required
+                    autoFocus
+                    placeholder="e.g. Q2 SaaS Prospects"
+                    value={newListName}
+                    onChange={(e) => setNewListName(e.target.value)}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="crm-create-list-target" className="crm-form-label">Record type</label>
+                  <CrmSelect
+                    id="crm-create-list-target"
+                    ariaLabel="Record type"
+                    value={newListTarget}
+                    options={listTargetOptions}
+                    onChange={setNewListTarget}
+                    style={{ width: '100%' }}
+                  />
+                </div>
+                <DialogFooter>
+                  <Button type="button" variant="secondary" disabled={creatingList} onClick={() => setCreateListOpen(false)}>Cancel</Button>
+                  <Button type="submit" variant="ink" disabled={paused || creatingList || !newListName.trim()}>
+                    {creatingList ? 'Creating…' : 'Create list'}
+                  </Button>
+                </DialogFooter>
+              </form>
+            </DialogContent>
+          </Dialog>
+          {listsState.length === 0 ? (
+            <EmptyState icon={<ListPlus/>} title="No lists yet" description="Create a curated list to organize accounts, contacts, or deals."
+              primaryHref="/directory/company" primaryLabel="Browse companies"/>
+          ) : !activeList ? (
+            <DataTable label="Lists" compactColumns={['list','count']} rows={listsState} rowId={row => String(row.slug)}
+              onOpen={row => { setMembers(null); router.push('/directory/lists?list=' + encodeURIComponent(String(row.slug))); }}
+              rowLabel={row => String(row.name)}
+              columns={[
+                {id:'list', label:'List', width:'44%', phone:'primary', cell:row => String(row.name),
+                  detail:row => row.description ? String(row.description) : Array.isArray(row.columns) && row.columns.length
+                    ? 'Own columns: ' + row.columns.join(', ') : null},
+                {id:'type', label:'Holds', phone:'secondary', cell:row => listKind(String(row.target_object_slug))},
+                {id:'count', label:'Records', phone:'value', align:'right', cell:row => String(row.entry_count ?? '—')},
+                {id:'creator', label:'Made by', cell:row => row.created_by_name ? String(row.created_by_name) : '—'},
+                {id:'changed', label:'Changed', align:'right', cell:row => row.updated_at ? formatShortDate(String(row.updated_at)) : '—'},
+              ]}/>
+          ) : (
           <div className="crm-list-controls">
             <PageActions title={String(activeList.name)} back={{label:'Lists',href:'/directory/lists'}}>
               <Button variant="secondary" onClick={() => router.push('/directory/' + encodeURIComponent(activeListTarget) +
@@ -3819,7 +4018,8 @@ function Directory({
               <p role="status">No entries yet. Select records and choose Add to List. <Link href={`/directory/${activeListTarget}`}>Browse records</Link></p>
             )}
           </div>
-        )
+          )}
+        </>
       ) : (
         <>
           <section style={readError && !rulesOpen ? {display:"none"} : undefined} className="crm-list-controls" aria-label="Filter and saved views">
@@ -4589,10 +4789,16 @@ function Directory({
                     </span>;
                   })}
                 </>}
-                {!loading && truncated && lastLimit.current < SUMMARY_LIMIT && <Button size="sm" variant="secondary"
-                  onClick={() => changeQuery({kind:'more'})}>
-                  Show more
-                </Button>}
+                {!loading && (nextCursor != null || (truncated && lastLimit.current < SUMMARY_LIMIT)) && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={loadingMore}
+                    onClick={() => (nextCursor != null ? void loadMoreRows() : changeQuery({ kind: 'more' }))}
+                  >
+                    {loadingMore ? 'Loading more…' : 'Load more'}
+                  </Button>
+                )}
               </div>
             </div>
           )}
@@ -4826,7 +5032,7 @@ function Directory({
                                 <input
                                   id={`${quickEditId}-p-title`}
                                   className="crm-input"
-                                  placeholder="VP of Wholesale Buying"
+                                  placeholder="VP of Operations"
                                   value={previewDraft.title}
                                   onChange={(e) =>
                                     setPreviewDraft((d) => (d ? { ...d, title: e.target.value } : d))

@@ -11,6 +11,7 @@ import {Button, DataTable, Tabs, TabsList, TabsTrigger} from '@archwayai/ui/ui';
 import { Zap } from 'lucide-react';
 import { slugify } from '@archwayai/crm-contracts';
 import { formatHumanLabel } from '@/lib/format';
+import { extractFieldSelectOptions, parseSelectOptionsCsv } from '@/lib/record-custom-fields';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 const CUSTOM_FIELD_TYPE_OPTIONS: readonly CrmSelectOption[] = [
@@ -31,6 +32,8 @@ interface FieldMeta {
   is_required?: boolean;
   is_unique?: boolean;
   is_indexed?: boolean;
+  options?: string[];
+  config_json?: { options?: string[] } | null;
 }
 
 interface ObjectMeta {
@@ -56,6 +59,7 @@ export function WorkspaceStudioPanel() {
   const [fieldLabel, setFieldLabel] = useState('');
   const [fieldSlug, setFieldSlug] = useState('');
   const [fieldType, setFieldType] = useState('text');
+  const [fieldOptions, setFieldOptions] = useState('');
   const [fieldRequired, setFieldRequired] = useState(false);
   const [fieldIndexed, setFieldIndexed] = useState(true);
 
@@ -70,8 +74,9 @@ export function WorkspaceStudioPanel() {
       if (!response.ok || !Array.isArray(data.objects)) throw new Error();
       const order = ['company', 'person', 'deal'];
       const rank = (object: ObjectMeta) => order.includes(object.slug) ? order.indexOf(object.slug) : order.length;
-      setObjects([...data.objects].sort((a, b) => rank(a) - rank(b)));
-      setTargetObjSlug(current => current || data.objects.find((o:ObjectMeta)=>o.kind === 'custom')?.slug || data.objects[0]?.slug || '');
+      const sorted = [...data.objects].sort((a, b) => rank(a) - rank(b));
+      setObjects(sorted);
+      setTargetObjSlug(current => current || sorted[0]?.slug || '');
       setErrorMsg(null);
     } catch {
       setErrorMsg('Could not load settings. Try again.');
@@ -174,10 +179,15 @@ export function WorkspaceStudioPanel() {
     const obj = objects.find((o) => o.slug === targetObjSlug);
     const fSlug = slugify(fieldSlug || fieldLabel, { prefix: 'x', maxLength: 62 });
     if (!obj || !fieldLabel.trim() || fSlug.length < 2) {
-      setErrorMsg('Select a custom object and provide a valid field label and short name.');
+      setErrorMsg('Select a record type and provide a valid field label and short name.');
       return;
     }
     if (obj.fields?.some(f=>f.slug === fSlug)) return setErrorMsg('This field already exists. Choose another short name. Existing values have not changed.');
+    const selectOptions = fieldType === 'select' ? parseSelectOptionsCsv(fieldOptions) : [];
+    if (fieldType === 'select' && selectOptions.length === 0) {
+      setErrorMsg('Enter at least one choice (comma-separated) for a select field.');
+      return;
+    }
     const nextFields = [
       {
         slug: fSlug,
@@ -187,6 +197,7 @@ export function WorkspaceStudioPanel() {
         is_unique: false,
         is_indexed: fieldIndexed,
         pii_class: 'none',
+        ...(fieldType === 'select' ? { options: selectOptions } : {}),
       },
     ];
     const pack = {
@@ -214,22 +225,27 @@ export function WorkspaceStudioPanel() {
     const ok = await applyPackPatch(pack, `Added field "${fieldLabel.trim()}" to ${obj.plural_name}`);
     if (ok) {
       setPanel(null);
-      setObjects(prev => prev.map(o => o.slug !== obj.slug || o.fields?.some(f=>f.slug===fSlug) ? o : {...o, fields:[...(o.fields ?? []), ...nextFields]}));
+      const localField: FieldMeta = {
+        ...nextFields[0]!,
+        ...(fieldType === 'select' ? { config_json: { options: selectOptions } } : {}),
+      };
+      setObjects(prev => prev.map(o => o.slug !== obj.slug || o.fields?.some(f=>f.slug===fSlug) ? o : {...o, fields:[...(o.fields ?? []), localField]}));
       setFieldLabel('');
       setFieldSlug('');
+      setFieldOptions('');
     }
   };
   const selected = objects.find(o=>o.slug === targetObjSlug);
   const flag = (value?:boolean) => value == null ? '—' : value ? 'Yes' : 'No';
   const open = (kind:'field'|'object') => {
     setErrorMsg(null); setNotice(null);
-    setFieldLabel(''); setFieldSlug(''); setFieldType('text'); setFieldRequired(false); setFieldIndexed(true);
+    setFieldLabel(''); setFieldSlug(''); setFieldType('text'); setFieldOptions(''); setFieldRequired(false); setFieldIndexed(true);
     setObjSingular(''); setObjPlural(''); setObjSlug(''); setPanel(kind);
   };
   return <>
     <PageActions title="Fields and objects">
-      <Button variant={selected?.kind === 'custom' || panel ? 'secondary':'ink'} disabled={!!panel || loading} onClick={()=>open('object')}>New record type</Button>
-      {selected?.kind === 'custom' && <Button variant={panel ? 'secondary':'ink'} disabled={!!panel || loading} onClick={()=>open('field')}>New field</Button>}
+      <Button variant={selected || panel ? 'secondary':'ink'} disabled={!!panel || loading} onClick={()=>open('object')}>New record type</Button>
+      {selected && <Button variant={panel ? 'secondary':'ink'} disabled={!!panel || loading} onClick={()=>open('field')}>New field</Button>}
     </PageActions>
     {notice && <p role="status">{notice}</p>}
     {!panel && errorMsg && <div role="alert">{errorMsg} <Button variant="secondary" onClick={()=>void loadData()}>Try again</Button></div>}
@@ -239,7 +255,14 @@ export function WorkspaceStudioPanel() {
       </Tabs>
       {selected.fields?.length ? <DataTable label="Fields" rows={selected.fields} rowId={row=>row.slug} columns={[
         {id:'name',label:'Field',phone:'primary',cell:f=>f.label},
-        {id:'kind',label:'Kind',phone:'secondary',cell:f=>f.field_type === 'boolean' ? 'Yes or no' : formatHumanLabel(f.field_type)},
+        {id:'kind',label:'Kind',phone:'secondary',cell:f=>{
+          if (f.field_type === 'boolean') return 'Yes or no';
+          if (f.field_type === 'select') {
+            const opts = extractFieldSelectOptions(f);
+            return opts.length ? `Select (${opts.length})` : 'Select';
+          }
+          return formatHumanLabel(f.field_type);
+        }},
         {id:'required',label:'Required',phone:'extra',cell:f=>flag(f.is_required)},
         {id:'search',label:'Searchable', phone:'extra',cell:f=>flag(f.is_indexed)},
         {id:'creator',label:'Made by', phone:'extra',cell:()=> '—'},
@@ -247,7 +270,7 @@ export function WorkspaceStudioPanel() {
       {!panel && <FormulaFields/>}
     </>}
     {panel && <SettingsPanel stackActions={panel==='field'} title={panel === 'object' ? 'New record type':'Field on '+selected?.plural_name} action={panel==='field'?'Add field':'Create'} busy={busy}
-      dirty={Boolean(objSingular || objPlural || objSlug || fieldLabel || fieldSlug || fieldType !== 'text' || fieldRequired || !fieldIndexed)}
+      dirty={Boolean(objSingular || objPlural || objSlug || fieldLabel || fieldSlug || fieldType !== 'text' || fieldOptions || fieldRequired || !fieldIndexed)}
       close={()=>{setPanel(null);setErrorMsg(null);}} error={errorMsg} submit={panel === 'object' ? handleCreateCustomObject : handleAddField}>
       {panel === 'object' ? <>
         <p className="crm-help">It gets its own list, record page and search.</p>
@@ -328,6 +351,19 @@ export function WorkspaceStudioPanel() {
                 onChange={setFieldType}
               />
             </div>
+            {fieldType === 'select' && (
+              <div className="crm-form-field">
+                <label htmlFor="studio-field-options" className="crm-form-label">Choices (comma-separated)</label>
+                <input
+                  id="studio-field-options"
+                  className="crm-input"
+                  required
+                  placeholder="e.g. Enterprise, Mid-Market, SMB"
+                  value={fieldOptions}
+                  onChange={(e) => setFieldOptions(e.target.value)}
+                />
+              </div>
+            )}
             <div style={{ display:'grid', gap:'.625rem' }}>
               <label className="crm-checkbox-label" style={{ fontSize: '0.75rem' }}>
                 <Checkbox checked={fieldRequired} onCheckedChange={checked => setFieldRequired(checked === true)} />

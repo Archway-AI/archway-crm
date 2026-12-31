@@ -133,7 +133,7 @@ export function FirstRunSyncCard() {
       detail: readiness.checks.mailbox_connected
         ? `${readiness.counts.mailboxes} active mailbox${readiness.counts.mailboxes === 1 ? '' : 'es'} syncing`
         : 'Sync buyer threads & auto-create contacts',
-      href: '/governance',
+      href: '/governance?section=connectors',
       cta: 'Connect',
     },
     {
@@ -144,7 +144,7 @@ export function FirstRunSyncCard() {
       detail: readiness.checks.calendar_connected
         ? `${readiness.counts.calendars} calendar${readiness.counts.calendars === 1 ? '' : 's'} linked`
         : 'Enable instant meeting prep & /book links',
-      href: '/catalog?tab=calendar',
+      href: '/catalog?tab=calendars',
       cta: 'Configure',
     },
     {
@@ -155,7 +155,7 @@ export function FirstRunSyncCard() {
       detail: readiness.checks.auto_enrich_enabled
         ? 'Active on every new company and web lead'
         : 'Populate industry, stack & company context automatically',
-      href: '/catalog?tab=capture',
+      href: '/catalog?tab=capture_rules',
       cta: 'Enable now',
       action: !readiness.checks.auto_enrich_enabled ? handleEnableAutoEnrich : undefined,
     },
@@ -167,7 +167,7 @@ export function FirstRunSyncCard() {
       detail: readiness.checks.slack_connected
         ? 'Block Kit Speed-to-Lead & /today approvals live'
         : 'Approve Tier 1 outreach drafts straight from Slack',
-      href: '/governance',
+      href: '/governance?section=connectors',
       cta: 'Setup Slack',
     },
     {

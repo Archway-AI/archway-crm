@@ -104,7 +104,7 @@ export function CpqQuoteBuilder({
       key: 'line-1',
       mode: 'custom',
       sku: '',
-      name: 'Annual Wholesale Package',
+      name: 'Annual Platform Subscription',
       quantity: 1,
       unitDollars: '12000',
       extraDiscountPct: '0',
@@ -136,7 +136,7 @@ export function CpqQuoteBuilder({
       if (loadedProducts.length > 0) {
         const first = loadedProducts[0]!;
         setLines((cur) =>
-          cur.length === 1 && cur[0]?.name === 'Annual Wholesale Package' && cur[0]?.mode === 'custom'
+          cur.length === 1 && cur[0]?.name === 'Annual Platform Subscription' && cur[0]?.mode === 'custom'
             ? [
                 {
                   key: 'line-1',

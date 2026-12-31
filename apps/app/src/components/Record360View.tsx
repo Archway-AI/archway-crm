@@ -33,6 +33,7 @@ import {
 import { Dialog, DialogTitle, DialogContent, DialogDescription, DialogFooter } from '@archwayai/ui/ui';
 import { Brain, Upload, ChevronDown, ChevronUp, Plus, Users, X } from 'lucide-react';
 import { extractTemplateVariables, renderTemplateVariables } from '@archwayai/crm-contracts';
+import { getEditableCustomFields, type ObjectFieldMeta } from '@/lib/record-custom-fields';
 import {
   isFavoriteRecord,
   toggleFavoriteRecord,
@@ -900,16 +901,24 @@ export function Record360View({
           channel: 'call',
         }),
       });
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
         activity?: Record<string, unknown>;
         governedProposals?: Array<{ headline: string; rationale: string; risk: string }>;
-      };
+        error?: { message?: string };
+      } | null;
+      if (!res.ok || !json?.ok) {
+        setCrudNotice(json?.error?.message ?? `Could not process transcript (${res.status}).`);
+        return;
+      }
       if (json.activity) setActivities((prev) => [json.activity!, ...prev]);
       if (Array.isArray(json.governedProposals)) {
         setProposals(json.governedProposals);
         if (json.governedProposals.length > 0) setTranscriptOpen(true);
       }
       setTranscriptText('');
+    } catch {
+      setCrudNotice('No confirmation received. Check the timeline before retrying.');
     } finally {
       setBusy(false);
     }
@@ -917,6 +926,27 @@ export function Record360View({
 
   const consentRaw = record.consent_state ? String(record.consent_state) : '';
   const consentKey = consentRaw.trim().toLowerCase();
+
+  const standardCustomFields = !isCustom
+    ? getEditableCustomFields(slug, customFields as unknown as ObjectFieldMeta[])
+    : [];
+  const standardCustomValues =
+    record.custom_fields && typeof record.custom_fields === 'object' && !Array.isArray(record.custom_fields)
+      ? (record.custom_fields as Record<string, unknown>)
+      : {};
+  const standardCustomPropRows: DetailPropRow[] = standardCustomFields.map((f) => {
+    const val = standardCustomValues[f.slug];
+    const isNumeric = f.field_type === 'money' || f.field_type === 'number' || f.field_type === 'date';
+    return {
+      key: `cf-${f.slug}`,
+      label: String(f.label ?? f.slug),
+      value: formatCustomFieldValue(f as unknown as Record<string, unknown>, val),
+      valueClass: isNumeric ? 'crm-num' : undefined,
+    };
+  });
+  const personPhoneValue = String(record.phone || record.phone_norm || standardCustomValues.phone || '').trim();
+  const personLinkedinRaw = String(record.linkedin_url || standardCustomValues.linkedin_url || '').trim();
+  const personLinkedinHref = /^https?:\/\//i.test(personLinkedinRaw) ? personLinkedinRaw : '';
 
   const customPropRows: DetailPropRow[] = isCustom
     ? customFields.length > 0
@@ -927,7 +957,7 @@ export function Record360View({
           return {
             key: fSlug,
             label: String(f.label ?? fSlug),
-            value: formatCustomFieldValue(f, val),
+            value: formatCustomFieldValue(f as unknown as Record<string, unknown>, val),
             valueClass: isNumeric ? 'crm-num' : undefined,
           };
         })
@@ -1079,6 +1109,9 @@ export function Record360View({
     }
   } else if (isCustom) {
     secondaryProps.push(...customPropRows.slice(3));
+  }
+  if (!isCustom && standardCustomPropRows.length > 0) {
+    secondaryProps.push(...standardCustomPropRows);
   }
 
   return (
@@ -1856,7 +1889,17 @@ export function Record360View({
               <dl className="crm-plain-facts">
                 <dt>Company</dt><dd>{related.company ? <Link href={`/records/company/${encodeURIComponent(String(related.company.id))}`}>{String(related.company.name)}</Link> : 'None linked'}</dd>
                 <dt>Title</dt><dd>{String(record.title || 'Not known')}</dd>
-                <dt>Phone</dt><dd>{String(record.phone || record.phone_norm || 'Not known')}</dd>
+                <dt>Phone</dt><dd>{personPhoneValue || 'Not known'}</dd>
+                {personLinkedinHref && (
+                  <>
+                    <dt>LinkedIn</dt>
+                    <dd>
+                      <a href={personLinkedinHref} target="_blank" rel="noreferrer">
+                        {personLinkedinHref.replace(/^https?:\/\/(www\.)?/i, '')}
+                      </a>
+                    </dd>
+                  </>
+                )}
                 {!record.primary_email_norm && <><dt>Email</dt><dd>Not known</dd></>}
                 <dt>May we email?</dt><dd>{consentKey === 'granted' ? <span className="crm-result-ok">Allowed</span> : formatHumanLabel(consentRaw, 'Not known')}</dd>
                 <dt>Came from</dt><dd>{formatHumanLabel(String(record.origin_bucket ?? (record.custom_fields as Record<string,unknown>)?.origin_bucket ?? record.source ?? ''),'Not known')}</dd>

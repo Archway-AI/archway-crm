@@ -27,14 +27,17 @@ import {
   MoreHorizontal,
   Plus,
   Radio,
+  Search,
   Settings2,
   ShieldCheck,
   MessageSquare,
   TrendingUp,
   User,
   Users,
+  X,
 } from 'lucide-react';
 import { stageAge, pipelineSum, targetShare, stageRule, quarterLabel, percentFromBps, formatCurrencyCents, formatHumanLabel, formatShortDate, formatWorkDate, recordOwnerLabel } from '@/lib/format';
+import { ensureQuarterInOptions, getCurrentQuarter, getSurroundingQuarters } from '@/lib/quarters';
 import { computeDealHealthScore } from '@/lib/deal-health';
 import { hasOpenModalDialog, isTypingTarget } from '@/lib/power-user';
 import { useCrmStream } from '@/lib/use-crm-stream';
@@ -99,8 +102,6 @@ function sentenceCase(text: string): string {
   if (!trimmed) return '';
   return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
 }
-
-const FORECAST_QUARTERS = ['2026-Q4', '2027-Q1', '2027-Q2', '2027-Q3', '2027-Q4'] as const;
 
 
 function nextStep(deal: Record<string, unknown>) {
@@ -250,13 +251,11 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const router = useRouter();
   const [viewMode, setViewMode] = useState<'board' | 'list' | 'forecast'>('board');
   const [owner, setOwner] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [rottingOnly, setRottingOnly] = useState(false);
   const [selectedDealId, setSelectedDealId] = useState<string | null>(null);
   const [kbdDealId, setKbdDealId] = useState<string | null>(null);
-  const [forecastQuarter, setForecastQuarter] = useState<string>(() => {
-    const now = new Date();
-    const q = Math.floor(now.getUTCMonth() / 3) + 1;
-    return `${now.getUTCFullYear()}-Q${q}`;
-  });
+  const [forecastQuarter, setForecastQuarter] = useState<string>(() => getCurrentQuarter());
   const [forecast, setForecast] = useState<ForecastPayload | null>(null);
   const [forecastError, setForecastError] = useState('');
   const [forecastAttempt, setForecastAttempt] = useState(0);
@@ -314,7 +313,10 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     setLoadingForecast(true);
     setForecast(null);
     setForecastError('');
-    fetch(`/api/crm/forecast?quarter=${encodeURIComponent(forecastQuarter)}`)
+    const pipelineSlug = String(initialBoard.pipeline.slug ?? '');
+    const qs = new URLSearchParams({ quarter: forecastQuarter });
+    if (pipelineSlug) qs.set('pipeline', pipelineSlug);
+    fetch(`/api/crm/forecast?${qs.toString()}`)
       .then(async response => {
         if (cancelled) return;
         if ([401,403].includes(response.status)) {
@@ -330,7 +332,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     return () => {
       cancelled = true;
     };
-  }, [viewMode, forecastQuarter, forecastAttempt]);
+  }, [viewMode, forecastQuarter, forecastAttempt, initialBoard.pipeline.slug]);
 
   useEffect(() => {
     return () => {
@@ -374,10 +376,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   );
 
   const forecastQuarterOptions = useMemo<CrmSelectOption[]>(() => {
-    const quarters: string[] = [...FORECAST_QUARTERS];
-    if (forecastQuarter && !quarters.includes(forecastQuarter)) {
-      quarters.unshift(forecastQuarter);
-    }
+    const quarters = ensureQuarterInOptions(getSurroundingQuarters(getCurrentQuarter(), 4, 4), forecastQuarter);
     return quarters.map((q) => ({ value: q, label: quarterLabel(q) }));
   }, [forecastQuarter]);
 
@@ -666,10 +665,30 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   };
 
   const allDeals = useMemo(() => columns.flatMap((c) => c.deals), [columns]);
-  const visibleColumns = useMemo(() => owner && allDeals.some(deal => deal.owner_id === owner) ? columns.map(column => {
-    const deals = column.deals.filter(deal => deal.owner_id === owner);
-    return {...column, deals, dealCount: deals.length};
-  }) : columns, [allDeals, columns, owner]);
+  const rottingCount = useMemo(() => allDeals.filter((d) => Boolean(d.is_rotting)).length, [allDeals]);
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+  const hasBoardFilters = Boolean(normalizedSearch || rottingOnly || (owner && allDeals.some((deal) => deal.owner_id === owner)));
+  const visibleColumns = useMemo(() => {
+    const filterByOwner = Boolean(owner && allDeals.some((deal) => deal.owner_id === owner));
+    if (!filterByOwner && !normalizedSearch && !rottingOnly) return columns;
+    return columns.map((column) => {
+      const deals = column.deals.filter((deal) => {
+        if (filterByOwner && deal.owner_id !== owner) return false;
+        if (rottingOnly && !deal.is_rotting) return false;
+        if (normalizedSearch) {
+          const title = String(deal.title ?? '').toLowerCase();
+          const company = String(deal.company_name ?? '').toLowerCase();
+          if (!title.includes(normalizedSearch) && !company.includes(normalizedSearch)) return false;
+        }
+        return true;
+      });
+      return { ...column, deals, dealCount: deals.length };
+    });
+  }, [allDeals, columns, normalizedSearch, owner, rottingOnly]);
+  const visibleDealCount = useMemo(
+    () => visibleColumns.reduce((sum, col) => sum + col.deals.length, 0),
+    [visibleColumns],
+  );
   const dealIds = useMemo(() => visibleColumns.flatMap(column => column.deals.map(deal => String(deal.id))), [visibleColumns]);
   const selectedDeal = allDeals.find((d) => String(d.id) === selectedDealId) ?? null;
   const activeSelectedDealId = selectedDeal ? String(selectedDeal.id) : null;
@@ -912,6 +931,56 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                   Reconnecting
                 </span>
               ))}
+          {viewMode !== 'forecast' && (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', flexWrap: 'wrap' }}>
+              <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
+                <Search size={13} aria-hidden="true" style={{ position: 'absolute', left: '0.5rem', color: 'var(--ds-muted)', pointerEvents: 'none' }} />
+                <input
+                  type="search"
+                  aria-label="Filter deals"
+                  className="crm-input"
+                  placeholder="Filter deals or companies..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  style={{
+                    minHeight: 'var(--crm-ctrl-sm)',
+                    paddingLeft: '1.625rem',
+                    paddingRight: searchQuery ? '1.5rem' : '0.5rem',
+                    width: '13rem',
+                    fontSize: '0.8125rem',
+                  }}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    aria-label="Clear deal search"
+                    onClick={() => setSearchQuery('')}
+                    style={{
+                      position: 'absolute',
+                      right: '0.3125rem',
+                      border: 'none',
+                      background: 'transparent',
+                      color: 'var(--ds-muted)',
+                      cursor: 'pointer',
+                      padding: '0.125rem',
+                      display: 'inline-flex',
+                    }}
+                  >
+                    <X size={12} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                className="crm-chip-toggle"
+                aria-pressed={rottingOnly}
+                data-active={rottingOnly ? 'true' : undefined}
+                onClick={() => setRottingOnly((prev) => !prev)}
+              >
+                Rotting only{rottingCount > 0 ? ` (${rottingCount})` : ''}
+              </button>
+            </div>
+          )}
           {viewMode !== 'forecast' && <CrmSelect ariaLabel="Select pipeline" prefix="Pipeline"
             className="crm-filter-select" size="sm" value={String(initialBoard.pipeline.slug)}
             options={pipelineOptions} onChange={val => router.push(`/pipeline?pipeline=${encodeURIComponent(val)}`)}
@@ -1113,6 +1182,26 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             <Link href="/directory/company" className="crm-btn">
               Import CSV with dedupe
             </Link>
+          </div>
+        </div>
+      ) : viewMode !== 'forecast' && visibleDealCount === 0 && hasBoardFilters ? (
+        <div className="crm-runs">
+          <EmptyState
+            icon={<Search />}
+            title="No deals match these filters"
+            description="Adjust your search, owner filter, or rotting toggle to see deals on this board."
+          />
+          <div className="crm-panel-buttons">
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setSearchQuery('');
+                setRottingOnly(false);
+                setOwner('');
+              }}
+            >
+              Clear filters
+            </Button>
           </div>
         </div>
       ) : viewMode === 'board' ? (

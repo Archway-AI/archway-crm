@@ -1,0 +1,594 @@
+import assert from 'node:assert/strict';
+import { createRequire, registerHooks } from 'node:module';
+import { describe, it } from 'node:test';
+import { registerAppTsxLoader } from './_tsx-loader.mjs';
+
+registerAppTsxLoader();
+const COMPONENTS_URL = new URL('../src/components/', import.meta.url).href;
+
+const UI_DECISION = '@archwayai/ui/decision';
+const uiDecisionUrl = import.meta.resolve(UI_DECISION);
+const STUB_NEXT_NAV = 'stub:next/navigation';
+const uiUrl = import.meta.resolve('@archwayai/ui/ui');
+const frameUrl = import.meta.resolve('@archwayai/ui/frame');
+const STATIC_PANEL = 'stub:static-panel';
+const STATIC_FRAME = 'stub:static-frame';
+
+registerHooks({
+  resolve: (specifier, context, next) => {
+    if (specifier === '@archwayai/ui/ui') {
+      return { url: STATIC_PANEL, format: 'module', shortCircuit: true };
+    }
+    if (specifier === '@archwayai/ui/frame') {
+      return { url: STATIC_FRAME, format: 'module', shortCircuit: true };
+    }
+    if (specifier === UI_DECISION) return { url: uiDecisionUrl, format: 'module', shortCircuit: true };
+    if (specifier === 'next/navigation') return { url: STUB_NEXT_NAV, format: 'commonjs', shortCircuit: true };
+    if (context.parentURL?.startsWith(COMPONENTS_URL) && /^\.\/[\w-]+$/.test(specifier)) {
+      return next('@/components/' + specifier.slice(2), context);
+    }
+    return next(specifier, context);
+  },
+  load: (url, context, next) => {
+    if (url === STATIC_PANEL) {
+      return {
+        format: 'module',
+        source: `
+          export * from ${JSON.stringify(uiUrl)};
+          import { createElement, Fragment } from ${JSON.stringify(import.meta.resolve('react'))};
+          export function SidePanel({ children, footer }) {
+            return createElement(Fragment, null, children, footer);
+          }
+        `,
+        shortCircuit: true,
+      };
+    }
+    if (url === STATIC_FRAME) {
+      return {
+        format: 'module',
+        source: `
+          export * from ${JSON.stringify(frameUrl)};
+          import { createElement, Fragment } from ${JSON.stringify(import.meta.resolve('react'))};
+          export function PageActions({ titleBadge, children }) {
+            return createElement('div', { className: 'aui-frame__actions' }, titleBadge, children);
+          }
+        `,
+        shortCircuit: true,
+      };
+    }
+    if (url === STUB_NEXT_NAV) {
+      return {
+        format: 'commonjs',
+        source: `
+          exports.useRouter = () => ({ push() {}, refresh() {}, replace() {}, back() {} });
+          exports.usePathname = () => globalThis.__ossPolishPathname ?? '/today';
+          exports.useSearchParams = () => new URLSearchParams(globalThis.__ossPolishSearch ?? '');
+        `,
+        shortCircuit: true,
+      };
+    }
+    return next(url, context);
+  },
+});
+
+const require = createRequire(import.meta.url);
+const { createElement } = require('react');
+const { renderToStaticMarkup } = require('react-dom/server');
+
+const {
+  ensureQuarterInOptions,
+  getCurrentQuarter,
+  getSurroundingQuarters,
+  shiftQuarter,
+} = require('../src/lib/quarters.ts');
+const {
+  extractFieldSelectOptions,
+  getEditableCustomFields,
+  initCustomFieldStrings,
+  parseCustomFieldValues,
+  parseSelectOptionsCsv,
+} = require('../src/lib/record-custom-fields.ts');
+const {
+  autoMapCsvHeaders,
+  formatMigrateImportSummary,
+  getCsvTargetFields,
+} = require('../src/lib/csv-import.ts');
+const { CreateRecordDialog } = require('../src/components/CreateRecordDialog.tsx');
+const { EditRecordDialog } = require('../src/components/EditRecordDialog.tsx');
+const { Record360View } = require('../src/components/Record360View.tsx');
+const { CsvImportWizardDialog } = require('../src/components/CsvImportWizardDialog.tsx');
+const { validateEnrichmentDraft } = require('../src/components/EnrichmentProvidersPanel.tsx');
+const { PipelineBoard } = require('../src/components/PipelineBoard.tsx');
+const { ReportsDashboardView } = require('../src/components/ReportsDashboardView.tsx');
+const { TodayWorkspace } = require('../src/components/TodayWorkspace.tsx');
+const { InboxWorkspace } = require('../src/components/InboxWorkspace.tsx');
+const { DirectoryView } = require('../src/components/DirectoryView.tsx');
+const { GovernanceView } = require('../src/components/GovernanceView.tsx');
+const { CpqQuoteBuilder } = require('../src/components/CpqQuoteBuilder.tsx');
+
+function withSearchParams(search, pathname, fn) {
+  const prevSearch = globalThis.__ossPolishSearch;
+  const prevPath = globalThis.__ossPolishPathname;
+  globalThis.__ossPolishSearch = search;
+  globalThis.__ossPolishPathname = pathname;
+  try {
+    return fn();
+  } finally {
+    globalThis.__ossPolishSearch = prevSearch;
+    globalThis.__ossPolishPathname = prevPath;
+  }
+}
+
+describe('dynamic fiscal quarters', () => {
+  it('computes current quarter and surrounding ±4 quarters across year boundaries', () => {
+    assert.equal(getCurrentQuarter(new Date('2028-01-10T00:00:00Z')), '2028-Q1');
+    assert.equal(getCurrentQuarter(new Date('2028-05-15T00:00:00Z')), '2028-Q2');
+    assert.equal(getCurrentQuarter(new Date('2028-11-20T00:00:00Z')), '2028-Q4');
+    assert.equal(shiftQuarter('2028-Q1', -1), '2027-Q4');
+    assert.equal(shiftQuarter('2028-Q4', 1), '2029-Q1');
+
+    const window = getSurroundingQuarters('2028-Q2', 4, 4);
+    assert.deepEqual(window, [
+      '2027-Q2',
+      '2027-Q3',
+      '2027-Q4',
+      '2028-Q1',
+      '2028-Q2',
+      '2028-Q3',
+      '2028-Q4',
+      '2029-Q1',
+      '2029-Q2',
+    ]);
+
+    assert.deepEqual(ensureQuarterInOptions(['2028-Q1', '2028-Q2'], '2028-Q1'), ['2028-Q1', '2028-Q2']);
+    assert.deepEqual(ensureQuarterInOptions(['2028-Q1', '2028-Q2'], '2026-Q4'), ['2026-Q4', '2028-Q1', '2028-Q2']);
+  });
+
+  it('defaults ReportsDashboardView to the computed current quarter instead of hardcoded 2026-Q4', () => {
+    const current = getCurrentQuarter();
+    const expectedLabel = `${current.slice(-2)} ${current.slice(0, 4)}`;
+    const html = renderToStaticMarkup(createElement(ReportsDashboardView, { initialData: { ok: true } }));
+    assert.ok(html.includes(expectedLabel), `expected ${expectedLabel} in ReportsDashboardView`);
+  });
+});
+
+describe('standard object custom fields and person phone/linkedin CRUD', () => {
+  const personMeta = {
+    slug: 'person',
+    kind: 'standard',
+    singular_name: 'Person',
+    plural_name: 'People',
+    fields: [
+      { slug: 'first_name', label: 'First name', field_type: 'text' },
+      { slug: 'persona_tier', label: 'Persona Tier', field_type: 'select', config_json: { options: ['Champion', 'Exec'] } },
+      { slug: 'target_budget', label: 'Target Budget', field_type: 'money' },
+      { slug: 'computed_score', label: 'Score', field_type: 'formula' },
+    ],
+  };
+
+  it('extracts select options from both options and config_json, filters built-ins and parses values', () => {
+    assert.deepEqual(
+      extractFieldSelectOptions({ config_json: { options: ['Enterprise', 'SMB', 'Enterprise'] } }),
+      [
+        { value: 'Enterprise', label: 'Enterprise' },
+        { value: 'SMB', label: 'SMB' },
+      ],
+    );
+    assert.deepEqual(parseSelectOptionsCsv(' Enterprise , SMB, Mid-Market, SMB '), ['Enterprise', 'SMB', 'Mid-Market']);
+
+    const editable = getEditableCustomFields('person', personMeta.fields);
+    assert.deepEqual(
+      editable.map((f) => f.slug),
+      ['persona_tier', 'target_budget'],
+    );
+
+    const parsed = parseCustomFieldValues(editable, { persona_tier: 'Champion', target_budget: '1250.50' });
+    assert.deepEqual(parsed, { ok: true, values: { persona_tier: 'Champion', target_budget: 125050 } });
+
+    const cleared = parseCustomFieldValues(editable, { persona_tier: '', target_budget: '' }, { includeEmptyAsNull: true });
+    assert.deepEqual(cleared, { ok: true, values: { persona_tier: null, target_budget: null } });
+
+    const initialStrings = initCustomFieldStrings(editable, { persona_tier: 'Exec', target_budget: 50000 });
+    assert.deepEqual(initialStrings, { persona_tier: 'Exec', target_budget: '500' });
+  });
+
+  it('renders phone, LinkedIn URL, and custom fields in CreateRecordDialog and EditRecordDialog', () => {
+    const createHtml = renderToStaticMarkup(
+      createElement(CreateRecordDialog, {
+        open: true,
+        initialObjectSlug: 'person',
+        objects: [personMeta],
+        onClose: () => {},
+      }),
+    );
+    assert.match(createHtml, /Phone/);
+    assert.match(createHtml, /LinkedIn URL/);
+    assert.match(createHtml, /Persona Tier/);
+    assert.match(createHtml, /Target Budget/);
+
+    const editHtml = renderToStaticMarkup(
+      createElement(EditRecordDialog, {
+        open: true,
+        slug: 'person',
+        objectMeta: personMeta,
+        record: {
+          id: 'p_1',
+          first_name: 'Ada',
+          last_name: 'Lovelace',
+          primary_email_norm: 'ada@acme.io',
+          custom_fields: {
+            phone: '+1 415 555 0199',
+            linkedin_url: 'https://linkedin.com/in/adalovelace',
+            persona_tier: 'Champion',
+            target_budget: 75000,
+          },
+        },
+        onClose: () => {},
+        onSaved: () => {},
+      }),
+    );
+    assert.ok(editHtml.includes('+1 415 555 0199'));
+    assert.ok(editHtml.includes('https://linkedin.com/in/adalovelace'));
+    assert.match(editHtml, /Persona Tier/);
+    assert.ok(editHtml.includes('750'));
+  });
+
+  it('displays person phone, LinkedIn URL, and standard custom fields in Record360View', () => {
+    const html = renderToStaticMarkup(
+      createElement(Record360View, {
+        slug: 'person',
+        initialContext: {
+          source: 'live',
+          object: personMeta,
+          record: {
+            id: 'p_1',
+            first_name: 'Ada',
+            last_name: 'Lovelace',
+            primary_email_norm: 'ada@acme.io',
+            title: 'CTO',
+            custom_fields: {
+              phone: '+1 415 555 0199',
+              linkedin_url: 'https://linkedin.com/in/adalovelace',
+              persona_tier: 'Champion',
+            },
+          },
+          redirectedFrom: null,
+          links: [],
+          related: { company: null, people: [], deals: [], quotes: [] },
+          activities: [],
+          tasks: [],
+          history: [],
+          memories: [],
+          documents: [],
+          meetingPreps: [],
+          relationship: null,
+          record_layout: null,
+          relationshipBreakdown: null,
+        },
+      }),
+    );
+    assert.ok(html.includes('+1 415 555 0199'));
+    assert.ok(html.includes('href="https://linkedin.com/in/adalovelace"'));
+    assert.match(html, /Persona Tier/);
+    assert.match(html, /Champion/);
+  });
+});
+
+describe('CSV import migrate formatting and custom object support', () => {
+  it('formats migrate summary cleanly with zero [object Object] output', () => {
+    const summary = formatMigrateImportSummary(
+      { companies: 3, people: 10, deals: 2, lists: 1, listEntries: 5 },
+      'company',
+      15,
+      ['Skipped 1 blank line', { message: 'Normalized domains' }],
+    );
+    assert.equal(
+      summary,
+      'Imported 3 companies, 10 people, 2 deals, 1 list (5 entries) from 15 rows. Skipped 1 blank line Normalized domains',
+    );
+    assert.doesNotMatch(summary, /\[object Object\]/);
+    assert.equal(formatMigrateImportSummary(null, 'company', 1), null);
+  });
+
+  it('supports custom object target fields and renders CsvImportWizardDialog for custom objects', () => {
+    const fields = getCsvTargetFields('subscription', [{ slug: 'plan_name', label: 'Plan Name' }]);
+    assert.deepEqual(
+      fields.map((f) => f.slug),
+      ['name', 'plan_name'],
+    );
+    const mapped = autoMapCsvHeaders(['Display Name', 'Plan Name'], 'subscription', [
+      { slug: 'plan_name', label: 'Plan Name' },
+    ]);
+    assert.deepEqual(mapped, { 'Display Name': 'name', 'Plan Name': 'plan_name' });
+
+    const html = renderToStaticMarkup(
+      createElement(CsvImportWizardDialog, {
+        open: true,
+        objectSlug: 'subscription',
+        objectLabel: 'Subscriptions',
+        customFields: [{ slug: 'plan_name', label: 'Plan Name' }],
+        onClose: () => {},
+        onImported: () => {},
+      }),
+    );
+    assert.match(html, /Import subscriptions/);
+  });
+});
+
+describe('enrichment credential ref validation', () => {
+  it('requires CRM_ENRICH_ prefix for env refs while allowing connect refs', () => {
+    const baseDraft = {
+      auto_enrich_on_create: true,
+      auto_enrich_on_capture: true,
+      refresh_after_days: 30,
+      provider_order: ['apollo', 'pdl', 'clearbit', 'webhook', 'live_domain', 'deterministic'],
+      providers_config: {
+        apollo: { enabled: true, credential_ref: 'env:APOLLO_API_KEY', endpoint_url: '' },
+        pdl: { enabled: false, credential_ref: '', endpoint_url: '' },
+        clearbit: { enabled: false, credential_ref: '', endpoint_url: '' },
+        webhook: { enabled: false, credential_ref: '', endpoint_url: '' },
+        live_domain: { enabled: true, credential_ref: '', endpoint_url: '' },
+        deterministic: { enabled: true, credential_ref: '', endpoint_url: '' },
+      },
+      updated_at: null,
+    };
+    const bad = validateEnrichmentDraft(baseDraft);
+    assert.match(bad ?? '', /env:CRM_ENRICH_/);
+
+    baseDraft.providers_config.apollo.credential_ref = 'env:CRM_ENRICH_APOLLO_API_KEY';
+    assert.equal(validateEnrichmentDraft(baseDraft), null);
+
+    baseDraft.providers_config.apollo.credential_ref = 'connect:apollo/api';
+    assert.equal(validateEnrichmentDraft(baseDraft), null);
+  });
+});
+
+describe('PipelineBoard inline filters and Today auth error banner', () => {
+  it('renders search input and rotting-only toggle on PipelineBoard', () => {
+    const html = renderToStaticMarkup(
+      createElement(PipelineBoard, {
+        initialBoard: {
+          source: 'preview',
+          pipeline: { id: 'pip_1', slug: 'sales', name: 'Sales' },
+          availablePipelines: [{ slug: 'sales', name: 'Sales', is_default: true }],
+          columns: [
+            {
+              stage: { slug: 'proposal', name: 'Proposal', probability_bps: 6000, stage_category: 'open', rotting_days: 14 },
+              dealCount: 2,
+              rawCents: 200000,
+              weightedCents: 120000,
+              deals: [
+                { id: 'd1', title: 'Acme Pro', company_name: 'Acme', stage_slug: 'proposal', status: 'open', amount_cents: 100000, currency: 'USD', is_rotting: true },
+                { id: 'd2', title: 'Beta Starter', company_name: 'Beta', stage_slug: 'proposal', status: 'open', amount_cents: 100000, currency: 'USD', is_rotting: false },
+              ],
+            },
+          ],
+          totals: { dealCount: 2, rawCents: 200000, weightedCents: 120000 },
+        },
+      }),
+    );
+    assert.match(html, /aria-label="Filter deals"/);
+    assert.match(html, /Rotting only \(1\)/);
+  });
+
+  it('surfaces OAuth callback ?auth= failure banners on TodayWorkspace', () => {
+    const baseBriefing = {
+      source: 'live',
+      generatedAt: '2026-06-01T12:00:00Z',
+      summary: {
+        openDealsCount: 2,
+        openPipelineCents: 100000,
+        weightedPipelineCents: 50000,
+        rottingDealsCount: 0,
+        openTasksCount: 0,
+        pendingProposalsCount: 0,
+      },
+      pendingProposals: [],
+      rottingDeals: [],
+      openTasks: [],
+      pendingQuotes: [],
+      upcomingBookings: [],
+      recentActivities: [],
+    };
+    const expiredHtml = withSearchParams('auth=expired', '/today', () =>
+      renderToStaticMarkup(createElement(TodayWorkspace, { initialData: baseBriefing })),
+    );
+    assert.match(expiredHtml, /role="alert"/);
+    assert.match(expiredHtml, /Your sign-in link expired/);
+    assert.match(expiredHtml, /Sign in again/);
+
+    const cleanHtml = withSearchParams('', '/today', () =>
+      renderToStaticMarkup(createElement(TodayWorkspace, { initialData: baseBriefing })),
+    );
+    assert.doesNotMatch(cleanHtml, /Sign-in did not finish/);
+  });
+});
+
+describe('Inbox standalone compose, Directory lists + Load more, Governance section, and copy scrub', () => {
+  it('enables Compose email in InboxWorkspace when a mailbox is connected and avoids wholesale copy', () => {
+    const html = renderToStaticMarkup(
+      createElement(InboxWorkspace, {
+        initialData: {
+          ok: true,
+          threads: [],
+          templates: [{ id: 't1', slug: 'intro', name: 'Intro', category: 'intro', subject_template: 'Hi {{first_name}}', body_template: 'Hello {{first_name}}' }],
+          cadences: [],
+          mailboxes: [{ id: 'mb_1', email_address: 'founder@acme.io', provider: 'gmail' }],
+          people: [{ id: 'p_1', first_name: 'Ada', last_name: 'Lovelace', primary_email_norm: 'ada@acme.io', company_name: 'Acme' }],
+          deals: [],
+          sequence_templates: [],
+          integrations: { mail_transport: {} },
+        },
+      }),
+    );
+    assert.match(html, />Compose email<\/button>/);
+    const composeBtn = html.match(/<button\b[^>]*>Compose email<\/button>/)?.[0] ?? '';
+    assert.ok(composeBtn, 'Compose email button missing');
+    assert.doesNotMatch(composeBtn, /\sdisabled(?:=|\s|>)/);
+    assert.doesNotMatch(html, /Mailboxes could not load/);
+    assert.doesNotMatch(html, /post_sample_followup|wholesale tasting kit/i);
+
+    const quoteHtml = renderToStaticMarkup(
+      createElement(CpqQuoteBuilder, {
+        dealId: 'd1',
+        dealTitle: 'Acme Annual',
+        nextVersionNum: 1,
+        onCreated: () => {},
+        onCheckQuotes: async () => [],
+        onCancel: () => {},
+      }),
+    );
+    assert.ok(quoteHtml.includes('Annual Platform Subscription'));
+    assert.doesNotMatch(quoteHtml, /Annual Wholesale Package/);
+  });
+
+  it('renders Create list on /directory/lists and Load more when initialNextCursor is present', () => {
+    const listsHtml = renderToStaticMarkup(
+      createElement(DirectoryView, {
+        activeSlug: 'lists',
+        objects: [{ slug: 'company', singular_name: 'Company', plural_name: 'Companies', kind: 'standard', fields: [] }],
+        lists: [{ slug: 'vip', name: 'VIP Accounts', target_object_slug: 'company', entry_count: 2 }],
+        initialRows: [],
+        initialQuery: '',
+        initialChips: [],
+        initialFilterAst: null,
+        dataSource: 'preview',
+      }),
+    );
+    assert.match(listsHtml, /Create list/);
+    assert.match(listsHtml, /VIP Accounts/);
+
+    const paginatedHtml = renderToStaticMarkup(
+      createElement(DirectoryView, {
+        activeSlug: 'company',
+        objects: [{ slug: 'company', singular_name: 'Company', plural_name: 'Companies', kind: 'standard', fields: [] }],
+        lists: [],
+        initialRows: [{ id: 'c1', name: 'Acme Cloud', domain_norm: 'acme.io', lifecycle_stage: 'prospect' }],
+        initialQuery: '',
+        initialChips: [],
+        initialFilterAst: null,
+        initialHasMore: true,
+        initialNextCursor: { sort_value: '2026-01-01T00:00:00Z', record_id: 'c1' },
+        dataSource: 'live',
+      }),
+    );
+    assert.match(paginatedHtml, />Load more<\/button>/);
+  });
+
+  it('honors ?connected=google on GovernanceView by opening connectors tabs', () => {
+    const html = withSearchParams('connected=google', '/governance', () =>
+      renderToStaticMarkup(
+        createElement(GovernanceView, {
+          initialData: {
+            ok: true,
+            principals: [],
+            subscriptions: [],
+            deliveries: [],
+            runs: [],
+            leases: [],
+            agent_runs: [],
+            integrations: { oauth: { google_configured: true, microsoft_configured: false }, bindings: [], mailboxes: [], calendars: [] },
+          },
+        }),
+      ),
+    );
+    assert.match(html, /Mail and calendar/);
+    assert.match(html, /Company details/);
+  });
+});
+
+describe('CRM API proxy SSE streaming and header forwarding', () => {
+  it('streams POST agent/ask/stream as text/event-stream and forwards idempotency and if-match headers', async () => {
+    const { POST } = require('../src/app/api/crm/[...path]/route.ts');
+    const prevBase = process.env.CRM_API_URL;
+    const prevFetch = globalThis.fetch;
+    let capturedUrl = '';
+    let capturedHeaders = {};
+    process.env.CRM_API_URL = 'https://api.crm.example';
+    globalThis.fetch = async (url, init) => {
+      capturedUrl = String(url);
+      capturedHeaders = init?.headers ?? {};
+      const encoder = new TextEncoder();
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('event: delta\ndata: {"text":"hello"}\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+      });
+    };
+    try {
+      const req = {
+        method: 'POST',
+        nextUrl: new URL('https://app.crm.example/api/crm/agent/ask/stream'),
+        headers: new Headers({
+          'content-type': 'application/json',
+          'idempotency-key': 'idem_12345',
+          'x-idempotency-key': 'x_idem_12345',
+          'if-match': '"v4"',
+        }),
+        cookies: { get: () => undefined },
+        signal: new AbortController().signal,
+        text: async () => JSON.stringify({ question: 'Pipeline summary' }),
+      };
+      const res = await POST(req, { params: Promise.resolve({ path: ['agent', 'ask', 'stream'] }) });
+      assert.equal(capturedUrl, 'https://api.crm.example/v1/agent/ask/stream');
+      assert.equal(capturedHeaders.accept, 'text/event-stream');
+      assert.equal(capturedHeaders['content-type'], 'application/json');
+      assert.equal(capturedHeaders['idempotency-key'], 'idem_12345');
+      assert.equal(capturedHeaders['x-idempotency-key'], 'x_idem_12345');
+      assert.equal(capturedHeaders['if-match'], '"v4"');
+      assert.equal(res.status, 200);
+      assert.match(res.headers.get('content-type') ?? '', /^text\/event-stream/);
+      const streamedText = await res.text();
+      assert.ok(streamedText.includes('event: delta'));
+      assert.ok(streamedText.includes('"hello"'));
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevBase === undefined) delete process.env.CRM_API_URL;
+      else process.env.CRM_API_URL = prevBase;
+    }
+  });
+
+  it('handles preview mailbox send and list entry removal cleanly without upstream API', async () => {
+    const { POST, DELETE } = require('../src/app/api/crm/[...path]/route.ts');
+    const prevBase = process.env.CRM_API_URL;
+    delete process.env.CRM_API_URL;
+    try {
+      const sendRes = await POST(
+        {
+          method: 'POST',
+          nextUrl: new URL('https://app.crm.example/api/crm/mailboxes/mb_1/send'),
+          headers: new Headers({ 'content-type': 'application/json' }),
+          cookies: { get: () => undefined },
+          text: async () => JSON.stringify({ to_email: 'ada@acme.io', subject: 'Hello', text: 'Checking in' }),
+        },
+        { params: Promise.resolve({ path: ['mailboxes', 'mb_1', 'send'] }) },
+      );
+      assert.equal(sendRes.status, 201);
+      const sendJson = await sendRes.json();
+      assert.equal(sendJson.ok, true);
+      assert.equal(sendJson.mailbox_id, 'mb_1');
+
+      const delRes = await DELETE(
+        {
+          method: 'DELETE',
+          nextUrl: new URL('https://app.crm.example/api/crm/lists/vip/entries/rec_1'),
+          headers: new Headers(),
+          cookies: { get: () => undefined },
+          text: async () => '',
+        },
+        { params: Promise.resolve({ path: ['lists', 'vip', 'entries', 'rec_1'] }) },
+      );
+      assert.equal(delRes.status, 200);
+      const delJson = await delRes.json();
+      assert.equal(delJson.ok, true);
+      assert.equal(delJson.removed, true);
+    } finally {
+      if (prevBase !== undefined) process.env.CRM_API_URL = prevBase;
+    }
+  });
+});

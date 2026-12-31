@@ -24,6 +24,7 @@ import {
   getPreviewInboxBootstrap,
   getPreviewReportsBootstrap,
 } from './preview-bootstraps';
+import { getCurrentQuarter } from './quarters';
 
 export interface RequestConsoleAuth {
   readonly consoleConfigured: boolean;
@@ -373,7 +374,7 @@ export const fetchCatalogBootstrap = cache(async (): Promise<Record<string, unkn
 });
 
 export const fetchReportsBootstrap = cache(
-  async (quarter = '2026-Q4'): Promise<Record<string, unknown> | null> => {
+  async (quarter = getCurrentQuarter()): Promise<Record<string, unknown> | null> => {
     const live = await crmServerFetch<Record<string, unknown>>(
       `/v1/reports/bootstrap?quarter=${encodeURIComponent(quarter)}`,
     );
@@ -398,7 +399,14 @@ export async function fetchDirectoryRecords(slug: string, filter?: unknown, sort
       body: JSON.stringify({ filter: filter ?? null, sort: sort ?? null, limit: 50 }),
     },
   );
-  if (live.ok) return { rows: live.data.rows, hasMore: Boolean(live.data.nextCursor), source: 'live' as const };
+  if (live.ok) {
+    return {
+      rows: live.data.rows,
+      hasMore: Boolean(live.data.nextCursor),
+      nextCursor: live.data.nextCursor ?? null,
+      source: 'live' as const,
+    };
+  }
   if (getApiConfig().baseUrl) throw new ReadFailure(live.status, live.retryAfter);
   const rows =
     slug === 'company'
@@ -408,5 +416,5 @@ export async function fetchDirectoryRecords(slug: string, filter?: unknown, sort
         : slug === 'deal'
           ? DEMO_DEALS
           : DEMO_CUSTOM_CONTRACTS;
-  return { rows, hasMore: false, source: 'preview' as const };
+  return { rows, hasMore: false, nextCursor: null, source: 'preview' as const };
 }

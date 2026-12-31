@@ -10,10 +10,11 @@ import { Button, DataTable, Dialog, DialogContent, DialogDescription, DialogFoot
 import { useDraftTabGuard } from '@/lib/draft-navigation';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, Radar } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { pipelineAmounts, targetShare, formatCurrencyCents, formatHumanLabel, formatRelativeTime, formatShortDate, quarterLabel, recordOwnerLabel, stageAge } from '@/lib/format';
+import { ensureQuarterInOptions, getCurrentQuarter, getSurroundingQuarters } from '@/lib/quarters';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 import { CustomWidgetsSection } from './CustomWidgetsSection';
 
@@ -338,8 +339,9 @@ interface ExecutiveDigestPayload {
   slack_summary: string;
 }
 
-const QUARTERS = ['2026-Q4', '2027-Q1', '2027-Q2', '2027-Q3', '2027-Q4'] as const;
-const QUARTER_OPTIONS: readonly CrmSelectOption[] = QUARTERS.map((q) => ({ value: q, label: q.slice(-2) + " " + q.slice(0,4) }));
+function quarterDisplayLabel(q: string): string {
+  return q.slice(-2) + ' ' + q.slice(0, 4);
+}
 
 function readOverdueDeals(board: Record<string, unknown> | null | undefined) {
   if (!Array.isArray(board?.columns)) return null;
@@ -506,7 +508,21 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
   const hasInitial = Boolean(initialData?.ok);
   const initAttr = (initialData?.attribution as { by_channel?: AttributionRow[] } | null | undefined)?.by_channel;
 
-  const [quarter, setQuarter] = useState<string>('2026-Q4');
+  const initialQuarter =
+    (typeof (initialData?.forecast as { quarter?: unknown; fiscal_quarter?: unknown } | undefined)?.quarter === 'string'
+      ? (initialData!.forecast as { quarter: string }).quarter
+      : typeof (initialData?.forecast as { fiscal_quarter?: unknown } | undefined)?.fiscal_quarter === 'string'
+        ? (initialData!.forecast as { fiscal_quarter: string }).fiscal_quarter
+        : '') || getCurrentQuarter();
+  const [quarter, setQuarter] = useState<string>(initialQuarter);
+  const availableQuarters = useMemo(
+    () => ensureQuarterInOptions(getSurroundingQuarters(getCurrentQuarter(), 4, 4), quarter),
+    [quarter],
+  );
+  const QUARTER_OPTIONS = useMemo<CrmSelectOption[]>(
+    () => availableQuarters.map((q) => ({ value: q, label: quarterDisplayLabel(q) })),
+    [availableQuarters],
+  );
   const [measures, setMeasures] = useState<RevenueMeasures | null>(
     hasInitial && initialData?.measures ? (initialData.measures as RevenueMeasures) : null,
   );
@@ -1043,7 +1059,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
           <div className="crm-record-form">
             <CrmSelect ariaLabel="Quarter" prefix="Quarter" size="sm" className="crm-filter-select crm-quarter" value={digest.quarter}
               disabled={sendingDigest || generatingDigest}
-              options={QUARTERS.map(value => ({value,label:quarterLabel(value)}))}
+              options={availableQuarters.map((value) => ({ value, label: quarterLabel(value) }))}
               onChange={value => void handleGenerateDigest(false, value)}/>
             {digest.kpis ? <dl className="crm-plain-facts">
               <dt>Open value</dt><dd>{mixedOpen ? 'Multiple currencies' : amount(digest.kpis.open_pipeline_cents, digest.currency)}</dd>

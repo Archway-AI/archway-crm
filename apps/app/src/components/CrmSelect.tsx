@@ -36,6 +36,8 @@ export interface CrmSelectProps {
   variant?: 'default' | 'subtle' | 'pill';
   align?: 'left' | 'right';
   searchable?: boolean;
+  searchPlaceholder?: string;
+  onSearchChange?: (query: string) => void;
   defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
   stopPropagation?: boolean;
@@ -70,6 +72,8 @@ export function CrmSelect({
   variant = 'default',
   align = 'left',
   searchable,
+  searchPlaceholder = 'Filter options...',
+  onSearchChange,
   defaultOpen = false,
   onOpenChange,
   stopPropagation = false,
@@ -84,6 +88,8 @@ export function CrmSelect({
   const searchRef = useRef<HTMLInputElement | null>(null);
   const onOpenChangeRef = useRef(onOpenChange);
   onOpenChangeRef.current = onOpenChange;
+  const onSearchChangeRef = useRef(onSearchChange);
+  onSearchChangeRef.current = onSearchChange;
 
   const [open, setOpenState] = useState(defaultOpen && !disabled);
   const [coords, setCoords] = useState<MenuCoords | null>(null);
@@ -98,7 +104,10 @@ export function CrmSelect({
       onOpenChangeRef.current?.(next);
       return next;
     });
-    if (!next) setQuery('');
+    if (!next) {
+      setQuery('');
+      onSearchChangeRef.current?.('');
+    }
   }, []);
 
   const filteredOptions = useMemo(() => {
@@ -334,12 +343,14 @@ export function CrmSelect({
                   ref={searchRef}
                   type="text"
                   className="crm-cselect-search-input"
-                  placeholder="Filter options..."
+                  placeholder={searchPlaceholder}
                   aria-label="Filter options"
                   value={query}
                   onChange={(e) => {
-                    setQuery(e.target.value);
+                    const nextQuery = e.target.value;
+                    setQuery(nextQuery);
                     setActiveIndex(0);
+                    onSearchChangeRef.current?.(nextQuery);
                   }}
                   onKeyDown={handleListKeyDown}
                 />

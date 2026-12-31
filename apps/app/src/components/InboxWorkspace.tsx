@@ -12,8 +12,8 @@ import { EmailRetry } from './EmailRetry';
 import { emailFailure, unconfirmedEmail } from '@/lib/delivery';
 
 import Link from 'next/link';
-import { useRouter, useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { useSearchParams } from 'next/navigation';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { ChevronDown, Mail, Search, Trash2 } from 'lucide-react';
 import { extractTemplateVariables, renderTemplateVariables, slugify } from '@archwayai/crm-contracts';
 import { formatCaptureConfidence } from '@/components/AutoCaptureQueueCard';
@@ -321,7 +321,7 @@ const SAMPLE_VARS: Record<string, string> = {
   first_name: 'Maya',
   last_name: 'Chen',
   'company.name': 'Northstar Roasters',
-  'deal.title': 'Northstar Q1 Regional Wholesale Rollout',
+  'deal.title': 'Northstar Q1 Annual Expansion',
 };
 
 /** `currentActorId` defaults to the standalone operator, the actor the API proxy uses without Console sign-in. */
@@ -423,18 +423,18 @@ export function InboxWorkspace({
   const initialSteps: SequenceDraftStep[] = [
     {
       delay_hours: 0,
-      subject: 'Checking in on your wholesale tasting kit',
-      body_text: 'Hi there, wanted to make sure the samples arrived cleanly and see what questions your team has.',
+      subject: 'Following up on our product walkthrough',
+      body_text: 'Hi there, wanted to share a quick recap from our conversation and see what questions your team has.',
       requires_approval: false,
     },
     {
       delay_hours: 72,
-      subject: 'Re: wholesale pricing tiers & Net-30 terms',
-      body_text: 'Following up with our volume tiers. Reply directly if you want a custom quote room link.',
+      subject: 'Re: rollout timeline & pricing options',
+      body_text: 'Following up with plan options for your team. Reply directly if you want a tailored quote room link.',
       requires_approval: false,
     },
   ];
-  const initialSequence = { template: null, slug: 'post_sample_followup', steps: initialSteps };
+  const initialSequence = { template: null, slug: 'post_demo_followup', steps: initialSteps };
   const [{ template: selectedSequence, slug: seqSlug, steps: seqSteps }, setSequenceDraft] = useState<SequenceDraft>(initialSequence);
   const editSeqSteps = (update: (steps: SequenceDraftStep[]) => SequenceDraftStep[]) => {
     setSequenceDraft(draft => ({
@@ -992,6 +992,12 @@ export function InboxWorkspace({
   useDraftNavigation(templateChanged);
   useDraftNavigation(Object.values(replyDrafts).some(draft => !!(draft.body || draft.subject || draft.recipient !== undefined)) ||
     Object.values(noteDrafts).some(Boolean));
+  const sendableMailboxes = useMemo(
+    () => mailboxes.filter((m) => m.provider !== 'bcc'),
+    [mailboxes],
+  );
+  const canComposeStandalone = sendableMailboxes.length > 0 || Boolean(senderEmail);
+
   const routing = activeThread && <TriageToolbar key={activeThread.thread_key} state={activeThread.triage_state ?? DEFAULT_TRIAGE}
     owners={threadOwners} currentActorId={currentActorId} busy={savingTriage}
     onChange={(patch, done) => void handleTriage(activeThread, patch, done)}/>;
@@ -1019,8 +1025,8 @@ export function InboxWorkspace({
         </Popover>}
         {tab === 'sequences' && panel !== 'contact' && <Button variant="secondary" disabled={!!panel}
           aria-expanded={sequenceEditorOpen} onClick={() => setSequenceEditorOpen(true)}>New sequence</Button>}
-        {tab === 'threads' ? <Button variant={newEmailOpen || moreOpen || roomThread || !senderEmail ? 'secondary' : 'ink'} disabled={!senderEmail}
-          onClick={() => setNewEmailOpen(true)}>New email</Button> : <Button variant={panel ? 'secondary' : 'ink'}
+        {tab === 'threads' ? <Button variant={newEmailOpen || moreOpen || roomThread || !canComposeStandalone ? 'secondary' : 'ink'} disabled={!canComposeStandalone}
+          onClick={() => setNewEmailOpen(true)}>Compose email</Button> : <Button variant={panel ? 'secondary' : 'ink'}
           onClick={event => tab === 'templates' ? openTemplate(null, event.currentTarget) : setPanel('contact')}>
           {tab === 'templates' ? 'New template' : 'Add a contact'}
         </Button>}
@@ -1035,7 +1041,20 @@ export function InboxWorkspace({
         </Tabs>
       </div>
 
-      {newEmailOpen && <NewEmailPanel people={personOptions} senderAvailable={Boolean(senderEmail)} onClose={() => setNewEmailOpen(false)}/>}
+      {newEmailOpen && (
+        <NewEmailPanel
+          people={people}
+          mailboxes={sendableMailboxes}
+          templates={templates}
+          workspaceSender={senderEmail}
+          onClose={() => setNewEmailOpen(false)}
+          onSent={(summary) => {
+            setNewEmailOpen(false);
+            setNotice(summary);
+            void loadAll();
+          }}
+        />
+      )}
 
       {notice && (
         <div
@@ -1049,7 +1068,7 @@ export function InboxWorkspace({
       {errorMsg && !(tab === 'sequences' && panel === 'contact') && <div className="crm-gate-callout" role="alert">{errorMsg}</div>}
 
       {tab === 'threads' && (<>
-        {!senderEmail && !loading && <Notice error title="Mailboxes could not load." action={<Button variant="secondary" size="sm" onClick={() => void loadAll()}>Refresh</Button>}>
+        {!canComposeStandalone && !loading && <Notice error title="Mailboxes could not load." action={<Button variant="secondary" size="sm" onClick={() => void loadAll()}>Refresh</Button>}>
           Read conversations and team notes. Refresh before sending email.
         </Notice>}
         <div className="crm-section-head">
@@ -1610,7 +1629,7 @@ export function InboxWorkspace({
                   className="crm-input crm-mono"
                   required
                   onInvalid={() => { setShowIdentifier(true); setErrorMsg("Enter a sequence identifier."); }}
-                  placeholder="e.g. post_sample_followup"
+                  placeholder="e.g. post_demo_followup"
                   value={seqSlug}
                   onChange={(e) => setSequenceDraft({ template: null, slug: e.target.value, steps: seqSteps })}
                 />
@@ -1731,26 +1750,282 @@ const TOOL_ROW: CSSProperties = { display: 'flex', flexWrap: 'wrap', alignItems:
 const TOOL_CONTROL: CSSProperties = { minHeight: '1.875rem', paddingBlock: '0.1875rem', fontSize: '0.75rem', maxWidth: '100%' };
 const WRAP_PILL: CSSProperties = { maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' };
 
-function NewEmailPanel({people, senderAvailable, onClose}: {
-  people: readonly CrmSelectOption[];
-  senderAvailable: boolean;
+function NewEmailPanel({
+  people,
+  mailboxes,
+  templates,
+  workspaceSender,
+  onClose,
+  onSent,
+}: {
+  people: readonly InboxPerson[];
+  mailboxes: readonly { id: string; email_address: string; provider: string }[];
+  templates: readonly EmailTemplateRow[];
+  workspaceSender: string;
   onClose: () => void;
+  onSent: (summary: string) => void;
 }) {
-  const router = useRouter();
-  const [contact, setContact] = useState('');
-  return <RecordPanel title="New email" submit="Write email" busy={false} changed={false} blocked={!contact || !senderAvailable}
-    onClose={onClose} onSubmit={event => {
-      event.preventDefault();
-      if (contact && senderAvailable) router.push(`/records/person/${encodeURIComponent(contact)}?compose=email`);
-    }}>
-    <div className="crm-form-field">
-      <span className="crm-form-label">Recipient</span>
-      <CrmSelect ariaLabel="Recipient" value={contact} options={people}
-        placeholder="Choose a contact" onChange={setContact}/>
-    </div>
-    {!senderAvailable && <p role="status">Connect a sending mailbox in Mail and services to write an email.</p>}
-    <p className="crm-dim">You can review the recipient and email before sending.</p>
-  </RecordPanel>;
+  const fieldId = useId();
+  const [contactId, setContactId] = useState('');
+  const [toEmail, setToEmail] = useState('');
+  const [mailboxId, setMailboxId] = useState(() => mailboxes[0]?.id ?? '');
+  const [templateSlug, setTemplateSlug] = useState('');
+  const [subject, setSubject] = useState('');
+  const [body, setBody] = useState('');
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!mailboxId && mailboxes[0]?.id) {
+      setMailboxId(mailboxes[0].id);
+    }
+  }, [mailboxId, mailboxes]);
+
+  const selectedPerson = useMemo(
+    () => people.find((p) => p.id === contactId) ?? null,
+    [contactId, people],
+  );
+
+  const contactOptions = useMemo<CrmSelectOption[]>(
+    () => [
+      { value: '', label: 'Enter email manually' },
+      ...people
+        .filter((p) => Boolean(p.primary_email_norm))
+        .map((p) => {
+          const fullName = [p.first_name, p.last_name].filter(Boolean).join(' ').trim();
+          const label = fullName || p.primary_email_norm || p.id;
+          return {
+            value: p.id,
+            label: p.company_name ? `${label}, ${p.company_name}` : label,
+            hint: p.primary_email_norm ?? undefined,
+          };
+        }),
+    ],
+    [people],
+  );
+
+  const mailboxOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      mailboxes.map((m) => ({
+        value: m.id,
+        label: `${m.email_address} (${formatHumanLabel(m.provider)})`,
+      })),
+    [mailboxes],
+  );
+
+  const templateOptions = useMemo<CrmSelectOption[]>(
+    () => [
+      { value: '', label: 'No template' },
+      ...templates.map((t) => ({
+        value: t.slug,
+        label: t.name,
+        hint: formatHumanLabel(t.category),
+      })),
+    ],
+    [templates],
+  );
+
+  const applyTemplate = (slug: string, personOverride?: InboxPerson | null) => {
+    setTemplateSlug(slug);
+    const tpl = templates.find((t) => t.slug === slug);
+    if (!tpl) return;
+    const person = personOverride !== undefined ? personOverride : selectedPerson;
+    const vars: Record<string, string> = {};
+    if (person?.first_name) vars.first_name = person.first_name;
+    if (person?.last_name) vars.last_name = person.last_name;
+    if (person?.company_name) vars['company.name'] = person.company_name;
+    setSubject(renderTemplateVariables(tpl.subject_template, vars));
+    setBody(renderTemplateVariables(tpl.body_template, vars));
+  };
+
+  const handleSelectContact = (nextId: string) => {
+    setContactId(nextId);
+    const person = people.find((p) => p.id === nextId) ?? null;
+    if (person?.primary_email_norm) {
+      setToEmail(person.primary_email_norm);
+    }
+    if (templateSlug) {
+      applyTemplate(templateSlug, person);
+    }
+  };
+
+  const unresolvedFields = useMemo(
+    () => Array.from(new Set([...extractTemplateVariables(subject), ...extractTemplateVariables(body)])),
+    [subject, body],
+  );
+
+  const hasSendChannel = Boolean(mailboxId) || Boolean(workspaceSender && contactId);
+  const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(toEmail.trim());
+  const canSubmit =
+    !sending &&
+    hasSendChannel &&
+    emailValid &&
+    subject.trim().length > 0 &&
+    body.trim().length > 0 &&
+    unresolvedFields.length === 0;
+  const dirty = Boolean(contactId || toEmail || subject || body);
+
+  const handleSend = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!canSubmit) return;
+    setSending(true);
+    setError(null);
+    const recipient = toEmail.trim();
+    const cleanSubject = subject.trim();
+    const cleanBody = body.trim();
+    const idempotencyKey = `inbox_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    try {
+      let res: Response;
+      if (mailboxId) {
+        res = await fetch(`/api/crm/mailboxes/${encodeURIComponent(mailboxId)}/send`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': idempotencyKey,
+          },
+          body: JSON.stringify({
+            to_email: recipient,
+            subject: cleanSubject,
+            text: cleanBody,
+            idempotency_key: idempotencyKey,
+          }),
+        });
+      } else {
+        res = await fetch(`/api/crm/objects/person/records/${encodeURIComponent(contactId)}/compose-email`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': idempotencyKey,
+          },
+          body: JSON.stringify({
+            to_email: recipient,
+            subject: cleanSubject,
+            text: cleanBody,
+          }),
+        });
+      }
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: { message?: string };
+      } | null;
+      if (!res.ok || !json?.ok) {
+        setError(json?.error?.message ?? `Could not send email (${res.status}).`);
+        return;
+      }
+      onSent(`Email sent to ${recipient}.`);
+    } catch {
+      setError('Could not confirm email delivery. Check Threads before sending again.');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <RecordPanel
+      title="Compose email"
+      submit={sending ? 'Sending…' : 'Send email'}
+      busy={sending}
+      changed={dirty}
+      blocked={!canSubmit}
+      onClose={onClose}
+      onSubmit={handleSend}
+    >
+      <div style={{ display: 'grid', gap: '0.75rem' }}>
+        {error && (
+          <div className="crm-gate-callout" role="alert">
+            {error}
+          </div>
+        )}
+        <div className="crm-form-field">
+          <label htmlFor={`${fieldId}-contact`} className="crm-form-label">Contact (optional)</label>
+          <CrmSelect
+            id={`${fieldId}-contact`}
+            ariaLabel="Recipient contact"
+            value={contactId}
+            options={contactOptions}
+            searchable
+            searchPlaceholder="Search contacts..."
+            onChange={handleSelectContact}
+            style={{ width: '100%' }}
+          />
+        </div>
+        <div className="crm-form-field">
+          <label htmlFor={`${fieldId}-to`} className="crm-form-label">To email</label>
+          <input
+            id={`${fieldId}-to`}
+            type="email"
+            required
+            className="crm-input crm-mono"
+            placeholder="founder@company.com"
+            value={toEmail}
+            onChange={(e) => setToEmail(e.target.value)}
+          />
+        </div>
+        {mailboxes.length > 0 ? (
+          <div className="crm-form-field">
+            <label htmlFor={`${fieldId}-from`} className="crm-form-label">From mailbox</label>
+            <CrmSelect
+              id={`${fieldId}-from`}
+              ariaLabel="From mailbox"
+              value={mailboxId}
+              options={mailboxOptions}
+              onChange={setMailboxId}
+              style={{ width: '100%' }}
+            />
+          </div>
+        ) : workspaceSender ? (
+          <p className="crm-dim">
+            Sending via {workspaceSender}. Pick a saved contact above, or connect a personal mailbox in Mail and services to email any address.
+          </p>
+        ) : (
+          <p role="status">Connect a sending mailbox in Mail and services to send email.</p>
+        )}
+        {templates.length > 0 && (
+          <div className="crm-form-field">
+            <label htmlFor={`${fieldId}-template`} className="crm-form-label">Email template</label>
+            <CrmSelect
+              id={`${fieldId}-template`}
+              ariaLabel="Email template"
+              value={templateSlug}
+              options={templateOptions}
+              searchable
+              onChange={(slug) => applyTemplate(slug)}
+              style={{ width: '100%' }}
+            />
+          </div>
+        )}
+        <div className="crm-form-field">
+          <label htmlFor={`${fieldId}-subject`} className="crm-form-label">Subject</label>
+          <input
+            id={`${fieldId}-subject`}
+            required
+            className="crm-input"
+            placeholder="Quick follow-up"
+            value={subject}
+            onChange={(e) => setSubject(e.target.value)}
+          />
+        </div>
+        <div className="crm-form-field">
+          <label htmlFor={`${fieldId}-body`} className="crm-form-label">Message</label>
+          <textarea
+            id={`${fieldId}-body`}
+            required
+            rows={7}
+            className="crm-textarea"
+            placeholder="Write your email..."
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+          />
+        </div>
+        {unresolvedFields.length > 0 && (
+          <p role="status" className="crm-dim">
+            Fill in template variables before sending: {unresolvedFields.map((v) => `{{${v}}}`).join(', ')}
+          </p>
+        )}
+        <p className="crm-dim">Withdrawn email consent blocks delivery automatically.</p>
+      </div>
+    </RecordPanel>
+  );
 }
 
 function TriageBadges({ thread }: { thread: InboxThread }) {

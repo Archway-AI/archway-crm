@@ -14,6 +14,7 @@ import { mayLeaveDraft, useDraftNavigation } from '@/lib/draft-navigation';
 import { useEffect, useState, useRef } from 'react';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import { Activity, Terminal } from 'lucide-react';
 import { formatShortDate, formatHumanLabel } from '@/lib/format';
 import { deliveryStatusLabel } from './delivery-status';
@@ -285,12 +286,33 @@ export function GovernanceView({
       : { loaded: false },
   );
 
+  const searchParams = useSearchParams();
+  const urlSection = searchParams?.get('section') ?? searchParams?.get('tab');
+  const urlConnected = searchParams?.get('connected');
+  const urlOauthError = searchParams?.get('oauth_error');
+  const effectiveSection =
+    urlConnected || urlOauthError
+      ? 'connectors'
+      : urlSection || section;
   const govSection =
-    section === 'runtime' ? 'runtime' : section === 'mailboxes' || section === 'connectors' ? 'connectors' : 'agents';
+    effectiveSection === 'runtime'
+      ? 'runtime'
+      : effectiveSection === 'mailboxes' || effectiveSection === 'connectors'
+        ? 'connectors'
+        : 'agents';
   const services = ['Mail and calendar', 'Slack', 'Call transcripts', 'Company details', 'Other tools'];
   const development = ['Event deliveries', 'Agents at work'];
   const tabs = govSection === 'connectors' ? services : development;
-  const [view, setView] = useState(initialView && tabs.includes(initialView) ? initialView : tabs[0]!);
+  const urlView = searchParams?.get('view') ?? initialView;
+  const [view, setView] = useState(urlView && tabs.includes(urlView) ? urlView : tabs[0]!);
+  useEffect(() => {
+    const allowed = govSection === 'connectors' ? services : development;
+    if (urlView && allowed.includes(urlView)) {
+      setView(urlView);
+    } else if (!allowed.includes(view)) {
+      setView(allowed[0]!);
+    }
+  }, [govSection, urlView]);
   const [panel, setPanel] = useState<'agent' | 'mail' | 'copy' | 'hook' | null>(null);
   const [testing, setTesting] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);

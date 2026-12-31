@@ -163,11 +163,48 @@ export function parsePreviewCsv(rawText: string): ParsedCsvPreview {
   return { headers: headers!, rows };
 }
 
+export function getCsvTargetFields(
+  objectSlug: string,
+  customFields?: readonly { slug: string; label: string }[],
+): readonly CsvTargetField[] {
+  if (objectSlug === 'company' || objectSlug === 'person' || objectSlug === 'deal') {
+    const base = CSV_TARGET_FIELDS[objectSlug];
+    if (!customFields?.length) return base;
+    const seen = new Set(base.map((f) => f.slug));
+    const extras: CsvTargetField[] = customFields
+      .filter((f) => f.slug && !seen.has(f.slug))
+      .map((f) => ({ slug: f.slug, label: f.label || f.slug }));
+    return [...base, ...extras];
+  }
+  const fields: CsvTargetField[] = [{ slug: 'name', label: 'Name (used to match records)', required: true }];
+  const seen = new Set(['name']);
+  for (const f of customFields ?? []) {
+    if (!f.slug || seen.has(f.slug)) continue;
+    seen.add(f.slug);
+    fields.push({ slug: f.slug, label: f.label || f.slug });
+  }
+  return fields;
+}
+
 export function autoMapCsvHeaders(
   headers: readonly string[],
-  objectSlug: 'company' | 'person' | 'deal',
+  objectSlug: string,
+  customFields?: readonly { slug: string; label: string }[],
 ): Record<string, string> {
-  const aliases = ALIAS_MAP[objectSlug] ?? {};
+  const aliases: Record<string, string> = { ...(ALIAS_MAP[objectSlug] ?? {}) };
+  for (const f of customFields ?? []) {
+    if (!f.slug) continue;
+    aliases[f.slug.toLowerCase()] = f.slug;
+    if (f.label) {
+      aliases[f.label.trim().toLowerCase()] = f.slug;
+      aliases[f.label.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ')] = f.slug;
+    }
+  }
+  if (!ALIAS_MAP[objectSlug]) {
+    aliases.name = 'name';
+    aliases['display name'] = 'name';
+    aliases.display_name = 'name';
+  }
   const mapping: Record<string, string> = {};
   const usedTargets = new Set<string>();
   for (const h of headers) {
@@ -362,6 +399,60 @@ Northstar Website Redesign Sprint,$28000,discovery,2027-01-30,marcus`,
 };
 
 export type ImportFailure = { row: number; reason: string };
+
+export function formatMigrateImportSummary(
+  importedRaw: unknown,
+  objectSlug: string,
+  rowCount: number,
+  warningsRaw?: unknown,
+): string | null {
+  if (!importedRaw || typeof importedRaw !== 'object' || Array.isArray(importedRaw)) return null;
+  const imported = importedRaw as Record<string, unknown>;
+  const countOf = (key: string): number | null => {
+    const val = imported[key];
+    return typeof val === 'number' && Number.isFinite(val) ? val : null;
+  };
+  const companies = countOf('companies');
+  const people = countOf('people');
+  const deals = countOf('deals');
+  const lists = countOf('lists');
+  const listEntries = countOf('listEntries');
+
+  const primaryKey = objectSlug === 'company' ? 'companies' : objectSlug === 'person' ? 'people' : 'deals';
+  if (countOf(primaryKey) === null && companies === null && people === null && deals === null) return null;
+
+  const parts: string[] = [];
+  if (companies !== null && (companies > 0 || primaryKey === 'companies')) {
+    parts.push(`${companies} ${companies === 1 ? 'company' : 'companies'}`);
+  }
+  if (people !== null && (people > 0 || primaryKey === 'people')) {
+    parts.push(`${people} ${people === 1 ? 'person' : 'people'}`);
+  }
+  if (deals !== null && (deals > 0 || primaryKey === 'deals')) {
+    parts.push(`${deals} ${deals === 1 ? 'deal' : 'deals'}`);
+  }
+  if (lists !== null && lists > 0) {
+    const entriesText = listEntries !== null && listEntries > 0 ? ` (${listEntries} entries)` : '';
+    parts.push(`${lists} ${lists === 1 ? 'list' : 'lists'}${entriesText}`);
+  } else if (listEntries !== null && listEntries > 0) {
+    parts.push(`${listEntries} list ${listEntries === 1 ? 'entry' : 'entries'}`);
+  }
+
+  const warningList = Array.isArray(warningsRaw)
+    ? warningsRaw
+        .map((item) => {
+          if (typeof item === 'string') return item.trim();
+          if (item && typeof item === 'object' && typeof (item as { message?: unknown }).message === 'string') {
+            return (item as { message: string }).message.trim();
+          }
+          return '';
+        })
+        .filter(Boolean)
+    : [];
+
+  const summaryCore = `Imported ${parts.join(', ')} from ${rowCount} ${rowCount === 1 ? 'row' : 'rows'}.`;
+  return warningList.length > 0 ? `${summaryCore} ${warningList.join(' ')}` : summaryCore;
+}
 
 export function failureFile(input: ParsedCsvPreview, failures: ImportFailure[]) {
   const cell = (text: string) => escapeCsvCell(/^[\s]*[=+@-]/.test(text) ? "'" + text : text);

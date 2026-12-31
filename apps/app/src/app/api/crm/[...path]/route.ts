@@ -34,6 +34,7 @@ import {
   getPreviewReportsBootstrap,
 } from '@/lib/preview-bootstraps';
 import { formatCurrencyCents, formatHumanLabel, recordDisplayTitle } from '@/lib/format';
+import { getCurrentQuarter } from '@/lib/quarters';
 
 export const dynamic = 'force-dynamic';
 
@@ -120,7 +121,16 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       authHeaders['x-archway-channel'] = 'in_app';
     }
 
-    const isSseStream = joined === 'events/stream' && req.method === 'GET';
+    const isSseStream =
+      (joined === 'events/stream' && req.method === 'GET') ||
+      (joined === 'agent/ask/stream' && req.method === 'POST');
+    const forwardedHeaders: Record<string, string> = {};
+    for (const headerName of ['idempotency-key', 'x-idempotency-key', 'if-match'] as const) {
+      const value = req.headers.get(headerName);
+      if (value && value.trim()) {
+        forwardedHeaders[headerName] = value.trim();
+      }
+    }
     try {
       const qs = req.nextUrl.search;
       const upstream = await fetch(`${baseUrl}/v1/${joined}${qs}`, {
@@ -130,12 +140,20 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         signal: isSseStream ? req.signal : undefined,
         headers: {
           ...(isSseStream
-            ? { accept: 'text/event-stream' }
+            ? {
+                accept: 'text/event-stream',
+                ...(req.method === 'POST' ? { 'content-type': 'application/json' } : {}),
+              }
             : { 'content-type': 'application/json' }),
+          ...forwardedHeaders,
           ...authHeaders,
         },
       });
-      if (isSseStream && upstream.ok && upstream.body) {
+      if (
+        (isSseStream || upstream.headers.get('content-type')?.includes('text/event-stream')) &&
+        upstream.ok &&
+        upstream.body
+      ) {
         return new Response(upstream.body, {
           status: upstream.status,
           headers: {
@@ -778,6 +796,17 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     );
   }
 
+  const removeListEntryMatch = joined.match(/^lists\/([^/]+)\/entries\/([^/]+)$/);
+  if (removeListEntryMatch && req.method === 'DELETE') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      removed: true,
+      list_slug: removeListEntryMatch[1],
+      record_id: removeListEntryMatch[2],
+    });
+  }
+
   if (joined === 'views' && req.method === 'GET') {
     const objSlug = req.nextUrl.searchParams.get('object_slug');
     const views = (DEMO_METADATA.views ?? []).filter((v) => !objSlug || v.object_slug === objSlug);
@@ -1128,6 +1157,21 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
+  const mailboxSendMatch = joined.match(/^mailboxes\/([^/]+)\/send$/);
+  if (mailboxSendMatch && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        mailbox_id: mailboxSendMatch[1],
+        to_email: String(parsedBody.to_email ?? ''),
+        subject: String(parsedBody.subject ?? ''),
+        external_message_id: `l1_preview_${Date.now()}`,
+      },
+      { status: 201 },
+    );
+  }
+
   const composeEmailMatch = joined.match(/^objects\/([a-z0-9_]+)\/records\/([^/]+)\/compose-email$/);
   if (composeEmailMatch && req.method === 'POST') {
     return NextResponse.json(
@@ -1192,7 +1236,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'forecast' && req.method === 'GET') {
-    const q = req.nextUrl.searchParams.get('quarter') || '2026-Q4';
+    const q = req.nextUrl.searchParams.get('quarter') || getCurrentQuarter();
     return NextResponse.json({
       ok: true,
       previewMode: true,
@@ -2477,17 +2521,17 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'reports/bootstrap' && req.method === 'GET') {
-    const q = req.nextUrl.searchParams.get('quarter') || '2026-Q4';
+    const q = req.nextUrl.searchParams.get('quarter') || getCurrentQuarter();
     return NextResponse.json(getPreviewReportsBootstrap(q));
   }
 
   if (joined === 'analytics/origin-buckets' && req.method === 'GET') {
-    const boot = getPreviewReportsBootstrap('2026-Q4');
+    const boot = getPreviewReportsBootstrap(getCurrentQuarter());
     return NextResponse.json({ ok: true, previewMode: true, origin_buckets: boot.origin_buckets });
   }
 
   if (joined === 'analytics/revival-radar' && req.method === 'GET') {
-    const boot = getPreviewReportsBootstrap('2026-Q4');
+    const boot = getPreviewReportsBootstrap(getCurrentQuarter());
     return NextResponse.json({ ok: true, previewMode: true, revival_radar: boot.revival_radar });
   }
 
@@ -2498,7 +2542,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'reports/executive-digest' && req.method === 'POST') {
-    const quarter = typeof parsedBody.quarter === 'string' ? parsedBody.quarter : '2026-Q4';
+    const quarter = typeof parsedBody.quarter === 'string' ? parsedBody.quarter : getCurrentQuarter();
     const { measures, origin_buckets, revival_radar, threading_gaps } = getPreviewReportsBootstrap(quarter);
     const headline = `${quarter} · ${revival_radar.counts.ready_now} deals ready for follow-up`;
     return NextResponse.json({
@@ -2523,7 +2567,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'reports/evidence-drop' && req.method === 'POST') {
-    const q = typeof parsedBody.quarter === 'string' && parsedBody.quarter.trim() ? parsedBody.quarter.trim() : '2026-Q4';
+    const q = typeof parsedBody.quarter === 'string' && parsedBody.quarter.trim() ? parsedBody.quarter.trim() : getCurrentQuarter();
     return NextResponse.json({
       ok: true,
       previewMode: true,

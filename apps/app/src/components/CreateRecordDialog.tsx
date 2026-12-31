@@ -8,9 +8,15 @@ import { RecordPanel } from './RecordPanel';
 import { parseMoneyToCents } from '@/lib/directory-inline-csv';
 
 import { useRouter } from 'next/navigation';
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
+import {
+  extractFieldSelectOptions,
+  getEditableCustomFields,
+  parseCustomFieldValues,
+  type ObjectFieldMeta,
+} from '@/lib/record-custom-fields';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 export interface ObjectMetaSummary {
@@ -18,13 +24,7 @@ export interface ObjectMetaSummary {
   singular_name?: string;
   plural_name?: string;
   kind?: string;
-  fields?: Array<{
-    slug: string;
-    label: string;
-    field_type: string;
-    is_required?: boolean;
-    options?: Array<{ value: string; label?: string } | string>;
-  }>;
+  fields?: ObjectFieldMeta[];
 }
 
 export interface PipelineOption {
@@ -109,6 +109,8 @@ export function CreateRecordDialog({
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [email, setEmail] = useState('');
+  const [phone, setPhone] = useState('');
+  const [linkedinUrl, setLinkedinUrl] = useState('');
   const [jobTitle, setJobTitle] = useState('');
   const [personCompanyId, setPersonCompanyId] = useState('');
 
@@ -151,6 +153,8 @@ export function CreateRecordDialog({
     setFirstName('');
     setLastName('');
     setEmail('');
+    setPhone('');
+    setLinkedinUrl('');
     setJobTitle('');
     setPersonCompanyId('');
 
@@ -186,14 +190,14 @@ export function CreateRecordDialog({
         fetch('/api/crm/objects/company/query', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ filter: null, limit: 50 }),
+          body: JSON.stringify({ filter: null, limit: 200 }),
         })
           .then((r) => (r.ok ? r.json() : null))
           .catch(() => null),
         fetch('/api/crm/objects/person/query', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ filter: null, limit: 50 }),
+          body: JSON.stringify({ filter: null, limit: 200 }),
         })
           .then((r) => (r.ok ? r.json() : null))
           .catch(() => null),
@@ -247,6 +251,95 @@ export function CreateRecordDialog({
     };
   }, [open, defaultPipelineSlug]);
 
+  const companySearchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const personSearchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (companySearchTimer.current) clearTimeout(companySearchTimer.current);
+      if (personSearchTimer.current) clearTimeout(personSearchTimer.current);
+    };
+  }, []);
+
+  const searchCompanies = useCallback((q: string) => {
+    if (companySearchTimer.current) clearTimeout(companySearchTimer.current);
+    const trimmed = q.trim();
+    if (trimmed.length < 2) return;
+    companySearchTimer.current = setTimeout(() => {
+      void fetch('/api/crm/objects/company/query', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          filter: {
+            op: 'or',
+            children: [
+              { op: 'contains', field: 'name', value: trimmed },
+              { op: 'contains', field: 'domain_norm', value: trimmed },
+            ],
+          },
+          limit: 50,
+        }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((json: { ok?: boolean; rows?: Array<Record<string, unknown>> } | null) => {
+          if (!json?.ok || !Array.isArray(json.rows)) return;
+          setCompanies((prev) => {
+            const byId = new Map(prev.map((item) => [item.id, item]));
+            for (const c of json.rows!) {
+              const id = String(c.id);
+              byId.set(id, {
+                id,
+                label: String(c.name ?? c.domain_norm ?? id),
+                sublabel: c.domain_norm ? String(c.domain_norm) : undefined,
+              });
+            }
+            return Array.from(byId.values());
+          });
+        })
+        .catch(() => null);
+    }, 220);
+  }, []);
+
+  const searchPeople = useCallback((q: string) => {
+    if (personSearchTimer.current) clearTimeout(personSearchTimer.current);
+    const trimmed = q.trim();
+    if (trimmed.length < 2) return;
+    personSearchTimer.current = setTimeout(() => {
+      void fetch('/api/crm/objects/person/query', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          filter: {
+            op: 'or',
+            children: [
+              { op: 'contains', field: 'first_name', value: trimmed },
+              { op: 'contains', field: 'last_name', value: trimmed },
+              { op: 'contains', field: 'primary_email_norm', value: trimmed },
+            ],
+          },
+          limit: 50,
+        }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((json: { ok?: boolean; rows?: Array<Record<string, unknown>> } | null) => {
+          if (!json?.ok || !Array.isArray(json.rows)) return;
+          setPeople((prev) => {
+            const byId = new Map(prev.map((item) => [item.id, item]));
+            for (const p of json.rows!) {
+              const id = String(p.id);
+              const full = `${String(p.first_name ?? '')} ${String(p.last_name ?? '')}`.trim();
+              byId.set(id, {
+                id,
+                label: full || String(p.primary_email_norm ?? id),
+                sublabel: p.primary_email_norm ? String(p.primary_email_norm) : undefined,
+              });
+            }
+            return Array.from(byId.values());
+          });
+        })
+        .catch(() => null);
+    }, 220);
+  }, []);
+
   const effectiveObjects = useMemo<ObjectMetaSummary[]>(() => {
     if (metaObjects.length > 0) return metaObjects;
     return (providedObjects ?? []) as unknown as ObjectMetaSummary[];
@@ -271,9 +364,19 @@ export function CreateRecordDialog({
     singular: formatHumanLabel(slug),
   };
 
-  const activeCustomObject = useMemo(
-    () => effectiveObjects.find((o) => o.slug === slug && o.kind === 'custom') ?? null,
+  const activeObjectMeta = useMemo(
+    () => effectiveObjects.find((o) => o.slug === slug) ?? null,
     [effectiveObjects, slug],
+  );
+
+  const activeCustomObject = useMemo(
+    () => (activeObjectMeta?.kind === 'custom' ? activeObjectMeta : null),
+    [activeObjectMeta],
+  );
+
+  const editableCustomFields = useMemo(
+    () => getEditableCustomFields(slug, activeObjectMeta?.fields),
+    [activeObjectMeta, slug],
   );
 
   const activeStageOptions = useMemo(() => {
@@ -369,12 +472,23 @@ export function CreateRecordDialog({
         setError('Enter a name or work email for the contact.');
         return;
       }
+      const parsedCustom = parseCustomFieldValues(editableCustomFields, customValues);
+      if (!parsedCustom.ok) {
+        setError(parsedCustom.error);
+        return;
+      }
+      const personCustomFields: Record<string, unknown> = {
+        ...parsedCustom.values,
+        ...(phone.trim() ? { phone: phone.trim() } : {}),
+        ...(linkedinUrl.trim() ? { linkedin_url: linkedinUrl.trim() } : {}),
+      };
       payload = {
         first_name: firstName.trim() || null,
         last_name: lastName.trim() || null,
         primary_email_norm: email.trim() || null,
         title: jobTitle.trim() || null,
         company_id: personCompanyId || null,
+        ...(Object.keys(personCustomFields).length > 0 ? { custom_fields: personCustomFields } : {}),
       };
     } else if (slug === 'company') {
       if (!companyName.trim()) {
@@ -386,6 +500,11 @@ export function CreateRecordDialog({
         setError(revenue.error);
         return;
       }
+      const parsedCustom = parseCustomFieldValues(editableCustomFields, customValues);
+      if (!parsedCustom.ok) {
+        setError(parsedCustom.error);
+        return;
+      }
       payload = {
         name: companyName.trim(),
         ...(ownerId && { owner_id: ownerId }),
@@ -394,6 +513,7 @@ export function CreateRecordDialog({
         lifecycle_stage: companyLifecycle,
         arr_cents: revenue?.cents ?? null,
         currency: companyCurrency,
+        ...(Object.keys(parsedCustom.values).length > 0 ? { custom_fields: parsedCustom.values } : {}),
       };
     } else if (slug === 'deal') {
       if (!dealTitle.trim()) {
@@ -404,6 +524,11 @@ export function CreateRecordDialog({
       const amount = parseMoneyToCents(dealAmount.trim() || '0');
       if (!amount.ok) {
         setError(amount.error);
+        return;
+      }
+      const parsedCustom = parseCustomFieldValues(editableCustomFields, customValues);
+      if (!parsedCustom.ok) {
+        setError(parsedCustom.error);
         return;
       }
       payload = {
@@ -417,36 +542,22 @@ export function CreateRecordDialog({
         close_date: dealCloseDate || null,
         company_id: dealCompanyId || null,
         primary_person_id: dealPersonId || null,
+        ...(Object.keys(parsedCustom.values).length > 0 ? { custom_fields: parsedCustom.values } : {}),
       };
     } else {
       if (!customDisplayName.trim()) {
         setError(`Enter a name for this ${activeTab.singular.toLowerCase()}.`);
         return;
       }
-      const valuesJson: Record<string, unknown> = {};
-      for (const field of activeCustomObject?.fields ?? []) {
-        const rawVal = (customValues[field.slug] ?? '').trim();
-        if (!rawVal) continue;
-        if (field.field_type === 'money') {
-          const money = parseMoneyToCents(rawVal);
-          if (!money.ok) {
-            setError(money.error);
-            return;
-          }
-          valuesJson[field.slug] = money.cents;
-        } else if (field.field_type === 'number') {
-          const num = Number(rawVal);
-          if (Number.isFinite(num)) valuesJson[field.slug] = num;
-        } else if (field.field_type === 'boolean') {
-          valuesJson[field.slug] = rawVal === 'true';
-        } else {
-          valuesJson[field.slug] = rawVal;
-        }
+      const parsedCustom = parseCustomFieldValues(activeCustomObject?.fields ?? [], customValues);
+      if (!parsedCustom.ok) {
+        setError(parsedCustom.error);
+        return;
       }
       payload = {
         display_name: customDisplayName.trim(),
         ...(ownerId && {owner_id: ownerId}),
-        values_json: valuesJson,
+        values_json: parsedCustom.values,
       };
     }
 
@@ -480,6 +591,85 @@ export function CreateRecordDialog({
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const renderCustomFieldInputs = (fields: readonly ObjectFieldMeta[]) => {
+    if (fields.length === 0) return null;
+    return (
+      <div className="crm-runs">
+        {fields.map((field) => {
+          const val = customValues[field.slug] ?? '';
+          const setVal = (next: string) =>
+            setCustomValues((prev) => ({ ...prev, [field.slug]: next }));
+          const inputId = `${fieldId}-custom-${field.slug}`;
+          const providedChoices = field.field_type === 'select' ? customOptions?.(field as unknown as Record<string, unknown>) : null;
+          const choices = providedChoices?.length ? providedChoices : field.field_type === 'select' ? extractFieldSelectOptions(field) : [];
+          if (choices.length > 0) {
+            const fieldSelectOptions: CrmSelectOption[] = [
+              { value: '', label: `Select ${field.label.toLowerCase()}` },
+              ...choices,
+            ];
+            return (
+              <div key={field.slug} className="crm-form-field">
+                <label htmlFor={inputId} className="crm-form-label">{field.label}</label>
+                <CrmSelect
+                  id={inputId}
+                  ariaLabel={field.label}
+                  value={val}
+                  options={fieldSelectOptions}
+                  onChange={setVal}
+                  style={{ width: '100%' }}
+                />
+              </div>
+            );
+          }
+          if (field.field_type === 'boolean') {
+            return (
+              <div key={field.slug} className="crm-form-field">
+                <label htmlFor={inputId} className="crm-form-label">{field.label}</label>
+                <CrmSelect
+                  id={inputId}
+                  ariaLabel={field.label}
+                  value={val}
+                  options={BOOLEAN_SELECT_OPTIONS}
+                  onChange={setVal}
+                  style={{ width: '100%' }}
+                />
+              </div>
+            );
+          }
+          return (
+            <div key={field.slug} className="crm-form-field">
+              <label htmlFor={inputId} className="crm-form-label">
+                {field.label}
+                {field.field_type === 'money' ? ' (USD)' : ''}
+              </label>
+              {field.field_type === 'money' || field.field_type === 'date' ? (
+                <CustomValueInput id={inputId} kind={field.field_type} value={val} onChange={setVal} />
+              ) : (
+                <input
+                  id={inputId}
+                  type={
+                    field.field_type === 'number'
+                      ? 'number'
+                      : field.field_type === 'email'
+                        ? 'email'
+                        : field.field_type === 'url'
+                          ? 'url'
+                          : field.field_type === 'phone'
+                            ? 'tel'
+                            : 'text'
+                  }
+                  className={`crm-input ${field.field_type === 'number' ? 'crm-num' : ''}`}
+                  value={val}
+                  onChange={(e) => setVal(e.target.value)}
+                />
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
   };
 
   const custom = !STANDARD_TABS.some(tab => tab.slug === slug);
@@ -558,6 +748,28 @@ export function CreateRecordDialog({
                     />
                   </div>
                   <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-person-phone`} className="crm-form-label">Phone</label>
+                    <input
+                      id={`${fieldId}-person-phone`}
+                      type="tel"
+                      className="crm-input crm-mono"
+                      placeholder="+1 555 010 2020"
+                      value={phone}
+                      onChange={(e) => setPhone(e.target.value)}
+                    />
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-person-linkedin`} className="crm-form-label">LinkedIn URL</label>
+                    <input
+                      id={`${fieldId}-person-linkedin`}
+                      type="url"
+                      className="crm-input crm-mono"
+                      placeholder="https://linkedin.com/in/..."
+                      value={linkedinUrl}
+                      onChange={(e) => setLinkedinUrl(e.target.value)}
+                    />
+                  </div>
+                  <div className="crm-form-field">
                     <label htmlFor={`${fieldId}-job-title`} className="crm-form-label">Job title</label>
                     <input
                       id={`${fieldId}-job-title`}
@@ -573,6 +785,9 @@ export function CreateRecordDialog({
                     ariaLabel="Company"
                     value={personCompanyId}
                     options={personCompanySelectOptions}
+                    searchable
+                    searchPlaceholder="Search companies..."
+                    onSearchChange={searchCompanies}
                     onChange={setPersonCompanyId}
                     style={{ width: '100%' }}
                   />
@@ -583,6 +798,7 @@ export function CreateRecordDialog({
                     <small className="crm-muted">Set to Allowed only when they said yes.</small>
                   </div>
                 </div>
+                {renderCustomFieldInputs(editableCustomFields)}
               </div>
             )}
 
@@ -659,6 +875,7 @@ export function CreateRecordDialog({
                     />
                   </div>
                 </div>
+                {renderCustomFieldInputs(editableCustomFields)}
               </div>
             )}
 
@@ -684,6 +901,9 @@ export function CreateRecordDialog({
                       ariaLabel="Company"
                       value={dealCompanyId}
                       options={dealCompanySelectOptions}
+                      searchable
+                      searchPlaceholder="Search companies..."
+                      onSearchChange={searchCompanies}
                       onChange={setDealCompanyId}
                       style={{ width: '100%' }}
                     />
@@ -695,6 +915,9 @@ export function CreateRecordDialog({
                       ariaLabel="Contact"
                       value={dealPersonId}
                       options={personSelectOptions}
+                      searchable
+                      searchPlaceholder="Search contacts..."
+                      onSearchChange={searchPeople}
                       onChange={setDealPersonId}
                       style={{ width: '100%' }}
                     />
@@ -768,6 +991,7 @@ export function CreateRecordDialog({
                   />
                 </div>
                 {ownerField}
+                {renderCustomFieldInputs(editableCustomFields)}
               </div>
             )}
 
@@ -786,75 +1010,7 @@ export function CreateRecordDialog({
                   />
                 </div>
 
-                {(activeCustomObject?.fields ?? []).length > 0 && (
-                  <div className="crm-runs">
-                    {(activeCustomObject?.fields ?? []).map((field) => {
-                      const val = customValues[field.slug] ?? '';
-                      const setVal = (next: string) =>
-                        setCustomValues((prev) => ({ ...prev, [field.slug]: next }));
-                      const inputId = `${fieldId}-custom-${field.slug}`;
-                      const choices = field.field_type === 'select' ? customOptions?.(field) ?? field.options : null;
-                      if (choices?.length) {
-                        const fieldSelectOptions: CrmSelectOption[] = [
-                          { value: '', label: `Select ${field.label.toLowerCase()}` },
-                          ...choices.map((opt) => {
-                            const optVal = typeof opt === 'string' ? opt : opt.value;
-                            const optLabel =
-                              typeof opt === 'string'
-                                ? formatHumanLabel(opt)
-                                : (opt.label ?? formatHumanLabel(opt.value));
-                            return { value: optVal, label: optLabel };
-                          }),
-                        ];
-                        return (
-                          <div key={field.slug} className="crm-form-field">
-                            <label htmlFor={inputId} className="crm-form-label">{field.label}</label>
-                            <CrmSelect
-                              id={inputId}
-                              ariaLabel={field.label}
-                              value={val}
-                              options={fieldSelectOptions}
-                              onChange={setVal}
-                              style={{ width: '100%' }}
-                            />
-                          </div>
-                        );
-                      }
-                      if (field.field_type === 'boolean') {
-                        return (
-                          <div key={field.slug} className="crm-form-field">
-                            <label htmlFor={inputId} className="crm-form-label">{field.label}</label>
-                            <CrmSelect
-                              id={inputId}
-                              ariaLabel={field.label}
-                              value={val}
-                              options={BOOLEAN_SELECT_OPTIONS}
-                              onChange={setVal}
-                              style={{ width: '100%' }}
-                            />
-                          </div>
-                        );
-                      }
-                      return (
-                        <div key={field.slug} className="crm-form-field">
-                          <label htmlFor={inputId} className="crm-form-label">
-                            {field.label}
-                            {field.field_type === 'money' ? ' (USD)' : ''}
-                          </label>
-                          {field.field_type === 'money' || field.field_type === 'date' ? (
-                            <CustomValueInput id={inputId} kind={field.field_type} value={val} onChange={setVal} />
-                          ) : <input
-                            id={inputId}
-                            type={field.field_type === 'number' ? 'number' : 'text'}
-                            className={`crm-input ${field.field_type === 'number' ? 'crm-num' : ''}`}
-                            value={val}
-                            onChange={(e) => setVal(e.target.value)}
-                          />}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
+                {renderCustomFieldInputs(activeCustomObject?.fields ?? [])}
                 {ownerField}
               </div>
             )}
