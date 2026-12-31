@@ -22,3 +22,12 @@ export function bookingAvailability(data: {
       (provider === null || provider === 'local' || external)) return 'working_hours';
   return 'unavailable';
 }
+
+/** Keep the slot in the calendar's zone regardless of the invitation preference. */
+export function bookingChoice(day: string, time: string, calendarLabel?: string) {
+  const date = day.replace(/^[a-z]+day /i, '');
+  const choice = date + ', ' + time.replace(/^0(?=\d:)/, '');
+  // Server labels already carry the calendar abbreviation or a GMT offset.
+  const includesZone = /\s[A-Z]{3,5}(?:[+-]\d{1,2}(?::\d{2})?)?$/.test(time);
+  return calendarLabel && !includesZone ? choice + ' ' + calendarLabel : choice;
+}

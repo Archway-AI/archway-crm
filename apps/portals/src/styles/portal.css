@@ -330,6 +330,12 @@ body { font-size: .875rem; }
 }
 .portal-shell-booking .portal-footer { gap: 4px; padding-top: 14px; }
 .portal-help:not(:hover), .portal-footer a:not(:hover) { text-decoration: none; }
+.booking-summary { font-size: 13px; overflow-wrap: anywhere; }
+.booking-summary:empty { display: none; }
+@media (max-width: 640px) {
+  .booking-form[data-step] .booking-summary { display: none; }
+}
+
 .booking-timezone { font-size: 13px; color: var(--muted); }
 .booking-timezone select {
   display: block;

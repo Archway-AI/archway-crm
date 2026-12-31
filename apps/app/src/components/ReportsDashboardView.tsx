@@ -1,6 +1,6 @@
 'use client';
 
-import { mixedCurrencies, windowAmount } from '@/lib/report-totals';
+import { mixedCurrencies, sourceAmount, sourceAmounts, windowAmount } from '@/lib/report-totals';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { Notice } from './Notice';
 import { Initials } from './Initials';
@@ -183,6 +183,7 @@ interface OriginBucketsData {
     open_pipeline_cents: number;
     won_deals_count: number;
     won_revenue_cents: number;
+    won_amounts_by_currency?: Array<{ currency: string; amount_cents: number }> | null;
     lost_deals_count: number;
     win_rate_bps: number | null;
     revenue_per_lead_cents: number;
@@ -204,6 +205,7 @@ interface OriginBucketsData {
     competitor: string | null;
     time_in_motion_days: number;
     amount_cents: number;
+    stored_currency?: string | null;
     recorded_at: string;
   }>;
 }
@@ -940,7 +942,13 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         </div>}
       </SidePanel>}
 
-      {view !== 'Your charts' && <small className="crm-help">All time unless dated. Time sets the forecast and summary quarter. Unlabelled amounts combine currencies without conversion.</small>}
+      {view === 'Where leads come from' ? (
+        <small className="crm-help">
+          Sources ignore the quarter filter. We load up to 500 newest people, 300 newest companies
+          and 400 most recently updated deals. Per lead can be high when the sample includes a win but omits its lead,
+          or low when it omits a win.
+        </small>
+      ) : view !== 'Your charts' && <small className="crm-help">All time unless dated. Time sets the forecast and summary quarter. Unlabelled amounts combine currencies without conversion.</small>}
       {notice && !denied && (
         <div
           className="crm-subtle-banner"
@@ -1133,6 +1141,11 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       {view === 'Where leads come from' && <>
       {originBuckets ? (
       <>
+        <p className="crm-help">
+          Bulk imports always save deals in USD, even when the original currency differs. Missing currencies also default to USD.
+          A blank price saves as zero. One win with a zero or unknown price or a currency without two decimal places
+          hides both amounts for that source (—). A dash can also mean missing leads or restricted access.
+        </p>
         {originBuckets && originBuckets.calibration_alerts.some(alert => alert.severity === "warn") && (
           <div style={{ display: 'grid', gap: '0.375rem' }}>
             {originBuckets.calibration_alerts.filter(alert => alert.severity === "warn").map((alert) => (
@@ -1166,7 +1179,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                 </tr>
               </thead>
               <tbody>
-                {originBuckets.buckets.map((row) => (
+                {[...originBuckets.buckets].sort((a, b) => b.leads_count - a.leads_count || a.label.localeCompare(b.label)).map((row) => (
                   <tr key={row.bucket}>
                     <td data-label="Source">
                       {row.label}
@@ -1179,10 +1192,10 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                       {row.win_rate_bps != null && row.won_deals_count + row.lost_deals_count > 0 ? `${Math.round(row.win_rate_bps / 100)}%` : '—'}
                     </td>
                     <td data-label="Won amount" className="crm-num" style={{ textAlign: 'right' }}>
-                      {salesAmount(row.won_revenue_cents)}
+                      <div>{sourceAmounts(row).map(value => <div key={value}>{value}</div>)}</div>
                     </td>
                     <td data-label="Per lead" className="crm-num" style={{ textAlign: 'right' }}>
-                      {row.leads_count > 0 ? salesAmount(row.revenue_per_lead_cents) : '—'}
+                      <div>{sourceAmounts(row, row.leads_count ?? 0).map(value => <div key={value}>{value}</div>)}</div>
                     </td>
                     <td data-label="Days to close" className="crm-num" style={{ textAlign: 'right' }}>
                       {row.avg_won_days_in_motion !== null
@@ -1235,7 +1248,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       <Disclosure id="web-signals" summary="More source details">
         {originBuckets && <>
           {originBuckets.calibration_alerts.filter(alert => alert.severity !== 'warn').map(alert =>
-            <p key={alert.code}>{alert.title}. {alert.detail}</p>)}
+            <p key={alert.code}>{alert.code === 'TOP_EFFICIENCY_BUCKET'
+              ? 'Compare amounts per lead within one currency. Sources may cover different time periods.'
+              : <>{alert.title}. {alert.detail}</>}</p>)}
           <p>Promoted · {originBuckets.motion_lanes.promoted_count}</p>
           <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
 
@@ -1287,7 +1302,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                     {item.competitor && <span className="crm-pill crm-pill-warn">vs. {item.competitor}</span>}
                   </div>
                   <span className="crm-dim crm-num" style={{ fontSize: '0.75rem' }}>
-                    {amount(item.amount_cents)} · {item.time_in_motion_days}d in motion
+                    {sourceAmount(item.amount_cents, item.stored_currency)} · {item.time_in_motion_days}d in motion
                   </span>
                 </div>
                 <p style={{ margin: 0, fontSize: '0.8125rem', color: 'var(--ds-ink-2)' }}>

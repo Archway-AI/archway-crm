@@ -1450,6 +1450,7 @@ export class CrmPhase2Repository {
       stage_slug: string;
       status: 'open' | 'won' | 'lost';
       amount_cents: number;
+      currency: string | null;
       company_id: string | null;
       primary_person_id: string | null;
       custom_fields: Record<string, unknown>;
@@ -1481,6 +1482,7 @@ export class CrmPhase2Repository {
           stage_slug: string;
           status: 'open' | 'won' | 'lost';
           amount_cents: number;
+          currency: string | null;
           company_id: string | null;
           primary_person_id: string | null;
           custom_fields: Record<string, unknown>;
@@ -1533,6 +1535,7 @@ export class CrmPhase2Repository {
              'stage_slug', d.stage_slug,
              'status', d.status,
              'amount_cents', COALESCE(d.amount_cents, 0)::bigint,
+             'currency', d.currency,
              'company_id', d.company_id,
              'primary_person_id', d.primary_person_id,
              'custom_fields', COALESCE(d.custom_fields, '{}'::jsonb),
@@ -1540,7 +1543,7 @@ export class CrmPhase2Repository {
              'updated_at', d.updated_at
            ) ORDER BY d.updated_at DESC)
            FROM (
-             SELECT id, title, stage_slug, status, amount_cents, company_id, primary_person_id, custom_fields, created_at, updated_at
+             SELECT id, title, stage_slug, status, amount_cents, currency, company_id, primary_person_id, custom_fields, created_at, updated_at
              FROM public.crm_deals
              WHERE archived_at IS NULL
              ORDER BY updated_at DESC

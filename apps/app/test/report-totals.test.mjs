@@ -23,3 +23,18 @@ test('totals distinguish mixed currencies, missing amounts and truncated results
   assert.match(windowAmount([null], 1, false), /—.*amount/i);
   assert.match(windowAmount([], NaN, false), /—.*count/i);
 });
+
+test('source wins are divided per currency without rounding or adding currencies first', async () => {
+  const { sourceAmounts, sourceAmount } = await import('../src/lib/report-totals.ts');
+  const usd = { currency: 'USD', amount_cents: 205 };
+  const eur = { currency: 'EUR', amount_cents: 100 };
+  const row = { won_deals_count: 2, won_amounts_by_currency: [usd, eur] };
+  assert.deepEqual(sourceAmounts(row), ['USD 2.05', 'EUR 1.00']);
+  assert.deepEqual(sourceAmounts(row, 2), ['USD 1.03', 'EUR 0.50']);
+  assert.deepEqual(sourceAmounts(row, 0), ['—']);
+  assert.deepEqual(sourceAmounts({ won_deals_count: 0 }), ['0']);
+  assert.equal(sourceAmount(Number.MAX_SAFE_INTEGER, 'USD'), 'USD 90,071,992,547,409.91');
+  for (const parts of [undefined, null, [], [usd, usd], [usd, null], [{ ...usd, currency: 'ZZZ' }], [{ ...usd, amount_cents: 0 }], [{ ...usd, amount_cents: -1 }]]) {
+    assert.deepEqual(sourceAmounts({ ...row, won_amounts_by_currency: parts }), ['—']);
+  }
+});

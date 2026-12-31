@@ -14,3 +14,15 @@ export function emailFailure(response: Response, reply: {
   if (response.ok && reply.ok === true && (identified || logged)) return null;
   return deliveryError(response.status, reply.error?.message);
 }
+
+export function sequenceAdvanceHold(
+  status: string,
+  sender: string | undefined,
+  step: { requires_approval?: boolean } | undefined,
+) {
+  if (status !== 'active') return 'This enrollment is not active.';
+  if (!step) return 'Next step unavailable. Refresh people to check the sequence.';
+  if (step.requires_approval) return 'Waiting for approval. This screen cannot approve the email.';
+  if (!sender?.trim()) return 'Sender unknown. Scheduled emails can still go out. Pause to hold this sequence or refresh people to check the mailbox.';
+  return null;
+}

@@ -1,5 +1,5 @@
 ---
-import { bookingAvailability } from '../../lib/buyer-states';
+import { bookingAvailability, bookingChoice } from '../../lib/buyer-states';
 import { buyerError } from '../../lib/buyer-errors';
 import { sampleBrand } from '../../lib/portal-client';
 import PortalLayout from '../../layouts/PortalLayout.astro';
@@ -176,6 +176,9 @@ function dayLabel(slot: Slot) {
 }
 
 const hostName = bookingMeta.host_name?.trim();
+const calendarLabel = calendarTimezone === 'Europe/London'
+  ? 'UK time'
+  : timezoneOptions.find(zone => zone.value === calendarTimezone)?.label ?? calendarTimezone;
 const groups = new Map<string, Slot[]>();
 for (const slot of slots) {
   const label = dayLabel(slot);
@@ -217,7 +220,9 @@ if (slotChanged && calendarTimezone) {
   {!booked && availability.kind !== 'expired' && <div class="booking-heading">
     {sample && <span class="pill">Sample booking</span>}
     <h1>{bookingMeta.title}</h1>
-    <p>{bookingMeta.duration_minutes} minutes by video{hostName && ' with ' + hostName}. {bookingMeta.description}</p>
+    <p>{bookingMeta.duration_minutes} minutes by video{hostName && ' with ' + hostName}. {bookingMeta.description}
+      {slots.length > 0 && calendarLabel && !retryTimes && <span> Times shown in {calendarLabel}.</span>}
+    </p>
   </div>}
 
   {booked ? (
@@ -266,6 +271,7 @@ if (slotChanged && calendarTimezone) {
                 {options.map(slot => (
                   <label class="slot-option">
                     <input type="radio" name="slot_start_at" value={slot.start_at}
+                      data-choice={bookingChoice(day, slot.time_label, calendarLabel)}
                       checked={slot === (selectedSlot ?? (!form ? slots[0] : undefined))} required />
                     <span class="slot-card">{slot.time_label.replace(/^0(?=\d:)/, '')}</span>
                   </label>
@@ -278,7 +284,7 @@ if (slotChanged && calendarTimezone) {
       )}
 
       {!retryTimes && <div class="booking-choice" aria-live="polite">
-        <span id="chosen-time" data-zone={calendarTimezone === 'Europe/London' ? 'UK time' : calendarTimezone}>{selectedSlot?.time_label ?? slots[0]?.time_label}</span>
+        <span id="chosen-time"></span>
         <button type="button" class="btn btn-secondary btn-sm" id="change-time" aria-label="Change time">←</button>
       </div>}
       <div class="grid-2">
@@ -307,19 +313,23 @@ if (slotChanged && calendarTimezone) {
         <p class="banner-err" role="alert">The booking may have gone through. Check your email or contact the organizer before booking again.</p>
       )}
       {!retryTimes && (
-        <label class="booking-timezone">
-          Time zone for the invitation
-          <select name="timezone">
+        <div class="booking-timezone">
+          <label for="invitation-zone">Time zone for the invitation</label>
+          <select id="invitation-zone" name="timezone" aria-describedby={calendarLabel ? 'calendar-zone' : undefined}>
             {timezoneOptions.map(zone => (
               <option value={zone.value} selected={draft.timezone === zone.value}>{zone.label}</option>
             ))}
           </select>
-        </label>
+          {calendarLabel && <span id="calendar-zone">The times above stay in {calendarLabel}.</span>}
+        </div>
       )}
       <div class="form-actions">
         <button type="submit" class="btn btn-sm" data-custom-label={bookingMeta.submit_label?.trim() || undefined} disabled={retryTimes || unconfirmed}>
           {retryTimes ? 'Book a time' : bookingMeta.submit_label?.trim() || 'Book a time'}
         </button>
+        {!retryTimes && bookingMeta.submit_label?.trim() && (
+          <output class="booking-summary" aria-label="Selected time"></output>
+        )}
       </div>
     </form>
   )}
@@ -331,29 +341,33 @@ if (slotChanged && calendarTimezone) {
     document.querySelector('.portal-topbar-inner')?.append(step);
     const times = form?.querySelector('.booking-times');
     const chosen = document.getElementById('chosen-time');
-    if (form && times && chosen && !form.querySelector('[role="alert"]')) {
+    if (form && times && chosen) {
+      const summary = form.querySelector('output.booking-summary');
+      const hasAlert = Boolean(form.querySelector('[role="alert"]'));
       const next = document.createElement('button');
       next.type = 'button';
       next.className = 'btn booking-next';
       next.textContent = 'Continue';
-      times.after(next);
+      if (!hasAlert) times.after(next);
       function updateChoice() {
         const selected = form?.querySelector<HTMLInputElement>('.booking-times input:checked');
         next.disabled = !selected;
-        if (chosen && selected) chosen.textContent = [
-          selected.closest('.booking-day')?.querySelector('strong')?.textContent?.replace(/^[a-z]+day /i, ''),
-          selected.nextElementSibling?.textContent,
-        ].join(', ') + (chosen.dataset.zone ? ' ' + chosen.dataset.zone : '');
-        if (chosen && selected) {
-          next.textContent = 'Continue with ' + chosen.textContent;
+        const label = selected?.dataset.choice ?? '';
+        if (summary) summary.textContent = label;
+        if (chosen) chosen.textContent = label;
+        next.textContent = label ? 'Continue with ' + label : 'Continue';
+        if (!hasAlert) {
           const submit = form?.querySelector('button[type="submit"]');
-          if (submit && !submit.hasAttribute('data-custom-label')) submit.textContent = window.matchMedia('(max-width: 640px)').matches
-            ? 'Book the call' : 'Book ' + chosen.textContent.replace(', ', ' at ');
+          if (submit && !submit.hasAttribute('data-custom-label')) {
+            const phone = window.matchMedia('(max-width: 640px)').matches;
+            submit.textContent = !label ? 'Book a time' : phone ? 'Book the call' : 'Book ' + label.replace(', ', ' at ');
+          }
         }
       }
       updateChoice();
       window.matchMedia('(max-width: 640px)').addEventListener('change', updateChoice);
       times.addEventListener('change', updateChoice);
+      window.addEventListener('pageshow', updateChoice);
       next.onclick = () => {
         step.textContent = 'Your details';
         form.dataset.step = 'details';
@@ -364,7 +378,7 @@ if (slotChanged && calendarTimezone) {
         form.dataset.step = 'time';
         form.querySelector<HTMLInputElement>('.booking-times input:checked')?.focus();
       });
-      form.dataset.step = 'time';
+      if (!hasAlert) form.dataset.step = 'time';
     }
   </script>
 </PortalLayout>

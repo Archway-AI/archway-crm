@@ -99,3 +99,23 @@ it('previews the enrolled contact without substituting a sample company', () => 
   assert.equal(previewSequenceText('{{company_name}}', { ...run, company_name: null }), 'your team');
   assert.equal(previewSequenceText('{{company_name}}', { ...run, company_name: 'Sample' }), 'Sample');
 });
+
+it('shows who will receive automatic emails, with an unchecked confirmation before start', () => {
+  const { SequenceStartReview } = require('../src/components/SequenceStartReview.tsx');
+  const props = {
+    sender: 'rep@example.test', recipient: 'contact@example.test',
+    sequence: { name: 'Check in', subjects: ['Welcome', 'Next steps'], firstDelay: 0 }, busy: false,
+    onStart() { assert.fail('Rendering must not enroll anyone'); },
+  };
+  const render = overrides => renderToStaticMarkup(createElement(SequenceStartReview, { ...props, ...overrides }));
+  const html = render({});
+  assert.match(html, /From rep@example.test to contact@example.test/);
+  assert.match(html, /can go out immediately/);
+  assert.match(html, /Email 1 · Welcome.*Email 2 · Next steps/);
+  assert.match(html, /aria-checked="false"/);
+  assert.match(html, /<button[^>]*disabled[^>]*>Start sequence/);
+  assert.match(render({ sequence: { ...props.sequence, firstDelay: 2 } }), /in 2 days/);
+  for (const missing of [{ sender: '' }, { recipient: '' }, { sequence: { ...props.sequence, subjects: [''] } }, { sequence: { ...props.sequence, firstDelay: null } }]) {
+    assert.doesNotMatch(render(missing), /Start sequence/);
+  }
+});

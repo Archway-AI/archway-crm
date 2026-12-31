@@ -121,6 +121,23 @@ function quoteStateLabel(status: string) {
   return status === 'pending_approval' ? 'Waiting for approval' : formatHumanLabel(status);
 }
 
+const currencyNames = new Intl.DisplayNames('en', { type: 'currency', fallback: 'none' });
+
+export function quoteMoney(value: unknown) {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  const code = /^[A-Za-z]{3}$/.test(raw) ? raw.toUpperCase() : '';
+  const known = code && code !== 'XXX' && code !== 'XTS' && currencyNames.of(code);
+  return {
+    label: known ? code : 'Currency unavailable',
+    format(cents: unknown) {
+      if (!known) return 'Amount unavailable';
+      const amount = typeof cents === 'string' && /^-?\d+$/.test(cents.trim()) ? Number(cents) : cents;
+      return typeof amount === 'number' && Number.isSafeInteger(amount)
+        ? formatCurrencyCents(amount, code) : 'Amount unavailable';
+    },
+  };
+}
+
 function clampInspectorWidth(width: number): number {
   return Math.min(INSPECTOR_MAX_WIDTH, Math.max(INSPECTOR_MIN_WIDTH, Math.round(width)));
 }
@@ -1451,8 +1468,7 @@ export function Record360View({
                     {id: 'until', label: 'Good until', width:'14%', phone: 'extra',
                       cell: quote => quote.expires_at ? formatShortDate(String(quote.expires_at)) : '—'},
                     {id: 'total', label: 'Total', width:'12%', phone: 'value', align: 'right',
-                      cell: quote => quote.total_cents == null ? '—'
-                        : formatCurrencyCents(Number(quote.total_cents), String(quote.currency ?? 'USD'))},
+                      cell: quote => quoteMoney(quote.currency).format(quote.total_cents)},
                   ]}
                   rowActions={quote => <>
                     <Button variant="secondary" onClick={() => setOpenedQuote(String(quote.id))}>Open</Button>
@@ -1477,7 +1493,7 @@ export function Record360View({
               {visibleQuotes.filter(q => String(q.id) === openedQuote).map(q => {
                     const items = Array.isArray(q.line_items) ? q.line_items : [];
 
-                    const quoteCurrency = String(q.currency ?? 'USD');
+                    const money = quoteMoney(q.currency);
                     const hasDiscounts = items.some(li => Number(li.discount_bps ?? 0) > 0);
                     return <SidePanel key={String(q.id)} title={'Quote ' + String(q.version_num)} onClose={() => setOpenedQuote('')}>
                       <p className="crm-help">{quoteStateLabel(String(q.status))} · Recipient {String(q.recipient_email || 'Not known')}</p>
@@ -1514,7 +1530,7 @@ export function Record360View({
                                     {String(li.quantity)}
                                   </td>
                                   <td className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                                    {li.unit_price_cents == null ? '—' : formatCurrencyCents(Number(li.unit_price_cents), quoteCurrency)}
+                                    {money.format(li.unit_price_cents)}
                                   </td>
                                   {hasDiscounts && (
                                     <td className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
@@ -1528,7 +1544,7 @@ export function Record360View({
                                     </td>
                                   )}
                                   <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                                    {li.line_total_cents == null ? '—' : formatCurrencyCents(Number(li.line_total_cents), quoteCurrency)}
+                                    {money.format(li.line_total_cents)}
                                   </td>
                                 </tr>
                               );
@@ -1537,12 +1553,12 @@ export function Record360View({
                         </table>
                         <div className="crm-table-footer">
                           <span className="crm-num">
-                            {items.length} line {items.length === 1 ? 'item' : 'items'} · <span className="crm-mono">{quoteCurrency}</span>
+                            {items.length} line {items.length === 1 ? 'item' : 'items'} · <span className="crm-mono">{money.label}</span>
                           </span>
                           <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: '0.5rem' }}>
                             <span>Quote total</span>
                             <strong className="crm-num" style={{ color: 'var(--ds-foreground)', fontSize: '0.8125rem' }}>
-                              {q.total_cents == null ? 'Total unavailable' : formatCurrencyCents(Number(q.total_cents), quoteCurrency)}
+                              {money.format(q.total_cents)}
                             </strong>
                           </span>
                         </div>

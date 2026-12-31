@@ -7560,7 +7560,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       );
     }
     const source = await phase2.getGtmOriginBucketSourceData(actor);
-    const report = computeOriginBucketAnalytics(source);
+    const report = computeOriginBucketAnalytics(source, getObjectRule(policy, 'deal'));
     return c.json({
       ok: true,
       origin_buckets: report,
@@ -10819,7 +10819,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       cfg.repo.getMetadata(actor.orgId).catch(() => null),
     ]);
     const renewals = renewalSource ? computeRenewalRadar(renewalSource) : null;
-    const originBuckets = originSource ? computeOriginBucketAnalytics(originSource) : null;
+    const originBuckets = originSource ? computeOriginBucketAnalytics(originSource, getObjectRule(policy, 'deal')) : null;
     const revivalRadar = originSource ? computeClosedLostRevivalRadar(originSource) : null;
     const threadingGaps = threadingRows ? computeBuyingCommitteeThreadingGaps(threadingRows) : null;
     const widgetResults: Record<string, Array<Record<string, unknown>>> = {};

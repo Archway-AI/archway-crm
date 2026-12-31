@@ -642,6 +642,30 @@ test('new company layouts put signals under history and warmth above meeting pre
   assert.equal(column('right')[0], 'relationship_health');
 });
 
+test('quote versions and detail prices never assume a currency for incomplete quotes', () => {
+  const { quoteMoney } = require('../src/components/Record360View.tsx');
+  for (const currency of [undefined, null, '', '  ', 'US', 'ZZZ', 'XXX', 'XTS', 123]) {
+    const money = quoteMoney(currency);
+    assert.equal(money.label, 'Currency unavailable');
+    for (const cents of [0, '500', 12500]) assert.equal(money.format(cents), 'Amount unavailable');
+  }
+  for (const cents of [null, undefined, ' ', false, 'invalid', Infinity, 1.5, '0xff', '1e2', '9007199254740993']) {
+    assert.equal(quoteMoney('USD').format(cents), 'Amount unavailable');
+  }
+});
+
+test('quote versions and detail prices preserve known currencies and zero totals', () => {
+  const { quoteMoney } = require('../src/components/Record360View.tsx');
+  const { formatCurrencyCents } = require('../src/lib/format.ts');
+  for (const code of ['USD', 'EUR', 'JPY', 'KWD', 'CLF']) {
+    const money = quoteMoney(' ' + code.toLowerCase() + ' ');
+    assert.equal(money.label, code);
+    for (const cents of [0, '0', 12501, '12500']) {
+      assert.equal(money.format(cents), formatCurrencyCents(Number(cents), code));
+    }
+  }
+});
+
 test('quote totals show cents without changing compact currency elsewhere', () => {
   const { formatCurrencyCents } = require('../src/lib/format.ts');
   assert.equal(formatCurrencyCents(12500, 'USD', true), '$125.00');
@@ -708,4 +732,32 @@ test('compact meeting briefs show when the preparation was generated', () => {
   assert.doesNotMatch(render(MeetingPrepBrief, { compact: true, prep }), /Prepared /);
   const html = render(MeetingPrepBrief, { compact: true, prep: { ...prep, generatedAt: new Date().toISOString() } });
   assert.match(html, /Prepared [^<]+/);
+});
+
+test('lead sources disclose the sample and ignore unverified totals and rankings', () => {
+  const { SearchParamsContext } = require('next/dist/shared/lib/hooks-client-context.shared-runtime');
+  const { ReportsDashboardView } = require('../src/components/ReportsDashboardView.tsx');
+  const legacy = {
+    bucket: 'other', label: 'Other', leads_count: 1, won_deals_count: 1, lost_deals_count: 0,
+    won_revenue_cents: 999900, revenue_per_lead_cents: 999900,
+  };
+  const origin_buckets = {
+    buckets: [legacy, { ...legacy, bucket: 'website_intent', label: 'Website', leads_count: 2,
+      won_amounts_by_currency: [{ currency: 'GBP', amount_cents: 201 }] }],
+    motion_lanes: {}, totals: {}, recent_loss_reasons: [],
+    calibration_alerts: [{ code: 'TOP_EFFICIENCY_BUCKET', title: 'Unsupported ranking', severity: 'info' },
+      { code: 'HIGH_LANE_OVERLOADED', severity: 'warn', title: 'Check routing' }],
+  };
+  const html = renderToStaticMarkup(createElement(SearchParamsContext.Provider,
+    { value: new URLSearchParams('tab=attribution') },
+    createElement(ReportsDashboardView, { initialData: { ok: true, origin_buckets } })));
+  assert.match(html, /400 most recently updated deals/);
+  assert.match(html, /Bulk imports always save deals in USD/);
+  assert.match(html, /omits its lead,.*low when it omits a win/s);
+  assert.match(html, /hides both amounts for that source/);
+  assert.match(html, /restricted access/);
+  assert.match(html, /blank price saves as zero/);
+  assert.match(html, /Check routing/);
+  assert.match(html, /GBP 2\.01.*GBP 1\.01.*Other.*Won amount[^<]*<div><div>—/s);
+  assert.doesNotMatch(html, /Unsupported ranking|9,?999|All time unless dated/);
 });

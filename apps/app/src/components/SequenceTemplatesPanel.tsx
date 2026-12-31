@@ -7,8 +7,7 @@ import { SettingsLoading } from './SettingsRows';
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { CrmSelect } from './CrmSelect';
 import { slugify } from '@archwayai/crm-contracts';
-import { EmailRetry } from './EmailRetry';
-import { deliveryError, unconfirmedEmail } from '@/lib/delivery';
+import { deliveryError, sequenceAdvanceHold, unconfirmedEmail } from '@/lib/delivery';
 import { useDraftNavigation } from '@/lib/draft-navigation';
 import { formatBookingSlot, formatShortDate, formatHumanLabel } from '@/lib/format';
 
@@ -553,15 +552,18 @@ function ActiveCadenceRotationPanel({
   const [review, setReview] = useState<{ id: string; action: 'advance' | 'cancel' | 'preview' } | null>(null);
   const [showAll, setShowAll] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [uncertain, setUncertain] = useState<Record<string, boolean>>({});
+  const [uncertain, setUncertain] = useState<Record<string, 'refresh' | 'history' | undefined>>({});
   const [runs, setRuns] = useState<CadenceRunItem[]>([]);
   const [health, setHealth] = useState<CadenceHealthView | null>(null);
   const [mailboxes, setMailboxes] = useState<RotationMailboxView[]>([]);
   const [loadingRuns, setLoadingRuns] = useState(true);
+  const runRead = useRef(0);
   const [busyRunId, setBusyRunId] = useState<string | null>(null);
   const [runNotice, setRunNotice] = useState<string | null>(null);
 
   const loadRunsAndMailboxes = useCallback(async () => {
+    setReview(null);
+    const request = ++runRead.current;
     setLoadingRuns(true);
     onRead(null);
     try {
@@ -569,11 +571,19 @@ function ActiveCadenceRotationPanel({
         fetch('/api/crm/cadences').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/mailboxes').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
+      if (request !== runRead.current) return;
       const unavailable = !Array.isArray(cadRes?.runs) || !Array.isArray(mbRes?.mailboxes);
       setFailed(unavailable);
       if (unavailable) return;
       const nextRuns = Array.isArray(cadRes?.runs) ? (cadRes.runs as CadenceRunItem[]) : [];
       setRuns(nextRuns);
+      setUncertain(previous => {
+        const updated = { ...previous };
+        for (const run of nextRuns) {
+          if (updated[run.id] === 'refresh') updated[run.id] = 'history';
+        }
+        return updated;
+      });
       onRead(nextRuns);
       onRunsLoaded?.(nextRuns.length);
       if (cadRes?.health) {
@@ -594,7 +604,7 @@ function ActiveCadenceRotationPanel({
       }
       setMailboxes(Array.isArray(mbRes?.mailboxes) ? (mbRes.mailboxes as RotationMailboxView[]) : []);
     } finally {
-      setLoadingRuns(false);
+      if (request === runRead.current) setLoadingRuns(false);
     }
   }, [onRunsLoaded, onRead]);
 
@@ -603,6 +613,7 @@ function ActiveCadenceRotationPanel({
   }, [loadRunsAndMailboxes, refreshSignal]);
 
   const actOnRun = async (runId: string, action: 'pause' | 'resume' | 'advance' | 'cancel') => {
+    if (action === 'advance' && uncertain[runId]) return;
     setBusyRunId(`${runId}:${action}`);
     setRunNotice(null);
     try {
@@ -615,13 +626,15 @@ function ActiveCadenceRotationPanel({
       if (!res.ok || !result.ok || (action === 'advance' && !result.outcome)) {
         throw new Error(deliveryError(res.status, result.error?.message));
       }
-      if (action === 'advance') setUncertain(prev => ({ ...prev, [runId]: false }));
       setRunNotice(action === 'advance' ? formatHumanLabel(result.outcome) : 'Request accepted. Check the updated status below.');
       await loadRunsAndMailboxes();
       onChanged?.();
     } catch (error) {
       if (action === 'advance' && (!(error instanceof Error) || error.message === unconfirmedEmail || error instanceof SyntaxError || error instanceof TypeError)) {
-        setUncertain(prev => ({ ...prev, [runId]: true }));
+        // A read started before the unconfirmed result cannot verify what happened.
+        runRead.current++;
+        setLoadingRuns(false);
+        setUncertain(prev => ({ ...prev, [runId]: 'refresh' }));
       } else setRunNotice('Could not confirm this change. Refresh and check the status.');
     } finally {
       setBusyRunId(null);
@@ -660,7 +673,9 @@ function ActiveCadenceRotationPanel({
             const curStep = Number(run.current_step ?? run.current_step_idx ?? 0) + 1;
             const contactLabel =
               [run.first_name, run.last_name].filter(Boolean).join(' ').trim() || run.person_email || 'Unnamed contact';
-            const senderEmail = mailboxById.get(run.mailbox_id);
+            const senderEmail = mailboxById.get(run.mailbox_id)?.trim();
+            const advanceHold = sequenceAdvanceHold(run.status, senderEmail, run.steps_json?.[curStep - 1]);
+            const advanceDisabled = busyRunId !== null || advanceHold !== null || Boolean(uncertain[run.id]);
             const subject = previewSequenceText(run.steps_json?.[curStep - 1]?.subject || '', run);
             const name = sequence?.slug === run.cadence_slug ? sequence.name : formatHumanLabel(run.cadence_slug);
             const reason = run.stopped_reason ?? run.stop_reason;
@@ -683,7 +698,7 @@ function ActiveCadenceRotationPanel({
 
             const stopped = run.status.startsWith('stopped') || run.status==='cancelled';
             const preview = <button type="button" onClick={()=>setReview({id:run.id,action:'preview'})}>Preview</button>;
-            const advance = <button type="button" disabled={busyRunId!==null || uncertain[run.id]}
+            const advance = <button type="button" disabled={advanceDisabled}
               onClick={()=>setReview({id:run.id,action:'advance'})}>Advance</button>;
             const stop = <Button variant="secondary" disabled={busyRunId!==null}
               onClick={()=>setReview({id:run.id,action:'cancel'})}>Stop</Button>;
@@ -730,10 +745,21 @@ function ActiveCadenceRotationPanel({
                 </div>
                 {showAll && <div><small>From</small><span>{senderEmail || 'Not known'}</span></div>}
                 {showAll && (why || stopped) && <small>{why} {stopped && 'Start a new enrollment to send again.'}</small>}
-                {uncertain[run.id] && <EmailRetry recipient={run.person_email || contactLabel} busy={busyRunId !== null}
-                  onConfirm={() => void actOnRun(run.id,'advance')} />}
                 {(run.status==='active' || run.status==='paused') && <div className="crm-enrollment-actions">{showAll ? actions : stop}</div>}
                 </div>
+                {run.status === 'active' && advanceHold && <p className="crm-dim">{advanceHold}</p>}
+                {uncertain[run.id] && <div className="crm-email-retry">
+                  <p role="alert">{unconfirmedEmail} The sequence may have moved to another step.</p>
+                  <div className="crm-panel-buttons">
+                    {run.person_id && <a target="_blank" rel="noopener noreferrer"
+                      href={'/records/person/' + encodeURIComponent(run.person_id)}>Check history</a>}
+                    {uncertain[run.id] === 'refresh' ?
+                      <Button type="button" variant="secondary" disabled={busyRunId !== null}
+                        onClick={() => void loadRunsAndMailboxes()}>Refresh people</Button> :
+                      <Button type="button" variant="secondary" disabled={busyRunId !== null}
+                        onClick={() => setUncertain(prev => ({ ...prev, [run.id]: undefined }))}>I checked history</Button>}
+                  </div>
+                </div>}
                 {review?.id === run.id && (review.action === 'preview' ?
                   <SidePanel footer={<Button variant="secondary" onClick={()=>setReview(null)}>Back</Button>} title={`Preview ${name} for ${contactLabel}`} onClose={() => setReview(null)}>
                     <dl className="crm-plain-facts"><dt>Recipient</dt><dd>{run.person_email || contactLabel}</dd><dt>From</dt><dd>{senderEmail || "Not known"}</dd></dl>
@@ -743,7 +769,7 @@ function ActiveCadenceRotationPanel({
                         <td>{previewSequenceText(step.subject || 'Subject unavailable', run)}</td>
                         <td>{step.delay_hours == null ? '—' : !step.delay_hours ? (i===0?'Day 0':'Same day') :
                           step.delay_hours % 24 ? step.delay_hours + ' hours' : step.delay_hours / 24 + ' days later'}</td>
-                        <td>{step.requires_approval === true ? 'Required' : step.requires_approval === false ? 'Not required' : 'Unknown'}</td>
+                        <td>{step.requires_approval === true ? 'Required' : step.requires_approval === false ? 'Not required' : 'Automatic by default'}</td>
                       </tr>)}</tbody>
                     </table>
                     {run.steps_json?.map((step, i) => <div key={i}>
@@ -757,7 +783,7 @@ function ActiveCadenceRotationPanel({
                       <DialogHeader>
                         <DialogTitle>{review.action === 'advance' ? 'Advance ' + contactLabel + '’s sequence?' : 'Stop ' + contactLabel + '’s enrollment?'}</DialogTitle>
                         <DialogDescription>{review.action === 'advance' ?
-                          'This can send “' + (subject || 'Next step') + '” now. ' + (!senderEmail ? 'The sending mailbox is unknown. Check the mailbox before advancing. ' : '') + deliveryRules :
+                          'This can send step ' + curStep + ', “' + (subject || 'Next step') + '”, now. ' + deliveryRules :
                           name + ' stops for this contact. This enrollment cannot be resumed.'}</DialogDescription>
                       </DialogHeader>
                       <dl className="crm-plain-facts">
@@ -767,7 +793,8 @@ function ActiveCadenceRotationPanel({
                       </dl>
                       <DialogFooter>
                         <Button variant="secondary" onClick={() => setReview(null)}>Cancel</Button>
-                        <Button variant={review.action === 'advance' ? 'ink' : 'danger'} disabled={busyRunId !== null}
+                        <Button variant={review.action === 'advance' ? 'ink' : 'danger'}
+                          disabled={review.action === 'advance' ? advanceDisabled : busyRunId !== null}
                           onClick={() => {
                             if (review.action === 'preview') return;
                             setReview(null);
@@ -792,7 +819,7 @@ function ActiveCadenceRotationPanel({
           type="button"
           className="crm-btn crm-btn-sm"
           style={{ flexShrink: 0 }}
-          disabled={loadingRuns}
+          disabled={loadingRuns || busyRunId !== null}
           onClick={() => void loadRunsAndMailboxes()}
         >
            {loadingRuns ? 'Refreshing...' : 'Refresh people'}
@@ -1303,7 +1330,7 @@ function SequenceBuilder({ existingSlugs, onSaved, open, onClose, editing, appen
           Stop on deal close
         </label>
         <span className="crm-dim">
-          These steps do not require individual approval. Mailbox limits still apply.
+          Emails send automatically by default. To require approval for individual steps, choose them in Inbox when enrolling a contact. Mailbox limits still apply.
         </span>
       </div>
 
@@ -1334,7 +1361,7 @@ function SequenceBuilder({ existingSlugs, onSaved, open, onClose, editing, appen
                 aria-invalid={!!errors[`steps.${index}.delay_days`]}
                 onChange={event=>updateStep(step.key,{delay_days:event.target.valueAsNumber})}/>{step.delay_days>0 && (step.delay_days===1?"day":"days")}</label>
                 {errors[`steps.${index}.delay_days`] && <small role="alert">{errors[`steps.${index}.delay_days`]}</small>}</td>
-              <td>Not required</td>
+              <td>Automatic by default</td>
             </tr>)}</tbody>
           </table></div>
           <button

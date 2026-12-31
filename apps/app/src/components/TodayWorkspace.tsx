@@ -5,6 +5,7 @@ import { Initials } from './Initials';
 import { Notice } from './Notice';
 
 import { EmailRetry } from './EmailRetry';
+import { SequenceStartReview } from './SequenceStartReview';
 
 import { PageActions } from '@archwayai/ui/frame';
 import { Notices } from './TitleTools';
@@ -123,9 +124,12 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
   const [enrollingProposalId, setEnrollingProposalId] = useState<string | null>(null);
   const [slackReview, setSlackReview] = useState<string | null>(null);
   const [sendingSlackProposalId, setSendingSlackProposalId] = useState<string | null>(null);
-  const [sequenceCatalog, setSequenceCatalog] = useState<Array<{ slug: string; name: string }> | null>(null);
+  const [sequenceCatalog, setSequenceCatalog] = useState<Array<{
+    slug: string; name: string; subjects: string[]; firstDelay: number | null;
+  }> | null>(null);
   const [mailboxCatalog, setMailboxCatalog] = useState<Array<{ id: string; email_address: string }> | null>(null);
   const [loadingEnrollMeta, setLoadingEnrollMeta] = useState(false);
+  const enrollmentRead = useRef(0);
   const [selectedSeqSlug, setSelectedSeqSlug] = useState('');
   const [selectedMailboxId, setSelectedMailboxId] = useState('');
   const [submittingEnroll, setSubmittingEnroll] = useState(false);
@@ -420,36 +424,49 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
     }
     setEnrollingProposalId(pid);
     setErrorBanner(null);
-    if (sequenceCatalog && mailboxCatalog) return;
+    await loadEnrollmentOptions();
+  };
+
+  const loadEnrollmentOptions = async () => {
+    const request = ++enrollmentRead.current;
+    setSequenceCatalog(null);
+    setMailboxCatalog(null);
     setLoadingEnrollMeta(true);
     try {
       const [tplRes, mbRes] = await Promise.all([
         fetch('/api/crm/sequence-templates').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/mailboxes').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
-      const tpls = Array.isArray(tplRes?.templates)
-        ? (tplRes.templates as Array<Record<string, unknown>>)
-            .filter((t) => String(t.status ?? 'active') === 'active')
-            .map((t) => ({ slug: String(t.slug), name: String(t.name ?? t.slug) }))
-        : [];
-      const mbs = Array.isArray(mbRes?.mailboxes)
-        ? (mbRes.mailboxes as Array<Record<string, unknown>>).map((m) => ({
-            id: String(m.id),
-            email_address: String(m.email_address ?? m.id),
-          }))
-        : [];
+      if (request !== enrollmentRead.current || !Array.isArray(tplRes?.templates) || !Array.isArray(mbRes?.mailboxes)) return;
+      const tpls = (tplRes.templates as Array<Record<string, unknown>>)
+        .filter((t) => typeof t?.slug === 'string' && t.slug.trim() && (t.status ?? 'active') === 'active')
+        .map(t => {
+          const steps = Array.isArray(t.steps_json) ? t.steps_json : [];
+          const days = steps[0]?.delay_days;
+          return {
+            slug: String(t.slug), name: String(t.name ?? t.slug),
+            subjects: steps.map(step => typeof step?.subject === 'string' ? step.subject.trim() : ''),
+            firstDelay: typeof days === 'number' && Number.isInteger(days) && days >= 0 ? days : null,
+          };
+        });
+      const mbs = (mbRes.mailboxes as Array<Record<string, unknown>>)
+        .filter(m => typeof m?.id === 'string' && m.id.trim() && (m.status ?? 'active') === 'active' && typeof m.email_address === 'string' && m.email_address.trim())
+        .map(m => ({ id: String(m.id), email_address: String(m.email_address) }));
       setSequenceCatalog(tpls);
       setMailboxCatalog(mbs);
-      if (tpls[0] && !selectedSeqSlug) setSelectedSeqSlug(tpls[0].slug);
-      if (mbs[0] && !selectedMailboxId) setSelectedMailboxId(mbs[0].id);
+      setSelectedSeqSlug(current => tpls.some(t => t.slug === current) ? current : tpls[0]?.slug ?? '');
+      setSelectedMailboxId(current => mbs.some(m => m.id === current) ? current : mbs[0]?.id ?? '');
     } finally {
-      setLoadingEnrollMeta(false);
+      if (request === enrollmentRead.current) setLoadingEnrollMeta(false);
     }
   };
 
+  const selectedSequence = sequenceCatalog?.find(sequence => sequence.slug === selectedSeqSlug);
+  const selectedSender = mailboxCatalog?.find(mailbox => mailbox.id === selectedMailboxId)?.email_address;
+
   const submitProposalSequenceEnroll = async (proposal: Record<string, unknown>) => {
     const personId = proposal.person_id ? String(proposal.person_id) : '';
-    if (!personId || !selectedSeqSlug || !selectedMailboxId) {
+    if (submittingEnroll || !personId || !selectedSequence || !selectedSender) {
       setErrorBanner('Choose both a sequence template and a connected mailbox to enroll.');
       return;
     }
@@ -469,17 +486,19 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
       });
       const json = (await res.json().catch(() => null)) as { ok?: boolean; run?: {id?: string}; error?: { message?: string } } | null;
       if (!res.ok || !json?.ok || !json.run?.id) {
-        setErrorBanner(json?.error?.message ?? `Could not enroll contact in sequence (${res.status}).`);
+        setErrorBanner(res.status >= 400 && res.status < 500 && json?.error?.message
+          ? json.error.message
+          : 'Enrollment was not confirmed. Check Sequences before trying again.');
         return;
       }
-      const seqLabel = sequenceCatalog?.find((s) => s.slug === selectedSeqSlug)?.name ?? selectedSeqSlug;
+      const seqLabel = selectedSequence.name;
       setEnrollingProposalId(null);
       setStatusBanner({
         tone: 'success',
-        text: `Enrolled ${String(proposal.person_name || proposal.person_email || 'buyer')} into "${seqLabel}". Auto-pauses on reply or booked meeting.`,
+        text: `Enrolled ${String(proposal.person_name || proposal.person_email || 'buyer')} into "${seqLabel}". Check Sequences for delivery status.`,
       });
     } catch {
-      setErrorBanner('Could not reach Archway CRM API. Sequence enrollment did not complete.');
+      setErrorBanner('Enrollment was not confirmed. Check Sequences before trying again.');
     } finally {
       setSubmittingEnroll(false);
     }
@@ -872,16 +891,21 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
                           <strong style={{ fontSize: '0.8125rem' }}>
                             Enroll {String(prop.person_name || prop.person_email || 'contact')} in outbound sequence
                           </strong>
-                          <span className="crm-pill crm-pill-ok">Auto-pauses on reply or booked call</span>
+                          <span className="crm-pill">Automatic emails</span>
                         </div>
                         {loadingEnrollMeta ? (
                           <span className="crm-dim" style={{ fontSize: '0.8125rem' }}>Loading sequences and mailboxes...</span>
-                        ) : !sequenceCatalog || sequenceCatalog.length === 0 || !mailboxCatalog || mailboxCatalog.length === 0 ? (
+                        ) : !sequenceCatalog || !mailboxCatalog ? (
+                          <div role="alert">
+                            Could not load sequences or senders.{' '}
+                            <Button variant="secondary" onClick={() => void loadEnrollmentOptions()}>Try again</Button>
+                          </div>
+                        ) : sequenceCatalog.length === 0 || mailboxCatalog.length === 0 ? (
                           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', fontSize: '0.8125rem' }}>
                             <span className="crm-muted">
-                              {!mailboxCatalog || mailboxCatalog.length === 0
+                              {mailboxCatalog.length === 0
                                 ? 'Connect a rep mailbox first to send sequence steps.'
-                                : 'Create a vertical sequence template first (SaaS Demo Follow-Up or Agency Audit).'}
+                                : 'Create an active email sequence first.'}
                             </span>
                             <Link href="/catalog?tab=playbooks" className="crm-btn crm-btn-sm">
                               Open Sequences &amp; Playbooks
@@ -903,6 +927,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
                                 size="sm"
                                 value={selectedSeqSlug}
                                 options={sequenceCatalog.map((s): CrmSelectOption => ({ value: s.slug, label: s.name }))}
+                                disabled={submittingEnroll}
                                 onChange={setSelectedSeqSlug}
                               />
                             </div>
@@ -913,17 +938,18 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
                                 size="sm"
                                 value={selectedMailboxId}
                                 options={mailboxCatalog.map((m): CrmSelectOption => ({ value: m.id, label: m.email_address }))}
+                                disabled={submittingEnroll}
                                 onChange={setSelectedMailboxId}
                               />
                             </div>
-                            <button
-                              type="button"
-                              className="crm-btn crm-btn-primary crm-btn-sm"
-                              disabled={submittingEnroll}
-                              onClick={() => void submitProposalSequenceEnroll(prop)}
-                            >
-                              {submittingEnroll ? 'Enrolling...' : 'Start Sequence'}
-                            </button>
+                            <SequenceStartReview
+                              key={JSON.stringify([pid, prop.person_id, prop.person_email, selectedMailboxId, selectedSender, selectedSequence])}
+                              sequence={selectedSequence}
+                              sender={selectedSender}
+                              recipient={typeof prop.person_email === 'string' ? prop.person_email : undefined}
+                              busy={submittingEnroll}
+                              onStart={() => void submitProposalSequenceEnroll(prop)}
+                            />
                           </div>
                         )}
                       </div>
@@ -937,6 +963,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
 
   const visibleBookings = bookings.filter(booking => !owner || booking.host_owner_id === owner);
   const closeReview = () => {
+    setEnrollingProposalId(null);
     setSlackReview(null);
     setReview(null);
     requestAnimationFrame(() => {
