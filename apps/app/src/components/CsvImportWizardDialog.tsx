@@ -4,20 +4,29 @@ import { useDirectoryAccess } from './TitleTools';
 
 import { TriangleAlert, Upload } from 'lucide-react';
 import { DirectoryTask } from './DirectoryTask';
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Popover, PopoverTrigger, PopoverContent, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle, SelectField, type SelectFieldOption, Steps } from '@archwayai/ui/ui';
 import { useDraftNavigation } from '@/lib/draft-navigation';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 import {
-  autoMapCsvHeaders, normalizeCellValue, failureFile, type ImportFailure,
+  autoMapCsvHeaders,
+  normalizeCellValue,
+  failureFile,
+  formatMigrateImportSummary,
+  getCsvTargetFields,
+  getUniqueCustomFields,
+  resolveCsvUniqueField,
+  type CsvCustomFieldMeta,
+  type ImportFailure,
   buildNormalizedCsv,
-  CSV_TARGET_FIELDS,
   extractGtmRouterRows,
   parsePreviewCsv,
   SAMPLE_CSV_BY_OBJECT,
   SAMPLE_LINKEDIN_AUDIENCE_CSV,
   type CsvImportSource,
 } from '@/lib/csv-import';
+import { formatHumanLabel } from '@/lib/format';
 
 const SOURCE_OPTIONS: readonly SelectFieldOption[] = [
   { value: 'generic', label: 'Any CSV, columns matched for you' },
@@ -42,11 +51,15 @@ const BATCH_ORIGIN_BUCKET_OPTIONS: readonly SelectFieldOption[] = [
 export function CsvImportWizardDialog({
   open,
   objectSlug,
+  objectLabel,
+  customFields,
   onClose,
   onImported,
 }: {
   open: boolean;
-  objectSlug: 'company' | 'person' | 'deal';
+  objectSlug: string;
+  objectLabel?: string;
+  customFields?: CsvCustomFieldMeta[];
   onClose: () => void;
   onImported: (summary: string) => void;
 }) {
@@ -62,8 +75,30 @@ export function CsvImportWizardDialog({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [discardOpen, setDiscardOpen] = useState(false);
 
-  const dedupKey = objectSlug === 'company' ? 'domain_norm' : objectSlug === 'person' ? 'primary_email_norm' : 'title';
-  const targetFields = CSV_TARGET_FIELDS[objectSlug];
+  const isStandardObject = objectSlug === 'company' || objectSlug === 'person' || objectSlug === 'deal';
+  const uniqueFields = useMemo(() => getUniqueCustomFields(customFields), [customFields]);
+  const [selectedUniqueField, setSelectedUniqueField] = useState<string>(() => uniqueFields[0]?.slug ?? '');
+  useEffect(() => {
+    if (isStandardObject) return;
+    setSelectedUniqueField((prev) =>
+      uniqueFields.some((f) => f.slug === prev) ? prev : (uniqueFields[0]?.slug ?? ''),
+    );
+  }, [isStandardObject, uniqueFields]);
+
+  const dedupKey = resolveCsvUniqueField(objectSlug, customFields, selectedUniqueField);
+  const missingCustomUniqueField = !isStandardObject && !dedupKey;
+  const uniqueFieldOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      uniqueFields.map((f) => ({
+        value: f.slug,
+        label: f.label && f.label !== f.slug ? `${f.label} (${f.slug})` : f.slug,
+      })),
+    [uniqueFields],
+  );
+  const targetFields = useMemo(
+    () => getCsvTargetFields(objectSlug, customFields, dedupKey ?? undefined),
+    [customFields, dedupKey, objectSlug],
+  );
   const targetFieldOptions = useMemo<SelectFieldOption[]>(
     () => [
       { value: '__skip', label: 'Skip this column' },
@@ -76,12 +111,12 @@ export function CsvImportWizardDialog({
 
   const parsed = useMemo(() => parsePreviewCsv(csvRaw), [csvRaw]);
   const effectiveMapping = useMemo(() => {
-    const auto = autoMapCsvHeaders(parsed.headers, objectSlug);
+    const auto = autoMapCsvHeaders(parsed.headers, objectSlug, customFields);
     return { ...auto, ...customMapping };
-  }, [customMapping, objectSlug, parsed.headers]);
+  }, [customFields, customMapping, objectSlug, parsed.headers]);
 
   const normalized = useMemo(
-    () => buildNormalizedCsv(parsed, effectiveMapping, dedupKey),
+    () => buildNormalizedCsv(parsed, effectiveMapping, dedupKey ?? ''),
     [dedupKey, effectiveMapping, parsed],
   );
   const gtmBatch = useMemo(
@@ -104,14 +139,21 @@ export function CsvImportWizardDialog({
     if (!result && csvRaw) {setDiscardOpen(true); return;}
     onClose();
   };
-  const keyName = objectSlug === 'company' ? 'domain' : objectSlug === 'person' ? 'email' : 'title';
-  const preset = !gtmBatch && source !== 'generic';
-  const keyIndex = parsed.headers.findIndex(header => effectiveMapping[header] === dedupKey);
+  const keyName =
+    objectSlug === 'company'
+      ? 'domain'
+      : objectSlug === 'person'
+        ? 'email'
+        : objectSlug === 'deal'
+          ? 'title'
+          : (uniqueFields.find((f) => f.slug === dedupKey)?.label ?? dedupKey ?? 'unique field');
+  const preset = isStandardObject && !gtmBatch && source !== 'generic';
+  const keyIndex = dedupKey ? parsed.headers.findIndex(header => effectiveMapping[header] === dedupKey) : -1;
   const skipped: ImportFailure[] = [];
   const submittedRows: number[] = [];
   const seen = new Set<string>();
   if (!preset) parsed.rows.forEach((row, index) => {
-    const key = normalizeCellValue(dedupKey, row[keyIndex] ?? '').toLowerCase();
+    const key = dedupKey && keyIndex >= 0 ? normalizeCellValue(dedupKey, row[keyIndex] ?? '').toLowerCase() : '';
     const reason = !key || (gtmBatch && !key.includes('@')) ? 'Missing or invalid ' + keyName :
       gtmBatch && seen.has(key) ? 'Duplicate email' :
       gtmBatch && submittedRows.length >= 100 ? 'Beyond the first 100 contacts' : '';
@@ -119,7 +161,14 @@ export function CsvImportWizardDialog({
     else { seen.add(key); submittedRows.push(index + 1); }
   });
   const count = gtmBatch?.rows.length ?? (preset ? parsed.rows.length : normalized.validRowCount);
-  const plural = objectSlug === 'company' ? 'companies' : objectSlug === 'person' ? 'people' : 'deals';
+  const plural =
+    objectSlug === 'company'
+      ? 'companies'
+      : objectSlug === 'person'
+        ? 'people'
+        : objectSlug === 'deal'
+          ? 'deals'
+          : (objectLabel?.toLowerCase() ?? formatHumanLabel(objectSlug).toLowerCase() + 's');
   const finish = (summary: string, failed: ImportFailure[] = []) => {
     setResult(summary);
     setFailures([...skipped, ...failed]);
@@ -139,16 +188,22 @@ export function CsvImportWizardDialog({
     setFileName('Sample CSV');
     setErrorMsg(null);
     if (importMode === 'gtm_router') setOriginBucket('linkedin_post_engager');
+    const standardSample =
+      objectSlug === 'company' || objectSlug === 'person' || objectSlug === 'deal'
+        ? SAMPLE_CSV_BY_OBJECT[objectSlug]
+        : dedupKey && dedupKey !== 'name'
+          ? `name,${dedupKey}\nSample ${formatHumanLabel(objectSlug)} 1,${objectSlug.toUpperCase()}-001\nSample ${formatHumanLabel(objectSlug)} 2,${objectSlug.toUpperCase()}-002`
+          : `name\nSample ${formatHumanLabel(objectSlug)} 1\nSample ${formatHumanLabel(objectSlug)} 2`;
     setCsvRaw(
       objectSlug === 'person' && importMode === 'gtm_router'
         ? SAMPLE_LINKEDIN_AUDIENCE_CSV
-        : SAMPLE_CSV_BY_OBJECT[objectSlug],
+        : standardSample,
     );
     setCustomMapping({});
   };
 
   const handleImport = async () => {
-    if (!access.canWrite() || submitted.current || !count) return;
+    if (!access.canWrite() || submitted.current || !count || missingCustomUniqueField || !dedupKey) return;
     submitted.current = true;
     const failed: ImportFailure[] = [];
     if (objectSlug === 'person' && importMode === 'gtm_router') {
@@ -176,6 +231,11 @@ export function CsvImportWizardDialog({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(payload),
           }).catch(() => null);
+          if (res?.status === 401) {
+            submitted.current = false;
+            setErrorMsg('Sign in required to route leads. Sign in and try again.');
+            return;
+          }
           const json = res?.ok
             ? ((await res.json().catch(() => null)) as {
                 ok?: boolean;
@@ -212,7 +272,7 @@ export function CsvImportWizardDialog({
     setErrorMsg(null);
     try {
       let res: Response;
-      if (source !== 'generic') {
+      if (preset) {
         const csvKey = objectSlug === 'company' ? 'companies_csv' : objectSlug === 'person' ? 'people_csv' : 'deals_csv';
         res = await fetch('/api/crm/import/migrate', {
           method: 'POST',
@@ -235,18 +295,26 @@ export function CsvImportWizardDialog({
         });
       }
 
-      const json = await res.json();
+      if (res.status === 401) {
+        submitted.current = false;
+        setErrorMsg('Sign in required to import records. Sign in and try again.');
+        return;
+      }
+
+      const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
       if (!res.ok || !json?.ok) {
-        setErrorMsg(json?.error?.message ?? 'Import unconfirmed. Check records before trying again.');
+        if (res.status >= 400 && res.status < 500) submitted.current = false;
+        const apiError = (json?.error as { message?: string } | undefined)?.message;
+        setErrorMsg(apiError ?? `Import request failed (${res.status}). Check records before trying again.`);
         return;
       }
       if (preset) {
-        const total = json.imported?.[objectSlug === 'company' ? 'companies' : objectSlug === 'person' ? 'people' : 'deals'];
-        if (typeof total !== 'number') throw new Error();
-        finish(`Imported ${total} records from ${parsed.rows.length} rows. ${(json.warnings ?? []).join(' ')}`);
+        const summary = formatMigrateImportSummary(json.imported, objectSlug, parsed.rows.length, json.warnings);
+        if (!summary) throw new Error();
+        finish(summary);
       } else {
         if (typeof json.processedRows !== 'number' || typeof json.failedRows !== 'number') throw new Error();
-        for (const [index, , reason] of parsePreviewCsv(json.errorCsv ?? '').rows) {
+        for (const [index, , reason] of parsePreviewCsv(String(json.errorCsv ?? '')).rows) {
           failed.push({ row: submittedRows[Number(index) - 1] ?? Number(index), reason: reason || 'Rejected' });
         }
         const rejected = json.failedRows + skipped.length;
@@ -262,13 +330,18 @@ export function CsvImportWizardDialog({
 
   const issues = result ? failures : skipped;
   const reasons = new Map(skipped.map(issue => [issue.row, issue.reason]));
-  const nameColumn = parsed.headers.findIndex(header => effectiveMapping[header] === (objectSlug === 'company'
-    ? 'name' : objectSlug === 'deal' ? 'title' : 'first_name'));
+  const nameColumn = parsed.headers.findIndex(header => effectiveMapping[header] === (objectSlug === 'deal'
+    ? 'title' : objectSlug === 'person' ? 'first_name' : 'name'));
   const lastNameColumn = objectSlug === 'person'
     ? parsed.headers.findIndex(header => effectiveMapping[header] === 'last_name') : -1;
   const ambiguous = !preset && (new Set(normalized.mappedColumns).size !== normalized.mappedColumns.length ||
     new Set(parsed.headers).size !== parsed.headers.length);
-  const nextDisabled = !parsed.rows.length || (gtmBatch !== null && !originBucket) || (step === 2 && (!count || ambiguous));
+  const missingMappedKey = !preset && !gtmBatch && keyIndex === -1;
+  const nextDisabled =
+    missingCustomUniqueField ||
+    !parsed.rows.length ||
+    (gtmBatch !== null && !originBucket) ||
+    (step === 2 && (!count || ambiguous || missingMappedKey));
   const back = <Button variant="secondary" onClick={() => setStep(step - 1)}>Back</Button>;
   const next = <Button variant="ink" disabled={nextDisabled} onClick={() => setStep(step + 1)}>Next</Button>;
   const cancel = <Button variant="secondary" disabled={importing} onClick={close}>
@@ -319,7 +392,7 @@ export function CsvImportWizardDialog({
                 onValueChange={setOriginBucket}
               />
             </div>
-          ) : (
+          ) : isStandardObject ? (
             <div className="crm-form-field">
               <label htmlFor="csv-source" className="crm-form-label">Where the file comes from</label>
               <SelectField
@@ -330,6 +403,22 @@ export function CsvImportWizardDialog({
                 onValueChange={(val) => setSource(val as CsvImportSource)}
               />
               <small>HubSpot, Salesforce and Folk exports have their own matching.</small>
+            </div>
+          ) : missingCustomUniqueField ? (
+            <div className="crm-gate-callout" role="alert">
+              CSV import for {plural} requires a unique field to match records. Add a unique field in Studio (Settings → Fields and objects) before importing.
+            </div>
+          ) : (
+            <div className="crm-form-field">
+              <label htmlFor="csv-unique-field" className="crm-form-label">Unique field for matching</label>
+              <CrmSelect
+                id="csv-unique-field"
+                ariaLabel="Unique field for matching"
+                value={dedupKey ?? ''}
+                options={uniqueFieldOptions}
+                onChange={setSelectedUniqueField}
+              />
+              <small>Rows with the same value in this unique field update existing {plural} instead of creating duplicates.</small>
             </div>
           )}
           <div className="crm-csv-drop" onDragOver={event => event.preventDefault()} onDrop={event => {
@@ -409,6 +498,9 @@ export function CsvImportWizardDialog({
               {gtmBatch ? ' Only the first 100 different contacts are routed. Their source is saved once. This can queue drafts.' :
                 normalized.duplicateKeyCount ? ' Repeated keys in this file: ' + normalized.duplicateKeyCount + '.' : ''}</p>}
           {ambiguous && <p role="alert">Use different column names and map each field once.</p>}
+          {step === 2 && missingMappedKey && (
+            <p role="alert">Map a CSV column to {keyName} before continuing.</p>
+          )}
           {step === 2 && !preset && <>
 
               <div className="crm-table-wrap">
@@ -434,8 +526,8 @@ export function CsvImportWizardDialog({
           {step === 3 && !preset && <>
             <div className="crm-table-wrap">
               <table className="crm-table crm-import-check">
-                <thead><tr><th>Row</th><th>{objectSlug === 'company' ? 'Company' : objectSlug === 'person' ? 'Person' : 'Deal'}</th>
-                  {objectSlug !== 'deal' && <th>{objectSlug === 'company' ? 'Website' : 'Email'}</th>}<th>Result</th></tr></thead>
+                <thead><tr><th>Row</th><th>{objectSlug === 'company' ? 'Company' : objectSlug === 'person' ? 'Person' : objectSlug === 'deal' ? 'Deal' : formatHumanLabel(objectSlug)}</th>
+                  {(objectSlug === 'company' || objectSlug === 'person') && <th>{objectSlug === 'company' ? 'Website' : 'Email'}</th>}<th>Result</th></tr></thead>
                 <tbody>{parsed.rows.map((row, index) => {
                   const reason = reasons.get(index + 1);
                   return <tr key={index}><td>{index + 1}</td>
@@ -455,7 +547,7 @@ export function CsvImportWizardDialog({
                       })}</dl>
                     </PopoverContent>
                     </Popover></td>
-                    {objectSlug !== 'deal' && <td>{row[keyIndex] || '—'}</td>}
+                    {(objectSlug === 'company' || objectSlug === 'person') && <td>{row[keyIndex] || '—'}</td>}
                     <td><span className="crm-state" data-tone={reason ? "warn" : "ok"}>{reason ?? 'Ready'}</span></td></tr>;
                 })}</tbody>
               </table>
@@ -474,7 +566,7 @@ export function CsvImportWizardDialog({
           </div>
           {issues.length > 0 && <div className="crm-table-wrap">
             <table className="crm-table" aria-label="Rows to check">
-              <thead><tr><th scope="col">Row</th><th scope="col">{objectSlug === 'company' ? 'Company' : objectSlug === 'person' ? 'Person' : 'Deal'}</th>
+              <thead><tr><th scope="col">Row</th><th scope="col">{objectSlug === 'company' ? 'Company' : objectSlug === 'person' ? 'Person' : objectSlug === 'deal' ? 'Deal' : formatHumanLabel(objectSlug)}</th>
                 <th scope="col">Reason</th></tr></thead>
               <tbody>{issues.map(({row, reason}, index) => {
                 const source = parsed.rows[row - 1];
@@ -493,7 +585,7 @@ export function CsvImportWizardDialog({
           }}>Import another file</Button>}
           {step === 1 && next}
           {!submitted.current && step === 3 && <>{back}
-            <Button variant="ink" disabled={access.paused || !count || ambiguous} onClick={handleImport}>{gtmBatch ? `Route ${count} ${count === 1 ? 'lead' : 'leads'}` : `Import ${count} ${count === 1 ? 'row' : 'rows'}`}</Button>
+            <Button variant="ink" disabled={access.paused || !count || ambiguous || missingCustomUniqueField || missingMappedKey} onClick={handleImport}>{gtmBatch ? `Route ${count} ${count === 1 ? 'lead' : 'leads'}` : `Import ${count} ${count === 1 ? 'row' : 'rows'}`}</Button>
           </>}
           {!result && step !== 2 && cancel}
           {importing && <span role="status">Importing…</span>}

@@ -1,4 +1,5 @@
 import { DEMO_ADDITIONAL_THREADS, DEMO_DEALS, DEMO_METADATA, DEMO_PEOPLE, getDemoPipelineBoard } from './demo-data';
+import { getCurrentQuarter } from './quarters';
 
 export function getPreviewGovernanceBootstrap() {
   const now = Date.now();
@@ -314,7 +315,7 @@ export function getPreviewCatalogBootstrap() {
   };
 }
 
-export function getPreviewReportsBootstrap(quarter = '2026-Q4') {
+export function getPreviewReportsBootstrap(quarter = getCurrentQuarter()) {
   const board = getDemoPipelineBoard();
   const dealsWon = 5;
   const dealsLost = 2;

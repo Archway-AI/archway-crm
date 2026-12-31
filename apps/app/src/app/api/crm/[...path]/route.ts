@@ -34,6 +34,7 @@ import {
   getPreviewReportsBootstrap,
 } from '@/lib/preview-bootstraps';
 import { formatCurrencyCents, formatHumanLabel, recordDisplayTitle } from '@/lib/format';
+import { getCurrentQuarter } from '@/lib/quarters';
 
 export const dynamic = 'force-dynamic';
 
@@ -120,7 +121,16 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       authHeaders['x-archway-channel'] = 'in_app';
     }
 
-    const isSseStream = joined === 'events/stream' && req.method === 'GET';
+    const isSseStream =
+      (joined === 'events/stream' && req.method === 'GET') ||
+      (joined === 'agent/ask/stream' && req.method === 'POST');
+    const forwardedHeaders: Record<string, string> = {};
+    for (const headerName of ['idempotency-key', 'x-idempotency-key', 'if-match'] as const) {
+      const value = req.headers.get(headerName);
+      if (value && value.trim()) {
+        forwardedHeaders[headerName] = value.trim();
+      }
+    }
     try {
       const qs = req.nextUrl.search;
       const upstream = await fetch(`${baseUrl}/v1/${joined}${qs}`, {
@@ -130,12 +140,20 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         signal: isSseStream ? req.signal : undefined,
         headers: {
           ...(isSseStream
-            ? { accept: 'text/event-stream' }
+            ? {
+                accept: 'text/event-stream',
+                ...(req.method === 'POST' ? { 'content-type': 'application/json' } : {}),
+              }
             : { 'content-type': 'application/json' }),
+          ...forwardedHeaders,
           ...authHeaders,
         },
       });
-      if (isSseStream && upstream.ok && upstream.body) {
+      if (
+        (isSseStream || upstream.headers.get('content-type')?.includes('text/event-stream')) &&
+        upstream.ok &&
+        upstream.body
+      ) {
         return new Response(upstream.body, {
           status: upstream.status,
           headers: {
@@ -778,6 +796,17 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     );
   }
 
+  const removeListEntryMatch = joined.match(/^lists\/([^/]+)\/entries\/([^/]+)$/);
+  if (removeListEntryMatch && req.method === 'DELETE') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      removed: true,
+      list_slug: removeListEntryMatch[1],
+      record_id: removeListEntryMatch[2],
+    });
+  }
+
   if (joined === 'views' && req.method === 'GET') {
     const objSlug = req.nextUrl.searchParams.get('object_slug');
     const views = (DEMO_METADATA.views ?? []).filter((v) => !objSlug || v.object_slug === objSlug);
@@ -1119,6 +1148,76 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
+  if (joined === 'config' && req.method === 'GET') {
+    const previewPack = {
+      schema: 'archway.crm.config.v1',
+      schema_version: '1',
+      resources: {
+        objects: DEMO_METADATA.objects.map((o) => ({
+          slug: o.slug,
+          singular_name: o.singular_name,
+          plural_name: o.plural_name,
+          kind: o.kind,
+          fields: (o.fields ?? []).map((f) => ({
+            slug: f.slug,
+            label: f.label,
+            field_type: f.field_type,
+            is_required: Boolean(f.is_required),
+            is_unique: Boolean(f.is_unique),
+            is_indexed: Boolean(f.is_indexed),
+            pii_class: 'none',
+          })),
+          validation_rules: [],
+        })),
+        relations: DEMO_METADATA.relations.map((r) => ({
+          slug: r.slug,
+          source_object: r.source_object_slug,
+          target_object: r.target_object_slug,
+          cardinality: r.cardinality,
+          roles: r.role_enum_json,
+        })),
+        pipelines: DEMO_METADATA.pipelines.map((p) => ({
+          slug: p.slug,
+          name: p.name,
+          is_default: Boolean(p.is_default),
+          stages: p.stages.map((s) => ({
+            slug: s.slug,
+            name: s.name,
+            position: s.position,
+            probability_bps: s.probability_bps,
+            stage_category: s.stage_category,
+            ...(s.rotting_days != null ? { rotting_days: s.rotting_days } : {}),
+            ...(s.stage_gate_json && Object.keys(s.stage_gate_json).length > 0 ? { stage_gate: s.stage_gate_json } : {}),
+          })),
+        })),
+        views: DEMO_METADATA.views.map((v) => ({
+          slug: String(v.slug),
+          name: String(v.name),
+          object_slug: String(v.object_slug),
+          view_type: String(v.view_type ?? 'table'),
+          ...(v.filter_ast_json ? { filter_ast: v.filter_ast_json } : {}),
+          visibility: String(v.visibility ?? 'workspace'),
+        })),
+        lists: DEMO_METADATA.lists.map((l) => ({
+          slug: l.slug,
+          name: l.name,
+          target_object: l.target_object_slug,
+        })),
+        teams: [],
+        mail_transports: [],
+      },
+    };
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      config: {
+        revision: 'cfg_preview',
+        content_sha256: `sha256:${'0'.repeat(64)}`,
+        pack: previewPack,
+      },
+    });
+  }
+
   if (joined === 'config' && req.method === 'PUT') {
     return NextResponse.json({
       ok: true,
@@ -1126,6 +1225,21 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       applied: true,
       planHash: `sha256:preview_${Date.now().toString(16)}`,
     });
+  }
+
+  const mailboxSendMatch = joined.match(/^mailboxes\/([^/]+)\/send$/);
+  if (mailboxSendMatch && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        mailbox_id: mailboxSendMatch[1],
+        to_email: String(parsedBody.to_email ?? ''),
+        subject: String(parsedBody.subject ?? ''),
+        external_message_id: `l1_preview_${Date.now()}`,
+      },
+      { status: 201 },
+    );
   }
 
   const composeEmailMatch = joined.match(/^objects\/([a-z0-9_]+)\/records\/([^/]+)\/compose-email$/);
@@ -1192,7 +1306,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'forecast' && req.method === 'GET') {
-    const q = req.nextUrl.searchParams.get('quarter') || '2026-Q4';
+    const q = req.nextUrl.searchParams.get('quarter') || getCurrentQuarter();
     return NextResponse.json({
       ok: true,
       previewMode: true,
@@ -2477,17 +2591,17 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'reports/bootstrap' && req.method === 'GET') {
-    const q = req.nextUrl.searchParams.get('quarter') || '2026-Q4';
+    const q = req.nextUrl.searchParams.get('quarter') || getCurrentQuarter();
     return NextResponse.json(getPreviewReportsBootstrap(q));
   }
 
   if (joined === 'analytics/origin-buckets' && req.method === 'GET') {
-    const boot = getPreviewReportsBootstrap('2026-Q4');
+    const boot = getPreviewReportsBootstrap(getCurrentQuarter());
     return NextResponse.json({ ok: true, previewMode: true, origin_buckets: boot.origin_buckets });
   }
 
   if (joined === 'analytics/revival-radar' && req.method === 'GET') {
-    const boot = getPreviewReportsBootstrap('2026-Q4');
+    const boot = getPreviewReportsBootstrap(getCurrentQuarter());
     return NextResponse.json({ ok: true, previewMode: true, revival_radar: boot.revival_radar });
   }
 
@@ -2498,7 +2612,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'reports/executive-digest' && req.method === 'POST') {
-    const quarter = typeof parsedBody.quarter === 'string' ? parsedBody.quarter : '2026-Q4';
+    const quarter = typeof parsedBody.quarter === 'string' ? parsedBody.quarter : getCurrentQuarter();
     const { measures, origin_buckets, revival_radar, threading_gaps } = getPreviewReportsBootstrap(quarter);
     const headline = `${quarter} · ${revival_radar.counts.ready_now} deals ready for follow-up`;
     return NextResponse.json({
@@ -2523,7 +2637,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'reports/evidence-drop' && req.method === 'POST') {
-    const q = typeof parsedBody.quarter === 'string' && parsedBody.quarter.trim() ? parsedBody.quarter.trim() : '2026-Q4';
+    const q = typeof parsedBody.quarter === 'string' && parsedBody.quarter.trim() ? parsedBody.quarter.trim() : getCurrentQuarter();
     return NextResponse.json({
       ok: true,
       previewMode: true,

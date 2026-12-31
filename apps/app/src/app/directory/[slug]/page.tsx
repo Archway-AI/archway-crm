@@ -66,7 +66,7 @@ export default async function DirectorySlugPage({
       return fetchDirectoryRecords(slug, filter, sort).then(result => ({...result, error:'', retryAfter: null})).catch(error => {
         if (!(error instanceof ReadFailure)) throw error;
         return {
-          rows: [], hasMore: false, source: 'live' as const,
+          rows: [], hasMore: false, nextCursor: null, source: 'live' as const,
           retryAfter: error.status === 429 ? error.retryAfter ?? '60' : null,
           error: error.status === 429 ? '' : [401,403].includes(error.status) ? 'You don’t have access to these records.' : 'Could not load these records.',
         };
@@ -87,7 +87,7 @@ export default async function DirectorySlugPage({
       recordsRes = await loadRecords(parsed.filter, parsed.sort);
     }
 
-    const { rows, source, hasMore, error } = recordsRes;
+    const { rows, source, hasMore, nextCursor, error } = recordsRes;
     const result = await rights;
     if (!result.ok && [401, 403].includes(result.status)) throw new ReadFailure(result.status);
     const policy = result.ok ? result.data.policy : undefined;
@@ -110,6 +110,7 @@ export default async function DirectorySlugPage({
         initialFilterAst={parsed.filter}
         initialSort={parsed.sort}
         initialHasMore={hasMore}
+        initialNextCursor={nextCursor}
         canCreate={canCreate}
         initialReadError={error}
         initialRetryAfter={recordsRes.retryAfter}

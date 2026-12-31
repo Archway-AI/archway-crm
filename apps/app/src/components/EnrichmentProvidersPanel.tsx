@@ -49,28 +49,28 @@ const PROVIDER_META: Record<
     hint: 'B2B organization & contact firmographics via API key reference.',
     needsCredential: true,
     needsEndpoint: false,
-    credentialPlaceholder: 'env:APOLLO_API_KEY or connect:apollo/api',
+    credentialPlaceholder: 'env:CRM_ENRICH_APOLLO_API_KEY or connect:apollo/api',
   },
   pdl: {
     label: 'People Data Labs',
     hint: 'Person role history, social profiles, and company headcount bands.',
     needsCredential: true,
     needsEndpoint: false,
-    credentialPlaceholder: 'env:PDL_API_KEY',
+    credentialPlaceholder: 'env:CRM_ENRICH_PDL_API_KEY',
   },
   clearbit: {
     label: 'Clearbit',
     hint: 'Domain resolution, funding stage, HQ region, and brand logos.',
     needsCredential: true,
     needsEndpoint: false,
-    credentialPlaceholder: 'env:CLEARBIT_API_KEY',
+    credentialPlaceholder: 'env:CRM_ENRICH_CLEARBIT_API_KEY',
   },
   webhook: {
     label: 'Your own service',
     hint: 'Customer HTTPS enrichment service with optional bearer credential reference.',
     needsCredential: true,
     needsEndpoint: true,
-    credentialPlaceholder: 'env:CUSTOM_ENRICH_TOKEN (optional)',
+    credentialPlaceholder: 'env:CRM_ENRICH_CUSTOM_TOKEN (optional)',
   },
   live_domain: {
     label: 'Company website',
@@ -253,7 +253,10 @@ export function validateEnrichmentDraft(draft: EnrichmentPolicyDraft): string | 
     const meta = PROVIDER_META[slug];
     const ref = cfg.credential_ref.trim();
     if (ref && !SECRET_REF_RE.test(ref)) {
-      return `${meta.label}: credential reference must match env:NAME or connect:profile/binding. Never paste a raw API key.`;
+      return `${meta.label}: credential reference must match env:CRM_ENRICH_* or connect:profile/binding. Never paste a raw API key.`;
+    }
+    if (ref.startsWith('env:') && !ref.startsWith('env:CRM_ENRICH_')) {
+      return `${meta.label}: environment variable references must start with env:CRM_ENRICH_ (for example env:CRM_ENRICH_APOLLO_API_KEY).`;
     }
     if (meta.needsEndpoint) {
       const endpoint = cfg.endpoint_url.trim();
