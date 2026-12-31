@@ -135,6 +135,35 @@ describe('Wave 14 Live Postgres 18 FORCE RLS E2E: v2.3.0 Dual-Mode KB/Skills, Us
     assert.ok(!latest.talking_points_json.includes(correction));
   });
 
+  it('keeps the original company and feedback when a booking is reused on another company', async () => {
+    const { record: a } = await prepRequest('POST', 'objects/company/records', { name: 'Alder' }, 201);
+    const { record: b } = await prepRequest('POST', 'objects/company/records', { name: 'Willow' }, 201);
+    const booking = { object_slug: 'company', record_id: a.id, booking_id: crypto.randomUUID() };
+    const { prep } = await prepRequest('POST', 'meetings/prep', booking, 201);
+    const correction = 'Alder needs a June shipment.';
+    await prepRequest('PATCH', 'meetings/prep/' + prep.id + '/correction', { correction });
+    const { error } = await prepRequest('POST', 'meetings/prep', { ...booking, record_id: b.id }, 409);
+    assert.equal(error.code, 'MEETING_PREP_RECORD_CONFLICT');
+    const { prep: again } = await prepRequest('POST', 'meetings/prep', { ...booking, title: 'June order' }, 201);
+    assert.equal(again.id, prep.id);
+    assert.equal(again.user_corrections_json[0].text, correction);
+    assert.ok(again.brief_markdown.includes(correction));
+    const { prep: other } = await prepRequest('POST', 'meetings/prep', { object_slug: 'company', record_id: b.id }, 201);
+    assert.ok(!other.brief_markdown.includes(correction));
+  });
+
+  it('does not move a brief by ID when its object type changes', async () => {
+    const actor = { orgId: ORG_A, actorId: 'admin_a', actorKind: 'person', sourceKind: 'ui', role: 'admin' };
+    const input = { object_slug: 'deal', record_id: crypto.randomUUID(), title: 'Order', brief_markdown: 'Initial' };
+    const { id } = await v23.upsertMeetingPrep(actor, input);
+    await assert.rejects(v23.upsertMeetingPrep(actor, { ...input, id, object_slug: 'company' }), {
+      status: 409, code: 'MEETING_PREP_RECORD_CONFLICT',
+    });
+    const updated = await v23.upsertMeetingPrep(actor, { ...input, id, brief_markdown: 'Revised' });
+    assert.equal(updated.id, id);
+    assert.equal(updated.brief_markdown, 'Revised');
+  });
+
   it('proves all 9 v2.3.0 capabilities end-to-end under live Postgres 18 FORCE RLS', async () => {
     // Seed Company, Person, Deal in ORG_A
     const company = (
