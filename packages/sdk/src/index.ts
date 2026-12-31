@@ -89,7 +89,8 @@ export function createCrmClient(cfg: CrmClientConfig) {
     opts: { body?: unknown; idempotencyKey?: string; skipAuth?: boolean; expectText?: boolean } = {},
   ): Promise<T> => {
     const isWrite = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
-    const idemKey = opts.idempotencyKey ?? (isWrite && path !== '/v1/mcp' ? randomUUID() : undefined);
+    const isMcp = path === '/v1/mcp';
+    const idemKey = opts.idempotencyKey ?? (isWrite && !isMcp ? randomUUID() : undefined);
 
     let attempt = 0;
     while (true) {
@@ -119,7 +120,8 @@ export function createCrmClient(cfg: CrmClientConfig) {
         };
       }
 
-      if ((res.status === 429 || res.status >= 502) && attempt < maxRetries) {
+      const retryable = res.status === 429 || (!isMcp && [502, 503, 504].includes(res.status));
+      if (retryable && attempt < maxRetries) {
         attempt += 1;
         await new Promise((r) => setTimeout(r, 150 * attempt));
         continue;
