@@ -91,7 +91,7 @@ const EXPANSION_HINT_RE = /\b(expand|expansion|upsell|upgrade|add-?on|seats|tier
 
 type Amount =
   | { cents: number; currency: string | null }
-  | { cents: null; currency: null; reason: 'Multiple currencies' | 'Currency unavailable' | 'Incomplete company or deal data' };
+  | { cents: null; currency: null; reason: 'Multiple currencies' | 'Currency unavailable' | 'Incomplete company or deal data' | 'Ambiguous renewal amount' };
 
 const empty: Amount = { cents: 0, currency: null };
 
@@ -160,7 +160,7 @@ export function computeRenewalRadar(input: {
   // Group deals by company so we never double-count ARR and can detect active renewal / expansion motions
   const wonArrByCompany = new Map<string, Amount>();
   const latestWonDealByCompany = new Map<string, RenewalRadarDealInput>();
-  const openRenewalDealByCompany = new Map<string, { deal: RenewalRadarDealInput; dueDay: number; pipeline: Amount }>();
+  const openRenewalDealByCompany = new Map<string, { deal: RenewalRadarDealInput; dueDay: number; pipeline: Amount; multiple: boolean }>();
   const customerCompanyIds = new Set<string>();
 
   const incompleteReason = input.source_incomplete
@@ -234,7 +234,7 @@ export function computeRenewalRadar(input: {
         const dueDay = Math.abs(days) <= 90 ? days : Infinity;
         const selected = !existing || dueDay < existing.dueDay || (dueDay === existing.dueDay && d.id < existing.deal.id)
           ? { deal: d, dueDay } : existing;
-        openRenewalDealByCompany.set(d.company_id, { ...selected, pipeline });
+        openRenewalDealByCompany.set(d.company_id, { ...selected, pipeline, multiple: Boolean(existing) });
       }
     } else if (isExpansion || (d.company_id && customerCompanyIds.has(d.company_id))) {
       openExpansions += 1;
@@ -254,9 +254,8 @@ export function computeRenewalRadar(input: {
     const latestWon = latestWonDealByCompany.get(c.id) ?? null;
     const cf = c.custom_fields ?? {};
 
-    let renewalDate: Date | null =
-      parseIsoDateOnly(cf.renewal_date ?? cf.contract_renewal_date ?? cf.next_renewal_date) ??
-      (openRenewal ? parseIsoDateOnly(openRenewal.close_date) : null);
+    const companyDate = parseIsoDateOnly(cf.renewal_date ?? cf.contract_renewal_date ?? cf.next_renewal_date);
+    let renewalDate = companyDate ?? parseIsoDateOnly(openRenewal?.close_date);
 
     if (!renewalDate && latestWon) {
       const wonDate = parseIsoDateOnly(latestWon.close_date) ?? parseIsoDateOnly(latestWon.updated_at);
@@ -271,8 +270,12 @@ export function computeRenewalRadar(input: {
 
     let arrValue = companyArr;
     if (companyArr.cents === 0) {
-      if (!open || !Number.isFinite(open.dueDay) || open.pipeline.cents === 0) continue;
-      arrValue = open.pipeline.cents === null ? open.pipeline : recurringAmount(open.deal);
+      if (!companyDate && (!open || !Number.isFinite(open.dueDay) || open.pipeline.cents === 0)) continue;
+      if (!open || (open.multiple && !Number.isFinite(open.dueDay))) {
+        arrValue = { cents: null, currency: null, reason: 'Ambiguous renewal amount' };
+      } else {
+        arrValue = open.pipeline.cents === null ? open.pipeline : recurringAmount(open.deal);
+      }
     }
 
     const window: UpcomingRenewalItem['window'] =
