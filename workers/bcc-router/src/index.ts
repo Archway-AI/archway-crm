@@ -1,3 +1,7 @@
+import { decodeRfc2047Header, parseRawMimeMessage } from './mime.ts';
+
+export { decodeRfc2047Header, parseRawMimeMessage } from './mime.ts';
+
 export interface Env {
   CRM_API_URL: string;
   BCC_FORWARD_BEARER_TOKEN?: string;
@@ -32,25 +36,17 @@ export interface ParsedReplyPayload {
   occurred_at: string;
 }
 
+const PERMANENT_REJECT_STATUSES = new Set([400, 401, 403, 422]);
+
 export function extractEmailAddresses(headerValue: string | null): string[] {
   if (!headerValue) return [];
-  const matches = headerValue.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) ?? [];
+  const decoded = decodeRfc2047Header(headerValue);
+  const matches = decoded.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) ?? [];
   return Array.from(new Set(matches.map((m) => m.toLowerCase())));
 }
 
-export function extractPlainTextFromRawMime(rawEmail: string): string {
-  const splitIdx = rawEmail.search(/\r?\n\r?\n/);
-  if (splitIdx < 0) return rawEmail.trim().slice(0, 16_000);
-  const body = rawEmail.slice(splitIdx).trim();
-
-  const cleaned = body
-    .replace(/^--[^\r\n]+$/gm, '')
-    .replace(/^Content-(?:Type|Transfer-Encoding|Disposition):[^\r\n]*$/gim, '')
-    .replace(/=\r?\n/g, '')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
-  return cleaned.slice(0, 16_000);
+export function extractPlainTextFromRawMime(rawEmail: string | Uint8Array): string {
+  return parseRawMimeMessage(rawEmail).text;
 }
 
 export function buildInboundBccPayload(input: {
@@ -58,15 +54,20 @@ export function buildInboundBccPayload(input: {
   envelopeFrom: string;
   headers: Headers;
   rawText: string;
+  rawBytes?: Uint8Array;
 }): ParsedBccPayload {
-  const toHeader = input.headers.get('to');
-  const ccHeader = input.headers.get('cc');
-  const subject = (input.headers.get('subject') ?? '(No subject)').trim();
-  const rawMsgId = (input.headers.get('message-id') ?? '').replace(/[<>]/g, '').trim();
+  const parsed = parseRawMimeMessage(input.rawBytes ?? input.rawText, { fallbackHeaders: input.headers });
+  const toHeader = input.headers.get('to') ?? parsed.headers.get('to') ?? null;
+  const ccHeader = input.headers.get('cc') ?? parsed.headers.get('cc') ?? null;
+  const rawSubject = input.headers.get('subject') ?? parsed.headers.get('subject') ?? '';
+  const subject = decodeRfc2047Header(rawSubject).trim() || '(No subject)';
+  const rawMsgId = (input.headers.get('message-id') ?? parsed.headers.get('message-id') ?? '')
+    .replace(/[<>]/g, '')
+    .trim();
   const toList = [...extractEmailAddresses(toHeader), ...extractEmailAddresses(ccHeader)].filter(
     (addr) => addr !== input.envelopeTo.toLowerCase(),
   );
-  const fromEmails = extractEmailAddresses(input.headers.get('from'));
+  const fromEmails = extractEmailAddresses(input.headers.get('from') ?? parsed.headers.get('from') ?? null);
   const fromEmail = fromEmails[0] ?? input.envelopeFrom.toLowerCase();
 
   return {
@@ -75,12 +76,12 @@ export function buildInboundBccPayload(input: {
     from_email: fromEmail,
     to_emails: toList.length > 0 ? toList : [fromEmail],
     subject,
-    body_text: extractPlainTextFromRawMime(input.rawText),
+    body_text: parsed.text,
     occurred_at: new Date().toISOString(),
   };
 }
 
-async function readStreamUtf8(stream: ReadableStream<Uint8Array>, maxBytes = 256_000): Promise<string> {
+async function readStreamBytes(stream: ReadableStream<Uint8Array>, maxBytes = 256_000): Promise<Uint8Array> {
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -104,7 +105,7 @@ async function readStreamUtf8(stream: ReadableStream<Uint8Array>, maxBytes = 256
     merged.set(c, offset);
     offset += c.byteLength;
   }
-  return new TextDecoder('utf-8', { fatal: false }).decode(merged);
+  return merged;
 }
 
 export function buildInboundReplyPayload(input: {
@@ -112,6 +113,7 @@ export function buildInboundReplyPayload(input: {
   envelopeFrom: string;
   headers: Headers;
   rawText: string;
+  rawBytes?: Uint8Array;
 }): ParsedReplyPayload {
   const bcc = buildInboundBccPayload(input);
   return {
@@ -123,6 +125,20 @@ export function buildInboundReplyPayload(input: {
     body_text: bcc.body_text,
     occurred_at: bcc.occurred_at,
   };
+}
+
+function permanentRejectReason(status: number, isReply: boolean): string {
+  const routeLabel = isReply ? 'Reply-To' : 'BCC';
+  if (status === 401) {
+    return isReply ? 'Invalid signed Reply-To address signature' : 'Invalid signed BCC address signature';
+  }
+  if (status === 403) {
+    return `Archway CRM rejected inbound ${routeLabel} message (forbidden)`;
+  }
+  if (status === 400 || status === 422) {
+    return `Archway CRM rejected malformed inbound ${routeLabel} message (HTTP ${status})`;
+  }
+  return `Archway CRM rejected inbound ${routeLabel} message (HTTP ${status})`;
 }
 
 export async function handleEmailEvent(
@@ -138,7 +154,8 @@ export async function handleEmailEvent(
     return { forwarded: false, status: 400 };
   }
 
-  const rawText = await readStreamUtf8(message.raw);
+  const rawBytes = await readStreamBytes(message.raw);
+  const rawText = new TextDecoder('utf-8', { fatal: false }).decode(rawBytes);
   const apiUrl = env.CRM_API_URL.replace(/\/+$/, '');
   const endpoint = isReply ? '/v1/mail/inbound/reply' : '/v1/mail/inbound/bcc';
   const payload = isReply
@@ -147,29 +164,48 @@ export async function handleEmailEvent(
         envelopeFrom: message.from,
         headers: message.headers,
         rawText,
+        rawBytes,
       })
     : buildInboundBccPayload({
         envelopeTo: message.to,
         envelopeFrom: message.from,
         headers: message.headers,
         rawText,
+        rawBytes,
       });
 
   const forwardSecret = env.BCC_FORWARD_BEARER_TOKEN?.trim() || env.CRM_BCC_FORWARD_SECRET?.trim();
-  const resp = await fetchImpl(`${apiUrl}${endpoint}`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'user-agent': 'Archway-CRM-CF-Inbound-Router/1.2.1',
-      ...(forwardSecret ? { authorization: `Bearer ${forwardSecret}` } : {}),
-    },
-    body: JSON.stringify(payload),
-  });
-
-  if (!resp.ok && resp.status === 401) {
-    message.setReject?.(isReply ? 'Invalid signed Reply-To address signature' : 'Invalid signed BCC address signature');
+  const route: 'bcc' | 'reply' = isReply ? 'reply' : 'bcc';
+  let resp: Response;
+  try {
+    resp = await fetchImpl(`${apiUrl}${endpoint}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'user-agent': 'Archway-CRM-CF-Inbound-Router/2.7.0',
+        ...(forwardSecret ? { authorization: `Bearer ${forwardSecret}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Transient CRM inbound forwarding network error for ${route}: ${detail}`, { cause: err });
   }
-  return { forwarded: resp.ok, status: resp.status, route: isReply ? 'reply' : 'bcc' };
+
+  if (resp.ok) {
+    return { forwarded: true, status: resp.status, route };
+  }
+
+  if (resp.status >= 500 || resp.status === 429 || resp.status === 408) {
+    throw new Error(`Transient CRM inbound forwarding failure for ${route}: HTTP ${resp.status}`);
+  }
+
+  if (PERMANENT_REJECT_STATUSES.has(resp.status) || (resp.status >= 400 && resp.status < 500)) {
+    message.setReject?.(permanentRejectReason(resp.status, isReply));
+    return { forwarded: false, status: resp.status, route };
+  }
+
+  throw new Error(`Unexpected CRM inbound forwarding response for ${route}: HTTP ${resp.status}`);
 }
 
 export function handleFetchRequest(request: Request, env: Env): Response {
