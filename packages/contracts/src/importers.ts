@@ -24,6 +24,11 @@ export type StageMatchKind =
   | 'ambiguous_rejected'
   | 'unmapped';
 
+export type MigrationCurrencyConflictCode =
+  | 'CURRENCY_CONFLICT'
+  | 'UNRECOGNIZED_CURRENCY_COLUMN'
+  | 'INVALID_CURRENCY_CODE';
+
 export interface MigrationParseConflict {
   object: 'company' | 'person' | 'deal';
   reason:
@@ -34,6 +39,8 @@ export interface MigrationParseConflict {
     | 'unmapped_stage'
     | 'ambiguous_stage'
     | 'malformed_csv_row';
+  code?: MigrationCurrencyConflictCode;
+  currency_columns?: string[];
   incoming_title?: string;
   incoming_name?: string;
   incoming_email?: string;
@@ -1110,6 +1117,217 @@ function extractFirstEmail(raw: unknown): string | undefined {
   return extractAllEmails(raw)[0];
 }
 
+const COMMON_RECOGNIZED_CURRENCY_COLUMNS = [
+  'currency',
+  'currency_code',
+  'currency_iso_code',
+  'iso_currency_code',
+  'currencyisocode',
+  'amount_currency',
+  'amount_currency_code',
+] as const;
+
+export const DEAL_RECOGNIZED_CURRENCY_COLUMNS = [
+  ...COMMON_RECOGNIZED_CURRENCY_COLUMNS,
+  'deal_currency',
+  'deal_currency_code',
+  'hs_deal_currency_code',
+  'deal_currency_iso',
+  'deal_currency_iso_code',
+  'opportunity_currency',
+  'opportunity_currency_code',
+] as const;
+
+export const COMPANY_RECOGNIZED_CURRENCY_COLUMNS = [
+  ...COMMON_RECOGNIZED_CURRENCY_COLUMNS,
+  'company_currency',
+  'company_currency_code',
+  'hs_company_currency_code',
+  'company_currency_iso',
+  'company_currency_iso_code',
+  'account_currency',
+  'account_currency_code',
+] as const;
+
+const DEAL_RECOGNIZED_CURRENCY_SET = new Set<string>(DEAL_RECOGNIZED_CURRENCY_COLUMNS);
+const COMPANY_RECOGNIZED_CURRENCY_SET = new Set<string>(COMPANY_RECOGNIZED_CURRENCY_COLUMNS);
+
+const CURRENCY_BEARING_HEADER_RE =
+  /(?:^|_)(?:currency|currencies|ccy)(?:$|_)|(?:currency_?iso_?code|iso_?currency|currency_?code|curr_?code|iso_?curr)(?:$|_)/i;
+const NON_CURRENCY_VALUE_HEADER_RE =
+  /(?:^|_)(?:rate|rates|fx_rate|exchange_rate|multiplier|date|timestamp|updated_at|created_at|count|currency_symbol(?:s)?)(?:$|_)|(?:^|_)in_(?:company|home|base|reporting|local|workspace|account|org)_currency(?:$|_)|(?:^|_)amount_in_[a-z0-9_]*currency(?:$|_)/i;
+
+/**
+ * Returns true when a normalized CSV header looks like a currency-bearing column
+ * (e.g. `billing_ccy`, `custom_currency`, `iso_currency_field`) without matching
+ * non-currency fields such as `currency_exchange_rate`, `amount_in_company_currency`,
+ * `hs_amount_in_home_currency`, `currency_symbol`, `recurring_revenue`, or `current_stage`.
+ */
+export function isCurrencyBearingColumn(normalizedHeader: string): boolean {
+  const norm = normalizedHeader.trim().toLowerCase();
+  if (!norm) return false;
+  if (NON_CURRENCY_VALUE_HEADER_RE.test(norm)) return false;
+  return CURRENCY_BEARING_HEADER_RE.test(norm);
+}
+
+export interface MigrationCurrencyResolutionResult {
+  ok: boolean;
+  currency?: string;
+  conflict?: {
+    reason: 'invalid_currency' | 'currency_conflict';
+    code: MigrationCurrencyConflictCode;
+    incomingCurrency: string;
+    currencyColumns: string[];
+    message: string;
+  };
+  warnings: string[];
+}
+
+export function resolveMigrationRowCurrency(input: {
+  rawEntries: ReadonlyArray<{ rawHeader: string; normalizedHeader: string; value: unknown }>;
+  recognizedCurrencyColumns: ReadonlySet<string>;
+  hasMonetaryAmount: boolean;
+  source: string;
+  objectLabel: 'company' | 'deal';
+  recordLabel: string;
+}): MigrationCurrencyResolutionResult {
+  const warnings: string[] = [];
+  const recognizedEntries: Array<{ header: string; normalizedHeader: string; rawValue: string }> = [];
+  const unrecognizedEntries: Array<{ header: string; normalizedHeader: string; rawValue: string }> = [];
+
+  for (const entry of input.rawEntries) {
+    if (entry.value === undefined || entry.value === null) continue;
+    const rawValue = String(entry.value).trim();
+    if (!rawValue) continue;
+    const norm = entry.normalizedHeader.trim().toLowerCase();
+    if (!norm) continue;
+    if (input.recognizedCurrencyColumns.has(norm)) {
+      recognizedEntries.push({
+        header: entry.rawHeader || norm,
+        normalizedHeader: norm,
+        rawValue,
+      });
+    } else if (isCurrencyBearingColumn(norm)) {
+      unrecognizedEntries.push({
+        header: entry.rawHeader || norm,
+        normalizedHeader: norm,
+        rawValue,
+      });
+    }
+  }
+
+  const validRecognized: Array<{ header: string; normalizedHeader: string; currency: string }> = [];
+  for (const entry of recognizedEntries) {
+    const check = normalizeIsoCurrency(entry.rawValue);
+    if (!check.ok) {
+      const upper = entry.rawValue.toUpperCase();
+      const message = `${input.source}: quarantined ${input.objectLabel} "${input.recordLabel}" with invalid currency "${upper}" in column "${entry.header}" (skipped; not coerced to USD)`;
+      return {
+        ok: false,
+        conflict: {
+          reason: 'invalid_currency',
+          code: 'INVALID_CURRENCY_CODE',
+          incomingCurrency: upper,
+          currencyColumns: [entry.header],
+          message,
+        },
+        warnings,
+      };
+    }
+    if (check.currency) {
+      validRecognized.push({
+        header: entry.header,
+        normalizedHeader: entry.normalizedHeader,
+        currency: check.currency,
+      });
+    }
+  }
+
+  const distinctRecognized = new Map<string, string[]>();
+  for (const entry of validRecognized) {
+    const cols = distinctRecognized.get(entry.currency) ?? [];
+    cols.push(entry.header);
+    distinctRecognized.set(entry.currency, cols);
+  }
+
+  if (distinctRecognized.size > 1) {
+    const detail = validRecognized.map((e) => `${e.header}="${e.currency}"`).join(', ');
+    const message = `${input.source}: quarantined ${input.objectLabel} "${input.recordLabel}" due to conflicting currency columns (${detail}) (skipped; resolve currency conflict before importing)`;
+    return {
+      ok: false,
+      conflict: {
+        reason: 'currency_conflict',
+        code: 'CURRENCY_CONFLICT',
+        incomingCurrency: [...distinctRecognized.keys()].join(' / '),
+        currencyColumns: validRecognized.map((e) => e.header),
+        message,
+      },
+      warnings,
+    };
+  }
+
+  const resolvedCurrency = validRecognized[0]?.currency;
+
+  if (unrecognizedEntries.length > 0) {
+    if (!resolvedCurrency && input.hasMonetaryAmount) {
+      const detail = unrecognizedEntries.map((e) => `${e.header}="${e.rawValue}"`).join(', ');
+      const message = `${input.source}: quarantined ${input.objectLabel} "${input.recordLabel}" because unrecognized currency-bearing column(s) ${detail} appeared alongside a monetary amount (skipped; never silently defaulted to USD)`;
+      return {
+        ok: false,
+        conflict: {
+          reason: 'invalid_currency',
+          code: 'UNRECOGNIZED_CURRENCY_COLUMN',
+          incomingCurrency: unrecognizedEntries[0]!.rawValue.toUpperCase(),
+          currencyColumns: unrecognizedEntries.map((e) => e.header),
+          message,
+        },
+        warnings,
+      };
+    }
+
+    if (resolvedCurrency) {
+      const conflictingUnrecognized: Array<{ header: string; rawValue: string }> = [];
+      for (const entry of unrecognizedEntries) {
+        const checked = normalizeIsoCurrency(entry.rawValue);
+        if (!checked.ok || checked.currency !== resolvedCurrency) {
+          conflictingUnrecognized.push({ header: entry.header, rawValue: entry.rawValue });
+        } else {
+          warnings.push(
+            `${input.source}: unrecognized currency-bearing column "${entry.header}" matched resolved currency ${resolvedCurrency} on ${input.objectLabel} "${input.recordLabel}"`,
+          );
+        }
+      }
+      if (conflictingUnrecognized.length > 0) {
+        const detail = [
+          `${validRecognized[0]!.header}="${resolvedCurrency}"`,
+          ...conflictingUnrecognized.map((e) => `${e.header}="${e.rawValue}"`),
+        ].join(', ');
+        const message = `${input.source}: quarantined ${input.objectLabel} "${input.recordLabel}" because unrecognized currency-bearing column conflicts with recognized currency (${detail}) (skipped; never silently defaulted to USD)`;
+        return {
+          ok: false,
+          conflict: {
+            reason: 'currency_conflict',
+            code: 'UNRECOGNIZED_CURRENCY_COLUMN',
+            incomingCurrency: `${resolvedCurrency} / ${conflictingUnrecognized[0]!.rawValue.toUpperCase()}`,
+            currencyColumns: [
+              ...validRecognized.map((e) => e.header),
+              ...conflictingUnrecognized.map((e) => e.header),
+            ],
+            message,
+          },
+          warnings,
+        };
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    currency: resolvedCurrency,
+    warnings,
+  };
+}
+
 function firstNonEmpty(row: Record<string, unknown>, keys: readonly string[]): string {
   for (const key of keys) {
     const val = row[key];
@@ -1194,7 +1412,7 @@ export function parseIncumbentCrmExport(
       'annualrevenue', 'annual_revenue', 'estimated_annual_revenue',
       'estimated_arr', 'estimated_arr_usd',
       'arr', 'customer_arr', 'contracted_arr', 'arr_cents',
-      'currency', 'company_currency',
+      ...COMPANY_RECOGNIZED_CURRENCY_COLUMNS,
       'id', 'account_id', 'company_id', 'record_id', 'record_id_companies', 'record_id_company',
       'attio_id', 'apollo_id', 'apollo_account_id',
       'hubspot_company_id', 'salesforce_account_id', 'company_record_id', 'object_record_id', 'external_id', 'external_id__c',
@@ -1221,28 +1439,44 @@ export function parseIncumbentCrmExport(
       }
 
       const companyLabel = name || domain || extId;
-      const currencyRaw = firstNonEmpty(r, ['currency', 'company_currency']);
-      const currencyCheck = normalizeIsoCurrency(currencyRaw);
-      if (!currencyCheck.ok) {
-        const msg = `${source}: quarantined company "${companyLabel}" with invalid currency "${currencyRaw}" (skipped; not coerced to USD)`;
-        warnings.push(msg);
+      const annualRevPresent = firstPresentValue(r, ['annualrevenue', 'annual_revenue', 'estimated_annual_revenue']);
+      const estArrPresent = firstPresentValue(r, ['estimated_arr', 'estimated_arr_usd']);
+      const arrPresent = firstPresentValue(r, ['arr_cents', 'customer_arr', 'contracted_arr', 'arr']);
+      const companyRawEntries =
+        parsed.rawRows[rowIdx] && parsed.rawRows[rowIdx]!.length > 0
+          ? parsed.rawRows[rowIdx]!
+          : Object.entries(r).map(([k, v]) => ({ rawHeader: k, normalizedHeader: k, value: v }));
+      const companyCurrencyRes = resolveMigrationRowCurrency({
+        rawEntries: companyRawEntries,
+        recognizedCurrencyColumns: COMPANY_RECOGNIZED_CURRENCY_SET,
+        hasMonetaryAmount: Boolean(annualRevPresent || estArrPresent || arrPresent),
+        source,
+        objectLabel: 'company',
+        recordLabel: companyLabel,
+      });
+      for (const w of companyCurrencyRes.warnings) warnings.push(w);
+      if (!companyCurrencyRes.ok && companyCurrencyRes.conflict) {
+        const c = companyCurrencyRes.conflict;
+        warnings.push(c.message);
         conflicts.push({
           object: 'company',
-          reason: 'invalid_currency',
+          reason: c.reason,
+          code: c.code,
+          currency_columns: c.currencyColumns,
           incoming_name: name || undefined,
           incoming_domain: domain,
           incoming_external_id: extId || null,
-          incoming_currency: currencyRaw.toUpperCase(),
+          incoming_currency: c.incomingCurrency,
           source_row_number: sourceRowNumber,
           line: lineNumber,
-          message: msg,
+          message: c.message,
           matched_ids: [],
           existing_external_ids: [],
           action: 'skipped',
         });
         continue;
       }
-      let currency = currencyCheck.currency;
+      let currency = companyCurrencyRes.currency;
 
       const customFields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(r)) {
@@ -1294,7 +1528,6 @@ export function parseIncumbentCrmExport(
       };
 
       // Prospect annual revenue stays on company financial profile (custom_fields.annual_revenue_cents), never arr_cents
-      const annualRevPresent = firstPresentValue(r, ['annualrevenue', 'annual_revenue', 'estimated_annual_revenue']);
       if (annualRevPresent) {
         rawAnnualRevenueText = String(annualRevPresent.value).trim();
         const annualParsed = parseCanonicalMoney({
@@ -1326,7 +1559,6 @@ export function parseIncumbentCrmExport(
         }
       }
 
-      const estArrPresent = firstPresentValue(r, ['estimated_arr', 'estimated_arr_usd']);
       if (!moneyRejected && estArrPresent) {
         rawEstimatedArrText = String(estArrPresent.value).trim();
         const estParsed = parseCanonicalMoney({
@@ -1360,7 +1592,6 @@ export function parseIncumbentCrmExport(
 
       // Only explicit customer ARR headers populate operational arr_cents
       let arrCents: number | undefined;
-      const arrPresent = firstPresentValue(r, ['arr_cents', 'customer_arr', 'contracted_arr', 'arr']);
       if (!moneyRejected && arrPresent) {
         rawArrText = String(arrPresent.value).trim();
         arrIsMinorUnits = arrPresent.key === 'arr_cents';
@@ -1399,6 +1630,7 @@ export function parseIncumbentCrmExport(
         conflicts.push({
           object: 'company',
           reason: moneyRejected.reason,
+          ...(moneyRejected.reason === 'currency_conflict' ? { code: 'CURRENCY_CONFLICT' as const } : {}),
           incoming_name: name || undefined,
           incoming_domain: domain,
           incoming_external_id: extId || null,
@@ -1613,7 +1845,7 @@ export function parseIncumbentCrmExport(
       'pipeline', 'pipeline_slug', 'deal_pipeline',
       'stage_slug', 'stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage',
       'amount', 'deal_value', 'value', 'estimated_value', 'deal_amount', 'amount_cents',
-      'currency', 'deal_currency',
+      ...DEAL_RECOGNIZED_CURRENCY_COLUMNS,
       'probability', 'deal_probability', 'win_probability', 'close_probability', 'probability_bps', 'hs_deal_stage_probability',
       'closedate', 'close_date', 'expected_close_date', 'target_close_date',
       'company_domain', 'account_domain', 'associated_company_domain', 'associated_company_domains', 'domains',
@@ -1699,17 +1931,24 @@ export function parseIncumbentCrmExport(
         }
       }
 
-      const currencyRaw = firstNonEmpty(r, ['currency', 'deal_currency']);
-      const currencyCheck = normalizeIsoCurrency(currencyRaw);
-      let currency: string | undefined;
-      let invalidCurrency: string | undefined;
-      if (!currencyCheck.ok) {
-        invalidCurrency = currencyRaw.toUpperCase();
-        warnings.push(
-          `${source}: quarantined deal "${title}" with invalid currency "${invalidCurrency}" (skipped; not coerced to USD)`,
-        );
-      } else {
-        currency = currencyCheck.currency;
+      const amountPresent = firstPresentValue(r, ['amount_cents', 'amount', 'deal_value', 'value', 'estimated_value', 'deal_amount']);
+      const dealRawEntries =
+        parsed.rawRows[rowIdx] && parsed.rawRows[rowIdx]!.length > 0
+          ? parsed.rawRows[rowIdx]!
+          : Object.entries(r).map(([k, v]) => ({ rawHeader: k, normalizedHeader: k, value: v }));
+      const dealCurrencyRes = resolveMigrationRowCurrency({
+        rawEntries: dealRawEntries,
+        recognizedCurrencyColumns: DEAL_RECOGNIZED_CURRENCY_SET,
+        hasMonetaryAmount: Boolean(amountPresent),
+        source,
+        objectLabel: 'deal',
+        recordLabel: title,
+      });
+      for (const w of dealCurrencyRes.warnings) warnings.push(w);
+      let currency: string | undefined = dealCurrencyRes.ok ? dealCurrencyRes.currency : undefined;
+      const currencyConflict = !dealCurrencyRes.ok ? dealCurrencyRes.conflict : undefined;
+      if (currencyConflict) {
+        warnings.push(currencyConflict.message);
       }
 
       let amountCents: number | undefined;
@@ -1721,13 +1960,12 @@ export function parseIncumbentCrmExport(
       let invalidAmountConflict:
         | { reason: 'currency_conflict' | 'invalid_amount'; message: string; rawAmount: string; detectedCcy?: string }
         | undefined;
-      const amountPresent = firstPresentValue(r, ['amount_cents', 'amount', 'deal_value', 'value', 'estimated_value', 'deal_amount']);
       if (amountPresent) {
         rawAmountText = String(amountPresent.value).trim();
         amountIsMinorUnits = amountPresent.key === 'amount_cents';
         const amountParsed = parseCanonicalMoney({
           rawAmount: amountPresent.value,
-          rawCurrency: invalidCurrency ? undefined : currency,
+          rawCurrency: currencyConflict ? undefined : currency,
           numberFormat,
           alreadyMinorUnits: amountIsMinorUnits,
         });
@@ -1736,7 +1974,7 @@ export function parseIncumbentCrmExport(
           if (
             opts.deferUnqualifiedMoneyPrecision &&
             !currency &&
-            !invalidCurrency &&
+            !currencyConflict &&
             !amountIsMinorUnits &&
             (amountParsed.errorCode === 'AMBIGUOUS_NUMBER_FORMAT' ||
               amountParsed.errorCode === 'EXCESS_FRACTIONAL_DIGITS')
@@ -1761,7 +1999,7 @@ export function parseIncumbentCrmExport(
           }
           if (amountParsed.minorUnits !== undefined) {
             amountCents = amountParsed.minorUnits;
-            if (!currency && !invalidCurrency && amountParsed.currency) {
+            if (!currency && !currencyConflict && amountParsed.currency) {
               currency = amountParsed.currency;
             }
           }
@@ -1795,15 +2033,19 @@ export function parseIncumbentCrmExport(
       const associatedCompanyIds = collectAssociationIds(r, dealAssocCompanyIdKeys);
       const associatedContactIds = collectAssociationIds(r, dealAssocContactIdKeys);
 
-      if (invalidCurrency) {
+      if (currencyConflict) {
         conflicts.push({
           object: 'deal',
-          reason: 'invalid_currency',
+          reason: currencyConflict.reason,
+          code: currencyConflict.code,
+          currency_columns: currencyConflict.currencyColumns,
           incoming_title: title,
           incoming_external_id: extId || null,
-          incoming_currency: invalidCurrency,
+          incoming_currency: currencyConflict.incomingCurrency,
+          ...(rawAmountText ? { incoming_amount: rawAmountText } : {}),
           source_row_number: sourceRowNumber,
           line: lineNumber,
+          message: currencyConflict.message,
           matched_ids: [],
           existing_external_ids: [],
           action: 'skipped',
@@ -1815,6 +2057,7 @@ export function parseIncumbentCrmExport(
         conflicts.push({
           object: 'deal',
           reason: invalidAmountConflict.reason,
+          ...(invalidAmountConflict.reason === 'currency_conflict' ? { code: 'CURRENCY_CONFLICT' as const } : {}),
           incoming_title: title,
           incoming_external_id: extId || null,
           incoming_currency: currency ?? invalidAmountConflict.detectedCcy,

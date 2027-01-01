@@ -13,9 +13,11 @@ import {
   autoMapCsvHeaders,
   buildMigrationRequestPayload,
   CSV_IMPORT_SOURCES,
+  detectDroppedEmailIdentityColumns,
   formatCurrencyTotals,
   getCsvImportSource,
   getSampleCsvForImport,
+  MULTI_COLUMN_CSV_TARGETS,
   normalizeCellValue,
   parseMigrationDryRunPlan,
   failureFile,
@@ -23,6 +25,7 @@ import {
   getCsvTargetFields,
   getUniqueCustomFields,
   resolveCsvUniqueField,
+  resolveEmittedCsvColumn,
   type CsvCustomFieldMeta,
   type GenericDealImportMode,
   type ImportFailure,
@@ -34,7 +37,7 @@ import {
   type CsvImportSource,
 } from '@/lib/csv-import';
 import { normalizeIsoCurrency, type MigrationNumberFormat } from '@archwayai/crm-contracts';
-import { formatHumanLabel } from '@/lib/format';
+import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
 
 const SOURCE_OPTIONS: readonly SelectFieldOption[] = CSV_IMPORT_SOURCES.map((src) => ({
   value: src.id,
@@ -71,6 +74,10 @@ export function CsvImportWizardDialog({
   objectLabel,
   customFields,
   initialCsvRaw,
+  initialStep,
+  initialCustomMapping,
+  initialDealImportMode,
+  initialImportMode,
   onClose,
   onImported,
 }: {
@@ -79,6 +86,10 @@ export function CsvImportWizardDialog({
   objectLabel?: string;
   customFields?: CsvCustomFieldMeta[];
   initialCsvRaw?: string;
+  initialStep?: 1 | 2 | 3;
+  initialCustomMapping?: Record<string, string>;
+  initialDealImportMode?: GenericDealImportMode;
+  initialImportMode?: 'standard' | 'gtm_router';
   onClose: () => void;
   onImported: (summary: string) => void;
 }) {
@@ -86,12 +97,14 @@ export function CsvImportWizardDialog({
   const [fileName, setFileName] = useState('');
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [source, setSource] = useState<CsvImportSource>('generic');
-  const [importMode, setImportMode] = useState<'standard' | 'gtm_router'>('standard');
-  const [dealImportMode, setDealImportMode] = useState<GenericDealImportMode>('none');
+  const [importMode, setImportMode] = useState<'standard' | 'gtm_router'>(() =>
+    objectSlug === 'person' && initialImportMode === 'gtm_router' ? 'gtm_router' : 'standard',
+  );
+  const [dealImportMode, setDealImportMode] = useState<GenericDealImportMode>(() => initialDealImportMode ?? 'none');
   const [numberFormat, setNumberFormat] = useState<MigrationNumberFormat>('auto');
   const [originBucket, setOriginBucket] = useState('');
   const [csvRaw, setCsvRaw] = useState(() => initialCsvRaw ?? '');
-  const [customMapping, setCustomMapping] = useState<Record<string, string>>({});
+  const [customMapping, setCustomMapping] = useState<Record<string, string>>(() => initialCustomMapping ?? {});
   const [importing, setImporting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [discardOpen, setDiscardOpen] = useState(false);
@@ -100,6 +113,7 @@ export function CsvImportWizardDialog({
   const [dryRunError, setDryRunError] = useState<string | null>(null);
   const [dryRunNonce, setDryRunNonce] = useState(0);
   const [planConfirmed, setPlanConfirmed] = useState(false);
+  const [droppedEmailColsConfirmed, setDroppedEmailColsConfirmed] = useState(false);
   const [reconciliationReport, setReconciliationReport] = useState<Record<string, unknown> | null>(null);
 
   const isStandardObject = objectSlug === 'company' || objectSlug === 'person' || objectSlug === 'deal';
@@ -176,11 +190,17 @@ export function CsvImportWizardDialog({
     [effectiveMapping, importMode, objectSlug, originBucket, parsed],
   );
 
-  const [step, setStep] = useState(1);
+  const [step, setStep] = useState<number>(() => initialStep ?? 1);
   const [result, setResult] = useState('');
   const [failures, setFailures] = useState<ImportFailure[]>([]);
   const submitted = useRef(false);
   const preset = isStandardObject && !gtmBatch && selectedSourceDef.usesIncumbentMigrator;
+  const droppedEmailColumns = useMemo(
+    () => (!preset ? detectDroppedEmailIdentityColumns(parsed, effectiveMapping, objectSlug, { importMode }) : []),
+    [effectiveMapping, importMode, objectSlug, parsed, preset],
+  );
+  const droppedEmailColumnsKey = droppedEmailColumns.map((c) => `${c.header}:${c.identityCount}`).join('|');
+  const requiresDroppedEmailAck = !preset && droppedEmailColumns.length > 0;
 
   useEffect(() => {
     setDryRunPlan(null);
@@ -188,6 +208,10 @@ export function CsvImportWizardDialog({
     setPlanConfirmed(false);
     setReconciliationReport(null);
   }, [csvRaw, numberFormat, objectSlug, source]);
+
+  useEffect(() => {
+    setDroppedEmailColsConfirmed(false);
+  }, [csvRaw, droppedEmailColumnsKey, objectSlug, source]);
 
   useEffect(() => {
     if (!open || !preset || step !== 3 || result || !csvRaw.trim()) return;
@@ -361,6 +385,10 @@ export function CsvImportWizardDialog({
 
   const handleImport = async () => {
     if (!access.canWrite() || submitted.current || !count || missingCustomUniqueField || !dedupKey) return;
+    if (requiresDroppedEmailAck && !droppedEmailColsConfirmed) {
+      setErrorMsg('Acknowledge skipped email identity columns before proceeding with import.');
+      return;
+    }
     submitted.current = true;
     const failed: ImportFailure[] = [];
     if (objectSlug === 'person' && importMode === 'gtm_router') {
@@ -521,11 +549,11 @@ export function CsvImportWizardDialog({
     ? 'title' : objectSlug === 'person' ? 'first_name' : 'name'));
   const lastNameColumn = objectSlug === 'person'
     ? parsed.headers.findIndex(header => effectiveMapping[header] === 'last_name') : -1;
-  const nonConsentMappedTargets = parsed.headers
+  const singleColumnMappedTargets = parsed.headers
     .map((header) => effectiveMapping[header] ?? '')
-    .filter((target) => target.length > 0 && target !== 'consent_state');
+    .filter((target) => target.length > 0 && !MULTI_COLUMN_CSV_TARGETS.has(target));
   const ambiguous = !preset && (
-    new Set(nonConsentMappedTargets).size !== nonConsentMappedTargets.length ||
+    new Set(singleColumnMappedTargets).size !== singleColumnMappedTargets.length ||
     new Set(parsed.headers).size !== parsed.headers.length
   );
   const missingMappedKey = !preset && !gtmBatch && keyIndex === -1;
@@ -844,7 +872,10 @@ export function CsvImportWizardDialog({
                           {dryRunPlan.conflicts.map((conflict, index) => (
                             <tr key={`${conflict.object}-${conflict.reason}-${index}`}>
                               <td>{conflict.object}</td>
-                              <td>{conflict.reason}</td>
+                              <td>
+                                <div>{conflict.code ?? conflict.reason}</div>
+                                {conflict.message && <small className="crm-dim">{conflict.message}</small>}
+                              </td>
                               <td>
                                 {[
                                   conflict.incoming_name,
@@ -923,6 +954,30 @@ export function CsvImportWizardDialog({
             <p role="alert">Map a CSV column to {keyName} before continuing.</p>
           )}
           {step === 2 && !preset && <>
+              {requiresDroppedEmailAck && (
+                <div className="crm-subtle-banner crm-sample-note" role="alert" aria-label="Skipped email identity columns warning">
+                  <TriangleAlert size={16} aria-hidden />
+                  <div>
+                    {gtmBatch ? (
+                      <>
+                        <strong>
+                          Incoming lead routing omits secondary/skipped email {droppedEmailColumns.length === 1 ? 'column' : 'columns'}:{' '}
+                          {droppedEmailColumns.map((c) => `"${c.header}"`).join(', ')}.
+                        </strong>{' '}
+                        GTM capture only sends the primary work email column; switch to standard People import to preserve all secondary email identities and opt-out suppressions.
+                      </>
+                    ) : (
+                      <>
+                        <strong>
+                          Identity-bearing email {droppedEmailColumns.length === 1 ? 'column' : 'columns'} mapped to skip:{' '}
+                          {droppedEmailColumns.map((c) => `"${c.header}"`).join(', ')}.
+                        </strong>{' '}
+                        Map additional email columns to &ldquo;Additional Emails (secondary identities)&rdquo; to preserve all contact identities and opt-out suppressions.
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div className="crm-table-wrap">
                 <table className="crm-table crm-csv-map">
@@ -931,7 +986,7 @@ export function CsvImportWizardDialog({
                     const chosen = effectiveMapping[header];
                     const duplicate =
                       chosen &&
-                      chosen !== 'consent_state' &&
+                      !MULTI_COLUMN_CSV_TARGETS.has(chosen) &&
                       parsed.headers.some((other, position) => position !== index && effectiveMapping[other] === chosen);
                     return <tr key={`${header}-${index}`}>
                       <td>{header}</td>
@@ -949,17 +1004,108 @@ export function CsvImportWizardDialog({
 
           {step === 3 && !preset && (() => {
             const currencyColumnIndex = parsed.headers.findIndex((h) => effectiveMapping[h] === 'currency');
+            const totalDroppedIdentities = droppedEmailColumns.reduce((sum, c) => sum + c.identityCount, 0);
+            const showDealAmountCol =
+              objectSlug === 'deal' &&
+              (normalized.mappedColumns.includes('amount') || normalized.mappedColumns.includes('amount_cents'));
+            const parseRowEmailList = (rawJson: string | undefined): string[] => {
+              if (!rawJson) return [];
+              try {
+                const parsedEmails: unknown = JSON.parse(rawJson);
+                return Array.isArray(parsedEmails) ? parsedEmails.map(String) : [];
+              } catch {
+                return [];
+              }
+            };
             return <>
+            {objectSlug === 'person' && !gtmBatch && (
+              <div className="crm-figures" aria-label="Detected email identities and suppressions">
+                <span>
+                  Email identities
+                  <strong>{normalized.totalEmailIdentityCount}</strong>
+                  {normalized.primaryEmailIdentityCount} primary, {normalized.additionalEmailIdentityCount} additional
+                </span>
+                <span>
+                  Suppressed (opt-out)
+                  <strong>{normalized.suppressedCount}</strong>
+                  {normalized.suppressedCount > 0
+                    ? `${normalized.suppressedEmailIdentityCount} ${normalized.suppressedEmailIdentityCount === 1 ? 'identity' : 'identities'} blocked`
+                    : 'None'}
+                </span>
+              </div>
+            )}
+            {requiresDroppedEmailAck && (
+              <div className="crm-subtle-banner crm-sample-note" role="alert" aria-label="Dropped email identities confirmation">
+                <TriangleAlert size={16} aria-hidden />
+                <div style={{ display: 'grid', gap: '0.5rem' }}>
+                  <div>
+                    <strong>
+                      {gtmBatch
+                        ? `Warning: incoming lead routing omits secondary/skipped email ${droppedEmailColumns.length === 1 ? 'column' : 'columns'} ${droppedEmailColumns.map((c) => `"${c.header}"`).join(', ')}`
+                        : `Warning: skipping identity-bearing email ${droppedEmailColumns.length === 1 ? 'column' : 'columns'} ${droppedEmailColumns.map((c) => `"${c.header}"`).join(', ')}`}
+                    </strong>{' '}
+                    {totalDroppedIdentities > 0
+                      ? `will discard ${totalDroppedIdentities} email ${totalDroppedIdentities === 1 ? 'address' : 'addresses'} and exclude them from suppression matching.`
+                      : 'will exclude any addresses in those columns from import and suppression matching.'}
+                  </div>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      aria-label="Acknowledge skipped email identity columns"
+                      checked={droppedEmailColsConfirmed}
+                      disabled={importing}
+                      onChange={(e) => setDroppedEmailColsConfirmed(e.target.checked)}
+                    />
+                    <span>
+                      I understand that {gtmBatch ? 'omitting' : 'skipping'} {droppedEmailColumns.map((c) => `"${c.header}"`).join(', ')} drops those email identities and confirm proceeding.
+                    </span>
+                  </label>
+                </div>
+              </div>
+            )}
+            {(objectSlug === 'deal' || objectSlug === 'company') && normalized.hasCurrencyOmittedMoneyRows && (
+              <div className="crm-subtle-banner crm-sample-note" role="status" aria-label="Currency preservation notice">
+                <TriangleAlert size={16} aria-hidden />
+                <span>
+                  {dedupKey === 'external_id' || objectSlug === 'company'
+                    ? 'Currency is omitted on monetary rows. Raw amounts are sent as entered so existing records preserve their saved currency on update, and new records use the workspace default currency.'
+                    : 'Currency is omitted on monetary rows. Raw amounts are sent as entered and scaled using the workspace default currency.'}
+                </span>
+              </div>
+            )}
             <div className="crm-table-wrap">
               <table className="crm-table crm-import-check">
                 <thead><tr><th>Row</th><th>{objectSlug === 'company' ? 'Company' : objectSlug === 'person' ? 'Person' : objectSlug === 'deal' ? 'Deal' : formatHumanLabel(objectSlug)}</th>
-                  {(objectSlug === 'company' || objectSlug === 'person') && <th>{objectSlug === 'company' ? 'Website' : 'Email'}</th>}<th>Result</th></tr></thead>
+                  {(objectSlug === 'company' || objectSlug === 'person') && <th>{objectSlug === 'company' ? 'Website' : 'Email'}</th>}
+                  {showDealAmountCol && <th>Amount</th>}
+                  <th>Result</th></tr></thead>
                 <tbody>{parsed.rows.map((row, index) => {
                   const sourceRow = parsed.rowSourceNumbers?.[index] ?? index + 1;
                   const reason = reasons.get(sourceRow);
+                  const normRow = normalized.normalizedRowsBySourceRow[sourceRow];
                   const rawRowCurrency = currencyColumnIndex >= 0 ? (row[currencyColumnIndex] ?? '').trim() : '';
                   const checkedRowCurrency = rawRowCurrency ? normalizeIsoCurrency(rawRowCurrency) : null;
                   const explicitCurrency = checkedRowCurrency?.ok ? checkedRowCurrency.currency : undefined;
+                  const rowEmails = parseRowEmailList(normRow?.emails_json);
+                  const extraEmailCount = Math.max(0, rowEmails.length - 1);
+                  const dealRowCurrency = normRow?.currency ?? '';
+                  const dealAmountDisplay = normRow?.amount
+                    ? dealRowCurrency
+                      ? `${dealRowCurrency} ${normRow.amount}`
+                      : dedupKey === 'external_id'
+                        ? `${normRow.amount} (existing currency preserved)`
+                        : normRow.amount
+                    : normRow?.amount_cents
+                      ? (() => {
+                          const parsedMinor = Number(normRow.amount_cents);
+                          if (dealRowCurrency && Number.isFinite(parsedMinor)) {
+                            return formatCurrencyCents(parsedMinor, dealRowCurrency);
+                          }
+                          return dedupKey === 'external_id'
+                            ? `${normRow.amount_cents} minor units (existing currency preserved)`
+                            : `${normRow.amount_cents} minor units`;
+                        })()
+                      : '—';
                   return <tr key={sourceRow}><td>{sourceRow}</td>
                     <td><Popover>
                       <PopoverTrigger asChild>
@@ -968,22 +1114,43 @@ export function CsvImportWizardDialog({
                         </button>
                       </PopoverTrigger>
                       <PopoverContent className="crm-view-options">
-                      <dl>{parsed.headers.map((header, column) => {
-                        const field = effectiveMapping[header];
-                        return field && <div key={header}>
-                          <dt>{targetFieldOptions.find(option => option.value === field)?.label ?? header}</dt>
-                          <dd>{normalizeCellValue(field, row[column] ?? '', header, { numberFormat, explicitCurrency }) || '—'}</dd>
-                        </div>;
-                      })}</dl>
+                      <dl>{normRow
+                        ? normalized.mappedColumns.map((col) => (
+                          <div key={col}>
+                            <dt>{col}</dt>
+                            <dd>{normRow[col] || '—'}</dd>
+                          </div>
+                        ))
+                        : parsed.headers.map((header, column) => {
+                          const field = effectiveMapping[header];
+                          const emitted = field ? resolveEmittedCsvColumn(field, header) : '';
+                          return field && <div key={header}>
+                            <dt>{targetFieldOptions.find(option => option.value === field)?.label ?? emitted}</dt>
+                            <dd>{normalizeCellValue(field, row[column] ?? '', header, { numberFormat, explicitCurrency }) || '—'}</dd>
+                          </div>;
+                        })}</dl>
                     </PopoverContent>
                     </Popover></td>
-                    {(objectSlug === 'company' || objectSlug === 'person') && <td>{row[keyIndex] || '—'}</td>}
+                    {(objectSlug === 'company' || objectSlug === 'person') && (
+                      <td>
+                        {objectSlug === 'person'
+                          ? <>
+                              {normRow?.primary_email_norm || row[keyIndex] || '—'}
+                              {extraEmailCount > 0 ? ` (+${extraEmailCount} additional)` : ''}
+                            </>
+                          : (normRow?.domain_norm || row[keyIndex] || '—')}
+                      </td>
+                    )}
+                    {showDealAmountCol && <td>{dealAmountDisplay}</td>}
                     <td><span className="crm-state" data-tone={reason ? "warn" : "ok"}>{reason ?? 'Ready'}</span></td></tr>;
                 })}</tbody>
               </table>
               <p className="crm-dim" style={{padding:16}}>
                 {totalSourceRows} rows in the file · {count} ready · {skipped.length} need changes
                 {rowWidthErrors.length > 0 ? ` (${rowWidthErrors.length} malformed column width)` : ''}
+                {objectSlug === 'person' && !gtmBatch && normalized.totalEmailIdentityCount > 0
+                  ? ` · ${normalized.totalEmailIdentityCount} email ${normalized.totalEmailIdentityCount === 1 ? 'identity' : 'identities'} (${normalized.primaryEmailIdentityCount} primary, ${normalized.additionalEmailIdentityCount} additional)`
+                  : ''}
                 {activeSuppressedCount > 0 ? ` · ${activeSuppressedCount} suppressed (opt-out)` : ''}
               </p>
             </div>
@@ -1038,6 +1205,7 @@ export function CsvImportWizardDialog({
                 ambiguous ||
                 missingCustomUniqueField ||
                 missingMappedKey ||
+                (requiresDroppedEmailAck && !droppedEmailColsConfirmed) ||
                 (preset && (dryRunLoading || !dryRunPlan || !planConfirmed))
               }
               onClick={handleImport}
