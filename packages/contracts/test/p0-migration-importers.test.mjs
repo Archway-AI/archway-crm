@@ -857,11 +857,16 @@ test('R4 P0-3 Case E: quarantines deals with invalid currency codes instead of s
   assert.deepEqual(bundle.conflicts[0], {
     object: 'deal',
     reason: 'invalid_currency',
+    code: 'INVALID_CURRENCY_CODE',
+    currency_columns: ['Currency'],
     incoming_title: 'Mystery Currency Deal',
     incoming_external_id: 'd_bad',
     incoming_currency: 'XYZ123',
+    incoming_amount: '10000',
     source_row_number: 1,
     line: 2,
+    message:
+      'hubspot: quarantined deal "Mystery Currency Deal" with invalid currency "XYZ123" in column "Currency" (skipped; not coerced to USD)',
     matched_ids: [],
     existing_external_ids: [],
     action: 'skipped',
