@@ -56,10 +56,17 @@ import {
   buildWarrantBinding,
   type ActionLedgerPort,
 } from './ledger.js';
-import { zodToJsonSchema, zodToMcpInputSchema } from './schema.js';
+import {
+  getMcpZodSchema,
+  isZodDerivedMcpInputSchema,
+  MCP_TOOL_ZOD_SCHEMAS,
+  MCP_ZOD_SCHEMA_PROVENANCE,
+  zodToMcpInputSchema,
+} from './schema.js';
 
 export * from './ledger.js';
 export * from './local-ledger.js';
+export { getMcpZodSchema, isZodDerivedMcpInputSchema, MCP_ZOD_SCHEMA_PROVENANCE };
 
 export interface McpToolDefinition {
   name: string;
@@ -81,143 +88,55 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_query_records',
     description: 'Query standard or custom CRM objects using a validated crm-kernel Filter AST (zero raw SQL). Supports keyset cursor pagination (pass prior nextCursor as cursor) and compact=true or fields=[...] to minimize context tokens.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object: { type: 'string' },
-        filter: { type: ['object', 'null'] },
-        sort: {
-          type: ['object', 'null'],
-          properties: {
-            field: { type: 'string' },
-            dir: { type: 'string', enum: ['asc', 'desc'] },
-          },
-          required: ['field', 'dir'],
-          additionalProperties: false,
-        },
-        cursor: {
-          type: ['object', 'null'],
-          description: 'Keyset pagination cursor returned as nextCursor by a previous page ({ sort_value, record_id }).',
-          properties: {
-            sort_value: {
-              type: ['string', 'number', 'boolean', 'null'],
-              description: 'Active sort field value of the last row on the previous page (or null for NULLS LAST rows).',
-            },
-            record_id: {
-              type: 'string',
-              format: 'uuid',
-              description: 'UUID of the last row on the previous page (tie-breaker).',
-            },
-          },
-          required: ['sort_value', 'record_id'],
-          additionalProperties: false,
-        },
-        limit: { type: 'integer', minimum: 1, maximum: 200 },
-        compact: { type: 'boolean' },
-        fields: { type: 'array', items: { type: 'string' } },
-      },
-      required: ['object'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_query_records),
   },
   {
     name: 'crm_get_record',
     description: 'Fetch a single CRM record by ID, transparently resolving merge redirects.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object: { type: 'string' },
-        id: { type: 'string', format: 'uuid' },
-      },
-      required: ['object', 'id'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_get_record),
   },
   {
     name: 'crm_get_record_history',
     description: 'Fetch unlimited per-property field change history and Action Ledger receipts for a record.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object: { type: 'string' },
-        id: { type: 'string', format: 'uuid' },
-        field: { type: 'string' },
-      },
-      required: ['object', 'id'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_get_record_history),
   },
   {
     name: 'crm_score_dedupe',
     description: 'Deterministically score whether two CRM contacts/companies are duplicates.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        a_name: { type: 'string' },
-        b_name: { type: 'string' },
-        a_domain: { type: 'string' },
-        b_domain: { type: 'string' },
-        a_email: { type: 'string' },
-        b_email: { type: 'string' },
-      },
-      required: ['a_name', 'b_name'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_score_dedupe),
   },
   {
     name: 'crm_get_today_briefing',
     description: 'Fetch the calm Today action briefing: open pipeline totals, pending quote decisions, rotting deals, open tasks, upcoming bookings, and recent agent/flow awareness.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_get_today_briefing),
   },
   {
     name: 'crm_get_pipeline_board',
     description: 'Fetch a pipeline board with stages, Stage-Gate Blueprint specs, rotting SLAs, integer-cents raw/weighted totals, and open deals.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        pipeline_slug: { type: 'string' },
-      },
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_get_pipeline_board),
   },
   {
     name: 'crm_get_360_context',
     description: 'Fetch full 360 context for any Company, Person, Deal, or custom object: record, links, buying committee, related records, quotes, activities, tasks, history, and relationship score.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object: { type: 'string' },
-        id: { type: 'string', format: 'uuid' },
-      },
-      required: ['object', 'id'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_get_360_context),
   },
   {
     name: 'crm_compile_nl_filter',
     description: 'Deterministically compile a natural-language query into a validated crm-kernel Filter AST, sort spec, and removable filter chips.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object: { type: 'string' },
-        query: { type: 'string' },
-      },
-      required: ['object', 'query'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_compile_nl_filter),
   },
   {
     name: 'crm_get_meeting_brief',
     description: 'Assemble a pre-meeting brief combining CRM 360 context, open tasks, rotting alerts, and Archway Estate signals (Commerce, Subscriptions, Helpdesk).',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object: { type: 'string' },
-        id: { type: 'string', format: 'uuid' },
-      },
-      required: ['object', 'id'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_get_meeting_brief),
   },
   {
     name: 'crm_hybrid_search',
@@ -235,29 +154,13 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_get_forecast',
     description: 'Fetch quarterly revenue forecast rollup (Commit, Best Case, Pipeline, Closed Won) with multi-currency FX conversion and rep quota attainment.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        quarter: { type: 'string', description: 'Fiscal quarter such as 2026-Q4' },
-        currency: { type: 'string', pattern: '^[A-Z]{3}$', description: '3-letter base currency code (default USD)' },
-      },
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_get_forecast),
   },
   {
     name: 'crm_list_deal_memories',
     description: 'Fetch institutional deal and account memories (objections, concessions, competitors, commitments, stakeholder preferences, enrichments).',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object_slug: { type: 'string' },
-        record_id: { type: 'string', format: 'uuid' },
-        category: {
-          type: 'string',
-          enum: ['objection', 'concession', 'competitor', 'commitment', 'stakeholder_preference', 'enrichment'],
-        },
-      },
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_list_deal_memories),
   },
   {
     name: 'crm_price_quote_preview',
@@ -269,149 +172,61 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_list_playbooks',
     description: 'List active declarative CRM playbooks and recent idempotent execution runs.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-      },
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_list_playbooks),
   },
   {
     name: 'crm_list_agent_runs',
     description: 'Read shared cross-bot run traces and handoffs (filterable by agent_slug, handoff_to_agent, or record_id) so multiple bots coordinate cleanly.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        agent_slug: { type: 'string' },
-        handoff_to_agent: { type: 'string' },
-        object_slug: { type: 'string' },
-        record_id: { type: 'string' },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-      },
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_list_agent_runs),
   },
   {
     name: 'crm_list_catalog_and_calendars',
     description: 'Fetch org CPQ products, price books, FX rates, and active calendar working-hours rules in one read-only call.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_list_catalog_and_calendars),
   },
   {
     name: 'crm_list_integrations',
     description: 'Inspect Google Workspace and Microsoft 365 OAuth provider readiness, Archway Connect broker status, sealed vault bindings, rep mailboxes (signed BCC ingestion addresses redacted for agent principals), and connected calendars without exposing any credentials.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_list_integrations),
   },
   {
     name: 'crm_sync_mailbox',
     description: 'Trigger an on-demand Lane 1 privacy-tier sync for a connected Gmail or Microsoft 365 rep mailbox via the sealed OAuth token broker and classify inbound buyer replies.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        mailbox_id: { type: 'string', description: 'UUID of the connected rep mailbox to sync' },
-      },
-      required: ['mailbox_id'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_sync_mailbox),
   },
   {
     name: 'crm_list_saved_views',
     description: 'List named team Directory views (filters, sort specs, and visible column layouts) for standard or custom CRM objects.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object_slug: { type: 'string', description: 'Optional object slug filter (company, person, deal, or custom object)' },
-      },
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_list_saved_views),
   },
   {
     name: 'crm_scan_duplicates',
     description: 'Scan active companies or people using the Rust crm-kernel fuzzy deduplication scorer to identify candidate duplicate pairs before proposing governed merges.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object: { type: 'string', enum: ['company', 'person'] },
-        min_score_bps: { type: 'integer', minimum: 1000, maximum: 10000, description: 'Minimum fuzzy match threshold in basis points (default 6500 = 65%)' },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-      },
-      required: ['object'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_scan_duplicates),
   },
   {
     name: 'crm_list_inbox_threads',
     description: 'Read unified inbound and outbound team email threads grouped by CRM deal, person, or company.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        direction: { type: 'string', enum: ['all', 'inbound', 'outbound'], description: 'Optional direction filter on latest message' },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-      },
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_list_inbox_threads),
   },
   {
     name: 'crm_get_revenue_report',
     description: 'Fetch an executive revenue analytics bundle combining pipeline totals, stage conversion funnel, quarterly commit forecast, rep quota attainment, and multi-touch channel attribution.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        quarter: { type: 'string', description: 'Optional fiscal quarter such as 2026-Q4' },
-        currency: { type: 'string', description: 'Optional 3-letter ISO currency filter such as USD' },
-      },
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_get_revenue_report),
   },
   {
     name: 'crm_manage_email_templates',
     description: 'List, create/update, delete, or deterministically render reusable {{variable}} email templates for follow-ups, quote sends, and renewals.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['list', 'upsert', 'render', 'delete'] },
-        ...(zodToJsonSchema(upsertEmailTemplateSchema).properties as Record<string, unknown>),
-        variables: { type: 'object', description: 'Key-value merge map when action=render' },
-      },
-      required: ['action'],
-      oneOf: [
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'list' },
-            category: { type: 'string', enum: ['follow_up', 'quote_send', 'intro', 'renewal', 'onboarding', 'other'] },
-          },
-          required: ['action'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'upsert' },
-            ...(zodToJsonSchema(upsertEmailTemplateSchema).properties as Record<string, unknown>),
-          },
-          required: ['action', ...(zodToJsonSchema(upsertEmailTemplateSchema).required as string[])],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'render' },
-            slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
-            variables: { type: 'object' },
-          },
-          required: ['action', 'slug'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'delete' },
-            slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
-          },
-          required: ['action', 'slug'],
-        },
-      ],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_manage_email_templates),
   },
   {
     name: 'crm_run_custom_analytics',
@@ -423,198 +238,37 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_list_rbac_policies',
     description: 'Inspect configured custom human RBAC policies (object access, hidden fields, read-only fields, row scope) and effective caller permissions.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_list_rbac_policies),
   },
   {
     name: 'crm_list_playbook_rules',
     description: 'Inspect declarative When -> If Filter AST -> Do Action automation rules and saved custom report widgets configured in the workspace.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_list_playbook_rules),
   },
   {
     name: 'crm_get_estate_signals',
     description: 'Fetch live Archway Estate revenue graph signals (Commerce GMV, Subscription MRR & churn risk, open Helpdesk P1 tickets with automatic upsell guard, and Campaign touches) for any deal, company, or person.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object_slug: { type: 'string' },
-        record_id: { type: 'string', format: 'uuid' },
-      },
-      required: ['object_slug', 'record_id'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_get_estate_signals),
   },
   {
     name: 'crm_manage_deal_room',
     description: 'Manage Buyer Deal Room 2.0 Mutual Action Plan milestones, seller Q&A comments, and sequential multi-signer chains.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['list_milestones', 'upsert_milestone', 'add_comment', 'set_signers'] },
-        deal_id: { type: 'string', format: 'uuid' },
-        quote_id: { type: 'string', format: 'uuid' },
-        milestone: {
-          type: 'object',
-          properties: {
-            id: { type: 'string', format: 'uuid' },
-            title: { type: 'string', minLength: 1, maxLength: 240 },
-            owner_side: { type: 'string', enum: ['buyer', 'seller', 'joint'] },
-            owner_name: { type: ['string', 'null'], maxLength: 160 },
-            due_date: { type: ['string', 'null'], format: 'date' },
-            status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked'] },
-            position: { type: 'integer', minimum: 0 },
-          },
-          required: ['title'],
-        },
-        author_name: { type: 'string', maxLength: 160 },
-        body_text: { type: 'string', minLength: 1, maxLength: 5000 },
-        signers: {
-          type: 'array',
-          maxItems: 20,
-          items: {
-            type: 'object',
-            properties: {
-              signer_role: { type: 'string', enum: ['business', 'legal', 'finance', 'executive'] },
-              signer_name: { type: 'string', minLength: 1, maxLength: 160 },
-              signer_email: { type: 'string', format: 'email' },
-              signing_order: { type: 'integer', minimum: 1 },
-            },
-            required: ['signer_name', 'signer_email'],
-          },
-        },
-      },
-      required: ['action'],
-      oneOf: [
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'list_milestones' },
-            deal_id: { type: 'string', format: 'uuid' },
-          },
-          required: ['action', 'deal_id'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'upsert_milestone' },
-            deal_id: { type: 'string', format: 'uuid' },
-            milestone: {
-              type: 'object',
-              properties: {
-                id: { type: 'string', format: 'uuid' },
-                title: { type: 'string', minLength: 1, maxLength: 240 },
-                owner_side: { type: 'string', enum: ['buyer', 'seller', 'joint'] },
-                owner_name: { type: ['string', 'null'], maxLength: 160 },
-                due_date: { type: ['string', 'null'], format: 'date' },
-                status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked'] },
-                position: { type: 'integer', minimum: 0 },
-              },
-              required: ['title'],
-            },
-          },
-          required: ['action', 'deal_id', 'milestone'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'add_comment' },
-            deal_id: { type: 'string', format: 'uuid' },
-            quote_id: { type: 'string', format: 'uuid' },
-            author_name: { type: 'string', maxLength: 160 },
-            body_text: { type: 'string', minLength: 1, maxLength: 5000 },
-          },
-          required: ['action', 'deal_id', 'body_text'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'set_signers' },
-            quote_id: { type: 'string', format: 'uuid' },
-            signers: {
-              type: 'array',
-              maxItems: 20,
-              items: {
-                type: 'object',
-                properties: {
-                  signer_role: { type: 'string', enum: ['business', 'legal', 'finance', 'executive'] },
-                  signer_name: { type: 'string', minLength: 1, maxLength: 160 },
-                  signer_email: { type: 'string', format: 'email' },
-                  signing_order: { type: 'integer', minimum: 1 },
-                },
-                required: ['signer_name', 'signer_email'],
-              },
-            },
-          },
-          required: ['action', 'quote_id', 'signers'],
-        },
-      ],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_manage_deal_room),
   },
   {
     name: 'crm_run_deal_desk_autopilot',
     description: 'Execute a closed-loop Deal Desk Autopilot recipe (pricing_objection or stale_deal_rescue) respecting policy discount ceilings, buyer opt-out compliance, and /today human approval gates.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        recipe: { type: 'string', enum: ['pricing_objection', 'stale_deal_rescue'] },
-        deal_id: { type: 'string', format: 'uuid' },
-        person_id: { type: 'string', format: 'uuid' },
-        buyer_email: { type: 'string', format: 'email' },
-        requested_discount_bps: { type: 'integer', minimum: 0, maximum: 10000 },
-        requested_net_terms_days: { type: 'integer', minimum: 0, maximum: 365 },
-        max_auto_discount_bps: { type: 'integer', minimum: 0, maximum: 10000 },
-        objection_summary: { type: 'string' },
-        target_currency: { type: 'string', pattern: '^[A-Z]{3}$' },
-        days_since_activity: { type: 'integer', minimum: 0 },
-      },
-      required: ['recipe', 'deal_id'],
-      oneOf: [
-        {
-          type: 'object',
-          properties: {
-            recipe: { type: 'string', const: 'pricing_objection' },
-            deal_id: { type: 'string', format: 'uuid' },
-            person_id: { type: 'string', format: 'uuid' },
-            buyer_email: { type: 'string', format: 'email' },
-            requested_discount_bps: { type: 'integer', minimum: 0, maximum: 10000 },
-            requested_net_terms_days: { type: 'integer', minimum: 0, maximum: 365 },
-            max_auto_discount_bps: { type: 'integer', minimum: 0, maximum: 10000 },
-            objection_summary: { type: 'string' },
-            target_currency: { type: 'string', pattern: '^[A-Z]{3}$' },
-          },
-          required: ['recipe', 'deal_id', 'buyer_email'],
-        },
-        {
-          type: 'object',
-          properties: {
-            recipe: { type: 'string', const: 'stale_deal_rescue' },
-            deal_id: { type: 'string', format: 'uuid' },
-            person_id: { type: 'string', format: 'uuid' },
-            days_since_activity: { type: 'integer', minimum: 0 },
-          },
-          required: ['recipe', 'deal_id'],
-        },
-      ],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_run_deal_desk_autopilot),
   },
   {
     name: 'crm_ingest_provider_transcript',
     description: 'Normalize a Granola, Fireflies, Zoom, Google Meet, or Recall.ai call transcript, extract verbatim-cited MEDDPICC fields and risk flags, store deal memories, and queue Stage-Gate auto-fill proposals into /today.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        provider: { type: 'string', enum: ['granola', 'fireflies', 'zoom', 'google_meet', 'recall_ai'] },
-        deal_id: { type: 'string', format: 'uuid' },
-        deal_title: { type: 'string' },
-        target_stage: { type: 'string' },
-        missing_stage_gate_fields: { type: 'array', items: { type: 'string' } },
-        payload: { type: 'object' },
-      },
-      required: ['provider', 'deal_id', 'payload'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_ingest_provider_transcript),
   },
 
   // =========================================================================
@@ -642,16 +296,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_manage_list_entry',
     description: 'Add, update, or remove a Contact, Company, or Deal in a Folk-style curated list.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        list_slug: { type: 'string' },
-        record_id: { type: 'string', format: 'uuid' },
-        action: { type: 'string', enum: ['upsert', 'remove'] },
-        entry_values: { type: 'object' },
-      },
-      required: ['list_slug', 'record_id'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_manage_list_entry),
   },
   {
     name: 'crm_enroll_cadence',
@@ -663,69 +308,19 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_manage_documents',
     description: 'List or attach Deal/Account documents (W-9, MSA, SOC 2, Order Form) optionally shared in the Buyer Quote Room.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['list', 'attach'] },
-        object_slug: { type: 'string' },
-        record_id: { type: 'string', format: 'uuid' },
-        ...(zodToJsonSchema(createDealDocumentSchema).properties as Record<string, unknown>),
-      },
-      required: ['action', 'object_slug', 'record_id'],
-      oneOf: [
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'list' },
-            object_slug: { type: 'string' },
-            record_id: { type: 'string', format: 'uuid' },
-          },
-          required: ['action', 'object_slug', 'record_id'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'attach' },
-            object_slug: { type: 'string' },
-            record_id: { type: 'string', format: 'uuid' },
-            ...(zodToJsonSchema(createDealDocumentSchema).properties as Record<string, unknown>),
-          },
-          required: [
-            'action',
-            'object_slug',
-            'record_id',
-            ...(zodToJsonSchema(createDealDocumentSchema).required as string[]),
-          ],
-        },
-      ],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_manage_documents),
   },
   {
     name: 'crm_create_record',
     description: 'Create a single Contact (person), Company (company), Deal (deal), or Custom Object record with crm-kernel validation and immutable audit trail.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object: { type: 'string' },
-        data: { type: 'object' },
-      },
-      required: ['object', 'data'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_create_record),
   },
   {
     name: 'crm_update_record',
     description: 'Update fields on a Contact, Company, Deal, or Custom Object with immutable field diff logging. Use crm_advance_deal_stage for approval-gated stage moves.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object: { type: 'string' },
-        id: { type: 'string', format: 'uuid' },
-        patch: { type: 'object' },
-      },
-      required: ['object', 'id', 'patch'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_update_record),
   },
   {
     name: 'crm_queue_proposal',
@@ -761,51 +356,13 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_create_quote',
     description: 'Draft a versioned B2B quote with integer-cents line items on a deal (surfaces as a Decision Card on /today for human/Action Ledger approval before sending).',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: zodToMcpInputSchema(createQuoteRequestSchema, {
-      extraProperties: {
-        deal_id: { type: 'string', format: 'uuid', description: 'UUID of the deal this quote belongs to.' },
-      },
-      extraRequired: ['deal_id'],
-    }),
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_create_quote),
   },
   {
     name: 'crm_mint_portal_link',
     description: 'Mint, list, or revoke HMAC-signed Public Portal tokens for Website Lead Forms (/apply/ with SaaS demo, agency brief, or contact presets + iframe/CORS embeds), Quote Rooms (/q/), or Meeting Schedulers (/book/).',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['mint', 'list', 'revoke'], description: 'Default: mint' },
-        portal_id: { type: 'string', format: 'uuid', description: 'Required when action=revoke' },
-        ...(zodToJsonSchema(createPortalTokenRequestSchema).properties as Record<string, unknown>),
-      },
-      oneOf: [
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'mint' },
-            ...(zodToJsonSchema(createPortalTokenRequestSchema).properties as Record<string, unknown>),
-          },
-          required: ['kind'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'list' },
-            kind: { type: 'string', enum: ['quote_room', 'lead_form', 'booking_link'] },
-          },
-          required: ['action'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'revoke' },
-            portal_id: { type: 'string', format: 'uuid' },
-          },
-          required: ['action', 'portal_id'],
-        },
-      ],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_mint_portal_link),
   },
 
   {
@@ -824,509 +381,139 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_enrich_record',
     description: 'Run waterfall domain + AI firmographic enrichment on a Company or Person, updating missing fields and logging an enrichment memory.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: zodToMcpInputSchema(enrichRecordRequestSchema, {
-      extraProperties: {
-        object_slug: { type: 'string', enum: ['company', 'person'] },
-        record_id: { type: 'string', format: 'uuid' },
-      },
-      extraRequired: ['object_slug', 'record_id'],
-    }),
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_enrich_record),
   },
   {
     name: 'crm_list_notifications',
     description: 'List rep notifications (@mentions, buyer Deal Room Q&A, quote signatures, transcript review cards) with unread_count.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        unread_only: { type: 'boolean' },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-      },
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_list_notifications),
   },
   {
     name: 'crm_manage_sequence_templates',
     description: 'List, create/update, or delete reusable multi-step sequence templates (1 to 10 steps with {{first_name}} and {{company_name}} variables) and live reply-rate metrics.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['list', 'upsert', 'delete'] },
-        slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
-        name: { type: 'string', minLength: 1, maxLength: 160 },
-        description: { type: 'string', maxLength: 1000 },
-        status: { type: 'string', enum: ['active', 'paused', 'archived'] },
-        steps: {
-          type: 'array',
-          minItems: 1,
-          maxItems: 10,
-          items: {
-            type: 'object',
-            properties: {
-              delay_days: { type: 'integer', minimum: 0, maximum: 90 },
-              subject: { type: 'string', minLength: 1, maxLength: 200 },
-              body_template: { type: 'string', minLength: 1, maxLength: 8000 },
-              subject_b: { type: 'string', maxLength: 200 },
-              body_template_b: { type: 'string', maxLength: 8000 },
-            },
-            required: ['delay_days', 'subject', 'body_template'],
-          },
-        },
-        stop_on_reply: { type: 'boolean' },
-        stop_on_deal_close: { type: 'boolean' },
-        ab_enabled: { type: 'boolean' },
-      },
-      required: ['action'],
-      oneOf: [
-        {
-          type: 'object',
-          properties: { action: { type: 'string', const: 'list' } },
-          required: ['action'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'delete' },
-            slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
-          },
-          required: ['action', 'slug'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'upsert' },
-            slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
-            name: { type: 'string', minLength: 1, maxLength: 160 },
-            description: { type: 'string', maxLength: 1000 },
-            status: { type: 'string', enum: ['active', 'paused', 'archived'] },
-            steps: {
-              type: 'array',
-              minItems: 1,
-              maxItems: 10,
-              items: {
-                type: 'object',
-                properties: {
-                  delay_days: { type: 'integer', minimum: 0, maximum: 90 },
-                  subject: { type: 'string', minLength: 1, maxLength: 200 },
-                  body_template: { type: 'string', minLength: 1, maxLength: 8000 },
-                  subject_b: { type: 'string', maxLength: 200 },
-                  body_template_b: { type: 'string', maxLength: 8000 },
-                },
-                required: ['delay_days', 'subject', 'body_template'],
-              },
-            },
-            stop_on_reply: { type: 'boolean' },
-            stop_on_deal_close: { type: 'boolean' },
-            ab_enabled: { type: 'boolean' },
-          },
-          required: ['action', 'slug', 'name', 'steps'],
-        },
-      ],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_manage_sequence_templates),
   },
   {
     name: 'crm_get_transcript_webhook_config',
     description: 'Fetch per-org direct public HMAC call transcript webhook URLs across Granola, Fireflies, Zoom, Google Meet, and Recall.ai (raw HMAC secrets are redacted for non-admin agents).',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {},
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_get_transcript_webhook_config),
   },
   {
     name: 'crm_manage_cadence_run',
     description: 'Pause, resume, or cancel an enrolled rep cadence run with strict state-machine enforcement.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        cadence_run_id: { type: 'string', format: 'uuid' },
-        action: { type: 'string', enum: ['pause', 'resume', 'cancel'] },
-        reason: { type: 'string' },
-      },
-      required: ['cadence_run_id', 'action'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_manage_cadence_run),
   },
   {
     name: 'crm_get_worker_status',
     description: 'Inspect the latest durable worker heartbeat (last tick timestamp, shadow mode, cadences sent, mailboxes polled, webhooks delivered, rotting deals escalated, snoozed threads reopened, auto-capture suggestions discovered) and registered workflow specs.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {},
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_get_worker_status),
   },
   {
     name: 'crm_ask_revenue_agent',
     description: 'Ask a grounded natural-language question across live CRM deals, contacts, companies, quotes, inbox threads, tasks, cadences, and forecast. Returns verified citations with canonical record links and structured proposed actions.',
     annotations: { readOnlyHint: true, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        question: { type: 'string', minLength: 1 },
-        route_context: { type: 'string' },
-        record_object_slug: { type: 'string' },
-        record_id: { type: 'string', format: 'uuid' },
-      },
-      required: ['question'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_ask_revenue_agent),
   },
   {
     name: 'crm_list_capture_suggestions',
     description: 'List zero-entry auto-captured contact and company suggestions discovered from synced emails, calendar events, bookings, and call transcripts.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        status: { type: 'string', enum: ['pending', 'accepted', 'dismissed', 'all'] },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-      },
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_list_capture_suggestions),
   },
   {
     name: 'crm_scan_auto_capture',
     description: 'Scan recent synced email, calendar, booking, and transcript activity to discover uncaptured external contacts and companies without polluting existing records.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        lookback_days: { type: 'integer', minimum: 1, maximum: 365 },
-        limit: { type: 'integer', minimum: 1, maximum: 200 },
-      },
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_scan_auto_capture),
   },
   {
     name: 'crm_resolve_capture_suggestion',
     description: 'Accept (creating or enriching the linked company and contact atomically) or dismiss a pending auto-capture suggestion, or batch-accept high-confidence suggestions.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['accept', 'dismiss', 'accept_batch'] },
-        suggestion_id: { type: 'string', format: 'uuid' },
-        ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
-        min_confidence: { type: 'number', minimum: 0, maximum: 1 },
-      },
-      required: ['action'],
-      oneOf: [
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'accept' },
-            suggestion_id: { type: 'string', format: 'uuid' },
-          },
-          required: ['action', 'suggestion_id'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'dismiss' },
-            suggestion_id: { type: 'string', format: 'uuid' },
-          },
-          required: ['action', 'suggestion_id'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'accept_batch' },
-            ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
-            min_confidence: { type: 'number', minimum: 0, maximum: 1 },
-          },
-          required: ['action'],
-        },
-      ],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_resolve_capture_suggestion),
   },
   {
     name: 'crm_update_inbox_thread_state',
     description: 'Assign, snooze, close, reopen, tag, or reprioritize a shared CRM inbox thread.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        thread_key: { type: 'string', minLength: 1 },
-        status: { type: 'string', enum: ['open', 'snoozed', 'closed'] },
-        assignee_actor_id: { type: ['string', 'null'] },
-        priority: { type: 'string', enum: ['normal', 'high', 'urgent'] },
-        snoozed_until: { type: ['string', 'null'], format: 'date-time' },
-        tags: { type: 'array', items: { type: 'string' } },
-      },
-      required: ['thread_key'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_update_inbox_thread_state),
   },
   {
     name: 'crm_add_inbox_thread_note',
     description: 'Add a private internal team note with optional @mentions to a shared CRM inbox thread (never sent to external buyers).',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        thread_key: { type: 'string', minLength: 1 },
-        body_text: { type: 'string', minLength: 1 },
-        author_name: { type: 'string' },
-      },
-      required: ['thread_key', 'body_text'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_add_inbox_thread_note),
   },
   {
     name: 'crm_draft_inbox_copilot_reply',
     description: 'Generate a grounded buyer reply draft for a shared inbox thread using thread messages, private team notes (never leaked verbatim), and linked CRM deal context.',
     annotations: { readOnlyHint: true, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        thread_key: { type: 'string', minLength: 1 },
-        tone: { type: 'string', enum: ['concise', 'warm', 'executive', 'objection_handle'] },
-        instruction: { type: 'string' },
-      },
-      required: ['thread_key'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_draft_inbox_copilot_reply),
   },
   {
     name: 'crm_list_filesystem',
     description: 'List Knowledge and Skills Markdown files across workspace, user, and built-in system scopes (or search paired archway-kb via archway.kb.v1).',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        root: { type: 'string', enum: ['knowledge', 'skills'] },
-        scope: { type: 'string', enum: ['workspace', 'user', 'system'] },
-        query: { type: 'string' },
-      },
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_list_filesystem),
   },
   {
     name: 'crm_read_filesystem',
     description: 'Read a Knowledge or Skills Markdown file by virtual path (e.g. skills/system/meddicc-qualification.md or knowledge/workspace/icp.md).',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: { path: { type: 'string', minLength: 1 } },
-      required: ['path'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_read_filesystem),
   },
   {
     name: 'crm_put_filesystem',
     description: 'Create or update a Knowledge or Skills file in standalone mode, or submit a kb_propose_update draft when paired with archway-kb.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', minLength: 1 },
-        title: { type: 'string' },
-        tldr: { type: 'string' },
-        content_markdown: { type: 'string', minLength: 1 },
-        decline_code: { type: 'string' },
-      },
-      required: ['path', 'content_markdown'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_put_filesystem),
   },
   {
     name: 'crm_manage_user_memory',
     description: 'List, add, or forget private per-user cross-chat agent preferences and corrections isolated to the calling actor.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['list', 'add', 'delete'] },
-        kind: { type: 'string', enum: ['preference', 'follow_up', 'correction', 'context'] },
-        content: { type: 'string', minLength: 1 },
-        memory_id: { type: 'string', format: 'uuid' },
-      },
-      required: ['action'],
-      oneOf: [
-        {
-          type: 'object',
-          properties: { action: { type: 'string', const: 'list' } },
-          required: ['action'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'add' },
-            kind: { type: 'string', enum: ['preference', 'follow_up', 'correction', 'context'] },
-            content: { type: 'string', minLength: 1 },
-          },
-          required: ['action', 'content'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'delete' },
-            memory_id: { type: 'string', format: 'uuid' },
-          },
-          required: ['action', 'memory_id'],
-        },
-      ],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_manage_user_memory),
   },
   {
     name: 'crm_get_workspace_policy',
     description: 'Inspect the three-channel workspace governance policy matrix (in_app, agents, api) and personal agent autonomy settings.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_get_workspace_policy),
   },
   {
     name: 'crm_restore_deleted_record',
     description: 'List soft-deleted CRM records in Deleted Items or restore an archived record back to active state under deletion policy checks.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['list', 'restore'] },
-        object_slug: { type: 'string' },
-        record_id: { type: 'string', format: 'uuid' },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-      },
-      required: ['action'],
-      oneOf: [
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'list' },
-            object_slug: { type: 'string' },
-            limit: { type: 'integer', minimum: 1, maximum: 100 },
-          },
-          required: ['action'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'restore' },
-            object_slug: { type: 'string' },
-            record_id: { type: 'string', format: 'uuid' },
-          },
-          required: ['action', 'object_slug', 'record_id'],
-        },
-      ],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_restore_deleted_record),
   },
   {
     name: 'crm_manage_capture_policy',
     description: 'Inspect or update mailbox auto-capture mode (off, on_reply, on_outbound, always) and exclusion categories, or list and restore quarantined activities.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['get_policy', 'list_exclusions', 'restore_exclusion'] },
-        mailbox_key: { type: 'string' },
-        exclusion_id: { type: 'string', format: 'uuid' },
-      },
-      required: ['action'],
-      oneOf: [
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'get_policy' },
-            mailbox_key: { type: 'string' },
-          },
-          required: ['action'],
-        },
-        {
-          type: 'object',
-          properties: { action: { type: 'string', const: 'list_exclusions' } },
-          required: ['action'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'restore_exclusion' },
-            exclusion_id: { type: 'string', format: 'uuid' },
-          },
-          required: ['action', 'exclusion_id'],
-        },
-      ],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_manage_capture_policy),
   },
   {
     name: 'crm_invoke_mcp_connector',
     description: 'List registered outbound MCP client connectors, discover tools on an external or Estate MCP endpoint, or invoke a connector tool under SSRF and Action Ledger guards.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['list', 'discover', 'invoke'] },
-        connector_slug: { type: 'string' },
-        tool_name: { type: 'string' },
-        arguments: { type: 'object' },
-        warrant_token: { type: 'string' },
-      },
-      required: ['action'],
-      oneOf: [
-        {
-          type: 'object',
-          properties: { action: { type: 'string', const: 'list' } },
-          required: ['action'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'discover' },
-            connector_slug: { type: 'string', minLength: 1 },
-          },
-          required: ['action', 'connector_slug'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'invoke' },
-            connector_slug: { type: 'string', minLength: 1 },
-            tool_name: { type: 'string', minLength: 1 },
-            arguments: { type: 'object' },
-            warrant_token: { type: 'string' },
-          },
-          required: ['action', 'connector_slug', 'tool_name'],
-        },
-      ],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_invoke_mcp_connector),
   },
   {
     name: 'crm_manage_rules_and_formulas',
     description: 'List cross-record validation rules and computed formula fields, or evaluate them against a live CRM record.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['list', 'evaluate'] },
-        object_slug: { type: 'string' },
-        record_id: { type: 'string', format: 'uuid' },
-      },
-      required: ['action'],
-      oneOf: [
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'list' },
-            object_slug: { type: 'string' },
-          },
-          required: ['action'],
-        },
-        {
-          type: 'object',
-          properties: {
-            action: { type: 'string', const: 'evaluate' },
-            object_slug: { type: 'string' },
-            record_id: { type: 'string', format: 'uuid' },
-          },
-          required: ['action', 'object_slug', 'record_id'],
-        },
-      ],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_manage_rules_and_formulas),
   },
   {
     name: 'crm_generate_meeting_prep',
     description: 'Generate an autonomous CRM-first Meeting Prep brief combining attendee warmth, deal risks, active Knowledge/Skills context, and prior rep corrections.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object_slug: { type: 'string' },
-        record_id: { type: 'string', format: 'uuid' },
-        booking_id: { type: 'string', format: 'uuid' },
-        title: { type: 'string' },
-      },
-      required: ['object_slug', 'record_id'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_generate_meeting_prep),
   },
 
   // =========================================================================
@@ -1341,15 +528,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       destructiveHint: false,
       requiresActionLedgerWarrant: true,
     },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        quote_id: { type: 'string', format: 'uuid' },
-        recipient_email: { type: 'string', format: 'email' },
-        warrant_token: { type: 'string' },
-      },
-      required: ['quote_id', 'recipient_email'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_issue_quote),
   },
   {
     name: 'crm_advance_deal_stage',
@@ -1360,16 +539,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       destructiveHint: false,
       requiresActionLedgerWarrant: true,
     },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        deal_id: { type: 'string', format: 'uuid' },
-        stage_slug: { type: 'string' },
-        patch: { type: 'object' },
-        warrant_token: { type: 'string' },
-      },
-      required: ['deal_id', 'stage_slug'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_advance_deal_stage),
   },
   {
     name: 'crm_propose_merge',
@@ -1380,20 +550,12 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       destructiveHint: true,
       requiresActionLedgerWarrant: true,
     },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object: { type: 'string' },
-        winner_id: { type: 'string', format: 'uuid' },
-        loser_id: { type: 'string', format: 'uuid' },
-        reason: { type: 'string' },
-        warrant_token: { type: 'string' },
-      },
-      required: ['object', 'winner_id', 'loser_id'],
-    },
+    inputSchema: zodToMcpInputSchema(MCP_TOOL_ZOD_SCHEMAS.crm_propose_merge),
   },
-  ...CRM_V24_MCP_TOOLS,
-  ...CRM_V25_PIPELINE_MCP_TOOLS,
+  ...[...CRM_V24_MCP_TOOLS, ...CRM_V25_PIPELINE_MCP_TOOLS].map((tool) => {
+    const zodSchema = MCP_TOOL_ZOD_SCHEMAS[tool.name];
+    return zodSchema ? { ...tool, inputSchema: zodToMcpInputSchema(zodSchema) } : tool;
+  }),
 ];
 
 const MCP_TOOL_BY_NAME = new Map<string, McpToolDefinition>(CRM_MCP_TOOLS.map((t) => [t.name, t]));
@@ -1767,6 +929,28 @@ function assertAgentToolPolicy(ctx: ActorContext, toolName: string): void {
   }
 }
 
+/**
+ * Enforce MCP 2025-06-18 structuredContent contract: every tool result must serialize as a
+ * plain JSON object (never a bare array, primitive, or null).
+ */
+export function toMcpStructuredObject(value: unknown): Record<string, unknown> {
+  if (Array.isArray(value)) {
+    return { items: value };
+  }
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    !(value instanceof Date) &&
+    !(value instanceof RegExp) &&
+    !(value instanceof Map) &&
+    !(value instanceof Set) &&
+    !ArrayBuffer.isView(value)
+  ) {
+    return value as Record<string, unknown>;
+  }
+  return { value: value instanceof Date ? value.toISOString() : value === undefined ? null : value };
+}
+
 export async function handleCrmMcpRequest(
   runtime: CrmMcpRuntime,
   ctx: ActorContext,
@@ -1941,12 +1125,13 @@ async function dispatchCrmMcpRequest(
     try {
       assertAgentToolPolicy(agentCtx, name);
       const value = await dispatchTool(runtime, agentCtx, name, args);
+      const structured = toMcpStructuredObject(value);
       return {
         jsonrpc: '2.0',
         id,
         result: {
-          content: [{ type: 'text', text: JSON.stringify(value) }],
-          structuredContent: value,
+          content: [{ type: 'text', text: JSON.stringify(structured) }],
+          structuredContent: structured,
         },
       };
     } catch (err) {
@@ -2116,12 +1301,20 @@ async function dispatchTool(
   }
 
   if (name === 'crm_get_record_history') {
-    return runtime.repo.getRecordHistory(
+    const history = await runtime.repo.getRecordHistory(
       ctx,
       String(args.object),
       String(args.id),
       args.field ? String(args.field) : undefined,
     );
+    if (Array.isArray(history)) {
+      return { history, count: history.length };
+    }
+    if (history && typeof history === 'object' && Array.isArray((history as { history?: unknown }).history)) {
+      const rows = (history as { history: unknown[] }).history;
+      return { ...(history as Record<string, unknown>), history: rows, count: rows.length };
+    }
+    return { history: [], count: 0 };
   }
 
   if (name === 'crm_score_dedupe') {
@@ -2211,11 +1404,19 @@ async function dispatchTool(
     if (!runtime.listMemories) {
       throw new CrmDomainError(503, 'MEMORY_UNAVAILABLE', 'Institutional memory repository not attached to MCP runtime');
     }
-    return runtime.listMemories(ctx, {
+    const memories = await runtime.listMemories(ctx, {
       objectSlug: args.object_slug ? String(args.object_slug) : undefined,
       recordId: args.record_id ? String(args.record_id) : undefined,
       category: args.category ? String(args.category) : undefined,
     });
+    if (Array.isArray(memories)) {
+      return { memories, count: memories.length };
+    }
+    if (memories && typeof memories === 'object' && Array.isArray((memories as { memories?: unknown }).memories)) {
+      const rows = (memories as { memories: unknown[] }).memories;
+      return { ...(memories as Record<string, unknown>), memories: rows, count: rows.length };
+    }
+    return memories;
   }
 
   // === LOW/STANDARD-RISK AUDITED WRITES ===

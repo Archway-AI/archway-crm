@@ -304,6 +304,8 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
   const strArr: OpenApiSchema = { type: 'array', items: { type: 'string' } };
   const envelope = (extraProps: Record<string, OpenApiSchema>, required: string[] = ['ok']): OpenApiSchema =>
     obj({ ok: { type: 'boolean' }, ...extraProps }, { required, additionalProperties: true });
+  const reqEnv = (extraProps: Record<string, OpenApiSchema>, requiredKeys?: string[]): OpenApiSchema =>
+    envelope(extraProps, ['ok', ...(requiredKeys ?? Object.keys(extraProps))]);
 
   return {
     // -----------------------------------------------------------------------
@@ -319,7 +321,14 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
             message: { type: 'string' },
             retryable: { type: 'boolean' },
             details: anyObj,
-            remediation: anyObj,
+            remediation: obj(
+              {
+                action: { type: 'string' },
+                suggested_tool: { type: 'string' },
+                hint: { type: 'string' },
+              },
+              { required: ['action', 'hint'], additionalProperties: true },
+            ),
           },
           { required: ['code', 'message'] },
         ),
@@ -377,11 +386,12 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       ['ok', 'winnerId', 'loserId', 'redirectRecorded', 'appliedFields'],
     ),
-    ClipperUpsertResponse: envelope({
-      record: anyObj,
-      company: anyObj,
-      person: anyObj,
-      deal: anyObj,
+    ClipperUpsertResponse: reqEnv({
+      company: { anyOf: [anyObj, { type: 'null' }] },
+      person: { anyOf: [anyObj, { type: 'null' }] },
+      enrichment: { anyOf: [anyObj, { type: 'null' }] },
+      origin_bucket: { type: 'string' },
+      origin_locked: { type: 'boolean' },
     }),
     RecordQueryCursor: obj(
       {
@@ -440,9 +450,219 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       ['ok', 'coalescedInputCount', 'results'],
     ),
-    CompositeEnvelope: envelope({
+    CompositeEnvelope: reqEnv({
+      results: anyObj,
+    }),
+    LinkCreateResponse: reqEnv({ link: anyObj }),
+    LinkDeleteResponse: reqEnv({ id: { type: 'string', format: 'uuid' }, deleted: { type: 'boolean' } }),
+    DeletedFlagResponse: reqEnv({ deleted: { type: 'boolean' } }),
+    RevokedFlagResponse: reqEnv({ revoked: { type: 'boolean' } }),
+    RemovedFlagResponse: reqEnv({ removed: { type: 'boolean' } }),
+    DeletedItemsResponse: reqEnv({ items: anyArr }),
+    ViewsListResponse: reqEnv({ views: anyArr }),
+    ViewItemResponse: reqEnv({ view: anyObj }),
+    ViewColumnsResponse: reqEnv({ slug: { type: 'string' }, columns_config: anyObj }),
+    RecordLayoutResponse: reqEnv({ object_slug: { type: 'string' }, layout: { anyOf: [anyObj, { type: 'null' }] } }),
+    ListsResponse: reqEnv({ lists: anyArr }),
+    ListEntriesResponse: reqEnv({ list: anyObj, entries: anyArr }),
+    DocumentsListResponse: reqEnv({ documents: anyArr }),
+    DocumentItemResponse: reqEnv({ document: anyObj }),
+    RelationshipScoreResponse: reqEnv({ relationship: { anyOf: [anyObj, { type: 'null' }] } }),
+    RelationshipScoresListResponse: reqEnv({ scores: anyArr }),
+    RelationshipRecomputeResponse: reqEnv({
+      companies_scored: { type: 'integer' },
+      people_scored: { type: 'integer' },
+      top_relationships: anyArr,
+    }),
+    EnrichmentPolicyResponse: reqEnv({ policy: anyObj }),
+    RecordEnrichResponse: reqEnv({ enrichment: anyObj }),
+    EnrichBatchResponse: reqEnv({
+      processed: { type: 'integer' },
+      succeeded: { type: 'integer' },
+      failed: { type: 'integer' },
       results: anyArr,
     }),
+    PipelineItemResponse: reqEnv({ pipeline: anyObj }),
+    PipelineStageUpdateResponse: reqEnv({ pipeline: anyObj, weakening: anyObj }),
+    PipelineDeleteResponse: reqEnv({ pipeline_slug: { type: 'string' } }),
+    TransferDealPipelineResponse: reqEnv({
+      deal: anyObj,
+      from_pipeline_slug: { type: 'string' },
+      from_stage_slug: { type: 'string' },
+      to_pipeline_slug: { type: 'string' },
+      to_stage_slug: { type: 'string' },
+    }),
+    ApplyPipelineProposalResponse: reqEnv({ applied: { type: 'boolean' }, pipeline: anyObj }),
+    StageApprovalResponse: reqEnv({
+      status: { type: 'string', enum: ['approved', 'pending_approval'] },
+      actionId: { type: 'string' },
+    }),
+    MilestonesListResponse: reqEnv({ milestones: anyArr }),
+    MilestoneItemResponse: reqEnv({ milestone: anyObj }),
+    CommentsListResponse: reqEnv({ comments: anyArr }),
+    CommentItemResponse: reqEnv({ comment: anyObj }),
+    ProductsListResponse: reqEnv({ products: anyArr }),
+    ProductItemResponse: reqEnv({ product: anyObj }),
+    PriceBooksListResponse: reqEnv({ price_books: anyArr }),
+    PriceBookItemResponse: reqEnv({ price_book: anyObj }),
+    QuotePricePreviewResponse: reqEnv({ pricing: anyObj }),
+    FxRatesListResponse: reqEnv({ fx_rates: anyArr }),
+    FxRateItemResponse: reqEnv({ fx_rate: anyObj }),
+    CatalogBootstrapResponse: reqEnv({ products: anyArr, price_books: anyArr, fx_rates: anyArr, calendars: anyArr }),
+    AttributionTouchResponse: reqEnv({ touch: anyObj }),
+    AttributionReportResponse: reqEnv({ attribution: anyObj }),
+    WebFunnelResponse: reqEnv({ funnel: { anyOf: [anyObj, { type: 'null' }] } }),
+    RenewalRadarResponse: reqEnv({ renewals: { anyOf: [anyObj, { type: 'null' }] } }),
+    PipelineWaterfallResponse: reqEnv({ waterfall: anyObj }),
+    ExecutiveDigestResponse: reqEnv({
+      digest: anyObj,
+      webhook_status: { type: 'string' },
+      webhooks_dispatched: { type: 'boolean' },
+    }),
+    EvidenceDropResponse: reqEnv({ evidence_drop: anyObj }),
+    ReportWidgetsListResponse: reqEnv({ widgets: anyArr }),
+    ReportWidgetItemResponse: reqEnv({ widget: anyObj }),
+    CustomAnalyticsQueryResponse: reqEnv({ result: anyObj }),
+    DashboardsListResponse: reqEnv({ dashboards: anyArr }),
+    DashboardItemResponse: reqEnv({ dashboard: anyObj }),
+    OriginBucketsResponse: reqEnv({ origin_buckets: anyObj, catalog: anyArr }),
+    RevivalRadarResponse: reqEnv({ revival_radar: anyObj }),
+    ThreadingGapsResponse: reqEnv({ threading_gaps: anyObj }),
+    QueuedProposalsBatchResponse: reqEnv({ queued: anyArr, skipped: anyArr, eligible_count: { type: 'integer' } }),
+    ImapMailboxConnectResponse: reqEnv({
+      sealed: { type: 'boolean' },
+      binding_ref: { type: 'string' },
+      mailbox: anyObj,
+    }),
+    MailboxItemResponse: reqEnv({ mailbox: anyObj }),
+    MailboxQuotaResponse: reqEnv({ quota: anyObj }),
+    EmailTrackingStatsResponse: reqEnv({ stats: anyArr }),
+    EmailTrackingEventResponse: reqEnv({ event: anyObj }),
+    CalendarsListResponse: reqEnv({ calendars: anyArr }),
+    CalendarItemResponse: reqEnv({ calendar: anyObj }),
+    CadencesListResponse: reqEnv({ runs: anyArr, health: anyObj }),
+    CadenceBatchPreviewResponse: reqEnv({
+      template_id: { type: 'string' },
+      template_revision: { type: 'string' },
+      assigned: strArr,
+      skipped: anyArr,
+    }),
+    CadenceBatchEnrollResponse: reqEnv({
+      cadence_slug: { type: 'string' },
+      enrolled_count: { type: 'integer' },
+      skipped_count: { type: 'integer' },
+      enrolled: anyArr,
+      skipped: anyArr,
+    }),
+    CadenceRunItemResponse: reqEnv({ run: anyObj }),
+    SequenceTemplatesListResponse: reqEnv({
+      templates: anyArr,
+      automated_outbound_interlocked: { type: 'boolean' },
+    }),
+    TemplatesListResponse: reqEnv({ templates: anyArr }),
+    TemplateItemResponse: reqEnv({ template: anyObj }),
+    InboxNotesListResponse: reqEnv({ notes: anyArr }),
+    PortalTokensListResponse: reqEnv({
+      portals: anyArr,
+      portals_base_url: { type: 'string' },
+      api_base_url: { type: 'string' },
+    }),
+    AuthUsersListResponse: reqEnv({ users: anyArr }),
+    AuthUserItemResponse: reqEnv({ user: anyObj }),
+    AgentPrincipalsListResponse: reqEnv({ principals: anyArr }),
+    AgentPrincipalCreateResponse: reqEnv({ principal: anyObj, api_key: { type: 'string' } }),
+    AgentPrincipalItemResponse: reqEnv({ principal: anyObj }),
+    AgentKillSwitchResponse: reqEnv({ killed_count: { type: 'integer' }, killed_slugs: strArr }),
+    SimulationResponse: reqEnv({ simulation: anyObj }),
+    AgentBriefResponse: reqEnv({ brief: anyObj }),
+    AgentLeasesListResponse: reqEnv({ leases: anyArr }),
+    AgentLeaseItemResponse: reqEnv({ lease: anyObj }),
+    AgentLeaseReleaseResponse: reqEnv({ released: { type: 'boolean' } }),
+    AgentRunsListResponse: reqEnv({ runs: anyArr }),
+    AgentRunItemResponse: reqEnv({ run: anyObj }),
+    AgentEvalReportResponse: reqEnv({ report: anyObj }),
+    AskHistoryResponse: reqEnv({ sessions: anyArr }),
+    AskExecuteResponse: reqEnv({
+      action_id: { type: 'string' },
+      mode: { type: 'string' },
+      status: { type: 'string' },
+      summary: { type: 'string' },
+      result: {},
+    }),
+    AskBootstrapResponse: reqEnv({
+      threads: anyArr,
+      active_thread: { anyOf: [anyObj, { type: 'null' }] },
+      backfill_jobs: anyArr,
+      embedding_stats: anyObj,
+    }),
+    AskThreadsListResponse: reqEnv({ threads: anyArr }),
+    AskThreadDetailResponse: reqEnv({ thread: anyObj, turns: anyArr }),
+    AskV2Response: reqEnv({
+      session_id: { type: 'string' },
+      thread: anyObj,
+      turn: anyObj,
+      answer_markdown: { type: 'string' },
+    }),
+    AskApplySchemaResponse: reqEnv({
+      object_slug: { type: 'string' },
+      field_slug: { type: 'string' },
+      applied: anyObj,
+      backfill_job: { anyOf: [anyObj, { type: 'null' }] },
+    }),
+    BackfillJobsListResponse: reqEnv({ jobs: anyArr }),
+    BackfillJobItemResponse: reqEnv({ job: anyObj }),
+    EmbeddingStatsResponse: reqEnv({ stats: anyObj }),
+    SemanticSearchResponse: reqEnv({
+      query: { type: 'string' },
+      embedding_model: { type: 'string' },
+      dimensions: { type: 'integer' },
+      used_api: { type: 'boolean' },
+      hits: anyArr,
+    }),
+    MemoriesListResponse: reqEnv({ memories: anyArr }),
+    MemoryItemResponse: reqEnv({ memory: anyObj }),
+    CaptureExclusionsListResponse: reqEnv({ exclusions: anyArr }),
+    MeetingPrepsListResponse: reqEnv({ preps: anyArr }),
+    MeetingPrepItemResponse: reqEnv({ prep: anyObj }),
+    NotificationsListResponse: reqEnv({ notifications: anyArr, unread_count: { type: 'integer' } }),
+    PlaybooksListResponse: reqEnv({ playbooks: anyArr, runs: anyArr }),
+    RulesListResponse: reqEnv({ rules: anyArr }),
+    RuleItemResponse: reqEnv({ rule: anyObj }),
+    FormulaFieldsListResponse: reqEnv({ fields: anyArr }),
+    FormulaFieldItemResponse: reqEnv({ field: anyObj }),
+    GovernancePoliciesResponse: reqEnv({ policy: anyObj, policies: anyArr }),
+    AgentSettingsResponse: reqEnv({ settings: anyObj }),
+    RbacPoliciesListResponse: reqEnv({ policies: anyArr }),
+    RbacPolicyItemResponse: reqEnv({ policy: anyObj }),
+    QuotasResponse: reqEnv({ quotas: anyObj }),
+    TeamsListResponse: reqEnv({ teams: anyArr }),
+    TeamItemResponse: reqEnv({ team: anyObj }),
+    TerritoryEvaluationResponse: reqEnv({ evaluation: anyObj }),
+    SsoProvidersListResponse: reqEnv({ providers: anyArr }),
+    SsoProviderItemResponse: reqEnv({ provider: anyObj }),
+    ScimTokensListResponse: reqEnv({ tokens: anyArr }),
+    WebhookSubscriptionsListResponse: reqEnv({ subscriptions: anyArr }),
+    WebhookSubscriptionCreateResponse: reqEnv({ subscription: anyObj, signing_secret: { type: 'string' } }),
+    WebhookSubscriptionItemResponse: reqEnv({ subscription: anyObj }),
+    WebhookDeliveriesListResponse: reqEnv({ deliveries: anyArr }),
+    WebhookDeliveryItemResponse: reqEnv({ delivery: anyObj }),
+    SlackConfigResponse: reqEnv({
+      connection: { anyOf: [anyObj, { type: 'null' }] },
+      deliveries: anyArr,
+      interaction_webhook_url: { type: 'string', format: 'uri' },
+    }),
+    SlackConnectionUpsertResponse: reqEnv({
+      connection: anyObj,
+      interaction_webhook_url: { type: 'string', format: 'uri' },
+    }),
+    SlackDeliveriesListResponse: reqEnv({ deliveries: anyArr }),
+    SlackDeliveryItemResponse: reqEnv({ delivery: anyObj }),
+    ConnectorsListResponse: reqEnv({ connectors: anyArr }),
+    ConnectorItemResponse: reqEnv({ connector: anyObj }),
+    WorkerSpecsResponse: reqEnv({ workflows: anyArr }),
+    WorkerStatusResponse: reqEnv({ heartbeat: { anyOf: [anyObj, { type: 'null' }] }, workflows: anyArr }),
+    FilesystemFileResponse: reqEnv({ file: anyObj }),
+    GtmJourneyResponse: reqEnv({ journey: anyObj }),
     MigrationEntityCounts: obj(
       {
         companies: { type: 'integer', minimum: 0 },
@@ -2090,6 +2310,9 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     const responses: Record<string, unknown> = def.responses
       ? { ...def.responses }
       : jsonResponse(def.status ?? '200', 'Success', def.response ?? 'OkEnvelope');
+    if (def.auth !== false && routePath.startsWith('/v1/')) {
+      Object.assign(responses, errRef('401'));
+    }
     for (const errStatus of def.errors ?? []) {
       Object.assign(responses, errRef(errStatus));
     }
@@ -2230,7 +2453,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/auth/standalone/users', {
     tags: ['Auth'],
     summary: 'List standalone local users in the active organization (human admin only)',
-    response: 'AuthUsersEnvelope',
+    response: 'AuthUsersListResponse',
     errors: ['403'],
   });
   route('post', '/v1/auth/standalone/users', {
@@ -2238,8 +2461,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Create a standalone local workspace user with role assignment (human admin only)',
     body: 'StandaloneUserCreateRequest',
     status: '201',
-    response: 'AuthUsersEnvelope',
-    errors: ['403', '409', '422'],
+    response: 'AuthUserItemResponse',
+    errors: ['400', '403', '409', '422'],
   });
   route('get', '/v1/warrants/pending', {
     tags: ['Agent Governance'],
@@ -2249,19 +2472,19 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('limit', { type: 'integer', minimum: 1, maximum: 200, default: 50 }),
     ],
     response: 'WarrantEnvelope',
-    errors: ['403'],
+    errors: ['400', '403'],
   });
   route('get', '/v1/warrants/{actionId}', {
     tags: ['Agent Governance'],
     summary: 'Inspect a single standalone local Action Ledger warrant by actionId',
     response: 'WarrantEnvelope',
-    errors: ['404'],
+    errors: ['403', '404'],
   });
   route('post', '/v1/warrants/{actionId}/approve', {
     tags: ['Agent Governance'],
     summary: 'Approve a pending standalone warrant and mint a single-use war_local_v1 token',
     response: 'WarrantEnvelope',
-    errors: ['403'],
+    errors: ['403', '404', '409'],
   });
   route('post', '/v1/warrants/{actionId}/reject', {
     tags: ['Agent Governance'],
@@ -2269,7 +2492,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'WarrantRejectRequest',
     bodyRequired: false,
     response: 'WarrantEnvelope',
-    errors: ['403'],
+    errors: ['403', '404', '409'],
   });
 
   // =========================================================================
@@ -2326,39 +2549,41 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Fetch default or query-selected pipeline board with Stage-Gate Blueprints and integer-cents totals',
     params: [qParam('pipeline')],
     response: 'PipelineBoardEnvelope',
+    errors: ['403', '404'],
   });
   route('get', '/v1/pipelines/{slug}/board', {
     tags: ['Pipelines'],
     summary: 'Fetch pipeline board with Stage-Gate Blueprints and integer-cents totals',
     response: 'PipelineBoardEnvelope',
-    errors: ['404'],
+    errors: ['403', '404'],
   });
   route('get', '/v1/pipelines', {
     tags: ['Pipelines'],
     summary: 'List deal pipelines, stages, and templates',
     params: [qParam('include_archived', { type: 'boolean' })],
     response: 'PipelinesListResponse',
+    errors: ['403'],
   });
   route('post', '/v1/pipelines', {
     tags: ['Pipelines'],
     summary: 'Create a deal pipeline with stages',
     body: 'CreatePipelineRequest',
     status: '201',
-    response: 'PipelineEnvelope',
-    errors: ['409', '422'],
+    response: 'PipelineItemResponse',
+    errors: ['400', '403', '409', '422'],
   });
   route('get', '/v1/pipelines/{slug}', {
     tags: ['Pipelines'],
     summary: 'Get one deal pipeline and stage counts',
-    response: 'PipelineEnvelope',
-    errors: ['404'],
+    response: 'PipelineItemResponse',
+    errors: ['403', '404'],
   });
   route('patch', '/v1/pipelines/{slug}', {
     tags: ['Pipelines'],
     summary: 'Update pipeline settings',
     body: 'UpdatePipelineRequest',
-    response: 'PipelineEnvelope',
-    errors: ['404', '422'],
+    response: 'PipelineItemResponse',
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('delete', '/v1/pipelines/{slug}', {
     tags: ['Pipelines'],
@@ -2371,36 +2596,36 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     ],
     body: 'DeletePipelineRequest',
     bodyRequired: false,
-    response: 'PipelineEnvelope',
-    errors: ['404', '409'],
+    response: 'PipelineDeleteResponse',
+    errors: ['403', '404', '409'],
   });
   route('post', '/v1/pipelines/{slug}/set-default', {
     tags: ['Pipelines'],
     summary: 'Set default pipeline',
-    response: 'PipelineEnvelope',
-    errors: ['404'],
+    response: 'PipelineItemResponse',
+    errors: ['403', '404', '409'],
   });
   route('post', '/v1/pipelines/{slug}/stages', {
     tags: ['Pipelines'],
     summary: 'Add a stage to a pipeline',
     body: 'CreatePipelineStageRequest',
     status: '201',
-    response: 'PipelineEnvelope',
-    errors: ['409', '422'],
+    response: 'PipelineItemResponse',
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('put', '/v1/pipelines/{slug}/stages', {
     tags: ['Pipelines'],
     summary: 'Reorder, upsert, or remove stages',
     body: 'ReplacePipelineStagesRequest',
     response: 'PipelineEnvelope',
-    errors: ['422'],
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('patch', '/v1/pipelines/{slug}/stages/{stageSlug}', {
     tags: ['Pipelines'],
     summary: 'Update pipeline stage and gates',
     body: 'UpdatePipelineStageRequest',
-    response: 'PipelineEnvelope',
-    errors: ['404', '422'],
+    response: 'PipelineStageUpdateResponse',
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('delete', '/v1/pipelines/{slug}/stages/{stageSlug}', {
     tags: ['Pipelines'],
@@ -2409,24 +2634,24 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'DeletePipelineStageRequest',
     bodyRequired: false,
     response: 'PipelineEnvelope',
-    errors: ['404', '409'],
+    errors: ['403', '404', '409'],
   });
   route('post', '/v1/deals/{id}/transfer-pipeline', {
     tags: ['Pipelines'],
     summary: 'Transfer deal across pipelines',
     body: 'TransferDealPipelineRequest',
-    response: 'PipelineEnvelope',
-    errors: ['404', '422'],
+    response: 'TransferDealPipelineResponse',
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('post', '/v1/deals/{dealId}/request-stage-approval', {
     tags: ['Pipelines'],
     summary: 'Request an Action Ledger approval warrant before moving a deal into a governed stage such as closed_won',
     body: 'StageApprovalRequest',
     responses: {
-      ...jsonResponse('200', 'Approved immediately', 'WarrantEnvelope'),
-      ...jsonResponse('202', 'Pending human approval in Action Ledger', 'WarrantEnvelope'),
+      ...jsonResponse('200', 'Approved immediately', 'StageApprovalResponse'),
+      ...jsonResponse('202', 'Pending human approval in Action Ledger', 'StageApprovalResponse'),
     },
-    errors: ['403', '404', '422'],
+    errors: ['400', '403', '404', '409', '422'],
   });
 
   // =========================================================================
@@ -2438,32 +2663,32 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'RecordMutationRequest',
     status: '201',
     response: 'RecordEnvelope',
-    errors: ['409', '422'],
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('get', '/v1/objects/{slug}/records/{id}', {
     tags: ['Records'],
     summary: 'Fetch a single record by ID (follows X-Merged-Into redirects)',
     response: 'RecordEnvelope',
-    errors: ['404'],
+    errors: ['403', '404'],
   });
   route('patch', '/v1/objects/{slug}/records/{id}', {
     tags: ['Records'],
     summary: 'Update record fields with crm-kernel validation, Stage-Gate Blueprints, and immutable audit diff',
     body: 'RecordMutationRequest',
     response: 'RecordEnvelope',
-    errors: ['403', '404', '422'],
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('delete', '/v1/objects/{slug}/records/{id}', {
     tags: ['Records'],
     summary: 'Soft-archive a record under FORCE RLS while preserving immutable audit history',
     response: 'RecordArchiveResponse',
-    errors: ['403', '404'],
+    errors: ['403', '404', '409'],
   });
   route('post', '/v1/objects/{slug}/records/{id}/restore', {
     tags: ['Records'],
     summary: 'Restore a soft-deleted CRM record back to active state',
     response: 'RecordRestoreResponse',
-    errors: ['404'],
+    errors: ['403', '404', '409'],
   });
   route('get', '/v1/deleted-items', {
     tags: ['Records'],
@@ -2472,7 +2697,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('object_slug'),
       qParam('limit', { type: 'integer', minimum: 1, maximum: 200 }),
     ],
-    response: 'WorkspaceEnvelope',
+    response: 'DeletedItemsResponse',
+    errors: ['403'],
   });
   route('put', '/v1/objects/{slug}/upsert/{uniqueField}/{value}', {
     tags: ['Records'],
@@ -2482,21 +2708,21 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       ...jsonResponse('200', 'Updated existing record', 'RecordEnvelope'),
       ...jsonResponse('201', 'Created record', 'RecordEnvelope'),
     },
-    errors: ['422'],
+    errors: ['400', '403', '409', '422'],
   });
   route('post', '/v1/objects/{slug}/batch/upsert', {
     tags: ['Records'],
     summary: 'Duplicate-safe batch upsert of up to 500 records by unique field under FORCE RLS',
     body: 'BatchUpsertRequest',
     response: 'BatchUpsertEnvelope',
-    errors: ['422'],
+    errors: ['400', '403', '409', '422'],
   });
   route('post', '/v1/objects/{slug}/merge', {
     tags: ['Records'],
     summary: 'Lossless record merge with optional side-by-side winning_fields overrides, link/activity transfer, and tombstone redirect',
     body: 'MergeRecordsRequest',
     response: 'RecordMergeResponse',
-    errors: ['403', '404', '422'],
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('get', '/v1/objects/{slug}/duplicates', {
     tags: ['Records'],
@@ -2507,6 +2733,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('limit', { type: 'integer', minimum: 1, maximum: 200 }),
     ],
     response: 'DuplicateCandidatesEnvelope',
+    errors: ['400', '403'],
   });
   route('post', '/v1/objects/{slug}/query', {
     tags: ['Records'],
@@ -2514,7 +2741,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'RecordQueryRequest',
     bodyRequired: false,
     response: 'ListEnvelope',
-    errors: ['422'],
+    errors: ['400', '403', '404', '422'],
   });
   route('post', '/v1/objects/{slug}/export.csv', {
     tags: ['Records'],
@@ -2552,26 +2779,27 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Fetch 360 record context (links, quotes, activities, tasks, history, memories, documents)',
     params: [qParam('compact', { type: 'boolean' })],
     response: 'Record360Envelope',
-    errors: ['404'],
+    errors: ['403', '404'],
   });
   route('get', '/v1/objects/{slug}/records/{id}/context', {
     tags: ['Records'],
     summary: 'Fetch full or compact agent-ready record context packet under RBAC field masking',
     params: [qParam('compact', { type: 'boolean' })],
     response: 'Record360Envelope',
-    errors: ['404'],
+    errors: ['403', '404'],
   });
   route('get', '/v1/objects/{slug}/records/{id}/history', {
     tags: ['Records'],
     summary: 'Fetch immutable field-level audit history for a record (optionally filtered by field slug)',
     params: [qParam('field')],
     response: 'HistoryEnvelope',
-    errors: ['404'],
+    errors: ['403', '404'],
   });
   route('get', '/v1/objects/{slug}/records/{id}/relationship', {
     tags: ['Intelligence'],
     summary: 'Fetch computed relationship strength score and warm-intro team graph for a single record',
-    response: 'RelationshipEnvelope',
+    response: 'RelationshipScoreResponse',
+    errors: ['403', '404'],
   });
   route('post', '/v1/objects/{slug}/records/{id}/compose-email', {
     tags: ['Records'],
@@ -2579,41 +2807,43 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'ComposeRecordEmailRequest',
     status: '201',
     response: 'ComposeEmailResponse',
-    errors: ['403', '409', '422'],
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('get', '/v1/objects/{slug}/records/{id}/documents', {
     tags: ['Documents'],
     summary: 'List deal/account documents (W-9, MSA, SOC 2, Order Forms)',
-    response: 'DocumentEnvelope',
+    response: 'DocumentsListResponse',
+    errors: ['403', '404'],
   });
   route('post', '/v1/objects/{slug}/records/{id}/documents', {
     tags: ['Documents'],
     summary: 'Attach a document reference to a record (optionally shared in Buyer Quote Room)',
     body: 'CreateDealDocumentRequest',
     status: '201',
-    response: 'DocumentEnvelope',
-    errors: ['422'],
+    response: 'DocumentItemResponse',
+    errors: ['400', '403', '404', '422'],
   });
   route('post', '/v1/objects/{slug}/records/{id}/documents/upload', {
     tags: ['Documents'],
     summary: 'Upload a binary deal-room document (PDF/PNG/JPEG/CSV/DOCX/XLSX up to 5 MiB) into tenant-isolated FORCE RLS blob storage',
     body: 'UploadDealDocumentRequest',
     status: '201',
-    response: 'DocumentEnvelope',
-    errors: ['422'],
+    response: 'DocumentItemResponse',
+    errors: ['400', '403', '404', '422'],
   });
   route('get', '/v1/documents/{id}/download', {
     tags: ['Documents'],
     summary: 'Download a tenant-isolated binary deal-room document with SHA-256 ETag and nosniff headers',
     responses: mediaResponse('200', 'Binary file download', 'application/octet-stream', { type: 'string', format: 'binary' }),
-    errors: ['404'],
+    errors: ['403', '404'],
   });
   route('post', '/v1/objects/{slug}/records/{id}/enrich', {
     tags: ['Enrichment'],
     summary: 'Run waterfall domain + AI firmographic enrichment and persist institutional memory',
     body: 'EnrichRecordRequest',
     bodyRequired: false,
-    response: 'EnrichmentEnvelope',
+    response: 'RecordEnrichResponse',
+    errors: ['403', '404', '422'],
   });
   route('post', '/v1/composite', {
     tags: ['Records'],
@@ -2621,21 +2851,21 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'CompositeRequest',
     status: '201',
     response: 'CompositeEnvelope',
-    errors: ['422'],
+    errors: ['400', '403', '409', '422'],
   });
   route('post', '/v1/records/links', {
     tags: ['Records'],
     summary: 'Link two CRM records with an optional Buying Committee role',
     body: 'CreateLinkRequest',
     status: '201',
-    response: 'LinkEnvelope',
-    errors: ['422'],
+    response: 'LinkCreateResponse',
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('delete', '/v1/records/links/{id}', {
     tags: ['Records'],
     summary: 'Remove a record link under FORCE RLS',
-    response: 'LinkEnvelope',
-    errors: ['404'],
+    response: 'LinkDeleteResponse',
+    errors: ['403', '404'],
   });
   route('post', '/v1/activities', {
     tags: ['Records'],
@@ -2643,7 +2873,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'CreateActivityRequest',
     status: '201',
     response: 'ActivityEnvelope',
-    errors: ['422'],
+    errors: ['400', '403', '422'],
   });
   route('post', '/v1/tasks', {
     tags: ['Tasks'],
@@ -2651,24 +2881,24 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'CreateTaskRequest',
     status: '201',
     response: 'TaskEnvelope',
-    errors: ['422'],
+    errors: ['400', '403', '422'],
   });
   route('patch', '/v1/tasks/{id}', {
     tags: ['Tasks'],
     summary: 'Update task status, priority, due date, or assignee',
     body: 'UpdateTaskRequest',
     response: 'TaskEnvelope',
-    errors: ['404', '422'],
+    errors: ['400', '403', '404', '422'],
   });
   route('get', '/v1/lists', {
     tags: ['Lists'],
     summary: 'List curated workspace collections and segments',
-    response: 'ListCollectionEnvelope',
+    response: 'ListsResponse',
   });
   route('get', '/v1/lists/{slug}/entries', {
     tags: ['Lists'],
     summary: 'List records and entry metadata inside a curated list',
-    response: 'ListCollectionEnvelope',
+    response: 'ListEntriesResponse',
     errors: ['404'],
   });
   route('post', '/v1/lists/{slug}/entries', {
@@ -2677,13 +2907,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'ListEntryRequest',
     status: '201',
     response: 'ListCollectionEnvelope',
-    errors: ['404', '422'],
+    errors: ['403', '404', '422'],
   });
   route('delete', '/v1/lists/{slug}/entries/{recordId}', {
     tags: ['Lists'],
     summary: 'Remove a record entry from a curated list',
-    response: 'DeleteResultEnvelope',
-    errors: ['404'],
+    response: 'RemovedFlagResponse',
+    errors: ['403', '404'],
   });
   route('post', '/v1/bulk/jobs', {
     tags: ['Migration'],
@@ -2691,7 +2921,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'CreateBulkJobRequest',
     status: '201',
     response: 'BulkJobCreateResponse',
-    errors: ['403', '422'],
+    errors: ['400', '403', '409', '422'],
   });
   route('post', '/v1/bulk/csv', {
     tags: ['Migration'],
@@ -2701,7 +2931,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       ...jsonResponse('200', 'Dry-run CSV preview', 'BulkCsvDryRunResponse'),
       ...jsonResponse('201', 'Committed CSV import job', 'BulkCsvCommitResponse'),
     },
-    errors: ['422'],
+    errors: ['400', '403', '409', '422'],
   });
   route('post', '/v1/bulk/csv/chunked', {
     tags: ['Migration'],
@@ -2709,7 +2939,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'ChunkedCsvIngestRequest',
     status: '201',
     response: 'BulkJobEnvelope',
-    errors: ['422'],
+    errors: ['400', '403', '409', '422'],
   });
   route('post', '/v1/import/migrate', {
     tags: ['Migration'],
@@ -2719,7 +2949,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       ...jsonResponse('200', 'Dry-run migration preview', 'MigrationResult'),
       ...jsonResponse('201', 'Committed migration result', 'MigrationResult'),
     },
-    errors: ['413', '422'],
+    errors: ['400', '403', '409', '413', '422'],
   });
   route('post', '/v1/routing/inbound', {
     tags: ['GTM Router'],
@@ -2746,7 +2976,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'CreateQuoteRequest',
     status: '201',
     response: 'QuoteEnvelope',
-    errors: ['404', '422'],
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('post', '/v1/quotes/{quoteId}/decide', {
     tags: ['Revenue & CPQ'],
@@ -2756,7 +2986,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       ...jsonResponse('200', 'Decision applied', 'QuoteEnvelope'),
       ...jsonResponse('202', 'Pending Action Ledger approval', 'QuoteEnvelope'),
     },
-    errors: ['403', '404', '422'],
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('post', '/v1/quotes/{quoteId}/issue', {
     tags: ['Revenue & CPQ'],
@@ -2764,97 +2994,98 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'QuoteIssueRequest',
     bodyRequired: false,
     response: 'QuoteEnvelope',
-    errors: ['403', '404'],
+    errors: ['400', '403', '404', '409'],
   });
   route('get', '/v1/quotes/{id}/signers', {
     tags: ['Buyer Portals'],
     summary: 'List sequential multi-signer approval chain on a quote',
     response: 'QuoteSignersResponse',
+    errors: ['403', '404'],
   });
   route('put', '/v1/quotes/{id}/signers', {
     tags: ['Buyer Portals'],
     summary: 'Configure sequential Legal / Finance / Executive e-sign chain on a quote',
     body: 'QuoteSignersPutRequest',
     response: 'QuoteSignersResponse',
-    errors: ['422'],
+    errors: ['400', '403', '404', '422'],
   });
   route('get', '/v1/deals/{id}/milestones', {
     tags: ['Buyer Portals'],
     summary: 'List Mutual Action Plan milestones for a deal room',
-    response: 'DealRoomCollabEnvelope',
+    response: 'MilestonesListResponse',
   });
   route('post', '/v1/deals/{id}/milestones', {
     tags: ['Buyer Portals'],
     summary: 'Create or update a Mutual Action Plan milestone',
     body: 'DealMilestoneUpsertRequest',
     status: '201',
-    response: 'DealRoomCollabEnvelope',
-    errors: ['422'],
+    response: 'MilestoneItemResponse',
+    errors: ['403', '422'],
   });
   route('patch', '/v1/deals/{id}/milestones/{milestoneId}', {
     tags: ['Buyer Portals'],
     summary: 'Update status or fields on an existing Mutual Action Plan milestone',
     body: 'DealMilestonePatchRequest',
-    response: 'DealRoomCollabEnvelope',
-    errors: ['404', '422'],
+    response: 'MilestoneItemResponse',
+    errors: ['403', '404', '422'],
   });
   route('get', '/v1/deals/{id}/comments', {
     tags: ['Buyer Portals'],
     summary: 'List Buyer Deal Room 2.0 Q&A comments',
-    response: 'DealRoomCollabEnvelope',
+    response: 'CommentsListResponse',
   });
   route('post', '/v1/deals/{id}/comments', {
     tags: ['Buyer Portals'],
     summary: 'Post a seller reply to Buyer Deal Room 2.0 Q&A thread',
     body: 'DealCommentCreateRequest',
     status: '201',
-    response: 'DealRoomCollabEnvelope',
-    errors: ['422'],
+    response: 'CommentItemResponse',
+    errors: ['403', '422'],
   });
   route('get', '/v1/products', {
     tags: ['Revenue & CPQ'],
     summary: 'List CPQ product catalog items with volume tiers',
-    response: 'CatalogEnvelope',
+    response: 'ProductsListResponse',
   });
   route('post', '/v1/products', {
     tags: ['Revenue & CPQ'],
     summary: 'Create CPQ product SKU',
     body: 'CreateProductRequest',
     status: '201',
-    response: 'CatalogEnvelope',
-    errors: ['422'],
+    response: 'ProductItemResponse',
+    errors: ['403', '422'],
   });
   route('get', '/v1/price-books', {
     tags: ['Revenue & CPQ'],
     summary: 'List CPQ price books',
-    response: 'CatalogEnvelope',
+    response: 'PriceBooksListResponse',
   });
   route('post', '/v1/price-books', {
     tags: ['Revenue & CPQ'],
     summary: 'Create CPQ price book',
     body: 'CreatePriceBookRequest',
     status: '201',
-    response: 'CatalogEnvelope',
-    errors: ['422'],
+    response: 'PriceBookItemResponse',
+    errors: ['403', '422'],
   });
   route('post', '/v1/quotes/price-preview', {
     tags: ['Revenue & CPQ'],
     summary: 'Compute integer-cents CPQ quote pricing with price book, volume tiers, and FX conversion',
     body: 'PriceQuotePreviewRequest',
-    response: 'CatalogEnvelope',
-    errors: ['422'],
+    response: 'QuotePricePreviewResponse',
+    errors: ['400', '422'],
   });
   route('get', '/v1/fx-rates', {
     tags: ['Revenue & CPQ'],
     summary: 'List org FX conversion rates (integer micros)',
-    response: 'CatalogEnvelope',
+    response: 'FxRatesListResponse',
   });
   route('put', '/v1/fx-rates', {
     tags: ['Revenue & CPQ'],
     summary: 'Upsert FX conversion rate',
     body: 'UpsertFxRateRequest',
-    response: 'CatalogEnvelope',
-    errors: ['422'],
+    response: 'FxRateItemResponse',
+    errors: ['403', '422'],
   });
   route('get', '/v1/forecast', {
     tags: ['Revenue & CPQ'],
@@ -2865,42 +3096,44 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('pipeline'),
     ],
     response: 'ForecastResponse',
+    errors: ['400', '403'],
   });
   route('put', '/v1/forecast/quotas', {
     tags: ['Revenue & CPQ'],
     summary: 'Upsert rep/team quarterly quota and manager commit override',
     body: 'UpsertRepQuotaRequest',
     response: 'ForecastQuotaResponse',
-    errors: ['422'],
+    errors: ['400', '403', '422'],
   });
   route('post', '/v1/deals/{id}/attribution', {
     tags: ['Revenue & CPQ'],
     summary: 'Record a multi-touch campaign or channel attribution touch on a deal',
     body: 'CreateAttributionTouchRequest',
     status: '201',
-    response: 'AnalyticsEnvelope',
+    response: 'AttributionTouchResponse',
     errors: ['422'],
   });
   route('get', '/v1/analytics/revenue', {
     tags: ['Analytics'],
     summary: 'Compute semantic-layer pipeline and closed revenue measures in integer cents',
     response: 'RevenueAnalyticsResponse',
+    errors: ['403'],
   });
   route('get', '/v1/analytics/attribution', {
     tags: ['Analytics'],
     summary: 'Multi-touch campaign & channel revenue attribution report',
     params: [qParam('currency', { type: 'string' })],
-    response: 'AnalyticsEnvelope',
+    response: 'AttributionReportResponse',
   });
   route('get', '/v1/analytics/web-funnel', {
     tags: ['Analytics'],
     summary: 'Website lead capture, intent signals, attribution, and booking funnel',
-    response: 'AnalyticsEnvelope',
+    response: 'WebFunnelResponse',
   });
   route('get', '/v1/analytics/renewals', {
     tags: ['Analytics'],
     summary: 'ARR/MRR, expansion pipeline, NRR, and renewal radar',
-    response: 'AnalyticsEnvelope',
+    response: 'RenewalRadarResponse',
   });
   route('post', '/v1/analytics/snapshots', {
     tags: ['Analytics'],
@@ -2914,7 +3147,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Analytics'],
     summary: 'Compute stage-by-stage pipeline waterfall movement between two snapshot dates',
     body: 'PipelineWaterfallRequest',
-    response: 'AnalyticsEnvelope',
+    response: 'PipelineWaterfallResponse',
     errors: ['422'],
   });
   route('get', '/v1/analytics/snapshots/export.ndjson', {
@@ -2971,26 +3204,26 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Generate an AI-ready Executive Pipeline Review & Weekly GTM Digest with optional Slack/Discord/webhook dispatch',
     body: 'ExecutiveDigestRequest',
     bodyRequired: false,
-    response: 'AnalyticsEnvelope',
+    response: 'ExecutiveDigestResponse',
   });
   route('post', '/v1/reports/evidence-drop', {
     tags: ['Analytics'],
     summary: 'Generate zero-PII GTM evidence drop brief',
     body: 'EvidenceDropRequest',
     bodyRequired: false,
-    response: 'AnalyticsEnvelope',
+    response: 'EvidenceDropResponse',
   });
   route('get', '/v1/reports/widgets', {
     tags: ['Analytics'],
     summary: 'List saved custom report widgets for /reports',
-    response: 'AnalyticsEnvelope',
+    response: 'ReportWidgetsListResponse',
   });
   route('post', '/v1/reports/widgets', {
     tags: ['Analytics'],
     summary: 'Create or update a saved custom report widget',
     body: 'ReportWidgetUpsertRequest',
     status: '201',
-    response: 'AnalyticsEnvelope',
+    response: 'ReportWidgetItemResponse',
     errors: ['422'],
   });
   route('put', '/v1/reports/widgets/reorder', {
@@ -3003,33 +3236,33 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('delete', '/v1/reports/widgets/{slug}', {
     tags: ['Analytics'],
     summary: 'Delete a saved custom report widget by slug',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
     errors: ['404'],
   });
   route('post', '/v1/analytics/query', {
     tags: ['Analytics'],
     summary: 'Run a bounded zero-raw-SQL crm-kernel aggregate query over standard or custom objects under FORCE RLS and RBAC',
     body: 'CustomAnalyticsQueryRequest',
-    response: 'AnalyticsEnvelope',
-    errors: ['422'],
+    response: 'CustomAnalyticsQueryResponse',
+    errors: ['400', '403', '422'],
   });
   route('get', '/v1/reports/dashboards', {
     tags: ['Analytics'],
     summary: 'List multi-tab custom report dashboards and digest schedules',
-    response: 'AnalyticsEnvelope',
+    response: 'DashboardsListResponse',
   });
   route('post', '/v1/reports/dashboards', {
     tags: ['Analytics'],
     summary: 'Create or update a custom report dashboard tab',
     body: 'ReportDashboardUpsertRequest',
     status: '201',
-    response: 'AnalyticsEnvelope',
+    response: 'DashboardItemResponse',
     errors: ['422'],
   });
   route('delete', '/v1/reports/dashboards/{slug}', {
     tags: ['Analytics'],
     summary: 'Delete a custom report dashboard tab by slug',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
     errors: ['404'],
   });
   route('get', '/v1/reports/dashboards/{slug}/preview-digest', {
@@ -3088,6 +3321,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Mail'],
     summary: 'List connected rep mailboxes with privacy tiers, daily caps, and signed BCC addresses',
     response: 'MailboxListResponse',
+    errors: ['403'],
   });
   route('post', '/v1/mailboxes', {
     tags: ['Mail'],
@@ -3095,42 +3329,42 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'CreateMailboxRequest',
     status: '201',
     response: 'MailboxEnvelope',
-    errors: ['422'],
+    errors: ['400', '403', '409', '422'],
   });
   route('post', '/v1/mailboxes/imap', {
     tags: ['Integrations & OAuth'],
     summary: 'Seal and connect an SSRF-hardened generic IMAP/SMTP/CalDAV mailbox into the AES-256-GCM vault',
     body: 'ImapMailboxConnectRequest',
     status: '201',
-    response: 'MailboxEnvelope',
-    errors: ['422'],
+    response: 'ImapMailboxConnectResponse',
+    errors: ['400', '403', '422'],
   });
   route('post', '/v1/mailboxes/{id}/sync', {
     tags: ['Mail'],
     summary: 'Sync inbound and outbound messages for a connected mailbox with thread matching and capture rules',
     body: 'SyncMailboxRequest',
     response: 'MailboxEnvelope',
-    errors: ['404', '422'],
+    errors: ['400', '403', '404', '422'],
   });
   route('post', '/v1/mailboxes/{id}/send', {
     tags: ['Mail'],
     summary: 'Send a 1:1 email through a connected rep mailbox enforcing opt-out consent, caps, and Action Ledger warrants',
     body: 'SendMailboxEmailRequest',
     response: 'MailboxEnvelope',
-    errors: ['403', '404', '422'],
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('patch', '/v1/mailboxes/{id}/limits', {
     tags: ['Mail'],
     summary: 'Configure per-mailbox hourly/daily send limits and opt-in open/click tracking',
     body: 'MailboxLimitsUpdateRequest',
-    response: 'MailboxEnvelope',
-    errors: ['404', '422'],
+    response: 'MailboxItemResponse',
+    errors: ['400', '403', '404', '422'],
   });
   route('get', '/v1/mailboxes/{id}/quota', {
     tags: ['Mail'],
     summary: 'Inspect current hourly and daily send usage and remaining quota for a mailbox',
-    response: 'MailboxEnvelope',
-    errors: ['404'],
+    response: 'MailboxQuotaResponse',
+    errors: ['403', '404'],
   });
   route('post', '/v1/mail/inbound/bcc', {
     tags: ['Integrations & OAuth'],
@@ -3183,14 +3417,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Mail'],
     summary: 'Get sequence A/B variant open, click, reply, and bounce engagement statistics',
     params: [qParam('template_slug')],
-    response: 'InboxEnvelope',
+    response: 'EmailTrackingStatsResponse',
   });
   route('post', '/v1/email-tracking/events', {
     tags: ['Mail'],
     summary: 'Record an email engagement tracking event (open, click, reply, or bounce) for A/B analytics',
     body: 'EmailTrackingEventCreateRequest',
     status: '201',
-    response: 'InboxEnvelope',
+    response: 'EmailTrackingEventResponse',
     errors: ['422'],
   });
   route('get', '/v1/public/track/open/{token}', {
@@ -3208,13 +3442,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/calendars', {
     tags: ['Scheduling'],
     summary: 'List two-way calendar connections and working-hours availability rules',
-    response: 'CalendarEnvelope',
+    response: 'CalendarsListResponse',
   });
   route('put', '/v1/calendars', {
     tags: ['Scheduling'],
     summary: 'Upsert calendar connection & working-hours rule',
     body: 'UpsertCalendarConnectionRequest',
-    response: 'CalendarEnvelope',
+    response: 'CalendarItemResponse',
     errors: ['422'],
   });
   route('get', '/v1/integrations/status', {
@@ -3255,7 +3489,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/cadences', {
     tags: ['Inbox & Sequences'],
     summary: 'List active, paused, completed, and cancelled sequence cadence runs with health summary',
-    response: 'CadenceEnvelope',
+    response: 'CadencesListResponse',
+    errors: ['403'],
   });
   route('post', '/v1/cadences/enroll', {
     tags: ['Inbox & Sequences'],
@@ -3263,91 +3498,96 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'EnrollCadenceRequest',
     status: '201',
     response: 'CadenceEnvelope',
-    errors: ['403', '422'],
+    errors: ['400', '403', '409', '422'],
   });
   route('post', '/v1/cadences/preview-batch', {
     tags: ['Inbox & Sequences'],
     summary: 'Preview assignments and obtain template_id and template_revision for enrollment',
     body: 'CadenceBatchRequest',
-    response: 'CadenceEnvelope',
-    errors: ['409', '422'],
+    response: 'CadenceBatchPreviewResponse',
+    errors: ['400', '403', '409', '422'],
   });
   route('post', '/v1/cadences/enroll-batch', {
     tags: ['Inbox & Sequences'],
     summary: 'Enroll with multi-inbox rotation using template_id and template_revision from preview-batch',
     body: 'CadenceBatchRequest',
     status: '201',
-    response: 'CadenceEnvelope',
-    errors: ['409', '422'],
+    response: 'CadenceBatchEnrollResponse',
+    errors: ['400', '403', '409', '422'],
   });
   route('post', '/v1/cadences/enroll-reviewed', {
     tags: ['Inbox & Sequences'],
     summary: 'Enroll for step approval using template_id and template_revision from preview-batch',
     body: 'CadenceBatchRequest',
     status: '201',
-    response: 'CadenceEnvelope',
-    errors: ['409', '422'],
+    response: 'CadenceBatchEnrollResponse',
+    errors: ['400', '403', '409', '422'],
   });
   route('post', '/v1/cadences/{id}/advance', {
     tags: ['Inbox & Sequences'],
     summary: 'Advance a due sequence cadence run to its next step under durable dispatch claim protection',
     response: 'CadenceEnvelope',
-    errors: ['404', '409'],
+    errors: ['403', '404', '409'],
   });
   route('post', '/v1/cadences/{id}/pause', {
     tags: ['Inbox & Sequences'],
     summary: 'Pause an active enrolled sequence run',
     body: 'CadenceReasonRequest',
     bodyRequired: false,
-    response: 'CadenceEnvelope',
+    response: 'CadenceRunItemResponse',
+    errors: ['403', '404', '409'],
   });
   route('post', '/v1/cadences/{id}/resume', {
     tags: ['Inbox & Sequences'],
     summary: 'Resume a paused sequence run immediately when overdue',
-    response: 'CadenceEnvelope',
+    response: 'CadenceRunItemResponse',
+    errors: ['403', '404', '409'],
   });
   route('post', '/v1/cadences/{id}/cancel', {
     tags: ['Inbox & Sequences'],
     summary: 'Cancel an active or paused sequence run permanently',
     body: 'CadenceReasonRequest',
     bodyRequired: false,
-    response: 'CadenceEnvelope',
+    response: 'CadenceRunItemResponse',
+    errors: ['403', '404', '409'],
   });
   route('get', '/v1/sequence-templates', {
     tags: ['Inbox & Sequences'],
     summary: 'List reusable multi-step sequence templates with live enrollment and reply-rate metrics',
-    response: 'InboxEnvelope',
+    response: 'SequenceTemplatesListResponse',
   });
   route('post', '/v1/sequence-templates', {
     tags: ['Inbox & Sequences'],
     summary: 'Create or update a reusable multi-step sequence template (1 to 10 steps)',
     body: 'SequenceTemplateUpsertRequest',
     status: '201',
-    response: 'InboxEnvelope',
-    errors: ['422'],
+    response: 'TemplateItemResponse',
+    errors: ['403', '422'],
   });
   route('delete', '/v1/sequence-templates/{slug}', {
     tags: ['Inbox & Sequences'],
     summary: 'Delete a reusable multi-step sequence template by slug',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
+    errors: ['403', '404'],
   });
   route('get', '/v1/email-templates', {
     tags: ['Inbox & Sequences'],
     summary: 'List reusable email templates with extracted {{variable}} merge tokens',
-    response: 'InboxEnvelope',
+    response: 'TemplatesListResponse',
   });
   route('post', '/v1/email-templates', {
     tags: ['Inbox & Sequences'],
     summary: 'Create or update a reusable email template',
     body: 'UpsertEmailTemplateRequest',
     status: '201',
-    response: 'InboxEnvelope',
-    errors: ['422'],
+    response: 'TemplateItemResponse',
+    errors: ['403', '422'],
   });
   route('delete', '/v1/email-templates/{slug}', {
     tags: ['Inbox & Sequences'],
     summary: 'Delete a reusable email template',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
+    errors: ['403', '404'],
   });
   route('get', '/v1/inbox/threads', {
     tags: ['Inbox & Sequences'],
@@ -3359,18 +3599,20 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('assignee'),
     ],
     response: 'InboxThreadsResponse',
-    errors: ['422'],
+    errors: ['400', '403', '422'],
   });
   route('patch', '/v1/inbox/threads/{threadKey}/state', {
     tags: ['Inbox & Sequences'],
     summary: 'Assign, snooze, close, reopen, tag, or reprioritize a shared inbox thread',
     body: 'InboxThreadStatePatchRequest',
     response: 'InboxEnvelope',
+    errors: ['400', '403', '404', '422'],
   });
   route('get', '/v1/inbox/threads/{threadKey}/notes', {
     tags: ['Inbox & Sequences'],
     summary: 'List private internal team notes on an inbox thread',
-    response: 'InboxEnvelope',
+    response: 'InboxNotesListResponse',
+    errors: ['403', '404'],
   });
   route('post', '/v1/inbox/threads/{threadKey}/notes', {
     tags: ['Inbox & Sequences'],
@@ -3443,7 +3685,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Public Portals'],
     summary: 'List minted website lead forms, booking links, and quote room tokens',
     params: [qParam('kind', { type: 'string', enum: ['quote_room', 'lead_form', 'booking_link'] })],
-    response: 'PortalTokenEnvelope',
+    response: 'PortalTokensListResponse',
   });
   route('post', '/v1/portals/tokens', {
     tags: ['Public Portals'],
@@ -3456,7 +3698,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('delete', '/v1/portals/tokens/{id}', {
     tags: ['Public Portals'],
     summary: 'Revoke a minted portal token or website lead capture form immediately',
-    response: 'DeleteResultEnvelope',
+    response: 'RevokedFlagResponse',
+    errors: ['404'],
   });
   route('get', '/v1/public/forms/{token}', {
     tags: ['Public Portals'],
@@ -3566,7 +3809,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Allow buyers and agency clients to submit signed POs, brand asset links, or security documents directly inside a Deal Room',
     body: 'PublicQuoteDocumentSubmitRequest',
     status: '201',
-    response: 'DocumentEnvelope',
+    response: 'DocumentItemResponse',
     errors: ['401', '422'],
   });
   route('get', '/v1/public/quotes/{token}/documents/{docId}/download', {
@@ -3582,7 +3825,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Post a live buyer Q&A comment from Buyer Deal Room 2.0 directly into Team Inbox (/inbox)',
     body: 'PublicQuoteCommentRequest',
     status: '201',
-    response: 'DealRoomCollabEnvelope',
+    response: 'CommentItemResponse',
     errors: ['401', '422'],
   });
   route('post', '/v1/public/quotes/{token}/milestones/{milestoneId}', {
@@ -3590,7 +3833,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     auth: false,
     summary: 'Toggle a buyer-owned or joint Mutual Action Plan milestone from Buyer Deal Room 2.0 (seller-owned milestones rejected 403)',
     body: 'PublicMilestoneToggleRequest',
-    response: 'DealRoomCollabEnvelope',
+    response: 'MilestoneItemResponse',
     errors: ['401', '403', '422'],
   });
 
@@ -3602,7 +3845,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Tenant-isolated Hybrid Full-Text + Trigram + Memory RRF Search',
     body: 'HybridSearchRequest',
     response: 'HybridSearchResponse',
-    errors: ['422'],
+    errors: ['400', '403', '422'],
   });
   route('post', '/v1/nl-filter', {
     tags: ['Search'],
@@ -3614,7 +3857,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/search/embeddings/stats', {
     tags: ['Search'],
     summary: 'Inspect dense semantic embedding index coverage and model metadata',
-    response: 'SearchEnvelope',
+    response: 'EmbeddingStatsResponse',
   });
   route('post', '/v1/search/embeddings/reindex', {
     tags: ['Search'],
@@ -3627,8 +3870,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Search'],
     summary: 'Query dense semantic embeddings across CRM conversations and records using SQL cosine similarity',
     body: 'SemanticSearchRequest',
-    response: 'SearchEnvelope',
-    errors: ['422'],
+    response: 'SemanticSearchResponse',
+    errors: ['400', '422'],
   });
   route('get', '/v1/memory', {
     tags: ['Institutional Memory'],
@@ -3642,48 +3885,48 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       }),
       qParam('limit', { type: 'integer', minimum: 1, maximum: 200 }),
     ],
-    response: 'MemoryEnvelope',
+    response: 'MemoriesListResponse',
   });
   route('post', '/v1/memory', {
     tags: ['Institutional Memory'],
     summary: 'Record an institutional account/deal memory',
     body: 'CreateAccountMemoryRequest',
     status: '201',
-    response: 'MemoryEnvelope',
+    response: 'MemoryItemResponse',
     errors: ['422'],
   });
   route('get', '/v1/enrichment/policy', {
     tags: ['Enrichment'],
     summary: 'Get always-on enrichment waterfall policy and commercial provider order',
-    response: 'EnrichmentEnvelope',
+    response: 'EnrichmentPolicyResponse',
   });
   route('put', '/v1/enrichment/policy', {
     tags: ['Enrichment'],
     summary: 'Update always-on enrichment policy and Apollo/PDL/Clearbit/Webhook provider waterfall',
     body: 'EnrichmentPolicyUpsertRequest',
-    response: 'EnrichmentEnvelope',
-    errors: ['422'],
+    response: 'EnrichmentPolicyResponse',
+    errors: ['403', '422'],
   });
   route('post', '/v1/enrichment/apollo/search', {
     tags: ['Enrichment'],
     summary: 'Search prospects via BYO Apollo People Search and optionally persist email-less prospects by apollo_id',
     body: 'ApolloSearchRequest',
     response: 'ApolloSearchResult',
-    errors: ['422'],
+    errors: ['400', '403', '422'],
   });
   route('post', '/v1/enrichment/apollo/enrich', {
     tags: ['Enrichment'],
     summary: 'Estimate credits with confirmation gate and run Apollo People Enrichment (/people/match or /people/bulk_match)',
     body: 'ApolloEnrichRequest',
     response: 'ApolloEnrichResult',
-    errors: ['422'],
+    errors: ['400', '403', '422'],
   });
   route('post', '/v1/objects/{slug}/enrich-batch', {
     tags: ['Enrichment'],
     summary: 'Run policy-ordered commercial + live web/DNS enrichment across a batch of records',
     body: 'EnrichBatchRequest',
-    response: 'EnrichmentEnvelope',
-    errors: ['422'],
+    response: 'EnrichBatchResponse',
+    errors: ['403', '422'],
   });
   route('get', '/v1/intelligence/relationships', {
     tags: ['Intelligence'],
@@ -3692,12 +3935,12 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('object_slug', { type: 'string', enum: ['company', 'person'] }),
       qParam('limit', { type: 'integer', minimum: 1, maximum: 500, default: 100 }),
     ],
-    response: 'RelationshipEnvelope',
+    response: 'RelationshipScoresListResponse',
   });
   route('post', '/v1/intelligence/relationships/recompute', {
     tags: ['Intelligence'],
     summary: 'Recompute live relationship strength, reply velocity, and warm-intro team graphs across org accounts',
-    response: 'RelationshipEnvelope',
+    response: 'RelationshipRecomputeResponse',
   });
 
   // =========================================================================
@@ -3706,27 +3949,28 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/webhooks', {
     tags: ['Webhooks'],
     summary: 'List outbound signed webhook subscriptions',
-    response: 'WebhookEnvelope',
+    response: 'WebhookSubscriptionsListResponse',
   });
   route('post', '/v1/webhooks', {
     tags: ['Webhooks'],
     summary: 'Create outbound HMAC-signed webhook subscription (returns signing_secret once)',
     body: 'CreateWebhookSubscriptionRequest',
     status: '201',
-    response: 'WebhookEnvelope',
-    errors: ['422'],
+    response: 'WebhookSubscriptionCreateResponse',
+    errors: ['403', '422'],
   });
   route('patch', '/v1/webhooks/{id}', {
     tags: ['Webhooks'],
     summary: 'Pause, resume, or update a webhook subscription',
     body: 'UpdateWebhookSubscriptionRequest',
-    response: 'WebhookEnvelope',
-    errors: ['404', '422'],
+    response: 'WebhookSubscriptionItemResponse',
+    errors: ['403', '404', '422'],
   });
   route('delete', '/v1/webhooks/{id}', {
     tags: ['Webhooks'],
     summary: 'Delete a webhook subscription',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
+    errors: ['403', '404'],
   });
   route('get', '/v1/webhooks/deliveries', {
     tags: ['Webhooks'],
@@ -3736,55 +3980,57 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('status'),
       qParam('limit', { type: 'integer', minimum: 1, maximum: 200 }),
     ],
-    response: 'WebhookEnvelope',
+    response: 'WebhookDeliveriesListResponse',
   });
   route('post', '/v1/webhooks/deliveries/{id}/replay', {
     tags: ['Webhooks'],
     summary: 'Replay a failed or dead-lettered webhook delivery',
-    response: 'WebhookEnvelope',
+    response: 'WebhookDeliveryItemResponse',
+    errors: ['404'],
   });
   route('post', '/v1/webhooks/{id}/test', {
     tags: ['Webhooks'],
     summary: 'Send a live signed test delivery (with native Slack/Discord formatting) to a webhook subscription',
-    response: 'WebhookEnvelope',
+    response: 'WebhookDeliveryItemResponse',
+    errors: ['403', '404'],
   });
   route('get', '/v1/integrations/slack', {
     tags: ['Integrations'],
     summary: 'Get Slack connector configuration and recent Block Kit deliveries',
-    response: 'SlackEnvelope',
+    response: 'SlackConfigResponse',
   });
   route('put', '/v1/integrations/slack', {
     tags: ['Integrations'],
     summary: 'Configure native Slack bot, channels, and signing secret ref',
     body: 'SlackConnectionUpsertRequest',
-    response: 'SlackEnvelope',
+    response: 'SlackConnectionUpsertResponse',
     errors: ['403', '422'],
   });
   route('delete', '/v1/integrations/slack', {
     tags: ['Integrations'],
     summary: 'Disconnect native Slack integration',
-    response: 'SlackEnvelope',
+    response: 'DeletedFlagResponse',
     errors: ['403'],
   });
   route('get', '/v1/integrations/slack/deliveries', {
     tags: ['Integrations'],
     summary: 'List recent Slack Block Kit notification and interaction callback deliveries',
     params: [qParam('limit', { type: 'integer', minimum: 1, maximum: 200, default: 30 })],
-    response: 'SlackEnvelope',
+    response: 'SlackDeliveriesListResponse',
   });
   route('post', '/v1/integrations/slack/notify', {
     tags: ['Integrations'],
     summary: 'Dispatch a Slack Deal Alert or interactive Action Ledger Approval card',
     body: 'SlackNotifyRequest',
     status: '201',
-    response: 'SlackEnvelope',
+    response: 'SlackDeliveryItemResponse',
     errors: ['422'],
   });
   route('post', '/v1/integrations/slack/meeting-prep/{prepId}/send', {
     tags: ['Integrations'],
     summary: 'Send a Meeting Prep brief Block Kit message to Slack',
     status: '201',
-    response: 'SlackEnvelope',
+    response: 'SlackDeliveryItemResponse',
     errors: ['404'],
   });
   route('post', '/v1/public/slack/interactions/{orgId}', {
@@ -3803,20 +4049,20 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/connectors/mcp', {
     tags: ['Connectors'],
     summary: 'List registered outbound MCP client connectors',
-    response: 'ConnectorEnvelope',
+    response: 'ConnectorsListResponse',
   });
   route('post', '/v1/connectors/mcp', {
     tags: ['Connectors'],
     summary: 'Register or update an outbound MCP client connector with sealed credential refs',
     body: 'McpConnectorUpsertRequest',
     status: '201',
-    response: 'ConnectorEnvelope',
+    response: 'ConnectorItemResponse',
     errors: ['422'],
   });
   route('delete', '/v1/connectors/mcp/{slug}', {
     tags: ['Connectors'],
     summary: 'Remove an outbound MCP client connector',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
   });
   route('post', '/v1/connectors/mcp/{slug}/discover', {
     tags: ['Connectors'],
@@ -3833,17 +4079,17 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/connectors/catalog', {
     tags: ['Connectors'],
     summary: 'List connector templates',
-    response: 'ConnectorEnvelope',
+    response: 'ConnectorsListResponse',
   });
   route('get', '/v1/workers/status', {
     tags: ['System'],
     summary: 'Inspect the latest per-org durable worker heartbeat and registered workflow specs',
-    response: 'WorkerStatusEnvelope',
+    response: 'WorkerStatusResponse',
   });
   route('get', '/v1/workers/specs', {
     tags: ['System'],
     summary: 'List built-in durable worker workflow specifications and cadences',
-    response: 'WorkerStatusEnvelope',
+    response: 'WorkerSpecsResponse',
   });
   route('post', '/v1/workers/rotting-sweep', {
     tags: ['System'],
@@ -3896,36 +4142,38 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/agents/principals', {
     tags: ['Agent Governance'],
     summary: 'List scoped AI agent principals and Autonomy Ladder readiness',
-    response: 'AgentPrincipalEnvelope',
+    response: 'AgentPrincipalsListResponse',
+    errors: ['403'],
   });
   route('post', '/v1/agents/principals', {
     tags: ['Agent Governance'],
     summary: 'Mint a scoped agent principal & API key (acrm_ag.<org>.<hex>)',
     body: 'CreateAgentPrincipalRequest',
     status: '201',
-    response: 'AgentPrincipalEnvelope',
-    errors: ['422'],
+    response: 'AgentPrincipalCreateResponse',
+    errors: ['400', '403', '409', '422'],
   });
   route('patch', '/v1/agents/principals/{id}', {
     tags: ['Agent Governance'],
     summary: 'Update agent autonomy rung, tool allowlist, hourly budget, or pause/kill status',
     body: 'UpdateAgentPrincipalRequest',
-    response: 'AgentPrincipalEnvelope',
-    errors: ['404', '422'],
+    response: 'AgentPrincipalItemResponse',
+    errors: ['400', '403', '404', '422'],
   });
   route('post', '/v1/agents/kill-switch', {
     tags: ['Agent Governance'],
     summary: 'Org-wide kill switch revoking all active agent principals',
     body: 'AgentKillSwitchRequest',
     bodyRequired: false,
-    response: 'AgentPrincipalEnvelope',
+    response: 'AgentKillSwitchResponse',
+    errors: ['403'],
   });
   route('post', '/v1/agents/simulate', {
     tags: ['Agent Governance'],
     summary: 'Zero-write simulation sandbox (stage gates, forecast delta, merge blast radius)',
     body: 'SimulateActionRequest',
-    response: 'OkEnvelope',
-    errors: ['422'],
+    response: 'SimulationResponse',
+    errors: ['400', '403', '422'],
   });
   route('post', '/v1/agents/classify-reply', {
     tags: ['AI & Agents'],
@@ -3946,7 +4194,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/agents/brief/{slug}/{id}', {
     tags: ['AI & Agents'],
     summary: 'Generate an on-demand executive briefing for a company, person, or deal record',
-    response: 'AgentRunEnvelope',
+    response: 'AgentBriefResponse',
     errors: ['404'],
   });
   route('post', '/v1/agents/magic-fields/{slug}/{id}', {
@@ -3960,6 +4208,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'List pending or decided proposals queued for /today',
     params: [qParam('status'), qParam('limit', { type: 'integer' })],
     response: 'AgentProposalsListResponse',
+    errors: ['403'],
   });
   route('post', '/v1/agent-proposals', {
     tags: ['Agent Governance'],
@@ -3967,7 +4216,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'QueueAgentProposalRequest',
     status: '201',
     response: 'AgentProposalCreateResponse',
-    errors: ['403', '422'],
+    errors: ['400', '403', '422'],
   });
   route('post', '/v1/agent-proposals/{id}/decide', {
     tags: ['Agent Governance'],
@@ -3977,7 +4226,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       ...jsonResponse('200', 'Decision applied', 'AgentProposalDecideResponse'),
       ...jsonResponse('202', 'Pending Action Ledger approval', 'AgentProposalDecideResponse'),
     },
-    errors: ['403', '404', '422'],
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('get', '/v1/agents/leases', {
     tags: ['Multi-Agent Coordination'],
@@ -3987,28 +4236,28 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('record_id', { type: 'string', format: 'uuid' }),
       qParam('holder_agent_slug'),
     ],
-    response: 'AgentLeaseEnvelope',
+    response: 'AgentLeasesListResponse',
   });
   route('post', '/v1/agents/leases', {
     tags: ['Multi-Agent Coordination'],
     summary: 'Claim or renew an exclusive time-bounded record lease',
     body: 'ClaimAgentLeaseRequest',
     status: '201',
-    response: 'AgentLeaseEnvelope',
-    errors: ['409', '422'],
+    response: 'AgentLeaseItemResponse',
+    errors: ['403', '409', '422'],
   });
   route('post', '/v1/agents/leases/release', {
     tags: ['Multi-Agent Coordination'],
     summary: 'Release an active record lease using lease_token or admin privileges',
     body: 'ReleaseAgentLeaseRequest',
-    response: 'AgentLeaseEnvelope',
+    response: 'AgentLeaseReleaseResponse',
     errors: ['403', '422'],
   });
   route('delete', '/v1/agents/leases/{objectSlug}/{recordId}', {
     tags: ['Multi-Agent Coordination'],
     summary: 'Release an active per-record agent lease by path coordinates and optional lease_token query parameter',
     params: [qParam('lease_token')],
-    response: 'AgentLeaseEnvelope',
+    response: 'AgentLeaseReleaseResponse',
     errors: ['403'],
   });
   route('get', '/v1/agents/runs', {
@@ -4021,22 +4270,22 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('record_id', { type: 'string', format: 'uuid' }),
       qParam('limit', { type: 'integer', minimum: 1, maximum: 200, default: 40 }),
     ],
-    response: 'AgentRunEnvelope',
+    response: 'AgentRunsListResponse',
   });
   route('post', '/v1/agents/runs', {
     tags: ['Multi-Agent Coordination'],
     summary: 'Record a cross-bot run or handoff trace (emits crm_agent_handoff SSE and webhook event)',
     body: 'LogAgentRunRequest',
     status: '201',
-    response: 'AgentRunEnvelope',
-    errors: ['422'],
+    response: 'AgentRunItemResponse',
+    errors: ['403', '422'],
   });
   route('post', '/v1/agents/eval', {
     tags: ['Agent Governance'],
     summary: 'Run deterministic vs live AI shadow-evaluation suite',
     body: 'RunShadowEvalRequest',
     bodyRequired: false,
-    response: 'EvalRunEnvelope',
+    response: 'AgentEvalReportResponse',
   });
   route('get', '/v1/agents/eval/runs', {
     tags: ['Agent Governance'],
@@ -4045,14 +4294,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('agent_slug'),
       qParam('limit', { type: 'integer', minimum: 1, maximum: 200, default: 50 }),
     ],
-    response: 'EvalRunEnvelope',
+    response: 'AgentRunsListResponse',
   });
   route('post', '/v1/agents/eval/runs', {
     tags: ['Agent Governance'],
     summary: 'Execute and persist an agent shadow-eval run enforcing 100% opt-out safety and >=1 opt-out test case',
     body: 'RunShadowEvalRequest',
     status: '201',
-    response: 'EvalRunEnvelope',
+    response: 'AgentRunItemResponse',
     errors: ['422'],
   });
   route('post', '/v1/autopilot/pricing-objection', {
@@ -4112,7 +4361,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['AI & Agents'],
     summary: 'Execute or queue in Autopilot an approved proposed action from a saved Ask session',
     body: 'AskExecuteRequest',
-    response: 'AskEnvelope',
+    response: 'AskExecuteResponse',
     errors: ['403', '422'],
   });
   route('get', '/v1/agent/ask/history', {
@@ -4122,36 +4371,36 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('limit', { type: 'integer', minimum: 1, maximum: 100, default: 15 }),
       qParam('actor_id'),
     ],
-    response: 'AskEnvelope',
+    response: 'AskHistoryResponse',
   });
   route('get', '/v1/ask/bootstrap', {
     tags: ['AI & Agents'],
     summary: '1-RTT bootstrap for the full-screen Ask & Act workspace (threads, active turns, backfill jobs, embedding stats)',
     params: [qParam('thread_id', { type: 'string', format: 'uuid' })],
-    response: 'AskEnvelope',
+    response: 'AskBootstrapResponse',
   });
   route('get', '/v1/agent/ask/threads', {
     tags: ['AI & Agents'],
     summary: 'List actor-scoped multi-turn Ask & Act threads',
     params: [qParam('limit', { type: 'integer', minimum: 1, maximum: 100, default: 25 })],
-    response: 'AskEnvelope',
+    response: 'AskThreadsListResponse',
   });
   route('get', '/v1/agent/ask/threads/{threadId}', {
     tags: ['AI & Agents'],
     summary: 'Fetch an Ask & Act thread with all multi-turn messages, tool traces, and rich artifacts',
-    response: 'AskEnvelope',
+    response: 'AskThreadDetailResponse',
     errors: ['404'],
   });
   route('delete', '/v1/agent/ask/threads/{threadId}', {
     tags: ['AI & Agents'],
     summary: 'Delete an actor-scoped Ask & Act thread',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
   });
   route('post', '/v1/agent/ask/v2', {
     tags: ['AI & Agents'],
     summary: 'Multi-turn Ask & Act with dynamic tool calling, inline tables/charts, schema proposals, and governed actions',
     body: 'AskRequestV24',
-    response: 'AskEnvelope',
+    response: 'AskV2Response',
     errors: ['422'],
   });
   route('post', '/v1/agent/ask/stream', {
@@ -4166,26 +4415,26 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Apply a chat-proposed custom field to workspace schema config and optionally launch batch AI backfill',
     body: 'AskApplySchemaRequest',
     status: '201',
-    response: 'ConfigEnvelope',
+    response: 'AskApplySchemaResponse',
     errors: ['403', '422'],
   });
   route('post', '/v1/agent/ask/apply-pipeline', {
     tags: ['AI & Agents'],
     summary: 'Apply Ask & Act pipeline proposal',
     body: 'AskPipelineProposalRequest',
-    response: 'PipelineEnvelope',
+    response: 'ApplyPipelineProposalResponse',
     errors: ['403', '422'],
   });
   route('get', '/v1/agents/backfill-jobs', {
     tags: ['AI & Agents'],
     summary: 'List governed batch AI field backfill jobs',
     params: [qParam('limit', { type: 'integer', minimum: 1, maximum: 100, default: 25 })],
-    response: 'BackfillJobEnvelope',
+    response: 'BackfillJobsListResponse',
   });
   route('get', '/v1/agents/backfill-jobs/{id}', {
     tags: ['AI & Agents'],
     summary: 'Inspect a single governed batch AI field backfill job and its proposed values',
-    response: 'BackfillJobEnvelope',
+    response: 'BackfillJobItemResponse',
     errors: ['404'],
   });
   route('post', '/v1/agents/backfill-field', {
@@ -4193,7 +4442,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Run a governed batch AI custom field backfill job across emails, transcripts, and memories',
     body: 'CreateFieldBackfillJobRequest',
     status: '201',
-    response: 'BackfillJobEnvelope',
+    response: 'BackfillJobItemResponse',
     errors: ['422'],
   });
   route('post', '/v1/agents/backfill-jobs/{id}/apply', {
@@ -4201,7 +4450,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Apply approved proposals from a batch AI field backfill job',
     body: 'ApplyFieldBackfillJobRequest',
     bodyRequired: false,
-    response: 'BackfillJobEnvelope',
+    response: 'BackfillJobItemResponse',
     errors: ['404', '422'],
   });
   route('get', '/v1/capture/suggestions', {
@@ -4255,7 +4504,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['AI & Agents'],
     summary: 'List reversibly quarantined emails and meetings excluded by capture rules',
     params: [qParam('status', { type: 'string', enum: ['quarantined', 'restored', 'all'], default: 'quarantined' })],
-    response: 'CaptureEnvelope',
+    response: 'CaptureExclusionsListResponse',
   });
   route('post', '/v1/capture/exclusions/{id}/restore', {
     tags: ['AI & Agents'],
@@ -4265,20 +4514,20 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/agent/memory', {
     tags: ['AI & Agents'],
     summary: 'List private per-user cross-chat agent preferences and corrections',
-    response: 'MemoryEnvelope',
+    response: 'MemoriesListResponse',
   });
   route('post', '/v1/agent/memory', {
     tags: ['AI & Agents'],
     summary: 'Save a private per-user cross-chat agent preference or correction',
     body: 'UserMemoryCreateRequest',
     status: '201',
-    response: 'MemoryEnvelope',
+    response: 'MemoryItemResponse',
     errors: ['422'],
   });
   route('delete', '/v1/agent/memory/{id}', {
     tags: ['AI & Agents'],
     summary: 'Forget a private per-user cross-chat agent memory',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
   });
   route('get', '/v1/meetings/prep', {
     tags: ['AI & Agents'],
@@ -4288,7 +4537,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('record_id', { type: 'string', format: 'uuid' }),
       qParam('booking_id', { type: 'string', format: 'uuid' }),
     ],
-    response: 'MeetingPrepEnvelope',
+    response: 'MeetingPrepsListResponse',
   });
   route('post', '/v1/meetings/prep', {
     tags: ['AI & Agents'],
@@ -4302,7 +4551,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['AI & Agents'],
     summary: 'Save a rep correction on a Meeting Prep brief so future briefs incorporate it',
     body: 'MeetingPrepCorrectionPatchRequest',
-    response: 'MeetingPrepEnvelope',
+    response: 'MeetingPrepItemResponse',
     errors: ['404', '422'],
   });
 
@@ -4325,20 +4574,20 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Knowledge & Skills'],
     summary: 'Create or update a standalone Knowledge or Skills Markdown file',
     body: 'FilesystemWriteRequest',
-    response: 'FilesystemEnvelope',
+    response: 'FilesystemFileResponse',
     errors: ['422'],
   });
   route('patch', '/v1/filesystem/{path}', {
     tags: ['Knowledge & Skills'],
     summary: 'Rename or move a standalone Knowledge or Skills Markdown file to a new virtual path',
     body: 'FilesystemMoveRequest',
-    response: 'FilesystemEnvelope',
+    response: 'FilesystemFileResponse',
     errors: ['404', '422'],
   });
   route('delete', '/v1/filesystem/{path}', {
     tags: ['Knowledge & Skills'],
     summary: 'Delete a non-system Knowledge or Skills file',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
   });
   route('post', '/v1/kb/propose', {
     tags: ['Knowledge & Skills'],
@@ -4352,38 +4601,38 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Directory & Views'],
     summary: 'List saved Directory views (filters, column layouts, sort specs)',
     params: [qParam('object_slug')],
-    response: 'WorkspaceEnvelope',
+    response: 'ViewsListResponse',
   });
   route('post', '/v1/views', {
     tags: ['Directory & Views'],
     summary: 'Create or update a workspace saved view',
     body: 'CreateSavedViewRequest',
     status: '201',
-    response: 'WorkspaceEnvelope',
+    response: 'ViewItemResponse',
     errors: ['422'],
   });
   route('delete', '/v1/views/{slug}', {
     tags: ['Directory & Views'],
     summary: 'Delete a saved Directory view',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
   });
   route('put', '/v1/views/{slug}/columns', {
     tags: ['Directory & Views'],
     summary: 'Persist spreadsheet column order, widths, pinned state, and joined parent columns on a saved view',
     body: 'ViewColumnsConfigRequest',
-    response: 'WorkspaceEnvelope',
+    response: 'ViewColumnsResponse',
     errors: ['422'],
   });
   route('get', '/v1/layouts/{objectSlug}', {
     tags: ['Workspace'],
     summary: 'Get customizable Record 360 layout sections for an object',
-    response: 'WorkspaceEnvelope',
+    response: 'RecordLayoutResponse',
   });
   route('put', '/v1/layouts/{objectSlug}', {
     tags: ['Workspace'],
     summary: 'Save customizable Record 360 layout sections for an object',
     body: 'RecordLayoutUpsertRequest',
-    response: 'WorkspaceEnvelope',
+    response: 'RecordLayoutResponse',
     errors: ['422'],
   });
   route('get', '/v1/notifications', {
@@ -4394,7 +4643,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('limit', { type: 'integer', minimum: 1, maximum: 100 }),
       qParam('recipient_actor_id'),
     ],
-    response: 'NotificationEnvelope',
+    response: 'NotificationsListResponse',
   });
   route('post', '/v1/notifications/read', {
     tags: ['Collaboration'],
@@ -4407,101 +4656,101 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Playbooks'],
     summary: 'List built-in CRM playbooks and recent durable playbook execution runs',
     params: [qParam('limit', { type: 'integer', minimum: 1, maximum: 200 })],
-    response: 'PlaybookEnvelope',
+    response: 'PlaybooksListResponse',
   });
   route('get', '/v1/playbook-rules', {
     tags: ['Playbooks'],
     summary: 'List declarative When -> If Filter AST -> Do Action automation rules',
-    response: 'PlaybookEnvelope',
+    response: 'RulesListResponse',
   });
   route('post', '/v1/playbook-rules', {
     tags: ['Playbooks'],
     summary: 'Create or update a declarative automation rule (human admin only)',
     body: 'UpsertPlaybookRuleRequest',
     status: '201',
-    response: 'PlaybookEnvelope',
+    response: 'RuleItemResponse',
     errors: ['403', '422'],
   });
   route('delete', '/v1/playbook-rules/{slug}', {
     tags: ['Playbooks'],
     summary: 'Delete a declarative automation rule by slug (human admin only)',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
     errors: ['403'],
   });
   route('post', '/v1/playbooks/runs/{id}/release', {
     tags: ['Playbooks'],
     summary: 'Release a held durable playbook run back to queued execution',
-    response: 'PlaybookEnvelope',
+    response: 'AgentRunItemResponse',
   });
   route('post', '/v1/playbooks/runs/{id}/dismiss', {
     tags: ['Playbooks'],
     summary: 'Dismiss a held durable playbook run permanently',
-    response: 'PlaybookEnvelope',
+    response: 'AgentRunItemResponse',
   });
   route('post', '/v1/playbooks/runs/{id}/retry', {
     tags: ['Playbooks'],
     summary: 'Retry a failed durable playbook run from its last checkpointed step',
-    response: 'PlaybookEnvelope',
+    response: 'AgentRunItemResponse',
   });
   route('get', '/v1/validation-rules', {
     tags: ['Data Model'],
     summary: 'List cross-record validation rules',
     params: [qParam('object_slug')],
-    response: 'DataModelRuleEnvelope',
+    response: 'RulesListResponse',
   });
   route('post', '/v1/validation-rules', {
     tags: ['Data Model'],
     summary: 'Create or update a cross-record validation rule',
     body: 'ValidationRuleUpsertRequest',
     status: '201',
-    response: 'DataModelRuleEnvelope',
+    response: 'RuleItemResponse',
     errors: ['422'],
   });
   route('delete', '/v1/validation-rules/{id}', {
     tags: ['Data Model'],
     summary: 'Delete a cross-record validation rule by ID',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
   });
   route('get', '/v1/formula-fields', {
     tags: ['Data Model'],
     summary: 'List computed formula and rollup field definitions',
     params: [qParam('object_slug')],
-    response: 'DataModelRuleEnvelope',
+    response: 'FormulaFieldsListResponse',
   });
   route('post', '/v1/formula-fields', {
     tags: ['Data Model'],
     summary: 'Create or update a safe computed formula or rollup field',
     body: 'FormulaFieldUpsertRequest',
     status: '201',
-    response: 'DataModelRuleEnvelope',
+    response: 'FormulaFieldItemResponse',
     errors: ['422'],
   });
   route('delete', '/v1/formula-fields/{id}', {
     tags: ['Data Model'],
     summary: 'Delete a formula field by ID',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
   });
   route('get', '/v1/governance/policies', {
     tags: ['Governance & RBAC'],
     summary: 'Read the three-channel workspace governance policy matrix (in_app, agents, api)',
-    response: 'WorkspaceEnvelope',
+    response: 'GovernancePoliciesResponse',
   });
   route('put', '/v1/governance/policies', {
     tags: ['Governance & RBAC'],
     summary: 'Update the three-channel workspace governance policy matrix',
     body: 'GovernancePoliciesPutRequest',
-    response: 'WorkspaceEnvelope',
+    response: 'GovernancePoliciesResponse',
   });
   route('get', '/v1/agent/settings', {
     tags: ['Governance & RBAC'],
     summary: 'Read personal agent autonomy settings (ask every time vs auto-run)',
-    response: 'WorkspaceEnvelope',
+    response: 'AgentSettingsResponse',
   });
   route('put', '/v1/agent/settings', {
     tags: ['Governance & RBAC'],
     summary: 'Update personal agent autonomy settings while preserving mandatory delete confirmation',
     body: 'AgentSettingsPutRequest',
-    response: 'WorkspaceEnvelope',
+    response: 'AgentSettingsResponse',
   });
   route('get', '/v1/governance/bootstrap', {
     tags: ['Governance & RBAC'],
@@ -4516,7 +4765,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/catalog/bootstrap', {
     tags: ['Revenue & CPQ'],
     summary: 'Fetch products, price books, FX rates, and calendars in one request',
-    response: 'CatalogEnvelope',
+    response: 'CatalogBootstrapResponse',
   });
   route('get', '/v1/reports/bootstrap', {
     tags: ['Analytics'],
@@ -4568,12 +4817,12 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/analytics/origin-buckets', {
     tags: ['Analytics'],
     summary: 'Origin-bucket ROI and motion lanes',
-    response: 'AnalyticsEnvelope',
+    response: 'OriginBucketsResponse',
   });
   route('get', '/v1/analytics/revival-radar', {
     tags: ['Analytics'],
     summary: 'Closed-lost revival timing radar',
-    response: 'AnalyticsEnvelope',
+    response: 'RevivalRadarResponse',
   });
   route('post', '/v1/revivals/queue-proposals', {
     tags: ['GTM Router'],
@@ -4585,7 +4834,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/records/{slug}/{id}/gtm-journey', {
     tags: ['GTM Router'],
     summary: 'Get account GTM journey, signals, and motion lane',
-    response: 'GtmEnvelope',
+    response: 'GtmJourneyResponse',
   });
   route('post', '/v1/records/{slug}/{id}/promote-lane', {
     tags: ['GTM Router'],
@@ -4605,14 +4854,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Analytics'],
     summary: 'Buying committee multi-threading gaps',
     params: [qParam('min_amount_cents', { type: 'integer', minimum: 0, default: 2500000 })],
-    response: 'AnalyticsEnvelope',
+    response: 'ThreadingGapsResponse',
   });
   route('post', '/v1/analytics/threading-gaps/queue-proposals', {
     tags: ['GTM Router'],
     summary: 'Queue multi-threading drafts to Today',
     body: 'QueueProposalsRequest',
     bodyRequired: false,
-    response: 'AgentProposalEnvelope',
+    response: 'QueuedProposalsBatchResponse',
   });
   route('post', '/v1/gtm/simulate-journey', {
     tags: ['GTM Router'],
@@ -4644,62 +4893,62 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/rbac/policies', {
     tags: ['Governance & RBAC'],
     summary: 'List custom human RBAC policies (object access, hidden fields, read-only fields, row scope)',
-    response: 'AdminEnvelope',
+    response: 'RbacPoliciesListResponse',
   });
   route('post', '/v1/rbac/policies', {
     tags: ['Governance & RBAC'],
     summary: 'Create or update a custom human RBAC policy (human admin only)',
     body: 'CustomRolePolicyRequest',
     status: '201',
-    response: 'AdminEnvelope',
+    response: 'RbacPolicyItemResponse',
     errors: ['403', '422'],
   });
   route('delete', '/v1/rbac/policies/{slug}', {
     tags: ['Governance & RBAC'],
     summary: 'Delete a custom human RBAC policy by slug (human admin only)',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
     errors: ['403'],
   });
   route('get', '/v1/rbac/effective', {
     tags: ['Governance & RBAC'],
     summary: 'Inspect the effective merged RBAC policy resolved for the current authenticated actor',
-    response: 'AdminEnvelope',
+    response: 'RbacPolicyItemResponse',
   });
   route('get', '/v1/admin/quotas', {
     tags: ['Admin'],
     summary: 'Inspect organization API rate-limit and bulk resource quotas',
-    response: 'AdminEnvelope',
+    response: 'QuotasResponse',
   });
   route('put', '/v1/admin/quotas', {
     tags: ['Admin'],
     summary: 'Update organization API rate-limit and bulk resource quotas (admin only)',
     body: 'UpdateQuotasRequest',
-    response: 'AdminEnvelope',
+    response: 'QuotasResponse',
     errors: ['403', '422'],
   });
   route('get', '/v1/admin/teams', {
     tags: ['Admin'],
     summary: 'List teams',
-    response: 'AdminEnvelope',
+    response: 'TeamsListResponse',
   });
   route('post', '/v1/admin/teams', {
     tags: ['Admin'],
     summary: 'Save team',
     body: 'TeamUpsertRequest',
     status: '201',
-    response: 'AdminEnvelope',
+    response: 'TeamItemResponse',
     errors: ['422'],
   });
   route('delete', '/v1/admin/teams/{slug}', {
     tags: ['Admin'],
     summary: 'Delete a workspace team by slug',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
   });
   route('get', '/v1/admin/territories', {
     tags: ['Admin'],
     summary: 'List territory rules',
     params: [qParam('object_slug', { type: 'string', enum: ['company', 'person', 'deal'] })],
-    response: 'AdminEnvelope',
+    response: 'RulesListResponse',
   });
   route('post', '/v1/admin/territories', {
     tags: ['Admin'],
@@ -4707,43 +4956,43 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     params: [qParam('create_only', { type: 'boolean' })],
     body: 'TerritoryRuleUpsertRequest',
     status: '201',
-    response: 'AdminEnvelope',
+    response: 'RuleItemResponse',
     errors: ['422'],
   });
   route('delete', '/v1/admin/territories/{slug}', {
     tags: ['Admin'],
     summary: 'Delete a territory routing rule by slug',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
   });
   route('post', '/v1/admin/territories/evaluate', {
     tags: ['Admin'],
     summary: 'Dry-run or commit territory assignment evaluation for a candidate record',
     body: 'TerritoryEvaluateRequest',
-    response: 'AdminEnvelope',
+    response: 'TerritoryEvaluationResponse',
     errors: ['422'],
   });
   route('get', '/v1/admin/sso', {
     tags: ['Admin'],
     summary: 'List SSO providers',
-    response: 'AdminEnvelope',
+    response: 'SsoProvidersListResponse',
   });
   route('post', '/v1/admin/sso', {
     tags: ['Admin'],
     summary: 'Save SSO provider',
     body: 'SsoProviderUpsertRequest',
     status: '201',
-    response: 'AdminEnvelope',
+    response: 'SsoProviderItemResponse',
     errors: ['422'],
   });
   route('delete', '/v1/admin/sso/{slug}', {
     tags: ['Admin'],
     summary: 'Delete an SSO provider configuration by slug',
-    response: 'DeleteResultEnvelope',
+    response: 'DeletedFlagResponse',
   });
   route('get', '/v1/admin/scim/tokens', {
     tags: ['Admin'],
     summary: 'List SCIM tokens',
-    response: 'AdminEnvelope',
+    response: 'ScimTokensListResponse',
   });
   route('post', '/v1/admin/scim/tokens', {
     tags: ['Admin'],
@@ -4756,7 +5005,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('delete', '/v1/admin/scim/tokens/{id}', {
     tags: ['Admin'],
     summary: 'Revoke a SCIM bearer provisioning token by ID',
-    response: 'DeleteResultEnvelope',
+    response: 'RevokedFlagResponse',
   });
   route('get', '/v1/scim/v2/Users', {
     tags: ['SCIM'],
