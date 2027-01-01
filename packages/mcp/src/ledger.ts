@@ -6,6 +6,15 @@ export interface ActionLedgerClientConfig {
   fetch?: typeof fetch;
 }
 
+export interface ActionProposalMetadata {
+  org_id?: string;
+  actor_id?: string;
+  actor_role?: string;
+  actor_kind?: string;
+  auto_approve?: boolean;
+  summary?: string;
+}
+
 export interface ActionProposalInput {
   action: string;
   target: string;
@@ -15,6 +24,7 @@ export interface ActionProposalInput {
   amountCents?: number;
   currency?: string;
   idempotencyKey: string;
+  metadata?: ActionProposalMetadata;
 }
 
 export interface WarrantVerificationBinding {

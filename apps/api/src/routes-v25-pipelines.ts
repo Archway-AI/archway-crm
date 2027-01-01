@@ -48,6 +48,7 @@ export interface V25PipelineRoutesDeps {
   wave6: CrmWave6Repository;
   events: PipelineEventEmitter;
   ledger?: ActionLedgerPort;
+  isLocalLedger?: boolean;
   resolveActorPolicy: (actor: ActorContext) => Promise<EffectiveRolePolicy>;
   isShadowAgent?: (actor: ActorContext) => boolean;
   invalidateOrgCache?: (orgId: string) => void;
@@ -140,7 +141,7 @@ export function registerV25PipelineRoutes(
   app: Hono<{ Variables: ApiVariables }>,
   deps: V25PipelineRoutesDeps,
 ): void {
-  const { repo, pipelines, v23, wave6, events, ledger, resolveActorPolicy, isShadowAgent, invalidateOrgCache } = deps;
+  const { repo, pipelines, v23, wave6, events, ledger, isLocalLedger, resolveActorPolicy, isShadowAgent, invalidateOrgCache } = deps;
 
   const enforcePipelineGovernance = async (
     actor: ActorContext,
@@ -917,6 +918,33 @@ export function registerV25PipelineRoutes(
       }
       hasApprovalWarrant = true;
       verifiedWarrant = { actionId: verified.actionId, warrantToken };
+    } else if (isLocalLedger && ledger && actor.role === 'admin') {
+      const targetPip = await pipelines.getPipeline(actor, input.pipeline_slug).catch(() => null);
+      const targetStage = targetPip && !targetPip.archived_at
+        ? targetPip.stages.find((s) => s.slug === input.stage_slug)
+        : undefined;
+      const needsApproval = Boolean(targetStage?.stage_gate_json?.requires_approval) || targetStage?.stage_category === 'won';
+      if (needsApproval) {
+        const proposal = await ledger.propose({
+          action: transferBinding.action,
+          target: transferBinding.target,
+          subject: transferBinding.subject,
+          input: transferBinding.input,
+          risk: 'high',
+          idempotencyKey: buildIdempotencyKey(actor.orgId, transferBinding.action, transferBinding.target, transferBinding.input),
+        });
+        if (proposal.status === 'approved') {
+          const verified = await ledger.verifyWarrant(proposal.warrantToken, transferBinding.action, {
+            target: transferBinding.target,
+            subject: transferBinding.subject,
+            inputDigest: transferBinding.inputDigest,
+          });
+          if (verified.valid && verified.actionId) {
+            hasApprovalWarrant = true;
+            verifiedWarrant = { actionId: verified.actionId, warrantToken: proposal.warrantToken };
+          }
+        }
+      }
     }
 
     const out = await mutateWithRecordEvent<DealPipelineTransfer>(events, actor.orgId, 'crm_record_updated',

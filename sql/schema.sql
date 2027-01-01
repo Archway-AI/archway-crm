@@ -1438,6 +1438,69 @@ ALTER TABLE ONLY public.crm_lists FORCE ROW LEVEL SECURITY;
 COMMENT ON TABLE public.crm_lists IS 'Named static and curated record lists targeting a CRM object slug.';
 
 --
+-- Name: crm_local_users; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_local_users (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    org_id text NOT NULL,
+    email text NOT NULL,
+    email_norm text NOT NULL,
+    display_name text NOT NULL,
+    role text NOT NULL,
+    password_scrypt_hash text NOT NULL,
+    is_active boolean DEFAULT true NOT NULL,
+    last_login_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_local_users_org_id_check CHECK ((org_id ~ '^[a-zA-Z0-9_-]{1,64}$'::text)),
+    CONSTRAINT crm_local_users_role_check CHECK ((role = ANY (ARRAY['admin'::text, 'manager'::text, 'rep'::text, 'read_only'::text])))
+);
+
+ALTER TABLE ONLY public.crm_local_users FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_local_users; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_local_users IS 'Standalone email-and-password workspace users scoped per organization with scrypt password hashes.';
+
+--
+-- Name: crm_local_warrants; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_local_warrants (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    org_id text NOT NULL,
+    action_id text NOT NULL,
+    action text NOT NULL,
+    target text NOT NULL,
+    subject text NOT NULL,
+    input_digest_sha256 text NOT NULL,
+    status text NOT NULL,
+    warrant_sha256 text,
+    requested_by text NOT NULL,
+    requested_actor_kind text DEFAULT 'human'::text NOT NULL,
+    approved_by text,
+    summary text,
+    reason text,
+    expires_at timestamp with time zone NOT NULL,
+    consumed_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_local_warrants_org_id_check CHECK ((org_id ~ '^[a-zA-Z0-9_-]{1,64}$'::text)),
+    CONSTRAINT crm_local_warrants_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'approved'::text, 'rejected'::text, 'consumed'::text, 'expired'::text])))
+);
+
+ALTER TABLE ONLY public.crm_local_warrants FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_local_warrants; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_local_warrants IS 'Single-use target-bound Action Ledger warrants and pending approvals persisted locally for standalone self-hosting.';
+
+--
 -- Name: crm_mailbox_sync_events; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3444,6 +3507,34 @@ ALTER TABLE ONLY public.crm_lists
     ADD CONSTRAINT crm_lists_pkey PRIMARY KEY (id);
 
 --
+-- Name: crm_local_users crm_local_users_org_id_email_norm_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_local_users
+    ADD CONSTRAINT crm_local_users_org_id_email_norm_key UNIQUE (org_id, email_norm);
+
+--
+-- Name: crm_local_users crm_local_users_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_local_users
+    ADD CONSTRAINT crm_local_users_pkey PRIMARY KEY (id);
+
+--
+-- Name: crm_local_warrants crm_local_warrants_org_id_action_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_local_warrants
+    ADD CONSTRAINT crm_local_warrants_org_id_action_id_key UNIQUE (org_id, action_id);
+
+--
+-- Name: crm_local_warrants crm_local_warrants_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_local_warrants
+    ADD CONSTRAINT crm_local_warrants_pkey PRIMARY KEY (id);
+
+--
 -- Name: crm_mailbox_sync_events crm_mailbox_sync_events_org_id_mailbox_id_external_message__key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4452,6 +4543,24 @@ CREATE INDEX crm_inbox_thread_notes_thread_idx ON public.crm_inbox_thread_notes 
 CREATE INDEX crm_inbox_thread_states_status_idx ON public.crm_inbox_thread_states USING btree (org_id, status, snoozed_until);
 
 --
+-- Name: crm_local_users_org_active_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_local_users_org_active_idx ON public.crm_local_users USING btree (org_id, is_active, created_at DESC);
+
+--
+-- Name: crm_local_warrants_org_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_local_warrants_org_status_idx ON public.crm_local_warrants USING btree (org_id, status, created_at DESC);
+
+--
+-- Name: crm_local_warrants_org_warrant_sha256_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_local_warrants_org_warrant_sha256_idx ON public.crm_local_warrants USING btree (org_id, warrant_sha256) WHERE (warrant_sha256 IS NOT NULL);
+
+--
 -- Name: crm_mailbox_sync_daily_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5159,6 +5268,18 @@ ALTER TABLE public.crm_list_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.crm_lists ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: crm_local_users; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_local_users ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: crm_local_warrants; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_local_warrants ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: crm_mailbox_sync_events; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -5703,6 +5824,18 @@ CREATE POLICY tenant_isolation ON public.crm_list_entries USING ((org_id = ( SEL
 --
 
 CREATE POLICY tenant_isolation ON public.crm_lists USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_local_users tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_local_users USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_local_warrants tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_local_warrants USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_mailbox_sync_events tenant_isolation; Type: POLICY; Schema: public; Owner: -

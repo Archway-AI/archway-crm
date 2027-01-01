@@ -580,11 +580,28 @@ describe('Inbox standalone compose, Directory lists + Load more, Governance sect
 describe('CRM API proxy SSE streaming and header forwarding', () => {
   it('streams POST agent/ask/stream as text/event-stream and forwards idempotency and if-match headers', async () => {
     const { POST } = require('../src/app/api/crm/[...path]/route.ts');
+    const { sealStandaloneSessionCookie } = require('../src/lib/standalone-session.ts');
     const prevBase = process.env.CRM_API_URL;
+    const prevSessionSecret = process.env.ARCHWAY_CRM_SESSION_SECRET;
     const prevFetch = globalThis.fetch;
     let capturedUrl = '';
     let capturedHeaders = {};
     process.env.CRM_API_URL = 'https://api.crm.example';
+    process.env.ARCHWAY_CRM_SESSION_SECRET = 'test_sse_proxy_session_secret_32_bytes_min';
+    const sealed = sealStandaloneSessionCookie(
+      {
+        token: 'acrm_usr.testpayload.testsig',
+        user: {
+          id: '00000000-0000-4000-8000-000000000001',
+          orgId: 'org_test',
+          email: 'admin@example.com',
+          name: 'Admin User',
+          role: 'admin',
+        },
+        expiresAtMs: Date.now() + 3600_000,
+      },
+      { secure: true },
+    );
     globalThis.fetch = async (url, init) => {
       capturedUrl = String(url);
       capturedHeaders = init?.headers ?? {};
@@ -610,7 +627,7 @@ describe('CRM API proxy SSE streaming and header forwarding', () => {
           'x-idempotency-key': 'x_idem_12345',
           'if-match': '"v4"',
         }),
-        cookies: { get: () => undefined },
+        cookies: { get: (name) => (name === sealed.name ? { value: sealed.value } : undefined) },
         signal: new AbortController().signal,
         text: async () => JSON.stringify({ question: 'Pipeline summary' }),
       };
@@ -618,6 +635,8 @@ describe('CRM API proxy SSE streaming and header forwarding', () => {
       assert.equal(capturedUrl, 'https://api.crm.example/v1/agent/ask/stream');
       assert.equal(capturedHeaders.accept, 'text/event-stream');
       assert.equal(capturedHeaders['content-type'], 'application/json');
+      assert.equal(capturedHeaders.authorization, 'Bearer acrm_usr.testpayload.testsig');
+      assert.equal('x-archway-role' in capturedHeaders, false);
       assert.equal(capturedHeaders['idempotency-key'], 'idem_12345');
       assert.equal(capturedHeaders['x-idempotency-key'], 'x_idem_12345');
       assert.equal(capturedHeaders['if-match'], '"v4"');
@@ -630,6 +649,8 @@ describe('CRM API proxy SSE streaming and header forwarding', () => {
       globalThis.fetch = prevFetch;
       if (prevBase === undefined) delete process.env.CRM_API_URL;
       else process.env.CRM_API_URL = prevBase;
+      if (prevSessionSecret === undefined) delete process.env.ARCHWAY_CRM_SESSION_SECRET;
+      else process.env.ARCHWAY_CRM_SESSION_SECRET = prevSessionSecret;
     }
   });
 

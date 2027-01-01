@@ -4,9 +4,10 @@ import type { FrameConsole } from '@archwayai/ui/frame';
 import type { ReactNode } from 'react';
 import { CrmAppFrame } from '@/components/CrmAppFrame';
 import { CrmSignIn } from '@/components/CrmSignIn';
+import { StandaloneSignIn } from '@/components/StandaloneSignIn';
 import { crmAccountName } from '@/lib/sign-in';
 import { fetchConsoleFrame } from '@/lib/console-session';
-import { fetchShellSummary, getRequestConsoleAuth } from '@/lib/crm-api';
+import { fetchShellSummary, getRequestConsoleAuth, isPreviewFallbackAllowed } from '@/lib/crm-api';
 import './globals.css';
 
 const instrumentSans = Instrument_Sans({
@@ -35,8 +36,21 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
   const auth = await getRequestConsoleAuth();
   const consoleConfigured = auth.consoleConfigured;
   const signedIn = Boolean(auth.session);
-  const accountName = auth.session ? crmAccountName(auth.session.actor) : undefined;
-  const requiresSignIn = consoleConfigured && !signedIn && !auth.allowStandaloneFallback;
+  const standaloneSignedIn = Boolean(auth.standaloneSession);
+  const accountName = auth.session
+    ? crmAccountName(auth.session.actor)
+    : auth.standaloneSession
+      ? auth.standaloneSession.user.name
+      : undefined;
+  const accountEmail = auth.session?.actor.email ?? auth.standaloneSession?.user.email;
+  const requiresConsoleSignIn = consoleConfigured && !signedIn && !auth.allowStandaloneFallback;
+  const requiresStandaloneSignIn =
+    !consoleConfigured &&
+    auth.apiConfigured &&
+    !isPreviewFallbackAllowed() &&
+    !standaloneSignedIn &&
+    !auth.allowUnauthenticatedLocal;
+  const requiresSignIn = requiresConsoleSignIn || requiresStandaloneSignIn;
   const [consoleState, shell] = await Promise.all([
     consoleConfigured
       ? auth.cfg && auth.session
@@ -64,8 +78,10 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
       className={`${instrumentSans.variable} ${geistMono.variable}`}
     >
       <body>
-        {requiresSignIn ? (
+        {requiresConsoleSignIn ? (
           <CrmSignIn />
+        ) : requiresStandaloneSignIn ? (
+          <StandaloneSignIn />
         ) : (
           <CrmAppFrame
             organizationName={process.env.ARCHWAY_CRM_ORG_NAME || (shell.source === 'preview' ? 'Sample organization' : undefined)}
@@ -77,8 +93,9 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
             consoleConfigured={consoleConfigured}
             consoleState={consoleState}
             signedIn={signedIn}
+            standaloneSignedIn={standaloneSignedIn}
             accountName={accountName}
-            accountEmail={auth.session?.actor.email}
+            accountEmail={accountEmail}
           >
             {children}
           </CrmAppFrame>

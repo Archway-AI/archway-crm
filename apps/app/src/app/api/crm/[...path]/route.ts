@@ -15,6 +15,10 @@ import {
   readConsoleConfig,
   readConsoleSessionFromCookie,
 } from '@/lib/console-session';
+import {
+  isSecureStandaloneRequest,
+  readStandaloneSessionFromCookies,
+} from '@/lib/standalone-session';
 import { invalidateServerReadCaches } from '@/lib/crm-api';
 import {
   DEMO_COMPANIES,
@@ -40,7 +44,7 @@ export const dynamic = 'force-dynamic';
 
 function getUpstreamConfig() {
   return {
-    baseUrl: (process.env.CRM_API_URL ?? '').replace(/\/+$/, ''),
+    baseUrl: (process.env.CRM_API_URL ?? '').trim().replace(/\/+$/, ''),
     token: process.env.ARCHWAY_CRM_TOKEN ?? 'dev_crm_token',
     orgId: process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo',
     actorId: process.env.ARCHWAY_CRM_ACTOR_ID ?? 'operator',
@@ -82,9 +86,10 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   const { baseUrl, token, orgId, actorId } = getUpstreamConfig();
   const bodyText = req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.text();
 
-  if (baseUrl) {
+  if (baseUrl && process.env.ARCHWAY_PREVIEW_MODE !== '1') {
     const authHeaders: Record<string, string> = {};
     const allowStandaloneFallback = process.env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK === '1';
+    const allowUnauthenticatedLocal = process.env.ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL === '1';
     let consoleConfigured = false;
     let consoleAccessToken: string | null = null;
     try {
@@ -114,11 +119,35 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         { status: 401 },
       );
     } else {
-      authHeaders.authorization = `Bearer ${token}`;
-      authHeaders['x-archway-org-id'] = orgId;
-      authHeaders['x-archway-actor-id'] = actorId;
-      authHeaders['x-archway-role'] = 'admin';
-      authHeaders['x-archway-channel'] = 'in_app';
+      const secure = isSecureStandaloneRequest({
+        url: req.nextUrl?.href ?? req.url,
+        forwardedProto: req.headers.get('x-forwarded-proto'),
+      });
+      const standaloneSession = readStandaloneSessionFromCookies(
+        (name) => req.cookies.get(name)?.value,
+        { secure },
+      );
+      if (standaloneSession) {
+        authHeaders.authorization = `Bearer ${standaloneSession.token}`;
+        authHeaders['x-archway-channel'] = 'in_app';
+      } else if (allowUnauthenticatedLocal) {
+        authHeaders.authorization = `Bearer ${token}`;
+        authHeaders['x-archway-org-id'] = orgId;
+        authHeaders['x-archway-actor-id'] = actorId;
+        authHeaders['x-archway-role'] = 'admin';
+        authHeaders['x-archway-channel'] = 'in_app';
+      } else {
+        return NextResponse.json(
+          {
+            ok: false,
+            error: {
+              code: 'AUTH_REQUIRED',
+              message: 'Sign in to access this workspace.',
+            },
+          },
+          { status: 401 },
+        );
+      }
     }
 
     const isSseStream =
@@ -202,7 +231,16 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           ...(joined==='webhooks/transcripts/config'?{'Cache-Control':'no-store'}:{}) },
       });
     } catch {
-      return NextResponse.json({ ok: false, error: { message: 'CRM is unavailable. Check the record before retrying.' } }, { status: 503 });
+      return NextResponse.json(
+        {
+          ok: false,
+          error: {
+            code: 'UPSTREAM_UNAVAILABLE',
+            message: 'CRM API is unavailable. Check the record before retrying.',
+          },
+        },
+        { status: 503 },
+      );
     }
   }
 

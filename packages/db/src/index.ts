@@ -19,3 +19,4 @@ export * from './v22-intelligence-collab.js';
 export * from './v23-agent-platform.js';
 export * from './v24-platform.js';
 export * from './v25-pipelines.js';
+export * from './standalone-auth.js';

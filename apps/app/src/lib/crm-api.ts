@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { cache } from 'react';
-import { cookies } from 'next/headers';
+import { cookies, headers } from 'next/headers';
 import {
   getCookieNames,
   readConsoleConfig,
@@ -8,6 +8,11 @@ import {
   type ConsoleSession,
   type ConsoleSignInConfig,
 } from './console-session';
+import {
+  isSecureStandaloneRequest,
+  readStandaloneSessionFromCookies,
+  type StandaloneSession,
+} from './standalone-session';
 import {
   DEMO_COMPANIES,
   DEMO_CUSTOM_CONTRACTS,
@@ -29,28 +34,88 @@ import { getCurrentQuarter } from './quarters';
 export interface RequestConsoleAuth {
   readonly consoleConfigured: boolean;
   readonly allowStandaloneFallback: boolean;
+  readonly allowUnauthenticatedLocal: boolean;
+  readonly apiConfigured: boolean;
   readonly cfg: ConsoleSignInConfig | null;
   readonly session: ConsoleSession | null;
+  readonly standaloneSession: StandaloneSession | null;
+}
+
+export function isPreviewFallbackAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  const baseUrl = (env.CRM_API_URL ?? '').trim();
+  if (!baseUrl) return true;
+  return env.ARCHWAY_PREVIEW_MODE === '1';
+}
+
+export async function resolveRequestConsoleAuth(deps: {
+  getCookie: (name: string) => string | undefined;
+  getHeader: (name: string) => string | null;
+  env?: NodeJS.ProcessEnv;
+}): Promise<RequestConsoleAuth> {
+  const env = deps.env ?? process.env;
+  const allowStandaloneFallback = env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK === '1';
+  const allowUnauthenticatedLocal = env.ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL === '1';
+  const apiConfigured = Boolean((env.CRM_API_URL ?? '').trim());
+
+  const readStandalone = (): StandaloneSession | null => {
+    if (!apiConfigured) return null;
+    const secure = isSecureStandaloneRequest({
+      forwardedProto: deps.getHeader('x-forwarded-proto'),
+      env,
+    });
+    return readStandaloneSessionFromCookies(deps.getCookie, { secure, env });
+  };
+
+  try {
+    const cfg = readConsoleConfig(env);
+    if (!cfg) {
+      return {
+        consoleConfigured: false,
+        allowStandaloneFallback: true,
+        allowUnauthenticatedLocal,
+        apiConfigured,
+        cfg: null,
+        session: null,
+        standaloneSession: readStandalone(),
+      };
+    }
+    const rawSession = deps.getCookie(getCookieNames(cfg).sessionCookie);
+    const session = await readConsoleSessionFromCookie(rawSession, cfg);
+    return {
+      consoleConfigured: true,
+      allowStandaloneFallback,
+      allowUnauthenticatedLocal,
+      apiConfigured,
+      cfg,
+      session,
+      standaloneSession: !session && allowStandaloneFallback ? readStandalone() : null,
+    };
+  } catch {
+    return {
+      consoleConfigured: true,
+      allowStandaloneFallback,
+      allowUnauthenticatedLocal,
+      apiConfigured,
+      cfg: null,
+      session: null,
+      standaloneSession: allowStandaloneFallback ? readStandalone() : null,
+    };
+  }
 }
 
 export const getRequestConsoleAuth = cache(async (): Promise<RequestConsoleAuth> => {
-  const allowStandaloneFallback = process.env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK === '1';
-  try {
-    const cfg = readConsoleConfig();
-    if (!cfg) {
-      return { consoleConfigured: false, allowStandaloneFallback: true, cfg: null, session: null };
-    }
-    const cookieStore = await cookies();
-    const rawSession = cookieStore.get(getCookieNames(cfg).sessionCookie)?.value;
-    const session = await readConsoleSessionFromCookie(rawSession, cfg);
-    return { consoleConfigured: true, allowStandaloneFallback, cfg, session };
-  } catch {
-    return { consoleConfigured: true, allowStandaloneFallback, cfg: null, session: null };
-  }
+  const [cookieStore, headerStore] = await Promise.all([
+    Promise.resolve().then(() => cookies()).catch(() => null),
+    Promise.resolve().then(() => headers()).catch(() => null),
+  ]);
+  return resolveRequestConsoleAuth({
+    getCookie: (name) => cookieStore?.get(name)?.value,
+    getHeader: (name) => headerStore?.get(name) ?? null,
+  });
 });
 
 function getApiConfig() {
-  const baseUrl = (process.env.CRM_API_URL ?? '').replace(/\/+$/, '');
+  const baseUrl = (process.env.CRM_API_URL ?? '').trim().replace(/\/+$/, '');
   const token = process.env.ARCHWAY_CRM_TOKEN ?? 'dev_crm_token';
   const orgId = process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo';
   const actorId = process.env.ARCHWAY_CRM_ACTOR_ID ?? 'operator';
@@ -74,11 +139,17 @@ export async function crmServerFetch<T>(
     authHeaders.authorization = `Bearer ${auth.session.accessToken}`;
   } else if (auth.consoleConfigured && !auth.allowStandaloneFallback) {
     return { ok: false, status: 401, error: 'Sign in with Archway Console required' };
-  } else {
+  } else if (auth.standaloneSession) {
+    authHeaders.authorization = `Bearer ${auth.standaloneSession.token}`;
+    authHeaders['x-archway-channel'] = 'in_app';
+  } else if (auth.allowUnauthenticatedLocal) {
     authHeaders.authorization = `Bearer ${token}`;
     authHeaders['x-archway-org-id'] = orgId;
     authHeaders['x-archway-actor-id'] = actorId;
     authHeaders['x-archway-role'] = 'admin';
+    authHeaders['x-archway-channel'] = 'in_app';
+  } else {
+    return { ok: false, status: 401, error: 'Sign in required' };
   }
 
   try {
@@ -91,7 +162,15 @@ export async function crmServerFetch<T>(
         ...(init?.headers ?? {}),
       },
     });
-    const json = (await res.json()) as T & { ok?: boolean; error?: { message?: string } };
+    const json = (await res.json().catch(() => null)) as (T & { ok?: boolean; error?: { message?: string } }) | null;
+    if (!json) {
+      return {
+        ok: false,
+        status: res.status >= 500 ? res.status : 502,
+        retryAfter: res.headers.get('retry-after'),
+        error: `HTTP ${res.status}`,
+      };
+    }
     if (!res.ok || json?.ok === false) {
       return { ok: false, status: res.status, retryAfter: res.headers.get('retry-after'), error: json?.error?.message ?? `HTTP ${res.status}` };
     }
@@ -137,6 +216,15 @@ async function computeSsrAuthScopeKey(includeActor: boolean): Promise<string | n
     return createHash('sha256').update(raw).digest('hex');
   }
   if (auth.consoleConfigured && !auth.allowStandaloneFallback) {
+    return null;
+  }
+  if (auth.standaloneSession) {
+    const raw = includeActor
+      ? `${baseUrl}|standalone_user|${auth.standaloneSession.user.orgId}|${auth.standaloneSession.user.id}|${auth.standaloneSession.token}`
+      : `${baseUrl}|standalone_user|${auth.standaloneSession.user.orgId}|${auth.standaloneSession.token}`;
+    return createHash('sha256').update(raw).digest('hex');
+  }
+  if (!auth.allowUnauthenticatedLocal) {
     return null;
   }
   const raw = includeActor
@@ -188,7 +276,7 @@ export const fetchMetadata = cache(async () => {
     if (scopeKey) setBoundedSsrCache(metadataSsrCache, scopeKey, val, METADATA_SSR_CACHE_TTL_MS);
     return val;
   }
-  if (getApiConfig().baseUrl) throw new ReadFailure(live.status);
+  if (!isPreviewFallbackAllowed()) throw new ReadFailure(live.status);
   return { ...DEMO_METADATA, source: 'preview' as const };
 });
 
@@ -203,7 +291,7 @@ export const fetchShellSummary = cache(async () => {
     if (scopeKey) setBoundedSsrCache(shellSsrCache, scopeKey, live, SHELL_SSR_CACHE_TTL_MS);
     return live;
   }
-  if (getApiConfig().baseUrl) return {
+  if (!isPreviewFallbackAllowed()) return {
     source: 'failed' as const, pendingDecisionsCount: undefined, customObjects: [], notifications: undefined, unreadNotificationsCount: undefined,
   };
   const demoToday = getDemoTodayBriefing();
@@ -257,7 +345,7 @@ export const fetchTodayBriefing = cache(async () => {
     summary: NullableFields<LiveToday['summary'], 'openPipelineCents' | 'weightedPipelineCents' | 'currency'>;
   }>('/v1/today');
   if (live.ok) return { ...live.data, source: 'live' as const };
-  if (getApiConfig().baseUrl) throw new ReadFailure(live.status);
+  if (!isPreviewFallbackAllowed()) throw new ReadFailure(live.status);
   return getDemoTodayBriefing();
 });
 
@@ -279,7 +367,7 @@ export const fetchPipelineBoard = cache(async (pipelineSlug?: string) => {
       columns: [],
     };
   }
-  if (getApiConfig().baseUrl) throw new ReadFailure(live.status);
+  if (!isPreviewFallbackAllowed()) throw new ReadFailure(live.status);
   return getDemoPipelineBoard();
 });
 
@@ -288,7 +376,7 @@ export const fetchRecordContext = cache(async (slug: string, id: string) => {
     `/v1/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(id)}/context`,
   );
   if (live.ok) return { ...live.data, source: 'live' as const };
-  if (getApiConfig().baseUrl) throw new ReadFailure(live.status);
+  if (!isPreviewFallbackAllowed()) throw new ReadFailure(live.status);
   const sample = getDemoRecordContext(slug, id);
   if (!sample) throw new ReadFailure(404);
   return sample;
@@ -319,7 +407,7 @@ export const fetchEstateSignals = cache(async (slug: string, id: string) => {
   if (live.ok && Array.isArray(live.data.signals)) {
     return live.data;
   }
-  if (process.env.CRM_API_URL) return null;
+  if (!isPreviewFallbackAllowed()) return null;
   const now = Date.now();
   return {
     currency: 'USD',
@@ -362,14 +450,14 @@ export const fetchEstateSignals = cache(async (slug: string, id: string) => {
 export const fetchInboxBootstrap = cache(async (): Promise<Record<string, unknown> | null> => {
   const live = await crmServerFetch<Record<string, unknown>>('/v1/inbox/bootstrap');
   if (live.ok) return live.data;
-  if (process.env.CRM_API_URL) return null;
+  if (!isPreviewFallbackAllowed()) return null;
   return getPreviewInboxBootstrap();
 });
 
 export const fetchCatalogBootstrap = cache(async (): Promise<Record<string, unknown> | null> => {
   const live = await crmServerFetch<Record<string, unknown>>('/v1/catalog/bootstrap');
   if (live.ok) return live.data;
-  if (process.env.CRM_API_URL) return null;
+  if (!isPreviewFallbackAllowed()) return null;
   return getPreviewCatalogBootstrap();
 });
 
@@ -379,7 +467,7 @@ export const fetchReportsBootstrap = cache(
       `/v1/reports/bootstrap?quarter=${encodeURIComponent(quarter)}`,
     );
     if (live.ok) return live.data;
-    if (process.env.CRM_API_URL) return null;
+    if (!isPreviewFallbackAllowed()) return null;
     return getPreviewReportsBootstrap(quarter);
   },
 );
@@ -387,7 +475,7 @@ export const fetchReportsBootstrap = cache(
 export const fetchGovernanceBootstrap = cache(async (): Promise<Record<string, unknown> | null> => {
   const live = await crmServerFetch<Record<string, unknown>>('/v1/governance/bootstrap');
   if (live.ok) return live.data;
-  if (process.env.CRM_API_URL) return null;
+  if (!isPreviewFallbackAllowed()) return null;
   return getPreviewGovernanceBootstrap();
 });
 
@@ -407,7 +495,7 @@ export async function fetchDirectoryRecords(slug: string, filter?: unknown, sort
       source: 'live' as const,
     };
   }
-  if (getApiConfig().baseUrl) throw new ReadFailure(live.status, live.retryAfter);
+  if (!isPreviewFallbackAllowed()) throw new ReadFailure(live.status, live.retryAfter);
   const rows =
     slug === 'company'
       ? DEMO_COMPANIES

@@ -46,6 +46,8 @@ const OPEN_TO_AGENT_KEYS = [
   'OPTIONS /v1/public/forms/:token',
   'OPTIONS /v1/public/forms/:token/submit',
   'OPTIONS /v1/public/tracker/:token/events',
+  'POST /v1/auth/standalone/login',
+  'POST /v1/auth/standalone/setup',
   'POST /v1/commerce/payments/webhook',
   'POST /v1/mail/inbound/bcc',
   'POST /v1/mail/inbound/reply',
