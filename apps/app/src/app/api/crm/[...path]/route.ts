@@ -39,6 +39,8 @@ import {
 } from '@/lib/preview-bootstraps';
 import { formatCurrencyCents, formatHumanLabel, recordDisplayTitle } from '@/lib/format';
 import { getCurrentQuarter } from '@/lib/quarters';
+import { evaluateRecordAgainstAst } from '@/lib/directory-filter-ast';
+import { buildFilteredDirectoryCsv, type DirectoryCsvColumn } from '@/lib/directory-inline-csv';
 
 export const dynamic = 'force-dynamic';
 
@@ -194,6 +196,18 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         });
       }
       const ct = upstream.headers.get('content-type') ?? 'application/json';
+      if (ct.includes('text/csv') && upstream.ok && upstream.body) {
+        const csvHeaders: Record<string, string> = {
+          'content-type': ct,
+          'cache-control': upstream.headers.get('cache-control') ?? 'no-store',
+          'x-content-type-options': 'nosniff',
+        };
+        for (const h of ['content-disposition', 'x-export-truncated', 'x-export-row-count'] as const) {
+          const val = upstream.headers.get(h);
+          if (val) csvHeaders[h] = val;
+        }
+        return new Response(upstream.body, { status: upstream.status, headers: csvHeaders });
+      }
       const isBinary =
         ct.includes('application/pdf') ||
         ct.includes('application/octet-stream') ||
@@ -213,6 +227,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       const isReadOnlyPost =
         req.method === 'POST' &&
         (joined.endsWith('/query') ||
+          joined.endsWith('/export.csv') ||
           joined === 'cadences/preview-batch' ||
           joined === 'nl-filter' ||
           joined === 'search/hybrid' ||
@@ -325,6 +340,133 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
             : DEMO_CUSTOM_CONTRACTS;
     const rows = evalPreviewFilter(base, (parsedBody.filter as Record<string, unknown> | null) ?? null);
     return NextResponse.json({ ok: true, previewMode: true, rows, nextCursor: null });
+  }
+
+  const exportCsvMatch = joined.match(/^objects\/([a-z0-9_]+)\/export\.csv$/);
+  if (exportCsvMatch && req.method === 'POST') {
+    const slug = exportCsvMatch[1]!;
+    const base: Array<Record<string, unknown>> =
+      slug === 'company'
+        ? DEMO_COMPANIES
+        : slug === 'person'
+          ? DEMO_PEOPLE
+          : slug === 'deal'
+            ? DEMO_DEALS
+            : DEMO_CUSTOM_CONTRACTS;
+    const objMeta = DEMO_METADATA.objects.find((o) => o.slug === slug);
+    const customFields = (objMeta?.fields as Array<{ slug: string; label: string; field_type: string }> | undefined) ?? [];
+
+    const filterParts: Array<Record<string, unknown>> = [];
+    if (parsedBody.filter && typeof parsedBody.filter === 'object') {
+      filterParts.push(parsedBody.filter as Record<string, unknown>);
+    }
+    const rawSearch = typeof parsedBody.search === 'string' ? parsedBody.search.trim() : '';
+    let sortSpec =
+      parsedBody.sort && typeof parsedBody.sort === 'object'
+        ? (parsedBody.sort as { field?: string; dir?: 'asc' | 'desc' })
+        : null;
+    if (rawSearch) {
+      const compiled = parseNaturalLanguageFilter(slug, rawSearch, { customFields });
+      if (compiled.filter) filterParts.push(compiled.filter as unknown as Record<string, unknown>);
+      if (!sortSpec && compiled.sort) sortSpec = compiled.sort;
+    }
+    const effectiveFilter =
+      filterParts.length === 0
+        ? null
+        : filterParts.length === 1
+          ? filterParts[0]!
+          : { op: 'and', children: filterParts };
+
+    let matched = effectiveFilter
+      ? base.filter((row) => evaluateRecordAgainstAst(row, effectiveFilter as Parameters<typeof evaluateRecordAgainstAst>[1]))
+      : [...base];
+
+    if (sortSpec?.field) {
+      const field = sortSpec.field;
+      const dir = sortSpec.dir === 'asc' ? 1 : -1;
+      matched = [...matched].sort((a, b) => {
+        const av = a[field] ?? (a.values_json as Record<string, unknown> | undefined)?.[field];
+        const bv = b[field] ?? (b.values_json as Record<string, unknown> | undefined)?.[field];
+        if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * dir;
+        return String(av ?? '').localeCompare(String(bv ?? '')) * dir;
+      });
+    }
+
+    const rawMaxRows = Number(parsedBody.max_rows ?? 10_000);
+    const maxRows = Number.isInteger(rawMaxRows) && rawMaxRows >= 1 ? Math.min(rawMaxRows, 50_000) : 10_000;
+    const truncated = matched.length > maxRows;
+    const exportedRows = matched.slice(0, maxRows);
+
+    const defaultCols: DirectoryCsvColumn[] =
+      slug === 'company'
+        ? [
+            { key: 'id', label: 'id' },
+            { key: 'name', label: 'name' },
+            { key: 'domain_norm', label: 'domain_norm' },
+            { key: 'industry', label: 'industry' },
+            { key: 'arr_cents', label: 'arr_cents', money: true },
+            { key: 'lifecycle_stage', label: 'lifecycle_stage' },
+            { key: 'owner_id', label: 'owner_id' },
+          ]
+        : slug === 'person'
+          ? [
+              { key: 'id', label: 'id' },
+              { key: 'first_name', label: 'first_name' },
+              { key: 'last_name', label: 'last_name' },
+              { key: 'primary_email_norm', label: 'primary_email_norm' },
+              { key: 'title', label: 'title' },
+              { key: 'owner_id', label: 'owner_id' },
+            ]
+          : slug === 'deal'
+            ? [
+                { key: 'id', label: 'id' },
+                { key: 'title', label: 'title' },
+                { key: 'stage_slug', label: 'stage_slug' },
+                { key: 'status', label: 'status' },
+                { key: 'amount_cents', label: 'amount_cents', money: true },
+                { key: 'close_date', label: 'close_date' },
+                { key: 'owner_id', label: 'owner_id' },
+              ]
+            : [
+                { key: 'id', label: 'id' },
+                { key: 'display_name', label: 'display_name' },
+                ...customFields.map((f) => ({
+                  key: `custom:${f.slug}`,
+                  label: f.slug,
+                  money: f.field_type === 'money',
+                })),
+                { key: 'owner_id', label: 'owner_id' },
+              ];
+
+    const cols: DirectoryCsvColumn[] = Array.isArray(parsedBody.columns) && parsedBody.columns.length > 0
+      ? (parsedBody.columns as Array<string | { key: string; label?: string; money?: boolean }>).map((item) =>
+          typeof item === 'string'
+            ? { key: item, label: item, money: item.endsWith('_cents') }
+            : { key: item.key, label: item.label ?? item.key, money: item.money ?? item.key.endsWith('_cents') },
+        )
+      : defaultCols;
+
+    const csvText = buildFilteredDirectoryCsv(slug, exportedRows, cols, {
+      bom: parsedBody.bom === true,
+    });
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(csvText));
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'content-type': 'text/csv; charset=utf-8',
+        'content-disposition': `attachment; filename="${slug}-export.csv"`,
+        'x-export-truncated': truncated ? 'true' : 'false',
+        'x-export-row-count': String(exportedRows.length),
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      },
+    });
   }
 
   if (joined === 'import/migrate' && req.method === 'POST') {

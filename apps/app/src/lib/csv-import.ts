@@ -1,4 +1,242 @@
-export type CsvImportSource = 'generic' | 'hubspot' | 'salesforce' | 'folk';
+export type CsvImportSource =
+  | 'generic'
+  | 'hubspot'
+  | 'salesforce'
+  | 'folk'
+  | 'attio'
+  | 'apollo';
+
+export interface CsvImportSourceDefinition {
+  id: CsvImportSource;
+  label: string;
+  description: string;
+  exportHint: string;
+  usesIncumbentMigrator: boolean;
+  aliases: Readonly<Record<'company' | 'person' | 'deal', Readonly<Record<string, string>>>>;
+}
+
+export const CSV_IMPORT_SOURCES: readonly CsvImportSourceDefinition[] = [
+  {
+    id: 'generic',
+    label: 'Any CSV, columns matched for you',
+    description: 'Map spreadsheet columns directly to CRM fields.',
+    exportHint:
+      'Include a header row with a matching key (website/domain for companies, work email for people, deal name for deals).',
+    usesIncumbentMigrator: false,
+    aliases: { company: {}, person: {}, deal: {} },
+  },
+  {
+    id: 'hubspot',
+    label: 'HubSpot Export CSV',
+    description: 'HubSpot Companies, Contacts, or Deals export.',
+    exportHint:
+      'In HubSpot, open Companies, Contacts, or Deals and choose Actions → Export view as CSV. Record IDs and extra columns are preserved.',
+    usesIncumbentMigrator: true,
+    aliases: {
+      company: {
+        'company name': 'name',
+        'company domain name': 'domain_norm',
+        'annual revenue': 'arr_cents',
+        'lifecycle stage': 'lifecycle_stage',
+        'company owner': 'owner_id',
+      },
+      person: {
+        email: 'primary_email_norm',
+        'first name': 'first_name',
+        'last name': 'last_name',
+        'job title': 'title',
+        'associated company': 'company_name',
+        'company name': 'company_name',
+        'company domain name': 'domain_norm',
+        'contact owner': 'owner_id',
+        'phone number': 'phone',
+      },
+      deal: {
+        'deal name': 'title',
+        amount: 'amount_cents',
+        'deal stage': 'stage_slug',
+        pipeline: 'pipeline_slug',
+        'close date': 'close_date',
+        'deal owner': 'owner_id',
+      },
+    },
+  },
+  {
+    id: 'salesforce',
+    label: 'Salesforce Export CSV',
+    description: 'Salesforce Accounts, Contacts, or Opportunities export.',
+    exportHint:
+      'In Salesforce, export Accounts, Contacts, or Opportunities from Reports or Data Export as CSV.',
+    usesIncumbentMigrator: true,
+    aliases: {
+      company: {
+        'account name': 'name',
+        website: 'domain_norm',
+        industry: 'industry',
+        annualrevenue: 'arr_cents',
+        'annual revenue': 'arr_cents',
+        type: 'lifecycle_stage',
+        'account owner': 'owner_id',
+      },
+      person: {
+        email: 'primary_email_norm',
+        firstname: 'first_name',
+        'first name': 'first_name',
+        lastname: 'last_name',
+        'last name': 'last_name',
+        title: 'title',
+        'account name': 'company_name',
+        website: 'domain_norm',
+        phone: 'phone',
+        'contact owner': 'owner_id',
+      },
+      deal: {
+        'opportunity name': 'title',
+        amount: 'amount_cents',
+        stagename: 'stage_slug',
+        stage: 'stage_slug',
+        closedate: 'close_date',
+        'close date': 'close_date',
+        'opportunity owner': 'owner_id',
+      },
+    },
+  },
+  {
+    id: 'folk',
+    label: 'Folk CRM Export CSV',
+    description: 'Folk People, Companies, or Deals CSV with groups converted to lists.',
+    exportHint:
+      'In Folk, open a group or All People / Companies view and choose Export → CSV. Folk groups become curated Archway lists automatically.',
+    usesIncumbentMigrator: true,
+    aliases: {
+      company: {
+        name: 'name',
+        urls: 'domain_norm',
+        'web url': 'domain_norm',
+        industry: 'industry',
+        status: 'lifecycle_stage',
+      },
+      person: {
+        emails: 'primary_email_norm',
+        email: 'primary_email_norm',
+        'full name': 'first_name',
+        'first name': 'first_name',
+        'last name': 'last_name',
+        'job title': 'title',
+        company: 'company_name',
+        'company website': 'domain_norm',
+        'linkedin url': 'linkedin_url',
+        phone: 'phone',
+      },
+      deal: {
+        name: 'title',
+        value: 'amount_cents',
+        status: 'stage_slug',
+        'close date': 'close_date',
+      },
+    },
+  },
+  {
+    id: 'attio',
+    label: 'Attio Export CSV',
+    description: 'Attio Companies, People, or Deals CSV with lists preserved.',
+    exportHint:
+      'In Attio, open Companies, People, or Deals (or a List view) and choose View settings → Export as CSV. Attio Record IDs, Domains, Primary Email, Deal Value, and Lists map automatically.',
+    usesIncumbentMigrator: true,
+    aliases: {
+      company: {
+        name: 'name',
+        'record name': 'name',
+        'organization name': 'name',
+        domains: 'domain_norm',
+        'primary domain': 'domain_norm',
+        'web url': 'domain_norm',
+        categories: 'industry',
+        category: 'industry',
+        sector: 'industry',
+        'estimated arr': 'arr_cents',
+        'estimated arr usd': 'arr_cents',
+        'customer status': 'lifecycle_stage',
+      },
+      person: {
+        'primary email': 'primary_email_norm',
+        'primary email address': 'primary_email_norm',
+        'email addresses': 'primary_email_norm',
+        'first name': 'first_name',
+        'last name': 'last_name',
+        'person name': 'first_name',
+        'full name': 'first_name',
+        'job title': 'title',
+        headline: 'title',
+        'associated company': 'company_name',
+        'primary company': 'company_name',
+        'associated company domain': 'domain_norm',
+        'primary company domain': 'domain_norm',
+        'company domains': 'domain_norm',
+        'linkedin url': 'linkedin_url',
+        'phone number': 'phone',
+      },
+      deal: {
+        'record name': 'title',
+        'deal name': 'title',
+        name: 'title',
+        'deal stage': 'stage_slug',
+        'pipeline stage': 'stage_slug',
+        'deal value': 'amount_cents',
+        'estimated value': 'amount_cents',
+        'deal amount': 'amount_cents',
+        'expected close date': 'close_date',
+        'target close date': 'close_date',
+      },
+    },
+  },
+  {
+    id: 'apollo',
+    label: 'Apollo.io Export CSV',
+    description: 'Apollo Contacts or Accounts CSV export.',
+    exportHint:
+      'In Apollo, select Contacts or Accounts in Search or Lists and click Export → Export CSV. Keep First Name, Last Name, Email, Title, Company, Website, Annual Revenue, and Apollo Contact Id columns.',
+    usesIncumbentMigrator: true,
+    aliases: {
+      company: {
+        company: 'name',
+        'company name': 'name',
+        website: 'domain_norm',
+        'company website': 'domain_norm',
+        industry: 'industry',
+        'annual revenue': 'arr_cents',
+      },
+      person: {
+        'first name': 'first_name',
+        'last name': 'last_name',
+        email: 'primary_email_norm',
+        title: 'title',
+        company: 'company_name',
+        'company name': 'company_name',
+        'company name for emails': 'company_name',
+        website: 'domain_norm',
+        'company website': 'domain_norm',
+        'person linkedin url': 'linkedin_url',
+        'corporate phone': 'phone',
+        'work direct phone': 'phone',
+        'mobile phone': 'phone',
+        'first phone': 'phone',
+      },
+      deal: {
+        'deal name': 'title',
+        'opportunity name': 'title',
+        name: 'title',
+        amount: 'amount_cents',
+        stage: 'stage_slug',
+        'close date': 'close_date',
+      },
+    },
+  },
+];
+
+export function getCsvImportSource(source: CsvImportSource): CsvImportSourceDefinition {
+  return CSV_IMPORT_SOURCES.find((item) => item.id === source) ?? CSV_IMPORT_SOURCES[0]!;
+}
 
 export interface ParsedCsvPreview {
   headers: string[];
@@ -76,18 +314,32 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     'company name': 'name',
     company: 'name',
     'account name': 'name',
+    'record name': 'name',
+    'organization name': 'name',
     organization: 'name',
     domain: 'domain_norm',
+    domains: 'domain_norm',
+    'primary domain': 'domain_norm',
     domain_norm: 'domain_norm',
     'company domain name': 'domain_norm',
     website: 'domain_norm',
+    'company website': 'domain_norm',
     'website url': 'domain_norm',
+    urls: 'domain_norm',
+    'web url': 'domain_norm',
     industry: 'industry',
+    categories: 'industry',
+    category: 'industry',
+    sector: 'industry',
     'annual revenue': 'arr_cents',
+    annualrevenue: 'arr_cents',
     arr: 'arr_cents',
+    'estimated arr': 'arr_cents',
+    'estimated arr usd': 'arr_cents',
     arr_cents: 'arr_cents',
     'lifecycle stage': 'lifecycle_stage',
     lifecycle_stage: 'lifecycle_stage',
+    'customer status': 'lifecycle_stage',
     owner: 'owner_id',
     owner_id: 'owner_id',
     'company owner': 'owner_id',
@@ -95,8 +347,12 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
   },
   person: {
     email: 'primary_email_norm',
+    emails: 'primary_email_norm',
     'work email': 'primary_email_norm',
+    'primary email': 'primary_email_norm',
+    'primary email address': 'primary_email_norm',
     'email address': 'primary_email_norm',
+    'email addresses': 'primary_email_norm',
     primary_email_norm: 'primary_email_norm',
     'first name': 'first_name',
     first_name: 'first_name',
@@ -107,18 +363,33 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     title: 'title',
     'job title': 'title',
     role: 'title',
+    headline: 'title',
     company: 'company_name',
     'company name': 'company_name',
+    'company name for emails': 'company_name',
+    'associated company': 'company_name',
+    'primary company': 'company_name',
+    'account name': 'company_name',
     organization: 'company_name',
     domain: 'domain_norm',
     website: 'domain_norm',
+    'company website': 'domain_norm',
     'company domain': 'domain_norm',
+    'company domains': 'domain_norm',
+    'company domain name': 'domain_norm',
+    'associated company domain': 'domain_norm',
+    'primary company domain': 'domain_norm',
     linkedin: 'linkedin_url',
     'linkedin url': 'linkedin_url',
+    'person linkedin url': 'linkedin_url',
     'profile url': 'linkedin_url',
     linkedin_url: 'linkedin_url',
     phone: 'phone',
     'phone number': 'phone',
+    'corporate phone': 'phone',
+    'work direct phone': 'phone',
+    'mobile phone': 'phone',
+    'first phone': 'phone',
     owner: 'owner_id',
     owner_id: 'owner_id',
     'contact owner': 'owner_id',
@@ -127,20 +398,30 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     title: 'title',
     'deal name': 'title',
     'opportunity name': 'title',
+    'record name': 'title',
     name: 'title',
     amount: 'amount_cents',
     amount_cents: 'amount_cents',
+    'deal value': 'amount_cents',
+    'estimated value': 'amount_cents',
+    'deal amount': 'amount_cents',
     value: 'amount_cents',
     stage: 'stage_slug',
+    stagename: 'stage_slug',
     'deal stage': 'stage_slug',
+    'pipeline stage': 'stage_slug',
     stage_slug: 'stage_slug',
     pipeline: 'pipeline_slug',
     pipeline_slug: 'pipeline_slug',
     'close date': 'close_date',
+    closedate: 'close_date',
+    'expected close date': 'close_date',
+    'target close date': 'close_date',
     close_date: 'close_date',
     owner: 'owner_id',
     owner_id: 'owner_id',
     'deal owner': 'owner_id',
+    'opportunity owner': 'owner_id',
   },
 };
 
@@ -233,8 +514,13 @@ export function autoMapCsvHeaders(
   headers: readonly string[],
   objectSlug: string,
   customFields?: readonly { slug: string; label: string }[],
+  source?: CsvImportSource,
 ): Record<string, string> {
   const aliases: Record<string, string> = { ...(ALIAS_MAP[objectSlug] ?? {}) };
+  if (source && (objectSlug === 'company' || objectSlug === 'person' || objectSlug === 'deal')) {
+    const sourceDef = getCsvImportSource(source);
+    Object.assign(aliases, sourceDef.aliases[objectSlug]);
+  }
   for (const f of customFields ?? []) {
     if (!f.slug) continue;
     aliases[f.slug.toLowerCase()] = f.slug;
@@ -275,14 +561,18 @@ export function normalizeCellValue(targetField: string, raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   if (targetField === 'domain_norm') {
-    return trimmed
+    const firstToken = trimmed.split(/[;,|\s]+/).find((token) => token.trim().length > 0) ?? trimmed;
+    return firstToken
       .toLowerCase()
       .replace(/^https?:\/\//, '')
       .replace(/^www\./, '')
       .split(/[/?#]/)[0]!;
   }
   if (targetField === 'primary_email_norm') {
-    return trimmed.toLowerCase();
+    const firstSegment = trimmed.split(/[;,|]+/).find((seg) => seg.trim().length > 0) ?? trimmed;
+    const angleMatch = firstSegment.match(/<\s*([^>\s]+@[^>\s]+)\s*>/);
+    const candidate = angleMatch ? angleMatch[1]! : firstSegment.trim();
+    return candidate.toLowerCase();
   }
   if (targetField === 'amount_cents' || targetField === 'arr_cents') {
     const cleaned = trimmed.replace(/[$,\s]/g, '');
@@ -440,6 +730,39 @@ Devon,Brooks,devon@northstarstudio.co,Managing Partner,marcus`,
 Velocity Cloud Annual Platform,$68000,proposal,2027-02-15,alice
 Northstar Website Redesign Sprint,$28000,discovery,2027-01-30,marcus`,
 };
+
+export const SAMPLE_CSV_BY_SOURCE: Partial<
+  Record<CsvImportSource, Record<'company' | 'person' | 'deal', string>>
+> = {
+  attio: {
+    company: `Record ID,Name,Domains,Categories,Estimated ARR
+attio_co_1,Velocity Cloud,velocitycloud.io,SaaS,$120000
+attio_co_2,Northstar Studio,northstarstudio.co,Digital Agency,$85000`,
+    person: `Record ID,First Name,Last Name,Primary Email,Job Title,Associated Company,Associated Company Domain,Lists
+attio_p_1,Elena,Park,elena@velocitycloud.io,VP of Revenue Operations,Velocity Cloud,velocitycloud.io,Target Accounts
+attio_p_2,Devon,Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,northstarstudio.co,Target Accounts`,
+    deal: `Record ID,Name,Deal Stage,Deal Value,Expected Close Date,Associated Company,Associated Company Domain
+attio_d_1,Velocity Cloud Annual Platform,Proposal,$68000,2027-02-15,Velocity Cloud,velocitycloud.io
+attio_d_2,Northstar Redesign Sprint,Discovery,$28000,2027-01-30,Northstar Studio,northstarstudio.co`,
+  },
+  apollo: {
+    company: `Company,Website,Company Linkedin Url,Industry,Employees,Annual Revenue
+Velocity Cloud,https://velocitycloud.io,https://www.linkedin.com/company/velocity-cloud,SaaS,140,$12000000
+Northstar Studio,https://northstarstudio.co,https://www.linkedin.com/company/northstar-studio,Digital Agency,45,$4500000`,
+    person: `First Name,Last Name,Email,Title,Company,Website,Company Linkedin Url,Employees,Annual Revenue,Email Status,Apollo Contact Id
+Elena,Park,elena@velocitycloud.io,VP of Revenue Operations,Velocity Cloud,https://velocitycloud.io,https://www.linkedin.com/company/velocity-cloud,140,$12000000,Verified,apollo_ct_101
+Devon,Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,https://northstarstudio.co,https://www.linkedin.com/company/northstar-studio,45,$4500000,Verified,apollo_ct_102`,
+    deal: `Deal Name,Amount,Stage,Close Date,Company,Website
+Velocity Cloud Annual Platform,$68000,Proposal,2027-02-15,Velocity Cloud,https://velocitycloud.io`,
+  },
+};
+
+export function getSampleCsvForImport(
+  objectSlug: 'company' | 'person' | 'deal',
+  source: CsvImportSource,
+): string {
+  return SAMPLE_CSV_BY_SOURCE[source]?.[objectSlug] ?? SAMPLE_CSV_BY_OBJECT[objectSlug];
+}
 
 export type ImportFailure = { row: number; reason: string };
 

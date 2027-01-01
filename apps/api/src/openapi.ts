@@ -216,6 +216,62 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
           responses: okResponse('Query results'),
         },
       },
+      '/v1/objects/{slug}/export.csv': {
+        post: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Stream all matching records as RFC 4180 CSV with crm-kernel filtering, RBAC field masking, row-scope enforcement, and formula neutralization',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: jsonBody('Filtered CSV export request', {
+            type: 'object',
+            properties: {
+              filter: { type: ['object', 'null'], description: 'crm-kernel FilterNode AST' },
+              search: { type: 'string', maxLength: 500, description: 'Natural-language or shorthand search compiled via crm-kernel' },
+              sort: {
+                type: ['object', 'null'],
+                properties: {
+                  field: { type: 'string' },
+                  dir: { type: 'string', enum: ['asc', 'desc'] },
+                },
+              },
+              columns: {
+                type: 'array',
+                items: {
+                  oneOf: [
+                    { type: 'string' },
+                    {
+                      type: 'object',
+                      required: ['key'],
+                      properties: {
+                        key: { type: 'string' },
+                        label: { type: 'string' },
+                        money: { type: 'boolean' },
+                      },
+                    },
+                  ],
+                },
+              },
+              max_rows: { type: 'integer', minimum: 1, maximum: 50000, default: 10000 },
+              bom: { type: 'boolean', default: false },
+            },
+          }),
+          responses: {
+            '200': {
+              description: 'Streaming RFC 4180 CSV attachment',
+              headers: {
+                'Content-Disposition': { schema: { type: 'string' } },
+                'X-Export-Truncated': { schema: { type: 'string', enum: ['true', 'false'] } },
+                'X-Export-Row-Count': { schema: { type: 'string' } },
+                'Cache-Control': { schema: { type: 'string' } },
+              },
+              content: { 'text/csv': { schema: { type: 'string' } } },
+            },
+            '400': { description: 'Invalid filter, sort, or query' },
+            '403': { description: 'RBAC object or hidden-field access denied' },
+            '404': { description: 'Object not found' },
+          },
+        },
+      },
       '/v1/objects/{slug}/records/{id}/360': {
         get: {
           tags: ['Records'],
