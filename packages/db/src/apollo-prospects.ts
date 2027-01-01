@@ -45,6 +45,8 @@ export interface UpsertApolloSearchProspectsResult {
 export interface StoredApolloEnrichTarget {
   person_id: string;
   apollo_id: string | null;
+  owner_id: string | null;
+  team_id: string | null;
   first_name: string | null;
   last_name: string | null;
   primary_email_norm: string | null;
@@ -839,6 +841,8 @@ export async function loadApolloEnrichTargets(
   const res = await withOrgReadQuery<{
     person_id: string;
     apollo_id: string | null;
+    owner_id: string | null;
+    team_id: string | null;
     first_name: string | null;
     last_name: string | null;
     primary_email_norm: string | null;
@@ -855,6 +859,8 @@ export async function loadApolloEnrichTargets(
     ctx.orgId,
     `SELECT p.id AS person_id,
             p.custom_fields->'external_refs'->>'apollo_id' AS apollo_id,
+            p.owner_id,
+            p.team_id,
             p.first_name,
             p.last_name,
             p.primary_email_norm,
@@ -886,6 +892,8 @@ export async function loadApolloEnrichTargets(
     return {
       person_id: row.person_id,
       apollo_id: row.apollo_id,
+      owner_id: row.owner_id,
+      team_id: row.team_id,
       first_name: row.first_name,
       last_name: row.last_name,
       primary_email_norm: row.primary_email_norm,

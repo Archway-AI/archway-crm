@@ -5,6 +5,8 @@ import {
   apolloProspectSearchRequestSchema,
   assertObjectAccess,
   commercePaymentWebhookSchema,
+  getObjectRule,
+  matchesRowScope,
   type EffectiveRolePolicy,
 } from '@archwayai/crm-contracts';
 import {
@@ -17,12 +19,14 @@ import {
   type CrmPhase4Repository,
   type CrmRevenueRepository,
   type CrmV24Repository,
+  type MergeApolloEnrichmentResult,
   type StoredApolloEnrichTarget,
 } from '@archwayai/crm-db';
 import {
   enrichApolloProspects,
   resolveApolloApiKeyFromPolicy,
   searchApolloProspects,
+  type ApolloEnrichResult,
   type ApolloEnrichTarget,
   type CrmWorkerDeps,
 } from '@archwayai/crm-workers';
@@ -276,12 +280,6 @@ export interface GtmCompatRouteDeps {
   env?: Record<string, string | undefined>;
 }
 
-function hasStoredPhone(target: StoredApolloEnrichTarget): boolean {
-  if (target.phones_json.length > 0) return true;
-  const cfPhone = target.custom_fields.phone;
-  return typeof cfPhone === 'string' && cfPhone.trim().length > 0;
-}
-
 export function registerGtmCompatRoutes(
   app: Hono<{ Variables: ApiVariables }>,
   deps: GtmCompatRouteDeps,
@@ -388,6 +386,13 @@ export function registerGtmCompatRoutes(
     assertObjectAccess(rbacPolicy, 'person', 'update');
 
     const parsed = apolloProspectEnrichRequestSchema.parse(await c.req.json().catch(() => ({})));
+    if (parsed.reveal_phone_number) {
+      throw new CrmDomainError(
+        422,
+        'APOLLO_PHONE_REVEAL_UNSUPPORTED',
+        'Apollo phone number reveals require an asynchronous HTTPS webhook receiver (webhook_url), which is not yet configured for this endpoint. Retry with reveal_phone_number: false.',
+      );
+    }
     const personIds = [...new Set(parsed.person_ids ?? [])];
     const apolloIds = [...new Set(parsed.apollo_ids ?? [])];
 
@@ -406,6 +411,26 @@ export function registerGtmCompatRoutes(
     }
 
     const loaded = await loadApolloEnrichTargets(deps.workerDeps.pool, actor, { personIds, apolloIds });
+    if (getObjectRule(rbacPolicy, 'person').row_scope !== 'all') {
+      for (const row of loaded) {
+        if (
+          !matchesRowScope(
+            { owner_id: row.owner_id, team_id: row.team_id },
+            rbacPolicy,
+            'person',
+            actor.actorId,
+            actor.teamIds ?? [],
+          )
+        ) {
+          throw new CrmDomainError(
+            403,
+            'RBAC_ROW_FORBIDDEN',
+            `Role policy restricts enriching 'person' record '${row.person_id}'`,
+          );
+        }
+      }
+    }
+
     const matchedPersonIds = new Set(loaded.map((r) => r.person_id));
     const matchedApolloIds = new Set(loaded.map((r) => r.apollo_id).filter((v): v is string => Boolean(v)));
     const unmatchedCount =
@@ -428,12 +453,12 @@ export function registerGtmCompatRoutes(
         continue;
       }
       const needsEmail = !row.primary_email_norm;
-      const needsPhone = parsed.reveal_phone_number && !hasStoredPhone(row);
-      if (!needsEmail && !needsPhone) {
+      const needsPhone = false;
+      if (!needsEmail) {
         alreadyEnrichedRows.push(row);
         continue;
       }
-      const rowCredits = (needsEmail ? 1 : 0) + (needsPhone ? 1 : 0);
+      const rowCredits = 1;
       estimatedCredits += rowCredits;
       eligibleTargets.push({ row, needsEmail, needsPhone, estimatedCredits: rowCredits });
     }
@@ -502,15 +527,93 @@ export function registerGtmCompatRoutes(
       linkedin_url: row.linkedin_url_norm,
     }));
 
-    const enrichOut = await enrichApolloProspects({
-      apiKey,
-      targets: apolloTargets,
-      revealPersonalEmails: parsed.reveal_personal_emails,
-      revealPhoneNumber: parsed.reveal_phone_number,
-      fetchImpl: deps.enrichmentFetch,
-    });
+    let persistedChunks = 0;
+    let totalChunks = 0;
+    let persistedCreditsConsumed = 0;
+    let sawCreditsConsumed = false;
+    const persistedPersonIds = new Set<string>();
+    const merged: MergeApolloEnrichmentResult = {
+      enriched: 0,
+      updated: 0,
+      unresolved: 0,
+      duplicates: 0,
+      suppressed: 0,
+      duplicate_conflicts: [],
+      people: [],
+    };
 
-    const merged = await mergeApolloEnrichmentResults(deps.workerDeps.pool, actor, enrichOut.matches);
+    const accumulateMerged = (part: MergeApolloEnrichmentResult) => {
+      merged.enriched += part.enriched;
+      merged.updated += part.updated;
+      merged.unresolved += part.unresolved;
+      merged.duplicates += part.duplicates;
+      merged.suppressed += part.suppressed;
+      merged.duplicate_conflicts.push(...part.duplicate_conflicts);
+      merged.people.push(...part.people);
+    };
+
+    let enrichOut: ApolloEnrichResult;
+    try {
+      enrichOut = await enrichApolloProspects({
+        apiKey,
+        targets: apolloTargets,
+        revealPersonalEmails: parsed.reveal_personal_emails,
+        revealPhoneNumber: false,
+        fetchImpl: deps.enrichmentFetch,
+        onChunk: async (chunkEvent) => {
+          totalChunks = chunkEvent.total_chunks;
+          const chunkMerged = await mergeApolloEnrichmentResults(
+            deps.workerDeps.pool,
+            actor,
+            chunkEvent.matches,
+          );
+          persistedChunks += 1;
+          if (chunkEvent.credits_consumed !== null) {
+            persistedCreditsConsumed += chunkEvent.credits_consumed;
+            sawCreditsConsumed = true;
+          }
+          accumulateMerged(chunkMerged);
+          for (const match of chunkEvent.matches) {
+            if (match.person_id) persistedPersonIds.add(match.person_id);
+          }
+        },
+      });
+    } catch (err) {
+      if (persistedChunks > 0 && err instanceof CrmDomainError) {
+        const remainingPersonIds = eligibleTargets
+          .map(({ row }) => row.person_id)
+          .filter((id) => !persistedPersonIds.has(id));
+        throw new CrmDomainError(
+          err.status,
+          err.code,
+          `${err.message} (${persistedChunks}/${totalChunks} chunks persisted; retry to enrich remaining targets without re-spending credits)`,
+          {
+            partial: true,
+            completed_chunks: persistedChunks,
+            total_chunks: totalChunks,
+            failed_chunk_index: persistedChunks,
+            credits_estimated: estimatedCredits,
+            ...(sawCreditsConsumed ? { credits_consumed: persistedCreditsConsumed } : {}),
+            enriched: merged.enriched,
+            updated: merged.updated,
+            unresolved: unmatchedCount + merged.unresolved,
+            duplicates: merged.duplicates,
+            suppressed: suppressedRows.length + merged.suppressed,
+            duplicate_conflicts: merged.duplicate_conflicts,
+            people: [...suppressedOutcomes, ...merged.people],
+            remaining_person_ids: remainingPersonIds,
+          },
+        );
+      }
+      throw err;
+    }
+
+    const unpersistedMatches = enrichOut.matches.filter(
+      (match) => !match.person_id || !persistedPersonIds.has(match.person_id),
+    );
+    if (unpersistedMatches.length > 0) {
+      accumulateMerged(await mergeApolloEnrichmentResults(deps.workerDeps.pool, actor, unpersistedMatches));
+    }
 
     return c.json({
       ok: true,

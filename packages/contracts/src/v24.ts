@@ -183,7 +183,12 @@ export const apolloProspectEnrichRequestSchema = z
     person_ids: z.array(z.string().uuid()).max(50).optional(),
     apollo_ids: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
     reveal_personal_emails: z.boolean().default(false),
-    reveal_phone_number: z.boolean().default(false),
+    reveal_phone_number: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Unsupported until an async Apollo HTTPS webhook receiver is configured; true fails closed with APOLLO_PHONE_REVEAL_UNSUPPORTED',
+      ),
     confirm_credit_spend: z.boolean().default(false),
   })
   .strict()

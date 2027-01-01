@@ -220,6 +220,8 @@ describe('Apollo prospects DB repository (Live PG18 + FORCE RLS)', { skip: !ADMI
     });
     assert.equal(targets.length, 5);
     const byApollo = new Map(targets.map((t) => [t.apollo_id, t]));
+    assert.equal(byApollo.get('ap_maya').owner_id, ctxA.actorId, 'loadApolloEnrichTargets must select owner_id for RBAC row_scope');
+    assert.equal(byApollo.get('ap_maya').team_id, null, 'loadApolloEnrichTargets must select team_id for RBAC row_scope');
     assert.equal(byApollo.get('ap_maya').company_domain, 'fjordcold.example');
     assert.equal(byApollo.get('ap_maya').enrichment_required, true);
     assert.equal(byApollo.get('ap_maya').primary_email_norm, null);

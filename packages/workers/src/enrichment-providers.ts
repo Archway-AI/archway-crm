@@ -1,3 +1,4 @@
+import { normalizeEmail } from '@archwayai/crm-contracts';
 import {
   assertSafeWebhookUrlResolved,
   CrmDomainError,
@@ -825,6 +826,13 @@ export interface ApolloEnrichedPersonMatch {
   company: ApolloProspectItem['company'];
 }
 
+export interface ApolloEnrichChunkEvent {
+  chunk_index: number;
+  total_chunks: number;
+  matches: ApolloEnrichedPersonMatch[];
+  credits_consumed: number | null;
+}
+
 export interface ApolloEnrichResult {
   matches: ApolloEnrichedPersonMatch[];
   credits_consumed: number | null;
@@ -1027,11 +1035,105 @@ function parseApolloEnrichedPerson(
   };
 }
 
+function normalizeLinkedinKey(value: unknown): string | null {
+  const cleaned = cleanUrl(value);
+  if (!cleaned) return null;
+  try {
+    const parsed = new URL(cleaned);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const pathname = parsed.pathname.toLowerCase().replace(/\/+$/, '');
+    if (!host || !pathname) return null;
+    return `${host}${pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+function matchApolloBulkChunkResults(
+  chunk: Array<{ index: number; target: ApolloEnrichTarget; detail: Record<string, unknown> }>,
+  rawMatches: unknown[],
+): Array<JsonRecord | null> {
+  const byId = new Map<string, number>();
+  const byEmail = new Map<string, number[]>();
+  const byLinkedin = new Map<string, number[]>();
+
+  for (let rawIdx = 0; rawIdx < rawMatches.length; rawIdx += 1) {
+    const entry = rawMatches[rawIdx];
+    if (!isRecord(entry)) continue;
+    const id = cleanText(entry.id, 120);
+    if (id && !byId.has(id)) byId.set(id, rawIdx);
+    const emailStatus = cleanText(entry.email_status, 64) ?? null;
+    const email = cleanApolloEmail(entry.email, emailStatus);
+    if (email) {
+      const list = byEmail.get(email) ?? [];
+      list.push(rawIdx);
+      byEmail.set(email, list);
+    }
+    const linkedin = normalizeLinkedinKey(entry.linkedin_url);
+    if (linkedin) {
+      const list = byLinkedin.get(linkedin) ?? [];
+      list.push(rawIdx);
+      byLinkedin.set(linkedin, list);
+    }
+  }
+
+  const matched: Array<JsonRecord | null> = new Array(chunk.length).fill(null);
+  const claimedRawIndices = new Set<number>();
+
+  const claimRawIndex = (rawIdx: number | undefined): JsonRecord | null => {
+    if (rawIdx === undefined || claimedRawIndices.has(rawIdx)) return null;
+    const entry = rawMatches[rawIdx];
+    if (!isRecord(entry)) return null;
+    claimedRawIndices.add(rawIdx);
+    return entry;
+  };
+
+  const claimFirstUnclaimed = (indices: number[] | undefined): JsonRecord | null => {
+    if (!indices) return null;
+    for (const rawIdx of indices) {
+      const claimed = claimRawIndex(rawIdx);
+      if (claimed) return claimed;
+    }
+    return null;
+  };
+
+  // Pass 1: Explicit apollo_id targets ONLY match by exact apollo_id (never positional fallback).
+  for (let i = 0; i < chunk.length; i += 1) {
+    const targetApolloId = cleanText(chunk[i]!.target.apollo_id, 120);
+    if (!targetApolloId) continue;
+    matched[i] = claimRawIndex(byId.get(targetApolloId));
+  }
+
+  // Pass 2: Targets without apollo_id match unclaimed entries by normalized email or LinkedIn URL.
+  for (let i = 0; i < chunk.length; i += 1) {
+    const target = chunk[i]!.target;
+    if (cleanText(target.apollo_id, 120)) continue;
+    const targetEmail = normalizeEmail(target.email);
+    const targetLinkedin = normalizeLinkedinKey(target.linkedin_url);
+    matched[i] =
+      (targetEmail ? claimFirstUnclaimed(byEmail.get(targetEmail)) : null) ??
+      (targetLinkedin ? claimFirstUnclaimed(byLinkedin.get(targetLinkedin)) : null);
+  }
+
+  // Pass 3: Positional fallback ONLY when !target.apollo_id, lengths match, and entry is unclaimed.
+  if (rawMatches.length === chunk.length) {
+    for (let i = 0; i < chunk.length; i += 1) {
+      if (matched[i] !== null) continue;
+      if (cleanText(chunk[i]!.target.apollo_id, 120)) continue;
+      matched[i] = claimRawIndex(i);
+    }
+  }
+
+  return matched;
+}
+
 export async function enrichApolloProspects(opts: {
   apiKey: string;
   targets: ApolloEnrichTarget[];
   revealPersonalEmails?: boolean;
   revealPhoneNumber?: boolean;
+  webhookUrl?: string;
+  onChunk?: (event: ApolloEnrichChunkEvent) => Promise<void> | void;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<ApolloEnrichResult> {
@@ -1039,12 +1141,26 @@ export async function enrichApolloProspects(opts: {
   if (!apiKey) {
     throw new CrmDomainError(422, 'APOLLO_NOT_CONFIGURED', 'Apollo API key is required for prospect enrichment');
   }
+
+  const revealPersonalEmails = Boolean(opts.revealPersonalEmails);
+  const revealPhoneNumber = Boolean(opts.revealPhoneNumber);
+  let validatedWebhookUrl: URL | undefined;
+  if (revealPhoneNumber) {
+    const rawWebhookUrl = opts.webhookUrl?.trim();
+    if (!rawWebhookUrl) {
+      throw new CrmDomainError(
+        422,
+        'APOLLO_PHONE_REVEAL_UNSUPPORTED',
+        'Apollo phone number reveals require an explicit HTTPS webhookUrl because Apollo delivers revealed phone numbers asynchronously.',
+      );
+    }
+    validatedWebhookUrl = validateEnrichmentWebhookUrl(rawWebhookUrl);
+  }
+
   if (opts.targets.length === 0) {
     return { matches: [], credits_consumed: 0 };
   }
 
-  const revealPersonalEmails = Boolean(opts.revealPersonalEmails);
-  const revealPhoneNumber = Boolean(opts.revealPhoneNumber);
   const results: Array<ApolloEnrichedPersonMatch | undefined> = new Array(opts.targets.length);
   const actionable: Array<{ index: number; target: ApolloEnrichTarget; detail: Record<string, unknown> }> = [];
 
@@ -1064,12 +1180,15 @@ export async function enrichApolloProspects(opts: {
 
   let creditsConsumedTotal = 0;
   let sawCreditsConsumed = false;
-  const recordCredits = (payload: JsonRecord) => {
+  const extractCredits = (payload: JsonRecord): number | null => {
     const raw = payload.credits_consumed;
     if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
-      creditsConsumedTotal += Math.round(raw);
+      const rounded = Math.round(raw);
+      creditsConsumedTotal += rounded;
       sawCreditsConsumed = true;
+      return rounded;
     }
+    return null;
   };
 
   if (actionable.length === 1) {
@@ -1081,6 +1200,7 @@ export async function enrichApolloProspects(opts: {
         ...item.detail,
         reveal_personal_emails: revealPersonalEmails,
         reveal_phone_number: revealPhoneNumber,
+        ...(validatedWebhookUrl ? { webhook_url: validatedWebhookUrl.href } : {}),
       },
       fetchImpl: opts.fetchImpl,
       timeoutMs: opts.timeoutMs,
@@ -1088,46 +1208,76 @@ export async function enrichApolloProspects(opts: {
       failCode: 'APOLLO_ENRICH_FAILED',
       operationLabel: 'Apollo people enrichment',
     });
-    recordCredits(payload);
-    results[item.index] = parseApolloEnrichedPerson(item.target, payload.person ?? null);
-  } else {
-    for (let offset = 0; offset < actionable.length; offset += APOLLO_BULK_MATCH_BATCH_SIZE) {
-      const chunk = actionable.slice(offset, offset + APOLLO_BULK_MATCH_BATCH_SIZE);
-      const payload = await postApolloJson({
-        url: APOLLO_PEOPLE_BULK_MATCH_URL,
-        apiKey,
-        body: {
-          reveal_personal_emails: revealPersonalEmails,
-          reveal_phone_number: revealPhoneNumber,
-          details: chunk.map((entry) => entry.detail),
-        },
-        fetchImpl: opts.fetchImpl,
-        timeoutMs: opts.timeoutMs,
-        timeoutCode: 'APOLLO_ENRICH_TIMEOUT',
-        failCode: 'APOLLO_ENRICH_FAILED',
-        operationLabel: 'Apollo bulk people enrichment',
+    const chunkCredits = extractCredits(payload);
+    const parsedMatch = parseApolloEnrichedPerson(item.target, payload.person ?? null);
+    results[item.index] = parsedMatch;
+    if (opts.onChunk) {
+      await opts.onChunk({
+        chunk_index: 0,
+        total_chunks: 1,
+        matches: [parsedMatch],
+        credits_consumed: chunkCredits,
       });
-      recordCredits(payload);
+    }
+  } else {
+    const totalChunks = Math.ceil(actionable.length / APOLLO_BULK_MATCH_BATCH_SIZE);
+    let completedChunks = 0;
+    const completedMatches: ApolloEnrichedPersonMatch[] = [];
 
+    for (let offset = 0; offset < actionable.length; offset += APOLLO_BULK_MATCH_BATCH_SIZE) {
+      const chunkIndex = Math.floor(offset / APOLLO_BULK_MATCH_BATCH_SIZE);
+      const chunk = actionable.slice(offset, offset + APOLLO_BULK_MATCH_BATCH_SIZE);
+      let payload: JsonRecord;
+      try {
+        payload = await postApolloJson({
+          url: APOLLO_PEOPLE_BULK_MATCH_URL,
+          apiKey,
+          body: {
+            reveal_personal_emails: revealPersonalEmails,
+            reveal_phone_number: revealPhoneNumber,
+            ...(validatedWebhookUrl ? { webhook_url: validatedWebhookUrl.href } : {}),
+            details: chunk.map((entry) => entry.detail),
+          },
+          fetchImpl: opts.fetchImpl,
+          timeoutMs: opts.timeoutMs,
+          timeoutCode: 'APOLLO_ENRICH_TIMEOUT',
+          failCode: 'APOLLO_ENRICH_FAILED',
+          operationLabel: 'Apollo bulk people enrichment',
+        });
+      } catch (err) {
+        if (completedChunks > 0 && err instanceof CrmDomainError) {
+          throw new CrmDomainError(err.status, err.code, err.message, {
+            partial: true,
+            completed_chunks: completedChunks,
+            total_chunks: totalChunks,
+            failed_chunk_index: chunkIndex,
+            credits_consumed: sawCreditsConsumed ? creditsConsumedTotal : null,
+            completed_matches: completedMatches,
+          });
+        }
+        throw err;
+      }
+
+      const chunkCredits = extractCredits(payload);
       const rawMatches = Array.isArray(payload.matches) ? payload.matches : [];
-      if (rawMatches.length === chunk.length) {
-        for (let i = 0; i < chunk.length; i += 1) {
-          const item = chunk[i]!;
-          results[item.index] = parseApolloEnrichedPerson(item.target, rawMatches[i] ?? null);
-        }
-      } else {
-        const byId = new Map<string, JsonRecord>();
-        for (const entry of rawMatches) {
-          if (!isRecord(entry)) continue;
-          const id = cleanText(entry.id, 120);
-          if (id && !byId.has(id)) byId.set(id, entry);
-        }
-        for (let i = 0; i < chunk.length; i += 1) {
-          const item = chunk[i]!;
-          const targetApolloId = cleanText(item.target.apollo_id, 120);
-          const matchedRecord = (targetApolloId ? byId.get(targetApolloId) : undefined) ?? rawMatches[i] ?? null;
-          results[item.index] = parseApolloEnrichedPerson(item.target, matchedRecord);
-        }
+      const matchedRecords = matchApolloBulkChunkResults(chunk, rawMatches);
+      const chunkMatches: ApolloEnrichedPersonMatch[] = [];
+      for (let i = 0; i < chunk.length; i += 1) {
+        const item = chunk[i]!;
+        const parsedMatch = parseApolloEnrichedPerson(item.target, matchedRecords[i] ?? null);
+        results[item.index] = parsedMatch;
+        chunkMatches.push(parsedMatch);
+      }
+
+      completedChunks += 1;
+      completedMatches.push(...chunkMatches);
+      if (opts.onChunk) {
+        await opts.onChunk({
+          chunk_index: chunkIndex,
+          total_chunks: totalChunks,
+          matches: chunkMatches,
+          credits_consumed: chunkCredits,
+        });
       }
     }
   }

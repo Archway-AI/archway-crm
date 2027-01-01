@@ -785,13 +785,59 @@ describe('Commercial enrichment providers', () => {
     );
   });
 
-  it('enrichApolloProspects uses /people/match for 1 target, chunks /people/bulk_match in batches of 10, sanitizes emails/phones, and maps errors', async () => {
-    // 1. Single target -> POST /people/match
+  it('enrichApolloProspects uses /people/match for 1 target, enforces webhookUrl for phone reveals, chunks /people/bulk_match in batches of 10, sanitizes emails/phones, and maps errors', async () => {
+    // 0. revealPhoneNumber: true without webhookUrl fails closed with APOLLO_PHONE_REVEAL_UNSUPPORTED (0 HTTP calls)
+    let rejectedPhoneCalls = 0;
+    await assert.rejects(
+      () =>
+        enrichApolloProspects({
+          apiKey: 'apollo-enrich-key',
+          revealPhoneNumber: true,
+          targets: [{ apollo_id: 'ap_phone_blocked' }],
+          fetchImpl: async () => {
+            rejectedPhoneCalls += 1;
+            return jsonResponse({});
+          },
+        }),
+      (err) => err?.code === 'APOLLO_PHONE_REVEAL_UNSUPPORTED' && err?.status === 422,
+    );
+    await assert.rejects(
+      () =>
+        enrichApolloProspects({
+          apiKey: 'apollo-enrich-key',
+          revealPhoneNumber: true,
+          webhookUrl: 'http://hooks.archway.example/apollo',
+          targets: [{ apollo_id: 'ap_phone_http' }],
+          fetchImpl: async () => {
+            rejectedPhoneCalls += 1;
+            return jsonResponse({});
+          },
+        }),
+      (err) => err?.code === 'INSECURE_WEBHOOK_URL' && err?.status === 422,
+    );
+    await assert.rejects(
+      () =>
+        enrichApolloProspects({
+          apiKey: 'apollo-enrich-key',
+          revealPhoneNumber: true,
+          webhookUrl: 'https://127.0.0.1/apollo',
+          targets: [{ apollo_id: 'ap_phone_ssrf' }],
+          fetchImpl: async () => {
+            rejectedPhoneCalls += 1;
+            return jsonResponse({});
+          },
+        }),
+      (err) => err?.code === 'SSRF_BLOCKED' && err?.status === 422,
+    );
+    assert.equal(rejectedPhoneCalls, 0, 'invalid phone-reveal calls must fail closed before calling Apollo');
+
+    // 1. Single target with explicit HTTPS webhookUrl -> POST /people/match sends webhook_url
     const singleCalls = [];
     const singleOut = await enrichApolloProspects({
       apiKey: 'apollo-enrich-key',
       revealPersonalEmails: false,
       revealPhoneNumber: true,
+      webhookUrl: 'https://hooks.archway.example/apollo-phone',
       targets: [
         {
           person_id: '00000000-0000-4000-8000-000000000101',
@@ -833,6 +879,7 @@ describe('Commercial enrichment providers', () => {
       domain: 'fjordcold.example',
       reveal_personal_emails: false,
       reveal_phone_number: true,
+      webhook_url: 'https://hooks.archway.example/apollo-phone',
     });
     assert.equal(singleOut.credits_consumed, 2);
     assert.equal(singleOut.matches.length, 1);
@@ -844,7 +891,7 @@ describe('Commercial enrichment providers', () => {
     assert.equal(singleOut.matches[0].phone, '+14155550199');
     assert.equal(singleOut.matches[0].linkedin_url, 'https://www.linkedin.com/in/maya-chen');
 
-    // 2. 12 targets -> two POST /people/bulk_match chunks (10 + 2)
+    // 2. 12 targets -> two POST /people/bulk_match chunks (10 + 2), omitting webhook_url when revealPhoneNumber is false
     const bulkCalls = [];
     const twelveTargets = Array.from({ length: 12 }, (_, idx) => ({
       person_id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
@@ -889,6 +936,7 @@ describe('Commercial enrichment providers', () => {
     assert.equal(bulkCalls[0].body.details.length, 10);
     assert.equal(bulkCalls[0].body.reveal_personal_emails, true);
     assert.equal(bulkCalls[0].body.reveal_phone_number, false);
+    assert.equal(bulkCalls[0].body.webhook_url, undefined);
     assert.equal(bulkCalls[1].url, 'https://api.apollo.io/api/v1/people/bulk_match');
     assert.equal(bulkCalls[1].body.details.length, 2);
     assert.equal(bulkOut.credits_consumed, 12);
@@ -931,6 +979,176 @@ describe('Commercial enrichment providers', () => {
         }),
       (err) => err?.code === 'APOLLO_ENRICH_TIMEOUT' && err?.status === 504,
     );
+  });
+
+  it('enrichApolloProspects prevents cross-person corruption on bulk_match length mismatches, wrong IDs, and claimed entries', async () => {
+    // 1. Classic length-mismatch regression: [ap_1, ap_2, ap_3] vs [match(ap_1), match(ap_3)]
+    const mismatchOut = await enrichApolloProspects({
+      apiKey: 'apollo-enrich-key',
+      targets: [
+        { person_id: 'p-1', apollo_id: 'ap_1', first_name: 'One' },
+        { person_id: 'p-2', apollo_id: 'ap_2', first_name: 'Two' },
+        { person_id: 'p-3', apollo_id: 'ap_3', first_name: 'Three' },
+      ],
+      fetchImpl: async () =>
+        jsonResponse({
+          credits_consumed: 2,
+          matches: [
+            { id: 'ap_1', first_name: 'One', last_name: 'Alpha', email: 'one@fjordcold.example', email_status: 'verified' },
+            { id: 'ap_3', first_name: 'Three', last_name: 'Gamma', email: 'three@fjordcold.example', email_status: 'verified' },
+          ],
+        }),
+    });
+    assert.equal(mismatchOut.matches.length, 3);
+    assert.equal(mismatchOut.matches[0].person_id, 'p-1');
+    assert.equal(mismatchOut.matches[0].matched, true);
+    assert.equal(mismatchOut.matches[0].email, 'one@fjordcold.example');
+    assert.equal(mismatchOut.matches[1].person_id, 'p-2');
+    assert.equal(mismatchOut.matches[1].matched, false, 'ap_2 must stay unresolved instead of inheriting ap_3 email');
+    assert.equal(mismatchOut.matches[1].email, null);
+    assert.equal(mismatchOut.matches[2].person_id, 'p-3');
+    assert.equal(mismatchOut.matches[2].matched, true);
+    assert.equal(mismatchOut.matches[2].email, 'three@fjordcold.example');
+
+    // 2. Same-length response with mismatched apollo_id must NOT fall back positionally
+    const wrongIdSameLen = await enrichApolloProspects({
+      apiKey: 'apollo-enrich-key',
+      targets: [
+        { person_id: 'p-1', apollo_id: 'ap_1', first_name: 'One' },
+        { person_id: 'p-2', apollo_id: 'ap_2', first_name: 'Two' },
+      ],
+      fetchImpl: async () =>
+        jsonResponse({
+          matches: [
+            { id: 'ap_1', email: 'one@fjordcold.example', email_status: 'verified' },
+            { id: 'ap_999', email: 'stranger@other.example', email_status: 'verified' },
+          ],
+        }),
+    });
+    assert.equal(wrongIdSameLen.matches[0].email, 'one@fjordcold.example');
+    assert.equal(wrongIdSameLen.matches[1].matched, false);
+    assert.equal(wrongIdSameLen.matches[1].email, null);
+
+    // 3. Length mismatch without apollo_id matches ONLY unclaimed email / LinkedIn URL (never positional)
+    const noIdMismatch = await enrichApolloProspects({
+      apiKey: 'apollo-enrich-key',
+      targets: [
+        { person_id: 'p-alice', first_name: 'Alice', domain: 'alice.example' },
+        { person_id: 'p-bob', linkedin_url: 'https://linkedin.com/in/bob-smith/' },
+        { person_id: 'p-carol', email: 'CAROL@carol.example' },
+      ],
+      fetchImpl: async () =>
+        jsonResponse({
+          matches: [
+            { id: 'ap_carol', first_name: 'Carol', email: 'carol@carol.example', email_status: 'verified' },
+            {
+              id: 'ap_bob',
+              first_name: 'Bob',
+              email: 'bob@bob.example',
+              email_status: 'verified',
+              linkedin_url: 'https://www.linkedin.com/in/Bob-Smith?trk=public',
+            },
+          ],
+        }),
+    });
+    assert.equal(noIdMismatch.matches[0].matched, false, 'Alice has no matching id/email/linkedin on length mismatch');
+    assert.equal(noIdMismatch.matches[0].email, null);
+    assert.equal(noIdMismatch.matches[1].email, 'bob@bob.example');
+    assert.equal(noIdMismatch.matches[2].email, 'carol@carol.example');
+
+    // 4. Same-length mixed targets: positional fallback skips rawMatches[i] already claimed by another target's apollo_id
+    const mixedClaimed = await enrichApolloProspects({
+      apiKey: 'apollo-enrich-key',
+      targets: [
+        { person_id: 'p-noid', first_name: 'Alice', domain: 'alice.example' },
+        { person_id: 'p-withid', apollo_id: 'ap_claimed', first_name: 'Bob' },
+      ],
+      fetchImpl: async () =>
+        jsonResponse({
+          matches: [
+            { id: 'ap_claimed', first_name: 'Bob', email: 'bob@bob.example', email_status: 'verified' },
+            { id: 'ap_alice', first_name: 'Alice', email: 'alice@alice.example', email_status: 'verified' },
+          ],
+        }),
+    });
+    assert.equal(mixedClaimed.matches[1].email, 'bob@bob.example');
+    assert.equal(
+      mixedClaimed.matches[0].email,
+      null,
+      'rawMatches[0] was claimed by ap_claimed so positional fallback must not corrupt p-noid',
+    );
+
+    // 5. Same-length targets without apollo_id still use positional matching when unclaimed
+    const positionalSafe = await enrichApolloProspects({
+      apiKey: 'apollo-enrich-key',
+      targets: [
+        { person_id: 'p-a', first_name: 'Alice', domain: 'alice.example' },
+        { person_id: 'p-b', first_name: 'Bob', domain: 'bob.example' },
+      ],
+      fetchImpl: async () =>
+        jsonResponse({
+          matches: [
+            { id: 'ap_a', first_name: 'Alice', email: 'alice@alice.example', email_status: 'verified' },
+            { id: 'ap_b', first_name: 'Bob', email: 'bob@bob.example', email_status: 'verified' },
+          ],
+        }),
+    });
+    assert.equal(positionalSafe.matches[0].email, 'alice@alice.example');
+    assert.equal(positionalSafe.matches[1].email, 'bob@bob.example');
+  });
+
+  it('enrichApolloProspects invokes onChunk after each completed chunk and attaches partial progress on mid-batch 429', async () => {
+    const chunkEvents = [];
+    const targets = Array.from({ length: 12 }, (_, idx) => ({
+      person_id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
+      apollo_id: `ap_partial_${idx + 1}`,
+      first_name: `Lead${idx + 1}`,
+    }));
+    let callCount = 0;
+
+    await assert.rejects(
+      () =>
+        enrichApolloProspects({
+          apiKey: 'apollo-enrich-key',
+          targets,
+          onChunk: async (event) => {
+            chunkEvents.push(event);
+          },
+          fetchImpl: async (_url, init) => {
+            callCount += 1;
+            const body = JSON.parse(init.body);
+            if (callCount === 2) {
+              return new Response('rate limit', { status: 429 });
+            }
+            return jsonResponse({
+              credits_consumed: body.details.length,
+              matches: body.details.map((d) => ({
+                id: d.id,
+                first_name: d.first_name,
+                email: `${d.id}@fjordcold.example`,
+                email_status: 'verified',
+              })),
+            });
+          },
+        }),
+      (err) => {
+        assert.equal(err?.code, 'APOLLO_RATE_LIMITED');
+        assert.equal(err?.status, 429);
+        assert.equal(err?.details?.partial, true);
+        assert.equal(err?.details?.completed_chunks, 1);
+        assert.equal(err?.details?.total_chunks, 2);
+        assert.equal(err?.details?.failed_chunk_index, 1);
+        assert.equal(err?.details?.credits_consumed, 10);
+        assert.equal(err?.details?.completed_matches?.length, 10);
+        return true;
+      },
+    );
+
+    assert.equal(chunkEvents.length, 1);
+    assert.equal(chunkEvents[0].chunk_index, 0);
+    assert.equal(chunkEvents[0].total_chunks, 2);
+    assert.equal(chunkEvents[0].matches.length, 10);
+    assert.equal(chunkEvents[0].credits_consumed, 10);
   });
 
   it('resolveApolloApiKeyFromPolicy requires org enablement and credential_ref with no global env fallback', async () => {
