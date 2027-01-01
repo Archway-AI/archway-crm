@@ -86,6 +86,7 @@ import {
 } from '@/lib/power-user';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 import { AiReasoningCell, deriveAccountGrade, type PastelTone } from './AiReasoningCell';
+import { ApolloProspectModal } from './ApolloProspectModal';
 import { AutoCaptureQueueCard } from './AutoCaptureQueueCard';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { CsvImportWizardDialog } from './CsvImportWizardDialog';
@@ -924,7 +925,9 @@ function Directory({
   const csvOpen = task === 'import' && activeSlug !== 'lists';
   const dupOpen = task === 'duplicates' && (activeSlug === 'company' || activeSlug === 'person');
   const newRecordButton = useRef<HTMLButtonElement>(null);
+  const apolloButtonRef = useRef<HTMLButtonElement>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [apolloOpen, setApolloOpen] = useState(false);
 
   const [captureOpen, setCaptureOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -2000,7 +2003,7 @@ function Directory({
   kbdHandlerRef.current = (event: KeyboardEvent) => {
     if (listRefused || healthRecord || companyEdit || activeSlug === 'lists' || document.querySelector('.crm-record-form')) return;
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
-    if (hasOpenModalDialog() || csvOpen || dupOpen || createOpen || editingCell || actionsOpen) return;
+    if (hasOpenModalDialog() || csvOpen || dupOpen || createOpen || apolloOpen || editingCell || actionsOpen) return;
 
     if (event.key === 'Escape') {
       if (previewEditMode) {
@@ -3923,6 +3926,7 @@ function Directory({
       <Button variant="ghost" aria-controls="crm-directory-tools"
         onClick={() => {setMoreOpen(false); requestAnimationFrame(() => searchInput.current?.focus());}}>Filter and view</Button>
       <Button variant="ghost" onClick={() => {setMoreOpen(false); showTask('import');}}>Import</Button>
+      <Button variant="ghost" disabled={paused} onClick={() => {setMoreOpen(false); setApolloOpen(true);}}>Find prospects (Apollo)</Button>
       <Button variant="ghost" disabled={exportingCsv || (!sortedRows.length && !truncated)} onClick={() => {setMoreOpen(false); void handleExportAllMatchingCsv();}}>Export all matching (CSV)</Button>
       <Button variant="ghost" disabled={exportingCsv || !sortedRows.length} onClick={() => {setMoreOpen(false); handleExportRowsCsv(sortedRows, 'loaded');}}>Export loaded rows ({sortedRows.length})</Button>
       {selectedRows.length > 0 && <Button variant="ghost" disabled={exportingCsv} onClick={() => {setMoreOpen(false); handleExportRowsCsv(selectedRows, 'selected');}}>Export selected ({selectedRows.length})</Button>}
@@ -3974,6 +3978,18 @@ function Directory({
           </Popover>}
           <Button id="import-records" className={activeSlug === 'company' ? 'crm-directory-desktop-action' : undefined}
             variant="secondary" onClick={() => showTask('import')}>Import</Button>
+          {(activeSlug === 'person' || activeSlug === 'company') && (
+            <Button
+              id="apollo-prospect-search"
+              ref={apolloButtonRef}
+              className={activeSlug === 'company' ? 'crm-directory-desktop-action' : undefined}
+              variant="secondary"
+              disabled={paused}
+              onClick={() => setApolloOpen(true)}
+            >
+              Find prospects (Apollo)
+            </Button>
+          )}
           <Popover open={exportOpen} onOpenChange={setExportOpen}>
             <PopoverTrigger asChild>
               <Button
@@ -5870,6 +5886,23 @@ function Directory({
               }
             }}
           />
+
+          {(activeSlug === 'person' || activeSlug === 'company') && (
+            <ApolloProspectModal
+              open={apolloOpen}
+              activeSlug={activeSlug}
+              existingRecords={rows}
+              onClose={() => {
+                setApolloOpen(false);
+                requestAnimationFrame(() => apolloButtonRef.current?.focus());
+              }}
+              onCompleted={(summary) => {
+                setBulkNotice(summary);
+                void runQuery(filterAst);
+                router.refresh();
+              }}
+            />
+          )}
         </>
       )}
     </div>
