@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 /**
- * Production-backed 33-Journey Founder Acceptance Suite for Archway CRM.
+ * Production-backed 38-Journey Founder Acceptance Suite for Archway CRM.
  *
- * Runs all 33 founder & production-readiness journeys (1-12 core day-one flows,
+ * Runs all 38 founder & production-readiness journeys (1-12 core day-one flows,
  * 13-27 Astra Round 2 Phase 2 workflows with real logical pg_dump/psql restore
- * in Journey 26, and 28-33 Astra Round 3 P0 & Section 5 hardening proofs) against
- * real PostgreSQL 18 (least-privilege NOSUPERUSER NOBYPASSRLS role, FORCE ROW LEVEL
- * SECURITY) through live loopback HTTP TCP servers (@hono/node-server + fetch(),
- * zero sample mode) with clearly labeled local provider simulators for third-party
+ * in Journey 26, 28-33 Astra Round 3 P0 & Section 5 hardening proofs, and 34-38
+ * Astra Round 4 P0 & Section 5 hardening proofs) against real PostgreSQL 18
+ * (least-privilege NOSUPERUSER NOBYPASSRLS role, FORCE ROW LEVEL SECURITY)
+ * through live loopback HTTP TCP servers (@hono/node-server + fetch(), zero
+ * sample mode) with clearly labeled local provider simulators for third-party
  * mail, calendar, Apollo, Gmail, and Microsoft 365 APIs.
  *
  * Usage:
@@ -35,6 +36,7 @@ import { fileURLToPath } from 'node:url';
 import {
   applyCrmMigrations,
   assertNonPrivilegedRuntimeRole,
+  beginOutboundMailIntent,
   bootstrapWorkspace,
   consumeAgentMutationBudget,
   createCrmPool,
@@ -42,8 +44,12 @@ import {
   CrmPhase2Repository,
   CrmRepository,
   CrmRestIdempotencyRepository,
+  getMailboxDailySendUsage,
+  getOutboundMailIntent,
   IDEMPOTENCY_UNCACHED_CONTENT_TYPE,
   listDueBuyerEffectOrgs,
+  markOutboundMailIntentAccepted,
+  reserveMailboxDailySendSlot,
   withOrgReadQuery,
   withOrgTx,
   withOrgWriteQuery,
@@ -51,6 +57,7 @@ import {
 import { initKernel } from '../packages/kernel-wasm/dist/index.js';
 import {
   assessMailboxSyncHealth,
+  CalendarProviderError,
   DEFAULT_MAILBOX_MAX_SYNC_AGE_MS,
   GmailWorkspaceAdapter,
   GoogleCalendarAdapter,
@@ -59,7 +66,7 @@ import {
   SandboxMailTransport,
   ShadowSinkMailTransport,
 } from '../packages/mail/dist/index.js';
-import { advanceRepCadenceStep, runWorkerTickForOrg } from '../packages/workers/dist/index.js';
+import { advanceRepCadenceStep, enrollRepCadence, runWorkerTickForOrg } from '../packages/workers/dist/index.js';
 import {
   ConnectionsEventEmitter,
   createCrmApp,
@@ -3456,6 +3463,34 @@ async function main() {
       assert.equal(budgetSeed.allowed, true);
       assert.equal(budgetSeed.count, 1);
 
+      const durableIntentKey = `compose:j26_${SUFFIX}`;
+      const durableProviderMsgId = `j26_msg_${SUFFIX}`;
+      const intentBegin = await beginOutboundMailIntent(
+        { pool: appPool, orgId: j26Org },
+        {
+          intentKey: durableIntentKey,
+          requestDigest: 'a'.repeat(64),
+          recipientEmail: 'pat@durable-backup.example',
+          mailboxId: mb.id,
+          transportProvider: 'resend',
+        },
+      );
+      assert.equal(intentBegin.kind, 'dispatch');
+      await markOutboundMailIntentAccepted(
+        { pool: appPool, orgId: j26Org },
+        {
+          intentKey: durableIntentKey,
+          transportProvider: 'resend',
+          providerMessageId: durableProviderMsgId,
+        },
+      );
+      const dailySendSeed = await reserveMailboxDailySendSlot(
+        { pool: appPool, orgId: j26Org },
+        { mailboxId: mb.id, dailyCap: 50 },
+      );
+      assert.equal(dailySendSeed.allowed, true);
+      assert.equal(dailySendSeed.sendCount, 1);
+
       const countReconciledTables = async (pool) => {
         const res = await withOrgReadQuery(
           pool,
@@ -3466,7 +3501,9 @@ async function main() {
              (SELECT COUNT(*)::int FROM public.crm_deals) AS deals,
              (SELECT COUNT(*)::int FROM public.crm_cadence_dispatch_claims WHERE receipt_id IS NULL) AS unresolved_claims,
              (SELECT COUNT(*)::int FROM public.crm_buyer_effect_outbox WHERE status = 'pending') AS pending_outbox,
-             (SELECT COUNT(*)::int FROM public.crm_agent_mutation_budgets) AS mutation_budgets`,
+             (SELECT COUNT(*)::int FROM public.crm_agent_mutation_budgets) AS mutation_budgets,
+             (SELECT COUNT(*)::int FROM public.crm_outbound_mail_intents WHERE state = 'provider_accepted') AS outbound_mail_intents,
+             (SELECT COUNT(*)::int FROM public.crm_mailbox_daily_sends WHERE send_count = 1) AS mailbox_daily_sends`,
         );
         return res.rows[0];
       };
@@ -3479,6 +3516,8 @@ async function main() {
         unresolved_claims: 1,
         pending_outbox: 1,
         mutation_budgets: 1,
+        outbound_mail_intents: 1,
+        mailbox_daily_sends: 1,
       });
 
       // 2. Provision read-only BYPASSRLS backup role on source DB and verify DELETE is denied
@@ -3630,7 +3669,20 @@ async function main() {
         ).rows[0];
         assert.equal(restoredOutbox?.status, 'pending');
 
-        return `pg_dump(${Math.round(dumpSizeBytes / 1024)}KB)->restore(${restoreDbName.slice(0, 22)}..)->CRM_RESTORE_READY (98 RLS, 34 migs, 6/6 tables exact parity)`;
+        const restoredIntent = await getOutboundMailIntent(
+          { pool: restoreAppPool, orgId: j26Org },
+          durableIntentKey,
+        );
+        assert.equal(restoredIntent?.state, 'provider_accepted');
+        assert.equal(restoredIntent?.provider_message_id, durableProviderMsgId);
+
+        const restoredDailySend = await getMailboxDailySendUsage(
+          { pool: restoreAppPool, orgId: j26Org },
+          { mailboxId: mb.id, dailyCap: 50 },
+        );
+        assert.equal(restoredDailySend.sendCount, 1);
+
+        return `pg_dump(${Math.round(dumpSizeBytes / 1024)}KB)->restore(${restoreDbName.slice(0, 22)}..)->CRM_RESTORE_READY (98 RLS, 34 migs, 8/8 tables exact parity)`;
       } finally {
         await restoreAppPool?.end().catch(() => {});
         await restoreAdminPool?.end().catch(() => {});
@@ -4736,6 +4788,1071 @@ async function main() {
         activeExtraServers.delete(srvA);
         activeExtraServers.delete(srvB);
       }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 34: R4 P0-1 Shared Inbox direction, provider threading & pagination
+    // -------------------------------------------------------------------------
+    await runJourney(34, 'R4 P0-1 Shared Inbox direction, provider threading & pagination', async () => {
+      const j34Org = `org_j34_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j34Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+
+      const j34Sends = [];
+      const j34GmailAdapter = new GmailWorkspaceAdapter({
+        retryBaseDelayMs: 0,
+        fetch: async (url, init) => {
+          const u = String(url);
+          if (u.includes('/users/me/profile')) {
+            return new Response(
+              JSON.stringify({ emailAddress: 'rep-j34@archway-e2e.example', historyId: '3400' }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          if (u.includes('/users/me/messages/send')) {
+            const payload = JSON.parse(String(init?.body ?? '{}'));
+            const mime = Buffer.from(String(payload.raw ?? ''), 'base64url').toString('utf8');
+            const inReplyToMatch = /^In-Reply-To:\s*(.+)$/im.exec(mime);
+            const subjectMatch = /^Subject:\s*(.+)$/im.exec(mime);
+            j34Sends.push({
+              threadId: payload.threadId ?? null,
+              inReplyTo: inReplyToMatch ? inReplyToMatch[1].trim() : null,
+              subject: subjectMatch ? subjectMatch[1].trim() : null,
+              mime,
+            });
+            return new Response(
+              JSON.stringify({ id: `gm_j34_sent_${j34Sends.length}`, threadId: payload.threadId ?? 'thr_fallback' }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          if (u.includes('/users/me/messages?')) {
+            return new Response(
+              JSON.stringify({
+                messages: [
+                  { id: 'gm_j34_in_1', threadId: 'thr_j34_1' },
+                  { id: 'gm_j34_in_2', threadId: 'thr_j34_2' },
+                ],
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          if (u.includes('/users/me/messages/gm_j34_in_1')) {
+            return new Response(
+              JSON.stringify({
+                id: 'gm_j34_in_1',
+                threadId: 'thr_j34_1',
+                labelIds: ['INBOX'],
+                snippet: 'Can we review Q1 pricing tiers?',
+                internalDate: String(Date.parse('2027-01-01T09:00:00Z')),
+                payload: {
+                  mimeType: 'text/plain',
+                  headers: [
+                    { name: 'From', value: 'Chris Park <chris@example.org>' },
+                    { name: 'To', value: 'rep-j34@archway-e2e.example' },
+                    { name: 'Subject', value: 'Pricing Q1' },
+                    { name: 'Message-ID', value: '<j34_1@example.org>' },
+                  ],
+                  body: { data: Buffer.from('Can we review Q1 pricing tiers?').toString('base64url') },
+                },
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          if (u.includes('/users/me/messages/gm_j34_in_2')) {
+            return new Response(
+              JSON.stringify({
+                id: 'gm_j34_in_2',
+                threadId: 'thr_j34_2',
+                labelIds: ['INBOX'],
+                snippet: 'Sending over our vendor security review.',
+                internalDate: String(Date.parse('2027-01-01T10:00:00Z')),
+                payload: {
+                  mimeType: 'text/plain',
+                  headers: [
+                    { name: 'From', value: 'Chris Park <chris@example.org>' },
+                    { name: 'To', value: 'rep-j34@archway-e2e.example' },
+                    { name: 'Subject', value: 'Security review' },
+                    { name: 'Message-ID', value: '<j34_2@example.org>' },
+                  ],
+                  body: { data: Buffer.from('Sending over our vendor security review.').toString('base64url') },
+                },
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          return new Response('not found', { status: 404 });
+        },
+      });
+
+      const j34Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: new CrmRepository(appPool),
+          mailboxAdapters: { ...appConfigBase.mailboxAdapters, gmail: j34GmailAdapter },
+        }).app,
+      );
+      activeExtraServers.add(j34Srv);
+      const j34Http = createHttpCaller(j34Srv.baseUrl);
+
+      try {
+        const chris = (
+          await j34Http('POST', '/v1/objects/person/records', {
+            orgId: j34Org,
+            body: { first_name: 'Chris', last_name: 'Park', primary_email_norm: 'chris@example.org' },
+          })
+        ).json.record;
+        const mb = (
+          await j34Http('POST', '/v1/mailboxes', {
+            orgId: j34Org,
+            body: {
+              email_address: 'rep-j34@archway-e2e.example',
+              provider: 'gmail',
+              connect_binding_ref: 'connect:google-workspace/j34-rep',
+              privacy_tier: 'full_content',
+              daily_send_cap: 50,
+            },
+          })
+        ).json.mailbox;
+
+        const syncRes = await j34Http('POST', `/v1/mailboxes/${mb.id}/sync`, {
+          orgId: j34Org,
+          extraHeaders: { 'x-connect-access-token': 'tok_j34_gmail' },
+          body: {},
+        });
+        assert.equal(syncRes.status, 200, JSON.stringify(syncRes.json));
+        assert.equal(syncRes.json.syncedCount, 2);
+
+        const bootRes = await j34Http('GET', '/v1/inbox/bootstrap', { orgId: j34Org });
+        assert.equal(bootRes.status, 200, JSON.stringify(bootRes.json));
+        const threadsRes = await j34Http('GET', '/v1/inbox/threads', { orgId: j34Org });
+        assert.equal(threadsRes.status, 200, JSON.stringify(threadsRes.json));
+
+        for (const [label, list] of [
+          ['bootstrap', bootRes.json.threads],
+          ['threads', threadsRes.json.threads],
+        ]) {
+          assert.equal(list.length, 2, `${label} must return 2 separate conversations for chris@example.org`);
+          const t1 = list.find((t) => t.provider_thread_id === 'thr_j34_1');
+          const t2 = list.find((t) => t.provider_thread_id === 'thr_j34_2');
+          assert.ok(t1 && t2, `${label} missing expected provider threads`);
+          assert.equal(t1.latest_direction, 'inbound');
+          assert.equal(t2.latest_direction, 'inbound');
+          assert.equal(t1.latest_subject, 'Pricing Q1');
+          assert.equal(t2.latest_subject, 'Security review');
+          assert.equal(t1.latest_subject.startsWith('Email from '), false);
+          assert.equal(t2.latest_subject.startsWith('Email from '), false);
+          assert.equal(t1.in_reply_to_message_id, '<j34_1@example.org>');
+          assert.equal(t2.in_reply_to_message_id, '<j34_2@example.org>');
+        }
+
+        // Cursor pagination across the 2 threads
+        const p1 = await j34Http('GET', '/v1/inbox/threads?limit=1', { orgId: j34Org });
+        assert.equal(p1.status, 200);
+        assert.equal(p1.json.threads.length, 1);
+        assert.ok(p1.json.next_cursor);
+        const p2 = await j34Http('GET', `/v1/inbox/threads?limit=1&cursor=${encodeURIComponent(p1.json.next_cursor)}`, {
+          orgId: j34Org,
+        });
+        assert.equal(p2.status, 200);
+        assert.equal(p2.json.threads.length, 1);
+        assert.equal(p2.json.next_cursor, null);
+        assert.notEqual(p1.json.threads[0].thread_key, p2.json.threads[0].thread_key);
+
+        // Reply specifically to thread #2 preserving threadId + In-Reply-To
+        const replyRes = await j34Http('POST', `/v1/objects/person/records/${chris.id}/compose-email`, {
+          orgId: j34Org,
+          extraHeaders: {
+            'x-connect-access-token': 'tok_j34_gmail',
+            'Idempotency-Key': `idem_j34_reply_${SUFFIX}`,
+          },
+          body: {
+            to_email: 'chris@example.org',
+            subject: 'Re: Security review',
+            text: 'Sharing our SOC 2 Type II report and architecture diagram.',
+            mailbox_id: mb.id,
+            thread_id: 'thr_j34_2',
+            in_reply_to_message_id: '<j34_2@example.org>',
+          },
+        });
+        assert.equal(replyRes.status, 201, JSON.stringify(replyRes.json));
+        assert.equal(j34Sends.length, 1);
+        assert.equal(j34Sends[0].threadId, 'thr_j34_2');
+        assert.equal(j34Sends[0].inReplyTo, '<j34_2@example.org>');
+
+        const afterThreads = (await j34Http('GET', '/v1/inbox/threads', { orgId: j34Org })).json.threads;
+        const afterT1 = afterThreads.find((t) => t.provider_thread_id === 'thr_j34_1');
+        const afterT2 = afterThreads.find((t) => t.provider_thread_id === 'thr_j34_2');
+        assert.equal(afterT2.latest_direction, 'outbound');
+        assert.equal(afterT2.message_count, 2);
+        assert.equal(afterT1.latest_direction, 'inbound');
+        assert.equal(afterT1.message_count, 1);
+
+        // Strict pagination validation: limit=abc -> 422 INVALID_LIMIT, malformed cursor -> 422 INVALID_CURSOR
+        const badLimit = await j34Http('GET', '/v1/inbox/threads?limit=abc', { orgId: j34Org });
+        assert.equal(badLimit.status, 422, JSON.stringify(badLimit.json));
+        assert.equal(badLimit.json.error.code, 'INVALID_LIMIT');
+
+        const malformedCursor = Buffer.from(
+          JSON.stringify({ occurred_at: '1', thread_key: afterT1.thread_key }),
+          'utf8',
+        ).toString('base64url');
+        const badCursor = await j34Http('GET', `/v1/inbox/threads?cursor=${encodeURIComponent(malformedCursor)}`, {
+          orgId: j34Org,
+        });
+        assert.equal(badCursor.status, 422, JSON.stringify(badCursor.json));
+        assert.equal(badCursor.json.error.code, 'INVALID_CURSOR');
+
+        return '2 inbound threads kept separate; reply->thr_j34_2+<j34_2@example.org> flips #2 outbound while #1 stays inbound; limit/cursor=422';
+      } finally {
+        await j34Srv.close().catch(() => {});
+        activeExtraServers.delete(j34Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 35: R4 P0-2 & P0-3 GTM opt-out parity, strict CSV, Folk/HubSpot/Attio, currency & BigInt export
+    // -------------------------------------------------------------------------
+    await runJourney(35, 'R4 P0-2/P0-3 GTM opt-out, strict CSV, Folk/HubSpot/Attio, currency & BigInt', async () => {
+      const j35Org = `org_j35_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j35Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+
+      // 1. GTM opt-out parity: withdrawn persists sticky, suppresses HIGH-lane proposals, cannot be downgraded by granted
+      const gtmEmail = `withdrawn-j35-${SUFFIX}@example.org`;
+      const cap1 = await httpCall('POST', '/v1/gtm/capture', {
+        orgId: j35Org,
+        body: {
+          origin_bucket: 'demo_or_early_access',
+          event_type: 'csv_batch_capture',
+          person: {
+            first_name: 'Opt',
+            last_name: 'OutJ35',
+            email: gtmEmail,
+            title: 'VP of Revenue Operations',
+            consent_state: 'withdrawn',
+          },
+          company: { name: 'OptOut J35 Corp', domain: `optout-j35-${SUFFIX}.example`, industry: 'SaaS' },
+          estimated_budget_cents: 7_500_000,
+          auto_enrich: false,
+        },
+      });
+      assert.equal(cap1.status, 201, JSON.stringify(cap1.json));
+      assert.equal(cap1.json.consent_state, 'withdrawn');
+      assert.equal(cap1.json.suppressed_contacts, 1);
+      assert.equal(cap1.json.proposal_queued, false);
+      const gtmPersonId = cap1.json.person.id;
+
+      const cap2 = await httpCall('POST', '/v1/gtm/capture', {
+        orgId: j35Org,
+        body: {
+          origin_bucket: 'pricing_estimator',
+          event_type: 'csv_batch_capture',
+          person: {
+            email: gtmEmail,
+            title: 'VP of Revenue Operations',
+            consent_state: 'granted',
+          },
+          estimated_budget_cents: 8_000_000,
+          auto_enrich: false,
+        },
+      });
+      assert.equal(cap2.status, 201, JSON.stringify(cap2.json));
+      assert.equal(cap2.json.consent_state, 'withdrawn');
+      assert.equal(cap2.json.suppressed_contacts, 1);
+      assert.equal(cap2.json.proposal_queued, false);
+
+      const gtmPersonDb = (
+        await withOrgReadQuery(appPool, j35Org, `SELECT consent_state FROM public.crm_people WHERE id = $1`, [gtmPersonId])
+      ).rows[0];
+      assert.equal(gtmPersonDb.consent_state, 'withdrawn');
+      const gtmProposals = (await httpCall('GET', '/v1/agent-proposals', { orgId: j35Org })).json.proposals.filter(
+        (p) => p.person_id === gtmPersonId,
+      );
+      assert.equal(gtmProposals.length, 0);
+
+      // 2. Unterminated quote CSV returns 422 MALFORMED_CSV on POST /v1/import/migrate
+      const malformedRes = await httpCall('POST', '/v1/import/migrate', {
+        orgId: j35Org,
+        body: {
+          source: 'hubspot',
+          people_csv: 'Email,Name,Unsubscribed\na@example.org,"Hello,Yes\nb@example.org,B,Yes',
+        },
+      });
+      assert.equal(malformedRes.status, 422, JSON.stringify(malformedRes.json));
+      assert.equal(malformedRes.json.error.code, 'MALFORMED_CSV');
+
+      // 3. Folk VIP! vs VIP+ with pre-existing company list 'vip' creates 2 separate person lists & leaves company list 'vip' with 0 person entries
+      const seededCompanyList = (
+        await withOrgWriteQuery(
+          appPool,
+          j35Org,
+          `INSERT INTO public.crm_lists (org_id, slug, name, target_object_slug)
+           VALUES ($1, 'vip', 'VIP Accounts', 'company')
+           RETURNING id, slug, target_object_slug`,
+          [j35Org],
+        )
+      ).rows[0];
+      assert.equal(seededCompanyList.slug, 'vip');
+
+      const folkRes = await httpCall('POST', '/v1/import/migrate', {
+        orgId: j35Org,
+        body: {
+          source: 'folk',
+          people_csv: 'Email,Groups\nvip1-j35@example.org,VIP!\nvip2-j35@example.org,VIP+',
+        },
+      });
+      assert.equal(folkRes.status, 201, JSON.stringify(folkRes.json));
+      assert.equal(folkRes.json.imported.lists, 2);
+      assert.equal(folkRes.json.imported.listEntries, 2);
+
+      const j35Lists = (
+        await withOrgReadQuery(
+          appPool,
+          j35Org,
+          `SELECT id, slug, name, target_object_slug FROM public.crm_lists WHERE slug LIKE 'vip%' ORDER BY slug ASC`,
+        )
+      ).rows;
+      const personVipLists = j35Lists.filter((l) => l.target_object_slug === 'person');
+      assert.equal(personVipLists.length, 2, JSON.stringify(j35Lists));
+      assert.deepEqual(personVipLists.map((l) => l.name).sort(), ['VIP!', 'VIP+']);
+      assert.equal(new Set(personVipLists.map((l) => l.slug)).size, 2);
+      assert.ok(personVipLists.every((l) => l.slug !== 'vip'));
+
+      const companyListEntries = (
+        await withOrgReadQuery(
+          appPool,
+          j35Org,
+          `SELECT COUNT(*)::int AS c FROM public.crm_list_entries WHERE list_id = $1::uuid`,
+          [seededCompanyList.id],
+        )
+      ).rows[0].c;
+      assert.equal(companyListEntries, 0, 'Pre-existing company list vip must have 0 person entries');
+
+      // 4. HubSpot multi-object headers + hard bounce UNKNOWN_USER vs N/A
+      const hsRes = await httpCall('POST', '/v1/import/migrate', {
+        orgId: j35Org,
+        body: {
+          source: 'hubspot',
+          companies_csv: 'Record ID - Companies,Company Name,Company Domain Name\n456,MultiObj J35 Co,multiobj-j35.example',
+          people_csv: [
+            'Record ID - Contacts,Email,Record ID - Companies,Email hard bounce reason',
+            '123,bounced-j35@example.org,456,UNKNOWN_USER',
+            '124,active-j35@example.org,456,N/A',
+          ].join('\n'),
+        },
+      });
+      assert.equal(hsRes.status, 201, JSON.stringify(hsRes.json));
+      assert.equal(hsRes.json.suppressed_contacts, 1);
+
+      const multiCo = (
+        await withOrgReadQuery(
+          appPool,
+          j35Org,
+          `SELECT id FROM public.crm_companies WHERE domain_norm = 'multiobj-j35.example'`,
+        )
+      ).rows[0];
+      assert.ok(multiCo?.id);
+
+      const hsPeople = (
+        await withOrgReadQuery(
+          appPool,
+          j35Org,
+          `SELECT primary_email_norm, company_id, consent_state, custom_fields
+           FROM public.crm_people
+           WHERE primary_email_norm IN ('bounced-j35@example.org', 'active-j35@example.org')`,
+        )
+      ).rows;
+      const bouncedP = hsPeople.find((p) => p.primary_email_norm === 'bounced-j35@example.org');
+      const activeP = hsPeople.find((p) => p.primary_email_norm === 'active-j35@example.org');
+      assert.equal(bouncedP.company_id, multiCo.id);
+      assert.equal(bouncedP.custom_fields?.external_refs?.hubspot_id, '123');
+      assert.equal(bouncedP.consent_state, 'withdrawn');
+      assert.equal(activeP.company_id, multiCo.id);
+      assert.equal(activeP.custom_fields?.external_refs?.hubspot_id, '124');
+      assert.notEqual(activeP.consent_state, 'withdrawn');
+
+      // 5. Attio multi-value Email Addresses preserves secondary_emails with warning
+      const attioRes = await httpCall('POST', '/v1/import/migrate', {
+        orgId: j35Org,
+        body: {
+          source: 'attio',
+          people_csv: 'Record ID,Email Addresses\natt_j35_1,"x@example.org;y@example.org"',
+        },
+      });
+      assert.equal(attioRes.status, 201, JSON.stringify(attioRes.json));
+      assert.ok(
+        attioRes.json.warnings.some((w) => /secondary_emails/.test(w)),
+        JSON.stringify(attioRes.json.warnings),
+      );
+      const attioP = (
+        await withOrgReadQuery(
+          appPool,
+          j35Org,
+          `SELECT custom_fields FROM public.crm_people WHERE primary_email_norm = 'x@example.org'`,
+        )
+      ).rows[0];
+      assert.deepEqual(attioP.custom_fields?.secondary_emails, ['y@example.org']);
+
+      // 6. Invalid deal currency XYZ123 quarantines with reason='invalid_currency' and adds $0 to USD
+      const badCcyRes = await httpCall('POST', '/v1/import/migrate', {
+        orgId: j35Org,
+        body: {
+          source: 'hubspot',
+          deals_csv: 'Record ID,Deal Name,Deal Stage,Amount,Currency\nd_j35_bad,Bad Ccy J35,Proposal,99999,XYZ123',
+        },
+      });
+      assert.equal(badCcyRes.status, 201, JSON.stringify(badCcyRes.json));
+      assert.equal(badCcyRes.json.created.deals, 0);
+      assert.deepEqual(badCcyRes.json.total_deal_amount_by_currency, {});
+      assert.equal(badCcyRes.json.conflicts.length, 1);
+      assert.equal(badCcyRes.json.conflicts[0].reason, 'invalid_currency');
+
+      // 7. BigInt arr_cents = '9007199254740993' exports verbatim without IEEE-754 rounding
+      const bigCo = (
+        await httpCall('POST', '/v1/objects/company/records', {
+          orgId: j35Org,
+          body: { name: 'BigInt Precision Co J35', domain_norm: 'bigint-j35.example', arr_cents: 100, currency: 'USD' },
+        })
+      ).json.record;
+      await withOrgWriteQuery(
+        appPool,
+        j35Org,
+        `UPDATE public.crm_companies SET arr_cents = 9007199254740993::bigint WHERE id = $1::uuid`,
+        [bigCo.id],
+      );
+      const bigExp = await httpCall('POST', '/v1/objects/company/export.csv', {
+        orgId: j35Org,
+        body: {
+          filter: { op: 'eq', field: 'domain_norm', value: 'bigint-j35.example' },
+          columns: ['name', 'domain_norm', 'arr_cents'],
+        },
+      });
+      assert.equal(bigExp.status, 200, bigExp.text);
+      const bigParsed = parsePreviewCsv(bigExp.text);
+      const arrIdx = bigParsed.headers.indexOf('arr_cents');
+      assert.equal(bigParsed.rows[0][arrIdx], '9007199254740993');
+
+      return 'GTM sticky withdrawn; 422 MALFORMED_CSV; Folk 2 person lists (0 in company vip); HS bounce vs N/A; Attio secondary; XYZ123 quarantined; BigInt 9007199254740993 exact';
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 36: R4 P0-4 Durable Outbound Mail Intents & R4 S5.2 Atomic Daily Send Caps
+    // -------------------------------------------------------------------------
+    await runJourney(36, 'R4 P0-4 Durable Outbound Mail Intents & R4 S5.2 Atomic Daily Send Caps', async () => {
+      const j36Org = `org_j36_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j36Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+
+      const baseRepo = new CrmRepository(appPool);
+      let failActivityOnce = true;
+      const repoProxy = Object.create(baseRepo);
+      repoProxy.createActivity = async (actor, input) => {
+        if (failActivityOnce) {
+          failActivityOnce = false;
+          throw new Error('Injected one-shot post-send activity failure');
+        }
+        return baseRepo.createActivity(actor, input);
+      };
+
+      let transportCalls = 0;
+      const j36Mail = {
+        provider: 'resend',
+        async send(msg) {
+          transportCalls += 1;
+          return {
+            provider: 'resend',
+            messageId: `resend_j36_${transportCalls}`,
+            replyTo: msg.replyTo ?? null,
+          };
+        },
+      };
+
+      let capProviderCalls = 0;
+      const j36CapAdapter = {
+        provider: 'gmail',
+        async sync(cursor) {
+          return { messages: [], nextCursor: cursor };
+        },
+        async send(input) {
+          capProviderCalls += 1;
+          await new Promise((r) => setTimeout(r, 20));
+          return {
+            provider: 'gmail',
+            externalMessageId: `gm_j36_cap_${capProviderCalls}_${randomUUID().slice(0, 6)}`,
+            threadId: `thr_${input.idempotencyKey}`,
+            rfcMessageId: `<j36-cap-${capProviderCalls}@archway-e2e.example>`,
+          };
+        },
+      };
+
+      const j36Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: repoProxy,
+          mail: j36Mail,
+          mailboxAdapters: { ...appConfigBase.mailboxAdapters, gmail: j36CapAdapter },
+        }).app,
+      );
+      activeExtraServers.add(j36Srv);
+      const j36Http = createHttpCaller(j36Srv.baseUrl);
+
+      try {
+        // Part A (P0-4): One-shot post-send activity failure -> 500 (1 send) -> resume 201 (still 1 send) -> replay 201 (still 1 send)
+        const person = (
+          await j36Http('POST', '/v1/objects/person/records', {
+            orgId: j36Org,
+            body: { first_name: 'Nadia', last_name: 'Intent', primary_email_norm: 'nadia-j36@example.org' },
+          })
+        ).json.record;
+
+        const idemKey = `idem_j36_p04_${SUFFIX}`;
+        const composeBody = {
+          to_email: 'nadia-j36@example.org',
+          subject: 'J36 Durable Intent Follow-Up',
+          text: 'Must never duplicate provider send across post-accept failure retries.',
+        };
+
+        const attempt1 = await j36Http('POST', `/v1/objects/person/records/${person.id}/compose-email`, {
+          orgId: j36Org,
+          extraHeaders: { 'Idempotency-Key': idemKey },
+          body: composeBody,
+        });
+        assert.equal(attempt1.status, 500, JSON.stringify(attempt1.json));
+        assert.equal(transportCalls, 1);
+
+        const midIntent = await getOutboundMailIntent({ pool: appPool, orgId: j36Org }, `compose:${idemKey}`);
+        assert.equal(midIntent?.state, 'provider_accepted');
+        assert.equal(midIntent?.provider_message_id, 'resend_j36_1');
+
+        const attempt2 = await j36Http('POST', `/v1/objects/person/records/${person.id}/compose-email`, {
+          orgId: j36Org,
+          extraHeaders: { 'Idempotency-Key': idemKey },
+          body: composeBody,
+        });
+        assert.equal(attempt2.status, 201, JSON.stringify(attempt2.json));
+        assert.equal(transportCalls, 1, 'Resume from provider_accepted MUST NOT re-send');
+        assert.equal(attempt2.json.providerMessageId, 'resend_j36_1');
+        assert.ok(attempt2.json.activity?.id);
+
+        const persistedAct = (
+          await withOrgReadQuery(appPool, j36Org, `SELECT id FROM public.crm_activities WHERE id = $1::uuid`, [
+            attempt2.json.activity.id,
+          ])
+        ).rows;
+        assert.equal(persistedAct.length, 1);
+
+        const attempt3 = await j36Http('POST', `/v1/objects/person/records/${person.id}/compose-email`, {
+          orgId: j36Org,
+          extraHeaders: { 'Idempotency-Key': idemKey },
+          body: composeBody,
+        });
+        assert.equal(attempt3.status, 201, JSON.stringify(attempt3.json));
+        assert.equal(transportCalls, 1, 'Replay of completed intent MUST NOT re-send');
+        assert.equal(attempt3.json.activity?.id, attempt2.json.activity.id);
+
+        // Part B (S5.2): 4 concurrent sends against daily_send_cap = 1 -> EXACTLY 1 succeeds, 3 blocked cleanly
+        const capMb = (
+          await j36Http('POST', '/v1/mailboxes', {
+            orgId: j36Org,
+            body: {
+              email_address: `cap1-j36-${SUFFIX}@archway-e2e.example`,
+              provider: 'gmail',
+              connect_binding_ref: 'connect:google-workspace/cap1-j36',
+              privacy_tier: 'full_content',
+              daily_send_cap: 1,
+            },
+          })
+        ).json.mailbox;
+        const freshSyncIso = new Date().toISOString();
+        await withOrgWriteQuery(
+          appPool,
+          j36Org,
+          `UPDATE public.crm_mailboxes SET cursor_json = $2::jsonb WHERE id = $1`,
+          [capMb.id, JSON.stringify({ syncHealth: 'healthy', lastSyncedAt: freshSyncIso, lastHealthySyncAt: freshSyncIso })],
+        );
+
+        const capPeople = [];
+        for (let i = 1; i <= 4; i += 1) {
+          const p = (
+            await j36Http('POST', '/v1/objects/person/records', {
+              orgId: j36Org,
+              body: { first_name: `Cap${i}`, primary_email_norm: `cap${i}-j36-${SUFFIX}@example.org` },
+            })
+          ).json.record;
+          capPeople.push(p);
+        }
+
+        const j36Ctx = { orgId: j36Org, actorId: 'founder_operator', actorKind: 'person', sourceKind: 'worker', role: 'admin' };
+        const j36WorkerDeps = {
+          pool: appPool,
+          repo: baseRepo,
+          phase2: new CrmPhase2Repository(appPool, baseRepo),
+          adapters: { gmail: j36CapAdapter },
+          resolveConnectToken: async () => 'tok_j36_cap_worker',
+        };
+        const stepDef = [{ delay_hours: 0, subject: 'Cap check', body_text: 'Hello', requires_approval: false }];
+        const run1 = await enrollRepCadence(j36WorkerDeps, j36Ctx, {
+          mailbox_id: capMb.id,
+          person_id: capPeople[0].id,
+          cadence_slug: 'j36_cap_1',
+          steps: stepDef,
+        });
+        const run2 = await enrollRepCadence(j36WorkerDeps, j36Ctx, {
+          mailbox_id: capMb.id,
+          person_id: capPeople[1].id,
+          cadence_slug: 'j36_cap_2',
+          steps: stepDef,
+        });
+
+        const raceResults = await Promise.all([
+          advanceRepCadenceStep(j36WorkerDeps, j36Ctx, run1.id, { env: {} }).then((r) => ({
+            caller: 'worker1',
+            ok: r.outcome === 'sent' || r.outcome === 'completed',
+            detail: r.outcome,
+          })),
+          advanceRepCadenceStep(j36WorkerDeps, j36Ctx, run2.id, { env: {} }).then((r) => ({
+            caller: 'worker2',
+            ok: r.outcome === 'sent' || r.outcome === 'completed',
+            detail: r.outcome,
+          })),
+          j36Http('POST', `/v1/mailboxes/${capMb.id}/send`, {
+            orgId: j36Org,
+            extraHeaders: { 'x-connect-access-token': 'tok_j36_cap_api' },
+            body: {
+              to_email: capPeople[2].primary_email_norm,
+              subject: 'Concurrent API 1',
+              text: 'Outreach 1',
+              idempotency_key: `j36_api_1_${SUFFIX}`,
+            },
+          }).then((r) => ({ caller: 'api1', ok: r.status === 200, detail: `${r.status}:${r.json?.error?.code ?? 'ok'}` })),
+          j36Http('POST', `/v1/mailboxes/${capMb.id}/send`, {
+            orgId: j36Org,
+            extraHeaders: { 'x-connect-access-token': 'tok_j36_cap_api' },
+            body: {
+              to_email: capPeople[3].primary_email_norm,
+              subject: 'Concurrent API 2',
+              text: 'Outreach 2',
+              idempotency_key: `j36_api_2_${SUFFIX}`,
+            },
+          }).then((r) => ({ caller: 'api2', ok: r.status === 200, detail: `${r.status}:${r.json?.error?.code ?? 'ok'}` })),
+        ]);
+
+        const winners = raceResults.filter((r) => r.ok);
+        const losers = raceResults.filter((r) => !r.ok);
+        assert.equal(winners.length, 1, `Expected exactly 1 winner, got ${JSON.stringify(raceResults)}`);
+        assert.equal(losers.length, 3, `Expected 3 blocked sends, got ${JSON.stringify(raceResults)}`);
+        assert.equal(capProviderCalls, 1);
+
+        const capRow = (
+          await withOrgReadQuery(
+            appPool,
+            j36Org,
+            `SELECT send_count FROM public.crm_mailbox_daily_sends WHERE mailbox_id = $1::uuid`,
+            [capMb.id],
+          )
+        ).rows[0];
+        assert.equal(Number(capRow?.send_count), 1);
+
+        return 'post-accept fail->500->201->201 with transportCalls=1; 4 concurrent sends under cap=1 -> 1 sent, 3 blocked (send_count=1)';
+      } finally {
+        await j36Srv.close().catch(() => {});
+        activeExtraServers.delete(j36Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 37: R4 P0-5 & P0-6 Booking calendar gate, strict busy intervals, M365 @removed & Draft-then-Send
+    // -------------------------------------------------------------------------
+    await runJourney(37, 'R4 P0-5/P0-6 Booking calendar gate, strict busy & M365 @removed/Draft-Send', async () => {
+      const j37Org = `org_j37_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j37Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+
+      // Part A (P0-5): Public booking with external calendar failing on attempt 1 while mail is healthy -> 0 emails & outbox retrying -> attempt 2 sends 1 email with meeting link
+      let j37FailCal = true;
+      const j37Mail = createStubMailTransport('resend');
+      const j37MeetingLink = `https://meet.founder-e2e.example/j37-${SUFFIX}`;
+      const j37Created = createCrmApp({
+        ...appConfigBase,
+        repo: new CrmRepository(appPool),
+        mail: j37Mail,
+        calendarAdapters: {
+          google_calendar: {
+            provider: 'google_calendar',
+            async fetchFreeBusy() {
+              return [];
+            },
+            async createEvent() {
+              if (j37FailCal) throw new Error('Google Calendar 503 temporary outage');
+              return {
+                provider: 'google_calendar',
+                externalEventId: `gcal_j37_${SUFFIX}`,
+                htmlLink: `https://calendar.founder-e2e.example/event/j37-${SUFFIX}`,
+                meetingLink: j37MeetingLink,
+              };
+            },
+          },
+        },
+      });
+      const j37Srv = await startLoopbackAppServer(j37Created.app);
+      activeExtraServers.add(j37Srv);
+      const j37Http = createHttpCaller(j37Srv.baseUrl);
+
+      try {
+        const hostOwnerId = 'host_j37_cal_gate';
+        const calPut = await j37Http('PUT', '/v1/calendars', {
+          orgId: j37Org,
+          actorId: hostOwnerId,
+          body: {
+            provider: 'google_calendar',
+            calendar_email: 'host-j37-gate@j37.example',
+            connect_binding_ref: `env:${SIM_GCAL_ENV_KEY}`,
+            timezone: 'UTC',
+            working_hours: { days: [1, 2, 3, 4, 5], startHour: 9, endHour: 17, slotMinutes: 30, bufferMinutes: 0 },
+          },
+        });
+        assert.equal(calPut.status, 200, JSON.stringify(calPut.json));
+
+        const tok = (
+          await j37Http('POST', '/v1/portals/tokens', {
+            orgId: j37Org,
+            body: {
+              kind: 'booking_link',
+              slug: 'j37_cal_gated_booking',
+              config: { host_owner_id: hostOwnerId, duration_minutes: 30 },
+            },
+          })
+        ).json.token;
+
+        const monday = nextFutureMondayUtc();
+        const slotIso = new Date(
+          Date.UTC(monday.getUTCFullYear(), monday.getUTCMonth(), monday.getUTCDate(), 14, 0, 0),
+        ).toISOString();
+
+        const book1 = await j37Http('POST', `/v1/public/bookings/${encodeURIComponent(tok)}`, {
+          unauth: true,
+          body: {
+            guest_name: 'J37 Buyer',
+            guest_email: 'buyer-j37@example.org',
+            slot_start_at: slotIso,
+            duration_minutes: 30,
+            timezone: 'UTC',
+          },
+        });
+        assert.equal(book1.status, 201, JSON.stringify(book1.json));
+        assert.equal(book1.json.delivery_pending, true);
+        assert.deepEqual(book1.json.pending_effects, ['calendar_created', 'mail_sent']);
+        assert.equal(j37Mail.sent.length, 0, 'Must send 0 confirmation emails on attempt 1 while calendar fails');
+
+        const bookingId = String(book1.json.booking.id);
+        const outbox1 = (
+          await withOrgReadQuery(
+            appPool,
+            j37Org,
+            `SELECT status FROM public.crm_buyer_effect_outbox WHERE effect_key = $1`,
+            [`booking_create:${bookingId}`],
+          )
+        ).rows[0];
+        assert.equal(outbox1.status, 'retrying');
+
+        j37FailCal = false;
+        const drained = await j37Created.drainBuyerEffectOutbox(j37Org, { forceDue: true });
+        assert.equal(drained.claimed, 1);
+        assert.equal(drained.completed, 1);
+        assert.equal(j37Mail.sent.length, 1);
+        assert.ok(j37Mail.sent[0].text.includes(j37MeetingLink), 'Confirmation email must include created meeting link');
+
+        const outbox2 = (
+          await withOrgReadQuery(
+            appPool,
+            j37Org,
+            `SELECT status FROM public.crm_buyer_effect_outbox WHERE effect_key = $1`,
+            [`booking_create:${bookingId}`],
+          )
+        ).rows[0];
+        assert.equal(outbox2.status, 'completed');
+
+        // Part B (P0-5): Strict busy interval validation (missing end on Google & M365 + zoneless America/New_York on M365)
+        const gcalMissingEnd = new GoogleCalendarAdapter({
+          fetch: async () =>
+            new Response(
+              JSON.stringify({ calendars: { 'host@j37.example': { busy: [{ start: '2027-02-01T15:00:00Z' }] } } }),
+              { status: 200 },
+            ),
+        });
+        await assert.rejects(
+          () =>
+            gcalMissingEnd.fetchFreeBusy({
+              calendarEmail: 'host@j37.example',
+              timeMin: '2027-02-01T00:00:00Z',
+              timeMax: '2027-02-02T00:00:00Z',
+              accessToken: 'tok_gcal_j37',
+            }),
+          (err) => err instanceof CalendarProviderError && err.code === 'INVALID_BUSY_INTERVAL',
+        );
+
+        const mcalMissingEnd = new Microsoft365CalendarAdapter({
+          fetch: async () =>
+            new Response(
+              JSON.stringify({
+                value: [
+                  {
+                    scheduleId: 'host@j37.example',
+                    scheduleItems: [{ status: 'busy', start: { dateTime: '2027-02-01T18:00:00' } }],
+                  },
+                ],
+              }),
+              { status: 200 },
+            ),
+        });
+        await assert.rejects(
+          () =>
+            mcalMissingEnd.fetchFreeBusy({
+              calendarEmail: 'host@j37.example',
+              timeMin: '2027-02-01T00:00:00Z',
+              timeMax: '2027-02-02T00:00:00Z',
+              accessToken: 'tok_mcal_j37',
+            }),
+          (err) => err instanceof CalendarProviderError && err.code === 'INVALID_BUSY_INTERVAL',
+        );
+
+        const mcalNonUtc = new Microsoft365CalendarAdapter({
+          fetch: async () =>
+            new Response(
+              JSON.stringify({
+                value: [
+                  {
+                    scheduleId: 'host@j37.example',
+                    scheduleItems: [
+                      {
+                        status: 'busy',
+                        start: { dateTime: '2027-02-01T13:00:00.0000000', timeZone: 'America/New_York' },
+                        end: { dateTime: '2027-02-01T14:00:00.0000000', timeZone: 'America/New_York' },
+                      },
+                    ],
+                  },
+                ],
+              }),
+              { status: 200 },
+            ),
+        });
+        await assert.rejects(
+          () =>
+            mcalNonUtc.fetchFreeBusy({
+              calendarEmail: 'host@j37.example',
+              timeMin: '2027-02-01T00:00:00Z',
+              timeMax: '2027-02-02T00:00:00Z',
+              accessToken: 'tok_mcal_j37',
+            }),
+          (err) => err instanceof CalendarProviderError && err.code === 'INVALID_BUSY_INTERVAL',
+        );
+
+        // Part C (P0-6): M365 @removed tombstones, missing delta checkpoint degraded & Draft-then-Send
+        const j37TombAdapter = new Microsoft365GraphAdapter({
+          now: () => new Date('2027-02-01T12:00:00.000Z'),
+          fetch: async (url) => {
+            if (String(url).includes('/mailFolders/sentitems/')) {
+              return new Response(
+                JSON.stringify({ '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/sent-j37', value: [] }),
+                { status: 200 },
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/inbox-j37',
+                value: [{ id: 'gone', '@removed': { reason: 'deleted' } }],
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        const tombOut = await j37TombAdapter.sync({}, { accessToken: 'tok_m365_j37' });
+        assert.equal(tombOut.messages.length, 0);
+        assert.equal(tombOut.removedCount, 1);
+
+        const j37MissingCpAdapter = new Microsoft365GraphAdapter({
+          now: () => new Date('2027-02-01T12:00:00.000Z'),
+          fetch: async (url) => {
+            if (String(url).includes('/mailFolders/sentitems/')) {
+              return new Response(
+                JSON.stringify({ '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/sent-j37', value: [] }),
+                { status: 200 },
+              );
+            }
+            return new Response(JSON.stringify({ value: [] }), { status: 200 });
+          },
+        });
+        const missingCpOut = await j37MissingCpAdapter.sync(
+          { lastHealthySyncAt: '2027-02-01T10:00:00.000Z', syncHealth: 'healthy' },
+          { accessToken: 'tok_m365_j37' },
+        );
+        assert.equal(missingCpOut.nextCursor.syncHealth, 'degraded');
+        assert.equal(missingCpOut.nextCursor.lastSyncError, 'm365_missing_delta_checkpoint');
+        assert.equal(assessMailboxSyncHealth(missingCpOut.nextCursor).healthy, false);
+
+        const draftCalls = [];
+        const draftId = 'AAMk_j37_draft_1';
+        const draftInetMsgId = '<j37-exchange@outlook.example>';
+        const j37DraftSendAdapter = new Microsoft365GraphAdapter({
+          now: () => new Date('2027-02-01T12:00:00.000Z'),
+          fetch: async (url, init) => {
+            const u = String(url);
+            const method = (init?.method ?? 'GET').toUpperCase();
+            draftCalls.push({ method, url: u, body: String(init?.body ?? '') });
+            if (method === 'POST' && u.endsWith('/me/messages')) {
+              return new Response(
+                JSON.stringify({ id: draftId, internetMessageId: draftInetMsgId, conversationId: 'conv_j37_1' }),
+                { status: 201 },
+              );
+            }
+            if (method === 'POST' && u.endsWith(`/me/messages/${encodeURIComponent(draftId)}/send`)) {
+              return new Response(null, { status: 202 });
+            }
+            return new Response('unexpected', { status: 400 });
+          },
+        });
+        const sentDraft = await j37DraftSendAdapter.send(
+          {
+            fromEmail: 'rep@j37.example',
+            toEmail: 'buyer@j37.example',
+            subject: 'J37 Draft-then-Send',
+            text: 'Created via draft before sending.',
+            idempotencyKey: `j37_draft_send_${SUFFIX}`,
+          },
+          { accessToken: 'tok_m365_j37' },
+        );
+        assert.equal(draftCalls.length, 2);
+        assert.ok(draftCalls[0].url.endsWith('/me/messages'));
+        assert.equal('internetMessageId' in JSON.parse(draftCalls[0].body), false);
+        assert.ok(draftCalls[1].url.endsWith(`/me/messages/${encodeURIComponent(draftId)}/send`));
+        assert.equal(sentDraft.externalMessageId, draftInetMsgId);
+        assert.equal(sentDraft.rfcMessageId, draftInetMsgId);
+
+        return 'booking mail gated (0 on fail -> 1 with link); 3x INVALID_BUSY_INTERVAL; M365 @removed=0, missing checkpoint=degraded, Draft-then-Send verified';
+      } finally {
+        await j37Srv.close().catch(() => {});
+        activeExtraServers.delete(j37Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 38: R4 S5.1 Acknowledged-But-Unadvanced Cadence Recovery
+    // -------------------------------------------------------------------------
+    await runJourney(38, 'R4 S5.1 Acknowledged-but-unadvanced cadence recovery', async () => {
+      const j38Org = `org_j38_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j38Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+
+      const person = (
+        await httpCall('POST', '/v1/objects/person/records', {
+          orgId: j38Org,
+          body: { first_name: 'Devon', last_name: 'AckJ38', primary_email_norm: 'devon-j38@example.org' },
+        })
+      ).json.record;
+      const mb = (
+        await httpCall('POST', '/v1/mailboxes', {
+          orgId: j38Org,
+          body: {
+            email_address: `rep-j38-${SUFFIX}@archway-e2e.example`,
+            provider: 'imap_smtp',
+            connect_binding_ref: 'connect:smtp/j38',
+            privacy_tier: 'full_content',
+            daily_send_cap: 50,
+          },
+        })
+      ).json.mailbox;
+
+      const run = (
+        await httpCall('POST', '/v1/cadences/enroll', {
+          orgId: j38Org,
+          body: {
+            cadence_slug: 'j38_ack_unadvanced',
+            mailbox_id: mb.id,
+            person_id: person.id,
+            steps: [
+              { delay_hours: 0, subject: 'Step 0 Intro', body_text: 'Hi {{first_name}}' },
+              { delay_hours: 48, subject: 'Step 1 Follow Up', body_text: 'Checking back {{first_name}}' },
+            ],
+          },
+        })
+      ).json.run;
+      assert.equal(run.current_step, 0);
+      assert.equal(run.status, 'active');
+
+      // Seed acknowledged claim while run remains stuck at current_step = 0 (respecting column-level grants)
+      await withOrgWriteQuery(
+        appPool,
+        j38Org,
+        `INSERT INTO public.crm_cadence_dispatch_claims (org_id, run_id, step_index, transport)
+         VALUES ($1, $2, 0, 'adapter')`,
+        [j38Org, run.id],
+      );
+      await withOrgWriteQuery(
+        appPool,
+        j38Org,
+        `UPDATE public.crm_cadence_dispatch_claims
+         SET receipt_id = 'prov_ack_j38', acknowledged_at = now()
+         WHERE run_id = $1 AND step_index = 0`,
+        [run.id],
+      );
+
+      const healthBefore = await httpCall('GET', '/v1/ops/delivery-health', { orgId: j38Org });
+      assert.equal(healthBefore.status, 200, JSON.stringify(healthBefore.json));
+      assert.ok(healthBefore.json.summary.acknowledged_unadvanced_count >= 1);
+      const stuckRow = healthBefore.json.cadence_dispatches.find((r) => r.run_id === run.id);
+      assert.equal(stuckRow?.status, 'acknowledged_unadvanced');
+      assert.equal(stuckRow?.receipt_id, 'prov_ack_j38');
+
+      // Already-acknowledged claim must reject release_for_retry
+      const rejectRelease = await httpCall(
+        'POST',
+        `/v1/ops/delivery-health/cadence-dispatches/${run.id}/0/resolve`,
+        { orgId: j38Org, body: { action: 'release_for_retry' } },
+      );
+      assert.equal(rejectRelease.status, 409, JSON.stringify(rejectRelease.json));
+      assert.equal(rejectRelease.json.error.code, 'CADENCE_DISPATCH_ALREADY_ACKNOWLEDGED');
+
+      const mailBefore = mail.sent.length;
+      const smtpBefore = sentCadenceEmails.length;
+
+      const resolve1 = await httpCall(
+        'POST',
+        `/v1/ops/delivery-health/cadence-dispatches/${run.id}/0/resolve`,
+        { orgId: j38Org, body: { action: 'advance_acknowledged', note: 'J38 crash recovery' } },
+      );
+      assert.equal(resolve1.status, 200, JSON.stringify(resolve1.json));
+      assert.equal(resolve1.json.ok, true);
+      assert.equal(resolve1.json.action, 'advance_acknowledged');
+      assert.equal(resolve1.json.receipt_id, 'prov_ack_j38');
+      assert.equal(resolve1.json.already_resolved, false);
+      assert.equal(resolve1.json.current_step, 1);
+      assert.equal(resolve1.json.run_status, 'active');
+      assert.equal(mail.sent.length, mailBefore, 'advance_acknowledged must send 0 transactional emails');
+      assert.equal(sentCadenceEmails.length, smtpBefore, 'advance_acknowledged must send 0 mailbox emails');
+
+      // Repeat call is idempotent (already_resolved=true, still step 1, still 0 sends)
+      const resolve2 = await httpCall(
+        'POST',
+        `/v1/ops/delivery-health/cadence-dispatches/${run.id}/0/resolve`,
+        { orgId: j38Org, body: { action: 'advance_acknowledged' } },
+      );
+      assert.equal(resolve2.status, 200, JSON.stringify(resolve2.json));
+      assert.equal(resolve2.json.ok, true);
+      assert.equal(resolve2.json.already_resolved, true);
+      assert.equal(resolve2.json.current_step, 1);
+      assert.equal(resolve2.json.run_status, 'active');
+      assert.equal(mail.sent.length, mailBefore);
+      assert.equal(sentCadenceEmails.length, smtpBefore);
+
+      const syncRows = (
+        await withOrgReadQuery(
+          appPool,
+          j38Org,
+          `SELECT external_message_id, activity_id FROM public.crm_mailbox_sync_events WHERE mailbox_id = $1 AND external_message_id = 'prov_ack_j38'`,
+          [mb.id],
+        )
+      ).rows;
+      assert.equal(syncRows.length, 1);
+      assert.ok(syncRows[0].activity_id);
+
+      const healthAfter = await httpCall('GET', '/v1/ops/delivery-health', { orgId: j38Org });
+      assert.equal(healthAfter.json.summary.acknowledged_unadvanced_count, 0);
+      return 'acknowledged_unadvanced=1 -> advance_acknowledged step 0->1 (0 resends) -> idempotent replay + 0 remaining';
     });
 
     await events.settleHooks();
