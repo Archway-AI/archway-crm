@@ -19,7 +19,7 @@ import {
   isSecureStandaloneRequest,
   readStandaloneSessionFromCookies,
 } from '@/lib/standalone-session';
-import { invalidateServerReadCaches } from '@/lib/crm-api';
+import { getPreviewWarrants, invalidateServerReadCaches } from '@/lib/crm-api';
 import {
   DEMO_COMPANIES,
   DEMO_CUSTOM_CONTRACTS,
@@ -243,7 +243,9 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         status: upstream.status,
         headers: { 'content-type': ct,
           ...(upstream.status === 429 ? { 'Retry-After': upstream.headers.get('Retry-After') ?? '60' } : {}),
-          ...(joined==='webhooks/transcripts/config'?{'Cache-Control':'no-store'}:{}) },
+          ...(joined==='webhooks/transcripts/config' || joined === 'warrants' || joined.startsWith('warrants/')
+            ? {'Cache-Control':'no-store'}
+            : {}) },
       });
     } catch {
       return NextResponse.json(
@@ -3370,6 +3372,107 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       previewMode: true,
       prep: { id: joined.split('/')[2], user_corrections_json: [String(parsedBody.correction ?? '')] },
     });
+  }
+
+  if (joined === 'warrants/pending' && req.method === 'GET') {
+    const rawStatus = (req.nextUrl.searchParams.get('status') ?? 'pending').trim();
+    const rawLimit = Number(req.nextUrl.searchParams.get('limit') ?? '50');
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 200) : 50;
+    const sample = getPreviewWarrants();
+    const warrants =
+      rawStatus === 'all' ? sample.slice(0, limit) : sample.filter((w) => w.status === rawStatus).slice(0, limit);
+    return NextResponse.json(
+      { ok: true, previewMode: true, mode: 'local', warrants },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  const warrantApproveMatch = joined.match(/^warrants\/([^/]+)\/approve$/);
+  if (warrantApproveMatch && req.method === 'POST') {
+    const actionId = warrantApproveMatch[1]!;
+    const found = getPreviewWarrants().find((w) => w.action_id === actionId);
+    if (!found) {
+      return previewError(404, 'WARRANT_NOT_FOUND', `Local warrant '${actionId}' not found`);
+    }
+    if (found.status !== 'pending') {
+      return previewError(
+        409,
+        'WARRANT_NOT_PENDING',
+        `Local warrant '${actionId}' cannot be approved from status '${found.status}'`,
+      );
+    }
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 30 * 60_000).toISOString();
+    const updated = {
+      ...found,
+      status: 'approved' as const,
+      approved_by: 'user:preview_admin',
+      expires_at: expiresAt,
+      updated_at: nowIso,
+    };
+    const warrantToken = `war_local_v1.${actionId}.preview_sample_sig`;
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        actionId,
+        status: updated.status,
+        warrant_token: warrantToken,
+        expires_at: expiresAt,
+        warrant: updated,
+      },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  const warrantRejectMatch = joined.match(/^warrants\/([^/]+)\/reject$/);
+  if (warrantRejectMatch && req.method === 'POST') {
+    const actionId = warrantRejectMatch[1]!;
+    const found = getPreviewWarrants().find((w) => w.action_id === actionId);
+    if (!found) {
+      return previewError(404, 'WARRANT_NOT_FOUND', `Local warrant '${actionId}' not found`);
+    }
+    if (found.status !== 'pending') {
+      return previewError(
+        409,
+        'WARRANT_NOT_PENDING',
+        `Local warrant '${actionId}' cannot be rejected from status '${found.status}'`,
+      );
+    }
+    const reason =
+      typeof parsedBody.reason === 'string' && parsedBody.reason.trim()
+        ? parsedBody.reason.trim().slice(0, 500)
+        : 'Rejected by administrator';
+    const updated = {
+      ...found,
+      status: 'rejected' as const,
+      approved_by: 'user:preview_admin',
+      reason,
+      updated_at: new Date().toISOString(),
+    };
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        actionId,
+        status: updated.status,
+        warrant: updated,
+      },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  const warrantDetailMatch = joined.match(/^warrants\/([^/]+)$/);
+  if (warrantDetailMatch && req.method === 'GET') {
+    const actionId = warrantDetailMatch[1]!;
+    const found = getPreviewWarrants().find((w) => w.action_id === actionId);
+    if (!found) {
+      return previewError(404, 'WARRANT_NOT_FOUND', `Local warrant '${actionId}' not found`);
+    }
+    return NextResponse.json(
+      { ok: true, previewMode: true, mode: 'local', warrant: found },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
   }
 
   return NextResponse.json({ ok: true, previewMode: true, echo: parsedBody });

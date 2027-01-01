@@ -61,7 +61,7 @@ Stop the local stack:
 docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml down
 ```
 
-To start the optional local Temporal dev server (`http://127.0.0.1:8233/`), pass `--profile temporal` to Docker Compose.
+To start the optional local Temporal dev server (`http://127.0.0.1:8234/`, override via `TEMPORAL_UI_PORT`), pass `--profile temporal` to Docker Compose.
 
 ## Connect Claude Desktop or Cursor in 30 seconds
 

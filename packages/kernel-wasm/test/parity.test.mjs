@@ -67,7 +67,40 @@ describe('@archwayai/crm-kernel-wasm parity & security', () => {
     assert.ok(compiled.sql.includes("r.visibility_scope = 'org' OR r.owner_id ="));
     assert.ok(compiled.sql.includes('r.team_id = ANY('));
     assert.ok(compiled.sql.includes('r.values_json @>'));
+    assert.ok(compiled.sql.includes('LEFT JOIN public.crm_field_index fi_sort'));
+    assert.ok(compiled.sql.includes('ORDER BY fi_sort.val_num DESC NULLS LAST, r.id DESC'));
     assert.equal(compiled.params.at(-1), 50);
+  });
+
+  it('emits canonical _sort_val and supports NULLS LAST and null cursors across custom and standard queries', async () => {
+    const k = await initKernel();
+    const recId = '01944444-1111-7222-8333-555555555555';
+
+    const customDefault = k.compileViewQuery({ schema: SAMPLE_SCHEMA, limit: 50 });
+    assert.ok(customDefault.sql.includes('r.created_at, r.updated_at'));
+    assert.ok(customDefault.sql.includes('AS _sort_val FROM public.crm_custom_records r'));
+    assert.ok(customDefault.sql.includes('ORDER BY r.created_at DESC, r.id DESC'));
+
+    const descCursor = k.compileViewQuery({
+      schema: SAMPLE_SCHEMA,
+      sort: { field: 'annual_contract_value', dir: 'desc' },
+      cursor: { sort_value: 250000, record_id: recId },
+      limit: 50,
+    });
+    assert.ok(
+      descCursor.sql.includes(
+        '((fi_sort.val_num < $3::numeric) OR (fi_sort.val_num = $3::numeric AND r.id < $4::uuid) OR (fi_sort.val_num IS NULL))',
+      ),
+    );
+
+    const nullTailAsc = k.compileViewQuery({
+      schema: SAMPLE_SCHEMA,
+      sort: { field: 'annual_contract_value', dir: 'asc' },
+      cursor: { sort_value: null, record_id: recId },
+      limit: 50,
+    });
+    assert.ok(nullTailAsc.sql.includes('ORDER BY fi_sort.val_num ASC NULLS LAST, r.id ASC'));
+    assert.ok(nullTailAsc.sql.includes('(fi_sort.val_num IS NULL AND r.id > $3::uuid)'));
   });
 
   it('blocks SQLi, prototype pollution, unindexed sorts, and AST DoS fail-closed', async () => {

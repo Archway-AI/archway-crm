@@ -318,6 +318,58 @@ pub fn validate_uuid_like(s: &str) -> bool {
     true
 }
 
+fn is_valid_decimal_str(s: &str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let rest = if bytes[0] == b'+' || bytes[0] == b'-' {
+        &bytes[1..]
+    } else {
+        bytes
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    for &b in rest {
+        if b.is_ascii_digit() {
+            saw_digit = true;
+        } else if b == b'.' && !saw_dot {
+            saw_dot = true;
+        } else {
+            return false;
+        }
+    }
+    saw_digit
+}
+
+fn check_cursor_value_type(field: &FieldSchema, val: &Value) -> Result<(), QueryError> {
+    if val.is_null() {
+        return Ok(());
+    }
+    if matches!(field.field_type, FieldType::Number | FieldType::Money)
+        && let Value::String(s) = val
+        && is_valid_decimal_str(s)
+    {
+        return Ok(());
+    }
+    check_value_type(field, val)
+}
+
+fn sort_val_projection(sort_expr: &str, sort_cast: &str) -> String {
+    match sort_cast {
+        "timestamptz" => {
+            format!("to_char({sort_expr} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")
+        }
+        "date" => format!("to_char({sort_expr}, 'YYYY-MM-DD')"),
+        _ => sort_expr.to_string(),
+    }
+}
+
+const CUSTOM_RECORD_SELECT_COLS: &str = "r.id, r.display_name, r.owner_id, r.team_id, r.visibility_scope, r.values_json, r.created_at, r.updated_at";
+
 fn check_value_type(field: &FieldSchema, val: &Value) -> Result<(), QueryError> {
     match (&field.field_type, val) {
         (t, Value::String(s)) if t.is_text_like() && s.len() <= 4096 => Ok(()),
@@ -762,7 +814,8 @@ pub fn compile_view_query(req: &ViewQueryRequest) -> Result<CompiledQuery, Query
                     where_clauses.push("r.archived_at IS NULL".to_string());
                 }
 
-                let (sort_expr, dir_sql, cast, sort_field) = if let Some(sort) = &req.sort {
+                let (sort_expr, dir_sql, cast, sort_field, order_by) = if let Some(sort) = &req.sort
+                {
                     let f = compiler.lookup_field(&sort.field)?;
                     let col = match &f.storage {
                         FieldStorage::CoreColumn { column } => compiler.check_core_col(column)?,
@@ -772,20 +825,24 @@ pub fn compile_view_query(req: &ViewQueryRequest) -> Result<CompiledQuery, Query
                         SortDir::Asc => "ASC",
                         SortDir::Desc => "DESC",
                     };
-                    (format!("r.{col}"), d, f.field_type.pg_cast(), f)
+                    let expr = format!("r.{col}");
+                    let ob = format!("ORDER BY {expr} {d} NULLS LAST, r.id {d}");
+                    (expr, d, f.field_type.pg_cast(), f, ob)
                 } else {
                     (
                         "r.created_at".to_string(),
                         "DESC",
                         "timestamptz",
                         &default_sort_field,
+                        "ORDER BY r.created_at DESC, r.id DESC".to_string(),
                     )
                 };
 
+                let sort_val_expr = sort_val_projection(&sort_expr, cast);
                 (
                     safe_table,
-                    format!("SELECT r.* FROM public.{safe_table} r"),
-                    format!("ORDER BY {sort_expr} {dir_sql}, r.id {dir_sql}"),
+                    format!("SELECT r.*, {sort_val_expr} AS _sort_val FROM public.{safe_table} r"),
+                    order_by,
                     (sort_expr, dir_sql),
                     cast,
                     sort_field,
@@ -796,6 +853,9 @@ pub fn compile_view_query(req: &ViewQueryRequest) -> Result<CompiledQuery, Query
                     return Err(QueryError::InvalidIdentifier(object_id.clone()));
                 }
                 let p_obj = compiler.push_param(Value::String(object_id.clone()));
+                where_clauses.push("r.org_id = current_setting('app.org_id', true)".to_string());
+                where_clauses.push(format!("r.object_id = ${p_obj}::uuid"));
+                where_clauses.push("r.archived_at IS NULL".to_string());
 
                 if let Some(sort) = &req.sort {
                     let f = compiler.lookup_field(&sort.field)?;
@@ -810,40 +870,37 @@ pub fn compile_view_query(req: &ViewQueryRequest) -> Result<CompiledQuery, Query
                             }
                             let col = f.field_type.index_column();
                             let p_sfid = compiler.push_param(Value::String(field_id.clone()));
-                            where_clauses.push(
-                                "fi_sort.org_id = current_setting('app.org_id', true)".to_string(),
-                            );
-                            where_clauses.push(format!("fi_sort.object_id = ${p_obj}::uuid"));
-                            where_clauses.push(format!("fi_sort.field_id = ${p_sfid}::uuid"));
-                            where_clauses.push(format!("fi_sort.{col} IS NOT NULL"));
-                            where_clauses.push("r.archived_at IS NULL".to_string());
+                            let sort_expr = format!("fi_sort.{col}");
+                            let cast = if f.field_type.pg_cast() == "date" {
+                                "timestamptz"
+                            } else {
+                                f.field_type.pg_cast()
+                            };
+                            let sort_val_expr = sort_val_projection(&sort_expr, cast);
                             (
                                 "crm_custom_records",
                                 format!(
-                                    "SELECT r.id, r.display_name, r.owner_id, r.team_id, r.visibility_scope, r.values_json, fi_sort.{col} AS _sort_val FROM public.crm_field_index fi_sort JOIN public.crm_custom_records r ON r.org_id = fi_sort.org_id AND r.object_id = fi_sort.object_id AND r.id = fi_sort.record_id"
+                                    "SELECT {CUSTOM_RECORD_SELECT_COLS}, {sort_val_expr} AS _sort_val FROM public.crm_custom_records r LEFT JOIN public.crm_field_index fi_sort ON fi_sort.org_id = r.org_id AND fi_sort.object_id = r.object_id AND fi_sort.field_id = ${p_sfid}::uuid AND fi_sort.record_id = r.id"
                                 ),
-                                format!("ORDER BY fi_sort.{col} {d}, fi_sort.record_id {d}"),
-                                (format!("fi_sort.{col}"), d),
-                                if f.field_type.pg_cast() == "date" {
-                                    "timestamptz"
-                                } else {
-                                    f.field_type.pg_cast()
-                                },
+                                format!("ORDER BY {sort_expr} {d} NULLS LAST, r.id {d}"),
+                                (sort_expr, d),
+                                cast,
                                 f,
                             )
                         }
                         FieldStorage::CoreColumn { column } => {
                             let safe_col = compiler.check_core_col(column)?;
-                            where_clauses
-                                .push("r.org_id = current_setting('app.org_id', true)".to_string());
-                            where_clauses.push(format!("r.object_id = ${p_obj}::uuid"));
-                            where_clauses.push("r.archived_at IS NULL".to_string());
+                            let sort_expr = format!("r.{safe_col}");
+                            let cast = f.field_type.pg_cast();
+                            let sort_val_expr = sort_val_projection(&sort_expr, cast);
                             (
                                 "crm_custom_records",
-                                "SELECT r.id, r.display_name, r.owner_id, r.team_id, r.visibility_scope, r.values_json FROM public.crm_custom_records r".to_string(),
-                                format!("ORDER BY r.{safe_col} {d}, r.id {d}"),
-                                (format!("r.{safe_col}"), d),
-                                f.field_type.pg_cast(),
+                                format!(
+                                    "SELECT {CUSTOM_RECORD_SELECT_COLS}, {sort_val_expr} AS _sort_val FROM public.crm_custom_records r"
+                                ),
+                                format!("ORDER BY {sort_expr} {d} NULLS LAST, r.id {d}"),
+                                (sort_expr, d),
+                                cast,
                                 f,
                             )
                         }
@@ -852,15 +909,15 @@ pub fn compile_view_query(req: &ViewQueryRequest) -> Result<CompiledQuery, Query
                         }
                     }
                 } else {
-                    where_clauses
-                        .push("r.org_id = current_setting('app.org_id', true)".to_string());
-                    where_clauses.push(format!("r.object_id = ${p_obj}::uuid"));
-                    where_clauses.push("r.archived_at IS NULL".to_string());
+                    let sort_expr = "r.created_at".to_string();
+                    let sort_val_expr = sort_val_projection(&sort_expr, "timestamptz");
                     (
                         "crm_custom_records",
-                        "SELECT r.id, r.display_name, r.owner_id, r.team_id, r.visibility_scope, r.values_json FROM public.crm_custom_records r".to_string(),
+                        format!(
+                            "SELECT {CUSTOM_RECORD_SELECT_COLS}, {sort_val_expr} AS _sort_val FROM public.crm_custom_records r"
+                        ),
                         "ORDER BY r.created_at DESC, r.id DESC".to_string(),
-                        ("r.created_at".to_string(), "DESC"),
+                        (sort_expr, "DESC"),
                         "timestamptz",
                         &default_sort_field,
                     )
@@ -885,23 +942,25 @@ pub fn compile_view_query(req: &ViewQueryRequest) -> Result<CompiledQuery, Query
                 "record_id must be UUID".to_string(),
             ));
         }
-        check_value_type(sort_field, &cursor.sort_value)?;
+        check_cursor_value_type(sort_field, &cursor.sort_value)?;
         let cmp = if sort_expr_for_cursor.1 == "DESC" {
             "<"
         } else {
             ">"
         };
-        let id_expr = if sort_expr_for_cursor.0.starts_with("fi_sort.") {
-            "fi_sort.record_id"
+        let sort_expr = &sort_expr_for_cursor.0;
+        if cursor.sort_value.is_null() {
+            let p_id = compiler.push_param(Value::String(cursor.record_id.clone()));
+            where_clauses.push(format!(
+                "({sort_expr} IS NULL AND r.id {cmp} ${p_id}::uuid)"
+            ));
         } else {
-            "r.id"
-        };
-        let p_sv = compiler.push_param(cursor.sort_value.clone());
-        let p_id = compiler.push_param(Value::String(cursor.record_id.clone()));
-        where_clauses.push(format!(
-            "({}, {id_expr}) {cmp} (${p_sv}::{sort_cast}, ${p_id}::uuid)",
-            sort_expr_for_cursor.0
-        ));
+            let p_sv = compiler.push_param(cursor.sort_value.clone());
+            let p_id = compiler.push_param(Value::String(cursor.record_id.clone()));
+            where_clauses.push(format!(
+                "(({sort_expr} {cmp} ${p_sv}::{sort_cast}) OR ({sort_expr} = ${p_sv}::{sort_cast} AND r.id {cmp} ${p_id}::uuid) OR ({sort_expr} IS NULL))"
+            ));
+        }
     }
 
     let p_limit = compiler.push_param(Value::Number(req.limit.into()));
@@ -914,4 +973,353 @@ pub fn compile_view_query(req: &ViewQueryRequest) -> Result<CompiledQuery, Query
         sql,
         params: compiler.params,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const OBJ_ID: &str = "01944444-1111-7222-8333-444444444444";
+    const REC_ID: &str = "01944444-1111-7222-8333-555555555555";
+    const FIELD_MRR_ID: &str = "01944444-aaaa-7bbb-8ccc-111111111111";
+    const FIELD_TIER_ID: &str = "01944444-aaaa-7bbb-8ccc-222222222222";
+    const FIELD_RENEWAL_ID: &str = "01944444-aaaa-7bbb-8ccc-333333333333";
+
+    fn custom_schema() -> ObjectSchema {
+        ObjectSchema {
+            slug: "subscription".to_string(),
+            kind: ObjectKind::Custom {
+                object_id: OBJ_ID.to_string(),
+            },
+            fields: vec![
+                FieldSchema {
+                    slug: "display_name".to_string(),
+                    field_type: FieldType::Text,
+                    storage: FieldStorage::CoreColumn {
+                        column: "display_name".to_string(),
+                    },
+                },
+                FieldSchema {
+                    slug: "created_at".to_string(),
+                    field_type: FieldType::Timestamptz,
+                    storage: FieldStorage::CoreColumn {
+                        column: "created_at".to_string(),
+                    },
+                },
+                FieldSchema {
+                    slug: "mrr_cents".to_string(),
+                    field_type: FieldType::Money,
+                    storage: FieldStorage::IndexedCustom {
+                        field_id: FIELD_MRR_ID.to_string(),
+                    },
+                },
+                FieldSchema {
+                    slug: "plan_tier".to_string(),
+                    field_type: FieldType::Select,
+                    storage: FieldStorage::IndexedCustom {
+                        field_id: FIELD_TIER_ID.to_string(),
+                    },
+                },
+                FieldSchema {
+                    slug: "renewal_date".to_string(),
+                    field_type: FieldType::Date,
+                    storage: FieldStorage::IndexedCustom {
+                        field_id: FIELD_RENEWAL_ID.to_string(),
+                    },
+                },
+            ],
+        }
+    }
+
+    fn standard_deal_schema() -> ObjectSchema {
+        ObjectSchema {
+            slug: "deal".to_string(),
+            kind: ObjectKind::Standard {
+                table: "crm_deals".to_string(),
+            },
+            fields: vec![
+                FieldSchema {
+                    slug: "amount_cents".to_string(),
+                    field_type: FieldType::Money,
+                    storage: FieldStorage::CoreColumn {
+                        column: "amount_cents".to_string(),
+                    },
+                },
+                FieldSchema {
+                    slug: "close_date".to_string(),
+                    field_type: FieldType::Date,
+                    storage: FieldStorage::CoreColumn {
+                        column: "close_date".to_string(),
+                    },
+                },
+                FieldSchema {
+                    slug: "created_at".to_string(),
+                    field_type: FieldType::Timestamptz,
+                    storage: FieldStorage::CoreColumn {
+                        column: "created_at".to_string(),
+                    },
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn custom_default_sort_selects_timestamps_and_canonical_sort_val() {
+        let compiled = compile_view_query(&ViewQueryRequest {
+            schema: custom_schema(),
+            filter: None,
+            sort: None,
+            cursor: None,
+            visibility: None,
+            limit: 50,
+        })
+        .expect("default custom query compiles");
+
+        assert!(compiled.sql.contains("r.created_at, r.updated_at"));
+        assert!(
+            compiled
+                .sql
+                .contains("AS _sort_val FROM public.crm_custom_records r")
+        );
+        assert!(
+            compiled
+                .sql
+                .contains("ORDER BY r.created_at DESC, r.id DESC LIMIT $2::integer")
+        );
+    }
+
+    #[test]
+    fn standard_queries_always_emit_canonical_sort_val_and_nulls_last_on_explicit_sort() {
+        let default_q = compile_view_query(&ViewQueryRequest {
+            schema: standard_deal_schema(),
+            filter: None,
+            sort: None,
+            cursor: None,
+            visibility: None,
+            limit: 50,
+        })
+        .expect("default standard query compiles");
+        assert!(
+            default_q
+                .sql
+                .contains("SELECT r.*, to_char(r.created_at AT TIME ZONE 'UTC'")
+        );
+        assert!(
+            default_q
+                .sql
+                .contains("AS _sort_val FROM public.crm_deals r")
+        );
+        assert!(
+            default_q
+                .sql
+                .contains("ORDER BY r.created_at DESC, r.id DESC LIMIT $1::integer")
+        );
+
+        let date_q = compile_view_query(&ViewQueryRequest {
+            schema: standard_deal_schema(),
+            filter: None,
+            sort: Some(SortSpec {
+                field: "close_date".to_string(),
+                dir: SortDir::Asc,
+            }),
+            cursor: Some(CursorSpec {
+                sort_value: json!("2027-06-30"),
+                record_id: REC_ID.to_string(),
+            }),
+            visibility: None,
+            limit: 25,
+        })
+        .expect("date sort with cursor compiles");
+        assert!(
+            date_q
+                .sql
+                .contains("to_char(r.close_date, 'YYYY-MM-DD') AS _sort_val")
+        );
+        assert!(
+            date_q
+                .sql
+                .contains("ORDER BY r.close_date ASC NULLS LAST, r.id ASC")
+        );
+        assert!(date_q.sql.contains(
+            "((r.close_date > $1::date) OR (r.close_date = $1::date AND r.id > $2::uuid) OR (r.close_date IS NULL))"
+        ));
+    }
+
+    #[test]
+    fn indexed_custom_sort_uses_left_join_nulls_last_and_supports_asc_desc_and_null_cursors() {
+        let desc_non_null = compile_view_query(&ViewQueryRequest {
+            schema: custom_schema(),
+            filter: None,
+            sort: Some(SortSpec {
+                field: "mrr_cents".to_string(),
+                dir: SortDir::Desc,
+            }),
+            cursor: Some(CursorSpec {
+                sort_value: json!(50000),
+                record_id: REC_ID.to_string(),
+            }),
+            visibility: None,
+            limit: 50,
+        })
+        .expect("indexed custom DESC cursor compiles");
+
+        assert!(
+            desc_non_null
+                .sql
+                .contains("LEFT JOIN public.crm_field_index fi_sort")
+        );
+        assert!(!desc_non_null.sql.contains("fi_sort.val_num IS NOT NULL"));
+        assert!(
+            desc_non_null
+                .sql
+                .contains("r.created_at, r.updated_at, fi_sort.val_num AS _sort_val")
+        );
+        assert!(
+            desc_non_null
+                .sql
+                .contains("ORDER BY fi_sort.val_num DESC NULLS LAST, r.id DESC")
+        );
+        assert!(desc_non_null.sql.contains(
+            "((fi_sort.val_num < $3::numeric) OR (fi_sort.val_num = $3::numeric AND r.id < $4::uuid) OR (fi_sort.val_num IS NULL))"
+        ));
+
+        let asc_non_null = compile_view_query(&ViewQueryRequest {
+            schema: custom_schema(),
+            filter: None,
+            sort: Some(SortSpec {
+                field: "plan_tier".to_string(),
+                dir: SortDir::Asc,
+            }),
+            cursor: Some(CursorSpec {
+                sort_value: json!("growth"),
+                record_id: REC_ID.to_string(),
+            }),
+            visibility: None,
+            limit: 50,
+        })
+        .expect("indexed custom ASC cursor compiles");
+        assert!(
+            asc_non_null
+                .sql
+                .contains("ORDER BY fi_sort.val_text ASC NULLS LAST, r.id ASC")
+        );
+        assert!(asc_non_null.sql.contains(
+            "((fi_sort.val_text > $3::text) OR (fi_sort.val_text = $3::text AND r.id > $4::uuid) OR (fi_sort.val_text IS NULL))"
+        ));
+
+        // Null cursor in DESC NULLS LAST tail
+        let desc_null = compile_view_query(&ViewQueryRequest {
+            schema: custom_schema(),
+            filter: None,
+            sort: Some(SortSpec {
+                field: "mrr_cents".to_string(),
+                dir: SortDir::Desc,
+            }),
+            cursor: Some(CursorSpec {
+                sort_value: Value::Null,
+                record_id: REC_ID.to_string(),
+            }),
+            visibility: None,
+            limit: 50,
+        })
+        .expect("indexed custom DESC null cursor compiles");
+        assert!(
+            desc_null
+                .sql
+                .contains("(fi_sort.val_num IS NULL AND r.id < $3::uuid)")
+        );
+        assert_eq!(desc_null.params.len(), 4);
+
+        // Null cursor in ASC NULLS LAST tail
+        let asc_null = compile_view_query(&ViewQueryRequest {
+            schema: custom_schema(),
+            filter: None,
+            sort: Some(SortSpec {
+                field: "mrr_cents".to_string(),
+                dir: SortDir::Asc,
+            }),
+            cursor: Some(CursorSpec {
+                sort_value: Value::Null,
+                record_id: REC_ID.to_string(),
+            }),
+            visibility: None,
+            limit: 50,
+        })
+        .expect("indexed custom ASC null cursor compiles");
+        assert!(
+            asc_null
+                .sql
+                .contains("(fi_sort.val_num IS NULL AND r.id > $3::uuid)")
+        );
+        assert_eq!(asc_null.params.len(), 4);
+
+        // High-precision decimal string cursor accepted for numeric/money; garbage rejected
+        assert!(
+            compile_view_query(&ViewQueryRequest {
+                schema: custom_schema(),
+                filter: None,
+                sort: Some(SortSpec {
+                    field: "mrr_cents".to_string(),
+                    dir: SortDir::Desc,
+                }),
+                cursor: Some(CursorSpec {
+                    sort_value: json!("99999999999999999999.123456"),
+                    record_id: REC_ID.to_string(),
+                }),
+                visibility: None,
+                limit: 50,
+            })
+            .is_ok()
+        );
+        assert!(matches!(
+            compile_view_query(&ViewQueryRequest {
+                schema: custom_schema(),
+                filter: None,
+                sort: Some(SortSpec {
+                    field: "mrr_cents".to_string(),
+                    dir: SortDir::Desc,
+                }),
+                cursor: Some(CursorSpec {
+                    sort_value: json!("12; DROP TABLE crm_deals"),
+                    record_id: REC_ID.to_string(),
+                }),
+                visibility: None,
+                limit: 50,
+            }),
+            Err(QueryError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn custom_core_column_sort_emits_sort_val_and_nulls_last() {
+        let compiled = compile_view_query(&ViewQueryRequest {
+            schema: custom_schema(),
+            filter: None,
+            sort: Some(SortSpec {
+                field: "display_name".to_string(),
+                dir: SortDir::Asc,
+            }),
+            cursor: Some(CursorSpec {
+                sort_value: json!("Acme"),
+                record_id: REC_ID.to_string(),
+            }),
+            visibility: None,
+            limit: 50,
+        })
+        .expect("custom core sort compiles");
+        assert!(
+            compiled
+                .sql
+                .contains("r.created_at, r.updated_at, r.display_name AS _sort_val")
+        );
+        assert!(
+            compiled
+                .sql
+                .contains("ORDER BY r.display_name ASC NULLS LAST, r.id ASC")
+        );
+        assert!(compiled.sql.contains(
+            "((r.display_name > $2::text) OR (r.display_name = $2::text AND r.id > $3::uuid) OR (r.display_name IS NULL))"
+        ));
+    }
 }

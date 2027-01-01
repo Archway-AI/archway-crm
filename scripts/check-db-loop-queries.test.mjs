@@ -30,7 +30,7 @@ test('detects new N+1 query loops, allows chunked UNNEST batch loops, and enforc
         '    await client.query("SELECT * FROM t WHERE id = ANY($1)", [items.slice(off, off + 500)]);',
         '  }',
         '  for (const id of items) {',
-        '    // db-loop-ok: ordered migration replay requires sequential execution (expires 2099-01-01, approved-by mweber82)',
+        '    // db-loop-ok: ordered migration replay requires sequential execution (expires 2099-01-01, approved-by team-lead)',
         '    await client.query("SELECT 1", [id]);',
         '  }',
         '}',
@@ -61,7 +61,7 @@ test('detects new N+1 query loops, allows chunked UNNEST batch loops, and enforc
       [
         'export async function expired(client: any, ids: string[]) {',
         '  for (const id of ids) {',
-        '    // db-loop-ok: temporary workaround (expires 2025-01-01, approved-by mweber82)',
+        '    // db-loop-ok: temporary workaround (expires 2025-01-01, approved-by team-lead)',
         '    await client.query("SELECT 1", [id]);',
         '  }',
         '}',

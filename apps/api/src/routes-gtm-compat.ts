@@ -1,23 +1,33 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { Context, Hono } from 'hono';
 import {
+  apolloProspectEnrichRequestSchema,
   apolloProspectSearchRequestSchema,
   assertObjectAccess,
   commercePaymentWebhookSchema,
+  getObjectRule,
+  matchesRowScope,
   type EffectiveRolePolicy,
 } from '@archwayai/crm-contracts';
 import {
   CrmDomainError,
+  loadApolloEnrichTargets,
+  mergeApolloEnrichmentResults,
+  upsertApolloSearchProspects,
   verifySignedWebhookSignature,
   type ActorContext,
   type CrmPhase4Repository,
   type CrmRevenueRepository,
   type CrmV24Repository,
+  type MergeApolloEnrichmentResult,
+  type StoredApolloEnrichTarget,
 } from '@archwayai/crm-db';
 import {
+  enrichApolloProspects,
   resolveApolloApiKeyFromPolicy,
   searchApolloProspects,
-  type ApolloProspectItem,
+  type ApolloEnrichResult,
+  type ApolloEnrichTarget,
   type CrmWorkerDeps,
 } from '@archwayai/crm-workers';
 
@@ -261,60 +271,6 @@ export async function handleCommercePaymentWebhook(
   return c.json({ ok: true, ...out });
 }
 
-function csvCell(value: string | number | null | undefined): string {
-  const s = value === null || value === undefined ? '' : String(value);
-  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
-
-function prospectsToMigrationCsvs(prospects: ApolloProspectItem[]): {
-  companiesCsv?: string;
-  peopleCsv?: string;
-} {
-  const companyLines: string[] = ['name,domain,industry,employee_band,employee_count,linkedin_url,logo_url'];
-  const personLines: string[] = ['apollo_id,first_name,last_name,email,title,company_name,company_domain,linkedin_url,phone,hq_region'];
-
-  for (const p of prospects) {
-    if (p.company && (p.company.name || p.company.domain)) {
-      companyLines.push(
-        [
-          p.company.name ?? p.company.domain ?? '',
-          p.company.domain ?? '',
-          p.company.industry ?? '',
-          p.company.employee_band ?? '',
-          p.company.employee_count ?? '',
-          p.company.linkedin_url ?? '',
-          p.company.logo_url ?? '',
-        ]
-          .map(csvCell)
-          .join(','),
-      );
-    }
-    if (p.email) {
-      personLines.push(
-        [
-          p.apollo_id ?? '',
-          p.first_name ?? '',
-          p.last_name ?? '',
-          p.email,
-          p.title ?? '',
-          p.company?.name ?? '',
-          p.company?.domain ?? '',
-          p.linkedin_url ?? '',
-          p.phone ?? '',
-          p.hq_region ?? '',
-        ]
-          .map(csvCell)
-          .join(','),
-      );
-    }
-  }
-
-  return {
-    companiesCsv: companyLines.length > 1 ? companyLines.join('\n') : undefined,
-    peopleCsv: personLines.length > 1 ? personLines.join('\n') : undefined,
-  };
-}
-
 export interface GtmCompatRouteDeps {
   v24: CrmV24Repository;
   phase4: CrmPhase4Repository;
@@ -367,26 +323,310 @@ export function registerGtmCompatRoutes(
       fetchImpl: deps.enrichmentFetch,
     });
 
-    let imported: { companies: number; people: number } | undefined;
-    if (parsed.import_to_crm && result.prospects.length > 0) {
-      const csvs = prospectsToMigrationCsvs(result.prospects);
-      if (csvs.companiesCsv || csvs.peopleCsv) {
-        const mig = await deps.phase4.executeIncumbentMigration(actor, {
-          source: 'apollo',
-          companiesCsv: csvs.companiesCsv,
-          peopleCsv: csvs.peopleCsv,
-        });
-        imported = { companies: mig.imported.companies, people: mig.imported.people };
-      } else {
-        imported = { companies: 0, people: 0 };
+    const selectedSet =
+      parsed.selected_apollo_ids !== undefined ? new Set(parsed.selected_apollo_ids) : null;
+    const selectedProspects = selectedSet
+      ? result.prospects.filter((p) => Boolean(p.apollo_id && selectedSet.has(p.apollo_id)))
+      : result.prospects;
+
+    let imported:
+      | {
+          companies: number;
+          people: number;
+          updated: number;
+          enrichment_required: number;
+          duplicates: number;
+          suppressed: number;
+          person_ids: string[];
+        }
+      | undefined;
+
+    if (parsed.import_to_crm) {
+      if (selectedProspects.length > 0) {
+        await deps.phase4.assertRecordQuotaAvailable(actor.orgId, selectedProspects.length * 2);
       }
+      const upserted = await upsertApolloSearchProspects(deps.workerDeps.pool, actor, selectedProspects);
+      imported = {
+        companies: upserted.companies,
+        people: upserted.people,
+        updated: upserted.updated,
+        enrichment_required: upserted.enrichment_required,
+        duplicates: upserted.duplicates,
+        suppressed: upserted.suppressed,
+        person_ids: upserted.person_ids,
+      };
     }
+
+    const creditsEstimatedToEnrich = imported
+      ? imported.enrichment_required
+      : selectedProspects.filter((p) => p.enrichment_required).length;
 
     return c.json({
       ok: true,
       prospects: result.prospects,
       pagination: result.pagination,
       ...(imported ? { imported } : {}),
+      credits_estimated_to_enrich: creditsEstimatedToEnrich,
+    });
+  });
+
+  app.post('/v1/enrichment/apollo/enrich', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot enrich Apollo prospects');
+    }
+    if (actor.actorKind === 'agent' || actor.agentPrincipal) {
+      throw new CrmDomainError(
+        403,
+        'AGENT_SCOPED_TO_MCP',
+        'Agents cannot enrich Apollo prospects over REST; execute mutations through /v1/mcp',
+      );
+    }
+    const rbacPolicy = await deps.resolveActorPolicy(actor);
+    assertObjectAccess(rbacPolicy, 'person', 'update');
+
+    const parsed = apolloProspectEnrichRequestSchema.parse(await c.req.json().catch(() => ({})));
+    if (parsed.reveal_phone_number) {
+      throw new CrmDomainError(
+        422,
+        'APOLLO_PHONE_REVEAL_UNSUPPORTED',
+        'Apollo phone number reveals require an asynchronous HTTPS webhook receiver (webhook_url), which is not yet configured for this endpoint. Retry with reveal_phone_number: false.',
+      );
+    }
+    const personIds = [...new Set(parsed.person_ids ?? [])];
+    const apolloIds = [...new Set(parsed.apollo_ids ?? [])];
+
+    const policy = await deps.v24.getEnrichmentPolicy(actor);
+    const apiKey = await resolveApolloApiKeyFromPolicy(policy, {
+      env: deps.env,
+      resolveConnectToken: deps.workerDeps.resolveConnectToken,
+      orgId: actor.orgId,
+    });
+    if (!apiKey) {
+      throw new CrmDomainError(
+        422,
+        'APOLLO_NOT_CONFIGURED',
+        'Apollo is not enabled or configured for this org. Enable providers_config.apollo.enabled=true with a credential_ref (env:CRM_ENRICH_* or connect:*) in Enrichment Policy.',
+      );
+    }
+
+    const loaded = await loadApolloEnrichTargets(deps.workerDeps.pool, actor, { personIds, apolloIds });
+    if (getObjectRule(rbacPolicy, 'person').row_scope !== 'all') {
+      for (const row of loaded) {
+        if (
+          !matchesRowScope(
+            { owner_id: row.owner_id, team_id: row.team_id },
+            rbacPolicy,
+            'person',
+            actor.actorId,
+            actor.teamIds ?? [],
+          )
+        ) {
+          throw new CrmDomainError(
+            403,
+            'RBAC_ROW_FORBIDDEN',
+            `Role policy restricts enriching 'person' record '${row.person_id}'`,
+          );
+        }
+      }
+    }
+
+    const matchedPersonIds = new Set(loaded.map((r) => r.person_id));
+    const matchedApolloIds = new Set(loaded.map((r) => r.apollo_id).filter((v): v is string => Boolean(v)));
+    const unmatchedCount =
+      personIds.filter((id) => !matchedPersonIds.has(id)).length +
+      apolloIds.filter((id) => !matchedApolloIds.has(id)).length;
+
+    const suppressedRows: StoredApolloEnrichTarget[] = [];
+    const alreadyEnrichedRows: StoredApolloEnrichTarget[] = [];
+    const eligibleTargets: Array<{
+      row: StoredApolloEnrichTarget;
+      needsEmail: boolean;
+      needsPhone: boolean;
+      estimatedCredits: number;
+    }> = [];
+
+    let estimatedCredits = 0;
+    for (const row of loaded) {
+      if (row.consent_state === 'withdrawn') {
+        suppressedRows.push(row);
+        continue;
+      }
+      const needsEmail = !row.primary_email_norm;
+      const needsPhone = false;
+      if (!needsEmail) {
+        alreadyEnrichedRows.push(row);
+        continue;
+      }
+      const rowCredits = 1;
+      estimatedCredits += rowCredits;
+      eligibleTargets.push({ row, needsEmail, needsPhone, estimatedCredits: rowCredits });
+    }
+
+    if (!parsed.confirm_credit_spend) {
+      return c.json({
+        ok: true,
+        confirmation_required: true,
+        estimated_credits: estimatedCredits,
+        target_count: eligibleTargets.length,
+        skipped_suppressed: suppressedRows.length,
+        skipped_already_enriched: alreadyEnrichedRows.length,
+        unresolved_targets: unmatchedCount,
+        targets: eligibleTargets.map(({ row, needsEmail, needsPhone, estimatedCredits: rowCredits }) => ({
+          person_id: row.person_id,
+          apollo_id: row.apollo_id,
+          first_name: row.first_name,
+          last_name: row.last_name,
+          last_name_obfuscated:
+            typeof row.custom_fields.apollo_last_name_obfuscated === 'string'
+              ? row.custom_fields.apollo_last_name_obfuscated
+              : null,
+          title: row.title,
+          company_name: row.company_name,
+          company_domain: row.company_domain,
+          has_email: row.has_email,
+          has_phone: row.has_phone,
+          needs_email: needsEmail,
+          needs_phone: needsPhone,
+          estimated_credits: rowCredits,
+        })),
+      });
+    }
+
+    const suppressedOutcomes = suppressedRows.map((row) => ({
+      person_id: row.person_id,
+      apollo_id: row.apollo_id,
+      status: 'suppressed' as const,
+      email: row.primary_email_norm,
+      phone: null,
+    }));
+
+    if (eligibleTargets.length === 0) {
+      return c.json({
+        ok: true,
+        confirmation_required: false,
+        credits_estimated: estimatedCredits,
+        enriched: 0,
+        updated: 0,
+        unresolved: unmatchedCount,
+        duplicates: 0,
+        suppressed: suppressedRows.length,
+        duplicate_conflicts: [],
+        people: suppressedOutcomes,
+      });
+    }
+
+    const apolloTargets: ApolloEnrichTarget[] = eligibleTargets.map(({ row }) => ({
+      person_id: row.person_id,
+      apollo_id: row.apollo_id,
+      first_name: row.first_name,
+      last_name: row.last_name,
+      email: row.primary_email_norm,
+      organization_name: row.company_name,
+      domain: row.company_domain,
+      linkedin_url: row.linkedin_url_norm,
+    }));
+
+    let persistedChunks = 0;
+    let totalChunks = 0;
+    let persistedCreditsConsumed = 0;
+    let sawCreditsConsumed = false;
+    const persistedPersonIds = new Set<string>();
+    const merged: MergeApolloEnrichmentResult = {
+      enriched: 0,
+      updated: 0,
+      unresolved: 0,
+      duplicates: 0,
+      suppressed: 0,
+      duplicate_conflicts: [],
+      people: [],
+    };
+
+    const accumulateMerged = (part: MergeApolloEnrichmentResult) => {
+      merged.enriched += part.enriched;
+      merged.updated += part.updated;
+      merged.unresolved += part.unresolved;
+      merged.duplicates += part.duplicates;
+      merged.suppressed += part.suppressed;
+      merged.duplicate_conflicts.push(...part.duplicate_conflicts);
+      merged.people.push(...part.people);
+    };
+
+    let enrichOut: ApolloEnrichResult;
+    try {
+      enrichOut = await enrichApolloProspects({
+        apiKey,
+        targets: apolloTargets,
+        revealPersonalEmails: parsed.reveal_personal_emails,
+        revealPhoneNumber: false,
+        fetchImpl: deps.enrichmentFetch,
+        onChunk: async (chunkEvent) => {
+          totalChunks = chunkEvent.total_chunks;
+          const chunkMerged = await mergeApolloEnrichmentResults(
+            deps.workerDeps.pool,
+            actor,
+            chunkEvent.matches,
+          );
+          persistedChunks += 1;
+          if (chunkEvent.credits_consumed !== null) {
+            persistedCreditsConsumed += chunkEvent.credits_consumed;
+            sawCreditsConsumed = true;
+          }
+          accumulateMerged(chunkMerged);
+          for (const match of chunkEvent.matches) {
+            if (match.person_id) persistedPersonIds.add(match.person_id);
+          }
+        },
+      });
+    } catch (err) {
+      if (persistedChunks > 0 && err instanceof CrmDomainError) {
+        const remainingPersonIds = eligibleTargets
+          .map(({ row }) => row.person_id)
+          .filter((id) => !persistedPersonIds.has(id));
+        throw new CrmDomainError(
+          err.status,
+          err.code,
+          `${err.message} (${persistedChunks}/${totalChunks} chunks persisted; retry to enrich remaining targets without re-spending credits)`,
+          {
+            partial: true,
+            completed_chunks: persistedChunks,
+            total_chunks: totalChunks,
+            failed_chunk_index: persistedChunks,
+            credits_estimated: estimatedCredits,
+            ...(sawCreditsConsumed ? { credits_consumed: persistedCreditsConsumed } : {}),
+            enriched: merged.enriched,
+            updated: merged.updated,
+            unresolved: unmatchedCount + merged.unresolved,
+            duplicates: merged.duplicates,
+            suppressed: suppressedRows.length + merged.suppressed,
+            duplicate_conflicts: merged.duplicate_conflicts,
+            people: [...suppressedOutcomes, ...merged.people],
+            remaining_person_ids: remainingPersonIds,
+          },
+        );
+      }
+      throw err;
+    }
+
+    const unpersistedMatches = enrichOut.matches.filter(
+      (match) => !match.person_id || !persistedPersonIds.has(match.person_id),
+    );
+    if (unpersistedMatches.length > 0) {
+      accumulateMerged(await mergeApolloEnrichmentResults(deps.workerDeps.pool, actor, unpersistedMatches));
+    }
+
+    return c.json({
+      ok: true,
+      confirmation_required: false,
+      credits_estimated: estimatedCredits,
+      ...(enrichOut.credits_consumed !== null ? { credits_consumed: enrichOut.credits_consumed } : {}),
+      enriched: merged.enriched,
+      updated: merged.updated,
+      unresolved: unmatchedCount + merged.unresolved,
+      duplicates: merged.duplicates,
+      suppressed: suppressedRows.length + merged.suppressed,
+      duplicate_conflicts: merged.duplicate_conflicts,
+      people: [...suppressedOutcomes, ...merged.people],
     });
   });
 }

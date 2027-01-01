@@ -1113,16 +1113,51 @@ export class CrmRepository {
       team_ids: ctx.teamIds ?? [],
     };
     const sortKey = opts.sort?.field ?? 'created_at';
-    const buildOut = (rows: Record<string, unknown>[], sql: string) => {
+    const normalizeCursorSortValue = (raw: unknown, sortFieldType: string | null): unknown => {
+      if (raw === null || raw === undefined) return null;
+      if (raw instanceof Date) return raw.toISOString();
+      if ((sortFieldType === 'number' || sortFieldType === 'money') && typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
+          const num = Number(trimmed);
+          if (
+            Number.isFinite(num) &&
+            ((!trimmed.includes('.') && Number.isSafeInteger(num)) ||
+              (trimmed.includes('.') && trimmed.length <= 15 && Number(num.toString()) === num))
+          ) {
+            return num;
+          }
+        }
+      }
+      return raw;
+    };
+    const resolveSortFieldType = (meta: LoadedObjectMeta): string | null => {
+      if (!opts.sort) return 'timestamptz';
+      return meta.kernelSchema.fields.find((f) => f.slug === opts.sort!.field)?.field_type ?? null;
+    };
+    const buildOut = (
+      rows: Record<string, unknown>[],
+      sql: string,
+      sortFieldType: string | null,
+    ) => {
       const last = rows.at(-1);
       const nextCursor: CursorSpec | null =
         rows.length === limit && last
           ? {
-              sort_value: '_sort_val' in last ? last._sort_val : last[sortKey],
+              sort_value: normalizeCursorSortValue(
+                '_sort_val' in last ? last._sort_val : last[sortKey],
+                sortFieldType,
+              ),
               record_id: String(last.id),
             }
           : null;
-      return { rows, nextCursor, sql };
+      const cleanRows = rows.map((row) => {
+        if (!('_sort_val' in row)) return row;
+        const copy = { ...row };
+        delete copy._sort_val;
+        return copy;
+      });
+      return { rows: cleanRows, nextCursor, sql };
     };
 
     // Fast 1-RTT pipelined path when object schema metadata is already cached
@@ -1145,7 +1180,7 @@ export class CrmRepository {
         compiled.sql,
         compiled.params,
       );
-      return buildOut(res.rows, compiled.sql);
+      return buildOut(res.rows, compiled.sql, resolveSortFieldType(cachedMeta));
     }
 
     return withOrgRead(this.pool, ctx.orgId, async (client) => {
@@ -1162,7 +1197,7 @@ export class CrmRepository {
         limit,
       });
       const res = await client.query<Record<string, unknown>>(compiled.sql, compiled.params);
-      return buildOut(res.rows, compiled.sql);
+      return buildOut(res.rows, compiled.sql, resolveSortFieldType(meta));
     });
   }
 

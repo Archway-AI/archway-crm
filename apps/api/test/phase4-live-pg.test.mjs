@@ -92,7 +92,7 @@ test('Phase 4 Live Postgres 18 FORCE RLS E2E: SFDC/Folk Importers, Transcript/Br
     const sfdcImport = await api('POST', '/v1/import/migrate', {
       source: 'salesforce',
       default_pipeline_slug: 'wholesale',
-      companies_csv: 'Id,Name,Website,Industry,AnnualRevenue\n001,Northstar Roasters,northstar.io,Specialty Beverage,1200000\n002,Cascade Foods,cascade.co,Retail,500000',
+      companies_csv: 'Id,Name,Website,Industry,AnnualRevenue,ARR\n001,Northstar Roasters,northstar.io,Specialty Beverage,1200000,120000\n002,Cascade Foods,cascade.co,Retail,500000,',
       people_csv: 'FirstName,LastName,Email,Title,Account Name\nMaya,Chen,maya@northstar.io,VP Buying,Northstar Roasters',
       deals_csv: 'Name,StageName,Amount,CloseDate,Account Name,Contact Email\nNorthstar Q1,Proposal,50000,2027-01-31,Northstar Roasters,maya@northstar.io\nCascade Pilot,Qualification,30000,2027-02-15,Cascade Foods,',
     });
