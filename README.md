@@ -42,7 +42,9 @@ To explore a seeded `b2b-core` SaaS demo workspace (`Acme Cloud Systems`, sample
 ./deploy/single-host/up.sh --seed
 ```
 
-`./deploy/single-host/up.sh` writes random secrets to `deploy/.env` (mode `0600`), applies all migrations as `crm_admin` to provision the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`), and starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`.
+`./deploy/single-host/up.sh` builds the container images locally from source (`docker compose ... up -d --build`), writes random secrets to `deploy/.env` (mode `0600`), applies all migrations as `crm_admin` to provision the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`), and starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals` with no registry pull required.
+
+Optional prebuilt multi-arch GHCR images (`CRM_IMAGE_TAG` in [deploy/docker-compose.prod.yml](deploy/docker-compose.prod.yml)) will be published by [`.github/workflows/release-images.yml`](.github/workflows/release-images.yml) once a release tag is cut (the latest tagged release is `v2.6.1`; `v2.7.0` remains held pending the operator gates in [docs/OSS-RELEASE-CHECKLIST.md](docs/OSS-RELEASE-CHECKLIST.md)). Until published images are tagged, use the local source build via `./deploy/single-host/up.sh`.
 
 Open the local services after startup:
 
@@ -135,7 +137,7 @@ CRM_TEST_DATABASE_URL="$POSTGRES_ADMIN_URL" pnpm run verify:release
 ## Documentation
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): contributor package map, business capability ownership, database invariants, and exact measured engineering inventory.
-- [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md): versioned `v2.7.0` competitor fit, migration compatibility matrix, MCP supported-workflow matrix, and test references.
+- [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md): upcoming `v2.7.0` competitor fit, migration compatibility matrix, MCP supported-workflow matrix, and test references.
 - [docs/KNOWN-LIMITATIONS.md](docs/KNOWN-LIMITATIONS.md): operational caps, candid gaps, forward-only schema upgrade policy, and standalone PostgreSQL 18 operation.
 - [docs/MIGRATING.md](docs/MIGRATING.md): migrating CSV exports from HubSpot, Salesforce, Attio, Folk, and Apollo, configuring BYO Apollo, and loading the Chromium Clipper.
 - [docs/MAILBOX-OAUTH-SETUP.md](docs/MAILBOX-OAUTH-SETUP.md): Google Cloud Console and Microsoft Entra ID OAuth setup, exact scopes, privacy tiers, and sync troubleshooting.
