@@ -133,7 +133,7 @@ export function buildLlmsTxt(baseUrl: string): string {
   return [
     '# Archway CRM',
     '',
-    '> Agent-first, Apache-2.0 B2B CRM backed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS (98 tables), 94-tool MCP, Dual-Mode archway.kb.v1 Knowledge and Skills virtual filesystem, private per-user cross-chat memory, three-channel governance policies, soft delete and restore, mailbox capture modes with reversible exclusion quarantine, outbound MCP client connectors, cross-record validation rules and computed formula/rollup fields, durable held-run playbooks, autonomous CRM-first meeting prep, grounded Ask & Act Revenue Agent, zero-entry auto-capture, Collaborative Inbox 2.0 with AI Copilot, cadence controls, real-time SSE notifications, TypeScript and Python SDKs, and Action Ledger governance.',
+    '> Agent-first, Apache-2.0 B2B CRM backed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS (102 tables), 94-tool MCP, Dual-Mode archway.kb.v1 Knowledge and Skills virtual filesystem, private per-user cross-chat memory, three-channel governance policies, soft delete and restore, mailbox capture modes with reversible exclusion quarantine, outbound MCP client connectors, cross-record validation rules and computed formula/rollup fields, durable held-run playbooks, autonomous CRM-first meeting prep, grounded Ask & Act Revenue Agent, zero-entry auto-capture, Collaborative Inbox 2.0 with AI Copilot, cadence controls, real-time SSE notifications, TypeScript and Python SDKs, and Action Ledger governance.',
     '',
     '## Quick connect',
     `- MCP JSON-RPC 2.0 (Streamable HTTP): ${origin}/v1/mcp`,
