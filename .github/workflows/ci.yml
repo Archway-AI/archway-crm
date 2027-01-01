@@ -78,7 +78,7 @@ jobs:
   workspace:
     name: Workspace packages and PostgreSQL 18
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:18-alpine
@@ -103,7 +103,7 @@ jobs:
           pnpm-version: '10'
           install: 'true'
       - run: node packages/kernel-wasm/scripts/build.mjs
-      - run: pnpm -r --filter '!@archwayai/crm-workspace' --filter '!@archwayai/crm-app' build
+      - run: pnpm run build
       - run: pnpm -r --filter '!@archwayai/crm-workspace' --filter '!@archwayai/crm-app' typecheck
       - name: Check source-grep test ratchet
         shell: bash
@@ -168,12 +168,32 @@ jobs:
           pnpm db:privileges:provision
           pnpm --filter @archwayai/crm-db test
           pnpm -r --filter '!@archwayai/crm-db' --filter '!@archwayai/crm-workspace' --filter '!@archwayai/crm-app' --workspace-concurrency=1 test
-      - name: Run 38-journey founder acceptance suite against PostgreSQL 18
+      - name: Run 44-journey founder acceptance suite against PostgreSQL 18
         env:
           CRM_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/postgres
           CRM_REQUIRE_PG: "1"
           CRM_LIVE_DOMAIN_ENRICH: "0"
         run: pnpm run verify:founder
+      - name: Cache Playwright Chromium browser
+        id: playwright-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Install Playwright Chromium and system dependencies
+        run: |
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
+            pnpm exec playwright-core install-deps chromium
+          else
+            pnpm exec playwright-core install --with-deps chromium
+          fi
+      - name: Run 11-flow production Chromium E2E suite against PostgreSQL 18
+        env:
+          CRM_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/postgres
+          CRM_REQUIRE_PG: "1"
+          CRM_REQUIRE_BROWSER: "1"
+          CRM_LIVE_DOMAIN_ENRICH: "0"
+        run: pnpm run verify:ui:prod
       - name: Run Astro Portals, Python SDK & Estate contract checks
         run: |
           PYTHONPATH=packages/sdk-python python3 -m unittest discover -s packages/sdk-python/tests -v

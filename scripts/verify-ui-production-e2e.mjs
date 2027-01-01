@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 /**
- * Production-backed Headless Chromium E2E Release Gate for Archway CRM.
+ * Production-backed 11-Flow Headless Chromium E2E Release Gate for Archway CRM.
  *
- * Boots a real isolated PostgreSQL 18 database (all 33 migrations + least-privilege
+ * Boots a real isolated PostgreSQL 18 database (all 36 migrations + least-privilege
  * NOSUPERUSER NOBYPASSRLS role with FORCE ROW LEVEL SECURITY), a real loopback HTTP
  * crm-api server, a local loopback Apollo stub server, a real production Next.js
  * `apps/app` server with `CRM_API_URL` configured (ZERO preview/sample mode fallback),
  * AND a real compiled Astro `apps/portals` server (`dist/server/entry.mjs`). Drives
- * real operator + buyer end-to-end flows through headless Chromium via
- * `gstack/browse/dist/browse`.
+ * 11 real operator + buyer end-to-end flows through headless Chromium via portable
+ * Apache-2.0 `playwright-core` (default) with optional `gstack/browse` fallback.
  *
  * Usage:
  *   CRM_TEST_DATABASE_URL="postgres://user@127.0.0.1:5432/postgres" \
@@ -16,8 +16,10 @@
  *
  * Optional env vars:
  *   FOUNDER_E2E_ADMIN_URL  Admin PostgreSQL connection URL (overrides CRM_TEST_DATABASE_URL)
- *   CRM_BROWSE_BIN         Path to gstack browse binary
- *   CRM_REQUIRE_BROWSER    Set to 1 to fail instead of skipping when browse binary is absent
+ *   CRM_UI_DRIVER          Force browser driver: 'playwright' (default) or 'gstack'
+ *   CRM_CHROMIUM_BIN       Optional explicit Chromium binary path for playwright-core
+ *   CRM_BROWSE_BIN         Optional path to gstack browse binary (selects gstack fallback)
+ *   CRM_REQUIRE_BROWSER    Set to 1 to fail instead of skipping when headless Chromium is absent
  *   CRM_E2E_SCREENSHOTS    Optional directory for saving QA screenshots
  */
 import assert from 'node:assert/strict';
@@ -66,10 +68,60 @@ function locateBrowseBinary() {
   return null;
 }
 
-const BROWSE = locateBrowseBinary();
-if (!BROWSE) {
+function hasPlaywrightChromium(chromium, explicitChromiumBin) {
+  if (explicitChromiumBin) {
+    return fs.existsSync(explicitChromiumBin);
+  }
+  try {
+    const execPath = chromium.executablePath();
+    if (execPath && fs.existsSync(execPath)) return true;
+    const revMatch = /(.*)[/\\]chromium-(\d+)[/\\]/.exec(execPath || '');
+    if (revMatch) {
+      const headlessShellDir = path.join(revMatch[1], `chromium_headless_shell-${revMatch[2]}`);
+      if (fs.existsSync(headlessShellDir)) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+async function resolveBrowserDriver() {
+  const requestedDriver = (process.env.CRM_UI_DRIVER ?? '').trim().toLowerCase();
+  const explicitBrowseBin = process.env.CRM_BROWSE_BIN?.trim() || '';
+  const explicitChromiumBin = process.env.CRM_CHROMIUM_BIN?.trim() || '';
+
+  if (requestedDriver === 'gstack' || (explicitBrowseBin && requestedDriver !== 'playwright')) {
+    const browseBin = locateBrowseBinary();
+    if (browseBin) return { kind: 'gstack', browseBin, label: `gstack(${path.basename(browseBin)})` };
+    return null;
+  }
+
+  try {
+    const pw = await import('playwright-core');
+    if (pw?.chromium && hasPlaywrightChromium(pw.chromium, explicitChromiumBin)) {
+      return {
+        kind: 'playwright',
+        chromium: pw.chromium,
+        executablePath: explicitChromiumBin || undefined,
+        label: explicitChromiumBin ? `playwright-core(${path.basename(explicitChromiumBin)})` : 'playwright-core(chromium)',
+      };
+    }
+  } catch {
+    // playwright-core unavailable; try optional gstack fallback below unless playwright was forced
+  }
+
+  if (requestedDriver !== 'playwright') {
+    const browseBin = locateBrowseBinary();
+    if (browseBin) return { kind: 'gstack', browseBin, label: `gstack(${path.basename(browseBin)})` };
+  }
+  return null;
+}
+
+const DRIVER = await resolveBrowserDriver();
+if (!DRIVER) {
   const msg =
-    'Skipping production UI E2E suite (no browse binary found; set CRM_BROWSE_BIN or install gstack browse).';
+    'Skipping production UI E2E suite (no headless Chromium driver found; run `pnpm exec playwright-core install chromium`, set CRM_CHROMIUM_BIN, or set CRM_BROWSE_BIN).';
   if (process.env.CRM_REQUIRE_BROWSER === '1') {
     console.error(msg);
     process.exit(1);
@@ -150,12 +202,111 @@ function stripUntrustedEnvelope(raw) {
     .trim();
 }
 
-async function runB(...args) {
-  const { stdout } = await execFileAsync(BROWSE, args, {
-    maxBuffer: 10 * 1024 * 1024,
-    env: { ...process.env, BROWSE_SESSION },
+let pwBrowser = null;
+let pwContext = null;
+let pwPage = null;
+const pwConsoleErrors = [];
+const pwNetworkEntries = [];
+
+async function ensurePlaywrightPage() {
+  if (pwPage) return pwPage;
+  pwBrowser = await DRIVER.chromium.launch({
+    headless: true,
+    ...(DRIVER.executablePath ? { executablePath: DRIVER.executablePath } : {}),
   });
-  return stdout.trim();
+  pwContext = await pwBrowser.newContext({ viewport: { width: 1440, height: 900 } });
+  pwPage = await pwContext.newPage();
+  pwPage.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      pwConsoleErrors.push(msg.text());
+    }
+  });
+  pwPage.on('pageerror', (err) => {
+    pwConsoleErrors.push(`pageerror: ${err instanceof Error ? err.message : String(err)}`);
+  });
+  pwPage.on('response', (res) => {
+    const req = res.request();
+    pwNetworkEntries.push(`${req.method()} ${res.url()} -> ${res.status()}`);
+  });
+  return pwPage;
+}
+
+async function closePlaywrightDriver() {
+  const page = pwPage;
+  const ctx = pwContext;
+  const browser = pwBrowser;
+  pwPage = null;
+  pwContext = null;
+  pwBrowser = null;
+  await page?.close().catch(() => {});
+  await ctx?.close().catch(() => {});
+  await browser?.close().catch(() => {});
+}
+
+async function runB(...args) {
+  if (DRIVER.kind === 'gstack') {
+    const { stdout } = await execFileAsync(DRIVER.browseBin, args, {
+      maxBuffer: 10 * 1024 * 1024,
+      env: { ...process.env, BROWSE_SESSION },
+    });
+    return stdout.trim();
+  }
+
+  const [cmd, ...rest] = args;
+  if (cmd === 'closetab') {
+    await closePlaywrightDriver();
+    return '';
+  }
+  const page = await ensurePlaywrightPage();
+  switch (cmd) {
+    case 'viewport': {
+      const [wStr, hStr] = String(rest[0] ?? '1440x900').split('x');
+      await page.setViewportSize({ width: Number(wStr) || 1440, height: Number(hStr) || 900 });
+      return '';
+    }
+    case 'goto': {
+      await page.goto(String(rest[0]), { waitUntil: 'domcontentloaded', timeout: 25000 });
+      return '';
+    }
+    case 'wait': {
+      if (rest[0] === '--load') {
+        await page.waitForLoadState('load', { timeout: 25000 });
+      }
+      return '';
+    }
+    case 'fill': {
+      await page.locator(String(rest[0])).first().fill(String(rest[1] ?? ''), { timeout: 15000 });
+      return '';
+    }
+    case 'click': {
+      await page.locator(String(rest[0])).first().click({ timeout: 15000 });
+      return '';
+    }
+    case 'js': {
+      const val = await page.evaluate(String(rest[0] ?? ''));
+      return val === undefined || val === null ? '' : String(val).trim();
+    }
+    case 'screenshot': {
+      await page.screenshot({ path: String(rest[0]), fullPage: true });
+      return '';
+    }
+    case 'console': {
+      if (rest[0] === '--clear') {
+        pwConsoleErrors.length = 0;
+        return '';
+      }
+      return pwConsoleErrors.length === 0 ? '(no console errors)' : pwConsoleErrors.join('\n');
+    }
+    case 'network': {
+      if (rest[0] === '--clear') {
+        pwNetworkEntries.length = 0;
+        return '';
+      }
+      return pwNetworkEntries.join('\n');
+    }
+    default:
+      throw new Error(`Unsupported playwright-core browser command: ${cmd}`);
+  }
 }
 
 async function snap(filename) {
@@ -167,8 +318,16 @@ async function waitForJs(expr, description, timeoutMs = 15000, pollMs = 150) {
   const deadline = Date.now() + timeoutMs;
   let lastVal = '';
   while (Date.now() < deadline) {
-    lastVal = await runB('js', expr);
-    if (lastVal === 'true') return;
+    try {
+      lastVal = await runB('js', expr);
+      if (lastVal === 'true') return;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/Execution context was destroyed|Cannot find context|Frame was detached|Target closed/i.test(msg)) {
+        throw err;
+      }
+      lastVal = `nav:${msg.slice(0, 60)}`;
+    }
     await new Promise((r) => setTimeout(r, pollMs));
   }
   const pageText = await runB('js', `(document.body?.innerText ?? '').slice(0, 600)`).catch(() => '');
@@ -461,12 +620,39 @@ async function main() {
     const apiBaseUrl = `http://127.0.0.1:${apiAddr.port}`;
 
     const mail = createStubMailTransport();
+    const sentMailboxEmails = [];
+    const inboundMailboxQueue = [];
+    const connectedSmtpAdapter = {
+      provider: 'imap_smtp',
+      async send(msg) {
+        sentMailboxEmails.push(msg);
+        const seq = sentMailboxEmails.length;
+        return {
+          externalMessageId: `smtp_uiprod_sent_${seq}`,
+          threadId: msg.threadId || `thr_uiprod_sent_${seq}`,
+          rfcMessageId: `<smtp-uiprod-sent-${seq}@prod-e2e.example>`,
+        };
+      },
+      async sync(cursor) {
+        const messages = inboundMailboxQueue.splice(0);
+        return {
+          messages,
+          nextCursor: {
+            ...(cursor ?? {}),
+            syncHealth: 'healthy',
+            lastSyncedAt: new Date().toISOString(),
+            lastHealthySyncAt: new Date().toISOString(),
+          },
+        };
+      },
+    };
     const events = new ConnectionsEventEmitter();
     const { app } = createCrmApp({
       repo: new CrmRepository(appPool),
       mail,
       events,
       enrichmentFetch: apolloLoopbackFetch,
+      mailboxAdapters: { imap_smtp: connectedSmtpAdapter },
       mailFrom: 'quotes@prod-e2e.example',
       replyToDomain: 'inbound.prod-e2e.example',
       replySigningSecret: 'uiprod_reply_secret_32_bytes_min_ok',
@@ -1457,9 +1643,295 @@ async function main() {
       return `${apiStatusLog.length} live API calls audited; 0 console errors, 0 unexpected 5xx`;
     });
 
+    // -------------------------------------------------------------------------
+    // Step 10: Connected subject_and_metadata mailbox -> /inbox threaded reply (Re: Annual renewal pricing)
+    // -------------------------------------------------------------------------
+    let connectedMailboxId = '';
+    let chrisPersonId = '';
+    await runStep(
+      10,
+      '/inbox connected subject_and_metadata mailbox threaded reply (Re: Annual renewal pricing)',
+      async () => {
+        const chrisRes = await apiCall('POST', '/v1/objects/person/records', {
+          body: {
+            first_name: 'Chris',
+            last_name: 'Park',
+            primary_email_norm: 'chris.park@renewal-buyer.example',
+            consent_state: 'granted',
+          },
+        });
+        assert.equal(chrisRes.status, 201, JSON.stringify(chrisRes.json));
+        chrisPersonId = chrisRes.json.record.id;
+
+        const connMbRes = await apiCall('POST', '/v1/mailboxes', {
+          body: {
+            email_address: 'rep-connected@prod-e2e.example',
+            provider: 'imap_smtp',
+            connect_binding_ref: 'connect:smtp/connected-uiprod',
+            privacy_tier: 'subject_and_metadata',
+            daily_send_cap: 50,
+          },
+        });
+        assert.equal(connMbRes.status, 201, JSON.stringify(connMbRes.json));
+        connectedMailboxId = connMbRes.json.mailbox.id;
+
+        inboundMailboxQueue.push({
+          externalMessageId: `uiprod_in_renewal_${SUFFIX}`,
+          threadId: 'thr_uiprod_renewal_1',
+          rfcMessageId: '<renewal-in-1@renewal-buyer.example>',
+          direction: 'inbound',
+          fromEmail: 'chris.park@renewal-buyer.example',
+          toEmails: ['rep-connected@prod-e2e.example'],
+          subject: 'Annual renewal pricing',
+          bodyText: 'Hi team, can we review our annual renewal pricing options this week?',
+          occurredAt: new Date().toISOString(),
+        });
+
+        const syncRes = await apiCall('POST', `/v1/mailboxes/${connectedMailboxId}/sync`, { body: {} });
+        assert.equal(syncRes.status, 200, JSON.stringify(syncRes.json));
+        assert.equal(syncRes.json.syncedCount, 1, JSON.stringify(syncRes.json));
+        assert.equal(syncRes.json.privacy_tier, 'subject_and_metadata', JSON.stringify(syncRes.json));
+
+        await runB('goto', `${appBaseUrl}/inbox`);
+        await waitForJs(
+          `(() => {
+            const t = document.body?.innerText ?? '';
+            return t.includes('Annual renewal pricing') && Boolean(document.getElementById('inbox-reply-subject'));
+          })()`,
+          'inbound renewal thread and reply composer rendered on /inbox',
+        );
+        await assertNoPreviewMode('/inbox');
+
+        // Ensure Chris Park's Annual renewal pricing thread is selected
+        await runB(
+          'js',
+          `(() => {
+            const btn = [...document.querySelectorAll('button, [role="option"], [role="listitem"]')]
+              .find((el) => (el.textContent ?? '').includes('Annual renewal pricing'));
+            if (btn && typeof btn.click === 'function') btn.click();
+          })()`,
+        );
+        await waitForJs(
+          `document.getElementById('inbox-reply-subject')?.value === 'Re: Annual renewal pricing'`,
+          'reply subject pre-populated with Re: Annual renewal pricing',
+        );
+
+        const prefilledSubject = await runB('js', `document.getElementById('inbox-reply-subject')?.value ?? ''`);
+        assert.equal(prefilledSubject, 'Re: Annual renewal pricing');
+        assert.notEqual(prefilledSubject, 'Re: Chris Park');
+
+        const replyText = 'Sharing our updated two-year annual renewal pricing schedule today.';
+        await runB('fill', '#inbox-reply-body', replyText);
+        await waitForJs(
+          `Boolean(document.querySelector('button.crm-reply-submit:not([disabled])'))`,
+          'Send reply button enabled on /inbox',
+        );
+        await runB('click', 'button.crm-reply-submit');
+
+        await waitForJs(
+          `(() => {
+            const t = document.body?.innerText ?? '';
+            return t.includes(${JSON.stringify(replyText)}) && !document.querySelector('[role="alert"]');
+          })()`,
+          'sent threaded reply rendered in /inbox conversation UI',
+        );
+        await snap('13-prod-inbox-threaded-reply.png');
+
+        const seen201 = apiStatusLog.some(
+          (e) =>
+            e.method === 'POST' &&
+            e.path === `/v1/objects/person/records/${chrisPersonId}/compose-email` &&
+            e.status === 201,
+        );
+        assert.equal(seen201, true, 'Expected live crm-api to return 201 on compose-email threaded reply');
+        assert.equal(sentMailboxEmails.length, 1, 'Expected exactly 1 reply delivered via connected mailbox stub');
+        assert.equal(sentMailboxEmails[0].toEmail, 'chris.park@renewal-buyer.example');
+        assert.equal(sentMailboxEmails[0].subject, 'Re: Annual renewal pricing');
+        assert.equal(sentMailboxEmails[0].threadId, 'thr_uiprod_renewal_1');
+        assert.equal(sentMailboxEmails[0].inReplyTo, '<renewal-in-1@renewal-buyer.example>');
+        return 'subject_and_metadata -> Re: Annual renewal pricing -> 201 threaded reply rendered & delivered';
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // Step 11: Agent cadence approval -> /governance?proposal=<id> -> Approve & Send -> war_v1 & PG18 verify
+    // -------------------------------------------------------------------------
+    await runStep(
+      11,
+      '/governance?proposal=<id> agent cadence Approve & Send -> war_v1 warrant, dispatch & zero console/5xx',
+      async () => {
+        const cadenceAgentMint = await apiCall('POST', '/v1/agents/principals', {
+          body: {
+            slug: `uiprod_cadence_agent_${SUFFIX}`,
+            display_name: 'Browser Cadence Agent',
+            role: 'rep',
+            autonomy_rung: 'bounded_autonomous',
+            allowed_tools: ['crm_enroll_cadence'],
+          },
+        });
+        assert.equal(cadenceAgentMint.status, 201, JSON.stringify(cadenceAgentMint.json));
+
+        const mcpEnroll = await apiCall('POST', '/v1/mcp', {
+          bearer: cadenceAgentMint.json.api_key,
+          body: {
+            jsonrpc: '2.0',
+            id: 11,
+            method: 'tools/call',
+            params: {
+              name: 'crm_enroll_cadence',
+              arguments: {
+                cadence_slug: 'uiprod_renewal_cadence',
+                mailbox_id: connectedMailboxId,
+                person_id: chrisPersonId,
+                steps: [
+                  {
+                    delay_hours: 0,
+                    subject: 'Renewal follow-up for {{first_name}}',
+                    body_text: 'Hi {{first_name}}, sharing our updated renewal pricing schedule.',
+                    requires_approval: false,
+                  },
+                  {
+                    delay_hours: 48,
+                    subject: 'Checking back, {{first_name}}',
+                    body_text: 'Let us know if you have any questions.',
+                    requires_approval: false,
+                  },
+                ],
+              },
+            },
+          },
+        });
+        assert.equal(mcpEnroll.status, 200, JSON.stringify(mcpEnroll.json));
+        const cadenceRun = mcpEnroll.json.result.structuredContent.run;
+        assert.equal(cadenceRun.origin_actor_type, 'agent');
+        assert.equal(cadenceRun.steps_json[0].requires_approval, true);
+
+        const advRes = await apiCall('POST', `/v1/cadences/${cadenceRun.id}/advance`, { body: {} });
+        assert.equal(advRes.status, 200, JSON.stringify(advRes.json));
+        assert.equal(advRes.json.outcome, 'awaiting_approval');
+        const proposalId = advRes.json.proposal_id;
+        assert.ok(proposalId, 'Expected cadence_send proposal_id');
+        assert.equal(advRes.json.governance_url, `/governance?proposal=${encodeURIComponent(proposalId)}`);
+
+        await runB('goto', `${appBaseUrl}/governance?proposal=${encodeURIComponent(proposalId)}`);
+        await waitForJs(
+          `Boolean(document.querySelector('[data-testid="cadence-approval-panel"] [data-proposal-id="${proposalId}"]'))`,
+          'CadenceApprovalPanel focused proposal card rendered',
+        );
+        await assertNoPreviewMode('/governance?proposal=');
+
+        const cardTextBefore = await runB(
+          'js',
+          `document.querySelector('[data-testid="cadence-approval-panel"] [data-proposal-id="${proposalId}"]')?.innerText ?? ''`,
+        );
+        assert.match(cardTextBefore, /chris\.park@renewal-buyer\.example/);
+        assert.match(cardTextBefore, /rep-connected@prod-e2e\.example/);
+        assert.match(cardTextBefore, /Renewal follow-up for Chris/);
+        assert.match(cardTextBefore, /Hi Chris, sharing our updated renewal pricing schedule\./);
+        assert.match(cardTextBefore, /Agent-enrolled/);
+        await snap('14-prod-governance-cadence-pending.png');
+
+        await runB(
+          'js',
+          `(() => {
+            const card = document.querySelector('[data-testid="cadence-approval-panel"] [data-proposal-id="${proposalId}"]');
+            const btn = [...card.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Approve & Send');
+            if (!btn) throw new Error('Approve & Send button not found on CadenceApprovalPanel');
+            btn.click();
+          })()`,
+        );
+
+        await waitForJs(
+          `(() => {
+            const card = document.querySelector('[data-testid="cadence-approval-panel"] [data-proposal-id="${proposalId}"]');
+            if (!card) return false;
+            const text = card.innerText ?? '';
+            const hasApproveBtn = [...card.querySelectorAll('button')].some((b) => /Approve & Send/i.test(b.textContent ?? ''));
+            return text.includes('Executed') && text.includes('act_local_') && text.includes('rcpt_local_') && !hasApproveBtn;
+          })()`,
+          'CadenceApprovalPanel updated to Executed with warrant action & receipt',
+        );
+        await snap('15-prod-governance-cadence-executed.png');
+
+        // Verify live PG18 state: proposal executed, single-use war_v1 warrant consumed, cadence advanced, 1 email dispatched
+        const dbProposal = (
+          await withOrgReadQuery(
+            appPool,
+            ORG_ID,
+            `SELECT status, ledger_action_id, ledger_receipt_id FROM public.crm_agent_proposals WHERE id = $1`,
+            [proposalId],
+          )
+        ).rows[0];
+        assert.equal(dbProposal?.status, 'executed');
+        assert.match(String(dbProposal?.ledger_action_id ?? ''), /^act_local_/);
+        assert.match(String(dbProposal?.ledger_receipt_id ?? ''), /^rcpt_local_/);
+
+        const dbWarrant = (
+          await withOrgReadQuery(
+            appPool,
+            ORG_ID,
+            `SELECT action, target, status, consumed_at FROM public.crm_local_warrants WHERE action_id = $1`,
+            [dbProposal.ledger_action_id],
+          )
+        ).rows[0];
+        assert.equal(dbWarrant?.action, 'crm.cadence.send');
+        assert.equal(dbWarrant?.target, `cadence:${cadenceRun.id}`);
+        assert.equal(dbWarrant?.status, 'consumed');
+        assert.ok(dbWarrant?.consumed_at, 'Expected consumed_at on single-use war_v1 cadence warrant');
+
+        const dbRun = (
+          await withOrgReadQuery(
+            appPool,
+            ORG_ID,
+            `SELECT current_step, status FROM public.crm_cadence_runs WHERE id = $1`,
+            [cadenceRun.id],
+          )
+        ).rows[0];
+        assert.equal(dbRun?.current_step, 1);
+        assert.equal(dbRun?.status, 'active');
+
+        assert.equal(sentMailboxEmails.length, 2, 'Expected cadence dispatch email delivered via connected mailbox');
+        assert.equal(sentMailboxEmails[1].toEmail, 'chris.park@renewal-buyer.example');
+        assert.equal(sentMailboxEmails[1].subject, 'Renewal follow-up for Chris');
+
+        // Final global audit across Flows 10 & 11 too: 0 console errors, 0 unexpected 5xx
+        const finalConsole = stripUntrustedEnvelope(await runB('console', '--errors'));
+        assert.ok(
+          !finalConsole || finalConsole.includes('(no console errors)'),
+          `Unexpected browser console errors in Flows 10-11:\n${finalConsole}`,
+        );
+        const finalUnexpectedApi5xx = apiStatusLog.filter(
+          (e) =>
+            e.status >= 500 &&
+            !(e.method === 'POST' && e.path === `/v1/mailboxes/${disconnectedMailboxId}/send` && e.status === 503),
+        );
+        assert.deepEqual(
+          finalUnexpectedApi5xx,
+          [],
+          `Unexpected crm-api HTTP 5xx responses across 11 flows: ${JSON.stringify(finalUnexpectedApi5xx)}`,
+        );
+        const finalNetworkRaw = stripUntrustedEnvelope(await runB('network'));
+        const finalUnexpectedBrowser5xx = finalNetworkRaw
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(
+            (line) =>
+              /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\S+\s+(?:→|->)\s+5\d{2}\b/.test(line) &&
+              !line.includes(`/api/crm/mailboxes/${disconnectedMailboxId}/send`),
+          );
+        assert.deepEqual(
+          finalUnexpectedBrowser5xx,
+          [],
+          `Unexpected browser HTTP 5xx responses across 11 flows:\n${finalUnexpectedBrowser5xx.join('\n')}`,
+        );
+
+        return `CadenceApprovalPanel Approve & Send -> war_v1 consumed (${dbProposal.ledger_action_id.slice(0, 18)}..), step=1, 0 console/5xx`;
+      },
+    );
+
     console.log('');
     console.log(
-      `Production UI E2E Gate (PostgreSQL ${pgMeta.rows[0]?.server_version ?? 'unknown'}, role=${roleCheck.role}, rls_tables=${pgMeta.rows[0]?.rls_tables ?? 0}, mode=live-api-zero-preview)`,
+      `Production UI E2E Gate (PostgreSQL ${pgMeta.rows[0]?.server_version ?? 'unknown'}, role=${roleCheck.role}, rls_tables=${pgMeta.rows[0]?.rls_tables ?? 0}, driver=${DRIVER.label}, mode=live-api-zero-preview)`,
     );
     console.log(formatSummaryTable(results));
     console.log(`\nSummary: ${results.filter((r) => r.ok).length}/${results.length} PASS.`);
