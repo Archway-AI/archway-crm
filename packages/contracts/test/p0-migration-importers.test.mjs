@@ -209,12 +209,97 @@ test('P0-3.3: parseMoneyCents handles US/EU monetary formats, detects ambiguous 
   assert.equal(explicitEu.deals[0].amount_cents, 123_400);
   assert.equal(explicitEu.warnings.length, 0);
 
-  // Explicit probability column parsed cleanly
+  // Explicit probability column parsed cleanly (generic + HubSpot hs_deal_stage_probability)
   const probBundle = parseIncumbentCrmExport('salesforce', {
-    dealsCsv: 'Name,StageName,Amount,Probability\nP1,Discovery,50000,65%\nP2,Discovery,50000,0.4',
+    dealsCsv: [
+      'Name,StageName,Amount,Probability',
+      'P1,Discovery,50000,65%',
+      'P2,Discovery,50000,0.4',
+      'P3,Discovery,50000,1',
+      'P4,Closed Won,50000,1.0',
+      'P5,Discovery,50000,25',
+      'P6,Closed Won,50000,100',
+    ].join('\n'),
   });
-  assert.equal(probBundle.deals[0].probability_bps, 6500);
-  assert.equal(probBundle.deals[1].probability_bps, 4000);
+  assert.deepEqual(
+    probBundle.deals.map((d) => d.probability_bps),
+    [6500, 4000, 100, 10000, 2500, 10000],
+  );
+  assert.equal(probBundle.warnings.length, 0);
+
+  // HubSpot hs_deal_stage_probability is a native 0..1 fraction (0, 0.2, 0.8, 1, 1.0) plus percent strings
+  const hsProbBundle = parseIncumbentCrmExport('hubspot', {
+    dealsCsv: [
+      'Record ID,Deal Name,Deal Stage,Amount,hs_deal_stage_probability',
+      'h1,Lost Deal,Closed Lost,10000,0',
+      'h2,Qual Deal,Qualification,10000,0.2',
+      'h3,Neg Deal,Negotiation,10000,0.8',
+      'h4,Won Int Deal,Closed Won,10000,1',
+      'h5,Won Dec Deal,Closed Won,10000,1.0',
+      'h6,Pct Deal,Negotiation,10000,80%',
+    ].join('\n'),
+  });
+  assert.deepEqual(
+    hsProbBundle.deals.map((d) => d.probability_bps),
+    [0, 2000, 8000, 10000, 10000, 8000],
+  );
+  assert.equal(hsProbBundle.warnings.length, 0);
+});
+
+test('P0-2 regression: hs_email_bounce integer counts >= 1 suppress repeat-bounced contacts and marketing_consent/email_consent interpret explicit booleans', () => {
+  const bounceBundle = parseIncumbentCrmExport('hubspot', {
+    peopleCsv: [
+      'Email,hs_email_bounce',
+      'zero@b.example,0',
+      'one@b.example,1',
+      'two@b.example,2',
+      'three@b.example,3',
+    ].join('\n'),
+  });
+  const byBounceEmail = new Map(bounceBundle.people.map((p) => [p.primary_email_norm, p]));
+  assert.equal(byBounceEmail.get('zero@b.example')?.consent_state, undefined);
+  assert.equal(byBounceEmail.get('one@b.example')?.consent_state, 'withdrawn');
+  assert.equal(byBounceEmail.get('two@b.example')?.consent_state, 'withdrawn');
+  assert.equal(byBounceEmail.get('three@b.example')?.consent_state, 'withdrawn');
+  assert.equal(bounceBundle.warnings.length, 0, JSON.stringify(bounceBundle.warnings));
+
+  const boolConsentBundle = parseIncumbentCrmExport('hubspot', {
+    peopleCsv: [
+      'Email,Marketing Consent,Email Consent',
+      'mc_f@c.example,false,',
+      'mc_no@c.example,no,',
+      'mc_0@c.example,0,',
+      'mc_n@c.example,n,',
+      'mc_t@c.example,true,',
+      'mc_yes@c.example,yes,',
+      'mc_1@c.example,1,',
+      'mc_y@c.example,y,',
+      'mc_active@c.example,active,',
+      'ec_f@c.example,,false',
+      'ec_no@c.example,,no',
+      'ec_0@c.example,,0',
+      'ec_n@c.example,,n',
+      'ec_t@c.example,,true',
+      'ec_yes@c.example,,yes',
+      'ec_1@c.example,,1',
+      'ec_y@c.example,,y',
+    ].join('\n'),
+  });
+  const byConsentEmail = new Map(boolConsentBundle.people.map((p) => [p.primary_email_norm, p]));
+  for (const email of [
+    'mc_f@c.example', 'mc_no@c.example', 'mc_0@c.example', 'mc_n@c.example',
+    'ec_f@c.example', 'ec_no@c.example', 'ec_0@c.example', 'ec_n@c.example',
+  ]) {
+    assert.equal(byConsentEmail.get(email)?.consent_state, 'withdrawn', `Expected withdrawn for ${email}`);
+  }
+  for (const email of [
+    'mc_t@c.example', 'mc_yes@c.example', 'mc_1@c.example', 'mc_y@c.example',
+    'ec_t@c.example', 'ec_yes@c.example', 'ec_1@c.example', 'ec_y@c.example',
+  ]) {
+    assert.equal(byConsentEmail.get(email)?.consent_state, 'granted', `Expected granted for ${email}`);
+  }
+  assert.equal(byConsentEmail.get('mc_active@c.example')?.consent_state, undefined);
+  assert.equal(boolConsentBundle.warnings.length, 0, JSON.stringify(boolConsentBundle.warnings));
 });
 
 test('migrationImportRequestSchema accepts dry_run, number_format, and confirm_ambiguous_matches', () => {

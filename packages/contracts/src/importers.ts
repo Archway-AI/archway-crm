@@ -127,8 +127,10 @@ const WITHDRAWN_TOKENS = new Set([
   'declined',
 ]);
 
-const TRUTHY_OPT_OUT_TOKENS = new Set(['true', 'yes', '1', 'y']);
-const FALSY_OPT_OUT_TOKENS = new Set(['false', 'no', '0', 'n', 'none', 'active']);
+const BOOLEAN_TRUE_TOKENS = new Set(['true', 'yes', '1', 'y']);
+const BOOLEAN_FALSE_TOKENS = new Set(['false', 'no', '0', 'n']);
+const TRUTHY_OPT_OUT_TOKENS = BOOLEAN_TRUE_TOKENS;
+const FALSY_OPT_OUT_TOKENS = new Set([...BOOLEAN_FALSE_TOKENS, 'none', 'active']);
 const GRANTED_TOKENS = new Set(['granted', 'subscribed', 'opted_in', 'opt_in', 'confirmed']);
 const NEUTRAL_CONSENT_TOKENS = new Set([
   'unknown',
@@ -501,8 +503,15 @@ function parseProbabilityBps(
     warnings.push(`${source}: invalid probability_bps "${String(row.probability_bps)}" for deal "${dealTitle}"`);
     return undefined;
   }
-  const raw = firstNonEmpty(row, ['probability', 'deal_probability', 'win_probability', 'close_probability', 'hs_deal_stage_probability']);
-  if (!raw) return undefined;
+  const present = firstPresentValue(row, [
+    'probability',
+    'deal_probability',
+    'win_probability',
+    'close_probability',
+    'hs_deal_stage_probability',
+  ]);
+  if (!present) return undefined;
+  const raw = String(present.value).trim();
   const hasPercent = raw.endsWith('%');
   const cleaned = raw.replace(/%$/, '').trim().replace(',', '.');
   const num = Number(cleaned);
@@ -517,7 +526,8 @@ function parseProbabilityBps(
     }
     return Math.round(num * 100);
   }
-  if (num > 0 && num < 1) {
+  const isDecimalOne = num === 1 && cleaned.includes('.');
+  if ((present.key === 'hs_deal_stage_probability' && num <= 1) || (num > 0 && num < 1) || isDecimalOne) {
     return Math.round(num * 10000);
   }
   if (num <= 100) {
@@ -552,6 +562,10 @@ function resolveRowConsentState(
     if (raw === undefined || raw === null) continue;
     const rawStr = String(raw).trim();
     if (!rawStr) continue;
+    if (col === 'hs_email_bounce' && /^\d+$/.test(rawStr)) {
+      if (Number(rawStr) > 0) sawWithdrawn = true;
+      continue;
+    }
     const tok = normalizeConsentToken(rawStr);
     if (TRUTHY_OPT_OUT_TOKENS.has(tok) || WITHDRAWN_TOKENS.has(tok)) {
       sawWithdrawn = true;
@@ -570,10 +584,10 @@ function resolveRowConsentState(
     const rawStr = String(raw).trim();
     if (!rawStr) continue;
     const tok = normalizeConsentToken(rawStr);
-    if (col === 'email_opt_in') {
-      if (TRUTHY_OPT_OUT_TOKENS.has(tok) || GRANTED_TOKENS.has(tok)) {
+    if (col === 'email_opt_in' || col === 'marketing_consent' || col === 'email_consent') {
+      if (BOOLEAN_TRUE_TOKENS.has(tok) || GRANTED_TOKENS.has(tok)) {
         sawGranted = true;
-      } else if (FALSY_OPT_OUT_TOKENS.has(tok) || WITHDRAWN_TOKENS.has(tok)) {
+      } else if (BOOLEAN_FALSE_TOKENS.has(tok) || WITHDRAWN_TOKENS.has(tok)) {
         sawWithdrawn = true;
       } else if (!NEUTRAL_CONSENT_TOKENS.has(tok)) {
         warnings.push(`${source}: unrecognized consent value "${rawStr}" in column "${col}" for ${email}`);

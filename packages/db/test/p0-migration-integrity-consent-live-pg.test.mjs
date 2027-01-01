@@ -344,4 +344,144 @@ describe('P0-1 / P0-2 / P0-3 migration integrity, consent, revenue & forecast li
     assert.equal(Number(euDealUpdated.amount_cents), 123_456);
     assert.equal(euDealUpdated.currency, 'EUR');
   });
+
+  it('P0-1 regression: partial person re-import without company columns preserves existing company_id instead of clobbering via email-domain fallback', async () => {
+    const ctx = { ...baseCtx, orgId: 'org_p0_1_person_company_preserve' };
+
+    // Create Acme Corp (acme.io) and Beta Holdings (beta.io)
+    const init = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      companiesCsv: [
+        'Record ID,Name,Domain',
+        'co_acme,Acme Corp,acme.io',
+        'co_beta,Beta Holdings,beta.io',
+      ].join('\n'),
+      peopleCsv: [
+        'Record ID,First Name,Last Name,Email,Job Title,Company Name',
+        'pe_maya,Maya,Chen,maya@acme.io,VP Sales,Beta Holdings',
+      ].join('\n'),
+    });
+    assert.equal(init.imported.companies, 2);
+    assert.equal(init.imported.people, 1);
+
+    const companies = (await repo.queryRecords(ctx, 'company', { limit: 10 })).rows;
+    const acme = companies.find((c) => c.domain_norm === 'acme.io');
+    const beta = companies.find((c) => c.domain_norm === 'beta.io');
+    assert.ok(acme && beta);
+
+    const mayaInitial = (await repo.queryRecords(ctx, 'person', { limit: 10 })).rows[0];
+    assert.equal(mayaInitial.company_id, beta.id, 'Maya must initially be linked to Beta Holdings');
+
+    // Also create an unlinked contact with an @acme.io email to confirm null company_id still falls back
+    const unlinked = await repo.createRecord(ctx, 'person', {
+      first_name: 'Alex',
+      last_name: 'Rivera',
+      primary_email_norm: 'alex@acme.io',
+      title: 'AE',
+      company_id: null,
+    });
+    assert.equal(unlinked.company_id, null);
+
+    // Title-only partial re-import WITHOUT company columns
+    const partial = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      peopleCsv: [
+        'Email,Job Title',
+        'maya@acme.io,CRO',
+        'alex@acme.io,Senior AE',
+        'newperson@acme.io,SDR',
+      ].join('\n'),
+    });
+    assert.equal(partial.imported.people, 3);
+
+    const peopleAfter = (await repo.queryRecords(ctx, 'person', { limit: 10 })).rows;
+    const mayaAfter = peopleAfter.find((p) => p.primary_email_norm === 'maya@acme.io');
+    const alexAfter = peopleAfter.find((p) => p.primary_email_norm === 'alex@acme.io');
+    const newPersonAfter = peopleAfter.find((p) => p.primary_email_norm === 'newperson@acme.io');
+
+    assert.equal(mayaAfter.company_id, beta.id, 'Partial re-import without company columns must NOT clobber Beta Holdings with Acme Corp');
+    assert.equal(mayaAfter.title, 'CRO');
+    assert.equal(mayaAfter.first_name, 'Maya');
+    assert.equal(mayaAfter.last_name, 'Chen');
+    assert.equal(alexAfter.company_id, acme.id, 'Unlinked existing person still receives email-domain fallback');
+    assert.equal(newPersonAfter.company_id, acme.id, 'New person insert still receives email-domain fallback');
+
+    // Explicit company column DOES reassign Maya when intentionally supplied
+    await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      peopleCsv: 'Email,Company Domain\nmaya@acme.io,acme.io',
+    });
+    const mayaExplicit = (await repo.queryRecords(ctx, 'person', { limit: 10 })).rows.find(
+      (p) => p.primary_email_norm === 'maya@acme.io',
+    );
+    assert.equal(mayaExplicit.company_id, acme.id);
+  });
+
+  it('P0-1/P0-2/P0-3 regressions: cross-source unkeyed deal conflict guard, hs_deal_stage_probability=1 -> 10000 bps, and hs_email_bounce >= 2 suppression', async () => {
+    const ctx = { ...baseCtx, orgId: 'org_p0_cross_source_hs_regs' };
+    const b2bPack = JSON.parse(
+      readFileSync(new URL('../../../packs/b2b-core.crm.json', import.meta.url), 'utf8'),
+    );
+    await repo.applyConfigPack(ctx, b2bPack, { dryRun: false });
+
+    // Import HubSpot company, repeat-bounced contacts (hs_email_bounce=2,3), and Closed Won deal with hs_deal_stage_probability=1
+    const hsMig = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      companiesCsv: 'Record ID,Name,Domain\nhsco_1,Acme Corp,acme.io',
+      peopleCsv: [
+        'Email,hs_email_bounce',
+        'bounced2@acme.io,2',
+        'bounced3@acme.io,3',
+        'clean0@acme.io,0',
+      ].join('\n'),
+      dealsCsv: [
+        'Record ID,Deal Name,Deal Stage,Amount,Currency,Company Domain,hs_deal_stage_probability',
+        'hs_deal_99,Global Rollout,Closed Won,80000,USD,acme.io,1',
+        'hs_deal_100,Follow-on Expansion,Closed Won,40000,USD,acme.io,1.0',
+      ].join('\n'),
+    });
+    assert.equal(hsMig.suppressed_contacts, 2);
+    assert.equal(hsMig.warnings.length, 0, JSON.stringify(hsMig.warnings));
+
+    const people = (await repo.queryRecords(ctx, 'person', { limit: 10 })).rows;
+    assert.equal(people.find((p) => p.primary_email_norm === 'bounced2@acme.io')?.consent_state, 'withdrawn');
+    assert.equal(people.find((p) => p.primary_email_norm === 'bounced3@acme.io')?.consent_state, 'withdrawn');
+    assert.equal(people.find((p) => p.primary_email_norm === 'clean0@acme.io')?.consent_state, 'unknown');
+
+    const hsDeals = (await repo.queryRecords(ctx, 'deal', { limit: 10 })).rows;
+    const rollout = hsDeals.find((d) => d.title === 'Global Rollout');
+    const followOn = hsDeals.find((d) => d.title === 'Follow-on Expansion');
+    assert.equal(Number(rollout.probability_bps), 10000, 'hs_deal_stage_probability=1 must stay 10000 bps (100%), not 100 bps');
+    assert.equal(Number(followOn.probability_bps), 10000, 'hs_deal_stage_probability=1.0 must stay 10000 bps (100%)');
+
+    // Unkeyed Salesforce deal matching the HubSpot-keyed deal by (company, title) MUST flag existing_has_external_id and skip
+    const sfdcUnkeyed = await phase4.executeIncumbentMigration(ctx, {
+      source: 'salesforce',
+      dealsCsv: 'Name,StageName,Amount,Account Name\nGlobal Rollout,Qualification,1000,Acme Corp',
+    });
+    assert.equal(sfdcUnkeyed.imported.deals, 0);
+    assert.equal(sfdcUnkeyed.conflicts.length, 1);
+    assert.equal(sfdcUnkeyed.conflicts[0].reason, 'existing_has_external_id');
+    assert.equal(sfdcUnkeyed.conflicts[0].action, 'skipped');
+    assert.ok(sfdcUnkeyed.conflicts[0].existing_external_ids.includes('hubspot_id:hs_deal_99'));
+
+    const rolloutAfterSkip = (await repo.queryRecords(ctx, 'deal', { limit: 10 })).rows.find((d) => d.id === rollout.id);
+    assert.equal(Number(rolloutAfterSkip.amount_cents), 8_000_000);
+    assert.equal(rolloutAfterSkip.stage_slug, 'closed_won');
+
+    // With confirmAmbiguousMatches: true, the unkeyed Salesforce update proceeds and preserves hubspot_id
+    const sfdcConfirmed = await phase4.executeIncumbentMigration(ctx, {
+      source: 'salesforce',
+      confirmAmbiguousMatches: true,
+      dealsCsv: 'Name,Amount,Account Name\nGlobal Rollout,90000,Acme Corp',
+    });
+    assert.equal(sfdcConfirmed.imported.deals, 1);
+    assert.equal(sfdcConfirmed.conflicts.length, 1);
+    assert.equal(sfdcConfirmed.conflicts[0].reason, 'existing_has_external_id');
+    assert.equal(sfdcConfirmed.conflicts[0].action, 'updated_confirmed');
+
+    const rolloutAfterConfirm = (await repo.queryRecords(ctx, 'deal', { limit: 10 })).rows.find((d) => d.id === rollout.id);
+    assert.equal(Number(rolloutAfterConfirm.amount_cents), 9_000_000);
+    assert.equal(rolloutAfterConfirm.custom_fields.external_refs.hubspot_id, 'hs_deal_99');
+  });
 });

@@ -50,6 +50,21 @@ function parseArgs(argv: string[]) {
   return { command: positionals[0] ?? 'help', args: positionals.slice(1), flags };
 }
 
+export function parseBooleanFlag(
+  name: string,
+  raw: string | boolean | undefined,
+): { ok: true; value: boolean } | { ok: false; error: string } {
+  if (raw === undefined) return { ok: true, value: false };
+  if (typeof raw === 'boolean') return { ok: true, value: raw };
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') return { ok: true, value: true };
+  if (normalized === 'false' || normalized === '0') return { ok: true, value: false };
+  return {
+    ok: false,
+    error: `Invalid --${name} value "${raw}" (expected true, false, 1, or 0)`,
+  };
+}
+
 export function resolveApiUrl(
   flags: Record<string, string | boolean>,
   env: NodeJS.ProcessEnv = process.env,
@@ -1099,9 +1114,21 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       numberFormat = rawFmt;
     }
-    const dryRun = flags['dry-run'] === true || flags['dry-run'] === 'true';
-    const confirmAmbiguousMatches =
-      flags['confirm-ambiguous-matches'] === true || flags['confirm-ambiguous-matches'] === 'true';
+    const parsedDryRun = parseBooleanFlag('dry-run', flags['dry-run']);
+    if (!parsedDryRun.ok) {
+      console.error(parsedDryRun.error);
+      return 2;
+    }
+    const parsedConfirmAmbiguous = parseBooleanFlag(
+      'confirm-ambiguous-matches',
+      flags['confirm-ambiguous-matches'],
+    );
+    if (!parsedConfirmAmbiguous.ok) {
+      console.error(parsedConfirmAmbiguous.error);
+      return 2;
+    }
+    const dryRun = parsedDryRun.value;
+    const confirmAmbiguousMatches = parsedConfirmAmbiguous.value;
     const pool = createCrmPool(dbUrl);
     try {
       const repo = new CrmRepository(pool);
