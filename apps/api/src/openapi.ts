@@ -376,6 +376,8 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
         dry_run: { type: 'boolean' },
         import_batch_id: { type: 'string' },
         imported: { type: 'object', additionalProperties: { type: 'integer' } },
+        lists_planned: { type: 'integer', minimum: 0 },
+        list_memberships_planned: { type: 'integer', minimum: 0 },
         conflicts: anyArr,
         suppressed_contacts: { type: 'integer' },
         total_deal_amount_by_currency: { type: 'object', additionalProperties: { type: 'integer' } },
@@ -2404,8 +2406,36 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   });
   route('get', '/v1/analytics/snapshots/export.ndjson', {
     tags: ['Analytics'],
-    summary: 'Export historical pipeline snapshots as newline-delimited JSON (NDJSON)',
-    responses: mediaResponse('200', 'NDJSON snapshot stream', 'application/x-ndjson'),
+    summary: 'Export historical pipeline snapshots as newline-delimited JSON (NDJSON) with cursor pagination and completeness headers',
+    params: [
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 50_000, default: 5000 }),
+      qParam('cursor', { type: 'string' }),
+    ],
+    responses: {
+      '200': {
+        description: 'NDJSON snapshot stream with pagination and completeness metadata headers',
+        headers: {
+          'X-Export-Row-Count': {
+            description: 'Exact number of NDJSON snapshot rows returned in this page',
+            schema: { type: 'integer', minimum: 0 },
+          },
+          'X-Export-Truncated': {
+            description: 'true when additional snapshot rows exist beyond this page',
+            schema: { type: 'string', enum: ['true', 'false'] },
+          },
+          'X-Export-Limit-Rows': {
+            description: 'Effective maximum row limit applied to this page (default 5000, max 50000)',
+            schema: { type: 'integer', minimum: 1, maximum: 50_000 },
+          },
+          'X-Export-Next-Cursor': {
+            description: 'Opaque pagination cursor to fetch the next page when X-Export-Truncated is true',
+            schema: { type: 'string' },
+          },
+        },
+        content: { 'application/x-ndjson': { schema: { type: 'string' } } },
+      },
+    },
+    errors: ['422'],
   });
   route('get', '/v1/audit/export.jsonl', {
     tags: ['Governance & RBAC'],
@@ -4155,10 +4185,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   });
   route('post', '/v1/mcp', {
     tags: ['MCP'],
-    summary: 'JSON-RPC 2.0 MCP endpoint (94 tools, 6 resources, 4 prompts)',
+    summary: 'JSON-RPC 2.0 MCP endpoint (2025-06-18 Streamable HTTP: 94 tools, 6 resources, 4 prompts, ping, and 202 notifications)',
     body: 'McpJsonRpcRequest',
-    response: 'McpRpcResponse',
-    errors: ['401', '403'],
+    responses: {
+      ...jsonResponse('200', 'JSON-RPC 2.0 response', 'McpRpcResponse'),
+      '202': { description: 'Accepted JSON-RPC 2.0 notification (empty body)' },
+    },
+    errors: ['400', '401', '403', '429'],
   });
 
   return {
@@ -4167,7 +4200,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       title: 'Archway CRM API',
       version: '2.7.0',
       summary:
-        'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS (95 tables) and Action Ledger approvals.',
+        'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS (96 tables) and Action Ledger approvals.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers:

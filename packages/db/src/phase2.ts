@@ -504,6 +504,396 @@ export class CrmPhase2Repository {
     );
   }
 
+  async beginOutboundMailboxSend(
+    ctx: ActorContext,
+    input: {
+      mailboxId: string;
+      idempotencyKey: string;
+      toEmail: string;
+      provider: string;
+      privacyTier: 'metadata_only' | 'subject_and_metadata' | 'full_content';
+      occurredAt?: string;
+    },
+  ): Promise<{
+    pendingEventId: string;
+    pendingExternalMessageId: string;
+    personId: string | null;
+    companyId: string | null;
+  }> {
+    const emailNorm = normalizeEmail(input.toEmail);
+    if (!emailNorm) {
+      throw new CrmDomainError(422, 'INVALID_EMAIL', `Invalid recipient email '${input.toEmail}'`);
+    }
+    const domain = normalizeDomain(emailNorm.split('@')[1] ?? '');
+    const pendingExternalMessageId = `pending:${input.idempotencyKey}`;
+    const uncertainExternalMessageId = `uncertain:${input.idempotencyKey}`;
+    const occurredAt = input.occurredAt ?? new Date().toISOString();
+
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      // Lock the mailbox row (matching ingestMailboxMessages) so concurrent sends,
+      // uncertain-state transitions, and sent-folder sync serialize cleanly.
+      await client.query(`SELECT id FROM public.crm_mailboxes WHERE id = $1 FOR UPDATE`, [input.mailboxId]);
+
+      const existing = await client.query<{ id: string; external_message_id: string }>(
+        `SELECT id, external_message_id
+         FROM public.crm_mailbox_sync_events
+         WHERE org_id = $1
+           AND mailbox_id = $2
+           AND external_message_id IN ($3, $4)
+         LIMIT 1`,
+        [ctx.orgId, input.mailboxId, pendingExternalMessageId, uncertainExternalMessageId],
+      );
+      if (existing.rows[0]) {
+        throw new CrmDomainError(
+          409,
+          'MAILBOX_SEND_DELIVERY_UNCERTAIN',
+          'A prior outbound send attempt with this idempotency_key is pending or has an uncertain delivery state. Reconcile the mailbox sent folder before retrying with a fresh idempotency_key.',
+          {
+            mailbox_id: input.mailboxId,
+            idempotency_key: input.idempotencyKey,
+            event_id: existing.rows[0].id,
+            external_message_id: existing.rows[0].external_message_id,
+            reconciliation_required: true,
+          },
+        );
+      }
+
+      const matchRes = await client.query<{
+        person_id: string | null;
+        person_company_id: string | null;
+        domain_company_id: string | null;
+      }>(
+        `SELECT
+           (SELECT id FROM public.crm_people
+            WHERE archived_at IS NULL AND primary_email_norm = $1 LIMIT 1) AS person_id,
+           (SELECT company_id FROM public.crm_people
+            WHERE archived_at IS NULL AND primary_email_norm = $1 LIMIT 1) AS person_company_id,
+           (SELECT id FROM public.crm_companies
+            WHERE archived_at IS NULL AND domain_norm = $2 LIMIT 1) AS domain_company_id`,
+        [emailNorm, domain],
+      );
+      const personId = matchRes.rows[0]?.person_id ?? null;
+      const companyId = matchRes.rows[0]?.person_company_id ?? matchRes.rows[0]?.domain_company_id ?? null;
+
+      const insertRes = await client.query<{ id: string }>(
+        `INSERT INTO public.crm_mailbox_sync_events
+           (org_id, mailbox_id, external_message_id, direction, counterparty_email_norm, person_id, company_id, activity_id, privacy_tier, occurred_at)
+         VALUES ($1, $2, $3, 'outbound', $4, $5, $6, NULL, $7, $8::timestamptz)
+         ON CONFLICT (org_id, mailbox_id, external_message_id) DO NOTHING
+         RETURNING id`,
+        [
+          ctx.orgId,
+          input.mailboxId,
+          pendingExternalMessageId,
+          emailNorm,
+          personId,
+          companyId,
+          input.privacyTier,
+          occurredAt,
+        ],
+      );
+      const inserted = insertRes.rows[0];
+      if (!inserted) {
+        throw new CrmDomainError(
+          409,
+          'MAILBOX_SEND_DELIVERY_UNCERTAIN',
+          'A concurrent outbound send attempt with this idempotency_key is already in progress. Reconcile before retrying.',
+          {
+            mailbox_id: input.mailboxId,
+            idempotency_key: input.idempotencyKey,
+            reconciliation_required: true,
+          },
+        );
+      }
+
+      await client.query(
+        `INSERT INTO public.crm_audit_events
+           (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json, occurred_at)
+         VALUES ($1, 'mailbox', $2::uuid, 'mailbox.send.pending', $3, $4, $5, $6::jsonb, $7::timestamptz)`,
+        [
+          ctx.orgId,
+          input.mailboxId,
+          ctx.sourceKind,
+          ctx.actorKind,
+          ctx.actorId,
+          JSON.stringify({
+            idempotency_key: input.idempotencyKey,
+            pending_event_id: inserted.id,
+            pending_external_message_id: pendingExternalMessageId,
+            provider: input.provider,
+            to_email: emailNorm,
+            status: 'pending_provider_acceptance',
+          }),
+          occurredAt,
+        ],
+      );
+
+      return {
+        pendingEventId: inserted.id,
+        pendingExternalMessageId,
+        personId,
+        companyId,
+      };
+    });
+  }
+
+  async cancelPendingOutboundMailboxSend(
+    ctx: ActorContext,
+    input: {
+      mailboxId: string;
+      pendingEventId: string;
+      pendingExternalMessageId: string;
+    },
+  ): Promise<boolean> {
+    const res = await withOrgWriteQuery(
+      this.pool,
+      ctx.orgId,
+      `DELETE FROM public.crm_mailbox_sync_events
+       WHERE org_id = $1
+         AND id = $2::uuid
+         AND mailbox_id = $3::uuid
+         AND external_message_id = $4`,
+      [ctx.orgId, input.pendingEventId, input.mailboxId, input.pendingExternalMessageId],
+    );
+    return (res.rowCount ?? 0) === 1;
+  }
+
+  async finalizeOutboundMailboxSend(
+    ctx: ActorContext,
+    input: {
+      mailboxId: string;
+      pendingEventId: string;
+      pendingExternalMessageId: string;
+      idempotencyKey: string;
+      provider: string;
+      deliveryStatus: string;
+      message: RedactedSyncMessageInput;
+    },
+  ): Promise<{ eventId: string; activityId: string | null }> {
+    const kernel = await initKernel();
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const mbRes = await client.query<{ email_address: string }>(
+        `SELECT email_address FROM public.crm_mailboxes WHERE id = $1 FOR UPDATE`,
+        [input.mailboxId],
+      );
+      const mailboxEmail = mbRes.rows[0]?.email_address ?? input.message.fromEmail;
+      const occurredAt = input.message.occurredAt ?? new Date().toISOString();
+
+      // If sent-folder sync already ingested this provider message ID before finalization,
+      // delete the pending placeholder and reuse the synced event/activity cleanly.
+      const alreadySynced = await client.query<{ id: string; activity_id: string | null }>(
+        `SELECT id, activity_id
+         FROM public.crm_mailbox_sync_events
+         WHERE org_id = $1 AND mailbox_id = $2 AND external_message_id = $3
+         LIMIT 1`,
+        [ctx.orgId, input.mailboxId, input.message.externalMessageId],
+      );
+      if (alreadySynced.rows[0] && alreadySynced.rows[0].id !== input.pendingEventId) {
+        await client.query(
+          `DELETE FROM public.crm_mailbox_sync_events
+           WHERE org_id = $1 AND id = $2::uuid AND mailbox_id = $3::uuid AND external_message_id = $4`,
+          [ctx.orgId, input.pendingEventId, input.mailboxId, input.pendingExternalMessageId],
+        );
+        await client.query(
+          `INSERT INTO public.crm_audit_events
+             (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json, occurred_at)
+           VALUES ($1, 'mailbox', $2::uuid, 'mailbox.send.completed', $3, $4, $5, $6::jsonb, $7::timestamptz)`,
+          [
+            ctx.orgId,
+            input.mailboxId,
+            ctx.sourceKind,
+            ctx.actorKind,
+            ctx.actorId,
+            JSON.stringify({
+              idempotency_key: input.idempotencyKey,
+              event_id: alreadySynced.rows[0].id,
+              activity_id: alreadySynced.rows[0].activity_id,
+              provider: input.provider,
+              external_message_id: input.message.externalMessageId,
+              delivery_status: input.deliveryStatus,
+              reconciled_with_sync: true,
+            }),
+            occurredAt,
+          ],
+        );
+        return {
+          eventId: alreadySynced.rows[0].id,
+          activityId: alreadySynced.rows[0].activity_id,
+        };
+      }
+
+      const pendingRes = await client.query<{
+        id: string;
+        person_id: string | null;
+        company_id: string | null;
+      }>(
+        `SELECT id, person_id, company_id
+         FROM public.crm_mailbox_sync_events
+         WHERE org_id = $1 AND id = $2::uuid AND mailbox_id = $3::uuid
+         LIMIT 1`,
+        [ctx.orgId, input.pendingEventId, input.mailboxId],
+      );
+      const pending = pendingRes.rows[0];
+      const personId = pending?.person_id ?? null;
+      const companyId = pending?.company_id ?? null;
+      const targetSlug = personId ? 'person' : companyId ? 'company' : null;
+      const targetId = personId ?? companyId ?? null;
+
+      let activityId: string | null = null;
+      if (targetSlug && targetId) {
+        const visibility =
+          input.message.visibilityLevel === 'subject_and_metadata'
+            ? 'subject_only'
+            : input.message.visibilityLevel;
+        const actRes = await client.query<{ id: string }>(
+          `INSERT INTO public.crm_activities
+             (org_id, object_slug, record_id, kind, summary, body_text, visibility_level, actor_kind, actor_id, occurred_at)
+           VALUES ($1, $2, $3::uuid, 'email', $4, $5, $6, 'sync', $7, $8::timestamptz)
+           RETURNING id`,
+          [
+            ctx.orgId,
+            targetSlug,
+            targetId,
+            input.message.summary,
+            input.message.bodyText,
+            visibility,
+            mailboxEmail,
+            occurredAt,
+          ],
+        );
+        activityId = actRes.rows[0]?.id ?? null;
+      }
+
+      const updRes = await client.query<{ id: string }>(
+        `UPDATE public.crm_mailbox_sync_events
+         SET external_message_id = $4,
+             activity_id = $5,
+             occurred_at = $6::timestamptz
+         WHERE org_id = $1
+           AND id = $2::uuid
+           AND mailbox_id = $3::uuid
+         RETURNING id`,
+        [
+          ctx.orgId,
+          input.pendingEventId,
+          input.mailboxId,
+          input.message.externalMessageId,
+          activityId,
+          occurredAt,
+        ],
+      );
+      const eventId = updRes.rows[0]?.id ?? input.pendingEventId;
+
+      if (personId) {
+        const actsRes = await client.query<{ kind: string; occurred_at: string }>(
+          `SELECT kind, occurred_at
+           FROM public.crm_activities
+           WHERE object_slug = 'person'
+             AND record_id = $1::uuid
+             AND kind IN ('email', 'meeting', 'call')
+           ORDER BY occurred_at DESC
+           LIMIT 50`,
+          [personId],
+        );
+        const nowMs = Date.now();
+        const score = kernel.scoreRelationship(
+          actsRes.rows.map((a) => ({
+            kind: a.kind === 'meeting' ? 'meeting_1on1' : 'email_reply',
+            days_ago: Math.max(0, Math.floor((nowMs - new Date(a.occurred_at).getTime()) / 86_400_000)),
+          })),
+        ).score;
+        await client.query(
+          `UPDATE public.crm_people
+           SET relationship_score = $2::smallint, last_contacted_at = now(), updated_at = now()
+           WHERE id = $1::uuid`,
+          [personId, score],
+        );
+      }
+
+      await client.query(
+        `INSERT INTO public.crm_audit_events
+           (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json, occurred_at)
+         VALUES ($1, 'mailbox', $2::uuid, 'mailbox.send.completed', $3, $4, $5, $6::jsonb, $7::timestamptz)`,
+        [
+          ctx.orgId,
+          input.mailboxId,
+          ctx.sourceKind,
+          ctx.actorKind,
+          ctx.actorId,
+          JSON.stringify({
+            idempotency_key: input.idempotencyKey,
+            event_id: eventId,
+            activity_id: activityId,
+            provider: input.provider,
+            external_message_id: input.message.externalMessageId,
+            delivery_status: input.deliveryStatus,
+          }),
+          occurredAt,
+        ],
+      );
+
+      return { eventId, activityId };
+    });
+  }
+
+  async recordUncertainOutboundMailboxSend(
+    ctx: ActorContext,
+    input: {
+      mailboxId: string;
+      pendingEventId: string;
+      pendingExternalMessageId: string;
+      idempotencyKey: string;
+      provider: string;
+      externalMessageId: string | null;
+      deliveryStatus: string | null;
+      toEmail: string;
+      errorMessage: string;
+    },
+  ): Promise<void> {
+    const uncertainExternalMessageId = `uncertain:${input.idempotencyKey}`;
+    await withOrgTx(this.pool, ctx.orgId, async (client) => {
+      await client.query(`SELECT id FROM public.crm_mailboxes WHERE id = $1 FOR UPDATE`, [input.mailboxId]);
+      await client.query(
+        `UPDATE public.crm_mailbox_sync_events
+         SET external_message_id = $4
+         WHERE org_id = $1
+           AND id = $2::uuid
+           AND mailbox_id = $3::uuid
+           AND external_message_id = $5`,
+        [
+          ctx.orgId,
+          input.pendingEventId,
+          input.mailboxId,
+          uncertainExternalMessageId,
+          input.pendingExternalMessageId,
+        ],
+      );
+      await client.query(
+        `INSERT INTO public.crm_audit_events
+           (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json, occurred_at)
+         VALUES ($1, 'mailbox', $2::uuid, 'mailbox.send.delivery_uncertain', $3, $4, $5, $6::jsonb, now())`,
+        [
+          ctx.orgId,
+          input.mailboxId,
+          ctx.sourceKind,
+          ctx.actorKind,
+          ctx.actorId,
+          JSON.stringify({
+            idempotency_key: input.idempotencyKey,
+            pending_event_id: input.pendingEventId,
+            uncertain_external_message_id: uncertainExternalMessageId,
+            provider: input.provider,
+            external_message_id: input.externalMessageId,
+            delivery_status: input.deliveryStatus,
+            to_email: normalizeEmail(input.toEmail) ?? input.toEmail,
+            error: input.errorMessage,
+            reconciliation_required: true,
+          }),
+        ],
+      );
+    });
+  }
+
   // =========================================================================
   // PUBLIC ASTRO PORTALS (SIGNED TOKENS, QUOTE ROOM, LEAD FORM, BOOKING)
   // =========================================================================

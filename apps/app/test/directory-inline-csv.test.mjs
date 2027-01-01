@@ -45,7 +45,7 @@ describe('buildFilteredDirectoryCsv', () => {
     assert.equal(csv, 'Owner,Deal\r\nbo,B\r\nal,A');
   });
 
-  it('writes money columns as dollars and never invents a value', () => {
+  it('writes money columns as dollars for display headers and exact integer cents for *_cents headers', () => {
     const csv = buildFilteredDirectoryCsv(
       'deal',
       [
@@ -59,6 +59,13 @@ describe('buildFilteredDirectoryCsv', () => {
       [{ key: 'amount_cents', label: 'Amount' }],
     );
     assert.deepEqual(csv.split('\r\n'), ['Amount', '48000.50', '12.00', '0.00', '-5.00', '', 'n/a']);
+
+    const centsCsv = buildFilteredDirectoryCsv(
+      'deal',
+      [{ amount_cents: 1234567 }, { amount_cents: 10000 }, { amount_cents: 0 }],
+      [{ key: 'amount_cents', label: 'amount_cents', money: true }],
+    );
+    assert.deepEqual(centsCsv.split('\r\n'), ['amount_cents', '1234567', '10000', '0']);
   });
 
   it('extracts custom values_json fields, including custom money', () => {

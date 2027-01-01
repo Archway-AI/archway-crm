@@ -561,4 +561,70 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     );
     assert.equal(badFmtRes.status, 400);
   });
+
+  it('R3 P0-1: apps/app normalizer preserves lossless integer *_cents round-trips and rejects fractional values in *_cents columns', () => {
+    assert.equal(normalizeCellValue('amount_cents', '1234567', 'amount_cents'), '1234567');
+    assert.equal(normalizeCellValue('arr_cents', '1234567', 'arr_cents'), '1234567');
+    assert.equal(normalizeCellValue('amount_cents', '12345.67', 'amount_cents'), '');
+    assert.equal(normalizeCellValue('arr_cents', '100.00', 'arr_cents'), '');
+
+    const badDeals = parsePreviewCsv('title,amount_cents\nCorrupt,12345.67\nGood,1234567');
+    const badDealMap = autoMapCsvHeaders(badDeals.headers, 'deal');
+    const badDealNorm = buildNormalizedCsv(badDeals, badDealMap, 'none');
+    assert.equal(badDealNorm.validRowCount, 1);
+    assert.equal(badDealNorm.invalidValueCount, 1);
+    assert.equal(badDealNorm.previewRows[0]?.title, 'Good');
+    assert.equal(badDealNorm.previewRows[0]?.amount_cents, '1234567');
+    assert.ok(
+      badDealNorm.warnings.some((w) => /Fractional value "12345\.67" is invalid for integer \*_cents column/.test(w)),
+      JSON.stringify(badDealNorm.warnings),
+    );
+
+    // Canonical exported CSVs for company & deal round-trip losslessly through apps/app normalizer + contracts parser
+    const exportedCo = parsePreviewCsv(
+      'id,name,domain_norm,industry,arr_cents,currency,lifecycle_stage,owner_id\nco-1,Roundtrip Co,roundtrip.example,SaaS,1234567,USD,customer,alice',
+    );
+    const coNorm = buildNormalizedCsv(exportedCo, autoMapCsvHeaders(exportedCo.headers, 'company'), 'domain_norm');
+    assert.equal(coNorm.warnings.length, 0, JSON.stringify(coNorm.warnings));
+    assert.equal(coNorm.validRowCount, 1);
+    assert.equal(coNorm.previewRows[0]?.arr_cents, '1234567');
+    const coServer = parseCsvRecords(coNorm.csvText, 'company');
+    assert.equal(coServer.rows[0]?.arr_cents, 1_234_567);
+
+    const exportedDeal = parsePreviewCsv(
+      'id,title,pipeline_slug,stage_slug,status,amount_cents,currency,close_date,owner_id\nd-1,Roundtrip Deal,sales,proposal,open,1234567,USD,2027-06-30,alice',
+    );
+    const dealNorm = buildNormalizedCsv(exportedDeal, autoMapCsvHeaders(exportedDeal.headers, 'deal'), 'none');
+    assert.equal(dealNorm.warnings.length, 0, JSON.stringify(dealNorm.warnings));
+    assert.equal(dealNorm.validRowCount, 1);
+    assert.equal(dealNorm.previewRows[0]?.amount_cents, '1234567');
+    const dealServer = parseCsvRecords(dealNorm.csvText, 'deal');
+    assert.equal(dealServer.rows[0]?.amount_cents, 1_234_567);
+  });
+
+  it('R3 P0-2: apps/app normalizer keeps explicit opt-out withdrawn under header punctuation collisions in both column orders and emits collision warning', () => {
+    const csvYesNo = [
+      'Record ID,Email,Opted out of email: News US,Opted out of email: News-US,Email Opt In',
+      '1,p@co.example,Yes,No,Yes',
+    ].join('\n');
+    const csvNoYes = [
+      'Record ID,Email,Opted out of email: News US,Opted out of email: News-US,Email Opt In',
+      '1,p@co.example,No,Yes,Yes',
+    ].join('\n');
+
+    for (const csv of [csvYesNo, csvNoYes]) {
+      const parsed = parsePreviewCsv(csv);
+      const mapping = autoMapCsvHeaders(parsed.headers, 'person');
+      const norm = buildNormalizedCsv(parsed, mapping, 'primary_email_norm');
+      assert.equal(norm.validRowCount, 1);
+      assert.equal(norm.suppressedCount, 1);
+      assert.equal(norm.previewRows[0]?.consent_state, 'withdrawn');
+      assert.ok(
+        norm.warnings.some((w) =>
+          w.includes('Normalized header collision: "Opted out of email: News US" and "Opted out of email: News-US"'),
+        ),
+        JSON.stringify(norm.warnings),
+      );
+    }
+  });
 });

@@ -890,4 +890,47 @@ describe('@archwayai/crm-mcp', () => {
     assert.equal(attempts[0].attempt.delivery_status, 'simulated');
     assert.equal(events.filter((e) => e.eventName === 'crm_quote_issued').length, 0);
   });
+
+  it('handles MCP 2025-06-18 ping requests and notifications/* without -32601 errors', async () => {
+    const runtime = {
+      repo: {},
+      mail: new SandboxMailTransport(),
+      mailFrom: 'quotes@archway.example',
+      replyToDomain: 'inbound.archway.example',
+      replySigningSecret: 'secret_1234567890',
+    };
+
+    const pingRes = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 'ping-1',
+      method: 'ping',
+    });
+    assert.deepEqual(pingRes, { jsonrpc: '2.0', id: 'ping-1', result: {} });
+
+    const initNotif = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      method: 'notifications/initialized',
+    });
+    assert.equal(initNotif, null);
+
+    const cancelNotif = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      method: 'notifications/cancelled',
+      params: { requestId: 'req-1', reason: 'timeout' },
+    });
+    assert.equal(cancelNotif, null);
+
+    const rootsNotif = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      method: 'notifications/roots/list_changed',
+    });
+    assert.equal(rootsNotif, null);
+
+    const initNotifWithId = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 77,
+      method: 'notifications/initialized',
+    });
+    assert.deepEqual(initNotifWithId, { jsonrpc: '2.0', id: 77, result: {} });
+  });
 });
