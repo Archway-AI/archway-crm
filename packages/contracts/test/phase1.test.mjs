@@ -152,3 +152,26 @@ test('parseCsvRecords places non-standard columns into custom_fields for standar
   const customObj = parseCsvRecords('Contract Code,Tier\nC-100,Enterprise', 'wholesale_contract');
   assert.deepEqual(customObj.rows[0], { contract_code: 'C-100', tier: 'Enterprise' });
 });
+
+test('parseCsvRecords merges two custom headers mapped to consent_state fail-closed', () => {
+  const csv = [
+    'Email,Flag A,Flag B',
+    'alice@example.com,withdrawn,granted',
+    'bob@example.com,granted,withdrawn',
+    'carol@example.com,unknown,granted',
+    'dan@example.com,unknown,unknown',
+  ].join('\n');
+  const parsed = parseCsvRecords(csv, 'person', {
+    'Flag A': 'consent_state',
+    'Flag B': 'consent_state',
+  });
+  assert.deepEqual(
+    parsed.rows.map((r) => [r.primary_email_norm, r.consent_state]),
+    [
+      ['alice@example.com', 'withdrawn'],
+      ['bob@example.com', 'withdrawn'],
+      ['carol@example.com', 'granted'],
+      ['dan@example.com', 'unknown'],
+    ],
+  );
+});

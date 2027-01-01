@@ -3,7 +3,7 @@ import {
   normalizeDomain as normalizeCanonicalDomain,
   normalizeEmail as normalizeCanonicalEmail,
   parseMoneyCentsDetailed,
-  resolveRowConsentState,
+  resolveConsentEntries,
   type MigrationNumberFormat,
 } from '@archwayai/crm-contracts';
 
@@ -733,7 +733,7 @@ export function normalizeCellValue(
   if (targetField === 'consent_state') {
     const headerSlug = sourceHeader ? normalizeHeaderSlug(sourceHeader) : 'consent_state';
     const colKey = isConsentImportColumn(headerSlug) ? headerSlug : 'consent_state';
-    return resolveRowConsentState({ [colKey]: trimmed }) ?? '';
+    return resolveConsentEntries([[colKey, trimmed]]) ?? '';
   }
   if (targetField === 'currency') {
     return trimmed.toUpperCase();
@@ -794,15 +794,15 @@ export function buildNormalizedCsv(
       obj[pair.target] = normalizeCellValue(pair.target, row[pair.idx] ?? '', pair.header, opts);
     }
     if (consentPairs.length > 0) {
-      const consentRow: Record<string, unknown> = {};
+      const consentEntries: Array<readonly [string, unknown]> = [];
       for (const pair of consentPairs) {
         const rawCell = (row[pair.idx] ?? '').trim();
         if (!rawCell) continue;
         const headerSlug = normalizeHeaderSlug(pair.header);
         const colKey = isConsentImportColumn(headerSlug) ? headerSlug : 'consent_state';
-        consentRow[colKey] = rawCell;
+        consentEntries.push([colKey, rawCell]);
       }
-      const resolvedConsent = resolveRowConsentState(consentRow);
+      const resolvedConsent = resolveConsentEntries(consentEntries);
       obj.consent_state = resolvedConsent ?? '';
       if (resolvedConsent === 'withdrawn') suppressedCount += 1;
     }

@@ -535,4 +535,206 @@ describe('Astra 6.3 R2 P0-2..P0-5: generic deal import, money/partial-update saf
     assert.equal(linkedDeal.custom_fields.associated_company_ids, undefined);
     assert.equal(linkedDeal.custom_fields.associated_contact_ids, undefined);
   });
+
+  it('R2 audit regressions: same-batch keyed domain/email move + unkeyed old key (both CSV orders), multiple_external_id_matches collision guard, and single-record upsertByUniqueField withdrawn side effects', async () => {
+    const ctx = { ...baseCtx, orgId: 'org_r2_audit_regressions' };
+    const b2bPack = JSON.parse(
+      readFileSync(new URL('../../../packs/b2b-core.crm.json', import.meta.url), 'utf8'),
+    );
+    await repo.applyConfigPack(ctx, b2bPack, { dryRun: false });
+
+    // 1. Same-batch keyed domain move (old.test -> new.test) + unkeyed row on freed old.test (keyed first, AND unkeyed first)
+    await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      companiesCsv: [
+        'Record ID,Company Name,Company Domain Name',
+        'co_move_1,Alpha Old,old1.test',
+        'co_move_2,Beta Old,old2.test',
+      ].join('\n'),
+      peopleCsv: [
+        'Record ID,First Name,Last Name,Work Email',
+        'pe_move_1,Alice,One,old1@acme.test',
+        'pe_move_2,Bob,Two,old2@acme.test',
+      ].join('\n'),
+    });
+
+    const initialCos = (await repo.queryRecords(ctx, 'company', { limit: 10 })).rows;
+    const coMove1 = initialCos.find((c) => c.external_refs?.hubspot_id === 'co_move_1');
+    const coMove2 = initialCos.find((c) => c.external_refs?.hubspot_id === 'co_move_2');
+    assert.ok(coMove1 && coMove2);
+
+    const initialPeople = (await repo.queryRecords(ctx, 'person', { limit: 10 })).rows;
+    const peMove1 = initialPeople.find((p) => p.custom_fields?.external_refs?.hubspot_id === 'pe_move_1');
+    const peMove2 = initialPeople.find((p) => p.custom_fields?.external_refs?.hubspot_id === 'pe_move_2');
+    assert.ok(peMove1 && peMove2);
+
+    const sameBatchMoveCompaniesCsv = [
+      'Record ID,Company Name,Company Domain Name',
+      // Keyed first, then unkeyed on freed old1.test
+      'co_move_1,Alpha New,new1.test',
+      ',Unkeyed Occupant One,old1.test',
+      // Unkeyed first on freed old2.test, then keyed moving co_move_2 to new2.test
+      ',Unkeyed Occupant Two,old2.test',
+      'co_move_2,Beta New,new2.test',
+    ].join('\n');
+    const sameBatchMovePeopleCsv = [
+      'Record ID,First Name,Last Name,Work Email',
+      // Keyed first, then unkeyed on freed old1@acme.test
+      'pe_move_1,Alice,Moved,new1@acme.test',
+      ',New,OccupantOne,old1@acme.test',
+      // Unkeyed first on freed old2@acme.test, then keyed moving pe_move_2 to new2@acme.test
+      ',New,OccupantTwo,old2@acme.test',
+      'pe_move_2,Bob,Moved,new2@acme.test',
+    ].join('\n');
+
+    const drySameBatch = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      dryRun: true,
+      companiesCsv: sameBatchMoveCompaniesCsv,
+      peopleCsv: sameBatchMovePeopleCsv,
+    });
+    assert.deepEqual(drySameBatch.would_update, { companies: 2, people: 2, deals: 0 });
+    assert.deepEqual(drySameBatch.would_create, { companies: 2, people: 2, deals: 0 });
+    assert.equal(drySameBatch.conflicts.length, 0);
+
+    const liveSameBatch = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      companiesCsv: sameBatchMoveCompaniesCsv,
+      peopleCsv: sameBatchMovePeopleCsv,
+    });
+    assert.equal(liveSameBatch.updated.companies, 2);
+    assert.equal(liveSameBatch.created.companies, 2);
+    assert.equal(liveSameBatch.updated.people, 2);
+    assert.equal(liveSameBatch.created.people, 2);
+    assert.equal(liveSameBatch.conflicts.length, 0);
+
+    const co1After = (await repo.getRecord(ctx, 'company', coMove1.id)).record;
+    const co2After = (await repo.getRecord(ctx, 'company', coMove2.id)).record;
+    assert.equal(co1After.domain_norm, 'new1.test');
+    assert.equal(co1After.name, 'Alpha New');
+    assert.equal(co2After.domain_norm, 'new2.test');
+    assert.equal(co2After.name, 'Beta New');
+
+    const allCosAfter = (await repo.queryRecords(ctx, 'company', { limit: 20 })).rows;
+    assert.equal(allCosAfter.length, 4);
+    const freedCo1 = allCosAfter.find((c) => c.domain_norm === 'old1.test');
+    const freedCo2 = allCosAfter.find((c) => c.domain_norm === 'old2.test');
+    assert.ok(freedCo1 && freedCo1.id !== coMove1.id);
+    assert.equal(freedCo1.name, 'Unkeyed Occupant One');
+    assert.ok(freedCo2 && freedCo2.id !== coMove2.id);
+    assert.equal(freedCo2.name, 'Unkeyed Occupant Two');
+
+    const pe1After = (await repo.getRecord(ctx, 'person', peMove1.id)).record;
+    const pe2After = (await repo.getRecord(ctx, 'person', peMove2.id)).record;
+    assert.equal(pe1After.primary_email_norm, 'new1@acme.test');
+    assert.equal(pe1After.last_name, 'Moved');
+    assert.equal(pe2After.primary_email_norm, 'new2@acme.test');
+    assert.equal(pe2After.last_name, 'Moved');
+
+    const allPeopleAfter = (await repo.queryRecords(ctx, 'person', { limit: 20 })).rows;
+    assert.equal(allPeopleAfter.length, 4);
+    const freedPe1 = allPeopleAfter.find((p) => p.primary_email_norm === 'old1@acme.test');
+    const freedPe2 = allPeopleAfter.find((p) => p.primary_email_norm === 'old2@acme.test');
+    assert.ok(freedPe1 && freedPe1.id !== peMove1.id);
+    assert.equal(freedPe1.last_name, 'OccupantOne');
+    assert.ok(freedPe2 && freedPe2.id !== peMove2.id);
+    assert.equal(freedPe2.last_name, 'OccupantTwo');
+
+    // 2. multiple_external_id_matches with confirm_ambiguous_matches=true where incoming domain/email collides with extMatches[1]:
+    // MUST NOT crash with PostgreSQL 23505 — MUST report explicit identity_conflict and skip!
+    const dupCoA = await repo.createRecord(ctx, 'company', {
+      name: 'Dup Ext A',
+      domain_norm: 'dupa.test',
+    });
+    const dupCoB = await repo.createRecord(ctx, 'company', {
+      name: 'Dup Ext B',
+      domain_norm: 'dupb.test',
+    });
+    const dupPeA = await repo.createRecord(ctx, 'person', {
+      first_name: 'DupA',
+      primary_email_norm: 'dupa@acme.test',
+    });
+    const dupPeB = await repo.createRecord(ctx, 'person', {
+      first_name: 'DupB',
+      primary_email_norm: 'dupb@acme.test',
+    });
+    await withOrgTx(appPool, ctx.orgId, async (client) => {
+      await client.query(
+        `UPDATE public.crm_companies SET external_refs = '{"hubspot_id":"dup_co_ext"}'::jsonb WHERE id = ANY($1::uuid[])`,
+        [[dupCoA.id, dupCoB.id]],
+      );
+      await client.query(
+        `UPDATE public.crm_people SET custom_fields = jsonb_set(custom_fields, '{external_refs}', '{"hubspot_id":"dup_pe_ext"}'::jsonb) WHERE id = ANY($1::uuid[])`,
+        [[dupPeA.id, dupPeB.id]],
+      );
+    });
+
+    const multiCollision = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      confirmAmbiguousMatches: true,
+      companiesCsv: 'Record ID,Company Name,Company Domain Name\ndup_co_ext,Renamed Co,dupb.test',
+      peopleCsv: 'Record ID,First Name,Work Email\ndup_pe_ext,Renamed Pe,dupb@acme.test',
+    });
+    assert.equal(multiCollision.imported.companies, 0);
+    assert.equal(multiCollision.imported.people, 0);
+    const coMultiConflict = multiCollision.conflicts.find((c) => c.object === 'company');
+    const peMultiConflict = multiCollision.conflicts.find((c) => c.object === 'person');
+    assert.ok(coMultiConflict && peMultiConflict);
+    assert.equal(coMultiConflict.reason, 'identity_conflict');
+    assert.equal(coMultiConflict.action, 'skipped');
+    assert.equal(peMultiConflict.reason, 'identity_conflict');
+    assert.equal(peMultiConflict.action, 'skipped');
+    assert.ok(multiCollision.warnings.some((w) => w.includes('dup_co_ext') && w.includes('dupb.test')));
+    assert.ok(multiCollision.warnings.some((w) => w.includes('dup_pe_ext') && w.includes('dupb@acme.test')));
+    // Original records remain completely untouched
+    assert.equal((await repo.getRecord(ctx, 'company', dupCoA.id)).record.domain_norm, 'dupa.test');
+    assert.equal((await repo.getRecord(ctx, 'company', dupCoB.id)).record.domain_norm, 'dupb.test');
+    assert.equal((await repo.getRecord(ctx, 'person', dupPeA.id)).record.primary_email_norm, 'dupa@acme.test');
+    assert.equal((await repo.getRecord(ctx, 'person', dupPeB.id)).record.primary_email_norm, 'dupb@acme.test');
+
+    // 3. Single-record upsertByUniqueField transitioning a person to 'withdrawn' stops active cadences and expires pending reply proposals
+    const singlePerson = await repo.createRecord(ctx, 'person', {
+      first_name: 'Clara',
+      last_name: 'Single',
+      primary_email_norm: 'clara@single-upsert.test',
+      consent_state: 'granted',
+    });
+    const { singleRunId, singlePropId } = await withOrgTx(appPool, ctx.orgId, async (client) => {
+      const mb = await client.query(
+        `INSERT INTO public.crm_mailboxes (org_id, owner_id, provider, email_address, status, daily_send_cap)
+         VALUES ($1, 'admin_r2', 'gmail', 'single-rep@vendor.test', 'active', 50)
+         RETURNING id`,
+        [ctx.orgId],
+      );
+      const run = await client.query(
+        `INSERT INTO public.crm_cadence_runs
+           (org_id, cadence_slug, mailbox_id, person_id, status, current_step, steps_json, next_run_at, started_by)
+         VALUES ($1, 'single_upsert_seq', $2, $3, 'active', 0, $4::jsonb, now(), 'admin_r2')
+         RETURNING id`,
+        [ctx.orgId, mb.rows[0].id, singlePerson.id, JSON.stringify([{ delay_hours: 0, subject: 'Hi', body_text: 'Hello' }])],
+      );
+      const prop = await client.query(
+        `INSERT INTO public.crm_agent_proposals
+           (org_id, kind, intent, risk, confidence_bps, object_slug, record_id, person_id, headline, rationale, payload_json, status)
+         VALUES ($1, 'reply_response', 'follow_up', 'standard', 8000, 'person', $2, $2, 'Follow up', 'Pending', '{"from_email":"clara@single-upsert.test"}'::jsonb, 'pending')
+         RETURNING id`,
+        [ctx.orgId, singlePerson.id],
+      );
+      return { singleRunId: run.rows[0].id, singlePropId: prop.rows[0].id };
+    });
+
+    const singleUpsertRes = await repo.upsertByUniqueField(ctx, 'person', 'primary_email_norm', 'clara@single-upsert.test', {
+      consent_state: 'withdrawn',
+    });
+    assert.equal(singleUpsertRes.action, 'updated');
+    assert.equal(singleUpsertRes.record.consent_state, 'withdrawn');
+
+    const singleEffects = await withOrgTx(appPool, ctx.orgId, async (client) => {
+      const run = await client.query(`SELECT status, stopped_reason FROM public.crm_cadence_runs WHERE id = $1`, [singleRunId]);
+      const prop = await client.query(`SELECT status FROM public.crm_agent_proposals WHERE id = $1`, [singlePropId]);
+      return { run: run.rows[0], prop: prop.rows[0] };
+    });
+    assert.equal(singleEffects.run.status, 'stopped_consent');
+    assert.equal(singleEffects.prop.status, 'expired');
+  });
 });

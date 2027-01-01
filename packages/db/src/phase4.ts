@@ -683,7 +683,7 @@ export class CrmPhase4Repository {
             for (const g of group) {
               if (g.idx === keyed.idx) continue;
               if (confirmAmbiguous) {
-                keyed.item = mergeCompany(keyed.item, g.item);
+                keyed.item = mergeCompany(g.item, keyed.item);
                 preparedCompanies[keyed.idx] = keyed.item;
                 skippedBatchCoIndices.add(g.idx);
               } else {
@@ -711,26 +711,67 @@ export class CrmPhase4Repository {
 
         const stageCoUpdate = (existing: ExistingCompanyRow, company: PreparedCompany) => {
           const prev = coUpdatesById.get(existing.id);
+          const merged = !prev
+            ? company
+            : prev.company.ext_id && !company.ext_id
+              ? mergeCompany(company, prev.company)
+              : mergeCompany(prev.company, company);
           coUpdatesById.set(existing.id, {
             existing,
-            company: prev ? mergeCompany(prev.company, company) : company,
+            company: merged,
           });
-          const effectiveDomain = company.domain_norm ?? existing.domain_norm;
+          const effectiveDomain = merged.domain_norm ?? existing.domain_norm;
           if (effectiveDomain) {
             claimedDomainTargets.set(effectiveDomain.toLowerCase(), existing.id);
             companyIdByDomain.set(effectiveDomain.toLowerCase(), existing.id);
           }
-          if (existing.domain_norm && !company.domain_norm) {
-            companyIdByDomain.set(existing.domain_norm.toLowerCase(), existing.id);
-          }
           companyIdByName.set(existing.name.toLowerCase(), existing.id);
-          if (company.name) companyIdByName.set(company.name.toLowerCase(), existing.id);
+          if (merged.name) companyIdByName.set(merged.name.toLowerCase(), existing.id);
           if (existing.ext_id) companyIdByExtId.set(existing.ext_id, existing.id);
-          if (company.ext_id) companyIdByExtId.set(company.ext_id, existing.id);
+          if (merged.ext_id) companyIdByExtId.set(merged.ext_id, existing.id);
         };
 
+        const companyMovedOffDomain = (row: ExistingCompanyRow): boolean => {
+          const staged = coUpdatesById.get(row.id);
+          if (!staged) return false;
+          const oldDom = row.domain_norm?.toLowerCase() ?? null;
+          const nextDom = staged.company.domain_norm?.toLowerCase() ?? oldDom;
+          return Boolean(oldDom && nextDom && nextDom !== oldDom);
+        };
+
+        const findCompanyDomainCollision = (target: ExistingCompanyRow, incomingDomain: string | null) => {
+          if (!incomingDomain) return null;
+          const domOwner = existingByDomain.get(incomingDomain);
+          const claimedBy = claimedDomainTargets.get(incomingDomain);
+          if ((domOwner && domOwner.id !== target.id) || (claimedBy && claimedBy !== target.id)) {
+            return {
+              domOwner: domOwner && domOwner.id !== target.id ? domOwner : undefined,
+              claimedBy: claimedBy && claimedBy !== target.id ? claimedBy : undefined,
+            };
+          }
+          return null;
+        };
+
+        // Process existing-keyed rows first, then new-keyed rows, then unkeyed rows so same-batch
+        // domain moves via authoritative external ID are visible before resolving freed domains.
+        const orderedCoIndices: number[] = [];
         for (let idx = 0; idx < preparedCompanies.length; idx++) {
           if (skippedBatchCoIndices.has(idx)) continue;
+          const item = preparedCompanies[idx]!;
+          if (item.ext_id && (existingByExtId.get(item.ext_id)?.length ?? 0) > 0) orderedCoIndices.push(idx);
+        }
+        for (let idx = 0; idx < preparedCompanies.length; idx++) {
+          if (skippedBatchCoIndices.has(idx)) continue;
+          const item = preparedCompanies[idx]!;
+          if (item.ext_id && (existingByExtId.get(item.ext_id)?.length ?? 0) === 0) orderedCoIndices.push(idx);
+        }
+        for (let idx = 0; idx < preparedCompanies.length; idx++) {
+          if (skippedBatchCoIndices.has(idx)) continue;
+          const item = preparedCompanies[idx]!;
+          if (!item.ext_id) orderedCoIndices.push(idx);
+        }
+
+        for (const idx of orderedCoIndices) {
           const c = preparedCompanies[idx]!;
 
           // 1. Authoritative external ID matching ALWAYS runs BEFORE domain/name matching
@@ -738,34 +779,76 @@ export class CrmPhase4Repository {
             const extMatches = existingByExtId.get(c.ext_id) ?? [];
             if (extMatches.length === 1) {
               const existing = extMatches[0]!;
-              if (c.domain_norm && c.domain_norm !== existing.domain_norm?.toLowerCase()) {
-                const domOwner = existingByDomain.get(c.domain_norm);
-                const claimedBy = claimedDomainTargets.get(c.domain_norm);
-                if ((domOwner && domOwner.id !== existing.id) || (claimedBy && claimedBy !== existing.id)) {
-                  conflicts.push({
-                    object: 'company',
-                    reason: 'identity_conflict',
-                    incoming_name: c.name ?? undefined,
-                    incoming_domain: c.domain_norm,
-                    incoming_external_id: c.ext_id,
-                    matched_ids: [existing.id, ...(domOwner && domOwner.id !== existing.id ? [domOwner.id] : [])],
-                    existing_external_ids: [
-                      ...collectExternalIds(existing.external_refs, existing.ext_id),
-                      ...(domOwner ? collectExternalIds(domOwner.external_refs, domOwner.ext_id) : []),
-                    ],
-                    action: 'skipped',
-                  });
-                  warnings.push(
-                    `${input.source}: identity conflict — company external ID "${c.ext_id}" cannot update domain to "${c.domain_norm}" because another company already owns that domain (skipped)`,
-                  );
-                  continue;
-                }
+              const collision = findCompanyDomainCollision(existing, c.domain_norm);
+              if (collision) {
+                conflicts.push({
+                  object: 'company',
+                  reason: 'identity_conflict',
+                  incoming_name: c.name ?? undefined,
+                  incoming_domain: c.domain_norm ?? undefined,
+                  incoming_external_id: c.ext_id,
+                  matched_ids: [existing.id, ...(collision.domOwner ? [collision.domOwner.id] : [])],
+                  existing_external_ids: [
+                    ...collectExternalIds(existing.external_refs, existing.ext_id),
+                    ...(collision.domOwner ? collectExternalIds(collision.domOwner.external_refs, collision.domOwner.ext_id) : []),
+                  ],
+                  action: 'skipped',
+                });
+                warnings.push(
+                  `${input.source}: identity conflict — company external ID "${c.ext_id}" cannot update domain to "${c.domain_norm}" because another company already owns that domain (skipped)`,
+                );
+                continue;
               }
               stageCoUpdate(existing, c);
               continue;
             }
             if (extMatches.length > 1) {
-              const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
+              if (!confirmAmbiguous) {
+                conflicts.push({
+                  object: 'company',
+                  reason: 'multiple_external_id_matches',
+                  incoming_name: c.name ?? undefined,
+                  incoming_domain: c.domain_norm ?? undefined,
+                  incoming_external_id: c.ext_id,
+                  matched_ids: extMatches.map((r) => r.id),
+                  existing_external_ids: extMatches.map((r) => r.ext_id).filter((v): v is string => Boolean(v)),
+                  action: 'skipped',
+                });
+                warnings.push(
+                  `${input.source}: company external ID "${c.ext_id}" matched ${extMatches.length} existing companies (skipped)`,
+                );
+                continue;
+              }
+              const target = extMatches[0]!;
+              const collision = findCompanyDomainCollision(target, c.domain_norm);
+              if (collision) {
+                conflicts.push({
+                  object: 'company',
+                  reason: 'identity_conflict',
+                  incoming_name: c.name ?? undefined,
+                  incoming_domain: c.domain_norm ?? undefined,
+                  incoming_external_id: c.ext_id,
+                  matched_ids: [
+                    ...new Set([
+                      ...extMatches.map((r) => r.id),
+                      ...(collision.domOwner ? [collision.domOwner.id] : []),
+                    ]),
+                  ],
+                  existing_external_ids: [
+                    ...new Set([
+                      ...extMatches.flatMap((r) => collectExternalIds(r.external_refs, r.ext_id)),
+                      ...(collision.domOwner
+                        ? collectExternalIds(collision.domOwner.external_refs, collision.domOwner.ext_id)
+                        : []),
+                    ]),
+                  ],
+                  action: 'skipped',
+                });
+                warnings.push(
+                  `${input.source}: identity conflict — company external ID "${c.ext_id}" matched ${extMatches.length} existing companies and cannot update target company to domain "${c.domain_norm}" because another company already owns or claimed that domain (skipped)`,
+                );
+                continue;
+              }
               conflicts.push({
                 object: 'company',
                 reason: 'multiple_external_id_matches',
@@ -774,18 +857,19 @@ export class CrmPhase4Repository {
                 incoming_external_id: c.ext_id,
                 matched_ids: extMatches.map((r) => r.id),
                 existing_external_ids: extMatches.map((r) => r.ext_id).filter((v): v is string => Boolean(v)),
-                action,
+                action: 'updated_confirmed',
               });
               warnings.push(
-                `${input.source}: company external ID "${c.ext_id}" matched ${extMatches.length} existing companies (${action})`,
+                `${input.source}: company external ID "${c.ext_id}" matched ${extMatches.length} existing companies (updated_confirmed)`,
               );
-              if (confirmAmbiguous) stageCoUpdate(extMatches[0]!, c);
+              stageCoUpdate(target, c);
               continue;
             }
 
             // Incoming ext_id does NOT match any existing ext_id in PostgreSQL
             if (c.domain_norm) {
-              const byDom = existingByDomain.get(c.domain_norm);
+              const rawByDom = existingByDomain.get(c.domain_norm);
+              const byDom = rawByDom && !companyMovedOffDomain(rawByDom) ? rawByDom : undefined;
               if (byDom) {
                 if (byDom.ext_id && byDom.ext_id !== c.ext_id) {
                   // NEVER silently overwrite ID 1 with ID 2
@@ -805,7 +889,8 @@ export class CrmPhase4Repository {
                   continue;
                 }
                 if (hasAnyExternalId(byDom.external_refs, byDom.ext_id)) {
-                  const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
+                  const collision = confirmAmbiguous ? findCompanyDomainCollision(byDom, c.domain_norm) : null;
+                  const action = confirmAmbiguous && !collision ? 'updated_confirmed' : 'skipped';
                   conflicts.push({
                     object: 'company',
                     reason: 'identity_conflict',
@@ -819,7 +904,24 @@ export class CrmPhase4Repository {
                   warnings.push(
                     `${input.source}: identity conflict — incoming company external ID "${c.ext_id}" collides with existing externally-keyed company "${byDom.name}" on domain "${c.domain_norm}" (${action})`,
                   );
-                  if (confirmAmbiguous) stageCoUpdate(byDom, c);
+                  if (action === 'updated_confirmed') stageCoUpdate(byDom, c);
+                  continue;
+                }
+                const collision = findCompanyDomainCollision(byDom, c.domain_norm);
+                if (collision) {
+                  conflicts.push({
+                    object: 'company',
+                    reason: 'identity_conflict',
+                    incoming_name: c.name ?? undefined,
+                    incoming_domain: c.domain_norm,
+                    incoming_external_id: c.ext_id,
+                    matched_ids: [byDom.id],
+                    existing_external_ids: [c.ext_id],
+                    action: 'skipped',
+                  });
+                  warnings.push(
+                    `${input.source}: identity conflict — domain "${c.domain_norm}" already claimed in this batch for external ID "${c.ext_id}" (skipped)`,
+                  );
                   continue;
                 }
                 // Existing company has no external_refs yet: adopt and attach ext_id
@@ -857,12 +959,43 @@ export class CrmPhase4Repository {
 
           // 2. Unkeyed incoming company (no ext_id): match by domain, else by unkeyed lowercase name
           if (c.domain_norm) {
-            const byDom = existingByDomain.get(c.domain_norm);
+            const rawByDom = existingByDomain.get(c.domain_norm);
+            const byDom = rawByDom && !companyMovedOffDomain(rawByDom) ? rawByDom : undefined;
             if (byDom) {
+              const stagedByKey = coUpdatesById.get(byDom.id);
+              if (stagedByKey?.company.ext_id) {
+                const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
+                conflicts.push({
+                  object: 'company',
+                  reason: 'existing_has_external_id',
+                  incoming_name: c.name ?? undefined,
+                  incoming_domain: c.domain_norm,
+                  matched_ids: [byDom.id],
+                  existing_external_ids: collectExternalIds(byDom.external_refs, stagedByKey.company.ext_id),
+                  action,
+                });
+                warnings.push(
+                  `${input.source}: unkeyed company row "${c.name ?? c.domain_norm}" matched externally-keyed company "${stagedByKey.company.ext_id}" updated in the same batch (${action})`,
+                );
+                if (confirmAmbiguous) stageCoUpdate(byDom, c);
+                continue;
+              }
               stageCoUpdate(byDom, c);
               continue;
             }
             if (claimedDomainTargets.has(c.domain_norm)) {
+              conflicts.push({
+                object: 'company',
+                reason: 'identity_conflict',
+                incoming_name: c.name ?? undefined,
+                incoming_domain: c.domain_norm,
+                matched_ids: [],
+                existing_external_ids: [],
+                action: 'skipped',
+              });
+              warnings.push(
+                `${input.source}: identity conflict — unkeyed company row "${c.name ?? c.domain_norm}" collides with domain "${c.domain_norm}" already claimed in this batch (skipped)`,
+              );
               continue;
             }
             claimedDomainTargets.set(c.domain_norm, `insert:dom:${c.domain_norm}`);
@@ -1354,7 +1487,7 @@ export class CrmPhase4Repository {
             for (const g of group) {
               if (g.idx === keyed.idx) continue;
               if (confirmAmbiguous) {
-                keyed.item = mergePerson(keyed.item, g.item);
+                keyed.item = mergePerson(g.item, keyed.item);
                 peopleRows[keyed.idx] = keyed.item;
                 skippedBatchPersonIndices.add(g.idx);
               } else {
@@ -1393,7 +1526,11 @@ export class CrmPhase4Repository {
 
         const stagePersonUpdate = (existing: ExistingPersonRow, p: PreparedPerson) => {
           const prevStaged = peopleUpdatesById.get(existing.id);
-          const mergedP = prevStaged ? mergePerson(prevStaged.person, p) : p;
+          const mergedP = !prevStaged
+            ? p
+            : prevStaged.person.ext_id && !p.ext_id
+              ? mergePerson(p, prevStaged.person)
+              : mergePerson(prevStaged.person, p);
           let effectiveConsent: MigrationConsentState = existing.consent_state;
           let nextConsentParam: MigrationConsentState | null = null;
           if (existing.consent_state === 'withdrawn') {
@@ -1427,8 +1564,47 @@ export class CrmPhase4Repository {
           });
         };
 
+        const personMovedOffEmail = (row: ExistingPersonRow): boolean => {
+          const staged = peopleUpdatesById.get(row.id);
+          if (!staged) return false;
+          const oldEmail = row.primary_email_norm?.toLowerCase() ?? null;
+          const nextEmail = staged.person.primary_email_norm?.toLowerCase() ?? oldEmail;
+          return Boolean(oldEmail && nextEmail && nextEmail !== oldEmail);
+        };
+
+        const findPersonEmailCollision = (target: ExistingPersonRow, incomingEmail: string | null) => {
+          if (!incomingEmail) return null;
+          const emailOwner = existingPersonByEmail.get(incomingEmail);
+          const claimedBy = claimedEmailTargets.get(incomingEmail);
+          if ((emailOwner && emailOwner.id !== target.id) || (claimedBy && claimedBy !== target.id)) {
+            return {
+              emailOwner: emailOwner && emailOwner.id !== target.id ? emailOwner : undefined,
+              claimedBy: claimedBy && claimedBy !== target.id ? claimedBy : undefined,
+            };
+          }
+          return null;
+        };
+
+        // Process existing-keyed rows first, then new-keyed rows, then unkeyed rows so same-batch
+        // email moves via authoritative external ID are visible before resolving freed emails.
+        const orderedPersonIndices: number[] = [];
         for (let idx = 0; idx < peopleRows.length; idx++) {
           if (skippedBatchPersonIndices.has(idx)) continue;
+          const item = peopleRows[idx]!;
+          if (item.ext_id && (existingPersonByExtId.get(item.ext_id)?.length ?? 0) > 0) orderedPersonIndices.push(idx);
+        }
+        for (let idx = 0; idx < peopleRows.length; idx++) {
+          if (skippedBatchPersonIndices.has(idx)) continue;
+          const item = peopleRows[idx]!;
+          if (item.ext_id && (existingPersonByExtId.get(item.ext_id)?.length ?? 0) === 0) orderedPersonIndices.push(idx);
+        }
+        for (let idx = 0; idx < peopleRows.length; idx++) {
+          if (skippedBatchPersonIndices.has(idx)) continue;
+          const item = peopleRows[idx]!;
+          if (!item.ext_id) orderedPersonIndices.push(idx);
+        }
+
+        for (const idx of orderedPersonIndices) {
           const p = peopleRows[idx]!;
 
           // 1. Authoritative external ID match BEFORE email match
@@ -1436,33 +1612,75 @@ export class CrmPhase4Repository {
             const extMatches = existingPersonByExtId.get(p.ext_id) ?? [];
             if (extMatches.length === 1) {
               const existing = extMatches[0]!;
-              if (p.primary_email_norm && p.primary_email_norm !== existing.primary_email_norm?.toLowerCase()) {
-                const emailOwner = existingPersonByEmail.get(p.primary_email_norm);
-                const claimedBy = claimedEmailTargets.get(p.primary_email_norm);
-                if ((emailOwner && emailOwner.id !== existing.id) || (claimedBy && claimedBy !== existing.id)) {
-                  conflicts.push({
-                    object: 'person',
-                    reason: 'identity_conflict',
-                    incoming_email: p.primary_email_norm,
-                    incoming_external_id: p.ext_id,
-                    matched_ids: [existing.id, ...(emailOwner && emailOwner.id !== existing.id ? [emailOwner.id] : [])],
-                    existing_external_ids: [
-                      ...collectExternalIds(existing.external_refs, existing.ext_id),
-                      ...(emailOwner ? collectExternalIds(emailOwner.external_refs, emailOwner.ext_id) : []),
-                    ],
-                    action: 'skipped',
-                  });
-                  warnings.push(
-                    `${input.source}: identity conflict — contact external ID "${p.ext_id}" cannot update email to "${p.primary_email_norm}" because another contact already owns that email (skipped)`,
-                  );
-                  continue;
-                }
+              const collision = findPersonEmailCollision(existing, p.primary_email_norm);
+              if (collision) {
+                conflicts.push({
+                  object: 'person',
+                  reason: 'identity_conflict',
+                  incoming_email: p.primary_email_norm ?? undefined,
+                  incoming_external_id: p.ext_id,
+                  matched_ids: [existing.id, ...(collision.emailOwner ? [collision.emailOwner.id] : [])],
+                  existing_external_ids: [
+                    ...collectExternalIds(existing.external_refs, existing.ext_id),
+                    ...(collision.emailOwner
+                      ? collectExternalIds(collision.emailOwner.external_refs, collision.emailOwner.ext_id)
+                      : []),
+                  ],
+                  action: 'skipped',
+                });
+                warnings.push(
+                  `${input.source}: identity conflict — contact external ID "${p.ext_id}" cannot update email to "${p.primary_email_norm}" because another contact already owns that email (skipped)`,
+                );
+                continue;
               }
               stagePersonUpdate(existing, p);
               continue;
             }
             if (extMatches.length > 1) {
-              const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
+              if (!confirmAmbiguous) {
+                conflicts.push({
+                  object: 'person',
+                  reason: 'multiple_external_id_matches',
+                  incoming_email: p.primary_email_norm ?? undefined,
+                  incoming_external_id: p.ext_id,
+                  matched_ids: extMatches.map((r) => r.id),
+                  existing_external_ids: extMatches.map((r) => r.ext_id).filter((v): v is string => Boolean(v)),
+                  action: 'skipped',
+                });
+                warnings.push(
+                  `${input.source}: contact external ID "${p.ext_id}" matched ${extMatches.length} existing contacts (skipped)`,
+                );
+                continue;
+              }
+              const target = extMatches[0]!;
+              const collision = findPersonEmailCollision(target, p.primary_email_norm);
+              if (collision) {
+                conflicts.push({
+                  object: 'person',
+                  reason: 'identity_conflict',
+                  incoming_email: p.primary_email_norm ?? undefined,
+                  incoming_external_id: p.ext_id,
+                  matched_ids: [
+                    ...new Set([
+                      ...extMatches.map((r) => r.id),
+                      ...(collision.emailOwner ? [collision.emailOwner.id] : []),
+                    ]),
+                  ],
+                  existing_external_ids: [
+                    ...new Set([
+                      ...extMatches.flatMap((r) => collectExternalIds(r.external_refs, r.ext_id)),
+                      ...(collision.emailOwner
+                        ? collectExternalIds(collision.emailOwner.external_refs, collision.emailOwner.ext_id)
+                        : []),
+                    ]),
+                  ],
+                  action: 'skipped',
+                });
+                warnings.push(
+                  `${input.source}: identity conflict — contact external ID "${p.ext_id}" matched ${extMatches.length} existing contacts and cannot update target contact to email "${p.primary_email_norm}" because another contact already owns or claimed that email (skipped)`,
+                );
+                continue;
+              }
               conflicts.push({
                 object: 'person',
                 reason: 'multiple_external_id_matches',
@@ -1470,18 +1688,19 @@ export class CrmPhase4Repository {
                 incoming_external_id: p.ext_id,
                 matched_ids: extMatches.map((r) => r.id),
                 existing_external_ids: extMatches.map((r) => r.ext_id).filter((v): v is string => Boolean(v)),
-                action,
+                action: 'updated_confirmed',
               });
               warnings.push(
-                `${input.source}: contact external ID "${p.ext_id}" matched ${extMatches.length} existing contacts (${action})`,
+                `${input.source}: contact external ID "${p.ext_id}" matched ${extMatches.length} existing contacts (updated_confirmed)`,
               );
-              if (confirmAmbiguous) stagePersonUpdate(extMatches[0]!, p);
+              stagePersonUpdate(target, p);
               continue;
             }
 
             // Incoming ext_id not found in DB yet: check email collision
             if (p.primary_email_norm) {
-              const byEmail = existingPersonByEmail.get(p.primary_email_norm);
+              const rawByEmail = existingPersonByEmail.get(p.primary_email_norm);
+              const byEmail = rawByEmail && !personMovedOffEmail(rawByEmail) ? rawByEmail : undefined;
               if (byEmail) {
                 if (byEmail.ext_id && byEmail.ext_id !== p.ext_id) {
                   // NEVER silently merge ID 2 into ID 1
@@ -1500,7 +1719,8 @@ export class CrmPhase4Repository {
                   continue;
                 }
                 if (hasAnyExternalId(byEmail.external_refs, byEmail.ext_id)) {
-                  const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
+                  const collision = confirmAmbiguous ? findPersonEmailCollision(byEmail, p.primary_email_norm) : null;
+                  const action = confirmAmbiguous && !collision ? 'updated_confirmed' : 'skipped';
                   conflicts.push({
                     object: 'person',
                     reason: 'identity_conflict',
@@ -1513,7 +1733,23 @@ export class CrmPhase4Repository {
                   warnings.push(
                     `${input.source}: identity conflict — incoming contact external ID "${p.ext_id}" collides with existing externally-keyed contact "${p.primary_email_norm}" (${action})`,
                   );
-                  if (confirmAmbiguous) stagePersonUpdate(byEmail, p);
+                  if (action === 'updated_confirmed') stagePersonUpdate(byEmail, p);
+                  continue;
+                }
+                const collision = findPersonEmailCollision(byEmail, p.primary_email_norm);
+                if (collision) {
+                  conflicts.push({
+                    object: 'person',
+                    reason: 'identity_conflict',
+                    incoming_email: p.primary_email_norm,
+                    incoming_external_id: p.ext_id,
+                    matched_ids: [byEmail.id],
+                    existing_external_ids: [p.ext_id],
+                    action: 'skipped',
+                  });
+                  warnings.push(
+                    `${input.source}: identity conflict — email "${p.primary_email_norm}" already claimed in this batch for external ID "${p.ext_id}" (skipped)`,
+                  );
                   continue;
                 }
                 stagePersonUpdate(byEmail, p);
@@ -1548,11 +1784,42 @@ export class CrmPhase4Repository {
 
           // 2. Unkeyed contact (no ext_id): match by primary_email_norm
           if (!p.primary_email_norm) continue;
-          const existing = existingPersonByEmail.get(p.primary_email_norm);
+          const rawExisting = existingPersonByEmail.get(p.primary_email_norm);
+          const existing = rawExisting && !personMovedOffEmail(rawExisting) ? rawExisting : undefined;
           if (existing) {
+            const stagedByKey = peopleUpdatesById.get(existing.id);
+            if (stagedByKey?.person.ext_id) {
+              const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
+              conflicts.push({
+                object: 'person',
+                reason: 'existing_has_external_id',
+                incoming_email: p.primary_email_norm,
+                matched_ids: [existing.id],
+                existing_external_ids: collectExternalIds(existing.external_refs, stagedByKey.person.ext_id),
+                action,
+              });
+              warnings.push(
+                `${input.source}: unkeyed contact "${p.primary_email_norm}" matched externally-keyed contact "${stagedByKey.person.ext_id}" updated in the same batch (${action})`,
+              );
+              if (confirmAmbiguous) stagePersonUpdate(existing, p);
+              continue;
+            }
             stagePersonUpdate(existing, p);
           } else {
-            if (claimedEmailTargets.has(p.primary_email_norm)) continue;
+            if (claimedEmailTargets.has(p.primary_email_norm)) {
+              conflicts.push({
+                object: 'person',
+                reason: 'identity_conflict',
+                incoming_email: p.primary_email_norm,
+                matched_ids: [],
+                existing_external_ids: [],
+                action: 'skipped',
+              });
+              warnings.push(
+                `${input.source}: identity conflict — unkeyed contact "${p.primary_email_norm}" collides with email already claimed in this batch (skipped)`,
+              );
+              continue;
+            }
             claimedEmailTargets.set(p.primary_email_norm, `insert:email:${p.primary_email_norm}`);
             const effectiveConsent: MigrationConsentState = p.consent_state ?? 'unknown';
             peopleToInsert.push({ person: p, effectiveConsent });

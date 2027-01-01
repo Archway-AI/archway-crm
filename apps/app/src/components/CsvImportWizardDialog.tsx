@@ -716,7 +716,7 @@ export function CsvImportWizardDialog({
                   <div className="crm-figures" aria-label="Server migration dry-run plan">
                     <span>Will create<strong>{presetWouldCreate}</strong>{plural}</span>
                     <span>Will update<strong>{presetWouldUpdate}</strong>{plural}</span>
-                    <span>Skipped / conflicts<strong>{dryRunPlan.conflicts.length || presetSkippedRows}</strong>{dryRunPlan.conflicts.length ? `${dryRunPlan.conflicts.length} conflict(s)` : undefined}</span>
+                    <span>Skipped / conflicts<strong>{Math.max(dryRunPlan.conflicts.length, presetSkippedRows)}</strong>{dryRunPlan.conflicts.length ? `${dryRunPlan.conflicts.length} conflict(s)` : undefined}</span>
                     <span>Suppressed contacts<strong>{dryRunPlan.suppressedContacts}</strong>{dryRunPlan.suppressedContacts > 0 ? 'Opt-out enforced' : 'None'}</span>
                   </div>
                   {presetCurrencyTotals.length > 0 && (

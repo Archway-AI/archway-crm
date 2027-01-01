@@ -219,7 +219,7 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
       }
     });
 
-    await t.test('batch imports keep a withdrawal when later rows only change contact details', async () => {
+    await t.test('batch imports keep a withdrawal sticky while allowing non-withdrawn contacts to upgrade', async () => {
       const address = 'import@choices.example';
       const batch = records => api('POST', 'objects/person/batch/upsert', { uniqueField: 'email', records });
       const { results } = await batch([{ email: address, consent_state: 'withdrawn' }]);
@@ -228,9 +228,20 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
       await batch([{ email: address, first_name: 'Fran' }]);
       assert.equal((await read('person', id)).consent_state, 'withdrawn');
       await batch([{ email: address, consent_state: 'granted' }]);
-      assert.equal((await read('person', id)).consent_state, 'granted');
+      assert.equal((await read('person', id)).consent_state, 'withdrawn');
       await batch([{ email: address, consent_state: 'withdrawn' }, { email: address.toUpperCase(), consent_state: 'unknown' }]);
       assert.equal((await read('person', id)).consent_state, 'withdrawn');
+
+      const upgradeAddress = 'upgrade@choices.example';
+      const { results: freshResults } = await batch([{ email: upgradeAddress, first_name: 'Sam' }]);
+      const freshId = freshResults[0].id;
+      assert.equal((await read('person', freshId)).consent_state, 'unknown');
+      await batch([{ email: upgradeAddress, consent_state: 'granted' }]);
+      assert.equal((await read('person', freshId)).consent_state, 'granted');
+      await batch([{ email: upgradeAddress, consent_state: 'withdrawn' }]);
+      assert.equal((await read('person', freshId)).consent_state, 'withdrawn');
+      await batch([{ email: upgradeAddress, consent_state: 'granted' }]);
+      assert.equal((await read('person', freshId)).consent_state, 'withdrawn');
     });
 
     await t.test('CSV import keeps an opt-out when the next row has no decision', async () => {

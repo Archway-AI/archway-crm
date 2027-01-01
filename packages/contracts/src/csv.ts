@@ -1,7 +1,7 @@
 import {
   isConsentImportColumn,
   parseMoneyCentsDetailed,
-  resolveRowConsentState,
+  resolveConsentEntries,
 } from './importers.js';
 
 export interface ParsedCsvResult {
@@ -245,14 +245,14 @@ export function parseCsvRecords(
     const cells = matrix[i]!;
     const rec: Record<string, unknown> = {};
     const customFields: Record<string, unknown> = {};
-    const rawConsentRow: Record<string, unknown> = {};
+    const rawConsentEntries: Array<readonly [string, unknown]> = [];
     for (let c = 0; c < mappedHeaders.length; c++) {
       const targetField = mappedHeaders[c]!;
       const rawHeader = normalizeHeader(rawHeaders[c] ?? '');
       const rawCell = cells[c] ?? '';
       if (!isRawImport && objectSlug === 'person' && (isConsentImportColumn(rawHeader) || targetField === 'consent_state')) {
         if (rawCell !== '') {
-          rawConsentRow[isConsentImportColumn(rawHeader) ? rawHeader : 'consent_state'] = rawCell;
+          rawConsentEntries.push([isConsentImportColumn(rawHeader) ? rawHeader : 'consent_state', rawCell]);
         }
         continue;
       }
@@ -292,11 +292,11 @@ export function parseCsvRecords(
         rec[targetField] = val;
       }
     }
-    if (!isRawImport && objectSlug === 'person' && Object.keys(rawConsentRow).length > 0) {
-      const resolvedConsent = resolveRowConsentState(rawConsentRow, 'csv', String(rec.primary_email_norm ?? 'contact'));
+    if (!isRawImport && objectSlug === 'person' && rawConsentEntries.length > 0) {
+      const resolvedConsent = resolveConsentEntries(rawConsentEntries, 'csv', String(rec.primary_email_norm ?? 'contact'));
       if (resolvedConsent) {
         rec.consent_state = resolvedConsent;
-      } else if (rawConsentRow.consent_state === 'unknown') {
+      } else if (rawConsentEntries.some(([k, v]) => k === 'consent_state' && String(v).trim().toLowerCase() === 'unknown')) {
         rec.consent_state = 'unknown';
       }
     }

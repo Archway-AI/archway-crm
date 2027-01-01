@@ -653,8 +653,8 @@ function normalizeConsentToken(raw: string): string {
   return raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
 }
 
-export function resolveRowConsentState(
-  row: Record<string, unknown>,
+export function resolveConsentEntries(
+  entries: ReadonlyArray<readonly [string, unknown]>,
   source: string = 'csv',
   email: string = 'contact',
   warnings: string[] = [],
@@ -662,7 +662,7 @@ export function resolveRowConsentState(
   let sawWithdrawn = false;
   let sawGranted = false;
 
-  for (const [col, raw] of Object.entries(row)) {
+  for (const [col, raw] of entries) {
     if (raw === undefined || raw === null) continue;
     const rawStr = String(raw).trim();
     if (!rawStr) continue;
@@ -717,6 +717,15 @@ export function resolveRowConsentState(
   if (sawWithdrawn) return 'withdrawn';
   if (sawGranted) return 'granted';
   return undefined;
+}
+
+export function resolveRowConsentState(
+  row: Record<string, unknown>,
+  source: string = 'csv',
+  email: string = 'contact',
+  warnings: string[] = [],
+): MigrationConsentState | undefined {
+  return resolveConsentEntries(Object.entries(row), source, email, warnings);
 }
 
 function parseAssociationIds(raw: string): string[] {

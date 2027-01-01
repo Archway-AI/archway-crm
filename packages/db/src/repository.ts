@@ -2125,9 +2125,15 @@ export class CrmRepository {
           stickyConsentRevise,
           beforeUpdateMatch,
         );
+        if (record.consent_state === 'withdrawn') {
+          await this.enforceWithdrawnConsentSideEffectsTx(client, ctx.orgId, [String(record.id)]);
+        }
         return { action: 'updated', record };
       }
       const record = await this.createRecordTx(client, ctx, 'person', { ...data, primary_email_norm: norm });
+      if (record.consent_state === 'withdrawn') {
+        await this.enforceWithdrawnConsentSideEffectsTx(client, ctx.orgId, [String(record.id)]);
+      }
       return { action: 'created', record };
     }
 
@@ -2231,6 +2237,29 @@ export class CrmRepository {
     }
 
     throw new CrmDomainError(422, 'UNSUPPORTED_UPSERT_FIELD', `Cannot upsert '${objectSlug}' by '${uniqueField}'`);
+  }
+
+  private async enforceWithdrawnConsentSideEffectsTx(
+    client: PoolClient,
+    orgId: string,
+    withdrawnIds: string[],
+  ): Promise<void> {
+    if (withdrawnIds.length === 0) return;
+    await client.query(
+      `UPDATE public.crm_agent_proposals
+       SET status = 'expired', updated_at = now()
+       WHERE org_id = $1 AND person_id = ANY($2::uuid[]) AND status = 'pending'
+         AND (kind = 'reply_response' OR payload_json ? 'from_email')`,
+      [orgId, withdrawnIds],
+    );
+    await client.query(
+      `UPDATE public.crm_cadence_runs
+       SET status = 'stopped_consent',
+           stopped_reason = 'bulk_import_opt_out',
+           updated_at = now()
+       WHERE person_id = ANY($1::uuid[]) AND status = 'active'`,
+      [withdrawnIds],
+    );
   }
 
   private async updateMatchTx(
@@ -2425,21 +2454,7 @@ export class CrmRepository {
 
     const withdrawnIds = res.rows.filter((r) => r.consent_state === 'withdrawn').map((r) => r.id);
     if (withdrawnIds.length > 0) {
-      await client.query(
-        `UPDATE public.crm_agent_proposals
-         SET status = 'expired', updated_at = now()
-         WHERE org_id = $1 AND person_id = ANY($2::uuid[]) AND status = 'pending'
-           AND (kind = 'reply_response' OR payload_json ? 'from_email')`,
-        [ctx.orgId, withdrawnIds],
-      );
-      await client.query(
-        `UPDATE public.crm_cadence_runs
-         SET status = 'stopped_consent',
-             stopped_reason = 'bulk_import_opt_out',
-             updated_at = now()
-         WHERE person_id = ANY($1::uuid[]) AND status = 'active'`,
-        [withdrawnIds],
-      );
+      await this.enforceWithdrawnConsentSideEffectsTx(client, ctx.orgId, withdrawnIds);
     }
 
     await client.query(

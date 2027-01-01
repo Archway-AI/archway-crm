@@ -24,7 +24,9 @@ import {
 
 registerAppTsxLoader();
 const require = createRequire(import.meta.url);
+const { NextRequest } = require('next/server');
 const { CsvImportWizardDialog } = require('../src/components/CsvImportWizardDialog.tsx');
+const crmProxy = require('../src/app/api/crm/[...path]/route.ts');
 
 describe('Wave L CSV quick-import parser and auto-mapper', () => {
   it('exposes a unified source registry covering Generic, HubSpot, Salesforce, Folk, Attio, and Apollo', () => {
@@ -368,5 +370,195 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     assert.equal(plan.suppressedContacts, 1);
     assert.deepEqual(formatCurrencyTotals(plan.totalDealAmountByCurrency), ['EUR 1,234.56', 'USD 5,000.00']);
     assert.deepEqual(plan.warnings, ['hubspot: identity conflict']);
+  });
+
+  it('merges two custom headers mapped to consent_state fail-closed in buildNormalizedCsv', () => {
+    const parsed = parsePreviewCsv(
+      [
+        'Email,Flag A,Flag B',
+        'alice@example.com,withdrawn,granted',
+        'bob@example.com,granted,withdrawn',
+        'carol@example.com,unknown,granted',
+        'dan@example.com,opted_out,subscribed',
+      ].join('\n'),
+    );
+    const mapping = {
+      Email: 'primary_email_norm',
+      'Flag A': 'consent_state',
+      'Flag B': 'consent_state',
+    };
+    const norm = buildNormalizedCsv(parsed, mapping, 'primary_email_norm');
+    assert.equal(norm.validRowCount, 4);
+    assert.equal(norm.suppressedCount, 3);
+    assert.deepEqual(
+      norm.previewRows.map((r) => [r.primary_email_norm, r.consent_state]),
+      [
+        ['alice@example.com', 'withdrawn'],
+        ['bob@example.com', 'withdrawn'],
+        ['carol@example.com', 'granted'],
+        ['dan@example.com', 'withdrawn'],
+      ],
+    );
+  });
+
+  it('preview-mode POST /api/crm/bulk/csv/chunked accepts Generic Deal unique_field=none and partial company CSV updates', async (t) => {
+    const prevApiUrl = process.env.CRM_API_URL;
+    const prevPreview = process.env.ARCHWAY_PREVIEW_MODE;
+    t.after(() => {
+      if (prevApiUrl === undefined) delete process.env.CRM_API_URL;
+      else process.env.CRM_API_URL = prevApiUrl;
+      if (prevPreview === undefined) delete process.env.ARCHWAY_PREVIEW_MODE;
+      else process.env.ARCHWAY_PREVIEW_MODE = prevPreview;
+    });
+    delete process.env.CRM_API_URL;
+    process.env.ARCHWAY_PREVIEW_MODE = '1';
+
+    // (a) Bundled Generic Deal sample with unique_field='none'
+    const dealSample = getSampleCsvForImport('deal', 'generic');
+    const dealRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/bulk/csv/chunked', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: 'deal',
+          unique_field: 'none',
+          csv_text: dealSample,
+        }),
+      }),
+      { params: Promise.resolve({ path: ['bulk', 'csv', 'chunked'] }) },
+    );
+    assert.equal(dealRes.status, 200);
+    const dealJson = await dealRes.json();
+    assert.equal(dealJson.ok, true);
+    assert.equal(dealJson.previewMode, true);
+    assert.equal(dealJson.totalRows, 2);
+    assert.equal(dealJson.processedRows, 2);
+    assert.equal(dealJson.failedRows, 0);
+
+    // Missing deal title under unique_field='none' must still be rejected cleanly
+    const badDealRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/bulk/csv/chunked', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: 'deal',
+          unique_field: 'none',
+          csv_text: 'Deal Name,Amount\n,$1000\nValid Deal,$2000',
+        }),
+      }),
+      { params: Promise.resolve({ path: ['bulk', 'csv', 'chunked'] }) },
+    );
+    const badDealJson = await badDealRes.json();
+    assert.equal(badDealJson.processedRows, 1);
+    assert.equal(badDealJson.failedRows, 1);
+    assert.match(badDealJson.errorCsv, /Missing deal title/);
+
+    // (b) Partial company CSV (domain_norm present, name omitted) must NOT fail with Missing company name
+    const partialCoRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/bulk/csv/chunked', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: 'company',
+          unique_field: 'domain_norm',
+          csv_text: 'domain_norm,industry\nacme.test,SaaS',
+        }),
+      }),
+      { params: Promise.resolve({ path: ['bulk', 'csv', 'chunked'] }) },
+    );
+    assert.equal(partialCoRes.status, 200);
+    const partialCoJson = await partialCoRes.json();
+    assert.equal(partialCoJson.ok, true);
+    assert.equal(partialCoJson.totalRows, 1);
+    assert.equal(partialCoJson.processedRows, 1);
+    assert.equal(partialCoJson.failedRows, 0);
+  });
+
+  it('preview-mode POST /api/crm/import/migrate honors number_format=eu and returns full server-compatible dry_run plan', async (t) => {
+    const prevApiUrl = process.env.CRM_API_URL;
+    const prevPreview = process.env.ARCHWAY_PREVIEW_MODE;
+    t.after(() => {
+      if (prevApiUrl === undefined) delete process.env.CRM_API_URL;
+      else process.env.CRM_API_URL = prevApiUrl;
+      if (prevPreview === undefined) delete process.env.ARCHWAY_PREVIEW_MODE;
+      else process.env.ARCHWAY_PREVIEW_MODE = prevPreview;
+    });
+    delete process.env.CRM_API_URL;
+    process.env.ARCHWAY_PREVIEW_MODE = '1';
+
+    // (a) number_format='eu' with 1.234 resolves as 123400 cents (EUR) with zero ambiguity warnings
+    const euRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/import/migrate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          source: 'hubspot',
+          dry_run: true,
+          number_format: 'eu',
+          deals_csv: 'Record ID,Deal Name,Deal Stage,Amount,Currency\nhs_eu_1,Berlin Rollout,Proposal,1.234,EUR',
+        }),
+      }),
+      { params: Promise.resolve({ path: ['import', 'migrate'] }) },
+    );
+    assert.equal(euRes.status, 200);
+    const euJson = await euRes.json();
+    assert.equal(euJson.ok, true);
+    assert.equal(euJson.previewMode, true);
+    assert.equal(euJson.dry_run, true);
+    assert.deepEqual(euJson.warnings, []);
+    assert.equal(euJson.total_deal_amount_by_currency.EUR, 123_400);
+    assert.deepEqual(euJson.would_create, { companies: 0, people: 0, deals: 1 });
+    assert.deepEqual(euJson.would_update, { companies: 0, people: 0, deals: 0 });
+    assert.deepEqual(euJson.conflicts, []);
+
+    // (b) dry_run=true on an opted-out HubSpot contact + EUR deal parses cleanly through parseMigrationDryRunPlan
+    const comboRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/import/migrate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          source: 'hubspot',
+          dry_run: true,
+          number_format: 'eu',
+          people_csv:
+            'Record ID,First Name,Last Name,Email,Opted out of email\nhs_opt_1,Lukas,Weber,lukas@berlin.test,TRUE',
+          deals_csv:
+            'Record ID,Deal Name,Deal Stage,Amount,Currency\nhs_eu_2,Munich Expansion,Proposal,€1.234,EUR',
+        }),
+      }),
+      { params: Promise.resolve({ path: ['import', 'migrate'] }) },
+    );
+    assert.equal(comboRes.status, 200);
+    const comboJson = await comboRes.json();
+    assert.equal(comboJson.ok, true);
+    assert.equal(comboJson.dry_run, true);
+    assert.ok(comboJson.suppressed_contacts >= 1);
+    assert.ok(comboJson.total_deal_amount_by_currency.EUR > 0);
+    assert.equal(comboJson.total_deal_amount_by_currency.EUR, 123_400);
+    assert.deepEqual(comboJson.would_create, { companies: 0, people: 1, deals: 1 });
+    assert.deepEqual(comboJson.warnings, []);
+
+    const parsedPlan = parseMigrationDryRunPlan(comboJson, 'hubspot');
+    assert.ok(parsedPlan);
+    assert.equal(parsedPlan.suppressedContacts, 1);
+    assert.equal(parsedPlan.totalDealAmountByCurrency.EUR, 123_400);
+    assert.deepEqual(parsedPlan.wouldCreate, { companies: 0, people: 1, deals: 1 });
+    assert.deepEqual(parsedPlan.warnings, []);
+
+    // Rejects invalid number_format cleanly
+    const badFmtRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/import/migrate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          source: 'hubspot',
+          dry_run: true,
+          number_format: 'bogus',
+          deals_csv: 'Deal Name,Amount\nTest,100',
+        }),
+      }),
+      { params: Promise.resolve({ path: ['import', 'migrate'] }) },
+    );
+    assert.equal(badFmtRes.status, 400);
   });
 });
