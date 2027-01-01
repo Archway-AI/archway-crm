@@ -547,7 +547,7 @@ export function getPreviewWarrants(nowMs = Date.now()): LocalWarrantRecord[] {
       action_id: 'act_local_6f72675f64656d6f_000000000000000000000002',
       action: 'crm.issue_quote',
       target: 'quote:01944444-5000-7000-8000-000000000001',
-      subject: 'org:org_demo',
+      subject: `deal:${dealId}`,
       input_digest_sha256: '4a1f9c08e2b7d31490ab67cd5512ef3490ab12cd34ef567890abcdef12345678',
       status: 'consumed',
       requested_by: 'agent:sales-follow-up',

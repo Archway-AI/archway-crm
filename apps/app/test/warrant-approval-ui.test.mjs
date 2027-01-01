@@ -42,8 +42,10 @@ const {
   parseWarrantReceipt,
   parseWarrantTargetLink,
   resolveEffectiveWarrantStatus,
+  resolveFocusedWarrantRefreshId,
 } = require('../src/components/WarrantApprovalPanel.tsx');
 const { GovernanceView } = require('../src/components/GovernanceView.tsx');
+const { standalonePostSignInPath } = require('../src/lib/sign-in.ts');
 const {
   fetchPendingWarrants,
   fetchWarrantByActionId,
@@ -97,14 +99,31 @@ describe('warrant domain helpers', () => {
     assert.match(describeWarrantAction('crm.record.merge').label, /Merge CRM records/);
     assert.match(describeWarrantAction('crm.merge_records').label, /Merge CRM records/);
     assert.match(describeWarrantAction('crm.email.send').label, /Send external email/);
+    assert.equal(describeWarrantAction('crm.send.cadence_email').label, 'Send cadence email');
+    assert.equal(describeWarrantAction('crm.send.cadence_email').riskLabel, 'External send');
   });
 
-  it('builds clickable /records/... links for deal, quote, company, and person UUID targets only', () => {
+  it('links deal, company, and person UUID targets directly and routes quote targets to their parent deal or plain text', () => {
     const deal = parseWarrantTargetLink('deal:01944444-3000-7000-8000-000000000001');
     assert.equal(deal.href, '/records/deal/01944444-3000-7000-8000-000000000001');
 
-    const quote = parseWarrantTargetLink('quote:01944444-5000-7000-8000-000000000001');
-    assert.equal(quote.href, '/records/quote/01944444-5000-7000-8000-000000000001');
+    const quoteWithoutDeal = parseWarrantTargetLink('quote:01944444-5000-7000-8000-000000000001');
+    assert.equal(quoteWithoutDeal.href, null);
+    assert.equal(quoteWithoutDeal.objectSlug, null);
+
+    const quoteWithOrgSubject = parseWarrantTargetLink(
+      'quote:01944444-5000-7000-8000-000000000001',
+      'org:org_demo',
+    );
+    assert.equal(quoteWithOrgSubject.href, null);
+
+    const quoteWithDealSubject = parseWarrantTargetLink(
+      'quote:01944444-5000-7000-8000-000000000001',
+      'deal:01944444-3000-7000-8000-000000000001',
+    );
+    assert.equal(quoteWithDealSubject.href, '/records/deal/01944444-3000-7000-8000-000000000001');
+    assert.equal(quoteWithDealSubject.objectSlug, 'deal');
+    assert.match(quoteWithDealSubject.label, /deal/i);
 
     const company = parseWarrantTargetLink('company:01944444-1000-7000-8000-000000000001');
     assert.equal(company.href, '/records/company/01944444-1000-7000-8000-000000000001');
@@ -114,6 +133,50 @@ describe('warrant domain helpers', () => {
 
     const nonRecord = parseWarrantTargetLink('field:deal.margin_pct');
     assert.equal(nonRecord.href, null);
+  });
+
+  it('tracks promoted queue warrants on inbox refresh and preserves warrant deep links across standalone sign-in', () => {
+    assert.equal(
+      resolveFocusedWarrantRefreshId({ action_id: 'act_local_promoted' }, undefined),
+      'act_local_promoted',
+    );
+    assert.equal(
+      resolveFocusedWarrantRefreshId({ action_id: 'act_local_promoted' }, 'act_local_url'),
+      'act_local_promoted',
+    );
+    assert.equal(resolveFocusedWarrantRefreshId(null, 'act_local_url'), 'act_local_url');
+    assert.equal(resolveFocusedWarrantRefreshId(null, undefined), null);
+
+    // In-place standalone sign-in gate on /governance?warrant=... preserves full path + query
+    assert.equal(
+      standalonePostSignInPath('/governance', '?warrant=act_local_123'),
+      '/governance?warrant=act_local_123',
+    );
+    assert.equal(
+      standalonePostSignInPath('/governance', '?warrant=act_local_123&_rsc=transient'),
+      '/governance?warrant=act_local_123',
+    );
+
+    // /sign-in honors safe relative ?next= targets and rejects unsafe or loop targets
+    assert.equal(standalonePostSignInPath('/sign-in', ''), '/today');
+    assert.equal(
+      standalonePostSignInPath('/sign-in', '?next=%2Fgovernance%3Fwarrant%3Dact_local_123'),
+      '/governance?warrant=act_local_123',
+    );
+    for (const unsafe of [
+      '//evil.example/phish',
+      'https://evil.example/phish',
+      '/%2f/evil.example',
+      '/api/crm/warrants/pending',
+      '/sign-in',
+      '/sign-in?next=/today',
+    ]) {
+      assert.equal(
+        standalonePostSignInPath('/sign-in', `?next=${encodeURIComponent(unsafe)}`),
+        '/today',
+        `expected unsafe next=${unsafe} to fall back to /today`,
+      );
+    }
   });
 
   it('detects expired pending and approved warrants and parses execution receipts', () => {
@@ -250,6 +313,74 @@ describe('WarrantApprovalPanel and GovernanceView deep-link rendering', () => {
     );
     assert.match(unauthHtml, /Administrator sign-in required/);
     assert.doesNotMatch(unauthHtml, />Approve<\/button>/);
+  });
+
+  it('keeps WarrantApprovalPanel in one stable GovernanceView tree slot when initialWarrants transitions from 1 to 0', () => {
+    const w = sampleWarrant();
+    const renderGovernance = (initialWarrants, warrantMode) =>
+      withSearch('', () =>
+        renderToStaticMarkup(
+          createElement(GovernanceView, {
+            section: 'agents',
+            initialData: { ok: true, principals: [] },
+            initialWarrants,
+            warrantMode,
+            initialNowMs: Date.parse('2027-01-01T10:05:00.000Z'),
+          }),
+        ),
+      );
+
+    for (const warrantMode of ['local', undefined]) {
+      const withOne = renderGovernance([w], warrantMode);
+      const withZero = renderGovernance([], warrantMode);
+
+      for (const [label, html] of [
+        ['1 pending warrant', withOne],
+        ['0 pending warrants', withZero],
+      ]) {
+        const inboxMatches = html.match(/aria-label="Standalone warrant approvals"/g) ?? [];
+        assert.equal(inboxMatches.length, 1, `${label} (mode=${String(warrantMode)}) should render inbox once`);
+        const newAgentIdx = html.indexOf('New agent');
+        const inboxIdx = html.indexOf('aria-label="Standalone warrant approvals"');
+        const agentsCopyIdx = html.indexOf('Open an agent to pause it in CRM.');
+        const autonomyIdx = html.indexOf('How far each may go');
+        assert.ok(newAgentIdx !== -1 && inboxIdx !== -1 && agentsCopyIdx !== -1 && autonomyIdx !== -1);
+        assert.ok(
+          newAgentIdx < inboxIdx && inboxIdx < agentsCopyIdx && agentsCopyIdx < autonomyIdx,
+          `${label} (mode=${String(warrantMode)}) must keep WarrantApprovalPanel in the same JSX position`,
+        );
+      }
+    }
+  });
+
+  it('never renders broken /records/quote/... links for preview or unlinked quote warrants', () => {
+    const previewHtml = renderToStaticMarkup(
+      createElement(WarrantApprovalPanel, {
+        warrantMode: 'preview',
+        initialWarrants: getPreviewWarrants(Date.parse('2027-01-01T10:05:00.000Z')),
+        initialNowMs: Date.parse('2027-01-01T10:05:00.000Z'),
+      }),
+    );
+    assert.doesNotMatch(previewHtml, /\/records\/quote\//);
+    assert.match(previewHtml, /href="\/records\/deal\/01944444-3000-7000-8000-000000000001"/);
+    assert.match(previewHtml, /Quote on deal/);
+
+    const orphanQuoteHtml = renderToStaticMarkup(
+      createElement(WarrantApprovalPanel, {
+        warrantMode: 'local',
+        initialWarrants: [
+          sampleWarrant({
+            action: 'crm.issue_quote',
+            target: 'quote:01944444-5000-7000-8000-000000000001',
+            subject: 'org:org_acme',
+          }),
+        ],
+        initialNowMs: Date.parse('2027-01-01T10:05:00.000Z'),
+      }),
+    );
+    assert.doesNotMatch(orphanQuoteHtml, /\/records\/quote\//);
+    assert.doesNotMatch(orphanQuoteHtml, /\/records\/deal\//);
+    assert.match(orphanQuoteHtml, /quote:01944444-5000-7000-8000-000000000001/);
   });
 });
 

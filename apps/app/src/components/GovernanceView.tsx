@@ -319,12 +319,7 @@ export function GovernanceView({
         ? 'connectors'
         : 'agents';
   const showWarrantInbox = Boolean(
-    effectiveFocusedWarrantId || warrantMode !== undefined || (initialWarrants && initialWarrants.length > 0),
-  );
-  const prioritizeWarrantInbox = Boolean(
-    effectiveFocusedWarrantId ||
-      warrantMode === 'unauthorized' ||
-      (initialWarrants && initialWarrants.length > 0),
+    effectiveFocusedWarrantId || warrantMode !== undefined || initialWarrants !== undefined,
   );
   const services = ['Mail and calendar', 'Slack', 'Call transcripts', 'Company details', 'Other tools'];
   const development = ['Event deliveries', 'Agents at work'];
@@ -1098,7 +1093,7 @@ export function GovernanceView({
                   New agent
                 </Button>
               </PageActions>
-              {showWarrantInbox && prioritizeWarrantInbox && (
+              {showWarrantInbox && (
                 <WarrantApprovalPanel
                   initialWarrants={initialWarrants}
                   focusedWarrantId={effectiveFocusedWarrantId}
@@ -1377,17 +1372,6 @@ export function GovernanceView({
                   </div>
                 ))}
               </section>}
-              {showWarrantInbox && !prioritizeWarrantInbox && (
-                <WarrantApprovalPanel
-                  initialWarrants={initialWarrants}
-                  focusedWarrantId={effectiveFocusedWarrantId}
-                  focusedWarrant={focusedWarrant}
-                  focusedWarrantNotFound={focusedWarrantNotFound}
-                  warrantMode={warrantMode}
-                  warrantError={warrantError}
-                  initialNowMs={initialNowMs}
-                />
-              )}
               <div className="crm-panel-buttons" hidden={!!panel || !!selected}>
                   <Button variant="secondary" disabled={busy || loading || !!selected} onClick={() => void loadAll()}>
                     Refresh

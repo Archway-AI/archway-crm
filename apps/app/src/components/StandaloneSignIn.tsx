@@ -2,6 +2,7 @@
 
 import { Button, Input, LonePage } from '@archwayai/ui/ui';
 import { useEffect, useState, type FormEvent } from 'react';
+import { standalonePostSignInPath } from '@/lib/sign-in';
 
 interface StatusResponse {
   ok?: boolean;
@@ -87,7 +88,9 @@ export function StandaloneSignIn() {
         setSubmitting(false);
         return;
       }
-      window.location.assign('/today');
+      window.location.assign(
+        standalonePostSignInPath(window.location.pathname, window.location.search),
+      );
     } catch {
       setError('Could not reach the CRM server. Try again in a moment.');
       setSubmitting(false);

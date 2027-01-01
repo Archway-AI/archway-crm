@@ -9,7 +9,11 @@ import { formatHumanLabel } from '@/lib/format';
 import type { LocalWarrantRecord, LocalWarrantStatus, WarrantLedgerMode } from '@/lib/crm-api';
 
 const TARGET_RECORD_RE =
-  /^(deal|quote|company|person):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+  /^(deal|company|person):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const QUOTE_TARGET_RE =
+  /^quote:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const DEAL_SUBJECT_RE =
+  /^deal:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 
 export type WarrantFilterStatus = LocalWarrantStatus | 'all';
 
@@ -84,6 +88,11 @@ const KNOWN_ACTION_DESCRIPTORS: Record<string, WarrantActionDescriptor> = {
     consequence: 'Send an external email message from this workspace',
     riskLabel: 'External send',
   },
+  'crm.send.cadence_email': {
+    label: 'Send cadence email',
+    consequence: 'Send an external cadence sequence email to a contact',
+    riskLabel: 'External send',
+  },
   'crm.agent_proposal.execute': {
     label: 'Execute agent proposal',
     consequence: 'Apply a queued agent proposal to CRM records',
@@ -127,25 +136,55 @@ export interface WarrantTargetLink {
   raw: string;
   label: string;
   href: string | null;
-  objectSlug: 'deal' | 'quote' | 'company' | 'person' | null;
+  objectSlug: 'deal' | 'company' | 'person' | null;
   recordId: string | null;
 }
 
-export function parseWarrantTargetLink(target: string): WarrantTargetLink {
+export function parseWarrantTargetLink(target: string, subject?: string | null): WarrantTargetLink {
   const raw = target.trim();
   const match = TARGET_RECORD_RE.exec(raw);
-  if (!match) {
-    return { raw, label: raw || '—', href: null, objectSlug: null, recordId: null };
+  if (match) {
+    const objectSlug = match[1]!.toLowerCase() as 'deal' | 'company' | 'person';
+    const recordId = match[2]!;
+    return {
+      raw,
+      label: `${formatHumanLabel(objectSlug)} · ${recordId.slice(0, 8)}…`,
+      href: `/records/${objectSlug}/${encodeURIComponent(recordId)}`,
+      objectSlug,
+      recordId,
+    };
   }
-  const objectSlug = match[1]!.toLowerCase() as 'deal' | 'quote' | 'company' | 'person';
-  const recordId = match[2]!;
-  return {
-    raw,
-    label: `${formatHumanLabel(objectSlug)} · ${recordId.slice(0, 8)}…`,
-    href: `/records/${objectSlug}/${encodeURIComponent(recordId)}`,
-    objectSlug,
-    recordId,
-  };
+  const quoteMatch = QUOTE_TARGET_RE.exec(raw);
+  if (quoteMatch) {
+    const quoteId = quoteMatch[1]!;
+    const dealMatch = typeof subject === 'string' ? DEAL_SUBJECT_RE.exec(subject.trim()) : null;
+    if (dealMatch) {
+      const dealId = dealMatch[1]!;
+      return {
+        raw,
+        label: `Quote on deal · ${dealId.slice(0, 8)}…`,
+        href: `/records/deal/${encodeURIComponent(dealId)}`,
+        objectSlug: 'deal',
+        recordId: dealId,
+      };
+    }
+    return {
+      raw,
+      label: `Quote · ${quoteId.slice(0, 8)}…`,
+      href: null,
+      objectSlug: null,
+      recordId: null,
+    };
+  }
+  return { raw, label: raw || '—', href: null, objectSlug: null, recordId: null };
+}
+
+export function resolveFocusedWarrantRefreshId(
+  focused: Pick<LocalWarrantRecord, 'action_id'> | null,
+  focusedWarrantId?: string,
+): string | null {
+  const id = focused?.action_id ?? focusedWarrantId?.trim();
+  return id || null;
 }
 
 export function resolveEffectiveWarrantStatus(
@@ -399,7 +438,8 @@ export function WarrantApprovalPanel({
         });
         if (res.status === 409) {
           void fetchList(statusFilter);
-          if (focusedWarrantId) void fetchFocused(focusedWarrantId);
+          const refreshId = resolveFocusedWarrantRefreshId(focused, focusedWarrantId);
+          if (refreshId) void fetchFocused(refreshId);
         }
         return;
       }
@@ -452,7 +492,8 @@ export function WarrantApprovalPanel({
         });
         if (res.status === 409) {
           void fetchList(statusFilter);
-          if (focusedWarrantId) void fetchFocused(focusedWarrantId);
+          const refreshId = resolveFocusedWarrantRefreshId(focused, focusedWarrantId);
+          if (refreshId) void fetchFocused(refreshId);
         }
         return;
       }
@@ -485,7 +526,7 @@ export function WarrantApprovalPanel({
     const effectiveStatus = resolveEffectiveWarrantStatus(warrant, nowMs);
     const statusBadge = warrantStatusMeta(effectiveStatus);
     const descriptor = describeWarrantAction(warrant.action, warrant.summary);
-    const targetInfo = parseWarrantTargetLink(warrant.target);
+    const targetInfo = parseWarrantTargetLink(warrant.target, warrant.subject);
     const actor = formatWarrantActor(warrant.requested_by, warrant.requested_actor_kind);
     const receipt = parseWarrantReceipt(warrant.reason);
     const issued = issuedTokens[warrant.action_id];
@@ -621,7 +662,7 @@ export function WarrantApprovalPanel({
           )}
         </dl>
 
-        {issued && (
+        {issued && effectiveStatus === 'approved' && (
           <div className="crm-subtle-banner" role="status" aria-live="polite" style={{ display: 'grid', gap: '0.5rem' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', fontWeight: 600 }}>
               <ShieldCheck size={15} aria-hidden="true" />
@@ -820,7 +861,8 @@ export function WarrantApprovalPanel({
             disabled={loadingList || loadingFocused || Boolean(busyActionId)}
             onClick={() => {
               void fetchList(statusFilter);
-              if (focusedWarrantId) void fetchFocused(focusedWarrantId);
+              const refreshId = resolveFocusedWarrantRefreshId(focused, focusedWarrantId);
+              if (refreshId) void fetchFocused(refreshId);
             }}
           >
             {loadingList || loadingFocused ? 'Refreshing…' : 'Refresh inbox'}
