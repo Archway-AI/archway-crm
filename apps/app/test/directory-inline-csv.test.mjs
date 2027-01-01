@@ -68,6 +68,27 @@ describe('buildFilteredDirectoryCsv', () => {
     assert.deepEqual(centsCsv.split('\r\n'), ['amount_cents', '1234567', '10000', '0']);
   });
 
+  it('R4 S5.5: preserves arbitrary-precision integer money strings beyond Number.MAX_SAFE_INTEGER without IEEE-754 precision loss', () => {
+    const bigCentsCsv = buildFilteredDirectoryCsv(
+      'deal',
+      [
+        { amount_cents: '9007199254740993' },
+        { amount_cents: '-9007199254740993' },
+        { amount_cents: 9007199254740993n },
+      ],
+      [
+        { key: 'amount_cents', label: 'amount_cents', money: true },
+        { key: 'amount_cents', label: 'Amount', money: true },
+      ],
+    );
+    assert.deepEqual(bigCentsCsv.split('\r\n'), [
+      'amount_cents,Amount',
+      '9007199254740993,90071992547409.93',
+      '-9007199254740993,-90071992547409.93',
+      '9007199254740993,90071992547409.93',
+    ]);
+  });
+
   it('extracts custom values_json fields, including custom money', () => {
     const csv = buildFilteredDirectoryCsv(
       'wholesale_contract',

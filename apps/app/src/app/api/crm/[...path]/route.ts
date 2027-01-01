@@ -1,6 +1,7 @@
 import {publicGovernanceData} from '@/lib/governance-bootstrap';
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  CsvMalformedError,
   gtmConfigBundleSchema,
   slugSchema,
   dealOutcomeReturnStrokeSchema,
@@ -499,15 +500,24 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       typeof parsedBody.default_pipeline_slug === 'string' && parsedBody.default_pipeline_slug.trim()
         ? parsedBody.default_pipeline_slug.trim()
         : undefined;
-    const { companies, people, deals, listAssignments, warnings } = parseIncumbentCrmExport(
-      source,
-      {
-        companiesCsv: String(parsedBody.companies_csv ?? ''),
-        peopleCsv: String(parsedBody.people_csv ?? ''),
-        dealsCsv: String(parsedBody.deals_csv ?? ''),
-      },
-      { numberFormat, defaultPipelineSlug },
-    );
+    let parsedMigration: ReturnType<typeof parseIncumbentCrmExport>;
+    try {
+      parsedMigration = parseIncumbentCrmExport(
+        source,
+        {
+          companiesCsv: String(parsedBody.companies_csv ?? ''),
+          peopleCsv: String(parsedBody.people_csv ?? ''),
+          dealsCsv: String(parsedBody.deals_csv ?? ''),
+        },
+        { numberFormat, defaultPipelineSlug },
+      );
+    } catch (err) {
+      if (err instanceof CsvMalformedError) {
+        return previewError(422, 'MALFORMED_CSV', err.message);
+      }
+      throw err;
+    }
+    const { companies, people, deals, listAssignments, conflicts, warnings } = parsedMigration;
 
     const existingCompanyDomains = new Set(
       DEMO_COMPANIES.map((c) => String(c.domain_norm ?? '').trim().toLowerCase()).filter(Boolean),
@@ -601,7 +611,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
               list_memberships_planned: plannedMemberships.size,
             }
           : { created: wouldCreate, updated: wouldUpdate }),
-        conflicts: [],
+        conflicts,
         suppressed_contacts: suppressedContacts,
         total_deal_amount_by_currency: totalDealAmountByCurrency,
         warnings,
@@ -614,6 +624,20 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     const slug = String(parsedBody.object_slug ?? 'company');
     const uniqueField = String(parsedBody.unique_field ?? (slug === 'deal' ? 'none' : 'domain_norm'));
     const csv = parseCsvRecords(String(parsedBody.csv_text ?? ''), slug);
+    if (csv.fatalError) {
+      return previewError(422, 'MALFORMED_CSV', csv.fatalError.message);
+    }
+    const csvEscape = (v: string) =>
+      /[",\r\n]/.test(v) ? `"${v.replaceAll('"', '""')}"` : v;
+    const widthErrors = csv.errors.filter((err) => err.code === 'INCONSISTENT_ROW_WIDTH');
+    const parseErrorsByRow = new Map<number, string[]>();
+    for (const err of csv.errors) {
+      if (err.code === 'INCONSISTENT_ROW_WIDTH') continue;
+      const list = parseErrorsByRow.get(err.rowIndex) ?? [];
+      list.push(err.message);
+      parseErrorsByRow.set(err.rowIndex, list);
+    }
+    const totalRows = csv.rawRowCount + widthErrors.length;
     const resolveKey = (row: Record<string, unknown>): string => {
       const cf =
         row.custom_fields && typeof row.custom_fields === 'object' && !Array.isArray(row.custom_fields)
@@ -663,38 +687,81 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     };
 
     if (joined === 'bulk/csv/chunked') {
-      const errors = ['row_index,unique_value,error'];
+      const errorLines = ['row_index,unique_value,error'];
+      for (const err of widthErrors) {
+        errorLines.push(`${err.line ?? err.rowIndex + 1},,${csvEscape(err.message)}`);
+      }
+      let validRowFailures = 0;
       csv.rows.forEach((row, index) => {
+        const parseErrs = parseErrorsByRow.get(index);
+        if (parseErrs && parseErrs.length > 0) {
+          validRowFailures += 1;
+          errorLines.push(`${index + 1},${csvEscape(resolveKey(row))},${csvEscape(parseErrs.join('; '))}`);
+          return;
+        }
         const { key, reason } = validateRow(row);
-        if (reason) errors.push(`${index + 1},"${key.replaceAll('"', '""')}",${reason}`);
+        if (reason) {
+          validRowFailures += 1;
+          errorLines.push(`${index + 1},${csvEscape(key)},${csvEscape(reason)}`);
+        }
       });
-      const failedRows = errors.length - 1;
+      const failedRows = widthErrors.length + validRowFailures;
       return NextResponse.json({
-        ok: true, previewMode: true, totalRows: csv.rawRowCount,
-        processedRows: csv.rows.length - failedRows, failedRows, errorCsv: errors.join('\n'),
+        ok: true,
+        previewMode: true,
+        totalRows,
+        processedRows: csv.rows.length - validRowFailures,
+        failedRows,
+        errorCsv: errorLines.join('\n'),
+        warnings: csv.warnings,
       });
     }
-    const preview = csv.rows.map((r, i) => {
+    const dryRun = Boolean(parsedBody.dry_run ?? true);
+    if (!dryRun && csv.errors.length > 0) {
+      return previewError(422, 'INVALID_CSV_VALUE', csv.errors[0]!.message);
+    }
+    const widthPreview = widthErrors.map((err) => ({
+      rowIndex: err.rowIndex,
+      line: err.line,
+      key: null,
+      disposition: 'invalid' as const,
+      reason: err.message,
+    }));
+    const rowPreview = csv.rows.map((r, i) => {
+      const parseErrs = parseErrorsByRow.get(i);
+      if (parseErrs && parseErrs.length > 0) {
+        return {
+          rowIndex: i,
+          key: resolveKey(r) || null,
+          disposition: 'invalid' as const,
+          reason: parseErrs.join('; '),
+        };
+      }
       const { key, reason } = validateRow(r);
       return {
         rowIndex: i,
         key: key || null,
-        disposition: reason ? 'invalid' : 'create',
+        disposition: reason ? ('invalid' as const) : ('create' as const),
         reason: reason || undefined,
       };
     });
+    const preview = [...widthPreview, ...rowPreview];
+    const creates = preview.filter((p) => p.disposition === 'create').length;
+    const invalid = preview.filter((p) => p.disposition === 'invalid').length;
     return NextResponse.json({
       ok: true,
       previewMode: true,
-      dryRun: Boolean(parsedBody.dry_run ?? true),
+      dryRun,
       headers: csv.headers,
-      totalRows: csv.rawRowCount,
-      creates: preview.filter((p) => p.disposition === 'create').length,
+      warnings: csv.warnings,
+      errors: csv.errors,
+      totalRows,
+      creates,
       exactUpdates: 0,
       possibleDuplicates: 0,
-      invalid: preview.filter((p) => p.disposition === 'invalid').length,
+      invalid,
       preview,
-      job: parsedBody.dry_run === false ? { id: 'preview-job', status: 'completed', processed_rows: csv.rawRowCount, failed_rows: 0 } : undefined,
+      job: !dryRun ? { id: 'preview-job', status: 'completed', processed_rows: creates, failed_rows: invalid } : undefined,
     });
   }
 
@@ -3476,6 +3543,14 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     if (!capture.data.person && !capture.data.company) {
       return previewError(422, 'INVALID_CAPTURE', 'GTM capture payload must include at least a person or company');
     }
+    const consentState = capture.data.person
+      ? capture.data.person.consent_state === 'withdrawn'
+        ? 'withdrawn'
+        : capture.data.person.consent_state === 'granted'
+          ? 'granted'
+          : 'unknown'
+      : null;
+    const isWithdrawn = consentState === 'withdrawn';
     return NextResponse.json(
       {
         ok: true,
@@ -3492,6 +3567,8 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           previous_motion_lane: 'LOW',
           promoted: true,
         },
+        consent_state: consentState,
+        suppressed_contacts: isWithdrawn ? 1 : 0,
         proposal_queued: false,
         notification_status: 'skipped',
       },

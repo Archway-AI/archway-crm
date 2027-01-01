@@ -627,4 +627,215 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
       );
     }
   });
+
+  it('R4 P0-2: extractGtmRouterRows preserves opt-outs across single-row, repeated-email rows (either order), and unmapped consent columns', async (t) => {
+    // 1. Astra Case 1: single-row Unsubscribed=Yes
+    const singleParsed = parsePreviewCsv('Email,Unsubscribed\nwithdrawn@example.org,Yes');
+    const singleMap = autoMapCsvHeaders(singleParsed.headers, 'person');
+    const singleBatch = extractGtmRouterRows(singleParsed, singleMap, 'linkedin_post_engager');
+    assert.equal(singleBatch.rows.length, 1);
+    assert.equal(singleBatch.rows[0]?.person.email, 'withdrawn@example.org');
+    assert.equal(singleBatch.rows[0]?.person.consent_state, 'withdrawn');
+    assert.equal(singleBatch.rows[0]?.auto_enrich, false);
+    assert.equal(singleBatch.suppressedContacts, 1);
+
+    // 2. Astra Case 2: repeated email where row 2 withdraws (No -> Yes) AND reverse order (Yes -> No) AND Granted -> Yes
+    for (const csv of [
+      'Email,Unsubscribed\ndup@example.org,No\ndup@example.org,Yes',
+      'Email,Unsubscribed\ndup@example.org,Yes\ndup@example.org,No',
+      'Email,Consent State,Unsubscribed\ndup@example.org,granted,No\ndup@example.org,granted,Yes',
+    ]) {
+      const parsed = parsePreviewCsv(csv);
+      const mapping = autoMapCsvHeaders(parsed.headers, 'person');
+      const batch = extractGtmRouterRows(parsed, mapping, 'linkedin_post_engager');
+      assert.equal(batch.rows.length, 1);
+      assert.equal(batch.duplicateEmails, 1);
+      assert.equal(batch.suppressedContacts, 1);
+      assert.equal(batch.rows[0]?.person.email, 'dup@example.org');
+      assert.equal(batch.rows[0]?.person.consent_state, 'withdrawn');
+    }
+
+    // 3. Even if caller passes a minimal mapping omitting consent columns, fail-closed detection still protects opt-outs & hard bounces
+    const minimalParsed = parsePreviewCsv(
+      'Email,Unsubscribed,Email hard bounce reason\nbounce@example.org,No,UNKNOWN_USER\nactive@example.org,No,none',
+    );
+    const minimalBatch = extractGtmRouterRows(minimalParsed, { Email: 'primary_email_norm' }, 'website_form');
+    assert.equal(minimalBatch.rows.length, 2);
+    assert.equal(minimalBatch.suppressedContacts, 1);
+    assert.equal(minimalBatch.rows[0]?.person.consent_state, 'withdrawn');
+    assert.equal(minimalBatch.rows[1]?.person.consent_state, undefined);
+
+    // 4. parsePreviewCsv rejects unterminated quotes & quarantines inconsistent row widths
+    const malformed = parsePreviewCsv('Email,Name,Unsubscribed\na@example.org,"Hello,Yes\nb@example.org,B,Yes');
+    assert.equal(malformed.rows.length, 0);
+    assert.match(malformed.parseError ?? '', /unterminated quoted field starting on line 2/i);
+
+    const uneven = parsePreviewCsv('Email,Name,Unsubscribed\na@example.org,Short\nb@example.org,Good,Yes');
+    assert.equal(uneven.rows.length, 1);
+    assert.equal(uneven.rowWidthErrors?.length, 1);
+    assert.match(uneven.rowWidthErrors?.[0] ?? '', /Malformed CSV row 2: expected 3 columns, found 2/);
+
+    // 5. Preview-mode /api/crm/gtm/capture & /api/crm/import/migrate honor consent_state & MALFORMED_CSV
+    const prevApiUrl = process.env.CRM_API_URL;
+    const prevPreview = process.env.ARCHWAY_PREVIEW_MODE;
+    t.after(() => {
+      if (prevApiUrl === undefined) delete process.env.CRM_API_URL;
+      else process.env.CRM_API_URL = prevApiUrl;
+      if (prevPreview === undefined) delete process.env.ARCHWAY_PREVIEW_MODE;
+      else process.env.ARCHWAY_PREVIEW_MODE = prevPreview;
+    });
+    delete process.env.CRM_API_URL;
+    process.env.ARCHWAY_PREVIEW_MODE = '1';
+
+    const gtmPreviewRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/gtm/capture', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(singleBatch.rows[0]),
+      }),
+      { params: Promise.resolve({ path: ['gtm', 'capture'] }) },
+    );
+    assert.equal(gtmPreviewRes.status, 201);
+    const gtmPreviewJson = await gtmPreviewRes.json();
+    assert.equal(gtmPreviewJson.consent_state, 'withdrawn');
+    assert.equal(gtmPreviewJson.suppressed_contacts, 1);
+    assert.equal(gtmPreviewJson.proposal_queued, false);
+
+    const badMigRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/import/migrate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          source: 'hubspot',
+          dry_run: true,
+          people_csv: 'Email,Name,Unsubscribed\na@example.org,"Hello,Yes\nb@example.org,B,Yes',
+        }),
+      }),
+      { params: Promise.resolve({ path: ['import', 'migrate'] }) },
+    );
+    assert.equal(badMigRes.status, 422);
+    const badMigJson = await badMigRes.json();
+    assert.equal(badMigJson.error.code, 'MALFORMED_CSV');
+    assert.match(badMigJson.error.message, /line 2/i);
+
+    // 6. Preview-mode /api/crm/bulk/csv and /api/crm/bulk/csv/chunked fail closed on unterminated quotes & report inconsistent row widths
+    const brokenQuoteCsv = 'Email,Name,Unsubscribed\na@example.org,"Hello,Yes\nb@example.org,B,Yes';
+    for (const pathParts of [
+      ['bulk', 'csv'],
+      ['bulk', 'csv', 'chunked'],
+    ]) {
+      const res = await crmProxy.POST(
+        new NextRequest(`http://127.0.0.1:3020/api/crm/${pathParts.join('/')}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            object_slug: 'person',
+            unique_field: 'primary_email_norm',
+            csv_text: brokenQuoteCsv,
+          }),
+        }),
+        { params: Promise.resolve({ path: pathParts }) },
+      );
+      assert.equal(res.status, 422, `Expected 422 on /api/crm/${pathParts.join('/')}`);
+      const json = await res.json();
+      assert.equal(json.ok, false);
+      assert.equal(json.error.code, 'MALFORMED_CSV');
+      assert.match(json.error.message, /unterminated quoted field starting on line 2/i);
+    }
+
+    const unevenCsv = 'Email,Name,Unsubscribed\na@example.org,Short\nb@example.org,Good,Yes';
+    const unevenChunkedRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/bulk/csv/chunked', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: 'person',
+          unique_field: 'primary_email_norm',
+          csv_text: unevenCsv,
+        }),
+      }),
+      { params: Promise.resolve({ path: ['bulk', 'csv', 'chunked'] }) },
+    );
+    assert.equal(unevenChunkedRes.status, 200);
+    const unevenChunkedJson = await unevenChunkedRes.json();
+    assert.equal(unevenChunkedJson.ok, true);
+    assert.equal(unevenChunkedJson.totalRows, 2);
+    assert.equal(unevenChunkedJson.processedRows, 1);
+    assert.equal(unevenChunkedJson.failedRows, 1);
+    assert.match(unevenChunkedJson.errorCsv, /Malformed CSV row 2: expected 3 columns, found 2/);
+
+    const unevenDryRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/bulk/csv', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: 'person',
+          unique_field: 'primary_email_norm',
+          dry_run: true,
+          csv_text: unevenCsv,
+        }),
+      }),
+      { params: Promise.resolve({ path: ['bulk', 'csv'] }) },
+    );
+    assert.equal(unevenDryRes.status, 200);
+    const unevenDryJson = await unevenDryRes.json();
+    assert.equal(unevenDryJson.ok, true);
+    assert.equal(unevenDryJson.totalRows, 2);
+    assert.equal(unevenDryJson.creates, 1);
+    assert.equal(unevenDryJson.invalid, 1);
+    assert.equal(unevenDryJson.errors.length, 1);
+    assert.equal(unevenDryJson.errors[0].code, 'INCONSISTENT_ROW_WIDTH');
+    assert.equal(unevenDryJson.errors[0].line, 2);
+    assert.match(unevenDryJson.errors[0].message, /Malformed CSV row 2: expected 3 columns, found 2/);
+    assert.ok(
+      unevenDryJson.preview.some(
+        (p) => p.disposition === 'invalid' && /Malformed CSV row 2: expected 3 columns, found 2/.test(p.reason ?? ''),
+      ),
+    );
+
+    const unevenApplyRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/bulk/csv', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: 'person',
+          unique_field: 'primary_email_norm',
+          dry_run: false,
+          csv_text: unevenCsv,
+        }),
+      }),
+      { params: Promise.resolve({ path: ['bulk', 'csv'] }) },
+    );
+    assert.equal(unevenApplyRes.status, 422);
+    const unevenApplyJson = await unevenApplyRes.json();
+    assert.equal(unevenApplyJson.ok, false);
+    assert.equal(unevenApplyJson.error.code, 'INVALID_CSV_VALUE');
+    assert.match(unevenApplyJson.error.message, /Malformed CSV row 2: expected 3 columns, found 2/);
+
+    // 7. CsvImportWizardDialog visibly surfaces rowWidthErrors and parseError in role="alert" banners
+    const unevenDialogHtml = renderToStaticMarkup(
+      createElement(CsvImportWizardDialog, {
+        open: true,
+        objectSlug: 'person',
+        initialCsvRaw: unevenCsv,
+        onClose: () => {},
+        onImported: () => {},
+      }),
+    );
+    assert.match(unevenDialogHtml, /role="alert"/);
+    assert.match(unevenDialogHtml, /Malformed CSV row 2: expected 3 columns, found 2/);
+    assert.match(unevenDialogHtml, /inconsistent column count/i);
+
+    const brokenDialogHtml = renderToStaticMarkup(
+      createElement(CsvImportWizardDialog, {
+        open: true,
+        objectSlug: 'person',
+        initialCsvRaw: brokenQuoteCsv,
+        onClose: () => {},
+        onImported: () => {},
+      }),
+    );
+    assert.match(brokenDialogHtml, /role="alert"/);
+    assert.match(brokenDialogHtml, /unterminated quoted field starting on line 2/i);
+  });
 });

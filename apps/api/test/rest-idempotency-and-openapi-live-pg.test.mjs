@@ -76,6 +76,120 @@ function extractResponseSchemaRef(spec, op, statusCode) {
   return schema.$ref;
 }
 
+function validateValueAgainstOpenApiSchema(spec, rawSchema, value, jsonPath = '$') {
+  const errors = [];
+  if (!rawSchema || typeof rawSchema !== 'object') return errors;
+  const schema = rawSchema.$ref ? resolveJsonPointer(spec, rawSchema.$ref) : rawSchema;
+
+  if (Array.isArray(schema.anyOf)) {
+    const branchErrors = schema.anyOf.map((branch) =>
+      validateValueAgainstOpenApiSchema(spec, branch, value, jsonPath),
+    );
+    if (!branchErrors.some((errs) => errs.length === 0)) {
+      errors.push(`${jsonPath}: did not match any branch of anyOf (${branchErrors.map((e) => e[0]).join(' | ')})`);
+    }
+    return errors;
+  }
+
+  if (Array.isArray(schema.oneOf)) {
+    const matches = schema.oneOf.filter(
+      (branch) => validateValueAgainstOpenApiSchema(spec, branch, value, jsonPath).length === 0,
+    );
+    if (matches.length !== 1) {
+      errors.push(`${jsonPath}: expected exactly 1 oneOf branch match, got ${matches.length}`);
+    }
+    return errors;
+  }
+
+  if (Object.hasOwn(schema, 'const') && value !== schema.const) {
+    errors.push(`${jsonPath}: expected const ${JSON.stringify(schema.const)}, got ${JSON.stringify(value)}`);
+  }
+
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+    errors.push(`${jsonPath}: expected one of ${JSON.stringify(schema.enum)}, got ${JSON.stringify(value)}`);
+  }
+
+  if (schema.type !== undefined) {
+    const allowedTypes = Array.isArray(schema.type) ? schema.type : [schema.type];
+    const matchesType = allowedTypes.some((t) => {
+      if (t === 'null') return value === null;
+      if (t === 'array') return Array.isArray(value);
+      if (t === 'object') return typeof value === 'object' && value !== null && !Array.isArray(value);
+      if (t === 'integer') return typeof value === 'number' && Number.isInteger(value);
+      if (t === 'number') return typeof value === 'number' && Number.isFinite(value);
+      if (t === 'boolean') return typeof value === 'boolean';
+      if (t === 'string') return typeof value === 'string';
+      return false;
+    });
+    if (!matchesType) {
+      errors.push(
+        `${jsonPath}: expected type ${JSON.stringify(schema.type)}, got ${value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value} (${JSON.stringify(value)})`,
+      );
+      return errors;
+    }
+  }
+
+  if (typeof value === 'number') {
+    if (typeof schema.minimum === 'number' && value < schema.minimum) {
+      errors.push(`${jsonPath}: ${value} < minimum ${schema.minimum}`);
+    }
+    if (typeof schema.maximum === 'number' && value > schema.maximum) {
+      errors.push(`${jsonPath}: ${value} > maximum ${schema.maximum}`);
+    }
+  }
+
+  if (typeof value === 'string') {
+    if (typeof schema.minLength === 'number' && value.length < schema.minLength) {
+      errors.push(`${jsonPath}: length ${value.length} < minLength ${schema.minLength}`);
+    }
+    if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) {
+      errors.push(`${jsonPath}: length ${value.length} > maxLength ${schema.maxLength}`);
+    }
+  }
+
+  if (Array.isArray(value) && schema.items) {
+    for (let i = 0; i < value.length; i++) {
+      errors.push(...validateValueAgainstOpenApiSchema(spec, schema.items, value[i], `${jsonPath}[${i}]`));
+    }
+  }
+
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    const props = schema.properties && typeof schema.properties === 'object' ? schema.properties : {};
+    if (Array.isArray(schema.required)) {
+      for (const reqKey of schema.required) {
+        if (!Object.hasOwn(value, reqKey) || value[reqKey] === undefined) {
+          errors.push(`${jsonPath}: missing required property '${reqKey}'`);
+        }
+      }
+    }
+    for (const [k, v] of Object.entries(value)) {
+      if (Object.hasOwn(props, k)) {
+        errors.push(...validateValueAgainstOpenApiSchema(spec, props[k], v, `${jsonPath}.${k}`));
+      } else if (schema.additionalProperties === false) {
+        errors.push(`${jsonPath}: unexpected additional property '${k}'`);
+      } else if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
+        errors.push(
+          ...validateValueAgainstOpenApiSchema(spec, schema.additionalProperties, v, `${jsonPath}.${k}`),
+        );
+      }
+    }
+  }
+
+  return errors;
+}
+
+function assertMatchesOpenApiResponse(spec, method, routePath, statusCode, payload) {
+  const op = spec.paths?.[routePath]?.[method.toLowerCase()];
+  assert.ok(op, `missing OpenAPI operation ${method} ${routePath}`);
+  const ref = extractResponseSchemaRef(spec, op, String(statusCode));
+  const errors = validateValueAgainstOpenApiSchema(spec, { $ref: ref }, payload, `${method} ${routePath} (${statusCode})`);
+  assert.deepEqual(
+    errors,
+    [],
+    `Live response violated OpenAPI schema ${ref}:\n${errors.join('\n')}\nPayload: ${JSON.stringify(payload)}`,
+  );
+}
+
 describe('OpenAPI 3.1 route coverage, typed $ref schemas, and gzipped byte budget', () => {
   it('documents 100% of registered /v1 routes with valid $ref schemas, typed request bodies, and complete path params under 65,000 gzipped bytes', () => {
     const spec = buildCrmOpenApiSpec('http://127.0.0.1:4201');
@@ -114,6 +228,46 @@ describe('OpenAPI 3.1 route coverage, typed $ref schemas, and gzipped byte budge
         `missing reusable component schema #/components/schemas/${schemaName}`,
       );
     }
+
+    // Verify MigrationResult exposes all rich runtime fields (R4 S5.4)
+    const migResultProps = spec.components.schemas.MigrationResult.properties;
+    for (const field of [
+      'dry_run',
+      'import_batch_id',
+      'would_create',
+      'would_update',
+      'created',
+      'updated',
+      'imported',
+      'lists_planned',
+      'list_memberships_planned',
+      'suppressed_contacts',
+      'total_deal_amount_by_currency',
+      'conflicts',
+      'warnings',
+      'reconciliation',
+    ]) {
+      assert.ok(migResultProps?.[field], `MigrationResult OpenAPI schema missing property '${field}'`);
+    }
+    // Verify GtmCaptureRequest documents person.consent_state (R4 P0-2)
+    assert.deepEqual(
+      spec.components.schemas.GtmCaptureRequest.properties.person.properties.consent_state.enum,
+      ['granted', 'withdrawn', 'pending', 'unknown'],
+    );
+    // Negative self-test proving runtime OpenAPI validator catches schema violations
+    assert.throws(
+      () =>
+        assertMatchesOpenApiResponse(spec, 'POST', '/v1/import/migrate', 200, {
+          ok: true,
+          source: 'hubspot',
+          dry_run: true,
+          import_batch_id: 'mig_bad',
+          imported: { companies: 'not_an_int' },
+          conflicts: [],
+          warnings: [],
+        }),
+      /expected type|missing required property/,
+    );
 
     // Every $ref anywhere in the spec must resolve cleanly within components.
     const allRefs = collectAllRefs(spec);
@@ -2448,6 +2602,121 @@ describe(
       const retryBody = await retryRes.json();
       assert.equal(retryBody.error.code, 'MAILBOX_SEND_DELIVERY_UNCERTAIN');
       assert.equal(providerCalls, 1, 'uncertain outbound send MUST NOT be double-sent on retry');
+    });
+
+    it('R4 S5.4: validates live PG18 runtime JSON responses from core founder routes against their published OpenAPI 3.1 $ref schemas', async () => {
+      const spec = buildCrmOpenApiSpec('http://127.0.0.1:4201');
+      const { app } = createCrmApp({
+        repo: new CrmRepository(appPool),
+        events,
+        mail: new SandboxMailTransport(),
+        mailFrom: 'quotes@archway.example',
+        replyToDomain: 'inbound.archway.example',
+        replySigningSecret: 'idem_live_reply_signing_secret_32_bytes_min_0123',
+        auth: { standaloneToken: TOKEN, defaultOrgId: ORG_A },
+      });
+
+      // 1. POST /v1/import/migrate (dry_run: true -> 200 AND dry_run: false -> 201)
+      const migPayload = {
+        source: 'folk',
+        people_csv: 'Email,First Name,Groups,Unsubscribed\nschema_a@openapi.example,Alice,VIP!,No\nschema_b@openapi.example,Bob,VIP+,Yes',
+        deals_csv: 'Record ID,Deal Name,Deal Stage,Amount,Currency\nd_oa_1,OpenAPI Deal,Proposal,15000,USD\nd_oa_bad,Invalid Ccy Deal,Proposal,5000,XYZ123',
+      };
+      const migDryRes = await app.fetch(
+        new Request('http://local/v1/import/migrate', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify({ ...migPayload, dry_run: true }),
+        }),
+      );
+      assert.equal(migDryRes.status, 200);
+      const migDryBody = await migDryRes.json();
+      assertMatchesOpenApiResponse(spec, 'POST', '/v1/import/migrate', 200, migDryBody);
+      assert.deepEqual(migDryBody.would_create, { companies: 0, people: 2, deals: 1 });
+      assert.deepEqual(migDryBody.would_update, { companies: 0, people: 0, deals: 0 });
+      assert.equal(migDryBody.lists_planned, 2);
+      assert.equal(migDryBody.list_memberships_planned, 2);
+      assert.equal(migDryBody.suppressed_contacts, 1);
+
+      const migLiveRes = await app.fetch(
+        new Request('http://local/v1/import/migrate', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify({ ...migPayload, dry_run: false }),
+        }),
+      );
+      assert.equal(migLiveRes.status, 201);
+      const migLiveBody = await migLiveRes.json();
+      assertMatchesOpenApiResponse(spec, 'POST', '/v1/import/migrate', 201, migLiveBody);
+      assert.deepEqual(migLiveBody.created, { companies: 0, people: 2, deals: 1 });
+      assert.deepEqual(migLiveBody.updated, { companies: 0, people: 0, deals: 0 });
+
+      // 2. POST /v1/objects/company/records (201)
+      const coRes = await app.fetch(
+        new Request('http://local/v1/objects/company/records', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify({
+            name: 'OpenAPI Contract Corp',
+            domain: `openapi-${randomBytes(3).toString('hex')}.example`,
+            industry: 'Software',
+          }),
+        }),
+      );
+      assert.equal(coRes.status, 201);
+      assertMatchesOpenApiResponse(spec, 'POST', '/v1/objects/{slug}/records', 201, await coRes.json());
+
+      // 3. GET /v1/pipelines/board (200)
+      const boardRes = await app.fetch(
+        new Request('http://local/v1/pipelines/board', {
+          method: 'GET',
+          headers: authHeaders(ORG_A),
+        }),
+      );
+      assert.equal(boardRes.status, 200);
+      assertMatchesOpenApiResponse(spec, 'GET', '/v1/pipelines/board', 200, await boardRes.json());
+
+      // 4. GET /v1/ops/delivery-health (200)
+      const healthRes = await app.fetch(
+        new Request('http://local/v1/ops/delivery-health', {
+          method: 'GET',
+          headers: authHeaders(ORG_A),
+        }),
+      );
+      assert.equal(healthRes.status, 200);
+      assertMatchesOpenApiResponse(spec, 'GET', '/v1/ops/delivery-health', 200, await healthRes.json());
+
+      // 5. GET /v1/warrants/pending (200)
+      const warrantsRes = await app.fetch(
+        new Request('http://local/v1/warrants/pending', {
+          method: 'GET',
+          headers: authHeaders(ORG_A),
+        }),
+      );
+      assert.equal(warrantsRes.status, 200);
+      assertMatchesOpenApiResponse(spec, 'GET', '/v1/warrants/pending', 200, await warrantsRes.json());
+
+      // 6. POST /v1/gtm/capture (201) with withdrawn consent_state
+      const gtmRes = await app.fetch(
+        new Request('http://local/v1/gtm/capture', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify({
+            origin_bucket: 'linkedin_post_engager',
+            event_type: 'csv_batch_capture',
+            person: {
+              email: `gtm-oa-${randomBytes(3).toString('hex')}@openapi.example`,
+              consent_state: 'withdrawn',
+            },
+            auto_enrich: false,
+          }),
+        }),
+      );
+      assert.equal(gtmRes.status, 201);
+      const gtmBody = await gtmRes.json();
+      assertMatchesOpenApiResponse(spec, 'POST', '/v1/gtm/capture', 201, gtmBody);
+      assert.equal(gtmBody.consent_state, 'withdrawn');
+      assert.equal(gtmBody.suppressed_contacts, 1);
     });
   },
 );

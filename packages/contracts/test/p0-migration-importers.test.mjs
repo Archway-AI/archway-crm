@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  CsvMalformedError,
+  gtmCaptureRequestSchema,
+  LARGE_CSV_BODY_LIMIT_BYTES,
+  MAX_MIGRATION_CSV_BYTES,
   migrationImportRequestSchema,
   parseCsvRecords,
   parseIncumbentCrmExport,
@@ -613,4 +617,220 @@ test('R3 P0-2: header punctuation/space collisions never reverse explicit opt-ou
       );
     }
   }
+});
+
+test('R4 P0-3 Case A: rejects unterminated quoted fields with line numbers, quarantines inconsistent row widths, and keeps valid multiline cells working', () => {
+  const brokenQuoteCsv = 'Email,Name,Unsubscribed\na@example.org,"Hello,Yes\nb@example.org,B,Yes';
+  const parsedBroken = parseCsvRecords(brokenQuoteCsv, 'person');
+  assert.equal(parsedBroken.rows.length, 0, 'unterminated quote must NEVER swallow row 2 into row 1');
+  assert.ok(parsedBroken.fatalError instanceof CsvMalformedError);
+  assert.equal(parsedBroken.fatalError.code, 'MALFORMED_CSV');
+  assert.equal(parsedBroken.fatalError.line, 2);
+  assert.match(parsedBroken.fatalError.message, /unterminated quoted field starting on line 2/i);
+
+  assert.throws(
+    () => parseIncumbentCrmExport('hubspot', { peopleCsv: brokenQuoteCsv }),
+    (err) => err instanceof CsvMalformedError && err.code === 'MALFORMED_CSV' && err.line === 2,
+  );
+
+  // Valid multiline quoted cell (properly closed with ") continues to work 100%
+  const validMultilineCsv = 'Email,Name,Unsubscribed\na@example.org,"Hello\nWorld",Yes\nb@example.org,Bob,No';
+  const validParsed = parseCsvRecords(validMultilineCsv, 'person');
+  assert.equal(validParsed.fatalError, undefined);
+  assert.equal(validParsed.errors.length, 0);
+  assert.equal(validParsed.rows.length, 2);
+  assert.equal(validParsed.rows[0].primary_email_norm, 'a@example.org');
+  assert.equal(validParsed.rows[0].consent_state, 'withdrawn');
+  assert.equal(validParsed.rows[1].primary_email_norm, 'b@example.org');
+
+  // Inconsistent row widths are quarantined with exact physical line numbers
+  const unevenCsv = [
+    'Email,Name,Unsubscribed',
+    'short@example.org,Short',
+    'wide@example.org,Wide,No,ExtraCell',
+    'good@example.org,Good,Yes',
+  ].join('\n');
+  const unevenParsed = parseCsvRecords(unevenCsv, 'person');
+  assert.equal(unevenParsed.rows.length, 1);
+  assert.equal(unevenParsed.rows[0].primary_email_norm, 'good@example.org');
+  assert.equal(unevenParsed.errors.length, 2);
+  assert.match(unevenParsed.errors[0].message, /Malformed CSV row 2: expected 3 columns, found 2/);
+  assert.match(unevenParsed.errors[1].message, /Malformed CSV row 3: expected 3 columns, found 4/);
+
+  const unevenBundle = parseIncumbentCrmExport('hubspot', { peopleCsv: unevenCsv });
+  assert.equal(unevenBundle.people.length, 1);
+  assert.equal(unevenBundle.people[0].primary_email_norm, 'good@example.org');
+  assert.equal(unevenBundle.conflicts.length, 2);
+  assert.equal(unevenBundle.conflicts[0].reason, 'malformed_csv_row');
+  assert.equal(unevenBundle.conflicts[0].line, 2);
+  assert.equal(unevenBundle.conflicts[1].reason, 'malformed_csv_row');
+  assert.equal(unevenBundle.conflicts[1].line, 3);
+});
+
+test('R4 P0-3 Case B: disambiguates colliding Folk group/list slugs (VIP! vs VIP+) with deterministic collision-free slugs and warning', () => {
+  const bundle = parseIncumbentCrmExport('folk', {
+    peopleCsv: 'Email,Groups\na@example.org,VIP!\nb@example.org,VIP+\nc@example.org,vip!',
+  });
+  assert.equal(bundle.people.length, 3);
+  assert.equal(bundle.listAssignments.length, 3);
+  const byEmail = new Map(bundle.listAssignments.map((a) => [a.email, a]));
+  assert.equal(byEmail.get('a@example.org')?.listSlug, 'vip');
+  assert.equal(byEmail.get('a@example.org')?.listName, 'VIP!');
+  assert.equal(byEmail.get('c@example.org')?.listSlug, 'vip', 'case-insensitive identical name reuses slug');
+  const vipPlus = byEmail.get('b@example.org');
+  assert.ok(vipPlus);
+  assert.equal(vipPlus.listName, 'VIP+');
+  assert.notEqual(vipPlus.listSlug, 'vip');
+  assert.match(vipPlus.listSlug, /^vip_[0-9a-f]{4,}$/);
+  assert.ok(
+    bundle.warnings.some((w) => /List slug collision disambiguated: "VIP\+" -> "vip_[0-9a-f]+"/.test(w)),
+    JSON.stringify(bundle.warnings),
+  );
+});
+
+test('R4 P0-3 Case C: recognizes HubSpot multi-object Record ID headers and Email hard bounce reason suppression', () => {
+  const bundle = parseIncumbentCrmExport('hubspot', {
+    companiesCsv: 'Record ID - Companies,Company Name,Company Domain Name\n456,Acme Corp,acme.example',
+    peopleCsv: [
+      'Record ID - Contacts,Email,Record ID - Companies,Email hard bounce reason',
+      '123,alex@example.org,456,UNKNOWN_USER',
+      '124,active1@example.org,456,none',
+      '125,active2@example.org,456,false',
+      '126,active3@example.org,456,0',
+      '127,active4@example.org,456,N/A',
+      '128,active5@example.org,456,n/a',
+      '129,active6@example.org,456,NA',
+      '130,active7@example.org,456,',
+      '131,fullbox@example.org,456,MAILBOX_FULL',
+      '132,hardb@example.org,456,hard_bounce',
+    ].join('\n'),
+    dealsCsv: 'Record ID - Deals,Deal Name,Record ID - Companies,Record ID - Contacts,Amount\n789,Acme Annual,456,123,50000',
+  });
+  assert.equal(bundle.warnings.length, 0, JSON.stringify(bundle.warnings));
+  assert.deepEqual(bundle.companies[0].external_refs, { hubspot_id: '456' });
+  assert.equal(bundle.companies[0].custom_fields.record_id_companies, undefined);
+
+  const byEmail = new Map(bundle.people.map((p) => [p.primary_email_norm, p]));
+  const alex = byEmail.get('alex@example.org');
+  assert.deepEqual(alex?.external_refs, { hubspot_id: '123' });
+  assert.deepEqual(alex?.associated_company_ids, ['456']);
+  assert.equal(alex?.consent_state, 'withdrawn');
+  assert.equal(alex?.custom_fields.record_id_contacts, undefined);
+  assert.equal(alex?.custom_fields.record_id_companies, undefined);
+  assert.equal(alex?.custom_fields.email_hard_bounce_reason, undefined);
+
+  assert.equal(byEmail.get('active1@example.org')?.consent_state, undefined);
+  assert.equal(byEmail.get('active2@example.org')?.consent_state, undefined);
+  assert.equal(byEmail.get('active3@example.org')?.consent_state, undefined);
+  assert.equal(byEmail.get('active4@example.org')?.consent_state, undefined, 'N/A must not suppress');
+  assert.equal(byEmail.get('active5@example.org')?.consent_state, undefined, 'n/a must not suppress');
+  assert.equal(byEmail.get('active6@example.org')?.consent_state, undefined, 'NA must not suppress');
+  assert.equal(byEmail.get('active7@example.org')?.consent_state, undefined, 'empty must not suppress');
+  assert.equal(byEmail.get('fullbox@example.org')?.consent_state, 'withdrawn');
+  assert.equal(byEmail.get('hardb@example.org')?.consent_state, 'withdrawn');
+
+  // Verify generic CSV person parser applies identical N/A exemption & real hard-bounce suppression
+  const genericBounce = parseCsvRecords(
+    [
+      'Email,Email hard bounce reason',
+      'na_upper@example.org,N/A',
+      'na_lower@example.org,n/a',
+      'na_spaced@example.org,N / A',
+      'na_plain@example.org,NA',
+      'real_bounce@example.org,MAILBOX_FULL',
+      'hard_bounce@example.org,hard_bounce',
+    ].join('\n'),
+    'person',
+  );
+  const genericByEmail = new Map(genericBounce.rows.map((r) => [r.primary_email_norm, r]));
+  assert.equal(genericByEmail.get('na_upper@example.org')?.consent_state, undefined);
+  assert.equal(genericByEmail.get('na_lower@example.org')?.consent_state, undefined);
+  assert.equal(genericByEmail.get('na_spaced@example.org')?.consent_state, undefined);
+  assert.equal(genericByEmail.get('na_plain@example.org')?.consent_state, undefined);
+  assert.equal(genericByEmail.get('real_bounce@example.org')?.consent_state, 'withdrawn');
+  assert.equal(genericByEmail.get('hard_bounce@example.org')?.consent_state, 'withdrawn');
+
+  assert.deepEqual(bundle.deals[0].external_refs, { hubspot_id: '789' });
+  assert.deepEqual(bundle.deals[0].associated_company_ids, ['456']);
+  assert.deepEqual(bundle.deals[0].associated_contact_ids, ['123']);
+  assert.equal(bundle.deals[0].custom_fields.record_id_deals, undefined);
+});
+
+test('R4 P0-3 Case D: preserves Attio secondary emails and domains on custom_fields with explicit warnings', () => {
+  const bundle = parseIncumbentCrmExport('attio', {
+    companiesCsv: 'Record ID,Name,Domains\nco_1,Acme,"acme.io;acme.com;https://www.acme.io/about"',
+    peopleCsv: 'Record ID,Email Addresses\np_1,"x@example.org;y@example.org;X@EXAMPLE.ORG"',
+  });
+  assert.equal(bundle.companies[0].domain_norm, 'acme.io');
+  assert.deepEqual(bundle.companies[0].custom_fields.secondary_domains, ['acme.com']);
+  assert.ok(
+    bundle.warnings.some((w) => /Preserved 1 secondary domain\(s\) on custom_fields\.secondary_domains for acme\.io/.test(w)),
+    JSON.stringify(bundle.warnings),
+  );
+
+  assert.equal(bundle.people[0].primary_email_norm, 'x@example.org');
+  assert.deepEqual(bundle.people[0].custom_fields.secondary_emails, ['y@example.org']);
+  assert.ok(
+    bundle.warnings.some((w) => /Preserved 1 secondary email\(s\) on custom_fields\.secondary_emails for x@example\.org/.test(w)),
+    JSON.stringify(bundle.warnings),
+  );
+});
+
+test('R4 P0-3 Case E: quarantines deals with invalid currency codes instead of silently falling back to USD', () => {
+  const bundle = parseIncumbentCrmExport('hubspot', {
+    dealsCsv: [
+      'Record ID,Deal Name,Deal Stage,Amount,Currency',
+      'd_bad,Mystery Currency Deal,Proposal,10000,XYZ123',
+      'd_ok,Valid USD Deal,Proposal,5000,USD',
+      'd_empty,Omitted Currency Deal,Proposal,2500,',
+    ].join('\n'),
+  });
+  assert.equal(bundle.deals.length, 2, 'invalid currency deal must be quarantined out of bundle.deals');
+  assert.deepEqual(
+    bundle.deals.map((d) => d.title),
+    ['Valid USD Deal', 'Omitted Currency Deal'],
+  );
+  assert.equal(bundle.conflicts.length, 1);
+  assert.deepEqual(bundle.conflicts[0], {
+    object: 'deal',
+    reason: 'invalid_currency',
+    incoming_title: 'Mystery Currency Deal',
+    incoming_external_id: 'd_bad',
+    incoming_currency: 'XYZ123',
+    matched_ids: [],
+    existing_external_ids: [],
+    action: 'skipped',
+  });
+  assert.ok(
+    bundle.warnings.some((w) => /invalid currency "XYZ123"/i.test(w)),
+    JSON.stringify(bundle.warnings),
+  );
+});
+
+test('R4 S5.5 & P0-2 contracts: aligns combined migration CSV byte limit with 5 MiB HTTP body and accepts consent_state on gtmCaptureRequestSchema', () => {
+  assert.equal(LARGE_CSV_BODY_LIMIT_BYTES, 5 * 1024 * 1024);
+  assert.equal(MAX_MIGRATION_CSV_BYTES, 4 * 1024 * 1024);
+
+  const halfOver = 'a'.repeat(2 * 1024 * 1024 + 1024);
+  const combinedOver = migrationImportRequestSchema.safeParse({
+    source: 'hubspot',
+    companies_csv: halfOver,
+    people_csv: halfOver,
+  });
+  assert.equal(combinedOver.success, false, 'combined CSV payload > 4 MiB must be rejected at schema boundary');
+
+  for (const consent_state of ['granted', 'withdrawn', 'pending', 'unknown']) {
+    const ok = gtmCaptureRequestSchema.safeParse({
+      origin_bucket: 'linkedin_post_engager',
+      person: { email: 'lead@example.org', consent_state },
+    });
+    assert.equal(ok.success, true, `expected consent_state=${consent_state} to validate`);
+  }
+  assert.equal(
+    gtmCaptureRequestSchema.safeParse({
+      origin_bucket: 'linkedin_post_engager',
+      person: { email: 'lead@example.org', consent_state: 'bogus' },
+    }).success,
+    false,
+  );
 });

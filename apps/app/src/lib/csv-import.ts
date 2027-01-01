@@ -70,11 +70,13 @@ export const CSV_IMPORT_SOURCES: readonly CsvImportSourceDefinition[] = [
         'opted out of email': 'consent_state',
         'unsubscribed from all email': 'consent_state',
         hs_email_optout: 'consent_state',
+        'email hard bounce reason': 'consent_state',
         'consent state': 'consent_state',
       },
       deal: {
         'deal name': 'title',
         'record id': 'external_id',
+        'record id - deals': 'external_id',
         amount: 'amount_cents',
         'deal stage': 'stage_slug',
         pipeline: 'pipeline_slug',
@@ -280,6 +282,8 @@ export function getCsvImportSource(source: CsvImportSource): CsvImportSourceDefi
 export interface ParsedCsvPreview {
   headers: string[];
   rows: string[][];
+  parseError?: string;
+  rowWidthErrors?: string[];
 }
 
 export interface CsvTargetField {
@@ -428,6 +432,7 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     'opted out of email': 'consent_state',
     'unsubscribed from all email': 'consent_state',
     'email opt out': 'consent_state',
+    'email hard bounce reason': 'consent_state',
     hasoptedoutofemail: 'consent_state',
     'has opted out of email': 'consent_state',
     'opt out': 'consent_state',
@@ -477,6 +482,7 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     external_id: 'external_id',
     'external id': 'external_id',
     'record id': 'external_id',
+    'record id - deals': 'external_id',
     'deal id': 'external_id',
     'opportunity id': 'external_id',
     id: 'external_id',
@@ -509,13 +515,17 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
 
 /** RFC-4180 CSV parser supporting quoted fields, escaped double quotes, and CRLF/LF newlines. */
 export function parsePreviewCsv(rawText: string): ParsedCsvPreview {
-  const text = rawText.replace(/^\uFEFF/, '').trim();
-  if (!text) return { headers: [], rows: [] };
+  const text = rawText.replace(/^\uFEFF/, '');
+  if (!text.trim()) return { headers: [], rows: [] };
 
-  const records: string[][] = [];
+  const records: Array<{ line: number; cells: string[] }> = [];
   let row: string[] = [];
   let field = '';
   let inQuotes = false;
+  let lineNum = 1;
+  let rowStartLine = 1;
+  let rowHasContent = false;
+  let quoteStartLine = 1;
 
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i]!;
@@ -528,31 +538,75 @@ export function parsePreviewCsv(rawText: string): ParsedCsvPreview {
           inQuotes = false;
         }
       } else {
-        field += ch;
+        if (ch === '\r') {
+          if (text[i + 1] === '\n') {
+            field += '\r\n';
+            i += 1;
+          } else {
+            field += '\r';
+          }
+          lineNum += 1;
+        } else {
+          if (ch === '\n') lineNum += 1;
+          field += ch;
+        }
       }
       continue;
     }
-    if (ch === '"') {
+    if (!rowHasContent && ch !== '\r' && ch !== '\n') {
+      rowStartLine = lineNum;
+      rowHasContent = true;
+    }
+    if (ch === '"' && field.trim().length === 0) {
+      field = '';
       inQuotes = true;
+      quoteStartLine = lineNum;
     } else if (ch === ',') {
       row.push(field.trim());
       field = '';
     } else if (ch === '\r' || ch === '\n') {
       if (ch === '\r' && text[i + 1] === '\n') i += 1;
       row.push(field.trim());
-      if (row.some((cell) => cell.length > 0)) records.push(row);
+      if (row.some((cell) => cell.length > 0)) records.push({ line: rowStartLine, cells: row });
       row = [];
       field = '';
+      rowHasContent = false;
+      lineNum += 1;
     } else {
       field += ch;
     }
   }
+
+  if (inQuotes) {
+    return {
+      headers: records[0]?.cells ?? [],
+      rows: [],
+      parseError: `Malformed CSV: unterminated quoted field starting on line ${quoteStartLine}`,
+    };
+  }
+
   row.push(field.trim());
-  if (row.some((cell) => cell.length > 0)) records.push(row);
+  if (row.some((cell) => cell.length > 0)) records.push({ line: rowStartLine, cells: row });
 
   if (records.length === 0) return { headers: [], rows: [] };
-  const [headers, ...rows] = records;
-  return { headers: headers!, rows };
+  const [headerRec, ...dataRecs] = records;
+  const headers = headerRec!.cells;
+  const rows: string[][] = [];
+  const rowWidthErrors: string[] = [];
+  for (const rec of dataRecs) {
+    if (rec.cells.length !== headers.length) {
+      rowWidthErrors.push(
+        `Malformed CSV row ${rec.line}: expected ${headers.length} columns, found ${rec.cells.length}`,
+      );
+      continue;
+    }
+    rows.push(rec.cells);
+  }
+  return {
+    headers,
+    rows,
+    ...(rowWidthErrors.length > 0 ? { rowWidthErrors } : {}),
+  };
 }
 
 export function getCsvTargetFields(
@@ -895,6 +949,7 @@ export interface GtmRouterBatchRow {
     email: string;
     title?: string;
     linkedin_url?: string;
+    consent_state?: 'granted' | 'withdrawn' | 'unknown';
   };
   company?: {
     name: string;
@@ -903,57 +958,127 @@ export interface GtmRouterBatchRow {
   auto_enrich: boolean;
 }
 
-/** Extracts deduplicated GTM Router payloads (`POST /v1/gtm/capture`) from a parsed people CSV. */
+/**
+ * Extracts deduplicated GTM Router payloads (`POST /v1/gtm/capture`) from a parsed people CSV.
+ * Evaluates consent across EVERY row using canonical raw-tuple `resolveConsentEntries` and merges
+ * consent fail-closed across duplicate emails (`withdrawn` always beats `granted`/`unknown`).
+ */
 export function extractGtmRouterRows(
   parsed: ParsedCsvPreview,
   mapping: Record<string, string>,
   originBucket: string,
   maxRows = 100,
-): { rows: GtmRouterBatchRow[]; skippedMissingEmail: number; duplicateEmails: number } {
-  const activePairs = parsed.headers
-    .map((h, idx) => ({ idx, target: mapping[h] ?? '' }))
-    .filter((p) => p.target.length > 0);
-  const seen = new Set<string>();
-  const out: GtmRouterBatchRow[] = [];
+): {
+  rows: GtmRouterBatchRow[];
+  skippedMissingEmail: number;
+  duplicateEmails: number;
+  suppressedContacts: number;
+  warnings: string[];
+} {
+  const headerEntries = parsed.headers.map((header, idx) => {
+    const target = mapping[header] ?? '';
+    const headerSlug = normalizeHeaderSlug(header);
+    const isConsent = target === 'consent_state' || isConsentImportColumn(headerSlug);
+    const consentColKey = isConsentImportColumn(headerSlug) ? headerSlug : 'consent_state';
+    return { header, idx, target, headerSlug, isConsent, consentColKey };
+  });
+  const nonConsentPairs = headerEntries.filter((p) => p.target.length > 0 && p.target !== 'consent_state');
+  const consentPairs = headerEntries.filter((p) => p.isConsent);
+
+  const byEmail = new Map<
+    string,
+    { row: GtmRouterBatchRow; consentEntries: Array<readonly [string, unknown]> }
+  >();
+  const orderedEntries: Array<{ row: GtmRouterBatchRow; consentEntries: Array<readonly [string, unknown]> }> = [];
   let skippedMissingEmail = 0;
   let duplicateEmails = 0;
 
   for (const row of parsed.rows) {
     const obj: Record<string, string> = {};
-    for (const pair of activePairs) {
-      obj[pair.target] = normalizeCellValue(pair.target, row[pair.idx] ?? '');
+    for (const pair of nonConsentPairs) {
+      obj[pair.target] = normalizeCellValue(pair.target, row[pair.idx] ?? '', pair.header);
     }
     const email = (obj.primary_email_norm ?? '').trim().toLowerCase();
     if (!email || !email.includes('@')) {
       skippedMissingEmail += 1;
       continue;
     }
-    if (seen.has(email)) {
+
+    const rowConsentTuples: Array<readonly [string, unknown]> = [];
+    for (const pair of consentPairs) {
+      const rawCell = (row[pair.idx] ?? '').trim();
+      if (!rawCell) continue;
+      rowConsentTuples.push([pair.consentColKey, rawCell]);
+    }
+
+    const existing = byEmail.get(email);
+    if (existing) {
       duplicateEmails += 1;
+      if (rowConsentTuples.length > 0) {
+        existing.consentEntries.push(...rowConsentTuples);
+      }
       continue;
     }
-    seen.add(email);
+
+    if (orderedEntries.length >= maxRows) continue;
+
     const linkedinRaw = (obj.linkedin_url ?? '').trim();
     const validLinkedin = /^https?:\/\//i.test(linkedinRaw) ? linkedinRaw : undefined;
     const companyName = (obj.company_name ?? '').trim();
     const domain = (obj.domain_norm ?? '').trim() || undefined;
-    out.push({
-      origin_bucket: originBucket,
-      event_type: 'csv_batch_capture',
-      person: {
-        email,
-        ...(obj.first_name ? { first_name: obj.first_name } : {}),
-        ...(obj.last_name ? { last_name: obj.last_name } : {}),
-        ...(obj.title ? { title: obj.title } : {}),
-        ...(validLinkedin ? { linkedin_url: validLinkedin } : {}),
-      },
-      ...(companyName ? { company: { name: companyName, ...(domain ? { domain } : {}) } } : {}),
-      auto_enrich: false,
-    });
-    if (out.length >= maxRows) break;
+    const entry = {
+      row: {
+        origin_bucket: originBucket,
+        event_type: 'csv_batch_capture',
+        person: {
+          email,
+          ...(obj.first_name ? { first_name: obj.first_name } : {}),
+          ...(obj.last_name ? { last_name: obj.last_name } : {}),
+          ...(obj.title ? { title: obj.title } : {}),
+          ...(validLinkedin ? { linkedin_url: validLinkedin } : {}),
+        },
+        ...(companyName ? { company: { name: companyName, ...(domain ? { domain } : {}) } } : {}),
+        auto_enrich: false,
+      } satisfies GtmRouterBatchRow,
+      consentEntries: [...rowConsentTuples],
+    };
+    byEmail.set(email, entry);
+    orderedEntries.push(entry);
   }
 
-  return { rows: out, skippedMissingEmail, duplicateEmails };
+  const warnings: string[] = [];
+  let suppressedContacts = 0;
+  for (const entry of orderedEntries) {
+    if (entry.consentEntries.length > 0) {
+      const resolvedConsent = resolveConsentEntries(
+        entry.consentEntries,
+        'csv',
+        entry.row.person.email,
+        warnings,
+      );
+      if (resolvedConsent) {
+        entry.row.person.consent_state = resolvedConsent;
+      } else if (
+        entry.consentEntries.some(
+          ([k, v]) => k === 'consent_state' && String(v).trim().toLowerCase() === 'unknown',
+        )
+      ) {
+        entry.row.person.consent_state = 'unknown';
+      }
+    }
+    if (entry.row.person.consent_state === 'withdrawn') {
+      suppressedContacts += 1;
+      entry.row.auto_enrich = false;
+    }
+  }
+
+  return {
+    rows: orderedEntries.map((e) => e.row),
+    skippedMissingEmail,
+    duplicateEmails,
+    suppressedContacts,
+    warnings,
+  };
 }
 
 export const SAMPLE_LINKEDIN_AUDIENCE_CSV = `First Name,Last Name,Work Email,Job Title,Company Name,Website,LinkedIn URL
@@ -1004,8 +1129,8 @@ hs_d_2,Northstar Website Redesign Sprint,Discovery,$28000,2027-01-30,Northstar S
 Velocity Cloud,https://velocitycloud.io,SaaS,Prospect
 Northstar Studio,https://northstarstudio.co,Digital Agency,Customer`,
     person: `Full Name,Emails,Job Title,Company,Company Website,Groups
-Elena Park,elena@velocitycloud.io,VP of Revenue Operations,Velocity Cloud,https://velocitycloud.io,"Target Accounts;Q1 Buyers"
-Devon Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,https://northstarstudio.co,Target Accounts`,
+Elena Park,elena@velocitycloud.io,VP of Revenue Operations,Velocity Cloud,https://velocitycloud.io,"Target Contacts;Q1 Buyers"
+Devon Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,https://northstarstudio.co,Target Contacts`,
     deal: `Name,Value,Status,Close Date,Company
 Velocity Cloud Annual Platform,$68000,Proposal,2027-02-15,Velocity Cloud
 Northstar Website Redesign Sprint,$28000,Discovery,2027-01-30,Northstar Studio`,
@@ -1015,8 +1140,8 @@ Northstar Website Redesign Sprint,$28000,Discovery,2027-01-30,Northstar Studio`,
 attio_co_1,Velocity Cloud,velocitycloud.io,SaaS,$120000
 attio_co_2,Northstar Studio,northstarstudio.co,Digital Agency,$85000`,
     person: `Record ID,First Name,Last Name,Primary Email,Job Title,Associated Company,Associated Company Domain,Lists
-attio_p_1,Elena,Park,elena@velocitycloud.io,VP of Revenue Operations,Velocity Cloud,velocitycloud.io,Target Accounts
-attio_p_2,Devon,Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,northstarstudio.co,Target Accounts`,
+attio_p_1,Elena,Park,elena@velocitycloud.io,VP of Revenue Operations,Velocity Cloud,velocitycloud.io,Target Contacts
+attio_p_2,Devon,Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,northstarstudio.co,Target Contacts`,
     deal: `Record ID,Name,Deal Stage,Deal Value,Expected Close Date,Associated Company,Associated Company Domain
 attio_d_1,Velocity Cloud Annual Platform,Proposal,$68000,2027-02-15,Velocity Cloud,velocitycloud.io
 attio_d_2,Northstar Redesign Sprint,Discovery,$28000,2027-01-30,Northstar Studio,northstarstudio.co`,

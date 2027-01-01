@@ -1265,9 +1265,13 @@ export async function runChunkedCsvIngest(
   warnings: string[];
 }> {
   const parsed = parseCsvRecords(input.csvText, input.objectSlug);
+  if (parsed.fatalError) {
+    throw parsed.fatalError;
+  }
   const chunkSize = Math.max(1, Math.min(input.chunkSize ?? 250, 1000));
   let processedRows = 0;
   let failedRows = 0;
+  let rowWidthFailures = 0;
   let chunksProcessed = 0;
   const jobIds: string[] = [];
   const errorLines = ['row_index,unique_value,error'];
@@ -1277,6 +1281,12 @@ export async function runChunkedCsvIngest(
 
   const parseErrorsByRow = new Map<number, string[]>();
   for (const err of parsed.errors) {
+    if (err.code === 'INCONSISTENT_ROW_WIDTH') {
+      failedRows += 1;
+      rowWidthFailures += 1;
+      errorLines.push(`${err.line ?? err.rowIndex + 1},,${csvEscape(err.message)}`);
+      continue;
+    }
     const list = parseErrorsByRow.get(err.rowIndex) ?? [];
     list.push(err.message);
     parseErrorsByRow.set(err.rowIndex, list);
@@ -1314,7 +1324,7 @@ export async function runChunkedCsvIngest(
   }
 
   return {
-    totalRows: parsed.rawRowCount,
+    totalRows: parsed.rawRowCount + rowWidthFailures,
     chunksProcessed,
     processedRows,
     failedRows,

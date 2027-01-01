@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import {
+  CsvMalformedError,
   deriveImportedDealProbabilityBps,
+  disambiguateListSlug,
   isImportedDealStageMatched,
+  isValidIsoCurrency,
   normalizeDomain,
   normalizeEmail,
   parseIncumbentCrmExport,
@@ -26,13 +29,18 @@ export interface MigrationConflict {
     | 'existing_has_external_id'
     | 'multiple_external_id_matches'
     | 'multiple_name_matches'
-    | 'identity_conflict';
+    | 'identity_conflict'
+    | 'invalid_currency'
+    | 'malformed_csv_row';
   incoming_title?: string;
   incoming_name?: string;
   incoming_email?: string;
   incoming_domain?: string;
   incoming_external_id?: string | null;
+  incoming_currency?: string;
   company_id?: string | null;
+  line?: number;
+  message?: string;
   matched_ids: string[];
   existing_external_ids: string[];
   action: 'skipped' | 'updated_confirmed';
@@ -512,24 +520,32 @@ export class CrmPhase4Repository {
       }
 
       const defaultStages = resolvedPipelineSlug ? (stagesByPipeline.get(resolvedPipelineSlug) ?? []) : [];
-      const bundle = parseIncumbentCrmExport(
-        input.source,
-        {
-          companiesCsv: input.companiesCsv,
-          peopleCsv: input.peopleCsv,
-          dealsCsv: input.dealsCsv,
-        },
-        {
-          defaultPipelineSlug: resolvedPipelineSlug,
-          validPipelines: activePipelines,
-          validStages: defaultStages,
-          validStagesByPipeline: stagesByPipeline,
-          numberFormat: input.numberFormat,
-        },
-      );
+      let bundle: ReturnType<typeof parseIncumbentCrmExport>;
+      try {
+        bundle = parseIncumbentCrmExport(
+          input.source,
+          {
+            companiesCsv: input.companiesCsv,
+            peopleCsv: input.peopleCsv,
+            dealsCsv: input.dealsCsv,
+          },
+          {
+            defaultPipelineSlug: resolvedPipelineSlug,
+            validPipelines: activePipelines,
+            validStages: defaultStages,
+            validStagesByPipeline: stagesByPipeline,
+            numberFormat: input.numberFormat,
+          },
+        );
+      } catch (err) {
+        if (err instanceof CsvMalformedError) {
+          throw new CrmDomainError(422, 'MALFORMED_CSV', err.message, err.details);
+        }
+        throw err;
+      }
 
       const warnings = [...preParseWarnings, ...bundle.warnings];
-      const conflicts: MigrationConflict[] = [];
+      const conflicts: MigrationConflict[] = [...bundle.conflicts];
       const totalDealAmountByCurrency: Record<string, number> = {};
 
       // Enforce apply-time record quota against net NEW inserts (never rejecting update-only batches).
@@ -2465,10 +2481,29 @@ export class CrmPhase4Repository {
           const customFields = withExternalRefsInCustomFields(d.custom_fields, d.external_refs);
           const present = mergePresentFields(d.present_fields, undefined);
 
+          const rawCurrencyStr = typeof d.currency === 'string' ? d.currency.trim().toUpperCase() : '';
+          if (rawCurrencyStr && !isValidIsoCurrency(rawCurrencyStr)) {
+            conflicts.push({
+              object: 'deal',
+              reason: 'invalid_currency',
+              incoming_title: title,
+              incoming_external_id: extId,
+              incoming_currency: rawCurrencyStr,
+              company_id: companyId,
+              matched_ids: [],
+              existing_external_ids: [],
+              action: 'skipped',
+            });
+            warnings.push(
+              `${input.source}: quarantined deal "${title}" with invalid currency "${rawCurrencyStr}" (skipped; not coerced to USD)`,
+            );
+            continue;
+          }
+
           const hasPipeline = present.has('pipeline_slug');
           const hasStage = present.has('stage_slug') || (d.stage_slug !== undefined && d.stage_slug !== null);
           const hasAmount = present.has('amount_cents') || (d.amount_cents !== undefined && d.amount_cents !== null);
-          const hasCurrency = present.has('currency') || (typeof d.currency === 'string' && /^[A-Z]{3}$/.test(d.currency.trim().toUpperCase()));
+          const hasCurrency = present.has('currency') || (rawCurrencyStr !== '' && isValidIsoCurrency(rawCurrencyStr));
           const hasProbability = present.has('probability_bps') || (d.probability_bps !== undefined && d.probability_bps !== null);
           const hasCloseDate = present.has('close_date') || Boolean(d.close_date);
 
@@ -3003,10 +3038,80 @@ export class CrmPhase4Repository {
       let listsPlanned = 0;
       let listMembershipsPlanned = 0;
 
+      // Resolve list slugs against existing org lists across ALL target objects
+      // (public.crm_lists enforces UNIQUE (org_id, slug) org-wide) so distinct
+      // display names or non-person lists never collide with or receive person entries.
+      const resolvedListAssignments: Array<{ listSlug: string; listName: string; email: string }> = [];
+      if (bundle.listAssignments.length > 0) {
+        const existingListsRes = await client.query<{
+          id: string;
+          slug: string;
+          name: string;
+          target_object_slug: string;
+        }>(`SELECT id, slug, name, target_object_slug FROM public.crm_lists`);
+        const existingBySlug = new Map(existingListsRes.rows.map((r) => [r.slug, r]));
+        const existingByCanonicalName = new Map<
+          string,
+          { id: string; slug: string; name: string; target_object_slug: string }
+        >();
+        for (const r of existingListsRes.rows) {
+          if (r.target_object_slug !== 'person') continue;
+          const canon = r.name.trim().toLowerCase();
+          if (!existingByCanonicalName.has(canon)) existingByCanonicalName.set(canon, r);
+        }
+        const takenSlugs = new Set<string>(existingBySlug.keys());
+        const resolvedSlugByCanonicalName = new Map<string, { slug: string; name: string }>();
+
+        for (const assign of bundle.listAssignments) {
+          const trimmedName = assign.listName.trim();
+          const canon = trimmedName.toLowerCase();
+          let resolved = resolvedSlugByCanonicalName.get(canon);
+          if (!resolved) {
+            const byName = existingByCanonicalName.get(canon);
+            if (byName) {
+              resolved = { slug: byName.slug, name: byName.name };
+            } else {
+              const ownerBySlug = existingBySlug.get(assign.listSlug);
+              if (ownerBySlug && ownerBySlug.target_object_slug !== 'person') {
+                const newSlug = disambiguateListSlug(trimmedName, takenSlugs, assign.listSlug);
+                takenSlugs.add(newSlug);
+                resolved = { slug: newSlug, name: trimmedName };
+                warnings.push(
+                  `${input.source}: List slug collision disambiguated against existing ${ownerBySlug.target_object_slug} list "${ownerBySlug.name}": "${trimmedName}" -> "${newSlug}" (slug "${assign.listSlug}" already belongs to ${ownerBySlug.target_object_slug})`,
+                );
+              } else if (ownerBySlug && ownerBySlug.name.trim().toLowerCase() !== canon) {
+                const newSlug = disambiguateListSlug(trimmedName, takenSlugs, assign.listSlug);
+                takenSlugs.add(newSlug);
+                resolved = { slug: newSlug, name: trimmedName };
+                warnings.push(
+                  `${input.source}: List slug collision disambiguated: "${trimmedName}" -> "${newSlug}" (existing list "${ownerBySlug.name}" already uses slug "${assign.listSlug}")`,
+                );
+              } else if (takenSlugs.has(assign.listSlug) && !ownerBySlug) {
+                const newSlug = disambiguateListSlug(trimmedName, takenSlugs, assign.listSlug);
+                takenSlugs.add(newSlug);
+                resolved = { slug: newSlug, name: trimmedName };
+                warnings.push(
+                  `${input.source}: List slug collision disambiguated: "${trimmedName}" -> "${newSlug}" (slug "${assign.listSlug}" already claimed)`,
+                );
+              } else {
+                takenSlugs.add(assign.listSlug);
+                resolved = { slug: assign.listSlug, name: trimmedName };
+              }
+            }
+            resolvedSlugByCanonicalName.set(canon, resolved);
+          }
+          resolvedListAssignments.push({
+            listSlug: resolved.slug,
+            listName: resolved.name,
+            email: assign.email,
+          });
+        }
+      }
+
       if (dryRun) {
         const plannedLists = new Map<string, string>();
         const plannedMemberships = new Set<string>();
-        for (const assign of bundle.listAssignments) {
+        for (const assign of resolvedListAssignments) {
           const lowerEmail = assign.email.toLowerCase();
           const personKey = personIdByEmail.get(lowerEmail) ?? dryPersonKeyByEmail.get(lowerEmail);
           if (!personKey) continue;
@@ -3043,7 +3148,7 @@ export class CrmPhase4Repository {
 
         const uniqueLists = new Map<string, string>();
         const validAssignments: Array<{ listSlug: string; personId: string }> = [];
-        for (const assign of bundle.listAssignments) {
+        for (const assign of resolvedListAssignments) {
           const personId = personIdByEmail.get(assign.email.toLowerCase());
           if (!personId) continue;
           uniqueLists.set(assign.listSlug, assign.listName);
@@ -3053,15 +3158,24 @@ export class CrmPhase4Repository {
         if (uniqueLists.size > 0) {
           const listSlugs = [...uniqueLists.keys()];
           const listNames = listSlugs.map((s) => uniqueLists.get(s)!);
-          const lRes = await client.query<{ id: string; slug: string }>(
+          const lRes = await client.query<{ id: string; slug: string; target_object_slug: string }>(
             `INSERT INTO public.crm_lists (org_id, slug, name, target_object_slug)
              SELECT $1, u.slug, u.name, 'person'
              FROM unnest($2::text[], $3::text[]) AS u(slug, name)
-             ON CONFLICT (org_id, slug) DO UPDATE SET name = EXCLUDED.name
-             RETURNING id, slug`,
+             ON CONFLICT (org_id, slug) DO UPDATE SET name = public.crm_lists.name
+             RETURNING id, slug, target_object_slug`,
             [ctx.orgId, listSlugs, listNames],
           );
-          const listIdBySlug = new Map(lRes.rows.map((r) => [r.slug, r.id]));
+          const listIdBySlug = new Map<string, string>();
+          for (const r of lRes.rows) {
+            if (r.target_object_slug !== 'person') {
+              warnings.push(
+                `${input.source}: Skipped list "${r.slug}" because it belongs to ${r.target_object_slug}, not person`,
+              );
+              continue;
+            }
+            listIdBySlug.set(r.slug, r.id);
+          }
           const dedupedEntries = new Map<string, { listId: string; personId: string }>();
           for (const a of validAssignments) {
             const listId = listIdBySlug.get(a.listSlug);
@@ -3085,7 +3199,7 @@ export class CrmPhase4Repository {
             );
             listEntries = entries.length;
           }
-          listsCount = uniqueLists.size;
+          listsCount = listIdBySlug.size;
         }
 
         if (auditRecIds.length > 0) {
