@@ -785,7 +785,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       {
         dryRun: { type: 'boolean' },
         headers: strArr,
-        warnings: anyArr,
+        warnings: strArr,
         errors: anyArr,
       },
       ['ok', 'dryRun', 'headers', 'warnings'],
@@ -794,7 +794,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       {
         dryRun: { type: 'boolean' },
         headers: strArr,
-        warnings: anyArr,
+        warnings: strArr,
         job: anyObj,
       },
       ['ok', 'dryRun', 'headers', 'warnings', 'job'],

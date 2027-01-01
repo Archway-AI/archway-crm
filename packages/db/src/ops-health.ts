@@ -1520,6 +1520,7 @@ export async function requeueBuyerEffectForImmediateRetry(
        SET status = 'retrying',
            lease_id = NULL,
            next_attempt_at = now(),
+           step_receipts_json = step_receipts_json - 'mail_attempt_started',
            payload_json = payload_json - 'delivery_uncertain' - 'delivery_uncertain_step' - 'delivery_uncertain_provider' - 'delivery_uncertain_at',
            updated_at = now()
        WHERE org_id = $1 AND effect_key = $2
@@ -1618,7 +1619,7 @@ export async function confirmBuyerEffectMailSent(
            lease_id = NULL,
            next_attempt_at = now(),
            last_error = NULL,
-           step_receipts_json = step_receipts_json || $3::jsonb,
+           step_receipts_json = (step_receipts_json - 'mail_attempt_started') || $3::jsonb,
            payload_json = payload_json - 'delivery_uncertain' - 'delivery_uncertain_step' - 'delivery_uncertain_provider' - 'delivery_uncertain_at',
            updated_at = now()
        WHERE org_id = $1 AND effect_key = $2

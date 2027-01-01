@@ -725,6 +725,42 @@ describe(
       assert.equal(retryResC.json.item.status, 'completed');
       assert.equal(retryResC.json.item.payload_json.delivery_uncertain, undefined);
       assert.equal(sesMail.calls - sesCallsBeforeC, 2, 'Manual operator Retry now sends once after verification');
+
+      // Part E: Crash window after durable pre-send mail_attempt_started marker -> next worker claim NEVER re-sends SES!
+      const crashKey = `quote_accept:01944444-6666-7777-8888-${suffix}0001`;
+      await withOrgWriteQuery(
+        appPool,
+        ORG,
+        `INSERT INTO public.crm_buyer_effect_outbox
+          (org_id, effect_key, kind, payload_json, step_receipts_json, status, attempts, lease_id, next_attempt_at)
+         VALUES ($1, $2, 'quote_accepted', $3::jsonb, $4::jsonb, 'retrying', 0, NULL, now() - interval '1 minute')`,
+        [
+          ORG,
+          crashKey,
+          JSON.stringify({
+            quote: { id: '01944444-6666-7777-8888-000000000001', version_num: 1, title: 'Crash Quote', total_cents: 100000, currency: 'USD', signed_at: new Date().toISOString() },
+            dealId: dealC.id,
+            deal: null,
+            company: null,
+            line_items: [],
+            signers: [],
+            signer: { signer_name: 'Nora', signer_email: 'nora@r6verify.example' },
+            dealTransitionedToWon: false,
+            wonStageSlug: null,
+          }),
+          JSON.stringify({
+            mail_attempt_started: { completed_at: new Date().toISOString(), started_at: new Date().toISOString(), provider: 'ses' },
+          }),
+        ],
+      );
+      const sesCallsBeforeCrash = sesMail.calls;
+      const crashDrain = await drainSes(ORG, { forceDue: true });
+      assert.equal(crashDrain.deadLettered, 1);
+      assert.equal(sesMail.calls, sesCallsBeforeCrash, 'Unfinished non-idempotent attempt must NEVER blind-resend after worker crash/lease loss');
+      const crashedRow = await outboxRepo.getByKey(ORG, crashKey);
+      assert.equal(crashedRow.status, 'dead_letter');
+      assert.equal(crashedRow.payload_json.delivery_uncertain, true);
+      assert.match(String(crashedRow.last_error), /^DELIVERY_UNCERTAIN:/);
     });
 
     it('P0-7: booking with Google pending conference never prints htmlLink as Join link in confirmation email', async () => {
@@ -796,6 +832,54 @@ describe(
         assert.match(bookingEmail.text, /still being provisioned/i);
         assert.doesNotMatch(String(bookingEmail.html ?? ''), />Join link</i);
         assert.match(String(bookingEmail.html ?? ''), />Calendar event</i);
+
+        // Legacy persisted calendar_created receipt with meetingLink === htmlLink must NOT render Join link on retry
+        const legacyBookKey = `booking_create:legacy_${suffix}`;
+        const legacyHtmlLink = 'https://calendar.google.com/calendar/event?eid=legacy_eq_html';
+        await withOrgWriteQuery(
+          appPool,
+          ORG,
+          `INSERT INTO public.crm_buyer_effect_outbox
+            (org_id, effect_key, kind, payload_json, step_receipts_json, status, attempts, lease_id, next_attempt_at)
+           VALUES ($1, $2, 'booking_created', $3::jsonb, $4::jsonb, 'retrying', 1, NULL, now() - interval '1 minute')`,
+          [
+            ORG,
+            legacyBookKey,
+            JSON.stringify({
+              booking_id: `legacy_${suffix}`,
+              host_owner_id: 'alice_admin',
+              person_id: null,
+              company_id: null,
+              guest_name: 'Legacy Guest',
+              guest_email: 'legacy@r6verify.example',
+              company_name: 'Legacy Co',
+              slot_start_at: slotStart,
+              slot_end_at: new Date(Date.parse(slotStart) + 30 * 60_000).toISOString(),
+              duration_minutes: 30,
+              timezone: 'UTC',
+              notes: null,
+            }),
+            JSON.stringify({
+              calendar_created: {
+                completed_at: new Date().toISOString(),
+                skipped: false,
+                calendar_event: {
+                  provider: 'google_calendar',
+                  externalEventId: 'legacy_evt_1',
+                  htmlLink: legacyHtmlLink,
+                  meetingLink: legacyHtmlLink,
+                },
+              },
+            }),
+          ],
+        );
+        const mailBeforeLegacy = resendMail.sent.length;
+        const legacyDrain = await drainResend(ORG, { forceDue: true });
+        assert.equal(legacyDrain.completed, 1);
+        assert.equal(resendMail.sent.length, mailBeforeLegacy + 1);
+        const legacyEmail = resendMail.sent.at(-1);
+        assert.doesNotMatch(legacyEmail.text, /Join link:/i, 'Legacy receipt with meetingLink===htmlLink must not print Join link');
+        assert.match(legacyEmail.text, /Calendar event: https:\/\/calendar\.google\.com\/calendar\/event\?eid=legacy_eq_html/);
       } finally {
         delete process.env[envKey];
       }
@@ -806,12 +890,14 @@ describe(
       assert.match(spec.info.summary, /102 tables across 36 migrations/);
       assert.doesNotMatch(spec.info.summary, /98 tables/);
 
-      // MigrationResult.stage_distribution schema exists and matches live dry-run migration output
+      // MigrationResult.stage_distribution & BulkCsv string warnings schemas
       assert.ok(spec.components.schemas.MigrationStageDistributionEntry);
       assert.equal(
         spec.components.schemas.MigrationResult.properties.stage_distribution.items.$ref,
         '#/components/schemas/MigrationStageDistributionEntry',
       );
+      assert.equal(spec.components.schemas.BulkCsvDryRunResponse.properties.warnings.items.type, 'string');
+      assert.equal(spec.components.schemas.BulkCsvCommitResponse.properties.warnings.items.type, 'string');
 
       // Count /v1 operations whose primary JSON success schema requires >1 top-level keys (beyond just 'ok')
       let strictTopLevelOps = 0;
