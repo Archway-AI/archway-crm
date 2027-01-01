@@ -3812,132 +3812,569 @@ export class CrmRepository {
         unit_price_cents: number;
         discount_bps?: number;
         billing_interval?: string;
+        billing_frequency?: string;
         commerce_variant_id?: string;
         selling_plan_id?: string;
       }>;
     },
   ): Promise<{ quote: Record<string, unknown>; line_items: Record<string, unknown>[] }> {
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      const { record: deal } = await this.getRecordTx(client, ctx, 'deal', dealId);
-      const verRes = await client.query<{ next_ver: number }>(
-        `SELECT COALESCE(MAX(version_num), 0)::int + 1 AS next_ver FROM public.crm_quotes WHERE deal_id = $1`,
-        [deal.id],
-      );
-      const versionNum = verRes.rows[0]!.next_ver;
+    return withOrgTx(this.pool, ctx.orgId, async (client) => this.createQuoteTx(client, ctx, dealId, input));
+  }
 
-      let priced;
-      try {
-        priced = calculateQuotePricing({
-          targetCurrency: input.currency,
-          items: input.line_items.map((item) => ({
-            name: item.name,
-            sku: item.sku,
-            quantity: item.quantity,
-            unit_price_cents: item.unit_price_cents,
-            discount_bps: item.discount_bps ?? 0,
-            billing_interval: item.billing_interval ?? 'one_time',
-            commerce_variant_id: item.commerce_variant_id ?? null,
-            selling_plan_id: item.selling_plan_id ?? null,
-          })),
-        });
-      } catch (err) {
-        if (err instanceof QuotePricingError) {
-          throw new CrmDomainError(err.status, err.code, err.message, err.details);
+  private async createQuoteTx(
+    client: PoolClient,
+    ctx: ActorContext,
+    dealId: string,
+    input: {
+      title: string;
+      currency: string;
+      price_list_ref?: string;
+      expires_at?: string;
+      recipient_email?: string;
+      sync_to_deal?: boolean;
+      line_items: Array<{
+        name: string;
+        sku?: string;
+        quantity: number;
+        unit_price_cents: number;
+        discount_bps?: number;
+        billing_interval?: string;
+        billing_frequency?: string;
+        commerce_variant_id?: string;
+        selling_plan_id?: string;
+      }>;
+    },
+  ): Promise<{ quote: Record<string, unknown>; line_items: Record<string, unknown>[] }> {
+    const { record: deal } = await this.getRecordTx(client, ctx, 'deal', dealId);
+    const verRes = await client.query<{ next_ver: number }>(
+      `SELECT COALESCE(MAX(version_num), 0)::int + 1 AS next_ver FROM public.crm_quotes WHERE deal_id = $1`,
+      [deal.id],
+    );
+    const versionNum = verRes.rows[0]!.next_ver;
+
+    let priced;
+    try {
+      priced = calculateQuotePricing({
+        targetCurrency: input.currency,
+        items: input.line_items.map((item) => ({
+          name: item.name,
+          sku: item.sku,
+          quantity: item.quantity,
+          unit_price_cents: item.unit_price_cents,
+          discount_bps: item.discount_bps ?? 0,
+          billing_interval: item.billing_interval,
+          billing_frequency: item.billing_frequency,
+          commerce_variant_id: item.commerce_variant_id ?? null,
+          selling_plan_id: item.selling_plan_id ?? null,
+        })),
+      });
+    } catch (err) {
+      if (err instanceof QuotePricingError) {
+        throw new CrmDomainError(err.status, err.code, err.message, err.details);
+      }
+      throw err;
+    }
+
+    const totalCents = priced.total_cents;
+    const pricingMetadata: QuotePricingMetadata = {
+      ...priced.metadata,
+      price_book_slug: input.price_list_ref ?? priced.metadata.price_book_slug,
+    };
+    const computedItems = priced.line_items.map((li, idx) => {
+      const raw = input.line_items[idx]!;
+      return {
+        ...raw,
+        unit_price_cents: li.unit_price_cents,
+        discountBps: li.effective_discount_bps,
+        lineTotal: li.line_total_cents,
+        billing_interval: li.billing_frequency,
+      };
+    });
+
+    const qRes = await client.query<Record<string, unknown>>(
+      `INSERT INTO public.crm_quotes
+        (org_id, deal_id, version_num, title, status, price_list_ref, total_cents, currency, recipient_email, expires_at, synced_to_deal, pricing_metadata_json)
+       VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7, $8, $9, $10, $11::jsonb)
+       RETURNING *`,
+      [
+        ctx.orgId,
+        deal.id,
+        versionNum,
+        input.title,
+        input.price_list_ref ?? null,
+        totalCents,
+        priced.currency,
+        input.recipient_email ?? null,
+        input.expires_at ?? null,
+        input.sync_to_deal === true,
+        JSON.stringify(pricingMetadata),
+      ],
+    );
+    const quote = qRes.rows[0]!;
+
+    const savedItems: Record<string, unknown>[] =
+      computedItems.length === 0
+        ? []
+        : (
+            await client.query<Record<string, unknown>>(
+              `WITH src AS (
+                 SELECT u.name, u.sku, u.quantity, u.unit_price_cents, u.discount_bps, u.line_total_cents,
+                        u.billing_interval, u.commerce_variant_id, u.selling_plan_id, u.ord
+                 FROM unnest(
+                   $3::text[], $4::text[], $5::int[], $6::bigint[], $7::smallint[], $8::bigint[],
+                   $9::text[], $10::text[], $11::text[]
+                 ) WITH ORDINALITY AS u(
+                   name, sku, quantity, unit_price_cents, discount_bps, line_total_cents,
+                   billing_interval, commerce_variant_id, selling_plan_id, ord
+                 )
+               )
+               INSERT INTO public.crm_quote_line_items
+                 (org_id, quote_id, name, sku, quantity, unit_price_cents, discount_bps, line_total_cents, billing_interval, commerce_variant_id, selling_plan_id)
+               SELECT $1, $2, src.name, src.sku, src.quantity, src.unit_price_cents, src.discount_bps, src.line_total_cents,
+                      src.billing_interval, src.commerce_variant_id, src.selling_plan_id
+               FROM src
+               ORDER BY src.ord
+               RETURNING *`,
+              [
+                ctx.orgId,
+                quote.id,
+                computedItems.map((item) => item.name),
+                computedItems.map((item) => item.sku ?? null),
+                computedItems.map((item) => item.quantity),
+                computedItems.map((item) => item.unit_price_cents),
+                computedItems.map((item) => item.discountBps),
+                computedItems.map((item) => item.lineTotal),
+                computedItems.map((item) => item.billing_interval),
+                computedItems.map((item) => item.commerce_variant_id ?? null),
+                computedItems.map((item) => item.selling_plan_id ?? null),
+              ],
+            )
+          ).rows;
+
+    if (input.sync_to_deal === true) {
+      await client.query(
+        `UPDATE public.crm_deals SET amount_cents = $2, currency = $3, updated_at = now() WHERE id = $1`,
+        [deal.id, totalCents, priced.currency],
+      );
+    }
+
+    await appendAuditEvent(client, ctx, 'quote', String(quote.id), 'quote.created', {
+      deal_id: deal.id,
+      version_num: versionNum,
+      total_cents: totalCents,
+      currency: priced.currency,
+      pricing_metadata: pricingMetadata,
+    });
+
+    return { quote, line_items: savedItems };
+  }
+
+  async issueBuyerRoomAtomic(
+    ctx: ActorContext,
+    input: {
+      companyId?: string | null;
+      dealId?: string | null;
+      quoteId?: string | null;
+      createDraftQuote?: boolean;
+      quoteTitle?: string | null;
+      packagePreset?: 'saas_growth' | 'agency_retainer' | 'custom_quote';
+      currency?: string | null;
+      lineItems?: Array<{
+        name: string;
+        sku?: string;
+        quantity: number;
+        unit_price_cents: number;
+        discount_bps?: number;
+        billing_interval?: string;
+        billing_frequency?: string;
+        commerce_variant_id?: string;
+        selling_plan_id?: string;
+      }>;
+      syncToDeal?: boolean;
+      confirmOverwriteDealValue?: boolean;
+      allowClosedDealRevision?: boolean;
+      headline?: string | null;
+      welcomeNote?: string | null;
+      bookingUrl?: string | null;
+      expiresAt: string;
+      portalsBaseUrl: string;
+      mintToken: () => { rawToken: string; tokenSha256: string };
+      verifyToken: (rawToken: string) => { ok: true; orgId: string; tokenSha256: string } | { ok: false };
+    },
+  ): Promise<{
+    reused: boolean;
+    quoteCreated: boolean;
+    dealId: string;
+    companyId: string | null;
+    companyName: string;
+    quoteId: string;
+    token: string;
+    portalUrl: string;
+    portal: Record<string, unknown>;
+  }> {
+    const QUOTE_ROOM_URL_TOKEN_RE =
+      /\/q\/(pt1\.[A-Za-z0-9_-]{1,128}\.[0-9a-f]{24}\.[0-9a-f]{16})(?:[?#]|$)/;
+    const ELIGIBLE_OPEN_QUOTE_STATUSES = new Set(['draft', 'pending_approval', 'sent']);
+
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      let resolvedDealId: string | null = input.dealId ?? null;
+      let resolvedCompanyId: string | null = input.companyId ?? null;
+      let companyName = 'Your Team';
+
+      // Canonical lock order: always lock crm_deals before crm_quotes.
+      if (input.quoteId) {
+        const qLookup = await client.query<{ deal_id: string }>(
+          `SELECT deal_id FROM public.crm_quotes WHERE id = $1::uuid`,
+          [input.quoteId],
+        );
+        const quoteLookupRow = qLookup.rows[0];
+        if (!quoteLookupRow) {
+          throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${input.quoteId}' not found`);
         }
-        throw err;
+        const quoteDealId = String(quoteLookupRow.deal_id);
+        if (resolvedDealId && resolvedDealId !== quoteDealId) {
+          throw new CrmDomainError(
+            422,
+            'QUOTE_DEAL_MISMATCH',
+            `Quote '${input.quoteId}' does not belong to deal '${resolvedDealId}'`,
+            { quote_id: input.quoteId, deal_id: resolvedDealId, quote_deal_id: quoteDealId },
+          );
+        }
+        resolvedDealId = quoteDealId;
       }
 
-      const totalCents = priced.total_cents;
-      const pricingMetadata: QuotePricingMetadata = {
-        ...priced.metadata,
-        price_book_slug: input.price_list_ref ?? priced.metadata.price_book_slug,
-      };
-      const computedItems = priced.line_items.map((li, idx) => {
-        const raw = input.line_items[idx]!;
-        return {
-          ...raw,
-          unit_price_cents: li.unit_price_cents,
-          discountBps: li.effective_discount_bps,
-          lineTotal: li.line_total_cents,
-        };
-      });
+      let dealRow: Record<string, unknown> | null = null;
 
-      const qRes = await client.query<Record<string, unknown>>(
-        `INSERT INTO public.crm_quotes
-          (org_id, deal_id, version_num, title, status, price_list_ref, total_cents, currency, recipient_email, expires_at, synced_to_deal, pricing_metadata_json)
-         VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7, $8, $9, $10, $11::jsonb)
-         RETURNING *`,
-        [
-          ctx.orgId,
-          deal.id,
-          versionNum,
-          input.title,
-          input.price_list_ref ?? null,
-          totalCents,
-          priced.currency,
-          input.recipient_email ?? null,
-          input.expires_at ?? null,
-          input.sync_to_deal === true,
-          JSON.stringify(pricingMetadata),
-        ],
-      );
-      const quote = qRes.rows[0]!;
+      if (resolvedDealId) {
+        const dRes = await client.query<Record<string, unknown>>(
+          `SELECT d.*, c.name AS joined_company_name
+           FROM public.crm_deals d
+           LEFT JOIN public.crm_companies c
+             ON c.org_id = d.org_id AND c.id = d.company_id AND c.archived_at IS NULL
+           WHERE d.id = $1::uuid AND d.archived_at IS NULL
+           FOR UPDATE OF d`,
+          [resolvedDealId],
+        );
+        dealRow = dRes.rows[0] ? hydrateNumericCols(dRes.rows[0]) : null;
+        if (!dealRow) {
+          throw new CrmDomainError(404, 'DEAL_NOT_FOUND', `Deal '${resolvedDealId}' not found`);
+        }
+        if (dealRow.company_id) resolvedCompanyId = String(dealRow.company_id);
+        if (typeof dealRow.joined_company_name === 'string' && dealRow.joined_company_name.trim()) {
+          companyName = dealRow.joined_company_name.trim();
+        } else {
+          companyName = String(dealRow.title ?? 'Your Team');
+        }
+      } else if (resolvedCompanyId) {
+        const cRes = await client.query<Record<string, unknown>>(
+          `SELECT id, name FROM public.crm_companies WHERE id = $1::uuid AND archived_at IS NULL`,
+          [resolvedCompanyId],
+        );
+        const comp = cRes.rows[0];
+        if (!comp) {
+          throw new CrmDomainError(404, 'COMPANY_NOT_FOUND', `Company '${resolvedCompanyId}' not found`);
+        }
+        companyName = String(comp.name ?? 'Prospect Account');
 
-      const savedItems: Record<string, unknown>[] =
-        computedItems.length === 0
-          ? []
-          : (
-              await client.query<Record<string, unknown>>(
-                `WITH src AS (
-                   SELECT u.name, u.sku, u.quantity, u.unit_price_cents, u.discount_bps, u.line_total_cents,
-                          u.billing_interval, u.commerce_variant_id, u.selling_plan_id, u.ord
-                   FROM unnest(
-                     $3::text[], $4::text[], $5::int[], $6::bigint[], $7::smallint[], $8::bigint[],
-                     $9::text[], $10::text[], $11::text[]
-                   ) WITH ORDINALITY AS u(
-                     name, sku, quantity, unit_price_cents, discount_bps, line_total_cents,
-                     billing_interval, commerce_variant_id, selling_plan_id, ord
-                   )
-                 )
-                 INSERT INTO public.crm_quote_line_items
-                   (org_id, quote_id, name, sku, quantity, unit_price_cents, discount_bps, line_total_cents, billing_interval, commerce_variant_id, selling_plan_id)
-                 SELECT $1, $2, src.name, src.sku, src.quantity, src.unit_price_cents, src.discount_bps, src.line_total_cents,
-                        src.billing_interval, src.commerce_variant_id, src.selling_plan_id
-                 FROM src
-                 ORDER BY src.ord
-                 RETURNING *`,
-                [
-                  ctx.orgId,
-                  quote.id,
-                  computedItems.map((item) => item.name),
-                  computedItems.map((item) => item.sku ?? null),
-                  computedItems.map((item) => item.quantity),
-                  computedItems.map((item) => item.unit_price_cents),
-                  computedItems.map((item) => item.discountBps),
-                  computedItems.map((item) => item.lineTotal),
-                  computedItems.map((item) => item.billing_interval ?? 'one_time'),
-                  computedItems.map((item) => item.commerce_variant_id ?? null),
-                  computedItems.map((item) => item.selling_plan_id ?? null),
-                ],
-              )
-            ).rows;
-
-      if (input.sync_to_deal === true) {
-        await client.query(
-          `UPDATE public.crm_deals SET amount_cents = $2, currency = $3, updated_at = now() WHERE id = $1`,
-          [deal.id, totalCents, priced.currency],
+        const dealsRes = await client.query<Record<string, unknown>>(
+          `SELECT d.*,
+                  EXISTS (
+                    SELECT 1 FROM public.crm_quotes q
+                    WHERE q.org_id = d.org_id
+                      AND q.deal_id = d.id
+                      AND q.status IN ('draft', 'pending_approval', 'sent')
+                  ) AS has_eligible_quote
+           FROM public.crm_deals d
+           WHERE d.company_id = $1::uuid
+             AND d.archived_at IS NULL
+           ORDER BY (d.status = 'open') DESC, has_eligible_quote DESC, d.amount_cents DESC, d.updated_at DESC`,
+          [resolvedCompanyId],
+        );
+        const allDeals = dealsRes.rows.map((row) => hydrateNumericCols(row));
+        const openDeals = allDeals.filter((d) => String(d.status ?? 'open').toLowerCase() === 'open');
+        if (openDeals.length === 0) {
+          if (allDeals.length > 0) {
+            throw new CrmDomainError(
+              409,
+              'DEAL_ALREADY_CLOSED',
+              'Company has no open deal; closed deals cannot be shared into a buyer room without an explicit revision workflow.',
+              { company_id: resolvedCompanyId },
+            );
+          }
+          throw new CrmDomainError(
+            409,
+            'QUOTE_REQUIRED_FOR_BUYER_ROOM',
+            'Create a draft quote first before sharing a buyer room',
+            { company_id: resolvedCompanyId },
+          );
+        }
+        const selectedOpenDealId = String(openDeals[0]!.id);
+        const lockRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM public.crm_deals WHERE id = $1::uuid AND archived_at IS NULL FOR UPDATE`,
+          [selectedOpenDealId],
+        );
+        dealRow = lockRes.rows[0] ? hydrateNumericCols(lockRes.rows[0]) : null;
+        if (!dealRow) {
+          throw new CrmDomainError(404, 'DEAL_NOT_FOUND', `Deal '${selectedOpenDealId}' not found`);
+        }
+        resolvedDealId = selectedOpenDealId;
+      } else {
+        throw new CrmDomainError(
+          422,
+          'INVALID_REQUEST',
+          'Provide quote_id, deal_id, or company_id to share a buyer room',
         );
       }
 
-      await appendAuditEvent(client, ctx, 'quote', String(quote.id), 'quote.created', {
-        deal_id: deal.id,
-        version_num: versionNum,
-        total_cents: totalCents,
-        currency: priced.currency,
-        pricing_metadata: pricingMetadata,
-      });
+      const dealStatus = String(dealRow.status ?? 'open').toLowerCase();
+      if ((dealStatus === 'won' || dealStatus === 'lost') && !input.allowClosedDealRevision) {
+        throw new CrmDomainError(
+          409,
+          'DEAL_ALREADY_CLOSED',
+          'Cannot share a buyer room for a closed deal without an explicit revision workflow.',
+          { deal_id: resolvedDealId, status: dealStatus },
+        );
+      }
 
-      return { quote, line_items: savedItems };
+      const dealTitle = String(dealRow.title ?? 'Proposal');
+      const dealCurrency =
+        typeof dealRow.currency === 'string' && dealRow.currency.trim()
+          ? dealRow.currency.trim().toUpperCase()
+          : 'USD';
+      const existingAmountCents = Number(dealRow.amount_cents ?? 0);
+
+      let targetQuote: Record<string, unknown> | null = null;
+      let quoteCreated = false;
+
+      if (input.quoteId) {
+        const qRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM public.crm_quotes WHERE id = $1::uuid FOR UPDATE`,
+          [input.quoteId],
+        );
+        const explicitQuote = qRes.rows[0] ?? null;
+        if (!explicitQuote) {
+          throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${input.quoteId}' not found`);
+        }
+        const lockedQuoteDealId = String(explicitQuote.deal_id);
+        if (lockedQuoteDealId !== resolvedDealId) {
+          throw new CrmDomainError(
+            422,
+            'QUOTE_DEAL_MISMATCH',
+            `Quote '${input.quoteId}' does not belong to deal '${resolvedDealId}'`,
+            { quote_id: input.quoteId, deal_id: resolvedDealId, quote_deal_id: lockedQuoteDealId },
+          );
+        }
+        const qStatus = String(explicitQuote.status ?? '');
+        const allowedExplicit =
+          ELIGIBLE_OPEN_QUOTE_STATUSES.has(qStatus) ||
+          (input.allowClosedDealRevision === true && qStatus === 'accepted');
+        if (!allowedExplicit) {
+          throw new CrmDomainError(
+            409,
+            'QUOTE_NOT_ELIGIBLE',
+            `Quote '${explicitQuote.id}' has status '${qStatus}' and cannot be shared in a buyer room`,
+            { quote_id: explicitQuote.id, status: qStatus },
+          );
+        }
+        targetQuote = explicitQuote;
+      } else {
+        const openQRes = await client.query<Record<string, unknown>>(
+          `SELECT *
+           FROM public.crm_quotes
+           WHERE deal_id = $1::uuid
+             AND status IN ('draft', 'pending_approval', 'sent')
+           ORDER BY version_num DESC, created_at DESC
+           LIMIT 1
+           FOR UPDATE`,
+          [resolvedDealId],
+        );
+        targetQuote = openQRes.rows[0] ?? null;
+      }
+
+      if (!targetQuote) {
+        if (!input.createDraftQuote) {
+          throw new CrmDomainError(
+            409,
+            'QUOTE_REQUIRED_FOR_BUYER_ROOM',
+            'Create a draft quote first before sharing a buyer room',
+            { deal_id: resolvedDealId, company_id: resolvedCompanyId, deal_currency: dealCurrency },
+          );
+        }
+
+        const shouldSyncToDeal = input.syncToDeal === true;
+        if (shouldSyncToDeal && input.confirmOverwriteDealValue !== true) {
+          throw new CrmDomainError(
+            409,
+            'DEAL_OVERWRITE_CONFIRMATION_REQUIRED',
+            'Explicit confirm_overwrite_deal_value: true is required when sync_to_deal is enabled for buyer room creation',
+            { deal_id: resolvedDealId },
+          );
+        }
+
+        let quoteCurrency = dealCurrency;
+        let lineItemsToCreate: Array<{
+          name: string;
+          sku?: string;
+          quantity: number;
+          unit_price_cents: number;
+          discount_bps?: number;
+          billing_interval?: string;
+          billing_frequency?: string;
+          commerce_variant_id?: string;
+          selling_plan_id?: string;
+        }>;
+
+        if (Array.isArray(input.lineItems) && input.lineItems.length > 0) {
+          if (!input.currency || !input.currency.trim()) {
+            throw new CrmDomainError(
+              422,
+              'CURRENCY_REQUIRED',
+              `Explicit currency matching the deal currency (${dealCurrency}) is required when creating a draft quote`,
+              { deal_currency: dealCurrency },
+            );
+          }
+          const requestedCurrency = input.currency.trim().toUpperCase();
+          if (requestedCurrency !== dealCurrency && !(shouldSyncToDeal && input.confirmOverwriteDealValue === true)) {
+            throw new CrmDomainError(
+              422,
+              'QUOTE_CURRENCY_MISMATCH',
+              `Draft quote currency '${requestedCurrency}' must match deal currency '${dealCurrency}'`,
+              { deal_currency: dealCurrency, requested_currency: requestedCurrency },
+            );
+          }
+          quoteCurrency = requestedCurrency;
+          lineItemsToCreate = input.lineItems;
+        } else if (input.packagePreset === 'custom_quote' && Number.isSafeInteger(existingAmountCents) && existingAmountCents > 0) {
+          if (
+            input.currency &&
+            input.currency.trim().toUpperCase() !== dealCurrency &&
+            !(shouldSyncToDeal && input.confirmOverwriteDealValue === true)
+          ) {
+            throw new CrmDomainError(
+              422,
+              'QUOTE_CURRENCY_MISMATCH',
+              `Draft quote currency '${input.currency.trim().toUpperCase()}' must match deal currency '${dealCurrency}'`,
+              { deal_currency: dealCurrency, requested_currency: input.currency.trim().toUpperCase() },
+            );
+          }
+          quoteCurrency = dealCurrency;
+          lineItemsToCreate = [
+            {
+              name: dealTitle || `${companyName} Tailored Scope`,
+              sku: 'ABM-CUSTOM',
+              quantity: 1,
+              unit_price_cents: existingAmountCents,
+              discount_bps: 0,
+              billing_interval: 'one_time',
+              billing_frequency: 'one_time',
+            },
+          ];
+        } else {
+          throw new CrmDomainError(
+            422,
+            'LINE_ITEMS_REQUIRED',
+            `Explicit line_items and currency matching the deal (${dealCurrency}) are required when create_draft_quote is true`,
+            { deal_currency: dealCurrency },
+          );
+        }
+
+        const created = await this.createQuoteTx(client, ctx, resolvedDealId, {
+          title: input.quoteTitle?.trim() || input.headline?.trim() || `Prepared exclusively for ${companyName}`,
+          currency: quoteCurrency,
+          sync_to_deal: shouldSyncToDeal && input.confirmOverwriteDealValue === true,
+          line_items: lineItemsToCreate,
+        });
+        targetQuote = created.quote;
+        quoteCreated = true;
+      }
+
+      const quoteId = String(targetQuote.id);
+      const portalsBase = input.portalsBaseUrl.replace(/\/+$/, '');
+      const existingUrl = typeof targetQuote.buyer_room_url === 'string' ? targetQuote.buyer_room_url.trim() : '';
+      const existingMatch = QUOTE_ROOM_URL_TOKEN_RE.exec(existingUrl);
+      if (existingMatch?.[1]) {
+        const existingRawToken = existingMatch[1];
+        const verified = input.verifyToken(existingRawToken);
+        if (verified.ok && verified.orgId === ctx.orgId) {
+          const activeTokenRes = await client.query<Record<string, unknown>>(
+            `SELECT id, org_id, kind, slug, target_object_slug, target_record_id, config_json, expires_at, created_at
+             FROM public.crm_portal_tokens
+             WHERE kind = 'quote_room'
+               AND target_record_id = $1::uuid
+               AND token_sha256 = $2
+               AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > now())
+             LIMIT 1`,
+            [quoteId, verified.tokenSha256],
+          );
+          if (activeTokenRes.rows[0]) {
+            return {
+              reused: true,
+              quoteCreated: false,
+              dealId: resolvedDealId,
+              companyId: resolvedCompanyId,
+              companyName,
+              quoteId,
+              token: existingRawToken,
+              portalUrl: `${portalsBase}/q/${existingRawToken}`,
+              portal: activeTokenRes.rows[0]!,
+            };
+          }
+        }
+      }
+
+      const minted = input.mintToken();
+      const abmHeadline = input.headline?.trim() || `Prepared exclusively for ${companyName}`;
+      const abmWelcomeNote =
+        input.welcomeNote?.trim() ||
+        `We assembled this interactive proposal, Mutual Action Plan, and technical hub specifically for ${companyName}. Review scope, share security or procurement docs, or lock in a walkthrough below.`;
+      const slugBase =
+        companyName
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '_')
+          .replace(/^_|_$/g, '')
+          .slice(0, 42) || 'room';
+      const portalConfig: Record<string, unknown> = {
+        abm_microsite: true,
+        abm_headline: abmHeadline,
+        abm_welcome_note: abmWelcomeNote,
+        ...(input.bookingUrl ? { booking_url: input.bookingUrl } : {}),
+      };
+
+      const tokenRes = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_portal_tokens
+          (org_id, kind, slug, target_object_slug, target_record_id, token_sha256, config_json, expires_at, created_by)
+         VALUES ($1, 'quote_room', $2, 'quote', $3::uuid, $4, $5::jsonb, $6::timestamptz, $7)
+         RETURNING id, org_id, kind, slug, target_object_slug, target_record_id, config_json, expires_at, created_at`,
+        [
+          ctx.orgId,
+          `abm_${slugBase}`,
+          quoteId,
+          minted.tokenSha256,
+          JSON.stringify(portalConfig),
+          input.expiresAt,
+          ctx.actorId,
+        ],
+      );
+      const portalRow = tokenRes.rows[0]!;
+      const portalUrl = `${portalsBase}/q/${minted.rawToken}`;
+
+      await client.query(
+        `UPDATE public.crm_quotes SET buyer_room_url = $2, updated_at = now() WHERE id = $1::uuid`,
+        [quoteId, portalUrl],
+      );
+
+      return {
+        reused: false,
+        quoteCreated,
+        dealId: resolvedDealId,
+        companyId: resolvedCompanyId,
+        companyName,
+        quoteId,
+        token: minted.rawToken,
+        portalUrl,
+        portal: portalRow,
+      };
     });
   }
 
@@ -6723,7 +7160,7 @@ export class CrmRepository {
     ctx: ActorContext,
     // Public volume estimates inform territory matching only. Persisting one as
     // company ARR would change customer status and commercial cadence eligibility.
-    input: InboundLeadRouteRequest & { estimated_annual_cents?: number },
+    input: InboundLeadRouteRequest & { estimated_annual_cents?: number; deal_currency?: string },
   ): Promise<{
     assignedOwnerId: string;
     assignedTeamId: string | null;
@@ -6739,7 +7176,7 @@ export class CrmRepository {
   async routeInboundLeadTx(
     client: PoolClient,
     ctx: ActorContext,
-    input: InboundLeadRouteRequest & { estimated_annual_cents?: number },
+    input: InboundLeadRouteRequest & { estimated_annual_cents?: number; deal_currency?: string },
   ): Promise<{
     assignedOwnerId: string;
     assignedTeamId: string | null;
@@ -6928,6 +7365,7 @@ export class CrmRepository {
           pipeline_slug: pip?.slug ?? input.pipeline_slug ?? 'sales',
           stage_slug: pip?.first_stage ?? 'qualification',
           amount_cents: input.deal_amount_cents ?? 0,
+          ...(input.deal_currency ? { currency: input.deal_currency } : {}),
           company_id: company.id,
           primary_person_id: person.id,
           owner_id: assignedOwnerId,

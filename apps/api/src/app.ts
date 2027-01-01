@@ -83,6 +83,7 @@ import {
   publicQuoteCheckoutSchema,
   publicQuoteDocumentSubmitSchema,
   queueAgentProposalRequestSchema,
+  QuotePricingError,
   RbacDeniedError,
   releaseAgentLeaseSchema,
   resolveEffectiveRolePolicy,
@@ -6798,171 +6799,377 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot generate 1:1 ABM buyer rooms');
     }
     const parsed = createAbmRoomRequestSchema.parse(await c.req.json().catch(() => ({})));
-    if (!parsed.company_id && !parsed.deal_id) {
-      throw new CrmDomainError(422, 'INVALID_REQUEST', 'Provide either company_id or deal_id to generate a 1:1 buyer room');
+    if (!parsed.company_id && !parsed.deal_id && !parsed.quote_id) {
+      throw new CrmDomainError(
+        422,
+        'INVALID_REQUEST',
+        'Provide quote_id, deal_id, or company_id to generate a 1:1 buyer room',
+      );
     }
 
-    let dealId = parsed.deal_id ?? null;
-    let companyId = parsed.company_id ?? null;
-    let companyName = 'Your Team';
-    let dealTitle = '';
-    let existingAmountCents = 0;
+    const expiresAt = new Date(Date.now() + parsed.expires_in_hours * 3_600_000).toISOString();
+    const safeBooking = sanitizePublicHttpsUrl(parsed.booking_url);
 
-    if (dealId) {
-      const ctx360 = await cfg.repo.getRecordContext(actor, 'deal', dealId);
-      const d = ctx360.record as Record<string, unknown>;
-      dealTitle = String(d.title ?? 'Proposal');
-      existingAmountCents = Number(d.amount_cents ?? 0);
-      const comp = (ctx360.related?.company as Record<string, unknown> | null) ?? null;
-      if (comp?.id) companyId = String(comp.id);
-      if (comp?.name) companyName = String(comp.name);
-      else companyName = dealTitle;
-    } else if (companyId) {
-      const ctx360 = await cfg.repo.getRecordContext(actor, 'company', companyId);
-      const comp = ctx360.record as Record<string, unknown>;
-      companyName = String(comp.name ?? 'Prospect Account');
-      const existingDeals = (Array.isArray(ctx360.related?.deals) ? ctx360.related.deals : []) as Array<Record<string, unknown>>;
-      const openDeal = existingDeals.find((d) => String(d.status ?? 'open') === 'open') ?? existingDeals[0];
-      if (openDeal?.id) {
-        dealId = String(openDeal.id);
-        dealTitle = String(openDeal.title ?? `${companyName} Proposal`);
-        existingAmountCents = Number(openDeal.amount_cents ?? 0);
-      } else {
-        const defaultPackages = resolveEstimatorPackages(null, parsed.package_preset === 'agency_retainer' ? 'agency_retainer' : 'saas_growth');
-        const initialEstimate = computeEstimatorTotals(
-          defaultPackages,
-          defaultPackages.filter((p) => p.included_by_default).map((p) => ({ package_id: p.id, quantity: Math.max(1, p.default_qty) })),
-          'annual',
+    let roomResult: {
+      reused: boolean;
+      quoteCreated: boolean;
+      dealId: string;
+      companyId: string | null;
+      companyName: string;
+      quoteId: string;
+      token: string;
+      portalUrl: string;
+      portal: Record<string, unknown>;
+    };
+
+    if (typeof cfg.repo.issueBuyerRoomAtomic === 'function') {
+      roomResult = await cfg.repo.issueBuyerRoomAtomic(actor, {
+        companyId: parsed.company_id ?? null,
+        dealId: parsed.deal_id ?? null,
+        quoteId: parsed.quote_id ?? null,
+        createDraftQuote: parsed.create_draft_quote,
+        quoteTitle: parsed.quote_title ?? null,
+        packagePreset: parsed.package_preset,
+        currency: parsed.currency ?? null,
+        lineItems: parsed.line_items,
+        syncToDeal: parsed.sync_to_deal,
+        confirmOverwriteDealValue: parsed.confirm_overwrite_deal_value,
+        allowClosedDealRevision: parsed.allow_closed_deal_revision,
+        headline: parsed.headline ?? null,
+        welcomeNote: parsed.welcome_note ?? null,
+        bookingUrl: safeBooking,
+        expiresAt,
+        portalsBaseUrl,
+        mintToken: () => mintSignedPortalToken(actor.orgId, portalSecret),
+        verifyToken: (rawToken) => verifySignedPortalToken(rawToken, portalSecret),
+      });
+    } else {
+      // Fallback for unit tests injecting a lightweight mock repository: enforces identical domain boundaries.
+      const ELIGIBLE_OPEN_QUOTES = new Set(['draft', 'pending_approval', 'sent']);
+      const QUOTE_ROOM_TOKEN_RE =
+        /\/q\/(pt1\.[A-Za-z0-9_-]{1,128}\.[0-9a-f]{24}\.[0-9a-f]{16})(?:[?#]|$)/;
+
+      let dealId = parsed.deal_id ?? null;
+      let companyId = parsed.company_id ?? null;
+      let companyName = 'Your Team';
+      let dealTitle = '';
+      let dealCurrency = 'USD';
+      let dealStatus = 'open';
+      let existingAmountCents = 0;
+      let explicitQuote: Record<string, unknown> | null = null;
+
+      if (parsed.quote_id && typeof cfg.repo.getQuote === 'function') {
+        explicitQuote = await cfg.repo.getQuote(actor, parsed.quote_id);
+        const qDealId = String(explicitQuote.deal_id);
+        if (dealId && dealId !== qDealId) {
+          throw new CrmDomainError(
+            422,
+            'QUOTE_DEAL_MISMATCH',
+            `Quote '${parsed.quote_id}' does not belong to deal '${dealId}'`,
+          );
+        }
+        dealId = qDealId;
+      }
+
+      let deal360: Awaited<ReturnType<typeof cfg.repo.getRecordContext>> | null = null;
+
+      if (dealId) {
+        deal360 = await cfg.repo.getRecordContext(actor, 'deal', dealId);
+        const d = deal360.record as Record<string, unknown>;
+        dealTitle = String(d.title ?? 'Proposal');
+        dealStatus = String(d.status ?? 'open').toLowerCase();
+        dealCurrency =
+          typeof d.currency === 'string' && d.currency.trim() ? d.currency.trim().toUpperCase() : 'USD';
+        existingAmountCents = Number(d.amount_cents ?? 0);
+        const comp = (deal360.related?.company as Record<string, unknown> | null) ?? null;
+        if (comp?.id) companyId = String(comp.id);
+        if (comp?.name) companyName = String(comp.name);
+        else companyName = dealTitle;
+      } else if (companyId) {
+        const ctx360 = await cfg.repo.getRecordContext(actor, 'company', companyId);
+        const comp = ctx360.record as Record<string, unknown>;
+        companyName = String(comp.name ?? 'Prospect Account');
+        const existingDeals = (Array.isArray(ctx360.related?.deals) ? ctx360.related.deals : []) as Array<
+          Record<string, unknown>
+        >;
+        const openDeals = existingDeals.filter((d) => String(d.status ?? 'open').toLowerCase() === 'open');
+        if (openDeals.length === 0) {
+          if (existingDeals.length > 0) {
+            throw new CrmDomainError(
+              409,
+              'DEAL_ALREADY_CLOSED',
+              'Company has no open deal; closed deals cannot be shared into a buyer room without an explicit revision workflow.',
+              { company_id: companyId },
+            );
+          }
+          throw new CrmDomainError(
+            409,
+            'QUOTE_REQUIRED_FOR_BUYER_ROOM',
+            'Create a draft quote first before sharing a buyer room',
+            { company_id: companyId },
+          );
+        }
+        const selected = openDeals[0]!;
+        dealId = String(selected.id);
+        deal360 = await cfg.repo.getRecordContext(actor, 'deal', dealId);
+        const d = deal360.record as Record<string, unknown>;
+        dealTitle = String(d.title ?? `${companyName} Proposal`);
+        dealStatus = String(d.status ?? 'open').toLowerCase();
+        dealCurrency =
+          typeof d.currency === 'string' && d.currency.trim() ? d.currency.trim().toUpperCase() : 'USD';
+        existingAmountCents = Number(d.amount_cents ?? 0);
+      }
+
+      if (!dealId || !deal360) {
+        throw new CrmDomainError(404, 'DEAL_NOT_FOUND', 'Could not resolve a deal for this 1:1 buyer room');
+      }
+      if ((dealStatus === 'won' || dealStatus === 'lost') && !parsed.allow_closed_deal_revision) {
+        throw new CrmDomainError(
+          409,
+          'DEAL_ALREADY_CLOSED',
+          'Cannot share a buyer room for a closed deal without an explicit revision workflow.',
+          { deal_id: dealId, status: dealStatus },
         );
-        const createdDeal = await cfg.repo.createRecord(actor, 'deal', {
-          title: `${companyName} · 1:1 Tailored Proposal`,
-          company_id: companyId,
-          amount_cents: initialEstimate.quote_total_cents,
-          currency: 'USD',
-          owner_id: actor.actorId,
+      }
+
+      const existingQuotes = (Array.isArray(deal360.related?.quotes) ? deal360.related.quotes : []) as Array<
+        Record<string, unknown>
+      >;
+      let targetQuote: Record<string, unknown> | null = explicitQuote;
+      let quoteCreated = false;
+
+      if (targetQuote) {
+        const qStatus = String(targetQuote.status ?? '');
+        const allowedExplicit =
+          ELIGIBLE_OPEN_QUOTES.has(qStatus) ||
+          (parsed.allow_closed_deal_revision === true && qStatus === 'accepted');
+        if (!allowedExplicit) {
+          throw new CrmDomainError(
+            409,
+            'QUOTE_NOT_ELIGIBLE',
+            `Quote '${String(targetQuote.id)}' has status '${qStatus}' and cannot be shared in a buyer room`,
+          );
+        }
+      } else {
+        targetQuote =
+          existingQuotes.find((q) => ELIGIBLE_OPEN_QUOTES.has(String(q.status ?? 'draft').toLowerCase())) ?? null;
+      }
+
+      if (!targetQuote) {
+        if (!parsed.create_draft_quote) {
+          throw new CrmDomainError(
+            409,
+            'QUOTE_REQUIRED_FOR_BUYER_ROOM',
+            'Create a draft quote first before sharing a buyer room',
+            { deal_id: dealId, company_id: companyId, deal_currency: dealCurrency },
+          );
+        }
+        const shouldSyncToDeal = parsed.sync_to_deal === true;
+        if (shouldSyncToDeal && parsed.confirm_overwrite_deal_value !== true) {
+          throw new CrmDomainError(
+            409,
+            'DEAL_OVERWRITE_CONFIRMATION_REQUIRED',
+            'Explicit confirm_overwrite_deal_value: true is required when sync_to_deal is enabled for buyer room creation',
+            { deal_id: dealId },
+          );
+        }
+
+        let quoteCurrency = dealCurrency;
+        let lineItemsToCreate: Array<{
+          name: string;
+          sku?: string;
+          quantity: number;
+          unit_price_cents: number;
+          discount_bps?: number;
+          billing_interval?: string;
+          billing_frequency?: string;
+          commerce_variant_id?: string;
+          selling_plan_id?: string;
+        }>;
+
+        if (parsed.line_items && parsed.line_items.length > 0) {
+          if (!parsed.currency) {
+            throw new CrmDomainError(
+              422,
+              'CURRENCY_REQUIRED',
+              `Explicit currency matching the deal currency (${dealCurrency}) is required when creating a draft quote`,
+              { deal_currency: dealCurrency },
+            );
+          }
+          const reqCurrency = parsed.currency.trim().toUpperCase();
+          if (reqCurrency !== dealCurrency && !(shouldSyncToDeal && parsed.confirm_overwrite_deal_value === true)) {
+            throw new CrmDomainError(
+              422,
+              'QUOTE_CURRENCY_MISMATCH',
+              `Draft quote currency '${reqCurrency}' must match deal currency '${dealCurrency}'`,
+              { deal_currency: dealCurrency, requested_currency: reqCurrency },
+            );
+          }
+          quoteCurrency = reqCurrency;
+          lineItemsToCreate = parsed.line_items;
+        } else if (parsed.package_preset === 'custom_quote' && Number.isSafeInteger(existingAmountCents) && existingAmountCents > 0) {
+          if (
+            parsed.currency &&
+            parsed.currency.trim().toUpperCase() !== dealCurrency &&
+            !(shouldSyncToDeal && parsed.confirm_overwrite_deal_value === true)
+          ) {
+            throw new CrmDomainError(
+              422,
+              'QUOTE_CURRENCY_MISMATCH',
+              `Draft quote currency '${parsed.currency.trim().toUpperCase()}' must match deal currency '${dealCurrency}'`,
+              { deal_currency: dealCurrency, requested_currency: parsed.currency.trim().toUpperCase() },
+            );
+          }
+          quoteCurrency = dealCurrency;
+          lineItemsToCreate = [
+            {
+              name: dealTitle || `${companyName} Tailored Scope`,
+              sku: 'ABM-CUSTOM',
+              quantity: 1,
+              unit_price_cents: existingAmountCents,
+              discount_bps: 0,
+              billing_interval: 'one_time',
+              billing_frequency: 'one_time',
+            },
+          ];
+        } else {
+          throw new CrmDomainError(
+            422,
+            'LINE_ITEMS_REQUIRED',
+            `Explicit line_items and currency matching the deal (${dealCurrency}) are required when create_draft_quote is true`,
+            { deal_currency: dealCurrency },
+          );
+        }
+
+        const createdQuote = await cfg.repo.createQuote(actor, dealId, {
+          title: parsed.quote_title?.trim() || parsed.headline?.trim() || `Prepared exclusively for ${companyName}`,
+          currency: quoteCurrency,
+          sync_to_deal: shouldSyncToDeal && parsed.confirm_overwrite_deal_value === true,
+          line_items: lineItemsToCreate,
         });
-        dealId = String(createdDeal.id);
-        dealTitle = String(createdDeal.title ?? `${companyName} · 1:1 Tailored Proposal`);
-        existingAmountCents = initialEstimate.quote_total_cents;
+        targetQuote = createdQuote.quote;
+        quoteCreated = true;
+      }
+
+      const quoteId = String(targetQuote.id);
+      const existingRoomUrl =
+        typeof targetQuote.buyer_room_url === 'string' ? targetQuote.buyer_room_url.trim() : '';
+      const existingTokenMatch = QUOTE_ROOM_TOKEN_RE.exec(existingRoomUrl);
+      let reusedPortal: Record<string, unknown> | null = null;
+      let reusedToken: string | null = null;
+      if (existingTokenMatch?.[1] && typeof phase2.findActiveQuoteRoomToken === 'function') {
+        const verified = verifySignedPortalToken(existingTokenMatch[1], portalSecret);
+        if (verified.ok && verified.orgId === actor.orgId) {
+          const active = await phase2.findActiveQuoteRoomToken(actor, quoteId, verified.tokenSha256);
+          if (active) {
+            reusedPortal = active;
+            reusedToken = existingTokenMatch[1];
+          }
+        }
+      }
+
+      if (reusedPortal && reusedToken) {
+        roomResult = {
+          reused: true,
+          quoteCreated: false,
+          dealId,
+          companyId,
+          companyName,
+          quoteId,
+          token: reusedToken,
+          portalUrl: `${portalsBaseUrl}/q/${reusedToken}`,
+          portal: reusedPortal,
+        };
+      } else {
+        const minted = mintSignedPortalToken(actor.orgId, portalSecret);
+        const abmHeadline = parsed.headline?.trim() || `Prepared exclusively for ${companyName}`;
+        const abmWelcomeNote =
+          parsed.welcome_note?.trim() ||
+          `We assembled this interactive proposal, Mutual Action Plan, and technical hub specifically for ${companyName}. Review scope, share security or procurement docs, or lock in a walkthrough below.`;
+        const portalRecord = await phase2.createPortalToken(actor, {
+          kind: 'quote_room',
+          slug: `abm_${companyName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 42) || 'room'}`,
+          target_object_slug: 'quote',
+          target_record_id: quoteId,
+          tokenSha256: minted.tokenSha256,
+          expiresAt,
+          config: {
+            abm_microsite: true,
+            abm_headline: abmHeadline,
+            abm_welcome_note: abmWelcomeNote,
+            ...(safeBooking ? { booking_url: safeBooking } : {}),
+          },
+        });
+        roomResult = {
+          reused: false,
+          quoteCreated,
+          dealId,
+          companyId,
+          companyName,
+          quoteId,
+          token: minted.rawToken,
+          portalUrl: `${portalsBaseUrl}/q/${minted.rawToken}`,
+          portal: portalRecord,
+        };
       }
     }
 
-    if (!dealId) {
-      throw new CrmDomainError(404, 'DEAL_NOT_FOUND', 'Could not resolve or create a deal for this 1:1 buyer room');
-    }
+    if (!roomResult.reused) {
+      const existingMilestones = await dealRoom.listMilestones(actor.orgId, roomResult.dealId).catch(() => []);
+      if (existingMilestones.length === 0) {
+        const plusDays = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+        await dealRoom
+          .upsertMilestone(actor, roomResult.dealId, {
+            title: `Live walkthrough & scope alignment with ${roomResult.companyName}`,
+            owner_side: 'joint',
+            due_date: plusDays(5),
+            status: 'in_progress',
+            position: 0,
+          })
+          .catch(() => null);
+        await dealRoom
+          .upsertMilestone(actor, roomResult.dealId, {
+            title: 'Security, SOC 2 & order form sign-off',
+            owner_side: 'buyer',
+            due_date: plusDays(12),
+            status: 'pending',
+            position: 1,
+          })
+          .catch(() => null);
+        await dealRoom
+          .upsertMilestone(actor, roomResult.dealId, {
+            title: 'White-glove onboarding & go-live kickoff',
+            owner_side: 'seller',
+            due_date: plusDays(21),
+            status: 'pending',
+            position: 2,
+          })
+          .catch(() => null);
+      }
 
-    const deal360 = await cfg.repo.getRecordContext(actor, 'deal', dealId);
-    const existingQuotes = (Array.isArray(deal360.related?.quotes) ? deal360.related.quotes : []) as Array<Record<string, unknown>>;
-    let quoteId = existingQuotes[0]?.id ? String(existingQuotes[0].id) : null;
-
-    if (!quoteId) {
-      const pkgs = resolveEstimatorPackages(null, parsed.package_preset === 'agency_retainer' ? 'agency_retainer' : 'saas_growth');
-      const computed = computeEstimatorTotals(
-        pkgs,
-        pkgs.filter((p) => p.included_by_default).map((p) => ({ package_id: p.id, quantity: Math.max(1, p.default_qty) })),
-        'annual',
-      );
-      const lineItems =
-        parsed.package_preset === 'custom_quote' && existingAmountCents > 0
-          ? [
-              {
-                name: dealTitle || `${companyName} Tailored Scope`,
-                sku: 'ABM-CUSTOM',
-                quantity: 1,
-                unit_price_cents: existingAmountCents,
-                discount_bps: 0,
-                billing_interval: 'annual' as const,
-              },
-            ]
-          : computed.line_items.map(({ line_total_cents: _lt, ...li }) => li);
-
-      const createdQuote = await cfg.repo.createQuote(actor, dealId, {
-        title: parsed.headline?.trim() || `Prepared exclusively for ${companyName}`,
-        currency: 'USD',
-        sync_to_deal: true,
-        line_items: lineItems,
-      });
-      quoteId = String(createdQuote.quote.id);
-    }
-
-    const existingMilestones = await dealRoom.listMilestones(actor.orgId, dealId).catch(() => []);
-    if (existingMilestones.length === 0) {
-      const plusDays = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
-      await dealRoom
-        .upsertMilestone(actor, dealId, {
-          title: `Live walkthrough & scope alignment with ${companyName}`,
-          owner_side: 'joint',
-          due_date: plusDays(5),
-          status: 'in_progress',
-          position: 0,
-        })
-        .catch(() => null);
-      await dealRoom
-        .upsertMilestone(actor, dealId, {
-          title: 'Security, SOC 2 & order form sign-off',
-          owner_side: 'buyer',
-          due_date: plusDays(12),
-          status: 'pending',
-          position: 1,
-        })
-        .catch(() => null);
-      await dealRoom
-        .upsertMilestone(actor, dealId, {
-          title: 'White-glove onboarding & go-live kickoff',
-          owner_side: 'seller',
-          due_date: plusDays(21),
-          status: 'pending',
-          position: 2,
+      await cfg.repo
+        .createActivity(actor, {
+          object_slug: 'deal',
+          record_id: roomResult.dealId,
+          kind: 'note',
+          summary: `Generated 1:1 ABM Buyer Room for ${roomResult.companyName}: ${roomResult.portalUrl}`,
         })
         .catch(() => null);
     }
-
-    const minted = mintSignedPortalToken(actor.orgId, portalSecret);
-    const expiresAt = new Date(Date.now() + parsed.expires_in_hours * 3_600_000).toISOString();
-    const safeBooking = sanitizePublicHttpsUrl(parsed.booking_url);
-    const abmHeadline = parsed.headline?.trim() || `Prepared exclusively for ${companyName}`;
-    const abmWelcomeNote =
-      parsed.welcome_note?.trim() ||
-      `We assembled this interactive proposal, Mutual Action Plan, and technical hub specifically for ${companyName}. Review scope, share security or procurement docs, or lock in a walkthrough below.`;
-
-    const portalRecord = await phase2.createPortalToken(actor, {
-      kind: 'quote_room',
-      slug: `abm_${companyName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 42) || 'room'}`,
-      target_object_slug: 'quote',
-      target_record_id: quoteId,
-      tokenSha256: minted.tokenSha256,
-      expiresAt,
-      config: {
-        abm_microsite: true,
-        abm_preset: parsed.package_preset,
-        abm_headline: abmHeadline,
-        abm_welcome_note: abmWelcomeNote,
-        ...(safeBooking ? { booking_url: safeBooking } : {}),
-      },
-    });
-
-    const portalUrl = `${portalsBaseUrl}/q/${minted.rawToken}`;
-    await cfg.repo
-      .createActivity(actor, {
-        object_slug: 'deal',
-        record_id: dealId,
-        kind: 'note',
-        summary: `Generated 1:1 ABM Buyer Room for ${companyName}: ${portalUrl}`,
-      })
-      .catch(() => null);
 
     return c.json(
       {
         ok: true,
-        deal_id: dealId,
-        company_id: companyId,
-        quote_id: quoteId,
-        token: minted.rawToken,
-        portal_url: portalUrl,
-        embed_iframe_url: `${portalUrl}?embed=1`,
-        portal: portalRecord,
+        reused: roomResult.reused,
+        deal_id: roomResult.dealId,
+        company_id: roomResult.companyId,
+        quote_id: roomResult.quoteId,
+        token: roomResult.token,
+        portal_url: roomResult.portalUrl,
+        embed_iframe_url: `${roomResult.portalUrl}?embed=1`,
+        portal: roomResult.portal,
       },
-      201,
+      roomResult.reused ? 200 : 201,
     );
   });
 
@@ -7195,6 +7402,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         unit_price_cents: Number(li.unit_price_cents),
         discount_bps: Number(li.discount_bps ?? 0),
         line_total_cents: Number(li.line_total_cents),
+        billing_interval: li.billing_interval ? String(li.billing_interval) : 'one_time',
       })),
     });
     return new Response(Buffer.from(rendered.pdfBytes), {
@@ -8465,6 +8673,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const preset = typeof cfgJson.preset === 'string' ? cfgJson.preset : 'saas_pricing';
     const packages = resolveEstimatorPackages(cfgJson.packages, preset);
     const annualDiscountPct = annualDiscount(cfgJson.annual_discount_pct);
+    const currency =
+      typeof cfgJson.currency === 'string' && cfgJson.currency.trim()
+        ? cfgJson.currency.trim().toUpperCase()
+        : 'USD';
     const safeBookingUrl = sanitizePublicHttpsUrl(cfgJson.booking_url);
     return c.json({
       ok: true,
@@ -8472,6 +8684,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       estimator: {
         slug: typeof portal.slug === 'string' ? portal.slug : 'pricing-estimator',
         preset,
+        currency,
         eyebrow:
           typeof cfgJson.eyebrow === 'string' && cfgJson.eyebrow.trim() ? cfgJson.eyebrow.trim() : 'Interactive Pricing & Scope',
         title:
@@ -8514,7 +8727,21 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const preset = typeof portalCfg.preset === 'string' ? portalCfg.preset : 'saas_pricing';
     const packages = resolveEstimatorPackages(portalCfg.packages, preset);
     const annualDiscountPct = annualDiscount(portalCfg.annual_discount_pct);
-    const totals = computeEstimatorTotals(packages, parsed.selections, parsed.billing_cycle, annualDiscountPct);
+    const estimatorCurrency =
+      typeof portalCfg.currency === 'string' && portalCfg.currency.trim()
+        ? portalCfg.currency.trim().toUpperCase()
+        : 'USD';
+    let totals;
+    try {
+      totals = computeEstimatorTotals(packages, parsed.selections, parsed.billing_cycle, annualDiscountPct, {
+        currency: estimatorCurrency,
+      });
+    } catch (err) {
+      if (err instanceof QuotePricingError) {
+        throw new CrmDomainError(err.status, err.code, err.message, err.details);
+      }
+      throw err;
+    }
     if (totals.line_items.length === 0) {
       throw new CrmDomainError(422, 'INVALID_SELECTIONS', 'Select at least one valid package to generate an estimate');
     }
@@ -8542,11 +8769,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
       company_name: inferredCompany,
       domain: parsed.domain,
       industry: parsed.industry,
-      estimated_annual_cents: totals.annual_recurring_cents > 0 ? totals.annual_recurring_cents : totals.quote_total_cents,
+      estimated_annual_cents:
+        totals.annualized_recurring_cents > 0 ? totals.annualized_recurring_cents : totals.quote_total_cents,
       source: `pricing_estimator:${formSlug}`,
       create_deal: true,
       deal_title: `Self-Serve Proposal: ${inferredCompany}`,
       deal_amount_cents: totals.quote_total_cents,
+      deal_currency: totals.currency,
       pipeline_slug: typeof portalCfg.pipeline_slug === 'string' && portalCfg.pipeline_slug.trim() ? portalCfg.pipeline_slug.trim() : undefined,
       round_robin_pool: Array.isArray(portalCfg.round_robin_pool) ? (portalCfg.round_robin_pool as string[]) : undefined,
     });
@@ -8603,10 +8832,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
       const dealId = String(routed.deal.id);
       const quoteOut = await cfg.repo.createQuote(routeCtx, dealId, {
         title: `${inferredCompany} Custom Estimate (${parsed.billing_cycle === 'annual' ? 'Annual' : 'Monthly'})`,
-        currency: 'USD',
+        currency: totals.currency,
         recipient_email: parsed.email,
-        sync_to_deal: true,
-        line_items: totals.line_items.map(({ line_total_cents: _lt, ...li }) => li),
+        sync_to_deal: portalCfg.sync_quote_to_deal === true,
+        line_items: totals.line_items.map(({ line_total_cents: _lt, billing_frequency: _bf, ...li }) => li),
       });
       quoteId = String(quoteOut.quote.id);
 
@@ -8659,7 +8888,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       domain: parsed.domain,
       title: parsed.title,
       industry: parsed.industry,
-      estimatedAnnualCents: totals.annual_recurring_cents > 0 ? totals.annual_recurring_cents : totals.quote_total_cents,
+      estimatedAnnualCents:
+        totals.annualized_recurring_cents > 0 ? totals.annualized_recurring_cents : totals.quote_total_cents,
       notes: parsed.notes,
       heardAboutUs: parsed.heard_about_us,
       utmSource: parsed.utm_source,
@@ -8670,7 +8900,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       scoringPolicy,
     });
 
-    const estimateTotalFormatted = formatCanonicalMoney(totals.quote_total_cents, 'USD', {
+    const estimateTotalFormatted = formatCanonicalMoney(totals.quote_total_cents, totals.currency, {
       trimTrailingZeroDecimals: true,
     });
 
@@ -8771,10 +9001,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
         quote_room_url: quoteRoomUrl,
         quote_room_embed_url: quoteRoomEmbedUrl,
         booking_handoff_url: bookingHandoffUrl,
+        currency: totals.currency,
         quote_total_cents: totals.quote_total_cents,
         monthly_recurring_cents: totals.monthly_recurring_cents,
         annual_recurring_cents: totals.annual_recurring_cents,
         one_time_cents: totals.one_time_cents,
+        one_time_total_cents: totals.one_time_total_cents,
+        initial_due_cents: totals.initial_due_cents,
+        contract_term_months: totals.contract_term_months,
+        total_contract_value_cents: totals.total_contract_value_cents,
         gtm_tier: qual.gtmTier,
         qualification_score: qual.score,
       },

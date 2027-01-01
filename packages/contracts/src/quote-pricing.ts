@@ -107,9 +107,162 @@ export type QuotePricingErrorCode =
   | 'INVALID_QUANTITY'
   | 'INVALID_DISCOUNT'
   | 'INVALID_UNIT_PRICE'
+  | 'INVALID_BILLING_FREQUENCY'
+  | 'INVALID_CONTRACT_TERM'
+  | 'INCOMPATIBLE_BILLING_CYCLE'
   | 'MISSING_FX_RATE'
   | 'SKU_NOT_FOUND'
   | 'OUT_OF_RANGE';
+
+export type BillingFrequency = 'one_time' | 'monthly' | 'annual';
+
+export const BILLING_FREQUENCIES: readonly BillingFrequency[] = [
+  'one_time',
+  'monthly',
+  'annual',
+] as const;
+
+export function parseBillingFrequency(
+  raw?: string | null,
+  opts: { strict?: boolean } = {},
+): BillingFrequency {
+  if (raw === undefined || raw === null) return 'one_time';
+  const normalized = String(raw).trim().toLowerCase();
+  if (!normalized) return 'one_time';
+  if (normalized === 'one_time' || normalized === 'one-time' || normalized === 'onetime') {
+    return 'one_time';
+  }
+  if (normalized === 'monthly' || normalized === 'month' || normalized === 'mo') {
+    return 'monthly';
+  }
+  if (
+    normalized === 'annual' ||
+    normalized === 'annually' ||
+    normalized === 'yearly' ||
+    normalized === 'year' ||
+    normalized === 'yr'
+  ) {
+    return 'annual';
+  }
+  if (opts.strict) {
+    throw new QuotePricingError(
+      422,
+      'INVALID_BILLING_FREQUENCY',
+      `Invalid billing frequency '${raw}'. Expected one of: one_time, monthly, annual.`,
+      { billing_frequency: raw },
+    );
+  }
+  return 'one_time';
+}
+
+export function normalizeBillingFrequency(raw?: string | null): BillingFrequency {
+  return parseBillingFrequency(raw, { strict: false });
+}
+
+export function formatBillingFrequencyLabel(
+  freq?: string | null,
+  style: 'short' | 'long' | 'title' = 'short',
+): string {
+  const normalized = normalizeBillingFrequency(freq);
+  if (style === 'title') {
+    if (normalized === 'monthly') return 'Monthly';
+    if (normalized === 'annual') return 'Annual';
+    return 'One-time';
+  }
+  if (style === 'long') {
+    if (normalized === 'monthly') return '/month';
+    if (normalized === 'annual') return '/year';
+    return 'one-time';
+  }
+  if (normalized === 'monthly') return '/mo';
+  if (normalized === 'annual') return '/yr';
+  return 'one-time';
+}
+
+export interface QuoteCommercialSummary {
+  one_time_total_cents: number;
+  monthly_recurring_cents: number;
+  annual_recurring_cents: number;
+  initial_due_cents: number;
+  contract_term_months: number | null;
+  total_contract_value_cents: number;
+  has_recurring: boolean;
+}
+
+export interface CommercialSummaryLineInput {
+  line_total_cents?: number | string | null;
+  billing_frequency?: BillingFrequency | string | null;
+  billing_interval?: string | null;
+}
+
+export function summarizeQuoteCommercialTerms(
+  items: readonly CommercialSummaryLineInput[],
+  opts: { contractTermMonths?: number | null } = {},
+): QuoteCommercialSummary {
+  let oneTimeBig = 0n;
+  let monthlyBig = 0n;
+  let annualBig = 0n;
+
+  for (const item of items) {
+    const rawTotal = item.line_total_cents;
+    const numeric = typeof rawTotal === 'string' ? Number(rawTotal) : Number(rawTotal ?? 0);
+    if (!Number.isFinite(numeric) || numeric < 0) continue;
+    const totalBig = BigInt(Math.round(numeric));
+    const freq = normalizeBillingFrequency(item.billing_frequency ?? item.billing_interval);
+    if (freq === 'monthly') {
+      monthlyBig += totalBig;
+    } else if (freq === 'annual') {
+      annualBig += totalBig;
+    } else {
+      oneTimeBig += totalBig;
+    }
+  }
+
+  const hasRecurring = monthlyBig > 0n || annualBig > 0n;
+  const initialDueBig = oneTimeBig + monthlyBig + annualBig;
+
+  let contractTermMonths: number | null;
+  if (opts.contractTermMonths !== undefined && opts.contractTermMonths !== null) {
+    if (!Number.isSafeInteger(opts.contractTermMonths) || opts.contractTermMonths < 1) {
+      throw new QuotePricingError(
+        422,
+        'INVALID_CONTRACT_TERM',
+        `contract_term_months must be a positive integer (got ${String(opts.contractTermMonths)})`,
+      );
+    }
+    if (annualBig > 0n && opts.contractTermMonths < 12) {
+      throw new QuotePricingError(
+        422,
+        'INVALID_CONTRACT_TERM',
+        `contract_term_months (${opts.contractTermMonths}) cannot be shorter than 12 months when annual line items are present`,
+      );
+    }
+    contractTermMonths = opts.contractTermMonths;
+  } else if (annualBig > 0n) {
+    contractTermMonths = 12;
+  } else if (monthlyBig > 0n) {
+    contractTermMonths = 1;
+  } else {
+    contractTermMonths = null;
+  }
+
+  const tcvBig =
+    contractTermMonths === null
+      ? oneTimeBig
+      : oneTimeBig +
+        monthlyBig * BigInt(contractTermMonths) +
+        (annualBig * BigInt(contractTermMonths) + 6n) / 12n;
+
+  return {
+    one_time_total_cents: assertSafeBigInt(oneTimeBig, 'one_time_total_cents'),
+    monthly_recurring_cents: assertSafeBigInt(monthlyBig, 'monthly_recurring_cents'),
+    annual_recurring_cents: assertSafeBigInt(annualBig, 'annual_recurring_cents'),
+    initial_due_cents: assertSafeBigInt(initialDueBig, 'initial_due_cents'),
+    contract_term_months: contractTermMonths,
+    total_contract_value_cents: assertSafeBigInt(tcvBig, 'total_contract_value_cents'),
+    has_recurring: hasRecurring,
+  };
+}
 
 export class QuotePricingError extends Error {
   readonly status: number;
@@ -166,6 +319,7 @@ export interface QuotePricingLineInput {
   discount_bps?: number;
   extra_discount_bps?: number;
   billing_interval?: string;
+  billing_frequency?: BillingFrequency | string;
   commerce_variant_id?: string | null;
   selling_plan_id?: string | null;
 }
@@ -190,7 +344,8 @@ export interface PricedQuoteLineItem {
   line_subtotal_cents: number;
   line_discount_cents: number;
   line_total_cents: number;
-  billing_interval: string;
+  billing_interval: BillingFrequency;
+  billing_frequency: BillingFrequency;
   commerce_variant_id?: string | null;
   selling_plan_id?: string | null;
 }
@@ -206,6 +361,12 @@ export interface QuotePricingMetadata {
   subtotal_cents: number;
   discount_savings_cents: number;
   total_cents: number;
+  one_time_total_cents: number;
+  monthly_recurring_cents: number;
+  annual_recurring_cents: number;
+  initial_due_cents: number;
+  contract_term_months: number | null;
+  total_contract_value_cents: number;
 }
 
 export interface QuotePricingResult {
@@ -216,6 +377,12 @@ export interface QuotePricingResult {
   subtotal_cents: number;
   discount_savings_cents: number;
   total_cents: number;
+  one_time_total_cents: number;
+  monthly_recurring_cents: number;
+  annual_recurring_cents: number;
+  initial_due_cents: number;
+  contract_term_months: number | null;
+  total_contract_value_cents: number;
   missing_fx_pairs: string[];
   metadata: QuotePricingMetadata;
 }
@@ -227,6 +394,7 @@ export interface CalculateQuotePricingInput {
   priceBook?: QuotePricingPriceBook | null;
   fxRatesMicros?: ReadonlyMap<string, number>;
   calculatedAt?: string;
+  contractTermMonths?: number | null;
 }
 
 function assertSafeBigInt(val: bigint, label: string): number {
@@ -321,7 +489,28 @@ export function calculateQuotePricing(input: CalculateQuotePricingInput): QuoteP
     let bookDiscountBps = 0;
     let extraDiscountBps = 0;
     let effectiveDiscountBps = 0;
-    let billingInterval = req.billing_interval ?? 'one_time';
+    let billingInterval: BillingFrequency = 'one_time';
+    const hasExplicitFrequency =
+      req.billing_frequency !== undefined && String(req.billing_frequency).trim() !== '';
+    const hasExplicitInterval =
+      req.billing_interval !== undefined && String(req.billing_interval).trim() !== '';
+    if (hasExplicitFrequency && hasExplicitInterval) {
+      const parsedFreq = parseBillingFrequency(req.billing_frequency, { strict: true });
+      const parsedInt = parseBillingFrequency(req.billing_interval, { strict: true });
+      if (parsedFreq !== parsedInt) {
+        throw new QuotePricingError(
+          422,
+          'INVALID_BILLING_FREQUENCY',
+          `Conflicting billing_frequency ('${req.billing_frequency}') and billing_interval ('${req.billing_interval}') for '${skuLabel}'`,
+          { billing_frequency: req.billing_frequency, billing_interval: req.billing_interval },
+        );
+      }
+      billingInterval = parsedFreq;
+    } else if (hasExplicitFrequency) {
+      billingInterval = parseBillingFrequency(req.billing_frequency, { strict: true });
+    } else if (hasExplicitInterval) {
+      billingInterval = parseBillingFrequency(req.billing_interval, { strict: true });
+    }
 
     if (useCatalog) {
       if (!resolvedSku) {
@@ -350,7 +539,9 @@ export function calculateQuotePricing(input: CalculateQuotePricingInput): QuoteP
       }
       extraDiscountBps = extraRaw;
       resolvedName = resolvedName || product.name;
-      billingInterval = req.billing_interval ?? product.billing_interval ?? 'one_time';
+      if (!hasExplicitFrequency && !hasExplicitInterval) {
+        billingInterval = parseBillingFrequency(product.billing_interval, { strict: false });
+      }
 
       const bookEntry = bookEntries.get(resolvedSku);
       const rawSourceCurrency = bookEntry && priceBook ? priceBook.currency : product.currency;
@@ -457,6 +648,7 @@ export function calculateQuotePricing(input: CalculateQuotePricingInput): QuoteP
       line_discount_cents: lineDisc,
       line_total_cents: lineTot,
       billing_interval: billingInterval,
+      billing_frequency: billingInterval,
       ...(req.commerce_variant_id !== undefined ? { commerce_variant_id: req.commerce_variant_id } : {}),
       ...(req.selling_plan_id !== undefined ? { selling_plan_id: req.selling_plan_id } : {}),
     });
@@ -465,6 +657,9 @@ export function calculateQuotePricing(input: CalculateQuotePricingInput): QuoteP
   const subtotalCents = assertSafeBigInt(subtotalBig, 'quote subtotal_cents');
   const totalCents = assertSafeBigInt(totalBig, 'quote total_cents');
   const discountSavingsCents = Math.max(0, subtotalCents - totalCents);
+  const commercial = summarizeQuoteCommercialTerms(lineItems, {
+    contractTermMonths: input.contractTermMonths,
+  });
 
   const fxEntries = Object.values(fxRatesUsed);
   const singleFxRate =
@@ -486,6 +681,12 @@ export function calculateQuotePricing(input: CalculateQuotePricingInput): QuoteP
     subtotal_cents: subtotalCents,
     discount_savings_cents: discountSavingsCents,
     total_cents: totalCents,
+    one_time_total_cents: commercial.one_time_total_cents,
+    monthly_recurring_cents: commercial.monthly_recurring_cents,
+    annual_recurring_cents: commercial.annual_recurring_cents,
+    initial_due_cents: commercial.initial_due_cents,
+    contract_term_months: commercial.contract_term_months,
+    total_contract_value_cents: commercial.total_contract_value_cents,
   };
 
   return {
@@ -496,6 +697,12 @@ export function calculateQuotePricing(input: CalculateQuotePricingInput): QuoteP
     subtotal_cents: subtotalCents,
     discount_savings_cents: discountSavingsCents,
     total_cents: totalCents,
+    one_time_total_cents: commercial.one_time_total_cents,
+    monthly_recurring_cents: commercial.monthly_recurring_cents,
+    annual_recurring_cents: commercial.annual_recurring_cents,
+    initial_due_cents: commercial.initial_due_cents,
+    contract_term_months: commercial.contract_term_months,
+    total_contract_value_cents: commercial.total_contract_value_cents,
     missing_fx_pairs: [],
     metadata,
   };

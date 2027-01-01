@@ -199,6 +199,57 @@ export function MemoryStatus({status, retry}: {status:MemoryRead; retry:() => vo
   return <p>{status === 'loading' ? 'Loading…' : 'No notes saved.'}</p>;
 }
 
+const ELIGIBLE_BUYER_ROOM_QUOTE_STATUSES = new Set(['draft', 'pending_approval', 'sent']);
+
+export type BuyerRoomSharePlan =
+  | { action: 'share_quote'; body: { deal_id: string; quote_id: string; headline: string } }
+  | { action: 'share_company'; body: { company_id: string; headline: string } }
+  | { action: 'create_draft_quote'; notice: string }
+  | { action: 'blocked_closed'; notice: string };
+
+export function planBuyerRoomShareAction(input: {
+  slug: string;
+  recordId: string;
+  title: string;
+  recordStatus?: unknown;
+  quotes?: ReadonlyArray<Record<string, unknown>>;
+}): BuyerRoomSharePlan {
+  const headline = `Prepared exclusively for ${input.title}`;
+  if (input.slug === 'deal') {
+    const status = String(input.recordStatus ?? 'open').toLowerCase();
+    if (status === 'won' || status === 'lost') {
+      return {
+        action: 'blocked_closed',
+        notice: 'This deal is already closed. Start an explicit revision workflow before sharing a buyer room.',
+      };
+    }
+    const eligibleQuote = (input.quotes ?? []).find(
+      (q) => q?.id && ELIGIBLE_BUYER_ROOM_QUOTE_STATUSES.has(String(q.status ?? 'draft').toLowerCase()),
+    );
+    if (!eligibleQuote?.id) {
+      return {
+        action: 'create_draft_quote',
+        notice: 'Create a draft quote first before sharing a buyer room.',
+      };
+    }
+    return {
+      action: 'share_quote',
+      body: {
+        deal_id: input.recordId,
+        quote_id: String(eligibleQuote.id),
+        headline,
+      },
+    };
+  }
+  return {
+    action: 'share_company',
+    body: {
+      company_id: input.recordId,
+      headline,
+    },
+  };
+}
+
 export function Record360View({
   slug,
   initialContext,
@@ -876,25 +927,45 @@ export function Record360View({
   };
 
   const handleMintAbmRoom = async () => {
+    const plan = planBuyerRoomShareAction({
+      slug,
+      recordId,
+      title,
+      recordStatus: record.status,
+      quotes,
+    });
+    if (plan.action === 'blocked_closed') {
+      setMenuOpen(false);
+      setCrudNotice(plan.notice);
+      return;
+    }
+    if (plan.action === 'create_draft_quote') {
+      setMenuOpen(false);
+      setTab('quotes');
+      setBuildingQuote(true);
+      setCrudNotice(plan.notice);
+      return;
+    }
     setMintingPortal(true);
     setCrudNotice(null);
     try {
       const res = await fetch('/api/crm/abm/rooms', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          ...(slug === 'deal' ? { deal_id: recordId } : { company_id: recordId }),
-          headline: `Prepared exclusively for ${title}`,
-          package_preset: 'saas_growth',
-        }),
+        body: JSON.stringify(plan.body),
       });
       const json = (await res.json().catch(() => null)) as {
         ok?: boolean;
         portal_url?: string;
         portal?: { expires_at?: string };
-        error?: { message?: string };
+        error?: { code?: string; message?: string };
       } | null;
       if (!res.ok || !json?.ok || !json.portal_url) {
+        if (slug === 'deal' && json?.error?.code === 'QUOTE_REQUIRED_FOR_BUYER_ROOM') {
+          setMenuOpen(false);
+          setTab('quotes');
+          setBuildingQuote(true);
+        }
         setCrudNotice(json?.error?.message ?? 'Could not generate 1:1 ABM Buyer Room.');
         return;
       }

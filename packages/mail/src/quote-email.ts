@@ -1,4 +1,9 @@
-import { formatCanonicalMoney } from '@archwayai/crm-contracts';
+import {
+  formatBillingFrequencyLabel,
+  formatCanonicalMoney,
+  normalizeBillingFrequency,
+  summarizeQuoteCommercialTerms,
+} from '@archwayai/crm-contracts';
 
 export interface QuoteEmailSummary {
   title: string;
@@ -6,6 +11,7 @@ export interface QuoteEmailSummary {
   total_cents?: number | string | null;
   currency?: string | null;
   expires_at?: string | Date | null;
+  contract_term_months?: number | null;
 }
 
 export interface QuoteEmailLineItem {
@@ -16,6 +22,7 @@ export interface QuoteEmailLineItem {
   discount_bps?: number | string | null;
   line_total_cents?: number | string | null;
   billing_interval?: string | null;
+  billing_frequency?: string | null;
 }
 
 export interface QuoteProposalEmailInput {
@@ -86,20 +93,74 @@ export function buildQuoteProposalEmail(input: QuoteProposalEmailInput): Rendere
     };
   }
 
-  const textParts: string[] = [`Please review ${label}: ${title}.`];
+  const commercial = summarizeQuoteCommercialTerms(allItems, {
+    contractTermMonths: quote.contract_term_months ?? undefined,
+  });
+  const billingCue = commercial.has_recurring
+    ? commercial.one_time_total_cents === 0 && commercial.annual_recurring_cents === 0
+      ? 'Monthly billing'
+      : commercial.one_time_total_cents === 0 && commercial.monthly_recurring_cents === 0
+        ? 'Annual billing'
+        : 'Recurring & one-time billing'
+    : null;
+
+  const textParts: string[] = [
+    billingCue
+      ? `Please review ${label}: ${title} (${billingCue}).`
+      : `Please review ${label}: ${title}.`,
+  ];
 
   if (visibleItems.length > 0) {
     const itemLines = visibleItems.map((item) => {
       const name = String(item.name).trim();
       const qtyNum = Number(item.quantity);
       const qty = Number.isFinite(qtyNum) && qtyNum > 0 ? qtyNum : 1;
+      const freq = normalizeBillingFrequency(item.billing_frequency ?? item.billing_interval);
+      const freqShort = formatBillingFrequencyLabel(freq, 'short');
+      const freqTitle = formatBillingFrequencyLabel(freq, 'title');
+      const isRecurring = freq === 'monthly' || freq === 'annual';
       const lineTotal = formatMoney(item.line_total_cents, quote.currency);
-      return lineTotal ? `- ${name} (Qty ${qty}): ${lineTotal}` : `- ${name} (Qty ${qty})`;
+      if (lineTotal) {
+        return isRecurring
+          ? `- ${name} (Qty ${qty}): ${lineTotal} ${freqShort} (${freqTitle})`
+          : `- ${name} (Qty ${qty}): ${lineTotal} (${freqTitle})`;
+      }
+      return `- ${name} (Qty ${qty}, ${freqTitle})`;
     });
     if (remainingItems > 0) {
       itemLines.push(`- ...and ${remainingItems} more item(s) in the buyer room`);
     }
     textParts.push(`Line items:\n${itemLines.join('\n')}`);
+  }
+
+  if (commercial.has_recurring) {
+    const summaryLines: string[] = [];
+    if (commercial.one_time_total_cents > 0) {
+      const formatted = formatMoney(commercial.one_time_total_cents, quote.currency);
+      if (formatted) summaryLines.push(`- One-time: ${formatted}`);
+    }
+    if (commercial.monthly_recurring_cents > 0) {
+      const formatted = formatMoney(commercial.monthly_recurring_cents, quote.currency);
+      if (formatted) summaryLines.push(`- Monthly recurring: ${formatted} /mo`);
+    }
+    if (commercial.annual_recurring_cents > 0) {
+      const formatted = formatMoney(commercial.annual_recurring_cents, quote.currency);
+      if (formatted) summaryLines.push(`- Annual recurring: ${formatted} /yr`);
+    }
+    const dueInitialFormatted = formatMoney(commercial.initial_due_cents, quote.currency);
+    if (dueInitialFormatted) {
+      summaryLines.push(`- Due initially: ${dueInitialFormatted}`);
+    }
+    if (commercial.contract_term_months !== null) {
+      const tcvFormatted = formatMoney(commercial.total_contract_value_cents, quote.currency);
+      if (tcvFormatted) {
+        const termLabel = commercial.contract_term_months === 1 ? '1 month' : `${commercial.contract_term_months} months`;
+        summaryLines.push(`- Total contract value (${termLabel}): ${tcvFormatted}`);
+      }
+    }
+    if (summaryLines.length > 0) {
+      textParts.push(`Billing summary (${billingCue}):\n${summaryLines.join('\n')}`);
+    }
   }
 
   const linkLines: string[] = [];
@@ -113,7 +174,7 @@ export function buildQuoteProposalEmail(input: QuoteProposalEmailInput): Rendere
 
   const totalFormatted = formatMoney(quote.total_cents, quote.currency);
   const htmlBlocks: string[] = [
-    `<p style="margin:0 0 12px;font-size:15px;line-height:1.5">Please review <strong>${escapeHtml(title)}</strong> (${escapeHtml(label)}).</p>`,
+    `<p style="margin:0 0 12px;font-size:15px;line-height:1.5">Please review <strong>${escapeHtml(title)}</strong> (${escapeHtml(label)}${billingCue ? ` · ${escapeHtml(billingCue)}` : ''}).</p>`,
   ];
 
   if (visibleItems.length > 0) {
@@ -122,19 +183,66 @@ export function buildQuoteProposalEmail(input: QuoteProposalEmailInput): Rendere
         const name = escapeHtml(String(item.name).trim());
         const qtyNum = Number(item.quantity);
         const qty = Number.isFinite(qtyNum) && qtyNum > 0 ? qtyNum : 1;
+        const freq = normalizeBillingFrequency(item.billing_frequency ?? item.billing_interval);
+        const freqTitle = formatBillingFrequencyLabel(freq, 'title');
+        const freqShort = formatBillingFrequencyLabel(freq, 'short');
+        const isRecurring = freq === 'monthly' || freq === 'annual';
         const lineTotal = formatMoney(item.line_total_cents, quote.currency);
-        return `<tr><td style="padding:6px 8px;border-bottom:1px solid #e7e5e4">${name}</td><td style="padding:6px 8px;border-bottom:1px solid #e7e5e4;text-align:right">${qty}</td><td style="padding:6px 8px;border-bottom:1px solid #e7e5e4;text-align:right">${escapeHtml(lineTotal ?? '')}</td></tr>`;
+        const totalDisplay = lineTotal ? (isRecurring ? `${lineTotal} ${freqShort}` : `${lineTotal} one-time`) : '';
+        return `<tr><td style="padding:6px 8px;border-bottom:1px solid #e7e5e4">${name}</td><td style="padding:6px 8px;border-bottom:1px solid #e7e5e4;color:#57534e">${escapeHtml(freqTitle)}</td><td style="padding:6px 8px;border-bottom:1px solid #e7e5e4;text-align:right">${qty}</td><td style="padding:6px 8px;border-bottom:1px solid #e7e5e4;text-align:right">${escapeHtml(totalDisplay)}</td></tr>`;
       })
       .join('');
+    const breakdownRowsHtml: string[] = [];
+    if (commercial.has_recurring) {
+      if (commercial.one_time_total_cents > 0) {
+        const formatted = formatMoney(commercial.one_time_total_cents, quote.currency);
+        if (formatted) {
+          breakdownRowsHtml.push(
+            `<tr><td colspan="3" style="padding:5px 8px;color:#57534e">One-time</td><td style="padding:5px 8px;text-align:right;color:#57534e">${escapeHtml(formatted)}</td></tr>`,
+          );
+        }
+      }
+      if (commercial.monthly_recurring_cents > 0) {
+        const formatted = formatMoney(commercial.monthly_recurring_cents, quote.currency);
+        if (formatted) {
+          breakdownRowsHtml.push(
+            `<tr><td colspan="3" style="padding:5px 8px;color:#57534e">Monthly recurring</td><td style="padding:5px 8px;text-align:right;color:#57534e">${escapeHtml(`${formatted} /mo`)}</td></tr>`,
+          );
+        }
+      }
+      if (commercial.annual_recurring_cents > 0) {
+        const formatted = formatMoney(commercial.annual_recurring_cents, quote.currency);
+        if (formatted) {
+          breakdownRowsHtml.push(
+            `<tr><td colspan="3" style="padding:5px 8px;color:#57534e">Annual recurring</td><td style="padding:5px 8px;text-align:right;color:#57534e">${escapeHtml(`${formatted} /yr`)}</td></tr>`,
+          );
+        }
+      }
+      const dueInitialFormatted = formatMoney(commercial.initial_due_cents, quote.currency);
+      if (dueInitialFormatted) {
+        breakdownRowsHtml.push(
+          `<tr><td colspan="3" style="padding:5px 8px;color:#57534e">Due initially</td><td style="padding:5px 8px;text-align:right;color:#57534e">${escapeHtml(dueInitialFormatted)}</td></tr>`,
+        );
+      }
+      if (commercial.contract_term_months !== null) {
+        const tcvFormatted = formatMoney(commercial.total_contract_value_cents, quote.currency);
+        if (tcvFormatted) {
+          const termLabel = commercial.contract_term_months === 1 ? '1 mo' : `${commercial.contract_term_months} mo`;
+          breakdownRowsHtml.push(
+            `<tr><td colspan="3" style="padding:5px 8px;color:#57534e">Total contract value (${escapeHtml(termLabel)})</td><td style="padding:5px 8px;text-align:right;color:#57534e">${escapeHtml(tcvFormatted)}</td></tr>`,
+          );
+        }
+      }
+    }
     const totalRowHtml = totalFormatted
-      ? `<tr><td colspan="2" style="padding:8px;font-weight:600">Total</td><td style="padding:8px;text-align:right;font-weight:600">${escapeHtml(totalFormatted)}</td></tr>`
+      ? `<tr><td colspan="3" style="padding:8px;font-weight:600">Total</td><td style="padding:8px;text-align:right;font-weight:600">${escapeHtml(totalFormatted)}</td></tr>`
       : '';
     const extraNote =
       remainingItems > 0
         ? `<p style="margin:6px 0 0;font-size:12px;color:#57534e">And ${remainingItems} more item(s) in the buyer room.</p>`
         : '';
     htmlBlocks.push(
-      `<table style="width:100%;border-collapse:collapse;margin:12px 0;font-size:13px"><thead><tr><th style="padding:6px 8px;border-bottom:1px solid #d6d3d1;text-align:left">Item</th><th style="padding:6px 8px;border-bottom:1px solid #d6d3d1;text-align:right">Qty</th><th style="padding:6px 8px;border-bottom:1px solid #d6d3d1;text-align:right">Total</th></tr></thead><tbody>${rowsHtml}${totalRowHtml}</tbody></table>${extraNote}`,
+      `<table style="width:100%;border-collapse:collapse;margin:12px 0;font-size:13px"><thead><tr><th style="padding:6px 8px;border-bottom:1px solid #d6d3d1;text-align:left">Item</th><th style="padding:6px 8px;border-bottom:1px solid #d6d3d1;text-align:left">Billing</th><th style="padding:6px 8px;border-bottom:1px solid #d6d3d1;text-align:right">Qty</th><th style="padding:6px 8px;border-bottom:1px solid #d6d3d1;text-align:right">Total</th></tr></thead><tbody>${rowsHtml}${breakdownRowsHtml.join('')}${totalRowHtml}</tbody></table>${extraNote}`,
     );
   }
 

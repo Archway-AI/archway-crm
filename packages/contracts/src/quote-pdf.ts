@@ -1,4 +1,10 @@
 import { formatCanonicalMoney } from './money.js';
+import {
+  formatBillingFrequencyLabel,
+  normalizeBillingFrequency,
+  summarizeQuoteCommercialTerms,
+  type BillingFrequency,
+} from './quote-pricing.js';
 import faces from './quote-glyphs.js';
 
 export interface QuotePdfLineItem {
@@ -8,6 +14,8 @@ export interface QuotePdfLineItem {
   unit_price_cents: number;
   discount_bps?: number;
   line_total_cents: number;
+  billing_interval?: string | null;
+  billing_frequency?: BillingFrequency | string | null;
 }
 
 export interface QuotePdfInput {
@@ -19,6 +27,7 @@ export interface QuotePdfInput {
   companyName: string;
   currency: string;
   totalCents: number;
+  contractTermMonths?: number | null;
   expiresAt?: string | null;
   notes?: string | null;
   lineItems: QuotePdfLineItem[];
@@ -473,10 +482,16 @@ export function renderQuotePdfBuffer(input: QuotePdfInput): Uint8Array {
 
   newTablePage();
   for (const item of input.lineItems) {
+    const freq = normalizeBillingFrequency(item.billing_frequency ?? item.billing_interval);
+    const freqTitle = formatBillingFrequencyLabel(freq, 'title');
+    const freqShort = formatBillingFrequencyLabel(freq, 'short');
+    const isRecurring = freq === 'monthly' || freq === 'annual';
+    const priceSuffix = isRecurring ? ` ${freqShort}` : '';
     const lines = wrapWords(item.name, 26);
     if (item.discount_bps && item.discount_bps > 0) {
       lines.push(`${formatDiscountPct(item.discount_bps)}% discount`);
     }
+    lines.push(isRecurring ? `${freqTitle} (${freqShort})` : freqTitle);
     if (y < 125 + lines.length * 14 && y < top - 50) newTablePage();
     else if (y < top - 50) {
       y += 20;
@@ -484,8 +499,8 @@ export function renderQuotePdfBuffer(input: QuotePdfInput): Uint8Array {
       y -= 20;
     }
     write(328, String(item.quantity), 10, true);
-    write(436, formatCents(item.unit_price_cents, input.currency), 10, true);
-    write(564, formatCents(item.line_total_cents, input.currency), 10, true);
+    write(436, `${formatCents(item.unit_price_cents, input.currency)}${priceSuffix}`, 10, true);
+    write(564, `${formatCents(item.line_total_cents, input.currency)}${priceSuffix}`, 10, true);
     for (const line of lines) {
       if (y < 125) newTablePage();
       write(48, line);
@@ -502,8 +517,37 @@ export function renderQuotePdfBuffer(input: QuotePdfInput): Uint8Array {
   const totalDiscountCents = Math.max(0, grossSubtotalCents - input.totalCents);
   const hasDiscounts =
     totalDiscountCents > 0 || input.lineItems.some((item) => (item.discount_bps ?? 0) > 0);
+  const commercial = summarizeQuoteCommercialTerms(input.lineItems, {
+    contractTermMonths: input.contractTermMonths,
+  });
+  const commercialRows: Array<[string, string]> = [];
+  if (commercial.has_recurring) {
+    if (commercial.one_time_total_cents > 0) {
+      commercialRows.push(['One-time', formatCents(commercial.one_time_total_cents, input.currency)]);
+    }
+    if (commercial.monthly_recurring_cents > 0) {
+      commercialRows.push([
+        'Monthly recurring',
+        `${formatCents(commercial.monthly_recurring_cents, input.currency)} /mo`,
+      ]);
+    }
+    if (commercial.annual_recurring_cents > 0) {
+      commercialRows.push([
+        'Annual recurring',
+        `${formatCents(commercial.annual_recurring_cents, input.currency)} /yr`,
+      ]);
+    }
+    commercialRows.push(['Due initially', formatCents(commercial.initial_due_cents, input.currency)]);
+    if (commercial.contract_term_months !== null) {
+      const termUnit = commercial.contract_term_months === 1 ? '1 mo' : `${commercial.contract_term_months} mo`;
+      commercialRows.push([
+        `Total contract value (${termUnit})`,
+        formatCents(commercial.total_contract_value_cents, input.currency),
+      ]);
+    }
+  }
 
-  const summaryHeight = hasDiscounts ? 66 : 36;
+  const summaryHeight = (hasDiscounts ? 66 : 36) + commercialRows.length * 15;
   if (y - summaryHeight < 60) {
     startPageChrome();
   }
@@ -518,6 +562,14 @@ export function renderQuotePdfBuffer(input: QuotePdfInput): Uint8Array {
     y -= 18;
   } else {
     y -= 12;
+  }
+  if (commercialRows.length > 0) {
+    for (const [label, value] of commercialRows) {
+      write(436, label, 9.5, true);
+      write(564, value, 9.5, true);
+      y -= 15;
+    }
+    y -= 4;
   }
   write(564, 'Total  ' + formatCents(input.totalCents, input.currency), 17.25, true);
 
