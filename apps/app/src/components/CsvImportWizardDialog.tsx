@@ -12,14 +12,21 @@ import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import {
   autoMapCsvHeaders,
   buildMigrationRequestPayload,
+  computeCsvOperationFingerprint,
+  computeCsvTextSha256,
   CSV_IMPORT_SOURCES,
   detectDroppedEmailIdentityColumns,
+  findMatchingIncompleteImport,
   formatCurrencyTotals,
   getCsvImportSource,
   getSampleCsvForImport,
   MULTI_COLUMN_CSV_TARGETS,
   normalizeCellValue,
   parseMigrationDryRunPlan,
+  readPersistedCsvImportOperations,
+  removePersistedCsvImportOperation,
+  shouldBlockNewCreateOnlyImport,
+  upsertPersistedCsvImportOperation,
   failureFile,
   formatMigrateImportSummary,
   getCsvTargetFields,
@@ -29,14 +36,16 @@ import {
   type CsvCustomFieldMeta,
   type GenericDealImportMode,
   type ImportFailure,
+  type IncompleteImportManifestSummary,
   type MigrationDryRunPlan,
+  type PersistedCsvImportOperation,
   buildNormalizedCsv,
   extractGtmRouterRows,
   parsePreviewCsv,
   SAMPLE_LINKEDIN_AUDIENCE_CSV,
   type CsvImportSource,
 } from '@/lib/csv-import';
-import { normalizeIsoCurrency, type MigrationNumberFormat } from '@archwayai/crm-contracts';
+import { normalizeIsoCurrency, type MigrationDateFormat, type MigrationNumberFormat } from '@archwayai/crm-contracts';
 import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
 
 const SOURCE_OPTIONS: readonly SelectFieldOption[] = CSV_IMPORT_SOURCES.map((src) => ({
@@ -48,6 +57,13 @@ const NUMBER_FORMAT_OPTIONS: readonly SelectFieldOption[] = [
   { value: 'auto', label: 'Auto (warn on ambiguous)' },
   { value: 'us', label: 'US (1,234.56)' },
   { value: 'eu', label: 'EU (1.234,56)' },
+];
+
+const DATE_FORMAT_OPTIONS: readonly SelectFieldOption[] = [
+  { value: 'auto', label: 'Auto (ISO + unambiguous; flag ambiguous)' },
+  { value: 'iso', label: 'ISO (YYYY-MM-DD)' },
+  { value: 'mdy', label: 'US (MM/DD/YYYY)' },
+  { value: 'dmy', label: 'EU / UK (DD/MM/YYYY)' },
 ];
 
 const DEAL_IMPORT_MODE_OPTIONS: readonly SelectFieldOption[] = [
@@ -78,6 +94,9 @@ export function CsvImportWizardDialog({
   initialCustomMapping,
   initialDealImportMode,
   initialImportMode,
+  initialDateFormat,
+  initialIncompleteManifests,
+  initialPersistedOperations,
   onClose,
   onImported,
 }: {
@@ -90,6 +109,9 @@ export function CsvImportWizardDialog({
   initialCustomMapping?: Record<string, string>;
   initialDealImportMode?: GenericDealImportMode;
   initialImportMode?: 'standard' | 'gtm_router';
+  initialDateFormat?: MigrationDateFormat;
+  initialIncompleteManifests?: IncompleteImportManifestSummary[];
+  initialPersistedOperations?: PersistedCsvImportOperation[];
   onClose: () => void;
   onImported: (summary: string) => void;
 }) {
@@ -102,6 +124,7 @@ export function CsvImportWizardDialog({
   );
   const [dealImportMode, setDealImportMode] = useState<GenericDealImportMode>(() => initialDealImportMode ?? 'none');
   const [numberFormat, setNumberFormat] = useState<MigrationNumberFormat>('auto');
+  const [dateFormat, setDateFormat] = useState<MigrationDateFormat>(() => initialDateFormat ?? 'auto');
   const [originBucket, setOriginBucket] = useState('');
   const [csvRaw, setCsvRaw] = useState(() => initialCsvRaw ?? '');
   const [customMapping, setCustomMapping] = useState<Record<string, string>>(() => initialCustomMapping ?? {});
@@ -115,6 +138,15 @@ export function CsvImportWizardDialog({
   const [planConfirmed, setPlanConfirmed] = useState(false);
   const [droppedEmailColsConfirmed, setDroppedEmailColsConfirmed] = useState(false);
   const [reconciliationReport, setReconciliationReport] = useState<Record<string, unknown> | null>(null);
+  const [serverIncompleteManifests, setServerIncompleteManifests] = useState<IncompleteImportManifestSummary[]>(
+    () => initialIncompleteManifests ?? [],
+  );
+  const [localPendingOps, setLocalPendingOps] = useState<PersistedCsvImportOperation[]>(
+    () => initialPersistedOperations ?? readPersistedCsvImportOperations(),
+  );
+  const [dismissedRecoveryKey, setDismissedRecoveryKey] = useState<string | null>(null);
+  const [createOnlyDuplicateConfirmed, setCreateOnlyDuplicateConfirmed] = useState(false);
+  const [manifestRefreshNonce, setManifestRefreshNonce] = useState(0);
 
   const isStandardObject = objectSlug === 'company' || objectSlug === 'person' || objectSlug === 'deal';
   const uniqueFields = useMemo(() => getUniqueCustomFields(customFields), [customFields]);
@@ -178,9 +210,26 @@ export function CsvImportWizardDialog({
     () =>
       buildNormalizedCsv(parsed, effectiveMapping, dedupKey ?? '', {
         numberFormat,
+        dateFormat,
         requiredField: objectSlug === 'deal' && dedupKey === 'none' ? 'title' : undefined,
       }),
-    [dedupKey, effectiveMapping, numberFormat, objectSlug, parsed],
+    [dateFormat, dedupKey, effectiveMapping, numberFormat, objectSlug, parsed],
+  );
+  const normalizedFileSha256 = useMemo(
+    () => (normalized.csvText && normalized.validRowCount > 0 ? computeCsvTextSha256(normalized.csvText) : null),
+    [normalized.csvText, normalized.validRowCount],
+  );
+  const operationFingerprint = useMemo(
+    () =>
+      normalized.csvText && normalized.validRowCount > 0 && dedupKey
+        ? computeCsvOperationFingerprint({
+            objectSlug,
+            uniqueField: dedupKey,
+            csvText: normalized.csvText,
+            mapping: effectiveMapping,
+          })
+        : null,
+    [dedupKey, effectiveMapping, normalized.csvText, normalized.validRowCount, objectSlug],
   );
   const gtmBatch = useMemo(
     () =>
@@ -194,6 +243,7 @@ export function CsvImportWizardDialog({
   const [result, setResult] = useState('');
   const [failures, setFailures] = useState<ImportFailure[]>([]);
   const submitted = useRef(false);
+  const inFlight = useRef(false);
   const preset = isStandardObject && !gtmBatch && selectedSourceDef.usesIncumbentMigrator;
   const droppedEmailColumns = useMemo(
     () => (!preset ? detectDroppedEmailIdentityColumns(parsed, effectiveMapping, objectSlug, { importMode }) : []),
@@ -202,12 +252,74 @@ export function CsvImportWizardDialog({
   const droppedEmailColumnsKey = droppedEmailColumns.map((c) => `${c.header}:${c.identityCount}`).join('|');
   const requiresDroppedEmailAck = !preset && droppedEmailColumns.length > 0;
 
+  const matchedIncompleteRaw = useMemo(
+    () =>
+      !preset && !gtmBatch
+        ? findMatchingIncompleteImport({
+            objectSlug,
+            uniqueField: dedupKey,
+            fileSha256: normalizedFileSha256,
+            operationFingerprint,
+            localOps: localPendingOps,
+            serverManifests: serverIncompleteManifests,
+          })
+        : null,
+    [
+      dedupKey,
+      gtmBatch,
+      localPendingOps,
+      normalizedFileSha256,
+      objectSlug,
+      operationFingerprint,
+      preset,
+      serverIncompleteManifests,
+    ],
+  );
+  const activeIncompleteImport =
+    matchedIncompleteRaw && dismissedRecoveryKey !== matchedIncompleteRaw.key ? matchedIncompleteRaw : null;
+  const startAnotherBlocked = shouldBlockNewCreateOnlyImport(
+    activeIncompleteImport,
+    dedupKey,
+    createOnlyDuplicateConfirmed,
+  );
+
   useEffect(() => {
     setDryRunPlan(null);
     setDryRunError(null);
     setPlanConfirmed(false);
     setReconciliationReport(null);
-  }, [csvRaw, numberFormat, objectSlug, source]);
+  }, [csvRaw, dateFormat, numberFormat, objectSlug, source]);
+
+  useEffect(() => {
+    setDismissedRecoveryKey(null);
+    setCreateOnlyDuplicateConfirmed(false);
+  }, [normalizedFileSha256, dedupKey, objectSlug]);
+
+  useEffect(() => {
+    if (!open || preset || gtmBatch || result) return;
+    if (!initialPersistedOperations) {
+      setLocalPendingOps(readPersistedCsvImportOperations());
+    }
+    let cancelled = false;
+    const qs = new URLSearchParams({ object_slug: objectSlug });
+    if (dedupKey) qs.set('unique_field', dedupKey);
+    if (normalizedFileSha256) qs.set('file_sha256', normalizedFileSha256);
+    void (async () => {
+      try {
+        const res = await fetch(`/api/crm/bulk/csv/manifests?${qs.toString()}`, { cache: 'no-store' });
+        if (cancelled || !res.ok) return;
+        const json = (await res.json().catch(() => null)) as { ok?: boolean; manifests?: IncompleteImportManifestSummary[] } | null;
+        if (!cancelled && json?.ok && Array.isArray(json.manifests)) {
+          setServerIncompleteManifests(json.manifests);
+        }
+      } catch {
+        // Offline or preview fallback; localStorage persisted operations still surface recovery UI
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [dedupKey, gtmBatch, initialPersistedOperations, manifestRefreshNonce, normalizedFileSha256, objectSlug, open, preset, result]);
 
   useEffect(() => {
     setDroppedEmailColsConfirmed(false);
@@ -229,6 +341,7 @@ export function CsvImportWizardDialog({
       csvRaw,
       dryRun: true,
       numberFormat,
+      dateFormat,
     });
 
     void (async () => {
@@ -271,7 +384,7 @@ export function CsvImportWizardDialog({
     return () => {
       cancelled = true;
     };
-  }, [csvRaw, dryRunNonce, numberFormat, objectSlug, open, preset, result, source, step]);
+  }, [csvRaw, dateFormat, dryRunNonce, numberFormat, objectSlug, open, preset, result, source, step]);
 
   useDraftNavigation(open && !!csvRaw && !result);
   if (!open) return null;
@@ -383,20 +496,30 @@ export function CsvImportWizardDialog({
     setCustomMapping({});
   };
 
-  const handleImport = async () => {
-    if (!access.canWrite() || submitted.current || !count || missingCustomUniqueField || !dedupKey) return;
+  const handleImport = async (opts?: { resumeManifestId?: string | null; forceNewManifest?: boolean }) => {
+    const isExplicitRecovery = Boolean(opts?.resumeManifestId || opts?.forceNewManifest);
+    if (!access.canWrite() || inFlight.current || importing || !count || missingCustomUniqueField || !dedupKey) return;
+    if (submitted.current && !isExplicitRecovery) return;
     if (requiresDroppedEmailAck && !droppedEmailColsConfirmed) {
       setErrorMsg('Acknowledge skipped email identity columns before proceeding with import.');
       return;
     }
-    submitted.current = true;
-    const failed: ImportFailure[] = [];
+    const resumeManifestId = opts?.forceNewManifest ? null : (opts?.resumeManifestId ?? null);
+    if (!preset && !gtmBatch && !resumeManifestId && activeIncompleteImport && !opts?.forceNewManifest) {
+      if (dedupKey === 'none') {
+        setErrorMsg('Resume the interrupted create-only import or explicitly confirm duplicate creation risk before starting another import.');
+        return;
+      }
+    }
     if (objectSlug === 'person' && importMode === 'gtm_router') {
       const batchRows = gtmBatch?.rows ?? [];
       if (batchRows.length === 0) {
         setErrorMsg('Map a work email column and add at least one valid address before routing leads.');
         return;
       }
+      submitted.current = true;
+      inFlight.current = true;
+      const failed: ImportFailure[] = [];
       setImporting(true);
       setErrorMsg(null);
       let routed = 0;
@@ -451,6 +574,7 @@ export function CsvImportWizardDialog({
       } catch {
         setErrorMsg('Routing unconfirmed. Check People before starting another import.');
       } finally {
+        inFlight.current = false;
         setImporting(false);
       }
       return;
@@ -460,27 +584,31 @@ export function CsvImportWizardDialog({
       setErrorMsg(`No valid rows with a mapped "${keyName}" column found to import.`);
       return;
     }
+    if (preset) {
+      if (source === 'generic' || (objectSlug !== 'company' && objectSlug !== 'person' && objectSlug !== 'deal')) {
+        setErrorMsg('Invalid migration preset configuration.');
+        return;
+      }
+      if (!dryRunPlan || !planConfirmed) {
+        setErrorMsg('Review and confirm the server migration dry-run plan before applying.');
+        return;
+      }
+    }
+    submitted.current = true;
+    inFlight.current = true;
+    const failed: ImportFailure[] = [];
     setImporting(true);
     setErrorMsg(null);
     try {
       let res: Response;
       if (preset) {
-        if (source === 'generic' || (objectSlug !== 'company' && objectSlug !== 'person' && objectSlug !== 'deal')) {
-          submitted.current = false;
-          setErrorMsg('Invalid migration preset configuration.');
-          return;
-        }
-        if (!dryRunPlan || !planConfirmed) {
-          submitted.current = false;
-          setErrorMsg('Review and confirm the server migration dry-run plan before applying.');
-          return;
-        }
         const payload = buildMigrationRequestPayload({
-          source,
-          objectSlug,
+          source: source as Exclude<CsvImportSource, 'generic'>,
+          objectSlug: objectSlug as 'company' | 'person' | 'deal',
           csvRaw,
           dryRun: false,
           numberFormat,
+          dateFormat,
         });
         res = await fetch('/api/crm/import/migrate', {
           method: 'POST',
@@ -488,6 +616,32 @@ export function CsvImportWizardDialog({
           body: JSON.stringify(payload),
         });
       } else {
+        const chunkSize = 250;
+        const fileSha256 = normalizedFileSha256 ?? computeCsvTextSha256(normalized.csvText);
+        const fingerprint =
+          operationFingerprint ??
+          computeCsvOperationFingerprint({
+            objectSlug,
+            uniqueField: dedupKey,
+            csvText: normalized.csvText,
+            mapping: effectiveMapping,
+          });
+        const pendingOp: PersistedCsvImportOperation = {
+          operationFingerprint: fingerprint,
+          fileSha256,
+          manifestId: resumeManifestId,
+          objectSlug,
+          uniqueField: dedupKey,
+          totalRows: count,
+          chunkSize,
+          ...(fileName ? { fileName } : {}),
+          startedAt: new Date().toISOString(),
+          status: 'running',
+          committedChunks: activeIncompleteImport?.committedChunks ?? [],
+          totalChunks: Math.ceil(count / chunkSize),
+        };
+        setLocalPendingOps(upsertPersistedCsvImportOperation(pendingOp));
+
         res = await fetch('/api/crm/bulk/csv/chunked', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -495,7 +649,9 @@ export function CsvImportWizardDialog({
             object_slug: objectSlug,
             unique_field: dedupKey,
             csv_text: normalized.csvText,
-            chunk_size: 250,
+            chunk_size: chunkSize,
+            file_sha256: fileSha256,
+            ...(resumeManifestId ? { manifest_id: resumeManifestId, resume: true } : {}),
           }),
         });
       }
@@ -508,7 +664,25 @@ export function CsvImportWizardDialog({
 
       const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
       if (!res.ok || !json?.ok) {
-        if (res.status >= 400 && res.status < 500) submitted.current = false;
+        if (res.status >= 400 && res.status < 500) {
+          submitted.current = false;
+          if (!preset) {
+            setLocalPendingOps(
+              removePersistedCsvImportOperation({
+                operationFingerprint,
+                manifestId: resumeManifestId,
+                fileSha256: normalizedFileSha256,
+                objectSlug,
+                uniqueField: dedupKey,
+              }),
+            );
+            setManifestRefreshNonce((n) => n + 1);
+          }
+        } else if (!preset) {
+          setDismissedRecoveryKey(null);
+          setCreateOnlyDuplicateConfirmed(false);
+          setManifestRefreshNonce((n) => n + 1);
+        }
         const apiError = (json?.error as { message?: string } | undefined)?.message;
         setErrorMsg(apiError ?? `Import request failed (${res.status}). Check records before trying again.`);
         return;
@@ -520,6 +694,47 @@ export function CsvImportWizardDialog({
         finish(summary);
       } else {
         if (typeof json.processedRows !== 'number' || typeof json.failedRows !== 'number') throw new Error();
+        const returnedManifestId = typeof json.manifestId === 'string' && json.manifestId ? json.manifestId : resumeManifestId;
+        const returnedStatus = typeof json.status === 'string' ? json.status : 'completed';
+        const rec =
+          json.reconciliation && typeof json.reconciliation === 'object' && !Array.isArray(json.reconciliation)
+            ? (json.reconciliation as { unconfirmed?: number; balanced?: boolean })
+            : null;
+        const isFullyConfirmed =
+          returnedStatus === 'completed' &&
+          (rec === null || (Number(rec.unconfirmed ?? 0) === 0 && rec.balanced !== false));
+
+        if (isFullyConfirmed) {
+          setLocalPendingOps(
+            removePersistedCsvImportOperation({
+              operationFingerprint,
+              manifestId: returnedManifestId,
+              fileSha256: normalizedFileSha256,
+              objectSlug,
+              uniqueField: dedupKey,
+            }),
+          );
+          setServerIncompleteManifests((prev) => prev.filter((m) => m.id !== returnedManifestId));
+        } else if (normalizedFileSha256 && operationFingerprint) {
+          setLocalPendingOps(
+            upsertPersistedCsvImportOperation({
+              operationFingerprint,
+              fileSha256: normalizedFileSha256,
+              manifestId: returnedManifestId,
+              objectSlug,
+              uniqueField: dedupKey,
+              totalRows: count,
+              chunkSize: 250,
+              ...(fileName ? { fileName } : {}),
+              startedAt: new Date().toISOString(),
+              status: 'partial',
+              committedChunks: activeIncompleteImport?.committedChunks ?? [],
+              totalChunks: Math.ceil(count / 250),
+            }),
+          );
+          setManifestRefreshNonce((n) => n + 1);
+        }
+
         if (Array.isArray(json.errors) && json.errors.length > 0) {
           for (const rawErr of json.errors as Array<Record<string, unknown>>) {
             const idx = Number(rawErr.sourceRowNumber ?? rawErr.row ?? rawErr.sourceRow ?? 0);
@@ -537,8 +752,14 @@ export function CsvImportWizardDialog({
           (rejected ? ` ${rejected} ${rejected === 1 ? 'row needs' : 'rows need'} changes.` : ''), failed);
       }
     } catch {
-      setErrorMsg('Import unconfirmed. Check records before starting another import.');
+      if (!preset) {
+        setDismissedRecoveryKey(null);
+        setCreateOnlyDuplicateConfirmed(false);
+        setManifestRefreshNonce((n) => n + 1);
+      }
+      setErrorMsg('Import unconfirmed. Resume the interrupted import below or check records before starting another import.');
     } finally {
+      inFlight.current = false;
       setImporting(false);
     }
   };
@@ -581,6 +802,71 @@ export function CsvImportWizardDialog({
       menu={step === 2 && cancel}
       actions={step === 2 && <>{back}{next}</>}>
         <Steps items={['File', 'Columns', 'Check']} current={step} />
+        {!result && !preset && !gtmBatch && activeIncompleteImport && (
+          <div className="crm-subtle-banner crm-sample-note" role="region" aria-label="Interrupted import recovery">
+            <TriangleAlert size={16} aria-hidden />
+            <div style={{ display: 'grid', gap: '0.5rem' }}>
+              <div>
+                <strong>Interrupted {plural} import detected</strong>
+                {activeIncompleteImport.manifestId ? ` (manifest ${activeIncompleteImport.manifestId})` : ''}:{' '}
+                {activeIncompleteImport.committedChunks.length} of {Math.max(1, activeIncompleteImport.totalChunks)}{' '}
+                {activeIncompleteImport.totalChunks === 1 ? 'chunk' : 'chunks'} committed
+                {activeIncompleteImport.totalRows > 0 ? ` across ${activeIncompleteImport.totalRows} rows` : ''}{' '}
+                ({activeIncompleteImport.status}).
+                {activeIncompleteImport.uniqueField === 'none'
+                  ? ' This is a create-only import without a unique match key; starting a new import without resuming can duplicate already-committed records.'
+                  : ''}
+              </div>
+              {!activeIncompleteImport.exactFileMatch && (
+                <small>
+                  Re-select or paste the same CSV file to verify its SHA-256 fingerprint and resume without duplicating committed chunks.
+                </small>
+              )}
+              {activeIncompleteImport.uniqueField === 'none' && (
+                <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    aria-label="Confirm duplicate creation risk for create-only import"
+                    checked={createOnlyDuplicateConfirmed}
+                    disabled={importing}
+                    onChange={(e) => setCreateOnlyDuplicateConfirmed(e.target.checked)}
+                  />
+                  <span>
+                    I understand starting another create-only import may duplicate records already committed in the interrupted import.
+                  </span>
+                </label>
+              )}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+                <Button
+                  variant="ink"
+                  disabled={
+                    importing ||
+                    !activeIncompleteImport.exactFileMatch ||
+                    !activeIncompleteImport.manifestId ||
+                    !count ||
+                    ambiguous ||
+                    missingMappedKey ||
+                    (requiresDroppedEmailAck && !droppedEmailColsConfirmed)
+                  }
+                  onClick={() => void handleImport({ resumeManifestId: activeIncompleteImport.manifestId })}
+                >
+                  Resume existing import
+                </Button>
+                <Button
+                  variant="secondary"
+                  disabled={importing || startAnotherBlocked}
+                  onClick={() => {
+                    submitted.current = false;
+                    setDismissedRecoveryKey(activeIncompleteImport.key);
+                    setErrorMsg(null);
+                  }}
+                >
+                  Start another import
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
         {errorMsg && <p role="alert">{errorMsg}</p>}
         {parsed.parseError && <p role="alert">{parsed.parseError}</p>}
         {rowWidthErrors.length > 0 && (
@@ -683,6 +969,19 @@ export function CsvImportWizardDialog({
                   <small>Select US or EU if amounts use 3-digit separators like 1.234 or 1,234.</small>
                 </div>
               )}
+              {objectSlug === 'deal' && (
+                <div className="crm-form-field">
+                  <label htmlFor="csv-date-format" className="crm-form-label">Close date format</label>
+                  <SelectField
+                    id="csv-date-format"
+                    aria-label="Close date format"
+                    value={dateFormat}
+                    options={DATE_FORMAT_OPTIONS}
+                    onValueChange={(val) => setDateFormat(val as MigrationDateFormat)}
+                  />
+                  <small>Auto parses ISO and unambiguous dates (e.g. 12/31/2024) and flags ambiguous dates like 04/05/2024.</small>
+                </div>
+              )}
             </>
           ) : missingCustomUniqueField ? (
             <div className="crm-gate-callout" role="alert">
@@ -771,6 +1070,19 @@ export function CsvImportWizardDialog({
                   setStep(2);
                 }}/>
             </div>
+            {objectSlug === 'deal' && (
+              <div className="crm-form-field">
+                <label className="crm-form-label" htmlFor="review-date-format">Close date format</label>
+                <SelectField
+                  id="review-date-format"
+                  aria-label="Close date format"
+                  disabled={importing}
+                  value={dateFormat}
+                  options={DATE_FORMAT_OPTIONS}
+                  onValueChange={(val) => setDateFormat(val as MigrationDateFormat)}
+                />
+              </div>
+            )}
             {gtmBatch && (
               <p>
                 Routing scores, assigns and can schedule follow-up.
@@ -805,6 +1117,19 @@ export function CsvImportWizardDialog({
                     onValueChange={(val) => setNumberFormat(val as MigrationNumberFormat)}
                   />
                 </div>
+                {objectSlug === 'deal' && (
+                  <div className="crm-form-field">
+                    <label className="crm-form-label" htmlFor="review-date-format">Close date format</label>
+                    <SelectField
+                      id="review-date-format"
+                      aria-label="Close date format"
+                      disabled={importing || dryRunLoading}
+                      value={dateFormat}
+                      options={DATE_FORMAT_OPTIONS}
+                      onValueChange={(val) => setDateFormat(val as MigrationDateFormat)}
+                    />
+                  </div>
+                )}
                 <div style={{ display: 'flex', alignItems: 'end' }}>
                   <Button
                     variant="secondary"
@@ -829,6 +1154,26 @@ export function CsvImportWizardDialog({
                     <p>
                       <strong>Deal monetary totals:</strong> {presetCurrencyTotals.join(' · ')}
                     </p>
+                  )}
+                  {dryRunPlan.wonRevenueByQuarter && Object.keys(dryRunPlan.wonRevenueByQuarter).length > 0 && (
+                    <div className="crm-table-wrap">
+                      <table className="crm-table" aria-label="Historical won revenue by quarter">
+                        <thead>
+                          <tr>
+                            <th scope="col">Quarter</th>
+                            <th scope="col">Won revenue</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {Object.entries(dryRunPlan.wonRevenueByQuarter).map(([quarter, ccyMap]) => (
+                            <tr key={quarter}>
+                              <td>{quarter === 'unattributed' ? 'Unattributed (missing close date)' : quarter}</td>
+                              <td>{formatCurrencyTotals(ccyMap).join(' · ') || '—'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   )}
                   {dryRunPlan.stageDistribution && dryRunPlan.stageDistribution.length > 0 && (
                     <div className="crm-table-wrap">
@@ -1206,9 +1551,10 @@ export function CsvImportWizardDialog({
                 missingCustomUniqueField ||
                 missingMappedKey ||
                 (requiresDroppedEmailAck && !droppedEmailColsConfirmed) ||
+                (!preset && !gtmBatch && Boolean(activeIncompleteImport && dedupKey === 'none')) ||
                 (preset && (dryRunLoading || !dryRunPlan || !planConfirmed))
               }
-              onClick={handleImport}
+              onClick={() => void handleImport({ forceNewManifest: Boolean(dismissedRecoveryKey) })}
             >
               {gtmBatch
                 ? `Route ${count} ${count === 1 ? 'lead' : 'leads'}`

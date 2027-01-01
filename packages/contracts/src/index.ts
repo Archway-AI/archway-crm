@@ -745,6 +745,7 @@ export const transcriptIngestRequestSchema = z.object({
 }).strict();
 
 export const migrationNumberFormatSchema = z.enum(['auto', 'us', 'eu']);
+export const migrationDateFormatSchema = z.enum(['auto', 'iso', 'mdy', 'dmy']);
 
 export const migrationImportRequestSchema = z.object({
   source: z.enum(['salesforce', 'hubspot', 'folk', 'attio', 'apollo']),
@@ -754,6 +755,7 @@ export const migrationImportRequestSchema = z.object({
   deals_csv: z.string().max(MAX_MIGRATION_CSV_BYTES).optional(),
   dry_run: z.boolean().optional(),
   number_format: migrationNumberFormatSchema.optional(),
+  date_format: migrationDateFormatSchema.optional(),
   confirm_ambiguous_matches: z.boolean().optional(),
   stage_map: z.record(z.string(), z.string()).optional(),
 }).strict().superRefine((val, ctx) => {

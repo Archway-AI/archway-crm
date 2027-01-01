@@ -2,7 +2,9 @@ import {
   extractContactEmailIdentitiesFromRow,
   isConsentImportColumn,
   isRecognizedEmailColumn,
+  parseImportDate,
   resolveConsentEntries,
+  type MigrationDateFormat,
 } from './importers.js';
 import {
   normalizeIsoCurrency,
@@ -87,10 +89,13 @@ const DEFAULT_COLUMN_ALIASES: Record<string, Record<string, string>> = {
     estimated_arr_usd: 'estimated_arr_cents',
     currency: 'currency',
     company_currency: 'currency',
+    company_currency_code: 'currency',
+    hs_company_currency_code: 'currency',
     owner: 'owner_id',
     owner_id: 'owner_id',
     stage: 'lifecycle_stage',
     lifecycle_stage: 'lifecycle_stage',
+    lifecyclestage: 'lifecycle_stage',
   },
   person: {
     first_name: 'first_name',
@@ -108,6 +113,7 @@ const DEFAULT_COLUMN_ALIASES: Record<string, Record<string, string>> = {
     primary_email_norm: 'primary_email_norm',
     title: 'title',
     job_title: 'title',
+    jobtitle: 'title',
     role: 'title',
     owner: 'owner_id',
     owner_id: 'owner_id',
@@ -117,12 +123,15 @@ const DEFAULT_COLUMN_ALIASES: Record<string, Record<string, string>> = {
     title: 'title',
     deal: 'title',
     deal_name: 'title',
+    dealname: 'title',
     opportunity_name: 'title',
+    opportunityname: 'title',
     name: 'title',
     pipeline: 'pipeline_slug',
     pipeline_slug: 'pipeline_slug',
     stage: 'stage_slug',
     deal_stage: 'stage_slug',
+    dealstage: 'stage_slug',
     stagename: 'stage_slug',
     stage_slug: 'stage_slug',
     amount: 'amount_cents',
@@ -133,12 +142,15 @@ const DEFAULT_COLUMN_ALIASES: Record<string, Record<string, string>> = {
     amount_cents: 'amount_cents',
     currency: 'currency',
     deal_currency: 'currency',
+    deal_currency_code: 'currency',
+    hs_deal_currency_code: 'currency',
     close_date: 'close_date',
     closedate: 'close_date',
     expected_close_date: 'close_date',
     owner: 'owner_id',
     owner_id: 'owner_id',
     external_id: 'external_id',
+    hs_object_id: 'external_id',
     record_id: 'external_id',
     deal_id: 'external_id',
     opportunity_id: 'external_id',
@@ -490,7 +502,9 @@ export function parseCsvRecords(
   csvText: string,
   objectSlug: string,
   columnMap?: Record<string, string>,
+  opts?: { dateFormat?: MigrationDateFormat },
 ): ParsedCsvResult {
+  const dateFormat: MigrationDateFormat = opts?.dateFormat ?? 'auto';
   const { rows: matrix, fatalError } = parseStrictCsvMatrix(csvText);
   if (fatalError) {
     const rawHeaders = matrix[0]?.cells ?? [];
@@ -755,6 +769,20 @@ export function parseCsvRecords(
           }
           inferredRowCurrency = money.currency;
         }
+      } else if (targetField === 'close_date' && objectSlug === 'deal') {
+        const parsedDate = parseImportDate(rawCell, dateFormat);
+        if (!parsedDate.ok) {
+          const msg = parsedDate.message ?? `Invalid close date "${rawCell}"`;
+          rowErrors.push({
+            code: parsedDate.code ?? 'INVALID_DATE',
+            column: rawHeaderOriginal || 'close_date',
+            value: rawCell,
+            message: msg,
+          });
+          warnings.push(`Row ${physicalRow.line}: column "${rawHeaderOriginal || 'close_date'}" — ${msg}`);
+          continue;
+        }
+        val = parsedDate.date;
       } else if (targetField === 'relationship_score' || targetField === 'probability_bps') {
         const num = Number(rawCell);
         val = Number.isFinite(num) ? Math.round(num) : undefined;

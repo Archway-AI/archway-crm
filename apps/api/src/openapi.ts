@@ -312,6 +312,63 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     // Response Envelopes
     // -----------------------------------------------------------------------
     OkEnvelope: envelope({}),
+    OpenApiDocument: obj(
+      {
+        openapi: { type: 'string' },
+        info: obj(
+          {
+            title: { type: 'string' },
+            version: { type: 'string' },
+            summary: { type: 'string' },
+            description: { type: 'string' },
+          },
+          { required: ['title', 'version'], additionalProperties: true },
+        ),
+        paths: anyObj,
+        components: anyObj,
+        servers: anyArr,
+        tags: anyArr,
+      },
+      { required: ['openapi', 'info', 'paths'], additionalProperties: true },
+    ),
+    AgentCardDocument: obj(
+      {
+        schema: { type: 'string' },
+        protocol: { type: 'string' },
+        name: { type: 'string' },
+        version: { type: 'string' },
+        license: { type: 'string' },
+        description: { type: 'string' },
+        endpoints: anyObj,
+        authentication: anyObj,
+        capabilities: anyObj,
+        autonomy_rungs: anyObj,
+        client_profiles: anyObj,
+        safety_invariants: strArr,
+      },
+      {
+        required: ['schema', 'protocol', 'name', 'version', 'endpoints', 'authentication', 'capabilities'],
+        additionalProperties: true,
+      },
+    ),
+    ExtensionManifestDocument: obj(
+      {
+        schema: { type: 'string' },
+        appSlug: { type: 'string' },
+        version: { type: 'string' },
+        title: { type: 'string' },
+        description: { type: 'string' },
+        triggers: anyArr,
+        queries: anyArr,
+        actions: anyArr,
+        pickers: anyArr,
+      },
+      {
+        required: ['schema', 'appSlug', 'version', 'title', 'triggers', 'queries', 'actions'],
+        additionalProperties: true,
+      },
+    ),
+    ExtensionTemplatesResponse: reqEnv({ templates: anyArr }),
     ErrorEnvelope: obj(
       {
         ok: { type: 'boolean', const: false },
@@ -693,15 +750,23 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
             'multiple_name_matches',
             'identity_conflict',
             'invalid_currency',
+            'currency_conflict',
+            'CURRENCY_CHANGE_REQUIRES_AMOUNT',
+            'invalid_amount',
+            'ambiguous_date',
+            'unmapped_stage',
+            'ambiguous_stage',
             'malformed_csv_row',
           ],
         },
+        code: { type: 'string' },
         incoming_title: { type: 'string' },
         incoming_name: { type: 'string' },
         incoming_email: { type: 'string' },
         incoming_domain: { type: 'string' },
         incoming_external_id: { type: ['string', 'null'] },
         incoming_currency: { type: 'string' },
+        incoming_close_date: { type: 'string' },
         company_id: { type: ['string', 'null'] },
         line: { type: 'integer', minimum: 1 },
         message: { type: 'string' },
@@ -751,6 +816,11 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
         list_memberships_planned: { type: 'integer', minimum: 0 },
         suppressed_contacts: { type: 'integer', minimum: 0 },
         total_deal_amount_by_currency: { type: 'object', additionalProperties: { type: 'integer' } },
+        won_revenue_by_quarter: {
+          type: 'object',
+          additionalProperties: { type: 'object', additionalProperties: { type: 'integer' } },
+        },
+        unattributed_won_cents: { type: 'integer', minimum: 0 },
         stage_distribution: {
           type: 'array',
           items: { $ref: '#/components/schemas/MigrationStageDistributionEntry' },
@@ -1042,6 +1112,42 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       ['ok', 'fileSha256', 'totalRows', 'totalChunks', 'processedRows', 'reconciliation'],
     ),
+    ImportManifestSummary: obj(
+      {
+        id: { type: 'string', format: 'uuid' },
+        object_slug: { type: 'string' },
+        unique_field: { type: 'string' },
+        file_sha256: { type: 'string' },
+        mapping_json: anyObj,
+        chunk_size: { type: 'integer', minimum: 1 },
+        total_source_rows: { type: 'integer', minimum: 0 },
+        total_chunks: { type: 'integer', minimum: 0 },
+        committed_chunks_json: { type: 'array', items: { type: 'integer', minimum: 0 } },
+        reconciliation_json: anyObj,
+        status: { type: 'string', enum: ['running', 'partial'] },
+        created_at: { type: 'string', format: 'date-time' },
+        updated_at: { type: 'string', format: 'date-time' },
+      },
+      {
+        required: [
+          'id',
+          'object_slug',
+          'unique_field',
+          'file_sha256',
+          'chunk_size',
+          'total_source_rows',
+          'total_chunks',
+          'committed_chunks_json',
+          'status',
+          'created_at',
+          'updated_at',
+        ],
+        additionalProperties: true,
+      },
+    ),
+    IncompleteImportManifestsResponse: reqEnv({
+      manifests: { type: 'array', items: { $ref: '#/components/schemas/ImportManifestSummary' } },
+    }),
     SlackEnvelope: envelope({
       connection: { anyOf: [anyObj, { type: 'null' }] },
       delivery: anyObj,
@@ -2385,13 +2491,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Agent Discovery'],
     auth: false,
     summary: 'Well-known A2A Agent Card alias for /v1/agent-card.json',
-    response: 'OkEnvelope',
+    response: 'AgentCardDocument',
   });
   route('get', '/v1/openapi.json', {
     tags: ['System'],
     auth: false,
     summary: 'Machine-readable OpenAPI 3.1 specification',
-    response: 'OkEnvelope',
+    response: 'OpenApiDocument',
   });
   route('get', '/v1/docs', {
     tags: ['System'],
@@ -2403,7 +2509,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Agent Discovery'],
     auth: false,
     summary: 'A2A Agent Card with MCP, auth schemes, budget headers, and safety invariants',
-    response: 'OkEnvelope',
+    response: 'AgentCardDocument',
   });
   route('get', '/v1/llms.txt', {
     tags: ['Agent Discovery'],
@@ -2421,13 +2527,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['System'],
     auth: false,
     summary: 'Fetch Archway Flows CRM extension manifest',
-    response: 'OkEnvelope',
+    response: 'ExtensionManifestDocument',
   });
   route('get', '/v1/extensions/templates', {
     tags: ['System'],
     auth: false,
     summary: 'Fetch Archway Flows CRM workflow templates catalog',
-    response: 'OkEnvelope',
+    response: 'ExtensionTemplatesResponse',
   });
   route('get', '/v1/events/stream', {
     tags: ['System'],
@@ -2960,6 +3066,18 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     status: '201',
     response: 'BulkJobEnvelope',
     errors: ['400', '403', '409', '422'],
+  });
+  route('get', '/v1/bulk/csv/manifests', {
+    tags: ['Migration'],
+    summary: 'List incomplete (running or partial) resumable CSV import manifests for reload recovery',
+    params: [
+      qParam('object_slug'),
+      qParam('file_sha256'),
+      qParam('unique_field'),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 100, default: 20 }),
+    ],
+    response: 'IncompleteImportManifestsResponse',
+    errors: ['400', '422'],
   });
   route('post', '/v1/import/migrate', {
     tags: ['Migration'],
