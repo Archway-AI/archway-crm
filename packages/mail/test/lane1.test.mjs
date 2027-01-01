@@ -93,8 +93,21 @@ test('all 4 Lane 1 adapters (Gmail, M365, IMAP/SMTP, Cloudflare BCC) sync and se
 
   // 2. Microsoft 365 Graph
   const m365 = new Microsoft365GraphAdapter({
-    fetch: async (url) => {
-      if (String(url).includes('/sendMail')) return new Response(null, { status: 202 });
+    fetch: async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/me/messages') && (init?.method ?? 'GET') === 'POST') {
+        return new Response(
+          JSON.stringify({
+            id: 'm365_draft_1',
+            internetMessageId: '<m365-draft-1@archway.io>',
+            conversationId: 'm365_conv_1',
+          }),
+          { status: 201 },
+        );
+      }
+      if (u.endsWith('/me/messages/m365_draft_1/send') && (init?.method ?? 'GET') === 'POST') {
+        return new Response(null, { status: 202 });
+      }
       return new Response(
         JSON.stringify({
           '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/delta?token=abc',
@@ -119,6 +132,9 @@ test('all 4 Lane 1 adapters (Gmail, M365, IMAP/SMTP, Cloudflare BCC) sync and se
     { accessToken: 'tok_ms' },
   );
   assert.equal(msSend.provider, 'm365');
+  assert.equal(msSend.externalMessageId, '<m365-draft-1@archway.io>');
+  assert.equal(msSend.rfcMessageId, '<m365-draft-1@archway.io>');
+  assert.equal(msSend.threadId, 'm365_conv_1');
 
   // 3. IMAP/SMTP
   const imap = new ImapSmtpAdapter({
@@ -297,7 +313,7 @@ test('Gmail sync fetches real /users/me/profile historyId, extracts full_content
   assert.match(smtpBuilt.data, /Content-Type: multipart\/alternative/);
 });
 
-test('M365 sync follows @odata.nextLink pagination, syncs Sent Items outbound, sends base64 MIME for non-X headers, and JSON for X-only headers', async () => {
+test('M365 sync follows @odata.nextLink pagination, syncs Sent Items outbound, sends base64 MIME for non-X headers, and Draft-then-Send for X-only headers', async () => {
   const capturedSends = [];
   const m365 = new Microsoft365GraphAdapter({
     fetch: async (url, init) => {
@@ -306,7 +322,25 @@ test('M365 sync follows @odata.nextLink pagination, syncs Sent Items outbound, s
         const headers = Object.fromEntries(
           Object.entries(init?.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]),
         );
-        capturedSends.push({ contentType: headers['content-type'] ?? '', body: String(init?.body ?? '') });
+        capturedSends.push({ url: u, contentType: headers['content-type'] ?? '', body: String(init?.body ?? '') });
+        return new Response(null, { status: 202 });
+      }
+      if (u.endsWith('/me/messages') && (init?.method ?? 'GET') === 'POST') {
+        const headers = Object.fromEntries(
+          Object.entries(init?.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]),
+        );
+        capturedSends.push({ url: u, contentType: headers['content-type'] ?? '', body: String(init?.body ?? '') });
+        return new Response(
+          JSON.stringify({
+            id: 'draft_x_only_1',
+            internetMessageId: '<EXCH-X-ONLY-1@namprd01.prod.outlook.com>',
+            conversationId: 'conv_x_only_1',
+          }),
+          { status: 201 },
+        );
+      }
+      if (u.endsWith('/me/messages/draft_x_only_1/send') && (init?.method ?? 'GET') === 'POST') {
+        capturedSends.push({ url: u, contentType: '', body: '' });
         return new Response(null, { status: 202 });
       }
       if (u.includes('/mailFolders/inbox/messages/delta')) {
@@ -403,13 +437,14 @@ test('M365 sync follows @odata.nextLink pagination, syncs Sent Items outbound, s
   assert.match(decodedMime, /Subject: HTML \+ Unsub\r\n/);
   assert.match(decodedMime, /List-Unsubscribe: <https:\/\/api\.crm\.archwayai\.com\/v1\/public\/unsubscribe\/tok456>\r\n/);
   assert.match(decodedMime, /List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n/);
+  assert.match(decodedMime, /X-Archway-Idempotency-Key: ms_html_1\r\n/);
   assert.match(decodedMime, /X-Archway-Campaign: q1_outreach\r\n/);
   assert.match(decodedMime, /Content-Type: multipart\/alternative; boundary=/);
   assert.match(decodedMime, /Content-Type: text\/plain; charset="UTF-8"/);
   assert.match(decodedMime, /Content-Type: text\/html; charset="UTF-8"/);
 
-  // 2. X-only custom headers continue to use JSON /me/sendMail with internetMessageHeaders
-  await m365.send(
+  // 2. X-only custom headers use Graph Draft-then-Send (POST /me/messages -> POST /me/messages/{id}/send)
+  const xOnlyRes = await m365.send(
     {
       fromEmail: 'rep@archway.io',
       toEmail: 'lead1@acme.io',
@@ -423,12 +458,21 @@ test('M365 sync follows @odata.nextLink pagination, syncs Sent Items outbound, s
     },
     { accessToken: 'tok_ms_2' },
   );
-  assert.equal(capturedSends.length, 2);
+  assert.equal(capturedSends.length, 3);
+  assert.ok(capturedSends[1].url.endsWith('/me/messages'));
   assert.equal(capturedSends[1].contentType, 'application/json');
   const jsonPayload = JSON.parse(capturedSends[1].body);
-  assert.equal(jsonPayload.message.body.contentType, 'HTML');
-  assert.equal(jsonPayload.message.body.content, '<p>Hello JSON</p>');
-  assert.deepEqual(jsonPayload.message.internetMessageHeaders, [{ name: 'X-Archway-Trace', value: 'trace_99' }]);
+  assert.equal('internetMessageId' in jsonPayload, false, 'Draft create must never write read-only internetMessageId');
+  assert.equal(jsonPayload.body.contentType, 'HTML');
+  assert.equal(jsonPayload.body.content, '<p>Hello JSON</p>');
+  assert.deepEqual(jsonPayload.internetMessageHeaders, [
+    { name: 'X-Archway-Idempotency-Key', value: 'ms_json_x_1' },
+    { name: 'X-Archway-Trace', value: 'trace_99' },
+  ]);
+  assert.ok(capturedSends[2].url.endsWith('/me/messages/draft_x_only_1/send'));
+  assert.equal(xOnlyRes.externalMessageId, '<EXCH-X-ONLY-1@namprd01.prod.outlook.com>');
+  assert.equal(xOnlyRes.rfcMessageId, '<EXCH-X-ONLY-1@namprd01.prod.outlook.com>');
+  assert.equal(xOnlyRes.threadId, 'conv_x_only_1');
 });
 
 test('M365 delta pagination resumes across >50 messages and >5 pages without wedging or skipping messages', async () => {
@@ -939,4 +983,237 @@ test('R4 P0-1: Gmail and M365 sync extract rfcMessageId/inReplyTo/threadId and a
   assert.equal(msSynced.messages[0].threadId, 'm365_conv_1');
   assert.equal(msSynced.messages[0].rfcMessageId, '<m365-rfc-1@example.org>');
   assert.equal(msSynced.messages[0].inReplyTo, '<m365-rfc-0@archway.io>');
+});
+
+test('R4 P0-6: M365 delta skips @removed tombstones and partial items without fabricating unknown@example.com, requires valid checkpoint before marking healthy, rejects empty idempotencyKey, and uses Draft-then-Send for Sent Items reconciliation', async () => {
+  const fixedNow = new Date('2027-02-01T12:00:00.000Z');
+
+  // 1. Exact Astra reproduction: @removed tombstone + partial update item emit 0 fabricated inbound messages
+  const tombstoneAdapter = new Microsoft365GraphAdapter({
+    now: () => fixedNow,
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/mailFolders/sentitems/')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/sent-delta-ok',
+            value: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/inbox-delta-ok',
+          value: [
+            { id: 'gone', '@removed': { reason: 'deleted' } },
+            { id: 'partial_read_flag', isRead: true },
+          ],
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  const tombSync = await tombstoneAdapter.sync({}, { accessToken: 'tok_ms_r4' });
+  assert.equal(tombSync.messages.length, 0, '@removed tombstone and partial items must emit 0 inbound messages');
+  assert.equal(tombSync.removedCount, 1);
+  assert.equal(tombSync.nextCursor.syncHealth, 'healthy');
+  assert.equal(tombSync.nextCursor.deltaLink, 'https://graph.microsoft.com/v1.0/inbox-delta-ok');
+
+  // 2. HTTP 200 missing BOTH @odata.nextLink AND @odata.deltaLink must mark degraded with m365_missing_delta_checkpoint
+  const missingCheckpointAdapter = new Microsoft365GraphAdapter({
+    now: () => fixedNow,
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/mailFolders/sentitems/')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/sent-delta-ok',
+            value: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          value: [
+            {
+              id: 'real_in_1',
+              conversationId: 'conv_123',
+              internetMessageId: '<buyer-msg-1@northstar.example>',
+              subject: 'Checking pricing',
+              from: { emailAddress: { address: 'buyer@northstar.example' } },
+              toRecipients: [{ emailAddress: { address: 'rep@archway.io' } }],
+              receivedDateTime: '2027-02-01T11:55:00.000Z',
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  const missingOut = await missingCheckpointAdapter.sync(
+    { lastHealthySyncAt: '2027-02-01T10:00:00.000Z', syncHealth: 'healthy' },
+    { accessToken: 'tok_ms_r4' },
+  );
+  assert.equal(missingOut.messages.length, 1);
+  assert.equal(missingOut.messages[0].rfcMessageId, '<buyer-msg-1@northstar.example>');
+  assert.equal(missingOut.messages[0].threadId, 'conv_123');
+  assert.equal(missingOut.nextCursor.syncHealth, 'degraded');
+  assert.equal(missingOut.nextCursor.lastSyncError, 'm365_missing_delta_checkpoint');
+  assert.equal(missingOut.nextCursor.missingDeltaCheckpoint, true);
+  assert.equal(
+    missingOut.nextCursor.lastHealthySyncAt,
+    '2027-02-01T10:00:00.000Z',
+    'missing checkpoint must not advance lastHealthySyncAt',
+  );
+  assert.equal(assessMailboxSyncHealth(missingOut.nextCursor).healthy, false);
+  assert.equal(
+    assessMailboxSyncHealth({ ...missingOut.nextCursor, syncHealth: 'healthy' }).healthy,
+    false,
+  );
+
+  // 3. Reject empty or whitespace-only idempotencyKey before making any Graph request
+  let emptyKeyRequests = 0;
+  const strictKeyAdapter = new Microsoft365GraphAdapter({
+    now: () => fixedNow,
+    fetch: async () => {
+      emptyKeyRequests += 1;
+      return new Response(null, { status: 202 });
+    },
+  });
+  for (const badKey of ['', '   ', '\t\n']) {
+    await assert.rejects(
+      () =>
+        strictKeyAdapter.send(
+          {
+            fromEmail: 'rep@archway.io',
+            toEmail: 'buyer@northstar.example',
+            subject: 'Outbound intro',
+            text: 'Hello there',
+            idempotencyKey: badKey,
+          },
+          { accessToken: 'tok_ms_r4' },
+        ),
+      (err) => err instanceof MailPolicyError && err.code === 'MISSING_IDEMPOTENCY_KEY',
+    );
+  }
+  assert.equal(emptyKeyRequests, 0);
+
+  // 4. Draft-then-Send on JSON path (never writing read-only internetMessageId) + MIME path + Sent Items reconciliation
+  const captured = [];
+  const exchangeDraftId = 'AAMkAGI2DraftId+Encoded/1';
+  const exchangeInternetMessageId = '<BL0PR01MB9999@BL0PR01MB9999.namprd01.prod.outlook.com>';
+  const exchangeConversationId = 'AAQk_conv_outbound_1';
+  const sendAndSyncAdapter = new Microsoft365GraphAdapter({
+    now: () => fixedNow,
+    fetch: async (url, init) => {
+      const u = String(url);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const headers = Object.fromEntries(
+        Object.entries(init?.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]),
+      );
+      if (method === 'POST' && u.endsWith('/me/messages')) {
+        captured.push({ url: u, method, contentType: headers['content-type'] ?? '', body: String(init?.body ?? '') });
+        return new Response(
+          JSON.stringify({
+            id: exchangeDraftId,
+            internetMessageId: exchangeInternetMessageId,
+            conversationId: exchangeConversationId,
+          }),
+          { status: 201 },
+        );
+      }
+      if (method === 'POST' && u.endsWith(`/me/messages/${encodeURIComponent(exchangeDraftId)}/send`)) {
+        captured.push({ url: u, method, contentType: headers['content-type'] ?? '', body: String(init?.body ?? '') });
+        return new Response(null, { status: 202 });
+      }
+      if (method === 'POST' && u.includes('/me/sendMail')) {
+        captured.push({ url: u, method, contentType: headers['content-type'] ?? '', body: String(init?.body ?? '') });
+        return new Response(null, { status: 202 });
+      }
+      if (u.includes('/mailFolders/inbox/')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/inbox-delta-done',
+            value: [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes('/mailFolders/sentitems/')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/sent-delta-done',
+            value: [
+              {
+                id: 'AAMkAGI2RealGraphSentId',
+                conversationId: exchangeConversationId,
+                internetMessageId: exchangeInternetMessageId,
+                subject: 'Outbound intro',
+                from: { emailAddress: { address: 'rep@archway.io' } },
+                toRecipients: [{ emailAddress: { address: 'buyer@northstar.example' } }],
+                sentDateTime: '2027-02-01T12:00:00.000Z',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+
+  const jsonSend = await sendAndSyncAdapter.send(
+    {
+      fromEmail: 'rep@archway.io',
+      toEmail: 'buyer@northstar.example',
+      subject: 'Outbound intro',
+      text: 'Hello there',
+      idempotencyKey: 'cadence_run_42_step_0',
+    },
+    { accessToken: 'tok_ms_r4' },
+  );
+  assert.equal(captured.length, 2, 'JSON send must execute POST /me/messages followed by POST /me/messages/{id}/send');
+  assert.ok(captured[0].url.endsWith('/me/messages'));
+  assert.equal(captured[0].contentType, 'application/json');
+  const draftBody = JSON.parse(captured[0].body);
+  assert.equal('internetMessageId' in draftBody, false, 'POST /me/messages must NOT send read-only internetMessageId');
+  assert.deepEqual(draftBody.toRecipients, [{ emailAddress: { address: 'buyer@northstar.example' } }]);
+  assert.deepEqual(draftBody.internetMessageHeaders, [
+    { name: 'X-Archway-Idempotency-Key', value: 'cadence_run_42_step_0' },
+  ]);
+  assert.ok(captured[1].url.endsWith(`/me/messages/${encodeURIComponent(exchangeDraftId)}/send`));
+  assert.equal(jsonSend.externalMessageId, exchangeInternetMessageId);
+  assert.equal(jsonSend.rfcMessageId, exchangeInternetMessageId);
+  assert.equal(jsonSend.threadId, exchangeConversationId);
+
+  // MIME path (non-X headers / threading) uses POST /me/sendMail with text/plain base64 MIME + X-Archway-Idempotency-Key
+  const mimeSend = await sendAndSyncAdapter.send(
+    {
+      fromEmail: 'rep@archway.io',
+      toEmail: 'buyer@northstar.example',
+      subject: 'Tracked cadence',
+      text: 'Plain body',
+      headers: { 'List-Unsubscribe': '<https://crm.example/unsub/1>' },
+      idempotencyKey: 'cadence_run_42_step_1',
+    },
+    { accessToken: 'tok_ms_r4' },
+  );
+  assert.equal(captured.length, 3);
+  assert.ok(captured[2].url.endsWith('/me/sendMail'));
+  assert.equal(captured[2].contentType, 'text/plain');
+  assert.match(String(mimeSend.rfcMessageId), /^<acrm\.m365\.[0-9a-f]{32}@archway\.io>$/);
+  assert.equal(mimeSend.externalMessageId, mimeSend.rfcMessageId);
+  const decodedMime = Buffer.from(captured[2].body, 'base64').toString('utf8');
+  assert.ok(decodedMime.includes(`Message-ID: ${mimeSend.rfcMessageId}\r\n`), decodedMime);
+  assert.ok(decodedMime.includes('X-Archway-Idempotency-Key: cadence_run_42_step_1\r\n'), decodedMime);
+
+  // Sent Items sync extracts Exchange's authoritative internetMessageId + conversationId and reconciles with jsonSend
+  const sentSync = await sendAndSyncAdapter.sync({}, { accessToken: 'tok_ms_r4' });
+  assert.equal(sentSync.messages.length, 1);
+  assert.equal(sentSync.messages[0].direction, 'outbound');
+  assert.equal(sentSync.messages[0].rfcMessageId, exchangeInternetMessageId);
+  assert.equal(sentSync.messages[0].externalMessageId, jsonSend.externalMessageId);
+  assert.equal(sentSync.messages[0].threadId, exchangeConversationId);
 });

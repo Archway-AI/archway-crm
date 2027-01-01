@@ -466,6 +466,26 @@ describe('OpenAPI 3.1 route coverage, typed $ref schemas, and gzipped byte budge
     assert.ok(spec.paths['/v1/clipper/upsert'].post.responses['201']);
     assert.ok(spec.paths['/v1/estate/helpdesk/ticket'].post.responses['200']);
     assert.equal(spec.paths['/v1/estate/helpdesk/ticket'].post.responses['201'], undefined);
+
+    // 19. R4 S5.1: DeliveryHealthEnvelope & CadenceDispatchResolveRequest include acknowledged_unadvanced recovery
+    assert.deepEqual(schemas.CadenceDispatchResolveRequest.properties.action.enum, [
+      'confirm_sent',
+      'release_for_retry',
+      'advance_acknowledged',
+    ]);
+    assert.deepEqual(schemas.CadenceDispatchResolveEnvelope.properties.action.enum, [
+      'confirm_sent',
+      'release_for_retry',
+      'advance_acknowledged',
+    ]);
+    assert.equal(
+      schemas.DeliveryHealthEnvelope.properties.summary.properties.acknowledged_unadvanced_count.type,
+      'integer',
+    );
+    assert.deepEqual(
+      schemas.DeliveryHealthEnvelope.properties.cadence_dispatches.items.properties.status.enum,
+      ['awaiting_receipt', 'unknown_outcome', 'acknowledged_unadvanced'],
+    );
   });
 });
 

@@ -1197,6 +1197,160 @@ test('R3 P0-5: OAuthTokenBroker.fetchExternalCalendarBusy models verified, local
   const maskedRevokedRes = await maskedRevokedBroker.fetchExternalCalendarBusy('org_cal', 'rep_1');
   assert.equal(maskedRevokedRes.availability_status, 'unavailable');
   assert.equal(maskedRevokedRes.provider, 'google_calendar');
+
+  // 7. R4 P0-5: Malformed Google & M365 busy items missing `end` fail closed as unavailable, synced: false
+  const gcalMalformedBroker = makeBroker(
+    {
+      id: 'cal_g_malformed',
+      owner_id: 'rep_1',
+      provider: 'google_calendar',
+      calendar_email: 'rep@archway.example',
+      connect_binding_ref: 'env:TEST_CAL_TOK',
+      timezone: 'UTC',
+      meeting_link_template: null,
+    },
+    async () =>
+      new Response(
+        JSON.stringify({
+          calendars: {
+            'rep@archway.example': {
+              busy: [{ start: '2026-12-24T15:00:00Z' }],
+            },
+          },
+        }),
+        { status: 200 },
+      ),
+  );
+  const gMalformedRes = await gcalMalformedBroker.fetchExternalCalendarBusy('org_cal', 'rep_1');
+  assert.equal(gMalformedRes.availability_status, 'unavailable');
+  assert.equal(gMalformedRes.synced, false);
+  assert.deepEqual(gMalformedRes.busy, []);
+
+  const m365MalformedBroker = makeBroker(
+    {
+      id: 'cal_m_malformed',
+      owner_id: 'rep_1',
+      provider: 'm365_calendar',
+      calendar_email: 'bob@archway.example',
+      connect_binding_ref: 'env:TEST_CAL_TOK',
+      timezone: 'UTC',
+      meeting_link_template: null,
+    },
+    async () =>
+      new Response(
+        JSON.stringify({
+          value: [
+            {
+              scheduleId: 'bob@archway.example',
+              scheduleItems: [{ status: 'busy', start: { dateTime: '2026-12-24T18:00:00' } }],
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+  );
+  const mMalformedRes = await m365MalformedBroker.fetchExternalCalendarBusy('org_cal', 'rep_1');
+  assert.equal(mMalformedRes.availability_status, 'unavailable');
+  assert.equal(mMalformedRes.synced, false);
+  assert.deepEqual(mMalformedRes.busy, []);
+});
+
+test('R4 P0-6: M365 @removed tombstone emits 0 messages and missing delta checkpoint stays degraded across ticks and blocks cadence dispatch', async () => {
+  const mailboxId = '01944444-3000-7000-8000-000000000955';
+  let storedCursor = {
+    deltaLink: 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=seed',
+    syncHealth: 'healthy',
+    lastHealthySyncAt: now.toISOString(),
+  };
+  const ingestedBatches = [];
+
+  const mockClient = {
+    release() {},
+    async query(sql) {
+      const text = sql.replace(/\s+/g, ' ').trim();
+      if (/^(BEGIN|COMMIT|ROLLBACK|SELECT set_config)/.test(text)) return { rows: [], rowCount: 0 };
+      return { rows: [], rowCount: 0 };
+    },
+  };
+
+  const m365BadCheckpoint = new Microsoft365GraphAdapter({
+    now: () => now,
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/mailFolders/sentitems/')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/sent-ok',
+            value: [],
+          }),
+          { status: 200 },
+        );
+      }
+      // HTTP 200 containing a @removed tombstone and NO @odata.nextLink or @odata.deltaLink
+      return new Response(
+        JSON.stringify({
+          value: [{ id: 'gone', '@removed': { reason: 'deleted' } }],
+        }),
+        { status: 200 },
+      );
+    },
+  });
+
+  const sweepDeps = {
+    pool: { connect: async () => mockClient },
+    repo: {},
+    phase2: {
+      async listMailboxes() {
+        return [
+          {
+            id: mailboxId,
+            provider: 'm365',
+            status: 'active',
+            email_address: 'rep@archway.example',
+            connect_binding_ref: 'connect:m365/rep',
+            privacy_tier: 'metadata_only',
+            cursor_json: storedCursor,
+          },
+        ];
+      },
+      async ingestMailboxMessages(_ctx, _mbId, msgs, nextCursor) {
+        ingestedBatches.push(msgs);
+        storedCursor = nextCursor;
+        return { syncedCount: msgs.length, deduplicatedCount: 0, updatedPeopleIds: [], inbound: new Map() };
+      },
+    },
+    resolveConnectToken: async () => 'tok_m365_r4',
+    adapters: { m365: m365BadCheckpoint },
+  };
+
+  // Run two consecutive sweeps so normalizeSyncCursor is exercised on repeated identical lastSyncError too!
+  const sweep1 = await runOrgMailboxSyncSweep(sweepDeps, 'org_m365_r4_p06');
+  assert.equal(ingestedBatches[0].length, 0, '@removed entry must ingest 0 inbound emails');
+  assert.equal(storedCursor.syncHealth, 'degraded');
+  assert.equal(storedCursor.lastSyncError, 'm365_missing_delta_checkpoint');
+  assert.ok(sweep1.failedMailboxIds.includes(mailboxId));
+
+  const sweep2 = await runOrgMailboxSyncSweep(sweepDeps, 'org_m365_r4_p06');
+  assert.equal(ingestedBatches[1].length, 0);
+  assert.equal(
+    storedCursor.syncHealth,
+    'degraded',
+    'repeated missing checkpoint must stay degraded and never flip healthy in normalizeSyncCursor',
+  );
+  assert.equal(storedCursor.lastSyncError, 'm365_missing_delta_checkpoint');
+  assert.ok(sweep2.failedMailboxIds.includes(mailboxId));
+
+  // Automated cadence dispatch on this mailbox stays blocked fail-closed
+  const cadenceFx = makeUnitCadenceFixture(storedCursor);
+  const cadenceRes = await advanceRepCadenceStep(cadenceFx.deps, ctx, cadenceFx.run.id, {
+    scheduled: true,
+    now,
+    env: {},
+  });
+  assert.equal(cadenceRes.outcome, 'deferred_mailbox_unhealthy');
+  assert.equal(cadenceRes.reason, 'mailbox_sync_unhealthy');
+  assert.equal(cadenceFx.sent.length, 0);
+  assert.equal(cadenceFx.claims.length, 0);
 });
 
 test('R3 P0-4A: runOrgMailboxSyncSweep preserves cleared pageToken on persistent HTTP 400 rather than re-injecting dead token', async () => {

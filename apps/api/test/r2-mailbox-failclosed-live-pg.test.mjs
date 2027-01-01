@@ -324,11 +324,30 @@ describe(
       });
 
       const outboundSends = [];
+      const draftsById = new Map();
       const m365Adapter = new Microsoft365GraphAdapter({
         fetch: async (url, init) => {
           const u = String(url);
-          if (u.includes('/me/sendMail')) {
-            outboundSends.push(JSON.parse(String(init?.body ?? '{}')));
+          const method = (init?.method ?? 'GET').toUpperCase();
+          if (method === 'POST' && u.endsWith('/me/messages')) {
+            const draftPayload = JSON.parse(String(init?.body ?? '{}'));
+            assert.equal('internetMessageId' in draftPayload, false);
+            const draftId = `m365_draft_${draftsById.size + 1}`;
+            draftsById.set(draftId, draftPayload);
+            return new Response(
+              JSON.stringify({
+                id: draftId,
+                internetMessageId: `<${draftId}@m365-p08.example>`,
+                conversationId: `conv_${draftId}`,
+              }),
+              { status: 201 },
+            );
+          }
+          if (method === 'POST' && /\/me\/messages\/[^/]+\/send$/.test(u)) {
+            const draftId = decodeURIComponent(u.split('/me/messages/')[1].replace(/\/send$/, ''));
+            const draftPayload = draftsById.get(draftId);
+            assert.ok(draftPayload, `draft ${draftId} must exist before /send`);
+            outboundSends.push(draftPayload);
             return new Response(null, { status: 202 });
           }
           if (u === priorDelta) {
@@ -492,7 +511,7 @@ describe(
       assert.equal(afterSilent.outcome, 'sent');
       assert.equal(outboundSends.length, 1);
       assert.equal(
-        outboundSends[0].message.toRecipients[0].emailAddress.address,
+        outboundSends[0].toRecipients[0].emailAddress.address,
         silentProspect.primary_email_norm,
       );
     });

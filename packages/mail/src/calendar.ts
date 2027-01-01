@@ -64,6 +64,73 @@ export interface ExternalCalendarAdapter {
   ): Promise<CalendarEventResult>;
 }
 
+const UTC_TIMEZONE_NAMES = new Set(['utc', 'etc/utc', 'gmt']);
+
+function isAllowedUtcTimeZone(rawTimeZone: unknown): boolean {
+  if (rawTimeZone === undefined || rawTimeZone === null) return true;
+  if (typeof rawTimeZone !== 'string') return false;
+  const trimmed = rawTimeZone.trim();
+  if (!trimmed) return true;
+  return UTC_TIMEZONE_NAMES.has(trimmed.toLowerCase());
+}
+
+function normalizeCalendarTimestamp(
+  raw: unknown,
+  opts: { allowUtcZoneless: boolean; timeZone?: unknown },
+): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})?$/i.test(trimmed)) {
+    return null;
+  }
+  const hasZone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed);
+  if (!hasZone) {
+    if (!opts.allowUtcZoneless) return null;
+    if (!isAllowedUtcTimeZone(opts.timeZone)) return null;
+  }
+  const candidate = hasZone ? trimmed : `${trimmed}Z`;
+  const parsedMs = Date.parse(candidate);
+  if (!Number.isFinite(parsedMs)) return null;
+  return candidate;
+}
+
+function validateBusyInterval(
+  provider: ExternalCalendarProvider,
+  calendarId: string,
+  rawStart: unknown,
+  rawEnd: unknown,
+  opts: { allowUtcZoneless: boolean; startTimeZone?: unknown; endTimeZone?: unknown },
+): CalendarBusyInterval {
+  const start = normalizeCalendarTimestamp(rawStart, {
+    allowUtcZoneless: opts.allowUtcZoneless,
+    timeZone: opts.startTimeZone,
+  });
+  const end = normalizeCalendarTimestamp(rawEnd, {
+    allowUtcZoneless: opts.allowUtcZoneless,
+    timeZone: opts.endTimeZone,
+  });
+  if (!start || !end) {
+    throw new CalendarProviderError(
+      provider,
+      'INVALID_BUSY_INTERVAL',
+      calendarId,
+      `${provider} returned malformed busy interval missing valid start/end timestamps for '${calendarId}'`,
+    );
+  }
+  const startMs = Date.parse(start);
+  const endMs = Date.parse(end);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+    throw new CalendarProviderError(
+      provider,
+      'INVALID_BUSY_INTERVAL',
+      calendarId,
+      `${provider} returned invalid busy interval (end <= start) for '${calendarId}'`,
+    );
+  }
+  return { start, end };
+}
+
 function deterministicCalendarFallbackDigest(input: CalendarEventInput): string {
   return createHash('sha256')
     .update(
@@ -183,9 +250,23 @@ export class GoogleCalendarAdapter implements ExternalCalendarAdapter {
         `Google Calendar freeBusy returned malformed busy payload for '${calendarKey}'`,
       );
     }
-    return (cal.busy ?? [])
-      .filter((b): b is { start: string; end: string } => Boolean(b.start && b.end))
-      .map((b) => ({ start: b.start, end: b.end }));
+    const intervals: CalendarBusyInterval[] = [];
+    for (const rawItem of cal.busy ?? []) {
+      if (!rawItem || typeof rawItem !== 'object') {
+        throw new CalendarProviderError(
+          'google_calendar',
+          'INVALID_BUSY_INTERVAL',
+          calendarKey,
+          `Google Calendar freeBusy returned non-object busy interval for '${calendarKey}'`,
+        );
+      }
+      intervals.push(
+        validateBusyInterval('google_calendar', calendarKey, rawItem.start, rawItem.end, {
+          allowUtcZoneless: false,
+        }),
+      );
+    }
+    return intervals;
   }
 
   async createEvent(
@@ -311,6 +392,7 @@ export class Microsoft365CalendarAdapter implements ExternalCalendarAdapter {
         authorization: `Bearer ${opts.accessToken}`,
         'content-type': 'application/json',
         accept: 'application/json',
+        prefer: 'outlook.timezone="UTC"',
       },
       body: JSON.stringify({
         schedules: [scheduleEmail],
@@ -328,8 +410,8 @@ export class Microsoft365CalendarAdapter implements ExternalCalendarAdapter {
         error?: { message?: string; responseCode?: string } | string | null;
         scheduleItems?: Array<{
           status?: string;
-          start?: { dateTime?: string };
-          end?: { dateTime?: string };
+          start?: { dateTime?: string; timeZone?: string };
+          end?: { dateTime?: string; timeZone?: string };
         }>;
       }>;
     };
@@ -373,12 +455,32 @@ export class Microsoft365CalendarAdapter implements ExternalCalendarAdapter {
       );
     }
     const items = matched.scheduleItems ?? [];
-    return items
-      .filter((i) => i.status !== 'free' && i.start?.dateTime && i.end?.dateTime)
-      .map((i) => ({
-        start: i.start!.dateTime!.endsWith('Z') ? i.start!.dateTime! : `${i.start!.dateTime!}Z`,
-        end: i.end!.dateTime!.endsWith('Z') ? i.end!.dateTime! : `${i.end!.dateTime!}Z`,
-      }));
+    const intervals: CalendarBusyInterval[] = [];
+    for (const rawItem of items) {
+      if (!rawItem || typeof rawItem !== 'object') {
+        throw new CalendarProviderError(
+          'm365_calendar',
+          'INVALID_BUSY_INTERVAL',
+          scheduleEmail,
+          `M365 Calendar getSchedule returned non-object schedule item for '${scheduleEmail}'`,
+        );
+      }
+      const interval = validateBusyInterval(
+        'm365_calendar',
+        scheduleEmail,
+        rawItem.start?.dateTime,
+        rawItem.end?.dateTime,
+        {
+          allowUtcZoneless: true,
+          startTimeZone: rawItem.start?.timeZone,
+          endTimeZone: rawItem.end?.timeZone,
+        },
+      );
+      if (rawItem.status !== 'free') {
+        intervals.push(interval);
+      }
+    }
+    return intervals;
   }
 
   async createEvent(
