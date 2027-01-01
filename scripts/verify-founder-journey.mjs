@@ -3201,9 +3201,9 @@ async function main() {
       }
 
       // Assert exact schema & migration counts + worker SECURITY DEFINER org discovery via crm_app
-      assert.equal(pgMeta.rows[0]?.rls_tables, 95, `Expected 95 FORCE RLS tables, got ${pgMeta.rows[0]?.rls_tables}`);
+      assert.equal(pgMeta.rows[0]?.rls_tables, 96, `Expected 96 FORCE RLS tables, got ${pgMeta.rows[0]?.rls_tables}`);
       const migCount = (await adminPool.query(`SELECT COUNT(*)::int AS c FROM public.crm_schema_migrations`)).rows[0].c;
-      assert.equal(migCount, 32, `Expected 32 applied migrations, got ${migCount}`);
+      assert.equal(migCount, 33, `Expected 33 applied migrations, got ${migCount}`);
 
       const activeOrgs = (await appPool.query(`SELECT org_id FROM public.crm_discover_active_orgs(100)`)).rows.map((r) => r.org_id);
       assert.ok(activeOrgs.includes(j26Org), 'crm_discover_active_orgs must discover active org under crm_app');
@@ -3242,7 +3242,7 @@ async function main() {
       );
       await backupPool.end();
       backupPool = undefined;
-      return 'verify-restore.sql=CRM_RESTORE_READY (95 RLS tables, 32 migrations); backup role reads claims+outbox & denies writes';
+      return 'verify-restore.sql=CRM_RESTORE_READY (96 RLS tables, 33 migrations); backup role reads claims+outbox & denies writes';
     });
 
     // -------------------------------------------------------------------------

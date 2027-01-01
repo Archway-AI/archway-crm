@@ -40,6 +40,11 @@ export interface CompleteRestIdempotencyInput extends OwnedRestIdempotencyRef {
 
 export type ReleaseRestIdempotencyInput = OwnedRestIdempotencyRef;
 
+export interface MarkRestIdempotencyUncertainInput extends OwnedRestIdempotencyRef {
+  statusCode?: number | null;
+  nowMs?: number;
+}
+
 export interface TouchRestIdempotencyLeaseInput extends OwnedRestIdempotencyRef {
   ttlMs?: number;
   nowMs?: number;
@@ -49,11 +54,12 @@ export type ClaimRestIdempotencyResult =
   | { kind: 'claimed'; claimToken: string }
   | { kind: 'conflict' }
   | { kind: 'in_progress' }
+  | { kind: 'receipt_uncertain'; statusCode: number | null }
   | { kind: 'replay'; statusCode: number; contentType: string | null; responseBody: string };
 
 interface RestIdempotencyRow {
   request_digest_sha256: string;
-  state: 'in_progress' | 'completed';
+  state: 'in_progress' | 'completed' | 'receipt_uncertain';
   status_code: number | null;
   content_type: string | null;
   response_body: string | null;
@@ -164,7 +170,10 @@ const CLAIM_UPSERT_SQL = `
         ELSE EXCLUDED.updated_at
       END,
       expires_at = EXCLUDED.expires_at
-  WHERE public.crm_rest_idempotency_keys.expires_at <= EXCLUDED.created_at
+  WHERE (
+      public.crm_rest_idempotency_keys.state <> 'receipt_uncertain'
+      AND public.crm_rest_idempotency_keys.expires_at <= EXCLUDED.created_at
+    )
      OR (
        public.crm_rest_idempotency_keys.state = 'in_progress'
        AND public.crm_rest_idempotency_keys.updated_at <= EXCLUDED.created_at - ($6::double precision * interval '1 millisecond')
@@ -205,6 +214,7 @@ export class CrmRestIdempotencyRepository {
              SELECT ctid
              FROM public.crm_rest_idempotency_keys
              WHERE org_id = $1
+               AND state <> 'receipt_uncertain'
                AND expires_at <= COALESCE($2::timestamptz, clock_timestamp())
              LIMIT 100
            )`,
@@ -223,7 +233,7 @@ export class CrmRestIdempotencyRepository {
          WHERE org_id = $1
            AND actor_scope = $2
            AND idempotency_key = $3
-           AND expires_at > COALESCE($4::timestamptz, clock_timestamp())
+           AND (state = 'receipt_uncertain' OR expires_at > COALESCE($4::timestamptz, clock_timestamp()))
          LIMIT 1`,
         [orgId, input.actorScope, input.idempotencyKey, nowIso],
       );
@@ -251,6 +261,12 @@ export class CrmRestIdempotencyRepository {
 
       if (row.request_digest_sha256 !== input.requestDigestSha256) {
         return { kind: 'conflict' };
+      }
+      if (row.state === 'receipt_uncertain') {
+        return {
+          kind: 'receipt_uncertain',
+          statusCode: typeof row.status_code === 'number' ? row.status_code : null,
+        };
       }
       if (row.state === 'completed' && typeof row.status_code === 'number') {
         return {
@@ -292,6 +308,43 @@ export class CrmRestIdempotencyRepository {
         input.contentType,
         input.responseBody,
         ttlMs,
+        nowIso,
+        input.claimToken,
+      ],
+    );
+    return (res.rowCount ?? 0) === 1;
+  }
+
+  async markReceiptUncertain(
+    orgId: string,
+    input: MarkRestIdempotencyUncertainInput,
+  ): Promise<boolean> {
+    const nowIso = input.nowMs !== undefined ? new Date(input.nowMs).toISOString() : null;
+    const statusCode =
+      typeof input.statusCode === 'number' && input.statusCode >= 100 && input.statusCode <= 599
+        ? Math.trunc(input.statusCode)
+        : null;
+    const res = await withOrgWriteQuery(
+      this.pool,
+      orgId,
+      `UPDATE public.crm_rest_idempotency_keys
+       SET state = 'receipt_uncertain',
+           status_code = $5,
+           content_type = NULL,
+           response_body = NULL,
+           updated_at = COALESCE($6::timestamptz, clock_timestamp())
+       WHERE org_id = $1
+         AND actor_scope = $2
+         AND idempotency_key = $3
+         AND request_digest_sha256 = $4
+         AND state = 'in_progress'
+         AND updated_at = $7::timestamptz`,
+      [
+        orgId,
+        input.actorScope,
+        input.idempotencyKey,
+        input.requestDigestSha256,
+        statusCode,
         nowIso,
         input.claimToken,
       ],
@@ -374,6 +427,7 @@ export class CrmRestIdempotencyRepository {
          SELECT ctid
          FROM public.crm_rest_idempotency_keys
          WHERE org_id = $1
+           AND state <> 'receipt_uncertain'
            AND expires_at <= COALESCE($2::timestamptz, clock_timestamp())
          LIMIT $3
        )`,

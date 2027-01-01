@@ -21,6 +21,7 @@ export * from './v23-agent-platform.js';
 export * from './v24-platform.js';
 export * from './v25-pipelines.js';
 export * from './standalone-auth.js';
+export * from './agent-budgets.js';
 export * from './idempotency.js';
 export * from './buyer-outbox.js';
 export * from './ops-health.js';

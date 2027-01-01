@@ -4164,10 +4164,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   });
   route('post', '/v1/mcp', {
     tags: ['MCP'],
-    summary: 'JSON-RPC 2.0 MCP endpoint (94 tools, 6 resources, 4 prompts)',
+    summary: 'JSON-RPC 2.0 MCP endpoint (2025-06-18 Streamable HTTP: 94 tools, 6 resources, 4 prompts, ping, and 202 notifications)',
     body: 'McpJsonRpcRequest',
-    response: 'McpRpcResponse',
-    errors: ['401', '403'],
+    responses: {
+      ...jsonResponse('200', 'JSON-RPC 2.0 response', 'McpRpcResponse'),
+      '202': { description: 'Accepted JSON-RPC 2.0 notification (empty body)' },
+    },
+    errors: ['400', '401', '403', '429'],
   });
 
   return {
@@ -4176,7 +4179,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       title: 'Archway CRM API',
       version: '2.7.0',
       summary:
-        'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS (95 tables) and Action Ledger approvals.',
+        'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS (96 tables) and Action Ledger approvals.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers:

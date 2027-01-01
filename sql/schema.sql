@@ -344,6 +344,29 @@ ALTER TABLE ONLY public.crm_agent_leases FORCE ROW LEVEL SECURITY;
 COMMENT ON TABLE public.crm_agent_leases IS 'Short-lived exclusive record leases preventing concurrent bots from conflicting on the same CRM record.';
 
 --
+-- Name: crm_agent_mutation_budgets; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_agent_mutation_budgets (
+    org_id text NOT NULL,
+    principal_id text NOT NULL,
+    window_start timestamp with time zone NOT NULL,
+    mutation_count integer DEFAULT 0 NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_agent_mutation_budgets_mutation_count_check CHECK ((mutation_count >= 0)),
+    CONSTRAINT crm_agent_mutation_budgets_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_agent_mutation_budgets_principal_id_check CHECK (((length(btrim(principal_id)) >= 1) AND (length(btrim(principal_id)) <= 200)))
+);
+
+ALTER TABLE ONLY public.crm_agent_mutation_budgets FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_agent_mutation_budgets; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_agent_mutation_budgets IS 'Durable PostgreSQL-backed per-organization, per-agent hourly mutation budget counters shared across API processes and restarts.';
+
+--
 -- Name: crm_agent_principals; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2535,11 +2558,11 @@ CREATE TABLE public.crm_rest_idempotency_keys (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     expires_at timestamp with time zone NOT NULL,
     CONSTRAINT crm_rest_idempotency_keys_actor_scope_check CHECK (((length(actor_scope) >= 1) AND (length(actor_scope) <= 512))),
-    CONSTRAINT crm_rest_idempotency_keys_check CHECK ((((state = 'in_progress'::text) AND (status_code IS NULL)) OR ((state = 'completed'::text) AND ((status_code >= 100) AND (status_code <= 599))))),
+    CONSTRAINT crm_rest_idempotency_keys_check CHECK ((((state = 'in_progress'::text) AND (status_code IS NULL)) OR ((state = 'completed'::text) AND ((status_code >= 100) AND (status_code <= 599))) OR ((state = 'receipt_uncertain'::text) AND ((status_code IS NULL) OR ((status_code >= 100) AND (status_code <= 599)))))),
     CONSTRAINT crm_rest_idempotency_keys_idempotency_key_check CHECK (((length(idempotency_key) >= 1) AND (length(idempotency_key) <= 128))),
     CONSTRAINT crm_rest_idempotency_keys_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
     CONSTRAINT crm_rest_idempotency_keys_request_digest_sha256_check CHECK ((request_digest_sha256 ~ '^[0-9a-f]{64}$'::text)),
-    CONSTRAINT crm_rest_idempotency_keys_state_check CHECK ((state = ANY (ARRAY['in_progress'::text, 'completed'::text])))
+    CONSTRAINT crm_rest_idempotency_keys_state_check CHECK ((state = ANY (ARRAY['in_progress'::text, 'completed'::text, 'receipt_uncertain'::text])))
 );
 
 ALTER TABLE ONLY public.crm_rest_idempotency_keys FORCE ROW LEVEL SECURITY;
@@ -3210,6 +3233,13 @@ ALTER TABLE ONLY public.crm_agent_leases
 
 ALTER TABLE ONLY public.crm_agent_leases
     ADD CONSTRAINT crm_agent_leases_pkey PRIMARY KEY (id);
+
+--
+-- Name: crm_agent_mutation_budgets crm_agent_mutation_budgets_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_agent_mutation_budgets
+    ADD CONSTRAINT crm_agent_mutation_budgets_pkey PRIMARY KEY (org_id, principal_id, window_start);
 
 --
 -- Name: crm_agent_principals crm_agent_principals_key_hash_key; Type: CONSTRAINT; Schema: public; Owner: -
@@ -5209,6 +5239,12 @@ ALTER TABLE public.crm_agent_eval_runs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.crm_agent_leases ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: crm_agent_mutation_budgets; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_agent_mutation_budgets ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: crm_agent_principals; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -5777,6 +5813,12 @@ CREATE POLICY tenant_isolation ON public.crm_agent_eval_runs USING ((org_id = ( 
 --
 
 CREATE POLICY tenant_isolation ON public.crm_agent_leases USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_agent_mutation_budgets tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_agent_mutation_budgets USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_agent_principals tenant_isolation; Type: POLICY; Schema: public; Owner: -

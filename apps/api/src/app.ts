@@ -1,7 +1,7 @@
 import { proposalReview } from './proposal-review.js';
 import { approvalCard } from './slack-decision.js';
 import { applicationMessage } from './buyer-messages.js';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { compress } from 'hono/compress';
@@ -123,12 +123,14 @@ import {
   CrmRestIdempotencyRepository,
   CrmRevenueRepository,
   CrmStandaloneAuthRepository,
+  consumeAgentMutationBudget,
   currentFiscalQuarter,
   DEFAULT_REST_IDEMPOTENCY_HEARTBEAT_MS,
   DEFAULT_REST_IDEMPOTENCY_STALE_IN_PROGRESS_MS,
   DEFAULT_SNAPSHOT_EXPORT_LIMIT,
   MAX_SNAPSHOT_EXPORT_LIMIT,
   forecastOutcome,
+  getAgentMutationBudgetUsage,
   IDEMPOTENCY_UNCACHED_CONTENT_TYPE,
   isLivePostgresPool,
   CrmV17Repository,
@@ -407,6 +409,8 @@ const LARGE_BODY_ROUTE_RE =
 const MCP_READ_ONLY_RPC_METHODS = new Set([
   'initialize',
   'notifications/initialized',
+  'notifications/cancelled',
+  'notifications/roots/list_changed',
   'ping',
   'tools/list',
   'resources/list',
@@ -651,8 +655,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
   );
   const orgRateBuckets = new Map<string, { windowStart: number; count: number; prevCount: number }>();
   const publicIpRateBuckets = new Map<string, { windowStart: number; count: number; prevCount: number }>();
-  const agentMutationBuckets = new Map<string, { windowStart: number; count: number }>();
-  const restIdempotency = isLivePostgresPool(cfg.repo.pool)
+  const hasLivePostgresPool = isLivePostgresPool(cfg.repo.pool);
+  const agentMutationBuckets = hasLivePostgresPool
+    ? null
+    : new Map<string, { windowStart: number; count: number }>();
+  const restIdempotency = hasLivePostgresPool
     ? new CrmRestIdempotencyRepository(cfg.repo.pool)
     : null;
   const idempotencyFallbackCache = restIdempotency
@@ -3597,7 +3604,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           | { method?: unknown; params?: { name?: unknown } }
           | null;
         const rpcMethod = typeof rpcBody?.method === 'string' ? rpcBody.method : '';
-        if (MCP_READ_ONLY_RPC_METHODS.has(rpcMethod)) {
+        if (MCP_READ_ONLY_RPC_METHODS.has(rpcMethod) || rpcMethod.startsWith('notifications/')) {
           chargesMutationBudget = false;
         } else if (rpcMethod === 'tools/call') {
           const toolName = typeof rpcBody?.params?.name === 'string' ? rpcBody.params.name : '';
@@ -3607,45 +3614,95 @@ export function createCrmApp(cfg: CrmApiConfig) {
         }
       }
 
-      // Per-agent hourly mutation budget guard + live observability headers
-      const hourStart = Math.floor(Date.now() / AGENT_HOUR_MS) * AGENT_HOUR_MS;
-      const bucketKey = `${actor.orgId}:${actor.agentPrincipal.id}`;
-      let ab = agentMutationBuckets.get(bucketKey);
-      if (!ab || ab.windowStart !== hourStart) {
-        if (agentMutationBuckets.size >= MAX_RATE_BUCKET_ORGS) {
-          const oldest = agentMutationBuckets.keys().next().value;
-          if (oldest !== undefined) agentMutationBuckets.delete(oldest);
-        }
-        ab = { windowStart: hourStart, count: 0 };
-        agentMutationBuckets.set(bucketKey, ab);
-      }
-      if (chargesMutationBudget) {
-        if (ab.count >= actor.agentPrincipal.maxMutationsPerHour) {
+      // Per-agent hourly mutation budget guard + live observability headers.
+      // Uses atomic PostgreSQL counters across API processes/restarts when PG is active,
+      // with an in-memory fallback only for unit/fixture repos without a Postgres pool.
+      if (hasLivePostgresPool) {
+        if (chargesMutationBudget) {
+          const budget = await consumeAgentMutationBudget(
+            { pool: cfg.repo.pool, orgId: actor.orgId },
+            {
+              principalId: actor.agentPrincipal.id,
+              maxPerHour: actor.agentPrincipal.maxMutationsPerHour,
+            },
+          );
           c.header('X-Agent-Slug', actor.agentPrincipal.slug);
           c.header('X-Agent-Autonomy-Rung', actor.agentPrincipal.autonomyRung);
-          c.header('X-Agent-Mutations-Limit', String(actor.agentPrincipal.maxMutationsPerHour));
-          c.header('X-Agent-Mutations-Remaining', '0');
-          return c.json(
-            {
-              ok: false,
-              error: {
-                code: 'AGENT_BUDGET_EXCEEDED',
-                message: `Agent '${actor.agentPrincipal.slug}' exceeded ${actor.agentPrincipal.maxMutationsPerHour} mutations/hour`,
-                remediation: buildErrorRemediation('AGENT_BUDGET_EXCEEDED'),
+          c.header('X-Agent-Mutations-Limit', String(budget.limit));
+          c.header('X-Agent-Mutations-Remaining', String(budget.remaining));
+          c.header('X-Agent-Mutations-Reset', budget.resetAt);
+          if (!budget.allowed) {
+            return c.json(
+              {
+                ok: false,
+                error: {
+                  code: 'AGENT_BUDGET_EXCEEDED',
+                  message: `Agent '${actor.agentPrincipal.slug}' exceeded ${budget.limit} mutations/hour`,
+                  details: { reset_at: budget.resetAt },
+                  remediation: buildErrorRemediation('AGENT_BUDGET_EXCEEDED'),
+                },
               },
+              429,
+            );
+          }
+        } else {
+          const usage = await getAgentMutationBudgetUsage(
+            { pool: cfg.repo.pool, orgId: actor.orgId },
+            {
+              principalId: actor.agentPrincipal.id,
+              maxPerHour: actor.agentPrincipal.maxMutationsPerHour,
             },
-            429,
           );
+          c.header('X-Agent-Slug', actor.agentPrincipal.slug);
+          c.header('X-Agent-Autonomy-Rung', actor.agentPrincipal.autonomyRung);
+          c.header('X-Agent-Mutations-Limit', String(usage.limit));
+          c.header('X-Agent-Mutations-Remaining', String(usage.remaining));
+          c.header('X-Agent-Mutations-Reset', usage.resetAt);
         }
-        ab.count += 1;
+      } else if (agentMutationBuckets) {
+        const hourStart = Math.floor(Date.now() / AGENT_HOUR_MS) * AGENT_HOUR_MS;
+        const resetAt = new Date(hourStart + AGENT_HOUR_MS).toISOString();
+        const bucketKey = `${actor.orgId}:${actor.agentPrincipal.id}`;
+        let ab = agentMutationBuckets.get(bucketKey);
+        if (!ab || ab.windowStart !== hourStart) {
+          if (agentMutationBuckets.size >= MAX_RATE_BUCKET_ORGS) {
+            const oldest = agentMutationBuckets.keys().next().value;
+            if (oldest !== undefined) agentMutationBuckets.delete(oldest);
+          }
+          ab = { windowStart: hourStart, count: 0 };
+          agentMutationBuckets.set(bucketKey, ab);
+        }
+        if (chargesMutationBudget) {
+          if (ab.count >= actor.agentPrincipal.maxMutationsPerHour) {
+            c.header('X-Agent-Slug', actor.agentPrincipal.slug);
+            c.header('X-Agent-Autonomy-Rung', actor.agentPrincipal.autonomyRung);
+            c.header('X-Agent-Mutations-Limit', String(actor.agentPrincipal.maxMutationsPerHour));
+            c.header('X-Agent-Mutations-Remaining', '0');
+            c.header('X-Agent-Mutations-Reset', resetAt);
+            return c.json(
+              {
+                ok: false,
+                error: {
+                  code: 'AGENT_BUDGET_EXCEEDED',
+                  message: `Agent '${actor.agentPrincipal.slug}' exceeded ${actor.agentPrincipal.maxMutationsPerHour} mutations/hour`,
+                  details: { reset_at: resetAt },
+                  remediation: buildErrorRemediation('AGENT_BUDGET_EXCEEDED'),
+                },
+              },
+              429,
+            );
+          }
+          ab.count += 1;
+        }
+        c.header('X-Agent-Slug', actor.agentPrincipal.slug);
+        c.header('X-Agent-Autonomy-Rung', actor.agentPrincipal.autonomyRung);
+        c.header('X-Agent-Mutations-Limit', String(actor.agentPrincipal.maxMutationsPerHour));
+        c.header(
+          'X-Agent-Mutations-Remaining',
+          String(Math.max(0, actor.agentPrincipal.maxMutationsPerHour - ab.count)),
+        );
+        c.header('X-Agent-Mutations-Reset', resetAt);
       }
-      c.header('X-Agent-Slug', actor.agentPrincipal.slug);
-      c.header('X-Agent-Autonomy-Rung', actor.agentPrincipal.autonomyRung);
-      c.header('X-Agent-Mutations-Limit', String(actor.agentPrincipal.maxMutationsPerHour));
-      c.header(
-        'X-Agent-Mutations-Remaining',
-        String(Math.max(0, actor.agentPrincipal.maxMutationsPerHour - ab.count)),
-      );
     }
 
     // Per-org O(1) bounded two-window sliding rate limit (60s window backed by cached crm_org_quotas.api_rpm_limit)
@@ -3742,6 +3799,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
           );
         }
 
+        if (claimResult.kind === 'receipt_uncertain') {
+          return c.json(
+            {
+              ok: false,
+              error: {
+                code: 'IDEMPOTENCY_RECEIPT_UNCERTAIN',
+                message:
+                  'A prior request with this Idempotency-Key may have committed, but its durable receipt could not be saved. Reconcile the target resource before retrying with a fresh Idempotency-Key.',
+                details: {
+                  idempotency_key: idemKey,
+                  prior_status: claimResult.statusCode,
+                  reconciliation_required: true,
+                },
+                remediation: buildErrorRemediation('IDEMPOTENCY_RECEIPT_UNCERTAIN'),
+              },
+            },
+            409,
+          );
+        }
+
         if (claimResult.kind === 'replay') {
           return buildIdempotentReplayResponse(
             claimResult.statusCode,
@@ -3809,6 +3886,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
                 return false;
               }
             };
+            const tryMarkReceiptUncertain = async (): Promise<void> => {
+              try {
+                await restIdempotency.markReceiptUncertain(actor.orgId, {
+                  actorScope,
+                  idempotencyKey: idemKey,
+                  requestDigestSha256: requestDigest,
+                  claimToken: activeClaimToken,
+                  statusCode: status,
+                });
+              } catch {
+                // Keep claim row unreleased even if PostgreSQL is temporarily unreachable.
+              }
+            };
 
             const captured = await captureCacheableIdempotentResponse(c.res);
             if (captured) {
@@ -3823,13 +3913,22 @@ export function createCrmApp(cfg: CrmApiConfig) {
                   responseBody: captured.responseBody,
                   ttlMs: IDEMPOTENCY_TTL_MS,
                 });
+                if (!completed && isSuccess2xx) {
+                  await tryMarkReceiptUncertain();
+                }
                 shouldRelease = false;
               } catch {
                 completed = await tryCompactComplete();
+                if (!completed && isSuccess2xx) {
+                  await tryMarkReceiptUncertain();
+                }
                 shouldRelease = !completed && !isSuccess2xx;
               }
             } else {
               completed = await tryCompactComplete();
+              if (!completed && isSuccess2xx) {
+                await tryMarkReceiptUncertain();
+              }
               shouldRelease = !completed && !isSuccess2xx;
             }
 
@@ -5372,61 +5471,30 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     const rawProvider = String(mailbox.provider ?? '');
     const provider = normalizeRepMailboxProvider(rawProvider);
-    const idempotencyKey = parsed.idempotency_key ?? `l1_${mailboxId.slice(0, 8)}_${Date.now()}`;
+    const idempotencyKey =
+      parsed.idempotency_key ??
+      c.req.header('idempotency-key')?.trim() ??
+      `l1_${mailboxId.slice(0, 8)}_${Date.now()}_${randomUUID().slice(0, 8)}`;
 
     if (provider === 'bcc') {
       throw new MailPolicyError('BCC_CAPTURE_ONLY', 'BCC mailboxes are capture-only and cannot send outbound email');
     }
 
-    let externalMessageId: string;
-    let deliveryStatus: MailboxDeliveryStatus;
+    if (/[\r\n\0]/.test(parsed.subject) || /[\r\n\0]/.test(parsed.to_email)) {
+      throw new MailPolicyError('CRLF_INJECTION', 'subject and recipient email must not contain CR, LF or NUL characters');
+    }
 
-    if (shadow?.enabled) {
-      if (mailboxAdapters[provider]) {
-        const sent = await mailboxAdapters[provider]!.send({
-          fromEmail: String(mailbox.email_address),
-          toEmail: parsed.to_email,
-          subject: parsed.subject,
-          text: parsed.text,
-          idempotencyKey,
-        });
-        externalMessageId = sent.externalMessageId;
-      } else {
-        const sunk = await dispatchCrmShadowWebhook(
-          shadow,
-          'mailbox_send',
-          {
-            mailboxId,
-            provider,
-            fromEmail: String(mailbox.email_address),
-            toEmail: parsed.to_email,
-            subject: parsed.subject,
-            text: parsed.text,
-            idempotencyKey,
-          },
-          { idempotencyKey, fetch: cfg.shadowFetch },
-        );
-        if (!sunk.ok) {
-          throw new CrmDomainError(502, 'MAILBOX_DELIVERY_FAILED', sunk.error ?? 'CRM shadow mailbox send failed');
-        }
-        externalMessageId = sunk.receiptId;
-      }
-      deliveryStatus = 'simulated';
-    } else if (provider === 'imap_smtp') {
-      const customImapAdapter = cfg.mailboxAdapters?.imap_smtp;
-      if (customImapAdapter && mailboxAdapters.imap_smtp) {
-        const sent = await mailboxAdapters.imap_smtp.send({
-          fromEmail: String(mailbox.email_address),
-          toEmail: parsed.to_email,
-          subject: parsed.subject,
-          text: parsed.text,
-          idempotencyKey,
-        });
-        externalMessageId = sent.externalMessageId;
-        deliveryStatus =
-          (customImapAdapter as { simulated?: boolean }).simulated === true ? 'simulated' : 'provider_accepted';
-      } else {
-        if (!mailbox.connect_binding_ref) {
+    // Validate credentials and resolve transport BEFORE persisting the pre-send uncertain claim,
+    // so disconnected mailboxes fail closed with 503 and 0 sync events.
+    let resolvedOAuthToken: string | undefined;
+    let resolvedOAuthAdapter: RepMailboxAdapter | undefined;
+    let hasCustomOAuthAdapter = false;
+    let customImapAdapter: RepMailboxAdapter | undefined;
+
+    if (!shadow?.enabled) {
+      if (provider === 'imap_smtp') {
+        customImapAdapter = cfg.mailboxAdapters?.imap_smtp;
+        if (!(customImapAdapter && mailboxAdapters.imap_smtp) && !mailbox.connect_binding_ref) {
           throw mailboxCredentialsUnavailableError(
             'sending',
             rawProvider || provider,
@@ -5434,7 +5502,100 @@ export function createCrmApp(cfg: CrmApiConfig) {
             'Missing IMAP/SMTP credential binding',
           );
         }
-        try {
+      } else if (provider === 'gmail' || provider === 'm365') {
+        resolvedOAuthToken =
+          c.req.header('x-connect-access-token')?.trim() ||
+          (mailbox.connect_binding_ref
+            ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
+            : undefined);
+        const customAdapter = cfg.mailboxAdapters?.[provider];
+        hasCustomOAuthAdapter = isCustomNonBuiltinMailboxAdapter(provider, customAdapter);
+        if (!hasCustomOAuthAdapter && !resolvedOAuthToken) {
+          throw mailboxCredentialsUnavailableError(
+            'sending',
+            rawProvider || provider,
+            mailboxId,
+            'Unable to resolve OAuth or Connect access token',
+          );
+        }
+        resolvedOAuthAdapter = mailboxAdapters[provider];
+        if (!resolvedOAuthAdapter) {
+          throw mailboxCredentialsUnavailableError(
+            'sending',
+            rawProvider || provider,
+            mailboxId,
+            `No mailbox adapter configured for provider '${provider}'`,
+          );
+        }
+      } else {
+        throw mailboxCredentialsUnavailableError(
+          'sending',
+          rawProvider || provider,
+          mailboxId,
+          `Unsupported mailbox provider '${rawProvider || provider}'`,
+        );
+      }
+    }
+
+    const tier = String(mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
+    const attemptedAt = new Date().toISOString();
+    const pendingClaim = await phase2.beginOutboundMailboxSend(actor, {
+      mailboxId,
+      idempotencyKey,
+      toEmail: parsed.to_email,
+      provider,
+      privacyTier: tier,
+      occurredAt: attemptedAt,
+    });
+
+    let externalMessageId: string;
+    let deliveryStatus: MailboxDeliveryStatus;
+
+    try {
+      if (shadow?.enabled) {
+        if (mailboxAdapters[provider]) {
+          const sent = await mailboxAdapters[provider]!.send({
+            fromEmail: String(mailbox.email_address),
+            toEmail: parsed.to_email,
+            subject: parsed.subject,
+            text: parsed.text,
+            idempotencyKey,
+          });
+          externalMessageId = sent.externalMessageId;
+        } else {
+          const sunk = await dispatchCrmShadowWebhook(
+            shadow,
+            'mailbox_send',
+            {
+              mailboxId,
+              provider,
+              fromEmail: String(mailbox.email_address),
+              toEmail: parsed.to_email,
+              subject: parsed.subject,
+              text: parsed.text,
+              idempotencyKey,
+            },
+            { idempotencyKey, fetch: cfg.shadowFetch },
+          );
+          if (!sunk.ok) {
+            throw new CrmDomainError(502, 'MAILBOX_DELIVERY_FAILED', sunk.error ?? 'CRM shadow mailbox send failed');
+          }
+          externalMessageId = sunk.receiptId;
+        }
+        deliveryStatus = 'simulated';
+      } else if (provider === 'imap_smtp') {
+        if (customImapAdapter && mailboxAdapters.imap_smtp) {
+          const sent = await mailboxAdapters.imap_smtp.send({
+            fromEmail: String(mailbox.email_address),
+            toEmail: parsed.to_email,
+            subject: parsed.subject,
+            text: parsed.text,
+            idempotencyKey,
+          });
+          externalMessageId = sent.externalMessageId;
+          deliveryStatus =
+            (customImapAdapter as { simulated?: boolean }).simulated === true ? 'simulated' : 'provider_accepted';
+        } else {
           const sent = await sendViaSealedImapSmtp(
             { vault: oauthVault, vaultMasterKey: cfg.vaultMasterKey },
             {
@@ -5451,43 +5612,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
           );
           externalMessageId = sent.externalMessageId;
           deliveryStatus = 'provider_accepted';
-        } catch (err) {
-          if (
-            err instanceof MailPolicyError &&
-            (err.code === 'IMAP_CREDENTIALS_UNAVAILABLE' || err.code === 'IMAP_CREDENTIALS_UNSEAL_FAILED')
-          ) {
-            throw mailboxCredentialsUnavailableError('sending', rawProvider || provider, mailboxId, err.message);
-          }
-          throw err;
         }
-      }
-    } else if (provider === 'gmail' || provider === 'm365') {
-      const resolvedAccessToken =
-        c.req.header('x-connect-access-token')?.trim() ||
-        (mailbox.connect_binding_ref
-          ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
-          : undefined);
-      const customAdapter = cfg.mailboxAdapters?.[provider];
-      const hasCustomAdapter = isCustomNonBuiltinMailboxAdapter(provider, customAdapter);
-      if (!hasCustomAdapter && !resolvedAccessToken) {
-        throw mailboxCredentialsUnavailableError(
-          'sending',
-          rawProvider || provider,
-          mailboxId,
-          'Unable to resolve OAuth or Connect access token',
-        );
-      }
-      const adapter = mailboxAdapters[provider];
-      if (!adapter) {
-        throw mailboxCredentialsUnavailableError(
-          'sending',
-          rawProvider || provider,
-          mailboxId,
-          `No mailbox adapter configured for provider '${provider}'`,
-        );
-      }
-      try {
-        const sent = await adapter.send(
+      } else {
+        const sent = await resolvedOAuthAdapter!.send(
           {
             fromEmail: String(mailbox.email_address),
             toEmail: parsed.to_email,
@@ -5495,29 +5622,60 @@ export function createCrmApp(cfg: CrmApiConfig) {
             text: parsed.text,
             idempotencyKey,
           },
-          { accessToken: resolvedAccessToken },
+          { accessToken: resolvedOAuthToken },
         );
         externalMessageId = sent.externalMessageId;
         deliveryStatus =
-          hasCustomAdapter && (customAdapter as { simulated?: boolean }).simulated === true
+          hasCustomOAuthAdapter && (cfg.mailboxAdapters?.[provider] as { simulated?: boolean } | undefined)?.simulated === true
             ? 'simulated'
             : 'provider_accepted';
-      } catch (err) {
-        if (err instanceof MailPolicyError && err.code === 'MISSING_CONNECT_TOKEN') {
-          throw mailboxCredentialsUnavailableError('sending', rawProvider || provider, mailboxId, err.message);
-        }
-        throw err;
       }
-    } else {
-      throw mailboxCredentialsUnavailableError(
-        'sending',
-        rawProvider || provider,
-        mailboxId,
-        `Unsupported mailbox provider '${rawProvider || provider}'`,
-      );
+    } catch (err) {
+      if (
+        err instanceof MailPolicyError &&
+        (err.code === 'IMAP_CREDENTIALS_UNAVAILABLE' ||
+          err.code === 'IMAP_CREDENTIALS_UNSEAL_FAILED' ||
+          err.code === 'MISSING_CONNECT_TOKEN')
+      ) {
+        await phase2
+          .cancelPendingOutboundMailboxSend(actor, {
+            mailboxId,
+            pendingEventId: pendingClaim.pendingEventId,
+            pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
+          })
+          .catch(() => {});
+        throw mailboxCredentialsUnavailableError('sending', rawProvider || provider, mailboxId, err.message);
+      }
+      await phase2
+        .recordUncertainOutboundMailboxSend(actor, {
+          mailboxId,
+          pendingEventId: pendingClaim.pendingEventId,
+          pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
+          idempotencyKey,
+          provider,
+          externalMessageId: null,
+          deliveryStatus: null,
+          toEmail: parsed.to_email,
+          errorMessage: err instanceof Error ? err.message : String(err),
+        })
+        .catch(() => {});
+      throw err;
     }
 
     if (!externalMessageId || !externalMessageId.trim()) {
+      await phase2
+        .recordUncertainOutboundMailboxSend(actor, {
+          mailboxId,
+          pendingEventId: pendingClaim.pendingEventId,
+          pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
+          idempotencyKey,
+          provider,
+          externalMessageId: null,
+          deliveryStatus,
+          toEmail: parsed.to_email,
+          errorMessage: 'Mail provider did not return a confirmed message identifier.',
+        })
+        .catch(() => {});
       throw new CrmDomainError(
         502,
         'MAILBOX_DELIVERY_UNCONFIRMED',
@@ -5525,7 +5683,6 @@ export function createCrmApp(cfg: CrmApiConfig) {
       );
     }
 
-    const tier = String(mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
     const redacted = applyPrivacyTier(
       {
         externalMessageId,
@@ -5538,7 +5695,45 @@ export function createCrmApp(cfg: CrmApiConfig) {
       },
       tier,
     );
-    await phase2.ingestMailboxMessages(actor, mailboxId, [redacted]);
+    try {
+      await phase2.finalizeOutboundMailboxSend(actor, {
+        mailboxId,
+        pendingEventId: pendingClaim.pendingEventId,
+        pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
+        idempotencyKey,
+        provider,
+        deliveryStatus,
+        message: redacted,
+      });
+    } catch (persistErr) {
+      await phase2
+        .recordUncertainOutboundMailboxSend(actor, {
+          mailboxId,
+          pendingEventId: pendingClaim.pendingEventId,
+          pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
+          idempotencyKey,
+          provider,
+          externalMessageId,
+          deliveryStatus,
+          toEmail: parsed.to_email,
+          errorMessage: persistErr instanceof Error ? persistErr.message : String(persistErr),
+        })
+        .catch(() => {});
+      throw new CrmDomainError(
+        502,
+        'MAILBOX_DELIVERY_PERSISTENCE_UNCERTAIN',
+        'Mail provider accepted the message, but CRM could not finalize the outbound sync record. Reconcile before retrying.',
+        {
+          mailbox_id: mailboxId,
+          provider,
+          external_message_id: externalMessageId,
+          delivery_status: deliveryStatus,
+          idempotency_key: idempotencyKey,
+          pending_event_id: pendingClaim.pendingEventId,
+          reconciliation_required: true,
+        },
+      );
+    }
     return c.json({
       ok: true,
       provider,
@@ -12440,8 +12635,31 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.post('/v1/mcp', async (c) => {
     const actor = c.get('actor');
-    const rpc = (await c.req.json()) as JsonRpcRequest;
+    let rpc: JsonRpcRequest;
+    try {
+      rpc = (await c.req.json()) as JsonRpcRequest;
+    } catch {
+      return c.json(
+        { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } },
+        400,
+      );
+    }
+    if (
+      !rpc ||
+      typeof rpc !== 'object' ||
+      Array.isArray(rpc) ||
+      rpc.jsonrpc !== '2.0' ||
+      typeof rpc.method !== 'string'
+    ) {
+      return c.json(
+        { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } },
+        400,
+      );
+    }
     const response = await handleCrmMcpRequest(mcpRuntime, actor, rpc);
+    if (response === null) {
+      return c.body(null, 202);
+    }
     return c.json(response);
   });
 
