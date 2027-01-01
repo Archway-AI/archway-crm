@@ -572,6 +572,8 @@ export class CrmPhase2Repository {
       payload: {
         mailbox: Record<string, unknown> | null;
         dailySentCount: number;
+        suppression: { status: string; reason: string; source_person_id: string | null; reconsented_at: string | null } | null;
+        withdrawnPerson: { id: string; consent_state: string; updated_at: string } | null;
         person: { id: string; consent_state: string } | null;
       };
     }>(
@@ -592,10 +594,47 @@ export class CrmPhase2Repository {
                AND occurred_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
            )
          ),
+         'suppression', (
+           SELECT row_to_json(s) FROM (
+             SELECT status, reason, source_person_id, reconsented_at
+             FROM public.crm_email_suppressions
+             WHERE email_norm = $2
+             LIMIT 1
+           ) s
+         ),
+         'withdrawnPerson', (
+           SELECT row_to_json(wp) FROM (
+             SELECT p.id, p.consent_state, p.updated_at
+             FROM public.crm_people p
+             WHERE p.consent_state = 'withdrawn'
+               AND (
+                 p.primary_email_norm = $2
+                 OR (jsonb_typeof(p.emails_json) = 'array' AND p.emails_json ? $2)
+                 OR (jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' AND (p.custom_fields->'secondary_emails') ? $2)
+                 OR EXISTS (
+                   SELECT 1 FROM public.crm_contact_email_identities i
+                   WHERE i.person_id = p.id AND i.email_norm = $2
+                 )
+               )
+             ORDER BY p.archived_at NULLS FIRST, p.updated_at DESC
+             LIMIT 1
+           ) wp
+         ),
          'person', (
            SELECT row_to_json(p) FROM (
-             SELECT id, consent_state FROM public.crm_people
-             WHERE primary_email_norm = $2 AND archived_at IS NULL
+             SELECT p.id, p.consent_state
+             FROM public.crm_people p
+             WHERE p.archived_at IS NULL
+               AND (
+                 p.primary_email_norm = $2
+                 OR (jsonb_typeof(p.emails_json) = 'array' AND p.emails_json ? $2)
+                 OR (jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' AND (p.custom_fields->'secondary_emails') ? $2)
+                 OR EXISTS (
+                   SELECT 1 FROM public.crm_contact_email_identities i
+                   WHERE i.person_id = p.id AND i.email_norm = $2
+                 )
+               )
+             ORDER BY (p.primary_email_norm = $2) DESC, p.updated_at DESC
              LIMIT 1
            ) p
          )
@@ -604,11 +643,25 @@ export class CrmPhase2Repository {
     );
     const p = res.rows[0]!.payload;
     if (!p.mailbox) throw new CrmDomainError(404, 'MAILBOX_NOT_FOUND', `Mailbox '${mailboxId}' not found`);
+    const reconsentedAtMs =
+      p.suppression?.status === 'reconsented' && p.suppression.reconsented_at
+        ? Date.parse(p.suppression.reconsented_at)
+        : NaN;
+    const withdrawnSuperseded =
+      Number.isFinite(reconsentedAtMs) &&
+      p.withdrawnPerson !== null &&
+      Date.parse(p.withdrawnPerson.updated_at) <= reconsentedAtMs;
+    const isSuppressed =
+      p.suppression?.status === 'suppressed' || (Boolean(p.withdrawnPerson) && !withdrawnSuperseded);
     return {
       mailbox: p.mailbox,
       dailySentCount: Number(p.dailySentCount ?? 0),
-      personId: p.person?.id ?? null,
-      recipientConsentState: p.person?.consent_state ?? null,
+      personId: p.person?.id ?? p.withdrawnPerson?.id ?? p.suppression?.source_person_id ?? null,
+      recipientConsentState: isSuppressed
+        ? 'withdrawn'
+        : p.person?.consent_state === 'withdrawn' && Number.isFinite(reconsentedAtMs)
+          ? 'granted'
+          : (p.person?.consent_state ?? null),
     };
   }
 

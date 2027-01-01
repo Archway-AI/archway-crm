@@ -2084,12 +2084,25 @@ async function main() {
               assert.equal(chunkRes.json.processedRows, parsed.rows.length, `generic ${objectSlug} processedRows`);
               genericRows += chunkRes.json.processedRows;
             }
-            const [cos, peo, deals] = await Promise.all(
-              objects.map((slug) => httpCall('POST', `/v1/objects/${slug}/query`, { orgId: srcOrg, body: { limit: 20 } })),
-            );
+            const [cos, peo, deals, board] = await Promise.all([
+              ...objects.map((slug) => httpCall('POST', `/v1/objects/${slug}/query`, { orgId: srcOrg, body: { limit: 20 } })),
+              httpCall('GET', '/v1/pipelines/sales/board', { orgId: srcOrg }),
+            ]);
             assert.equal(cos.json.rows.length, 3);
             assert.equal(peo.json.rows.length, 2);
             assert.equal(deals.json.rows.length, 2);
+            assert.equal(board.status, 200, `generic sales board: ${JSON.stringify(board.json)}`);
+            // P0-1: Bundled generic deals CSV ($68k proposal @ 60% = $40,800 + $28k discovery @ 30% = $8,400 -> $49,200 weighted)
+            const proposalDeal = deals.json.rows.find((d) => d.stage_slug === 'proposal');
+            const discoveryDeal = deals.json.rows.find((d) => d.stage_slug === 'discovery');
+            assert.equal(Number(proposalDeal?.probability_bps), 6000, 'Proposal deal must inherit 60% stage default');
+            assert.equal(Number(discoveryDeal?.probability_bps), 3000, 'Discovery deal must inherit 30% stage default');
+            assert.equal(Number(board.json.totals?.rawCents), 9_600_000, 'Generic open pipeline must be $96,000');
+            assert.equal(
+              Number(board.json.totals?.weightedCents),
+              4_920_000,
+              `Generic weighted forecast must be $49,200 (4920000 cents), got ${board.json.totals?.weightedCents}`,
+            );
             return { csvCount: 3, rows: genericRows };
           }
 
@@ -3615,7 +3628,7 @@ async function main() {
         );
         assert.equal(verifyOut.stdout.trim(), 'CRM_RESTORE_READY', `Unexpected verify-restore.sql output: ${verifyOut.stdout}`);
 
-        // Assert exact 98 FORCE RLS tables and 34 applied migrations on the RESTORED database
+        // Assert exact 102 FORCE RLS tables and 35 applied migrations on the RESTORED database
         const restoredMeta = (
           await restoreAdminPool.query(`
             SELECT
@@ -3627,8 +3640,8 @@ async function main() {
               (SELECT COUNT(*)::int FROM public.crm_schema_migrations) AS mig_count
           `)
         ).rows[0];
-        assert.equal(restoredMeta.rls_tables, 98, `Expected 98 FORCE RLS tables on restored DB, got ${restoredMeta.rls_tables}`);
-        assert.equal(restoredMeta.mig_count, 34, `Expected 34 migrations on restored DB, got ${restoredMeta.mig_count}`);
+        assert.equal(restoredMeta.rls_tables, 102, `Expected 102 FORCE RLS tables on restored DB, got ${restoredMeta.rls_tables}`);
+        assert.equal(restoredMeta.mig_count, 35, `Expected 35 migrations on restored DB, got ${restoredMeta.mig_count}`);
 
         // Connect as unprivileged crm_app to the RESTORED database & verify discovery functions + EXACT row parity
         const restoreAppUrl = new URL(restoreAdminUrl.toString());
@@ -3682,7 +3695,7 @@ async function main() {
         );
         assert.equal(restoredDailySend.sendCount, 1);
 
-        return `pg_dump(${Math.round(dumpSizeBytes / 1024)}KB)->restore(${restoreDbName.slice(0, 22)}..)->CRM_RESTORE_READY (98 RLS, 34 migs, 8/8 tables exact parity)`;
+        return `pg_dump(${Math.round(dumpSizeBytes / 1024)}KB)->restore(${restoreDbName.slice(0, 22)}..)->CRM_RESTORE_READY (102 RLS, 35 migs, 8/8 tables exact parity)`;
       } finally {
         await restoreAppPool?.end().catch(() => {});
         await restoreAdminPool?.end().catch(() => {});

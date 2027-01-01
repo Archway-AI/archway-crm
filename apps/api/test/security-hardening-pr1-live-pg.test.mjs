@@ -919,7 +919,7 @@ describe('PR-1 Security Hardening Live Postgres 18 Suite (MCP RBAC, Search Visib
       body: JSON.stringify({
         title: 'Sim Target Deal',
         pipeline_slug: 'wholesale',
-        stage_slug: 'qualification',
+        stage_slug: 'inbound_application',
         amount_cents: 100000,
       }),
     });

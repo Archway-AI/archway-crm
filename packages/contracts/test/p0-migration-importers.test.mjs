@@ -172,9 +172,12 @@ test('P0-3.3: parseMoneyCents handles US/EU monetary formats, detects ambiguous 
   assert.equal(parseMoneyCents('1 234,56'), 123_456);
   assert.equal(parseMoneyCents('1234,56'), 123_456);
   assert.equal(parseMoneyCents('1.234', { numberFormat: 'eu' }), 123_400);
-  assert.equal(parseMoneyCents('1.234', { numberFormat: 'us' }), 123);
+  // 3 fractional digits exceeds 2-decimal default USD precision (rejected instead of silently truncating!)
+  assert.equal(parseMoneyCents('1.234', { numberFormat: 'us' }), undefined);
+  assert.equal(parseMoneyCents('1.234', { numberFormat: 'us', currency: 'KWD' }), 1_234);
   assert.equal(parseMoneyCents('1,234', { numberFormat: 'us' }), 123_400);
-  assert.equal(parseMoneyCents('1,234', { numberFormat: 'eu' }), 123);
+  assert.equal(parseMoneyCents('1,234', { numberFormat: 'eu' }), undefined);
+  assert.equal(parseMoneyCents('1,234', { numberFormat: 'eu', currency: 'KWD' }), 1_234);
 
   const euBundle = parseIncumbentCrmExport('hubspot', {
     dealsCsv: [
@@ -323,16 +326,67 @@ test('migrationImportRequestSchema accepts dry_run, number_format, and confirm_a
 });
 
 test('embedded currency inference detects symbols and ISO codes and populates missing Currency cells without overriding bare $ defaults', () => {
-  assert.deepEqual(parseMoneyCentsDetailed('€1.234,56'), { cents: 123_456, detectedCurrency: 'EUR' });
-  assert.deepEqual(parseMoneyCentsDetailed('EUR 1.234,56'), { cents: 123_456, detectedCurrency: 'EUR' });
-  assert.deepEqual(parseMoneyCentsDetailed('£2,500.00'), { cents: 250_000, detectedCurrency: 'GBP' });
-  assert.deepEqual(parseMoneyCentsDetailed('GBP 2500'), { cents: 250_000, detectedCurrency: 'GBP' });
-  assert.deepEqual(parseMoneyCentsDetailed("CHF 1'200.00"), { cents: 120_000, detectedCurrency: 'CHF' });
-  assert.deepEqual(parseMoneyCentsDetailed('CAD 500'), { cents: 50_000, detectedCurrency: 'CAD' });
-  assert.deepEqual(parseMoneyCentsDetailed('AUD 500'), { cents: 50_000, detectedCurrency: 'AUD' });
-  assert.deepEqual(parseMoneyCentsDetailed('JPY 10000'), { cents: 1_000_000, detectedCurrency: 'JPY' });
-  assert.deepEqual(parseMoneyCentsDetailed('$1,200.00'), { cents: 120_000, detectedCurrency: 'USD' });
-  assert.deepEqual(parseMoneyCentsDetailed('1200'), { cents: 120_000 });
+  assert.deepEqual(parseMoneyCentsDetailed('€1.234,56'), {
+    cents: 123_456,
+    minorUnits: 123_456,
+    currency: 'EUR',
+    detectedCurrency: 'EUR',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('EUR 1.234,56'), {
+    cents: 123_456,
+    minorUnits: 123_456,
+    currency: 'EUR',
+    detectedCurrency: 'EUR',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('£2,500.00'), {
+    cents: 250_000,
+    minorUnits: 250_000,
+    currency: 'GBP',
+    detectedCurrency: 'GBP',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('GBP 2500'), {
+    cents: 250_000,
+    minorUnits: 250_000,
+    currency: 'GBP',
+    detectedCurrency: 'GBP',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed("CHF 1'200.00"), {
+    cents: 120_000,
+    minorUnits: 120_000,
+    currency: 'CHF',
+    detectedCurrency: 'CHF',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('CAD 500'), {
+    cents: 50_000,
+    minorUnits: 50_000,
+    currency: 'CAD',
+    detectedCurrency: 'CAD',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('AUD 500'), {
+    cents: 50_000,
+    minorUnits: 50_000,
+    currency: 'AUD',
+    detectedCurrency: 'AUD',
+  });
+  // JPY is a 0-decimal ISO-4217 currency: JPY 10000 === 10000 minor units (NOT 1,000,000)
+  assert.deepEqual(parseMoneyCentsDetailed('JPY 10000'), {
+    cents: 10_000,
+    minorUnits: 10_000,
+    currency: 'JPY',
+    detectedCurrency: 'JPY',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('KWD 1.250'), {
+    cents: 1_250,
+    minorUnits: 1_250,
+    currency: 'KWD',
+    detectedCurrency: 'KWD',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('$1,200.00'), {
+    cents: 120_000,
+    minorUnits: 120_000,
+    detectedCurrency: 'USD',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('1200'), { cents: 120_000, minorUnits: 120_000 });
 
   const dealsBundle = parseIncumbentCrmExport('hubspot', {
     dealsCsv: [
@@ -346,10 +400,13 @@ test('embedded currency inference detects symbols and ISO codes and populates mi
       'd7,Tokyo Deal,Proposal,"JPY 10000",',
       'd8,US Bare Dollar,Proposal,"$1,200.00",',
       'd9,US Explicit ISO,Proposal,"USD 1,200.00",',
-      'd10,Explicit Col Wins,Proposal,"€1.234,56",CHF',
+      'd10,Conflicting Currency,Proposal,"€1.234,56",CHF',
     ].join('\n'),
   });
-  assert.equal(dealsBundle.warnings.length, 0, JSON.stringify(dealsBundle.warnings));
+  // d10 (€ vs CHF) must be quarantined as currency_conflict instead of silently accepting CHF
+  assert.equal(dealsBundle.conflicts.length, 1, JSON.stringify(dealsBundle.conflicts));
+  assert.equal(dealsBundle.conflicts[0]?.reason, 'currency_conflict');
+  assert.equal(dealsBundle.conflicts[0]?.incoming_title, 'Conflicting Currency');
   const byTitle = new Map(dealsBundle.deals.map((d) => [d.title, d]));
   assert.equal(byTitle.get('Berlin Deal')?.currency, 'EUR');
   assert.equal(byTitle.get('Berlin Deal')?.amount_cents, 123_456);
@@ -362,10 +419,11 @@ test('embedded currency inference detects symbols and ISO codes and populates mi
   assert.equal(byTitle.get('Toronto Deal')?.currency, 'CAD');
   assert.equal(byTitle.get('Sydney Deal')?.currency, 'AUD');
   assert.equal(byTitle.get('Tokyo Deal')?.currency, 'JPY');
+  assert.equal(byTitle.get('Tokyo Deal')?.amount_cents, 10_000);
   assert.equal(byTitle.get('US Bare Dollar')?.currency, undefined);
   assert.ok(!byTitle.get('US Bare Dollar')?.present_fields.includes('currency'));
   assert.equal(byTitle.get('US Explicit ISO')?.currency, 'USD');
-  assert.equal(byTitle.get('Explicit Col Wins')?.currency, 'CHF');
+  assert.equal(byTitle.get('Conflicting Currency'), undefined);
 
   const companiesBundle = parseIncumbentCrmExport('hubspot', {
     companiesCsv: [
@@ -532,8 +590,11 @@ test('R3 P0-1: rejects fractional decimals in integer *_cents columns across gen
     assert.equal(res.invalid, true, `Expected invalid=true for ${bad}`);
     assert.match(res.warning ?? '', /Fractional value .* invalid for integer \*_cents column/i);
   }
-  assert.deepEqual(parseMoneyCentsDetailed('1234567', { alreadyCents: true }), { cents: 1_234_567 });
-  assert.deepEqual(parseMoneyCentsDetailed('0', { alreadyCents: true }), { cents: 0 });
+  assert.deepEqual(parseMoneyCentsDetailed('1234567', { alreadyCents: true }), {
+    cents: 1_234_567,
+    minorUnits: 1_234_567,
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('0', { alreadyCents: true }), { cents: 0, minorUnits: 0 });
   assert.equal(parseMoneyCentsDetailed(12345.67, { alreadyCents: true }).invalid, true);
 
   // Generic CSV parser rejects fractional values in arr_cents, amount_cents, total_cents with structured errors + warnings
@@ -555,13 +616,15 @@ test('R3 P0-1: rejects fractional decimals in integer *_cents columns across gen
   assert.equal(quoteCsv.rows[1].total_cents, undefined);
   assert.equal(quoteCsv.errors.length, 1);
 
-  // Incumbent importer rejects fractional *_cents with warning and never silently divides by 100
+  // Incumbent importer quarantines fractional *_cents rows with warning + conflict (never imports silently with $0 / undefined)
   const hsFractional = parseIncumbentCrmExport('hubspot', {
     companiesCsv: 'name,domain_norm,arr_cents\nAcme,acme.io,12345.67',
     dealsCsv: 'title,amount_cents\nAnnual,100.00',
   });
-  assert.equal(hsFractional.companies[0].arr_cents, undefined);
-  assert.equal(hsFractional.deals[0].amount_cents, undefined);
+  assert.equal(hsFractional.companies.length, 0);
+  assert.equal(hsFractional.deals.length, 0);
+  assert.equal(hsFractional.conflicts.length, 2);
+  assert.ok(hsFractional.conflicts.every((c) => c.reason === 'invalid_amount'));
   assert.ok(hsFractional.warnings.some((w) => w.includes('Fractional value "12345.67"')));
   assert.ok(hsFractional.warnings.some((w) => w.includes('Fractional value "100.00"')));
 
@@ -797,6 +860,8 @@ test('R4 P0-3 Case E: quarantines deals with invalid currency codes instead of s
     incoming_title: 'Mystery Currency Deal',
     incoming_external_id: 'd_bad',
     incoming_currency: 'XYZ123',
+    source_row_number: 1,
+    line: 2,
     matched_ids: [],
     existing_external_ids: [],
     action: 'skipped',

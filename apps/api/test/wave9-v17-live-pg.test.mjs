@@ -122,7 +122,7 @@ describe('Wave 9 Live Postgres 18 FORCE RLS E2E: Custom RBAC, Playbook Rules, Cu
           body: JSON.stringify({
             title: 'Cascade East Expansion',
             pipeline_slug: 'wholesale',
-            stage_slug: 'qualified',
+            stage_slug: 'sample_review',
             amount_cents: 4_000_000,
             currency: 'USD',
             owner_id: 'rep_marcus',
@@ -358,7 +358,7 @@ describe('Wave 9 Live Postgres 18 FORCE RLS E2E: Custom RBAC, Playbook Rules, Cu
           trigger_event: 'crm_deal_stage_changed',
           object_slug: 'deal',
           enabled: true,
-          filter_json: { op: 'eq', field: 'to_stage', value: 'negotiation' },
+          filter_json: { op: 'eq', field: 'to_stage', value: 'sample_review' },
           actions_json: [{ type: 'create_task', title: 'Auto: Legal MSA Signoff', priority: 'high', due_in_hours: 24 }],
         }),
       }),
@@ -369,7 +369,7 @@ describe('Wave 9 Live Postgres 18 FORCE RLS E2E: Custom RBAC, Playbook Rules, Cu
       new Request(`http://local/v1/objects/deal/records/${dealElena.record.id}`, {
         method: 'PATCH',
         headers: authHeaders(ORG_A, 'admin_1', 'admin'),
-        body: JSON.stringify({ stage_slug: 'negotiation', close_date: '2027-01-15' }),
+        body: JSON.stringify({ stage_slug: 'sample_review', close_date: '2027-01-15' }),
       }),
     );
     assert.equal(moveRes.status, 200);

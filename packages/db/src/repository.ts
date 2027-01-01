@@ -7,6 +7,7 @@ import {
   gtmOriginBucketSchema,
   normalizeDomain,
   normalizeEmail,
+  normalizeIsoCurrency,
   summarizeDealMoney,
   type CdpCohortSyncRequest,
   type CompositeRequest,
@@ -23,14 +24,103 @@ import {
   type VisibilityContext,
 } from '@archwayai/crm-kernel-wasm';
 import { canonicalDefaultPipelineOrderSql } from './default-pipeline.js';
+import { extractExplicitDealProbability, resolveCanonicalDealStageTx } from './deal-stage.js';
 import { withOrgRead, withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import { UPCOMING_BOOKINGS_SQL } from './upcoming-bookings.js';
+import {
+  extractPersonEmailIdentities,
+  findSuppressedEmailsTx,
+  suppressAllPersonEmailsTx,
+  syncContactEmailIdentitiesTx,
+} from './suppressions.js';
 import {
   getCachedObjectMeta,
   invalidateOrgSchemaMeta,
   loadObjectMeta,
   type LoadedObjectMeta,
 } from './schema-meta.js';
+
+export type ImportRowDisposition =
+  | 'created'
+  | 'updated'
+  | 'matched_unchanged'
+  | 'consolidated_duplicate'
+  | 'rejected'
+  | 'skipped'
+  | 'unconfirmed';
+
+export interface ImportReconciliationSummary {
+  total_source_rows: number;
+  created: number;
+  updated: number;
+  matched_unchanged: number;
+  consolidated_duplicate: number;
+  rejected: number;
+  skipped: number;
+  unconfirmed: number;
+  balanced: boolean;
+}
+
+export interface BulkIngestRowDisposition {
+  rowIndex: number;
+  disposition: 'created' | 'updated' | 'consolidated_duplicate' | 'rejected';
+  recordId?: string;
+  uniqueValue?: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface ImportManifestRowInput {
+  sourceRowNumber: number;
+  chunkIndex?: number | null;
+  disposition: ImportRowDisposition;
+  recordId?: string | null;
+  uniqueValue?: string | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}
+
+export interface ImportManifestRecord {
+  id: string;
+  org_id: string;
+  object_slug: string;
+  unique_field: string;
+  file_sha256: string;
+  mapping_json: Record<string, string>;
+  chunk_size: number;
+  total_source_rows: number;
+  total_chunks: number;
+  committed_chunks_json: number[];
+  reconciliation_json: Partial<ImportReconciliationSummary>;
+  status: 'running' | 'completed' | 'partial' | 'failed';
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ImportManifestRowRecord {
+  org_id: string;
+  manifest_id: string;
+  source_row_number: number;
+  chunk_index: number | null;
+  disposition: ImportRowDisposition;
+  record_id: string | null;
+  unique_value: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+}
+
+function requireValidCurrency(raw: unknown, fallback = 'USD'): string {
+  if (raw === undefined || raw === null) return fallback;
+  const text = String(raw).trim();
+  if (!text) return fallback;
+  const checked = normalizeIsoCurrency(text);
+  if (!checked.ok) {
+    throw new CrmDomainError(422, 'INVALID_CURRENCY', checked.message, { currency: text });
+  }
+  return checked.currency ?? fallback;
+}
 
 export interface AgentPrincipalContext {
   id: string;
@@ -1428,10 +1518,11 @@ export class CrmRepository {
       beforeCommit?: BeforeRecordCommit;
     } = {},
   ): Promise<Record<string, unknown>> {
-    // Deals always run through createRecordTx so pipeline/stage-gate and won-approval checks run atomically.
+    // Deals and people always run through createRecordTx so canonical deal-stage resolution
+    // and durable email identity/suppression enforcement run atomically inside the transaction.
     const cachedMeta = getCachedObjectMeta(ctx.orgId, objectSlug);
     const canFastInsert =
-      objectSlug !== 'deal' &&
+      objectSlug === 'company' &&
       !opts.resolveOwner &&
       !opts.beforeCommit &&
       cachedMeta &&
@@ -1454,121 +1545,42 @@ export class CrmRepository {
         FROM ins
       )`;
 
-      if (objectSlug === 'company') {
-        const domainNorm = normalizeDomain(data.domain_norm ?? data.domain);
-        const res = await withOrgWriteQuery<Record<string, unknown>>(
-          this.pool,
+      const domainNorm = normalizeDomain(data.domain_norm ?? data.domain);
+      const validCurrency = requireValidCurrency(data.currency);
+      const res = await withOrgWriteQuery<Record<string, unknown>>(
+        this.pool,
+        ctx.orgId,
+        `WITH ins AS (
+           INSERT INTO public.crm_companies
+             (org_id, name, domain_norm, parent_company_id, industry, arr_cents, currency, owner_id, team_id, visibility_scope, lifecycle_stage, commerce_company_id, cdp_account_id, custom_fields)
+           VALUES ($1, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb)
+           RETURNING *
+         ),
+         ${auditCte}
+         SELECT * FROM ins`,
+        [
           ctx.orgId,
-          `WITH ins AS (
-             INSERT INTO public.crm_companies
-               (org_id, name, domain_norm, parent_company_id, industry, arr_cents, currency, owner_id, team_id, visibility_scope, lifecycle_stage, commerce_company_id, cdp_account_id, custom_fields)
-             VALUES ($1, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb)
-             RETURNING *
-           ),
-           ${auditCte}
-           SELECT * FROM ins`,
-          [
-            ctx.orgId,
-            'company',
-            ctx.sourceKind,
-            ctx.actorKind,
-            ctx.actorId,
-            ctx.ledgerReceiptId ?? null,
-            String(data.name ?? 'Untitled Company'),
-            domainNorm,
-            data.parent_company_id ?? null,
-            data.industry ?? null,
-            data.arr_cents ?? null,
-            String(data.currency ?? 'USD'),
-            data.owner_id ?? ctx.actorId,
-            data.team_id ?? null,
-            String(data.visibility_scope ?? 'org'),
-            String(data.lifecycle_stage ?? 'prospect'),
-            data.commerce_company_id ?? null,
-            data.cdp_account_id ?? null,
-            JSON.stringify(data.custom_fields ?? {}),
-          ],
-        );
-        return res.rows[0]!;
-      }
-
-      if (objectSlug === 'person') {
-        const emailNorm = normalizeEmail(data.primary_email_norm ?? data.email);
-        const res = await withOrgWriteQuery<Record<string, unknown>>(
-          this.pool,
-          ctx.orgId,
-          `WITH ins AS (
-             INSERT INTO public.crm_people
-               (org_id, first_name, last_name, primary_email_norm, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields, consent_state)
-             VALUES ($1, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb, $18)
-             RETURNING *
-           ),
-           ${auditCte}
-           SELECT * FROM ins`,
-          [
-            ctx.orgId,
-            'person',
-            ctx.sourceKind,
-            ctx.actorKind,
-            ctx.actorId,
-            ctx.ledgerReceiptId ?? null,
-            data.first_name ?? null,
-            data.last_name ?? null,
-            emailNorm,
-            data.title ?? null,
-            data.company_id ?? null,
-            data.owner_id ?? ctx.actorId,
-            data.team_id ?? null,
-            String(data.visibility_scope ?? 'org'),
-            Number(data.relationship_score ?? 0),
-            data.cdp_profile_id ?? null,
-            JSON.stringify(data.custom_fields ?? {}),
-            personConsent(data.consent_state),
-          ],
-        );
-        return res.rows[0]!;
-      }
-
-      if (objectSlug === 'deal') {
-        const pipelineSlug = String(data.pipeline_slug ?? 'sales');
-        const stageSlug = String(data.stage_slug ?? 'qualification');
-        const res = await withOrgWriteQuery<Record<string, unknown>>(
-          this.pool,
-          ctx.orgId,
-          `WITH ins AS (
-             INSERT INTO public.crm_deals
-               (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, primary_person_id, owner_id, team_id, visibility_scope, store_id, custom_fields)
-             VALUES ($1, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21::jsonb)
-             RETURNING *
-           ),
-           ${auditCte}
-           SELECT * FROM ins`,
-          [
-            ctx.orgId,
-            'deal',
-            ctx.sourceKind,
-            ctx.actorKind,
-            ctx.actorId,
-            ctx.ledgerReceiptId ?? null,
-            String(data.title ?? 'Untitled Deal'),
-            pipelineSlug,
-            stageSlug,
-            String(data.status ?? 'open'),
-            exactCents(data.amount_cents ?? 0),
-            String(data.currency ?? 'USD'),
-            Number(data.probability_bps ?? 2500),
-            data.close_date ?? null,
-            data.company_id ?? null,
-            data.primary_person_id ?? null,
-            data.owner_id ?? ctx.actorId,
-            data.team_id ?? null,
-            String(data.visibility_scope ?? 'org'),
-            data.store_id ?? null,
-            JSON.stringify(data.custom_fields ?? {}),
-          ],
-        );
-        return res.rows[0]!;
-      }
+          'company',
+          ctx.sourceKind,
+          ctx.actorKind,
+          ctx.actorId,
+          ctx.ledgerReceiptId ?? null,
+          String(data.name ?? 'Untitled Company'),
+          domainNorm,
+          data.parent_company_id ?? null,
+          data.industry ?? null,
+          data.arr_cents ?? null,
+          validCurrency,
+          data.owner_id ?? ctx.actorId,
+          data.team_id ?? null,
+          String(data.visibility_scope ?? 'org'),
+          String(data.lifecycle_stage ?? 'prospect'),
+          data.commerce_company_id ?? null,
+          data.cdp_account_id ?? null,
+          JSON.stringify(data.custom_fields ?? {}),
+        ],
+      );
+      return res.rows[0]!;
     }
 
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
@@ -1591,7 +1603,8 @@ export class CrmRepository {
 
     if (objectSlug === 'company') {
       const domainNorm = normalizeDomain(data.domain_norm ?? data.domain);
-      await enforceValidationAndStageGate(client, meta, { ...data, domain_norm: domainNorm });
+      const validCurrency = requireValidCurrency(data.currency);
+      await enforceValidationAndStageGate(client, meta, { ...data, domain_norm: domainNorm, currency: validCurrency });
       const res = await client.query<Record<string, unknown>>(
         `INSERT INTO public.crm_companies
           (org_id, name, domain_norm, parent_company_id, industry, arr_cents, currency, owner_id, team_id, visibility_scope, lifecycle_stage, commerce_company_id, cdp_account_id, custom_fields)
@@ -1604,7 +1617,7 @@ export class CrmRepository {
           data.parent_company_id ?? null,
           data.industry ?? null,
           data.arr_cents ?? null,
-          String(data.currency ?? 'USD'),
+          validCurrency,
           data.owner_id ?? ctx.actorId,
           data.team_id ?? null,
           String(data.visibility_scope ?? 'org'),
@@ -1620,18 +1633,31 @@ export class CrmRepository {
     }
 
     if (objectSlug === 'person') {
-      const emailNorm = normalizeEmail(data.primary_email_norm ?? data.email);
-      await enforceValidationAndStageGate(client, meta, { ...data, primary_email_norm: emailNorm });
+      const extracted = extractPersonEmailIdentities(data);
+      const emailNorm = extracted.primaryEmail;
+      let effectiveConsent = personConsent(data.consent_state);
+      if (effectiveConsent !== 'withdrawn' && extracted.allEmails.length > 0) {
+        const suppressedSet = await findSuppressedEmailsTx(client, extracted.allEmails);
+        if (suppressedSet.size > 0) {
+          effectiveConsent = 'withdrawn';
+        }
+      }
+      await enforceValidationAndStageGate(client, meta, {
+        ...data,
+        primary_email_norm: emailNorm,
+        consent_state: effectiveConsent,
+      });
       const res = await client.query<Record<string, unknown>>(
         `INSERT INTO public.crm_people
-          (org_id, first_name, last_name, primary_email_norm, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields, consent_state)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13)
+          (org_id, first_name, last_name, primary_email_norm, emails_json, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields, consent_state)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14)
          RETURNING *`,
         [
           ctx.orgId,
           data.first_name ?? null,
           data.last_name ?? null,
           emailNorm,
+          JSON.stringify(extracted.allEmails),
           data.title ?? null,
           data.company_id ?? null,
           data.owner_id ?? ctx.actorId,
@@ -1640,27 +1666,61 @@ export class CrmRepository {
           Number(data.relationship_score ?? 0),
           data.cdp_profile_id ?? null,
           JSON.stringify(data.custom_fields ?? {}),
-          personConsent(data.consent_state),
+          effectiveConsent,
         ],
       );
       const row = res.rows[0]!;
-      await appendAuditEvent(client, ctx, 'person', String(row.id), 'record.created', computeFieldDiff(null, row));
+      const personId = String(row.id);
+      if (extracted.allEmails.length > 0) {
+        await syncContactEmailIdentitiesTx(client, ctx.orgId, [
+          {
+            personId,
+            primaryEmail: emailNorm,
+            secondaryEmails: extracted.secondaryEmails,
+            source: ctx.sourceKind,
+          },
+        ]);
+      }
+      if (effectiveConsent === 'withdrawn') {
+        await suppressAllPersonEmailsTx(client, ctx.orgId, [personId], {
+          reason: 'consent_withdrawn',
+          provenance: `person_create:${ctx.sourceKind}`,
+        });
+      }
+      await appendAuditEvent(client, ctx, 'person', personId, 'record.created', computeFieldDiff(null, row));
       return row;
     }
 
     if (objectSlug === 'deal') {
-      const pipelineSlug = String(data.pipeline_slug ?? 'sales');
-      const stageSlug = String(data.stage_slug ?? 'qualification');
-      const status = String(data.status ?? 'open');
+      const validCurrency = requireValidCurrency(data.currency);
+      const explicitProb = extractExplicitDealProbability(data);
+      const explicitStatus =
+        data.status === 'open' || data.status === 'won' || data.status === 'lost' ? data.status : null;
+      const resolvedStage = await resolveCanonicalDealStageTx(client, {
+        orgId: ctx.orgId,
+        pipelineSlug: typeof data.pipeline_slug === 'string' ? data.pipeline_slug : null,
+        stageInput: typeof data.stage_slug === 'string' ? data.stage_slug : null,
+        explicitStatus,
+        explicitProbabilityBps: explicitProb.value,
+        hasExplicitProbability: explicitProb.hasExplicit,
+        allowDefaultStageWhenOmitted: true,
+      });
       await enforceValidationAndStageGate(
         client,
         meta,
-        { ...data, pipeline_slug: pipelineSlug, stage_slug: stageSlug, status },
         {
-          pipelineSlug,
-          targetStageSlug: stageSlug,
+          ...data,
+          pipeline_slug: resolvedStage.pipelineSlug,
+          stage_slug: resolvedStage.stageSlug,
+          status: resolvedStage.status,
+          probability_bps: resolvedStage.probabilityBps,
+          currency: validCurrency,
+        },
+        {
+          pipelineSlug: resolvedStage.pipelineSlug,
+          targetStageSlug: resolvedStage.stageSlug,
           creatingDeal: true,
-          statusBecomingWon: status === 'won',
+          statusBecomingWon: resolvedStage.status === 'won',
           hasApprovalWarrant: opts.hasApprovalWarrant,
           isAgent: ctx.actorKind === 'agent' || Boolean(ctx.agentPrincipal),
         },
@@ -1673,12 +1733,12 @@ export class CrmRepository {
         [
           ctx.orgId,
           String(data.title ?? 'Untitled Deal'),
-          pipelineSlug,
-          stageSlug,
-          String(data.status ?? 'open'),
+          resolvedStage.pipelineSlug,
+          resolvedStage.stageSlug,
+          resolvedStage.status,
           exactCents(data.amount_cents ?? 0),
-          String(data.currency ?? 'USD'),
-          Number(data.probability_bps ?? 2500),
+          validCurrency,
+          resolvedStage.probabilityBps,
           data.close_date ?? null,
           data.company_id ?? null,
           data.primary_person_id ?? null,
@@ -1790,36 +1850,40 @@ export class CrmRepository {
       const nextCustomFields = hasCustomFieldsPatch
         ? mergeCustomFieldsPatch(existing.custom_fields, patch.custom_fields)
         : existing.custom_fields;
+      const validCurrency =
+        patch.currency !== undefined
+          ? requireValidCurrency(patch.currency, String(existing.currency ?? 'USD'))
+          : String(existing.currency ?? 'USD');
       const merged: Record<string, unknown> = hydrateNumericCols({
         ...existing,
         ...patch,
+        currency: validCurrency,
         custom_fields: nextCustomFields,
       });
       const stageChanged =
         (patch.stage_slug !== undefined && patch.stage_slug !== existing.stage_slug) ||
         (patch.pipeline_slug !== undefined && patch.pipeline_slug !== existing.pipeline_slug);
-      if (stageChanged && (patch.status === undefined || patch.probability_bps === undefined)) {
-        const targetStageRes = await client.query<{
-          stage_category: string | null;
-          probability_bps: number | null;
-        }>(
-          `SELECT s.stage_category, s.probability_bps
-           FROM public.crm_pipeline_stages s
-           JOIN public.crm_pipelines p ON p.id = s.pipeline_id
-           WHERE p.slug = $1 AND s.slug = $2
-           LIMIT 1`,
-          [String(merged.pipeline_slug), String(merged.stage_slug)],
-        );
-        const targetStage = targetStageRes.rows[0];
-        if (targetStage) {
-          const cat = String(targetStage.stage_category ?? 'open');
-          if (patch.status === undefined) {
-            merged.status = cat === 'won' ? 'won' : cat === 'lost' ? 'lost' : 'open';
-          }
-          if (patch.probability_bps === undefined) {
-            merged.probability_bps =
-              cat === 'lost' ? 0 : cat === 'won' ? 10000 : Number(targetStage.probability_bps ?? merged.probability_bps ?? 0);
-          }
+      if (stageChanged) {
+        const explicitProb = extractExplicitDealProbability(patch);
+        const explicitStatus =
+          patch.status === 'open' || patch.status === 'won' || patch.status === 'lost' ? patch.status : null;
+        const resolvedStage = await resolveCanonicalDealStageTx(client, {
+          orgId: ctx.orgId,
+          pipelineSlug: String(merged.pipeline_slug),
+          stageInput: String(merged.stage_slug),
+          explicitStatus,
+          explicitProbabilityBps: explicitProb.value,
+          hasExplicitProbability: explicitProb.hasExplicit,
+          allowDefaultStageWhenOmitted: false,
+        });
+        merged.pipeline_slug = resolvedStage.pipelineSlug;
+        merged.stage_slug = resolvedStage.stageSlug;
+        merged.status = resolvedStage.status;
+        merged.probability_bps = resolvedStage.probabilityBps;
+      } else if (patch.probability_bps !== undefined) {
+        const explicitProb = extractExplicitDealProbability(patch);
+        if (explicitProb.hasExplicit && explicitProb.value !== null) {
+          merged.probability_bps = explicitProb.value;
         }
       }
       const statusBecomingWon =
@@ -1893,6 +1957,10 @@ export class CrmRepository {
         patch.domain_norm !== undefined || patch.domain !== undefined
           ? normalizeDomain(patch.domain_norm ?? patch.domain)
           : existing.domain_norm;
+      const validCurrency =
+        patch.currency !== undefined
+          ? requireValidCurrency(patch.currency, String(existing.currency ?? 'USD'))
+          : String(existing.currency ?? 'USD');
       const nextCustomFields = hasCustomFieldsPatch
         ? mergeCustomFieldsPatch(existing.custom_fields, patch.custom_fields)
         : existing.custom_fields;
@@ -1900,6 +1968,7 @@ export class CrmRepository {
         ...existing,
         ...patch,
         domain_norm: domainNorm,
+        currency: validCurrency,
         custom_fields: nextCustomFields,
       };
       await enforceValidationAndStageGate(client, meta, merged, { recordId: id });
@@ -1920,7 +1989,7 @@ export class CrmRepository {
           String(merged.visibility_scope ?? 'org'),
           String(merged.lifecycle_stage ?? 'prospect'),
           hasCustomFieldsPatch ? JSON.stringify(nextCustomFields) : null,
-          String(merged.currency ?? 'USD'),
+          validCurrency,
         ],
       );
       const updated = res.rows[0]!;
@@ -1930,23 +1999,42 @@ export class CrmRepository {
     }
 
     if (objectSlug === 'person') {
+      const prevPrimaryEmail = normalizeEmail(existing.primary_email_norm);
       const emailNorm =
         patch.primary_email_norm !== undefined || patch.email !== undefined
           ? normalizeEmail(patch.primary_email_norm ?? patch.email)
-          : existing.primary_email_norm;
+          : prevPrimaryEmail;
       const nextCustomFields = hasCustomFieldsPatch
         ? mergeCustomFieldsPatch(existing.custom_fields, patch.custom_fields)
         : existing.custom_fields;
+      const existingEmails = extractPersonEmailIdentities(existing);
+      const nextEmails = extractPersonEmailIdentities({
+        primary_email_norm: emailNorm,
+        emails_json: patch.emails_json ?? existing.emails_json,
+        custom_fields: nextCustomFields,
+        extraEmails: prevPrimaryEmail && prevPrimaryEmail !== emailNorm ? [prevPrimaryEmail] : [],
+      });
+      let effectiveConsent = String(
+        patch.consent_state !== undefined ? patch.consent_state : (existing.consent_state ?? 'unknown'),
+      );
+      if (effectiveConsent !== 'withdrawn' && nextEmails.allEmails.length > 0 && patch.consent_state === undefined) {
+        const suppressedSet = await findSuppressedEmailsTx(client, nextEmails.allEmails);
+        if (suppressedSet.size > 0) {
+          effectiveConsent = 'withdrawn';
+        }
+      }
       const merged: Record<string, unknown> = {
         ...existing,
         ...patch,
         primary_email_norm: emailNorm,
+        emails_json: nextEmails.allEmails,
+        consent_state: effectiveConsent,
         custom_fields: nextCustomFields,
       };
       await enforceValidationAndStageGate(client, meta, merged, { recordId: id });
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_people SET
-           first_name = $2, last_name = $3, primary_email_norm = $4, title = $5,
+           first_name = $2, last_name = $3, primary_email_norm = $4, emails_json = $13::jsonb, title = $5,
            company_id = $6, owner_id = $7, team_id = $8, visibility_scope = $9,
            relationship_score = $10, custom_fields = ${buildImmutableCustomFieldsUpdateSql('$11')}, consent_state = $12, updated_at = now()
          WHERE id = $1 RETURNING *`,
@@ -1962,10 +2050,35 @@ export class CrmRepository {
           String(merged.visibility_scope ?? 'org'),
           Number(merged.relationship_score ?? 0),
           hasCustomFieldsPatch ? JSON.stringify(nextCustomFields) : null,
-          String(merged.consent_state ?? 'unknown'),
+          effectiveConsent,
+          JSON.stringify(nextEmails.allEmails),
         ],
       );
       const updated = res.rows[0]!;
+      if (nextEmails.allEmails.length > 0 || prevPrimaryEmail) {
+        await syncContactEmailIdentitiesTx(client, ctx.orgId, [
+          {
+            personId: id,
+            primaryEmail: emailNorm,
+            secondaryEmails: nextEmails.secondaryEmails,
+            previousPrimaryEmail: prevPrimaryEmail,
+            source: ctx.sourceKind,
+          },
+        ]);
+      }
+      const wasWithdrawn = String(existing.consent_state ?? '') === 'withdrawn';
+      const isNowWithdrawn = effectiveConsent === 'withdrawn';
+      if (wasWithdrawn || isNowWithdrawn) {
+        const allAssociatedEmails = [...new Set([...existingEmails.allEmails, ...nextEmails.allEmails])];
+        await suppressAllPersonEmailsTx(client, ctx.orgId, [id], {
+          reason: 'consent_withdrawn',
+          provenance: wasWithdrawn && prevPrimaryEmail !== emailNorm ? `person_email_rename:${ctx.sourceKind}` : `person_update:${ctx.sourceKind}`,
+          extraEmails: allAssociatedEmails,
+        });
+        if (isNowWithdrawn && !wasWithdrawn) {
+          await this.enforceWithdrawnConsentSideEffectsTx(client, ctx.orgId, [id]);
+        }
+      }
       await appendAuditEvent(client, ctx, 'person', id, 'record.updated', computeFieldDiff(existing, updated));
       await opts.beforeCommit?.(client, updated, existing);
       return updated;
@@ -2032,6 +2145,14 @@ export class CrmRepository {
       const archivedAt = res.rows[0]?.archived_at;
       if (!archivedAt) {
         throw new CrmDomainError(404, 'RECORD_NOT_FOUND', `${objectSlug} '${recordId}' not found`);
+      }
+      if (objectSlug === 'person' && String(existing.consent_state ?? '') === 'withdrawn') {
+        const existingEmails = extractPersonEmailIdentities(existing);
+        await suppressAllPersonEmailsTx(client, ctx.orgId, [id], {
+          reason: 'consent_withdrawn',
+          provenance: `person_archived:${ctx.sourceKind}`,
+          extraEmails: existingEmails.allEmails,
+        });
       }
       await appendAuditEvent(client, ctx, objectSlug, id, 'record.archived', {
         archived_at: { before: null, after: archivedAt },
@@ -2142,14 +2263,12 @@ export class CrmRepository {
     if (objectSlug === 'deal' && (uniqueField === 'none' || uniqueField === 'external_id')) {
       const { external_id: rawExtField, ...restDeal } = data;
       const dealPatch: Record<string, unknown> = { ...restDeal };
-      if (typeof dealPatch.stage_slug === 'string' && dealPatch.stage_slug.trim()) {
-        const stageSlug = dealPatch.stage_slug.trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
-        if (stageSlug) {
-          dealPatch.stage_slug = stageSlug;
-          if (dealPatch.status === undefined) {
-            if (stageSlug === 'closed_won') dealPatch.status = 'won';
-            else if (stageSlug === 'closed_lost') dealPatch.status = 'lost';
-          }
+      if (typeof dealPatch.stage_slug === 'string') {
+        const trimmedStage = dealPatch.stage_slug.trim();
+        if (trimmedStage) {
+          dealPatch.stage_slug = trimmedStage;
+        } else {
+          delete dealPatch.stage_slug;
         }
       }
       const extId = (rawValue.trim() || (typeof rawExtField === 'string' ? rawExtField.trim() : '')).trim();
@@ -2245,8 +2364,13 @@ export class CrmRepository {
     client: PoolClient,
     orgId: string,
     withdrawnIds: string[],
+    provenance = 'bulk_import_opt_out',
   ): Promise<void> {
     if (withdrawnIds.length === 0) return;
+    await suppressAllPersonEmailsTx(client, orgId, withdrawnIds, {
+      reason: 'consent_withdrawn',
+      provenance,
+    });
     await client.query(
       `UPDATE public.crm_agent_proposals
        SET status = 'expired', updated_at = now()
@@ -2333,6 +2457,7 @@ export class CrmRepository {
       hasNonEmptyString(val) ? val.trim() : null;
 
     if (objectSlug === 'company') {
+      const validatedCurrencies = entries.map((e) => requireValidCurrency(e.merged.currency));
       const res = await client.query<{ id: string; domain_norm: string; inserted: boolean }>(
         `INSERT INTO public.crm_companies
           (org_id, name, domain_norm, parent_company_id, industry, arr_cents, currency, owner_id, team_id, visibility_scope, lifecycle_stage, commerce_company_id, cdp_account_id, custom_fields)
@@ -2368,7 +2493,7 @@ export class CrmRepository {
           entries.map((e) => (e.merged.parent_company_id ? String(e.merged.parent_company_id) : null)),
           entries.map((e) => nullableNonEmptyString(e.merged.industry)),
           entries.map((e) => (e.merged.arr_cents !== undefined && e.merged.arr_cents !== null && e.merged.arr_cents !== '' ? Number(e.merged.arr_cents) : null)),
-          entries.map((e) => nullableNonEmptyString(e.merged.currency)?.toUpperCase() ?? 'USD'),
+          validatedCurrencies,
           entries.map((e) => nullableNonEmptyString(e.merged.owner_id) ?? ctx.actorId),
           entries.map((e) => (e.merged.team_id ? String(e.merged.team_id) : null)),
           entries.map((e) => nullableNonEmptyString(e.merged.visibility_scope) ?? 'org'),
@@ -2408,23 +2533,46 @@ export class CrmRepository {
       });
     }
 
+    const extractedByEntry = entries.map((e) =>
+      extractPersonEmailIdentities({
+        primary_email_norm: e.normKey,
+        emails_json: e.merged.emails_json,
+        custom_fields: e.merged.custom_fields,
+      }),
+    );
+    const allIncomingEmails = [...new Set(extractedByEntry.flatMap((x) => x.allEmails))];
+    const suppressedEmails = await findSuppressedEmailsTx(client, allIncomingEmails);
+    const resolvedConsents = entries.map((e, idx) => {
+      const baseConsent = personConsent(e.merged.consent_state);
+      if (baseConsent === 'withdrawn') return 'withdrawn';
+      const entryEmails = extractedByEntry[idx]!.allEmails;
+      if (entryEmails.some((em) => suppressedEmails.has(em))) return 'withdrawn';
+      return baseConsent;
+    });
+
     const res = await client.query<{ id: string; primary_email_norm: string; consent_state: string; inserted: boolean }>(
       `INSERT INTO public.crm_people
-        (org_id, first_name, last_name, primary_email_norm, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields, consent_state)
-       SELECT $1, u.first_name, u.last_name, u.email, u.title, u.company_id, u.owner_id, u.team_id, u.visibility_scope, u.relationship_score, u.cdp_profile_id, u.custom_fields, u.consent_state
+        (org_id, first_name, last_name, primary_email_norm, emails_json, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields, consent_state)
+       SELECT $1, u.first_name, u.last_name, u.email, u.emails_json, u.title, u.company_id, u.owner_id, u.team_id, u.visibility_scope, u.relationship_score, u.cdp_profile_id, u.custom_fields, u.consent_state
        FROM unnest(
-         $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::uuid[], $9::text[], $10::smallint[], $11::text[], $12::jsonb[], $13::text[]
-       ) AS u(first_name, last_name, email, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields, consent_state)
+         $2::text[], $3::text[], $4::text[], $5::jsonb[], $6::text[], $7::uuid[], $8::text[], $9::uuid[], $10::text[], $11::smallint[], $12::text[], $13::jsonb[], $14::text[]
+       ) AS u(first_name, last_name, email, emails_json, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields, consent_state)
        ON CONFLICT (org_id, primary_email_norm) WHERE primary_email_norm IS NOT NULL AND archived_at IS NULL
        DO UPDATE SET
          first_name = COALESCE(EXCLUDED.first_name, public.crm_people.first_name),
          last_name = COALESCE(EXCLUDED.last_name, public.crm_people.last_name),
+         emails_json = COALESCE((
+           SELECT jsonb_agg(DISTINCT v ORDER BY v)
+           FROM jsonb_array_elements_text(
+             COALESCE(public.crm_people.emails_json, '[]'::jsonb) || COALESCE(EXCLUDED.emails_json, '[]'::jsonb)
+           ) AS t(v)
+         ), '[]'::jsonb),
          title = COALESCE(EXCLUDED.title, public.crm_people.title),
          company_id = COALESCE(EXCLUDED.company_id, public.crm_people.company_id),
-         owner_id = CASE WHEN EXCLUDED.primary_email_norm = ANY($14::text[])
+         owner_id = CASE WHEN EXCLUDED.primary_email_norm = ANY($15::text[])
            THEN EXCLUDED.owner_id ELSE public.crm_people.owner_id END,
          team_id = COALESCE(EXCLUDED.team_id, public.crm_people.team_id),
-         visibility_scope = CASE WHEN EXCLUDED.primary_email_norm = ANY($15::text[])
+         visibility_scope = CASE WHEN EXCLUDED.primary_email_norm = ANY($16::text[])
            THEN EXCLUDED.visibility_scope ELSE public.crm_people.visibility_scope END,
          relationship_score = CASE WHEN EXCLUDED.relationship_score > 0 THEN EXCLUDED.relationship_score ELSE public.crm_people.relationship_score END,
          cdp_profile_id = COALESCE(EXCLUDED.cdp_profile_id, public.crm_people.cdp_profile_id),
@@ -2440,6 +2588,7 @@ export class CrmRepository {
         entries.map((e) => nullableNonEmptyString(e.merged.first_name)),
         entries.map((e) => nullableNonEmptyString(e.merged.last_name)),
         entries.map((e) => e.normKey),
+        extractedByEntry.map((x) => JSON.stringify(x.allEmails)),
         entries.map((e) => nullableNonEmptyString(e.merged.title)),
         entries.map((e) => (e.merged.company_id ? String(e.merged.company_id) : null)),
         entries.map((e) => nullableNonEmptyString(e.merged.owner_id) ?? ctx.actorId),
@@ -2448,15 +2597,27 @@ export class CrmRepository {
         entries.map((e) => Number(e.merged.relationship_score ?? 0)),
         entries.map((e) => nullableNonEmptyString(e.merged.cdp_profile_id)),
         entries.map((e) => JSON.stringify(e.merged.custom_fields ?? {})),
-        entries.map((e) => personConsent(e.merged.consent_state)),
+        resolvedConsents,
         entries.filter((e) => hasNonEmptyString(e.merged.owner_id)).map((e) => e.normKey),
         entries.filter((e) => hasNonEmptyString(e.merged.visibility_scope)).map((e) => e.normKey),
       ],
     );
 
+    const byKey = new Map(res.rows.map((r) => [r.primary_email_norm.toLowerCase(), r]));
+    await syncContactEmailIdentitiesTx(
+      client,
+      ctx.orgId,
+      entries.map((e, idx) => ({
+        personId: byKey.get(e.normKey)!.id,
+        primaryEmail: e.normKey,
+        secondaryEmails: extractedByEntry[idx]!.secondaryEmails,
+        source: ctx.sourceKind,
+      })),
+    );
+
     const withdrawnIds = res.rows.filter((r) => r.consent_state === 'withdrawn').map((r) => r.id);
     if (withdrawnIds.length > 0) {
-      await this.enforceWithdrawnConsentSideEffectsTx(client, ctx.orgId, withdrawnIds);
+      await this.enforceWithdrawnConsentSideEffectsTx(client, ctx.orgId, withdrawnIds, `bulk_upsert:${ctx.sourceKind}`);
     }
 
     await client.query(
@@ -2476,7 +2637,6 @@ export class CrmRepository {
       ],
     );
 
-    const byKey = new Map(res.rows.map((r) => [r.primary_email_norm.toLowerCase(), r]));
     return entries.map((e) => {
       const r = byKey.get(e.normKey)!;
       return { key: e.normKey, action: r.inserted ? 'created' : 'updated', id: r.id };
@@ -3711,7 +3871,7 @@ export class CrmRepository {
     objectSlug: string,
     uniqueField: string,
     rows: Record<string, unknown>[],
-  ): Promise<Record<string, unknown>> {
+  ): Promise<Record<string, unknown> & { rowDispositions: BulkIngestRowDisposition[] }> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const jobRes = await client.query<Record<string, unknown>>(
         `INSERT INTO public.crm_bulk_jobs (org_id, kind, object_slug, unique_field, status, created_by)
@@ -3722,13 +3882,17 @@ export class CrmRepository {
       const job = jobRes.rows[0]!;
       let processed = 0;
       let failed = 0;
-      const errors: Array<{ rowIndex: number; message: string }> = [];
+      const errors: Array<{ rowIndex: number; code?: string; message: string }> = [];
+      const rowDispositions: BulkIngestRowDisposition[] = [];
       const isCompanyDomain = objectSlug === 'company' && (uniqueField === 'domain_norm' || uniqueField === 'domain');
       const isPersonEmail = objectSlug === 'person' && (uniqueField === 'primary_email_norm' || uniqueField === 'email');
 
       if (isCompanyDomain || isPersonEmail) {
         // Fast path: pre-validate & coalesce keys, then bulk UNNEST in chunks of 500
-        const validMap = new Map<string, { merged: Record<string, unknown>; rowCount: number }>();
+        const validMap = new Map<
+          string,
+          { merged: Record<string, unknown>; rowCount: number; sourceIndices: number[] }
+        >();
         for (let i = 0; i < rows.length; i++) {
           const row = rows[i]!;
           const rawKey = row[uniqueField];
@@ -3739,14 +3903,23 @@ export class CrmRepository {
                 : normalizeEmail(rawKey)
               : null;
           if (!normKey) {
+            const msg = `Invalid ${uniqueField} '${String(rawKey ?? '')}'`;
             failed++;
-            errors.push({ rowIndex: i, message: `Invalid ${uniqueField} '${String(rawKey ?? '')}'` });
+            errors.push({ rowIndex: i, code: 'INVALID_UNIQUE_VALUE', message: msg });
+            rowDispositions.push({
+              rowIndex: i,
+              disposition: 'rejected',
+              uniqueValue: String(rawKey ?? ''),
+              errorCode: 'INVALID_UNIQUE_VALUE',
+              errorMessage: msg,
+            });
             continue;
           }
           const prev = validMap.get(normKey);
           validMap.set(normKey, {
             merged: mergeImportFields(prev?.merged, row, isPersonEmail),
             rowCount: (prev?.rowCount ?? 0) + 1,
+            sourceIndices: prev ? [...prev.sourceIndices, i] : [i],
           });
         }
 
@@ -3757,14 +3930,26 @@ export class CrmRepository {
           const sp = `bulk_chunk_${off}`;
           try {
             await client.query(`SAVEPOINT ${sp}`);
-            await this.batchUpsertStandardTx(
+            const results = await this.batchUpsertStandardTx(
               client,
               { ...ctx, sourceKind: 'bulk' },
               isCompanyDomain ? 'company' : 'person',
               chunk.map((c) => ({ normKey: c.normKey, merged: c.merged })),
             );
             await client.query(`RELEASE SAVEPOINT ${sp}`);
-            processed += chunk.reduce((acc, c) => acc + c.rowCount, 0);
+            const byKey = new Map(results.map((r) => [r.key, r]));
+            for (const c of chunk) {
+              const outcome = byKey.get(c.normKey);
+              processed += c.rowCount;
+              c.sourceIndices.forEach((srcIdx, pos) => {
+                rowDispositions.push({
+                  rowIndex: srcIdx,
+                  disposition: pos === 0 ? (outcome?.action ?? 'created') : 'consolidated_duplicate',
+                  recordId: outcome?.id,
+                  uniqueValue: c.normKey,
+                });
+              });
+            }
           } catch {
             // Fallback to row-level savepoints only if a chunk fails unexpectedly
             await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
@@ -3774,17 +3959,49 @@ export class CrmRepository {
               try {
                 await client.query(`SAVEPOINT ${rsp}`);
                 const bulkCtx = { ...ctx, sourceKind: 'bulk' as const };
+                let action: 'created' | 'updated' = 'created';
+                let recordId: string | undefined;
                 if (isPersonEmail) {
-                  await this.batchUpsertStandardTx(client, bulkCtx, 'person', [entry]);
+                  const res = await this.batchUpsertStandardTx(client, bulkCtx, 'person', [entry]);
+                  action = res[0]?.action ?? 'created';
+                  recordId = res[0]?.id;
                 } else {
-                  await this.upsertByUniqueFieldTx(client, bulkCtx, objectSlug, uniqueField, entry.normKey, entry.merged);
+                  const res = await this.upsertByUniqueFieldTx(
+                    client,
+                    bulkCtx,
+                    objectSlug,
+                    uniqueField,
+                    entry.normKey,
+                    entry.merged,
+                  );
+                  action = res.action;
+                  recordId = String(res.record.id);
                 }
                 await client.query(`RELEASE SAVEPOINT ${rsp}`);
                 processed += entry.rowCount;
+                entry.sourceIndices.forEach((srcIdx, pos) => {
+                  rowDispositions.push({
+                    rowIndex: srcIdx,
+                    disposition: pos === 0 ? action : 'consolidated_duplicate',
+                    recordId,
+                    uniqueValue: entry.normKey,
+                  });
+                });
               } catch (err) {
                 await client.query(`ROLLBACK TO SAVEPOINT ${rsp}`);
+                const code = err instanceof CrmDomainError ? err.code : 'INGEST_ERROR';
+                const message = err instanceof Error ? err.message : String(err);
                 failed += entry.rowCount;
-                errors.push({ rowIndex: off + j, message: err instanceof Error ? err.message : String(err) });
+                for (const srcIdx of entry.sourceIndices) {
+                  errors.push({ rowIndex: srcIdx, code, message });
+                  rowDispositions.push({
+                    rowIndex: srcIdx,
+                    disposition: 'rejected',
+                    uniqueValue: entry.normKey,
+                    errorCode: code,
+                    errorMessage: message,
+                  });
+                }
               }
             }
           }
@@ -3799,13 +4016,24 @@ export class CrmRepository {
             : [];
 
         if (customMeta?.kind === 'custom' && customMeta.objectId && uniqueFieldMeta?.isUnique && extraUniqueFields.length === 0) {
-          const validMap = new Map<string, { rawKey: string; merged: Record<string, unknown>; rowCount: number }>();
+          const validMap = new Map<
+            string,
+            { rawKey: string; merged: Record<string, unknown>; rowCount: number; sourceIndices: number[] }
+          >();
           for (let i = 0; i < rows.length; i++) {
             const row = rows[i]!;
             const rawKey = typeof row[uniqueField] === 'string' ? row[uniqueField].trim() : String(row[uniqueField] ?? '').trim();
             if (!rawKey) {
+              const msg = `Invalid ${uniqueField} ''`;
               failed++;
-              errors.push({ rowIndex: i, message: `Invalid ${uniqueField} ''` });
+              errors.push({ rowIndex: i, code: 'INVALID_UNIQUE_VALUE', message: msg });
+              rowDispositions.push({
+                rowIndex: i,
+                disposition: 'rejected',
+                uniqueValue: '',
+                errorCode: 'INVALID_UNIQUE_VALUE',
+                errorMessage: msg,
+              });
               continue;
             }
             const normKey = rawKey.toLowerCase();
@@ -3814,6 +4042,7 @@ export class CrmRepository {
               rawKey,
               merged: prev ? { ...prev.merged, ...row } : { ...row },
               rowCount: (prev?.rowCount ?? 0) + 1,
+              sourceIndices: prev ? [...prev.sourceIndices, i] : [i],
             });
           }
 
@@ -3824,7 +4053,7 @@ export class CrmRepository {
             const sp = `bulk_custom_chunk_${off}`;
             try {
               await client.query(`SAVEPOINT ${sp}`);
-              await this.batchUpsertCustomTx(
+              const results = await this.batchUpsertCustomTx(
                 client,
                 { ...ctx, sourceKind: 'bulk' },
                 customMeta,
@@ -3833,7 +4062,19 @@ export class CrmRepository {
                 chunk.map((c) => ({ normKey: c.normKey, rawKey: c.rawKey, merged: c.merged })),
               );
               await client.query(`RELEASE SAVEPOINT ${sp}`);
-              processed += chunk.reduce((acc, c) => acc + c.rowCount, 0);
+              const byKey = new Map(results.map((r) => [r.key, r]));
+              for (const c of chunk) {
+                const outcome = byKey.get(c.normKey);
+                processed += c.rowCount;
+                c.sourceIndices.forEach((srcIdx, pos) => {
+                  rowDispositions.push({
+                    rowIndex: srcIdx,
+                    disposition: pos === 0 ? (outcome?.action ?? 'created') : 'consolidated_duplicate',
+                    recordId: outcome?.id,
+                    uniqueValue: c.rawKey,
+                  });
+                });
+              }
             } catch {
               await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
               for (let j = 0; j < chunk.length; j++) {
@@ -3841,7 +4082,7 @@ export class CrmRepository {
                 const rsp = `bulk_custom_row_${off + j}`;
                 try {
                   await client.query(`SAVEPOINT ${rsp}`);
-                  await this.upsertByUniqueFieldTx(
+                  const res = await this.upsertByUniqueFieldTx(
                     client,
                     { ...ctx, sourceKind: 'bulk' },
                     objectSlug,
@@ -3851,10 +4092,29 @@ export class CrmRepository {
                   );
                   await client.query(`RELEASE SAVEPOINT ${rsp}`);
                   processed += entry.rowCount;
+                  entry.sourceIndices.forEach((srcIdx, pos) => {
+                    rowDispositions.push({
+                      rowIndex: srcIdx,
+                      disposition: pos === 0 ? res.action : 'consolidated_duplicate',
+                      recordId: String(res.record.id),
+                      uniqueValue: entry.rawKey,
+                    });
+                  });
                 } catch (err) {
                   await client.query(`ROLLBACK TO SAVEPOINT ${rsp}`);
+                  const code = err instanceof CrmDomainError ? err.code : 'INGEST_ERROR';
+                  const message = err instanceof Error ? err.message : String(err);
                   failed += entry.rowCount;
-                  errors.push({ rowIndex: off + j, message: err instanceof Error ? err.message : String(err) });
+                  for (const srcIdx of entry.sourceIndices) {
+                    errors.push({ rowIndex: srcIdx, code, message });
+                    rowDispositions.push({
+                      rowIndex: srcIdx,
+                      disposition: 'rejected',
+                      uniqueValue: entry.rawKey,
+                      errorCode: code,
+                      errorMessage: message,
+                    });
+                  }
                 }
               }
             }
@@ -3866,18 +4126,44 @@ export class CrmRepository {
             try {
               await client.query(`SAVEPOINT ${sp}`);
               const key = String(row[uniqueField] ?? '');
-              await this.upsertByUniqueFieldTx(client, { ...ctx, sourceKind: 'bulk' }, objectSlug, uniqueField, key, row);
+              const res = await this.upsertByUniqueFieldTx(
+                client,
+                { ...ctx, sourceKind: 'bulk' },
+                objectSlug,
+                uniqueField,
+                key,
+                row,
+              );
               await client.query(`RELEASE SAVEPOINT ${sp}`);
               processed++;
+              rowDispositions.push({
+                rowIndex: i,
+                disposition: res.action,
+                recordId: String(res.record.id),
+                uniqueValue: key,
+              });
             } catch (err) {
               await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+              const code = err instanceof CrmDomainError ? err.code : 'INGEST_ERROR';
+              const message = err instanceof Error ? err.message : String(err);
               failed++;
-              errors.push({ rowIndex: i, message: err instanceof Error ? err.message : String(err) });
+              errors.push({ rowIndex: i, code, message });
+              rowDispositions.push({
+                rowIndex: i,
+                disposition: 'rejected',
+                uniqueValue: String(row[uniqueField] ?? ''),
+                errorCode: code,
+                errorMessage: message,
+              });
             }
           }
         }
       }
 
+      errors.sort((a, b) => a.rowIndex - b.rowIndex);
+      rowDispositions.sort((a, b) => a.rowIndex - b.rowIndex);
+
+      // Persist complete untruncated error summary (zero 100-error silent truncation cap).
       const done = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_bulk_jobs SET
            status = 'completed',
@@ -3887,10 +4173,186 @@ export class CrmRepository {
            finished_at = now()
          WHERE id = $1
          RETURNING *`,
-        [job.id, processed, failed, JSON.stringify(errors.slice(0, 100))],
+        [job.id, processed, failed, JSON.stringify(errors)],
       );
-      return done.rows[0]!;
+      return {
+        ...done.rows[0]!,
+        rowDispositions,
+      };
     });
+  }
+
+  async getOrCreateImportManifest(
+    ctx: ActorContext,
+    input: {
+      manifestId?: string;
+      objectSlug: string;
+      uniqueField: string;
+      fileSha256: string;
+      mapping?: Record<string, string>;
+      chunkSize: number;
+      totalSourceRows: number;
+      totalChunks: number;
+      resume?: boolean;
+    },
+  ): Promise<{ manifest: ImportManifestRecord; resumed: boolean }> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      if (input.manifestId) {
+        const existingRes = await client.query<ImportManifestRecord>(
+          `SELECT * FROM public.crm_import_manifests WHERE id = $1::uuid FOR UPDATE`,
+          [input.manifestId],
+        );
+        const existing = existingRes.rows[0];
+        if (!existing) {
+          throw new CrmDomainError(404, 'IMPORT_MANIFEST_NOT_FOUND', `Import manifest '${input.manifestId}' not found`);
+        }
+        if (
+          existing.object_slug !== input.objectSlug ||
+          existing.unique_field !== input.uniqueField ||
+          existing.file_sha256 !== input.fileSha256
+        ) {
+          throw new CrmDomainError(
+            409,
+            'IMPORT_MANIFEST_MISMATCH',
+            `Import manifest '${input.manifestId}' does not match object/unique_field/file_sha256`,
+            {
+              manifest_id: input.manifestId,
+              expected_file_sha256: existing.file_sha256,
+              actual_file_sha256: input.fileSha256,
+            },
+          );
+        }
+        return { manifest: existing, resumed: true };
+      }
+
+      if (input.resume) {
+        const foundRes = await client.query<ImportManifestRecord>(
+          `SELECT *
+           FROM public.crm_import_manifests
+           WHERE object_slug = $1
+             AND unique_field = $2
+             AND file_sha256 = $3
+             AND chunk_size = $4
+           ORDER BY created_at DESC
+           LIMIT 1
+           FOR UPDATE`,
+          [input.objectSlug, input.uniqueField, input.fileSha256, input.chunkSize],
+        );
+        if (foundRes.rows[0]) {
+          return { manifest: foundRes.rows[0], resumed: true };
+        }
+      }
+
+      const createdRes = await client.query<ImportManifestRecord>(
+        `INSERT INTO public.crm_import_manifests
+           (org_id, object_slug, unique_field, file_sha256, mapping_json, chunk_size, total_source_rows, total_chunks, committed_chunks_json, reconciliation_json, status, created_by)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, '[]'::jsonb, '{}'::jsonb, 'running', $9)
+         RETURNING *`,
+        [
+          ctx.orgId,
+          input.objectSlug,
+          input.uniqueField,
+          input.fileSha256,
+          JSON.stringify(input.mapping ?? {}),
+          input.chunkSize,
+          input.totalSourceRows,
+          input.totalChunks,
+          ctx.actorId,
+        ],
+      );
+      return { manifest: createdRes.rows[0]!, resumed: false };
+    });
+  }
+
+  async recordImportManifestRows(
+    ctx: ActorContext,
+    manifestId: string,
+    rows: readonly ImportManifestRowInput[],
+  ): Promise<void> {
+    if (rows.length === 0) return;
+    await withOrgTx(this.pool, ctx.orgId, async (client) => {
+      await client.query(
+        `INSERT INTO public.crm_import_manifest_rows
+           (org_id, manifest_id, source_row_number, chunk_index, disposition, record_id, unique_value, error_code, error_message)
+         SELECT $1, $2::uuid, u.source_row_number, u.chunk_index, u.disposition, u.record_id, u.unique_value, u.error_code, u.error_message
+         FROM unnest(
+           $3::integer[], $4::integer[], $5::text[], $6::uuid[], $7::text[], $8::text[], $9::text[]
+         ) AS u(source_row_number, chunk_index, disposition, record_id, unique_value, error_code, error_message)
+         ON CONFLICT (org_id, manifest_id, source_row_number) DO UPDATE SET
+           chunk_index = EXCLUDED.chunk_index,
+           disposition = EXCLUDED.disposition,
+           record_id = EXCLUDED.record_id,
+           unique_value = EXCLUDED.unique_value,
+           error_code = EXCLUDED.error_code,
+           error_message = EXCLUDED.error_message`,
+        [
+          ctx.orgId,
+          manifestId,
+          rows.map((r) => r.sourceRowNumber),
+          rows.map((r) => (r.chunkIndex === undefined ? null : r.chunkIndex)),
+          rows.map((r) => r.disposition),
+          rows.map((r) => r.recordId ?? null),
+          rows.map((r) => r.uniqueValue ?? null),
+          rows.map((r) => (r.errorCode ? r.errorCode.slice(0, 80) : null)),
+          rows.map((r) => (r.errorMessage ? r.errorMessage.slice(0, 1000) : null)),
+        ],
+      );
+    });
+  }
+
+  async updateImportManifestProgress(
+    ctx: ActorContext,
+    manifestId: string,
+    input: {
+      committedChunks: readonly number[];
+      reconciliation: ImportReconciliationSummary;
+      status: 'running' | 'completed' | 'partial' | 'failed';
+    },
+  ): Promise<ImportManifestRecord> {
+    const sortedChunks = [...new Set(input.committedChunks)].sort((a, b) => a - b);
+    const res = await withOrgWriteQuery<ImportManifestRecord>(
+      this.pool,
+      ctx.orgId,
+      `UPDATE public.crm_import_manifests
+       SET committed_chunks_json = $2::jsonb,
+           reconciliation_json = $3::jsonb,
+           status = $4,
+           updated_at = now()
+       WHERE id = $1::uuid
+       RETURNING *`,
+      [manifestId, JSON.stringify(sortedChunks), JSON.stringify(input.reconciliation), input.status],
+    );
+    const row = res.rows[0];
+    if (!row) {
+      throw new CrmDomainError(404, 'IMPORT_MANIFEST_NOT_FOUND', `Import manifest '${manifestId}' not found`);
+    }
+    return row;
+  }
+
+  async getImportManifest(
+    ctx: ActorContext,
+    manifestId: string,
+  ): Promise<{ manifest: ImportManifestRecord; rows: ImportManifestRowRecord[] }> {
+    const res = await withOrgReadQuery<{
+      manifest: ImportManifestRecord | null;
+      rows: ImportManifestRowRecord[];
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT
+         (SELECT row_to_json(m) FROM public.crm_import_manifests m WHERE m.id = $1::uuid LIMIT 1) AS manifest,
+         COALESCE((
+           SELECT jsonb_agg(row_to_json(r) ORDER BY r.source_row_number ASC)
+           FROM public.crm_import_manifest_rows r
+           WHERE r.manifest_id = $1::uuid
+         ), '[]'::jsonb) AS rows`,
+      [manifestId],
+    );
+    const payload = res.rows[0];
+    if (!payload?.manifest) {
+      throw new CrmDomainError(404, 'IMPORT_MANIFEST_NOT_FOUND', `Import manifest '${manifestId}' not found`);
+    }
+    return { manifest: payload.manifest, rows: payload.rows ?? [] };
   }
 
   // =========================================================================

@@ -11,6 +11,7 @@ import {
   buildNormalizedCsv,
   CSV_IMPORT_SOURCES,
   extractGtmRouterRows,
+  failureFile,
   formatCurrencyTotals,
   getCsvImportSource,
   getSampleCsvForImport,
@@ -837,5 +838,81 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     );
     assert.match(brokenDialogHtml, /role="alert"/);
     assert.match(brokenDialogHtml, /unterminated quoted field starting on line 2/i);
+  });
+
+  it('R5 P0-3 & P0-4: unifies UI CSV row rejection, preserves physical row numbers and inferred currency, rejects "Quoted"junk, and formats ISO-4217 minor units', () => {
+    // 1. Strict RFC-4180 rejects trailing characters after closing quote
+    const trailingJunk = parsePreviewCsv('Deal Name,Amount\n"Quoted"junk,500');
+    assert.equal(trailingJunk.rows.length, 0);
+    assert.match(trailingJunk.parseError ?? '', /unexpected character "j" after closing quote/i);
+
+    // 2. Unified pre-flight validation marks invalid amounts, invalid currencies, currency conflicts,
+    //    and width errors as Rejected (never Ready), preserves exact physical row numbers, and
+    //    preserves inferred currency (€500 -> EUR) in outgoing CSV!
+    const mixedCsv = [
+      'Deal Name,Amount,Currency,Deal Stage',
+      'Width Error Row,100',
+      'Bad Amount Row,abc,USD,proposal',
+      'Bad Currency Row,500,ZZZ,proposal',
+      'Conflict Row,EUR 500,USD,proposal',
+      'Good Euro Row,€500,,proposal',
+      'Good Yen Row,JPY 500,,proposal',
+      'Good Dinar Row,KWD 1.250,,proposal',
+    ].join('\n');
+    const parsed = parsePreviewCsv(mixedCsv);
+    assert.equal(parsed.totalSourceRows, 7);
+    assert.deepEqual(parsed.rowSourceNumbers, [2, 3, 4, 5, 6, 7]);
+    assert.equal(parsed.widthErrorEntries?.length, 1);
+    assert.equal(parsed.widthErrorEntries?.[0]?.row, 1);
+
+    const mapping = autoMapCsvHeaders(parsed.headers, 'deal');
+    const norm = buildNormalizedCsv(parsed, mapping, 'none');
+    assert.equal(norm.totalSourceRows, 7);
+    assert.equal(norm.validRowCount, 3);
+    assert.deepEqual(norm.submittedSourceRows, [5, 6, 7]);
+    assert.equal(norm.rejectedRows.length, 4);
+    assert.deepEqual(
+      norm.rejectedRows.map((r) => r.row),
+      [1, 2, 3, 4],
+    );
+    assert.equal(norm.rowStatusBySourceRow[1]?.status, 'rejected');
+    assert.equal(norm.rowStatusBySourceRow[2]?.status, 'rejected');
+    assert.equal(norm.rowStatusBySourceRow[3]?.status, 'rejected');
+    assert.equal(norm.rowStatusBySourceRow[4]?.status, 'rejected');
+    assert.equal(norm.rowStatusBySourceRow[5]?.status, 'ready');
+    assert.equal(norm.previewRows[0]?.amount_cents, '50000');
+    assert.equal(norm.previewRows[0]?.currency, 'EUR');
+    assert.equal(norm.previewRows[1]?.amount_cents, '500');
+    assert.equal(norm.previewRows[1]?.currency, 'JPY');
+    assert.equal(norm.previewRows[2]?.amount_cents, '1250');
+    assert.equal(norm.previewRows[2]?.currency, 'KWD');
+
+    // Without an explicit Currency column, €500 still auto-adds `currency` column with `EUR`!
+    const euroNoCcyCol = parsePreviewCsv('Deal Name,Amount\nEuro Deal,€500');
+    const euroNorm = buildNormalizedCsv(euroNoCcyCol, autoMapCsvHeaders(euroNoCcyCol.headers, 'deal'), 'none');
+    assert.ok(euroNorm.mappedColumns.includes('currency'));
+    assert.equal(euroNorm.previewRows[0]?.amount_cents, '50000');
+    assert.equal(euroNorm.previewRows[0]?.currency, 'EUR');
+
+    // failureFile includes ALL rejected rows with exact physical row numbers and original cells
+    const failedCsv = failureFile(parsed, norm.rejectedRows);
+    const failedParsed = parsePreviewCsv(failedCsv);
+    assert.equal(failedParsed.rows.length, 4);
+    assert.deepEqual(
+      failedParsed.rows.map((r) => [r[0], r[2]]),
+      [
+        ['1', 'Width Error Row'],
+        ['2', 'Bad Amount Row'],
+        ['3', 'Bad Currency Row'],
+        ['4', 'Conflict Row'],
+      ],
+    );
+
+    // formatCurrencyTotals honors ISO-4217 minor-unit exponents (0 for JPY, 3 for KWD, 2 for USD)
+    assert.deepEqual(formatCurrencyTotals({ JPY: 500, KWD: 1250, USD: 500_000 }), [
+      'JPY 500',
+      'KWD 1.250',
+      'USD 5,000.00',
+    ]);
   });
 });

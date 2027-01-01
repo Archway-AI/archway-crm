@@ -329,7 +329,7 @@ describe(
       //    - 1 active in-flight leased booking_created item (must return 409 BUYER_EFFECT_IN_FLIGHT!)
       const deal = await repo.createRecord(adminCtx, 'deal', {
         title: 'Harbor Annual Plan',
-        pipeline_slug: 'default',
+        pipeline_slug: 'sales',
         stage_slug: 'proposal',
         amount_cents: 120_000,
         currency: 'USD',

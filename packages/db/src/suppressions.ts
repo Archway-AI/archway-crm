@@ -1,0 +1,607 @@
+import type { Pool, PoolClient } from 'pg';
+import { normalizeEmail } from '@archwayai/crm-contracts';
+import { withOrgReadQuery, withOrgTx } from './pool.js';
+import { CrmDomainError, type ActorContext } from './repository.js';
+
+export type SuppressionReason =
+  | 'consent_withdrawn'
+  | 'hard_bounce'
+  | 'unsubscribe'
+  | 'manual_suppression';
+
+export interface EmailSuppressionRow {
+  org_id: string;
+  email_norm: string;
+  status: 'suppressed' | 'reconsented';
+  reason: SuppressionReason;
+  source_person_id: string | null;
+  provenance: string;
+  suppressed_at: string;
+  reconsented_at: string | null;
+  reconsented_by: string | null;
+  reconsent_reason: string | null;
+  updated_at: string;
+}
+
+export interface EmailSuppressionCheckResult {
+  suppressed: boolean;
+  emailNorm: string;
+  reason: string | null;
+  provenance: string | null;
+  personId: string | null;
+  consentState: 'withdrawn' | 'granted' | 'unknown' | null;
+}
+
+function collectNormalizedEmailsFromUnknown(val: unknown, out: Set<string>): void {
+  if (!val) return;
+  if (typeof val === 'string') {
+    const norm = normalizeEmail(val);
+    if (norm) out.add(norm);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      if (typeof item === 'string') {
+        const norm = normalizeEmail(item);
+        if (norm) out.add(norm);
+      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        for (const key of ['email', 'email_norm', 'email_address', 'value']) {
+          if (typeof rec[key] === 'string') {
+            const norm = normalizeEmail(rec[key]);
+            if (norm) out.add(norm);
+            break;
+          }
+        }
+      }
+    }
+  }
+}
+
+export function extractPersonEmailIdentities(input: {
+  primary_email_norm?: unknown;
+  email?: unknown;
+  emails_json?: unknown;
+  custom_fields?: unknown;
+  extraEmails?: readonly unknown[];
+}): { primaryEmail: string | null; secondaryEmails: string[]; allEmails: string[] } {
+  const primaryEmail = normalizeEmail(input.primary_email_norm ?? input.email);
+  const collected = new Set<string>();
+  if (primaryEmail) collected.add(primaryEmail);
+  collectNormalizedEmailsFromUnknown(input.emails_json, collected);
+  if (input.custom_fields && typeof input.custom_fields === 'object' && !Array.isArray(input.custom_fields)) {
+    const cf = input.custom_fields as Record<string, unknown>;
+    collectNormalizedEmailsFromUnknown(cf.secondary_emails, collected);
+  }
+  if (input.extraEmails) {
+    for (const extra of input.extraEmails) {
+      collectNormalizedEmailsFromUnknown(extra, collected);
+    }
+  }
+  const secondaryEmails = [...collected].filter((e) => e !== primaryEmail);
+  const allEmails = primaryEmail ? [primaryEmail, ...secondaryEmails] : secondaryEmails;
+  return { primaryEmail, secondaryEmails, allEmails };
+}
+
+export interface ContactEmailIdentitySyncEntry {
+  personId: string;
+  primaryEmail?: string | null;
+  secondaryEmails?: readonly string[];
+  previousPrimaryEmail?: string | null;
+  source?: string;
+}
+
+/**
+ * Bulk-syncs normalized primary, secondary, and historical email identities into
+ * `public.crm_contact_email_identities` and keeps `crm_people.emails_json` populated.
+ * Never deletes prior identities on primary email rename so historical addresses remain linked.
+ */
+export async function syncContactEmailIdentitiesTx(
+  client: PoolClient,
+  orgId: string,
+  entries: readonly ContactEmailIdentitySyncEntry[],
+): Promise<void> {
+  if (entries.length === 0) return;
+
+  const dedupedRows = new Map<
+    string,
+    { personId: string; emailNorm: string; isPrimary: boolean; source: string }
+  >();
+  const primaryChangePersonIds: string[] = [];
+  const primaryChangeEmails: string[] = [];
+
+  for (const entry of entries) {
+    const source = (entry.source?.trim() || 'crm').slice(0, 80);
+    const primary = normalizeEmail(entry.primaryEmail);
+    const prevPrimary = normalizeEmail(entry.previousPrimaryEmail);
+
+    if (prevPrimary && primary && prevPrimary !== primary) {
+      primaryChangePersonIds.push(entry.personId);
+      primaryChangeEmails.push(primary);
+      const prevKey = `${entry.personId}::${prevPrimary}`;
+      if (!dedupedRows.has(prevKey)) {
+        dedupedRows.set(prevKey, {
+          personId: entry.personId,
+          emailNorm: prevPrimary,
+          isPrimary: false,
+          source,
+        });
+      }
+    }
+
+    if (primary) {
+      dedupedRows.set(`${entry.personId}::${primary}`, {
+        personId: entry.personId,
+        emailNorm: primary,
+        isPrimary: true,
+        source,
+      });
+    }
+
+    for (const rawSec of entry.secondaryEmails ?? []) {
+      const sec = normalizeEmail(rawSec);
+      if (!sec) continue;
+      const key = `${entry.personId}::${sec}`;
+      if (!dedupedRows.has(key)) {
+        dedupedRows.set(key, {
+          personId: entry.personId,
+          emailNorm: sec,
+          isPrimary: sec === primary,
+          source,
+        });
+      }
+    }
+  }
+
+  if (primaryChangePersonIds.length > 0) {
+    await client.query(
+      `UPDATE public.crm_contact_email_identities AS i
+       SET is_primary = false, updated_at = now()
+       FROM unnest($1::uuid[], $2::text[]) AS u(person_id, new_primary)
+       WHERE i.person_id = u.person_id
+         AND i.is_primary = true
+         AND i.email_norm <> u.new_primary`,
+      [primaryChangePersonIds, primaryChangeEmails],
+    );
+  }
+
+  const rows = [...dedupedRows.values()];
+  if (rows.length === 0) return;
+
+  await client.query(
+    `INSERT INTO public.crm_contact_email_identities
+       (org_id, person_id, email_norm, is_primary, source, updated_at)
+     SELECT $1, u.person_id, u.email_norm, u.is_primary, u.source, now()
+     FROM unnest($2::uuid[], $3::text[], $4::boolean[], $5::text[])
+       AS u(person_id, email_norm, is_primary, source)
+     ON CONFLICT (org_id, person_id, email_norm) DO UPDATE SET
+       is_primary = EXCLUDED.is_primary,
+       source = EXCLUDED.source,
+       updated_at = now()`,
+    [
+      orgId,
+      rows.map((r) => r.personId),
+      rows.map((r) => r.emailNorm),
+      rows.map((r) => r.isPrimary),
+      rows.map((r) => r.source),
+    ],
+  );
+}
+
+export interface EmailSuppressionInput {
+  email: string;
+  reason: SuppressionReason;
+  sourcePersonId?: string | null;
+  provenance: string;
+}
+
+/**
+ * Bulk-records durable email suppressions in `public.crm_email_suppressions`.
+ * Survives contact archival, primary email renames, secondary emails, and re-imports.
+ */
+export async function recordEmailSuppressionsTx(
+  client: PoolClient,
+  orgId: string,
+  entries: readonly EmailSuppressionInput[],
+): Promise<number> {
+  if (entries.length === 0) return 0;
+
+  const deduped = new Map<
+    string,
+    { emailNorm: string; reason: SuppressionReason; sourcePersonId: string | null; provenance: string }
+  >();
+  for (const entry of entries) {
+    const emailNorm = normalizeEmail(entry.email);
+    if (!emailNorm || emailNorm.length < 3 || emailNorm.length > 320) continue;
+    deduped.set(emailNorm, {
+      emailNorm,
+      reason: entry.reason,
+      sourcePersonId: entry.sourcePersonId ?? null,
+      provenance: (entry.provenance.trim() || 'crm').slice(0, 160),
+    });
+  }
+
+  const rows = [...deduped.values()];
+  if (rows.length === 0) return 0;
+
+  await client.query(
+    `INSERT INTO public.crm_email_suppressions
+       (org_id, email_norm, status, reason, source_person_id, provenance, suppressed_at, reconsented_at, reconsented_by, reconsent_reason, updated_at)
+     SELECT $1, u.email_norm, 'suppressed', u.reason, u.source_person_id, u.provenance, now(), NULL, NULL, NULL, now()
+     FROM unnest($2::text[], $3::text[], $4::uuid[], $5::text[])
+       AS u(email_norm, reason, source_person_id, provenance)
+     ON CONFLICT (org_id, email_norm) DO UPDATE SET
+       status = 'suppressed',
+       reason = EXCLUDED.reason,
+       source_person_id = COALESCE(EXCLUDED.source_person_id, public.crm_email_suppressions.source_person_id),
+       provenance = EXCLUDED.provenance,
+       suppressed_at = now(),
+       reconsented_at = NULL,
+       reconsented_by = NULL,
+       reconsent_reason = NULL,
+       updated_at = now()`,
+    [
+      orgId,
+      rows.map((r) => r.emailNorm),
+      rows.map((r) => r.reason),
+      rows.map((r) => r.sourcePersonId),
+      rows.map((r) => r.provenance),
+    ],
+  );
+  return rows.length;
+}
+
+/**
+ * Loads ALL associated email identities for the given person IDs (primary email, `emails_json`,
+ * `custom_fields.secondary_emails`, historical `crm_contact_email_identities`, plus optional extra
+ * emails such as a pre-rename primary email) and records every one of them in `crm_email_suppressions`.
+ */
+export async function suppressAllPersonEmailsTx(
+  client: PoolClient,
+  orgId: string,
+  personIds: readonly string[],
+  opts: {
+    reason: SuppressionReason;
+    provenance: string;
+    extraEmailsByPersonId?: ReadonlyMap<string, readonly string[]>;
+    extraEmails?: readonly string[];
+  },
+): Promise<number> {
+  const uniqueIds = [...new Set(personIds.filter(Boolean))];
+  const toSuppress: EmailSuppressionInput[] = [];
+
+  if (uniqueIds.length > 0) {
+    const res = await client.query<{
+      id: string;
+      primary_email_norm: string | null;
+      emails_json: unknown;
+      custom_fields: unknown;
+      identity_emails: string[] | null;
+    }>(
+      `SELECT p.id,
+              p.primary_email_norm,
+              p.emails_json,
+              p.custom_fields,
+              ARRAY(
+                SELECT i.email_norm
+                FROM public.crm_contact_email_identities i
+                WHERE i.person_id = p.id
+              ) AS identity_emails
+       FROM public.crm_people p
+       WHERE p.id = ANY($1::uuid[])`,
+      [uniqueIds],
+    );
+
+    for (const row of res.rows) {
+      const extracted = extractPersonEmailIdentities({
+        primary_email_norm: row.primary_email_norm,
+        emails_json: row.emails_json,
+        custom_fields: row.custom_fields,
+        extraEmails: [
+          ...(row.identity_emails ?? []),
+          ...(opts.extraEmailsByPersonId?.get(row.id) ?? []),
+        ],
+      });
+      for (const email of extracted.allEmails) {
+        toSuppress.push({
+          email,
+          reason: opts.reason,
+          sourcePersonId: row.id,
+          provenance: opts.provenance,
+        });
+      }
+    }
+  }
+
+  for (const extra of opts.extraEmails ?? []) {
+    const norm = normalizeEmail(extra);
+    if (norm) {
+      toSuppress.push({
+        email: norm,
+        reason: opts.reason,
+        sourcePersonId: uniqueIds.length === 1 ? uniqueIds[0]! : null,
+        provenance: opts.provenance,
+      });
+    }
+  }
+
+  return recordEmailSuppressionsTx(client, orgId, toSuppress);
+}
+
+/**
+ * Bulk-checks which normalized emails are currently actively suppressed in `crm_email_suppressions`
+ * or belong to any withdrawn contact (active or archived, primary or secondary identity).
+ */
+export async function findSuppressedEmailsTx(
+  client: PoolClient,
+  emails: readonly string[],
+): Promise<Set<string>> {
+  const normalized = [...new Set(emails.map((e) => normalizeEmail(e)).filter((v): v is string => Boolean(v)))];
+  if (normalized.length === 0) return new Set();
+
+  const res = await client.query<{ email_norm: string }>(
+    `SELECT email_norm
+     FROM public.crm_email_suppressions
+     WHERE email_norm = ANY($1::text[]) AND status = 'suppressed'
+     UNION
+     SELECT i.email_norm
+     FROM public.crm_contact_email_identities i
+     JOIN public.crm_people p ON p.org_id = i.org_id AND p.id = i.person_id
+     WHERE i.email_norm = ANY($1::text[]) AND p.consent_state = 'withdrawn'
+     UNION
+     SELECT p.primary_email_norm AS email_norm
+     FROM public.crm_people p
+     WHERE p.primary_email_norm = ANY($1::text[]) AND p.consent_state = 'withdrawn'`,
+    [normalized],
+  );
+  return new Set(res.rows.map((r) => r.email_norm.toLowerCase()));
+}
+
+/**
+ * Authoritative outbound email suppression check.
+ * Checks `crm_email_suppressions` first, then `crm_contact_email_identities`,
+ * `crm_people.primary_email_norm`, `crm_people.emails_json`, and `crm_people.custom_fields->'secondary_emails'`
+ * across both active and archived contacts.
+ */
+export async function checkEmailSuppressionTx(
+  client: PoolClient,
+  email: string,
+): Promise<EmailSuppressionCheckResult> {
+  const emailNorm = normalizeEmail(email);
+  if (!emailNorm) {
+    throw new CrmDomainError(422, 'INVALID_EMAIL', `Invalid recipient email '${email}'`);
+  }
+
+  const res = await client.query<{
+    payload: {
+      suppression: {
+        status: string;
+        reason: string;
+        provenance: string;
+        source_person_id: string | null;
+        reconsented_at: string | null;
+      } | null;
+      withdrawn_person: { id: string; consent_state: string; updated_at: string } | null;
+      active_person: { id: string; consent_state: string } | null;
+    };
+  }>(
+    `SELECT jsonb_build_object(
+       'suppression', (
+         SELECT row_to_json(s) FROM (
+           SELECT status, reason, provenance, source_person_id, reconsented_at
+           FROM public.crm_email_suppressions
+           WHERE email_norm = $1
+           LIMIT 1
+         ) s
+       ),
+       'withdrawn_person', (
+         SELECT row_to_json(wp) FROM (
+           SELECT p.id, p.consent_state, p.updated_at
+           FROM public.crm_people p
+           WHERE p.consent_state = 'withdrawn'
+             AND (
+               p.primary_email_norm = $1
+               OR (jsonb_typeof(p.emails_json) = 'array' AND p.emails_json ? $1)
+               OR (jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' AND (p.custom_fields->'secondary_emails') ? $1)
+               OR EXISTS (
+                 SELECT 1 FROM public.crm_contact_email_identities i
+                 WHERE i.person_id = p.id AND i.email_norm = $1
+               )
+             )
+           ORDER BY p.archived_at NULLS FIRST, p.updated_at DESC
+           LIMIT 1
+         ) wp
+       ),
+       'active_person', (
+         SELECT row_to_json(ap) FROM (
+           SELECT p.id, p.consent_state
+           FROM public.crm_people p
+           WHERE p.archived_at IS NULL
+             AND (
+               p.primary_email_norm = $1
+               OR (jsonb_typeof(p.emails_json) = 'array' AND p.emails_json ? $1)
+               OR (jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' AND (p.custom_fields->'secondary_emails') ? $1)
+               OR EXISTS (
+                 SELECT 1 FROM public.crm_contact_email_identities i
+                 WHERE i.person_id = p.id AND i.email_norm = $1
+               )
+             )
+           ORDER BY (p.primary_email_norm = $1) DESC, p.updated_at DESC
+           LIMIT 1
+         ) ap
+       )
+     ) AS payload`,
+    [emailNorm],
+  );
+
+  const p = res.rows[0]!.payload;
+  if (p.suppression?.status === 'suppressed') {
+    return {
+      suppressed: true,
+      emailNorm,
+      reason: p.suppression.reason,
+      provenance: p.suppression.provenance,
+      personId: p.active_person?.id ?? p.suppression.source_person_id ?? p.withdrawn_person?.id ?? null,
+      consentState: 'withdrawn',
+    };
+  }
+  const reconsentedAtMs =
+    p.suppression?.status === 'reconsented' && p.suppression.reconsented_at
+      ? Date.parse(p.suppression.reconsented_at)
+      : NaN;
+  const withdrawnSupersededByReconsent =
+    Number.isFinite(reconsentedAtMs) &&
+    p.withdrawn_person !== null &&
+    Date.parse(p.withdrawn_person.updated_at) <= reconsentedAtMs;
+  if (p.withdrawn_person && !withdrawnSupersededByReconsent) {
+    return {
+      suppressed: true,
+      emailNorm,
+      reason: 'consent_withdrawn',
+      provenance: 'crm_people',
+      personId: p.withdrawn_person.id,
+      consentState: 'withdrawn',
+    };
+  }
+  const activeConsent =
+    p.active_person?.consent_state === 'granted' ||
+    p.active_person?.consent_state === 'withdrawn' ||
+    p.active_person?.consent_state === 'unknown'
+      ? p.active_person.consent_state
+      : null;
+  if (activeConsent === 'withdrawn' && !Number.isFinite(reconsentedAtMs)) {
+    return {
+      suppressed: true,
+      emailNorm,
+      reason: 'consent_withdrawn',
+      provenance: 'crm_people',
+      personId: p.active_person?.id ?? null,
+      consentState: 'withdrawn',
+    };
+  }
+  return {
+    suppressed: false,
+    emailNorm,
+    reason: null,
+    provenance: null,
+    personId: p.active_person?.id ?? null,
+    consentState: activeConsent === 'withdrawn' && Number.isFinite(reconsentedAtMs) ? 'granted' : activeConsent,
+  };
+}
+
+export async function checkEmailSuppression(
+  pool: Pool,
+  orgId: string,
+  email: string,
+): Promise<EmailSuppressionCheckResult> {
+  return withOrgTx(pool, orgId, (client) => checkEmailSuppressionTx(client, email));
+}
+
+/**
+ * Explicit, auditable re-consent workflow. Never invoked by CSV or incumbent imports.
+ * Requires a non-empty actor ID and reason, records audit history, and transitions
+ * `crm_email_suppressions.status` from `'suppressed'` to `'reconsented'`.
+ */
+export async function reconsentEmailSuppression(
+  pool: Pool,
+  ctx: ActorContext,
+  input: {
+    email: string;
+    reason: string;
+    updatePersonConsent?: boolean;
+  },
+): Promise<{ suppression: EmailSuppressionRow | null; updatedPersonIds: string[] }> {
+  const emailNorm = normalizeEmail(input.email);
+  if (!emailNorm) {
+    throw new CrmDomainError(422, 'INVALID_EMAIL', `Invalid email '${input.email}'`);
+  }
+  const reason = input.reason.trim();
+  if (!reason) {
+    throw new CrmDomainError(422, 'RECONSENT_REASON_REQUIRED', 'Explicit non-empty reason is required to re-consent a suppressed email');
+  }
+  const actorId = ctx.actorId.trim();
+  if (!actorId) {
+    throw new CrmDomainError(422, 'ACTOR_REQUIRED', 'Authenticated actor is required to re-consent a suppressed email');
+  }
+
+  return withOrgTx(pool, ctx.orgId, async (client) => {
+    const res = await client.query<EmailSuppressionRow>(
+      `UPDATE public.crm_email_suppressions
+       SET status = 'reconsented',
+           reconsented_at = now(),
+           reconsented_by = $2,
+           reconsent_reason = $3,
+           updated_at = now()
+       WHERE email_norm = $1 AND status = 'suppressed'
+       RETURNING *`,
+      [emailNorm, actorId.slice(0, 160), reason.slice(0, 500)],
+    );
+    const suppression = res.rows[0] ?? null;
+
+    let updatedPersonIds: string[] = [];
+    if (input.updatePersonConsent) {
+      const pRes = await client.query<{ id: string }>(
+        `UPDATE public.crm_people p
+         SET consent_state = 'granted', updated_at = now()
+         WHERE p.archived_at IS NULL
+           AND p.consent_state = 'withdrawn'
+           AND (
+             p.primary_email_norm = $1
+             OR (jsonb_typeof(p.emails_json) = 'array' AND p.emails_json ? $1)
+             OR (jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' AND (p.custom_fields->'secondary_emails') ? $1)
+             OR EXISTS (
+               SELECT 1 FROM public.crm_contact_email_identities i
+               WHERE i.person_id = p.id AND i.email_norm = $1
+             )
+           )
+         RETURNING p.id`,
+        [emailNorm],
+      );
+      updatedPersonIds = pRes.rows.map((r) => r.id);
+    }
+
+    if (suppression || updatedPersonIds.length > 0) {
+      const targetRecordId =
+        updatedPersonIds[0] ?? suppression?.source_person_id ?? '00000000-0000-0000-0000-000000000000';
+      await client.query(
+        `INSERT INTO public.crm_audit_events
+           (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+         VALUES ($1, 'person', $2::uuid, 'email_suppression.reconsented', $3, $4, $5, $6::jsonb)`,
+        [
+          ctx.orgId,
+          targetRecordId,
+          ctx.sourceKind,
+          ctx.actorKind,
+          actorId,
+          JSON.stringify({
+            email_norm: emailNorm,
+            reconsented_by: actorId,
+            reason,
+            updated_person_ids: updatedPersonIds,
+          }),
+        ],
+      );
+    }
+
+    return { suppression, updatedPersonIds };
+  });
+}
+
+export async function listEmailSuppressions(
+  pool: Pool,
+  orgId: string,
+  opts: { status?: 'suppressed' | 'reconsented'; limit?: number } = {},
+): Promise<EmailSuppressionRow[]> {
+  const limit = Math.max(1, Math.min(opts.limit ?? 200, 1000));
+  const res = await withOrgReadQuery<EmailSuppressionRow>(
+    pool,
+    orgId,
+    `SELECT *
+     FROM public.crm_email_suppressions
+     WHERE ($1::text IS NULL OR status = $1)
+     ORDER BY updated_at DESC, email_norm ASC
+     LIMIT $2`,
+    [opts.status ?? null, limit],
+  );
+  return res.rows;
+}

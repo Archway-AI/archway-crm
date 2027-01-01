@@ -1,9 +1,12 @@
 import {
   detectNormalizedHeaderCollisions,
+  getCurrencyMinorUnitExponent,
   isConsentImportColumn,
   normalizeDomain as normalizeCanonicalDomain,
   normalizeEmail as normalizeCanonicalEmail,
-  parseMoneyCentsDetailed,
+  normalizeIsoCurrency,
+  parseCanonicalMoney,
+  parseStrictCsvMatrix,
   resolveConsentEntries,
   type MigrationNumberFormat,
 } from '@archwayai/crm-contracts';
@@ -279,9 +282,24 @@ export function getCsvImportSource(source: CsvImportSource): CsvImportSourceDefi
   return CSV_IMPORT_SOURCES.find((item) => item.id === source) ?? CSV_IMPORT_SOURCES[0]!;
 }
 
+export interface ParsedCsvWidthErrorEntry {
+  /** 1-based physical data row number (row 1 = first data row after header). */
+  row: number;
+  /** 1-based physical file line number. */
+  line: number;
+  cells: string[];
+  reason: string;
+}
+
 export interface ParsedCsvPreview {
   headers: string[];
   rows: string[][];
+  /** 1-based physical data row number parallel to `rows`. */
+  rowSourceNumbers?: number[];
+  /** Structured row-width errors retaining physical row numbers and original cells. */
+  widthErrorEntries?: ParsedCsvWidthErrorEntry[];
+  /** Total physical data rows in the file (valid-width rows + malformed-width rows). */
+  totalSourceRows?: number;
   parseError?: string;
   rowWidthErrors?: string[];
 }
@@ -513,99 +531,60 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
   },
 };
 
-/** RFC-4180 CSV parser supporting quoted fields, escaped double quotes, and CRLF/LF newlines. */
+/**
+ * Strict RFC-4180 CSV parser delegating to canonical `parseStrictCsvMatrix` from
+ * `@archwayai/crm-contracts`. Rejects unterminated quotes, trailing characters after
+ * closing quotes (`"Quoted"junk`), and unescaped quotes inside unquoted fields.
+ */
 export function parsePreviewCsv(rawText: string): ParsedCsvPreview {
   const text = rawText.replace(/^\uFEFF/, '');
-  if (!text.trim()) return { headers: [], rows: [] };
-
-  const records: Array<{ line: number; cells: string[] }> = [];
-  let row: string[] = [];
-  let field = '';
-  let inQuotes = false;
-  let lineNum = 1;
-  let rowStartLine = 1;
-  let rowHasContent = false;
-  let quoteStartLine = 1;
-
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i]!;
-    if (inQuotes) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') {
-          field += '"';
-          i += 1;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        if (ch === '\r') {
-          if (text[i + 1] === '\n') {
-            field += '\r\n';
-            i += 1;
-          } else {
-            field += '\r';
-          }
-          lineNum += 1;
-        } else {
-          if (ch === '\n') lineNum += 1;
-          field += ch;
-        }
-      }
-      continue;
-    }
-    if (!rowHasContent && ch !== '\r' && ch !== '\n') {
-      rowStartLine = lineNum;
-      rowHasContent = true;
-    }
-    if (ch === '"' && field.trim().length === 0) {
-      field = '';
-      inQuotes = true;
-      quoteStartLine = lineNum;
-    } else if (ch === ',') {
-      row.push(field.trim());
-      field = '';
-    } else if (ch === '\r' || ch === '\n') {
-      if (ch === '\r' && text[i + 1] === '\n') i += 1;
-      row.push(field.trim());
-      if (row.some((cell) => cell.length > 0)) records.push({ line: rowStartLine, cells: row });
-      row = [];
-      field = '';
-      rowHasContent = false;
-      lineNum += 1;
-    } else {
-      field += ch;
-    }
+  if (!text.trim()) {
+    return { headers: [], rows: [], rowSourceNumbers: [], totalSourceRows: 0 };
   }
 
-  if (inQuotes) {
+  const matrix = parseStrictCsvMatrix(text);
+  if (matrix.fatalError) {
     return {
-      headers: records[0]?.cells ?? [],
+      headers: matrix.rows[0]?.cells ?? [],
       rows: [],
-      parseError: `Malformed CSV: unterminated quoted field starting on line ${quoteStartLine}`,
+      rowSourceNumbers: [],
+      totalSourceRows: 0,
+      parseError: matrix.fatalError.message,
     };
   }
 
-  row.push(field.trim());
-  if (row.some((cell) => cell.length > 0)) records.push({ line: rowStartLine, cells: row });
-
-  if (records.length === 0) return { headers: [], rows: [] };
-  const [headerRec, ...dataRecs] = records;
+  if (matrix.rows.length === 0) {
+    return { headers: [], rows: [], rowSourceNumbers: [], totalSourceRows: 0 };
+  }
+  const [headerRec, ...dataRecs] = matrix.rows;
   const headers = headerRec!.cells;
   const rows: string[][] = [];
+  const rowSourceNumbers: number[] = [];
   const rowWidthErrors: string[] = [];
-  for (const rec of dataRecs) {
+  const widthErrorEntries: ParsedCsvWidthErrorEntry[] = [];
+  for (let i = 0; i < dataRecs.length; i += 1) {
+    const rec = dataRecs[i]!;
+    const sourceRow = i + 1;
     if (rec.cells.length !== headers.length) {
-      rowWidthErrors.push(
-        `Malformed CSV row ${rec.line}: expected ${headers.length} columns, found ${rec.cells.length}`,
-      );
+      const reason = `Malformed CSV row ${rec.line}: expected ${headers.length} columns, found ${rec.cells.length}`;
+      rowWidthErrors.push(reason);
+      widthErrorEntries.push({
+        row: sourceRow,
+        line: rec.line,
+        cells: rec.cells,
+        reason,
+      });
       continue;
     }
     rows.push(rec.cells);
+    rowSourceNumbers.push(sourceRow);
   }
   return {
     headers,
     rows,
-    ...(rowWidthErrors.length > 0 ? { rowWidthErrors } : {}),
+    rowSourceNumbers,
+    totalSourceRows: dataRecs.length,
+    ...(rowWidthErrors.length > 0 ? { rowWidthErrors, widthErrorEntries } : {}),
   };
 }
 
@@ -742,7 +721,9 @@ const MONEY_TARGET_FIELDS = new Set([
 
 export interface NormalizedCellValueResult {
   value: string;
+  currency?: string;
   invalid?: boolean;
+  errorCode?: string;
   warning?: string;
 }
 
@@ -750,7 +731,7 @@ export function normalizeCellValueDetailed(
   targetField: string,
   raw: string,
   sourceHeader?: string,
-  opts?: { numberFormat?: MigrationNumberFormat; moneyUnit?: 'major' | 'cents' },
+  opts?: { numberFormat?: MigrationNumberFormat; moneyUnit?: 'major' | 'cents'; explicitCurrency?: string },
 ): NormalizedCellValueResult {
   const trimmed = raw.trim();
   if (!trimmed) return { value: '' };
@@ -778,33 +759,56 @@ export function normalizeCellValueDetailed(
     }
     return { value: '' };
   }
+  if (targetField === 'currency') {
+    const ccy = normalizeIsoCurrency(trimmed);
+    if (!ccy.ok) {
+      return {
+        value: '',
+        invalid: true,
+        errorCode: ccy.code,
+        warning: ccy.message,
+      };
+    }
+    return { value: ccy.currency ?? '' };
+  }
   const headerSlug = sourceHeader ? normalizeHeaderSlug(sourceHeader) : '';
   if (MONEY_TARGET_FIELDS.has(targetField) || headerSlug.endsWith('_cents') || targetField.endsWith('_cents')) {
-    const alreadyCents =
+    const alreadyMinorUnits =
       opts?.moneyUnit === 'cents'
         ? true
         : opts?.moneyUnit === 'major'
           ? false
           : headerSlug.endsWith('_cents');
-    const parsed = parseMoneyCentsDetailed(trimmed, {
+    const parsed = parseCanonicalMoney({
+      rawAmount: trimmed,
+      rawCurrency: opts?.explicitCurrency,
       numberFormat: opts?.numberFormat ?? 'auto',
-      alreadyCents,
+      alreadyMinorUnits,
     });
-    if (parsed.cents !== undefined) {
-      return { value: String(parsed.cents), ...(parsed.warning ? { warning: parsed.warning } : {}) };
+    if (!parsed.ok) {
+      return {
+        value: '',
+        invalid: true,
+        ...(parsed.errorCode ? { errorCode: parsed.errorCode } : {}),
+        ...(parsed.error || parsed.warning ? { warning: parsed.error ?? parsed.warning } : {}),
+      };
+    }
+    if (parsed.minorUnits !== undefined) {
+      return {
+        value: String(parsed.minorUnits),
+        ...(parsed.currency ? { currency: parsed.currency } : {}),
+        ...(parsed.warning ? { warning: parsed.warning } : {}),
+      };
     }
     return {
       value: '',
-      ...(parsed.invalid ? { invalid: true } : {}),
+      ...(parsed.currency ? { currency: parsed.currency } : {}),
       ...(parsed.warning ? { warning: parsed.warning } : {}),
     };
   }
   if (targetField === 'consent_state') {
     const colKey = isConsentImportColumn(headerSlug) ? headerSlug : 'consent_state';
     return { value: resolveConsentEntries([[colKey, trimmed]]) ?? '' };
-  }
-  if (targetField === 'currency') {
-    return { value: trimmed.toUpperCase() };
   }
   return { value: trimmed };
 }
@@ -813,9 +817,22 @@ export function normalizeCellValue(
   targetField: string,
   raw: string,
   sourceHeader?: string,
-  opts?: { numberFormat?: MigrationNumberFormat; moneyUnit?: 'major' | 'cents' },
+  opts?: { numberFormat?: MigrationNumberFormat; moneyUnit?: 'major' | 'cents'; explicitCurrency?: string },
 ): string {
   return normalizeCellValueDetailed(targetField, raw, sourceHeader, opts).value;
+}
+
+export interface NormalizedRowStatus {
+  status: 'ready' | 'rejected';
+  reason?: string;
+}
+
+function describeRequiredKeyLabel(requiredKey: string): string {
+  if (requiredKey === 'domain_norm') return 'domain';
+  if (requiredKey === 'primary_email_norm') return 'email';
+  if (requiredKey === 'title') return 'deal name';
+  if (requiredKey === 'external_id') return 'external ID';
+  return requiredKey;
 }
 
 export function buildNormalizedCsv(
@@ -826,16 +843,22 @@ export function buildNormalizedCsv(
 ): {
   csvText: string;
   mappedColumns: string[];
+  totalSourceRows: number;
   validRowCount: number;
   duplicateKeyCount: number;
   missingDedupCount: number;
   invalidValueCount: number;
   suppressedCount: number;
+  rejectedRows: ImportFailure[];
+  submittedSourceRows: number[];
+  rowStatusBySourceRow: Record<number, NormalizedRowStatus>;
   previewRows: Array<Record<string, string>>;
   warnings: string[];
 } {
   const headerCollisions = detectNormalizedHeaderCollisions(parsed.headers);
   const warnings: string[] = headerCollisions.map((c) => c.warning);
+  const widthEntries = parsed.widthErrorEntries ?? [];
+  const totalSourceRows = parsed.totalSourceRows ?? (parsed.rows.length + widthEntries.length);
 
   const activePairs = parsed.headers
     .map((h, idx) => ({ header: h, idx, target: mapping[h] ?? '' }))
@@ -843,19 +866,39 @@ export function buildNormalizedCsv(
 
   const consentPairs = activePairs.filter((p) => p.target === 'consent_state');
   const nonConsentPairs = activePairs.filter((p) => p.target !== 'consent_state');
-  const mappedColumns = [
+  const currencyPair = nonConsentPairs.find((p) => p.target === 'currency');
+  const baseMappedColumns = [
     ...nonConsentPairs.map((p) => p.target),
     ...(consentPairs.length > 0 ? ['consent_state'] : []),
   ];
-  if (mappedColumns.length === 0) {
+
+  const rowStatusBySourceRow: Record<number, NormalizedRowStatus> = {};
+  const rejectedRows: ImportFailure[] = [];
+  for (const w of widthEntries) {
+    rejectedRows.push({ row: w.row, reason: w.reason });
+    rowStatusBySourceRow[w.row] = { status: 'rejected', reason: w.reason };
+  }
+
+  if (baseMappedColumns.length === 0) {
+    for (let rowIdx = 0; rowIdx < parsed.rows.length; rowIdx++) {
+      const sourceRow = parsed.rowSourceNumbers?.[rowIdx] ?? rowIdx + 1;
+      const reason = 'No columns mapped';
+      rejectedRows.push({ row: sourceRow, reason });
+      rowStatusBySourceRow[sourceRow] = { status: 'rejected', reason };
+    }
+    rejectedRows.sort((a, b) => a.row - b.row);
     return {
       csvText: '',
       mappedColumns: [],
+      totalSourceRows,
       validRowCount: 0,
       duplicateKeyCount: 0,
       missingDedupCount: parsed.rows.length,
       invalidValueCount: 0,
       suppressedCount: 0,
+      rejectedRows,
+      submittedSourceRows: [],
+      rowStatusBySourceRow,
       previewRows: [],
       warnings,
     };
@@ -863,30 +906,78 @@ export function buildNormalizedCsv(
 
   const createOnlyMode = dedupKey === 'none';
   const requiredKey = createOnlyMode
-    ? (opts?.requiredField ?? (mappedColumns.includes('title') ? 'title' : mappedColumns[0]!))
+    ? (opts?.requiredField ?? (baseMappedColumns.includes('title') ? 'title' : baseMappedColumns[0]!))
     : dedupKey;
+  const requiredKeyLabel = describeRequiredKeyLabel(requiredKey);
   const seenKeys = new Set<string>();
   let duplicateKeyCount = 0;
   let missingDedupCount = 0;
   let invalidValueCount = 0;
   let suppressedCount = 0;
-  const outLines: string[] = [mappedColumns.map(escapeCsvCell).join(',')];
+  const validEntries: Array<{ sourceRow: number; obj: Record<string, string> }> = [];
+  const submittedSourceRows: number[] = [];
   const previewRows: Array<Record<string, string>> = [];
+  let needsInferredCurrencyCol = false;
 
   for (let rowIdx = 0; rowIdx < parsed.rows.length; rowIdx++) {
     const row = parsed.rows[rowIdx]!;
+    const sourceRow = parsed.rowSourceNumbers?.[rowIdx] ?? rowIdx + 1;
     const obj: Record<string, string> = {};
-    let rowHasInvalidValue = false;
+    const rowErrorReasons: string[] = [];
+
+    // 1. Validate explicit currency column first so money columns can cross-check against it.
+    let explicitCurrency: string | undefined;
+    let currencyInvalid = false;
+    if (currencyPair) {
+      const rawCurrency = (row[currencyPair.idx] ?? '').trim();
+      if (rawCurrency) {
+        const ccyCheck = normalizeIsoCurrency(rawCurrency);
+        if (!ccyCheck.ok) {
+          currencyInvalid = true;
+          rowErrorReasons.push(ccyCheck.message);
+          warnings.push(`Row ${sourceRow}: column "${currencyPair.header}" — ${ccyCheck.message}`);
+          obj.currency = '';
+        } else {
+          explicitCurrency = ccyCheck.currency;
+          obj.currency = ccyCheck.currency ?? '';
+        }
+      } else {
+        obj.currency = '';
+      }
+    }
+
+    // 2. Evaluate all other non-consent columns with explicitCurrency context.
+    let inferredCurrency: string | undefined;
     for (const pair of nonConsentPairs) {
-      const detailed = normalizeCellValueDetailed(pair.target, row[pair.idx] ?? '', pair.header, opts);
+      if (pair.target === 'currency') continue;
+      const detailed = normalizeCellValueDetailed(pair.target, row[pair.idx] ?? '', pair.header, {
+        ...opts,
+        explicitCurrency: currencyInvalid ? undefined : explicitCurrency,
+      });
       if (detailed.warning) {
-        warnings.push(`Row ${rowIdx + 1}: column "${pair.header}" — ${detailed.warning}`);
+        warnings.push(`Row ${sourceRow}: column "${pair.header}" — ${detailed.warning}`);
       }
       if (detailed.invalid) {
-        rowHasInvalidValue = true;
+        rowErrorReasons.push(detailed.warning ?? `Invalid value in "${pair.header}"`);
+      } else if (!explicitCurrency && !currencyInvalid && detailed.currency) {
+        if (inferredCurrency && inferredCurrency !== detailed.currency) {
+          const msg = `Conflicting embedded currencies "${inferredCurrency}" and "${detailed.currency}" in the same row`;
+          rowErrorReasons.push(msg);
+          warnings.push(`Row ${sourceRow}: column "${pair.header}" — ${msg}`);
+        } else {
+          inferredCurrency = detailed.currency;
+        }
       }
       obj[pair.target] = detailed.value;
     }
+
+    if (!explicitCurrency && !currencyInvalid && inferredCurrency) {
+      obj.currency = inferredCurrency;
+      if (!currencyPair) {
+        needsInferredCurrencyCol = true;
+      }
+    }
+
     if (consentPairs.length > 0) {
       const consentEntries: Array<readonly [string, unknown]> = [];
       for (const pair of consentPairs) {
@@ -899,21 +990,27 @@ export function buildNormalizedCsv(
       const resolvedConsent = resolveConsentEntries(
         consentEntries,
         'csv',
-        obj.primary_email_norm || `row ${rowIdx + 1}`,
+        obj.primary_email_norm || `row ${sourceRow}`,
         warnings,
       );
       obj.consent_state = resolvedConsent ?? '';
       if (resolvedConsent === 'withdrawn') suppressedCount += 1;
     }
 
-    if (rowHasInvalidValue) {
+    if (rowErrorReasons.length > 0) {
       invalidValueCount += 1;
+      const reason = rowErrorReasons.join('; ');
+      rejectedRows.push({ row: sourceRow, reason });
+      rowStatusBySourceRow[sourceRow] = { status: 'rejected', reason };
       continue;
     }
 
     const keyVal = (obj[requiredKey] ?? '').trim().toLowerCase();
     if (!keyVal) {
       missingDedupCount += 1;
+      const reason = `Missing or invalid ${requiredKeyLabel}`;
+      rejectedRows.push({ row: sourceRow, reason });
+      rowStatusBySourceRow[sourceRow] = { status: 'rejected', reason };
       continue;
     }
     if (!createOnlyMode) {
@@ -923,18 +1020,34 @@ export function buildNormalizedCsv(
         seenKeys.add(keyVal);
       }
     }
-    outLines.push(mappedColumns.map((col) => escapeCsvCell(obj[col] ?? '')).join(','));
+    validEntries.push({ sourceRow, obj });
+    submittedSourceRows.push(sourceRow);
+    rowStatusBySourceRow[sourceRow] = { status: 'ready' };
     if (previewRows.length < 5) previewRows.push(obj);
   }
+
+  const mappedColumns =
+    needsInferredCurrencyCol && !baseMappedColumns.includes('currency')
+      ? [...baseMappedColumns, 'currency']
+      : baseMappedColumns;
+  const outLines: string[] = [
+    mappedColumns.map(escapeCsvCell).join(','),
+    ...validEntries.map((entry) => mappedColumns.map((col) => escapeCsvCell(entry.obj[col] ?? '')).join(',')),
+  ];
+  rejectedRows.sort((a, b) => a.row - b.row);
 
   return {
     csvText: outLines.join('\n'),
     mappedColumns,
-    validRowCount: outLines.length - 1,
+    totalSourceRows,
+    validRowCount: validEntries.length,
     duplicateKeyCount,
     missingDedupCount,
     invalidValueCount,
     suppressedCount,
+    rejectedRows,
+    submittedSourceRows,
+    rowStatusBySourceRow,
     previewRows,
     warnings,
   };
@@ -1171,6 +1284,16 @@ export interface MigrationDryRunConflict {
   action: 'skipped' | 'updated_confirmed';
 }
 
+export interface MigrationStageDistributionEntry {
+  source_stage: string;
+  destination_pipeline: string;
+  destination_stage: string | null;
+  status: string;
+  deal_count: number;
+  amount_by_currency: Record<string, number>;
+  requires_mapping: boolean;
+}
+
 export interface MigrationDryRunPlan {
   source: Exclude<CsvImportSource, 'generic'>;
   importBatchId: string;
@@ -1180,6 +1303,7 @@ export interface MigrationDryRunPlan {
   listsPlanned: number;
   listMembershipsPlanned: number;
   conflicts: MigrationDryRunConflict[];
+  stageDistribution?: MigrationStageDistributionEntry[];
   suppressedContacts: number;
   totalDealAmountByCurrency: Record<string, number>;
   warnings: string[];
@@ -1254,6 +1378,29 @@ export function parseMigrationDryRunPlan(
         .map((w) => (typeof w === 'string' ? w.trim() : ''))
         .filter(Boolean)
     : [];
+  const stageDistribution: MigrationStageDistributionEntry[] | undefined = Array.isArray(json.stage_distribution)
+    ? json.stage_distribution
+        .filter((s): s is Record<string, unknown> => Boolean(s) && typeof s === 'object' && !Array.isArray(s))
+        .map((s) => {
+          const amtRaw =
+            s.amount_by_currency && typeof s.amount_by_currency === 'object' && !Array.isArray(s.amount_by_currency)
+              ? (s.amount_by_currency as Record<string, unknown>)
+              : {};
+          const amountByCurrency: Record<string, number> = {};
+          for (const [ccy, val] of Object.entries(amtRaw)) {
+            if (typeof val === 'number' && Number.isFinite(val)) amountByCurrency[ccy] = val;
+          }
+          return {
+            source_stage: String(s.source_stage ?? ''),
+            destination_pipeline: String(s.destination_pipeline ?? 'sales'),
+            destination_stage: typeof s.destination_stage === 'string' ? s.destination_stage : null,
+            status: String(s.status ?? 'unmapped'),
+            deal_count: typeof s.deal_count === 'number' && Number.isFinite(s.deal_count) ? s.deal_count : 0,
+            amount_by_currency: amountByCurrency,
+            requires_mapping: Boolean(s.requires_mapping),
+          };
+        })
+    : undefined;
   return {
     source,
     importBatchId: typeof json.import_batch_id === 'string' ? json.import_batch_id : '',
@@ -1269,6 +1416,7 @@ export function parseMigrationDryRunPlan(
         ? json.list_memberships_planned
         : 0,
     conflicts,
+    ...(stageDistribution ? { stageDistribution } : {}),
     suppressedContacts:
       typeof json.suppressed_contacts === 'number' && Number.isFinite(json.suppressed_contacts)
         ? json.suppressed_contacts
@@ -1281,12 +1429,14 @@ export function parseMigrationDryRunPlan(
 export function formatCurrencyTotals(totals: Record<string, number>): string[] {
   return Object.entries(totals)
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([currency, cents]) => {
-      const major = (cents / 100).toLocaleString('en-US', {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2,
+    .map(([currency, minorUnits]) => {
+      const exp = getCurrencyMinorUnitExponent(currency);
+      const major = minorUnits / 10 ** exp;
+      const formatted = major.toLocaleString('en-US', {
+        minimumFractionDigits: exp,
+        maximumFractionDigits: exp,
       });
-      return `${currency} ${major}`;
+      return `${currency} ${formatted}`;
     });
 }
 
@@ -1355,8 +1505,30 @@ export function formatMigrateImportSummary(
 
 export function failureFile(input: ParsedCsvPreview, failures: ImportFailure[]) {
   const cell = (text: string) => escapeCsvCell(/^[\s]*[=+@-]/.test(text) ? "'" + text : text);
+  const cellsBySourceRow = new Map<number, string[]>();
+  input.rows.forEach((cells, idx) => {
+    const sourceRow = input.rowSourceNumbers?.[idx] ?? idx + 1;
+    cellsBySourceRow.set(sourceRow, cells);
+  });
+  for (const w of input.widthErrorEntries ?? []) {
+    cellsBySourceRow.set(w.row, w.cells);
+  }
+  const maxCols = Math.max(
+    input.headers.length,
+    ...failures.map(({ row }) => (cellsBySourceRow.get(row) ?? []).length),
+  );
+  const extraHeaders = Array.from(
+    { length: Math.max(0, maxCols - input.headers.length) },
+    (_, i) => `Extra Column ${i + 1}`,
+  );
   return [
-    ['Row', 'Reason', ...input.headers],
-    ...failures.map(({row, reason}) => [String(row), reason, ...(input.rows[row - 1] ?? [])]),
-  ].map(row => row.map(cell).join(',')).join('\r\n');
+    ['Row', 'Reason', ...input.headers, ...extraHeaders],
+    ...failures.map(({ row, reason }) => {
+      const raw = cellsBySourceRow.get(row) ?? [];
+      const padded = Array.from({ length: maxCols }, (_, i) => raw[i] ?? '');
+      return [String(row), reason, ...padded];
+    }),
+  ]
+    .map((row) => row.map(cell).join(','))
+    .join('\r\n');
 }

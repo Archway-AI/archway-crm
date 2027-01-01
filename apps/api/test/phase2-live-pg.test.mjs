@@ -1196,7 +1196,7 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
       title: 'Single Thread Enterprise Expansion',
       company_id: threadComp.json.record.id,
       amount_cents: 6_000_000,
-      stage_slug: 'negotiation',
+      stage_slug: 'sample_review',
     });
     assert.equal(threadDeal.status, 201);
     const threadDealId = threadDeal.json.record.id;

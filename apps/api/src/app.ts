@@ -126,6 +126,7 @@ import {
   CrmRevenueRepository,
   CrmStandaloneAuthRepository,
   beginOutboundMailIntent,
+  checkEmailSuppression,
   completeOutboundMailIntent,
   consumeAgentMutationBudget,
   currentFiscalQuarter,
@@ -10107,13 +10108,24 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot import CSV');
     const parsed = chunkedCsvIngestRequestSchema.parse(await c.req.json());
-    const out = await runChunkedCsvIngest(workerDeps, actor, {
-      objectSlug: parsed.object_slug,
-      uniqueField: parsed.unique_field,
-      csvText: parsed.csv_text,
-      chunkSize: parsed.chunk_size,
-    });
-    return c.json({ ok: true, ...out }, 201);
+    try {
+      const out = await runChunkedCsvIngest(workerDeps, actor, {
+        objectSlug: parsed.object_slug,
+        uniqueField: parsed.unique_field,
+        csvText: parsed.csv_text,
+        chunkSize: parsed.chunk_size,
+        manifestId: parsed.manifest_id,
+        fileSha256: parsed.file_sha256,
+        resume: parsed.resume,
+        mapping: parsed.mapping,
+      });
+      return c.json({ ok: true, ...out }, 201);
+    } catch (err) {
+      if (err instanceof CsvMalformedError) {
+        throw new CrmDomainError(422, 'MALFORMED_CSV', err.message, err.details);
+      }
+      throw err;
+    }
   });
 
   // =========================================================================
@@ -10243,6 +10255,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       dryRun: parsed.dry_run,
       numberFormat: parsed.number_format,
       confirmAmbiguousMatches: parsed.confirm_ambiguous_matches,
+      stageMap: parsed.stage_map,
     });
     return c.json({ ok: true, ...out }, parsed.dry_run ? 200 : 201);
   });
@@ -11153,13 +11166,23 @@ export function createCrmApp(cfg: CrmApiConfig) {
             privacyTier: String(sent.mailbox.privacy_tier ?? 'metadata_only'),
           };
         } else {
-          // Fail closed if recipient has withdrawn consent in this org
-          const resolved = await wave6.resolveContactAndOpenDealByEmail(actor, parsed.to_email);
-          if (resolved.person && String(resolved.person.consent_state) === 'withdrawn') {
-            throw new MailPolicyError(
-              'CONSENT_WITHDRAWN',
-              `Cannot send email to ${parsed.to_email}: recipient withdrew consent`,
-            );
+          // Fail closed if recipient has durable suppression or withdrawn consent (primary, secondary, renamed, or archived)
+          if (isLivePostgresPool(cfg.repo.pool)) {
+            const sup = await checkEmailSuppression(cfg.repo.pool, actor.orgId, parsed.to_email);
+            if (sup.suppressed) {
+              throw new MailPolicyError(
+                'CONSENT_WITHDRAWN',
+                `Cannot send email to ${parsed.to_email}: recipient is suppressed (${sup.reason ?? 'consent_withdrawn'})`,
+              );
+            }
+          } else {
+            const resolved = await wave6.resolveContactAndOpenDealByEmail(actor, parsed.to_email);
+            if (resolved.person && String(resolved.person.consent_state) === 'withdrawn') {
+              throw new MailPolicyError(
+                'CONSENT_WITHDRAWN',
+                `Cannot send email to ${parsed.to_email}: recipient withdrew consent`,
+              );
+            }
           }
 
           replyTo = buildSignedRecordReplyTo(

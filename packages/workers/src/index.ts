@@ -1,6 +1,7 @@
 import { prepareMailboxMessage, processInboundReplyIntent } from './reply-intent.js';
 import type { Pool } from 'pg';
 import { parseCsvRecords } from '@archwayai/crm-contracts';
+import { sha256Hex } from '@archwayai/crm-contracts/server';
 import {
   CADENCE_DISPATCH_RELEASED_PREFIX,
   CrmDomainError,
@@ -16,6 +17,9 @@ import {
   withOrgTx,
   withOrgWriteQuery,
   type ActorContext,
+  type BulkIngestRowDisposition,
+  type ImportManifestRowInput,
+  type ImportReconciliationSummary,
 } from '@archwayai/crm-db';
 import {
   applyPrivacyTier,
@@ -1241,10 +1245,86 @@ export async function advanceRepCadenceStep(
   };
 }
 
+export interface ChunkedCsvIngestErrorEntry {
+  rowIndex: number;
+  sourceRowNumber: number;
+  uniqueValue: string;
+  code: string;
+  message: string;
+}
+
+function summarizeImportReconciliation(
+  totalSourceRows: number,
+  rows: ReadonlyArray<{ disposition: string }>,
+): ImportReconciliationSummary {
+  const counts: ImportReconciliationSummary = {
+    total_source_rows: totalSourceRows,
+    created: 0,
+    updated: 0,
+    matched_unchanged: 0,
+    consolidated_duplicate: 0,
+    rejected: 0,
+    skipped: 0,
+    unconfirmed: 0,
+    balanced: false,
+  };
+  for (const r of rows) {
+    switch (r.disposition) {
+      case 'created':
+        counts.created += 1;
+        break;
+      case 'updated':
+        counts.updated += 1;
+        break;
+      case 'matched_unchanged':
+        counts.matched_unchanged += 1;
+        break;
+      case 'consolidated_duplicate':
+        counts.consolidated_duplicate += 1;
+        break;
+      case 'rejected':
+        counts.rejected += 1;
+        break;
+      case 'skipped':
+        counts.skipped += 1;
+        break;
+      case 'unconfirmed':
+        counts.unconfirmed += 1;
+        break;
+      default:
+        counts.rejected += 1;
+        break;
+    }
+  }
+  const accounted =
+    counts.created +
+    counts.updated +
+    counts.matched_unchanged +
+    counts.consolidated_duplicate +
+    counts.rejected +
+    counts.skipped +
+    counts.unconfirmed;
+  if (accounted < totalSourceRows) {
+    counts.unconfirmed += totalSourceRows - accounted;
+  }
+  const finalAccounted =
+    counts.created +
+    counts.updated +
+    counts.matched_unchanged +
+    counts.consolidated_duplicate +
+    counts.rejected +
+    counts.skipped +
+    counts.unconfirmed;
+  counts.balanced = finalAccounted === totalSourceRows;
+  return counts;
+}
+
 /**
- * 4. Chunked Durable CSV Bulk Ingest Workflow with RFC-4180 Error Report Generation:
- * Processes large CSV imports in bounded transactional chunks (default 250 rows/chunk)
- * and builds an RFC-4180 downloadable error report CSV ready for R2 upload.
+ * 4. Chunked Durable CSV Bulk Ingest Workflow with Resumable Manifest & Untruncated Reconciliation:
+ * Processes large CSV imports in bounded transactional chunks (default 250 rows/chunk),
+ * tracks committed chunks durably in `crm_import_manifests` / `crm_import_manifest_rows` so
+ * interrupted create-only imports resume with zero duplicates, and builds a complete
+ * RFC-4180 downloadable error report CSV without any 100-row truncation cap.
  */
 export async function runChunkedCsvIngest(
   deps: CrmWorkerDeps,
@@ -1254,80 +1334,290 @@ export async function runChunkedCsvIngest(
     uniqueField: string;
     csvText: string;
     chunkSize?: number;
+    manifestId?: string;
+    fileSha256?: string;
+    resume?: boolean;
+    mapping?: Record<string, string>;
   },
 ): Promise<{
+  manifestId: string | null;
+  fileSha256: string;
+  resumed: boolean;
+  resumedChunks: number;
   totalRows: number;
+  totalChunks: number;
   chunksProcessed: number;
   processedRows: number;
   failedRows: number;
+  reconciliation: ImportReconciliationSummary;
+  errors: ChunkedCsvIngestErrorEntry[];
   errorCsv: string;
   jobIds: string[];
   warnings: string[];
 }> {
-  const parsed = parseCsvRecords(input.csvText, input.objectSlug);
+  const parsed = parseCsvRecords(input.csvText, input.objectSlug, input.mapping);
   if (parsed.fatalError) {
     throw parsed.fatalError;
   }
+  const fileSha256 = input.fileSha256 ?? sha256Hex(input.csvText);
   const chunkSize = Math.max(1, Math.min(input.chunkSize ?? 250, 1000));
-  let processedRows = 0;
-  let failedRows = 0;
-  let rowWidthFailures = 0;
-  let chunksProcessed = 0;
-  const jobIds: string[] = [];
-  const errorLines = ['row_index,unique_value,error'];
-
   const csvEscape = (v: string) =>
     /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
 
-  const parseErrorsByRow = new Map<number, string[]>();
+  const parseRejectedRows: ImportManifestRowInput[] = [];
+  const parseErrorsByRow = new Map<number, Array<{ code: string; message: string }>>();
   for (const err of parsed.errors) {
     if (err.code === 'INCONSISTENT_ROW_WIDTH') {
-      failedRows += 1;
-      rowWidthFailures += 1;
-      errorLines.push(`${err.line ?? err.rowIndex + 1},,${csvEscape(err.message)}`);
+      parseRejectedRows.push({
+        sourceRowNumber: err.sourceRowNumber ?? err.rowIndex + 1,
+        chunkIndex: null,
+        disposition: 'rejected',
+        uniqueValue: '',
+        errorCode: 'INCONSISTENT_ROW_WIDTH',
+        errorMessage: err.message,
+      });
       continue;
     }
     const list = parseErrorsByRow.get(err.rowIndex) ?? [];
-    list.push(err.message);
+    list.push({ code: err.code ?? 'INVALID_CSV_VALUE', message: err.message });
     parseErrorsByRow.set(err.rowIndex, list);
   }
 
-  const validIndexedRows: Array<{ originalRowIndex: number; row: Record<string, unknown> }> = [];
+  const validIndexedRows: Array<{ sourceRowNumber: number; row: Record<string, unknown> }> = [];
   for (let i = 0; i < parsed.rows.length; i++) {
     const row = parsed.rows[i]!;
+    const sourceRowNumber = parsed.rowSourceNumbers[i] ?? i + 1;
     const rowParseErrors = parseErrorsByRow.get(i);
     if (rowParseErrors && rowParseErrors.length > 0) {
-      failedRows += 1;
       const keyVal = String(row[input.uniqueField] ?? '');
-      errorLines.push(`${i + 1},${csvEscape(keyVal)},${csvEscape(rowParseErrors.join('; '))}`);
+      parseRejectedRows.push({
+        sourceRowNumber,
+        chunkIndex: null,
+        disposition: 'rejected',
+        uniqueValue: keyVal,
+        errorCode: rowParseErrors[0]!.code,
+        errorMessage: rowParseErrors.map((e) => e.message).join('; '),
+      });
       continue;
     }
-    validIndexedRows.push({ originalRowIndex: i, row });
+    validIndexedRows.push({ sourceRowNumber, row });
+  }
+
+  const totalSourceRows = validIndexedRows.length + parseRejectedRows.length;
+  const totalChunks = Math.ceil(validIndexedRows.length / chunkSize);
+
+  const canUseManifest =
+    typeof deps.repo.getOrCreateImportManifest === 'function' &&
+    typeof deps.repo.recordImportManifestRows === 'function' &&
+    typeof deps.repo.updateImportManifestProgress === 'function' &&
+    typeof deps.repo.getImportManifest === 'function' &&
+    isLivePostgresPool(deps.pool);
+
+  let manifestId: string | null = null;
+  let resumed = false;
+  const committedChunks = new Set<number>();
+
+  if (canUseManifest) {
+    const created = await deps.repo.getOrCreateImportManifest(ctx, {
+      manifestId: input.manifestId,
+      objectSlug: input.objectSlug,
+      uniqueField: input.uniqueField,
+      fileSha256,
+      mapping: input.mapping,
+      chunkSize,
+      totalSourceRows,
+      totalChunks,
+      resume: Boolean(input.resume || input.manifestId),
+    });
+    manifestId = created.manifest.id;
+    resumed = created.resumed;
+    if (Array.isArray(created.manifest.committed_chunks_json)) {
+      for (const idx of created.manifest.committed_chunks_json) {
+        if (typeof idx === 'number' && Number.isInteger(idx) && idx >= 0) {
+          committedChunks.add(idx);
+        }
+      }
+    }
+    if (parseRejectedRows.length > 0) {
+      await deps.repo.recordImportManifestRows(ctx, manifestId, parseRejectedRows);
+    }
+  }
+
+  let chunksProcessed = 0;
+  let resumedChunks = 0;
+  const jobIds: string[] = [];
+  const inMemoryRows = new Map<number, ImportManifestRowInput>();
+  for (const r of parseRejectedRows) {
+    inMemoryRows.set(r.sourceRowNumber, r);
   }
 
   for (let offset = 0; offset < validIndexedRows.length; offset += chunkSize) {
+    const chunkIndex = Math.floor(offset / chunkSize);
+    if (committedChunks.has(chunkIndex)) {
+      resumedChunks += 1;
+      continue;
+    }
+
     const indexedSlice = validIndexedRows.slice(offset, offset + chunkSize);
     const slice = indexedSlice.map((entry) => entry.row);
-    const job = await deps.repo.createBulkIngestJob(ctx, input.objectSlug, input.uniqueField, slice);
-    chunksProcessed += 1;
-    jobIds.push(String(job.id));
-    processedRows += Number(job.processed_rows ?? 0);
-    failedRows += Number(job.failed_rows ?? 0);
+    try {
+      const job = await deps.repo.createBulkIngestJob(ctx, input.objectSlug, input.uniqueField, slice);
+      chunksProcessed += 1;
+      jobIds.push(String(job.id));
 
-    const errs = (job.error_summary_json as Array<{ rowIndex: number; message: string }>) ?? [];
-    for (const e of errs) {
-      const entry = indexedSlice[e.rowIndex];
-      const globalIdx = (entry ? entry.originalRowIndex : offset + e.rowIndex) + 1;
-      const keyVal = String(slice[e.rowIndex]?.[input.uniqueField] ?? '');
-      errorLines.push(`${globalIdx},${csvEscape(keyVal)},${csvEscape(e.message)}`);
+      const chunkRows: ImportManifestRowInput[] = [];
+      const rawDispositions = Array.isArray((job as { rowDispositions?: unknown }).rowDispositions)
+        ? ((job as { rowDispositions: BulkIngestRowDisposition[] }).rowDispositions)
+        : null;
+
+      if (rawDispositions && rawDispositions.length > 0) {
+        for (const disp of rawDispositions) {
+          const entry = indexedSlice[disp.rowIndex];
+          const sourceRowNumber = entry ? entry.sourceRowNumber : offset + disp.rowIndex + 1;
+          const rowRec: ImportManifestRowInput = {
+            sourceRowNumber,
+            chunkIndex,
+            disposition: disp.disposition,
+            recordId: disp.recordId ?? null,
+            uniqueValue: disp.uniqueValue ?? String(slice[disp.rowIndex]?.[input.uniqueField] ?? ''),
+            errorCode: disp.errorCode ?? null,
+            errorMessage: disp.errorMessage ?? null,
+          };
+          chunkRows.push(rowRec);
+          inMemoryRows.set(sourceRowNumber, rowRec);
+        }
+      } else {
+        // Fallback for unit-test mock repositories that omit `rowDispositions`
+        const errs = (job.error_summary_json as Array<{ rowIndex: number; code?: string; message: string }>) ?? [];
+        const errBySliceIdx = new Map<number, { code?: string; message: string }>();
+        for (const e of errs) {
+          errBySliceIdx.set(e.rowIndex, { code: e.code, message: e.message });
+        }
+        for (let j = 0; j < indexedSlice.length; j++) {
+          const entry = indexedSlice[j]!;
+          const err = errBySliceIdx.get(j);
+          const uniqueValue = String(entry.row[input.uniqueField] ?? '');
+          const rowRec: ImportManifestRowInput = err
+            ? {
+                sourceRowNumber: entry.sourceRowNumber,
+                chunkIndex,
+                disposition: 'rejected',
+                uniqueValue,
+                errorCode: err.code ?? 'INGEST_ERROR',
+                errorMessage: err.message,
+              }
+            : {
+                sourceRowNumber: entry.sourceRowNumber,
+                chunkIndex,
+                disposition: 'created',
+                uniqueValue,
+              };
+          chunkRows.push(rowRec);
+          inMemoryRows.set(entry.sourceRowNumber, rowRec);
+        }
+      }
+
+      committedChunks.add(chunkIndex);
+      if (canUseManifest && manifestId) {
+        await deps.repo.recordImportManifestRows(ctx, manifestId, chunkRows);
+        const partialReconciliation = summarizeImportReconciliation(totalSourceRows, [...inMemoryRows.values()]);
+        await deps.repo.updateImportManifestProgress(ctx, manifestId, {
+          committedChunks: [...committedChunks],
+          reconciliation: partialReconciliation,
+          status: committedChunks.size >= totalChunks ? 'completed' : 'running',
+        });
+      }
+    } catch (err) {
+      if (canUseManifest && manifestId) {
+        const snapshot = await deps.repo.getImportManifest(ctx, manifestId).catch(() => null);
+        const partialRec = summarizeImportReconciliation(
+          totalSourceRows,
+          snapshot ? snapshot.rows : [...inMemoryRows.values()],
+        );
+        await deps.repo
+          .updateImportManifestProgress(ctx, manifestId, {
+            committedChunks: [...committedChunks],
+            reconciliation: partialRec,
+            status: committedChunks.size > 0 ? 'partial' : 'failed',
+          })
+          .catch(() => {});
+      }
+      throw err;
     }
   }
 
+  let finalRows: Array<{
+    sourceRowNumber: number;
+    disposition: string;
+    uniqueValue: string;
+    errorCode: string;
+    errorMessage: string;
+  }>;
+
+  if (canUseManifest && manifestId) {
+    const stored = await deps.repo.getImportManifest(ctx, manifestId);
+    finalRows = stored.rows.map((r) => ({
+      sourceRowNumber: r.source_row_number,
+      disposition: r.disposition,
+      uniqueValue: r.unique_value ?? '',
+      errorCode: r.error_code ?? '',
+      errorMessage: r.error_message ?? '',
+    }));
+  } else {
+    finalRows = [...inMemoryRows.values()]
+      .sort((a, b) => a.sourceRowNumber - b.sourceRowNumber)
+      .map((r) => ({
+        sourceRowNumber: r.sourceRowNumber,
+        disposition: r.disposition,
+        uniqueValue: r.uniqueValue ?? '',
+        errorCode: r.errorCode ?? '',
+        errorMessage: r.errorMessage ?? '',
+      }));
+  }
+
+  const reconciliation = summarizeImportReconciliation(totalSourceRows, finalRows);
+  if (canUseManifest && manifestId) {
+    await deps.repo.updateImportManifestProgress(ctx, manifestId, {
+      committedChunks: [...committedChunks],
+      reconciliation,
+      status: 'completed',
+    });
+  }
+
+  const errors: ChunkedCsvIngestErrorEntry[] = [];
+  const errorLines = ['row_index,unique_value,error'];
+  for (const row of finalRows) {
+    if (row.disposition === 'rejected') {
+      errors.push({
+        rowIndex: row.sourceRowNumber - 1,
+        sourceRowNumber: row.sourceRowNumber,
+        uniqueValue: row.uniqueValue,
+        code: row.errorCode || 'INGEST_ERROR',
+        message: row.errorMessage || 'Rejected',
+      });
+      errorLines.push(`${row.sourceRowNumber},${csvEscape(row.uniqueValue)},${csvEscape(row.errorMessage || 'Rejected')}`);
+    }
+  }
+
+  const processedRows =
+    reconciliation.created +
+    reconciliation.updated +
+    reconciliation.matched_unchanged +
+    reconciliation.consolidated_duplicate;
+  const failedRows = reconciliation.rejected;
+
   return {
-    totalRows: parsed.rawRowCount + rowWidthFailures,
+    manifestId,
+    fileSha256,
+    resumed,
+    resumedChunks,
+    totalRows: totalSourceRows,
+    totalChunks,
     chunksProcessed,
     processedRows,
     failedRows,
+    reconciliation,
+    errors,
     errorCsv: errorLines.join('\n'),
     jobIds,
     warnings: parsed.warnings,

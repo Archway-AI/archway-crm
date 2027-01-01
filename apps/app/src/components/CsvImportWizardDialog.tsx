@@ -272,20 +272,50 @@ export function CsvImportWizardDialog({
   const keyIndex = requiredRowField
     ? parsed.headers.findIndex((header) => effectiveMapping[header] === requiredRowField)
     : -1;
+  const cellsBySourceRow = new Map<number, string[]>();
+  parsed.rows.forEach((row, index) => {
+    const sourceRow = parsed.rowSourceNumbers?.[index] ?? index + 1;
+    cellsBySourceRow.set(sourceRow, row);
+  });
+  for (const w of parsed.widthErrorEntries ?? []) {
+    cellsBySourceRow.set(w.row, w.cells);
+  }
+
+  // Single unified row-validation source of truth:
+  // - Generic mode uses `normalized.rejectedRows` & `normalized.submittedSourceRows` directly
+  //   so invalid amounts, invalid/conflicting currencies, missing keys, and malformed width rows
+  //   are NEVER shown as "Ready" and ALWAYS retain their exact 1-based physical source row number.
+  // - GTM router mode validates emails, dedupes, and enforces the 100-contact cap with physical row numbers.
+  // - Preset mode forwards raw CSV to server dry-run / migration and tracks client-detected width errors.
   const skipped: ImportFailure[] = [];
   const submittedRows: number[] = [];
-  const seen = new Set<string>();
-  if (!preset) parsed.rows.forEach((row, index) => {
-    const keyHeader = keyIndex >= 0 ? parsed.headers[keyIndex] : undefined;
-    const key = requiredRowField && keyIndex >= 0
-      ? normalizeCellValue(requiredRowField, row[keyIndex] ?? '', keyHeader).toLowerCase()
-      : '';
-    const reason = !key || (gtmBatch && !key.includes('@')) ? 'Missing or invalid ' + keyName :
-      gtmBatch && seen.has(key) ? 'Duplicate email' :
-      gtmBatch && submittedRows.length >= 100 ? 'Beyond the first 100 contacts' : '';
-    if (reason) skipped.push({ row: index + 1, reason });
-    else { seen.add(key); submittedRows.push(index + 1); }
-  });
+  if (gtmBatch) {
+    for (const w of parsed.widthErrorEntries ?? []) {
+      skipped.push({ row: w.row, reason: w.reason });
+    }
+    const seen = new Set<string>();
+    parsed.rows.forEach((row, index) => {
+      const sourceRow = parsed.rowSourceNumbers?.[index] ?? index + 1;
+      const keyHeader = keyIndex >= 0 ? parsed.headers[keyIndex] : undefined;
+      const key = requiredRowField && keyIndex >= 0
+        ? normalizeCellValue(requiredRowField, row[keyIndex] ?? '', keyHeader).toLowerCase()
+        : '';
+      const reason = !key || !key.includes('@') ? 'Missing or invalid ' + keyName :
+        seen.has(key) ? 'Duplicate email' :
+        submittedRows.length >= 100 ? 'Beyond the first 100 contacts' : '';
+      if (reason) skipped.push({ row: sourceRow, reason });
+      else { seen.add(key); submittedRows.push(sourceRow); }
+    });
+    skipped.sort((a, b) => a.row - b.row);
+  } else if (!preset) {
+    skipped.push(...normalized.rejectedRows);
+    submittedRows.push(...normalized.submittedSourceRows);
+  } else {
+    for (const w of parsed.widthErrorEntries ?? []) {
+      skipped.push({ row: w.row, reason: w.reason });
+    }
+  }
+  const totalSourceRows = parsed.totalSourceRows ?? (parsed.rows.length + rowWidthErrors.length);
   const count = gtmBatch?.rows.length ?? (preset ? parsed.rows.length : normalized.validRowCount);
   const plural =
     objectSlug === 'company'
@@ -297,7 +327,8 @@ export function CsvImportWizardDialog({
           : (objectLabel?.toLowerCase() ?? formatHumanLabel(objectSlug).toLowerCase() + 's');
   const finish = (summary: string, failed: ImportFailure[] = []) => {
     setResult(summary);
-    setFailures([...skipped, ...failed]);
+    const mergedFailures = [...skipped, ...failed].sort((a, b) => a.row - b.row);
+    setFailures(mergedFailures);
     onImported(summary);
   };
 
@@ -461,9 +492,18 @@ export function CsvImportWizardDialog({
         finish(summary);
       } else {
         if (typeof json.processedRows !== 'number' || typeof json.failedRows !== 'number') throw new Error();
-        for (const [index, , reason] of parsePreviewCsv(String(json.errorCsv ?? '')).rows) {
-          failed.push({ row: submittedRows[Number(index) - 1] ?? Number(index), reason: reason || 'Rejected' });
+        if (Array.isArray(json.errors) && json.errors.length > 0) {
+          for (const rawErr of json.errors as Array<Record<string, unknown>>) {
+            const idx = Number(rawErr.sourceRowNumber ?? rawErr.row ?? rawErr.sourceRow ?? 0);
+            const reason = String(rawErr.message ?? rawErr.error ?? 'Rejected');
+            failed.push({ row: submittedRows[idx - 1] ?? idx, reason: reason || 'Rejected' });
+          }
+        } else {
+          for (const [index, , reason] of parsePreviewCsv(String(json.errorCsv ?? '')).rows) {
+            failed.push({ row: submittedRows[Number(index) - 1] ?? Number(index), reason: reason || 'Rejected' });
+          }
         }
+        setReconciliationReport(json);
         const rejected = json.failedRows + skipped.length;
         finish(`${json.processedRows} ${json.processedRows === 1 ? objectSlug : plural} imported.` +
           (rejected ? ` ${rejected} ${rejected === 1 ? 'row needs' : 'rows need'} changes.` : ''), failed);
@@ -675,10 +715,10 @@ export function CsvImportWizardDialog({
         </>}
         {step > 1 && !result && <>
           {step === 2 && <div className="crm-figures">
-            <span>Rows in the file<strong>{parsed.rows.length + rowWidthErrors.length}</strong>{fileName}</span>
+            <span>Rows in the file<strong>{totalSourceRows}</strong>{fileName}</span>
             <span>New {plural}<strong>—</strong></span>
             <span>Already here, will update<strong>—</strong></span>
-            <span>Cannot be read<strong>{preset ? (rowWidthErrors.length || '—') : skipped.length + rowWidthErrors.length}</strong>{rowWidthErrors[0] ?? skipped[0]?.reason}</span>
+            <span>Cannot be read<strong>{skipped.length || '—'}</strong>{skipped[0]?.reason}</span>
           </div>}
           {step === 3 && !preset && <div className="crm-import-context">
             <div className="crm-form-field">
@@ -761,6 +801,32 @@ export function CsvImportWizardDialog({
                     <p>
                       <strong>Deal monetary totals:</strong> {presetCurrencyTotals.join(' · ')}
                     </p>
+                  )}
+                  {dryRunPlan.stageDistribution && dryRunPlan.stageDistribution.length > 0 && (
+                    <div className="crm-table-wrap">
+                      <table className="crm-table" aria-label="Deal stage mapping preview">
+                        <thead>
+                          <tr>
+                            <th scope="col">Source stage</th>
+                            <th scope="col">Destination stage</th>
+                            <th scope="col">Status</th>
+                            <th scope="col">Deals</th>
+                            <th scope="col">Amount</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {dryRunPlan.stageDistribution.map((entry, idx) => (
+                            <tr key={`${entry.source_stage}-${idx}`}>
+                              <td>{entry.source_stage || '—'}</td>
+                              <td>{entry.destination_stage ?? 'Requires explicit stage mapping'}</td>
+                              <td>{entry.status}</td>
+                              <td>{entry.deal_count}</td>
+                              <td>{formatCurrencyTotals(entry.amount_by_currency).join(' · ') || '—'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   )}
                   {dryRunPlan.conflicts.length > 0 && (
                     <div className="crm-table-wrap">
@@ -887,8 +953,9 @@ export function CsvImportWizardDialog({
                 <thead><tr><th>Row</th><th>{objectSlug === 'company' ? 'Company' : objectSlug === 'person' ? 'Person' : objectSlug === 'deal' ? 'Deal' : formatHumanLabel(objectSlug)}</th>
                   {(objectSlug === 'company' || objectSlug === 'person') && <th>{objectSlug === 'company' ? 'Website' : 'Email'}</th>}<th>Result</th></tr></thead>
                 <tbody>{parsed.rows.map((row, index) => {
-                  const reason = reasons.get(index + 1);
-                  return <tr key={index}><td>{index + 1}</td>
+                  const sourceRow = parsed.rowSourceNumbers?.[index] ?? index + 1;
+                  const reason = reasons.get(sourceRow);
+                  return <tr key={sourceRow}><td>{sourceRow}</td>
                     <td><Popover>
                       <PopoverTrigger asChild>
                         <button type="button" className="text-left hover:underline" title="Review mapped fields">
@@ -910,7 +977,7 @@ export function CsvImportWizardDialog({
                 })}</tbody>
               </table>
               <p className="crm-dim" style={{padding:16}}>
-                {parsed.rows.length + rowWidthErrors.length} rows in the file · {count} ready · {skipped.length + rowWidthErrors.length} need changes
+                {totalSourceRows} rows in the file · {count} ready · {skipped.length} need changes
                 {rowWidthErrors.length > 0 ? ` (${rowWidthErrors.length} malformed column width)` : ''}
                 {activeSuppressedCount > 0 ? ` · ${activeSuppressedCount} suppressed (opt-out)` : ''}
               </p>
@@ -940,8 +1007,8 @@ export function CsvImportWizardDialog({
               <thead><tr><th scope="col">Row</th><th scope="col">{objectSlug === 'company' ? 'Company' : objectSlug === 'person' ? 'Person' : objectSlug === 'deal' ? 'Deal' : formatHumanLabel(objectSlug)}</th>
                 <th scope="col">Reason</th></tr></thead>
               <tbody>{issues.map(({row, reason}, index) => {
-                const source = parsed.rows[row - 1];
-                const label = [source?.[nameColumn], source?.[lastNameColumn]].filter(Boolean).join(' ');
+                const sourceRowCells = cellsBySourceRow.get(row);
+                const label = [sourceRowCells?.[nameColumn], sourceRowCells?.[lastNameColumn]].filter(Boolean).join(' ');
                 return <tr key={index}><td>{row}</td><td>{label || 'Name unavailable'}</td><td>{reason}</td></tr>;
               })}</tbody>
             </table>
@@ -986,7 +1053,7 @@ export function CsvImportWizardDialog({
             <DialogDescription>The file and column choices will be lost. No new records will be imported.</DialogDescription>
             <dl className="crm-plain-facts">
               <dt>File</dt><dd>{fileName || 'Pasted rows'}</dd>
-              <dt>Rows checked</dt><dd>{parsed.rows.length + rowWidthErrors.length}</dd>
+              <dt>Rows checked</dt><dd>{totalSourceRows}</dd>
             </dl>
             <DialogFooter>
               <Button variant="secondary" onClick={() => setDiscardOpen(false)}>Keep editing</Button>

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { safeEmailHeaderTokenSchema } from './enterprise.js';
+import { isValidIsoCurrency } from './money.js';
 import { upsertPlaybookRuleSchema } from './rbac.js';
 import { viewColumnsConfigSchema } from './v24.js';
 
@@ -9,7 +10,10 @@ export const CRM_EVENT_SCHEMA = 'archway.event.v1' as const;
 export const slugSchema = z.string().regex(/^[a-z][a-z0-9_]{1,62}$/);
 export const fieldSlugSchema = z.string().regex(/^[a-z][a-z0-9_]{0,62}$/);
 export const orgIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-export const currencySchema = z.string().regex(/^[A-Z]{3}$/);
+export const currencySchema = z
+  .string()
+  .regex(/^[A-Z]{3}$/)
+  .refine((code) => isValidIsoCurrency(code), 'Invalid ISO-4217 currency code');
 export const secretRefSchema = z.object({
   $secretRef: z.string().regex(/^(connect|env|vault|custody|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}$/),
 }).strict();
@@ -716,6 +720,10 @@ export const chunkedCsvIngestRequestSchema = z.object({
   unique_field: fieldSlugSchema,
   csv_text: z.string().min(1).max(MAX_MIGRATION_CSV_BYTES),
   chunk_size: z.number().int().min(1).max(1000).default(250),
+  manifest_id: z.string().uuid().optional(),
+  file_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  resume: z.boolean().optional(),
+  mapping: z.record(z.string(), z.string()).optional(),
 }).strict().superRefine((val, ctx) => {
   const bytes = new TextEncoder().encode(val.csv_text).byteLength;
   if (bytes > MAX_MIGRATION_CSV_BYTES) {
@@ -746,6 +754,7 @@ export const migrationImportRequestSchema = z.object({
   dry_run: z.boolean().optional(),
   number_format: migrationNumberFormatSchema.optional(),
   confirm_ambiguous_matches: z.boolean().optional(),
+  stage_map: z.record(z.string(), z.string()).optional(),
 }).strict().superRefine((val, ctx) => {
   const encoder = new TextEncoder();
   const totalBytes =
@@ -859,6 +868,7 @@ export type SimulateActionRequest = z.infer<typeof simulateActionRequestSchema>;
 
 export * from './filter-types.js';
 export * from './nl-filter.js';
+export * from './money.js';
 export * from './csv.js';
 export * from './importers.js';
 export * from './enterprise.js';
