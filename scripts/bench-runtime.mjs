@@ -5,7 +5,7 @@
  *
  * Key measurement principles:
  * - HTTP endpoints run over real loopback TCP (http.createServer + @hono/node-server + fetch()).
- * - clientQueryBatchesPerOp counts client-side JS microtask query submission batches on pg,
+ * - client_query_batches counts client-side JS microtask query submission batches on pg,
  *   NOT wire-level TCP round-trips.
  * - Reports cold (first uncached request) and warm (avg, p50, p95, p99, min, max) latency,
  *   error counts, baseline DB SELECT 1 ping latency, and multi-scale (500 and 5,000 companies

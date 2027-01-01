@@ -2,7 +2,7 @@
 /**
  * Production-backed Founder-Journey Acceptance Suite for Archway CRM.
  *
- * Runs all 11 core day-one founder journeys against real PostgreSQL 18
+ * Runs all 12 core day-one founder journeys against real PostgreSQL 18
  * (least-privilege NOSUPERUSER NOBYPASSRLS role, FORCE ROW LEVEL SECURITY)
  * through a live loopback HTTP server (@hono/node-server + fetch(), zero sample mode)
  * with deterministic local mail, Apollo, and Gmail adapters.
@@ -107,11 +107,11 @@ function gmailDetailResponse({ id, threadId, from, subject, snippet }) {
       threadId,
       labelIds: ['INBOX'],
       snippet,
-      internalDate: String(Date.parse('2027-01-01T10:00:00Z')),
+      internalDate: String(Date.parse('2026-12-31T10:00:00Z')),
       payload: {
         headers: [
           { name: 'From', value: from },
-          { name: 'To', value: 'founder@archway.example' },
+          { name: 'To', value: 'founder-gmail@archway-e2e.example' },
           { name: 'Subject', value: subject },
         ],
       },
@@ -200,14 +200,64 @@ function formatSummaryTable(rows) {
 async function main() {
   const prevDisableOutbound = process.env.CRM_DISABLE_AUTOMATED_OUTBOUND;
   const prevApolloKey = process.env.CRM_ENRICH_APOLLO_KEY;
+  const prevAutoEnrich = process.env.CRM_AUTO_ENRICH;
+  const prevLiveDomainEnrich = process.env.CRM_LIVE_DOMAIN_ENRICH;
   process.env.CRM_DISABLE_AUTOMATED_OUTBOUND = '0';
   process.env.CRM_ENRICH_APOLLO_KEY = 'apollo_founder_e2e_test_key';
+  process.env.CRM_AUTO_ENRICH = '0';
+  process.env.CRM_LIVE_DOMAIN_ENRICH = '0';
 
   let serverPool;
   let adminPool;
   let appPool;
   let httpServer;
+  let httpServer2;
   let events;
+  let cleanupPromise = null;
+
+  const cleanup = () => {
+    if (cleanupPromise) return cleanupPromise;
+    cleanupPromise = (async () => {
+      if (prevDisableOutbound === undefined) delete process.env.CRM_DISABLE_AUTOMATED_OUTBOUND;
+      else process.env.CRM_DISABLE_AUTOMATED_OUTBOUND = prevDisableOutbound;
+      if (prevApolloKey === undefined) delete process.env.CRM_ENRICH_APOLLO_KEY;
+      else process.env.CRM_ENRICH_APOLLO_KEY = prevApolloKey;
+      if (prevAutoEnrich === undefined) delete process.env.CRM_AUTO_ENRICH;
+      else process.env.CRM_AUTO_ENRICH = prevAutoEnrich;
+      if (prevLiveDomainEnrich === undefined) delete process.env.CRM_LIVE_DOMAIN_ENRICH;
+      else process.env.CRM_LIVE_DOMAIN_ENRICH = prevLiveDomainEnrich;
+
+      await events?.settleHooks().catch(() => {});
+      if (httpServer2) {
+        await new Promise((resolve) => httpServer2.close(() => resolve()));
+        httpServer2 = undefined;
+      }
+      if (httpServer) {
+        await new Promise((resolve) => httpServer.close(() => resolve()));
+        httpServer = undefined;
+      }
+      await appPool?.end().catch(() => {});
+      await adminPool?.end().catch(() => {});
+      if (serverPool) {
+        await serverPool.query(`DROP DATABASE IF EXISTS ${DB_NAME} WITH (FORCE)`).catch(() => {});
+        if (CREATED_TEMP_ROLE) {
+          await serverPool.query(`DROP ROLE IF EXISTS ${APP_ROLE}`).catch(() => {});
+        }
+        await serverPool.end().catch(() => {});
+        serverPool = undefined;
+      }
+    })();
+    return cleanupPromise;
+  };
+
+  const handleSignal = (signal, exitCode) => {
+    console.error(`\nReceived ${signal}; cleaning up temporary database ${DB_NAME}...`);
+    void cleanup().finally(() => process.exit(exitCode));
+  };
+  const onSigint = () => handleSignal('SIGINT', 130);
+  const onSigterm = () => handleSignal('SIGTERM', 143);
+  process.once('SIGINT', onSigint);
+  process.once('SIGTERM', onSigterm);
 
   const journeyResults = [];
   const state = {};
@@ -271,12 +321,124 @@ async function main() {
     const apolloRequests = [];
     events = new CapturingEvents();
 
-    const { app } = createCrmApp({
-      repo: new CrmRepository(appPool),
+    let gmailFailMsg1 = true;
+    let gmailFailMsg3 = true;
+    let gmailSendAttempts = 0;
+    const gmailAdapter = new GmailWorkspaceAdapter({
+      maxRetries: 2,
+      retryBaseDelayMs: 0,
+      now: () => new Date('2027-01-01T12:00:00.000Z'),
+      fetch: async (url) => {
+        const u = String(url);
+        const parsed = new URL(u);
+        if (u.includes('/users/me/messages/send')) {
+          gmailSendAttempts += 1;
+          return new Response(
+            JSON.stringify({ id: `gmail_sent_${gmailSendAttempts}`, threadId: `gmail_thr_${gmailSendAttempts}` }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (u.includes('/users/me/profile')) {
+          return new Response(
+            JSON.stringify({ emailAddress: 'founder-gmail@archway-e2e.example', historyId: '100' }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (parsed.pathname.endsWith('/users/me/messages') && !parsed.searchParams.get('q')) {
+          return new Response(JSON.stringify({ messages: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (u.includes('/users/me/history')) {
+          const start = parsed.searchParams.get('startHistoryId');
+          const pageToken = parsed.searchParams.get('pageToken');
+          if (start === '100' && !pageToken) {
+            return new Response(
+              JSON.stringify({
+                historyId: '200',
+                nextPageToken: 'p2',
+                history: [{ messagesAdded: [{ message: { id: 'msg_1', threadId: 'thr_1' } }] }],
+              }),
+              { status: 200 },
+            );
+          }
+          if (start === '100' && pageToken === 'p2') {
+            return new Response(
+              JSON.stringify({
+                historyId: '200',
+                history: [{ messagesAdded: [{ message: { id: 'msg_2', threadId: 'thr_2' } }] }],
+              }),
+              { status: 200 },
+            );
+          }
+          if (start === '200' && !pageToken) {
+            return new Response(
+              JSON.stringify({
+                historyId: '210',
+                history: [{ messagesAdded: [{ message: { id: 'msg_3', threadId: 'thr_3' } }] }],
+              }),
+              { status: 200 },
+            );
+          }
+          if (start === '210' && !pageToken) {
+            return new Response(
+              JSON.stringify({
+                historyId: '220',
+                history: [{ messagesAdded: [{ message: { id: 'msg_4_live', threadId: 'thr_4' } }] }],
+              }),
+              { status: 200 },
+            );
+          }
+        }
+        if (u.includes('/users/me/messages/msg_1')) {
+          if (gmailFailMsg1) return new Response('Service Unavailable', { status: 503 });
+          return gmailDetailResponse({
+            id: 'msg_1',
+            threadId: 'thr_1',
+            from: 'ops@atlasprospect.example',
+            subject: 'Page 1',
+            snippet: 'Recovered msg 1',
+          });
+        }
+        if (u.includes('/users/me/messages/msg_2')) {
+          return gmailDetailResponse({
+            id: 'msg_2',
+            threadId: 'thr_2',
+            from: 'finance@atlasprospect.example',
+            subject: 'Page 2 reply',
+            snippet: 'Recovered msg 2',
+          });
+        }
+        if (u.includes('/users/me/messages/msg_3')) {
+          if (gmailFailMsg3) return new Response('Service Unavailable', { status: 503 });
+          return gmailDetailResponse({
+            id: 'msg_3',
+            threadId: 'thr_3',
+            from: 'cfo@atlasprospect.example',
+            subject: 'Pending drain',
+            snippet: 'Recovered msg 3',
+          });
+        }
+        if (u.includes('/users/me/messages/msg_4_live')) {
+          return gmailDetailResponse({
+            id: 'msg_4_live',
+            threadId: 'thr_4',
+            from: 'legal@atlasprospect.example',
+            subject: 'Live catch-up reply',
+            snippet: 'Arrived during outage',
+          });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    const appConfigBase = {
       mail,
       events,
       enrichmentFetch: createMockApolloFetch(apolloRequests),
       mailboxAdapters: {
+        gmail: gmailAdapter,
         imap_smtp: {
           provider: 'imap_smtp',
           send: async (msg) => {
@@ -286,7 +448,7 @@ async function main() {
               threadId: `smtp_thr_${sentCadenceEmails.length}`,
             };
           },
-          syncDelta: async () => ({ messages: [], nextCursor: null }),
+          sync: async () => ({ messages: [], nextCursor: {} }),
         },
       },
       mailFrom: 'quotes@founder-e2e.example',
@@ -301,45 +463,54 @@ async function main() {
         standaloneToken: STATIC_TOKEN,
         defaultOrgId: ORG_ID,
       },
+    };
+
+    const { app } = createCrmApp({
+      ...appConfigBase,
+      repo: new CrmRepository(appPool),
     });
     currentFetch = app.fetch;
 
-    const httpCall = async (method, path, { body, bearer = STATIC_TOKEN, unauth = false, orgId = ORG_ID, extraHeaders } = {}) => {
-      const headers = { ...(extraHeaders ?? {}) };
-      if (!unauth) {
-        if (bearer) headers.authorization = `Bearer ${bearer}`;
-        if (orgId) headers['x-archway-org-id'] = orgId;
-        if (bearer === STATIC_TOKEN) {
-          headers['x-archway-actor-id'] = 'founder_operator';
-          headers['x-archway-role'] = 'admin';
+    const createHttpCaller =
+      (targetBaseUrl) =>
+      async (method, path, { body, bearer = STATIC_TOKEN, unauth = false, orgId = ORG_ID, extraHeaders } = {}) => {
+        const headers = { ...(extraHeaders ?? {}) };
+        if (!unauth) {
+          if (bearer) headers.authorization = `Bearer ${bearer}`;
+          if (orgId) headers['x-archway-org-id'] = orgId;
+          if (bearer === STATIC_TOKEN) {
+            headers['x-archway-actor-id'] = 'founder_operator';
+            headers['x-archway-role'] = 'admin';
+          }
         }
-      }
-      if (body !== undefined) {
-        headers['content-type'] = 'application/json';
-      }
-      const targetUrl = path.startsWith('http://') || path.startsWith('https://') ? path : `${baseUrl}${path}`;
-      const res = await fetch(targetUrl, {
-        method,
-        headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
-      });
-      const contentType = res.headers.get('content-type') ?? '';
-      if (contentType.includes('application/pdf')) {
-        return {
-          status: res.status,
-          headers: res.headers,
-          bytes: new Uint8Array(await res.arrayBuffer()),
-        };
-      }
-      const text = await res.text();
-      let json = null;
-      try {
-        json = text ? JSON.parse(text) : null;
-      } catch {
-        json = null;
-      }
-      return { status: res.status, headers: res.headers, json, text };
-    };
+        if (body !== undefined) {
+          headers['content-type'] = 'application/json';
+        }
+        const targetUrl = path.startsWith('http://') || path.startsWith('https://') ? path : `${targetBaseUrl}${path}`;
+        const res = await fetch(targetUrl, {
+          method,
+          headers,
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        const contentType = res.headers.get('content-type') ?? '';
+        if (contentType.includes('application/pdf')) {
+          return {
+            status: res.status,
+            headers: res.headers,
+            bytes: new Uint8Array(await res.arrayBuffer()),
+          };
+        }
+        const text = await res.text();
+        let json = null;
+        try {
+          json = text ? JSON.parse(text) : null;
+        } catch {
+          json = null;
+        }
+        return { status: res.status, headers: res.headers, json, text };
+      };
+
+    const httpCall = createHttpCaller(baseUrl);
 
     const runJourney = async (id, name, fn) => {
       const t0 = performance.now();
@@ -610,111 +781,132 @@ async function main() {
     });
 
     // -------------------------------------------------------------------------
-    // Journey 6: Gmail sync resilience (P0-4)
+    // Journey 6: Gmail sync resilience via HTTP POST /v1/mailboxes/:id/sync + PG18 (P0-4)
     // -------------------------------------------------------------------------
-    await runJourney(6, 'Gmail sync resilience (P0-4)', async () => {
-      let failMsg1 = true;
-      let failMsg3 = true;
-      const gmail = new GmailWorkspaceAdapter({
-        maxRetries: 2,
-        retryBaseDelayMs: 0,
-        now: () => new Date('2027-01-01T12:00:00.000Z'),
-        fetch: async (url) => {
-          const u = String(url);
-          const parsed = new URL(u);
-          if (u.includes('/users/me/history')) {
-            const start = parsed.searchParams.get('startHistoryId');
-            const pageToken = parsed.searchParams.get('pageToken');
-            if (start === '100' && !pageToken) {
-              return new Response(
-                JSON.stringify({
-                  historyId: '200',
-                  nextPageToken: 'p2',
-                  history: [{ messagesAdded: [{ message: { id: 'msg_1', threadId: 'thr_1' } }] }],
-                }),
-                { status: 200 },
-              );
-            }
-            if (start === '100' && pageToken === 'p2') {
-              return new Response(
-                JSON.stringify({
-                  historyId: '200',
-                  history: [{ messagesAdded: [{ message: { id: 'msg_2', threadId: 'thr_2' } }] }],
-                }),
-                { status: 200 },
-              );
-            }
-            if (start === '200' && !pageToken) {
-              return new Response(
-                JSON.stringify({
-                  historyId: '210',
-                  history: [{ messagesAdded: [{ message: { id: 'msg_3', threadId: 'thr_3' } }] }],
-                }),
-                { status: 200 },
-              );
-            }
-            if (start === '210' && !pageToken) {
-              return new Response(
-                JSON.stringify({
-                  historyId: '220',
-                  history: [{ messagesAdded: [{ message: { id: 'msg_4_live', threadId: 'thr_4' } }] }],
-                }),
-                { status: 200 },
-              );
-            }
-          }
-          if (u.includes('/users/me/messages/msg_1')) {
-            if (failMsg1) return new Response('Service Unavailable', { status: 503 });
-            return gmailDetailResponse({ id: 'msg_1', threadId: 'thr_1', from: 'ops@atlasprospect.example', subject: 'Page 1', snippet: 'Recovered msg 1' });
-          }
-          if (u.includes('/users/me/messages/msg_2')) {
-            return gmailDetailResponse({ id: 'msg_2', threadId: 'thr_2', from: 'buyer@atlasprospect.example', subject: 'Page 2 reply', snippet: 'Recovered msg 2' });
-          }
-          if (u.includes('/users/me/messages/msg_3')) {
-            if (failMsg3) return new Response('Service Unavailable', { status: 503 });
-            return gmailDetailResponse({ id: 'msg_3', threadId: 'thr_3', from: 'cfo@atlasprospect.example', subject: 'Pending drain', snippet: 'Recovered msg 3' });
-          }
-          if (u.includes('/users/me/messages/msg_4_live')) {
-            return gmailDetailResponse({ id: 'msg_4_live', threadId: 'thr_4', from: 'buyer@atlasprospect.example', subject: 'Live catch-up reply', snippet: 'Arrived during outage' });
-          }
-          return new Response('not found', { status: 404 });
+    await runJourney(6, 'Gmail sync resilience via HTTP + PG18 (P0-4)', async () => {
+      const readMailboxCursor = async (mailboxId) => {
+        const res = await withOrgReadQuery(
+          appPool,
+          ORG_ID,
+          `SELECT cursor_json FROM public.crm_mailboxes WHERE id = $1`,
+          [mailboxId],
+        );
+        assert.equal(res.rows.length, 1, 'Expected persisted Gmail mailbox row');
+        return res.rows[0].cursor_json ?? {};
+      };
+
+      const readSyncedExternalIds = async (mailboxId) => {
+        const res = await withOrgReadQuery(
+          appPool,
+          ORG_ID,
+          `SELECT external_message_id FROM public.crm_mailbox_sync_events WHERE mailbox_id = $1 ORDER BY external_message_id ASC`,
+          [mailboxId],
+        );
+        return res.rows.map((r) => r.external_message_id);
+      };
+
+      // Provision real Gmail mailbox via HTTP
+      const mbRes = await httpCall('POST', '/v1/mailboxes', {
+        body: {
+          email_address: 'founder-gmail@archway-e2e.example',
+          provider: 'gmail',
+          connect_binding_ref: 'connect:google-workspace/founder-e2e',
+          privacy_tier: 'full_content',
+          daily_send_cap: 50,
         },
       });
+      assert.equal(mbRes.status, 201, JSON.stringify(mbRes.json));
+      const gmailMailboxId = mbRes.json.mailbox.id;
+      const syncHeaders = { 'x-connect-access-token': 'tok_founder_gmail' };
 
-      // Phase A: historyId 100 -> 200 + nextPageToken=p2 + 503 on msg_1 holds historyId=100 (degraded)
-      const sync1 = await gmail.sync({ historyId: '100' }, { accessToken: 'tok_founder_gmail' });
-      assert.equal(sync1.messages.length, 0);
-      assert.equal(sync1.nextCursor.historyId, '100');
-      assert.equal(sync1.nextCursor.syncHealth, 'degraded');
-      assert.deepEqual(sync1.nextCursor.pendingMessageIds, ['msg_1']);
-      assert.equal(sync1.nextCursor.historyPageToken, 'p2');
-      assert.equal(sync1.nextCursor.pendingTargetHistoryId, '200');
+      // Initial seed sync sets persisted cursor_json.historyId = '100'
+      const seedSync = await httpCall('POST', `/v1/mailboxes/${gmailMailboxId}/sync`, {
+        extraHeaders: syncHeaders,
+        body: {},
+      });
+      assert.equal(seedSync.status, 200, JSON.stringify(seedSync.json));
+      const seedCursor = await readMailboxCursor(gmailMailboxId);
+      assert.equal(seedCursor.historyId, '100');
+      assert.equal(seedCursor.syncHealth, 'healthy');
 
-      // Phase B: Retry recovers both msg_1 and page p2 msg_2 and advances to historyId=200
-      failMsg1 = false;
-      const sync2 = await gmail.sync(sync1.nextCursor, { accessToken: 'tok_founder_gmail' });
-      assert.deepEqual(
-        sync2.messages.map((m) => m.externalMessageId),
-        ['msg_1', 'msg_2'],
-      );
-      assert.equal(sync2.nextCursor.historyId, '200');
-      assert.equal(sync2.nextCursor.syncHealth, 'healthy');
+      // Phase 1: 503 on msg_1 + nextPageToken='p2' holds historyId='100', marks degraded, preserves pendingMessageIds + historyPageToken
+      const phase1Sync = await httpCall('POST', `/v1/mailboxes/${gmailMailboxId}/sync`, {
+        extraHeaders: syncHeaders,
+        body: {},
+      });
+      assert.equal(phase1Sync.status, 200, JSON.stringify(phase1Sync.json));
+      assert.equal(phase1Sync.json.syncedCount, 0);
 
-      // Phase C: Pending drain triggers live catch-up before advancing historyId (200 -> 210 -> 220)
-      const sync3Degraded = await gmail.sync(sync2.nextCursor, { accessToken: 'tok_founder_gmail' });
-      assert.equal(sync3Degraded.nextCursor.historyId, '200');
-      assert.equal(sync3Degraded.nextCursor.syncHealth, 'degraded');
-      assert.deepEqual(sync3Degraded.nextCursor.pendingMessageIds, ['msg_3']);
+      const degradedCursor = await readMailboxCursor(gmailMailboxId);
+      assert.equal(degradedCursor.historyId, '100');
+      assert.equal(degradedCursor.syncHealth, 'degraded');
+      assert.deepEqual(degradedCursor.pendingMessageIds, ['msg_1']);
+      assert.equal(degradedCursor.historyPageToken, 'p2');
+      assert.equal(degradedCursor.pendingTargetHistoryId, '200');
+      assert.deepEqual(await readSyncedExternalIds(gmailMailboxId), []);
 
-      failMsg3 = false;
-      const sync4CatchUp = await gmail.sync(sync3Degraded.nextCursor, { accessToken: 'tok_founder_gmail' });
-      assert.deepEqual(
-        sync4CatchUp.messages.map((m) => m.externalMessageId),
-        ['msg_3', 'msg_4_live'],
-      );
-      assert.equal(sync4CatchUp.nextCursor.historyId, '220');
-      assert.equal(sync4CatchUp.nextCursor.syncHealth, 'healthy');
-      return 'held 100 on 503/p2, recovered msg_1+msg_2->200, drained msg_3+live catch-up->220';
+      // While mailbox is degraded in Postgres, advanceRepCadenceStep must defer with 0 outbound sends
+      const degradedEnroll = await httpCall('POST', '/v1/cadences/enroll', {
+        body: {
+          cadence_slug: 'founder_gmail_degraded_guard',
+          mailbox_id: gmailMailboxId,
+          person_id: state.activeBuyerPersonId,
+          steps: [{ delay_hours: 0, subject: 'Must defer while Gmail degraded', body_text: 'Deferred' }],
+        },
+      });
+      assert.equal(degradedEnroll.status, 201, JSON.stringify(degradedEnroll.json));
+      const degradedAdvance = await httpCall('POST', `/v1/cadences/${degradedEnroll.json.run.id}/advance`, {
+        body: {},
+      });
+      assert.equal(degradedAdvance.status, 200, JSON.stringify(degradedAdvance.json));
+      assert.equal(degradedAdvance.json.outcome, 'deferred_mailbox_unhealthy');
+      assert.equal(gmailSendAttempts, 0, 'Degraded Gmail mailbox must emit 0 outbound sends');
+
+      const cancelDeferred = await httpCall('POST', `/v1/cadences/${degradedEnroll.json.run.id}/cancel`, { body: {} });
+      assert.equal(cancelDeferred.status, 200, JSON.stringify(cancelDeferred.json));
+
+      // Phase 2a: Retry recovers msg_1 + page p2 msg_2 into crm_mailbox_sync_events, clears degraded, advances historyId -> '200'
+      gmailFailMsg1 = false;
+      const phase2aSync = await httpCall('POST', `/v1/mailboxes/${gmailMailboxId}/sync`, {
+        extraHeaders: syncHeaders,
+        body: {},
+      });
+      assert.equal(phase2aSync.status, 200, JSON.stringify(phase2aSync.json));
+      assert.equal(phase2aSync.json.syncedCount, 2);
+      assert.deepEqual(await readSyncedExternalIds(gmailMailboxId), ['msg_1', 'msg_2']);
+
+      const recoveredCursor = await readMailboxCursor(gmailMailboxId);
+      assert.equal(recoveredCursor.historyId, '200');
+      assert.equal(recoveredCursor.syncHealth, 'healthy');
+      assert.equal(recoveredCursor.pendingMessageIds, undefined);
+      assert.equal(recoveredCursor.historyPageToken, undefined);
+
+      // Phase 2b: Transient 503 on msg_3 holds historyId='200'; retry drains msg_3 + live catch-up msg_4_live -> '220'
+      const phase2bDegraded = await httpCall('POST', `/v1/mailboxes/${gmailMailboxId}/sync`, {
+        extraHeaders: syncHeaders,
+        body: {},
+      });
+      assert.equal(phase2bDegraded.status, 200, JSON.stringify(phase2bDegraded.json));
+      assert.equal(phase2bDegraded.json.syncedCount, 0);
+      const cursor2b = await readMailboxCursor(gmailMailboxId);
+      assert.equal(cursor2b.historyId, '200');
+      assert.equal(cursor2b.syncHealth, 'degraded');
+      assert.deepEqual(cursor2b.pendingMessageIds, ['msg_3']);
+
+      gmailFailMsg3 = false;
+      const phase2bCatchUp = await httpCall('POST', `/v1/mailboxes/${gmailMailboxId}/sync`, {
+        extraHeaders: syncHeaders,
+        body: {},
+      });
+      assert.equal(phase2bCatchUp.status, 200, JSON.stringify(phase2bCatchUp.json));
+      assert.equal(phase2bCatchUp.json.syncedCount, 2);
+      assert.deepEqual(await readSyncedExternalIds(gmailMailboxId), ['msg_1', 'msg_2', 'msg_3', 'msg_4_live']);
+
+      const finalCursor = await readMailboxCursor(gmailMailboxId);
+      assert.equal(finalCursor.historyId, '220');
+      assert.equal(finalCursor.syncHealth, 'healthy');
+      assert.equal(gmailSendAttempts, 0);
+      return 'HTTP /sync + PG18: held 100 + deferred_mailbox_unhealthy (0 sends), recovered 4 msgs -> healthy/220';
     });
 
     // -------------------------------------------------------------------------
@@ -1117,7 +1309,39 @@ async function main() {
       });
       assert.equal(consumedRes.status, 200);
       assert.equal(consumedRes.json.warrant.status, 'consumed');
-      return `${sc.actionId.slice(0, 20)}... -> /governance?warrant -> war_local_v1 -> closed_won + consumed`;
+
+      // Replaying the consumed single-use war_local_v1 token must fail closed with 403 INVALID_WARRANT
+      const replayRest = await httpCall('PATCH', `/v1/objects/deal/records/${dealId}`, {
+        bearer: adminToken,
+        extraHeaders: { 'x-archway-warrant': warrantToken },
+        body: { stage_slug: 'closed_won', status: 'won' },
+      });
+      assert.equal(replayRest.status, 403, JSON.stringify(replayRest.json));
+      assert.equal(replayRest.json.error.code, 'INVALID_WARRANT');
+
+      const replayMcp = await httpCall('POST', '/v1/mcp', {
+        bearer: agentKey,
+        body: {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: {
+            name: 'crm_advance_deal_stage',
+            arguments: {
+              deal_id: dealId,
+              stage_slug: 'closed_won',
+              patch: { status: 'won' },
+              warrant_token: warrantToken,
+            },
+          },
+        },
+      });
+      assert.equal(replayMcp.status, 200, JSON.stringify(replayMcp.json));
+      assert.equal(replayMcp.json.result.isError, true, 'Consumed warrant replay over MCP must fail');
+      const replayMcpErr = JSON.parse(replayMcp.json.result.content[0].text);
+      assert.equal(replayMcpErr.code, 'INVALID_WARRANT');
+
+      return `${sc.actionId.slice(0, 20)}... -> war_local_v1 -> closed_won + consumed + replay 403 INVALID_WARRANT`;
     });
 
     // -------------------------------------------------------------------------
@@ -1194,11 +1418,139 @@ async function main() {
       assert.deepEqual(mrrDescWalk.pageSizes, [50, 50, 50, 50, 5]);
       assert.equal(mrrDescWalk.rows.length, TOTAL);
       assert.equal(new Set(mrrDescWalk.rows.map((r) => r.id)).size, TOTAL);
+      const nonNullMrrRows = mrrDescWalk.rows.slice(0, 150);
+      for (let i = 0; i < nonNullMrrRows.length; i += 1) {
+        const val = nonNullMrrRows[i].values_json?.mrr_cents;
+        assert.equal(typeof val, 'number', `Expected non-null numeric mrr_cents at index ${i}, got ${String(val)}`);
+        if (i > 0) {
+          const prev = nonNullMrrRows[i - 1].values_json.mrr_cents;
+          assert.ok(val <= prev, `Expected non-increasing mrr_cents at index ${i}: ${val} > ${prev}`);
+        }
+      }
       for (const tailRow of mrrDescWalk.rows.slice(150)) {
         assert.equal(tailRow.values_json?.mrr_cents ?? null, null, 'NULLs must sort last');
       }
 
-      return '205 unique records across [50,50,50,50,5] pages (default & mrr_cents DESC NULLS LAST)';
+      return '205 unique records across [50,50,50,50,5] pages (non-increasing 0..149 & NULLS LAST 150..204)';
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 12: Full filtered CSV export + cross-restart durable PG idempotency (#69 & #72)
+    // -------------------------------------------------------------------------
+    await runJourney(12, 'Filtered CSV export + durable PG idempotency (#69 & #72)', async () => {
+      // Part A: CSV formula-injection neutralization + full & filtered export over HTTP
+      const formulaName = '=HYPERLINK("http://evil.example")';
+      const createFormula = await httpCall('POST', '/v1/objects/company/records', {
+        body: {
+          name: formulaName,
+          domain_norm: 'formula-inject.example',
+          industry: 'Security',
+        },
+      });
+      assert.equal(createFormula.status, 201, JSON.stringify(createFormula.json));
+
+      const countRes = await withOrgReadQuery(
+        appPool,
+        ORG_ID,
+        `SELECT COUNT(*)::int AS total FROM public.crm_companies WHERE archived_at IS NULL`,
+      );
+      const expectedCompanies = countRes.rows[0].total;
+      assert.ok(expectedCompanies >= 3, `Expected at least 3 companies, got ${expectedCompanies}`);
+
+      const fullCsvRes = await httpCall('POST', '/v1/objects/company/export.csv', { body: {} });
+      assert.equal(fullCsvRes.status, 200, fullCsvRes.text);
+      assert.match(fullCsvRes.headers.get('content-type') ?? '', /^text\/csv\b/i);
+      assert.equal(fullCsvRes.headers.get('x-export-truncated'), 'false');
+      assert.equal(Number(fullCsvRes.headers.get('x-export-row-count')), expectedCompanies);
+      assert.ok(
+        fullCsvRes.text.includes(`"'=HYPERLINK(""http://evil.example"")"`),
+        `Expected CSV formula neutralization with '= in export, got:\n${fullCsvRes.text}`,
+      );
+
+      const filteredCsvRes = await httpCall('POST', '/v1/objects/company/export.csv', {
+        body: {
+          filter: { op: 'eq', field: 'domain_norm', value: 'formula-inject.example' },
+        },
+      });
+      assert.equal(filteredCsvRes.status, 200, filteredCsvRes.text);
+      assert.equal(filteredCsvRes.headers.get('x-export-truncated'), 'false');
+      assert.equal(Number(filteredCsvRes.headers.get('x-export-row-count')), 1);
+      assert.ok(filteredCsvRes.text.includes(`"'=HYPERLINK(""http://evil.example"")"`));
+
+      // Part B: Cross-restart durable PG idempotency across a SECOND independent createCrmApp instance
+      let fetch2 = null;
+      httpServer2 = http.createServer(
+        getRequestListener((request, env) => {
+          if (!fetch2) return new Response('Initializing', { status: 503 });
+          return fetch2(request, env);
+        }),
+      );
+      await new Promise((resolve, reject) => {
+        httpServer2.once('error', reject);
+        httpServer2.listen(0, '127.0.0.1', resolve);
+      });
+      const addr2 = httpServer2.address();
+      if (!addr2 || typeof addr2 === 'string') {
+        throw new Error('Failed to bind second loopback HTTP port');
+      }
+      const baseUrl2 = `http://127.0.0.1:${addr2.port}`;
+      const events2 = new CapturingEvents();
+      const { app: app2 } = createCrmApp({
+        ...appConfigBase,
+        events: events2,
+        repo: new CrmRepository(appPool),
+        publicBaseUrl: baseUrl2,
+      });
+      fetch2 = app2.fetch;
+      const httpCall2 = createHttpCaller(baseUrl2);
+
+      const idemPayload = {
+        name: 'Idempotent Restart Corp',
+        domain_norm: 'idempotent-restart.example',
+        industry: 'Data Infrastructure',
+      };
+      const create1 = await httpCall('POST', '/v1/objects/company/records', {
+        extraHeaders: { 'Idempotency-Key': 'k_founder_1' },
+        body: idemPayload,
+      });
+      assert.equal(create1.status, 201, JSON.stringify(create1.json));
+      assert.equal(create1.headers.get('x-idempotency-key'), 'k_founder_1');
+      assert.equal(create1.headers.get('x-idempotent-replayed'), null);
+      const createdCompanyId = create1.json.record.id;
+      assert.ok(createdCompanyId);
+
+      // Independent Instance 2 replays the exact same company ID from Postgres 18 receipt storage
+      const replay2 = await httpCall2('POST', '/v1/objects/company/records', {
+        extraHeaders: { 'Idempotency-Key': 'k_founder_1' },
+        body: idemPayload,
+      });
+      assert.equal(replay2.status, 201, JSON.stringify(replay2.json));
+      assert.equal(replay2.headers.get('x-idempotent-replayed'), 'true');
+      assert.equal(replay2.json.record.id, createdCompanyId);
+
+      const dedupCount = await withOrgReadQuery(
+        appPool,
+        ORG_ID,
+        `SELECT COUNT(*)::int AS c FROM public.crm_companies WHERE domain_norm = 'idempotent-restart.example'`,
+      );
+      assert.equal(dedupCount.rows[0].c, 1, 'Idempotent replay must not insert a duplicate company');
+
+      // Instance 2 rejects a mismatched payload under the same Idempotency-Key with 409 IDEMPOTENCY_KEY_REUSED
+      const mismatch2 = await httpCall2('POST', '/v1/objects/company/records', {
+        extraHeaders: { 'Idempotency-Key': 'k_founder_1' },
+        body: {
+          name: 'Tampered Payload Corp',
+          domain_norm: 'tampered-payload.example',
+        },
+      });
+      assert.equal(mismatch2.status, 409, JSON.stringify(mismatch2.json));
+      assert.equal(mismatch2.json.error.code, 'IDEMPOTENCY_KEY_REUSED');
+
+      await events2.settleHooks();
+      await new Promise((resolve) => httpServer2.close(() => resolve()));
+      httpServer2 = undefined;
+
+      return `CSV=${expectedCompanies} rows (neutralized '=HYPERLINK); 2nd app replayed ${createdCompanyId.slice(0, 8)} + 409 mismatch`;
     });
 
     await events.settleHooks();
@@ -1216,24 +1568,9 @@ async function main() {
       process.exitCode = 1;
     }
   } finally {
-    if (prevDisableOutbound === undefined) delete process.env.CRM_DISABLE_AUTOMATED_OUTBOUND;
-    else process.env.CRM_DISABLE_AUTOMATED_OUTBOUND = prevDisableOutbound;
-    if (prevApolloKey === undefined) delete process.env.CRM_ENRICH_APOLLO_KEY;
-    else process.env.CRM_ENRICH_APOLLO_KEY = prevApolloKey;
-
-    await events?.settleHooks().catch(() => {});
-    if (httpServer) {
-      await new Promise((resolve) => httpServer.close(() => resolve()));
-    }
-    await appPool?.end().catch(() => {});
-    await adminPool?.end().catch(() => {});
-    if (serverPool) {
-      await serverPool.query(`DROP DATABASE IF EXISTS ${DB_NAME} WITH (FORCE)`).catch(() => {});
-      if (CREATED_TEMP_ROLE) {
-        await serverPool.query(`DROP ROLE IF EXISTS ${APP_ROLE}`).catch(() => {});
-      }
-      await serverPool.end().catch(() => {});
-    }
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
+    await cleanup();
   }
 }
 
