@@ -2885,6 +2885,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('assignee'),
     ],
     response: 'InboxEnvelope',
+    errors: ['422'],
   });
   route('patch', '/v1/inbox/threads/{threadKey}/state', {
     tags: ['Inbox & Sequences'],
@@ -3961,7 +3962,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   });
   route('get', '/v1/inbox/bootstrap', {
     tags: ['Inbox & Sequences'],
-    summary: 'Fetch inbox threads, email templates, cadences, mailboxes, people, deals, and sequence templates in one request',
+    summary: 'Fetch cursor-paginated inbox threads (with next_cursor), email templates, cadences, mailboxes, people, deals, and sequence templates in one request',
     response: 'InboxEnvelope',
   });
   route('get', '/v1/catalog/bootstrap', {

@@ -11379,7 +11379,18 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/inbox/threads', async (c) => {
     const actor = c.get('actor');
-    const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 50;
+    const rawLimit = c.req.query('limit');
+    let limit = 50;
+    if (rawLimit !== undefined && rawLimit !== '') {
+      if (!/^\d+$/.test(rawLimit)) {
+        throw new CrmDomainError(422, 'INVALID_LIMIT', 'limit must be an integer between 1 and 100');
+      }
+      const parsedLimit = Number(rawLimit);
+      if (!Number.isSafeInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+        throw new CrmDomainError(422, 'INVALID_LIMIT', 'limit must be an integer between 1 and 100');
+      }
+      limit = parsedLimit;
+    }
     const cursor = c.req.query('cursor') || undefined;
     const status = c.req.query('status') || undefined;
     const assignee = c.req.query('assignee') || undefined;
@@ -12438,12 +12449,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const policy = await resolveActorPolicy(actor);
     const canReadPeople = getObjectRule(policy, 'person').object_access.read;
     const canReadDeals = getObjectRule(policy, 'deal').object_access.read;
-    const [threads, support, peopleRes, dealsRes] = await Promise.all([
-      mcpRuntime.listInboxThreads(actor, { limit: 50 }).catch(() => []),
+    const [threadsPage, support, peopleRes, dealsRes] = await Promise.all([
+      workspace.listInboxThreadsPage(actor, { limit: 50 }).catch(() => ({ threads: [], next_cursor: null as string | null })),
       workspace.getInboxSupportBootstrap(actor).catch(() => null),
       canReadPeople ? cfg.repo.queryRecords(actor, 'person', { limit: 40 }).catch(() => ({ rows: [] })) : Promise.resolve({ rows: [] }),
       canReadDeals ? cfg.repo.queryRecords(actor, 'deal', { limit: 40 }).catch(() => ({ rows: [] })) : Promise.resolve({ rows: [] }),
     ]);
+    const threads = filterAndMaskInboxThreads(threadsPage.threads, policy, actor.actorId, actor.teamIds ?? []);
     const mailboxes = (support?.mailboxes ?? []).map((m) => serializeMailboxForActor(actor, m));
     const integrations = support
       ? {
@@ -12468,6 +12480,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({
       ok: true,
       threads,
+      next_cursor: threadsPage.next_cursor,
       templates: support?.templates ?? [],
       cadences: support?.cadences ?? [],
       mailboxes,

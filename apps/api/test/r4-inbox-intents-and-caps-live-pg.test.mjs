@@ -6,6 +6,7 @@ import {
   createCrmPool,
   CrmPhase2Repository,
   CrmRepository,
+  CrmWorkspaceRepository,
   getMailboxDailySendUsage,
   getOutboundMailIntent,
   markOutboundMailIntentUncertain,
@@ -856,6 +857,161 @@ describe(
         { mailboxId: simMailboxId, dailyCap: 1 },
       );
       assert.equal(simUsage.sendCount, 0, 'Simulated send must NOT consume live crm_mailbox_daily_sends quota');
+    });
+
+    it('P0-1 pagination hardening: GET /v1/inbox/bootstrap returns next_cursor across 55 threads and GET /v1/inbox/threads rejects malformed cursors and invalid limits with 422', async () => {
+      const pagOrgId = `org_r4_pag_${randomBytes(4).toString('hex')}`;
+      const pagHeaders = (extra = {}) => ({
+        authorization: `Bearer ${token}`,
+        'x-org-id': pagOrgId,
+        'content-type': 'application/json',
+        ...extra,
+      });
+
+      const repo = new CrmRepository(appPool);
+      const workspace = new CrmWorkspaceRepository(appPool);
+      const { app } = createCrmApp({
+        repo,
+        events: new FixtureEvents(),
+        mail: new SandboxMailTransport(),
+        mailFrom: 'quotes@archway-r4.example',
+        replyToDomain: 'inbound.archway-r4.example',
+        replySigningSecret: 'r4_p01_pag_reply_signing_secret_32_bytes_0005',
+        auth: { standaloneToken: token, defaultOrgId: pagOrgId },
+      });
+
+      const personRes = await app.fetch(
+        new Request('http://local/v1/objects/person/records', {
+          method: 'POST',
+          headers: pagHeaders(),
+          body: JSON.stringify({
+            first_name: 'Jordan',
+            last_name: 'Lee',
+            primary_email_norm: 'jordan-pag@example.org',
+          }),
+        }),
+      );
+      assert.equal(personRes.status, 201);
+
+      const mbRes = await app.fetch(
+        new Request('http://local/v1/mailboxes', {
+          method: 'POST',
+          headers: pagHeaders(),
+          body: JSON.stringify({
+            email_address: 'pag-rep@archway-r4.example',
+            provider: 'gmail',
+            connect_binding_ref: 'connect:google-workspace/pag-rep',
+            privacy_tier: 'full_content',
+            daily_send_cap: 50,
+          }),
+        }),
+      );
+      assert.equal(mbRes.status, 201);
+      const mailboxId = (await mbRes.json()).mailbox.id;
+
+      // Seed 55 distinct provider-threaded conversations across two sync calls
+      const baseMs = Date.parse('2027-02-01T00:00:00.000Z');
+      const allMessages = Array.from({ length: 55 }, (_, i) => {
+        const idx = String(i + 1).padStart(2, '0');
+        return {
+          external_message_id: `pag_ext_${idx}`,
+          thread_id: `pag_thr_${idx}`,
+          rfc_message_id: `<pag-${idx}@example.org>`,
+          direction: 'inbound',
+          from_email: 'jordan-pag@example.org',
+          to_emails: ['pag-rep@archway-r4.example'],
+          subject: `Pagination thread ${idx}`,
+          body_text: `Message body for conversation ${idx}`,
+          occurred_at: new Date(baseMs + i * 60_000).toISOString(),
+        };
+      });
+
+      for (const batch of [allMessages.slice(0, 30), allMessages.slice(30)]) {
+        const syncRes = await app.fetch(
+          new Request(`http://local/v1/mailboxes/${mailboxId}/sync`, {
+            method: 'POST',
+            headers: pagHeaders(),
+            body: JSON.stringify({ messages: batch }),
+          }),
+        );
+        assert.equal(syncRes.status, 200);
+        const syncJson = await syncRes.json();
+        assert.equal(syncJson.syncedCount, batch.length);
+      }
+
+      // 1. GET /v1/inbox/bootstrap returns first 50 threads and non-null next_cursor
+      const bootRes = await app.fetch(
+        new Request('http://local/v1/inbox/bootstrap', { headers: pagHeaders() }),
+      );
+      assert.equal(bootRes.status, 200);
+      const boot = await bootRes.json();
+      assert.equal(boot.ok, true);
+      assert.equal(boot.threads.length, 50);
+      assert.equal(typeof boot.next_cursor, 'string');
+      assert.ok(boot.next_cursor.length > 0, 'Expected non-empty next_cursor from /v1/inbox/bootstrap');
+
+      // Follow next_cursor from bootstrap to load remaining 5 threads via GET /v1/inbox/threads
+      const tailRes = await app.fetch(
+        new Request(`http://local/v1/inbox/threads?cursor=${encodeURIComponent(boot.next_cursor)}`, {
+          headers: pagHeaders(),
+        }),
+      );
+      assert.equal(tailRes.status, 200);
+      const tail = await tailRes.json();
+      assert.equal(tail.ok, true);
+      assert.equal(tail.threads.length, 5);
+      assert.equal(tail.next_cursor, null);
+
+      const combinedKeys = new Set([
+        ...boot.threads.map((t) => t.thread_key),
+        ...tail.threads.map((t) => t.thread_key),
+      ]);
+      assert.equal(combinedKeys.size, 55, 'Bootstrap + next_cursor tail must cover all 55 distinct threads without overlap');
+
+      // 2. Malformed / V8-only / invalid-calendar cursor timestamps ALWAYS return 422 INVALID_CURSOR (never 500)
+      const badOccurredAtValues = [
+        '1',
+        'foo 1',
+        '2027-02-30T00:00:00Z',
+        '2027-04-31 12:00:00+00',
+        '2027-01-01T25:00:00Z',
+        '2027-01-01T10:00:00+99:00',
+        '0000-01-01T00:00:00Z',
+      ];
+      for (const badOccurredAt of badOccurredAtValues) {
+        const badCursor = Buffer.from(
+          JSON.stringify({ occurred_at: badOccurredAt, thread_key: `mailbox:${mailboxId}:thread:pag_thr_01` }),
+          'utf8',
+        ).toString('base64url');
+        const res = await app.fetch(
+          new Request(`http://local/v1/inbox/threads?cursor=${encodeURIComponent(badCursor)}`, {
+            headers: pagHeaders(),
+          }),
+        );
+        assert.equal(res.status, 422, `Expected 422 for cursor occurred_at=${JSON.stringify(badOccurredAt)}, got ${res.status}`);
+        const body = await res.json();
+        assert.equal(body.error?.code, 'INVALID_CURSOR');
+      }
+
+      // 3. Invalid limit query params ALWAYS return 422 INVALID_LIMIT (never 500)
+      for (const badLimit of ['abc', '0', '-1', '-5', '1.5', 'NaN', '101']) {
+        const res = await app.fetch(
+          new Request(`http://local/v1/inbox/threads?limit=${encodeURIComponent(badLimit)}`, {
+            headers: pagHeaders(),
+          }),
+        );
+        assert.equal(res.status, 422, `Expected 422 for limit=${badLimit}, got ${res.status}`);
+        const body = await res.json();
+        assert.equal(body.error?.code, 'INVALID_LIMIT');
+      }
+
+      // Direct repo caller passing NaN / Infinity limit falls back safely without reaching PG LIMIT $3 with NaN
+      const repoPage = await workspace.listInboxThreadsPage(
+        { orgId: pagOrgId, actorId: 'rep_pag', actorKind: 'person', sourceKind: 'api', role: 'admin' },
+        { limit: Number.NaN },
+      );
+      assert.equal(repoPage.threads.length, 50);
+      assert.ok(repoPage.next_cursor);
     });
   },
 );

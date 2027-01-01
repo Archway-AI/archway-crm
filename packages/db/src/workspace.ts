@@ -246,6 +246,74 @@ export function generateFreeBusySlots(opts: {
   return out;
 }
 
+const INBOX_CURSOR_TIMESTAMPTZ_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}(?::?\d{2})?)$/;
+
+function isValidIsoOrPgTimestamptz(value: string): boolean {
+  const match = INBOX_CURSOR_TIMESTAMPTZ_RE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const tz = match[8];
+  if (
+    !tz ||
+    year < 1 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return false;
+  }
+  if (tz !== 'Z') {
+    const tzHour = Number(tz.slice(1, 3));
+    const tzMin = tz.length > 3 ? Number(tz.slice(-2)) : 0;
+    if (tzHour > 15 || tzMin > 59) return false;
+  }
+  const cal = new Date(0);
+  cal.setUTCFullYear(year, month - 1, day);
+  if (
+    cal.getUTCFullYear() !== year ||
+    cal.getUTCMonth() !== month - 1 ||
+    cal.getUTCDate() !== day
+  ) {
+    return false;
+  }
+  return !Number.isNaN(Date.parse(value));
+}
+
+export function decodeInboxThreadCursor(raw: string): { occurredAt: string; threadKey: string } {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1024) {
+    throw new CrmDomainError(422, 'INVALID_CURSOR', 'Invalid inbox thread pagination cursor');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(trimmed, 'base64url').toString('utf8'));
+  } catch {
+    throw new CrmDomainError(422, 'INVALID_CURSOR', 'Invalid inbox thread pagination cursor');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new CrmDomainError(422, 'INVALID_CURSOR', 'Invalid inbox thread pagination cursor');
+  }
+  const { occurred_at, thread_key } = parsed as { occurred_at?: unknown; thread_key?: unknown };
+  if (typeof occurred_at !== 'string' || typeof thread_key !== 'string') {
+    throw new CrmDomainError(422, 'INVALID_CURSOR', 'Invalid inbox thread pagination cursor');
+  }
+  const threadKey = thread_key.trim();
+  if (!isValidIsoOrPgTimestamptz(occurred_at) || !threadKey || threadKey.length > 512) {
+    throw new CrmDomainError(422, 'INVALID_CURSOR', 'Invalid inbox thread pagination cursor');
+  }
+  return { occurredAt: occurred_at, threadKey };
+}
+
 export class CrmWorkspaceRepository {
   constructor(private readonly pool: Pool) {}
 
@@ -734,30 +802,15 @@ export class CrmWorkspaceRepository {
     }>;
     next_cursor: string | null;
   }> {
-    const limit = Math.min(Math.max(Math.trunc(opts.limit ?? 50), 1), 100);
+    const rawLimit =
+      typeof opts.limit === 'number' && Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 50;
+    const limit = Math.min(Math.max(rawLimit, 1), 100);
     let cursorOccurredAt: string | null = null;
     let cursorThreadKey: string | null = null;
     if (opts.cursor && opts.cursor.trim()) {
-      try {
-        const decoded = JSON.parse(Buffer.from(opts.cursor.trim(), 'base64url').toString('utf8')) as {
-          occurred_at?: unknown;
-          thread_key?: unknown;
-        };
-        if (
-          typeof decoded.occurred_at !== 'string' ||
-          !decoded.occurred_at.trim() ||
-          Number.isNaN(Date.parse(decoded.occurred_at)) ||
-          typeof decoded.thread_key !== 'string' ||
-          !decoded.thread_key.trim() ||
-          decoded.thread_key.length > 512
-        ) {
-          throw new Error('Malformed cursor payload');
-        }
-        cursorOccurredAt = decoded.occurred_at.trim();
-        cursorThreadKey = decoded.thread_key.trim();
-      } catch {
-        throw new CrmDomainError(422, 'INVALID_CURSOR', 'Invalid inbox thread pagination cursor');
-      }
+      const decoded = decodeInboxThreadCursor(opts.cursor);
+      cursorOccurredAt = decoded.occurredAt;
+      cursorThreadKey = decoded.threadKey;
     }
     const statusFilter =
       opts.status && opts.status !== 'all' && ['open', 'snoozed', 'closed'].includes(opts.status)
