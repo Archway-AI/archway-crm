@@ -28,6 +28,7 @@ type ApiVariables = {
 export const EXPORT_PAGE_SIZE = 200;
 export const DEFAULT_MAX_EXPORT_ROWS = 10_000;
 export const MAX_EXPORT_ROWS_CAP = 50_000;
+export const MAX_EXPORT_BYTES = 25 * 1024 * 1024;
 const MAX_SCAN_PAGES = 1_000;
 
 const FIELD_SLUG_RE = /^[a-z][a-z0-9_]{0,62}$/;
@@ -360,7 +361,18 @@ function readRowExportValue(slug: string, row: Record<string, unknown>, col: Exp
   return undefined;
 }
 
-function formatExportCellValue(value: unknown, col: ExportColumnSpec): string {
+function formatLocalDateYmd(date: Date): string {
+  const year = String(date.getFullYear()).padStart(4, '0');
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function formatExportCellValue(
+  value: unknown,
+  col: ExportColumnSpec,
+  dateOnlyFields?: ReadonlySet<string>,
+): string {
   if (value === null || value === undefined || value === '') return '';
   if (col.money) {
     const cents = Number(value);
@@ -368,9 +380,9 @@ function formatExportCellValue(value: unknown, col: ExportColumnSpec): string {
       return (cents / 100).toFixed(2);
     }
   }
+  const isDateOnly = col.fieldSlug === 'close_date' || (dateOnlyFields?.has(col.fieldSlug) ?? false);
   if (value instanceof Date) {
-    const iso = value.toISOString();
-    return col.fieldSlug === 'close_date' ? iso.slice(0, 10) : iso;
+    return isDateOnly ? formatLocalDateYmd(value) : value.toISOString();
   }
   if (typeof value === 'number') {
     return Number.isFinite(value) ? String(value) : '';
@@ -382,28 +394,40 @@ function formatExportCellValue(value: unknown, col: ExportColumnSpec): string {
     return neutralizeExportCsvCell(JSON.stringify(value));
   }
   const text = String(value);
-  return neutralizeExportCsvCell(col.fieldSlug === 'close_date' ? text.replace(/T.*$/, '') : text);
+  if (isDateOnly) {
+    return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : neutralizeExportCsvCell(text.replace(/T.*$/, ''));
+  }
+  return neutralizeExportCsvCell(text);
 }
 
 function normalizeNextCursor(
   cursor: CursorSpec | null,
   sort: SortSpec | null,
+  dateOnlyFields: ReadonlySet<string>,
   customNumericFields: ReadonlySet<string>,
 ): CursorSpec | null {
-  if (!cursor) return null;
-  let sv = cursor.sort_value;
-  if (sv === null || sv === undefined) return null;
+  if (!cursor || !cursor.record_id) return null;
+  let sv: unknown = cursor.sort_value === undefined ? null : cursor.sort_value;
   if (sv instanceof Date) {
-    sv = sv.toISOString();
+    sv = sort && dateOnlyFields.has(sort.field) ? formatLocalDateYmd(sv) : sv.toISOString();
   } else if (
     sort &&
     (NUMERIC_CORE_FIELDS.has(sort.field) || customNumericFields.has(sort.field)) &&
     typeof sv === 'string'
   ) {
-    const num = Number(sv);
-    if (Number.isFinite(num)) sv = num;
+    const trimmed = sv.trim();
+    if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (
+        Number.isFinite(num) &&
+        ((!trimmed.includes('.') && Number.isSafeInteger(num)) ||
+          (trimmed.includes('.') && trimmed.length <= 15 && Number(num.toString()) === num))
+      ) {
+        sv = num;
+      }
+    }
   }
-  return { sort_value: sv, record_id: cursor.record_id };
+  return { sort_value: sv, record_id: String(cursor.record_id) };
 }
 
 function combineAndFilters(filters: readonly FilterNode[]): FilterNode | null {
@@ -415,6 +439,7 @@ function combineAndFilters(filters: readonly FilterNode[]): FilterNode | null {
 export interface CsvExportRouteDeps {
   repo: CrmRepository;
   resolveActorPolicy: (actor: ActorContext) => Promise<EffectiveRolePolicy>;
+  maxExportBytes?: number;
 }
 
 export function registerCsvExportRoutes(
@@ -448,6 +473,10 @@ export function registerCsvExportRoutes(
         .filter((f) => f.field_type === 'number' || f.field_type === 'money')
         .map((f) => f.slug),
     );
+    const dateOnlyFields = new Set<string>([
+      'close_date',
+      ...customFields.filter((f) => f.field_type === 'date').map((f) => f.slug),
+    ]);
     const isCustomObject = !Object.hasOwn(DEFAULT_COLUMNS_BY_OBJECT, slug);
 
     // Compile optional search query through deterministic NL -> FilterNode compiler (never raw SQL).
@@ -508,17 +537,21 @@ export function registerCsvExportRoutes(
     const kernelFilter = combineAndFilters(kernelFilterParts);
 
     // Default to core UUIDv7 `id DESC` when no explicit sort is requested: preserves
-    // reverse-chronological order, avoids JS Date microsecond truncation on bulk-inserted
-    // timestamptz values, and works uniformly on both standard and custom objects.
+    // reverse-chronological order and works uniformly on both standard and custom objects.
     const querySort: SortSpec = effectiveSort ?? { field: 'id', dir: 'desc' };
 
+    // Collect bounded UTF-8 page chunks before returning so X-Export-Row-Count and
+    // X-Export-Truncated response headers are exact, bounded by maxRows, maxExportBytes,
+    // and MAX_SCAN_PAGES, then deliver the buffered chunks lazily via ReadableStream.
+    const maxExportBytes = deps.maxExportBytes ?? MAX_EXPORT_BYTES;
+    const signal = c.req.raw.signal;
     const encoder = new TextEncoder();
     const headerLine = visibleColumns
       .map((col) => quoteExportCsvCell(neutralizeExportCsvCell(col.label)))
       .join(',');
-    const chunks: Uint8Array[] = [
-      encoder.encode(`${req.bom ? '\uFEFF' : ''}${headerLine}`),
-    ];
+    const headerBytes = encoder.encode(`${req.bom ? '\uFEFF' : ''}${headerLine}`);
+    const chunks: Uint8Array[] = [headerBytes];
+    let totalBytes = headerBytes.byteLength;
 
     let cursor: CursorSpec | null = null;
     let lastCursorKey: string | null = null;
@@ -528,6 +561,9 @@ export function registerCsvExportRoutes(
     let pagesScanned = 0;
 
     while (pagesScanned < MAX_SCAN_PAGES) {
+      if (signal?.aborted) {
+        return new Response(null, { status: 499 });
+      }
       pagesScanned += 1;
       const out = await deps.repo.queryRecords(actor, slug, {
         filter: kernelFilter,
@@ -535,6 +571,9 @@ export function registerCsvExportRoutes(
         cursor,
         limit: EXPORT_PAGE_SIZE,
       });
+      if (signal?.aborted) {
+        return new Response(null, { status: 499 });
+      }
 
       const scopedRows = out.rows.filter((row) => {
         const rowId = row.id !== undefined && row.id !== null ? String(row.id) : '';
@@ -557,25 +596,37 @@ export function registerCsvExportRoutes(
         if (pageSlice.length > 0) {
           const batchLines: string[] = [];
           for (const rawRow of pageSlice) {
+            const maskedRow = applyReadFieldMask(rawRow, policy, slug);
+            const line = visibleColumns
+              .map((col) =>
+                quoteExportCsvCell(
+                  formatExportCellValue(readRowExportValue(slug, maskedRow, col), col, dateOnlyFields),
+                ),
+              )
+              .join(',');
+            const lineByteLength = Buffer.byteLength(line, 'utf8') + 2; // leading \r\n
+            if (totalBytes + lineByteLength > maxExportBytes) {
+              truncated = true;
+              break;
+            }
+            totalBytes += lineByteLength;
             if (rawRow.id !== undefined && rawRow.id !== null) {
               seenIds.add(String(rawRow.id));
             }
-            const maskedRow = applyReadFieldMask(rawRow, policy, slug);
-            const line = visibleColumns
-              .map((col) => quoteExportCsvCell(formatExportCellValue(readRowExportValue(slug, maskedRow, col), col)))
-              .join(',');
             batchLines.push(line);
           }
-          chunks.push(encoder.encode(`\r\n${batchLines.join('\r\n')}`));
-          exportedCount += pageSlice.length;
+          if (batchLines.length > 0) {
+            chunks.push(encoder.encode(`\r\n${batchLines.join('\r\n')}`));
+            exportedCount += batchLines.length;
+          }
         }
 
         if (truncated) break;
       }
 
-      const nextCursor = normalizeNextCursor(out.nextCursor, querySort, customNumericFields);
+      const nextCursor = normalizeNextCursor(out.nextCursor, querySort, dateOnlyFields, customNumericFields);
       if (!nextCursor) break;
-      const nextKey = `${String(nextCursor.sort_value)}::${nextCursor.record_id}`;
+      const nextKey = JSON.stringify([nextCursor.sort_value, nextCursor.record_id]);
       if (nextKey === lastCursorKey) break;
       lastCursorKey = nextKey;
       cursor = nextCursor;

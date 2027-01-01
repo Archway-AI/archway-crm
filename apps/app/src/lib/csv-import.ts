@@ -557,11 +557,37 @@ function escapeCsvCell(val: string): string {
   return val;
 }
 
+function unwrapFirstJsonArrayItem(raw: string): string {
+  if (!raw.startsWith('[') || !raw.endsWith(']')) return raw;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return raw;
+    for (const item of parsed) {
+      if (typeof item === 'string' && item.trim().length > 0) {
+        return item.trim();
+      }
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        for (const key of ['domain', 'email_address', 'email', 'value']) {
+          if (typeof rec[key] === 'string' && rec[key].trim().length > 0) {
+            return rec[key].trim();
+          }
+        }
+      }
+    }
+    return '';
+  } catch {
+    return raw;
+  }
+}
+
 export function normalizeCellValue(targetField: string, raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   if (targetField === 'domain_norm') {
-    const firstToken = trimmed.split(/[;,|\s]+/).find((token) => token.trim().length > 0) ?? trimmed;
+    const unwrapped = unwrapFirstJsonArrayItem(trimmed);
+    if (!unwrapped) return '';
+    const firstToken = unwrapped.split(/[;,|\s]+/).find((token) => token.trim().length > 0) ?? unwrapped;
     return firstToken
       .toLowerCase()
       .replace(/^https?:\/\//, '')
@@ -569,7 +595,9 @@ export function normalizeCellValue(targetField: string, raw: string): string {
       .split(/[/?#]/)[0]!;
   }
   if (targetField === 'primary_email_norm') {
-    const firstSegment = trimmed.split(/[;,|]+/).find((seg) => seg.trim().length > 0) ?? trimmed;
+    const unwrapped = unwrapFirstJsonArrayItem(trimmed);
+    if (!unwrapped) return '';
+    const firstSegment = unwrapped.split(/[;,|]+/).find((seg) => seg.trim().length > 0) ?? unwrapped;
     const angleMatch = firstSegment.match(/<\s*([^>\s]+@[^>\s]+)\s*>/);
     const candidate = angleMatch ? angleMatch[1]! : firstSegment.trim();
     return candidate.toLowerCase();

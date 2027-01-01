@@ -85,6 +85,12 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
 
     assert.equal(normalizeCellValue('domain_norm', 'https://www.acme.io/about; acme.com'), 'acme.io');
     assert.equal(normalizeCellValue('primary_email_norm', 'Ada Lovelace <ADA@ACME.IO>; other@acme.io'), 'ada@acme.io');
+    assert.equal(normalizeCellValue('domain_norm', '["acme.io", "acme.com"]'), 'acme.io');
+    assert.equal(normalizeCellValue('domain_norm', '["https://www.acme.io/pricing", "acme.com"]'), 'acme.io');
+    assert.equal(normalizeCellValue('primary_email_norm', '["ada@acme.io", "bob@acme.io"]'), 'ada@acme.io');
+    assert.equal(normalizeCellValue('primary_email_norm', '["Ada Lovelace <ADA@ACME.IO>", "bob@acme.io"]'), 'ada@acme.io');
+    assert.equal(normalizeCellValue('domain_norm', '[]'), '');
+    assert.equal(normalizeCellValue('primary_email_norm', '[]'), '');
   });
 
   it('auto-maps Apollo company and person CSV headers without confusing Company Linkedin Url for person linkedin_url', () => {

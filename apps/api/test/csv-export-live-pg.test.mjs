@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, describe, it } from 'node:test';
+import { Hono } from 'hono';
 import { applyCrmMigrations, createCrmPool, CrmRepository } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
-import { parseCsvRecords } from '@archwayai/crm-contracts';
+import { parseCsvRecords, resolveEffectiveRolePolicy } from '@archwayai/crm-contracts';
 import { createCrmApp } from '../dist/index.js';
-import { neutralizeExportCsvCell, quoteExportCsvCell } from '../dist/routes-export.js';
+import {
+  formatExportCellValue,
+  neutralizeExportCsvCell,
+  quoteExportCsvCell,
+  registerCsvExportRoutes,
+} from '../dist/routes-export.js';
 
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
 const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
@@ -75,6 +81,102 @@ describe('CSV export formula neutralization & quoting unit checks', () => {
     assert.equal(neutralizeExportCsvCell('Acme Corp'), 'Acme Corp');
     assert.equal(neutralizeExportCsvCell('maya@acme.example'), 'maya@acme.example');
     assert.equal(quoteExportCsvCell('Acme, "Global" Inc.'), '"Acme, ""Global"" Inc."');
+  });
+
+  it('formats date-only columns using local calendar YYYY-MM-DD without UTC offset shift', () => {
+    const closeDateCol = { key: 'close_date', fieldSlug: 'close_date', label: 'close_date', money: false };
+    const customDateCol = { key: 'custom:renewal_date', fieldSlug: 'renewal_date', label: 'renewal_date', money: false };
+    const dateOnlyFields = new Set(['close_date', 'renewal_date']);
+
+    // Local midnight (as node-postgres constructs DATE OID 1082 values) and late-night local time
+    assert.equal(formatExportCellValue(new Date(2026, 5, 15, 0, 0, 0), closeDateCol, dateOnlyFields), '2026-06-15');
+    assert.equal(formatExportCellValue(new Date(2026, 5, 15, 23, 45, 0), closeDateCol, dateOnlyFields), '2026-06-15');
+    assert.equal(formatExportCellValue(new Date(2026, 0, 1, 0, 0, 0), customDateCol, dateOnlyFields), '2026-01-01');
+    // Plain YYYY-MM-DD string passthrough
+    assert.equal(formatExportCellValue('2026-06-15', closeDateCol, dateOnlyFields), '2026-06-15');
+    assert.equal(formatExportCellValue('2026-06-15T00:00:00.000Z', closeDateCol, dateOnlyFields), '2026-06-15');
+  });
+
+  it('stops scanning pages immediately when the client disconnects via AbortSignal', async () => {
+    const ac = new AbortController();
+    let queryCalls = 0;
+    const unitApp = new Hono();
+    unitApp.use('*', async (c, next) => {
+      c.set('actor', { orgId: ORG_A, actorId: 'admin_ops', actorKind: 'person', sourceKind: 'api', role: 'admin' });
+      await next();
+    });
+    registerCsvExportRoutes(unitApp, {
+      repo: {
+        getMetadata: async () => ({ objects: [] }),
+        queryRecords: async () => {
+          queryCalls += 1;
+          ac.abort();
+          return {
+            rows: [{ id: '01944444-1111-7222-8333-000000000001', name: 'Row 1' }],
+            nextCursor: { sort_value: null, record_id: '01944444-1111-7222-8333-000000000001' },
+            sql: '',
+          };
+        },
+      },
+      resolveActorPolicy: async (actor) => resolveEffectiveRolePolicy([], actor.actorId, actor.role),
+    });
+
+    const res = await unitApp.fetch(
+      new Request('http://local/v1/objects/company/export.csv', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ columns: ['name'] }),
+        signal: ac.signal,
+      }),
+    );
+    assert.equal(res.status, 499);
+    assert.equal(queryCalls, 1, 'must stop scanning immediately after client abort');
+  });
+
+  it('enforces maxExportBytes ceiling cleanly at row boundary with X-Export-Truncated: true', async () => {
+    let queryCalls = 0;
+    const unitApp = new Hono();
+    unitApp.use('*', async (c, next) => {
+      c.set('actor', { orgId: ORG_A, actorId: 'admin_ops', actorKind: 'person', sourceKind: 'api', role: 'admin' });
+      await next();
+    });
+    registerCsvExportRoutes(unitApp, {
+      maxExportBytes: 90,
+      repo: {
+        getMetadata: async () => ({ objects: [] }),
+        queryRecords: async () => {
+          queryCalls += 1;
+          return {
+            rows: [
+              { id: '01944444-1111-7222-8333-000000000001', name: 'Alpha Company 00000000000000001' },
+              { id: '01944444-1111-7222-8333-000000000002', name: 'Beta  Company 00000000000000002' },
+              { id: '01944444-1111-7222-8333-000000000003', name: 'Gamma Company 00000000000000003' },
+            ],
+            nextCursor: { sort_value: '01944444-1111-7222-8333-000000000003', record_id: '01944444-1111-7222-8333-000000000003' },
+            sql: '',
+          };
+        },
+      },
+      resolveActorPolicy: async (actor) => resolveEffectiveRolePolicy([], actor.actorId, actor.role),
+    });
+
+    const res = await unitApp.fetch(
+      new Request('http://local/v1/objects/company/export.csv', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ columns: ['name'] }),
+      }),
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-export-truncated'), 'true');
+    assert.equal(res.headers.get('x-export-row-count'), '2');
+    assert.equal(queryCalls, 1, 'must stop scanning once byte cap is hit');
+    const body = await res.text();
+    assert.ok(Buffer.byteLength(body, 'utf8') <= 90, `body bytes ${Buffer.byteLength(body, 'utf8')} must stay <= 90`);
+    const rows = parseRfc4180Rows(body);
+    assert.equal(rows.length, 3, 'header + 2 complete rows without partial row corruption');
+    assert.equal(rows[1][0], 'Alpha Company 00000000000000001');
+    assert.equal(rows[2][0], 'Beta  Company 00000000000000002');
   });
 });
 
@@ -206,6 +308,41 @@ describe('Server-side streaming CSV export (Live PG18 + FORCE RLS)', { skip: !AD
         lifecycle_stage: 'prospect',
       });
       assert.equal(createRes.status, 201);
+    }
+
+    // Seed 230 NullableSortAudit companies (25 with non-null arr_cents, 205 with NULL arr_cents)
+    // owned by rep_bob so rep_alice owned-scope count (130) stays unaffected.
+    const nullableLines = ['name,domain_norm,industry,arr_cents,owner_id,lifecycle_stage'];
+    for (let i = 1; i <= 25; i += 1) {
+      nullableLines.push(
+        `Nullable NonNull Co ${String(i).padStart(3, '0')},nullsort-nonnull-${i}.example,NullableSortAudit,${i * 100_000},rep_bob,prospect`,
+      );
+    }
+    for (let i = 1; i <= 205; i += 1) {
+      nullableLines.push(
+        `Nullable Null Co ${String(i).padStart(3, '0')},nullsort-null-${i}.example,NullableSortAudit,,rep_bob,prospect`,
+      );
+    }
+    const nullableBulkRes = await fetchApi('POST', '/v1/bulk/csv/chunked', {
+      object_slug: 'company',
+      unique_field: 'domain_norm',
+      csv_text: nullableLines.join('\n'),
+      chunk_size: 250,
+    });
+    assert.ok(
+      nullableBulkRes.status === 200 || nullableBulkRes.status === 201,
+      `nullable bulk failed (${nullableBulkRes.status}): ${await nullableBulkRes.clone().text()}`,
+    );
+    assert.equal((await nullableBulkRes.json()).processedRows, 230);
+
+    // Seed 3 deals with explicit and null DATE close_date values to verify YYYY-MM-DD formatting and NULLS LAST sort
+    for (const deal of [
+      { title: 'Deal June', pipeline_slug: 'wholesale-new-business', stage_slug: 'discovery', amount_cents: 500_000, close_date: '2026-06-15', owner_id: 'rep_bob' },
+      { title: 'Deal Dec', pipeline_slug: 'wholesale-new-business', stage_slug: 'discovery', amount_cents: 900_000, close_date: '2026-12-31', owner_id: 'rep_bob' },
+      { title: 'Deal Undated', pipeline_slug: 'wholesale-new-business', stage_slug: 'discovery', amount_cents: 100_000, owner_id: 'rep_bob' },
+    ]) {
+      const dRes = await fetchApi('POST', '/v1/objects/deal/records', deal);
+      assert.equal(dRes.status, 201, `deal seed failed: ${await dRes.clone().text()}`);
     }
 
     // Seed 2 custom object records (wholesale_contract) to verify custom values_json export + money formatting
@@ -464,6 +601,63 @@ describe('Server-side streaming CSV export (Live PG18 + FORCE RLS)', { skip: !AD
     assert.deepEqual(rows, [
       ['Contract', 'Code', 'ACV', 'Owner'],
       ['WC-Northstar', 'WC-101', '2500.00', 'rep_alice'],
+    ]);
+  });
+
+  it('paginates all 230 companies sorted by nullable arr_cents (25 non-null + 205 null) in both desc and asc order with zero duplicates', async () => {
+    for (const dir of ['desc', 'asc']) {
+      const res = await fetchApi('POST', '/v1/objects/company/export.csv', {
+        filter: { op: 'eq', field: 'industry', value: 'NullableSortAudit' },
+        sort: { field: 'arr_cents', dir },
+        columns: ['name', 'domain_norm', 'arr_cents'],
+      });
+      assert.equal(res.status, 200, `dir=${dir} expected 200`);
+      assert.equal(res.headers.get('x-export-row-count'), '230', `dir=${dir} must export all 230 rows`);
+      assert.equal(res.headers.get('x-export-truncated'), 'false', `dir=${dir} must not truncate`);
+
+      const rows = parseRfc4180Rows(await res.text());
+      assert.deepEqual(rows[0], ['name', 'domain_norm', 'arr_cents']);
+      const dataRows = rows.slice(1);
+      assert.equal(dataRows.length, 230, `dir=${dir} CSV must contain all 230 data rows`);
+
+      const seenDomains = new Set(dataRows.map((r) => r[1]));
+      assert.equal(seenDomains.size, 230, `dir=${dir} must have zero duplicate domains`);
+
+      const nonNullSlice = dataRows.slice(0, 25);
+      const nullSlice = dataRows.slice(25);
+      assert.equal(nonNullSlice.length, 25);
+      assert.equal(nullSlice.length, 205);
+
+      const expectedAmounts = Array.from({ length: 25 }, (_, idx) => {
+        const n = dir === 'desc' ? 25 - idx : idx + 1;
+        return (n * 1000).toFixed(2);
+      });
+      assert.deepEqual(
+        nonNullSlice.map((r) => r[2]),
+        expectedAmounts,
+        `dir=${dir} non-null arr_cents rows must come first in ${dir} order`,
+      );
+      assert.ok(
+        nullSlice.every((r) => r[2] === '' && r[1].startsWith('nullsort-null-')),
+        `dir=${dir} all 205 null arr_cents rows must trail after NULLS LAST`,
+      );
+    }
+  });
+
+  it('exports deal DATE close_date values as exact YYYY-MM-DD with NULLS LAST sorting', async () => {
+    const res = await fetchApi('POST', '/v1/objects/deal/export.csv', {
+      sort: { field: 'close_date', dir: 'asc' },
+      columns: ['title', 'close_date'],
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-export-row-count'), '3');
+    assert.equal(res.headers.get('x-export-truncated'), 'false');
+    const rows = parseRfc4180Rows(await res.text());
+    assert.deepEqual(rows, [
+      ['title', 'close_date'],
+      ['Deal June', '2026-06-15'],
+      ['Deal Dec', '2026-12-31'],
+      ['Deal Undated', ''],
     ]);
   });
 
