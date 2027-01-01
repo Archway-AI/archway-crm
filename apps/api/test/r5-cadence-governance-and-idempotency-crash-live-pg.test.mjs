@@ -61,17 +61,20 @@ describe(
       const appPassword = `pw_${randomBytes(16).toString('hex')}`;
 
       serverPool = createCrmPool(ADMIN_URL, { max: 2, pipeline: false });
+      serverPool.on('error', () => {});
       await serverPool.query(`CREATE DATABASE ${testDbName}`);
 
       const testAdminUrl = new URL(ADMIN_URL);
       testAdminUrl.pathname = `/${testDbName}`;
       adminPool = createCrmPool(testAdminUrl.toString(), { max: 4, pipeline: false });
+      adminPool.on('error', () => {});
       await applyCrmMigrations(adminPool, { appRole, appPassword });
 
       const testAppUrl = new URL(testAdminUrl.toString());
       testAppUrl.username = appRole;
       testAppUrl.password = appPassword;
       appPool = createCrmPool(testAppUrl.toString(), { max: 12 });
+      appPool.on('error', () => {});
     });
 
     afterEach(async () => {
@@ -97,7 +100,9 @@ describe(
     });
 
     async function setupWorkspace(orgId, opts = {}) {
-      const repo = new CrmRepository(appPool);
+      const events = new FixtureEvents();
+      activeEventBuses.push(events);
+      const repo = new CrmRepository(appPool, events);
       if (opts.wrapRepo) {
         opts.wrapRepo(repo);
       }
@@ -133,8 +138,6 @@ describe(
         },
       };
 
-      const events = new FixtureEvents();
-      activeEventBuses.push(events);
       const { app } = createCrmApp({
         repo,
         mail: opts.useLiveTransactionalMail ? liveMailTransport : new SandboxMailTransport(),
