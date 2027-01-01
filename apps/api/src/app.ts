@@ -3278,7 +3278,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       paths?: Record<string, Record<string, { summary?: string; tags?: string[] }>>;
     };
     const openapi = JSON.stringify(specObj);
-    const card = JSON.stringify(buildAgentCard(origin, appBaseUrl));
+    const card = JSON.stringify(buildAgentCard(origin, cfg.appBaseUrl));
     const llms = buildLlmsTxt(origin);
     const llmsFull = buildLlmsFullTxt(origin, CRM_MCP_TOOLS, specObj.paths ?? {});
     const tag = (body: string) => `"${createHash('sha256').update(body).digest('hex').slice(0, 16)}"`;
@@ -3344,7 +3344,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/llms-full.txt', (c) =>
     sendCachedDiscovery(c.req.url, c.req.raw.headers, 'llmsFull', 'text/markdown; charset=utf-8'),
   );
-  const docsHtml = renderOpenApiDocsHtml('/v1/openapi.json', appBaseUrl);
+  const docsHtml = renderOpenApiDocsHtml('/v1/openapi.json', cfg.appBaseUrl);
   const sendDocsHtml = () =>
     new Response(docsHtml, {
       status: 200,
