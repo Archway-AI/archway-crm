@@ -5,9 +5,11 @@ import test from 'node:test';
 import {
   applyCrmMigrations,
   createCrmPool,
+  CrmEnterpriseRepository,
   CrmPhase2Repository,
   CrmRepository,
   withOrgReadQuery,
+  withOrgWriteQuery,
 } from '@archwayai/crm-db';
 import { GmailWorkspaceAdapter } from '@archwayai/crm-mail';
 import {
@@ -15,6 +17,7 @@ import {
   enrollRepCadence,
   runOrgMailboxSyncSweep,
 } from '../dist/index.js';
+import { runWorkerTickForOrg } from '../dist/runner.js';
 
 const ctx = {
   orgId: 'org_sync_health_unit',
@@ -291,6 +294,202 @@ test('runOrgMailboxSyncSweep persists syncHealth=degraded on mailbox sync failur
   assert.match(cursorUpdates[0].params[1][0], /503/);
 });
 
+test('Finding 2: runWorkerTickForOrg rotates deferred_mailbox_unhealthy runs via stalled without incrementing cadencesAdvanced or starving healthy mailboxes', async () => {
+  const degradedMailboxId = '01944444-3000-7000-8000-000000000601';
+  const healthyMailboxId = '01944444-3000-7000-8000-000000000602';
+  const baseMs = Date.parse('2026-12-23T12:00:00.000Z');
+  let clockMs = Date.parse('2026-12-23T16:30:00.000Z');
+
+  // 20 older due cadences on the degraded mailbox + 1 newer due cadence on the healthy mailbox.
+  const runs = Array.from({ length: 21 }, (_, idx) => {
+    const isHealthy = idx === 20;
+    const suffix = String(idx + 1).padStart(4, '0');
+    return {
+      id: `01944444-3000-7000-8000-00000001${suffix}`,
+      cadence_slug: `cadence_${idx + 1}`,
+      person_id: `01944444-3000-7000-8000-00000002${suffix}`,
+      person_email: isHealthy ? 'healthy.lead@northstar.example' : `blocked.${idx + 1}@northstar.example`,
+      mailbox_id: isHealthy ? healthyMailboxId : degradedMailboxId,
+      deal_id: null,
+      status: 'active',
+      current_step: 0,
+      started_at: new Date(baseMs - 60_000).toISOString(),
+      next_run_at_ms: baseMs + idx * 1000,
+      scheduler_polled_at_ms: null,
+      is_due: true,
+      steps_json: [{ delay_hours: 0, subject: 'Check in', body_text: 'Hi {{first_name}}' }],
+    };
+  });
+  const runsById = new Map(runs.map((r) => [r.id, r]));
+  const runsByPersonId = new Map(runs.map((r) => [r.person_id, r]));
+  const mailboxCursors = new Map([
+    [degradedMailboxId, { historyId: '100', syncHealth: 'degraded', lastSyncError: 'HTTP 503' }],
+    [healthyMailboxId, { historyId: '500', syncHealth: 'healthy' }],
+  ]);
+  const sent = [];
+  const stalledUpdates = [];
+
+  const mockClient = {
+    release() {},
+    async query(sql, params = []) {
+      const text = sql.replace(/\s+/g, ' ').trim();
+      if (/^(BEGIN|COMMIT|ROLLBACK|SELECT set_config)/.test(text)) return { rows: [], rowCount: 0 };
+
+      if (text.includes('WITH due AS NOT MATERIALIZED')) {
+        const limit = Number(params[0] ?? 21);
+        const active = runs
+          .filter((r) => r.status === 'active')
+          .map((r) => ({
+            id: r.id,
+            current_step: r.current_step,
+            approval_check: false,
+            priority: Math.max(r.scheduler_polled_at_ms ?? -Infinity, r.next_run_at_ms),
+          }))
+          .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id))
+          .slice(0, limit);
+        return { rows: active, rowCount: active.length };
+      }
+
+      if (text.includes('SET scheduler_polled_at = statement_timestamp()')) {
+        const ids = params[0] ?? [];
+        const steps = params[1] ?? [];
+        stalledUpdates.push([...ids]);
+        clockMs += 1000;
+        for (let i = 0; i < ids.length; i += 1) {
+          const r = runsById.get(ids[i]);
+          if (r && r.status === 'active' && r.current_step === steps[i]) {
+            r.scheduler_polled_at_ms = clockMs;
+          }
+        }
+        return { rows: [], rowCount: ids.length };
+      }
+
+      if (text.includes('AS has_inbound_reply')) {
+        const r = runsById.get(params[0]);
+        return {
+          rows: r
+            ? [
+                {
+                  status: r.status,
+                  current_step: r.current_step,
+                  consent_state: 'granted',
+                  has_inbound_reply: false,
+                  mailbox_cursor_json: mailboxCursors.get(r.mailbox_id),
+                },
+              ]
+            : [],
+          rowCount: r ? 1 : 0,
+        };
+      }
+
+      if (text.includes('FROM public.crm_cadence_runs WHERE id = $1')) {
+        const r = runsById.get(params[0]);
+        return { rows: r ? [{ ...r }] : [], rowCount: r ? 1 : 0 };
+      }
+
+      if (text.includes('FROM public.crm_people p')) {
+        const r = runsByPersonId.get(params[0]);
+        return {
+          rows: r
+            ? [
+                {
+                  id: r.person_id,
+                  first_name: 'Buyer',
+                  last_name: 'Test',
+                  primary_email_norm: r.person_email,
+                  consent_state: 'granted',
+                  company_name: 'Northstar',
+                },
+              ]
+            : [],
+          rowCount: r ? 1 : 0,
+        };
+      }
+
+      if (text.includes('INSERT INTO public.crm_cadence_dispatch_claims')) return { rows: [], rowCount: 1 };
+      if (text.includes('UPDATE public.crm_cadence_dispatch_claims')) return { rows: [], rowCount: 1 };
+      if (text.includes('UPDATE public.crm_cadence_runs') && text.includes('SET current_step = $2')) {
+        const r = runsById.get(params[0]);
+        if (r) {
+          r.current_step = params[1];
+          r.status = params[2];
+          r.scheduler_polled_at_ms = null;
+        }
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+
+  const deps = {
+    pool: { connect: async () => mockClient },
+    repo: {},
+    phase2: {
+      async listMailboxes() {
+        return [];
+      },
+      async getCommercialEligibilityFlags(_ctx, personIds) {
+        return Object.fromEntries(
+          personIds.map((id) => [id, { is_existing_customer: false, has_open_critical_support: false }]),
+        );
+      },
+      async getRecipientConsentAndDailyCount(_ctx, mailboxId) {
+        return {
+          personId: 'p',
+          recipientConsentState: 'granted',
+          dailySentCount: 0,
+          mailbox: {
+            id: mailboxId,
+            provider: 'gmail',
+            status: 'active',
+            connect_binding_ref: `connect:google/${mailboxId}`,
+            daily_send_cap: 100,
+            email_address: mailboxId === healthyMailboxId ? 'healthy@archway.example' : 'degraded@archway.example',
+            privacy_tier: 'metadata_only',
+            cursor_json: mailboxCursors.get(mailboxId),
+          },
+        };
+      },
+      async ingestMailboxMessages() {
+        return { syncedCount: 1, deduplicatedCount: 0, updatedPeopleIds: [], inbound: new Map() };
+      },
+    },
+    resolveConnectToken: async () => 'tok_runner_test',
+    adapters: {
+      gmail: {
+        provider: 'gmail',
+        async sync(cursor) {
+          return { messages: [], nextCursor: cursor };
+        },
+        async send(msg) {
+          sent.push(msg);
+          return { provider: 'gmail', externalMessageId: `gm_sent_${sent.length}`, threadId: 'thr_1' };
+        },
+      },
+    },
+  };
+  const fakeEnterprise = {
+    async sweepRetryableWebhookDeliveries() {
+      return { attempted: 0, delivered: 0, failed: 0 };
+    },
+  };
+
+  // Tick 1: all 20 runs in batch belong to the degraded mailbox -> cadencesAdvanced MUST stay 0, and all 20 rotate via stalled.
+  const tick1 = await runWorkerTickForOrg(deps, fakeEnterprise, 'org_runner_starvation', 'secret');
+  assert.equal(tick1.cadencesAdvanced, 0);
+  assert.equal(sent.length, 0);
+  assert.equal(stalledUpdates.length, 1);
+  assert.equal(stalledUpdates[0].length, 20);
+
+  // Tick 2: healthy mailbox cadence moves ahead of rotated degraded runs and dispatches cleanly without being starved.
+  const tick2 = await runWorkerTickForOrg(deps, fakeEnterprise, 'org_runner_starvation', 'secret');
+  assert.equal(tick2.cadencesAdvanced, 1);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].toEmail, 'healthy.lead@northstar.example');
+  assert.equal(runs[20].status, 'completed');
+  assert.equal(runs.slice(0, 20).every((r) => r.status === 'active' && r.current_step === 0), true);
+});
+
 const database = process.env.CRM_TEST_DATABASE_URL;
 
 test(
@@ -530,5 +729,253 @@ test(
     });
     assert.equal(blockedStep2.outcome, 'deferred_mailbox_unhealthy');
     assert.equal(blockedStep2.reason, 'mailbox_sync_unhealthy');
+
+    // 6. Finding 3 live PG18: single-page drain_only recovery catches up via /users/me/history?startHistoryId=200
+    //    and ingests an outage reply at historyId=250 BEFORE marking healthy, preventing a follow-up send.
+    await t.test('live PG18 Finding 3: single-page drain recovery catches up on outage reply before marking healthy', async () => {
+      const f3Ctx = {
+        orgId: `org_${randomUUID()}`,
+        actorId: 'rep_f3',
+        actorKind: 'flow',
+        sourceKind: 'api',
+        role: 'admin',
+      };
+      await repo.applyConfigPack(f3Ctx, pack, { dryRun: false });
+      const mb = await phase2.createMailbox(f3Ctx, {
+        email_address: 'rep.f3@gmail-sync-test.example',
+        provider: 'gmail',
+        connect_binding_ref: 'connect:google/rep-f3',
+        privacy_tier: 'full_content',
+      });
+      await phase2.ingestMailboxMessages(f3Ctx, String(mb.id), [], { historyId: '100', syncHealth: 'healthy' });
+
+      const prospect = await repo.createRecord(f3Ctx, 'person', {
+        first_name: 'Nora',
+        primary_email_norm: `nora.${randomUUID()}@prospect.example`,
+      });
+      let failM1 = true;
+      const f3Sends = [];
+      const f3Gmail = new GmailWorkspaceAdapter({
+        maxRetries: 0,
+        retryBaseDelayMs: 0,
+        fetch: async (targetUrl, init) => {
+          const u = String(targetUrl);
+          if (u.includes('/users/me/messages/send')) {
+            const payload = JSON.parse(String(init?.body ?? '{}'));
+            f3Sends.push(Buffer.from(payload.raw, 'base64url').toString('utf8'));
+            return new Response(JSON.stringify({ id: 'gm_f3_out', threadId: 'thr_f3' }), { status: 200 });
+          }
+          if (u.includes('/users/me/history')) {
+            const start = new URL(u).searchParams.get('startHistoryId');
+            if (start === '100') {
+              return new Response(
+                JSON.stringify({
+                  historyId: '200',
+                  history: [{ messagesAdded: [{ message: { id: 'gm_f3_m1' } }] }],
+                }),
+                { status: 200 },
+              );
+            }
+            if (start === '200') {
+              return new Response(
+                JSON.stringify({
+                  historyId: '250',
+                  history: [{ messagesAdded: [{ message: { id: 'gm_f3_outage_reply' } }] }],
+                }),
+                { status: 200 },
+              );
+            }
+          }
+          if (u.includes('/users/me/messages/gm_f3_m1')) {
+            if (failM1) return new Response('503', { status: 503 });
+            return new Response(
+              JSON.stringify({
+                id: 'gm_f3_m1',
+                threadId: 'thr_f3_1',
+                labelIds: ['INBOX'],
+                snippet: 'Noise',
+                internalDate: String(Date.now()),
+                payload: {
+                  headers: [
+                    { name: 'From', value: 'digest@vendor.example' },
+                    { name: 'To', value: 'rep.f3@gmail-sync-test.example' },
+                    { name: 'Subject', value: 'Digest' },
+                  ],
+                },
+              }),
+              { status: 200 },
+            );
+          }
+          if (u.includes('/users/me/messages/gm_f3_outage_reply')) {
+            return new Response(
+              JSON.stringify({
+                id: 'gm_f3_outage_reply',
+                threadId: 'thr_f3_reply',
+                labelIds: ['INBOX'],
+                snippet: 'Replied during outage - please do not follow up',
+                internalDate: String(Date.now()),
+                payload: {
+                  headers: [
+                    { name: 'From', value: String(prospect.primary_email_norm) },
+                    { name: 'To', value: 'rep.f3@gmail-sync-test.example' },
+                    { name: 'Subject', value: 'Re: Follow up' },
+                  ],
+                },
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response('not found', { status: 404 });
+        },
+      });
+      const f3Deps = {
+        pool,
+        repo,
+        phase2,
+        resolveConnectToken: async () => 'tok_f3',
+        adapters: { gmail: f3Gmail },
+      };
+      const run = await enrollRepCadence(f3Deps, f3Ctx, {
+        cadence_slug: 'f3_drain_catchup',
+        mailbox_id: String(mb.id),
+        person_id: String(prospect.id),
+        steps: [step],
+      });
+
+      const sw1 = await runOrgMailboxSyncSweep(f3Deps, f3Ctx.orgId);
+      assert.equal(sw1.errors.length, 1);
+      const deferred = await advanceRepCadenceStep(f3Deps, f3Ctx, String(run.id), { scheduled: true, env: {} });
+      assert.equal(deferred.outcome, 'deferred_mailbox_unhealthy');
+
+      // Recovery: drains gm_f3_m1 AND catches up 200->250 ingesting Nora's reply BEFORE flipping healthy.
+      failM1 = false;
+      const sw2 = await runOrgMailboxSyncSweep(f3Deps, f3Ctx.orgId);
+      assert.equal(sw2.errors.length, 0);
+      assert.equal(sw2.messagesSynced, 2);
+      const afterCursor = (
+        await withOrgReadQuery(pool, f3Ctx.orgId, 'SELECT cursor_json FROM public.crm_mailboxes WHERE id = $1', [mb.id])
+      ).rows[0].cursor_json;
+      assert.equal(afterCursor.historyId, '250');
+      assert.equal(afterCursor.syncHealth, 'healthy');
+
+      const afterAdv = await advanceRepCadenceStep(f3Deps, f3Ctx, String(run.id), { scheduled: true, env: {} });
+      assert.equal(afterAdv.outcome, 'stopped_reply');
+      assert.equal(f3Sends.length, 0);
+    });
+
+    // 7. Finding 2 live PG18: 20+ due cadences on one degraded mailbox rotate via stalled, keep cadencesAdvanced=0,
+    //    and let healthy mailboxes in the same org advance on the next worker tick.
+    await t.test('live PG18 Finding 2: runWorkerTickForOrg rotates deferred_mailbox_unhealthy runs without starving healthy mailboxes', async () => {
+      const f2Ctx = {
+        orgId: `org_${randomUUID()}`,
+        actorId: 'rep_f2',
+        actorKind: 'flow',
+        sourceKind: 'api',
+        role: 'admin',
+      };
+      await repo.applyConfigPack(f2Ctx, pack, { dryRun: false });
+
+      const degradedMb = await phase2.createMailbox(f2Ctx, {
+        email_address: 'degraded.rep@gmail-sync-test.example',
+        provider: 'gmail',
+        connect_binding_ref: 'connect:google/degraded',
+      });
+      await phase2.ingestMailboxMessages(f2Ctx, String(degradedMb.id), [], {
+        historyId: '100',
+        syncHealth: 'degraded',
+        lastSyncError: 'Gmail detail 503',
+      });
+      const healthyMb = await phase2.createMailbox(f2Ctx, {
+        email_address: 'healthy.rep@gmail-sync-test.example',
+        provider: 'imap_smtp',
+        connect_binding_ref: 'connect:imap/healthy',
+      });
+
+      const sent = [];
+      const f2Deps = {
+        pool,
+        repo,
+        phase2,
+        resolveConnectToken: async () => undefined, // skip live Gmail sync during tick so degraded state persists
+        adapters: {
+          imap_smtp: {
+            provider: 'imap_smtp',
+            async sync(cursor) {
+              return { messages: [], nextCursor: cursor };
+            },
+            async send(msg) {
+              sent.push(msg);
+              return { provider: 'imap_smtp', externalMessageId: `imap_sent_${sent.length}`, threadId: null };
+            },
+          },
+        },
+      };
+
+      const blockedPerson = await repo.createRecord(f2Ctx, 'person', {
+        first_name: 'Blocked',
+        primary_email_norm: `blocked.${randomUUID()}@prospect.example`,
+      });
+      const healthyPerson = await repo.createRecord(f2Ctx, 'person', {
+        first_name: 'Healthy',
+        primary_email_norm: `healthy.${randomUUID()}@prospect.example`,
+      });
+
+      const seedBlocked = await enrollRepCadence(f2Deps, f2Ctx, {
+        cadence_slug: 'degraded_backlog_0',
+        mailbox_id: String(degradedMb.id),
+        person_id: String(blockedPerson.id),
+        steps: [step],
+      });
+      await withOrgWriteQuery(
+        pool,
+        f2Ctx.orgId,
+        `UPDATE public.crm_cadence_runs SET next_run_at = now() - interval '2 hours' WHERE id = $1`,
+        [seedBlocked.id],
+      );
+      await withOrgWriteQuery(
+        pool,
+        f2Ctx.orgId,
+        `INSERT INTO public.crm_cadence_runs
+           (org_id, cadence_slug, mailbox_id, person_id, steps_json, next_run_at, started_by)
+         SELECT org_id, 'degraded_backlog_' || g, mailbox_id, person_id, steps_json,
+                now() - interval '1 hour' + (g * interval '1 second'), started_by
+         FROM public.crm_cadence_runs CROSS JOIN generate_series(1, 19) AS g
+         WHERE id = $1`,
+        [seedBlocked.id],
+      );
+
+      const healthyRun = await enrollRepCadence(f2Deps, f2Ctx, {
+        cadence_slug: 'healthy_ready',
+        mailbox_id: String(healthyMb.id),
+        person_id: String(healthyPerson.id),
+        steps: [step],
+      });
+
+      const enterprise = new CrmEnterpriseRepository(pool);
+      const tick1 = await runWorkerTickForOrg(f2Deps, enterprise, f2Ctx.orgId, 'synthetic_secret');
+      assert.equal(tick1.cadencesAdvanced, 0);
+      assert.equal(sent.length, 0);
+      const polledCount = (
+        await withOrgReadQuery(
+          pool,
+          f2Ctx.orgId,
+          'SELECT count(scheduler_polled_at)::int AS n FROM public.crm_cadence_runs WHERE mailbox_id = $1',
+          [degradedMb.id],
+        )
+      ).rows[0].n;
+      assert.equal(polledCount, 20, 'all 20 deferred runs on degraded mailbox must be rotated via scheduler_polled_at');
+
+      const tick2 = await runWorkerTickForOrg(f2Deps, enterprise, f2Ctx.orgId, 'synthetic_secret');
+      assert.equal(tick2.cadencesAdvanced, 1);
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].toEmail, healthyPerson.primary_email_norm);
+      const healthyRow = (
+        await withOrgReadQuery(pool, f2Ctx.orgId, 'SELECT status, current_step FROM public.crm_cadence_runs WHERE id = $1', [
+          healthyRun.id,
+        ])
+      ).rows[0];
+      assert.equal(healthyRow.status, 'completed');
+      assert.equal(healthyRow.current_step, 1);
+    });
   },
 );

@@ -356,6 +356,8 @@ export interface GmailSyncCursor {
   pendingTargetHistoryId?: string;
   reconciliationRequired?: boolean;
   reconciliationPageToken?: string;
+  reconciliationQuery?: string;
+  reconciliationPagesFetched?: number;
 }
 
 export interface GmailWorkspaceAdapterOptions {
@@ -371,6 +373,14 @@ export interface GmailWorkspaceAdapterOptions {
   now?: () => Date;
   /** Maximum history/message list pages to consume in one sync call (default: 20). */
   maxPagesPerSync?: number;
+  /** Maximum total pages to scan across ticks during 404 expired-history reconciliation (default: 10). */
+  maxReconciliationPages?: number;
+  /** Overlap buffer in seconds subtracted from lastHealthySyncAt/lastSyncedAt during 404 reconciliation (default: 86400). */
+  reconcileOverlapSec?: number;
+  /** Default lookback window in seconds when no prior sync timestamp exists for 404 reconciliation (default: 604800). */
+  reconcileDefaultLookbackSec?: number;
+  /** Hard maximum lookback window in seconds for 404 reconciliation (default: 2592000). */
+  reconcileMaxLookbackSec?: number;
 }
 
 const TRANSIENT_GMAIL_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
@@ -378,9 +388,40 @@ const DEFAULT_GMAIL_MAX_RETRIES = 3;
 const DEFAULT_GMAIL_RETRY_BASE_DELAY_MS = 150;
 const DEFAULT_GMAIL_MAX_RETRY_DELAY_MS = 5000;
 const DEFAULT_GMAIL_MAX_PAGES_PER_SYNC = 20;
+const DEFAULT_GMAIL_MAX_RECONCILIATION_PAGES = 10;
+const DEFAULT_GMAIL_RECONCILE_OVERLAP_SEC = 24 * 60 * 60;
+const DEFAULT_GMAIL_RECONCILE_DEFAULT_LOOKBACK_SEC = 7 * 24 * 60 * 60;
+const DEFAULT_GMAIL_RECONCILE_MAX_LOOKBACK_SEC = 30 * 24 * 60 * 60;
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function readNonNegativeInt(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return Math.trunc(value);
+  }
+  return 0;
+}
+
+function buildGmailReconciliationQuery(
+  cursor: Record<string, unknown>,
+  now: Date,
+  opts: { overlapSec: number; defaultLookbackSec: number; maxLookbackSec: number },
+): string {
+  const nowSec = Math.max(0, Math.floor(now.getTime() / 1000));
+  const anchorIso = readNonEmptyString(cursor.lastHealthySyncAt) ?? readNonEmptyString(cursor.lastSyncedAt);
+  const anchorMs = anchorIso ? Date.parse(anchorIso) : Number.NaN;
+  const minAllowedSec = Math.max(0, nowSec - opts.maxLookbackSec);
+
+  let sinceSec: number;
+  if (Number.isFinite(anchorMs)) {
+    const anchorSec = Math.min(Math.floor(anchorMs / 1000), nowSec);
+    sinceSec = Math.max(minAllowedSec, anchorSec - opts.overlapSec);
+  } else {
+    sinceSec = Math.max(0, nowSec - opts.defaultLookbackSec);
+  }
+  return `after:${Math.max(0, sinceSec)}`;
 }
 
 function readHistoryIdValue(value: unknown): string | null {
@@ -485,8 +526,9 @@ interface GmailListResponse {
 
 type GmailSyncMode =
   | { kind: 'drain_only' }
+  | { kind: 'initial_seed' }
   | { kind: 'history'; startHistoryId: string; pageToken: string | null }
-  | { kind: 'messages_reconcile'; pageToken: string | null; isExpiredHistoryReconcile: boolean };
+  | { kind: 'messages_reconcile'; pageToken: string | null };
 
 /**
  * Adapter 1: Google Workspace (Gmail REST API v1).
@@ -501,6 +543,10 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => Date;
   private readonly maxPagesPerSync: number;
+  private readonly maxReconciliationPages: number;
+  private readonly reconcileOverlapSec: number;
+  private readonly reconcileDefaultLookbackSec: number;
+  private readonly reconcileMaxLookbackSec: number;
 
   constructor(opts: GmailWorkspaceAdapterOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? 'https://gmail.googleapis.com/gmail/v1').replace(/\/+$/, '');
@@ -510,6 +556,22 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
     this.sleep = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.now = opts.now ?? (() => new Date());
     this.maxPagesPerSync = Math.max(1, Math.trunc(opts.maxPagesPerSync ?? DEFAULT_GMAIL_MAX_PAGES_PER_SYNC));
+    this.maxReconciliationPages = Math.max(
+      1,
+      Math.trunc(opts.maxReconciliationPages ?? DEFAULT_GMAIL_MAX_RECONCILIATION_PAGES),
+    );
+    this.reconcileOverlapSec = Math.max(
+      0,
+      Math.trunc(opts.reconcileOverlapSec ?? DEFAULT_GMAIL_RECONCILE_OVERLAP_SEC),
+    );
+    this.reconcileDefaultLookbackSec = Math.max(
+      60,
+      Math.trunc(opts.reconcileDefaultLookbackSec ?? DEFAULT_GMAIL_RECONCILE_DEFAULT_LOOKBACK_SEC),
+    );
+    this.reconcileMaxLookbackSec = Math.max(
+      this.reconcileDefaultLookbackSec,
+      Math.trunc(opts.reconcileMaxLookbackSec ?? DEFAULT_GMAIL_RECONCILE_MAX_LOOKBACK_SEC),
+    );
   }
 
   private computeRetryDelayMs(attempt: number, retryAfterHeader: string | null): number {
@@ -675,28 +737,31 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
     const fetchFull = opts.privacyTier === 'full_content';
     const authHeaders = { authorization: `Bearer ${opts.accessToken}`, accept: 'application/json' };
 
-    const safeHistoryId = readHistoryIdValue(cursor.historyId);
+    let safeHistoryId = readHistoryIdValue(cursor.historyId);
     const initialPendingIds = readUniqueStringArray(cursor.pendingMessageIds);
     let targetHistoryId = readHistoryIdValue(cursor.pendingTargetHistoryId);
+    let hasStaleTargetHistoryId = Boolean(targetHistoryId);
     let activeHistoryPageToken = readNonEmptyString(cursor.historyPageToken);
     let reconciliationRequired = cursor.reconciliationRequired === true;
     let activeReconciliationPageToken = readNonEmptyString(cursor.reconciliationPageToken);
+    let activeReconciliationQuery = readNonEmptyString(cursor.reconciliationQuery);
+    let reconciliationPagesFetched = readNonNegativeInt(cursor.reconciliationPagesFetched);
 
     let mode: GmailSyncMode;
     if (reconciliationRequired || activeReconciliationPageToken) {
-      if (activeReconciliationPageToken) {
+      if (activeReconciliationPageToken && targetHistoryId) {
         mode = {
           kind: 'messages_reconcile',
           pageToken: activeReconciliationPageToken,
-          isExpiredHistoryReconcile: reconciliationRequired,
         };
       } else if (initialPendingIds.length > 0 && targetHistoryId) {
         mode = { kind: 'drain_only' };
       } else {
+        activeReconciliationPageToken = null;
+        reconciliationPagesFetched = 0;
         mode = {
           kind: 'messages_reconcile',
           pageToken: null,
-          isExpiredHistoryReconcile: reconciliationRequired,
         };
       }
     } else if (activeHistoryPageToken) {
@@ -705,14 +770,14 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       } else {
         reconciliationRequired = true;
         activeHistoryPageToken = null;
-        mode = { kind: 'messages_reconcile', pageToken: null, isExpiredHistoryReconcile: true };
+        mode = { kind: 'messages_reconcile', pageToken: null };
       }
     } else if (initialPendingIds.length > 0) {
       mode = { kind: 'drain_only' };
     } else if (safeHistoryId) {
       mode = { kind: 'history', startHistoryId: safeHistoryId, pageToken: null };
     } else {
-      mode = { kind: 'messages_reconcile', pageToken: null, isExpiredHistoryReconcile: false };
+      mode = { kind: 'initial_seed' };
     }
 
     const messages: SyncedEmailMessage[] = [];
@@ -722,6 +787,8 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
     let failedDetailCount = 0;
     let profileFailed = false;
     let lastError: string | null = null;
+    let liveCatchUpRequired = false;
+    let liveCatchUpCompleted = false;
 
     const addUnresolved = (id: string) => {
       if (!unresolvedSet.has(id)) {
@@ -753,6 +820,25 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
     let hasMadeProgress = messages.length > 0;
     let switchedToReconcile = false;
 
+    // After draining pending IDs cleanly, advance the working watermark and catch up on
+    // any replies received during the outage before allowing syncHealth to flip healthy.
+    if (mode.kind === 'drain_only' && failedDetailCount === 0 && unresolvedIds.length === 0) {
+      const advancedHistoryId = pickHigherHistoryId(safeHistoryId, targetHistoryId);
+      reconciliationRequired = false;
+      activeReconciliationPageToken = null;
+      activeReconciliationQuery = null;
+      reconciliationPagesFetched = 0;
+      hasMadeProgress = true;
+      if (advancedHistoryId) {
+        safeHistoryId = advancedHistoryId;
+        targetHistoryId = null;
+        liveCatchUpRequired = true;
+        mode = { kind: 'history', startHistoryId: safeHistoryId, pageToken: null };
+      } else {
+        mode = { kind: 'initial_seed' };
+      }
+    }
+
     while (
       mode.kind !== 'drain_only' &&
       pagesFetched < this.maxPagesPerSync &&
@@ -761,6 +847,33 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       unresolvedIds.length === 0
     ) {
       const remaining = maxMessages - (messages.length + failedDetailCount);
+
+      // Snapshot /users/me/profile BEFORE listing page 1 so messages arriving during
+      // listing cannot slip into a gap between messages.list and profile.
+      if (
+        (mode.kind === 'initial_seed' || (mode.kind === 'messages_reconcile' && !mode.pageToken)) &&
+        !targetHistoryId
+      ) {
+        const profile = await this.fetchProfileHistoryId(authHeaders);
+        if (!profile.ok) {
+          profileFailed = true;
+          if (mode.kind === 'messages_reconcile') {
+            reconciliationRequired = true;
+          }
+          lastError = profile.error;
+          break;
+        }
+        if (!profile.historyId) {
+          profileFailed = true;
+          if (mode.kind === 'messages_reconcile') {
+            reconciliationRequired = true;
+          }
+          lastError = 'Gmail profile response omitted historyId';
+          break;
+        }
+        targetHistoryId = pickHigherHistoryId(targetHistoryId, profile.historyId);
+      }
+
       let requestUrl: string;
       if (mode.kind === 'history') {
         const pageSize = Math.max(1, Math.min(500, maxMessages));
@@ -768,9 +881,19 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         if (mode.pageToken) {
           requestUrl += `&pageToken=${encodeURIComponent(mode.pageToken)}`;
         }
-      } else {
+      } else if (mode.kind === 'initial_seed') {
         const pageSize = Math.max(1, Math.min(100, remaining));
         requestUrl = `${this.baseUrl}/users/me/messages?maxResults=${pageSize}`;
+      } else {
+        if (!activeReconciliationQuery) {
+          activeReconciliationQuery = buildGmailReconciliationQuery(cursor, this.now(), {
+            overlapSec: this.reconcileOverlapSec,
+            defaultLookbackSec: this.reconcileDefaultLookbackSec,
+            maxLookbackSec: this.reconcileMaxLookbackSec,
+          });
+        }
+        const pageSize = Math.max(1, Math.min(100, remaining));
+        requestUrl = `${this.baseUrl}/users/me/messages?maxResults=${pageSize}&q=${encodeURIComponent(activeReconciliationQuery)}`;
         if (mode.pageToken) {
           requestUrl += `&pageToken=${encodeURIComponent(mode.pageToken)}`;
         }
@@ -778,6 +901,12 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
 
       const fetched = await this.fetchWithTransientRetry(requestUrl, { headers: authHeaders });
       if (!fetched.ok) {
+        if (
+          mode.kind === 'initial_seed' ||
+          (mode.kind === 'messages_reconcile' && !mode.pageToken && !hasStaleTargetHistoryId)
+        ) {
+          targetHistoryId = null;
+        }
         if (hasMadeProgress || pagesFetched > 0 || switchedToReconcile) {
           lastError = `Gmail API sync failed (${fetched.error})`;
           failedDetailCount += 1;
@@ -791,14 +920,24 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         reconciliationRequired = true;
         activeHistoryPageToken = null;
         activeReconciliationPageToken = null;
+        activeReconciliationQuery = null;
+        reconciliationPagesFetched = 0;
         targetHistoryId = null;
+        hasStaleTargetHistoryId = false;
+        liveCatchUpRequired = false;
         switchedToReconcile = true;
-        mode = { kind: 'messages_reconcile', pageToken: null, isExpiredHistoryReconcile: true };
+        mode = { kind: 'messages_reconcile', pageToken: null };
         continue;
       }
 
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
+        if (
+          mode.kind === 'initial_seed' ||
+          (mode.kind === 'messages_reconcile' && !mode.pageToken && !hasStaleTargetHistoryId)
+        ) {
+          targetHistoryId = null;
+        }
         if (hasMadeProgress || pagesFetched > 0 || switchedToReconcile) {
           lastError = `Gmail API sync failed (${res.status}): ${errText}`;
           failedDetailCount += 1;
@@ -814,38 +953,26 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         targetHistoryId = pickHigherHistoryId(targetHistoryId, returnedHistoryId);
       }
 
-      if (mode.kind === 'messages_reconcile' && !targetHistoryId) {
-        const profile = await this.fetchProfileHistoryId(authHeaders);
-        if (profile.ok) {
-          if (profile.historyId) {
-            targetHistoryId = pickHigherHistoryId(targetHistoryId, profile.historyId);
-          } else if (mode.isExpiredHistoryReconcile) {
-            profileFailed = true;
-            lastError = 'Gmail reconciliation profile response omitted historyId';
-          }
-        } else if (mode.isExpiredHistoryReconcile || profile.status !== 404) {
-          profileFailed = true;
-          reconciliationRequired = true;
-          lastError = profile.error;
-        }
-      }
-
       const nextPageToken = readNonEmptyString(body.nextPageToken);
       if (mode.kind === 'history') {
         activeHistoryPageToken = nextPageToken;
+      } else if (mode.kind === 'initial_seed') {
+        // Initial seed captures one bounded recent page and relies on profile.historyId going forward.
+        activeReconciliationPageToken = null;
       } else {
-        // If we still lack a reconciliation historyId snapshot, restart from page 1 on retry so new mail cannot slip into a gap.
-        activeReconciliationPageToken = profileFailed && !targetHistoryId ? null : nextPageToken;
+        reconciliationPagesFetched += 1;
+        activeReconciliationPageToken =
+          nextPageToken && reconciliationPagesFetched < this.maxReconciliationPages ? nextPageToken : null;
       }
 
       const rawCandidates: GmailRawCandidate[] =
-        mode.kind === 'messages_reconcile'
-          ? (body.messages ?? [])
-          : (body.history ?? []).flatMap((h) =>
+        mode.kind === 'history'
+          ? (body.history ?? []).flatMap((h) =>
               (h.messagesAdded ?? [])
                 .map((a) => a.message)
                 .filter((m): m is NonNullable<typeof m> => Boolean(m?.id)),
-            );
+            )
+          : (body.messages ?? []);
 
       for (const m of rawCandidates) {
         const id = readNonEmptyString(m?.id);
@@ -890,19 +1017,53 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         }
       }
 
-      if (failedDetailCount > 0 || unresolvedIds.length > 0 || !nextPageToken) {
+      if (failedDetailCount > 0 || unresolvedIds.length > 0 || profileFailed) {
         break;
       }
 
-      mode = { ...mode, pageToken: nextPageToken };
+      if (mode.kind === 'initial_seed') {
+        break;
+      }
+
+      if (mode.kind === 'history') {
+        if (!activeHistoryPageToken) {
+          if (liveCatchUpRequired) {
+            liveCatchUpCompleted = true;
+          }
+          break;
+        }
+        mode = { ...mode, pageToken: activeHistoryPageToken };
+        continue;
+      }
+
+      if (!activeReconciliationPageToken) {
+        if (hasStaleTargetHistoryId && targetHistoryId) {
+          safeHistoryId = pickHigherHistoryId(safeHistoryId, targetHistoryId);
+          targetHistoryId = null;
+          hasStaleTargetHistoryId = false;
+          reconciliationRequired = false;
+          activeReconciliationQuery = null;
+          reconciliationPagesFetched = 0;
+          hasMadeProgress = true;
+          liveCatchUpRequired = true;
+          mode = { kind: 'history', startHistoryId: safeHistoryId!, pageToken: null };
+          continue;
+        }
+        break;
+      }
+
+      mode = { kind: 'messages_reconcile', pageToken: activeReconciliationPageToken };
     }
 
-    const isDegraded = failedDetailCount > 0 || profileFailed;
+    const wasDegraded = cursor.syncHealth === 'degraded';
+    const liveCatchUpPending = liveCatchUpRequired && !liveCatchUpCompleted;
+    const isDegraded = failedDetailCount > 0 || profileFailed || liveCatchUpPending;
     const hasPendingWork =
       unresolvedIds.length > 0 ||
       Boolean(activeHistoryPageToken) ||
       Boolean(activeReconciliationPageToken) ||
       profileFailed ||
+      liveCatchUpPending ||
       (pagesFetched === 0 && mode.kind !== 'drain_only');
 
     const nextCursor: Record<string, unknown> = {
@@ -925,6 +1086,8 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       delete nextCursor.pendingTargetHistoryId;
       delete nextCursor.reconciliationRequired;
       delete nextCursor.reconciliationPageToken;
+      delete nextCursor.reconciliationQuery;
+      delete nextCursor.reconciliationPagesFetched;
       delete nextCursor.lastSyncError;
       return { messages, nextCursor };
     }
@@ -966,9 +1129,25 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       delete nextCursor.reconciliationPageToken;
     }
 
-    if (isDegraded) {
+    if (reconciliationRequired && activeReconciliationQuery) {
+      nextCursor.reconciliationQuery = activeReconciliationQuery;
+    } else {
+      delete nextCursor.reconciliationQuery;
+    }
+
+    if (reconciliationRequired && reconciliationPagesFetched > 0) {
+      nextCursor.reconciliationPagesFetched = reconciliationPagesFetched;
+    } else {
+      delete nextCursor.reconciliationPagesFetched;
+    }
+
+    if (isDegraded || wasDegraded) {
       nextCursor.syncHealth = 'degraded';
-      nextCursor.lastSyncError = lastError ?? 'Gmail mailbox sync degraded';
+      nextCursor.lastSyncError =
+        lastError ??
+        (liveCatchUpPending
+          ? 'Gmail live history catch-up pending after recovery'
+          : readNonEmptyString(cursor.lastSyncError) ?? 'Gmail mailbox sync degraded');
     } else {
       nextCursor.lastSyncedAt = nowIso;
       nextCursor.syncHealth = 'healthy';
