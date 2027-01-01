@@ -3577,7 +3577,7 @@ export class CrmPhase4Repository {
           }
         }
 
-        const preparedDeals = [...dedupedDeals.values()];
+        const preparedDeals = [...dedupedDeals.values()].sort((a, b) => a.source_row_index - b.source_row_index);
         const lookupDealExtIds = [...new Set(preparedDeals.map((d) => d.ext_id).filter((v): v is string => Boolean(v)))];
         const lookupDealTitles = [...new Set(preparedDeals.filter((d) => !d.ext_id).map((d) => d.title.toLowerCase()))];
 
