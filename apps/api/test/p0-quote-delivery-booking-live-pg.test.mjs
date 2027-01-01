@@ -246,8 +246,8 @@ describe('P0-6 & P0-7 Quote Delivery Separation, Idempotent Acceptance, and Atom
     // Parse buyer_room_url and pdf_url directly from the captured outbound email
     const email = liveMail.sent.at(-1);
     assert.ok(email.html, 'Expected HTML body in quote proposal email');
-    assert.match(email.text, /Enterprise Core License \(Qty 10\): USD 40000\.00/);
-    assert.match(email.text, /Dedicated Onboarding \(Qty 1\): USD 5000\.00/);
+    assert.match(email.text, /Enterprise Core License \(Qty 10\): USD 40,000\.00/);
+    assert.match(email.text, /Dedicated Onboarding \(Qty 1\): USD 5,000\.00/);
     assert.match(email.html, /Enterprise Core License/);
     assert.match(email.html, /Dedicated Onboarding/);
 
