@@ -64,6 +64,53 @@ export interface ExternalCalendarAdapter {
   ): Promise<CalendarEventResult>;
 }
 
+function normalizeCalendarTimestamp(raw: unknown, appendUtcIfNoZone: boolean): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})?$/i.test(trimmed)) {
+    return null;
+  }
+  const hasZone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed);
+  if (!hasZone && !appendUtcIfNoZone) {
+    return null;
+  }
+  const candidate = hasZone ? trimmed : `${trimmed}Z`;
+  const parsedMs = Date.parse(candidate);
+  if (!Number.isFinite(parsedMs)) return null;
+  return candidate;
+}
+
+function validateBusyInterval(
+  provider: ExternalCalendarProvider,
+  calendarId: string,
+  rawStart: unknown,
+  rawEnd: unknown,
+  appendUtcIfNoZone: boolean,
+): CalendarBusyInterval {
+  const start = normalizeCalendarTimestamp(rawStart, appendUtcIfNoZone);
+  const end = normalizeCalendarTimestamp(rawEnd, appendUtcIfNoZone);
+  if (!start || !end) {
+    throw new CalendarProviderError(
+      provider,
+      'INVALID_BUSY_INTERVAL',
+      calendarId,
+      `${provider} returned malformed busy interval missing valid start/end timestamps for '${calendarId}'`,
+    );
+  }
+  const startMs = Date.parse(start);
+  const endMs = Date.parse(end);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+    throw new CalendarProviderError(
+      provider,
+      'INVALID_BUSY_INTERVAL',
+      calendarId,
+      `${provider} returned invalid busy interval (end <= start) for '${calendarId}'`,
+    );
+  }
+  return { start, end };
+}
+
 function deterministicCalendarFallbackDigest(input: CalendarEventInput): string {
   return createHash('sha256')
     .update(
@@ -183,9 +230,21 @@ export class GoogleCalendarAdapter implements ExternalCalendarAdapter {
         `Google Calendar freeBusy returned malformed busy payload for '${calendarKey}'`,
       );
     }
-    return (cal.busy ?? [])
-      .filter((b): b is { start: string; end: string } => Boolean(b.start && b.end))
-      .map((b) => ({ start: b.start, end: b.end }));
+    const intervals: CalendarBusyInterval[] = [];
+    for (const rawItem of cal.busy ?? []) {
+      if (!rawItem || typeof rawItem !== 'object') {
+        throw new CalendarProviderError(
+          'google_calendar',
+          'INVALID_BUSY_INTERVAL',
+          calendarKey,
+          `Google Calendar freeBusy returned non-object busy interval for '${calendarKey}'`,
+        );
+      }
+      intervals.push(
+        validateBusyInterval('google_calendar', calendarKey, rawItem.start, rawItem.end, false),
+      );
+    }
+    return intervals;
   }
 
   async createEvent(
@@ -373,12 +432,28 @@ export class Microsoft365CalendarAdapter implements ExternalCalendarAdapter {
       );
     }
     const items = matched.scheduleItems ?? [];
-    return items
-      .filter((i) => i.status !== 'free' && i.start?.dateTime && i.end?.dateTime)
-      .map((i) => ({
-        start: i.start!.dateTime!.endsWith('Z') ? i.start!.dateTime! : `${i.start!.dateTime!}Z`,
-        end: i.end!.dateTime!.endsWith('Z') ? i.end!.dateTime! : `${i.end!.dateTime!}Z`,
-      }));
+    const intervals: CalendarBusyInterval[] = [];
+    for (const rawItem of items) {
+      if (!rawItem || typeof rawItem !== 'object') {
+        throw new CalendarProviderError(
+          'm365_calendar',
+          'INVALID_BUSY_INTERVAL',
+          scheduleEmail,
+          `M365 Calendar getSchedule returned non-object schedule item for '${scheduleEmail}'`,
+        );
+      }
+      const interval = validateBusyInterval(
+        'm365_calendar',
+        scheduleEmail,
+        rawItem.start?.dateTime,
+        rawItem.end?.dateTime,
+        true,
+      );
+      if (rawItem.status !== 'free') {
+        intervals.push(interval);
+      }
+    }
+    return intervals;
   }
 
   async createEvent(

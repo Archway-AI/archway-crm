@@ -33,6 +33,7 @@ export type AssessMailboxSyncHealthFn = (
 export interface DeliveryHealthSummary {
   awaiting_receipt_count: number;
   unknown_outcome_count: number;
+  acknowledged_unadvanced_count: number;
   pending_buyer_effects_count: number;
   dead_letter_buyer_effects_count: number;
   unhealthy_mailboxes_count: number;
@@ -54,8 +55,10 @@ export interface CadenceDispatchHealthItem {
   mailbox_id: string;
   mailbox_email: string | null;
   transport: 'adapter' | 'sandbox' | 'shadow';
-  status: 'awaiting_receipt' | 'unknown_outcome';
+  status: 'awaiting_receipt' | 'unknown_outcome' | 'acknowledged_unadvanced';
   claimed_at: string;
+  receipt_id: string | null;
+  acknowledged_at: string | null;
   age_seconds: number;
   recommended_action: string;
 }
@@ -149,7 +152,7 @@ export interface GetDeliveryHealthOptions {
 export interface ResolveCadenceDispatchInput {
   runId: string;
   stepIndex: number;
-  action: 'confirm_sent' | 'release_for_retry';
+  action: 'confirm_sent' | 'release_for_retry' | 'advance_acknowledged';
   receiptId?: string;
   actorId: string;
   note?: string;
@@ -158,7 +161,7 @@ export interface ResolveCadenceDispatchInput {
 export interface ResolveCadenceDispatchResult {
   run_id: string;
   step_index: number;
-  action: 'confirm_sent' | 'release_for_retry';
+  action: 'confirm_sent' | 'release_for_retry' | 'advance_acknowledged';
   receipt_id: string;
   acknowledged_at: string | null;
   already_resolved: boolean;
@@ -268,6 +271,8 @@ function fallbackAssessMailboxSyncHealth(
     obj.hasPendingPages === true ||
     obj.pendingPages === true;
   const lastSyncError = readNonEmptyString(obj.lastSyncError);
+  const missingDeltaCheckpoint =
+    obj.missingDeltaCheckpoint === true || lastSyncError === 'm365_missing_delta_checkpoint';
 
   const rawMaxStale =
     typeof opts.maxStaleMs === 'number' && Number.isFinite(opts.maxStaleMs) && opts.maxStaleMs > 0
@@ -299,6 +304,8 @@ function fallbackAssessMailboxSyncHealth(
   const reasons: string[] = [];
   if (syncHealth === 'degraded') {
     reasons.push(lastSyncError ? `syncHealth is degraded (${lastSyncError})` : 'syncHealth is degraded');
+  } else if (missingDeltaCheckpoint) {
+    reasons.push('m365_missing_delta_checkpoint');
   }
   if (pendingCount > 0) reasons.push(`${pendingCount} unresolved pending message(s)`);
   if (reconciliationRequired) {
@@ -329,7 +336,10 @@ function fallbackAssessMailboxSyncHealth(
                 : 'mailbox_sync_unhealthy',
       reason: 'mailbox_sync_unhealthy',
       detail: reasons.join('; '),
-      syncHealth: syncHealth === 'degraded' || stale || reconciliationRequired ? 'degraded' : syncHealth,
+      syncHealth:
+        syncHealth === 'degraded' || stale || reconciliationRequired || missingDeltaCheckpoint
+          ? 'degraded'
+          : syncHealth,
       pendingCount,
       reconciliationRequired,
       reconciliationPagesProcessed,
@@ -474,7 +484,12 @@ function buildMailboxHealthItem(
   };
 }
 
-function buildCadenceRecommendedAction(status: 'awaiting_receipt' | 'unknown_outcome'): string {
+function buildCadenceRecommendedAction(
+  status: 'awaiting_receipt' | 'unknown_outcome' | 'acknowledged_unadvanced',
+): string {
+  if (status === 'acknowledged_unadvanced') {
+    return 'Provider already accepted this step; advance the cadence without re-sending.';
+  }
   if (status === 'unknown_outcome') {
     return 'Outcome unknown: no provider receipt arrived before timeout. Check your Sent folder first, then choose Confirm sent (with message ID or note) if it went out, or Release & retry if it did not.';
   }
@@ -575,6 +590,7 @@ export async function getDeliveryHealthSnapshot(
       const summaryRes = await client.query<{
         awaiting_receipt_count: number;
         unknown_outcome_count: number;
+        acknowledged_unadvanced_count: number;
         pending_buyer_effects_count: number;
         dead_letter_buyer_effects_count: number;
         pending_approvals_count: number;
@@ -609,6 +625,15 @@ export async function getDeliveryHealthSnapshot(
             WHERE effective_claimed_at <= ($1::timestamptz - make_interval(secs => $2::double precision))
            ) AS unknown_outcome_count,
            (SELECT count(*)::int
+            FROM public.crm_cadence_dispatch_claims c
+            JOIN public.crm_cadence_runs r
+              ON r.org_id = c.org_id AND r.id = c.run_id
+            WHERE c.receipt_id IS NOT NULL
+              AND NOT starts_with(c.receipt_id, $3)
+              AND r.status = 'active'
+              AND r.current_step = c.step_index
+           ) AS acknowledged_unadvanced_count,
+           (SELECT count(*)::int
             FROM public.crm_buyer_effect_outbox
             WHERE status IN ('pending', 'retrying')
            ) AS pending_buyer_effects_count,
@@ -632,13 +657,15 @@ export async function getDeliveryHealthSnapshot(
             FROM public.crm_cadence_runs
             WHERE status = 'active'
            ) AS next_scheduled_cadence_at`,
-        [nowIso, staleSeconds],
+        [nowIso, staleSeconds, CADENCE_DISPATCH_RELEASED_PREFIX],
       );
 
       const dispatchesRes = await client.query<{
         run_id: string;
         step_index: number;
         transport: 'adapter' | 'sandbox' | 'shadow';
+        receipt_id: string | null;
+        acknowledged_at: unknown;
         claimed_at: unknown;
         cadence_slug: string;
         run_status: string;
@@ -653,6 +680,8 @@ export async function getDeliveryHealthSnapshot(
            c.run_id,
            c.step_index,
            c.transport,
+           c.receipt_id,
+           c.acknowledged_at,
            GREATEST(c.claimed_at, COALESCE(reclaim.latest_reclaimed_at, c.claimed_at)) AS claimed_at,
            r.cadence_slug,
            r.status AS run_status,
@@ -681,9 +710,14 @@ export async function getDeliveryHealthSnapshot(
          LEFT JOIN public.crm_mailboxes mb
            ON mb.org_id = r.org_id AND mb.id = r.mailbox_id
          WHERE c.receipt_id IS NULL
+            OR (
+              NOT starts_with(c.receipt_id, $2)
+              AND r.status = 'active'
+              AND r.current_step = c.step_index
+            )
          ORDER BY GREATEST(c.claimed_at, COALESCE(reclaim.latest_reclaimed_at, c.claimed_at)) ASC, c.run_id ASC, c.step_index ASC
          LIMIT $1`,
-        [limit],
+        [limit, CADENCE_DISPATCH_RELEASED_PREFIX],
       );
 
       const buyerEffectsRes = await client.query<{
@@ -801,7 +835,20 @@ export async function getDeliveryHealthSnapshot(
 
       const cadenceDispatches: CadenceDispatchHealthItem[] = dispatchesRes.rows.map((row) => {
         const claimedAtIso = toIso(row.claimed_at);
-        const { status, ageSeconds } = classifyCadenceDispatchStatus(claimedAtIso, nowMs, staleClaimMs);
+        const receiptId = row.receipt_id == null ? null : String(row.receipt_id);
+        const acknowledgedAtIso = toIsoOrNull(row.acknowledged_at);
+        const isAcknowledgedUnadvanced = receiptId !== null && !isReleasedDispatchReceipt(receiptId);
+        let status: CadenceDispatchHealthItem['status'];
+        let ageSeconds: number;
+        if (isAcknowledgedUnadvanced) {
+          status = 'acknowledged_unadvanced';
+          const refMs = Date.parse(acknowledgedAtIso ?? claimedAtIso);
+          ageSeconds = Number.isFinite(refMs) ? Math.floor(Math.max(0, nowMs - refMs) / 1000) : 0;
+        } else {
+          const classified = classifyCadenceDispatchStatus(claimedAtIso, nowMs, staleClaimMs);
+          status = classified.status;
+          ageSeconds = classified.ageSeconds;
+        }
         return {
           run_id: String(row.run_id),
           step_index: Number(row.step_index),
@@ -816,6 +863,8 @@ export async function getDeliveryHealthSnapshot(
           transport: row.transport,
           status,
           claimed_at: claimedAtIso,
+          receipt_id: isAcknowledgedUnadvanced ? receiptId : null,
+          acknowledged_at: isAcknowledgedUnadvanced ? acknowledgedAtIso : null,
           age_seconds: ageSeconds,
           recommended_action: buildCadenceRecommendedAction(status),
         };
@@ -886,6 +935,7 @@ export async function getDeliveryHealthSnapshot(
       const summary: DeliveryHealthSummary = {
         awaiting_receipt_count: Number(rawSummary?.awaiting_receipt_count ?? 0),
         unknown_outcome_count: Number(rawSummary?.unknown_outcome_count ?? 0),
+        acknowledged_unadvanced_count: Number(rawSummary?.acknowledged_unadvanced_count ?? 0),
         pending_buyer_effects_count: Number(rawSummary?.pending_buyer_effects_count ?? 0),
         dead_letter_buyer_effects_count: Number(rawSummary?.dead_letter_buyer_effects_count ?? 0),
         unhealthy_mailboxes_count: unhealthyMailboxesCount,
@@ -921,8 +971,16 @@ export async function resolveCadenceDispatchClaim(
   if (!Number.isInteger(input.stepIndex) || input.stepIndex < 0) {
     throw new CrmDomainError(422, 'INVALID_REQUEST', 'stepIndex must be a non-negative integer');
   }
-  if (input.action !== 'confirm_sent' && input.action !== 'release_for_retry') {
-    throw new CrmDomainError(422, 'INVALID_REQUEST', "action must be 'confirm_sent' or 'release_for_retry'");
+  if (
+    input.action !== 'confirm_sent' &&
+    input.action !== 'release_for_retry' &&
+    input.action !== 'advance_acknowledged'
+  ) {
+    throw new CrmDomainError(
+      422,
+      'INVALID_REQUEST',
+      "action must be 'confirm_sent', 'release_for_retry', or 'advance_acknowledged'",
+    );
   }
   const trimmedReceiptId = typeof input.receiptId === 'string' ? input.receiptId.trim() : '';
   if (trimmedReceiptId.length > 255) {
@@ -946,12 +1004,14 @@ export async function resolveCadenceDispatchClaim(
     const runRes = await client.query<{
       id: string;
       cadence_slug: string;
+      mailbox_id: string;
+      person_id: string;
       status: string;
       current_step: number;
       steps_json: unknown;
       next_run_at: unknown;
     }>(
-      `SELECT id, cadence_slug, status, current_step, steps_json, next_run_at
+      `SELECT id, cadence_slug, mailbox_id, person_id, status, current_step, steps_json, next_run_at
        FROM public.crm_cadence_runs
        WHERE org_id = $1 AND id = $2::uuid
        FOR UPDATE`,
@@ -1019,6 +1079,135 @@ export async function resolveCadenceDispatchClaim(
       }
       return false;
     };
+
+    if (input.action === 'advance_acknowledged') {
+      if (!alreadyAcknowledged) {
+        throw new CrmDomainError(
+          409,
+          'CADENCE_DISPATCH_NOT_ACKNOWLEDGED',
+          'Cadence dispatch claim does not have a confirmed provider receipt; cannot advance without confirmation',
+        );
+      }
+
+      const receiptId = String(claim.receipt_id);
+      const needsAdvance = Boolean(run && run.status === 'active' && Number(run.current_step) === input.stepIndex);
+      let recordedMissingActivity = false;
+
+      if (needsAdvance && run) {
+        const existingSyncRes = await client.query<{ id: string }>(
+          `SELECT id
+           FROM public.crm_mailbox_sync_events
+           WHERE org_id = $1 AND mailbox_id = $2::uuid AND external_message_id = $3
+           LIMIT 1`,
+          [ctx.orgId, run.mailbox_id, receiptId],
+        );
+        if (existingSyncRes.rows.length === 0) {
+          const metaRes = await client.query<{
+            mailbox_email: string | null;
+            privacy_tier: string | null;
+            person_email: string | null;
+            company_id: string | null;
+          }>(
+            `SELECT
+               (SELECT email_address FROM public.crm_mailboxes WHERE org_id = $1 AND id = $2::uuid LIMIT 1) AS mailbox_email,
+               (SELECT privacy_tier FROM public.crm_mailboxes WHERE org_id = $1 AND id = $2::uuid LIMIT 1) AS privacy_tier,
+               (SELECT primary_email_norm FROM public.crm_people WHERE org_id = $1 AND id = $3::uuid LIMIT 1) AS person_email,
+               (SELECT company_id FROM public.crm_people WHERE org_id = $1 AND id = $3::uuid LIMIT 1) AS company_id`,
+            [ctx.orgId, run.mailbox_id, run.person_id],
+          );
+          const meta = metaRes.rows[0];
+          const mailboxEmail = meta?.mailbox_email?.trim().toLowerCase() ?? null;
+          const personEmail = meta?.person_email?.trim().toLowerCase() ?? null;
+          if (mailboxEmail && personEmail) {
+            const rawTier = String(meta?.privacy_tier ?? 'metadata_only');
+            const privacyTier: 'metadata_only' | 'subject_and_metadata' | 'full_content' =
+              rawTier === 'full_content' || rawTier === 'subject_and_metadata' ? rawTier : 'metadata_only';
+            const visibilityLevel = privacyTier === 'subject_and_metadata' ? 'subject_only' : privacyTier;
+            const steps = Array.isArray(run.steps_json)
+              ? (run.steps_json as Array<{ subject?: unknown }>)
+              : [];
+            const rawSubject = readNonEmptyString(steps[input.stepIndex]?.subject);
+            const summaryText =
+              privacyTier === 'metadata_only'
+                ? `Email to ${personEmail} [subject redacted · metadata_only]`
+                : `Email to ${personEmail}: ${(rawSubject ?? `${run.cadence_slug} step ${input.stepIndex + 1}`).slice(0, 240)}`;
+            const occurredAtIso = toIsoOrNull(claim.acknowledged_at) ?? toIso(claim.claimed_at);
+
+            const actRes = await client.query<{ id: string }>(
+              `INSERT INTO public.crm_activities
+                 (org_id, object_slug, record_id, kind, summary, body_text, visibility_level, actor_kind, actor_id, occurred_at)
+               VALUES ($1, 'person', $2::uuid, 'email', $3, NULL, $4, 'sync', $5, $6::timestamptz)
+               RETURNING id`,
+              [ctx.orgId, run.person_id, summaryText, visibilityLevel, mailboxEmail, occurredAtIso],
+            );
+            const activityId = actRes.rows[0]!.id;
+            const syncIns = await client.query(
+              `INSERT INTO public.crm_mailbox_sync_events
+                 (org_id, mailbox_id, external_message_id, direction, counterparty_email_norm, person_id, company_id, activity_id, privacy_tier, occurred_at)
+               VALUES ($1, $2::uuid, $3, 'outbound', $4, $5::uuid, $6::uuid, $7::uuid, $8, $9::timestamptz)
+               ON CONFLICT (org_id, mailbox_id, external_message_id) DO NOTHING`,
+              [
+                ctx.orgId,
+                run.mailbox_id,
+                receiptId,
+                personEmail,
+                run.person_id,
+                meta?.company_id ?? null,
+                activityId,
+                privacyTier,
+                occurredAtIso,
+              ],
+            );
+            if ((syncIns.rowCount ?? 0) === 0) {
+              await client.query(`DELETE FROM public.crm_activities WHERE org_id = $1 AND id = $2::uuid`, [
+                ctx.orgId,
+                activityId,
+              ]);
+            } else {
+              recordedMissingActivity = true;
+            }
+          }
+        }
+      }
+
+      const advancedRun = await advanceRunIfOnClaimedStep();
+      if (advancedRun) {
+        await client.query(
+          `INSERT INTO public.crm_audit_events
+             (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+           VALUES ($1, 'cadence_run', $2::uuid, 'cadence_dispatch.advanced_acknowledged', $3, $4, $5, $6::jsonb)`,
+          [
+            ctx.orgId,
+            input.runId,
+            sanitizeAuditSourceKind(ctx.sourceKind),
+            sanitizeAuditActorKind(ctx.actorKind),
+            input.actorId || ctx.actorId,
+            JSON.stringify({
+              step_index: input.stepIndex,
+              receipt_id: receiptId,
+              note: trimmedNote || null,
+              advanced_run: true,
+              recorded_missing_activity: recordedMissingActivity,
+              run_status: run?.status ?? null,
+              current_step: run?.current_step ?? null,
+            }),
+          ],
+        );
+      }
+
+      return {
+        run_id: input.runId,
+        step_index: input.stepIndex,
+        action: 'advance_acknowledged',
+        receipt_id: receiptId,
+        acknowledged_at: toIsoOrNull(claim.acknowledged_at),
+        already_resolved: !advancedRun,
+        released: false,
+        run_status: run ? String(run.status) : null,
+        current_step: run ? Number(run.current_step) : null,
+        next_run_at: run ? toIsoOrNull(run.next_run_at) : null,
+      };
+    }
 
     if (input.action === 'confirm_sent') {
       if (alreadyAcknowledged) {

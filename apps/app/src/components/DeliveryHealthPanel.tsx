@@ -19,6 +19,7 @@ import { stableInitialJsonKey } from '@/lib/hydration-key';
 export interface DeliveryHealthSummaryData {
   awaiting_receipt_count: number;
   unknown_outcome_count: number;
+  acknowledged_unadvanced_count?: number;
   pending_buyer_effects_count: number;
   dead_letter_buyer_effects_count: number;
   unhealthy_mailboxes_count: number;
@@ -40,8 +41,10 @@ export interface CadenceDispatchItem {
   mailbox_id: string;
   mailbox_email: string | null;
   transport: 'adapter' | 'sandbox' | 'shadow';
-  status: 'awaiting_receipt' | 'unknown_outcome';
+  status: 'awaiting_receipt' | 'unknown_outcome' | 'acknowledged_unadvanced';
   claimed_at: string;
+  receipt_id?: string | null;
+  acknowledged_at?: string | null;
   age_seconds: number;
   recommended_action: string;
 }
@@ -138,6 +141,9 @@ export function classifyDispatchBadge(status: CadenceDispatchItem['status']): {
   if (status === 'unknown_outcome') {
     return { label: 'Outcome unknown', tone: 'err' };
   }
+  if (status === 'acknowledged_unadvanced') {
+    return { label: 'Acknowledged · step stuck', tone: 'warn' };
+  }
   return { label: 'Awaiting receipt', tone: 'warn' };
 }
 
@@ -181,7 +187,9 @@ export function formatDeliveryHealthSummary(
     };
   }
   const s = snapshot.summary;
-  const unresolvedDispatches = s.awaiting_receipt_count + s.unknown_outcome_count;
+  const acknowledgedUnadvanced = s.acknowledged_unadvanced_count ?? 0;
+  const unresolvedDispatches =
+    s.awaiting_receipt_count + s.unknown_outcome_count + acknowledgedUnadvanced;
   const outboxIssues = s.pending_buyer_effects_count + s.dead_letter_buyer_effects_count;
   const totalAttentionCount =
     unresolvedDispatches + outboxIssues + s.unhealthy_mailboxes_count + s.pending_approvals_count;
@@ -191,6 +199,15 @@ export function formatDeliveryHealthSummary(
   const nextOutreachValue = s.next_scheduled_cadence_at
     ? formatRelativeTime(s.next_scheduled_cadence_at)
     : 'None scheduled';
+
+  const dispatchDetail =
+    s.unknown_outcome_count > 0
+      ? `${s.unknown_outcome_count} unknown outcome`
+      : acknowledgedUnadvanced > 0
+        ? `${acknowledgedUnadvanced} acknowledged unadvanced`
+        : s.awaiting_receipt_count > 0
+          ? `${s.awaiting_receipt_count} awaiting receipt`
+          : undefined;
 
   return {
     totalAttentionCount,
@@ -204,12 +221,7 @@ export function formatDeliveryHealthSummary(
         id: 'dispatches',
         label: 'Unresolved Dispatches',
         value: String(unresolvedDispatches),
-        detail:
-          s.unknown_outcome_count > 0
-            ? `${s.unknown_outcome_count} unknown outcome`
-            : s.awaiting_receipt_count > 0
-              ? `${s.awaiting_receipt_count} awaiting receipt`
-              : undefined,
+        detail: dispatchDetail,
         tone: s.unknown_outcome_count > 0 ? 'err' : unresolvedDispatches > 0 ? 'warn' : 'ok',
       },
       {
@@ -328,7 +340,7 @@ export function DeliveryHealthPanel({
 
   const handleResolveDispatch = async (
     item: CadenceDispatchItem,
-    action: 'confirm_sent' | 'release_for_retry',
+    action: 'confirm_sent' | 'release_for_retry' | 'advance_acknowledged',
   ) => {
     const key = `${item.run_id}:${item.step_index}`;
     setBusyKey(key);
@@ -362,9 +374,11 @@ export function DeliveryHealthPanel({
       setFeedback({
         tone: 'ok',
         text:
-          action === 'confirm_sent'
-            ? `Confirmed sent (${json.receipt_id ?? 'recorded'}) and synced sequence step.`
-            : 'Released unacknowledged claim and queued sequence step for retry.',
+          action === 'advance_acknowledged'
+            ? `Advanced sequence step without re-sending (${json.receipt_id ?? item.receipt_id ?? 'acknowledged'}).`
+            : action === 'confirm_sent'
+              ? `Confirmed sent (${json.receipt_id ?? 'recorded'}) and synced sequence step.`
+              : 'Released unacknowledged claim and queued sequence step for retry.',
       });
       await load();
     } catch {
@@ -591,6 +605,7 @@ export function DeliveryHealthPanel({
                       const badge = classifyDispatchBadge(item.status);
                       const rowKey = `${item.run_id}:${item.step_index}`;
                       const isBusy = busyKey === rowKey;
+                      const acknowledgedUnadvanced = item.status === 'acknowledged_unadvanced';
                       const awaitingInFlight = item.status === 'awaiting_receipt';
                       const releaseCoolingDown = awaitingInFlight && item.age_seconds < 60;
                       return (
@@ -627,6 +642,11 @@ export function DeliveryHealthPanel({
                           <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
                             {item.recommended_action}
                           </p>
+                          {acknowledgedUnadvanced && item.receipt_id && (
+                            <p className="crm-dim" style={{ margin: 0, fontSize: '0.75rem' }}>
+                              Provider receipt: <span className="crm-mono">{item.receipt_id}</span>
+                            </p>
+                          )}
                           {awaitingInFlight && (
                             <p className="crm-dim" style={{ margin: 0, fontSize: '0.75rem' }}>
                               {releaseCoolingDown
@@ -634,48 +654,67 @@ export function DeliveryHealthPanel({
                                 : 'Still awaiting provider receipt. Verify your Sent folder before releasing for retry to avoid sending a duplicate.'}
                             </p>
                           )}
-                          <div
-                            style={{
-                              display: 'flex',
-                              flexWrap: 'wrap',
-                              alignItems: 'center',
-                              gap: '0.5rem',
-                            }}
-                          >
-                            <input
-                              type="text"
-                              className="crm-input"
-                              style={{ flex: '1 1 14rem', minWidth: '10rem' }}
-                              aria-label={`Receipt ID for ${item.cadence_slug} step ${item.step_index + 1}`}
-                              placeholder="Optional provider message ID or note"
-                              value={receiptInputs[rowKey] ?? ''}
-                              disabled={isBusy}
-                              onChange={(e) =>
-                                setReceiptInputs((prev) => ({ ...prev, [rowKey]: e.target.value }))
-                              }
-                            />
-                            <Button
-                              variant="ink"
-                              disabled={isBusy}
-                              onClick={() => void handleResolveDispatch(item, 'confirm_sent')}
+                          {acknowledgedUnadvanced ? (
+                            <div
+                              style={{
+                                display: 'flex',
+                                flexWrap: 'wrap',
+                                alignItems: 'center',
+                                gap: '0.5rem',
+                              }}
                             >
-                              Confirm sent
-                            </Button>
-                            <Button
-                              variant="secondary"
-                              disabled={isBusy || releaseCoolingDown}
-                              title={
-                                releaseCoolingDown
-                                  ? 'Wait 60 seconds after claim before releasing for retry to avoid sending a duplicate'
-                                  : awaitingInFlight
-                                    ? 'Verify your Sent folder before releasing an awaiting dispatch for retry'
-                                    : undefined
-                              }
-                              onClick={() => void handleResolveDispatch(item, 'release_for_retry')}
+                              <Button
+                                variant="ink"
+                                disabled={isBusy}
+                                onClick={() => void handleResolveDispatch(item, 'advance_acknowledged')}
+                              >
+                                Advance step (no resend)
+                              </Button>
+                            </div>
+                          ) : (
+                            <div
+                              style={{
+                                display: 'flex',
+                                flexWrap: 'wrap',
+                                alignItems: 'center',
+                                gap: '0.5rem',
+                              }}
                             >
-                              <RotateCcw size={13} aria-hidden="true" /> Release &amp; retry
-                            </Button>
-                          </div>
+                              <input
+                                type="text"
+                                className="crm-input"
+                                style={{ flex: '1 1 14rem', minWidth: '10rem' }}
+                                aria-label={`Receipt ID for ${item.cadence_slug} step ${item.step_index + 1}`}
+                                placeholder="Optional provider message ID or note"
+                                value={receiptInputs[rowKey] ?? ''}
+                                disabled={isBusy}
+                                onChange={(e) =>
+                                  setReceiptInputs((prev) => ({ ...prev, [rowKey]: e.target.value }))
+                                }
+                              />
+                              <Button
+                                variant="ink"
+                                disabled={isBusy}
+                                onClick={() => void handleResolveDispatch(item, 'confirm_sent')}
+                              >
+                                Confirm sent
+                              </Button>
+                              <Button
+                                variant="secondary"
+                                disabled={isBusy || releaseCoolingDown}
+                                title={
+                                  releaseCoolingDown
+                                    ? 'Wait 60 seconds after claim before releasing for retry to avoid sending a duplicate'
+                                    : awaitingInFlight
+                                      ? 'Verify your Sent folder before releasing an awaiting dispatch for retry'
+                                      : undefined
+                                }
+                                onClick={() => void handleResolveDispatch(item, 'release_for_retry')}
+                              >
+                                <RotateCcw size={13} aria-hidden="true" /> Release &amp; retry
+                              </Button>
+                            </div>
+                          )}
                         </div>
                       );
                     })}

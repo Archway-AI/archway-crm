@@ -3998,20 +3998,28 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     const runId = opsDispatchResolveMatch[1]!;
     const stepIndex = Number(opsDispatchResolveMatch[2]!);
     const action = parsedBody.action;
-    if (action !== 'confirm_sent' && action !== 'release_for_retry') {
+    if (
+      action !== 'confirm_sent' &&
+      action !== 'release_for_retry' &&
+      action !== 'advance_acknowledged'
+    ) {
       return previewError(
         422,
         'INVALID_REQUEST',
-        "action must be 'confirm_sent' or 'release_for_retry'",
+        "action must be 'confirm_sent', 'release_for_retry', or 'advance_acknowledged'",
       );
     }
     const nowIso = new Date().toISOString();
     const receiptId =
-      action === 'confirm_sent'
+      action === 'advance_acknowledged'
         ? (typeof parsedBody.receipt_id === 'string' && parsedBody.receipt_id.trim()
             ? parsedBody.receipt_id.trim()
-            : `manual_confirmed:preview:${Date.now()}`)
-        : `archway_released_for_retry:preview:${Date.now()}`;
+            : `provider_ack:preview:${stepIndex}`)
+        : action === 'confirm_sent'
+          ? (typeof parsedBody.receipt_id === 'string' && parsedBody.receipt_id.trim()
+              ? parsedBody.receipt_id.trim()
+              : `manual_confirmed:preview:${Date.now()}`)
+          : `archway_released_for_retry:preview:${Date.now()}`;
     return NextResponse.json(
       {
         ok: true,
@@ -4024,7 +4032,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         already_resolved: false,
         released: action === 'release_for_retry',
         run_status: 'active',
-        current_step: action === 'confirm_sent' ? stepIndex + 1 : stepIndex,
+        current_step: action === 'release_for_retry' ? stepIndex : stepIndex + 1,
         next_run_at: nowIso,
       },
       { headers: { 'Cache-Control': 'no-store' } },

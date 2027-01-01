@@ -7,6 +7,7 @@ export type MailboxDeliveryStatus = 'provider_accepted' | 'simulated' | 'failed'
 
 export interface SyncedEmailMessage {
   externalMessageId: string;
+  rfcMessageId?: string | null;
   threadId?: string | null;
   direction: 'inbound' | 'outbound';
   fromEmail: string;
@@ -45,11 +46,13 @@ export interface RepOutboundResult {
   provider: RepMailboxProvider;
   externalMessageId: string;
   threadId: string | null;
+  rfcMessageId?: string | null;
 }
 
 export interface MailboxSyncResult {
   messages: SyncedEmailMessage[];
   nextCursor: Record<string, unknown>;
+  removedCount?: number;
 }
 
 export interface RepMailboxAdapter {
@@ -131,10 +134,12 @@ function buildRepOutboundMimeMessage(
   input: RepOutboundEmailInput,
   extraHeaders: Array<[string, string]>,
   boundaryPrefix: string,
+  messageId?: string,
 ): string {
   const fromEmail = assertSafeHeaderValue(input.fromEmail, 'From').trim();
   const toEmail = assertSafeHeaderValue(input.toEmail, 'To').trim();
   const subject = encodeRfc2047Subject(assertSafeHeaderValue(input.subject, 'Subject'));
+  const safeMessageId = messageId ? assertSafeHeaderValue(messageId, 'Message-ID').trim() : undefined;
   const inReplyTo = input.inReplyTo ? assertSafeHeaderValue(input.inReplyTo, 'In-Reply-To').trim() : undefined;
   const rawReferences = (input.references ?? [])
     .map((ref) => assertSafeHeaderValue(ref, 'References').trim())
@@ -147,6 +152,7 @@ function buildRepOutboundMimeMessage(
     `From: ${fromEmail}`,
     `To: ${toEmail}`,
     `Subject: ${subject}`,
+    ...(safeMessageId ? [`Message-ID: ${safeMessageId}`] : []),
     ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`] : []),
     ...(rawReferences.length > 0 ? [`References: ${rawReferences.join(' ')}`] : []),
     'MIME-Version: 1.0',
@@ -443,6 +449,7 @@ export interface Microsoft365SyncCursor {
   /** Unfinished Sent Items @odata.nextLink continuation page. */
   sentNextLink?: string;
   hasPendingPages?: boolean;
+  missingDeltaCheckpoint?: boolean;
   lastSyncedAt?: string;
   lastSyncAttemptAt?: string;
   lastHealthySyncAt?: string;
@@ -609,6 +616,8 @@ export function assessMailboxSyncHealth(
   const hasPendingPages =
     gmailPendingPages || m365PendingPages || imapHasMore || explicitPendingPages;
   const lastSyncError = readNonEmptyString(obj.lastSyncError);
+  const missingDeltaCheckpoint =
+    obj.missingDeltaCheckpoint === true || lastSyncError === 'm365_missing_delta_checkpoint';
 
   const maxStaleMs = readPositiveNumber(opts.maxStaleMs) ?? readPositiveNumber(obj.maxHealthyAgeMs);
   const lastHealthyIso =
@@ -639,6 +648,8 @@ export function assessMailboxSyncHealth(
   const reasons: string[] = [];
   if (syncHealth === 'degraded') {
     reasons.push(lastSyncError ? `syncHealth is degraded (${lastSyncError})` : 'syncHealth is degraded');
+  } else if (missingDeltaCheckpoint) {
+    reasons.push('m365_missing_delta_checkpoint');
   }
   if (pendingIds.length > 0) {
     reasons.push(`${pendingIds.length} unresolved pending message(s)`);
@@ -683,7 +694,10 @@ export function assessMailboxSyncHealth(
       code,
       reason: 'mailbox_sync_unhealthy',
       detail: reasons.join('; '),
-      syncHealth: syncHealth === 'degraded' || stale || reconciliationRequired ? 'degraded' : syncHealth,
+      syncHealth:
+        syncHealth === 'degraded' || stale || reconciliationRequired || missingDeltaCheckpoint
+          ? 'degraded'
+          : syncHealth,
       pendingCount,
       reconciliationRequired,
       reconciliationPagesProcessed,
@@ -1476,6 +1490,32 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
 
 const MAX_M365_DELTA_PAGES = 5;
 const MAX_M365_PAGE_SIZE = 50;
+const ARCHWAY_M365_RFC_MSG_ID_RE = /^<acrm\.m365\.[0-9a-f]{32}@[^>]+>$/i;
+
+function buildDeterministicM365RfcMessageId(
+  input: Pick<RepOutboundEmailInput, 'fromEmail' | 'idempotencyKey'>,
+): string {
+  const fromNorm = normalizeAddr(input.fromEmail);
+  const rawDomain = fromNorm.split('@')[1] ?? 'archway.local';
+  const safeDomain =
+    rawDomain
+      .toLowerCase()
+      .replace(/[^a-z0-9.-]/g, '')
+      .replace(/^\.+|\.+$/g, '') || 'archway.local';
+  const digest = createHash('sha256')
+    .update(`${fromNorm}\n${input.idempotencyKey.trim()}`)
+    .digest('hex')
+    .slice(0, 32);
+  return `<acrm.m365.${digest}@${safeDomain}>`;
+}
+
+function normalizeRfcMessageId(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n\0\s]/.test(trimmed)) return null;
+  const wrapped = trimmed.startsWith('<') && trimmed.endsWith('>') ? trimmed : `<${trimmed.replace(/^<+|>+$/g, '')}>`;
+  if (wrapped.length < 4 || !wrapped.includes('@')) return null;
+  return ARCHWAY_M365_RFC_MSG_ID_RE.test(wrapped) ? wrapped.toLowerCase() : wrapped;
+}
 
 function withRemainingTop(url: string, remaining: number): string {
   const pageSize = Math.max(1, Math.min(MAX_M365_PAGE_SIZE, remaining));
@@ -1493,6 +1533,9 @@ interface M365FolderDeltaResult {
   messages: SyncedEmailMessage[];
   completedDeltaLink: string | null;
   pendingNextLink: string | null;
+  missingCheckpoint: boolean;
+  removedCount: number;
+  skippedCount: number;
 }
 
 /**
@@ -1519,6 +1562,9 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     let nextUrl: string | null = startUrl;
     let completedDeltaLink: string | null = null;
     let pendingNextLink: string | null = null;
+    let missingCheckpoint = false;
+    let removedCount = 0;
+    let skippedCount = 0;
     let pages = 0;
 
     while (nextUrl && pages < MAX_M365_DELTA_PAGES && messages.length < opts.maxMessages) {
@@ -1536,7 +1582,14 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       });
       if (!res.ok) {
         if (opts.allowNotFound && res.status === 404) {
-          return { messages, completedDeltaLink, pendingNextLink };
+          return {
+            messages,
+            completedDeltaLink,
+            pendingNextLink,
+            missingCheckpoint: false,
+            removedCount,
+            skippedCount,
+          };
         }
         throw new Error(`Microsoft Graph sync failed (${res.status}): ${await res.text()}`);
       }
@@ -1544,8 +1597,10 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
         '@odata.deltaLink'?: string;
         '@odata.nextLink'?: string;
         value?: Array<{
-          id: string;
+          id?: string;
+          '@removed'?: unknown;
           conversationId?: string;
+          internetMessageId?: string;
           subject?: string;
           bodyPreview?: string;
           body?: { contentType?: string; content?: string };
@@ -1556,11 +1611,29 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
         }>;
       };
 
-      const rawItems = body.value ?? [];
-      const truncated = rawItems.length > remaining;
-      const consumedItems = truncated ? rawItems.slice(0, remaining) : rawItems;
+      const rawItems = Array.isArray(body.value) ? body.value : [];
+      let truncated = false;
 
-      for (const m of consumedItems) {
+      for (const m of rawItems) {
+        if (!m || typeof m !== 'object') {
+          skippedCount += 1;
+          continue;
+        }
+        if (m['@removed'] !== undefined && m['@removed'] !== null) {
+          removedCount += 1;
+          continue;
+        }
+        const id = readNonEmptyString(m.id);
+        const fromAddress = readNonEmptyString(m.from?.emailAddress?.address);
+        if (!id || !fromAddress) {
+          skippedCount += 1;
+          continue;
+        }
+        if (messages.length >= opts.maxMessages) {
+          truncated = true;
+          break;
+        }
+
         let bodyText: string | null = m.bodyPreview ?? null;
         if (opts.fullContent && m.body?.content) {
           bodyText =
@@ -1568,11 +1641,16 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
               ? stripHtmlToPlainText(m.body.content) || m.bodyPreview || null
               : m.body.content;
         }
+        const rawInternetMessageId = readNonEmptyString(m.internetMessageId);
+        const rfcMessageId = rawInternetMessageId ? normalizeRfcMessageId(rawInternetMessageId) : null;
+        const threadId = readNonEmptyString(m.conversationId);
+        const externalMessageId = direction === 'outbound' && rfcMessageId ? rfcMessageId : id;
         messages.push({
-          externalMessageId: m.id,
-          threadId: m.conversationId ?? null,
+          externalMessageId,
+          rfcMessageId,
+          threadId,
           direction,
-          fromEmail: m.from?.emailAddress?.address ?? 'unknown@example.com',
+          fromEmail: fromAddress,
           toEmails: (m.toRecipients ?? []).map((r) => r.emailAddress?.address ?? '').filter(Boolean),
           subject: m.subject ?? '(no subject)',
           bodyText,
@@ -1593,21 +1671,31 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       const returnedDeltaLink = readNonEmptyString(body['@odata.deltaLink']);
       const returnedNextLink = readNonEmptyString(body['@odata.nextLink']);
 
-      if (returnedDeltaLink) {
+      if (returnedDeltaLink && !isM365ContinuationLink(returnedDeltaLink)) {
         completedDeltaLink = returnedDeltaLink;
         pendingNextLink = null;
         nextUrl = null;
-      } else if (returnedNextLink) {
+      } else if (returnedNextLink || (returnedDeltaLink && isM365ContinuationLink(returnedDeltaLink))) {
+        const continuation = returnedNextLink ?? returnedDeltaLink!;
         completedDeltaLink = null;
-        pendingNextLink = returnedNextLink;
-        nextUrl = returnedNextLink;
+        pendingNextLink = continuation;
+        nextUrl = continuation;
       } else {
+        completedDeltaLink = null;
         pendingNextLink = null;
+        missingCheckpoint = true;
         nextUrl = null;
       }
     }
 
-    return { messages, completedDeltaLink, pendingNextLink };
+    return {
+      messages,
+      completedDeltaLink,
+      pendingNextLink,
+      missingCheckpoint,
+      removedCount,
+      skippedCount,
+    };
   }
 
   async sync(
@@ -1673,6 +1761,7 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     const inboxPending = inboxOut.pendingNextLink;
     const sentPending = sentOut.pendingNextLink;
     const hasPendingPages = Boolean(inboxPending || sentPending);
+    const missingCheckpoint = inboxOut.missingCheckpoint || sentOut.missingCheckpoint;
 
     const nextCursor: Record<string, unknown> = {
       ...cursor,
@@ -1694,10 +1783,6 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     }
 
     if (hasPendingPages) {
-      const pendingFolders = [
-        ...(inboxPending ? ['inbox'] : []),
-        ...(sentPending ? ['sent'] : []),
-      ];
       if (inboxPending) {
         nextCursor.inboxNextLink = inboxPending;
       } else {
@@ -1710,13 +1795,27 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       }
       nextCursor.m365NextLink = inboxPending ?? sentPending;
       nextCursor.hasPendingPages = true;
-      nextCursor.syncHealth = 'degraded';
-      nextCursor.lastSyncError = `Microsoft 365 delta sync has unfinished continuation pages (${pendingFolders.join(', ')})`;
     } else {
       delete nextCursor.inboxNextLink;
       delete nextCursor.sentNextLink;
       delete nextCursor.m365NextLink;
       delete nextCursor.hasPendingPages;
+    }
+
+    if (missingCheckpoint) {
+      nextCursor.missingDeltaCheckpoint = true;
+      nextCursor.syncHealth = 'degraded';
+      nextCursor.lastSyncError = 'm365_missing_delta_checkpoint';
+    } else if (hasPendingPages) {
+      const pendingFolders = [
+        ...(inboxPending ? ['inbox'] : []),
+        ...(sentPending ? ['sent'] : []),
+      ];
+      delete nextCursor.missingDeltaCheckpoint;
+      nextCursor.syncHealth = 'degraded';
+      nextCursor.lastSyncError = `Microsoft 365 delta sync has unfinished continuation pages (${pendingFolders.join(', ')})`;
+    } else {
+      delete nextCursor.missingDeltaCheckpoint;
       delete nextCursor.lastSyncError;
       nextCursor.syncHealth = 'healthy';
       nextCursor.lastSyncedAt = nowIso;
@@ -1726,6 +1825,7 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     return {
       messages,
       nextCursor,
+      removedCount: inboxOut.removedCount + sentOut.removedCount,
     };
   }
 
@@ -1739,10 +1839,11 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     const extraHeaders = sanitizeOutboundHeaders(input.headers);
     const safeThreadId =
       input.threadId !== undefined ? assertSafeHeaderValue(input.threadId, 'Thread-Id').trim() || null : null;
+    const rfcMessageId = buildDeterministicM365RfcMessageId(input);
     const hasNonXHeaders = extraHeaders.some(([name]) => !name.toLowerCase().startsWith('x-'));
 
     if (hasNonXHeaders || input.inReplyTo || (input.references && input.references.length > 0)) {
-      const mimeMessage = buildRepOutboundMimeMessage(input, extraHeaders, 'm365');
+      const mimeMessage = buildRepOutboundMimeMessage(input, extraHeaders, 'm365', rfcMessageId);
       const mimeBase64 = Buffer.from(mimeMessage, 'utf8').toString('base64');
       const res = await this.fetchImpl(`${this.baseUrl}/me/sendMail`, {
         method: 'POST',
@@ -1755,8 +1856,9 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       if (!res.ok) throw new Error(`Microsoft Graph send failed (${res.status}): ${await res.text()}`);
       return {
         provider: 'm365',
-        externalMessageId: `m365_${input.idempotencyKey}`,
+        externalMessageId: rfcMessageId,
         threadId: safeThreadId,
+        rfcMessageId,
       };
     }
 
@@ -1772,6 +1874,7 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       body: JSON.stringify({
         message: {
           subject,
+          internetMessageId: rfcMessageId,
           body: input.html
             ? { contentType: 'HTML', content: input.html }
             : { contentType: 'Text', content: input.text },
@@ -1784,8 +1887,9 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     if (!res.ok) throw new Error(`Microsoft Graph send failed (${res.status}): ${await res.text()}`);
     return {
       provider: 'm365',
-      externalMessageId: `m365_${input.idempotencyKey}`,
+      externalMessageId: rfcMessageId,
       threadId: safeThreadId,
+      rfcMessageId,
     };
   }
 }

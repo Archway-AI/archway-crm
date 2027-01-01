@@ -1754,5 +1754,214 @@ describe(
       assert.equal(localPost.status, 201, JSON.stringify(localPost.json));
       assert.equal(localPost.json.availability_status, 'local_only');
     });
+
+    it('R4 P0-5: gates buyer confirmation email behind external calendar creation (attempt #1 calendar throws + mail healthy -> 0 emails & retrying; attempt #2 calendar succeeds with https://meet.example/abc -> 1 email containing link & completed), keeps local_only immediate, and rejects malformed busy intervals with 503', async () => {
+      const monday = nextFutureMondayUtc();
+      const y = monday.getUTCFullYear();
+      const m = monday.getUTCMonth();
+      const d = monday.getUTCDate();
+      const slot1500Iso = new Date(Date.UTC(y, m, d, 15, 0, 0)).toISOString();
+      const slot1530Iso = new Date(Date.UTC(y, m, d, 15, 30, 0)).toISOString();
+
+      let failCalendar = true;
+      const r4Mail = createToggleMailTransport('resend');
+      const r4Events = new FixtureEvents();
+      const r4Created = createCrmApp({
+        repo,
+        mail: r4Mail,
+        events: r4Events,
+        ledger: createAutoApprovingLedger(),
+        calendarAdapters: {
+          google_calendar: {
+            provider: 'google_calendar',
+            async fetchFreeBusy() {
+              return [];
+            },
+            async createEvent() {
+              if (failCalendar) {
+                throw new Error('Google Calendar 503 temporary failure');
+              }
+              return {
+                provider: 'google_calendar',
+                externalEventId: 'gcal_evt_r4_abc',
+                htmlLink: 'https://calendar.example/event/abc',
+                meetingLink: 'https://meet.example/abc',
+              };
+            },
+          },
+        },
+        mailFrom: 'quotes@r2.example',
+        replyToDomain: 'inbound.r2.example',
+        replySigningSecret: 'r2_reply_secret_32_bytes_minimum_value',
+        portalSigningSecret: 'r2_portal_secret_32_bytes_minimum_value',
+        portalsBaseUrl: PORTALS_BASE,
+        publicBaseUrl: PUBLIC_API_BASE,
+        auth: { standaloneToken: TOKEN, defaultOrgId: ORG },
+      });
+
+      const hostOwnerId = 'host_r4_p05_cal_gate';
+      const calPut = await callApp(r4Created.app, 'PUT', '/v1/calendars', {
+        actorId: hostOwnerId,
+        body: {
+          provider: 'google_calendar',
+          calendar_email: 'host-r4-gate@r2.example',
+          connect_binding_ref: `env:${TEST_GCAL_ENV_KEY}`,
+          timezone: 'UTC',
+          working_hours: { days: [1, 2, 3, 4, 5], startHour: 9, endHour: 17, slotMinutes: 30, bufferMinutes: 0 },
+        },
+      });
+      assert.equal(calPut.status, 200, JSON.stringify(calPut.json));
+
+      const tokRes = await callApp(r4Created.app, 'POST', '/v1/portals/tokens', {
+        body: {
+          kind: 'booking_link',
+          slug: 'r4_p05_gated_call',
+          config: { host_owner_id: hostOwnerId, duration_minutes: 30 },
+        },
+      });
+      assert.equal(tokRes.status, 201);
+
+      // Attempt #1: calendar throws while mail transport is 100% healthy -> 0 emails sent, outbox stays 'retrying'
+      const bookRes = await callApp(
+        r4Created.app,
+        'POST',
+        `/v1/public/bookings/${encodeURIComponent(tokRes.json.token)}`,
+        {
+          unauth: true,
+          body: {
+            guest_name: 'Test Buyer',
+            guest_email: 'test-r4-p05@northwindfreight.example',
+            slot_start_at: slot1500Iso,
+            duration_minutes: 30,
+            timezone: 'UTC',
+          },
+        },
+      );
+      assert.equal(bookRes.status, 201, JSON.stringify(bookRes.json));
+      assert.equal(bookRes.json.ok, true);
+      assert.equal(bookRes.json.delivery_pending, true);
+      assert.deepEqual(bookRes.json.pending_effects, ['calendar_created', 'mail_sent']);
+      assert.equal(bookRes.json.calendar_event, null);
+      assert.equal(r4Mail.sent.length, 0, 'must send 0 buyer confirmation emails on attempt #1 when external calendar fails');
+
+      const bookingId = String(bookRes.json.booking.id);
+      const outboxBefore = await withOrgReadQuery(
+        appPool,
+        ORG,
+        `SELECT status, step_receipts_json FROM public.crm_buyer_effect_outbox WHERE effect_key = $1`,
+        [`booking_create:${bookingId}`],
+      );
+      assert.equal(outboxBefore.rows[0].status, 'retrying');
+      assert.equal(outboxBefore.rows[0].step_receipts_json.calendar_created, undefined);
+      assert.equal(outboxBefore.rows[0].step_receipts_json.mail_sent, undefined);
+
+      // Attempt #2: calendar succeeds returning https://meet.example/abc -> 1 confirmation email with meeting link, outbox 'completed'
+      failCalendar = false;
+      const drained = await r4Created.drainBuyerEffectOutbox(ORG, { forceDue: true });
+      assert.equal(drained.claimed, 1);
+      assert.equal(drained.completed, 1);
+      assert.equal(r4Mail.sent.length, 1, 'attempt #2 must send exactly 1 buyer confirmation email');
+      assert.ok(
+        r4Mail.sent[0].text.includes('https://meet.example/abc'),
+        `confirmation email must include real meeting link; got: ${r4Mail.sent[0].text}`,
+      );
+
+      const outboxAfter = await withOrgReadQuery(
+        appPool,
+        ORG,
+        `SELECT status, step_receipts_json FROM public.crm_buyer_effect_outbox WHERE effect_key = $1`,
+        [`booking_create:${bookingId}`],
+      );
+      assert.equal(outboxAfter.rows[0].status, 'completed');
+      assert.equal(outboxAfter.rows[0].step_receipts_json.calendar_created?.calendar_event?.meetingLink, 'https://meet.example/abc');
+      assert.ok(outboxAfter.rows[0].step_receipts_json.mail_sent?.message_id);
+
+      // Local-only host (no external calendar connected) still sends local confirmation immediately with delivery_pending=false
+      const localTok = await callApp(r4Created.app, 'POST', '/v1/portals/tokens', {
+        body: {
+          kind: 'booking_link',
+          slug: 'r4_p05_local_immediate',
+          config: { host_owner_id: 'host_r4_local_immediate', duration_minutes: 30 },
+        },
+      });
+      assert.equal(localTok.status, 201);
+      const localBook = await callApp(
+        r4Created.app,
+        'POST',
+        `/v1/public/bookings/${encodeURIComponent(localTok.json.token)}`,
+        {
+          unauth: true,
+          body: {
+            guest_name: 'Local Immediate Guest',
+            guest_email: 'local-r4@northwindfreight.example',
+            slot_start_at: slot1530Iso,
+            duration_minutes: 30,
+            timezone: 'UTC',
+          },
+        },
+      );
+      assert.equal(localBook.status, 201, JSON.stringify(localBook.json));
+      assert.equal(localBook.json.delivery_pending, false);
+      assert.equal(localBook.json.availability_status, 'local_only');
+      assert.equal(r4Mail.sent.length, 2, 'local-only host must send confirmation email immediately');
+
+      // Malformed Google busy item missing `end` fails closed with availability_status=unavailable and HTTP 503
+      const malformedCalApp = createCrmApp({
+        repo,
+        mail: r4Mail,
+        events: r4Events,
+        ledger: createAutoApprovingLedger(),
+        calendarAdapters: {
+          google_calendar: new GoogleCalendarAdapter({
+            fetch: async () =>
+              new Response(
+                JSON.stringify({
+                  calendars: {
+                    'host-r4-gate@r2.example': { busy: [{ start: slot1530Iso }] },
+                  },
+                }),
+                { status: 200 },
+              ),
+          }),
+        },
+        mailFrom: 'quotes@r2.example',
+        replyToDomain: 'inbound.r2.example',
+        replySigningSecret: 'r2_reply_secret_32_bytes_minimum_value',
+        portalSigningSecret: 'r2_portal_secret_32_bytes_minimum_value',
+        portalsBaseUrl: PORTALS_BASE,
+        publicBaseUrl: PUBLIC_API_BASE,
+        auth: { standaloneToken: TOKEN, defaultOrgId: ORG },
+      }).app;
+
+      const badBusySlots = await callApp(
+        malformedCalApp,
+        'GET',
+        `/v1/public/bookings/${encodeURIComponent(tokRes.json.token)}/slots?days=10`,
+        { unauth: true },
+      );
+      assert.equal(badBusySlots.status, 200);
+      assert.equal(badBusySlots.json.availability_status, 'unavailable');
+      assert.equal(badBusySlots.json.external_calendar_synced, false);
+
+      const badBusyPost = await callApp(
+        malformedCalApp,
+        'POST',
+        `/v1/public/bookings/${encodeURIComponent(tokRes.json.token)}`,
+        {
+          unauth: true,
+          body: {
+            guest_name: 'Malformed Busy Guest',
+            guest_email: 'malformed-busy@northwindfreight.example',
+            slot_start_at: slot1530Iso,
+            duration_minutes: 30,
+            timezone: 'UTC',
+          },
+        },
+      );
+      assert.equal(badBusyPost.status, 503, JSON.stringify(badBusyPost.json));
+      assert.equal(badBusyPost.json.error.code, 'CALENDAR_AVAILABILITY_UNAVAILABLE');
+
+      await r4Events.settleHooks().catch(() => {});
+    });
   },
 );

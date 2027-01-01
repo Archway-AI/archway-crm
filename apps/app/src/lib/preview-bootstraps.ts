@@ -10,6 +10,7 @@ export function getPreviewDeliveryHealthSnapshot() {
     summary: {
       awaiting_receipt_count: 0,
       unknown_outcome_count: 0,
+      acknowledged_unadvanced_count: 0,
       pending_buyer_effects_count: 0,
       dead_letter_buyer_effects_count: 0,
       unhealthy_mailboxes_count: 0,

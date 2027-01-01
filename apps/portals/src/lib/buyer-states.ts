@@ -27,6 +27,7 @@ export function bookingAvailability(data: {
 
 export type BookingSubmitOutcome =
   | 'booked'
+  | 'booking_reserved_pending'
   | 'expired'
   | 'slot_taken'
   | 'calendar_unavailable'
@@ -35,10 +36,12 @@ export type BookingSubmitOutcome =
 
 export function bookingSubmitOutcome(
   status: number,
-  data: { ok?: boolean; error?: { code?: string } } | null | undefined,
+  data: { ok?: boolean; delivery_pending?: boolean; error?: { code?: string } } | null | undefined,
 ): BookingSubmitOutcome {
   const code = data?.error?.code;
-  if (status >= 200 && status < 300 && data?.ok === true) return 'booked';
+  if (status >= 200 && status < 300 && data?.ok === true) {
+    return data.delivery_pending === true ? 'booking_reserved_pending' : 'booked';
+  }
   if (code === 'INVALID_PORTAL_TOKEN' || code === 'PORTAL_TOKEN_INVALID') return 'expired';
   if (status === 409) return 'slot_taken';
   if (status === 503 && code === 'CALENDAR_AVAILABILITY_UNAVAILABLE') return 'calendar_unavailable';

@@ -963,6 +963,180 @@ describe(
       assert.equal(exportRes.headers.get('x-export-truncated'), 'false');
       assert.equal(exportRes.headers.get('x-export-limit-rows'), '5');
       assert.equal(exportRes.headers.get('x-export-limit-bytes'), String(25 * 1024 * 1024));
+
+      // 13. R4 S5.1: Acknowledged-but-unadvanced cadence dispatch surfaces in GET /v1/ops/delivery-health,
+      //     advances via action='advance_acknowledged' with 0 emails re-sent + missing activity reconstructed, and is idempotent!
+      const ackBeforeHealth = await (await fetchApi('GET', '/v1/ops/delivery-health')).json();
+      const ackCountBefore = ackBeforeHealth.summary.acknowledged_unadvanced_count;
+      assert.ok(
+        ackBeforeHealth.cadence_dispatches.some((r) => r.run_id === runSpoof.id && r.status === 'acknowledged_unadvanced'),
+        'runSpoof (reset to active step 0 with non-release receipt) must already surface as acknowledged_unadvanced',
+      );
+
+      const personAckStuck = await repo.createRecord(adminCtx, 'person', {
+        first_name: 'Devon',
+        last_name: 'AckStuck',
+        primary_email_norm: 'devon.ackstuck@harborops.example',
+        company_id: company.id,
+      });
+      const personAckFinal = await repo.createRecord(adminCtx, 'person', {
+        first_name: 'Priya',
+        last_name: 'AckFinal',
+        primary_email_norm: 'priya.ackfinal@harborops.example',
+        company_id: company.id,
+      });
+      const runAckStuck = await enrollRepCadence(workerDeps, adminCtx, {
+        mailbox_id: healthyMailbox.id,
+        person_id: personAckStuck.id,
+        cadence_slug: 'founder_ack_stuck',
+        steps: [
+          { delay_hours: 0, subject: 'Intro Note', body_text: 'Hello {{first_name}}' },
+          { delay_hours: 48, subject: 'Follow Up', body_text: 'Checking back {{first_name}}' },
+        ],
+      });
+      const runAckFinal = await enrollRepCadence(workerDeps, adminCtx, {
+        mailbox_id: healthyMailbox.id,
+        person_id: personAckFinal.id,
+        cadence_slug: 'founder_ack_final',
+        steps: [{ delay_hours: 0, subject: 'Final Touch', body_text: 'One last note {{first_name}}' }],
+      });
+
+      // Simulate worker crash AFTER recording provider receipt_id, BEFORE recording activity or advancing current_step.
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `INSERT INTO public.crm_cadence_dispatch_claims (org_id, run_id, step_index, transport)
+         VALUES ($1, $2, 0, 'adapter'), ($1, $3, 0, 'adapter')`,
+        [ORG_A, runAckStuck.id, runAckFinal.id],
+      );
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `UPDATE public.crm_cadence_dispatch_claims
+         SET receipt_id = $2, acknowledged_at = clock_timestamp()
+         WHERE run_id = $1 AND step_index = 0`,
+        [runAckStuck.id, 'gmail_ack_crash_001'],
+      );
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `UPDATE public.crm_cadence_dispatch_claims
+         SET receipt_id = $2, acknowledged_at = clock_timestamp()
+         WHERE run_id = $1 AND step_index = 0`,
+        [runAckFinal.id, 'gmail_ack_final_001'],
+      );
+
+      const ackHealthRes = await fetchApi('GET', '/v1/ops/delivery-health');
+      assert.equal(ackHealthRes.status, 200);
+      const ackHealth = await ackHealthRes.json();
+      assert.equal(ackHealth.summary.acknowledged_unadvanced_count, ackCountBefore + 2);
+      const ackStuckRow = ackHealth.cadence_dispatches.find((r) => r.run_id === runAckStuck.id);
+      assert.equal(ackStuckRow?.status, 'acknowledged_unadvanced');
+      assert.equal(ackStuckRow?.receipt_id, 'gmail_ack_crash_001');
+      assert.ok(ackStuckRow?.acknowledged_at);
+      assert.equal(
+        ackStuckRow?.recommended_action,
+        'Provider already accepted this step; advance the cadence without re-sending.',
+      );
+
+      // Unacknowledged claim MUST reject advance_acknowledged with 409 CADENCE_DISPATCH_NOT_ACKNOWLEDGED
+      const rejectUnackedAdv = await fetchApi(
+        'POST',
+        `/v1/ops/delivery-health/cadence-dispatches/${runAwaiting.id}/0/resolve`,
+        { action: 'advance_acknowledged' },
+      );
+      assert.equal(rejectUnackedAdv.status, 409);
+      assert.equal((await rejectUnackedAdv.json()).error.code, 'CADENCE_DISPATCH_NOT_ACKNOWLEDGED');
+
+      // Already-acknowledged claim MUST reject release_for_retry with 409 CADENCE_DISPATCH_ALREADY_ACKNOWLEDGED
+      const rejectAckRelease = await fetchApi(
+        'POST',
+        `/v1/ops/delivery-health/cadence-dispatches/${runAckStuck.id}/0/resolve`,
+        { action: 'release_for_retry' },
+      );
+      assert.equal(rejectAckRelease.status, 409);
+      assert.equal((await rejectAckRelease.json()).error.code, 'CADENCE_DISPATCH_ALREADY_ACKNOWLEDGED');
+
+      // 1-click advance_acknowledged advances step 0 -> 1 without contacting mail transport, records missing activity + sync event + audit event
+      const sentBeforeAckAdvance = mailTransport.sent.length;
+      const advStuckRes = await fetchApi(
+        'POST',
+        `/v1/ops/delivery-health/cadence-dispatches/${runAckStuck.id}/0/resolve`,
+        { action: 'advance_acknowledged', note: 'Crash after provider receipt' },
+      );
+      assert.equal(advStuckRes.status, 200);
+      const advStuckJson = await advStuckRes.json();
+      assert.equal(advStuckJson.ok, true);
+      assert.equal(advStuckJson.action, 'advance_acknowledged');
+      assert.equal(advStuckJson.receipt_id, 'gmail_ack_crash_001');
+      assert.equal(advStuckJson.already_resolved, false);
+      assert.equal(advStuckJson.released, false);
+      assert.equal(advStuckJson.run_status, 'active');
+      assert.equal(advStuckJson.current_step, 1);
+      assert.equal(mailTransport.sent.length, sentBeforeAckAdvance, 'advance_acknowledged must send 0 emails');
+
+      // Final-step acknowledged claim transitions cleanly to 'completed'
+      const advFinalRes = await fetchApi(
+        'POST',
+        `/v1/ops/delivery-health/cadence-dispatches/${runAckFinal.id}/0/resolve`,
+        { action: 'advance_acknowledged' },
+      );
+      assert.equal(advFinalRes.status, 200);
+      const advFinalJson = await advFinalRes.json();
+      assert.equal(advFinalJson.run_status, 'completed');
+      assert.equal(advFinalJson.current_step, 1);
+      assert.equal(advFinalJson.already_resolved, false);
+
+      // Missing sync event + activity were reconstructed once
+      const reconstructedSync = await withOrgReadQuery(
+        appPool,
+        ORG_A,
+        `SELECT external_message_id, activity_id
+         FROM public.crm_mailbox_sync_events
+         WHERE mailbox_id = $1 AND external_message_id = 'gmail_ack_crash_001'`,
+        [healthyMailbox.id],
+      );
+      assert.equal(reconstructedSync.rows.length, 1);
+      assert.ok(reconstructedSync.rows[0].activity_id);
+
+      // Repeat advance_acknowledged is idempotent: already_resolved=true, no step double-advance, no duplicate activity
+      const advStuckRepeat = await (
+        await fetchApi('POST', `/v1/ops/delivery-health/cadence-dispatches/${runAckStuck.id}/0/resolve`, {
+          action: 'advance_acknowledged',
+        })
+      ).json();
+      assert.equal(advStuckRepeat.ok, true);
+      assert.equal(advStuckRepeat.already_resolved, true);
+      assert.equal(advStuckRepeat.current_step, 1);
+      assert.equal(advStuckRepeat.run_status, 'active');
+      assert.equal(mailTransport.sent.length, sentBeforeAckAdvance);
+
+      const syncCountAfterRepeat = await withOrgReadQuery(
+        appPool,
+        ORG_A,
+        `SELECT count(*)::int AS c FROM public.crm_mailbox_sync_events WHERE mailbox_id = $1 AND external_message_id = 'gmail_ack_crash_001'`,
+        [healthyMailbox.id],
+      );
+      assert.equal(syncCountAfterRepeat.rows[0].c, 1);
+
+      const ackAudit = await withOrgReadQuery(
+        appPool,
+        ORG_A,
+        `SELECT action, field_changes_json FROM public.crm_audit_events
+         WHERE object_slug = 'cadence_run' AND record_id = $1 AND action = 'cadence_dispatch.advanced_acknowledged'`,
+        [runAckStuck.id],
+      );
+      assert.equal(ackAudit.rows.length, 1);
+      assert.equal(ackAudit.rows[0].field_changes_json.receipt_id, 'gmail_ack_crash_001');
+      assert.equal(ackAudit.rows[0].field_changes_json.recorded_missing_activity, true);
+
+      // Both resolved rows drop out of acknowledged_unadvanced_count in subsequent delivery-health snapshot
+      const ackHealthAfter = await (await fetchApi('GET', '/v1/ops/delivery-health')).json();
+      assert.equal(ackHealthAfter.summary.acknowledged_unadvanced_count, ackCountBefore);
+      assert.equal(
+        ackHealthAfter.cadence_dispatches.some((r) => r.run_id === runAckStuck.id || r.run_id === runAckFinal.id),
+        false,
+      );
     });
   },
 );

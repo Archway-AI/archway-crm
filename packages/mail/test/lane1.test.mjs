@@ -839,3 +839,189 @@ test('R2 P0-8: M365 preserves prior completed deltaLink while @odata.nextLink is
   assert.equal(staleByCursor.healthy, false);
   assert.equal(staleByCursor.stale, true);
 });
+
+test('R4 P0-6: M365 delta skips @removed tombstones and partial items without fabricating unknown@example.com, requires valid checkpoint before marking healthy, and reconciles outbound sends via deterministic RFC 5322 internetMessageId', async () => {
+  const fixedNow = new Date('2027-02-01T12:00:00.000Z');
+
+  // 1. Exact Astra reproduction: @removed tombstone + partial update item emit 0 fabricated inbound messages
+  const tombstoneAdapter = new Microsoft365GraphAdapter({
+    now: () => fixedNow,
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/mailFolders/sentitems/')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/sent-delta-ok',
+            value: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/inbox-delta-ok',
+          value: [
+            { id: 'gone', '@removed': { reason: 'deleted' } },
+            { id: 'partial_read_flag', isRead: true },
+          ],
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  const tombSync = await tombstoneAdapter.sync({}, { accessToken: 'tok_ms_r4' });
+  assert.equal(tombSync.messages.length, 0, '@removed tombstone and partial items must emit 0 inbound messages');
+  assert.equal(tombSync.removedCount, 1);
+  assert.equal(tombSync.nextCursor.syncHealth, 'healthy');
+  assert.equal(tombSync.nextCursor.deltaLink, 'https://graph.microsoft.com/v1.0/inbox-delta-ok');
+
+  // 2. HTTP 200 missing BOTH @odata.nextLink AND @odata.deltaLink must mark degraded with m365_missing_delta_checkpoint
+  const missingCheckpointAdapter = new Microsoft365GraphAdapter({
+    now: () => fixedNow,
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/mailFolders/sentitems/')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/sent-delta-ok',
+            value: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          value: [
+            {
+              id: 'real_in_1',
+              conversationId: 'conv_123',
+              internetMessageId: '<buyer-msg-1@northstar.example>',
+              subject: 'Checking pricing',
+              from: { emailAddress: { address: 'buyer@northstar.example' } },
+              toRecipients: [{ emailAddress: { address: 'rep@archway.io' } }],
+              receivedDateTime: '2027-02-01T11:55:00.000Z',
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  const missingOut = await missingCheckpointAdapter.sync(
+    { lastHealthySyncAt: '2027-02-01T10:00:00.000Z', syncHealth: 'healthy' },
+    { accessToken: 'tok_ms_r4' },
+  );
+  assert.equal(missingOut.messages.length, 1);
+  assert.equal(missingOut.messages[0].rfcMessageId, '<buyer-msg-1@northstar.example>');
+  assert.equal(missingOut.messages[0].threadId, 'conv_123');
+  assert.equal(missingOut.nextCursor.syncHealth, 'degraded');
+  assert.equal(missingOut.nextCursor.lastSyncError, 'm365_missing_delta_checkpoint');
+  assert.equal(missingOut.nextCursor.missingDeltaCheckpoint, true);
+  assert.equal(
+    missingOut.nextCursor.lastHealthySyncAt,
+    '2027-02-01T10:00:00.000Z',
+    'missing checkpoint must not advance lastHealthySyncAt',
+  );
+  assert.equal(assessMailboxSyncHealth(missingOut.nextCursor).healthy, false);
+  assert.equal(
+    assessMailboxSyncHealth({ ...missingOut.nextCursor, syncHealth: 'healthy' }).healthy,
+    false,
+  );
+
+  // 3. Deterministic RFC 5322 Message-ID on BOTH JSON and MIME outbound sends + Sent Items reconciliation
+  const captured = [];
+  let sentRfcIdFromJson = '';
+  const sendAndSyncAdapter = new Microsoft365GraphAdapter({
+    now: () => fixedNow,
+    fetch: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/me/sendMail')) {
+        const headers = Object.fromEntries(
+          Object.entries(init?.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]),
+        );
+        captured.push({ contentType: headers['content-type'] ?? '', body: String(init?.body ?? '') });
+        return new Response(null, { status: 202 });
+      }
+      if (u.includes('/mailFolders/inbox/')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/inbox-delta-done',
+            value: [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes('/mailFolders/sentitems/')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/sent-delta-done',
+            value: [
+              {
+                id: 'AAMkAGI2RealGraphSentId',
+                conversationId: 'AAQk_conv_outbound_1',
+                internetMessageId: sentRfcIdFromJson,
+                subject: 'Outbound intro',
+                from: { emailAddress: { address: 'rep@archway.io' } },
+                toRecipients: [{ emailAddress: { address: 'buyer@northstar.example' } }],
+                sentDateTime: '2027-02-01T12:00:00.000Z',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+
+  const jsonSend1 = await sendAndSyncAdapter.send(
+    {
+      fromEmail: 'rep@archway.io',
+      toEmail: 'buyer@northstar.example',
+      subject: 'Outbound intro',
+      text: 'Hello there',
+      idempotencyKey: 'cadence_run_42_step_0',
+    },
+    { accessToken: 'tok_ms_r4' },
+  );
+  const jsonSend2 = await sendAndSyncAdapter.send(
+    {
+      fromEmail: 'rep@archway.io',
+      toEmail: 'buyer@northstar.example',
+      subject: 'Outbound intro',
+      text: 'Hello there',
+      idempotencyKey: 'cadence_run_42_step_0',
+    },
+    { accessToken: 'tok_ms_r4' },
+  );
+  assert.match(String(jsonSend1.rfcMessageId), /^<acrm\.m365\.[0-9a-f]{32}@archway\.io>$/);
+  assert.equal(jsonSend1.rfcMessageId, jsonSend2.rfcMessageId, 'same idempotencyKey must produce identical RFC Message-ID');
+  assert.equal(jsonSend1.externalMessageId, jsonSend1.rfcMessageId);
+  sentRfcIdFromJson = jsonSend1.rfcMessageId;
+  const jsonBody = JSON.parse(captured[0].body);
+  assert.equal(jsonBody.message.internetMessageId, jsonSend1.rfcMessageId);
+
+  const mimeSend = await sendAndSyncAdapter.send(
+    {
+      fromEmail: 'rep@archway.io',
+      toEmail: 'buyer@northstar.example',
+      subject: 'Tracked cadence',
+      text: 'Plain body',
+      headers: { 'List-Unsubscribe': '<https://crm.example/unsub/1>' },
+      idempotencyKey: 'cadence_run_42_step_1',
+    },
+    { accessToken: 'tok_ms_r4' },
+  );
+  assert.match(String(mimeSend.rfcMessageId), /^<acrm\.m365\.[0-9a-f]{32}@archway\.io>$/);
+  assert.equal(mimeSend.externalMessageId, mimeSend.rfcMessageId);
+  const decodedMime = Buffer.from(captured[2].body, 'base64').toString('utf8');
+  assert.ok(decodedMime.includes(`Message-ID: ${mimeSend.rfcMessageId}\r\n`), decodedMime);
+
+  // Sent Items sync extracts internetMessageId + conversationId and reconciles with send() externalMessageId
+  const sentSync = await sendAndSyncAdapter.sync({}, { accessToken: 'tok_ms_r4' });
+  assert.equal(sentSync.messages.length, 1);
+  assert.equal(sentSync.messages[0].direction, 'outbound');
+  assert.equal(sentSync.messages[0].rfcMessageId, sentRfcIdFromJson);
+  assert.equal(sentSync.messages[0].externalMessageId, jsonSend1.externalMessageId);
+  assert.equal(sentSync.messages[0].threadId, 'AAQk_conv_outbound_1');
+});
