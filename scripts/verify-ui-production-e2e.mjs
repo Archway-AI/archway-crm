@@ -2,11 +2,13 @@
 /**
  * Production-backed Headless Chromium E2E Release Gate for Archway CRM.
  *
- * Boots a real isolated PostgreSQL 18 database (all 32 migrations + least-privilege
+ * Boots a real isolated PostgreSQL 18 database (all 33 migrations + least-privilege
  * NOSUPERUSER NOBYPASSRLS role with FORCE ROW LEVEL SECURITY), a real loopback HTTP
- * crm-api server, and a real production Next.js `apps/app` server with `CRM_API_URL`
- * configured (ZERO preview/sample mode fallback). Drives real end-to-end user flows
- * through headless Chromium via `gstack/browse/dist/browse`.
+ * crm-api server, a local loopback Apollo stub server, a real production Next.js
+ * `apps/app` server with `CRM_API_URL` configured (ZERO preview/sample mode fallback),
+ * AND a real compiled Astro `apps/portals` server (`dist/server/entry.mjs`). Drives
+ * real operator + buyer end-to-end flows through headless Chromium via
+ * `gstack/browse/dist/browse`.
  *
  * Usage:
  *   CRM_TEST_DATABASE_URL="postgres://user@127.0.0.1:5432/postgres" \
@@ -46,6 +48,8 @@ import { ConnectionsEventEmitter, createCrmApp } from '../apps/api/dist/index.js
 const execFileAsync = promisify(execFile);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const APP_DIR = path.join(ROOT, 'apps/app');
+const PORTALS_DIR = path.join(ROOT, 'apps/portals');
+const PORTALS_ENTRY = path.join(PORTALS_DIR, 'dist/server/entry.mjs');
 const OUT_DIR = process.env.CRM_E2E_SCREENSHOTS ? path.resolve(process.env.CRM_E2E_SCREENSHOTS) : '';
 const requireFromApi = createRequire(new URL('../apps/api/package.json', import.meta.url));
 const { getRequestListener } = requireFromApi('@hono/node-server');
@@ -84,6 +88,11 @@ if (!ADMIN_URL) {
 
 if (!fs.existsSync(path.join(APP_DIR, '.next', 'BUILD_ID'))) {
   console.error('apps/app production build is missing (.next/BUILD_ID not found). Run `pnpm -r build` first.');
+  process.exit(1);
+}
+
+if (!fs.existsSync(PORTALS_ENTRY)) {
+  console.error('apps/portals production build is missing (dist/server/entry.mjs not found). Run `pnpm -r build` first.');
   process.exit(1);
 }
 
@@ -225,25 +234,138 @@ async function killChildCleanly(child) {
   });
 }
 
+function startApolloLoopbackStub(expectedApiKey) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      let body = {};
+      try {
+        body = rawBody ? JSON.parse(rawBody) : {};
+      } catch {
+        body = {};
+      }
+      const url = req.url ?? '/';
+      requests.push({ method: req.method ?? 'GET', url, body });
+
+      if (req.headers['x-api-key'] !== expectedApiKey) {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid api key' }));
+        return;
+      }
+
+      if (url.includes('/mixed_people/api_search')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            people: [
+              {
+                id: 'ap_uiprod_maya',
+                first_name: 'Maya',
+                last_name_obfuscated: 'Ch***',
+                title: 'VP Operations',
+                has_email: true,
+                has_direct_phone: 'No',
+                city: 'Seattle',
+                country: 'US',
+                organization: {
+                  name: 'Fjord Analytics',
+                  primary_domain: 'fjordanalytics.example',
+                  industry: 'Data Infrastructure',
+                  estimated_num_employees: 85,
+                },
+              },
+            ],
+            pagination: { page: 1, per_page: 20, total_entries: 1, total_pages: 1 },
+          }),
+        );
+        return;
+      }
+
+      const enrichedPerson = {
+        id: 'ap_uiprod_maya',
+        first_name: 'Maya',
+        last_name: 'Chen',
+        name: 'Maya Chen',
+        title: 'VP Operations',
+        email: 'maya.chen@fjordanalytics.example',
+        email_status: 'verified',
+        linkedin_url: 'https://www.linkedin.com/in/maya-chen-fjord',
+        phone_numbers: [],
+      };
+
+      if (url.includes('/people/match')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ credits_consumed: 1, person: enrichedPerson }));
+        return;
+      }
+
+      if (url.includes('/people/bulk_match')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ credits_consumed: 1, matches: [enrichedPerson] }));
+        return;
+      }
+
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: `unexpected apollo stub path: ${url}` }));
+    });
+  });
+
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        reject(new Error('Failed to bind Apollo loopback stub port'));
+        return;
+      }
+      resolve({
+        server,
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        requests,
+        close: () => new Promise((done) => server.close(() => done())),
+      });
+    });
+  });
+}
+
 async function main() {
+  const prevApolloKey = process.env.CRM_ENRICH_APOLLO_KEY;
+  const APOLLO_STUB_KEY = `apollo_uiprod_${randomBytes(12).toString('hex')}`;
+  process.env.CRM_ENRICH_APOLLO_KEY = APOLLO_STUB_KEY;
+
   let serverPool;
   let adminPool;
   let appPool;
   let apiServer;
+  let apolloStub;
   let nextChild;
+  let portalsChild;
   let cleanupPromise = null;
 
   const nextStderrLines = [];
+  const portalsStderrLines = [];
   const apiStatusLog = [];
   const results = [];
 
   const cleanup = () => {
     if (cleanupPromise) return cleanupPromise;
     cleanupPromise = (async () => {
+      if (prevApolloKey === undefined) delete process.env.CRM_ENRICH_APOLLO_KEY;
+      else process.env.CRM_ENRICH_APOLLO_KEY = prevApolloKey;
+
       await runB('goto', 'about:blank').catch(() => {});
       await runB('closetab').catch(() => {});
+      await killChildCleanly(portalsChild);
+      portalsChild = undefined;
       await killChildCleanly(nextChild);
       nextChild = undefined;
+      if (apolloStub) {
+        await apolloStub.close().catch(() => {});
+        apolloStub = undefined;
+      }
       if (apiServer) {
         await new Promise((resolve) => apiServer.close(() => resolve()));
         apiServer = undefined;
@@ -308,9 +430,17 @@ async function main() {
     assert.equal(boot.ok, true);
     assert.equal(boot.seededDemoRecords, false);
 
-    // 2. Boot real loopback HTTP crm-api (with response status recorder)
+    // 2. Boot local loopback Apollo stub server + real loopback HTTP crm-api (with response status recorder)
+    apolloStub = await startApolloLoopbackStub(APOLLO_STUB_KEY);
+    const apolloLoopbackFetch = (targetUrl, init) => {
+      const rewritten = String(targetUrl).replace(/^https:\/\/api\.apollo\.io/i, apolloStub.baseUrl);
+      return fetch(rewritten, init);
+    };
+
     const appPort = await findFreePort();
     const appBaseUrl = `http://127.0.0.1:${appPort}`;
+    const portalsPort = await findFreePort();
+    const portalsBaseUrl = `http://127.0.0.1:${portalsPort}`;
 
     let apiFetch = null;
     apiServer = http.createServer(
@@ -336,13 +466,14 @@ async function main() {
       repo: new CrmRepository(appPool),
       mail,
       events,
+      enrichmentFetch: apolloLoopbackFetch,
       mailFrom: 'quotes@prod-e2e.example',
       replyToDomain: 'inbound.prod-e2e.example',
       replySigningSecret: 'uiprod_reply_secret_32_bytes_min_ok',
       portalSigningSecret: 'uiprod_portal_secret_32_bytes_min_ok',
       standaloneAuthSecret: STANDALONE_AUTH_SECRET,
       publicBaseUrl: apiBaseUrl,
-      portalsBaseUrl: 'https://portals.prod-e2e.example',
+      portalsBaseUrl,
       appBaseUrl,
       auth: {
         standaloneToken: STATIC_TOKEN,
@@ -388,6 +519,18 @@ async function main() {
     });
     assert.equal(setupRes.status, 201, JSON.stringify(setupRes.json));
     const adminUserId = setupRes.json.user.id;
+
+    // Configure org Enrichment Policy pointing Apollo at env:CRM_ENRICH_APOLLO_KEY (backed by loopback Apollo stub)
+    const apolloPolicyRes = await apiCall('PUT', '/v1/enrichment/policy', {
+      body: {
+        provider_order: ['apollo', 'deterministic'],
+        providers_config: {
+          apollo: { enabled: true, credential_ref: 'env:CRM_ENRICH_APOLLO_KEY' },
+          live_domain: { enabled: false },
+        },
+      },
+    });
+    assert.equal(apolloPolicyRes.status, 200, JSON.stringify(apolloPolicyRes.json));
 
     const mbRes = await apiCall('POST', '/v1/mailboxes', {
       body: {
@@ -533,6 +676,25 @@ async function main() {
     });
 
     await waitForHttp(`${appBaseUrl}/api/health`, 25000);
+
+    // 4b. Boot real compiled Astro apps/portals server wired to live crm-api + PG18
+    portalsChild = spawn(process.execPath, [PORTALS_ENTRY], {
+      cwd: PORTALS_DIR,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        NODE_ENV: 'production',
+        HOST: '127.0.0.1',
+        PORT: String(portalsPort),
+        CRM_API_URL: apiBaseUrl,
+        CRM_PORTALS_URL: portalsBaseUrl,
+        CRM_ALLOW_LOOPBACK_PUBLIC_URLS: '1',
+      },
+    });
+    portalsChild.stderr?.on('data', (chunk) => {
+      portalsStderrLines.push(chunk.toString('utf8'));
+    });
+    await waitForHttp(`${portalsBaseUrl}/api/health`, 20000);
 
     // Prepare isolated browser tab
     await runB('viewport', '1440x900');
@@ -743,9 +905,9 @@ async function main() {
     });
 
     // -------------------------------------------------------------------------
-    // Step 4: /directory/person -> ApolloProspectModal opens with real inputs & closes cleanly
+    // Step 4: /directory/person -> Live two-step Apollo Prospecting (search -> select -> save -> credit-confirmed enrich -> PG18)
     // -------------------------------------------------------------------------
-    await runStep(4, '/directory/person two-step ApolloProspectModal open/close cleanly', async () => {
+    await runStep(4, '/directory/person live two-step Apollo search -> save -> credit-confirmed enrich -> PG18', async () => {
       await runB('goto', `${appBaseUrl}/directory/person`);
       await waitForJs(`Boolean(document.getElementById('apollo-prospect-search'))`, 'Apollo button on /directory/person');
       await assertNoPreviewMode('/directory/person');
@@ -755,21 +917,129 @@ async function main() {
         `Boolean(document.querySelector('[role="dialog"][aria-label="Find prospects (Apollo)"]'))`,
         'ApolloProspectModal dialog visible',
       );
-      const inputCount = Number(
-        await runB(
-          'js',
-          `document.querySelectorAll('[role="dialog"][aria-label="Find prospects (Apollo)"] input').length`,
-        ),
-      );
-      assert.ok(inputCount >= 3, `Expected real search filter inputs in Apollo modal, got ${inputCount}`);
-      await snap('05-prod-apollo-modal.png');
 
-      await runB('press', 'Escape');
+      // Step 1: Enter filters and click Search Apollo (0 credits)
+      await runB(
+        'js',
+        `(() => {
+          const dlg = document.querySelector('[role="dialog"][aria-label="Find prospects (Apollo)"]');
+          const setVal = (el, val) => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, val);
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          };
+          const titles = dlg.querySelector('input[placeholder*="VP of Operations"]');
+          const domains = dlg.querySelector('input[placeholder*="northstarroasters"]');
+          if (!titles || !domains) throw new Error('Apollo search filter inputs not found');
+          setVal(titles, 'VP Operations');
+          setVal(domains, 'fjordanalytics.example');
+        })()`,
+      );
+      await runB(
+        'js',
+        `(() => {
+          const dlg = document.querySelector('[role="dialog"][aria-label="Find prospects (Apollo)"]');
+          const btn = [...dlg.querySelectorAll('button[type="submit"]')].find((b) => /Search Apollo/i.test(b.textContent ?? ''));
+          if (!btn) throw new Error('Search Apollo submit button not found');
+          btn.click();
+        })()`,
+      );
+      await waitForJs(
+        `(() => {
+          const sec = document.querySelector('[aria-label="Apollo search results"]');
+          const text = sec?.innerText ?? '';
+          return Boolean(sec && text.includes('Maya Ch***') && text.includes('Fjord Analytics'));
+        })()`,
+        '0-credit redacted Apollo search results rendered',
+      );
+      assert.ok(
+        apolloStub.requests.some((r) => r.url.includes('/mixed_people/api_search')),
+        'Expected loopback Apollo stub to receive /mixed_people/api_search',
+      );
+      assert.equal(
+        apolloStub.requests.filter((r) => r.url.includes('/people/match') || r.url.includes('/people/bulk_match')).length,
+        0,
+        'Zero credit-bearing enrich calls allowed during Step 1 search',
+      );
+
+      // Step 2a: Select redacted prospect and click Review & estimate credits (saves to CRM with 0 credits)
+      await runB(
+        'js',
+        `(() => {
+          const sec = document.querySelector('[aria-label="Apollo search results"]');
+          const cb = sec.querySelector('[aria-label^="Select Maya"]');
+          if (!cb) throw new Error('Select Maya checkbox not found');
+          cb.click();
+        })()`,
+      );
+      await waitForJs(
+        `Boolean([...document.querySelectorAll('[role="dialog"] button')].find((b) => !b.disabled && /Review & estimate credits \\(1 selected\\)/i.test(b.textContent ?? '')))`,
+        'Review & estimate credits button enabled',
+      );
+      await runB(
+        'js',
+        `[...document.querySelectorAll('[role="dialog"] button')].find((b) => !b.disabled && /Review & estimate credits/i.test(b.textContent ?? '')).click()`,
+      );
+      await waitForJs(
+        `(() => {
+          const sec = document.querySelector('[aria-label="Apollo credit confirmation"]');
+          const text = sec?.innerText ?? '';
+          return Boolean(sec && text.includes('Saved selection to CRM') && text.includes('Confirm & Enrich'));
+        })()`,
+        'Apollo credit confirmation step rendered after 0-credit save',
+      );
+      assert.equal(
+        apolloStub.requests.filter((r) => r.url.includes('/people/match') || r.url.includes('/people/bulk_match')).length,
+        0,
+        'Zero credit-bearing enrich calls allowed before clicking Confirm & Enrich',
+      );
+      await snap('05-prod-apollo-confirm.png');
+
+      // Step 2b: Confirm credit spend and run real credit-confirmed enrichment
+      await runB(
+        'js',
+        `[...document.querySelectorAll('[aria-label="Apollo credit confirmation"] button')].find((b) => !b.disabled && /Confirm & Enrich/i.test(b.textContent ?? '')).click()`,
+      );
+      await waitForJs(
+        `(() => {
+          const sec = document.querySelector('[aria-label="Apollo enrichment summary"]');
+          const text = sec?.innerText ?? '';
+          return Boolean(sec && text.includes('maya.chen@fjordanalytics.example') && text.includes('1 enriched'));
+        })()`,
+        'Apollo enrichment summary showing enriched email',
+      );
+      assert.equal(
+        apolloStub.requests.filter((r) => r.url.includes('/people/match') || r.url.includes('/people/bulk_match')).length,
+        1,
+        'Expected exactly 1 credit-confirmed Apollo enrich request',
+      );
+      await snap('05b-prod-apollo-enriched.png');
+
+      // Close modal cleanly via Done button
+      await runB(
+        'js',
+        `[...document.querySelectorAll('[aria-label="Apollo enrichment summary"] button')].find((b) => b.textContent?.trim() === 'Done').click()`,
+      );
       await waitForJs(
         `!document.querySelector('[role="dialog"][aria-label="Find prospects (Apollo)"]')`,
         'ApolloProspectModal closed cleanly',
       );
-      return `ApolloProspectModal opened (${inputCount} filter inputs) & closed with 0 errors`;
+
+      // Verify enriched email persisted directly in PostgreSQL 18 public.crm_people
+      const enrichedPerson = (
+        await withOrgReadQuery(
+          appPool,
+          ORG_ID,
+          `SELECT first_name, last_name, title, primary_email_norm
+           FROM public.crm_people
+           WHERE primary_email_norm = 'maya.chen@fjordanalytics.example'`,
+        )
+      ).rows[0];
+      assert.ok(enrichedPerson, 'Expected Apollo-enriched person persisted in PostgreSQL 18');
+      assert.equal(enrichedPerson.first_name, 'Maya');
+      assert.equal(enrichedPerson.last_name, 'Chen');
+      assert.equal(enrichedPerson.title, 'VP Operations');
+      return '0-credit search (Maya Ch***) -> save -> credit preview -> Confirm & Enrich -> maya.chen@fjordanalytics.example in PG18';
     });
 
     // Verify 0 console errors across Flows 1-4 before triggering the intentional 503 disconnected-mailbox send in Flow 5
@@ -917,9 +1187,241 @@ async function main() {
     });
 
     // -------------------------------------------------------------------------
-    // Step 7: Global zero console errors, zero uncaught page errors, zero unexpected HTTP 5xx
+    // Seed live buyer-portal quote + booking portal token in PG18 for Astro buyer flows (Steps 7 & 8)
     // -------------------------------------------------------------------------
-    await runStep(7, 'Zero console errors, zero uncaught page errors, zero unexpected HTTP 5xx', async () => {
+    const buyerCompany = (
+      await apiCall('POST', '/v1/objects/company/records', {
+        body: {
+          name: 'Harbor Buyer Corp',
+          domain_norm: 'harborbuyer.example',
+          industry: 'Logistics',
+          arr_cents: 2_400_000,
+          currency: 'USD',
+        },
+      })
+    ).json.record;
+    const buyerPerson = (
+      await apiCall('POST', '/v1/objects/person/records', {
+        body: {
+          first_name: 'Elena',
+          last_name: 'Buyer',
+          primary_email_norm: 'elena@harborbuyer.example',
+          company_id: buyerCompany.id,
+          consent_state: 'granted',
+        },
+      })
+    ).json.record;
+    const buyerDeal = (
+      await apiCall('POST', '/v1/objects/deal/records', {
+        body: {
+          title: 'Harbor Enterprise Annual Order',
+          pipeline_slug: 'sales',
+          stage_slug: 'proposal',
+          amount_cents: 2_400_000,
+          currency: 'USD',
+          company_id: buyerCompany.id,
+          primary_person_id: buyerPerson.id,
+        },
+      })
+    ).json.record;
+    const buyerQuote = (
+      await apiCall('POST', `/v1/deals/${buyerDeal.id}/quotes`, {
+        body: {
+          title: 'Harbor Annual Order Form',
+          recipient_email: 'elena@harborbuyer.example',
+          currency: 'USD',
+          line_items: [
+            { name: 'Enterprise Core License', sku: 'CORE-ENT-1Y', quantity: 1, unit_price_cents: 2_000_000 },
+            { name: 'Dedicated Onboarding', sku: 'ONB-PRO', quantity: 1, unit_price_cents: 400_000 },
+          ],
+        },
+      })
+    ).json.quote;
+    const buyerQuoteIssue = await apiCall('POST', `/v1/quotes/${buyerQuote.id}/decide`, {
+      body: { decision: 'approve', recipient_email: 'elena@harborbuyer.example' },
+    });
+    assert.equal(buyerQuoteIssue.status, 200, JSON.stringify(buyerQuoteIssue.json));
+    const buyerRoomUrl = String(buyerQuoteIssue.json.buyer_room_url ?? '');
+    assert.ok(
+      buyerRoomUrl.startsWith(`${portalsBaseUrl}/q/`),
+      `Expected buyer_room_url to start with ${portalsBaseUrl}/q/, got ${buyerRoomUrl}`,
+    );
+    const buyerQuoteToken = decodeURIComponent(buyerRoomUrl.slice(`${portalsBaseUrl}/q/`.length));
+    assert.ok(buyerQuoteToken.length > 10);
+
+    const bookingTokRes = await apiCall('POST', '/v1/portals/tokens', {
+      body: {
+        kind: 'booking_link',
+        slug: `buyer_e2e_call_${SUFFIX}`,
+        config: { host_owner_id: adminUserId, duration_minutes: 30 },
+      },
+    });
+    assert.equal(bookingTokRes.status, 201, JSON.stringify(bookingTokRes.json));
+    const buyerBookingToken = bookingTokRes.json.token;
+
+    // -------------------------------------------------------------------------
+    // Step 7: Real Astro Buyer Quote Room (/q/<token>): render, PDF download (%PDF), accept -> PG18 closed_won
+    // -------------------------------------------------------------------------
+    await runStep(7, 'Astro Buyer Quote Room /q/<token> view, PDF (%PDF) & accept -> PG18 closed_won', async () => {
+      await runB('goto', `${portalsBaseUrl}/q/${encodeURIComponent(buyerQuoteToken)}`);
+      await waitForJs(
+        `(() => {
+          const t = document.body?.innerText ?? '';
+          return t.includes('Harbor Annual Order Form') &&
+            t.includes('Enterprise Core License') &&
+            t.includes('Dedicated Onboarding') &&
+            t.includes('$24,000.00');
+        })()`,
+        'live Astro quote room with line items and $24,000.00 total',
+      );
+      const hasPreviewBanner = await runB('js', `Boolean((document.body?.innerText ?? '').includes('Sample quote'))`);
+      assert.equal(hasPreviewBanner, 'false', 'Live Astro quote room must NOT render sample quote banner');
+      await snap('09-prod-portal-quote-view.png');
+
+      // Verify PDF download link served by Astro /api/quote-pdf/:token returns HTTP 200 starting with %PDF
+      const pdfCheckRaw = await runB(
+        'js',
+        `(async () => {
+          const link = document.querySelector('a[href^="/api/quote-pdf/"]');
+          if (!link) throw new Error('Download PDF link not found');
+          const res = await fetch(link.getAttribute('href'), { cache: 'no-store' });
+          const buf = new Uint8Array(await res.arrayBuffer());
+          const head = String.fromCharCode(...buf.slice(0, 8));
+          return JSON.stringify({
+            status: res.status,
+            contentType: res.headers.get('content-type') ?? '',
+            head,
+            bytes: buf.byteLength,
+          });
+        })()`,
+      );
+      const pdfCheck = JSON.parse(pdfCheckRaw);
+      assert.equal(pdfCheck.status, 200, JSON.stringify(pdfCheck));
+      assert.ok(pdfCheck.contentType.includes('application/pdf'), JSON.stringify(pdfCheck));
+      assert.ok(pdfCheck.head.startsWith('%PDF'), `Expected %PDF header, got ${JSON.stringify(pdfCheck)}`);
+      assert.ok(pdfCheck.bytes > 200);
+
+      // Navigate to the signature section, fill signer form, check acceptance, and submit in the browser
+      await runB('js', `location.hash = '#signature'`);
+      await waitForJs(`Boolean(document.querySelector('#signature input[name="signer_name"]'))`, 'Quote signature form visible');
+      await runB('fill', '#signature input[name="signer_name"]', 'Elena Buyer');
+      await runB('fill', '#signature input[name="signer_email"]', 'elena@harborbuyer.example');
+      await runB('fill', '#signature input[name="po_number"]', 'PO-E2E-2027');
+      await runB(
+        'js',
+        `(() => {
+          const cb = document.querySelector('#signature input[name="accept_quote"]');
+          if (!cb) throw new Error('accept_quote checkbox not found');
+          if (!cb.checked) cb.click();
+        })()`,
+      );
+      await runB('click', '#signature button[type="submit"]');
+      await runB('wait', '--load');
+      await waitForJs(
+        `(() => {
+          const t = document.body?.innerText ?? '';
+          return t.includes('Quote Accepted') && t.includes('Elena Buyer') && !t.includes('sample signature');
+        })()`,
+        'live Quote Accepted confirmation banner in Astro portal',
+      );
+      await snap('10-prod-portal-quote-accepted.png');
+
+      // Assert directly in PostgreSQL 18 that quote is accepted AND deal transitioned to closed_won
+      const dbQuote = (
+        await withOrgReadQuery(
+          appPool,
+          ORG_ID,
+          `SELECT status, signed_at FROM public.crm_quotes WHERE id = $1`,
+          [buyerQuote.id],
+        )
+      ).rows[0];
+      assert.equal(dbQuote.status, 'accepted');
+      assert.ok(dbQuote.signed_at, 'Expected signed_at timestamp in PG18');
+
+      const dbDeal = (
+        await withOrgReadQuery(
+          appPool,
+          ORG_ID,
+          `SELECT stage_slug, status FROM public.crm_deals WHERE id = $1`,
+          [buyerDeal.id],
+        )
+      ).rows[0];
+      assert.equal(dbDeal.stage_slug, 'closed_won');
+      assert.equal(dbDeal.status, 'won');
+      return `quote rendered ($24,000.00) + PDF ${pdfCheck.bytes}B (%PDF) + accepted -> PG18 stage_slug=closed_won`;
+    });
+
+    // -------------------------------------------------------------------------
+    // Step 8: Real Astro Public Booking Portal (/book/<token>): slot select + book -> PG18 crm_bookings
+    // -------------------------------------------------------------------------
+    await runStep(8, 'Astro Public Booking Portal /book/<token> slot booking verified in PG18', async () => {
+      await runB('goto', `${portalsBaseUrl}/book/${encodeURIComponent(buyerBookingToken)}`);
+      await waitForJs(
+        `(() => {
+          const radios = document.querySelectorAll('.booking-times input[type="radio"][name="slot_start_at"]');
+          const nextBtn = document.querySelector('.booking-next');
+          return radios.length > 0 && Boolean(nextBtn);
+        })()`,
+        'live Astro booking slots and Continue button rendered',
+      );
+      const hasSampleBooking = await runB('js', `Boolean((document.body?.innerText ?? '').includes('Sample booking'))`);
+      assert.equal(hasSampleBooking, 'false', 'Live Astro booking portal must NOT render Sample booking badge');
+
+      // Choose an available slot, advance to guest details step, fill details, and submit
+      const chosenSlotStartAt = await runB(
+        'js',
+        `(() => {
+          const radios = [...document.querySelectorAll('.booking-times input[type="radio"][name="slot_start_at"]')];
+          const target = radios[1] ?? radios[0];
+          target.click();
+          document.querySelector('.booking-next').click();
+          return target.value;
+        })()`,
+      );
+      assert.ok(chosenSlotStartAt.length > 10, `Expected ISO slot_start_at, got ${chosenSlotStartAt}`);
+      await waitForJs(
+        `document.querySelector('.booking-form')?.dataset.step === 'details'`,
+        'booking details form step active',
+      );
+      await runB('fill', '.booking-form input[name="guest_name"]', 'Jordan Buyer');
+      await runB('fill', '.booking-form input[name="guest_email"]', 'jordan-book@harborbuyer.example');
+      await runB('fill', '.booking-form input[name="company_name"]', 'Harbor Buyer Corp');
+      await snap('11-prod-portal-booking-form.png');
+
+      await runB('click', '.booking-form button[type="submit"]');
+      await runB('wait', '--load');
+      await waitForJs(
+        `(() => {
+          const sec = document.querySelector('.booking-confirmation');
+          const t = sec?.innerText ?? '';
+          return Boolean(sec && t.includes('Your call is booked') && t.includes('jordan-book@harborbuyer.example') && !t.includes('sample confirmation'));
+        })()`,
+        'live Astro booking confirmation rendered',
+      );
+      await snap('12-prod-portal-booking-confirmed.png');
+
+      // Assert persisted directly in PostgreSQL 18 public.crm_bookings
+      const dbBooking = (
+        await withOrgReadQuery(
+          appPool,
+          ORG_ID,
+          `SELECT guest_name, guest_email_norm, status, slot_start_at
+           FROM public.crm_bookings
+           WHERE guest_email_norm = 'jordan-book@harborbuyer.example'`,
+        )
+      ).rows[0];
+      assert.ok(dbBooking, 'Expected persisted booking row in PostgreSQL 18 crm_bookings');
+      assert.equal(dbBooking.guest_name, 'Jordan Buyer');
+      assert.equal(dbBooking.guest_email_norm, 'jordan-book@harborbuyer.example');
+      assert.equal(dbBooking.status, 'confirmed');
+      assert.equal(new Date(dbBooking.slot_start_at).toISOString(), new Date(chosenSlotStartAt).toISOString());
+      return `booked ${chosenSlotStartAt} for jordan-book@harborbuyer.example -> confirmed in PG18 crm_bookings`;
+    });
+
+    // -------------------------------------------------------------------------
+    // Step 9: Global zero console errors, zero uncaught page errors, zero unexpected HTTP 5xx (apps/app + apps/portals)
+    // -------------------------------------------------------------------------
+    await runStep(9, 'Global audit: 0 console errors, 0 uncaught page errors, 0 unexpected 5xx (app + portals)', async () => {
       const postConsole = stripUntrustedEnvelope(await runB('console', '--errors'));
       assert.ok(
         !postConsole || postConsole.includes('(no console errors)'),
@@ -968,6 +1470,9 @@ async function main() {
     }
     if (nextStderrLines.length > 0) {
       console.error('Next.js stderr tail:\n' + nextStderrLines.slice(-10).join(''));
+    }
+    if (portalsStderrLines.length > 0) {
+      console.error('Astro Portals stderr tail:\n' + portalsStderrLines.slice(-10).join(''));
     }
     throw err;
   } finally {
