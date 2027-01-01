@@ -61,6 +61,15 @@ const LOCAL_WORKSTATION_PATH_RE = new RegExp(
 );
 const LOCAL_PATH_SKIP_DIRS = new Set(['node_modules', 'target', '.git', '.next', 'dist', '.astro']);
 
+const REQUIRED_COMPOSE_MAIL_PROVIDER_ENVS = [
+  'RESEND_API_KEY',
+  'AWS_SES_REGION',
+  'AWS_SES_ACCESS_KEY_ID',
+  'AWS_SES_SECRET_ACCESS_KEY',
+  'AWS_SES_SESSION_TOKEN',
+];
+const COMPOSE_MAIL_SERVICES = ['crm-api', 'crm-worker'];
+
 function tokenizeSpdx(expr, { allowCargoSlash = false } = {}) {
   const tokens = [];
   let i = 0;
@@ -421,6 +430,189 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
   return errors;
 }
 
+export function computeMigrationManifestDigest(sqlDir = path.join(ROOT, 'sql')) {
+  if (!existsSync(sqlDir)) {
+    return { count: 0, digest: null, files: [] };
+  }
+  const files = readdirSync(sqlDir)
+    .filter((f) => /^\d{4}_.+\.sql$/.test(f))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  if (files.length === 0) {
+    return { count: 0, digest: null, files: [] };
+  }
+  const manifestLines = files.map((file) => {
+    const fileSha = createHash('sha256').update(readFileSync(path.join(sqlDir, file))).digest('hex');
+    return `${fileSha}  sql/${file}`;
+  });
+  const digest = createHash('sha256').update(`${manifestLines.join('\n')}\n`, 'utf8').digest('hex');
+  return { count: files.length, digest, files };
+}
+
+export function checkDeployMigrationDigestParity(root = ROOT, sqlDir = path.join(root, 'sql')) {
+  const errors = [];
+  const deployDir = path.join(root, 'deploy');
+  if (!existsSync(deployDir)) return errors;
+
+  const deployDocPath = path.join(deployDir, 'DEPLOY.md');
+  if (!existsSync(deployDocPath)) {
+    return ['[deploy-migrations] Missing deploy/DEPLOY.md.'];
+  }
+
+  const { count, digest } = computeMigrationManifestDigest(sqlDir);
+  if (count === 0 || !digest) {
+    return ['[deploy-migrations] No numbered sql/NNNN_*.sql migrations found.'];
+  }
+
+  const deployMd = readFileSync(deployDocPath, 'utf8');
+  const countPattern = new RegExp(`\\b${count}(?:-file|\\s+(?:sql\\s+)?migrations?)\\b`, 'i');
+  if (!countPattern.test(deployMd)) {
+    errors.push(
+      `[deploy-migrations] deploy/DEPLOY.md does not document the current migration count (${count}-file digest). Update deploy/DEPLOY.md to match sql/[0-9][0-9][0-9][0-9]_*.sql.`,
+    );
+  }
+  if (!deployMd.includes(digest)) {
+    errors.push(
+      `[deploy-migrations] deploy/DEPLOY.md does not contain the computed ${count}-file migration manifest SHA-256 digest ${digest}. Update deploy/DEPLOY.md to match sql/[0-9][0-9][0-9][0-9]_*.sql.`,
+    );
+  }
+  return errors;
+}
+
+function parseComposeServiceEnvMaps(composeYaml) {
+  const lines = composeYaml.split(/\r?\n/);
+  const serviceEnvs = new Map();
+  let servicesIndent = null;
+  let currentService = null;
+  let currentServiceIndent = null;
+  let inEnvironment = false;
+  let environmentIndent = null;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    if (servicesIndent === null) {
+      if (/^services\s*:\s*(?:#.*)?$/.test(trimmed)) {
+        servicesIndent = indent;
+      }
+      continue;
+    }
+
+    if (indent <= servicesIndent) {
+      servicesIndent = null;
+      currentService = null;
+      currentServiceIndent = null;
+      inEnvironment = false;
+      environmentIndent = null;
+      if (/^services\s*:\s*(?:#.*)?$/.test(trimmed)) {
+        servicesIndent = indent;
+      }
+      continue;
+    }
+
+    if (currentServiceIndent === null || indent === currentServiceIndent) {
+      const svcMatch = /^([A-Za-z0-9_.-]+)\s*:\s*(?:#.*)?$/.exec(trimmed);
+      if (svcMatch) {
+        currentService = svcMatch[1];
+        currentServiceIndent = indent;
+        if (!serviceEnvs.has(currentService)) serviceEnvs.set(currentService, new Map());
+        inEnvironment = false;
+        environmentIndent = null;
+        continue;
+      }
+    }
+
+    if (!currentService) continue;
+
+    if (inEnvironment) {
+      if (indent < environmentIndent || (indent === environmentIndent && !trimmed.startsWith('-'))) {
+        inEnvironment = false;
+        environmentIndent = null;
+      } else {
+        const envMap = serviceEnvs.get(currentService);
+        if (trimmed.startsWith('-')) {
+          const item = trimmed.slice(1).trim().replace(/\s+#.*$/, '').trim().replace(/^["']|["']$/g, '');
+          const listMatch = /^([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*(.*))?$/.exec(item);
+          if (listMatch) {
+            const key = listMatch[1];
+            const val = listMatch[2] === undefined ? `\${${key}}` : listMatch[2].trim();
+            envMap.set(key, val);
+            continue;
+          }
+        }
+        const mapMatch = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/.exec(trimmed);
+        if (mapMatch) {
+          const key = mapMatch[1];
+          const val = mapMatch[2].replace(/\s+#.*$/, '').trim();
+          envMap.set(key, val);
+          continue;
+        }
+      }
+    }
+
+    if (!inEnvironment && /^environment\s*:\s*(?:#.*)?$/.test(trimmed)) {
+      inEnvironment = true;
+      environmentIndent = indent;
+    }
+  }
+
+  return serviceEnvs;
+}
+
+export function checkComposeMailProviderEnvParity(root = ROOT) {
+  const errors = [];
+  const deployDir = path.join(root, 'deploy');
+  if (!existsSync(deployDir)) return errors;
+
+  const composePath = path.join(deployDir, 'docker-compose.prod.yml');
+  if (!existsSync(composePath)) {
+    return ['[compose-env] Missing deploy/docker-compose.prod.yml.'];
+  }
+
+  const requiredVars = new Set(REQUIRED_COMPOSE_MAIL_PROVIDER_ENVS);
+  const shadowPath = path.join(root, 'packages', 'mail', 'src', 'shadow.ts');
+  if (existsSync(shadowPath)) {
+    const shadowSrc = readFileSync(shadowPath, 'utf8');
+    for (const match of shadowSrc.matchAll(/\benv\.((?:RESEND|AWS_SES)_[A-Z0-9_]+)\b/g)) {
+      requiredVars.add(match[1]);
+    }
+  }
+
+  const serviceEnvs = parseComposeServiceEnvMaps(readFileSync(composePath, 'utf8'));
+  for (const serviceName of COMPOSE_MAIL_SERVICES) {
+    const envMap = serviceEnvs.get(serviceName);
+    if (!envMap) {
+      errors.push(`[compose-env] deploy/docker-compose.prod.yml is missing service "${serviceName}".`);
+      continue;
+    }
+    for (const envVar of requiredVars) {
+      const forwarded = envMap.get(envVar);
+      if (forwarded === undefined) {
+        errors.push(
+          `[compose-env] deploy/docker-compose.prod.yml service "${serviceName}" does not forward ${envVar}. Add "${envVar}: \${${envVar}:-}" under services.${serviceName}.environment.`,
+        );
+        continue;
+      }
+      const unquoted = forwarded.replace(/^["']|["']$/g, '');
+      const forwardsSameVar =
+        unquoted === `$${envVar}` ||
+        unquoted.includes(`\${${envVar}}`) ||
+        unquoted.includes(`\${${envVar}:`) ||
+        unquoted.includes(`\${${envVar}-`) ||
+        unquoted.includes(`\${${envVar}?`) ||
+        unquoted.includes(`\${${envVar}+`);
+      if (!forwardsSameVar) {
+        errors.push(
+          `[compose-env] deploy/docker-compose.prod.yml service "${serviceName}" sets ${envVar} to "${forwarded}" instead of forwarding \${${envVar}:-}.`,
+        );
+      }
+    }
+  }
+
+  return errors;
+}
+
 export function checkAgentPackIntegrity(root = ROOT) {
   const errors = [];
   const packDir = path.join(root, 'agent-pack');
@@ -531,6 +723,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     ...checkNoEnterpriseDirs(rootArg),
     ...checkNoLocalWorkstationPaths(rootArg),
     ...checkSqlMultiTenancyAndCredentials(sqlDirArg),
+    ...checkDeployMigrationDigestParity(rootArg, sqlDirArg),
+    ...checkComposeMailProviderEnvParity(rootArg),
     ...checkAgentPackIntegrity(rootArg),
     ...npm.errors,
     ...rust.errors,
@@ -540,5 +734,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.exit(1);
   }
   const rustSummary = rust.count === null ? 'Rust license audit skipped (cargo not on PATH; set CRM_REQUIRE_CARGO=1 to require)' : `${rust.count} Rust crates`;
-  console.log(`Invariants OK: SQL FORCE RLS + frozen migrations + role checks, 0 enterprise dirs, 0 local paths, ${npm.count} npm packages, ${rustSummary}.`);
+  console.log(`Invariants OK: SQL FORCE RLS + frozen migrations + deploy digest + compose mail env + role checks, 0 enterprise dirs, 0 local paths, ${npm.count} npm packages, ${rustSummary}.`);
 }

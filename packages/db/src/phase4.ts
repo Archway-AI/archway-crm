@@ -2,13 +2,16 @@ import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import {
   deriveImportedDealProbabilityBps,
+  isImportedDealStageMatched,
   normalizeDomain,
   normalizeEmail,
   parseIncumbentCrmExport,
   resolveImportedDealStage,
+  resolveImportedPipelineSlug,
   type MigrationConsentState,
   type MigrationNumberFormat,
   type MigrationSource,
+  type PipelineRef,
   type PipelineStageRef,
 } from '@archwayai/crm-contracts';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
@@ -360,43 +363,64 @@ export class CrmPhase4Repository {
 
     const out = await withOrgTx(this.pool, ctx.orgId, async (client) => {
       let resolvedPipelineSlug = explicitPipelineSlug;
+      const activePipelines: PipelineRef[] = [];
       const stagesByPipeline = new Map<string, PipelineStageRef[]>();
+      const preParseWarnings: string[] = [];
 
       if (input.dealsCsv?.trim()) {
-        if (!resolvedPipelineSlug) {
-          const defaultPipRes = await client.query<{ slug: string }>(
-            `SELECT slug
-             FROM public.crm_pipelines
-             WHERE archived_at IS NULL
-             ORDER BY is_default DESC, display_order ASC, slug ASC
-             LIMIT 1`,
-          );
-          resolvedPipelineSlug = defaultPipRes.rows[0]?.slug ?? 'sales';
-        }
         const pipelineStagesRes = await client.query<{
           pipeline_slug: string;
-          slug: string;
-          name: string;
-          stage_category: 'open' | 'won' | 'lost';
-          position: number;
+          pipeline_name: string;
+          slug: string | null;
+          name: string | null;
+          stage_category: 'open' | 'won' | 'lost' | null;
+          position: number | null;
           probability_bps: number | null;
         }>(
-          `SELECT p.slug AS pipeline_slug, s.slug, s.name, s.stage_category, s.position, s.probability_bps
-           FROM public.crm_pipeline_stages s
-           JOIN public.crm_pipelines p ON p.org_id = s.org_id AND p.id = s.pipeline_id
+          `SELECT p.slug AS pipeline_slug, p.name AS pipeline_name,
+                  s.slug, s.name, s.stage_category, s.position, s.probability_bps
+           FROM public.crm_pipelines p
+           LEFT JOIN public.crm_pipeline_stages s
+             ON s.org_id = p.org_id AND s.pipeline_id = p.id
            WHERE p.archived_at IS NULL
-           ORDER BY p.slug ASC, s.position ASC, s.slug ASC`,
+           ORDER BY p.is_default DESC, p.display_order ASC, p.slug ASC, s.position ASC, s.slug ASC`,
         );
+        const seenPipelines = new Set<string>();
         for (const row of pipelineStagesRes.rows) {
-          const list = stagesByPipeline.get(row.pipeline_slug) ?? [];
-          list.push({
-            slug: row.slug,
-            name: row.name,
-            stage_category: row.stage_category,
-            position: row.position,
-            probability_bps: row.probability_bps !== null ? Number(row.probability_bps) : null,
-          });
-          stagesByPipeline.set(row.pipeline_slug, list);
+          if (!seenPipelines.has(row.pipeline_slug)) {
+            seenPipelines.add(row.pipeline_slug);
+            activePipelines.push({ slug: row.pipeline_slug, name: row.pipeline_name });
+            stagesByPipeline.set(row.pipeline_slug, []);
+          }
+          if (row.slug !== null) {
+            const list = stagesByPipeline.get(row.pipeline_slug)!;
+            list.push({
+              slug: row.slug,
+              name: row.name ?? row.slug,
+              stage_category: row.stage_category ?? 'open',
+              position: row.position ?? list.length,
+              probability_bps: row.probability_bps !== null ? Number(row.probability_bps) : null,
+            });
+          }
+        }
+
+        const activeDefaultPipelineSlug = activePipelines[0]?.slug ?? 'sales';
+        if (!resolvedPipelineSlug) {
+          resolvedPipelineSlug = activeDefaultPipelineSlug;
+        } else if (activePipelines.length > 0) {
+          const matchedDefault = resolveImportedPipelineSlug(
+            resolvedPipelineSlug,
+            activePipelines,
+            stagesByPipeline,
+          );
+          if (matchedDefault.slug) {
+            resolvedPipelineSlug = matchedDefault.slug;
+          } else {
+            preParseWarnings.push(
+              `${input.source}: unknown default pipeline "${resolvedPipelineSlug}" (falling back to active default pipeline "${activeDefaultPipelineSlug}")`,
+            );
+            resolvedPipelineSlug = activeDefaultPipelineSlug;
+          }
         }
       }
 
@@ -409,14 +433,15 @@ export class CrmPhase4Repository {
           dealsCsv: input.dealsCsv,
         },
         {
-          defaultPipelineSlug: explicitPipelineSlug ?? resolvedPipelineSlug,
+          defaultPipelineSlug: resolvedPipelineSlug,
+          validPipelines: activePipelines,
           validStages: defaultStages,
           validStagesByPipeline: stagesByPipeline,
           numberFormat: input.numberFormat,
         },
       );
 
-      const warnings = [...bundle.warnings];
+      const warnings = [...preParseWarnings, ...bundle.warnings];
       const conflicts: MigrationConflict[] = [];
       const totalDealAmountByCurrency: Record<string, number> = {};
 
@@ -1363,7 +1388,7 @@ export class CrmPhase4Repository {
         ): { stageSlug: string; status: 'open' | 'won' | 'lost'; probabilityBps: number } => {
           const pStages = stagesByPipeline.get(pipelineSlug) ?? [];
           const resolved = resolveImportedDealStage(
-            { stageSlug, status, rawStage: sourceStage },
+            { stageSlug, status, rawStage: sourceStage, pipelineSlug },
             pStages,
           );
           const stageMeta = pStages.find((s) => s.slug === resolved.stageSlug);
@@ -1380,6 +1405,7 @@ export class CrmPhase4Repository {
           stage_slug: string | null;
           status: 'open' | 'won' | 'lost' | null;
           source_stage?: string;
+          stage_warning_deferred: boolean;
           amount_cents: number | null;
           currency: string | null;
           probability_bps: number | null;
@@ -1403,6 +1429,7 @@ export class CrmPhase4Repository {
           stage_slug: next.has_stage ? next.stage_slug : prev.stage_slug,
           status: next.has_stage ? next.status : prev.status,
           source_stage: next.has_stage ? next.source_stage : prev.source_stage,
+          stage_warning_deferred: next.has_stage ? next.stage_warning_deferred : prev.stage_warning_deferred,
           amount_cents: next.has_amount ? next.amount_cents : prev.amount_cents,
           currency: next.has_currency ? next.currency : prev.currency,
           probability_bps: next.has_probability ? next.probability_bps : prev.probability_bps,
@@ -1460,6 +1487,7 @@ export class CrmPhase4Repository {
             stage_slug: hasStage && typeof d.stage_slug === 'string' ? d.stage_slug : null,
             status: hasStage ? (rawStatus ?? 'open') : null,
             source_stage: typeof d.source_stage === 'string' ? d.source_stage : undefined,
+            stage_warning_deferred: Boolean(d.stage_warning_deferred),
             amount_cents: hasAmount ? Number(d.amount_cents) : null,
             currency: hasCurrency && typeof d.currency === 'string' ? d.currency.trim().toUpperCase() : null,
             probability_bps: hasProbability ? Number(d.probability_bps) : null,
@@ -1620,12 +1648,49 @@ export class CrmPhase4Repository {
               deal.status ?? 'open',
               deal.source_stage,
             );
+            if (
+              deal.stage_warning_deferred &&
+              deal.source_stage &&
+              !isImportedDealStageMatched(
+                deal.source_stage,
+                effectivePipeline,
+                stagesByPipeline.get(effectivePipeline),
+              )
+            ) {
+              warnings.push(
+                `${input.source}: unmapped deal stage "${deal.source_stage}" for deal "${deal.title}" (defaulted to "${resolved.stageSlug}")`,
+              );
+            }
             nextStageSlug = resolved.stageSlug;
             nextStatus = resolved.status;
             const stageChanged =
               resolved.stageSlug !== existing.stage_slug || effectivePipeline !== existing.pipeline_slug;
             if (!deal.has_probability && stageChanged) {
               nextProbabilityBps = resolved.probabilityBps;
+            }
+          } else if (nextPipelineSlug !== null && nextPipelineSlug !== existing.pipeline_slug) {
+            const targetStages = [...(stagesByPipeline.get(effectivePipeline) ?? [])].sort(
+              (a, b) => (a.position ?? 0) - (b.position ?? 0),
+            );
+            const firstOpen =
+              targetStages.find((st) => st.stage_category !== 'won' && st.stage_category !== 'lost') ??
+              targetStages[0];
+            if (firstOpen) {
+              nextStageSlug = firstOpen.slug;
+              nextStatus =
+                firstOpen.stage_category === 'won' || firstOpen.stage_category === 'lost'
+                  ? firstOpen.stage_category
+                  : 'open';
+              if (!deal.has_probability) {
+                nextProbabilityBps = deriveImportedDealProbabilityBps(nextStatus, firstOpen.probability_bps);
+              }
+              warnings.push(
+                `${input.source}: deal "${deal.title}" changed pipeline from "${existing.pipeline_slug}" to "${effectivePipeline}" without a stage; defaulted stage to "${firstOpen.slug}"`,
+              );
+            } else {
+              warnings.push(
+                `${input.source}: deal "${deal.title}" changed pipeline from "${existing.pipeline_slug}" to "${effectivePipeline}" without a stage, and target pipeline has no configured stages`,
+              );
             }
           }
 
@@ -1658,6 +1723,19 @@ export class CrmPhase4Repository {
             deal.status ?? 'open',
             deal.source_stage,
           );
+          if (
+            deal.stage_warning_deferred &&
+            deal.source_stage &&
+            !isImportedDealStageMatched(
+              deal.source_stage,
+              insertPipeline,
+              stagesByPipeline.get(insertPipeline),
+            )
+          ) {
+            warnings.push(
+              `${input.source}: unmapped deal stage "${deal.source_stage}" for deal "${deal.title}" (defaulted to "${resolved.stageSlug}")`,
+            );
+          }
           const insertProbabilityBps = deal.has_probability ? deal.probability_bps! : resolved.probabilityBps;
           const insertAmountCents = deal.has_amount ? deal.amount_cents! : 0;
           const insertCurrency = deal.has_currency ? deal.currency! : 'USD';

@@ -201,6 +201,7 @@ export function parseCsvRecords(
   }
 
   const rawHeaders = matrix[0]!;
+  const isRawImport = objectSlug === 'raw_import';
   const aliases = DEFAULT_COLUMN_ALIASES[objectSlug] ?? {};
   const standardCols = STANDARD_OBJECT_COLUMNS[objectSlug];
   const mappedHeaders = rawHeaders.map((h) => {
@@ -216,7 +217,12 @@ export function parseCsvRecords(
     for (let c = 0; c < mappedHeaders.length; c++) {
       const targetField = mappedHeaders[c]!;
       const rawHeader = normalizeHeader(rawHeaders[c] ?? '');
-      const val = coerceValue(targetField, rawHeader, cells[c] ?? '');
+      const rawCell = cells[c] ?? '';
+      const val = isRawImport
+        ? rawCell === ''
+          ? undefined
+          : rawCell
+        : coerceValue(targetField, rawHeader, rawCell);
       if (val === undefined || !targetField) continue;
       if (standardCols) {
         if (targetField === 'custom_fields') {

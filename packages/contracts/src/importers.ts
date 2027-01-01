@@ -24,8 +24,14 @@ export interface PipelineStageRef {
   probability_bps?: number | null;
 }
 
+export interface PipelineRef {
+  slug: string;
+  name?: string;
+}
+
 export interface ParseIncumbentOptions {
   defaultPipelineSlug?: string;
+  validPipelines?: readonly PipelineRef[];
   validStages?: readonly PipelineStageRef[];
   validStagesByPipeline?: ReadonlyMap<string, readonly PipelineStageRef[]>;
   numberFormat?: MigrationNumberFormat;
@@ -33,6 +39,7 @@ export interface ParseIncumbentOptions {
 
 export interface ParsedMoneyResult {
   cents: number | undefined;
+  detectedCurrency?: string;
   ambiguous?: boolean;
   invalid?: boolean;
   warning?: string;
@@ -189,11 +196,87 @@ function mapStageName(
   return { stageSlug: 'qualification', status: 'open', matched: false };
 }
 
+export function resolveImportedPipelineSlug(
+  rawPipeline: string,
+  validPipelines?: readonly PipelineRef[],
+  validStagesByPipeline?: ReadonlyMap<string, readonly PipelineStageRef[]>,
+): { slug?: string; knownCatalog: boolean } {
+  const rawTrim = rawPipeline.trim();
+  if (!rawTrim) return { knownCatalog: false };
+
+  const catalog: PipelineRef[] = [];
+  const seen = new Set<string>();
+  if (validPipelines) {
+    for (const p of validPipelines) {
+      if (!seen.has(p.slug)) {
+        seen.add(p.slug);
+        catalog.push(p);
+      }
+    }
+  }
+  if (validStagesByPipeline) {
+    for (const slug of validStagesByPipeline.keys()) {
+      if (!seen.has(slug)) {
+        seen.add(slug);
+        catalog.push({ slug });
+      }
+    }
+  }
+
+  const rawLower = rawTrim.toLowerCase();
+  const candidateSlug = slugify(rawTrim, { maxLength: 62, fallback: '', collapseUnderscores: true });
+
+  if (catalog.length === 0) {
+    if (/^[a-z][a-z0-9_]{1,62}$/.test(candidateSlug)) {
+      return { slug: candidateSlug, knownCatalog: false };
+    }
+    return { knownCatalog: false };
+  }
+
+  const exactSlug = catalog.find((p) => p.slug === rawTrim || p.slug.toLowerCase() === rawLower);
+  if (exactSlug) return { slug: exactSlug.slug, knownCatalog: true };
+
+  if (candidateSlug) {
+    const slugMatch = catalog.find(
+      (p) =>
+        p.slug.toLowerCase() === candidateSlug ||
+        slugify(p.slug, { maxLength: 62, fallback: '', collapseUnderscores: true }) === candidateSlug,
+    );
+    if (slugMatch) return { slug: slugMatch.slug, knownCatalog: true };
+  }
+
+  const nameMatch = catalog.find((p) => p.name && p.name.trim().toLowerCase() === rawLower);
+  if (nameMatch) return { slug: nameMatch.slug, knownCatalog: true };
+
+  if (candidateSlug) {
+    const sluggedNameMatch = catalog.find(
+      (p) => p.name && slugify(p.name, { maxLength: 62, fallback: '', collapseUnderscores: true }) === candidateSlug,
+    );
+    if (sluggedNameMatch) return { slug: sluggedNameMatch.slug, knownCatalog: true };
+  }
+
+  return { knownCatalog: true };
+}
+
+export function isImportedDealStageMatched(
+  rawStage: string,
+  pipelineSlug: string,
+  validStages?: readonly PipelineStageRef[],
+): boolean {
+  return mapStageName(rawStage, pipelineSlug, validStages).matched;
+}
+
 export function resolveImportedDealStage(
-  mapped: { stageSlug: string; status: 'open' | 'won' | 'lost'; rawStage?: string },
+  mapped: { stageSlug: string; status: 'open' | 'won' | 'lost'; rawStage?: string; pipelineSlug?: string },
   pipelineStages: readonly PipelineStageRef[],
 ): { stageSlug: string; status: 'open' | 'won' | 'lost' } {
   if (pipelineStages.length === 0) {
+    if (mapped.rawStage?.trim()) {
+      const remapped = mapStageName(mapped.rawStage, mapped.pipelineSlug ?? 'sales');
+      if (remapped.matched) {
+        return { stageSlug: remapped.stageSlug, status: remapped.status };
+      }
+    }
     return { stageSlug: mapped.stageSlug, status: mapped.status };
   }
 
@@ -203,6 +286,9 @@ export function resolveImportedDealStage(
     st.stage_category === 'won' || st.stage_category === 'lost' ? st.stage_category : 'open';
 
   const raw = mapped.rawStage?.trim().toLowerCase() ?? '';
+  let targetStageSlug = mapped.stageSlug;
+  let targetStatus = mapped.status;
+
   if (raw) {
     const rawSlug = raw.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
     const exactRaw = ordered.find(
@@ -211,9 +297,14 @@ export function resolveImportedDealStage(
     if (exactRaw) {
       return { stageSlug: exactRaw.slug, status: categoryOf(exactRaw) };
     }
+    const reclassified = mapStageName(raw, mapped.pipelineSlug ?? '', ordered);
+    if (reclassified.matched) {
+      targetStageSlug = reclassified.stageSlug;
+      targetStatus = reclassified.status;
+    }
   }
 
-  const exactMapped = bySlug.get(mapped.stageSlug);
+  const exactMapped = bySlug.get(targetStageSlug);
   if (exactMapped) {
     return { stageSlug: exactMapped.slug, status: categoryOf(exactMapped) };
   }
@@ -222,16 +313,16 @@ export function resolveImportedDealStage(
   const wonStages = ordered.filter((st) => categoryOf(st) === 'won');
   const lostStages = ordered.filter((st) => categoryOf(st) === 'lost');
 
-  if (mapped.status === 'won') {
+  if (targetStatus === 'won') {
     const pick = wonStages[0] ?? ordered[ordered.length - 1]!;
     return { stageSlug: pick.slug, status: categoryOf(pick) };
   }
-  if (mapped.status === 'lost') {
+  if (targetStatus === 'lost') {
     const pick = lostStages[0] ?? ordered[ordered.length - 1]!;
     return { stageSlug: pick.slug, status: categoryOf(pick) };
   }
 
-  const candidates = OPEN_STAGE_FALLBACKS[mapped.stageSlug] ?? [];
+  const candidates = OPEN_STAGE_FALLBACKS[targetStageSlug] ?? [];
   for (const slug of candidates) {
     const found = bySlug.get(slug);
     if (found && categoryOf(found) === 'open') {
@@ -240,13 +331,13 @@ export function resolveImportedDealStage(
   }
 
   if (openStages.length > 0) {
-    if (mapped.stageSlug === 'negotiation') {
+    if (targetStageSlug === 'negotiation') {
       return { stageSlug: openStages[openStages.length - 1]!.slug, status: 'open' };
     }
-    if (mapped.stageSlug === 'proposal') {
+    if (targetStageSlug === 'proposal') {
       return { stageSlug: openStages[Math.min(2, openStages.length - 1)]!.slug, status: 'open' };
     }
-    if (mapped.stageSlug === 'discovery' || mapped.stageSlug === 'sample_review') {
+    if (targetStageSlug === 'discovery' || targetStageSlug === 'sample_review') {
       return { stageSlug: openStages[Math.min(1, openStages.length - 1)]!.slug, status: 'open' };
     }
     return { stageSlug: openStages[0]!.slug, status: 'open' };
@@ -281,8 +372,9 @@ export function parseMoneyCentsDetailed(
 
   let symbolHint: string | undefined;
   if (rawStr.includes('€')) symbolHint = 'EUR';
-  else if (rawStr.includes('$')) symbolHint = 'USD';
   else if (rawStr.includes('£')) symbolHint = 'GBP';
+  else if (rawStr.includes('₹')) symbolHint = 'INR';
+  else if (rawStr.includes('$')) symbolHint = 'USD';
 
   let s = rawStr.replace(/^[$€£¥₹\s]+|[$€£¥₹\s]+$/g, '');
   let isoHint: string | undefined;
@@ -313,14 +405,15 @@ export function parseMoneyCentsDetailed(
 
   const dotCount = (s.match(/\./g) ?? []).length;
   const commaCount = (s.match(/,/g) ?? []).length;
-  const effectiveCurrency = opts.currency?.trim().toUpperCase() || isoHint || symbolHint;
+  const detectedCurrency = isoHint ?? symbolHint;
+  const effectiveCurrency = opts.currency?.trim().toUpperCase() || detectedCurrency;
 
   const toCents = (majorValue: number): ParsedMoneyResult => {
     const cents = opts.alreadyCents ? Math.round(majorValue) : Math.round(majorValue * 100);
     if (!Number.isFinite(cents) || !Number.isSafeInteger(cents) || cents < 0) {
       return { cents: undefined, invalid: true, warning: `invalid monetary value "${rawStr}"` };
     }
-    return { cents };
+    return detectedCurrency ? { cents, detectedCurrency } : { cents };
   };
 
   if (dotCount === 0 && commaCount === 0) {
@@ -656,6 +749,15 @@ function firstNonEmpty(row: Record<string, unknown>, keys: readonly string[]): s
   return '';
 }
 
+function inferUnambiguousCurrency(rawValue: unknown, parsed: ParsedMoneyResult): string | undefined {
+  if (parsed.cents === undefined || !parsed.detectedCurrency) return undefined;
+  if (parsed.detectedCurrency !== 'USD') return parsed.detectedCurrency;
+  if (typeof rawValue === 'string' && /(?:^|[\s$€£¥₹])USD(?:$|[\s$€£¥₹])/i.test(rawValue.trim())) {
+    return 'USD';
+  }
+  return undefined;
+}
+
 function firstPresentValue(row: Record<string, unknown>, keys: readonly string[]): { key: string; value: unknown } | undefined {
   for (const key of keys) {
     const val = row[key];
@@ -730,6 +832,7 @@ export function parseIncumbentCrmExport(
       }
 
       // Prospect annual revenue stays on company financial profile (custom_fields.annual_revenue_cents), never arr_cents
+      let inferredAnnualCurrency: string | undefined;
       const annualRevPresent = firstPresentValue(r, ['annualrevenue', 'annual_revenue', 'estimated_annual_revenue']);
       if (annualRevPresent) {
         const annualParsed = parseMoneyCentsDetailed(annualRevPresent.value, { numberFormat, currency });
@@ -738,9 +841,11 @@ export function parseIncumbentCrmExport(
         }
         if (annualParsed.cents !== undefined) {
           customFields.annual_revenue_cents = annualParsed.cents;
+          inferredAnnualCurrency = inferUnambiguousCurrency(annualRevPresent.value, annualParsed);
         }
       }
 
+      let inferredEstArrCurrency: string | undefined;
       const estArrPresent = firstPresentValue(r, ['estimated_arr', 'estimated_arr_usd']);
       if (estArrPresent) {
         const estParsed = parseMoneyCentsDetailed(estArrPresent.value, { numberFormat, currency });
@@ -749,11 +854,13 @@ export function parseIncumbentCrmExport(
         }
         if (estParsed.cents !== undefined) {
           customFields.estimated_arr_cents = estParsed.cents;
+          inferredEstArrCurrency = inferUnambiguousCurrency(estArrPresent.value, estParsed);
         }
       }
 
       // Only explicit customer ARR headers populate operational arr_cents
       let arrCents: number | undefined;
+      let inferredArrCurrency: string | undefined;
       const arrPresent = firstPresentValue(r, ['arr_cents', 'customer_arr', 'contracted_arr', 'arr']);
       if (arrPresent) {
         const arrParsed = parseMoneyCentsDetailed(arrPresent.value, {
@@ -766,7 +873,12 @@ export function parseIncumbentCrmExport(
         }
         if (arrParsed.cents !== undefined) {
           arrCents = arrParsed.cents;
+          inferredArrCurrency = inferUnambiguousCurrency(arrPresent.value, arrParsed);
         }
+      }
+
+      if (!currency) {
+        currency = inferredArrCurrency ?? inferredEstArrCurrency ?? inferredAnnualCurrency;
       }
 
       const industry = firstNonEmpty(r, ['industry', 'categories', 'category', 'sector']) || undefined;
@@ -901,12 +1013,21 @@ export function parseIncumbentCrmExport(
 
       const rawPipeline = firstNonEmpty(r, ['pipeline', 'pipeline_slug', 'deal_pipeline']);
       let explicitCsvPipeline: string | undefined;
+      let fallbackFromInvalidPipeline = false;
       if (rawPipeline) {
-        const candidateSlug = slugify(rawPipeline, { maxLength: 62, fallback: '', collapseUnderscores: true });
-        if (/^[a-z][a-z0-9_]{1,62}$/.test(candidateSlug)) {
-          explicitCsvPipeline = candidateSlug;
+        const resolvedPipeline = resolveImportedPipelineSlug(
+          rawPipeline,
+          opts.validPipelines,
+          opts.validStagesByPipeline,
+        );
+        if (resolvedPipeline.slug) {
+          explicitCsvPipeline = resolvedPipeline.slug;
         } else {
-          warnings.push(`${source}: invalid pipeline "${rawPipeline}" for deal "${title}"`);
+          fallbackFromInvalidPipeline = true;
+          const reason = resolvedPipeline.knownCatalog ? 'unknown' : 'invalid';
+          warnings.push(
+            `${source}: ${reason} pipeline "${rawPipeline}" for deal "${title}" (falling back to default pipeline "${defaultPipeline}")`,
+          );
         }
       }
 
@@ -915,17 +1036,32 @@ export function parseIncumbentCrmExport(
       const rawStage = firstNonEmpty(r, ['stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage']);
       let stageSlug: string | undefined;
       let status: 'open' | 'won' | 'lost' | undefined;
+      let stageWarningDeferred = false;
       if (rawStage) {
         const baseMapped = mapStageName(rawStage, targetPipelineForStage, stagesForRow);
         const mapped = stagesForRow?.length
-          ? resolveImportedDealStage({ ...baseMapped, rawStage }, stagesForRow)
+          ? resolveImportedDealStage({ ...baseMapped, rawStage, pipelineSlug: targetPipelineForStage }, stagesForRow)
           : { stageSlug: baseMapped.stageSlug, status: baseMapped.status };
         stageSlug = mapped.stageSlug;
         status = mapped.status;
         if (!baseMapped.matched) {
-          warnings.push(
-            `${source}: unmapped deal stage "${rawStage}" for deal "${title}" (defaulted to "${mapped.stageSlug}")`,
-          );
+          let matchedOtherPipeline = false;
+          if (!explicitCsvPipeline && opts.validStagesByPipeline) {
+            for (const [otherSlug, otherStages] of opts.validStagesByPipeline.entries()) {
+              if (otherSlug === targetPipelineForStage) continue;
+              if (mapStageName(rawStage, otherSlug, otherStages).matched) {
+                matchedOtherPipeline = true;
+                break;
+              }
+            }
+          }
+          if (matchedOtherPipeline) {
+            stageWarningDeferred = true;
+          } else {
+            warnings.push(
+              `${source}: unmapped deal stage "${rawStage}" for deal "${title}" (defaulted to "${mapped.stageSlug}")`,
+            );
+          }
         }
       }
 
@@ -952,6 +1088,9 @@ export function parseIncumbentCrmExport(
         }
         if (amountParsed.cents !== undefined) {
           amountCents = amountParsed.cents;
+          if (!currency) {
+            currency = inferUnambiguousCurrency(amountPresent.value, amountParsed);
+          }
         }
       }
 
@@ -986,7 +1125,10 @@ export function parseIncumbentCrmExport(
       }
 
       const pipelineSlug =
-        explicitCsvPipeline ?? (opts.defaultPipelineSlug?.trim() || (rawStage ? defaultPipeline : undefined));
+        explicitCsvPipeline ??
+        (fallbackFromInvalidPipeline
+          ? defaultPipeline
+          : opts.defaultPipelineSlug?.trim() || (rawStage ? defaultPipeline : undefined));
 
       const presentFields: string[] = ['title'];
       if (explicitCsvPipeline) presentFields.push('pipeline_slug');
@@ -1005,6 +1147,7 @@ export function parseIncumbentCrmExport(
         stage_slug: stageSlug,
         status,
         ...(rawStage ? { source_stage: rawStage } : {}),
+        ...(stageWarningDeferred ? { stage_warning_deferred: true } : {}),
         amount_cents: amountCents,
         currency,
         probability_bps: probabilityBps,

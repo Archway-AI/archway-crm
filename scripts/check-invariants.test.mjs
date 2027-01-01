@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -164,6 +165,116 @@ test('local workstation path guard blocks macOS home paths and file URIs while a
     const trackedLines = leakedTrackedRes.stderr.trim().split('\n').filter((line) => line.startsWith('[no-local-paths]'));
     assert.equal(trackedLines.length, 2, `expected 2 tracked violations, got: ${leakedTrackedRes.stderr}`);
     assert.ok(trackedLines.every((line) => line.includes('docs/leaked.md')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('deploy migration digest parity and Compose mail provider env parity fail on drift and pass when aligned', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'crm-invariants-release-'));
+  const runCli = (sqlDir) =>
+    spawnSync(process.execPath, [CHECK_SCRIPT, '--root', dir, '--sql-dir', sqlDir, '--skip-npm', '--skip-cargo'], {
+      encoding: 'utf8',
+    });
+  try {
+    const sqlDir = path.join(dir, 'sql');
+    const deployDir = path.join(dir, 'deploy');
+    const mailDir = path.join(dir, 'packages/mail/src');
+    mkdirSync(sqlDir, { recursive: true });
+    mkdirSync(deployDir, { recursive: true });
+    mkdirSync(mailDir, { recursive: true });
+
+    const sql0001 = [
+      "CREATE TABLE public.crm_items (org_id text NOT NULL CHECK (org_id ~ '^[A-Za-z0-9_-]{1,128}$'), id uuid PRIMARY KEY);",
+      'ALTER TABLE public.crm_items ENABLE ROW LEVEL SECURITY;',
+      'ALTER TABLE public.crm_items FORCE ROW LEVEL SECURITY;',
+      'CREATE POLICY tenant_isolation ON public.crm_items USING (org_id = (SELECT public.archway_org_id()));',
+    ].join('\n');
+    const sql0002 = '-- no-op follow-up migration\nSELECT 1;\n';
+
+    writeFileSync(
+      path.join(sqlDir, 'setup-app-role.sql'),
+      'SELECT rolsuper, rolbypassrls FROM pg_roles; CREATE ROLE crm_app LOGIN NOSUPERUSER NOBYPASSRLS;',
+    );
+    writeFileSync(path.join(sqlDir, '0001_init.sql'), sql0001);
+    writeFileSync(path.join(sqlDir, '0002_second.sql'), sql0002);
+    writeFileSync(
+      path.join(mailDir, 'shadow.ts'),
+      [
+        'export function resolve(env) {',
+        '  return [env.RESEND_API_KEY, env.AWS_SES_REGION, env.AWS_SES_ACCESS_KEY_ID, env.AWS_SES_SECRET_ACCESS_KEY, env.AWS_SES_SESSION_TOKEN];',
+        '}',
+      ].join('\n'),
+    );
+
+    // Independently compute expected manifest digest matching deploy/DEPLOY.md sha256sum formula
+    const sha1 = createHash('sha256').update(sql0001, 'utf8').digest('hex');
+    const sha2 = createHash('sha256').update(sql0002, 'utf8').digest('hex');
+    const expectedDigest = createHash('sha256')
+      .update(`${sha1}  sql/0001_init.sql\n${sha2}  sql/0002_second.sql\n`, 'utf8')
+      .digest('hex');
+
+    // 1. Mismatched digest and stale count in DEPLOY.md + missing SES/Resend env vars in Compose
+    writeFileSync(
+      path.join(deployDir, 'DEPLOY.md'),
+      `Require exit code zero, no diff and the 1-file digest \`${'a'.repeat(64)}\`.\n`,
+    );
+    writeFileSync(
+      path.join(deployDir, 'docker-compose.prod.yml'),
+      [
+        'services:',
+        '  crm-api:',
+        '    environment:',
+        '      RESEND_API_KEY: ${RESEND_API_KEY:-}',
+        '      AWS_SES_REGION: ${AWS_SES_REGION:-}',
+        '      AWS_SES_ACCESS_KEY_ID: ${AWS_SES_ACCESS_KEY_ID:-}',
+        '      AWS_SES_SESSION_TOKEN: ${AWS_SES_SESSION_TOKEN:-}',
+        '  crm-worker:',
+        '    environment:',
+        '      AWS_SES_REGION: hardcoded-region',
+        '      AWS_SES_ACCESS_KEY_ID: ${AWS_SES_ACCESS_KEY_ID:-}',
+        '      AWS_SES_SECRET_ACCESS_KEY: ${AWS_SES_SECRET_ACCESS_KEY:-}',
+        '      AWS_SES_SESSION_TOKEN: ${AWS_SES_SESSION_TOKEN:-}',
+      ].join('\n'),
+    );
+
+    const failRes = runCli(sqlDir);
+    assert.equal(failRes.status, 1, `expected CLI failure, got status=${failRes.status}`);
+    assert.match(failRes.stderr, /\[deploy-migrations\].*2-file digest/);
+    assert.match(failRes.stderr, new RegExp(`\\[deploy-migrations\\].*${expectedDigest}`));
+    assert.match(failRes.stderr, /\[compose-env\].*crm-api.*AWS_SES_SECRET_ACCESS_KEY/);
+    assert.match(failRes.stderr, /\[compose-env\].*crm-worker.*RESEND_API_KEY/);
+    assert.match(failRes.stderr, /\[compose-env\].*crm-worker.*AWS_SES_REGION.*hardcoded-region/);
+
+    // 2. Fix both DEPLOY.md and docker-compose.prod.yml -> CLI passes cleanly
+    writeFileSync(
+      path.join(deployDir, 'DEPLOY.md'),
+      `Require exit code zero, no diff and the 2-file digest \`${expectedDigest}\`.\n`,
+    );
+    writeFileSync(
+      path.join(deployDir, 'docker-compose.prod.yml'),
+      [
+        'services:',
+        '  crm-api:',
+        '    environment:',
+        '      RESEND_API_KEY: ${RESEND_API_KEY:-}',
+        '      AWS_SES_REGION: ${AWS_SES_REGION:-}',
+        '      AWS_SES_ACCESS_KEY_ID: ${AWS_SES_ACCESS_KEY_ID:-}',
+        '      AWS_SES_SECRET_ACCESS_KEY: ${AWS_SES_SECRET_ACCESS_KEY:-}',
+        '      AWS_SES_SESSION_TOKEN: ${AWS_SES_SESSION_TOKEN:-}',
+        '  crm-worker:',
+        '    environment:',
+        '      RESEND_API_KEY: ${RESEND_API_KEY:-}',
+        '      AWS_SES_REGION: ${AWS_SES_REGION:-}',
+        '      AWS_SES_ACCESS_KEY_ID: ${AWS_SES_ACCESS_KEY_ID:-}',
+        '      AWS_SES_SECRET_ACCESS_KEY: ${AWS_SES_SECRET_ACCESS_KEY:-}',
+        '      AWS_SES_SESSION_TOKEN: ${AWS_SES_SESSION_TOKEN:-}',
+      ].join('\n'),
+    );
+
+    const passRes = runCli(sqlDir);
+    assert.equal(passRes.status, 0, `expected CLI pass, got stderr=${passRes.stderr}`);
+    assert.match(passRes.stdout, /Invariants OK:/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
