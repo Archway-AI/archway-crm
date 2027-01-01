@@ -2419,7 +2419,7 @@ export class CrmPhase4Repository {
               `UPDATE public.crm_agent_proposals
                SET status = 'expired', updated_at = now()
                WHERE org_id = $1 AND person_id = ANY($2::uuid[]) AND status = 'pending'
-                 AND (kind = 'reply_response' OR payload_json ? 'from_email')
+                 AND (kind IN ('reply_response', 'cadence_send') OR payload_json ? 'from_email')
                RETURNING id, person_id`,
               [ctx.orgId, withdrawnIds],
             );

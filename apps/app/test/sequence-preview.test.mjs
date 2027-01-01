@@ -103,6 +103,14 @@ test('sequence notices distinguish simulated outbound, paused sending and normal
   const simulated = await preview('cadences/example/advance', {});
   assert.match(sequenceActionNotice('advance', simulated.json), /simulated/i);
   assert.match(sequenceActionNotice('advance', { outcome: 'paused_outbound_interlock' }), /no email was sent/i);
+  assert.match(
+    sequenceActionNotice('advance', {
+      outcome: 'awaiting_approval',
+      proposal_id: 'prop_cad_1',
+      governance_url: '/governance?proposal=prop_cad_1',
+    }),
+    /governance/i,
+  );
   const banner = props => renderToStaticMarkup(createElement(SequenceOutboundNotice, props));
   assert.match(banner(templates.json), /simulated/i);
   assert.match(banner({ automated_outbound_interlocked: true }), /paused/i);

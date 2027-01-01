@@ -720,6 +720,7 @@ export const chunkedCsvIngestRequestSchema = z.object({
   unique_field: fieldSlugSchema,
   csv_text: z.string().min(1).max(MAX_MIGRATION_CSV_BYTES),
   chunk_size: z.number().int().min(1).max(1000).default(250),
+  chunk_index: z.number().int().min(0).optional(),
   manifest_id: z.string().uuid().optional(),
   file_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   resume: z.boolean().optional(),
@@ -837,15 +838,31 @@ export const simulateActionRequestSchema = z.discriminatedUnion('kind', [
   }).strict(),
 ]);
 
+export const externalAgentProposalKindSchema = z.enum([
+  'reply_response',
+  'quote_revision',
+  'stage_move',
+  'buying_committee_add',
+  'opt_out_compliance',
+  'portal_link_send',
+]);
+
+export type ExternalAgentProposalKind = z.infer<typeof externalAgentProposalKindSchema>;
+
+export const agentProposalKindSchema = z.enum([
+  'reply_response',
+  'quote_revision',
+  'stage_move',
+  'buying_committee_add',
+  'opt_out_compliance',
+  'portal_link_send',
+  'cadence_send',
+]);
+
+export type AgentProposalKind = z.infer<typeof agentProposalKindSchema>;
+
 export const queueAgentProposalRequestSchema = z.object({
-  kind: z.enum([
-    'reply_response',
-    'quote_revision',
-    'stage_move',
-    'buying_committee_add',
-    'opt_out_compliance',
-    'portal_link_send',
-  ]),
+  kind: externalAgentProposalKindSchema,
   intent: z.string().min(1).max(80).default('agent_recommendation'),
   risk: z.enum(['low', 'standard', 'high']).default('standard'),
   confidence_bps: z.number().int().min(0).max(10000).default(8500),

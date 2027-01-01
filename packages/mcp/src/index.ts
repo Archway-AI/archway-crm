@@ -1551,7 +1551,14 @@ export interface CrmMcpRuntime extends CrmMcpV24Runtime, V25PipelineToolRuntime 
   queueProposal?: (
     ctx: ActorContext,
     input: {
-      kind: 'reply_response' | 'quote_revision' | 'stage_move' | 'buying_committee_add' | 'opt_out_compliance' | 'portal_link_send';
+      kind:
+        | 'reply_response'
+        | 'quote_revision'
+        | 'stage_move'
+        | 'buying_committee_add'
+        | 'opt_out_compliance'
+        | 'portal_link_send'
+        | 'cadence_send';
       intent: string;
       confidenceBps: number;
       risk: 'low' | 'standard' | 'high';
@@ -1594,7 +1601,9 @@ export interface CrmMcpRuntime extends CrmMcpV24Runtime, V25PipelineToolRuntime 
   ) => Promise<unknown>;
   enrollCadence?: (
     ctx: ActorContext,
-    input: ReturnType<(typeof enrollCadenceRequestSchema)['parse']>,
+    input: ReturnType<(typeof enrollCadenceRequestSchema)['parse']> & {
+      origin_actor_type?: 'human' | 'agent' | 'system';
+    },
   ) => Promise<unknown>;
   listDealDocuments?: (ctx: ActorContext, objectSlug: string, recordId: string) => Promise<unknown>;
   createDealDocument?: (
@@ -2409,6 +2418,13 @@ async function dispatchTool(
     if (!runtime.queueProposal) {
       throw new CrmDomainError(501, 'PROPOSALS_NOT_CONFIGURED', 'Agent proposal inbox is not enabled on this server');
     }
+    if (args && typeof args === 'object' && (args as Record<string, unknown>).kind === 'cadence_send') {
+      throw new CrmDomainError(
+        403,
+        'CADENCE_PROPOSAL_SYSTEM_ONLY',
+        "Proposals with kind 'cadence_send' are system-managed by the cadence worker and cannot be queued externally.",
+      );
+    }
     const parsed = queueAgentProposalRequestSchema.parse(args);
     const proposal = await runtime.queueProposal(ctx, {
       kind: parsed.kind,
@@ -2503,7 +2519,10 @@ async function dispatchTool(
       throw new CrmDomainError(501, 'CADENCE_NOT_CONFIGURED', 'Cadence enrollment is not enabled on this server');
     }
     const parsed = enrollCadenceRequestSchema.parse(args);
-    const run = await runtime.enrollCadence(ctx, parsed);
+    const run = await runtime.enrollCadence(ctx, {
+      ...parsed,
+      origin_actor_type: 'agent',
+    });
     return { run };
   }
 
@@ -3356,6 +3375,11 @@ export async function deliverQuoteProposalEmail(
     idempotencyKey: string;
     ledgerActionId: string;
     ledgerReceiptId?: string;
+    restIdempotencyKey?: string | null;
+    onBeforeCommitTx?: (
+      client: Parameters<NonNullable<Parameters<CrmRepository['markQuoteIssued']>[2]['onBeforeCommitTx']>>[0],
+      committedResponse: Record<string, unknown>,
+    ) => Promise<void>;
     onMailSent?: (sent: { provider: string; messageId: string; replyTo: string | null }) => Promise<{
       ledgerReceiptId: string;
     }>;
@@ -3390,6 +3414,12 @@ export async function deliverQuoteProposalEmail(
   });
 
   const attemptedAt = new Date().toISOString();
+  if (typeof runtime.repo.reserveQuoteIssueDispatch === 'function') {
+    await runtime.repo.reserveQuoteIssueDispatch(ctx, quoteId, {
+      ledgerActionId: opts.ledgerActionId,
+      restIdempotencyKey: opts.restIdempotencyKey ?? null,
+    });
+  }
   let sent;
   try {
     sent = await runtime.mail.send({
@@ -3441,12 +3471,35 @@ export async function deliverQuoteProposalEmail(
       ledger_action_id: opts.ledgerActionId,
       ledger_receipt_id: resolvedReceipt,
     };
+    const buildSimResult = (updatedQuote: Record<string, unknown>) => ({
+      status: String(updatedQuote.status ?? quote.status ?? 'draft'),
+      delivery_status: 'simulated',
+      simulated: true,
+      quoteId,
+      quote: updatedQuote,
+      buyer_room_url: links.buyerRoomUrl,
+      pdf_url: links.pdfUrl,
+      provider: sent.provider,
+      providerMessageId: sent.messageId,
+      replyTo: sent.replyTo,
+      ledgerActionId: opts.ledgerActionId,
+      ledgerReceiptId: resolvedReceipt,
+    });
     const updated =
       typeof runtime.repo.recordQuoteDeliveryAttempt === 'function'
         ? await runtime.repo.recordQuoteDeliveryAttempt(
             { ...ctx, ledgerReceiptId: resolvedReceipt },
             quoteId,
             attempt,
+            {
+              restIdempotencyKey: opts.restIdempotencyKey ?? null,
+              ...(opts.onBeforeCommitTx
+                ? {
+                    onBeforeCommitTx: (client, committedQuote) =>
+                      opts.onBeforeCommitTx!(client, buildSimResult(committedQuote)),
+                  }
+                : {}),
+            },
           )
         : {
             ...quote,
@@ -3457,21 +3510,23 @@ export async function deliverQuoteProposalEmail(
             ledger_receipt_id: resolvedReceipt,
           };
 
-    return {
-      status: String(updated.status ?? quote.status ?? 'draft'),
-      delivery_status: 'simulated',
-      simulated: true,
-      quoteId,
-      quote: updated,
-      buyer_room_url: links.buyerRoomUrl,
-      pdf_url: links.pdfUrl,
-      provider: sent.provider,
-      providerMessageId: sent.messageId,
-      replyTo: sent.replyTo,
-      ledgerActionId: opts.ledgerActionId,
-      ledgerReceiptId: resolvedReceipt,
-    };
+    return buildSimResult(updated);
   }
+
+  const buildLiveResult = (updatedQuote: Record<string, unknown>) => ({
+    status: String(updatedQuote.status ?? 'sent'),
+    delivery_status: 'provider_accepted',
+    simulated: false,
+    quoteId,
+    quote: updatedQuote,
+    buyer_room_url: links.buyerRoomUrl,
+    pdf_url: links.pdfUrl,
+    provider: sent.provider,
+    providerMessageId: sent.messageId,
+    replyTo: sent.replyTo,
+    ledgerActionId: opts.ledgerActionId,
+    ledgerReceiptId: resolvedReceipt,
+  });
 
   const updated = await runtime.repo.markQuoteIssued(
     { ...ctx, ledgerReceiptId: resolvedReceipt },
@@ -3486,23 +3541,17 @@ export async function deliverQuoteProposalEmail(
       buyerRoomUrl: links.buyerRoomUrl,
       pdfUrl: links.pdfUrl,
       attemptedAt,
+      restIdempotencyKey: opts.restIdempotencyKey ?? null,
+      ...(opts.onBeforeCommitTx
+        ? {
+            onBeforeCommitTx: (client, committedQuote) =>
+              opts.onBeforeCommitTx!(client, buildLiveResult(committedQuote)),
+          }
+        : {}),
     },
   );
 
-  return {
-    status: String(updated.status ?? 'sent'),
-    delivery_status: 'provider_accepted',
-    simulated: false,
-    quoteId,
-    quote: updated,
-    buyer_room_url: links.buyerRoomUrl,
-    pdf_url: links.pdfUrl,
-    provider: sent.provider,
-    providerMessageId: sent.messageId,
-    replyTo: sent.replyTo,
-    ledgerActionId: opts.ledgerActionId,
-    ledgerReceiptId: resolvedReceipt,
-  };
+  return buildLiveResult(updated);
 }
 
 export async function executeGovernedQuoteSend(
@@ -3511,6 +3560,13 @@ export async function executeGovernedQuoteSend(
   quote: Record<string, unknown>,
   recipientEmail: string,
   warrantToken: string,
+  opts?: {
+    restIdempotencyKey?: string | null;
+    onBeforeCommitTx?: (
+      client: Parameters<NonNullable<Parameters<CrmRepository['markQuoteIssued']>[2]['onBeforeCommitTx']>>[0],
+      committedResponse: Record<string, unknown>,
+    ) => Promise<void>;
+  },
 ): Promise<Record<string, unknown>> {
   if (!runtime.ledger) {
     throw new CrmDomainError(403, 'LEDGER_REQUIRED', 'Action Ledger is required for governed quote issuance');
@@ -3529,6 +3585,8 @@ export async function executeGovernedQuoteSend(
     return await deliverQuoteProposalEmail(runtime, ctx, quote, recipientEmail, {
       idempotencyKey: verified.actionId,
       ledgerActionId: verified.actionId,
+      restIdempotencyKey: opts?.restIdempotencyKey ?? null,
+      onBeforeCommitTx: opts?.onBeforeCommitTx,
       onMailSent: async (sent) => {
         const completion = await runtime.ledger!.complete(
           verified.actionId,

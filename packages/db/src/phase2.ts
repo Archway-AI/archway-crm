@@ -1,5 +1,5 @@
 import { withdrawConsent } from './withdraw-consent.js';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { normalizeDomain, normalizeEmail } from '@archwayai/crm-contracts';
 import { initKernel } from '@archwayai/crm-kernel-wasm';
 import { enqueueBuyerEffectTx } from './buyer-outbox.js';
@@ -1729,7 +1729,19 @@ export class CrmPhase2Repository {
       timezone?: string;
       notes?: string;
     },
-    opts: { externalBusy?: ReadonlyArray<{ start: string; end: string }> } = {},
+    opts: {
+      externalBusy?: ReadonlyArray<{ start: string; end: string }>;
+      restIdempotencyKey?: string | null;
+      onBeforeCommitTx?: (
+        client: PoolClient,
+        committed: {
+          booking: Record<string, unknown>;
+          personId: string;
+          companyId: string | null;
+          outboxEffectKey: string;
+        },
+      ) => Promise<void>;
+    } = {},
   ): Promise<{
     booking: Record<string, unknown>;
     personId: string;
@@ -1832,8 +1844,8 @@ export class CrmPhase2Repository {
         // Reserve the slot first so crm_bookings_no_overlapping_confirmed_slots rejects concurrent collisions atomically.
         const bRes = await client.query<Record<string, unknown>>(
           `INSERT INTO public.crm_bookings
-            (org_id, portal_token_id, host_owner_id, guest_email_norm, guest_name, company_name, slot_start_at, slot_end_at, timezone, notes)
-           VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8::timestamptz, $9, $10)
+            (org_id, portal_token_id, host_owner_id, guest_email_norm, guest_name, company_name, slot_start_at, slot_end_at, timezone, notes, rest_idempotency_key)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8::timestamptz, $9, $10, $11)
            RETURNING *`,
           [
             orgId,
@@ -1846,6 +1858,7 @@ export class CrmPhase2Repository {
             endDate.toISOString(),
             input.timezone ?? 'UTC',
             input.notes ?? null,
+            opts.restIdempotencyKey ?? null,
           ],
         );
         const reserved = bRes.rows[0]!;
@@ -1913,12 +1926,16 @@ export class CrmPhase2Repository {
           },
         });
 
-        return {
+        const result = {
           booking: linked,
           personId: String(routed.person.id),
           companyId: String(routed.company.id),
           outboxEffectKey,
         };
+        if (opts.onBeforeCommitTx) {
+          await opts.onBeforeCommitTx(client, result);
+        }
+        return result;
       });
     } catch (err) {
       if (isPgExclusionViolation(err)) {

@@ -43,11 +43,12 @@ export function proposalRecipient(proposal: Record<string, unknown>): ProposalRe
     return { kind: 'blocked', message: 'The proposal contains conflicting email addresses.' };
   }
   const qualification = proposal.kind === 'reply_response' && proposal.intent === 'inbound_lead_qualification';
-  const recipient = qualification ? direct : inbound;
+  const cadenceSend = proposal.kind === 'cadence_send';
+  const recipient = qualification || cadenceSend ? direct : inbound;
   if (!recipient || (qualification && (typeof payload.form_slug !== 'string' || !payload.form_slug.trim()))) {
     return { kind: 'blocked', message: 'Review the recipient before approving this reply.' };
   }
-  const name = (!qualification && payload.from_name) || (address(proposal.person_email) === recipient && proposal.person_name);
+  const name = (!qualification && !cadenceSend && payload.from_name) || (address(proposal.person_email) === recipient && proposal.person_name);
   return {
     kind: 'reply', recipient, name: String(name || recipient),
     subject: String(proposal.draft_reply_subject || 'Re: ' + proposal.headline), body: draft,

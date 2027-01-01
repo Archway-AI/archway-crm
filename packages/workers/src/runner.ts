@@ -107,7 +107,11 @@ export async function runWorkerTickForOrg(
       orgId,
       `WITH due AS NOT MATERIALIZED (
          SELECT r.id, r.current_step, GREATEST(r.scheduler_polled_at, r.next_run_at) AS priority,
-                COALESCE(r.steps_json -> r.current_step -> 'requires_approval' = 'true'::jsonb, false) AS approval_check
+                COALESCE(
+                  r.steps_json -> r.current_step -> 'requires_approval' = 'true'::jsonb
+                  OR r.origin_actor_type = 'agent',
+                  false
+                ) AS approval_check
          FROM public.crm_cadence_runs r
          WHERE r.status = 'active' AND (r.next_run_at IS NULL OR r.next_run_at <= now())
            AND NOT EXISTS (

@@ -93,6 +93,11 @@ const KNOWN_ACTION_DESCRIPTORS: Record<string, WarrantActionDescriptor> = {
     consequence: 'Send an external cadence sequence email to a contact',
     riskLabel: 'External send',
   },
+  'crm.cadence.send': {
+    label: 'Send cadence email',
+    consequence: 'Send an external cadence sequence email to a contact',
+    riskLabel: 'External send',
+  },
   'crm.agent_proposal.execute': {
     label: 'Execute agent proposal',
     consequence: 'Apply a queued agent proposal to CRM records',

@@ -22,7 +22,8 @@ import { AgentEvalBenchPanel } from './AgentEvalBenchPanel';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { ImapCaldavConnectorCard } from './ImapCaldavConnectorCard';
 import { WarrantApprovalPanel } from './WarrantApprovalPanel';
-import type { LocalWarrantRecord, WarrantLedgerMode } from '@/lib/crm-api';
+import { CadenceApprovalPanel } from './CadenceApprovalPanel';
+import type { AgentProposalRecord, LocalWarrantRecord, WarrantLedgerMode } from '@/lib/crm-api';
 
 const AUTONOMY_RUNG_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'shadow_mode', label: 'Suggests only', hint: 'Shows what it would do. Changes nothing.' },
@@ -216,6 +217,8 @@ export function GovernanceView({
   focusedWarrantNotFound = false,
   warrantMode,
   warrantError,
+  initialProposals,
+  focusedProposalId,
   initialNowMs,
 }: {
   apiBaseUrl?: string;
@@ -228,6 +231,8 @@ export function GovernanceView({
   focusedWarrantNotFound?: boolean;
   warrantMode?: WarrantLedgerMode;
   warrantError?: string;
+  initialProposals?: AgentProposalRecord[];
+  focusedProposalId?: string;
   initialNowMs?: number;
 }) {
   const hasInitial = Boolean(initialData?.ok && Array.isArray(initialData.principals));
@@ -309,11 +314,13 @@ export function GovernanceView({
   const urlConnected = searchParams?.get('connected');
   const urlOauthError = searchParams?.get('oauth_error');
   const urlWarrant = searchParams?.get('warrant')?.trim() || undefined;
+  const urlProposal = searchParams?.get('proposal')?.trim() || undefined;
   const effectiveFocusedWarrantId = urlWarrant ?? focusedWarrantId;
+  const effectiveFocusedProposalId = urlProposal ?? focusedProposalId;
   const effectiveSection =
     urlConnected || urlOauthError
       ? 'connectors'
-      : urlSection || (effectiveFocusedWarrantId ? 'agents' : section);
+      : urlSection || (effectiveFocusedWarrantId || effectiveFocusedProposalId ? 'agents' : section);
   const govSection =
     effectiveSection === 'runtime'
       ? 'runtime'
@@ -1122,6 +1129,11 @@ export function GovernanceView({
                   initialNowMs={initialNowMs}
                 />
               )}
+              <CadenceApprovalPanel
+                initialProposals={initialProposals}
+                focusedProposalId={effectiveFocusedProposalId}
+                deferLoad={!bootExtra.loaded && initialProposals === undefined && !effectiveFocusedProposalId}
+              />
               {!panel && !selected && <DeliveryHealthPanel deferLoad={!bootExtra.loaded} />}
               <Dialog open={revoke} onOpenChange={setRevoke}>
                 <DialogContent

@@ -569,6 +569,56 @@ export function isAutomatedOutboundInterlocked(
   return raw === '1' || raw === 'true' || raw === 'yes';
 }
 
+export type CadenceOriginActorType = 'human' | 'agent' | 'system';
+
+export function resolveCadenceOriginActorType(
+  ctx: ActorContext,
+  explicitOrigin?: CadenceOriginActorType,
+): CadenceOriginActorType {
+  if (explicitOrigin === 'agent') return 'agent';
+  const actorId = (ctx.actorId ?? '').trim();
+  if (
+    ctx.actorKind === 'agent' ||
+    Boolean(ctx.agentPrincipal) ||
+    ctx.sourceKind === 'agent' ||
+    /^(?:agent|mcp):/i.test(actorId)
+  ) {
+    return 'agent';
+  }
+  if (explicitOrigin === 'system') return 'system';
+  if (ctx.actorKind === 'flow' || ctx.actorKind === 'sync') return 'system';
+  return 'human';
+}
+
+function renderCadenceStepContent(
+  step: CadenceStepSpec,
+  person: {
+    first_name: string | null;
+    last_name: string | null;
+    company_name: string | null;
+  },
+  toEmail: string,
+  variantKey: 'A' | 'B',
+): { subject: string; body: string } {
+  const renderVars = (tpl: string): string => {
+    const first = person.first_name?.trim() || 'there';
+    const last = person.last_name?.trim() || '';
+    const full = `${person.first_name ?? ''} ${person.last_name ?? ''}`.trim() || first;
+    const company = person.company_name?.trim() || 'your team';
+    return tpl
+      .replace(/\{\{\s*first_name\s*\}\}/gi, first)
+      .replace(/\{\{\s*last_name\s*\}\}/gi, last)
+      .replace(/\{\{\s*full_name\s*\}\}/gi, full)
+      .replace(/\{\{\s*company_name\s*\}\}/gi, company)
+      .replace(/\{\{\s*email\s*\}\}/gi, toEmail);
+  };
+  const resolvedStep = resolveSequenceStepVariant(step as unknown as Record<string, unknown>, variantKey);
+  return {
+    subject: renderVars(resolvedStep.subject),
+    body: renderVars(resolvedStep.body_text),
+  };
+}
+
 /**
  * 3. Durable 1:1 Rep Cadence Lifecycle (Enroll + Step Advance with Stop-on-Reply, Consent,
  *    Commercial Eligibility Revalidation, Outbound Interlock & Cap Guards)
@@ -586,6 +636,7 @@ export async function enrollRepCadence(
     ab_enabled?: boolean;
     split_pct_b?: number;
     variant_key?: 'A' | 'B';
+    origin_actor_type?: CadenceOriginActorType;
   },
 ): Promise<Record<string, unknown>> {
   if (isAutomatedOutboundInterlocked()) {
@@ -681,11 +732,16 @@ export async function enrollRepCadence(
         });
       }
     }
-    const firstDelay = input.steps[0]?.delay_hours ?? 0;
+    const originActorType = resolveCadenceOriginActorType(ctx, input.origin_actor_type);
+    const persistedSteps =
+      originActorType === 'agent'
+        ? input.steps.map((s) => ({ ...s, requires_approval: true }))
+        : input.steps;
+    const firstDelay = persistedSteps[0]?.delay_hours ?? 0;
     const res = await client.query<Record<string, unknown>>(
       `INSERT INTO public.crm_cadence_runs
-        (org_id, cadence_slug, mailbox_id, person_id, deal_id, status, current_step, steps_json, next_run_at, temporal_workflow_id, started_by, variant_key)
-       VALUES ($1, $2, $3, $4, $5, 'active', 0, $6::jsonb, now() + make_interval(hours => $7), $8, $9, $10)
+        (org_id, cadence_slug, mailbox_id, person_id, deal_id, status, current_step, steps_json, next_run_at, temporal_workflow_id, started_by, variant_key, origin_actor_type)
+       VALUES ($1, $2, $3, $4, $5, 'active', 0, $6::jsonb, now() + make_interval(hours => $7), $8, $9, $10, $11)
        RETURNING *`,
       [
         ctx.orgId,
@@ -693,11 +749,12 @@ export async function enrollRepCadence(
         input.mailbox_id,
         input.person_id,
         input.deal_id ?? null,
-        JSON.stringify(input.steps),
+        JSON.stringify(persistedSteps),
         firstDelay,
         input.temporal_workflow_id ?? `wf_cadence_${input.cadence_slug}_${Date.now()}`,
         ctx.actorId,
         variantKey,
+        originActorType,
       ],
     );
     return publicCadenceRun(res.rows[0]!);
@@ -726,6 +783,13 @@ export async function advanceRepCadenceStep(
   cadenceRunId: string,
   opts: {
     hasApprovalWarrant?: boolean;
+    actionWarrant?: { actionId: string; warrantToken?: string; verified: true };
+    expectedStepIndex?: number;
+    expectedPersonId?: string;
+    expectedRecipientEmail?: string;
+    expectedMailboxId?: string;
+    overrideSubject?: string;
+    overrideBodyText?: string;
     now?: Date;
     env?: Record<string, string | undefined>;
     /** Recheck the worker's due list. Explicit manual advances may run early. */
@@ -759,6 +823,11 @@ export async function advanceRepCadenceStep(
   externalMessageId?: string;
   variantKey?: 'A' | 'B';
   reason?: string;
+  proposalId?: string;
+  governanceUrl?: string;
+  stepIndex?: number;
+  recipientEmail?: string;
+  mailboxEmail?: string;
 }> {
   const now = opts.now ?? new Date();
 
@@ -876,15 +945,50 @@ export async function advanceRepCadenceStep(
   }
 
   const stepIdx = Number(run.current_step ?? 0);
+  if (opts.expectedStepIndex !== undefined && stepIdx !== opts.expectedStepIndex) {
+    return { cadenceRunId, outcome: 'noop', reason: 'step_already_advanced' };
+  }
+  if (opts.expectedPersonId !== undefined && String(run.person_id) !== opts.expectedPersonId) {
+    return { cadenceRunId, outcome: 'noop', reason: 'target_person_changed' };
+  }
+  if (opts.expectedMailboxId !== undefined && String(run.mailbox_id) !== opts.expectedMailboxId) {
+    return { cadenceRunId, outcome: 'noop', reason: 'target_mailbox_changed' };
+  }
+  const normalizedExpectedRecipient = opts.expectedRecipientEmail?.trim().toLowerCase();
+  if (
+    normalizedExpectedRecipient !== undefined &&
+    (person.primary_email_norm?.trim().toLowerCase() ?? '') !== normalizedExpectedRecipient
+  ) {
+    return { cadenceRunId, outcome: 'noop', reason: 'target_recipient_changed' };
+  }
   const markStopped = async (
     status: 'stopped_reply' | 'stopped_consent' | 'stopped_deal_closed',
     reason: string,
   ) => {
-    const result = await withOrgTx(deps.pool, ctx.orgId, client => client.query(
-      `UPDATE public.crm_cadence_runs SET status = $2, stopped_reason = $3, updated_at = now()
-       WHERE id = $1 AND status = 'active' AND current_step = $4`,
-      [cadenceRunId, status, reason, stepIdx],
-    ));
+    const result = await withOrgTx(deps.pool, ctx.orgId, async (client) => {
+      const upd = await client.query(
+        `UPDATE public.crm_cadence_runs SET status = $2, stopped_reason = $3, updated_at = now()
+         WHERE id = $1 AND status = 'active' AND current_step = $4`,
+        [cadenceRunId, status, reason, stepIdx],
+      );
+      if (upd.rowCount === 1) {
+        const expirePromise = client.query(
+          `UPDATE public.crm_agent_proposals
+           SET status = 'expired', updated_at = now()
+           WHERE org_id = $1
+             AND kind = 'cadence_send'
+             AND status = 'pending'
+             AND (payload_json->>'cadence_run_id') = $2`,
+          [ctx.orgId, cadenceRunId],
+        );
+        if (isLivePostgresPool(deps.pool)) {
+          await expirePromise;
+        } else {
+          await expirePromise.catch(() => null);
+        }
+      }
+      return upd;
+    });
     return { cadenceRunId, outcome: result.rowCount ? status : 'noop' as const };
   };
 
@@ -919,10 +1023,14 @@ export async function advanceRepCadenceStep(
 
   const steps = (run.steps_json as CadenceStepSpec[]) ?? [];
   const step = steps[stepIdx];
-  if (opts.approvalCheckOnly) {
-    return { cadenceRunId, outcome: step?.requires_approval ? 'awaiting_approval' : 'noop' };
-  }
+  const runOriginActorType = String(run.origin_actor_type ?? 'human');
+  const stepRequiresApproval = Boolean(step?.requires_approval) || runOriginActorType === 'agent';
+  const hasVerifiedWarrant = opts.hasApprovalWarrant === true || opts.actionWarrant?.verified === true;
+
   if (!step) {
+    if (opts.approvalCheckOnly) {
+      return { cadenceRunId, outcome: 'noop' };
+    }
     const result = await withOrgTx(deps.pool, ctx.orgId, client => client.query(
       `UPDATE public.crm_cadence_runs SET status = 'completed', updated_at = now()
        WHERE id = $1 AND status = 'active' AND current_step = $2`,
@@ -931,8 +1039,8 @@ export async function advanceRepCadenceStep(
     return { cadenceRunId, outcome: result.rowCount ? 'completed' : 'noop' };
   }
 
-  if (step.requires_approval && !opts.hasApprovalWarrant) {
-    return { cadenceRunId, outcome: 'awaiting_approval' };
+  if (opts.approvalCheckOnly && !stepRequiresApproval) {
+    return { cadenceRunId, outcome: 'noop' };
   }
 
   const mailboxId = String(run.mailbox_id);
@@ -967,6 +1075,133 @@ export async function advanceRepCadenceStep(
       reason: mailboxSyncHealth.reason ?? 'mailbox_sync_unhealthy',
     };
   }
+
+  const variantKey: 'A' | 'B' = run.variant_key === 'B' ? 'B' : 'A';
+  const renderedDefault = renderCadenceStepContent(step, person, toEmail, variantKey);
+  const renderedSubject = opts.overrideSubject?.trim() ? opts.overrideSubject.trim() : renderedDefault.subject;
+  const renderedBody = opts.overrideBodyText?.trim() ? opts.overrideBodyText.trim() : renderedDefault.body;
+
+  if (stepRequiresApproval && !hasVerifiedWarrant) {
+    if (String(state.mailbox.status ?? 'active') !== 'active') {
+      return {
+        cadenceRunId,
+        outcome: 'deferred_mailbox_unhealthy',
+        reason: `mailbox_status_${String(state.mailbox.status)}`,
+      };
+    }
+
+    const mailboxEmail = String(state.mailbox.email_address ?? '');
+    const cadenceSlug = String(run.cadence_slug ?? 'cadence');
+    const headline = `Approve cadence step ${stepIdx + 1} email to ${toEmail}`.slice(0, 200);
+    const rationale =
+      runOriginActorType === 'agent'
+        ? `Agent-originated cadence '${cadenceSlug}' step ${stepIdx + 1} of ${steps.length} requires human approval before sending from ${mailboxEmail || mailboxId} to ${toEmail}.`
+        : `Approval-gated cadence '${cadenceSlug}' step ${stepIdx + 1} of ${steps.length} requires human approval before sending from ${mailboxEmail || mailboxId} to ${toEmail}.`;
+    const proposalPayload = {
+      cadence_run_id: cadenceRunId,
+      cadence_slug: cadenceSlug,
+      step_index: stepIdx,
+      step_number: stepIdx + 1,
+      total_steps: steps.length,
+      mailbox_id: mailboxId,
+      mailbox_email: mailboxEmail,
+      mailbox_provider: String(state.mailbox.provider ?? ''),
+      recipient_email: toEmail,
+      subject: renderedSubject,
+      body_text: renderedBody,
+      variant_key: variantKey,
+      origin_actor_type: runOriginActorType,
+      started_by: String(run.started_by ?? ctx.actorId),
+    };
+
+    let proposalId: string | undefined;
+    let proposalCreated = false;
+    const persistProposal = async () =>
+      withOrgTx(deps.pool, ctx.orgId, async (client) => {
+        const ins = await client.query<{ id: string }>(
+          `INSERT INTO public.crm_agent_proposals (
+             org_id, kind, intent, confidence_bps, risk, status,
+             object_slug, record_id, deal_id, person_id,
+             headline, rationale, draft_reply_subject, draft_reply_text,
+             payload_json, created_by
+           ) VALUES (
+             $1, 'cadence_send', 'cadence_step_send', 9500, 'high', 'pending',
+             'person', $2, $3, $4,
+             $5, $6, $7, $8,
+             $9::jsonb, $10
+           )
+           ON CONFLICT DO NOTHING
+           RETURNING id`,
+          [
+            ctx.orgId,
+            person.id,
+            run.deal_id ?? null,
+            person.id,
+            headline,
+            rationale,
+            renderedSubject,
+            renderedBody,
+            JSON.stringify(proposalPayload),
+            String(run.started_by ?? ctx.actorId),
+          ],
+        );
+        if (ins.rows[0]?.id) {
+          return { id: String(ins.rows[0].id), created: true };
+        }
+        const existing = await client.query<{ id: string }>(
+          `SELECT id
+           FROM public.crm_agent_proposals
+           WHERE org_id = $1
+             AND kind = 'cadence_send'
+             AND status = 'pending'
+             AND (payload_json->>'cadence_run_id') = $2
+             AND ((payload_json->>'step_index')::integer) = $3
+           LIMIT 1`,
+          [ctx.orgId, cadenceRunId, stepIdx],
+        );
+        return existing.rows[0]?.id ? { id: String(existing.rows[0].id), created: false } : null;
+      });
+
+    const persisted = isLivePostgresPool(deps.pool)
+      ? await persistProposal()
+      : await persistProposal().catch(() => null);
+    if (persisted?.id) {
+      proposalId = persisted.id;
+      proposalCreated = persisted.created;
+    }
+
+    if (proposalCreated && proposalId) {
+      await deps.onEvent
+        ?.(ctx.orgId, 'crm_agent_proposal_created', {
+          proposal_id: proposalId,
+          kind: 'cadence_send',
+          risk: 'high',
+          object_slug: 'person',
+          record_id: person.id,
+          cadence_run_id: cadenceRunId,
+          step_index: stepIdx,
+          headline,
+          created_by: String(run.started_by ?? ctx.actorId),
+        })
+        .catch(() => null);
+    }
+
+    return {
+      cadenceRunId,
+      outcome: 'awaiting_approval',
+      ...(proposalId
+        ? {
+            proposalId,
+            governanceUrl: `/governance?proposal=${encodeURIComponent(proposalId)}`,
+          }
+        : {}),
+      stepIndex: stepIdx,
+      recipientEmail: toEmail,
+      mailboxEmail,
+      variantKey,
+    };
+  }
+
   try {
     enforceRepSendPolicy({
       dailySentCount: state.dailySentCount,
@@ -986,23 +1221,6 @@ export async function advanceRepCadenceStep(
     }
     throw err;
   }
-
-  const renderVars = (tpl: string): string => {
-    const first = person.first_name?.trim() || 'there';
-    const last = person.last_name?.trim() || '';
-    const full = `${person.first_name ?? ''} ${person.last_name ?? ''}`.trim() || first;
-    const company = person.company_name?.trim() || 'your team';
-    return tpl
-      .replace(/\{\{\s*first_name\s*\}\}/gi, first)
-      .replace(/\{\{\s*last_name\s*\}\}/gi, last)
-      .replace(/\{\{\s*full_name\s*\}\}/gi, full)
-      .replace(/\{\{\s*company_name\s*\}\}/gi, company)
-      .replace(/\{\{\s*email\s*\}\}/gi, toEmail);
-  };
-  const variantKey: 'A' | 'B' = run.variant_key === 'B' ? 'B' : 'A';
-  const resolvedStep = resolveSequenceStepVariant(step as unknown as Record<string, unknown>, variantKey);
-  const renderedSubject = renderVars(resolvedStep.subject);
-  const renderedBody = renderVars(resolvedStep.body_text);
 
   const pauseMailboxError = async (reason: string) => {
     const result = await withOrgTx(deps.pool, ctx.orgId, async (client) => {
@@ -1119,17 +1337,26 @@ export async function advanceRepCadenceStep(
     | 'paused_outbound_interlock'
     | 'paused_existing_customer'
     | 'paused_support_escalation';
+  const requiredStepIdx = opts.expectedStepIndex ?? stepIdx;
+  const requiredPersonId = opts.expectedPersonId ?? String(run.person_id);
+  const requiredMailboxId = opts.expectedMailboxId ?? mailboxId;
+  const requiredRecipientEmail = (opts.expectedRecipientEmail ?? toEmail).trim().toLowerCase();
+
   try {
     decision = await withOrgTx(deps.pool, ctx.orgId, async client => {
       const { rows: [current] } = await client.query<{
         status: string;
         current_step: number;
+        person_id?: string;
+        mailbox_id?: string;
+        primary_email_norm?: string | null;
         consent_state: string;
         has_inbound_reply: boolean;
         is_email_suppressed?: boolean;
         mailbox_cursor_json?: Record<string, unknown> | null;
       }>(
-        `SELECT r.status, r.current_step, p.consent_state,
+        `SELECT r.status, r.current_step, r.person_id, r.mailbox_id,
+                p.primary_email_norm, p.consent_state,
                 mb.cursor_json AS mailbox_cursor_json,
                 EXISTS (SELECT 1 FROM public.crm_mailbox_sync_events m
                         WHERE m.person_id = r.person_id AND m.direction = 'inbound'
@@ -1180,12 +1407,23 @@ export async function advanceRepCadenceStep(
          JOIN public.crm_people p ON p.org_id = r.org_id AND p.id = r.person_id
          JOIN public.crm_mailboxes mb ON mb.org_id = r.org_id AND mb.id = r.mailbox_id
          WHERE r.id = $1 AND r.person_id = $2 AND r.mailbox_id = $3
-           AND p.primary_email_norm = $4 AND p.archived_at IS NULL
+           AND lower(btrim(p.primary_email_norm)) = $4 AND p.archived_at IS NULL
+           AND r.current_step = $6
            AND (NOT $5::boolean OR r.next_run_at IS NULL OR r.next_run_at <= now())
          FOR UPDATE OF r SKIP LOCKED`,
-        [cadenceRunId, run.person_id, mailboxId, toEmail, opts.scheduled === true],
+        [cadenceRunId, requiredPersonId, requiredMailboxId, requiredRecipientEmail, opts.scheduled === true, requiredStepIdx],
       );
-      if (!current || current.status !== 'active' || current.current_step !== stepIdx) return 'noop';
+      if (
+        !current ||
+        current.status !== 'active' ||
+        Number(current.current_step) !== requiredStepIdx ||
+        (current.person_id !== undefined && String(current.person_id) !== requiredPersonId) ||
+        (current.mailbox_id !== undefined && String(current.mailbox_id) !== requiredMailboxId) ||
+        (current.primary_email_norm !== undefined &&
+          String(current.primary_email_norm ?? '').trim().toLowerCase() !== requiredRecipientEmail)
+      ) {
+        return 'noop';
+      }
       if (current.consent_state === 'withdrawn' || current.is_email_suppressed === true) return 'stopped_consent';
       if (current.has_inbound_reply) return 'stopped_reply';
       if (!assessMailboxSyncHealth(current.mailbox_cursor_json, { now, maxStaleMs, requireFreshSync }).healthy) {
@@ -1523,10 +1761,12 @@ export async function runChunkedCsvIngest(
     uniqueField: string;
     csvText: string;
     chunkSize?: number;
+    chunkIndex?: number;
     manifestId?: string;
     fileSha256?: string;
     resume?: boolean;
     mapping?: Record<string, string>;
+    restIdempotencyKey?: string | null;
   },
 ): Promise<{
   manifestId: string | null;
@@ -1629,6 +1869,7 @@ export async function runChunkedCsvIngest(
       totalSourceRows,
       totalChunks,
       resume: Boolean(input.resume || input.manifestId),
+      restIdempotencyKey: input.restIdempotencyKey ?? null,
     });
     manifestId = created.manifest.id;
     resumed = created.resumed;
@@ -1654,6 +1895,9 @@ export async function runChunkedCsvIngest(
 
   for (let offset = 0; offset < validIndexedRows.length; offset += chunkSize) {
     const chunkIndex = Math.floor(offset / chunkSize);
+    if (input.chunkIndex !== undefined && chunkIndex !== input.chunkIndex) {
+      continue;
+    }
     if (committedChunks.has(chunkIndex)) {
       resumedChunks += 1;
       continue;
@@ -1778,10 +2022,11 @@ export async function runChunkedCsvIngest(
 
   const reconciliation = summarizeImportReconciliation(totalSourceRows, finalRows);
   if (canUseManifest && manifestId) {
+    const allChunksCommitted = totalChunks === 0 || committedChunks.size >= totalChunks;
     await deps.repo.updateImportManifestProgress(ctx, manifestId, {
       committedChunks: [...committedChunks],
       reconciliation,
-      status: 'completed',
+      status: allChunksCommitted ? 'completed' : 'partial',
     });
   }
 
