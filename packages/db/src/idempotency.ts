@@ -4,6 +4,8 @@ import { withOrgTx, withOrgWriteQuery } from './pool.js';
 
 export const DEFAULT_REST_IDEMPOTENCY_TTL_MS = 15 * 60_000;
 export const DEFAULT_REST_IDEMPOTENCY_STALE_IN_PROGRESS_MS = 60_000;
+export const DEFAULT_REST_IDEMPOTENCY_HEARTBEAT_MS = 20_000;
+export const IDEMPOTENCY_UNCACHED_CONTENT_TYPE = 'application/vnd.archway.uncached+json';
 const MAX_ACTOR_SCOPE_LEN = 512;
 const PRUNE_INTERVAL_CLAIMS = 64;
 
@@ -37,6 +39,11 @@ export interface CompleteRestIdempotencyInput extends OwnedRestIdempotencyRef {
 }
 
 export type ReleaseRestIdempotencyInput = OwnedRestIdempotencyRef;
+
+export interface TouchRestIdempotencyLeaseInput extends OwnedRestIdempotencyRef {
+  ttlMs?: number;
+  nowMs?: number;
+}
 
 export type ClaimRestIdempotencyResult =
   | { kind: 'claimed'; claimToken: string }
@@ -290,6 +297,48 @@ export class CrmRestIdempotencyRepository {
       ],
     );
     return (res.rowCount ?? 0) === 1;
+  }
+
+  async touchLease(orgId: string, input: TouchRestIdempotencyLeaseInput): Promise<string | null> {
+    const nowIso = input.nowMs !== undefined ? new Date(input.nowMs).toISOString() : null;
+    const ttlMs = Math.max(1_000, input.ttlMs ?? DEFAULT_REST_IDEMPOTENCY_TTL_MS);
+    const res = await withOrgWriteQuery<ClaimTokenRow>(
+      this.pool,
+      orgId,
+      `WITH ts AS (
+         SELECT COALESCE($7::timestamptz, clock_timestamp()) AS now_ts
+       )
+       UPDATE public.crm_rest_idempotency_keys AS k
+       SET updated_at = CASE
+             WHEN k.updated_at = ts.now_ts THEN ts.now_ts + interval '1 microsecond'
+             ELSE ts.now_ts
+           END,
+           expires_at = GREATEST(
+             k.expires_at,
+             ts.now_ts + ($6::double precision * interval '1 millisecond')
+           )
+       FROM ts
+       WHERE k.org_id = $1
+         AND k.actor_scope = $2
+         AND k.idempotency_key = $3
+         AND k.request_digest_sha256 = $4
+         AND k.state = 'in_progress'
+         AND k.updated_at = $5::timestamptz
+       RETURNING k.updated_at::text AS claim_token`,
+      [
+        orgId,
+        input.actorScope,
+        input.idempotencyKey,
+        input.requestDigestSha256,
+        input.claimToken,
+        ttlMs,
+        nowIso,
+      ],
+    );
+    if ((res.rowCount ?? 0) !== 1 || !res.rows[0]?.claim_token) {
+      return null;
+    }
+    return res.rows[0].claim_token;
   }
 
   async release(orgId: string, input: ReleaseRestIdempotencyInput): Promise<boolean> {

@@ -165,7 +165,7 @@ export function validateSlackDraft(draft: SlackConnectionDraft): string | null {
   ] as const) {
     const trimmed = val.trim();
     if (trimmed && !SECRET_REF_RE.test(trimmed)) {
-      return `${label} must use a reference such as env:SLACK_BOT_TOKEN or connect:slack/bot. Never paste raw tokens.`;
+      return `${label} must use a reference such as env:CRM_SLACK_BOT_TOKEN or connect:slack/bot. Never paste raw tokens.`;
     }
   }
   const mins = Number(draft.lead_minutes_before_meeting);
@@ -516,7 +516,7 @@ export function SlackConnectorPanel({
               id="slack-bot-ref"
               className="crm-input crm-mono"
               autoComplete="off"
-              placeholder="env:SLACK_BOT_TOKEN or connect:slack/bot"
+              placeholder="env:CRM_SLACK_BOT_TOKEN or connect:slack/bot"
               value={draft.bot_credential_ref}
               onChange={(e) => setDraft((prev) => ({ ...prev, bot_credential_ref: e.target.value }))}
             />
@@ -526,7 +526,7 @@ export function SlackConnectorPanel({
               id="slack-signing-ref"
               className="crm-input crm-mono"
               autoComplete="off"
-              placeholder="env:SLACK_SIGNING_SECRET"
+              placeholder="env:CRM_SLACK_SIGNING_SECRET"
               value={draft.signing_secret_ref}
               onChange={(e) => setDraft((prev) => ({ ...prev, signing_secret_ref: e.target.value }))}
             />
@@ -536,7 +536,7 @@ export function SlackConnectorPanel({
               id="slack-webhook-ref"
               className="crm-input crm-mono"
               autoComplete="off"
-              placeholder="env:SLACK_WEBHOOK_URL"
+              placeholder="env:CRM_SLACK_WEBHOOK_URL"
               value={draft.webhook_url_ref}
               onChange={(e) => setDraft((prev) => ({ ...prev, webhook_url_ref: e.target.value }))}
             />

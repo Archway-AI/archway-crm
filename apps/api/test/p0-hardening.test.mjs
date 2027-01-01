@@ -499,7 +499,7 @@ describe('P0 fresh-deploy hardening and Estate alignment (API)', () => {
     assert.equal((await r1.json()).task.id, (await r2.json()).task.id);
   });
 
-  it('resolves ARCHWAY_CRM_SESSION_SECRET, advertises 95 FORCE RLS tables under 15KB gzipped OpenAPI, and defaults omitted report quarters dynamically', async () => {
+  it('resolves ARCHWAY_CRM_SESSION_SECRET, advertises 95 FORCE RLS tables under 65KB gzipped OpenAPI, and defaults omitted report quarters dynamically', async () => {
     const strongSecret = 'prod_reply_signing_secret_with_32_plus_bytes_0123';
     const strongSession = 'prod_standalone_session_secret_32_plus_bytes_89ab';
 
@@ -547,7 +547,7 @@ describe('P0 fresh-deploy hardening and Estate alignment (API)', () => {
     const oaText = await oaRes.text();
     const oaJson = JSON.parse(oaText);
     assert.match(oaJson.info.summary, /95 tables/);
-    assert.ok(gzipSync(Buffer.from(oaText, 'utf8')).length < 15_000);
+    assert.ok(gzipSync(Buffer.from(oaText, 'utf8')).length < 65_000);
 
     const expectedQuarter = currentFiscalQuarter();
     const [evidenceRes, digestRes] = await Promise.all([

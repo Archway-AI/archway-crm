@@ -1,33 +1,4066 @@
+import {
+  acceptPublicQuoteSchema,
+  apolloProspectEnrichRequestSchema,
+  apolloProspectSearchRequestSchema,
+  applyFieldBackfillJobSchema,
+  askPipelineProposalSchema,
+  askRequestV24Schema,
+  batchUpsertRequestSchema,
+  cdpCohortSyncRequestSchema,
+  chunkedCsvIngestRequestSchema,
+  claimAgentLeaseSchema,
+  classifyReplyRequestSchema,
+  clipperUpsertRequestSchema,
+  commercePaymentWebhookSchema,
+  composeRecordEmailSchema,
+  compositeRequestSchema,
+  createAbmRoomRequestSchema,
+  createAccountMemorySchema,
+  createActivityRequestSchema,
+  createAgentPrincipalSchema,
+  createAttributionTouchSchema,
+  createBulkJobRequestSchema,
+  createDealDocumentSchema,
+  createFieldBackfillJobSchema,
+  createLinkRequestSchema,
+  createMailboxRequestSchema,
+  createPipelineRequestSchema,
+  createPipelineStageRequestSchema,
+  createPortalTokenRequestSchema,
+  createPriceBookSchema,
+  createProductSchema,
+  createQuoteRequestSchema,
+  createSavedViewSchema,
+  createTaskRequestSchema,
+  createWebhookSubscriptionSchema,
+  crmConfigPackSchema,
+  csvBulkRequestSchema,
+  customAnalyticsQuerySchema,
+  customRolePolicySchema,
+  dealOutcomeReturnStrokeSchema,
+  decideAgentProposalRequestSchema,
+  enrichBatchRequestSchema,
+  enrichRecordRequestSchema,
+  enrichmentPolicyUpsertSchema,
+  enrollCadenceRequestSchema,
+  estateCommerceOrderSyncSchema,
+  estateHelpdeskTicketSchema,
+  estateSubscriptionRenewalSchema,
+  gtmCaptureRequestSchema,
+  gtmConfigBundleSchema,
+  gtmScoringPolicySchema,
+  hybridSearchRequestSchema,
+  inboundBccWebhookSchema,
+  inboundLeadRouteRequestSchema,
+  inboundReplyWebhookSchema,
+  listEntryRequestSchema,
+  logAgentRunSchema,
+  mailboxLimitsUpdateSchema,
+  mergeRecordsRequestSchema,
+  migrationImportRequestSchema,
+  nlFilterRequestSchema,
+  pipelineWaterfallRequestSchema,
+  portalBrandingSchema,
+  priceQuotePreviewSchema,
+  publicBookingSubmitSchema,
+  publicLeadFormSubmitSchema,
+  publicPricingEstimatorSubmitSchema,
+  publicQuoteCheckoutSchema,
+  publicQuoteDocumentSubmitSchema,
+  publicTrackerIngestSchema,
+  queueAgentProposalRequestSchema,
+  recordLayoutUpsertSchema,
+  reindexEmbeddingsRequestSchema,
+  releaseAgentLeaseSchema,
+  reorderReportWidgetsSchema,
+  replacePipelineStagesRequestSchema,
+  reportDashboardUpsertSchema,
+  reportWidgetV24UpsertSchema,
+  runShadowEvalSchema,
+  scimTokenCreateSchema,
+  scimUserUpsertSchema,
+  sendMailboxEmailRequestSchema,
+  simulateActionRequestSchema,
+  slackConnectionUpsertSchema,
+  slackNotifyRequestSchema,
+  ssoProviderUpsertSchema,
+  syncMailboxRequestSchema,
+  teamUpsertSchema,
+  territoryRuleUpsertSchema,
+  transcriptIngestRequestSchema,
+  transferDealPipelineRequestSchema,
+  updateAgentPrincipalSchema,
+  updatePipelineRequestSchema,
+  updatePipelineStageRequestSchema,
+  updateQuotasRequestSchema,
+  updateTaskRequestSchema,
+  updateWebhookSubscriptionSchema,
+  uploadDealDocumentSchema,
+  upsertCalendarConnectionSchema,
+  upsertEmailTemplateSchema,
+  upsertFxRateSchema,
+  upsertPlaybookRuleSchema,
+  upsertRepQuotaSchema,
+  viewColumnsConfigSchema,
+} from '@archwayai/crm-contracts';
+
+type OpenApiSchema = Record<string, unknown>;
+type OpenApiParam = Record<string, unknown>;
+type OpenApiOperation = Record<string, unknown>;
+type OpenApiPathItem = Record<string, OpenApiOperation>;
+
+function isZodOptionalOrDefault(schema: unknown): boolean {
+  let cur = schema as { _def?: Record<string, unknown> } | null | undefined;
+  let guard = 0;
+  while (cur && typeof cur === 'object' && cur._def && guard < 8) {
+    guard += 1;
+    const typeName = cur._def.typeName;
+    if (typeName === 'ZodOptional' || typeName === 'ZodDefault') return true;
+    if (typeName === 'ZodEffects') {
+      cur = cur._def.schema as { _def?: Record<string, unknown> };
+      continue;
+    }
+    if (typeName === 'ZodPipeline') {
+      cur = cur._def.in as { _def?: Record<string, unknown> };
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
+function zodToOpenApiSchema(schema: unknown, depth = 0): OpenApiSchema {
+  if (depth > 12 || !schema || typeof schema !== 'object' || !('_def' in schema)) {
+    return { type: 'object', additionalProperties: true };
+  }
+  const def = (schema as { _def: Record<string, unknown> })._def;
+  const typeName = def.typeName as string | undefined;
+
+  switch (typeName) {
+    case 'ZodOptional':
+      return zodToOpenApiSchema(def.innerType, depth + 1);
+    case 'ZodDefault': {
+      const inner = zodToOpenApiSchema(def.innerType, depth + 1);
+      const defaultFn = def.defaultValue as (() => unknown) | undefined;
+      if (typeof defaultFn === 'function') {
+        const val = defaultFn();
+        if (val !== undefined && typeof val !== 'function') {
+          return { ...inner, default: val };
+        }
+      }
+      return inner;
+    }
+    case 'ZodNullable': {
+      const inner = zodToOpenApiSchema(def.innerType, depth + 1);
+      if (typeof inner.type === 'string') {
+        return { ...inner, type: [inner.type, 'null'] };
+      }
+      if (Array.isArray(inner.type)) {
+        return inner.type.includes('null') ? inner : { ...inner, type: [...inner.type, 'null'] };
+      }
+      return { anyOf: [inner, { type: 'null' }] };
+    }
+    case 'ZodEffects':
+      return zodToOpenApiSchema(def.schema, depth + 1);
+    case 'ZodPipeline':
+      return zodToOpenApiSchema(def.in, depth + 1);
+    case 'ZodString': {
+      const out: OpenApiSchema = { type: 'string' };
+      const checks = (def.checks as Array<Record<string, unknown>> | undefined) ?? [];
+      for (const ch of checks) {
+        if (ch.kind === 'min' && typeof ch.value === 'number') out.minLength = ch.value;
+        else if (ch.kind === 'max' && typeof ch.value === 'number') out.maxLength = ch.value;
+        else if (ch.kind === 'length' && typeof ch.value === 'number') {
+          out.minLength = ch.value;
+          out.maxLength = ch.value;
+        } else if (ch.kind === 'email') out.format = 'email';
+        else if (ch.kind === 'uuid') out.format = 'uuid';
+        else if (ch.kind === 'url') out.format = 'uri';
+        else if (ch.kind === 'datetime') out.format = 'date-time';
+        else if (ch.kind === 'regex' && ch.regex instanceof RegExp) out.pattern = ch.regex.source;
+      }
+      return out;
+    }
+    case 'ZodNumber': {
+      const out: OpenApiSchema = { type: 'number' };
+      const checks = (def.checks as Array<Record<string, unknown>> | undefined) ?? [];
+      for (const ch of checks) {
+        if (ch.kind === 'int') out.type = 'integer';
+        else if (ch.kind === 'min' && typeof ch.value === 'number') out.minimum = ch.value;
+        else if (ch.kind === 'max' && typeof ch.value === 'number') out.maximum = ch.value;
+      }
+      return out;
+    }
+    case 'ZodBoolean':
+      return { type: 'boolean' };
+    case 'ZodEnum':
+      return { type: 'string', enum: Array.isArray(def.values) ? [...def.values] : [] };
+    case 'ZodLiteral': {
+      const v = def.value;
+      const t = typeof v;
+      if (t === 'string' || t === 'number' || t === 'boolean') {
+        return { type: t, const: v };
+      }
+      return { const: v };
+    }
+    case 'ZodArray': {
+      const out: OpenApiSchema = {
+        type: 'array',
+        items: zodToOpenApiSchema(def.type, depth + 1),
+      };
+      const minLength = (def.minLength as { value?: number } | null)?.value;
+      const maxLength = (def.maxLength as { value?: number } | null)?.value;
+      if (typeof minLength === 'number') out.minItems = minLength;
+      if (typeof maxLength === 'number') out.maxItems = maxLength;
+      return out;
+    }
+    case 'ZodRecord':
+      return {
+        type: 'object',
+        additionalProperties: zodToOpenApiSchema(def.valueType, depth + 1),
+      };
+    case 'ZodObject': {
+      const shapeFn = def.shape as (() => Record<string, unknown>) | Record<string, unknown>;
+      const shape = typeof shapeFn === 'function' ? shapeFn() : shapeFn;
+      const properties: Record<string, OpenApiSchema> = {};
+      const required: string[] = [];
+      for (const [key, fieldSchema] of Object.entries(shape ?? {})) {
+        properties[key] = zodToOpenApiSchema(fieldSchema, depth + 1);
+        if (!isZodOptionalOrDefault(fieldSchema)) {
+          required.push(key);
+        }
+      }
+      const out: OpenApiSchema = { type: 'object', properties };
+      if (required.length > 0) out.required = required;
+      if (def.unknownKeys === 'passthrough') out.additionalProperties = true;
+      return out;
+    }
+    case 'ZodUnion': {
+      const options = Array.isArray(def.options) ? def.options : [];
+      return { anyOf: options.map((opt) => zodToOpenApiSchema(opt, depth + 1)) };
+    }
+    case 'ZodDiscriminatedUnion': {
+      const options = Array.isArray(def.options)
+        ? def.options
+        : def.options instanceof Map
+          ? Array.from(def.options.values())
+          : [];
+      return { oneOf: options.map((opt) => zodToOpenApiSchema(opt, depth + 1)) };
+    }
+    case 'ZodUnknown':
+      return {};
+    default:
+      return { type: 'object', additionalProperties: true };
+  }
+}
+
+const UUID_PATH_PARAMS = new Set(['id', 'dealId', 'quoteId', 'milestoneId', 'docId', 'prepId', 'recordId']);
+
+function extractPathParams(routePath: string, overrides?: OpenApiParam[]): OpenApiParam[] {
+  const byName = new Map<string, OpenApiParam>();
+  for (const match of routePath.matchAll(/\{([A-Za-z0-9_]+)\}/g)) {
+    const name = match[1]!;
+    const schema: OpenApiSchema = UUID_PATH_PARAMS.has(name)
+      ? { type: 'string', format: 'uuid' }
+      : { type: 'string' };
+    byName.set(name, { name, in: 'path', required: true, schema });
+  }
+  const extra: OpenApiParam[] = [];
+  for (const param of overrides ?? []) {
+    if (param.in === 'path' && typeof param.name === 'string') {
+      byName.set(param.name, param);
+    } else {
+      extra.push(param);
+    }
+  }
+  return [...byName.values(), ...extra];
+}
+
+function buildComponentSchemas(): Record<string, OpenApiSchema> {
+  const obj = (
+    properties: Record<string, OpenApiSchema>,
+    opts: { required?: string[]; additionalProperties?: boolean } = {},
+  ): OpenApiSchema => ({
+    type: 'object',
+    ...(opts.required?.length ? { required: opts.required } : {}),
+    properties,
+    ...(opts.additionalProperties !== undefined ? { additionalProperties: opts.additionalProperties } : {}),
+  });
+  const anyObj: OpenApiSchema = { type: 'object', additionalProperties: true };
+  const anyArr: OpenApiSchema = { type: 'array', items: anyObj };
+  const strArr: OpenApiSchema = { type: 'array', items: { type: 'string' } };
+  const envelope = (extraProps: Record<string, OpenApiSchema>, required: string[] = ['ok']): OpenApiSchema =>
+    obj({ ok: { type: 'boolean' }, ...extraProps }, { required, additionalProperties: true });
+
+  return {
+    // -----------------------------------------------------------------------
+    // Response Envelopes
+    // -----------------------------------------------------------------------
+    OkEnvelope: envelope({}),
+    ErrorEnvelope: obj(
+      {
+        ok: { type: 'boolean', const: false },
+        error: obj(
+          {
+            code: { type: 'string' },
+            message: { type: 'string' },
+            details: anyObj,
+            remediation: anyObj,
+          },
+          { required: ['code', 'message'] },
+        ),
+      },
+      { required: ['ok', 'error'] },
+    ),
+    HealthEnvelope: envelope({
+      status: { type: 'string' },
+      service: { type: 'string' },
+      version: { type: 'string' },
+      ai: anyObj,
+    }),
+    ConfigEnvelope: envelope({
+      revision: { type: ['string', 'null'] },
+      plan_hash: { type: 'string' },
+      dry_run: { type: 'boolean' },
+      pack: anyObj,
+      changes: anyArr,
+    }),
+    MetadataEnvelope: envelope({
+      objects: anyArr,
+      pipelines: anyArr,
+      relations: anyArr,
+      lists: anyArr,
+    }),
+    RecordEnvelope: envelope({
+      record: anyObj,
+      redirectedFrom: { type: ['string', 'null'] },
+    }),
+    ListEnvelope: envelope({
+      rows: anyArr,
+      nextCursor: { type: ['string', 'null'] },
+    }),
+    Record360Envelope: envelope({
+      record: anyObj,
+      links: anyArr,
+      quotes: anyArr,
+      activities: anyArr,
+      tasks: anyArr,
+      history: anyArr,
+      memories: anyArr,
+      documents: anyArr,
+    }),
+    LinkEnvelope: envelope({
+      link: anyObj,
+      deleted: { type: 'boolean' },
+    }),
+    HistoryEnvelope: envelope({
+      history: anyArr,
+    }),
+    DuplicateCandidatesEnvelope: envelope({
+      object_slug: { type: 'string' },
+      count: { type: 'integer' },
+      candidates: anyArr,
+    }),
+    BatchUpsertEnvelope: envelope({
+      created: { type: 'integer' },
+      updated: { type: 'integer' },
+      records: anyArr,
+    }),
+    CompositeEnvelope: envelope({
+      results: anyArr,
+    }),
+    MigrationResult: obj(
+      {
+        ok: { type: 'boolean' },
+        source: { type: 'string', enum: ['salesforce', 'hubspot', 'folk', 'attio', 'apollo'] },
+        dry_run: { type: 'boolean' },
+        import_batch_id: { type: 'string' },
+        imported: { type: 'object', additionalProperties: { type: 'integer' } },
+        conflicts: anyArr,
+        suppressed_contacts: { type: 'integer' },
+        total_deal_amount_by_currency: { type: 'object', additionalProperties: { type: 'integer' } },
+        warnings: strArr,
+      },
+      {
+        required: ['ok', 'source', 'dry_run', 'import_batch_id', 'imported', 'conflicts', 'warnings'],
+        additionalProperties: true,
+      },
+    ),
+    WarrantEnvelope: envelope({
+      mode: { type: 'string', enum: ['local', 'external'] },
+      actionId: { type: 'string' },
+      status: { type: 'string', enum: ['pending', 'pending_approval', 'approved', 'rejected', 'consumed', 'expired'] },
+      warrant_token: { type: 'string' },
+      expires_at: { type: 'string', format: 'date-time' },
+      warrant: { anyOf: [anyObj, { type: 'null' }] },
+      warrants: anyArr,
+    }),
+    ApolloSearchResult: obj(
+      {
+        ok: { type: 'boolean' },
+        prospects: anyArr,
+        pagination: anyObj,
+        imported: anyObj,
+        credits_estimated_to_enrich: { type: 'integer' },
+      },
+      { required: ['ok', 'prospects', 'pagination', 'credits_estimated_to_enrich'] },
+    ),
+    ApolloEnrichResult: obj(
+      {
+        ok: { type: 'boolean' },
+        confirmation_required: { type: 'boolean' },
+        estimated_credits: { type: 'integer' },
+        credits_estimated: { type: 'integer' },
+        credits_consumed: { type: 'integer' },
+        enriched: { type: 'integer' },
+        updated: { type: 'integer' },
+        unresolved: { type: 'integer' },
+        duplicates: { type: 'integer' },
+        suppressed: { type: 'integer' },
+        people: anyArr,
+      },
+      { required: ['ok', 'confirmation_required'], additionalProperties: true },
+    ),
+    QuoteEnvelope: envelope({
+      quote: anyObj,
+      delivery_status: {
+        type: 'string',
+        enum: ['not_sent', 'simulated', 'queued', 'provider_accepted', 'delivered', 'failed'],
+      },
+      buyer_room_url: { type: ['string', 'null'] },
+      allSigned: { type: 'boolean' },
+      already_accepted: { type: 'boolean' },
+      status: { type: 'string' },
+    }),
+    BookingEnvelope: envelope({
+      portal: anyObj,
+      booking: anyObj,
+      slots: anyArr,
+      cadences_paused: { type: 'integer' },
+    }),
+    AuthEnvelope: envelope({
+      enabled: { type: 'boolean' },
+      setup_required: { type: 'boolean' },
+      org_id: { type: 'string' },
+      token: { type: 'string' },
+      user: anyObj,
+    }),
+    AuthUsersEnvelope: envelope({
+      user: anyObj,
+      users: anyArr,
+    }),
+    PipelineEnvelope: envelope({
+      pipeline: anyObj,
+      pipelines: anyArr,
+      stage: anyObj,
+      templates: anyArr,
+      deal: anyObj,
+    }),
+    PipelineBoardEnvelope: envelope({
+      pipeline: anyObj,
+      stages: anyArr,
+      totals_by_currency: anyObj,
+    }),
+    MailboxEnvelope: envelope({
+      mailbox: anyObj,
+      mailboxes: anyArr,
+      bcc_address: { type: ['string', 'null'] },
+      quota: anyObj,
+      receipt: anyObj,
+      synced: { type: 'integer' },
+    }),
+    CadenceEnvelope: envelope({
+      run: anyObj,
+      runs: anyArr,
+      health: anyObj,
+      enrolled: anyArr,
+      skipped: anyArr,
+      template_id: { type: 'string' },
+      template_revision: { type: 'string' },
+    }),
+    TaskEnvelope: envelope({
+      task: anyObj,
+      tasks: anyArr,
+    }),
+    ActivityEnvelope: envelope({
+      activity: anyObj,
+      mentions_notified: { type: 'integer' },
+    }),
+    ListCollectionEnvelope: envelope({
+      lists: anyArr,
+      entries: anyArr,
+      entry: anyObj,
+    }),
+    BulkJobEnvelope: envelope({
+      job: anyObj,
+      dryRun: { type: 'boolean' },
+      headers: strArr,
+      chunks: { type: 'integer' },
+    }),
+    SlackEnvelope: envelope({
+      connection: { anyOf: [anyObj, { type: 'null' }] },
+      delivery: anyObj,
+      deliveries: anyArr,
+      interaction_webhook_url: { type: 'string', format: 'uri' },
+      deleted: { type: 'boolean' },
+    }),
+    AnalyticsEnvelope: envelope({
+      result: anyObj,
+      widgets: anyArr,
+      widget: anyObj,
+      dashboards: anyArr,
+      dashboard: anyObj,
+      waterfall: anyObj,
+      renewals: anyArr,
+      digest: anyObj,
+      evidence_drop: anyObj,
+    }),
+    ForecastEnvelope: envelope({
+      quarter: { type: 'string' },
+      currency: { type: 'string' },
+      quotas: anyArr,
+      rollup: anyObj,
+    }),
+    SearchEnvelope: envelope({
+      query: { type: 'string' },
+      hits: anyArr,
+      filter: anyObj,
+      embedding_model: { type: 'string' },
+      dimensions: { type: 'integer' },
+    }),
+    WebhookEnvelope: envelope({
+      subscription: anyObj,
+      subscriptions: anyArr,
+      delivery: anyObj,
+      deliveries: anyArr,
+      signing_secret: { type: 'string' },
+    }),
+    AgentPrincipalEnvelope: envelope({
+      principal: anyObj,
+      principals: anyArr,
+      api_key: { type: 'string' },
+      revoked_count: { type: 'integer' },
+    }),
+    AgentProposalEnvelope: envelope({
+      proposal: anyObj,
+      proposals: anyArr,
+      result: anyObj,
+      status: { type: 'string' },
+      queued_count: { type: 'integer' },
+    }),
+    AgentLeaseEnvelope: envelope({
+      lease: anyObj,
+      leases: anyArr,
+      released: { type: 'boolean' },
+    }),
+    AgentRunEnvelope: envelope({
+      run: anyObj,
+      runs: anyArr,
+      brief: anyObj,
+    }),
+    AskEnvelope: envelope({
+      session: anyObj,
+      sessions: anyArr,
+      thread: anyObj,
+      threads: anyArr,
+      answer_markdown: { type: 'string' },
+      artifacts: anyArr,
+      proposals: anyArr,
+    }),
+    CaptureEnvelope: envelope({
+      suggestion: anyObj,
+      suggestions: anyArr,
+      policy: anyObj,
+      exclusions: anyArr,
+      accepted_count: { type: 'integer' },
+    }),
+    InboxEnvelope: envelope({
+      threads: anyArr,
+      thread: anyObj,
+      notes: anyArr,
+      note: anyObj,
+      draft: anyObj,
+      templates: anyArr,
+      template: anyObj,
+      stats: anyObj,
+    }),
+    FilesystemEnvelope: envelope({
+      mode: { type: 'string' },
+      entries: anyArr,
+      file: anyObj,
+      proposal: anyObj,
+    }),
+    WorkspaceEnvelope: envelope({
+      today: anyObj,
+      branding: anyObj,
+      scoring: anyObj,
+      packs: anyArr,
+      layout: anyObj,
+      views: anyArr,
+      view: anyObj,
+      policy: anyObj,
+      policies: anyArr,
+      settings: anyObj,
+      deleted_items: anyArr,
+      readiness: anyObj,
+    }),
+    PortalTokenEnvelope: envelope({
+      token: { type: 'string' },
+      portal: anyObj,
+      portals: anyArr,
+      tokens: anyArr,
+      portal_url: { type: 'string', format: 'uri' },
+      room_url: { type: 'string', format: 'uri' },
+    }),
+    AdminEnvelope: envelope({
+      teams: anyArr,
+      team: anyObj,
+      rules: anyArr,
+      rule: anyObj,
+      providers: anyArr,
+      provider: anyObj,
+      tokens: anyArr,
+      quotas: anyObj,
+      policy: anyObj,
+      policies: anyArr,
+      evaluation: anyObj,
+    }),
+    ScimUserResource: obj(
+      {
+        schemas: strArr,
+        id: { type: 'string' },
+        userName: { type: 'string' },
+        displayName: { type: 'string' },
+        active: { type: 'boolean' },
+        emails: anyArr,
+      },
+      { required: ['schemas', 'id', 'userName'], additionalProperties: true },
+    ),
+    ScimListResponse: obj(
+      {
+        schemas: strArr,
+        totalResults: { type: 'integer' },
+        Resources: anyArr,
+      },
+      { required: ['schemas', 'totalResults', 'Resources'], additionalProperties: true },
+    ),
+    DeleteResultEnvelope: envelope({
+      deleted: { type: 'boolean' },
+      revoked: { type: 'boolean' },
+    }),
+    DocumentEnvelope: envelope({
+      document: anyObj,
+      documents: anyArr,
+    }),
+    MemoryEnvelope: envelope({
+      memory: anyObj,
+      memories: anyArr,
+    }),
+    CatalogEnvelope: envelope({
+      product: anyObj,
+      products: anyArr,
+      price_book: anyObj,
+      price_books: anyArr,
+      fx_rate: anyObj,
+      fx_rates: anyArr,
+      preview: anyObj,
+    }),
+    CalendarEnvelope: envelope({
+      calendar: anyObj,
+      calendars: anyArr,
+    }),
+    NotificationEnvelope: envelope({
+      notifications: anyArr,
+      unread_count: { type: 'integer' },
+      updated_count: { type: 'integer' },
+    }),
+    EvalRunEnvelope: envelope({
+      run: anyObj,
+      runs: anyArr,
+      scorecard: anyObj,
+    }),
+    ConnectorEnvelope: envelope({
+      connector: anyObj,
+      connectors: anyArr,
+      catalog: anyArr,
+      tools: anyArr,
+      result: anyObj,
+    }),
+    BackfillJobEnvelope: envelope({
+      job: anyObj,
+      jobs: anyArr,
+      applied_count: { type: 'integer' },
+    }),
+    GtmEnvelope: envelope({
+      bundle: anyObj,
+      diff: anyObj,
+      journey: anyObj,
+      signals: anyObj,
+      proposal: anyObj,
+      sweep: anyObj,
+      simulation: anyObj,
+    }),
+    PlaybookEnvelope: envelope({
+      playbooks: anyArr,
+      rules: anyArr,
+      rule: anyObj,
+      run: anyObj,
+      runs: anyArr,
+    }),
+    WorkerStatusEnvelope: envelope({
+      workflows: anyArr,
+      heartbeats: anyArr,
+      status: anyObj,
+    }),
+    RelationshipEnvelope: envelope({
+      relationship: { anyOf: [anyObj, { type: 'null' }] },
+      relationships: anyArr,
+      recomputed: { type: 'integer' },
+    }),
+    EnrichmentEnvelope: envelope({
+      policy: anyObj,
+      enrichment: anyObj,
+      results: anyArr,
+    }),
+    DealRoomCollabEnvelope: envelope({
+      milestone: anyObj,
+      milestones: anyArr,
+      comment: anyObj,
+      comments: anyArr,
+      signers: anyArr,
+    }),
+    DataModelRuleEnvelope: envelope({
+      rule: anyObj,
+      rules: anyArr,
+      field: anyObj,
+      fields: anyArr,
+    }),
+    MeetingPrepEnvelope: envelope({
+      prep: anyObj,
+      preps: anyArr,
+    }),
+    McpRpcResponse: obj(
+      {
+        jsonrpc: { type: 'string', const: '2.0' },
+        id: { anyOf: [{ type: 'string' }, { type: 'integer' }, { type: 'null' }] },
+        result: anyObj,
+        error: anyObj,
+      },
+      { required: ['jsonrpc'], additionalProperties: true },
+    ),
+
+    // -----------------------------------------------------------------------
+    // Zod-Derived Contract Request Schemas (single source of truth)
+    // -----------------------------------------------------------------------
+    AcceptPublicQuoteRequest: zodToOpenApiSchema(acceptPublicQuoteSchema),
+    ApolloEnrichRequest: zodToOpenApiSchema(apolloProspectEnrichRequestSchema),
+    ApolloSearchRequest: zodToOpenApiSchema(apolloProspectSearchRequestSchema),
+    ApplyFieldBackfillJobRequest: zodToOpenApiSchema(applyFieldBackfillJobSchema),
+    AskPipelineProposalRequest: zodToOpenApiSchema(askPipelineProposalSchema),
+    AskRequestV24: zodToOpenApiSchema(askRequestV24Schema),
+    BatchUpsertRequest: zodToOpenApiSchema(batchUpsertRequestSchema),
+    CdpCohortSyncRequest: zodToOpenApiSchema(cdpCohortSyncRequestSchema),
+    ChunkedCsvIngestRequest: zodToOpenApiSchema(chunkedCsvIngestRequestSchema),
+    ClaimAgentLeaseRequest: zodToOpenApiSchema(claimAgentLeaseSchema),
+    ClassifyReplyRequest: zodToOpenApiSchema(classifyReplyRequestSchema),
+    ClipperUpsertRequest: zodToOpenApiSchema(clipperUpsertRequestSchema),
+    CommercePaymentWebhookRequest: zodToOpenApiSchema(commercePaymentWebhookSchema),
+    ComposeRecordEmailRequest: zodToOpenApiSchema(composeRecordEmailSchema),
+    CompositeRequest: zodToOpenApiSchema(compositeRequestSchema),
+    CreateAbmRoomRequest: zodToOpenApiSchema(createAbmRoomRequestSchema),
+    CreateAccountMemoryRequest: zodToOpenApiSchema(createAccountMemorySchema),
+    CreateActivityRequest: zodToOpenApiSchema(createActivityRequestSchema),
+    CreateAgentPrincipalRequest: zodToOpenApiSchema(createAgentPrincipalSchema),
+    CreateAttributionTouchRequest: zodToOpenApiSchema(createAttributionTouchSchema),
+    CreateBulkJobRequest: zodToOpenApiSchema(createBulkJobRequestSchema),
+    CreateDealDocumentRequest: zodToOpenApiSchema(createDealDocumentSchema),
+    CreateFieldBackfillJobRequest: zodToOpenApiSchema(createFieldBackfillJobSchema),
+    CreateLinkRequest: zodToOpenApiSchema(createLinkRequestSchema),
+    CreateMailboxRequest: zodToOpenApiSchema(createMailboxRequestSchema),
+    CreatePipelineRequest: zodToOpenApiSchema(createPipelineRequestSchema),
+    CreatePipelineStageRequest: zodToOpenApiSchema(createPipelineStageRequestSchema),
+    CreatePortalTokenRequest: zodToOpenApiSchema(createPortalTokenRequestSchema),
+    CreatePriceBookRequest: zodToOpenApiSchema(createPriceBookSchema),
+    CreateProductRequest: zodToOpenApiSchema(createProductSchema),
+    CreateQuoteRequest: zodToOpenApiSchema(createQuoteRequestSchema),
+    CreateSavedViewRequest: zodToOpenApiSchema(createSavedViewSchema),
+    CreateTaskRequest: zodToOpenApiSchema(createTaskRequestSchema),
+    CreateWebhookSubscriptionRequest: zodToOpenApiSchema(createWebhookSubscriptionSchema),
+    CrmConfigPack: zodToOpenApiSchema(crmConfigPackSchema),
+    CsvBulkRequest: zodToOpenApiSchema(csvBulkRequestSchema),
+    CustomAnalyticsQueryRequest: zodToOpenApiSchema(customAnalyticsQuerySchema),
+    CustomRolePolicyRequest: zodToOpenApiSchema(customRolePolicySchema),
+    DealOutcomeReturnStrokeRequest: zodToOpenApiSchema(dealOutcomeReturnStrokeSchema),
+    DecideAgentProposalRequest: zodToOpenApiSchema(decideAgentProposalRequestSchema),
+    EnrichBatchRequest: zodToOpenApiSchema(enrichBatchRequestSchema),
+    EnrichRecordRequest: zodToOpenApiSchema(enrichRecordRequestSchema),
+    EnrichmentPolicyUpsertRequest: zodToOpenApiSchema(enrichmentPolicyUpsertSchema),
+    EnrollCadenceRequest: zodToOpenApiSchema(enrollCadenceRequestSchema),
+    EstateCommerceOrderSyncRequest: zodToOpenApiSchema(estateCommerceOrderSyncSchema),
+    EstateHelpdeskTicketRequest: zodToOpenApiSchema(estateHelpdeskTicketSchema),
+    EstateSubscriptionRenewalRequest: zodToOpenApiSchema(estateSubscriptionRenewalSchema),
+    GtmCaptureRequest: zodToOpenApiSchema(gtmCaptureRequestSchema),
+    GtmConfigBundleRequest: zodToOpenApiSchema(gtmConfigBundleSchema),
+    GtmScoringPolicyRequest: zodToOpenApiSchema(gtmScoringPolicySchema),
+    HybridSearchRequest: zodToOpenApiSchema(hybridSearchRequestSchema),
+    InboundBccWebhookRequest: zodToOpenApiSchema(inboundBccWebhookSchema),
+    InboundLeadRouteRequest: zodToOpenApiSchema(inboundLeadRouteRequestSchema),
+    InboundReplyWebhookRequest: zodToOpenApiSchema(inboundReplyWebhookSchema),
+    ListEntryRequest: zodToOpenApiSchema(listEntryRequestSchema),
+    LogAgentRunRequest: zodToOpenApiSchema(logAgentRunSchema),
+    MailboxLimitsUpdateRequest: zodToOpenApiSchema(mailboxLimitsUpdateSchema),
+    MergeRecordsRequest: zodToOpenApiSchema(mergeRecordsRequestSchema),
+    MigrationImportRequest: zodToOpenApiSchema(migrationImportRequestSchema),
+    NlFilterRequest: zodToOpenApiSchema(nlFilterRequestSchema),
+    PipelineWaterfallRequest: zodToOpenApiSchema(pipelineWaterfallRequestSchema),
+    PortalBrandingRequest: zodToOpenApiSchema(portalBrandingSchema),
+    PriceQuotePreviewRequest: zodToOpenApiSchema(priceQuotePreviewSchema),
+    PublicBookingSubmitRequest: zodToOpenApiSchema(publicBookingSubmitSchema),
+    PublicLeadFormSubmitRequest: zodToOpenApiSchema(publicLeadFormSubmitSchema),
+    PublicPricingEstimatorSubmitRequest: zodToOpenApiSchema(publicPricingEstimatorSubmitSchema),
+    PublicQuoteCheckoutRequest: zodToOpenApiSchema(publicQuoteCheckoutSchema),
+    PublicQuoteDocumentSubmitRequest: zodToOpenApiSchema(publicQuoteDocumentSubmitSchema),
+    PublicTrackerIngestRequest: zodToOpenApiSchema(publicTrackerIngestSchema),
+    QueueAgentProposalRequest: zodToOpenApiSchema(queueAgentProposalRequestSchema),
+    RecordLayoutUpsertRequest: zodToOpenApiSchema(recordLayoutUpsertSchema),
+    ReindexEmbeddingsRequest: zodToOpenApiSchema(reindexEmbeddingsRequestSchema),
+    ReleaseAgentLeaseRequest: zodToOpenApiSchema(releaseAgentLeaseSchema),
+    ReorderReportWidgetsRequest: zodToOpenApiSchema(reorderReportWidgetsSchema),
+    ReplacePipelineStagesRequest: zodToOpenApiSchema(replacePipelineStagesRequestSchema),
+    ReportDashboardUpsertRequest: zodToOpenApiSchema(reportDashboardUpsertSchema),
+    ReportWidgetUpsertRequest: zodToOpenApiSchema(reportWidgetV24UpsertSchema),
+    RunShadowEvalRequest: zodToOpenApiSchema(runShadowEvalSchema),
+    ScimTokenCreateRequest: zodToOpenApiSchema(scimTokenCreateSchema),
+    ScimUserUpsertRequest: zodToOpenApiSchema(scimUserUpsertSchema),
+    SendMailboxEmailRequest: zodToOpenApiSchema(sendMailboxEmailRequestSchema),
+    SimulateActionRequest: zodToOpenApiSchema(simulateActionRequestSchema),
+    SlackConnectionUpsertRequest: zodToOpenApiSchema(slackConnectionUpsertSchema),
+    SlackNotifyRequest: zodToOpenApiSchema(slackNotifyRequestSchema),
+    SsoProviderUpsertRequest: zodToOpenApiSchema(ssoProviderUpsertSchema),
+    SyncMailboxRequest: zodToOpenApiSchema(syncMailboxRequestSchema),
+    TeamUpsertRequest: zodToOpenApiSchema(teamUpsertSchema),
+    TerritoryRuleUpsertRequest: zodToOpenApiSchema(territoryRuleUpsertSchema),
+    TranscriptIngestRequest: zodToOpenApiSchema(transcriptIngestRequestSchema),
+    TransferDealPipelineRequest: zodToOpenApiSchema(transferDealPipelineRequestSchema),
+    UpdateAgentPrincipalRequest: zodToOpenApiSchema(updateAgentPrincipalSchema),
+    UpdatePipelineRequest: zodToOpenApiSchema(updatePipelineRequestSchema),
+    UpdatePipelineStageRequest: zodToOpenApiSchema(updatePipelineStageRequestSchema),
+    UpdateQuotasRequest: zodToOpenApiSchema(updateQuotasRequestSchema),
+    UpdateTaskRequest: zodToOpenApiSchema(updateTaskRequestSchema),
+    UpdateWebhookSubscriptionRequest: zodToOpenApiSchema(updateWebhookSubscriptionSchema),
+    UploadDealDocumentRequest: zodToOpenApiSchema(uploadDealDocumentSchema),
+    UpsertCalendarConnectionRequest: zodToOpenApiSchema(upsertCalendarConnectionSchema),
+    UpsertEmailTemplateRequest: zodToOpenApiSchema(upsertEmailTemplateSchema),
+    UpsertFxRateRequest: zodToOpenApiSchema(upsertFxRateSchema),
+    UpsertPlaybookRuleRequest: zodToOpenApiSchema(upsertPlaybookRuleSchema),
+    UpsertRepQuotaRequest: zodToOpenApiSchema(upsertRepQuotaSchema),
+    ViewColumnsConfigRequest: zodToOpenApiSchema(viewColumnsConfigSchema),
+
+    // -----------------------------------------------------------------------
+    // Typed Request Schemas for Inline-Parsed Endpoints
+    // -----------------------------------------------------------------------
+    ConfigPackEnvelopeRequest: obj(
+      {
+        pack: { $ref: '#/components/schemas/CrmConfigPack' },
+        dryRun: { type: 'boolean', default: true },
+        prune: { type: 'boolean', default: false },
+        expectedRevision: { type: ['string', 'null'] },
+        expectedPlanHash: { type: ['string', 'null'] },
+      },
+      { required: ['pack'] },
+    ),
+    RecordQueryRequest: obj({
+      filter: { anyOf: [anyObj, { type: 'null' }] },
+      sort: { anyOf: [anyObj, { type: 'null' }] },
+      cursor: { anyOf: [anyObj, { type: 'null' }] },
+      limit: { type: 'integer', minimum: 1, maximum: 500, default: 50 },
+      compact: { type: 'boolean', default: false },
+      fields: strArr,
+    }),
+    RecordExportCsvRequest: obj(
+      {
+        filter: { anyOf: [anyObj, { type: 'null' }] },
+        search: { type: ['string', 'null'], maxLength: 500 },
+        sort: {
+          anyOf: [
+            obj(
+              {
+                field: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,62}$' },
+                dir: { type: 'string', enum: ['asc', 'desc'], default: 'desc' },
+              },
+              { required: ['field'] },
+            ),
+            { type: 'null' },
+          ],
+        },
+        columns: {
+          anyOf: [
+            {
+              type: 'array',
+              minItems: 1,
+              maxItems: 100,
+              items: {
+                anyOf: [
+                  { type: 'string' },
+                  obj(
+                    {
+                      key: { type: 'string' },
+                      label: { type: 'string', maxLength: 128 },
+                      money: { type: 'boolean' },
+                    },
+                    { required: ['key'] },
+                  ),
+                ],
+              },
+            },
+            { type: 'null' },
+          ],
+        },
+        max_rows: { type: ['integer', 'null'], minimum: 1, maximum: 50_000, default: 10_000 },
+        bom: { type: ['boolean', 'null'], default: false },
+      },
+      { additionalProperties: false },
+    ),
+    RecordMutationRequest: obj(
+      {
+        name: { type: 'string' },
+        title: { type: 'string' },
+        domain: { type: 'string' },
+        email: { type: 'string', format: 'email' },
+        first_name: { type: 'string' },
+        last_name: { type: 'string' },
+        owner_id: { type: ['string', 'null'] },
+        team_id: { type: ['string', 'null'] },
+        pipeline_slug: { type: 'string' },
+        stage_slug: { type: 'string' },
+        amount_cents: { type: 'integer' },
+        currency: { type: 'string', pattern: '^[A-Z]{3}$' },
+        custom_fields: anyObj,
+      },
+      { additionalProperties: true },
+    ),
+    StageApprovalRequest: obj(
+      {
+        target_stage: { type: 'string', minLength: 1 },
+        patch: anyObj,
+      },
+      { required: ['target_stage'] },
+    ),
+    QuoteDecideRequest: obj(
+      {
+        decision: { type: 'string', enum: ['approve', 'decline'] },
+        reason_code: { type: 'string' },
+        note: { type: 'string' },
+        recipient_email: { type: 'string', format: 'email' },
+        warrant_token: { type: 'string' },
+      },
+      { required: ['decision'] },
+    ),
+    QuoteIssueRequest: obj({
+      recipient_email: { type: 'string', format: 'email' },
+      warrant_token: { type: 'string' },
+    }),
+    ImapMailboxConnectRequest: obj(
+      {
+        email_address: { type: 'string', format: 'email' },
+        username: { type: 'string' },
+        password: { type: 'string' },
+        imap_host: { type: 'string' },
+        imap_port: { type: 'integer', minimum: 1, maximum: 65535 },
+        smtp_host: { type: 'string' },
+        smtp_port: { type: 'integer', minimum: 1, maximum: 65535 },
+        caldav_url: { type: 'string', format: 'uri' },
+        timezone: { type: 'string', default: 'America/New_York' },
+        privacy_tier: {
+          type: 'string',
+          enum: ['metadata_only', 'subject_and_metadata', 'full_content'],
+          default: 'metadata_only',
+        },
+        daily_send_cap: { type: 'integer', minimum: 1, maximum: 500, default: 100 },
+      },
+      { required: ['email_address', 'password', 'imap_host', 'imap_port', 'smtp_host', 'smtp_port'] },
+    ),
+    StandaloneAuthSetupRequest: obj(
+      {
+        email: { type: 'string', format: 'email' },
+        password: { type: 'string', minLength: 10, maxLength: 256 },
+        display_name: { type: 'string', minLength: 1, maxLength: 160 },
+        org_id: { type: 'string' },
+      },
+      { required: ['email', 'password', 'display_name'] },
+    ),
+    StandaloneAuthLoginRequest: obj(
+      {
+        email: { type: 'string', format: 'email' },
+        password: { type: 'string', minLength: 1, maxLength: 256 },
+        org_id: { type: 'string' },
+      },
+      { required: ['email', 'password'] },
+    ),
+    StandaloneUserCreateRequest: obj(
+      {
+        email: { type: 'string', format: 'email' },
+        password: { type: 'string', minLength: 10, maxLength: 256 },
+        display_name: { type: 'string', minLength: 1, maxLength: 160 },
+        role: { type: 'string', enum: ['admin', 'manager', 'rep', 'read_only'], default: 'rep' },
+      },
+      { required: ['email', 'password', 'display_name'] },
+    ),
+    WarrantRejectRequest: obj({
+      reason: { type: 'string', maxLength: 500 },
+    }),
+    DealMilestoneUpsertRequest: obj({
+      id: { type: 'string', format: 'uuid' },
+      title: { type: 'string', minLength: 1, maxLength: 240 },
+      owner_side: { type: 'string', enum: ['buyer', 'seller', 'joint'], default: 'joint' },
+      owner_name: { type: ['string', 'null'], maxLength: 160 },
+      due_date: { type: ['string', 'null'], format: 'date' },
+      status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked'], default: 'pending' },
+      position: { type: 'integer', minimum: 0 },
+    }),
+    DealMilestonePatchRequest: obj(
+      {
+        status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked'] },
+      },
+      { required: ['status'] },
+    ),
+    DealCommentCreateRequest: obj(
+      {
+        body_text: { type: 'string', minLength: 1, maxLength: 5000 },
+        author_name: { type: 'string', maxLength: 160 },
+        author_email: { type: 'string', format: 'email' },
+        quote_id: { type: 'string', format: 'uuid' },
+      },
+      { required: ['body_text'] },
+    ),
+    QuoteSignersPutRequest: obj(
+      {
+        signers: {
+          type: 'array',
+          maxItems: 20,
+          items: obj(
+            {
+              signer_role: { type: 'string', enum: ['business', 'legal', 'finance', 'executive'], default: 'business' },
+              signer_name: { type: 'string', minLength: 1, maxLength: 160 },
+              signer_email: { type: 'string', format: 'email' },
+              signing_order: { type: 'integer', minimum: 1 },
+            },
+            { required: ['signer_name', 'signer_email'] },
+          ),
+        },
+      },
+      { required: ['signers'] },
+    ),
+    PublicQuoteCommentRequest: obj(
+      {
+        author_name: { type: 'string', minLength: 1, maxLength: 160 },
+        author_email: { type: 'string', format: 'email' },
+        body_text: { type: 'string', minLength: 1, maxLength: 5000 },
+      },
+      { required: ['author_name', 'body_text'] },
+    ),
+    PublicMilestoneToggleRequest: obj(
+      {
+        status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked'] },
+      },
+      { required: ['status'] },
+    ),
+    OAuthStartRequest: obj({
+      scope_preset: {
+        type: 'string',
+        enum: ['mail_only', 'calendar_only', 'mail_and_calendar'],
+        default: 'mail_and_calendar',
+      },
+      return_to: { type: 'string' },
+      login_hint: { type: 'string', format: 'email' },
+    }),
+    OAuthRevokeRequest: obj(
+      {
+        binding_ref: { type: 'string', minLength: 1 },
+      },
+      { required: ['binding_ref'] },
+    ),
+    CadenceBatchRequest: obj(
+      {
+        sequence_slug: { type: 'string', minLength: 1 },
+        person_ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
+        mailbox_ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
+        template_id: { type: 'string', format: 'uuid' },
+        template_revision: { type: 'string', minLength: 1 },
+        max_batch_size: { type: 'integer', minimum: 1 },
+      },
+      { required: ['sequence_slug', 'person_ids'] },
+    ),
+    CadenceReasonRequest: obj({
+      reason: { type: 'string', maxLength: 500 },
+    }),
+    SequenceTemplateUpsertRequest: obj(
+      {
+        slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
+        name: { type: 'string', minLength: 1 },
+        description: { type: ['string', 'null'] },
+        status: { type: 'string', enum: ['active', 'paused', 'archived'], default: 'active' },
+        stop_on_reply: { type: 'boolean', default: true },
+        stop_on_deal_close: { type: 'boolean', default: true },
+        ab_enabled: { type: 'boolean', default: false },
+        steps: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 10,
+          items: obj(
+            {
+              delay_days: { type: 'integer', minimum: 0, maximum: 90 },
+              subject: { type: 'string', minLength: 1, maxLength: 200 },
+              body_template: { type: 'string', minLength: 1, maxLength: 8000 },
+              subject_b: { type: 'string', maxLength: 200 },
+              body_template_b: { type: 'string', maxLength: 8000 },
+            },
+            { required: ['delay_days', 'subject', 'body_template'] },
+          ),
+        },
+      },
+      { required: ['slug', 'name', 'steps'] },
+    ),
+    InboxThreadStatePatchRequest: obj({
+      status: { type: 'string', enum: ['open', 'snoozed', 'closed'] },
+      assignee_actor_id: { type: ['string', 'null'] },
+      priority: { type: 'string', enum: ['normal', 'high', 'urgent'] },
+      snoozed_until: { type: ['string', 'null'], format: 'date-time' },
+      tags: strArr,
+    }),
+    InboxThreadNoteCreateRequest: obj(
+      {
+        body_text: { type: 'string', minLength: 1 },
+        author_name: { type: 'string' },
+      },
+      { required: ['body_text'] },
+    ),
+    InboxCopilotDraftRequest: obj({
+      tone: { type: 'string', enum: ['concise', 'warm', 'executive', 'objection_handle'] },
+      instruction: { type: 'string' },
+    }),
+    AskLegacyRequest: obj(
+      {
+        question: { type: 'string', minLength: 1 },
+        route_context: { type: 'string' },
+        record_object_slug: { type: 'string' },
+        record_id: { type: 'string', format: 'uuid' },
+      },
+      { required: ['question'] },
+    ),
+    AskExecuteRequest: obj(
+      {
+        session_id: { type: 'string', minLength: 1 },
+        action_id: { type: 'string', minLength: 1 },
+        mode: { type: 'string', enum: ['execute', 'queue_autopilot'], default: 'execute' },
+      },
+      { required: ['session_id', 'action_id'] },
+    ),
+    AskApplySchemaRequest: obj(
+      {
+        object_slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
+        field_slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,62}$' },
+        label: { type: 'string' },
+        field_type: { type: 'string', default: 'text' },
+        options: strArr,
+        run_backfill: { type: 'boolean', default: false },
+        backfill_prompt: { type: 'string' },
+      },
+      { required: ['object_slug', 'field_slug'] },
+    ),
+    CaptureScanRequest: obj({
+      lookback_days: { type: 'integer', minimum: 1 },
+      limit: { type: 'integer', minimum: 1, maximum: 500 },
+    }),
+    CaptureAcceptBatchRequest: obj({
+      ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
+      min_confidence: { type: 'number', minimum: 0, maximum: 1 },
+    }),
+    CapturePolicyPutRequest: obj({
+      capture_mode: { type: 'string', enum: ['off', 'on_reply', 'on_outbound', 'on_outreach', 'always'] },
+      mode: { type: 'string', enum: ['off', 'on_reply', 'on_outbound', 'on_outreach', 'always'] },
+      mailbox_key: { type: 'string' },
+      exclusion_categories: {
+        type: 'array',
+        items: obj({
+          slug: { type: 'string' },
+          name: { type: 'string' },
+          label: { type: 'string' },
+          description: { type: 'string' },
+          applies_to: {
+            anyOf: [
+              { type: 'string', enum: ['email', 'calendar', 'booking', 'transcript'] },
+              { type: 'array', items: { type: 'string', enum: ['email', 'calendar', 'booking', 'transcript'] } },
+            ],
+          },
+          enabled: { type: 'boolean', default: true },
+          keywords: strArr,
+        }),
+      },
+    }),
+    FilesystemWriteRequest: obj(
+      {
+        title: { type: 'string' },
+        tldr: { type: 'string' },
+        content_markdown: { type: 'string' },
+        frontmatter: anyObj,
+      },
+      { required: ['content_markdown'] },
+    ),
+    FilesystemMoveRequest: obj(
+      {
+        to_path: { type: 'string', minLength: 1 },
+      },
+      { required: ['to_path'] },
+    ),
+    KbProposeRequest: obj({
+      target_ref: { type: 'string' },
+      path: { type: 'string' },
+      title: { type: 'string' },
+      tldr: { type: 'string' },
+      rationale: { type: 'string' },
+      proposed_markdown: { type: 'string' },
+      content_markdown: { type: 'string' },
+      decline_code: {
+        type: 'string',
+        enum: ['missing_business_rule', 'wrong_judgment', 'wrong_tone_or_creative', 'bad_or_stale_data', 'timing_only'],
+      },
+    }),
+    UserMemoryCreateRequest: obj(
+      {
+        content: { type: 'string', minLength: 1, maxLength: 1000 },
+        kind: { type: 'string', enum: ['preference', 'follow_up', 'correction', 'context'] },
+      },
+      { required: ['content'] },
+    ),
+    GovernancePoliciesPutRequest: obj({
+      policies: {
+        type: 'array',
+        items: obj(
+          {
+            channel: { type: 'string', enum: ['in_app', 'agents', 'api'] },
+            domain: { type: 'string', enum: ['data_model', 'playbooks', 'connectors', 'deletion'] },
+            level: { type: 'string', enum: ['owners_only', 'owners_and_admins', 'no_one'] },
+          },
+          { required: ['channel', 'domain', 'level'] },
+        ),
+      },
+      policy: anyObj,
+    }),
+    AgentSettingsPutRequest: obj({
+      record_writes: {
+        type: 'string',
+        enum: ['ask', 'ask_every_time', 'auto_run', 'auto_approve', 'always_allow', 'never'],
+      },
+      record_edits: {
+        type: 'string',
+        enum: ['ask', 'ask_every_time', 'auto_run', 'auto_approve', 'always_allow', 'never'],
+      },
+      external_http: {
+        type: 'string',
+        enum: ['ask', 'ask_every_time', 'auto_run', 'auto_approve', 'always_allow', 'never'],
+      },
+      external_calls: {
+        type: 'string',
+        enum: ['ask', 'ask_every_time', 'auto_run', 'auto_approve', 'always_allow', 'never'],
+      },
+    }),
+    McpConnectorUpsertRequest: obj(
+      {
+        slug: { type: 'string', pattern: '^[a-z0-9_-]{2,64}$' },
+        name: { type: 'string', minLength: 1, maxLength: 200 },
+        endpoint_url: { type: 'string', format: 'uri' },
+        transport: { type: 'string', enum: ['streamable_http', 'archway_estate'], default: 'streamable_http' },
+        auth_mode: {
+          type: 'string',
+          enum: ['none', 'sealed_vault_ref', 'connect_binding_ref', 'estate_oidc'],
+          default: 'none',
+        },
+        credential_ref: {
+          type: ['string', 'null'],
+          description: 'vault:... or connect:<profile>/<binding> matching auth_mode; disallowed when auth_mode is none',
+        },
+        allow_in_playbooks: { type: 'boolean', default: false },
+        allow_writes: { type: 'boolean', default: false },
+        status: { type: 'string', enum: ['active', 'paused', 'error'], default: 'active' },
+      },
+      { required: ['slug', 'name', 'endpoint_url'] },
+    ),
+    McpConnectorInvokeRequest: obj(
+      {
+        tool_name: { type: 'string', minLength: 1 },
+        arguments: anyObj,
+        warrant_token: { type: 'string' },
+      },
+      { required: ['tool_name'] },
+    ),
+    ValidationRuleUpsertRequest: obj(
+      {
+        slug: { type: 'string', pattern: '^[a-z0-9_-]{2,64}$' },
+        name: { type: 'string', minLength: 1, maxLength: 200 },
+        object_slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$', default: 'deal' },
+        description: { type: ['string', 'null'], maxLength: 2000 },
+        enabled: { type: 'boolean', default: true },
+        conditions: anyObj,
+        requirements: anyObj,
+      },
+      { required: ['slug', 'name', 'object_slug'] },
+    ),
+    FormulaFieldUpsertRequest: obj(
+      {
+        slug: { type: 'string', pattern: '^[a-z0-9_]{2,64}$' },
+        object_slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$', default: 'deal' },
+        label: { type: 'string', minLength: 1, maxLength: 200 },
+        expression: { type: 'string', minLength: 1, maxLength: 1000 },
+        output_type: { type: 'string', enum: ['number', 'currency', 'boolean', 'text'], default: 'number' },
+        description: { type: ['string', 'null'], maxLength: 2000 },
+        enabled: { type: 'boolean', default: true },
+      },
+      { required: ['slug', 'object_slug', 'label', 'expression'] },
+    ),
+    MeetingPrepCreateRequest: obj({
+      object_slug: { type: 'string', default: 'deal' },
+      record_id: { type: 'string', format: 'uuid' },
+      booking_id: { type: 'string', format: 'uuid' },
+      title: { type: 'string' },
+    }),
+    MeetingPrepCorrectionPatchRequest: obj(
+      {
+        correction: { type: 'string', minLength: 1 },
+        section: { type: 'string' },
+      },
+      { required: ['correction'] },
+    ),
+    NotificationsReadRequest: obj({
+      ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
+      all: { type: 'boolean' },
+      recipient_actor_id: { type: 'string' },
+    }),
+    SemanticSearchRequest: obj(
+      {
+        query: { type: 'string', minLength: 1 },
+        object_slug: { type: 'string' },
+        source_kinds: strArr,
+        limit: { type: 'integer', minimum: 1, maximum: 50, default: 15 },
+      },
+      { required: ['query'] },
+    ),
+    EmailTrackingEventCreateRequest: obj(
+      {
+        message_ref: { type: 'string', minLength: 1 },
+        event_type: { type: 'string', enum: ['sent', 'open', 'click', 'reply', 'bounce', 'unsubscribe'] },
+        cadence_run_id: { type: 'string', format: 'uuid' },
+        template_slug: { type: 'string' },
+        variant_key: { type: 'string', enum: ['A', 'B'], default: 'A' },
+        object_slug: { type: 'string' },
+        record_id: { type: 'string', format: 'uuid' },
+        recipient_email: { type: 'string', format: 'email' },
+        target_url: { type: 'string', format: 'uri' },
+      },
+      { required: ['message_ref', 'event_type'] },
+    ),
+    TerritoryEvaluateRequest: obj({
+      object_slug: { type: 'string', enum: ['company', 'person', 'deal'], default: 'company' },
+      record: anyObj,
+      commit_cursor: { type: 'boolean', default: false },
+    }),
+    ScimPatchRequest: obj(
+      {
+        schemas: strArr,
+        Operations: {
+          type: 'array',
+          items: obj(
+            {
+              op: { type: 'string', enum: ['add', 'replace', 'remove'] },
+              path: { type: 'string' },
+              value: {},
+            },
+            { required: ['op'] },
+          ),
+        },
+      },
+      { required: ['Operations'] },
+    ),
+    PricingObjectionAutopilotRequest: obj(
+      {
+        deal_id: { type: 'string', format: 'uuid' },
+        person_id: { type: 'string', format: 'uuid' },
+        buyer_email: { type: 'string', format: 'email' },
+        requested_discount_bps: { type: 'integer', minimum: 0, maximum: 10_000, default: 500 },
+        requested_net_terms_days: { type: 'integer', minimum: 0 },
+        max_auto_discount_bps: { type: 'integer', minimum: 0, maximum: 10_000, default: 1000 },
+        objection_summary: { type: 'string' },
+        target_currency: { type: 'string', pattern: '^[A-Z]{3}$' },
+      },
+      { required: ['deal_id', 'buyer_email'] },
+    ),
+    StaleDealRescueAutopilotRequest: obj(
+      {
+        deal_id: { type: 'string', format: 'uuid' },
+        person_id: { type: 'string', format: 'uuid' },
+        days_since_activity: { type: 'number', minimum: 0, default: 14 },
+      },
+      { required: ['deal_id'] },
+    ),
+    TranscriptWebhookRequest: obj(
+      {
+        deal_id: { type: 'string', format: 'uuid' },
+        deal_title: { type: 'string' },
+        missing_stage_gate_fields: strArr,
+        target_stage: { type: 'string' },
+        payload: anyObj,
+        title: { type: 'string' },
+        transcript_text: { type: 'string' },
+        attendees: strArr,
+        occurred_at: { type: 'string', format: 'date-time' },
+      },
+      { additionalProperties: true },
+    ),
+    QueueProposalsRequest: obj({
+      max_count: { type: 'integer', minimum: 1, maximum: 10, default: 5 },
+      max_days: { type: 'integer', minimum: 0, maximum: 365, default: 60 },
+      min_amount_cents: { type: 'integer', minimum: 0, default: 2_500_000 },
+      deal_ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
+    }),
+    PromoteLaneRequest: obj({
+      target_lane: { type: 'string', enum: ['HIGH', 'MID', 'LOW'], default: 'HIGH' },
+      reason: { type: 'string', maxLength: 500 },
+      queue_today_draft: { type: 'boolean', default: true },
+    }),
+    GtmDreamRequest: obj({
+      apply: { type: 'boolean', default: false },
+    }),
+    GtmSimulateJourneyRequest: obj({
+      company_name: { type: 'string' },
+      domain: { type: 'string' },
+      email: { type: 'string', format: 'email' },
+      full_name: { type: 'string' },
+      title: { type: 'string' },
+    }),
+    GtmCommandSweepRequest: obj({
+      dry_run: { type: 'boolean', default: false },
+      max_per_category: { type: 'integer', minimum: 1, maximum: 8, default: 3 },
+    }),
+    ExecutiveDigestRequest: obj({
+      quarter: { type: 'string', example: '2026-Q4' },
+      currency: { type: 'string', pattern: '^[A-Z]{3}$', default: 'USD' },
+      dispatch_webhooks: { type: 'boolean', default: false },
+    }),
+    EvidenceDropRequest: obj({
+      quarter: { type: 'string', example: '2026-Q4' },
+    }),
+    AnalyticsSnapshotRequest: obj({
+      snapshot_date: { type: 'string', format: 'date' },
+    }),
+    RottingSweepRequest: obj({
+      now: { type: 'string', format: 'date-time' },
+    }),
+    AgentKillSwitchRequest: obj({
+      reason: { type: 'string', maxLength: 500 },
+    }),
+    McpJsonRpcRequest: obj(
+      {
+        jsonrpc: { type: 'string', const: '2.0' },
+        id: { anyOf: [{ type: 'string' }, { type: 'integer' }] },
+        method: { type: 'string' },
+        params: anyObj,
+      },
+      { required: ['jsonrpc', 'method'] },
+    ),
+  };
+}
+
 export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record<string, unknown> {
   const bearerSecurity = [{ bearerAuth: [] }];
-  const jsonBody = (_description: string, schema: Record<string, unknown>) => ({
-    required: true,
-    content: { 'application/json': { schema } },
-  });
   const schemaRef = (name: string) => ({ $ref: `#/components/schemas/${name}` });
-  const okResponse = (description: string, schema?: string) =>
-    schema
-      ? {
-          '200': {
-            description,
-            content: { 'application/json': { schema: schemaRef(schema) } },
-          },
-        }
-      : { '200': { $ref: '#/components/responses/Ok' } };
+  const errRef = (status: string) => ({ [status]: { $ref: '#/components/responses/Error' } });
   const jsonResponse = (status: string, description: string, schema: string) => ({
     [status]: {
       description,
       content: { 'application/json': { schema: schemaRef(schema) } },
     },
   });
-  const errRef = (status: string) => ({ [status]: { $ref: '#/components/responses/Error' } });
+  const mediaResponse = (status: string, description: string, contentType: string, schema: OpenApiSchema = { type: 'string' }) => ({
+    [status]: {
+      description,
+      content: { [contentType]: { schema } },
+    },
+  });
+
+  type OpDef = {
+    tags: string[];
+    summary: string;
+    auth?: boolean;
+    params?: OpenApiParam[];
+    body?: string;
+    bodyRequired?: boolean;
+    bodyMediaType?: string;
+    bodySchema?: OpenApiSchema;
+    response?: string;
+    status?: string;
+    responses?: Record<string, unknown>;
+    errors?: string[];
+  };
+
+  const paths: Record<string, OpenApiPathItem> = {};
+
+  const route = (
+    method: 'get' | 'post' | 'put' | 'patch' | 'delete',
+    routePath: string,
+    def: OpDef,
+  ): void => {
+    const parameters = extractPathParams(routePath, def.params);
+    const op: OpenApiOperation = {
+      tags: def.tags,
+      summary: def.summary,
+    };
+    if (def.auth !== false) {
+      op.security = bearerSecurity;
+    }
+    if (parameters.length > 0) {
+      op.parameters = parameters;
+    }
+    if (def.body) {
+      op.requestBody = {
+        required: def.bodyRequired !== false,
+        content: { [def.bodyMediaType ?? 'application/json']: { schema: schemaRef(def.body) } },
+      };
+    } else if (def.bodySchema) {
+      op.requestBody = {
+        required: def.bodyRequired !== false,
+        content: { [def.bodyMediaType ?? 'application/json']: { schema: def.bodySchema } },
+      };
+    }
+    const responses: Record<string, unknown> = def.responses
+      ? { ...def.responses }
+      : jsonResponse(def.status ?? '200', 'Success', def.response ?? 'OkEnvelope');
+    for (const errStatus of def.errors ?? []) {
+      Object.assign(responses, errRef(errStatus));
+    }
+    op.responses = responses;
+    if (!paths[routePath]) paths[routePath] = {};
+    paths[routePath]![method] = op;
+  };
+
+  const qParam = (name: string, schema: OpenApiSchema = { type: 'string' }, required = false): OpenApiParam => ({
+    name,
+    in: 'query',
+    ...(required ? { required: true } : {}),
+    schema,
+  });
+
+  // =========================================================================
+  // System & Agent Discovery (Root + /v1)
+  // =========================================================================
+  route('get', '/healthz', {
+    tags: ['System'],
+    auth: false,
+    summary: 'Health & AI gateway readiness probe',
+    response: 'HealthEnvelope',
+  });
+  route('get', '/readyz', {
+    tags: ['System'],
+    auth: false,
+    summary: 'Database readiness probe executing SELECT 1 (200 ready, 503 unavailable)',
+    responses: { ...jsonResponse('200', 'Ready', 'HealthEnvelope'), ...errRef('503') },
+  });
+  route('get', '/docs', {
+    tags: ['System'],
+    auth: false,
+    summary: 'Redirect alias to /v1/docs interactive API explorer',
+    responses: { '302': { description: 'Redirect to /v1/docs' } },
+  });
+  route('get', '/llms.txt', {
+    tags: ['Agent Discovery'],
+    auth: false,
+    summary: 'Root plain-text quick-connect specification alias for /v1/llms.txt',
+    responses: mediaResponse('200', 'Plain-text llms.txt specification', 'text/plain'),
+  });
+  route('get', '/llms-full.txt', {
+    tags: ['Agent Discovery'],
+    auth: false,
+    summary: 'Root Markdown full API and MCP specification alias for /v1/llms-full.txt',
+    responses: mediaResponse('200', 'Full LLMs Markdown reference', 'text/markdown'),
+  });
+  route('get', '/.well-known/agent-card.json', {
+    tags: ['Agent Discovery'],
+    auth: false,
+    summary: 'Well-known A2A Agent Card alias for /v1/agent-card.json',
+    response: 'OkEnvelope',
+  });
+  route('get', '/v1/openapi.json', {
+    tags: ['System'],
+    auth: false,
+    summary: 'Machine-readable OpenAPI 3.1 specification',
+    response: 'OkEnvelope',
+  });
+  route('get', '/v1/docs', {
+    tags: ['System'],
+    auth: false,
+    summary: 'Self-contained interactive OpenAPI 3.1 API explorer',
+    responses: mediaResponse('200', 'Interactive HTML API explorer', 'text/html'),
+  });
+  route('get', '/v1/agent-card.json', {
+    tags: ['Agent Discovery'],
+    auth: false,
+    summary: 'A2A Agent Card with MCP, auth schemes, budget headers, and safety invariants',
+    response: 'OkEnvelope',
+  });
+  route('get', '/v1/llms.txt', {
+    tags: ['Agent Discovery'],
+    auth: false,
+    summary: 'Plain-text quick-connect spec for autonomous agents',
+    responses: mediaResponse('200', 'Plain-text llms.txt specification', 'text/plain'),
+  });
+  route('get', '/v1/llms-full.txt', {
+    tags: ['Agent Discovery'],
+    auth: false,
+    summary: 'Single-file Markdown API, MCP, SDK, and agent specification for coding agents',
+    responses: mediaResponse('200', 'Full LLMs text reference', 'text/markdown'),
+  });
+  route('get', '/v1/extensions/manifest', {
+    tags: ['System'],
+    auth: false,
+    summary: 'Fetch Archway Flows CRM extension manifest',
+    response: 'OkEnvelope',
+  });
+  route('get', '/v1/extensions/templates', {
+    tags: ['System'],
+    auth: false,
+    summary: 'Fetch Archway Flows CRM workflow templates catalog',
+    response: 'OkEnvelope',
+  });
+  route('get', '/v1/events/stream', {
+    tags: ['System'],
+    summary: 'Org-scoped real-time Server-Sent Events (SSE) stream for CRM mutations and agent handoffs',
+    responses: mediaResponse('200', 'SSE event stream', 'text/event-stream'),
+  });
+
+  // =========================================================================
+  // Standalone Auth & Local Warrants
+  // =========================================================================
+  route('get', '/v1/auth/standalone/status', {
+    tags: ['Auth'],
+    auth: false,
+    summary: 'Check whether standalone password auth is enabled and whether initial admin setup is required',
+    params: [qParam('org_id')],
+    response: 'AuthEnvelope',
+  });
+  route('post', '/v1/auth/standalone/setup', {
+    tags: ['Auth'],
+    auth: false,
+    summary: 'Create the initial standalone workspace admin account and issue a signed acrm_usr token',
+    body: 'StandaloneAuthSetupRequest',
+    status: '201',
+    response: 'AuthEnvelope',
+    errors: ['403', '409', '422'],
+  });
+  route('post', '/v1/auth/standalone/login', {
+    tags: ['Auth'],
+    auth: false,
+    summary: 'Authenticate a standalone workspace user with email and password and issue a signed acrm_usr token',
+    body: 'StandaloneAuthLoginRequest',
+    response: 'AuthEnvelope',
+    errors: ['401', '403', '422'],
+  });
+  route('get', '/v1/auth/me', {
+    tags: ['Auth'],
+    summary: 'Inspect the currently authenticated human operator, standalone user, or agent identity',
+    response: 'AuthEnvelope',
+    errors: ['401'],
+  });
+  route('get', '/v1/auth/standalone/users', {
+    tags: ['Auth'],
+    summary: 'List standalone local users in the active organization (human admin only)',
+    response: 'AuthUsersEnvelope',
+    errors: ['403'],
+  });
+  route('post', '/v1/auth/standalone/users', {
+    tags: ['Auth'],
+    summary: 'Create a standalone local workspace user with role assignment (human admin only)',
+    body: 'StandaloneUserCreateRequest',
+    status: '201',
+    response: 'AuthUsersEnvelope',
+    errors: ['403', '409', '422'],
+  });
+  route('get', '/v1/warrants/pending', {
+    tags: ['Agent Governance'],
+    summary: 'List standalone local Action Ledger warrants filtered by status',
+    params: [
+      qParam('status', { type: 'string', enum: ['pending', 'approved', 'rejected', 'consumed', 'expired', 'all'], default: 'pending' }),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 200, default: 50 }),
+    ],
+    response: 'WarrantEnvelope',
+    errors: ['403'],
+  });
+  route('get', '/v1/warrants/{actionId}', {
+    tags: ['Agent Governance'],
+    summary: 'Inspect a single standalone local Action Ledger warrant by actionId',
+    response: 'WarrantEnvelope',
+    errors: ['404'],
+  });
+  route('post', '/v1/warrants/{actionId}/approve', {
+    tags: ['Agent Governance'],
+    summary: 'Approve a pending standalone warrant and mint a single-use war_local_v1 token',
+    response: 'WarrantEnvelope',
+    errors: ['403'],
+  });
+  route('post', '/v1/warrants/{actionId}/reject', {
+    tags: ['Agent Governance'],
+    summary: 'Reject a pending standalone warrant with optional audit reason',
+    body: 'WarrantRejectRequest',
+    bodyRequired: false,
+    response: 'WarrantEnvelope',
+    errors: ['403'],
+  });
+
+  // =========================================================================
+  // Config, Metadata, Shell, Workspace & Pipelines
+  // =========================================================================
+  route('get', '/v1/config', {
+    tags: ['Config'],
+    summary: 'Fetch latest applied archway.crm.config.v1 revision',
+    response: 'ConfigEnvelope',
+  });
+  route('put', '/v1/config', {
+    tags: ['Config'],
+    summary: 'Plan (dryRun=true) or apply an archway.crm.config.v1 config pack',
+    body: 'ConfigPackEnvelopeRequest',
+    response: 'ConfigEnvelope',
+    errors: ['403', '409', '422'],
+  });
+  route('get', '/v1/config/export', {
+    tags: ['Config'],
+    summary: 'Export active archway.crm.config.v1 pack and revision (Estate standard alias)',
+    response: 'ConfigEnvelope',
+  });
+  route('post', '/v1/config/plan', {
+    tags: ['Config'],
+    summary: 'Dry-run plan for an archway.crm.config.v1 config pack (Estate standard alias)',
+    body: 'ConfigPackEnvelopeRequest',
+    response: 'ConfigEnvelope',
+    errors: ['403', '422'],
+  });
+  route('post', '/v1/config/apply', {
+    tags: ['Config'],
+    summary: 'Apply an archway.crm.config.v1 pack with optional CAS guards',
+    body: 'ConfigPackEnvelopeRequest',
+    response: 'ConfigEnvelope',
+    errors: ['403', '409', '422'],
+  });
+  route('get', '/v1/today', {
+    tags: ['Workspace'],
+    summary: 'Calm Today action briefing with pending proposals, tasks, meetings, and rotting deals',
+    response: 'WorkspaceEnvelope',
+  });
+  route('get', '/v1/shell', {
+    tags: ['Workspace'],
+    summary: 'Fetch lightweight workspace shell counts (pending approvals, unread notifications, active pipelines)',
+    response: 'WorkspaceEnvelope',
+  });
+  route('get', '/v1/metadata', {
+    tags: ['Metadata'],
+    summary: 'List active objects, fields, pipelines, and relations',
+    response: 'MetadataEnvelope',
+  });
+  route('get', '/v1/pipelines/board', {
+    tags: ['Pipelines'],
+    summary: 'Fetch default or query-selected pipeline board with Stage-Gate Blueprints and integer-cents totals',
+    params: [qParam('pipeline')],
+    response: 'PipelineBoardEnvelope',
+  });
+  route('get', '/v1/pipelines/{slug}/board', {
+    tags: ['Pipelines'],
+    summary: 'Fetch pipeline board with Stage-Gate Blueprints and integer-cents totals',
+    response: 'PipelineBoardEnvelope',
+    errors: ['404'],
+  });
+  route('get', '/v1/pipelines', {
+    tags: ['Pipelines'],
+    summary: 'List deal pipelines, stages, and templates',
+    response: 'PipelineEnvelope',
+  });
+  route('post', '/v1/pipelines', {
+    tags: ['Pipelines'],
+    summary: 'Create a deal pipeline with stages',
+    body: 'CreatePipelineRequest',
+    status: '201',
+    response: 'PipelineEnvelope',
+    errors: ['409', '422'],
+  });
+  route('get', '/v1/pipelines/{slug}', {
+    tags: ['Pipelines'],
+    summary: 'Get one deal pipeline and stage counts',
+    response: 'PipelineEnvelope',
+    errors: ['404'],
+  });
+  route('patch', '/v1/pipelines/{slug}', {
+    tags: ['Pipelines'],
+    summary: 'Update pipeline settings',
+    body: 'UpdatePipelineRequest',
+    response: 'PipelineEnvelope',
+    errors: ['404', '422'],
+  });
+  route('delete', '/v1/pipelines/{slug}', {
+    tags: ['Pipelines'],
+    summary: 'Archive or delete pipeline (MCP: crm_manage_pipeline)',
+    params: [
+      qParam('dry_run', { type: 'boolean' }),
+      qParam('mode', { type: 'string', enum: ['archive', 'delete'] }),
+      qParam('migrate_to_pipeline'),
+    ],
+    response: 'PipelineEnvelope',
+    errors: ['404', '409'],
+  });
+  route('post', '/v1/pipelines/{slug}/set-default', {
+    tags: ['Pipelines'],
+    summary: 'Set default pipeline',
+    response: 'PipelineEnvelope',
+    errors: ['404'],
+  });
+  route('post', '/v1/pipelines/{slug}/stages', {
+    tags: ['Pipelines'],
+    summary: 'Add a stage to a pipeline',
+    body: 'CreatePipelineStageRequest',
+    status: '201',
+    response: 'PipelineEnvelope',
+    errors: ['409', '422'],
+  });
+  route('put', '/v1/pipelines/{slug}/stages', {
+    tags: ['Pipelines'],
+    summary: 'Reorder, upsert, or remove stages',
+    body: 'ReplacePipelineStagesRequest',
+    response: 'PipelineEnvelope',
+    errors: ['422'],
+  });
+  route('patch', '/v1/pipelines/{slug}/stages/{stageSlug}', {
+    tags: ['Pipelines'],
+    summary: 'Update pipeline stage and gates',
+    body: 'UpdatePipelineStageRequest',
+    response: 'PipelineEnvelope',
+    errors: ['404', '422'],
+  });
+  route('delete', '/v1/pipelines/{slug}/stages/{stageSlug}', {
+    tags: ['Pipelines'],
+    summary: 'Delete pipeline stage with deal migration',
+    params: [qParam('migrate_to_stage'), qParam('dry_run', { type: 'boolean' })],
+    response: 'PipelineEnvelope',
+    errors: ['404', '409'],
+  });
+  route('post', '/v1/deals/{id}/transfer-pipeline', {
+    tags: ['Pipelines'],
+    summary: 'Transfer deal across pipelines',
+    body: 'TransferDealPipelineRequest',
+    response: 'PipelineEnvelope',
+    errors: ['404', '422'],
+  });
+  route('post', '/v1/deals/{dealId}/request-stage-approval', {
+    tags: ['Pipelines'],
+    summary: 'Request an Action Ledger approval warrant before moving a deal into a governed stage such as closed_won',
+    body: 'StageApprovalRequest',
+    responses: {
+      ...jsonResponse('200', 'Approved immediately', 'WarrantEnvelope'),
+      ...jsonResponse('202', 'Pending human approval in Action Ledger', 'WarrantEnvelope'),
+    },
+    errors: ['403', '404', '422'],
+  });
+
+  // =========================================================================
+  // Records, Upserts, Links, History, Context, Activities, Tasks, Lists, Bulk
+  // =========================================================================
+  route('post', '/v1/objects/{slug}/records', {
+    tags: ['Records'],
+    summary: 'Create a standard or custom object record',
+    body: 'RecordMutationRequest',
+    status: '201',
+    response: 'RecordEnvelope',
+    errors: ['409', '422'],
+  });
+  route('get', '/v1/objects/{slug}/records/{id}', {
+    tags: ['Records'],
+    summary: 'Fetch a single record by ID (follows X-Merged-Into redirects)',
+    response: 'RecordEnvelope',
+    errors: ['404'],
+  });
+  route('patch', '/v1/objects/{slug}/records/{id}', {
+    tags: ['Records'],
+    summary: 'Update record fields with crm-kernel validation, Stage-Gate Blueprints, and immutable audit diff',
+    body: 'RecordMutationRequest',
+    response: 'RecordEnvelope',
+    errors: ['403', '404', '422'],
+  });
+  route('delete', '/v1/objects/{slug}/records/{id}', {
+    tags: ['Records'],
+    summary: 'Soft-archive a record under FORCE RLS while preserving immutable audit history',
+    response: 'RecordEnvelope',
+    errors: ['403', '404'],
+  });
+  route('post', '/v1/objects/{slug}/records/{id}/restore', {
+    tags: ['Records'],
+    summary: 'Restore a soft-deleted CRM record back to active state',
+    response: 'RecordEnvelope',
+    errors: ['404'],
+  });
+  route('get', '/v1/deleted-items', {
+    tags: ['Records'],
+    summary: 'List soft-deleted companies, contacts, deals, and custom records available for restore',
+    response: 'WorkspaceEnvelope',
+  });
+  route('put', '/v1/objects/{slug}/upsert/{uniqueField}/{value}', {
+    tags: ['Records'],
+    summary: 'Idempotently upsert a record by an indexed unique or external ID field (201 created, 200 updated)',
+    body: 'RecordMutationRequest',
+    responses: {
+      ...jsonResponse('200', 'Updated existing record', 'RecordEnvelope'),
+      ...jsonResponse('201', 'Created record', 'RecordEnvelope'),
+    },
+    errors: ['422'],
+  });
+  route('post', '/v1/objects/{slug}/batch/upsert', {
+    tags: ['Records'],
+    summary: 'Duplicate-safe batch upsert of up to 500 records by unique field under FORCE RLS',
+    body: 'BatchUpsertRequest',
+    response: 'BatchUpsertEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/objects/{slug}/merge', {
+    tags: ['Records'],
+    summary: 'Lossless record merge with optional side-by-side winning_fields overrides, link/activity transfer, and tombstone redirect',
+    body: 'MergeRecordsRequest',
+    response: 'RecordEnvelope',
+    errors: ['403', '404', '422'],
+  });
+  route('get', '/v1/objects/{slug}/duplicates', {
+    tags: ['Records'],
+    summary: 'Scan active companies or people for fuzzy and exact duplicate pairs using Rust crm-kernel dedupe scoring',
+    params: [
+      { name: 'slug', in: 'path', required: true, schema: { type: 'string', enum: ['company', 'person'] } },
+      qParam('min_score_bps', { type: 'integer', minimum: 0, maximum: 10_000 }),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 200 }),
+    ],
+    response: 'DuplicateCandidatesEnvelope',
+  });
+  route('post', '/v1/objects/{slug}/query', {
+    tags: ['Records'],
+    summary: 'Query records with validated crm-kernel Filter AST and keyset pagination',
+    body: 'RecordQueryRequest',
+    bodyRequired: false,
+    response: 'ListEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/objects/{slug}/export.csv', {
+    tags: ['Records'],
+    summary: 'Export matching records as RFC 4180 CSV with crm-kernel filtering, RBAC masking, and formula neutralization',
+    body: 'RecordExportCsvRequest',
+    bodyRequired: false,
+    responses: mediaResponse('200', 'RFC 4180 CSV attachment', 'text/csv'),
+    errors: ['422'],
+  });
+  route('get', '/v1/objects/{slug}/records/{id}/360', {
+    tags: ['Records'],
+    summary: 'Fetch 360 record context (links, quotes, activities, tasks, history, memories, documents)',
+    response: 'Record360Envelope',
+    errors: ['404'],
+  });
+  route('get', '/v1/objects/{slug}/records/{id}/context', {
+    tags: ['Records'],
+    summary: 'Fetch full or compact agent-ready record context packet under RBAC field masking',
+    params: [qParam('compact', { type: 'boolean' })],
+    response: 'Record360Envelope',
+    errors: ['404'],
+  });
+  route('get', '/v1/objects/{slug}/records/{id}/history', {
+    tags: ['Records'],
+    summary: 'Fetch immutable field-level audit history for a record (optionally filtered by field slug)',
+    params: [qParam('field')],
+    response: 'HistoryEnvelope',
+    errors: ['404'],
+  });
+  route('get', '/v1/objects/{slug}/records/{id}/relationship', {
+    tags: ['Intelligence'],
+    summary: 'Fetch computed relationship strength score and warm-intro team graph for a single record',
+    response: 'RelationshipEnvelope',
+  });
+  route('post', '/v1/objects/{slug}/records/{id}/compose-email', {
+    tags: ['Records'],
+    summary: 'Send a 1:1 email directly from Record 360 with consent enforcement and timeline logging',
+    body: 'ComposeRecordEmailRequest',
+    response: 'MailboxEnvelope',
+    errors: ['403', '422'],
+  });
+  route('get', '/v1/objects/{slug}/records/{id}/documents', {
+    tags: ['Documents'],
+    summary: 'List deal/account documents (W-9, MSA, SOC 2, Order Forms)',
+    response: 'DocumentEnvelope',
+  });
+  route('post', '/v1/objects/{slug}/records/{id}/documents', {
+    tags: ['Documents'],
+    summary: 'Attach a document reference to a record (optionally shared in Buyer Quote Room)',
+    body: 'CreateDealDocumentRequest',
+    status: '201',
+    response: 'DocumentEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/objects/{slug}/records/{id}/documents/upload', {
+    tags: ['Documents'],
+    summary: 'Upload a binary deal-room document (PDF/PNG/JPEG/CSV/DOCX/XLSX up to 5 MiB) into tenant-isolated FORCE RLS blob storage',
+    body: 'UploadDealDocumentRequest',
+    status: '201',
+    response: 'DocumentEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/documents/{id}/download', {
+    tags: ['Documents'],
+    summary: 'Download a tenant-isolated binary deal-room document with SHA-256 ETag and nosniff headers',
+    responses: mediaResponse('200', 'Binary file download', 'application/octet-stream', { type: 'string', format: 'binary' }),
+    errors: ['404'],
+  });
+  route('post', '/v1/objects/{slug}/records/{id}/enrich', {
+    tags: ['Enrichment'],
+    summary: 'Run waterfall domain + AI firmographic enrichment and persist institutional memory',
+    body: 'EnrichRecordRequest',
+    bodyRequired: false,
+    response: 'EnrichmentEnvelope',
+  });
+  route('post', '/v1/composite', {
+    tags: ['Records'],
+    summary: 'Execute an atomic multi-operation composite graph transaction across records and links',
+    body: 'CompositeRequest',
+    status: '201',
+    response: 'CompositeEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/records/links', {
+    tags: ['Records'],
+    summary: 'Link two CRM records with an optional Buying Committee role',
+    body: 'CreateLinkRequest',
+    status: '201',
+    response: 'LinkEnvelope',
+    errors: ['422'],
+  });
+  route('delete', '/v1/records/links/{id}', {
+    tags: ['Records'],
+    summary: 'Remove a record link under FORCE RLS',
+    response: 'LinkEnvelope',
+    errors: ['404'],
+  });
+  route('post', '/v1/activities', {
+    tags: ['Records'],
+    summary: 'Log a CRM activity note, call, meeting, or email with @mention notification dispatch',
+    body: 'CreateActivityRequest',
+    status: '201',
+    response: 'ActivityEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/tasks', {
+    tags: ['Tasks'],
+    summary: 'Create a follow-up CRM task linked to a record or assignee',
+    body: 'CreateTaskRequest',
+    status: '201',
+    response: 'TaskEnvelope',
+    errors: ['422'],
+  });
+  route('patch', '/v1/tasks/{id}', {
+    tags: ['Tasks'],
+    summary: 'Update task status, priority, due date, or assignee',
+    body: 'UpdateTaskRequest',
+    response: 'TaskEnvelope',
+    errors: ['404', '422'],
+  });
+  route('get', '/v1/lists', {
+    tags: ['Lists'],
+    summary: 'List curated workspace collections and segments',
+    response: 'ListCollectionEnvelope',
+  });
+  route('get', '/v1/lists/{slug}/entries', {
+    tags: ['Lists'],
+    summary: 'List records and entry metadata inside a curated list',
+    response: 'ListCollectionEnvelope',
+    errors: ['404'],
+  });
+  route('post', '/v1/lists/{slug}/entries', {
+    tags: ['Lists'],
+    summary: 'Add or update a record entry inside a curated list',
+    body: 'ListEntryRequest',
+    status: '201',
+    response: 'ListCollectionEnvelope',
+    errors: ['404', '422'],
+  });
+  route('delete', '/v1/lists/{slug}/entries/{recordId}', {
+    tags: ['Lists'],
+    summary: 'Remove a record entry from a curated list',
+    response: 'DeleteResultEnvelope',
+    errors: ['404'],
+  });
+  route('post', '/v1/bulk/jobs', {
+    tags: ['Migration'],
+    summary: 'Execute a structured bulk record upsert or mutation job behind Action Ledger governance',
+    body: 'CreateBulkJobRequest',
+    status: '201',
+    response: 'BulkJobEnvelope',
+    errors: ['403', '422'],
+  });
+  route('post', '/v1/bulk/csv', {
+    tags: ['Migration'],
+    summary: 'Dry-run preview or commit a single-object CSV bulk import with column mapping',
+    body: 'CsvBulkRequest',
+    responses: {
+      ...jsonResponse('200', 'Dry-run CSV preview', 'BulkJobEnvelope'),
+      ...jsonResponse('201', 'Committed CSV import job', 'BulkJobEnvelope'),
+    },
+    errors: ['422'],
+  });
+  route('post', '/v1/bulk/csv/chunked', {
+    tags: ['Migration'],
+    summary: 'Chunked large-file CSV ingestion with deterministic batching and duplicate-safe upserts',
+    body: 'ChunkedCsvIngestRequest',
+    status: '201',
+    response: 'BulkJobEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/import/migrate', {
+    tags: ['Migration'],
+    summary: 'Import or dry-run migrate companies, people, and deals from Salesforce, HubSpot, Folk, Attio, or Apollo CSVs',
+    body: 'MigrationImportRequest',
+    responses: {
+      ...jsonResponse('200', 'Dry-run migration preview', 'MigrationResult'),
+      ...jsonResponse('201', 'Committed migration result', 'MigrationResult'),
+    },
+    errors: ['422'],
+  });
+  route('post', '/v1/routing/inbound', {
+    tags: ['GTM Router'],
+    summary: 'Route an inbound lead deterministically to company, person, deal, and owner',
+    body: 'InboundLeadRouteRequest',
+    status: '201',
+    response: 'GtmEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/cdp/cohort-sync', {
+    tags: ['Estate & Analytics'],
+    summary: 'Sync a B2C/B2B cohort from Archway Connections into CRM companies, people, and opt-out consent state',
+    body: 'CdpCohortSyncRequest',
+    response: 'GtmEnvelope',
+    errors: ['422'],
+  });
+
+  // =========================================================================
+  // Quotes, CPQ, Buyer Deal Rooms, Forecast & Revenue
+  // =========================================================================
+  route('post', '/v1/deals/{dealId}/quotes', {
+    tags: ['Revenue & CPQ'],
+    summary: 'Create a versioned CPQ quote with integer-cents line items, discounts, and currency snapshot on a deal',
+    body: 'CreateQuoteRequest',
+    status: '201',
+    response: 'QuoteEnvelope',
+    errors: ['404', '422'],
+  });
+  route('post', '/v1/quotes/{quoteId}/decide', {
+    tags: ['Revenue & CPQ'],
+    summary: 'Approve or decline a quote revision (with optional immediate issuance behind warrant)',
+    body: 'QuoteDecideRequest',
+    responses: {
+      ...jsonResponse('200', 'Decision applied', 'QuoteEnvelope'),
+      ...jsonResponse('202', 'Pending Action Ledger approval', 'QuoteEnvelope'),
+    },
+    errors: ['403', '404', '422'],
+  });
+  route('post', '/v1/quotes/{quoteId}/issue', {
+    tags: ['Revenue & CPQ'],
+    summary: 'Issue and send a quote behind Action Ledger approval with separated delivery state',
+    body: 'QuoteIssueRequest',
+    bodyRequired: false,
+    response: 'QuoteEnvelope',
+    errors: ['403', '404'],
+  });
+  route('get', '/v1/quotes/{id}/signers', {
+    tags: ['Buyer Portals'],
+    summary: 'List sequential multi-signer approval chain on a quote',
+    response: 'DealRoomCollabEnvelope',
+  });
+  route('put', '/v1/quotes/{id}/signers', {
+    tags: ['Buyer Portals'],
+    summary: 'Configure sequential Legal / Finance / Executive e-sign chain on a quote',
+    body: 'QuoteSignersPutRequest',
+    response: 'DealRoomCollabEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/deals/{id}/milestones', {
+    tags: ['Buyer Portals'],
+    summary: 'List Mutual Action Plan milestones for a deal room',
+    response: 'DealRoomCollabEnvelope',
+  });
+  route('post', '/v1/deals/{id}/milestones', {
+    tags: ['Buyer Portals'],
+    summary: 'Create or update a Mutual Action Plan milestone',
+    body: 'DealMilestoneUpsertRequest',
+    status: '201',
+    response: 'DealRoomCollabEnvelope',
+    errors: ['422'],
+  });
+  route('patch', '/v1/deals/{id}/milestones/{milestoneId}', {
+    tags: ['Buyer Portals'],
+    summary: 'Update status or fields on an existing Mutual Action Plan milestone',
+    body: 'DealMilestonePatchRequest',
+    response: 'DealRoomCollabEnvelope',
+    errors: ['404', '422'],
+  });
+  route('get', '/v1/deals/{id}/comments', {
+    tags: ['Buyer Portals'],
+    summary: 'List Buyer Deal Room 2.0 Q&A comments',
+    response: 'DealRoomCollabEnvelope',
+  });
+  route('post', '/v1/deals/{id}/comments', {
+    tags: ['Buyer Portals'],
+    summary: 'Post a seller reply to Buyer Deal Room 2.0 Q&A thread',
+    body: 'DealCommentCreateRequest',
+    status: '201',
+    response: 'DealRoomCollabEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/products', {
+    tags: ['Revenue & CPQ'],
+    summary: 'List CPQ product catalog items with volume tiers',
+    response: 'CatalogEnvelope',
+  });
+  route('post', '/v1/products', {
+    tags: ['Revenue & CPQ'],
+    summary: 'Create CPQ product SKU',
+    body: 'CreateProductRequest',
+    status: '201',
+    response: 'CatalogEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/price-books', {
+    tags: ['Revenue & CPQ'],
+    summary: 'List CPQ price books',
+    response: 'CatalogEnvelope',
+  });
+  route('post', '/v1/price-books', {
+    tags: ['Revenue & CPQ'],
+    summary: 'Create CPQ price book',
+    body: 'CreatePriceBookRequest',
+    status: '201',
+    response: 'CatalogEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/quotes/price-preview', {
+    tags: ['Revenue & CPQ'],
+    summary: 'Compute integer-cents CPQ quote pricing with price book, volume tiers, and FX conversion',
+    body: 'PriceQuotePreviewRequest',
+    response: 'CatalogEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/fx-rates', {
+    tags: ['Revenue & CPQ'],
+    summary: 'List org FX conversion rates (integer micros)',
+    response: 'CatalogEnvelope',
+  });
+  route('put', '/v1/fx-rates', {
+    tags: ['Revenue & CPQ'],
+    summary: 'Upsert FX conversion rate',
+    body: 'UpsertFxRateRequest',
+    response: 'CatalogEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/forecast', {
+    tags: ['Revenue & CPQ'],
+    summary: 'Quarterly revenue forecast rollup with quotas and FX',
+    params: [
+      qParam('quarter', { type: 'string', example: '2026-Q4' }),
+      qParam('currency', { type: 'string', default: 'USD' }),
+    ],
+    response: 'ForecastEnvelope',
+  });
+  route('put', '/v1/forecast/quotas', {
+    tags: ['Revenue & CPQ'],
+    summary: 'Upsert rep/team quarterly quota and manager commit override',
+    body: 'UpsertRepQuotaRequest',
+    response: 'ForecastEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/deals/{id}/attribution', {
+    tags: ['Revenue & CPQ'],
+    summary: 'Record a multi-touch campaign or channel attribution touch on a deal',
+    body: 'CreateAttributionTouchRequest',
+    status: '201',
+    response: 'AnalyticsEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/analytics/revenue', {
+    tags: ['Analytics'],
+    summary: 'Compute semantic-layer pipeline and closed revenue measures in integer cents',
+    params: [qParam('currency', { type: 'string', default: 'USD' })],
+    response: 'AnalyticsEnvelope',
+  });
+  route('get', '/v1/analytics/attribution', {
+    tags: ['Analytics'],
+    summary: 'Multi-touch campaign & channel revenue attribution report',
+    response: 'AnalyticsEnvelope',
+  });
+  route('get', '/v1/analytics/web-funnel', {
+    tags: ['Analytics'],
+    summary: 'Website lead capture, intent signals, attribution, and booking funnel',
+    response: 'AnalyticsEnvelope',
+  });
+  route('get', '/v1/analytics/renewals', {
+    tags: ['Analytics'],
+    summary: 'ARR/MRR, expansion pipeline, NRR, and renewal radar',
+    response: 'AnalyticsEnvelope',
+  });
+  route('post', '/v1/analytics/snapshots', {
+    tags: ['Analytics'],
+    summary: 'Capture a point-in-time daily pipeline snapshot for waterfall and historical trend reporting',
+    body: 'AnalyticsSnapshotRequest',
+    bodyRequired: false,
+    status: '201',
+    response: 'AnalyticsEnvelope',
+  });
+  route('post', '/v1/analytics/pipeline-waterfall', {
+    tags: ['Analytics'],
+    summary: 'Compute stage-by-stage pipeline waterfall movement between two snapshot dates',
+    body: 'PipelineWaterfallRequest',
+    response: 'AnalyticsEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/analytics/snapshots/export.ndjson', {
+    tags: ['Analytics'],
+    summary: 'Export historical pipeline snapshots as newline-delimited JSON (NDJSON)',
+    responses: mediaResponse('200', 'NDJSON snapshot stream', 'application/x-ndjson'),
+  });
+  route('get', '/v1/audit/export.jsonl', {
+    tags: ['Governance & RBAC'],
+    summary: 'Export immutable field-level CRM audit logs as JSON Lines (JSONL)',
+    params: [
+      qParam('since', { type: 'string', format: 'date-time' }),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 5000 }),
+    ],
+    responses: mediaResponse('200', 'JSONL audit log export', 'application/x-ndjson'),
+  });
+  route('post', '/v1/renewals/queue-proposals', {
+    tags: ['Revenue & CPQ'],
+    summary: 'Queue deduplicated renewal check-in proposals to /today',
+    body: 'QueueProposalsRequest',
+    bodyRequired: false,
+    response: 'AgentProposalEnvelope',
+  });
+  route('post', '/v1/reports/executive-digest', {
+    tags: ['Analytics'],
+    summary: 'Generate an AI-ready Executive Pipeline Review & Weekly GTM Digest with optional Slack/Discord/webhook dispatch',
+    body: 'ExecutiveDigestRequest',
+    bodyRequired: false,
+    response: 'AnalyticsEnvelope',
+  });
+  route('post', '/v1/reports/evidence-drop', {
+    tags: ['Analytics'],
+    summary: 'Generate zero-PII GTM evidence drop brief',
+    body: 'EvidenceDropRequest',
+    bodyRequired: false,
+    response: 'AnalyticsEnvelope',
+  });
+  route('get', '/v1/reports/widgets', {
+    tags: ['Analytics'],
+    summary: 'List saved custom report widgets for /reports',
+    response: 'AnalyticsEnvelope',
+  });
+  route('post', '/v1/reports/widgets', {
+    tags: ['Analytics'],
+    summary: 'Create or update a saved custom report widget',
+    body: 'ReportWidgetUpsertRequest',
+    status: '201',
+    response: 'AnalyticsEnvelope',
+    errors: ['422'],
+  });
+  route('put', '/v1/reports/widgets/reorder', {
+    tags: ['Analytics'],
+    summary: 'Persist shared display_order for custom report widgets on a dashboard tab',
+    body: 'ReorderReportWidgetsRequest',
+    response: 'AnalyticsEnvelope',
+    errors: ['422'],
+  });
+  route('delete', '/v1/reports/widgets/{slug}', {
+    tags: ['Analytics'],
+    summary: 'Delete a saved custom report widget by slug',
+    response: 'DeleteResultEnvelope',
+    errors: ['404'],
+  });
+  route('post', '/v1/analytics/query', {
+    tags: ['Analytics'],
+    summary: 'Run a bounded zero-raw-SQL crm-kernel aggregate query over standard or custom objects under FORCE RLS and RBAC',
+    body: 'CustomAnalyticsQueryRequest',
+    response: 'AnalyticsEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/reports/dashboards', {
+    tags: ['Analytics'],
+    summary: 'List multi-tab custom report dashboards and digest schedules',
+    response: 'AnalyticsEnvelope',
+  });
+  route('post', '/v1/reports/dashboards', {
+    tags: ['Analytics'],
+    summary: 'Create or update a custom report dashboard tab',
+    body: 'ReportDashboardUpsertRequest',
+    status: '201',
+    response: 'AnalyticsEnvelope',
+    errors: ['422'],
+  });
+  route('delete', '/v1/reports/dashboards/{slug}', {
+    tags: ['Analytics'],
+    summary: 'Delete a custom report dashboard tab by slug',
+    response: 'DeleteResultEnvelope',
+    errors: ['404'],
+  });
+  route('get', '/v1/reports/dashboards/{slug}/preview-digest', {
+    tags: ['Analytics'],
+    summary: 'Preview a dashboard digest without delivery',
+    response: 'AnalyticsEnvelope',
+  });
+  route('post', '/v1/reports/dashboards/{slug}/send-digest', {
+    tags: ['Analytics'],
+    summary: 'Dispatch a report dashboard digest summary to Slack or configured channel',
+    response: 'AnalyticsEnvelope',
+  });
+  route('post', '/v1/commerce/payments/webhook', {
+    tags: ['Revenue & CPQ'],
+    auth: false,
+    summary: 'HMAC-SHA256 verified server-side Commerce/Stripe/ACH settlement webhook transitioning accepted quotes to paid',
+    body: 'CommercePaymentWebhookRequest',
+    response: 'QuoteEnvelope',
+    errors: ['401'],
+  });
+  route('get', '/v1/estate/signals', {
+    tags: ['Estate & Analytics'],
+    summary: 'Aggregate live Archway Estate revenue graph signals (Commerce GMV, Subscription MRR, Helpdesk P1 upsell guard, Campaign touches)',
+    params: [qParam('object_slug', { type: 'string', default: 'deal' }), qParam('record_id', { type: 'string', format: 'uuid' }, true)],
+    response: 'GtmEnvelope',
+  });
+  route('post', '/v1/estate/commerce/order', {
+    tags: ['Estate & Analytics'],
+    summary: 'Ingest a Commerce order event into the CRM account revenue timeline',
+    body: 'EstateCommerceOrderSyncRequest',
+    status: '201',
+    response: 'GtmEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/estate/subscriptions/renewal', {
+    tags: ['Estate & Analytics'],
+    summary: 'Ingest a subscription renewal or expansion event into the CRM renewal radar',
+    body: 'EstateSubscriptionRenewalRequest',
+    status: '201',
+    response: 'GtmEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/estate/helpdesk/ticket', {
+    tags: ['Estate & Analytics'],
+    summary: 'Ingest a Helpdesk ticket signal (including P1 upsell guard alerts) into the CRM account context',
+    body: 'EstateHelpdeskTicketRequest',
+    response: 'GtmEnvelope',
+    errors: ['422'],
+  });
+
+  // =========================================================================
+  // Mailboxes, OAuth, Inbound Mail, Sequences & Inbox
+  // =========================================================================
+  route('get', '/v1/mailboxes', {
+    tags: ['Mail'],
+    summary: 'List connected rep mailboxes with privacy tiers, daily caps, and signed BCC addresses',
+    response: 'MailboxEnvelope',
+  });
+  route('post', '/v1/mailboxes', {
+    tags: ['Mail'],
+    summary: 'Connect or register a rep mailbox for synced timeline logging and governed 1:1 sending',
+    body: 'CreateMailboxRequest',
+    status: '201',
+    response: 'MailboxEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/mailboxes/imap', {
+    tags: ['Integrations & OAuth'],
+    summary: 'Seal and connect an SSRF-hardened generic IMAP/SMTP/CalDAV mailbox into the AES-256-GCM vault',
+    body: 'ImapMailboxConnectRequest',
+    status: '201',
+    response: 'MailboxEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/mailboxes/{id}/sync', {
+    tags: ['Mail'],
+    summary: 'Sync inbound and outbound messages for a connected mailbox with thread matching and capture rules',
+    body: 'SyncMailboxRequest',
+    response: 'MailboxEnvelope',
+    errors: ['404', '422'],
+  });
+  route('post', '/v1/mailboxes/{id}/send', {
+    tags: ['Mail'],
+    summary: 'Send a 1:1 email through a connected rep mailbox enforcing opt-out consent, caps, and Action Ledger warrants',
+    body: 'SendMailboxEmailRequest',
+    response: 'MailboxEnvelope',
+    errors: ['403', '404', '422'],
+  });
+  route('patch', '/v1/mailboxes/{id}/limits', {
+    tags: ['Mail'],
+    summary: 'Configure per-mailbox hourly/daily send limits and opt-in open/click tracking',
+    body: 'MailboxLimitsUpdateRequest',
+    response: 'MailboxEnvelope',
+    errors: ['404', '422'],
+  });
+  route('get', '/v1/mailboxes/{id}/quota', {
+    tags: ['Mail'],
+    summary: 'Inspect current hourly and daily send usage and remaining quota for a mailbox',
+    response: 'MailboxEnvelope',
+    errors: ['404'],
+  });
+  route('post', '/v1/mail/inbound/bcc', {
+    tags: ['Integrations & OAuth'],
+    auth: false,
+    summary: 'HMAC-verified Cloudflare Email Routing webhook for signed bcc+ rep mailbox logging and buyer reply-intent classification',
+    body: 'InboundBccWebhookRequest',
+    response: 'MailboxEnvelope',
+    errors: ['401', '422'],
+  });
+  route('post', '/v1/mail/inbound/reply', {
+    tags: ['Integrations & OAuth'],
+    auth: false,
+    summary: 'HMAC-verified Cloudflare Email Routing webhook for signed reply+ buyer responses, Record 360 timeline logging, and automated opt-out/proposal routing',
+    body: 'InboundReplyWebhookRequest',
+    response: 'MailboxEnvelope',
+    errors: ['401', '422'],
+  });
+  route('post', '/v1/mail/webhooks/resend', {
+    tags: ['Mail'],
+    auth: false,
+    summary: 'Svix-signed Resend delivery, bounce, and complaint webhook updating quote/sequence delivery state and suppression',
+    bodySchema: {
+      type: 'object',
+      required: ['type', 'data'],
+      properties: {
+        type: { type: 'string' },
+        created_at: { type: 'string', format: 'date-time' },
+        data: { type: 'object', additionalProperties: true },
+      },
+      additionalProperties: true,
+    },
+    response: 'OkEnvelope',
+    errors: ['401', '503'],
+  });
+  route('get', '/v1/public/unsubscribe/{token}', {
+    tags: ['Mail'],
+    auth: false,
+    summary: 'HMAC-verified one-click unsubscribe confirmation landing endpoint updating contact email consent',
+    responses: mediaResponse('200', 'Unsubscribe confirmation HTML', 'text/html'),
+    errors: ['401'],
+  });
+  route('post', '/v1/public/unsubscribe/{token}', {
+    tags: ['Mail'],
+    auth: false,
+    summary: 'RFC 8058 List-Unsubscribe-Post one-click opt-out suppressing contact email consent immediately',
+    response: 'OkEnvelope',
+    errors: ['401'],
+  });
+  route('get', '/v1/email-tracking/stats', {
+    tags: ['Mail'],
+    summary: 'Get sequence A/B variant open, click, reply, and bounce engagement statistics',
+    params: [qParam('template_slug')],
+    response: 'InboxEnvelope',
+  });
+  route('post', '/v1/email-tracking/events', {
+    tags: ['Mail'],
+    summary: 'Record an email engagement tracking event (open, click, reply, or bounce) for A/B analytics',
+    body: 'EmailTrackingEventCreateRequest',
+    status: '201',
+    response: 'InboxEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/public/track/open/{token}', {
+    tags: ['Mail'],
+    auth: false,
+    summary: 'HMAC-signed opt-in email open tracking pixel (1x1 transparent GIF)',
+    responses: mediaResponse('200', '1x1 transparent GIF', 'image/gif', { type: 'string', format: 'binary' }),
+  });
+  route('get', '/v1/public/track/click/{token}', {
+    tags: ['Mail'],
+    auth: false,
+    summary: 'HMAC-signed SSRF-safe email link click redirect tracker',
+    responses: { '302': { description: 'Redirect to validated destination URL' } },
+  });
+  route('get', '/v1/calendars', {
+    tags: ['Scheduling'],
+    summary: 'List two-way calendar connections and working-hours availability rules',
+    response: 'CalendarEnvelope',
+  });
+  route('put', '/v1/calendars', {
+    tags: ['Scheduling'],
+    summary: 'Upsert calendar connection & working-hours rule',
+    body: 'UpsertCalendarConnectionRequest',
+    response: 'CalendarEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/integrations/status', {
+    tags: ['Integrations & OAuth'],
+    summary: 'Inspect Google Workspace and Microsoft 365 OAuth provider readiness, sealed token bindings, mailboxes (with signed BCC addresses), and calendars',
+    response: 'WorkspaceEnvelope',
+  });
+  route('post', '/v1/oauth/{provider}/start', {
+    tags: ['Integrations & OAuth'],
+    summary: 'Start OAuth 2.0 PKCE authorization flow for Google Workspace or Microsoft 365 mail and calendar',
+    params: [{ name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['google', 'microsoft'] } }],
+    body: 'OAuthStartRequest',
+    bodyRequired: false,
+    response: 'WorkspaceEnvelope',
+  });
+  route('get', '/v1/oauth/{provider}/callback', {
+    tags: ['Integrations & OAuth'],
+    auth: false,
+    summary: 'OAuth 2.0 PKCE callback verifying HMAC state, sealing encrypted credentials into the vault, and auto-provisioning mailbox and calendar',
+    params: [
+      { name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['google', 'microsoft'] } },
+      qParam('code', { type: 'string' }, true),
+      qParam('state', { type: 'string' }, true),
+    ],
+    response: 'WorkspaceEnvelope',
+  });
+  route('post', '/v1/oauth/bindings/revoke', {
+    tags: ['Integrations & OAuth'],
+    summary: 'Revoke a sealed OAuth binding, wipe ciphertext, and pause associated mailboxes and calendars',
+    body: 'OAuthRevokeRequest',
+    response: 'DeleteResultEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/cadences', {
+    tags: ['Inbox & Sequences'],
+    summary: 'List active, paused, completed, and cancelled sequence cadence runs with health summary',
+    response: 'CadenceEnvelope',
+  });
+  route('post', '/v1/cadences/enroll', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Enroll a single contact into a multi-step sales cadence with consent and bounce protection',
+    body: 'EnrollCadenceRequest',
+    status: '201',
+    response: 'CadenceEnvelope',
+    errors: ['403', '422'],
+  });
+  route('post', '/v1/cadences/preview-batch', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Preview assignments and obtain template_id and template_revision for enrollment',
+    body: 'CadenceBatchRequest',
+    response: 'CadenceEnvelope',
+    errors: ['409', '422'],
+  });
+  route('post', '/v1/cadences/enroll-batch', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Enroll with multi-inbox rotation using template_id and template_revision from preview-batch',
+    body: 'CadenceBatchRequest',
+    status: '201',
+    response: 'CadenceEnvelope',
+    errors: ['409', '422'],
+  });
+  route('post', '/v1/cadences/enroll-reviewed', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Enroll for step approval using template_id and template_revision from preview-batch',
+    body: 'CadenceBatchRequest',
+    status: '201',
+    response: 'CadenceEnvelope',
+    errors: ['409', '422'],
+  });
+  route('post', '/v1/cadences/{id}/advance', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Advance a due sequence cadence run to its next step under durable dispatch claim protection',
+    response: 'CadenceEnvelope',
+    errors: ['404', '409'],
+  });
+  route('post', '/v1/cadences/{id}/pause', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Pause an active enrolled sequence run',
+    body: 'CadenceReasonRequest',
+    bodyRequired: false,
+    response: 'CadenceEnvelope',
+  });
+  route('post', '/v1/cadences/{id}/resume', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Resume a paused sequence run immediately when overdue',
+    response: 'CadenceEnvelope',
+  });
+  route('post', '/v1/cadences/{id}/cancel', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Cancel an active or paused sequence run permanently',
+    body: 'CadenceReasonRequest',
+    bodyRequired: false,
+    response: 'CadenceEnvelope',
+  });
+  route('get', '/v1/sequence-templates', {
+    tags: ['Inbox & Sequences'],
+    summary: 'List reusable multi-step sequence templates with live enrollment and reply-rate metrics',
+    response: 'InboxEnvelope',
+  });
+  route('post', '/v1/sequence-templates', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Create or update a reusable multi-step sequence template (1 to 10 steps)',
+    body: 'SequenceTemplateUpsertRequest',
+    status: '201',
+    response: 'InboxEnvelope',
+    errors: ['422'],
+  });
+  route('delete', '/v1/sequence-templates/{slug}', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Delete a reusable multi-step sequence template by slug',
+    response: 'DeleteResultEnvelope',
+  });
+  route('get', '/v1/email-templates', {
+    tags: ['Inbox & Sequences'],
+    summary: 'List reusable email templates with extracted {{variable}} merge tokens',
+    response: 'InboxEnvelope',
+  });
+  route('post', '/v1/email-templates', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Create or update a reusable email template',
+    body: 'UpsertEmailTemplateRequest',
+    status: '201',
+    response: 'InboxEnvelope',
+    errors: ['422'],
+  });
+  route('delete', '/v1/email-templates/{slug}', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Delete a reusable email template',
+    response: 'DeleteResultEnvelope',
+  });
+  route('get', '/v1/inbox/threads', {
+    tags: ['Inbox & Sequences'],
+    summary: 'List unified inbound and outbound email threads grouped by CRM record',
+    response: 'InboxEnvelope',
+  });
+  route('patch', '/v1/inbox/threads/{threadKey}/state', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Assign, snooze, close, reopen, tag, or reprioritize a shared inbox thread',
+    body: 'InboxThreadStatePatchRequest',
+    response: 'InboxEnvelope',
+  });
+  route('get', '/v1/inbox/threads/{threadKey}/notes', {
+    tags: ['Inbox & Sequences'],
+    summary: 'List private internal team notes on an inbox thread',
+    response: 'InboxEnvelope',
+  });
+  route('post', '/v1/inbox/threads/{threadKey}/notes', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Post a private internal team note with @mentions on an inbox thread',
+    body: 'InboxThreadNoteCreateRequest',
+    status: '201',
+    response: 'InboxEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/inbox/threads/{threadKey}/copilot-draft', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Draft a context-grounded buyer reply using Inbox AI Copilot without leaking internal team notes',
+    body: 'InboxCopilotDraftRequest',
+    bodyRequired: false,
+    response: 'InboxEnvelope',
+  });
+
+  // =========================================================================
+  // Public Portals, Booking, Lead Forms, Tracker, Pricing Estimator, ABM
+  // =========================================================================
+  route('get', '/v1/workspace/starter-packs', {
+    tags: ['Workspace'],
+    summary: 'List curated vertical workspace starter packs (B2B SaaS GTM, Digital Agency & Studio, B2B Wholesale)',
+    response: 'WorkspaceEnvelope',
+  });
+  route('post', '/v1/workspace/starter-packs/{packId}/apply', {
+    tags: ['Workspace'],
+    summary: 'Idempotently install a vertical starter pack (pipeline, ICP knowledge docs, SLA playbook, linked web form + booking scheduler)',
+    response: 'WorkspaceEnvelope',
+  });
+  route('get', '/v1/workspace/portal-branding', {
+    tags: ['Workspace'],
+    summary: 'Read workspace white-label portal branding (brand name, logo URL, accent color, support email, footer copy)',
+    response: 'WorkspaceEnvelope',
+  });
+  route('put', '/v1/workspace/portal-branding', {
+    tags: ['Workspace'],
+    summary: 'Update workspace white-label branding applied across Quote Rooms, Web Forms, and Booking Schedulers',
+    body: 'PortalBrandingRequest',
+    response: 'WorkspaceEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/workspace/gtm-scoring', {
+    tags: ['Portals & Capture'],
+    summary: 'Read workspace GTM ICP scoring rules and key buyer pages',
+    response: 'WorkspaceEnvelope',
+  });
+  route('put', '/v1/workspace/gtm-scoring', {
+    tags: ['Portals & Capture'],
+    summary: 'Update workspace GTM ICP scoring policy (admin only)',
+    body: 'GtmScoringPolicyRequest',
+    response: 'WorkspaceEnvelope',
+    errors: ['403', '422'],
+  });
+  route('get', '/v1/workspace/sync-readiness', {
+    tags: ['Portals & Capture'],
+    summary: 'Workspace live sync readiness summary',
+    response: 'WorkspaceEnvelope',
+  });
+  route('post', '/v1/abm/rooms', {
+    tags: ['Portals & Capture'],
+    summary: 'Generate a personalized 1:1 ABM Buyer Quote Room',
+    body: 'CreateAbmRoomRequest',
+    status: '201',
+    response: 'PortalTokenEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/portals/tokens', {
+    tags: ['Public Portals'],
+    summary: 'List minted website lead forms, booking links, and quote room tokens',
+    response: 'PortalTokenEnvelope',
+  });
+  route('post', '/v1/portals/tokens', {
+    tags: ['Public Portals'],
+    summary: 'Mint a signed, expiring buyer portal URL (quote_room, lead_form, or booking_link)',
+    body: 'CreatePortalTokenRequest',
+    status: '201',
+    response: 'PortalTokenEnvelope',
+    errors: ['422'],
+  });
+  route('delete', '/v1/portals/tokens/{id}', {
+    tags: ['Public Portals'],
+    summary: 'Revoke a minted portal token or website lead capture form immediately',
+    response: 'DeleteResultEnvelope',
+  });
+  route('get', '/v1/public/forms/{token}', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'Fetch public display configuration for a hosted or embedded website lead form',
+    response: 'PortalTokenEnvelope',
+    errors: ['401'],
+  });
+  route('post', '/v1/public/forms/{token}/submit', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'CORS-enabled website form submission with UTM attribution, spam honeypot, optional Turnstile, and deterministic lead routing',
+    body: 'PublicLeadFormSubmitRequest',
+    status: '201',
+    response: 'GtmEnvelope',
+    errors: ['401', '422'],
+  });
+  route('get', '/v1/public/tracker/{token}/archway.js', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'Serve the zero-dependency archway.js website and SaaS product intent tracking SDK for a signed portal token',
+    responses: mediaResponse('200', 'JavaScript tracker SDK', 'application/javascript'),
+  });
+  route('post', '/v1/public/tracker/{token}/events', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'CORS-enabled website and SaaS product intent event ingestion with real-time buying signal scoring and deduplicated /today outreach proposals',
+    body: 'PublicTrackerIngestRequest',
+    response: 'GtmEnvelope',
+    errors: ['401', '422'],
+  });
+  route('get', '/v1/public/estimator/{token}', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'Read public white-label interactive pricing estimator configuration and package catalog',
+    response: 'PortalTokenEnvelope',
+    errors: ['401'],
+  });
+  route('post', '/v1/public/estimator/{token}/submit', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'Submit interactive pricing selections to route lead, create draft Quote + Mutual Action Plan, and return an instant 1:1 Buyer Quote Room URL',
+    body: 'PublicPricingEstimatorSubmitRequest',
+    status: '201',
+    response: 'PortalTokenEnvelope',
+    errors: ['401', '422'],
+  });
+  route('get', '/v1/public/bookings/{token}', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'Fetch public booking portal metadata for a signed booking link token',
+    response: 'BookingEnvelope',
+    errors: ['401'],
+  });
+  route('post', '/v1/public/bookings/{token}', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'Book a meeting slot atomically under GiST overlap exclusion and pause active cadences',
+    body: 'PublicBookingSubmitRequest',
+    status: '201',
+    response: 'BookingEnvelope',
+    errors: ['401', '409', '422'],
+  });
+  route('get', '/v1/public/bookings/{token}/slots', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'Compute live free-busy meeting slots merging connected Google/M365 calendars and CRM bookings',
+    response: 'BookingEnvelope',
+    errors: ['401'],
+  });
+  route('get', '/v1/public/quotes/{token}', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'Fetch signed public Buyer Quote Room payload',
+    response: 'QuoteEnvelope',
+    errors: ['401'],
+  });
+  route('get', '/v1/public/quotes/{token}/pdf', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'Render and download a print-ready PDF representation of a signed Buyer Quote Room quote',
+    responses: mediaResponse('200', 'Quote PDF document', 'application/pdf', { type: 'string', format: 'binary' }),
+    errors: ['401'],
+  });
+  route('post', '/v1/public/quotes/{token}/accept', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'Idempotently accept and e-sign a quote in the Buyer Quote Room',
+    body: 'AcceptPublicQuoteRequest',
+    response: 'QuoteEnvelope',
+    errors: ['401', '409', '422'],
+  });
+  route('post', '/v1/public/quotes/{token}/checkout', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'Initiate pending ACH/card/PO settlement intent after buyer quote e-signature',
+    body: 'PublicQuoteCheckoutRequest',
+    bodyRequired: false,
+    response: 'QuoteEnvelope',
+    errors: ['401', '409'],
+  });
+  route('post', '/v1/public/quotes/{token}/documents', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'Allow buyers and agency clients to submit signed POs, brand asset links, or security documents directly inside a Deal Room',
+    body: 'PublicQuoteDocumentSubmitRequest',
+    status: '201',
+    response: 'DocumentEnvelope',
+    errors: ['401', '422'],
+  });
+  route('get', '/v1/public/quotes/{token}/documents/{docId}/download', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'Download a buyer-shared deal-room document via a verified signed quote room portal token',
+    responses: mediaResponse('200', 'Shared binary deal-room file download', 'application/octet-stream', { type: 'string', format: 'binary' }),
+    errors: ['401', '404'],
+  });
+  route('post', '/v1/public/quotes/{token}/comments', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'Post a live buyer Q&A comment from Buyer Deal Room 2.0 directly into Team Inbox (/inbox)',
+    body: 'PublicQuoteCommentRequest',
+    status: '201',
+    response: 'DealRoomCollabEnvelope',
+    errors: ['401', '422'],
+  });
+  route('post', '/v1/public/quotes/{token}/milestones/{milestoneId}', {
+    tags: ['Public Portals'],
+    auth: false,
+    summary: 'Toggle a buyer-owned or joint Mutual Action Plan milestone from Buyer Deal Room 2.0 (seller-owned milestones rejected 403)',
+    body: 'PublicMilestoneToggleRequest',
+    response: 'DealRoomCollabEnvelope',
+    errors: ['401', '403', '422'],
+  });
+
+  // =========================================================================
+  // Search, Semantic Embeddings, Institutional Memory & Enrichment
+  // =========================================================================
+  route('post', '/v1/search/hybrid', {
+    tags: ['Search'],
+    summary: 'Tenant-isolated Hybrid Full-Text + Trigram + Memory RRF Search',
+    body: 'HybridSearchRequest',
+    response: 'SearchEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/nl-filter', {
+    tags: ['Search'],
+    summary: 'Compile a natural-language record filter question into a validated crm-kernel Filter AST',
+    body: 'NlFilterRequest',
+    response: 'SearchEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/search/embeddings/stats', {
+    tags: ['Search'],
+    summary: 'Inspect dense semantic embedding index coverage and model metadata',
+    response: 'SearchEnvelope',
+  });
+  route('post', '/v1/search/embeddings/reindex', {
+    tags: ['Search'],
+    summary: 'Reindex org records, emails, transcripts, notes, and workspace files into dense semantic embeddings',
+    body: 'ReindexEmbeddingsRequest',
+    bodyRequired: false,
+    response: 'SearchEnvelope',
+  });
+  route('post', '/v1/search/semantic', {
+    tags: ['Search'],
+    summary: 'Query dense semantic embeddings across CRM conversations and records using SQL cosine similarity',
+    body: 'SemanticSearchRequest',
+    response: 'SearchEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/memory', {
+    tags: ['Institutional Memory'],
+    summary: 'List institutional deal/account memories (objections, concessions, competitors, commitments)',
+    response: 'MemoryEnvelope',
+  });
+  route('post', '/v1/memory', {
+    tags: ['Institutional Memory'],
+    summary: 'Record an institutional account/deal memory',
+    body: 'CreateAccountMemoryRequest',
+    status: '201',
+    response: 'MemoryEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/enrichment/policy', {
+    tags: ['Enrichment'],
+    summary: 'Get always-on enrichment waterfall policy and commercial provider order',
+    response: 'EnrichmentEnvelope',
+  });
+  route('put', '/v1/enrichment/policy', {
+    tags: ['Enrichment'],
+    summary: 'Update always-on enrichment policy and Apollo/PDL/Clearbit/Webhook provider waterfall',
+    body: 'EnrichmentPolicyUpsertRequest',
+    response: 'EnrichmentEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/enrichment/apollo/search', {
+    tags: ['Enrichment'],
+    summary: 'Search prospects via BYO Apollo People Search and optionally persist email-less prospects by apollo_id',
+    body: 'ApolloSearchRequest',
+    response: 'ApolloSearchResult',
+    errors: ['422'],
+  });
+  route('post', '/v1/enrichment/apollo/enrich', {
+    tags: ['Enrichment'],
+    summary: 'Estimate credits with confirmation gate and run Apollo People Enrichment (/people/match or /people/bulk_match)',
+    body: 'ApolloEnrichRequest',
+    response: 'ApolloEnrichResult',
+    errors: ['422'],
+  });
+  route('post', '/v1/objects/{slug}/enrich-batch', {
+    tags: ['Enrichment'],
+    summary: 'Run policy-ordered commercial + live web/DNS enrichment across a batch of records',
+    body: 'EnrichBatchRequest',
+    response: 'EnrichmentEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/intelligence/relationships', {
+    tags: ['Intelligence'],
+    summary: 'List computed relationship strength scores and warm-intro team graphs',
+    response: 'RelationshipEnvelope',
+  });
+  route('post', '/v1/intelligence/relationships/recompute', {
+    tags: ['Intelligence'],
+    summary: 'Recompute live relationship strength, reply velocity, and warm-intro team graphs across org accounts',
+    response: 'RelationshipEnvelope',
+  });
+
+  // =========================================================================
+  // Webhooks, Slack, Connectors & Workers
+  // =========================================================================
+  route('get', '/v1/webhooks', {
+    tags: ['Webhooks'],
+    summary: 'List outbound signed webhook subscriptions',
+    response: 'WebhookEnvelope',
+  });
+  route('post', '/v1/webhooks', {
+    tags: ['Webhooks'],
+    summary: 'Create outbound HMAC-signed webhook subscription (returns signing_secret once)',
+    body: 'CreateWebhookSubscriptionRequest',
+    status: '201',
+    response: 'WebhookEnvelope',
+    errors: ['422'],
+  });
+  route('patch', '/v1/webhooks/{id}', {
+    tags: ['Webhooks'],
+    summary: 'Pause, resume, or update a webhook subscription',
+    body: 'UpdateWebhookSubscriptionRequest',
+    response: 'WebhookEnvelope',
+    errors: ['404', '422'],
+  });
+  route('delete', '/v1/webhooks/{id}', {
+    tags: ['Webhooks'],
+    summary: 'Delete a webhook subscription',
+    response: 'DeleteResultEnvelope',
+  });
+  route('get', '/v1/webhooks/deliveries', {
+    tags: ['Webhooks'],
+    summary: 'List outbound webhook delivery logs & DLQ',
+    response: 'WebhookEnvelope',
+  });
+  route('post', '/v1/webhooks/deliveries/{id}/replay', {
+    tags: ['Webhooks'],
+    summary: 'Replay a failed or dead-lettered webhook delivery',
+    response: 'WebhookEnvelope',
+  });
+  route('post', '/v1/webhooks/{id}/test', {
+    tags: ['Webhooks'],
+    summary: 'Send a live signed test delivery (with native Slack/Discord formatting) to a webhook subscription',
+    response: 'WebhookEnvelope',
+  });
+  route('get', '/v1/integrations/slack', {
+    tags: ['Integrations'],
+    summary: 'Get Slack connector configuration and recent Block Kit deliveries',
+    response: 'SlackEnvelope',
+  });
+  route('put', '/v1/integrations/slack', {
+    tags: ['Integrations'],
+    summary: 'Configure native Slack bot, channels, and signing secret ref',
+    body: 'SlackConnectionUpsertRequest',
+    response: 'SlackEnvelope',
+    errors: ['403', '422'],
+  });
+  route('delete', '/v1/integrations/slack', {
+    tags: ['Integrations'],
+    summary: 'Disconnect native Slack integration',
+    response: 'SlackEnvelope',
+    errors: ['403'],
+  });
+  route('get', '/v1/integrations/slack/deliveries', {
+    tags: ['Integrations'],
+    summary: 'List recent Slack Block Kit notification and interaction callback deliveries',
+    params: [qParam('limit', { type: 'integer', minimum: 1, maximum: 200, default: 30 })],
+    response: 'SlackEnvelope',
+  });
+  route('post', '/v1/integrations/slack/notify', {
+    tags: ['Integrations'],
+    summary: 'Dispatch a Slack Deal Alert or interactive Action Ledger Approval card',
+    body: 'SlackNotifyRequest',
+    status: '201',
+    response: 'SlackEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/integrations/slack/meeting-prep/{prepId}/send', {
+    tags: ['Integrations'],
+    summary: 'Send a Meeting Prep brief Block Kit message to Slack',
+    status: '201',
+    response: 'SlackEnvelope',
+    errors: ['404'],
+  });
+  route('post', '/v1/public/slack/interactions/{orgId}', {
+    tags: ['Integrations'],
+    auth: false,
+    summary: 'HMAC-SHA256 verified Slack interactive Block Kit callback for Action Ledger approvals',
+    bodyMediaType: 'application/x-www-form-urlencoded',
+    bodySchema: {
+      type: 'object',
+      required: ['payload'],
+      properties: { payload: { type: 'string', description: 'URL-encoded Slack interactive JSON payload' } },
+    },
+    response: 'OkEnvelope',
+    errors: ['401', '403', '503'],
+  });
+  route('get', '/v1/connectors/mcp', {
+    tags: ['Connectors'],
+    summary: 'List registered outbound MCP client connectors',
+    response: 'ConnectorEnvelope',
+  });
+  route('post', '/v1/connectors/mcp', {
+    tags: ['Connectors'],
+    summary: 'Register or update an outbound MCP client connector with sealed credential refs',
+    body: 'McpConnectorUpsertRequest',
+    status: '201',
+    response: 'ConnectorEnvelope',
+    errors: ['422'],
+  });
+  route('delete', '/v1/connectors/mcp/{slug}', {
+    tags: ['Connectors'],
+    summary: 'Remove an outbound MCP client connector',
+    response: 'DeleteResultEnvelope',
+  });
+  route('post', '/v1/connectors/mcp/{slug}/discover', {
+    tags: ['Connectors'],
+    summary: 'Discover remote tools from an SSRF-verified outbound MCP server',
+    response: 'ConnectorEnvelope',
+  });
+  route('post', '/v1/connectors/mcp/{slug}/invoke', {
+    tags: ['Connectors'],
+    summary: 'Invoke a tool on a registered outbound MCP connector under SSRF and Action Ledger guards',
+    body: 'McpConnectorInvokeRequest',
+    response: 'ConnectorEnvelope',
+    errors: ['403', '422'],
+  });
+  route('get', '/v1/connectors/catalog', {
+    tags: ['Connectors'],
+    summary: 'List connector templates',
+    response: 'ConnectorEnvelope',
+  });
+  route('get', '/v1/workers/status', {
+    tags: ['System'],
+    summary: 'Inspect the latest per-org durable worker heartbeat and registered workflow specs',
+    response: 'WorkerStatusEnvelope',
+  });
+  route('get', '/v1/workers/specs', {
+    tags: ['System'],
+    summary: 'List built-in durable worker workflow specifications and cadences',
+    response: 'WorkerStatusEnvelope',
+  });
+  route('post', '/v1/workers/rotting-sweep', {
+    tags: ['System'],
+    summary: 'Trigger an immediate deal rotting sweep evaluating stage SLA thresholds',
+    body: 'RottingSweepRequest',
+    bodyRequired: false,
+    response: 'WorkerStatusEnvelope',
+  });
+
+  // =========================================================================
+  // Agents, Governance, Multi-Agent Coordination, Ask & Act, Autopilot
+  // =========================================================================
+  route('get', '/v1/agents/principals', {
+    tags: ['Agent Governance'],
+    summary: 'List scoped AI agent principals and Autonomy Ladder readiness',
+    response: 'AgentPrincipalEnvelope',
+  });
+  route('post', '/v1/agents/principals', {
+    tags: ['Agent Governance'],
+    summary: 'Mint a scoped agent principal & API key (acrm_ag.<org>.<hex>)',
+    body: 'CreateAgentPrincipalRequest',
+    status: '201',
+    response: 'AgentPrincipalEnvelope',
+    errors: ['422'],
+  });
+  route('patch', '/v1/agents/principals/{id}', {
+    tags: ['Agent Governance'],
+    summary: 'Update agent autonomy rung, tool allowlist, hourly budget, or pause/kill status',
+    body: 'UpdateAgentPrincipalRequest',
+    response: 'AgentPrincipalEnvelope',
+    errors: ['404', '422'],
+  });
+  route('post', '/v1/agents/kill-switch', {
+    tags: ['Agent Governance'],
+    summary: 'Org-wide kill switch revoking all active agent principals',
+    body: 'AgentKillSwitchRequest',
+    bodyRequired: false,
+    response: 'AgentPrincipalEnvelope',
+  });
+  route('post', '/v1/agents/simulate', {
+    tags: ['Agent Governance'],
+    summary: 'Zero-write simulation sandbox (stage gates, forecast delta, merge blast radius)',
+    body: 'SimulateActionRequest',
+    response: 'OkEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/agents/classify-reply', {
+    tags: ['AI & Agents'],
+    summary: 'Classify an inbound buyer email reply intent (opt-out, objection, meeting request, positive) and queue follow-up proposals',
+    body: 'ClassifyReplyRequest',
+    status: '201',
+    response: 'AgentProposalEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/agents/transcript', {
+    tags: ['AI & Agents'],
+    summary: 'Ingest a call transcript directly for a record and extract institutional memories and follow-up proposals',
+    body: 'TranscriptIngestRequest',
+    status: '201',
+    response: 'AgentRunEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/agents/brief/{slug}/{id}', {
+    tags: ['AI & Agents'],
+    summary: 'Generate an on-demand executive briefing for a company, person, or deal record',
+    response: 'AgentRunEnvelope',
+    errors: ['404'],
+  });
+  route('post', '/v1/agents/magic-fields/{slug}/{id}', {
+    tags: ['AI & Agents'],
+    summary: 'Infer and propose AI-populated magic custom field values from record emails, notes, and transcripts',
+    response: 'AgentProposalEnvelope',
+    errors: ['404'],
+  });
+  route('get', '/v1/agent-proposals', {
+    tags: ['Agent Governance'],
+    summary: 'List pending or decided proposals queued for /today',
+    params: [qParam('status'), qParam('limit', { type: 'integer' })],
+    response: 'AgentProposalEnvelope',
+  });
+  route('post', '/v1/agent-proposals', {
+    tags: ['Agent Governance'],
+    summary: 'Queue a human-approval proposal into /today',
+    body: 'QueueAgentProposalRequest',
+    status: '201',
+    response: 'AgentProposalEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/agent-proposals/{id}/decide', {
+    tags: ['Agent Governance'],
+    summary: 'Approve or decline a queued agent proposal with audit reason and optional edited reply text',
+    body: 'DecideAgentProposalRequest',
+    responses: {
+      ...jsonResponse('200', 'Decision applied', 'AgentProposalEnvelope'),
+      ...jsonResponse('202', 'Pending Action Ledger approval', 'AgentProposalEnvelope'),
+    },
+    errors: ['403', '404', '422'],
+  });
+  route('get', '/v1/agents/leases', {
+    tags: ['Multi-Agent Coordination'],
+    summary: 'List active unexpired per-record leases held by agents',
+    response: 'AgentLeaseEnvelope',
+  });
+  route('post', '/v1/agents/leases', {
+    tags: ['Multi-Agent Coordination'],
+    summary: 'Claim or renew an exclusive time-bounded record lease',
+    body: 'ClaimAgentLeaseRequest',
+    status: '201',
+    response: 'AgentLeaseEnvelope',
+    errors: ['409', '422'],
+  });
+  route('post', '/v1/agents/leases/release', {
+    tags: ['Multi-Agent Coordination'],
+    summary: 'Release an active record lease using lease_token or admin privileges',
+    body: 'ReleaseAgentLeaseRequest',
+    response: 'AgentLeaseEnvelope',
+    errors: ['403', '422'],
+  });
+  route('delete', '/v1/agents/leases/{objectSlug}/{recordId}', {
+    tags: ['Multi-Agent Coordination'],
+    summary: 'Release an active per-record agent lease by path coordinates and optional lease_token query parameter',
+    params: [qParam('lease_token')],
+    response: 'AgentLeaseEnvelope',
+    errors: ['403'],
+  });
+  route('get', '/v1/agents/runs', {
+    tags: ['Multi-Agent Coordination'],
+    summary: 'List recent cross-bot runs and handoffs',
+    response: 'AgentRunEnvelope',
+  });
+  route('post', '/v1/agents/runs', {
+    tags: ['Multi-Agent Coordination'],
+    summary: 'Record a cross-bot run or handoff trace (emits crm_agent_handoff SSE and webhook event)',
+    body: 'LogAgentRunRequest',
+    status: '201',
+    response: 'AgentRunEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/agents/eval', {
+    tags: ['Agent Governance'],
+    summary: 'Run deterministic vs live AI shadow-evaluation suite',
+    body: 'RunShadowEvalRequest',
+    bodyRequired: false,
+    response: 'EvalRunEnvelope',
+  });
+  route('get', '/v1/agents/eval/runs', {
+    tags: ['Agent Governance'],
+    summary: 'List recorded agent shadow-eval and promotion gate runs',
+    response: 'EvalRunEnvelope',
+  });
+  route('post', '/v1/agents/eval/runs', {
+    tags: ['Agent Governance'],
+    summary: 'Execute and persist an agent shadow-eval run enforcing 100% opt-out safety and >=1 opt-out test case',
+    body: 'RunShadowEvalRequest',
+    status: '201',
+    response: 'EvalRunEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/autopilot/pricing-objection', {
+    tags: ['Autopilot & AI'],
+    summary: 'Run closed-loop Deal Desk Pricing Objection Autopilot respecting policy ceilings and /today approval gates',
+    body: 'PricingObjectionAutopilotRequest',
+    status: '201',
+    response: 'AgentProposalEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/autopilot/stale-deal-rescue', {
+    tags: ['Autopilot & AI'],
+    summary: 'Run Stale Deal Rescue Autopilot with zero-lag opt-out compliance enforcement',
+    body: 'StaleDealRescueAutopilotRequest',
+    status: '201',
+    response: 'AgentProposalEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/webhooks/transcripts/{provider}', {
+    tags: ['Autopilot & AI'],
+    summary: 'Ingest Granola, Fireflies, Zoom, Google Meet, or Recall.ai call transcript, extract verbatim MEDDPICC memories, and queue Stage-Gate auto-fill diffs',
+    params: [{ name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['granola', 'fireflies', 'zoom', 'google_meet', 'recall_ai'] } }],
+    body: 'TranscriptWebhookRequest',
+    responses: {
+      ...jsonResponse('200', 'Dry-run normalized transcript preview (no deal_id provided)', 'AgentProposalEnvelope'),
+      ...jsonResponse('201', 'Transcript ingested and linked to deal', 'AgentProposalEnvelope'),
+    },
+  });
+  route('get', '/v1/webhooks/transcripts/config', {
+    tags: ['Autopilot & AI'],
+    summary: 'List per-org direct public transcript webhook URLs and HMAC signing configuration across all 5 providers',
+    response: 'WebhookEnvelope',
+  });
+  route('post', '/v1/public/webhooks/transcripts/{orgId}/{provider}', {
+    tags: ['Autopilot & AI'],
+    auth: false,
+    summary: 'Direct zero-middleware public per-org HMAC-verified call transcript webhook with automatic attendee-email and company-domain open-deal matching',
+    params: [{ name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['granola', 'fireflies', 'zoom', 'google_meet', 'recall_ai'] } }],
+    body: 'TranscriptWebhookRequest',
+    responses: {
+      ...jsonResponse('201', 'Transcript matched to open deal and ingested', 'AgentProposalEnvelope'),
+      ...jsonResponse('202', 'Transcript accepted and queued for deal-match review', 'AgentProposalEnvelope'),
+    },
+    errors: ['401'],
+  });
+  route('post', '/v1/agent/ask', {
+    tags: ['AI & Agents'],
+    summary: 'Run the grounded Ask & Act Revenue Agent across live CRM data with verified citations and proposed actions',
+    body: 'AskLegacyRequest',
+    response: 'AskEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/agent/ask/execute', {
+    tags: ['AI & Agents'],
+    summary: 'Execute or queue in Autopilot an approved proposed action from a saved Ask session',
+    body: 'AskExecuteRequest',
+    response: 'AskEnvelope',
+    errors: ['403', '422'],
+  });
+  route('get', '/v1/agent/ask/history', {
+    tags: ['AI & Agents'],
+    summary: 'List recent grounded Ask & Act sessions for the current actor (or org for admins)',
+    response: 'AskEnvelope',
+  });
+  route('get', '/v1/ask/bootstrap', {
+    tags: ['AI & Agents'],
+    summary: '1-RTT bootstrap for the full-screen Ask & Act workspace (threads, active turns, backfill jobs, embedding stats)',
+    response: 'AskEnvelope',
+  });
+  route('get', '/v1/agent/ask/threads', {
+    tags: ['AI & Agents'],
+    summary: 'List actor-scoped multi-turn Ask & Act threads',
+    response: 'AskEnvelope',
+  });
+  route('get', '/v1/agent/ask/threads/{threadId}', {
+    tags: ['AI & Agents'],
+    summary: 'Fetch an Ask & Act thread with all multi-turn messages, tool traces, and rich artifacts',
+    response: 'AskEnvelope',
+    errors: ['404'],
+  });
+  route('delete', '/v1/agent/ask/threads/{threadId}', {
+    tags: ['AI & Agents'],
+    summary: 'Delete an actor-scoped Ask & Act thread',
+    response: 'DeleteResultEnvelope',
+  });
+  route('post', '/v1/agent/ask/v2', {
+    tags: ['AI & Agents'],
+    summary: 'Multi-turn Ask & Act with dynamic tool calling, inline tables/charts, schema proposals, and governed actions',
+    body: 'AskRequestV24',
+    response: 'AskEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/agent/ask/stream', {
+    tags: ['AI & Agents'],
+    summary: 'SSE streaming Ask & Act endpoint emitting status, tool_call, delta, artifact, schema_proposal, proposal, and done events',
+    body: 'AskRequestV24',
+    responses: mediaResponse('200', 'SSE stream of Ask & Act events', 'text/event-stream'),
+    errors: ['422'],
+  });
+  route('post', '/v1/agent/ask/apply-schema', {
+    tags: ['AI & Agents'],
+    summary: 'Apply a chat-proposed custom field to workspace schema config and optionally launch batch AI backfill',
+    body: 'AskApplySchemaRequest',
+    status: '201',
+    response: 'ConfigEnvelope',
+    errors: ['403', '422'],
+  });
+  route('post', '/v1/agent/ask/apply-pipeline', {
+    tags: ['AI & Agents'],
+    summary: 'Apply Ask & Act pipeline proposal',
+    body: 'AskPipelineProposalRequest',
+    response: 'PipelineEnvelope',
+    errors: ['403', '422'],
+  });
+  route('get', '/v1/agents/backfill-jobs', {
+    tags: ['AI & Agents'],
+    summary: 'List governed batch AI field backfill jobs',
+    response: 'BackfillJobEnvelope',
+  });
+  route('get', '/v1/agents/backfill-jobs/{id}', {
+    tags: ['AI & Agents'],
+    summary: 'Inspect a single governed batch AI field backfill job and its proposed values',
+    response: 'BackfillJobEnvelope',
+    errors: ['404'],
+  });
+  route('post', '/v1/agents/backfill-field', {
+    tags: ['AI & Agents'],
+    summary: 'Run a governed batch AI custom field backfill job across emails, transcripts, and memories',
+    body: 'CreateFieldBackfillJobRequest',
+    status: '201',
+    response: 'BackfillJobEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/agents/backfill-jobs/{id}/apply', {
+    tags: ['AI & Agents'],
+    summary: 'Apply approved proposals from a batch AI field backfill job',
+    body: 'ApplyFieldBackfillJobRequest',
+    bodyRequired: false,
+    response: 'BackfillJobEnvelope',
+    errors: ['404', '422'],
+  });
+  route('get', '/v1/capture/suggestions', {
+    tags: ['AI & Agents'],
+    summary: 'List zero-entry auto-captured contact and company suggestions from synced emails, bookings, and transcripts',
+    response: 'CaptureEnvelope',
+  });
+  route('post', '/v1/capture/scan', {
+    tags: ['AI & Agents'],
+    summary: 'Scan recent synced activity for uncaptured external contacts and companies',
+    body: 'CaptureScanRequest',
+    bodyRequired: false,
+    response: 'CaptureEnvelope',
+  });
+  route('post', '/v1/capture/suggestions/accept-batch', {
+    tags: ['AI & Agents'],
+    summary: 'Accept multiple high-confidence auto-capture suggestions atomically',
+    body: 'CaptureAcceptBatchRequest',
+    bodyRequired: false,
+    response: 'CaptureEnvelope',
+  });
+  route('post', '/v1/capture/suggestions/{id}/accept', {
+    tags: ['AI & Agents'],
+    summary: 'Accept an auto-capture suggestion, creating or enriching company and contact records atomically',
+    response: 'CaptureEnvelope',
+    errors: ['404'],
+  });
+  route('post', '/v1/capture/suggestions/{id}/dismiss', {
+    tags: ['AI & Agents'],
+    summary: 'Dismiss an auto-capture suggestion permanently so future scans do not resurrect it',
+    response: 'CaptureEnvelope',
+    errors: ['404'],
+  });
+  route('get', '/v1/capture/policy', {
+    tags: ['AI & Agents'],
+    summary: 'Read mailbox auto-capture mode and plain-English exclusion categories',
+    response: 'CaptureEnvelope',
+  });
+  route('put', '/v1/capture/policy', {
+    tags: ['AI & Agents'],
+    summary: 'Update mailbox auto-capture mode and exclusion categories',
+    body: 'CapturePolicyPutRequest',
+    response: 'CaptureEnvelope',
+  });
+  route('get', '/v1/capture/exclusions', {
+    tags: ['AI & Agents'],
+    summary: 'List reversibly quarantined emails and meetings excluded by capture rules',
+    params: [qParam('status', { type: 'string', enum: ['quarantined', 'restored', 'all'], default: 'quarantined' })],
+    response: 'CaptureEnvelope',
+  });
+  route('post', '/v1/capture/exclusions/{id}/restore', {
+    tags: ['AI & Agents'],
+    summary: 'Restore a quarantined activity back into the CRM',
+    response: 'CaptureEnvelope',
+  });
+  route('get', '/v1/agent/memory', {
+    tags: ['AI & Agents'],
+    summary: 'List private per-user cross-chat agent preferences and corrections',
+    response: 'MemoryEnvelope',
+  });
+  route('post', '/v1/agent/memory', {
+    tags: ['AI & Agents'],
+    summary: 'Save a private per-user cross-chat agent preference or correction',
+    body: 'UserMemoryCreateRequest',
+    status: '201',
+    response: 'MemoryEnvelope',
+    errors: ['422'],
+  });
+  route('delete', '/v1/agent/memory/{id}', {
+    tags: ['AI & Agents'],
+    summary: 'Forget a private per-user cross-chat agent memory',
+    response: 'DeleteResultEnvelope',
+  });
+  route('get', '/v1/meetings/prep', {
+    tags: ['AI & Agents'],
+    summary: 'List saved autonomous CRM-first Meeting Prep briefs',
+    response: 'MeetingPrepEnvelope',
+  });
+  route('post', '/v1/meetings/prep', {
+    tags: ['AI & Agents'],
+    summary: 'Generate an autonomous CRM-first Meeting Prep brief combining CRM records, KB/Skills, and prior corrections',
+    body: 'MeetingPrepCreateRequest',
+    bodyRequired: false,
+    status: '201',
+    response: 'MeetingPrepEnvelope',
+  });
+  route('patch', '/v1/meetings/prep/{id}/correction', {
+    tags: ['AI & Agents'],
+    summary: 'Save a rep correction on a Meeting Prep brief so future briefs incorporate it',
+    body: 'MeetingPrepCorrectionPatchRequest',
+    response: 'MeetingPrepEnvelope',
+    errors: ['404', '422'],
+  });
+
+  // =========================================================================
+  // Knowledge Filesystem, Views, Layouts, Playbooks, Notifications, Bootstraps
+  // =========================================================================
+  route('get', '/v1/filesystem', {
+    tags: ['Knowledge & Skills'],
+    summary: 'List or search Knowledge and Skills virtual filesystem (Dual-Mode archway-kb bridge or standalone)',
+    params: [qParam('root'), qParam('scope'), qParam('q')],
+    response: 'FilesystemEnvelope',
+  });
+  route('get', '/v1/filesystem/{path}', {
+    tags: ['Knowledge & Skills'],
+    summary: 'Read a Knowledge or Skills Markdown file by virtual path',
+    response: 'FilesystemEnvelope',
+    errors: ['404'],
+  });
+  route('put', '/v1/filesystem/{path}', {
+    tags: ['Knowledge & Skills'],
+    summary: 'Create or update a standalone Knowledge or Skills Markdown file',
+    body: 'FilesystemWriteRequest',
+    response: 'FilesystemEnvelope',
+    errors: ['422'],
+  });
+  route('patch', '/v1/filesystem/{path}', {
+    tags: ['Knowledge & Skills'],
+    summary: 'Rename or move a standalone Knowledge or Skills Markdown file to a new virtual path',
+    body: 'FilesystemMoveRequest',
+    response: 'FilesystemEnvelope',
+    errors: ['404', '422'],
+  });
+  route('delete', '/v1/filesystem/{path}', {
+    tags: ['Knowledge & Skills'],
+    summary: 'Delete a non-system Knowledge or Skills file',
+    response: 'DeleteResultEnvelope',
+  });
+  route('post', '/v1/kb/propose', {
+    tags: ['Knowledge & Skills'],
+    summary: 'Submit a governed kb_propose_update draft to archway-kb (or standalone fallback) with Action Ledger decline codes',
+    body: 'KbProposeRequest',
+    status: '201',
+    response: 'FilesystemEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/views', {
+    tags: ['Directory & Views'],
+    summary: 'List saved Directory views (filters, column layouts, sort specs)',
+    response: 'WorkspaceEnvelope',
+  });
+  route('post', '/v1/views', {
+    tags: ['Directory & Views'],
+    summary: 'Create or update a workspace saved view',
+    body: 'CreateSavedViewRequest',
+    status: '201',
+    response: 'WorkspaceEnvelope',
+    errors: ['422'],
+  });
+  route('delete', '/v1/views/{slug}', {
+    tags: ['Directory & Views'],
+    summary: 'Delete a saved Directory view',
+    response: 'DeleteResultEnvelope',
+  });
+  route('put', '/v1/views/{slug}/columns', {
+    tags: ['Directory & Views'],
+    summary: 'Persist spreadsheet column order, widths, pinned state, and joined parent columns on a saved view',
+    body: 'ViewColumnsConfigRequest',
+    response: 'WorkspaceEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/layouts/{objectSlug}', {
+    tags: ['Workspace'],
+    summary: 'Get customizable Record 360 layout sections for an object',
+    response: 'WorkspaceEnvelope',
+  });
+  route('put', '/v1/layouts/{objectSlug}', {
+    tags: ['Workspace'],
+    summary: 'Save customizable Record 360 layout sections for an object',
+    body: 'RecordLayoutUpsertRequest',
+    response: 'WorkspaceEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/notifications', {
+    tags: ['Collaboration'],
+    summary: 'List rep notifications (@mentions, buyer Deal Room Q&A, quote signatures, transcript review cards) with unread count',
+    response: 'NotificationEnvelope',
+  });
+  route('post', '/v1/notifications/read', {
+    tags: ['Collaboration'],
+    summary: 'Mark specific notification IDs or all unread notifications as read',
+    body: 'NotificationsReadRequest',
+    bodyRequired: false,
+    response: 'NotificationEnvelope',
+  });
+  route('get', '/v1/playbooks', {
+    tags: ['Playbooks'],
+    summary: 'List built-in CRM playbooks and recent durable playbook execution runs',
+    params: [qParam('limit', { type: 'integer', minimum: 1, maximum: 200 })],
+    response: 'PlaybookEnvelope',
+  });
+  route('get', '/v1/playbook-rules', {
+    tags: ['Playbooks'],
+    summary: 'List declarative When -> If Filter AST -> Do Action automation rules',
+    response: 'PlaybookEnvelope',
+  });
+  route('post', '/v1/playbook-rules', {
+    tags: ['Playbooks'],
+    summary: 'Create or update a declarative automation rule (human admin only)',
+    body: 'UpsertPlaybookRuleRequest',
+    status: '201',
+    response: 'PlaybookEnvelope',
+    errors: ['403', '422'],
+  });
+  route('delete', '/v1/playbook-rules/{slug}', {
+    tags: ['Playbooks'],
+    summary: 'Delete a declarative automation rule by slug (human admin only)',
+    response: 'DeleteResultEnvelope',
+    errors: ['403'],
+  });
+  route('post', '/v1/playbooks/runs/{id}/release', {
+    tags: ['Playbooks'],
+    summary: 'Release a held durable playbook run back to queued execution',
+    response: 'PlaybookEnvelope',
+  });
+  route('post', '/v1/playbooks/runs/{id}/dismiss', {
+    tags: ['Playbooks'],
+    summary: 'Dismiss a held durable playbook run permanently',
+    response: 'PlaybookEnvelope',
+  });
+  route('post', '/v1/playbooks/runs/{id}/retry', {
+    tags: ['Playbooks'],
+    summary: 'Retry a failed durable playbook run from its last checkpointed step',
+    response: 'PlaybookEnvelope',
+  });
+  route('get', '/v1/validation-rules', {
+    tags: ['Data Model'],
+    summary: 'List cross-record validation rules',
+    params: [qParam('object_slug')],
+    response: 'DataModelRuleEnvelope',
+  });
+  route('post', '/v1/validation-rules', {
+    tags: ['Data Model'],
+    summary: 'Create or update a cross-record validation rule',
+    body: 'ValidationRuleUpsertRequest',
+    status: '201',
+    response: 'DataModelRuleEnvelope',
+    errors: ['422'],
+  });
+  route('delete', '/v1/validation-rules/{id}', {
+    tags: ['Data Model'],
+    summary: 'Delete a cross-record validation rule by ID',
+    response: 'DeleteResultEnvelope',
+  });
+  route('get', '/v1/formula-fields', {
+    tags: ['Data Model'],
+    summary: 'List computed formula and rollup field definitions',
+    response: 'DataModelRuleEnvelope',
+  });
+  route('post', '/v1/formula-fields', {
+    tags: ['Data Model'],
+    summary: 'Create or update a safe computed formula or rollup field',
+    body: 'FormulaFieldUpsertRequest',
+    status: '201',
+    response: 'DataModelRuleEnvelope',
+    errors: ['422'],
+  });
+  route('delete', '/v1/formula-fields/{id}', {
+    tags: ['Data Model'],
+    summary: 'Delete a formula field by ID',
+    response: 'DeleteResultEnvelope',
+  });
+  route('get', '/v1/governance/policies', {
+    tags: ['Governance & RBAC'],
+    summary: 'Read the three-channel workspace governance policy matrix (in_app, agents, api)',
+    response: 'WorkspaceEnvelope',
+  });
+  route('put', '/v1/governance/policies', {
+    tags: ['Governance & RBAC'],
+    summary: 'Update the three-channel workspace governance policy matrix',
+    body: 'GovernancePoliciesPutRequest',
+    response: 'WorkspaceEnvelope',
+  });
+  route('get', '/v1/agent/settings', {
+    tags: ['Governance & RBAC'],
+    summary: 'Read personal agent autonomy settings (ask every time vs auto-run)',
+    response: 'WorkspaceEnvelope',
+  });
+  route('put', '/v1/agent/settings', {
+    tags: ['Governance & RBAC'],
+    summary: 'Update personal agent autonomy settings while preserving mandatory delete confirmation',
+    body: 'AgentSettingsPutRequest',
+    response: 'WorkspaceEnvelope',
+  });
+  route('get', '/v1/governance/bootstrap', {
+    tags: ['Governance & RBAC'],
+    summary: 'Fetch principals, webhooks, deliveries, playbooks, leases, runs, integrations, worker health, policies, connectors, deleted items, transcript config, and eval runs in one request',
+    response: 'WorkspaceEnvelope',
+  });
+  route('get', '/v1/inbox/bootstrap', {
+    tags: ['Inbox & Sequences'],
+    summary: 'Fetch inbox threads, email templates, cadences, mailboxes, people, deals, and sequence templates in one request',
+    response: 'InboxEnvelope',
+  });
+  route('get', '/v1/catalog/bootstrap', {
+    tags: ['Revenue & CPQ'],
+    summary: 'Fetch products, price books, FX rates, and calendars in one request',
+    response: 'CatalogEnvelope',
+  });
+  route('get', '/v1/reports/bootstrap', {
+    tags: ['Analytics'],
+    summary: 'Fetch revenue measures, pipeline board, quarterly forecast, multi-touch attribution, report widgets with pre-evaluated analytics, and object metadata in one request',
+    response: 'AnalyticsEnvelope',
+  });
+
+  // =========================================================================
+  // GTM Router, GitOps Bundle, Revival, Threading, Clipper
+  // =========================================================================
+  route('get', '/v1/gtm/config/export', {
+    tags: ['GTM Router'],
+    summary: 'Export the full workspace GTM engine (branding, ICP scoring, pipelines, sequences, playbooks, knowledge) as a versioned GitOps JSON bundle with SHA-256 hash',
+    response: 'GtmEnvelope',
+  });
+  route('post', '/v1/gtm/config/diff', {
+    tags: ['GTM Router'],
+    summary: 'Dry-run diff a proposed archway.gtm.bundle.v1 JSON payload against the live workspace before applying',
+    body: 'GtmConfigBundleRequest',
+    response: 'GtmEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/gtm/config/apply', {
+    tags: ['GTM Router'],
+    summary: 'Idempotently apply a versioned archway.gtm.bundle.v1 JSON bundle (branding, scoring, pipelines, sequences, playbooks, knowledge)',
+    body: 'GtmConfigBundleRequest',
+    response: 'GtmEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/deals/{id}/outcome', {
+    tags: ['GTM Router'],
+    summary: 'Record feedback for the current closed deal outcome',
+    body: 'DealOutcomeReturnStrokeRequest',
+    response: 'GtmEnvelope',
+    errors: ['409', '422'],
+  });
+  route('post', '/v1/gtm/capture', {
+    tags: ['GTM Router'],
+    summary: 'Capture lead into GTM router with immutable origin bucket',
+    body: 'GtmCaptureRequest',
+    status: '201',
+    response: 'GtmEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/analytics/origin-buckets', {
+    tags: ['Analytics'],
+    summary: 'Origin-bucket ROI and motion lanes',
+    response: 'AnalyticsEnvelope',
+  });
+  route('get', '/v1/analytics/revival-radar', {
+    tags: ['Analytics'],
+    summary: 'Closed-lost revival timing radar',
+    response: 'AnalyticsEnvelope',
+  });
+  route('post', '/v1/revivals/queue-proposals', {
+    tags: ['GTM Router'],
+    summary: 'Queue closed-lost revival drafts to Today',
+    body: 'QueueProposalsRequest',
+    bodyRequired: false,
+    response: 'AgentProposalEnvelope',
+  });
+  route('get', '/v1/records/{slug}/{id}/gtm-journey', {
+    tags: ['GTM Router'],
+    summary: 'Get account GTM journey, signals, and motion lane',
+    response: 'GtmEnvelope',
+  });
+  route('post', '/v1/records/{slug}/{id}/promote-lane', {
+    tags: ['GTM Router'],
+    summary: 'Promote record motion lane',
+    body: 'PromoteLaneRequest',
+    response: 'GtmEnvelope',
+    errors: ['422'],
+  });
+  route('post', '/v1/gtm/dream', {
+    tags: ['GTM Router'],
+    summary: 'Synthesize or apply GTM Knowledge Dreaming diff',
+    body: 'GtmDreamRequest',
+    bodyRequired: false,
+    response: 'GtmEnvelope',
+  });
+  route('get', '/v1/analytics/threading-gaps', {
+    tags: ['Analytics'],
+    summary: 'Buying committee multi-threading gaps',
+    response: 'AnalyticsEnvelope',
+  });
+  route('post', '/v1/analytics/threading-gaps/queue-proposals', {
+    tags: ['GTM Router'],
+    summary: 'Queue multi-threading drafts to Today',
+    body: 'QueueProposalsRequest',
+    bodyRequired: false,
+    response: 'AgentProposalEnvelope',
+  });
+  route('post', '/v1/gtm/simulate-journey', {
+    tags: ['GTM Router'],
+    summary: 'Run simulated buyer journey test',
+    body: 'GtmSimulateJourneyRequest',
+    bodyRequired: false,
+    status: '201',
+    response: 'GtmEnvelope',
+  });
+  route('post', '/v1/gtm/command-sweep', {
+    tags: ['GTM Router'],
+    summary: 'Run daily GTM command sweep',
+    body: 'GtmCommandSweepRequest',
+    bodyRequired: false,
+    response: 'GtmEnvelope',
+  });
+  route('post', '/v1/clipper/upsert', {
+    tags: ['Extension'],
+    summary: 'Upsert clipped record; a match keeps its stored names',
+    body: 'ClipperUpsertRequest',
+    status: '201',
+    response: 'RecordEnvelope',
+    errors: ['422'],
+  });
+
+  // =========================================================================
+  // RBAC, Admin, Teams, Territories, SSO, SCIM 2.0 & MCP
+  // =========================================================================
+  route('get', '/v1/rbac/policies', {
+    tags: ['Governance & RBAC'],
+    summary: 'List custom human RBAC policies (object access, hidden fields, read-only fields, row scope)',
+    response: 'AdminEnvelope',
+  });
+  route('post', '/v1/rbac/policies', {
+    tags: ['Governance & RBAC'],
+    summary: 'Create or update a custom human RBAC policy (human admin only)',
+    body: 'CustomRolePolicyRequest',
+    status: '201',
+    response: 'AdminEnvelope',
+    errors: ['403', '422'],
+  });
+  route('delete', '/v1/rbac/policies/{slug}', {
+    tags: ['Governance & RBAC'],
+    summary: 'Delete a custom human RBAC policy by slug (human admin only)',
+    response: 'DeleteResultEnvelope',
+    errors: ['403'],
+  });
+  route('get', '/v1/rbac/effective', {
+    tags: ['Governance & RBAC'],
+    summary: 'Inspect the effective merged RBAC policy resolved for the current authenticated actor',
+    response: 'AdminEnvelope',
+  });
+  route('get', '/v1/admin/quotas', {
+    tags: ['Admin'],
+    summary: 'Inspect organization API rate-limit and bulk resource quotas',
+    response: 'AdminEnvelope',
+  });
+  route('put', '/v1/admin/quotas', {
+    tags: ['Admin'],
+    summary: 'Update organization API rate-limit and bulk resource quotas (admin only)',
+    body: 'UpdateQuotasRequest',
+    response: 'AdminEnvelope',
+    errors: ['403', '422'],
+  });
+  route('get', '/v1/admin/teams', {
+    tags: ['Admin'],
+    summary: 'List teams',
+    response: 'AdminEnvelope',
+  });
+  route('post', '/v1/admin/teams', {
+    tags: ['Admin'],
+    summary: 'Save team',
+    body: 'TeamUpsertRequest',
+    status: '201',
+    response: 'AdminEnvelope',
+    errors: ['422'],
+  });
+  route('delete', '/v1/admin/teams/{slug}', {
+    tags: ['Admin'],
+    summary: 'Delete a workspace team by slug',
+    response: 'DeleteResultEnvelope',
+  });
+  route('get', '/v1/admin/territories', {
+    tags: ['Admin'],
+    summary: 'List territory rules',
+    response: 'AdminEnvelope',
+  });
+  route('post', '/v1/admin/territories', {
+    tags: ['Admin'],
+    summary: 'Save territory rule',
+    body: 'TerritoryRuleUpsertRequest',
+    status: '201',
+    response: 'AdminEnvelope',
+    errors: ['422'],
+  });
+  route('delete', '/v1/admin/territories/{slug}', {
+    tags: ['Admin'],
+    summary: 'Delete a territory routing rule by slug',
+    response: 'DeleteResultEnvelope',
+  });
+  route('post', '/v1/admin/territories/evaluate', {
+    tags: ['Admin'],
+    summary: 'Dry-run or commit territory assignment evaluation for a candidate record',
+    body: 'TerritoryEvaluateRequest',
+    response: 'AdminEnvelope',
+    errors: ['422'],
+  });
+  route('get', '/v1/admin/sso', {
+    tags: ['Admin'],
+    summary: 'List SSO providers',
+    response: 'AdminEnvelope',
+  });
+  route('post', '/v1/admin/sso', {
+    tags: ['Admin'],
+    summary: 'Save SSO provider',
+    body: 'SsoProviderUpsertRequest',
+    status: '201',
+    response: 'AdminEnvelope',
+    errors: ['422'],
+  });
+  route('delete', '/v1/admin/sso/{slug}', {
+    tags: ['Admin'],
+    summary: 'Delete an SSO provider configuration by slug',
+    response: 'DeleteResultEnvelope',
+  });
+  route('get', '/v1/admin/scim/tokens', {
+    tags: ['Admin'],
+    summary: 'List SCIM tokens',
+    response: 'AdminEnvelope',
+  });
+  route('post', '/v1/admin/scim/tokens', {
+    tags: ['Admin'],
+    summary: 'Mint SCIM token',
+    body: 'ScimTokenCreateRequest',
+    status: '201',
+    response: 'AdminEnvelope',
+    errors: ['422'],
+  });
+  route('delete', '/v1/admin/scim/tokens/{id}', {
+    tags: ['Admin'],
+    summary: 'Revoke a SCIM bearer provisioning token by ID',
+    response: 'DeleteResultEnvelope',
+  });
+  route('get', '/v1/scim/v2/Users', {
+    tags: ['SCIM'],
+    summary: 'List SCIM users',
+    response: 'ScimListResponse',
+  });
+  route('post', '/v1/scim/v2/Users', {
+    tags: ['SCIM'],
+    summary: 'Upsert SCIM user',
+    body: 'ScimUserUpsertRequest',
+    status: '201',
+    response: 'ScimUserResource',
+    errors: ['422'],
+  });
+  route('patch', '/v1/scim/v2/Users/{id}', {
+    tags: ['SCIM'],
+    summary: 'Apply SCIM 2.0 PatchOp operations to a provisioned user (e.g., deactivate or update roles)',
+    body: 'ScimPatchRequest',
+    response: 'ScimUserResource',
+    errors: ['404', '422'],
+  });
+  route('delete', '/v1/scim/v2/Users/{id}', {
+    tags: ['SCIM'],
+    summary: 'Deprovision and remove a SCIM 2.0 user (204 No Content)',
+    responses: { '204': { description: 'User deprovisioned' } },
+    errors: ['404'],
+  });
+  route('get', '/v1/scim/v2/Groups', {
+    tags: ['SCIM'],
+    summary: 'SCIM 2.0 Groups list mapped to CRM teams',
+    response: 'ScimListResponse',
+  });
+  route('post', '/v1/mcp', {
+    tags: ['MCP'],
+    summary: 'JSON-RPC 2.0 MCP endpoint (94 tools, 6 resources, 4 prompts)',
+    body: 'McpJsonRpcRequest',
+    response: 'McpRpcResponse',
+    errors: ['401', '403'],
+  });
 
   return {
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
       version: '2.7.0',
-      summary: 'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS (95 tables) and Action Ledger approvals.',
+      summary:
+        'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS (95 tables) and Action Ledger approvals.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers:
@@ -48,2358 +4081,15 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       responses: {
         Ok: {
           description: 'OK',
-          content: { 'application/json': { schema: { $ref: '#/components/schemas/OkEnvelope' } } },
+          content: { 'application/json': { schema: schemaRef('OkEnvelope') } },
         },
         Error: {
           description: 'Error',
-          content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } },
+          content: { 'application/json': { schema: schemaRef('ErrorEnvelope') } },
         },
       },
-      schemas: {
-        OkEnvelope: {
-          type: 'object',
-          required: ['ok'],
-          properties: { ok: { type: 'boolean' } },
-          additionalProperties: true,
-        },
-        ErrorEnvelope: {
-          type: 'object',
-          required: ['ok', 'error'],
-          properties: {
-            ok: { type: 'boolean', const: false },
-            error: {
-              type: 'object',
-              required: ['code', 'message'],
-              properties: {
-                code: { type: 'string' },
-                message: { type: 'string' },
-                details: { type: 'object', additionalProperties: true },
-                remediation: { type: 'object', additionalProperties: true },
-              },
-            },
-          },
-        },
-        RecordEnvelope: {
-          type: 'object',
-          required: ['ok'],
-          properties: {
-            ok: { type: 'boolean' },
-            record: { type: 'object', additionalProperties: true },
-            redirectedFrom: { type: ['string', 'null'] },
-          },
-          additionalProperties: true,
-        },
-        ListEnvelope: {
-          type: 'object',
-          required: ['ok'],
-          properties: {
-            ok: { type: 'boolean' },
-            rows: { type: 'array', items: { type: 'object', additionalProperties: true } },
-            nextCursor: { type: ['string', 'null'] },
-          },
-          additionalProperties: true,
-        },
-        MigrationResult: {
-          type: 'object',
-          required: ['ok', 'source', 'dry_run', 'import_batch_id', 'imported', 'conflicts', 'warnings'],
-          properties: {
-            ok: { type: 'boolean' },
-            source: { type: 'string', enum: ['salesforce', 'hubspot', 'folk', 'attio', 'apollo'] },
-            dry_run: { type: 'boolean' },
-            import_batch_id: { type: 'string' },
-            imported: { type: 'object', additionalProperties: { type: 'integer' } },
-            conflicts: { type: 'array', items: { type: 'object', additionalProperties: true } },
-            suppressed_contacts: { type: 'integer' },
-            total_deal_amount_by_currency: { type: 'object', additionalProperties: { type: 'integer' } },
-            warnings: { type: 'array', items: { type: 'string' } },
-          },
-          additionalProperties: true,
-        },
-        WarrantEnvelope: {
-          type: 'object',
-          required: ['ok'],
-          properties: {
-            ok: { type: 'boolean' },
-            mode: { type: 'string', enum: ['local', 'external'] },
-            actionId: { type: 'string' },
-            status: { type: 'string', enum: ['pending', 'approved', 'rejected', 'consumed', 'expired'] },
-            warrant_token: { type: 'string' },
-            expires_at: { type: 'string', format: 'date-time' },
-            warrant: { type: ['object', 'null'], additionalProperties: true },
-            warrants: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          },
-          additionalProperties: true,
-        },
-        ApolloSearchResult: {
-          type: 'object',
-          required: ['ok', 'prospects', 'pagination', 'credits_estimated_to_enrich'],
-          properties: {
-            ok: { type: 'boolean' },
-            prospects: { type: 'array', items: { type: 'object', additionalProperties: true } },
-            pagination: { type: 'object', additionalProperties: true },
-            imported: { type: 'object', additionalProperties: true },
-            credits_estimated_to_enrich: { type: 'integer' },
-          },
-        },
-        ApolloEnrichResult: {
-          type: 'object',
-          required: ['ok', 'confirmation_required'],
-          properties: {
-            ok: { type: 'boolean' },
-            confirmation_required: { type: 'boolean' },
-            estimated_credits: { type: 'integer' },
-            credits_estimated: { type: 'integer' },
-            credits_consumed: { type: 'integer' },
-            enriched: { type: 'integer' },
-            updated: { type: 'integer' },
-            unresolved: { type: 'integer' },
-            duplicates: { type: 'integer' },
-            suppressed: { type: 'integer' },
-            people: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          },
-          additionalProperties: true,
-        },
-        QuoteEnvelope: {
-          type: 'object',
-          required: ['ok'],
-          properties: {
-            ok: { type: 'boolean' },
-            quote: { type: 'object', additionalProperties: true },
-            delivery_status: { type: 'string', enum: ['not_sent', 'simulated', 'queued', 'provider_accepted', 'delivered', 'failed'] },
-            buyer_room_url: { type: ['string', 'null'] },
-            allSigned: { type: 'boolean' },
-            already_accepted: { type: 'boolean' },
-          },
-          additionalProperties: true,
-        },
-        BookingEnvelope: {
-          type: 'object',
-          required: ['ok'],
-          properties: {
-            ok: { type: 'boolean' },
-            portal: { type: 'object', additionalProperties: true },
-            booking: { type: 'object', additionalProperties: true },
-            cadences_paused: { type: 'integer' },
-          },
-          additionalProperties: true,
-        },
-      },
+      schemas: buildComponentSchemas(),
     },
-    paths: {
-      '/healthz': {
-        get: { tags: ['System'], summary: 'Health & AI gateway readiness probe', responses: okResponse('Healthy') },
-      },
-      '/readyz': {
-        get: {
-          tags: ['System'],
-          summary: 'Database readiness probe executing SELECT 1 (200 ready, 503 unavailable)',
-          responses: {
-            ...okResponse('Ready'),
-            '503': { description: 'Database unavailable' },
-          },
-        },
-      },
-      '/llms.txt': {
-        get: {
-          tags: ['Agent Discovery'],
-          summary: 'Root plain-text quick-connect specification alias for /v1/llms.txt',
-          responses: {
-            '200': {
-              description: 'Plain-text llms.txt specification',
-              content: { 'text/plain': { schema: { type: 'string' } } },
-            },
-          },
-        },
-      },
-      '/v1/openapi.json': {
-        get: { tags: ['System'], summary: 'Machine-readable OpenAPI 3.1 specification', responses: okResponse('OpenAPI 3.1 JSON') },
-      },
-      '/v1/docs': {
-        get: {
-          tags: ['System'],
-          summary: 'Self-contained interactive OpenAPI 3.1 API explorer',
-          responses: {
-            '200': {
-              description: 'Interactive HTML API explorer',
-              content: { 'text/html': { schema: { type: 'string' } } },
-            },
-          },
-        },
-      },
-      '/v1/agent-card.json': {
-        get: {
-          tags: ['Agent Discovery'],
-          summary: 'A2A Agent Card with MCP, auth schemes, budget headers, and safety invariants',
-          responses: okResponse('Agent Card JSON'),
-        },
-      },
-      '/v1/llms.txt': {
-        get: {
-          tags: ['Agent Discovery'],
-          summary: 'Plain-text quick-connect spec for autonomous agents',
-          responses: {
-            '200': {
-              description: 'Plain-text llms.txt specification',
-              content: { 'text/plain': { schema: { type: 'string' } } },
-            },
-          },
-        },
-      },
-      '/v1/config': {
-        get: { tags: ['Config'], security: bearerSecurity, summary: 'Fetch latest applied archway.crm.config.v1 revision', responses: okResponse('Latest config revision') },
-        put: {
-          tags: ['Config'],
-          security: bearerSecurity,
-          summary: 'Plan (dryRun=true) or apply an archway.crm.config.v1 config pack',
-          requestBody: jsonBody('Config pack request', { type: 'object' }),
-          responses: okResponse('Config plan or apply result'),
-        },
-      },
-      '/v1/config/export': {
-        get: { tags: ['Config'], security: bearerSecurity, summary: 'Export active archway.crm.config.v1 pack and revision (Estate standard alias)', responses: okResponse('Exported config pack') },
-      },
-      '/v1/config/plan': {
-        post: {
-          tags: ['Config'],
-          security: bearerSecurity,
-          summary: 'Dry-run plan for an archway.crm.config.v1 config pack (Estate standard alias)',
-          requestBody: jsonBody('Config pack plan request', { type: 'object' }),
-          responses: okResponse('Dry-run config plan'),
-        },
-      },
-      '/v1/config/apply': {
-        post: {
-          tags: ['Config'],
-          security: bearerSecurity,
-          summary: 'Apply an archway.crm.config.v1 pack with optional CAS guards',
-          requestBody: jsonBody('Config pack apply request', { type: 'object' }),
-          responses: okResponse('Config apply result'),
-        },
-      },
-      '/v1/today': {
-        get: { tags: ['Workspace'], security: bearerSecurity, summary: 'Calm Today action briefing', responses: okResponse('Today briefing') },
-      },
-      '/v1/metadata': {
-        get: { tags: ['Metadata'], security: bearerSecurity, summary: 'List active objects, fields, pipelines, and relations', responses: okResponse('Metadata registry') },
-      },
-      '/v1/pipelines/{slug}/board': {
-        get: {
-          tags: ['Pipeline'],
-          security: bearerSecurity,
-          summary: 'Fetch pipeline board with Stage-Gate Blueprints and integer-cents totals',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Pipeline board'),
-        },
-      },
-      '/v1/objects/{slug}/records': {
-        post: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'Create a standard or custom object record',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          requestBody: jsonBody('Record payload', { type: 'object' }),
-          responses: { ...jsonResponse('201', 'Created record', 'RecordEnvelope'), ...errRef('409') },
-        },
-      },
-      '/v1/objects/{slug}/records/{id}': {
-        get: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'Fetch a single record by ID (follows X-Merged-Into redirects)',
-          parameters: [
-            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
-          ],
-          responses: okResponse('Record', 'RecordEnvelope'),
-        },
-        patch: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'Update record fields with crm-kernel validation, Stage-Gate Blueprints, and immutable audit diff',
-          parameters: [
-            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
-          ],
-          requestBody: jsonBody('Field patch payload', { type: 'object' }),
-          responses: okResponse('Updated record', 'RecordEnvelope'),
-        },
-        delete: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'Soft-archive a record under FORCE RLS while preserving immutable audit history',
-          parameters: [
-            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
-          ],
-          responses: okResponse('Archived record', 'RecordEnvelope'),
-        },
-      },
-      '/v1/records/links': {
-        post: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'Link two CRM records with an optional Buying Committee role',
-          requestBody: jsonBody('Record link spec', {
-            type: 'object',
-            required: ['relation_slug', 'source_object_slug', 'source_record_id', 'target_object_slug', 'target_record_id'],
-          }),
-          responses: okResponse('Created link'),
-        },
-      },
-      '/v1/records/links/{id}': {
-        delete: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'Remove a record link under FORCE RLS',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-          responses: okResponse('Deleted link'),
-        },
-      },
-      '/v1/objects/{slug}/query': {
-        post: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'Query records with validated crm-kernel Filter AST and keyset pagination',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          requestBody: jsonBody('Filter AST query', { type: 'object' }),
-          responses: okResponse('Query results', 'ListEnvelope'),
-        },
-      },
-      '/v1/objects/{slug}/export.csv': {
-        post: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'Export matching records as RFC 4180 CSV with crm-kernel filtering, RBAC masking, and formula neutralization',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          requestBody: jsonBody('Filtered CSV export', { type: 'object' }),
-          responses: {
-            '200': {
-              description: 'RFC 4180 CSV attachment',
-              content: { 'text/csv': { schema: { type: 'string' } } },
-            },
-          },
-        },
-      },
-      '/v1/objects/{slug}/records/{id}/360': {
-        get: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'Fetch 360 record context (links, quotes, activities, tasks, history, memories, documents)',
-          parameters: [
-            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
-          ],
-          responses: okResponse('Record 360 context'),
-        },
-      },
-      '/v1/objects/{slug}/records/{id}/compose-email': {
-        post: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'Send a 1:1 email directly from Record 360 with consent enforcement and timeline logging',
-          parameters: [
-            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
-          ],
-          requestBody: jsonBody('Email payload', { type: 'object', required: ['to_email', 'subject', 'text'] }),
-          responses: okResponse('Email sent and logged'),
-        },
-      },
-      '/v1/objects/{slug}/records/{id}/documents': {
-        get: {
-          tags: ['Documents'],
-          security: bearerSecurity,
-          summary: 'List deal/account documents (W-9, MSA, SOC 2, Order Forms)',
-          parameters: [
-            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
-          ],
-          responses: okResponse('Document list'),
-        },
-        post: {
-          tags: ['Documents'],
-          security: bearerSecurity,
-          summary: 'Attach a document reference to a record (optionally shared in Buyer Quote Room)',
-          parameters: [
-            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
-          ],
-          requestBody: jsonBody('Document metadata', { type: 'object', required: ['title', 'storage_ref'] }),
-          responses: okResponse('Attached document'),
-        },
-      },
-      '/v1/objects/{slug}/records/{id}/enrich': {
-        post: {
-          tags: ['Agents'],
-          security: bearerSecurity,
-          summary: 'Run waterfall domain + AI firmographic enrichment and persist institutional memory',
-          parameters: [
-            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
-          ],
-          requestBody: jsonBody('Enrichment input', { type: 'object' }),
-          responses: okResponse('Enrichment result'),
-        },
-      },
-      '/v1/search/hybrid': {
-        post: {
-          tags: ['Search'],
-          security: bearerSecurity,
-          summary: 'Tenant-isolated Hybrid Full-Text + Trigram + Memory RRF Search',
-          requestBody: jsonBody('Search query', { type: 'object', required: ['query'] }),
-          responses: okResponse('Ranked RRF hits'),
-        },
-      },
-      '/v1/webhooks': {
-        get: { tags: ['Webhooks'], security: bearerSecurity, summary: 'List outbound signed webhook subscriptions', responses: okResponse('Webhook subscriptions') },
-        post: {
-          tags: ['Webhooks'],
-          security: bearerSecurity,
-          summary: 'Create outbound HMAC-signed webhook subscription (returns signing_secret once)',
-          requestBody: jsonBody('Webhook subscription', { type: 'object', required: ['name', 'target_url'] }),
-          responses: okResponse('Created subscription'),
-        },
-      },
-      '/v1/webhooks/{id}': {
-        patch: {
-          tags: ['Webhooks'],
-          security: bearerSecurity,
-          summary: 'Pause, resume, or update a webhook subscription',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-          responses: okResponse('Updated subscription'),
-        },
-        delete: {
-          tags: ['Webhooks'],
-          security: bearerSecurity,
-          summary: 'Delete a webhook subscription',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-          responses: okResponse('Deleted subscription'),
-        },
-      },
-      '/v1/webhooks/deliveries': {
-        get: { tags: ['Webhooks'], security: bearerSecurity, summary: 'List outbound webhook delivery logs & DLQ', responses: okResponse('Webhook deliveries') },
-      },
-      '/v1/webhooks/deliveries/{id}/replay': {
-        post: {
-          tags: ['Webhooks'],
-          security: bearerSecurity,
-          summary: 'Replay a failed or dead-lettered webhook delivery',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-          responses: okResponse('Replayed delivery'),
-        },
-      },
-      '/v1/webhooks/{id}/test': {
-        post: {
-          tags: ['Webhooks'],
-          security: bearerSecurity,
-          summary: 'Send a live signed test delivery (with native Slack/Discord formatting) to a webhook subscription',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-          responses: okResponse('Test delivery result'),
-        },
-      },
-      '/v1/agents/principals': {
-        get: { tags: ['Agent Governance'], security: bearerSecurity, summary: 'List scoped AI agent principals and Autonomy Ladder readiness', responses: okResponse('Agent principals') },
-        post: {
-          tags: ['Agent Governance'],
-          security: bearerSecurity,
-          summary: 'Mint a scoped agent principal & API key (acrm_ag.<org>.<hex>)',
-          requestBody: jsonBody('Agent principal spec', {
-            type: 'object',
-            required: ['slug', 'display_name'],
-            properties: {
-              allowed_tools: {
-                type: 'array',
-                description: 'Exact MCP tool names allowed (empty = none).',
-                default: [],
-                maxItems: 128,
-                items: { type: 'string', maxLength: 128, pattern: '^[A-Za-z][A-Za-z0-9_.:-]*$' },
-              },
-            },
-          }),
-          responses: okResponse('Created agent principal'),
-        },
-      },
-      '/v1/agents/principals/{id}': {
-        patch: {
-          tags: ['Agent Governance'],
-          security: bearerSecurity,
-          summary: 'Update agent autonomy rung, tool allowlist, hourly budget, or pause/kill status',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-          responses: okResponse('Updated principal'),
-        },
-      },
-      '/v1/agents/kill-switch': {
-        post: {
-          tags: ['Agent Governance'],
-          security: bearerSecurity,
-          summary: 'Org-wide kill switch revoking all active agent principals',
-          responses: okResponse('Kill switch result'),
-        },
-      },
-      '/v1/agents/simulate': {
-        post: {
-          tags: ['Agent Governance'],
-          security: bearerSecurity,
-          summary: 'Zero-write simulation sandbox (stage gates, forecast delta, merge blast radius)',
-          responses: okResponse('Simulation result'),
-        },
-      },
-      '/v1/agent-proposals': {
-        get: {
-          tags: ['Agent Governance'],
-          security: bearerSecurity,
-          summary: 'List pending or decided proposals queued for /today',
-          responses: okResponse('Agent proposals'),
-        },
-        post: {
-          tags: ['Agent Governance'],
-          security: bearerSecurity,
-          summary: 'Queue a human-approval proposal into /today',
-          requestBody: jsonBody('Agent proposal', {
-            type: 'object',
-            required: ['kind', 'object_slug', 'record_id', 'headline', 'rationale'],
-          }),
-          responses: okResponse('Queued proposal'),
-        },
-      },
-      '/v1/agents/leases': {
-        get: {
-          tags: ['Multi-Agent Coordination'],
-          security: bearerSecurity,
-          summary: 'List active unexpired per-record leases held by agents',
-          responses: okResponse('Active leases'),
-        },
-        post: {
-          tags: ['Multi-Agent Coordination'],
-          security: bearerSecurity,
-          summary: 'Claim or renew an exclusive time-bounded record lease',
-          requestBody: jsonBody('Lease claim', {
-            type: 'object',
-            required: ['object_slug', 'record_id', 'purpose'],
-          }),
-          responses: okResponse('Claimed lease'),
-        },
-      },
-      '/v1/agents/leases/release': {
-        post: {
-          tags: ['Multi-Agent Coordination'],
-          security: bearerSecurity,
-          summary: 'Release an active record lease using lease_token or admin privileges',
-          requestBody: jsonBody('Lease release', {
-            type: 'object',
-            required: ['object_slug', 'record_id'],
-          }),
-          responses: okResponse('Released lease'),
-        },
-      },
-      '/v1/agents/runs': {
-        get: {
-          tags: ['Multi-Agent Coordination'],
-          security: bearerSecurity,
-          summary: 'List recent cross-bot runs and handoffs',
-          responses: okResponse('Agent runs'),
-        },
-        post: {
-          tags: ['Multi-Agent Coordination'],
-          security: bearerSecurity,
-          summary: 'Record a cross-bot run or handoff trace (emits crm_agent_handoff SSE and webhook event)',
-          requestBody: jsonBody('Run or handoff trace', {
-            type: 'object',
-            required: ['summary'],
-          }),
-          responses: okResponse('Logged run'),
-        },
-      },
-      '/v1/agents/eval': {
-        post: {
-          tags: ['Agent Governance'],
-          security: bearerSecurity,
-          summary: 'Run deterministic vs live AI shadow-evaluation suite',
-          responses: okResponse('Shadow-eval scorecard'),
-        },
-      },
-      '/v1/forecast': {
-        get: {
-          tags: ['Revenue & CPQ'],
-          security: bearerSecurity,
-          summary: 'Quarterly revenue forecast rollup with quotas and FX',
-          parameters: [
-            { name: 'quarter', in: 'query', schema: { type: 'string', example: '2026-Q4' } },
-            { name: 'currency', in: 'query', schema: { type: 'string', default: 'USD' } },
-          ],
-          responses: okResponse('Forecast rollup'),
-        },
-      },
-      '/v1/forecast/quotas': {
-        put: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Upsert rep/team quarterly quota and manager commit override', responses: okResponse('Saved quota') },
-      },
-      '/v1/analytics/attribution': {
-        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Multi-touch campaign & channel revenue attribution report', responses: okResponse('Attribution breakdown') },
-      },
-      '/v1/analytics/web-funnel': {
-        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Website lead capture, intent signals, attribution, and booking funnel', responses: okResponse('Website funnel analytics') },
-      },
-      '/v1/analytics/renewals': {
-        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'ARR/MRR, expansion pipeline, NRR, and renewal radar', responses: okResponse('Renewal radar analytics') },
-      },
-      '/v1/renewals/queue-proposals': {
-        post: {
-          tags: ['Revenue & CPQ'],
-          security: bearerSecurity,
-          summary: 'Queue deduplicated renewal check-in proposals to /today',
-          requestBody: jsonBody('Renewal queue options', { type: 'object' }),
-          responses: okResponse('Queued renewal proposals'),
-        },
-      },
-      '/v1/workspace/gtm-scoring': {
-        get: { tags: ['Portals & Capture'], security: bearerSecurity, summary: 'Read workspace GTM ICP scoring rules and key buyer pages', responses: okResponse('GTM scoring policy') },
-        put: {
-          tags: ['Portals & Capture'],
-          security: bearerSecurity,
-          summary: 'Update workspace GTM ICP scoring policy (admin only)',
-          requestBody: jsonBody('GTM scoring policy', { type: 'object' }),
-          responses: okResponse('Saved GTM scoring policy'),
-        },
-      },
-      '/v1/workspace/sync-readiness': {
-        get: {
-          tags: ['Portals & Capture'],
-          security: bearerSecurity,
-          summary: 'Workspace live sync readiness summary',
-          responses: okResponse('Workspace sync readiness'),
-        },
-      },
-      '/v1/abm/rooms': {
-        post: {
-          tags: ['Portals & Capture'],
-          security: bearerSecurity,
-          summary: 'Generate a personalized 1:1 ABM Buyer Quote Room',
-          requestBody: jsonBody('ABM room config', { type: 'object' }),
-          responses: okResponse('Generated 1:1 ABM Buyer Room'),
-        },
-      },
-      '/v1/gtm/config/export': {
-        get: {
-          tags: ['Portals & Capture'],
-          security: bearerSecurity,
-          summary: 'Export the full workspace GTM engine (branding, ICP scoring, pipelines, sequences, playbooks, knowledge) as a versioned GitOps JSON bundle with SHA-256 hash',
-          responses: okResponse('Exported GTM config bundle'),
-        },
-      },
-      '/v1/gtm/config/diff': {
-        post: {
-          tags: ['Portals & Capture'],
-          security: bearerSecurity,
-          summary: 'Dry-run diff a proposed archway.gtm.bundle.v1 JSON payload against the live workspace before applying',
-          requestBody: jsonBody('Proposed GTM bundle', { type: 'object' }),
-          responses: okResponse('GTM config diff'),
-        },
-      },
-      '/v1/gtm/config/apply': {
-        post: {
-          tags: ['Portals & Capture'],
-          security: bearerSecurity,
-          summary: 'Idempotently apply a versioned archway.gtm.bundle.v1 JSON bundle (branding, scoring, pipelines, sequences, playbooks, knowledge)',
-          requestBody: jsonBody('GTM bundle to apply', { type: 'object' }),
-          responses: okResponse('Applied GTM config bundle'),
-        },
-      },
-      '/v1/public/estimator/{token}': {
-        get: {
-          tags: ['Portals & Capture'],
-          summary: 'Read public white-label interactive pricing estimator configuration and package catalog',
-          responses: okResponse('Pricing estimator config'),
-        },
-      },
-      '/v1/public/estimator/{token}/submit': {
-        post: {
-          tags: ['Portals & Capture'],
-          summary: 'Submit interactive pricing selections to route lead, create draft Quote + Mutual Action Plan, and return an instant 1:1 Buyer Quote Room URL',
-          requestBody: jsonBody('Pricing estimator submission', { type: 'object' }),
-          responses: okResponse('Generated instant proposal room'),
-        },
-      },
-      '/v1/reports/executive-digest': {
-        post: {
-          tags: ['Revenue & CPQ'],
-          security: bearerSecurity,
-          summary: 'Generate an AI-ready Executive Pipeline Review & Weekly GTM Digest with optional Slack/Discord/webhook dispatch',
-          requestBody: jsonBody('Executive digest options', { type: 'object' }),
-          responses: okResponse('Digest with source_incomplete and incomplete_reason for renewals'),
-        },
-      },
-      '/v1/products': {
-        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'List CPQ product catalog items with volume tiers', responses: okResponse('Products') },
-        post: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Create CPQ product SKU', responses: okResponse('Created product') },
-      },
-      '/v1/price-books': {
-        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'List CPQ price books', responses: okResponse('Price books') },
-        post: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Create CPQ price book', responses: okResponse('Created price book') },
-      },
-      '/v1/quotes/price-preview': {
-        post: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Compute integer-cents CPQ quote pricing with price book, volume tiers, and FX conversion', responses: okResponse('Priced quote preview') },
-      },
-      '/v1/quotes/{quoteId}/issue': {
-        post: {
-          tags: ['Revenue & CPQ'],
-          security: bearerSecurity,
-          summary: 'Issue and send a quote behind Action Ledger approval with separated delivery state',
-          parameters: [{ name: 'quoteId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-          requestBody: jsonBody('Quote issue request', {
-            type: 'object',
-            properties: {
-              recipient_email: { type: 'string', format: 'email' },
-              warrant_token: { type: 'string' },
-            },
-          }),
-          responses: { ...okResponse('Issued quote', 'QuoteEnvelope'), ...errRef('403') },
-        },
-      },
-      '/v1/fx-rates': {
-        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'List org FX conversion rates (integer micros)', responses: okResponse('FX rates') },
-        put: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Upsert FX conversion rate', responses: okResponse('Saved FX rate') },
-      },
-      '/v1/memory': {
-        get: { tags: ['Institutional Memory'], security: bearerSecurity, summary: 'List institutional deal/account memories (objections, concessions, competitors, commitments)', responses: okResponse('Memories') },
-        post: { tags: ['Institutional Memory'], security: bearerSecurity, summary: 'Record an institutional account/deal memory', responses: okResponse('Created memory') },
-      },
-      '/v1/calendars': {
-        get: { tags: ['Scheduling'], security: bearerSecurity, summary: 'List two-way calendar connections and working-hours availability rules', responses: okResponse('Calendar connections') },
-        put: { tags: ['Scheduling'], security: bearerSecurity, summary: 'Upsert calendar connection & working-hours rule', responses: okResponse('Saved calendar connection') },
-      },
-      '/v1/integrations/status': {
-        get: {
-          tags: ['Integrations & OAuth'],
-          security: bearerSecurity,
-          summary: 'Inspect Google Workspace and Microsoft 365 OAuth provider readiness, sealed token bindings, mailboxes (with signed BCC addresses), and calendars',
-          responses: okResponse('Integrations status'),
-        },
-      },
-      '/v1/oauth/{provider}/start': {
-        post: {
-          tags: ['Integrations & OAuth'],
-          security: bearerSecurity,
-          summary: 'Start OAuth 2.0 PKCE authorization flow for Google Workspace or Microsoft 365 mail and calendar',
-          parameters: [{ name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['google', 'microsoft'] } }],
-          requestBody: jsonBody('OAuth start options', { type: 'object' }),
-          responses: okResponse('Authorize URL and PKCE state'),
-        },
-      },
-      '/v1/oauth/{provider}/callback': {
-        get: {
-          tags: ['Integrations & OAuth'],
-          summary: 'OAuth 2.0 PKCE callback verifying HMAC state, sealing encrypted credentials into the vault, and auto-provisioning mailbox and calendar',
-          parameters: [
-            { name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['google', 'microsoft'] } },
-            { name: 'code', in: 'query', required: true, schema: { type: 'string' } },
-            { name: 'state', in: 'query', required: true, schema: { type: 'string' } },
-          ],
-          responses: okResponse('Connected binding'),
-        },
-      },
-      '/v1/oauth/bindings/revoke': {
-        post: {
-          tags: ['Integrations & OAuth'],
-          security: bearerSecurity,
-          summary: 'Revoke a sealed OAuth binding, wipe ciphertext, and pause associated mailboxes and calendars',
-          requestBody: jsonBody('Binding reference', { type: 'object', required: ['binding_ref'] }),
-          responses: okResponse('Revoked binding'),
-        },
-      },
-      '/v1/mailboxes/imap': {
-        post: {
-          tags: ['Integrations & OAuth'],
-          security: bearerSecurity,
-          summary: 'Seal and connect an SSRF-hardened generic IMAP/SMTP/CalDAV mailbox into the AES-256-GCM vault',
-          requestBody: jsonBody('IMAP/SMTP/CalDAV connector config', {
-            type: 'object',
-            required: ['email_address', 'password', 'imap_host', 'imap_port', 'smtp_host', 'smtp_port'],
-          }),
-          responses: okResponse('Sealed IMAP/SMTP mailbox connected'),
-        },
-      },
-      '/v1/mail/inbound/bcc': {
-        post: {
-          tags: ['Integrations & OAuth'],
-          summary: 'HMAC-verified Cloudflare Email Routing webhook for signed bcc+ rep mailbox logging and buyer reply-intent classification',
-          requestBody: jsonBody('Inbound BCC payload', { type: 'object', required: ['bcc_address', 'external_message_id', 'from_email', 'to_emails'] }),
-          responses: okResponse('Ingested BCC message'),
-        },
-      },
-      '/v1/mail/inbound/reply': {
-        post: {
-          tags: ['Integrations & OAuth'],
-          summary: 'HMAC-verified Cloudflare Email Routing webhook for signed reply+ buyer responses, Record 360 timeline logging, and automated opt-out/proposal routing',
-          requestBody: jsonBody('Inbound reply payload', { type: 'object', required: ['reply_address', 'external_message_id', 'from_email', 'to_emails'] }),
-          responses: okResponse('Ingested buyer reply'),
-        },
-      },
-      '/v1/workspace/starter-packs': {
-        get: {
-          tags: ['Workspace'],
-          security: bearerSecurity,
-          summary: 'List curated vertical workspace starter packs (B2B SaaS GTM, Digital Agency & Studio, B2B Wholesale)',
-          responses: okResponse('Starter packs catalog'),
-        },
-      },
-      '/v1/workspace/starter-packs/{packId}/apply': {
-        post: {
-          tags: ['Workspace'],
-          security: bearerSecurity,
-          summary: 'Idempotently install a vertical starter pack (pipeline, ICP knowledge docs, SLA playbook, linked web form + booking scheduler)',
-          responses: okResponse('Applied starter pack'),
-        },
-      },
-      '/v1/workspace/portal-branding': {
-        get: {
-          tags: ['Workspace'],
-          security: bearerSecurity,
-          summary: 'Read workspace white-label portal branding (brand name, logo URL, accent color, support email, footer copy)',
-          responses: okResponse('Portal branding settings'),
-        },
-        put: {
-          tags: ['Workspace'],
-          security: bearerSecurity,
-          summary: 'Update workspace white-label branding applied across Quote Rooms, Web Forms, and Booking Schedulers',
-          requestBody: jsonBody('Portal branding settings', { type: 'object', required: ['brand_name'] }),
-          responses: okResponse('Saved portal branding'),
-        },
-      },
-      '/v1/portals/tokens': {
-        get: {
-          tags: ['Public Portals'],
-          security: bearerSecurity,
-          summary: 'List minted website lead forms, booking links, and quote room tokens',
-          responses: okResponse('Portal tokens'),
-        },
-        post: {
-          tags: ['Public Portals'],
-          security: bearerSecurity,
-          summary: 'Mint a signed, expiring buyer portal URL (quote_room, lead_form, or booking_link)',
-          requestBody: jsonBody('Portal link request', { type: 'object', required: ['kind'] }),
-          responses: okResponse('Minted portal link'),
-        },
-      },
-      '/v1/portals/tokens/{id}': {
-        delete: {
-          tags: ['Public Portals'],
-          security: bearerSecurity,
-          summary: 'Revoke a minted portal token or website lead capture form immediately',
-          responses: okResponse('Revoked portal link'),
-        },
-      },
-      '/v1/public/forms/{token}': {
-        get: {
-          tags: ['Public Portals'],
-          summary: 'Fetch public display configuration for a hosted or embedded website lead form',
-          responses: okResponse('Public lead form config'),
-        },
-      },
-      '/v1/public/forms/{token}/submit': {
-        post: {
-          tags: ['Public Portals'],
-          summary: 'CORS-enabled website form submission with UTM attribution, spam honeypot, optional Turnstile, and deterministic lead routing',
-          requestBody: jsonBody('Lead form submission', { type: 'object', required: ['email', 'first_name'] }),
-          responses: okResponse('Routed inbound website lead'),
-        },
-      },
-      '/v1/public/tracker/{token}/archway.js': {
-        get: {
-          tags: ['Public Portals'],
-          summary: 'Serve the zero-dependency archway.js website and SaaS product intent tracking SDK for a signed portal token',
-          responses: okResponse('JavaScript tracker SDK'),
-        },
-      },
-      '/v1/public/tracker/{token}/events': {
-        post: {
-          tags: ['Public Portals'],
-          summary: 'CORS-enabled website and SaaS product intent event ingestion with real-time buying signal scoring and deduplicated /today outreach proposals',
-          requestBody: jsonBody('Tracker event or batch', { type: 'object' }),
-          responses: okResponse('Accepted intent events'),
-        },
-      },
-      '/v1/public/quotes/{token}/documents': {
-        post: {
-          tags: ['Public Portals'],
-          summary: 'Allow buyers and agency clients to submit signed POs, brand asset links, or security documents directly inside a Deal Room',
-          requestBody: jsonBody('Buyer document submission', { type: 'object', required: ['title', 'url', 'submitted_by_name'] }),
-          responses: okResponse('Shared buyer document'),
-        },
-      },
-      '/v1/public/bookings/{token}': {
-        get: {
-          tags: ['Public Portals'],
-          summary: 'Fetch public booking portal metadata for a signed booking link token',
-          parameters: [{ name: 'token', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: { ...okResponse('Booking portal', 'BookingEnvelope'), ...errRef('401') },
-        },
-        post: {
-          tags: ['Public Portals'],
-          summary: 'Book a meeting slot atomically under GiST overlap exclusion and pause active cadences',
-          parameters: [{ name: 'token', in: 'path', required: true, schema: { type: 'string' } }],
-          requestBody: jsonBody('Booking submission', {
-            type: 'object',
-            required: ['guest_name', 'guest_email', 'slot_start_at'],
-            properties: {
-              guest_name: { type: 'string' },
-              guest_email: { type: 'string', format: 'email' },
-              company_name: { type: 'string' },
-              slot_start_at: { type: 'string', format: 'date-time' },
-              duration_minutes: { type: 'integer' },
-              timezone: { type: 'string' },
-              notes: { type: 'string' },
-            },
-          }),
-          responses: { ...jsonResponse('201', 'Created booking', 'BookingEnvelope'), ...errRef('409') },
-        },
-      },
-      '/v1/public/bookings/{token}/slots': {
-        get: { tags: ['Public Portals'], summary: 'Compute live free-busy meeting slots merging connected Google/M365 calendars and CRM bookings', responses: okResponse('Available slots') },
-      },
-      '/v1/public/quotes/{token}': {
-        get: {
-          tags: ['Public Portals'],
-          summary: 'Fetch signed public Buyer Quote Room payload',
-          parameters: [{ name: 'token', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: { ...okResponse('Public quote room', 'QuoteEnvelope'), ...errRef('401') },
-        },
-      },
-      '/v1/public/quotes/{token}/accept': {
-        post: {
-          tags: ['Public Portals'],
-          summary: 'Idempotently accept and e-sign a quote in the Buyer Quote Room',
-          parameters: [{ name: 'token', in: 'path', required: true, schema: { type: 'string' } }],
-          requestBody: jsonBody('Quote acceptance', {
-            type: 'object',
-            required: ['signer_name', 'signer_email'],
-            properties: {
-              signer_name: { type: 'string' },
-              signer_email: { type: 'string', format: 'email' },
-              signer_title: { type: 'string' },
-              po_number: { type: 'string' },
-              mark_deal_won: { type: 'boolean', default: true },
-            },
-          }),
-          responses: { ...okResponse('Accepted quote', 'QuoteEnvelope'), ...errRef('401') },
-        },
-      },
-      '/v1/public/quotes/{token}/checkout': {
-        post: { tags: ['Public Portals'], summary: 'Initiate pending ACH/card/PO settlement intent after buyer quote e-signature', responses: okResponse('Checkout intent initiated') },
-      },
-      '/v1/import/migrate': {
-        post: {
-          tags: ['Migration'],
-          security: bearerSecurity,
-          summary: 'Import or dry-run migrate companies, people, and deals from Salesforce, HubSpot, Folk, Attio, or Apollo CSVs',
-          requestBody: jsonBody('Migration CSV payload', {
-            type: 'object',
-            required: ['source'],
-            properties: {
-              source: { type: 'string', enum: ['salesforce', 'hubspot', 'folk', 'attio', 'apollo'] },
-              default_pipeline_slug: { type: 'string' },
-              companies_csv: { type: 'string' },
-              people_csv: { type: 'string' },
-              deals_csv: { type: 'string' },
-              dry_run: { type: 'boolean' },
-              number_format: { type: 'string', enum: ['auto', 'us', 'eu'] },
-              confirm_ambiguous_matches: { type: 'boolean' },
-            },
-          }),
-          responses: {
-            ...okResponse('Dry-run migration preview', 'MigrationResult'),
-            ...jsonResponse('201', 'Committed migration result', 'MigrationResult'),
-            ...errRef('422'),
-          },
-        },
-      },
-      '/v1/warrants/pending': {
-        get: {
-          tags: ['Agent Governance'],
-          security: bearerSecurity,
-          summary: 'List standalone local Action Ledger warrants filtered by status',
-          parameters: [
-            { name: 'status', in: 'query', schema: { type: 'string', enum: ['pending', 'approved', 'rejected', 'consumed', 'expired', 'all'], default: 'pending' } },
-            { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 } },
-          ],
-          responses: { ...okResponse('Warrants list', 'WarrantEnvelope'), ...errRef('403') },
-        },
-      },
-      '/v1/warrants/{actionId}': {
-        get: {
-          tags: ['Agent Governance'],
-          security: bearerSecurity,
-          summary: 'Inspect a single standalone local Action Ledger warrant by actionId',
-          parameters: [{ name: 'actionId', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: { ...okResponse('Warrant details', 'WarrantEnvelope'), ...errRef('404') },
-        },
-      },
-      '/v1/warrants/{actionId}/approve': {
-        post: {
-          tags: ['Agent Governance'],
-          security: bearerSecurity,
-          summary: 'Approve a pending standalone warrant and mint a single-use war_local_v1 token',
-          parameters: [{ name: 'actionId', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: { ...okResponse('Approved warrant', 'WarrantEnvelope'), ...errRef('403') },
-        },
-      },
-      '/v1/warrants/{actionId}/reject': {
-        post: {
-          tags: ['Agent Governance'],
-          security: bearerSecurity,
-          summary: 'Reject a pending standalone warrant with optional audit reason',
-          parameters: [{ name: 'actionId', in: 'path', required: true, schema: { type: 'string' } }],
-          requestBody: jsonBody('Rejection reason', { type: 'object', properties: { reason: { type: 'string', maxLength: 500 } } }),
-          responses: { ...okResponse('Rejected warrant', 'WarrantEnvelope'), ...errRef('403') },
-        },
-      },
-      '/v1/commerce/payments/webhook': {
-        post: {
-          tags: ['Revenue & CPQ'],
-          summary: 'HMAC-SHA256 verified server-side Commerce/Stripe/ACH settlement webhook transitioning accepted quotes to paid',
-          responses: okResponse('Payment settlement recorded'),
-        },
-      },
-      '/v1/objects/{slug}/merge': {
-        post: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'Lossless record merge with optional side-by-side winning_fields overrides, link/activity transfer, and tombstone redirect',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          requestBody: jsonBody('Merge request', { type: 'object', required: ['winner_id', 'loser_id'] }),
-          responses: okResponse('Merged record'),
-        },
-      },
-      '/v1/objects/{slug}/duplicates': {
-        get: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'Scan active companies or people for fuzzy and exact duplicate pairs using Rust crm-kernel dedupe scoring',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string', enum: ['company', 'person'] } }],
-          responses: okResponse('Duplicate candidates'),
-        },
-      },
-      '/v1/views': {
-        get: {
-          tags: ['Directory & Views'],
-          security: bearerSecurity,
-          summary: 'List saved Directory views (filters, column layouts, sort specs)',
-          responses: okResponse('Saved views'),
-        },
-        post: {
-          tags: ['Directory & Views'],
-          security: bearerSecurity,
-          summary: 'Create or update a workspace saved view',
-          requestBody: jsonBody('Saved view', { type: 'object', required: ['slug', 'name', 'object_slug'] }),
-          responses: okResponse('Saved view'),
-        },
-      },
-      '/v1/views/{slug}': {
-        delete: {
-          tags: ['Directory & Views'],
-          security: bearerSecurity,
-          summary: 'Delete a saved Directory view',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Deleted view'),
-        },
-      },
-      '/v1/email-templates': {
-        get: {
-          tags: ['Inbox & Sequences'],
-          security: bearerSecurity,
-          summary: 'List reusable email templates with extracted {{variable}} merge tokens',
-          responses: okResponse('Email templates'),
-        },
-        post: {
-          tags: ['Inbox & Sequences'],
-          security: bearerSecurity,
-          summary: 'Create or update a reusable email template',
-          requestBody: jsonBody('Email template', { type: 'object', required: ['slug', 'name', 'subject_template', 'body_template'] }),
-          responses: okResponse('Saved email template'),
-        },
-      },
-      '/v1/email-templates/{slug}': {
-        delete: {
-          tags: ['Inbox & Sequences'],
-          security: bearerSecurity,
-          summary: 'Delete a reusable email template',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Deleted email template'),
-        },
-      },
-      '/v1/inbox/threads': {
-        get: {
-          tags: ['Inbox & Sequences'],
-          security: bearerSecurity,
-          summary: 'List unified inbound and outbound email threads grouped by CRM record',
-          responses: okResponse('Inbox threads'),
-        },
-      },
-      '/v1/objects/{slug}/records/{id}/documents/upload': {
-        post: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'Upload a binary deal-room document (PDF/PNG/JPEG/CSV/DOCX/XLSX up to 5 MiB) into tenant-isolated FORCE RLS blob storage',
-          parameters: [
-            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
-          ],
-          requestBody: jsonBody('Uploaded file', { type: 'object', required: ['title', 'filename', 'content_base64'] }),
-          responses: okResponse('Uploaded document'),
-        },
-      },
-      '/v1/documents/{id}/download': {
-        get: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'Download a tenant-isolated binary deal-room document with SHA-256 ETag and nosniff headers',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Binary file download'),
-        },
-      },
-      '/v1/public/quotes/{token}/documents/{docId}/download': {
-        get: {
-          tags: ['Buyer Portals'],
-          summary: 'Download a buyer-shared deal-room document via a verified signed quote room portal token',
-          parameters: [
-            { name: 'token', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'docId', in: 'path', required: true, schema: { type: 'string' } },
-          ],
-          responses: okResponse('Shared binary deal-room file download'),
-        },
-      },
-      '/v1/rbac/policies': {
-        get: {
-          tags: ['Governance & RBAC'],
-          security: bearerSecurity,
-          summary: 'List custom human RBAC policies (object access, hidden fields, read-only fields, row scope)',
-          responses: okResponse('RBAC policies'),
-        },
-        post: {
-          tags: ['Governance & RBAC'],
-          security: bearerSecurity,
-          summary: 'Create or update a custom human RBAC policy (human admin only)',
-          requestBody: jsonBody('Role policy', { type: 'object', required: ['slug', 'name'] }),
-          responses: okResponse('Saved RBAC policy'),
-        },
-      },
-      '/v1/playbook-rules': {
-        get: {
-          tags: ['Automation'],
-          security: bearerSecurity,
-          summary: 'List declarative When -> If Filter AST -> Do Action automation rules',
-          responses: okResponse('Playbook rules'),
-        },
-        post: {
-          tags: ['Automation'],
-          security: bearerSecurity,
-          summary: 'Create or update a declarative automation rule (human admin only)',
-          requestBody: jsonBody('Playbook rule', { type: 'object', required: ['slug', 'name', 'trigger_event', 'actions_json'] }),
-          responses: okResponse('Saved playbook rule'),
-        },
-      },
-      '/v1/reports/widgets': {
-        get: {
-          tags: ['Analytics'],
-          security: bearerSecurity,
-          summary: 'List saved custom report widgets for /reports',
-          responses: okResponse('Report widgets'),
-        },
-        post: {
-          tags: ['Analytics'],
-          security: bearerSecurity,
-          summary: 'Create or update a saved custom report widget',
-          requestBody: jsonBody('Report widget', { type: 'object', required: ['slug', 'title', 'widget_type', 'object_slug', 'metric'] }),
-          responses: okResponse('Saved report widget'),
-        },
-      },
-      '/v1/reports/widgets/reorder': {
-        put: {
-          tags: ['Analytics'],
-          security: bearerSecurity,
-          summary: 'Persist shared display_order for custom report widgets on a dashboard tab',
-          requestBody: jsonBody('Widget order', { type: 'object', required: ['slugs'] }),
-          responses: okResponse('Reordered report widgets'),
-        },
-      },
-      '/v1/analytics/query': {
-        post: {
-          tags: ['Analytics'],
-          security: bearerSecurity,
-          summary: 'Run a bounded zero-raw-SQL crm-kernel aggregate query over standard or custom objects under FORCE RLS and RBAC',
-          requestBody: jsonBody('Custom analytics query', { type: 'object', required: ['object_slug', 'metric'] }),
-          responses: okResponse('Analytics aggregate result'),
-        },
-      },
-      '/v1/deals/{id}/milestones': {
-        get: { tags: ['Buyer Portals'], security: bearerSecurity, summary: 'List Mutual Action Plan milestones for a deal room', responses: okResponse('Milestones') },
-        post: { tags: ['Buyer Portals'], security: bearerSecurity, summary: 'Create or update a Mutual Action Plan milestone', requestBody: jsonBody('Milestone', { type: 'object', required: ['title'] }), responses: okResponse('Saved milestone') },
-      },
-      '/v1/deals/{id}/comments': {
-        get: { tags: ['Buyer Portals'], security: bearerSecurity, summary: 'List Buyer Deal Room 2.0 Q&A comments', responses: okResponse('Deal room comments') },
-        post: { tags: ['Buyer Portals'], security: bearerSecurity, summary: 'Post a seller reply to Buyer Deal Room 2.0 Q&A thread', requestBody: jsonBody('Comment', { type: 'object', required: ['body_text'] }), responses: okResponse('Posted comment') },
-      },
-      '/v1/quotes/{id}/signers': {
-        get: { tags: ['Buyer Portals'], security: bearerSecurity, summary: 'List sequential multi-signer approval chain on a quote', responses: okResponse('Quote signers') },
-        put: { tags: ['Buyer Portals'], security: bearerSecurity, summary: 'Configure sequential Legal / Finance / Executive e-sign chain on a quote', requestBody: jsonBody('Signers', { type: 'object', required: ['signers'] }), responses: okResponse('Updated quote signers') },
-      },
-      '/v1/public/quotes/{token}/comments': {
-        post: { tags: ['Buyer Portals'], summary: 'Post a live buyer Q&A comment from Buyer Deal Room 2.0 directly into Team Inbox (/inbox)', requestBody: jsonBody('Buyer comment', { type: 'object', required: ['author_name', 'body_text'] }), responses: okResponse('Posted buyer comment') },
-      },
-      '/v1/public/quotes/{token}/milestones/{milestoneId}': {
-        post: { tags: ['Buyer Portals'], summary: 'Toggle a buyer-owned or joint Mutual Action Plan milestone from Buyer Deal Room 2.0 (seller-owned milestones rejected 403)', requestBody: jsonBody('Status update', { type: 'object', required: ['status'] }), responses: okResponse('Updated milestone') },
-      },
-      '/v1/estate/signals': {
-        get: { tags: ['Estate & Analytics'], security: bearerSecurity, summary: 'Aggregate live Archway Estate revenue graph signals (Commerce GMV, Subscription MRR, Helpdesk P1 upsell guard, Campaign touches)', responses: okResponse('Estate revenue signals') },
-      },
-      '/v1/agents/eval/runs': {
-        get: { tags: ['Governance & RBAC'], security: bearerSecurity, summary: 'List recorded agent shadow-eval and promotion gate runs', responses: okResponse('Eval runs') },
-        post: { tags: ['Governance & RBAC'], security: bearerSecurity, summary: 'Execute and persist an agent shadow-eval run enforcing 100% opt-out safety and >=1 opt-out test case', requestBody: jsonBody('Eval run', { type: 'object', required: ['agent_slug'] }), responses: okResponse('Recorded eval run') },
-      },
-      '/v1/autopilot/pricing-objection': {
-        post: { tags: ['Autopilot & AI'], security: bearerSecurity, summary: 'Run closed-loop Deal Desk Pricing Objection Autopilot respecting policy ceilings and /today approval gates', requestBody: jsonBody('Pricing objection', { type: 'object', required: ['deal_id', 'buyer_email', 'requested_discount_bps'] }), responses: okResponse('Autopilot result') },
-      },
-      '/v1/autopilot/stale-deal-rescue': {
-        post: { tags: ['Autopilot & AI'], security: bearerSecurity, summary: 'Run Stale Deal Rescue Autopilot with zero-lag opt-out compliance enforcement', requestBody: jsonBody('Stale deal', { type: 'object', required: ['deal_id'] }), responses: okResponse('Autopilot result') },
-      },
-      '/v1/webhooks/transcripts/{provider}': {
-        post: { tags: ['Autopilot & AI'], security: bearerSecurity, summary: 'Ingest Granola, Fireflies, Zoom, Google Meet, or Recall.ai call transcript, extract verbatim MEDDPICC memories, and queue Stage-Gate auto-fill diffs', requestBody: jsonBody('Transcript payload', { type: 'object', required: ['deal_id'] }), responses: okResponse('Processed transcript') },
-      },
-      '/v1/webhooks/transcripts/config': {
-        get: { tags: ['Autopilot & AI'], security: bearerSecurity, summary: 'List per-org direct public transcript webhook URLs and HMAC signing configuration across all 5 providers', responses: okResponse('Transcript webhook config') },
-      },
-      '/v1/public/webhooks/transcripts/{orgId}/{provider}': {
-        post: {
-          tags: ['Autopilot & AI'],
-          summary: 'Direct zero-middleware public per-org HMAC-verified call transcript webhook with automatic attendee-email and company-domain open-deal matching',
-          parameters: [
-            { name: 'orgId', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['granola', 'fireflies', 'zoom', 'google_meet', 'recall_ai'] } },
-          ],
-          responses: okResponse('Matched deal or queued review card'),
-        },
-      },
-      '/v1/notifications': {
-        get: { tags: ['Collaboration'], security: bearerSecurity, summary: 'List rep notifications (@mentions, buyer Deal Room Q&A, quote signatures, transcript review cards) with unread count', responses: okResponse('Notifications') },
-      },
-      '/v1/notifications/read': {
-        post: { tags: ['Collaboration'], security: bearerSecurity, summary: 'Mark specific notification IDs or all unread notifications as read', requestBody: jsonBody('Mark read request', { type: 'object' }), responses: okResponse('Updated count') },
-      },
-      '/v1/sequence-templates': {
-        get: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'List reusable multi-step sequence templates with live enrollment and reply-rate metrics', responses: okResponse('Sequence templates') },
-        post: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'Create or update a reusable multi-step sequence template (1 to 10 steps)', requestBody: jsonBody('Sequence template', {
-          type: 'object', required: ['slug', 'name', 'steps'], properties: { slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' } },
-        }), responses: okResponse('Saved sequence template') },
-      },
-      '/v1/sequence-templates/{slug}': {
-        delete: {
-          tags: ['Inbox & Sequences'],
-          security: bearerSecurity,
-          summary: 'Delete a reusable multi-step sequence template by slug',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Deleted sequence template'),
-        },
-      },
-      '/v1/cadences/{id}/pause': {
-        post: {
-          tags: ['Inbox & Sequences'],
-          security: bearerSecurity,
-          summary: 'Pause an active enrolled sequence run',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Paused cadence run'),
-        },
-      },
-      '/v1/cadences/{id}/resume': {
-        post: {
-          tags: ['Inbox & Sequences'],
-          security: bearerSecurity,
-          summary: 'Resume a paused sequence run immediately when overdue',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Resumed cadence run'),
-        },
-      },
-      '/v1/cadences/{id}/cancel': {
-        post: {
-          tags: ['Inbox & Sequences'],
-          security: bearerSecurity,
-          summary: 'Cancel an active or paused sequence run permanently',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Cancelled cadence run'),
-        },
-      },
-      '/v1/workers/status': {
-        get: {
-          tags: ['System'],
-          security: bearerSecurity,
-          summary: 'Inspect the latest per-org durable worker heartbeat and registered workflow specs',
-          responses: okResponse('Worker status'),
-        },
-      },
-      '/v1/agent/ask': {
-        post: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Run the grounded Ask & Act Revenue Agent across live CRM data with verified citations and proposed actions',
-          responses: okResponse('Grounded Ask session'),
-        },
-      },
-      '/v1/agent/ask/execute': {
-        post: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Execute or queue in Autopilot an approved proposed action from a saved Ask session',
-          responses: okResponse('Executed Ask action receipt'),
-        },
-      },
-      '/v1/agent/ask/history': {
-        get: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'List recent grounded Ask & Act sessions for the current actor (or org for admins)',
-          responses: okResponse('Ask history'),
-        },
-      },
-      '/v1/capture/suggestions': {
-        get: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'List zero-entry auto-captured contact and company suggestions from synced emails, bookings, and transcripts',
-          responses: okResponse('Capture suggestions'),
-        },
-      },
-      '/v1/capture/scan': {
-        post: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Scan recent synced activity for uncaptured external contacts and companies',
-          responses: okResponse('Capture scan summary'),
-        },
-      },
-      '/v1/capture/suggestions/accept-batch': {
-        post: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Accept multiple high-confidence auto-capture suggestions atomically',
-          responses: okResponse('Batch capture acceptance'),
-        },
-      },
-      '/v1/capture/suggestions/{id}/accept': {
-        post: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Accept an auto-capture suggestion, creating or enriching company and contact records atomically',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Accepted capture suggestion'),
-        },
-      },
-      '/v1/capture/suggestions/{id}/dismiss': {
-        post: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Dismiss an auto-capture suggestion permanently so future scans do not resurrect it',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Dismissed capture suggestion'),
-        },
-      },
-      '/v1/inbox/threads/{threadKey}/state': {
-        patch: {
-          tags: ['Inbox & Sequences'],
-          security: bearerSecurity,
-          summary: 'Assign, snooze, close, reopen, tag, or reprioritize a shared inbox thread',
-          parameters: [{ name: 'threadKey', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Updated inbox thread state'),
-        },
-      },
-      '/v1/inbox/threads/{threadKey}/notes': {
-        get: {
-          tags: ['Inbox & Sequences'],
-          security: bearerSecurity,
-          summary: 'List private internal team notes on an inbox thread',
-          parameters: [{ name: 'threadKey', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Internal team notes'),
-        },
-        post: {
-          tags: ['Inbox & Sequences'],
-          security: bearerSecurity,
-          summary: 'Post a private internal team note with @mentions on an inbox thread',
-          parameters: [{ name: 'threadKey', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Created internal note'),
-        },
-      },
-      '/v1/inbox/threads/{threadKey}/copilot-draft': {
-        post: {
-          tags: ['Inbox & Sequences'],
-          security: bearerSecurity,
-          summary: 'Draft a context-grounded buyer reply using Inbox AI Copilot without leaking internal team notes',
-          parameters: [{ name: 'threadKey', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Inbox Copilot draft'),
-        },
-      },
-      '/v1/llms-full.txt': {
-        get: {
-          tags: ['System'],
-          summary: 'Single-file Markdown API, MCP, SDK, and agent specification for coding agents',
-          responses: okResponse('Full LLMs text reference'),
-        },
-      },
-      '/v1/filesystem': {
-        get: {
-          tags: ['Knowledge & Skills'],
-          security: bearerSecurity,
-          summary: 'List or search Knowledge and Skills virtual filesystem (Dual-Mode archway-kb bridge or standalone)',
-          responses: okResponse('Filesystem entries'),
-        },
-      },
-      '/v1/filesystem/{path}': {
-        get: {
-          tags: ['Knowledge & Skills'],
-          security: bearerSecurity,
-          summary: 'Read a Knowledge or Skills Markdown file by virtual path',
-          parameters: [{ name: 'path', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Filesystem file'),
-        },
-        put: {
-          tags: ['Knowledge & Skills'],
-          security: bearerSecurity,
-          summary: 'Create or update a standalone Knowledge or Skills Markdown file',
-          parameters: [{ name: 'path', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Saved file'),
-        },
-        delete: {
-          tags: ['Knowledge & Skills'],
-          security: bearerSecurity,
-          summary: 'Delete a non-system Knowledge or Skills file',
-          parameters: [{ name: 'path', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Deleted file'),
-        },
-      },
-      '/v1/kb/propose': {
-        post: {
-          tags: ['Knowledge & Skills'],
-          security: bearerSecurity,
-          summary: 'Submit a governed kb_propose_update draft to archway-kb (or standalone fallback) with Action Ledger decline codes',
-          responses: okResponse('KB proposal receipt'),
-        },
-      },
-      '/v1/agent/memory': {
-        get: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'List private per-user cross-chat agent preferences and corrections',
-          responses: okResponse('User agent memories'),
-        },
-        post: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Save a private per-user cross-chat agent preference or correction',
-          responses: okResponse('Created user memory'),
-        },
-      },
-      '/v1/agent/memory/{id}': {
-        delete: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Forget a private per-user cross-chat agent memory',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Deleted user memory'),
-        },
-      },
-      '/v1/governance/policies': {
-        get: {
-          tags: ['Governance'],
-          security: bearerSecurity,
-          summary: 'Read the three-channel workspace governance policy matrix (in_app, agents, api)',
-          responses: okResponse('Workspace channel policy'),
-        },
-        put: {
-          tags: ['Governance'],
-          security: bearerSecurity,
-          summary: 'Update the three-channel workspace governance policy matrix',
-          responses: okResponse('Updated channel policy'),
-        },
-      },
-      '/v1/governance/bootstrap': {
-        get: {
-          tags: ['Governance'],
-          security: bearerSecurity,
-          summary: 'Fetch principals, webhooks, deliveries, playbooks, leases, runs, integrations, worker health, policies, connectors, deleted items, transcript config, and eval runs in one request',
-          responses: okResponse('Governance bootstrap snapshot'),
-        },
-      },
-      '/v1/inbox/bootstrap': {
-        get: {
-          tags: ['Inbox'],
-          security: bearerSecurity,
-          summary: 'Fetch inbox threads, email templates, cadences, mailboxes, people, deals, and sequence templates in one request',
-          responses: okResponse('Inbox bootstrap snapshot'),
-        },
-      },
-      '/v1/catalog/bootstrap': {
-        get: {
-          tags: ['Catalog'],
-          security: bearerSecurity,
-          summary: 'Fetch products, price books, FX rates, and calendars in one request',
-          responses: okResponse('Catalog bootstrap snapshot'),
-        },
-      },
-      '/v1/reports/bootstrap': {
-        get: {
-          tags: ['Analytics'],
-          security: bearerSecurity,
-          summary: 'Fetch revenue measures, pipeline board, quarterly forecast, multi-touch attribution, report widgets with pre-evaluated analytics, and object metadata in one request',
-          responses: okResponse('Reports bootstrap snapshot'),
-        },
-      },
-      '/v1/agent/settings': {
-        get: {
-          tags: ['Governance'],
-          security: bearerSecurity,
-          summary: 'Read personal agent autonomy settings (ask every time vs auto-run)',
-          responses: okResponse('Personal agent settings'),
-        },
-        put: {
-          tags: ['Governance'],
-          security: bearerSecurity,
-          summary: 'Update personal agent autonomy settings while preserving mandatory delete confirmation',
-          responses: okResponse('Updated agent settings'),
-        },
-      },
-      '/v1/deleted-items': {
-        get: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'List soft-deleted companies, contacts, deals, and custom records available for restore',
-          responses: okResponse('Deleted items'),
-        },
-      },
-      '/v1/objects/{slug}/records/{id}/restore': {
-        post: {
-          tags: ['Records'],
-          security: bearerSecurity,
-          summary: 'Restore a soft-deleted CRM record back to active state',
-          parameters: [
-            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
-          ],
-          responses: okResponse('Restored record'),
-        },
-      },
-      '/v1/capture/policy': {
-        get: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Read mailbox auto-capture mode and plain-English exclusion categories',
-          responses: okResponse('Capture policy'),
-        },
-        put: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Update mailbox auto-capture mode and exclusion categories',
-          responses: okResponse('Updated capture policy'),
-        },
-      },
-      '/v1/capture/exclusions': {
-        get: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'List reversibly quarantined emails and meetings excluded by capture rules',
-          responses: okResponse('Quarantined activities'),
-        },
-      },
-      '/v1/capture/exclusions/{id}/restore': {
-        post: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Restore a quarantined activity back into the CRM',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Restored activity'),
-        },
-      },
-      '/v1/connectors/mcp': {
-        get: {
-          tags: ['Connectors'],
-          security: bearerSecurity,
-          summary: 'List registered outbound MCP client connectors',
-          responses: okResponse('MCP connectors'),
-        },
-        post: {
-          tags: ['Connectors'],
-          security: bearerSecurity,
-          summary: 'Register or update an outbound MCP client connector with sealed credential refs',
-          responses: okResponse('Saved MCP connector'),
-        },
-      },
-      '/v1/connectors/mcp/{slug}': {
-        delete: {
-          tags: ['Connectors'],
-          security: bearerSecurity,
-          summary: 'Remove an outbound MCP client connector',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Deleted connector'),
-        },
-      },
-      '/v1/connectors/mcp/{slug}/discover': {
-        post: {
-          tags: ['Connectors'],
-          security: bearerSecurity,
-          summary: 'Discover remote tools from an SSRF-verified outbound MCP server',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Discovered tools'),
-        },
-      },
-      '/v1/connectors/mcp/{slug}/invoke': {
-        post: {
-          tags: ['Connectors'],
-          security: bearerSecurity,
-          summary: 'Invoke a tool on a registered outbound MCP connector under SSRF and Action Ledger guards',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Connector tool result'),
-        },
-      },
-      '/v1/validation-rules': {
-        get: {
-          tags: ['Data Model'],
-          security: bearerSecurity,
-          summary: 'List cross-record validation rules',
-          responses: okResponse('Validation rules'),
-        },
-        post: {
-          tags: ['Data Model'],
-          security: bearerSecurity,
-          summary: 'Create or update a cross-record validation rule',
-          responses: okResponse('Saved validation rule'),
-        },
-      },
-      '/v1/validation-rules/{id}': {
-        delete: {
-          tags: ['Data Model'],
-          security: bearerSecurity,
-          summary: 'Delete a cross-record validation rule by ID',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Deleted rule'),
-        },
-      },
-      '/v1/formula-fields': {
-        get: {
-          tags: ['Data Model'],
-          security: bearerSecurity,
-          summary: 'List computed formula and rollup field definitions',
-          responses: okResponse('Formula fields'),
-        },
-        post: {
-          tags: ['Data Model'],
-          security: bearerSecurity,
-          summary: 'Create or update a safe computed formula or rollup field',
-          responses: okResponse('Saved formula field'),
-        },
-      },
-      '/v1/formula-fields/{id}': {
-        delete: {
-          tags: ['Data Model'],
-          security: bearerSecurity,
-          summary: 'Delete a formula field by ID',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Deleted formula field'),
-        },
-      },
-      '/v1/meetings/prep': {
-        get: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'List saved autonomous CRM-first Meeting Prep briefs',
-          responses: okResponse('Meeting preps'),
-        },
-        post: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Generate an autonomous CRM-first Meeting Prep brief combining CRM records, KB/Skills, and prior corrections',
-          responses: okResponse('Generated meeting prep'),
-        },
-      },
-      '/v1/meetings/prep/{id}/correction': {
-        patch: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Save a rep correction on a Meeting Prep brief so future briefs incorporate it',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Saved correction'),
-        },
-      },
-      '/v1/playbooks/runs/{id}/release': {
-        post: {
-          tags: ['Playbooks'],
-          security: bearerSecurity,
-          summary: 'Release a held durable playbook run back to queued execution',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Released playbook run'),
-        },
-      },
-      '/v1/playbooks/runs/{id}/dismiss': {
-        post: {
-          tags: ['Playbooks'],
-          security: bearerSecurity,
-          summary: 'Dismiss a held durable playbook run permanently',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Dismissed playbook run'),
-        },
-      },
-      '/v1/playbooks/runs/{id}/retry': {
-        post: {
-          tags: ['Playbooks'],
-          security: bearerSecurity,
-          summary: 'Retry a failed durable playbook run from its last checkpointed step',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Retried playbook run'),
-        },
-      },
-      '/v1/ask/bootstrap': {
-        get: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: '1-RTT bootstrap for the full-screen Ask & Act workspace (threads, active turns, backfill jobs, embedding stats)',
-          responses: okResponse('Ask workspace bootstrap'),
-        },
-      },
-      '/v1/agent/ask/threads': {
-        get: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'List actor-scoped multi-turn Ask & Act threads',
-          responses: okResponse('Ask threads'),
-        },
-      },
-      '/v1/agent/ask/threads/{threadId}': {
-        get: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Fetch an Ask & Act thread with all multi-turn messages, tool traces, and rich artifacts',
-          parameters: [{ name: 'threadId', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Ask thread turns'),
-        },
-        delete: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Delete an actor-scoped Ask & Act thread',
-          parameters: [{ name: 'threadId', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Deleted thread'),
-        },
-      },
-      '/v1/agent/ask/v2': {
-        post: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Multi-turn Ask & Act with dynamic tool calling, inline tables/charts, schema proposals, and governed actions',
-          responses: okResponse('Ask v2 response'),
-        },
-      },
-      '/v1/agent/ask/stream': {
-        post: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'SSE streaming Ask & Act endpoint emitting status, tool_call, delta, artifact, schema_proposal, proposal, and done events',
-          responses: okResponse('SSE stream'),
-        },
-      },
-      '/v1/agent/ask/apply-schema': {
-        post: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Apply a chat-proposed custom field to workspace schema config and optionally launch batch AI backfill',
-          responses: okResponse('Applied schema field'),
-        },
-      },
-      '/v1/agents/backfill-jobs': {
-        get: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'List governed batch AI field backfill jobs',
-          responses: okResponse('Backfill jobs'),
-        },
-      },
-      '/v1/agents/backfill-field': {
-        post: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Run a governed batch AI custom field backfill job across emails, transcripts, and memories',
-          responses: okResponse('Created backfill job'),
-        },
-      },
-      '/v1/agents/backfill-jobs/{id}/apply': {
-        post: {
-          tags: ['AI & Agents'],
-          security: bearerSecurity,
-          summary: 'Apply approved proposals from a batch AI field backfill job',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Applied backfill job'),
-        },
-      },
-      '/v1/search/embeddings/stats': {
-        get: {
-          tags: ['Search'],
-          security: bearerSecurity,
-          summary: 'Inspect dense semantic embedding index coverage and model metadata',
-          responses: okResponse('Embedding stats'),
-        },
-      },
-      '/v1/search/embeddings/reindex': {
-        post: {
-          tags: ['Search'],
-          security: bearerSecurity,
-          summary: 'Reindex org records, emails, transcripts, notes, and workspace files into dense semantic embeddings',
-          responses: okResponse('Reindex summary'),
-        },
-      },
-      '/v1/search/semantic': {
-        post: {
-          tags: ['Search'],
-          security: bearerSecurity,
-          summary: 'Query dense semantic embeddings across CRM conversations and records using SQL cosine similarity',
-          responses: okResponse('Semantic hits'),
-        },
-      },
-      '/v1/integrations/slack': {
-        get: {
-          tags: ['Integrations'],
-          security: bearerSecurity,
-          summary: 'Get Slack connector configuration and recent Block Kit deliveries',
-          responses: okResponse('Slack status'),
-        },
-        put: {
-          tags: ['Integrations'],
-          security: bearerSecurity,
-          summary: 'Configure native Slack bot, channels, and signing secret ref',
-          responses: okResponse('Updated Slack config'),
-        },
-        delete: {
-          tags: ['Integrations'],
-          security: bearerSecurity,
-          summary: 'Disconnect native Slack integration',
-          responses: okResponse('Deleted Slack config'),
-        },
-      },
-      '/v1/integrations/slack/notify': {
-        post: {
-          tags: ['Integrations'],
-          security: bearerSecurity,
-          summary: 'Dispatch a Slack Deal Alert or interactive Action Ledger Approval card',
-          responses: okResponse('Slack delivery'),
-        },
-      },
-      '/v1/integrations/slack/meeting-prep/{prepId}/send': {
-        post: {
-          tags: ['Integrations'],
-          security: bearerSecurity,
-          summary: 'Send a Meeting Prep brief Block Kit message to Slack',
-          parameters: [{ name: 'prepId', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Sent Meeting Prep'),
-        },
-      },
-      '/v1/public/slack/interactions/{orgId}': {
-        post: {
-          tags: ['Integrations'],
-          summary: 'HMAC-SHA256 verified Slack interactive Block Kit callback for Action Ledger approvals',
-          parameters: [{ name: 'orgId', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Interaction acknowledged'),
-        },
-      },
-      '/v1/enrichment/policy': {
-        get: {
-          tags: ['Enrichment'],
-          security: bearerSecurity,
-          summary: 'Get always-on enrichment waterfall policy and commercial provider order',
-          responses: okResponse('Enrichment policy'),
-        },
-        put: {
-          tags: ['Enrichment'],
-          security: bearerSecurity,
-          summary: 'Update always-on enrichment policy and Apollo/PDL/Clearbit/Webhook provider waterfall',
-          responses: okResponse('Updated enrichment policy'),
-        },
-      },
-      '/v1/enrichment/apollo/search': {
-        post: {
-          tags: ['Enrichment'],
-          security: bearerSecurity,
-          summary: 'Search prospects via BYO Apollo People Search and optionally persist email-less prospects by apollo_id',
-          requestBody: jsonBody('Apollo prospect search filters', {
-            type: 'object',
-            properties: {
-              q_keywords: { type: 'string' },
-              person_titles: { type: 'array', items: { type: 'string' } },
-              q_organization_domains: { type: 'array', items: { type: 'string' } },
-              page: { type: 'integer', default: 1 },
-              per_page: { type: 'integer', default: 20 },
-              import_to_crm: { type: 'boolean', default: false },
-              selected_apollo_ids: { type: 'array', items: { type: 'string' } },
-            },
-          }),
-          responses: { ...okResponse('Apollo prospect search results', 'ApolloSearchResult'), ...errRef('422') },
-        },
-      },
-      '/v1/enrichment/apollo/enrich': {
-        post: {
-          tags: ['Enrichment'],
-          security: bearerSecurity,
-          summary: 'Estimate credits with confirmation gate and run Apollo People Enrichment (/people/match or /people/bulk_match)',
-          requestBody: jsonBody('Apollo enrichment targets', {
-            type: 'object',
-            properties: {
-              person_ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
-              apollo_ids: { type: 'array', items: { type: 'string' } },
-              reveal_personal_emails: { type: 'boolean', default: false },
-              reveal_phone_number: { type: 'boolean', default: false },
-              confirm_credit_spend: { type: 'boolean', default: false },
-            },
-          }),
-          responses: { ...okResponse('Credit confirmation preview or enrichment outcomes', 'ApolloEnrichResult'), ...errRef('422') },
-        },
-      },
-      '/v1/objects/{slug}/enrich-batch': {
-        post: {
-          tags: ['Enrichment'],
-          security: bearerSecurity,
-          summary: 'Run policy-ordered commercial + live web/DNS enrichment across a batch of records',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Batch enrichment results'),
-        },
-      },
-      '/v1/intelligence/relationships': {
-        get: {
-          tags: ['Intelligence'],
-          security: bearerSecurity,
-          summary: 'List computed relationship strength scores and warm-intro team graphs',
-          responses: okResponse('Relationship scores'),
-        },
-      },
-      '/v1/intelligence/relationships/recompute': {
-        post: {
-          tags: ['Intelligence'],
-          security: bearerSecurity,
-          summary: 'Recompute live relationship strength, reply velocity, and warm-intro team graphs across org accounts',
-          responses: okResponse('Recomputed relationships'),
-        },
-      },
-      '/v1/layouts/{objectSlug}': {
-        get: {
-          tags: ['Workspace'],
-          security: bearerSecurity,
-          summary: 'Get customizable Record 360 layout sections for an object',
-          parameters: [{ name: 'objectSlug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Record layout'),
-        },
-        put: {
-          tags: ['Workspace'],
-          security: bearerSecurity,
-          summary: 'Save customizable Record 360 layout sections for an object',
-          parameters: [{ name: 'objectSlug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Saved record layout'),
-        },
-      },
-      '/v1/views/{slug}/columns': {
-        put: {
-          tags: ['Workspace'],
-          security: bearerSecurity,
-          summary: 'Persist spreadsheet column order, widths, pinned state, and joined parent columns on a saved view',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Saved view columns'),
-        },
-      },
-      '/v1/reports/dashboards': {
-        get: {
-          tags: ['Analytics'],
-          security: bearerSecurity,
-          summary: 'List multi-tab custom report dashboards and digest schedules',
-          responses: okResponse('Dashboards'),
-        },
-        post: {
-          tags: ['Analytics'],
-          security: bearerSecurity,
-          summary: 'Create or update a custom report dashboard tab',
-          responses: okResponse('Saved dashboard'),
-        },
-      },
-      '/v1/reports/dashboards/{slug}/preview-digest': {
-        get: {
-          tags: ['Analytics'],
-          security: bearerSecurity,
-          summary: 'Preview a dashboard digest without delivery',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Digest preview'),
-        },
-      },
-      '/v1/reports/dashboards/{slug}/send-digest': {
-        post: {
-          tags: ['Analytics'],
-          security: bearerSecurity,
-          summary: 'Dispatch a report dashboard digest summary to Slack or configured channel',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Digest sent'),
-        },
-      },
-      '/v1/mailboxes/{id}/limits': {
-        patch: {
-          tags: ['Mail'],
-          security: bearerSecurity,
-          summary: 'Configure per-mailbox hourly/daily send limits and opt-in open/click tracking',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Updated mailbox limits'),
-        },
-      },
-      '/v1/email-tracking/stats': {
-        get: {
-          tags: ['Mail'],
-          security: bearerSecurity,
-          summary: 'Get sequence A/B variant open, click, reply, and bounce engagement statistics',
-          responses: okResponse('Email tracking stats'),
-        },
-      },
-      '/v1/public/track/open/{token}': {
-        get: {
-          tags: ['Mail'],
-          summary: 'HMAC-signed opt-in email open tracking pixel (1x1 transparent GIF)',
-          parameters: [{ name: 'token', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('1x1 GIF'),
-        },
-      },
-      '/v1/public/track/click/{token}': {
-        get: {
-          tags: ['Mail'],
-          summary: 'HMAC-signed SSRF-safe email link click redirect tracker',
-          parameters: [{ name: 'token', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('302 Redirect'),
-        },
-      },
-      '/v1/clipper/upsert': {
-        post: {
-          tags: ['Extension'],
-          security: bearerSecurity,
-          summary: 'Upsert clipped record; a match keeps its stored names',
-          responses: okResponse('Clipped record'),
-        },
-      },
-      '/v1/connectors/catalog': {
-        get: {
-          tags: ['Integrations'],
-          security: bearerSecurity,
-          summary: 'List connector templates',
-          responses: okResponse('Connector catalog'),
-        },
-      },
-      '/v1/admin/teams': {
-        get: {
-          tags: ['Admin'],
-          security: bearerSecurity,
-          summary: 'List teams',
-          responses: okResponse('Teams'),
-        },
-        post: {
-          tags: ['Admin'],
-          security: bearerSecurity,
-          summary: 'Save team',
-          responses: okResponse('Saved team'),
-        },
-      },
-      '/v1/admin/territories': {
-        get: {
-          tags: ['Admin'],
-          security: bearerSecurity,
-          summary: 'List territory rules',
-          responses: okResponse('Territory rules'),
-        },
-        post: {
-          tags: ['Admin'],
-          security: bearerSecurity,
-          summary: 'Save territory rule',
-          responses: okResponse('Saved territory rule'),
-        },
-      },
-      '/v1/admin/sso': {
-        get: {
-          tags: ['Admin'],
-          security: bearerSecurity,
-          summary: 'List SSO providers',
-          responses: okResponse('SSO providers'),
-        },
-        post: {
-          tags: ['Admin'],
-          security: bearerSecurity,
-          summary: 'Save SSO provider',
-          responses: okResponse('Saved SSO provider'),
-        },
-      },
-      '/v1/admin/scim/tokens': {
-        get: {
-          tags: ['Admin'],
-          security: bearerSecurity,
-          summary: 'List SCIM tokens',
-          responses: okResponse('SCIM tokens'),
-        },
-        post: {
-          tags: ['Admin'],
-          security: bearerSecurity,
-          summary: 'Mint SCIM token',
-          responses: okResponse('Created SCIM token'),
-        },
-      },
-      '/v1/scim/v2/Users': {
-        get: {
-          tags: ['SCIM'],
-          security: bearerSecurity,
-          summary: 'List SCIM users',
-          responses: okResponse('SCIM ListResponse'),
-        },
-        post: {
-          tags: ['SCIM'],
-          security: bearerSecurity,
-          summary: 'Upsert SCIM user',
-          responses: okResponse('SCIM User'),
-        },
-      },
-      '/v1/scim/v2/Groups': {
-        get: {
-          tags: ['SCIM'],
-          security: bearerSecurity,
-          summary: 'SCIM 2.0 Groups list mapped to CRM teams',
-          responses: okResponse('SCIM ListResponse'),
-        },
-      },
-      '/v1/pipelines': {
-        get: {
-          tags: ['Pipelines'],
-          security: bearerSecurity,
-          summary: 'List deal pipelines, stages, and templates',
-          responses: okResponse('Pipelines'),
-        },
-        post: {
-          tags: ['Pipelines'],
-          security: bearerSecurity,
-          summary: 'Create a deal pipeline with stages',
-          responses: okResponse('Created pipeline'),
-        },
-      },
-      '/v1/pipelines/{slug}': {
-        get: {
-          tags: ['Pipelines'],
-          security: bearerSecurity,
-          summary: 'Get one deal pipeline and stage counts',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Pipeline'),
-        },
-        patch: {
-          tags: ['Pipelines'],
-          security: bearerSecurity,
-          summary: 'Update pipeline settings',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Updated pipeline'),
-        },
-        delete: {
-          tags: ['Pipelines'],
-          security: bearerSecurity,
-          summary: 'Archive or delete pipeline (MCP: crm_manage_pipeline)',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Pipeline removal result'),
-        },
-      },
-      '/v1/pipelines/{slug}/set-default': {
-        post: {
-          tags: ['Pipelines'],
-          security: bearerSecurity,
-          summary: 'Set default pipeline',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Updated default pipeline'),
-        },
-      },
-      '/v1/pipelines/{slug}/stages': {
-        post: {
-          tags: ['Pipelines'],
-          security: bearerSecurity,
-          summary: 'Add a stage to a pipeline',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Updated pipeline'),
-        },
-        put: {
-          tags: ['Pipelines'],
-          security: bearerSecurity,
-          summary: 'Reorder, upsert, or remove stages',
-          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Updated pipeline'),
-        },
-      },
-      '/v1/pipelines/{slug}/stages/{stageSlug}': {
-        patch: {
-          tags: ['Pipelines'],
-          security: bearerSecurity,
-          summary: 'Update pipeline stage and gates',
-          parameters: [
-            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'stageSlug', in: 'path', required: true, schema: { type: 'string' } },
-          ],
-          responses: okResponse('Updated stage'),
-        },
-        delete: {
-          tags: ['Pipelines'],
-          security: bearerSecurity,
-          summary: 'Delete pipeline stage with deal migration',
-          parameters: [
-            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
-            { name: 'stageSlug', in: 'path', required: true, schema: { type: 'string' } },
-          ],
-          responses: okResponse('Stage deletion result'),
-        },
-      },
-      '/v1/deals/{id}/transfer-pipeline': {
-        post: {
-          tags: ['Pipelines'],
-          security: bearerSecurity,
-          summary: 'Transfer deal across pipelines',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-          responses: okResponse('Transferred deal'),
-        },
-      },
-      '/v1/deals/{id}/outcome': {
-        post: {
-          tags: ['GTM Router'],
-          security: bearerSecurity,
-          summary: 'Record feedback for the current closed deal outcome',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-          responses: { ...okResponse('Deal outcome'), '409': { description: 'The recorded outcome conflicts with the deal. Move it to the matching closed stage first.' } },
-        },
-      },
-      '/v1/gtm/capture': {
-        post: {
-          tags: ['GTM Router'],
-          security: bearerSecurity,
-          summary: 'Capture lead into GTM router with immutable origin bucket',
-          responses: okResponse('Routed lead'),
-        },
-      },
-      '/v1/analytics/origin-buckets': {
-        get: {
-          tags: ['Analytics'],
-          security: bearerSecurity,
-          summary: 'Origin-bucket ROI and motion lanes',
-          responses: okResponse('Origin-bucket ROI'),
-        },
-      },
-      '/v1/analytics/revival-radar': {
-        get: {
-          tags: ['Analytics'],
-          security: bearerSecurity,
-          summary: 'Closed-lost revival timing radar',
-          responses: okResponse('Revival radar'),
-        },
-      },
-      '/v1/revivals/queue-proposals': {
-        post: {
-          tags: ['Agents'],
-          security: bearerSecurity,
-          summary: 'Queue closed-lost revival drafts to Today',
-          responses: okResponse('Queued revivals'),
-        },
-      },
-      '/v1/reports/evidence-drop': {
-        post: {
-          tags: ['Analytics'],
-          security: bearerSecurity,
-          summary: 'Generate zero-PII GTM evidence drop brief',
-          responses: okResponse('Evidence drop'),
-        },
-      },
-      '/v1/records/{slug}/{id}/gtm-journey': {
-        get: {
-          tags: ['GTM Router'],
-          security: bearerSecurity,
-          summary: 'Get account GTM journey, signals, and motion lane',
-          responses: okResponse('Account GTM journey'),
-        },
-      },
-      '/v1/records/{slug}/{id}/promote-lane': {
-        post: {
-          tags: ['GTM Router'],
-          security: bearerSecurity,
-          summary: 'Promote record motion lane',
-          responses: okResponse('Promoted motion lane'),
-        },
-      },
-      '/v1/gtm/dream': {
-        post: {
-          tags: ['GTM Router'],
-          security: bearerSecurity,
-          summary: 'Synthesize or apply GTM Knowledge Dreaming diff',
-          responses: okResponse('Dreaming proposal'),
-        },
-      },
-      '/v1/analytics/threading-gaps': {
-        get: {
-          tags: ['Analytics'],
-          security: bearerSecurity,
-          summary: 'Buying committee multi-threading gaps',
-          responses: okResponse('Threading gaps'),
-        },
-      },
-      '/v1/analytics/threading-gaps/queue-proposals': {
-        post: {
-          tags: ['Agents'],
-          security: bearerSecurity,
-          summary: 'Queue multi-threading drafts to Today',
-          responses: okResponse('Queued drafts'),
-        },
-      },
-      '/v1/gtm/simulate-journey': {
-        post: {
-          tags: ['GTM Router'],
-          security: bearerSecurity,
-          summary: 'Run simulated buyer journey test',
-          responses: okResponse('Simulation result'),
-        },
-      },
-      '/v1/gtm/command-sweep': {
-        post: {
-          tags: ['GTM Router'],
-          security: bearerSecurity,
-          summary: 'Run daily GTM command sweep',
-          responses: okResponse('Sweep with source_incomplete and incomplete_reason for renewals'),
-        },
-      },
-      '/v1/cadences/preview-batch': {
-        post: {
-          tags: ['Mail'],
-          security: bearerSecurity,
-          summary: 'Preview assignments and obtain template_id and template_revision for enrollment',
-          responses: { ...okResponse('Batch preview'), '409': { description: 'Inactive sequence' } },
-        },
-      },
-      '/v1/cadences/enroll-batch': {
-        post: {
-          tags: ['Mail'],
-          security: bearerSecurity,
-          summary: 'Enroll with multi-inbox rotation using template_id and template_revision from preview-batch',
-          responses: { '201': { description: 'Batch enrollment' }, '409': { description: 'Preview the sequence again' } },
-        },
-      },
-      '/v1/cadences/enroll-reviewed': {
-        post: {
-          tags: ['Mail'],
-          security: bearerSecurity,
-          summary: 'Enroll for step approval using template_id and template_revision from preview-batch',
-          responses: { '201': { description: 'Batch enrollment' }, '409': { description: 'Preview the sequence again' } },
-        },
-      },
-      '/v1/agent/ask/apply-pipeline': {
-        post: {
-          tags: ['Agents'],
-          security: bearerSecurity,
-          summary: 'Apply Ask & Act pipeline proposal',
-          responses: okResponse('Applied pipeline proposal'),
-        },
-      },
-      '/v1/mcp': {
-        post: {
-          tags: ['MCP'],
-          security: bearerSecurity,
-          summary: 'JSON-RPC 2.0 MCP endpoint (94 tools, 6 resources, 4 prompts)',
-          responses: okResponse('JSON-RPC 2.0 response'),
-        },
-      },
-    },
+    paths,
   };
 }

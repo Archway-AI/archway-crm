@@ -68,6 +68,11 @@ const REQUIRED_COMPOSE_MAIL_PROVIDER_ENVS = [
   'AWS_SES_SECRET_ACCESS_KEY',
   'AWS_SES_SESSION_TOKEN',
 ];
+const REQUIRED_COMPOSE_SLACK_ENVS = [
+  'CRM_SLACK_BOT_TOKEN',
+  'CRM_SLACK_SIGNING_SECRET',
+  'CRM_SLACK_WEBHOOK_URL',
+];
 const COMPOSE_MAIL_SERVICES = ['crm-api', 'crm-worker'];
 
 function tokenizeSpdx(expr, { allowCargoSlash = false } = {}) {
@@ -576,6 +581,12 @@ export function checkComposeMailProviderEnvParity(root = ROOT) {
     const shadowSrc = readFileSync(shadowPath, 'utf8');
     for (const match of shadowSrc.matchAll(/\benv\.((?:RESEND|AWS_SES)_[A-Z0-9_]+)\b/g)) {
       requiredVars.add(match[1]);
+    }
+  }
+  const slackConnectorPath = path.join(root, 'packages', 'workers', 'src', 'slack-connector.ts');
+  if (existsSync(slackConnectorPath)) {
+    for (const envVar of REQUIRED_COMPOSE_SLACK_ENVS) {
+      requiredVars.add(envVar);
     }
   }
 

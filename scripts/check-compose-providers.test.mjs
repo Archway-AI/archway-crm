@@ -7,6 +7,7 @@ import {
   resolveCrmMailTransportFromEnv,
   resolveOAuthProvidersFromEnv,
 } from '../packages/mail/dist/index.js';
+import { resolveSlackSecretRef } from '../packages/workers/dist/index.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const COMPOSE_FILE = path.join(ROOT, 'deploy', 'docker-compose.prod.yml');
@@ -139,6 +140,9 @@ test('deploy/docker-compose.prod.yml forwards all advertised OAuth, enrichment, 
     CRM_ENRICH_APOLLO_KEY: 'apollo-key-sentinel',
     CRM_ENRICH_PDL_KEY: 'pdl-key-sentinel',
     CRM_ENRICH_CLEARBIT_KEY: 'clearbit-key-sentinel',
+    CRM_SLACK_BOT_TOKEN: 'xoxb-compose-slack-bot-sentinel',
+    CRM_SLACK_SIGNING_SECRET: 'compose_slack_signing_secret_sentinel',
+    CRM_SLACK_WEBHOOK_URL: 'https://hooks.slack.com/services/T00/B00/COMPOSE',
     STRIPE_WEBHOOK_SECRET: 'whsec_stripe_sentinel',
     RESEND_WEBHOOK_SECRET: 'whsec_resend_sentinel',
     CRM_COMMERCE_WEBHOOK_SECRET: 'commerce_webhook_sentinel_32_bytes_min',
@@ -171,6 +175,26 @@ test('deploy/docker-compose.prod.yml forwards all advertised OAuth, enrichment, 
     assert.equal(svcEnv.CRM_ENRICH_APOLLO_KEY, overrides.CRM_ENRICH_APOLLO_KEY, serviceName);
     assert.equal(svcEnv.CRM_ENRICH_PDL_KEY, overrides.CRM_ENRICH_PDL_KEY, serviceName);
     assert.equal(svcEnv.CRM_ENRICH_CLEARBIT_KEY, overrides.CRM_ENRICH_CLEARBIT_KEY, serviceName);
+
+    // Slack standalone credentials resolve cleanly via CRM_SLACK_* refs
+    assert.equal(svcEnv.CRM_SLACK_BOT_TOKEN, overrides.CRM_SLACK_BOT_TOKEN, serviceName);
+    assert.equal(svcEnv.CRM_SLACK_SIGNING_SECRET, overrides.CRM_SLACK_SIGNING_SECRET, serviceName);
+    assert.equal(svcEnv.CRM_SLACK_WEBHOOK_URL, overrides.CRM_SLACK_WEBHOOK_URL, serviceName);
+    assert.equal(
+      resolveSlackSecretRef('env:CRM_SLACK_BOT_TOKEN', svcEnv),
+      overrides.CRM_SLACK_BOT_TOKEN,
+      serviceName,
+    );
+    assert.equal(
+      resolveSlackSecretRef('env:CRM_SLACK_SIGNING_SECRET', svcEnv),
+      overrides.CRM_SLACK_SIGNING_SECRET,
+      serviceName,
+    );
+    assert.equal(
+      resolveSlackSecretRef('env:CRM_SLACK_WEBHOOK_URL', svcEnv),
+      overrides.CRM_SLACK_WEBHOOK_URL,
+      serviceName,
+    );
 
     // Shared webhook, Turnstile site key, AI, and Connect broker vars
     assert.equal(svcEnv.STRIPE_WEBHOOK_SECRET, overrides.STRIPE_WEBHOOK_SECRET, serviceName);
