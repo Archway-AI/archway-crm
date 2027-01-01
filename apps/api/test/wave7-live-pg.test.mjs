@@ -347,12 +347,14 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
       )
       .then((r) => r.json());
 
+    const now = new Date();
+    const currentQuarter = `${now.getUTCFullYear()}-Q${Math.floor(now.getUTCMonth() / 3) + 1}`;
     await app.fetch(
       new Request('http://local/v1/forecast/quotas', {
         method: 'PUT',
         headers: authHeaders(ORG_A),
         body: JSON.stringify({
-          fiscal_quarter: '2026-Q4',
+          fiscal_quarter: currentQuarter,
           owner_id: 'rep_elena',
           quota_cents: 10_000_000,
           currency: 'USD',
@@ -368,7 +370,7 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
     );
 
     const forecastRes = await app
-      .fetch(new Request('http://local/v1/forecast?quarter=2026-Q4&currency=USD', { headers: authHeaders(ORG_A) }))
+      .fetch(new Request(`http://local/v1/forecast?quarter=${currentQuarter}&currency=USD`, { headers: authHeaders(ORG_A) }))
       .then((r) => r.json());
     assert.equal(forecastRes.forecast.totals.quota_cents, 10_000_000);
     assert.ok(forecastRes.forecast.totals.commit_cents >= 5_000_000);

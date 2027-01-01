@@ -18,6 +18,7 @@ const {
   formatFileScopeLabel,
   stableInitialJsonKey,
 } = require('../src/components/KnowledgeSkillsPanel.tsx');
+const { formatRelativeTime } = require('../src/lib/format.ts');
 const {
   GovernancePoliciesPanel,
   POLICY_CHANNELS,
@@ -109,6 +110,15 @@ describe('Governance helpers', () => {
   it('formats the deletion age', () => {
     assert.equal(formatDeletedAge(new Date(Date.now() - 3 * 3_600_000).toISOString()), 'Deleted 3h ago');
     assert.equal(formatDeletedAge(''), 'Deletion date unknown');
+  });
+
+  it('keeps recent relative times across UTC year rollover and shows the year for older prior-year dates', (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2027-01-01T00:00:10Z') });
+    assert.equal(formatRelativeTime('2026-12-31T23:59:50Z'), 'just now');
+    assert.equal(formatRelativeTime('2026-12-31T23:50:10Z'), '10m ago');
+    assert.equal(formatRelativeTime('2026-12-31T21:00:10Z'), '3h ago');
+    assert.equal(formatDeletedAge('2026-12-31T21:00:10Z'), 'Deleted 3h ago');
+    assert.equal(formatRelativeTime('2026-12-20T00:00:00Z'), '20 Dec 2026');
   });
 
   it('accepts only https endpoints and credential references', () => {
