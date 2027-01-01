@@ -132,6 +132,7 @@ import {
   checkEmailSuppression,
   completeOutboundMailIntent,
   completeRestIdempotencyKeyOnClient,
+  computePipelineSummaryFromDeals,
   consumeAgentMutationBudget,
   currentFiscalQuarter,
   DEFAULT_REST_IDEMPOTENCY_HEARTBEAT_MS,
@@ -2253,13 +2254,21 @@ export function createCrmApp(cfg: CrmApiConfig) {
   ): Promise<AskRevenueContextSnapshot> => {
     const question = input.question.trim();
     const policy = await resolveActorPolicy(ctx);
+    const dealRule = getObjectRule(policy, 'deal');
+    const canReadDeals = dealRule.object_access.read;
+    const hideDealAmounts = dealRule.hidden_fields.includes('amount_cents');
+    const hideDealWeighted = hideDealAmounts || dealRule.hidden_fields.includes('probability_bps');
     const canReadFocused =
       Boolean(input.record_object_slug && input.record_id) &&
       getObjectRule(policy, input.record_object_slug!).object_access.read;
 
+    let dealQueryError: string | null = null;
+    let pipelineSummaryError: string | null = null;
+
     const [
       briefingRaw,
       dealsRes,
+      sqlPipelineSummary,
       peopleRes,
       companiesRes,
       threads,
@@ -2267,17 +2276,37 @@ export function createCrmApp(cfg: CrmApiConfig) {
       forecastRaw,
       raw360Focused,
     ] = await Promise.all([
-      cfg.repo.getTodayBriefing(ctx).catch(() => null),
-      cfg.repo.queryRecords(ctx, 'deal', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
-      cfg.repo.queryRecords(ctx, 'person', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
-      cfg.repo.queryRecords(ctx, 'company', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
-      mcpRuntime.listInboxThreads(ctx, { limit: 30 }).catch(() => []),
-      listCadenceRuns(workerDeps, ctx.orgId).catch(() => []),
-      revenue.getQuarterlyForecast(ctx).catch(() => null),
-      canReadFocused
-        ? cfg.repo.getRecordContext(ctx, input.record_object_slug!, input.record_id!).catch(() => null)
-        : Promise.resolve(null),
-    ]);
+        cfg.repo.getTodayBriefing(ctx).catch(() => null),
+        canReadDeals
+          ? cfg.repo.queryRecords(ctx, 'deal', { limit: 40 }).catch((err: unknown) => {
+              dealQueryError = err instanceof Error ? err.message : 'Deal query failed';
+              return null;
+            })
+          : Promise.resolve({ rows: [] as Array<Record<string, unknown>>, nextCursor: null as string | null }),
+        canReadDeals && typeof cfg.repo.pool?.connect === 'function'
+          ? revenue
+              .getAuthoritativePipelineSummary(ctx, {
+                rowScope: dealRule.row_scope,
+                actorId: ctx.actorId,
+                teamIds: ctx.teamIds ?? [],
+                status: 'open',
+                hideAmounts: hideDealAmounts,
+                hideWeighted: hideDealWeighted,
+              })
+              .catch((err: unknown) => {
+                pipelineSummaryError = err instanceof Error ? err.message : 'Pipeline summary query failed';
+                return null;
+              })
+          : Promise.resolve(null),
+        cfg.repo.queryRecords(ctx, 'person', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+        cfg.repo.queryRecords(ctx, 'company', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+        mcpRuntime.listInboxThreads(ctx, { limit: 30 }).catch(() => []),
+        listCadenceRuns(workerDeps, ctx.orgId).catch(() => []),
+        revenue.getQuarterlyForecast(ctx).catch(() => null),
+        canReadFocused
+          ? cfg.repo.getRecordContext(ctx, input.record_object_slug!, input.record_id!).catch(() => null)
+          : Promise.resolve(null),
+      ]);
 
     const filterRowsByPolicy = (slug: string, rows: Array<Record<string, unknown>>) => {
       const rule = getObjectRule(policy, slug);
@@ -2286,6 +2315,46 @@ export function createCrmApp(cfg: CrmApiConfig) {
         .filter((row) => matchesRowScope(row, policy, slug, ctx.actorId, ctx.teamIds ?? []))
         .map((row) => applyReadFieldMask(row, policy, slug));
     };
+
+    const filteredDeals = dealsRes ? filterRowsByPolicy('deal', dealsRes.rows) : [];
+    const dealsTruncated = Boolean(dealsRes?.nextCursor);
+    const dealRetrievalFailed = Boolean(canReadDeals && (dealQueryError || pipelineSummaryError));
+
+    let pipelineSummary = sqlPipelineSummary;
+    if (pipelineSummary && !dealRetrievalFailed) {
+      const hideTitle = dealRule.hidden_fields.includes('title');
+      pipelineSummary = {
+        ...pipelineSummary,
+        completeness: {
+          ...pipelineSummary.completeness,
+          sampled_records: filteredDeals.length,
+        },
+        byCurrency: hideTitle
+          ? pipelineSummary.byCurrency.map((c) => ({ ...c, max_deal_title: null }))
+          : pipelineSummary.byCurrency,
+        topDeals: pipelineSummary.topDeals.map((d) => {
+          const masked = applyReadFieldMask(d as unknown as Record<string, unknown>, policy, 'deal');
+          return {
+            ...d,
+            title: typeof masked.title === 'string' ? masked.title : 'Deal',
+            amount_cents: typeof masked.amount_cents === 'number' ? masked.amount_cents : null,
+            probability_bps: typeof masked.probability_bps === 'number' ? masked.probability_bps : null,
+            owner_id: typeof masked.owner_id === 'string' ? masked.owner_id : null,
+          };
+        }),
+      };
+    } else if (!dealRetrievalFailed) {
+      pipelineSummary = computePipelineSummaryFromDeals(filteredDeals, {
+        rowScope: dealRule.row_scope,
+        status: 'open',
+        nextCursor: dealsRes?.nextCursor ?? null,
+        sampledRecords: filteredDeals.length,
+        hideAmounts: hideDealAmounts,
+        hideWeighted: hideDealWeighted,
+      });
+    } else {
+      pipelineSummary = null;
+    }
 
     const briefing = briefingRaw
       ? filterAndMaskTodayBriefing(briefingRaw as Parameters<typeof filterAndMaskTodayBriefing>[0], policy, ctx.actorId, ctx.teamIds ?? [])
@@ -2322,7 +2391,6 @@ export function createCrmApp(cfg: CrmApiConfig) {
       }
     }
 
-    const dealRule = getObjectRule(policy, 'deal');
     const forecastSummary =
       dealRule.object_access.read && dealRule.row_scope === 'all' && forecastRaw
         ? (forecastRaw as unknown as Record<string, unknown>)
@@ -2330,7 +2398,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     void question;
     return {
-      deals: filterRowsByPolicy('deal', dealsRes.rows),
+      deals: filteredDeals,
       rottingDeals: (briefing?.rottingDeals ?? []) as Array<Record<string, unknown>>,
       pendingQuotes: (briefing?.pendingQuotes ?? []) as Array<Record<string, unknown>>,
       openTasks: (briefing?.openTasks ?? []) as Array<Record<string, unknown>>,
@@ -2339,6 +2407,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
       inboxThreads: threads as Array<Record<string, unknown>>,
       activeCadences: cadences.filter((c) => String(c.status) === 'active' || String(c.status) === 'paused'),
       recentActivities: (briefing?.recentActivities ?? []) as Array<Record<string, unknown>>,
+      pipelineSummary,
+      dealsTruncated: Boolean(!pipelineSummary?.completeness.authoritative && dealsTruncated),
+      dataUnavailable: dealRetrievalFailed
+        ? { deals: 'Unable to calculate pipeline totals because deal data could not be retrieved.' }
+        : null,
       forecastSummary,
       focusedRecord,
     };
@@ -2732,34 +2805,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (!question) {
       throw new CrmDomainError(422, 'INVALID_REQUEST', 'question is required');
     }
-    const policy = await resolveActorPolicy(ctx);
     const prefCandidates = extractUserPreferenceCandidates(question);
-    const canReadFocused =
-      Boolean(input.record_object_slug && input.record_id) &&
-      getObjectRule(policy, input.record_object_slug!).object_access.read;
 
-    const [
-      briefingRaw,
-      dealsRes,
-      peopleRes,
-      companiesRes,
-      threads,
-      cadences,
-      forecastRaw,
-      raw360Focused,
-      kbPacket,
-      userMemories,
-    ] = await Promise.all([
-      cfg.repo.getTodayBriefing(ctx).catch(() => null),
-      cfg.repo.queryRecords(ctx, 'deal', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
-      cfg.repo.queryRecords(ctx, 'person', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
-      cfg.repo.queryRecords(ctx, 'company', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
-      mcpRuntime.listInboxThreads(ctx, { limit: 30 }).catch(() => []),
-      listCadenceRuns(workerDeps, ctx.orgId).catch(() => []),
-      revenue.getQuarterlyForecast(ctx).catch(() => null),
-      canReadFocused
-        ? cfg.repo.getRecordContext(ctx, input.record_object_slug!, input.record_id!).catch(() => null)
-        : Promise.resolve(null),
+    const [snapshot, kbPacket, userMemories] = await Promise.all([
+      buildAskSnapshotForActor(ctx, input),
       kbBridge.getContextPacket(ctx, question, { limit: 4 }).catch(() => null),
       (async () => {
         if (prefCandidates.length > 0) {
@@ -2770,69 +2819,6 @@ export function createCrmApp(cfg: CrmApiConfig) {
         return v23.listUserMemories(ctx).catch(() => []);
       })(),
     ]);
-
-    const filterRowsByPolicy = (slug: string, rows: Array<Record<string, unknown>>) => {
-      const rule = getObjectRule(policy, slug);
-      if (!rule.object_access.read) return [];
-      return rows
-        .filter((row) => matchesRowScope(row, policy, slug, ctx.actorId, ctx.teamIds ?? []))
-        .map((row) => applyReadFieldMask(row, policy, slug));
-    };
-
-    const briefing = briefingRaw
-      ? filterAndMaskTodayBriefing(briefingRaw as Parameters<typeof filterAndMaskTodayBriefing>[0], policy, ctx.actorId, ctx.teamIds ?? [])
-      : null;
-
-    let focusedRecord: AskRevenueContextSnapshot['focusedRecord'] = null;
-    if (raw360Focused && input.record_object_slug && input.record_id) {
-      try {
-        const masked360 = filterAndMaskRecordContext(
-          raw360Focused as Parameters<typeof filterAndMaskRecordContext>[0],
-          input.record_object_slug,
-          policy,
-          ctx.actorId,
-          ctx.teamIds ?? [],
-        );
-        const rec = masked360.record as Record<string, unknown>;
-        const title =
-          String(
-            rec.title ??
-              rec.name ??
-              (`${String(rec.first_name ?? '')} ${String(rec.last_name ?? '')}`.trim() || rec.primary_email_norm || input.record_id),
-          );
-        focusedRecord = {
-          object_slug: input.record_object_slug,
-          id: String(rec.id ?? input.record_id),
-          title,
-          record: rec,
-          activities: masked360.activities as Array<Record<string, unknown>>,
-          tasks: masked360.tasks as Array<Record<string, unknown>>,
-          related: masked360.related as Record<string, unknown>,
-        };
-      } catch {
-        focusedRecord = null;
-      }
-    }
-
-    const dealRule = getObjectRule(policy, 'deal');
-    const forecastSummary =
-      dealRule.object_access.read && dealRule.row_scope === 'all' && forecastRaw
-        ? (forecastRaw as unknown as Record<string, unknown>)
-        : null;
-
-    const snapshot: AskRevenueContextSnapshot = {
-      deals: filterRowsByPolicy('deal', dealsRes.rows),
-      rottingDeals: (briefing?.rottingDeals ?? []) as Array<Record<string, unknown>>,
-      pendingQuotes: (briefing?.pendingQuotes ?? []) as Array<Record<string, unknown>>,
-      openTasks: (briefing?.openTasks ?? []) as Array<Record<string, unknown>>,
-      people: filterRowsByPolicy('person', peopleRes.rows),
-      companies: filterRowsByPolicy('company', companiesRes.rows),
-      inboxThreads: threads as Array<Record<string, unknown>>,
-      activeCadences: cadences.filter((c) => String(c.status) === 'active' || String(c.status) === 'paused'),
-      recentActivities: (briefing?.recentActivities ?? []) as Array<Record<string, unknown>>,
-      forecastSummary,
-      focusedRecord,
-    };
 
     const askResult = await askRevenueAgent(
       cfg.ai,
@@ -2869,6 +2855,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       kb_sources: (kbPacket?.sources ?? []).map((s) => ({ title: s.title, path: s.ref })),
       user_memories_applied: userMemories.length,
       created_at: saved.created_at,
+      ...(askResult.data_unavailable ? { data_unavailable: true } : {}),
+      ...(askResult.pipeline_summary ? { pipeline_summary: askResult.pipeline_summary } : {}),
     };
   };
 
@@ -13518,7 +13506,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         : undefined;
 
     const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, originSource, threadingRows, existingDreamFile] = await Promise.all([
-      phase2.getRevenueAnalytics(actor).catch(() => null),
+      phase2.getRevenueAnalytics(actor, { quarter }).catch(() => null),
       cfg.repo.getPipelineBoard(actor).catch(() => null),
       revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null),
       revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null),
@@ -13552,13 +13540,51 @@ export function createCrmApp(cfg: CrmApiConfig) {
         })
       : null;
 
+    const revMeasures = ((revFiltered as Record<string, unknown> | null)?.measures as Record<string, unknown> | null) ?? null;
+    const forecastCur =
+      typeof forecastFiltered?.currency === 'string' && /^[A-Z]{3}$/.test(forecastFiltered.currency)
+        ? forecastFiltered.currency
+        : null;
+    const hasMissingFx = Array.isArray(forecastFiltered?.missing_fx_pairs) && (forecastFiltered.missing_fx_pairs as unknown[]).length > 0;
+    const revCurrencies = new Set(
+      [revMeasures?.closed_won_currency, revMeasures?.open_pipeline_currency]
+        .filter((cur): cur is string => typeof cur === 'string' && /^[A-Z]{3}$/.test(cur.trim().toUpperCase()))
+        .map((cur) => cur.trim().toUpperCase()),
+    );
+    const singleCur = revCurrencies.size === 1 ? [...revCurrencies][0]! : null;
+    let forecastForDigest = forecastFiltered;
+    let attrForDigest = attrFiltered;
+    if (!currency && hasMissingFx && singleCur && singleCur !== forecastCur) {
+      const [refetchedForecast, refetchedAttr] = await Promise.all([
+        revenue.getQuarterlyForecast(actor, { quarter, currency: singleCur }).catch(() => null),
+        revenue.getMultiTouchAttribution(actor, { currency: singleCur }).catch(() => null),
+      ]);
+      if (refetchedForecast) {
+        forecastForDigest = (
+          filterAndMaskRevenueReport({ forecast: refetchedForecast }, policy) as { forecast: Record<string, unknown> }
+        ).forecast;
+      }
+      if (refetchedAttr) {
+        attrForDigest = (
+          filterAndMaskRevenueReport({ attribution: refetchedAttr }, policy) as { attribution: Record<string, unknown> }
+        ).attribution;
+      }
+    }
+    const effectiveForecastCur =
+      typeof forecastForDigest?.currency === 'string' && /^[A-Z]{3}$/.test(forecastForDigest.currency)
+        ? forecastForDigest.currency
+        : null;
+    const effectiveMissingFx =
+      Array.isArray(forecastForDigest?.missing_fx_pairs) && (forecastForDigest.missing_fx_pairs as unknown[]).length > 0;
+    const digestCurrency = currency ?? (effectiveForecastCur && !effectiveMissingFx ? effectiveForecastCur : singleCur) ?? undefined;
+
     const digest = buildExecutivePipelineDigest({
       quarter,
-      // Forecast conversion does not apply to the unconverted revenue measures.
-      measures: ((revFiltered as Record<string, unknown> | null)?.measures as Record<string, unknown> | null) ?? null,
+      currency: digestCurrency,
+      measures: revMeasures,
       board: (boardFiltered as Record<string, unknown> | null) ?? null,
-      forecast: forecastFiltered,
-      attribution: attrFiltered,
+      forecast: forecastForDigest,
+      attribution: attrForDigest,
       funnel: (funnelRaw as Record<string, unknown> | null) ?? null,
       renewals,
       originBuckets,
@@ -13592,7 +13618,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const policy = await resolveActorPolicy(actor);
     const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
     const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, originSource, threadingRows, widgets, metadata] = await Promise.all([
-      canViewOrgAnalytics ? phase2.getRevenueAnalytics(actor).catch(() => null) : Promise.resolve(null),
+      canViewOrgAnalytics ? phase2.getRevenueAnalytics(actor, quarter ? { quarter } : undefined).catch(() => null) : Promise.resolve(null),
       cfg.repo.getPipelineBoard(actor).catch(() => null),
       canViewOrgAnalytics ? revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null) : Promise.resolve(null),
