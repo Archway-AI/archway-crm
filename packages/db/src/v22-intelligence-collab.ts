@@ -535,6 +535,87 @@ export class CrmV22Repository {
     });
   }
 
+  /**
+   * Atomically locks the Ask session row (`FOR UPDATE`), checks `executed_actions_json` for an
+   * existing receipt for `actionId`, and either replays that receipt without repeating the side
+   * effect OR runs `execute` inside the same org transaction and appends the receipt atomically.
+   */
+  async executeAskActionOnce(
+    ctx: ActorContext,
+    sessionId: string,
+    actionId: string,
+    execute: (session: AskSessionRow) => Promise<{
+      kind: string;
+      mode: 'execute' | 'queue_autopilot';
+      status: 'executed' | 'queued_autopilot';
+      summary: string;
+      result: Record<string, unknown>;
+      deduplicated?: boolean;
+    }>,
+  ): Promise<{
+    idempotentReplay: boolean;
+    receipt: Record<string, unknown>;
+    session: AskSessionRow;
+  }> {
+    assertCanWrite(ctx, 'run Ask actions');
+    const id = optionalUuid(sessionId, 'INVALID_ASK_SESSION', 'session id');
+    if (!id) throw new CrmDomainError(404, 'ASK_SESSION_NOT_FOUND', `Ask session '${sessionId}' not found`);
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const locked = await client.query<AskSessionRow>(
+        `SELECT * FROM public.crm_agent_ask_sessions
+         WHERE id = $1 AND ($2::boolean OR actor_id = $3)
+         FOR UPDATE`,
+        [id, ctx.role === 'admin', ctx.actorId],
+      );
+      const session = locked.rows[0];
+      if (!session) {
+        throw new CrmDomainError(404, 'ASK_SESSION_NOT_FOUND', 'Ask session not found or not accessible');
+      }
+
+      const priorList = Array.isArray(session.executed_actions_json) ? session.executed_actions_json : [];
+      const existingReceipt = priorList.find((entry): entry is Record<string, unknown> => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+        const rec = entry as Record<string, unknown>;
+        return (
+          rec.action_id === actionId &&
+          (rec.status === 'executed' || rec.status === 'queued_autopilot')
+        );
+      });
+      if (existingReceipt) {
+        return {
+          idempotentReplay: true,
+          receipt: existingReceipt,
+          session,
+        };
+      }
+
+      const outcome = await execute(session);
+      const receipt: Record<string, unknown> = {
+        action_id: actionId,
+        kind: outcome.kind,
+        mode: outcome.mode,
+        status: outcome.status,
+        summary: outcome.summary,
+        result: outcome.result,
+        executed_by: ctx.actorId,
+        executed_at: new Date().toISOString(),
+      };
+      const updated = await client.query<AskSessionRow>(
+        `UPDATE public.crm_agent_ask_sessions
+         SET executed_actions_json = executed_actions_json || jsonb_build_array($4::jsonb),
+             updated_at = now()
+         WHERE id = $1 AND ($2::boolean OR actor_id = $3)
+         RETURNING *`,
+        [id, ctx.role === 'admin', ctx.actorId, JSON.stringify(receipt)],
+      );
+      return {
+        idempotentReplay: outcome.deduplicated === true,
+        receipt,
+        session: updated.rows[0] ?? session,
+      };
+    });
+  }
+
   // Capture suggestions
 
   /**

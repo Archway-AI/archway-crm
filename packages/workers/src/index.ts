@@ -404,7 +404,7 @@ export async function runOrgMailboxSyncSweep(
     let ordinary = 0;
     for (const msg of rawMessages) {
       const event = inboundMap.get(msg.externalMessageId);
-      if (!event || msg.direction !== 'inbound' || !(msg.bodyText || msg.subject)) continue;
+      if (!event || msg.direction !== 'inbound' || (!(msg.bodyText || msg.subject) && !event.metadataReviewRequired)) continue;
       inboundMap.delete(msg.externalMessageId);
       const deterministicOnly = !event.withdrawal && !event.addressSuppressed && ++ordinary > 10;
       try {

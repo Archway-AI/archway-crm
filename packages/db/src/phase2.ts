@@ -62,6 +62,11 @@ export interface IngestedInbound {
   addressSuppressed?: boolean;
   ambiguousProposalId?: string | null;
   withdrawal?: Awaited<ReturnType<typeof withdrawConsent>>;
+  bodyAvailable?: boolean;
+  bodyOmittedByPrivacyTier?: boolean;
+  metadataReviewRequired?: boolean;
+  metadataReviewProposalId?: string | null;
+  pausedCadenceIds?: string[];
 }
 
 function trimNullableText(value: string | null | undefined, maxLen: number): string | null {
@@ -78,11 +83,14 @@ export interface RedactedSyncMessageInput {
   rfcMessageId?: string | null;
   inReplyTo?: string | null;
   subjectMetadata?: string | null;
+  listUnsubscribe?: string | null;
   direction: 'inbound' | 'outbound';
   fromEmail: string;
   toEmails: string[];
   summary: string;
   bodyText: string | null;
+  bodyAvailable?: boolean;
+  bodyOmittedByPrivacyTier?: boolean;
   visibilityLevel: 'metadata_only' | 'subject_and_metadata' | 'full_content';
   occurredAt: string;
 }
@@ -399,7 +407,14 @@ export class CrmPhase2Repository {
        FROM public.crm_mailboxes m
        ORDER BY m.created_at DESC`,
     );
-    return res.rows;
+    return res.rows.map((row) => {
+      const optOutBodyDetectionAvailable = row.privacy_tier === 'full_content' || row.privacy_tier === 'full_body';
+      return {
+        ...row,
+        optOutBodyDetectionAvailable,
+        opt_out_body_detection_available: optOutBodyDetectionAvailable,
+      };
+    });
   }
 
   async getMailbox(ctx: ActorContext, mailboxId: string): Promise<Record<string, unknown>> {
@@ -427,7 +442,12 @@ export class CrmPhase2Repository {
     );
     const row = res.rows[0];
     if (!row) throw new CrmDomainError(404, 'MAILBOX_NOT_FOUND', `Mailbox '${mailboxId}' not found`);
-    return row;
+    const optOutBodyDetectionAvailable = row.privacy_tier === 'full_content' || row.privacy_tier === 'full_body';
+    return {
+      ...row,
+      optOutBodyDetectionAvailable,
+      opt_out_body_detection_available: optOutBodyDetectionAvailable,
+    };
   }
 
   async createMailbox(
@@ -863,11 +883,146 @@ export class CrmPhase2Repository {
           }
         }
 
+        // Fail-safe privacy alignment: when an inbound reply arrives on a privacy tier that omitted
+        // the readable body (`bodyAvailable === false`) and was not already detected as an explicit opt-out,
+        // pause active cadences for the sender immediately and queue an opt_out_compliance human review card.
+        const metadataReviewReplies = toInsert.filter(
+          (item) =>
+            item.msg.direction === 'inbound' &&
+            !item.msg.explicitOptOut &&
+            item.msg.bodyAvailable === false &&
+            (item.msg.bodyOmittedByPrivacyTier === true ||
+              item.msg.visibilityLevel === 'subject_and_metadata' ||
+              item.msg.visibilityLevel === 'metadata_only'),
+        );
+        const pausedCadencesByPerson = new Map<string, string[]>();
+        const metadataReviewProposalByExtId = new Map<string, string>();
+        if (metadataReviewReplies.length > 0) {
+          const reviewPersonIds = [
+            ...new Set(
+              metadataReviewReplies.flatMap((item) => [
+                ...(item.personId ? [item.personId] : []),
+                ...item.ambiguousPersonIds,
+              ]),
+            ),
+          ];
+          if (reviewPersonIds.length > 0) {
+            const pausedRes = await client.query<{ id: string; person_id: string }>(
+              `UPDATE public.crm_cadence_runs
+               SET status = 'paused',
+                   stopped_reason = 'metadata_only_reply_requires_review',
+                   updated_at = now()
+               WHERE org_id = $1
+                 AND status = 'active'
+                 AND person_id = ANY($2::uuid[])
+               RETURNING id, person_id`,
+              [ctx.orgId, reviewPersonIds],
+            );
+            const allPausedRunIds: string[] = [];
+            for (const row of pausedRes.rows) {
+              allPausedRunIds.push(row.id);
+              const list = pausedCadencesByPerson.get(row.person_id) ?? [];
+              list.push(row.id);
+              pausedCadencesByPerson.set(row.person_id, list);
+            }
+            if (allPausedRunIds.length > 0) {
+              await client.query(
+                `UPDATE public.crm_agent_proposals
+                 SET status = 'expired', updated_at = now()
+                 WHERE org_id = $1
+                   AND kind = 'cadence_send'
+                   AND status = 'pending'
+                   AND (payload_json->>'cadence_run_id') = ANY($2::text[])`,
+                [ctx.orgId, allPausedRunIds],
+              );
+            }
+          }
+
+          const reviewTargets = metadataReviewReplies
+            .map((item) => {
+              const targetPersonId = item.personId ?? item.ambiguousPersonIds[0] ?? null;
+              const targetRecordId = targetPersonId ?? item.companyId;
+              const targetSlug = targetPersonId ? 'person' : item.companyId ? 'company' : null;
+              if (!targetRecordId || !targetSlug) return null;
+              const affectedPersonIds = [
+                ...(item.personId ? [item.personId] : []),
+                ...item.ambiguousPersonIds,
+              ];
+              const pausedIds = [
+                ...new Set(affectedPersonIds.flatMap((pid) => pausedCadencesByPerson.get(pid) ?? [])),
+              ];
+              return { item, targetPersonId, targetRecordId, targetSlug, pausedIds };
+            })
+            .filter((x): x is NonNullable<typeof x> => x !== null);
+
+          if (reviewTargets.length > 0) {
+            const reviewPropRes = await client.query<{ ord: number; id: string }>(
+              `WITH src AS (
+                 SELECT * FROM unnest(
+                   $2::int[], $3::text[], $4::uuid[], $5::uuid[], $6::text[], $7::text[], $8::jsonb[]
+                 ) AS u(ord, object_slug, record_id, person_id, headline, rationale, payload_json)
+               ),
+               inserted AS (
+                 INSERT INTO public.crm_agent_proposals
+                   (org_id, kind, intent, confidence_bps, risk, status, object_slug, record_id, person_id,
+                    headline, rationale, payload_json, created_by)
+                 SELECT $1, 'opt_out_compliance', 'metadata_only_reply_requires_review', 7500, 'high', 'pending',
+                        src.object_slug, src.record_id, src.person_id, src.headline, src.rationale, src.payload_json,
+                        'archway-reply-agent'
+                 FROM src
+                 ORDER BY src.ord
+                 RETURNING id
+               )
+               SELECT i.ord, ins.id
+               FROM (SELECT ord, row_number() OVER (ORDER BY ord) AS rn FROM src) i
+               JOIN (SELECT id, row_number() OVER () AS rn FROM inserted) ins ON ins.rn = i.rn`,
+              [
+                ctx.orgId,
+                reviewTargets.map((_, idx) => idx),
+                reviewTargets.map((t) => t.targetSlug),
+                reviewTargets.map((t) => t.targetRecordId),
+                reviewTargets.map((t) => t.targetPersonId),
+                reviewTargets.map(
+                  (t) =>
+                    `Review inbound reply from ${t.item.msg.counterparty} (body hidden by ${t.item.msg.visibilityLevel})`,
+                ),
+                reviewTargets.map(
+                  (t) =>
+                    `Inbound reply from ${t.item.msg.counterparty} arrived while mailbox privacy mode (${t.item.msg.visibilityLevel}) hid the reply body. Active cadences were paused fail-safe; review the reply before resuming outreach.`,
+                ),
+                reviewTargets.map((t) =>
+                  JSON.stringify({
+                    reason: 'metadata_only_reply_requires_review',
+                    from_email: t.item.msg.counterparty,
+                    subject: t.item.msg.subjectMetadata ?? null,
+                    external_message_id: t.item.msg.externalMessageId,
+                    privacy_tier: t.item.msg.visibilityLevel,
+                    body_available: false,
+                    body_omitted_by_privacy_tier: true,
+                    paused_cadence_ids: t.pausedIds,
+                  }),
+                ),
+              ],
+            );
+            for (const row of reviewPropRes.rows) {
+              const matched = reviewTargets[row.ord];
+              if (matched) metadataReviewProposalByExtId.set(matched.item.msg.externalMessageId, row.id);
+            }
+          }
+        }
+
+        const metadataReviewExtIds = new Set(metadataReviewReplies.map((item) => item.msg.externalMessageId));
+
         for (const { personId, identityResolution, ambiguousPersonIds, msg } of toInsert) {
           if (msg.direction !== 'inbound') continue;
           const withdrawal = personId ? optedOut.get(personId) : undefined;
           if (withdrawal && !msg.explicitOptOut) continue;
           const norm = normalizeEmail(msg.counterparty);
+          const isMetadataReview = metadataReviewExtIds.has(msg.externalMessageId);
+          const affectedPersonIds = [...(personId ? [personId] : []), ...ambiguousPersonIds];
+          const pausedCadenceIds = isMetadataReview
+            ? [...new Set(affectedPersonIds.flatMap((pid) => pausedCadencesByPerson.get(pid) ?? []))]
+            : undefined;
           inbound.set(msg.externalMessageId, {
             personId,
             identityResolution,
@@ -875,6 +1030,17 @@ export class CrmPhase2Repository {
             addressSuppressed: Boolean(msg.explicitOptOut && norm && suppressedOptOutAddresses.has(norm)),
             ambiguousProposalId: ambiguousProposalByExtId.get(msg.externalMessageId) ?? null,
             withdrawal,
+            ...(msg.bodyAvailable !== undefined ? { bodyAvailable: msg.bodyAvailable } : {}),
+            ...(msg.bodyOmittedByPrivacyTier !== undefined
+              ? { bodyOmittedByPrivacyTier: msg.bodyOmittedByPrivacyTier }
+              : {}),
+            ...(isMetadataReview
+              ? {
+                  metadataReviewRequired: true,
+                  metadataReviewProposalId: metadataReviewProposalByExtId.get(msg.externalMessageId) ?? null,
+                  pausedCadenceIds,
+                }
+              : {}),
           });
         }
         const replies = toInsert.filter(x => x.personId && x.msg.direction === 'inbound');

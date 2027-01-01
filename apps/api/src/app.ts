@@ -368,6 +368,11 @@ import {
 } from './revival-and-evidence.js';
 import { computeWebLeadQualification, findStarterPack, WORKSPACE_STARTER_PACKS } from './starter-packs.js';
 import { resolveProposalApproval } from './proposal-reply.js';
+import {
+  executeClaimedProposalEffect,
+  materializeAskProposalInput,
+  prevalidateProposalExecution,
+} from './proposal-executor.js';
 import { decideCadenceSendProposal } from './cadence-proposal-decide.js';
 import {
   buildPublicBookingStaleClaimReconciler,
@@ -1343,7 +1348,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     let ordinary = 0;
     for (const msg of rawMessages) {
       const event = inbound.get(msg.externalMessageId);
-      if (!event || msg.direction !== 'inbound' || !(msg.bodyText || msg.subject)) continue;
+      if (!event || msg.direction !== 'inbound' || (!(msg.bodyText || msg.subject) && !event.metadataReviewRequired)) continue;
       inbound.delete(msg.externalMessageId);
       // Bound model requests without dropping replies after the sync cursor advances.
       const deterministicOnly = !event.withdrawal && ++ordinary > 10;
@@ -1363,9 +1368,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
       }
     }
 
+    const optOutBodyDetectionAvailable = tier === 'full_content';
     return {
       ok: true,
       privacy_tier: tier,
+      optOutBodyDetectionAvailable,
+      opt_out_body_detection_available: optOutBodyDetectionAvailable,
       sync_health: syncHealth.syncHealth,
       has_pending_pages: syncHealth.hasPendingPages,
       ...result,
@@ -10941,6 +10949,22 @@ export function createCrmApp(cfg: CrmApiConfig) {
       return c.json({ ok: true, status: 'approved', proposal: reviewed });
     }
 
+    const proposalExecutorDeps = {
+      repo: cfg.repo,
+      wave6,
+      mailTransport,
+      mailFrom: cfg.mailFrom,
+      replyToDomain: cfg.replyToDomain,
+      replySigningSecret: cfg.replySigningSecret,
+      shadowEnabled: shadow?.enabled,
+      resolveActorPolicy,
+      emitEvent: async (orgId: string, eventName: string, props: Record<string, unknown>) => {
+        await events.emit(orgId, eventName, props);
+      },
+    };
+
+    await prevalidateProposalExecution(proposalExecutorDeps, actor, approval);
+
     if (approval.kind === 'reply') {
       const recipientSup = await checkEmailSuppression(cfg.repo.pool, actor.orgId, approval.recipient);
       if (recipientSup.suppressed) {
@@ -11023,64 +11047,49 @@ export function createCrmApp(cfg: CrmApiConfig) {
     };
 
     const ledgerActionId = grant?.actionId ?? null;
-    // Commit the winning decision before delivery. An interrupted send stays approved for reconciliation.
+    // Enforce strict lifecycle: pending -> approved -> executing -> executed | failed | delivery_uncertain.
     await wave6.updateAgentProposalDecision(actor, proposalId, {
       status: 'approved',
       ledgerActionId,
       recipient: approval.kind === 'reply' ? { email: approval.recipient, personId: approval.personId } : undefined,
     });
+    await wave6.updateAgentProposalDecision(actor, proposalId, {
+      status: 'executing',
+      ledgerActionId,
+    });
 
-    let mailResult: { provider: string; messageId: string } | null = null;
-    let mailClassification: ClassifiedMailDelivery | null = null;
-    if (approval.kind === 'reply') {
-      const replyTo = buildSignedRecordReplyTo(
-        actor.orgId,
-        'proposal',
-        proposalId,
-        cfg.replyToDomain,
-        cfg.replySigningSecret,
-      );
-      try {
-        const sent = await mailTransport.send({
-          to: [approval.recipient],
-          from: cfg.mailFrom,
-          replyTo,
-          subject: approval.subject,
-          text: approval.text,
-          category: 'quote_proposal',
-          idempotencyKey: `agent_prop_${proposalId}`,
-          orgId: actor.orgId,
-          tags: { org_id: actor.orgId, proposal_id: proposalId },
-        });
-        if (!sent.messageId?.trim()) throw new Error('Missing delivery acknowledgement');
-        mailResult = { provider: sent.provider, messageId: sent.messageId };
-        mailClassification = classifyMailDeliveryResult({
-          provider: sent.provider,
-          messageId: sent.messageId,
-          shadow: shadow?.enabled,
-        });
-      } catch (err) {
-        const blocked = err instanceof MailPolicyError;
-        await completeLedger(blocked ? 'failed' : 'unknown');
-        if (blocked) throw err;
-        throw new CrmDomainError(502, 'DELIVERY_UNCONFIRMED', 'Delivery could not be confirmed. Check the provider before sending another reply.');
-      }
+    const outcome = await executeClaimedProposalEffect(proposalExecutorDeps, actor, proposal, approval, {
+      proposalId,
+      ledgerActionId,
+      hasApprovalWarrant: Boolean(grant),
+      completeLedger,
+    });
+
+    let ledgerReceiptId: string | null = null;
+    try {
+      ledgerReceiptId = await completeLedger('succeeded');
+    } catch (err) {
+      await wave6
+        .updateAgentProposalDecision(actor, proposalId, {
+          status: 'delivery_uncertain',
+          ledgerActionId,
+          failureReason: err instanceof Error ? err.message : 'LEDGER_RECEIPT_UNCONFIRMED',
+          executionResult: outcome.effect,
+        })
+        .catch(() => null);
+      throw err;
     }
 
-    const ledgerReceiptId = await completeLedger('succeeded');
     const updated = await wave6.updateAgentProposalDecision(actor, proposalId, {
       status: 'executed',
       ledgerActionId,
       ledgerReceiptId,
-      activitySummary:
-        mailResult && mailClassification && approval.kind === 'reply'
-          ? mailClassification.simulated
-            ? `Approved (simulated) Reply Agent response (${String(proposal.intent)}) to ${approval.recipient} via ${mailResult.provider}`
-            : `Approved & sent Reply Agent response (${String(proposal.intent)}) to ${approval.recipient} via ${mailResult.provider}`
-          : `Approved & executed Reply Agent proposal (${String(proposal.intent)}): ${String(proposal.headline)}`,
+      executionResult: outcome.effect,
+      activitySummary: outcome.activitySummary,
     });
 
     const decidedAt = new Date().toISOString();
+    const { mailResult, mailClassification } = outcome;
     if (mailResult && mailClassification && approval.kind === 'reply') {
       await events.emit(actor.orgId, mailClassification.event_name, {
         proposal_id: proposalId,
@@ -11102,6 +11111,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       proposal_id: proposalId,
       intent: String(proposal.intent),
       kind: String(proposal.kind),
+      effect: outcome.effect,
       provider: mailResult?.provider ?? null,
       simulated: mailClassification?.simulated ?? false,
       delivery_status: mailClassification?.delivery_status ?? null,
@@ -11113,6 +11123,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ok: true,
       status: 'executed',
       proposal: updated,
+      effect: outcome.effect,
+      ...(outcome.deal ? { deal: outcome.deal } : {}),
+      ...(outcome.task ? { task: outcome.task } : {}),
+      ...(outcome.activity ? { activity: outcome.activity } : {}),
+      ...(outcome.link ? { link: outcome.link } : {}),
       provider: mailResult?.provider ?? null,
       providerMessageId: mailResult?.messageId ?? null,
       simulated: mailClassification?.simulated ?? false,
@@ -11980,133 +11995,155 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(422, 'INVALID_REQUEST', 'session_id and action_id are required');
     }
 
-    const session = await v22.getAskSession(actor, sessionId);
-    if (!session) {
-      throw new CrmDomainError(404, 'ASK_SESSION_NOT_FOUND', 'Ask session not found or not accessible');
-    }
-    const proposed = (Array.isArray(session.proposed_actions_json) ? session.proposed_actions_json : []) as unknown as AskProposedAction[];
-    const action = proposed.find((a) => a.id === actionId);
-    if (!action) {
-      throw new CrmDomainError(404, 'ASK_ACTION_NOT_FOUND', `Action '${actionId}' not found on Ask session`);
-    }
-
     const policy = await resolveActorPolicy(actor);
-    const shouldQueue =
-      mode === 'queue_autopilot' ||
-      action.kind === 'queue_autopilot_proposal' ||
-      action.kind === 'stage_move';
+    const pendingNotifications: Array<{
+      title: string;
+      body: string;
+      object_slug: string;
+      record_id: string | null;
+    }> = [];
 
-    let status: 'executed' | 'queued_autopilot' = 'executed';
-    let summary = action.title;
-    let result: Record<string, unknown> = {};
+    const execution = await v22.executeAskActionOnce(actor, sessionId, actionId, async (session) => {
+      const proposed = (
+        Array.isArray(session.proposed_actions_json) ? session.proposed_actions_json : []
+      ) as unknown as AskProposedAction[];
+      const action = proposed.find((a) => a.id === actionId);
+      if (!action) {
+        throw new CrmDomainError(404, 'ASK_ACTION_NOT_FOUND', `Action '${actionId}' not found on Ask session`);
+      }
 
-    if (shouldQueue) {
-      const targetSlug = action.object_slug || 'deal';
-      const targetId =
-        action.record_id ||
-        (typeof action.payload.deal_id === 'string' ? action.payload.deal_id : null) ||
-        session.record_id ||
-        '00000000-0000-0000-0000-000000000000';
-      const proposal = await wave6.createAgentProposal(actor, {
-        kind: action.kind === 'stage_move' ? 'stage_move' : 'reply_response',
-        intent: `ask_agent_${action.kind}`,
-        confidenceBps: 8500,
-        risk: action.risk === 'high' ? 'high' : 'standard',
-        objectSlug: targetSlug,
-        recordId: targetId,
-        dealId: targetSlug === 'deal' ? targetId : undefined,
-        headline: action.title,
-        rationale: action.rationale,
-        payload: { ...action.payload, ask_session_id: session.id, ask_action_id: action.id },
-      });
+      const shouldQueue =
+        mode === 'queue_autopilot' ||
+        action.kind === 'queue_autopilot_proposal' ||
+        action.kind === 'stage_move';
+
+      if (shouldQueue) {
+        const { proposalInput, targetSlug, targetId } = materializeAskProposalInput(actor, session, action);
+        const { proposal, deduplicated } = await wave6.createOrGetAskAgentProposal(actor, proposalInput);
+        if (!deduplicated) {
+          pendingNotifications.push({
+            title: `Revenue Agent queued: ${action.title}`,
+            body: action.rationale,
+            object_slug: targetSlug,
+            record_id: targetId,
+          });
+        }
+        return {
+          kind: action.kind,
+          mode,
+          status: 'queued_autopilot',
+          summary: `Queued in Today approvals (${String(proposal.id)})`,
+          result: { proposal },
+          deduplicated,
+        };
+      }
+
+      if (action.kind === 'create_task') {
+        const targetSlug = String(action.payload.object_slug ?? action.object_slug ?? 'deal');
+        const targetId = String(action.payload.record_id ?? action.record_id ?? '');
+        if (!targetId) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Task action requires record_id');
+        assertObjectAccess(policy, targetSlug, 'update');
+        const task = await cfg.repo.createTask(actor, {
+          object_slug: targetSlug,
+          record_id: targetId,
+          title: String(action.payload.title ?? action.title),
+          priority: (action.payload.priority === 'urgent' || action.payload.priority === 'high' ? action.payload.priority : 'normal'),
+          due_at: typeof action.payload.due_at === 'string' ? action.payload.due_at : undefined,
+          assignee_id: typeof action.payload.assignee_id === 'string' ? action.payload.assignee_id : actor.actorId,
+        });
+        return {
+          kind: action.kind,
+          mode,
+          status: 'executed',
+          summary: `Created task: ${String(task.title ?? action.title)}`,
+          result: { task },
+        };
+      }
+
+      if (action.kind === 'log_note') {
+        const targetSlug = String(action.payload.object_slug ?? action.object_slug ?? 'deal');
+        const targetId = String(action.payload.record_id ?? action.record_id ?? '');
+        if (!targetId) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Note action requires record_id');
+        assertObjectAccess(policy, targetSlug, 'update');
+        const activity = await cfg.repo.createActivity(actor, {
+          object_slug: targetSlug,
+          record_id: targetId,
+          kind: 'note',
+          summary: String(action.payload.summary ?? action.title),
+          body_text: String(action.payload.body_text ?? action.rationale),
+        });
+        return {
+          kind: action.kind,
+          mode,
+          status: 'executed',
+          summary: `Logged note on ${targetSlug}`,
+          result: { activity },
+        };
+      }
+
+      if (action.kind === 'pause_cadence') {
+        const cadenceRunId = String(action.payload.cadence_run_id ?? action.record_id ?? '');
+        if (!cadenceRunId) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Cadence action requires cadence_run_id');
+        const paused = await mcpRuntime.manageCadenceRun(actor, {
+          cadence_run_id: cadenceRunId,
+          action: 'pause',
+          reason: typeof action.payload.reason === 'string' ? action.payload.reason : 'Paused via Revenue Agent Ask',
+        });
+        return {
+          kind: action.kind,
+          mode,
+          status: 'executed',
+          summary: `Paused sequence run ${cadenceRunId.slice(0, 8)}`,
+          result: paused as Record<string, unknown>,
+        };
+      }
+
+      if (action.kind === 'assign_thread') {
+        const threadKey =
+          typeof action.payload.thread_key === 'string'
+            ? action.payload.thread_key
+            : action.object_slug && action.record_id
+              ? `${action.object_slug}:${action.record_id}`
+              : '';
+        if (!threadKey) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Thread action requires thread_key');
+        const assignee =
+          typeof action.payload.assignee_actor_id === 'string' && action.payload.assignee_actor_id.trim()
+            ? action.payload.assignee_actor_id.trim()
+            : actor.actorId;
+        const updated = await updateInboxThreadStateForActor(actor, threadKey, { assignee_actor_id: assignee });
+        return {
+          kind: action.kind,
+          mode,
+          status: 'executed',
+          summary: `Assigned thread ${threadKey} to ${assignee}`,
+          result: updated as Record<string, unknown>,
+        };
+      }
+
+      throw new CrmDomainError(422, 'UNSUPPORTED_ACTION', `Unsupported Ask action kind '${String(action.kind)}'`);
+    });
+
+    const queuedNotification = pendingNotifications[0];
+    if (queuedNotification && !execution.idempotentReplay) {
       await notifyAndBroadcast(actor, {
         recipient_actor_id: actor.actorId,
         kind: 'autopilot_queued',
-        title: `Revenue Agent queued: ${action.title}`,
-        body: action.rationale,
-        object_slug: targetSlug,
-        record_id: targetId === '00000000-0000-0000-0000-000000000000' ? null : targetId,
+        title: queuedNotification.title,
+        body: queuedNotification.body,
+        object_slug: queuedNotification.object_slug,
+        record_id: queuedNotification.record_id,
         href: '/today',
       });
-      status = 'queued_autopilot';
-      summary = `Queued in Today approvals (${String(proposal.id)})`;
-      result = { proposal };
-    } else if (action.kind === 'create_task') {
-      const targetSlug = String(action.payload.object_slug ?? action.object_slug ?? 'deal');
-      const targetId = String(action.payload.record_id ?? action.record_id ?? '');
-      if (!targetId) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Task action requires record_id');
-      assertObjectAccess(policy, targetSlug, 'update');
-      const task = await cfg.repo.createTask(actor, {
-        object_slug: targetSlug,
-        record_id: targetId,
-        title: String(action.payload.title ?? action.title),
-        priority: (action.payload.priority === 'urgent' || action.payload.priority === 'high' ? action.payload.priority : 'normal'),
-        due_at: typeof action.payload.due_at === 'string' ? action.payload.due_at : undefined,
-        assignee_id: typeof action.payload.assignee_id === 'string' ? action.payload.assignee_id : actor.actorId,
-      });
-      summary = `Created task: ${String(task.title ?? action.title)}`;
-      result = { task };
-    } else if (action.kind === 'log_note') {
-      const targetSlug = String(action.payload.object_slug ?? action.object_slug ?? 'deal');
-      const targetId = String(action.payload.record_id ?? action.record_id ?? '');
-      if (!targetId) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Note action requires record_id');
-      assertObjectAccess(policy, targetSlug, 'update');
-      const activity = await cfg.repo.createActivity(actor, {
-        object_slug: targetSlug,
-        record_id: targetId,
-        kind: 'note',
-        summary: String(action.payload.summary ?? action.title),
-        body_text: String(action.payload.body_text ?? action.rationale),
-      });
-      summary = `Logged note on ${targetSlug}`;
-      result = { activity };
-    } else if (action.kind === 'pause_cadence') {
-      const cadenceRunId = String(action.payload.cadence_run_id ?? action.record_id ?? '');
-      if (!cadenceRunId) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Cadence action requires cadence_run_id');
-      const paused = await mcpRuntime.manageCadenceRun(actor, {
-        cadence_run_id: cadenceRunId,
-        action: 'pause',
-        reason: typeof action.payload.reason === 'string' ? action.payload.reason : 'Paused via Revenue Agent Ask',
-      });
-      summary = `Paused sequence run ${cadenceRunId.slice(0, 8)}`;
-      result = paused as Record<string, unknown>;
-    } else if (action.kind === 'assign_thread') {
-      const threadKey =
-        typeof action.payload.thread_key === 'string'
-          ? action.payload.thread_key
-          : action.object_slug && action.record_id
-            ? `${action.object_slug}:${action.record_id}`
-            : '';
-      if (!threadKey) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Thread action requires thread_key');
-      const assignee =
-        typeof action.payload.assignee_actor_id === 'string' && action.payload.assignee_actor_id.trim()
-          ? action.payload.assignee_actor_id.trim()
-          : actor.actorId;
-      const updated = await updateInboxThreadStateForActor(actor, threadKey, { assignee_actor_id: assignee });
-      summary = `Assigned thread ${threadKey} to ${assignee}`;
-      result = updated as Record<string, unknown>;
-    } else {
-      throw new CrmDomainError(422, 'UNSUPPORTED_ACTION', `Unsupported Ask action kind '${String(action.kind)}'`);
     }
-
-    const receipt = {
-      action_id: action.id,
-      kind: action.kind,
-      mode,
-      status,
-      summary,
-      executed_by: actor.actorId,
-      executed_at: new Date().toISOString(),
-    };
-    await v22.appendExecutedAskAction(actor, session.id, receipt);
 
     return c.json({
       ok: true,
-      action_id: action.id,
-      mode,
-      status,
-      summary,
-      result,
+      ...(execution.idempotentReplay ? { idempotent_replay: true } : {}),
+      action_id: String(execution.receipt.action_id ?? actionId),
+      mode: execution.receipt.mode ?? mode,
+      status: execution.receipt.status,
+      summary: execution.receipt.summary,
+      result: (execution.receipt.result as Record<string, unknown>) ?? {},
     });
   });
 

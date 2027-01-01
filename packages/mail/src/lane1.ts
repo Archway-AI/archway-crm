@@ -6,17 +6,31 @@ export type RepMailboxProvider = 'gmail' | 'm365' | 'imap_smtp' | 'bcc';
 export type MailboxPrivacyTier = 'metadata_only' | 'subject_and_metadata' | 'full_content';
 export type MailboxDeliveryStatus = 'provider_accepted' | 'simulated' | 'failed' | 'unknown';
 
+export function isFullBodyPrivacyTier(tier: string | null | undefined): boolean {
+  return tier === 'full_content' || tier === 'full_body';
+}
+
+export function normalizeInboundText(raw: string): string {
+  return raw
+    .replace(/[\u2018\u2019\u201A\u201B\u2032\u02BC]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
+    .replace(/\u00A0/g, ' ');
+}
+
 export interface SyncedEmailMessage {
   externalMessageId: string;
   threadId?: string | null;
   rfcMessageId?: string | null;
   inReplyTo?: string | null;
   references?: string[];
+  listUnsubscribe?: string | null;
   direction: 'inbound' | 'outbound';
   fromEmail: string;
   toEmails: string[];
   subject: string;
   bodyText?: string | null;
+  bodyAvailable?: boolean;
+  bodyOmittedByPrivacyTier?: boolean;
   occurredAt: string;
 }
 
@@ -26,11 +40,14 @@ export interface RedactedEmailMessage {
   rfcMessageId: string | null;
   inReplyTo: string | null;
   subjectMetadata: string | null;
+  listUnsubscribe?: string | null;
   direction: 'inbound' | 'outbound';
   fromEmail: string;
   toEmails: string[];
   summary: string;
   bodyText: string | null;
+  bodyAvailable?: boolean;
+  bodyOmittedByPrivacyTier?: boolean;
   visibilityLevel: MailboxPrivacyTier;
   occurredAt: string;
 }
@@ -59,6 +76,7 @@ export interface MailboxSyncResult {
   messages: SyncedEmailMessage[];
   nextCursor: Record<string, unknown>;
   removedCount?: number;
+  optOutBodyDetectionAvailable?: boolean;
 }
 
 export interface RepMailboxAdapter {
@@ -324,6 +342,16 @@ export function applyPrivacyTier(
   const threadId = normalizeRfcHeaderToken(msg.threadId, 320);
   const rfcMessageId = normalizeRfcHeaderToken(msg.rfcMessageId, 512);
   const inReplyTo = normalizeRfcHeaderToken(msg.inReplyTo, 512);
+  const listUnsubscribe = normalizeRfcHeaderToken(msg.listUnsubscribe, 1024);
+  const normalizedSubject = normalizeInboundText(msg.subject);
+  const normalizedBody = typeof msg.bodyText === 'string' ? normalizeInboundText(msg.bodyText) : null;
+  const hasReadableBody =
+    msg.bodyAvailable === true ||
+    (msg.bodyAvailable === undefined && Boolean(normalizedBody && normalizedBody.trim().length > 0));
+  const bodyOmittedByPrivacyTier =
+    tier === 'full_content'
+      ? false
+      : (msg.bodyOmittedByPrivacyTier ?? !hasReadableBody);
 
   if (tier === 'metadata_only') {
     return {
@@ -332,20 +360,23 @@ export function applyPrivacyTier(
       rfcMessageId,
       inReplyTo,
       subjectMetadata: null,
+      ...(listUnsubscribe ? { listUnsubscribe } : {}),
       direction: msg.direction,
       fromEmail,
       toEmails,
       summary: `${directionLabel} [subject redacted · metadata_only]`,
       bodyText: null,
+      bodyAvailable: hasReadableBody,
+      bodyOmittedByPrivacyTier,
       visibilityLevel: 'metadata_only',
       occurredAt: msg.occurredAt,
     };
   }
 
-  const content = mailboxReplyContent(msg, tier);
+  const content = mailboxReplyContent({ subject: normalizedSubject, bodyText: normalizedBody }, tier);
   const cleanSubject = content.subject || '(no subject)';
   const subjectMetadata =
-    msg.subject.replace(RAW_SECRET_REDACT, '[REDACTED]').replace(/[\r\n\0]+/g, ' ').trim().slice(0, 500) || null;
+    normalizedSubject.replace(RAW_SECRET_REDACT, '[REDACTED]').replace(/[\r\n\0]+/g, ' ').trim().slice(0, 500) || null;
   if (tier === 'subject_and_metadata') {
     return {
       externalMessageId: msg.externalMessageId,
@@ -353,11 +384,14 @@ export function applyPrivacyTier(
       rfcMessageId,
       inReplyTo,
       subjectMetadata,
+      ...(listUnsubscribe ? { listUnsubscribe } : {}),
       direction: msg.direction,
       fromEmail,
       toEmails,
       summary: `${directionLabel}: ${cleanSubject}`,
       bodyText: null,
+      bodyAvailable: hasReadableBody,
+      bodyOmittedByPrivacyTier,
       visibilityLevel: 'subject_and_metadata',
       occurredAt: msg.occurredAt,
     };
@@ -369,11 +403,14 @@ export function applyPrivacyTier(
     rfcMessageId,
     inReplyTo,
     subjectMetadata,
+    ...(listUnsubscribe ? { listUnsubscribe } : {}),
     direction: msg.direction,
     fromEmail,
     toEmails,
     summary: `${directionLabel}: ${cleanSubject}`,
     bodyText: content.bodyText || null,
+    bodyAvailable: hasReadableBody,
+    bodyOmittedByPrivacyTier: false,
     visibilityLevel: 'full_content',
     occurredAt: msg.occurredAt,
   };
@@ -969,7 +1006,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
   > {
     const detailUrl = opts.fetchFull
       ? `${this.baseUrl}/users/me/messages/${encodeURIComponent(messageId)}?format=full`
-      : `${this.baseUrl}/users/me/messages/${encodeURIComponent(messageId)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=In-Reply-To&metadataHeaders=References`;
+      : `${this.baseUrl}/users/me/messages/${encodeURIComponent(messageId)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=In-Reply-To&metadataHeaders=References&metadataHeaders=List-Unsubscribe`;
 
     const fetched = await this.fetchWithTransientRetry(detailUrl, { headers: opts.authHeaders });
     if (!fetched.ok) {
@@ -1008,18 +1045,22 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       detail.payload?.headers?.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? '';
     const fromVal = hdr('From');
     const toVal = hdr('To');
-    const subjectVal = hdr('Subject');
+    const subjectVal = normalizeInboundText(hdr('Subject'));
     const rfcMessageId = normalizeRfcHeaderToken(hdr('Message-ID'), 512);
     const inReplyTo = normalizeRfcHeaderToken(hdr('In-Reply-To'), 512);
     const references = parseRfcReferencesHeader(hdr('References'));
+    const listUnsubscribe = normalizeRfcHeaderToken(hdr('List-Unsubscribe'), 1024);
     const toEmails = toVal
       .split(',')
       .map((s) => normalizeAddr(s))
       .filter((s) => s.includes('@'));
     const isSent = Array.isArray(detail.labelIds) && detail.labelIds.includes('SENT');
-    const bodyText = opts.fetchFull
+    const rawBodyText = opts.fetchFull
       ? extractGmailBodyText(detail.payload) ?? detail.snippet ?? null
       : detail.snippet ?? null;
+    const bodyText = rawBodyText !== null ? normalizeInboundText(rawBodyText) : null;
+    const bodyAvailable = Boolean(bodyText && bodyText.trim().length > 0);
+    const bodyOmittedByPrivacyTier = !opts.fetchFull && !bodyAvailable;
     const parsedTs = detail.internalDate ? Number(detail.internalDate) : Number.NaN;
 
     return {
@@ -1030,11 +1071,14 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         rfcMessageId,
         inReplyTo,
         ...(references ? { references } : {}),
+        ...(listUnsubscribe ? { listUnsubscribe } : {}),
         direction: isSent ? 'outbound' : 'inbound',
         fromEmail: fromVal ? normalizeAddr(fromVal) : 'unknown@example.com',
         toEmails,
         subject: subjectVal || '(no subject)',
         bodyText,
+        bodyAvailable,
+        bodyOmittedByPrivacyTier,
         occurredAt: Number.isFinite(parsedTs) ? new Date(parsedTs).toISOString() : this.now().toISOString(),
       },
     };
@@ -1467,7 +1511,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       delete nextCursor.lastSyncError;
       delete nextCursor.reconsentRequired;
       delete nextCursor.missingScopes;
-      return { messages, nextCursor };
+      return { messages, nextCursor, optOutBodyDetectionAvailable: fetchFull };
     }
 
     // Never advance historyId past unresolved messages, unconsumed pages, or failed reconciliation.
@@ -1562,7 +1606,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       delete nextCursor.missingScopes;
     }
 
-    return { messages, nextCursor };
+    return { messages, nextCursor, optOutBodyDetectionAvailable: fetchFull };
   }
 
   async send(
@@ -1772,13 +1816,16 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
           break;
         }
 
-        let bodyText: string | null = m.bodyPreview ?? null;
+        let rawBodyText: string | null = m.bodyPreview ?? null;
         if (opts.fullContent && m.body?.content) {
-          bodyText =
+          rawBodyText =
             m.body.contentType?.toLowerCase() === 'html'
               ? stripHtmlToPlainText(m.body.content) || m.bodyPreview || null
               : m.body.content;
         }
+        const bodyText = rawBodyText !== null ? normalizeInboundText(rawBodyText) : null;
+        const bodyAvailable = Boolean(bodyText && bodyText.trim().length > 0);
+        const bodyOmittedByPrivacyTier = !opts.fullContent && !bodyAvailable;
         const rawInternetMessageId = readNonEmptyString(m.internetMessageId);
         const rfcMessageId =
           (rawInternetMessageId ? normalizeRfcMessageId(rawInternetMessageId) : null) ??
@@ -1790,6 +1837,10 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
         const m365References = parseRfcReferencesHeader(
           m.internetMessageHeaders?.find((h) => h.name?.toLowerCase() === 'references')?.value,
         );
+        const m365ListUnsubscribe = normalizeRfcHeaderToken(
+          m.internetMessageHeaders?.find((h) => h.name?.toLowerCase() === 'list-unsubscribe')?.value,
+          1024,
+        );
         const threadId = readNonEmptyString(m.conversationId);
         const externalMessageId = direction === 'outbound' && rfcMessageId ? rfcMessageId : id;
         messages.push({
@@ -1798,11 +1849,14 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
           threadId,
           inReplyTo: m365InReplyTo,
           ...(m365References ? { references: m365References } : {}),
+          ...(m365ListUnsubscribe ? { listUnsubscribe: m365ListUnsubscribe } : {}),
           direction,
           fromEmail: fromAddress,
           toEmails: (m.toRecipients ?? []).map((r) => r.emailAddress?.address ?? '').filter(Boolean),
-          subject: m.subject ?? '(no subject)',
+          subject: normalizeInboundText(m.subject ?? '(no subject)'),
           bodyText,
+          bodyAvailable,
+          bodyOmittedByPrivacyTier,
           occurredAt:
             (direction === 'outbound' ? m.sentDateTime ?? m.receivedDateTime : m.receivedDateTime ?? m.sentDateTime) ??
             this.now().toISOString(),
@@ -1980,6 +2034,7 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       messages,
       nextCursor,
       removedCount: inboxOut.removedCount + sentOut.removedCount,
+      optOutBodyDetectionAvailable: fullContent,
     };
   }
 
