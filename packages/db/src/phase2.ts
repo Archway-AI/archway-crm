@@ -166,6 +166,14 @@ export class CrmPhase2Repository {
            privacy_tier = EXCLUDED.privacy_tier,
            daily_send_cap = EXCLUDED.daily_send_cap,
            status = 'active',
+           cursor_json = CASE
+             WHEN public.crm_mailboxes.cursor_json -> 'reconsentRequired' = 'true'::jsonb
+               THEN (COALESCE(public.crm_mailboxes.cursor_json, '{}'::jsonb)
+                     - 'reconsentRequired' - 'missingScopes' - 'lastSyncError')
+                    || jsonb_build_object('syncHealth', 'healthy')
+             ELSE COALESCE(public.crm_mailboxes.cursor_json, '{}'::jsonb)
+                  - 'reconsentRequired' - 'missingScopes'
+           END,
            updated_at = now()
          RETURNING *`,
         [

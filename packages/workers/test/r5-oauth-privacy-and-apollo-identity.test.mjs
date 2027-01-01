@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  assessMailboxSyncHealth,
+  GmailWorkspaceAdapter,
+  Microsoft365GraphAdapter,
+} from '@archwayai/crm-mail';
+import {
   advanceRepCadenceStep,
   DEFAULT_OAUTH_MAILBOX_PRIVACY_TIER,
   enrichApolloProspects,
@@ -659,4 +664,204 @@ test('R5 4.7: Slack response_url SSRF validation and card POST helper', async ()
   assert.equal(seen[0].url, 'https://hooks.slack.com/actions/T01/999/token');
   assert.equal(seen[0].body.replace_original, true);
   assert.equal(seen[0].body.text, 'Send quote · Approved');
+});
+
+test('R5 reconsent recovery: runOrgMailboxSyncSweep with REAL Microsoft365GraphAdapter and GmailWorkspaceAdapter clears stale reconsentRequired and restores healthy sync', async () => {
+  const m365MailboxId = '01944444-3000-7000-8000-000000000951';
+  const gmailMailboxId = '01944444-3000-7000-8000-000000000952';
+  const persistedCursors = new Map();
+
+  const realM365 = new Microsoft365GraphAdapter({
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/mailFolders/sentitems/')) {
+        return jsonResponse({
+          value: [],
+          '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/sentitems/messages/delta?$deltatoken=sent_ok',
+        });
+      }
+      return jsonResponse({
+        value: [],
+        '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=inbox_ok',
+      });
+    },
+  });
+
+  const realGmail = new GmailWorkspaceAdapter({
+    retryBaseDelayMs: 0,
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/users/me/profile')) {
+        return jsonResponse({ emailAddress: 'gmail-rep@acme.example', historyId: '4200' });
+      }
+      return jsonResponse({ historyId: '4200', history: [] });
+    },
+  });
+
+  const realSweepOut = await runOrgMailboxSyncSweep(
+    {
+      pool: {
+        async connect() {
+          return {
+            async query() {
+              return { rows: [], rowCount: 0 };
+            },
+            release() {},
+          };
+        },
+      },
+      repo: {},
+      phase2: {
+        async listMailboxes() {
+          return [
+            {
+              id: m365MailboxId,
+              provider: 'm365',
+              status: 'active',
+              email_address: 'm365-rep@acme.example',
+              connect_binding_ref: 'vault:microsoft:m365-rep@acme.example',
+              privacy_tier: 'subject_and_metadata',
+              cursor_json: {
+                syncHealth: 'degraded',
+                lastSyncError: 'Microsoft 365 mailbox lacks required delegated Graph scope(s) to sync mail: Mail.ReadWrite.',
+                reconsentRequired: true,
+                missingScopes: ['Mail.ReadWrite'],
+              },
+            },
+            {
+              id: gmailMailboxId,
+              provider: 'gmail',
+              status: 'active',
+              email_address: 'gmail-rep@acme.example',
+              connect_binding_ref: 'vault:google:gmail-rep@acme.example',
+              privacy_tier: 'subject_and_metadata',
+              cursor_json: {
+                historyId: '4100',
+                syncHealth: 'degraded',
+                lastSyncError: 'Google Workspace mailbox lacks required Gmail OAuth scope(s): https://www.googleapis.com/auth/gmail.readonly.',
+                reconsentRequired: true,
+                missingScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+              },
+            },
+          ];
+        },
+        async ingestMailboxMessages(_ctx, mailboxId, _msgs, nextCursor) {
+          persistedCursors.set(mailboxId, nextCursor);
+          return { syncedCount: 0, deduplicatedCount: 0, updatedPeopleIds: [], inbound: new Map() };
+        },
+      },
+      resolveConnectToken: async () => 'tok_reconsented_valid',
+      adapters: {
+        m365: realM365,
+        gmail: realGmail,
+      },
+    },
+    ACTOR.orgId,
+  );
+
+  assert.equal(realSweepOut.mailboxesPolled, 2);
+  assert.equal(realSweepOut.failedMailboxIds.length, 0);
+  assert.equal(realSweepOut.errors.length, 0);
+
+  for (const id of [m365MailboxId, gmailMailboxId]) {
+    const cursor = persistedCursors.get(id);
+    assert.ok(cursor, `expected persisted cursor for ${id}`);
+    assert.equal(cursor.reconsentRequired, undefined);
+    assert.equal(cursor.missingScopes, undefined);
+    assert.equal(cursor.lastSyncError, undefined);
+    assert.equal(cursor.syncHealth, 'healthy');
+    assert.equal(assessMailboxSyncHealth(cursor).healthy, true);
+  }
+
+  // Also verify normalizeSyncCursor itself strips stale reconsentRequired/missingScopes
+  // for BOTH m365 and gmail even if a custom adapter spreads prevCursor into nextCursor.
+  const customPersisted = new Map();
+  const customSweepOut = await runOrgMailboxSyncSweep(
+    {
+      pool: {
+        async connect() {
+          return {
+            async query() {
+              return { rows: [], rowCount: 0 };
+            },
+            release() {},
+          };
+        },
+      },
+      repo: {},
+      phase2: {
+        async listMailboxes() {
+          return [
+            {
+              id: m365MailboxId,
+              provider: 'm365',
+              status: 'active',
+              email_address: 'm365-rep@acme.example',
+              connect_binding_ref: 'vault:microsoft:m365-rep@acme.example',
+              privacy_tier: 'subject_and_metadata',
+              cursor_json: {
+                syncHealth: 'degraded',
+                lastSyncError: 'MAILBOX_INSUFFICIENT_SCOPE: missing Mail.ReadWrite',
+                reconsentRequired: true,
+                missingScopes: ['Mail.ReadWrite'],
+              },
+            },
+            {
+              id: gmailMailboxId,
+              provider: 'gmail',
+              status: 'active',
+              email_address: 'gmail-rep@acme.example',
+              connect_binding_ref: 'vault:google:gmail-rep@acme.example',
+              privacy_tier: 'subject_and_metadata',
+              cursor_json: {
+                historyId: '4100',
+                syncHealth: 'degraded',
+                lastSyncError: 'MAILBOX_INSUFFICIENT_SCOPE: missing gmail.readonly',
+                reconsentRequired: true,
+                missingScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+              },
+            },
+          ];
+        },
+        async ingestMailboxMessages(_ctx, mailboxId, _msgs, nextCursor) {
+          customPersisted.set(mailboxId, nextCursor);
+          return { syncedCount: 0, deduplicatedCount: 0, updatedPeopleIds: [], inbound: new Map() };
+        },
+      },
+      resolveConnectToken: async () => 'tok_reconsented_valid',
+      adapters: {
+        m365: {
+          provider: 'm365',
+          async sync(cursor) {
+            return { messages: [], nextCursor: { ...cursor, syncHealth: 'healthy' } };
+          },
+          async send() {
+            throw new Error('unused');
+          },
+        },
+        gmail: {
+          provider: 'gmail',
+          async sync(cursor) {
+            return { messages: [], nextCursor: { ...cursor, syncHealth: 'healthy' } };
+          },
+          async send() {
+            throw new Error('unused');
+          },
+        },
+      },
+    },
+    ACTOR.orgId,
+  );
+
+  assert.equal(customSweepOut.failedMailboxIds.length, 0);
+  assert.equal(customSweepOut.errors.length, 0);
+  for (const id of [m365MailboxId, gmailMailboxId]) {
+    const cursor = customPersisted.get(id);
+    assert.ok(cursor, `expected custom persisted cursor for ${id}`);
+    assert.equal(cursor.reconsentRequired, undefined);
+    assert.equal(cursor.missingScopes, undefined);
+    assert.equal(cursor.lastSyncError, undefined);
+    assert.equal(cursor.syncHealth, 'healthy');
+    assert.equal(assessMailboxSyncHealth(cursor).healthy, true);
+  }
 });

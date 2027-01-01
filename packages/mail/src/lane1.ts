@@ -497,6 +497,8 @@ export interface GmailSyncCursor {
   hasPendingPages?: boolean;
   liveCatchUpPending?: boolean;
   maxHealthyAgeMs?: number;
+  reconsentRequired?: boolean;
+  missingScopes?: string[];
 }
 
 export interface Microsoft365SyncCursor {
@@ -520,6 +522,8 @@ export interface Microsoft365SyncCursor {
   syncHealth?: MailboxSyncHealth;
   lastSyncError?: string;
   maxHealthyAgeMs?: number;
+  reconsentRequired?: boolean;
+  missingScopes?: string[];
 }
 
 export interface GmailWorkspaceAdapterOptions {
@@ -1461,6 +1465,8 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       delete nextCursor.hasPendingPages;
       delete nextCursor.liveCatchUpPending;
       delete nextCursor.lastSyncError;
+      delete nextCursor.reconsentRequired;
+      delete nextCursor.missingScopes;
       return { messages, nextCursor };
     }
 
@@ -1552,6 +1558,8 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       nextCursor.lastSyncedAt = nowIso;
       nextCursor.syncHealth = 'healthy';
       delete nextCursor.lastSyncError;
+      delete nextCursor.reconsentRequired;
+      delete nextCursor.missingScopes;
     }
 
     return { messages, nextCursor };
@@ -1954,11 +1962,15 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
         ...(sentPending ? ['sent'] : []),
       ];
       delete nextCursor.missingDeltaCheckpoint;
+      delete nextCursor.reconsentRequired;
+      delete nextCursor.missingScopes;
       nextCursor.syncHealth = 'degraded';
       nextCursor.lastSyncError = `Microsoft 365 delta sync has unfinished continuation pages (${pendingFolders.join(', ')})`;
     } else {
       delete nextCursor.missingDeltaCheckpoint;
       delete nextCursor.lastSyncError;
+      delete nextCursor.reconsentRequired;
+      delete nextCursor.missingScopes;
       nextCursor.syncHealth = 'healthy';
       nextCursor.lastSyncedAt = nowIso;
       nextCursor.lastHealthySyncAt = nowIso;
@@ -2133,6 +2145,8 @@ export class ImapSmtpAdapter implements RepMailboxAdapter {
       syncHealth: 'healthy',
     };
     delete nextCursor.lastSyncError;
+    delete nextCursor.reconsentRequired;
+    delete nextCursor.missingScopes;
     delete nextCursor.imapPendingUids;
     delete nextCursor.hasMore;
     delete nextCursor.hasPendingPages;

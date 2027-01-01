@@ -7,6 +7,7 @@ import {
   buildOAuthAuthorizeUrl,
   GmailWorkspaceAdapter,
   hasRequiredM365SendScopes,
+  ImapSmtpAdapter,
   MailPolicyError,
   Microsoft365GraphAdapter,
   resolveProviderScopes,
@@ -262,4 +263,79 @@ test('R5 P0-5: M365 delta URLs explicitly request $select with internetMessageHe
   assert.equal(gmOut.messages[0].subject, 'Annual renewal pricing');
   assert.equal(gmOut.messages[0].inReplyTo, '<gm-msg-1@acme.example>');
   assert.deepEqual(gmOut.messages[0].references, ['<gm-msg-0@northstar.example>', '<gm-msg-1@acme.example>']);
+});
+
+test('R5 reconsent recovery: Microsoft365GraphAdapter, GmailWorkspaceAdapter, and ImapSmtpAdapter clear stale reconsentRequired and missingScopes on healthy sync', async () => {
+  const m365 = new Microsoft365GraphAdapter({
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/mailFolders/sentitems/')) {
+        return new Response(
+          JSON.stringify({ value: [], '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/sent-delta-recovered' }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({ value: [], '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/inbox-delta-recovered' }),
+        { status: 200 },
+      );
+    },
+  });
+  const m365Out = await m365.sync(
+    {
+      syncHealth: 'degraded',
+      lastSyncError: 'MAILBOX_INSUFFICIENT_SCOPE: missing Mail.ReadWrite',
+      reconsentRequired: true,
+      missingScopes: ['Mail.ReadWrite'],
+    },
+    { accessToken: 'tok_m365_reconsented' },
+  );
+  assert.equal(m365Out.nextCursor.syncHealth, 'healthy');
+  assert.equal(m365Out.nextCursor.lastSyncError, undefined);
+  assert.equal(m365Out.nextCursor.reconsentRequired, undefined);
+  assert.equal(m365Out.nextCursor.missingScopes, undefined);
+  assert.equal(assessMailboxSyncHealth(m365Out.nextCursor).healthy, true);
+
+  const gmail = new GmailWorkspaceAdapter({
+    retryBaseDelayMs: 0,
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/users/me/profile')) {
+        return new Response(JSON.stringify({ emailAddress: 'rep@acme.example', historyId: '900' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ historyId: '900', history: [] }), { status: 200 });
+    },
+  });
+  const gmailOut = await gmail.sync(
+    {
+      historyId: '850',
+      syncHealth: 'degraded',
+      lastSyncError: 'MAILBOX_INSUFFICIENT_SCOPE: missing gmail.readonly',
+      reconsentRequired: true,
+      missingScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+    },
+    { accessToken: 'tok_gmail_reconsented' },
+  );
+  assert.equal(gmailOut.nextCursor.syncHealth, 'healthy');
+  assert.equal(gmailOut.nextCursor.lastSyncError, undefined);
+  assert.equal(gmailOut.nextCursor.reconsentRequired, undefined);
+  assert.equal(gmailOut.nextCursor.missingScopes, undefined);
+  assert.equal(assessMailboxSyncHealth(gmailOut.nextCursor).healthy, true);
+
+  const imap = new ImapSmtpAdapter({
+    fetchSinceUid: async (lastUid) => ({ lastUid: lastUid + 1, messages: [] }),
+    sendSmtp: async () => ({ messageId: 'msg-1' }),
+  });
+  const imapOut = await imap.sync({
+    lastUid: 10,
+    syncHealth: 'degraded',
+    lastSyncError: 'old error',
+    reconsentRequired: true,
+    missingScopes: ['Mail.ReadWrite'],
+  });
+  assert.equal(imapOut.nextCursor.syncHealth, 'healthy');
+  assert.equal(imapOut.nextCursor.lastSyncError, undefined);
+  assert.equal(imapOut.nextCursor.reconsentRequired, undefined);
+  assert.equal(imapOut.nextCursor.missingScopes, undefined);
+  assert.equal(assessMailboxSyncHealth(imapOut.nextCursor).healthy, true);
 });

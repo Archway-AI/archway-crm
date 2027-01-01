@@ -100,8 +100,8 @@ describe('R5 P0-5 + P0-6 live PG18: OAuth privacy tier onboarding and Microsoft 
       mailboxAdapters: {
         m365: {
           provider: 'm365',
-          async sync() {
-            return { messages: [], nextCursor: { syncHealth: 'healthy' } };
+          async sync(cursor) {
+            return { messages: [], nextCursor: { ...(cursor ?? {}), syncHealth: 'healthy' } };
           },
           async send() {
             graphSendCalls += 1;
@@ -372,5 +372,150 @@ describe('R5 P0-5 + P0-6 live PG18: OAuth privacy tier onboarding and Microsoft 
     const sendOkJson = await sendOkRes.json();
     assert.equal(sendOkJson.ok, true);
     assert.equal(graphSendCalls, 1);
+  });
+
+  it('persists reconsentRequired on manual POST /v1/mailboxes/:id/sync MAILBOX_INSUFFICIENT_SCOPE and clears it on OAuth re-consent and healthy manual sync', async () => {
+    // 1. Connect Microsoft 365 without Mail.Read or Mail.ReadWrite so sync itself lacks required scopes
+    msScopeToGrant = 'openid email profile offline_access User.Read';
+    const startNoRead = await app
+      .fetch(
+        new Request('http://local/v1/oauth/microsoft/start', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ scope_preset: 'mail_only' }),
+        }),
+      )
+      .then((r) => r.json());
+    const cbNoRead = await app
+      .fetch(
+        new Request(
+          `http://local/v1/oauth/microsoft/callback?code=ms_code_noread&state=${encodeURIComponent(startNoRead.state)}&format=json`,
+        ),
+      )
+      .then((r) => r.json());
+    assert.equal(cbNoRead.ok, true);
+    assert.equal(cbNoRead.reconsentRequired, true);
+
+    // 2. Manual sync fails closed 403 MAILBOX_INSUFFICIENT_SCOPE and persists reconsentRequired + missingScopes in cursor_json
+    const syncBlockedRes = await app.fetch(
+      new Request(`http://local/v1/mailboxes/${cbNoRead.mailboxId}/sync`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({}),
+      }),
+    );
+    assert.equal(syncBlockedRes.status, 403);
+    const syncBlockedJson = await syncBlockedRes.json();
+    assert.equal(syncBlockedJson.error.code, 'MAILBOX_INSUFFICIENT_SCOPE');
+    assert.equal(syncBlockedJson.error.details.reconnect_required, true);
+
+    const cursorAfterBlockedSync = (
+      await withOrgReadQuery(
+        appPool,
+        ORG,
+        `SELECT cursor_json FROM public.crm_mailboxes WHERE id = $1`,
+        [cbNoRead.mailboxId],
+      )
+    ).rows[0].cursor_json;
+    assert.equal(cursorAfterBlockedSync.syncHealth, 'degraded');
+    assert.equal(cursorAfterBlockedSync.reconsentRequired, true);
+    assert.deepEqual(cursorAfterBlockedSync.missingScopes, ['Mail.ReadWrite']);
+
+    const healthBlocked = await app
+      .fetch(new Request('http://local/v1/ops/delivery-health', { headers: authHeaders() }))
+      .then((r) => r.json());
+    const blockedItem = healthBlocked.mailboxes.find((m) => m.id === cbNoRead.mailboxId);
+    assert.equal(blockedItem.healthy, false);
+    assert.equal(blockedItem.code, 'reconsent_required');
+
+    // 3. Re-consent with Mail.ReadWrite + Mail.Send clears stale cursor reconsentRequired immediately BEFORE next sync tick
+    msScopeToGrant = 'openid email profile offline_access User.Read Mail.ReadWrite Mail.Send';
+    const startRecovered = await app
+      .fetch(
+        new Request('http://local/v1/oauth/microsoft/start', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ scope_preset: 'mail_only' }),
+        }),
+      )
+      .then((r) => r.json());
+    const cbRecovered = await app
+      .fetch(
+        new Request(
+          `http://local/v1/oauth/microsoft/callback?code=ms_code_recovered&state=${encodeURIComponent(startRecovered.state)}&format=json`,
+        ),
+      )
+      .then((r) => r.json());
+    assert.equal(cbRecovered.ok, true);
+    assert.equal(cbRecovered.reconsentRequired, false);
+
+    const cursorAfterReconsent = (
+      await withOrgReadQuery(
+        appPool,
+        ORG,
+        `SELECT cursor_json FROM public.crm_mailboxes WHERE id = $1`,
+        [cbRecovered.mailboxId],
+      )
+    ).rows[0].cursor_json;
+    assert.equal(cursorAfterReconsent.reconsentRequired, undefined);
+    assert.equal(cursorAfterReconsent.missingScopes, undefined);
+    assert.equal(cursorAfterReconsent.lastSyncError, undefined);
+    assert.equal(cursorAfterReconsent.syncHealth, 'healthy');
+
+    const healthAfterReconsent = await app
+      .fetch(new Request('http://local/v1/ops/delivery-health', { headers: authHeaders() }))
+      .then((r) => r.json());
+    const reconsentedItem = healthAfterReconsent.mailboxes.find((m) => m.id === cbRecovered.mailboxId);
+    assert.equal(reconsentedItem.healthy, true);
+    assert.equal(reconsentedItem.code, 'healthy');
+
+    // 4. Even if stale reconsentRequired/missingScopes remained on cursor_json, healthy manual sync clears them cleanly
+    await withOrgWriteQuery(
+      appPool,
+      ORG,
+      `UPDATE public.crm_mailboxes SET cursor_json = $2::jsonb WHERE id = $1`,
+      [
+        cbRecovered.mailboxId,
+        JSON.stringify({
+          syncHealth: 'degraded',
+          lastSyncError: 'MAILBOX_INSUFFICIENT_SCOPE: stale pre-reconsent error',
+          reconsentRequired: true,
+          missingScopes: ['Mail.ReadWrite'],
+        }),
+      ],
+    );
+
+    const syncRecoveredRes = await app.fetch(
+      new Request(`http://local/v1/mailboxes/${cbRecovered.mailboxId}/sync`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({}),
+      }),
+    );
+    assert.equal(syncRecoveredRes.status, 200);
+    const syncRecoveredJson = await syncRecoveredRes.json();
+    assert.equal(syncRecoveredJson.ok, true);
+    assert.equal(syncRecoveredJson.sync_health, 'healthy');
+
+    const cursorAfterManualSync = (
+      await withOrgReadQuery(
+        appPool,
+        ORG,
+        `SELECT cursor_json FROM public.crm_mailboxes WHERE id = $1`,
+        [cbRecovered.mailboxId],
+      )
+    ).rows[0].cursor_json;
+    assert.equal(cursorAfterManualSync.reconsentRequired, undefined);
+    assert.equal(cursorAfterManualSync.missingScopes, undefined);
+    assert.equal(cursorAfterManualSync.lastSyncError, undefined);
+    assert.equal(cursorAfterManualSync.syncHealth, 'healthy');
+    assert.ok(typeof cursorAfterManualSync.lastHealthySyncAt === 'string' && cursorAfterManualSync.lastHealthySyncAt.length > 0);
+
+    const healthAfterManualSync = await app
+      .fetch(new Request('http://local/v1/ops/delivery-health', { headers: authHeaders() }))
+      .then((r) => r.json());
+    const syncedItem = healthAfterManualSync.mailboxes.find((m) => m.id === cbRecovered.mailboxId);
+    assert.equal(syncedItem.healthy, true);
+    assert.equal(syncedItem.code, 'healthy');
   });
 });

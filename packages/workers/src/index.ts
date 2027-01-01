@@ -301,11 +301,16 @@ export async function runOrgMailboxSyncSweep(
   ): Record<string, unknown> => {
     const nowIso = new Date().toISOString();
     if (
-      provider !== 'gmail' &&
+      (provider !== 'gmail' || prevCursor.reconsentRequired === true) &&
       prevCursor.syncHealth === 'degraded' &&
       nextCursor.syncHealth === 'degraded' &&
       nextCursor.lastSyncError === prevCursor.lastSyncError &&
-      assessMailboxSyncHealth({ ...nextCursor, syncHealth: 'healthy', reconsentRequired: false }).healthy
+      assessMailboxSyncHealth({
+        ...nextCursor,
+        syncHealth: 'healthy',
+        reconsentRequired: false,
+        missingScopes: undefined,
+      }).healthy
     ) {
       const recovered: Record<string, unknown> = { ...nextCursor };
       recovered.syncHealth = 'healthy';
@@ -317,26 +322,30 @@ export async function runOrgMailboxSyncSweep(
       delete recovered.missingScopes;
       return recovered;
     }
-    if (assessMailboxSyncHealth(nextCursor).healthy) {
+    const withoutStaleReconsent: Record<string, unknown> = { ...nextCursor };
+    delete withoutStaleReconsent.reconsentRequired;
+    delete withoutStaleReconsent.missingScopes;
+    if (assessMailboxSyncHealth(withoutStaleReconsent).healthy) {
+      delete withoutStaleReconsent.lastSyncError;
       const hasNewHealthyTs =
-        typeof nextCursor.lastHealthySyncAt === 'string' &&
-        nextCursor.lastHealthySyncAt.trim().length > 0 &&
-        nextCursor.lastHealthySyncAt !== prevCursor.lastHealthySyncAt;
+        typeof withoutStaleReconsent.lastHealthySyncAt === 'string' &&
+        withoutStaleReconsent.lastHealthySyncAt.trim().length > 0 &&
+        withoutStaleReconsent.lastHealthySyncAt !== prevCursor.lastHealthySyncAt;
       const hasNewSyncedTs =
-        typeof nextCursor.lastSyncedAt === 'string' &&
-        nextCursor.lastSyncedAt.trim().length > 0 &&
-        nextCursor.lastSyncedAt !== prevCursor.lastSyncedAt;
+        typeof withoutStaleReconsent.lastSyncedAt === 'string' &&
+        withoutStaleReconsent.lastSyncedAt.trim().length > 0 &&
+        withoutStaleReconsent.lastSyncedAt !== prevCursor.lastSyncedAt;
       return {
-        ...nextCursor,
+        ...withoutStaleReconsent,
         syncHealth: 'healthy',
         lastSyncAttemptAt:
-          typeof nextCursor.lastSyncAttemptAt === 'string' &&
-          nextCursor.lastSyncAttemptAt.trim().length > 0 &&
-          nextCursor.lastSyncAttemptAt !== prevCursor.lastSyncAttemptAt
-            ? nextCursor.lastSyncAttemptAt
+          typeof withoutStaleReconsent.lastSyncAttemptAt === 'string' &&
+          withoutStaleReconsent.lastSyncAttemptAt.trim().length > 0 &&
+          withoutStaleReconsent.lastSyncAttemptAt !== prevCursor.lastSyncAttemptAt
+            ? withoutStaleReconsent.lastSyncAttemptAt
             : nowIso,
-        lastSyncedAt: hasNewSyncedTs ? nextCursor.lastSyncedAt : nowIso,
-        lastHealthySyncAt: hasNewHealthyTs ? nextCursor.lastHealthySyncAt : nowIso,
+        lastSyncedAt: hasNewSyncedTs ? withoutStaleReconsent.lastSyncedAt : nowIso,
+        lastHealthySyncAt: hasNewHealthyTs ? withoutStaleReconsent.lastHealthySyncAt : nowIso,
       };
     }
     return nextCursor;
