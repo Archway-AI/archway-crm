@@ -35,14 +35,17 @@ const { renderToStaticMarkup } = require('react-dom/server');
 const { NextRequest } = require('next/server');
 
 const {
+  APOLLO_EMPLOYEE_BAND_OPTIONS,
   APOLLO_SETUP_HREF,
   ApolloProspectWorkflow,
   buildApolloSearchPayload,
   formatProspectDisplayName,
   matchExistingCrmRecord,
   parseApolloApiError,
+  resolveApolloEnrichOutcome,
   runApolloEnrichRequest,
   runApolloSearchRequest,
+  summarizeApolloImportResult,
 } = require('../src/components/ApolloProspectModal.tsx');
 const { DirectoryView } = require('../src/components/DirectoryView.tsx');
 const { DEMO_COMPANIES, DEMO_METADATA, DEMO_PEOPLE } = require('../src/lib/demo-data.ts');
@@ -98,15 +101,22 @@ const SAMPLE_PROSPECTS = [
 ];
 
 describe('ApolloProspectModal domain helpers and request contracts', () => {
-  it('builds strict Apollo search payloads without empty filters and normalizes domains', () => {
+  it('builds strict Apollo search payloads without empty filters, keeps commas inside locations, and uses Apollo 10k+ band syntax', () => {
+    const tenKPlus = APOLLO_EMPLOYEE_BAND_OPTIONS.find((opt) => opt.label === '10k+');
+    assert.deepEqual(tenKPlus, { value: '10001,', label: '10k+' });
+    assert.equal(
+      APOLLO_EMPLOYEE_BAND_OPTIONS.some((opt) => opt.value === '10001+'),
+      false,
+    );
+
     const payload = buildApolloSearchPayload(
       {
         keywords: '  cold chain  ',
         titles: 'VP of Operations, Head of Sales, vp of operations',
         domains: 'https://www.FjordCold.example/about, pacificcraft.co',
-        locations: 'Seattle, New York',
+        locations: 'Seattle, WA; New York, NY\nseattle, wa',
         seniorities: ['vp', 'head'],
-        employeeBands: ['51,200'],
+        employeeBands: ['51,200', '10001,'],
       },
       { page: 2, perPage: 25, importToCrm: false },
     );
@@ -118,10 +128,20 @@ describe('ApolloProspectModal domain helpers and request contracts', () => {
       q_keywords: 'cold chain',
       person_titles: ['VP of Operations', 'Head of Sales'],
       q_organization_domains: ['fjordcold.example', 'pacificcraft.co'],
-      person_locations: ['Seattle', 'New York'],
+      person_locations: ['Seattle, WA', 'New York, NY'],
       person_seniorities: ['vp', 'head'],
-      organization_num_employees_ranges: ['51,200'],
+      organization_num_employees_ranges: ['51,200', '10001,'],
     });
+
+    const singleCityCountry = buildApolloSearchPayload({
+      keywords: '',
+      titles: '',
+      domains: '',
+      locations: 'Seattle, United States',
+      seniorities: [],
+      employeeBands: [],
+    });
+    assert.deepEqual(singleCityCountry.person_locations, ['Seattle, United States']);
 
     const importPayload = buildApolloSearchPayload(
       { keywords: '', titles: '', domains: '', locations: '', seniorities: [], employeeBands: [] },
@@ -133,6 +153,158 @@ describe('ApolloProspectModal domain helpers and request contracts', () => {
       import_to_crm: true,
       selected_apollo_ids: ['ap_1', 'ap_2'],
     });
+  });
+
+  it('parses partial-enrichment 429 responses, preserves remainingPersonIds on a second non-partial 429 retry, and merges on final success', () => {
+    const partialError = parseApolloApiError(429, {
+      ok: false,
+      error: {
+        code: 'APOLLO_RATE_LIMITED',
+        message: 'Apollo rate limit reached (1/2 chunks persisted; retry to enrich remaining targets without re-spending credits)',
+        details: {
+          partial: true,
+          completed_chunks: 1,
+          total_chunks: 2,
+          failed_chunk_index: 1,
+          credits_estimated: 3,
+          credits_consumed: 1,
+          enriched: 1,
+          updated: 1,
+          unresolved: 0,
+          duplicates: 0,
+          suppressed: 0,
+          duplicate_conflicts: [],
+          people: [
+            {
+              person_id: '01944444-2000-7000-8000-000000000901',
+              apollo_id: 'ap_search_soren',
+              status: 'enriched',
+              email: 'soren@fjordcold.example',
+              phone: null,
+            },
+          ],
+          remaining_person_ids: [
+            '01944444-2000-7000-8000-000000000902',
+            '01944444-2000-7000-8000-000000000903',
+          ],
+        },
+      },
+    });
+    assert.equal(partialError.kind, 'partial_enrich');
+    assert.deepEqual(partialError.remainingPersonIds, [
+      '01944444-2000-7000-8000-000000000902',
+      '01944444-2000-7000-8000-000000000903',
+    ]);
+    assert.equal(partialError.partial.enriched, 1);
+
+    // First attempt hits mid-batch 429
+    const afterFirstPartial = resolveApolloEnrichOutcome(
+      { step: 'confirm', enrichResult: null, errorState: null },
+      { ok: false, error: partialError },
+    );
+    assert.equal(afterFirstPartial.step, 'result');
+    assert.equal(afterFirstPartial.errorState?.kind, 'partial_enrich');
+    assert.deepEqual(afterFirstPartial.errorState.remainingPersonIds, [
+      '01944444-2000-7000-8000-000000000902',
+      '01944444-2000-7000-8000-000000000903',
+    ]);
+    assert.match(afterFirstPartial.completedSummary ?? '', /partially completed/);
+    assert.doesNotMatch(afterFirstPartial.completedSummary ?? '', /Apollo enrichment complete:/);
+
+    // Retry attempt hits a second 429 before any chunk persists (no details.partial)
+    const secondRateLimit = parseApolloApiError(429, {
+      ok: false,
+      error: {
+        code: 'APOLLO_RATE_LIMITED',
+        message: 'Apollo rate limit exceeded; retry shortly.',
+      },
+    });
+    assert.equal(secondRateLimit.kind, 'error');
+
+    const afterSecondRateLimit = resolveApolloEnrichOutcome(
+      afterFirstPartial,
+      { ok: false, error: secondRateLimit },
+      afterFirstPartial.errorState.remainingPersonIds,
+    );
+    assert.equal(afterSecondRateLimit.step, 'result');
+    assert.equal(afterSecondRateLimit.errorState?.kind, 'partial_enrich');
+    assert.equal(afterSecondRateLimit.errorState.message, 'Apollo rate limit exceeded; retry shortly.');
+    assert.deepEqual(afterSecondRateLimit.errorState.remainingPersonIds, [
+      '01944444-2000-7000-8000-000000000902',
+      '01944444-2000-7000-8000-000000000903',
+    ]);
+    assert.equal(afterSecondRateLimit.enrichResult?.enriched, 1);
+    assert.equal(afterSecondRateLimit.completedSummary, null);
+
+    // Final retry succeeds and merges persisted counts with previous partial chunk
+    const afterFinalSuccess = resolveApolloEnrichOutcome(
+      afterSecondRateLimit,
+      {
+        ok: true,
+        data: {
+          ok: true,
+          confirmation_required: false,
+          credits_estimated: 2,
+          credits_consumed: 2,
+          enriched: 2,
+          updated: 2,
+          unresolved: 0,
+          duplicates: 0,
+          suppressed: 0,
+          duplicate_conflicts: [],
+          people: [
+            {
+              person_id: '01944444-2000-7000-8000-000000000902',
+              apollo_id: 'ap_search_priya',
+              status: 'enriched',
+              email: 'priya@example.com',
+              phone: null,
+            },
+            {
+              person_id: '01944444-2000-7000-8000-000000000903',
+              apollo_id: 'ap_search_morgan',
+              status: 'enriched',
+              email: 'morgan@harborline.io',
+              phone: null,
+            },
+          ],
+        },
+      },
+      afterSecondRateLimit.errorState.remainingPersonIds,
+    );
+    assert.equal(afterFinalSuccess.step, 'result');
+    assert.equal(afterFinalSuccess.errorState, null);
+    assert.equal(afterFinalSuccess.enrichResult?.enriched, 3);
+    assert.equal(afterFinalSuccess.enrichResult?.credits_consumed, 3);
+    assert.equal(afterFinalSuccess.enrichResult?.people.length, 3);
+    assert.match(afterFinalSuccess.completedSummary ?? '', /^Apollo enrichment complete: 3 enriched/);
+  });
+
+  it('summarizes Step 2a imported email-less records for directory refresh on early close/back', () => {
+    assert.equal(
+      summarizeApolloImportResult({
+        companies: 0,
+        people: 0,
+        updated: 0,
+        enrichment_required: 0,
+        duplicates: 1,
+        suppressed: 0,
+        person_ids: [],
+      }),
+      null,
+    );
+    assert.equal(
+      summarizeApolloImportResult({
+        companies: 1,
+        people: 2,
+        updated: 0,
+        enrichment_required: 2,
+        duplicates: 0,
+        suppressed: 0,
+        person_ids: ['p1', 'p2'],
+      }),
+      'Imported from Apollo (0 credits spent): 2 new contacts, 1 company.',
+    );
   });
 
   it('formats redacted prospect names and matches existing CRM records by email, apollo_id, or company domain', () => {
@@ -295,6 +467,8 @@ describe('ApolloProspectWorkflow rendered UI states', () => {
       }),
     );
 
+    assert.match(html, /Locations \(semicolon-separated\)/);
+    assert.match(html, /placeholder="Seattle, WA; New York, NY"/);
     assert.match(html, /Search Apollo \(0 credits\)/);
     assert.match(html, /Soren Kj\*\*\*/);
     assert.match(html, /Redacted/);
@@ -411,6 +585,58 @@ describe('ApolloProspectWorkflow rendered UI states', () => {
     assert.match(html, /href="\/records\/person\/01944444-2000-7000-8000-000000000901"/);
   });
 
+  it('Step 3 suppresses the green completion banner while partial_enrich retries remain', () => {
+    const partialError = parseApolloApiError(429, {
+      ok: false,
+      error: {
+        code: 'APOLLO_RATE_LIMITED',
+        message: 'Apollo rate limit reached (1/2 chunks persisted).',
+        details: {
+          partial: true,
+          credits_estimated: 3,
+          credits_consumed: 1,
+          enriched: 1,
+          updated: 1,
+          unresolved: 0,
+          duplicates: 0,
+          suppressed: 0,
+          duplicate_conflicts: [],
+          people: [
+            {
+              person_id: '01944444-2000-7000-8000-000000000901',
+              apollo_id: 'ap_search_soren',
+              status: 'enriched',
+              email: 'soren@fjordcold.example',
+              phone: null,
+            },
+          ],
+          remaining_person_ids: [
+            '01944444-2000-7000-8000-000000000902',
+            '01944444-2000-7000-8000-000000000903',
+          ],
+        },
+      },
+    });
+    assert.equal(partialError.kind, 'partial_enrich');
+
+    const html = renderToStaticMarkup(
+      createElement(ApolloProspectWorkflow, {
+        activeSlug: 'person',
+        onClose: () => {},
+        initialState: {
+          step: 'result',
+          enrichResult: partialError.partial,
+          errorState: partialError,
+        },
+      }),
+    );
+
+    assert.match(html, /Enrichment partially completed/);
+    assert.match(html, /Retry remaining 2 contacts/);
+    assert.match(html, /soren@fjordcold\.example/);
+    assert.doesNotMatch(html, /Apollo enrichment complete:/);
+  });
+
   it('renders clear setup guidance and link when 422 APOLLO_NOT_CONFIGURED occurs', () => {
     const err = parseApolloApiError(422, {
       ok: false,
@@ -494,6 +720,37 @@ describe('BFF preview-mode Apollo routes (/api/crm/enrichment/apollo/*)', () => 
     assert.equal(searchJson.previewMode, true);
     assert.equal(searchJson.imported, undefined);
     assert.ok(searchJson.prospects.some((p) => p.apollo_id === 'ap_preview_soren' && p.last_name_obfuscated === 'Kj***'));
+
+    // Preview location matcher: "Seattle, United States" must match Seattle without matching Portland or San Francisco
+    const seattleRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/enrichment/apollo/search', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ person_locations: ['Seattle, United States'], import_to_crm: false }),
+      }),
+      { params: Promise.resolve({ path: ['enrichment', 'apollo', 'search'] }) },
+    );
+    assert.equal(seattleRes.status, 200);
+    const seattleJson = await seattleRes.json();
+    assert.deepEqual(
+      seattleJson.prospects.map((p) => p.apollo_id),
+      ['ap_preview_soren', 'ap_preview_already'],
+    );
+
+    const multiLocRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/enrichment/apollo/search', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ person_locations: ['Seattle, WA', 'Portland, OR'], import_to_crm: false }),
+      }),
+      { params: Promise.resolve({ path: ['enrichment', 'apollo', 'search'] }) },
+    );
+    assert.equal(multiLocRes.status, 200);
+    const multiLocJson = await multiLocRes.json();
+    assert.deepEqual(
+      multiLocJson.prospects.map((p) => p.apollo_id),
+      ['ap_preview_soren', 'ap_preview_priya', 'ap_preview_already'],
+    );
 
     // Step 2a: Import selected subset
     const importRes = await crmProxy.POST(

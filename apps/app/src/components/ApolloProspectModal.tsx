@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useCallback, useId, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   Building2,
@@ -49,7 +49,7 @@ export const APOLLO_EMPLOYEE_BAND_OPTIONS: ReadonlyArray<{ value: string; label:
   { value: '501,1000', label: '501-1k' },
   { value: '1001,5000', label: '1k-5k' },
   { value: '5001,10000', label: '5k-10k' },
-  { value: '10001+', label: '10k+' },
+  { value: '10001,', label: '10k+' },
 ];
 
 export interface ApolloSearchFilters {
@@ -194,10 +194,10 @@ export interface ExistingCrmMatch {
   label: string;
 }
 
-export function parseFilterList(raw: string): string[] {
+export function parseFilterList(raw: string, separator: RegExp = /[,\n]+/): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const part of raw.split(/[,\n]+/)) {
+  for (const part of raw.split(separator)) {
     const trimmed = part.trim();
     if (!trimmed) continue;
     const key = trimmed.toLowerCase();
@@ -235,7 +235,7 @@ export function buildApolloSearchPayload(
     .slice(0, 50);
   if (domains.length > 0) payload.q_organization_domains = domains;
 
-  const locations = parseFilterList(filters.locations).slice(0, 25);
+  const locations = parseFilterList(filters.locations, /[;\n]+/).slice(0, 25);
   if (locations.length > 0) payload.person_locations = locations;
 
   const seniorities = [...new Set(filters.seniorities.map((s) => s.trim()).filter(Boolean))].slice(0, 15);
@@ -389,6 +389,168 @@ export function summarizeApolloEnrichResult(result: ApolloEnrichResponse): strin
   return `Apollo enrichment complete: ${parts.join(', ')}.`;
 }
 
+export function summarizeApolloPartialEnrichResult(
+  result: ApolloEnrichResponse,
+  remainingCount: number,
+): string {
+  const parts = [
+    `${result.enriched} enriched`,
+    `${result.updated} updated`,
+    `${result.unresolved} unresolved`,
+    `${result.duplicates} duplicate${result.duplicates === 1 ? '' : 's'}`,
+    `${result.suppressed} suppressed`,
+  ];
+  return `Apollo enrichment partially completed (${parts.join(', ')}; ${remainingCount} remaining to retry).`;
+}
+
+export function summarizeApolloImportResult(
+  imported: ApolloImportSummary | null | undefined,
+): string | null {
+  if (!imported) return null;
+  if (imported.people <= 0 && imported.companies <= 0 && imported.updated <= 0) {
+    return null;
+  }
+  const parts: string[] = [];
+  if (imported.people > 0) {
+    parts.push(`${imported.people} new contact${imported.people === 1 ? '' : 's'}`);
+  }
+  if (imported.companies > 0) {
+    parts.push(`${imported.companies} compan${imported.companies === 1 ? 'y' : 'ies'}`);
+  }
+  if (imported.updated > 0) {
+    parts.push(`${imported.updated} updated`);
+  }
+  return `Imported from Apollo (0 credits spent): ${parts.join(', ')}.`;
+}
+
+function mergeApolloEnrichResponses(
+  prev: ApolloEnrichResponse | null,
+  next: ApolloEnrichResponse,
+): ApolloEnrichResponse {
+  if (!prev) return next;
+  const peopleById = new Map<string, ApolloEnrichedPersonOutcome>();
+  for (const person of prev.people) {
+    peopleById.set(person.person_id, person);
+  }
+  for (const person of next.people) {
+    peopleById.set(person.person_id, person);
+  }
+  const hasConsumed = prev.credits_consumed !== undefined || next.credits_consumed !== undefined;
+  return {
+    ok: true,
+    confirmation_required: false,
+    credits_estimated: prev.credits_estimated,
+    ...(hasConsumed ? { credits_consumed: (prev.credits_consumed ?? 0) + (next.credits_consumed ?? 0) } : {}),
+    enriched: prev.enriched + next.enriched,
+    updated: prev.updated + next.updated,
+    unresolved: prev.unresolved + next.unresolved,
+    duplicates: prev.duplicates + next.duplicates,
+    suppressed: prev.suppressed + next.suppressed,
+    duplicate_conflicts: [...prev.duplicate_conflicts, ...next.duplicate_conflicts],
+    people: [...peopleById.values()],
+    ...(prev.previewMode !== undefined || next.previewMode !== undefined
+      ? { previewMode: prev.previewMode ?? next.previewMode }
+      : {}),
+  };
+}
+
+export interface ApolloEnrichOutcomeTransition {
+  step: ApolloWorkflowStep;
+  enrichResult: ApolloEnrichResponse | null;
+  errorState: ApolloErrorState | null;
+  completedSummary: string | null;
+}
+
+export function resolveApolloEnrichOutcome(
+  prev: {
+    step: ApolloWorkflowStep;
+    enrichResult: ApolloEnrichResponse | null;
+    errorState: ApolloErrorState | null;
+  },
+  outcome:
+    | { ok: true; data: ApolloCreditPreviewResponse | ApolloEnrichResponse }
+    | { ok: false; error: ApolloErrorState },
+  retryPersonIds?: readonly string[],
+): ApolloEnrichOutcomeTransition {
+  const normalizedRetryIds = (retryPersonIds ?? [])
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0);
+  const isRetry = normalizedRetryIds.length > 0;
+
+  if (outcome.ok) {
+    if (outcome.data.confirmation_required) {
+      return {
+        step: 'confirm',
+        enrichResult: prev.enrichResult,
+        errorState: null,
+        completedSummary: null,
+      };
+    }
+    const merged = isRetry ? mergeApolloEnrichResponses(prev.enrichResult, outcome.data) : outcome.data;
+    return {
+      step: 'result',
+      enrichResult: merged,
+      errorState: null,
+      completedSummary: summarizeApolloEnrichResult(merged),
+    };
+  }
+
+  if (outcome.error.kind === 'partial_enrich') {
+    const mergedPartial = isRetry
+      ? mergeApolloEnrichResponses(prev.enrichResult, outcome.error.partial)
+      : outcome.error.partial;
+    const remainingPersonIds = outcome.error.remainingPersonIds;
+    return {
+      step: 'result',
+      enrichResult: mergedPartial,
+      errorState: {
+        kind: 'partial_enrich',
+        message: outcome.error.message,
+        remainingPersonIds,
+        partial: mergedPartial,
+      },
+      completedSummary: summarizeApolloPartialEnrichResult(mergedPartial, remainingPersonIds.length),
+    };
+  }
+
+  if (isRetry && outcome.error.kind !== 'not_configured') {
+    const preservedPartial: ApolloEnrichResponse =
+      prev.enrichResult ??
+      (prev.errorState?.kind === 'partial_enrich'
+        ? prev.errorState.partial
+        : {
+            ok: true,
+            confirmation_required: false,
+            credits_estimated: normalizedRetryIds.length,
+            enriched: 0,
+            updated: 0,
+            unresolved: 0,
+            duplicates: 0,
+            suppressed: 0,
+            duplicate_conflicts: [],
+            people: [],
+          });
+    return {
+      step: 'result',
+      enrichResult: preservedPartial,
+      errorState: {
+        kind: 'partial_enrich',
+        message: outcome.error.message,
+        remainingPersonIds: normalizedRetryIds,
+        partial: preservedPartial,
+      },
+      completedSummary: null,
+    };
+  }
+
+  return {
+    step: prev.step,
+    enrichResult: prev.enrichResult,
+    errorState: outcome.error,
+    completedSummary: null,
+  };
+}
+
 export async function runApolloSearchRequest(
   filters: ApolloSearchFilters,
   opts: {
@@ -463,6 +625,7 @@ export interface ApolloProspectWorkflowProps {
   existingRecords?: ReadonlyArray<Record<string, unknown>>;
   onClose: () => void;
   onCompleted?: (summary: string) => void;
+  registerFlushPendingImport?: (flush: (() => void) | null) => void;
   initialState?: ApolloProspectWorkflowInitialState;
   fetchImpl?: typeof fetch;
 }
@@ -488,6 +651,7 @@ export function ApolloProspectWorkflow({
   existingRecords = [],
   onClose,
   onCompleted,
+  registerFlushPendingImport,
   initialState,
   fetchImpl,
 }: ApolloProspectWorkflowProps) {
@@ -524,6 +688,28 @@ export function ApolloProspectWorkflow({
   const [errorState, setErrorState] = useState<ApolloErrorState | null>(
     initialState?.errorState ?? null,
   );
+  const pendingImportNoticeRef = useRef<string | null>(
+    initialState?.step === 'result' ? null : summarizeApolloImportResult(initialState?.importSummary),
+  );
+
+  const flushPendingImport = useCallback(() => {
+    const notice = pendingImportNoticeRef.current;
+    if (!notice) return;
+    pendingImportNoticeRef.current = null;
+    onCompleted?.(notice);
+    router.refresh();
+  }, [onCompleted, router]);
+
+  useEffect(() => {
+    if (!registerFlushPendingImport) return;
+    registerFlushPendingImport(flushPendingImport);
+    return () => registerFlushPendingImport(null);
+  }, [flushPendingImport, registerFlushPendingImport]);
+
+  const handleClose = useCallback(() => {
+    flushPendingImport();
+    onClose();
+  }, [flushPendingImport, onClose]);
 
   const busy = phase !== 'idle';
 
@@ -555,6 +741,7 @@ export function ApolloProspectWorkflow({
 
   const executeSearch = useCallback(
     async (page = 1) => {
+      flushPendingImport();
       setPhase('searching');
       setErrorState(null);
       try {
@@ -584,7 +771,7 @@ export function ApolloProspectWorkflow({
         setPhase('idle');
       }
     },
-    [fetchImpl, filters],
+    [fetchImpl, filters, flushPendingImport],
   );
 
   const handleSearchSubmit = (event: FormEvent) => {
@@ -611,6 +798,10 @@ export function ApolloProspectWorkflow({
       setSearchResult(importRes.data);
       const imported = importRes.data.imported ?? null;
       setImportSummary(imported);
+      const importedNotice = summarizeApolloImportResult(imported);
+      if (importedNotice) {
+        pendingImportNoticeRef.current = importedNotice;
+      }
 
       const previewRes = await runApolloEnrichRequest(
         {
@@ -630,6 +821,7 @@ export function ApolloProspectWorkflow({
       } else {
         setEnrichResult(previewRes.data);
         setStep('result');
+        pendingImportNoticeRef.current = null;
         const summary = summarizeApolloEnrichResult(previewRes.data);
         onCompleted?.(summary);
         router.refresh();
@@ -646,11 +838,18 @@ export function ApolloProspectWorkflow({
 
   const handleConfirmEnrich = async (retryPersonIds?: string[]) => {
     if (!access.canWrite()) return;
+    const isRetry = Boolean(retryPersonIds && retryPersonIds.length > 0);
     setPhase('enriching');
-    setErrorState(null);
+    if (!isRetry) {
+      setErrorState(null);
+    }
+    const snapshot = { step, enrichResult, errorState };
+    let outcome:
+      | { ok: true; data: ApolloCreditPreviewResponse | ApolloEnrichResponse }
+      | { ok: false; error: ApolloErrorState };
     try {
-      const res = await runApolloEnrichRequest(
-        retryPersonIds && retryPersonIds.length > 0
+      outcome = await runApolloEnrichRequest(
+        isRetry
           ? {
               personIds: retryPersonIds,
               revealPersonalEmails,
@@ -663,28 +862,26 @@ export function ApolloProspectWorkflow({
             },
         fetchImpl,
       );
-      if (!res.ok) {
-        setErrorState(res.error);
-        if (res.error.kind === 'partial_enrich') {
-          setEnrichResult(res.error.partial);
-          setStep('result');
-          onCompleted?.(summarizeApolloEnrichResult(res.error.partial));
-          router.refresh();
-        }
-        return;
-      }
-      if (!res.data.confirmation_required) {
-        setEnrichResult(res.data);
-        setStep('result');
-        const summary = summarizeApolloEnrichResult(res.data);
-        onCompleted?.(summary);
+    } catch (err) {
+      outcome = {
+        ok: false,
+        error: {
+          kind: 'error',
+          message: err instanceof Error ? err.message : 'Network error running Apollo enrichment.',
+        },
+      };
+    }
+
+    try {
+      const next = resolveApolloEnrichOutcome(snapshot, outcome, retryPersonIds);
+      setStep(next.step);
+      setEnrichResult(next.enrichResult);
+      setErrorState(next.errorState);
+      if (next.completedSummary) {
+        pendingImportNoticeRef.current = null;
+        onCompleted?.(next.completedSummary);
         router.refresh();
       }
-    } catch (err) {
-      setErrorState({
-        kind: 'error',
-        message: err instanceof Error ? err.message : 'Network error running Apollo enrichment.',
-      });
     } finally {
       setPhase('idle');
     }
@@ -720,7 +917,7 @@ export function ApolloProspectWorkflow({
             such as <code>env:CRM_ENRICH_APOLLO_KEY</code> (or <code>connect:apollo/api</code>).
           </p>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-            <Link href={APOLLO_SETUP_HREF} className="crm-btn crm-btn-sm" onClick={onClose}>
+            <Link href={APOLLO_SETUP_HREF} className="crm-btn crm-btn-sm" onClick={handleClose}>
               Configure Apollo enrichment
               <ExternalLink size={12} aria-hidden="true" />
             </Link>
@@ -749,8 +946,9 @@ export function ApolloProspectWorkflow({
                 disabled={busy || access.paused}
                 onClick={() => void handleConfirmEnrich(errorState.remainingPersonIds)}
               >
-                Retry remaining {errorState.remainingPersonIds.length} contact
-                {errorState.remainingPersonIds.length === 1 ? '' : 's'}
+                {phase === 'enriching'
+                  ? `Retrying ${errorState.remainingPersonIds.length} contact${errorState.remainingPersonIds.length === 1 ? '' : 's'}…`
+                  : `Retry remaining ${errorState.remainingPersonIds.length} contact${errorState.remainingPersonIds.length === 1 ? '' : 's'}`}
               </Button>
             </div>
           )}
@@ -786,12 +984,12 @@ export function ApolloProspectWorkflow({
               </label>
 
               <label className="crm-form-field" htmlFor={`${idPrefix}-locations`}>
-                <span className="crm-form-label">Location</span>
+                <span className="crm-form-label">Locations (semicolon-separated)</span>
                 <input
                   id={`${idPrefix}-locations`}
                   className="crm-input"
                   type="text"
-                  placeholder="Seattle, United States"
+                  placeholder="Seattle, WA; New York, NY"
                   value={filters.locations}
                   onChange={(e) => setFilters((prev) => ({ ...prev, locations: e.target.value }))}
                 />
@@ -1042,7 +1240,7 @@ export function ApolloProspectWorkflow({
               )}
 
               <DialogFooter className="justify-between">
-                <Button type="button" variant="secondary" disabled={busy} onClick={onClose}>
+                <Button type="button" variant="secondary" disabled={busy} onClick={handleClose}>
                   Cancel
                 </Button>
                 <Button
@@ -1169,6 +1367,7 @@ export function ApolloProspectWorkflow({
               variant="secondary"
               disabled={busy}
               onClick={() => {
+                flushPendingImport();
                 setErrorState(null);
                 setStep('search');
               }}
@@ -1180,6 +1379,7 @@ export function ApolloProspectWorkflow({
                 type="button"
                 variant="ink"
                 onClick={() => {
+                  pendingImportNoticeRef.current = null;
                   onCompleted?.('Imported Apollo selection; no credits needed for enrichment.');
                   router.refresh();
                   onClose();
@@ -1206,16 +1406,18 @@ export function ApolloProspectWorkflow({
 
       {step === 'result' && enrichResult && (
         <section aria-label="Apollo enrichment summary" style={{ display: 'grid', gap: '0.875rem' }}>
-          <div
-            className="crm-subtle-banner"
-            role="status"
-            style={{ backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}
-          >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-              <CheckCircle2 size={14} aria-hidden="true" />
-              {summarizeApolloEnrichResult(enrichResult)}
-            </span>
-          </div>
+          {!errorState && (
+            <div
+              className="crm-subtle-banner"
+              role="status"
+              style={{ backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                <CheckCircle2 size={14} aria-hidden="true" />
+                {summarizeApolloEnrichResult(enrichResult)}
+              </span>
+            </div>
+          )}
 
           <div
             className="crm-card"
@@ -1272,7 +1474,7 @@ export function ApolloProspectWorkflow({
                       <td>
                         <Link
                           href={`/records/person/${encodeURIComponent(person.person_id)}`}
-                          onClick={onClose}
+                          onClick={handleClose}
                         >
                           {person.apollo_id ?? person.person_id}
                         </Link>
@@ -1317,7 +1519,7 @@ export function ApolloProspectWorkflow({
             >
               Search more prospects
             </Button>
-            <Button type="button" variant="ink" onClick={onClose}>
+            <Button type="button" variant="ink" onClick={handleClose}>
               Done
             </Button>
           </DialogFooter>
@@ -1340,11 +1542,20 @@ export function ApolloProspectModal({
   onClose: () => void;
   onCompleted?: (summary: string) => void;
 }) {
+  const flushPendingImportRef = useRef<(() => void) | null>(null);
+  const registerFlushPendingImport = useCallback((fn: (() => void) | null) => {
+    flushPendingImportRef.current = fn;
+  }, []);
+  const handleModalClose = useCallback(() => {
+    flushPendingImportRef.current?.();
+    onClose();
+  }, [onClose]);
+
   return (
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (!next) onClose();
+        if (!next) handleModalClose();
       }}
     >
       <DialogContent
@@ -1361,8 +1572,9 @@ export function ApolloProspectModal({
           <ApolloProspectWorkflow
             activeSlug={activeSlug}
             existingRecords={existingRecords}
-            onClose={onClose}
+            onClose={handleModalClose}
             onCompleted={onCompleted}
+            registerFlushPendingImport={registerFlushPendingImport}
           />
         )}
       </DialogContent>

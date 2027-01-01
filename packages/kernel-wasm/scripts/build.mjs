@@ -106,9 +106,17 @@ export function detectToolchains({ spawnSyncImpl = spawnSync } = {}) {
   return { hasCargo, hasDocker };
 }
 
+export function getCargoBuildArgs(rootDir = DEFAULT_ROOT_DIR) {
+  const args = ['build', '-p', 'crm-kernel', '--target', WASM_TARGET, '--release'];
+  if (existsSync(resolve(rootDir, 'Cargo.lock'))) {
+    args.push('--locked');
+  }
+  return args;
+}
+
 function defaultBuildWithCargo({ rootDir, wasmOut, env }) {
   mkdirSync(resolve(wasmOut, '..'), { recursive: true });
-  execFileSync('cargo', ['build', '-p', 'crm-kernel', '--target', WASM_TARGET, '--release'], {
+  execFileSync('cargo', getCargoBuildArgs(rootDir), {
     cwd: rootDir,
     stdio: 'inherit',
     env,

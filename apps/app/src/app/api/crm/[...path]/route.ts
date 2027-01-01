@@ -1262,12 +1262,33 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       ? parsedBody.organization_num_employees_ranges.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
       : [];
 
+    const matchesPreviewLocation = (hqRegion: string, loc: string): boolean => {
+      const regionSegments = hqRegion
+        .toLowerCase()
+        .split(',')
+        .map((segment) => segment.trim())
+        .filter(Boolean);
+      const locSegments = loc
+        .split(',')
+        .map((segment) => segment.trim())
+        .filter(Boolean);
+      if (locSegments.length === 0) return false;
+      return locSegments.every((part) =>
+        regionSegments.some(
+          (segment) =>
+            segment === part ||
+            segment.startsWith(part) ||
+            (part.length >= 3 && segment.includes(part)),
+        ),
+      );
+    };
+
     const matched = PREVIEW_APOLLO_PROSPECTS.filter((p) => {
       const hay = `${p.first_name} ${p.title} ${p.hq_region} ${p.company.name} ${p.company.domain} ${p.company.industry}`.toLowerCase();
       if (keywords && !hay.includes(keywords)) return false;
       if (titles.length > 0 && !titles.some((t) => p.title.toLowerCase().includes(t))) return false;
       if (domains.length > 0 && !domains.some((d) => p.company.domain.toLowerCase().includes(d))) return false;
-      if (locations.length > 0 && !locations.some((loc) => p.hq_region.toLowerCase().includes(loc))) return false;
+      if (locations.length > 0 && !locations.some((loc) => matchesPreviewLocation(p.hq_region, loc))) return false;
       if (seniorities.length > 0 && !seniorities.includes(p.seniority)) return false;
       if (empRanges.length > 0 && !empRanges.includes(p.company.employee_band)) return false;
       return true;

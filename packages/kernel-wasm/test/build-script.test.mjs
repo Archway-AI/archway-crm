@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   ensureKernelWasm,
+  getCargoBuildArgs,
   getLatestRustInputMtimeMs,
   inspectWasmArtifact,
 } from '../scripts/build.mjs';
@@ -170,6 +171,63 @@ describe('packages/kernel-wasm/scripts/build.mjs', () => {
     assert.equal(optOut.action, 'allowed_missing');
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /CRM_ALLOW_MISSING_WASM=1/);
+  });
+
+  it('passes --locked to cargo build when Cargo.lock exists and omits it otherwise', (t) => {
+    const { rootDir, wasmOut } = makeFixtureRepo(t);
+    const fakeBinDir = join(rootDir, 'fake-bin');
+    mkdirSync(fakeBinDir, { recursive: true });
+    const fakeCargo = join(fakeBinDir, 'cargo');
+    writeFileSync(
+      fakeCargo,
+      [
+        `#!${process.execPath}`,
+        "const fs = require('node:fs');",
+        "const path = require('node:path');",
+        "const hasLocked = process.argv.includes('--locked');",
+        "const expectLocked = process.env.EXPECT_LOCKED === '1';",
+        'if (hasLocked !== expectLocked) {',
+        '  console.error(`Expected --locked=${expectLocked}, got args=${JSON.stringify(process.argv.slice(2))}`);',
+        '  process.exit(2);',
+        '}',
+        "const outDir = path.join(process.cwd(), 'target', 'wasm32-unknown-unknown', 'release');",
+        'fs.mkdirSync(outDir, { recursive: true });',
+        "fs.writeFileSync(path.join(outDir, 'crm_kernel.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d]));",
+        '',
+      ].join('\n'),
+    );
+    chmodSync(fakeCargo, 0o755);
+
+    const pathEnv = `${fakeBinDir}:${process.env.PATH ?? ''}`;
+
+    // Without Cargo.lock -> must omit --locked
+    assert.equal(getCargoBuildArgs(rootDir).includes('--locked'), false);
+    const unlockedOutcome = ensureKernelWasm({
+      ifMissing: false,
+      rootDir,
+      wasmOut,
+      hasCargo: true,
+      hasDocker: false,
+      env: { ...process.env, PATH: pathEnv, EXPECT_LOCKED: '0' },
+      log: () => {},
+    });
+    assert.equal(unlockedOutcome.action, 'built');
+    assert.equal(unlockedOutcome.toolchain, 'cargo');
+
+    // With Cargo.lock -> must pass --locked
+    writeFileSync(join(rootDir, 'Cargo.lock'), '# lockfile\n');
+    assert.equal(getCargoBuildArgs(rootDir).includes('--locked'), true);
+    const lockedOutcome = ensureKernelWasm({
+      ifMissing: false,
+      rootDir,
+      wasmOut,
+      hasCargo: true,
+      hasDocker: false,
+      env: { ...process.env, PATH: pathEnv, EXPECT_LOCKED: '1' },
+      log: () => {},
+    });
+    assert.equal(lockedOutcome.action, 'built');
+    assert.equal(lockedOutcome.toolchain, 'cargo');
   });
 
   it('exits 0 rapidly via CLI --if-missing when repository dist/crm_kernel.wasm is already fresh', () => {
