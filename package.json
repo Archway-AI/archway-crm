@@ -34,6 +34,7 @@
     "smoke:app": "node scripts/smoke-ssr.mjs",
     "smoke:portals": "node scripts/smoke-portals.mjs",
     "verify:e2e": "node scripts/verify-ui-e2e.mjs",
+    "verify:ui:prod": "node scripts/verify-ui-production-e2e.mjs",
     "verify:founder": "node scripts/verify-founder-journey.mjs",
     "verify": "pnpm run build && pnpm run typecheck && pnpm run check && pnpm run verify:estate && pnpm run smoke:app && pnpm run smoke:portals",
     "db:schema:dump": "node scripts/db-schema.mjs --write",
