@@ -4,6 +4,14 @@ This document lists concrete limitations in Archway CRM `v2.7.0`, defines the da
 
 ## Known limitations (v2.7.0)
 
+### Quote PDF character repertoire (Latin/WinAnsi boundary)
+
+`packages/contracts/src/quote-pdf.ts` renders zero-dependency multi-page Latin/WinAnsi `%PDF-1.4` quote downloads without embedded CJK, Arabic, or Cyrillic TrueType fonts. Characters outside the WinAnsi Latin repertoire are replaced with `?` during PDF rendering, and `GET /v1/public/quotes/:token/pdf` emits `X-Quote-PDF-Charset: winansi` and `X-Quote-PDF-Unsupported-Glyphs: <count>` on every response (`0` for WinAnsi Latin text, or `> 0` when unsupported glyphs occur) so clients and operators can detect substitutions. The Astro 5 HTML Buyer Deal Room (`/q/[token]`) renders full UTF-8 text without substitution and remains the complete international view until embedded non-Latin TrueType PDF fonts ship.
+
+### Non-idempotent transport delivery confirmation (AWS SES)
+
+Transactional mail transports declare `supportsProviderIdempotency` (`packages/mail/src/index.ts`): Resend supports provider-side idempotency keys (`true`), while AWS SES (and any non-idempotent transport where `supportsProviderIdempotency` is `false`) does not (`false`). `CRM_MAIL_PROVIDER` accepts `resend`, `ses`, `sandbox`, or `shadow_sink` (SMTP is Lane 1 rep mailbox transport rather than a `CRM_MAIL_PROVIDER` option). For non-idempotent transports in `crm_buyer_effect_outbox`, the dispatcher records a pre-send `mail_attempt_started` marker and fails closed into `DELIVERY_UNCERTAIN` on ambiguous or dropped responses rather than auto-retrying and risking duplicate customer emails. Operators inspect provider logs and confirm delivery on `/governance` (calling `POST /v1/ops/delivery-health/buyer-outbox/:effectKey/confirm-sent`), or trigger a manual retry only after proving the provider never accepted the message.
+
 ### Bounded CSV exports and migration payload sizes
 
 - **Filtered CSV export (`POST /v1/objects/:slug/export.csv`):** Capped at `50,000` rows (`MAX_EXPORT_ROWS_CAP`) or `25 MiB` (`MAX_EXPORT_BYTES`) per request (`apps/api/src/routes-export.ts`). The API buffers page chunks in memory before sending the response so `X-Export-Row-Count`, `X-Export-Truncated`, `X-Export-Limit-Rows`, and `X-Export-Limit-Bytes` headers are exact. Asynchronous background CSV export jobs are not implemented yet.
@@ -14,7 +22,7 @@ This document lists concrete limitations in Archway CRM `v2.7.0`, defines the da
 
 Authenticated REST mutations with an `Idempotency-Key` header persist receipts in `crm_rest_idempotency_keys` (`packages/db/src/idempotency.ts`, `apps/api/src/idempotency-reconcile.ts`, `apps/api/src/app.ts`) with a 15-minute TTL (`DEFAULT_REST_IDEMPOTENCY_TTL_MS`), 20-second active lease heartbeats (`DEFAULT_REST_IDEMPOTENCY_HEARTBEAT_MS`), and 60-second stale in-progress reclaim (`DEFAULT_REST_IDEMPOTENCY_STALE_IN_PROGRESS_MS`). Response capture buffers up to `512 KiB` (`MAX_IDEMPOTENCY_RESPONSE_BYTES = 512 * 1024`) from a cloned stream. Responses above `512 KiB` prevent duplicate execution on replay, and store a compact receipt that omits the original body with `x-idempotency-body-omitted: true`.
 
-On quote issue, `compose-email`, public booking, and chunked CSV import, stale-claim reconciliation inspects committed records (`rest_idempotency_key` columns from migration `0036` and `crm_outbound_mail_intents`) before reclaiming an interrupted claim, and quote issue and public booking complete receipts inside the business transaction where practical. Callers must preserve the original `Idempotency-Key` across retries. If an ambiguous or unconfirmed write cannot be reconciled, the row enters non-reclaimable `receipt_uncertain` (excluded from stale reclaim and TTL sweeps) and retries fail closed with `409 IDEMPOTENCY_RECEIPT_UNCERTAIN` until the caller inspects the target resource.
+First-party composers (`Record360View` and `InboxWorkspace`) generate and retain a stable client `Idempotency-Key` across retries (`apps/app/src/lib/composer-idempotency.ts`). On quote issue, `compose-email`, public booking, and chunked CSV import, stale-claim reconciliation inspects committed records (`rest_idempotency_key` columns from migration `0036` and `crm_outbound_mail_intents`) before reclaiming an interrupted claim, and quote issue and public booking complete receipts inside the business transaction where practical. External API callers must also preserve the original `Idempotency-Key` across retries. If an ambiguous or unconfirmed write cannot be reconciled, the row enters non-reclaimable `receipt_uncertain` (excluded from stale reclaim and TTL sweeps) and retries fail closed with `409 IDEMPOTENCY_RECEIPT_UNCERTAIN` until the caller inspects the target resource.
 
 ### Ask SSE delivery behavior
 
@@ -26,7 +34,7 @@ When you connect a Gmail mailbox, initial bootstrap (`GmailWorkspaceAdapter` in 
 
 ### Multi-value contact fields
 
-Contact suppression and lookup index primary, secondary, and historical email addresses in `crm_contact_email_identities` alongside `crm_people.emails_json`, and incumbent Attio imports preserve secondary emails and domains in `custom_fields.secondary_emails` and `custom_fields.secondary_domains`. Native multi-value UI columns and indexed secondary company domains are not implemented yet.
+Contact suppression and lookup index primary, secondary, and historical email addresses in `crm_contact_email_identities` alongside `crm_people.emails_json`, extract multi-column CSV email fields (`Email`, `Additional email addresses`, `Work Email`, `Personal Email`, `Secondary Email`, `Other Email`, `Emails`, `Email 1` through `Email 3` and higher), and scan legacy `custom_fields` email keys inside SQL suppression checks. Native multi-value UI columns and indexed secondary company domains are not implemented yet.
 
 ### Apollo credit estimation and phone reveals
 
@@ -36,16 +44,16 @@ Contact suppression and lookup index primary, secondary, and historical email ad
 
 ### Migration gaps and manual rollback
 
-- Bulk CSV migration does not yet automate historical notes, timeline activities, historical meetings, Attio list-entry custom attributes, or active sequence enrollments. See [COMPATIBILITY.md](COMPATIBILITY.md) for the full feature-by-feature table.
+- Bulk CSV migration does not yet automate historical notes, timeline activities, historical meetings, Attio list-entry custom attributes, or active sequence enrollments. See [COMPATIBILITY.md](COMPATIBILITY.md) for the four-type compatibility summary and full feature-by-feature table.
 - Automated batch reversal is not implemented. Every imported record logs an audit event containing `import_batch_id`, and rolling back a production import requires restoring a pre-migration PostgreSQL backup taken with [deploy/single-host/backup.sh](../deploy/single-host/backup.sh).
 
 ### OpenAPI runtime response validation coverage
 
-OpenAPI 3.1 (`/v1/openapi.json`) documents `309` paths, `372` total operations (`366` `/v1` operations), and `242` component schemas, verified across three distinct tiers:
+OpenAPI 3.1 (`/v1/openapi.json`) documents `310` paths, `373` total operations (`367` `/v1` operations), and `267` component schemas (`41,168` bytes hosted / `41,142` bytes local gzipped), verified across three distinct tiers:
 
-1. **Route coverage and path-parameter name parity across all `366` `/v1` operations (`309` paths):** `apps/api/test/rest-idempotency-and-openapi-live-pg.test.mjs` verifies every registered `/v1` route and path-parameter name against live Hono `app.routes`, along with typed JSON request bodies.
+1. **Route coverage and path-parameter name parity across all `367` `/v1` operations (`310` paths):** `apps/api/test/rest-idempotency-and-openapi-live-pg.test.mjs` verifies every registered `/v1` route and path-parameter name against live Hono `app.routes`, along with typed JSON request bodies.
 2. **Bidirectional runtime query and path parameter spying and live contract checks:** `apps/api/test/openapi-parameter-parity.test.mjs` runs bidirectional runtime query and path parameter spying across `32` probed operations (`31` paths, including pipeline and stage deletion) and verifies `11` Zod component schemas. `apps/api/test/mcp-cursor-and-openapi-contract-live-pg.test.mjs` adds live PostgreSQL 18 contract checks on pipeline and stage CRUD and delete plus `18` routes.
-3. **Runtime response schema validation on core founder and contract-tested endpoints:** `apps/api/test/rest-idempotency-and-openapi-live-pg.test.mjs` validates live responses on core founder endpoints (`POST /v1/import/migrate`, `POST /v1/objects/{slug}/records`, `GET /v1/pipelines/board`, `GET /v1/ops/delivery-health`, `GET /v1/warrants/pending`, and `POST /v1/gtm/capture`) alongside the contract-tested endpoints in `apps/api/test/mcp-cursor-and-openapi-contract-live-pg.test.mjs`. Generic object envelopes and runtime query-parameter spying across every secondary route are not all covered yet.
+3. **Strict top-level response schemas and live runtime validation on core workflows:** Out of `351` `/v1` operations returning JSON success responses, `58` now require more than one top-level response key (including `MigrationResult.stage_distribution`, `POST /v1/ops/delivery-health/buyer-outbox/{effectKey}/confirm-sent`, and high-volume record, pipeline, forecast, inbox, mailbox, quote, and delivery-health endpoints), validated live against PostgreSQL 18 in `apps/api/test/rest-idempotency-and-openapi-live-pg.test.mjs`, `apps/api/test/mcp-cursor-and-openapi-contract-live-pg.test.mjs`, and `apps/api/test/r6-quotes-multisigner-delivery-calendar-live-pg.test.mjs`. One JSON-RPC route (`POST /v1/mcp`) uses `McpRpcResponse`, while `292` secondary `/v1` JSON operations (including `8` using `OkEnvelope`) still require only `ok` at the top level and are not all runtime-validated yet.
 
 ### Live third-party provider verification gate
 
@@ -57,7 +65,7 @@ Published measurements in [BENCHMARKS.md](BENCHMARKS.md) test single-host worksp
 
 ### Large core source files
 
-Core route and repository modules (`apps/api/src/app.ts` at `13,675` lines, `packages/db/src/repository.ts` at `6,590` lines, and `packages/db/src/phase4.ts` at `3,582` lines) remain large. Wave 6 extracted deal stages, email suppressions, canonical money, cadence proposal decisions, and REST idempotency reconciliation into focused modules documented in [ARCHITECTURE.md](ARCHITECTURE.md), and further modularization of legacy routes remains ongoing contributor work.
+Core route, proxy, and repository modules (`apps/api/src/app.ts` at `13,674` lines, `packages/db/src/repository.ts` at `6,774` lines, `apps/app/src/app/api/crm/[...path]/route.ts` at `4,205` lines, and `packages/db/src/phase4.ts` at `4,064` lines) remain large. Waves 6 and 7 extracted canonical deal stages and forecast resets, multi-column email suppressions, canonical minor-unit money, quote portal lifecycle states, composer idempotency keys, cadence proposal decisions, and REST idempotency reconciliation into focused modules documented in [ARCHITECTURE.md](ARCHITECTURE.md), and further modularization of legacy routes remains ongoing contributor work.
 
 ## Upgrade and schema compatibility policy
 
