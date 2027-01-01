@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
 import {
   parseCanonicalMoney,
@@ -15,13 +15,26 @@ import {
   CrmPhase2Repository,
   CrmPhase4Repository,
   CrmRepository,
+  CrmWave6Repository,
+  findSuppressedEmailsTx,
   inspectDealIntegrity,
+  loadApolloEnrichTargets,
+  mergeApolloEnrichmentResults,
   reconsentEmailSuppression,
+  recordEmailSuppressionsTx,
   repairDealIntegrity,
+  simulateCrmAction,
+  upsertApolloSearchProspects,
+  withOrgReadQuery,
   withOrgTx,
   withOrgWriteQuery,
 } from '@archwayai/crm-db';
-import { runChunkedCsvIngest } from '@archwayai/crm-workers';
+import { SandboxMailTransport } from '@archwayai/crm-mail';
+import {
+  advanceRepCadenceStep,
+  enrollRepCadence,
+  runChunkedCsvIngest,
+} from '@archwayai/crm-workers';
 import { createCrmApp } from '../dist/index.js';
 import { FixtureEvents } from './fixture-events.mjs';
 
@@ -29,6 +42,19 @@ const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
 const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
 
 const ADMIN_TOKEN = 'r5_wave6c_admin_token_001';
+const RESEND_WEBHOOK_SECRET = 'whsec_' + Buffer.from('r5_wave6c_resend_secret_32bytes!').toString('base64');
+const PORTAL_SIGNING_SECRET = 'r5_wave6c_portal_secret_32bytes!';
+
+function signSvix(rawBody, secret, id = `msg_${randomUUID()}`) {
+  const ts = String(Math.floor(Date.now() / 1000));
+  const rawKey = secret.startsWith('whsec_') ? Buffer.from(secret.slice(6), 'base64') : Buffer.from(secret, 'utf8');
+  const sig = createHmac('sha256', rawKey).update(`${id}.${ts}.${rawBody}`).digest('base64');
+  return {
+    'svix-id': id,
+    'svix-timestamp': ts,
+    'svix-signature': `v1,${sig}`,
+  };
+}
 
 describe(
   'Astra Round 5 Wave 6C: P0-1/P0-2/P0-3/P0-4/P0-7/4.6 Live PG18 + FORCE RLS',
@@ -45,6 +71,8 @@ describe(
     let repo;
     let phase2;
     let phase4;
+    let wave6;
+    let mail;
     let events;
     let app;
 
@@ -102,13 +130,44 @@ describe(
       appPool.on('error', () => {});
 
       events = new FixtureEvents();
+      mail = new SandboxMailTransport();
       repo = new CrmRepository(appPool, events);
       phase2 = new CrmPhase2Repository(appPool, repo);
       phase4 = new CrmPhase4Repository(appPool, repo);
+      wave6 = new CrmWave6Repository(appPool);
+
+      const ledger = {
+        async propose({ action, target, subject, input }) {
+          const actionId = `act_r5_${randomUUID().slice(0, 8)}`;
+          return {
+            status: 'approved',
+            actionId,
+            warrantToken: `war_v1_${actionId}`,
+            action,
+            target,
+            subject,
+            input,
+          };
+        },
+        async verifyWarrant(token) {
+          const actionId = token.replace(/^war_v1_/, '');
+          return { valid: true, actionId, warrantToken: token };
+        },
+        async complete(actionId, _warrant, outcome) {
+          return { receiptId: `rcpt_${actionId}`, status: outcome };
+        },
+      };
 
       const created = createCrmApp({
         repo,
         events,
+        mail,
+        ledger,
+        mailFrom: 'founder@r5-test.archway.local',
+        replyToDomain: 'inbound.archway.local',
+        replySigningSecret: 'r5_wave6c_reply_secret_32bytes!!',
+        portalSigningSecret: PORTAL_SIGNING_SECRET,
+        resendWebhookSecret: RESEND_WEBHOOK_SECRET,
         auth: {
           standaloneToken: ADMIN_TOKEN,
           defaultOrgId: `org_default_${suffix}`,
@@ -177,6 +236,18 @@ describe(
       });
       assert.equal(explicitRes.status, 201);
       assert.equal(explicitRes.json.record.probability_bps, 4500);
+
+      // Same-stage PATCH with probability_bps: null must preserve existing 4500 instead of coercing to 0
+      const nullProbPatch = await api(orgId, 'PATCH', `/v1/objects/deal/records/${explicitRes.json.record.id}`, {
+        title: 'Custom Prob Deal Updated',
+        probability_bps: null,
+      });
+      assert.equal(nullProbPatch.status, 200, JSON.stringify(nullProbPatch.json));
+      assert.equal(
+        Number(nullProbPatch.json.record.probability_bps),
+        4500,
+        'Same-stage PATCH with probability_bps: null must preserve existing.probability_bps',
+      );
 
       const omittedRes = await api(orgId, 'POST', '/v1/objects/deal/records', {
         title: 'Default Prob Deal',
@@ -596,6 +667,152 @@ describe(
       assert.equal(retryDone.chunksProcessed, 0);
       const dealsAfterRetry = (await api(resumeOrgId, 'POST', '/v1/objects/deal/query', { limit: 20 })).json.rows;
       assert.equal(dealsAfterRetry.length, 6);
+
+      // 3. Hardened 409 IMPORT_MANIFEST_MISMATCH guards (all three mismatch vectors fail closed, 0 rows skipped/added)
+      const mismatchOrgId = `org_p04_mismatch_${suffix}`;
+      const mismatchCtx = await bootstrapOrg(mismatchOrgId);
+      const mappedCsv = [
+        'DealName,DealAmount,Stage',
+        'Guard Deal 1,1000,discovery',
+        'Guard Deal 2,2000,discovery',
+        'Guard Deal 3,3000,proposal',
+        'Guard Deal 4,4000,proposal',
+      ].join('\n');
+      const mappedSha = sha256Hex(mappedCsv);
+      const origMapping = { DealName: 'title', DealAmount: 'amount', Stage: 'stage_slug' };
+      const reorderedMapping = { Stage: 'stage_slug', DealAmount: 'amount', DealName: 'title' };
+      const alteredMapping = { DealName: 'title', DealAmount: 'amount_cents', Stage: 'stage_slug' };
+
+      const { manifest: guardManifest } = await repo.getOrCreateImportManifest(mismatchCtx, {
+        objectSlug: 'deal',
+        uniqueField: 'none',
+        fileSha256: mappedSha,
+        mapping: origMapping,
+        chunkSize: 2,
+        totalSourceRows: 4,
+        totalChunks: 2,
+      });
+      const parsedMapped = parseCsvRecords(mappedCsv, 'deal', origMapping);
+      const guardChunk0 = await repo.createBulkIngestJob(mismatchCtx, 'deal', 'none', parsedMapped.rows.slice(0, 2));
+      assert.equal(guardChunk0.processed_rows, 2);
+      await repo.recordImportManifestRows(
+        mismatchCtx,
+        guardManifest.id,
+        guardChunk0.rowDispositions.map((d, idx) => ({
+          sourceRowNumber: idx + 1,
+          chunkIndex: 0,
+          disposition: d.disposition,
+          recordId: d.recordId ?? null,
+          uniqueValue: d.uniqueValue ?? null,
+        })),
+      );
+      await repo.updateImportManifestProgress(mismatchCtx, guardManifest.id, {
+        committedChunks: [0],
+        status: 'running',
+        reconciliation: {
+          total_source_rows: 4,
+          created: 2,
+          updated: 0,
+          matched_unchanged: 0,
+          consolidated_duplicate: 0,
+          rejected: 0,
+          skipped: 0,
+          unconfirmed: 2,
+        },
+      });
+
+      // (a) Different csv_text with caller-supplied file_sha256 matching prior manifest -> 409 IMPORT_MANIFEST_MISMATCH
+      const tamperedCsv = mappedCsv.replace('Guard Deal 3,3000,proposal', 'Tampered Deal 3,9999,proposal');
+      const tamperedRes = await api(mismatchOrgId, 'POST', '/v1/bulk/csv/chunked', {
+        object_slug: 'deal',
+        unique_field: 'none',
+        csv_text: tamperedCsv,
+        chunk_size: 2,
+        manifest_id: guardManifest.id,
+        file_sha256: mappedSha,
+        mapping: origMapping,
+        resume: true,
+      });
+      assert.equal(tamperedRes.status, 409, JSON.stringify(tamperedRes.json));
+      assert.equal(tamperedRes.json.error.code, 'IMPORT_MANIFEST_MISMATCH');
+
+      // (b) Different mapping on manifest_id resume -> 409 IMPORT_MANIFEST_MISMATCH
+      const badMapById = await api(mismatchOrgId, 'POST', '/v1/bulk/csv/chunked', {
+        object_slug: 'deal',
+        unique_field: 'none',
+        csv_text: mappedCsv,
+        chunk_size: 2,
+        manifest_id: guardManifest.id,
+        file_sha256: mappedSha,
+        mapping: alteredMapping,
+        resume: true,
+      });
+      assert.equal(badMapById.status, 409, JSON.stringify(badMapById.json));
+      assert.equal(badMapById.json.error.code, 'IMPORT_MANIFEST_MISMATCH');
+
+      // (b2) Different mapping on resume: true + file_sha256 (without manifest_id) -> 409 IMPORT_MANIFEST_MISMATCH
+      const badMapBySha = await api(mismatchOrgId, 'POST', '/v1/bulk/csv/chunked', {
+        object_slug: 'deal',
+        unique_field: 'none',
+        csv_text: mappedCsv,
+        chunk_size: 2,
+        file_sha256: mappedSha,
+        mapping: alteredMapping,
+        resume: true,
+      });
+      assert.equal(badMapBySha.status, 409, JSON.stringify(badMapBySha.json));
+      assert.equal(badMapBySha.json.error.code, 'IMPORT_MANIFEST_MISMATCH');
+
+      // (c) Different chunk_size on manifest_id resume -> 409 IMPORT_MANIFEST_MISMATCH
+      const badChunkById = await api(mismatchOrgId, 'POST', '/v1/bulk/csv/chunked', {
+        object_slug: 'deal',
+        unique_field: 'none',
+        csv_text: mappedCsv,
+        chunk_size: 3,
+        manifest_id: guardManifest.id,
+        file_sha256: mappedSha,
+        mapping: origMapping,
+        resume: true,
+      });
+      assert.equal(badChunkById.status, 409, JSON.stringify(badChunkById.json));
+      assert.equal(badChunkById.json.error.code, 'IMPORT_MANIFEST_MISMATCH');
+
+      // (c2) Different chunk_size on resume: true + file_sha256 -> 409 IMPORT_MANIFEST_MISMATCH
+      const badChunkBySha = await api(mismatchOrgId, 'POST', '/v1/bulk/csv/chunked', {
+        object_slug: 'deal',
+        unique_field: 'none',
+        csv_text: mappedCsv,
+        chunk_size: 3,
+        file_sha256: mappedSha,
+        mapping: origMapping,
+        resume: true,
+      });
+      assert.equal(badChunkBySha.status, 409, JSON.stringify(badChunkBySha.json));
+      assert.equal(badChunkBySha.json.error.code, 'IMPORT_MANIFEST_MISMATCH');
+
+      // Still only chunk 0's 2 deals exist after all rejected mismatch attempts
+      const dealsBeforeGoodResume = (await api(mismatchOrgId, 'POST', '/v1/objects/deal/query', { limit: 20 })).json
+        .rows;
+      assert.equal(dealsBeforeGoodResume.length, 2);
+
+      // Matching csv_text, chunk_size, and key-order-independent mapping resumes cleanly with all 4 deals!
+      const goodResume = await api(mismatchOrgId, 'POST', '/v1/bulk/csv/chunked', {
+        object_slug: 'deal',
+        unique_field: 'none',
+        csv_text: mappedCsv,
+        chunk_size: 2,
+        manifest_id: guardManifest.id,
+        file_sha256: mappedSha,
+        mapping: reorderedMapping,
+        resume: true,
+      });
+      assert.equal(goodResume.status, 201, JSON.stringify(goodResume.json));
+      assert.equal(goodResume.json.resumed, true);
+      assert.equal(goodResume.json.resumedChunks, 1);
+      assert.equal(goodResume.json.processedRows, 4);
+      const dealsAfterGoodResume = (await api(mismatchOrgId, 'POST', '/v1/objects/deal/query', { limit: 20 })).json
+        .rows;
+      assert.equal(dealsAfterGoodResume.length, 4);
     });
 
     it('P0-7: durable org-scoped email suppressions cover primary + secondary emails, survive email rename, contact archival, and re-import, block crm_app DELETE, and support audited re-consent', async () => {
@@ -710,6 +927,477 @@ describe(
       // Secondary & renamed emails remain suppressed independently!
       assert.equal((await checkEmailSuppression(appPool, orgId, 'secondary@suppressed.test')).suppressed, true);
       assert.equal((await checkEmailSuppression(appPool, orgId, 'renamed@suppressed.test')).suppressed, true);
+
+      // 7. Audited re-consent on an archived withdrawn contact is NEVER undone by findSuppressedEmailsTx on create/re-import
+      const reconsentOrg = `org_p07_reconsent_${suffix}`;
+      const reconsentCtx = await bootstrapOrg(reconsentOrg);
+      const createdRe = await api(reconsentOrg, 'POST', '/v1/objects/person/records', {
+        first_name: 'Elena',
+        email: 'reconsent-archived@suppressed.test',
+        consent_state: 'withdrawn',
+      });
+      assert.equal(createdRe.status, 201);
+      const archivedRe = await api(reconsentOrg, 'DELETE', `/v1/objects/person/records/${createdRe.json.record.id}`);
+      assert.equal(archivedRe.status, 200);
+      await reconsentEmailSuppression(appPool, reconsentCtx, {
+        email: 'reconsent-archived@suppressed.test',
+        reason: 'Signed paper opt-in after archive',
+      });
+      const stillSuppressed = await withOrgTx(appPool, reconsentOrg, (client) =>
+        findSuppressedEmailsTx(client, ['reconsent-archived@suppressed.test']),
+      );
+      assert.equal(
+        stillSuppressed.has('reconsent-archived@suppressed.test'),
+        false,
+        'findSuppressedEmailsTx must exclude archived withdrawn rows superseded by audited re-consent',
+      );
+      const recreatedAfterReconsent = await api(reconsentOrg, 'POST', '/v1/objects/person/records', {
+        first_name: 'Elena',
+        email: 'reconsent-archived@suppressed.test',
+        consent_state: 'granted',
+      });
+      assert.equal(recreatedAfterReconsent.status, 201, JSON.stringify(recreatedAfterReconsent.json));
+      assert.equal(
+        recreatedAfterReconsent.json.record.consent_state,
+        'granted',
+        'Creating contact after audited re-consent must preserve granted consent instead of re-suppressing',
+      );
+      assert.equal(
+        (await checkEmailSuppression(appPool, reconsentOrg, 'reconsent-archived@suppressed.test')).suppressed,
+        false,
+      );
+    });
+
+    it('P0-7 bypass closure: enforces crm_email_suppressions across cadences, proposals, GTM capture, PATCH person, Apollo, Resend webhooks, CDP sync, form auto-reply, and quote simulator', async () => {
+      const orgId = `org_p07_bypasses_${suffix}`;
+      const ctx = await bootstrapOrg(orgId);
+
+      // Seed an archived withdrawn contact so its primary + secondary emails live ONLY in crm_email_suppressions + archived row
+      const seedArchived = await api(orgId, 'POST', '/v1/objects/person/records', {
+        first_name: 'Archived',
+        last_name: 'Optout',
+        email: 'archived-sup@bypasses.test',
+        emails_json: ['archived-sup@bypasses.test', 'archived-sec@bypasses.test'],
+        consent_state: 'withdrawn',
+      });
+      assert.equal(seedArchived.status, 201);
+      await api(orgId, 'DELETE', `/v1/objects/person/records/${seedArchived.json.record.id}`);
+
+      // Seed a granted contact whose primary email is later durably suppressed via Resend bounce / direct suppression
+      const mailbox = await phase2.createMailbox(ctx, {
+        email_address: 'sender@bypasses.test',
+        provider: 'gmail',
+        connect_binding_ref: 'connect:google-workspace/bypasses-sender',
+      });
+
+      const grantedPrimary = await api(orgId, 'POST', '/v1/objects/person/records', {
+        first_name: 'Grace',
+        last_name: 'SuppressedLater',
+        email: 'grace-primary@bypasses.test',
+        consent_state: 'granted',
+      });
+      assert.equal(grantedPrimary.status, 201);
+      const graceId = grantedPrimary.json.record.id;
+
+      // Record durable suppression in crm_email_suppressions WITHOUT touching crm_people.consent_state (simulating unlinked/archived/bounce suppression)
+      await withOrgTx(appPool, orgId, (client) =>
+        recordEmailSuppressionsTx(client, orgId, [
+          {
+            email: 'grace-primary@bypasses.test',
+            reason: 'hard_bounce',
+            sourcePersonId: null,
+            provenance: 'test_durable_suppression',
+          },
+        ]),
+      );
+
+      // 1. Cadence single enroll refuses durably suppressed contact with 403 CONSENT_WITHDRAWN
+      const singleEnrollBlocked = await api(orgId, 'POST', '/v1/cadences/enroll', {
+        cadence_slug: 'bypasses_single',
+        mailbox_id: mailbox.id,
+        person_id: graceId,
+        steps: [{ delay_hours: 0, subject: 'Hi', body_text: 'Body' }],
+      });
+      assert.equal(singleEnrollBlocked.status, 403, JSON.stringify(singleEnrollBlocked.json));
+      assert.equal(singleEnrollBlocked.json.error.code, 'CONSENT_WITHDRAWN');
+
+      // 2. Cadence preview-batch / enroll-batch / enroll-reviewed skip durably suppressed contact with CONSENT_WITHDRAWN
+      const tplRes = await api(orgId, 'POST', '/v1/sequence-templates', {
+        slug: 'bypasses_batch_seq',
+        name: 'Bypasses Batch Seq',
+        steps: [{ delay_days: 0, subject: 'Hello', body_template: 'Body' }],
+      });
+      assert.equal(tplRes.status, 201, JSON.stringify(tplRes.json));
+
+      const previewBatch = await api(orgId, 'POST', '/v1/cadences/preview-batch', {
+        sequence_slug: 'bypasses_batch_seq',
+        person_ids: [graceId],
+      });
+      assert.equal(previewBatch.status, 200, JSON.stringify(previewBatch.json));
+      assert.deepEqual(previewBatch.json.assigned, []);
+      assert.deepEqual(previewBatch.json.skipped, [{ person_id: graceId, reason: 'CONSENT_WITHDRAWN' }]);
+
+      for (const batchEndpoint of ['/v1/cadences/enroll-batch', '/v1/cadences/enroll-reviewed']) {
+        const enrollBatch = await api(orgId, 'POST', batchEndpoint, {
+          sequence_slug: 'bypasses_batch_seq',
+          person_ids: [graceId],
+          template_id: previewBatch.json.template_id,
+          template_revision: previewBatch.json.template_revision,
+        });
+        assert.equal(enrollBatch.status, 201, JSON.stringify(enrollBatch.json));
+        assert.equal(enrollBatch.json.enrolled_count, 0);
+        assert.deepEqual(enrollBatch.json.skipped, [{ person_id: graceId, reason: 'CONSENT_WITHDRAWN' }]);
+      }
+
+      // 3. Cadence advanceRepCadenceStep pre-claim check stops cadence cleanly when a secondary email is later suppressed
+      const activeWithSecondary = await api(orgId, 'POST', '/v1/objects/person/records', {
+        first_name: 'Sam',
+        last_name: 'Secondary',
+        email: 'sam-clean@bypasses.test',
+        emails_json: ['sam-clean@bypasses.test', 'sam-secondary@bypasses.test'],
+        consent_state: 'granted',
+      });
+      assert.equal(activeWithSecondary.status, 201);
+      const samId = activeWithSecondary.json.record.id;
+      const samRun = await enrollRepCadence({ pool: appPool, repo, phase2, events }, ctx, {
+        cadence_slug: 'sam_secondary_seq',
+        mailbox_id: mailbox.id,
+        person_id: samId,
+        steps: [{ delay_hours: 0, subject: 'Hi Sam', body_text: 'Checking in' }],
+      });
+      // Suppress ONLY Sam's secondary email in crm_email_suppressions while Sam's crm_people.consent_state stays 'granted'
+      await withOrgTx(appPool, orgId, (client) =>
+        recordEmailSuppressionsTx(client, orgId, [
+          {
+            email: 'sam-secondary@bypasses.test',
+            reason: 'unsubscribe',
+            sourcePersonId: null,
+            provenance: 'secondary_optout',
+          },
+        ]),
+      );
+      const samAdvance = await advanceRepCadenceStep(
+        { pool: appPool, repo, phase2, events },
+        ctx,
+        String(samRun.id),
+        { allowSandboxFallback: true },
+      );
+      assert.equal(samAdvance.outcome, 'stopped_consent', 'Pre-claim suppression check must stop cadence on suppressed secondary email');
+
+      // 4. Agent proposal decide refuses durably suppressed recipient with 403 CONSENT_WITHDRAWN and sends 0 emails
+      const proposal = await wave6.createAgentProposal(ctx, {
+        kind: 'reply_response',
+        intent: 'follow_up',
+        confidenceBps: 8500,
+        risk: 'standard',
+        status: 'pending',
+        objectSlug: 'person',
+        recordId: graceId,
+        personId: graceId,
+        headline: 'Reply to Grace',
+        rationale: 'Follow up',
+        draftReplySubject: 'Following up',
+        draftReplyText: 'Hi Grace, checking in.',
+        payload: { from_email: 'grace-primary@bypasses.test' },
+      });
+      const mailCountBeforeProposal = mail.sent.length;
+      const decideRes = await api(orgId, 'POST', `/v1/agent-proposals/${proposal.id}/decide`, {
+        decision: 'approve',
+      });
+      assert.equal(decideRes.status, 403, JSON.stringify(decideRes.json));
+      assert.equal(decideRes.json.error.code, 'CONSENT_WITHDRAWN');
+      assert.equal(mail.sent.length, mailCountBeforeProposal, 'Must send 0 emails for suppressed agent proposal');
+
+      // Direct DB repository updateAgentProposalDecision ALSO rejects durably suppressed secondary email
+      const samProposal = await wave6.createAgentProposal(ctx, {
+        kind: 'reply_response',
+        intent: 'follow_up',
+        confidenceBps: 8500,
+        risk: 'standard',
+        status: 'pending',
+        objectSlug: 'person',
+        recordId: samId,
+        personId: samId,
+        headline: 'Reply to Sam',
+        rationale: 'Follow up',
+        draftReplySubject: 'Following up',
+        draftReplyText: 'Hi Sam, checking in.',
+        payload: { from_email: 'sam-clean@bypasses.test' },
+      });
+      await assert.rejects(
+        () =>
+          wave6.updateAgentProposalDecision(ctx, String(samProposal.id), {
+            status: 'approved',
+            recipient: { email: 'sam-clean@bypasses.test', personId: samId },
+          }),
+        (err) => err?.code === 'CONSENT_WITHDRAWN',
+      );
+
+      // 5. PATCH /v1/objects/person/records/:id CANNOT downgrade a durably suppressed contact to 'granted'
+      const patchGranted = await api(orgId, 'PATCH', `/v1/objects/person/records/${graceId}`, {
+        consent_state: 'granted',
+        title: 'VP Engineering',
+      });
+      assert.equal(patchGranted.status, 200, JSON.stringify(patchGranted.json));
+      assert.equal(
+        patchGranted.json.record.consent_state,
+        'withdrawn',
+        'Plain PATCH { consent_state: granted } must never clear durable suppression',
+      );
+
+      // 6. /v1/gtm/capture honors crm_email_suppressions on new capture AND idempotent retry (proposal_queued: false)
+      const gtmSupCapture = await api(orgId, 'POST', '/v1/gtm/capture', {
+        origin_bucket: 'demo_or_early_access',
+        event_type: 'demo_request',
+        estimated_budget_cents: 12_000_000,
+        person: {
+          first_name: 'Archived',
+          last_name: 'Buyer',
+          email: 'archived-sec@bypasses.test',
+          title: 'VP of Engineering',
+          consent_state: 'granted',
+        },
+        company: {
+          name: 'Bypasses Corp',
+          domain: 'bypasses.test',
+        },
+      });
+      assert.equal(gtmSupCapture.status, 201, JSON.stringify(gtmSupCapture.json));
+      assert.equal(gtmSupCapture.json.consent_state, 'withdrawn');
+      assert.equal(gtmSupCapture.json.suppressed_contacts, 1);
+      assert.equal(gtmSupCapture.json.proposal_queued, false);
+
+      // Idempotent retry on a contact that was initially clean, then later durably suppressed
+      const subId = `sub_r5_${suffix}`;
+      const gtmInitial = await api(orgId, 'POST', '/v1/gtm/capture', {
+        origin_bucket: 'website_form',
+        event_type: 'form_submit',
+        submission_id: subId,
+        person: {
+          first_name: 'Later',
+          last_name: 'Bounced',
+          email: 'later-bounced@bypasses.test',
+          consent_state: 'granted',
+        },
+      });
+      assert.equal(gtmInitial.status, 201);
+      assert.equal(gtmInitial.json.consent_state, 'granted');
+      await withOrgTx(appPool, orgId, (client) =>
+        recordEmailSuppressionsTx(client, orgId, [
+          {
+            email: 'later-bounced@bypasses.test',
+            reason: 'hard_bounce',
+            sourcePersonId: null,
+            provenance: 'later_bounce',
+          },
+        ]),
+      );
+      const gtmRetry = await api(orgId, 'POST', '/v1/gtm/capture', {
+        origin_bucket: 'website_form',
+        event_type: 'form_submit',
+        submission_id: subId,
+        person: {
+          first_name: 'Later',
+          last_name: 'Bounced',
+          email: 'later-bounced@bypasses.test',
+          consent_state: 'granted',
+        },
+      });
+      assert.equal(gtmRetry.status, 200, JSON.stringify(gtmRetry.json));
+      assert.equal(gtmRetry.json.consent_state, 'withdrawn');
+      assert.equal(gtmRetry.json.suppressed_contacts, 1);
+      assert.equal(gtmRetry.json.proposal_queued, false);
+
+      // 7. Apollo upsert, load targets, and merge enrichment ALL honor crm_email_suppressions
+      const apolloSearchOut = await upsertApolloSearchProspects(appPool, ctx, [
+        {
+          apollo_id: 'ap_sup_archived',
+          first_name: 'Arch',
+          last_name: 'Sup',
+          last_name_obfuscated: null,
+          full_name: 'Arch Sup',
+          title: 'CTO',
+          email: 'archived-sup@bypasses.test',
+          email_status: 'verified',
+          has_email: true,
+          has_phone: false,
+          enrichment_required: false,
+          linkedin_url: null,
+          hq_region: null,
+          phone: null,
+          company: null,
+        },
+        {
+          apollo_id: 'ap_enrich_reveal_sup',
+          first_name: 'Reveal',
+          last_name: 'Sup',
+          last_name_obfuscated: null,
+          full_name: 'Reveal Sup',
+          title: 'VP Ops',
+          email: null,
+          email_status: null,
+          has_email: true,
+          has_phone: false,
+          enrichment_required: true,
+          linkedin_url: null,
+          hq_region: null,
+          phone: null,
+          company: null,
+        },
+      ]);
+      assert.equal(apolloSearchOut.suppressed, 1, 'Durably suppressed archived email must be suppressed in Apollo search');
+      assert.equal(apolloSearchOut.imported, 1);
+      const revealTargetId = apolloSearchOut.person_ids[0];
+
+      // loadApolloEnrichTargets reports withdrawn for active contact with durably suppressed secondary email
+      const loadedTargets = await loadApolloEnrichTargets(appPool, ctx, { personIds: [samId, revealTargetId] });
+      const samTarget = loadedTargets.find((t) => t.person_id === samId);
+      assert.equal(samTarget?.consent_state, 'withdrawn', 'loadApolloEnrichTargets must mark durably suppressed contact withdrawn');
+
+      // mergeApolloEnrichmentResults revealing an archived-suppressed email marks suppressed + withdraws target
+      const mergedApollo = await mergeApolloEnrichmentResults(appPool, ctx, [
+        {
+          person_id: revealTargetId,
+          apollo_id: 'ap_enrich_reveal_sup',
+          matched: true,
+          first_name: 'Reveal',
+          last_name: 'Sup',
+          email: 'archived-sup@bypasses.test',
+          email_status: 'verified',
+        },
+      ]);
+      assert.equal(mergedApollo.enriched, 0);
+      assert.equal(mergedApollo.suppressed, 1);
+      assert.equal(mergedApollo.people[0]?.status, 'suppressed');
+      const revealRow = (
+        await withOrgReadQuery(
+          appPool,
+          orgId,
+          `SELECT consent_state, primary_email_norm FROM public.crm_people WHERE id = $1`,
+          [revealTargetId],
+        )
+      ).rows[0];
+      assert.equal(revealRow.consent_state, 'withdrawn');
+      assert.equal(revealRow.primary_email_norm, null);
+
+      // 8. Resend bounce (unlinked address!) & spam complaint webhooks record into crm_email_suppressions
+      const unlinkedBounceBody = JSON.stringify({
+        type: 'email.bounced',
+        data: {
+          email_id: 're_unlinked_bounce_1',
+          to: ['unlinked-bounce@bypasses.test'],
+          bounce: { type: 'Permanent', message: '550 5.1.1 No such user' },
+          tags: [{ name: 'org_id', value: orgId }],
+        },
+      });
+      const bounceRes = await app.fetch(
+        new Request('http://local/v1/mail/webhooks/resend', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...signSvix(unlinkedBounceBody, RESEND_WEBHOOK_SECRET) },
+          body: unlinkedBounceBody,
+        }),
+      );
+      assert.equal(bounceRes.status, 200);
+      const unlinkedBounceCheck = await checkEmailSuppression(appPool, orgId, 'unlinked-bounce@bypasses.test');
+      assert.equal(unlinkedBounceCheck.suppressed, true);
+      assert.equal(unlinkedBounceCheck.reason, 'hard_bounce');
+
+      const complainTarget = await api(orgId, 'POST', '/v1/objects/person/records', {
+        first_name: 'Spam',
+        last_name: 'Reporter',
+        email: 'complain-pri@bypasses.test',
+        emails_json: ['complain-pri@bypasses.test', 'complain-sec@bypasses.test'],
+        consent_state: 'granted',
+      });
+      assert.equal(complainTarget.status, 201);
+      const complainBody = JSON.stringify({
+        type: 'email.complained',
+        data: {
+          email_id: 're_complain_1',
+          to: ['complain-pri@bypasses.test'],
+          tags: [{ name: 'org_id', value: orgId }],
+        },
+      });
+      const complainRes = await app.fetch(
+        new Request('http://local/v1/mail/webhooks/resend', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...signSvix(complainBody, RESEND_WEBHOOK_SECRET) },
+          body: complainBody,
+        }),
+      );
+      assert.equal(complainRes.status, 200);
+      assert.equal((await checkEmailSuppression(appPool, orgId, 'complain-pri@bypasses.test')).suppressed, true);
+      assert.equal((await checkEmailSuppression(appPool, orgId, 'complain-sec@bypasses.test')).suppressed, true);
+      const complainPersonAfter = await api(orgId, 'GET', `/v1/objects/person/records/${complainTarget.json.record.id}`);
+      assert.equal(complainPersonAfter.json.record.consent_state, 'withdrawn');
+
+      // 9. CDP cohort sync never overwrites withdrawn or durably suppressed emails with 'granted'
+      const cdpSyncRes = await api(orgId, 'POST', '/v1/cdp/cohort-sync', {
+        cohort_slug: 'bypasses_cdp',
+        cohort_name: 'Bypasses CDP',
+        members: [
+          { email: 'complain-pri@bypasses.test', consent_state: 'granted' },
+          { email: 'unlinked-bounce@bypasses.test', consent_state: 'granted' },
+        ],
+      });
+      assert.equal(cdpSyncRes.status, 200, JSON.stringify(cdpSyncRes.json));
+      assert.equal(cdpSyncRes.json.upserted, 0);
+      assert.equal(cdpSyncRes.json.consentSuppressed, 2);
+      assert.equal(
+        (await api(orgId, 'GET', `/v1/objects/person/records/${complainTarget.json.record.id}`)).json.record.consent_state,
+        'withdrawn',
+      );
+
+      // 10. Public form auto-reply skips sending to durably suppressed email
+      const formTok = await api(orgId, 'POST', '/v1/portals/tokens', {
+        kind: 'lead_form',
+        slug: 'bypasses_lead_form',
+        config: { auto_enrich: false },
+      });
+      assert.equal(formTok.status, 201, JSON.stringify(formTok.json));
+      const mailCountBeforeForm = mail.sent.length;
+      const formSubmit = await app.fetch(
+        new Request(`http://local/v1/public/forms/${formTok.json.token}/submit`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            email: 'unlinked-bounce@bypasses.test',
+            first_name: 'Suppressed',
+            company_name: 'Suppressed Co',
+          }),
+        }),
+      );
+      assert.equal(formSubmit.status, 201);
+      assert.equal(
+        mail.sent.length,
+        mailCountBeforeForm,
+        'Public form auto-reply must NOT send mail to a durably suppressed address',
+      );
+
+      // 11. Quote simulator flags durably suppressed archived/unlinked recipient as consent_withdrawn
+      const dealForQuote = await api(orgId, 'POST', '/v1/objects/deal/records', {
+        title: 'Quote Sim Deal',
+        pipeline_slug: 'sales',
+        stage_slug: 'proposal',
+        amount_cents: 250_000,
+      });
+      assert.equal(dealForQuote.status, 201);
+      const quoteCreated = await api(orgId, 'POST', `/v1/deals/${dealForQuote.json.record.id}/quotes`, {
+        title: 'Sim Quote',
+        recipient_email: 'unlinked-bounce@bypasses.test',
+        currency: 'USD',
+        line_items: [{ sku: 'SKU-SIM', name: 'Platform Seat', quantity: 5, unit_price_cents: 50_000 }],
+      });
+      assert.equal(quoteCreated.status, 201, JSON.stringify(quoteCreated.json));
+      const simOut = await simulateCrmAction(appPool, ctx, {
+        kind: 'quote_issue',
+        quote_id: quoteCreated.json.quote.id,
+      });
+      assert.equal(simOut.would_pass, false);
+      assert.ok(
+        simOut.violations.some((v) => v.code === 'consent_withdrawn'),
+        `Expected quote_issue simulator to flag consent_withdrawn: ${JSON.stringify(simOut.violations)}`,
+      );
     });
   },
 );

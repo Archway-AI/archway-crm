@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from 'pg';
 import { normalizeEmail } from '@archwayai/crm-contracts';
-import { withOrgReadQuery, withOrgTx } from './pool.js';
+import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
 export type SuppressionReason =
@@ -330,7 +330,8 @@ export async function suppressAllPersonEmailsTx(
 
 /**
  * Bulk-checks which normalized emails are currently actively suppressed in `crm_email_suppressions`
- * or belong to any withdrawn contact (active or archived, primary or secondary identity).
+ * or belong to any withdrawn contact (active or archived, primary or secondary identity),
+ * excluding withdrawn contact rows superseded by an explicit audited re-consent.
  */
 export async function findSuppressedEmailsTx(
   client: PoolClient,
@@ -340,21 +341,120 @@ export async function findSuppressedEmailsTx(
   if (normalized.length === 0) return new Set();
 
   const res = await client.query<{ email_norm: string }>(
-    `SELECT email_norm
-     FROM public.crm_email_suppressions
-     WHERE email_norm = ANY($1::text[]) AND status = 'suppressed'
+    `SELECT s.email_norm
+     FROM public.crm_email_suppressions s
+     WHERE s.email_norm = ANY($1::text[]) AND s.status = 'suppressed'
      UNION
      SELECT i.email_norm
      FROM public.crm_contact_email_identities i
      JOIN public.crm_people p ON p.org_id = i.org_id AND p.id = i.person_id
-     WHERE i.email_norm = ANY($1::text[]) AND p.consent_state = 'withdrawn'
+     LEFT JOIN public.crm_email_suppressions s
+       ON s.org_id = i.org_id AND s.email_norm = i.email_norm
+     WHERE i.email_norm = ANY($1::text[])
+       AND p.consent_state = 'withdrawn'
+       AND NOT (s.status = 'reconsented' AND s.reconsented_at IS NOT NULL AND s.reconsented_at >= p.updated_at)
      UNION
      SELECT p.primary_email_norm AS email_norm
      FROM public.crm_people p
-     WHERE p.primary_email_norm = ANY($1::text[]) AND p.consent_state = 'withdrawn'`,
+     LEFT JOIN public.crm_email_suppressions s
+       ON s.org_id = p.org_id AND s.email_norm = p.primary_email_norm
+     WHERE p.primary_email_norm = ANY($1::text[])
+       AND p.consent_state = 'withdrawn'
+       AND NOT (s.status = 'reconsented' AND s.reconsented_at IS NOT NULL AND s.reconsented_at >= p.updated_at)
+     UNION
+     SELECT u.email_norm
+     FROM unnest($1::text[]) AS u(email_norm)
+     JOIN public.crm_people p
+       ON p.consent_state = 'withdrawn'
+       AND (
+         (jsonb_typeof(p.emails_json) = 'array' AND p.emails_json ? u.email_norm)
+         OR (jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' AND (p.custom_fields->'secondary_emails') ? u.email_norm)
+       )
+     LEFT JOIN public.crm_email_suppressions s
+       ON s.org_id = p.org_id AND s.email_norm = u.email_norm
+     WHERE NOT (s.status = 'reconsented' AND s.reconsented_at IS NOT NULL AND s.reconsented_at >= p.updated_at)`,
     [normalized],
   );
   return new Set(res.rows.map((r) => r.email_norm.toLowerCase()));
+}
+
+/**
+ * Bulk-checks which person IDs are currently suppressed — either because the contact row itself
+ * has `consent_state = 'withdrawn'` or because any associated primary, secondary, or historical
+ * email identity is durably suppressed (respecting explicit audited re-consent).
+ */
+export async function findSuppressedPersonIdsTx(
+  client: PoolClient,
+  personIds: readonly string[],
+): Promise<Set<string>> {
+  const uniqueIds = [...new Set(personIds.filter((id) => typeof id === 'string' && id.trim().length > 0))];
+  if (uniqueIds.length === 0) return new Set();
+
+  const res = await client.query<{
+    id: string;
+    primary_email_norm: string | null;
+    emails_json: unknown;
+    custom_fields: unknown;
+    consent_state: string;
+    identity_emails: string[] | null;
+  }>(
+    `SELECT p.id,
+            p.primary_email_norm,
+            p.emails_json,
+            p.custom_fields,
+            p.consent_state,
+            ARRAY(
+              SELECT i.email_norm
+              FROM public.crm_contact_email_identities i
+              WHERE i.person_id = p.id
+            ) AS identity_emails
+     FROM public.crm_people p
+     WHERE p.id = ANY($1::uuid[])`,
+    [uniqueIds],
+  );
+
+  const suppressedIds = new Set<string>();
+  const emailsByPerson = new Map<string, string[]>();
+  const allEmails: string[] = [];
+
+  for (const row of res.rows) {
+    if (row.consent_state === 'withdrawn') {
+      suppressedIds.add(row.id);
+      continue;
+    }
+    const extracted = extractPersonEmailIdentities({
+      primary_email_norm: row.primary_email_norm,
+      emails_json: row.emails_json,
+      custom_fields: row.custom_fields,
+      extraEmails: row.identity_emails ?? [],
+    });
+    if (extracted.allEmails.length > 0) {
+      emailsByPerson.set(row.id, extracted.allEmails);
+      allEmails.push(...extracted.allEmails);
+    }
+  }
+
+  if (allEmails.length > 0) {
+    const suppressedEmails = await findSuppressedEmailsTx(client, allEmails);
+    if (suppressedEmails.size > 0) {
+      for (const [personId, emails] of emailsByPerson) {
+        if (emails.some((e) => suppressedEmails.has(e))) {
+          suppressedIds.add(personId);
+        }
+      }
+    }
+  }
+
+  return suppressedIds;
+}
+
+export async function findSuppressedPersonIds(
+  pool: Pool,
+  orgId: string,
+  personIds: readonly string[],
+): Promise<Set<string>> {
+  if (personIds.length === 0) return new Set();
+  return withOrgRead(pool, orgId, (client) => findSuppressedPersonIdsTx(client, personIds));
 }
 
 /**
@@ -434,7 +534,17 @@ export async function checkEmailSuppressionTx(
     [emailNorm],
   );
 
-  const p = res.rows[0]!.payload;
+  const p = res.rows[0]?.payload;
+  if (!p) {
+    return {
+      suppressed: false,
+      emailNorm,
+      reason: null,
+      provenance: null,
+      personId: null,
+      consentState: null,
+    };
+  }
   if (p.suppression?.status === 'suppressed') {
     return {
       suppressed: true,
@@ -494,7 +604,7 @@ export async function checkEmailSuppression(
   orgId: string,
   email: string,
 ): Promise<EmailSuppressionCheckResult> {
-  return withOrgTx(pool, orgId, (client) => checkEmailSuppressionTx(client, email));
+  return withOrgRead(pool, orgId, (client) => checkEmailSuppressionTx(client, email));
 }
 
 /**

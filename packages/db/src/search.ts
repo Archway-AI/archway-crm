@@ -2,6 +2,7 @@ import { withdrawConsent } from './withdraw-consent.js';
 import type { Pool } from 'pg';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
+import { checkEmailSuppressionTx, findSuppressedPersonIdsTx } from './suppressions.js';
 
 export type HybridSearchObjectSlug = 'deal' | 'company' | 'person' | 'activity' | 'quote' | 'memory';
 
@@ -737,11 +738,27 @@ export class CrmWave6Repository {
            WHERE primary_email_norm = $1 AND archived_at IS NULL FOR SHARE`,
           [opts.recipient.email.trim().toLowerCase()],
         );
+        const suppression = await checkEmailSuppressionTx(client, opts.recipient.email);
+        if (suppression.suppressed) {
+          throw new CrmDomainError(
+            403,
+            'CONSENT_WITHDRAWN',
+            'The recipient email is suppressed and cannot receive outbound mail.',
+          );
+        }
         if (!person || person.id !== opts.recipient.personId) {
           throw new CrmDomainError(409, 'RECIPIENT_CHANGED', 'The recipient changed. Review the contact before sending.');
         }
         if (person.consent_state === 'withdrawn') {
           throw new CrmDomainError(403, 'CONSENT_WITHDRAWN', 'The recipient withdrew consent.');
+        }
+        const suppressedPersonIds = await findSuppressedPersonIdsTx(client, [person.id]);
+        if (suppressedPersonIds.has(person.id)) {
+          throw new CrmDomainError(
+            403,
+            'CONSENT_WITHDRAWN',
+            'The recipient has a suppressed email address and cannot receive outbound mail.',
+          );
         }
 
         if (person.consent_state !== 'granted') {

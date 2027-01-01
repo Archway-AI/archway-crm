@@ -33,7 +33,7 @@ import {
   SAMPLE_LINKEDIN_AUDIENCE_CSV,
   type CsvImportSource,
 } from '@/lib/csv-import';
-import type { MigrationNumberFormat } from '@archwayai/crm-contracts';
+import { normalizeIsoCurrency, type MigrationNumberFormat } from '@archwayai/crm-contracts';
 import { formatHumanLabel } from '@/lib/format';
 
 const SOURCE_OPTIONS: readonly SelectFieldOption[] = CSV_IMPORT_SOURCES.map((src) => ({
@@ -947,7 +947,9 @@ export function CsvImportWizardDialog({
               </div>
           </>}
 
-          {step === 3 && !preset && <>
+          {step === 3 && !preset && (() => {
+            const currencyColumnIndex = parsed.headers.findIndex((h) => effectiveMapping[h] === 'currency');
+            return <>
             <div className="crm-table-wrap">
               <table className="crm-table crm-import-check">
                 <thead><tr><th>Row</th><th>{objectSlug === 'company' ? 'Company' : objectSlug === 'person' ? 'Person' : objectSlug === 'deal' ? 'Deal' : formatHumanLabel(objectSlug)}</th>
@@ -955,6 +957,9 @@ export function CsvImportWizardDialog({
                 <tbody>{parsed.rows.map((row, index) => {
                   const sourceRow = parsed.rowSourceNumbers?.[index] ?? index + 1;
                   const reason = reasons.get(sourceRow);
+                  const rawRowCurrency = currencyColumnIndex >= 0 ? (row[currencyColumnIndex] ?? '').trim() : '';
+                  const checkedRowCurrency = rawRowCurrency ? normalizeIsoCurrency(rawRowCurrency) : null;
+                  const explicitCurrency = checkedRowCurrency?.ok ? checkedRowCurrency.currency : undefined;
                   return <tr key={sourceRow}><td>{sourceRow}</td>
                     <td><Popover>
                       <PopoverTrigger asChild>
@@ -967,7 +972,7 @@ export function CsvImportWizardDialog({
                         const field = effectiveMapping[header];
                         return field && <div key={header}>
                           <dt>{targetFieldOptions.find(option => option.value === field)?.label ?? header}</dt>
-                          <dd>{normalizeCellValue(field, row[column] ?? '', header, { numberFormat }) || '—'}</dd>
+                          <dd>{normalizeCellValue(field, row[column] ?? '', header, { numberFormat, explicitCurrency }) || '—'}</dd>
                         </div>;
                       })}</dl>
                     </PopoverContent>
@@ -982,7 +987,8 @@ export function CsvImportWizardDialog({
                 {activeSuppressedCount > 0 ? ` · ${activeSuppressedCount} suppressed (opt-out)` : ''}
               </p>
             </div>
-          </>}
+          </>;
+          })()}
         </>}
         {(result || issues.length > 0) && <>
           <div className="crm-subtle-banner crm-sample-note crm-import-result">

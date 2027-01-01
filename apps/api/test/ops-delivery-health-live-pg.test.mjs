@@ -250,12 +250,6 @@ describe(
         primary_email_norm: 'owen.optedout@harborops.example',
         company_id: company.id,
       });
-      await withOrgWriteQuery(
-        appPool,
-        ORG_A,
-        `UPDATE public.crm_people SET consent_state = 'withdrawn' WHERE id = $1`,
-        [personWithdrawn.id],
-      );
 
       // 3. Seed 4 cadence runs:
       //    - runAwaiting: unacknowledged claim < 5m (awaiting_receipt)
@@ -291,6 +285,12 @@ describe(
         cadence_slug: 'founder_stopped_seq',
         steps: [{ delay_hours: 0, subject: 'Stopped', body_text: 'Never send' }],
       });
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `UPDATE public.crm_people SET consent_state = 'withdrawn' WHERE id = $1`,
+        [personWithdrawn.id],
+      );
       await withOrgWriteQuery(
         appPool,
         ORG_A,

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
-  applyCrmMigrations, assertNonPrivilegedRuntimeRole, createCrmPool, CrmDomainError, CrmPhase2Repository, CrmRepository, withOrgReadQuery, withOrgTx,
+  applyCrmMigrations, assertNonPrivilegedRuntimeRole, createCrmPool, CrmDomainError, CrmPhase2Repository, CrmRepository, reconsentEmailSuppression, withOrgReadQuery, withOrgTx,
 } from '@archwayai/crm-db';
 import { runOrgMailboxSyncSweep } from '@archwayai/crm-workers';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
@@ -312,7 +312,7 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
       assert.equal(updated.consent_state, 'withdrawn');
     });
 
-    await t.test('cohort refreshes preserve opt-outs until an explicit grant', async () => {
+    await t.test('cohort refreshes preserve opt-outs until an explicit audited re-consent', async () => {
       const address = 'customer@choices.example';
       const control = 'other@choices.example';
       const { record } = await api('POST', 'objects/person/records', { email: address }, 201);
@@ -342,11 +342,23 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
         { email: address }, { email: address, consent_state: 'granted' },
         { email: address, consent_state: 'withdrawn' }, { email: address.toUpperCase() },
       ]);
-      assert.equal(changes.consentSuppressed, 3);
-      assert.equal(changes.upserted, 1);
+      assert.equal(changes.consentSuppressed, 4);
+      assert.equal(changes.upserted, 0);
       assert.deepEqual(await list(), [control]);
       assert.equal((await read('person', record.id)).consent_state, 'withdrawn');
 
+      // Plain CDP cohort sync with granted must NEVER overwrite withdrawn consent
+      await sync([{ email: address, consent_state: 'granted' }, { email: control }]);
+      assert.equal((await read('person', record.id)).consent_state, 'withdrawn');
+      assert.equal((await read('person', other.id)).consent_state, 'granted');
+      assert.deepEqual(await list(), [control]);
+
+      // Only explicit audited re-consent lifts suppression for subsequent cohort sync
+      await reconsentEmailSuppression(
+        pool,
+        { orgId: org, actorId: 'operator', actorKind: 'person', sourceKind: 'api', role: 'admin' },
+        { email: address, reason: 'Explicit opt-in re-consent', updatePersonConsent: true },
+      );
       await sync([{ email: address, consent_state: 'granted' }, { email: control }]);
       assert.equal((await read('person', record.id)).consent_state, 'granted');
       assert.equal((await read('person', other.id)).consent_state, 'granted');

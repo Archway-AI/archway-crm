@@ -1882,9 +1882,10 @@ export class CrmRepository {
         merged.probability_bps = resolvedStage.probabilityBps;
       } else if (patch.probability_bps !== undefined) {
         const explicitProb = extractExplicitDealProbability(patch);
-        if (explicitProb.hasExplicit && explicitProb.value !== null) {
-          merged.probability_bps = explicitProb.value;
-        }
+        merged.probability_bps =
+          explicitProb.hasExplicit && explicitProb.value !== null
+            ? explicitProb.value
+            : existing.probability_bps;
       }
       const statusBecomingWon =
         String(merged.status ?? '') === 'won' && String(existing.status ?? '') !== 'won';
@@ -2017,10 +2018,23 @@ export class CrmRepository {
       let effectiveConsent = String(
         patch.consent_state !== undefined ? patch.consent_state : (existing.consent_state ?? 'unknown'),
       );
-      if (effectiveConsent !== 'withdrawn' && nextEmails.allEmails.length > 0 && patch.consent_state === undefined) {
-        const suppressedSet = await findSuppressedEmailsTx(client, nextEmails.allEmails);
-        if (suppressedSet.size > 0) {
-          effectiveConsent = 'withdrawn';
+      const allCandidateEmails = [...new Set([...existingEmails.allEmails, ...nextEmails.allEmails])];
+      if (effectiveConsent !== 'withdrawn') {
+        const identityRes = await client.query<{ email_norm: string }>(
+          `SELECT email_norm FROM public.crm_contact_email_identities WHERE person_id = $1`,
+          [id],
+        );
+        const emailsToCheck = [
+          ...new Set([
+            ...allCandidateEmails,
+            ...identityRes.rows.map((r) => r.email_norm),
+          ]),
+        ];
+        if (emailsToCheck.length > 0) {
+          const suppressedSet = await findSuppressedEmailsTx(client, emailsToCheck);
+          if (suppressedSet.size > 0) {
+            effectiveConsent = 'withdrawn';
+          }
         }
       }
       const merged: Record<string, unknown> = {
@@ -4196,6 +4210,18 @@ export class CrmRepository {
       resume?: boolean;
     },
   ): Promise<{ manifest: ImportManifestRecord; resumed: boolean }> {
+    const canonicalizeMapping = (mapping: unknown): string => {
+      if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) {
+        return '{}';
+      }
+      const entries = Object.entries(mapping as Record<string, unknown>)
+        .filter(([, value]) => value !== undefined)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      return JSON.stringify(Object.fromEntries(entries));
+    };
+    const normalizedFileSha = input.fileSha256.trim().toLowerCase();
+    const expectedMappingCanonical = canonicalizeMapping(input.mapping);
+
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       if (input.manifestId) {
         const existingRes = await client.query<ImportManifestRecord>(
@@ -4206,19 +4232,25 @@ export class CrmRepository {
         if (!existing) {
           throw new CrmDomainError(404, 'IMPORT_MANIFEST_NOT_FOUND', `Import manifest '${input.manifestId}' not found`);
         }
+        const existingMappingCanonical = canonicalizeMapping(existing.mapping_json);
         if (
           existing.object_slug !== input.objectSlug ||
           existing.unique_field !== input.uniqueField ||
-          existing.file_sha256 !== input.fileSha256
+          existing.file_sha256.toLowerCase() !== normalizedFileSha ||
+          Number(existing.chunk_size) !== input.chunkSize ||
+          existingMappingCanonical !== expectedMappingCanonical
         ) {
           throw new CrmDomainError(
             409,
             'IMPORT_MANIFEST_MISMATCH',
-            `Import manifest '${input.manifestId}' does not match object/unique_field/file_sha256`,
+            `Import manifest '${input.manifestId}' does not match object/unique_field/file_sha256/chunk_size/mapping`,
             {
               manifest_id: input.manifestId,
               expected_file_sha256: existing.file_sha256,
-              actual_file_sha256: input.fileSha256,
+              actual_file_sha256: normalizedFileSha,
+              expected_chunk_size: Number(existing.chunk_size),
+              actual_chunk_size: input.chunkSize,
+              mapping_mismatch: existingMappingCanonical !== expectedMappingCanonical,
             },
           );
         }
@@ -4232,14 +4264,31 @@ export class CrmRepository {
            WHERE object_slug = $1
              AND unique_field = $2
              AND file_sha256 = $3
-             AND chunk_size = $4
            ORDER BY created_at DESC
            LIMIT 1
            FOR UPDATE`,
-          [input.objectSlug, input.uniqueField, input.fileSha256, input.chunkSize],
+          [input.objectSlug, input.uniqueField, normalizedFileSha],
         );
-        if (foundRes.rows[0]) {
-          return { manifest: foundRes.rows[0], resumed: true };
+        const found = foundRes.rows[0];
+        if (found) {
+          const foundMappingCanonical = canonicalizeMapping(found.mapping_json);
+          if (
+            Number(found.chunk_size) !== input.chunkSize ||
+            foundMappingCanonical !== expectedMappingCanonical
+          ) {
+            throw new CrmDomainError(
+              409,
+              'IMPORT_MANIFEST_MISMATCH',
+              `Import manifest '${found.id}' does not match chunk_size or column mapping for resume`,
+              {
+                manifest_id: found.id,
+                expected_chunk_size: Number(found.chunk_size),
+                actual_chunk_size: input.chunkSize,
+                mapping_mismatch: foundMappingCanonical !== expectedMappingCanonical,
+              },
+            );
+          }
+          return { manifest: found, resumed: true };
         }
       }
 
@@ -4252,8 +4301,8 @@ export class CrmRepository {
           ctx.orgId,
           input.objectSlug,
           input.uniqueField,
-          input.fileSha256,
-          JSON.stringify(input.mapping ?? {}),
+          normalizedFileSha,
+          expectedMappingCanonical,
           input.chunkSize,
           input.totalSourceRows,
           input.totalChunks,
@@ -6155,7 +6204,8 @@ export class CrmRepository {
 
       const action = m.action ?? 'upsert';
       const prevPerson = personMap.get(emailNorm);
-      const consentState = personConsent(m.consent_state, prevPerson?.consentState);
+      const parsedConsent = personConsent(m.consent_state, prevPerson?.consentState);
+      const consentState = prevPerson?.consentState === 'withdrawn' ? 'withdrawn' : parsedConsent;
       personMap.set(emailNorm, {
         emailNorm,
         firstName: m.first_name ?? prevPerson?.firstName ?? null,
@@ -6248,7 +6298,10 @@ export class CrmRepository {
         );
       }
 
-      const peopleByEmail = new Map<string, { id: string; previous_consent_state: string | null }>();
+      const peopleByEmail = new Map<
+        string,
+        { id: string; consent_state: string; previous_consent_state: string | null }
+      >();
       for (let off = 0; off < people.length; off += BATCH_SIZE) {
         const batch = people.slice(off, off + BATCH_SIZE);
         const personRes = await client.query<{
@@ -6258,25 +6311,78 @@ export class CrmRepository {
           previous_consent_state: string | null;
           inserted: boolean;
         }>(
-          `INSERT INTO public.crm_people
-             (org_id, first_name, last_name, primary_email_norm, title, company_id, owner_id, cdp_profile_id, consent_state)
-           SELECT $1, u.first_name, u.last_name, u.email, u.title, u.company_id, $9, u.cdp_profile_id, u.consent_state
-           FROM unnest(
-             $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::text[]
-           ) AS u(first_name, last_name, email, title, company_id, cdp_profile_id, consent_state)
-           ORDER BY u.email COLLATE "C"
-           ON CONFLICT (org_id, primary_email_norm) WHERE primary_email_norm IS NOT NULL AND archived_at IS NULL
-           DO UPDATE SET
-             first_name = COALESCE(EXCLUDED.first_name, public.crm_people.first_name),
-             last_name = COALESCE(EXCLUDED.last_name, public.crm_people.last_name),
-             title = COALESCE(EXCLUDED.title, public.crm_people.title),
-             company_id = COALESCE(EXCLUDED.company_id, public.crm_people.company_id),
-             owner_id = COALESCE(public.crm_people.owner_id, EXCLUDED.owner_id),
-             cdp_profile_id = COALESCE(EXCLUDED.cdp_profile_id, public.crm_people.cdp_profile_id),
-             consent_state = COALESCE(NULLIF(EXCLUDED.consent_state, 'unknown'), public.crm_people.consent_state),
-             updated_at = now()
-           RETURNING id, primary_email_norm, consent_state, OLD.consent_state AS previous_consent_state,
-                     (OLD.id IS NULL) AS inserted`,
+          `WITH incoming AS (
+             SELECT u.first_name, u.last_name, u.email, u.title, u.company_id, u.cdp_profile_id,
+                    CASE
+                      WHEN u.consent_state = 'withdrawn'
+                        OR EXISTS (
+                          SELECT 1 FROM public.crm_email_suppressions s
+                          WHERE s.email_norm = u.email AND s.status = 'suppressed'
+                        )
+                        OR EXISTS (
+                          SELECT 1 FROM public.crm_people wp
+                          LEFT JOIN public.crm_email_suppressions rs
+                            ON rs.org_id = wp.org_id AND rs.email_norm = u.email
+                          WHERE wp.consent_state = 'withdrawn'
+                            AND NOT (rs.status = 'reconsented' AND rs.reconsented_at IS NOT NULL AND rs.reconsented_at >= wp.updated_at)
+                            AND (
+                              wp.primary_email_norm = u.email
+                              OR (jsonb_typeof(wp.emails_json) = 'array' AND wp.emails_json ? u.email)
+                              OR (jsonb_typeof(wp.custom_fields->'secondary_emails') = 'array' AND (wp.custom_fields->'secondary_emails') ? u.email)
+                              OR EXISTS (
+                                SELECT 1 FROM public.crm_contact_email_identities wi
+                                WHERE wi.person_id = wp.id AND wi.email_norm = u.email
+                              )
+                            )
+                        )
+                      THEN 'withdrawn'
+                      ELSE u.consent_state
+                    END AS consent_state
+             FROM unnest(
+               $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::text[]
+             ) AS u(first_name, last_name, email, title, company_id, cdp_profile_id, consent_state)
+             ORDER BY u.email COLLATE "C"
+           ),
+           upserted AS (
+             INSERT INTO public.crm_people
+               (org_id, first_name, last_name, primary_email_norm, title, company_id, owner_id, cdp_profile_id, consent_state)
+             SELECT $1, i.first_name, i.last_name, i.email, i.title, i.company_id, $9, i.cdp_profile_id, i.consent_state
+             FROM incoming i
+             ON CONFLICT (org_id, primary_email_norm) WHERE primary_email_norm IS NOT NULL AND archived_at IS NULL
+             DO UPDATE SET
+               first_name = COALESCE(EXCLUDED.first_name, public.crm_people.first_name),
+               last_name = COALESCE(EXCLUDED.last_name, public.crm_people.last_name),
+               title = COALESCE(EXCLUDED.title, public.crm_people.title),
+               company_id = COALESCE(EXCLUDED.company_id, public.crm_people.company_id),
+               owner_id = COALESCE(public.crm_people.owner_id, EXCLUDED.owner_id),
+               cdp_profile_id = COALESCE(EXCLUDED.cdp_profile_id, public.crm_people.cdp_profile_id),
+               consent_state = CASE
+                 WHEN public.crm_people.consent_state = 'withdrawn' OR EXCLUDED.consent_state = 'withdrawn' THEN 'withdrawn'
+                 ELSE COALESCE(NULLIF(EXCLUDED.consent_state, 'unknown'), public.crm_people.consent_state)
+               END,
+               updated_at = now()
+             RETURNING id, primary_email_norm, consent_state, OLD.consent_state AS previous_consent_state,
+                       (OLD.id IS NULL) AS inserted
+           ),
+           suppressed_upsert AS (
+             INSERT INTO public.crm_email_suppressions
+               (org_id, email_norm, status, reason, source_person_id, provenance, suppressed_at, reconsented_at, reconsented_by, reconsent_reason, updated_at)
+             SELECT $1, up.primary_email_norm, 'suppressed', 'consent_withdrawn', up.id, 'cdp_cohort_sync', now(), NULL, NULL, NULL, now()
+             FROM upserted up
+             WHERE up.consent_state = 'withdrawn' AND up.primary_email_norm IS NOT NULL
+             ON CONFLICT (org_id, email_norm) DO UPDATE SET
+               status = 'suppressed',
+               reason = 'consent_withdrawn',
+               source_person_id = COALESCE(EXCLUDED.source_person_id, public.crm_email_suppressions.source_person_id),
+               provenance = EXCLUDED.provenance,
+               suppressed_at = now(),
+               reconsented_at = NULL,
+               reconsented_by = NULL,
+               reconsent_reason = NULL,
+               updated_at = now()
+           )
+           SELECT id, primary_email_norm, consent_state, previous_consent_state, inserted
+           FROM upserted`,
           [
             ctx.orgId,
             batch.map((p) => p.firstName),
@@ -6340,7 +6446,12 @@ export class CrmRepository {
         const person = peopleByEmail.get(m.emailNorm);
         if (!person) continue;
         const personId = person.id;
-        const consentState = m.consentState === 'unknown' ? person.previous_consent_state : m.consentState;
+        const consentState =
+          person.consent_state === 'withdrawn'
+            ? 'withdrawn'
+            : m.consentState === 'unknown'
+              ? person.previous_consent_state
+              : m.consentState;
 
         if (consentState === 'withdrawn') {
           consentSuppressed += 1;

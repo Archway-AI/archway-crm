@@ -1,7 +1,7 @@
 import type { Pool, PoolClient } from 'pg';
 import type { StageGateConfig } from '@archwayai/crm-contracts';
 import { canonicalDefaultPipelineOrderSql } from './default-pipeline.js';
-import { withOrgReadQuery, withOrgTx } from './pool.js';
+import { withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
 export interface ResolveDealStageInput {
@@ -489,9 +489,7 @@ export async function inspectDealIntegrity(
   pool: Pool,
   orgId: string,
 ): Promise<DealIntegrityReport> {
-  return withOrgReadQuery(pool, orgId, 'SELECT 1').then(() =>
-    withOrgTx(pool, orgId, (client) => inspectDealIntegrityTx(client, orgId)),
-  );
+  return withOrgTx(pool, orgId, (client) => inspectDealIntegrityTx(client, orgId));
 }
 
 export interface RepairDealIntegrityOptions {

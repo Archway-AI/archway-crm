@@ -9,6 +9,8 @@ import {
   CrmPhase2Repository,
   CrmRepository,
   CrmV24Repository,
+  extractPersonEmailIdentities,
+  findSuppressedEmailsTx,
   isLivePostgresPool,
   isReleasedDispatchReceipt,
   openSequenceRuns,
@@ -563,6 +565,60 @@ export async function enrollRepCadence(
     throw new CrmDomainError(422, 'EMPTY_CADENCE', 'Cadence requires at least one step');
   }
   return withOrgTx(deps.pool, ctx.orgId, async (client) => {
+    const personRes = await client.query<{
+      id: string;
+      primary_email_norm: string | null;
+      emails_json: unknown;
+      custom_fields: unknown;
+      consent_state: string;
+      archived_at: string | null;
+      identity_emails: string[] | null;
+    }>(
+      `SELECT p.id, p.primary_email_norm, p.emails_json, p.custom_fields, p.consent_state, p.archived_at,
+              ARRAY(
+                SELECT i.email_norm
+                FROM public.crm_contact_email_identities i
+                WHERE i.person_id = p.id
+              ) AS identity_emails
+       FROM public.crm_people p
+       WHERE p.id = $1
+       LIMIT 1`,
+      [input.person_id],
+    );
+    const personRow = personRes.rows[0];
+    if (!personRow) {
+      if (isLivePostgresPool(deps.pool)) {
+        throw new CrmDomainError(404, 'PERSON_NOT_FOUND', `Person '${input.person_id}' not found`);
+      }
+    } else {
+      if (personRow.archived_at) {
+        throw new CrmDomainError(404, 'PERSON_NOT_FOUND', `Person '${input.person_id}' not found`);
+      }
+      if (personRow.consent_state === 'withdrawn') {
+        throw new CrmDomainError(
+          403,
+          'CONSENT_WITHDRAWN',
+          'Cannot enroll a contact whose consent is withdrawn.',
+        );
+      }
+      const identities = extractPersonEmailIdentities({
+        primary_email_norm: personRow.primary_email_norm,
+        emails_json: personRow.emails_json,
+        custom_fields: personRow.custom_fields,
+        extraEmails: personRow.identity_emails ?? [],
+      });
+      if (identities.allEmails.length > 0) {
+        const suppressedSet = await findSuppressedEmailsTx(client, identities.allEmails);
+        if (suppressedSet.size > 0) {
+          throw new CrmDomainError(
+            403,
+            'CONSENT_WITHDRAWN',
+            'Cannot enroll a contact with a suppressed email address.',
+          );
+        }
+      }
+    }
+
     const open = await openSequenceRuns(client, ctx.orgId, [input.person_id], input.cadence_slug, 'enroll');
     if (open.some(row => row.legacy_alias_ambiguous)) {
       throw new CrmDomainError(409, 'CADENCE_LEGACY_ALIAS_AMBIGUOUS',
@@ -585,7 +641,7 @@ export async function enrollRepCadence(
         variantKey = chooseSequenceVariant({
           org_id: ctx.orgId,
           template_slug: input.cadence_slug,
-          contact_key: abRow?.person_email?.trim() || input.person_id,
+          contact_key: abRow?.person_email?.trim() || personRow?.primary_email_norm?.trim() || input.person_id,
           ab_enabled: true,
           split_pct_b: input.split_pct_b,
         });
@@ -696,9 +752,52 @@ export async function advanceRepCadenceStep(
       primary_email_norm: string | null;
       consent_state: string;
       company_name: string | null;
+      is_email_suppressed?: boolean;
     }>(
       `SELECT p.id, p.first_name, p.last_name, p.primary_email_norm, p.consent_state,
-              c.name AS company_name
+              c.name AS company_name,
+              EXISTS (
+                WITH person_emails(email_norm) AS (
+                  SELECT p.primary_email_norm
+                  UNION
+                  SELECT i.email_norm FROM public.crm_contact_email_identities i WHERE i.person_id = p.id
+                  UNION
+                  SELECT lower(btrim(elem))
+                  FROM jsonb_array_elements_text(
+                    CASE WHEN jsonb_typeof(p.emails_json) = 'array' THEN p.emails_json ELSE '[]'::jsonb END
+                  ) AS elem
+                  UNION
+                  SELECT lower(btrim(elem))
+                  FROM jsonb_array_elements_text(
+                    CASE WHEN jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' THEN p.custom_fields->'secondary_emails' ELSE '[]'::jsonb END
+                  ) AS elem
+                )
+                SELECT 1
+                FROM person_emails pe
+                WHERE pe.email_norm IS NOT NULL AND pe.email_norm <> ''
+                  AND (
+                    EXISTS (
+                      SELECT 1 FROM public.crm_email_suppressions s
+                      WHERE s.email_norm = pe.email_norm AND s.status = 'suppressed'
+                    )
+                    OR EXISTS (
+                      SELECT 1 FROM public.crm_people wp
+                      LEFT JOIN public.crm_email_suppressions rs
+                        ON rs.org_id = wp.org_id AND rs.email_norm = pe.email_norm
+                      WHERE wp.consent_state = 'withdrawn'
+                        AND NOT (rs.status = 'reconsented' AND rs.reconsented_at IS NOT NULL AND rs.reconsented_at >= wp.updated_at)
+                        AND (
+                          wp.primary_email_norm = pe.email_norm
+                          OR (jsonb_typeof(wp.emails_json) = 'array' AND wp.emails_json ? pe.email_norm)
+                          OR (jsonb_typeof(wp.custom_fields->'secondary_emails') = 'array' AND (wp.custom_fields->'secondary_emails') ? pe.email_norm)
+                          OR EXISTS (
+                            SELECT 1 FROM public.crm_contact_email_identities wi
+                            WHERE wi.person_id = wp.id AND wi.email_norm = pe.email_norm
+                          )
+                        )
+                    )
+                  )
+              ) AS is_email_suppressed
        FROM public.crm_people p
        LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = p.company_id AND c.archived_at IS NULL
        WHERE p.id = $1`,
@@ -773,7 +872,7 @@ export async function advanceRepCadenceStep(
   if (isAutomatedOutboundInterlocked(opts.env)) {
     return markPausedForEligibility('paused_outbound_interlock');
   }
-  if (person.consent_state === 'withdrawn') {
+  if (person.consent_state === 'withdrawn' || person.is_email_suppressed === true) {
     return markStopped('stopped_consent', 'Recipient withdrew consent');
   }
   if (hasInboundReply) {
@@ -980,13 +1079,56 @@ export async function advanceRepCadenceStep(
         current_step: number;
         consent_state: string;
         has_inbound_reply: boolean;
+        is_email_suppressed?: boolean;
         mailbox_cursor_json?: Record<string, unknown> | null;
       }>(
         `SELECT r.status, r.current_step, p.consent_state,
                 mb.cursor_json AS mailbox_cursor_json,
                 EXISTS (SELECT 1 FROM public.crm_mailbox_sync_events m
                         WHERE m.person_id = r.person_id AND m.direction = 'inbound'
-                          AND m.occurred_at >= r.started_at) AS has_inbound_reply
+                          AND m.occurred_at >= r.started_at) AS has_inbound_reply,
+                EXISTS (
+                  WITH person_emails(email_norm) AS (
+                    SELECT $4::text
+                    UNION
+                    SELECT i.email_norm FROM public.crm_contact_email_identities i WHERE i.person_id = r.person_id
+                    UNION
+                    SELECT lower(btrim(elem))
+                    FROM jsonb_array_elements_text(
+                      CASE WHEN jsonb_typeof(p.emails_json) = 'array' THEN p.emails_json ELSE '[]'::jsonb END
+                    ) AS elem
+                    UNION
+                    SELECT lower(btrim(elem))
+                    FROM jsonb_array_elements_text(
+                      CASE WHEN jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' THEN p.custom_fields->'secondary_emails' ELSE '[]'::jsonb END
+                    ) AS elem
+                  )
+                  SELECT 1
+                  FROM person_emails pe
+                  WHERE pe.email_norm IS NOT NULL AND pe.email_norm <> ''
+                    AND (
+                      EXISTS (
+                        SELECT 1 FROM public.crm_email_suppressions s
+                        WHERE s.email_norm = pe.email_norm AND s.status = 'suppressed'
+                      )
+                      OR EXISTS (
+                        SELECT 1 FROM public.crm_people wp
+                        LEFT JOIN public.crm_email_suppressions rs
+                          ON rs.org_id = wp.org_id AND rs.email_norm = pe.email_norm
+                        WHERE wp.consent_state = 'withdrawn'
+                          AND NOT (rs.status = 'reconsented' AND rs.reconsented_at IS NOT NULL AND rs.reconsented_at >= wp.updated_at)
+                          AND (
+                            wp.primary_email_norm = pe.email_norm
+                            OR (jsonb_typeof(wp.emails_json) = 'array' AND wp.emails_json ? pe.email_norm)
+                            OR (jsonb_typeof(wp.custom_fields->'secondary_emails') = 'array' AND (wp.custom_fields->'secondary_emails') ? pe.email_norm)
+                            OR EXISTS (
+                              SELECT 1 FROM public.crm_contact_email_identities wi
+                              WHERE wi.person_id = wp.id AND wi.email_norm = pe.email_norm
+                            )
+                          )
+                      )
+                    )
+                ) AS is_email_suppressed
          FROM public.crm_cadence_runs r
          JOIN public.crm_people p ON p.org_id = r.org_id AND p.id = r.person_id
          JOIN public.crm_mailboxes mb ON mb.org_id = r.org_id AND mb.id = r.mailbox_id
@@ -997,7 +1139,7 @@ export async function advanceRepCadenceStep(
         [cadenceRunId, run.person_id, mailboxId, toEmail, opts.scheduled === true],
       );
       if (!current || current.status !== 'active' || current.current_step !== stepIdx) return 'noop';
-      if (current.consent_state === 'withdrawn') return 'stopped_consent';
+      if (current.consent_state === 'withdrawn' || current.is_email_suppressed === true) return 'stopped_consent';
       if (current.has_inbound_reply) return 'stopped_reply';
       if (!assessMailboxSyncHealth(current.mailbox_cursor_json, { now, maxStaleMs, requireFreshSync }).healthy) {
         return 'deferred_mailbox_unhealthy';
@@ -1355,11 +1497,23 @@ export async function runChunkedCsvIngest(
   jobIds: string[];
   warnings: string[];
 }> {
+  const actualSha = sha256Hex(input.csvText);
+  if (input.fileSha256 !== undefined && input.fileSha256.trim().toLowerCase() !== actualSha) {
+    throw new CrmDomainError(
+      409,
+      'IMPORT_MANIFEST_MISMATCH',
+      'Supplied file_sha256 does not match the SHA-256 digest of csv_text',
+      {
+        expected_file_sha256: input.fileSha256.trim().toLowerCase(),
+        actual_file_sha256: actualSha,
+      },
+    );
+  }
   const parsed = parseCsvRecords(input.csvText, input.objectSlug, input.mapping);
   if (parsed.fatalError) {
     throw parsed.fatalError;
   }
-  const fileSha256 = input.fileSha256 ?? sha256Hex(input.csvText);
+  const fileSha256 = actualSha;
   const chunkSize = Math.max(1, Math.min(input.chunkSize ?? 250, 1000));
   const csvEscape = (v: string) =>
     /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
