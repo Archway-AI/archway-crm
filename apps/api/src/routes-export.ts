@@ -377,6 +377,15 @@ function isMinorUnitHeader(label: string): boolean {
     .endsWith('_cents');
 }
 
+function formatExactIntegerCents(raw: bigint, minorUnit: boolean): string {
+  if (minorUnit) return raw.toString();
+  const neg = raw < 0n;
+  const abs = neg ? -raw : raw;
+  const whole = abs / 100n;
+  const frac = (abs % 100n).toString().padStart(2, '0');
+  return `${neg ? '-' : ''}${whole.toString()}.${frac}`;
+}
+
 export function formatExportCellValue(
   value: unknown,
   col: ExportColumnSpec,
@@ -384,12 +393,23 @@ export function formatExportCellValue(
 ): string {
   if (value === null || value === undefined || value === '') return '';
   if (col.money) {
+    const minorUnit = isMinorUnitHeader(col.label);
+    if (typeof value === 'bigint') {
+      return formatExactIntegerCents(value, minorUnit);
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      // Preserve arbitrary-precision Postgres bigint integer strings verbatim without IEEE-754 Number precision loss.
+      if (/^-?\d+$/.test(trimmed)) {
+        return formatExactIntegerCents(BigInt(trimmed), minorUnit);
+      }
+    }
     const cents = Number(value);
     if (Number.isFinite(cents)) {
       // Columns whose header ends in `_cents` must emit exact integer minor units so
       // re-importing the exported CSV reconciles to the exact cent with zero 100x loss.
       // Spreadsheet-friendly display headers (e.g. `amount`, `customer_arr`, `ACV`) emit major units.
-      if (isMinorUnitHeader(col.label)) {
+      if (minorUnit) {
         return String(Math.trunc(cents));
       }
       return (cents / 100).toFixed(2);

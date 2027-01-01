@@ -1,6 +1,7 @@
 import {publicGovernanceData} from '@/lib/governance-bootstrap';
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  CsvMalformedError,
   gtmConfigBundleSchema,
   slugSchema,
   dealOutcomeReturnStrokeSchema,
@@ -499,15 +500,24 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       typeof parsedBody.default_pipeline_slug === 'string' && parsedBody.default_pipeline_slug.trim()
         ? parsedBody.default_pipeline_slug.trim()
         : undefined;
-    const { companies, people, deals, listAssignments, warnings } = parseIncumbentCrmExport(
-      source,
-      {
-        companiesCsv: String(parsedBody.companies_csv ?? ''),
-        peopleCsv: String(parsedBody.people_csv ?? ''),
-        dealsCsv: String(parsedBody.deals_csv ?? ''),
-      },
-      { numberFormat, defaultPipelineSlug },
-    );
+    let parsedMigration: ReturnType<typeof parseIncumbentCrmExport>;
+    try {
+      parsedMigration = parseIncumbentCrmExport(
+        source,
+        {
+          companiesCsv: String(parsedBody.companies_csv ?? ''),
+          peopleCsv: String(parsedBody.people_csv ?? ''),
+          dealsCsv: String(parsedBody.deals_csv ?? ''),
+        },
+        { numberFormat, defaultPipelineSlug },
+      );
+    } catch (err) {
+      if (err instanceof CsvMalformedError) {
+        return previewError(422, 'MALFORMED_CSV', err.message);
+      }
+      throw err;
+    }
+    const { companies, people, deals, listAssignments, conflicts, warnings } = parsedMigration;
 
     const existingCompanyDomains = new Set(
       DEMO_COMPANIES.map((c) => String(c.domain_norm ?? '').trim().toLowerCase()).filter(Boolean),
@@ -601,7 +611,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
               list_memberships_planned: plannedMemberships.size,
             }
           : { created: wouldCreate, updated: wouldUpdate }),
-        conflicts: [],
+        conflicts,
         suppressed_contacts: suppressedContacts,
         total_deal_amount_by_currency: totalDealAmountByCurrency,
         warnings,
@@ -3476,6 +3486,14 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     if (!capture.data.person && !capture.data.company) {
       return previewError(422, 'INVALID_CAPTURE', 'GTM capture payload must include at least a person or company');
     }
+    const consentState = capture.data.person
+      ? capture.data.person.consent_state === 'withdrawn'
+        ? 'withdrawn'
+        : capture.data.person.consent_state === 'granted'
+          ? 'granted'
+          : 'unknown'
+      : null;
+    const isWithdrawn = consentState === 'withdrawn';
     return NextResponse.json(
       {
         ok: true,
@@ -3492,6 +3510,8 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           previous_motion_lane: 'LOW',
           promoted: true,
         },
+        consent_state: consentState,
+        suppressed_contacts: isWithdrawn ? 1 : 0,
         proposal_queued: false,
         notification_status: 'skipped',
       },

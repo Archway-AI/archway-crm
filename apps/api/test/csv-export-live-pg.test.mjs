@@ -979,4 +979,59 @@ describe('Server-side streaming CSV export (Live PG18 + FORCE RLS)', { skip: !AD
     const badCursor = await fetchApi('GET', '/v1/analytics/snapshots/export.ndjson?cursor=not-a-valid-cursor', undefined, { orgId: SNAP_ORG });
     assert.equal(badCursor.status, 422);
   });
+
+  it('R4 S5.5: preserves arbitrary-precision Postgres bigint money strings (9007199254740993) verbatim in CSV export', async () => {
+    const BIGINT_ORG = 'org_r4_s55_bigint_export';
+    const pack = JSON.parse(readFileSync(new URL('../../../packs/b2b-core.crm.json', import.meta.url), 'utf8'));
+    const cfgRes = await fetchApi('PUT', '/v1/config', { pack, dryRun: false }, { orgId: BIGINT_ORG });
+    assert.equal(cfgRes.status, 200);
+
+    const dealRes = await fetchApi(
+      'POST',
+      '/v1/objects/deal/records',
+      { title: 'BigInt Precision Deal', pipeline_slug: 'sales', stage_slug: 'proposal', amount_cents: 100, currency: 'USD' },
+      { orgId: BIGINT_ORG },
+    );
+    assert.equal(dealRes.status, 201);
+    const dealId = (await dealRes.json()).record.id;
+
+    // Store an exact Postgres BIGINT value exceeding Number.MAX_SAFE_INTEGER (9007199254740991)
+    await adminPool.query(
+      `UPDATE public.crm_deals SET amount_cents = 9007199254740993::bigint WHERE id = $1::uuid`,
+      [dealId],
+    );
+
+    const minorExpRes = await fetchApi(
+      'POST',
+      '/v1/objects/deal/export.csv',
+      {
+        columns: [
+          { key: 'title', label: 'title' },
+          { key: 'amount_cents', label: 'amount_cents', money: true },
+        ],
+      },
+      { orgId: BIGINT_ORG },
+    );
+    assert.equal(minorExpRes.status, 200);
+    const minorRows = parseRfc4180Rows(await minorExpRes.text());
+    assert.deepEqual(minorRows[0], ['title', 'amount_cents']);
+    assert.equal(minorRows[1][0], 'BigInt Precision Deal');
+    assert.equal(minorRows[1][1], '9007199254740993', 'must NOT lose precision to 9007199254740992');
+
+    const majorExpRes = await fetchApi(
+      'POST',
+      '/v1/objects/deal/export.csv',
+      {
+        columns: [
+          { key: 'title', label: 'title' },
+          { key: 'amount_cents', label: 'amount', money: true },
+        ],
+      },
+      { orgId: BIGINT_ORG },
+    );
+    assert.equal(majorExpRes.status, 200);
+    const majorRows = parseRfc4180Rows(await majorExpRes.text());
+    assert.deepEqual(majorRows[0], ['title', 'amount']);
+    assert.equal(majorRows[1][1], '90071992547409.93', 'major-unit BigInt formatting must stay exact to the cent');
+  });
 });

@@ -694,4 +694,94 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
       await log('Helpdesk [normal] another note', 1);
       assert.equal(await hasHold(), true);
     });
+
+    await t.test('R4 P0-2: POST /v1/gtm/capture persists withdrawn consent fail-closed, stops active cadences, and suppresses HIGH-lane outreach proposals', async () => {
+      // 1. Fresh withdrawn lead with HIGH-lane signals (demo request + VP title + $75k budget)
+      const withdrawnEmail = 'withdrawn@example.org';
+      const firstCapture = await api('POST', 'gtm/capture', {
+        origin_bucket: 'demo_or_early_access',
+        event_type: 'csv_batch_capture',
+        person: {
+          first_name: 'Opt',
+          last_name: 'Out',
+          email: withdrawnEmail,
+          title: 'VP of Revenue Operations',
+          consent_state: 'withdrawn',
+        },
+        company: { name: 'OptOut Corp', domain: 'optout-gtm.example', industry: 'SaaS' },
+        estimated_budget_cents: 7_500_000,
+        auto_enrich: false,
+      }, 201);
+      assert.equal(firstCapture.consent_state, 'withdrawn');
+      assert.equal(firstCapture.suppressed_contacts, 1);
+      assert.equal(firstCapture.proposal_queued, false, 'must NEVER queue outbound outreach proposal for withdrawn contact');
+      assert.equal(firstCapture.notification_status, 'skipped');
+      const storedWithdrawn = await read('person', firstCapture.person.id);
+      assert.equal(storedWithdrawn.consent_state, 'withdrawn');
+      const withdrawnProposals = (await api('GET', 'agent-proposals')).proposals
+        .filter(p => p.person_id === firstCapture.person.id);
+      assert.equal(withdrawnProposals.length, 0);
+
+      // 2. Subsequent captures with omitted, unknown, pending, or granted consent_state MUST NOT overwrite withdrawn
+      for (const nextConsent of [undefined, 'unknown', 'pending', 'granted']) {
+        const nextPayload = {
+          origin_bucket: 'pricing_estimator',
+          event_type: 'csv_batch_capture',
+          person: {
+            email: withdrawnEmail,
+            title: 'VP of Revenue Operations',
+            ...(nextConsent !== undefined ? { consent_state: nextConsent } : {}),
+          },
+          estimated_budget_cents: 8_000_000,
+          auto_enrich: false,
+        };
+        const replayCap = await api('POST', 'gtm/capture', nextPayload, 201);
+        assert.equal(replayCap.consent_state, 'withdrawn', `consent_state=${String(nextConsent)} must keep withdrawn sticky`);
+        assert.equal(replayCap.suppressed_contacts, 1);
+        assert.equal(replayCap.proposal_queued, false);
+        assert.equal((await read('person', firstCapture.person.id)).consent_state, 'withdrawn');
+      }
+
+      // 3. Existing granted contact with active cadence + pending reply proposal: subsequent capture with withdrawn stops cadence & expires proposal
+      const dupEmail = 'dup@example.org';
+      const grantedCap = await api('POST', 'gtm/capture', {
+        origin_bucket: 'demo_or_early_access',
+        event_type: 'csv_batch_capture',
+        person: {
+          first_name: 'Dup',
+          last_name: 'Contact',
+          email: dupEmail,
+          title: 'VP of Revenue Operations',
+          consent_state: 'granted',
+        },
+        company: { name: 'Dup Corp', domain: 'dup-gtm.example', industry: 'SaaS' },
+        estimated_budget_cents: 7_500_000,
+        auto_enrich: false,
+      }, 201);
+      assert.equal(grantedCap.consent_state, 'granted');
+      assert.equal(grantedCap.suppressed_contacts, 0);
+      assert.equal(grantedCap.proposal_queued, true);
+      const dupPersonId = grantedCap.person.id;
+
+      const activeRun = await enroll(dupPersonId, undefined, 'Checking in', 'Hello Dup');
+      const withdrawCap = await api('POST', 'gtm/capture', {
+        origin_bucket: 'linkedin_post_engager',
+        event_type: 'csv_batch_capture',
+        person: {
+          email: dupEmail,
+          consent_state: 'withdrawn',
+        },
+        estimated_budget_cents: 7_500_000,
+        auto_enrich: false,
+      }, 201);
+      assert.equal(withdrawCap.consent_state, 'withdrawn');
+      assert.equal(withdrawCap.suppressed_contacts, 1);
+      assert.equal(withdrawCap.proposal_queued, false);
+      assert.equal((await read('person', dupPersonId)).consent_state, 'withdrawn');
+      const stoppedRun = (await api('GET', 'cadences')).runs.find(r => r.id === activeRun.id);
+      assert.equal(stoppedRun.status, 'stopped_consent', 'active cadence must be stopped with stopped_consent');
+      const remainingPending = (await api('GET', 'agent-proposals')).proposals
+        .filter(p => p.person_id === dupPersonId);
+      assert.equal(remainingPending.length, 0, 'pending outreach proposals must be expired on withdrawal');
+    });
   });

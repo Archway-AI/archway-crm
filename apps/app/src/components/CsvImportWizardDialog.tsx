@@ -343,6 +343,7 @@ export function CsvImportWizardDialog({
       let lowCount = 0;
       let promotedCount = 0;
       let draftsQueued = 0;
+      let suppressedCount = 0;
       try {
         for (const [index, payload] of batchRows.entries()) {
           if (!access.canWrite()) {
@@ -363,6 +364,8 @@ export function CsvImportWizardDialog({
             ? ((await res.json().catch(() => null)) as {
                 ok?: boolean;
                 proposal_queued?: boolean;
+                consent_state?: string | null;
+                suppressed_contacts?: number;
                 router?: { motion_lane?: string; promoted?: boolean };
               } | null)
             : null;
@@ -374,11 +377,15 @@ export function CsvImportWizardDialog({
             else lowCount += 1;
             if (json.router?.promoted) promotedCount += 1;
             if (json.proposal_queued) draftsQueued += 1;
+            if (json.consent_state === 'withdrawn' || (json.suppressed_contacts ?? 0) > 0) {
+              suppressedCount += 1;
+            }
           } else {
             failed.push({ row: submittedRows[index]!, reason: res ? 'Request failed (' + res.status + ')' : 'No confirmation' });
           }
         }
-        finish(`Routed ${routed} of ${batchRows.length}. Personal follow-up ${highCount}, review ${midCount}, nurture ${lowCount}. Promoted ${promotedCount}. Drafts queued ${draftsQueued}.`, failed);
+        const suppressedNote = suppressedCount > 0 ? ` Suppressed (opt-out) ${suppressedCount}.` : '';
+        finish(`Routed ${routed} of ${batchRows.length}. Personal follow-up ${highCount}, review ${midCount}, nurture ${lowCount}. Promoted ${promotedCount}. Drafts queued ${draftsQueued}.${suppressedNote}`, failed);
       } catch {
         setErrorMsg('Routing unconfirmed. Check People before starting another import.');
       } finally {
@@ -486,8 +493,10 @@ export function CsvImportWizardDialog({
     ? Math.max(0, parsed.rows.length - (presetWouldCreate + presetWouldUpdate))
     : 0;
   const presetCurrencyTotals = dryRunPlan ? formatCurrencyTotals(dryRunPlan.totalDealAmountByCurrency) : [];
+  const activeSuppressedCount = gtmBatch ? gtmBatch.suppressedContacts : normalized.suppressedCount;
   const nextDisabled =
     missingCustomUniqueField ||
+    Boolean(parsed.parseError) ||
     !parsed.rows.length ||
     (gtmBatch !== null && !originBucket) ||
     (step === 2 && (!count || ambiguous || missingMappedKey));
@@ -502,6 +511,7 @@ export function CsvImportWizardDialog({
       actions={step === 2 && <>{back}{next}</>}>
         <Steps items={['File', 'Columns', 'Check']} current={step} />
         {errorMsg && <p role="alert">{errorMsg}</p>}
+        {parsed.parseError && <p role="alert">{parsed.parseError}</p>}
         {step === 1 && <>
         {objectSlug === 'person' && (
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }} role="tablist" aria-label="Import pipeline mode">
@@ -672,7 +682,14 @@ export function CsvImportWizardDialog({
                   setStep(2);
                 }}/>
             </div>
-            {gtmBatch && <p>Routing scores, assigns and can schedule follow-up.</p>}
+            {gtmBatch && (
+              <p>
+                Routing scores, assigns and can schedule follow-up.
+                {gtmBatch.suppressedContacts > 0
+                  ? ` ${gtmBatch.suppressedContacts} opted-out ${gtmBatch.suppressedContacts === 1 ? 'contact' : 'contacts'} will be saved as withdrawn with outreach suppressed.`
+                  : ''}
+              </p>
+            )}
           </div>}
           {preset ? (
             <p>
@@ -873,7 +890,7 @@ export function CsvImportWizardDialog({
               </table>
               <p className="crm-dim" style={{padding:16}}>
                 {parsed.rows.length} rows in the file · {count} ready · {skipped.length} need changes
-                {normalized.suppressedCount > 0 ? ` · ${normalized.suppressedCount} suppressed (opt-out)` : ''}
+                {activeSuppressedCount > 0 ? ` · ${activeSuppressedCount} suppressed (opt-out)` : ''}
               </p>
             </div>
           </>}
