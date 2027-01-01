@@ -1,0 +1,84 @@
+{
+  "version": "2.7.0",
+  "migrations_count": 38,
+  "migrations_sha256": "9e16af7a4d8767a685488ec0b24419442a23d5ddbddc79b8e1c8cacc96902a2b",
+  "migrations_range": "0001..0038",
+  "rls_tenant_tables": 103,
+  "public_tables": 104,
+  "openapi": {
+    "paths": 313,
+    "operations": 376,
+    "v1_operations": 370,
+    "schemas": 408,
+    "v1_json_2xx_operations": 354,
+    "strict_multi_key_2xx_operations": 254,
+    "mcp_rpc_2xx_operations": 1,
+    "ok_only_2xx_operations": 99,
+    "ok_envelope_2xx_operations": 3,
+    "hosted_raw_bytes": 395448,
+    "hosted_gzip_bytes": 45797,
+    "local_raw_bytes": 395376,
+    "local_gzip_bytes": 45775
+  },
+  "mcp": {
+    "total_tools": 94,
+    "read_only": 41,
+    "read_write": 53,
+    "warrant_annotated": 9,
+    "zod_derived": 94,
+    "structured_object_enforced": true
+  },
+  "suites": {
+    "founder_journeys": 56,
+    "founder_suite_lines": 12186,
+    "browser_e2e_flows": 13,
+    "browser_e2e_lines": 3385
+  },
+  "module_lines": {
+    "app.ts": 14050,
+    "repository.ts": 7786,
+    "route.ts": 4265,
+    "phase4.ts": 4184
+  },
+  "docker_verification": {
+    "measured_at_utc": "2027-01-01T21:41:40Z..22:12:12Z",
+    "commit": "7cf01de9c7a4882ce3daebdebafa3b3ec8176e83",
+    "docker_engine": "29.10.2",
+    "docker_compose": "5.8.1",
+    "postgres_version": "18.7",
+    "migrations_count": 38,
+    "migrations_sha256": "9e16af7a4d8767a685488ec0b24419442a23d5ddbddc79b8e1c8cacc96902a2b",
+    "rls_tenant_tables": 103,
+    "public_tables": 104,
+    "restore_verdict": "CRM_RESTORE_READY",
+    "pg_dump_bytes": 321516,
+    "arm64_native": {
+      "status": "verified",
+      "host_env": "Apple Silicon macOS/LinuxKit aarch64",
+      "cold_build_seconds": 459.79,
+      "warm_build_seconds": 9.95,
+      "healthy_containers": 5,
+      "empty_workspace_rows": 0,
+      "pipeline_columns": 6,
+      "openapi_paths": 313,
+      "runtime_privilege_smoke": "passed"
+    },
+    "amd64_rosetta_oci": {
+      "status": "verified",
+      "host_env": "Docker Desktop Apple Rosetta 2 OCI (ELF 0x003e EM_X86_64 on all 5 containers)",
+      "cold_build_seconds": 158.81,
+      "wasm_cache_reused_via_buildplatform": true,
+      "healthy_containers": 5,
+      "empty_workspace_rows": 0,
+      "pipeline_columns": 6,
+      "openapi_paths": 313,
+      "runtime_privilege_smoke": "passed"
+    },
+    "amd64_native_linux_host": "pending_operator_gate"
+  },
+  "pending_operator_gates": [
+    "Live third-party provider verification against real operator-held Gmail, Microsoft 365, Apollo, Slack, Resend, and AWS SES accounts",
+    "Native non-Rosetta x86_64 Linux host Docker Compose cold install, backup, and logical restore verification through migration 0038 (native linux/arm64 and Rosetta 2 OCI linux/amd64 verified at commit 7cf01de)",
+    "Large-dataset multi-year activity benchmark profile (25,000+ contacts, 5,000+ deals, 500,000+ activities)"
+  ]
+}

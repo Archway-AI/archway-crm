@@ -131,17 +131,18 @@ async function main() {
     ...process.env,
     CRM_REQUIRE_PG: '1',
     CRM_REQUIRE_BROWSER: '1',
+    CRM_REQUIRE_EVIDENCE_DIST: '1',
     ...(driver.kind === 'gstack' && driver.browseBin ? { CRM_BROWSE_BIN: driver.browseBin } : {}),
   };
 
   const gates = [
-    { name: 'Repository invariants (pnpm run check)', args: ['run', 'check'] },
+    { name: 'Repository invariants & release evidence (pnpm run check)', args: ['run', 'check'] },
     { name: 'Invariants unit tests (pnpm run check:test)', args: ['run', 'check:test'] },
     { name: 'N+1 DB loop ratchet (pnpm run test:db-loop-ratchet)', args: ['run', 'test:db-loop-ratchet'] },
     { name: 'Source-grep test ratchet (pnpm run test:source-grep-ratchet)', args: ['run', 'test:source-grep-ratchet'] },
     { name: 'Canonical contracts helpers ratchet (pnpm run test:canonical-helpers-ratchet)', args: ['run', 'test:canonical-helpers-ratchet'] },
-    { name: '52-journey PG18 + loopback HTTP suite (pnpm run verify:founder)', args: ['run', 'verify:founder'] },
-    { name: 'Production Next.js + Astro 12-flow Chromium E2E (pnpm run verify:ui:prod)', args: ['run', 'verify:ui:prod'] },
+    { name: '56-journey PG18 + loopback HTTP suite (pnpm run verify:founder)', args: ['run', 'verify:founder'] },
+    { name: 'Production Next.js + Astro 13-flow Chromium E2E (pnpm run verify:ui:prod)', args: ['run', 'verify:ui:prod'] },
   ];
 
   const results = [];

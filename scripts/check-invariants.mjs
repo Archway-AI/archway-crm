@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -645,6 +645,24 @@ export function checkAgentPackIntegrity(root = ROOT) {
   return errors;
 }
 
+export function checkReleaseEvidenceParity(
+  root = ROOT,
+  { requireDist = process.env.CRM_REQUIRE_EVIDENCE_DIST === '1' } = {},
+) {
+  const evidencePath = path.join(root, 'docs', 'RELEASE-EVIDENCE.json');
+  const generatorPath = path.join(root, 'scripts', 'generate-release-evidence.mjs');
+  if (!existsSync(evidencePath) || !existsSync(generatorPath)) return [];
+  const args = [generatorPath, '--check', '--root', root];
+  if (!requireDist) args.push('--allow-missing-dist');
+  const res = spawnSync(process.execPath, args, { cwd: root, encoding: 'utf8' });
+  if (res.status === 0) return [];
+  const msg = (res.stderr || res.stdout || 'Release evidence drift detected.').trim();
+  return msg
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => (line.startsWith('[release-evidence]') ? line : `[release-evidence] ${line}`));
+}
+
 export function checkNpmLicenses(root = ROOT) {
   const errors = [];
   const pnpmRoot = path.join(root, 'node_modules/.pnpm');
@@ -737,6 +755,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     ...checkDeployMigrationDigestParity(rootArg, sqlDirArg),
     ...checkComposeMailProviderEnvParity(rootArg),
     ...checkAgentPackIntegrity(rootArg),
+    ...checkReleaseEvidenceParity(rootArg),
     ...npm.errors,
     ...rust.errors,
   ];
@@ -745,5 +764,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.exit(1);
   }
   const rustSummary = rust.count === null ? 'Rust license audit skipped (cargo not on PATH; set CRM_REQUIRE_CARGO=1 to require)' : `${rust.count} Rust crates`;
-  console.log(`Invariants OK: SQL FORCE RLS + frozen migrations + deploy digest + compose mail env + role checks, 0 enterprise dirs, 0 local paths, ${npm.count} npm packages, ${rustSummary}.`);
+  console.log(`Invariants OK: SQL FORCE RLS + frozen migrations + deploy digest + compose mail env + release evidence + role checks, 0 enterprise dirs, 0 local paths, ${npm.count} npm packages, ${rustSummary}.`);
 }
