@@ -11,7 +11,7 @@ import {
   withOrgReadQuery,
   withOrgWriteQuery,
 } from '@archwayai/crm-db';
-import { GmailWorkspaceAdapter } from '@archwayai/crm-mail';
+import { GmailWorkspaceAdapter, Microsoft365GraphAdapter } from '@archwayai/crm-mail';
 import {
   advanceRepCadenceStep,
   enrollRepCadence,
@@ -192,6 +192,178 @@ test('advanceRepCadenceStep defers automated sends while mailbox syncHealth is d
   assert.equal(resumedRes.outcome, 'completed');
   assert.equal(degradedFx.sent.length, 1);
   assert.equal(degradedFx.claims.length, 1);
+});
+
+test('R2 P0-8: advanceRepCadenceStep defers across M365 unfinished @odata.nextLink, IMAP pending UIDs, and stale sync timestamps', async () => {
+  // 1. M365 unfinished continuation cursor blocks dispatch even if syncHealth were not degraded
+  const m365Fx = makeUnitCadenceFixture({
+    deltaLink: 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=old',
+    m365NextLink: 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=p2',
+    inboxNextLink: 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=p2',
+    hasPendingPages: true,
+    syncHealth: 'degraded',
+  });
+  const m365Deferred = await advanceRepCadenceStep(m365Fx.deps, ctx, m365Fx.run.id, {
+    scheduled: true,
+    now,
+    env: {},
+  });
+  assert.equal(m365Deferred.outcome, 'deferred_mailbox_unhealthy');
+  assert.equal(m365Deferred.reason, 'mailbox_sync_unhealthy');
+  assert.equal(m365Fx.sent.length, 0);
+  assert.equal(m365Fx.claims.length, 0);
+
+  // 2. Legacy M365 $skiptoken in deltaLink blocks dispatch
+  m365Fx.setCursor({
+    deltaLink: 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=legacy',
+    syncHealth: 'healthy',
+  });
+  const legacyDeferred = await advanceRepCadenceStep(m365Fx.deps, ctx, m365Fx.run.id, {
+    scheduled: true,
+    now,
+    env: {},
+  });
+  assert.equal(legacyDeferred.outcome, 'deferred_mailbox_unhealthy');
+  assert.equal(m365Fx.sent.length, 0);
+
+  // 3. IMAP pending UIDs block dispatch
+  m365Fx.setCursor({ lastUid: 120, imapPendingUids: [121, 122], syncHealth: 'healthy' });
+  const imapDeferred = await advanceRepCadenceStep(m365Fx.deps, ctx, m365Fx.run.id, {
+    scheduled: true,
+    now,
+    env: {},
+  });
+  assert.equal(imapDeferred.outcome, 'deferred_mailbox_unhealthy');
+  assert.equal(m365Fx.sent.length, 0);
+
+  // 4. Stale lastHealthySyncAt exceeds maxMailboxSyncStaleMs -> deferred
+  m365Fx.setCursor({
+    deltaLink: 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=fresh',
+    syncHealth: 'healthy',
+    lastHealthySyncAt: new Date(now.getTime() - 45 * 60_000).toISOString(),
+  });
+  const staleDeferred = await advanceRepCadenceStep(m365Fx.deps, ctx, m365Fx.run.id, {
+    scheduled: true,
+    now,
+    maxMailboxSyncStaleMs: 15 * 60_000,
+    env: {},
+  });
+  assert.equal(staleDeferred.outcome, 'deferred_mailbox_unhealthy');
+  assert.equal(m365Fx.sent.length, 0);
+
+  // 5. Fresh completed M365 checkpoint dispatches cleanly
+  m365Fx.setCursor({
+    deltaLink: 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=fresh',
+    syncHealth: 'healthy',
+    lastHealthySyncAt: new Date(now.getTime() - 60_000).toISOString(),
+  });
+  const okRes = await advanceRepCadenceStep(m365Fx.deps, ctx, m365Fx.run.id, {
+    scheduled: true,
+    now,
+    maxMailboxSyncStaleMs: 15 * 60_000,
+    env: {},
+  });
+  assert.equal(okRes.outcome, 'completed');
+  assert.equal(m365Fx.sent.length, 1);
+});
+
+test('R2 P0-8: runOrgMailboxSyncSweep preserves degraded health while M365 has unfinished @odata.nextLink pages and records degraded health when OAuth token is missing', async () => {
+  const persistedCursors = new Map();
+  const degradedUpdates = [];
+  const mockClient = {
+    release() {},
+    async query(sql, params) {
+      const text = sql.replace(/\s+/g, ' ').trim();
+      if (/^(BEGIN|COMMIT|ROLLBACK|SELECT set_config)/.test(text)) return { rows: [], rowCount: 0 };
+      if (text.includes('UPDATE public.crm_mailboxes')) {
+        degradedUpdates.push(params);
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+
+  const m365Adapter = new Microsoft365GraphAdapter({
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/mailFolders/sentitems/')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/sent-done',
+            value: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=still_more',
+          value: Array.from({ length: 50 }, (_, idx) => ({
+            id: `p_${idx}`,
+            subject: `Subject ${idx}`,
+            from: { emailAddress: { address: `u${idx}@acme.io` } },
+            toRecipients: [{ emailAddress: { address: 'rep@archway.example' } }],
+          })),
+        }),
+        { status: 200 },
+      );
+    },
+  });
+
+  const out = await runOrgMailboxSyncSweep(
+    {
+      pool: { connect: async () => mockClient },
+      repo: {},
+      phase2: {
+        async listMailboxes() {
+          return [
+            {
+              id: '01944444-3000-7000-8000-000000000701',
+              provider: 'm365',
+              status: 'active',
+              email_address: 'rep@archway.example',
+              connect_binding_ref: 'connect:m365/rep',
+              privacy_tier: 'metadata_only',
+              cursor_json: {
+                deltaLink: 'https://graph.microsoft.com/v1.0/old-delta',
+                m365NextLink: 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=page1',
+                syncHealth: 'degraded',
+                lastSyncError: 'Microsoft 365 delta sync has unfinished continuation pages (inbox)',
+              },
+            },
+            {
+              id: '01944444-3000-7000-8000-000000000702',
+              provider: 'gmail',
+              status: 'active',
+              email_address: 'disconnected@archway.example',
+              connect_binding_ref: 'connect:google/disconnected',
+              privacy_tier: 'metadata_only',
+              cursor_json: { historyId: '99', syncHealth: 'healthy' },
+            },
+          ];
+        },
+        async ingestMailboxMessages(_ctx, mailboxId, msgs, nextCursor) {
+          persistedCursors.set(mailboxId, nextCursor);
+          return { syncedCount: msgs.length, deduplicatedCount: 0, updatedPeopleIds: [], inbound: new Map() };
+        },
+      },
+      resolveConnectToken: async (ref) => (ref.includes('disconnected') ? undefined : 'tok_live_m365'),
+      adapters: { m365: m365Adapter, gmail: new GmailWorkspaceAdapter() },
+    },
+    'org_m365_sweep_p08',
+  );
+
+  const m365Cursor = persistedCursors.get('01944444-3000-7000-8000-000000000701');
+  assert.ok(m365Cursor);
+  assert.equal(m365Cursor.syncHealth, 'degraded', 'normalizeSyncCursor must NOT flip M365 to healthy while nextLink remains');
+  assert.equal(m365Cursor.deltaLink, 'https://graph.microsoft.com/v1.0/old-delta');
+  assert.equal(
+    m365Cursor.m365NextLink,
+    'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=still_more',
+  );
+  assert.equal(out.errors.length, 2);
+  assert.equal(degradedUpdates.length, 1);
+  assert.deepEqual(degradedUpdates[0][0], ['01944444-3000-7000-8000-000000000702']);
 });
 
 test('advanceRepCadenceStep re-checks mailbox health inside dispatch claim transaction if sync degrades in flight', async () => {

@@ -372,7 +372,10 @@ export function InboxWorkspace({
   const [people, setPeople] = useState<InboxPerson[]>(initialPeople);
   const [deals, setDeals] = useState<InboxDeal[]>(initialDeals);
   const [loading, setLoading] = useState(!hasInitial);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [noticeState, setNoticeState] = useState<{ text: string; tone: 'ok' | 'simulated' } | null>(null);
+  const setNotice = useCallback((text: string | null, tone: 'ok' | 'simulated' = 'ok') => {
+    setNoticeState(text ? { text, tone } : null);
+  }, []);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   /** `null` until someone picks a filter. */
@@ -1048,21 +1051,25 @@ export function InboxWorkspace({
           templates={templates}
           workspaceSender={senderEmail}
           onClose={() => setNewEmailOpen(false)}
-          onSent={(summary) => {
+          onSent={(summary, meta) => {
             setNewEmailOpen(false);
-            setNotice(summary);
+            setNotice(summary, meta?.simulated ? 'simulated' : 'ok');
             void loadAll();
           }}
         />
       )}
 
-      {notice && (
+      {noticeState && (
         <div
           className="crm-subtle-banner"
           role="status"
-          style={{ backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}
+          style={
+            noticeState.tone === 'simulated'
+              ? { backgroundColor: 'var(--ds-warn-soft, #fef3c7)', color: 'var(--ds-warn, #92400e)' }
+              : { backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }
+          }
         >
-          <span>{notice}</span>
+          <span>{noticeState.text}</span>
         </div>
       )}
       {errorMsg && !(tab === 'sequences' && panel === 'contact') && <div className="crm-gate-callout" role="alert">{errorMsg}</div>}
@@ -1750,6 +1757,161 @@ const TOOL_ROW: CSSProperties = { display: 'flex', flexWrap: 'wrap', alignItems:
 const TOOL_CONTROL: CSSProperties = { minHeight: '1.875rem', paddingBlock: '0.1875rem', fontSize: '0.75rem', maxWidth: '100%' };
 const WRAP_PILL: CSSProperties = { maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' };
 
+export const MAILBOX_RECONNECT_HREF = '/governance?section=mailboxes';
+
+export interface MailboxSendApiResponse {
+  ok?: boolean;
+  provider?: string;
+  delivery_status?: 'provider_accepted' | 'simulated' | 'failed' | 'unknown';
+  simulated?: boolean;
+  error?: {
+    code?: string;
+    message?: string;
+    details?: { reconnect_required?: boolean };
+  };
+}
+
+export type MailboxSendUiOutcome =
+  | { kind: 'sent'; notice: string; simulated: false }
+  | { kind: 'simulated'; notice: string; simulated: true }
+  | { kind: 'error'; message: string; reconnectRequired: boolean; reconnectHref?: string };
+
+export function classifyMailboxSendResponse(
+  status: number,
+  ok: boolean,
+  body: MailboxSendApiResponse | null,
+  recipient: string,
+): MailboxSendUiOutcome {
+  const errorCode = body?.error?.code;
+  const errorMessageText = body?.error?.message?.trim();
+  const reconnectFlag = body?.error?.details?.reconnect_required === true;
+  if (!ok || !body?.ok) {
+    const reconnectRequired =
+      errorCode === 'MAILBOX_CREDENTIALS_UNAVAILABLE' || status === 503 || reconnectFlag;
+    return {
+      kind: 'error',
+      message:
+        errorMessageText ||
+        (reconnectRequired
+          ? 'Mailbox credentials are unavailable or disconnected. Reconnect this mailbox before sending.'
+          : `Could not send email (${status}).`),
+      reconnectRequired,
+      ...(reconnectRequired ? { reconnectHref: MAILBOX_RECONNECT_HREF } : {}),
+    };
+  }
+
+  if (body.delivery_status === 'failed') {
+    return {
+      kind: 'error',
+      message: errorMessageText || 'Email delivery failed.',
+      reconnectRequired: reconnectFlag,
+      ...(reconnectFlag ? { reconnectHref: MAILBOX_RECONNECT_HREF } : {}),
+    };
+  }
+
+  const isSimulated =
+    body.simulated === true ||
+    body.delivery_status === 'simulated' ||
+    body.provider === 'sandbox' ||
+    body.provider === 'shadow_sink';
+  if (isSimulated) {
+    return {
+      kind: 'simulated',
+      simulated: true,
+      notice: `Simulated delivery to ${recipient} (not sent to an external inbox).`,
+    };
+  }
+
+  return {
+    kind: 'sent',
+    simulated: false,
+    notice: `Email sent to ${recipient}.`,
+  };
+}
+
+export async function submitMailboxOrContactEmail(input: {
+  mailboxId: string;
+  contactId: string;
+  toEmail: string;
+  subject: string;
+  body: string;
+  idempotencyKey?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<MailboxSendUiOutcome> {
+  const recipient = input.toEmail.trim();
+  const cleanSubject = input.subject.trim();
+  const cleanBody = input.body.trim();
+  const idempotencyKey =
+    input.idempotencyKey ?? `inbox_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const doFetch = input.fetchImpl ?? fetch;
+
+  try {
+    const res = input.mailboxId
+      ? await doFetch(`/api/crm/mailboxes/${encodeURIComponent(input.mailboxId)}/send`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': idempotencyKey,
+          },
+          body: JSON.stringify({
+            to_email: recipient,
+            subject: cleanSubject,
+            text: cleanBody,
+            idempotency_key: idempotencyKey,
+          }),
+        })
+      : await doFetch(`/api/crm/objects/person/records/${encodeURIComponent(input.contactId)}/compose-email`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': idempotencyKey,
+          },
+          body: JSON.stringify({
+            to_email: recipient,
+            subject: cleanSubject,
+            text: cleanBody,
+          }),
+        });
+    const json = (await res.json().catch(() => null)) as MailboxSendApiResponse | null;
+    return classifyMailboxSendResponse(res.status, res.ok, json, recipient);
+  } catch {
+    return {
+      kind: 'error',
+      message: 'Could not confirm email delivery. Check Threads before sending again.',
+      reconnectRequired: false,
+    };
+  }
+}
+
+export function MailboxSendErrorBanner({
+  message,
+  reconnectRequired,
+}: {
+  message: string;
+  reconnectRequired: boolean;
+}) {
+  return (
+    <div
+      className="crm-gate-callout"
+      role="alert"
+      style={{
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '0.5rem',
+      }}
+    >
+      <span>{message}</span>
+      {reconnectRequired && (
+        <Link className="crm-btn" href={MAILBOX_RECONNECT_HREF}>
+          Reconnect mailbox
+        </Link>
+      )}
+    </div>
+  );
+}
+
 function NewEmailPanel({
   people,
   mailboxes,
@@ -1763,7 +1925,7 @@ function NewEmailPanel({
   templates: readonly EmailTemplateRow[];
   workspaceSender: string;
   onClose: () => void;
-  onSent: (summary: string) => void;
+  onSent: (summary: string, meta?: { simulated: boolean }) => void;
 }) {
   const fieldId = useId();
   const [contactId, setContactId] = useState('');
@@ -1773,7 +1935,7 @@ function NewEmailPanel({
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
   const [sending, setSending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; reconnectRequired: boolean } | null>(null);
 
   useEffect(() => {
     if (!mailboxId && mailboxes[0]?.id) {
@@ -1870,51 +2032,19 @@ function NewEmailPanel({
     if (!canSubmit) return;
     setSending(true);
     setError(null);
-    const recipient = toEmail.trim();
-    const cleanSubject = subject.trim();
-    const cleanBody = body.trim();
-    const idempotencyKey = `inbox_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
     try {
-      let res: Response;
-      if (mailboxId) {
-        res = await fetch(`/api/crm/mailboxes/${encodeURIComponent(mailboxId)}/send`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'idempotency-key': idempotencyKey,
-          },
-          body: JSON.stringify({
-            to_email: recipient,
-            subject: cleanSubject,
-            text: cleanBody,
-            idempotency_key: idempotencyKey,
-          }),
-        });
-      } else {
-        res = await fetch(`/api/crm/objects/person/records/${encodeURIComponent(contactId)}/compose-email`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'idempotency-key': idempotencyKey,
-          },
-          body: JSON.stringify({
-            to_email: recipient,
-            subject: cleanSubject,
-            text: cleanBody,
-          }),
-        });
-      }
-      const json = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        error?: { message?: string };
-      } | null;
-      if (!res.ok || !json?.ok) {
-        setError(json?.error?.message ?? `Could not send email (${res.status}).`);
+      const outcome = await submitMailboxOrContactEmail({
+        mailboxId,
+        contactId,
+        toEmail,
+        subject,
+        body,
+      });
+      if (outcome.kind === 'error') {
+        setError({ message: outcome.message, reconnectRequired: outcome.reconnectRequired });
         return;
       }
-      onSent(`Email sent to ${recipient}.`);
-    } catch {
-      setError('Could not confirm email delivery. Check Threads before sending again.');
+      onSent(outcome.notice, { simulated: outcome.simulated });
     } finally {
       setSending(false);
     }
@@ -1932,9 +2062,10 @@ function NewEmailPanel({
     >
       <div style={{ display: 'grid', gap: '0.75rem' }}>
         {error && (
-          <div className="crm-gate-callout" role="alert">
-            {error}
-          </div>
+          <MailboxSendErrorBanner
+            message={error.message}
+            reconnectRequired={error.reconnectRequired}
+          />
         )}
         <div className="crm-form-field">
           <label htmlFor={`${fieldId}-contact`} className="crm-form-label">Contact (optional)</label>
