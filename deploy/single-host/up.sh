@@ -11,7 +11,7 @@ for arg in "$@"; do
     --seed) SEED_DEMO=1 ;;
     -h|--help)
       echo "Usage: ./deploy/single-host/up.sh [--seed]"
-      echo "Generates deploy/.env if absent, migrates Postgres 18 as crm_admin to provision least-privilege crm_app, and starts the CRM stack."
+      echo "Generates deploy/.env if absent, migrates Postgres 18 as crm_admin to provision least-privilege crm_app, bootstraps the default empty B2B workspace pipeline (or adds sample records with --seed), and starts the CRM stack."
       exit 0
       ;;
     *)
@@ -71,14 +71,23 @@ docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" run --rm --no-deps 
   sh -c 'node packages/cli/dist/index.js migrate --database-url "$ADMIN_DATABASE_URL" --app-password "$CRM_APP_PASSWORD"'
 
 if [[ "${SEED_DEMO}" -eq 1 ]]; then
-  echo "Seeding B2B workspace (${ORG_ID}) as crm_app..."
+  echo "Seeding B2B workspace (${ORG_ID}) with sample records as crm_app..."
   docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" run --rm --no-deps \
     -e APP_DATABASE_URL="postgres://crm_app:${CRM_APP_PASSWORD}@postgres:5432/archway_crm" \
     -e SEED_ORG_ID="${ORG_ID}" \
+    -e CRM_SEED_DEMO_RECORDS="1" \
     -e CRM_PORTAL_SIGNING_SECRET="${CRM_PORTAL_SIGNING_SECRET}" \
     -e CRM_REPLY_SIGNING_SECRET="${CRM_REPLY_SIGNING_SECRET}" \
     crm-api \
     sh -c 'node packages/cli/dist/index.js seed --database-url "$APP_DATABASE_URL" --org "$SEED_ORG_ID"'
+else
+  echo "Bootstrapping empty B2B workspace (${ORG_ID}) schema and default sales pipeline as crm_app..."
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" run --rm --no-deps \
+    -e APP_DATABASE_URL="postgres://crm_app:${CRM_APP_PASSWORD}@postgres:5432/archway_crm" \
+    -e SEED_ORG_ID="${ORG_ID}" \
+    -e CRM_SEED_DEMO_RECORDS="0" \
+    crm-api \
+    sh -c 'node packages/db/dist/seed.js --database-url "$APP_DATABASE_URL" --org "$SEED_ORG_ID"'
 fi
 
 echo "Starting crm-api, crm-worker, crm-app, and crm-portals..."
