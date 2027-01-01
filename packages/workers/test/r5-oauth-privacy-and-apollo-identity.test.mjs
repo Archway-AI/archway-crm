@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  advanceRepCadenceStep,
   DEFAULT_OAUTH_MAILBOX_PRIVACY_TIER,
   enrichApolloProspects,
   isSafeSlackResponseUrl,
@@ -8,6 +9,7 @@ import {
   parseSlackInteractionPayload,
   postSlackResponseUrlUpdate,
   resolveOAuthPrivacyTier,
+  runOrgMailboxSyncSweep,
 } from '../dist/index.js';
 
 const MASTER_KEY = 'r5_test_vault_master_key_32_bytes_minimum';
@@ -264,6 +266,220 @@ test('R5 P0-5: OAuthTokenBroker blocks Microsoft 365 sends with 403 MAILBOX_INSU
   assert.deepEqual(completedUpgraded.missingSendScopes, []);
   const sendToken = await broker.resolveAccessToken(ACTOR.orgId, completedUpgraded.bindingRef, { requiredOperation: 'send' });
   assert.equal(sendToken, 'm365.access.token');
+});
+
+test('R5 P0-5: advanceRepCadenceStep pre-flight pauses legacy Mail.Read M365 bindings before dispatch claims/daily caps/Graph HTTP, and sync sweep passes requiredOperation=sync', async () => {
+  const msCfg = {
+    provider: 'microsoft',
+    clientId: 'ms-client-cadence',
+    clientSecret: 'ms-secret-cadence',
+    redirectUri: 'https://api.crm.example.com/v1/oauth/microsoft/callback',
+  };
+  let scopeToReturn = 'openid email profile offline_access User.Read Mail.Read Mail.Send';
+  const { broker } = createInMemoryOAuthBroker({
+    providers: { microsoft: msCfg },
+    oauthFetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/oauth2/v2.0/token')) {
+        return jsonResponse({
+          access_token: 'm365.cadence.token',
+          refresh_token: 'm365.cadence.refresh',
+          expires_in: 3600,
+          scope: scopeToReturn,
+          token_type: 'Bearer',
+        });
+      }
+      return jsonResponse({ mail: 'rep-cadence@contoso.example' });
+    },
+  });
+
+  const startedLegacy = await broker.startAuthorization(ACTOR, { provider: 'microsoft', scopePreset: 'mail_only' });
+  const completedLegacy = await broker.completeCallback({
+    provider: 'microsoft',
+    code: 'code_cadence_legacy',
+    state: startedLegacy.state,
+  });
+
+  const runId = '01944444-3000-7000-8000-000000000901';
+  const personId = '01944444-3000-7000-8000-000000000902';
+  const mailboxId = '01944444-3000-7000-8000-000000000903';
+  const freshIso = new Date().toISOString();
+  const executedSql = [];
+  const seenResolveOpts = [];
+  let graphSendCalls = 0;
+  let graphSyncCalls = 0;
+
+  const mockPool = {
+    async connect() {
+      return {
+        async query(sql, params) {
+          const text = String(sql);
+          executedSql.push({ sql: text, params });
+          if (text.includes('FROM public.crm_cadence_runs') && text.includes('WHERE id = $1')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  id: runId,
+                  cadence_slug: 'm365_scope_guard',
+                  person_id: personId,
+                  deal_id: null,
+                  mailbox_id: mailboxId,
+                  status: 'active',
+                  current_step: 0,
+                  steps_json: [{ delay_hours: 0, subject: 'Quick check-in', body_text: 'Hello {{first_name}}' }],
+                  started_at: freshIso,
+                  variant_key: 'A',
+                  track_opens: false,
+                  track_clicks: false,
+                },
+              ],
+            };
+          }
+          if (text.includes('FROM public.crm_people')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  id: personId,
+                  first_name: 'Nadia',
+                  last_name: 'Chen',
+                  primary_email_norm: 'nadia@northstar.example',
+                  consent_state: 'subscribed',
+                  company_name: 'Northstar',
+                },
+              ],
+            };
+          }
+          if (text.includes('EXISTS (SELECT 1 FROM public.crm_mailbox_sync_events')) {
+            return { rowCount: 1, rows: [{ has_reply: false }] };
+          }
+          if (text.includes("UPDATE public.crm_cadence_runs SET status = 'paused'")) {
+            return { rowCount: 1, rows: [] };
+          }
+          return { rowCount: 0, rows: [] };
+        },
+        release() {},
+      };
+    },
+  };
+
+  const workerDeps = {
+    pool: mockPool,
+    repo: {
+      async listRecords() {
+        return { records: [] };
+      },
+    },
+    phase2: {
+      async getCommercialEligibilityFlags(_ctx, ids) {
+        return Object.fromEntries(ids.map((id) => [id, { is_existing_customer: false, has_open_critical_support: false }]));
+      },
+      async getRecipientConsentAndDailyCount() {
+        return {
+          recipientConsentState: 'subscribed',
+          dailySentCount: 0,
+          mailbox: {
+            id: mailboxId,
+            provider: 'm365',
+            status: 'active',
+            email_address: 'rep-cadence@contoso.example',
+            connect_binding_ref: completedLegacy.bindingRef,
+            daily_send_cap: 100,
+            privacy_tier: 'subject_and_metadata',
+            cursor_json: { syncHealth: 'healthy', lastHealthySyncAt: freshIso },
+          },
+        };
+      },
+      async listMailboxes() {
+        return [
+          {
+            id: mailboxId,
+            provider: 'm365',
+            status: 'active',
+            email_address: 'rep-cadence@contoso.example',
+            connect_binding_ref: completedLegacy.bindingRef,
+            privacy_tier: 'subject_and_metadata',
+            cursor_json: { syncHealth: 'healthy', lastHealthySyncAt: freshIso },
+          },
+        ];
+      },
+      async ingestMailboxMessages() {
+        return { syncedCount: 0, deduplicatedCount: 0, updatedPeopleIds: [], inbound: new Map() };
+      },
+    },
+    adapters: {
+      m365: {
+        provider: 'm365',
+        async sync(cursor) {
+          graphSyncCalls += 1;
+          return { messages: [], nextCursor: { ...cursor, syncHealth: 'healthy' } };
+        },
+        async send() {
+          graphSendCalls += 1;
+          throw new Error('Graph send must never be called for legacy Mail.Read binding');
+        },
+      },
+    },
+    resolveConnectToken: (bindingRef, orgId, opts) => {
+      seenResolveOpts.push({ bindingRef, orgId, opts });
+      return broker.resolveAccessToken(orgId ?? ACTOR.orgId, bindingRef, opts);
+    },
+  };
+
+  // 1. advanceRepCadenceStep fails closed BEFORE dispatch claims, daily send caps, and Graph HTTP
+  const res = await advanceRepCadenceStep(workerDeps, ACTOR, runId);
+  assert.equal(res.outcome, 'paused_mailbox_error');
+  assert.match(res.reason ?? '', /Mail\.ReadWrite/);
+  assert.equal(graphSendCalls, 0);
+  assert.equal(seenResolveOpts.length, 1);
+  assert.deepEqual(seenResolveOpts[0].opts, { requiredOperation: 'send' });
+  assert.equal(
+    executedSql.some((q) => q.sql.includes('crm_cadence_dispatch_claims')),
+    false,
+    'must NOT insert dispatch claims when M365 send scope pre-flight fails',
+  );
+  assert.equal(
+    executedSql.some((q) => q.sql.includes('crm_mailbox_daily_sends')),
+    false,
+    'must NOT touch daily send cap table when M365 send scope pre-flight fails',
+  );
+
+  // 2. Sync sweep passes { requiredOperation: 'sync' }, so legacy Mail.Read binding can still sync cleanly
+  const syncOk = await runOrgMailboxSyncSweep(workerDeps, ACTOR.orgId);
+  assert.equal(syncOk.errors.length, 0);
+  assert.equal(syncOk.mailboxesPolled, 1);
+  assert.equal(graphSyncCalls, 1);
+  assert.deepEqual(seenResolveOpts[1].opts, { requiredOperation: 'sync' });
+
+  // 3. Binding lacking BOTH Mail.Read and Mail.ReadWrite fails gracefully inside sync sweep without throwing
+  scopeToReturn = 'openid email profile offline_access User.Read';
+  const startedNoRead = await broker.startAuthorization(ACTOR, { provider: 'microsoft', scopePreset: 'mail_only' });
+  const completedNoRead = await broker.completeCallback({
+    provider: 'microsoft',
+    code: 'code_no_read',
+    state: startedNoRead.state,
+  });
+  workerDeps.phase2.listMailboxes = async () => [
+    {
+      id: mailboxId,
+      provider: 'm365',
+      status: 'active',
+      email_address: 'rep-cadence@contoso.example',
+      connect_binding_ref: completedNoRead.bindingRef,
+      privacy_tier: 'subject_and_metadata',
+      cursor_json: { syncHealth: 'healthy', lastHealthySyncAt: freshIso },
+    },
+  ];
+  const syncBlocked = await runOrgMailboxSyncSweep(workerDeps, ACTOR.orgId);
+  assert.equal(syncBlocked.mailboxesPolled, 0);
+  assert.equal(syncBlocked.errors.length, 1);
+  assert.match(syncBlocked.errors[0].error, /Mail\.ReadWrite/);
+  assert.deepEqual(syncBlocked.failedMailboxIds, [mailboxId]);
+  assert.equal(graphSyncCalls, 1, 'adapter.sync must not be called when sync scope pre-flight fails');
+  const degradedUpdate = executedSql.find((q) => q.sql.includes('reconsentRequired'));
+  assert.ok(degradedUpdate, 'degraded cursor update should persist reconsentRequired flag');
+  assert.deepEqual(degradedUpdate.params[3], [true]);
 });
 
 test('R5 4.3: Apollo single and bulk enrichment identically reject mismatched and missing provider IDs', async () => {

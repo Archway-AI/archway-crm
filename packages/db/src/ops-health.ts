@@ -23,11 +23,19 @@ export interface MailboxSyncHealthAssessmentLike {
   hasPendingPages: boolean;
   stale: boolean;
   lastSyncError: string | null;
+  reconsentRequired?: boolean;
+  missingScopes?: string[];
 }
 
 export type AssessMailboxSyncHealthFn = (
   cursor: unknown,
-  opts?: { now?: Date | number; maxStaleMs?: number; requireFreshSync?: boolean },
+  opts?: {
+    now?: Date | number;
+    maxStaleMs?: number;
+    requireFreshSync?: boolean;
+    provider?: 'gmail' | 'm365' | 'imap_smtp' | 'bcc';
+    grantedScopes?: readonly string[] | string | null;
+  },
 ) => MailboxSyncHealthAssessmentLike;
 
 export interface DeliveryHealthSummary {
@@ -235,7 +243,12 @@ function hasM365ContinuationCursor(cursor: unknown): boolean {
 
 function fallbackAssessMailboxSyncHealth(
   cursor: unknown,
-  opts: { now?: Date | number; maxStaleMs?: number } = {},
+  opts: {
+    now?: Date | number;
+    maxStaleMs?: number;
+    provider?: 'gmail' | 'm365' | 'imap_smtp' | 'bcc';
+    grantedScopes?: readonly string[] | string | null;
+  } = {},
 ): MailboxSyncHealthAssessmentLike {
   const obj =
     cursor && typeof cursor === 'object' && !Array.isArray(cursor)
@@ -301,7 +314,37 @@ function fallbackAssessMailboxSyncHealth(
     }
   }
 
+  const scopeList = Array.isArray(opts.grantedScopes)
+    ? opts.grantedScopes.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    : typeof opts.grantedScopes === 'string'
+      ? opts.grantedScopes.split(/[\s,]+/).filter(Boolean)
+      : [];
+  const missingScopes: string[] = [];
+  if (opts.grantedScopes !== undefined && opts.provider === 'm365') {
+    const normalized = new Set(
+      scopeList.map((s) => s.trim().replace(/^https:\/\/graph\.microsoft\.com\//i, '').toLowerCase()),
+    );
+    if (!normalized.has('mail.readwrite')) missingScopes.push('Mail.ReadWrite');
+    if (!normalized.has('mail.send')) missingScopes.push('Mail.Send');
+  } else if (opts.grantedScopes !== undefined && opts.provider === 'gmail') {
+    const normalized = new Set(scopeList.map((s) => s.trim().toLowerCase()));
+    if (
+      !normalized.has('https://www.googleapis.com/auth/gmail.send') &&
+      !normalized.has('https://mail.google.com/')
+    ) {
+      missingScopes.push('https://www.googleapis.com/auth/gmail.send');
+    }
+  }
+  const reconsentRequired = obj.reconsentRequired === true || missingScopes.length > 0;
+
   const reasons: string[] = [];
+  if (reconsentRequired) {
+    reasons.push(
+      missingScopes.length > 0
+        ? `MAILBOX_INSUFFICIENT_SCOPE: re-consent required for missing scope(s): ${missingScopes.join(', ')}`
+        : 'MAILBOX_INSUFFICIENT_SCOPE: mailbox re-consent required',
+    );
+  }
   if (syncHealth === 'degraded') {
     reasons.push(lastSyncError ? `syncHealth is degraded (${lastSyncError})` : 'syncHealth is degraded');
   } else if (missingDeltaCheckpoint) {
@@ -323,21 +366,23 @@ function fallbackAssessMailboxSyncHealth(
   if (reasons.length > 0) {
     return {
       healthy: false,
-      code: m365Pending
-        ? 'm365_continuation_pending'
-        : gmailReconcilePending || reconciliationRequired
-          ? 'gmail_reconcile_incomplete'
-          : stale
-            ? 'sync_cursor_stale'
-            : hasPendingPages
-              ? 'sync_pages_pending'
-              : pendingCount > 0
-                ? 'sync_messages_pending'
-                : 'mailbox_sync_unhealthy',
-      reason: 'mailbox_sync_unhealthy',
+      code: reconsentRequired
+        ? 'reconsent_required'
+        : m365Pending
+          ? 'm365_continuation_pending'
+          : gmailReconcilePending || reconciliationRequired
+            ? 'gmail_reconcile_incomplete'
+            : stale
+              ? 'sync_cursor_stale'
+              : hasPendingPages
+                ? 'sync_pages_pending'
+                : pendingCount > 0
+                  ? 'sync_messages_pending'
+                  : 'mailbox_sync_unhealthy',
+      reason: reconsentRequired ? 'reconsent_required' : 'mailbox_sync_unhealthy',
       detail: reasons.join('; '),
       syncHealth:
-        syncHealth === 'degraded' || stale || reconciliationRequired || missingDeltaCheckpoint
+        reconsentRequired || syncHealth === 'degraded' || stale || reconciliationRequired || missingDeltaCheckpoint
           ? 'degraded'
           : syncHealth,
       pendingCount,
@@ -346,6 +391,7 @@ function fallbackAssessMailboxSyncHealth(
       hasPendingPages,
       stale,
       lastSyncError,
+      ...(reconsentRequired ? { reconsentRequired: true, missingScopes } : {}),
     };
   }
   return {
@@ -373,6 +419,7 @@ function buildMailboxHealthItem(
     updated_at: unknown;
     binding_status: string | null;
     binding_last_error: string | null;
+    binding_scopes_json?: unknown;
   },
   assessSync: AssessMailboxSyncHealthFn,
   opts: { now: Date; maxStaleMs?: number },
@@ -381,7 +428,22 @@ function buildMailboxHealthItem(
     row.cursor_json && typeof row.cursor_json === 'object' && !Array.isArray(row.cursor_json)
       ? (row.cursor_json as Record<string, unknown>)
       : {};
-  const sync = assessSync(cursorObj, { now: opts.now, maxStaleMs: opts.maxStaleMs });
+  const normalizedProvider =
+    row.provider === 'gmail' ||
+    row.provider === 'm365' ||
+    row.provider === 'imap_smtp' ||
+    row.provider === 'bcc'
+      ? row.provider
+      : undefined;
+  const grantedScopes = Array.isArray(row.binding_scopes_json)
+    ? row.binding_scopes_json.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    : [];
+  const sync = assessSync(cursorObj, {
+    now: opts.now,
+    maxStaleMs: opts.maxStaleMs,
+    ...(normalizedProvider ? { provider: normalizedProvider } : {}),
+    ...(grantedScopes.length > 0 ? { grantedScopes } : {}),
+  });
   const hasM365Continuation = hasM365ContinuationCursor(cursorObj);
   const gmailReconcilePending =
     cursorObj.gmailReconcilePending === true ||
@@ -438,7 +500,9 @@ function buildMailboxHealthItem(
     nextAction = 'Connect Gmail, Microsoft 365, or IMAP/SMTP credentials in Mail and services.';
   } else if (!sync.healthy) {
     healthy = false;
-    if (hasM365Continuation) {
+    if (sync.code === 'reconsent_required' || sync.reconsentRequired) {
+      code = 'reconsent_required';
+    } else if (hasM365Continuation) {
       code = 'm365_continuation_pending';
     } else if (gmailReconcilePending) {
       code = 'gmail_reconcile_incomplete';
@@ -458,13 +522,15 @@ function buildMailboxHealthItem(
         ? `Gmail history reconciliation incomplete (${reconciliationPagesProcessed} page(s) processed; remaining recovery pages pending).`
         : sync.detail ?? sync.lastSyncError ?? 'Mailbox sync cursor is degraded.';
     nextAction =
-      code === 'm365_continuation_pending' ||
-      code === 'gmail_reconcile_incomplete' ||
-      code === 'sync_pages_pending' ||
-      code === 'reconciliation_incomplete' ||
-      code === 'sync_messages_pending'
-        ? 'Run Sync on this mailbox in Mail and services (or wait for the next worker tick) until catch-up finishes.'
-        : 'Check mailbox sync in Mail and services and reconnect if authorization expired.';
+      code === 'reconsent_required'
+        ? 'Reconnect and re-consent this mailbox in Mail and services to grant required send permissions (Mail.ReadWrite and Mail.Send for Microsoft 365).'
+        : code === 'm365_continuation_pending' ||
+            code === 'gmail_reconcile_incomplete' ||
+            code === 'sync_pages_pending' ||
+            code === 'reconciliation_incomplete' ||
+            code === 'sync_messages_pending'
+          ? 'Run Sync on this mailbox in Mail and services (or wait for the next worker tick) until catch-up finishes.'
+          : 'Check mailbox sync in Mail and services and reconnect if authorization expired.';
   }
 
   return {
@@ -761,6 +827,7 @@ export async function getDeliveryHealthSnapshot(
         updated_at: unknown;
         binding_status: string | null;
         binding_last_error: string | null;
+        binding_scopes_json: unknown;
       }>(
         `SELECT
            m.id,
@@ -772,7 +839,8 @@ export async function getDeliveryHealthSnapshot(
            m.cursor_json,
            m.updated_at,
            b.status AS binding_status,
-           b.last_error AS binding_last_error
+           b.last_error AS binding_last_error,
+           b.scopes_json AS binding_scopes_json
          FROM public.crm_mailboxes m
          LEFT JOIN public.crm_oauth_sealed_bindings b
            ON b.org_id = m.org_id AND b.binding_ref = m.connect_binding_ref

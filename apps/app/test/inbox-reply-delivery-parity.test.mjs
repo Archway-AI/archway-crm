@@ -9,6 +9,7 @@ const { createElement } = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
 const {
   InboxWorkspace,
+  applySentMessageToThread,
   buildInboxReplyPayload,
   classifyInboxReplyResponse,
   classifyMailboxSendResponse,
@@ -470,4 +471,115 @@ test('resolveDefaultReplySubject preserves real email subjects, NEVER fabricates
     'chris@example.org',
   );
   assert.equal(uncertainOutcome.kind, 'unconfirmed');
+});
+
+test('applySentMessageToThread keeps redacted metadata_only threads detached so a second send before reload never attaches to the old redacted thread ID', () => {
+  const mbId = '01944444-3000-7000-8000-000000000010';
+  const redactedThread = {
+    thread_key: `mailbox:${mbId}:thread:gm_thread_redacted`,
+    object_slug: 'person',
+    record_id: 'p_chris',
+    record_title: 'Chris Park',
+    contact_email: 'chris@example.org',
+    mailbox_id: mbId,
+    mailbox_email: 'founder@acme.example',
+    mailbox_provider: 'gmail',
+    provider_thread_id: 'gm_thread_redacted',
+    thread_id: 'gm_thread_redacted',
+    in_reply_to_message_id: '<redacted-1@example.org>',
+    latest_direction: 'inbound',
+    latest_subject: 'Email from chris@example.org [subject redacted · metadata_only]',
+    latest_occurred_at: '2027-01-01T10:00:00.000Z',
+    message_count: 1,
+    messages: [],
+  };
+
+  // First send starts a brand new thread (preserveThread: false)
+  const firstPreserve = hasOriginalEmailSubject(redactedThread);
+  assert.equal(firstPreserve, false);
+  const firstPayload = buildInboxReplyPayload({
+    toEmail: 'chris@example.org',
+    subject: 'New renewal kickoff',
+    text: 'Starting a fresh thread.',
+    mailboxId: mbId,
+    threadMailboxId: redactedThread.mailbox_id,
+    threadId: redactedThread.provider_thread_id ?? redactedThread.thread_id,
+    inReplyToMessageId: redactedThread.in_reply_to_message_id,
+    preserveThread: firstPreserve,
+  });
+  assert.deepEqual(firstPayload, {
+    to_email: 'chris@example.org',
+    subject: 'New renewal kickoff',
+    text: 'Starting a fresh thread.',
+    mailbox_id: mbId,
+  });
+
+  // Update client thread state after first send (before reload)
+  const afterFirst = applySentMessageToThread(
+    redactedThread,
+    {
+      id: 'local-msg-1',
+      direction: 'outbound',
+      summary: 'Email to chris@example.org: New renewal kickoff',
+      body_text: 'Starting a fresh thread.',
+      actor_id: 'founder',
+      actor_kind: 'user',
+      occurred_at: '2027-01-01T10:05:00.000Z',
+    },
+    { preserveThread: firstPreserve },
+  );
+
+  assert.equal(afterFirst.latest_subject, redactedThread.latest_subject);
+  assert.equal(afterFirst.provider_thread_id, null);
+  assert.equal(afterFirst.thread_id, null);
+  assert.equal(afterFirst.in_reply_to_message_id, null);
+  assert.equal(afterFirst.message_count, 2);
+  assert.equal(afterFirst.messages.length, 1);
+
+  // Second send before reload must NEVER attach to gm_thread_redacted or <redacted-1@example.org>
+  assert.equal(hasOriginalEmailSubject(afterFirst), false);
+  assert.equal(resolveDefaultReplySubject(afterFirst), '');
+  const secondPayload = buildInboxReplyPayload({
+    toEmail: 'chris@example.org',
+    subject: 'Second follow-up',
+    text: 'Another note before reload.',
+    mailboxId: mbId,
+    threadMailboxId: afterFirst.mailbox_id,
+    threadId: afterFirst.provider_thread_id ?? afterFirst.thread_id ?? undefined,
+    inReplyToMessageId: afterFirst.in_reply_to_message_id ?? undefined,
+    preserveThread: hasOriginalEmailSubject(afterFirst),
+  });
+  assert.deepEqual(secondPayload, {
+    to_email: 'chris@example.org',
+    subject: 'Second follow-up',
+    text: 'Another note before reload.',
+    mailbox_id: mbId,
+  });
+  assert.equal('thread_id' in secondPayload, false);
+  assert.equal('in_reply_to_message_id' in secondPayload, false);
+
+  // Positive control: normal thread with real subject preserves thread IDs and updates latest_subject
+  const normalThread = {
+    ...redactedThread,
+    latest_subject: 'Annual renewal pricing',
+    provider_thread_id: 'gm_thread_live',
+    thread_id: 'gm_thread_live',
+    in_reply_to_message_id: '<live-1@example.org>',
+  };
+  const afterNormal = applySentMessageToThread(
+    normalThread,
+    {
+      id: 'local-msg-2',
+      direction: 'outbound',
+      summary: 'Email to chris@example.org: Re: Annual renewal pricing',
+      body_text: 'Reply on thread.',
+      actor_id: 'founder',
+      actor_kind: 'user',
+      occurred_at: '2027-01-01T10:10:00.000Z',
+    },
+    { preserveThread: true },
+  );
+  assert.equal(afterNormal.latest_subject, 'Email to chris@example.org: Re: Annual renewal pricing');
+  assert.equal(afterNormal.provider_thread_id, 'gm_thread_live');
+  assert.equal(afterNormal.in_reply_to_message_id, '<live-1@example.org>');
 });

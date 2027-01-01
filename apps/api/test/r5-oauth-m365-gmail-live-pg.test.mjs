@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import { applyCrmMigrations, createCrmPool, CrmRepository, withOrgReadQuery } from '@archwayai/crm-db';
+import {
+  applyCrmMigrations,
+  createCrmPool,
+  CrmRepository,
+  withOrgReadQuery,
+  withOrgWriteQuery,
+} from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
 import { createCrmApp } from '../dist/index.js';
 import { FixtureEvents } from './fixture-events.mjs';
@@ -239,6 +245,89 @@ describe('R5 P0-5 + P0-6 live PG18: OAuth privacy tier onboarding and Microsoft 
     ).rows;
     assert.equal(capRows.length, 0, 'blocked scope error must not consume daily send cap');
 
+    // Polish 1: GET /v1/ops/delivery-health surfaces reconsent_required for legacy Mail.Read M365 bindings
+    const freshSyncIso = new Date().toISOString();
+    await withOrgWriteQuery(
+      appPool,
+      ORG,
+      `UPDATE public.crm_mailboxes SET cursor_json = $2::jsonb WHERE id = $1`,
+      [cbLegacy.mailboxId, JSON.stringify({ syncHealth: 'healthy', lastSyncedAt: freshSyncIso, lastHealthySyncAt: freshSyncIso })],
+    );
+    const healthBefore = await app
+      .fetch(new Request('http://local/v1/ops/delivery-health', { headers: authHeaders() }))
+      .then((r) => r.json());
+    assert.equal(healthBefore.ok, true);
+    const legacyHealthItem = healthBefore.mailboxes.find((m) => m.id === cbLegacy.mailboxId);
+    assert.ok(legacyHealthItem, 'legacy M365 mailbox must appear in delivery health');
+    assert.equal(legacyHealthItem.healthy, false);
+    assert.equal(legacyHealthItem.code, 'reconsent_required');
+    assert.match(legacyHealthItem.reason ?? '', /Mail\.ReadWrite/);
+    assert.ok(healthBefore.summary.unhealthy_mailboxes_count >= 1);
+
+    // P0-5 Cadence worker pre-flight: advancing a cadence on legacy Mail.Read M365 binding pauses with
+    // paused_mailbox_error and leaves 0 dispatch claims, 0 daily send cap rows, and 0 Graph HTTP calls
+    const personRes = await app.fetch(
+      new Request('http://local/v1/objects/person/records', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          first_name: 'Clara',
+          last_name: 'Scope',
+          primary_email_norm: 'clara.scope@northstar.example',
+        }),
+      }),
+    );
+    assert.equal(personRes.status, 201);
+    const personId = (await personRes.json()).record.id;
+
+    const enrollRes = await app.fetch(
+      new Request('http://local/v1/cadences/enroll', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          cadence_slug: 'r5_m365_scope_guard',
+          mailbox_id: cbLegacy.mailboxId,
+          person_id: personId,
+          steps: [{ delay_hours: 0, subject: 'Quick follow-up', body_text: 'Checking in on next steps.' }],
+        }),
+      }),
+    );
+    assert.equal(enrollRes.status, 201);
+    const cadenceRunId = (await enrollRes.json()).run.id;
+
+    const advanceRes = await app.fetch(
+      new Request(`http://local/v1/cadences/${cadenceRunId}/advance`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({}),
+      }),
+    );
+    assert.equal(advanceRes.status, 200);
+    const advanceJson = await advanceRes.json();
+    assert.equal(advanceJson.outcome, 'paused_mailbox_error');
+    assert.match(advanceJson.reason ?? '', /Mail\.ReadWrite/);
+    assert.equal(graphSendCalls, 0, 'cadence scope pre-flight must make 0 Graph HTTP calls');
+
+    const claimRows = (
+      await withOrgReadQuery(
+        appPool,
+        ORG,
+        `SELECT run_id, step_index FROM public.crm_cadence_dispatch_claims WHERE run_id = $1`,
+        [cadenceRunId],
+      )
+    ).rows;
+    assert.equal(claimRows.length, 0, 'cadence scope pre-flight must insert 0 dispatch claim rows');
+
+    const capRowsAfterCadence = (
+      await withOrgReadQuery(
+        appPool,
+        ORG,
+        `SELECT send_count FROM public.crm_mailbox_daily_sends WHERE mailbox_id = $1`,
+        [cbLegacy.mailboxId],
+      )
+    ).rows;
+    assert.equal(capRowsAfterCadence.length, 0, 'cadence scope pre-flight must consume 0 daily send cap slots');
+
     // Re-consent with Mail.ReadWrite + Mail.Send unblocks sending
     msScopeToGrant = 'openid email profile offline_access User.Read Mail.ReadWrite Mail.Send';
     const startUpgraded = await app
@@ -258,6 +347,15 @@ describe('R5 P0-5 + P0-6 live PG18: OAuth privacy tier onboarding and Microsoft 
       )
       .then((r) => r.json());
     assert.equal(cbUpgraded.reconsentRequired, false);
+
+    // Delivery health clears reconsent_required immediately after re-consent
+    const healthAfter = await app
+      .fetch(new Request('http://local/v1/ops/delivery-health', { headers: authHeaders() }))
+      .then((r) => r.json());
+    const upgradedHealthItem = healthAfter.mailboxes.find((m) => m.id === cbUpgraded.mailboxId);
+    assert.ok(upgradedHealthItem);
+    assert.equal(upgradedHealthItem.healthy, true);
+    assert.equal(upgradedHealthItem.code, 'healthy');
 
     const sendOkRes = await app.fetch(
       new Request(`http://local/v1/mailboxes/${cbUpgraded.mailboxId}/send`, {

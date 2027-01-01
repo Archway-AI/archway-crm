@@ -1068,6 +1068,7 @@ export async function mergeApolloEnrichmentResults(
     const updatesById = new Map<string, MergeUpdatePlan>();
     const processedTargetIds = new Set<string>();
     const claimedEmails = new Map<string, string>();
+    const claimedApolloIds = new Map<string, string>();
     const duplicateConflicts: ApolloEnrichmentDuplicateConflict[] = [];
     const outcomes: ApolloEnrichmentPersonOutcome[] = [];
     let enriched = 0;
@@ -1115,8 +1116,9 @@ export async function mergeApolloEnrichmentResults(
 
       const resolvedApolloId = identityCheck.resolved_apollo_id;
       if (resolvedApolloId && !target.apollo_id) {
-        const existingApolloOwner = byApolloId.get(resolvedApolloId);
-        if (existingApolloOwner && existingApolloOwner.id !== target.id) {
+        const existingApolloOwnerId =
+          byApolloId.get(resolvedApolloId)?.id ?? claimedApolloIds.get(resolvedApolloId);
+        if (existingApolloOwnerId && existingApolloOwnerId !== target.id) {
           unresolved += 1;
           outcomes.push({
             person_id: target.id,
@@ -1124,7 +1126,7 @@ export async function mergeApolloEnrichmentResults(
             status: 'unresolved',
             email: target.primary_email_norm,
             phone: null,
-            existing_person_id: existingApolloOwner.id,
+            existing_person_id: existingApolloOwnerId,
             reason: 'apollo_id_conflict_existing_person',
             conflicting_apollo_id: resolvedApolloId,
           });
@@ -1266,6 +1268,10 @@ export async function mergeApolloEnrichmentResults(
       if (revealedLinkedin && !nextCf.linkedin_url) nextCf.linkedin_url = revealedLinkedin;
       const hqRegion = cleanOptionalText(match.hq_region, 160);
       if (hqRegion && !nextCf.hq_region) nextCf.hq_region = hqRegion;
+
+      if (authoritativeApolloId && !target.apollo_id) {
+        claimedApolloIds.set(authoritativeApolloId, target.id);
+      }
 
       updatesById.set(target.id, {
         id: target.id,

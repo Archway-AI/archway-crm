@@ -342,8 +342,8 @@ async function main() {
       m365: wrapShadowRepMailboxAdapter(new Microsoft365GraphAdapter(), shadow, { topic: 'cadence_send' }),
       bcc: new CloudflareBccAdapter(),
     },
-    resolveConnectToken: (bindingRef, targetOrgId) =>
-      oauthBroker.resolveAccessToken(targetOrgId ?? orgs[0]!, bindingRef),
+    resolveConnectToken: (bindingRef, targetOrgId, opts) =>
+      oauthBroker.resolveAccessToken(targetOrgId ?? orgs[0]!, bindingRef, opts),
     onEvent: async (orgId, eventName, properties) => {
       const event = {
         event_id: `evt_wrk_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,

@@ -977,8 +977,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     vaultMasterKey: cfg.vaultMasterKey,
     trackingSecret,
     publicBaseUrl,
-    resolveConnectToken: (bindingRef, targetOrgId) =>
-      oauthBroker.resolveAccessToken(targetOrgId ?? cfg.auth.defaultOrgId ?? 'org_demo', bindingRef),
+    resolveConnectToken: (bindingRef, targetOrgId, opts) =>
+      oauthBroker.resolveAccessToken(targetOrgId ?? cfg.auth.defaultOrgId ?? 'org_demo', bindingRef, opts),
     onEvent: async (orgId, eventName, props) => {
       await events.emit(orgId, eventName, props);
     },
@@ -1200,7 +1200,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
         resolvedToken =
           opts.explicitAccessToken?.trim() ||
           (mailbox.connect_binding_ref
-            ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
+            ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref), {
+                requiredOperation: 'sync',
+              })
             : undefined);
       } catch (err) {
         await persistDegradedSyncHealth(err instanceof Error ? err.message : 'Mailbox token resolution failed');

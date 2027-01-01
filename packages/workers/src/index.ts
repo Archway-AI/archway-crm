@@ -27,6 +27,7 @@ import {
   resolveMailboxMaxSyncAgeMs,
   type CrmShadowConfig,
   type ImapPrivacyTier,
+  type MailboxOAuthOperation,
   type MailboxPrivacyTier,
   type RepMailboxAdapter,
   type RepMailboxProvider,
@@ -111,7 +112,11 @@ export interface CrmWorkerDeps {
   publicBaseUrl?: string;
   allowSandboxFallback?: boolean;
   maxMailboxSyncStaleMs?: number;
-  resolveConnectToken?: (bindingRef: string, orgId?: string) => Promise<string | undefined>;
+  resolveConnectToken?: (
+    bindingRef: string,
+    orgId?: string,
+    opts?: { requiredOperation?: MailboxOAuthOperation },
+  ) => Promise<string | undefined>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<void>;
 }
 
@@ -281,7 +286,12 @@ export async function runOrgMailboxSyncSweep(
   let inboundClassified = 0;
   const errors: MailboxSyncErrorEntry[] = [];
   const failedMailboxIdSet = new Set<string>();
-  const degradedMailboxes: Array<{ mailboxId: string; error: string; attemptedAt: string }> = [];
+  const degradedMailboxes: Array<{
+    mailboxId: string;
+    error: string;
+    attemptedAt: string;
+    reconsentRequired?: boolean;
+  }> = [];
   const replyDeps: CrmWorkerDeps = deps.repo ? deps : { ...deps, repo: new CrmRepository(deps.pool) };
 
   const normalizeSyncCursor = (
@@ -295,7 +305,7 @@ export async function runOrgMailboxSyncSweep(
       prevCursor.syncHealth === 'degraded' &&
       nextCursor.syncHealth === 'degraded' &&
       nextCursor.lastSyncError === prevCursor.lastSyncError &&
-      assessMailboxSyncHealth({ ...nextCursor, syncHealth: 'healthy' }).healthy
+      assessMailboxSyncHealth({ ...nextCursor, syncHealth: 'healthy', reconsentRequired: false }).healthy
     ) {
       const recovered: Record<string, unknown> = { ...nextCursor };
       recovered.syncHealth = 'healthy';
@@ -303,6 +313,8 @@ export async function runOrgMailboxSyncSweep(
       recovered.lastSyncedAt = nowIso;
       recovered.lastHealthySyncAt = nowIso;
       delete recovered.lastSyncError;
+      delete recovered.reconsentRequired;
+      delete recovered.missingScopes;
       return recovered;
     }
     if (assessMailboxSyncHealth(nextCursor).healthy) {
@@ -332,9 +344,17 @@ export async function runOrgMailboxSyncSweep(
 
   const recordSyncFailure = (mailboxId: string, provider: RepMailboxProvider, err: unknown) => {
     const message = err instanceof Error ? err.message : String(err);
+    const reconsentRequired =
+      (err instanceof CrmDomainError || err instanceof MailPolicyError) &&
+      err.code === 'MAILBOX_INSUFFICIENT_SCOPE';
     failedMailboxIdSet.add(mailboxId);
     errors.push({ mailboxId, provider, error: message });
-    degradedMailboxes.push({ mailboxId, error: message, attemptedAt: new Date().toISOString() });
+    degradedMailboxes.push({
+      mailboxId,
+      error: message,
+      attemptedAt: new Date().toISOString(),
+      reconsentRequired,
+    });
   };
 
   const surfacePartialDegradation = (
@@ -438,7 +458,9 @@ export async function runOrgMailboxSyncSweep(
       try {
         const accessToken =
           mb.connect_binding_ref && deps.resolveConnectToken
-            ? await deps.resolveConnectToken(String(mb.connect_binding_ref), orgId)
+            ? await deps.resolveConnectToken(String(mb.connect_binding_ref), orgId, {
+                requiredOperation: 'sync',
+              })
             : undefined;
         if (!accessToken) {
           if (deps.resolveConnectToken && mb.connect_binding_ref) {
@@ -491,18 +513,21 @@ export async function runOrgMailboxSyncSweep(
       deps.pool,
       orgId,
       `UPDATE public.crm_mailboxes m
-       SET cursor_json = COALESCE(m.cursor_json, '{}'::jsonb) || jsonb_build_object(
-             'syncHealth', 'degraded',
-             'lastSyncError', u.error_msg,
-             'lastSyncAttemptAt', u.attempted_at
-           ),
+       SET cursor_json = COALESCE(m.cursor_json, '{}'::jsonb)
+             || jsonb_build_object(
+                  'syncHealth', 'degraded',
+                  'lastSyncError', u.error_msg,
+                  'lastSyncAttemptAt', u.attempted_at
+                )
+             || CASE WHEN u.reconsent_required THEN jsonb_build_object('reconsentRequired', true) ELSE '{}'::jsonb END,
            updated_at = now()
-       FROM unnest($1::uuid[], $2::text[], $3::text[]) AS u(id, error_msg, attempted_at)
+       FROM unnest($1::uuid[], $2::text[], $3::text[], $4::boolean[]) AS u(id, error_msg, attempted_at, reconsent_required)
        WHERE m.id = u.id`,
       [
         degradedMailboxes.map((d) => d.mailboxId),
         degradedMailboxes.map((d) => d.error.slice(0, 1000)),
         degradedMailboxes.map((d) => d.attemptedAt),
+        degradedMailboxes.map((d) => d.reconsentRequired === true),
       ],
     ).catch(() => null);
   }
@@ -912,10 +937,23 @@ export async function advanceRepCadenceStep(
   let adapter: RepMailboxAdapter | undefined;
 
   if (!deps.shadow?.enabled) {
-    accessToken =
-      deps.adapters?.[provider] && state.mailbox.connect_binding_ref && deps.resolveConnectToken
-        ? await deps.resolveConnectToken(String(state.mailbox.connect_binding_ref), ctx.orgId)
-        : undefined;
+    if (deps.adapters?.[provider] && state.mailbox.connect_binding_ref && deps.resolveConnectToken) {
+      try {
+        accessToken = await deps.resolveConnectToken(
+          String(state.mailbox.connect_binding_ref),
+          ctx.orgId,
+          { requiredOperation: 'send' },
+        );
+      } catch (err) {
+        if (
+          (err instanceof CrmDomainError || err instanceof MailPolicyError) &&
+          err.code === 'MAILBOX_INSUFFICIENT_SCOPE'
+        ) {
+          return pauseMailboxError(`Mailbox error: ${err.message}`);
+        }
+        throw err;
+      }
+    }
 
     if (provider === 'imap_smtp') {
       if (deps.adapters?.imap_smtp) {

@@ -715,19 +715,14 @@ export function InboxWorkspace({
     });
   };
 
-  const appendSentMessage = (threadKey: string, message: InboxMessage) => {
+  const appendSentMessage = (
+    threadKey: string,
+    message: InboxMessage,
+    opts?: { preserveThread?: boolean },
+  ) => {
     setThreads((prev) =>
       prev.map((t) =>
-        t.thread_key === threadKey
-          ? {
-              ...t,
-              latest_direction: 'outbound',
-              latest_subject: message.summary,
-              latest_occurred_at: message.occurred_at,
-              message_count: t.message_count + 1,
-              messages: [...t.messages, message],
-            }
-          : t,
+        t.thread_key === threadKey ? applySentMessageToThread(t, message, opts) : t,
       ),
     );
   };
@@ -802,7 +797,9 @@ export function InboxWorkspace({
         occurred_at: new Date().toISOString(),
         ...(outcome.simulated ? { simulated: true } : {}),
       };
-      appendSentMessage(activeThread.thread_key, newMsg);
+      appendSentMessage(activeThread.thread_key, newMsg, {
+        preserveThread: activeThreadHasOriginalSubject,
+      });
       setReplyDrafts((prev) => ({ ...prev, [activeThread.thread_key]: {} }));
       setDeliveryWarnings(prev => Object.fromEntries(Object.entries(prev).filter(([key]) => key !== activeThread.thread_key)));
       setNotice(outcome.notice, outcome.simulated ? 'simulated' : 'ok');
@@ -1998,6 +1995,46 @@ export function isRfc5322MessageId(value: string): boolean {
   if (!trimmed || /^imap:/i.test(trimmed)) return false;
   const inner = trimmed.replace(/^<|>$/g, '');
   return /^[\x21-\x3b\x3d\x3f-\x7e]+@[\x21-\x3b\x3d\x3f-\x7e]+$/.test(inner);
+}
+
+export function applySentMessageToThread<
+  T extends Pick<
+    InboxThread,
+    | 'latest_direction'
+    | 'latest_subject'
+    | 'latest_occurred_at'
+    | 'message_count'
+    | 'messages'
+    | 'provider_thread_id'
+    | 'thread_id'
+    | 'in_reply_to_message_id'
+  >,
+>(
+  thread: T,
+  message: InboxMessage,
+  opts?: { preserveThread?: boolean },
+): T {
+  const preserveThread = opts?.preserveThread !== false;
+  if (!preserveThread) {
+    return {
+      ...thread,
+      latest_direction: 'outbound',
+      latest_occurred_at: message.occurred_at,
+      message_count: thread.message_count + 1,
+      messages: [...thread.messages, message],
+      provider_thread_id: null,
+      thread_id: null,
+      in_reply_to_message_id: null,
+    };
+  }
+  return {
+    ...thread,
+    latest_direction: 'outbound',
+    latest_subject: message.summary,
+    latest_occurred_at: message.occurred_at,
+    message_count: thread.message_count + 1,
+    messages: [...thread.messages, message],
+  };
 }
 
 export function buildInboxReplyPayload(input: {

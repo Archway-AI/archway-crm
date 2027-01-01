@@ -1577,6 +1577,7 @@ export function GovernanceView({
                       {!a.mail.length && a.calendars.map(c=><small key={c.id}>{provider(c.provider)}</small>)}
                       {[...new Set([...a.bindings,...a.mail,...a.calendars].map(item=>
                         'last_error' in item && item.last_error ? 'Check failed' :
+                        'binding_ref' in item && bindingNeedsM365Reconsent(item) ? 'Re-consent required (missing Mail.ReadWrite / Mail.Send)' :
                         item.status === 'active' ? '' : formatHumanLabel(item.status,'Not known')))].filter(Boolean)
                         .map(status => <small key={status}>{status}</small>)}
                     </button>},
