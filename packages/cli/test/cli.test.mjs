@@ -385,4 +385,21 @@ describe('CLI portal secret and default local API URL safety', () => {
       server.close();
     }
   });
+
+  it('advertises and accepts apollo as an import source in CLI help and validation', async () => {
+    const helpOut = JSON.parse(execFileSync(process.execPath, [CLI, 'help'], { encoding: 'utf8' }));
+    const importCmd = helpOut.commands.find((c) => c.startsWith('import '));
+    assert.ok(importCmd && importCmd.includes('apollo'), `Expected apollo in CLI help: ${importCmd}`);
+
+    const res = await new Promise((resolve) => {
+      execFile(
+        process.execPath,
+        [CLI, 'import', '--source', 'apollo'],
+        { env: { PATH: process.env.PATH } },
+        (err, _stdout, stderr) => resolve({ code: err?.code ?? 0, stderr }),
+      );
+    });
+    assert.equal(res.code, 2);
+    assert.match(res.stderr, /salesforce\|hubspot\|folk\|attio\|apollo/);
+  });
 });

@@ -27,6 +27,7 @@ services:
       - "127.0.0.1:8233:8233"
 
   crm-api:
+    image: ${CRM_IMAGE_PREFIX:-ghcr.io/archway-ai}/crm-api:${CRM_IMAGE_TAG:-local}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.api
@@ -84,6 +85,7 @@ services:
       - "127.0.0.1:4201:4201"
 
   crm-worker:
+    image: ${CRM_IMAGE_PREFIX:-ghcr.io/archway-ai}/crm-worker:${CRM_IMAGE_TAG:-local}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.worker
@@ -125,6 +127,7 @@ services:
       NEON_AI_GATEWAY_TOKEN: ${NEON_AI_GATEWAY_TOKEN:-}
 
   crm-app:
+    image: ${CRM_IMAGE_PREFIX:-ghcr.io/archway-ai}/crm-app:${CRM_IMAGE_TAG:-local}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.app
@@ -149,6 +152,7 @@ services:
       - "127.0.0.1:3020:3020"
 
   crm-portals:
+    image: ${CRM_IMAGE_PREFIX:-ghcr.io/archway-ai}/crm-portals:${CRM_IMAGE_TAG:-local}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.portals
