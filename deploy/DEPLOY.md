@@ -4,13 +4,21 @@ Archway CRM runs as a standalone Apache-2.0 self-hosted stack or inside the Arch
 
 ## Option 1. Single-host self-hosted stack
 
-Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), including `ARCHWAY_CRM_SESSION_SECRET` with `ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL=0`. It starts Postgres 18, runs migrations `0001` through `0032` (95 `FORCE ROW LEVEL SECURITY` tables) as `crm_admin` to provision least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`), and seeds the default `b2b-core` SaaS workspace as `crm_app` when `--seed` is passed. It then starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`. Pass `--profile temporal` to Docker Compose to start the optional local Temporal dev server.
+### Initial installation (empty workspace vs demo workspace)
+
+Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), including `ARCHWAY_CRM_SESSION_SECRET` with `ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL=0`. It starts Postgres 18, runs migrations `0001` through `0032` (95 `FORCE ROW LEVEL SECURITY` tables) as `crm_admin` to provision least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`), and starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`.
 
 ```sh
+# Empty production workspace (active 6-stage sales pipeline, zero demo records)
+./deploy/single-host/up.sh
+
+# Optional local demo workspace (seeds b2b-core SaaS sample records)
 ./deploy/single-host/up.sh --seed
 ```
 
-Omit `--seed` to start an empty workspace. The script runs migrations inside the `crm-api` container, so the host only needs Docker and OpenSSL.
+The script runs migrations inside the `crm-api` container, so the host only needs Docker and OpenSSL. Pass `--profile temporal` to Docker Compose to start the optional local Temporal dev server.
+
+Initial installation gives you a local loopback stack with sandbox mail and `CRM_DISABLE_AUTOMATED_OUTBOUND=1`. Treat production HTTPS origins, third-party mail and OAuth providers, Slack integration, backups, and logical restore verification below as separate production configuration steps before migrating real customer records.
 
 See the [database bootstrap measurements and full-stack timing procedure](../docs/database.md#database-bootstrap-timing).
 
@@ -55,6 +63,10 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml up -d --
 To stop the stack, run `docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml down`.
 
 Optional AI gateway variables in `deploy/.env` include `CRM_AI_PROVIDER`, `CRM_AI_GEMINI_MODEL`, `GEMINI_API_KEY`, `NEON_AI_GATEWAY_BASE_URL`, and `NEON_AI_GATEWAY_TOKEN`. Without an AI key, agents fall back to the deterministic engine.
+
+### Standalone Slack notifications and interactive approvals
+
+`deploy/docker-compose.prod.yml` forwards `CRM_SLACK_BOT_TOKEN`, `CRM_SLACK_SIGNING_SECRET`, and `CRM_SLACK_WEBHOOK_URL` to both `crm-api` and `crm-worker`. In production (`NODE_ENV=production`), `POST /v1/public/slack/interactions/:orgId` fails closed with `503 SLACK_SIGNING_SECRET_NOT_CONFIGURED` until `CRM_SLACK_SIGNING_SECRET` or an org `signing_secret_ref` (`env:CRM_SLACK_*`) is set. Follow [docs/SLACK-SETUP.md](../docs/SLACK-SETUP.md) for the complete Slack App setup, `$secretRef` workspace configuration, and live workspace verification steps.
 
 ## Option 2. Multi-tenant cloud (Vercel, Neon, and DigitalOcean)
 
@@ -197,7 +209,7 @@ instances understand the same schema.
 A save replaces the set of active deals for that organization and date, even
 when the set is empty. Previous dates stay intact. The migration leaves existing
 snapshots unchanged. If a historical save was inaccurate, reconcile it with
-contemporaneous records. Saving today’s figures under an earlier date would
+contemporaneous records. Saving today's figures under an earlier date would
 rewrite that date with current values.
 
 ## Reconcile saved sequences before cutover
@@ -277,6 +289,17 @@ Require one returned row per confirmed run. Issue `ROLLBACK` on any discrepancy 
 
 ## Cadence dispatch upgrades and recovery
 
+### Solo-founder Delivery & Operations Health screen (`/governance`)
+
+Day-to-day operational recovery does not require raw SQL. Sign in as a workspace administrator and open `/governance` (or `/governance?section=runtime&view=Agents%20at%20work`) to view **Delivery & Operations Health** (`GET /v1/ops/delivery-health`). The screen surfaces:
+
+- **Unresolved sequence dispatches** (`awaiting_receipt` and `unknown_outcome` claims) with age, contact, mailbox, and recommended action. After verifying your Sent folder, select **Confirm sent** (with an optional provider message ID or note; calls `POST /v1/ops/delivery-health/cadence-dispatches/:runId/:stepIndex/resolve` with `action: "confirm_sent"`) or select **Release & retry** (`action: "release_for_retry"`, unlocked after the 60-second in-flight cooldown so active sends cannot duplicate).
+- **Buyer confirmation and calendar outbox** (`crm_buyer_effect_outbox`) items in `pending`, `retrying`, or `dead_letter` state for quote acceptances and confirmed bookings. `crm-api` runs an automatic background recovery loop over `crm_buyer_effect_due_orgs` with `lease_id` fencing to retry transient mail and calendar failures. Select **Retry now** (`POST /v1/ops/delivery-health/buyer-outbox/:effectKey/retry`) to re-queue and immediately drain a stalled or dead-lettered item.
+- **Unhealthy or disconnected mailboxes** (including `503 MAILBOX_CREDENTIALS_UNAVAILABLE`, M365 `@odata.nextLink` continuation holds, and Gmail pending history recovery) with direct links to reconnect the mailbox or open `/inbox`.
+- **Waiting agent approvals**, consent-suppressed contacts and stopped sequences, and the next scheduled outreach timestamp.
+
+### Upgrade prerequisites and advanced SQL inspection
+
 Stop scheduled workers and prevent manual advancement on every API instance before upgrading. Drain outstanding sends and reconcile any uncertain handoffs from the old version. Migration `0026_cadence_dispatch_claims.sql` cannot infer earlier deliveries. Apply it, rerun `sql/setup-app-role.sql` and refresh `sql/setup-backup-role.sql` for logical backups, including custom roles. Upgrade every sender before resuming. Older versions ignore claims. Keep outbound work stopped during a rollback or point-in-time restore until you have accounted for sends outside the restored snapshot.
 
 Apply [migration 0028](../sql/0028_helpdesk_ticket_metadata.sql) before deploying the ticket-aware API or worker. Verify that `crm_activities.helpdesk_ticket_json` exists and has type `jsonb`. Keep manual and scheduled sends paused until all Helpdesk writers and cadence senders use this version. Old writers only store a summary. See [legacy ticket holds](../docs/database.md) for the 30-day expiry rule.
@@ -305,7 +328,7 @@ ORDER BY c.claimed_at;
 
 - **Missing receipt** means the worker may have stopped before handoff, lost the response or failed to save it. The claim has no expiry. An empty provider search is insufficient evidence to resend.
 - **Acknowledged current step** can indicate a failure writing mailbox history or advancing the run, or a pause or stop during handoff. Compare the stored receipt and mailbox history with provider evidence. Preserve any newer stop or pause. Repair confirmed history and progress under change control without resending.
-- **Uncertain outcome** stays blocked on both scheduled and manual paths. Never clear a claim or re-enroll to force a retry. Before considering any new attempt, require authoritative proof of non-acceptance, ensure the old sender cannot resume, and recheck eligibility and approvals. No automatic recovery or operator retry is provided.
+- **Uncertain outcome** stays blocked on both scheduled and manual paths until resolved. Use the **Delivery & Operations Health** screen on `/governance` (or `POST /v1/ops/delivery-health/cadence-dispatches/:runId/:stepIndex/resolve`) to run audited **Confirm sent** or **Release & retry** recovery after verifying provider evidence. Never clear a claim manually in SQL or re-enroll to force a retry without authoritative proof of non-acceptance, confirming the old sender cannot resume, and rechecking eligibility and approvals.
 
 Claims follow the run's lifetime. Back up claims together with runs and mailbox history. The key covers one step of one run. It cannot deduplicate separate enrollments or prevent a provider from duplicating an accepted message.
 
