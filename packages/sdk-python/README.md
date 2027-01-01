@@ -12,7 +12,7 @@ python3 -m pip install ./packages/sdk-python
 
 ## Query the seeded workspace
 
-Follow the [standalone quickstart](../../README.md#quickstart) to start CRM with `--seed`. This command reads the local token from the generated `deploy/.env` and requests read-only access. It prints company names, including `Northstar Roasters`.
+Follow the [standalone quickstart](../../README.md#quickstart) to start CRM with `--seed`. This command reads the local token from the generated `deploy/.env` and requests read-only access. It prints company names from the default `b2b-core` seed, including `Acme Cloud Systems`.
 
 ```bash
 ARCHWAY_CRM_TOKEN="$(sed -n 's/^ARCHWAY_CRM_TOKEN=//p' deploy/.env)" python3 - <<'PY'
