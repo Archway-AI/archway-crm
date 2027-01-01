@@ -3,6 +3,7 @@ import { MailPolicyError } from './index.js';
 
 export type RepMailboxProvider = 'gmail' | 'm365' | 'imap_smtp' | 'bcc';
 export type MailboxPrivacyTier = 'metadata_only' | 'subject_and_metadata' | 'full_content';
+export type MailboxDeliveryStatus = 'provider_accepted' | 'simulated' | 'failed' | 'unknown';
 
 export interface SyncedEmailMessage {
   externalMessageId: string;
@@ -333,6 +334,13 @@ export function enforceRepSendPolicy(opts: {
 
 export type MailboxSyncHealth = 'healthy' | 'degraded';
 
+export interface AssessMailboxSyncHealthOptions {
+  /** Maximum acceptable age (ms) since lastHealthySyncAt (or lastSyncedAt) before sync is considered stale. */
+  maxStaleMs?: number;
+  /** Injectable clock for deterministic staleness checks (defaults to Date.now()). */
+  now?: Date | number;
+}
+
 export interface MailboxSyncHealthAssessment {
   healthy: boolean;
   reason?: 'mailbox_sync_unhealthy';
@@ -341,6 +349,7 @@ export interface MailboxSyncHealthAssessment {
   pendingCount: number;
   reconciliationRequired: boolean;
   hasPendingPages: boolean;
+  stale: boolean;
   lastSyncError: string | null;
 }
 
@@ -358,6 +367,30 @@ export interface GmailSyncCursor {
   reconciliationPageToken?: string;
   reconciliationQuery?: string;
   reconciliationPagesFetched?: number;
+  liveCatchUpPending?: boolean;
+  maxHealthyAgeMs?: number;
+}
+
+export interface Microsoft365SyncCursor {
+  /** Completed Inbox @odata.deltaLink checkpoint (never stores an unfinished @odata.nextLink). */
+  deltaLink?: string;
+  /** Completed Inbox @odata.deltaLink checkpoint alias. */
+  inboxDeltaLink?: string;
+  /** Completed Sent Items @odata.deltaLink checkpoint (never stores an unfinished @odata.nextLink). */
+  sentDeltaLink?: string;
+  /** Active unfinished @odata.nextLink continuation page (Inbox or Sent). */
+  m365NextLink?: string;
+  /** Unfinished Inbox @odata.nextLink continuation page. */
+  inboxNextLink?: string;
+  /** Unfinished Sent Items @odata.nextLink continuation page. */
+  sentNextLink?: string;
+  hasPendingPages?: boolean;
+  lastSyncedAt?: string;
+  lastSyncAttemptAt?: string;
+  lastHealthySyncAt?: string;
+  syncHealth?: MailboxSyncHealth;
+  lastSyncError?: string;
+  maxHealthyAgeMs?: number;
 }
 
 export interface GmailWorkspaceAdapterOptions {
@@ -435,12 +468,35 @@ function readUniqueStringArray(value: unknown): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of value) {
-    const clean = readNonEmptyString(item);
+    const clean =
+      typeof item === 'number' && Number.isFinite(item)
+        ? String(Math.trunc(item))
+        : readNonEmptyString(item);
     if (!clean || seen.has(clean)) continue;
     seen.add(clean);
     out.push(clean);
   }
   return out;
+}
+
+function readPositiveNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+export function isM365ContinuationLink(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (/(?:[?&]|^)\$?skiptoken=/i.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    for (const key of parsed.searchParams.keys()) {
+      const lower = key.toLowerCase();
+      if (lower === '$skiptoken' || lower === 'skiptoken') return true;
+    }
+  } catch {
+    // Non-URL string already checked via regex above.
+  }
+  return false;
 }
 
 function pickHigherHistoryId(current: string | null, candidate: string | null): string | null {
@@ -452,18 +508,59 @@ function pickHigherHistoryId(current: string | null, candidate: string | null): 
   return candidate;
 }
 
-export function assessMailboxSyncHealth(cursor: unknown): MailboxSyncHealthAssessment {
+export function assessMailboxSyncHealth(
+  cursor: unknown,
+  opts: AssessMailboxSyncHealthOptions = {},
+): MailboxSyncHealthAssessment {
   const obj =
     cursor && typeof cursor === 'object' && !Array.isArray(cursor)
       ? (cursor as Record<string, unknown>)
       : {};
   const syncHealth: MailboxSyncHealth = obj.syncHealth === 'degraded' ? 'degraded' : 'healthy';
   const pendingIds = readUniqueStringArray(obj.pendingMessageIds);
+  const imapPendingUids = readUniqueStringArray(obj.imapPendingUids);
+  const pendingCount = pendingIds.length + imapPendingUids.length;
   const reconciliationRequired = obj.reconciliationRequired === true;
-  const hasPendingPages = Boolean(
+  const liveCatchUpPending = obj.liveCatchUpPending === true;
+
+  const gmailPendingPages = Boolean(
     readNonEmptyString(obj.historyPageToken) || readNonEmptyString(obj.reconciliationPageToken),
   );
+  const m365NextLink = readNonEmptyString(obj.m365NextLink);
+  const inboxNextLink = readNonEmptyString(obj.inboxNextLink);
+  const sentNextLink = readNonEmptyString(obj.sentNextLink);
+  const legacyDeltaLinks = [
+    readNonEmptyString(obj.deltaLink),
+    readNonEmptyString(obj.inboxDeltaLink),
+    readNonEmptyString(obj.sentDeltaLink),
+  ].filter((link): link is string => Boolean(link && isM365ContinuationLink(link)));
+  const m365PendingPages = Boolean(
+    m365NextLink || inboxNextLink || sentNextLink || legacyDeltaLinks.length > 0,
+  );
+  const imapHasMore = obj.hasMore === true;
+  const explicitPendingPages = obj.hasPendingPages === true;
+  const hasPendingPages =
+    gmailPendingPages || m365PendingPages || imapHasMore || explicitPendingPages;
   const lastSyncError = readNonEmptyString(obj.lastSyncError);
+
+  const maxStaleMs = readPositiveNumber(opts.maxStaleMs) ?? readPositiveNumber(obj.maxHealthyAgeMs);
+  const lastHealthyIso =
+    readNonEmptyString(obj.lastHealthySyncAt) ?? readNonEmptyString(obj.lastSyncedAt);
+  let stale = false;
+  let staleDetail: string | null = null;
+  if (maxStaleMs !== null && lastHealthyIso) {
+    const lastHealthyMs = Date.parse(lastHealthyIso);
+    const nowMs =
+      opts.now instanceof Date
+        ? opts.now.getTime()
+        : typeof opts.now === 'number' && Number.isFinite(opts.now)
+          ? opts.now
+          : Date.now();
+    if (Number.isFinite(lastHealthyMs) && nowMs - lastHealthyMs > maxStaleMs) {
+      stale = true;
+      staleDetail = `last healthy sync is stale (${Math.round((nowMs - lastHealthyMs) / 1000)}s > ${Math.round(maxStaleMs / 1000)}s)`;
+    }
+  }
 
   const reasons: string[] = [];
   if (syncHealth === 'degraded') {
@@ -472,11 +569,22 @@ export function assessMailboxSyncHealth(cursor: unknown): MailboxSyncHealthAsses
   if (pendingIds.length > 0) {
     reasons.push(`${pendingIds.length} unresolved pending message(s)`);
   }
+  if (imapPendingUids.length > 0) {
+    reasons.push(`${imapPendingUids.length} pending IMAP UID(s)`);
+  }
   if (reconciliationRequired) {
     reasons.push('history reconciliation incomplete');
   }
-  if (hasPendingPages) {
+  if (liveCatchUpPending) {
+    reasons.push('live history catch-up pending');
+  }
+  if (m365PendingPages) {
+    reasons.push('Microsoft 365 delta continuation page pending');
+  } else if (gmailPendingPages || imapHasMore || explicitPendingPages) {
     reasons.push('paginated sync continuation pending');
+  }
+  if (stale && staleDetail) {
+    reasons.push(staleDetail);
   }
 
   if (reasons.length > 0) {
@@ -484,10 +592,11 @@ export function assessMailboxSyncHealth(cursor: unknown): MailboxSyncHealthAsses
       healthy: false,
       reason: 'mailbox_sync_unhealthy',
       detail: reasons.join('; '),
-      syncHealth,
-      pendingCount: pendingIds.length,
+      syncHealth: syncHealth === 'degraded' || stale ? 'degraded' : syncHealth,
+      pendingCount,
       reconciliationRequired,
       hasPendingPages,
+      stale,
       lastSyncError,
     };
   }
@@ -498,6 +607,7 @@ export function assessMailboxSyncHealth(cursor: unknown): MailboxSyncHealthAsses
     pendingCount: 0,
     reconciliationRequired: false,
     hasPendingPages: false,
+    stale: false,
     lastSyncError: null,
   };
 }
@@ -1088,6 +1198,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       delete nextCursor.reconciliationPageToken;
       delete nextCursor.reconciliationQuery;
       delete nextCursor.reconciliationPagesFetched;
+      delete nextCursor.liveCatchUpPending;
       delete nextCursor.lastSyncError;
       return { messages, nextCursor };
     }
@@ -1141,6 +1252,12 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       delete nextCursor.reconciliationPagesFetched;
     }
 
+    if (liveCatchUpPending) {
+      nextCursor.liveCatchUpPending = true;
+    } else {
+      delete nextCursor.liveCatchUpPending;
+    }
+
     if (isDegraded || wasDegraded) {
       nextCursor.syncHealth = 'degraded';
       nextCursor.lastSyncError =
@@ -1190,6 +1307,19 @@ function withRemainingTop(url: string, remaining: number): string {
   return url.replace(/([?&]\$top=)\d+/i, (_match, prefix: string) => `${prefix}${pageSize}`);
 }
 
+export interface Microsoft365GraphAdapterOptions {
+  baseUrl?: string;
+  fetch?: typeof fetch;
+  /** Injectable clock for deterministic cursor timestamps in tests. */
+  now?: () => Date;
+}
+
+interface M365FolderDeltaResult {
+  messages: SyncedEmailMessage[];
+  completedDeltaLink: string | null;
+  pendingNextLink: string | null;
+}
+
 /**
  * Adapter 2: Microsoft 365 / Outlook (Microsoft Graph v1.0).
  */
@@ -1197,27 +1327,31 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
   readonly provider = 'm365' as const;
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly now: () => Date;
 
-  constructor(opts: { baseUrl?: string; fetch?: typeof fetch } = {}) {
+  constructor(opts: Microsoft365GraphAdapterOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? 'https://graph.microsoft.com/v1.0').replace(/\/+$/, '');
     this.fetchImpl = opts.fetch ?? fetch;
+    this.now = opts.now ?? (() => new Date());
   }
 
   private async syncFolderDelta(
     startUrl: string,
     direction: 'inbound' | 'outbound',
     opts: { accessToken: string; maxMessages: number; fullContent: boolean; allowNotFound?: boolean },
-  ): Promise<{ messages: SyncedEmailMessage[]; deltaLink: string | null }> {
+  ): Promise<M365FolderDeltaResult> {
     const messages: SyncedEmailMessage[] = [];
     let nextUrl: string | null = startUrl;
-    let resumableCursor: string | null = null;
+    let completedDeltaLink: string | null = null;
+    let pendingNextLink: string | null = null;
     let pages = 0;
 
     while (nextUrl && pages < MAX_M365_DELTA_PAGES && messages.length < opts.maxMessages) {
       pages += 1;
+      const currentPageUrl = nextUrl;
       const remaining = opts.maxMessages - messages.length;
       const pageSize = Math.max(1, Math.min(MAX_M365_PAGE_SIZE, remaining));
-      const requestUrl = withRemainingTop(nextUrl, pageSize);
+      const requestUrl = withRemainingTop(currentPageUrl, pageSize);
       const res = await this.fetchImpl(requestUrl, {
         headers: {
           authorization: `Bearer ${opts.accessToken}`,
@@ -1227,7 +1361,7 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       });
       if (!res.ok) {
         if (opts.allowNotFound && res.status === 404) {
-          return { messages, deltaLink: resumableCursor };
+          return { messages, completedDeltaLink, pendingNextLink };
         }
         throw new Error(`Microsoft Graph sync failed (${res.status}): ${await res.text()}`);
       }
@@ -1269,28 +1403,36 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
           bodyText,
           occurredAt:
             (direction === 'outbound' ? m.sentDateTime ?? m.receivedDateTime : m.receivedDateTime ?? m.sentDateTime) ??
-            new Date().toISOString(),
+            this.now().toISOString(),
         });
       }
 
       if (truncated) {
-        // Never advance the cursor past a page whose tail was discarded by maxMessages.
+        // Never advance the completed checkpoint past a page whose tail was discarded by maxMessages.
+        completedDeltaLink = null;
+        pendingNextLink = currentPageUrl;
         nextUrl = null;
         break;
       }
 
-      if (body['@odata.deltaLink']) {
-        resumableCursor = body['@odata.deltaLink'];
+      const returnedDeltaLink = readNonEmptyString(body['@odata.deltaLink']);
+      const returnedNextLink = readNonEmptyString(body['@odata.nextLink']);
+
+      if (returnedDeltaLink) {
+        completedDeltaLink = returnedDeltaLink;
+        pendingNextLink = null;
         nextUrl = null;
-      } else if (body['@odata.nextLink']) {
-        resumableCursor = body['@odata.nextLink'];
-        nextUrl = body['@odata.nextLink'];
+      } else if (returnedNextLink) {
+        completedDeltaLink = null;
+        pendingNextLink = returnedNextLink;
+        nextUrl = returnedNextLink;
       } else {
+        pendingNextLink = null;
         nextUrl = null;
       }
     }
 
-    return { messages, deltaLink: resumableCursor };
+    return { messages, completedDeltaLink, pendingNextLink };
   }
 
   async sync(
@@ -1303,12 +1445,32 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     const maxMessages = Math.max(1, Math.trunc(opts.maxMessages ?? MAX_M365_PAGE_SIZE));
     const initialPageSize = Math.min(MAX_M365_PAGE_SIZE, maxMessages);
     const fullContent = opts.privacyTier === 'full_content';
-    const inboxDelta = typeof cursor.deltaLink === 'string' && cursor.deltaLink.trim() ? cursor.deltaLink.trim() : null;
-    const sentDelta =
-      typeof cursor.sentDeltaLink === 'string' && cursor.sentDeltaLink.trim() ? cursor.sentDeltaLink.trim() : null;
 
-    const inboxUrl = inboxDelta ?? `${this.baseUrl}/me/mailFolders/inbox/messages/delta?$top=${initialPageSize}`;
-    const sentUrl = sentDelta ?? `${this.baseUrl}/me/mailFolders/sentitems/messages/delta?$top=${initialPageSize}`;
+    const rawInboxDelta =
+      readNonEmptyString(cursor.inboxDeltaLink) ?? readNonEmptyString(cursor.deltaLink);
+    const rawSentDelta = readNonEmptyString(cursor.sentDeltaLink);
+    const legacyInboxNext = rawInboxDelta && isM365ContinuationLink(rawInboxDelta) ? rawInboxDelta : null;
+    const legacySentNext = rawSentDelta && isM365ContinuationLink(rawSentDelta) ? rawSentDelta : null;
+
+    const priorInboxDelta = legacyInboxNext ? null : rawInboxDelta;
+    const priorSentDelta = legacySentNext ? null : rawSentDelta;
+
+    const rawM365Next = readNonEmptyString(cursor.m365NextLink);
+    const rawSentNext = readNonEmptyString(cursor.sentNextLink);
+    const priorInboxNext =
+      readNonEmptyString(cursor.inboxNextLink) ??
+      (rawM365Next && rawM365Next !== rawSentNext ? rawM365Next : null) ??
+      legacyInboxNext;
+    const priorSentNext = rawSentNext ?? legacySentNext;
+
+    const inboxUrl =
+      priorInboxNext ??
+      priorInboxDelta ??
+      `${this.baseUrl}/me/mailFolders/inbox/messages/delta?$top=${initialPageSize}`;
+    const sentUrl =
+      priorSentNext ??
+      priorSentDelta ??
+      `${this.baseUrl}/me/mailFolders/sentitems/messages/delta?$top=${initialPageSize}`;
 
     const inboxOut = await this.syncFolderDelta(inboxUrl, 'inbound', {
       accessToken: opts.accessToken,
@@ -1330,18 +1492,60 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       messages.push(msg);
     }
 
-    const nowIso = new Date().toISOString();
+    const nowIso = this.now().toISOString();
+    const inboxCompleted = inboxOut.completedDeltaLink ?? priorInboxDelta;
+    const sentCompleted = sentOut.completedDeltaLink ?? priorSentDelta;
+    const inboxPending = inboxOut.pendingNextLink;
+    const sentPending = sentOut.pendingNextLink;
+    const hasPendingPages = Boolean(inboxPending || sentPending);
+
     const nextCursor: Record<string, unknown> = {
       ...cursor,
-      deltaLink: inboxOut.deltaLink ?? inboxDelta,
-      sentDeltaLink: sentOut.deltaLink ?? sentDelta,
-      lastSyncedAt: nowIso,
+      lastSyncAttemptAt: nowIso,
     };
-    if (nextCursor.syncHealth === 'degraded') {
-      nextCursor.syncHealth = 'healthy';
-      nextCursor.lastSyncAttemptAt = nowIso;
-      nextCursor.lastHealthySyncAt = nowIso;
+
+    if (inboxCompleted) {
+      nextCursor.deltaLink = inboxCompleted;
+      nextCursor.inboxDeltaLink = inboxCompleted;
+    } else {
+      delete nextCursor.deltaLink;
+      delete nextCursor.inboxDeltaLink;
+    }
+
+    if (sentCompleted) {
+      nextCursor.sentDeltaLink = sentCompleted;
+    } else {
+      delete nextCursor.sentDeltaLink;
+    }
+
+    if (hasPendingPages) {
+      const pendingFolders = [
+        ...(inboxPending ? ['inbox'] : []),
+        ...(sentPending ? ['sent'] : []),
+      ];
+      if (inboxPending) {
+        nextCursor.inboxNextLink = inboxPending;
+      } else {
+        delete nextCursor.inboxNextLink;
+      }
+      if (sentPending) {
+        nextCursor.sentNextLink = sentPending;
+      } else {
+        delete nextCursor.sentNextLink;
+      }
+      nextCursor.m365NextLink = inboxPending ?? sentPending;
+      nextCursor.hasPendingPages = true;
+      nextCursor.syncHealth = 'degraded';
+      nextCursor.lastSyncError = `Microsoft 365 delta sync has unfinished continuation pages (${pendingFolders.join(', ')})`;
+    } else {
+      delete nextCursor.inboxNextLink;
+      delete nextCursor.sentNextLink;
+      delete nextCursor.m365NextLink;
+      delete nextCursor.hasPendingPages;
       delete nextCursor.lastSyncError;
+      nextCursor.syncHealth = 'healthy';
+      nextCursor.lastSyncedAt = nowIso;
+      nextCursor.lastHealthySyncAt = nowIso;
     }
 
     return {
@@ -1426,13 +1630,18 @@ export class ImapSmtpAdapter implements RepMailboxAdapter {
     const lastUid = typeof cursor.lastUid === 'number' ? cursor.lastUid : 0;
     const res = await this.driver.fetchSinceUid(lastUid);
     const nowIso = new Date().toISOString();
-    const nextCursor: Record<string, unknown> = { ...cursor, lastUid: res.lastUid, lastSyncedAt: nowIso };
-    if (nextCursor.syncHealth === 'degraded') {
-      nextCursor.syncHealth = 'healthy';
-      nextCursor.lastSyncAttemptAt = nowIso;
-      nextCursor.lastHealthySyncAt = nowIso;
-      delete nextCursor.lastSyncError;
-    }
+    const nextCursor: Record<string, unknown> = {
+      ...cursor,
+      lastUid: res.lastUid,
+      lastSyncedAt: nowIso,
+      lastSyncAttemptAt: nowIso,
+      lastHealthySyncAt: nowIso,
+      syncHealth: 'healthy',
+    };
+    delete nextCursor.lastSyncError;
+    delete nextCursor.imapPendingUids;
+    delete nextCursor.hasMore;
+    delete nextCursor.hasPendingPages;
     return {
       messages: res.messages,
       nextCursor,
