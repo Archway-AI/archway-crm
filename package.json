@@ -44,5 +44,8 @@
     "db:privileges:write": "node scripts/db-privileges.mjs --write",
     "db:privileges:check": "node scripts/db-privileges.mjs --check",
     "wasm:build": "node packages/kernel-wasm/scripts/build.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1"
   }
 }

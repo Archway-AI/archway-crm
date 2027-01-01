@@ -30,14 +30,55 @@ function locateBrowseBinary() {
   return null;
 }
 
-function assertReleasePrerequisites() {
+async function detectBrowserDriver() {
+  const requestedDriver = (process.env.CRM_UI_DRIVER ?? '').trim().toLowerCase();
+  const explicitBrowseBin = process.env.CRM_BROWSE_BIN?.trim() || '';
+  const explicitChromiumBin = process.env.CRM_CHROMIUM_BIN?.trim() || '';
+
+  if (requestedDriver === 'gstack' || (explicitBrowseBin && requestedDriver !== 'playwright')) {
+    const browseBin = locateBrowseBinary();
+    return browseBin ? { kind: 'gstack', browseBin } : null;
+  }
+
+  try {
+    const pw = await import('playwright-core');
+    if (pw?.chromium) {
+      if (explicitChromiumBin) {
+        if (fs.existsSync(explicitChromiumBin)) {
+          return { kind: 'playwright', executablePath: explicitChromiumBin };
+        }
+      } else {
+        const execPath = pw.chromium.executablePath();
+        if (execPath && fs.existsSync(execPath)) {
+          return { kind: 'playwright', executablePath: execPath };
+        }
+        const revMatch = /(.*)[/\\]chromium-(\d+)[/\\]/.exec(execPath || '');
+        if (revMatch && fs.existsSync(path.join(revMatch[1], `chromium_headless_shell-${revMatch[2]}`))) {
+          return { kind: 'playwright', executablePath: undefined };
+        }
+      }
+    }
+  } catch {
+    // fall through to optional gstack fallback
+  }
+
+  if (requestedDriver !== 'playwright') {
+    const browseBin = locateBrowseBinary();
+    if (browseBin) return { kind: 'gstack', browseBin };
+  }
+  return null;
+}
+
+async function assertReleasePrerequisites() {
   const missing = [];
   if (!process.env.FOUNDER_E2E_ADMIN_URL && !process.env.CRM_TEST_DATABASE_URL) {
     missing.push('CRM_TEST_DATABASE_URL (or FOUNDER_E2E_ADMIN_URL) is unset; PostgreSQL 18 is mandatory for verify:release.');
   }
-  const browseBin = locateBrowseBinary();
-  if (!browseBin) {
-    missing.push('Headless Chromium browse binary not found (set CRM_BROWSE_BIN or install gstack browse).');
+  const driver = await detectBrowserDriver();
+  if (!driver) {
+    missing.push(
+      'Headless Chromium driver not found (run `pnpm exec playwright-core install chromium`, set CRM_CHROMIUM_BIN, or set CRM_BROWSE_BIN).',
+    );
   }
   const requiredArtifacts = [
     ['packages/kernel-wasm/dist/crm_kernel.wasm', 'WASM kernel artifact'],
@@ -54,7 +95,7 @@ function assertReleasePrerequisites() {
     for (const item of missing) console.error(`  - ${item}`);
     process.exit(1);
   }
-  return { browseBin };
+  return { driver };
 }
 
 function runStep(cmd, args, env) {
@@ -85,12 +126,12 @@ function formatTable(rows) {
 }
 
 async function main() {
-  const { browseBin } = assertReleasePrerequisites();
+  const { driver } = await assertReleasePrerequisites();
   const childEnv = {
     ...process.env,
     CRM_REQUIRE_PG: '1',
     CRM_REQUIRE_BROWSER: '1',
-    CRM_BROWSE_BIN: browseBin,
+    ...(driver.kind === 'gstack' && driver.browseBin ? { CRM_BROWSE_BIN: driver.browseBin } : {}),
   };
 
   const gates = [
@@ -99,8 +140,8 @@ async function main() {
     { name: 'N+1 DB loop ratchet (pnpm run test:db-loop-ratchet)', args: ['run', 'test:db-loop-ratchet'] },
     { name: 'Source-grep test ratchet (pnpm run test:source-grep-ratchet)', args: ['run', 'test:source-grep-ratchet'] },
     { name: 'Canonical contracts helpers ratchet (pnpm run test:canonical-helpers-ratchet)', args: ['run', 'test:canonical-helpers-ratchet'] },
-    { name: '38-journey PG18 + loopback HTTP suite (pnpm run verify:founder)', args: ['run', 'verify:founder'] },
-    { name: 'Production Next.js + Astro Chromium E2E (pnpm run verify:ui:prod)', args: ['run', 'verify:ui:prod'] },
+    { name: '44-journey PG18 + loopback HTTP suite (pnpm run verify:founder)', args: ['run', 'verify:founder'] },
+    { name: 'Production Next.js + Astro 11-flow Chromium E2E (pnpm run verify:ui:prod)', args: ['run', 'verify:ui:prod'] },
   ];
 
   const results = [];
