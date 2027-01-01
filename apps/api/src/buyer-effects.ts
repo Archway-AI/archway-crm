@@ -450,6 +450,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
           item.org_id,
           payload.host_owner_id,
           {
+            bookingId: payload.booking_id,
             summary: `B2B Discovery Call · ${payload.company_name || payload.guest_name}`,
             description: payload.notes || 'Scheduled via Archway CRM Booking Portal.',
             startAt: payload.slot_start_at,

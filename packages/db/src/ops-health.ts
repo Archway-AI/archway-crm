@@ -13,11 +13,13 @@ const VALID_AUDIT_SOURCE_KINDS = new Set(['ui', 'api', 'agent', 'flow', 'sync', 
 
 export interface MailboxSyncHealthAssessmentLike {
   healthy: boolean;
+  code?: string;
   reason?: string;
   detail?: string;
   syncHealth: 'healthy' | 'degraded';
   pendingCount: number;
   reconciliationRequired: boolean;
+  reconciliationPagesProcessed?: number;
   hasPendingPages: boolean;
   stale: boolean;
   lastSyncError: string | null;
@@ -25,7 +27,7 @@ export interface MailboxSyncHealthAssessmentLike {
 
 export type AssessMailboxSyncHealthFn = (
   cursor: unknown,
-  opts?: { now?: Date | number; maxStaleMs?: number },
+  opts?: { now?: Date | number; maxStaleMs?: number; requireFreshSync?: boolean },
 ) => MailboxSyncHealthAssessmentLike;
 
 export interface DeliveryHealthSummary {
@@ -79,6 +81,8 @@ export interface MailboxCursorSummary {
   pending_count: number;
   has_pending_pages: boolean;
   reconciliation_required: boolean;
+  reconciliation_pages_processed: number;
+  gmail_reconcile_pending: boolean;
   stale: boolean;
   last_sync_error: string | null;
   has_m365_continuation: boolean;
@@ -205,6 +209,10 @@ function readNonEmptyString(val: unknown): string | null {
   return typeof val === 'string' && val.trim().length > 0 ? val.trim() : null;
 }
 
+function readNonNegativeInt(val: unknown): number {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.trunc(val) : 0;
+}
+
 function hasM365ContinuationCursor(cursor: unknown): boolean {
   if (!cursor || typeof cursor !== 'object' || Array.isArray(cursor)) return false;
   const obj = cursor as Record<string, unknown>;
@@ -238,14 +246,27 @@ function fallbackAssessMailboxSyncHealth(
     ? obj.imapPendingUids.filter((x) => typeof x === 'string' && x.trim().length > 0)
     : [];
   const pendingCount = pendingIds.length + imapPendingUids.length;
-  const reconciliationRequired = obj.reconciliationRequired === true;
+  const gmailReconcileNextPageToken = readNonEmptyString(obj.gmailReconcileNextPageToken);
+  const gmailReconcilePending =
+    obj.gmailReconcilePending === true || Boolean(gmailReconcileNextPageToken);
+  const reconciliationRequired = obj.reconciliationRequired === true || gmailReconcilePending;
+  const reconciliationPagesProcessed = Math.max(
+    readNonNegativeInt(obj.gmailReconcilePagesProcessed),
+    readNonNegativeInt(obj.reconciliationPagesFetched),
+  );
   const liveCatchUpPending = obj.liveCatchUpPending === true;
   const m365Pending = hasM365ContinuationCursor(obj);
   const gmailPending = Boolean(
-    readNonEmptyString(obj.historyPageToken) || readNonEmptyString(obj.reconciliationPageToken),
+    readNonEmptyString(obj.historyPageToken) ||
+      readNonEmptyString(obj.reconciliationPageToken) ||
+      gmailReconcileNextPageToken,
   );
   const hasPendingPages =
-    m365Pending || gmailPending || obj.hasMore === true || obj.hasPendingPages === true;
+    m365Pending ||
+    gmailPending ||
+    obj.hasMore === true ||
+    obj.hasPendingPages === true ||
+    obj.pendingPages === true;
   const lastSyncError = readNonEmptyString(obj.lastSyncError);
 
   const rawMaxStale =
@@ -267,9 +288,11 @@ function fallbackAssessMailboxSyncHealth(
         : typeof opts.now === 'number' && Number.isFinite(opts.now)
           ? opts.now
           : Date.now();
-    if (Number.isFinite(lastMs) && nowMs - lastMs > rawMaxStale) {
+    if (!Number.isFinite(lastMs) || nowMs - lastMs > rawMaxStale) {
       stale = true;
-      staleDetail = `last healthy sync is stale (${Math.round((nowMs - lastMs) / 1000)}s > ${Math.round(rawMaxStale / 1000)}s)`;
+      staleDetail = Number.isFinite(lastMs)
+        ? `last healthy sync is stale (${Math.round((nowMs - lastMs) / 1000)}s > ${Math.round(rawMaxStale / 1000)}s)`
+        : 'last healthy sync timestamp is invalid';
     }
   }
 
@@ -278,7 +301,13 @@ function fallbackAssessMailboxSyncHealth(
     reasons.push(lastSyncError ? `syncHealth is degraded (${lastSyncError})` : 'syncHealth is degraded');
   }
   if (pendingCount > 0) reasons.push(`${pendingCount} unresolved pending message(s)`);
-  if (reconciliationRequired) reasons.push('history reconciliation incomplete');
+  if (reconciliationRequired) {
+    reasons.push(
+      reconciliationPagesProcessed > 0
+        ? `gmail_reconcile_incomplete (${reconciliationPagesProcessed} page(s) processed; continuation pending)`
+        : 'gmail_reconcile_incomplete: history reconciliation incomplete',
+    );
+  }
   if (liveCatchUpPending) reasons.push('live history catch-up pending');
   if (m365Pending) reasons.push('Microsoft 365 delta continuation page pending');
   else if (hasPendingPages) reasons.push('paginated sync continuation pending');
@@ -287,11 +316,23 @@ function fallbackAssessMailboxSyncHealth(
   if (reasons.length > 0) {
     return {
       healthy: false,
+      code: m365Pending
+        ? 'm365_continuation_pending'
+        : gmailReconcilePending || reconciliationRequired
+          ? 'gmail_reconcile_incomplete'
+          : stale
+            ? 'sync_cursor_stale'
+            : hasPendingPages
+              ? 'sync_pages_pending'
+              : pendingCount > 0
+                ? 'sync_messages_pending'
+                : 'mailbox_sync_unhealthy',
       reason: 'mailbox_sync_unhealthy',
       detail: reasons.join('; '),
-      syncHealth: syncHealth === 'degraded' || stale ? 'degraded' : syncHealth,
+      syncHealth: syncHealth === 'degraded' || stale || reconciliationRequired ? 'degraded' : syncHealth,
       pendingCount,
       reconciliationRequired,
+      reconciliationPagesProcessed,
       hasPendingPages,
       stale,
       lastSyncError,
@@ -299,9 +340,11 @@ function fallbackAssessMailboxSyncHealth(
   }
   return {
     healthy: true,
+    code: 'healthy',
     syncHealth: 'healthy',
     pendingCount: 0,
     reconciliationRequired: false,
+    reconciliationPagesProcessed: 0,
     hasPendingPages: false,
     stale: false,
     lastSyncError: null,
@@ -330,6 +373,17 @@ function buildMailboxHealthItem(
       : {};
   const sync = assessSync(cursorObj, { now: opts.now, maxStaleMs: opts.maxStaleMs });
   const hasM365Continuation = hasM365ContinuationCursor(cursorObj);
+  const gmailReconcilePending =
+    cursorObj.gmailReconcilePending === true ||
+    Boolean(readNonEmptyString(cursorObj.gmailReconcileNextPageToken)) ||
+    (row.provider === 'gmail' && sync.reconciliationRequired);
+  const reconciliationPagesProcessed =
+    typeof sync.reconciliationPagesProcessed === 'number' && sync.reconciliationPagesProcessed > 0
+      ? sync.reconciliationPagesProcessed
+      : Math.max(
+          readNonNegativeInt(cursorObj.gmailReconcilePagesProcessed),
+          readNonNegativeInt(cursorObj.reconciliationPagesFetched),
+        );
   const cursorSummary: MailboxCursorSummary = {
     sync_health: sync.syncHealth,
     last_synced_at: readNonEmptyString(cursorObj.lastSyncedAt),
@@ -337,6 +391,8 @@ function buildMailboxHealthItem(
     pending_count: sync.pendingCount,
     has_pending_pages: sync.hasPendingPages,
     reconciliation_required: sync.reconciliationRequired,
+    reconciliation_pages_processed: reconciliationPagesProcessed,
+    gmail_reconcile_pending: gmailReconcilePending,
     stale: sync.stale,
     last_sync_error: sync.lastSyncError,
     has_m365_continuation: hasM365Continuation,
@@ -374,6 +430,8 @@ function buildMailboxHealthItem(
     healthy = false;
     if (hasM365Continuation) {
       code = 'm365_continuation_pending';
+    } else if (gmailReconcilePending) {
+      code = 'gmail_reconcile_incomplete';
     } else if (sync.stale) {
       code = 'sync_cursor_stale';
     } else if (sync.reconciliationRequired) {
@@ -385,9 +443,13 @@ function buildMailboxHealthItem(
     } else {
       code = 'mailbox_sync_unhealthy';
     }
-    reason = sync.detail ?? sync.lastSyncError ?? 'Mailbox sync cursor is degraded.';
+    reason =
+      code === 'gmail_reconcile_incomplete' && reconciliationPagesProcessed > 0
+        ? `Gmail history reconciliation incomplete (${reconciliationPagesProcessed} page(s) processed; remaining recovery pages pending).`
+        : sync.detail ?? sync.lastSyncError ?? 'Mailbox sync cursor is degraded.';
     nextAction =
       code === 'm365_continuation_pending' ||
+      code === 'gmail_reconcile_incomplete' ||
       code === 'sync_pages_pending' ||
       code === 'reconciliation_incomplete' ||
       code === 'sync_messages_pending'

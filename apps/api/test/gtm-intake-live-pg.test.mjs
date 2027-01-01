@@ -453,7 +453,11 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
           (SELECT count(*)::int FROM public.crm_audit_events
            WHERE record_id=$2 AND action='person.consent_withdrawn') AS withdrawals
          FROM public.crm_mailboxes WHERE id=$1`, [inbox.id, record.id]);
-      assert.deepEqual(stored.rows, [{ cursor_json: { fixture: 1 }, withdrawals: 1 }]);
+      assert.equal(stored.rows.length, 1);
+      assert.equal(stored.rows[0].withdrawals, 1);
+      assert.equal(stored.rows[0].cursor_json.fixture, 1);
+      assert.equal(stored.rows[0].cursor_json.syncHealth, 'healthy');
+      assert.ok(typeof stored.rows[0].cursor_json.lastHealthySyncAt === 'string');
     });
 
     await t.test('a zero estimate cannot erase a paying account’s ARR or release its hold', async () => {

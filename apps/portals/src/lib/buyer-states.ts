@@ -11,14 +11,37 @@ export function pendingPayment(reference: string | null) {
 }
 
 export function bookingAvailability(data: {
+  availability_status?: 'verified' | 'local_only' | 'unavailable';
   external_calendar_provider?: string | null;
   external_calendar_synced?: boolean;
   working_hours_only?: boolean;
 }) {
+  if (data.availability_status === 'unavailable') return 'unavailable';
   const provider = data.external_calendar_provider;
   const external = provider === 'google_calendar' || provider === 'm365_calendar' || provider === 'caldav';
   if (data.external_calendar_synced === true && external && data.working_hours_only !== true) return 'calendar';
   if (data.external_calendar_synced === false && data.working_hours_only === true &&
       (provider === null || provider === 'local' || external)) return 'working_hours';
   return 'unavailable';
+}
+
+export type BookingSubmitOutcome =
+  | 'booked'
+  | 'expired'
+  | 'slot_taken'
+  | 'calendar_unavailable'
+  | 'unconfirmed'
+  | 'error';
+
+export function bookingSubmitOutcome(
+  status: number,
+  data: { ok?: boolean; error?: { code?: string } } | null | undefined,
+): BookingSubmitOutcome {
+  const code = data?.error?.code;
+  if (status >= 200 && status < 300 && data?.ok === true) return 'booked';
+  if (code === 'INVALID_PORTAL_TOKEN' || code === 'PORTAL_TOKEN_INVALID') return 'expired';
+  if (status === 409) return 'slot_taken';
+  if (status === 503 && code === 'CALENDAR_AVAILABILITY_UNAVAILABLE') return 'calendar_unavailable';
+  if (status >= 500 || (status >= 200 && status < 300)) return 'unconfirmed';
+  return 'error';
 }

@@ -155,6 +155,34 @@ describe('Buyer portals Turnstile, estimator embed, checkout CTA, and upstream e
           res.end('<html><body>502 Bad Gateway</body></html>');
           return;
         }
+        if (url.pathname === '/v1/public/bookings/tok_cal_unavailable/slots' && req.method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            availability_status: 'verified',
+            external_calendar_synced: true,
+            external_calendar_provider: 'google_calendar',
+            working_hours_only: false,
+            timezone: 'America/New_York',
+            booking_meta: { title: 'Book a Discovery Call', duration_minutes: 30 },
+            slots: [
+              { start_at: '2026-12-23T15:00:00.000Z', day_label: 'Wed 23 Dec', time_label: '10:00 AM EST', duration_minutes: 30 },
+            ],
+          }));
+          return;
+        }
+        if (url.pathname === '/v1/public/bookings/tok_cal_unavailable' && req.method === 'POST') {
+          res.writeHead(503, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: false,
+            error: {
+              code: 'CALENDAR_AVAILABILITY_UNAVAILABLE',
+              message: 'External calendar availability could not be verified right now.',
+              retryable: true,
+            },
+          }));
+          return;
+        }
         if (url.pathname.includes('tok_drop_conn')) {
           req.socket.destroy();
           return;
@@ -290,6 +318,30 @@ describe('Buyer portals Turnstile, estimator embed, checkout CTA, and upstream e
     assert.equal(brokenMultipart.status, 400);
     const multipartHtml = await brokenMultipart.text();
     assert.ok(multipartHtml.includes('Could not read your booking submission. Please try again.'), multipartHtml);
+  });
+
+  it('renders calendar-unavailable retry UX with preserved draft on POST 503 CALENDAR_AVAILABILITY_UNAVAILABLE', async () => {
+    const res = await fetch(`${portalBaseUrl}/book/tok_cal_unavailable`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        slot_start_at: '2026-12-23T15:00:00.000Z',
+        guest_name: 'Maya Chen',
+        guest_email: 'maya@northstar.example',
+        company_name: 'Northstar',
+        notes: 'Discuss rollout timeline',
+        timezone: 'America/New_York',
+      }),
+    });
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.ok(html.includes('We could not check the calendar.'), html);
+    assert.match(html, /name="intent" value="check-times"[^>]*>\s*Try again/);
+    assert.ok(html.includes('value="Maya Chen"'), html);
+    assert.ok(html.includes('value="maya@northstar.example"'), html);
+    assert.ok(html.includes('value="Northstar"'), html);
+    assert.ok(html.includes('Discuss rollout timeline'), html);
+    assert.equal(html.includes('The booking may have gone through'), false, 'must not show unconfirmed warning for retryable 503');
   });
 
   it('derives self-hosted discovery links in /llms.txt fallback without hardcoded archwayai.com URLs', async () => {

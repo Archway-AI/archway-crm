@@ -8,7 +8,7 @@ import {
   type ActorContext,
   type CrmBuyerEffectOutboxRepository,
 } from '@archwayai/crm-db';
-import { assessMailboxSyncHealth } from '@archwayai/crm-mail';
+import { assessMailboxSyncHealth, resolveMailboxMaxSyncAgeMs } from '@archwayai/crm-mail';
 import type { BuyerEffectDispatchOutcome, BuyerEffectDrainResult } from './buyer-effects.js';
 
 type ApiVariables = {
@@ -65,10 +65,10 @@ export function registerOpsHealthRoutes(
       86_400_000,
     );
     const limit = parseOptionalPositiveIntQuery(c.req.query('limit'), 'limit', 1, 200);
-    const envMaxStaleRaw = Number(process.env.CRM_MAILBOX_MAX_SYNC_AGE_MS);
-    const maxMailboxSyncStaleMs =
-      deps.maxMailboxSyncStaleMs ??
-      (Number.isFinite(envMaxStaleRaw) && envMaxStaleRaw > 0 ? envMaxStaleRaw : undefined);
+    const maxMailboxSyncStaleMs = resolveMailboxMaxSyncAgeMs({
+      explicitMs: deps.maxMailboxSyncStaleMs,
+      env: process.env,
+    });
 
     const snapshot = await getDeliveryHealthSnapshot(deps.pool, actor, {
       staleClaimMs,

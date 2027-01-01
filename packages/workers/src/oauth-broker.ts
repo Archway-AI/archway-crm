@@ -5,6 +5,7 @@ import {
   CrmPhase2Repository,
   CrmRepository,
   CrmWorkspaceRepository,
+  workingHoursOnly,
   type ActorContext,
   type OAuthBindingMetadata,
 } from '@archwayai/crm-db';
@@ -24,6 +25,7 @@ import {
   sealJsonEnvelope,
   unsealJsonEnvelope,
   verifySignedOAuthState,
+  type CalendarAvailabilityStatus,
   type CalendarBusyInterval,
   type CalendarEventInput,
   type CalendarEventResult,
@@ -443,10 +445,42 @@ export class OAuthTokenBroker {
     orgId: string,
     hostOwnerId: string | null,
     opts: { daysAhead?: number; fromDate?: Date } = {},
-  ): Promise<{ synced: boolean; provider: string | null; busy: CalendarBusyInterval[] }> {
+  ): Promise<{
+    availability_status: CalendarAvailabilityStatus;
+    synced: boolean;
+    provider: string | null;
+    busy: CalendarBusyInterval[];
+    error: string | null;
+  }> {
     const cal = await this.workspace.getActiveCalendarConnection(orgId, hostOwnerId);
-    if (!cal || !cal.connect_binding_ref) {
-      return { synced: false, provider: cal?.provider ?? null, busy: [] };
+    if (!cal || !cal.connect_binding_ref || cal.provider === 'local') {
+      const normalizedHost = hostOwnerId?.trim() || null;
+      const history = normalizedHost
+        ? await this.workspace.listHostCalendarHistory(orgId, normalizedHost)
+        : undefined;
+      const isWorkingHoursOnly = workingHoursOnly(
+        normalizedHost,
+        history,
+        cal ? { owner_id: cal.owner_id, provider: cal.provider } : null,
+        cal?.provider ?? null,
+      );
+      if (!isWorkingHoursOnly) {
+        const externalRow = history?.find((row) => row.status !== 'active' || !row.unbound);
+        return {
+          availability_status: 'unavailable',
+          synced: false,
+          provider: externalRow?.provider ?? cal?.provider ?? null,
+          busy: [],
+          error: 'External calendar connection is revoked or unavailable; reconnect required',
+        };
+      }
+      return {
+        availability_status: 'local_only',
+        synced: false,
+        provider: cal?.provider ?? null,
+        busy: [],
+        error: null,
+      };
     }
     if (cal.provider === 'caldav') {
       try {
@@ -467,18 +501,42 @@ export class OAuthTokenBroker {
             timezone: cal.timezone,
           },
         );
-        return { synced: true, provider: 'caldav', busy };
-      } catch {
-        return { synced: false, provider: 'caldav', busy: [] };
+        return {
+          availability_status: 'verified',
+          synced: true,
+          provider: 'caldav',
+          busy,
+          error: null,
+        };
+      } catch (err) {
+        return {
+          availability_status: 'unavailable',
+          synced: false,
+          provider: 'caldav',
+          busy: [],
+          error: err instanceof Error ? err.message : String(err),
+        };
       }
     }
     if (cal.provider !== 'google_calendar' && cal.provider !== 'm365_calendar') {
-      return { synced: false, provider: cal.provider, busy: [] };
+      return {
+        availability_status: 'unavailable',
+        synced: false,
+        provider: cal.provider,
+        busy: [],
+        error: `Unsupported external calendar provider '${cal.provider}'`,
+      };
     }
     try {
       const accessToken = await this.resolveAccessToken(orgId, cal.connect_binding_ref);
       if (!accessToken) {
-        return { synced: false, provider: cal.provider, busy: [] };
+        return {
+          availability_status: 'unavailable',
+          synced: false,
+          provider: cal.provider,
+          busy: [],
+          error: `External calendar access token unavailable for ${cal.provider}`,
+        };
       }
       const start = opts.fromDate ?? new Date();
       const days = Math.min(Math.max(opts.daysAhead ?? 7, 1), 30);
@@ -491,9 +549,21 @@ export class OAuthTokenBroker {
         timezone: cal.timezone,
         accessToken,
       });
-      return { synced: true, provider: cal.provider, busy };
-    } catch {
-      return { synced: false, provider: cal.provider, busy: [] };
+      return {
+        availability_status: 'verified',
+        synced: true,
+        provider: cal.provider,
+        busy,
+        error: null,
+      };
+    } catch (err) {
+      return {
+        availability_status: 'unavailable',
+        synced: false,
+        provider: cal.provider,
+        busy: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 
@@ -515,6 +585,7 @@ export class OAuthTokenBroker {
           hostOwnerId,
           provider: cal.provider,
           calendarEmail: cal.calendar_email,
+          bookingId: input.bookingId ?? null,
           summary: input.summary,
           description: input.description ?? null,
           startAt: input.startAt,

@@ -298,6 +298,7 @@ describe('OpenAPI 3.1 route coverage, typed $ref schemas, and gzipped byte budge
     const schemas = spec.components.schemas;
 
     // 1. POST /v1/agent/ask/execute
+    assert.equal(schemas.ErrorEnvelope.properties.error.properties.retryable.type, 'boolean');
     assert.deepEqual(schemas.AskExecuteRequest.properties.mode.enum, ['execute', 'queue_autopilot']);
     assert.equal(schemas.AskExecuteRequest.properties.deal_id, undefined);
 

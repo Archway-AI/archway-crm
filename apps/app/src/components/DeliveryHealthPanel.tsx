@@ -79,6 +79,8 @@ export interface MailboxHealthRow {
     pending_count: number;
     has_pending_pages: boolean;
     reconciliation_required: boolean;
+    reconciliation_pages_processed?: number;
+    gmail_reconcile_pending?: boolean;
     stale: boolean;
     last_sync_error: string | null;
     has_m365_continuation: boolean;

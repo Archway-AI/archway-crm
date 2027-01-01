@@ -70,6 +70,7 @@ export async function runWorkerTickForOrg(
     console.error(JSON.stringify({ worker_subsystem_error: subsystem, orgId, error: message }));
   };
 
+  let mailboxSweepFailed = false;
   const [wh, rot, mail, dueCadences, reopenedThreads, drainedPlaybooks] = await Promise.all([
     enterprise
       .sweepRetryableWebhookDeliveries(orgId, webhookMasterSecret, {
@@ -90,6 +91,7 @@ export async function runWorkerTickForOrg(
       };
     }),
     runOrgMailboxSyncSweep(deps, orgId).catch((err) => {
+      mailboxSweepFailed = true;
       recordSubsystemError('mailbox_sync_sweep', err);
       return {
         mailboxesPolled: 0,
@@ -97,6 +99,7 @@ export async function runWorkerTickForOrg(
         deduplicated: 0,
         inboundClassified: 0,
         errors: [],
+        failedMailboxIds: [],
       };
     }),
     withOrgReadQuery<DueCadence>(
@@ -136,7 +139,9 @@ export async function runWorkerTickForOrg(
     }),
   ]);
 
+  const failedMailboxIds = new Set<string>(mail.failedMailboxIds ?? []);
   for (const mbErr of mail.errors ?? []) {
+    if (mbErr.mailboxId) failedMailboxIds.add(mbErr.mailboxId);
     errors.push(`mailbox_sync(${mbErr.provider}/${mbErr.mailboxId}): ${mbErr.error}`);
   }
   for (const pbErr of drainedPlaybooks.errors ?? []) {
@@ -153,23 +158,32 @@ export async function runWorkerTickForOrg(
   const { batch, hasBacklog } = selectCadenceBatch(dueCadences, cadenceBatchSize);
   const stalled: DueCadence[] = [];
   let cadencesAdvanced = 0;
-  for (const row of batch) {
-    const res = await advanceRepCadenceStep(deps, sysActor, row.id, {
-      scheduled: true, approvalCheckOnly: row.approval_check,
-    }).catch((err) => {
-      errors.push(`cadence_advance(${row.id}): ${errMsg(err)}`);
-      console.error('CRM cadence advancement failed', { orgId, runId: row.id, error: errMsg(err) });
-      return null;
-    });
-    if (
-      res &&
-      res.outcome !== 'noop' &&
-      res.outcome !== 'awaiting_approval' &&
-      res.outcome !== 'deferred_mailbox_unhealthy'
-    ) {
-      cadencesAdvanced += 1;
-    } else if (hasBacklog(row)) {
-      stalled.push(row);
+  if (mailboxSweepFailed) {
+    // Fail-closed: never advance automated outreach when the org's mailbox sweep could not run.
+    if (batch.length > 0) {
+      errors.push(`cadence_advance_skipped: deferred ${batch.length} due cadence(s) because mailbox_sync_sweep failed`);
+    }
+  } else {
+    for (const row of batch) {
+      const res = await advanceRepCadenceStep(deps, sysActor, row.id, {
+        scheduled: true,
+        approvalCheckOnly: row.approval_check,
+        ...(failedMailboxIds.size > 0 ? { blockedMailboxIds: failedMailboxIds } : {}),
+      }).catch((err) => {
+        errors.push(`cadence_advance(${row.id}): ${errMsg(err)}`);
+        console.error('CRM cadence advancement failed', { orgId, runId: row.id, error: errMsg(err) });
+        return null;
+      });
+      if (
+        res &&
+        res.outcome !== 'noop' &&
+        res.outcome !== 'awaiting_approval' &&
+        res.outcome !== 'deferred_mailbox_unhealthy'
+      ) {
+        cadencesAdvanced += 1;
+      } else if (hasBacklog(row)) {
+        stalled.push(row);
+      }
     }
   }
 

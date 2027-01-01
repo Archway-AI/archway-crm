@@ -7532,12 +7532,20 @@ export function createCrmApp(cfg: CrmApiConfig) {
       }),
       phase2.getPortalBranding(verified.orgId),
     ]);
+    const availabilityStatus =
+      externalBusy.availability_status === 'verified'
+        ? 'verified'
+        : externalBusy.availability_status === 'local_only' && availability.working_hours_only
+          ? 'local_only'
+          : 'unavailable';
     return c.json({
       ok: true,
       ...availability,
       branding,
+      availability_status: availabilityStatus,
       external_calendar_synced: externalBusy.synced,
       external_calendar_provider: externalBusy.provider,
+      ...(externalBusy.error ? { external_calendar_error: externalBusy.error } : {}),
       booking_meta: {
         slug: typeof portal.slug === 'string' ? portal.slug : 'discovery_call',
         eyebrow:
@@ -7602,7 +7610,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
             fromDate: new Date(startMs - 2 * 3_600_000),
             daysAhead: 1,
           })
-        : { synced: false, provider: null, busy: [] };
+        : { availability_status: 'local_only' as const, synced: false, provider: null, busy: [], error: null };
+
+    if (externalBusy.availability_status === 'unavailable') {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'CALENDAR_AVAILABILITY_UNAVAILABLE',
+            message:
+              'External calendar availability could not be verified right now. Please try booking again shortly.',
+            retryable: true,
+            details: {
+              availability_status: 'unavailable',
+              provider: externalBusy.provider,
+            },
+          },
+        },
+        503,
+      );
+    }
 
     const out = await phase2.createPublicBooking(verified.orgId, verified.tokenSha256, parsed, {
       externalBusy: externalBusy.busy,
@@ -7615,6 +7642,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         booking: out.booking,
         personId: out.personId,
         companyId: out.companyId,
+        availability_status: externalBusy.availability_status,
         cadences_paused: dispatched.cadencesPaused,
         calendar_event: dispatched.calendarEvent,
         delivery_pending: dispatched.deliveryPending,

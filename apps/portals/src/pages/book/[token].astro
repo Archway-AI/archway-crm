@@ -1,5 +1,5 @@
 ---
-import { bookingAvailability } from '../../lib/buyer-states';
+import { bookingAvailability, bookingSubmitOutcome } from '../../lib/buyer-states';
 import { buyerError } from '../../lib/buyer-errors';
 import { sampleBrand } from '../../lib/portal-client';
 import PortalLayout from '../../layouts/PortalLayout.astro';
@@ -93,6 +93,7 @@ if (sample) {
     const data = (await res.json()) as {
       ok?: boolean;
       branding?: PublicPortalBranding | null;
+      availability_status?: 'verified' | 'local_only' | 'unavailable';
       working_hours_only?: boolean;
       external_calendar_synced?: boolean;
       external_calendar_provider?: string | null;
@@ -148,15 +149,16 @@ if (form && form.get('intent') !== 'check-times' && availability.kind === 'ready
         calendar_event?: { meetingLink?: string | null; htmlLink?: string | null } | null;
         error?: { code?: string; message?: string };
       };
-      if (res.ok && data.ok) {
+      const outcome = bookingSubmitOutcome(res.status, data);
+      if (outcome === 'booked') {
         booked = {
           slot: selectedSlot,
           calendarLink: httpsLink(data.calendar_event?.htmlLink),
           meetingLink: httpsLink(data.calendar_event?.meetingLink),
         };
-      } else if (isExpired(data.error?.code)) {
+      } else if (outcome === 'expired') {
         availability = { kind: 'expired' };
-      } else if (res.status === 409) {
+      } else if (outcome === 'slot_taken') {
         slotChanged = true;
         selectedSlot = undefined;
         let remaining = slots.filter(slot => slot.start_at !== selectedTime);
@@ -173,7 +175,11 @@ if (form && form.get('intent') !== 'check-times' && availability.kind === 'ready
         }
         slots = remaining;
         availability = { kind: 'ready', slots };
-      } else if (res.status >= 500 || res.ok) {
+      } else if (outcome === 'calendar_unavailable') {
+        selectedSlot = undefined;
+        slots = [];
+        availability = { kind: 'unavailable' };
+      } else if (outcome === 'unconfirmed') {
         unconfirmed = true;
       } else {
         errorMsg = data.error?.code === 'INVALID_REQUEST'
