@@ -245,21 +245,484 @@ export async function runCli(argv: string[]): Promise<number> {
       return 2;
     }
     const orgId = typeof flags.org === 'string' ? flags.org : (process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo');
-    const packSlug = typeof flags.pack === 'string' ? flags.pack : 'b2b-wholesale-commerce';
+    const packSlug = typeof flags.pack === 'string' ? flags.pack : 'b2b-core';
     const portalSecret = resolveSeedPortalSecret(flags);
 
-    const SEED_DEAL_NS_TITLE = 'Northstar Q1 Regional Wholesale Rollout';
-    const SEED_DEAL_PC_TITLE = 'Pacific Craft 2027 Annual Private Label Renewal';
-    const SEED_QUOTE_TITLE = 'Northstar Q1 Wholesale Rollout — Net-30 Tier';
-    const SEED_TASK_NS_TITLE = 'Confirm Q1 cold-chain delivery window with Maya Chen';
-    const SEED_TASK_PC_TITLE = 'Share revised Net-30 tier schedule for Pacific Craft renewal';
-    const SEED_ACT_CALL_SUMMARY = 'Discovery call with Maya Chen — confirmed 20-pallet Q1 rollout and Net-30 terms';
-    const SEED_ACT_AGENT_SUMMARY =
-      'Drafted Quote v1 ($48,000) with 5.0% pallet discount — queued for Action Ledger approval';
-    const SEED_ACT_FLOW_SUMMARY = 'Flagged Pacific Craft renewal (19d in Quote & Terms, 10d SLA threshold)';
+    interface SeedCustomRecord {
+      refId: string;
+      object: string;
+      uniqueField: string;
+      uniqueValue: string;
+      data: Record<string, unknown>;
+    }
+    interface SeedDealSpec {
+      refId: string;
+      title: string;
+      pipelineSlug: string;
+      stageSlug: string;
+      amountCents: number;
+      probabilityBps: number;
+      closeDate: string;
+      companyRef: string;
+      personRef: string;
+      rottingAgeDays?: number;
+    }
+    interface SeedProfile {
+      pipelineSlug: string;
+      formSlug: string;
+      companies: Array<{ refId: string; data: Record<string, unknown> }>;
+      people: Array<{ refId: string; data: Record<string, unknown> }>;
+      customRecords: SeedCustomRecord[];
+      deals: [SeedDealSpec, SeedDealSpec, ...SeedDealSpec[]];
+      primaryCompanyRef: string;
+      primaryPersonRef: string;
+      quote: {
+        title: string;
+        recipientEmail: string;
+        lineItems: Array<{
+          name: string;
+          sku: string;
+          quantity: number;
+          unit_price_cents: number;
+          discount_bps?: number;
+        }>;
+      };
+      task1Title: string;
+      task2Title: string;
+      callSummary: string;
+      callBody: string;
+      agentSummary: string;
+      flowSummary: string;
+    }
 
     const packPath = fileURLToPath(new URL(`../../../packs/${packSlug}.crm.json`, import.meta.url));
     const pack = JSON.parse(readFileSync(packPath, 'utf8'));
+
+    const buildSeedProfile = (slug: string): SeedProfile => {
+      if (slug === 'b2b-wholesale-commerce') {
+        return {
+          pipelineSlug: 'wholesale',
+          formSlug: 'wholesale_application',
+          primaryCompanyRef: 'northstar',
+          primaryPersonRef: 'maya',
+          companies: [
+            {
+              refId: 'northstar',
+              data: {
+                name: 'Northstar Roasters',
+                domain_norm: 'northstarroasters.com',
+                industry: 'Specialty Beverage',
+                arr_cents: 42_000_000,
+                owner_id: 'alice',
+              },
+            },
+            {
+              refId: 'pacific',
+              data: {
+                name: 'Pacific Craft Grocers',
+                domain_norm: 'pacificcraft.co',
+                industry: 'Regional Retail',
+                arr_cents: 115_000_000,
+                lifecycle_stage: 'customer',
+                owner_id: 'alice',
+              },
+            },
+          ],
+          people: [
+            {
+              refId: 'maya',
+              data: {
+                first_name: 'Maya',
+                last_name: 'Chen',
+                primary_email_norm: 'maya@northstarroasters.com',
+                title: 'VP of Wholesale Buying',
+                company_id: '@northstar.id',
+                relationship_score: 86,
+              },
+            },
+            {
+              refId: 'devon',
+              data: {
+                first_name: 'Devon',
+                last_name: 'Patel',
+                primary_email_norm: 'devon@pacificcraft.co',
+                title: 'Director of Merchandising',
+                company_id: '@pacific.id',
+                relationship_score: 74,
+              },
+            },
+          ],
+          customRecords: [],
+          deals: [
+            {
+              refId: 'deal_primary',
+              title: 'Northstar Q1 Regional Wholesale Rollout',
+              pipelineSlug: 'wholesale',
+              stageSlug: 'proposal',
+              amountCents: 4_800_000,
+              probabilityBps: 6000,
+              closeDate: '2027-01-30',
+              companyRef: 'northstar',
+              personRef: 'maya',
+            },
+            {
+              refId: 'deal_secondary',
+              title: 'Pacific Craft 2027 Annual Private Label Renewal',
+              pipelineSlug: 'wholesale',
+              stageSlug: 'proposal',
+              amountCents: 12_500_000,
+              probabilityBps: 8000,
+              closeDate: '2027-01-15',
+              companyRef: 'pacific',
+              personRef: 'devon',
+              rottingAgeDays: 19,
+            },
+          ],
+          quote: {
+            title: 'Northstar Q1 Wholesale Rollout — Net-30 Tier',
+            recipientEmail: 'maya@northstarroasters.com',
+            lineItems: [
+              {
+                name: 'Single-Origin Wholesale Pallet (Case x48)',
+                sku: 'SKU-ROAST-48',
+                quantity: 20,
+                unit_price_cents: 220_000,
+                discount_bps: 500,
+              },
+              {
+                name: 'Cold Chain Regional Delivery & Merchandising Kit',
+                sku: 'SKU-LOG-01',
+                quantity: 1,
+                unit_price_cents: 620_000,
+              },
+            ],
+          },
+          task1Title: 'Confirm Q1 cold-chain delivery window with Maya Chen',
+          task2Title: 'Share revised Net-30 tier schedule for Pacific Craft renewal',
+          callSummary: 'Discovery call with Maya Chen — confirmed 20-pallet Q1 rollout and Net-30 terms',
+          callBody:
+            'Maya approved sample roast profile across 14 regional stores; requested finalized quote PDF for procurement sign-off.',
+          agentSummary:
+            'Drafted Quote v1 ($48,000) with 5.0% pallet discount — queued for Action Ledger approval',
+          flowSummary: 'Flagged Pacific Craft renewal (19d in Quote & Terms, 10d SLA threshold)',
+        };
+      }
+
+      if (slug === 'agency-partnerships') {
+        return {
+          pipelineSlug: 'partnerships',
+          formSlug: 'partner_inquiry',
+          primaryCompanyRef: 'brightline',
+          primaryPersonRef: 'maya',
+          companies: [
+            {
+              refId: 'brightline',
+              data: {
+                name: 'Brightline Digital Studio',
+                domain_norm: 'brightlinestudio.co',
+                industry: 'Brand & Digital Agency',
+                arr_cents: 36_000_000,
+                owner_id: 'alice',
+              },
+            },
+            {
+              refId: 'northwind',
+              data: {
+                name: 'Northwind Media Group',
+                domain_norm: 'northwindmedia.io',
+                industry: 'Creator Network',
+                arr_cents: 84_000_000,
+                lifecycle_stage: 'customer',
+                owner_id: 'alice',
+              },
+            },
+          ],
+          people: [
+            {
+              refId: 'maya',
+              data: {
+                first_name: 'Maya',
+                last_name: 'Chen',
+                primary_email_norm: 'maya@brightlinestudio.co',
+                title: 'Managing Partner',
+                company_id: '@brightline.id',
+                relationship_score: 84,
+              },
+            },
+            {
+              refId: 'devon',
+              data: {
+                first_name: 'Devon',
+                last_name: 'Patel',
+                primary_email_norm: 'devon@northwindmedia.io',
+                title: 'Head of Partnerships',
+                company_id: '@northwind.id',
+                relationship_score: 76,
+              },
+            },
+          ],
+          customRecords: [
+            {
+              refId: 'retainer_1',
+              object: 'retainer',
+              uniqueField: 'retainer_code',
+              uniqueValue: 'RET-2027-001',
+              data: {
+                display_name: 'RET-2027-001 · Northwind Media Retainer',
+                retainer_code: 'RET-2027-001',
+                monthly_fee_cents: 1_500_000,
+                renewal_date: '2027-03-01T00:00:00.000Z',
+                health: 'green',
+                owner_id: 'alice',
+              },
+            },
+          ],
+          deals: [
+            {
+              refId: 'deal_primary',
+              title: 'Brightline Q1 Brand & Web Retainer',
+              pipelineSlug: 'partnerships',
+              stageSlug: 'proposal',
+              amountCents: 4_800_000,
+              probabilityBps: 7500,
+              closeDate: '2027-01-30',
+              companyRef: 'brightline',
+              personRef: 'maya',
+            },
+            {
+              refId: 'deal_secondary',
+              title: 'Northwind 2027 Creator Campaign Renewal',
+              pipelineSlug: 'partnerships',
+              stageSlug: 'scoping',
+              amountCents: 9_600_000,
+              probabilityBps: 5000,
+              closeDate: '2027-02-15',
+              companyRef: 'northwind',
+              personRef: 'devon',
+              rottingAgeDays: 19,
+            },
+          ],
+          quote: {
+            title: 'Brightline Q1 Retainer — Quarterly Statement of Work',
+            recipientEmail: 'maya@brightlinestudio.co',
+            lineItems: [
+              {
+                name: 'Dedicated Product & Brand Design Retainer (Monthly)',
+                sku: 'SKU-RET-MO',
+                quantity: 3,
+                unit_price_cents: 1_400_000,
+              },
+              {
+                name: 'Launch Analytics & Attribution Setup',
+                sku: 'SKU-ANL-01',
+                quantity: 1,
+                unit_price_cents: 600_000,
+              },
+            ],
+          },
+          task1Title: 'Confirm Q1 creative milestone schedule with Maya Chen',
+          task2Title: 'Share updated creator roster and deliverables with Devon Patel',
+          callSummary: 'Scoping call with Maya Chen — aligned on 3-month design retainer and launch dates',
+          callBody: 'Maya approved the Q1 sprint plan and requested a formal statement of work for sign-off.',
+          agentSummary: 'Drafted Quote v1 ($48,000) for Brightline retainer — queued for Action Ledger approval',
+          flowSummary: 'Flagged Northwind renewal (19d in Scoping, 14d SLA threshold)',
+        };
+      }
+
+      const defaultPipeline = Array.isArray(pack?.resources?.pipelines)
+        ? (pack.resources.pipelines.find((p: { is_default?: boolean }) => p.is_default) ?? pack.resources.pipelines[0])
+        : null;
+      const pipelineSlug = typeof defaultPipeline?.slug === 'string' ? defaultPipeline.slug : 'sales';
+      const openStages = Array.isArray(defaultPipeline?.stages)
+        ? (defaultPipeline.stages as Array<{ slug: string; stage_category?: string }>).filter(
+            (s) => (s.stage_category ?? 'open') === 'open',
+          )
+        : [];
+      const pickStage = (preferred: string, fallbackIndex: number) =>
+        openStages.find((s) => s.slug === preferred)?.slug ??
+        openStages[Math.min(fallbackIndex, Math.max(0, openStages.length - 1))]?.slug ??
+        preferred;
+      const hasSubscriptionObject =
+        Array.isArray(pack?.resources?.objects) &&
+        pack.resources.objects.some((o: { slug?: string }) => o.slug === 'subscription');
+
+      return {
+        pipelineSlug,
+        formSlug: 'saas_demo_request',
+        primaryCompanyRef: 'acme',
+        primaryPersonRef: 'maya',
+        companies: [
+          {
+            refId: 'acme',
+            data: {
+              name: 'Acme Cloud Systems',
+              domain_norm: 'acmecloud.io',
+              industry: 'B2B SaaS',
+              arr_cents: 48_000_000,
+              owner_id: 'alice',
+            },
+          },
+          {
+            refId: 'meridian',
+            data: {
+              name: 'Meridian Data Labs',
+              domain_norm: 'meridiandata.dev',
+              industry: 'Developer Infrastructure',
+              arr_cents: 120_000_000,
+              lifecycle_stage: 'customer',
+              owner_id: 'alice',
+            },
+          },
+          {
+            refId: 'veridian',
+            data: {
+              name: 'Veridian Analytics',
+              domain_norm: 'veridian.ai',
+              industry: 'Cloud Analytics',
+              arr_cents: 64_000_000,
+              lifecycle_stage: 'prospect',
+              owner_id: 'marcus',
+            },
+          },
+        ],
+        people: [
+          {
+            refId: 'maya',
+            data: {
+              first_name: 'Maya',
+              last_name: 'Chen',
+              primary_email_norm: 'maya@acmecloud.io',
+              title: 'VP of Revenue Operations',
+              company_id: '@acme.id',
+              relationship_score: 86,
+            },
+          },
+          {
+            refId: 'devon',
+            data: {
+              first_name: 'Devon',
+              last_name: 'Patel',
+              primary_email_norm: 'devon@meridiandata.dev',
+              title: 'VP of Engineering',
+              company_id: '@meridian.id',
+              relationship_score: 74,
+            },
+          },
+          {
+            refId: 'elena',
+            data: {
+              first_name: 'Elena',
+              last_name: 'Kovacs',
+              primary_email_norm: 'elena@veridian.ai',
+              title: 'Head of Platform',
+              company_id: '@veridian.id',
+              relationship_score: 62,
+            },
+          },
+        ],
+        customRecords: hasSubscriptionObject
+          ? [
+              {
+                refId: 'sub_meridian',
+                object: 'subscription',
+                uniqueField: 'subscription_code',
+                uniqueValue: 'SUB-2027-001',
+                data: {
+                  display_name: 'SUB-2027-001 · Meridian Data Labs Enterprise',
+                  subscription_code: 'SUB-2027-001',
+                  plan_tier: 'enterprise',
+                  mrr_cents: 1_000_000,
+                  seats: 120,
+                  renewal_date: '2027-01-15T00:00:00.000Z',
+                  is_active: true,
+                  owner_id: 'alice',
+                },
+              },
+              {
+                refId: 'sub_acme',
+                object: 'subscription',
+                uniqueField: 'subscription_code',
+                uniqueValue: 'SUB-2027-002',
+                data: {
+                  display_name: 'SUB-2027-002 · Acme Cloud Systems Growth Pilot',
+                  subscription_code: 'SUB-2027-002',
+                  plan_tier: 'growth',
+                  mrr_cents: 400_000,
+                  seats: 40,
+                  renewal_date: '2027-03-01T00:00:00.000Z',
+                  is_active: true,
+                  owner_id: 'alice',
+                },
+              },
+            ]
+          : [],
+        deals: [
+          {
+            refId: 'deal_primary',
+            title: 'Acme Cloud Annual Enterprise Platform',
+            pipelineSlug,
+            stageSlug: pickStage('proposal', 2),
+            amountCents: 4_800_000,
+            probabilityBps: 6000,
+            closeDate: '2027-01-30',
+            companyRef: 'acme',
+            personRef: 'maya',
+          },
+          {
+            refId: 'deal_secondary',
+            title: 'Meridian Data 2027 Annual Seat Expansion',
+            pipelineSlug,
+            stageSlug: pickStage('negotiation', 3),
+            amountCents: 12_500_000,
+            probabilityBps: 8000,
+            closeDate: '2027-01-15',
+            companyRef: 'meridian',
+            personRef: 'devon',
+            rottingAgeDays: 19,
+          },
+          {
+            refId: 'deal_discovery',
+            title: 'Veridian Analytics Team Rollout',
+            pipelineSlug,
+            stageSlug: pickStage('discovery', 1),
+            amountCents: 3_200_000,
+            probabilityBps: 3000,
+            closeDate: '2027-02-20',
+            companyRef: 'veridian',
+            personRef: 'elena',
+          },
+        ],
+        quote: {
+          title: 'Acme Cloud Annual Enterprise Platform — Annual SaaS Plan',
+          recipientEmail: 'maya@acmecloud.io',
+          lineItems: [
+            {
+              name: 'Archway Enterprise Workspace (Annual Seat)',
+              sku: 'SKU-ENT-SEAT',
+              quantity: 40,
+              unit_price_cents: 100_000,
+              discount_bps: 500,
+            },
+            {
+              name: 'Dedicated Onboarding & SSO Configuration',
+              sku: 'SKU-ONB-01',
+              quantity: 1,
+              unit_price_cents: 1_000_000,
+            },
+          ],
+        },
+        task1Title: 'Confirm security review and procurement sign-off with Maya Chen',
+        task2Title: 'Share revised multi-year seat expansion schedule with Devon Patel',
+        callSummary: 'Discovery call with Maya Chen — confirmed 40-seat Q1 rollout and SSO requirements',
+        callBody:
+          'Maya approved the enterprise security architecture and requested a finalized annual order form for procurement sign-off.',
+        agentSummary:
+          'Drafted Quote v1 ($48,000) with 5.0% annual seat discount — queued for Action Ledger approval',
+        flowSummary: 'Flagged Meridian Data seat expansion (19d in Negotiation, 7d SLA threshold)',
+      };
+    };
+
+    const profile = buildSeedProfile(packSlug);
     const pool = createCrmPool(dbUrl);
     try {
       const repo = new CrmRepository(pool);
@@ -274,98 +737,114 @@ export async function runCli(argv: string[]): Promise<number> {
 
       await repo.applyConfigPack(ctx, pack, { dryRun: false });
 
+      const existingCustomCodes =
+        profile.customRecords.length > 0
+          ? await withOrgTx(pool, orgId, async (client) => {
+              const firstCustom = profile.customRecords[0]!;
+              const res = await client.query<{ norm_value: string }>(
+                `SELECT u.norm_value
+                 FROM public.crm_field_unique u
+                 JOIN public.crm_object_definitions o ON o.id = u.object_id
+                 WHERE o.slug = $1 AND u.norm_value = ANY($2::text[])`,
+                [
+                  firstCustom.object,
+                  profile.customRecords.map((r) => r.uniqueValue.trim().toLowerCase()),
+                ],
+              );
+              return new Set(res.rows.map((r) => r.norm_value));
+            })
+          : new Set<string>();
+
       const baseComp = await repo.executeComposite(ctx, {
         rollbackOnFail: true,
         operations: [
-          {
-            refId: 'northstar',
-            op: 'upsert',
+          ...profile.companies.map((c) => ({
+            refId: c.refId,
+            op: 'upsert' as const,
             object: 'company',
             uniqueField: 'domain_norm',
-            data: { name: 'Northstar Roasters', domain_norm: 'northstarroasters.com', industry: 'Specialty Beverage', arr_cents: 42_000_000, owner_id: 'alice' },
-          },
-          {
-            refId: 'pacific',
-            op: 'upsert',
-            object: 'company',
-            uniqueField: 'domain_norm',
-            data: { name: 'Pacific Craft Grocers', domain_norm: 'pacificcraft.co', industry: 'Regional Retail', arr_cents: 115_000_000, lifecycle_stage: 'customer', owner_id: 'alice' },
-          },
-          {
-            refId: 'maya',
-            op: 'upsert',
+            data: c.data,
+          })),
+          ...profile.people.map((p) => ({
+            refId: p.refId,
+            op: 'upsert' as const,
             object: 'person',
             uniqueField: 'primary_email_norm',
-            data: { first_name: 'Maya', last_name: 'Chen', primary_email_norm: 'maya@northstarroasters.com', title: 'VP of Wholesale Buying', company_id: '@northstar.id', relationship_score: 86 },
-          },
-          {
-            refId: 'devon',
-            op: 'upsert',
-            object: 'person',
-            uniqueField: 'primary_email_norm',
-            data: { first_name: 'Devon', last_name: 'Patel', primary_email_norm: 'devon@pacificcraft.co', title: 'Director of Merchandising', company_id: '@pacific.id', relationship_score: 74 },
-          },
+            data: p.data,
+          })),
+          ...profile.customRecords.map((r) => ({
+            refId: r.refId,
+            op: 'upsert' as const,
+            object: r.object,
+            uniqueField: r.uniqueField,
+            data: r.data,
+          })),
         ],
       });
 
-      const northstarId = String(baseComp.results.northstar!.id);
-      const pacificId = String(baseComp.results.pacific!.id);
-      const mayaId = String(baseComp.results.maya!.id);
-      const devonId = String(baseComp.results.devon!.id);
+      const primaryCompanyId = String(baseComp.results[profile.primaryCompanyRef]!.id);
+      const primaryPersonId = String(baseComp.results[profile.primaryPersonRef]!.id);
+      const customRecordsCreated = profile.customRecords.filter(
+        (r) => !existingCustomCodes.has(r.uniqueValue.trim().toLowerCase()),
+      ).length;
+
+      const dealTitles = profile.deals.map((d) => d.title);
+      const primaryDealSpec = profile.deals[0];
+      const secondaryDealSpec = profile.deals[1];
 
       const existing = await withOrgTx(pool, orgId, async (client) => {
         const dealsRes = await client.query<{ id: string; title: string }>(
           `SELECT id, title FROM public.crm_deals
            WHERE title = ANY($1::text[]) AND archived_at IS NULL
            ORDER BY created_at ASC`,
-          [[SEED_DEAL_NS_TITLE, SEED_DEAL_PC_TITLE]],
+          [dealTitles],
         );
         const dealsByTitle = new Map<string, string>();
         for (const row of dealsRes.rows) {
           if (!dealsByTitle.has(row.title)) dealsByTitle.set(row.title, String(row.id));
         }
 
-        const dealNsExisting = dealsByTitle.get(SEED_DEAL_NS_TITLE) ?? null;
-        const dealPcExisting = dealsByTitle.get(SEED_DEAL_PC_TITLE) ?? null;
+        const primaryDealExisting = dealsByTitle.get(primaryDealSpec.title) ?? null;
 
         const [linkRes, quoteRes, tasksRes, actsRes, tokensRes] = await Promise.all([
-          dealNsExisting
+          primaryDealExisting
             ? client.query<{ id: string }>(
                 `SELECT id FROM public.crm_record_links
                  WHERE relation_slug = 'deal_buying_committee'
                    AND source_record_id = $1 AND target_record_id = $2
                  LIMIT 1`,
-                [dealNsExisting, mayaId],
+                [primaryDealExisting, primaryPersonId],
               )
             : Promise.resolve({ rows: [] as Array<{ id: string }> }),
-          dealNsExisting
+          primaryDealExisting
             ? client.query<{ id: string }>(
                 `SELECT id FROM public.crm_quotes
                  WHERE deal_id = $1 AND title = $2
                  ORDER BY version_num ASC LIMIT 1`,
-                [dealNsExisting, SEED_QUOTE_TITLE],
+                [primaryDealExisting, profile.quote.title],
               )
             : Promise.resolve({ rows: [] as Array<{ id: string }> }),
           client.query<{ title: string }>(
             `SELECT title FROM public.crm_tasks WHERE title = ANY($1::text[])`,
-            [[SEED_TASK_NS_TITLE, SEED_TASK_PC_TITLE]],
+            [[profile.task1Title, profile.task2Title]],
           ),
           client.query<{ summary: string }>(
             `SELECT summary FROM public.crm_activities WHERE summary = ANY($1::text[])`,
-            [[SEED_ACT_CALL_SUMMARY, SEED_ACT_AGENT_SUMMARY, SEED_ACT_FLOW_SUMMARY]],
+            [[profile.callSummary, profile.agentSummary, profile.flowSummary]],
           ),
           client.query<{ id: string; kind: string; slug: string | null; target_record_id: string | null }>(
             `SELECT id, kind, slug, target_record_id FROM public.crm_portal_tokens
              WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
                AND (kind = 'quote_room' OR slug = ANY($1::text[]))`,
-            [['wholesale_application', 'alice_discovery']],
+            [[profile.formSlug, 'alice_discovery']],
           ),
         ]);
 
         return {
-          dealNsId: dealNsExisting,
-          dealPcId: dealPcExisting,
-          hasDealNsLink: linkRes.rows.length > 0,
+          dealsByTitle,
+          primaryDealId: primaryDealExisting,
+          secondaryDealId: dealsByTitle.get(secondaryDealSpec.title) ?? null,
+          hasPrimaryDealLink: linkRes.rows.length > 0,
           quoteId: quoteRes.rows[0] ? String(quoteRes.rows[0].id) : null,
           taskTitles: new Set(tasksRes.rows.map((r) => r.title)),
           activitySummaries: new Set(actsRes.rows.map((r) => r.summary)),
@@ -373,60 +852,44 @@ export async function runCli(argv: string[]): Promise<number> {
         };
       });
 
-      let dealNsId = existing.dealNsId;
-      let dealPcId = existing.dealPcId;
+      let primaryDealId = existing.primaryDealId;
+      let secondaryDealId = existing.secondaryDealId;
       let dealsCreated = 0;
       const missingOps: Array<
         | { refId: string; op: 'create'; object: 'deal'; data: Record<string, unknown> }
         | { refId: string; op: 'link'; data: Record<string, unknown> }
       > = [];
 
-      if (!dealNsId) {
-        missingOps.push({
-          refId: 'deal_ns',
-          op: 'create',
-          object: 'deal',
-          data: {
-            title: SEED_DEAL_NS_TITLE,
-            pipeline_slug: 'wholesale',
-            stage_slug: 'proposal',
-            amount_cents: 4_800_000,
-            probability_bps: 6000,
-            close_date: '2027-01-30',
-            company_id: northstarId,
-            primary_person_id: mayaId,
-          },
-        });
-        dealsCreated += 1;
+      for (const spec of profile.deals) {
+        if (!existing.dealsByTitle.has(spec.title)) {
+          missingOps.push({
+            refId: spec.refId,
+            op: 'create',
+            object: 'deal',
+            data: {
+              title: spec.title,
+              pipeline_slug: spec.pipelineSlug,
+              stage_slug: spec.stageSlug,
+              amount_cents: spec.amountCents,
+              probability_bps: spec.probabilityBps,
+              close_date: spec.closeDate,
+              company_id: String(baseComp.results[spec.companyRef]!.id),
+              primary_person_id: String(baseComp.results[spec.personRef]!.id),
+            },
+          });
+          dealsCreated += 1;
+        }
       }
-      if (!dealPcId) {
+      if (!existing.hasPrimaryDealLink) {
         missingOps.push({
-          refId: 'deal_pc',
-          op: 'create',
-          object: 'deal',
-          data: {
-            title: SEED_DEAL_PC_TITLE,
-            pipeline_slug: 'wholesale',
-            stage_slug: 'proposal',
-            amount_cents: 12_500_000,
-            probability_bps: 8000,
-            close_date: '2027-01-15',
-            company_id: pacificId,
-            primary_person_id: devonId,
-          },
-        });
-        dealsCreated += 1;
-      }
-      if (!existing.hasDealNsLink) {
-        missingOps.push({
-          refId: 'link_ns',
+          refId: 'link_primary',
           op: 'link',
           data: {
             relation_slug: 'deal_buying_committee',
             source_object_slug: 'deal',
-            source_record_id: dealNsId ?? '@deal_ns.id',
+            source_record_id: primaryDealId ?? `@${primaryDealSpec.refId}.id`,
             target_object_slug: 'person',
-            target_record_id: mayaId,
+            target_record_id: primaryPersonId,
             role: 'champion',
           },
         });
@@ -437,15 +900,16 @@ export async function runCli(argv: string[]): Promise<number> {
           rollbackOnFail: true,
           operations: missingOps,
         });
-        if (!dealNsId && dealComp.results.deal_ns?.id) {
-          dealNsId = String(dealComp.results.deal_ns.id);
+        if (!primaryDealId && dealComp.results[primaryDealSpec.refId]?.id) {
+          primaryDealId = String(dealComp.results[primaryDealSpec.refId]!.id);
         }
-        if (!dealPcId && dealComp.results.deal_pc?.id) {
-          dealPcId = String(dealComp.results.deal_pc.id);
+        if (!secondaryDealId && dealComp.results[secondaryDealSpec.refId]?.id) {
+          secondaryDealId = String(dealComp.results[secondaryDealSpec.refId]!.id);
+          const rottingAgeDays = secondaryDealSpec.rottingAgeDays ?? 19;
           await withOrgTx(pool, orgId, async (client) => {
             await client.query(
-              `UPDATE public.crm_deals SET stage_entered_at = now() - interval '19 days' WHERE id = $1`,
-              [dealPcId],
+              `UPDATE public.crm_deals SET stage_entered_at = now() - make_interval(days => $2) WHERE id = $1`,
+              [secondaryDealId, rottingAgeDays],
             );
           });
         }
@@ -454,68 +918,65 @@ export async function runCli(argv: string[]): Promise<number> {
       let quoteId = existing.quoteId;
       let quotesCreated = 0;
       if (!quoteId) {
-        const quote = await repo.createQuote(ctx, dealNsId!, {
-          title: SEED_QUOTE_TITLE,
+        const quote = await repo.createQuote(ctx, primaryDealId!, {
+          title: profile.quote.title,
           currency: 'USD',
-          recipient_email: 'maya@northstarroasters.com',
-          line_items: [
-            { name: 'Single-Origin Wholesale Pallet (Case x48)', sku: 'SKU-ROAST-48', quantity: 20, unit_price_cents: 220_000, discount_bps: 500 },
-            { name: 'Cold Chain Regional Delivery & Merchandising Kit', sku: 'SKU-LOG-01', quantity: 1, unit_price_cents: 620_000 },
-          ],
+          recipient_email: profile.quote.recipientEmail,
+          line_items: profile.quote.lineItems,
         });
         quoteId = String(quote.quote.id);
         quotesCreated = 1;
       }
 
-      if (!existing.taskTitles.has(SEED_TASK_NS_TITLE)) {
+      if (!existing.taskTitles.has(profile.task1Title)) {
         await repo.createTask(ctx, {
           object_slug: 'deal',
-          record_id: dealNsId!,
-          title: SEED_TASK_NS_TITLE,
+          record_id: primaryDealId!,
+          title: profile.task1Title,
           priority: 'high',
           assignee_id: 'alice',
           due_at: new Date(Date.now() + 2 * 86_400_000).toISOString(),
         });
       }
-      if (!existing.taskTitles.has(SEED_TASK_PC_TITLE)) {
+      if (!existing.taskTitles.has(profile.task2Title)) {
         await repo.createTask(ctx, {
           object_slug: 'deal',
-          record_id: dealPcId!,
-          title: SEED_TASK_PC_TITLE,
+          record_id: secondaryDealId!,
+          title: profile.task2Title,
           priority: 'normal',
           assignee_id: 'alice',
           due_at: new Date(Date.now() + 4 * 86_400_000).toISOString(),
         });
       }
 
-      if (!existing.activitySummaries.has(SEED_ACT_CALL_SUMMARY)) {
+      if (!existing.activitySummaries.has(profile.callSummary)) {
         await repo.createActivity(ctx, {
           object_slug: 'company',
-          record_id: northstarId,
+          record_id: primaryCompanyId,
           kind: 'call',
-          summary: SEED_ACT_CALL_SUMMARY,
-          body_text: 'Maya approved sample roast profile across 14 regional stores; requested finalized quote PDF for procurement sign-off.',
+          summary: profile.callSummary,
+          body_text: profile.callBody,
         });
       }
-      if (!existing.activitySummaries.has(SEED_ACT_AGENT_SUMMARY)) {
+      if (!existing.activitySummaries.has(profile.agentSummary)) {
         await repo.createActivity(
           { ...ctx, actorKind: 'agent', actorId: 'revenue-agent', sourceKind: 'agent' },
           {
             object_slug: 'deal',
-            record_id: dealNsId!,
+            record_id: primaryDealId!,
             kind: 'note',
-            summary: SEED_ACT_AGENT_SUMMARY,
+            summary: profile.agentSummary,
           },
         );
       }
-      if (!existing.activitySummaries.has(SEED_ACT_FLOW_SUMMARY)) {
+      if (!existing.activitySummaries.has(profile.flowSummary)) {
         await repo.createActivity(
           { ...ctx, actorKind: 'flow', actorId: 'rotting-deal-sweep', sourceKind: 'flow' },
           {
             object_slug: 'deal',
-            record_id: dealPcId!,
+            record_id: secondaryDealId!,
             kind: 'note',
-            summary: SEED_ACT_FLOW_SUMMARY,
+            summary: profile.flowSummary,
           },
         );
       }
@@ -525,7 +986,7 @@ export async function runCli(argv: string[]): Promise<number> {
         (t) => t.kind === 'quote_room' && String(t.target_record_id ?? '') === quoteId,
       );
       const hasFormToken = existing.portalTokens.some(
-        (t) => t.kind === 'lead_form' && t.slug === 'wholesale_application',
+        (t) => t.kind === 'lead_form' && t.slug === profile.formSlug,
       );
       const hasBookToken = existing.portalTokens.some(
         (t) => t.kind === 'booking_link' && t.slug === 'alice_discovery',
@@ -549,10 +1010,10 @@ export async function runCli(argv: string[]): Promise<number> {
         const fTok = mintSignedPortalToken(orgId, portalSecret);
         await phase2.createPortalToken(ctx, {
           kind: 'lead_form',
-          slug: 'wholesale_application',
+          slug: profile.formSlug,
           tokenSha256: fTok.tokenSha256,
           expiresAt,
-          config: { pipeline_slug: 'wholesale', round_robin_pool: ['alice', 'marcus'] },
+          config: { pipeline_slug: profile.pipelineSlug, round_robin_pool: ['alice', 'marcus'] },
         });
         formPath = `/apply/${fTok.rawToken}`;
       }
@@ -570,24 +1031,34 @@ export async function runCli(argv: string[]): Promise<number> {
         bookPath = `/book/${bTok.rawToken}`;
       }
 
+      const subscriptionsCount = profile.customRecords.filter((r) => r.object === 'subscription').length;
+      const subscriptionsCreated = profile.customRecords.filter(
+        (r) => r.object === 'subscription' && !existingCustomCodes.has(r.uniqueValue.trim().toLowerCase()),
+      ).length;
+
       console.log(
         JSON.stringify(
           {
             ok: true,
             orgId,
             pack: packSlug,
-            idempotent_reused: Boolean(existing.dealNsId && existing.dealPcId && existing.quoteId),
+            idempotent_reused: Boolean(
+              dealsCreated === 0 && quotesCreated === 0 && customRecordsCreated === 0,
+            ),
             seeded: {
-              companies: 2,
-              people: 2,
-              deals: 2,
+              companies: profile.companies.length,
+              people: profile.people.length,
+              deals: profile.deals.length,
+              subscriptions: subscriptionsCount,
               quotes: 1,
               deals_created: dealsCreated,
+              subscriptions_created: subscriptionsCreated,
               quotes_created: quotesCreated,
             },
             portals: {
               quote_room: quoteRoomPath,
-              wholesale_application: formPath,
+              lead_form: formPath,
+              ...(packSlug === 'b2b-wholesale-commerce' ? { wholesale_application: formPath } : {}),
               booking_link: bookPath,
             },
           },
@@ -907,11 +1378,11 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     if (sub === 'evidence') {
-      const quarter = typeof flags.quarter === 'string' && flags.quarter.trim() ? flags.quarter.trim() : '2026-Q4';
+      const quarter = typeof flags.quarter === 'string' && flags.quarter.trim() ? flags.quarter.trim() : undefined;
       const res = await fetch(`${apiUrl}/v1/reports/evidence-drop`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ quarter }),
+        body: JSON.stringify(quarter ? { quarter } : {}),
       });
       const data = await res.json();
       emitFormatted(data, flags);
@@ -1013,7 +1484,7 @@ export async function runCli(argv: string[]): Promise<number> {
       version: '2.5.0',
       commands: [
         'migrate --database-url <adminUrl> --app-password <secret>',
-        'seed --database-url <appUrl> [--org org_demo] [--portal-secret <secret>]',
+        'seed --database-url <appUrl> [--org org_demo] [--pack b2b-core] [--portal-secret <secret>]',
         'import --source salesforce|hubspot|folk|attio --database-url <appUrl> [--companies ... --people ... --deals ...]',
         'validate <pack.json>',
         'plan <pack.json> [--prune]',

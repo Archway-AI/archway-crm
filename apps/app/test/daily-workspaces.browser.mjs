@@ -606,13 +606,13 @@ export async function checkDailyChanges(browser, origin) {
     await directoryReviews(page, origin);
     await refusedListRead(page, origin);
     await reviewImportOptions(page, origin);
-    await check('/directory/wholesale_contract', async () => {
+    await check('/directory/subscription', async () => {
       await button(/^Quick preview/).click();
       await button('Edit').click();
       await page.getByLabel('Open after saving').check();
       let writes = 0;
       let id;
-      await page.route('**/api/crm/objects/wholesale_contract/records/*', route => {
+      await page.route('**/api/crm/objects/subscription/records/*', route => {
         const request = route.request();
         if (request.method() !== 'PATCH') return route.continue();
         writes++;
@@ -620,8 +620,8 @@ export async function checkDailyChanges(browser, origin) {
         return route.fulfill({json:{ok:true,record:{...request.postDataJSON(),id}}});
       });
       await button('Save').click();
-      await page.waitForURL('**/records/wholesale_contract/*');
-      assert.equal(new URL(page.url()).pathname, '/records/wholesale_contract/' + id);
+      await page.waitForURL('**/records/subscription/*');
+      assert.equal(new URL(page.url()).pathname, '/records/subscription/' + id);
       assert.equal(writes, 1);
     });
     await page.setViewportSize({width:390,height:844});
@@ -697,7 +697,7 @@ export async function checkReview(browser, origin, name) {
       await page.goto(origin + '/pipeline');
       await button('New deal').click();
       await button('More record types').click();
-      await button('Wholesale Contract').waitFor();
+      await button('Subscription').waitFor();
       await page.keyboard.press('Escape');
       await page.getByLabel('Open after saving').check();
       const currency = page.getByRole('combobox', {name:'Currency', exact:true});

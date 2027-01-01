@@ -119,6 +119,7 @@ import {
   CrmPhase4Repository,
   CrmRevenueRepository,
   CrmStandaloneAuthRepository,
+  currentFiscalQuarter,
   forecastOutcome,
   CrmV17Repository,
   CrmV20Repository,
@@ -8285,7 +8286,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const quarter =
       typeof body.quarter === 'string' && /^\d{4}-Q[1-4]$/.test(body.quarter.trim())
         ? body.quarter.trim()
-        : '2026-Q4';
+        : currentFiscalQuarter();
     const [originSource, revRaw] = await Promise.all([
       phase2.getGtmOriginBucketSourceData(actor),
       phase2.getRevenueAnalytics(actor).catch(() => null),
@@ -11434,7 +11435,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const quarter =
       typeof body.quarter === 'string' && /^\d{4}-Q[1-4]$/.test(body.quarter.trim())
         ? body.quarter.trim()
-        : '2026-Q4';
+        : currentFiscalQuarter();
     const currency =
       typeof body.currency === 'string' && /^[A-Z]{3}$/.test(body.currency.trim().toUpperCase())
         ? body.currency.trim().toUpperCase()

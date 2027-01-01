@@ -32,6 +32,8 @@ if [[ ! -f "${ENV_FILE}" ]]; then
 POSTGRES_ADMIN_PASSWORD=$(openssl rand -hex 24)
 CRM_APP_PASSWORD=$(openssl rand -hex 24)
 ARCHWAY_CRM_TOKEN=$(openssl rand -hex 24)
+ARCHWAY_CRM_SESSION_SECRET=$(openssl rand -hex 32)
+ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL=0
 CRM_REPLY_SIGNING_SECRET=$(openssl rand -hex 24)
 CRM_PORTAL_SIGNING_SECRET=$(openssl rand -hex 24)
 CRM_COMMERCE_WEBHOOK_SECRET=$(openssl rand -hex 24)
@@ -87,6 +89,7 @@ STOP_ENV_FILE="${CRM_ENV_FILE:-deploy/.env}"
 echo ""
 echo "Archway CRM standalone stack is running."
 echo "  Workspace UI       http://127.0.0.1:3020/today"
+echo "  First-run Sign-in  http://127.0.0.1:3020/sign-in"
 echo "  API Explorer       http://127.0.0.1:4201/v1/docs"
 echo "  OpenAPI 3.1 JSON   http://127.0.0.1:4201/v1/openapi.json"
 echo "  Public Portals     http://127.0.0.1:4321/"

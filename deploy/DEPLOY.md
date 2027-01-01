@@ -4,7 +4,7 @@ Archway CRM runs as a standalone Apache-2.0 self-hosted stack or inside the Arch
 
 ## Option 1. Single-host self-hosted stack
 
-Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), start Postgres 18, run migrations `0001` through `0028` (91 `FORCE ROW LEVEL SECURITY` tables) as `crm_admin` to provision least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`), and seed as `crm_app` when `--seed` is passed. It then starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`. Pass `--profile temporal` to Docker Compose to start the optional local Temporal dev server.
+Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), including `ARCHWAY_CRM_SESSION_SECRET` with `ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL=0`. It starts Postgres 18, runs migrations `0001` through `0029` (93 `FORCE ROW LEVEL SECURITY` tables) as `crm_admin` to provision least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`), and seeds the default `b2b-core` SaaS workspace as `crm_app` when `--seed` is passed. It then starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`. Pass `--profile temporal` to Docker Compose to start the optional local Temporal dev server.
 
 ```sh
 ./deploy/single-host/up.sh --seed
@@ -23,15 +23,22 @@ On a new seeded stack, run `node --env-file=deploy/.env scripts/smoke-standalone
 Local endpoints after boot
 
 - Operator workspace at `http://127.0.0.1:3020/today`
+- First-run admin setup and sign-in at `http://127.0.0.1:3020/sign-in`
 - Interactive OpenAPI 3.1 explorer at `http://127.0.0.1:4201/v1/docs` (aliased at `/docs`)
 - Machine-readable OpenAPI 3.1 JSON at `http://127.0.0.1:4201/v1/openapi.json`
 - Control plane health at `http://127.0.0.1:4201/healthz`
 - Public buyer portals at `http://127.0.0.1:4321/`
 - Temporal UI at `http://127.0.0.1:8233/` (optional, when started with `--profile temporal`)
 
+### Standalone authentication and local approval warrants
+
+Standalone deployments authenticate browser operators without Archway Console. Keep `ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL=0` and set a 32-byte `ARCHWAY_CRM_SESSION_SECRET` (`deploy/single-host/up.sh` generates one automatically). On first visit to `/sign-in` or `/today`, create the initial local admin account; passwords are stored as scrypt hashes in `crm_local_users`, sessions use AES-256-GCM encrypted `HttpOnly` cookies, and SCIM deactivation blocks further sign-ins and active tokens.
+
+When `ARCHWAY_ACTION_LEDGER_URL` is unset, `crm-api` uses `PostgresLocalActionLedger` backed by `crm_local_warrants`. High-risk operations (`closed_won` stage moves, quote sends, and destructive pipeline changes) fail closed until an org admin approves the pending warrant through `/v1/warrants/{actionId}/approve`. Warrants are HMAC-SHA256 signed, single-use, and bound to the target record and input digest.
+
 ### Manual Docker Compose steps
 
-If you manage `.env` externally, set `POSTGRES_ADMIN_PASSWORD`, `CRM_APP_PASSWORD`, `ARCHWAY_CRM_TOKEN`, `CRM_REPLY_SIGNING_SECRET`, `CRM_PORTAL_SIGNING_SECRET`, and `CRM_VAULT_MASTER_KEY`, then run the following commands.
+If you manage `.env` externally, set `POSTGRES_ADMIN_PASSWORD`, `CRM_APP_PASSWORD`, `ARCHWAY_CRM_TOKEN`, `ARCHWAY_CRM_SESSION_SECRET`, `CRM_REPLY_SIGNING_SECRET`, `CRM_PORTAL_SIGNING_SECRET`, and `CRM_VAULT_MASTER_KEY`, then run the following commands.
 
 ```sh
 set -a && . ./deploy/.env && set +a
@@ -53,7 +60,7 @@ Optional AI gateway variables in `deploy/.env` include `CRM_AI_PROVIDER`, `CRM_A
 
 ### 1. Database on Neon Postgres 18
 
-Create a Neon Postgres 18 project and run migrations `sql/0001_init.sql` through `sql/0028_helpdesk_ticket_metadata.sql` (91 tenant-isolated `FORCE RLS` tables plus `pg_trgm`, `tsvector` GIN indexes, and pure SQL `crm_cosine_similarity`) together with `sql/setup-app-role.sql` to create the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`).
+Create a Neon Postgres 18 project and run migrations `sql/0001_init.sql` through `sql/0029_standalone_auth_and_warrants.sql` (93 tenant-isolated `FORCE RLS` tables plus `pg_trgm`, `tsvector` GIN indexes, and pure SQL `crm_cosine_similarity`) together with `sql/setup-app-role.sql` to create the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`).
 
 ```sh
 CRM_APP_PASSWORD=$(openssl rand -hex 24)

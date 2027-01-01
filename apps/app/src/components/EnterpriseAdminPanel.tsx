@@ -1547,7 +1547,7 @@ export function EnterpriseAdminPanel({
           <Card className="crm-identity-card">
             <CardHeader><CardTitle>Company sign-in</CardTitle><CardDescription>One sign-in for your team</CardDescription></CardHeader>
             <p className="crm-help" style={{ margin: '0 0 0.75rem' }}>
-              This panel manages the SAML and OpenID Connect provider directory. Interactive browser OIDC sign-in runs via Archway Console or external reverse-proxy SSO.
+              Built-in standalone email and password sign-in is active at /sign-in. This panel manages the SAML and OpenID Connect provider directory; interactive browser SAML and OIDC SSO runs via Archway Console or external reverse-proxy SSO.
             </p>
             <div className="crm-identity-row">
               <span>Single sign-on<small>{!known.providers ? 'Status unavailable' : ssoProviders.length ? ssoProviders.length + ' configured' : 'Not set up'}. SAML or OpenID Connect.</small></span>

@@ -11,9 +11,22 @@ import { mintSignedPortalToken, verifySignedPortalToken } from '@archwayai/crm-c
 import { resolveApiUrl, resolveSeedPortalSecret, runCli } from '../dist/index.js';
 
 const CLI = fileURLToPath(new URL('../dist/index.js', import.meta.url));
+const CORE_PACK = fileURLToPath(new URL('../../../packs/b2b-core.crm.json', import.meta.url));
 const PACK = fileURLToPath(new URL('../../../packs/b2b-wholesale-commerce.crm.json', import.meta.url));
 
 describe('@archwayai/crm-cli', () => {
+  it('validates and plans b2b-core default SaaS pack with subscription object and active_subscriptions view', () => {
+    const vOut = JSON.parse(execFileSync(process.execPath, [CLI, 'validate', CORE_PACK], { encoding: 'utf8' }));
+    assert.equal(vOut.ok, true);
+    assert.match(vOut.revision, /^cfg_[0-9a-f]{16}$/);
+
+    const pOut = JSON.parse(execFileSync(process.execPath, [CLI, 'plan', CORE_PACK], { encoding: 'utf8' }));
+    assert.equal(pOut.ok, true);
+    assert.equal(pOut.plan.dry_run, true);
+    assert.ok(pOut.plan.changes.some((c) => c.resourceType === 'objects' && c.slug === 'subscription'));
+    assert.ok(pOut.plan.changes.some((c) => c.resourceType === 'views' && c.slug === 'active_subscriptions'));
+  });
+
   it('validates and plans b2b-wholesale-commerce pack cleanly', () => {
     const vOut = JSON.parse(execFileSync(process.execPath, [CLI, 'validate', PACK], { encoding: 'utf8' }));
     assert.equal(vOut.ok, true);
@@ -27,6 +40,7 @@ describe('@archwayai/crm-cli', () => {
 
   it('runs gtm export, gtm diff --exit-code, and gtm apply against HTTP API (Wave P)', async () => {
     let applied = false;
+    const evidenceBodies = [];
     const server = createServer((req, res) => {
       let body = '';
       req.on('data', (chunk) => {
@@ -84,6 +98,7 @@ describe('@archwayai/crm-cli', () => {
           return;
         }
         if (req.url === '/v1/reports/evidence-drop' && req.method === 'POST') {
+          evidenceBodies.push(JSON.parse(body || '{}'));
           res.end(JSON.stringify({ ok: true, evidence_drop: { zero_pii_verified: true, headline: 'Benchmark', markdown: '# Benchmark' } }));
           return;
         }
@@ -155,6 +170,10 @@ describe('@archwayai/crm-cli', () => {
 
       const evidenceCode = await runCli(['gtm', 'evidence', '--quarter', '2026-Q4', '--api-url', apiUrl, '--token', 'test_tok']);
       assert.equal(evidenceCode, 0, 'Expected exit code 0 for gtm evidence');
+
+      const evidenceDefaultCode = await runCli(['gtm', 'evidence', '--api-url', apiUrl, '--token', 'test_tok']);
+      assert.equal(evidenceDefaultCode, 0, 'Expected exit code 0 for gtm evidence without --quarter');
+      assert.deepEqual(evidenceBodies, [{ quarter: '2026-Q4' }, {}]);
 
       const dreamCode = await runCli(['gtm', 'dream', '--apply', '--api-url', apiUrl, '--token', 'test_tok']);
       assert.equal(dreamCode, 0, 'Expected exit code 0 for gtm dream');

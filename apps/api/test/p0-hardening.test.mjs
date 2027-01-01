@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { gzipSync } from 'node:zlib';
+import { currentFiscalQuarter } from '@archwayai/crm-db';
 import {
   createCrmApp,
   DEV_REPLY_SIGNING_SECRET_FALLBACK,
@@ -495,5 +497,78 @@ describe('P0 fresh-deploy hardening and Estate alignment (API)', () => {
     assert.equal(r2.status, 201);
     assert.equal(r2.headers.get('x-idempotent-replayed'), 'true');
     assert.equal((await r1.json()).task.id, (await r2.json()).task.id);
+  });
+
+  it('resolves ARCHWAY_CRM_SESSION_SECRET, advertises 93 FORCE RLS tables under 15KB gzipped OpenAPI, and defaults omitted report quarters dynamically', async () => {
+    const strongSecret = 'prod_reply_signing_secret_with_32_plus_bytes_0123';
+    const strongSession = 'prod_standalone_session_secret_32_plus_bytes_89ab';
+
+    assert.throws(
+      () =>
+        resolveApiSecretsFromEnv({
+          NODE_ENV: 'production',
+          CRM_REPLY_SIGNING_SECRET: strongSecret,
+          ARCHWAY_CRM_SESSION_SECRET: 'short_session',
+        }),
+      /ARCHWAY_CRM_SESSION_SECRET/,
+    );
+    const resolved = resolveApiSecretsFromEnv({
+      NODE_ENV: 'production',
+      CRM_REPLY_SIGNING_SECRET: strongSecret,
+      ARCHWAY_CRM_SESSION_SECRET: strongSession,
+    });
+    assert.equal(resolved.standaloneAuthSecret, strongSession);
+
+    const mockQuery = async (sql) => {
+      if (typeof sql === 'string' && sql.includes('AS payload')) {
+        return {
+          rows: [{ payload: { fx: [], people: [], companies: [], deals: [], memories: [] } }],
+        };
+      }
+      return { rows: [] };
+    };
+    const app = buildTestApp({
+      ...createBaseRepo({
+        query: mockQuery,
+        connect: async () => ({
+          query: mockQuery,
+          release: () => {},
+        }),
+      }),
+      getPipelineBoard: async () => null,
+    });
+    const [llmsRes, oaRes] = await Promise.all([
+      app.fetch(new Request('http://local/v1/llms.txt')),
+      app.fetch(new Request('http://local/v1/openapi.json')),
+    ]);
+    assert.equal(llmsRes.status, 200);
+    assert.match(await llmsRes.text(), /93 tables/);
+    assert.equal(oaRes.status, 200);
+    const oaText = await oaRes.text();
+    const oaJson = JSON.parse(oaText);
+    assert.match(oaJson.info.summary, /93 tables/);
+    assert.ok(gzipSync(Buffer.from(oaText, 'utf8')).length < 15_000);
+
+    const expectedQuarter = currentFiscalQuarter();
+    const [evidenceRes, digestRes] = await Promise.all([
+      app.fetch(
+        new Request('http://local/v1/reports/evidence-drop', {
+          method: 'POST',
+          headers: { authorization: 'Bearer tok_admin', 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+      ),
+      app.fetch(
+        new Request('http://local/v1/reports/executive-digest', {
+          method: 'POST',
+          headers: { authorization: 'Bearer tok_admin', 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+      ),
+    ]);
+    assert.equal(evidenceRes.status, 200);
+    assert.equal((await evidenceRes.json()).evidence_drop.quarter, expectedQuarter);
+    assert.equal(digestRes.status, 200);
+    assert.equal((await digestRes.json()).digest.quarter, expectedQuarter);
   });
 });

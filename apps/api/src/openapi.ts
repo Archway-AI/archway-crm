@@ -17,7 +17,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     info: {
       title: 'Archway CRM API',
       version: '2.5.0',
-      summary: 'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS and Action Ledger approvals.',
+      summary: 'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS (93 tables) and Action Ledger approvals.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers:
@@ -32,7 +32,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
         bearerAuth: {
           type: 'http',
           scheme: 'bearer',
-          bearerFormat: 'Console OIDC JWT, Standalone Token, or Scoped Agent Key (acrm_ag.<org>.<hex>)',
+          bearerFormat: 'Console OIDC JWT, Standalone User/Operator Token, or Scoped Agent Key (acrm_ag.<org>.<hex>)',
         },
       },
     },
