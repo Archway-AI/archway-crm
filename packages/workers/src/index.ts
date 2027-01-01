@@ -18,9 +18,11 @@ import {
 import {
   applyPrivacyTier,
   assessMailboxSyncHealth,
+  DEFAULT_MAILBOX_MAX_SYNC_AGE_MS,
   dispatchCrmShadowWebhook,
   enforceRepSendPolicy,
   MailPolicyError,
+  resolveMailboxMaxSyncAgeMs,
   type CrmShadowConfig,
   type ImapPrivacyTier,
   type MailboxPrivacyTier,
@@ -28,6 +30,7 @@ import {
   type RepMailboxProvider,
   type SyncedEmailMessage,
 } from '@archwayai/crm-mail';
+export { DEFAULT_MAILBOX_MAX_SYNC_AGE_MS, resolveMailboxMaxSyncAgeMs };
 import { publicCadenceRun } from './cadence-view.js';
 import type { CrmAiClient } from './ai-gateway.js';
 import {
@@ -260,6 +263,7 @@ export async function runOrgMailboxSyncSweep(
   deduplicated: number;
   inboundClassified: number;
   errors: MailboxSyncErrorEntry[];
+  failedMailboxIds: string[];
 }> {
   const actor: ActorContext = {
     orgId,
@@ -274,6 +278,7 @@ export async function runOrgMailboxSyncSweep(
   let deduplicated = 0;
   let inboundClassified = 0;
   const errors: MailboxSyncErrorEntry[] = [];
+  const failedMailboxIdSet = new Set<string>();
   const degradedMailboxes: Array<{ mailboxId: string; error: string; attemptedAt: string }> = [];
   const replyDeps: CrmWorkerDeps = deps.repo ? deps : { ...deps, repo: new CrmRepository(deps.pool) };
 
@@ -282,6 +287,7 @@ export async function runOrgMailboxSyncSweep(
     prevCursor: Record<string, unknown>,
     nextCursor: Record<string, unknown>,
   ): Record<string, unknown> => {
+    const nowIso = new Date().toISOString();
     if (
       provider !== 'gmail' &&
       prevCursor.syncHealth === 'degraded' &&
@@ -290,18 +296,41 @@ export async function runOrgMailboxSyncSweep(
       assessMailboxSyncHealth({ ...nextCursor, syncHealth: 'healthy' }).healthy
     ) {
       const recovered: Record<string, unknown> = { ...nextCursor };
-      const nowIso = new Date().toISOString();
       recovered.syncHealth = 'healthy';
       recovered.lastSyncAttemptAt = nowIso;
+      recovered.lastSyncedAt = nowIso;
       recovered.lastHealthySyncAt = nowIso;
       delete recovered.lastSyncError;
       return recovered;
+    }
+    if (assessMailboxSyncHealth(nextCursor).healthy) {
+      const hasNewHealthyTs =
+        typeof nextCursor.lastHealthySyncAt === 'string' &&
+        nextCursor.lastHealthySyncAt.trim().length > 0 &&
+        nextCursor.lastHealthySyncAt !== prevCursor.lastHealthySyncAt;
+      const hasNewSyncedTs =
+        typeof nextCursor.lastSyncedAt === 'string' &&
+        nextCursor.lastSyncedAt.trim().length > 0 &&
+        nextCursor.lastSyncedAt !== prevCursor.lastSyncedAt;
+      return {
+        ...nextCursor,
+        syncHealth: 'healthy',
+        lastSyncAttemptAt:
+          typeof nextCursor.lastSyncAttemptAt === 'string' &&
+          nextCursor.lastSyncAttemptAt.trim().length > 0 &&
+          nextCursor.lastSyncAttemptAt !== prevCursor.lastSyncAttemptAt
+            ? nextCursor.lastSyncAttemptAt
+            : nowIso,
+        lastSyncedAt: hasNewSyncedTs ? nextCursor.lastSyncedAt : nowIso,
+        lastHealthySyncAt: hasNewHealthyTs ? nextCursor.lastHealthySyncAt : nowIso,
+      };
     }
     return nextCursor;
   };
 
   const recordSyncFailure = (mailboxId: string, provider: RepMailboxProvider, err: unknown) => {
     const message = err instanceof Error ? err.message : String(err);
+    failedMailboxIdSet.add(mailboxId);
     errors.push({ mailboxId, provider, error: message });
     degradedMailboxes.push({ mailboxId, error: message, attemptedAt: new Date().toISOString() });
   };
@@ -313,6 +342,7 @@ export async function runOrgMailboxSyncSweep(
   ) => {
     const health = assessMailboxSyncHealth(nextCursor);
     if (!health.healthy) {
+      failedMailboxIdSet.add(mailboxId);
       errors.push({
         mailboxId,
         provider,
@@ -475,7 +505,14 @@ export async function runOrgMailboxSyncSweep(
     ).catch(() => null);
   }
 
-  return { mailboxesPolled, messagesSynced, deduplicated, inboundClassified, errors };
+  return {
+    mailboxesPolled,
+    messagesSynced,
+    deduplicated,
+    inboundClassified,
+    errors,
+    failedMailboxIds: [...failedMailboxIdSet],
+  };
 }
 
 /**
@@ -601,8 +638,10 @@ export async function advanceRepCadenceStep(
     approvalCheckOnly?: boolean;
     /** Explicit opt-in ONLY for isolated unit tests without live mailbox adapters. */
     allowSandboxFallback?: boolean;
-    /** Optional max acceptable age (ms) since last healthy mailbox sync before deferring sends. */
+    /** Optional max acceptable age (ms) since last healthy mailbox sync before deferring sends (defaults to 15 min). */
     maxMailboxSyncStaleMs?: number;
+    /** Mailboxes whose sync failed during the current worker tick; blocked fail-closed even if older cursor says healthy. */
+    blockedMailboxIds?: ReadonlySet<string>;
   } = {},
 ): Promise<{
   cadenceRunId: string;
@@ -764,12 +803,24 @@ export async function advanceRepCadenceStep(
   if (state.recipientConsentState === 'withdrawn') {
     return markStopped('stopped_consent', 'Recipient withdrew consent');
   }
-  const envMaxStaleRaw = Number((opts.env ?? process.env).CRM_MAILBOX_MAX_SYNC_AGE_MS);
-  const maxStaleMs =
-    opts.maxMailboxSyncStaleMs ??
-    deps.maxMailboxSyncStaleMs ??
-    (Number.isFinite(envMaxStaleRaw) && envMaxStaleRaw > 0 ? envMaxStaleRaw : undefined);
-  const mailboxSyncHealth = assessMailboxSyncHealth(state.mailbox.cursor_json, { now, maxStaleMs });
+  if (opts.blockedMailboxIds?.has(mailboxId)) {
+    return {
+      cadenceRunId,
+      outcome: 'deferred_mailbox_unhealthy',
+      reason: 'mailbox_sync_sweep_failed',
+    };
+  }
+  const maxStaleMs = resolveMailboxMaxSyncAgeMs({
+    explicitMs: opts.maxMailboxSyncStaleMs,
+    depsMs: deps.maxMailboxSyncStaleMs,
+    env: opts.env ?? process.env,
+  });
+  const requireFreshSync = opts.scheduled === true && maxStaleMs !== undefined;
+  const mailboxSyncHealth = assessMailboxSyncHealth(state.mailbox.cursor_json, {
+    now,
+    maxStaleMs,
+    requireFreshSync,
+  });
   if (!mailboxSyncHealth.healthy) {
     return {
       cadenceRunId,
@@ -922,7 +973,7 @@ export async function advanceRepCadenceStep(
     if (!current || current.status !== 'active' || current.current_step !== stepIdx) return 'noop';
     if (current.consent_state === 'withdrawn') return 'stopped_consent';
     if (current.has_inbound_reply) return 'stopped_reply';
-    if (!assessMailboxSyncHealth(current.mailbox_cursor_json, { now, maxStaleMs }).healthy) {
+    if (!assessMailboxSyncHealth(current.mailbox_cursor_json, { now, maxStaleMs, requireFreshSync }).healthy) {
       return 'deferred_mailbox_unhealthy';
     }
     const latestHold = await commercialHold(person.id);

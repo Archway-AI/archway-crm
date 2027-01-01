@@ -93,6 +93,7 @@ if (sample) {
     const data = (await res.json()) as {
       ok?: boolean;
       branding?: PublicPortalBranding | null;
+      availability_status?: 'verified' | 'local_only' | 'unavailable';
       working_hours_only?: boolean;
       external_calendar_synced?: boolean;
       external_calendar_provider?: string | null;

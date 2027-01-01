@@ -437,6 +437,13 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       booking: anyObj,
       slots: anyArr,
       cadences_paused: { type: 'integer' },
+      availability_status: { type: 'string', enum: ['verified', 'local_only', 'unavailable'] },
+      external_calendar_synced: { type: 'boolean' },
+      external_calendar_provider: { type: ['string', 'null'] },
+      external_calendar_error: { type: ['string', 'null'] },
+      calendar_event: { anyOf: [anyObj, { type: 'null' }] },
+      delivery_pending: { type: 'boolean' },
+      pending_effects: anyArr,
     }),
     AuthEnvelope: envelope({
       enabled: { type: 'boolean' },
@@ -2940,7 +2947,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'PublicBookingSubmitRequest',
     status: '201',
     response: 'BookingEnvelope',
-    errors: ['401', '409', '422'],
+    errors: ['401', '409', '422', '503'],
   });
   route('get', '/v1/public/bookings/{token}/slots', {
     tags: ['Public Portals'],

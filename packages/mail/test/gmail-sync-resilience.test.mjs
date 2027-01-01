@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { assessMailboxSyncHealth, GmailWorkspaceAdapter } from '../dist/index.js';
+import {
+  assessMailboxSyncHealth,
+  DEFAULT_MAILBOX_MAX_SYNC_AGE_MS,
+  GmailWorkspaceAdapter,
+  resolveMailboxMaxSyncAgeMs,
+} from '../dist/index.js';
 
 function gmailDetailResponse({ id, threadId = `thr_${id}`, from, to = 'rep@archway.io', subject, snippet = '', labels = ['INBOX'] }) {
   return new Response(
@@ -447,6 +452,28 @@ test('assessMailboxSyncHealth flags degraded, pendingMessageIds, pending pages, 
   const paged = assessMailboxSyncHealth({ historyId: '100', historyPageToken: 'page2' });
   assert.equal(paged.healthy, false);
   assert.equal(paged.hasPendingPages, true);
+
+  const gmailReconcile = assessMailboxSyncHealth({
+    historyId: '100',
+    syncHealth: 'healthy',
+    gmailReconcilePending: true,
+    gmailReconcileNextPageToken: 'page_11',
+    gmailReconcilePagesProcessed: 10,
+    pendingPages: true,
+  });
+  assert.equal(gmailReconcile.healthy, false);
+  assert.equal(gmailReconcile.code, 'gmail_reconcile_incomplete');
+  assert.equal(gmailReconcile.reconciliationRequired, true);
+  assert.equal(gmailReconcile.reconciliationPagesProcessed, 10);
+  assert.equal(gmailReconcile.hasPendingPages, true);
+  assert.match(String(gmailReconcile.detail), /gmail_reconcile_incomplete/);
+
+  // Default freshness window is 15 minutes and never silently infinite in production
+  assert.equal(DEFAULT_MAILBOX_MAX_SYNC_AGE_MS, 15 * 60_000);
+  assert.equal(resolveMailboxMaxSyncAgeMs({ env: {} }), 15 * 60_000);
+  assert.equal(resolveMailboxMaxSyncAgeMs({ env: { NODE_ENV: 'production', CRM_MAILBOX_MAX_SYNC_AGE_MS: '0' } }), 15 * 60_000);
+  assert.equal(resolveMailboxMaxSyncAgeMs({ env: { NODE_ENV: 'test', CRM_MAILBOX_MAX_SYNC_AGE_MS: '0' } }), undefined);
+  assert.equal(resolveMailboxMaxSyncAgeMs({ env: { CRM_MAILBOX_MAX_SYNC_AGE_MS: '300000' } }), 300_000);
 });
 
 test('Gmail sync preserves page 1 messages and historyPageToken when page 2 history fetch fails with HTTP 503', async () => {
@@ -654,11 +681,11 @@ test('Finding 1: Initial Gmail sync snapshots profile before page 1, commits hea
   assert.equal(assessMailboxSyncHealth(recovered.nextCursor).healthy, true);
 });
 
-test('Finding 1: 404 expired-history reconciliation derives bounded q=after window from lastHealthySyncAt (clamped to max lookback) and enforces maxReconciliationPages cap across ticks', async () => {
+test('Finding 1 / R3 P0-4A: 404 expired-history reconciliation derives bounded q=after window from lastHealthySyncAt (clamped to max lookback) and treats maxReconciliationPages strictly as a per-tick budget without dropping continuation pages', async () => {
   const fixedNow = new Date('2026-12-23T16:00:00.000Z');
   const seenQueries = [];
 
-  // 1. Anchored to lastHealthySyncAt minus 24h overlap, paginated across ticks, capped at 2 total pages.
+  // 1. Anchored to lastHealthySyncAt minus 24h overlap, paginated across ticks with 3 pages: page 3 MUST NOT be dropped!
   const pagedGmail = new GmailWorkspaceAdapter({
     maxRetries: 0,
     retryBaseDelayMs: 0,
@@ -691,11 +718,16 @@ test('Finding 1: 404 expired-history reconciliation derives bounded q=after wind
           return new Response(JSON.stringify({ messages: [{ id: 'w_p1' }], nextPageToken: 'win_p2' }), { status: 200 });
         }
         if (pt === 'win_p2') {
-          return new Response(JSON.stringify({ messages: [{ id: 'w_p2' }], nextPageToken: 'win_p3_over_cap' }), {
+          return new Response(JSON.stringify({ messages: [{ id: 'w_p2' }], nextPageToken: 'win_p3_final' }), {
             status: 200,
           });
         }
-        throw new Error('Must never crawl past maxReconciliationPages cap');
+        if (pt === 'win_p3_final') {
+          return new Response(JSON.stringify({ messages: [{ id: 'w_p3' }] }), {
+            status: 200,
+          });
+        }
+        throw new Error(`Unexpected pageToken: ${pt}`);
       }
       const match = /\/users\/me\/messages\/([^?]+)/.exec(u);
       if (match) {
@@ -715,29 +747,56 @@ test('Finding 1: 404 expired-history reconciliation derives bounded q=after wind
     { accessToken: 'tok_win' },
   );
   assert.deepEqual(tick1.messages.map((m) => m.externalMessageId), ['w_p1']);
+  assert.equal(tick1.nextCursor.historyId, '100');
+  assert.equal(tick1.nextCursor.syncHealth, 'degraded');
+  assert.equal(tick1.nextCursor.lastSyncError, 'gmail_reconcile_incomplete');
   assert.equal(tick1.nextCursor.reconciliationRequired, true);
+  assert.equal(tick1.nextCursor.gmailReconcilePending, true);
   assert.equal(tick1.nextCursor.reconciliationPageToken, 'win_p2');
+  assert.equal(tick1.nextCursor.gmailReconcileNextPageToken, 'win_p2');
   assert.equal(tick1.nextCursor.reconciliationQuery, expectedAnchoredQuery);
   assert.equal(tick1.nextCursor.reconciliationPagesFetched, 1);
+  assert.equal(tick1.nextCursor.gmailReconcilePagesProcessed, 1);
   assert.equal(tick1.nextCursor.pendingTargetHistoryId, '9100');
+  assert.equal(tick1.nextCursor.gmailReconcileTargetHistoryId, '9100');
+  assert.equal(tick1.nextCursor.pendingPages, true);
+  assert.equal(assessMailboxSyncHealth(tick1.nextCursor).healthy, false);
 
-  // Tick 2 consumes page 2 (reaches maxReconciliationPages=2), drops win_p3_over_cap, runs catch-up pending on next tick because maxPagesPerSync=1 was used by page 2.
+  // Tick 2 consumes page 2 and MUST preserve win_p3_final (never drop page 3!) while staying degraded at historyId=100.
   const tick2 = await pagedGmail.sync(tick1.nextCursor, { accessToken: 'tok_win' });
   assert.deepEqual(tick2.messages.map((m) => m.externalMessageId), ['w_p2']);
-  assert.equal(tick2.nextCursor.historyId, '9100');
+  assert.equal(tick2.nextCursor.historyId, '100');
   assert.equal(tick2.nextCursor.syncHealth, 'degraded');
-  assert.equal('reconciliationPageToken' in tick2.nextCursor, false);
-  assert.equal('reconciliationRequired' in tick2.nextCursor, false);
+  assert.equal(tick2.nextCursor.lastSyncError, 'gmail_reconcile_incomplete');
+  assert.equal(tick2.nextCursor.reconciliationRequired, true);
+  assert.equal(tick2.nextCursor.gmailReconcilePending, true);
+  assert.equal(tick2.nextCursor.reconciliationPageToken, 'win_p3_final');
+  assert.equal(tick2.nextCursor.gmailReconcileNextPageToken, 'win_p3_final');
+  assert.equal(tick2.nextCursor.gmailReconcilePagesProcessed, 2);
+  assert.equal(tick2.nextCursor.pendingPages, true);
+  assert.equal(assessMailboxSyncHealth(tick2.nextCursor).healthy, false);
 
-  // Tick 3 runs live history catch-up from 9100 and flips healthy at 9120.
+  // Tick 3 consumes final page 3, clears reconciliation tokens, advances to 9100 with live catch-up pending (maxPagesPerSync=1).
   const tick3 = await pagedGmail.sync(tick2.nextCursor, { accessToken: 'tok_win' });
-  assert.deepEqual(tick3.messages.map((m) => m.externalMessageId), ['catchup_reply']);
-  assert.equal(tick3.nextCursor.historyId, '9120');
-  assert.equal(tick3.nextCursor.syncHealth, 'healthy');
-  assert.equal(assessMailboxSyncHealth(tick3.nextCursor).healthy, true);
+  assert.deepEqual(tick3.messages.map((m) => m.externalMessageId), ['w_p3']);
+  assert.equal(tick3.nextCursor.historyId, '9100');
+  assert.equal(tick3.nextCursor.syncHealth, 'degraded');
+  assert.equal('reconciliationPageToken' in tick3.nextCursor, false);
+  assert.equal('gmailReconcileNextPageToken' in tick3.nextCursor, false);
+  assert.equal('reconciliationRequired' in tick3.nextCursor, false);
+  assert.equal('gmailReconcilePending' in tick3.nextCursor, false);
+  assert.equal(assessMailboxSyncHealth(tick3.nextCursor).healthy, false);
+
+  // Tick 4 runs live history catch-up from 9100 and flips healthy at 9120.
+  const tick4 = await pagedGmail.sync(tick3.nextCursor, { accessToken: 'tok_win' });
+  assert.deepEqual(tick4.messages.map((m) => m.externalMessageId), ['catchup_reply']);
+  assert.equal(tick4.nextCursor.historyId, '9120');
+  assert.equal(tick4.nextCursor.syncHealth, 'healthy');
+  assert.equal(assessMailboxSyncHealth(tick4.nextCursor).healthy, true);
   assert.deepEqual(seenQueries, [
     { q: expectedAnchoredQuery, pageToken: null },
     { q: expectedAnchoredQuery, pageToken: 'win_p2' },
+    { q: expectedAnchoredQuery, pageToken: 'win_p3_final' },
   ]);
 
   // 2. Ancient lastHealthySyncAt is clamped to the 30-day max lookback ceiling.
@@ -768,6 +827,106 @@ test('Finding 1: 404 expired-history reconciliation derives bounded q=after wind
   assert.equal(clampedQuery, `after:${expected30dSec}`);
   assert.equal(clampedOut.nextCursor.historyId, '9200');
   assert.equal(clampedOut.nextCursor.syncHealth, 'healthy');
+});
+
+test('R3 P0-4A: 11-page expired Gmail reconciliation keeps mailbox degraded after 10-page tick 1, resumes page 11 on tick 2, ingests page-11 reply, and commits healthy only after completion', async () => {
+  const t1 = new Date('2026-12-23T16:00:00.000Z');
+  const t2 = new Date('2026-12-23T16:02:00.000Z');
+  let clock = t1;
+  const pageTokensSeen = [];
+
+  // Default maxReconciliationPages=10 with 11 total pages; inbound reply lives on page 11.
+  const gmail = new GmailWorkspaceAdapter({
+    maxRetries: 0,
+    retryBaseDelayMs: 0,
+    now: () => clock,
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/users/me/history')) {
+        const startHistoryId = new URL(u).searchParams.get('startHistoryId');
+        if (startHistoryId === '100') return new Response('expired', { status: 404 });
+        if (startHistoryId === '9100') {
+          return new Response(JSON.stringify({ historyId: '9100' }), { status: 200 });
+        }
+      }
+      if (u.endsWith('/users/me/profile')) {
+        return new Response(JSON.stringify({ emailAddress: 'rep@archway.io', historyId: '9100' }), { status: 200 });
+      }
+      if (u.includes('/users/me/messages?')) {
+        const pt = new URL(u).searchParams.get('pageToken');
+        pageTokensSeen.push(pt ?? 'page_1');
+        const pageNum = pt ? Number(pt.replace('page_', '')) : 1;
+        const msgId = pageNum === 11 ? 'reply_page_11' : `noise_page_${pageNum}`;
+        const nextPageToken = pageNum < 11 ? `page_${pageNum + 1}` : undefined;
+        return new Response(
+          JSON.stringify({
+            messages: [{ id: msgId }],
+            ...(nextPageToken ? { nextPageToken } : {}),
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes('/users/me/messages/reply_page_11')) {
+        return gmailDetailResponse({
+          id: 'reply_page_11',
+          from: 'prospect@northstar.io',
+          subject: 'Re: Intro - already replied on page 11!',
+          snippet: 'Yes, let us talk tomorrow.',
+        });
+      }
+      const match = /\/users\/me\/messages\/(noise_page_\d+)/.exec(u);
+      if (match) {
+        return gmailDetailResponse({
+          id: match[1],
+          from: `${match[1]}@newsletter.example`,
+          subject: `Noise ${match[1]}`,
+        });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+
+  // Tick 1: processes 10 pages (budget), persists page_11 token, keeps historyId='100' & syncHealth='degraded'
+  const tick1 = await gmail.sync(
+    { historyId: '100', lastHealthySyncAt: '2026-12-23T15:55:00.000Z', syncHealth: 'healthy' },
+    { accessToken: 'tok_11pages' },
+  );
+  assert.equal(tick1.messages.length, 10);
+  assert.equal(tick1.nextCursor.historyId, '100', 'must NOT advance historyId before page 11 finishes');
+  assert.equal(tick1.nextCursor.syncHealth, 'degraded');
+  assert.equal(tick1.nextCursor.lastSyncError, 'gmail_reconcile_incomplete');
+  assert.equal(tick1.nextCursor.gmailReconcilePending, true);
+  assert.equal(tick1.nextCursor.gmailReconcileNextPageToken, 'page_11');
+  assert.equal(tick1.nextCursor.gmailReconcileTargetHistoryId, '9100');
+  assert.equal(tick1.nextCursor.gmailReconcilePagesProcessed, 10);
+  assert.equal(tick1.nextCursor.pendingPages, true);
+  assert.equal(tick1.nextCursor.lastHealthySyncAt, '2026-12-23T15:55:00.000Z');
+  const h1 = assessMailboxSyncHealth(tick1.nextCursor, { now: t1 });
+  assert.equal(h1.healthy, false);
+  assert.equal(h1.code, 'gmail_reconcile_incomplete');
+  assert.equal(h1.hasPendingPages, true);
+  assert.equal(h1.reconciliationRequired, true);
+  assert.equal(h1.reconciliationPagesProcessed, 10);
+
+  // Tick 2: resumes directly from page_11, ingests reply_page_11, commits historyId='9100', restores healthy
+  clock = t2;
+  const tick2 = await gmail.sync(tick1.nextCursor, { accessToken: 'tok_11pages' });
+  assert.deepEqual(
+    tick2.messages.map((m) => ({ id: m.externalMessageId, from: m.fromEmail })),
+    [{ id: 'reply_page_11', from: 'prospect@northstar.io' }],
+  );
+  assert.equal(tick2.nextCursor.historyId, '9100');
+  assert.equal(tick2.nextCursor.syncHealth, 'healthy');
+  assert.equal(tick2.nextCursor.lastHealthySyncAt, t2.toISOString());
+  assert.equal('gmailReconcilePending' in tick2.nextCursor, false);
+  assert.equal('gmailReconcileNextPageToken' in tick2.nextCursor, false);
+  assert.equal('gmailReconcileTargetHistoryId' in tick2.nextCursor, false);
+  assert.equal('gmailReconcilePagesProcessed' in tick2.nextCursor, false);
+  assert.equal('pendingPages' in tick2.nextCursor, false);
+  assert.equal('reconciliationRequired' in tick2.nextCursor, false);
+  assert.equal(assessMailboxSyncHealth(tick2.nextCursor, { now: t2 }).healthy, true);
+  assert.equal(pageTokensSeen.length, 11);
+  assert.equal(pageTokensSeen[10], 'page_11');
 });
 
 test('Finding 3: drain_only recovery runs live /users/me/history catch-up from pendingTargetHistoryId and ingests outage replies before marking healthy', async () => {

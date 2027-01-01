@@ -28,6 +28,7 @@ test('booking distinguishes successful calendar reads from malformed evidence', 
   assert.equal(bookingAvailability(synced), 'calendar');
   assert.equal(bookingAvailability({ ...synced, working_hours_only: true }), 'unavailable');
   assert.equal(bookingAvailability({ ...synced, external_calendar_synced: 'false' }), 'unavailable');
+  assert.equal(bookingAvailability({ ...synced, availability_status: 'unavailable' }), 'unavailable');
   assert.equal(bookingAvailability({ external_calendar_synced: false, working_hours_only: true }), 'unavailable');
   assert.equal(bookingAvailability({}), 'unavailable');
 });

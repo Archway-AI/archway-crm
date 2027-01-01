@@ -334,23 +334,63 @@ export function enforceRepSendPolicy(opts: {
 
 export type MailboxSyncHealth = 'healthy' | 'degraded';
 
+/** Default maximum acceptable age (ms) since last healthy mailbox sync (15 minutes). */
+export const DEFAULT_MAILBOX_MAX_SYNC_AGE_MS = 15 * 60_000;
+
+export type MailboxSyncHealthCode =
+  | 'healthy'
+  | 'gmail_reconcile_incomplete'
+  | 'm365_continuation_pending'
+  | 'sync_cursor_stale'
+  | 'sync_pages_pending'
+  | 'sync_messages_pending'
+  | 'mailbox_sync_unhealthy';
+
 export interface AssessMailboxSyncHealthOptions {
   /** Maximum acceptable age (ms) since lastHealthySyncAt (or lastSyncedAt) before sync is considered stale. */
   maxStaleMs?: number;
+  /** When true and maxStaleMs is active, require a valid lastHealthySyncAt/lastSyncedAt timestamp. */
+  requireFreshSync?: boolean;
   /** Injectable clock for deterministic staleness checks (defaults to Date.now()). */
   now?: Date | number;
 }
 
 export interface MailboxSyncHealthAssessment {
   healthy: boolean;
+  code?: MailboxSyncHealthCode;
   reason?: 'mailbox_sync_unhealthy';
   detail?: string;
   syncHealth: MailboxSyncHealth;
   pendingCount: number;
   reconciliationRequired: boolean;
+  reconciliationPagesProcessed: number;
   hasPendingPages: boolean;
   stale: boolean;
   lastSyncError: string | null;
+}
+
+export function resolveMailboxMaxSyncAgeMs(opts: {
+  explicitMs?: number;
+  depsMs?: number;
+  env?: Record<string, string | undefined>;
+} = {}): number | undefined {
+  const env = opts.env ?? process.env;
+  const isProduction = env.NODE_ENV === 'production';
+
+  const parseCandidate = (val: unknown): number | null | 'disabled' => {
+    if (val === undefined || val === null || val === '') return null;
+    const num = typeof val === 'number' ? val : Number(String(val).trim());
+    if (!Number.isFinite(num) || num < 0) return null;
+    if (num === 0) return isProduction ? null : 'disabled';
+    return Math.trunc(num);
+  };
+
+  for (const candidate of [opts.explicitMs, opts.depsMs, env.CRM_MAILBOX_MAX_SYNC_AGE_MS]) {
+    const parsed = parseCandidate(candidate);
+    if (parsed === 'disabled') return undefined;
+    if (parsed !== null) return parsed;
+  }
+  return DEFAULT_MAILBOX_MAX_SYNC_AGE_MS;
 }
 
 export interface GmailSyncCursor {
@@ -367,6 +407,12 @@ export interface GmailSyncCursor {
   reconciliationPageToken?: string;
   reconciliationQuery?: string;
   reconciliationPagesFetched?: number;
+  gmailReconcilePending?: boolean;
+  gmailReconcileNextPageToken?: string;
+  gmailReconcileTargetHistoryId?: string;
+  gmailReconcilePagesProcessed?: number;
+  pendingPages?: boolean;
+  hasPendingPages?: boolean;
   liveCatchUpPending?: boolean;
   maxHealthyAgeMs?: number;
 }
@@ -406,7 +452,7 @@ export interface GmailWorkspaceAdapterOptions {
   now?: () => Date;
   /** Maximum history/message list pages to consume in one sync call (default: 20). */
   maxPagesPerSync?: number;
-  /** Maximum total pages to scan across ticks during 404 expired-history reconciliation (default: 10). */
+  /** Maximum reconciliation pages to process per sync tick during 404 expired-history recovery (default: 10). */
   maxReconciliationPages?: number;
   /** Overlap buffer in seconds subtracted from lastHealthySyncAt/lastSyncedAt during 404 reconciliation (default: 86400). */
   reconcileOverlapSec?: number;
@@ -520,11 +566,20 @@ export function assessMailboxSyncHealth(
   const pendingIds = readUniqueStringArray(obj.pendingMessageIds);
   const imapPendingUids = readUniqueStringArray(obj.imapPendingUids);
   const pendingCount = pendingIds.length + imapPendingUids.length;
-  const reconciliationRequired = obj.reconciliationRequired === true;
+  const gmailReconcileNextPageToken = readNonEmptyString(obj.gmailReconcileNextPageToken);
+  const gmailReconcilePending =
+    obj.gmailReconcilePending === true || Boolean(gmailReconcileNextPageToken);
+  const reconciliationRequired = obj.reconciliationRequired === true || gmailReconcilePending;
+  const reconciliationPagesProcessed = Math.max(
+    readNonNegativeInt(obj.gmailReconcilePagesProcessed),
+    readNonNegativeInt(obj.reconciliationPagesFetched),
+  );
   const liveCatchUpPending = obj.liveCatchUpPending === true;
 
   const gmailPendingPages = Boolean(
-    readNonEmptyString(obj.historyPageToken) || readNonEmptyString(obj.reconciliationPageToken),
+    readNonEmptyString(obj.historyPageToken) ||
+      readNonEmptyString(obj.reconciliationPageToken) ||
+      gmailReconcileNextPageToken,
   );
   const m365NextLink = readNonEmptyString(obj.m365NextLink);
   const inboxNextLink = readNonEmptyString(obj.inboxNextLink);
@@ -538,7 +593,7 @@ export function assessMailboxSyncHealth(
     m365NextLink || inboxNextLink || sentNextLink || legacyDeltaLinks.length > 0,
   );
   const imapHasMore = obj.hasMore === true;
-  const explicitPendingPages = obj.hasPendingPages === true;
+  const explicitPendingPages = obj.hasPendingPages === true || obj.pendingPages === true;
   const hasPendingPages =
     gmailPendingPages || m365PendingPages || imapHasMore || explicitPendingPages;
   const lastSyncError = readNonEmptyString(obj.lastSyncError);
@@ -548,17 +603,24 @@ export function assessMailboxSyncHealth(
     readNonEmptyString(obj.lastHealthySyncAt) ?? readNonEmptyString(obj.lastSyncedAt);
   let stale = false;
   let staleDetail: string | null = null;
-  if (maxStaleMs !== null && lastHealthyIso) {
-    const lastHealthyMs = Date.parse(lastHealthyIso);
-    const nowMs =
-      opts.now instanceof Date
-        ? opts.now.getTime()
-        : typeof opts.now === 'number' && Number.isFinite(opts.now)
-          ? opts.now
-          : Date.now();
-    if (Number.isFinite(lastHealthyMs) && nowMs - lastHealthyMs > maxStaleMs) {
+  if (maxStaleMs !== null) {
+    if (lastHealthyIso) {
+      const lastHealthyMs = Date.parse(lastHealthyIso);
+      const nowMs =
+        opts.now instanceof Date
+          ? opts.now.getTime()
+          : typeof opts.now === 'number' && Number.isFinite(opts.now)
+            ? opts.now
+            : Date.now();
+      if (!Number.isFinite(lastHealthyMs) || nowMs - lastHealthyMs > maxStaleMs) {
+        stale = true;
+        staleDetail = Number.isFinite(lastHealthyMs)
+          ? `last healthy sync is stale (${Math.round((nowMs - lastHealthyMs) / 1000)}s > ${Math.round(maxStaleMs / 1000)}s)`
+          : 'last healthy sync timestamp is invalid';
+      }
+    } else if (opts.requireFreshSync === true) {
       stale = true;
-      staleDetail = `last healthy sync is stale (${Math.round((nowMs - lastHealthyMs) / 1000)}s > ${Math.round(maxStaleMs / 1000)}s)`;
+      staleDetail = 'mailbox has no recorded healthy sync timestamp';
     }
   }
 
@@ -573,7 +635,11 @@ export function assessMailboxSyncHealth(
     reasons.push(`${imapPendingUids.length} pending IMAP UID(s)`);
   }
   if (reconciliationRequired) {
-    reasons.push('history reconciliation incomplete');
+    reasons.push(
+      reconciliationPagesProcessed > 0
+        ? `gmail_reconcile_incomplete (${reconciliationPagesProcessed} page(s) processed; continuation pending)`
+        : 'gmail_reconcile_incomplete: history reconciliation incomplete',
+    );
   }
   if (liveCatchUpPending) {
     reasons.push('live history catch-up pending');
@@ -588,13 +654,27 @@ export function assessMailboxSyncHealth(
   }
 
   if (reasons.length > 0) {
+    let code: MailboxSyncHealthCode = 'mailbox_sync_unhealthy';
+    if (m365PendingPages) {
+      code = 'm365_continuation_pending';
+    } else if (gmailReconcilePending || reconciliationRequired) {
+      code = 'gmail_reconcile_incomplete';
+    } else if (stale) {
+      code = 'sync_cursor_stale';
+    } else if (hasPendingPages) {
+      code = 'sync_pages_pending';
+    } else if (pendingCount > 0) {
+      code = 'sync_messages_pending';
+    }
     return {
       healthy: false,
+      code,
       reason: 'mailbox_sync_unhealthy',
       detail: reasons.join('; '),
-      syncHealth: syncHealth === 'degraded' || stale ? 'degraded' : syncHealth,
+      syncHealth: syncHealth === 'degraded' || stale || reconciliationRequired ? 'degraded' : syncHealth,
       pendingCount,
       reconciliationRequired,
+      reconciliationPagesProcessed,
       hasPendingPages,
       stale,
       lastSyncError,
@@ -603,9 +683,11 @@ export function assessMailboxSyncHealth(
 
   return {
     healthy: true,
+    code: 'healthy',
     syncHealth: 'healthy',
     pendingCount: 0,
     reconciliationRequired: false,
+    reconciliationPagesProcessed: 0,
     hasPendingPages: false,
     stale: false,
     lastSyncError: null,
@@ -849,13 +931,24 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
 
     let safeHistoryId = readHistoryIdValue(cursor.historyId);
     const initialPendingIds = readUniqueStringArray(cursor.pendingMessageIds);
-    let targetHistoryId = readHistoryIdValue(cursor.pendingTargetHistoryId);
+    let targetHistoryId =
+      readHistoryIdValue(cursor.gmailReconcileTargetHistoryId) ??
+      readHistoryIdValue(cursor.pendingTargetHistoryId);
     let hasStaleTargetHistoryId = Boolean(targetHistoryId);
     let activeHistoryPageToken = readNonEmptyString(cursor.historyPageToken);
-    let reconciliationRequired = cursor.reconciliationRequired === true;
-    let activeReconciliationPageToken = readNonEmptyString(cursor.reconciliationPageToken);
+    let activeReconciliationPageToken =
+      readNonEmptyString(cursor.gmailReconcileNextPageToken) ??
+      readNonEmptyString(cursor.reconciliationPageToken);
+    let reconciliationRequired =
+      cursor.reconciliationRequired === true ||
+      cursor.gmailReconcilePending === true ||
+      Boolean(activeReconciliationPageToken);
     let activeReconciliationQuery = readNonEmptyString(cursor.reconciliationQuery);
-    let reconciliationPagesFetched = readNonNegativeInt(cursor.reconciliationPagesFetched);
+    let reconciliationPagesFetched = Math.max(
+      readNonNegativeInt(cursor.gmailReconcilePagesProcessed),
+      readNonNegativeInt(cursor.reconciliationPagesFetched),
+    );
+    let reconciliationPagesThisTick = 0;
 
     let mode: GmailSyncMode;
     if (reconciliationRequired || activeReconciliationPageToken) {
@@ -1071,8 +1164,9 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         activeReconciliationPageToken = null;
       } else {
         reconciliationPagesFetched += 1;
-        activeReconciliationPageToken =
-          nextPageToken && reconciliationPagesFetched < this.maxReconciliationPages ? nextPageToken : null;
+        reconciliationPagesThisTick += 1;
+        // maxReconciliationPages is strictly a per-tick processing budget; never discard nextPageToken.
+        activeReconciliationPageToken = nextPageToken;
       }
 
       const rawCandidates: GmailRawCandidate[] =
@@ -1147,13 +1241,13 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       }
 
       if (!activeReconciliationPageToken) {
+        reconciliationRequired = false;
+        activeReconciliationQuery = null;
+        reconciliationPagesFetched = 0;
         if (hasStaleTargetHistoryId && targetHistoryId) {
           safeHistoryId = pickHigherHistoryId(safeHistoryId, targetHistoryId);
           targetHistoryId = null;
           hasStaleTargetHistoryId = false;
-          reconciliationRequired = false;
-          activeReconciliationQuery = null;
-          reconciliationPagesFetched = 0;
           hasMadeProgress = true;
           liveCatchUpRequired = true;
           mode = { kind: 'history', startHistoryId: safeHistoryId!, pageToken: null };
@@ -1162,16 +1256,23 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         break;
       }
 
+      if (reconciliationPagesThisTick >= this.maxReconciliationPages) {
+        break;
+      }
+
       mode = { kind: 'messages_reconcile', pageToken: activeReconciliationPageToken };
     }
 
     const wasDegraded = cursor.syncHealth === 'degraded';
     const liveCatchUpPending = liveCatchUpRequired && !liveCatchUpCompleted;
-    const isDegraded = failedDetailCount > 0 || profileFailed || liveCatchUpPending;
+    const reconciliationIncomplete = reconciliationRequired || Boolean(activeReconciliationPageToken);
+    const hasPendingContinuation = Boolean(activeHistoryPageToken) || Boolean(activeReconciliationPageToken);
+    const isDegraded =
+      failedDetailCount > 0 || profileFailed || liveCatchUpPending || reconciliationIncomplete;
     const hasPendingWork =
       unresolvedIds.length > 0 ||
-      Boolean(activeHistoryPageToken) ||
-      Boolean(activeReconciliationPageToken) ||
+      hasPendingContinuation ||
+      reconciliationIncomplete ||
       profileFailed ||
       liveCatchUpPending ||
       (pagesFetched === 0 && mode.kind !== 'drain_only');
@@ -1198,6 +1299,12 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       delete nextCursor.reconciliationPageToken;
       delete nextCursor.reconciliationQuery;
       delete nextCursor.reconciliationPagesFetched;
+      delete nextCursor.gmailReconcilePending;
+      delete nextCursor.gmailReconcileNextPageToken;
+      delete nextCursor.gmailReconcileTargetHistoryId;
+      delete nextCursor.gmailReconcilePagesProcessed;
+      delete nextCursor.pendingPages;
+      delete nextCursor.hasPendingPages;
       delete nextCursor.liveCatchUpPending;
       delete nextCursor.lastSyncError;
       return { messages, nextCursor };
@@ -1228,28 +1335,48 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       delete nextCursor.pendingTargetHistoryId;
     }
 
-    if (reconciliationRequired) {
+    if (reconciliationIncomplete) {
       nextCursor.reconciliationRequired = true;
+      nextCursor.gmailReconcilePending = true;
+      if (targetHistoryId) {
+        nextCursor.gmailReconcileTargetHistoryId = targetHistoryId;
+      } else {
+        delete nextCursor.gmailReconcileTargetHistoryId;
+      }
     } else {
       delete nextCursor.reconciliationRequired;
+      delete nextCursor.gmailReconcilePending;
+      delete nextCursor.gmailReconcileTargetHistoryId;
     }
 
     if (activeReconciliationPageToken) {
       nextCursor.reconciliationPageToken = activeReconciliationPageToken;
+      nextCursor.gmailReconcileNextPageToken = activeReconciliationPageToken;
     } else {
       delete nextCursor.reconciliationPageToken;
+      delete nextCursor.gmailReconcileNextPageToken;
     }
 
-    if (reconciliationRequired && activeReconciliationQuery) {
+    if (reconciliationIncomplete && activeReconciliationQuery) {
       nextCursor.reconciliationQuery = activeReconciliationQuery;
     } else {
       delete nextCursor.reconciliationQuery;
     }
 
-    if (reconciliationRequired && reconciliationPagesFetched > 0) {
+    if (reconciliationIncomplete && reconciliationPagesFetched > 0) {
       nextCursor.reconciliationPagesFetched = reconciliationPagesFetched;
+      nextCursor.gmailReconcilePagesProcessed = reconciliationPagesFetched;
     } else {
       delete nextCursor.reconciliationPagesFetched;
+      delete nextCursor.gmailReconcilePagesProcessed;
+    }
+
+    if (hasPendingContinuation) {
+      nextCursor.pendingPages = true;
+      nextCursor.hasPendingPages = true;
+    } else {
+      delete nextCursor.pendingPages;
+      delete nextCursor.hasPendingPages;
     }
 
     if (liveCatchUpPending) {
@@ -1262,9 +1389,11 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       nextCursor.syncHealth = 'degraded';
       nextCursor.lastSyncError =
         lastError ??
-        (liveCatchUpPending
-          ? 'Gmail live history catch-up pending after recovery'
-          : readNonEmptyString(cursor.lastSyncError) ?? 'Gmail mailbox sync degraded');
+        (reconciliationIncomplete
+          ? 'gmail_reconcile_incomplete'
+          : liveCatchUpPending
+            ? 'Gmail live history catch-up pending after recovery'
+            : readNonEmptyString(cursor.lastSyncError) ?? 'Gmail mailbox sync degraded');
     } else {
       nextCursor.lastSyncedAt = nowIso;
       nextCursor.syncHealth = 'healthy';

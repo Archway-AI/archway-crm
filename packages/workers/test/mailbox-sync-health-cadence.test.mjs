@@ -14,7 +14,9 @@ import {
 import { GmailWorkspaceAdapter, Microsoft365GraphAdapter } from '@archwayai/crm-mail';
 import {
   advanceRepCadenceStep,
+  DEFAULT_MAILBOX_MAX_SYNC_AGE_MS,
   enrollRepCadence,
+  OAuthTokenBroker,
   runOrgMailboxSyncSweep,
 } from '../dist/index.js';
 import { runWorkerTickForOrg } from '../dist/runner.js';
@@ -483,7 +485,11 @@ test('R2 P0-8: runOrgMailboxSyncSweep preserves degraded health while M365 has u
 });
 
 test('advanceRepCadenceStep re-checks mailbox health inside dispatch claim transaction if sync degrades in flight', async () => {
-  const fx = makeUnitCadenceFixture({ historyId: '100', syncHealth: 'healthy' });
+  const fx = makeUnitCadenceFixture({
+    historyId: '100',
+    syncHealth: 'healthy',
+    lastHealthySyncAt: now.toISOString(),
+  });
   fx.deps.resolveConnectToken = async () => {
     fx.setCursor({ historyId: '100', syncHealth: 'degraded', pendingMessageIds: ['in_flight_fail'] });
     return 'tok_live_gmail';
@@ -494,6 +500,639 @@ test('advanceRepCadenceStep re-checks mailbox health inside dispatch claim trans
   assert.equal(out.reason, 'mailbox_sync_unhealthy');
   assert.equal(fx.claims.length, 0);
   assert.equal(fx.sent.length, 0);
+});
+
+test('R3 P0-4B: advanceRepCadenceStep enforces default 15-minute freshness window (blocking 20m stale and never-synced cursors by default and rejecting 0 override in production)', async () => {
+  assert.equal(DEFAULT_MAILBOX_MAX_SYNC_AGE_MS, 15 * 60_000);
+
+  // 1. 20-minute-old cursor is blocked by default when CRM_MAILBOX_MAX_SYNC_AGE_MS is unset
+  const staleFx = makeUnitCadenceFixture({
+    historyId: '500',
+    syncHealth: 'healthy',
+    lastHealthySyncAt: new Date(now.getTime() - 20 * 60_000).toISOString(),
+  });
+  const staleBlocked = await advanceRepCadenceStep(staleFx.deps, ctx, staleFx.run.id, {
+    scheduled: true,
+    now,
+    env: {},
+  });
+  assert.equal(staleBlocked.outcome, 'deferred_mailbox_unhealthy');
+  assert.equal(staleBlocked.reason, 'mailbox_sync_unhealthy');
+  assert.equal(staleFx.sent.length, 0);
+
+  // 2. Production ignores CRM_MAILBOX_MAX_SYNC_AGE_MS=0 so freshness is never silently infinite
+  const prodBlocked = await advanceRepCadenceStep(staleFx.deps, ctx, staleFx.run.id, {
+    scheduled: true,
+    now,
+    env: { NODE_ENV: 'production', CRM_MAILBOX_MAX_SYNC_AGE_MS: '0' },
+  });
+  assert.equal(prodBlocked.outcome, 'deferred_mailbox_unhealthy');
+  assert.equal(staleFx.sent.length, 0);
+
+  // 3. Scheduled cadence on a cursor with NO lastSyncedAt/lastHealthySyncAt is blocked fail-closed
+  const missingTsFx = makeUnitCadenceFixture({
+    historyId: '500',
+    syncHealth: 'healthy',
+  });
+  const missingTsBlocked = await advanceRepCadenceStep(missingTsFx.deps, ctx, missingTsFx.run.id, {
+    scheduled: true,
+    now,
+    env: {},
+  });
+  assert.equal(missingTsBlocked.outcome, 'deferred_mailbox_unhealthy');
+  assert.equal(missingTsFx.sent.length, 0);
+
+  // 4. Fresh 5-minute-old cursor dispatches cleanly under the default 15-minute window
+  staleFx.setCursor({
+    historyId: '501',
+    syncHealth: 'healthy',
+    lastHealthySyncAt: new Date(now.getTime() - 5 * 60_000).toISOString(),
+  });
+  const freshOk = await advanceRepCadenceStep(staleFx.deps, ctx, staleFx.run.id, {
+    scheduled: true,
+    now,
+    env: {},
+  });
+  assert.equal(freshOk.outcome, 'completed');
+  assert.equal(staleFx.sent.length, 1);
+});
+
+test('R3 P0-4B: runWorkerTickForOrg skips all cadence sends when listMailboxes fails AND blocks individual mailbox sends when that mailbox sync fails even if older cursor says healthy', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const failingMailboxId = '01944444-3000-7000-8000-000000000901';
+  const healthyMailboxId = '01944444-3000-7000-8000-000000000902';
+  const freshIso = new Date().toISOString();
+
+  function buildRunnerHarness({ listMailboxesThrows = false, failingMailboxThrows = false } = {}) {
+    const runs = [
+      {
+        id: '01944444-3000-7000-8000-000000090001',
+        cadence_slug: 'seq_fail_mb',
+        person_id: '01944444-3000-7000-8000-000000091001',
+        person_email: 'prospect.fail@northstar.example',
+        mailbox_id: failingMailboxId,
+        deal_id: null,
+        status: 'active',
+        current_step: 0,
+        started_at: new Date(Date.now() - 60_000).toISOString(),
+        next_run_at: new Date(Date.now() - 10_000).toISOString(),
+        is_due: true,
+        steps_json: [{ delay_hours: 0, subject: 'Follow up', body_text: 'Hi {{first_name}}' }],
+      },
+      {
+        id: '01944444-3000-7000-8000-000000090002',
+        cadence_slug: 'seq_ok_mb',
+        person_id: '01944444-3000-7000-8000-000000091002',
+        person_email: 'prospect.ok@northstar.example',
+        mailbox_id: healthyMailboxId,
+        deal_id: null,
+        status: 'active',
+        current_step: 0,
+        started_at: new Date(Date.now() - 60_000).toISOString(),
+        next_run_at: new Date(Date.now() - 5_000).toISOString(),
+        is_due: true,
+        steps_json: [{ delay_hours: 0, subject: 'Follow up', body_text: 'Hi {{first_name}}' }],
+      },
+    ];
+    const runsById = new Map(runs.map((r) => [r.id, r]));
+    const runsByPerson = new Map(runs.map((r) => [r.person_id, r]));
+    // Both cursors still claim healthy+fresh in DB (even if degraded UPDATE fails!)
+    const cursors = new Map([
+      [failingMailboxId, { historyId: '100', syncHealth: 'healthy', lastHealthySyncAt: freshIso }],
+      [healthyMailboxId, { historyId: '200', syncHealth: 'healthy', lastHealthySyncAt: freshIso }],
+    ]);
+    const sent = [];
+
+    const client = {
+      release() {},
+      async query(sql, params = []) {
+        const text = sql.replace(/\s+/g, ' ').trim();
+        if (/^(BEGIN|COMMIT|ROLLBACK|SELECT set_config)/.test(text)) return { rows: [], rowCount: 0 };
+        if (text.includes('WITH due AS NOT MATERIALIZED')) {
+          return {
+            rows: runs
+              .filter((r) => r.status === 'active')
+              .map((r) => ({ id: r.id, current_step: r.current_step, approval_check: false, priority: r.next_run_at })),
+            rowCount: runs.length,
+          };
+        }
+        if (text.includes('UPDATE public.crm_mailboxes m')) {
+          // Simulate DB cursor degradation write failing so older healthy cursor remains persisted
+          throw new Error('simulated degraded cursor write error');
+        }
+        if (text.includes('AS has_inbound_reply')) {
+          const r = runsById.get(params[0]);
+          return {
+            rows: r
+              ? [
+                  {
+                    status: r.status,
+                    current_step: r.current_step,
+                    consent_state: 'granted',
+                    has_inbound_reply: false,
+                    mailbox_cursor_json: cursors.get(r.mailbox_id),
+                  },
+                ]
+              : [],
+            rowCount: r ? 1 : 0,
+          };
+        }
+        if (text.includes('FROM public.crm_cadence_runs WHERE id = $1')) {
+          const r = runsById.get(params[0]);
+          return { rows: r ? [{ ...r }] : [], rowCount: r ? 1 : 0 };
+        }
+        if (text.includes('FROM public.crm_people p')) {
+          const r = runsByPerson.get(params[0]);
+          return {
+            rows: r
+              ? [
+                  {
+                    id: r.person_id,
+                    first_name: 'Buyer',
+                    last_name: 'Test',
+                    primary_email_norm: r.person_email,
+                    consent_state: 'granted',
+                    company_name: 'Northstar',
+                  },
+                ]
+              : [],
+            rowCount: r ? 1 : 0,
+          };
+        }
+        if (text.includes('INSERT INTO public.crm_cadence_dispatch_claims')) return { rows: [], rowCount: 1 };
+        if (text.includes('UPDATE public.crm_cadence_dispatch_claims')) return { rows: [], rowCount: 1 };
+        if (text.includes('UPDATE public.crm_cadence_runs') && text.includes('SET current_step = $2')) {
+          const r = runsById.get(params[0]);
+          if (r) {
+            r.current_step = params[1];
+            r.status = params[2];
+          }
+          return { rows: [], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    };
+
+    const deps = {
+      pool: { connect: async () => client },
+      repo: {},
+      phase2: {
+        async listMailboxes() {
+          if (listMailboxesThrows) {
+            throw new Error('mailbox listing DB timeout');
+          }
+          return [
+            {
+              id: failingMailboxId,
+              provider: 'gmail',
+              status: 'active',
+              email_address: 'failing@archway.example',
+              connect_binding_ref: 'connect:google/failing',
+              privacy_tier: 'metadata_only',
+              cursor_json: cursors.get(failingMailboxId),
+            },
+            {
+              id: healthyMailboxId,
+              provider: 'm365',
+              status: 'active',
+              email_address: 'healthy@archway.example',
+              connect_binding_ref: 'connect:m365/healthy',
+              privacy_tier: 'metadata_only',
+              cursor_json: cursors.get(healthyMailboxId),
+            },
+          ];
+        },
+        async getCommercialEligibilityFlags(_ctx, ids) {
+          return Object.fromEntries(
+            ids.map((id) => [id, { is_existing_customer: false, has_open_critical_support: false }]),
+          );
+        },
+        async getRecipientConsentAndDailyCount(_ctx, mailboxId) {
+          return {
+            personId: 'p',
+            recipientConsentState: 'granted',
+            dailySentCount: 0,
+            mailbox: {
+              id: mailboxId,
+              provider: mailboxId === failingMailboxId ? 'gmail' : 'm365',
+              status: 'active',
+              connect_binding_ref: `connect:test/${mailboxId}`,
+              daily_send_cap: 100,
+              email_address: mailboxId === failingMailboxId ? 'failing@archway.example' : 'healthy@archway.example',
+              privacy_tier: 'metadata_only',
+              cursor_json: cursors.get(mailboxId),
+            },
+          };
+        },
+        async ingestMailboxMessages(_ctx, mailboxId, _msgs, nextCursor) {
+          if (nextCursor) cursors.set(mailboxId, nextCursor);
+          return { syncedCount: 0, deduplicatedCount: 0, updatedPeopleIds: [], inbound: new Map() };
+        },
+      },
+      resolveConnectToken: async () => 'tok_sweep_guard',
+      adapters: {
+        gmail: {
+          provider: 'gmail',
+          async sync(cursor) {
+            if (failingMailboxThrows) throw new Error('Gmail 503 outage');
+            return { messages: [], nextCursor: { ...cursor, lastHealthySyncAt: new Date().toISOString() } };
+          },
+          async send(msg) {
+            sent.push(msg);
+            return { provider: 'gmail', externalMessageId: `gm_${sent.length}`, threadId: 't1' };
+          },
+        },
+        m365: {
+          provider: 'm365',
+          async sync(cursor) {
+            return { messages: [], nextCursor: { ...cursor, lastHealthySyncAt: new Date().toISOString() } };
+          },
+          async send(msg) {
+            sent.push(msg);
+            return { provider: 'm365', externalMessageId: `ms_${sent.length}`, threadId: 't2' };
+          },
+        },
+      },
+    };
+    const fakeEnterprise = {
+      async sweepRetryableWebhookDeliveries() {
+        return { attempted: 0, delivered: 0, failed: 0 };
+      },
+    };
+    return { deps, fakeEnterprise, sent, runs };
+  }
+
+  // Case 1 (Astra P0-4B): listMailboxes throws -> 0 cadence sends across the ENTIRE org!
+  const listFail = buildRunnerHarness({ listMailboxesThrows: true });
+  const listFailSummary = await runWorkerTickForOrg(
+    listFail.deps,
+    listFail.fakeEnterprise,
+    'org_list_fail',
+    'secret',
+  );
+  assert.equal(listFailSummary.cadencesAdvanced, 0);
+  assert.equal(listFail.sent.length, 0, 'mailbox listing failure must emit 0 cadence sends (not 1)');
+  assert.ok(listFailSummary.errors.some((e) => e.includes('mailbox_sync_sweep: mailbox listing DB timeout')));
+  assert.ok(listFailSummary.errors.some((e) => e.includes('cadence_advance_skipped')));
+
+  // Case 2: Individual Gmail mailbox sync fails -> 0 sends for Gmail mailbox even if cursor write failed; sibling M365 still sends!
+  const singleFail = buildRunnerHarness({ failingMailboxThrows: true });
+  const singleFailSummary = await runWorkerTickForOrg(
+    singleFail.deps,
+    singleFail.fakeEnterprise,
+    'org_single_mb_fail',
+    'secret',
+  );
+  assert.equal(singleFailSummary.cadencesAdvanced, 1);
+  assert.equal(singleFail.sent.length, 1);
+  assert.equal(singleFail.sent[0].toEmail, 'prospect.ok@northstar.example');
+  assert.equal(singleFail.runs[0].status, 'active');
+  assert.equal(singleFail.runs[1].status, 'completed');
+});
+
+test('R3 P0-4A verbatim: 11-page expired Gmail history with inbound reply on page 11 sends 0 follow-ups across tick 1 and tick 2 in runWorkerTickForOrg', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const mailboxId = '01944444-3000-7000-8000-000000000911';
+  const personId = '01944444-3000-7000-8000-000000000912';
+  const prospectEmail = 'prospect.page11@northstar.example';
+  const startedAt = new Date(Date.now() - 120_000).toISOString();
+  let cursor = {
+    historyId: '100',
+    syncHealth: 'healthy',
+    lastHealthySyncAt: new Date(Date.now() - 60_000).toISOString(),
+  };
+  let hasInboundReply = false;
+  const run = {
+    id: '01944444-3000-7000-8000-000000000913',
+    cadence_slug: 'astra_11_page_guard',
+    person_id: personId,
+    mailbox_id: mailboxId,
+    deal_id: null,
+    status: 'active',
+    stopped_reason: null,
+    current_step: 0,
+    started_at: startedAt,
+    next_run_at: new Date(Date.now() - 30_000).toISOString(),
+    is_due: true,
+    steps_json: [{ delay_hours: 0, subject: 'Just following up', body_text: 'Checking in {{first_name}}' }],
+  };
+  const outboundSends = [];
+
+  const gmailAdapter = new GmailWorkspaceAdapter({
+    maxRetries: 0,
+    retryBaseDelayMs: 0,
+    fetch: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/users/me/messages/send')) {
+        outboundSends.push(init?.body ?? null);
+        return new Response(JSON.stringify({ id: 'should_never_send', threadId: 't_never' }), { status: 200 });
+      }
+      if (u.includes('/users/me/history')) {
+        const startHistoryId = new URL(u).searchParams.get('startHistoryId');
+        if (startHistoryId === '100') return new Response('expired', { status: 404 });
+        if (startHistoryId === '9100') return new Response(JSON.stringify({ historyId: '9100' }), { status: 200 });
+      }
+      if (u.endsWith('/users/me/profile')) {
+        return new Response(JSON.stringify({ emailAddress: 'rep@archway.example', historyId: '9100' }), { status: 200 });
+      }
+      if (u.includes('/users/me/messages?')) {
+        const pt = new URL(u).searchParams.get('pageToken');
+        const pageNum = pt ? Number(pt.replace('p_', '')) : 1;
+        const id = pageNum === 11 ? 'msg_page_11_reply' : `msg_page_${pageNum}`;
+        const nextPageToken = pageNum < 11 ? `p_${pageNum + 1}` : undefined;
+        return new Response(
+          JSON.stringify({ messages: [{ id }], ...(nextPageToken ? { nextPageToken } : {}) }),
+          { status: 200 },
+        );
+      }
+      if (u.includes('/users/me/messages/msg_page_11_reply')) {
+        return new Response(
+          JSON.stringify({
+            id: 'msg_page_11_reply',
+            threadId: 'thr_p11',
+            labelIds: ['INBOX'],
+            snippet: 'Already replied! Please do not follow up.',
+            internalDate: String(Date.now()),
+            payload: {
+              headers: [
+                { name: 'From', value: prospectEmail },
+                { name: 'To', value: 'rep@archway.example' },
+                { name: 'Subject', value: 'Re: Intro' },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      const match = /\/users\/me\/messages\/(msg_page_\d+)/.exec(u);
+      if (match) {
+        return new Response(
+          JSON.stringify({
+            id: match[1],
+            threadId: `thr_${match[1]}`,
+            labelIds: ['INBOX'],
+            snippet: 'Noise',
+            internalDate: String(Date.now()),
+            payload: {
+              headers: [
+                { name: 'From', value: `${match[1]}@newsletter.example` },
+                { name: 'To', value: 'rep@archway.example' },
+                { name: 'Subject', value: `Newsletter ${match[1]}` },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+
+  const client = {
+    release() {},
+    async query(sql, params = []) {
+      const text = sql.replace(/\s+/g, ' ').trim();
+      if (/^(BEGIN|COMMIT|ROLLBACK|SELECT set_config)/.test(text)) return { rows: [], rowCount: 0 };
+      if (text.includes('WITH due AS NOT MATERIALIZED')) {
+        return {
+          rows:
+            run.status === 'active'
+              ? [{ id: run.id, current_step: run.current_step, approval_check: false, priority: run.next_run_at }]
+              : [],
+          rowCount: run.status === 'active' ? 1 : 0,
+        };
+      }
+      if (text.includes('FROM public.crm_cadence_runs WHERE id = $1')) return { rows: [{ ...run }], rowCount: 1 };
+      if (text.includes('FROM public.crm_people p')) {
+        return {
+          rows: [
+            {
+              id: personId,
+              first_name: 'Maya',
+              last_name: 'Prospect',
+              primary_email_norm: prospectEmail,
+              consent_state: 'granted',
+              company_name: 'Northstar',
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (text.includes('FROM public.crm_mailbox_sync_events')) {
+        return { rows: hasInboundReply ? [{ id: 'evt_reply_p11' }] : [], rowCount: hasInboundReply ? 1 : 0 };
+      }
+      if (text.includes('AS has_inbound_reply')) {
+        return {
+          rows: [
+            {
+              status: run.status,
+              current_step: run.current_step,
+              consent_state: 'granted',
+              has_inbound_reply: hasInboundReply,
+              mailbox_cursor_json: cursor,
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (text.includes('UPDATE public.crm_cadence_runs SET status = $2')) {
+        run.status = params[1];
+        run.stopped_reason = params[2];
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+
+  const deps = {
+    pool: { connect: async () => client },
+    repo: {},
+    phase2: {
+      async listMailboxes() {
+        return [
+          {
+            id: mailboxId,
+            provider: 'gmail',
+            status: 'active',
+            email_address: 'rep@archway.example',
+            connect_binding_ref: 'connect:google/rep-11p',
+            privacy_tier: 'full_content',
+            cursor_json: { ...cursor },
+          },
+        ];
+      },
+      async getCommercialEligibilityFlags() {
+        return { [personId]: { is_existing_customer: false, has_open_critical_support: false } };
+      },
+      async getRecipientConsentAndDailyCount() {
+        return {
+          personId,
+          recipientConsentState: 'granted',
+          dailySentCount: 0,
+          mailbox: {
+            id: mailboxId,
+            provider: 'gmail',
+            status: 'active',
+            connect_binding_ref: 'connect:google/rep-11p',
+            daily_send_cap: 100,
+            email_address: 'rep@archway.example',
+            privacy_tier: 'full_content',
+            cursor_json: { ...cursor },
+          },
+        };
+      },
+      async ingestMailboxMessages(_ctx, _mbId, msgs, nextCursor) {
+        if (nextCursor) cursor = { ...nextCursor };
+        for (const m of msgs) {
+          if (m.direction === 'inbound' && m.fromEmail === prospectEmail) {
+            hasInboundReply = true;
+          }
+        }
+        return { syncedCount: msgs.length, deduplicatedCount: 0, updatedPeopleIds: [], inbound: new Map() };
+      },
+    },
+    resolveConnectToken: async () => 'tok_11p_worker',
+    adapters: { gmail: gmailAdapter },
+  };
+  const fakeEnterprise = {
+    async sweepRetryableWebhookDeliveries() {
+      return { attempted: 0, delivered: 0, failed: 0 };
+    },
+  };
+
+  // Tick 1: fetches 10 pages, keeps mailbox degraded with pendingPages=true & gmailReconcilePending=true -> 0 sends!
+  const tick1 = await runWorkerTickForOrg(deps, fakeEnterprise, 'org_11p_guard', 'secret');
+  assert.equal(cursor.syncHealth, 'degraded');
+  assert.equal(cursor.pendingPages, true);
+  assert.equal(cursor.gmailReconcilePending, true);
+  assert.equal(cursor.gmailReconcileNextPageToken, 'p_11');
+  assert.equal(cursor.historyId, '100');
+  assert.equal(tick1.cadencesAdvanced, 0);
+  assert.equal(outboundSends.length, 0, 'tick 1 must send 0 emails while page 11 is still pending');
+  assert.equal(run.status, 'active');
+
+  // Tick 2: ingests page 11 reply, marks mailbox healthy, and halts cadence as stopped_reply with 0 follow-up sends!
+  const tick2 = await runWorkerTickForOrg(deps, fakeEnterprise, 'org_11p_guard', 'secret');
+  assert.equal(cursor.syncHealth, 'healthy');
+  assert.equal(cursor.historyId, '9100');
+  assert.equal(hasInboundReply, true);
+  assert.equal(run.status, 'stopped_reply');
+  assert.equal(tick2.cadencesAdvanced, 1);
+  assert.equal(outboundSends.length, 0, 'tick 2 must halt cadence on page-11 reply and send 0 follow-ups');
+});
+
+test('R3 P0-5: OAuthTokenBroker.fetchExternalCalendarBusy models verified, local_only, and unavailable across Google and Microsoft HTTP 200 per-calendar errors', async () => {
+  const makeBroker = (calRow, fetchImpl) => {
+    const mockPool = {
+      connect: async () => ({
+        release() {},
+        async query(sql) {
+          const text = String(sql);
+          if (text.includes('FROM public.crm_calendar_connections')) {
+            return { rows: calRow ? [calRow] : [], rowCount: calRow ? 1 : 0 };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+      }),
+    };
+    return new OAuthTokenBroker({
+      pool: mockPool,
+      stateSigningSecret: 'calendar_status_secret_32_bytes_001',
+      env: { TEST_CAL_TOK: 'live_cal_token' },
+      fetchImpl,
+    });
+  };
+
+  // 1. No connected external calendar -> local_only
+  const localBroker = makeBroker(null, async () => {
+    throw new Error('should not fetch');
+  });
+  const localRes = await localBroker.fetchExternalCalendarBusy('org_cal', 'rep_1');
+  assert.equal(localRes.availability_status, 'local_only');
+  assert.equal(localRes.synced, false);
+  assert.equal(localRes.error, null);
+
+  // 2. Google HTTP 200 with per-calendar errors[].reason = 'notFound' -> unavailable, synced: false
+  const gcalErrBroker = makeBroker(
+    {
+      id: 'cal_g',
+      owner_id: 'rep_1',
+      provider: 'google_calendar',
+      calendar_email: 'primary',
+      connect_binding_ref: 'env:TEST_CAL_TOK',
+      timezone: 'UTC',
+      meeting_link_template: null,
+    },
+    async () =>
+      new Response(
+        JSON.stringify({
+          calendars: { primary: { errors: [{ domain: 'global', reason: 'notFound' }] } },
+        }),
+        { status: 200 },
+      ),
+  );
+  const gErrRes = await gcalErrBroker.fetchExternalCalendarBusy('org_cal', 'rep_1');
+  assert.equal(gErrRes.availability_status, 'unavailable');
+  assert.equal(gErrRes.synced, false);
+  assert.match(String(gErrRes.error), /notFound/);
+
+  // 3. Microsoft HTTP 200 with value[0].error.responseCode = 'ErrorMailRecipientNotFound' -> unavailable, synced: false
+  const m365ErrBroker = makeBroker(
+    {
+      id: 'cal_m',
+      owner_id: 'rep_1',
+      provider: 'm365_calendar',
+      calendar_email: 'bob@archway.example',
+      connect_binding_ref: 'env:TEST_CAL_TOK',
+      timezone: 'UTC',
+      meeting_link_template: null,
+    },
+    async () =>
+      new Response(
+        JSON.stringify({
+          value: [
+            {
+              scheduleId: 'bob@archway.example',
+              error: { responseCode: 'ErrorMailRecipientNotFound', message: 'Not found' },
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+  );
+  const mErrRes = await m365ErrBroker.fetchExternalCalendarBusy('org_cal', 'rep_1');
+  assert.equal(mErrRes.availability_status, 'unavailable');
+  assert.equal(mErrRes.synced, false);
+  assert.match(String(mErrRes.error), /ErrorMailRecipientNotFound/);
+
+  // 4. Clean Google FreeBusy response -> verified, synced: true
+  const gcalOkBroker = makeBroker(
+    {
+      id: 'cal_g_ok',
+      owner_id: 'rep_1',
+      provider: 'google_calendar',
+      calendar_email: 'rep@archway.example',
+      connect_binding_ref: 'env:TEST_CAL_TOK',
+      timezone: 'UTC',
+      meeting_link_template: null,
+    },
+    async () =>
+      new Response(
+        JSON.stringify({
+          calendars: {
+            'rep@archway.example': {
+              busy: [{ start: '2026-12-24T15:00:00Z', end: '2026-12-24T16:00:00Z' }],
+            },
+          },
+        }),
+        { status: 200 },
+      ),
+  );
+  const gOkRes = await gcalOkBroker.fetchExternalCalendarBusy('org_cal', 'rep_1');
+  assert.equal(gOkRes.availability_status, 'verified');
+  assert.equal(gOkRes.synced, true);
+  assert.equal(gOkRes.busy.length, 1);
+  assert.equal(gOkRes.error, null);
 });
 
 test('runOrgMailboxSyncSweep persists syncHealth=degraded on mailbox sync failure and surfaces degraded Gmail partial sync errors', async () => {
@@ -612,7 +1251,7 @@ test('Finding 2: runWorkerTickForOrg rotates deferred_mailbox_unhealthy runs via
   const runsByPersonId = new Map(runs.map((r) => [r.person_id, r]));
   const mailboxCursors = new Map([
     [degradedMailboxId, { historyId: '100', syncHealth: 'degraded', lastSyncError: 'HTTP 503' }],
-    [healthyMailboxId, { historyId: '500', syncHealth: 'healthy' }],
+    [healthyMailboxId, { historyId: '500', syncHealth: 'healthy', lastHealthySyncAt: new Date().toISOString() }],
   ]);
   const sent = [];
   const stalledUpdates = [];

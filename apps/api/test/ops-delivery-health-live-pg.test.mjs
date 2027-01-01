@@ -144,12 +144,52 @@ describe(
     });
 
     it('aggregates all 5 health categories, enforces RBAC and tenant isolation, resolves cadence dispatches (confirm_sent & release_for_retry), retries buyer effects, and emits export completeness headers', async () => {
-      // 1. Seed mailboxes: 1 healthy Gmail, 1 unhealthy M365 with pending @odata.nextLink, 1 revoked Gmail
+      // 1. Seed mailboxes: 1 healthy Gmail, 1 unhealthy M365 with pending @odata.nextLink, 1 revoked Gmail, 1 Gmail with incomplete reconciliation
       const healthyMailbox = await phase2.createMailbox(adminCtx, {
         email_address: 'healthy@founder.example',
         provider: 'gmail',
         connect_binding_ref: 'connect:google-workspace/founder-healthy',
       });
+      const freshSyncIso = new Date().toISOString();
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `UPDATE public.crm_mailboxes SET cursor_json = $2::jsonb WHERE id = $1`,
+        [
+          healthyMailbox.id,
+          JSON.stringify({
+            historyId: '500',
+            syncHealth: 'healthy',
+            lastSyncedAt: freshSyncIso,
+            lastHealthySyncAt: freshSyncIso,
+          }),
+        ],
+      );
+      const gmailReconcilingMailbox = await phase2.createMailbox(adminCtx, {
+        email_address: 'gmail-reconciling@founder.example',
+        provider: 'gmail',
+        connect_binding_ref: 'connect:google-workspace/founder-reconciling',
+      });
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `UPDATE public.crm_mailboxes SET cursor_json = $2::jsonb WHERE id = $1`,
+        [
+          gmailReconcilingMailbox.id,
+          JSON.stringify({
+            historyId: '100',
+            syncHealth: 'degraded',
+            lastSyncError: 'gmail_reconcile_incomplete',
+            reconciliationRequired: true,
+            gmailReconcilePending: true,
+            gmailReconcileNextPageToken: 'page_11',
+            gmailReconcileTargetHistoryId: '9100',
+            gmailReconcilePagesProcessed: 10,
+            pendingPages: true,
+            hasPendingPages: true,
+          }),
+        ],
+      );
       const m365Mailbox = await phase2.createMailbox(adminCtx, {
         email_address: 'm365-paged@founder.example',
         provider: 'm365',
@@ -402,7 +442,7 @@ describe(
       assert.equal(health.summary.unknown_outcome_count, 2);
       assert.equal(health.summary.pending_buyer_effects_count, 1);
       assert.equal(health.summary.dead_letter_buyer_effects_count, 1);
-      assert.equal(health.summary.unhealthy_mailboxes_count, 2);
+      assert.equal(health.summary.unhealthy_mailboxes_count, 3);
       assert.equal(health.summary.pending_approvals_count, 1);
       assert.equal(health.summary.consent_suppressed_people_count, 1);
       assert.equal(health.summary.consent_stopped_cadences_count, 1);
@@ -421,12 +461,19 @@ describe(
       assert.equal(health.buyer_effects[1].effect_key, inFlightKey);
       assert.equal(health.buyer_effects[1].in_flight, true);
 
-      // Mailbox sync health surfaces M365 nextLink continuation + revoked mailbox cleanly
+      // Mailbox sync health surfaces M365 nextLink continuation, Gmail incomplete reconciliation, + revoked mailbox cleanly
       const m365Health = health.mailboxes.find((m) => m.id === m365Mailbox.id);
+      const gmailRecHealth = health.mailboxes.find((m) => m.id === gmailReconcilingMailbox.id);
       const revokedHealth = health.mailboxes.find((m) => m.id === revokedMailbox.id);
       const healthyHealth = health.mailboxes.find((m) => m.id === healthyMailbox.id);
       assert.equal(m365Health?.healthy, false);
       assert.equal(m365Health?.code, 'm365_continuation_pending');
+      assert.equal(gmailRecHealth?.healthy, false);
+      assert.equal(gmailRecHealth?.code, 'gmail_reconcile_incomplete');
+      assert.equal(gmailRecHealth?.cursor_summary.gmail_reconcile_pending, true);
+      assert.equal(gmailRecHealth?.cursor_summary.reconciliation_pages_processed, 10);
+      assert.equal(gmailRecHealth?.cursor_summary.has_pending_pages, true);
+      assert.match(String(gmailRecHealth?.reason), /10 page/);
       assert.equal(revokedHealth?.healthy, false);
       assert.equal(revokedHealth?.code, 'mailbox_revoked');
       assert.equal(healthyHealth?.healthy, true);

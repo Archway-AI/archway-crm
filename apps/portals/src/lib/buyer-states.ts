@@ -11,10 +11,12 @@ export function pendingPayment(reference: string | null) {
 }
 
 export function bookingAvailability(data: {
+  availability_status?: 'verified' | 'local_only' | 'unavailable';
   external_calendar_provider?: string | null;
   external_calendar_synced?: boolean;
   working_hours_only?: boolean;
 }) {
+  if (data.availability_status === 'unavailable') return 'unavailable';
   const provider = data.external_calendar_provider;
   const external = provider === 'google_calendar' || provider === 'm365_calendar' || provider === 'caldav';
   if (data.external_calendar_synced === true && external && data.working_hours_only !== true) return 'calendar';

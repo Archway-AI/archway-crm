@@ -15,7 +15,11 @@ import {
   withOrgTx,
   withOrgWriteQuery,
 } from '@archwayai/crm-db';
-import { ShadowSinkMailTransport } from '@archwayai/crm-mail';
+import {
+  GoogleCalendarAdapter,
+  Microsoft365CalendarAdapter,
+  ShadowSinkMailTransport,
+} from '@archwayai/crm-mail';
 import {
   createBuyerEffectDispatcher,
   createCrmApp,
@@ -1475,6 +1479,157 @@ describe(
         assert.equal(s.signed_at, null);
         assert.equal(s.po_number, null);
       }
+    });
+
+    it('R3 P0-5: connected calendar freebusy HTTP 200 per-calendar error returns availability_status=unavailable and HTTP 503 CALENDAR_AVAILABILITY_UNAVAILABLE (0 bookings), local-only host succeeds with 201, and outbox forwards bookingId for retry-idempotent Google/M365 event creation', async () => {
+      const monday = nextFutureMondayUtc();
+      const y = monday.getUTCFullYear();
+      const m = monday.getUTCMonth();
+      const d = monday.getUTCDate();
+      const slot1100Iso = new Date(Date.UTC(y, m, d, 11, 0, 0)).toISOString();
+      const slot1400Iso = new Date(Date.UTC(y, m, d, 14, 0, 0)).toISOString();
+
+      // 1. Host with connected Google Calendar whose freebusy returns HTTP 200 per-calendar notFound error
+      const brokenHostEmail = 'host-freebusy-err@r2.example';
+      const gcalHttp200NotFound = new GoogleCalendarAdapter({
+        fetch: async () =>
+          new Response(
+            JSON.stringify({
+              calendars: { [brokenHostEmail]: { errors: [{ domain: 'global', reason: 'notFound' }] } },
+            }),
+            { status: 200 },
+          ),
+      });
+      const mcalHttp200Err = new Microsoft365CalendarAdapter({
+        fetch: async () =>
+          new Response(
+            JSON.stringify({
+              value: [
+                {
+                  scheduleId: 'host-m365-err@r2.example',
+                  error: { responseCode: 'ErrorMailRecipientNotFound', message: 'Not found' },
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+      });
+
+      const calErrApp = createCrmApp({
+        repo,
+        mail: liveMail,
+        events: liveEvents,
+        ledger: createAutoApprovingLedger(),
+        calendarAdapters: {
+          google_calendar: gcalHttp200NotFound,
+          m365_calendar: mcalHttp200Err,
+        },
+        mailFrom: 'quotes@r2.example',
+        replyToDomain: 'inbound.r2.example',
+        replySigningSecret: 'r2_reply_secret_32_bytes_minimum_value',
+        portalSigningSecret: 'r2_portal_secret_32_bytes_minimum_value',
+        portalsBaseUrl: PORTALS_BASE,
+        publicBaseUrl: PUBLIC_API_BASE,
+        auth: { standaloneToken: TOKEN, defaultOrgId: ORG },
+      }).app;
+
+      for (const [hostOwnerId, provider, calendarEmail, slug] of [
+        ['host_gcal_200_err', 'google_calendar', brokenHostEmail, 'gcal_200_err_call'],
+        ['host_m365_200_err', 'm365_calendar', 'host-m365-err@r2.example', 'm365_200_err_call'],
+      ]) {
+        const calPut = await callApp(calErrApp, 'PUT', '/v1/calendars', {
+          actorId: hostOwnerId,
+          body: {
+            provider,
+            calendar_email: calendarEmail,
+            connect_binding_ref: `env:${TEST_GCAL_ENV_KEY}`,
+            timezone: 'UTC',
+            working_hours: { days: [1, 2, 3, 4, 5], startHour: 9, endHour: 17, slotMinutes: 30, bufferMinutes: 0 },
+          },
+        });
+        assert.equal(calPut.status, 200, JSON.stringify(calPut.json));
+
+        const tokRes = await callApp(calErrApp, 'POST', '/v1/portals/tokens', {
+          body: { kind: 'booking_link', slug, config: { host_owner_id: hostOwnerId, duration_minutes: 30 } },
+        });
+        assert.equal(tokRes.status, 201);
+        const token = tokRes.json.token;
+
+        const slotsRes = await callApp(calErrApp, 'GET', `/v1/public/bookings/${encodeURIComponent(token)}/slots?days=10`, {
+          unauth: true,
+        });
+        assert.equal(slotsRes.status, 200, JSON.stringify(slotsRes.json));
+        assert.equal(slotsRes.json.availability_status, 'unavailable');
+        assert.equal(slotsRes.json.external_calendar_synced, false);
+
+        const bookRes = await callApp(calErrApp, 'POST', `/v1/public/bookings/${encodeURIComponent(token)}`, {
+          unauth: true,
+          body: {
+            guest_name: 'Blocked Guest',
+            guest_email: `blocked-${provider}@northwindfreight.example`,
+            slot_start_at: slot1100Iso,
+            duration_minutes: 30,
+            timezone: 'UTC',
+          },
+        });
+        assert.equal(bookRes.status, 503, JSON.stringify(bookRes.json));
+        assert.equal(bookRes.json.ok, false);
+        assert.equal(bookRes.json.error.code, 'CALENDAR_AVAILABILITY_UNAVAILABLE');
+        assert.equal(bookRes.json.error.retryable, true);
+
+        const rows = await withOrgReadQuery(
+          appPool,
+          ORG,
+          `SELECT id FROM public.crm_bookings WHERE host_owner_id = $1`,
+          [hostOwnerId],
+        );
+        assert.equal(rows.rows.length, 0, `${provider} unavailable freebusy must create 0 bookings`);
+      }
+
+      // 2. Host with NO external calendar connected -> availability_status='local_only' and POST succeeds with 201
+      const localTokRes = await callApp(liveApp, 'POST', '/v1/portals/tokens', {
+        body: {
+          kind: 'booking_link',
+          slug: 'local_only_r3_call',
+          config: { host_owner_id: 'host_local_only_r3', duration_minutes: 30 },
+        },
+      });
+      assert.equal(localTokRes.status, 201);
+      const localSlots = await callApp(
+        liveApp,
+        'GET',
+        `/v1/public/bookings/${encodeURIComponent(localTokRes.json.token)}/slots?days=10`,
+        { unauth: true },
+      );
+      assert.equal(localSlots.status, 200);
+      assert.equal(localSlots.json.availability_status, 'local_only');
+      assert.equal(localSlots.json.external_calendar_synced, false);
+
+      const localBook = await callApp(
+        liveApp,
+        'POST',
+        `/v1/public/bookings/${encodeURIComponent(localTokRes.json.token)}`,
+        {
+          unauth: true,
+          body: {
+            guest_name: 'Local Guest',
+            guest_email: 'local-guest@northwindfreight.example',
+            slot_start_at: slot1400Iso,
+            duration_minutes: 30,
+            timezone: 'UTC',
+          },
+        },
+      );
+      assert.equal(localBook.status, 201, JSON.stringify(localBook.json));
+      assert.equal(localBook.json.availability_status, 'local_only');
+
+      // 3. Outbox forwards bookingId to Google/M365 calendar adapters -> verified via createdCalendarEvents
+      assert.ok(
+        createdCalendarEvents.length > 0 &&
+          typeof createdCalendarEvents.at(-1).input.bookingId === 'string' &&
+          createdCalendarEvents.at(-1).input.bookingId.length > 0,
+        'buyer-effects booking dispatch must pass bookingId for retry-idempotent external calendar event creation',
+      );
     });
   },
 );
