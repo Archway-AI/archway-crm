@@ -35,6 +35,7 @@ import {
   createTaskRequestSchema,
   createWebhookSubscriptionSchema,
   csvBulkRequestSchema,
+  CsvMalformedError,
   dealOutcomeReturnStrokeSchema,
   decideAgentProposalRequestSchema,
   enrollCadenceRequestSchema,
@@ -56,6 +57,7 @@ import {
   inboundBccWebhookSchema,
   inboundReplyWebhookSchema,
   inboundLeadRouteRequestSchema,
+  LARGE_CSV_BODY_LIMIT_BYTES,
   listEntryRequestSchema,
   logAgentRunSchema,
   matchesRowScope,
@@ -405,7 +407,7 @@ export interface CrmApiConfig {
 }
 
 const DEFAULT_BODY_LIMIT_BYTES = 2 * 1024 * 1024;
-const LARGE_BODY_LIMIT_BYTES = 5 * 1024 * 1024;
+const LARGE_BODY_LIMIT_BYTES = LARGE_CSV_BODY_LIMIT_BYTES;
 const LARGE_BODY_ROUTE_RE =
   /^\/v1\/(?:objects\/[^/]+\/records\/[^/]+\/documents(?:\/upload)?|public\/quotes\/[^/]+\/documents|bulk\/(?:csv(?:\/chunked)?|jobs)|import\/migrate)$/;
 const MCP_READ_ONLY_RPC_METHODS = new Set([
@@ -3183,6 +3185,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
         err.status as 400 | 403 | 404 | 409 | 422 | 429 | 502 | 503,
       );
     }
+    if (err instanceof CsvMalformedError) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: err.code,
+            message: err.message,
+            ...(err.details ? { details: err.details } : {}),
+          },
+        },
+        422,
+      );
+    }
     if (err instanceof RbacDeniedError) {
       return c.json(
         {
@@ -5308,6 +5323,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot import CSV');
     const parsed = csvBulkRequestSchema.parse(await c.req.json());
     const csv = parseCsvRecords(parsed.csv_text, parsed.object_slug, parsed.column_map);
+    if (csv.fatalError) {
+      throw new CrmDomainError(422, 'MALFORMED_CSV', csv.fatalError.message, csv.fatalError.details);
+    }
     if (parsed.dry_run) {
       const preview = await cfg.repo.previewCsvDedupe(actor, parsed.object_slug, parsed.unique_field, csv.rows);
       return c.json({ ok: true, dryRun: true, headers: csv.headers, warnings: csv.warnings, errors: csv.errors, ...preview });
@@ -8411,8 +8429,28 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const nowIso = new Date().toISOString();
     const scoringPolicy = await phase2.getGtmScoringPolicy(actor.orgId).catch(() => null);
 
+    const incomingConsent: 'granted' | 'withdrawn' | undefined =
+      parsed.person?.consent_state === 'withdrawn'
+        ? 'withdrawn'
+        : parsed.person?.consent_state === 'granted'
+          ? 'granted'
+          : undefined;
+
+    const resolveStickyConsent = (
+      storedConsent: unknown,
+    ): 'granted' | 'withdrawn' | 'unknown' => {
+      const existing =
+        storedConsent === 'withdrawn' || storedConsent === 'granted' || storedConsent === 'unknown'
+          ? storedConsent
+          : 'unknown';
+      if (existing === 'withdrawn' || incomingConsent === 'withdrawn') return 'withdrawn';
+      if (incomingConsent === 'granted') return 'granted';
+      return existing;
+    };
+
     // Pre-check person-level submission idempotency before creating any company without a business domain,
     // so retries with consumer domains or missing domains never spawn duplicate company records.
+    // Never short-circuit when the incoming payload withdraws consent on a non-withdrawn contact.
     if (submissionId && parsed.person?.email) {
       const preEmail = parsed.person.email.trim().toLowerCase();
       const preLookup = await cfg.repo
@@ -8423,10 +8461,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
         .catch(() => ({ rows: [] as Record<string, unknown>[] }));
       const existingPrePerson = preLookup.rows[0];
       const existingPreCf = (existingPrePerson?.custom_fields as Record<string, unknown> | undefined) ?? {};
-      if (existingPrePerson && findDuplicateCaptureSubmission(existingPreCf, submissionId)) {
+      const needsConsentWithdrawal =
+        incomingConsent === 'withdrawn' && existingPrePerson?.consent_state !== 'withdrawn';
+      if (existingPrePerson && !needsConsentWithdrawal && findDuplicateCaptureSubmission(existingPreCf, submissionId)) {
         const lockedOrigin = normalizeOriginBucket(existingPreCf.origin_bucket, parsed.origin_bucket);
         const laneRaw = typeof existingPreCf.gtm_motion_lane === 'string' ? existingPreCf.gtm_motion_lane.toUpperCase() : 'LOW';
         const lane = laneRaw === 'HIGH' ? 'HIGH' : laneRaw === 'MID' ? 'MID' : 'LOW';
+        const existingConsent = String(existingPrePerson.consent_state ?? 'unknown');
         return c.json(
           {
             ok: true,
@@ -8447,6 +8488,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
               total_score: typeof existingPreCf.gtm_score === 'number' ? existingPreCf.gtm_score : 0,
               promoted: Boolean(existingPreCf.gtm_promoted),
             },
+            consent_state: existingConsent,
+            suppressed_contacts: existingConsent === 'withdrawn' ? 1 : 0,
             proposal_queued: false,
             notification_status: 'skipped',
           },
@@ -8624,6 +8667,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         last_name: lastName,
         ...(parsed.person.title ? { title: parsed.person.title } : {}),
         ...(companyRecord?.id ? { company_id: String(companyRecord.id) } : {}),
+        ...(incomingConsent ? { consent_state: incomingConsent } : {}),
         custom_fields: buildPersonCf(null),
       };
       if (email) {
@@ -8634,6 +8678,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           { ...baseFields, primary_email: email },
           (stored, patch) => ({
             ...patch,
+            consent_state: resolveStickyConsent(stored.consent_state),
             custom_fields: buildPersonCf(stored),
           }),
         );
@@ -8645,6 +8690,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const primaryRecord = personRecord ?? companyRecord;
     const primarySlug = personRecord ? 'person' : 'company';
     const primaryId = String(primaryRecord!.id);
+    const effectivePersonConsent = personRecord ? String(personRecord.consent_state ?? 'unknown') : null;
+    const isConsentWithdrawn = effectivePersonConsent === 'withdrawn';
+    const suppressedContacts = isConsentWithdrawn ? 1 : 0;
+
     if (deduplicated) {
       const existingCf = (primaryRecord!.custom_fields as Record<string, unknown> | undefined) ?? {};
       const lockedOrigin = normalizeOriginBucket(existingCf.origin_bucket, parsed.origin_bucket);
@@ -8670,6 +8719,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
             total_score: typeof existingCf.gtm_score === 'number' ? existingCf.gtm_score : 0,
             promoted: Boolean(existingCf.gtm_promoted),
           },
+          consent_state: effectivePersonConsent,
+          suppressed_contacts: suppressedContacts,
           proposal_queued: false,
           notification_status: 'skipped',
         },
@@ -8682,11 +8733,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
         object_slug: primarySlug,
         record_id: primaryId,
         kind: 'note',
-        summary: `GTM Router (${decision.motion_lane} lane · ${decision.total_score}/100 · origin=${mergedOrigin.origin_bucket}${decision.promoted ? ' · PROMOTED' : ''})`,
+        summary: `GTM Router (${decision.motion_lane} lane · ${decision.total_score}/100 · origin=${mergedOrigin.origin_bucket}${decision.promoted ? ' · PROMOTED' : ''}${isConsentWithdrawn ? ' · OPT-OUT SUPPRESSED' : ''})`,
         body_text: [
           `Latest capture bucket: ${parsed.origin_bucket} (${parsed.event_type})`,
           `Immutable origin bucket: ${mergedOrigin.origin_bucket}`,
           `Signals: ${decision.reasons.join(' · ')}`,
+          ...(isConsentWithdrawn ? ['Consent state: withdrawn (outbound outreach and auto-enrichment suppressed)'] : []),
           ...(parsed.note?.trim() ? [`Note: ${parsed.note.trim()}`] : []),
           ...(parsed.source_url ? [`Source: ${parsed.source_url}`] : []),
         ].join('\n'),
@@ -8694,7 +8746,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       .catch(() => null);
 
     let proposalQueued = false;
-    if (decision.motion_lane === 'HIGH') {
+    if (decision.motion_lane === 'HIGH' && !isConsentWithdrawn) {
       const existingPending = await wave6.listAgentProposals(actor, { status: 'pending', limit: 50 }).catch(() => []);
       const alreadyPending = existingPending.some(
         (p) => String(p.record_id) === primaryId && String(p.intent) === 'gtm_router_high_lane',
@@ -8757,6 +8809,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
           capture_event_count: mergedOrigin.capture_event_count,
           distinct_bucket_count: mergedOrigin.distinct_bucket_count,
           router: decision,
+          consent_state: effectivePersonConsent,
+          suppressed_contacts: suppressedContacts,
           proposal_queued: proposalQueued,
           notification_status: notificationStatus,
         },
@@ -8777,6 +8831,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
         capture_event_count: mergedOrigin.capture_event_count,
         distinct_bucket_count: mergedOrigin.distinct_bucket_count,
         router: decision,
+        consent_state: effectivePersonConsent,
+        suppressed_contacts: suppressedContacts,
         proposal_queued: proposalQueued,
         notification_status: 'skipped',
       },

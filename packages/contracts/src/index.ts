@@ -698,12 +698,26 @@ export const enrollCadenceRequestSchema = z.object({
   steps: z.array(cadenceStepSchema).min(1).max(12),
 }).strict();
 
+/** Maximum HTTP request body size (bytes) for CSV bulk and migration routes. */
+export const LARGE_CSV_BODY_LIMIT_BYTES = 5 * 1024 * 1024;
+/** Maximum combined UTF-8 byte length across CSV string fields within a single JSON request (fits inside 5 MiB HTTP body). */
+export const MAX_MIGRATION_CSV_BYTES = 4 * 1024 * 1024;
+
 export const chunkedCsvIngestRequestSchema = z.object({
   object_slug: slugSchema,
   unique_field: fieldSlugSchema,
-  csv_text: z.string().min(1).max(5_000_000),
+  csv_text: z.string().min(1).max(MAX_MIGRATION_CSV_BYTES),
   chunk_size: z.number().int().min(1).max(1000).default(250),
-}).strict();
+}).strict().superRefine((val, ctx) => {
+  const bytes = new TextEncoder().encode(val.csv_text).byteLength;
+  if (bytes > MAX_MIGRATION_CSV_BYTES) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['csv_text'],
+      message: `csv_text exceeds ${MAX_MIGRATION_CSV_BYTES} UTF-8 bytes (${bytes} bytes)`,
+    });
+  }
+});
 
 export const transcriptIngestRequestSchema = z.object({
   object_slug: slugSchema,
@@ -718,13 +732,26 @@ export const migrationNumberFormatSchema = z.enum(['auto', 'us', 'eu']);
 export const migrationImportRequestSchema = z.object({
   source: z.enum(['salesforce', 'hubspot', 'folk', 'attio', 'apollo']),
   default_pipeline_slug: slugSchema.optional(),
-  companies_csv: z.string().max(5_000_000).optional(),
-  people_csv: z.string().max(5_000_000).optional(),
-  deals_csv: z.string().max(5_000_000).optional(),
+  companies_csv: z.string().max(MAX_MIGRATION_CSV_BYTES).optional(),
+  people_csv: z.string().max(MAX_MIGRATION_CSV_BYTES).optional(),
+  deals_csv: z.string().max(MAX_MIGRATION_CSV_BYTES).optional(),
   dry_run: z.boolean().optional(),
   number_format: migrationNumberFormatSchema.optional(),
   confirm_ambiguous_matches: z.boolean().optional(),
-}).strict();
+}).strict().superRefine((val, ctx) => {
+  const encoder = new TextEncoder();
+  const totalBytes =
+    (val.companies_csv ? encoder.encode(val.companies_csv).byteLength : 0) +
+    (val.people_csv ? encoder.encode(val.people_csv).byteLength : 0) +
+    (val.deals_csv ? encoder.encode(val.deals_csv).byteLength : 0);
+  if (totalBytes > MAX_MIGRATION_CSV_BYTES) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['companies_csv'],
+      message: `Combined CSV payload exceeds ${MAX_MIGRATION_CSV_BYTES} UTF-8 bytes (${totalBytes} bytes; HTTP body limit is ${LARGE_CSV_BODY_LIMIT_BYTES} bytes)`,
+    });
+  }
+});
 
 export const pipelineWaterfallRequestSchema = z.object({
   start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),

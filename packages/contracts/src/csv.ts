@@ -19,8 +19,23 @@ export interface NormalizedHeaderCollision {
   warning: string;
 }
 
+export class CsvMalformedError extends Error {
+  readonly code = 'MALFORMED_CSV';
+  readonly line: number;
+  readonly details?: Record<string, unknown>;
+
+  constructor(message: string, line: number, details?: Record<string, unknown>) {
+    super(message);
+    this.name = 'CsvMalformedError';
+    this.line = line;
+    this.details = details;
+  }
+}
+
 export interface CsvParseRowError {
   rowIndex: number;
+  line?: number;
+  code?: string;
   column: string;
   value: string;
   message: string;
@@ -35,6 +50,7 @@ export interface ParsedCsvResult {
   headerCollisions: NormalizedHeaderCollision[];
   warnings: string[];
   errors: CsvParseRowError[];
+  fatalError?: CsvMalformedError;
 }
 
 const DEFAULT_COLUMN_ALIASES: Record<string, Record<string, string>> = {
@@ -126,11 +142,24 @@ const DEFAULT_COLUMN_ALIASES: Record<string, Record<string, string>> = {
   },
 };
 
-function parseCsvLine(text: string): string[][] {
-  const rows: string[][] = [];
+interface ParsedCsvPhysicalRow {
+  line: number;
+  cells: string[];
+}
+
+function parseCsvMatrix(rawText: string): {
+  rows: ParsedCsvPhysicalRow[];
+  unterminatedQuoteLine: number | null;
+} {
+  const text = rawText.replace(/^\uFEFF/, '');
+  const rows: ParsedCsvPhysicalRow[] = [];
   let row: string[] = [];
   let field = '';
   let inQuotes = false;
+  let lineNum = 1;
+  let rowStartLine = 1;
+  let rowHasContent = false;
+  let quoteStartLine = 1;
 
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
@@ -143,35 +172,70 @@ function parseCsvLine(text: string): string[][] {
           inQuotes = false;
         }
       } else {
-        field += ch;
+        if (ch === '\r') {
+          if (text[i + 1] === '\n') {
+            field += '\r\n';
+            i += 1;
+          } else {
+            field += '\r';
+          }
+          lineNum += 1;
+        } else {
+          if (ch === '\n') lineNum += 1;
+          field += ch;
+        }
       }
       continue;
     }
 
-    if (ch === '"') {
+    if (!rowHasContent && ch !== '\r' && ch !== '\n') {
+      rowStartLine = lineNum;
+      rowHasContent = true;
+    }
+
+    if (ch === '"' && field.trim().length === 0) {
+      field = '';
       inQuotes = true;
+      quoteStartLine = lineNum;
     } else if (ch === ',') {
       row.push(field.trim());
       field = '';
     } else if (ch === '\r') {
       if (text[i + 1] === '\n') i += 1;
       row.push(field.trim());
-      if (row.some((c) => c.length > 0)) rows.push(row);
+      if (row.some((c) => c.length > 0)) {
+        rows.push({ line: rowStartLine, cells: row });
+      }
       row = [];
       field = '';
+      rowHasContent = false;
+      lineNum += 1;
     } else if (ch === '\n') {
       row.push(field.trim());
-      if (row.some((c) => c.length > 0)) rows.push(row);
+      if (row.some((c) => c.length > 0)) {
+        rows.push({ line: rowStartLine, cells: row });
+      }
       row = [];
       field = '';
+      rowHasContent = false;
+      lineNum += 1;
     } else {
       field += ch;
     }
   }
 
+  if (inQuotes) {
+    return {
+      rows: rows.length > 0 ? [rows[0]!] : [],
+      unterminatedQuoteLine: quoteStartLine,
+    };
+  }
+
   row.push(field.trim());
-  if (row.some((c) => c.length > 0)) rows.push(row);
-  return rows;
+  if (row.some((c) => c.length > 0)) {
+    rows.push({ line: rowStartLine, cells: row });
+  }
+  return { rows, unterminatedQuoteLine: null };
 }
 
 export function normalizeCsvHeader(raw: string): string {
@@ -318,9 +382,39 @@ export function parseCsvRecords(
   objectSlug: string,
   columnMap?: Record<string, string>,
 ): ParsedCsvResult {
-  const matrix = parseCsvLine(csvText.replace(/^\uFEFF/, '').trim());
+  const { rows: matrix, unterminatedQuoteLine } = parseCsvMatrix(csvText);
+  if (unterminatedQuoteLine !== null) {
+    const rawHeaders = matrix[0]?.cells ?? [];
+    const headerCollisions = detectNormalizedHeaderCollisions(rawHeaders);
+    const message = `Malformed CSV: unterminated quoted field starting on line ${unterminatedQuoteLine}`;
+    const fatalError = new CsvMalformedError(message, unterminatedQuoteLine, {
+      kind: 'unterminated_quote',
+      line: unterminatedQuoteLine,
+    });
+    return {
+      headers: rawHeaders,
+      rawHeaders,
+      rows: [],
+      rawRows: [],
+      rawRowCount: 0,
+      headerCollisions,
+      warnings: [...headerCollisions.map((c) => c.warning), message],
+      errors: [
+        {
+          rowIndex: 0,
+          line: unterminatedQuoteLine,
+          code: 'MALFORMED_CSV',
+          column: '',
+          value: '',
+          message,
+        },
+      ],
+      fatalError,
+    };
+  }
+
   if (matrix.length < 2) {
-    const rawHeaders = matrix[0] ?? [];
+    const rawHeaders = matrix[0]?.cells ?? [];
     const headerCollisions = detectNormalizedHeaderCollisions(rawHeaders);
     return {
       headers: rawHeaders,
@@ -334,7 +428,8 @@ export function parseCsvRecords(
     };
   }
 
-  const rawHeaders = matrix[0]!;
+  const rawHeaders = matrix[0]!.cells;
+  const expectedColumns = rawHeaders.length;
   const isRawImport = objectSlug === 'raw_import';
   const aliases = DEFAULT_COLUMN_ALIASES[objectSlug] ?? {};
   const standardCols = STANDARD_OBJECT_COLUMNS[objectSlug];
@@ -350,7 +445,22 @@ export function parseCsvRecords(
   const rows: Record<string, unknown>[] = [];
   const rawRows: ParsedCsvCellEntry[][] = [];
   for (let i = 1; i < matrix.length; i++) {
-    const cells = matrix[i]!;
+    const physicalRow = matrix[i]!;
+    const cells = physicalRow.cells;
+    if (cells.length !== expectedColumns) {
+      const message = `Malformed CSV row ${physicalRow.line}: expected ${expectedColumns} columns, found ${cells.length}`;
+      warnings.push(message);
+      errors.push({
+        rowIndex: i - 1,
+        line: physicalRow.line,
+        code: 'INCONSISTENT_ROW_WIDTH',
+        column: '',
+        value: cells.join(','),
+        message,
+      });
+      continue;
+    }
+
     const rec: Record<string, unknown> = {};
     const customFields: Record<string, unknown> = {};
     const rawEntries: ParsedCsvCellEntry[] = [];
@@ -388,7 +498,7 @@ export function parseCsvRecords(
             value: rawCell,
             message: coerced.error,
           });
-          warnings.push(`Row ${i}: column "${rawHeaderOriginal || targetField}" — ${coerced.error}`);
+          warnings.push(`Row ${physicalRow.line}: column "${rawHeaderOriginal || targetField}" — ${coerced.error}`);
           continue;
         }
         val = coerced.value;
@@ -446,7 +556,7 @@ export function parseCsvRecords(
       rows.push(rec);
       rawRows.push(rawEntries);
       for (const re of rowErrors) {
-        errors.push({ rowIndex, ...re });
+        errors.push({ rowIndex, line: physicalRow.line, ...re });
       }
     }
   }

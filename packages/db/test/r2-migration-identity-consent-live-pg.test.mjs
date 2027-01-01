@@ -135,14 +135,14 @@ describe('Astra 6.3 R2 P0-2..P0-5: generic deal import, money/partial-update saf
       {
         source: 'folk',
         companiesCsv: 'Name,URLs,Industry,Status\nVelocity Cloud,https://velocitycloud.io,SaaS,Prospect\nNorthstar Studio,https://northstarstudio.co,Digital Agency,Customer',
-        peopleCsv: 'Full Name,Emails,Job Title,Company,Company Website,Groups\nElena Park,elena@velocitycloud.io,VP RevOps,Velocity Cloud,https://velocitycloud.io,"Target Accounts;Q1 Buyers"\nDevon Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,https://northstarstudio.co,Target Accounts',
+        peopleCsv: 'Full Name,Emails,Job Title,Company,Company Website,Groups\nElena Park,elena@velocitycloud.io,VP RevOps,Velocity Cloud,https://velocitycloud.io,"Target Contacts;Q1 Buyers"\nDevon Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,https://northstarstudio.co,Target Contacts',
         dealsCsv: 'Name,Value,Status,Close Date,Company\nVelocity Cloud Annual Platform,$68000,Proposal,2027-02-15,Velocity Cloud\nNorthstar Website Redesign Sprint,$28000,Discovery,2027-01-30,Northstar Studio',
         expected: { companies: 2, people: 2, deals: 2 },
       },
       {
         source: 'attio',
         companiesCsv: 'Record ID,Name,Domains,Categories,Estimated ARR\nattio_co_1,Velocity Cloud,velocitycloud.io,SaaS,$120000\nattio_co_2,Northstar Studio,northstarstudio.co,Digital Agency,$85000',
-        peopleCsv: 'Record ID,First Name,Last Name,Primary Email,Job Title,Associated Company,Associated Company Domain,Lists\nattio_p_1,Elena,Park,elena@velocitycloud.io,VP RevOps,Velocity Cloud,velocitycloud.io,Target Accounts\nattio_p_2,Devon,Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,northstarstudio.co,Target Accounts',
+        peopleCsv: 'Record ID,First Name,Last Name,Primary Email,Job Title,Associated Company,Associated Company Domain,Lists\nattio_p_1,Elena,Park,elena@velocitycloud.io,VP RevOps,Velocity Cloud,velocitycloud.io,Target Contacts\nattio_p_2,Devon,Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,northstarstudio.co,Target Contacts',
         dealsCsv: 'Record ID,Name,Deal Stage,Deal Value,Expected Close Date,Associated Company,Associated Company Domain\nattio_d_1,Velocity Cloud Annual Platform,Proposal,$68000,2027-02-15,Velocity Cloud,velocitycloud.io\nattio_d_2,Northstar Redesign Sprint,Discovery,$28000,2027-01-30,Northstar Studio,northstarstudio.co',
         expected: { companies: 2, people: 2, deals: 2 },
       },

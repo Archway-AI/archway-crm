@@ -333,6 +333,7 @@ export const gtmCaptureRequestSchema = z.object({
     email: z.string().email().max(240).optional(),
     title: z.string().max(200).optional(),
     linkedin_url: z.string().url().max(500).optional(),
+    consent_state: z.enum(['granted', 'withdrawn', 'pending', 'unknown']).optional(),
   }).strict().optional(),
   company: z.object({
     name: z.string().min(1).max(200),
