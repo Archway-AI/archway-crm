@@ -643,12 +643,41 @@ async function main() {
     const m365FinalDelta = 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=j18_final_2';
     const m365SentDelta = 'https://graph.microsoft.com/v1.0/me/mailFolders/sentitems/messages/delta?$deltatoken=j18_sent_done';
     const m365OutboundSends = [];
+    const m365DraftsById = new Map();
     let m365ReplyFromEmail = 'reply-m365@j18.example';
     const m365Adapter = new Microsoft365GraphAdapter({
       now: () => new Date(),
       fetch: async (url, init) => {
         const u = String(url);
-        if (u.includes('/me/sendMail')) {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'POST' && u.endsWith('/me/messages')) {
+          const draftPayload = JSON.parse(String(init?.body ?? '{}'));
+          if ('internetMessageId' in draftPayload) {
+            return new Response('read-only internetMessageId rejected', { status: 400 });
+          }
+          const draftId = `m365_j18_draft_${m365DraftsById.size + 1}`;
+          m365DraftsById.set(draftId, draftPayload);
+          return new Response(
+            JSON.stringify({
+              id: draftId,
+              internetMessageId: `<${draftId}@j18.example>`,
+              conversationId: `conv_${draftId}`,
+            }),
+            { status: 201, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (method === 'POST' && /\/me\/messages\/[^/]+\/send$/.test(u)) {
+          const draftId = decodeURIComponent(u.split('/me/messages/')[1].replace(/\/send$/, ''));
+          const draftPayload = m365DraftsById.get(draftId);
+          if (!draftPayload) return new Response('draft not found', { status: 404 });
+          m365OutboundSends.push(JSON.stringify(draftPayload));
+          return new Response(null, { status: 202 });
+        }
+        if (method === 'POST' && u.includes('/me/sendMail')) {
+          const contentType = new Headers(init?.headers).get('content-type') ?? '';
+          if (!contentType.toLowerCase().startsWith('text/plain')) {
+            return new Response('JSON /me/sendMail must use Draft-then-Send', { status: 400 });
+          }
           m365OutboundSends.push(String(init?.body ?? ''));
           return new Response(null, { status: 202 });
         }

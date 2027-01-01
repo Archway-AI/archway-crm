@@ -64,7 +64,20 @@ export interface ExternalCalendarAdapter {
   ): Promise<CalendarEventResult>;
 }
 
-function normalizeCalendarTimestamp(raw: unknown, appendUtcIfNoZone: boolean): string | null {
+const UTC_TIMEZONE_NAMES = new Set(['utc', 'etc/utc', 'gmt']);
+
+function isAllowedUtcTimeZone(rawTimeZone: unknown): boolean {
+  if (rawTimeZone === undefined || rawTimeZone === null) return true;
+  if (typeof rawTimeZone !== 'string') return false;
+  const trimmed = rawTimeZone.trim();
+  if (!trimmed) return true;
+  return UTC_TIMEZONE_NAMES.has(trimmed.toLowerCase());
+}
+
+function normalizeCalendarTimestamp(
+  raw: unknown,
+  opts: { allowUtcZoneless: boolean; timeZone?: unknown },
+): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -72,8 +85,9 @@ function normalizeCalendarTimestamp(raw: unknown, appendUtcIfNoZone: boolean): s
     return null;
   }
   const hasZone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed);
-  if (!hasZone && !appendUtcIfNoZone) {
-    return null;
+  if (!hasZone) {
+    if (!opts.allowUtcZoneless) return null;
+    if (!isAllowedUtcTimeZone(opts.timeZone)) return null;
   }
   const candidate = hasZone ? trimmed : `${trimmed}Z`;
   const parsedMs = Date.parse(candidate);
@@ -86,10 +100,16 @@ function validateBusyInterval(
   calendarId: string,
   rawStart: unknown,
   rawEnd: unknown,
-  appendUtcIfNoZone: boolean,
+  opts: { allowUtcZoneless: boolean; startTimeZone?: unknown; endTimeZone?: unknown },
 ): CalendarBusyInterval {
-  const start = normalizeCalendarTimestamp(rawStart, appendUtcIfNoZone);
-  const end = normalizeCalendarTimestamp(rawEnd, appendUtcIfNoZone);
+  const start = normalizeCalendarTimestamp(rawStart, {
+    allowUtcZoneless: opts.allowUtcZoneless,
+    timeZone: opts.startTimeZone,
+  });
+  const end = normalizeCalendarTimestamp(rawEnd, {
+    allowUtcZoneless: opts.allowUtcZoneless,
+    timeZone: opts.endTimeZone,
+  });
   if (!start || !end) {
     throw new CalendarProviderError(
       provider,
@@ -241,7 +261,9 @@ export class GoogleCalendarAdapter implements ExternalCalendarAdapter {
         );
       }
       intervals.push(
-        validateBusyInterval('google_calendar', calendarKey, rawItem.start, rawItem.end, false),
+        validateBusyInterval('google_calendar', calendarKey, rawItem.start, rawItem.end, {
+          allowUtcZoneless: false,
+        }),
       );
     }
     return intervals;
@@ -370,6 +392,7 @@ export class Microsoft365CalendarAdapter implements ExternalCalendarAdapter {
         authorization: `Bearer ${opts.accessToken}`,
         'content-type': 'application/json',
         accept: 'application/json',
+        prefer: 'outlook.timezone="UTC"',
       },
       body: JSON.stringify({
         schedules: [scheduleEmail],
@@ -387,8 +410,8 @@ export class Microsoft365CalendarAdapter implements ExternalCalendarAdapter {
         error?: { message?: string; responseCode?: string } | string | null;
         scheduleItems?: Array<{
           status?: string;
-          start?: { dateTime?: string };
-          end?: { dateTime?: string };
+          start?: { dateTime?: string; timeZone?: string };
+          end?: { dateTime?: string; timeZone?: string };
         }>;
       }>;
     };
@@ -447,7 +470,11 @@ export class Microsoft365CalendarAdapter implements ExternalCalendarAdapter {
         scheduleEmail,
         rawItem.start?.dateTime,
         rawItem.end?.dateTime,
-        true,
+        {
+          allowUtcZoneless: true,
+          startTimeZone: rawItem.start?.timeZone,
+          endTimeZone: rawItem.end?.timeZone,
+        },
       );
       if (rawItem.status !== 'free') {
         intervals.push(interval);

@@ -524,3 +524,92 @@ test('R4 P0-5: Google FreeBusy and Microsoft Graph getSchedule reject malformed 
     );
   }
 });
+
+test('R4 P0-5: M365 getSchedule sends Prefer: outlook.timezone="UTC", accepts UTC/fractional/offset instants, and fails closed on zoneless non-UTC timeZone', async () => {
+  const capturedPreferHeaders = [];
+  const mcalUtc = new Microsoft365CalendarAdapter({
+    fetch: async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      capturedPreferHeaders.push(headers.get('prefer'));
+      return new Response(
+        JSON.stringify({
+          value: [
+            {
+              scheduleId: 'bob@archwayai.com',
+              scheduleItems: [
+                {
+                  status: 'busy',
+                  start: { dateTime: '2026-12-24T18:00:00.0000000', timeZone: 'UTC' },
+                  end: { dateTime: '2026-12-24T19:00:00.0000000', timeZone: 'UTC' },
+                },
+                {
+                  status: 'tentative',
+                  start: { dateTime: '2026-12-24T20:00:00' },
+                  end: { dateTime: '2026-12-24T21:00:00', timeZone: 'Etc/UTC' },
+                },
+                {
+                  status: 'busy',
+                  start: { dateTime: '2026-12-24T13:00:00-05:00' },
+                  end: { dateTime: '2026-12-24T11:00:00-08:00' },
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    },
+  });
+
+  const busy = await mcalUtc.fetchFreeBusy({
+    calendarEmail: 'bob@archwayai.com',
+    timeMin: '2026-12-24T00:00:00Z',
+    timeMax: '2026-12-25T00:00:00Z',
+    accessToken: 'm365.cal',
+  });
+  assert.deepEqual(capturedPreferHeaders, ['outlook.timezone="UTC"']);
+  assert.equal(busy.length, 3);
+  assert.equal(Date.parse(busy[0].start), Date.parse('2026-12-24T18:00:00.000Z'));
+  assert.equal(Date.parse(busy[0].end), Date.parse('2026-12-24T19:00:00.000Z'));
+  assert.equal(Date.parse(busy[1].start), Date.parse('2026-12-24T20:00:00.000Z'));
+  assert.equal(Date.parse(busy[1].end), Date.parse('2026-12-24T21:00:00.000Z'));
+  assert.equal(Date.parse(busy[2].start), Date.parse('2026-12-24T18:00:00.000Z'));
+  assert.equal(Date.parse(busy[2].end), Date.parse('2026-12-24T19:00:00.000Z'));
+
+  for (const nonUtcTz of ['America/New_York', 'Pacific Standard Time']) {
+    const mcalNonUtc = new Microsoft365CalendarAdapter({
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            value: [
+              {
+                scheduleId: 'bob@archwayai.com',
+                scheduleItems: [
+                  {
+                    status: 'busy',
+                    start: { dateTime: '2026-12-24T13:00:00.0000000', timeZone: nonUtcTz },
+                    end: { dateTime: '2026-12-24T14:00:00.0000000', timeZone: nonUtcTz },
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+    });
+    await assert.rejects(
+      () =>
+        mcalNonUtc.fetchFreeBusy({
+          calendarEmail: 'bob@archwayai.com',
+          timeMin: '2026-12-24T00:00:00Z',
+          timeMax: '2026-12-25T00:00:00Z',
+          accessToken: 'm365.cal',
+        }),
+      (err) =>
+        err instanceof CalendarProviderError &&
+        err.provider === 'm365_calendar' &&
+        err.code === 'INVALID_BUSY_INTERVAL',
+      `zoneless schedule item carrying non-UTC timeZone '${nonUtcTz}' must fail closed`,
+    );
+  }
+});

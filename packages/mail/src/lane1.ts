@@ -1836,14 +1836,27 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     if (!opts.accessToken) {
       throw new MailPolicyError('MISSING_CONNECT_TOKEN', 'M365 Graph send requires a runtime token resolved from connect_binding_ref');
     }
-    const extraHeaders = sanitizeOutboundHeaders(input.headers);
+    if (typeof input.idempotencyKey !== 'string' || !input.idempotencyKey.trim()) {
+      throw new MailPolicyError('MISSING_IDEMPOTENCY_KEY', 'M365 Graph send requires an idempotencyKey');
+    }
+    const idempotencyKey = assertSafeHeaderValue(input.idempotencyKey, 'Idempotency-Key').trim();
+    const extraHeaders = sanitizeOutboundHeaders(input.headers).filter(
+      ([name]) => name.toLowerCase() !== 'x-archway-idempotency-key',
+    );
+    const headersWithIdempotency: Array<[string, string]> = [
+      ['X-Archway-Idempotency-Key', idempotencyKey],
+      ...extraHeaders,
+    ];
     const safeThreadId =
       input.threadId !== undefined ? assertSafeHeaderValue(input.threadId, 'Thread-Id').trim() || null : null;
-    const rfcMessageId = buildDeterministicM365RfcMessageId(input);
     const hasNonXHeaders = extraHeaders.some(([name]) => !name.toLowerCase().startsWith('x-'));
 
     if (hasNonXHeaders || input.inReplyTo || (input.references && input.references.length > 0)) {
-      const mimeMessage = buildRepOutboundMimeMessage(input, extraHeaders, 'm365', rfcMessageId);
+      const rfcMessageId = buildDeterministicM365RfcMessageId({
+        fromEmail: input.fromEmail,
+        idempotencyKey,
+      });
+      const mimeMessage = buildRepOutboundMimeMessage(input, headersWithIdempotency, 'm365', rfcMessageId);
       const mimeBase64 = Buffer.from(mimeMessage, 'utf8').toString('base64');
       const res = await this.fetchImpl(`${this.baseUrl}/me/sendMail`, {
         method: 'POST',
@@ -1863,33 +1876,60 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     }
 
     const subject = assertSafeHeaderValue(input.subject, 'Subject');
-    const internetMessageHeaders = extraHeaders.map(([name, value]) => ({ name, value }));
+    const toEmail = assertSafeHeaderValue(input.toEmail, 'To').trim();
+    const internetMessageHeaders = headersWithIdempotency.map(([name, value]) => ({ name, value }));
 
-    const res = await this.fetchImpl(`${this.baseUrl}/me/sendMail`, {
+    // Use Graph's official Draft-then-Send flow so Exchange Online assigns the authoritative
+    // internetMessageId and conversationId without writing the read-only internetMessageId field.
+    const createRes = await this.fetchImpl(`${this.baseUrl}/me/messages`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${opts.accessToken}`,
         'content-type': 'application/json',
+        accept: 'application/json',
       },
       body: JSON.stringify({
-        message: {
-          subject,
-          internetMessageId: rfcMessageId,
-          body: input.html
-            ? { contentType: 'HTML', content: input.html }
-            : { contentType: 'Text', content: input.text },
-          toRecipients: [{ emailAddress: { address: input.toEmail } }],
-          ...(internetMessageHeaders.length > 0 ? { internetMessageHeaders } : {}),
-        },
-        saveToSentItems: true,
+        subject,
+        body: input.html
+          ? { contentType: 'HTML', content: input.html }
+          : { contentType: 'Text', content: input.text },
+        toRecipients: [{ emailAddress: { address: toEmail } }],
+        internetMessageHeaders,
       }),
     });
-    if (!res.ok) throw new Error(`Microsoft Graph send failed (${res.status}): ${await res.text()}`);
+    if (!createRes.ok) {
+      throw new Error(`Microsoft Graph draft create failed (${createRes.status}): ${await createRes.text()}`);
+    }
+    const draft = (await createRes.json()) as {
+      id?: string;
+      internetMessageId?: string;
+      conversationId?: string;
+    };
+    const draftId = readNonEmptyString(draft?.id);
+    if (!draftId) {
+      throw new Error('Microsoft Graph draft create returned response without message id');
+    }
+
+    const sendRes = await this.fetchImpl(`${this.baseUrl}/me/messages/${encodeURIComponent(draftId)}/send`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${opts.accessToken}`,
+      },
+    });
+    if (!sendRes.ok) {
+      throw new Error(`Microsoft Graph send failed (${sendRes.status}): ${await sendRes.text()}`);
+    }
+
+    const rawDraftInternetMessageId = readNonEmptyString(draft.internetMessageId);
+    const draftRfcMessageId = rawDraftInternetMessageId
+      ? normalizeRfcMessageId(rawDraftInternetMessageId) ?? rawDraftInternetMessageId
+      : undefined;
+    const draftThreadId = readNonEmptyString(draft.conversationId) ?? safeThreadId;
     return {
       provider: 'm365',
-      externalMessageId: rfcMessageId,
-      threadId: safeThreadId,
-      rfcMessageId,
+      externalMessageId: draftRfcMessageId ?? draftId,
+      threadId: draftThreadId,
+      ...(draftRfcMessageId ? { rfcMessageId: draftRfcMessageId } : {}),
     };
   }
 }
