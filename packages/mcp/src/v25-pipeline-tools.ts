@@ -4,7 +4,6 @@ import {
   deletePipelineRequestSchema,
   deletePipelineStageRequestSchema,
   PIPELINE_STARTER_TEMPLATES,
-  pipelineStageCategorySchema,
   replacePipelineStagesRequestSchema,
   transferDealPipelineRequestSchema,
   updatePipelineRequestSchema,
@@ -32,61 +31,24 @@ import {
 // Type-only, so index.ts can import this module without a runtime cycle.
 import type { McpToolDefinition } from './index.js';
 import { computeCanonicalInputDigest, type ActionLedgerPort } from './ledger.js';
+import { zodToJsonSchema, zodToMcpInputSchema } from './schema.js';
 
 const WARRANT_TOKEN = {
   type: 'string',
+  minLength: 8,
+  maxLength: 4096,
   description: 'Action Ledger war_v1 warrant. Omit it on the first call to request approval.',
 };
 
-const STAGE_GATE_SCHEMA = {
-  type: 'object',
-  description: 'Stage-Gate Blueprint enforced when deals enter this stage.',
-  properties: {
-    required_fields: {
-      type: 'array',
-      items: { type: 'string', minLength: 1, maxLength: 128 },
-      description: 'Deal field slugs that must be populated (e.g. amount_cents, close_date).',
-    },
-    required_link_roles: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Linked stakeholder roles required on the deal (e.g. champion, economic_buyer).',
-    },
-    rules: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          id: { type: 'string' },
-          field: { type: ['string', 'null'] },
-          expr: { type: 'string', minLength: 1, maxLength: 1000 },
-          message: { type: 'string', minLength: 1, maxLength: 300 },
-        },
-        required: ['id', 'expr', 'message'],
-      },
-    },
-    requires_approval: {
-      type: 'boolean',
-      description: 'Require an Action Ledger approval warrant when agents move deals into this stage.',
-    },
-  },
-};
+const CREATE_PIPELINE_JSON = zodToJsonSchema(createPipelineRequestSchema);
+const UPDATE_PIPELINE_JSON = zodToJsonSchema(updatePipelineRequestSchema);
+const DELETE_PIPELINE_JSON = zodToJsonSchema(deletePipelineRequestSchema);
+const CREATE_STAGE_JSON = zodToJsonSchema(createPipelineStageRequestSchema);
+const UPDATE_STAGE_JSON = zodToJsonSchema(updatePipelineStageRequestSchema);
+const REPLACE_STAGES_JSON = zodToJsonSchema(replacePipelineStagesRequestSchema);
+const DELETE_STAGE_JSON = zodToJsonSchema(deletePipelineStageRequestSchema);
 
-const STAGE_PROPERTIES = {
-  slug: { type: 'string', description: 'Lowercase snake_case stage slug.' },
-  name: { type: 'string', minLength: 1, maxLength: 128 },
-  position: { type: 'integer', minimum: 0, maximum: 1000 },
-  probability_bps: { type: 'integer', minimum: 0, maximum: 10000 },
-  stage_category: { type: 'string', enum: pipelineStageCategorySchema.options },
-  rotting_days: { type: ['integer', 'null'], minimum: 1, maximum: 365 },
-  stage_gate: STAGE_GATE_SCHEMA,
-};
-
-const STAGE_INPUT_SCHEMA = {
-  type: 'object',
-  properties: STAGE_PROPERTIES,
-  required: ['slug', 'name'],
-};
+const SLUG_PROP = { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' };
 
 export const CRM_V25_PIPELINE_MCP_TOOLS: McpToolDefinition[] = [
   {
@@ -121,35 +83,53 @@ export const CRM_V25_PIPELINE_MCP_TOOLS: McpToolDefinition[] = [
           type: 'string',
           enum: ['create', 'update', 'set_default', 'archive', 'delete'],
         },
-        slug: { type: 'string', description: 'Lowercase snake_case pipeline slug.' },
-        name: { type: 'string', minLength: 1, maxLength: 128 },
-        description: { type: ['string', 'null'], maxLength: 500 },
-        currency: { type: 'string', description: '3-letter ISO currency code (e.g. USD).' },
-        display_order: { type: 'integer', minimum: 0, maximum: 10000 },
-        is_default: { type: 'boolean' },
-        unarchive: { type: 'boolean', description: 'Restore an archived pipeline during update.' },
-        stages: {
-          type: 'array',
-          items: STAGE_INPUT_SCHEMA,
-          minItems: 1,
-          maxItems: 30,
-          description: 'Ordered stage definitions (required for action=create; must include at least one open stage).',
-        },
-        migrate_to_pipeline_slug: {
-          type: 'string',
-          description: 'Target active pipeline slug for active deals on archive or delete.',
-        },
-        migrate_to_stage_slug: {
-          type: 'string',
-          description: 'Target stage slug inside migrate_to_pipeline_slug.',
-        },
-        dry_run: {
-          type: 'boolean',
-          description: 'Preview archive/delete impact without modifying records.',
-        },
+        ...(CREATE_PIPELINE_JSON.properties as Record<string, unknown>),
+        unarchive: (UPDATE_PIPELINE_JSON.properties as Record<string, unknown>).unarchive,
+        migrate_to_pipeline_slug: (DELETE_PIPELINE_JSON.properties as Record<string, unknown>).migrate_to_pipeline_slug,
+        migrate_to_stage_slug: (DELETE_PIPELINE_JSON.properties as Record<string, unknown>).migrate_to_stage_slug,
+        dry_run: (DELETE_PIPELINE_JSON.properties as Record<string, unknown>).dry_run,
         warrant_token: WARRANT_TOKEN,
       },
       required: ['action', 'slug'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'create' },
+            ...(CREATE_PIPELINE_JSON.properties as Record<string, unknown>),
+          },
+          required: ['action', ...(CREATE_PIPELINE_JSON.required as string[])],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'update' },
+            slug: SLUG_PROP,
+            ...(UPDATE_PIPELINE_JSON.properties as Record<string, unknown>),
+          },
+          required: ['action', 'slug'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'set_default' },
+            slug: SLUG_PROP,
+          },
+          required: ['action', 'slug'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['archive', 'delete'] },
+            slug: SLUG_PROP,
+            migrate_to_pipeline_slug: (DELETE_PIPELINE_JSON.properties as Record<string, unknown>).migrate_to_pipeline_slug,
+            migrate_to_stage_slug: (DELETE_PIPELINE_JSON.properties as Record<string, unknown>).migrate_to_stage_slug,
+            dry_run: (DELETE_PIPELINE_JSON.properties as Record<string, unknown>).dry_run,
+            warrant_token: WARRANT_TOKEN,
+          },
+          required: ['action', 'slug'],
+        },
+      ],
     },
   },
   {
@@ -169,36 +149,61 @@ export const CRM_V25_PIPELINE_MCP_TOOLS: McpToolDefinition[] = [
           type: 'string',
           enum: ['add', 'update', 'reorder_replace', 'delete'],
         },
-        pipeline_slug: { type: 'string', description: 'Target pipeline slug.' },
-        stage_slug: { type: 'string', description: 'Target stage slug (required for update and delete).' },
+        pipeline_slug: { ...SLUG_PROP, description: 'Target pipeline slug.' },
+        stage_slug: { ...SLUG_PROP, description: 'Target stage slug (required for update and delete).' },
         stage: {
           type: 'object',
           description: 'Stage payload (requires slug and name for add; patch fields for update).',
-          properties: STAGE_PROPERTIES,
+          properties: CREATE_STAGE_JSON.properties,
         },
-        stages: {
-          type: 'array',
-          items: STAGE_INPUT_SCHEMA,
-          minItems: 1,
-          maxItems: 30,
-          description: 'Complete ordered stage list for action=reorder_replace.',
-        },
-        migrate_to_stage_slug: {
-          type: 'string',
-          description: 'Target stage slug in the same pipeline for active deals during action=delete.',
-        },
-        migrate_removed_to: {
-          type: 'object',
-          additionalProperties: { type: 'string' },
-          description: 'Map of removed_stage_slug -> retained_stage_slug for active deals during action=reorder_replace.',
-        },
-        dry_run: {
-          type: 'boolean',
-          description: 'Preview impact for reorder_replace or delete without modifying records.',
-        },
+        stages: (REPLACE_STAGES_JSON.properties as Record<string, unknown>).stages,
+        migrate_to_stage_slug: (DELETE_STAGE_JSON.properties as Record<string, unknown>).migrate_to_stage_slug,
+        migrate_removed_to: (REPLACE_STAGES_JSON.properties as Record<string, unknown>).migrate_removed_to,
+        dry_run: (DELETE_STAGE_JSON.properties as Record<string, unknown>).dry_run,
         warrant_token: WARRANT_TOKEN,
       },
       required: ['action', 'pipeline_slug'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'add' },
+            pipeline_slug: SLUG_PROP,
+            stage: CREATE_STAGE_JSON,
+          },
+          required: ['action', 'pipeline_slug', 'stage'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'update' },
+            pipeline_slug: SLUG_PROP,
+            stage_slug: SLUG_PROP,
+            stage: UPDATE_STAGE_JSON,
+            warrant_token: WARRANT_TOKEN,
+          },
+          required: ['action', 'pipeline_slug', 'stage_slug', 'stage'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'reorder_replace' },
+            pipeline_slug: SLUG_PROP,
+            ...(REPLACE_STAGES_JSON.properties as Record<string, unknown>),
+          },
+          required: ['action', 'pipeline_slug', 'stages'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'delete' },
+            pipeline_slug: SLUG_PROP,
+            stage_slug: SLUG_PROP,
+            ...(DELETE_STAGE_JSON.properties as Record<string, unknown>),
+          },
+          required: ['action', 'pipeline_slug', 'stage_slug'],
+        },
+      ],
     },
   },
   {
@@ -211,17 +216,18 @@ export const CRM_V25_PIPELINE_MCP_TOOLS: McpToolDefinition[] = [
       destructiveHint: false,
       requiresActionLedgerWarrant: true,
     },
-    inputSchema: {
-      type: 'object',
-      properties: {
+    inputSchema: zodToMcpInputSchema(transferDealPipelineRequestSchema, {
+      extraProperties: {
         deal_id: { type: 'string', format: 'uuid', description: 'UUID of the deal to transfer.' },
-        pipeline_slug: { type: 'string', description: 'Destination active pipeline slug.' },
-        stage_slug: { type: 'string', description: 'Destination stage slug within pipeline_slug.' },
-        notes: { type: 'string', maxLength: 1000, description: 'Optional rationale recorded in deal activity.' },
-        warrant_token: WARRANT_TOKEN,
       },
-      required: ['deal_id', 'pipeline_slug', 'stage_slug'],
-    },
+      extraRequired: ['deal_id'],
+      descriptions: {
+        pipeline_slug: 'Destination active pipeline slug.',
+        stage_slug: 'Destination stage slug within pipeline_slug.',
+        notes: 'Optional rationale recorded in deal activity.',
+        warrant_token: WARRANT_TOKEN.description,
+      },
+    }),
   },
 ];
 

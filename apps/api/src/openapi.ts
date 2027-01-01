@@ -39,6 +39,8 @@ import {
   customRolePolicySchema,
   dealOutcomeReturnStrokeSchema,
   decideAgentProposalRequestSchema,
+  deletePipelineRequestSchema,
+  deletePipelineStageRequestSchema,
   enrichBatchRequestSchema,
   enrichRecordRequestSchema,
   enrichmentPolicyUpsertSchema,
@@ -112,11 +114,15 @@ type OpenApiPathItem = Record<string, OpenApiOperation>;
 function isZodOptionalOrDefault(schema: unknown): boolean {
   let cur = schema as { _def?: Record<string, unknown> } | null | undefined;
   let guard = 0;
-  while (cur && typeof cur === 'object' && cur._def && guard < 8) {
+  while (cur && typeof cur === 'object' && cur._def && guard < 12) {
     guard += 1;
     const typeName = cur._def.typeName;
     if (typeName === 'ZodOptional' || typeName === 'ZodDefault') return true;
-    if (typeName === 'ZodEffects') {
+    if (typeName === 'ZodNullable') {
+      cur = cur._def.innerType as { _def?: Record<string, unknown> };
+      continue;
+    }
+    if (typeName === 'ZodEffects' || typeName === 'ZodPreprocess') {
       cur = cur._def.schema as { _def?: Record<string, unknown> };
       continue;
     }
@@ -161,9 +167,15 @@ function zodToOpenApiSchema(schema: unknown, depth = 0): OpenApiSchema {
       return { anyOf: [inner, { type: 'null' }] };
     }
     case 'ZodEffects':
+    case 'ZodPreprocess':
       return zodToOpenApiSchema(def.schema, depth + 1);
-    case 'ZodPipeline':
-      return zodToOpenApiSchema(def.in, depth + 1);
+    case 'ZodPipeline': {
+      const inSchema = zodToOpenApiSchema(def.in, depth + 1);
+      if (Object.keys(inSchema).length === 0 && def.out) {
+        return zodToOpenApiSchema(def.out, depth + 1);
+      }
+      return inSchema;
+    }
     case 'ZodString': {
       const out: OpenApiSchema = { type: 'string' };
       const checks = (def.checks as Array<Record<string, unknown>> | undefined) ?? [];
@@ -336,9 +348,16 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       record: anyObj,
       redirectedFrom: { type: ['string', 'null'] },
     }),
+    RecordQueryCursor: obj(
+      {
+        sort_value: { type: ['string', 'number', 'boolean', 'null'] },
+        record_id: { type: 'string', format: 'uuid' },
+      },
+      { required: ['sort_value', 'record_id'], additionalProperties: false },
+    ),
     ListEnvelope: envelope({
       rows: anyArr,
-      nextCursor: { type: ['string', 'null'] },
+      nextCursor: { anyOf: [{ $ref: '#/components/schemas/RecordQueryCursor' }, { type: 'null' }] },
     }),
     Record360Envelope: envelope({
       record: anyObj,
@@ -598,7 +617,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       dashboards: anyArr,
       dashboard: anyObj,
       waterfall: anyObj,
-      renewals: anyArr,
+      renewals: { anyOf: [anyObj, { type: 'null' }] },
       digest: anyObj,
       evidence_drop: anyObj,
     }),
@@ -963,6 +982,8 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     CustomRolePolicyRequest: zodToOpenApiSchema(customRolePolicySchema),
     DealOutcomeReturnStrokeRequest: zodToOpenApiSchema(dealOutcomeReturnStrokeSchema),
     DecideAgentProposalRequest: zodToOpenApiSchema(decideAgentProposalRequestSchema),
+    DeletePipelineRequest: zodToOpenApiSchema(deletePipelineRequestSchema),
+    DeletePipelineStageRequest: zodToOpenApiSchema(deletePipelineStageRequestSchema),
     EnrichBatchRequest: zodToOpenApiSchema(enrichBatchRequestSchema),
     EnrichRecordRequest: zodToOpenApiSchema(enrichRecordRequestSchema),
     EnrichmentPolicyUpsertRequest: zodToOpenApiSchema(enrichmentPolicyUpsertSchema),
@@ -1042,9 +1063,20 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     ),
     RecordQueryRequest: obj({
       filter: { anyOf: [anyObj, { type: 'null' }] },
-      sort: { anyOf: [anyObj, { type: 'null' }] },
-      cursor: { anyOf: [anyObj, { type: 'null' }] },
-      limit: { type: 'integer', minimum: 1, maximum: 500, default: 50 },
+      sort: {
+        anyOf: [
+          obj(
+            {
+              field: { type: 'string' },
+              dir: { type: 'string', enum: ['asc', 'desc'] },
+            },
+            { required: ['field', 'dir'], additionalProperties: false },
+          ),
+          { type: 'null' },
+        ],
+      },
+      cursor: { anyOf: [{ $ref: '#/components/schemas/RecordQueryCursor' }, { type: 'null' }] },
+      limit: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
       compact: { type: 'boolean', default: false },
       fields: strArr,
     }),
@@ -1829,6 +1861,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Auth'],
     auth: false,
     summary: 'Create the initial standalone workspace admin account and issue a signed acrm_usr token',
+    params: [qParam('org_id')],
     body: 'StandaloneAuthSetupRequest',
     status: '201',
     response: 'AuthEnvelope',
@@ -1838,6 +1871,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Auth'],
     auth: false,
     summary: 'Authenticate a standalone workspace user with email and password and issue a signed acrm_usr token',
+    params: [qParam('org_id')],
     body: 'StandaloneAuthLoginRequest',
     response: 'AuthEnvelope',
     errors: ['401', '403', '422'],
@@ -1957,6 +1991,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/pipelines', {
     tags: ['Pipelines'],
     summary: 'List deal pipelines, stages, and templates',
+    params: [qParam('include_archived', { type: 'boolean' })],
     response: 'PipelineEnvelope',
   });
   route('post', '/v1/pipelines', {
@@ -1986,8 +2021,11 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     params: [
       qParam('dry_run', { type: 'boolean' }),
       qParam('mode', { type: 'string', enum: ['archive', 'delete'] }),
-      qParam('migrate_to_pipeline'),
+      qParam('migrate_to_pipeline_slug'),
+      qParam('migrate_to_stage_slug'),
     ],
+    body: 'DeletePipelineRequest',
+    bodyRequired: false,
     response: 'PipelineEnvelope',
     errors: ['404', '409'],
   });
@@ -2022,7 +2060,9 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('delete', '/v1/pipelines/{slug}/stages/{stageSlug}', {
     tags: ['Pipelines'],
     summary: 'Delete pipeline stage with deal migration',
-    params: [qParam('migrate_to_stage'), qParam('dry_run', { type: 'boolean' })],
+    params: [qParam('migrate_to_stage_slug'), qParam('dry_run', { type: 'boolean' })],
+    body: 'DeletePipelineStageRequest',
+    bodyRequired: false,
     response: 'PipelineEnvelope',
     errors: ['404', '409'],
   });
@@ -2083,6 +2123,10 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/deleted-items', {
     tags: ['Records'],
     summary: 'List soft-deleted companies, contacts, deals, and custom records available for restore',
+    params: [
+      qParam('object_slug'),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 200 }),
+    ],
     response: 'WorkspaceEnvelope',
   });
   route('put', '/v1/objects/{slug}/upsert/{uniqueField}/{value}', {
@@ -2161,6 +2205,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/objects/{slug}/records/{id}/360', {
     tags: ['Records'],
     summary: 'Fetch 360 record context (links, quotes, activities, tasks, history, memories, documents)',
+    params: [qParam('compact', { type: 'boolean' })],
     response: 'Record360Envelope',
     errors: ['404'],
   });
@@ -2187,6 +2232,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Records'],
     summary: 'Send a 1:1 email directly from Record 360 with durable outbound intent idempotency, consent enforcement, and timeline logging',
     body: 'ComposeRecordEmailRequest',
+    status: '201',
     response: 'MailboxEnvelope',
     errors: ['403', '409', '422'],
   });
@@ -2471,6 +2517,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     params: [
       qParam('quarter', { type: 'string', example: '2026-Q4' }),
       qParam('currency', { type: 'string', default: 'USD' }),
+      qParam('pipeline'),
     ],
     response: 'ForecastEnvelope',
   });
@@ -2492,12 +2539,12 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/analytics/revenue', {
     tags: ['Analytics'],
     summary: 'Compute semantic-layer pipeline and closed revenue measures in integer cents',
-    params: [qParam('currency', { type: 'string', default: 'USD' })],
     response: 'AnalyticsEnvelope',
   });
   route('get', '/v1/analytics/attribution', {
     tags: ['Analytics'],
     summary: 'Multi-touch campaign & channel revenue attribution report',
+    params: [qParam('currency', { type: 'string' })],
     response: 'AnalyticsEnvelope',
   });
   route('get', '/v1/analytics/web-funnel', {
@@ -2648,6 +2695,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('post', '/v1/reports/dashboards/{slug}/send-digest', {
     tags: ['Analytics'],
     summary: 'Dispatch a report dashboard digest summary to Slack or configured channel',
+    params: [qParam('preview', { type: 'string', enum: ['1'] })],
     response: 'AnalyticsEnvelope',
   });
   route('post', '/v1/commerce/payments/webhook', {
@@ -2845,6 +2893,10 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       { name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['google', 'microsoft'] } },
       qParam('code', { type: 'string' }, true),
       qParam('state', { type: 'string' }, true),
+      qParam('error'),
+      qParam('error_description'),
+      qParam('format', { type: 'string', enum: ['json', 'html'] }),
+      qParam('timezone'),
     ],
     response: 'WorkspaceEnvelope',
   });
@@ -3002,6 +3054,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('post', '/v1/workspace/starter-packs/{packId}/apply', {
     tags: ['Workspace'],
     summary: 'Idempotently install a vertical starter pack (pipeline, ICP knowledge docs, SLA playbook, linked web form + booking scheduler)',
+    status: '201',
     response: 'WorkspaceEnvelope',
   });
   route('get', '/v1/workspace/portal-branding', {
@@ -3044,6 +3097,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/portals/tokens', {
     tags: ['Public Portals'],
     summary: 'List minted website lead forms, booking links, and quote room tokens',
+    params: [qParam('kind', { type: 'string', enum: ['quote_room', 'lead_form', 'booking_link'] })],
     response: 'PortalTokenEnvelope',
   });
   route('post', '/v1/portals/tokens', {
@@ -3086,6 +3140,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     auth: false,
     summary: 'CORS-enabled website and SaaS product intent event ingestion with real-time buying signal scoring and deduplicated /today outreach proposals',
     body: 'PublicTrackerIngestRequest',
+    status: '202',
     response: 'GtmEnvelope',
     errors: ['401', '422'],
   });
@@ -3125,6 +3180,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Public Portals'],
     auth: false,
     summary: 'Compute live free-busy meeting slots merging connected Google/M365 calendars and CRM bookings',
+    params: [qParam('days', { type: 'integer', minimum: 1, maximum: 60, default: 7 })],
     response: 'BookingEnvelope',
     errors: ['401'],
   });
@@ -3232,6 +3288,15 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/memory', {
     tags: ['Institutional Memory'],
     summary: 'List institutional deal/account memories (objections, concessions, competitors, commitments)',
+    params: [
+      qParam('object_slug'),
+      qParam('record_id', { type: 'string', format: 'uuid' }),
+      qParam('category', {
+        type: 'string',
+        enum: ['objection', 'concession', 'competitor', 'commitment', 'stakeholder_preference', 'enrichment'],
+      }),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 200 }),
+    ],
     response: 'MemoryEnvelope',
   });
   route('post', '/v1/memory', {
@@ -3278,6 +3343,10 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/intelligence/relationships', {
     tags: ['Intelligence'],
     summary: 'List computed relationship strength scores and warm-intro team graphs',
+    params: [
+      qParam('object_slug', { type: 'string', enum: ['company', 'person'] }),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 500, default: 100 }),
+    ],
     response: 'RelationshipEnvelope',
   });
   route('post', '/v1/intelligence/relationships/recompute', {
@@ -3317,6 +3386,11 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/webhooks/deliveries', {
     tags: ['Webhooks'],
     summary: 'List outbound webhook delivery logs & DLQ',
+    params: [
+      qParam('subscription_id', { type: 'string', format: 'uuid' }),
+      qParam('status'),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 200 }),
+    ],
     response: 'WebhookEnvelope',
   });
   route('post', '/v1/webhooks/deliveries/{id}/replay', {
@@ -3554,6 +3628,11 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/agents/leases', {
     tags: ['Multi-Agent Coordination'],
     summary: 'List active unexpired per-record leases held by agents',
+    params: [
+      qParam('object_slug'),
+      qParam('record_id', { type: 'string', format: 'uuid' }),
+      qParam('holder_agent_slug'),
+    ],
     response: 'AgentLeaseEnvelope',
   });
   route('post', '/v1/agents/leases', {
@@ -3581,6 +3660,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/agents/runs', {
     tags: ['Multi-Agent Coordination'],
     summary: 'List recent cross-bot runs and handoffs',
+    params: [
+      qParam('agent_slug'),
+      qParam('handoff_to_agent'),
+      qParam('object_slug'),
+      qParam('record_id', { type: 'string', format: 'uuid' }),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 200, default: 40 }),
+    ],
     response: 'AgentRunEnvelope',
   });
   route('post', '/v1/agents/runs', {
@@ -3601,6 +3687,10 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/agents/eval/runs', {
     tags: ['Agent Governance'],
     summary: 'List recorded agent shadow-eval and promotion gate runs',
+    params: [
+      qParam('agent_slug'),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 200, default: 50 }),
+    ],
     response: 'EvalRunEnvelope',
   });
   route('post', '/v1/agents/eval/runs', {
@@ -3630,7 +3720,10 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('post', '/v1/webhooks/transcripts/{provider}', {
     tags: ['Autopilot & AI'],
     summary: 'Ingest Granola, Fireflies, Zoom, Google Meet, or Recall.ai call transcript, extract verbatim MEDDPICC memories, and queue Stage-Gate auto-fill diffs',
-    params: [{ name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['granola', 'fireflies', 'zoom', 'google_meet', 'recall_ai'] } }],
+    params: [
+      { name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['granola', 'fireflies', 'zoom', 'google_meet', 'recall_ai'] } },
+      qParam('deal_id', { type: 'string', format: 'uuid' }),
+    ],
     body: 'TranscriptWebhookRequest',
     responses: {
       ...jsonResponse('200', 'Dry-run normalized transcript preview (no deal_id provided)', 'AgentProposalEnvelope'),
@@ -3671,16 +3764,22 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/agent/ask/history', {
     tags: ['AI & Agents'],
     summary: 'List recent grounded Ask & Act sessions for the current actor (or org for admins)',
+    params: [
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 100, default: 15 }),
+      qParam('actor_id'),
+    ],
     response: 'AskEnvelope',
   });
   route('get', '/v1/ask/bootstrap', {
     tags: ['AI & Agents'],
     summary: '1-RTT bootstrap for the full-screen Ask & Act workspace (threads, active turns, backfill jobs, embedding stats)',
+    params: [qParam('thread_id', { type: 'string', format: 'uuid' })],
     response: 'AskEnvelope',
   });
   route('get', '/v1/agent/ask/threads', {
     tags: ['AI & Agents'],
     summary: 'List actor-scoped multi-turn Ask & Act threads',
+    params: [qParam('limit', { type: 'integer', minimum: 1, maximum: 100, default: 25 })],
     response: 'AskEnvelope',
   });
   route('get', '/v1/agent/ask/threads/{threadId}', {
@@ -3726,6 +3825,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/agents/backfill-jobs', {
     tags: ['AI & Agents'],
     summary: 'List governed batch AI field backfill jobs',
+    params: [qParam('limit', { type: 'integer', minimum: 1, maximum: 100, default: 25 })],
     response: 'BackfillJobEnvelope',
   });
   route('get', '/v1/agents/backfill-jobs/{id}', {
@@ -3753,6 +3853,10 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/capture/suggestions', {
     tags: ['AI & Agents'],
     summary: 'List zero-entry auto-captured contact and company suggestions from synced emails, bookings, and transcripts',
+    params: [
+      qParam('status', { type: 'string', enum: ['pending', 'accepted', 'dismissed', 'all'], default: 'pending' }),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 200, default: 40 }),
+    ],
     response: 'CaptureEnvelope',
   });
   route('post', '/v1/capture/scan', {
@@ -3784,6 +3888,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/capture/policy', {
     tags: ['AI & Agents'],
     summary: 'Read mailbox auto-capture mode and plain-English exclusion categories',
+    params: [qParam('mailbox_key')],
     response: 'CaptureEnvelope',
   });
   route('put', '/v1/capture/policy', {
@@ -3824,6 +3929,11 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/meetings/prep', {
     tags: ['AI & Agents'],
     summary: 'List saved autonomous CRM-first Meeting Prep briefs',
+    params: [
+      qParam('object_slug'),
+      qParam('record_id', { type: 'string', format: 'uuid' }),
+      qParam('booking_id', { type: 'string', format: 'uuid' }),
+    ],
     response: 'MeetingPrepEnvelope',
   });
   route('post', '/v1/meetings/prep', {
@@ -3887,6 +3997,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/views', {
     tags: ['Directory & Views'],
     summary: 'List saved Directory views (filters, column layouts, sort specs)',
+    params: [qParam('object_slug')],
     response: 'WorkspaceEnvelope',
   });
   route('post', '/v1/views', {
@@ -3924,6 +4035,11 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/notifications', {
     tags: ['Collaboration'],
     summary: 'List rep notifications (@mentions, buyer Deal Room Q&A, quote signatures, transcript review cards) with unread count',
+    params: [
+      qParam('unread_only', { type: 'boolean' }),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 100 }),
+      qParam('recipient_actor_id'),
+    ],
     response: 'NotificationEnvelope',
   });
   route('post', '/v1/notifications/read', {
@@ -3995,6 +4111,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/formula-fields', {
     tags: ['Data Model'],
     summary: 'List computed formula and rollup field definitions',
+    params: [qParam('object_slug')],
     response: 'DataModelRuleEnvelope',
   });
   route('post', '/v1/formula-fields', {
@@ -4050,6 +4167,10 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/reports/bootstrap', {
     tags: ['Analytics'],
     summary: 'Fetch revenue measures, pipeline board, quarterly forecast, multi-touch attribution, report widgets with pre-evaluated analytics, and object metadata in one request',
+    params: [
+      qParam('quarter'),
+      qParam('currency'),
+    ],
     response: 'AnalyticsEnvelope',
   });
 
@@ -4129,6 +4250,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/analytics/threading-gaps', {
     tags: ['Analytics'],
     summary: 'Buying committee multi-threading gaps',
+    params: [qParam('min_amount_cents', { type: 'integer', minimum: 0, default: 2500000 })],
     response: 'AnalyticsEnvelope',
   });
   route('post', '/v1/analytics/threading-gaps/queue-proposals', {
@@ -4222,11 +4344,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/admin/territories', {
     tags: ['Admin'],
     summary: 'List territory rules',
+    params: [qParam('object_slug', { type: 'string', enum: ['company', 'person', 'deal'] })],
     response: 'AdminEnvelope',
   });
   route('post', '/v1/admin/territories', {
     tags: ['Admin'],
     summary: 'Save territory rule',
+    params: [qParam('create_only', { type: 'boolean' })],
     body: 'TerritoryRuleUpsertRequest',
     status: '201',
     response: 'AdminEnvelope',

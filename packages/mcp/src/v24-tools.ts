@@ -6,8 +6,6 @@ import {
   createFieldBackfillJobSchema,
   enrichBatchRequestSchema,
   enrichmentPolicyUpsertSchema,
-  enrichmentProviderSlugSchema,
-  gtmOriginBucketSchema,
   reindexEmbeddingsRequestSchema,
   semanticSourceKindSchema,
   slackNotifyRequestSchema,
@@ -30,16 +28,21 @@ import { CrmDomainError, type ActorContext } from '@archwayai/crm-db';
 // Type-only, so index.ts can import this module without a runtime cycle.
 import type { McpToolDefinition } from './index.js';
 import { computeCanonicalInputDigest, type ActionLedgerPort } from './ledger.js';
+import { zodToJsonSchema, zodToMcpInputSchema } from './schema.js';
 
-const SECRET_REF = {
-  type: 'string',
-  description: 'A secret reference such as connect:<profile>/<binding> or env:NAME. Never a raw credential.',
-};
 const SOURCE_KINDS = { type: 'array', items: { type: 'string', enum: semanticSourceKindSchema.options } };
 const WARRANT_TOKEN = {
   type: 'string',
   description: 'Action Ledger war_v1 warrant. Omit it on the first call to request approval.',
 };
+
+const APPLY_SCHEMA_FIELD_ZOD = askSchemaProposalSchema
+  .omit({ id: true, rationale: true })
+  .partial({ label: true, field_type: true });
+const ENRICHMENT_POLICY_JSON = zodToJsonSchema(enrichmentPolicyUpsertSchema);
+const TERRITORY_RULE_JSON = zodToJsonSchema(territoryRuleUpsertSchema);
+const TEAM_UPSERT_JSON = zodToJsonSchema(teamUpsertSchema);
+const SSO_PROVIDER_UPSERT_JSON = zodToJsonSchema(ssoProviderUpsertSchema);
 
 export const CRM_V24_MCP_TOOLS: McpToolDefinition[] = [
   // =========================================================================
@@ -49,18 +52,7 @@ export const CRM_V24_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_ask_v2',
     description: 'Ask a grounded question in a multi-turn thread. Returns a cited answer, tool traces, table and chart artifacts, proposed actions, and proposed schema fields. Pass thread_id to continue a thread.',
     annotations: { readOnlyHint: true, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        question: { type: 'string', minLength: 1, maxLength: 4000 },
-        thread_id: { type: 'string', format: 'uuid' },
-        route_context: { type: 'string', maxLength: 200 },
-        record_object_slug: { type: 'string' },
-        record_id: { type: 'string', format: 'uuid' },
-        enable_tools: { type: 'boolean' },
-      },
-      required: ['question'],
-    },
+    inputSchema: zodToMcpInputSchema(askRequestV24Schema),
   },
   {
     name: 'crm_list_ask_threads',
@@ -77,19 +69,11 @@ export const CRM_V24_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_apply_schema_field',
     description: 'Add a field to an object in the workspace config, such as one proposed by crm_ask_v2, and optionally start a propose-only backfill. Human admins only.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object_slug: { type: 'string' },
-        field_slug: { type: 'string' },
-        label: { type: 'string' },
-        field_type: { type: 'string', enum: askSchemaProposalSchema.shape.field_type.options },
-        options: { type: 'array', items: { type: 'string' }, maxItems: 40 },
+    inputSchema: zodToMcpInputSchema(APPLY_SCHEMA_FIELD_ZOD, {
+      extraProperties: {
         run_backfill: { type: 'boolean' },
-        backfill_prompt: { type: 'string', maxLength: 1000 },
       },
-      required: ['object_slug', 'field_slug'],
-    },
+    }),
   },
   {
     name: 'crm_run_field_backfill',
@@ -100,19 +84,12 @@ export const CRM_V24_MCP_TOOLS: McpToolDefinition[] = [
       destructiveHint: false,
       requiresActionLedgerWarrant: true,
     },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object_slug: { type: 'string' },
-        field_slug: { type: 'string' },
-        prompt: { type: 'string', minLength: 3, maxLength: 2000 },
-        filter_ast: { type: 'object', description: 'crm-kernel Filter AST that limits the target records.' },
-        mode: { type: 'string', enum: ['propose', 'apply'] },
-        max_records: { type: 'integer', minimum: 1, maximum: 250 },
-        warrant_token: WARRANT_TOKEN,
+    inputSchema: zodToMcpInputSchema(createFieldBackfillJobSchema, {
+      extraProperties: { warrant_token: WARRANT_TOKEN },
+      descriptions: {
+        filter_ast: 'crm-kernel Filter AST that limits the target records.',
       },
-      required: ['object_slug', 'field_slug', 'prompt'],
-    },
+    }),
   },
   {
     name: 'crm_apply_field_backfill',
@@ -123,16 +100,13 @@ export const CRM_V24_MCP_TOOLS: McpToolDefinition[] = [
       destructiveHint: false,
       requiresActionLedgerWarrant: true,
     },
-    inputSchema: {
-      type: 'object',
-      properties: {
+    inputSchema: zodToMcpInputSchema(applyFieldBackfillJobSchema, {
+      extraProperties: {
         job_id: { type: 'string', format: 'uuid' },
-        record_ids: { type: 'array', items: { type: 'string', format: 'uuid' }, maxItems: 250 },
-        min_confidence: { type: 'number', minimum: 0, maximum: 1 },
         warrant_token: WARRANT_TOKEN,
       },
-      required: ['job_id'],
-    },
+      extraRequired: ['job_id'],
+    }),
   },
 
   // =========================================================================
@@ -157,13 +131,7 @@ export const CRM_V24_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_reindex_embeddings',
     description: 'Re-embed recent CRM content for crm_search_semantic, optionally limited to some source kinds.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        source_kinds: SOURCE_KINDS,
-        limit: { type: 'integer', minimum: 1, maximum: 500 },
-      },
-    },
+    inputSchema: zodToMcpInputSchema(reindexEmbeddingsRequestSchema),
   },
 
   // =========================================================================
@@ -173,20 +141,7 @@ export const CRM_V24_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_send_slack_notification',
     description: 'Post a deal alert, approval card, digest, or test message to the connected Slack workspace. Pass dedupe_key to avoid repeat posts.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        event_kind: { type: 'string', enum: slackNotifyRequestSchema.shape.event_kind.removeDefault().options },
-        channel_id: { type: 'string' },
-        headline: { type: 'string', minLength: 1, maxLength: 200 },
-        body_markdown: { type: 'string', minLength: 1, maxLength: 4000 },
-        related_object_slug: { type: 'string' },
-        related_record_id: { type: 'string', format: 'uuid' },
-        proposal_id: { type: 'string', format: 'uuid' },
-        dedupe_key: { type: 'string', maxLength: 160 },
-      },
-      required: ['headline', 'body_markdown'],
-    },
+    inputSchema: zodToMcpInputSchema(slackNotifyRequestSchema),
   },
   {
     name: 'crm_send_meeting_prep_slack',
@@ -213,35 +168,26 @@ export const CRM_V24_MCP_TOOLS: McpToolDefinition[] = [
       properties: {
         action: { type: 'string', enum: ['get', 'update'] },
         policy: {
-          type: 'object',
+          ...ENRICHMENT_POLICY_JSON,
           description: 'Required for update. Omitted settings return to their defaults.',
-          properties: {
-            auto_enrich_on_create: { type: 'boolean' },
-            auto_enrich_on_capture: { type: 'boolean' },
-            refresh_after_days: { type: 'integer', minimum: 1, maximum: 365 },
-            provider_order: {
-              type: 'array',
-              items: { type: 'string', enum: enrichmentProviderSlugSchema.options },
-              minItems: 1,
-              maxItems: 8,
-            },
-            providers_config: {
-              type: 'object',
-              description: 'Settings keyed by provider slug.',
-              additionalProperties: {
-                type: 'object',
-                properties: {
-                  enabled: { type: 'boolean' },
-                  credential_ref: SECRET_REF,
-                  endpoint_url: { type: 'string', format: 'uri' },
-                  field_map: { type: 'object', additionalProperties: { type: 'string' } },
-                },
-              },
-            },
-          },
         },
       },
       required: ['action'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: { action: { type: 'string', const: 'get' } },
+          required: ['action'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'update' },
+            policy: ENRICHMENT_POLICY_JSON,
+          },
+          required: ['action', 'policy'],
+        },
+      ],
     },
   },
   {
@@ -253,16 +199,13 @@ export const CRM_V24_MCP_TOOLS: McpToolDefinition[] = [
       destructiveHint: false,
       requiresActionLedgerWarrant: true,
     },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object_slug: { type: 'string' },
-        record_ids: { type: 'array', items: { type: 'string', format: 'uuid' }, minItems: 1, maxItems: 50 },
-        apply_fields: { type: 'boolean' },
+    inputSchema: zodToMcpInputSchema(enrichBatchRequestSchema, {
+      extraProperties: {
+        object_slug: { type: 'string', enum: ['company', 'person'] },
         warrant_token: WARRANT_TOKEN,
       },
-      required: ['object_slug', 'record_ids'],
-    },
+      extraRequired: ['object_slug'],
+    }),
   },
   {
     name: 'crm_get_relationships',
@@ -294,38 +237,9 @@ export const CRM_V24_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_clip_upsert',
     description: 'Create or update a company, a person, or both from a web page, LinkedIn profile, or email thread, matching on domain and email. A match keeps its stored names. A note is logged on the person, or on the company when there is no person. Does not enrich (use crm_enrich_record). Pass at least one of company and person.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        source_url: { type: 'string', format: 'uri' },
-        source_kind: { type: 'string', enum: clipperUpsertRequestSchema.shape.source_kind.removeDefault().options },
-        origin_bucket: { type: 'string', enum: gtmOriginBucketSchema.options },
-        person: {
-          type: 'object',
-          properties: {
-            first_name: { type: 'string' },
-            last_name: { type: 'string' },
-            full_name: { type: 'string' },
-            email: { type: 'string', format: 'email' },
-            title: { type: 'string' },
-            linkedin_url: { type: 'string', format: 'uri' },
-          },
-        },
-        company: {
-          type: 'object',
-          properties: {
-            name: { type: 'string' },
-            domain: { type: 'string' },
-            industry: { type: 'string' },
-            linkedin_url: { type: 'string', format: 'uri' },
-          },
-          required: ['name'],
-        },
-        note: { type: 'string', maxLength: 4000 },
-        auto_enrich: { type: 'boolean' },
-      },
-      required: ['source_url'],
-    },
+    inputSchema: zodToMcpInputSchema(clipperUpsertRequestSchema, {
+      anyOf: [{ required: ['company'] }, { required: ['person'] }],
+    }),
   },
 
   // =========================================================================
@@ -346,37 +260,49 @@ export const CRM_V24_MCP_TOOLS: McpToolDefinition[] = [
         },
         slug: { type: 'string', description: 'Required for delete.' },
         rule: {
-          type: 'object',
+          ...TERRITORY_RULE_JSON,
           description: 'Required for upsert.',
-          properties: {
-            slug: { type: 'string' },
-            name: { type: 'string' },
-            priority: { type: 'integer', minimum: 1, maximum: 10000 },
-            enabled: { type: 'boolean' },
-            object_slug: { type: 'string', enum: ['company', 'person', 'deal'] },
-            conditions: {
-              type: 'object',
-              properties: {
-                industries: { type: 'array', items: { type: 'string' } },
-                domains_suffix: { type: 'array', items: { type: 'string' } },
-                currencies: { type: 'array', items: { type: 'string' } },
-                min_amount_cents: { type: 'integer', minimum: 0 },
-                max_amount_cents: { type: 'integer', minimum: 0 },
-                min_arr_cents: { type: 'integer', minimum: 0 },
-                regions: { type: 'array', items: { type: 'string' } },
-                lifecycle_stages: { type: 'array', items: { type: 'string' } },
-              },
-            },
-            assign_team_id: { type: 'string', format: 'uuid' },
-            assign_owner_id: { type: 'string' },
-            round_robin_actors: { type: 'array', items: { type: 'string' } },
-          },
-          required: ['slug', 'name'],
         },
         record: { type: 'object', description: 'Record fields to test. Required for evaluate.' },
         commit_cursor: { type: 'boolean', description: 'On evaluate, also advance the round-robin position.' },
       },
       required: ['action'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'list' },
+            object_slug: { type: 'string', enum: ['company', 'person', 'deal'] },
+          },
+          required: ['action'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'upsert' },
+            rule: TERRITORY_RULE_JSON,
+          },
+          required: ['action', 'rule'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'delete' },
+            slug: { type: 'string', minLength: 1 },
+          },
+          required: ['action', 'slug'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'evaluate' },
+            object_slug: { type: 'string', enum: ['company', 'person', 'deal'] },
+            record: { type: 'object' },
+            commit_cursor: { type: 'boolean' },
+          },
+          required: ['action', 'record'],
+        },
+      ],
     },
   },
   {
@@ -403,49 +329,59 @@ export const CRM_V24_MCP_TOOLS: McpToolDefinition[] = [
         slug: { type: 'string', description: 'Required for delete_team and delete_sso_provider.' },
         token_id: { type: 'string', format: 'uuid', description: 'Required for revoke_scim_token.' },
         team: {
-          type: 'object',
+          ...TEAM_UPSERT_JSON,
           description: 'Required for upsert_team.',
-          properties: {
-            slug: { type: 'string' },
-            name: { type: 'string' },
-            description: { type: 'string' },
-            parent_team_id: { type: 'string', format: 'uuid' },
-            manager_actor_id: { type: 'string' },
-            members: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  user_id: { type: 'string' },
-                  member_role: { type: 'string', enum: ['member', 'lead', 'manager'] },
-                },
-                required: ['user_id'],
-              },
-            },
-          },
-          required: ['slug', 'name'],
         },
         sso_provider: {
-          type: 'object',
+          ...SSO_PROVIDER_UPSERT_JSON,
           description: 'Required for upsert_sso_provider.',
-          properties: {
-            slug: { type: 'string' },
-            protocol: { type: 'string', enum: ['saml', 'oidc'] },
-            display_name: { type: 'string' },
-            issuer_url: { type: 'string', format: 'uri' },
-            sso_url: { type: 'string', format: 'uri' },
-            client_id: { type: 'string' },
-            client_credential_ref: SECRET_REF,
-            certificate_fingerprint_sha256: { type: 'string' },
-            domains: { type: 'array', items: { type: 'string' } },
-            default_role: { type: 'string', enum: ['admin', 'manager', 'rep', 'read_only'] },
-            jit_provisioning: { type: 'boolean' },
-            enabled: { type: 'boolean' },
-          },
-          required: ['slug', 'protocol', 'display_name', 'issuer_url', 'sso_url'],
         },
       },
       required: ['action'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            action: {
+              type: 'string',
+              enum: ['list_teams', 'list_sso_providers', 'list_scim_tokens', 'list_scim_users'],
+            },
+          },
+          required: ['action'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'upsert_team' },
+            team: TEAM_UPSERT_JSON,
+          },
+          required: ['action', 'team'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['delete_team', 'delete_sso_provider'] },
+            slug: { type: 'string', minLength: 1 },
+          },
+          required: ['action', 'slug'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'upsert_sso_provider' },
+            sso_provider: SSO_PROVIDER_UPSERT_JSON,
+          },
+          required: ['action', 'sso_provider'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'revoke_scim_token' },
+            token_id: { type: 'string', format: 'uuid' },
+          },
+          required: ['action', 'token_id'],
+        },
+      ],
     },
   },
 ];
