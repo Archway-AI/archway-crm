@@ -1024,6 +1024,50 @@
       "relrowsecurity": true,
       "relforcerowsecurity": true
     },
+    "public.crm_contact_email_identities": {
+      "kind": "r",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "@creator", "DELETE", false],
+        ["@creator", "@creator", "INSERT", false],
+        ["@creator", "@creator", "MAINTAIN", false],
+        ["@creator", "@creator", "REFERENCES", false],
+        ["@creator", "@creator", "SELECT", false],
+        ["@creator", "@creator", "TRIGGER", false],
+        ["@creator", "@creator", "TRUNCATE", false],
+        ["@creator", "@creator", "UPDATE", false],
+        ["@creator", "crm_app", "DELETE", false],
+        ["@creator", "crm_app", "INSERT", false],
+        ["@creator", "crm_app", "SELECT", false],
+        ["@creator", "crm_app", "UPDATE", false]
+      ],
+      "public": [],
+      "relkind": "r",
+      "implicit": false,
+      "policies": [
+        [
+          "tenant_isolation",
+          "*",
+          true,
+          [
+            "PUBLIC"
+          ],
+          "(org_id = ( SELECT public.archway_org_id() AS archway_org_id))",
+          "(org_id = ( SELECT public.archway_org_id() AS archway_org_id))"
+        ]
+      ],
+      "triggers": [],
+      "effective": [
+        "DELETE",
+        "INSERT",
+        "SELECT",
+        "UPDATE"
+      ],
+      "reloptions": null,
+      "relispartition": false,
+      "relrowsecurity": true,
+      "relforcerowsecurity": true
+    },
     "public.crm_custom_records": {
       "kind": "r",
       "owner": "@creator",
@@ -1320,7 +1364,12 @@
           "(org_id = ( SELECT public.archway_org_id() AS archway_org_id))"
         ]
       ],
-      "triggers": [],
+      "triggers": [
+        [
+          "O",
+          "CREATE TRIGGER crm_deals_validate_pipeline_stage BEFORE INSERT OR UPDATE OF pipeline_slug, stage_slug, archived_at ON public.crm_deals FOR EACH ROW EXECUTE FUNCTION public.crm_validate_deal_pipeline_stage()"
+        ]
+      ],
       "effective": [
         "DELETE",
         "INSERT",
@@ -1367,6 +1416,48 @@
       "triggers": [],
       "effective": [
         "DELETE",
+        "INSERT",
+        "SELECT",
+        "UPDATE"
+      ],
+      "reloptions": null,
+      "relispartition": false,
+      "relrowsecurity": true,
+      "relforcerowsecurity": true
+    },
+    "public.crm_email_suppressions": {
+      "kind": "r",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "@creator", "DELETE", false],
+        ["@creator", "@creator", "INSERT", false],
+        ["@creator", "@creator", "MAINTAIN", false],
+        ["@creator", "@creator", "REFERENCES", false],
+        ["@creator", "@creator", "SELECT", false],
+        ["@creator", "@creator", "TRIGGER", false],
+        ["@creator", "@creator", "TRUNCATE", false],
+        ["@creator", "@creator", "UPDATE", false],
+        ["@creator", "crm_app", "INSERT", false],
+        ["@creator", "crm_app", "SELECT", false],
+        ["@creator", "crm_app", "UPDATE", false]
+      ],
+      "public": [],
+      "relkind": "r",
+      "implicit": false,
+      "policies": [
+        [
+          "tenant_isolation",
+          "*",
+          true,
+          [
+            "PUBLIC"
+          ],
+          "(org_id = ( SELECT public.archway_org_id() AS archway_org_id))",
+          "(org_id = ( SELECT public.archway_org_id() AS archway_org_id))"
+        ]
+      ],
+      "triggers": [],
+      "effective": [
         "INSERT",
         "SELECT",
         "UPDATE"
@@ -1773,6 +1864,94 @@
       "relforcerowsecurity": true
     },
     "public.crm_fx_rates": {
+      "kind": "r",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "@creator", "DELETE", false],
+        ["@creator", "@creator", "INSERT", false],
+        ["@creator", "@creator", "MAINTAIN", false],
+        ["@creator", "@creator", "REFERENCES", false],
+        ["@creator", "@creator", "SELECT", false],
+        ["@creator", "@creator", "TRIGGER", false],
+        ["@creator", "@creator", "TRUNCATE", false],
+        ["@creator", "@creator", "UPDATE", false],
+        ["@creator", "crm_app", "DELETE", false],
+        ["@creator", "crm_app", "INSERT", false],
+        ["@creator", "crm_app", "SELECT", false],
+        ["@creator", "crm_app", "UPDATE", false]
+      ],
+      "public": [],
+      "relkind": "r",
+      "implicit": false,
+      "policies": [
+        [
+          "tenant_isolation",
+          "*",
+          true,
+          [
+            "PUBLIC"
+          ],
+          "(org_id = ( SELECT public.archway_org_id() AS archway_org_id))",
+          "(org_id = ( SELECT public.archway_org_id() AS archway_org_id))"
+        ]
+      ],
+      "triggers": [],
+      "effective": [
+        "DELETE",
+        "INSERT",
+        "SELECT",
+        "UPDATE"
+      ],
+      "reloptions": null,
+      "relispartition": false,
+      "relrowsecurity": true,
+      "relforcerowsecurity": true
+    },
+    "public.crm_import_manifest_rows": {
+      "kind": "r",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "@creator", "DELETE", false],
+        ["@creator", "@creator", "INSERT", false],
+        ["@creator", "@creator", "MAINTAIN", false],
+        ["@creator", "@creator", "REFERENCES", false],
+        ["@creator", "@creator", "SELECT", false],
+        ["@creator", "@creator", "TRIGGER", false],
+        ["@creator", "@creator", "TRUNCATE", false],
+        ["@creator", "@creator", "UPDATE", false],
+        ["@creator", "crm_app", "DELETE", false],
+        ["@creator", "crm_app", "INSERT", false],
+        ["@creator", "crm_app", "SELECT", false],
+        ["@creator", "crm_app", "UPDATE", false]
+      ],
+      "public": [],
+      "relkind": "r",
+      "implicit": false,
+      "policies": [
+        [
+          "tenant_isolation",
+          "*",
+          true,
+          [
+            "PUBLIC"
+          ],
+          "(org_id = ( SELECT public.archway_org_id() AS archway_org_id))",
+          "(org_id = ( SELECT public.archway_org_id() AS archway_org_id))"
+        ]
+      ],
+      "triggers": [],
+      "effective": [
+        "DELETE",
+        "INSERT",
+        "SELECT",
+        "UPDATE"
+      ],
+      "reloptions": null,
+      "relispartition": false,
+      "relrowsecurity": true,
+      "relforcerowsecurity": true
+    },
+    "public.crm_import_manifests": {
       "kind": "r",
       "owner": "@creator",
       "grants": [
@@ -4482,6 +4661,21 @@
       "prosecdef": true
     },
     "public.crm_reject_immutable_change()": {
+      "kind": "f",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "@creator", "EXECUTE", false]
+      ],
+      "public": [],
+      "prokind": "f",
+      "implicit": false,
+      "effective": [],
+      "proconfig": [
+        "search_path=pg_catalog, pg_temp"
+      ],
+      "prosecdef": false
+    },
+    "public.crm_validate_deal_pipeline_stage()": {
       "kind": "f",
       "owner": "@creator",
       "grants": [

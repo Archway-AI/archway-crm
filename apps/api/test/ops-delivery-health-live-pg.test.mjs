@@ -250,12 +250,6 @@ describe(
         primary_email_norm: 'owen.optedout@harborops.example',
         company_id: company.id,
       });
-      await withOrgWriteQuery(
-        appPool,
-        ORG_A,
-        `UPDATE public.crm_people SET consent_state = 'withdrawn' WHERE id = $1`,
-        [personWithdrawn.id],
-      );
 
       // 3. Seed 4 cadence runs:
       //    - runAwaiting: unacknowledged claim < 5m (awaiting_receipt)
@@ -294,6 +288,12 @@ describe(
       await withOrgWriteQuery(
         appPool,
         ORG_A,
+        `UPDATE public.crm_people SET consent_state = 'withdrawn' WHERE id = $1`,
+        [personWithdrawn.id],
+      );
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
         `UPDATE public.crm_cadence_runs SET status = 'stopped_consent', stopped_reason = 'Recipient withdrew consent' WHERE id = $1`,
         [runConsentStopped.id],
       );
@@ -329,7 +329,7 @@ describe(
       //    - 1 active in-flight leased booking_created item (must return 409 BUYER_EFFECT_IN_FLIGHT!)
       const deal = await repo.createRecord(adminCtx, 'deal', {
         title: 'Harbor Annual Plan',
-        pipeline_slug: 'default',
+        pipeline_slug: 'sales',
         stage_slug: 'proposal',
         amount_cents: 120_000,
         currency: 'USD',

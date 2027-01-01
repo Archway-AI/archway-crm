@@ -1,8 +1,11 @@
 import {
   isConsentImportColumn,
-  parseMoneyCentsDetailed,
   resolveConsentEntries,
 } from './importers.js';
+import {
+  normalizeIsoCurrency,
+  parseCanonicalMoney,
+} from './money.js';
 
 export interface ParsedCsvCellEntry {
   columnIndex: number;
@@ -34,6 +37,8 @@ export class CsvMalformedError extends Error {
 
 export interface CsvParseRowError {
   rowIndex: number;
+  /** Physical 1-based data row number (row 1 = first data row after header). */
+  sourceRowNumber?: number;
   line?: number;
   code?: string;
   column: string;
@@ -46,6 +51,10 @@ export interface ParsedCsvResult {
   rawHeaders: string[];
   rows: Record<string, unknown>[];
   rawRows: ParsedCsvCellEntry[][];
+  /** Physical 1-based data row number parallel to `rows`. */
+  rowSourceNumbers: number[];
+  /** Physical 1-based file line number parallel to `rows`. */
+  rowLineNumbers: number[];
   rawRowCount: number;
   headerCollisions: NormalizedHeaderCollision[];
   warnings: string[];
@@ -75,6 +84,7 @@ const DEFAULT_COLUMN_ALIASES: Record<string, Record<string, string>> = {
     estimated_arr: 'estimated_arr_cents',
     estimated_arr_usd: 'estimated_arr_cents',
     currency: 'currency',
+    company_currency: 'currency',
     owner: 'owner_id',
     owner_id: 'owner_id',
     stage: 'lifecycle_stage',
@@ -120,6 +130,7 @@ const DEFAULT_COLUMN_ALIASES: Record<string, Record<string, string>> = {
     value: 'amount_cents',
     amount_cents: 'amount_cents',
     currency: 'currency',
+    deal_currency: 'currency',
     close_date: 'close_date',
     closedate: 'close_date',
     expected_close_date: 'close_date',
@@ -142,20 +153,28 @@ const DEFAULT_COLUMN_ALIASES: Record<string, Record<string, string>> = {
   },
 };
 
-interface ParsedCsvPhysicalRow {
+export interface ParsedCsvPhysicalRow {
   line: number;
   cells: string[];
 }
 
-function parseCsvMatrix(rawText: string): {
+export interface StrictCsvMatrixResult {
   rows: ParsedCsvPhysicalRow[];
-  unterminatedQuoteLine: number | null;
-} {
+  fatalError?: CsvMalformedError;
+}
+
+/**
+ * Strict RFC-4180 CSV parser shared across generic CSV imports, incumbent CRM migrations,
+ * and UI previews. Rejects unterminated quoted fields, trailing characters after closing
+ * quotes (e.g. `"Quoted"junk`), and unescaped quotes inside unquoted fields.
+ */
+export function parseStrictCsvMatrix(rawText: string): StrictCsvMatrixResult {
   const text = rawText.replace(/^\uFEFF/, '');
   const rows: ParsedCsvPhysicalRow[] = [];
   let row: string[] = [];
   let field = '';
   let inQuotes = false;
+  let quoteClosed = false;
   let lineNum = 1;
   let rowStartLine = 1;
   let rowHasContent = false;
@@ -170,6 +189,7 @@ function parseCsvMatrix(rawText: string): {
           i += 1;
         } else {
           inQuotes = false;
+          quoteClosed = true;
         }
       } else {
         if (ch === '\r') {
@@ -188,15 +208,72 @@ function parseCsvMatrix(rawText: string): {
       continue;
     }
 
+    if (quoteClosed) {
+      if (ch === ',') {
+        row.push(field.trim());
+        field = '';
+        quoteClosed = false;
+        continue;
+      }
+      if (ch === '\r') {
+        if (text[i + 1] === '\n') i += 1;
+        row.push(field.trim());
+        if (row.some((c) => c.length > 0)) {
+          rows.push({ line: rowStartLine, cells: row });
+        }
+        row = [];
+        field = '';
+        rowHasContent = false;
+        quoteClosed = false;
+        lineNum += 1;
+        continue;
+      }
+      if (ch === '\n') {
+        row.push(field.trim());
+        if (row.some((c) => c.length > 0)) {
+          rows.push({ line: rowStartLine, cells: row });
+        }
+        row = [];
+        field = '';
+        rowHasContent = false;
+        quoteClosed = false;
+        lineNum += 1;
+        continue;
+      }
+      if (ch === ' ' || ch === '\t') {
+        continue;
+      }
+      const message = `Malformed CSV on line ${lineNum}: unexpected character "${ch}" after closing quote`;
+      return {
+        rows: rows.length > 0 ? [rows[0]!] : [],
+        fatalError: new CsvMalformedError(message, lineNum, {
+          kind: 'trailing_chars_after_quote',
+          line: lineNum,
+          character: ch,
+        }),
+      };
+    }
+
     if (!rowHasContent && ch !== '\r' && ch !== '\n') {
       rowStartLine = lineNum;
       rowHasContent = true;
     }
 
-    if (ch === '"' && field.trim().length === 0) {
-      field = '';
-      inQuotes = true;
-      quoteStartLine = lineNum;
+    if (ch === '"') {
+      if (field.trim().length === 0) {
+        field = '';
+        inQuotes = true;
+        quoteStartLine = lineNum;
+      } else {
+        const message = `Malformed CSV on line ${lineNum}: unexpected quote inside unquoted field`;
+        return {
+          rows: rows.length > 0 ? [rows[0]!] : [],
+          fatalError: new CsvMalformedError(message, lineNum, {
+            kind: 'unescaped_quote_in_field',
+            line: lineNum,
+          }),
+        };
+      }
     } else if (ch === ',') {
       row.push(field.trim());
       field = '';
@@ -225,9 +302,13 @@ function parseCsvMatrix(rawText: string): {
   }
 
   if (inQuotes) {
+    const message = `Malformed CSV: unterminated quoted field starting on line ${quoteStartLine}`;
     return {
       rows: rows.length > 0 ? [rows[0]!] : [],
-      unterminatedQuoteLine: quoteStartLine,
+      fatalError: new CsvMalformedError(message, quoteStartLine, {
+        kind: 'unterminated_quote',
+        line: quoteStartLine,
+      }),
     };
   }
 
@@ -235,7 +316,7 @@ function parseCsvMatrix(rawText: string): {
   if (row.some((c) => c.length > 0)) {
     rows.push({ line: rowStartLine, cells: row });
   }
-  return { rows, unterminatedQuoteLine: null };
+  return { rows };
 }
 
 export function normalizeCsvHeader(raw: string): string {
@@ -285,29 +366,8 @@ const MONEY_COERCE_FIELDS = new Set([
   'total_cents',
 ]);
 
-function coerceValue(
-  targetField: string,
-  rawHeader: string,
-  rawVal: string,
-): { value: unknown; error?: string } {
-  if (rawVal === '') return { value: undefined };
-  const isCentsHeader = rawHeader.endsWith('_cents');
-  if (MONEY_COERCE_FIELDS.has(targetField) || isCentsHeader || targetField.endsWith('_cents')) {
-    const parsed = parseMoneyCentsDetailed(rawVal, { alreadyCents: isCentsHeader });
-    if (parsed.cents !== undefined) return { value: parsed.cents };
-    if (parsed.invalid) {
-      return {
-        value: undefined,
-        error: parsed.warning ?? `Invalid monetary value "${rawVal}"`,
-      };
-    }
-    return { value: rawVal };
-  }
-  if (targetField === 'relationship_score' || targetField === 'probability_bps') {
-    const num = Number(rawVal);
-    return { value: Number.isFinite(num) ? Math.round(num) : undefined };
-  }
-  return { value: rawVal };
+function isMoneyTarget(targetField: string, rawHeader: string): boolean {
+  return MONEY_COERCE_FIELDS.has(targetField) || rawHeader.endsWith('_cents') || targetField.endsWith('_cents');
 }
 
 const STANDARD_OBJECT_COLUMNS: Record<string, ReadonlySet<string>> = {
@@ -382,31 +442,29 @@ export function parseCsvRecords(
   objectSlug: string,
   columnMap?: Record<string, string>,
 ): ParsedCsvResult {
-  const { rows: matrix, unterminatedQuoteLine } = parseCsvMatrix(csvText);
-  if (unterminatedQuoteLine !== null) {
+  const { rows: matrix, fatalError } = parseStrictCsvMatrix(csvText);
+  if (fatalError) {
     const rawHeaders = matrix[0]?.cells ?? [];
     const headerCollisions = detectNormalizedHeaderCollisions(rawHeaders);
-    const message = `Malformed CSV: unterminated quoted field starting on line ${unterminatedQuoteLine}`;
-    const fatalError = new CsvMalformedError(message, unterminatedQuoteLine, {
-      kind: 'unterminated_quote',
-      line: unterminatedQuoteLine,
-    });
     return {
       headers: rawHeaders,
       rawHeaders,
       rows: [],
       rawRows: [],
+      rowSourceNumbers: [],
+      rowLineNumbers: [],
       rawRowCount: 0,
       headerCollisions,
-      warnings: [...headerCollisions.map((c) => c.warning), message],
+      warnings: [...headerCollisions.map((c) => c.warning), fatalError.message],
       errors: [
         {
           rowIndex: 0,
-          line: unterminatedQuoteLine,
+          sourceRowNumber: 1,
+          line: fatalError.line,
           code: 'MALFORMED_CSV',
           column: '',
           value: '',
-          message,
+          message: fatalError.message,
         },
       ],
       fatalError,
@@ -421,6 +479,8 @@ export function parseCsvRecords(
       rawHeaders,
       rows: [],
       rawRows: [],
+      rowSourceNumbers: [],
+      rowLineNumbers: [],
       rawRowCount: 0,
       headerCollisions,
       warnings: headerCollisions.map((c) => c.warning),
@@ -444,7 +504,11 @@ export function parseCsvRecords(
 
   const rows: Record<string, unknown>[] = [];
   const rawRows: ParsedCsvCellEntry[][] = [];
+  const rowSourceNumbers: number[] = [];
+  const rowLineNumbers: number[] = [];
+
   for (let i = 1; i < matrix.length; i++) {
+    const sourceRowNumber = i;
     const physicalRow = matrix[i]!;
     const cells = physicalRow.cells;
     if (cells.length !== expectedColumns) {
@@ -452,6 +516,7 @@ export function parseCsvRecords(
       warnings.push(message);
       errors.push({
         rowIndex: i - 1,
+        sourceRowNumber,
         line: physicalRow.line,
         code: 'INCONSISTENT_ROW_WIDTH',
         column: '',
@@ -465,7 +530,45 @@ export function parseCsvRecords(
     const customFields: Record<string, unknown> = {};
     const rawEntries: ParsedCsvCellEntry[] = [];
     const rawConsentEntries: Array<readonly [string, unknown]> = [];
-    const rowErrors: Array<{ column: string; value: string; message: string }> = [];
+    const rowErrors: Array<{ code?: string; column: string; value: string; message: string }> = [];
+
+    // Pre-pass: resolve explicit currency cell first so monetary cells validate & scale with exact currency precision.
+    let explicitRowCurrency: string | undefined;
+    let currencyInvalid = false;
+    if (!isRawImport) {
+      for (let c = 0; c < mappedHeaders.length; c++) {
+        if (mappedHeaders[c] !== 'currency') continue;
+        const rawCell = cells[c] ?? '';
+        if (!rawCell) continue;
+        const normCcy = normalizeIsoCurrency(rawCell);
+        if (!normCcy.ok) {
+          currencyInvalid = true;
+          rowErrors.push({
+            code: normCcy.code,
+            column: rawHeaders[c] || 'currency',
+            value: rawCell,
+            message: normCcy.message,
+          });
+          warnings.push(`Row ${physicalRow.line}: column "${rawHeaders[c] || 'currency'}" — ${normCcy.message}`);
+        } else if (normCcy.currency) {
+          if (explicitRowCurrency && explicitRowCurrency !== normCcy.currency) {
+            currencyInvalid = true;
+            const msg = `Conflicting currency columns "${explicitRowCurrency}" and "${normCcy.currency}"`;
+            rowErrors.push({
+              code: 'CURRENCY_CONFLICT',
+              column: rawHeaders[c] || 'currency',
+              value: rawCell,
+              message: msg,
+            });
+            warnings.push(`Row ${physicalRow.line}: column "${rawHeaders[c] || 'currency'}" — ${msg}`);
+          } else {
+            explicitRowCurrency = normCcy.currency;
+          }
+        }
+      }
+    }
+
+    let inferredRowCurrency: string | undefined;
 
     for (let c = 0; c < mappedHeaders.length; c++) {
       const rawHeaderOriginal = rawHeaders[c] ?? '';
@@ -487,21 +590,58 @@ export function parseCsvRecords(
         continue;
       }
 
+      if (!isRawImport && targetField === 'currency') {
+        if (!currencyInvalid && explicitRowCurrency) {
+          rec.currency = explicitRowCurrency;
+        }
+        continue;
+      }
+
       let val: unknown;
       if (isRawImport) {
         val = rawCell === '' ? undefined : rawCell;
-      } else {
-        const coerced = coerceValue(targetField, rawHeader, rawCell);
-        if (coerced.error) {
+      } else if (rawCell === '') {
+        val = undefined;
+      } else if (isMoneyTarget(targetField, rawHeader)) {
+        const money = parseCanonicalMoney({
+          rawAmount: rawCell,
+          rawCurrency: currencyInvalid ? undefined : explicitRowCurrency,
+          alreadyMinorUnits: rawHeader.endsWith('_cents'),
+        });
+        if (!money.ok) {
+          const msg = money.error ?? money.warning ?? `Invalid monetary value "${rawCell}"`;
           rowErrors.push({
+            code: money.errorCode ?? 'INVALID_AMOUNT',
             column: rawHeaderOriginal || targetField,
             value: rawCell,
-            message: coerced.error,
+            message: msg,
           });
-          warnings.push(`Row ${physicalRow.line}: column "${rawHeaderOriginal || targetField}" — ${coerced.error}`);
+          warnings.push(`Row ${physicalRow.line}: column "${rawHeaderOriginal || targetField}" — ${msg}`);
           continue;
         }
-        val = coerced.value;
+        val = money.minorUnits;
+        if (money.warning) {
+          warnings.push(`Row ${physicalRow.line}: column "${rawHeaderOriginal || targetField}" — ${money.warning}`);
+        }
+        if (!explicitRowCurrency && !currencyInvalid && money.currency) {
+          if (inferredRowCurrency && inferredRowCurrency !== money.currency) {
+            const msg = `Conflicting embedded currencies "${inferredRowCurrency}" and "${money.currency}" in the same row`;
+            rowErrors.push({
+              code: 'CURRENCY_CONFLICT',
+              column: rawHeaderOriginal || targetField,
+              value: rawCell,
+              message: msg,
+            });
+            warnings.push(`Row ${physicalRow.line}: column "${rawHeaderOriginal || targetField}" — ${msg}`);
+            continue;
+          }
+          inferredRowCurrency = money.currency;
+        }
+      } else if (targetField === 'relationship_score' || targetField === 'probability_bps') {
+        const num = Number(rawCell);
+        val = Number.isFinite(num) ? Math.round(num) : undefined;
+      } else {
+        val = rawCell;
       }
 
       if (val === undefined || !targetField) continue;
@@ -535,6 +675,13 @@ export function parseCsvRecords(
         rec[targetField] = val;
       }
     }
+
+    if (!isRawImport && !explicitRowCurrency && !currencyInvalid && inferredRowCurrency) {
+      if (!standardCols || standardCols.has('currency')) {
+        rec.currency = inferredRowCurrency;
+      }
+    }
+
     if (!isRawImport && objectSlug === 'person' && rawConsentEntries.length > 0) {
       const resolvedConsent = resolveConsentEntries(
         rawConsentEntries,
@@ -555,8 +702,10 @@ export function parseCsvRecords(
       const rowIndex = rows.length;
       rows.push(rec);
       rawRows.push(rawEntries);
+      rowSourceNumbers.push(sourceRowNumber);
+      rowLineNumbers.push(physicalRow.line);
       for (const re of rowErrors) {
-        errors.push({ rowIndex, line: physicalRow.line, ...re });
+        errors.push({ rowIndex, sourceRowNumber, line: physicalRow.line, ...re });
       }
     }
   }
@@ -566,6 +715,8 @@ export function parseCsvRecords(
     rawHeaders,
     rows,
     rawRows,
+    rowSourceNumbers,
+    rowLineNumbers,
     rawRowCount: rows.length,
     headerCollisions,
     warnings,

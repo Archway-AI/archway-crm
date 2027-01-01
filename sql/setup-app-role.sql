@@ -11,7 +11,8 @@ DECLARE
   ];
   no_delete_tables text[] := ARRAY[
     'crm_outbound_mail_intents',
-    'crm_mailbox_daily_sends'
+    'crm_mailbox_daily_sends',
+    'crm_email_suppressions'
   ];
   known_tables text[] := ARRAY[
     'crm_object_definitions',
@@ -110,6 +111,10 @@ DECLARE
     'crm_agent_mutation_budgets',
     'crm_outbound_mail_intents',
     'crm_mailbox_daily_sends',
+    'crm_email_suppressions',
+    'crm_contact_email_identities',
+    'crm_import_manifests',
+    'crm_import_manifest_rows',
     'crm_audit_events',
     'crm_config_revisions'
   ];
@@ -210,6 +215,10 @@ BEGIN
   IF to_regprocedure('public.crm_reject_immutable_change()') IS NOT NULL THEN
     EXECUTE 'REVOKE ALL ON FUNCTION public.crm_reject_immutable_change() FROM PUBLIC';
     EXECUTE format('REVOKE ALL ON FUNCTION public.crm_reject_immutable_change() FROM %I', app_role);
+  END IF;
+  IF to_regprocedure('public.crm_validate_deal_pipeline_stage()') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.crm_validate_deal_pipeline_stage() FROM PUBLIC';
+    EXECUTE format('REVOKE ALL ON FUNCTION public.crm_validate_deal_pipeline_stage() FROM %I', app_role);
   END IF;
   IF to_regprocedure('public.crm_cosine_similarity(real[],real[])') IS NOT NULL THEN
     EXECUTE 'REVOKE ALL ON FUNCTION public.crm_cosine_similarity(real[], real[]) FROM PUBLIC';

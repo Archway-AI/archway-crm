@@ -21,6 +21,13 @@ import { canonicalDefaultPipelineOrderSql } from './default-pipeline.js';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { UPCOMING_BOOKINGS_SQL } from './upcoming-bookings.js';
 import { CrmDomainError, type ActorContext, type CrmRepository } from './repository.js';
+import {
+  extractPersonEmailIdentities,
+  findSuppressedEmailsTx,
+  suppressAllPersonEmailsTx,
+  syncContactEmailIdentitiesTx,
+  type ContactEmailIdentitySyncEntry,
+} from './suppressions.js';
 
 export interface MigrationConflict {
   object: 'company' | 'person' | 'deal';
@@ -31,6 +38,10 @@ export interface MigrationConflict {
     | 'multiple_name_matches'
     | 'identity_conflict'
     | 'invalid_currency'
+    | 'currency_conflict'
+    | 'invalid_amount'
+    | 'unmapped_stage'
+    | 'ambiguous_stage'
     | 'malformed_csv_row';
   incoming_title?: string;
   incoming_name?: string;
@@ -38,12 +49,27 @@ export interface MigrationConflict {
   incoming_domain?: string;
   incoming_external_id?: string | null;
   incoming_currency?: string;
+  incoming_amount?: string;
+  incoming_amount_cents?: number;
+  incoming_stage?: string;
+  source_row_number?: number;
   company_id?: string | null;
   line?: number;
   message?: string;
   matched_ids: string[];
   existing_external_ids: string[];
   action: 'skipped' | 'updated_confirmed';
+}
+
+export interface MigrationStageDistributionEntry {
+  source_stage: string;
+  destination_pipeline: string;
+  destination_stage: string | null;
+  destination_status: 'open' | 'won' | 'lost' | 'unmapped';
+  status: 'open' | 'won' | 'lost' | 'unmapped';
+  requires_mapping: boolean;
+  deal_count: number;
+  amount_by_currency: Record<string, number>;
 }
 
 export interface ExecuteIncumbentMigrationInput {
@@ -55,6 +81,7 @@ export interface ExecuteIncumbentMigrationInput {
   dryRun?: boolean;
   numberFormat?: MigrationNumberFormat;
   confirmAmbiguousMatches?: boolean;
+  stageMap?: Readonly<Record<string, string>>;
 }
 
 export interface ExecuteIncumbentMigrationResult {
@@ -71,6 +98,7 @@ export interface ExecuteIncumbentMigrationResult {
   conflicts: MigrationConflict[];
   suppressed_contacts: number;
   total_deal_amount_by_currency: Record<string, number>;
+  stage_distribution?: MigrationStageDistributionEntry[];
   warnings: string[];
 }
 
@@ -535,6 +563,8 @@ export class CrmPhase4Repository {
             validStages: defaultStages,
             validStagesByPipeline: stagesByPipeline,
             numberFormat: input.numberFormat,
+            stageMap: input.stageMap,
+            confirmAmbiguousMatches: confirmAmbiguous,
           },
         );
       } catch (err) {
@@ -547,6 +577,51 @@ export class CrmPhase4Repository {
       const warnings = [...preParseWarnings, ...bundle.warnings];
       const conflicts: MigrationConflict[] = [...bundle.conflicts];
       const totalDealAmountByCurrency: Record<string, number> = {};
+      const stageDistributionMap = new Map<string, MigrationStageDistributionEntry>();
+      const recordStageDistribution = (entry: {
+        sourceStage?: string;
+        pipelineSlug: string;
+        stageSlug: string | null;
+        status: 'open' | 'won' | 'lost' | 'unmapped';
+        requiresMapping?: boolean;
+        currency: string;
+        amountCents: number;
+      }) => {
+        const src = entry.sourceStage?.trim() || '(omitted)';
+        const requiresMapping = Boolean(entry.requiresMapping || entry.stageSlug === null);
+        const key = `${src}::${entry.pipelineSlug}::${entry.stageSlug ?? '__unmapped__'}::${entry.status}`;
+        let bucket = stageDistributionMap.get(key);
+        if (!bucket) {
+          bucket = {
+            source_stage: src,
+            destination_pipeline: entry.pipelineSlug,
+            destination_stage: entry.stageSlug,
+            destination_status: entry.status,
+            status: entry.status,
+            requires_mapping: requiresMapping,
+            deal_count: 0,
+            amount_by_currency: {},
+          };
+          stageDistributionMap.set(key, bucket);
+        }
+        bucket.deal_count += 1;
+        bucket.amount_by_currency[entry.currency] =
+          (bucket.amount_by_currency[entry.currency] ?? 0) + entry.amountCents;
+      };
+
+      for (const c of bundle.conflicts) {
+        if (c.object === 'deal' && (c.reason === 'unmapped_stage' || c.reason === 'ambiguous_stage')) {
+          recordStageDistribution({
+            sourceStage: c.incoming_stage,
+            pipelineSlug: resolvedPipelineSlug ?? 'sales',
+            stageSlug: null,
+            status: 'unmapped',
+            requiresMapping: true,
+            currency: c.incoming_currency ?? 'USD',
+            amountCents: c.incoming_amount_cents ?? 0,
+          });
+        }
+      }
 
       // Enforce apply-time record quota against net NEW inserts (never rejecting update-only batches).
       const quotaPolicy = !dryRun ? await this.getOrgQuotas(ctx.orgId) : null;
@@ -695,12 +770,30 @@ export class CrmPhase4Repository {
         const refs = mergeObj(c.external_refs, undefined);
         const extId = typeof refs[extRefKey] === 'string' && refs[extRefKey].trim() ? refs[extRefKey].trim() : null;
         const rawName = typeof c.name === 'string' && c.name.trim() ? c.name.trim() : null;
+        const rawCurrencyStr = typeof c.currency === 'string' ? c.currency.trim().toUpperCase() : '';
+        if (rawCurrencyStr && !isValidIsoCurrency(rawCurrencyStr)) {
+          conflicts.push({
+            object: 'company',
+            reason: 'invalid_currency',
+            incoming_name: rawName ?? undefined,
+            incoming_domain: normDom ?? undefined,
+            incoming_external_id: extId,
+            incoming_currency: rawCurrencyStr,
+            matched_ids: [],
+            existing_external_ids: [],
+            action: 'skipped',
+          });
+          warnings.push(
+            `${input.source}: quarantined company "${rawName ?? normDom ?? extId ?? 'unknown'}" with invalid currency "${rawCurrencyStr}" (skipped; not coerced to USD)`,
+          );
+          continue;
+        }
         const item: PreparedCompany = {
           name: rawName,
           domain_norm: normDom,
           industry: typeof c.industry === 'string' && c.industry.trim() ? c.industry.trim() : null,
           arr_cents: c.arr_cents !== undefined && c.arr_cents !== null ? Number(c.arr_cents) : null,
-          currency: typeof c.currency === 'string' && c.currency.trim() ? c.currency.trim().toUpperCase() : null,
+          currency: rawCurrencyStr || null,
           lifecycle_stage: typeof c.lifecycle_stage === 'string' && c.lifecycle_stage.trim() ? c.lifecycle_stage.trim() : null,
           owner_id: typeof c.owner_id === 'string' && c.owner_id.trim() ? c.owner_id.trim() : null,
           ext_id: extId,
@@ -1549,6 +1642,26 @@ export class CrmPhase4Repository {
           ...new Set(peopleRows.map((p) => p.ext_id).filter((v): v is string => Boolean(v))),
         ];
 
+        const allIncomingPersonEmails = [
+          ...new Set(
+            peopleRows.flatMap((p) =>
+              extractPersonEmailIdentities({
+                primary_email_norm: p.primary_email_norm,
+                custom_fields: p.custom_fields,
+              }).allEmails,
+            ),
+          ),
+        ];
+        const durablySuppressedEmails = await findSuppressedEmailsTx(client, allIncomingPersonEmails);
+        const isPersonEmailDurablySuppressed = (p: PreparedPerson, existingEmail?: string | null): boolean => {
+          const all = extractPersonEmailIdentities({
+            primary_email_norm: p.primary_email_norm,
+            custom_fields: p.custom_fields,
+            extraEmails: existingEmail ? [existingEmail] : [],
+          }).allEmails;
+          return all.some((em) => durablySuppressedEmails.has(em));
+        };
+
         interface ExistingPersonRow {
           id: string;
           first_name: string | null;
@@ -1675,8 +1788,12 @@ export class CrmPhase4Repository {
               : mergePerson(prevStaged.person, p);
           let effectiveConsent: MigrationConsentState = existing.consent_state;
           let nextConsentParam: MigrationConsentState | null = null;
-          if (existing.consent_state === 'withdrawn') {
+          const durablySuppressed = isPersonEmailDurablySuppressed(mergedP, existing.primary_email_norm);
+          if (existing.consent_state === 'withdrawn' || durablySuppressed) {
             effectiveConsent = 'withdrawn';
+            if (existing.consent_state !== 'withdrawn') {
+              nextConsentParam = 'withdrawn';
+            }
             if (mergedP.consent_state === 'granted') {
               warnings.push(
                 `${input.source}: preserved existing 'withdrawn' consent for ${mergedP.primary_email_norm ?? existing.primary_email_norm ?? existing.id} (re-import cannot downgrade withdrawn consent)`,
@@ -1913,7 +2030,15 @@ export class CrmPhase4Repository {
                 continue;
               }
               claimedEmailTargets.set(p.primary_email_norm, `insert:${p.ext_id}`);
-              const effectiveConsent: MigrationConsentState = p.consent_state ?? 'unknown';
+              const durablySuppressed = isPersonEmailDurablySuppressed(p);
+              const effectiveConsent: MigrationConsentState = durablySuppressed
+                ? 'withdrawn'
+                : (p.consent_state ?? 'unknown');
+              if (durablySuppressed && p.consent_state === 'granted') {
+                warnings.push(
+                  `${input.source}: preserved durable email suppression for ${p.primary_email_norm} (re-import cannot clear suppression)`,
+                );
+              }
               peopleToInsert.push({ person: p, effectiveConsent });
               continue;
             }
@@ -1963,7 +2088,15 @@ export class CrmPhase4Repository {
               continue;
             }
             claimedEmailTargets.set(p.primary_email_norm, `insert:email:${p.primary_email_norm}`);
-            const effectiveConsent: MigrationConsentState = p.consent_state ?? 'unknown';
+            const durablySuppressed = isPersonEmailDurablySuppressed(p);
+            const effectiveConsent: MigrationConsentState = durablySuppressed
+              ? 'withdrawn'
+              : (p.consent_state ?? 'unknown');
+            if (durablySuppressed && p.consent_state === 'granted') {
+              warnings.push(
+                `${input.source}: preserved durable email suppression for ${p.primary_email_norm} (re-import cannot clear suppression)`,
+              );
+            }
             peopleToInsert.push({ person: p, effectiveConsent });
           }
         }
@@ -1991,9 +2124,20 @@ export class CrmPhase4Repository {
             email: string;
             prevConsent: MigrationConsentState | null;
             newlyWithdrawn: boolean;
+            extraEmails: string[];
           }> = [];
+          const identitySyncEntries: ContactEmailIdentitySyncEntry[] = [];
 
           if (peopleToUpdate.length > 0) {
+            const updateEmailsJson = peopleToUpdate.map((x) =>
+              JSON.stringify(
+                extractPersonEmailIdentities({
+                  primary_email_norm: x.person.primary_email_norm ?? x.existing.primary_email_norm,
+                  custom_fields: x.person.custom_fields,
+                  extraEmails: x.existing.primary_email_norm ? [x.existing.primary_email_norm] : [],
+                }).allEmails,
+              ),
+            );
             const res = await client.query<{
               id: string;
               first_name: string | null;
@@ -2008,6 +2152,12 @@ export class CrmPhase4Repository {
                SET first_name = COALESCE(u.first_name, p.first_name),
                    last_name = COALESCE(u.last_name, p.last_name),
                    primary_email_norm = COALESCE(u.primary_email_norm, p.primary_email_norm),
+                   emails_json = COALESCE((
+                     SELECT jsonb_agg(DISTINCT v ORDER BY v)
+                     FROM jsonb_array_elements_text(
+                       COALESCE(p.emails_json, '[]'::jsonb) || COALESCE(u.emails_json, '[]'::jsonb)
+                     ) AS t(v)
+                   ), '[]'::jsonb),
                    title = COALESCE(u.title, p.title),
                    company_id = COALESCE(u.company_id, p.company_id),
                    consent_state = CASE
@@ -2026,8 +2176,8 @@ export class CrmPhase4Repository {
                    END,
                    updated_at = now()
                FROM unnest(
-                 $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::jsonb[]
-               ) AS u(id, first_name, last_name, primary_email_norm, title, company_id, consent_state, custom_fields)
+                 $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::jsonb[], $10::jsonb[]
+               ) AS u(id, first_name, last_name, primary_email_norm, title, company_id, consent_state, custom_fields, emails_json)
                WHERE p.id = u.id
                RETURNING p.id, p.first_name, p.last_name, p.primary_email_norm, p.title, p.company_id, p.consent_state,
                          p.custom_fields->'external_refs'->>$9 AS ext_id`,
@@ -2041,6 +2191,7 @@ export class CrmPhase4Repository {
                 peopleToUpdate.map((x) => x.nextConsentParam),
                 peopleToUpdate.map((x) => JSON.stringify(x.person.custom_fields)),
                 extRefKey,
+                updateEmailsJson,
               ],
             );
             const afterById = new Map(res.rows.map((r) => [r.id, r]));
@@ -2049,6 +2200,18 @@ export class CrmPhase4Repository {
               if (!after) continue;
               if (after.primary_email_norm) personIdByEmail.set(after.primary_email_norm.toLowerCase(), after.id);
               if (after.ext_id) personIdByExtId.set(after.ext_id, after.id);
+              const extracted = extractPersonEmailIdentities({
+                primary_email_norm: after.primary_email_norm,
+                custom_fields: x.person.custom_fields,
+                extraEmails: x.existing.primary_email_norm ? [x.existing.primary_email_norm] : [],
+              });
+              identitySyncEntries.push({
+                personId: after.id,
+                primaryEmail: after.primary_email_norm,
+                secondaryEmails: extracted.secondaryEmails,
+                previousPrimaryEmail: x.existing.primary_email_norm,
+                source: `migration:${input.source}`,
+              });
               for (const secCompanyId of x.person.secondaryCompanyIds) {
                 if (secCompanyId === after.company_id) continue;
                 queueSecondaryLink({
@@ -2067,6 +2230,7 @@ export class CrmPhase4Repository {
                   email: after.primary_email_norm ?? x.existing.primary_email_norm ?? after.id,
                   prevConsent: x.existing.consent_state,
                   newlyWithdrawn: x.existing.consent_state !== 'withdrawn',
+                  extraEmails: extracted.allEmails,
                 });
               }
               auditObjSlugs.push('person');
@@ -2099,6 +2263,12 @@ export class CrmPhase4Repository {
 
           if (peopleToInsert.length > 0) {
             assertNetNewQuota(peopleToInsert.length);
+            const insertExtracted = peopleToInsert.map((x) =>
+              extractPersonEmailIdentities({
+                primary_email_norm: x.person.primary_email_norm,
+                custom_fields: x.person.custom_fields,
+              }),
+            );
             const res = await client.query<{
               id: string;
               first_name: string | null;
@@ -2111,15 +2281,21 @@ export class CrmPhase4Repository {
               inserted: boolean;
             }>(
               `INSERT INTO public.crm_people
-                (org_id, first_name, last_name, primary_email_norm, title, company_id, owner_id, visibility_scope, consent_state, custom_fields)
-               SELECT $1, u.first_name, u.last_name, u.email, u.title, u.company_id, u.owner_id, 'org', u.consent_state, u.custom_fields
+                (org_id, first_name, last_name, primary_email_norm, emails_json, title, company_id, owner_id, visibility_scope, consent_state, custom_fields)
+               SELECT $1, u.first_name, u.last_name, u.email, u.emails_json, u.title, u.company_id, u.owner_id, 'org', u.consent_state, u.custom_fields
                FROM unnest(
-                 $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::text[], $9::jsonb[]
-               ) AS u(first_name, last_name, email, title, company_id, owner_id, consent_state, custom_fields)
+                 $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::text[], $9::jsonb[], $11::jsonb[]
+               ) AS u(first_name, last_name, email, title, company_id, owner_id, consent_state, custom_fields, emails_json)
                ON CONFLICT (org_id, primary_email_norm) WHERE primary_email_norm IS NOT NULL AND archived_at IS NULL
                DO UPDATE SET
                  first_name = COALESCE(EXCLUDED.first_name, public.crm_people.first_name),
                  last_name = COALESCE(EXCLUDED.last_name, public.crm_people.last_name),
+                 emails_json = COALESCE((
+                   SELECT jsonb_agg(DISTINCT v ORDER BY v)
+                   FROM jsonb_array_elements_text(
+                     COALESCE(public.crm_people.emails_json, '[]'::jsonb) || COALESCE(EXCLUDED.emails_json, '[]'::jsonb)
+                   ) AS t(v)
+                 ), '[]'::jsonb),
                  title = COALESCE(EXCLUDED.title, public.crm_people.title),
                  company_id = COALESCE(EXCLUDED.company_id, public.crm_people.company_id),
                  consent_state = CASE
@@ -2152,18 +2328,33 @@ export class CrmPhase4Repository {
                 peopleToInsert.map((x) => x.effectiveConsent),
                 peopleToInsert.map((x) => JSON.stringify(x.person.custom_fields)),
                 extRefKey,
+                insertExtracted.map((ex) => JSON.stringify(ex.allEmails)),
               ],
             );
+            const extractedByPrimary = new Map<string, ReturnType<typeof extractPersonEmailIdentities>>();
+            peopleToInsert.forEach((x, idx) => {
+              if (x.person.primary_email_norm) {
+                extractedByPrimary.set(x.person.primary_email_norm.toLowerCase(), insertExtracted[idx]!);
+              }
+            });
             for (const r of res.rows) {
               if (r.inserted) netInsertedRecords += 1;
               personIdByEmail.set(r.primary_email_norm.toLowerCase(), r.id);
               if (r.ext_id) personIdByExtId.set(r.ext_id, r.id);
+              const extracted = extractedByPrimary.get(r.primary_email_norm.toLowerCase());
+              identitySyncEntries.push({
+                personId: r.id,
+                primaryEmail: r.primary_email_norm,
+                secondaryEmails: extracted?.secondaryEmails ?? [],
+                source: `migration:${input.source}`,
+              });
               if (r.consent_state === 'withdrawn') {
                 withdrawnTargets.push({
                   id: r.id,
                   email: r.primary_email_norm,
                   prevConsent: null,
                   newlyWithdrawn: true,
+                  extraEmails: extracted?.allEmails ?? [r.primary_email_norm],
                 });
               }
               auditObjSlugs.push('person');
@@ -2205,10 +2396,24 @@ export class CrmPhase4Repository {
             }
           }
 
+          if (identitySyncEntries.length > 0) {
+            await syncContactEmailIdentitiesTx(client, ctx.orgId, identitySyncEntries);
+          }
+
           // Bulk operational opt-out side effects matching withdraw-consent.ts (zero N+1 queries)
           if (withdrawnTargets.length > 0) {
             const withdrawnIds = withdrawnTargets.map((w) => w.id);
             const reason = `migration_opt_out:${input.source}`;
+            const extraEmailsByPersonId = new Map<string, string[]>();
+            for (const w of withdrawnTargets) {
+              const prev = extraEmailsByPersonId.get(w.id) ?? [];
+              extraEmailsByPersonId.set(w.id, [...new Set([...prev, ...w.extraEmails])]);
+            }
+            await suppressAllPersonEmailsTx(client, ctx.orgId, withdrawnIds, {
+              reason: 'consent_withdrawn',
+              provenance: reason,
+              extraEmailsByPersonId,
+            });
 
             const expiredPropsRes = await client.query<{ id: string; person_id: string }>(
               `UPDATE public.crm_agent_proposals
@@ -2337,7 +2542,7 @@ export class CrmPhase4Repository {
         ): { stageSlug: string; status: 'open' | 'won' | 'lost'; probabilityBps: number } => {
           const pStages = stagesByPipeline.get(pipelineSlug) ?? [];
           const resolved = resolveImportedDealStage(
-            { stageSlug, status, rawStage: sourceStage, pipelineSlug },
+            { stageSlug, status, rawStage: sourceStage, pipelineSlug, stageMap: input.stageMap },
             pStages,
           );
           const stageMeta = pStages.find((s) => s.slug === resolved.stageSlug);
@@ -2692,7 +2897,18 @@ export class CrmPhase4Repository {
           }
         }
 
-        const resolvedUpdates = [...dealsToUpdateById.values()].map(({ existing, deal }) => {
+        const resolvedUpdates: Array<{
+          existing: ExistingDealRow;
+          deal: PreparedDeal;
+          nextPipelineSlug: string | null;
+          nextStageSlug: string | null;
+          nextStatus: 'open' | 'won' | 'lost' | null;
+          nextAmountCents: number | null;
+          nextCurrency: string | null;
+          nextProbabilityBps: number | null;
+          nextCloseDate: string | null;
+        }> = [];
+        for (const { existing, deal } of dealsToUpdateById.values()) {
           const nextPipelineSlug = deal.has_pipeline ? deal.pipeline_slug : null;
           const effectivePipeline = nextPipelineSlug ?? existing.pipeline_slug;
           let nextStageSlug: string | null = null;
@@ -2700,12 +2916,6 @@ export class CrmPhase4Repository {
           let nextProbabilityBps: number | null = deal.has_probability ? deal.probability_bps : null;
 
           if (deal.has_stage) {
-            const resolved = resolveStageAndProb(
-              effectivePipeline,
-              deal.stage_slug ?? 'qualification',
-              deal.status ?? 'open',
-              deal.source_stage,
-            );
             if (
               deal.stage_warning_deferred &&
               deal.source_stage &&
@@ -2713,12 +2923,31 @@ export class CrmPhase4Repository {
                 deal.source_stage,
                 effectivePipeline,
                 stagesByPipeline.get(effectivePipeline),
+                input.stageMap,
               )
             ) {
-              warnings.push(
-                `${input.source}: unmapped deal stage "${deal.source_stage}" for deal "${deal.title}" (defaulted to "${resolved.stageSlug}")`,
-              );
+              const msg = `${input.source}: quarantined deal "${deal.title}" with unmapped stage "${deal.source_stage}" for pipeline "${effectivePipeline}" (provide explicit stage_map)`;
+              warnings.push(msg);
+              conflicts.push({
+                object: 'deal',
+                reason: 'unmapped_stage',
+                incoming_title: deal.title,
+                incoming_external_id: deal.ext_id,
+                incoming_stage: deal.source_stage,
+                company_id: deal.company_id,
+                message: msg,
+                matched_ids: [existing.id],
+                existing_external_ids: collectExternalIds(existing.external_refs, existing.ext_id),
+                action: 'skipped',
+              });
+              continue;
             }
+            const resolved = resolveStageAndProb(
+              effectivePipeline,
+              deal.stage_slug ?? 'qualification',
+              deal.status ?? 'open',
+              deal.source_stage,
+            );
             nextStageSlug = resolved.stageSlug;
             nextStatus = resolved.status;
             const stageChanged =
@@ -2759,8 +2988,16 @@ export class CrmPhase4Repository {
           const effCurrency = nextCurrency ?? existing.currency;
           const effAmount = nextAmountCents ?? Number(existing.amount_cents);
           totalDealAmountByCurrency[effCurrency] = (totalDealAmountByCurrency[effCurrency] ?? 0) + effAmount;
+          recordStageDistribution({
+            sourceStage: deal.source_stage ?? existing.stage_slug,
+            pipelineSlug: effectivePipeline,
+            stageSlug: nextStageSlug ?? existing.stage_slug,
+            status: nextStatus ?? existing.status,
+            currency: effCurrency,
+            amountCents: effAmount,
+          });
 
-          return {
+          resolvedUpdates.push({
             existing,
             deal,
             nextPipelineSlug,
@@ -2770,17 +3007,20 @@ export class CrmPhase4Repository {
             nextCurrency,
             nextProbabilityBps,
             nextCloseDate,
-          };
-        });
+          });
+        }
 
-        const resolvedInserts = dealsToInsert.map((deal) => {
+        const resolvedInserts: Array<{
+          deal: PreparedDeal;
+          pipelineSlug: string;
+          stageSlug: string;
+          status: 'open' | 'won' | 'lost';
+          amountCents: number;
+          currency: string;
+          probabilityBps: number;
+        }> = [];
+        for (const deal of dealsToInsert) {
           const insertPipeline = deal.pipeline_slug ?? defaultPipeline;
-          const resolved = resolveStageAndProb(
-            insertPipeline,
-            deal.stage_slug ?? 'qualification',
-            deal.status ?? 'open',
-            deal.source_stage,
-          );
           if (
             deal.stage_warning_deferred &&
             deal.source_stage &&
@@ -2788,20 +3028,47 @@ export class CrmPhase4Repository {
               deal.source_stage,
               insertPipeline,
               stagesByPipeline.get(insertPipeline),
+              input.stageMap,
             )
           ) {
-            warnings.push(
-              `${input.source}: unmapped deal stage "${deal.source_stage}" for deal "${deal.title}" (defaulted to "${resolved.stageSlug}")`,
-            );
+            const msg = `${input.source}: quarantined deal "${deal.title}" with unmapped stage "${deal.source_stage}" for pipeline "${insertPipeline}" (provide explicit stage_map)`;
+            warnings.push(msg);
+            conflicts.push({
+              object: 'deal',
+              reason: 'unmapped_stage',
+              incoming_title: deal.title,
+              incoming_external_id: deal.ext_id,
+              incoming_stage: deal.source_stage,
+              company_id: deal.company_id,
+              message: msg,
+              matched_ids: [],
+              existing_external_ids: [],
+              action: 'skipped',
+            });
+            continue;
           }
+          const resolved = resolveStageAndProb(
+            insertPipeline,
+            deal.stage_slug ?? 'qualification',
+            deal.status ?? 'open',
+            deal.source_stage,
+          );
           const insertProbabilityBps = deal.has_probability ? deal.probability_bps! : resolved.probabilityBps;
           const insertAmountCents = deal.has_amount ? deal.amount_cents! : 0;
           const insertCurrency = deal.has_currency ? deal.currency! : 'USD';
 
           totalDealAmountByCurrency[insertCurrency] =
             (totalDealAmountByCurrency[insertCurrency] ?? 0) + insertAmountCents;
+          recordStageDistribution({
+            sourceStage: deal.source_stage,
+            pipelineSlug: insertPipeline,
+            stageSlug: resolved.stageSlug,
+            status: resolved.status,
+            currency: insertCurrency,
+            amountCents: insertAmountCents,
+          });
 
-          return {
+          resolvedInserts.push({
             deal,
             pipelineSlug: insertPipeline,
             stageSlug: resolved.stageSlug,
@@ -2809,8 +3076,8 @@ export class CrmPhase4Repository {
             amountCents: insertAmountCents,
             currency: insertCurrency,
             probabilityBps: insertProbabilityBps,
-          };
-        });
+          });
+        }
 
         dealsUpdated = resolvedUpdates.length;
         dealsCreated = resolvedInserts.length;
@@ -3237,6 +3504,7 @@ export class CrmPhase4Repository {
         conflicts,
         suppressedContacts,
         totalDealAmountByCurrency,
+        stageDistribution: [...stageDistributionMap.values()],
         warnings,
       };
     });
@@ -3269,6 +3537,7 @@ export class CrmPhase4Repository {
         conflicts: out.conflicts,
         suppressed_contacts: out.suppressedContacts,
         total_deal_amount_by_currency: out.totalDealAmountByCurrency,
+        stage_distribution: out.stageDistribution,
         warnings: out.warnings,
       };
     }
@@ -3297,6 +3566,7 @@ export class CrmPhase4Repository {
       conflicts: out.conflicts,
       suppressed_contacts: out.suppressedContacts,
       total_deal_amount_by_currency: out.totalDealAmountByCurrency,
+      stage_distribution: out.stageDistribution,
       warnings: out.warnings,
     };
   }

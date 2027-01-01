@@ -3,6 +3,8 @@ import { normalizeEmail } from '@archwayai/crm-contracts';
 import {
   CrmRepository,
   CrmWave6Repository,
+  recordEmailSuppressionsTx,
+  suppressAllPersonEmailsTx,
   withOrgTx,
   type ActorContext,
 } from '@archwayai/crm-db';
@@ -210,6 +212,17 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
           [resolvedPersonId],
         );
       });
+    } else if (emailNorm) {
+      await withOrgTx(deps.repo.pool, payload.org_id, async (client) => {
+        await recordEmailSuppressionsTx(client, payload.org_id, [
+          {
+            email: emailNorm,
+            reason: 'unsubscribe',
+            sourcePersonId: null,
+            provenance: method === 'POST' ? 'public_unsubscribe:rfc8058' : 'public_unsubscribe:link',
+          },
+        ]);
+      });
     }
 
     const messageRef = payload.message_ref || `unsub_${payload.cadence_run_id ?? emailNorm ?? 'direct'}`;
@@ -404,17 +417,44 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
       const newRecipients = recipientEmails.filter((email) => !seenRecipients.has(email));
       const deduplicated = newRecipients.length === 0;
 
-      const peopleRes = await client.query<{ id: string; primary_email_norm: string }>(
-        `SELECT id, primary_email_norm
-         FROM public.crm_people
-         WHERE archived_at IS NULL AND primary_email_norm = ANY($1::text[])`,
+      const peopleRes = await client.query<{ id: string; primary_email_norm: string | null }>(
+        `SELECT p.id, p.primary_email_norm
+         FROM public.crm_people p
+         WHERE p.archived_at IS NULL
+           AND (
+             p.primary_email_norm = ANY($1::text[])
+             OR EXISTS (
+               SELECT 1 FROM public.crm_contact_email_identities i
+               WHERE i.person_id = p.id AND i.email_norm = ANY($1::text[])
+             )
+           )`,
         [recipientEmails],
       );
-      const personByEmail = new Map(peopleRes.rows.map((p) => [p.primary_email_norm.toLowerCase(), p.id]));
+      const personByEmail = new Map<string, string>();
+      for (const p of peopleRes.rows) {
+        if (p.primary_email_norm) {
+          personByEmail.set(p.primary_email_norm.toLowerCase(), p.id);
+        }
+      }
       const personIds = peopleRes.rows.map((p) => p.id);
       const newPersonIds = peopleRes.rows
-        .filter((p) => !seenRecipients.has(p.primary_email_norm.toLowerCase()))
+        .filter((p) => !p.primary_email_norm || !seenRecipients.has(p.primary_email_norm.toLowerCase()))
         .map((p) => p.id);
+
+      const suppressionReason = isComplaint ? 'unsubscribe' : 'hard_bounce';
+      const suppressionProvenance = isComplaint
+        ? 'resend_webhook:email.complained'
+        : 'resend_webhook:email.bounced';
+      await recordEmailSuppressionsTx(
+        client,
+        orgId,
+        recipientEmails.map((email) => ({
+          email,
+          reason: suppressionReason,
+          sourcePersonId: personByEmail.get(email) ?? null,
+          provenance: suppressionProvenance,
+        })),
+      );
 
       let pausedCadenceIds: string[] = [];
       if (personIds.length > 0) {
@@ -441,6 +481,11 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
            WHERE id = ANY($1::uuid[])`,
           [personIds, JSON.stringify(patchFields)],
         );
+
+        await suppressAllPersonEmailsTx(client, orgId, personIds, {
+          reason: suppressionReason,
+          provenance: suppressionProvenance,
+        });
 
         const nextCadenceStatus = isComplaint ? 'stopped_consent' : 'paused';
         const cadenceReason = isComplaint

@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg';
 import type { ActorContext } from './repository.js';
+import { suppressAllPersonEmailsTx } from './suppressions.js';
 
 export async function withdrawConsent(
   client: PoolClient,
@@ -14,6 +15,14 @@ export async function withdrawConsent(
      RETURNING id`,
     [personId],
   );
+  await suppressAllPersonEmailsTx(client, ctx.orgId, [personId], {
+    reason: /bounce/i.test(opts.reason)
+      ? 'hard_bounce'
+      : /unsub/i.test(opts.reason)
+        ? 'unsubscribe'
+        : 'consent_withdrawn',
+    provenance: opts.reason || 'withdraw_consent',
+  });
   await client.query(
     `UPDATE public.crm_agent_proposals
      SET status = 'expired', updated_at = now()

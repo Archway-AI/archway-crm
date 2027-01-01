@@ -1,7 +1,12 @@
 import type { Pool } from 'pg';
 import { normalizeDomain, normalizeEmail } from '@archwayai/crm-contracts';
-import { withOrgReadQuery, withOrgTx } from './pool.js';
+import { withOrgRead, withOrgTx } from './pool.js';
 import type { ActorContext } from './repository.js';
+import {
+  extractPersonEmailIdentities,
+  findSuppressedEmailsTx,
+  findSuppressedPersonIdsTx,
+} from './suppressions.js';
 
 export interface ApolloSearchProspectCompanyInput {
   name: string | null;
@@ -567,6 +572,7 @@ export async function upsertApolloSearchProspects(
 
     const existingByApolloId = new Map<string, ExistingPersonRow>();
     const existingByEmail = new Map<string, ExistingPersonRow>();
+    const existingRows: ExistingPersonRow[] = [];
 
     if (lookupApolloIds.length > 0 || lookupEmails.length > 0) {
       const existingRes = await client.query<ExistingPersonRow>(
@@ -583,6 +589,7 @@ export async function upsertApolloSearchProspects(
         [lookupApolloIds, lookupEmails],
       );
       for (const row of existingRes.rows) {
+        existingRows.push(row);
         if (row.apollo_id && !existingByApolloId.has(row.apollo_id)) {
           existingByApolloId.set(row.apollo_id, row);
         }
@@ -591,6 +598,17 @@ export async function upsertApolloSearchProspects(
         }
       }
     }
+
+    const allCandidateEmails = [
+      ...lookupEmails,
+      ...existingRows.flatMap((row) => extractPersonEmailIdentities(row).allEmails),
+    ];
+    const suppressedEmails = await findSuppressedEmailsTx(client, allCandidateEmails);
+    const suppressedPersonIds = await findSuppressedPersonIdsTx(
+      client,
+      existingRows.map((row) => row.id),
+    );
+    const suppressedExistingIdsToWithdraw = new Set<string>();
 
     interface PersonUpdatePlan {
       id: string;
@@ -642,9 +660,16 @@ export async function upsertApolloSearchProspects(
 
       const byApollo = p.apolloId ? existingByApolloId.get(p.apolloId) : undefined;
       const byEmail = p.emailNorm ? existingByEmail.get(p.emailNorm) : undefined;
+      const incomingEmailSuppressed = Boolean(p.emailNorm && suppressedEmails.has(p.emailNorm));
 
       if (byApollo && byEmail && byApollo.id !== byEmail.id) {
-        if (byApollo.consent_state === 'withdrawn' || byEmail.consent_state === 'withdrawn') {
+        if (
+          incomingEmailSuppressed ||
+          byApollo.consent_state === 'withdrawn' ||
+          byEmail.consent_state === 'withdrawn' ||
+          suppressedPersonIds.has(byApollo.id) ||
+          suppressedPersonIds.has(byEmail.id)
+        ) {
           suppressed += 1;
         } else {
           duplicates += 1;
@@ -654,8 +679,15 @@ export async function upsertApolloSearchProspects(
 
       const existing = byApollo ?? byEmail;
       if (existing) {
-        if (existing.consent_state === 'withdrawn') {
+        if (
+          incomingEmailSuppressed ||
+          existing.consent_state === 'withdrawn' ||
+          suppressedPersonIds.has(existing.id)
+        ) {
           suppressed += 1;
+          if (existing.consent_state !== 'withdrawn') {
+            suppressedExistingIdsToWithdraw.add(existing.id);
+          }
           continue;
         }
 
@@ -729,6 +761,11 @@ export async function upsertApolloSearchProspects(
             apolloId: p.apolloId ?? existing.apollo_id,
           });
         }
+        continue;
+      }
+
+      if (incomingEmailSuppressed) {
+        suppressed += 1;
         continue;
       }
 
@@ -876,6 +913,15 @@ export async function upsertApolloSearchProspects(
       }
     }
 
+    if (suppressedExistingIdsToWithdraw.size > 0) {
+      await client.query(
+        `UPDATE public.crm_people
+         SET consent_state = 'withdrawn', updated_at = now()
+         WHERE id = ANY($1::uuid[]) AND consent_state <> 'withdrawn'`,
+        [[...suppressedExistingIdsToWithdraw]],
+      );
+    }
+
     if (auditRecIds.length > 0) {
       await client.query(
         `INSERT INTO public.crm_audit_events
@@ -917,77 +963,84 @@ export async function loadApolloEnrichTargets(
   const apolloIds = [...new Set((input.apolloIds ?? []).map((s) => s.trim()).filter(Boolean))];
   if (personIds.length === 0 && apolloIds.length === 0) return [];
 
-  const res = await withOrgReadQuery<{
-    person_id: string;
-    apollo_id: string | null;
-    owner_id: string | null;
-    team_id: string | null;
-    first_name: string | null;
-    last_name: string | null;
-    primary_email_norm: string | null;
-    phones_json: unknown;
-    title: string | null;
-    linkedin_url_norm: string | null;
-    consent_state: 'unknown' | 'granted' | 'withdrawn';
-    custom_fields: Record<string, unknown> | null;
-    company_id: string | null;
-    company_name: string | null;
-    company_domain: string | null;
-  }>(
-    pool,
-    ctx.orgId,
-    `SELECT p.id AS person_id,
-            p.custom_fields->'external_refs'->>'apollo_id' AS apollo_id,
-            p.owner_id,
-            p.team_id,
-            p.first_name,
-            p.last_name,
-            p.primary_email_norm,
-            p.phones_json,
-            p.title,
-            p.linkedin_url_norm,
-            p.consent_state,
-            p.custom_fields,
-            p.company_id,
-            c.name AS company_name,
-            c.domain_norm AS company_domain
-     FROM public.crm_people p
-     LEFT JOIN public.crm_companies c
-       ON c.org_id = p.org_id AND c.id = p.company_id AND c.archived_at IS NULL
-     WHERE p.archived_at IS NULL
-       AND (
-         (cardinality($1::uuid[]) > 0 AND p.id = ANY($1::uuid[]))
-         OR (cardinality($2::text[]) > 0 AND p.custom_fields->'external_refs'->>'apollo_id' = ANY($2::text[]))
-       )
-     ORDER BY p.created_at ASC, p.id ASC`,
-    [personIds, apolloIds],
-  );
+  return withOrgRead(pool, ctx.orgId, async (client) => {
+    const res = await client.query<{
+      person_id: string;
+      apollo_id: string | null;
+      owner_id: string | null;
+      team_id: string | null;
+      first_name: string | null;
+      last_name: string | null;
+      primary_email_norm: string | null;
+      emails_json: unknown;
+      phones_json: unknown;
+      title: string | null;
+      linkedin_url_norm: string | null;
+      consent_state: 'unknown' | 'granted' | 'withdrawn';
+      custom_fields: Record<string, unknown> | null;
+      company_id: string | null;
+      company_name: string | null;
+      company_domain: string | null;
+    }>(
+      `SELECT p.id AS person_id,
+              p.custom_fields->'external_refs'->>'apollo_id' AS apollo_id,
+              p.owner_id,
+              p.team_id,
+              p.first_name,
+              p.last_name,
+              p.primary_email_norm,
+              p.emails_json,
+              p.phones_json,
+              p.title,
+              p.linkedin_url_norm,
+              p.consent_state,
+              p.custom_fields,
+              p.company_id,
+              c.name AS company_name,
+              c.domain_norm AS company_domain
+       FROM public.crm_people p
+       LEFT JOIN public.crm_companies c
+         ON c.org_id = p.org_id AND c.id = p.company_id AND c.archived_at IS NULL
+       WHERE p.archived_at IS NULL
+         AND (
+           (cardinality($1::uuid[]) > 0 AND p.id = ANY($1::uuid[]))
+           OR (cardinality($2::text[]) > 0 AND p.custom_fields->'external_refs'->>'apollo_id' = ANY($2::text[]))
+         )
+       ORDER BY p.created_at ASC, p.id ASC`,
+      [personIds, apolloIds],
+    );
 
-  return res.rows.map((row) => {
-    const cf = cloneRecord(row.custom_fields);
-    const phones = parseJsonStringArray(row.phones_json);
-    const hasEmail = Boolean(row.primary_email_norm || cf.apollo_has_email === true);
-    const hasPhone = Boolean(phones.length > 0 || cf.apollo_has_phone === true || cleanOptionalText(cf.phone, 64));
-    return {
-      person_id: row.person_id,
-      apollo_id: row.apollo_id,
-      owner_id: row.owner_id,
-      team_id: row.team_id,
-      first_name: row.first_name,
-      last_name: row.last_name,
-      primary_email_norm: row.primary_email_norm,
-      phones_json: phones,
-      title: row.title,
-      linkedin_url_norm: row.linkedin_url_norm,
-      consent_state: row.consent_state,
-      custom_fields: cf,
-      company_id: row.company_id,
-      company_name: row.company_name,
-      company_domain: row.company_domain,
-      enrichment_required: !row.primary_email_norm,
-      has_email: hasEmail,
-      has_phone: hasPhone,
-    };
+    const suppressedPersonIds = await findSuppressedPersonIdsTx(
+      client,
+      res.rows.map((row) => row.person_id),
+    );
+
+    return res.rows.map((row) => {
+      const cf = cloneRecord(row.custom_fields);
+      const phones = parseJsonStringArray(row.phones_json);
+      const hasEmail = Boolean(row.primary_email_norm || cf.apollo_has_email === true);
+      const hasPhone = Boolean(phones.length > 0 || cf.apollo_has_phone === true || cleanOptionalText(cf.phone, 64));
+      return {
+        person_id: row.person_id,
+        apollo_id: row.apollo_id,
+        owner_id: row.owner_id,
+        team_id: row.team_id,
+        first_name: row.first_name,
+        last_name: row.last_name,
+        primary_email_norm: row.primary_email_norm,
+        phones_json: phones,
+        title: row.title,
+        linkedin_url_norm: row.linkedin_url_norm,
+        consent_state: suppressedPersonIds.has(row.person_id) ? 'withdrawn' : row.consent_state,
+        custom_fields: cf,
+        company_id: row.company_id,
+        company_name: row.company_name,
+        company_domain: row.company_domain,
+        enrichment_required: !row.primary_email_norm,
+        has_email: hasEmail,
+        has_phone: hasPhone,
+      };
+    });
   });
 }
 
@@ -1026,6 +1079,7 @@ export async function mergeApolloEnrichmentResults(
     const byId = new Map<string, ExistingPersonRow>();
     const byApolloId = new Map<string, ExistingPersonRow>();
     const byEmail = new Map<string, ExistingPersonRow>();
+    const loadedRows: ExistingPersonRow[] = [];
 
     if (lookupPersonIds.length > 0 || lookupApolloIds.length > 0 || lookupEmails.length > 0) {
       const existingRes = await client.query<ExistingPersonRow>(
@@ -1043,6 +1097,7 @@ export async function mergeApolloEnrichmentResults(
         [lookupPersonIds, lookupApolloIds, lookupEmails],
       );
       for (const row of existingRes.rows) {
+        loadedRows.push(row);
         byId.set(row.id, row);
         if (row.apollo_id && !byApolloId.has(row.apollo_id)) byApolloId.set(row.apollo_id, row);
         if (row.primary_email_norm && !byEmail.has(row.primary_email_norm.toLowerCase())) {
@@ -1050,6 +1105,17 @@ export async function mergeApolloEnrichmentResults(
         }
       }
     }
+
+    const allCandidateEmails = [
+      ...lookupEmails,
+      ...loadedRows.flatMap((row) => extractPersonEmailIdentities(row).allEmails),
+    ];
+    const suppressedEmails = await findSuppressedEmailsTx(client, allCandidateEmails);
+    const suppressedPersonIds = await findSuppressedPersonIdsTx(
+      client,
+      loadedRows.map((row) => row.id),
+    );
+    const suppressedTargetIdsToWithdraw = new Set<string>();
 
     interface MergeUpdatePlan {
       id: string;
@@ -1148,7 +1214,10 @@ export async function mergeApolloEnrichmentResults(
       }
       processedTargetIds.add(target.id);
 
-      if (target.consent_state === 'withdrawn') {
+      if (target.consent_state === 'withdrawn' || suppressedPersonIds.has(target.id)) {
+        if (target.consent_state !== 'withdrawn') {
+          suppressedTargetIdsToWithdraw.add(target.id);
+        }
         suppressed += 1;
         outcomes.push({
           person_id: target.id,
@@ -1178,10 +1247,26 @@ export async function mergeApolloEnrichmentResults(
         continue;
       }
 
+      if (revealedEmail && suppressedEmails.has(revealedEmail)) {
+        const existingOwner = byEmail.get(revealedEmail);
+        suppressedTargetIdsToWithdraw.add(target.id);
+        suppressed += 1;
+        outcomes.push({
+          person_id: target.id,
+          apollo_id: resolvedApolloId,
+          status: 'suppressed',
+          email: null,
+          phone: null,
+          ...(existingOwner && existingOwner.id !== target.id ? { existing_person_id: existingOwner.id } : {}),
+        });
+        continue;
+      }
+
       if (revealedEmail && revealedEmail !== target.primary_email_norm) {
         const existingOwner = byEmail.get(revealedEmail);
         if (existingOwner && existingOwner.id !== target.id) {
-          if (existingOwner.consent_state === 'withdrawn') {
+          if (existingOwner.consent_state === 'withdrawn' || suppressedPersonIds.has(existingOwner.id)) {
+            suppressedTargetIdsToWithdraw.add(target.id);
             suppressed += 1;
             outcomes.push({
               person_id: target.id,
@@ -1368,6 +1453,15 @@ export async function mergeApolloEnrichmentResults(
           ],
         );
       }
+    }
+
+    if (suppressedTargetIdsToWithdraw.size > 0) {
+      await client.query(
+        `UPDATE public.crm_people
+         SET consent_state = 'withdrawn', updated_at = now()
+         WHERE id = ANY($1::uuid[]) AND consent_state <> 'withdrawn'`,
+        [[...suppressedTargetIdsToWithdraw]],
+      );
     }
 
     return {

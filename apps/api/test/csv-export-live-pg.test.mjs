@@ -339,9 +339,9 @@ describe('Server-side streaming CSV export (Live PG18 + FORCE RLS)', { skip: !AD
 
     // Seed 3 deals with explicit and null DATE close_date values to verify YYYY-MM-DD formatting and NULLS LAST sort
     for (const deal of [
-      { title: 'Deal June', pipeline_slug: 'wholesale-new-business', stage_slug: 'discovery', amount_cents: 500_000, close_date: '2026-06-15', owner_id: 'rep_bob' },
-      { title: 'Deal Dec', pipeline_slug: 'wholesale-new-business', stage_slug: 'discovery', amount_cents: 900_000, close_date: '2026-12-31', owner_id: 'rep_bob' },
-      { title: 'Deal Undated', pipeline_slug: 'wholesale-new-business', stage_slug: 'discovery', amount_cents: 100_000, owner_id: 'rep_bob' },
+      { title: 'Deal June', pipeline_slug: 'wholesale', stage_slug: 'sample_review', amount_cents: 500_000, close_date: '2026-06-15', owner_id: 'rep_bob' },
+      { title: 'Deal Dec', pipeline_slug: 'wholesale', stage_slug: 'sample_review', amount_cents: 900_000, close_date: '2026-12-31', owner_id: 'rep_bob' },
+      { title: 'Deal Undated', pipeline_slug: 'wholesale', stage_slug: 'sample_review', amount_cents: 100_000, owner_id: 'rep_bob' },
     ]) {
       const dRes = await fetchApi('POST', '/v1/objects/deal/records', deal);
       assert.equal(dRes.status, 201, `deal seed failed: ${await dRes.clone().text()}`);

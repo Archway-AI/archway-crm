@@ -142,6 +142,68 @@ BEGIN
   RAISE EXCEPTION '% is immutable and append-only (cannot %)', TG_TABLE_NAME, TG_OP;
 END $$;
 
+--
+-- Name: crm_validate_deal_pipeline_stage(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.crm_validate_deal_pipeline_stage() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+BEGIN
+  -- Permit archiving or metadata updates on already-archived deals when pipeline/stage do not change.
+  IF NEW.archived_at IS NOT NULL THEN
+    IF TG_OP = 'UPDATE'
+       AND NEW.pipeline_slug IS NOT DISTINCT FROM OLD.pipeline_slug
+       AND NEW.stage_slug IS NOT DISTINCT FROM OLD.stage_slug THEN
+      RETURN NEW;
+    END IF;
+  END IF;
+
+  -- On UPDATE of an already-active deal where pipeline_slug and stage_slug are unchanged,
+  -- permit non-stage edits so legacy pre-0035 rows can still be edited or repaired.
+  IF TG_OP = 'UPDATE'
+     AND OLD.archived_at IS NULL
+     AND NEW.archived_at IS NULL
+     AND NEW.pipeline_slug = OLD.pipeline_slug
+     AND NEW.stage_slug = OLD.stage_slug THEN
+    RETURN NEW;
+  END IF;
+
+  -- Enforce strictly whenever the organization has at least one active (non-archived) pipeline
+  -- with configured stages. Minimal test fixtures with unseeded pipelines (zero stages org-wide)
+  -- are bypassed; every bootstrapped workspace enforces exact (pipeline_slug, stage_slug) integrity.
+  IF EXISTS (
+    SELECT 1
+    FROM public.crm_pipelines p
+    JOIN public.crm_pipeline_stages s
+      ON s.org_id = p.org_id
+     AND s.pipeline_id = p.id
+    WHERE p.org_id = NEW.org_id
+      AND p.archived_at IS NULL
+  ) THEN
+    IF NOT EXISTS (
+      SELECT 1
+      FROM public.crm_pipelines p
+      JOIN public.crm_pipeline_stages s
+        ON s.org_id = p.org_id
+       AND s.pipeline_id = p.id
+      WHERE p.org_id = NEW.org_id
+        AND p.archived_at IS NULL
+        AND p.slug = NEW.pipeline_slug
+        AND s.slug = NEW.stage_slug
+    ) THEN
+      RAISE EXCEPTION 'Invalid deal pipeline/stage (%, %) for org %: no active pipeline stage matches',
+        NEW.pipeline_slug, NEW.stage_slug, NEW.org_id
+        USING ERRCODE = '23503',
+              CONSTRAINT = 'crm_deals_valid_pipeline_stage';
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
 SET default_tablespace = '';
 
 SET default_table_access_method = heap;
@@ -883,6 +945,31 @@ ALTER TABLE ONLY public.crm_connections_outbox FORCE ROW LEVEL SECURITY;
 COMMENT ON TABLE public.crm_connections_outbox IS 'Outbound CRM events, destination hashes and retry state for Connections delivery.';
 
 --
+-- Name: crm_contact_email_identities; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_contact_email_identities (
+    org_id text NOT NULL,
+    person_id uuid NOT NULL,
+    email_norm text NOT NULL,
+    is_primary boolean DEFAULT false NOT NULL,
+    source text DEFAULT 'crm'::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_contact_email_identities_email_norm_check CHECK ((((length(btrim(email_norm)) >= 3) AND (length(btrim(email_norm)) <= 320)) AND (email_norm = lower(btrim(email_norm))))),
+    CONSTRAINT crm_contact_email_identities_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_contact_email_identities_source_check CHECK (((length(btrim(source)) >= 1) AND (length(btrim(source)) <= 80)))
+);
+
+ALTER TABLE ONLY public.crm_contact_email_identities FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_contact_email_identities; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_contact_email_identities IS 'Normalized primary, secondary, and historical email identities linked to crm_people records for deterministic identity lookup and consent suppression enforcement.';
+
+--
 -- Name: crm_custom_records; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1130,6 +1217,40 @@ ALTER TABLE ONLY public.crm_document_blobs FORCE ROW LEVEL SECURITY;
 --
 
 COMMENT ON TABLE public.crm_document_blobs IS 'Tenant-isolated binary document payloads (up to 5 MiB) with SHA-256 integrity hashes for deal rooms.';
+
+--
+-- Name: crm_email_suppressions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_email_suppressions (
+    org_id text NOT NULL,
+    email_norm text NOT NULL,
+    status text DEFAULT 'suppressed'::text NOT NULL,
+    reason text NOT NULL,
+    source_person_id uuid,
+    provenance text NOT NULL,
+    suppressed_at timestamp with time zone DEFAULT now() NOT NULL,
+    reconsented_at timestamp with time zone,
+    reconsented_by text,
+    reconsent_reason text,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_email_suppressions_email_norm_check CHECK ((((length(btrim(email_norm)) >= 3) AND (length(btrim(email_norm)) <= 320)) AND (email_norm = lower(btrim(email_norm))))),
+    CONSTRAINT crm_email_suppressions_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_email_suppressions_provenance_check CHECK (((length(btrim(provenance)) >= 1) AND (length(btrim(provenance)) <= 160))),
+    CONSTRAINT crm_email_suppressions_reason_check CHECK ((reason = ANY (ARRAY['consent_withdrawn'::text, 'hard_bounce'::text, 'unsubscribe'::text, 'manual_suppression'::text]))),
+    CONSTRAINT crm_email_suppressions_reconsent_check CHECK ((((status = 'suppressed'::text) AND (reconsented_at IS NULL)) OR ((status = 'reconsented'::text) AND (reconsented_at IS NOT NULL) AND (reconsented_by IS NOT NULL)))),
+    CONSTRAINT crm_email_suppressions_reconsent_reason_check CHECK (((reconsent_reason IS NULL) OR ((length(btrim(reconsent_reason)) >= 1) AND (length(btrim(reconsent_reason)) <= 500)))),
+    CONSTRAINT crm_email_suppressions_reconsented_by_check CHECK (((reconsented_by IS NULL) OR ((length(btrim(reconsented_by)) >= 1) AND (length(btrim(reconsented_by)) <= 160)))),
+    CONSTRAINT crm_email_suppressions_status_check CHECK ((status = ANY (ARRAY['suppressed'::text, 'reconsented'::text])))
+);
+
+ALTER TABLE ONLY public.crm_email_suppressions FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_email_suppressions; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_email_suppressions IS 'Durable organization-scoped email suppression registry surviving contact archival, email renames, secondary emails, and re-imports; requires explicit audited re-consent to clear.';
 
 --
 -- Name: crm_email_templates; Type: TABLE; Schema: public; Owner: -
@@ -1421,6 +1542,76 @@ ALTER TABLE ONLY public.crm_fx_rates FORCE ROW LEVEL SECURITY;
 --
 
 COMMENT ON TABLE public.crm_fx_rates IS 'Multi-currency foreign-exchange conversion rates stored in integer micros (1,000,000 = 1.0).';
+
+--
+-- Name: crm_import_manifest_rows; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_import_manifest_rows (
+    org_id text NOT NULL,
+    manifest_id uuid NOT NULL,
+    source_row_number integer NOT NULL,
+    chunk_index integer,
+    disposition text NOT NULL,
+    record_id uuid,
+    unique_value text,
+    error_code text,
+    error_message text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_import_manifest_rows_chunk_index_check CHECK (((chunk_index IS NULL) OR (chunk_index >= 0))),
+    CONSTRAINT crm_import_manifest_rows_disposition_check CHECK ((disposition = ANY (ARRAY['created'::text, 'updated'::text, 'matched_unchanged'::text, 'consolidated_duplicate'::text, 'rejected'::text, 'skipped'::text, 'unconfirmed'::text]))),
+    CONSTRAINT crm_import_manifest_rows_error_code_check CHECK (((error_code IS NULL) OR (length(error_code) <= 80))),
+    CONSTRAINT crm_import_manifest_rows_error_message_check CHECK (((error_message IS NULL) OR (length(error_message) <= 1000))),
+    CONSTRAINT crm_import_manifest_rows_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_import_manifest_rows_source_row_number_check CHECK ((source_row_number >= 1))
+);
+
+ALTER TABLE ONLY public.crm_import_manifest_rows FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_import_manifest_rows; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_import_manifest_rows IS 'Untruncated per-source-row import reconciliation outcomes and rejection reasons keyed by physical 1-based source_row_number for each crm_import_manifests entry.';
+
+--
+-- Name: crm_import_manifests; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_import_manifests (
+    id uuid DEFAULT uuidv7() NOT NULL,
+    org_id text NOT NULL,
+    object_slug text NOT NULL,
+    unique_field text NOT NULL,
+    file_sha256 text NOT NULL,
+    mapping_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    chunk_size integer DEFAULT 250 NOT NULL,
+    total_source_rows integer DEFAULT 0 NOT NULL,
+    total_chunks integer DEFAULT 0 NOT NULL,
+    committed_chunks_json jsonb DEFAULT '[]'::jsonb NOT NULL,
+    reconciliation_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    status text DEFAULT 'running'::text NOT NULL,
+    created_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_import_manifests_chunk_size_check CHECK (((chunk_size >= 1) AND (chunk_size <= 1000))),
+    CONSTRAINT crm_import_manifests_created_by_check CHECK (((length(btrim(created_by)) >= 1) AND (length(btrim(created_by)) <= 160))),
+    CONSTRAINT crm_import_manifests_file_sha256_check CHECK ((file_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT crm_import_manifests_object_slug_check CHECK ((object_slug ~ '^[a-z][a-z0-9_]{1,62}$'::text)),
+    CONSTRAINT crm_import_manifests_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_import_manifests_status_check CHECK ((status = ANY (ARRAY['running'::text, 'completed'::text, 'partial'::text, 'failed'::text]))),
+    CONSTRAINT crm_import_manifests_total_chunks_check CHECK ((total_chunks >= 0)),
+    CONSTRAINT crm_import_manifests_total_source_rows_check CHECK ((total_source_rows >= 0)),
+    CONSTRAINT crm_import_manifests_unique_field_check CHECK ((unique_field ~ '^[a-z][a-z0-9_]{0,62}$'::text))
+);
+
+ALTER TABLE ONLY public.crm_import_manifests FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_import_manifests; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_import_manifests IS 'Durable resumable chunked CSV import manifests tracking file SHA-256 fingerprint, column mapping, committed chunk indices, and balanced row-level reconciliation totals.';
 
 --
 -- Name: crm_inbox_thread_notes; Type: TABLE; Schema: public; Owner: -
@@ -3477,6 +3668,13 @@ ALTER TABLE ONLY public.crm_connections_outbox
     ADD CONSTRAINT crm_connections_outbox_pkey PRIMARY KEY (org_id, event_id);
 
 --
+-- Name: crm_contact_email_identities crm_contact_email_identities_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_contact_email_identities
+    ADD CONSTRAINT crm_contact_email_identities_pkey PRIMARY KEY (org_id, person_id, email_norm);
+
+--
 -- Name: crm_custom_records crm_custom_records_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -3566,6 +3764,13 @@ ALTER TABLE ONLY public.crm_document_blobs
 
 ALTER TABLE ONLY public.crm_document_blobs
     ADD CONSTRAINT crm_document_blobs_pkey PRIMARY KEY (id);
+
+--
+-- Name: crm_email_suppressions crm_email_suppressions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_email_suppressions
+    ADD CONSTRAINT crm_email_suppressions_pkey PRIMARY KEY (org_id, email_norm);
 
 --
 -- Name: crm_email_templates crm_email_templates_org_id_slug_key; Type: CONSTRAINT; Schema: public; Owner: -
@@ -3685,6 +3890,27 @@ ALTER TABLE ONLY public.crm_fx_rates
 
 ALTER TABLE ONLY public.crm_fx_rates
     ADD CONSTRAINT crm_fx_rates_pkey PRIMARY KEY (id);
+
+--
+-- Name: crm_import_manifest_rows crm_import_manifest_rows_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_import_manifest_rows
+    ADD CONSTRAINT crm_import_manifest_rows_pkey PRIMARY KEY (org_id, manifest_id, source_row_number);
+
+--
+-- Name: crm_import_manifests crm_import_manifests_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_import_manifests
+    ADD CONSTRAINT crm_import_manifests_org_id_id_key UNIQUE (org_id, id);
+
+--
+-- Name: crm_import_manifests crm_import_manifests_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_import_manifests
+    ADD CONSTRAINT crm_import_manifests_pkey PRIMARY KEY (id);
 
 --
 -- Name: crm_inbox_thread_notes crm_inbox_thread_notes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
@@ -4649,6 +4875,12 @@ CREATE INDEX crm_connections_outbox_due_idx ON public.crm_connections_outbox USI
 CREATE INDEX crm_connections_outbox_retention_idx ON public.crm_connections_outbox USING btree (updated_at, org_id) WHERE (next_attempt_at IS NULL);
 
 --
+-- Name: crm_contact_email_identities_email_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_contact_email_identities_email_idx ON public.crm_contact_email_identities USING btree (org_id, email_norm);
+
+--
 -- Name: crm_custom_records_org_obj_created_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4721,6 +4953,18 @@ CREATE INDEX crm_deals_title_trgm_idx ON public.crm_deals USING gin (title publi
 CREATE INDEX crm_document_blobs_doc_idx ON public.crm_document_blobs USING btree (org_id, document_id);
 
 --
+-- Name: crm_email_suppressions_person_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_email_suppressions_person_idx ON public.crm_email_suppressions USING btree (org_id, source_person_id) WHERE (source_person_id IS NOT NULL);
+
+--
+-- Name: crm_email_suppressions_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_email_suppressions_status_idx ON public.crm_email_suppressions USING btree (org_id, status, updated_at DESC);
+
+--
 -- Name: crm_email_templates_org_cat_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4791,6 +5035,18 @@ CREATE INDEX crm_fi_uuid_idx ON public.crm_field_index USING btree (org_id, obje
 --
 
 CREATE INDEX crm_field_backfill_jobs_recent_idx ON public.crm_field_backfill_jobs USING btree (org_id, created_at DESC);
+
+--
+-- Name: crm_import_manifest_rows_disp_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_import_manifest_rows_disp_idx ON public.crm_import_manifest_rows USING btree (org_id, manifest_id, disposition, source_row_number);
+
+--
+-- Name: crm_import_manifests_org_sha_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_import_manifests_org_sha_idx ON public.crm_import_manifests USING btree (org_id, object_slug, file_sha256, created_at DESC);
 
 --
 -- Name: crm_inbox_thread_notes_thread_idx; Type: INDEX; Schema: public; Owner: -
@@ -5105,6 +5361,12 @@ CREATE TRIGGER crm_config_revisions_immutable BEFORE DELETE OR UPDATE ON public.
 CREATE TRIGGER crm_config_revisions_no_truncate BEFORE TRUNCATE ON public.crm_config_revisions FOR EACH STATEMENT EXECUTE FUNCTION public.crm_reject_immutable_change();
 
 --
+-- Name: crm_deals crm_deals_validate_pipeline_stage; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER crm_deals_validate_pipeline_stage BEFORE INSERT OR UPDATE OF pipeline_slug, stage_slug, archived_at ON public.crm_deals FOR EACH ROW EXECUTE FUNCTION public.crm_validate_deal_pipeline_stage();
+
+--
 -- Name: crm_bookings crm_bookings_org_id_portal_token_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5145,6 +5407,13 @@ ALTER TABLE ONLY public.crm_companies
 
 ALTER TABLE ONLY public.crm_companies
     ADD CONSTRAINT crm_companies_org_id_team_id_fkey FOREIGN KEY (org_id, team_id) REFERENCES public.crm_teams(org_id, id);
+
+--
+-- Name: crm_contact_email_identities crm_contact_email_identities_org_id_person_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_contact_email_identities
+    ADD CONSTRAINT crm_contact_email_identities_org_id_person_id_fkey FOREIGN KEY (org_id, person_id) REFERENCES public.crm_people(org_id, id) ON DELETE CASCADE;
 
 --
 -- Name: crm_custom_records crm_custom_records_org_id_object_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -5236,6 +5505,13 @@ ALTER TABLE ONLY public.crm_field_index
 
 ALTER TABLE ONLY public.crm_field_unique
     ADD CONSTRAINT crm_field_unique_org_id_object_id_field_id_fkey FOREIGN KEY (org_id, object_id, field_id) REFERENCES public.crm_field_definitions(org_id, object_id, id) ON DELETE CASCADE;
+
+--
+-- Name: crm_import_manifest_rows crm_import_manifest_rows_org_id_manifest_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_import_manifest_rows
+    ADD CONSTRAINT crm_import_manifest_rows_org_id_manifest_id_fkey FOREIGN KEY (org_id, manifest_id) REFERENCES public.crm_import_manifests(org_id, id) ON DELETE CASCADE;
 
 --
 -- Name: crm_list_entries crm_list_entries_org_id_list_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -5440,6 +5716,12 @@ ALTER TABLE public.crm_config_revisions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.crm_connections_outbox ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: crm_contact_email_identities; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_contact_email_identities ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: crm_custom_records; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -5486,6 +5768,12 @@ ALTER TABLE public.crm_deals ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.crm_document_blobs ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: crm_email_suppressions; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_email_suppressions ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: crm_email_templates; Type: ROW SECURITY; Schema: public; Owner: -
@@ -5546,6 +5834,18 @@ ALTER TABLE public.crm_formula_fields ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.crm_fx_rates ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: crm_import_manifest_rows; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_import_manifest_rows ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: crm_import_manifests; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_import_manifests ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: crm_inbox_thread_notes; Type: ROW SECURITY; Schema: public; Owner: -
@@ -6028,6 +6328,12 @@ CREATE POLICY tenant_isolation ON public.crm_config_revisions USING ((org_id = (
 CREATE POLICY tenant_isolation ON public.crm_connections_outbox USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
+-- Name: crm_contact_email_identities tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_contact_email_identities USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
 -- Name: crm_custom_records tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
@@ -6074,6 +6380,12 @@ CREATE POLICY tenant_isolation ON public.crm_deals USING ((org_id = ( SELECT pub
 --
 
 CREATE POLICY tenant_isolation ON public.crm_document_blobs USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_email_suppressions tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_email_suppressions USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_email_templates tenant_isolation; Type: POLICY; Schema: public; Owner: -
@@ -6134,6 +6446,18 @@ CREATE POLICY tenant_isolation ON public.crm_formula_fields USING ((org_id = ( S
 --
 
 CREATE POLICY tenant_isolation ON public.crm_fx_rates USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_import_manifest_rows tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_import_manifest_rows USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_import_manifests tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_import_manifests USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_inbox_thread_notes tenant_isolation; Type: POLICY; Schema: public; Owner: -

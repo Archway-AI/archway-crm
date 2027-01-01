@@ -181,17 +181,15 @@ describe('P0 migration HTTP API, dry_run, opt-out outbound enforcement, and pros
     assert.equal(mail.sent.length, 0);
     assert.equal(sentOutbound.length, 0);
 
-    // 4. Cadence send to imported opt-out stops immediately with stopped_consent and 0 sends
+    // 4. Cadence enrollment for imported opt-out is blocked fail-closed with 403 CONSENT_WITHDRAWN and 0 sends
     const supEnroll = await api('POST', '/v1/cadences/enroll', {
       cadence_slug: 'optout_check',
       mailbox_id: mailboxId,
       person_id: suppressedPerson.id,
       steps: [{ delay_hours: 0, subject: 'Hi', body_text: 'Body' }],
     });
-    assert.equal(supEnroll.status, 201, JSON.stringify(supEnroll.json));
-    const supAdvance = await api('POST', `/v1/cadences/${supEnroll.json.run.id}/advance`, {});
-    assert.equal(supAdvance.status, 200);
-    assert.equal(supAdvance.json.outcome, 'stopped_consent');
+    assert.equal(supEnroll.status, 403, JSON.stringify(supEnroll.json));
+    assert.equal(supEnroll.json.error.code, 'CONSENT_WITHDRAWN');
     assert.equal(mail.sent.length, 0);
     assert.equal(sentOutbound.length, 0);
 

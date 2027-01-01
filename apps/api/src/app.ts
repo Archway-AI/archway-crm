@@ -126,6 +126,7 @@ import {
   CrmRevenueRepository,
   CrmStandaloneAuthRepository,
   beginOutboundMailIntent,
+  checkEmailSuppression,
   completeOutboundMailIntent,
   consumeAgentMutationBudget,
   currentFiscalQuarter,
@@ -133,6 +134,10 @@ import {
   DEFAULT_REST_IDEMPOTENCY_STALE_IN_PROGRESS_MS,
   DEFAULT_SNAPSHOT_EXPORT_LIMIT,
   MAX_SNAPSHOT_EXPORT_LIMIT,
+  extractPersonEmailIdentities,
+  findSuppressedEmailsTx,
+  findSuppressedPersonIds,
+  findSuppressedPersonIdsTx,
   forecastOutcome,
   getAgentMutationBudgetUsage,
   IDEMPOTENCY_UNCACHED_CONTENT_TYPE,
@@ -143,6 +148,7 @@ import {
   parseMailboxThreadKey,
   releaseMailboxDailySendSlot,
   reserveMailboxDailySendSlot,
+  withOrgRead,
   withOrgReadQuery,
   CrmV17Repository,
   CrmV20Repository,
@@ -7679,15 +7685,20 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     if (portalCfg.disable_auto_reply !== true) {
-      await mailTransport.send({
-        to: [parsed.email],
-        from: cfg.mailFrom,
-        ...applicationMessage(portalCfg, inferredCompany, parsed.first_name, bookingHandoffUrl),
-        category: 'form_auto_reply',
-        idempotencyKey: `form_reply_${String(routed.person.id)}_${String(portal.id)}`,
-        orgId: verified.orgId,
-        tags: { org_id: verified.orgId },
-      }).catch(() => console.error('CRM form auto-reply failed after assignment'));
+      const formEmailSuppressed =
+        String(routed.person?.consent_state ?? '') === 'withdrawn' ||
+        (await checkEmailSuppression(cfg.repo.pool, verified.orgId, parsed.email)).suppressed;
+      if (!formEmailSuppressed) {
+        await mailTransport.send({
+          to: [parsed.email],
+          from: cfg.mailFrom,
+          ...applicationMessage(portalCfg, inferredCompany, parsed.first_name, bookingHandoffUrl),
+          category: 'form_auto_reply',
+          idempotencyKey: `form_reply_${String(routed.person.id)}_${String(portal.id)}`,
+          orgId: verified.orgId,
+          tags: { org_id: verified.orgId },
+        }).catch(() => console.error('CRM form auto-reply failed after assignment'));
+      }
     }
 
     await notifyAssignment(events, verified.orgId, routed, sourceLabel, {
@@ -8658,13 +8669,29 @@ export function createCrmApp(cfg: CrmApiConfig) {
         .catch(() => ({ rows: [] as Record<string, unknown>[] }));
       const existingPrePerson = preLookup.rows[0];
       const existingPreCf = (existingPrePerson?.custom_fields as Record<string, unknown> | undefined) ?? {};
+      let preDurablySuppressed = false;
+      if (existingPrePerson) {
+        const preEmails = [
+          preEmail,
+          ...extractPersonEmailIdentities(existingPrePerson).allEmails,
+        ];
+        preDurablySuppressed = await withOrgRead(cfg.repo.pool, actor.orgId, async (client) => {
+          const supEmails = await findSuppressedEmailsTx(client, preEmails);
+          if (supEmails.size > 0) return true;
+          const supIds = await findSuppressedPersonIdsTx(client, [String(existingPrePerson.id)]);
+          return supIds.has(String(existingPrePerson.id));
+        });
+      }
       const needsConsentWithdrawal =
-        incomingConsent === 'withdrawn' && existingPrePerson?.consent_state !== 'withdrawn';
+        (incomingConsent === 'withdrawn' || preDurablySuppressed) &&
+        existingPrePerson?.consent_state !== 'withdrawn';
       if (existingPrePerson && !needsConsentWithdrawal && findDuplicateCaptureSubmission(existingPreCf, submissionId)) {
         const lockedOrigin = normalizeOriginBucket(existingPreCf.origin_bucket, parsed.origin_bucket);
         const laneRaw = typeof existingPreCf.gtm_motion_lane === 'string' ? existingPreCf.gtm_motion_lane.toUpperCase() : 'LOW';
         const lane = laneRaw === 'HIGH' ? 'HIGH' : laneRaw === 'MID' ? 'MID' : 'LOW';
-        const existingConsent = String(existingPrePerson.consent_state ?? 'unknown');
+        const existingConsent = preDurablySuppressed
+          ? 'withdrawn'
+          : String(existingPrePerson.consent_state ?? 'unknown');
         return c.json(
           {
             ok: true,
@@ -8887,8 +8914,32 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const primaryRecord = personRecord ?? companyRecord;
     const primarySlug = personRecord ? 'person' : 'company';
     const primaryId = String(primaryRecord!.id);
-    const effectivePersonConsent = personRecord ? String(personRecord.consent_state ?? 'unknown') : null;
-    const isConsentWithdrawn = effectivePersonConsent === 'withdrawn';
+    const captureCandidateEmails = [
+      ...(parsed.person?.email ? [parsed.person.email] : []),
+      ...(personRecord ? extractPersonEmailIdentities(personRecord).allEmails : []),
+    ];
+    let durablySuppressed = false;
+    if (captureCandidateEmails.length > 0 || personRecord?.id) {
+      durablySuppressed = await withOrgRead(cfg.repo.pool, actor.orgId, async (client) => {
+        if (captureCandidateEmails.length > 0) {
+          const sup = await findSuppressedEmailsTx(client, captureCandidateEmails);
+          if (sup.size > 0) return true;
+        }
+        if (personRecord?.id) {
+          const supIds = await findSuppressedPersonIdsTx(client, [String(personRecord.id)]);
+          if (supIds.has(String(personRecord.id))) return true;
+        }
+        return false;
+      });
+    }
+    const effectivePersonConsent = personRecord
+      ? durablySuppressed
+        ? 'withdrawn'
+        : String(personRecord.consent_state ?? 'unknown')
+      : durablySuppressed
+        ? 'withdrawn'
+        : null;
+    const isConsentWithdrawn = effectivePersonConsent === 'withdrawn' || durablySuppressed;
     const suppressedContacts = isConsentWithdrawn ? 1 : 0;
 
     if (deduplicated) {
@@ -10021,6 +10072,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         const mailboxes = await phase2.listMailboxes(actor);
         const existingRuns = await openRuns(recordIds);
         const eligibilityFlags = await phase2.getCommercialEligibilityFlags(actor, recordIds);
+        const suppressedPersonIds = await findSuppressedPersonIds(cfg.repo.pool, actor.orgId, recordIds);
 
         const people = personRecords
           .filter((r): r is Record<string, unknown> => Boolean(r && r.id))
@@ -10031,7 +10083,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
               id: pid,
               primary_email_norm: typeof r.primary_email_norm === 'string' ? r.primary_email_norm : null,
               primary_email: typeof r.primary_email === 'string' ? r.primary_email : null,
-              consent_state: typeof r.consent_state === 'string' ? r.consent_state : 'unknown',
+              consent_state: suppressedPersonIds.has(pid)
+                ? 'withdrawn'
+                : typeof r.consent_state === 'string'
+                  ? r.consent_state
+                  : 'unknown',
               is_existing_customer: flags?.is_existing_customer ?? false,
               has_open_critical_support: flags?.has_open_critical_support ?? false,
             };
@@ -10197,13 +10253,24 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot import CSV');
     const parsed = chunkedCsvIngestRequestSchema.parse(await c.req.json());
-    const out = await runChunkedCsvIngest(workerDeps, actor, {
-      objectSlug: parsed.object_slug,
-      uniqueField: parsed.unique_field,
-      csvText: parsed.csv_text,
-      chunkSize: parsed.chunk_size,
-    });
-    return c.json({ ok: true, ...out }, 201);
+    try {
+      const out = await runChunkedCsvIngest(workerDeps, actor, {
+        objectSlug: parsed.object_slug,
+        uniqueField: parsed.unique_field,
+        csvText: parsed.csv_text,
+        chunkSize: parsed.chunk_size,
+        manifestId: parsed.manifest_id,
+        fileSha256: parsed.file_sha256,
+        resume: parsed.resume,
+        mapping: parsed.mapping,
+      });
+      return c.json({ ok: true, ...out }, 201);
+    } catch (err) {
+      if (err instanceof CsvMalformedError) {
+        throw new CrmDomainError(422, 'MALFORMED_CSV', err.message, err.details);
+      }
+      throw err;
+    }
   });
 
   // =========================================================================
@@ -10333,6 +10400,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       dryRun: parsed.dry_run,
       numberFormat: parsed.number_format,
       confirmAmbiguousMatches: parsed.confirm_ambiguous_matches,
+      stageMap: parsed.stage_map,
     });
     return c.json({ ok: true, ...out }, parsed.dry_run ? 200 : 201);
   });
@@ -10613,6 +10681,25 @@ export function createCrmApp(cfg: CrmApiConfig) {
         activitySummary: 'Reviewed the draft without sending mail.',
       });
       return c.json({ ok: true, status: 'approved', proposal: reviewed });
+    }
+
+    if (approval.kind === 'reply') {
+      const recipientSup = await checkEmailSuppression(cfg.repo.pool, actor.orgId, approval.recipient);
+      if (recipientSup.suppressed) {
+        throw new CrmDomainError(
+          403,
+          'CONSENT_WITHDRAWN',
+          'The recipient email is suppressed and cannot receive outbound mail.',
+        );
+      }
+      const suppressedIds = await findSuppressedPersonIds(cfg.repo.pool, actor.orgId, [approval.personId]);
+      if (suppressedIds.has(approval.personId)) {
+        throw new CrmDomainError(
+          403,
+          'CONSENT_WITHDRAWN',
+          'The recipient has a suppressed email address and cannot receive outbound mail.',
+        );
+      }
     }
 
     let grant: { ledger: ActionLedgerPort; actionId: string; warrant: string } | undefined;
@@ -11243,13 +11330,23 @@ export function createCrmApp(cfg: CrmApiConfig) {
             privacyTier: String(sent.mailbox.privacy_tier ?? 'metadata_only'),
           };
         } else {
-          // Fail closed if recipient has withdrawn consent in this org
-          const resolved = await wave6.resolveContactAndOpenDealByEmail(actor, parsed.to_email);
-          if (resolved.person && String(resolved.person.consent_state) === 'withdrawn') {
-            throw new MailPolicyError(
-              'CONSENT_WITHDRAWN',
-              `Cannot send email to ${parsed.to_email}: recipient withdrew consent`,
-            );
+          // Fail closed if recipient has durable suppression or withdrawn consent (primary, secondary, renamed, or archived)
+          if (isLivePostgresPool(cfg.repo.pool)) {
+            const sup = await checkEmailSuppression(cfg.repo.pool, actor.orgId, parsed.to_email);
+            if (sup.suppressed) {
+              throw new MailPolicyError(
+                'CONSENT_WITHDRAWN',
+                `Cannot send email to ${parsed.to_email}: recipient is suppressed (${sup.reason ?? 'consent_withdrawn'})`,
+              );
+            }
+          } else {
+            const resolved = await wave6.resolveContactAndOpenDealByEmail(actor, parsed.to_email);
+            if (resolved.person && String(resolved.person.consent_state) === 'withdrawn') {
+              throw new MailPolicyError(
+                'CONSENT_WITHDRAWN',
+                `Cannot send email to ${parsed.to_email}: recipient withdrew consent`,
+              );
+            }
           }
 
           replyTo = buildSignedRecordReplyTo(

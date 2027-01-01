@@ -1,5 +1,15 @@
 import { CsvMalformedError, parseCsvRecords } from './csv.js';
+import {
+  isValidIsoCurrency,
+  normalizeIsoCurrency,
+  parseCanonicalMoney,
+  parseMoneyCents,
+  parseMoneyCentsDetailed,
+  type ParsedMoneyResult,
+} from './money.js';
 import { normalizeDomain, normalizeEmail, slugify } from './normalize.js';
+
+export { isValidIsoCurrency, parseMoneyCents, parseMoneyCentsDetailed, type ParsedMoneyResult };
 
 export type MigrationSource = 'salesforce' | 'hubspot' | 'folk' | 'attio' | 'apollo';
 
@@ -7,15 +17,32 @@ export type MigrationNumberFormat = 'auto' | 'us' | 'eu';
 
 export type MigrationConsentState = 'unknown' | 'granted' | 'withdrawn';
 
+export type StageMatchKind =
+  | 'exact_configured'
+  | 'operator_mapped'
+  | 'vendor_default'
+  | 'ambiguous_rejected'
+  | 'unmapped';
+
 export interface MigrationParseConflict {
   object: 'company' | 'person' | 'deal';
-  reason: 'invalid_currency' | 'malformed_csv_row';
+  reason:
+    | 'invalid_currency'
+    | 'currency_conflict'
+    | 'invalid_amount'
+    | 'unmapped_stage'
+    | 'ambiguous_stage'
+    | 'malformed_csv_row';
   incoming_title?: string;
   incoming_name?: string;
   incoming_email?: string;
   incoming_domain?: string;
   incoming_external_id?: string | null;
   incoming_currency?: string;
+  incoming_amount?: string;
+  incoming_amount_cents?: number;
+  incoming_stage?: string;
+  source_row_number?: number;
   line?: number;
   message?: string;
   matched_ids: string[];
@@ -52,37 +79,8 @@ export interface ParseIncumbentOptions {
   validStages?: readonly PipelineStageRef[];
   validStagesByPipeline?: ReadonlyMap<string, readonly PipelineStageRef[]>;
   numberFormat?: MigrationNumberFormat;
-}
-
-export interface ParsedMoneyResult {
-  cents: number | undefined;
-  detectedCurrency?: string;
-  ambiguous?: boolean;
-  invalid?: boolean;
-  warning?: string;
-}
-
-const KNOWN_ISO_CURRENCIES = new Set([
-  'AED', 'AFN', 'ALL', 'AMD', 'ANG', 'AOA', 'ARS', 'AUD', 'AWG', 'AZN',
-  'BAM', 'BBD', 'BDT', 'BGN', 'BHD', 'BIF', 'BMD', 'BND', 'BOB', 'BRL',
-  'BSD', 'BTN', 'BWP', 'BYN', 'BZD', 'CAD', 'CDF', 'CHF', 'CLP', 'CNY',
-  'COP', 'CRC', 'CUP', 'CVE', 'CZK', 'DJF', 'DKK', 'DOP', 'DZD', 'EGP',
-  'ERN', 'ETB', 'EUR', 'FJD', 'FKP', 'GBP', 'GEL', 'GHS', 'GIP', 'GMD',
-  'GNF', 'GTQ', 'GYD', 'HKD', 'HNL', 'HTG', 'HUF', 'IDR', 'ILS', 'INR',
-  'IQD', 'IRR', 'ISK', 'JMD', 'JOD', 'JPY', 'KES', 'KGS', 'KHR', 'KMF',
-  'KPW', 'KRW', 'KWD', 'KYD', 'KZT', 'LAK', 'LBP', 'LKR', 'LRD', 'LSL',
-  'LYD', 'MAD', 'MDL', 'MGA', 'MKD', 'MMK', 'MNT', 'MOP', 'MRU', 'MUR',
-  'MVR', 'MWK', 'MXN', 'MYR', 'MZN', 'NAD', 'NGN', 'NIO', 'NOK', 'NPR',
-  'NZD', 'OMR', 'PAB', 'PEN', 'PGK', 'PHP', 'PKR', 'PLN', 'PYG', 'QAR',
-  'RON', 'RSD', 'RUB', 'RWF', 'SAR', 'SBD', 'SCR', 'SDG', 'SEK', 'SGD',
-  'SHP', 'SLE', 'SOS', 'SRD', 'SSP', 'STN', 'SVC', 'SYP', 'SZL', 'THB',
-  'TJS', 'TMT', 'TND', 'TOP', 'TRY', 'TTD', 'TWD', 'TZS', 'UAH', 'UGX',
-  'USD', 'UYU', 'UZS', 'VES', 'VND', 'VUV', 'WST', 'XAF', 'XCD', 'XOF',
-  'XPF', 'YER', 'ZAR', 'ZMW', 'ZWL',
-]);
-
-export function isValidIsoCurrency(code: string): boolean {
-  return KNOWN_ISO_CURRENCIES.has(code.trim().toUpperCase());
+  stageMap?: Readonly<Record<string, string>>;
+  confirmAmbiguousMatches?: boolean;
 }
 
 const SHA256_K = [
@@ -176,10 +174,6 @@ export function disambiguateListSlug(
   }
   return `${base.slice(0, 50)}_${fullHash.slice(0, 8)}`;
 }
-
-const EU_DEFAULT_CURRENCIES = new Set([
-  'EUR', 'DKK', 'NOK', 'SEK', 'PLN', 'CZK', 'HUF', 'RON', 'BGN', 'ISK', 'TRY', 'BRL', 'ARS', 'CLP', 'COP', 'UYU',
-]);
 
 const OPEN_STAGE_FALLBACKS: Record<string, readonly string[]> = {
   qualification: ['qualification', 'inbound_application', 'inbound_mql', 'warm_intro', 'new_brief', 'discovery'],
@@ -298,17 +292,135 @@ export function deriveImportedDealProbabilityBps(
     : 2500;
 }
 
-function mapStageName(
+/**
+ * Guardrail rejecting negated, pending, conditional, or non-qualifying stage labels so they are
+ * NEVER silently inferred into terminal (closed_won / closed_lost) or qualification stages.
+ */
+const UNSAFE_AMBIGUOUS_STAGE_RE =
+  /\b(?:not\s+won|not\s+closed|unwon|non[\s-]?won|unqualified|not\s+qualified|non[\s-]?qualified|pending|awaiting|countersign(?:ature)?|conditional|subject\s+to|tentative|on\s+hold|stalled)\b/i;
+
+type CanonicalStageBucket = { stageSlug: string; status: 'open' | 'won' | 'lost' };
+
+/**
+ * Exact normalized vendor-default stage labels ONLY (zero broad substring regexes).
+ * Keys are whitespace-collapsed lowercase exact strings.
+ */
+const COMMON_EXACT_STAGE_LABELS: Readonly<Record<string, CanonicalStageBucket>> = {
+  // Qualification / Intake
+  qualification: { stageSlug: 'qualification', status: 'open' },
+  qualified: { stageSlug: 'qualification', status: 'open' },
+  'qualified to buy': { stageSlug: 'qualification', status: 'open' },
+  qualifiedtobuy: { stageSlug: 'qualification', status: 'open' },
+  'appointment scheduled': { stageSlug: 'qualification', status: 'open' },
+  appointmentscheduled: { stageSlug: 'qualification', status: 'open' },
+  inbound: { stageSlug: 'qualification', status: 'open' },
+  'inbound lead': { stageSlug: 'qualification', status: 'open' },
+  'inbound application': { stageSlug: 'qualification', status: 'open' },
+  lead: { stageSlug: 'qualification', status: 'open' },
+  new: { stageSlug: 'qualification', status: 'open' },
+  prospecting: { stageSlug: 'qualification', status: 'open' },
+  'warm intro': { stageSlug: 'qualification', status: 'open' },
+  // Discovery / Demo
+  discovery: { stageSlug: 'discovery', status: 'open' },
+  demo: { stageSlug: 'discovery', status: 'open' },
+  'product demo': { stageSlug: 'discovery', status: 'open' },
+  'technical demo': { stageSlug: 'discovery', status: 'open' },
+  scoping: { stageSlug: 'discovery', status: 'open' },
+  'needs analysis': { stageSlug: 'discovery', status: 'open' },
+  'value proposition': { stageSlug: 'discovery', status: 'open' },
+  'id. decision makers': { stageSlug: 'discovery', status: 'open' },
+  'perception analysis': { stageSlug: 'discovery', status: 'open' },
+  contacted: { stageSlug: 'discovery', status: 'open' },
+  meeting: { stageSlug: 'discovery', status: 'open' },
+  'sample review': { stageSlug: 'discovery', status: 'open' },
+  sample_review: { stageSlug: 'discovery', status: 'open' },
+  'sample sent': { stageSlug: 'discovery', status: 'open' },
+  // Proposal / Quote
+  proposal: { stageSlug: 'proposal', status: 'open' },
+  'proposal/price quote': { stageSlug: 'proposal', status: 'open' },
+  'proposal / price quote': { stageSlug: 'proposal', status: 'open' },
+  'proposal scope': { stageSlug: 'proposal', status: 'open' },
+  quote: { stageSlug: 'proposal', status: 'open' },
+  'quote sent': { stageSlug: 'proposal', status: 'open' },
+  'quote & terms': { stageSlug: 'proposal', status: 'open' },
+  'presentation scheduled': { stageSlug: 'proposal', status: 'open' },
+  presentationscheduled: { stageSlug: 'proposal', status: 'open' },
+  // Negotiation / Review
+  negotiation: { stageSlug: 'negotiation', status: 'open' },
+  'negotiation/review': { stageSlug: 'negotiation', status: 'open' },
+  'negotiation / review': { stageSlug: 'negotiation', status: 'open' },
+  contract: { stageSlug: 'negotiation', status: 'open' },
+  'contract sent': { stageSlug: 'negotiation', status: 'open' },
+  contractsent: { stageSlug: 'negotiation', status: 'open' },
+  'contract review': { stageSlug: 'negotiation', status: 'open' },
+  'decision maker bought-in': { stageSlug: 'negotiation', status: 'open' },
+  'decision maker bought in': { stageSlug: 'negotiation', status: 'open' },
+  decisionmakerboughtin: { stageSlug: 'negotiation', status: 'open' },
+  'sow & deposit': { stageSlug: 'negotiation', status: 'open' },
+  'security & legal': { stageSlug: 'negotiation', status: 'open' },
+  // Terminal Won (STRICT exact labels ONLY)
+  'closed won': { stageSlug: 'closed_won', status: 'won' },
+  closed_won: { stageSlug: 'closed_won', status: 'won' },
+  'closed-won': { stageSlug: 'closed_won', status: 'won' },
+  closedwon: { stageSlug: 'closed_won', status: 'won' },
+  won: { stageSlug: 'closed_won', status: 'won' },
+  'contract signed': { stageSlug: 'closed_won', status: 'won' },
+  // Terminal Lost (STRICT exact labels ONLY)
+  'closed lost': { stageSlug: 'closed_lost', status: 'lost' },
+  closed_lost: { stageSlug: 'closed_lost', status: 'lost' },
+  'closed-lost': { stageSlug: 'closed_lost', status: 'lost' },
+  closedlost: { stageSlug: 'closed_lost', status: 'lost' },
+  lost: { stageSlug: 'closed_lost', status: 'lost' },
+  declined: { stageSlug: 'closed_lost', status: 'lost' },
+  disqualified: { stageSlug: 'closed_lost', status: 'lost' },
+};
+
+const WHOLESALE_SAMPLE_LABELS = new Set([
+  'discovery',
+  'demo',
+  'product demo',
+  'technical demo',
+  'sample review',
+  'sample_review',
+  'sample sent',
+]);
+
+export interface ClassifiedIncumbentStage {
+  stageSlug: string;
+  status: 'open' | 'won' | 'lost';
+  matched: boolean;
+  matchKind: StageMatchKind;
+  reason?: 'ambiguous_stage' | 'unmapped_stage';
+}
+
+function lookupStageMap(
+  raw: string,
+  stageMap?: Readonly<Record<string, string>>,
+): string | undefined {
+  if (!stageMap) return undefined;
+  const trimmed = raw.trim();
+  if (Object.hasOwn(stageMap, trimmed)) return stageMap[trimmed];
+  const lower = trimmed.toLowerCase();
+  for (const [k, v] of Object.entries(stageMap)) {
+    if (k.trim().toLowerCase() === lower) return v;
+  }
+  return undefined;
+}
+
+export function classifyIncumbentStage(
   raw: unknown,
   pipelineSlug = 'sales',
   validStages?: readonly PipelineStageRef[],
-): { stageSlug: string; status: 'open' | 'won' | 'lost'; matched: boolean } {
-  const s = String(raw ?? '').trim().toLowerCase();
+  stageMap?: Readonly<Record<string, string>>,
+): ClassifiedIncumbentStage {
+  const trimmed = String(raw ?? '').trim();
+  const s = trimmed.toLowerCase().replace(/\s+/g, ' ');
   const isWholesale =
     pipelineSlug === 'wholesale' ||
     pipelineSlug.startsWith('wholesale_') ||
     Boolean(validStages?.some((st) => st.slug === 'sample_review'));
 
+  // 1. Exact configured pipeline stage match (slug, normalized slug, or case-insensitive name)
   if (validStages?.length && s) {
     const rawSlug = s.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
     const exact = validStages.find(
@@ -316,19 +428,82 @@ function mapStageName(
     );
     if (exact) {
       const status = exact.stage_category === 'won' || exact.stage_category === 'lost' ? exact.stage_category : 'open';
-      return { stageSlug: exact.slug, status, matched: true };
+      return { stageSlug: exact.slug, status, matched: true, matchKind: 'exact_configured' };
     }
   }
 
-  if (/closed\s*won|\bwon\b|contract\s*signed/.test(s)) return { stageSlug: 'closed_won', status: 'won', matched: true };
-  if (/closed\s*lost|\blost\b|disqualif|declin/.test(s)) return { stageSlug: 'closed_lost', status: 'lost', matched: true };
-  if (isWholesale && /sample|demo|discover/.test(s)) return { stageSlug: 'sample_review', status: 'open', matched: true };
-  if (/sample/.test(s)) return { stageSlug: 'discovery', status: 'open', matched: true };
-  if (/negotiat|decision|contract|review/.test(s)) return { stageSlug: 'negotiation', status: 'open', matched: true };
-  if (/propos|quote|presentation/.test(s)) return { stageSlug: 'proposal', status: 'open', matched: true };
-  if (/discover|demo|scop/.test(s)) return { stageSlug: 'discovery', status: 'open', matched: true };
-  if (/qualif|lead|inbound|new|prospect/.test(s)) return { stageSlug: 'qualification', status: 'open', matched: true };
-  return { stageSlug: 'qualification', status: 'open', matched: false };
+  // 2. Explicit operator-supplied stage_map override
+  if (trimmed && stageMap) {
+    const mappedTarget = lookupStageMap(trimmed, stageMap)?.trim();
+    if (mappedTarget) {
+      const mappedLower = mappedTarget.toLowerCase();
+      const mappedSlug = mappedLower.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+      if (validStages?.length) {
+        const exactTarget = validStages.find(
+          (st) =>
+            st.slug === mappedLower ||
+            st.slug === mappedSlug ||
+            (st.name && st.name.trim().toLowerCase() === mappedLower),
+        );
+        if (exactTarget) {
+          const status =
+            exactTarget.stage_category === 'won' || exactTarget.stage_category === 'lost'
+              ? exactTarget.stage_category
+              : 'open';
+          return { stageSlug: exactTarget.slug, status, matched: true, matchKind: 'operator_mapped' };
+        }
+      } else if (mappedSlug) {
+        const status =
+          mappedSlug === 'closed_won' ? 'won' : mappedSlug === 'closed_lost' ? 'lost' : 'open';
+        return { stageSlug: mappedSlug, status, matched: true, matchKind: 'operator_mapped' };
+      }
+    }
+  }
+
+  // 3. Reject negated / pending / conditional / unqualified phrases BEFORE any vendor default mapping
+  if (s && UNSAFE_AMBIGUOUS_STAGE_RE.test(s)) {
+    return {
+      stageSlug: '',
+      status: 'open',
+      matched: false,
+      matchKind: 'ambiguous_rejected',
+      reason: 'ambiguous_stage',
+    };
+  }
+
+  // 4. Exact source/vendor default label lookup (ZERO substring regexes)
+  if (s) {
+    const vendorDefault = COMMON_EXACT_STAGE_LABELS[s];
+    if (vendorDefault) {
+      if (isWholesale && WHOLESALE_SAMPLE_LABELS.has(s)) {
+        return { stageSlug: 'sample_review', status: 'open', matched: true, matchKind: 'vendor_default' };
+      }
+      return {
+        stageSlug: vendorDefault.stageSlug,
+        status: vendorDefault.status,
+        matched: true,
+        matchKind: 'vendor_default',
+      };
+    }
+  }
+
+  // 5. Unmapped stage — NEVER silently default to closed_won, closed_lost, or qualification
+  return {
+    stageSlug: '',
+    status: 'open',
+    matched: false,
+    matchKind: 'unmapped',
+    reason: 'unmapped_stage',
+  };
+}
+
+function mapStageName(
+  raw: unknown,
+  pipelineSlug = 'sales',
+  validStages?: readonly PipelineStageRef[],
+  stageMap?: Readonly<Record<string, string>>,
+): ClassifiedIncumbentStage {
+  return classifyIncumbentStage(raw, pipelineSlug, validStages, stageMap);
 }
 
 export function resolveImportedPipelineSlug(
@@ -397,17 +572,24 @@ export function isImportedDealStageMatched(
   rawStage: string,
   pipelineSlug: string,
   validStages?: readonly PipelineStageRef[],
+  stageMap?: Readonly<Record<string, string>>,
 ): boolean {
-  return mapStageName(rawStage, pipelineSlug, validStages).matched;
+  return mapStageName(rawStage, pipelineSlug, validStages, stageMap).matched;
 }
 
 export function resolveImportedDealStage(
-  mapped: { stageSlug: string; status: 'open' | 'won' | 'lost'; rawStage?: string; pipelineSlug?: string },
+  mapped: {
+    stageSlug: string;
+    status: 'open' | 'won' | 'lost';
+    rawStage?: string;
+    pipelineSlug?: string;
+    stageMap?: Readonly<Record<string, string>>;
+  },
   pipelineStages: readonly PipelineStageRef[],
 ): { stageSlug: string; status: 'open' | 'won' | 'lost' } {
   if (pipelineStages.length === 0) {
     if (mapped.rawStage?.trim()) {
-      const remapped = mapStageName(mapped.rawStage, mapped.pipelineSlug ?? 'sales');
+      const remapped = mapStageName(mapped.rawStage, mapped.pipelineSlug ?? 'sales', undefined, mapped.stageMap);
       if (remapped.matched) {
         return { stageSlug: remapped.stageSlug, status: remapped.status };
       }
@@ -432,7 +614,7 @@ export function resolveImportedDealStage(
     if (exactRaw) {
       return { stageSlug: exactRaw.slug, status: categoryOf(exactRaw) };
     }
-    const reclassified = mapStageName(raw, mapped.pipelineSlug ?? '', ordered);
+    const reclassified = mapStageName(raw, mapped.pipelineSlug ?? '', ordered, mapped.stageMap);
     if (reclassified.matched) {
       targetStageSlug = reclassified.stageSlug;
       targetStatus = reclassified.status;
@@ -480,266 +662,6 @@ export function resolveImportedDealStage(
 
   const fallback = ordered[0]!;
   return { stageSlug: fallback.slug, status: categoryOf(fallback) };
-}
-
-export function parseMoneyCentsDetailed(
-  raw: unknown,
-  opts: { numberFormat?: MigrationNumberFormat; currency?: string; alreadyCents?: boolean } = {},
-): ParsedMoneyResult {
-  const numberFormat: MigrationNumberFormat = opts.numberFormat ?? 'auto';
-  const rejectFractionalCents = (valueText: string): ParsedMoneyResult => ({
-    cents: undefined,
-    invalid: true,
-    warning: `Fractional value "${valueText}" is invalid for integer *_cents column; use integer cents or rename column to "amount"`,
-  });
-  if (raw === undefined || raw === null) return { cents: undefined };
-  if (typeof raw === 'number') {
-    if (!Number.isFinite(raw) || raw < 0) {
-      return { cents: undefined, invalid: true, warning: `invalid monetary value "${String(raw)}"` };
-    }
-    if (opts.alreadyCents && !Number.isInteger(raw)) {
-      return rejectFractionalCents(String(raw));
-    }
-    const cents = opts.alreadyCents ? Math.trunc(raw) : Math.round(raw * 100);
-    if (!Number.isSafeInteger(cents)) {
-      return { cents: undefined, invalid: true, warning: `out-of-range monetary value "${String(raw)}"` };
-    }
-    return { cents };
-  }
-
-  const rawStr = String(raw).trim();
-  if (!rawStr) return { cents: undefined };
-  if (rawStr.startsWith('-') || /^\(.*\)$/.test(rawStr)) {
-    return { cents: undefined, invalid: true, warning: `invalid negative monetary value "${rawStr}"` };
-  }
-
-  let symbolHint: string | undefined;
-  if (rawStr.includes('€')) symbolHint = 'EUR';
-  else if (rawStr.includes('£')) symbolHint = 'GBP';
-  else if (rawStr.includes('₹')) symbolHint = 'INR';
-  else if (rawStr.includes('$')) symbolHint = 'USD';
-
-  let s = rawStr.replace(/^[$€£¥₹\s]+|[$€£¥₹\s]+$/g, '');
-  let isoHint: string | undefined;
-  const leadIso = /^([A-Za-z]{3})[\s$€£¥₹]+(.+)$/.exec(s);
-  if (leadIso && KNOWN_ISO_CURRENCIES.has(leadIso[1]!.toUpperCase())) {
-    isoHint = leadIso[1]!.toUpperCase();
-    s = leadIso[2]!.trim();
-  }
-  const trailIso = /^(.+?)[\s$€£¥₹]+([A-Za-z]{3})$/.exec(s);
-  if (trailIso && KNOWN_ISO_CURRENCIES.has(trailIso[2]!.toUpperCase())) {
-    isoHint = isoHint ?? trailIso[2]!.toUpperCase();
-    s = trailIso[1]!.trim();
-  }
-  s = s.replace(/^[$€£¥₹\s]+|[$€£¥₹\s]+$/g, '');
-
-  let hadSpaceThousands = false;
-  if (/[\s\u00A0\u202F']/.test(s)) {
-    if (!/^\d{1,3}(?:[\s\u00A0\u202F']\d{3})+(?:[.,]\d+)?$/.test(s)) {
-      return { cents: undefined, invalid: true, warning: `invalid monetary value "${rawStr}"` };
-    }
-    hadSpaceThousands = true;
-    s = s.replace(/[\s\u00A0\u202F']/g, '');
-  }
-
-  if (!/^(?:\d|\d[\d.,]*\d)$/.test(s) || /[.,]{2}/.test(s)) {
-    return { cents: undefined, invalid: true, warning: `invalid monetary value "${rawStr}"` };
-  }
-
-  const dotCount = (s.match(/\./g) ?? []).length;
-  const commaCount = (s.match(/,/g) ?? []).length;
-  const detectedCurrency = isoHint ?? symbolHint;
-  const effectiveCurrency = opts.currency?.trim().toUpperCase() || detectedCurrency;
-
-  const toCents = (majorValue: number): ParsedMoneyResult => {
-    const cents = opts.alreadyCents ? Math.round(majorValue) : Math.round(majorValue * 100);
-    if (!Number.isFinite(cents) || !Number.isSafeInteger(cents) || cents < 0) {
-      return { cents: undefined, invalid: true, warning: `invalid monetary value "${rawStr}"` };
-    }
-    return detectedCurrency ? { cents, detectedCurrency } : { cents };
-  };
-
-  if (dotCount === 0 && commaCount === 0) {
-    return toCents(Number(s));
-  }
-
-  if (dotCount > 0 && commaCount > 0) {
-    const lastDot = s.lastIndexOf('.');
-    const lastComma = s.lastIndexOf(',');
-    if (lastComma > lastDot) {
-      if (commaCount !== 1 || !/^\d{1,3}(?:\.\d{3})+,\d+$/.test(s)) {
-        return { cents: undefined, invalid: true, warning: `invalid monetary value "${rawStr}"` };
-      }
-      if (numberFormat === 'us') {
-        return {
-          cents: undefined,
-          invalid: true,
-          warning: `EU-formatted monetary value "${rawStr}" conflicts with number_format="us"`,
-        };
-      }
-      if (opts.alreadyCents) return rejectFractionalCents(rawStr);
-      return toCents(Number(s.replace(/\./g, '').replace(',', '.')));
-    }
-    if (dotCount !== 1 || !/^\d{1,3}(?:,\d{3})+\.\d+$/.test(s)) {
-      return { cents: undefined, invalid: true, warning: `invalid monetary value "${rawStr}"` };
-    }
-    if (numberFormat === 'eu') {
-      return {
-        cents: undefined,
-        invalid: true,
-        warning: `US-formatted monetary value "${rawStr}" conflicts with number_format="eu"`,
-      };
-    }
-    if (opts.alreadyCents) return rejectFractionalCents(rawStr);
-    return toCents(Number(s.replace(/,/g, '')));
-  }
-
-  if (commaCount > 1) {
-    if (!/^\d{1,3}(?:,\d{3})+$/.test(s)) {
-      return { cents: undefined, invalid: true, warning: `invalid monetary value "${rawStr}"` };
-    }
-    if (numberFormat === 'eu') {
-      return {
-        cents: undefined,
-        invalid: true,
-        warning: `US-grouped monetary value "${rawStr}" conflicts with number_format="eu"`,
-      };
-    }
-    return toCents(Number(s.replace(/,/g, '')));
-  }
-
-  if (dotCount > 1) {
-    if (!/^\d{1,3}(?:\.\d{3})+$/.test(s)) {
-      return { cents: undefined, invalid: true, warning: `invalid monetary value "${rawStr}"` };
-    }
-    if (numberFormat === 'us') {
-      return {
-        cents: undefined,
-        invalid: true,
-        warning: `EU-grouped monetary value "${rawStr}" conflicts with number_format="us"`,
-      };
-    }
-    return toCents(Number(s.replace(/\./g, '')));
-  }
-
-  if (commaCount === 1) {
-    const [intPart, fracPart] = s.split(',') as [string, string];
-    if (hadSpaceThousands) {
-      if (numberFormat === 'us') {
-        return {
-          cents: undefined,
-          invalid: true,
-          warning: `EU decimal comma "${rawStr}" conflicts with number_format="us"`,
-        };
-      }
-      if (opts.alreadyCents) return rejectFractionalCents(rawStr);
-      return toCents(Number(`${intPart}.${fracPart}`));
-    }
-    if (fracPart.length === 1 || fracPart.length === 2) {
-      if (numberFormat === 'us') {
-        return {
-          cents: undefined,
-          invalid: true,
-          warning: `EU decimal comma "${rawStr}" conflicts with number_format="us"`,
-        };
-      }
-      if (opts.alreadyCents) return rejectFractionalCents(rawStr);
-      return toCents(Number(`${intPart}.${fracPart}`));
-    }
-    if (fracPart.length === 3 && intPart.length >= 1 && intPart.length <= 3 && intPart !== '0') {
-      if (numberFormat === 'us') return toCents(Number(`${intPart}${fracPart}`));
-      if (numberFormat === 'eu') {
-        if (opts.alreadyCents) return rejectFractionalCents(rawStr);
-        return toCents(Number(`${intPart}.${fracPart}`));
-      }
-      if (opts.alreadyCents) {
-        return {
-          cents: undefined,
-          invalid: true,
-          ambiguous: true,
-          warning: `ambiguous monetary format "${rawStr}" (3 digits after comma); pass integer cents or number_format="us"`,
-        };
-      }
-      const parsed = toCents(Number(`${intPart}${fracPart}`));
-      return {
-        ...parsed,
-        ambiguous: true,
-        warning: `ambiguous monetary format "${rawStr}" (3 digits after comma); pass number_format="us" or "eu"`,
-      };
-    }
-    if (numberFormat === 'us') {
-      return {
-        cents: undefined,
-        invalid: true,
-        warning: `EU decimal comma "${rawStr}" conflicts with number_format="us"`,
-      };
-    }
-    if (opts.alreadyCents) return rejectFractionalCents(rawStr);
-    return toCents(Number(`${intPart}.${fracPart}`));
-  }
-
-  // Single dot, 0 commas
-  const [intPart, fracPart] = s.split('.') as [string, string];
-  if (hadSpaceThousands) {
-    if (numberFormat === 'eu') {
-      return {
-        cents: undefined,
-        invalid: true,
-        warning: `US decimal dot "${rawStr}" conflicts with number_format="eu"`,
-      };
-    }
-    if (opts.alreadyCents) return rejectFractionalCents(rawStr);
-    return toCents(Number(s));
-  }
-  if (fracPart.length === 1 || fracPart.length === 2) {
-    if (numberFormat === 'eu') {
-      return {
-        cents: undefined,
-        invalid: true,
-        warning: `US decimal dot "${rawStr}" conflicts with number_format="eu"`,
-      };
-    }
-    if (opts.alreadyCents) return rejectFractionalCents(rawStr);
-    return toCents(Number(s));
-  }
-  if (fracPart.length === 3 && intPart.length >= 1 && intPart.length <= 3 && intPart !== '0') {
-    if (numberFormat === 'eu') return toCents(Number(`${intPart}${fracPart}`));
-    if (numberFormat === 'us') {
-      if (opts.alreadyCents) return rejectFractionalCents(rawStr);
-      return toCents(Number(s));
-    }
-    if (opts.alreadyCents) {
-      return {
-        cents: undefined,
-        invalid: true,
-        ambiguous: true,
-        warning: `ambiguous monetary format "${rawStr}" (3 digits after dot); pass integer cents or number_format="eu"`,
-      };
-    }
-    const preferThousands = Boolean(effectiveCurrency && EU_DEFAULT_CURRENCIES.has(effectiveCurrency));
-    const parsed = preferThousands ? toCents(Number(`${intPart}${fracPart}`)) : toCents(Number(s));
-    return {
-      ...parsed,
-      ambiguous: true,
-      warning: `ambiguous monetary format "${rawStr}" (3 digits after dot); pass number_format="us" or "eu"`,
-    };
-  }
-  if (numberFormat === 'eu') {
-    return {
-      cents: undefined,
-      invalid: true,
-      warning: `US decimal dot "${rawStr}" conflicts with number_format="eu"`,
-    };
-  }
-  if (opts.alreadyCents) return rejectFractionalCents(rawStr);
-  return toCents(Number(s));
-}
-
-export function parseMoneyCents(
-  raw: unknown,
-  opts: { numberFormat?: MigrationNumberFormat; currency?: string; alreadyCents?: boolean } = {},
-): number | undefined {
-  return parseMoneyCentsDetailed(raw, opts).cents;
 }
 
 function parseIsoDate(raw: string): string | undefined {
@@ -1019,15 +941,6 @@ function firstNonEmpty(row: Record<string, unknown>, keys: readonly string[]): s
   return '';
 }
 
-function inferUnambiguousCurrency(rawValue: unknown, parsed: ParsedMoneyResult): string | undefined {
-  if (parsed.cents === undefined || !parsed.detectedCurrency) return undefined;
-  if (parsed.detectedCurrency !== 'USD') return parsed.detectedCurrency;
-  if (typeof rawValue === 'string' && /(?:^|[\s$€£¥₹])USD(?:$|[\s$€£¥₹])/i.test(rawValue.trim())) {
-    return 'USD';
-  }
-  return undefined;
-}
-
 function firstPresentValue(row: Record<string, unknown>, keys: readonly string[]): { key: string; value: unknown } | undefined {
   for (const key of keys) {
     const val = row[key];
@@ -1107,7 +1020,10 @@ export function parseIncumbentCrmExport(
       'hubspot_company_id', 'salesforce_account_id', 'company_record_id', 'object_record_id', 'external_id', 'external_id__c',
       'lifecycle_stage', 'type', 'status', 'customer_status',
     ]);
-    for (const r of parsed.rows) {
+    for (let rowIdx = 0; rowIdx < parsed.rows.length; rowIdx++) {
+      const r = parsed.rows[rowIdx]!;
+      const sourceRowNumber = parsed.rowSourceNumbers[rowIdx] ?? rowIdx + 1;
+      const lineNumber = parsed.rowLineNumbers[rowIdx];
       const name = firstNonEmpty(r, ['name', 'account_name', 'company_name', 'company', 'record_name', 'organization_name']);
       const domainRaw = firstNonEmpty(r, [
         'domains', 'primary_domain', 'domain', 'domain_norm', 'website', 'company_domain_name', 'urls', 'web_url', 'company_website',
@@ -1125,15 +1041,28 @@ export function parseIncumbentCrmExport(
       }
 
       const companyLabel = name || domain || extId;
-      const currencyRaw = firstNonEmpty(r, ['currency', 'company_currency']).toUpperCase();
-      let currency: string | undefined;
-      if (currencyRaw) {
-        if (KNOWN_ISO_CURRENCIES.has(currencyRaw)) {
-          currency = currencyRaw;
-        } else {
-          warnings.push(`${source}: unknown currency "${currencyRaw}" for company "${companyLabel}"`);
-        }
+      const currencyRaw = firstNonEmpty(r, ['currency', 'company_currency']);
+      const currencyCheck = normalizeIsoCurrency(currencyRaw);
+      if (!currencyCheck.ok) {
+        const msg = `${source}: quarantined company "${companyLabel}" with invalid currency "${currencyRaw}" (skipped; not coerced to USD)`;
+        warnings.push(msg);
+        conflicts.push({
+          object: 'company',
+          reason: 'invalid_currency',
+          incoming_name: name || undefined,
+          incoming_domain: domain,
+          incoming_external_id: extId || null,
+          incoming_currency: currencyRaw.toUpperCase(),
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          message: msg,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
       }
+      let currency = currencyCheck.currency;
 
       const customFields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(r)) {
@@ -1146,54 +1075,132 @@ export function parseIncumbentCrmExport(
         );
       }
 
+      let moneyRejected:
+        | { reason: 'currency_conflict' | 'invalid_amount'; message: string; amount?: string; ccy?: string }
+        | undefined;
+      let inferredCompanyCurrency: string | undefined;
+
+      const adoptCompanyCurrency = (inferred: string | undefined, rawText: string) => {
+        if (currency || !inferred) return;
+        if (inferredCompanyCurrency && inferredCompanyCurrency !== inferred) {
+          moneyRejected = {
+            reason: 'currency_conflict',
+            message: `${source}: company "${companyLabel}" has conflicting currencies "${inferredCompanyCurrency}" and "${inferred}"`,
+            amount: rawText,
+            ccy: inferred,
+          };
+        } else {
+          inferredCompanyCurrency = inferred;
+        }
+      };
+
       // Prospect annual revenue stays on company financial profile (custom_fields.annual_revenue_cents), never arr_cents
-      let inferredAnnualCurrency: string | undefined;
       const annualRevPresent = firstPresentValue(r, ['annualrevenue', 'annual_revenue', 'estimated_annual_revenue']);
       if (annualRevPresent) {
-        const annualParsed = parseMoneyCentsDetailed(annualRevPresent.value, { numberFormat, currency });
-        if (annualParsed.warning) {
-          warnings.push(`${source}: company "${companyLabel}" (${annualRevPresent.key}): ${annualParsed.warning}`);
-        }
-        if (annualParsed.cents !== undefined) {
-          customFields.annual_revenue_cents = annualParsed.cents;
-          inferredAnnualCurrency = inferUnambiguousCurrency(annualRevPresent.value, annualParsed);
+        const annualParsed = parseCanonicalMoney({
+          rawAmount: annualRevPresent.value,
+          rawCurrency: currency,
+          numberFormat,
+        });
+        if (!annualParsed.ok) {
+          const msg = `${source}: company "${companyLabel}" (${annualRevPresent.key}): ${annualParsed.error ?? annualParsed.warning ?? 'invalid monetary value'}`;
+          warnings.push(msg);
+          moneyRejected = {
+            reason: annualParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+            message: msg,
+            amount: String(annualRevPresent.value),
+            ccy: currency ?? annualParsed.detectedCurrency,
+          };
+        } else {
+          if (annualParsed.warning) {
+            warnings.push(`${source}: company "${companyLabel}" (${annualRevPresent.key}): ${annualParsed.warning}`);
+          }
+          if (annualParsed.minorUnits !== undefined) {
+            customFields.annual_revenue_cents = annualParsed.minorUnits;
+            adoptCompanyCurrency(annualParsed.currency, String(annualRevPresent.value));
+          }
         }
       }
 
-      let inferredEstArrCurrency: string | undefined;
       const estArrPresent = firstPresentValue(r, ['estimated_arr', 'estimated_arr_usd']);
-      if (estArrPresent) {
-        const estParsed = parseMoneyCentsDetailed(estArrPresent.value, { numberFormat, currency });
-        if (estParsed.warning) {
-          warnings.push(`${source}: company "${companyLabel}" (${estArrPresent.key}): ${estParsed.warning}`);
-        }
-        if (estParsed.cents !== undefined) {
-          customFields.estimated_arr_cents = estParsed.cents;
-          inferredEstArrCurrency = inferUnambiguousCurrency(estArrPresent.value, estParsed);
+      if (!moneyRejected && estArrPresent) {
+        const estParsed = parseCanonicalMoney({
+          rawAmount: estArrPresent.value,
+          rawCurrency: currency,
+          numberFormat,
+        });
+        if (!estParsed.ok) {
+          const msg = `${source}: company "${companyLabel}" (${estArrPresent.key}): ${estParsed.error ?? estParsed.warning ?? 'invalid monetary value'}`;
+          warnings.push(msg);
+          moneyRejected = {
+            reason: estParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+            message: msg,
+            amount: String(estArrPresent.value),
+            ccy: currency ?? estParsed.detectedCurrency,
+          };
+        } else {
+          if (estParsed.warning) {
+            warnings.push(`${source}: company "${companyLabel}" (${estArrPresent.key}): ${estParsed.warning}`);
+          }
+          if (estParsed.minorUnits !== undefined) {
+            customFields.estimated_arr_cents = estParsed.minorUnits;
+            adoptCompanyCurrency(estParsed.currency, String(estArrPresent.value));
+          }
         }
       }
 
       // Only explicit customer ARR headers populate operational arr_cents
       let arrCents: number | undefined;
-      let inferredArrCurrency: string | undefined;
       const arrPresent = firstPresentValue(r, ['arr_cents', 'customer_arr', 'contracted_arr', 'arr']);
-      if (arrPresent) {
-        const arrParsed = parseMoneyCentsDetailed(arrPresent.value, {
+      if (!moneyRejected && arrPresent) {
+        const arrParsed = parseCanonicalMoney({
+          rawAmount: arrPresent.value,
+          rawCurrency: currency,
           numberFormat,
-          currency,
-          alreadyCents: arrPresent.key === 'arr_cents',
+          alreadyMinorUnits: arrPresent.key === 'arr_cents',
         });
-        if (arrParsed.warning) {
-          warnings.push(`${source}: company "${companyLabel}" (${arrPresent.key}): ${arrParsed.warning}`);
-        }
-        if (arrParsed.cents !== undefined) {
-          arrCents = arrParsed.cents;
-          inferredArrCurrency = inferUnambiguousCurrency(arrPresent.value, arrParsed);
+        if (!arrParsed.ok) {
+          const msg = `${source}: company "${companyLabel}" (${arrPresent.key}): ${arrParsed.error ?? arrParsed.warning ?? 'invalid monetary value'}`;
+          warnings.push(msg);
+          moneyRejected = {
+            reason: arrParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+            message: msg,
+            amount: String(arrPresent.value),
+            ccy: currency ?? arrParsed.detectedCurrency,
+          };
+        } else {
+          if (arrParsed.warning) {
+            warnings.push(`${source}: company "${companyLabel}" (${arrPresent.key}): ${arrParsed.warning}`);
+          }
+          if (arrParsed.minorUnits !== undefined) {
+            arrCents = arrParsed.minorUnits;
+            adoptCompanyCurrency(arrParsed.currency, String(arrPresent.value));
+          }
         }
       }
 
+      if (moneyRejected) {
+        if (!warnings.includes(moneyRejected.message)) warnings.push(moneyRejected.message);
+        conflicts.push({
+          object: 'company',
+          reason: moneyRejected.reason,
+          incoming_name: name || undefined,
+          incoming_domain: domain,
+          incoming_external_id: extId || null,
+          incoming_currency: moneyRejected.ccy,
+          incoming_amount: moneyRejected.amount,
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          message: moneyRejected.message,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
+      }
+
       if (!currency) {
-        currency = inferredArrCurrency ?? inferredEstArrCurrency ?? inferredAnnualCurrency;
+        currency = inferredCompanyCurrency;
       }
 
       const industry = firstNonEmpty(r, ['industry', 'categories', 'category', 'sector']) || undefined;
@@ -1392,12 +1399,16 @@ export function parseIncumbentCrmExport(
       ...dealAssocContactIdKeys,
       ...dealExtIdKeys,
     ]);
-    for (const r of parsed.rows) {
+    for (let rowIdx = 0; rowIdx < parsed.rows.length; rowIdx++) {
+      const r = parsed.rows[rowIdx]!;
+      const sourceRowNumber = parsed.rowSourceNumbers[rowIdx] ?? rowIdx + 1;
+      const lineNumber = parsed.rowLineNumbers[rowIdx];
       const title = firstNonEmpty(r, ['name', 'opportunity_name', 'deal_name', 'title', 'record_name']);
       if (!title) {
         warnings.push(`${source}: skipped deal row without title`);
         continue;
       }
+      const extId = firstNonEmpty(r, dealExtIdKeys);
 
       const rawPipeline = firstNonEmpty(r, ['pipeline', 'pipeline_slug', 'deal_pipeline']);
       let explicitCsvPipeline: string | undefined;
@@ -1424,20 +1435,28 @@ export function parseIncumbentCrmExport(
       const rawStage = firstNonEmpty(r, ['stage_slug', 'stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage']);
       let stageSlug: string | undefined;
       let status: 'open' | 'won' | 'lost' | undefined;
+      let stageMatchKind: StageMatchKind | undefined;
       let stageWarningDeferred = false;
+      let unmappedStageConflict: { reason: 'unmapped_stage' | 'ambiguous_stage'; message: string } | undefined;
+
       if (rawStage) {
-        const baseMapped = mapStageName(rawStage, targetPipelineForStage, stagesForRow);
-        const mapped = stagesForRow?.length
-          ? resolveImportedDealStage({ ...baseMapped, rawStage, pipelineSlug: targetPipelineForStage }, stagesForRow)
-          : { stageSlug: baseMapped.stageSlug, status: baseMapped.status };
-        stageSlug = mapped.stageSlug;
-        status = mapped.status;
-        if (!baseMapped.matched) {
+        const baseMapped = mapStageName(rawStage, targetPipelineForStage, stagesForRow, opts.stageMap);
+        if (baseMapped.matched) {
+          const mapped = stagesForRow?.length
+            ? resolveImportedDealStage(
+                { ...baseMapped, rawStage, pipelineSlug: targetPipelineForStage, stageMap: opts.stageMap },
+                stagesForRow,
+              )
+            : { stageSlug: baseMapped.stageSlug, status: baseMapped.status };
+          stageSlug = mapped.stageSlug;
+          status = mapped.status;
+          stageMatchKind = baseMapped.matchKind;
+        } else {
           let matchedOtherPipeline = false;
           if (!explicitCsvPipeline && opts.validStagesByPipeline) {
             for (const [otherSlug, otherStages] of opts.validStagesByPipeline.entries()) {
               if (otherSlug === targetPipelineForStage) continue;
-              if (mapStageName(rawStage, otherSlug, otherStages).matched) {
+              if (mapStageName(rawStage, otherSlug, otherStages, opts.stageMap).matched) {
                 matchedOtherPipeline = true;
                 break;
               }
@@ -1445,43 +1464,60 @@ export function parseIncumbentCrmExport(
           }
           if (matchedOtherPipeline) {
             stageWarningDeferred = true;
+            stageMatchKind = 'unmapped';
           } else {
-            warnings.push(
-              `${source}: unmapped deal stage "${rawStage}" for deal "${title}" (defaulted to "${mapped.stageSlug}")`,
-            );
+            const reason = baseMapped.reason ?? 'unmapped_stage';
+            const label = reason === 'ambiguous_stage' ? 'ambiguous/negated' : 'unmapped';
+            const msg = `${source}: quarantined deal "${title}" with ${label} stage "${rawStage}" (provide explicit stage_map; never inferred as closed_won or qualification)`;
+            warnings.push(msg);
+            unmappedStageConflict = { reason, message: msg };
           }
         }
       }
 
-      const currencyRaw = firstNonEmpty(r, ['currency', 'deal_currency']).toUpperCase();
+      const currencyRaw = firstNonEmpty(r, ['currency', 'deal_currency']);
+      const currencyCheck = normalizeIsoCurrency(currencyRaw);
       let currency: string | undefined;
       let invalidCurrency: string | undefined;
-      if (currencyRaw) {
-        if (KNOWN_ISO_CURRENCIES.has(currencyRaw)) {
-          currency = currencyRaw;
-        } else {
-          invalidCurrency = currencyRaw;
-          warnings.push(
-            `${source}: quarantined deal "${title}" with invalid currency "${currencyRaw}" (skipped; not coerced to USD)`,
-          );
-        }
+      if (!currencyCheck.ok) {
+        invalidCurrency = currencyRaw.toUpperCase();
+        warnings.push(
+          `${source}: quarantined deal "${title}" with invalid currency "${invalidCurrency}" (skipped; not coerced to USD)`,
+        );
+      } else {
+        currency = currencyCheck.currency;
       }
 
       let amountCents: number | undefined;
+      let invalidAmountConflict:
+        | { reason: 'currency_conflict' | 'invalid_amount'; message: string; rawAmount: string; detectedCcy?: string }
+        | undefined;
       const amountPresent = firstPresentValue(r, ['amount_cents', 'amount', 'deal_value', 'value', 'estimated_value', 'deal_amount']);
       if (amountPresent) {
-        const amountParsed = parseMoneyCentsDetailed(amountPresent.value, {
+        const amountParsed = parseCanonicalMoney({
+          rawAmount: amountPresent.value,
+          rawCurrency: invalidCurrency ? undefined : currency,
           numberFormat,
-          currency,
-          alreadyCents: amountPresent.key === 'amount_cents',
+          alreadyMinorUnits: amountPresent.key === 'amount_cents',
         });
-        if (amountParsed.warning) {
-          warnings.push(`${source}: deal "${title}" (${amountPresent.key}): ${amountParsed.warning}`);
-        }
-        if (amountParsed.cents !== undefined) {
-          amountCents = amountParsed.cents;
-          if (!currency) {
-            currency = inferUnambiguousCurrency(amountPresent.value, amountParsed);
+        if (!amountParsed.ok) {
+          const msg = `${source}: deal "${title}" (${amountPresent.key}): ${amountParsed.error ?? amountParsed.warning ?? 'invalid monetary value'}`;
+          warnings.push(msg);
+          invalidAmountConflict = {
+            reason: amountParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+            message: msg,
+            rawAmount: String(amountPresent.value),
+            detectedCcy: amountParsed.detectedCurrency,
+          };
+        } else {
+          if (amountParsed.warning) {
+            warnings.push(`${source}: deal "${title}" (${amountPresent.key}): ${amountParsed.warning}`);
+          }
+          if (amountParsed.minorUnits !== undefined) {
+            amountCents = amountParsed.minorUnits;
+            if (!currency && !invalidCurrency && amountParsed.currency) {
+              currency = amountParsed.currency;
+            }
           }
         }
       }
@@ -1511,7 +1547,6 @@ export function parseIncumbentCrmExport(
       );
       const associatedCompanyIds = collectAssociationIds(r, dealAssocCompanyIdKeys);
       const associatedContactIds = collectAssociationIds(r, dealAssocContactIdKeys);
-      const extId = firstNonEmpty(r, dealExtIdKeys);
 
       if (invalidCurrency) {
         conflicts.push({
@@ -1520,6 +1555,45 @@ export function parseIncumbentCrmExport(
           incoming_title: title,
           incoming_external_id: extId || null,
           incoming_currency: invalidCurrency,
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
+      }
+
+      if (invalidAmountConflict) {
+        conflicts.push({
+          object: 'deal',
+          reason: invalidAmountConflict.reason,
+          incoming_title: title,
+          incoming_external_id: extId || null,
+          incoming_currency: currency ?? invalidAmountConflict.detectedCcy,
+          incoming_amount: invalidAmountConflict.rawAmount,
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          message: invalidAmountConflict.message,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
+      }
+
+      if (unmappedStageConflict) {
+        conflicts.push({
+          object: 'deal',
+          reason: unmappedStageConflict.reason,
+          incoming_title: title,
+          incoming_external_id: extId || null,
+          incoming_stage: rawStage,
+          ...(currency ? { incoming_currency: currency } : {}),
+          ...(amountCents !== undefined ? { incoming_amount_cents: amountCents } : {}),
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          message: unmappedStageConflict.message,
           matched_ids: [],
           existing_external_ids: [],
           action: 'skipped',
@@ -1540,7 +1614,7 @@ export function parseIncumbentCrmExport(
 
       const presentFields: string[] = ['title'];
       if (explicitCsvPipeline) presentFields.push('pipeline_slug');
-      if (stageSlug !== undefined) presentFields.push('stage_slug', 'status');
+      if (stageSlug !== undefined || stageWarningDeferred) presentFields.push('stage_slug', 'status');
       if (amountCents !== undefined) presentFields.push('amount_cents');
       if (currency !== undefined) presentFields.push('currency');
       if (probabilityBps !== undefined) presentFields.push('probability_bps');
@@ -1557,6 +1631,7 @@ export function parseIncumbentCrmExport(
         stage_slug: stageSlug,
         status,
         ...(rawStage ? { source_stage: rawStage } : {}),
+        ...(stageMatchKind ? { stage_match_kind: stageMatchKind } : {}),
         ...(stageWarningDeferred ? { stage_warning_deferred: true } : {}),
         amount_cents: amountCents,
         currency,
