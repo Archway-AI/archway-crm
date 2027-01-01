@@ -405,4 +405,84 @@ describe('Archway CRM shadow safety fence (API + Webhooks + Workers + Calendar)'
     assert.equal(sink.requests[1].url, '/webhook/crm/calendar_event');
     assert.equal(JSON.stringify(sink.requests[1]).includes('live_gcal_access_token_secret'), false);
   });
+
+  it('rejects leading CRLF header injection in in_reply_to_message_id, references, and thread_id under shadow mode with 0 sink calls', async () => {
+    const sink = await startEphemeralSink();
+    closers.push(sink.close);
+
+    const fakePool = {
+      query: async () => ({ rows: [{ '?column?': 1 }] }),
+      connect: async () => ({
+        query: async () => ({ rows: [] }),
+        release: () => {},
+      }),
+    };
+    const repo = {
+      pool: fakePool,
+      async getRecord(_actor, slug, id) {
+        return { id, object_slug: slug, title: 'Fieldwork Goods Enterprise' };
+      },
+      async createActivity(_actor, input) {
+        return { id: 'act_shadow_crlf', ...input };
+      },
+    };
+
+    const { app } = createCrmApp({
+      repo,
+      mail: new ResendMailTransport('re_live_key_must_never_fire', {
+        fetch: async () => {
+          throw new Error('live Resend must never fire');
+        },
+      }),
+      mailFrom: 'deals@crm.archwayai.com',
+      replyToDomain: 'inbound.crm.archwayai.com',
+      replySigningSecret: 'shadow_reply_secret_at_least_32_bytes_long',
+      shadow: { enabled: true, sinkUrl: sink.url },
+      auth: { standaloneToken: 'tok_shadow_admin', defaultOrgId: 'org_shadow' },
+    });
+
+    const poisoned = '\r\nBcc: attacker@evil.test';
+    for (const patch of [
+      { in_reply_to_message_id: poisoned },
+      { references: ['<ok@fieldwork.example>', poisoned] },
+      { thread_id: poisoned },
+    ]) {
+      const composeRes = await app.fetch(
+        new Request('http://local/v1/objects/deal/records/01944444-3000-7000-8000-000000000001/compose-email', {
+          method: 'POST',
+          headers: {
+            authorization: 'Bearer tok_shadow_admin',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            to_email: 'vp@fieldwork.example',
+            subject: 'Deal Room Follow-up',
+            text: 'Poisoned threading header must be rejected.',
+            ...patch,
+          }),
+        }),
+      );
+      assert.equal(composeRes.status, 422);
+      assert.equal((await composeRes.json()).error.code, 'INVALID_REQUEST');
+
+      const sendRes = await app.fetch(
+        new Request('http://local/v1/mailboxes/01944444-3000-7000-8000-000000000010/send', {
+          method: 'POST',
+          headers: {
+            authorization: 'Bearer tok_shadow_admin',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            to_email: 'vp@fieldwork.example',
+            subject: 'Mailbox Follow-up',
+            text: 'Poisoned threading header must be rejected.',
+            ...patch,
+          }),
+        }),
+      );
+      assert.equal(sendRes.status, 422);
+      assert.equal((await sendRes.json()).error.code, 'INVALID_REQUEST');
+    }
+    assert.equal(sink.requests.length, 0);
+  });
 });

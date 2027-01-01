@@ -78,7 +78,7 @@ const RESERVED_OUTBOUND_HEADERS = new Set([
   'content-transfer-encoding',
 ]);
 
-function assertSafeHeaderValue(value: string, field: string): string {
+export function assertSafeHeaderValue(value: string, field: string): string {
   if (/[\r\n\0]/.test(value)) {
     throw new MailPolicyError('CRLF_INJECTION', `${field} must not contain CR, LF or NUL characters`);
   }
@@ -1294,7 +1294,8 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
     const mimeMessage = buildRepOutboundMimeMessage(input, extraHeaders, 'gm');
     const raw = Buffer.from(mimeMessage, 'utf8').toString('base64url');
 
-    const threadId = input.threadId?.trim() || undefined;
+    const threadId =
+      input.threadId !== undefined ? assertSafeHeaderValue(input.threadId, 'Thread-Id').trim() || undefined : undefined;
     const res = await this.fetchImpl(`${this.baseUrl}/users/me/messages/send`, {
       method: 'POST',
       headers: {
@@ -1572,6 +1573,8 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       throw new MailPolicyError('MISSING_CONNECT_TOKEN', 'M365 Graph send requires a runtime token resolved from connect_binding_ref');
     }
     const extraHeaders = sanitizeOutboundHeaders(input.headers);
+    const safeThreadId =
+      input.threadId !== undefined ? assertSafeHeaderValue(input.threadId, 'Thread-Id').trim() || null : null;
     const hasNonXHeaders = extraHeaders.some(([name]) => !name.toLowerCase().startsWith('x-'));
 
     if (hasNonXHeaders || input.inReplyTo || (input.references && input.references.length > 0)) {
@@ -1589,7 +1592,7 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       return {
         provider: 'm365',
         externalMessageId: `m365_${input.idempotencyKey}`,
-        threadId: input.threadId?.trim() || null,
+        threadId: safeThreadId,
       };
     }
 
@@ -1618,7 +1621,7 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     return {
       provider: 'm365',
       externalMessageId: `m365_${input.idempotencyKey}`,
-      threadId: input.threadId?.trim() || null,
+      threadId: safeThreadId,
     };
   }
 }

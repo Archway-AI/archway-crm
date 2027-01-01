@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { safeEmailHeaderTokenSchema } from './enterprise.js';
 import { upsertPlaybookRuleSchema } from './rbac.js';
 import { viewColumnsConfigSchema } from './v24.js';
 
@@ -374,9 +375,9 @@ export const sendMailboxEmailRequestSchema = z.object({
   subject: z.string().min(1).max(250),
   text: z.string().min(1).max(16000),
   deal_id: z.string().uuid().optional(),
-  thread_id: z.string().min(1).max(512).optional(),
-  in_reply_to_message_id: z.string().min(1).max(512).optional(),
-  references: z.array(z.string().min(1).max(512)).max(20).optional(),
+  thread_id: safeEmailHeaderTokenSchema.optional(),
+  in_reply_to_message_id: safeEmailHeaderTokenSchema.optional(),
+  references: z.array(safeEmailHeaderTokenSchema).max(20).optional(),
   idempotency_key: z.string().min(4).max(128).optional(),
 }).strict();
 

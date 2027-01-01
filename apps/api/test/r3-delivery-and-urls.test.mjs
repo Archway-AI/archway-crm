@@ -653,6 +653,105 @@ describe('R3 P0-7 live PG18: compose-email simulation parity, mailbox/thread rou
     assert.equal(personThread.in_reply_to_message_id, 'gm_msg_threaded_42');
   });
 
+  it('rejects leading CRLF/NUL injection in in_reply_to_message_id, references, and thread_id across both live and shadow modes', async () => {
+    let liveGmailCalls = 0;
+    const gmailAdapter = new GmailWorkspaceAdapter({
+      baseUrl: 'https://gmail.test.local/gmail/v1',
+      fetch: async () => {
+        liveGmailCalls += 1;
+        throw new Error('poisoned threading headers must never reach Gmail');
+      },
+    });
+
+    const liveApp = createCrmApp({
+      repo: new CrmRepository(appPool),
+      mail: new SandboxMailTransport(),
+      mailFrom: 'quotes@crm.example.org',
+      replyToDomain: 'inbound.example.org',
+      replySigningSecret: 'r3_test_reply_signing_secret_32_bytes_minimum',
+      portalSigningSecret: 'r3_test_portal_signing_secret_32_bytes_minimum',
+      mailboxAdapters: { gmail: gmailAdapter },
+      auth: { standaloneToken: APP_TOKEN, defaultOrgId: ORG_ID },
+    }).app;
+
+    const createMbRes = await liveApp.fetch(
+      new Request('http://local/v1/mailboxes', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          provider: 'gmail',
+          email_address: 'crlf-guard@acme.example',
+          connect_binding_ref: 'connect:google-workspace/crlf-guard',
+          privacy_tier: 'full_content',
+          daily_send_cap: 100,
+        }),
+      }),
+    );
+    assert.equal(createMbRes.status, 201);
+    const mbId = (await createMbRes.json()).mailbox.id;
+
+    const shadowApp = createCrmApp({
+      repo: new CrmRepository(appPool),
+      mail: new SandboxMailTransport(),
+      mailFrom: 'quotes@crm.example.org',
+      replyToDomain: 'inbound.example.org',
+      replySigningSecret: 'r3_test_reply_signing_secret_32_bytes_minimum',
+      portalSigningSecret: 'r3_test_portal_signing_secret_32_bytes_minimum',
+      mailboxAdapters: { gmail: gmailAdapter },
+      shadow: { enabled: true, sinkUrl: sink.url },
+      auth: { standaloneToken: APP_TOKEN, defaultOrgId: ORG_ID },
+    }).app;
+
+    const sinkBefore = sink.requests.length;
+    const poisoned = '\r\nBcc: attacker@evil.test';
+    const cases = [
+      { label: 'in_reply_to_message_id', patch: { in_reply_to_message_id: poisoned } },
+      { label: 'references', patch: { references: ['<ok@northstar.example>', poisoned] } },
+      { label: 'thread_id', patch: { thread_id: poisoned } },
+    ];
+
+    for (const [mode, targetApp] of [
+      ['live', liveApp],
+      ['shadow', shadowApp],
+    ]) {
+      for (const tc of cases) {
+        const composeRes = await targetApp.fetch(
+          new Request(`http://local/v1/objects/person/records/${personId}/compose-email`, {
+            method: 'POST',
+            headers: authHeaders(ORG_ID, { 'x-connect-access-token': 'ya29.r3_crlf_guard' }),
+            body: JSON.stringify({
+              to_email: contactEmail,
+              subject: 'Re: Security check',
+              text: 'Should be rejected.',
+              mailbox_id: mbId,
+              ...tc.patch,
+            }),
+          }),
+        );
+        assert.equal(composeRes.status, 422, `${mode} compose-email ${tc.label}`);
+        assert.equal((await composeRes.json()).error.code, 'INVALID_REQUEST');
+
+        const mailboxRes = await targetApp.fetch(
+          new Request(`http://local/v1/mailboxes/${mbId}/send`, {
+            method: 'POST',
+            headers: authHeaders(ORG_ID, { 'x-connect-access-token': 'ya29.r3_crlf_guard' }),
+            body: JSON.stringify({
+              to_email: contactEmail,
+              subject: 'Re: Security check',
+              text: 'Should be rejected.',
+              ...tc.patch,
+            }),
+          }),
+        );
+        assert.equal(mailboxRes.status, 422, `${mode} mailbox send ${tc.label}`);
+        assert.equal((await mailboxRes.json()).error.code, 'INVALID_REQUEST');
+      }
+    }
+
+    assert.equal(liveGmailCalls, 0);
+    assert.equal(sink.requests.length, sinkBefore);
+  });
+
   it('approved agent reply under sandbox and shadow_sink returns simulated=true, delivery_status=simulated, emits crm_email_simulated, and records Approved (simulated) activity', async () => {
     const autoApproveLedger = {
       async propose(req) {

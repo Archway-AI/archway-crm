@@ -12,8 +12,10 @@ const {
   buildInboxReplyPayload,
   classifyInboxReplyResponse,
   classifyMailboxSendResponse,
+  isRfc5322MessageId,
   isSimulatedEmailResponse,
   MAILBOX_RECONNECT_HREF,
+  resolveReplyMailboxId,
 } = require('../src/components/InboxWorkspace.tsx');
 
 test('InboxWorkspace reply classification marks both sandbox and shadow_sink as simulated (never claiming sent)', () => {
@@ -104,9 +106,69 @@ test('buildInboxReplyPayload preserves mailbox_id, thread_id, and in_reply_to_me
     subject: 'Hello',
     text: 'Transactional reply',
   });
+
+  // Cross-mailbox switch suppresses thread_id and in_reply_to_message_id from the original mailbox
+  const mbA = '01944444-3000-7000-8000-000000000010';
+  const mbB = '01944444-3000-7000-8000-000000000020';
+  const switched = buildInboxReplyPayload({
+    toEmail: 'buyer@northstar.example',
+    subject: 'Re: Proposal',
+    text: 'Switching to secondary mailbox.',
+    mailboxId: mbB,
+    threadMailboxId: mbA,
+    threadId: 'gm_thread_abc',
+    inReplyToMessageId: '<orig-1@northstar.example>',
+  });
+  assert.deepEqual(switched, {
+    to_email: 'buyer@northstar.example',
+    subject: 'Re: Proposal',
+    text: 'Switching to secondary mailbox.',
+    mailbox_id: mbB,
+  });
+
+  // Same-mailbox reply suppresses synthetic IMAP fallback IDs (which ImapSmtpMailboxAdapter rejects with 403 INVALID_MESSAGE_ID)
+  assert.equal(isRfc5322MessageId('imap:12345:67'), false);
+  assert.equal(isRfc5322MessageId('gm_msg_orig_1'), false);
+  assert.equal(isRfc5322MessageId('<orig-1@northstar.example>'), true);
+
+  const syntheticImap = buildInboxReplyPayload({
+    toEmail: 'buyer@northstar.example',
+    subject: 'Re: Proposal',
+    text: 'Replying over IMAP/SMTP.',
+    mailboxId: mbA,
+    threadMailboxId: mbA,
+    threadId: 'imap_thread_1',
+    inReplyToMessageId: 'imap:12345:67',
+  });
+  assert.deepEqual(syntheticImap, {
+    to_email: 'buyer@northstar.example',
+    subject: 'Re: Proposal',
+    text: 'Replying over IMAP/SMTP.',
+    mailbox_id: mbA,
+    thread_id: 'imap_thread_1',
+  });
+
+  // Same-mailbox reply with a real RFC 5322 Message-ID forwards both thread_id and in_reply_to_message_id
+  const sameMailboxRfc = buildInboxReplyPayload({
+    toEmail: 'buyer@northstar.example',
+    subject: 'Re: Proposal',
+    text: 'Replying on same mailbox.',
+    mailboxId: mbA,
+    threadMailboxId: mbA,
+    threadId: 'imap_thread_1',
+    inReplyToMessageId: '<orig-1@northstar.example>',
+  });
+  assert.deepEqual(sameMailboxRfc, {
+    to_email: 'buyer@northstar.example',
+    subject: 'Re: Proposal',
+    text: 'Replying on same mailbox.',
+    mailbox_id: mbA,
+    thread_id: 'imap_thread_1',
+    in_reply_to_message_id: '<orig-1@northstar.example>',
+  });
 });
 
-test('InboxWorkspace SSR clearly renders shadow_sink simulation warning and connected mailbox sender', () => {
+test('InboxWorkspace SSR excludes capture-only bcc mailboxes, preserves revoked sendable mailboxes, and treats shadow_sink as simulated even with active Gmail', () => {
   const thread = {
     thread_key: 'person:p1',
     record_title: 'Nadia Chen',
@@ -147,7 +209,7 @@ test('InboxWorkspace SSR clearly renders shadow_sink simulation warning and conn
             mailbox_id: mbId,
             mailbox_email: 'founder@acme.example',
             mailbox_provider: 'gmail',
-            in_reply_to_message_id: 'gm_msg_orig_1',
+            in_reply_to_message_id: '<gm-orig-1@northstar.example>',
           },
         ],
       },
@@ -155,4 +217,133 @@ test('InboxWorkspace SSR clearly renders shadow_sink simulation warning and conn
   );
   assert.match(mailboxHtml, /From founder@acme\.example \(Gmail\)/);
   assert.match(mailboxHtml, /Send reply/);
+
+  // Blocking #1: BCC-captured thread with a BCC-only mailbox falls back to workspace sender (never selecting BCC)
+  const bccMbId = '01944444-3000-7000-8000-0000000000bb';
+  const revokedGmailId = '01944444-3000-7000-8000-0000000000cc';
+  assert.equal(
+    resolveReplyMailboxId(
+      [{ id: bccMbId, provider: 'bcc' }],
+      bccMbId,
+    ),
+    '',
+  );
+  assert.equal(
+    resolveReplyMailboxId(
+      [{ id: bccMbId, provider: 'bcc' }],
+      bccMbId,
+      bccMbId,
+    ),
+    '',
+  );
+  // Disconnected/revoked sendable mailbox remains selected so backend fails closed with 503 + reconnect CTA
+  assert.equal(
+    resolveReplyMailboxId(
+      [{ id: revokedGmailId, provider: 'gmail' }],
+      revokedGmailId,
+    ),
+    revokedGmailId,
+  );
+
+  const bccPayload = buildInboxReplyPayload({
+    toEmail: 'nadia@northstar.example',
+    subject: 'Re: Pricing inquiry',
+    text: 'Following up.',
+    mailboxId: resolveReplyMailboxId([{ id: bccMbId, provider: 'bcc' }], bccMbId) || undefined,
+    threadMailboxId: bccMbId,
+    threadId: 'bcc_thread_1',
+    inReplyToMessageId: '<orig-bcc@northstar.example>',
+  });
+  assert.equal('mailbox_id' in bccPayload, false);
+  assert.equal('in_reply_to_message_id' in bccPayload, false);
+
+  const bccHtml = renderToStaticMarkup(
+    createElement(InboxWorkspace, {
+      initialData: {
+        ok: true,
+        integrations: { mail_transport: { from: 'quotes@crm.example.org', provider: 'resend' } },
+        mailboxes: [{ id: bccMbId, email_address: 'bcc-capture@inbound.example', provider: 'bcc', status: 'active' }],
+        threads: [
+          {
+            ...thread,
+            mailbox_id: bccMbId,
+            mailbox_email: 'bcc-capture@inbound.example',
+            mailbox_provider: 'bcc',
+          },
+        ],
+      },
+    }),
+  );
+  assert.match(bccHtml, /From quotes@crm\.example\.org/);
+  assert.doesNotMatch(bccHtml, /bcc-capture@inbound\.example/);
+  assert.match(bccHtml, /Send reply/);
+
+  // Blocking #2: shadow_sink with an active Gmail mailbox selected MUST still show simulated warning & Simulate reply CTA
+  for (const shadowProvider of ['shadow_sink', 'shadow']) {
+    const shadowWithGmailHtml = renderToStaticMarkup(
+      createElement(InboxWorkspace, {
+        initialData: {
+          ok: true,
+          integrations: { mail_transport: { from: 'quotes@crm.example.org', provider: shadowProvider } },
+          mailboxes: [{ id: mbId, email_address: 'founder@acme.example', provider: 'gmail', status: 'active' }],
+          threads: [
+            {
+              ...thread,
+              mailbox_id: mbId,
+              mailbox_email: 'founder@acme.example',
+              mailbox_provider: 'gmail',
+            },
+          ],
+        },
+      }),
+    );
+    assert.match(shadowWithGmailHtml, /From founder@acme\.example \(Gmail\)/, shadowProvider);
+    assert.match(shadowWithGmailHtml, /Simulated mode \(shadow sink\)\. No external email will be sent\./, shadowProvider);
+    assert.match(shadowWithGmailHtml, /Simulate reply/, shadowProvider);
+    assert.doesNotMatch(shadowWithGmailHtml, />Send reply</, shadowProvider);
+  }
+
+  // Sandbox transactional transport with an active Gmail mailbox still sends live through Gmail
+  const sandboxWithGmailHtml = renderToStaticMarkup(
+    createElement(InboxWorkspace, {
+      initialData: {
+        ok: true,
+        integrations: { mail_transport: { from: 'quotes@crm.example.org', provider: 'sandbox' } },
+        mailboxes: [{ id: mbId, email_address: 'founder@acme.example', provider: 'gmail', status: 'active' }],
+        threads: [
+          {
+            ...thread,
+            mailbox_id: mbId,
+            mailbox_email: 'founder@acme.example',
+            mailbox_provider: 'gmail',
+          },
+        ],
+      },
+    }),
+  );
+  assert.match(sandboxWithGmailHtml, /From founder@acme\.example \(Gmail\)/);
+  assert.match(sandboxWithGmailHtml, />Send reply</);
+  assert.doesNotMatch(sandboxWithGmailHtml, /Test mode\. No email goes to the buyer\./);
+
+  // Polish #2: active Gmail mailbox with empty workspace senderEmail still enables reply submission
+  const mailboxOnlyHtml = renderToStaticMarkup(
+    createElement(InboxWorkspace, {
+      initialData: {
+        ok: true,
+        integrations: { mail_transport: { from: '', provider: 'resend' } },
+        mailboxes: [{ id: mbId, email_address: 'founder@acme.example', provider: 'gmail', status: 'active' }],
+        threads: [
+          {
+            ...thread,
+            mailbox_id: mbId,
+            mailbox_email: 'founder@acme.example',
+            mailbox_provider: 'gmail',
+          },
+        ],
+      },
+    }),
+  );
+  assert.match(mailboxOnlyHtml, /From founder@acme\.example \(Gmail\)/);
+  assert.match(mailboxOnlyHtml, /<button type="submit"[^>]*>Send reply<\/button>/);
+  assert.doesNotMatch(mailboxOnlyHtml, /<button type="submit"[^>]*disabled[^>]*>Send reply<\/button>/);
 });

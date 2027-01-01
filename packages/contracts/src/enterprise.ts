@@ -183,14 +183,20 @@ export const createDealDocumentSchema = z.object({
   share_with_buyer_portal: z.boolean().default(false),
 }).strict();
 
+export const safeEmailHeaderTokenSchema = z
+  .string()
+  .min(1)
+  .max(512)
+  .regex(/^[^\r\n\u0000]*$/, 'Must not contain CR, LF, or NUL characters');
+
 export const composeRecordEmailSchema = z.object({
   to_email: z.string().email(),
   subject: z.string().min(1).max(250),
   text: z.string().min(1).max(16000),
   mailbox_id: z.string().uuid().optional(),
-  thread_id: z.string().min(1).max(512).optional(),
-  in_reply_to_message_id: z.string().min(1).max(512).optional(),
-  references: z.array(z.string().min(1).max(512)).max(20).optional(),
+  thread_id: safeEmailHeaderTokenSchema.optional(),
+  in_reply_to_message_id: safeEmailHeaderTokenSchema.optional(),
+  references: z.array(safeEmailHeaderTokenSchema).max(20).optional(),
 }).strict();
 
 export const runShadowEvalSchema = z.object({

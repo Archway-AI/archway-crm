@@ -170,6 +170,7 @@ import {
 } from '@archwayai/crm-kernel-wasm';
 import {
   applyPrivacyTier,
+  assertSafeHeaderValue,
   assessMailboxSyncHealth,
   buildSignedBccAddress,
   buildSignedRecordReplyTo,
@@ -5394,19 +5395,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     const senderEmail = String(mailbox.email_address);
+    const safeThreadId =
+      opts.threadId !== undefined ? assertSafeHeaderValue(opts.threadId, 'Thread-Id').trim() || undefined : undefined;
+    const safeInReplyTo =
+      opts.inReplyTo !== undefined ? assertSafeHeaderValue(opts.inReplyTo, 'In-Reply-To').trim() || undefined : undefined;
+    const safeReferences = opts.references?.length
+      ? opts.references.map((ref) => assertSafeHeaderValue(ref, 'References').trim()).filter(Boolean)
+      : undefined;
     const outboundInput = {
       fromEmail: senderEmail,
       toEmail: opts.toEmail,
       subject: opts.subject,
       text: opts.text,
-      ...(opts.threadId?.trim() ? { threadId: opts.threadId.trim() } : {}),
-      ...(opts.inReplyTo?.trim() ? { inReplyTo: opts.inReplyTo.trim() } : {}),
-      ...(opts.references?.length ? { references: opts.references } : {}),
+      ...(safeThreadId ? { threadId: safeThreadId } : {}),
+      ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
+      ...(safeReferences?.length ? { references: safeReferences } : {}),
       idempotencyKey: opts.idempotencyKey,
     };
 
     let externalMessageId: string;
-    let resolvedThreadId: string | null = opts.threadId?.trim() || null;
+    let resolvedThreadId: string | null = safeThreadId ?? null;
     let deliveryStatus: MailboxDeliveryStatus;
     let simulatedFlag = false;
 
@@ -5426,9 +5434,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
             toEmail: opts.toEmail,
             subject: opts.subject,
             text: opts.text,
-            threadId: opts.threadId ?? null,
-            inReplyTo: opts.inReplyTo ?? null,
-            ...(opts.references?.length ? { references: opts.references } : {}),
+            threadId: safeThreadId ?? null,
+            inReplyTo: safeInReplyTo ?? null,
+            ...(safeReferences?.length ? { references: safeReferences } : {}),
             idempotencyKey: opts.idempotencyKey,
           },
           { idempotencyKey: opts.idempotencyKey, fetch: cfg.shadowFetch },

@@ -596,21 +596,17 @@ export function InboxWorkspace({
   const senderEmail = asText(transport.from);
   const transportProvider = asText(transport.provider).toLowerCase();
   const sendableMailboxes = useMemo(
-    () => mailboxes.filter((m) => m.provider !== 'bcc' && (m.status ?? 'active') === 'active'),
+    () => mailboxes.filter((m) => m.provider.toLowerCase() !== 'bcc' && (m.status ?? 'active') === 'active'),
     [mailboxes],
   );
-  const selectedReplyMailboxId =
-    replyDraft.mailboxId !== undefined
-      ? replyDraft.mailboxId
-      : activeThread?.mailbox_id && mailboxes.some((m) => m.id === activeThread.mailbox_id)
-        ? activeThread.mailbox_id
-        : '';
-  const selectedReplyMailbox = mailboxes.find((m) => m.id === selectedReplyMailboxId) ?? null;
+  const selectedReplyMailboxId = resolveReplyMailboxId(mailboxes, activeThread?.mailbox_id, replyDraft.mailboxId);
+  const selectedReplyMailbox =
+    mailboxes.find((m) => m.id === selectedReplyMailboxId && m.provider.toLowerCase() !== 'bcc') ?? null;
   const effectiveReplySenderEmail = selectedReplyMailbox?.email_address ?? senderEmail;
   const effectiveReplyProvider = selectedReplyMailbox?.provider ?? transportProvider;
+  const replyIsShadowTransport = transportProvider === 'shadow_sink' || transportProvider === 'shadow';
   const replyIsSimulatedTransport =
-    !selectedReplyMailbox &&
-    (transportProvider === 'sandbox' || transportProvider === 'shadow_sink' || transportProvider === 'shadow');
+    replyIsShadowTransport || (!selectedReplyMailbox && transportProvider === 'sandbox');
   const replySubject = replyDraft.subject ?? `Re: ${activeThread?.record_title ?? ''}`;
   const replyBody = replyDraft.body ?? '';
   const retainedEmail = activeThread ? deliveryWarnings[activeThread.thread_key] : undefined;
@@ -695,6 +691,7 @@ export function InboxWorkspace({
         subject: replySubject,
         text: replyBody,
         mailboxId: selectedReplyMailboxId || undefined,
+        threadMailboxId: activeThread.mailbox_id ?? null,
         threadId: activeThread.thread_id ?? undefined,
         inReplyToMessageId: activeThread.in_reply_to_message_id ?? undefined,
       });
@@ -1164,6 +1161,14 @@ export function InboxWorkspace({
               <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.375rem' }}>
                 {filteredThreads.map((t) => {
                   const selected = activeThread?.thread_key === t.thread_key;
+                  const threadReplyMailboxId = resolveReplyMailboxId(
+                    mailboxes,
+                    t.mailbox_id,
+                    replyDrafts[t.thread_key]?.mailboxId,
+                  );
+                  const threadEffectiveReplySenderEmail =
+                    mailboxes.find((m) => m.id === threadReplyMailboxId && m.provider.toLowerCase() !== 'bcc')
+                      ?.email_address ?? senderEmail;
                   return (
                     <button
                       key={t.thread_key}
@@ -1190,7 +1195,7 @@ export function InboxWorkspace({
                       </div>
 
                       {replyDrafts[t.thread_key]?.body?.trim() && !deliveryWarnings[t.thread_key] &&
-                        (replyDrafts[t.thread_key]?.recipient ?? t.contact_email) && senderEmail &&
+                        (replyDrafts[t.thread_key]?.recipient ?? t.contact_email) && threadEffectiveReplySenderEmail &&
                         (replyDrafts[t.thread_key]?.subject ?? t.record_title).trim() &&
                         !extractTemplateVariables([replyDrafts[t.thread_key]?.body, replyDrafts[t.thread_key]?.subject].join(' ')).length ? <small><span className="crm-assistant-mark" aria-hidden>A</span> Reply ready</small> :
                         t.latest_direction === 'inbound' && triageStatus(t.triage_state ?? DEFAULT_TRIAGE) === 'open' && <small className="crm-state" data-tone="warn">Needs a reply</small>}
@@ -1401,7 +1406,7 @@ export function InboxWorkspace({
                     </div>
                     {retainedEmail && <EmailRetry recipient={retainedEmail.to_email} subject={retainedEmail.subject}
                       historyHref={`/records/${encodeURIComponent(activeThread.object_slug)}/${encodeURIComponent(activeThread.record_id)}`}
-                      busy={!senderEmail || sendingReply || draftingKey === activeThread.thread_key} onConfirm={() => handleSendReply()} />}
+                      busy={!effectiveReplySenderEmail || sendingReply || draftingKey === activeThread.thread_key} onConfirm={() => handleSendReply()} />}
                   </form>
                 )}
                 </div>
@@ -1887,11 +1892,32 @@ export function isSimulatedEmailResponse(body?: {
   );
 }
 
+export function resolveReplyMailboxId(
+  mailboxes: readonly { id: string; provider: string }[],
+  threadMailboxId?: string | null,
+  draftMailboxId?: string,
+): string {
+  const isSelectable = (id: string | null | undefined): id is string =>
+    Boolean(id && mailboxes.some((m) => m.id === id && m.provider.toLowerCase() !== 'bcc'));
+  if (draftMailboxId !== undefined) {
+    return isSelectable(draftMailboxId) ? draftMailboxId : '';
+  }
+  return isSelectable(threadMailboxId) ? threadMailboxId : '';
+}
+
+export function isRfc5322MessageId(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || /^imap:/i.test(trimmed)) return false;
+  const inner = trimmed.replace(/^<|>$/g, '');
+  return /^[\x21-\x3b\x3d\x3f-\x7e]+@[\x21-\x3b\x3d\x3f-\x7e]+$/.test(inner);
+}
+
 export function buildInboxReplyPayload(input: {
   toEmail: string;
   subject: string;
   text: string;
   mailboxId?: string | null;
+  threadMailboxId?: string | null;
   threadId?: string | null;
   inReplyToMessageId?: string | null;
 }): EmailSubmission {
@@ -1901,11 +1927,18 @@ export function buildInboxReplyPayload(input: {
     text: input.text.trim(),
   };
   const mailboxId = input.mailboxId?.trim();
+  const threadMailboxId = input.threadMailboxId?.trim();
   const threadId = input.threadId?.trim();
   const inReplyTo = input.inReplyToMessageId?.trim();
+  const sameMailbox =
+    input.threadMailboxId === undefined
+      ? Boolean(mailboxId)
+      : Boolean(mailboxId && threadMailboxId && mailboxId === threadMailboxId);
   if (mailboxId) payload.mailbox_id = mailboxId;
-  if (threadId) payload.thread_id = threadId;
-  if (inReplyTo) payload.in_reply_to_message_id = inReplyTo;
+  if (sameMailbox && threadId) payload.thread_id = threadId;
+  if (sameMailbox && inReplyTo && isRfc5322MessageId(inReplyTo)) {
+    payload.in_reply_to_message_id = inReplyTo;
+  }
   return payload;
 }
 
