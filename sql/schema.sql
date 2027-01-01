@@ -1178,6 +1178,7 @@ CREATE TABLE public.crm_deals (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     archived_at timestamp with time zone,
     forecast_category text DEFAULT 'pipeline'::text NOT NULL,
+    won_at timestamp with time zone,
     CONSTRAINT crm_deals_amount_cents_check CHECK ((amount_cents >= 0)),
     CONSTRAINT crm_deals_currency_check CHECK ((currency ~ '^[A-Z]{3}$'::text)),
     CONSTRAINT crm_deals_forecast_category_check CHECK ((forecast_category = ANY (ARRAY['omitted'::text, 'pipeline'::text, 'best_case'::text, 'commit'::text, 'closed'::text]))),
@@ -1194,6 +1195,12 @@ ALTER TABLE ONLY public.crm_deals FORCE ROW LEVEL SECURITY;
 --
 
 COMMENT ON TABLE public.crm_deals IS 'Pipeline opportunities with amount, forecast category, stage timestamps, company/person links, and custom fields.';
+
+--
+-- Name: COLUMN crm_deals.won_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_deals.won_at IS 'Timestamp when the deal entered won status; cleared if reopened so historical closed-won revenue stays anchored across later edits.';
 
 --
 -- Name: crm_document_blobs; Type: TABLE; Schema: public; Owner: -
@@ -1546,6 +1553,44 @@ ALTER TABLE ONLY public.crm_fx_rates FORCE ROW LEVEL SECURITY;
 --
 
 COMMENT ON TABLE public.crm_fx_rates IS 'Multi-currency foreign-exchange conversion rates stored in integer micros (1,000,000 = 1.0).';
+
+--
+-- Name: crm_import_manifest_chunks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_import_manifest_chunks (
+    org_id text NOT NULL,
+    manifest_id uuid NOT NULL,
+    chunk_index integer NOT NULL,
+    status text DEFAULT 'processing'::text NOT NULL,
+    row_start integer NOT NULL,
+    row_count integer NOT NULL,
+    created_count integer DEFAULT 0 NOT NULL,
+    updated_count integer DEFAULT 0 NOT NULL,
+    skipped_count integer DEFAULT 0 NOT NULL,
+    rejected_count integer DEFAULT 0 NOT NULL,
+    committed_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_import_manifest_chunks_chunk_index_check CHECK ((chunk_index >= 0)),
+    CONSTRAINT crm_import_manifest_chunks_created_count_check CHECK ((created_count >= 0)),
+    CONSTRAINT crm_import_manifest_chunks_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_import_manifest_chunks_rejected_count_check CHECK ((rejected_count >= 0)),
+    CONSTRAINT crm_import_manifest_chunks_row_count_check CHECK ((row_count >= 0)),
+    CONSTRAINT crm_import_manifest_chunks_row_start_check CHECK ((row_start >= 0)),
+    CONSTRAINT crm_import_manifest_chunks_skipped_count_check CHECK ((skipped_count >= 0)),
+    CONSTRAINT crm_import_manifest_chunks_status_check CHECK ((status = ANY (ARRAY['processing'::text, 'committed'::text]))),
+    CONSTRAINT crm_import_manifest_chunks_status_committed_check CHECK ((((status = 'processing'::text) AND (committed_at IS NULL)) OR ((status = 'committed'::text) AND (committed_at IS NOT NULL)))),
+    CONSTRAINT crm_import_manifest_chunks_updated_count_check CHECK ((updated_count >= 0))
+);
+
+ALTER TABLE ONLY public.crm_import_manifest_chunks FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_import_manifest_chunks; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_import_manifest_chunks IS 'Durable per-chunk execution receipts for resumable CSV imports enforcing single atomic commit per (org_id, manifest_id, chunk_index) with zero unconfirmed rows.';
 
 --
 -- Name: crm_import_manifest_rows; Type: TABLE; Schema: public; Owner: -
@@ -2530,11 +2575,13 @@ CREATE TABLE public.crm_quotes (
     delivery_attempts_json jsonb DEFAULT '[]'::jsonb NOT NULL,
     buyer_room_url text,
     rest_idempotency_key text,
+    pricing_metadata_json jsonb DEFAULT '{}'::jsonb NOT NULL,
     CONSTRAINT crm_quotes_currency_check CHECK ((currency ~ '^[A-Z]{3}$'::text)),
     CONSTRAINT crm_quotes_delivery_attempts_json_check CHECK ((jsonb_typeof(delivery_attempts_json) = 'array'::text)),
-    CONSTRAINT crm_quotes_delivery_status_check CHECK ((delivery_status = ANY (ARRAY['not_sent'::text, 'simulated'::text, 'queued'::text, 'provider_accepted'::text, 'delivered'::text, 'failed'::text]))),
+    CONSTRAINT crm_quotes_delivery_status_check CHECK ((delivery_status = ANY (ARRAY['not_sent'::text, 'simulated'::text, 'queued'::text, 'provider_accepted'::text, 'delivered'::text, 'failed'::text, 'delivery_uncertain'::text]))),
     CONSTRAINT crm_quotes_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
     CONSTRAINT crm_quotes_payment_status_check CHECK ((payment_status = ANY (ARRAY['unpaid'::text, 'pending'::text, 'paid'::text, 'waived'::text]))),
+    CONSTRAINT crm_quotes_pricing_metadata_json_check CHECK ((jsonb_typeof(pricing_metadata_json) = 'object'::text)),
     CONSTRAINT crm_quotes_rest_idempotency_key_len_check CHECK (((rest_idempotency_key IS NULL) OR ((length(rest_idempotency_key) >= 1) AND (length(rest_idempotency_key) <= 128)))),
     CONSTRAINT crm_quotes_status_check CHECK ((status = ANY (ARRAY['draft'::text, 'pending_approval'::text, 'sent'::text, 'accepted'::text, 'expired'::text, 'superseded'::text]))),
     CONSTRAINT crm_quotes_total_cents_check CHECK ((total_cents >= 0)),
@@ -2553,7 +2600,7 @@ COMMENT ON TABLE public.crm_quotes IS 'Versioned CPQ quotes for a deal with appr
 -- Name: COLUMN crm_quotes.delivery_status; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.crm_quotes.delivery_status IS 'Transport delivery state independent of quote business status (not_sent, simulated, queued, provider_accepted, delivered, failed).';
+COMMENT ON COLUMN public.crm_quotes.delivery_status IS 'Transport delivery state independent of quote business status (not_sent, simulated, queued, provider_accepted, delivered, failed, delivery_uncertain).';
 
 --
 -- Name: COLUMN crm_quotes.delivery_attempts_json; Type: COMMENT; Schema: public; Owner: -
@@ -2566,6 +2613,12 @@ COMMENT ON COLUMN public.crm_quotes.delivery_attempts_json IS 'Append-only JSON 
 --
 
 COMMENT ON COLUMN public.crm_quotes.buyer_room_url IS 'Canonical signed buyer quote-room URL generated or reused during quote issuance.';
+
+--
+-- Name: COLUMN crm_quotes.pricing_metadata_json; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_quotes.pricing_metadata_json IS 'Authoritative quote pricing calculation metadata (fx rates, rounding policy, currency exponent, calculated_at, subtotal/discount totals).';
 
 --
 -- Name: crm_record_layouts; Type: TABLE; Schema: public; Owner: -
@@ -3900,6 +3953,13 @@ ALTER TABLE ONLY public.crm_fx_rates
     ADD CONSTRAINT crm_fx_rates_pkey PRIMARY KEY (id);
 
 --
+-- Name: crm_import_manifest_chunks crm_import_manifest_chunks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_import_manifest_chunks
+    ADD CONSTRAINT crm_import_manifest_chunks_pkey PRIMARY KEY (org_id, manifest_id, chunk_index);
+
+--
 -- Name: crm_import_manifest_rows crm_import_manifest_rows_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4955,6 +5015,12 @@ CREATE INDEX crm_deals_org_open_amount_idx ON public.crm_deals USING btree (org_
 CREATE INDEX crm_deals_org_updated_idx ON public.crm_deals USING btree (org_id, updated_at DESC) WHERE (archived_at IS NULL);
 
 --
+-- Name: crm_deals_org_won_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_deals_org_won_at_idx ON public.crm_deals USING btree (org_id, won_at) WHERE ((status = 'won'::text) AND (archived_at IS NULL));
+
+--
 -- Name: crm_deals_pipeline_stage_amount_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5055,6 +5121,12 @@ CREATE INDEX crm_fi_uuid_idx ON public.crm_field_index USING btree (org_id, obje
 --
 
 CREATE INDEX crm_field_backfill_jobs_recent_idx ON public.crm_field_backfill_jobs USING btree (org_id, created_at DESC);
+
+--
+-- Name: crm_import_manifest_chunks_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_import_manifest_chunks_status_idx ON public.crm_import_manifest_chunks USING btree (org_id, manifest_id, status, chunk_index);
 
 --
 -- Name: crm_import_manifest_rows_disp_idx; Type: INDEX; Schema: public; Owner: -
@@ -5539,6 +5611,13 @@ ALTER TABLE ONLY public.crm_field_unique
     ADD CONSTRAINT crm_field_unique_org_id_object_id_field_id_fkey FOREIGN KEY (org_id, object_id, field_id) REFERENCES public.crm_field_definitions(org_id, object_id, id) ON DELETE CASCADE;
 
 --
+-- Name: crm_import_manifest_chunks crm_import_manifest_chunks_org_id_manifest_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_import_manifest_chunks
+    ADD CONSTRAINT crm_import_manifest_chunks_org_id_manifest_id_fkey FOREIGN KEY (org_id, manifest_id) REFERENCES public.crm_import_manifests(org_id, id) ON DELETE CASCADE;
+
+--
 -- Name: crm_import_manifest_rows crm_import_manifest_rows_org_id_manifest_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5866,6 +5945,12 @@ ALTER TABLE public.crm_formula_fields ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.crm_fx_rates ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: crm_import_manifest_chunks; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_import_manifest_chunks ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: crm_import_manifest_rows; Type: ROW SECURITY; Schema: public; Owner: -
@@ -6478,6 +6563,12 @@ CREATE POLICY tenant_isolation ON public.crm_formula_fields USING ((org_id = ( S
 --
 
 CREATE POLICY tenant_isolation ON public.crm_fx_rates USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_import_manifest_chunks tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_import_manifest_chunks USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_import_manifest_rows tenant_isolation; Type: POLICY; Schema: public; Owner: -

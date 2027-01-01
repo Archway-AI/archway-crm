@@ -3734,7 +3734,7 @@ async function main() {
         );
         assert.equal(verifyOut.stdout.trim(), 'CRM_RESTORE_READY', `Unexpected verify-restore.sql output: ${verifyOut.stdout}`);
 
-        // Assert exact 102 FORCE RLS tables and 36 applied migrations on the RESTORED database
+        // Assert exact 103 FORCE RLS tables and 37 applied migrations on the RESTORED database
         const restoredMeta = (
           await restoreAdminPool.query(`
             SELECT
@@ -3746,8 +3746,8 @@ async function main() {
               (SELECT COUNT(*)::int FROM public.crm_schema_migrations) AS mig_count
           `)
         ).rows[0];
-        assert.equal(restoredMeta.rls_tables, 102, `Expected 102 FORCE RLS tables on restored DB, got ${restoredMeta.rls_tables}`);
-        assert.equal(restoredMeta.mig_count, 36, `Expected 36 migrations on restored DB, got ${restoredMeta.mig_count}`);
+        assert.equal(restoredMeta.rls_tables, 103, `Expected 103 FORCE RLS tables on restored DB, got ${restoredMeta.rls_tables}`);
+        assert.equal(restoredMeta.mig_count, 37, `Expected 37 migrations on restored DB, got ${restoredMeta.mig_count}`);
 
         // Connect as unprivileged crm_app to the RESTORED database & verify discovery functions + EXACT row parity
         const restoreAppUrl = new URL(restoreAdminUrl.toString());
@@ -7964,8 +7964,8 @@ async function main() {
               (SELECT COUNT(*)::int FROM public.crm_schema_migrations) AS mig_count
           `)
         ).rows[0];
-        assert.equal(upgMeta.rls_tables, 102, `Expected 102 FORCE RLS tables after upgrade, got ${upgMeta.rls_tables}`);
-        assert.equal(upgMeta.mig_count, 36, `Expected 36 migrations after upgrade, got ${upgMeta.mig_count}`);
+        assert.equal(upgMeta.rls_tables, 103, `Expected 103 FORCE RLS tables after upgrade, got ${upgMeta.rls_tables}`);
+        assert.equal(upgMeta.mig_count, 37, `Expected 37 migrations after upgrade, got ${upgMeta.mig_count}`);
 
         // Verify ALL pre-upgrade records survived 0031..0036 intact under unprivileged upgradeAppRole
         const survived = (
@@ -8727,6 +8727,9 @@ async function main() {
           })
         ).json.record;
 
+        const nowDate = new Date();
+        const testQuarter = `${nowDate.getUTCFullYear()}-Q${Math.floor(nowDate.getUTCMonth() / 3) + 1}`;
+        const testCloseDate = nowDate.toISOString().slice(0, 10);
         const deal = (
           await j46Http('POST', '/v1/objects/deal/records', {
             orgId: j46Org,
@@ -8736,7 +8739,7 @@ async function main() {
               stage_slug: 'qualification',
               amount_cents: 100_000,
               currency: 'USD',
-              close_date: '2029-02-15',
+              close_date: testCloseDate,
               company_id: fcCo.id,
               primary_person_id: fcPerson.id,
               custom_fields: { external_refs: { hubspot_id: 'j46_hs_deal_1' } },
@@ -8768,7 +8771,7 @@ async function main() {
         assert.equal(won1.json.record.status, 'won');
         assert.equal(won1.json.record.forecast_category, 'closed');
 
-        const fcWon = await j46Http('GET', '/v1/forecast?quarter=2029-Q1&currency=USD', { orgId: j46Org });
+        const fcWon = await j46Http('GET', `/v1/forecast?quarter=${testQuarter}&currency=USD`, { orgId: j46Org });
         assert.equal(fcWon.status, 200);
         assert.equal(fcWon.json.forecast.totals.closed_won_cents, 100_000);
         assert.equal(fcWon.json.forecast.totals.weighted_pipeline_cents, 0);
@@ -8783,7 +8786,7 @@ async function main() {
         assert.equal(reopened.json.record.forecast_category, 'best_case');
         assert.notEqual(reopened.json.record.forecast_category, 'closed');
 
-        const fcReopened = await j46Http('GET', '/v1/forecast?quarter=2029-Q1&currency=USD', { orgId: j46Org });
+        const fcReopened = await j46Http('GET', `/v1/forecast?quarter=${testQuarter}&currency=USD`, { orgId: j46Org });
         assert.equal(fcReopened.status, 200);
         assert.equal(fcReopened.json.forecast.totals.closed_won_cents, 0);
         assert.equal(fcReopened.json.forecast.totals.weighted_pipeline_cents, 60_000);
@@ -8803,7 +8806,7 @@ async function main() {
         assert.equal(transferred.json.deal.forecast_category, 'pipeline');
         assert.notEqual(transferred.json.deal.forecast_category, 'closed');
 
-        const fcTransferred = await j46Http('GET', '/v1/forecast?quarter=2029-Q1&currency=USD', { orgId: j46Org });
+        const fcTransferred = await j46Http('GET', `/v1/forecast?quarter=${testQuarter}&currency=USD`, { orgId: j46Org });
         assert.equal(fcTransferred.status, 200);
         assert.equal(fcTransferred.json.forecast.totals.closed_won_cents, 0);
         assert.equal(fcTransferred.json.forecast.totals.weighted_pipeline_cents, 30_000);
@@ -8853,7 +8856,7 @@ async function main() {
           'stage_entered_at must refresh on incumbent stage change',
         );
 
-        const fcAfterMig = await j46Http('GET', '/v1/forecast?quarter=2029-Q1&currency=USD', { orgId: j46Org });
+        const fcAfterMig = await j46Http('GET', `/v1/forecast?quarter=${testQuarter}&currency=USD`, { orgId: j46Org });
         assert.equal(fcAfterMig.json.forecast.totals.closed_won_cents, 0);
         assert.equal(fcAfterMig.json.forecast.totals.weighted_pipeline_cents, 85_000);
 

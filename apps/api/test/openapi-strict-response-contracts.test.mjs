@@ -265,6 +265,8 @@ describe('OpenAPI 3.1 strict core response and error contracts (Round 7 P1-4)', 
       ['POST', '/v1/quotes/{quoteId}/decide', 200, ['ok', 'quote']],
       ['GET', '/v1/public/quotes/{token}', 200, ['ok', 'quote']],
       ['POST', '/v1/public/quotes/{token}/accept', 200, ['ok', 'quote']],
+      ['POST', '/v1/ops/delivery-health/quotes/{quoteId}/confirm-sent', 200, ['ok', 'already_resolved', 'quote']],
+      ['POST', '/v1/ops/delivery-health/quotes/{quoteId}/release-for-retry', 200, ['ok', 'already_resolved', 'quote']],
       // 7. Mailboxes, inbox threads, cadences
       ['GET', '/v1/mailboxes', 200, ['ok', 'mailboxes']],
       ['GET', '/v1/mailboxes/{id}/quota', 200, ['ok', 'quota']],
@@ -303,6 +305,8 @@ describe('OpenAPI 3.1 strict core response and error contracts (Round 7 P1-4)', 
       ['POST', '/v1/mailboxes/{id}/send', ['400', '401', '403', '404', '409']],
       ['POST', '/v1/pipelines', ['400', '401', '403', '409']],
       ['POST', '/v1/import/migrate', ['400', '401', '403', '409']],
+      ['POST', '/v1/ops/delivery-health/quotes/{quoteId}/confirm-sent', ['400', '401', '403', '404', '409']],
+      ['POST', '/v1/ops/delivery-health/quotes/{quoteId}/release-for-retry', ['400', '401', '403', '404', '409']],
     ];
     for (const [method, routePath, codes] of errRoutes) {
       for (const code of codes) {

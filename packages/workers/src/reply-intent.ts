@@ -418,7 +418,15 @@ export async function processInboundReplyIntent(
   },
   opts: {
     deterministicOnly?: boolean;
-    mailboxEvent?: { tier: MailboxPrivacyTier; personId: string | null; withdrawal?: { personUpdated: boolean; stoppedCadenceIds: string[] } };
+    mailboxEvent?: {
+      tier: MailboxPrivacyTier;
+      personId: string | null;
+      identityResolution?: 'resolved' | 'ambiguous' | 'unresolved';
+      ambiguousPersonIds?: string[];
+      addressSuppressed?: boolean;
+      ambiguousProposalId?: string | null;
+      withdrawal?: { personUpdated: boolean; stoppedCadenceIds: string[] };
+    };
     classifier?: (arg: {
       fromEmail: string;
       subject: string;
@@ -432,6 +440,9 @@ export async function processInboundReplyIntent(
   aiMeta: CrmAiExecutionMeta;
   resolvedPersonId: string | null;
   resolvedDealId: string | null;
+  identityResolution?: 'resolved' | 'ambiguous' | 'unresolved';
+  ambiguousPersonIds?: string[];
+  addressSuppressed?: boolean;
   proposal: Record<string, unknown> | null;
   complianceEnforcement?: { personUpdated: boolean; stoppedCadenceIds: string[] };
   createdTaskId: string | null;
@@ -450,6 +461,9 @@ export async function processInboundReplyIntent(
   // Resolve contact & deal context under FORCE RLS
   let person: Record<string, unknown> | null = null;
   let deal: Record<string, unknown> | null = null;
+  let identityResolution: 'resolved' | 'ambiguous' | 'unresolved' =
+    opts.mailboxEvent?.identityResolution ?? (input.personId ? 'resolved' : 'unresolved');
+  let ambiguousPersonIds: string[] = opts.mailboxEvent?.ambiguousPersonIds ?? [];
 
   if (input.dealId) {
     try {
@@ -461,17 +475,25 @@ export async function processInboundReplyIntent(
   if (input.personId) {
     try {
       person = (await deps.repo.getRecord(ctx, 'person', input.personId)).record;
+      if (person) identityResolution = 'resolved';
     } catch {
       person = null;
     }
   }
   if (!person || !deal) {
     const resolved = await wave6.resolveContactAndOpenDealByEmail(ctx, input.fromEmail);
-    if (!person) person = resolved.person;
+    if (!person) {
+      person = resolved.person;
+      identityResolution = resolved.identityResolution ?? (resolved.person ? 'resolved' : 'unresolved');
+      ambiguousPersonIds = resolved.ambiguousPersonIds ?? [];
+    }
     if (!deal) deal = resolved.deal;
   }
 
   const resolvedPersonId = person ? String(person.id) : null;
+  if (resolvedPersonId) {
+    identityResolution = 'resolved';
+  }
   if (opts?.mailboxEvent && opts.mailboxEvent.personId !== resolvedPersonId) {
     throw new Error('Mailbox contact changed before reply classification');
   }
@@ -481,8 +503,17 @@ export async function processInboundReplyIntent(
   let classification: ReplyIntentClassification;
   let aiMeta: CrmAiExecutionMeta;
 
-  if (opts.mailboxEvent?.withdrawal || opts.mailboxEvent?.tier === 'metadata_only' || opts.deterministicOnly) {
-    classification = classifyBuyerReplyIntent({ ...input, dealTitle, withdrawalRecorded: !!opts.mailboxEvent?.withdrawal });
+  if (
+    opts.mailboxEvent?.withdrawal ||
+    opts.mailboxEvent?.addressSuppressed ||
+    opts.mailboxEvent?.tier === 'metadata_only' ||
+    opts.deterministicOnly
+  ) {
+    classification = classifyBuyerReplyIntent({
+      ...input,
+      dealTitle,
+      withdrawalRecorded: Boolean(opts.mailboxEvent?.withdrawal || opts.mailboxEvent?.addressSuppressed),
+    });
     aiMeta = { provider: 'deterministic', model: 'rule-engine-v1', usedLlm: false };
   } else if (opts.classifier) {
     classification = await opts.classifier({
@@ -508,16 +539,32 @@ export async function processInboundReplyIntent(
 
   // Immediate zero-lag compliance enforcement on opt-out
   if (classification.intent === 'unsubscribe_optout') {
+    let addressSuppressed = Boolean(opts.mailboxEvent?.addressSuppressed);
     let complianceEnforcement = opts?.mailboxEvent?.withdrawal;
+
     if (resolvedPersonId && !complianceEnforcement) {
       complianceEnforcement = await wave6.enforceOptOutCompliance(agentCtx, resolvedPersonId, {
-        reason: `Inbound opt-out reply ("${classification.extractedSignals.optOutPhrase ?? 'unsubscribe'}")`,
+        reason: `Inbound unsubscribe / opt-out reply ("${classification.extractedSignals.optOutPhrase ?? 'unsubscribe'}")`,
         dealId: resolvedDealId,
+        extraEmails: [input.fromEmail],
       });
+      if (complianceEnforcement.personUpdated) {
+        addressSuppressed = true;
+      }
+    }
+
+    const personEnforced = Boolean(resolvedPersonId && complianceEnforcement?.personUpdated);
+
+    if (!addressSuppressed) {
+      const supRes = await wave6.suppressInboundUnsubscribeAddress(agentCtx, input.fromEmail, {
+        sourcePersonId: resolvedPersonId,
+        provenance: 'inbound_unsubscribe',
+      });
+      addressSuppressed = supRes.suppressed;
     }
 
     let proposal: Record<string, unknown> | null = null;
-    if (targetObjectSlug && targetRecordId) {
+    if (personEnforced && targetObjectSlug && targetRecordId) {
       proposal = await wave6.createAgentProposal(agentCtx, {
         kind: 'opt_out_compliance',
         intent: classification.intent,
@@ -537,18 +584,66 @@ export async function processInboundReplyIntent(
           ai_model: aiMeta.model,
           extracted_signals: classification.extractedSignals,
           stopped_cadence_ids: complianceEnforcement?.stoppedCadenceIds ?? [],
+          address_suppressed: addressSuppressed,
         },
       });
+    } else if (identityResolution === 'ambiguous' && ambiguousPersonIds.length > 1) {
+      if (opts.mailboxEvent?.ambiguousProposalId) {
+        proposal = { id: opts.mailboxEvent.ambiguousProposalId, status: 'pending', kind: 'opt_out_compliance' };
+      } else {
+        proposal = await wave6.createAgentProposal(agentCtx, {
+          kind: 'opt_out_compliance',
+          intent: 'unsubscribe_optout_ambiguous',
+          confidenceBps: classification.confidenceBps,
+          risk: 'high',
+          status: 'pending',
+          objectSlug: 'person',
+          recordId: ambiguousPersonIds[0]!,
+          personId: ambiguousPersonIds[0]!,
+          headline: `Review ambiguous opt-out sender ${input.fromEmail}`,
+          rationale: `Inbound unsubscribe from ${input.fromEmail} matched ${ambiguousPersonIds.length} active contacts. The email address was suppressed immediately; review matching contacts to withdraw consent and stop cadences.`,
+          payload: {
+            from_email: input.fromEmail,
+            subject: input.subject,
+            ai_provider: aiMeta.provider,
+            ai_model: aiMeta.model,
+            ambiguous_person_ids: ambiguousPersonIds,
+            address_suppressed: addressSuppressed,
+          },
+        });
+      }
     }
 
     if (deps.onEvent) {
-      await deps.onEvent(ctx.orgId, 'crm_consent_optout_enforced', {
-        from_email: input.fromEmail,
-        person_id: resolvedPersonId,
-        deal_id: resolvedDealId,
-        stopped_cadences: complianceEnforcement?.stoppedCadenceIds.length ?? 0,
-        occurred_at: new Date().toISOString(),
-      });
+      if (personEnforced) {
+        await deps.onEvent(ctx.orgId, 'crm_consent_optout_enforced', {
+          from_email: input.fromEmail,
+          person_id: resolvedPersonId,
+          deal_id: resolvedDealId,
+          address_suppressed: addressSuppressed,
+          stopped_cadences: complianceEnforcement?.stoppedCadenceIds.length ?? 0,
+          occurred_at: new Date().toISOString(),
+        });
+      } else if (identityResolution === 'ambiguous') {
+        await deps.onEvent(ctx.orgId, 'crm_consent_optout_ambiguous', {
+          from_email: input.fromEmail,
+          person_id: null,
+          ambiguous_person_ids: ambiguousPersonIds,
+          proposal_id: proposal ? String(proposal.id) : null,
+          address_suppressed: addressSuppressed,
+          stopped_cadences: 0,
+          occurred_at: new Date().toISOString(),
+        });
+      } else {
+        await deps.onEvent(ctx.orgId, 'crm_consent_address_suppressed_only', {
+          from_email: input.fromEmail,
+          person_id: null,
+          deal_id: resolvedDealId,
+          address_suppressed: addressSuppressed,
+          stopped_cadences: 0,
+          occurred_at: new Date().toISOString(),
+        });
+      }
     }
 
     return {
@@ -556,6 +651,9 @@ export async function processInboundReplyIntent(
       aiMeta,
       resolvedPersonId,
       resolvedDealId,
+      identityResolution,
+      ambiguousPersonIds,
+      addressSuppressed,
       proposal,
       complianceEnforcement,
       createdTaskId: null,

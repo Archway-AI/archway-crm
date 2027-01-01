@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
+import { isTerminalQuoteStatus } from '@archwayai/crm-contracts';
 import type { BuyerEffectKind, BuyerEffectOutboxRow, BuyerEffectStatus, BuyerEffectStepReceipts } from './buyer-outbox.js';
 import { withOrgTx } from './pool.js';
-import { CrmDomainError, type ActorContext } from './repository.js';
+import { CrmDomainError, type ActorContext, type QuoteDeliveryAttempt } from './repository.js';
 
 export const DEFAULT_STALE_CLAIM_MS = 5 * 60 * 1000;
 export const CADENCE_DISPATCH_RELEASED_PREFIX = 'archway_released_for_retry:';
@@ -44,11 +45,32 @@ export interface DeliveryHealthSummary {
   acknowledged_unadvanced_count: number;
   pending_buyer_effects_count: number;
   dead_letter_buyer_effects_count: number;
+  uncertain_quote_deliveries_count: number;
   unhealthy_mailboxes_count: number;
   pending_approvals_count: number;
   consent_suppressed_people_count: number;
   consent_stopped_cadences_count: number;
   next_scheduled_cadence_at: string | null;
+}
+
+export interface UncertainQuoteDeliveryHealthItem {
+  quote_id: string;
+  deal_id: string;
+  deal_title: string | null;
+  version_num: number;
+  title: string;
+  status: string;
+  delivery_status: 'delivery_uncertain' | 'queued';
+  recipient_email: string | null;
+  total_cents: number;
+  currency: string;
+  provider: string | null;
+  last_error: string | null;
+  last_attempt_at: string | null;
+  ledger_action_id: string | null;
+  rest_idempotency_key: string | null;
+  updated_at: string;
+  recommended_action: string;
 }
 
 export interface CadenceDispatchHealthItem {
@@ -146,6 +168,7 @@ export interface DeliveryHealthSnapshot {
   summary: DeliveryHealthSummary;
   cadence_dispatches: CadenceDispatchHealthItem[];
   buyer_effects: BuyerEffectHealthItem[];
+  uncertain_quote_deliveries: UncertainQuoteDeliveryHealthItem[];
   mailboxes: MailboxHealthItem[];
   pending_approvals: PendingApprovalHealthItem[];
   upcoming_cadences: UpcomingCadenceItem[];
@@ -201,6 +224,24 @@ export interface ConfirmBuyerEffectMailSentInput {
 export interface ConfirmBuyerEffectMailSentResult {
   alreadyCompleted: boolean;
   item: BuyerEffectOutboxRow;
+}
+
+export interface ConfirmQuoteDeliverySentInput {
+  quoteId: string;
+  providerMessageId?: string;
+  reason: string;
+  actorId: string;
+}
+
+export interface ReleaseQuoteDeliveryForRetryInput {
+  quoteId: string;
+  reason: string;
+  actorId: string;
+}
+
+export interface QuoteDeliveryReconcileResult {
+  already_resolved: boolean;
+  quote: Record<string, unknown>;
 }
 
 export function isReleasedDispatchReceipt(receiptId: string | null | undefined): boolean {
@@ -677,6 +718,7 @@ export async function getDeliveryHealthSnapshot(
         acknowledged_unadvanced_count: number;
         pending_buyer_effects_count: number;
         dead_letter_buyer_effects_count: number;
+        uncertain_quote_deliveries_count: number;
         pending_approvals_count: number;
         consent_suppressed_people_count: number;
         consent_stopped_cadences_count: number;
@@ -725,6 +767,11 @@ export async function getDeliveryHealthSnapshot(
             FROM public.crm_buyer_effect_outbox
             WHERE status = 'dead_letter'
            ) AS dead_letter_buyer_effects_count,
+           (SELECT count(*)::int
+            FROM public.crm_quotes
+            WHERE delivery_status = 'delivery_uncertain'
+               OR (delivery_status = 'queued' AND updated_at <= ($1::timestamptz - make_interval(secs => $2::double precision)))
+           ) AS uncertain_quote_deliveries_count,
            (SELECT count(*)::int
             FROM public.crm_local_warrants
             WHERE status = 'pending' AND expires_at > $1::timestamptz
@@ -834,6 +881,47 @@ export async function getDeliveryHealthSnapshot(
          ORDER BY (status = 'dead_letter') DESC, updated_at DESC, effect_key ASC
          LIMIT $1`,
         [limit],
+      );
+
+      const uncertainQuotesRes = await client.query<{
+        id: string;
+        deal_id: string;
+        deal_title: string | null;
+        version_num: number;
+        title: string;
+        status: string;
+        delivery_status: 'delivery_uncertain' | 'queued';
+        recipient_email: string | null;
+        total_cents: string | number;
+        currency: string;
+        delivery_attempts_json: unknown;
+        ledger_action_id: string | null;
+        rest_idempotency_key: string | null;
+        updated_at: unknown;
+      }>(
+        `SELECT
+           q.id,
+           q.deal_id,
+           d.title AS deal_title,
+           q.version_num,
+           q.title,
+           q.status,
+           q.delivery_status,
+           q.recipient_email,
+           q.total_cents,
+           q.currency,
+           q.delivery_attempts_json,
+           q.ledger_action_id,
+           q.rest_idempotency_key,
+           q.updated_at
+         FROM public.crm_quotes q
+         LEFT JOIN public.crm_deals d
+           ON d.org_id = q.org_id AND d.id = q.deal_id
+         WHERE q.delivery_status = 'delivery_uncertain'
+            OR (q.delivery_status = 'queued' AND q.updated_at <= ($2::timestamptz - make_interval(secs => $3::double precision)))
+         ORDER BY (q.delivery_status = 'delivery_uncertain') DESC, q.updated_at DESC, q.id ASC
+         LIMIT $1`,
+        [limit, nowIso, staleSeconds],
       );
 
       const mailboxesRes = await client.query<{
@@ -996,6 +1084,47 @@ export async function getDeliveryHealthSnapshot(
         };
       });
 
+      const uncertainQuoteDeliveries: UncertainQuoteDeliveryHealthItem[] = uncertainQuotesRes.rows.map((row) => {
+        const attempts = Array.isArray(row.delivery_attempts_json)
+          ? (row.delivery_attempts_json as Array<Record<string, unknown>>)
+          : [];
+        const lastAttempt = attempts.length > 0 ? attempts[attempts.length - 1] : null;
+        const lastError =
+          lastAttempt && typeof lastAttempt.error === 'string' && lastAttempt.error.trim()
+            ? lastAttempt.error.trim()
+            : null;
+        const provider =
+          lastAttempt && typeof lastAttempt.provider === 'string' && lastAttempt.provider.trim()
+            ? lastAttempt.provider.trim()
+            : null;
+        const lastAttemptAt =
+          lastAttempt && typeof lastAttempt.attempted_at === 'string' && lastAttempt.attempted_at.trim()
+            ? lastAttempt.attempted_at.trim()
+            : null;
+        return {
+          quote_id: String(row.id),
+          deal_id: String(row.deal_id),
+          deal_title: row.deal_title ? String(row.deal_title) : null,
+          version_num: Number(row.version_num),
+          title: String(row.title),
+          status: String(row.status),
+          delivery_status: row.delivery_status,
+          recipient_email: row.recipient_email ? String(row.recipient_email) : null,
+          total_cents: Number(row.total_cents),
+          currency: String(row.currency),
+          provider,
+          last_error: lastError,
+          last_attempt_at: lastAttemptAt,
+          ledger_action_id: row.ledger_action_id ? String(row.ledger_action_id) : null,
+          rest_idempotency_key: row.rest_idempotency_key ? String(row.rest_idempotency_key) : null,
+          updated_at: toIso(row.updated_at),
+          recommended_action:
+            row.delivery_status === 'delivery_uncertain'
+              ? 'Initial quote proposal outcome is uncertain (non-idempotent mail provider). Check provider/SES logs first: click Confirm sent if delivered, or Release for retry if verified not sent.'
+              : 'Initial quote proposal stayed queued past timeout without a receipt. Verify provider/SES logs before confirming sent or releasing for retry.',
+        };
+      });
+
       const mailboxes: MailboxHealthItem[] = mailboxesRes.rows
         .map((row) =>
           buildMailboxHealthItem(row, assessSync, {
@@ -1041,6 +1170,7 @@ export async function getDeliveryHealthSnapshot(
         acknowledged_unadvanced_count: Number(rawSummary?.acknowledged_unadvanced_count ?? 0),
         pending_buyer_effects_count: Number(rawSummary?.pending_buyer_effects_count ?? 0),
         dead_letter_buyer_effects_count: Number(rawSummary?.dead_letter_buyer_effects_count ?? 0),
+        uncertain_quote_deliveries_count: Number(rawSummary?.uncertain_quote_deliveries_count ?? 0),
         unhealthy_mailboxes_count: unhealthyMailboxesCount,
         pending_approvals_count: Number(rawSummary?.pending_approvals_count ?? 0),
         consent_suppressed_people_count: Number(rawSummary?.consent_suppressed_people_count ?? 0),
@@ -1054,6 +1184,7 @@ export async function getDeliveryHealthSnapshot(
         summary,
         cadence_dispatches: cadenceDispatches,
         buyer_effects: buyerEffects,
+        uncertain_quote_deliveries: uncertainQuoteDeliveries,
         mailboxes,
         pending_approvals: pendingApprovals,
         upcoming_cadences: upcomingCadences,
@@ -1649,5 +1780,201 @@ export async function confirmBuyerEffectMailSent(
     );
 
     return { alreadyCompleted: false, item: updated };
+  });
+}
+
+export async function confirmQuoteDeliverySent(
+  pool: Pool,
+  ctx: ActorContext,
+  input: ConfirmQuoteDeliverySentInput,
+): Promise<QuoteDeliveryReconcileResult> {
+  if (!UUID_RE.test(input.quoteId)) {
+    throw new CrmDomainError(422, 'INVALID_REQUEST', 'quoteId must be a valid UUID');
+  }
+  const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
+  if (!reason || reason.length > 1000) {
+    throw new CrmDomainError(422, 'INVALID_REQUEST', 'reason is required and must be at most 1000 characters');
+  }
+  const trimmedMsgId = typeof input.providerMessageId === 'string' ? input.providerMessageId.trim() : '';
+  if (trimmedMsgId.length > 255) {
+    throw new CrmDomainError(422, 'INVALID_REQUEST', 'provider_message_id must be at most 255 characters');
+  }
+  const actorId = (input.actorId || ctx.actorId || 'operator').trim();
+  const actorToken = actorId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'operator';
+
+  return withOrgTx(pool, ctx.orgId, async (client) => {
+    const lockRes = await client.query<Record<string, unknown>>(
+      `SELECT * FROM public.crm_quotes WHERE org_id = $1 AND id = $2::uuid FOR UPDATE`,
+      [ctx.orgId, input.quoteId],
+    );
+    const existing = lockRes.rows[0];
+    if (!existing) {
+      throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${input.quoteId}' not found`);
+    }
+    const deliveryStatus = String(existing.delivery_status ?? '');
+    if (deliveryStatus === 'provider_accepted' || deliveryStatus === 'delivered') {
+      return {
+        already_resolved: true,
+        quote: { ...existing, total_cents: Number(existing.total_cents) },
+      };
+    }
+    if (deliveryStatus !== 'delivery_uncertain' && deliveryStatus !== 'queued') {
+      throw new CrmDomainError(
+        409,
+        'QUOTE_DELIVERY_NOT_UNCERTAIN',
+        `Quote '${input.quoteId}' delivery status is '${deliveryStatus}' and does not require uncertain-delivery confirmation`,
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const effectiveMessageId =
+      trimmedMsgId ||
+      (typeof existing.provider_message_id === 'string' && existing.provider_message_id.trim()) ||
+      `manual_confirmed:${actorToken}:${Date.now()}`.slice(0, 255);
+    const currentStatus = String(existing.status ?? 'draft');
+    const nextQuoteStatus = isTerminalQuoteStatus(currentStatus) ? currentStatus : 'sent';
+    const attempt: QuoteDeliveryAttempt = {
+      event_kind: 'operator_confirmed_sent',
+      attempted_at: nowIso,
+      provider: 'manual_confirmed',
+      message_id: effectiveMessageId,
+      delivery_status: 'provider_accepted',
+      recipient_email: existing.recipient_email ? String(existing.recipient_email) : '',
+      buyer_room_url: existing.buyer_room_url ? String(existing.buyer_room_url) : null,
+      pdf_url: null,
+      error: null,
+      ledger_action_id: existing.ledger_action_id ? String(existing.ledger_action_id) : null,
+      ledger_receipt_id: existing.ledger_receipt_id ? String(existing.ledger_receipt_id) : null,
+      reason,
+      actor_id: actorId,
+    };
+
+    const updRes = await client.query<Record<string, unknown>>(
+      `UPDATE public.crm_quotes
+       SET status = $3,
+           delivery_status = 'provider_accepted',
+           provider_message_id = COALESCE($4, provider_message_id),
+           delivery_attempts_json = delivery_attempts_json || jsonb_build_array($5::jsonb),
+           updated_at = now()
+       WHERE org_id = $1 AND id = $2::uuid
+       RETURNING *`,
+      [ctx.orgId, input.quoteId, nextQuoteStatus, effectiveMessageId, JSON.stringify(attempt)],
+    );
+    const updated = { ...updRes.rows[0]!, total_cents: Number(updRes.rows[0]!.total_cents) };
+
+    await client.query(
+      `INSERT INTO public.crm_audit_events
+         (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+       VALUES ($1, 'quote', $2::uuid, 'quote.delivery_confirmed_sent', $3, $4, $5, $6::jsonb)`,
+      [
+        ctx.orgId,
+        input.quoteId,
+        sanitizeAuditSourceKind(ctx.sourceKind),
+        sanitizeAuditActorKind(ctx.actorKind),
+        actorId,
+        JSON.stringify({
+          delivery_status: { before: deliveryStatus, after: 'provider_accepted' },
+          status: { before: currentStatus, after: nextQuoteStatus },
+          provider_message_id: effectiveMessageId,
+          reason,
+        }),
+      ],
+    );
+
+    return { already_resolved: false, quote: updated };
+  });
+}
+
+export async function releaseQuoteDeliveryForRetry(
+  pool: Pool,
+  ctx: ActorContext,
+  input: ReleaseQuoteDeliveryForRetryInput,
+): Promise<QuoteDeliveryReconcileResult> {
+  if (!UUID_RE.test(input.quoteId)) {
+    throw new CrmDomainError(422, 'INVALID_REQUEST', 'quoteId must be a valid UUID');
+  }
+  const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
+  if (!reason || reason.length > 1000) {
+    throw new CrmDomainError(422, 'INVALID_REQUEST', 'reason is required and must be at most 1000 characters');
+  }
+  const actorId = (input.actorId || ctx.actorId || 'operator').trim();
+
+  return withOrgTx(pool, ctx.orgId, async (client) => {
+    const lockRes = await client.query<Record<string, unknown>>(
+      `SELECT * FROM public.crm_quotes WHERE org_id = $1 AND id = $2::uuid FOR UPDATE`,
+      [ctx.orgId, input.quoteId],
+    );
+    const existing = lockRes.rows[0];
+    if (!existing) {
+      throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${input.quoteId}' not found`);
+    }
+    const deliveryStatus = String(existing.delivery_status ?? '');
+    if (deliveryStatus === 'provider_accepted' || deliveryStatus === 'delivered') {
+      throw new CrmDomainError(
+        409,
+        'QUOTE_ALREADY_DELIVERED',
+        `Quote '${input.quoteId}' is already confirmed delivered ('${deliveryStatus}') and cannot be released for retry`,
+      );
+    }
+    if (deliveryStatus === 'failed') {
+      return {
+        already_resolved: true,
+        quote: { ...existing, total_cents: Number(existing.total_cents) },
+      };
+    }
+    if (deliveryStatus !== 'delivery_uncertain' && deliveryStatus !== 'queued') {
+      throw new CrmDomainError(
+        409,
+        'QUOTE_DELIVERY_NOT_UNCERTAIN',
+        `Quote '${input.quoteId}' delivery status is '${deliveryStatus}' and cannot be released for retry`,
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const attempt: QuoteDeliveryAttempt = {
+      event_kind: 'operator_released_for_retry',
+      attempted_at: nowIso,
+      provider: 'operator_release',
+      message_id: null,
+      delivery_status: 'failed',
+      recipient_email: existing.recipient_email ? String(existing.recipient_email) : '',
+      buyer_room_url: existing.buyer_room_url ? String(existing.buyer_room_url) : null,
+      pdf_url: null,
+      error: `Operator verified non-delivery and released for retry: ${reason}`,
+      ledger_action_id: existing.ledger_action_id ? String(existing.ledger_action_id) : null,
+      ledger_receipt_id: null,
+      reason,
+      actor_id: actorId,
+    };
+
+    const updRes = await client.query<Record<string, unknown>>(
+      `UPDATE public.crm_quotes
+       SET delivery_status = 'failed',
+           delivery_attempts_json = delivery_attempts_json || jsonb_build_array($3::jsonb),
+           updated_at = now()
+       WHERE org_id = $1 AND id = $2::uuid
+       RETURNING *`,
+      [ctx.orgId, input.quoteId, JSON.stringify(attempt)],
+    );
+    const updated = { ...updRes.rows[0]!, total_cents: Number(updRes.rows[0]!.total_cents) };
+
+    await client.query(
+      `INSERT INTO public.crm_audit_events
+         (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+       VALUES ($1, 'quote', $2::uuid, 'quote.delivery_released_for_retry', $3, $4, $5, $6::jsonb)`,
+      [
+        ctx.orgId,
+        input.quoteId,
+        sanitizeAuditSourceKind(ctx.sourceKind),
+        sanitizeAuditActorKind(ctx.actorKind),
+        actorId,
+        JSON.stringify({
+          delivery_status: { before: deliveryStatus, after: 'failed' },
+          reason,
+        }),
+      ],
+    );
+
+    return { already_resolved: false, quote: updated };
   });
 }

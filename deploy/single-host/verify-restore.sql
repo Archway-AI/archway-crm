@@ -78,7 +78,7 @@ BEGIN
            OR has_column_privilege(app, t.oid, attnum, 'UPDATE') <> (attname IN ('receipt_id','acknowledged_at')))) THEN
         failures := failures || ARRAY['dispatch claim grants'];
       END IF;
-    ELSIF t.relname IN ('crm_outbound_mail_intents', 'crm_mailbox_daily_sends', 'crm_email_suppressions') THEN
+    ELSIF t.relname IN ('crm_outbound_mail_intents', 'crm_mailbox_daily_sends', 'crm_email_suppressions', 'crm_import_manifest_chunks') THEN
       IF NOT has_table_privilege(app, t.oid, 'INSERT') OR NOT has_table_privilege(app, t.oid, 'UPDATE')
          OR has_table_privilege(app, t.oid, 'DELETE') THEN
         invalid_app := true;
@@ -88,14 +88,14 @@ BEGIN
       invalid_app := true;
     END IF;
   END LOOP;
-  -- Migration 0036 has 102 CRM tables. Check the sensitive relations by name too.
-  IF table_count < 102 OR EXISTS (
+  -- Migration 0037 has 103 CRM tables. Check the sensitive relations by name too.
+  IF table_count < 103 OR EXISTS (
     SELECT FROM unnest(ARRAY['crm_people','crm_companies','crm_deals','crm_audit_events',
       'crm_config_revisions','crm_cadence_dispatch_claims','crm_connections_outbox',
       'crm_local_users','crm_local_warrants','crm_rest_idempotency_keys','crm_buyer_effect_outbox',
       'crm_agent_mutation_budgets','crm_outbound_mail_intents','crm_mailbox_daily_sends',
       'crm_email_suppressions','crm_contact_email_identities','crm_import_manifests',
-      'crm_import_manifest_rows']) AS expected(name)
+      'crm_import_manifest_rows','crm_import_manifest_chunks']) AS expected(name)
     WHERE NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace
       AND relname = expected.name AND relkind IN ('r','p'))) THEN
     failures := failures || ARRAY['incomplete CRM schema'];
@@ -224,6 +224,26 @@ BEGIN
      OR NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.crm_import_manifests')
       AND attname = 'rest_idempotency_key' AND atttypid = 'text'::regtype AND NOT attisdropped) THEN
     failures := failures || ARRAY['rest_idempotency_key linkage columns'];
+  END IF;
+
+  IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.crm_deals')
+    AND attname = 'won_at' AND atttypid = 'timestamptz'::regtype AND NOT attisdropped) THEN
+    failures := failures || ARRAY['deal won_at column'];
+  END IF;
+
+  IF to_regclass('public.crm_deals_org_won_at_idx') IS NULL THEN
+    failures := failures || ARRAY['deal won_at partial index'];
+  END IF;
+
+  IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = to_regclass('public.crm_quotes')
+    AND conname = 'crm_quotes_delivery_status_check'
+    AND pg_get_constraintdef(oid) LIKE '%delivery_uncertain%') THEN
+    failures := failures || ARRAY['quote delivery_uncertain constraint'];
+  END IF;
+
+  IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.crm_quotes')
+    AND attname = 'pricing_metadata_json' AND atttypid = 'jsonb'::regtype AND attnotnull AND NOT attisdropped) THEN
+    failures := failures || ARRAY['quote pricing_metadata_json column'];
   END IF;
 
   IF cardinality(failures) > 0 THEN

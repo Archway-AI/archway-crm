@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { formatCanonicalMoney } from '@archwayai/crm-contracts';
 import {
   CrmDomainError,
   CrmEnterpriseRepository,
@@ -152,7 +153,7 @@ export async function evaluateAndRunPlaybooks(
           await deps.repo.createTask(actor, {
             object_slug: 'deal',
             record_id: dealId,
-            title: `[Playbook] Kick off Archway Commerce / Subscriptions onboarding (${currency} ${(amountCents / 100).toFixed(0)})`,
+            title: `[Playbook] Kick off Archway Commerce / Subscriptions onboarding (${formatCanonicalMoney(amountCents, currency, { symbol: false, includeCode: true, trimTrailingZeroDecimals: true })})`,
             priority: 'high',
           });
           actions.push('created_onboarding_task');
@@ -161,7 +162,7 @@ export async function evaluateAndRunPlaybooks(
             object_slug: 'deal',
             record_id: dealId,
             category: 'commitment',
-            summary: `Buyer commitment confirmed via ${event.event_name} (${currency} ${(amountCents / 100).toFixed(2)}).`,
+            summary: `Buyer commitment confirmed via ${event.event_name} (${formatCanonicalMoney(amountCents, currency, { symbol: false, includeCode: true })}).`,
             details: event.properties,
             confidence_bps: 10000,
           });
@@ -173,12 +174,13 @@ export async function evaluateAndRunPlaybooks(
       } else if (pb.slug === 'rotting_high_value_deal') {
         const dealId = typeof event.properties.deal_id === 'string' ? event.properties.deal_id : null;
         const amountCents = Number(event.properties.amount_cents ?? 0);
+        const currency = String(event.properties.currency ?? 'USD');
         if (dealId && amountCents >= 2_500_000) {
           await workspace.createAccountMemory(actor, {
             object_slug: 'deal',
             record_id: dealId,
             category: 'objection',
-            summary: `High-value deal ($${Math.round(amountCents / 100).toLocaleString()}) breached stage rotting SLA (${String(event.properties.days_in_stage ?? '?')}d in ${String(event.properties.stage_slug ?? 'stage')}).`,
+            summary: `High-value deal (${formatCanonicalMoney(amountCents, currency, { trimTrailingZeroDecimals: true })}) breached stage rotting SLA (${String(event.properties.days_in_stage ?? '?')}d in ${String(event.properties.stage_slug ?? 'stage')}).`,
             details: event.properties,
             confidence_bps: 9000,
           });

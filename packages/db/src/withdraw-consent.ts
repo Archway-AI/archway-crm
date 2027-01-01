@@ -6,7 +6,7 @@ export async function withdrawConsent(
   client: PoolClient,
   ctx: ActorContext,
   personId: string,
-  opts: { reason: string; dealId?: string | null },
+  opts: { reason: string; dealId?: string | null; extraEmails?: readonly string[] },
 ): Promise<{ personUpdated: boolean; stoppedCadenceIds: string[] }> {
   const pRes = await client.query<{ id: string }>(
     `UPDATE public.crm_people
@@ -18,10 +18,11 @@ export async function withdrawConsent(
   await suppressAllPersonEmailsTx(client, ctx.orgId, [personId], {
     reason: /bounce/i.test(opts.reason)
       ? 'hard_bounce'
-      : /unsub/i.test(opts.reason)
+      : /unsub|opt[\s-]?out/i.test(opts.reason)
         ? 'unsubscribe'
         : 'consent_withdrawn',
     provenance: opts.reason || 'withdraw_consent',
+    extraEmails: opts.extraEmails,
   });
   await client.query(
     `UPDATE public.crm_agent_proposals

@@ -1,3 +1,4 @@
+import { formatCanonicalMoney } from '@archwayai/crm-contracts';
 import type { CrmAiClient, CrmAiExecutionMeta } from './ai-gateway.js';
 import { cleanGeneratedCopy } from './deal-desk-autopilot.js';
 import { stripLeakedInternalNoteMarkers } from './inbox-copilot.js';
@@ -171,18 +172,9 @@ const minute = (value: DateLike | null | undefined) => {
 
 function money(cents: unknown, currency: unknown): string {
   if (cents === null || cents === undefined || cents === '' || !Number.isFinite(Number(cents))) return 'amount hidden';
-  const amount = Number(cents) / 100;
   const code = line(currency) || 'USD';
-  try {
-    return new Intl.NumberFormat('en-US', {
-      style: 'currency',
-      currency: code,
-      minimumFractionDigits: Number.isInteger(amount) ? 0 : 2,
-      maximumFractionDigits: 2,
-    }).format(amount);
-  } catch {
-    return `${amount.toFixed(2)} ${code}`;
-  }
+  const formatted = formatCanonicalMoney(Number(cents), code, { trimTrailingZeroDecimals: true });
+  return formatted || `${Number(cents)} ${code}`;
 }
 
 /** Only web links and in-app paths become markdown links. */

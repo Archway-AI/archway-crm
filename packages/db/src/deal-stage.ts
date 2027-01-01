@@ -649,6 +649,7 @@ export async function repairDealIntegrity(
          SET pipeline_slug = $2,
              stage_slug = $3,
              status = $4,
+             won_at = CASE WHEN $4 = 'won' THEN COALESCE(won_at, now()) ELSE NULL END,
              probability_bps = $5,
              forecast_category = $6,
              stage_entered_at = now(),
@@ -729,6 +730,7 @@ export async function repairDealIntegrity(
       const upd = await client.query(
         `UPDATE public.crm_deals d
          SET status = u.status,
+             won_at = CASE WHEN u.status = 'won' THEN COALESCE(d.won_at, now()) ELSE NULL END,
              forecast_category = u.forecast_category,
              updated_at = now()
          FROM unnest($1::uuid[], $2::text[], $3::text[]) AS u(id, status, forecast_category)

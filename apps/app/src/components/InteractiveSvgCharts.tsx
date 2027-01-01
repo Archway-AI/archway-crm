@@ -1,6 +1,7 @@
 'use client';
 
 import { useId, useMemo, useState } from 'react';
+import { getCurrencyMinorUnitExponent } from '@archwayai/crm-contracts';
 import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
 
 export interface ChartDatum {
@@ -101,14 +102,15 @@ function formatAxisTick(value: number, metric: string, currency: string): string
     return `${Math.round(safe)}%`;
   }
   if (isCurrencyMetric(metric)) {
-    const dollars = safe / 100;
-    const abs = Math.abs(dollars);
     const validCurrency = /^[A-Z]{3}$/.test(currency) ? currency : 'USD';
+    const divisor = 10 ** getCurrencyMinorUnitExponent(validCurrency);
+    const major = safe / divisor;
+    const abs = Math.abs(major);
     const symbol =
       new Intl.NumberFormat('en-US', { style: 'currency', currency: validCurrency })
         .formatToParts(0)
         .find((part) => part.type === 'currency')?.value ?? '$';
-    const sign = dollars < 0 ? '-' : '';
+    const sign = major < 0 ? '-' : '';
     if (abs >= 1_000_000) {
       const n = abs / 1_000_000;
       return `${sign}${symbol}${Number.isInteger(n) ? n : n.toFixed(1)}M`;

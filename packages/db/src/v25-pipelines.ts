@@ -550,6 +550,11 @@ export class CrmPipelineAdminRepository {
            SET pipeline_slug = $2,
                stage_slug = $3,
                status = CASE WHEN status = 'open' THEN $4 ELSE status END,
+               won_at = CASE
+                 WHEN status = 'open' AND $4 = 'won' THEN COALESCE(won_at, now())
+                 WHEN status = 'open' THEN NULL
+                 ELSE won_at
+               END,
                probability_bps = CASE WHEN status = 'open' THEN $5 ELSE probability_bps END,
                forecast_category = CASE WHEN status = 'open' THEN $7 ELSE forecast_category END,
                stage_entered_at = CASE WHEN status = 'open' THEN now() ELSE stage_entered_at END,
@@ -907,6 +912,11 @@ export class CrmPipelineAdminRepository {
             `UPDATE public.crm_deals
              SET stage_slug = $3,
                  status = CASE WHEN status = 'open' THEN $4 ELSE status END,
+                 won_at = CASE
+                   WHEN status = 'open' AND $4 = 'won' THEN COALESCE(won_at, now())
+                   WHEN status = 'open' THEN NULL
+                   ELSE won_at
+                 END,
                  probability_bps = CASE WHEN status = 'open' THEN $5 ELSE probability_bps END,
                  forecast_category = CASE WHEN status = 'open' THEN $6 ELSE forecast_category END,
                  stage_entered_at = CASE WHEN status = 'open' THEN now() ELSE stage_entered_at END,
@@ -1033,6 +1043,11 @@ export class CrmPipelineAdminRepository {
           `UPDATE public.crm_deals
            SET stage_slug = $3,
                status = CASE WHEN status = 'open' THEN $4 ELSE status END,
+               won_at = CASE
+                 WHEN status = 'open' AND $4 = 'won' THEN COALESCE(won_at, now())
+                 WHEN status = 'open' THEN NULL
+                 ELSE won_at
+               END,
                probability_bps = CASE WHEN status = 'open' THEN $5 ELSE probability_bps END,
                forecast_category = CASE WHEN status = 'open' THEN $6 ELSE forecast_category END,
                stage_entered_at = CASE WHEN status = 'open' THEN now() ELSE stage_entered_at END,
@@ -1165,6 +1180,7 @@ export class CrmPipelineAdminRepository {
          SET pipeline_slug = $2,
              stage_slug = $3,
              status = $4,
+             won_at = CASE WHEN $4 = 'won' THEN COALESCE(won_at, now()) ELSE NULL END,
              probability_bps = $5,
              forecast_category = $6,
              stage_entered_at = now(),

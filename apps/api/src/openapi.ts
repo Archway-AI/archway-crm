@@ -1458,6 +1458,26 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       ['ok', 'already_completed', 'item', 'drained'],
     ),
+    QuoteDeliveryConfirmSentRequest: obj(
+      {
+        provider_message_id: { type: ['string', 'null'], maxLength: 255 },
+        reason: { type: 'string', minLength: 1, maxLength: 1000 },
+      },
+      { required: ['reason'], additionalProperties: false },
+    ),
+    QuoteDeliveryReleaseRequest: obj(
+      {
+        reason: { type: 'string', minLength: 1, maxLength: 1000 },
+      },
+      { required: ['reason'], additionalProperties: false },
+    ),
+    QuoteDeliveryReconcileEnvelope: envelope(
+      {
+        already_resolved: { type: 'boolean' },
+        quote: anyObj,
+      },
+      ['ok', 'already_resolved', 'quote'],
+    ),
     RelationshipEnvelope: envelope({
       relationship: { anyOf: [anyObj, { type: 'null' }] },
       relationships: anyArr,
@@ -4133,6 +4153,22 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'BuyerEffectConfirmSentRequest',
     bodyRequired: false,
     response: 'BuyerEffectRetryEnvelope',
+    errors: ['400', '403', '404', '409', '422'],
+  });
+  route('post', '/v1/ops/delivery-health/quotes/{quoteId}/confirm-sent', {
+    tags: ['System'],
+    summary: 'Confirm an uncertain initial quote proposal delivery as already accepted by the mail provider and transition delivery_status to provider_accepted',
+    params: [{ name: 'quoteId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+    body: 'QuoteDeliveryConfirmSentRequest',
+    response: 'QuoteDeliveryReconcileEnvelope',
+    errors: ['400', '403', '404', '409', '422'],
+  });
+  route('post', '/v1/ops/delivery-health/quotes/{quoteId}/release-for-retry', {
+    tags: ['System'],
+    summary: 'Release an uncertain initial quote proposal delivery for explicit retry after operator verifies non-delivery in provider logs',
+    params: [{ name: 'quoteId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+    body: 'QuoteDeliveryReleaseRequest',
+    response: 'QuoteDeliveryReconcileEnvelope',
     errors: ['400', '403', '404', '409', '422'],
   });
 

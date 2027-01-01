@@ -1,6 +1,12 @@
 import { withdrawConsent } from './withdraw-consent.js';
 import type { Pool } from 'pg';
+import { formatCanonicalMoney, normalizeEmail } from '@archwayai/crm-contracts';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
+import {
+  buildCanonicalEmailIdentityMatchesSql,
+  LEGACY_CUSTOM_FIELD_EMAIL_KEYS,
+  recordEmailSuppressionsTx,
+} from './suppressions.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 import { checkEmailSuppressionTx, findSuppressedPersonIdsTx } from './suppressions.js';
 
@@ -262,16 +268,8 @@ function searchSubtitle(slug: HybridSearchObjectSlug, subtitle: string, metadata
   const currency = metadata.currency;
   if (typeof cents !== 'number' || !Number.isSafeInteger(cents) || cents < 0) return subtitle;
   if (typeof currency !== 'string' || !supportedCurrencies.has(currency)) return subtitle;
-  if (!centCurrencies.has(currency)) {
-    const format = new Intl.NumberFormat('en-US', { style: 'currency', currency });
-    centCurrencies.set(currency, format.resolvedOptions().maximumFractionDigits === 2);
-  }
-  if (!centCurrencies.get(currency)) return subtitle;
-
-  // Split the integer before formatting so a large amount never rounds away its last cent.
-  const units = Math.floor(cents / 100).toLocaleString('en-US');
-  const fraction = String(cents % 100).padStart(2, '0');
-  return `${subtitle} · ${currency} ${units}.${fraction}`;
+  const formatted = formatCanonicalMoney(cents, currency, { symbol: false, includeCode: true });
+  return formatted ? `${subtitle} · ${formatted}` : subtitle;
 }
 
 export class CrmWave6Repository {
@@ -928,35 +926,78 @@ export class CrmWave6Repository {
   /**
    * Immediately enforces unsubscribe/opt-out compliance:
    * flips person.consent_state = 'withdrawn', halts any active cadences for that person,
-   * and writes an immutable audit event — zero human lag.
+   * suppresses all email identities, and writes an immutable audit event — zero human lag.
    */
   async enforceOptOutCompliance(
     ctx: ActorContext,
     personId: string,
-    opts: { reason: string; dealId?: string | null },
+    opts: { reason: string; dealId?: string | null; extraEmails?: readonly string[] },
   ): Promise<{ personUpdated: boolean; stoppedCadenceIds: string[] }> {
     return withOrgTx(this.pool, ctx.orgId, client => withdrawConsent(client, ctx, personId, opts));
   }
 
   /**
-   * Resolves a contact by email + their most recent open deal for inbound reply classification.
+   * Persists an explicit address-level unsubscribe suppression in `public.crm_email_suppressions`
+   * even when the sender email does not uniquely resolve to a CRM contact.
+   */
+  async suppressInboundUnsubscribeAddress(
+    ctx: ActorContext,
+    email: string,
+    opts: { sourcePersonId?: string | null; provenance?: string } = {},
+  ): Promise<{ emailNorm: string | null; suppressed: boolean }> {
+    const emailNorm = normalizeEmail(email);
+    if (!emailNorm) return { emailNorm: null, suppressed: false };
+    const count = await withOrgTx(this.pool, ctx.orgId, (client) =>
+      recordEmailSuppressionsTx(client, ctx.orgId, [
+        {
+          email: emailNorm,
+          reason: 'unsubscribe',
+          sourcePersonId: opts.sourcePersonId ?? null,
+          provenance: opts.provenance ?? 'inbound_unsubscribe',
+        },
+      ]),
+    );
+    return { emailNorm, suppressed: count > 0 };
+  }
+
+  /**
+   * Resolves a contact by primary or secondary email identity + their most recent open deal
+   * for inbound reply classification.
    */
   async resolveContactAndOpenDealByEmail(
     ctx: ActorContext,
     email: string,
-  ): Promise<{ person: Record<string, unknown> | null; deal: Record<string, unknown> | null }> {
-    const emailNorm = email.trim().toLowerCase();
+  ): Promise<{
+    person: Record<string, unknown> | null;
+    deal: Record<string, unknown> | null;
+    identityResolution: 'resolved' | 'ambiguous' | 'unresolved';
+    ambiguousPersonIds: string[];
+  }> {
+    const emailNorm = normalizeEmail(email) ?? email.trim().toLowerCase();
     const res = await withOrgReadQuery<{
       payload: {
         person: Record<string, unknown> | null;
         deal: Record<string, unknown> | null;
+        matched_person_ids?: string[] | null;
       };
     }>(
       this.pool,
       ctx.orgId,
-      `WITH p AS (
-         SELECT * FROM public.crm_people
-         WHERE primary_email_norm = $1 AND archived_at IS NULL
+      `WITH targets AS (
+         SELECT $1::text AS email_norm
+       ),
+       matches AS (
+         ${buildCanonicalEmailIdentityMatchesSql('targets', '$2', '$3')}
+       ),
+       matched_ids AS (
+         SELECT DISTINCT person_id FROM matches ORDER BY person_id ASC
+       ),
+       p AS (
+         SELECT cp.*
+         FROM public.crm_people cp
+         WHERE cp.id = (SELECT person_id FROM matched_ids LIMIT 1)
+           AND (SELECT count(*) FROM matched_ids) = 1
+           AND cp.archived_at IS NULL
          LIMIT 1
        ),
        d AS (
@@ -982,11 +1023,30 @@ export class CrmWave6Repository {
        )
        SELECT jsonb_build_object(
          'person', (SELECT row_to_json(p) FROM p LIMIT 1),
-         'deal', (SELECT row_to_json(d) FROM d LIMIT 1)
+         'deal', (SELECT row_to_json(d) FROM d LIMIT 1),
+         'matched_person_ids', COALESCE((SELECT jsonb_agg(person_id ORDER BY person_id ASC) FROM matched_ids), '[]'::jsonb)
        ) AS payload`,
-      [emailNorm],
+      [emailNorm, LEGACY_CUSTOM_FIELD_EMAIL_KEYS, ctx.orgId],
     );
     const out = res.rows[0]?.payload;
-    return { person: out?.person ?? null, deal: out?.deal ?? null };
+    const matchedIds = Array.isArray(out?.matched_person_ids)
+      ? out.matched_person_ids.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : null;
+    if (matchedIds && matchedIds.length > 1) {
+      return {
+        person: null,
+        deal: null,
+        identityResolution: 'ambiguous',
+        ambiguousPersonIds: matchedIds,
+      };
+    }
+    const person = out?.person ?? null;
+    const deal = out?.deal ?? null;
+    return {
+      person,
+      deal,
+      identityResolution: person ? 'resolved' : 'unresolved',
+      ambiguousPersonIds: [],
+    };
   }
 }

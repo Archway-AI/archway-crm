@@ -2,8 +2,10 @@ import type { Hono } from 'hono';
 import type { Pool } from 'pg';
 import {
   confirmBuyerEffectMailSent,
+  confirmQuoteDeliverySent,
   CrmDomainError,
   getDeliveryHealthSnapshot,
+  releaseQuoteDeliveryForRetry,
   requeueBuyerEffectForImmediateRetry,
   resolveCadenceDispatchClaim,
   type ActorContext,
@@ -263,5 +265,76 @@ export function registerOpsHealthRoutes(
       item: fresh,
       drained,
     });
+  });
+
+  app.post('/v1/ops/delivery-health/quotes/:quoteId/confirm-sent', async (c) => {
+    const actor = c.get('actor');
+    assertOpsAdminPrivilege(actor, 'perform delivery health recovery actions');
+
+    const quoteId = c.req.param('quoteId').trim();
+    if (!quoteId) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'quoteId is required');
+    }
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      throw new CrmDomainError(400, 'INVALID_JSON', 'Malformed JSON body');
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'Request body must be a JSON object');
+    }
+    const record = body as Record<string, unknown>;
+    if (
+      record.provider_message_id !== undefined &&
+      record.provider_message_id !== null &&
+      typeof record.provider_message_id !== 'string'
+    ) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'provider_message_id must be a string');
+    }
+    if (typeof record.reason !== 'string' || !record.reason.trim()) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'reason must be a non-empty string');
+    }
+
+    const result = await confirmQuoteDeliverySent(deps.pool, actor, {
+      quoteId,
+      providerMessageId:
+        typeof record.provider_message_id === 'string' ? record.provider_message_id : undefined,
+      reason: record.reason,
+      actorId: actor.actorId,
+    });
+    return c.json({ ok: true, ...result });
+  });
+
+  app.post('/v1/ops/delivery-health/quotes/:quoteId/release-for-retry', async (c) => {
+    const actor = c.get('actor');
+    assertOpsAdminPrivilege(actor, 'perform delivery health recovery actions');
+
+    const quoteId = c.req.param('quoteId').trim();
+    if (!quoteId) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'quoteId is required');
+    }
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      throw new CrmDomainError(400, 'INVALID_JSON', 'Malformed JSON body');
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'Request body must be a JSON object');
+    }
+    const record = body as Record<string, unknown>;
+    if (typeof record.reason !== 'string' || !record.reason.trim()) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'reason must be a non-empty string');
+    }
+
+    const result = await releaseQuoteDeliveryForRetry(deps.pool, actor, {
+      quoteId,
+      reason: record.reason,
+      actorId: actor.actorId,
+    });
+    return c.json({ ok: true, ...result });
   });
 }

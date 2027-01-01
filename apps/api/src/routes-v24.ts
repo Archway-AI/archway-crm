@@ -12,6 +12,7 @@ import {
   createFieldBackfillJobSchema,
   enrichBatchRequestSchema,
   enrichmentPolicyUpsertSchema,
+  formatCanonicalMoney,
   getObjectRule,
   mailboxLimitsUpdateSchema,
   matchesRowScope,
@@ -1105,7 +1106,7 @@ export function registerV24Routes(
         const label = [row.group_key, row.series_key].filter(Boolean).join(' · ').replace(/_/g, ' ');
         const currency = row.currencies?.length === 1 && /^[A-Z]{3}$/.test(row.currencies[0]!) ? row.currencies[0] : null;
         const value = w.metric.endsWith('_cents')
-          ? currency ? new Intl.NumberFormat('en', {style:'currency',currency}).format(row.value / 100) : 'Currency unavailable'
+          ? currency ? formatCanonicalMoney(row.value, currency) : 'Currency unavailable'
           : w.metric === 'win_rate' ? `${row.value.toLocaleString('en', {maximumFractionDigits:1})}%`
             : row.value.toLocaleString('en');
         return label ? `${label} ${value}` : value;

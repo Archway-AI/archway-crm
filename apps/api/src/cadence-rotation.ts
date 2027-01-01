@@ -5,6 +5,7 @@
  * (`crm_mailboxes`, `crm_cadence_runs`, `crm_people`, `crm_deals`, `crm_workspace_vfs`).
  */
 
+import { formatCanonicalMoney } from '@archwayai/crm-contracts';
 import type { GtmDreamingProposal, ThreadingGapsReport } from './gtm-dreaming.js';
 import { renewalSourceStatus, type RenewalRadarSummary, type RenewalSourceStatus } from './renewal-radar.js';
 import type { RevivalRadarSummary } from './revival-and-evidence.js';
@@ -284,7 +285,7 @@ export function buildGtmCommandSweepSummary(input: {
       code: 'MULTI_THREAD_DEALS',
       label: `Multi-thread ${singleThreaded} high-value ${singleThreaded === 1 ? 'deal' : 'deals'}`,
       detail: firstGap
-        ? `${firstGap.company_name} (${Math.round(firstGap.amount_cents / 100).toLocaleString('en-US')} USD) needs ${firstGap.missing_roles.join(' and ') || 'second stakeholder'}.`
+        ? `${firstGap.company_name} (${formatCanonicalMoney(firstGap.amount_cents, firstGap.currency ?? 'USD', { symbol: false, includeCode: true, trimTrailingZeroDecimals: true })}) needs ${firstGap.missing_roles.join(' and ') || 'second stakeholder'}.`
         : 'Add Champion and Economic Buyer contacts to open deals above $25k.',
       href: '/reports',
     });

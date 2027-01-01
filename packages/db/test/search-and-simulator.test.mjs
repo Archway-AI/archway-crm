@@ -78,8 +78,8 @@ it('hybrid search preserves exact known cents before masking and omits uncertain
     ['quote', 'USD', null, ''],
     ['deal', null, 4234, ''],
     ['quote', 'ZZZ', 4234, ''],
-    ['quote', 'JPY', 4234, ''],
-    ['deal', 'KWD', 4234, ''],
+    ['quote', 'JPY', 4234, ' · JPY 4,234'],
+    ['deal', 'KWD', 4234, ' · KWD 4.234'],
     ['company', 'USD', 4234, ''],
   ];
   const rows = cases.map(([slug, currency, cents], i) => ({

@@ -115,6 +115,173 @@ export interface EmailSuppressionCheckResult {
   consentState: 'withdrawn' | 'granted' | 'unknown' | null;
 }
 
+export type EmailIdentityMatchSource = 'primary' | 'identity' | 'emails_json' | 'custom_fields';
+
+export interface EmailIdentityResolutionEntry {
+  emailNorm: string;
+  status: 'resolved' | 'ambiguous' | 'unresolved';
+  personId: string | null;
+  companyId: string | null;
+  personIds: string[];
+  matchedBy: EmailIdentityMatchSource[];
+}
+
+export function buildCanonicalEmailIdentityMatchesSql(
+  targetsCte: string,
+  keysParam: string,
+  orgIdParam: string,
+): string {
+  return `SELECT t.email_norm, p.id AS person_id, p.company_id, 'primary'::text AS match_source
+       FROM ${targetsCte} t
+       JOIN public.crm_people p
+         ON p.org_id = ${orgIdParam}
+        AND p.archived_at IS NULL
+        AND p.primary_email_norm = t.email_norm
+       UNION ALL
+       SELECT t.email_norm, p.id AS person_id, p.company_id, 'identity'::text AS match_source
+       FROM ${targetsCte} t
+       JOIN public.crm_contact_email_identities i
+         ON i.org_id = ${orgIdParam}
+        AND i.email_norm = t.email_norm
+       JOIN public.crm_people p
+         ON p.org_id = i.org_id
+        AND p.id = i.person_id
+        AND p.archived_at IS NULL
+       UNION ALL
+       SELECT t.email_norm, p.id AS person_id, p.company_id, 'emails_json'::text AS match_source
+       FROM ${targetsCte} t
+       JOIN public.crm_people p
+         ON p.org_id = ${orgIdParam}
+        AND p.archived_at IS NULL
+        AND jsonb_typeof(p.emails_json) = 'array'
+        AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements_text(p.emails_json) AS el(val)
+          WHERE lower(btrim(el.val)) = t.email_norm
+        )
+       UNION ALL
+       SELECT t.email_norm, p.id AS person_id, p.company_id, 'custom_fields'::text AS match_source
+       FROM ${targetsCte} t
+       JOIN public.crm_people p
+         ON p.org_id = ${orgIdParam}
+        AND p.archived_at IS NULL
+        AND (
+          (
+            jsonb_typeof(p.custom_fields->'secondary_emails') = 'array'
+            AND EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements_text(p.custom_fields->'secondary_emails') AS el(val)
+              WHERE lower(btrim(el.val)) = t.email_norm
+            )
+          )
+          OR ${buildLegacyCustomFieldsEmailMatchSql('t.email_norm', keysParam, 'p')}
+        )`;
+}
+
+/**
+ * Canonical org-scoped batched contact email identity resolver shared by mailbox ingestion,
+ * inbound reply classification, and unsubscribe enforcement.
+ * Checks `primary_email_norm`, `crm_contact_email_identities`, `emails_json`, and
+ * `custom_fields` (secondary_emails + legacy email keys) in ONE batched query.
+ */
+export async function resolvePeopleByEmailIdentitiesTx(
+  client: PoolClient,
+  orgId: string,
+  emails: readonly string[],
+): Promise<Map<string, EmailIdentityResolutionEntry>> {
+  const normalized = [
+    ...new Set(emails.map((e) => normalizeEmail(e)).filter((v): v is string => Boolean(v))),
+  ];
+  const result = new Map<string, EmailIdentityResolutionEntry>();
+  if (normalized.length === 0) return result;
+
+  for (const emailNorm of normalized) {
+    result.set(emailNorm, {
+      emailNorm,
+      status: 'unresolved',
+      personId: null,
+      companyId: null,
+      personIds: [],
+      matchedBy: [],
+    });
+  }
+
+  const res = await client.query<{
+    email_norm: string;
+    person_id: string;
+    company_id: string | null;
+    match_source: EmailIdentityMatchSource;
+  }>(
+    `WITH targets AS (
+       SELECT unnest($1::text[]) AS email_norm
+     ),
+     matches AS (
+       ${buildCanonicalEmailIdentityMatchesSql('targets', '$2', '$3')}
+     )
+     SELECT DISTINCT email_norm, person_id, company_id, match_source
+     FROM matches
+     ORDER BY email_norm ASC, person_id ASC, match_source ASC`,
+    [normalized, LEGACY_CUSTOM_FIELD_EMAIL_KEYS, orgId],
+  );
+
+  const grouped = new Map<
+    string,
+    {
+      personCompany: Map<string, string | null>;
+      sources: Set<EmailIdentityMatchSource>;
+    }
+  >();
+
+  for (const row of res.rows) {
+    const emailNorm = row.email_norm.toLowerCase();
+    let entry = grouped.get(emailNorm);
+    if (!entry) {
+      entry = { personCompany: new Map(), sources: new Set() };
+      grouped.set(emailNorm, entry);
+    }
+    if (!entry.personCompany.has(row.person_id)) {
+      entry.personCompany.set(row.person_id, row.company_id);
+    }
+    entry.sources.add(row.match_source);
+  }
+
+  for (const [emailNorm, g] of grouped) {
+    const personIds = [...g.personCompany.keys()].sort();
+    const matchedBy = [...g.sources];
+    if (personIds.length === 1) {
+      const onlyId = personIds[0]!;
+      result.set(emailNorm, {
+        emailNorm,
+        status: 'resolved',
+        personId: onlyId,
+        companyId: g.personCompany.get(onlyId) ?? null,
+        personIds,
+        matchedBy,
+      });
+    } else if (personIds.length > 1) {
+      result.set(emailNorm, {
+        emailNorm,
+        status: 'ambiguous',
+        personId: null,
+        companyId: null,
+        personIds,
+        matchedBy,
+      });
+    }
+  }
+
+  return result;
+}
+
+export async function resolvePeopleByEmailIdentities(
+  pool: Pool,
+  orgId: string,
+  emails: readonly string[],
+): Promise<Map<string, EmailIdentityResolutionEntry>> {
+  if (emails.length === 0) return new Map();
+  return withOrgRead(pool, orgId, (client) => resolvePeopleByEmailIdentitiesTx(client, orgId, emails));
+}
+
 function collectNormalizedEmailsFromUnknown(val: unknown, out: Set<string>): void {
   if (!val) return;
   for (const email of extractAllEmails(val)) {

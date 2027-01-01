@@ -12,7 +12,8 @@ DECLARE
   no_delete_tables text[] := ARRAY[
     'crm_outbound_mail_intents',
     'crm_mailbox_daily_sends',
-    'crm_email_suppressions'
+    'crm_email_suppressions',
+    'crm_import_manifest_chunks'
   ];
   known_tables text[] := ARRAY[
     'crm_object_definitions',
@@ -115,6 +116,7 @@ DECLARE
     'crm_contact_email_identities',
     'crm_import_manifests',
     'crm_import_manifest_rows',
+    'crm_import_manifest_chunks',
     'crm_audit_events',
     'crm_config_revisions'
   ];

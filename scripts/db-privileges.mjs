@@ -223,6 +223,7 @@ const ledger = 'public.crm_schema_migrations';
 const appendOnly = ['public.crm_audit_events', 'public.crm_config_revisions'];
 const noDelete = [
   'public.crm_email_suppressions',
+  'public.crm_import_manifest_chunks',
   'public.crm_mailbox_daily_sends',
   'public.crm_outbound_mail_intents',
 ];
@@ -237,7 +238,7 @@ const tenantTables = [
   'crm_deal_room_milestones', 'crm_deals', 'crm_document_blobs', 'crm_email_suppressions', 'crm_email_templates',
   'crm_email_tracking_events', 'crm_enrichment_policies', 'crm_excluded_activities',
   'crm_field_backfill_jobs', 'crm_field_definitions', 'crm_field_index', 'crm_field_unique',
-  'crm_formula_fields', 'crm_fx_rates', 'crm_import_manifest_rows', 'crm_import_manifests', 'crm_inbox_thread_notes', 'crm_inbox_thread_states',
+  'crm_formula_fields', 'crm_fx_rates', 'crm_import_manifest_chunks', 'crm_import_manifest_rows', 'crm_import_manifests', 'crm_inbox_thread_notes', 'crm_inbox_thread_states',
   'crm_list_entries', 'crm_lists', 'crm_local_users', 'crm_local_warrants', 'crm_mailbox_daily_sends', 'crm_mailbox_sync_events', 'crm_mailboxes',
   'crm_mcp_connectors', 'crm_meeting_preps', 'crm_notifications', 'crm_oauth_sealed_bindings',
   'crm_oauth_states', 'crm_object_definitions', 'crm_org_quotas', 'crm_outbound_mail_intents', 'crm_people',

@@ -52,6 +52,7 @@ import {
   filterAndMaskRecordContext,
   filterAndMaskRevenueReport,
   filterAndMaskTodayBriefing,
+  formatCanonicalMoney,
   getObjectRule,
   hybridSearchRequestSchema,
   inboundBccWebhookSchema,
@@ -8668,12 +8669,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
       scoringPolicy,
     });
 
+    const estimateTotalFormatted = formatCanonicalMoney(totals.quote_total_cents, 'USD', {
+      trimTrailingZeroDecimals: true,
+    });
+
     await workspace
       .createAccountMemory(routeCtx, {
         object_slug: routed.deal?.id ? 'deal' : 'company',
         record_id: String(routed.deal?.id ?? routed.company.id),
         category: 'enrichment',
-        summary: `${qual.rationale} Generated instant $${Math.round(totals.quote_total_cents / 100).toLocaleString()} proposal room.`,
+        summary: `${qual.rationale} Generated instant ${estimateTotalFormatted} proposal room.`,
         details: {
           grade: qual.grade,
           gtm_tier: qual.gtmTier,
@@ -8701,7 +8706,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         recordId: String(routed.deal?.id ?? routed.person.id),
         dealId: routed.deal?.id ? String(routed.deal.id) : undefined,
         personId: String(routed.person.id),
-        headline: `${qual.gtmTier === 'tier_1' ? 'Tier 1' : 'Self-Serve'} $${Math.round(totals.quote_total_cents / 100).toLocaleString()} estimate: follow up with ${parsed.first_name} at ${inferredCompany}`,
+        headline: `${qual.gtmTier === 'tier_1' ? 'Tier 1' : 'Self-Serve'} ${estimateTotalFormatted} estimate: follow up with ${parsed.first_name} at ${inferredCompany}`,
         rationale: `${qual.rationale}${quoteRoomUrl ? ` Instant 1:1 Proposal Room: ${quoteRoomUrl}` : ''}`,
         draftReplySubject: qual.draftSubject,
         draftReplyText: `${qual.draftReplyText}${quoteRoomUrl ? `\n\nYour interactive proposal room is ready here: ${quoteRoomUrl}` : ''}`,

@@ -22,6 +22,7 @@ import {formatShortDate, formatHumanLabel} from '@/lib/format';
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowRight, Blocks, BookOpen, Brain, CalendarClock, Coins, GitBranch, Globe, Lock, Package, Plus, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
 import { formatCurrencyCents } from '@/lib/format';
+import { getCurrencyMinorUnitExponent, parseCanonicalMoney } from '@archwayai/crm-contracts';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 const BILLING_INTERVAL_OPTIONS: readonly CrmSelectOption[] = [
@@ -127,7 +128,39 @@ interface CalendarRow {
   status?: string;
 }
 
-const CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY'] as const;
+const CURRENCIES = [
+  'USD',
+  'EUR',
+  'GBP',
+  'CAD',
+  'AUD',
+  'JPY',
+  'KRW',
+  'KWD',
+  'BHD',
+  'OMR',
+  'JOD',
+  'CHF',
+  'SGD',
+  'INR',
+  'AED',
+  'SAR',
+  'CNY',
+  'HKD',
+  'NZD',
+] as const;
+
+export function catalogUnitMinorUnits(price: string, currency = 'USD'): number | null {
+  const trimmed = price.trim();
+  if (!trimmed) return null;
+  const parsed = parseCanonicalMoney({
+    rawAmount: trimmed,
+    rawCurrency: currency,
+    numberFormat: 'us',
+  });
+  if (!parsed.ok || parsed.amountOmitted || parsed.minorUnits === undefined) return null;
+  return parsed.minorUnits;
+}
 const WEEKDAYS: Array<{ day: number; label: string }> = [
   { day: 0, label: 'Sun' },
   { day: 1, label: 'Mon' },
@@ -323,6 +356,16 @@ export function CatalogSettingsView({
           discount_bps: Math.min(10000, Math.round(discPctNum * 100)),
         });
       }
+      const unitMinorUnits = catalogUnitMinorUnits(unitDollars, prodCurrency);
+      if (unitMinorUnits === null) {
+        const exp = getCurrencyMinorUnitExponent(prodCurrency);
+        setErrorMsg(
+          exp === 0
+            ? `Enter a whole-number ${prodCurrency} price with no decimal places.`
+            : `Enter a valid ${prodCurrency} price with at most ${exp} decimal places.`,
+        );
+        return;
+      }
       const res = await fetch('/api/crm/products', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -330,7 +373,7 @@ export function CatalogSettingsView({
           sku: sku.trim(),
           name: prodName.trim(),
           billing_interval: billingInterval,
-          default_unit_price_cents: Math.max(0, Math.round((Number(unitDollars) || 0) * 100)),
+          default_unit_price_cents: unitMinorUnits,
           currency: prodCurrency,
           volume_tiers: tiers,
         }),
@@ -624,9 +667,21 @@ export function CatalogSettingsView({
                     className="crm-input crm-num"
                     type="number"
                     min="0"
-                    step="0.01"
+                    step={
+                      getCurrencyMinorUnitExponent(prodCurrency) === 0
+                        ? '1'
+                        : getCurrencyMinorUnitExponent(prodCurrency) === 3
+                          ? '0.001'
+                          : '0.01'
+                    }
                     required
-                    placeholder="0.00"
+                    placeholder={
+                      getCurrencyMinorUnitExponent(prodCurrency) === 0
+                        ? '0'
+                        : getCurrencyMinorUnitExponent(prodCurrency) === 3
+                          ? '0.000'
+                          : '0.00'
+                    }
                     value={unitDollars}
                     onChange={(e) => setUnitDollars(e.target.value)}
                   /></div>
@@ -639,7 +694,12 @@ export function CatalogSettingsView({
                     mono
                     value={prodCurrency}
                     options={CURRENCIES.map((c) => ({ value: c, label: c }))}
-                    onChange={setProdCurrency}
+                    onChange={(next) => {
+                      setProdCurrency(next);
+                      if (getCurrencyMinorUnitExponent(next) === 0 && unitDollars === '250.00') {
+                        setUnitDollars('250');
+                      }
+                    }}
                   />
                 </div>
                 </div>
