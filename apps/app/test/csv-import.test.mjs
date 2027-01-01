@@ -67,7 +67,7 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     assert.equal(norm.duplicateKeyCount, 0);
     assert.equal(norm.missingDedupCount, 0);
     assert.equal(norm.previewRows[0]?.domain_norm, 'velocitycloud.io');
-    assert.equal(norm.previewRows[0]?.annual_revenue, '120000');
+    assert.equal(norm.previewRows[0]?.annual_revenue, '$120000');
     assert.equal(norm.previewRows[0]?.annual_revenue_cents, undefined);
     assert.equal(norm.previewRows[0]?.arr_cents, undefined);
 
@@ -209,7 +209,7 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     const prospectMap = autoMapCsvHeaders(prospectParsed.headers, 'company');
     assert.equal(prospectMap['Annual Revenue'], 'annual_revenue_cents');
     const prospectNorm = buildNormalizedCsv(prospectParsed, prospectMap, 'domain_norm');
-    assert.equal(prospectNorm.previewRows[0]?.annual_revenue, '5000000');
+    assert.equal(prospectNorm.previewRows[0]?.annual_revenue, '$5000000');
     assert.equal(prospectNorm.previewRows[0]?.arr_cents, undefined);
     const parsedForApi = parseCsvRecords(prospectNorm.csvText, 'company');
     assert.equal(parsedForApi.rows[0]?.arr_cents, undefined);

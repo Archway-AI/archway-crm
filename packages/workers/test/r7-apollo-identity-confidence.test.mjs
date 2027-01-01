@@ -314,7 +314,7 @@ test('R7 P1-3: bulk composite name+domain matching rejects ambiguous duplicate c
   assert.equal(out.matches[1].email, 'pat@bigcorp.example');
 });
 
-test('R7 P1-3: createApolloAdapter rejects low-confidence or conflicting-identity /people/match responses', async () => {
+test('R7 P1-3: createApolloAdapter rejects low-confidence or conflicting-identity (including last_name mismatch) /people/match responses', async () => {
   const lowConfAdapter = createApolloAdapter({
     apiKey: 'apollo-r7-key',
     fetchImpl: async () =>
@@ -333,4 +333,62 @@ test('R7 P1-3: createApolloAdapter rejects low-confidence or conflicting-identit
     domain: 'northstar.example',
   });
   assert.equal(res, null);
+
+  // When email is absent in Apollo response, matching first_name but mismatched last_name must still be rejected
+  const lastNameMismatchAdapter = createApolloAdapter({
+    apiKey: 'apollo-r7-key',
+    fetchImpl: async () =>
+      jsonResponse({
+        person: {
+          first_name: 'Maya',
+          last_name: 'TotallyDifferent',
+          title: 'VP Sales',
+        },
+      }),
+  });
+  const lastMismatchRes = await lastNameMismatchAdapter.lookup({
+    email: 'maya@northstar.example',
+    name: 'Maya Chen',
+    domain: 'northstar.example',
+  });
+  assert.equal(lastMismatchRes, null);
+
+  // Also reject last_name mismatch when returned only inside full `name`
+  const fullNameMismatchAdapter = createApolloAdapter({
+    apiKey: 'apollo-r7-key',
+    fetchImpl: async () =>
+      jsonResponse({
+        person: {
+          name: 'Maya TotallyDifferent',
+          title: 'VP Sales',
+        },
+      }),
+  });
+  assert.equal(
+    await fullNameMismatchAdapter.lookup({
+      email: 'maya@northstar.example',
+      name: 'Maya Chen',
+      domain: 'northstar.example',
+    }),
+    null,
+  );
+
+  // Matching full name (when email is absent and confidence is not low) succeeds
+  const matchingFullNameAdapter = createApolloAdapter({
+    apiKey: 'apollo-r7-key',
+    fetchImpl: async () =>
+      jsonResponse({
+        person: {
+          first_name: 'Maya',
+          last_name: 'Chen',
+          title: 'VP Operations',
+        },
+      }),
+  });
+  const okRes = await matchingFullNameAdapter.lookup({
+    email: 'maya@northstar.example',
+    name: 'Maya Chen',
+    domain: 'northstar.example',
+  });
+  assert.deepEqual(okRes, { title: 'VP Operations' });
 });

@@ -496,9 +496,16 @@ export function createApolloAdapter(opts: {
           return null;
         }
         if (!emailMatches && name) {
-          const inputFirst = normalizePersonNamePart(name.split(/\s+/)[0]);
-          const returnedFirst = normalizePersonNamePart(person.first_name);
-          if (inputFirst && returnedFirst && inputFirst !== returnedFirst) {
+          const inputName = splitNameParts({ name });
+          const returnedName = splitNameParts({
+            first_name: person.first_name,
+            last_name: person.last_name,
+            name: person.name,
+          });
+          if (inputName.first && returnedName.first && inputName.first !== returnedName.first) {
+            return null;
+          }
+          if (inputName.last && returnedName.last && inputName.last !== returnedName.last) {
             return null;
           }
         }

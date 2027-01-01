@@ -180,3 +180,63 @@ test('R7 P0-6: isCurrencyBearingColumn avoids false positives on non-currency he
   assert.equal(bundle.deals[0]?.currency, 'USD');
   assert.equal(bundle.deals[0]?.amount_cents, 100_000);
 });
+
+test('R7 P0-6 regression: HubSpot converted-amount-in-currency columns and Currency Symbol never cause false quarantines', () => {
+  for (const header of [
+    'amount_in_company_currency',
+    'closed_amount_in_company_currency',
+    'weighted_amount_in_company_currency',
+    'forecast_amount_in_company_currency',
+    'annual_contract_value_in_company_currency',
+    'hs_amount_in_home_currency',
+    'amount_in_base_currency',
+    'amount_in_reporting_currency',
+    'amount_in_local_currency',
+    'amount_in_workspace_currency',
+    'amount_in_account_currency',
+    'amount_in_usd_currency',
+    'currency_symbol',
+    'deal_currency_symbol',
+  ]) {
+    assert.equal(isCurrencyBearingColumn(header), false, `${header} must not be classified as a currency-code column`);
+  }
+  assert.equal(isCurrencyBearingColumn('billing_ccy'), true);
+  assert.equal(isCurrencyBearingColumn('reporting_currency'), true);
+
+  // 1. Standard HubSpot multi-currency deal export with "Amount in company currency"
+  const multiCurrency = parseIncumbentCrmExport('hubspot', {
+    dealsCsv: [
+      'Record ID,Deal Name,Deal Stage,Amount,Currency,Amount in company currency',
+      'hs_1,Tokyo Renewal,Closed Won,25000,JPY,167.50',
+    ].join('\n'),
+  });
+  assert.equal(multiCurrency.conflicts.length, 0, JSON.stringify(multiCurrency.conflicts));
+  assert.equal(multiCurrency.deals.length, 1);
+  assert.equal(multiCurrency.deals[0]?.currency, 'JPY');
+  assert.equal(multiCurrency.deals[0]?.amount_cents, 25_000);
+  assert.equal(multiCurrency.deals[0]?.custom_fields?.amount_in_company_currency, '167.50');
+  assert.deepEqual(summarizeDealTotals(multiCurrency), { JPY: 25_000 });
+
+  // 2. "Amount in company currency" & "hs_amount_in_home_currency" with NO Currency column
+  const noCcy = parseIncumbentCrmExport('hubspot', {
+    dealsCsv: [
+      'Record ID,Deal Name,Deal Stage,Amount,Amount in company currency,Closed amount in company currency,Weighted amount in company currency,Forecast amount in company currency,Annual contract value in company currency,hs_amount_in_home_currency',
+      'hs_2,US Renewal,Closed Won,25000,25000,25000,25000,25000,25000,25000',
+    ].join('\n'),
+  });
+  assert.equal(noCcy.conflicts.length, 0, JSON.stringify(noCcy.conflicts));
+  assert.equal(noCcy.deals.length, 1);
+  assert.equal(noCcy.deals[0]?.amount_cents, 2_500_000);
+
+  // 3. Currency Symbol="¥" alongside Currency="JPY"
+  const withSymbol = parseIncumbentCrmExport('hubspot', {
+    dealsCsv: [
+      'Record ID,Deal Name,Deal Stage,Amount,Currency,Currency Symbol,hs_amount_in_home_currency',
+      'hs_3,Osaka Expansion,Proposal,25000,JPY,¥,167.50',
+    ].join('\n'),
+  });
+  assert.equal(withSymbol.conflicts.length, 0, JSON.stringify(withSymbol.conflicts));
+  assert.equal(withSymbol.deals.length, 1);
+  assert.equal(withSymbol.deals[0]?.currency, 'JPY');
+  assert.equal(withSymbol.deals[0]?.amount_cents, 25_000);
+});

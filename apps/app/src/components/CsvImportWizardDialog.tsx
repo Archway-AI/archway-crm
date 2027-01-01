@@ -37,7 +37,7 @@ import {
   type CsvImportSource,
 } from '@/lib/csv-import';
 import { normalizeIsoCurrency, type MigrationNumberFormat } from '@archwayai/crm-contracts';
-import { formatHumanLabel } from '@/lib/format';
+import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
 
 const SOURCE_OPTIONS: readonly SelectFieldOption[] = CSV_IMPORT_SOURCES.map((src) => ({
   value: src.id,
@@ -77,6 +77,7 @@ export function CsvImportWizardDialog({
   initialStep,
   initialCustomMapping,
   initialDealImportMode,
+  initialImportMode,
   onClose,
   onImported,
 }: {
@@ -88,6 +89,7 @@ export function CsvImportWizardDialog({
   initialStep?: 1 | 2 | 3;
   initialCustomMapping?: Record<string, string>;
   initialDealImportMode?: GenericDealImportMode;
+  initialImportMode?: 'standard' | 'gtm_router';
   onClose: () => void;
   onImported: (summary: string) => void;
 }) {
@@ -95,7 +97,9 @@ export function CsvImportWizardDialog({
   const [fileName, setFileName] = useState('');
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [source, setSource] = useState<CsvImportSource>('generic');
-  const [importMode, setImportMode] = useState<'standard' | 'gtm_router'>('standard');
+  const [importMode, setImportMode] = useState<'standard' | 'gtm_router'>(() =>
+    objectSlug === 'person' && initialImportMode === 'gtm_router' ? 'gtm_router' : 'standard',
+  );
   const [dealImportMode, setDealImportMode] = useState<GenericDealImportMode>(() => initialDealImportMode ?? 'none');
   const [numberFormat, setNumberFormat] = useState<MigrationNumberFormat>('auto');
   const [originBucket, setOriginBucket] = useState('');
@@ -192,8 +196,8 @@ export function CsvImportWizardDialog({
   const submitted = useRef(false);
   const preset = isStandardObject && !gtmBatch && selectedSourceDef.usesIncumbentMigrator;
   const droppedEmailColumns = useMemo(
-    () => (!preset ? detectDroppedEmailIdentityColumns(parsed, effectiveMapping, objectSlug) : []),
-    [effectiveMapping, objectSlug, parsed, preset],
+    () => (!preset ? detectDroppedEmailIdentityColumns(parsed, effectiveMapping, objectSlug, { importMode }) : []),
+    [effectiveMapping, importMode, objectSlug, parsed, preset],
   );
   const droppedEmailColumnsKey = droppedEmailColumns.map((c) => `${c.header}:${c.identityCount}`).join('|');
   const requiresDroppedEmailAck = !preset && droppedEmailColumns.length > 0;
@@ -954,11 +958,23 @@ export function CsvImportWizardDialog({
                 <div className="crm-subtle-banner crm-sample-note" role="alert" aria-label="Skipped email identity columns warning">
                   <TriangleAlert size={16} aria-hidden />
                   <div>
-                    <strong>
-                      Identity-bearing email {droppedEmailColumns.length === 1 ? 'column' : 'columns'} mapped to skip:{' '}
-                      {droppedEmailColumns.map((c) => `"${c.header}"`).join(', ')}.
-                    </strong>{' '}
-                    Map additional email columns to &ldquo;Additional Emails (secondary identities)&rdquo; to preserve all contact identities and opt-out suppressions.
+                    {gtmBatch ? (
+                      <>
+                        <strong>
+                          Incoming lead routing omits secondary/skipped email {droppedEmailColumns.length === 1 ? 'column' : 'columns'}:{' '}
+                          {droppedEmailColumns.map((c) => `"${c.header}"`).join(', ')}.
+                        </strong>{' '}
+                        GTM capture only sends the primary work email column; switch to standard People import to preserve all secondary email identities and opt-out suppressions.
+                      </>
+                    ) : (
+                      <>
+                        <strong>
+                          Identity-bearing email {droppedEmailColumns.length === 1 ? 'column' : 'columns'} mapped to skip:{' '}
+                          {droppedEmailColumns.map((c) => `"${c.header}"`).join(', ')}.
+                        </strong>{' '}
+                        Map additional email columns to &ldquo;Additional Emails (secondary identities)&rdquo; to preserve all contact identities and opt-out suppressions.
+                      </>
+                    )}
                   </div>
                 </div>
               )}
@@ -1024,8 +1040,9 @@ export function CsvImportWizardDialog({
                 <div style={{ display: 'grid', gap: '0.5rem' }}>
                   <div>
                     <strong>
-                      Warning: skipping identity-bearing email {droppedEmailColumns.length === 1 ? 'column' : 'columns'}{' '}
-                      {droppedEmailColumns.map((c) => `"${c.header}"`).join(', ')}
+                      {gtmBatch
+                        ? `Warning: incoming lead routing omits secondary/skipped email ${droppedEmailColumns.length === 1 ? 'column' : 'columns'} ${droppedEmailColumns.map((c) => `"${c.header}"`).join(', ')}`
+                        : `Warning: skipping identity-bearing email ${droppedEmailColumns.length === 1 ? 'column' : 'columns'} ${droppedEmailColumns.map((c) => `"${c.header}"`).join(', ')}`}
                     </strong>{' '}
                     {totalDroppedIdentities > 0
                       ? `will discard ${totalDroppedIdentities} email ${totalDroppedIdentities === 1 ? 'address' : 'addresses'} and exclude them from suppression matching.`
@@ -1040,7 +1057,7 @@ export function CsvImportWizardDialog({
                       onChange={(e) => setDroppedEmailColsConfirmed(e.target.checked)}
                     />
                     <span>
-                      I understand that skipping {droppedEmailColumns.map((c) => `"${c.header}"`).join(', ')} drops those email identities and confirm proceeding.
+                      I understand that {gtmBatch ? 'omitting' : 'skipping'} {droppedEmailColumns.map((c) => `"${c.header}"`).join(', ')} drops those email identities and confirm proceeding.
                     </span>
                   </label>
                 </div>
@@ -1071,15 +1088,24 @@ export function CsvImportWizardDialog({
                   const explicitCurrency = checkedRowCurrency?.ok ? checkedRowCurrency.currency : undefined;
                   const rowEmails = parseRowEmailList(normRow?.emails_json);
                   const extraEmailCount = Math.max(0, rowEmails.length - 1);
-                  const dealRawAmount = normRow?.amount ?? normRow?.amount_cents ?? '';
                   const dealRowCurrency = normRow?.currency ?? '';
-                  const dealAmountDisplay = dealRawAmount
+                  const dealAmountDisplay = normRow?.amount
                     ? dealRowCurrency
-                      ? `${dealRowCurrency} ${dealRawAmount}`
+                      ? `${dealRowCurrency} ${normRow.amount}`
                       : dedupKey === 'external_id'
-                        ? `${dealRawAmount} (existing currency preserved)`
-                        : dealRawAmount
-                    : '—';
+                        ? `${normRow.amount} (existing currency preserved)`
+                        : normRow.amount
+                    : normRow?.amount_cents
+                      ? (() => {
+                          const parsedMinor = Number(normRow.amount_cents);
+                          if (dealRowCurrency && Number.isFinite(parsedMinor)) {
+                            return formatCurrencyCents(parsedMinor, dealRowCurrency);
+                          }
+                          return dedupKey === 'external_id'
+                            ? `${normRow.amount_cents} minor units (existing currency preserved)`
+                            : `${normRow.amount_cents} minor units`;
+                        })()
+                      : '—';
                   return <tr key={sourceRow}><td>{sourceRow}</td>
                     <td><Popover>
                       <PopoverTrigger asChild>

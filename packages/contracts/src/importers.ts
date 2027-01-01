@@ -1155,12 +1155,13 @@ const COMPANY_RECOGNIZED_CURRENCY_SET = new Set<string>(COMPANY_RECOGNIZED_CURRE
 const CURRENCY_BEARING_HEADER_RE =
   /(?:^|_)(?:currency|currencies|ccy)(?:$|_)|(?:currency_?iso_?code|iso_?currency|currency_?code|curr_?code|iso_?curr)(?:$|_)/i;
 const NON_CURRENCY_VALUE_HEADER_RE =
-  /(?:^|_)(?:rate|rates|fx_rate|exchange_rate|multiplier|date|timestamp|updated_at|created_at|count)(?:$|_)/i;
+  /(?:^|_)(?:rate|rates|fx_rate|exchange_rate|multiplier|date|timestamp|updated_at|created_at|count|currency_symbol(?:s)?)(?:$|_)|(?:^|_)in_(?:company|home|base|reporting|local|workspace|account|org)_currency(?:$|_)|(?:^|_)amount_in_[a-z0-9_]*currency(?:$|_)/i;
 
 /**
  * Returns true when a normalized CSV header looks like a currency-bearing column
  * (e.g. `billing_ccy`, `custom_currency`, `iso_currency_field`) without matching
- * non-currency fields such as `currency_exchange_rate`, `recurring_revenue`, or `current_stage`.
+ * non-currency fields such as `currency_exchange_rate`, `amount_in_company_currency`,
+ * `hs_amount_in_home_currency`, `currency_symbol`, `recurring_revenue`, or `current_stage`.
  */
 export function isCurrencyBearingColumn(normalizedHeader: string): boolean {
   const norm = normalizedHeader.trim().toLowerCase();
