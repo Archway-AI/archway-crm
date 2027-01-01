@@ -3734,7 +3734,7 @@ async function main() {
         );
         assert.equal(verifyOut.stdout.trim(), 'CRM_RESTORE_READY', `Unexpected verify-restore.sql output: ${verifyOut.stdout}`);
 
-        // Assert exact 102 FORCE RLS tables and 36 applied migrations on the RESTORED database
+        // Assert exact 103 FORCE RLS tables and 37 applied migrations on the RESTORED database
         const restoredMeta = (
           await restoreAdminPool.query(`
             SELECT
@@ -3746,8 +3746,8 @@ async function main() {
               (SELECT COUNT(*)::int FROM public.crm_schema_migrations) AS mig_count
           `)
         ).rows[0];
-        assert.equal(restoredMeta.rls_tables, 102, `Expected 102 FORCE RLS tables on restored DB, got ${restoredMeta.rls_tables}`);
-        assert.equal(restoredMeta.mig_count, 36, `Expected 36 migrations on restored DB, got ${restoredMeta.mig_count}`);
+        assert.equal(restoredMeta.rls_tables, 103, `Expected 103 FORCE RLS tables on restored DB, got ${restoredMeta.rls_tables}`);
+        assert.equal(restoredMeta.mig_count, 37, `Expected 37 migrations on restored DB, got ${restoredMeta.mig_count}`);
 
         // Connect as unprivileged crm_app to the RESTORED database & verify discovery functions + EXACT row parity
         const restoreAppUrl = new URL(restoreAdminUrl.toString());
@@ -7964,8 +7964,8 @@ async function main() {
               (SELECT COUNT(*)::int FROM public.crm_schema_migrations) AS mig_count
           `)
         ).rows[0];
-        assert.equal(upgMeta.rls_tables, 102, `Expected 102 FORCE RLS tables after upgrade, got ${upgMeta.rls_tables}`);
-        assert.equal(upgMeta.mig_count, 36, `Expected 36 migrations after upgrade, got ${upgMeta.mig_count}`);
+        assert.equal(upgMeta.rls_tables, 103, `Expected 103 FORCE RLS tables after upgrade, got ${upgMeta.rls_tables}`);
+        assert.equal(upgMeta.mig_count, 37, `Expected 37 migrations after upgrade, got ${upgMeta.mig_count}`);
 
         // Verify ALL pre-upgrade records survived 0031..0036 intact under unprivileged upgradeAppRole
         const survived = (

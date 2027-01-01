@@ -4182,6 +4182,43 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     );
   }
 
+  const opsQuoteReconcileMatch = joined.match(
+    /^ops\/delivery-health\/quotes\/([^/]+)\/(confirm-sent|release-for-retry)$/,
+  );
+  if (opsQuoteReconcileMatch && req.method === 'POST') {
+    const quoteId = opsQuoteReconcileMatch[1]!;
+    const actionKind = opsQuoteReconcileMatch[2]!;
+    const reason = typeof parsedBody.reason === 'string' ? parsedBody.reason.trim() : '';
+    if (!reason) {
+      return previewError(422, 'INVALID_REQUEST', 'reason must be a non-empty string');
+    }
+    const nowIso = new Date().toISOString();
+    const deliveryStatus = actionKind === 'confirm-sent' ? 'provider_accepted' : 'failed';
+    const providerMsgId =
+      actionKind === 'confirm-sent' &&
+      typeof parsedBody.provider_message_id === 'string' &&
+      parsedBody.provider_message_id.trim()
+        ? parsedBody.provider_message_id.trim()
+        : actionKind === 'confirm-sent'
+          ? `manual_confirmed:preview:${Date.now()}`
+          : null;
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        already_resolved: false,
+        quote: {
+          id: quoteId,
+          status: actionKind === 'confirm-sent' ? 'sent' : 'draft',
+          delivery_status: deliveryStatus,
+          provider_message_id: providerMsgId,
+          updated_at: nowIso,
+        },
+      },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
   const warrantDetailMatch = joined.match(/^warrants\/([^/]+)$/);
   if (warrantDetailMatch && req.method === 'GET') {
     const actionId = warrantDetailMatch[1]!;

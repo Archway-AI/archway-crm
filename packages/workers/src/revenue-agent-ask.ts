@@ -1,3 +1,4 @@
+import { formatCanonicalMoney } from '@archwayai/crm-contracts';
 import type { CrmAiClient, CrmAiExecutionMeta } from './ai-gateway.js';
 
 export interface AskCitation {
@@ -147,18 +148,9 @@ const md = (value: unknown, max = 140) => text(value, max).replace(/[[\]<>`]/g, 
 
 function money(cents: number | null, currency: unknown): string {
   if (cents === null) return 'amount hidden';
-  const digits = cents % 100 === 0 ? 0 : 2;
   const code = text(currency) || 'USD';
-  try {
-    return new Intl.NumberFormat('en-US', {
-      style: 'currency',
-      currency: code,
-      minimumFractionDigits: digits,
-      maximumFractionDigits: digits,
-    }).format(cents / 100);
-  } catch {
-    return `${(cents / 100).toFixed(digits)} ${code}`;
-  }
+  const formatted = formatCanonicalMoney(cents, code, { trimTrailingZeroDecimals: true });
+  return formatted || `${cents} ${code}`;
 }
 
 /** Sums per currency. Adding EUR to USD would produce a number that means nothing. */

@@ -3889,6 +3889,71 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     response: 'BuyerEffectRetryEnvelope',
     errors: ['400', '403', '404', '409', '422'],
   });
+  route('post', '/v1/ops/delivery-health/quotes/{quoteId}/confirm-sent', {
+    tags: ['System'],
+    summary: 'Confirm an uncertain initial quote proposal delivery as already accepted by the mail provider and transition delivery_status to provider_accepted',
+    params: [{ name: 'quoteId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+    bodySchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['reason'],
+      properties: {
+        provider_message_id: { type: ['string', 'null'], maxLength: 255 },
+        reason: { type: 'string', minLength: 1, maxLength: 1000 },
+      },
+    },
+    responses: {
+      '200': {
+        description: 'Quote delivery confirmed as provider_accepted',
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              required: ['ok', 'already_resolved', 'quote'],
+              properties: {
+                ok: { type: 'boolean' },
+                already_resolved: { type: 'boolean' },
+                quote: { type: 'object', additionalProperties: true },
+              },
+            },
+          },
+        },
+      },
+    },
+    errors: ['400', '403', '404', '409', '422'],
+  });
+  route('post', '/v1/ops/delivery-health/quotes/{quoteId}/release-for-retry', {
+    tags: ['System'],
+    summary: 'Release an uncertain initial quote proposal delivery for explicit retry after operator verifies non-delivery in provider logs',
+    params: [{ name: 'quoteId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+    bodySchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['reason'],
+      properties: {
+        reason: { type: 'string', minLength: 1, maxLength: 1000 },
+      },
+    },
+    responses: {
+      '200': {
+        description: 'Quote delivery released to failed so an explicit retry is permitted',
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              required: ['ok', 'already_resolved', 'quote'],
+              properties: {
+                ok: { type: 'boolean' },
+                already_resolved: { type: 'boolean' },
+                quote: { type: 'object', additionalProperties: true },
+              },
+            },
+          },
+        },
+      },
+    },
+    errors: ['400', '403', '404', '409', '422'],
+  });
 
   // =========================================================================
   // Agents, Governance, Multi-Agent Coordination, Ask & Act, Autopilot

@@ -536,13 +536,16 @@ describe(
       const personId = personRes.json.record.id;
 
       // 1. Create open deal ($1,000 = 100,000 cents) in sales/qualification (2000 bps -> pipeline)
+      const nowDate = new Date();
+      const testQuarter = `${nowDate.getUTCFullYear()}-Q${Math.floor(nowDate.getUTCMonth() / 3) + 1}`;
+      const testCloseDate = nowDate.toISOString().slice(0, 10);
       const created = await api(orgId, 'POST', '/v1/objects/deal/records', {
         title: 'Lifecycle Deal',
         pipeline_slug: 'sales',
         stage_slug: 'qualification',
         amount_cents: 100_000,
         currency: 'USD',
-        close_date: '2026-12-15',
+        close_date: testCloseDate,
         company_id: companyId,
         primary_person_id: personId,
         custom_fields: { external_refs: { hubspot_id: 'hs_deal_fc_1' } },
@@ -574,8 +577,9 @@ describe(
       assert.equal(won.status, 200, JSON.stringify(won.json));
       assert.equal(won.json.record.status, 'won');
       assert.equal(won.json.record.forecast_category, 'closed');
+      assert.ok(won.json.record.won_at, 'winning a deal must populate won_at');
 
-      const fcWon = await revenue.getQuarterlyForecast(ctx, { quarter: '2026-Q4', currency: 'USD' });
+      const fcWon = await revenue.getQuarterlyForecast(ctx, { quarter: testQuarter, currency: 'USD' });
       assert.equal(fcWon.totals.closed_won_cents, 100_000);
       assert.equal(fcWon.totals.weighted_pipeline_cents, 0);
 
@@ -585,11 +589,12 @@ describe(
       });
       assert.equal(reopened.status, 200, JSON.stringify(reopened.json));
       assert.equal(reopened.json.record.status, 'open');
+      assert.equal(reopened.json.record.won_at, null);
       assert.equal(reopened.json.record.probability_bps, 6000);
       assert.equal(reopened.json.record.forecast_category, 'best_case');
       assert.notEqual(reopened.json.record.forecast_category, 'closed');
 
-      const fcReopened = await revenue.getQuarterlyForecast(ctx, { quarter: '2026-Q4', currency: 'USD' });
+      const fcReopened = await revenue.getQuarterlyForecast(ctx, { quarter: testQuarter, currency: 'USD' });
       assert.equal(fcReopened.totals.closed_won_cents, 0);
       assert.equal(fcReopened.totals.weighted_pipeline_cents, 60_000);
 
@@ -604,10 +609,11 @@ describe(
       assert.equal(wonAgain.status, 200, JSON.stringify(wonAgain.json));
       const transferred = await pipelines.transferDealPipeline(ctx, dealId, 'enterprise', 'discovery');
       assert.equal(transferred.deal.status, 'open');
+      assert.equal(transferred.deal.won_at, null);
       assert.equal(transferred.deal.probability_bps, 3000);
       assert.equal(transferred.deal.forecast_category, 'pipeline');
 
-      const fcTransferred = await revenue.getQuarterlyForecast(ctx, { quarter: '2026-Q4', currency: 'USD' });
+      const fcTransferred = await revenue.getQuarterlyForecast(ctx, { quarter: testQuarter, currency: 'USD' });
       assert.equal(fcTransferred.totals.closed_won_cents, 0);
       assert.equal(fcTransferred.totals.weighted_pipeline_cents, 30_000);
 
@@ -662,7 +668,7 @@ describe(
         `UPDATE public.crm_deals SET forecast_category = 'closed' WHERE id = $1::uuid`,
         [dealId],
       );
-      const fcLegacy = await revenue.getQuarterlyForecast(ctx, { quarter: '2026-Q4', currency: 'USD' });
+      const fcLegacy = await revenue.getQuarterlyForecast(ctx, { quarter: testQuarter, currency: 'USD' });
       assert.equal(fcLegacy.totals.closed_won_cents, 0, 'Open deal with stale closed forecast_category must NEVER book won revenue');
       assert.equal(fcLegacy.totals.weighted_pipeline_cents, 85_000);
 

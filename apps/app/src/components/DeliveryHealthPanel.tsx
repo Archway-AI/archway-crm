@@ -13,7 +13,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { Badge, Button, type BadgeTone } from '@archwayai/ui/ui';
-import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { formatCurrencyCents, formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
 
 export interface DeliveryHealthSummaryData {
@@ -22,11 +22,32 @@ export interface DeliveryHealthSummaryData {
   acknowledged_unadvanced_count?: number;
   pending_buyer_effects_count: number;
   dead_letter_buyer_effects_count: number;
+  uncertain_quote_deliveries_count?: number;
   unhealthy_mailboxes_count: number;
   pending_approvals_count: number;
   consent_suppressed_people_count: number;
   consent_stopped_cadences_count: number;
   next_scheduled_cadence_at: string | null;
+}
+
+export interface UncertainQuoteDeliveryItem {
+  quote_id: string;
+  deal_id: string;
+  deal_title: string | null;
+  version_num: number;
+  title: string;
+  status: string;
+  delivery_status: 'delivery_uncertain' | 'queued';
+  recipient_email: string | null;
+  total_cents: number;
+  currency: string;
+  provider: string | null;
+  last_error: string | null;
+  last_attempt_at: string | null;
+  ledger_action_id: string | null;
+  rest_idempotency_key: string | null;
+  updated_at: string;
+  recommended_action: string;
 }
 
 export interface CadenceDispatchItem {
@@ -123,6 +144,7 @@ export interface DeliveryHealthSnapshotData {
   summary: DeliveryHealthSummaryData;
   cadence_dispatches: CadenceDispatchItem[];
   buyer_effects: BuyerEffectItem[];
+  uncertain_quote_deliveries?: UncertainQuoteDeliveryItem[];
   mailboxes: MailboxHealthRow[];
   pending_approvals: PendingApprovalRow[];
   upcoming_cadences: UpcomingCadenceRow[];
@@ -194,12 +216,15 @@ export function formatDeliveryHealthSummary(
   }
   const s = snapshot.summary;
   const acknowledgedUnadvanced = s.acknowledged_unadvanced_count ?? 0;
+  const uncertainQuotes = s.uncertain_quote_deliveries_count ?? 0;
   const unresolvedDispatches =
     s.awaiting_receipt_count + s.unknown_outcome_count + acknowledgedUnadvanced;
-  const outboxIssues = s.pending_buyer_effects_count + s.dead_letter_buyer_effects_count;
+  const outboxIssues =
+    s.pending_buyer_effects_count + s.dead_letter_buyer_effects_count + uncertainQuotes;
   const totalAttentionCount =
     unresolvedDispatches + outboxIssues + s.unhealthy_mailboxes_count + s.pending_approvals_count;
-  const hasCritical = s.unknown_outcome_count > 0 || s.dead_letter_buyer_effects_count > 0;
+  const hasCritical =
+    s.unknown_outcome_count > 0 || s.dead_letter_buyer_effects_count > 0 || uncertainQuotes > 0;
   const hasIssues = totalAttentionCount > 0;
 
   const nextOutreachValue = s.next_scheduled_cadence_at
@@ -235,12 +260,19 @@ export function formatDeliveryHealthSummary(
         label: 'Buyer Effects Outbox',
         value: String(outboxIssues),
         detail:
-          s.dead_letter_buyer_effects_count > 0
-            ? `${s.dead_letter_buyer_effects_count} dead-letter`
-            : s.pending_buyer_effects_count > 0
-              ? `${s.pending_buyer_effects_count} pending/retrying`
-              : undefined,
-        tone: s.dead_letter_buyer_effects_count > 0 ? 'err' : outboxIssues > 0 ? 'warn' : 'ok',
+          uncertainQuotes > 0
+            ? `${uncertainQuotes} uncertain quote send${uncertainQuotes === 1 ? '' : 's'}`
+            : s.dead_letter_buyer_effects_count > 0
+              ? `${s.dead_letter_buyer_effects_count} dead-letter`
+              : s.pending_buyer_effects_count > 0
+                ? `${s.pending_buyer_effects_count} pending/retrying`
+                : undefined,
+        tone:
+          s.dead_letter_buyer_effects_count > 0 || uncertainQuotes > 0
+            ? 'err'
+            : outboxIssues > 0
+              ? 'warn'
+              : 'ok',
       },
       {
         id: 'mailboxes',
@@ -295,6 +327,8 @@ export function DeliveryHealthPanel({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [receiptInputs, setReceiptInputs] = useState<Record<string, string>>({});
   const [buyerReceiptInputs, setBuyerReceiptInputs] = useState<Record<string, string>>({});
+  const [quoteReceiptInputs, setQuoteReceiptInputs] = useState<Record<string, string>>({});
+  const [quoteReasonInputs, setQuoteReasonInputs] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
   const requestRef = useRef<AbortController | null>(null);
   const initialRef = useRef(initialSnapshot);
@@ -491,7 +525,64 @@ export function DeliveryHealthPanel({
     }
   };
 
+  const handleReconcileQuoteDelivery = async (
+    item: UncertainQuoteDeliveryItem,
+    action: 'confirm-sent' | 'release-for-retry',
+  ) => {
+    const key = `quote:${item.quote_id}`;
+    const reason =
+      quoteReasonInputs[item.quote_id]?.trim() ||
+      (action === 'confirm-sent'
+        ? 'Verified delivery in mail provider logs'
+        : 'Verified non-delivery in mail provider logs');
+    setBusyKey(key);
+    setFeedback(null);
+    try {
+      const providerMessageId = quoteReceiptInputs[item.quote_id]?.trim();
+      const res = await fetch(
+        `/api/crm/ops/delivery-health/quotes/${encodeURIComponent(item.quote_id)}/${action}`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(
+            action === 'confirm-sent'
+              ? { reason, ...(providerMessageId ? { provider_message_id: providerMessageId } : {}) }
+              : { reason },
+          ),
+        },
+      );
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        already_resolved?: boolean;
+        error?: { message?: string };
+      };
+      if (!res.ok || !json.ok) {
+        setFeedback({
+          tone: 'err',
+          text: json.error?.message ?? 'Could not reconcile quote proposal delivery.',
+        });
+        return;
+      }
+      setFeedback({
+        tone: 'ok',
+        text:
+          action === 'confirm-sent'
+            ? `Confirmed Quote v${item.version_num} as sent without re-sending email.`
+            : `Released Quote v${item.version_num} for explicit retry after verified non-delivery.`,
+      });
+      await load();
+    } catch {
+      setFeedback({
+        tone: 'err',
+        text: 'Could not reach CRM API to reconcile quote proposal delivery.',
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const summary = formatDeliveryHealthSummary(snapshot);
+  const uncertainQuotes = snapshot?.uncertain_quote_deliveries ?? [];
   const unhealthyMailboxes = (snapshot?.mailboxes ?? []).filter((m) => !m.healthy);
 
   return (
@@ -885,6 +976,120 @@ export function DeliveryHealthPanel({
                               </Button>
                             </div>
                           )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {uncertainQuotes.length > 0 && (
+                  <div style={{ display: 'grid', gap: '0.5rem' }}>
+                    <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>
+                      Uncertain Quote Proposal Deliveries ({uncertainQuotes.length})
+                    </h3>
+                    {uncertainQuotes.map((item) => {
+                      const isBusy = busyKey === `quote:${item.quote_id}`;
+                      return (
+                        <div
+                          key={item.quote_id}
+                          style={{
+                            display: 'grid',
+                            gap: '0.375rem',
+                            padding: '0.75rem',
+                            borderRadius: '0.5rem',
+                            border: '1px solid var(--ds-line)',
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexWrap: 'wrap',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: '0.5rem',
+                            }}
+                          >
+                            <div>
+                              <strong>
+                                Quote v{item.version_num}: {item.title}
+                              </strong>{' '}
+                              <span className="crm-dim" style={{ fontSize: '0.8125rem' }}>
+                                · {formatCurrencyCents(item.total_cents, item.currency, true)}
+                                {item.recipient_email ? ` · ${item.recipient_email}` : ''}
+                                {item.provider ? ` · ${item.provider}` : ''}
+                              </span>
+                            </div>
+                            <Badge tone="err">
+                              {item.delivery_status === 'delivery_uncertain'
+                                ? 'Delivery uncertain'
+                                : 'Queued (stale)'}
+                            </Badge>
+                          </div>
+                          {item.last_error && (
+                            <p
+                              className="crm-muted"
+                              style={{ margin: 0, fontSize: '0.8125rem', overflowWrap: 'anywhere' }}
+                            >
+                              Last error: {item.last_error}
+                            </p>
+                          )}
+                          <p className="crm-dim" style={{ margin: 0, fontSize: '0.75rem' }}>
+                            {item.recommended_action}
+                          </p>
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexWrap: 'wrap',
+                              alignItems: 'center',
+                              gap: '0.5rem',
+                              marginTop: '0.25rem',
+                            }}
+                          >
+                            <input
+                              type="text"
+                              className="crm-input"
+                              style={{ flex: '1 1 12rem', minWidth: '9rem' }}
+                              aria-label={`Provider message ID for quote ${item.quote_id}`}
+                              placeholder="Optional SES / provider message ID"
+                              value={quoteReceiptInputs[item.quote_id] ?? ''}
+                              disabled={isBusy}
+                              onChange={(e) =>
+                                setQuoteReceiptInputs((prev) => ({
+                                  ...prev,
+                                  [item.quote_id]: e.target.value,
+                                }))
+                              }
+                            />
+                            <input
+                              type="text"
+                              className="crm-input"
+                              style={{ flex: '1 1 14rem', minWidth: '10rem' }}
+                              aria-label={`Reconciliation reason for quote ${item.quote_id}`}
+                              placeholder="Audit reason (verified in provider logs)"
+                              value={quoteReasonInputs[item.quote_id] ?? ''}
+                              disabled={isBusy}
+                              onChange={(e) =>
+                                setQuoteReasonInputs((prev) => ({
+                                  ...prev,
+                                  [item.quote_id]: e.target.value,
+                                }))
+                              }
+                            />
+                            <Button
+                              variant="ink"
+                              disabled={isBusy}
+                              onClick={() => void handleReconcileQuoteDelivery(item, 'confirm-sent')}
+                            >
+                              Confirm sent
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              disabled={isBusy}
+                              onClick={() => void handleReconcileQuoteDelivery(item, 'release-for-retry')}
+                            >
+                              <RotateCcw size={13} aria-hidden="true" /> Release for retry
+                            </Button>
+                          </div>
                         </div>
                       );
                     })}

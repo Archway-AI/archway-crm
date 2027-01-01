@@ -1,6 +1,12 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Pool } from 'pg';
-import { convertMinorUnitsWithFxMicros, formatCanonicalMoney } from '@archwayai/crm-contracts';
+import {
+  calculateQuotePricing,
+  convertMinorUnitsWithFxMicros,
+  formatCanonicalMoney,
+  QuotePricingError,
+  type QuotePricingMetadata,
+} from '@archwayai/crm-contracts';
 import { deriveCanonicalForecastCategory } from './deal-stage.js';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
@@ -84,10 +90,14 @@ export interface PricedQuoteLine {
   quantity: number;
   source_currency: string;
   target_currency: string;
+  source_unit_price_cents: number;
   unit_price_cents: number;
   volume_discount_bps: number;
+  book_discount_bps: number;
+  extra_discount_bps: number;
   effective_discount_bps: number;
   line_subtotal_cents: number;
+  line_discount_cents: number;
   line_total_cents: number;
   billing_interval: string;
 }
@@ -160,106 +170,29 @@ export function computeCpqQuotePricing(
   targetCurrency: string,
 ): {
   currency: string;
+  currency_exponent: 0 | 2 | 3;
   price_book_slug: string | null;
   line_items: PricedQuoteLine[];
   subtotal_cents: number;
   discount_savings_cents: number;
   total_cents: number;
   missing_fx_pairs: string[];
+  metadata: QuotePricingMetadata;
 } {
-  const bookEntries = new Map<string, PriceBookEntry>();
-  if (priceBook) {
-    for (const entry of priceBook.entries_json ?? []) {
-      bookEntries.set(entry.sku, entry);
-    }
-  }
-
-  const lineItems: PricedQuoteLine[] = [];
-  let subtotalCents = 0;
-  let totalCents = 0;
-
-  for (const req of items) {
-    if (!Number.isSafeInteger(req.quantity) || req.quantity < 1) {
-      throw new CrmDomainError(422, 'INVALID_QUANTITY', `Quantity for SKU '${req.sku}' must be a positive integer`);
-    }
-    const extraRaw = req.extra_discount_bps ?? 0;
-    if (!Number.isSafeInteger(extraRaw) || extraRaw < 0 || extraRaw > 10000) {
-      throw new CrmDomainError(422, 'INVALID_DISCOUNT', `Extra discount for SKU '${req.sku}' must be 0..10000 bps`);
-    }
-    const product = productsBySku.get(req.sku);
-    if (!product) {
-      throw new CrmDomainError(404, 'SKU_NOT_FOUND', `Product SKU '${req.sku}' not found in catalog`);
-    }
-    const bookEntry = bookEntries.get(req.sku);
-    const sourceCurrency = bookEntry && priceBook ? priceBook.currency : product.currency;
-    const baseUnitPrice = bookEntry ? Number(bookEntry.unit_price_cents) : Number(product.default_unit_price_cents);
-
-    const tiers = Array.isArray(product.volume_tiers_json) ? product.volume_tiers_json : [];
-    let volumeDiscountBps = 0;
-    for (const tier of tiers) {
-      if (req.quantity >= Number(tier.min_qty) && Number(tier.discount_bps) > volumeDiscountBps) {
-        volumeDiscountBps = Number(tier.discount_bps);
-      }
-    }
-
-    const bookDiscountBps = bookEntry?.discount_bps !== undefined
-      ? Number(bookEntry.discount_bps)
-      : Number(priceBook?.default_discount_bps ?? 0);
-    const effectiveDiscountBps = Math.min(10000, Math.max(0, bookDiscountBps + volumeDiscountBps + extraRaw));
-
-    const sourceLineSub = Number(BigInt(baseUnitPrice) * BigInt(req.quantity));
-    const sourceLineTot = Number(
-      (BigInt(baseUnitPrice) * BigInt(req.quantity) * BigInt(10000 - effectiveDiscountBps) + 5000n) / 10000n,
-    );
-    const unitFx = convertCurrencyCents(baseUnitPrice, sourceCurrency, targetCurrency, fxRatesMicros);
-    const subFx = convertCurrencyCents(sourceLineSub, sourceCurrency, targetCurrency, fxRatesMicros);
-    const totFx = convertCurrencyCents(sourceLineTot, sourceCurrency, targetCurrency, fxRatesMicros);
-    if (!unitFx.ok || !subFx.ok || !totFx.ok) {
-      const missingPair = !subFx.ok
-        ? subFx.missingPair
-        : !unitFx.ok
-          ? unitFx.missingPair
-          : !totFx.ok
-            ? totFx.missingPair
-            : `${sourceCurrency}->${targetCurrency}`;
-      throw new CrmDomainError(
-        422,
-        'MISSING_FX_RATE',
-        `No FX rate configured for '${missingPair}'. Upsert rate via PUT /v1/fx-rates first.`,
-      );
-    }
-
-    const unitTarget = unitFx.convertedCents;
-    const lineSub = subFx.convertedCents;
-    const lineTot = totFx.convertedCents;
-
-    subtotalCents += lineSub;
-    totalCents += lineTot;
-
-    lineItems.push({
-      sku: product.sku,
-      name: product.name,
-      quantity: req.quantity,
-      source_currency: sourceCurrency,
-      target_currency: targetCurrency,
-      unit_price_cents: unitTarget,
-      volume_discount_bps: volumeDiscountBps,
-      effective_discount_bps: effectiveDiscountBps,
-      line_subtotal_cents: lineSub,
-      line_total_cents: lineTot,
-      billing_interval: product.billing_interval,
+  try {
+    return calculateQuotePricing({
+      targetCurrency,
+      items,
+      productsBySku,
+      priceBook,
+      fxRatesMicros,
     });
+  } catch (err) {
+    if (err instanceof QuotePricingError) {
+      throw new CrmDomainError(err.status, err.code, err.message, err.details);
+    }
+    throw err;
   }
-
-  return {
-    currency: targetCurrency,
-    price_book_slug: priceBook?.slug ?? null,
-    line_items: lineItems,
-    subtotal_cents: subtotalCents,
-    discount_savings_cents: Math.max(0, subtotalCents - totalCents),
-    total_cents: totalCents,
-    missing_fx_pairs: [],
-  };
 }
 
 export class CrmRevenueRepository {
@@ -359,6 +292,7 @@ export class CrmRevenueRepository {
           probability_bps: string | number;
           currency: string;
           close_date: string | null;
+          won_at: string | null;
           updated_at: string;
         }>;
         quotas: Array<{
@@ -379,7 +313,7 @@ export class CrmRevenueRepository {
            SELECT jsonb_agg(jsonb_build_object(
              'id', id, 'title', title, 'owner_id', owner_id, 'status', status, 'stage_slug', stage_slug,
              'forecast_category', forecast_category, 'amount_cents', amount_cents, 'probability_bps', probability_bps,
-             'currency', currency, 'close_date', close_date::text, 'updated_at', updated_at::text
+             'currency', currency, 'close_date', close_date::text, 'won_at', won_at::text, 'updated_at', updated_at::text
            ))
            FROM public.crm_deals
            WHERE archived_at IS NULL
@@ -407,6 +341,7 @@ export class CrmRevenueRepository {
     const missingFxPairs = new Set<string>();
     const totals = {
       closed_won_cents: 0,
+      unattributed_won_cents: 0,
       commit_cents: 0,
       best_case_cents: 0,
       pipeline_cents: 0,
@@ -472,9 +407,37 @@ export class CrmRevenueRepository {
     for (const deal of deals) {
       const outcome = forecastOutcome(deal);
       if (outcome === 'lost') continue;
-      const effDate = deal.close_date ?? (deal.status === 'won' ? deal.updated_at.slice(0, 10) : null);
-      const inQuarter = effDate ? effDate >= range.start && effDate <= range.end : isCurrentQuarter;
-      if (!inQuarter) continue;
+
+      if (outcome === 'won') {
+        const wonDate =
+          typeof deal.won_at === 'string' && deal.won_at.trim().length >= 10
+            ? deal.won_at.trim().slice(0, 10)
+            : typeof deal.close_date === 'string' && deal.close_date.trim().length >= 10
+              ? deal.close_date.trim().slice(0, 10)
+              : null;
+        if (!wonDate) {
+          const fxUnattr = convertCurrencyCents(
+            Number(deal.amount_cents ?? 0),
+            deal.currency ?? 'USD',
+            baseCurrency,
+            fxMap,
+          );
+          if (!fxUnattr.ok) {
+            missingFxPairs.add(fxUnattr.missingPair);
+          } else {
+            totals.unattributed_won_cents += fxUnattr.convertedCents;
+          }
+          continue;
+        }
+        if (wonDate < range.start || wonDate > range.end) continue;
+      } else {
+        const effDate =
+          typeof deal.close_date === 'string' && deal.close_date.trim().length >= 10
+            ? deal.close_date.trim().slice(0, 10)
+            : null;
+        const inQuarter = effDate ? effDate >= range.start && effDate <= range.end : isCurrentQuarter;
+        if (!inQuarter) continue;
+      }
 
       const fx = convertCurrencyCents(Number(deal.amount_cents ?? 0), deal.currency ?? 'USD', baseCurrency, fxMap);
       if (!fx.ok) {
@@ -541,6 +504,7 @@ export class CrmRevenueRepository {
           totals.quota_cents > 0 ? Math.round((totals.manager_commit_cents * 10000) / totals.quota_cents) : null,
       },
       reps: repList,
+      unattributedWonCents: totals.unattributed_won_cents,
       missing_fx_pairs: Array.from(missingFxPairs),
     };
   }

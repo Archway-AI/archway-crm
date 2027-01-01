@@ -1,4 +1,4 @@
-import type { QueueAgentProposalRequest } from '@archwayai/crm-contracts';
+import { formatCanonicalMoney, type QueueAgentProposalRequest } from '@archwayai/crm-contracts';
 import { CrmDomainError, type ActorContext } from '@archwayai/crm-db';
 import type { CrmWorkerDeps } from './index.js';
 
@@ -102,7 +102,7 @@ const oneLine = (text: string, maxLength: number) => cleanGeneratedCopy(text.rep
 const formatPct = (bps: number) => `${bps / 100}%`;
 
 const formatMoney = (cents: number, currency: string) =>
-  new Intl.NumberFormat('en-US', { style: 'currency', currency }).format(cents / 100);
+  formatCanonicalMoney(cents, currency);
 
 function assertDiscountBps(name: string, value: number): void {
   if (!Number.isFinite(value) || value < 0 || value > 10_000) {

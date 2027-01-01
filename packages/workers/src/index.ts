@@ -1,5 +1,5 @@
 import { prepareMailboxMessage, processInboundReplyIntent } from './reply-intent.js';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { parseCsvRecords } from '@archwayai/crm-contracts';
 import { sha256Hex } from '@archwayai/crm-contracts/server';
 import {
@@ -18,6 +18,7 @@ import {
   LEGACY_CUSTOM_FIELD_EMAIL_KEYS,
   openSequenceRuns,
   reserveMailboxDailySendSlotOnClient,
+  summarizeImportReconciliation,
   withOrgReadQuery,
   withOrgTx,
   withOrgWriteQuery,
@@ -25,6 +26,7 @@ import {
   type BulkIngestRowDisposition,
   type ImportManifestRowInput,
   type ImportReconciliationSummary,
+  type IngestedInbound,
 } from '@archwayai/crm-db';
 import {
   applyPrivacyTier,
@@ -396,7 +398,7 @@ export async function runOrgMailboxSyncSweep(
     provider: RepMailboxProvider,
     tier: MailboxPrivacyTier,
     rawMessages: SyncedEmailMessage[],
-    inboundMap: Map<string, { personId: string | null; withdrawal?: { personUpdated: boolean; stoppedCadenceIds: string[] } }> | undefined,
+    inboundMap: Map<string, IngestedInbound> | undefined,
   ) => {
     if (!inboundMap || inboundMap.size === 0) return;
     let ordinary = 0;
@@ -404,7 +406,7 @@ export async function runOrgMailboxSyncSweep(
       const event = inboundMap.get(msg.externalMessageId);
       if (!event || msg.direction !== 'inbound' || !(msg.bodyText || msg.subject)) continue;
       inboundMap.delete(msg.externalMessageId);
-      const deterministicOnly = !event.withdrawal && ++ordinary > 10;
+      const deterministicOnly = !event.withdrawal && !event.addressSuppressed && ++ordinary > 10;
       try {
         const classified = await processInboundReplyIntent(
           replyDeps,
@@ -1689,78 +1691,12 @@ export interface ChunkedCsvIngestErrorEntry {
   message: string;
 }
 
-function summarizeImportReconciliation(
-  totalSourceRows: number,
-  rows: ReadonlyArray<{ disposition: string }>,
-): ImportReconciliationSummary {
-  const counts: ImportReconciliationSummary = {
-    total_source_rows: totalSourceRows,
-    created: 0,
-    updated: 0,
-    matched_unchanged: 0,
-    consolidated_duplicate: 0,
-    rejected: 0,
-    skipped: 0,
-    unconfirmed: 0,
-    balanced: false,
-  };
-  for (const r of rows) {
-    switch (r.disposition) {
-      case 'created':
-        counts.created += 1;
-        break;
-      case 'updated':
-        counts.updated += 1;
-        break;
-      case 'matched_unchanged':
-        counts.matched_unchanged += 1;
-        break;
-      case 'consolidated_duplicate':
-        counts.consolidated_duplicate += 1;
-        break;
-      case 'rejected':
-        counts.rejected += 1;
-        break;
-      case 'skipped':
-        counts.skipped += 1;
-        break;
-      case 'unconfirmed':
-        counts.unconfirmed += 1;
-        break;
-      default:
-        counts.rejected += 1;
-        break;
-    }
-  }
-  const accounted =
-    counts.created +
-    counts.updated +
-    counts.matched_unchanged +
-    counts.consolidated_duplicate +
-    counts.rejected +
-    counts.skipped +
-    counts.unconfirmed;
-  if (accounted < totalSourceRows) {
-    counts.unconfirmed += totalSourceRows - accounted;
-  }
-  const finalAccounted =
-    counts.created +
-    counts.updated +
-    counts.matched_unchanged +
-    counts.consolidated_duplicate +
-    counts.rejected +
-    counts.skipped +
-    counts.unconfirmed;
-  counts.balanced = finalAccounted === totalSourceRows;
-  return counts;
-}
-
 /**
- * 4. Chunked Durable CSV Bulk Ingest Workflow with Resumable Manifest & Untruncated Reconciliation:
+ * 4. Chunked Durable CSV Bulk Ingest Workflow with Atomic Per-Chunk Receipts & Honest Reconciliation:
  * Processes large CSV imports in bounded transactional chunks (default 250 rows/chunk),
- * tracks committed chunks durably in `crm_import_manifests` / `crm_import_manifest_rows` so
- * interrupted create-only imports resume with zero duplicates, and builds a complete
- * RFC-4180 downloadable error report CSV without any 100-row truncation cap.
+ * commits each chunk atomically with `crm_import_manifest_chunks` + `crm_import_manifest_rows`
+ * + manifest progress so interrupted or concurrent imports never duplicate or leave phantom writes,
+ * and never reports `status = 'completed'` or `balanced = true` while `unconfirmed > 0`.
  */
 export async function runChunkedCsvIngest(
   deps: CrmWorkerDeps,
@@ -1776,9 +1712,11 @@ export async function runChunkedCsvIngest(
     resume?: boolean;
     mapping?: Record<string, string>;
     restIdempotencyKey?: string | null;
+    onChunkAfterRowRecordingTx?: (chunkIndex: number) => ((client: PoolClient) => Promise<void>) | undefined;
   },
 ): Promise<{
   manifestId: string | null;
+  status: 'completed' | 'partial' | 'failed';
   fileSha256: string;
   resumed: boolean;
   resumedChunks: number;
@@ -1914,85 +1852,129 @@ export async function runChunkedCsvIngest(
 
     const indexedSlice = validIndexedRows.slice(offset, offset + chunkSize);
     const slice = indexedSlice.map((entry) => entry.row);
+    const canExecuteAtomically =
+      canUseManifest &&
+      Boolean(manifestId) &&
+      typeof deps.repo.executeImportManifestChunk === 'function';
+
     try {
-      const job = await deps.repo.createBulkIngestJob(ctx, input.objectSlug, input.uniqueField, slice);
-      chunksProcessed += 1;
-      jobIds.push(String(job.id));
-
-      const chunkRows: ImportManifestRowInput[] = [];
-      const rawDispositions = Array.isArray((job as { rowDispositions?: unknown }).rowDispositions)
-        ? ((job as { rowDispositions: BulkIngestRowDisposition[] }).rowDispositions)
-        : null;
-
-      if (rawDispositions && rawDispositions.length > 0) {
-        for (const disp of rawDispositions) {
-          const entry = indexedSlice[disp.rowIndex];
-          const sourceRowNumber = entry ? entry.sourceRowNumber : offset + disp.rowIndex + 1;
-          const rowRec: ImportManifestRowInput = {
-            sourceRowNumber,
-            chunkIndex,
-            disposition: disp.disposition,
-            recordId: disp.recordId ?? null,
-            uniqueValue: disp.uniqueValue ?? String(slice[disp.rowIndex]?.[input.uniqueField] ?? ''),
-            errorCode: disp.errorCode ?? null,
-            errorMessage: disp.errorMessage ?? null,
-          };
-          chunkRows.push(rowRec);
-          inMemoryRows.set(sourceRowNumber, rowRec);
+      if (canExecuteAtomically && manifestId) {
+        const chunkOut = await deps.repo.executeImportManifestChunk(ctx, {
+          manifestId,
+          chunkIndex,
+          rowStart: offset,
+          totalSourceRows,
+          totalChunks,
+          objectSlug: input.objectSlug,
+          uniqueField: input.uniqueField,
+          indexedRows: indexedSlice,
+          onAfterRowRecordingTx: input.onChunkAfterRowRecordingTx?.(chunkIndex),
+        });
+        committedChunks.clear();
+        for (const idx of chunkOut.committedChunks) {
+          committedChunks.add(idx);
+        }
+        if (chunkOut.alreadyCommitted) {
+          resumedChunks += 1;
+        } else {
+          chunksProcessed += 1;
+          if (chunkOut.jobId) jobIds.push(chunkOut.jobId);
+          for (const rowRec of chunkOut.rows) {
+            inMemoryRows.set(rowRec.sourceRowNumber, rowRec);
+          }
         }
       } else {
-        // Fallback for unit-test mock repositories that omit `rowDispositions`
-        const errs = (job.error_summary_json as Array<{ rowIndex: number; code?: string; message: string }>) ?? [];
-        const errBySliceIdx = new Map<number, { code?: string; message: string }>();
-        for (const e of errs) {
-          errBySliceIdx.set(e.rowIndex, { code: e.code, message: e.message });
-        }
-        for (let j = 0; j < indexedSlice.length; j++) {
-          const entry = indexedSlice[j]!;
-          const err = errBySliceIdx.get(j);
-          const uniqueValue = String(entry.row[input.uniqueField] ?? '');
-          const rowRec: ImportManifestRowInput = err
-            ? {
-                sourceRowNumber: entry.sourceRowNumber,
-                chunkIndex,
-                disposition: 'rejected',
-                uniqueValue,
-                errorCode: err.code ?? 'INGEST_ERROR',
-                errorMessage: err.message,
-              }
-            : {
-                sourceRowNumber: entry.sourceRowNumber,
-                chunkIndex,
-                disposition: 'created',
-                uniqueValue,
-              };
-          chunkRows.push(rowRec);
-          inMemoryRows.set(entry.sourceRowNumber, rowRec);
-        }
-      }
+        const job = await deps.repo.createBulkIngestJob(ctx, input.objectSlug, input.uniqueField, slice);
+        chunksProcessed += 1;
+        jobIds.push(String(job.id));
 
-      committedChunks.add(chunkIndex);
-      if (canUseManifest && manifestId) {
-        await deps.repo.recordImportManifestRows(ctx, manifestId, chunkRows);
-        const partialReconciliation = summarizeImportReconciliation(totalSourceRows, [...inMemoryRows.values()]);
-        await deps.repo.updateImportManifestProgress(ctx, manifestId, {
-          committedChunks: [...committedChunks],
-          reconciliation: partialReconciliation,
-          status: committedChunks.size >= totalChunks ? 'completed' : 'running',
-        });
+        const chunkRows: ImportManifestRowInput[] = [];
+        const rawDispositions = Array.isArray((job as { rowDispositions?: unknown }).rowDispositions)
+          ? ((job as { rowDispositions: BulkIngestRowDisposition[] }).rowDispositions)
+          : null;
+
+        if (rawDispositions && rawDispositions.length > 0) {
+          for (const disp of rawDispositions) {
+            const entry = indexedSlice[disp.rowIndex];
+            const sourceRowNumber = entry ? entry.sourceRowNumber : offset + disp.rowIndex + 1;
+            const rowRec: ImportManifestRowInput = {
+              sourceRowNumber,
+              chunkIndex,
+              disposition: disp.disposition,
+              recordId: disp.recordId ?? null,
+              uniqueValue: disp.uniqueValue ?? String(slice[disp.rowIndex]?.[input.uniqueField] ?? ''),
+              errorCode: disp.errorCode ?? null,
+              errorMessage: disp.errorMessage ?? null,
+            };
+            chunkRows.push(rowRec);
+            inMemoryRows.set(sourceRowNumber, rowRec);
+          }
+        } else {
+          // Fallback for unit-test mock repositories that omit `rowDispositions`
+          const errs = (job.error_summary_json as Array<{ rowIndex: number; code?: string; message: string }>) ?? [];
+          const errBySliceIdx = new Map<number, { code?: string; message: string }>();
+          for (const e of errs) {
+            errBySliceIdx.set(e.rowIndex, { code: e.code, message: e.message });
+          }
+          for (let j = 0; j < indexedSlice.length; j++) {
+            const entry = indexedSlice[j]!;
+            const err = errBySliceIdx.get(j);
+            const uniqueValue = String(entry.row[input.uniqueField] ?? '');
+            const rowRec: ImportManifestRowInput = err
+              ? {
+                  sourceRowNumber: entry.sourceRowNumber,
+                  chunkIndex,
+                  disposition: 'rejected',
+                  uniqueValue,
+                  errorCode: err.code ?? 'INGEST_ERROR',
+                  errorMessage: err.message,
+                }
+              : {
+                  sourceRowNumber: entry.sourceRowNumber,
+                  chunkIndex,
+                  disposition: 'created',
+                  uniqueValue,
+                };
+            chunkRows.push(rowRec);
+            inMemoryRows.set(entry.sourceRowNumber, rowRec);
+          }
+        }
+
+        if (canUseManifest && manifestId) {
+          await deps.repo.recordImportManifestRows(ctx, manifestId, chunkRows);
+          committedChunks.add(chunkIndex);
+          const partialReconciliation = summarizeImportReconciliation(totalSourceRows, [...inMemoryRows.values()]);
+          const isComplete =
+            partialReconciliation.balanced &&
+            partialReconciliation.unconfirmed === 0 &&
+            committedChunks.size >= totalChunks;
+          await deps.repo.updateImportManifestProgress(ctx, manifestId, {
+            committedChunks: [...committedChunks],
+            reconciliation: partialReconciliation,
+            status: isComplete ? 'completed' : 'running',
+          });
+        } else {
+          committedChunks.add(chunkIndex);
+        }
       }
     } catch (err) {
       if (canUseManifest && manifestId) {
         const snapshot = await deps.repo.getImportManifest(ctx, manifestId).catch(() => null);
+        const committedFromDb =
+          snapshot && Array.isArray((snapshot as { chunks?: Array<{ status: string; chunk_index: number }> }).chunks)
+            ? (snapshot as { chunks: Array<{ status: string; chunk_index: number }> }).chunks
+                .filter((ch) => ch.status === 'committed')
+                .map((ch) => Number(ch.chunk_index))
+            : [...committedChunks];
         const partialRec = summarizeImportReconciliation(
           totalSourceRows,
           snapshot ? snapshot.rows : [...inMemoryRows.values()],
         );
         await deps.repo
           .updateImportManifestProgress(ctx, manifestId, {
-            committedChunks: [...committedChunks],
+            committedChunks: committedFromDb,
             reconciliation: partialRec,
-            status: committedChunks.size > 0 ? 'partial' : 'failed',
+            status: committedFromDb.length > 0 ? 'partial' : 'failed',
           })
           .catch(() => {});
       }
@@ -2010,6 +1992,15 @@ export async function runChunkedCsvIngest(
 
   if (canUseManifest && manifestId) {
     const stored = await deps.repo.getImportManifest(ctx, manifestId);
+    if (Array.isArray((stored as { chunks?: Array<{ status: string; chunk_index: number }> }).chunks)) {
+      const dbCommitted = (stored as { chunks: Array<{ status: string; chunk_index: number }> }).chunks
+        .filter((ch) => ch.status === 'committed')
+        .map((ch) => Number(ch.chunk_index));
+      if (dbCommitted.length > 0 || committedChunks.size === 0) {
+        committedChunks.clear();
+        for (const idx of dbCommitted) committedChunks.add(idx);
+      }
+    }
     finalRows = stored.rows.map((r) => ({
       sourceRowNumber: r.source_row_number,
       disposition: r.disposition,
@@ -2030,12 +2021,18 @@ export async function runChunkedCsvIngest(
   }
 
   const reconciliation = summarizeImportReconciliation(totalSourceRows, finalRows);
+  const allChunksCommitted = totalChunks === 0 || committedChunks.size >= totalChunks;
+  const finalStatus: 'completed' | 'partial' | 'failed' =
+    allChunksCommitted && reconciliation.balanced && reconciliation.unconfirmed === 0
+      ? 'completed'
+      : committedChunks.size > 0 || finalRows.length > 0
+        ? 'partial'
+        : 'failed';
   if (canUseManifest && manifestId) {
-    const allChunksCommitted = totalChunks === 0 || committedChunks.size >= totalChunks;
     await deps.repo.updateImportManifestProgress(ctx, manifestId, {
       committedChunks: [...committedChunks],
       reconciliation,
-      status: allChunksCommitted ? 'completed' : 'partial',
+      status: finalStatus,
     });
   }
 
@@ -2063,6 +2060,7 @@ export async function runChunkedCsvIngest(
 
   return {
     manifestId,
+    status: finalStatus,
     fileSha256,
     resumed,
     resumedChunks,

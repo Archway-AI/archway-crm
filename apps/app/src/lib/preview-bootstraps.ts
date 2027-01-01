@@ -13,6 +13,7 @@ export function getPreviewDeliveryHealthSnapshot() {
       acknowledged_unadvanced_count: 0,
       pending_buyer_effects_count: 0,
       dead_letter_buyer_effects_count: 0,
+      uncertain_quote_deliveries_count: 0,
       unhealthy_mailboxes_count: 0,
       pending_approvals_count: 0,
       consent_suppressed_people_count: 0,
@@ -21,6 +22,7 @@ export function getPreviewDeliveryHealthSnapshot() {
     },
     cadence_dispatches: [],
     buyer_effects: [],
+    uncertain_quote_deliveries: [],
     mailboxes: [
       {
         id: '01890000-0000-7000-8000-000000000901',

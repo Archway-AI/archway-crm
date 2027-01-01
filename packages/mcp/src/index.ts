@@ -3414,10 +3414,28 @@ export async function deliverQuoteProposalEmail(
   });
 
   const attemptedAt = new Date().toISOString();
+  const priorDeliveryStatus = String(quote.delivery_status ?? '');
+  if (priorDeliveryStatus === 'delivery_uncertain' || priorDeliveryStatus === 'queued') {
+    throw new CrmDomainError(
+      409,
+      'QUOTE_DELIVERY_UNCERTAIN',
+      `Quote '${quoteId}' already has an in-flight or uncertain email dispatch (${priorDeliveryStatus}). Reconcile delivery status in Delivery Health before retrying.`,
+      {
+        quote_id: quoteId,
+        delivery_status: priorDeliveryStatus,
+        reconciliation_required: true,
+      },
+    );
+  }
   if (typeof runtime.repo.reserveQuoteIssueDispatch === 'function') {
     await runtime.repo.reserveQuoteIssueDispatch(ctx, quoteId, {
       ledgerActionId: opts.ledgerActionId,
       restIdempotencyKey: opts.restIdempotencyKey ?? null,
+      provider: runtime.mail.provider ?? 'unknown',
+      recipientEmail,
+      buyerRoomUrl: links.buyerRoomUrl,
+      pdfUrl: links.pdfUrl,
+      attemptedAt,
     });
   }
   let sent;
@@ -3436,12 +3454,17 @@ export async function deliverQuoteProposalEmail(
     });
   } catch (err) {
     if (typeof runtime.repo.recordQuoteDeliveryAttempt === 'function') {
+      const { classifyMailSendError, transportSupportsProviderIdempotency } = await import('@archwayai/crm-mail');
+      const supportsIdem = transportSupportsProviderIdempotency(runtime.mail);
+      const classified = classifyMailSendError(err);
+      const nextDeliveryStatus =
+        !supportsIdem && !classified.definitePreSendFailure ? 'delivery_uncertain' : 'failed';
       await runtime.repo
         .recordQuoteDeliveryAttempt(ctx, quoteId, {
           attempted_at: attemptedAt,
           provider: runtime.mail.provider ?? 'unknown',
           message_id: null,
-          delivery_status: 'failed',
+          delivery_status: nextDeliveryStatus,
           recipient_email: recipientEmail,
           buyer_room_url: links.buyerRoomUrl,
           pdf_url: links.pdfUrl,

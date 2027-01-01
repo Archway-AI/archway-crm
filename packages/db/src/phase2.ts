@@ -1,12 +1,14 @@
 import { withdrawConsent } from './withdraw-consent.js';
 import type { Pool, PoolClient } from 'pg';
-import { normalizeDomain, normalizeEmail } from '@archwayai/crm-contracts';
+import { formatCanonicalMoney, normalizeDomain, normalizeEmail } from '@archwayai/crm-contracts';
 import { initKernel } from '@archwayai/crm-kernel-wasm';
 import { enqueueBuyerEffectTx } from './buyer-outbox.js';
 import { withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import {
   buildLegacyCustomFieldsEmailMatchSql,
   LEGACY_CUSTOM_FIELD_EMAIL_KEYS,
+  recordEmailSuppressionsTx,
+  resolvePeopleByEmailIdentitiesTx,
 } from './suppressions.js';
 import {
   CrmDomainError,
@@ -55,6 +57,10 @@ export interface OriginBucketSourceData {
 
 export interface IngestedInbound {
   personId: string | null;
+  identityResolution?: 'resolved' | 'ambiguous' | 'unresolved';
+  ambiguousPersonIds?: string[];
+  addressSuppressed?: boolean;
+  ambiguousProposalId?: string | null;
   withdrawal?: Awaited<ReturnType<typeof withdrawConsent>>;
 }
 
@@ -130,11 +136,52 @@ export async function acceptPublicQuoteOnClient(
     `UPDATE public.crm_quotes
      SET status = 'accepted', signed_at = now(), updated_at = now()
      WHERE id = $1
+       AND status = 'sent'
      RETURNING *`,
     [quoteId],
   );
-  const quote = qRes.rows[0]!;
+  const quote = qRes.rows[0];
+  if (!quote) {
+    throw new CrmDomainError(
+      409,
+      'QUOTE_ALREADY_TERMINAL',
+      `Quote '${quoteId}' cannot be accepted because its status changed concurrently`,
+    );
+  }
   const quoteCurrency = String(quote.currency ?? 'USD');
+
+  // Atomically supersede any competing open quote versions on the same deal inside this transaction.
+  const supersededRes = await client.query<{ id: string; version_num: number; status: string }>(
+    `UPDATE public.crm_quotes
+     SET status = 'superseded', updated_at = now()
+     WHERE org_id = $1
+       AND deal_id = $2
+       AND id <> $3
+       AND status IN ('draft', 'pending_approval', 'sent')
+     RETURNING id, version_num, status`,
+    [orgId, dealId, quoteId],
+  );
+  const supersededQuoteIds = supersededRes.rows.map((r) => r.id);
+  if (supersededRes.rows.length > 0) {
+    await client.query(
+      `INSERT INTO public.crm_audit_events
+        (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+       SELECT $1, 'quote', u.id, 'quote.superseded', 'ui', 'person', $2, u.changes
+       FROM unnest($3::uuid[], $4::jsonb[]) AS u(id, changes)`,
+      [
+        orgId,
+        input.signer_email.toLowerCase(),
+        supersededRes.rows.map((r) => r.id),
+        supersededRes.rows.map((r) =>
+          JSON.stringify({
+            status: { after: 'superseded' },
+            superseded_by_quote_id: quoteId,
+            superseded_by_version_num: Number(quote.version_num),
+          }),
+        ),
+      ],
+    );
+  }
 
   let dealTransitionedToWon = false;
   let wonStageSlug: string | null = null;
@@ -149,6 +196,7 @@ export async function acceptPublicQuoteOnClient(
       await client.query(
         `UPDATE public.crm_deals
          SET status = 'won',
+             won_at = COALESCE(won_at, now()),
              stage_slug = $2,
              probability_bps = 10000,
              forecast_category = 'closed',
@@ -193,6 +241,7 @@ export async function acceptPublicQuoteOnClient(
         mark_deal_won: input.mark_deal_won !== false,
         deal_transitioned_to_won: dealTransitionedToWon,
         won_stage_slug: wonStageSlug,
+        superseded_quote_ids: supersededQuoteIds,
         currency: quoteCurrency,
       }),
     ],
@@ -500,7 +549,7 @@ export class CrmPhase2Repository {
       }
 
       // 1 single query: check already-synced external_message_ids, outbound rfc_message_id matches,
-      // AND match people/companies in bulk
+      // and companies in bulk; resolve people canonically across primary, identity, emails_json, and custom_fields.
       const extIds = prepared.map((m) => m.externalMessageId);
       const uniqueEmails = [...new Set(prepared.map((m) => m.counterparty))];
       const uniqueDomains = [...new Set(prepared.map((m) => m.domain).filter((d): d is string => Boolean(d)))];
@@ -519,7 +568,6 @@ export class CrmPhase2Repository {
           external_message_id: string;
           rfc_message_id: string;
         }>;
-        people: Array<{ id: string; primary_email_norm: string; company_id: string | null }>;
         companies: Array<{ id: string; domain_norm: string }>;
       }>(
         `SELECT
@@ -539,23 +587,18 @@ export class CrmPhase2Repository {
               WHERE mailbox_id = $1
                 AND direction = 'outbound'
                 AND rfc_message_id IS NOT NULL
-                AND rfc_message_id = ANY($5::text[])),
+                AND rfc_message_id = ANY($4::text[])),
              '[]'::jsonb
            ) AS existing_by_rfc,
            COALESCE(
-             (SELECT jsonb_agg(jsonb_build_object('id', id, 'primary_email_norm', primary_email_norm, 'company_id', company_id))
-              FROM public.crm_people
-              WHERE archived_at IS NULL AND primary_email_norm = ANY($3::text[])),
-             '[]'::jsonb
-           ) AS people,
-           COALESCE(
              (SELECT jsonb_agg(jsonb_build_object('id', id, 'domain_norm', domain_norm))
               FROM public.crm_companies
-              WHERE archived_at IS NULL AND domain_norm = ANY($4::text[])),
+              WHERE archived_at IS NULL AND domain_norm = ANY($3::text[])),
              '[]'::jsonb
            ) AS companies`,
-        [mailboxId, extIds, uniqueEmails, uniqueDomains, uniqueOutboundRfcIds],
+        [mailboxId, extIds, uniqueDomains, uniqueOutboundRfcIds],
       );
+      const resolvedIdentities = await resolvePeopleByEmailIdentitiesTx(client, ctx.orgId, uniqueEmails);
 
       const lookup = lookupRes.rows[0]!;
       const existingExtSet = new Set(lookup.existing_ext_ids ?? []);
@@ -567,10 +610,6 @@ export class CrmPhase2Repository {
             external_message_id: row.external_message_id,
           });
         }
-      }
-      const personByEmail = new Map<string, { id: string; company_id: string | null }>();
-      for (const p of lookup.people ?? []) {
-        personByEmail.set(p.primary_email_norm.toLowerCase(), { id: p.id, company_id: p.company_id });
       }
       const companyByDomain = new Map<string, string>();
       for (const c of lookup.companies ?? []) {
@@ -588,6 +627,8 @@ export class CrmPhase2Repository {
         msg: (typeof prepared)[number];
         personId: string | null;
         companyId: string | null;
+        identityResolution: 'resolved' | 'ambiguous' | 'unresolved';
+        ambiguousPersonIds: string[];
         activityTargetSlug: 'person' | 'company' | null;
         activityTargetId: string | null;
       }> = [];
@@ -614,14 +655,21 @@ export class CrmPhase2Repository {
             continue;
           }
         }
-        const matchedPerson = personByEmail.get(m.counterparty);
-        const personId = matchedPerson?.id ?? null;
-        const companyId = matchedPerson?.company_id ?? (m.domain ? companyByDomain.get(m.domain) ?? null : null);
+        const identityKey = normalizeEmail(m.counterparty) ?? m.counterparty;
+        const resolved = resolvedIdentities.get(identityKey);
+        const identityResolution = resolved?.status ?? 'unresolved';
+        const ambiguousPersonIds = resolved?.status === 'ambiguous' ? resolved.personIds : [];
+        const personId = resolved?.status === 'resolved' ? resolved.personId : null;
+        const companyId =
+          (resolved?.status === 'resolved' ? resolved.companyId : null) ??
+          (m.domain ? companyByDomain.get(m.domain) ?? null : null);
         if (personId) touchedPeople.add(personId);
         toInsert.push({
           msg: m,
           personId,
           companyId,
+          identityResolution,
+          ambiguousPersonIds,
           activityTargetSlug: personId ? 'person' : companyId ? 'company' : null,
           activityTargetId: personId ?? companyId ?? null,
         });
@@ -722,18 +770,110 @@ export class CrmPhase2Repository {
           ],
         );
 
-        // Consent and its audit must commit with the message, before any optional AI work.
-        const optedOut = new Map<string, Awaited<ReturnType<typeof withdrawConsent>>>();
-        const personIds = toInsert.flatMap(({ personId, msg }) =>
-          personId && msg.direction === 'inbound' && msg.explicitOptOut ? [personId] : []);
-        for (const personId of [...new Set(personIds)].sort()) {
-          optedOut.set(personId, await withdrawConsent(client, ctx, personId, { reason: 'Inbound opt-out reply' }));
+        // Consent, durable address-level suppression, and ambiguous review proposals must commit
+        // atomically with the inbound message, before any optional AI work.
+        const inboundOptOuts = toInsert.filter(
+          (item) => item.msg.direction === 'inbound' && item.msg.explicitOptOut,
+        );
+        const suppressedOptOutAddresses = new Set<string>();
+        if (inboundOptOuts.length > 0) {
+          await recordEmailSuppressionsTx(
+            client,
+            ctx.orgId,
+            inboundOptOuts.map((item) => ({
+              email: item.msg.counterparty,
+              reason: 'unsubscribe' as const,
+              sourcePersonId: item.personId ?? null,
+              provenance: 'inbound_unsubscribe',
+            })),
+          );
+          for (const item of inboundOptOuts) {
+            const norm = normalizeEmail(item.msg.counterparty);
+            if (norm) suppressedOptOutAddresses.add(norm);
+          }
         }
-        for (const { personId, msg } of toInsert) {
+
+        const optedOut = new Map<string, Awaited<ReturnType<typeof withdrawConsent>>>();
+        const optOutEmailsByPerson = new Map<string, string[]>();
+        for (const item of inboundOptOuts) {
+          if (!item.personId) continue;
+          const list = optOutEmailsByPerson.get(item.personId) ?? [];
+          list.push(item.msg.counterparty);
+          optOutEmailsByPerson.set(item.personId, list);
+        }
+        for (const personId of [...optOutEmailsByPerson.keys()].sort()) {
+          optedOut.set(
+            personId,
+            await withdrawConsent(client, ctx, personId, {
+              reason: 'Inbound unsubscribe / opt-out reply',
+              extraEmails: optOutEmailsByPerson.get(personId),
+            }),
+          );
+        }
+
+        const ambiguousOptOuts = inboundOptOuts.filter(
+          (item) => item.identityResolution === 'ambiguous' && item.ambiguousPersonIds.length > 1,
+        );
+        const ambiguousProposalByExtId = new Map<string, string>();
+        if (ambiguousOptOuts.length > 0) {
+          const propRes = await client.query<{ ord: number; id: string }>(
+            `WITH src AS (
+               SELECT * FROM unnest(
+                 $2::int[], $3::uuid[], $4::text[], $5::text[], $6::jsonb[]
+               ) AS u(ord, person_id, headline, rationale, payload_json)
+             ),
+             inserted AS (
+               INSERT INTO public.crm_agent_proposals
+                 (org_id, kind, intent, confidence_bps, risk, status, object_slug, record_id, person_id,
+                  headline, rationale, payload_json, created_by)
+               SELECT $1, 'opt_out_compliance', 'unsubscribe_optout_ambiguous', 9800, 'high', 'pending',
+                      'person', src.person_id, src.person_id, src.headline, src.rationale, src.payload_json,
+                      'archway-reply-agent'
+               FROM src
+               ORDER BY src.ord
+               RETURNING id
+             )
+             SELECT i.ord, ins.id
+             FROM (SELECT ord, row_number() OVER (ORDER BY ord) AS rn FROM src) i
+             JOIN (SELECT id, row_number() OVER () AS rn FROM inserted) ins ON ins.rn = i.rn`,
+            [
+              ctx.orgId,
+              ambiguousOptOuts.map((_, idx) => idx),
+              ambiguousOptOuts.map((item) => item.ambiguousPersonIds[0]!),
+              ambiguousOptOuts.map((item) => `Review ambiguous opt-out sender ${item.msg.counterparty}`),
+              ambiguousOptOuts.map(
+                (item) =>
+                  `Inbound unsubscribe from ${item.msg.counterparty} matched ${item.ambiguousPersonIds.length} active contacts. The email address was suppressed immediately; review matching contacts to withdraw consent and stop cadences.`,
+              ),
+              ambiguousOptOuts.map((item) =>
+                JSON.stringify({
+                  from_email: item.msg.counterparty,
+                  external_message_id: item.msg.externalMessageId,
+                  ambiguous_person_ids: item.ambiguousPersonIds,
+                  address_suppressed: true,
+                }),
+              ),
+            ],
+          );
+          for (const row of propRes.rows) {
+            const matched = ambiguousOptOuts[row.ord];
+            if (matched) ambiguousProposalByExtId.set(matched.msg.externalMessageId, row.id);
+          }
+        }
+
+        for (const { personId, identityResolution, ambiguousPersonIds, msg } of toInsert) {
           if (msg.direction !== 'inbound') continue;
           const withdrawal = personId ? optedOut.get(personId) : undefined;
           if (withdrawal && !msg.explicitOptOut) continue;
-          inbound.set(msg.externalMessageId, { personId, withdrawal });
+          const norm = normalizeEmail(msg.counterparty);
+          inbound.set(msg.externalMessageId, {
+            personId,
+            identityResolution,
+            ambiguousPersonIds,
+            addressSuppressed: Boolean(msg.explicitOptOut && norm && suppressedOptOutAddresses.has(norm)),
+            ambiguousProposalId: ambiguousProposalByExtId.get(msg.externalMessageId) ?? null,
+            withdrawal,
+          });
         }
         const replies = toInsert.filter(x => x.personId && x.msg.direction === 'inbound');
         if (replies.length) {
@@ -1734,6 +1874,22 @@ export class CrmPhase2Repository {
     const outboxEffectKey = `quote_accept:${quoteId}`;
 
     const txResult = await withOrgTx(this.pool, orgId, async (client) => {
+      // Lock the parent deal row FIRST (then all sibling quotes in deterministic ID order)
+      // to serialize competing quote acceptances / declines on the same deal without deadlocks.
+      const dealLockRes = await client.query<{ deal_id: string }>(
+        `SELECT d.id AS deal_id
+         FROM public.crm_deals d
+         WHERE d.id = (SELECT q.deal_id FROM public.crm_quotes q WHERE q.id = $1)
+         FOR UPDATE`,
+        [quoteId],
+      );
+      if (dealLockRes.rows[0]?.deal_id) {
+        await client.query(
+          `SELECT id FROM public.crm_quotes WHERE deal_id = $1 ORDER BY id ASC FOR UPDATE`,
+          [dealLockRes.rows[0].deal_id],
+        );
+      }
+
       const lockRes = await client.query<Record<string, unknown>>(
         `SELECT * FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
         [quoteId],
@@ -1864,6 +2020,20 @@ export class CrmPhase2Repository {
   }> {
     const outboxEffectKey = `quote_accept:${quoteId}`;
     return withOrgTx(this.pool, orgId, async (client) => {
+      const dealLockRes = await client.query<{ deal_id: string }>(
+        `SELECT d.id AS deal_id
+         FROM public.crm_deals d
+         WHERE d.id = (SELECT q.deal_id FROM public.crm_quotes q WHERE q.id = $1)
+         FOR UPDATE`,
+        [quoteId],
+      );
+      if (dealLockRes.rows[0]?.deal_id) {
+        await client.query(
+          `SELECT id FROM public.crm_quotes WHERE deal_id = $1 ORDER BY id ASC FOR UPDATE`,
+          [dealLockRes.rows[0].deal_id],
+        );
+      }
+
       const lockRes = await client.query<Record<string, unknown>>(
         `SELECT * FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
         [quoteId],
@@ -3033,7 +3203,7 @@ export class CrmPhase2Repository {
         [
           ctx.orgId,
           company.id,
-          `B2B Order ${input.order_number ?? input.order_id} paid (${input.currency} ${(input.total_cents / 100).toFixed(2)})`,
+          `B2B Order ${input.order_number ?? input.order_id} paid (${formatCanonicalMoney(input.total_cents, input.currency, { symbol: false, includeCode: true })})`,
           input.occurred_at ?? null,
         ],
       );

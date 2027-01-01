@@ -4,19 +4,24 @@ import {
   type ConfigPlan,
 } from '@archwayai/crm-config';
 import {
+  calculateQuotePricing,
+  formatCanonicalMoney,
   getCsvRowMoneyMeta,
   gtmOriginBucketSchema,
+  isTerminalQuoteStatus,
   mergeCsvRowMoneyMeta,
   normalizeDomain,
   normalizeEmail,
   normalizeIsoCurrency,
   parseCanonicalMoney,
+  QuotePricingError,
   setCsvRowMoneyMeta,
   summarizeDealMoney,
   type CdpCohortSyncRequest,
   type CompositeRequest,
   type CrmConfigPack,
   type InboundLeadRouteRequest,
+  type QuotePricingMetadata,
 } from '@archwayai/crm-contracts';
 import {
   initKernel,
@@ -122,6 +127,87 @@ export interface ImportManifestRowRecord {
   created_at: string;
 }
 
+export interface ImportManifestChunkRecord {
+  org_id: string;
+  manifest_id: string;
+  chunk_index: number;
+  status: 'processing' | 'committed';
+  row_start: number;
+  row_count: number;
+  created_count: number;
+  updated_count: number;
+  skipped_count: number;
+  rejected_count: number;
+  committed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/**
+ * Honest import reconciliation summary:
+ * `confirmed` counts ONLY rows with a confirmed terminal disposition (`created`, `updated`,
+ * `matched_unchanged`, `consolidated_duplicate`, `rejected`, `skipped`).
+ * `unconfirmed` counts any missing or explicitly `'unconfirmed'` rows.
+ * `balanced` is true ONLY when `unconfirmed === 0 && confirmed === totalSourceRows`.
+ */
+export function summarizeImportReconciliation(
+  totalSourceRows: number,
+  rows: ReadonlyArray<{ disposition: string }>,
+): ImportReconciliationSummary {
+  const counts: ImportReconciliationSummary = {
+    total_source_rows: totalSourceRows,
+    created: 0,
+    updated: 0,
+    matched_unchanged: 0,
+    consolidated_duplicate: 0,
+    rejected: 0,
+    skipped: 0,
+    unconfirmed: 0,
+    balanced: false,
+  };
+  for (const r of rows) {
+    switch (r.disposition) {
+      case 'created':
+        counts.created += 1;
+        break;
+      case 'updated':
+        counts.updated += 1;
+        break;
+      case 'matched_unchanged':
+        counts.matched_unchanged += 1;
+        break;
+      case 'consolidated_duplicate':
+        counts.consolidated_duplicate += 1;
+        break;
+      case 'rejected':
+        counts.rejected += 1;
+        break;
+      case 'skipped':
+        counts.skipped += 1;
+        break;
+      case 'unconfirmed':
+        counts.unconfirmed += 1;
+        break;
+      default:
+        counts.rejected += 1;
+        break;
+    }
+  }
+  const confirmed =
+    counts.created +
+    counts.updated +
+    counts.matched_unchanged +
+    counts.consolidated_duplicate +
+    counts.rejected +
+    counts.skipped;
+  const accounted = confirmed + counts.unconfirmed;
+  if (accounted < totalSourceRows) {
+    counts.unconfirmed += totalSourceRows - accounted;
+  }
+  counts.balanced = counts.unconfirmed === 0 && confirmed === totalSourceRows;
+  return counts;
+}
+
 function requireValidCurrency(raw: unknown, fallback = 'USD'): string {
   if (raw === undefined || raw === null) return fallback;
   const text = String(raw).trim();
@@ -172,7 +258,8 @@ export type QuoteDeliveryStatus =
   | 'queued'
   | 'provider_accepted'
   | 'delivered'
-  | 'failed';
+  | 'failed'
+  | 'delivery_uncertain';
 
 export interface QuoteDeliveryAttempt {
   attempted_at: string;
@@ -185,6 +272,9 @@ export interface QuoteDeliveryAttempt {
   error: string | null;
   ledger_action_id: string | null;
   ledger_receipt_id: string | null;
+  event_kind?: string;
+  reason?: string | null;
+  actor_id?: string | null;
 }
 
 export interface QuoteLineItemRow {
@@ -1846,10 +1936,24 @@ export class CrmRepository {
           isAgent: ctx.actorKind === 'agent' || Boolean(ctx.agentPrincipal),
         },
       );
+      const explicitWonAt =
+        typeof data.won_at === 'string' && data.won_at.trim().length > 0 ? data.won_at.trim() : null;
+      const isBulkImport = ctx.sourceKind === 'bulk';
       const res = await client.query<Record<string, unknown>>(
         `INSERT INTO public.crm_deals
-          (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, forecast_category, close_date, company_id, primary_person_id, owner_id, team_id, visibility_scope, store_id, custom_fields)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb)
+          (org_id, title, pipeline_slug, stage_slug, status, won_at, amount_cents, currency, probability_bps, forecast_category, close_date, company_id, primary_person_id, owner_id, team_id, visibility_scope, store_id, custom_fields)
+         VALUES (
+           $1, $2, $3, $4, $5,
+           CASE
+             WHEN $5 = 'won' THEN COALESCE(
+               $18::timestamptz,
+               CASE WHEN $19::boolean AND $10::date IS NOT NULL THEN ($10::date::timestamp AT TIME ZONE 'UTC') ELSE NULL END,
+               now()
+             )
+             ELSE NULL
+           END,
+           $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb
+         )
          RETURNING *`,
         [
           ctx.orgId,
@@ -1869,6 +1973,8 @@ export class CrmRepository {
           String(data.visibility_scope ?? 'org'),
           data.store_id ?? null,
           JSON.stringify(data.custom_fields ?? {}),
+          explicitWonAt,
+          isBulkImport,
         ],
       );
       const row = res.rows[0]!;
@@ -2039,12 +2145,24 @@ export class CrmRepository {
         isAgent: ctx.actorKind === 'agent' || Boolean(ctx.agentPrincipal),
       });
 
+      const explicitPatchWonAt =
+        typeof patch.won_at === 'string' && patch.won_at.trim().length > 0 ? patch.won_at.trim() : null;
+      const isBulkImport = ctx.sourceKind === 'bulk';
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_deals SET
            title = $2,
            pipeline_slug = $3,
            stage_slug = $4,
            status = $5,
+           won_at = CASE
+             WHEN $5 = 'won' THEN COALESCE(
+               $19::timestamptz,
+               won_at,
+               CASE WHEN $20::boolean AND $9::date IS NOT NULL THEN ($9::date::timestamp AT TIME ZONE 'UTC') ELSE NULL END,
+               now()
+             )
+             ELSE NULL
+           END,
            amount_cents = $6,
            currency = $7,
            probability_bps = $8,
@@ -2080,6 +2198,8 @@ export class CrmRepository {
           stageChanged,
           hasCustomFieldsPatch ? JSON.stringify(nextCustomFields) : null,
           String(merged.forecast_category),
+          explicitPatchWonAt,
+          isBulkImport,
         ],
       );
       const updated = res.rows[0]!;
@@ -3639,19 +3759,47 @@ export class CrmRepository {
       );
       const versionNum = verRes.rows[0]!.next_ver;
 
-      let totalCents = 0;
-      const computedItems = input.line_items.map((item) => {
-        const discountBps = item.discount_bps ?? 0;
-        const gross = item.quantity * item.unit_price_cents;
-        const lineTotal = Math.round((gross * (10000 - discountBps)) / 10000);
-        totalCents += lineTotal;
-        return { ...item, discountBps, lineTotal };
+      let priced;
+      try {
+        priced = calculateQuotePricing({
+          targetCurrency: input.currency,
+          items: input.line_items.map((item) => ({
+            name: item.name,
+            sku: item.sku,
+            quantity: item.quantity,
+            unit_price_cents: item.unit_price_cents,
+            discount_bps: item.discount_bps ?? 0,
+            billing_interval: item.billing_interval ?? 'one_time',
+            commerce_variant_id: item.commerce_variant_id ?? null,
+            selling_plan_id: item.selling_plan_id ?? null,
+          })),
+        });
+      } catch (err) {
+        if (err instanceof QuotePricingError) {
+          throw new CrmDomainError(err.status, err.code, err.message, err.details);
+        }
+        throw err;
+      }
+
+      const totalCents = priced.total_cents;
+      const pricingMetadata: QuotePricingMetadata = {
+        ...priced.metadata,
+        price_book_slug: input.price_list_ref ?? priced.metadata.price_book_slug,
+      };
+      const computedItems = priced.line_items.map((li, idx) => {
+        const raw = input.line_items[idx]!;
+        return {
+          ...raw,
+          unit_price_cents: li.unit_price_cents,
+          discountBps: li.effective_discount_bps,
+          lineTotal: li.line_total_cents,
+        };
       });
 
       const qRes = await client.query<Record<string, unknown>>(
         `INSERT INTO public.crm_quotes
-          (org_id, deal_id, version_num, title, status, price_list_ref, total_cents, currency, recipient_email, expires_at, synced_to_deal)
-         VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7, $8, $9, $10)
+          (org_id, deal_id, version_num, title, status, price_list_ref, total_cents, currency, recipient_email, expires_at, synced_to_deal, pricing_metadata_json)
+         VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7, $8, $9, $10, $11::jsonb)
          RETURNING *`,
         [
           ctx.orgId,
@@ -3660,10 +3808,11 @@ export class CrmRepository {
           input.title,
           input.price_list_ref ?? null,
           totalCents,
-          input.currency,
+          priced.currency,
           input.recipient_email ?? null,
           input.expires_at ?? null,
           input.sync_to_deal === true,
+          JSON.stringify(pricingMetadata),
         ],
       );
       const quote = qRes.rows[0]!;
@@ -3710,7 +3859,7 @@ export class CrmRepository {
       if (input.sync_to_deal === true) {
         await client.query(
           `UPDATE public.crm_deals SET amount_cents = $2, currency = $3, updated_at = now() WHERE id = $1`,
-          [deal.id, totalCents, input.currency],
+          [deal.id, totalCents, priced.currency],
         );
       }
 
@@ -3718,7 +3867,8 @@ export class CrmRepository {
         deal_id: deal.id,
         version_num: versionNum,
         total_cents: totalCents,
-        currency: input.currency,
+        currency: priced.currency,
+        pricing_metadata: pricingMetadata,
       });
 
       return { quote, line_items: savedItems };
@@ -3731,15 +3881,21 @@ export class CrmRepository {
     opts: {
       ledgerActionId?: string | null;
       restIdempotencyKey?: string | null;
+      provider?: string;
+      recipientEmail?: string;
+      buyerRoomUrl?: string | null;
+      pdfUrl?: string | null;
+      attemptedAt?: string;
     } = {},
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const prevRes = await client.query<{
         status: string;
         delivery_status: string;
+        recipient_email: string | null;
         rest_idempotency_key: string | null;
       }>(
-        `SELECT status, delivery_status, rest_idempotency_key
+        `SELECT status, delivery_status, recipient_email, rest_idempotency_key
          FROM public.crm_quotes
          WHERE id = $1
          FOR UPDATE`,
@@ -3747,18 +3903,18 @@ export class CrmRepository {
       );
       const prev = prevRes.rows[0];
       if (!prev) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
-      if (prev.status === 'accepted' || prev.status === 'expired' || prev.status === 'superseded') {
+      if (isTerminalQuoteStatus(prev.status)) {
         throw new CrmDomainError(
           409,
           'QUOTE_TERMINAL_STATE',
           `Quote '${quoteId}' is already in terminal status '${prev.status}' and cannot be issued`,
         );
       }
-      if (prev.delivery_status === 'queued') {
+      if (prev.delivery_status === 'queued' || prev.delivery_status === 'delivery_uncertain') {
         throw new CrmDomainError(
           409,
           'QUOTE_DELIVERY_UNCERTAIN',
-          `Quote '${quoteId}' already has an in-flight or unconfirmed email dispatch. Reconcile delivery status before retrying.`,
+          `Quote '${quoteId}' already has an in-flight or uncertain email dispatch (${prev.delivery_status}). Reconcile delivery status in Delivery Health before retrying.`,
           {
             quote_id: quoteId,
             delivery_status: prev.delivery_status,
@@ -3767,15 +3923,29 @@ export class CrmRepository {
           },
         );
       }
+      const startedAttempt: QuoteDeliveryAttempt = {
+        event_kind: 'mail_attempt_started',
+        attempted_at: opts.attemptedAt ?? new Date().toISOString(),
+        provider: opts.provider ?? 'unknown',
+        message_id: null,
+        delivery_status: 'queued',
+        recipient_email: opts.recipientEmail ?? prev.recipient_email ?? '',
+        buyer_room_url: opts.buyerRoomUrl ?? null,
+        pdf_url: opts.pdfUrl ?? null,
+        error: null,
+        ledger_action_id: opts.ledgerActionId ?? null,
+        ledger_receipt_id: null,
+      };
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_quotes
          SET delivery_status = 'queued',
+             delivery_attempts_json = delivery_attempts_json || jsonb_build_array($4::jsonb),
              ledger_action_id = COALESCE($2, ledger_action_id),
              rest_idempotency_key = $3,
              updated_at = now()
          WHERE id = $1
          RETURNING *`,
-        [quoteId, opts.ledgerActionId ?? null, opts.restIdempotencyKey ?? null],
+        [quoteId, opts.ledgerActionId ?? null, opts.restIdempotencyKey ?? null, JSON.stringify(startedAttempt)],
       );
       return res.rows[0]!;
     });
@@ -3868,7 +4038,7 @@ export class CrmRepository {
         [
           ctx.orgId,
           quote.deal_id,
-          `Issued Quote v${quote.version_num}: ${quote.title} (${quote.currency} ${(Number(quote.total_cents) / 100).toFixed(2)})`,
+          `Issued Quote v${quote.version_num}: ${quote.title} (${formatCanonicalMoney(Number(quote.total_cents), String(quote.currency), { symbol: false, includeCode: true })})`,
           ctx.actorKind,
           ctx.actorId,
           opts.ledgerActionId,
@@ -3938,7 +4108,7 @@ export class CrmRepository {
           [
             ctx.orgId,
             quote.deal_id,
-            `Simulated ${providerLabel} delivery for Quote v${quote.version_num}: ${quote.title} (${quote.currency} ${(Number(quote.total_cents) / 100).toFixed(2)}) - not sent via live mail provider`,
+            `Simulated ${providerLabel} delivery for Quote v${quote.version_num}: ${quote.title} (${formatCanonicalMoney(Number(quote.total_cents), String(quote.currency), { symbol: false, includeCode: true })}) - not sent via live mail provider`,
             ctx.actorKind,
             ctx.actorId,
             attempt.ledger_action_id,
@@ -3955,6 +4125,17 @@ export class CrmRepository {
           ledger_action_id: attempt.ledger_action_id,
           ledger_receipt_id: attempt.ledger_receipt_id,
           provider_message_id: attempt.message_id,
+        });
+      } else if (attempt.delivery_status === 'delivery_uncertain') {
+        await appendAuditEvent(client, ctx, 'quote', quoteId, 'quote.delivery_uncertain', {
+          status: quote.status,
+          delivery_status: 'delivery_uncertain',
+          provider: attempt.provider,
+          recipient_email: attempt.recipient_email,
+          buyer_room_url: attempt.buyer_room_url,
+          pdf_url: attempt.pdf_url,
+          error: attempt.error,
+          ledger_action_id: attempt.ledger_action_id,
         });
       } else if (attempt.delivery_status === 'failed') {
         await appendAuditEvent(client, ctx, 'quote', quoteId, 'quote.delivery_failed', {
@@ -4045,7 +4226,7 @@ export class CrmRepository {
         [
           ctx.orgId,
           quote.deal_id,
-          `Requested Action Ledger approval for Quote v${quote.version_num}: ${quote.title} (${quote.currency} ${(Number(quote.total_cents) / 100).toFixed(2)})`,
+          `Requested Action Ledger approval for Quote v${quote.version_num}: ${quote.title} (${formatCanonicalMoney(Number(quote.total_cents), String(quote.currency), { symbol: false, includeCode: true })})`,
           ctx.actorKind,
           ctx.actorId,
           opts.ledgerActionId,
@@ -4068,20 +4249,38 @@ export class CrmRepository {
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const prevRes = await client.query<{ status: string }>(
-        `SELECT status FROM public.crm_quotes WHERE id = $1`,
+        `SELECT status FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
         [quoteId],
       );
-      const prevStatus = prevRes.rows[0]?.status ?? 'draft';
+      const prev = prevRes.rows[0];
+      if (!prev) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+      if (isTerminalQuoteStatus(prev.status)) {
+        throw new CrmDomainError(
+          409,
+          'QUOTE_ALREADY_TERMINAL',
+          `Quote '${quoteId}' is already in terminal status '${prev.status}' and cannot be declined`,
+          { quote_id: quoteId, current_status: prev.status },
+        );
+      }
+
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_quotes SET
            status = 'superseded',
            updated_at = now()
          WHERE id = $1
+           AND status IN ('draft', 'pending_approval', 'sent')
          RETURNING *`,
         [quoteId],
       );
       const quote = res.rows[0];
-      if (!quote) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+      if (!quote) {
+        throw new CrmDomainError(
+          409,
+          'QUOTE_ALREADY_TERMINAL',
+          `Quote '${quoteId}' is already in a terminal status and cannot be declined`,
+          { quote_id: quoteId, current_status: prev.status },
+        );
+      }
 
       const summary = `Declined Quote v${quote.version_num} (${opts.reasonCode})${opts.note ? `: ${opts.note}` : ''}`;
       await client.query(
@@ -4099,7 +4298,7 @@ export class CrmRepository {
       );
 
       await appendAuditEvent(client, ctx, 'quote', quoteId, 'quote.declined', {
-        status: { before: prevStatus, after: 'superseded' },
+        status: { before: prev.status, after: 'superseded' },
         reason_code: opts.reasonCode,
         note: opts.note ?? null,
       });
@@ -4125,7 +4324,18 @@ export class CrmRepository {
     uniqueField: string,
     rows: Record<string, unknown>[],
   ): Promise<Record<string, unknown> & { rowDispositions: BulkIngestRowDisposition[] }> {
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+    return withOrgTx(this.pool, ctx.orgId, (client) =>
+      this.runBulkIngestJobTx(client, ctx, objectSlug, uniqueField, rows),
+    );
+  }
+
+  private async runBulkIngestJobTx(
+    client: PoolClient,
+    ctx: ActorContext,
+    objectSlug: string,
+    uniqueField: string,
+    rows: Record<string, unknown>[],
+  ): Promise<Record<string, unknown> & { rowDispositions: BulkIngestRowDisposition[] }> {
       const jobRes = await client.query<Record<string, unknown>>(
         `INSERT INTO public.crm_bulk_jobs (org_id, kind, object_slug, unique_field, status, created_by)
          VALUES ($1, 'ingest', $2, $3, 'running', $4)
@@ -4432,6 +4642,200 @@ export class CrmRepository {
         ...done.rows[0]!,
         rowDispositions,
       };
+  }
+
+  /**
+   * Executes one chunk of a resumable CSV import inside a SINGLE PostgreSQL transaction:
+   * 1. Locks the parent manifest & claims/locks `(org_id, manifest_id, chunk_index)` in `crm_import_manifest_chunks`.
+   * 2. Returns idempotently if already `status === 'committed'` (zero duplicates under concurrent retries).
+   * 3. Runs the bulk upsert/create mutation, writes per-row outcomes to `crm_import_manifest_rows`,
+   *    marks the chunk receipt `'committed'`, and updates `crm_import_manifests` progress atomically.
+   * Any failure mid-chunk rolls back the ENTIRE transaction with zero phantom records.
+   */
+  async executeImportManifestChunk(
+    ctx: ActorContext,
+    input: {
+      manifestId: string;
+      chunkIndex: number;
+      rowStart: number;
+      totalSourceRows: number;
+      totalChunks: number;
+      objectSlug: string;
+      uniqueField: string;
+      indexedRows: ReadonlyArray<{ sourceRowNumber: number; row: Record<string, unknown> }>;
+      onAfterRowRecordingTx?: (client: PoolClient) => Promise<void>;
+    },
+  ): Promise<{
+    alreadyCommitted: boolean;
+    jobId: string | null;
+    chunk: ImportManifestChunkRecord;
+    rows: ImportManifestRowInput[];
+    committedChunks: number[];
+    reconciliation: ImportReconciliationSummary;
+    manifestStatus: 'running' | 'completed' | 'partial' | 'failed';
+  }> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const manifestRes = await client.query<ImportManifestRecord>(
+        `SELECT * FROM public.crm_import_manifests WHERE id = $1::uuid FOR UPDATE`,
+        [input.manifestId],
+      );
+      const manifest = manifestRes.rows[0];
+      if (!manifest) {
+        throw new CrmDomainError(404, 'IMPORT_MANIFEST_NOT_FOUND', `Import manifest '${input.manifestId}' not found`);
+      }
+
+      await client.query(
+        `INSERT INTO public.crm_import_manifest_chunks
+           (org_id, manifest_id, chunk_index, status, row_start, row_count)
+         VALUES ($1, $2::uuid, $3, 'processing', $4, $5)
+         ON CONFLICT (org_id, manifest_id, chunk_index) DO NOTHING`,
+        [ctx.orgId, input.manifestId, input.chunkIndex, input.rowStart, input.indexedRows.length],
+      );
+
+      const chunkLockRes = await client.query<ImportManifestChunkRecord>(
+        `SELECT *
+         FROM public.crm_import_manifest_chunks
+         WHERE org_id = $1 AND manifest_id = $2::uuid AND chunk_index = $3
+         FOR UPDATE`,
+        [ctx.orgId, input.manifestId, input.chunkIndex],
+      );
+      const lockedChunk = chunkLockRes.rows[0]!;
+
+      if (lockedChunk.status === 'committed') {
+        const committedChunksRes = await client.query<{ chunk_index: number }>(
+          `SELECT chunk_index
+           FROM public.crm_import_manifest_chunks
+           WHERE manifest_id = $1::uuid AND status = 'committed'
+           ORDER BY chunk_index ASC`,
+          [input.manifestId],
+        );
+        const committedChunks = committedChunksRes.rows.map((r) => Number(r.chunk_index));
+        const allRowsRes = await client.query<{ disposition: string }>(
+          `SELECT disposition FROM public.crm_import_manifest_rows WHERE manifest_id = $1::uuid`,
+          [input.manifestId],
+        );
+        const reconciliation = summarizeImportReconciliation(input.totalSourceRows, allRowsRes.rows);
+        return {
+          alreadyCommitted: true,
+          jobId: null,
+          chunk: lockedChunk,
+          rows: [],
+          committedChunks,
+          reconciliation,
+          manifestStatus: manifest.status,
+        };
+      }
+
+      const slice = input.indexedRows.map((entry) => entry.row);
+      const job = await this.runBulkIngestJobTx(client, ctx, input.objectSlug, input.uniqueField, slice);
+
+      const chunkRows: ImportManifestRowInput[] = job.rowDispositions.map((disp) => {
+        const entry = input.indexedRows[disp.rowIndex];
+        const sourceRowNumber = entry ? entry.sourceRowNumber : input.rowStart + disp.rowIndex + 1;
+        return {
+          sourceRowNumber,
+          chunkIndex: input.chunkIndex,
+          disposition: disp.disposition,
+          recordId: disp.recordId ?? null,
+          uniqueValue: disp.uniqueValue ?? String(slice[disp.rowIndex]?.[input.uniqueField] ?? ''),
+          errorCode: disp.errorCode ?? null,
+          errorMessage: disp.errorMessage ?? null,
+        };
+      });
+
+      if (chunkRows.length > 0) {
+        await this.recordImportManifestRowsTx(client, ctx.orgId, input.manifestId, chunkRows);
+      }
+
+      if (input.onAfterRowRecordingTx) {
+        await input.onAfterRowRecordingTx(client);
+      }
+
+      let createdCount = 0;
+      let updatedCount = 0;
+      let skippedCount = 0;
+      let rejectedCount = 0;
+      for (const r of chunkRows) {
+        if (r.disposition === 'created') createdCount += 1;
+        else if (r.disposition === 'updated') updatedCount += 1;
+        else if (r.disposition === 'rejected') rejectedCount += 1;
+        else if (
+          r.disposition === 'skipped' ||
+          r.disposition === 'matched_unchanged' ||
+          r.disposition === 'consolidated_duplicate'
+        ) {
+          skippedCount += 1;
+        }
+      }
+
+      const committedChunkRes = await client.query<ImportManifestChunkRecord>(
+        `UPDATE public.crm_import_manifest_chunks
+         SET status = 'committed',
+             row_start = $4,
+             row_count = $5,
+             created_count = $6,
+             updated_count = $7,
+             skipped_count = $8,
+             rejected_count = $9,
+             committed_at = now(),
+             updated_at = now()
+         WHERE org_id = $1 AND manifest_id = $2::uuid AND chunk_index = $3
+         RETURNING *`,
+        [
+          ctx.orgId,
+          input.manifestId,
+          input.chunkIndex,
+          input.rowStart,
+          input.indexedRows.length,
+          createdCount,
+          updatedCount,
+          skippedCount,
+          rejectedCount,
+        ],
+      );
+      const committedChunk = committedChunkRes.rows[0]!;
+
+      const committedChunksRes = await client.query<{ chunk_index: number }>(
+        `SELECT chunk_index
+         FROM public.crm_import_manifest_chunks
+         WHERE manifest_id = $1::uuid AND status = 'committed'
+         ORDER BY chunk_index ASC`,
+        [input.manifestId],
+      );
+      const committedChunks = committedChunksRes.rows.map((r) => Number(r.chunk_index));
+
+      const allRowsRes = await client.query<{ disposition: string }>(
+        `SELECT disposition FROM public.crm_import_manifest_rows WHERE manifest_id = $1::uuid`,
+        [input.manifestId],
+      );
+      const reconciliation = summarizeImportReconciliation(input.totalSourceRows, allRowsRes.rows);
+      const allComplete =
+        reconciliation.balanced &&
+        reconciliation.unconfirmed === 0 &&
+        (input.totalChunks === 0 || committedChunks.length >= input.totalChunks);
+      const manifestStatus: 'running' | 'completed' | 'partial' | 'failed' = allComplete
+        ? 'completed'
+        : 'running';
+
+      await client.query(
+        `UPDATE public.crm_import_manifests
+         SET committed_chunks_json = $2::jsonb,
+             reconciliation_json = $3::jsonb,
+             status = $4,
+             updated_at = now()
+         WHERE id = $1::uuid`,
+        [input.manifestId, JSON.stringify(committedChunks), JSON.stringify(reconciliation), manifestStatus],
+      );
+
+      return {
+        alreadyCommitted: false,
+        jobId: String(job.id),
+        chunk: committedChunk,
+        rows: chunkRows,
+        committedChunks,
+        reconciliation,
+        manifestStatus,
+      };
     });
   }
 
@@ -4554,40 +4958,50 @@ export class CrmRepository {
     });
   }
 
+  private async recordImportManifestRowsTx(
+    client: PoolClient,
+    orgId: string,
+    manifestId: string,
+    rows: readonly ImportManifestRowInput[],
+  ): Promise<void> {
+    if (rows.length === 0) return;
+    await client.query(
+      `INSERT INTO public.crm_import_manifest_rows
+         (org_id, manifest_id, source_row_number, chunk_index, disposition, record_id, unique_value, error_code, error_message)
+       SELECT $1, $2::uuid, u.source_row_number, u.chunk_index, u.disposition, u.record_id, u.unique_value, u.error_code, u.error_message
+       FROM unnest(
+         $3::integer[], $4::integer[], $5::text[], $6::uuid[], $7::text[], $8::text[], $9::text[]
+       ) AS u(source_row_number, chunk_index, disposition, record_id, unique_value, error_code, error_message)
+       ON CONFLICT (org_id, manifest_id, source_row_number) DO UPDATE SET
+         chunk_index = EXCLUDED.chunk_index,
+         disposition = EXCLUDED.disposition,
+         record_id = EXCLUDED.record_id,
+         unique_value = EXCLUDED.unique_value,
+         error_code = EXCLUDED.error_code,
+         error_message = EXCLUDED.error_message`,
+      [
+        orgId,
+        manifestId,
+        rows.map((r) => r.sourceRowNumber),
+        rows.map((r) => (r.chunkIndex === undefined ? null : r.chunkIndex)),
+        rows.map((r) => r.disposition),
+        rows.map((r) => r.recordId ?? null),
+        rows.map((r) => r.uniqueValue ?? null),
+        rows.map((r) => (r.errorCode ? r.errorCode.slice(0, 80) : null)),
+        rows.map((r) => (r.errorMessage ? r.errorMessage.slice(0, 1000) : null)),
+      ],
+    );
+  }
+
   async recordImportManifestRows(
     ctx: ActorContext,
     manifestId: string,
     rows: readonly ImportManifestRowInput[],
   ): Promise<void> {
     if (rows.length === 0) return;
-    await withOrgTx(this.pool, ctx.orgId, async (client) => {
-      await client.query(
-        `INSERT INTO public.crm_import_manifest_rows
-           (org_id, manifest_id, source_row_number, chunk_index, disposition, record_id, unique_value, error_code, error_message)
-         SELECT $1, $2::uuid, u.source_row_number, u.chunk_index, u.disposition, u.record_id, u.unique_value, u.error_code, u.error_message
-         FROM unnest(
-           $3::integer[], $4::integer[], $5::text[], $6::uuid[], $7::text[], $8::text[], $9::text[]
-         ) AS u(source_row_number, chunk_index, disposition, record_id, unique_value, error_code, error_message)
-         ON CONFLICT (org_id, manifest_id, source_row_number) DO UPDATE SET
-           chunk_index = EXCLUDED.chunk_index,
-           disposition = EXCLUDED.disposition,
-           record_id = EXCLUDED.record_id,
-           unique_value = EXCLUDED.unique_value,
-           error_code = EXCLUDED.error_code,
-           error_message = EXCLUDED.error_message`,
-        [
-          ctx.orgId,
-          manifestId,
-          rows.map((r) => r.sourceRowNumber),
-          rows.map((r) => (r.chunkIndex === undefined ? null : r.chunkIndex)),
-          rows.map((r) => r.disposition),
-          rows.map((r) => r.recordId ?? null),
-          rows.map((r) => r.uniqueValue ?? null),
-          rows.map((r) => (r.errorCode ? r.errorCode.slice(0, 80) : null)),
-          rows.map((r) => (r.errorMessage ? r.errorMessage.slice(0, 1000) : null)),
-        ],
-      );
-    });
+    await withOrgTx(this.pool, ctx.orgId, (client) =>
+      this.recordImportManifestRowsTx(client, ctx.orgId, manifestId, rows),
+    );
   }
 
   async updateImportManifestProgress(
@@ -4599,6 +5013,18 @@ export class CrmRepository {
       status: 'running' | 'completed' | 'partial' | 'failed';
     },
   ): Promise<ImportManifestRecord> {
+    if (input.status === 'completed' && (input.reconciliation.unconfirmed > 0 || !input.reconciliation.balanced)) {
+      throw new CrmDomainError(
+        409,
+        'IMPORT_RECONCILIATION_UNBALANCED',
+        `Cannot mark import manifest '${manifestId}' completed while ${input.reconciliation.unconfirmed} row(s) remain unconfirmed`,
+        {
+          manifest_id: manifestId,
+          unconfirmed: input.reconciliation.unconfirmed,
+          balanced: input.reconciliation.balanced,
+        },
+      );
+    }
     const sortedChunks = [...new Set(input.committedChunks)].sort((a, b) => a - b);
     const res = await withOrgWriteQuery<ImportManifestRecord>(
       this.pool,
@@ -4622,10 +5048,15 @@ export class CrmRepository {
   async getImportManifest(
     ctx: ActorContext,
     manifestId: string,
-  ): Promise<{ manifest: ImportManifestRecord; rows: ImportManifestRowRecord[] }> {
+  ): Promise<{
+    manifest: ImportManifestRecord;
+    rows: ImportManifestRowRecord[];
+    chunks: ImportManifestChunkRecord[];
+  }> {
     const res = await withOrgReadQuery<{
       manifest: ImportManifestRecord | null;
       rows: ImportManifestRowRecord[];
+      chunks: ImportManifestChunkRecord[];
     }>(
       this.pool,
       ctx.orgId,
@@ -4635,14 +5066,19 @@ export class CrmRepository {
            SELECT jsonb_agg(row_to_json(r) ORDER BY r.source_row_number ASC)
            FROM public.crm_import_manifest_rows r
            WHERE r.manifest_id = $1::uuid
-         ), '[]'::jsonb) AS rows`,
+         ), '[]'::jsonb) AS rows,
+         COALESCE((
+           SELECT jsonb_agg(row_to_json(ch) ORDER BY ch.chunk_index ASC)
+           FROM public.crm_import_manifest_chunks ch
+           WHERE ch.manifest_id = $1::uuid
+         ), '[]'::jsonb) AS chunks`,
       [manifestId],
     );
     const payload = res.rows[0];
     if (!payload?.manifest) {
       throw new CrmDomainError(404, 'IMPORT_MANIFEST_NOT_FOUND', `Import manifest '${manifestId}' not found`);
     }
-    return { manifest: payload.manifest, rows: payload.rows ?? [] };
+    return { manifest: payload.manifest, rows: payload.rows ?? [], chunks: payload.chunks ?? [] };
   }
 
   // =========================================================================

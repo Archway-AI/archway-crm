@@ -5,6 +5,7 @@ import {
   askPipelineProposalSchema,
   askProposedActionKindV24Schema,
   askSchemaProposalSchema,
+  formatCanonicalMoney,
   PIPELINE_STARTER_TEMPLATES,
   type AskArtifactChart,
   type AskArtifactTable,
@@ -210,15 +211,8 @@ function toTitleCase(slug: string): string {
 
 function formatMoneyCents(cents: number | null, currency = 'USD'): string {
   if (cents === null) return 'hidden';
-  try {
-    return new Intl.NumberFormat('en-US', {
-      style: 'currency',
-      currency: currency || 'USD',
-      maximumFractionDigits: cents % 100 === 0 ? 0 : 2,
-    }).format(cents / 100);
-  } catch {
-    return `${(cents / 100).toFixed(0)} ${currency || 'USD'}`;
-  }
+  const code = currency || 'USD';
+  return formatCanonicalMoney(cents, code, { trimTrailingZeroDecimals: true }) || `${cents} ${code}`;
 }
 
 function recordHref(slug: string, id: string): string {

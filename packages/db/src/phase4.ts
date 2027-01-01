@@ -3578,6 +3578,11 @@ export class CrmPhase4Repository {
                    pipeline_slug = COALESCE(u.pipeline_slug, d.pipeline_slug),
                    stage_slug = COALESCE(u.stage_slug, d.stage_slug),
                    status = COALESCE(u.status, d.status),
+                   won_at = CASE
+                     WHEN COALESCE(u.status, d.status) = 'won'
+                       THEN COALESCE(d.won_at, (COALESCE(u.close_date, d.close_date)::timestamp AT TIME ZONE 'UTC'), now())
+                     ELSE NULL
+                   END,
                    forecast_category = COALESCE(u.forecast_category, d.forecast_category),
                    amount_cents = COALESCE(u.amount_cents, d.amount_cents),
                    currency = COALESCE(u.currency, d.currency),
@@ -3700,8 +3705,10 @@ export class CrmPhase4Repository {
               primary_person_id: string | null;
             }>(
               `INSERT INTO public.crm_deals
-                (org_id, title, pipeline_slug, stage_slug, status, forecast_category, amount_cents, currency, probability_bps, close_date, company_id, primary_person_id, owner_id, visibility_scope, custom_fields)
-               SELECT $1, u.title, u.pipeline_slug, u.stage_slug, u.status, u.forecast_category, u.amount_cents, u.currency, u.probability_bps, u.close_date, u.company_id, u.person_id, u.owner_id, 'org', u.custom_fields
+                (org_id, title, pipeline_slug, stage_slug, status, won_at, forecast_category, amount_cents, currency, probability_bps, close_date, company_id, primary_person_id, owner_id, visibility_scope, custom_fields)
+               SELECT $1, u.title, u.pipeline_slug, u.stage_slug, u.status,
+                      CASE WHEN u.status = 'won' THEN COALESCE((u.close_date::timestamp AT TIME ZONE 'UTC'), now()) ELSE NULL END,
+                      u.forecast_category, u.amount_cents, u.currency, u.probability_bps, u.close_date, u.company_id, u.person_id, u.owner_id, 'org', u.custom_fields
                FROM unnest(
                  $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::text[], $8::smallint[], $9::date[], $10::uuid[], $11::uuid[], $12::text[], $13::jsonb[], $14::text[]
                ) AS u(title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, person_id, owner_id, custom_fields, forecast_category)

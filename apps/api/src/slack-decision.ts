@@ -1,3 +1,4 @@
+import { formatCanonicalMoney } from '@archwayai/crm-contracts';
 import { buildApprovalCardSlackBlocks } from '@archwayai/crm-workers';
 
 function revisionFacts(payload: unknown) {
@@ -8,10 +9,8 @@ function revisionFacts(payload: unknown) {
   const pricing = data.pricing as Record<string, unknown> | undefined;
   const amount = typeof pricing?.total_cents === 'number' && Number.isSafeInteger(pricing.total_cents)
     && typeof pricing.currency === 'string' && /^[A-Z]{3}$/.test(pricing.currency)
-    ? new Intl.NumberFormat('en-US', {
-      style: 'currency', currency: pricing.currency,
-      minimumFractionDigits: pricing.total_cents % 100 === 0 ? 0 : 2,
-    }).format(pricing.total_cents / 100) : missing.amount;
+    ? formatCanonicalMoney(pricing.total_cents, pricing.currency, { trimTrailingZeroDecimals: true }) || missing.amount
+    : missing.amount;
   const recipient = typeof data.from_email === 'string' && /^[^@\s]+@[^@\s]+$/.test(data.from_email)
     ? data.from_email : missing.recipient;
   return {amount, recipient};
