@@ -28,7 +28,7 @@ Local endpoints after boot
 - Machine-readable OpenAPI 3.1 JSON at `http://127.0.0.1:4201/v1/openapi.json`
 - Control plane health at `http://127.0.0.1:4201/healthz`
 - Public buyer portals at `http://127.0.0.1:4321/`
-- Temporal UI at `http://127.0.0.1:8233/` (optional, when started with `--profile temporal`)
+- Temporal UI at `http://127.0.0.1:8234/` (optional, when started with `--profile temporal`; override via `TEMPORAL_UI_PORT`)
 
 ### Standalone authentication and local approval warrants
 
