@@ -24,7 +24,7 @@ services:
     restart: unless-stopped
     command: ["server", "start-dev", "--ip", "0.0.0.0", "--port", "7233", "--ui-port", "8233"]
     ports:
-      - "127.0.0.1:8233:8233"
+      - "127.0.0.1:${TEMPORAL_UI_PORT:-8234}:8233"
 
   crm-api:
     image: ${CRM_IMAGE_PREFIX:-ghcr.io/archway-ai}/crm-api:${CRM_IMAGE_TAG:-local}

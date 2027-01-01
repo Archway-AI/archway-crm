@@ -176,7 +176,7 @@ archway-crm/
 ├── schemas/                   # Published JSON Schemas (crm-config.v1.json, crm-query.v1.json)
 ├── packs/                     # Starter config packs (b2b-core, b2b-wholesale-commerce, agency-partnerships)
 ├── sql/                       # 0001_init.sql..000N, setup-app-role.sql, setup-backup-role.sql
-├── agent-pack/                # Verifiable archway.agent_pack.v1 + permissions.json
+├── agent-pack/                # Verifiable archway.agent-pack.v1 + permissions.json
 ├── deploy/single-host/        # Turnkey Linux systemd + Postgres 18 + Temporal + DuckDB deploy kit
 ├── console-app.manifest.json  # archway.console-app.v1
 ├── compose.quickstart.yml     # < 5 min turnkey OSS Docker Compose quickstart

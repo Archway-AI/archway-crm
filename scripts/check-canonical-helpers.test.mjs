@@ -33,7 +33,7 @@ test('allows thin delegating wrappers, rejects new local copies, and enforces ex
         'export function sha256Hex(input: string): string {',
         '  return `sha256:${rawSha256Hex(input)}`;',
         '}',
-        '// canonical-helper-ok: standalone browser extension bundle without workspace imports (expires 2099-01-01, approved-by mweber82)',
+        '// canonical-helper-ok: standalone browser extension bundle without workspace imports (expires 2099-01-01, approved-by team-lead)',
         'export function normalizeEmail(raw: string): string {',
         '  return raw.trim().toLowerCase();',
         '}',
@@ -61,7 +61,7 @@ test('allows thin delegating wrappers, rejects new local copies, and enforces ex
     writeFileSync(
       path.join(dbSrc, 'dup.ts'),
       [
-        '// canonical-helper-ok: temporary legacy helper (expires 2025-01-01, approved-by mweber82)',
+        '// canonical-helper-ok: temporary legacy helper (expires 2025-01-01, approved-by team-lead)',
         'export function sha256Hex(input: string): string {',
         '  return input;',
         '}',

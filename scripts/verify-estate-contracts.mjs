@@ -45,7 +45,7 @@ assert.equal(CRM_REVENUE_GROUP.holdsPlatformClaims, false);
 
 // 4. Validate agent-pack manifest & files
 const agentManifest = JSON.parse(readFileSync(path.join(ROOT, 'agent-pack/archway.manifest.json'), 'utf8'));
-assert.equal(agentManifest.schema, 'archway.agent_pack.v1');
+assert.equal(agentManifest.schema, 'archway.agent-pack.v1');
 for (const f of ['AGENTS.md', 'permissions.json', 'mcp.json', 'config.json']) {
   const bytes = readFileSync(path.join(ROOT, 'agent-pack', f));
   assert.equal(agentManifest.files[f]?.bytes, bytes.length, f);
