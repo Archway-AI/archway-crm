@@ -1219,6 +1219,9 @@ export class ImapSmtpMailboxAdapter implements RepMailboxAdapter {
     } else if (tier === 'full_body' && m.bodyText) {
       bodyText = truncateChars(m.bodyText, MAX_FULL_BODY_CHARS);
     }
+    const isFullBody = tier === 'full_body';
+    const bodyAvailable = isFullBody && Boolean(bodyText && bodyText.trim().length > 0);
+    const bodyOmittedByPrivacyTier = !isFullBody;
     return {
       externalMessageId: m.messageId ?? `imap:${uidValidity ?? '0'}:${m.uid}`,
       threadId: m.references[0] ?? m.inReplyTo ?? m.messageId ?? null,
@@ -1228,6 +1231,8 @@ export class ImapSmtpMailboxAdapter implements RepMailboxAdapter {
       toEmails: m.to,
       subject: tier === 'metadata_only' ? '' : m.subject || '(no subject)',
       bodyText,
+      bodyAvailable,
+      bodyOmittedByPrivacyTier,
       occurredAt: Number.isFinite(parsedDate) ? new Date(parsedDate).toISOString() : this.now().toISOString(),
       uid: m.uid,
       flags: m.flags,

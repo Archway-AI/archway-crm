@@ -1218,7 +1218,7 @@ describe(
       let chicagoPool;
       try {
         for (const f of readdirSync(REPO_SQL_DIR)) {
-          if (f.startsWith('0037_')) continue;
+          if (/^\d{4}_/.test(f) && Number(f.slice(0, 4)) >= 37) continue;
           symlinkSync(path.join(REPO_SQL_DIR, f), path.join(pre0037Dir, f));
         }
 

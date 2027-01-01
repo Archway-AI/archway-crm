@@ -88,7 +88,7 @@ BEGIN
       invalid_app := true;
     END IF;
   END LOOP;
-  -- Migration 0037 has 103 CRM tables. Check the sensitive relations by name too.
+  -- Migration 0038 has 103 CRM tables. Check the sensitive relations by name too.
   IF table_count < 103 OR EXISTS (
     SELECT FROM unnest(ARRAY['crm_people','crm_companies','crm_deals','crm_audit_events',
       'crm_config_revisions','crm_cadence_dispatch_claims','crm_connections_outbox',
@@ -244,6 +244,25 @@ BEGIN
   IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.crm_quotes')
     AND attname = 'pricing_metadata_json' AND atttypid = 'jsonb'::regtype AND attnotnull AND NOT attisdropped) THEN
     failures := failures || ARRAY['quote pricing_metadata_json column'];
+  END IF;
+
+  IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = to_regclass('public.crm_agent_proposals')
+    AND conname = 'crm_agent_proposals_kind_check'
+    AND pg_get_constraintdef(oid) LIKE '%create_task%'
+    AND pg_get_constraintdef(oid) LIKE '%log_note%') THEN
+    failures := failures || ARRAY['agent proposal create_task/log_note kind constraint'];
+  END IF;
+
+  IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = to_regclass('public.crm_agent_proposals')
+    AND conname = 'crm_agent_proposals_status_check'
+    AND pg_get_constraintdef(oid) LIKE '%executing%'
+    AND pg_get_constraintdef(oid) LIKE '%failed%'
+    AND pg_get_constraintdef(oid) LIKE '%delivery_uncertain%') THEN
+    failures := failures || ARRAY['agent proposal lifecycle status constraint'];
+  END IF;
+
+  IF to_regclass('public.crm_agent_proposals_ask_action_uidx') IS NULL THEN
+    failures := failures || ARRAY['agent proposal ask action idempotency unique index'];
   END IF;
 
   IF cardinality(failures) > 0 THEN

@@ -508,10 +508,10 @@ CREATE TABLE public.crm_agent_proposals (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT crm_agent_proposals_confidence_bps_check CHECK (((confidence_bps >= 0) AND (confidence_bps <= 10000))),
-    CONSTRAINT crm_agent_proposals_kind_check CHECK ((kind = ANY (ARRAY['reply_response'::text, 'quote_revision'::text, 'stage_move'::text, 'buying_committee_add'::text, 'opt_out_compliance'::text, 'portal_link_send'::text, 'cadence_send'::text]))),
+    CONSTRAINT crm_agent_proposals_kind_check CHECK ((kind = ANY (ARRAY['reply_response'::text, 'quote_revision'::text, 'stage_move'::text, 'buying_committee_add'::text, 'opt_out_compliance'::text, 'portal_link_send'::text, 'cadence_send'::text, 'create_task'::text, 'log_note'::text]))),
     CONSTRAINT crm_agent_proposals_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
     CONSTRAINT crm_agent_proposals_risk_check CHECK ((risk = ANY (ARRAY['low'::text, 'standard'::text, 'high'::text]))),
-    CONSTRAINT crm_agent_proposals_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'approved'::text, 'declined'::text, 'executed'::text, 'expired'::text])))
+    CONSTRAINT crm_agent_proposals_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'approved'::text, 'executing'::text, 'declined'::text, 'executed'::text, 'failed'::text, 'delivery_uncertain'::text, 'expired'::text])))
 );
 
 ALTER TABLE ONLY public.crm_agent_proposals FORCE ROW LEVEL SECURITY;
@@ -4827,6 +4827,12 @@ CREATE INDEX crm_agent_leases_org_expires_idx ON public.crm_agent_leases USING b
 --
 
 CREATE INDEX crm_agent_principals_status_idx ON public.crm_agent_principals USING btree (org_id, status);
+
+--
+-- Name: crm_agent_proposals_ask_action_uidx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX crm_agent_proposals_ask_action_uidx ON public.crm_agent_proposals USING btree (org_id, ((payload_json ->> 'ask_session_id'::text)), ((payload_json ->> 'ask_action_id'::text))) WHERE (((payload_json ->> 'ask_session_id'::text) IS NOT NULL) AND ((payload_json ->> 'ask_action_id'::text) IS NOT NULL));
 
 --
 -- Name: crm_agent_proposals_pending_cadence_step_uidx; Type: INDEX; Schema: public; Owner: -

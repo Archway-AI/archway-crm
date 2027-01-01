@@ -1,24 +1,82 @@
-import { applyPrivacyTier, mailboxReplyContent, type MailboxPrivacyTier, type SyncedEmailMessage } from '@archwayai/crm-mail';
+import { applyPrivacyTier, mailboxReplyContent, normalizeInboundText, type MailboxPrivacyTier, type SyncedEmailMessage } from '@archwayai/crm-mail';
 import { CrmWave6Repository, type ActorContext } from '@archwayai/crm-db';
 import type { CrmAiClient, CrmAiExecutionMeta } from './ai-gateway.js';
 import type { CrmWorkerDeps } from './index.js';
 
-const OPT_OUT = /\b(unsubscribe|opt[\s-]?out|remove\s+me|take\s+me\s+off|stop\s+(?:emailing|contacting)|do\s+not\s+(?:contact|email))\b/i;
+const STANDALONE_OPT_OUT = /^(?:please\s+)?(?:stop|unsubscribe|opt[\s-]?out|remove|no\s+more)$/i;
+const REJECTION_CONTEXT = /\b(?:not\s+interested|no\s+thanks?|no\s+thank\s+you)\b/i;
+const STANDALONE_STOP_CLAUSE = /^(?:please\s+)?stop$/i;
+const OPT_OUT_POSITIVE =
+  /\b(unsubscribe(?:\s+me)?|opt(?:\s+me)?[\s-]+out|opt[\s-]?out|remove\s+(?:me|my\s+(?:email(?:\s+address)?|address))|delete\s+my\s+(?:email(?:\s+address)?|address)|take\s+me\s+off(?:\s+(?:this|your|the)\s+(?:mailing\s+)?list)?|stop\s+(?:emailing|messaging|contacting|reaching\s+out|sending(?:\s+me)?(?:\s+(?:any(?:\s*more)?|more|further|these|your))?\s+(?:emails?|messages?|mail|outreach)))\b/i;
+const OPT_OUT_DIRECTIVE =
+  /\b((?:do\s+not|don't|never)\s+(?:contact|email|message|reach\s+out(?:\s+to)?|send(?:\s+me)?(?:\s+(?:any(?:\s*more)?|more|further|these|your))?\s+(?:emails?|messages?|mail|outreach))|no\s+more\s+(?:emails?|messages?|mail|outreach))\b/i;
 
-function explicitOptOut(subject: string, body: string): string | undefined {
-  // Reply and forward subjects may describe the previous message. Check the sender’s own lines.
-  const lines = body.split(/\r?\n/);
-  if (!/^\s*(?:re|fw|fwd):/i.test(subject)) lines.unshift(subject);
-  for (const raw of lines) {
-    const line = raw.trim();
-    if (/^(?:On .+ wrote:|-+\s*(?:Original Message|Forwarded message)\s*-+|--$)/i.test(line)) break;
+function extractAuthorReplyLines(body: string): string[] {
+  const rawLines = normalizeInboundText(body).split(/\r?\n/);
+  const authorLines: string[] = [];
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i]!.trim();
+    if (
+      /^On\s+.+\s+wrote:\s*$/i.test(line) ||
+      (/^On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|[A-Z][a-z]{2},?\s|\d)/i.test(line) &&
+        rawLines.slice(i + 1, i + 3).some((next) => /wrote:\s*$/i.test(next.trim()))) ||
+      /^-{2,}\s*(?:Original Message|Forwarded message)\s*-{2,}$/i.test(line) ||
+      /^Begin forwarded message:\s*$/i.test(line) ||
+      (/^From:\s*.+$/i.test(line) &&
+        rawLines.slice(i + 1, i + 4).some((next) => /^(?:Sent|Date|To|Subject):/i.test(next.trim()))) ||
+      /^--\s*$/.test(line) ||
+      /^Sent from my (?:iPhone|iPad|Android|Galaxy|Pixel|BlackBerry|Mobile)/i.test(line)
+    ) {
+      break;
+    }
     if (!line || line.startsWith('>')) continue;
-    for (const clause of line.split(/[.!?;,]/)) {
-      const match = OPT_OUT.exec(clause);
+    authorLines.push(line);
+  }
+  return authorLines;
+}
+
+function explicitOptOut(
+  subject: string,
+  body: string,
+  opts?: { bodyAvailable?: boolean },
+): string | undefined {
+  // Reply and forward subjects may describe the previous message. Check the sender's own lines.
+  const lines = extractAuthorReplyLines(body);
+  const normalizedSubject = normalizeInboundText(subject).trim();
+  if (normalizedSubject && !/^\s*(?:re|fw|fwd):/i.test(normalizedSubject)) {
+    lines.unshift(normalizedSubject);
+  } else if (normalizedSubject && opts?.bodyAvailable === false && lines.length === 0) {
+    const strippedSubject = normalizedSubject.replace(/^(?:\s*(?:re|fw|fwd):\s*)+/i, '').trim();
+    if (strippedSubject) lines.unshift(strippedSubject);
+  }
+
+  for (const line of lines) {
+    const compactLine = line.replace(/^[\s"'`(*\-•]+|[\s"'`)*.,!?;:]+$/g, '').trim();
+    const standalone = STANDALONE_OPT_OUT.exec(compactLine);
+    if (standalone) return standalone[0];
+
+    const hasRejectionContext = REJECTION_CONTEXT.test(line);
+    for (const rawClause of line.split(/[.!?;,]+/)) {
+      const clause = rawClause.trim();
+      if (!clause) continue;
+
+      if (hasRejectionContext && STANDALONE_STOP_CLAUSE.test(clause)) {
+        return clause;
+      }
+
+      const directiveMatch = OPT_OUT_DIRECTIVE.exec(clause);
+      if (directiveMatch) {
+        const beforeDirective = clause.slice(0, directiveMatch.index).trim();
+        if (!/\bif\s+(?:you|they|we)\s*$/i.test(beforeDirective)) {
+          return directiveMatch[0];
+        }
+      }
+
+      const match = OPT_OUT_POSITIVE.exec(clause);
       if (!match) continue;
       const before = clause.slice(0, match.index).trim();
       const after = clause.slice(match.index + match[0].length).trim();
-      if (/\b(?:not|never|no\s+longer|don['’]t|didn['’]t|cannot|can['’]t)\b/i.test(before)) continue;
+      if (/\b(?:not|never|no\s+longer|don't|didn't|cannot|can't|won't|wouldn't|shouldn't)\b/i.test(before)) continue;
       if (/\b(?:to|or|click|reply|type|select|link|the)$/i.test(before) && !/\b(?:(?:want|like|need|wish)(?: you)?|writing|asking|requesting|trying) to$/i.test(before)) continue;
       if (/^(?:link|button|page|option|here|click|by|at|https?:|instructions)/i.test(after)) continue;
       return match[0];
@@ -28,7 +86,8 @@ function explicitOptOut(subject: string, body: string): string | undefined {
 
 export function prepareMailboxMessage(message: SyncedEmailMessage, tier: MailboxPrivacyTier) {
   const redacted = applyPrivacyTier(message, tier);
-  return message.direction === 'inbound' && explicitOptOut(message.subject, message.bodyText ?? '')
+  return message.direction === 'inbound' &&
+    explicitOptOut(message.subject, message.bodyText ?? '', { bodyAvailable: redacted.bodyAvailable })
     ? { ...redacted, explicitOptOut: true }
     : redacted;
 }
@@ -426,6 +485,11 @@ export async function processInboundReplyIntent(
       addressSuppressed?: boolean;
       ambiguousProposalId?: string | null;
       withdrawal?: { personUpdated: boolean; stoppedCadenceIds: string[] };
+      bodyAvailable?: boolean;
+      bodyOmittedByPrivacyTier?: boolean;
+      metadataReviewRequired?: boolean;
+      metadataReviewProposalId?: string | null;
+      pausedCadenceIds?: string[];
     };
     classifier?: (arg: {
       fromEmail: string;
@@ -499,6 +563,111 @@ export async function processInboundReplyIntent(
   }
   const resolvedDealId = deal ? String(deal.id) : null;
   const dealTitle = deal?.title ? String(deal.title) : null;
+  const targetObjectSlug = resolvedDealId ? 'deal' : resolvedPersonId ? 'person' : null;
+  const targetRecordId = resolvedDealId ?? resolvedPersonId;
+
+  // Fail-safe privacy review path: when mailbox privacy mode hid the reply body and subject alone
+  // did not trigger explicit opt-out, surface a human-review opt_out_compliance proposal instead of
+  // classifying an unreadable reply as an ordinary general question.
+  if (
+    opts.mailboxEvent?.metadataReviewRequired &&
+    !opts.mailboxEvent.withdrawal &&
+    !opts.mailboxEvent.addressSuppressed &&
+    !explicitOptOut(input.subject, input.bodyText, { bodyAvailable: opts.mailboxEvent.bodyAvailable })
+  ) {
+    const baseSubject = input.subject.trim()
+      ? /^re:/i.test(input.subject.trim())
+        ? input.subject.trim()
+        : `Re: ${input.subject.trim()}`
+      : `Re: ${dealTitle ?? 'Your Archway inquiry'}`;
+    const classification: ReplyIntentClassification = {
+      intent: 'general_question',
+      confidenceBps: 7500,
+      urgency: 'high',
+      risk: 'high',
+      proposalKind: 'opt_out_compliance',
+      headline: `Review inbound reply from ${input.fromEmail} (body hidden by ${opts.mailboxEvent.tier})`,
+      rationale: `Inbound reply from ${input.fromEmail} arrived while mailbox privacy mode (${opts.mailboxEvent.tier}) omitted the full reply body. Automated cadence sends are halted fail-safe on stop-on-reply; review the reply before resuming outreach.`,
+      extractedSignals: {
+        procurementEmails: [],
+        mentionsSecurityReview: false,
+      },
+      draftReplySubject: baseSubject,
+      draftReplyText: '',
+    };
+    const aiMeta: CrmAiExecutionMeta = {
+      provider: 'deterministic',
+      model: 'privacy-review-guard-v1',
+      usedLlm: false,
+    };
+
+    let proposal: Record<string, unknown> | null = opts.mailboxEvent.metadataReviewProposalId
+      ? {
+          id: opts.mailboxEvent.metadataReviewProposalId,
+          status: 'pending',
+          kind: 'opt_out_compliance',
+          intent: 'metadata_only_reply_requires_review',
+        }
+      : null;
+
+    const reviewPersonId = resolvedPersonId ?? ambiguousPersonIds[0] ?? null;
+    const reviewObjectSlug = resolvedDealId ? 'deal' : reviewPersonId ? 'person' : null;
+    const reviewRecordId = resolvedDealId ?? reviewPersonId;
+
+    if (!proposal && reviewObjectSlug && reviewRecordId) {
+      proposal = await wave6.createAgentProposal(agentCtx, {
+        kind: 'opt_out_compliance',
+        intent: 'metadata_only_reply_requires_review',
+        confidenceBps: classification.confidenceBps,
+        risk: 'high',
+        status: 'pending',
+        objectSlug: reviewObjectSlug,
+        recordId: reviewRecordId,
+        dealId: resolvedDealId,
+        personId: reviewPersonId,
+        headline: classification.headline,
+        rationale: classification.rationale,
+        payload: {
+          reason: 'metadata_only_reply_requires_review',
+          from_email: input.fromEmail,
+          subject: input.subject,
+          external_message_id: input.externalMessageId ?? null,
+          privacy_tier: opts.mailboxEvent.tier,
+          body_available: false,
+          body_omitted_by_privacy_tier: true,
+          paused_cadence_ids: opts.mailboxEvent.pausedCadenceIds ?? [],
+        },
+      });
+    }
+
+    if (deps.onEvent) {
+      await deps.onEvent(ctx.orgId, 'crm_inbound_reply_metadata_review_required', {
+        from_email: input.fromEmail,
+        person_id: resolvedPersonId,
+        deal_id: resolvedDealId,
+        proposal_id: proposal ? String(proposal.id) : null,
+        privacy_tier: opts.mailboxEvent.tier,
+        reason: 'metadata_only_reply_requires_review',
+        body_available: false,
+        body_omitted_by_privacy_tier: true,
+        paused_cadences: opts.mailboxEvent.pausedCadenceIds?.length ?? 0,
+        paused_cadence_ids: opts.mailboxEvent.pausedCadenceIds ?? [],
+        occurred_at: new Date().toISOString(),
+      });
+    }
+
+    return {
+      classification,
+      aiMeta,
+      resolvedPersonId,
+      resolvedDealId,
+      identityResolution,
+      ambiguousPersonIds,
+      addressSuppressed: false,
+      proposal,
+      createdTaskId: null,
+    };
+  }
 
   let classification: ReplyIntentClassification;
   let aiMeta: CrmAiExecutionMeta;
@@ -533,9 +702,6 @@ export async function processInboundReplyIntent(
     classification = out.classification;
     aiMeta = out.aiMeta;
   }
-
-  const targetObjectSlug = resolvedDealId ? 'deal' : resolvedPersonId ? 'person' : null;
-  const targetRecordId = resolvedDealId ?? resolvedPersonId;
 
   // Immediate zero-lag compliance enforcement on opt-out
   if (classification.intent === 'unsubscribe_optout') {

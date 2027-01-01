@@ -43,11 +43,13 @@ export interface CreateAgentProposalInput {
     | 'buying_committee_add'
     | 'opt_out_compliance'
     | 'portal_link_send'
-    | 'cadence_send';
+    | 'cadence_send'
+    | 'create_task'
+    | 'log_note';
   intent: string;
   confidenceBps: number;
   risk: 'low' | 'standard' | 'high';
-  status?: 'pending' | 'approved' | 'declined' | 'executed' | 'expired';
+  status?: 'pending' | 'approved' | 'executing' | 'declined' | 'executed' | 'failed' | 'delivery_uncertain' | 'expired';
   objectSlug: string;
   recordId: string;
   dealId?: string | null;
@@ -671,6 +673,79 @@ export class CrmWave6Repository {
     });
   }
 
+  /**
+   * Idempotently queues an Ask agent proposal keyed by `(org_id, ask_session_id, ask_action_id)`
+   * backed by the partial unique index `crm_agent_proposals_ask_action_uidx`.
+   */
+  async createOrGetAskAgentProposal(
+    ctx: ActorContext,
+    input: CreateAgentProposalInput,
+  ): Promise<{ proposal: Record<string, unknown>; deduplicated: boolean }> {
+    const payload = input.payload ?? {};
+    const askSessionId = typeof payload.ask_session_id === 'string' ? payload.ask_session_id.trim() : '';
+    const askActionId = typeof payload.ask_action_id === 'string' ? payload.ask_action_id.trim() : '';
+    if (!askSessionId || !askActionId) {
+      const proposal = await this.createAgentProposal(ctx, input);
+      return { proposal, deduplicated: false };
+    }
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const inserted = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_agent_proposals (
+           org_id, kind, intent, confidence_bps, risk, status,
+           object_slug, record_id, deal_id, person_id,
+           headline, rationale, draft_reply_subject, draft_reply_text,
+           payload_json, ledger_action_id, ledger_receipt_id, created_by
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6,
+           $7, $8, $9, $10,
+           $11, $12, $13, $14,
+           $15::jsonb, $16, $17, $18
+         )
+         ON CONFLICT (org_id, (payload_json->>'ask_session_id'), (payload_json->>'ask_action_id'))
+           WHERE payload_json->>'ask_session_id' IS NOT NULL
+             AND payload_json->>'ask_action_id' IS NOT NULL
+         DO NOTHING
+         RETURNING *`,
+        [
+          ctx.orgId,
+          input.kind,
+          input.intent,
+          Math.max(0, Math.min(10000, Math.round(input.confidenceBps))),
+          input.risk,
+          input.status ?? 'pending',
+          input.objectSlug,
+          input.recordId,
+          input.dealId ?? null,
+          input.personId ?? null,
+          input.headline,
+          input.rationale,
+          input.draftReplySubject ?? null,
+          input.draftReplyText ?? null,
+          JSON.stringify(payload),
+          input.ledgerActionId ?? null,
+          input.ledgerReceiptId ?? null,
+          ctx.actorId,
+        ],
+      );
+      if (inserted.rows[0]) {
+        return { proposal: inserted.rows[0], deduplicated: false };
+      }
+      const existing = await client.query<Record<string, unknown>>(
+        `SELECT * FROM public.crm_agent_proposals
+         WHERE org_id = $1
+           AND (payload_json->>'ask_session_id') = $2
+           AND (payload_json->>'ask_action_id') = $3
+         ORDER BY created_at ASC
+         LIMIT 1`,
+        [ctx.orgId, askSessionId, askActionId],
+      );
+      if (!existing.rows[0]) {
+        throw new CrmDomainError(409, 'PROPOSAL_CONFLICT', 'Ask proposal conflict could not be resolved.');
+      }
+      return { proposal: existing.rows[0], deduplicated: true };
+    });
+  }
+
   async listAgentProposals(
     ctx: ActorContext,
     opts: { status?: string; limit?: number } = {},
@@ -721,9 +796,11 @@ export class CrmWave6Repository {
     ctx: ActorContext,
     proposalId: string,
     opts: {
-      status: 'approved' | 'declined' | 'executed';
+      status: 'approved' | 'executing' | 'declined' | 'executed' | 'failed' | 'delivery_uncertain';
       recipient?: { email: string; personId: string };
       declineReason?: string | null;
+      failureReason?: string | null;
+      executionResult?: Record<string, unknown> | null;
       ledgerActionId?: string | null;
       ledgerReceiptId?: string | null;
       activitySummary?: string;
@@ -773,28 +850,46 @@ export class CrmWave6Repository {
           throw new CrmDomainError(409, 'PROPOSAL_UNAVAILABLE', 'This proposal is being updated. Refresh to review it.');
         }
       }
+      const payloadPatch: Record<string, unknown> = {};
+      if (opts.executionResult !== undefined && opts.executionResult !== null) {
+        payloadPatch.execution_result = opts.executionResult;
+      }
+      if (opts.failureReason !== undefined && opts.failureReason !== null) {
+        payloadPatch.failure_reason = opts.failureReason;
+      }
+      const hasPayloadPatch = Object.keys(payloadPatch).length > 0;
+
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_agent_proposals SET
            status = $2,
            decline_reason = COALESCE($3, decline_reason),
            ledger_action_id = COALESCE($4, ledger_action_id),
            ledger_receipt_id = COALESCE($5, ledger_receipt_id),
+           payload_json = CASE
+             WHEN $7::jsonb IS NOT NULL THEN COALESCE(payload_json, '{}'::jsonb) || $7::jsonb
+             ELSE payload_json
+           END,
            decided_by = $6,
            decided_at = now(),
            updated_at = now()
          WHERE id = $1 AND (
            ($2 IN ('approved', 'declined') AND status = 'pending')
-           OR ($2 = 'executed' AND status = 'approved' AND decided_by = $6
+           OR ($2 = 'executing' AND status = 'approved' AND decided_by = $6
+             AND ledger_action_id IS NOT DISTINCT FROM $4)
+           OR ($2 IN ('executed', 'failed', 'delivery_uncertain') AND status = 'executing' AND decided_by = $6
+             AND ledger_action_id IS NOT DISTINCT FROM $4)
+           OR ($2 = 'executed' AND status = 'approved' AND kind = 'cadence_send' AND decided_by = $6
              AND ledger_action_id IS NOT DISTINCT FROM $4)
          )
          RETURNING *`,
         [
           proposalId,
           opts.status,
-          opts.declineReason ?? null,
+          opts.declineReason ?? opts.failureReason ?? null,
           opts.ledgerActionId ?? null,
           opts.ledgerReceiptId ?? null,
           ctx.actorId,
+          hasPayloadPatch ? JSON.stringify(payloadPatch) : null,
         ],
       );
       const row = res.rows[0];
@@ -845,6 +940,8 @@ export class CrmWave6Repository {
             intent: row.intent,
             kind: row.kind,
             decline_reason: opts.declineReason ?? null,
+            failure_reason: opts.failureReason ?? null,
+            execution_result: opts.executionResult ?? null,
             ledger_action_id: opts.ledgerActionId ?? null,
           }),
           opts.ledgerReceiptId ?? null,
