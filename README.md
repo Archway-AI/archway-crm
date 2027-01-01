@@ -6,7 +6,7 @@
 [![PostgreSQL 18](https://img.shields.io/badge/PostgreSQL-18_FORCE_RLS-336791.svg)](docs/database.md)
 [![Rust / WASM](https://img.shields.io/badge/Kernel-Rust_%2F_WASM-dea584.svg)](crates/crm-kernel)
 
-Archway CRM is an Apache-2.0, self-hosted B2B CRM built on Rust and WebAssembly (`crates/crm-kernel`), TypeScript and Hono, PostgreSQL 18 with `FORCE ROW LEVEL SECURITY` across 91 tenant tables, Next.js 16, Astro 5, and optional Temporal. Every query compiles through the Rust and WASM kernel with zero raw SQL interpolation. Every tenant table fails closed under the least-privilege `crm_app` role, and every high-risk AI action requires an explicit approval warrant.
+Archway CRM is an Apache-2.0, self-hosted B2B CRM built on Rust and WebAssembly (`crates/crm-kernel`), TypeScript and Hono, PostgreSQL 18 with `FORCE ROW LEVEL SECURITY` across 93 tenant tables, Next.js 16, Astro 5, and optional Temporal. Every query compiles through the Rust and WASM kernel with zero raw SQL interpolation. Every tenant table fails closed under the least-privilege `crm_app` role, and every high-risk AI action requires an explicit approval warrant.
 
 [![Archway CRM interactive buyer quote portal](docs/assets/crm-deal-room-portal.png)](https://portals.crm.archwayai.com/q/demo)
 
@@ -20,11 +20,11 @@ cd archway-crm
 ./deploy/single-host/up.sh --seed
 ```
 
-`./deploy/single-host/up.sh --seed` generates random local secrets in `deploy/.env` (mode `0600`), including `CRM_VAULT_MASTER_KEY`, `CRM_PORTAL_SIGNING_SECRET`, and `CRM_REPLY_SIGNING_SECRET`. It runs migrations `0001` through `0028` as `crm_admin` to provision the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`), seeds sample companies, people, deals, quotes, and signed buyer portal links as `crm_app`, and starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`. Pass `--profile temporal` to Docker Compose to start the optional local Temporal dev server.
+`./deploy/single-host/up.sh --seed` generates random local secrets in `deploy/.env` (mode `0600`), including `ARCHWAY_CRM_SESSION_SECRET`, `CRM_VAULT_MASTER_KEY`, `CRM_PORTAL_SIGNING_SECRET`, and `CRM_REPLY_SIGNING_SECRET`, with `ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL=0`. It runs migrations `0001` through `0029` as `crm_admin` to provision the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`), seeds the default `b2b-core` SaaS workspace (companies, people, deals, subscriptions, quotes, and signed buyer portal links) as `crm_app`, and starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`. Pass `--pack b2b-wholesale-commerce` or `--pack agency-partnerships` to `archway-crm seed` for optional vertical starter packs. Pass `--profile temporal` to Docker Compose to start the optional local Temporal dev server.
 
 Open the local endpoints after boot:
 
-- Operator workspace at `http://127.0.0.1:3020/today`
+- Operator workspace at `http://127.0.0.1:3020/today` (first visit opens `/sign-in` to create the initial local admin account)
 - Interactive OpenAPI 3.1 explorer at `http://127.0.0.1:4201/v1/docs`
 - Public buyer portals at `http://127.0.0.1:4321/`
 - Temporal UI at `http://127.0.0.1:8233/` (optional, when started with `--profile temporal`)
@@ -86,7 +86,7 @@ This table compares what Archway CRM ships today against common solo-founder GTM
 | Browser clipping | Zero-dependency Manifest V3 Chromium Browser Clipper (`apps/extension`) with DOM extraction for LinkedIn profiles, LinkedIn company pages, Gmail threads, and arbitrary web pages. | Clips over `/v1/mcp` (`crm_clip_upsert`) with duplicate lookup and Record 360 sidebar. |
 | Quotes, CPQ, and buyer rooms | Multi-pipeline CPQ quotes with BigInt FX, volume tiers, multi-page Unicode Quote PDFs, and signed Buyer Deal Rooms (`/q/`, `/apply/`, `/book/`, `/estimate/`). | Buyer rooms run on `apps/portals` (`@astrojs/node`) and verify HMAC-signed tokens minted with `CRM_PORTAL_SIGNING_SECRET`. |
 | Email deliverability and sync | AWS SES SigV4 and Resend transactional mail with bounce suppression and RFC 8058 one-click unsubscribe, plus Gmail, Microsoft 365, IMAP/SMTP, and Cloudflare BCC rep mailboxes. | Bulk marketing campaigns stay out of scope (transactional Lane 2 blocks cold outbound). New single-host installs start with `CRM_DISABLE_AUTOMATED_OUTBOUND=1`. |
-| Auth, SSO, and AI approvals | Standalone mode authenticates with `ARCHWAY_CRM_TOKEN` on loopback (`127.0.0.1`), or with Archway Console OAuth 2.1 PKCE for multi-user deployments. High-risk governed agent approvals verify `war_v1` warrants from Archway Action Ledger (`ARCHWAY_ACTION_LEDGER_URL`). | Place standalone deployments behind reverse-proxy authentication before exposing them beyond localhost. The Enterprise SSO panel manages the SAML and OIDC provider directory. Interactive browser OIDC sign-in runs via Archway Console or reverse-proxy SSO. |
+| Auth, SSO, and AI approvals | Built-in standalone email and password sign-in with first-run admin setup at `/sign-in`, scrypt password hashes (`crm_local_users`), AES-256-GCM encrypted `HttpOnly` sessions (`ARCHWAY_CRM_SESSION_SECRET`), and SCIM deactivation enforcement. Standalone mode also runs `PostgresLocalActionLedger` (`crm_local_warrants`) to issue single-use, target-bound local approval warrants for `closed_won` moves, quote sends, and destructive pipeline edits, or pairs with Archway Console OAuth 2.1 PKCE and Archway Action Ledger (`ARCHWAY_ACTION_LEDGER_URL`). | Keep `ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL=0` in production. The Enterprise SSO panel manages the SAML and OIDC provider directory; interactive browser SAML and OIDC SSO runs via Archway Console or external reverse-proxy SSO. |
 
 ## Architecture
 
@@ -96,8 +96,8 @@ flowchart LR
   PORTALS["Buyer Portals (Astro 5, :4321)"] --> API
   AGENTS["AI Agents, CLI and SDKs (/v1/mcp)"] --> API
   API --> KERNEL["crm-kernel (Rust / WASM)"]
-  API --> PG[("PostgreSQL 18 (91 FORCE RLS tables)")]
-  API --> LEDGER["Approval Gate (Action Ledger warrants)"]
+  API --> PG[("PostgreSQL 18 (93 FORCE RLS tables)")]
+  API --> LEDGER["Approval Gate (Local PG or Action Ledger warrants)"]
   WORKER["Background Worker (PostgreSQL polling)"] --> PG
   WORKER --> MAIL["Mail and Sync (Gmail, M365, IMAP, Resend, SES)"]
   PG -.-> EXPORT["NDJSON Snapshots (DuckDB / Parquet export)"]
@@ -127,7 +127,7 @@ flowchart LR
 
 ## Documentation
 
-- [docs/database.md](docs/database.md) explains PostgreSQL 18 `FORCE ROW LEVEL SECURITY` across 91 tenant tables, migrations `0001` through `0028`, and least-privilege role separation.
+- [docs/database.md](docs/database.md) explains PostgreSQL 18 `FORCE ROW LEVEL SECURITY` across 93 tenant tables, migrations `0001` through `0029`, and least-privilege role separation.
 - [deploy/DEPLOY.md](deploy/DEPLOY.md) explains single-host Docker Compose self-hosting and cloud deployment on Vercel, Neon, and DigitalOcean.
 - [docs/GTM-CAPTURE.md](docs/GTM-CAPTURE.md) and [docs/LEAD-EVENTS.md](docs/LEAD-EVENTS.md) cover inbound lead capture, routing, GTM scores, and web form subscriptions.
 - [docs/RFC-PHASE-0.md](docs/RFC-PHASE-0.md) covers architecture, spike results, custom objects, and email lanes.
@@ -140,7 +140,7 @@ flowchart LR
 - `crates/crm-kernel` compiles Filter ASTs to parameterized PostgreSQL SQL, evaluates Stage-Gate Blueprints and formulas, scores dedupe and relationship warmth, computes RFC 8785 digests, and scans for raw secrets.
 - `packages/kernel-wasm` loads the WebAssembly build of `crm-kernel` in Node and browsers.
 - `packages/contracts` holds Zod request schemas, natural-language filter parsing, CSV and incumbent CRM importers, signed portal tokens, multi-page Unicode quote PDF rendering, and OIDC JWT verification.
-- `packages/db` and `sql/` contain migrations `0001` through `0028` (91 `FORCE RLS` tables), least-privilege role setup, 1-RTT CTE repositories, multi-pipeline administration, commercial eligibility lookups, hybrid RRF and semantic search, zero-write simulation, multi-agent leases, webhooks, RBAC, forecasting, CPQ, calendars, documents, and enterprise admin repositories.
+- `packages/db` and `sql/` contain migrations `0001` through `0029` (93 `FORCE RLS` tables), least-privilege role setup, standalone auth and local warrant tables, 1-RTT CTE repositories, multi-pipeline administration, commercial eligibility lookups, hybrid RRF and semantic search, zero-write simulation, multi-agent leases, webhooks, RBAC, forecasting, CPQ, calendars, documents, and enterprise admin repositories.
 - `packages/config` plans and applies `archway.crm.config.v1` starter packs with `$secretRef` validation.
 - `packages/mail` implements 4 rep email adapters (Gmail, Microsoft 365, IMAP/SMTP, Cloudflare BCC) and 2 transactional transports (Resend, Amazon SES SigV4) with cold-outbound blocking.
 - `packages/semantic-layer` exports the `crm_revenue` metrics group, integer-cents Pipeline Waterfall analytics, and DuckDB-compatible rollup SQL.

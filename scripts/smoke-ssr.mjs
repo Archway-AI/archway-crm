@@ -69,7 +69,7 @@ try {
     ['/directory/person', 'Maya Chen'],
     ['/directory/people', 'Maya Chen'],
     ['/directory/lists', 'Q1 Target Wholesale Accounts'],
-    ['/directory/wholesale_contract', 'WC-2026-014'],
+    ['/directory/subscription', 'SUB-2026-014'],
     ['/reports', 'Reports'],
     ['/catalog', 'CRM settings'],
     ['/catalog?tab=forms', 'Web forms'],
@@ -77,7 +77,7 @@ try {
     ['/records/deal/01944444-3000-7000-8000-000000000001', 'Buying Committee'],
     ['/records/company/01944444-1000-7000-8000-000000000001', 'example.com'],
     ['/records/person/01944444-2000-7000-8000-000000000001', 'See relationship details'],
-    ['/records/wholesale_contract/01944444-4000-7000-8000-000000000001', 'Contract Code'],
+    ['/records/subscription/01944444-4000-7000-8000-000000000001', 'Subscription Code'],
   ];
 
   for (const [route, expectedText] of routes) {

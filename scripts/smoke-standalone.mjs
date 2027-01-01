@@ -13,7 +13,7 @@ const companies = await fetch('http://127.0.0.1:4201/v1/objects/company/query', 
 assert.equal(companies.status, 200);
 const result = await companies.json();
 assert.equal(result.ok, true);
-assert.ok(result.rows.some(row => row.domain_norm === 'northstarroasters.com'), 'Missing seeded company');
+assert.ok(result.rows.some(row => row.domain_norm === 'acmecloud.io'), 'Missing seeded company');
 const today = await fetch('http://127.0.0.1:3020/today', {
   redirect: 'error',
   signal: AbortSignal.timeout(30000),

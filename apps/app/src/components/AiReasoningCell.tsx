@@ -509,8 +509,9 @@ export function deriveAccountGrade(
   // Custom object fallback
   const vals = (row.values_json as Record<string, unknown> | undefined) ?? {};
   const entries = Object.entries(vals).filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== '');
-  const tier = readText(vals.tier) || readText(vals.status);
-  const commitment = readFiniteNumber(vals.annual_commitment) ?? readFiniteNumber(vals.amount_cents);
+  const tier = readText(vals.plan_tier) || readText(vals.tier) || readText(vals.status);
+  const commitment =
+    readFiniteNumber(vals.annual_commitment) ?? readFiniteNumber(vals.mrr_cents) ?? readFiniteNumber(vals.amount_cents);
   const createdAt = readText(row.created_at);
 
   const score = clampScore(
