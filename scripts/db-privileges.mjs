@@ -43,6 +43,7 @@ export async function withInstallation(adminUrl, run, adopted = false, makePool 
   const url = new URL(adminUrl);
   url.pathname = '/' + db;
   const pool = makePool(url.href, { pipeline: false });
+  if (typeof pool.on === 'function') pool.on('error', () => {});
   database.defer(() => pool.end());
   const roleQuery = "SELECT oid::text AS oid FROM pg_roles WHERE rolname = 'crm_app'";
   const client = await pool.connect();
@@ -224,7 +225,7 @@ const appendOnly = ['public.crm_audit_events', 'public.crm_config_revisions'];
 const tenantTables = [
   'crm_account_memories', 'crm_activities', 'crm_agent_ask_sessions', 'crm_agent_ask_threads',
   'crm_agent_eval_runs', 'crm_agent_leases', 'crm_agent_principals', 'crm_agent_proposals',
-  'crm_agent_runs', 'crm_audit_events', 'crm_bookings', 'crm_bulk_jobs', 'crm_cadence_dispatch_claims', 'crm_cadence_runs',
+  'crm_agent_runs', 'crm_audit_events', 'crm_bookings', 'crm_bulk_jobs', 'crm_buyer_effect_outbox', 'crm_cadence_dispatch_claims', 'crm_cadence_runs',
   'crm_calendar_connections', 'crm_capture_policies', 'crm_capture_suggestions', 'crm_companies',
   'crm_config_revisions', 'crm_connections_outbox', 'crm_custom_records', 'crm_deal_attribution_touches',
   'crm_deal_documents', 'crm_deal_line_items', 'crm_deal_room_comments',
@@ -333,6 +334,7 @@ function enforce(m) {
 
   const functions = {
     'public.archway_org_id()': 'pg_catalog',
+    'public.crm_buyer_effect_due_orgs(integer)': 'pg_catalog, pg_temp',
     'public.crm_connections_due_orgs(text)': 'pg_catalog, pg_temp',
     'public.crm_cosine_similarity(real[], real[])': 'pg_catalog, pg_temp',
     'public.crm_discover_active_orgs(integer)': 'pg_catalog, pg_temp',
@@ -344,7 +346,10 @@ function enforce(m) {
     const path = 'routines.' + name;
     requireAccess(path, fn, name === 'public.crm_reject_immutable_change()' ? [] : ['EXECUTE'], creator, rights.routines);
     assert.equal(fn.prokind, 'f', path);
-    const discovery = name === 'public.crm_discover_active_orgs(integer)' || name === 'public.crm_connections_due_orgs(text)';
+    const discovery =
+      name === 'public.crm_buyer_effect_due_orgs(integer)' ||
+      name === 'public.crm_discover_active_orgs(integer)' ||
+      name === 'public.crm_connections_due_orgs(text)';
     assert.equal(fn.prosecdef, discovery, path);
     assert.deepEqual(fn.proconfig, ['search_path=' + search], path + '.proconfig');
   }

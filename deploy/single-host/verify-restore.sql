@@ -83,11 +83,11 @@ BEGIN
       invalid_app := true;
     END IF;
   END LOOP;
-  -- Migration 0031 has 94 CRM tables. Check the sensitive relations by name too.
-  IF table_count < 94 OR EXISTS (
+  -- Migration 0032 has 95 CRM tables. Check the sensitive relations by name too.
+  IF table_count < 95 OR EXISTS (
     SELECT FROM unnest(ARRAY['crm_people','crm_companies','crm_deals','crm_audit_events',
       'crm_config_revisions','crm_cadence_dispatch_claims','crm_connections_outbox',
-      'crm_local_users','crm_local_warrants','crm_rest_idempotency_keys']) AS expected(name)
+      'crm_local_users','crm_local_warrants','crm_rest_idempotency_keys','crm_buyer_effect_outbox']) AS expected(name)
     WHERE NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace
       AND relname = expected.name AND relkind IN ('r','p'))) THEN
     failures := failures || ARRAY['incomplete CRM schema'];
@@ -105,9 +105,10 @@ BEGIN
   END IF;
   IF (SELECT count(*) FROM pg_proc WHERE oid IN (
        to_regprocedure('public.crm_discover_active_orgs(integer)'),
-       to_regprocedure('public.crm_connections_due_orgs(text)'))
+       to_regprocedure('public.crm_connections_due_orgs(text)'),
+       to_regprocedure('public.crm_buyer_effect_due_orgs(integer)'))
        AND prosecdef AND has_function_privilege(app, oid, 'EXECUTE')
-       AND NOT has_function_privilege(backup, oid, 'EXECUTE')) <> 2 THEN
+       AND NOT has_function_privilege(backup, oid, 'EXECUTE')) <> 3 THEN
     failures := failures || ARRAY['worker function grants'];
   END IF;
 
@@ -118,7 +119,8 @@ BEGIN
       ('public.crm_discover_active_orgs(integer)', 'public.crm_deals'),
       ('public.crm_discover_active_orgs(integer)', 'public.crm_mailboxes'),
       ('public.crm_discover_active_orgs(integer)', 'public.crm_cadence_runs'),
-      ('public.crm_connections_due_orgs(text)', 'public.crm_connections_outbox')
+      ('public.crm_connections_due_orgs(text)', 'public.crm_connections_outbox'),
+      ('public.crm_buyer_effect_due_orgs(integer)', 'public.crm_buyer_effect_outbox')
     ) AS dependency(signature, source_table)
     LEFT JOIN pg_proc p ON p.oid = to_regprocedure(dependency.signature)
     LEFT JOIN pg_roles r ON r.oid = p.proowner

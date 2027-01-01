@@ -2,6 +2,7 @@ import { withdrawConsent } from './withdraw-consent.js';
 import type { Pool } from 'pg';
 import { normalizeDomain, normalizeEmail } from '@archwayai/crm-contracts';
 import { initKernel } from '@archwayai/crm-kernel-wasm';
+import { enqueueBuyerEffectTx } from './buyer-outbox.js';
 import { withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import {
   CrmDomainError,
@@ -9,93 +10,13 @@ import {
   type ActorContext,
   type CrmRepository,
 } from './repository.js';
-import type { WorkingHoursRule } from './workspace.js';
-
-const DEFAULT_BOOKING_WORKING_HOURS: WorkingHoursRule = {
-  days: [1, 2, 3, 4, 5],
-  startHour: 9,
-  endHour: 17,
-  slotMinutes: 30,
-  bufferMinutes: 15,
-};
-
-const WEEKDAY_NAME_TO_INDEX: Record<string, number> = {
-  Sun: 0,
-  Mon: 1,
-  Tue: 2,
-  Wed: 3,
-  Thu: 4,
-  Fri: 5,
-  Sat: 6,
-};
-
-function getLocalDateParts(
-  date: Date,
-  timeZone: string,
-): { dateKey: string; dow: number; minutesSinceMidnight: number } | null {
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone,
-      weekday: 'short',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hourCycle: 'h23',
-    }).formatToParts(date);
-    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
-    const dow = WEEKDAY_NAME_TO_INDEX[get('weekday')];
-    const hour = Number(get('hour'));
-    const minute = Number(get('minute'));
-    const second = Number(get('second'));
-    if (dow === undefined || !Number.isFinite(hour) || !Number.isFinite(minute) || !Number.isFinite(second)) {
-      return null;
-    }
-    return {
-      dateKey: `${get('year')}-${get('month')}-${get('day')}`,
-      dow,
-      minutesSinceMidnight: hour * 60 + minute + second / 60,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function isSlotWithinWorkingHours(
-  startDate: Date,
-  endDate: Date,
-  rawWorkingHours: Partial<WorkingHoursRule> | null | undefined,
-  timeZone: string,
-): boolean {
-  const days =
-    Array.isArray(rawWorkingHours?.days) && rawWorkingHours.days.length > 0
-      ? rawWorkingHours.days
-      : DEFAULT_BOOKING_WORKING_HOURS.days;
-  const startHour =
-    typeof rawWorkingHours?.startHour === 'number' && Number.isFinite(rawWorkingHours.startHour)
-      ? rawWorkingHours.startHour
-      : DEFAULT_BOOKING_WORKING_HOURS.startHour;
-  const endHour =
-    typeof rawWorkingHours?.endHour === 'number' && Number.isFinite(rawWorkingHours.endHour)
-      ? rawWorkingHours.endHour
-      : DEFAULT_BOOKING_WORKING_HOURS.endHour;
-
-  const startLocal = getLocalDateParts(startDate, timeZone) ?? getLocalDateParts(startDate, 'UTC');
-  const endLocal = getLocalDateParts(endDate, timeZone) ?? getLocalDateParts(endDate, 'UTC');
-  if (!startLocal || !endLocal) return false;
-  if (!days.includes(startLocal.dow)) return false;
-
-  const endMinutes =
-    endLocal.dateKey === startLocal.dateKey
-      ? endLocal.minutesSinceMidnight
-      : endLocal.minutesSinceMidnight === 0 && endDate.getTime() - startDate.getTime() <= 24 * 3_600_000
-        ? 24 * 60
-        : -1;
-  if (endMinutes <= startLocal.minutesSinceMidnight) return false;
-  return startLocal.minutesSinceMidnight >= startHour * 60 && endMinutes <= endHour * 60;
-}
+import {
+  hasBusyIntervalConflict,
+  isSlotWithinWorkingHours,
+  normalizeWorkingHours,
+  parseExternalBusyIntervals,
+  type WorkingHoursRule,
+} from './workspace.js';
 
 function isPgExclusionViolation(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && (err as { code?: unknown }).code === '23P01');
@@ -867,11 +788,13 @@ export class CrmPhase2Repository {
     alreadyAccepted: boolean;
     dealTransitionedToWon: boolean;
     wonStageSlug: string | null;
+    outboxEffectKey: string;
   }> {
     const portal = await this.resolvePortalToken(orgId, tokenSha256, 'quote_room');
     const quoteId = String(portal.target_record_id ?? '');
+    const outboxEffectKey = `quote_accept:${quoteId}`;
 
-    return withOrgTx(this.pool, orgId, async (client) => {
+    const txResult = await withOrgTx(this.pool, orgId, async (client) => {
       const lockRes = await client.query<Record<string, unknown>>(
         `SELECT * FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
         [quoteId],
@@ -883,12 +806,17 @@ export class CrmPhase2Repository {
       const dealId = String(existing.deal_id);
       if (existingStatus === 'accepted') {
         return {
+          expired: false as const,
           quote: { ...existing, total_cents: Number(existing.total_cents) },
           dealId,
           alreadyAccepted: true,
           dealTransitionedToWon: false,
           wonStageSlug: null,
+          outboxEffectKey,
         };
+      }
+      if (existingStatus === 'expired') {
+        throw new CrmDomainError(409, 'QUOTE_EXPIRED', 'Quote has expired');
       }
       if (existingStatus !== 'draft' && existingStatus !== 'pending_approval' && existingStatus !== 'sent') {
         throw new CrmDomainError(
@@ -896,6 +824,17 @@ export class CrmPhase2Repository {
           'QUOTE_NOT_ACCEPTABLE',
           `Quote cannot be accepted in status '${existingStatus}'`,
         );
+      }
+
+      const expiresAtMs = existing.expires_at ? Date.parse(String(existing.expires_at)) : NaN;
+      if (Number.isFinite(expiresAtMs) && expiresAtMs <= Date.now()) {
+        await client.query(
+          `UPDATE public.crm_quotes
+           SET status = 'expired', updated_at = now()
+           WHERE id = $1`,
+          [quoteId],
+        );
+        return { expired: true as const };
       }
 
       const qRes = await client.query<Record<string, unknown>>(
@@ -906,6 +845,7 @@ export class CrmPhase2Repository {
         [quoteId],
       );
       const quote = qRes.rows[0]!;
+      const quoteCurrency = String(quote.currency ?? 'USD');
 
       let dealTransitionedToWon = false;
       let wonStageSlug: string | null = null;
@@ -924,10 +864,11 @@ export class CrmPhase2Repository {
                  probability_bps = 10000,
                  forecast_category = 'closed',
                  amount_cents = $3,
+                 currency = $4,
                  stage_entered_at = now(),
                  updated_at = now()
              WHERE id = $1`,
-            [dealId, wonStageSlug, Number(quote.total_cents)],
+            [dealId, wonStageSlug, Number(quote.total_cents), quoteCurrency],
           );
           dealTransitionedToWon = true;
         }
@@ -963,18 +904,118 @@ export class CrmPhase2Repository {
             mark_deal_won: input.mark_deal_won !== false,
             deal_transitioned_to_won: dealTransitionedToWon,
             won_stage_slug: wonStageSlug,
+            currency: quoteCurrency,
           }),
         ],
       );
 
+      const ctxRes = await client.query<{
+        ctx: {
+          deal: { id: string; title: string; owner_id: string | null } | null;
+          company: { id: string; name: string; domain_norm: string | null; commerce_company_id: string | null } | null;
+          line_items: Array<Record<string, unknown>>;
+          signers: Array<Record<string, unknown>>;
+        };
+      }>(
+        `SELECT jsonb_build_object(
+           'deal', (
+             SELECT jsonb_build_object('id', id, 'title', title, 'owner_id', owner_id)
+             FROM public.crm_deals WHERE id = $1 LIMIT 1
+           ),
+           'company', (
+             SELECT jsonb_build_object(
+               'id', c.id,
+               'name', c.name,
+               'domain_norm', c.domain_norm,
+               'commerce_company_id', c.commerce_company_id
+             )
+             FROM public.crm_companies c
+             WHERE c.id = (SELECT company_id FROM public.crm_deals WHERE id = $1 LIMIT 1)
+             LIMIT 1
+           ),
+           'line_items', COALESCE((
+             SELECT jsonb_agg(
+               jsonb_build_object(
+                 'id', li.id,
+                 'name', li.name,
+                 'sku', li.sku,
+                 'quantity', li.quantity,
+                 'unit_price_cents', li.unit_price_cents,
+                 'discount_bps', li.discount_bps,
+                 'line_total_cents', li.line_total_cents,
+                 'billing_interval', li.billing_interval,
+                 'commerce_variant_id', li.commerce_variant_id,
+                 'selling_plan_id', li.selling_plan_id
+               ) ORDER BY li.created_at ASC
+             )
+             FROM public.crm_quote_line_items li
+             WHERE li.quote_id = $2
+           ), '[]'::jsonb),
+           'signers', COALESCE((
+             SELECT jsonb_agg(row_to_json(sg) ORDER BY sg.signing_order ASC, sg.id ASC)
+             FROM (
+               SELECT * FROM public.crm_quote_signers
+               WHERE quote_id = $2
+               ORDER BY signing_order ASC, id ASC
+             ) sg
+           ), '[]'::jsonb)
+         ) AS ctx`,
+        [dealId, quoteId],
+      );
+      const handoffCtx = ctxRes.rows[0]?.ctx ?? { deal: null, company: null, line_items: [], signers: [] };
+      const signedAtIso = quote.signed_at ? new Date(String(quote.signed_at)).toISOString() : new Date().toISOString();
+
+      await enqueueBuyerEffectTx(client, {
+        orgId,
+        effectKey: outboxEffectKey,
+        kind: 'quote_accepted',
+        payload: {
+          quote: {
+            id: quoteId,
+            version_num: Number(quote.version_num),
+            title: String(quote.title ?? ''),
+            total_cents: Number(quote.total_cents),
+            currency: quoteCurrency,
+            signed_at: signedAtIso,
+          },
+          dealId,
+          deal: handoffCtx.deal,
+          company: handoffCtx.company,
+          line_items: handoffCtx.line_items ?? [],
+          signers: handoffCtx.signers ?? [],
+          signer: {
+            signer_name: input.signer_name,
+            signer_email: input.signer_email,
+            signer_title: input.signer_title ?? null,
+            po_number: input.po_number ?? null,
+          },
+          dealTransitionedToWon,
+          wonStageSlug,
+        },
+      });
+
       return {
+        expired: false as const,
         quote: { ...quote, total_cents: Number(quote.total_cents) },
         dealId,
         alreadyAccepted: false,
         dealTransitionedToWon,
         wonStageSlug,
+        outboxEffectKey,
       };
     });
+
+    if (txResult.expired) {
+      throw new CrmDomainError(409, 'QUOTE_EXPIRED', 'Quote has expired');
+    }
+    return {
+      quote: txResult.quote,
+      dealId: txResult.dealId,
+      alreadyAccepted: txResult.alreadyAccepted,
+      dealTransitionedToWon: txResult.dealTransitionedToWon,
+      wonStageSlug: txResult.wonStageSlug,
+      outboxEffectKey: txResult.outboxEffectKey,
+    };
   }
 
   async createPublicBooking(
@@ -989,7 +1030,13 @@ export class CrmPhase2Repository {
       timezone?: string;
       notes?: string;
     },
-  ): Promise<{ booking: Record<string, unknown>; personId: string; companyId: string | null }> {
+    opts: { externalBusy?: ReadonlyArray<{ start: string; end: string }> } = {},
+  ): Promise<{
+    booking: Record<string, unknown>;
+    personId: string;
+    companyId: string | null;
+    outboxEffectKey: string;
+  }> {
     const portal = await this.resolvePortalToken(orgId, tokenSha256, 'booking_link');
     const cfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
     const configuredDuration =
@@ -1024,6 +1071,7 @@ export class CrmPhase2Repository {
     }
     const startDate = new Date(startMs);
     const endDate = new Date(startMs + durationMin * 60_000);
+    const externalBusyIntervals = parseExternalBusyIntervals(opts.externalBusy);
     const portalHost =
       typeof cfg.host_owner_id === 'string' && cfg.host_owner_id.trim()
         ? cfg.host_owner_id.trim()
@@ -1049,12 +1097,29 @@ export class CrmPhase2Repository {
         const cal = calRes.rows[0] ?? null;
         const effectiveHost = cal?.owner_id ?? portalHost ?? 'sales_team';
         const hostTimezone = cal?.timezone ?? 'America/New_York';
+        const effectiveWorkingHours = normalizeWorkingHours(cal?.working_hours_json);
 
-        if (!isSlotWithinWorkingHours(startDate, endDate, cal?.working_hours_json, hostTimezone)) {
+        if (!isSlotWithinWorkingHours(startDate, endDate, effectiveWorkingHours, hostTimezone)) {
           throw new CrmDomainError(
             409,
             'BOOKING_SLOT_UNAVAILABLE',
             'Selected time slot is outside host availability',
+          );
+        }
+
+        if (
+          externalBusyIntervals.length > 0 &&
+          hasBusyIntervalConflict(
+            startDate.getTime(),
+            endDate.getTime(),
+            externalBusyIntervals,
+            effectiveWorkingHours.bufferMinutes,
+          )
+        ) {
+          throw new CrmDomainError(
+            409,
+            'BOOKING_SLOT_UNAVAILABLE',
+            'Selected time slot conflicts with an external calendar commitment',
           );
         }
 
@@ -1111,6 +1176,9 @@ export class CrmPhase2Repository {
            RETURNING *`,
           [reserved.id, routed.person.id, routed.company.id],
         );
+        const linked = linkedRes.rows[0]!;
+        const bookingId = String(linked.id);
+        const outboxEffectKey = `booking_create:${bookingId}`;
 
         await client.query(
           `INSERT INTO public.crm_activities
@@ -1126,10 +1194,31 @@ export class CrmPhase2Repository {
           ],
         );
 
+        await enqueueBuyerEffectTx(client, {
+          orgId,
+          effectKey: outboxEffectKey,
+          kind: 'booking_created',
+          payload: {
+            booking_id: bookingId,
+            host_owner_id: effectiveHost,
+            person_id: String(routed.person.id),
+            company_id: String(routed.company.id),
+            guest_name: input.guest_name,
+            guest_email: input.guest_email.trim().toLowerCase(),
+            company_name: input.company_name ?? null,
+            slot_start_at: startDate.toISOString(),
+            slot_end_at: endDate.toISOString(),
+            duration_minutes: durationMin,
+            timezone: input.timezone ?? 'UTC',
+            notes: input.notes ?? null,
+          },
+        });
+
         return {
-          booking: linkedRes.rows[0]!,
+          booking: linked,
           personId: String(routed.person.id),
           companyId: String(routed.company.id),
+          outboxEffectKey,
         };
       });
     } catch (err) {

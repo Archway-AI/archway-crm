@@ -3260,6 +3260,13 @@ export class CrmRepository {
       );
       const prev = prevRes.rows[0];
       if (!prev) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+      if (prev.status === 'accepted' || prev.status === 'expired' || prev.status === 'superseded') {
+        throw new CrmDomainError(
+          409,
+          'QUOTE_TERMINAL_STATE',
+          `Quote '${quoteId}' is already in terminal status '${prev.status}' and cannot be marked 'sent'`,
+        );
+      }
 
       const deliveryStatus: QuoteDeliveryStatus = opts.deliveryStatus ?? 'provider_accepted';
       const attempt: QuoteDeliveryAttempt = {
@@ -3286,6 +3293,7 @@ export class CrmRepository {
            provider_message_id = $7,
            updated_at = now()
          WHERE id = $1
+           AND status NOT IN ('accepted', 'expired', 'superseded')
          RETURNING *`,
         [
           quoteId,
@@ -3297,7 +3305,14 @@ export class CrmRepository {
           opts.providerMessageId,
         ],
       );
-      const quote = res.rows[0]!;
+      const quote = res.rows[0];
+      if (!quote) {
+        throw new CrmDomainError(
+          409,
+          'QUOTE_TERMINAL_STATE',
+          `Quote '${quoteId}' is in a terminal status and cannot be marked 'sent'`,
+        );
+      }
 
       await client.query(
         `INSERT INTO public.crm_activities
@@ -3359,6 +3374,7 @@ export class CrmRepository {
       if (!quote) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
 
       if (attempt.delivery_status === 'simulated') {
+        const providerLabel = attempt.provider === 'sandbox' ? 'sandbox' : attempt.provider;
         await client.query(
           `INSERT INTO public.crm_activities
             (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id, ledger_action_id, ledger_receipt_id)
@@ -3366,7 +3382,7 @@ export class CrmRepository {
           [
             ctx.orgId,
             quote.deal_id,
-            `Simulated sandbox delivery for Quote v${quote.version_num}: ${quote.title} (${quote.currency} ${(Number(quote.total_cents) / 100).toFixed(2)}) - not sent via live mail provider`,
+            `Simulated ${providerLabel} delivery for Quote v${quote.version_num}: ${quote.title} (${quote.currency} ${(Number(quote.total_cents) / 100).toFixed(2)}) - not sent via live mail provider`,
             ctx.actorKind,
             ctx.actorId,
             attempt.ledger_action_id,
@@ -3430,17 +3446,38 @@ export class CrmRepository {
     opts: { ledgerActionId: string; approvalUrl?: string },
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const prevRes = await client.query<{ status: string }>(
+        `SELECT status FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
+        [quoteId],
+      );
+      const prev = prevRes.rows[0];
+      if (!prev) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+      if (prev.status === 'accepted' || prev.status === 'expired' || prev.status === 'superseded') {
+        throw new CrmDomainError(
+          409,
+          'QUOTE_TERMINAL_STATE',
+          `Quote '${quoteId}' is already in terminal status '${prev.status}' and cannot be marked 'pending_approval'`,
+        );
+      }
+
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_quotes SET
            status = 'pending_approval',
            ledger_action_id = $2,
            updated_at = now()
          WHERE id = $1
+           AND status NOT IN ('accepted', 'expired', 'superseded')
          RETURNING *`,
         [quoteId, opts.ledgerActionId],
       );
       const quote = res.rows[0];
-      if (!quote) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+      if (!quote) {
+        throw new CrmDomainError(
+          409,
+          'QUOTE_TERMINAL_STATE',
+          `Quote '${quoteId}' is in a terminal status and cannot be marked 'pending_approval'`,
+        );
+      }
 
       await client.query(
         `INSERT INTO public.crm_activities
@@ -3457,7 +3494,7 @@ export class CrmRepository {
       );
 
       await appendAuditEvent(client, ctx, 'quote', quoteId, 'quote.pending_approval', {
-        status: { before: 'draft', after: 'pending_approval' },
+        status: { before: prev.status, after: 'pending_approval' },
         ledger_action_id: opts.ledgerActionId,
         approval_url: opts.approvalUrl ?? null,
       });

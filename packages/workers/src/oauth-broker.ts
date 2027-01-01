@@ -501,6 +501,7 @@ export class OAuthTokenBroker {
     orgId: string,
     hostOwnerId: string | null,
     input: Omit<CalendarEventInput, 'calendarEmail'>,
+    opts: { throwOnError?: boolean } = {},
   ): Promise<CalendarEventResult | null> {
     const cal = await this.workspace.getActiveCalendarConnection(orgId, hostOwnerId);
     if (!cal || !cal.connect_binding_ref) return null;
@@ -525,7 +526,12 @@ export class OAuthTokenBroker {
         },
         { fetch: this.shadowFetch },
       );
-      if (!sunk.ok) return null;
+      if (!sunk.ok) {
+        if (opts.throwOnError) {
+          throw new Error(sunk.error ?? 'Shadow calendar webhook failed');
+        }
+        return null;
+      }
       return {
         provider: cal.provider,
         externalEventId: sunk.receiptId,
@@ -535,7 +541,12 @@ export class OAuthTokenBroker {
     }
     try {
       const accessToken = await this.resolveAccessToken(orgId, cal.connect_binding_ref);
-      if (!accessToken) return null;
+      if (!accessToken) {
+        if (opts.throwOnError) {
+          throw new Error(`External calendar access token unavailable for ${cal.provider}`);
+        }
+        return null;
+      }
       const adapter = this.calendarAdapters[cal.provider];
       return await adapter.createEvent(
         {
@@ -546,7 +557,8 @@ export class OAuthTokenBroker {
         },
         { accessToken },
       );
-    } catch {
+    } catch (err) {
+      if (opts.throwOnError) throw err;
       return null;
     }
   }

@@ -585,6 +585,50 @@
       "relrowsecurity": true,
       "relforcerowsecurity": true
     },
+    "public.crm_buyer_effect_outbox": {
+      "kind": "r",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "@creator", "DELETE", false],
+        ["@creator", "@creator", "INSERT", false],
+        ["@creator", "@creator", "MAINTAIN", false],
+        ["@creator", "@creator", "REFERENCES", false],
+        ["@creator", "@creator", "SELECT", false],
+        ["@creator", "@creator", "TRIGGER", false],
+        ["@creator", "@creator", "TRUNCATE", false],
+        ["@creator", "@creator", "UPDATE", false],
+        ["@creator", "crm_app", "DELETE", false],
+        ["@creator", "crm_app", "INSERT", false],
+        ["@creator", "crm_app", "SELECT", false],
+        ["@creator", "crm_app", "UPDATE", false]
+      ],
+      "public": [],
+      "relkind": "r",
+      "implicit": false,
+      "policies": [
+        [
+          "tenant_isolation",
+          "*",
+          true,
+          [
+            "PUBLIC"
+          ],
+          "(org_id = ( SELECT public.archway_org_id() AS archway_org_id))",
+          "(org_id = ( SELECT public.archway_org_id() AS archway_org_id))"
+        ]
+      ],
+      "triggers": [],
+      "effective": [
+        "DELETE",
+        "INSERT",
+        "SELECT",
+        "UPDATE"
+      ],
+      "reloptions": null,
+      "relispartition": false,
+      "relrowsecurity": true,
+      "relforcerowsecurity": true
+    },
     "public.crm_cadence_dispatch_claims": {
       "kind": "r",
       "owner": "@creator",
@@ -4236,6 +4280,24 @@
         "search_path=pg_catalog"
       ],
       "prosecdef": false
+    },
+    "public.crm_buyer_effect_due_orgs(integer)": {
+      "kind": "f",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "@creator", "EXECUTE", false],
+        ["@creator", "crm_app", "EXECUTE", false]
+      ],
+      "public": [],
+      "prokind": "f",
+      "implicit": false,
+      "effective": [
+        "EXECUTE"
+      ],
+      "proconfig": [
+        "search_path=pg_catalog, pg_temp"
+      ],
+      "prosecdef": true
     },
     "public.crm_connections_due_orgs(text)": {
       "kind": "f",
