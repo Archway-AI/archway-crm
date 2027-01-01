@@ -1,20 +1,25 @@
 #!/usr/bin/env node
 /**
- * Production-backed 52-Journey Founder Acceptance Suite for Archway CRM.
+ * Production-backed 56-Journey Founder Acceptance Suite for Archway CRM.
  *
- * Runs all 52 founder & production-readiness journeys (1-12 core day-one flows,
+ * Runs all 56 founder & production-readiness journeys (1-12 core day-one flows,
  * 13-27 Astra Round 2 Phase 2 workflows with real logical pg_dump/psql restore
  * in Journey 26 covering 11/11 core tables, 28-33 Astra Round 3 P0 & Section 5
  * hardening proofs, 34-38 Astra Round 4 P0 & Section 5 hardening proofs,
- * 39-44 Astra Round 5 P0/Section 4 hardening + incremental 0001..0030 -> 0037
+ * 39-44 Astra Round 5 P0/Section 4 hardening + incremental 0001..0030 -> 0038
  * upgrade proofs, 45-48 Astra Round 6 P0/Section 4 money, suppression,
  * forecast, quote lifecycle, atomic multi-signer, SES delivery safety, calendar
- * join-link separation, and strict OpenAPI 3.1 proofs, and 49-52 Astra Round 7
+ * join-link separation, and strict OpenAPI 3.1 proofs, 49-52 Astra Round 7
  * P0/P1 browser CSV identity & currency preservation, secondary-email opt-out
  * enforcement, Apollo confidence, quote pricing parity, atomic chunked imports,
  * SES uncertain initial quote delivery, terminal quote guards, won_at UTC
  * anchoring, MCP 2025-06-18 object structuredContent & 94/94 Zod provenance,
- * SDK cursor pagination, and strict OpenAPI contracts) against real PostgreSQL 18
+ * SDK cursor pagination, and strict OpenAPI contracts, and 53-56 Astra Round 8
+ * P0/P1 buyer-room deal protection, unified SaaS billing intervals, typed Ask
+ * proposal execution & exactly-once receipts, reliable inbound opt-out &
+ * metadata-only privacy review, historical won_at attribution, HubSpot internal
+ * headers, create-only CSV reload resume, and OpenAPI raw document schemas)
+ * against real PostgreSQL 18
  * (least-privilege NOSUPERUSER
  * NOBYPASSRLS role, FORCE ROW LEVEL SECURITY) through live loopback HTTP TCP
  * servers (@hono/node-server + fetch(), zero sample mode) with clearly labeled
@@ -53,7 +58,12 @@ import os from 'node:os';
 import nodePath from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { classifyIncumbentStage, parseCanonicalMoney, parseCsvRecords } from '../packages/contracts/dist/index.js';
+import {
+  calculateQuotePricing,
+  classifyIncumbentStage,
+  parseCanonicalMoney,
+  parseCsvRecords,
+} from '../packages/contracts/dist/index.js';
 import {
   applyCrmMigrations,
   assertNonPrivilegedRuntimeRole,
@@ -71,6 +81,7 @@ import {
   CrmRestIdempotencyRepository,
   CrmRevenueRepository,
   CrmV17Repository,
+  CrmV22Repository,
   CrmV23Repository,
   CrmV24Repository,
   CrmWave6Repository,
@@ -97,6 +108,7 @@ import { initKernel } from '../packages/kernel-wasm/dist/index.js';
 import {
   assessMailboxSyncHealth,
   buildM365DeltaSelect,
+  buildQuoteProposalEmail,
   CalendarProviderError,
   DEFAULT_MAILBOX_MAX_SYNC_AGE_MS,
   GmailWorkspaceAdapter,
@@ -109,12 +121,14 @@ import {
 } from '../packages/mail/dist/index.js';
 import {
   advanceRepCadenceStep,
+  classifyBuyerReplyIntent,
   enrichApolloProspects,
   enrollRepCadence,
   isSafeSlackResponseUrl,
   prepareMailboxMessage,
   processInboundReplyIntent,
   runChunkedCsvIngest,
+  runOrgMailboxSyncSweep,
   runWorkerTickForOrg,
 } from '../packages/workers/dist/index.js';
 import {
@@ -132,6 +146,7 @@ import {
   validateHostedPublicUrls,
 } from '../apps/api/dist/index.js';
 import { buildCrmOpenApiSpec } from '../apps/api/dist/openapi.js';
+import { computeEstimatorTotals } from '../apps/api/dist/pricing-estimator.js';
 import { registerV24Routes } from '../apps/api/dist/routes-v24.js';
 import {
   autoMapCsvHeaders,
@@ -7529,9 +7544,9 @@ async function main() {
     });
 
     // -------------------------------------------------------------------------
-    // Journey 44: R5 4.5 Crash-Safe REST Idempotency + Real Incremental Upgrade (0001..0030 -> 0036)
+    // Journey 44: R5 4.5 Crash-Safe REST Idempotency + Real Incremental Upgrade (0001..0030 -> 0038)
     // -------------------------------------------------------------------------
-    await runJourney(44, 'R5 4.5 Crash-safe REST idempotency + incremental upgrade 0001..0030 -> 0037', async () => {
+    await runJourney(44, 'R5 4.5 Crash-safe REST idempotency + incremental upgrade 0001..0030 -> 0038', async () => {
       const j44Org = `org_j44_${SUFFIX}`;
       await bootstrapWorkspace(appPool, { orgId: j44Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
 
@@ -10867,6 +10882,1280 @@ async function main() {
       } finally {
         await j52Srv.close();
         activeExtraServers.delete(j52Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 53: R8 P0-1 + P0-2 Buyer Room Deal Protection & SaaS Billing Intervals
+    // -------------------------------------------------------------------------
+    await runJourney(53, 'R8 P0-1 + P0-2 Buyer room deal protection, lock convergence & SaaS billing intervals', async () => {
+      const j53Org = `org_j53_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j53Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j53Repo = new CrmRepository(appPool);
+      const j53Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j53Repo,
+          mail: createStubMailTransport('resend'),
+        }).app,
+      );
+      activeExtraServers.add(j53Srv);
+      const j53Http = createHttpCaller(j53Srv.baseUrl);
+
+      try {
+        const coJpy = (
+          await j53Http('POST', '/v1/objects/company/records', {
+            orgId: j53Org,
+            body: { name: 'Tokyo Precision KK', domain: 'tokyo-precision.example' },
+          })
+        ).json.record;
+        const dealJpy = (
+          await j53Http('POST', '/v1/objects/deal/records', {
+            orgId: j53Org,
+            body: {
+              title: 'Tokyo Platform License',
+              company_id: coJpy.id,
+              pipeline_slug: 'sales',
+              stage_slug: 'proposal',
+              amount_cents: 25_000,
+              currency: 'JPY',
+            },
+          })
+        ).json.record;
+
+        // 1. JPY ¥25,000 deal with 0 quotes rejects buyer-room share (409 QUOTE_REQUIRED_FOR_BUYER_ROOM)
+        for (const preset of ['saas_growth', 'agency_retainer', 'custom_quote']) {
+          const shareReject = await j53Http('POST', '/v1/abm/rooms', {
+            orgId: j53Org,
+            body: { deal_id: dealJpy.id, package_preset: preset },
+          });
+          assert.equal(shareReject.status, 409, `preset=${preset}: ${JSON.stringify(shareReject.json)}`);
+          assert.equal(shareReject.json?.error?.code, 'QUOTE_REQUIRED_FOR_BUYER_ROOM');
+        }
+        const jpyRow = (
+          await withOrgReadQuery(
+            appPool,
+            j53Org,
+            `SELECT currency, amount_cents, status FROM public.crm_deals WHERE id = $1::uuid`,
+            [dealJpy.id],
+          )
+        ).rows[0];
+        assert.equal(jpyRow.currency, 'JPY');
+        assert.equal(Number(jpyRow.amount_cents), 25_000);
+        assert.equal(jpyRow.status, 'open');
+        const jpyQuoteCnt = (
+          await withOrgReadQuery(
+            appPool,
+            j53Org,
+            `SELECT count(*)::int AS cnt FROM public.crm_quotes WHERE deal_id = $1::uuid`,
+            [dealJpy.id],
+          )
+        ).rows[0].cnt;
+        assert.equal(jpyQuoteCnt, 0);
+
+        // 2. Closed deal rejects with 409 DEAL_ALREADY_CLOSED
+        const closedDeal = (
+          await j53Http('POST', '/v1/objects/deal/records', {
+            orgId: j53Org,
+            body: {
+              title: 'Legacy Closed Deal',
+              company_id: coJpy.id,
+              pipeline_slug: 'sales',
+              stage_slug: 'discovery',
+              amount_cents: 500_000,
+              currency: 'USD',
+            },
+          })
+        ).json.record;
+        await withOrgWriteQuery(
+          appPool,
+          j53Org,
+          `UPDATE public.crm_deals SET stage_slug = 'closed_won', status = 'won', won_at = now() WHERE id = $1::uuid`,
+          [closedDeal.id],
+        );
+        const closedReject = await j53Http('POST', '/v1/abm/rooms', {
+          orgId: j53Org,
+          body: { deal_id: closedDeal.id },
+        });
+        assert.equal(closedReject.status, 409, JSON.stringify(closedReject.json));
+        assert.equal(closedReject.json?.error?.code, 'DEAL_ALREADY_CLOSED');
+
+        // 3. Concurrent { deal_id, quote_id } vs { deal_id } vs { company_id } converges cleanly (0 deadlocks, 1 active token)
+        const coRace = (
+          await j53Http('POST', '/v1/objects/company/records', {
+            orgId: j53Org,
+            body: { name: 'Concurrent Lock Corp', domain: 'concurrent-lock.example' },
+          })
+        ).json.record;
+        const dealRace = (
+          await j53Http('POST', '/v1/objects/deal/records', {
+            orgId: j53Org,
+            body: {
+              title: 'Concurrent Buyer Room Deal',
+              company_id: coRace.id,
+              pipeline_slug: 'sales',
+              stage_slug: 'proposal',
+              amount_cents: 450_000,
+              currency: 'USD',
+            },
+          })
+        ).json.record;
+        const quoteRace = (
+          await j53Http('POST', `/v1/deals/${dealRace.id}/quotes`, {
+            orgId: j53Org,
+            body: {
+              title: 'Concurrent Proposal',
+              currency: 'USD',
+              sync_to_deal: false,
+              line_items: [{ name: 'Core Platform', quantity: 1, unit_price_cents: 450_000, billing_frequency: 'annual' }],
+            },
+          })
+        ).json.quote;
+        const racePayloads = Array.from({ length: 15 }, (_, idx) =>
+          idx % 3 === 0
+            ? { deal_id: dealRace.id, quote_id: quoteRace.id }
+            : idx % 3 === 1
+              ? { deal_id: dealRace.id }
+              : { company_id: coRace.id },
+        );
+        const raceRes = await Promise.all(
+          racePayloads.map((body) => j53Http('POST', '/v1/abm/rooms', { orgId: j53Org, body })),
+        );
+        assert.equal(
+          raceRes.filter((r) => r.status >= 500).length,
+          0,
+          `Zero 500 deadlocks expected: ${JSON.stringify(raceRes.filter((r) => r.status >= 500))}`,
+        );
+        assert.equal(raceRes.filter((r) => r.status === 201 && r.json?.reused === false).length, 1);
+        assert.equal(raceRes.filter((r) => r.status === 200 && r.json?.reused === true).length, 14);
+        assert.equal(new Set(raceRes.map((r) => r.json?.token)).size, 1);
+        const activeTokenCnt = (
+          await withOrgReadQuery(
+            appPool,
+            j53Org,
+            `SELECT count(*)::int AS cnt FROM public.crm_portal_tokens WHERE kind = 'quote_room' AND target_record_id = $1::uuid AND revoked_at IS NULL`,
+            [quoteRace.id],
+          )
+        ).rows[0].cnt;
+        assert.equal(activeTokenCnt, 1);
+
+        // 4. Custom annual $1,200 package with monthly billing matches $100/mo across estimator & createQuote (sync_to_deal: false)
+        const customPackages = [
+          {
+            id: 'annual_core',
+            name: 'Annual Core License',
+            description: 'Core platform workspace',
+            unit_label: 'workspace',
+            unit_price_cents: 120_000,
+            billing_interval: 'annual',
+            min_qty: 1,
+            max_qty: 50,
+            default_qty: 1,
+            included_by_default: true,
+          },
+        ];
+        const estUnit = computeEstimatorTotals(customPackages, [{ package_id: 'annual_core', quantity: 1 }], 'monthly', 15);
+        assert.equal(estUnit.quote_total_cents, 10_000);
+        assert.equal(estUnit.monthly_recurring_cents, 10_000);
+        assert.equal(
+          calculateQuotePricing({ targetCurrency: estUnit.currency, items: estUnit.line_items }).total_cents,
+          10_000,
+        );
+
+        const estTokRes = await j53Http('POST', '/v1/portals/tokens', {
+          orgId: j53Org,
+          body: {
+            kind: 'lead_form',
+            slug: 'j53_custom_annual_est',
+            config: { mode: 'pricing_estimator', packages: customPackages },
+          },
+        });
+        assert.equal(estTokRes.status, 201, JSON.stringify(estTokRes.json));
+        const estSubmit = await j53Http('POST', `/v1/public/estimator/${estTokRes.json.token}/submit`, {
+          unauth: true,
+          body: {
+            first_name: 'Hana',
+            email: 'hana@j53-est.example',
+            company_name: 'J53 Estimator Corp',
+            billing_cycle: 'monthly',
+            selections: [{ package_id: 'annual_core', quantity: 1 }],
+          },
+        });
+        assert.equal(estSubmit.status, 201, JSON.stringify(estSubmit.json));
+        assert.equal(estSubmit.json.quote_total_cents, 10_000);
+        assert.equal(estSubmit.json.monthly_recurring_cents, 10_000);
+        const estQuoteDb = (
+          await withOrgReadQuery(
+            appPool,
+            j53Org,
+            `SELECT total_cents, synced_to_deal, pricing_metadata_json FROM public.crm_quotes WHERE id = $1::uuid`,
+            [estSubmit.json.quote_id],
+          )
+        ).rows[0];
+        assert.equal(Number(estQuoteDb.total_cents), 10_000);
+        assert.equal(estQuoteDb.synced_to_deal, false);
+        assert.equal(estQuoteDb.pricing_metadata_json.monthly_recurring_cents, 10_000);
+
+        // 5. Identical $1,200 monthly vs annual quotes produce distinct live PDF bytes & distinct emails
+        const intervalDeal = (
+          await j53Http('POST', '/v1/objects/deal/records', {
+            orgId: j53Org,
+            body: {
+              title: 'Billing Interval Parity Deal',
+              company_id: coRace.id,
+              pipeline_slug: 'sales',
+              stage_slug: 'proposal',
+              amount_cents: 120_000,
+              currency: 'USD',
+            },
+          })
+        ).json.record;
+        const monthlyQ = await j53Http('POST', `/v1/deals/${intervalDeal.id}/quotes`, {
+          orgId: j53Org,
+          body: {
+            title: 'Core License',
+            currency: 'USD',
+            line_items: [{ name: 'Core License', quantity: 1, unit_price_cents: 120_000, billing_frequency: 'monthly' }],
+          },
+        });
+        const annualQ = await j53Http('POST', `/v1/deals/${intervalDeal.id}/quotes`, {
+          orgId: j53Org,
+          body: {
+            title: 'Core License',
+            currency: 'USD',
+            line_items: [{ name: 'Core License', quantity: 1, unit_price_cents: 120_000, billing_frequency: 'annual' }],
+          },
+        });
+        assert.equal(monthlyQ.status, 201);
+        assert.equal(annualQ.status, 201);
+        const monthlyRoom = await j53Http('POST', '/v1/abm/rooms', {
+          orgId: j53Org,
+          body: { deal_id: intervalDeal.id, quote_id: monthlyQ.json.quote.id },
+        });
+        const annualRoom = await j53Http('POST', '/v1/abm/rooms', {
+          orgId: j53Org,
+          body: { deal_id: intervalDeal.id, quote_id: annualQ.json.quote.id },
+        });
+        assert.equal(monthlyRoom.status, 201);
+        assert.equal(annualRoom.status, 201);
+
+        const monthlyPdf = await j53Http('GET', `/v1/public/quotes/${monthlyRoom.json.token}/pdf`, { unauth: true });
+        const annualPdf = await j53Http('GET', `/v1/public/quotes/${annualRoom.json.token}/pdf`, { unauth: true });
+        assert.equal(monthlyPdf.status, 200);
+        assert.equal(annualPdf.status, 200);
+        const monthlyPdfBuf = Buffer.from(monthlyPdf.bytes);
+        const annualPdfBuf = Buffer.from(annualPdf.bytes);
+        assert.equal(monthlyPdfBuf.equals(annualPdfBuf), false, 'Monthly and annual PDFs must differ');
+        assert.ok(monthlyPdfBuf.toString('utf8').includes('$1,200.00 /mo'));
+        assert.ok(annualPdfBuf.toString('utf8').includes('$1,200.00 /yr'));
+
+        const monthlyMail = buildQuoteProposalEmail({
+          quote: monthlyQ.json.quote,
+          lineItems: monthlyQ.json.line_items,
+          buyerRoomUrl: monthlyRoom.json.portal_url,
+        });
+        const annualMail = buildQuoteProposalEmail({
+          quote: annualQ.json.quote,
+          lineItems: annualQ.json.line_items,
+          buyerRoomUrl: annualRoom.json.portal_url,
+        });
+        assert.notEqual(monthlyMail.text, annualMail.text);
+        assert.notEqual(monthlyMail.html, annualMail.html);
+
+        // 6. Mixed SaaS quote ($2,500 setup + 10x $50/mo + $1,200/yr) exact canonical breakdown
+        const mixedQ = await j53Http('POST', `/v1/deals/${intervalDeal.id}/quotes`, {
+          orgId: j53Org,
+          body: {
+            title: 'Mixed SaaS Order Form',
+            currency: 'USD',
+            line_items: [
+              { name: 'Setup Fee', quantity: 1, unit_price_cents: 250_000, billing_frequency: 'one_time' },
+              { name: 'Seats', quantity: 10, unit_price_cents: 5_000, billing_frequency: 'monthly' },
+              { name: 'Platform Core', quantity: 1, unit_price_cents: 120_000, billing_frequency: 'annual' },
+            ],
+          },
+        });
+        assert.equal(mixedQ.status, 201, JSON.stringify(mixedQ.json));
+        const meta = mixedQ.json.quote.pricing_metadata_json;
+        assert.equal(meta.one_time_total_cents, 250_000);
+        assert.equal(meta.monthly_recurring_cents, 50_000);
+        assert.equal(meta.annual_recurring_cents, 120_000);
+        assert.equal(meta.initial_due_cents, 420_000);
+        assert.equal(meta.total_contract_value_cents, 970_000);
+
+        return 'JPY=25000 protected (409), closed=409, 15x race=1 token/0 deadlocks, $1200->100/mo parity, PDF/email distinct, mixed TCV=970000';
+      } finally {
+        await j53Srv.close();
+        activeExtraServers.delete(j53Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 54: R8 P0-3 Typed Ask Proposal Execution & Exactly-Once Receipts
+    // -------------------------------------------------------------------------
+    await runJourney(54, 'R8 P0-3 Typed Ask proposal execution, forced closed_won warrant & exactly-once receipts', async () => {
+      const j54Org = `org_j54_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j54Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j54Repo = new CrmRepository(appPool);
+      const j54V22 = new CrmV22Repository(appPool);
+      const j54Wave6 = new CrmWave6Repository(appPool);
+      const j54Ctx = {
+        orgId: j54Org,
+        actorId: 'usr_j54_founder',
+        actorKind: 'person',
+        sourceKind: 'api',
+        role: 'admin',
+      };
+
+      const j54Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j54Repo,
+          mail: createStubMailTransport('sandbox'),
+        }).app,
+      );
+      activeExtraServers.add(j54Srv);
+      const j54Http = createHttpCaller(j54Srv.baseUrl);
+
+      const j54AgentKindSrv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j54Repo,
+          mail: createStubMailTransport('sandbox'),
+          auth: {
+            verifyToken: async (token) =>
+              token === 'j54_agent_kind_tok'
+                ? {
+                    orgId: j54Org,
+                    actorId: 'autonomous_runner_j54',
+                    actorKind: 'agent',
+                    sourceKind: 'agent',
+                    role: 'admin',
+                  }
+                : null,
+          },
+        }).app,
+      );
+      activeExtraServers.add(j54AgentKindSrv);
+      const j54AgentKindHttp = createHttpCaller(j54AgentKindSrv.baseUrl);
+
+      try {
+        const company = (
+          await j54Http('POST', '/v1/objects/company/records', {
+            orgId: j54Org,
+            body: { name: 'Northstar Renewal Corp', domain: 'northstar-j54.example' },
+          })
+        ).json.record;
+        const person = (
+          await j54Http('POST', '/v1/objects/person/records', {
+            orgId: j54Org,
+            body: {
+              first_name: 'Jordan',
+              last_name: 'Vance',
+              email: 'jordan@northstar-j54.example',
+              company_id: company.id,
+              consent_state: 'granted',
+            },
+          })
+        ).json.record;
+        const deal = (
+          await j54Http('POST', '/v1/objects/deal/records', {
+            orgId: j54Org,
+            body: {
+              title: 'Northstar Renewal J54',
+              pipeline_slug: 'sales',
+              stage_slug: 'proposal',
+              amount_cents: 1_500_000,
+              currency: 'USD',
+              company_id: company.id,
+              close_date: '2027-03-31',
+            },
+          })
+        ).json.record;
+        await j54Repo.createLink(j54Ctx, {
+          relation_slug: 'deal_buying_committee',
+          source_object_slug: 'deal',
+          source_record_id: deal.id,
+          target_object_slug: 'person',
+          target_record_id: person.id,
+          role: 'champion',
+        });
+
+        // 1. Queue Ask stage_move to negotiation -> approve -> 200 executed AND SQL stage_slug === 'negotiation'
+        const moveSession = await j54V22.recordAskSession(j54Ctx, {
+          question: 'Move Northstar deal to negotiation',
+          route_context: `/records/deal/${deal.id}`,
+          record_object_slug: 'deal',
+          record_id: deal.id,
+          answer_markdown: 'Recommend moving Northstar Renewal J54 to negotiation.',
+          citations: [],
+          proposed_actions: [
+            {
+              id: `stage_move:neg:${deal.id}`,
+              kind: 'stage_move',
+              title: 'Move Northstar Renewal J54 to negotiation',
+              rationale: 'Buyer confirmed verbal scope.',
+              risk: 'standard',
+              requires_approval: true,
+              object_slug: 'deal',
+              record_id: deal.id,
+              payload: { deal_id: deal.id, target_stage: 'negotiation' },
+            },
+          ],
+        });
+        const qNeg = await j54Http('POST', '/v1/agent/ask/execute', {
+          orgId: j54Org,
+          body: { session_id: moveSession.id, action_id: `stage_move:neg:${deal.id}`, mode: 'queue_autopilot' },
+        });
+        assert.equal(qNeg.status, 200, JSON.stringify(qNeg.json));
+        const negPropId = qNeg.json.result.proposal.id;
+
+        // 1b. Agent actor (actorKind:'agent' AND agent:rogue-bot) approving stage_move -> 403 AGENT_APPROVAL_FORBIDDEN
+        const agentHeaderRes = await j54Http('POST', `/v1/agent-proposals/${negPropId}/decide`, {
+          orgId: j54Org,
+          actorId: 'agent:rogue-bot',
+          body: { decision: 'approve' },
+        });
+        assert.equal(agentHeaderRes.status, 403, JSON.stringify(agentHeaderRes.json));
+        assert.equal(agentHeaderRes.json?.error?.code, 'AGENT_APPROVAL_FORBIDDEN');
+
+        const agentKindRes = await j54AgentKindHttp('POST', `/v1/agent-proposals/${negPropId}/decide`, {
+          orgId: j54Org,
+          bearer: 'j54_agent_kind_tok',
+          body: { decision: 'approve' },
+        });
+        assert.equal(agentKindRes.status, 403, JSON.stringify(agentKindRes.json));
+        assert.equal(agentKindRes.json?.error?.code, 'AGENT_APPROVAL_FORBIDDEN');
+
+        const dNeg = await j54Http('POST', `/v1/agent-proposals/${negPropId}/decide`, {
+          orgId: j54Org,
+          body: { decision: 'approve' },
+        });
+        assert.equal(dNeg.status, 200, JSON.stringify(dNeg.json));
+        assert.equal(dNeg.json.status, 'executed');
+        const negSql = (
+          await withOrgReadQuery(appPool, j54Org, `SELECT stage_slug, status FROM public.crm_deals WHERE id = $1::uuid`, [deal.id])
+        ).rows[0];
+        assert.equal(negSql.stage_slug, 'negotiation');
+        assert.equal(negSql.status, 'open');
+
+        // 2. Stage_move to closed_won stored explicitly at risk:'standard' -> forced Action Ledger warrant (202 -> approve warrant -> redeem -> status='won', won_at populated)
+        const standardWonProp = await j54Wave6.createAgentProposal(j54Ctx, {
+          kind: 'stage_move',
+          intent: 'ask_agent_stage_move',
+          confidenceBps: 8500,
+          risk: 'standard',
+          objectSlug: 'deal',
+          recordId: deal.id,
+          dealId: deal.id,
+          headline: 'Close Northstar Renewal J54 as won',
+          rationale: 'Signed order form received.',
+          payload: { deal_id: deal.id, stage_slug: 'closed_won' },
+        });
+        assert.equal(standardWonProp.risk, 'standard');
+        const wonPropId = String(standardWonProp.id);
+
+        // Non-admin human rep cannot bypass Action Ledger even when proposal.risk === 'standard' -> 202 pending_approval
+        const wonFirstDecide = await j54Http('POST', `/v1/agent-proposals/${wonPropId}/decide`, {
+          orgId: j54Org,
+          actorId: 'usr_j54_rep',
+          role: 'rep',
+          body: { decision: 'approve' },
+        });
+        assert.equal(wonFirstDecide.status, 202, JSON.stringify(wonFirstDecide.json));
+        assert.equal(wonFirstDecide.json.status, 'pending_approval');
+        assert.ok(wonFirstDecide.json.actionId, 'Expected Action Ledger actionId for standard-risk closed_won');
+        const beforeWarrantDeal = (
+          await withOrgReadQuery(appPool, j54Org, `SELECT stage_slug, status FROM public.crm_deals WHERE id = $1::uuid`, [deal.id])
+        ).rows[0];
+        assert.equal(beforeWarrantDeal.stage_slug, 'negotiation');
+        assert.equal(beforeWarrantDeal.status, 'open');
+
+        // Admin approves the real local Action Ledger warrant -> rep redeems single-use warrant_token -> 200 executed + won_at populated
+        const approveWarrant = await j54Http('POST', `/v1/warrants/${wonFirstDecide.json.actionId}/approve`, {
+          orgId: j54Org,
+          body: { note: 'J54 founder approval for closed_won stage_move' },
+        });
+        assert.equal(approveWarrant.status, 200, JSON.stringify(approveWarrant.json));
+        const warrantToken = approveWarrant.json.warrant_token;
+        assert.ok(warrantToken, JSON.stringify(approveWarrant.json));
+
+        const wonRedeem = await j54Http('POST', `/v1/agent-proposals/${wonPropId}/decide`, {
+          orgId: j54Org,
+          actorId: 'usr_j54_rep',
+          role: 'rep',
+          body: { decision: 'approve', warrant_token: warrantToken },
+        });
+        assert.equal(wonRedeem.status, 200, JSON.stringify(wonRedeem.json));
+        assert.equal(wonRedeem.json.status, 'executed');
+        assert.equal(wonRedeem.json.ledgerActionId, wonFirstDecide.json.actionId);
+        assert.ok(wonRedeem.json.ledgerReceiptId, 'Expected Action Ledger receipt on closed_won warrant redemption');
+        const wonSql = (
+          await withOrgReadQuery(appPool, j54Org, `SELECT stage_slug, status, won_at FROM public.crm_deals WHERE id = $1::uuid`, [deal.id])
+        ).rows[0];
+        assert.equal(wonSql.stage_slug, 'closed_won');
+        assert.equal(wonSql.status, 'won');
+        assert.ok(wonSql.won_at, 'Expected won_at populated after closed_won warrant redemption');
+
+        // 3. Queue Ask create_task & default-mode stale_deal_rescue -> approve -> 200 executed (NO 409 MISSING_REPLY) and real crm_tasks rows
+        const followSession = await j54V22.recordAskSession(j54Ctx, {
+          question: 'Create follow-up task and stale deal rescue',
+          route_context: `/records/deal/${deal.id}`,
+          record_object_slug: 'deal',
+          record_id: deal.id,
+          answer_markdown: 'Recommend task and stale deal rescue.',
+          citations: [],
+          proposed_actions: [
+            {
+              id: `create_task:j54:${deal.id}`,
+              kind: 'create_task',
+              title: 'Send executive onboarding kickoff',
+              rationale: 'Kick off onboarding promptly.',
+              risk: 'standard',
+              requires_approval: false,
+              object_slug: 'deal',
+              record_id: deal.id,
+              payload: { object_slug: 'deal', record_id: deal.id, title: 'Send executive onboarding kickoff', priority: 'high' },
+            },
+            {
+              id: `stale_deal_rescue:j54:${deal.id}`,
+              kind: 'stale_deal_rescue',
+              title: 'Rescue quiet Northstar deal',
+              rationale: 'No recent activity.',
+              risk: 'standard',
+              requires_approval: true,
+              object_slug: 'deal',
+              record_id: deal.id,
+              payload: { deal_id: deal.id, title: 'Rescue quiet Northstar deal' },
+            },
+          ],
+        });
+        const qTask = await j54Http('POST', '/v1/agent/ask/execute', {
+          orgId: j54Org,
+          body: { session_id: followSession.id, action_id: `create_task:j54:${deal.id}`, mode: 'queue_autopilot' },
+        });
+        assert.equal(qTask.status, 200, JSON.stringify(qTask.json));
+        const qRescueDefault = await j54Http('POST', '/v1/agent/ask/execute', {
+          orgId: j54Org,
+          body: { session_id: followSession.id, action_id: `stale_deal_rescue:j54:${deal.id}` },
+        });
+        assert.equal(qRescueDefault.status, 200, JSON.stringify(qRescueDefault.json));
+        assert.equal(qRescueDefault.json.status, 'queued_autopilot');
+
+        const dTask = await j54Http('POST', `/v1/agent-proposals/${qTask.json.result.proposal.id}/decide`, {
+          orgId: j54Org,
+          body: { decision: 'approve' },
+        });
+        assert.equal(dTask.status, 200, JSON.stringify(dTask.json));
+        assert.equal(dTask.json.status, 'executed');
+        assert.ok(dTask.json.task?.id);
+
+        const dRescue = await j54Http('POST', `/v1/agent-proposals/${qRescueDefault.json.result.proposal.id}/decide`, {
+          orgId: j54Org,
+          body: { decision: 'approve' },
+        });
+        assert.equal(dRescue.status, 200, JSON.stringify(dRescue.json));
+        assert.equal(dRescue.json.status, 'executed');
+        assert.ok(dRescue.json.task?.id);
+
+        const queuedTasks = (
+          await withOrgReadQuery(
+            appPool,
+            j54Org,
+            `SELECT id, title FROM public.crm_tasks WHERE id = ANY($1::uuid[])`,
+            [[dTask.json.task.id, dRescue.json.task.id]],
+          )
+        ).rows;
+        assert.equal(queuedTasks.length, 2);
+
+        // 4. Execute direct Ask create_task concurrently twice with NO Idempotency-Key -> exact 1 row in crm_tasks
+        const directTitle = `Direct Ask Exactly Once ${randomUUID().slice(0, 8)}`;
+        const directSession = await j54V22.recordAskSession(j54Ctx, {
+          question: 'Create one onboarding checklist task',
+          record_object_slug: 'deal',
+          record_id: deal.id,
+          answer_markdown: 'Creating one task.',
+          citations: [],
+          proposed_actions: [
+            {
+              id: `create_task:direct:${deal.id}`,
+              kind: 'create_task',
+              title: directTitle,
+              rationale: 'Exactly-once Ask execution.',
+              risk: 'standard',
+              requires_approval: false,
+              object_slug: 'deal',
+              record_id: deal.id,
+              payload: { object_slug: 'deal', record_id: deal.id, title: directTitle, priority: 'normal' },
+            },
+          ],
+        });
+        const [dir1, dir2] = await Promise.all([
+          j54Http('POST', '/v1/agent/ask/execute', {
+            orgId: j54Org,
+            body: { session_id: directSession.id, action_id: `create_task:direct:${deal.id}`, mode: 'execute' },
+          }),
+          j54Http('POST', '/v1/agent/ask/execute', {
+            orgId: j54Org,
+            body: { session_id: directSession.id, action_id: `create_task:direct:${deal.id}`, mode: 'execute' },
+          }),
+        ]);
+        assert.equal(dir1.status, 200, JSON.stringify(dir1.json));
+        assert.equal(dir2.status, 200, JSON.stringify(dir2.json));
+        assert.equal(dir1.json.result.task.id, dir2.json.result.task.id);
+        assert.equal([dir1.json.idempotent_replay === true, dir2.json.idempotent_replay === true].filter(Boolean).length, 1);
+        const directTaskCnt = (
+          await withOrgReadQuery(appPool, j54Org, `SELECT count(*)::int AS cnt FROM public.crm_tasks WHERE title = $1`, [directTitle])
+        ).rows[0].cnt;
+        assert.equal(directTaskCnt, 1);
+
+        // 5. Approve unsupported proposal kind -> 422 UNSUPPORTED_PROPOSAL_ACTION (NEVER 200 executed)
+        for (const unsupportedKind of ['quote_revision', 'portal_link_send', 'opt_out_compliance']) {
+          const unsupportedProp = await j54Wave6.createAgentProposal(j54Ctx, {
+            kind: unsupportedKind,
+            intent: `bare_${unsupportedKind}`,
+            confidenceBps: 8500,
+            risk: 'standard',
+            objectSlug: 'deal',
+            recordId: deal.id,
+            dealId: deal.id,
+            headline: `Unsupported ${unsupportedKind}`,
+            rationale: 'No executable domain handler.',
+            payload: {},
+          });
+          const unRes = await j54Http('POST', `/v1/agent-proposals/${unsupportedProp.id}/decide`, {
+            orgId: j54Org,
+            body: { decision: 'approve' },
+          });
+          assert.equal(unRes.status, 422, `${unsupportedKind}: ${JSON.stringify(unRes.json)}`);
+          assert.equal(unRes.json?.error?.code, 'UNSUPPORTED_PROPOSAL_ACTION');
+          const unStatus = (
+            await withOrgReadQuery(appPool, j54Org, `SELECT status FROM public.crm_agent_proposals WHERE id = $1::uuid`, [unsupportedProp.id])
+          ).rows[0].status;
+          assert.equal(unStatus, 'pending');
+        }
+
+        return 'stage_move->negotiation SQL OK, closed_won standard forced 202+warrant->won_at, create_task+rescue=2 tasks, 2x direct race=1 row, unsupported=422, agent=403';
+      } finally {
+        await j54AgentKindSrv.close();
+        activeExtraServers.delete(j54AgentKindSrv);
+        await j54Srv.close();
+        activeExtraServers.delete(j54Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 55: R8 P0-4 Reliable Inbound Opt-Out & Metadata-Only Privacy Review
+    // -------------------------------------------------------------------------
+    await runJourney(55, 'R8 P0-4 Reliable inbound opt-out detection, negative controls & metadata-only privacy review', async () => {
+      const j55Org = `org_j55_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j55Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j55Repo = new CrmRepository(appPool);
+      const j55Phase2 = new CrmPhase2Repository(appPool, j55Repo);
+      const j55Ctx = {
+        orgId: j55Org,
+        actorId: 'usr_j55_founder',
+        actorKind: 'person',
+        sourceKind: 'api',
+        role: 'admin',
+      };
+      const j55Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j55Repo,
+          mail: createStubMailTransport('sandbox'),
+        }).app,
+      );
+      activeExtraServers.add(j55Srv);
+      const j55Http = createHttpCaller(j55Srv.baseUrl);
+      const emittedJ55Events = [];
+
+      try {
+        // 1. Positive opt-out phrases classify unsubscribe_optout, suppress identities, and block re-enrollment into DIFFERENT cadence
+        const optOutCases = [
+          { slug: 'stop', email: 'optout-stop@j55.example', text: 'STOP' },
+          { slug: 'stop_emails', email: 'optout-stop-emails@j55.example', text: 'Please stop sending me emails.' },
+          { slug: 'do_not_send', email: 'optout-donotsend@j55.example', text: 'Please do not send me any more emails' },
+          { slug: 'curly_dont', email: 'optout-curly@j55.example', text: 'Don\u2019t contact me again.' },
+        ];
+        const fullMb = await j55Phase2.createMailbox(j55Ctx, {
+          email_address: 'rep-j55-full@archway.example',
+          provider: 'gmail',
+          connect_binding_ref: 'connect:google/rep-j55-full',
+          privacy_tier: 'full_content',
+          daily_send_cap: 50,
+        });
+
+        const optOutPeople = [];
+        for (const tc of optOutCases) {
+          const classified = classifyBuyerReplyIntent({ fromEmail: tc.email, subject: 'Re: Outreach', bodyText: tc.text });
+          assert.equal(classified.intent, 'unsubscribe_optout', `Expected unsubscribe_optout for ${JSON.stringify(tc.text)}`);
+          const person = (
+            await j55Http('POST', '/v1/objects/person/records', {
+              orgId: j55Org,
+              body: { first_name: 'Opt', last_name: tc.slug, email: tc.email, consent_state: 'granted' },
+            })
+          ).json.record;
+          const run = await enrollRepCadence(
+            { pool: appPool, repo: j55Repo, phase2: j55Phase2 },
+            j55Ctx,
+            {
+              cadence_slug: `j55_seq_${tc.slug}`,
+              mailbox_id: String(fullMb.id),
+              person_id: person.id,
+              steps: [{ delay_hours: 0, subject: 'Hello', body_text: 'Checking in' }],
+            },
+          );
+          optOutPeople.push({ ...tc, personId: person.id, runId: String(run.id) });
+        }
+
+        // Negative controls must NOT false-positive
+        const negCases = [
+          { slug: 'neg_keep', email: 'neg-keep@j55.example', text: "Don't stop sending product updates" },
+          {
+            slug: 'neg_quoted',
+            email: 'neg-quoted@j55.example',
+            text: 'Looks great, let us talk tomorrow.\n> To unsubscribe click here\n> STOP',
+          },
+        ];
+        const negPeople = [];
+        for (const nc of negCases) {
+          const classified = classifyBuyerReplyIntent({ fromEmail: nc.email, subject: 'Re: Product updates', bodyText: nc.text });
+          assert.notEqual(classified.intent, 'unsubscribe_optout', `Negative control false-positived: ${JSON.stringify(nc.text)}`);
+          const person = (
+            await j55Http('POST', '/v1/objects/person/records', {
+              orgId: j55Org,
+              body: { first_name: 'Neg', last_name: nc.slug, email: nc.email, consent_state: 'granted' },
+            })
+          ).json.record;
+          negPeople.push({ ...nc, personId: person.id });
+        }
+
+        const preparedAll = [
+          ...optOutPeople.map((tc, i) =>
+            prepareMailboxMessage(
+              {
+                externalMessageId: `j55_optout_${i}_${SUFFIX}`,
+                direction: 'inbound',
+                fromEmail: tc.email,
+                toEmails: ['rep-j55-full@archway.example'],
+                subject: 'Re: Hello',
+                bodyText: tc.text,
+                occurredAt: new Date().toISOString(),
+              },
+              'full_content',
+            ),
+          ),
+          ...negPeople.map((nc, i) =>
+            prepareMailboxMessage(
+              {
+                externalMessageId: `j55_neg_${i}_${SUFFIX}`,
+                direction: 'inbound',
+                fromEmail: nc.email,
+                toEmails: ['rep-j55-full@archway.example'],
+                subject: 'Re: Product updates',
+                bodyText: nc.text,
+                occurredAt: new Date().toISOString(),
+              },
+              'full_content',
+            ),
+          ),
+        ];
+        await j55Phase2.ingestMailboxMessages(j55Ctx, String(fullMb.id), preparedAll);
+
+        for (const tc of optOutPeople) {
+          const sup = await checkEmailSuppression(appPool, j55Org, tc.email);
+          assert.equal(sup.suppressed, true, `Expected ${tc.email} suppressed`);
+          const runRow = (
+            await withOrgReadQuery(appPool, j55Org, `SELECT status FROM public.crm_cadence_runs WHERE id = $1::uuid`, [tc.runId])
+          ).rows[0];
+          assert.equal(runRow.status, 'stopped_consent');
+          const reEnroll = await j55Http('POST', '/v1/cadences/enroll', {
+            orgId: j55Org,
+            body: {
+              cadence_slug: `j55_diff_seq_${tc.slug}`,
+              mailbox_id: String(fullMb.id),
+              person_id: tc.personId,
+              steps: [{ delay_hours: 0, subject: 'Retry', body_text: 'Must never send' }],
+            },
+          });
+          assert.equal(reEnroll.status, 403, `${tc.email}: ${JSON.stringify(reEnroll.json)}`);
+          assert.equal(reEnroll.json?.error?.code, 'CONSENT_WITHDRAWN');
+        }
+        for (const nc of negPeople) {
+          const sup = await checkEmailSuppression(appPool, j55Org, nc.email);
+          assert.equal(sup.suppressed, false, `Negative control ${nc.email} must NOT be suppressed`);
+          const pRow = (
+            await withOrgReadQuery(appPool, j55Org, `SELECT consent_state FROM public.crm_people WHERE id = $1::uuid`, [nc.personId])
+          ).rows[0];
+          assert.equal(pRow.consent_state, 'granted');
+        }
+
+        await withOrgTx(appPool, j55Org, (client) =>
+          client.query(`UPDATE public.crm_mailboxes SET status = 'paused' WHERE id = $1::uuid`, [fullMb.id]),
+        );
+
+        // 2. Gmail format=metadata truncated snippet -> opt_out_compliance + event + cadence stopped_reply (0 sends)
+        const gmPerson = (
+          await j55Http('POST', '/v1/objects/person/records', {
+            orgId: j55Org,
+            body: { first_name: 'Devon', last_name: 'GmailMeta', email: 'devon.gm@j55.example', consent_state: 'granted' },
+          })
+        ).json.record;
+        const gmMb = await j55Phase2.createMailbox(j55Ctx, {
+          email_address: 'rep-j55-gm@archway.example',
+          provider: 'gmail',
+          connect_binding_ref: 'connect:google/rep-j55-gm',
+          privacy_tier: 'subject_and_metadata',
+          daily_send_cap: 50,
+        });
+        const gmRun = await enrollRepCadence(
+          { pool: appPool, repo: j55Repo, phase2: j55Phase2 },
+          j55Ctx,
+          {
+            cadence_slug: 'j55_gmail_meta_seq',
+            mailbox_id: String(gmMb.id),
+            person_id: gmPerson.id,
+            steps: [{ delay_hours: 0, subject: 'Intro', body_text: 'Checking in' }],
+          },
+        );
+        let gmSends = 0;
+        const gmAdapter = new GmailWorkspaceAdapter({
+          retryBaseDelayMs: 0,
+          fetch: async (url) => {
+            const u = String(url);
+            if (u.includes('/users/me/messages/send')) {
+              gmSends += 1;
+              return new Response(JSON.stringify({ id: `gm_sent_${gmSends}` }), { status: 200 });
+            }
+            if (u.includes('/users/me/profile')) return new Response(JSON.stringify({ historyId: '9551' }), { status: 200 });
+            if (u.includes('/users/me/messages?')) {
+              return new Response(JSON.stringify({ messages: [{ id: 'j55_gm_trunc_1', threadId: 'thr_j55_gm' }] }), { status: 200 });
+            }
+            return new Response(
+              JSON.stringify({
+                id: 'j55_gm_trunc_1',
+                threadId: 'thr_j55_gm',
+                labelIds: ['INBOX'],
+                snippet: 'Thanks for reaching out, quick question about...',
+                payload: {
+                  headers: [
+                    { name: 'From', value: 'devon.gm@j55.example' },
+                    { name: 'To', value: 'rep-j55-gm@archway.example' },
+                    { name: 'Subject', value: 'Re: Intro' },
+                  ],
+                },
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        const gmSweep = await runOrgMailboxSyncSweep(
+          {
+            pool: appPool,
+            repo: j55Repo,
+            phase2: j55Phase2,
+            adapters: { gmail: gmAdapter },
+            resolveConnectToken: async () => 'tok_j55_gm',
+            onEvent: async (org, name, props) => emittedJ55Events.push({ org, name, props }),
+          },
+          j55Org,
+        );
+        assert.equal(gmSweep.errors.length, 0, JSON.stringify(gmSweep.errors));
+        const gmReview = (
+          await withOrgReadQuery(
+            appPool,
+            j55Org,
+            `SELECT kind, intent, status, payload_json FROM public.crm_agent_proposals WHERE person_id = $1::uuid AND kind = 'opt_out_compliance'`,
+            [gmPerson.id],
+          )
+        ).rows;
+        assert.equal(gmReview.length, 1);
+        assert.equal(gmReview[0].intent, 'metadata_only_reply_requires_review');
+        assert.equal(gmReview[0].payload_json.reason, 'metadata_only_reply_requires_review');
+        assert.ok(
+          emittedJ55Events.some(
+            (e) => e.name === 'crm_inbound_reply_metadata_review_required' && e.props.from_email === 'devon.gm@j55.example',
+          ),
+        );
+        const gmAdv = await advanceRepCadenceStep(
+          { pool: appPool, repo: j55Repo, phase2: j55Phase2, adapters: { gmail: gmAdapter }, resolveConnectToken: async () => 'tok_j55_gm' },
+          j55Ctx,
+          String(gmRun.id),
+        );
+        assert.equal(gmAdv.outcome, 'stopped_reply');
+        assert.equal(gmSends, 0);
+
+        await withOrgTx(appPool, j55Org, (client) =>
+          client.query(`UPDATE public.crm_mailboxes SET status = 'paused' WHERE id = $1::uuid`, [gmMb.id]),
+        );
+
+        // 3. M365 subject_and_metadata truncated bodyPreview -> opt_out_compliance + event + cadence stopped_reply (0 sends)
+        const msPerson = (
+          await j55Http('POST', '/v1/objects/person/records', {
+            orgId: j55Org,
+            body: { first_name: 'Morgan', last_name: 'M365Meta', email: 'morgan.m365@j55.example', consent_state: 'granted' },
+          })
+        ).json.record;
+        const msMb = await j55Phase2.createMailbox(j55Ctx, {
+          email_address: 'rep-j55-m365@archway.example',
+          provider: 'm365',
+          connect_binding_ref: 'connect:microsoft-365/rep-j55-m365',
+          privacy_tier: 'subject_and_metadata',
+          daily_send_cap: 50,
+        });
+        const msRun = await enrollRepCadence(
+          { pool: appPool, repo: j55Repo, phase2: j55Phase2 },
+          j55Ctx,
+          {
+            cadence_slug: 'j55_m365_meta_seq',
+            mailbox_id: String(msMb.id),
+            person_id: msPerson.id,
+            steps: [{ delay_hours: 0, subject: 'Deck follow-up', body_text: 'Checking in' }],
+          },
+        );
+        let msSends = 0;
+        const msAdapter = new Microsoft365GraphAdapter({
+          fetch: async (url) => {
+            const u = String(url);
+            if (u.includes('/sendMail') || u.includes('/send')) {
+              msSends += 1;
+              return new Response(null, { status: 202 });
+            }
+            if (u.includes('sentitems')) {
+              return new Response(JSON.stringify({ value: [], '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/sent-j55' }), { status: 200 });
+            }
+            return new Response(
+              JSON.stringify({
+                value: [
+                  {
+                    id: 'j55_m365_trunc_1',
+                    conversationId: 'conv_j55_ms',
+                    subject: 'Re: Deck follow-up',
+                    bodyPreview: 'Thanks for the deck...',
+                    from: { emailAddress: { address: 'morgan.m365@j55.example' } },
+                    toRecipients: [{ emailAddress: { address: 'rep-j55-m365@archway.example' } }],
+                    receivedDateTime: new Date().toISOString(),
+                  },
+                ],
+                '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/inbox-j55',
+              }),
+              { status: 200 },
+            );
+          },
+        });
+        const msSweep = await runOrgMailboxSyncSweep(
+          {
+            pool: appPool,
+            repo: j55Repo,
+            phase2: j55Phase2,
+            adapters: { m365: msAdapter },
+            resolveConnectToken: async () => 'tok_j55_ms',
+            onEvent: async (org, name, props) => emittedJ55Events.push({ org, name, props }),
+          },
+          j55Org,
+        );
+        assert.equal(msSweep.errors.length, 0, JSON.stringify(msSweep.errors));
+        const msReview = (
+          await withOrgReadQuery(
+            appPool,
+            j55Org,
+            `SELECT kind, intent, status, payload_json FROM public.crm_agent_proposals WHERE person_id = $1::uuid AND kind = 'opt_out_compliance'`,
+            [msPerson.id],
+          )
+        ).rows;
+        assert.equal(msReview.length, 1);
+        assert.equal(msReview[0].intent, 'metadata_only_reply_requires_review');
+        assert.equal(msReview[0].payload_json.reason, 'metadata_only_reply_requires_review');
+        assert.ok(
+          emittedJ55Events.some(
+            (e) => e.name === 'crm_inbound_reply_metadata_review_required' && e.props.from_email === 'morgan.m365@j55.example',
+          ),
+        );
+        const msAdv = await advanceRepCadenceStep(
+          { pool: appPool, repo: j55Repo, phase2: j55Phase2, adapters: { m365: msAdapter }, resolveConnectToken: async () => 'tok_j55_ms' },
+          j55Ctx,
+          String(msRun.id),
+        );
+        assert.equal(msAdv.outcome, 'stopped_reply');
+        assert.equal(msSends, 0);
+
+        return '4 opt-out phrases suppressed+403 cross-cadence, 2 neg controls clean, Gmail snippet+M365 bodyPreview queued review+stopped_reply (0 sends)';
+      } finally {
+        await j55Srv.close();
+        activeExtraServers.delete(j55Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 56: R8 P1-1 + P1-2 + P1-3 + P1-4 Historical won_at, HubSpot Internal Headers, Create-Only Resume & OpenAPI Raw Docs
+    // -------------------------------------------------------------------------
+    await runJourney(56, 'R8 P1-1..P1-4 Historical won_at, HubSpot internal headers, 251-row create-only resume & OpenAPI raw docs', async () => {
+      const j56Org = `org_j56_${SUFFIX}`;
+      const j56ResumeOrg = `org_j56_res_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j56Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      await bootstrapWorkspace(appPool, { orgId: j56ResumeOrg, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j56Repo = new CrmRepository(appPool);
+      const j56Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j56Repo,
+          mail: createStubMailTransport('sandbox'),
+        }).app,
+      );
+      activeExtraServers.add(j56Srv);
+      const j56Http = createHttpCaller(j56Srv.baseUrl);
+
+      const nowUtc = new Date();
+      const currentQuarter = `${nowUtc.getUTCFullYear()}-Q${Math.floor(nowUtc.getUTCMonth() / 3) + 1}`;
+      assert.notEqual(currentQuarter, '2024-Q4');
+
+      try {
+        // 1. P1-2: HubSpot internal API headers persist crm_people.phones_json + custom_fields with zero silent drops
+        const hsCompaniesCsv = [
+          'hs_object_id,name,domain,website,industry,numberofemployees,annualrevenue,city,state,country,hubspot_owner_id',
+          '5601,Acme Japan J56,acme-j56.jp,https://acme-j56.jp,SaaS,240,8500000,Tokyo,Tokyo,JP,42001',
+        ].join('\n');
+        const hsContactsCsv = [
+          'hs_object_id,firstname,lastname,email,hs_additional_emails,hs_email_optout,jobtitle,phone,mobilephone,company,associatedcompanyid,lifecyclestage,hs_lead_status,hubspot_owner_id',
+          '3601,Mina,Sato,mina@acme-j56.jp,"mina.alt@acme-j56.jp;billing@acme-j56.jp",true,VP Engineering,+81-3-5555-0100,+81-90-5555-0101,Acme Japan J56,5601,customer,CONNECTED,42001',
+        ].join('\n');
+        const hsDealsCsv = [
+          'hs_object_id,dealname,dealstage,amount,deal_currency_code,closedate,associatedcompanyid,associatedcontactid',
+          '9601,Enterprise Renewal JPY,closedwon,25000,JPY,12/31/2024,5601,3601',
+        ].join('\n');
+        const hsMigrate = await j56Http('POST', '/v1/import/migrate', {
+          orgId: j56Org,
+          body: {
+            source: 'hubspot',
+            companies_csv: hsCompaniesCsv,
+            people_csv: hsContactsCsv,
+            deals_csv: hsDealsCsv,
+            dry_run: false,
+          },
+        });
+        assert.equal(hsMigrate.status, 201, JSON.stringify(hsMigrate.json));
+        assert.deepEqual(hsMigrate.json.won_revenue_by_quarter, { '2024-Q4': { JPY: 25_000 } });
+
+        const p3601 = (
+          await withOrgReadQuery(
+            appPool,
+            j56Org,
+            `SELECT phones_json, emails_json, consent_state, custom_fields FROM public.crm_people WHERE custom_fields->'external_refs'->>'hubspot_id' = '3601'`,
+          )
+        ).rows[0];
+        assert.deepEqual(p3601.phones_json, ['+81-3-5555-0100', '+81-90-5555-0101']);
+        assert.deepEqual(p3601.emails_json, ['mina@acme-j56.jp', 'mina.alt@acme-j56.jp', 'billing@acme-j56.jp']);
+        assert.equal(p3601.consent_state, 'withdrawn');
+        assert.equal(p3601.custom_fields.lifecycle_stage, 'customer');
+        assert.equal(p3601.custom_fields.lead_status, 'CONNECTED');
+        assert.equal(p3601.custom_fields.source_owner_id, '42001');
+
+        const c5601 = (
+          await withOrgReadQuery(
+            appPool,
+            j56Org,
+            `SELECT custom_fields FROM public.crm_companies WHERE external_refs->>'hubspot_id' = '5601'`,
+          )
+        ).rows[0];
+        assert.equal(c5601.custom_fields.employee_count, 240);
+        assert.equal(c5601.custom_fields.city, 'Tokyo');
+        assert.equal(c5601.custom_fields.country, 'JP');
+
+        // 2. P1-1: 12/31/2024 routes to 2024-Q4; blank Close Date -> won_at=NULL (unattributedWonCents, 0 current quarter, stays NULL on non-bulk PATCH rename!); re-import 2024-12-31 repairs won_at into 2024-Q4
+        const usdDatedAndUndated = [
+          'Record ID,Deal Name,Amount,Deal Stage,Close Date',
+          '9602,Dated USD Win,50000,Closed Won,12/31/2024',
+          '9603,Undated Legacy Win,40000,Closed Won,',
+        ].join('\n');
+        const usdMig = await j56Http('POST', '/v1/import/migrate', {
+          orgId: j56Org,
+          body: { source: 'hubspot', deals_csv: usdDatedAndUndated, dry_run: false },
+        });
+        assert.equal(usdMig.status, 201, JSON.stringify(usdMig.json));
+
+        const fc2024Before = await j56Http('GET', '/v1/forecast?quarter=2024-Q4&currency=USD', { orgId: j56Org });
+        assert.equal(fc2024Before.status, 200);
+        assert.equal(fc2024Before.json.forecast.totals.closed_won_cents, 5_000_000);
+        assert.equal(fc2024Before.json.forecast.totals.unattributed_won_cents, 4_000_000);
+
+        const fcNowBefore = await j56Http('GET', `/v1/forecast?quarter=${currentQuarter}&currency=USD`, { orgId: j56Org });
+        assert.equal(fcNowBefore.status, 200);
+        assert.equal(fcNowBefore.json.forecast.totals.closed_won_cents, 0);
+        assert.equal(fcNowBefore.json.forecast.totals.unattributed_won_cents, 4_000_000);
+
+        const undatedRow = (
+          await withOrgReadQuery(
+            appPool,
+            j56Org,
+            `SELECT id, won_at, close_date::text FROM public.crm_deals WHERE custom_fields->'external_refs'->>'hubspot_id' = '9603'`,
+          )
+        ).rows[0];
+        assert.equal(undatedRow.won_at, null);
+        assert.equal(undatedRow.close_date, null);
+
+        // Non-bulk PATCH title rename keeps won_at = NULL (never fabricates now())
+        const renamed = await j56Http('PATCH', `/v1/objects/deal/records/${undatedRow.id}`, {
+          orgId: j56Org,
+          body: { title: 'Undated Legacy Win (Renamed)' },
+        });
+        assert.equal(renamed.status, 200, JSON.stringify(renamed.json));
+        assert.equal(renamed.json.record.won_at, null);
+        const fcNowAfterRename = await j56Http('GET', `/v1/forecast?quarter=${currentQuarter}&currency=USD`, { orgId: j56Org });
+        assert.equal(fcNowAfterRename.json.forecast.totals.closed_won_cents, 0);
+        assert.equal(fcNowAfterRename.json.forecast.totals.unattributed_won_cents, 4_000_000);
+
+        // Re-importing deal 9603 with 2024-12-31 repairs won_at into 2024-Q4
+        const repairMig = await j56Http('POST', '/v1/import/migrate', {
+          orgId: j56Org,
+          body: {
+            source: 'hubspot',
+            deals_csv: 'Record ID,Deal Name,Amount,Deal Stage,Close Date\n9603,Undated Legacy Win,40000,Closed Won,2024-12-31',
+            dry_run: false,
+          },
+        });
+        assert.equal(repairMig.status, 201, JSON.stringify(repairMig.json));
+        assert.equal(repairMig.json.updated.deals, 1);
+        const fc2024After = await j56Http('GET', '/v1/forecast?quarter=2024-Q4&currency=USD', { orgId: j56Org });
+        assert.equal(fc2024After.json.forecast.totals.closed_won_cents, 9_000_000);
+        assert.equal(fc2024After.json.forecast.totals.unattributed_won_cents, 0);
+
+        // 3. P1-3: 251-row create-only CSV import interrupted after chunk 0 surfaces via GET /v1/bulk/csv/manifests and resumes to exact 251 rows
+        const csvLines = ['title,amount,stage_slug'];
+        for (let i = 1; i <= 251; i += 1) {
+          csvLines.push(`J56 Create-Only Deal ${String(i).padStart(3, '0')},${2000 + i},qualification`);
+        }
+        const csv251 = csvLines.join('\n');
+        const sha251 = createHash('sha256').update(csv251, 'utf8').digest('hex');
+        await assert.rejects(
+          () =>
+            runChunkedCsvIngest(
+              { pool: appPool, repo: j56Repo },
+              { orgId: j56ResumeOrg, actorId: 'usr_j56_bulk', actorKind: 'person', sourceKind: 'bulk', role: 'admin' },
+              {
+                objectSlug: 'deal',
+                uniqueField: 'none',
+                csvText: csv251,
+                chunkSize: 250,
+                fileSha256: sha251,
+                onChunkAfterRowRecordingTx: (chunkIndex) =>
+                  chunkIndex === 1
+                    ? async () => {
+                        throw new Error('j56_simulated_reload_disconnect');
+                      }
+                    : undefined,
+              },
+            ),
+          /j56_simulated_reload_disconnect/,
+        );
+        const countAfterChunk0 = (
+          await withOrgReadQuery(appPool, j56ResumeOrg, `SELECT count(*)::int AS cnt FROM public.crm_deals`)
+        ).rows[0].cnt;
+        assert.equal(countAfterChunk0, 250);
+
+        const manifestsRes = await j56Http(
+          'GET',
+          `/v1/bulk/csv/manifests?object_slug=deal&unique_field=none&file_sha256=${sha251}`,
+          { orgId: j56ResumeOrg },
+        );
+        assert.equal(manifestsRes.status, 200, JSON.stringify(manifestsRes.json));
+        assert.equal(manifestsRes.json.manifests.length, 1);
+        const incompleteManifest = manifestsRes.json.manifests[0];
+        assert.equal(incompleteManifest.status, 'partial');
+        assert.deepEqual(incompleteManifest.committed_chunks_json, [0]);
+
+        const resumeRes = await j56Http('POST', '/v1/bulk/csv/chunked', {
+          orgId: j56ResumeOrg,
+          body: {
+            object_slug: 'deal',
+            unique_field: 'none',
+            csv_text: csv251,
+            chunk_size: 250,
+            manifest_id: incompleteManifest.id,
+            file_sha256: sha251,
+            resume: true,
+          },
+        });
+        assert.equal(resumeRes.status, 201, JSON.stringify(resumeRes.json));
+        assert.equal(resumeRes.json.resumed, true);
+        assert.equal(resumeRes.json.status, 'completed');
+        assert.equal(resumeRes.json.reconciliation.created, 251);
+        assert.equal(resumeRes.json.reconciliation.unconfirmed, 0);
+        const countFinal = (
+          await withOrgReadQuery(appPool, j56ResumeOrg, `SELECT count(*)::int AS cnt FROM public.crm_deals`)
+        ).rows[0].cnt;
+        assert.equal(countFinal, 251);
+
+        // 4. P1-4: Live GET /v1/openapi.json, /v1/agent-card.json, /.well-known/agent-card.json, /v1/extensions/manifest validate cleanly against buildCrmOpenApiSpec()
+        const spec = buildCrmOpenApiSpec(j56Srv.baseUrl);
+        const resolveRef = (ref) => {
+          let cur = spec;
+          for (const part of ref.slice(2).split('/')) cur = cur[part];
+          return cur;
+        };
+        const validateRawDoc = (schemaNode, value, label, depth = 0) => {
+          assert.ok(depth < 16, `depth exceeded at ${label}`);
+          const schema = schemaNode?.$ref ? resolveRef(schemaNode.$ref) : schemaNode;
+          if (!schema || typeof schema !== 'object') return;
+          if (Array.isArray(schema.anyOf)) {
+            assert.ok(
+              schema.anyOf.some((branch) => {
+                try {
+                  validateRawDoc(branch, value, label, depth + 1);
+                  return true;
+                } catch {
+                  return false;
+                }
+              }),
+              `${label} failed all anyOf branches`,
+            );
+            return;
+          }
+          if ('const' in schema) assert.deepEqual(value, schema.const, `${label} const mismatch`);
+          if (schema.type !== undefined) {
+            const allowed = Array.isArray(schema.type) ? schema.type : [schema.type];
+            const actual =
+              value === null
+                ? 'null'
+                : Array.isArray(value)
+                  ? 'array'
+                  : typeof value === 'number' && Number.isInteger(value)
+                    ? 'integer'
+                    : typeof value;
+            assert.ok(allowed.includes(actual) || (actual === 'integer' && allowed.includes('number')), `${label} expected ${allowed}, got ${actual}`);
+          }
+          if (value && typeof value === 'object' && !Array.isArray(value)) {
+            for (const reqKey of schema.required ?? []) {
+              assert.ok(Object.prototype.hasOwnProperty.call(value, reqKey), `${label} missing required '${reqKey}'`);
+            }
+            for (const [k, propSchema] of Object.entries(schema.properties ?? {})) {
+              if (Object.prototype.hasOwnProperty.call(value, k)) {
+                validateRawDoc(propSchema, value[k], `${label}.${k}`, depth + 1);
+              }
+            }
+          }
+        };
+
+        for (const rawPath of ['/v1/openapi.json', '/v1/agent-card.json', '/.well-known/agent-card.json', '/v1/extensions/manifest']) {
+          const opResp = spec.paths[rawPath]?.get?.responses?.['200'];
+          const resolvedResp = opResp?.$ref ? resolveRef(opResp.$ref) : opResp;
+          const schema = resolvedResp?.content?.['application/json']?.schema;
+          const resolvedSchema = schema?.$ref ? resolveRef(schema.$ref) : schema;
+          assert.ok(resolvedSchema, `Missing 200 schema for ${rawPath}`);
+          assert.ok(
+            !Array.isArray(resolvedSchema.required) || !resolvedSchema.required.includes('ok'),
+            `${rawPath} OpenAPI schema must NOT require ok`,
+          );
+          const liveRes = await j56Http('GET', rawPath, { unauth: true });
+          assert.equal(liveRes.status, 200, `${rawPath}: status=${liveRes.status}`);
+          assert.equal('ok' in liveRes.json, false, `${rawPath} must return raw document without ok wrapper`);
+          validateRawDoc(resolvedSchema, liveRes.json, `GET ${rawPath} 200`);
+        }
+
+        return 'HubSpot phones+custom_fields preserved, undated won_at=NULL on PATCH+repaired->2024-Q4, 251-row resume=251 (0 dups), 4 raw OpenAPI docs valid';
+      } finally {
+        await j56Srv.close();
+        activeExtraServers.delete(j56Srv);
       }
     });
 

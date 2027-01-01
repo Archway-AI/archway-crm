@@ -1,0 +1,333 @@
+#!/usr/bin/env node
+/**
+ * Single-source-of-truth Release Evidence Generator and Drift Gate for Archway CRM.
+ *
+ * Computes verified release metrics directly from the live repository tree and
+ * built artifacts (`sql/`, `apps/api/dist/openapi.js`, `packages/mcp/dist/index.js`,
+ * E2E suites, and core module line counts) and writes or verifies
+ * `docs/RELEASE-EVIDENCE.json`.
+ *
+ * Usage:
+ *   node scripts/generate-release-evidence.mjs          # regenerate docs/RELEASE-EVIDENCE.json
+ *   node scripts/generate-release-evidence.mjs --check  # exit non-zero on any drift
+ */
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { gzipSync } from 'node:zlib';
+
+const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const HOSTED_OPENAPI_URL = 'https://api.crm.archwayai.com';
+const LOCAL_OPENAPI_URL = 'http://127.0.0.1:4201';
+
+const PENDING_OPERATOR_GATES = [
+  'Live third-party provider verification against real operator-held Gmail, Microsoft 365, Apollo, Slack, Resend, and AWS SES accounts',
+  'Native non-Rosetta x86_64 Linux Docker Compose cold install, backup, and logical restore verification through migration 0038',
+  'Large-dataset multi-year activity benchmark profile (25,000+ contacts, 5,000+ deals, 500,000+ activities)',
+];
+
+function countFileLines(filePath) {
+  const text = readFileSync(filePath, 'utf8');
+  if (text.length === 0) return 0;
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) count += 1;
+  }
+  return text.endsWith('\n') ? count : count + 1;
+}
+
+function computeMigrationEvidence(sqlDir) {
+  const files = readdirSync(sqlDir)
+    .filter((f) => /^\d{4}_.+\.sql$/.test(f))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  if (files.length === 0) {
+    throw new Error(`No numbered SQL migrations found in ${sqlDir}`);
+  }
+  const lines = files.map((file) => {
+    const sha = createHash('sha256').update(readFileSync(path.join(sqlDir, file))).digest('hex');
+    return `${sha}  sql/${file}`;
+  });
+  const digest = createHash('sha256').update(`${lines.join('\n')}\n`, 'utf8').digest('hex');
+  const firstPrefix = files[0].slice(0, 4);
+  const lastPrefix = files[files.length - 1].slice(0, 4);
+  return {
+    migrations_count: files.length,
+    migrations_sha256: digest,
+    migrations_range: `${firstPrefix}..${lastPrefix}`,
+  };
+}
+
+function computeSchemaEvidence(sqlDir) {
+  const schemaPath = path.join(sqlDir, 'schema.sql');
+  if (!existsSync(schemaPath)) {
+    throw new Error(`Missing schema snapshot at ${schemaPath}`);
+  }
+  const schemaSql = readFileSync(schemaPath, 'utf8');
+  const rlsMatches = schemaSql.match(/FORCE ROW LEVEL SECURITY/g) ?? [];
+  const tableMatches = schemaSql.match(/^CREATE TABLE public\./gm) ?? [];
+  return {
+    rls_tenant_tables: rlsMatches.length,
+    public_tables: tableMatches.length,
+  };
+}
+
+function resolveRef(spec, ref) {
+  let cur = spec;
+  for (const part of ref.slice(2).split('/')) {
+    cur = cur?.[part];
+  }
+  return cur;
+}
+
+function analyzeOpenApiSpec(buildCrmOpenApiSpec) {
+  const hostedSpec = buildCrmOpenApiSpec(HOSTED_OPENAPI_URL);
+  const localSpec = buildCrmOpenApiSpec(LOCAL_OPENAPI_URL);
+  const hostedRaw = JSON.stringify(hostedSpec);
+  const localRaw = JSON.stringify(localSpec);
+  const hostedGzipBytes = gzipSync(Buffer.from(hostedRaw, 'utf8')).length;
+  const localGzipBytes = gzipSync(Buffer.from(localRaw, 'utf8')).length;
+
+  const paths = Object.keys(hostedSpec.paths ?? {}).length;
+  const schemas = Object.keys(hostedSpec.components?.schemas ?? {}).length;
+  let operations = 0;
+  let v1Operations = 0;
+  let v1Json2xx = 0;
+  let strictMultiKey2xx = 0;
+  let mcpRpc2xx = 0;
+  let okOnly2xx = 0;
+  let okEnvelope2xx = 0;
+
+  for (const [routePath, methods] of Object.entries(hostedSpec.paths ?? {})) {
+    for (const [method, op] of Object.entries(methods ?? {})) {
+      if (!['get', 'post', 'put', 'patch', 'delete'].includes(method)) continue;
+      operations += 1;
+      if (!routePath.startsWith('/v1/')) continue;
+      v1Operations += 1;
+
+      let hasJson2xx = false;
+      let hasMultiKey = false;
+      let isMcpRpc = false;
+      let isOkEnvelope = false;
+      for (const [code, rawResp] of Object.entries(op?.responses ?? {})) {
+        if (!code.startsWith('2')) continue;
+        const resp = rawResp?.$ref ? resolveRef(hostedSpec, rawResp.$ref) : rawResp;
+        const rawSchema = resp?.content?.['application/json']?.schema;
+        if (!rawSchema) continue;
+        hasJson2xx = true;
+        if (rawSchema.$ref === '#/components/schemas/McpRpcResponse') isMcpRpc = true;
+        if (rawSchema.$ref === '#/components/schemas/OkEnvelope') isOkEnvelope = true;
+        const resolved = rawSchema.$ref ? resolveRef(hostedSpec, rawSchema.$ref) : rawSchema;
+        if (Array.isArray(resolved?.required) && resolved.required.length >= 2) {
+          hasMultiKey = true;
+        }
+      }
+      if (hasJson2xx) {
+        v1Json2xx += 1;
+        if (hasMultiKey) {
+          strictMultiKey2xx += 1;
+        } else if (isMcpRpc) {
+          mcpRpc2xx += 1;
+        } else {
+          okOnly2xx += 1;
+          if (isOkEnvelope) okEnvelope2xx += 1;
+        }
+      }
+    }
+  }
+
+  return {
+    paths,
+    operations,
+    v1_operations: v1Operations,
+    schemas,
+    v1_json_2xx_operations: v1Json2xx,
+    strict_multi_key_2xx_operations: strictMultiKey2xx,
+    mcp_rpc_2xx_operations: mcpRpc2xx,
+    ok_only_2xx_operations: okOnly2xx,
+    ok_envelope_2xx_operations: okEnvelope2xx,
+    hosted_raw_bytes: Buffer.byteLength(hostedRaw, 'utf8'),
+    hosted_gzip_bytes: hostedGzipBytes,
+    local_raw_bytes: Buffer.byteLength(localRaw, 'utf8'),
+    local_gzip_bytes: localGzipBytes,
+  };
+}
+
+function analyzeMcpCatalog(mcpMod) {
+  const tools = mcpMod.CRM_MCP_TOOLS ?? [];
+  const totalTools = tools.length;
+  const readOnly = tools.filter((t) => t.annotations?.readOnlyHint === true).length;
+  const readWrite = totalTools - readOnly;
+  const warrantAnnotated = tools.filter((t) => t.annotations?.requiresActionLedgerWarrant === true).length;
+  const zodDerived = tools.filter((t) => mcpMod.isZodDerivedMcpInputSchema(t.inputSchema)).length;
+  const structuredObjectEnforced =
+    typeof mcpMod.toMcpStructuredObject === 'function' &&
+    !Array.isArray(mcpMod.toMcpStructuredObject([1, 2])) &&
+    typeof mcpMod.toMcpStructuredObject(null) === 'object' &&
+    mcpMod.toMcpStructuredObject(null) !== null;
+
+  return {
+    total_tools: totalTools,
+    read_only: readOnly,
+    read_write: readWrite,
+    warrant_annotated: warrantAnnotated,
+    zod_derived: zodDerived,
+    structured_object_enforced: structuredObjectEnforced,
+  };
+}
+
+function computeSuiteEvidence(root) {
+  const founderPath = path.join(root, 'scripts/verify-founder-journey.mjs');
+  const browserPath = path.join(root, 'scripts/verify-ui-production-e2e.mjs');
+  const founderSrc = readFileSync(founderPath, 'utf8');
+  const browserSrc = readFileSync(browserPath, 'utf8');
+  const founderJourneys = (founderSrc.match(/^\s*await runJourney\(\d+,/gm) ?? []).length;
+  const browserFlows = (browserSrc.match(/^\s*await runStep\(/gm) ?? []).length;
+  return {
+    founder_journeys: founderJourneys,
+    founder_suite_lines: countFileLines(founderPath),
+    browser_e2e_flows: browserFlows,
+    browser_e2e_lines: countFileLines(browserPath),
+  };
+}
+
+function computeModuleLineEvidence(root) {
+  return {
+    'app.ts': countFileLines(path.join(root, 'apps/api/src/app.ts')),
+    'repository.ts': countFileLines(path.join(root, 'packages/db/src/repository.ts')),
+    'route.ts': countFileLines(path.join(root, 'apps/app/src/app/api/crm/[...path]/route.ts')),
+    'phase4.ts': countFileLines(path.join(root, 'packages/db/src/phase4.ts')),
+  };
+}
+
+export async function computeReleaseEvidence(root = DEFAULT_ROOT, { allowMissingDist = false } = {}) {
+  const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
+  const sqlDir = path.join(root, 'sql');
+  const migrations = computeMigrationEvidence(sqlDir);
+  const schema = computeSchemaEvidence(sqlDir);
+  const suites = computeSuiteEvidence(root);
+  const moduleLines = computeModuleLineEvidence(root);
+
+  const openapiDist = path.join(root, 'apps/api/dist/openapi.js');
+  const mcpDist = path.join(root, 'packages/mcp/dist/index.js');
+  const hasDist = existsSync(openapiDist) && existsSync(mcpDist);
+
+  if (!hasDist && !allowMissingDist) {
+    throw new Error(
+      'Missing compiled dist artifacts (apps/api/dist/openapi.js or packages/mcp/dist/index.js). Run `pnpm run build` first.',
+    );
+  }
+
+  let openapi = null;
+  let mcp = null;
+  if (hasDist) {
+    const openapiMod = await import(pathToFileURL(openapiDist).href);
+    const mcpMod = await import(pathToFileURL(mcpDist).href);
+    openapi = analyzeOpenApiSpec(openapiMod.buildCrmOpenApiSpec);
+    mcp = analyzeMcpCatalog(mcpMod);
+  }
+
+  return {
+    evidence: {
+      version: String(pkg.version),
+      migrations_count: migrations.migrations_count,
+      migrations_sha256: migrations.migrations_sha256,
+      migrations_range: migrations.migrations_range,
+      rls_tenant_tables: schema.rls_tenant_tables,
+      public_tables: schema.public_tables,
+      ...(openapi ? { openapi } : {}),
+      ...(mcp ? { mcp } : {}),
+      suites,
+      module_lines: moduleLines,
+      pending_operator_gates: PENDING_OPERATOR_GATES,
+    },
+    checkedDist: hasDist,
+  };
+}
+
+function diffObjects(expected, actual, prefix = '') {
+  const diffs = [];
+  const keys = new Set([...Object.keys(expected ?? {}), ...Object.keys(actual ?? {})]);
+  for (const key of keys) {
+    const p = prefix ? `${prefix}.${key}` : key;
+    const eVal = expected?.[key];
+    const aVal = actual?.[key];
+    if (Array.isArray(eVal) || Array.isArray(aVal)) {
+      if (JSON.stringify(eVal) !== JSON.stringify(aVal)) {
+        diffs.push(`${p}: expected ${JSON.stringify(eVal)}, found ${JSON.stringify(aVal)}`);
+      }
+    } else if (eVal && aVal && typeof eVal === 'object' && typeof aVal === 'object') {
+      diffs.push(...diffObjects(eVal, aVal, p));
+    } else if (eVal !== aVal) {
+      diffs.push(`${p}: expected ${JSON.stringify(eVal)}, found ${JSON.stringify(aVal)}`);
+    }
+  }
+  return diffs;
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const checkMode = args.includes('--check');
+  const allowMissingDist = args.includes('--allow-missing-dist');
+  const rootIdx = args.indexOf('--root');
+  const root = rootIdx >= 0 && args[rootIdx + 1] ? path.resolve(args[rootIdx + 1]) : DEFAULT_ROOT;
+  const outputPath = path.join(root, 'docs/RELEASE-EVIDENCE.json');
+
+  const { evidence, checkedDist } = await computeReleaseEvidence(root, { allowMissingDist });
+
+  if (!checkMode) {
+    const serialized = `${JSON.stringify(evidence, null, 2)}\n`;
+    writeFileSync(outputPath, serialized, 'utf8');
+    console.log(
+      `Generated docs/RELEASE-EVIDENCE.json (v${evidence.version}, ${evidence.migrations_count} migrations, ${evidence.rls_tenant_tables} RLS tables, ${evidence.openapi.paths} OpenAPI paths, ${evidence.mcp.total_tools} MCP tools, ${evidence.suites.founder_journeys} journeys, ${evidence.suites.browser_e2e_flows} E2E flows).`,
+    );
+    return;
+  }
+
+  if (!existsSync(outputPath)) {
+    console.error('[release-evidence] Missing docs/RELEASE-EVIDENCE.json. Run `pnpm run evidence:generate`.');
+    process.exit(1);
+  }
+
+  let committed;
+  try {
+    committed = JSON.parse(readFileSync(outputPath, 'utf8'));
+  } catch (err) {
+    console.error(`[release-evidence] Invalid JSON in docs/RELEASE-EVIDENCE.json: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+
+  const comparableCommitted = { ...committed };
+  if (!checkedDist) {
+    delete comparableCommitted.openapi;
+    delete comparableCommitted.mcp;
+  }
+
+  const diffs = diffObjects(evidence, comparableCommitted);
+  if (diffs.length > 0) {
+    console.error('[release-evidence] docs/RELEASE-EVIDENCE.json has drifted from the live repository:');
+    for (const d of diffs) console.error(`  - ${d}`);
+    console.error('Run `pnpm run evidence:generate` and update any affected documentation.');
+    process.exit(1);
+  }
+
+  if (checkedDist) {
+    const canonical = `${JSON.stringify(evidence, null, 2)}\n`;
+    const actualRaw = readFileSync(outputPath, 'utf8');
+    if (actualRaw !== canonical) {
+      console.error('[release-evidence] docs/RELEASE-EVIDENCE.json formatting drifted from canonical generator output. Run `pnpm run evidence:generate`.');
+      process.exit(1);
+    }
+  }
+
+  console.log(
+    `Release evidence OK: docs/RELEASE-EVIDENCE.json matches live tree (v${evidence.version}, ${evidence.migrations_count} migrations, ${evidence.rls_tenant_tables} RLS tables, ${evidence.suites.founder_journeys} journeys, ${evidence.suites.browser_e2e_flows} E2E flows${checkedDist ? `, ${evidence.openapi.paths} OpenAPI paths, ${evidence.mcp.total_tools} MCP tools` : ', dist checks deferred'}).`,
+  );
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}

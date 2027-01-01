@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 /**
- * Production-backed 12-Flow Headless Chromium E2E Release Gate for Archway CRM.
+ * Production-backed 13-Flow Headless Chromium E2E Release Gate for Archway CRM.
  *
- * Boots a real isolated PostgreSQL 18 database (all 37 migrations + least-privilege
+ * Boots a real isolated PostgreSQL 18 database (all 38 migrations + least-privilege
  * NOSUPERUSER NOBYPASSRLS role with FORCE ROW LEVEL SECURITY), a real loopback HTTP
  * crm-api server, a local loopback Apollo stub server, a real production Next.js
  * `apps/app` server with `CRM_API_URL` configured (ZERO preview/sample mode fallback),
  * AND a real compiled Astro `apps/portals` server (`dist/server/entry.mjs`). Drives
- * 12 real operator + buyer end-to-end flows (including Flow 12 continuous golden-path
+ * 13 real operator + buyer end-to-end flows (including Flow 12 continuous golden-path
  * founder lineage from empty org through CSV import, deal, quote, warrant approval,
  * Astro buyer signature, won deal, forecast, and logical pg_dump/psql restore
- * reconciliation) through headless Chromium via portable Apache-2.0 `playwright-core`
- * (default) with optional `gstack/browse` fallback.
+ * reconciliation, plus Flow 13 JPY buyer-room deal protection, mixed SaaS annual+setup
+ * Astro portal billing labels, and Ask stage_move approval in /today) through headless
+ * Chromium via portable Apache-2.0 `playwright-core` (default) with optional
+ * `gstack/browse` fallback.
  *
  * Usage:
  *   CRM_TEST_DATABASE_URL="postgres://user@127.0.0.1:5432/postgres" \
@@ -45,6 +47,7 @@ import {
   CrmBuyerEffectOutboxRepository,
   CrmRepository,
   CrmRevenueRepository,
+  CrmV22Repository,
   withOrgReadQuery,
   withOrgTx,
 } from '../packages/db/dist/index.js';
@@ -165,6 +168,7 @@ const APP_PASSWORD = `ui_prod_e2e_${randomBytes(16).toString('hex')}`;
 const BACKUP_PASSWORD = `ui_prod_bkp_${randomBytes(16).toString('hex')}`;
 const ORG_ID = `org_uiprod_${SUFFIX}`;
 const GOLDEN_ORG_ID = `org_uiprod_golden_${SUFFIX}`;
+const R8_ORG_ID = `org_uiprod_r8_${SUFFIX}`;
 const STATIC_TOKEN = `uiprod_static_${randomBytes(24).toString('hex')}`;
 const STANDALONE_AUTH_SECRET = `uiprod_auth_${randomBytes(24).toString('hex')}`;
 const SESSION_SECRET = `uiprod_sess_${randomBytes(24).toString('hex')}`;
@@ -683,11 +687,14 @@ async function main() {
   let appPool;
   let apiServer;
   let goldenApiServer;
+  let r8ApiServer;
   let apolloStub;
   let nextChild;
   let portalsChild;
   let goldenNextChild;
   let goldenPortalsChild;
+  let r8NextChild;
+  let r8PortalsChild;
   let activeRestoreDbName = null;
   let activeRestoreDumpFile = null;
   let cleanupPromise = null;
@@ -713,6 +720,14 @@ async function main() {
       } else if (browserSessionStarted) {
         await runB('goto', 'about:blank').catch(() => {});
         await runB('closetab').catch(() => {});
+      }
+      await killChildCleanly(r8PortalsChild);
+      r8PortalsChild = undefined;
+      await killChildCleanly(r8NextChild);
+      r8NextChild = undefined;
+      if (r8ApiServer) {
+        await new Promise((resolve) => r8ApiServer.close(() => resolve()));
+        r8ApiServer = undefined;
       }
       await killChildCleanly(goldenPortalsChild);
       goldenPortalsChild = undefined;
@@ -2899,6 +2914,442 @@ async function main() {
           activeRestoreDbName = null;
           fs.rmSync(dumpFile, { force: true });
           activeRestoreDumpFile = null;
+        }
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // Step 13: Non-USD Buyer-Room Protection, Mixed SaaS Annual+Setup Portal & Ask stage_move Approval
+    // -------------------------------------------------------------------------
+    await runStep(
+      13,
+      'Non-USD buyer-room protection, mixed SaaS annual+setup portal & Ask stage_move approval',
+      async () => {
+        // Release Flow 12 isolated servers before booting Flow 13 isolated org stack
+        await killChildCleanly(goldenPortalsChild);
+        goldenPortalsChild = undefined;
+        await killChildCleanly(goldenNextChild);
+        goldenNextChild = undefined;
+        if (goldenApiServer) {
+          await new Promise((resolve) => goldenApiServer.close(() => resolve()));
+          goldenApiServer = undefined;
+        }
+
+        const r8Boot = await bootstrapWorkspace(appPool, {
+          orgId: R8_ORG_ID,
+          env: { CRM_SEED_DEMO_RECORDS: '0' },
+        });
+        assert.equal(r8Boot.ok, true);
+        assert.equal(r8Boot.seededDemoRecords, false);
+
+        const r8StaticToken = `uiprod_r8_static_${randomBytes(24).toString('hex')}`;
+        const r8AuthSecret = `uiprod_r8_auth_${randomBytes(24).toString('hex')}`;
+        const r8SessionSecret = `uiprod_r8_sess_${randomBytes(24).toString('hex')}`;
+        const r8AdminEmail = 'founder@r8-flow13.test';
+        const r8AdminPassword = 'RoundEightFlow13!Strong';
+        const r8AppPort = await findFreePort();
+        const r8AppBaseUrl = `http://127.0.0.1:${r8AppPort}`;
+        const r8PortalsPort = await findFreePort();
+        const r8PortalsBaseUrl = `http://127.0.0.1:${r8PortalsPort}`;
+        const r8ApiStatusLog = [];
+
+        let r8ApiFetch = null;
+        r8ApiServer = http.createServer(
+          getRequestListener(async (request, env) => {
+            if (!r8ApiFetch) return new Response('Initializing', { status: 503 });
+            const res = await r8ApiFetch(request, env);
+            const u = new URL(request.url);
+            r8ApiStatusLog.push({ method: request.method, path: u.pathname, status: res.status });
+            return res;
+          }),
+        );
+        await new Promise((resolve, reject) => {
+          r8ApiServer.once('error', reject);
+          r8ApiServer.listen(0, '127.0.0.1', resolve);
+        });
+        const r8ApiAddr = r8ApiServer.address();
+        if (!r8ApiAddr || typeof r8ApiAddr === 'string') {
+          throw new Error('Failed to bind Flow 13 crm-api loopback port');
+        }
+        const r8ApiBaseUrl = `http://127.0.0.1:${r8ApiAddr.port}`;
+
+        const r8Repo = new CrmRepository(appPool);
+        const r8V22 = new CrmV22Repository(appPool);
+        const r8Mail = createStubMailTransport();
+        const { app: r8App } = createCrmApp({
+          repo: r8Repo,
+          mail: r8Mail,
+          events: new ConnectionsEventEmitter(),
+          mailFrom: 'quotes@r8-flow13.test',
+          replyToDomain: 'inbound.r8-flow13.test',
+          replySigningSecret: 'r8_flow13_reply_secret_32_bytes_min',
+          portalSigningSecret: 'r8_flow13_portal_secret_32_bytes_min',
+          standaloneAuthSecret: r8AuthSecret,
+          publicBaseUrl: r8ApiBaseUrl,
+          portalsBaseUrl: r8PortalsBaseUrl,
+          appBaseUrl: r8AppBaseUrl,
+          auth: {
+            standaloneToken: r8StaticToken,
+            defaultOrgId: R8_ORG_ID,
+          },
+        });
+        r8ApiFetch = r8App.fetch;
+
+        const r8ApiCall = async (method, apiPath, { body, bearer = r8StaticToken, unauth = false } = {}) => {
+          const headers = { 'x-archway-org-id': R8_ORG_ID };
+          if (!unauth) {
+            if (bearer) headers.authorization = `Bearer ${bearer}`;
+            if (bearer === r8StaticToken) {
+              headers['x-archway-actor-id'] = 'r8_flow13_admin';
+              headers['x-archway-role'] = 'admin';
+            }
+          }
+          if (body !== undefined) headers['content-type'] = 'application/json';
+          const res = await fetch(`${r8ApiBaseUrl}${apiPath}`, {
+            method,
+            headers,
+            body: body === undefined ? undefined : JSON.stringify(body),
+          });
+          const json = await res.json().catch(() => null);
+          return { status: res.status, json };
+        };
+
+        try {
+          const r8Setup = await r8ApiCall('POST', '/v1/auth/standalone/setup', {
+            unauth: true,
+            body: {
+              email: r8AdminEmail,
+              display_name: 'Round 8 Founder',
+              password: r8AdminPassword,
+            },
+          });
+          assert.equal(r8Setup.status, 201, JSON.stringify(r8Setup.json));
+          r8ApiStatusLog.length = 0;
+
+          r8NextChild = spawn(
+            path.join(APP_DIR, 'node_modules/.bin/next'),
+            ['start', '-H', '127.0.0.1', '-p', String(r8AppPort)],
+            {
+              cwd: APP_DIR,
+              env: {
+                ...process.env,
+                NODE_ENV: 'production',
+                CRM_API_URL: r8ApiBaseUrl,
+                ARCHWAY_CRM_API_URL: r8ApiBaseUrl,
+                CRM_PUBLIC_API_URL: r8ApiBaseUrl,
+                CRM_APP_URL: r8AppBaseUrl,
+                ARCHWAY_CRM_ORG_ID: R8_ORG_ID,
+                ARCHWAY_CRM_SESSION_SECRET: r8SessionSecret,
+                ARCHWAY_PREVIEW_MODE: '0',
+                ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL: '0',
+                ARCHWAY_CONSOLE_URL: '',
+                ARCHWAY_CONSOLE_ISSUER: '',
+                ARCHWAY_CONSOLE_COOKIE_KEYS: '',
+              },
+              stdio: ['ignore', 'pipe', 'pipe'],
+            },
+          );
+          r8NextChild.stderr?.on('data', (chunk) => {
+            nextStderrLines.push(`[r8-next] ${chunk.toString('utf8')}`);
+          });
+          await waitForHttp(`${r8AppBaseUrl}/api/health`, 25000);
+
+          r8PortalsChild = spawn(process.execPath, [PORTALS_ENTRY], {
+            cwd: PORTALS_DIR,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: {
+              ...process.env,
+              NODE_ENV: 'production',
+              HOST: '127.0.0.1',
+              PORT: String(r8PortalsPort),
+              CRM_API_URL: r8ApiBaseUrl,
+              CRM_PORTALS_URL: r8PortalsBaseUrl,
+              CRM_ALLOW_LOOPBACK_PUBLIC_URLS: '1',
+            },
+          });
+          r8PortalsChild.stderr?.on('data', (chunk) => {
+            portalsStderrLines.push(`[r8-portals] ${chunk.toString('utf8')}`);
+          });
+          await waitForHttp(`${r8PortalsBaseUrl}/api/health`, 20000);
+
+          await runB('console', '--clear');
+          await runB('network', '--clear');
+
+          // Sign into Flow 13 isolated workspace in Chromium
+          await runB('goto', `${r8AppBaseUrl}/sign-in`);
+          await waitForJs(
+            `Boolean(document.querySelector('input[name="email"]:not([disabled])') && document.body.innerText.includes('Sign in to CRM'))`,
+            'Flow 13 /sign-in ready',
+          );
+          await runB('fill', 'input[name="email"]', r8AdminEmail);
+          await runB('fill', 'input[name="password"]', r8AdminPassword);
+          await runB('click', 'button[type="submit"]');
+          await waitForJs(`location.pathname !== '/sign-in' && location.pathname.startsWith('/')`, 'Flow 13 login redirect');
+          await runB('wait', '--load');
+          await assertNoPreviewMode('r8-flow13');
+
+          // 1. Seed JPY ¥25,000 open deal with zero quotes -> verify Record360 Share buyer room NEVER mutates it to USD $19,788
+          const jpyCompany = (
+            await r8ApiCall('POST', '/v1/objects/company/records', {
+              body: { name: 'Tokyo Instruments KK', domain: 'tokyo-r8.test' },
+            })
+          ).json.record;
+          const jpyDeal = (
+            await r8ApiCall('POST', '/v1/objects/deal/records', {
+              body: {
+                title: 'Tokyo ¥25,000 Annual License',
+                company_id: jpyCompany.id,
+                pipeline_slug: 'sales',
+                stage_slug: 'proposal',
+                amount_cents: 25_000,
+                currency: 'JPY',
+              },
+            })
+          ).json.record;
+
+          await runB('goto', `${r8AppBaseUrl}/records/deal/${jpyDeal.id}`);
+          await waitForJs(
+            `(() => {
+              const t = document.body?.innerText ?? '';
+              return t.includes('Tokyo ¥25,000 Annual License') && t.includes('¥25,000') && Boolean(document.querySelector('button[aria-label="More record actions"]'));
+            })()`,
+            'Flow 13 JPY Record360 loaded with ¥25,000',
+          );
+          await runB('click', 'button[aria-label="More record actions"]');
+          await waitForJs(
+            `Boolean([...document.querySelectorAll('button.crm-menu-item')].find((b) => /Share buyer room/i.test(b.textContent ?? '')))`,
+            'Share buyer room menu item visible',
+          );
+          await runB(
+            'js',
+            `(() => {
+              const btn = [...document.querySelectorAll('button.crm-menu-item')].find((b) => /Share buyer room/i.test(b.textContent ?? ''));
+              if (!btn) throw new Error('Share buyer room button not found');
+              btn.click();
+            })()`,
+          );
+          await waitForJs(
+            `(() => {
+              const t = document.body?.innerText ?? '';
+              return /Create a draft quote first/i.test(t) && !t.includes('$19,788');
+            })()`,
+            'Record360 routes to draft quote creation instead of mutating JPY deal',
+          );
+          await snap('18-prod-r8-jpy-buyer-room-guard.png');
+
+          // Confirm PostgreSQL 18.7 JPY deal is 100% untouched and zero quotes were fabricated
+          const jpyDbAfter = (
+            await withOrgReadQuery(
+              appPool,
+              R8_ORG_ID,
+              `SELECT currency, amount_cents, status FROM public.crm_deals WHERE id = $1::uuid`,
+              [jpyDeal.id],
+            )
+          ).rows[0];
+          assert.equal(jpyDbAfter.currency, 'JPY');
+          assert.equal(Number(jpyDbAfter.amount_cents), 25_000);
+          assert.equal(jpyDbAfter.status, 'open');
+          const jpyQuoteCountAfter = (
+            await withOrgReadQuery(
+              appPool,
+              R8_ORG_ID,
+              `SELECT count(*)::int AS cnt FROM public.crm_quotes WHERE deal_id = $1::uuid`,
+              [jpyDeal.id],
+            )
+          ).rows[0].cnt;
+          assert.equal(jpyQuoteCountAfter, 0);
+
+          // 2. Create mixed SaaS quote ($2,500 one-time setup + $1,200/yr annual platform), issue it, and assert Astro buyer portal /q/:token billing labels in Chromium
+          const saasCompany = (
+            await r8ApiCall('POST', '/v1/objects/company/records', {
+              body: { name: 'Orbit Cloud Systems', domain: 'orbit-r8.test' },
+            })
+          ).json.record;
+          const saasDeal = (
+            await r8ApiCall('POST', '/v1/objects/deal/records', {
+              body: {
+                title: 'Orbit Mixed SaaS Platform',
+                company_id: saasCompany.id,
+                pipeline_slug: 'sales',
+                stage_slug: 'proposal',
+                amount_cents: 370_000,
+                currency: 'USD',
+              },
+            })
+          ).json.record;
+          const mixedQuoteCreate = await r8ApiCall('POST', `/v1/deals/${saasDeal.id}/quotes`, {
+            body: {
+              title: 'Orbit Mixed SaaS Order Form',
+              currency: 'USD',
+              sync_to_deal: false,
+              line_items: [
+                { name: 'Implementation Setup Fee', quantity: 1, unit_price_cents: 250_000, billing_frequency: 'one_time' },
+                { name: 'Core Platform License', quantity: 1, unit_price_cents: 120_000, billing_frequency: 'annual' },
+              ],
+            },
+          });
+          assert.equal(mixedQuoteCreate.status, 201, JSON.stringify(mixedQuoteCreate.json));
+          const mixedQuoteId = mixedQuoteCreate.json.quote.id;
+
+          const mixedQuoteIssue = await r8ApiCall('POST', `/v1/quotes/${mixedQuoteId}/decide`, {
+            body: { decision: 'approve', recipient_email: 'cfo@orbit-r8.test' },
+          });
+          assert.equal(mixedQuoteIssue.status, 200, JSON.stringify(mixedQuoteIssue.json));
+          const mixedPortalUrl = String(mixedQuoteIssue.json.buyer_room_url ?? '');
+          assert.ok(
+            mixedPortalUrl.startsWith(`${r8PortalsBaseUrl}/q/`),
+            `Expected mixed portal URL under ${r8PortalsBaseUrl}/q/, got ${mixedPortalUrl}`,
+          );
+
+          await runB('goto', mixedPortalUrl);
+          await waitForJs(
+            `(() => {
+              const t = document.body?.innerText ?? '';
+              return t.includes('Orbit Mixed SaaS Order Form') &&
+                t.includes('/yr') &&
+                t.includes('Annual') &&
+                /one-time/i.test(t) &&
+                t.includes('Due initially') &&
+                t.includes('Total contract value') &&
+                t.includes('$2,500.00') &&
+                t.includes('$1,200.00') &&
+                t.includes('$3,700.00');
+            })()`,
+            'Astro buyer portal /q/:token displays unmistakable mixed SaaS billing labels',
+          );
+          await snap('19-prod-r8-mixed-saas-portal.png');
+
+          // 3. Queue Ask stage_move proposal -> open Chromium /today -> approve -> assert crm_deals.stage_slug transitioned in PG 18.7 & reflects on reload
+          const r8Ctx = {
+            orgId: R8_ORG_ID,
+            actorId: 'r8_flow13_admin',
+            actorKind: 'person',
+            sourceKind: 'api',
+            role: 'admin',
+          };
+          const proposalHeadline = 'Move Orbit Mixed SaaS Platform to negotiation';
+          const askSession = await r8V22.recordAskSession(r8Ctx, {
+            question: 'Advance Orbit Mixed SaaS Platform to negotiation',
+            route_context: `/records/deal/${saasDeal.id}`,
+            record_object_slug: 'deal',
+            record_id: saasDeal.id,
+            answer_markdown: 'Buyer confirmed implementation and annual pricing; ready for negotiation.',
+            citations: [],
+            proposed_actions: [
+              {
+                id: `stage_move:r8:${saasDeal.id}`,
+                kind: 'stage_move',
+                title: proposalHeadline,
+                rationale: 'Commercial terms approved in buyer room.',
+                risk: 'standard',
+                requires_approval: true,
+                object_slug: 'deal',
+                record_id: saasDeal.id,
+                payload: { deal_id: saasDeal.id, target_stage: 'negotiation' },
+              },
+            ],
+          });
+          const queueStageMove = await r8ApiCall('POST', '/v1/agent/ask/execute', {
+            body: {
+              session_id: askSession.id,
+              action_id: `stage_move:r8:${saasDeal.id}`,
+              mode: 'queue_autopilot',
+            },
+          });
+          assert.equal(queueStageMove.status, 200, JSON.stringify(queueStageMove.json));
+          assert.equal(queueStageMove.json.status, 'queued_autopilot');
+          const queuedProposalId = queueStageMove.json.result.proposal.id;
+
+          await runB('goto', `${r8AppBaseUrl}/today`);
+          await waitForJs(
+            `(() => {
+              const t = document.body?.innerText ?? '';
+              return t.includes(${JSON.stringify(proposalHeadline)}) && Boolean(document.querySelector('button.crm-review-proposal'));
+            })()`,
+            'Flow 13 /today lists queued Ask stage_move proposal',
+          );
+          await runB(
+            'js',
+            `(() => {
+              const item = [...document.querySelectorAll('article.crm-work-item')].find((el) =>
+                (el.innerText ?? '').includes(${JSON.stringify(proposalHeadline)}),
+              );
+              const btn = item?.querySelector('button.crm-review-proposal') ?? document.querySelector('button.crm-review-proposal');
+              if (!btn) throw new Error('Review proposal button not found');
+              btn.click();
+            })()`,
+          );
+          await waitForJs(
+            `Boolean([...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === 'Approve proposal' && !b.disabled))`,
+            'Approve proposal button ready in /today review panel',
+          );
+          await runB(
+            'js',
+            `(() => {
+              const btn = [...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === 'Approve proposal');
+              if (!btn) throw new Error('Approve proposal button not found');
+              btn.click();
+            })()`,
+          );
+          await waitForJs(
+            `(() => {
+              const t = document.body?.innerText ?? '';
+              return !t.includes(${JSON.stringify(proposalHeadline)}) && t.includes('Approval recorded');
+            })()`,
+            'Ask stage_move proposal executed from /today',
+          );
+          await snap('20-prod-r8-today-stage-move-approved.png');
+
+          // Confirm SQL transition in PostgreSQL 18.7
+          const dealAfterMove = (
+            await withOrgReadQuery(
+              appPool,
+              R8_ORG_ID,
+              `SELECT stage_slug, status FROM public.crm_deals WHERE id = $1::uuid`,
+              [saasDeal.id],
+            )
+          ).rows[0];
+          assert.equal(dealAfterMove.stage_slug, 'negotiation', `Expected crm_deals.stage_slug='negotiation', got ${JSON.stringify(dealAfterMove)}`);
+          assert.equal(dealAfterMove.status, 'open');
+
+          const propAfterMove = (
+            await withOrgReadQuery(
+              appPool,
+              R8_ORG_ID,
+              `SELECT status FROM public.crm_agent_proposals WHERE id = $1::uuid`,
+              [queuedProposalId],
+            )
+          ).rows[0];
+          assert.equal(propAfterMove.status, 'executed');
+
+          // Confirm stage transition reflects on deal Record360 reload in Chromium
+          await runB('goto', `${r8AppBaseUrl}/records/deal/${saasDeal.id}`);
+          await waitForJs(
+            `(() => {
+              const t = document.body?.innerText ?? '';
+              return t.includes('Orbit Mixed SaaS Platform') && /Negotiation/i.test(t);
+            })()`,
+            'Record360 reload displays Negotiation stage after Ask proposal approval',
+          );
+
+          const r8Console = stripUntrustedEnvelope(await runB('console', '--errors'));
+          assert.ok(
+            !r8Console || r8Console.includes('(no console errors)'),
+            `Unexpected browser console errors in Flow 13:\n${r8Console}`,
+          );
+          const r8Unexpected5xx = r8ApiStatusLog.filter((e) => e.status >= 500);
+          assert.deepEqual(r8Unexpected5xx, [], `Unexpected Flow 13 crm-api 5xx: ${JSON.stringify(r8Unexpected5xx)}`);
+
+          return 'JPY ¥25,000 deal protected (0 quotes), Astro /q/:token mixed SaaS labels verified, /today Ask stage_move -> negotiation persisted (0 console/5xx)';
+        } finally {
+          await killChildCleanly(r8PortalsChild);
+          r8PortalsChild = undefined;
+          await killChildCleanly(r8NextChild);
+          r8NextChild = undefined;
+          if (r8ApiServer) {
+            await new Promise((resolve) => r8ApiServer.close(() => resolve()));
+            r8ApiServer = undefined;
+          }
         }
       },
     );
