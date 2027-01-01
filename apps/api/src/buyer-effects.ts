@@ -1,0 +1,621 @@
+import {
+  buildPostSignEstateHandoff,
+  type ActorContext,
+  type BuyerEffectKind,
+  type BuyerEffectOutboxRow,
+  type BuyerEffectStatus,
+  type BuyerEffectStepReceipts,
+  type CrmBuyerEffectOutboxRepository,
+  type CrmPhase2Repository,
+  type CrmV20Repository,
+  type PostSignEstateHandoff,
+  type QuoteSignerRow,
+} from '@archwayai/crm-db';
+import type { CalendarEventResult, TransactionalMailTransport } from '@archwayai/crm-mail';
+import type { OAuthTokenBroker } from '@archwayai/crm-workers';
+import { bookingMessage, quoteMessage } from './buyer-messages.js';
+import type { EventEmitterPort } from './events.js';
+
+export interface BuyerEffectDispatchOutcome {
+  effectKey: string;
+  kind: BuyerEffectKind;
+  status: BuyerEffectStatus;
+  deliveryPending: boolean;
+  pendingEffects: string[];
+  estateHandoff: PostSignEstateHandoff | null;
+  cadencesPaused: number;
+  calendarEvent: CalendarEventResult | null;
+}
+
+export interface BuyerEffectDrainResult {
+  claimed: number;
+  completed: number;
+  retrying: number;
+  deadLettered: number;
+  results: BuyerEffectDispatchOutcome[];
+}
+
+export interface BuyerEffectDispatcherDeps {
+  outbox: CrmBuyerEffectOutboxRepository;
+  phase2: CrmPhase2Repository;
+  oauthBroker: OAuthTokenBroker;
+  mailTransport: TransactionalMailTransport;
+  mailFrom: string;
+  events: EventEmitterPort;
+  notifyOwner: (
+    actor: ActorContext,
+    input: Parameters<CrmV20Repository['createNotification']>[1],
+  ) => Promise<{ id: string } | null>;
+}
+
+interface QuoteAcceptedPayload {
+  quote: {
+    id: string;
+    version_num: number;
+    title: string;
+    total_cents: number;
+    currency: string;
+    signed_at: string;
+  };
+  dealId: string;
+  deal: { id: string; title: string; owner_id: string | null } | null;
+  company: {
+    id?: string;
+    name: string;
+    domain_norm?: string | null;
+    commerce_company_id?: string | null;
+  } | null;
+  line_items: Array<Record<string, unknown>>;
+  signers: Array<Record<string, unknown>>;
+  signer: {
+    signer_name: string;
+    signer_email: string;
+    signer_title?: string | null;
+    po_number?: string | null;
+  };
+  dealTransitionedToWon: boolean;
+  wonStageSlug: string | null;
+}
+
+interface BookingCreatedPayload {
+  booking_id: string;
+  host_owner_id: string | null;
+  person_id: string | null;
+  company_id: string | null;
+  guest_name: string;
+  guest_email: string;
+  company_name: string | null;
+  slot_start_at: string;
+  slot_end_at: string;
+  duration_minutes: number;
+  timezone: string;
+  notes: string | null;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function computeQuoteEstateHandoff(
+  orgId: string,
+  rawPayload: Record<string, unknown>,
+): PostSignEstateHandoff | null {
+  const payload = rawPayload as unknown as QuoteAcceptedPayload;
+  if (!payload.deal?.id) return null;
+  const signedAtIso = payload.quote.signed_at || new Date().toISOString();
+  const rawSigners = Array.isArray(payload.signers) ? payload.signers : [];
+  const handoffSigners =
+    rawSigners.length > 0
+      ? rawSigners.map((s) => ({
+          signer_role: (String(s.signer_role ?? 'business') as QuoteSignerRow['signer_role']),
+          signer_name: String(s.signer_name ?? payload.signer.signer_name),
+          signer_email: String(s.signer_email ?? payload.signer.signer_email),
+          signing_order: Number(s.signing_order ?? 1),
+          status: (String(s.status ?? 'signed') as QuoteSignerRow['status']),
+          po_number: s.po_number ? String(s.po_number) : null,
+          signed_at: s.signed_at ? String(s.signed_at) : signedAtIso,
+        }))
+      : [
+          {
+            signer_role: 'business' as const,
+            signer_name: payload.signer.signer_name,
+            signer_email: payload.signer.signer_email,
+            signing_order: 1,
+            status: 'signed' as const,
+            po_number: payload.signer.po_number ?? null,
+            signed_at: signedAtIso,
+          },
+        ];
+
+  return buildPostSignEstateHandoff({
+    orgId,
+    quote: {
+      id: payload.quote.id,
+      version_num: Number(payload.quote.version_num),
+      title: String(payload.quote.title),
+      currency: String(payload.quote.currency ?? 'USD'),
+      signed_at: signedAtIso,
+      recipient_email: payload.signer.signer_email,
+    },
+    deal: {
+      id: String(payload.deal.id),
+      title: String(payload.deal.title ?? payload.quote.title),
+      owner_id: payload.deal.owner_id ? String(payload.deal.owner_id) : null,
+    },
+    company: payload.company
+      ? {
+          id: payload.company.id ? String(payload.company.id) : undefined,
+          name: String(payload.company.name ?? ''),
+          domain_norm: payload.company.domain_norm ? String(payload.company.domain_norm) : null,
+          commerce_company_id: payload.company.commerce_company_id
+            ? String(payload.company.commerce_company_id)
+            : null,
+        }
+      : null,
+    signers: handoffSigners,
+    lineItems: (Array.isArray(payload.line_items) ? payload.line_items : []).map((li) => ({
+      id: String(li.id),
+      name: String(li.name),
+      sku: li.sku ? String(li.sku) : null,
+      quantity: Number(li.quantity),
+      unit_price_cents: Number(li.unit_price_cents),
+      discount_bps: Number(li.discount_bps ?? 0),
+      line_total_cents: Number(li.line_total_cents),
+      billing_interval: String(li.billing_interval ?? 'one_time') as 'one_time' | 'monthly' | 'annual',
+      commerce_variant_id: li.commerce_variant_id ? String(li.commerce_variant_id) : null,
+      selling_plan_id: li.selling_plan_id ? String(li.selling_plan_id) : null,
+    })),
+  });
+}
+
+export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
+  const { outbox, phase2, oauthBroker, mailTransport, mailFrom, events, notifyOwner } = deps;
+
+  const persistStep = async (
+    orgId: string,
+    effectKey: string,
+    stepName: string,
+    receipt: BuyerEffectStepReceipts[string],
+    receipts: BuyerEffectStepReceipts,
+  ): Promise<void> => {
+    receipts[stepName] = receipt;
+    await outbox.recordStepReceipts(orgId, effectKey, { [stepName]: receipt }).catch(() => {});
+  };
+
+  const runQuoteAccepted = async (item: BuyerEffectOutboxRow): Promise<BuyerEffectDispatchOutcome> => {
+    const payload = item.payload_json as unknown as QuoteAcceptedPayload;
+    const receipts: BuyerEffectStepReceipts = { ...(item.step_receipts_json ?? {}) };
+    const pendingEffects: string[] = [];
+    const errors: string[] = [];
+
+    let estateHandoff: PostSignEstateHandoff | null = null;
+    try {
+      estateHandoff = computeQuoteEstateHandoff(item.org_id, item.payload_json);
+      if (!receipts.estate_handoff) {
+        const targets = [
+          ...(estateHandoff?.subscriptions ? ['archway-subscriptions'] : []),
+          ...(estateHandoff?.commerce ? ['archway-commerce'] : []),
+          ...(estateHandoff?.helpdesk ? ['archway-helpdesk'] : []),
+        ];
+        await persistStep(
+          item.org_id,
+          item.effect_key,
+          'estate_handoff',
+          { completed_at: new Date().toISOString(), targets },
+          receipts,
+        );
+      }
+    } catch (err) {
+      pendingEffects.push('estate_handoff');
+      errors.push(`estate_handoff: ${errorMessage(err)}`);
+    }
+
+    if (!receipts.mail_sent) {
+      try {
+        const sent = await mailTransport.send({
+          to: [payload.signer.signer_email],
+          from: mailFrom,
+          ...quoteMessage(payload.quote, payload.signer.signer_name),
+          category: 'quote_proposal',
+          idempotencyKey: `quote_accept_${String(payload.quote.id)}`,
+          orgId: item.org_id,
+          tags: {
+            org_id: item.org_id,
+            quote_id: String(payload.quote.id),
+            deal_id: payload.dealId,
+          },
+        });
+        await persistStep(
+          item.org_id,
+          item.effect_key,
+          'mail_sent',
+          {
+            completed_at: new Date().toISOString(),
+            provider: sent.provider,
+            message_id: sent.messageId,
+          },
+          receipts,
+        );
+      } catch (err) {
+        pendingEffects.push('mail_sent');
+        errors.push(`mail_sent: ${errorMessage(err)}`);
+      }
+    }
+
+    if (!receipts.event_emitted) {
+      if (payload.dealTransitionedToWon) {
+        try {
+          const targets = Array.isArray(receipts.estate_handoff?.targets)
+            ? (receipts.estate_handoff.targets as string[])
+            : [
+                ...(estateHandoff?.subscriptions ? ['archway-subscriptions'] : []),
+                ...(estateHandoff?.commerce ? ['archway-commerce'] : []),
+                ...(estateHandoff?.helpdesk ? ['archway-helpdesk'] : []),
+              ];
+          await events.emit(item.org_id, 'crm_deal_won', {
+            deal_id: payload.dealId,
+            stage_slug: payload.wonStageSlug ?? 'closed_won',
+            amount_cents: Number(payload.quote.total_cents),
+            currency: String(payload.quote.currency),
+            estate_handoff_targets: targets,
+            occurred_at: new Date().toISOString(),
+          });
+          await persistStep(
+            item.org_id,
+            item.effect_key,
+            'event_emitted',
+            { completed_at: new Date().toISOString(), event_name: 'crm_deal_won' },
+            receipts,
+          );
+        } catch (err) {
+          pendingEffects.push('event_emitted');
+          errors.push(`event_emitted: ${errorMessage(err)}`);
+        }
+      } else {
+        await persistStep(
+          item.org_id,
+          item.effect_key,
+          'event_emitted',
+          { completed_at: new Date().toISOString(), skipped: true },
+          receipts,
+        );
+      }
+    }
+
+    if (!receipts.owner_notified) {
+      try {
+        const row = await notifyOwner(
+          {
+            orgId: item.org_id,
+            actorId: payload.signer.signer_name,
+            actorKind: 'sync',
+            sourceKind: 'sync',
+            role: 'admin',
+          },
+          {
+            recipient_actor_id: payload.deal?.owner_id ? String(payload.deal.owner_id) : 'operator',
+            kind: 'quote_signed',
+            title: `${payload.signer.signer_name} signed ${String(payload.quote.title)}`,
+            body: `Quote v${payload.quote.version_num} accepted (${payload.quote.currency} ${(Number(payload.quote.total_cents) / 100).toFixed(2)}).`,
+            object_slug: 'deal',
+            record_id: payload.dealId,
+            href: `/records/deal/${payload.dealId}`,
+          },
+        );
+        await persistStep(
+          item.org_id,
+          item.effect_key,
+          'owner_notified',
+          { completed_at: new Date().toISOString(), notification_id: row?.id ?? null },
+          receipts,
+        );
+      } catch (err) {
+        pendingEffects.push('owner_notified');
+        errors.push(`owner_notified: ${errorMessage(err)}`);
+      }
+    }
+
+    if (pendingEffects.length === 0) {
+      await outbox.markCompleted(item.org_id, item.effect_key, receipts).catch(() => {});
+      return {
+        effectKey: item.effect_key,
+        kind: 'quote_accepted',
+        status: 'completed',
+        deliveryPending: false,
+        pendingEffects: [],
+        estateHandoff,
+        cadencesPaused: 0,
+        calendarEvent: null,
+      };
+    }
+
+    const updated = await outbox
+      .markFailedAttempt(item.org_id, item.effect_key, {
+        error: errors.join('; '),
+        receiptsPatch: receipts,
+      })
+      .catch(() => null);
+    return {
+      effectKey: item.effect_key,
+      kind: 'quote_accepted',
+      status: updated?.status ?? 'retrying',
+      deliveryPending: true,
+      pendingEffects,
+      estateHandoff,
+      cadencesPaused: 0,
+      calendarEvent: null,
+    };
+  };
+
+  const runBookingCreated = async (item: BuyerEffectOutboxRow): Promise<BuyerEffectDispatchOutcome> => {
+    const payload = item.payload_json as unknown as BookingCreatedPayload;
+    const receipts: BuyerEffectStepReceipts = { ...(item.step_receipts_json ?? {}) };
+    const pendingEffects: string[] = [];
+    const errors: string[] = [];
+
+    let calendarEvent: CalendarEventResult | null = null;
+    if (!receipts.calendar_created) {
+      try {
+        calendarEvent = await oauthBroker.createExternalCalendarEvent(
+          item.org_id,
+          payload.host_owner_id,
+          {
+            summary: `B2B Discovery Call · ${payload.company_name || payload.guest_name}`,
+            description: payload.notes || 'Scheduled via Archway CRM Booking Portal.',
+            startAt: payload.slot_start_at,
+            endAt: payload.slot_end_at,
+            attendeeEmail: payload.guest_email,
+            attendeeName: payload.guest_name,
+            timezone: payload.timezone,
+            createConferenceLink: true,
+          },
+          { throwOnError: true },
+        );
+        await persistStep(
+          item.org_id,
+          item.effect_key,
+          'calendar_created',
+          {
+            completed_at: new Date().toISOString(),
+            skipped: calendarEvent === null,
+            calendar_event: calendarEvent,
+          },
+          receipts,
+        );
+      } catch (err) {
+        pendingEffects.push('calendar_created');
+        errors.push(`calendar_created: ${errorMessage(err)}`);
+      }
+    } else {
+      calendarEvent = (receipts.calendar_created.calendar_event as CalendarEventResult | null | undefined) ?? null;
+    }
+
+    if (!receipts.mail_sent) {
+      try {
+        const sent = await mailTransport.send({
+          to: [payload.guest_email],
+          from: mailFrom,
+          ...bookingMessage(
+            payload.guest_name,
+            payload.duration_minutes,
+            payload.slot_start_at,
+            payload.timezone,
+            calendarEvent?.meetingLink,
+          ),
+          category: 'booking_confirmation',
+          idempotencyKey: `booking_${payload.booking_id}`,
+          orgId: item.org_id,
+          tags: { org_id: item.org_id },
+        });
+        await persistStep(
+          item.org_id,
+          item.effect_key,
+          'mail_sent',
+          {
+            completed_at: new Date().toISOString(),
+            provider: sent.provider,
+            message_id: sent.messageId,
+          },
+          receipts,
+        );
+      } catch (err) {
+        pendingEffects.push('mail_sent');
+        errors.push(`mail_sent: ${errorMessage(err)}`);
+      }
+    }
+
+    let cadencesPausedCount = 0;
+    if (!receipts.cadences_paused) {
+      try {
+        const pausedCadences = payload.person_id
+          ? await phase2.pauseActiveCadencesForPerson(item.org_id, payload.person_id, 'meeting_booked')
+          : [];
+        cadencesPausedCount = pausedCadences.length;
+        for (const paused of pausedCadences) {
+          await events.emit(item.org_id, 'crm_cadence_updated', {
+            cadence_run_id: paused.id,
+            cadence_slug: paused.cadence_slug,
+            action: 'pause',
+            status: 'paused',
+            reason: 'meeting_booked',
+            occurred_at: new Date().toISOString(),
+          });
+        }
+        await persistStep(
+          item.org_id,
+          item.effect_key,
+          'cadences_paused',
+          {
+            completed_at: new Date().toISOString(),
+            count: cadencesPausedCount,
+            paused_ids: pausedCadences.map((p) => p.id),
+          },
+          receipts,
+        );
+      } catch (err) {
+        pendingEffects.push('cadences_paused');
+        errors.push(`cadences_paused: ${errorMessage(err)}`);
+      }
+    } else {
+      cadencesPausedCount = Number(receipts.cadences_paused.count ?? 0);
+    }
+
+    if (!receipts.event_emitted) {
+      try {
+        await events.emit(item.org_id, 'crm_booking_created', {
+          booking_id: payload.booking_id,
+          guest_name: payload.guest_name,
+          guest_email: payload.guest_email,
+          slot_start_at: payload.slot_start_at,
+          cadences_paused: cadencesPausedCount,
+          calendar_event_id: calendarEvent?.externalEventId ?? null,
+          occurred_at: new Date().toISOString(),
+        });
+        await persistStep(
+          item.org_id,
+          item.effect_key,
+          'event_emitted',
+          { completed_at: new Date().toISOString(), event_name: 'crm_booking_created' },
+          receipts,
+        );
+      } catch (err) {
+        pendingEffects.push('event_emitted');
+        errors.push(`event_emitted: ${errorMessage(err)}`);
+      }
+    }
+
+    if (!receipts.owner_notified) {
+      try {
+        const row = await notifyOwner(
+          {
+            orgId: item.org_id,
+            actorId: payload.guest_name,
+            actorKind: 'sync',
+            sourceKind: 'sync',
+            role: 'admin',
+          },
+          {
+            recipient_actor_id: payload.host_owner_id ?? 'operator',
+            kind: 'booking_created',
+            title: `${payload.guest_name} booked a ${payload.duration_minutes}m meeting`,
+            body: `${payload.company_name ? `${payload.company_name} · ` : ''}${payload.slot_start_at} (${payload.timezone})`,
+            href: '/today',
+          },
+        );
+        await persistStep(
+          item.org_id,
+          item.effect_key,
+          'owner_notified',
+          { completed_at: new Date().toISOString(), notification_id: row?.id ?? null },
+          receipts,
+        );
+      } catch (err) {
+        pendingEffects.push('owner_notified');
+        errors.push(`owner_notified: ${errorMessage(err)}`);
+      }
+    }
+
+    if (pendingEffects.length === 0) {
+      await outbox.markCompleted(item.org_id, item.effect_key, receipts).catch(() => {});
+      return {
+        effectKey: item.effect_key,
+        kind: 'booking_created',
+        status: 'completed',
+        deliveryPending: false,
+        pendingEffects: [],
+        estateHandoff: null,
+        cadencesPaused: cadencesPausedCount,
+        calendarEvent,
+      };
+    }
+
+    const updated = await outbox
+      .markFailedAttempt(item.org_id, item.effect_key, {
+        error: errors.join('; '),
+        receiptsPatch: receipts,
+      })
+      .catch(() => null);
+    return {
+      effectKey: item.effect_key,
+      kind: 'booking_created',
+      status: updated?.status ?? 'retrying',
+      deliveryPending: true,
+      pendingEffects,
+      estateHandoff: null,
+      cadencesPaused: cadencesPausedCount,
+      calendarEvent,
+    };
+  };
+
+  const dispatchRow = async (item: BuyerEffectOutboxRow): Promise<BuyerEffectDispatchOutcome> => {
+    if (item.kind === 'quote_accepted') {
+      return runQuoteAccepted(item);
+    }
+    return runBookingCreated(item);
+  };
+
+  const dispatchByKey = async (
+    orgId: string,
+    effectKey: string,
+  ): Promise<BuyerEffectDispatchOutcome> => {
+    try {
+      const claimed = await outbox.claimByKey(orgId, effectKey);
+      if (claimed) {
+        return await dispatchRow(claimed);
+      }
+      const existing = await outbox.getByKey(orgId, effectKey);
+      if (existing) {
+        const receipts = existing.step_receipts_json ?? {};
+        return {
+          effectKey,
+          kind: existing.kind,
+          status: existing.status,
+          deliveryPending: existing.status !== 'completed',
+          pendingEffects: [],
+          estateHandoff:
+            existing.kind === 'quote_accepted'
+              ? computeQuoteEstateHandoff(existing.org_id, existing.payload_json)
+              : null,
+          cadencesPaused: Number(receipts.cadences_paused?.count ?? 0),
+          calendarEvent:
+            (receipts.calendar_created?.calendar_event as CalendarEventResult | null | undefined) ?? null,
+        };
+      }
+    } catch {
+      // Never convert a committed buyer mutation into HTTP 500; row stays durable for worker retry.
+    }
+    return {
+      effectKey,
+      kind: effectKey.startsWith('booking_create:') ? 'booking_created' : 'quote_accepted',
+      status: 'retrying',
+      deliveryPending: true,
+      pendingEffects: ['outbox_dispatch'],
+      estateHandoff: null,
+      cadencesPaused: 0,
+      calendarEvent: null,
+    };
+  };
+
+  const drainBuyerEffectOutbox = async (
+    orgId: string,
+    opts: { forceDue?: boolean; limit?: number } = {},
+  ): Promise<BuyerEffectDrainResult> => {
+    const claimed = await outbox.claimDue(orgId, opts);
+    const results: BuyerEffectDispatchOutcome[] = [];
+    for (const item of claimed) {
+      results.push(await dispatchRow(item));
+    }
+    return {
+      claimed: claimed.length,
+      completed: results.filter((r) => r.status === 'completed').length,
+      retrying: results.filter((r) => r.status === 'retrying').length,
+      deadLettered: results.filter((r) => r.status === 'dead_letter').length,
+      results,
+    };
+  };
+
+  return {
+    dispatchByKey,
+    drainBuyerEffectOutbox,
+  };
+}

@@ -2676,6 +2676,7 @@ async function dispatchTool(
     const quoteId = String(args.quote_id ?? '');
     const recipientEmail = String(args.recipient_email ?? '');
     const quote = await runtime.repo.getQuote(ctx, quoteId);
+    assertQuoteIssuable(quote);
 
     if (!runtime.ledger) {
       throw new CrmDomainError(
@@ -2946,11 +2947,49 @@ export * from './v25-pipeline-tools.js';
 
 const QUOTE_ROOM_TOKEN_RE = /\/q\/(pt1\.[A-Za-z0-9_-]{1,128}\.[0-9a-f]{24}\.[0-9a-f]{16})(?:[?#]|$)/;
 
+function assertQuoteIssuable(quote: Record<string, unknown>, nowMs = Date.now()): number | null {
+  const status = typeof quote.status === 'string' ? quote.status : '';
+  if (status === 'expired') {
+    throw new CrmDomainError(409, 'QUOTE_EXPIRED', 'Cannot issue an expired quote');
+  }
+  if (status === 'accepted' || status === 'superseded') {
+    throw new CrmDomainError(
+      409,
+      'QUOTE_TERMINAL_STATE',
+      `Quote cannot be issued in terminal status '${status}'`,
+    );
+  }
+  const quoteExpMs = quote.expires_at ? Date.parse(String(quote.expires_at)) : NaN;
+  if (Number.isFinite(quoteExpMs)) {
+    if (quoteExpMs <= nowMs) {
+      throw new CrmDomainError(409, 'QUOTE_EXPIRED', 'Cannot issue an expired quote');
+    }
+    return quoteExpMs;
+  }
+  return null;
+}
+
+function isSimulatedMailResult(sent: {
+  provider?: string;
+  simulated?: boolean;
+  shadow?: boolean;
+}): boolean {
+  return (
+    sent.provider === 'sandbox' ||
+    sent.provider === 'shadow_sink' ||
+    sent.provider === 'shadow' ||
+    sent.simulated === true ||
+    sent.shadow === true
+  );
+}
+
 async function resolveQuoteRoomLinks(
   runtime: CrmMcpRuntime,
   ctx: ActorContext,
   quote: Record<string, unknown>,
 ): Promise<{ buyerRoomUrl: string | null; pdfUrl: string | null; token: string | null; reused: boolean }> {
+  const nowMs = Date.now();
+  const quoteExpMs = assertQuoteIssuable(quote, nowMs);
   if (runtime.ensureQuoteRoomLinks) {
     return runtime.ensureQuoteRoomLinks(ctx, quote);
   }
@@ -2975,7 +3014,10 @@ async function resolveQuoteRoomLinks(
         typeof runtime.phase2.findActiveQuoteRoomToken === 'function'
           ? await runtime.phase2.findActiveQuoteRoomToken(ctx, quoteId, verified.tokenSha256)
           : null;
-      if (active) {
+      const activeExpMs = active?.expires_at ? Date.parse(String(active.expires_at)) : NaN;
+      const withinQuoteExpiry =
+        quoteExpMs === null || (Number.isFinite(activeExpMs) && activeExpMs <= quoteExpMs);
+      if (active && withinQuoteExpiry) {
         return {
           buyerRoomUrl: `${portalsBase}/q/${existingRawToken}`,
           pdfUrl: `${apiBase}/v1/public/quotes/${encodeURIComponent(existingRawToken)}/pdf`,
@@ -2987,11 +3029,8 @@ async function resolveQuoteRoomLinks(
   }
 
   const minted = mintSignedPortalToken(ctx.orgId, secret);
-  const quoteExpMs = quote.expires_at ? Date.parse(String(quote.expires_at)) : NaN;
-  const defaultExpMs = Date.now() + 24 * 14 * 3_600_000;
-  const expiresAt = new Date(
-    Number.isFinite(quoteExpMs) && quoteExpMs > Date.now() + 3_600_000 ? quoteExpMs : defaultExpMs,
-  ).toISOString();
+  const defaultExpMs = nowMs + 24 * 14 * 3_600_000;
+  const expiresAt = new Date(quoteExpMs !== null ? quoteExpMs : defaultExpMs).toISOString();
 
   await runtime.phase2.createPortalToken(ctx, {
     kind: 'quote_room',
@@ -3040,6 +3079,7 @@ export async function deliverQuoteProposalEmail(
   },
 ): Promise<Record<string, unknown>> {
   const quoteId = String(quote.id);
+  assertQuoteIssuable(quote);
   const replyTo = buildSignedRecordReplyTo(
     ctx.orgId,
     'quote',
@@ -3105,7 +3145,7 @@ export async function deliverQuoteProposalEmail(
     ? (await opts.onMailSent(sent)).ledgerReceiptId
     : opts.ledgerReceiptId ?? `direct_rcpt_${Date.now()}`;
 
-  if (sent.provider === 'sandbox') {
+  if (isSimulatedMailResult(sent as { provider?: string; simulated?: boolean; shadow?: boolean })) {
     const attempt = {
       attempted_at: attemptedAt,
       provider: sent.provider,

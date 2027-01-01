@@ -550,6 +550,38 @@ ALTER TABLE ONLY public.crm_bulk_jobs FORCE ROW LEVEL SECURITY;
 COMMENT ON TABLE public.crm_bulk_jobs IS 'Asynchronous bulk CSV/JSON ingest and export jobs with Temporal workflow links and R2 artifact keys.';
 
 --
+-- Name: crm_buyer_effect_outbox; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_buyer_effect_outbox (
+    org_id text NOT NULL,
+    effect_key text NOT NULL,
+    kind text NOT NULL,
+    payload_json jsonb NOT NULL,
+    step_receipts_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT now(),
+    last_error text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_buyer_effect_outbox_attempts_check CHECK ((attempts >= 0)),
+    CONSTRAINT crm_buyer_effect_outbox_check CHECK (((next_attempt_at IS NULL) = (status = ANY (ARRAY['completed'::text, 'dead_letter'::text])))),
+    CONSTRAINT crm_buyer_effect_outbox_effect_key_check CHECK (((length(effect_key) >= 1) AND (length(effect_key) <= 200))),
+    CONSTRAINT crm_buyer_effect_outbox_kind_check CHECK ((kind = ANY (ARRAY['quote_accepted'::text, 'booking_created'::text]))),
+    CONSTRAINT crm_buyer_effect_outbox_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_buyer_effect_outbox_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'retrying'::text, 'completed'::text, 'dead_letter'::text])))
+);
+
+ALTER TABLE ONLY public.crm_buyer_effect_outbox FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_buyer_effect_outbox; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_buyer_effect_outbox IS 'Transactional outbox for durable post-commit buyer quote acceptance and public booking side effects with per-step idempotency receipts.';
+
+--
 -- Name: crm_cadence_dispatch_claims; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3231,6 +3263,13 @@ ALTER TABLE ONLY public.crm_bulk_jobs
     ADD CONSTRAINT crm_bulk_jobs_pkey PRIMARY KEY (id);
 
 --
+-- Name: crm_buyer_effect_outbox crm_buyer_effect_outbox_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_buyer_effect_outbox
+    ADD CONSTRAINT crm_buyer_effect_outbox_pkey PRIMARY KEY (org_id, effect_key);
+
+--
 -- Name: crm_cadence_dispatch_claims crm_cadence_dispatch_claims_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4408,6 +4447,12 @@ CREATE INDEX crm_bookings_host_slot_idx ON public.crm_bookings USING btree (org_
 CREATE INDEX crm_bulk_jobs_org_created_idx ON public.crm_bulk_jobs USING btree (org_id, created_at DESC);
 
 --
+-- Name: crm_buyer_effect_outbox_due_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_buyer_effect_outbox_due_idx ON public.crm_buyer_effect_outbox USING btree (org_id, next_attempt_at) WHERE (next_attempt_at IS NOT NULL);
+
+--
 -- Name: crm_cadence_runs_due_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5175,6 +5220,12 @@ ALTER TABLE public.crm_bookings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.crm_bulk_jobs ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: crm_buyer_effect_outbox; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_buyer_effect_outbox ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: crm_cadence_dispatch_claims; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -5737,6 +5788,12 @@ CREATE POLICY tenant_isolation ON public.crm_bookings USING ((org_id = ( SELECT 
 --
 
 CREATE POLICY tenant_isolation ON public.crm_bulk_jobs USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_buyer_effect_outbox tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_buyer_effect_outbox USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_cadence_dispatch_claims tenant_isolation; Type: POLICY; Schema: public; Owner: -
