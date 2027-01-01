@@ -95,6 +95,12 @@ function mergeImportFields(
   if (isPersonEmail && previous && (row.consent_state == null || row.consent_state === 'unknown')) {
     merged.consent_state = previous.consent_state;
   }
+  if (previous?.custom_fields !== undefined || row.custom_fields !== undefined) {
+    merged.custom_fields = {
+      ...asPlainJsonObject(previous?.custom_fields),
+      ...asPlainJsonObject(row.custom_fields),
+    };
+  }
   return merged;
 }
 
@@ -306,63 +312,110 @@ export function preserveImmutableOriginInCustomFields(
   return preserved;
 }
 
+/**
+ * Merges incoming standard-object `custom_fields` patch keys into `existingCfRaw`
+ * (deleting a key only when its incoming patch value is explicitly `null` or `undefined`),
+ * while monotonically preserving immutable first-touch origin & capture attribution keys.
+ */
+function mergeCustomFieldsPatch(
+  existingCfRaw: unknown,
+  patchCfRaw: unknown,
+): Record<string, unknown> {
+  const existingCf = asPlainJsonObject(existingCfRaw);
+  const patchCf = asPlainJsonObject(patchCfRaw);
+  const merged: Record<string, unknown> = { ...existingCf };
+  for (const [key, value] of Object.entries(patchCf)) {
+    if (value === null || value === undefined) {
+      delete merged[key];
+    } else {
+      merged[key] = value;
+    }
+  }
+  return preserveImmutableOriginInCustomFields(existingCf, merged);
+}
+
+function buildImmutableOriginOverlaySql(existingColExpr: string, nextColExpr: string): string {
+  const cur = `COALESCE(${existingColExpr}, '{}'::jsonb)`;
+  return `CASE
+           WHEN jsonb_typeof(${cur}->'origin_bucket') = 'string'
+            AND lower(btrim(${cur}->>'origin_bucket')) = ANY (${RECOGNIZED_ORIGIN_BUCKETS_SQL})
+           THEN jsonb_strip_nulls(jsonb_build_object(
+             'origin_bucket', to_jsonb(lower(btrim(${cur}->>'origin_bucket'))),
+             'origin_captured_at', CASE
+               WHEN jsonb_typeof(${cur}->'origin_captured_at') = 'string'
+                AND btrim(${cur}->>'origin_captured_at') <> ''
+               THEN to_jsonb(btrim(${cur}->>'origin_captured_at'))
+               ELSE NULL
+             END,
+             'first_seen_at', CASE
+               WHEN jsonb_typeof(${cur}->'first_seen_at') = 'string'
+                AND btrim(${cur}->>'first_seen_at') <> ''
+               THEN to_jsonb(btrim(${cur}->>'first_seen_at'))
+               ELSE NULL
+             END,
+             'capture_history', CASE
+               WHEN jsonb_typeof(${cur}->'capture_history') = 'array'
+                AND (
+                  NOT (${nextColExpr} ? 'capture_history')
+                  OR jsonb_typeof(${nextColExpr}->'capture_history') <> 'array'
+                  OR jsonb_array_length(${nextColExpr}->'capture_history') < jsonb_array_length(${cur}->'capture_history')
+                )
+               THEN ${cur}->'capture_history'
+               ELSE NULL
+             END,
+             'capture_event_count', CASE
+               WHEN jsonb_typeof(${cur}->'capture_event_count') = 'number'
+                AND (
+                  NOT (${nextColExpr} ? 'capture_event_count')
+                  OR jsonb_typeof(${nextColExpr}->'capture_event_count') <> 'number'
+                  OR ((${nextColExpr}->>'capture_event_count')::numeric < (${cur}->>'capture_event_count')::numeric)
+                )
+               THEN ${cur}->'capture_event_count'
+               ELSE NULL
+             END,
+             'distinct_bucket_count', CASE
+               WHEN jsonb_typeof(${cur}->'distinct_bucket_count') = 'number'
+                AND (
+                  NOT (${nextColExpr} ? 'distinct_bucket_count')
+                  OR jsonb_typeof(${nextColExpr}->'distinct_bucket_count') <> 'number'
+                  OR ((${nextColExpr}->>'distinct_bucket_count')::numeric < (${cur}->>'distinct_bucket_count')::numeric)
+                )
+               THEN ${cur}->'distinct_bucket_count'
+               ELSE NULL
+             END,
+             'last_seen_at', CASE
+               WHEN jsonb_typeof(${cur}->'last_seen_at') = 'string'
+                AND btrim(${cur}->>'last_seen_at') <> ''
+                AND NOT (${nextColExpr} ? 'last_seen_at')
+               THEN to_jsonb(btrim(${cur}->>'last_seen_at'))
+               ELSE NULL
+             END,
+             'latest_capture_bucket', CASE
+               WHEN jsonb_typeof(${cur}->'latest_capture_bucket') = 'string'
+                AND btrim(${cur}->>'latest_capture_bucket') <> ''
+                AND NOT (${nextColExpr} ? 'latest_capture_bucket')
+               THEN to_jsonb(btrim(${cur}->>'latest_capture_bucket'))
+               ELSE NULL
+             END
+           ))
+           ELSE '{}'::jsonb
+         END`;
+}
+
 function buildImmutableCustomFieldsUpdateSql(paramRef: string): string {
   return `CASE
     WHEN ${paramRef}::jsonb IS NULL THEN custom_fields
     ELSE (
       ${paramRef}::jsonb
-      || CASE
-           WHEN jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'origin_bucket') = 'string'
-            AND lower(btrim(COALESCE(custom_fields, '{}'::jsonb)->>'origin_bucket')) = ANY (${RECOGNIZED_ORIGIN_BUCKETS_SQL})
-           THEN jsonb_strip_nulls(jsonb_build_object(
-             'origin_bucket', to_jsonb(lower(btrim(COALESCE(custom_fields, '{}'::jsonb)->>'origin_bucket'))),
-             'origin_captured_at', CASE
-               WHEN jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'origin_captured_at') = 'string'
-                AND btrim(COALESCE(custom_fields, '{}'::jsonb)->>'origin_captured_at') <> ''
-               THEN to_jsonb(btrim(COALESCE(custom_fields, '{}'::jsonb)->>'origin_captured_at'))
-               ELSE NULL
-             END,
-             'first_seen_at', CASE
-               WHEN jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'first_seen_at') = 'string'
-                AND btrim(COALESCE(custom_fields, '{}'::jsonb)->>'first_seen_at') <> ''
-               THEN to_jsonb(btrim(COALESCE(custom_fields, '{}'::jsonb)->>'first_seen_at'))
-               ELSE NULL
-             END,
-             'capture_history', CASE
-               WHEN jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'capture_history') = 'array'
-                AND (
-                  NOT (${paramRef}::jsonb ? 'capture_history')
-                  OR jsonb_typeof(${paramRef}::jsonb->'capture_history') <> 'array'
-                  OR jsonb_array_length(${paramRef}::jsonb->'capture_history') < jsonb_array_length(COALESCE(custom_fields, '{}'::jsonb)->'capture_history')
-                )
-               THEN COALESCE(custom_fields, '{}'::jsonb)->'capture_history'
-               ELSE NULL
-             END,
-             'capture_event_count', CASE
-               WHEN jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'capture_event_count') = 'number'
-                AND (
-                  NOT (${paramRef}::jsonb ? 'capture_event_count')
-                  OR jsonb_typeof(${paramRef}::jsonb->'capture_event_count') <> 'number'
-                  OR ((${paramRef}::jsonb->>'capture_event_count')::numeric < (COALESCE(custom_fields, '{}'::jsonb)->>'capture_event_count')::numeric)
-                )
-               THEN COALESCE(custom_fields, '{}'::jsonb)->'capture_event_count'
-               ELSE NULL
-             END,
-             'distinct_bucket_count', CASE
-               WHEN jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'distinct_bucket_count') = 'number'
-                AND (
-                  NOT (${paramRef}::jsonb ? 'distinct_bucket_count')
-                  OR jsonb_typeof(${paramRef}::jsonb->'distinct_bucket_count') <> 'number'
-                  OR ((${paramRef}::jsonb->>'distinct_bucket_count')::numeric < (COALESCE(custom_fields, '{}'::jsonb)->>'distinct_bucket_count')::numeric)
-                )
-               THEN COALESCE(custom_fields, '{}'::jsonb)->'distinct_bucket_count'
-               ELSE NULL
-             END
-           ))
-           ELSE '{}'::jsonb
-         END
+      || ${buildImmutableOriginOverlaySql('custom_fields', `${paramRef}::jsonb`)}
     )
   END`;
+}
+
+function buildImmutableCustomFieldsMergeSql(tableName: string): string {
+  const existingCol = `${tableName}.custom_fields`;
+  const mergedExpr = `(COALESCE(${existingCol}, '{}'::jsonb) || COALESCE(EXCLUDED.custom_fields, '{}'::jsonb))`;
+  return `(${mergedExpr} || ${buildImmutableOriginOverlaySql(existingCol, mergedExpr)})`;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -655,6 +708,13 @@ async function enforceValidationAndStageGate(
     for (const row of lr.rows) linkRoles.push(row.role);
   }
 
+  const evalRecord =
+    candidateRecord.custom_fields &&
+    typeof candidateRecord.custom_fields === 'object' &&
+    !Array.isArray(candidateRecord.custom_fields)
+      ? { ...(candidateRecord.custom_fields as Record<string, unknown>), ...candidateRecord }
+      : candidateRecord;
+
   const allViolations: GateViolation[] = [];
   let requiresApproval = false;
 
@@ -666,14 +726,14 @@ async function enforceValidationAndStageGate(
         rules: meta.validationRules,
         requires_approval: false,
       },
-      candidateRecord,
+      evalRecord,
       linkRoles,
     );
     allViolations.push(...res.violations);
   }
 
   for (const gate of stageGates) {
-    const gateRes = kernel.evaluateStageGate(gate, candidateRecord, linkRoles);
+    const gateRes = kernel.evaluateStageGate(gate, evalRecord, linkRoles);
     allViolations.push(...gateRes.violations);
     if (gateRes.requires_approval) requiresApproval = true;
   }
@@ -1632,7 +1692,7 @@ export class CrmRepository {
 
     if (objectSlug === 'deal') {
       const nextCustomFields = hasCustomFieldsPatch
-        ? preserveImmutableOriginInCustomFields(existing.custom_fields, patch.custom_fields)
+        ? mergeCustomFieldsPatch(existing.custom_fields, patch.custom_fields)
         : existing.custom_fields;
       const merged: Record<string, unknown> = hydrateNumericCols({
         ...existing,
@@ -1738,7 +1798,7 @@ export class CrmRepository {
           ? normalizeDomain(patch.domain_norm ?? patch.domain)
           : existing.domain_norm;
       const nextCustomFields = hasCustomFieldsPatch
-        ? preserveImmutableOriginInCustomFields(existing.custom_fields, patch.custom_fields)
+        ? mergeCustomFieldsPatch(existing.custom_fields, patch.custom_fields)
         : existing.custom_fields;
       const merged: Record<string, unknown> = {
         ...existing,
@@ -1779,7 +1839,7 @@ export class CrmRepository {
           ? normalizeEmail(patch.primary_email_norm ?? patch.email)
           : existing.primary_email_norm;
       const nextCustomFields = hasCustomFieldsPatch
-        ? preserveImmutableOriginInCustomFields(existing.custom_fields, patch.custom_fields)
+        ? mergeCustomFieldsPatch(existing.custom_fields, patch.custom_fields)
         : existing.custom_fields;
       const merged: Record<string, unknown> = {
         ...existing,
@@ -2042,10 +2102,11 @@ export class CrmRepository {
     if (reqFields.length > 0 || meta.validationRules.length > 0) {
       const kernel = await initKernel();
       for (const e of entries) {
+        const cfObj = asPlainJsonObject(e.merged.custom_fields);
         const candidate =
           objectSlug === 'company'
-            ? { ...e.merged, domain_norm: e.normKey }
-            : { ...e.merged, primary_email_norm: e.normKey };
+            ? { ...cfObj, ...e.merged, domain_norm: e.normKey }
+            : { ...cfObj, ...e.merged, primary_email_norm: e.normKey };
         const res = kernel.evaluateStageGate(
           { required_fields: reqFields, required_link_roles: [], rules: meta.validationRules, requires_approval: false },
           candidate,
@@ -2083,7 +2144,7 @@ export class CrmRepository {
            lifecycle_stage = COALESCE(EXCLUDED.lifecycle_stage, public.crm_companies.lifecycle_stage),
            commerce_company_id = COALESCE(EXCLUDED.commerce_company_id, public.crm_companies.commerce_company_id),
            cdp_account_id = COALESCE(EXCLUDED.cdp_account_id, public.crm_companies.cdp_account_id),
-           custom_fields = public.crm_companies.custom_fields || EXCLUDED.custom_fields,
+           custom_fields = ${buildImmutableCustomFieldsMergeSql('public.crm_companies')},
            updated_at = now()
          RETURNING id, domain_norm, (xmax = 0) AS inserted`,
         [
@@ -2149,7 +2210,7 @@ export class CrmRepository {
          relationship_score = CASE WHEN EXCLUDED.relationship_score > 0 THEN EXCLUDED.relationship_score ELSE public.crm_people.relationship_score END,
          cdp_profile_id = COALESCE(EXCLUDED.cdp_profile_id, public.crm_people.cdp_profile_id),
          consent_state = COALESCE(NULLIF(EXCLUDED.consent_state, 'unknown'), public.crm_people.consent_state),
-         custom_fields = public.crm_people.custom_fields || EXCLUDED.custom_fields,
+         custom_fields = ${buildImmutableCustomFieldsMergeSql('public.crm_people')},
          updated_at = now()
        RETURNING id, primary_email_norm, consent_state, (xmax = 0) AS inserted`,
       [
@@ -2509,6 +2570,8 @@ export class CrmRepository {
     req: CompositeRequest,
     opts?: {
       beforeUpdateMatch?: (objectSlug: string, stored: Record<string, unknown>, patch: Record<string, unknown>) => void;
+      maskIntermediateResult?: (objectSlug: string, row: Record<string, unknown>) => Record<string, unknown>;
+      assertWriteAllowed?: (objectSlug: string, resolvedData: Record<string, unknown>) => void;
     },
   ): Promise<{ results: Record<string, Record<string, unknown>> }> {
     const resolveRefs = (
@@ -2536,17 +2599,23 @@ export class CrmRepository {
       return val;
     };
 
+    const maskResult = (objectSlug: string, row: Record<string, unknown>): Record<string, unknown> =>
+      opts?.maskIntermediateResult ? opts.maskIntermediateResult(objectSlug, row) : row;
+
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const results: Record<string, Record<string, unknown>> = {};
       for (const op of req.operations) {
         const resolvedData = resolveRefs(op.data, results) as Record<string, unknown>;
         if (op.op === 'create') {
           if (!op.object) throw new CrmDomainError(422, 'MISSING_OBJECT', `Op '${op.refId}' requires object`);
-          results[op.refId] = await this.createRecordTx(client, ctx, op.object, resolvedData);
+          opts?.assertWriteAllowed?.(op.object, resolvedData);
+          const created = await this.createRecordTx(client, ctx, op.object, resolvedData);
+          results[op.refId] = maskResult(op.object, created);
         } else if (op.op === 'upsert') {
           if (!op.object || !op.uniqueField) {
             throw new CrmDomainError(422, 'MISSING_UPSERT_FIELDS', `Op '${op.refId}' requires object and uniqueField`);
           }
+          opts?.assertWriteAllowed?.(op.object, resolvedData);
           const rawVal = String(resolvedData[op.uniqueField] ?? '');
           const upserted = await this.upsertByUniqueFieldTx(
             client,
@@ -2558,13 +2627,14 @@ export class CrmRepository {
             undefined,
             opts?.beforeUpdateMatch,
           );
-          results[op.refId] = upserted.record;
+          results[op.refId] = maskResult(op.object, upserted.record);
         } else if (op.op === 'update') {
           if (!op.object || !op.recordId) {
             throw new CrmDomainError(422, 'MISSING_UPDATE_TARGET', `Op '${op.refId}' requires object and recordId`);
           }
+          opts?.assertWriteAllowed?.(op.object, resolvedData);
           const resolvedId = String(resolveRefs(op.recordId, results));
-          results[op.refId] = await this.updateMatchTx(
+          const updated = await this.updateMatchTx(
             client,
             ctx,
             op.object,
@@ -2573,6 +2643,7 @@ export class CrmRepository {
             undefined,
             opts?.beforeUpdateMatch,
           );
+          results[op.refId] = maskResult(op.object, updated);
         } else if (op.op === 'link') {
           results[op.refId] = await this.createLinkTx(client, ctx, {
             relation_slug: String(resolvedData.relation_slug),

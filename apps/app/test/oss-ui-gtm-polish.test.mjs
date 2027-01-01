@@ -1003,11 +1003,10 @@ describe('live-API regression guards: standard required fields, config pack merg
     };
     assert.equal(assertFieldWriteAllowed(unrelatedPatch, policy, 'person').allowed, true);
 
-    // 2. Editing phone on a record with attribution + sibling custom fields:
-    // strips backend-preserved immutable attribution keys while preserving sibling custom fields
-    const { secret_readonly: _omittedSecret, ...cfWithAttribution } = existingCustomFields;
+    // 2. Editing phone on a record with attribution + readonly sibling custom fields:
+    // emits ONLY the changed key (never echoing untouched siblings, readonly_fields, or attribution keys)
     const phoneEdit = buildStandardCustomFieldsPatch({
-      existingCustomFields: cfWithAttribution,
+      existingCustomFields,
       editableFields,
       initialValues: initialStrings,
       currentValues: initialStrings,
@@ -1017,31 +1016,30 @@ describe('live-API regression guards: standard required fields, config pack merg
       ],
     });
     assert.equal(phoneEdit.ok, true);
-    assert.equal(phoneEdit.customFields.phone, '+1 415 555 0199');
-    assert.equal(phoneEdit.customFields.persona_tier, 'Champion');
-    assert.equal(phoneEdit.customFields.target_budget, 75000);
+    assert.deepEqual(phoneEdit.customFields, { phone: '+1 415 555 0199' });
+    assert.equal('secret_readonly' in phoneEdit.customFields, false);
+    assert.equal('persona_tier' in phoneEdit.customFields, false);
+    assert.equal('target_budget' in phoneEdit.customFields, false);
     assert.equal('origin_bucket' in phoneEdit.customFields, false);
     assert.equal('origin_captured_at' in phoneEdit.customFields, false);
     assert.equal('first_seen_at' in phoneEdit.customFields, false);
     assert.equal('capture_history' in phoneEdit.customFields, false);
-    const phoneOnlyPolicy = resolveEffectiveRolePolicy(
-      [
-        {
-          slug: 'restrict_attr',
-          base_role: 'rep',
-          assigned_actor_ids_json: ['rep_1'],
-          rules_json: {
-            person: {
-              readonly_fields: ['origin_bucket', 'origin_captured_at', 'first_seen_at', 'capture_history'],
-            },
-          },
-        },
-      ],
-      'rep_1',
-      'rep',
-    );
     assert.equal(
-      assertFieldWriteAllowed({ first_name: 'Ada', custom_fields: phoneEdit.customFields }, phoneOnlyPolicy, 'person').allowed,
+      assertFieldWriteAllowed({ first_name: 'Ada', custom_fields: phoneEdit.customFields }, policy, 'person').allowed,
+      true,
+    );
+
+    // 2b. Clearing an editable field emits explicit null so the DB merge deletes only that key
+    const clearTier = buildStandardCustomFieldsPatch({
+      existingCustomFields,
+      editableFields,
+      initialValues: initialStrings,
+      currentValues: { ...initialStrings, persona_tier: '' },
+    });
+    assert.equal(clearTier.ok, true);
+    assert.deepEqual(clearTier.customFields, { persona_tier: null });
+    assert.equal(
+      assertFieldWriteAllowed({ custom_fields: clearTier.customFields }, policy, 'person').allowed,
       true,
     );
 

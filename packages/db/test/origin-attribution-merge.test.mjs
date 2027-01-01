@@ -275,6 +275,23 @@ describe('CrmRepository.updateRecord concurrent edits on live Postgres 18', { sk
       assert.equal(afterStaleFull.custom_fields.distinct_bucket_count, 2, `${slug} staleFull`);
       assert.equal(afterStaleFull.custom_fields.latest_capture_bucket, 'pricing_estimator', `${slug} staleFull`);
       assert.deepEqual(afterStaleFull.custom_fields.capture_history, [e1, e2], `${slug} staleFull`);
+
+      // 3. Partial custom_fields PATCH merges into existing custom_fields without clobbering untouched siblings,
+      // deletes keys only when explicitly null, and still protects immutable attribution keys against null clearing.
+      const afterPartial = await repo.updateRecord(actor, slug, String(staleRecord.id), {
+        custom_fields: { region: 'EMEA' },
+      });
+      assert.equal(afterPartial.custom_fields.tier, 'enterprise', `${slug} sibling preserved`);
+      assert.equal(afterPartial.custom_fields.region, 'EMEA', `${slug} new key added`);
+      assert.equal(afterPartial.custom_fields.origin_bucket, 'linkedin_dm', `${slug} origin preserved`);
+
+      const afterNullClear = await repo.updateRecord(actor, slug, String(staleRecord.id), {
+        custom_fields: { tier: null, origin_bucket: null, capture_history: null },
+      });
+      assert.equal('tier' in afterNullClear.custom_fields, false, `${slug} null deletes non-attribution key`);
+      assert.equal(afterNullClear.custom_fields.region, 'EMEA', `${slug} sibling still preserved`);
+      assert.equal(afterNullClear.custom_fields.origin_bucket, 'linkedin_dm', `${slug} origin stays immutable`);
+      assert.deepEqual(afterNullClear.custom_fields.capture_history, [e1, e2], `${slug} history stays immutable`);
     }
   });
 });

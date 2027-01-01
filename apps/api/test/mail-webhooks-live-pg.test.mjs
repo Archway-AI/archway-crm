@@ -620,6 +620,101 @@ test(
     );
     assert.equal(drainedRow.rows[0].status, 'completed');
 
+    // Payload-dependent custom rules (queue_proposal, add_memory, enroll_cadence) must mark payloadless queued runs 'skipped' with explicit reason
+    await v17.upsertPlaybookRule(sysActor, {
+      slug: 'worker_payload_dependent_rule',
+      name: 'Payload Dependent Rule',
+      trigger_event: 'crm_deal_rotting',
+      object_slug: 'deal',
+      enabled: true,
+      filter_json: null,
+      actions_json: [
+        {
+          type: 'queue_proposal',
+          kind: 'stage_move',
+          risk: 'standard',
+          headline: 'Advance deal',
+          rationale: 'Needs deal_id context',
+          payload: {},
+        },
+        {
+          type: 'add_memory',
+          category: 'objection',
+          summary: 'Needs deal_id context',
+          confidence_bps: 8500,
+        },
+        {
+          type: 'enroll_cadence',
+          cadence_slug: 'follow_up_seq',
+        },
+      ],
+    });
+    const skippedRunId = await withOrgTx(appPool, orgId, async (client) => {
+      const ins = await client.query(
+        `INSERT INTO public.crm_playbook_runs
+           (org_id, playbook_slug, trigger_event_id, trigger_event_name, status, resume_from_step)
+         VALUES ($1, 'worker_payload_dependent_rule', $2, 'crm_deal_rotting', 'queued', 0)
+         RETURNING id`,
+        [orgId, `evt_queued_payloadless_${randomUUID()}`],
+      );
+      return ins.rows[0].id;
+    });
+    const drainedPayloadless = await drainQueuedPlaybookRuns(workerDeps, orgId);
+    assert.equal(drainedPayloadless.claimed, 1);
+    assert.equal(drainedPayloadless.completed, 0);
+    assert.equal(drainedPayloadless.skipped, 1);
+    const skippedRow = await withOrgReadQuery(
+      appPool,
+      orgId,
+      `SELECT status, actions_executed_json, error_message FROM public.crm_playbook_runs WHERE id = $1`,
+      [skippedRunId],
+    );
+    assert.equal(skippedRow.rows[0].status, 'skipped');
+    assert.match(String(skippedRow.rows[0].error_message ?? ''), /no stored trigger payload/i);
+    assert.deepEqual(skippedRow.rows[0].actions_executed_json, [
+      'step_0:queue_proposal:skipped_missing_trigger_payload',
+      'step_1:add_memory:skipped_missing_trigger_payload',
+      'step_2:enroll_cadence:skipped_missing_trigger_payload',
+    ]);
+
+    // Verify enroll_cadence rule handler excludes capture-only BCC mailboxes
+    const bccOnlyOrg = `org_bcc_only_${randomUUID().slice(0, 8)}`;
+    const bccActor = { orgId: bccOnlyOrg, actorId: 'worker_bcc', actorKind: 'flow', sourceKind: 'flow', role: 'admin' };
+    await phase2.createMailbox(bccActor, {
+      email_address: 'capture@bcc-only.example',
+      provider: 'bcc',
+      privacy_tier: 'metadata_only',
+    });
+    const bccPerson = await repo.createRecord(bccActor, 'person', {
+      first_name: 'Bcc',
+      last_name: 'Target',
+      primary_email_norm: 'target@bcc-only.example',
+      consent_state: 'granted',
+    });
+    await v17.upsertPlaybookRule(bccActor, {
+      slug: 'bcc_enroll_guard_rule',
+      name: 'BCC Guard Rule',
+      trigger_event: 'crm_deal_rotting',
+      object_slug: 'deal',
+      enabled: true,
+      filter_json: null,
+      actions_json: [{ type: 'enroll_cadence', cadence_slug: 'bcc_guard_seq' }],
+    });
+    await runCustomPlaybookRulesForEvent(workerDeps, {
+      event_id: `evt_bcc_${randomUUID()}`,
+      org_id: bccOnlyOrg,
+      event_name: 'crm_deal_rotting',
+      occurred_at: new Date().toISOString(),
+      properties: { person_id: bccPerson.id, title: 'BCC Test' },
+    });
+    const bccRuns = await withOrgReadQuery(
+      appPool,
+      bccOnlyOrg,
+      `SELECT id FROM public.crm_cadence_runs WHERE person_id = $1`,
+      [bccPerson.id],
+    );
+    assert.equal(bccRuns.rows.length, 0, 'enroll_cadence must never enroll using a bcc capture-only mailbox');
+
     // Worker tick records degraded heartbeat when a mailbox fails during background sweep
     const sweepErrSummary = await runWorkerTickForOrg(
       {

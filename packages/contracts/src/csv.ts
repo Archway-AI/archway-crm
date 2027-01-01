@@ -134,6 +134,62 @@ function coerceValue(targetField: string, rawHeader: string, rawVal: string): un
   return rawVal;
 }
 
+const STANDARD_OBJECT_COLUMNS: Record<string, ReadonlySet<string>> = {
+  company: new Set([
+    'name',
+    'domain',
+    'domain_norm',
+    'parent_company_id',
+    'industry',
+    'arr_cents',
+    'currency',
+    'owner_id',
+    'team_id',
+    'visibility_scope',
+    'lifecycle_stage',
+    'commerce_company_id',
+    'cdp_account_id',
+    'custom_fields',
+  ]),
+  person: new Set([
+    'first_name',
+    'last_name',
+    'email',
+    'primary_email',
+    'primary_email_norm',
+    'title',
+    'company_id',
+    'owner_id',
+    'team_id',
+    'visibility_scope',
+    'relationship_score',
+    'cdp_profile_id',
+    'consent_state',
+    'custom_fields',
+  ]),
+  deal: new Set([
+    'title',
+    'pipeline_slug',
+    'stage_slug',
+    'status',
+    'amount_cents',
+    'currency',
+    'probability_bps',
+    'close_date',
+    'loss_reason_code',
+    'company_id',
+    'primary_person_id',
+    'owner_id',
+    'team_id',
+    'visibility_scope',
+    'store_id',
+    'forecast_category',
+    'custom_fields',
+  ]),
+};
+
+const FORBIDDEN_CUSTOM_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function parseCsvRecords(
   csvText: string,
   objectSlug: string,
@@ -146,6 +202,7 @@ export function parseCsvRecords(
 
   const rawHeaders = matrix[0]!;
   const aliases = DEFAULT_COLUMN_ALIASES[objectSlug] ?? {};
+  const standardCols = STANDARD_OBJECT_COLUMNS[objectSlug];
   const mappedHeaders = rawHeaders.map((h) => {
     const norm = normalizeHeader(h);
     return columnMap?.[h] ?? columnMap?.[norm] ?? aliases[norm] ?? norm;
@@ -155,13 +212,44 @@ export function parseCsvRecords(
   for (let i = 1; i < matrix.length; i++) {
     const cells = matrix[i]!;
     const rec: Record<string, unknown> = {};
+    const customFields: Record<string, unknown> = {};
     for (let c = 0; c < mappedHeaders.length; c++) {
       const targetField = mappedHeaders[c]!;
       const rawHeader = normalizeHeader(rawHeaders[c] ?? '');
       const val = coerceValue(targetField, rawHeader, cells[c] ?? '');
-      if (val !== undefined) {
+      if (val === undefined || !targetField) continue;
+      if (standardCols) {
+        if (targetField === 'custom_fields') {
+          if (typeof val === 'string' && val.trim().startsWith('{')) {
+            try {
+              const parsed = JSON.parse(val) as unknown;
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+                  if (k && !FORBIDDEN_CUSTOM_KEYS.has(k)) customFields[k] = v;
+                }
+              }
+            } catch {
+              // Ignore malformed JSON in explicit custom_fields column
+            }
+          }
+          continue;
+        }
+        if (targetField.startsWith('custom_fields.')) {
+          const cfKey = targetField.slice('custom_fields.'.length);
+          if (cfKey && !FORBIDDEN_CUSTOM_KEYS.has(cfKey)) customFields[cfKey] = val;
+          continue;
+        }
+        if (!standardCols.has(targetField)) {
+          if (!FORBIDDEN_CUSTOM_KEYS.has(targetField)) customFields[targetField] = val;
+          continue;
+        }
+      }
+      if (!FORBIDDEN_CUSTOM_KEYS.has(targetField)) {
         rec[targetField] = val;
       }
+    }
+    if (Object.keys(customFields).length > 0) {
+      rec.custom_fields = customFields;
     }
     if (Object.keys(rec).length > 0) rows.push(rec);
   }

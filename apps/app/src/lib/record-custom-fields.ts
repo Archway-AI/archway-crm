@@ -1,8 +1,5 @@
-import { gtmOriginBucketSchema } from '@archwayai/crm-contracts';
 import { parseMoneyToCents } from './directory-inline-csv';
 import { formatHumanLabel } from './format';
-
-const RECOGNIZED_ORIGIN_BUCKETS: ReadonlySet<string> = new Set(gtmOriginBucketSchema.options);
 
 /**
  * Attribution keys preserved monotonically by `packages/db/src/repository.ts`
@@ -199,23 +196,6 @@ export function parseSelectOptionsCsv(raw: string): string[] {
   return out;
 }
 
-function hasPreservedAttributionState(cf: Record<string, unknown>): boolean {
-  const originRaw = typeof cf.origin_bucket === 'string' ? cf.origin_bucket.trim().toLowerCase() : '';
-  if (originRaw.length > 0 && RECOGNIZED_ORIGIN_BUCKETS.has(originRaw)) return true;
-  if (Array.isArray(cf.capture_history) && cf.capture_history.length > 0) return true;
-  if (typeof cf.capture_event_count === 'number' && Number.isFinite(cf.capture_event_count) && cf.capture_event_count > 0) {
-    return true;
-  }
-  if (
-    typeof cf.distinct_bucket_count === 'number' &&
-    Number.isFinite(cf.distinct_bucket_count) &&
-    cf.distinct_bucket_count > 0
-  ) {
-    return true;
-  }
-  return false;
-}
-
 export interface ExtraCustomFieldEdit {
   key: string;
   initial: string;
@@ -225,16 +205,15 @@ export interface ExtraCustomFieldEdit {
 /**
  * Diffs user-editable custom fields against their initial record values.
  *
- * - Returns `{ ok: true, customFields: undefined }` when no editable field changed
- *   so callers omit `custom_fields` completely (preventing 403 RBAC rejections on
- *   readonly/hidden keys and avoiding unnecessary custom_fields rewrites).
- * - When an editable field DID change, preserves sibling non-attribution keys
- *   (because `packages/db/src/repository.ts` replaces `custom_fields` rather than
- *   doing JSONB `||` merge) while omitting backend-preserved immutable attribution
- *   keys (`origin_bucket`, `capture_history`, etc.) so they are never echoed back.
+ * - Returns `{ ok: true }` (`customFields` omitted) when no editable field changed
+ *   so callers omit `custom_fields` completely.
+ * - Because `packages/db/src/repository.ts` merges incoming `custom_fields` keys into
+ *   existing `custom_fields` (deleting a key only when set to `null`) while preserving
+ *   immutable attribution keys, emits ONLY changed keys — never echoing untouched
+ *   sibling keys, `readonly_fields`, or attribution keys.
  */
 export function buildStandardCustomFieldsPatch(input: {
-  existingCustomFields: Record<string, unknown>;
+  existingCustomFields?: Record<string, unknown>;
   editableFields: readonly ObjectFieldMeta[];
   initialValues: Record<string, string>;
   currentValues: Record<string, string>;
@@ -270,18 +249,7 @@ export function buildStandardCustomFieldsPatch(input: {
     return { ok: true };
   }
 
-  const stripAttribution = hasPreservedAttributionState(input.existingCustomFields);
-  const merged: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(input.existingCustomFields)) {
-    if (v === undefined) continue;
-    if (stripAttribution && IMMUTABLE_ATTRIBUTION_KEYS.has(k)) continue;
-    merged[k] = v;
-  }
-  for (const [k, v] of Object.entries(changedValues)) {
-    if (v === null) delete merged[k];
-    else merged[k] = v;
-  }
-  return { ok: true, customFields: merged };
+  return { ok: true, customFields: changedValues };
 }
 
 /**

@@ -336,10 +336,11 @@ export class CrmRevenueRepository {
 
   async getQuarterlyForecast(
     ctx: ActorContext,
-    opts: { quarter?: string; currency?: string } = {},
+    opts: { quarter?: string; currency?: string; pipelineSlug?: string } = {},
   ): Promise<Record<string, unknown>> {
     const quarter = opts.quarter ?? currentFiscalQuarter();
     const baseCurrency = (opts.currency ?? 'USD').toUpperCase();
+    const pipelineSlug = opts.pipelineSlug?.trim() || null;
     const range = fiscalQuarterRange(quarter);
     const isCurrentQuarter = quarter === currentFiscalQuarter();
 
@@ -381,6 +382,7 @@ export class CrmRevenueRepository {
            ))
            FROM public.crm_deals
            WHERE archived_at IS NULL
+             AND ($2::text IS NULL OR pipeline_slug = $2)
          ), '[]'::jsonb),
          'quotas', COALESCE((
            SELECT jsonb_agg(jsonb_build_object(
@@ -391,7 +393,7 @@ export class CrmRevenueRepository {
            WHERE fiscal_quarter = $1
          ), '[]'::jsonb)
        ) AS payload`,
-      [quarter],
+      [quarter, pipelineSlug],
     );
     const snap = snapRes.rows[0]!.payload;
     const fxMap = new Map<string, number>();
@@ -537,6 +539,7 @@ export class CrmRevenueRepository {
 
     return {
       fiscal_quarter: quarter,
+      ...(pipelineSlug ? { pipeline_slug: pipelineSlug } : {}),
       date_range: range,
       currency: baseCurrency,
       totals: {

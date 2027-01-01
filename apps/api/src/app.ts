@@ -85,6 +85,7 @@ import {
   runShadowEvalSchema,
   sendMailboxEmailRequestSchema,
   simulateActionRequestSchema,
+  slugSchema,
   syncMailboxRequestSchema,
   transcriptIngestRequestSchema,
   updateAgentPrincipalSchema,
@@ -2209,6 +2210,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
         assertObjectAccess(policy, 'person', 'update');
         assertFieldWriteAllowed(input.person as unknown as Record<string, unknown>, policy, 'person');
       }
+      if (input.note?.trim()) {
+        assertObjectAccess(policy, 'activity', 'create');
+      }
       const res = await storeClip(mcpRepo, ctx, input);
       return {
         ...res,
@@ -4214,7 +4218,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot mutate');
     const parsed = compositeRequestSchema.parse(await c.req.json());
-    const out = await cfg.repo.executeComposite(actor, parsed);
+    const out = await mcpRepo.executeComposite(actor, parsed);
     return c.json({ ok: true, ...out }, 201);
   });
 
@@ -9844,9 +9848,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', 'Role policy restricts access to org-wide quarterly forecast');
     }
+    const rawPipeline = c.req.query('pipeline')?.trim();
+    const pipelineSlug = rawPipeline ? slugSchema.parse(rawPipeline) : undefined;
     const forecast = await revenue.getQuarterlyForecast(actor, {
       quarter: c.req.query('quarter') ?? undefined,
       currency: c.req.query('currency') ?? undefined,
+      pipelineSlug,
     });
     const filtered = filterAndMaskRevenueReport(forecast as unknown as Record<string, unknown>, policy);
     return c.json({ ok: true, forecast: filtered });
@@ -11881,6 +11888,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   registerV24Routes(app, {
     repo: cfg.repo,
+    rbacRepo: mcpRepo,
     v17,
     v23,
     v24,
