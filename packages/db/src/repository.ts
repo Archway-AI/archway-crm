@@ -3559,6 +3559,62 @@ export class CrmRepository {
     });
   }
 
+  async reserveQuoteIssueDispatch(
+    ctx: ActorContext,
+    quoteId: string,
+    opts: {
+      ledgerActionId?: string | null;
+      restIdempotencyKey?: string | null;
+    } = {},
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const prevRes = await client.query<{
+        status: string;
+        delivery_status: string;
+        rest_idempotency_key: string | null;
+      }>(
+        `SELECT status, delivery_status, rest_idempotency_key
+         FROM public.crm_quotes
+         WHERE id = $1
+         FOR UPDATE`,
+        [quoteId],
+      );
+      const prev = prevRes.rows[0];
+      if (!prev) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+      if (prev.status === 'accepted' || prev.status === 'expired' || prev.status === 'superseded') {
+        throw new CrmDomainError(
+          409,
+          'QUOTE_TERMINAL_STATE',
+          `Quote '${quoteId}' is already in terminal status '${prev.status}' and cannot be issued`,
+        );
+      }
+      if (prev.delivery_status === 'queued') {
+        throw new CrmDomainError(
+          409,
+          'QUOTE_DELIVERY_UNCERTAIN',
+          `Quote '${quoteId}' already has an in-flight or unconfirmed email dispatch. Reconcile delivery status before retrying.`,
+          {
+            quote_id: quoteId,
+            delivery_status: prev.delivery_status,
+            rest_idempotency_key: prev.rest_idempotency_key,
+            reconciliation_required: true,
+          },
+        );
+      }
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_quotes
+         SET delivery_status = 'queued',
+             ledger_action_id = COALESCE($2, ledger_action_id),
+             rest_idempotency_key = $3,
+             updated_at = now()
+         WHERE id = $1
+         RETURNING *`,
+        [quoteId, opts.ledgerActionId ?? null, opts.restIdempotencyKey ?? null],
+      );
+      return res.rows[0]!;
+    });
+  }
+
   async markQuoteIssued(
     ctx: ActorContext,
     quoteId: string,

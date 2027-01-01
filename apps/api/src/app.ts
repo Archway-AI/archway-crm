@@ -369,7 +369,8 @@ import { computeWebLeadQualification, findStarterPack, WORKSPACE_STARTER_PACKS }
 import { resolveProposalApproval } from './proposal-reply.js';
 import { decideCadenceSendProposal } from './cadence-proposal-decide.js';
 import {
-  reconcilePublicBookingStaleClaim,
+  buildPublicBookingStaleClaimReconciler,
+  computeComposeEmailIntentDigest,
   resolveCriticalRouteStaleClaimReconciler,
   type RestIdempotencyRequestContext,
 } from './idempotency-reconcile.js';
@@ -3932,7 +3933,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
       const actorScope = buildRestIdempotencyActorScope(actor.actorId, c.req.method, c.req.path);
 
       if (restIdempotency) {
-        const reconcileStaleClaim = resolveCriticalRouteStaleClaimReconciler(c.req.method, c.req.path);
+        const reconcileStaleClaim = resolveCriticalRouteStaleClaimReconciler(c.req.method, c.req.path, {
+          actorId: actor.actorId,
+          rawBody,
+        });
         const claimResult = await restIdempotency.claim(actor.orgId, {
           actorScope,
           idempotencyKey: idemKey,
@@ -7923,7 +7927,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         requestDigestSha256: publicDigest,
         ttlMs: IDEMPOTENCY_TTL_MS,
         staleInProgressMs: idempotencyStaleInProgressMs,
-        reconcileStaleClaim: reconcilePublicBookingStaleClaim,
+        reconcileStaleClaim: buildPublicBookingStaleClaimReconciler(verified.tokenSha256),
       });
       if (claimResult.kind === 'conflict') {
         return c.json(
@@ -8029,13 +8033,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
         );
       }
 
+      let publicCompletedInsideTx = false;
       const out = await phase2.createPublicBooking(verified.orgId, verified.tokenSha256, parsed, {
         externalBusy: externalBusy.busy,
         restIdempotencyKey: usePublicIdem ? idemKey : null,
         ...(usePublicIdem && idemKey
           ? {
               onBeforeCommitTx: async (client, committed) => {
-                publicCompletedInTx = await completeRestIdempotencyKeyOnClient(client, verified.orgId, {
+                publicCompletedInsideTx = await completeRestIdempotencyKeyOnClient(client, verified.orgId, {
                   actorScope: publicActorScope,
                   idempotencyKey: idemKey,
                   requestDigestSha256: publicDigest,
@@ -8056,7 +8061,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
             }
           : {}),
       });
-      if (publicCompletedInTx) {
+      if (publicCompletedInsideTx) {
+        publicCompletedInTx = true;
         publicShouldRelease = false;
       }
       const dispatched = await buyerEffects.dispatchByKey(verified.orgId, out.outboxEffectKey);
@@ -10820,7 +10826,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot queue proposals');
     }
-    const parsed = queueAgentProposalRequestSchema.parse(await c.req.json());
+    const rawBody = (await c.req.json()) as Record<string, unknown> | null;
+    if (rawBody && typeof rawBody === 'object' && rawBody.kind === 'cadence_send') {
+      throw new CrmDomainError(
+        403,
+        'CADENCE_PROPOSAL_SYSTEM_ONLY',
+        "Proposals with kind 'cadence_send' are system-managed by the cadence worker and cannot be queued externally.",
+      );
+    }
+    const parsed = queueAgentProposalRequestSchema.parse(rawBody);
     const proposal = await wave6.createAgentProposal(actor, {
       kind: parsed.kind,
       intent: parsed.intent,
@@ -11446,21 +11460,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     await cfg.repo.getRecord(actor, slug, recordId);
 
     const headerIdemKey = c.req.header('idempotency-key')?.trim() || '';
-    const requestDigest = createHash('sha256')
-      .update(
-        JSON.stringify({
-          object_slug: slug,
-          record_id: recordId,
-          to_email: parsed.to_email.trim().toLowerCase(),
-          subject: parsed.subject,
-          text: parsed.text,
-          mailbox_id: parsed.mailbox_id ?? null,
-          thread_id: parsed.thread_id ?? null,
-          in_reply_to_message_id: parsed.in_reply_to_message_id ?? null,
-          references: parsed.references ?? null,
-        }),
-      )
-      .digest('hex');
+    const requestDigest = computeComposeEmailIntentDigest(slug, recordId, parsed);
     const intentKey = headerIdemKey
       ? headerIdemKey.length <= 240
         ? `compose:${headerIdemKey}`
@@ -11651,6 +11651,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
               simulated: classified.simulated,
               mailboxId,
               acceptedMetadata: {
+                object_slug: slug,
+                record_id: recordId,
+                actor_id: actor.actorId,
                 transport_provider: transportProvider,
                 provider_message_id: providerMessageId,
                 sender_email: senderEmail,

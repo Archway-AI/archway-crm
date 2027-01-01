@@ -1,6 +1,7 @@
 import { classifyReplyRequestSchema, type DecideAgentProposalRequest } from '@archwayai/crm-contracts';
 import { sha256Hex } from '@archwayai/crm-contracts/server';
 import {
+  CADENCE_DISPATCH_RELEASED_PREFIX,
   checkEmailSuppression,
   CrmDomainError,
   CrmPhase2Repository,
@@ -21,6 +22,7 @@ import {
 } from '@archwayai/crm-workers';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const AGENT_ACTOR_ID_RE = /^(?:agent|mcp):/i;
 
 export interface CadenceProposalDecideDeps {
   workerDeps: CrmWorkerDeps;
@@ -108,7 +110,7 @@ export async function decideCadenceSendProposal(
   parsed: DecideAgentProposalRequest,
   headerWarrantToken?: string,
 ): Promise<CadenceProposalDecideResponse> {
-  if (deps.isAgentActor(actor)) {
+  if (deps.isAgentActor(actor) || AGENT_ACTOR_ID_RE.test((actor.actorId ?? '').trim())) {
     throw new CrmDomainError(
       403,
       'AGENT_APPROVAL_FORBIDDEN',
@@ -277,6 +279,17 @@ export async function decideCadenceSendProposal(
   if (!live) {
     throw new CrmDomainError(404, 'CADENCE_NOT_FOUND', `Cadence run '${target.cadenceRunId}' not found`);
   }
+  if (String(live.person_id) !== target.personId || String(live.mailbox_id) !== target.mailboxId) {
+    await deps.wave6.expireAgentProposal(actor, proposalId, {
+      declineReason: 'proposal_target_mismatch',
+      allowedStatuses: ['pending'],
+    });
+    throw new CrmDomainError(
+      409,
+      'PROPOSAL_TARGET_MISMATCH',
+      'Cadence proposal target (person or mailbox) does not match the live cadence run.',
+    );
+  }
   if (live.run_status !== 'active') {
     await deps.wave6.expireAgentProposal(actor, proposalId, {
       declineReason: `cadence_status_${live.run_status}`,
@@ -405,10 +418,16 @@ export async function decideCadenceSendProposal(
     }
   }
 
-  // 4. Mint and verify single-use target-bound war_v1 warrant (`action: 'crm.cadence.send'`)
+  // 4. Acquire atomic pending -> approved lock BEFORE minting/verifying single-use warrant
+  //    so concurrent Approve clicks immediately return 409 PROPOSAL_ALREADY_DECIDED with zero orphan warrants.
   if (!deps.effectiveLedger) {
     throw new CrmDomainError(403, 'LEDGER_REQUIRED', 'Action Ledger is required to approve cadence send proposals.');
   }
+
+  await deps.wave6.updateAgentProposalDecision(actor, proposalId, {
+    status: 'approved',
+  });
+
   const contentSha256 = sha256Hex(JSON.stringify([target.subject, target.bodyText]));
   const binding = buildWarrantBinding({
     action: 'crm.cadence.send',
@@ -424,56 +443,75 @@ export async function decideCadenceSendProposal(
       content_sha256: contentSha256,
     },
   });
-  const ledgerRes = await deps.effectiveLedger.propose({
-    action: binding.action,
-    target: binding.target,
-    subject: binding.subject,
-    input: binding.input,
-    risk: 'high',
-    idempotencyKey: `crm_cadence_send_${actor.orgId}_${target.cadenceRunId}_s${target.stepIndex}_${proposalId}_${contentSha256.slice(0, 12)}`,
-    metadata: {
-      org_id: actor.orgId,
-      actor_id: actor.actorId,
-      actor_role: actor.role,
-      actor_kind: 'human',
-      summary: `Approve cadence '${target.cadenceSlug}' step ${target.stepIndex + 1} email to ${target.recipientEmail}`,
-    },
-  });
-  if (ledgerRes.status === 'denied') {
-    throw new CrmDomainError(403, 'ACTION_DENIED', ledgerRes.reason);
-  }
-  const suppliedWarrant = parsed.warrant_token ?? headerWarrantToken;
-  if (ledgerRes.status === 'pending_approval' && !suppliedWarrant) {
-    await deps.emitEvent(actor.orgId, 'crm_approval_requested', {
-      kind: 'cadence_send',
-      proposal_id: proposalId,
-      cadence_run_id: target.cadenceRunId,
-      step_index: target.stepIndex,
-      action_id: ledgerRes.actionId,
-      approval_url: ledgerRes.approvalUrl,
-      occurred_at: new Date().toISOString(),
-    });
-    return {
-      status: 202,
-      body: {
-        ok: true,
-        status: 'pending_approval',
-        actionId: ledgerRes.actionId,
-        approvalUrl: ledgerRes.approvalUrl,
+
+  let warrant: string;
+  let verified: Awaited<ReturnType<ActionLedgerPort['verifyWarrant']>>;
+  try {
+    const ledgerRes = await deps.effectiveLedger.propose({
+      action: binding.action,
+      target: binding.target,
+      subject: binding.subject,
+      input: binding.input,
+      risk: 'high',
+      idempotencyKey: `crm_cadence_send_${actor.orgId}_${target.cadenceRunId}_s${target.stepIndex}_${proposalId}_${contentSha256.slice(0, 12)}`,
+      metadata: {
+        org_id: actor.orgId,
+        actor_id: actor.actorId,
+        actor_role: actor.role,
+        actor_kind: 'human',
+        summary: `Approve cadence '${target.cadenceSlug}' step ${target.stepIndex + 1} email to ${target.recipientEmail}`,
       },
-    };
-  }
-  const warrant = suppliedWarrant ?? (ledgerRes.status === 'approved' ? ledgerRes.warrantToken : undefined);
-  if (!warrant?.trim() || !ledgerRes.actionId?.trim()) {
-    throw new CrmDomainError(403, 'INVALID_WARRANT', 'Missing approval warrant or action.');
-  }
-  const verified = await deps.effectiveLedger.verifyWarrant(warrant, binding.action, {
-    target: binding.target,
-    subject: binding.subject,
-    inputDigest: binding.inputDigest,
-  });
-  if (verified.valid !== true || verified.actionId !== ledgerRes.actionId || verified.warrantToken !== warrant) {
-    throw new CrmDomainError(403, 'INVALID_WARRANT', 'This warrant does not authorize the current cadence send.');
+    });
+    if (ledgerRes.status === 'denied') {
+      await deps.wave6.revertApprovedCadenceProposalToPending(actor, proposalId, null).catch(() => null);
+      throw new CrmDomainError(403, 'ACTION_DENIED', ledgerRes.reason);
+    }
+    const suppliedWarrant = parsed.warrant_token ?? headerWarrantToken;
+    if (ledgerRes.status === 'pending_approval' && !suppliedWarrant) {
+      await deps.wave6.revertApprovedCadenceProposalToPending(actor, proposalId, null).catch(() => null);
+      await deps.emitEvent(actor.orgId, 'crm_approval_requested', {
+        kind: 'cadence_send',
+        proposal_id: proposalId,
+        cadence_run_id: target.cadenceRunId,
+        step_index: target.stepIndex,
+        action_id: ledgerRes.actionId,
+        approval_url: ledgerRes.approvalUrl,
+        occurred_at: new Date().toISOString(),
+      });
+      return {
+        status: 202,
+        body: {
+          ok: true,
+          status: 'pending_approval',
+          actionId: ledgerRes.actionId,
+          approvalUrl: ledgerRes.approvalUrl,
+        },
+      };
+    }
+    const candidateWarrant =
+      suppliedWarrant ?? (ledgerRes.status === 'approved' ? ledgerRes.warrantToken : undefined);
+    if (!candidateWarrant?.trim() || !ledgerRes.actionId?.trim()) {
+      await deps.wave6.revertApprovedCadenceProposalToPending(actor, proposalId, null).catch(() => null);
+      throw new CrmDomainError(403, 'INVALID_WARRANT', 'Missing approval warrant or action.');
+    }
+    const checked = await deps.effectiveLedger.verifyWarrant(candidateWarrant, binding.action, {
+      target: binding.target,
+      subject: binding.subject,
+      inputDigest: binding.inputDigest,
+    });
+    if (
+      checked.valid !== true ||
+      checked.actionId !== ledgerRes.actionId ||
+      checked.warrantToken !== candidateWarrant
+    ) {
+      await deps.wave6.revertApprovedCadenceProposalToPending(actor, proposalId, null).catch(() => null);
+      throw new CrmDomainError(403, 'INVALID_WARRANT', 'This warrant does not authorize the current cadence send.');
+    }
+    warrant = candidateWarrant;
+    verified = checked;
+  } catch (err) {
+    await deps.wave6.revertApprovedCadenceProposalToPending(actor, proposalId, null).catch(() => null);
+    throw err;
   }
 
   const completeLedger = async (outcome: 'succeeded' | 'failed' | 'unknown', providerRef?: string) => {
@@ -493,19 +531,36 @@ export async function decideCadenceSendProposal(
     return receipt.receiptId;
   };
 
-  // 5. Commit winning 'approved' lock before dispatching (prevents concurrent double-approval)
-  await deps.wave6.updateAgentProposalDecision(actor, proposalId, {
-    status: 'approved',
-    ledgerActionId: verified.actionId,
-  });
+  // 5. Bind verified actionId onto the locked approved proposal before dispatching
+  try {
+    const attached = await deps.wave6.attachApprovedCadenceProposalAction(
+      actor,
+      proposalId,
+      verified.actionId,
+    );
+    if (!attached) {
+      throw new CrmDomainError(
+        409,
+        'PROPOSAL_ALREADY_DECIDED',
+        'This proposal already has a decision. Refresh to review it.',
+      );
+    }
+  } catch (err) {
+    await completeLedger('failed', err instanceof Error ? err.message : 'attach_failed');
+    await deps.wave6.revertApprovedCadenceProposalToPending(actor, proposalId, null).catch(() => null);
+    throw err;
+  }
 
-  // 6. Execute cadence step with verified single-use warrant
+  // 6. Execute cadence step with verified single-use warrant and full target binding
   let advanceOut: Awaited<ReturnType<typeof advanceRepCadenceStep>>;
   try {
     advanceOut = await advanceRepCadenceStep(deps.workerDeps, actor, target.cadenceRunId, {
       hasApprovalWarrant: true,
       actionWarrant: { actionId: verified.actionId, warrantToken: warrant, verified: true },
       expectedStepIndex: target.stepIndex,
+      expectedPersonId: target.personId,
+      expectedRecipientEmail: target.recipientEmail,
+      expectedMailboxId: target.mailboxId,
       overrideSubject: target.subject,
       overrideBodyText: target.bodyText,
     });
@@ -515,9 +570,12 @@ export async function decideCadenceSendProposal(
       actor.orgId,
       `SELECT EXISTS (
          SELECT 1 FROM public.crm_cadence_dispatch_claims
-         WHERE org_id = $1 AND run_id = $2::uuid AND step_index = $3
+         WHERE org_id = $1
+           AND run_id = $2::uuid
+           AND step_index = $3
+           AND (receipt_id IS NULL OR NOT starts_with(receipt_id, $4))
        ) AS exists`,
-      [actor.orgId, target.cadenceRunId, target.stepIndex],
+      [actor.orgId, target.cadenceRunId, target.stepIndex, CADENCE_DISPATCH_RELEASED_PREFIX],
     ).catch(() => ({ rows: [{ exists: true }] }));
     const claimCommitted = Boolean(hasClaimRes.rows[0]?.exists);
     if (claimCommitted) {
@@ -619,6 +677,109 @@ export async function decideCadenceSendProposal(
       advanceOut.reason || `Cadence step could not be sent (${advanceOut.outcome}); proposal was not executed.`,
       { outcome: advanceOut.outcome, reason: advanceOut.reason ?? null, cadence_run_id: target.cadenceRunId, executed: false },
     );
+  }
+
+  if (advanceOut.outcome === 'noop') {
+    if (advanceOut.reason === 'target_recipient_changed') {
+      await deps.wave6.expireAgentProposal(actor, proposalId, {
+        declineReason: 'recipient_changed',
+        allowedStatuses: ['pending', 'approved'],
+      });
+      throw new CrmDomainError(
+        409,
+        'RECIPIENT_CHANGED',
+        'The recipient email changed before cadence dispatch; proposal was not executed.',
+        { outcome: advanceOut.outcome, reason: advanceOut.reason, cadence_run_id: target.cadenceRunId, executed: false },
+      );
+    }
+    if (advanceOut.reason === 'target_person_changed' || advanceOut.reason === 'target_mailbox_changed') {
+      await deps.wave6.expireAgentProposal(actor, proposalId, {
+        declineReason: advanceOut.reason,
+        allowedStatuses: ['pending', 'approved'],
+      });
+      throw new CrmDomainError(
+        409,
+        'PROPOSAL_TARGET_MISMATCH',
+        'Cadence target changed before dispatch; proposal was not executed.',
+        { outcome: advanceOut.outcome, reason: advanceOut.reason, cadence_run_id: target.cadenceRunId, executed: false },
+      );
+    }
+    if (advanceOut.reason === 'step_already_advanced') {
+      await deps.wave6.expireAgentProposal(actor, proposalId, {
+        declineReason: 'cadence_step_changed',
+        allowedStatuses: ['pending', 'approved'],
+      });
+      throw new CrmDomainError(
+        409,
+        'CADENCE_STEP_CHANGED',
+        'Cadence run already advanced to another step; proposal was not executed.',
+        { outcome: advanceOut.outcome, reason: advanceOut.reason, cadence_run_id: target.cadenceRunId, executed: false },
+      );
+    }
+    // Re-check live target in case drift occurred between snapshot and FOR UPDATE claim
+    const postCheck = await withOrgReadQuery<{
+      run_status: string;
+      current_step: number;
+      person_id: string;
+      mailbox_id: string;
+      primary_email_norm: string | null;
+      archived_at: string | null;
+    }>(
+      pool,
+      actor.orgId,
+      `SELECT r.status AS run_status, r.current_step, r.person_id, r.mailbox_id,
+              p.primary_email_norm, p.archived_at
+       FROM public.crm_cadence_runs r
+       JOIN public.crm_people p ON p.org_id = r.org_id AND p.id = r.person_id
+       WHERE r.id = $1::uuid
+       LIMIT 1`,
+      [target.cadenceRunId],
+    ).catch(() => ({ rows: [] }));
+    const postLive = postCheck.rows[0];
+    if (
+      postLive &&
+      (postLive.archived_at ||
+        (postLive.primary_email_norm?.trim().toLowerCase() ?? '') !== target.recipientEmail)
+    ) {
+      await deps.wave6.expireAgentProposal(actor, proposalId, {
+        declineReason: 'recipient_changed',
+        allowedStatuses: ['pending', 'approved'],
+      });
+      throw new CrmDomainError(
+        409,
+        'RECIPIENT_CHANGED',
+        'The recipient email changed before cadence dispatch; proposal was not executed.',
+        { outcome: advanceOut.outcome, cadence_run_id: target.cadenceRunId, executed: false },
+      );
+    }
+    if (
+      postLive &&
+      (String(postLive.person_id) !== target.personId || String(postLive.mailbox_id) !== target.mailboxId)
+    ) {
+      await deps.wave6.expireAgentProposal(actor, proposalId, {
+        declineReason: 'proposal_target_mismatch',
+        allowedStatuses: ['pending', 'approved'],
+      });
+      throw new CrmDomainError(
+        409,
+        'PROPOSAL_TARGET_MISMATCH',
+        'Cadence target changed before dispatch; proposal was not executed.',
+        { outcome: advanceOut.outcome, cadence_run_id: target.cadenceRunId, executed: false },
+      );
+    }
+    if (postLive && (postLive.run_status !== 'active' || Number(postLive.current_step) !== target.stepIndex)) {
+      await deps.wave6.expireAgentProposal(actor, proposalId, {
+        declineReason: postLive.run_status !== 'active' ? `cadence_status_${postLive.run_status}` : 'cadence_step_changed',
+        allowedStatuses: ['pending', 'approved'],
+      });
+      throw new CrmDomainError(
+        409,
+        postLive.run_status !== 'active' ? 'CADENCE_NOT_ACTIVE' : 'CADENCE_STEP_CHANGED',
+        'Cadence run state changed before dispatch; proposal was not executed.',
+        { outcome: advanceOut.outcome, cadence_run_id: target.cadenceRunId, executed: false },
+      );
+    }
+    await deps.wave6.revertApprovedCadenceProposalToPending(actor, proposalId, verified.actionId).catch(() => null);
   }
 
   throw new CrmDomainError(

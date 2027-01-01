@@ -2418,6 +2418,13 @@ async function dispatchTool(
     if (!runtime.queueProposal) {
       throw new CrmDomainError(501, 'PROPOSALS_NOT_CONFIGURED', 'Agent proposal inbox is not enabled on this server');
     }
+    if (args && typeof args === 'object' && (args as Record<string, unknown>).kind === 'cadence_send') {
+      throw new CrmDomainError(
+        403,
+        'CADENCE_PROPOSAL_SYSTEM_ONLY',
+        "Proposals with kind 'cadence_send' are system-managed by the cadence worker and cannot be queued externally.",
+      );
+    }
     const parsed = queueAgentProposalRequestSchema.parse(args);
     const proposal = await runtime.queueProposal(ctx, {
       kind: parsed.kind,
@@ -3407,6 +3414,12 @@ export async function deliverQuoteProposalEmail(
   });
 
   const attemptedAt = new Date().toISOString();
+  if (typeof runtime.repo.reserveQuoteIssueDispatch === 'function') {
+    await runtime.repo.reserveQuoteIssueDispatch(ctx, quoteId, {
+      ledgerActionId: opts.ledgerActionId,
+      restIdempotencyKey: opts.restIdempotencyKey ?? null,
+    });
+  }
   let sent;
   try {
     sent = await runtime.mail.send({

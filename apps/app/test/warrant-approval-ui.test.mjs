@@ -45,7 +45,11 @@ const {
   resolveFocusedWarrantRefreshId,
 } = require('../src/components/WarrantApprovalPanel.tsx');
 const { GovernanceView } = require('../src/components/GovernanceView.tsx');
-const { CadenceApprovalPanel } = require('../src/components/CadenceApprovalPanel.tsx');
+const {
+  CadenceApprovalPanel,
+  resolveCadenceDecisionOutcome,
+  submitCadenceProposalDecision,
+} = require('../src/components/CadenceApprovalPanel.tsx');
 const { standalonePostSignInPath } = require('../src/lib/sign-in.ts');
 const {
   fetchPendingWarrants,
@@ -616,5 +620,95 @@ describe('CadenceApprovalPanel and GovernanceView cadence_send rendering (P0-8)'
     assert.match(html, /Agent-enrolled/);
     assert.match(html, /Approve &amp; Send/);
     assert.match(html, /Decline/);
+  });
+
+  it('handles HTTP 202 pending_approval on Approve by rendering approvalUrl notice instead of falsely claiming email was sent', async () => {
+    const cadenceProposal = {
+      id: '01890000-0000-7000-8000-00000000c202',
+      kind: 'cadence_send',
+      intent: 'cadence_step_send',
+      risk: 'high',
+      status: 'pending',
+      object_slug: 'person',
+      record_id: '01944444-2000-7000-8000-000000000001',
+      person_id: '01944444-2000-7000-8000-000000000001',
+      headline: 'Approve cadence step 2 email to rep-lead@buyer.example',
+      rationale: 'Requires admin Action Ledger warrant.',
+      draft_reply_subject: 'Follow up on rollout',
+      draft_reply_text: 'Checking in on the rollout timeline.',
+      payload_json: {
+        cadence_run_id: '01944444-9000-7000-8000-000000000202',
+        cadence_slug: 'enterprise_follow_up',
+        step_index: 1,
+        step_number: 2,
+        total_steps: 3,
+        mailbox_id: '01944444-8000-7000-8000-000000000001',
+        mailbox_email: 'rep@acme.example',
+        recipient_email: 'rep-lead@buyer.example',
+        subject: 'Follow up on rollout',
+        body_text: 'Checking in on the rollout timeline.',
+        origin_actor_type: 'agent',
+      },
+    };
+
+    const approvalUrl = '/governance?warrant=act_local_rep_cadence_202';
+    const submitted = await submitCadenceProposalDecision(cadenceProposal, 'approve', async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          status: 'pending_approval',
+          actionId: 'act_local_rep_cadence_202',
+          approvalUrl,
+        }),
+        { status: 202, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+
+    assert.equal(submitted.outcome.kind, 'pending_approval');
+    assert.equal(submitted.outcome.notice.tone, 'warn');
+    assert.equal(submitted.outcome.notice.actionUrl, approvalUrl);
+    assert.match(submitted.outcome.notice.text, /Action Ledger approval required/);
+    assert.match(submitted.outcome.notice.text, /No email has been sent yet/);
+    assert.doesNotMatch(submitted.outcome.notice.text, /Approved and sent/i);
+
+    const html = withSearch(`proposal=${cadenceProposal.id}`, () =>
+      renderToStaticMarkup(
+        createElement(CadenceApprovalPanel, {
+          initialProposals: [cadenceProposal],
+          focusedProposalId: cadenceProposal.id,
+          initialNotice: submitted.outcome.notice,
+        }),
+      ),
+    );
+    assert.match(html, /href="\/governance\?warrant=act_local_rep_cadence_202"/);
+    assert.match(html, /Approve in Action Ledger/);
+    assert.match(html, /No email has been sent yet/);
+    assert.doesNotMatch(html, /Approved and sent/i);
+
+    // Unsafe approvalUrl protocols are stripped and non-executed 200 never claims sent
+    const unsafeOutcome = resolveCadenceDecisionOutcome(
+      'approve',
+      { stepNumber: 2, recipientEmail: 'rep-lead@buyer.example' },
+      true,
+      202,
+      {
+        ok: true,
+        status: 'pending_approval',
+        actionId: 'act_local_unsafe',
+        approvalUrl: 'javascript:alert(1)',
+      },
+    );
+    assert.equal(unsafeOutcome.kind, 'pending_approval');
+    assert.equal(unsafeOutcome.notice.actionUrl, undefined);
+
+    const nonExecOutcome = resolveCadenceDecisionOutcome(
+      'approve',
+      { stepNumber: 2, recipientEmail: 'rep-lead@buyer.example' },
+      true,
+      200,
+      { ok: true, status: 'approved' },
+    );
+    assert.equal(nonExecOutcome.kind, 'error');
+    assert.doesNotMatch(nonExecOutcome.notice.text, /Approved and sent/i);
   });
 });

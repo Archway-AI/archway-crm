@@ -1,5 +1,6 @@
 import {
   acceptPublicQuoteSchema,
+  agentProposalKindSchema,
   apolloProspectEnrichRequestSchema,
   apolloProspectSearchRequestSchema,
   applyFieldBackfillJobSchema,
@@ -1033,6 +1034,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     PublicQuoteCheckoutRequest: zodToOpenApiSchema(publicQuoteCheckoutSchema),
     PublicQuoteDocumentSubmitRequest: zodToOpenApiSchema(publicQuoteDocumentSubmitSchema),
     PublicTrackerIngestRequest: zodToOpenApiSchema(publicTrackerIngestSchema),
+    AgentProposalKind: zodToOpenApiSchema(agentProposalKindSchema),
     QueueAgentProposalRequest: zodToOpenApiSchema(queueAgentProposalRequestSchema),
     RecordLayoutUpsertRequest: zodToOpenApiSchema(recordLayoutUpsertSchema),
     ReindexEmbeddingsRequest: zodToOpenApiSchema(reindexEmbeddingsRequestSchema),
@@ -3641,7 +3643,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'QueueAgentProposalRequest',
     status: '201',
     response: 'AgentProposalEnvelope',
-    errors: ['422'],
+    errors: ['403', '422'],
   });
   route('post', '/v1/agent-proposals/{id}/decide', {
     tags: ['Agent Governance'],

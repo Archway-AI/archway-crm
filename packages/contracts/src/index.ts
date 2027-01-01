@@ -838,6 +838,17 @@ export const simulateActionRequestSchema = z.discriminatedUnion('kind', [
   }).strict(),
 ]);
 
+export const externalAgentProposalKindSchema = z.enum([
+  'reply_response',
+  'quote_revision',
+  'stage_move',
+  'buying_committee_add',
+  'opt_out_compliance',
+  'portal_link_send',
+]);
+
+export type ExternalAgentProposalKind = z.infer<typeof externalAgentProposalKindSchema>;
+
 export const agentProposalKindSchema = z.enum([
   'reply_response',
   'quote_revision',
@@ -851,7 +862,7 @@ export const agentProposalKindSchema = z.enum([
 export type AgentProposalKind = z.infer<typeof agentProposalKindSchema>;
 
 export const queueAgentProposalRequestSchema = z.object({
-  kind: agentProposalKindSchema,
+  kind: externalAgentProposalKindSchema,
   intent: z.string().min(1).max(80).default('agent_recommendation'),
   risk: z.enum(['low', 'standard', 'high']).default('standard'),
   confidence_bps: z.number().int().min(0).max(10000).default(8500),

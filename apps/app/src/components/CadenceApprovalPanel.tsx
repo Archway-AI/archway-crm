@@ -82,19 +82,141 @@ function proposalStatusTone(status: string): BadgeTone {
   }
 }
 
+export interface CadenceDecisionNotice {
+  tone: 'ok' | 'warn' | 'err';
+  text: string;
+  actionUrl?: string;
+  actionLabel?: string;
+}
+
+export interface CadenceDecisionApiPayload {
+  ok?: boolean;
+  status?: string;
+  actionId?: string;
+  approvalUrl?: string;
+  proposal?: AgentProposalRecord;
+  ledgerReceiptId?: string | null;
+  error?: { message?: string };
+}
+
+function sanitizeApprovalUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return trimmed;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+export function resolveCadenceDecisionOutcome(
+  decision: 'approve' | 'decline',
+  details: Pick<CadenceSendDisplayDetails, 'stepNumber' | 'recipientEmail'>,
+  httpOk: boolean,
+  httpStatus: number,
+  json: CadenceDecisionApiPayload,
+): {
+  kind: 'pending_approval' | 'executed' | 'declined' | 'error';
+  notice: CadenceDecisionNotice;
+  actionId?: string;
+  approvalUrl?: string;
+} {
+  if (!httpOk || !json.ok) {
+    return {
+      kind: 'error',
+      notice: {
+        tone: 'err',
+        text: json.error?.message || 'Could not apply cadence approval decision.',
+      },
+    };
+  }
+  if (decision === 'approve' && (httpStatus === 202 || json.status === 'pending_approval')) {
+    const safeUrl = sanitizeApprovalUrl(json.approvalUrl);
+    return {
+      kind: 'pending_approval',
+      actionId: json.actionId,
+      approvalUrl: safeUrl,
+      notice: {
+        tone: 'warn',
+        text: `Action Ledger approval required before sending cadence step ${details.stepNumber ?? 1} to ${details.recipientEmail}${json.actionId ? ` (${json.actionId})` : ''}. No email has been sent yet.`,
+        ...(safeUrl ? { actionUrl: safeUrl, actionLabel: 'Approve in Action Ledger' } : {}),
+      },
+    };
+  }
+  if (decision === 'approve') {
+    if (json.status !== 'executed') {
+      return {
+        kind: 'error',
+        notice: {
+          tone: 'err',
+          text: 'Cadence step was not sent. Refresh to inspect the latest proposal status.',
+        },
+      };
+    }
+    return {
+      kind: 'executed',
+      notice: {
+        tone: 'ok',
+        text: `Approved and sent cadence step ${details.stepNumber ?? 1} to ${details.recipientEmail}${json.ledgerReceiptId ? ` (receipt ${json.ledgerReceiptId})` : ''}.`,
+      },
+    };
+  }
+  return {
+    kind: 'declined',
+    notice: {
+      tone: 'ok',
+      text: `Declined cadence step ${details.stepNumber ?? 1} for ${details.recipientEmail} and paused the cadence run.`,
+    },
+  };
+}
+
+export async function submitCadenceProposalDecision(
+  proposal: AgentProposalRecord,
+  decision: 'approve' | 'decline',
+  fetchImpl: typeof fetch = fetch,
+) {
+  const details = extractCadenceSendDetails(proposal);
+  const res = await fetchImpl(`/api/crm/agent-proposals/${encodeURIComponent(details.id)}/decide`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(
+      decision === 'approve'
+        ? {
+            decision: 'approve',
+            ...(details.recipientEmail ? { expected_recipient: details.recipientEmail } : {}),
+          }
+        : {
+            decision: 'decline',
+            reason_code: 'approval_declined',
+          },
+    ),
+  });
+  const json = (await res.json().catch(() => ({}))) as CadenceDecisionApiPayload;
+  const outcome = resolveCadenceDecisionOutcome(decision, details, res.ok, res.status, json);
+  return { details, json, outcome };
+}
+
 export function CadenceApprovalPanel({
   initialProposals,
   focusedProposalId,
   deferLoad = false,
+  initialNotice = null,
 }: {
   initialProposals?: AgentProposalRecord[];
   focusedProposalId?: string;
   deferLoad?: boolean;
+  initialNotice?: CadenceDecisionNotice | null;
 }) {
   const initialCadence = (initialProposals ?? []).filter((p) => p.kind === 'cadence_send');
   const [proposals, setProposals] = useState<AgentProposalRecord[]>(initialCadence);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [notice, setNotice] = useState<CadenceDecisionNotice | null>(initialNotice);
   const [loaded, setLoaded] = useState(initialProposals !== undefined);
 
   const loadProposals = async () => {
@@ -129,34 +251,20 @@ export function CadenceApprovalPanel({
     setBusyId(`${details.id}:${decision}`);
     setNotice(null);
     try {
-      const res = await fetch(`/api/crm/agent-proposals/${encodeURIComponent(details.id)}/decide`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(
-          decision === 'approve'
-            ? {
-                decision: 'approve',
-                ...(details.recipientEmail ? { expected_recipient: details.recipientEmail } : {}),
-              }
-            : {
-                decision: 'decline',
-                reason_code: 'approval_declined',
-              },
-        ),
-      });
-      const json = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        status?: string;
-        proposal?: AgentProposalRecord;
-        ledgerReceiptId?: string | null;
-        error?: { message?: string };
-      };
-      if (!res.ok || !json.ok) {
-        setNotice({
-          tone: 'err',
-          text: json.error?.message || 'Could not apply cadence approval decision.',
-        });
+      const { json, outcome } = await submitCadenceProposalDecision(proposal, decision);
+      setNotice(outcome.notice);
+      if (outcome.kind === 'error') {
         await loadProposals();
+        return;
+      }
+      if (outcome.kind === 'pending_approval') {
+        if (outcome.actionId) {
+          setProposals((prev) =>
+            prev.map((row) =>
+              row.id === details.id ? { ...row, ledger_action_id: outcome.actionId } : row,
+            ),
+          );
+        }
         return;
       }
       if (json.proposal) {
@@ -164,13 +272,6 @@ export function CadenceApprovalPanel({
       } else {
         await loadProposals();
       }
-      setNotice({
-        tone: 'ok',
-        text:
-          decision === 'approve'
-            ? `Approved and sent cadence step ${details.stepNumber ?? 1} to ${details.recipientEmail}${json.ledgerReceiptId ? ` (receipt ${json.ledgerReceiptId})` : ''}.`
-            : `Declined cadence step ${details.stepNumber ?? 1} for ${details.recipientEmail} and paused the cadence run.`,
-      });
     } catch {
       setNotice({
         tone: 'err',
@@ -193,6 +294,19 @@ export function CadenceApprovalPanel({
         {notice && (
           <div className="crm-subtle-banner" role={notice.tone === 'err' ? 'alert' : 'status'}>
             <span>{notice.text}</span>
+            {notice.actionUrl && (
+              <>
+                {' '}
+                <a
+                  href={notice.actionUrl}
+                  target={notice.actionUrl.startsWith('/') ? undefined : '_blank'}
+                  rel={notice.actionUrl.startsWith('/') ? undefined : 'noopener noreferrer'}
+                  className="crm-btn crm-btn-sm"
+                >
+                  {notice.actionLabel ?? 'Approve in Action Ledger'}
+                </a>
+              </>
+            )}
           </div>
         )}
         {focusedProposalId && !focused && loaded && (

@@ -785,6 +785,9 @@ export async function advanceRepCadenceStep(
     hasApprovalWarrant?: boolean;
     actionWarrant?: { actionId: string; warrantToken?: string; verified: true };
     expectedStepIndex?: number;
+    expectedPersonId?: string;
+    expectedRecipientEmail?: string;
+    expectedMailboxId?: string;
     overrideSubject?: string;
     overrideBodyText?: string;
     now?: Date;
@@ -944,6 +947,19 @@ export async function advanceRepCadenceStep(
   const stepIdx = Number(run.current_step ?? 0);
   if (opts.expectedStepIndex !== undefined && stepIdx !== opts.expectedStepIndex) {
     return { cadenceRunId, outcome: 'noop', reason: 'step_already_advanced' };
+  }
+  if (opts.expectedPersonId !== undefined && String(run.person_id) !== opts.expectedPersonId) {
+    return { cadenceRunId, outcome: 'noop', reason: 'target_person_changed' };
+  }
+  if (opts.expectedMailboxId !== undefined && String(run.mailbox_id) !== opts.expectedMailboxId) {
+    return { cadenceRunId, outcome: 'noop', reason: 'target_mailbox_changed' };
+  }
+  const normalizedExpectedRecipient = opts.expectedRecipientEmail?.trim().toLowerCase();
+  if (
+    normalizedExpectedRecipient !== undefined &&
+    (person.primary_email_norm?.trim().toLowerCase() ?? '') !== normalizedExpectedRecipient
+  ) {
+    return { cadenceRunId, outcome: 'noop', reason: 'target_recipient_changed' };
   }
   const markStopped = async (
     status: 'stopped_reply' | 'stopped_consent' | 'stopped_deal_closed',
@@ -1321,17 +1337,26 @@ export async function advanceRepCadenceStep(
     | 'paused_outbound_interlock'
     | 'paused_existing_customer'
     | 'paused_support_escalation';
+  const requiredStepIdx = opts.expectedStepIndex ?? stepIdx;
+  const requiredPersonId = opts.expectedPersonId ?? String(run.person_id);
+  const requiredMailboxId = opts.expectedMailboxId ?? mailboxId;
+  const requiredRecipientEmail = (opts.expectedRecipientEmail ?? toEmail).trim().toLowerCase();
+
   try {
     decision = await withOrgTx(deps.pool, ctx.orgId, async client => {
       const { rows: [current] } = await client.query<{
         status: string;
         current_step: number;
+        person_id?: string;
+        mailbox_id?: string;
+        primary_email_norm?: string | null;
         consent_state: string;
         has_inbound_reply: boolean;
         is_email_suppressed?: boolean;
         mailbox_cursor_json?: Record<string, unknown> | null;
       }>(
-        `SELECT r.status, r.current_step, p.consent_state,
+        `SELECT r.status, r.current_step, r.person_id, r.mailbox_id,
+                p.primary_email_norm, p.consent_state,
                 mb.cursor_json AS mailbox_cursor_json,
                 EXISTS (SELECT 1 FROM public.crm_mailbox_sync_events m
                         WHERE m.person_id = r.person_id AND m.direction = 'inbound'
@@ -1382,12 +1407,23 @@ export async function advanceRepCadenceStep(
          JOIN public.crm_people p ON p.org_id = r.org_id AND p.id = r.person_id
          JOIN public.crm_mailboxes mb ON mb.org_id = r.org_id AND mb.id = r.mailbox_id
          WHERE r.id = $1 AND r.person_id = $2 AND r.mailbox_id = $3
-           AND p.primary_email_norm = $4 AND p.archived_at IS NULL
+           AND lower(btrim(p.primary_email_norm)) = $4 AND p.archived_at IS NULL
+           AND r.current_step = $6
            AND (NOT $5::boolean OR r.next_run_at IS NULL OR r.next_run_at <= now())
          FOR UPDATE OF r SKIP LOCKED`,
-        [cadenceRunId, run.person_id, mailboxId, toEmail, opts.scheduled === true],
+        [cadenceRunId, requiredPersonId, requiredMailboxId, requiredRecipientEmail, opts.scheduled === true, requiredStepIdx],
       );
-      if (!current || current.status !== 'active' || current.current_step !== stepIdx) return 'noop';
+      if (
+        !current ||
+        current.status !== 'active' ||
+        Number(current.current_step) !== requiredStepIdx ||
+        (current.person_id !== undefined && String(current.person_id) !== requiredPersonId) ||
+        (current.mailbox_id !== undefined && String(current.mailbox_id) !== requiredMailboxId) ||
+        (current.primary_email_norm !== undefined &&
+          String(current.primary_email_norm ?? '').trim().toLowerCase() !== requiredRecipientEmail)
+      ) {
+        return 'noop';
+      }
       if (current.consent_state === 'withdrawn' || current.is_email_suppressed === true) return 'stopped_consent';
       if (current.has_inbound_reply) return 'stopped_reply';
       if (!assessMailboxSyncHealth(current.mailbox_cursor_json, { now, maxStaleMs, requireFreshSync }).healthy) {

@@ -857,6 +857,28 @@ export class CrmWave6Repository {
     });
   }
 
+  async attachApprovedCadenceProposalAction(
+    ctx: ActorContext,
+    proposalId: string,
+    ledgerActionId: string,
+  ): Promise<Record<string, unknown> | null> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_agent_proposals
+         SET ledger_action_id = $2,
+             updated_at = now()
+         WHERE id = $1
+           AND kind = 'cadence_send'
+           AND status = 'approved'
+           AND decided_by = $3
+           AND ledger_action_id IS NULL
+         RETURNING *`,
+        [proposalId, ledgerActionId, ctx.actorId],
+      );
+      return res.rows[0] ?? null;
+    });
+  }
+
   async revertApprovedCadenceProposalToPending(
     ctx: ActorContext,
     proposalId: string,
@@ -873,9 +895,10 @@ export class CrmWave6Repository {
          WHERE id = $1
            AND kind = 'cadence_send'
            AND status = 'approved'
+           AND decided_by = $3
            AND ledger_action_id IS NOT DISTINCT FROM $2
          RETURNING *`,
-        [proposalId, ledgerActionId ?? null],
+        [proposalId, ledgerActionId ?? null, ctx.actorId],
       );
       return res.rows[0] ?? null;
     });
