@@ -69,6 +69,27 @@ test('AskArtifactChartCard formats non-USD vertical/line axis ticks and funnel v
   assert.match(lineHtml, /¥50,000/);
   assert.match(lineHtml, /¥50K/);
   assert.doesNotMatch(lineHtml, /\$500|\$250|¥250|Value \(USD\)/);
+
+  const stackedBarHtml = render(AskArtifactChartCard, {
+    artifact: {
+      id: 'art_jpy_stacked_bar',
+      kind: 'chart',
+      chart_type: 'stacked_bar',
+      title: 'Japan Quarterly Bookings',
+      subtitle: 'Pipeline & Won · JPY',
+      unit: 'currency_cents',
+      series: [
+        { label: 'Q1', value: 25_000 },
+        { label: 'Q2', value: 40_000 },
+      ],
+    },
+  });
+  assert.match(stackedBarHtml, /¥40K/);
+  assert.match(stackedBarHtml, /¥20K/);
+  assert.match(stackedBarHtml, /¥0/);
+  assert.match(stackedBarHtml, /¥25,000/);
+  assert.match(stackedBarHtml, /¥40,000/);
+  assert.doesNotMatch(stackedBarHtml, /\$|¥250\b|¥400\b|Value \(USD\)/);
 });
 
 test('AskArtifactTableCard formats each currency_cents row using its row currency (JPY, USD, KWD)', () => {

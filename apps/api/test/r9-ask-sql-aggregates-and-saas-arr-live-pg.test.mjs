@@ -119,6 +119,7 @@ describe('Round 9 P0-3 & P0-4 unit regressions (in-process)', () => {
     );
     assert.equal(v1Res.status, 200);
     const v1Json = await v1Res.json();
+    assert.equal(v1Json.data_unavailable, true);
     assert.match(v1Json.answer_markdown, /Unable to calculate pipeline totals because deal data could not be retrieved/i);
     assert.doesNotMatch(v1Json.answer_markdown, /0 open deals|\$0/);
 
@@ -131,8 +132,70 @@ describe('Round 9 P0-3 & P0-4 unit regressions (in-process)', () => {
     );
     assert.equal(v2Res.status, 200);
     const v2Json = await v2Res.json();
+    assert.equal(v2Json.data_unavailable, true);
     assert.match(v2Json.answer_markdown, /Unable to calculate pipeline totals because deal data could not be retrieved/i);
     assert.doesNotMatch(v2Json.answer_markdown, /0 open deals|\$0/);
+
+    // Verify POST /v1/agent/ask forwards pipeline_summary on success as well
+    const healthyPool = {
+      async connect() {
+        return {
+          async query(sql) {
+            const now = new Date().toISOString();
+            if (sql.includes('INSERT INTO public.crm_agent_ask_sessions')) {
+              return {
+                rows: [{ id: '0198c0de-0000-7000-8000-000000000100', question: 'What is our total open pipeline?', created_at: now }],
+                rowCount: 1,
+              };
+            }
+            return { rows: [], rowCount: 0 };
+          },
+          release() {},
+        };
+      },
+    };
+    const { app: healthyApp } = createCrmApp({
+      repo: {
+        pool: healthyPool,
+        async getTodayBriefing() {
+          return null;
+        },
+        async queryRecords(_ctx, slug) {
+          if (slug === 'deal') {
+            return {
+              rows: [
+                {
+                  id: '0198c0de-0000-7000-8000-000000000201',
+                  title: 'Healthy Pipeline Deal',
+                  stage_slug: 'proposal',
+                  status: 'open',
+                  amount_cents: 50_000,
+                  currency: 'USD',
+                  probability_bps: 5000,
+                },
+              ],
+              nextCursor: null,
+            };
+          }
+          return { rows: [], nextCursor: null };
+        },
+      },
+      mail: new SandboxMailTransport(),
+      auth: { standaloneToken: APP_TOKEN, defaultOrgId: 'org_r9_ok' },
+    });
+    const okRes = await healthyApp.fetch(
+      new Request('http://local/v1/agent/ask', {
+        method: 'POST',
+        headers: { ...headers, 'x-archway-org-id': 'org_r9_ok' },
+        body: JSON.stringify({ question: 'What is our total open pipeline?' }),
+      }),
+    );
+    assert.equal(okRes.status, 200);
+    const okJson = await okRes.json();
+    assert.equal(okJson.data_unavailable, undefined);
+    assert.ok(okJson.pipeline_summary, 'POST /v1/agent/ask must forward pipeline_summary on success');
+    assert.equal(okJson.pipeline_summary.openDealCount, 1);
+    assert.equal(okJson.pipeline_summary.byCurrency[0].total_cents, 50_000);
     void app;
   });
 
@@ -318,6 +381,69 @@ describe('Round 9 P0-3 & P0-4 unit regressions (in-process)', () => {
       deals: [standalone2025, standalone2026],
     });
     assert.equal(radarChain.active_arr_cents, 1_000_000);
+
+    // Unkeyed consecutive annual wins 1 year apart WITHOUT the word "renewal" still deduplicate to $10,000 ARR
+    const annual2025 = {
+      id: 'd_ann_2025',
+      title: 'Northstar Core Platform Annual Subscription',
+      stage_slug: 'closed_won',
+      status: 'won',
+      amount_cents: 1_000_000,
+      recurring_arr_cents: 1_000_000,
+      currency: 'USD',
+      company_id: company.id,
+      close_date: '2025-03-01',
+    };
+    const annual2026 = {
+      id: 'd_ann_2026',
+      title: 'Northstar Core Platform Annual Subscription',
+      stage_slug: 'closed_won',
+      status: 'won',
+      amount_cents: 1_000_000,
+      recurring_arr_cents: 1_000_000,
+      currency: 'USD',
+      company_id: company.id,
+      close_date: '2026-03-01',
+    };
+    for (const deals of [
+      [annual2025, annual2026],
+      [annual2026, annual2025],
+    ]) {
+      const radarYearly = computeRenewalRadar({ nowIso: '2026-10-01T00:00:00Z', companies: [company], deals });
+      assert.equal(radarYearly.active_arr_cents, 1_000_000);
+    }
+
+    // Distinct unkeyed annual product lines bought 1 day apart stay separate and sum to $15,000 active ARR
+    const coreLine = {
+      id: 'd_core_line',
+      title: 'Core Platform Annual Subscription',
+      stage_slug: 'closed_won',
+      status: 'won',
+      amount_cents: 1_000_000,
+      recurring_arr_cents: 1_000_000,
+      currency: 'USD',
+      company_id: company.id,
+      close_date: '2026-03-01',
+    };
+    const securityLine = {
+      id: 'd_security_line',
+      title: 'Security Module Annual Subscription',
+      stage_slug: 'closed_won',
+      status: 'won',
+      amount_cents: 500_000,
+      recurring_arr_cents: 500_000,
+      currency: 'USD',
+      company_id: company.id,
+      close_date: '2026-03-02',
+    };
+    for (const deals of [
+      [coreLine, securityLine],
+      [securityLine, coreLine],
+    ]) {
+      const radarMultiLine = computeRenewalRadar({ nowIso: '2026-10-01T00:00:00Z', companies: [company], deals });
+      assert.equal(radarMultiLine.active_arr_cents, 1_500_000);
+      assert.equal(radarMultiLine.active_arr_currency, 'USD');
+    }
   });
 
   it('P0-4: JPY ¥25,000 renewal renders as ¥25,000 (never ¥250) in renewal proposals and executive digest', () => {
@@ -407,6 +533,50 @@ describe('Round 9 P0-3 & P0-4 unit regressions (in-process)', () => {
     assert.match(q4.headline, /2026-Q4 GTM Review: \$0 USD Closed Won/);
     assert.doesNotMatch(q4.headline, /\$10,000|Currency unavailable/);
     assert.match(q4.markdown, /Closed Won \(2026-Q4\):\*\* \$0 USD/);
+
+    // Single-currency JPY measures still render ¥25,000 JPY Closed Won when USD forecast has missing JPY->USD FX
+    const jpyFallbackDigest = buildExecutivePipelineDigest({
+      quarter: '2026-Q3',
+      measures: {
+        open_pipeline_cents: 0,
+        open_pipeline_currency: null,
+        weighted_pipeline_cents: 0,
+        closed_won_revenue_cents: 25_000,
+        closed_won_currency: 'JPY',
+        lifetime_closed_won_revenue_cents: 25_000,
+      },
+      forecast: {
+        fiscal_quarter: '2026-Q3',
+        currency: 'USD',
+        totals: { closed_won_cents: 0, pipeline_cents: 0, weighted_pipeline_cents: 0, commit_cents: 0 },
+        missing_fx_pairs: ['JPY->USD'],
+      },
+    });
+    assert.equal(jpyFallbackDigest.currency, 'JPY');
+    assert.equal(jpyFallbackDigest.kpis.closed_won_cents, 25_000);
+    assert.equal(jpyFallbackDigest.kpis.closed_won_currency, 'JPY');
+    assert.match(jpyFallbackDigest.headline, /¥25,000 JPY Closed Won/);
+    assert.doesNotMatch(jpyFallbackDigest.headline, /Unavailable Closed Won|¥250\b/);
+
+    // Mixed-currency measures (null closed_won_revenue_cents) still report Unavailable Closed Won on missing FX
+    const mixedFxDigest = buildExecutivePipelineDigest({
+      quarter: '2026-Q3',
+      measures: {
+        open_pipeline_cents: null,
+        open_pipeline_currency: null,
+        weighted_pipeline_cents: null,
+        closed_won_revenue_cents: null,
+        closed_won_currency: null,
+      },
+      forecast: {
+        fiscal_quarter: '2026-Q3',
+        currency: 'USD',
+        totals: { closed_won_cents: 10_000, pipeline_cents: 0, weighted_pipeline_cents: 0, commit_cents: 0 },
+        missing_fx_pairs: ['JPY->USD'],
+      },
+    });
+    assert.equal(mixedFxDigest.kpis.closed_won_cents, null);
+    assert.match(mixedFxDigest.headline, /Unavailable Closed Won/);
   });
 });
 
@@ -541,6 +711,9 @@ describe('Round 9 P0-3 & P0-4 live PostgreSQL 18.7 end-to-end verification', { s
     assert.match(v1.json.answer_markdown, /45 open deals worth \$105,000/);
     assert.match(v1.json.answer_markdown, /Page-2 Enterprise Mega Deal.*\$100,000/);
     assert.ok(v1.json.citations.some((c) => c.id === megaDealId));
+    assert.ok(v1.json.pipeline_summary, 'POST /v1/agent/ask must return pipeline_summary');
+    assert.equal(v1.json.pipeline_summary.openDealCount, 45);
+    assert.equal(v1.json.pipeline_summary.byCurrency[0].total_cents, 10_500_000);
 
     // Hit Ask v2 endpoint
     const v2 = await api('POST', '/v1/agent/ask/v2', { question: 'Show open pipeline breakdown and top deals' }, orgId);
@@ -631,6 +804,38 @@ describe('Round 9 P0-3 & P0-4 live PostgreSQL 18.7 end-to-end verification', { s
     assert.equal(repV2.status, 200, JSON.stringify(repV2.json));
     assert.match(repV2.json.answer_markdown, /1 open deal worth \$500/);
     assert.doesNotMatch(repV2.json.answer_markdown, /Bob Secret|Unowned|\$90,000/);
+  });
+
+  it('P0-3 Live PG: record-level visibility_scope=owner_only hides founder deals from rep across Ask v1 and Ask v2', async () => {
+    const orgId = await provisionOrg('visscope');
+    await withOrgTx(appPool, orgId, async (client) => {
+      await client.query(
+        `INSERT INTO public.crm_deals (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, owner_id, visibility_scope)
+         VALUES
+           ($1, 'Public Deal', 'sales', 'proposal', 'open', 50000, 'USD', 5000, 'rep_alice', 'org'),
+           ($1, 'Founder Secret M&A Deal', 'sales', 'proposal', 'open', 99000000, 'USD', 5000, 'usr_founder', 'owner_only')`,
+        [orgId],
+      );
+    });
+
+    const repV1 = await api('POST', '/v1/agent/ask', { question: 'What is our total open pipeline?' }, orgId, 'rep_alice', 'rep');
+    assert.equal(repV1.status, 200, JSON.stringify(repV1.json));
+    assert.match(repV1.json.answer_markdown, /1 open deal worth \$500/);
+    assert.doesNotMatch(repV1.json.answer_markdown, /Founder Secret M&A Deal|\$990,000|\$990,500/);
+    assert.equal(repV1.json.pipeline_summary?.openDealCount, 1);
+    assert.equal(repV1.json.pipeline_summary?.byCurrency?.[0]?.total_cents, 50_000);
+
+    const repV2 = await api('POST', '/v1/agent/ask/v2', { question: 'Show open pipeline breakdown' }, orgId, 'rep_alice', 'rep');
+    assert.equal(repV2.status, 200, JSON.stringify(repV2.json));
+    assert.match(repV2.json.answer_markdown, /1 open deal worth \$500/);
+    assert.doesNotMatch(repV2.json.answer_markdown, /Founder Secret M&A Deal|\$990,000|\$990,500/);
+    assert.equal(repV2.json.pipeline_summary?.openDealCount, 1);
+    assert.equal(repV2.json.pipeline_summary?.byCurrency?.[0]?.total_cents, 50_000);
+
+    // Admin still sees both deals
+    const adminV1 = await api('POST', '/v1/agent/ask', { question: 'What is our total open pipeline?' }, orgId, 'usr_founder', 'admin');
+    assert.equal(adminV1.status, 200, JSON.stringify(adminV1.json));
+    assert.match(adminV1.json.answer_markdown, /2 open deals worth \$990,500/);
   });
 
   it('P0-4 Live PG: quote acceptance writes through line items to crm_deal_line_items -> exact $2,400 ARR and $2,500 one-time', async () => {
@@ -808,10 +1013,17 @@ describe('Round 9 P0-3 & P0-4 live PostgreSQL 18.7 end-to-end verification', { s
     const jpyOrgId = await provisionOrg('jpyren');
     await withOrgTx(appPool, jpyOrgId, async (client) => {
       const renewalDate = new Date(Date.now() + 15 * 86_400_000).toISOString().slice(0, 10);
-      await client.query(
+      const compRes = await client.query(
         `INSERT INTO public.crm_companies (org_id, name, currency, arr_cents, lifecycle_stage, custom_fields)
-         VALUES ($1, 'Shibuya Tech KK', 'JPY', 25000, 'customer', $2::jsonb)`,
+         VALUES ($1, 'Shibuya Tech KK', 'JPY', 25000, 'customer', $2::jsonb)
+         RETURNING id`,
         [jpyOrgId, JSON.stringify({ renewal_date: renewalDate })],
+      );
+      await client.query(
+        `INSERT INTO public.crm_deals
+           (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, company_id, close_date, won_at)
+         VALUES ($1, 'Shibuya Annual Plan', 'sales', 'closed_won', 'won', 25000, 'JPY', 10000, $2, '2026-08-15', '2026-08-15T12:00:00Z')`,
+        [jpyOrgId, compRes.rows[0].id],
       );
     });
     const jpyDigest = await api('POST', '/v1/reports/executive-digest', { quarter: '2026-Q4', currency: 'JPY' }, jpyOrgId);
@@ -819,5 +1031,14 @@ describe('Round 9 P0-3 & P0-4 live PostgreSQL 18.7 end-to-end verification', { s
     assert.match(jpyDigest.json.digest.markdown, /¥25,000 ARR/);
     assert.match(jpyDigest.json.digest.markdown, /¥25,000 at risk/);
     assert.doesNotMatch(jpyDigest.json.digest.markdown, /¥250\b/);
+
+    // Omitting explicit currency on a single-currency JPY org must still render ¥25,000 JPY Closed Won (NOT Unavailable)
+    const jpyAutoQ3 = await api('POST', '/v1/reports/executive-digest', { quarter: '2026-Q3' }, jpyOrgId);
+    assert.equal(jpyAutoQ3.status, 200, JSON.stringify(jpyAutoQ3.json));
+    assert.equal(jpyAutoQ3.json.digest.currency, 'JPY');
+    assert.equal(jpyAutoQ3.json.digest.kpis.closed_won_cents, 25_000);
+    assert.equal(jpyAutoQ3.json.digest.kpis.closed_won_currency, 'JPY');
+    assert.match(jpyAutoQ3.json.digest.headline, /¥25,000 JPY Closed Won/);
+    assert.doesNotMatch(jpyAutoQ3.json.digest.headline, /Unavailable Closed Won|¥250\b/);
   });
 });

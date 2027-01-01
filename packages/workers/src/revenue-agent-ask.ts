@@ -1665,6 +1665,7 @@ export async function askRevenueAgent(
       citations: citations.length > 0 ? citations : baseline.citations,
       proposed_actions: actions.length > 0 ? actions : baseline.proposed_actions,
       ai_meta: { provider: res.provider, model: res.model, usedLlm: true, latencyMs: res.latencyMs },
+      ...(snapshot.pipelineSummary ? { pipeline_summary: snapshot.pipelineSummary } : {}),
     };
   } catch (err) {
     return {

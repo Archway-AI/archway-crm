@@ -97,6 +97,7 @@ export function renewalSourceStatus(radar?: RenewalRadarSummary | null): Renewal
 }
 
 const RENEWAL_HINT_RE = /\b(renew|renewal|retainer|annual|subscription|contract)\b/i;
+const EXPLICIT_RENEWAL_RE = /\b(renew|renewal)\b/i;
 const EXPANSION_HINT_RE = /\b(expand|expansion|upsell|upgrade|add-?on|seats|tier)\b/i;
 
 type Amount =
@@ -181,6 +182,14 @@ function isRenewalDeal(deal: RenewalRadarDealInput): boolean {
     Boolean(renewalOfDealId(deal)) ||
     RENEWAL_HINT_RE.test(deal.title) ||
     RENEWAL_HINT_RE.test(deal.stage_slug)
+  );
+}
+
+function isExplicitRenewalTerm(deal: RenewalRadarDealInput): boolean {
+  return (
+    Boolean(renewalOfDealId(deal)) ||
+    EXPLICIT_RENEWAL_RE.test(deal.title) ||
+    EXPLICIT_RENEWAL_RE.test(deal.stage_slug)
   );
 }
 
@@ -367,7 +376,7 @@ export function computeRenewalRadar(input: {
   const companiesWithSequentialBaseSub = new Set<string>();
   for (const [companyId, list] of companyUnkeyedRecurring) {
     if (list.length < 2) continue;
-    if (list.some((d) => isRenewalDeal(d))) {
+    if (list.some((d) => isExplicitRenewalTerm(d))) {
       companiesWithSequentialBaseSub.add(companyId);
       continue;
     }

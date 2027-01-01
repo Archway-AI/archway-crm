@@ -296,6 +296,18 @@ function normalizePipelineCurrency(raw: unknown): string {
   return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'USD';
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function visibilityScopeParams(
+  ctx: ActorContext,
+  opts: { actorId?: string; teamIds?: readonly string[] } = {},
+): { isAdmin: boolean; actorId: string; uuidTeamIds: string[] } {
+  const isAdmin = ctx.role === 'admin';
+  const actorId = opts.actorId ?? ctx.actorId ?? '';
+  const uuidTeamIds = (opts.teamIds ?? ctx.teamIds ?? []).filter((id) => UUID_RE.test(id));
+  return { isAdmin, actorId, uuidTeamIds };
+}
+
 function toFiniteNumberOrNull(raw: unknown): number | null {
   if (raw === null || raw === undefined || raw === '') return null;
   const n = Number(raw);
@@ -496,7 +508,10 @@ export class CrmRevenueRepository {
     opts: AuthoritativePipelineSummaryOptions = {},
   ): Promise<AuthoritativePipelineSummary | null> {
     const rowScope = opts.rowScope ?? 'all';
-    const actorId = opts.actorId ?? ctx.actorId ?? '';
+    const { isAdmin, actorId, uuidTeamIds } = visibilityScopeParams(ctx, {
+      actorId: opts.actorId,
+      teamIds: opts.teamIds,
+    });
     const allowedOwners =
       rowScope === 'team'
         ? Array.from(new Set([actorId, ...(opts.teamIds ?? ctx.teamIds ?? [])].filter(Boolean)))
@@ -577,6 +592,12 @@ export class CrmRevenueRepository {
          LEFT JOIN public.crm_pipeline_stages st ON st.pipeline_id = p.id AND st.slug = d.stage_slug
          WHERE d.archived_at IS NULL
            AND ($4::text IS NULL OR d.pipeline_slug = $4)
+           AND (
+             $6::boolean
+             OR d.visibility_scope = 'org'
+             OR ($2::text <> '' AND d.owner_id = $2::text)
+             OR (d.visibility_scope = 'team' AND cardinality($7::uuid[]) > 0 AND d.team_id = ANY($7::uuid[]))
+           )
            AND (
              $1 = 'all'
              OR (
@@ -688,7 +709,7 @@ export class CrmRevenueRepository {
            FROM top_deals
          ), '[]'::jsonb)
        ) AS payload`,
-      [rowScope, actorId, allowedOwners, pipelineSlug, statusFilter],
+      [rowScope, actorId, allowedOwners, pipelineSlug, statusFilter, isAdmin, uuidTeamIds],
     );
 
     const payload = res.rows[0]?.payload;
@@ -846,6 +867,7 @@ export class CrmRevenueRepository {
     const pipelineSlug = opts.pipelineSlug?.trim() || null;
     const range = fiscalQuarterRange(quarter);
     const isCurrentQuarter = quarter === currentFiscalQuarter();
+    const { isAdmin, actorId, uuidTeamIds } = visibilityScopeParams(ctx);
 
     const snapRes = await withOrgReadQuery<{
       payload: {
@@ -890,6 +912,12 @@ export class CrmRevenueRepository {
            FROM public.crm_deals
            WHERE archived_at IS NULL
              AND ($2::text IS NULL OR pipeline_slug = $2)
+             AND (
+               $3::boolean
+               OR visibility_scope = 'org'
+               OR ($4::text <> '' AND owner_id = $4::text)
+               OR (visibility_scope = 'team' AND cardinality($5::uuid[]) > 0 AND team_id = ANY($5::uuid[]))
+             )
          ), '[]'::jsonb),
          'quotas', COALESCE((
            SELECT jsonb_agg(jsonb_build_object(
@@ -900,7 +928,7 @@ export class CrmRevenueRepository {
            WHERE fiscal_quarter = $1
          ), '[]'::jsonb)
        ) AS payload`,
-      [quarter, pipelineSlug],
+      [quarter, pipelineSlug, isAdmin, actorId, uuidTeamIds],
     );
     const snap = snapRes.rows[0]!.payload;
     const fxMap = new Map<string, number>();

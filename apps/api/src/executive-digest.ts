@@ -119,9 +119,19 @@ export function buildExecutivePipelineDigest(input: {
   const forecastMissingFx = Array.isArray(input.forecast?.missing_fx_pairs)
     ? (input.forecast!.missing_fx_pairs as unknown[]).map(String).filter(Boolean)
     : [];
-  const currency = explicitCurrency ?? (forecastMissingFx.length === 0 ? forecastCurrency : null);
-  const generatedAt = input.nowIso ?? new Date().toISOString();
   const m = input.measures ?? {};
+  const measureClosedWonCurrency =
+    typeof m.closed_won_currency === 'string' && /^[A-Z]{3}$/.test(m.closed_won_currency.trim().toUpperCase())
+      ? m.closed_won_currency.trim().toUpperCase()
+      : null;
+  const measureOpenPipelineCurrency =
+    typeof m.open_pipeline_currency === 'string' && /^[A-Z]{3}$/.test(m.open_pipeline_currency.trim().toUpperCase())
+      ? m.open_pipeline_currency.trim().toUpperCase()
+      : null;
+  const measureCurrencies = new Set([measureClosedWonCurrency, measureOpenPipelineCurrency].filter((c): c is string => c !== null));
+  const singleMeasureCurrency = measureCurrencies.size === 1 ? [...measureCurrencies][0]! : null;
+  const currency = explicitCurrency ?? (forecastMissingFx.length === 0 ? forecastCurrency : singleMeasureCurrency);
+  const generatedAt = input.nowIso ?? new Date().toISOString();
   const fcTotals = ((input.forecast?.totals ?? {}) as Record<string, unknown>) ?? {};
   const f = input.funnel ?? {};
 
@@ -135,9 +145,16 @@ export function buildExecutivePipelineDigest(input: {
   const forecastHasQuarterScope =
     hasForecastClosedWon &&
     (typeof input.forecast?.fiscal_quarter === 'string' || typeof input.forecast?.currency === 'string');
+  const hasMatchingMeasureClosedWon =
+    typeof m.closed_won_revenue_cents === 'number' &&
+    Number.isFinite(m.closed_won_revenue_cents) &&
+    currency !== null &&
+    measureClosedWonCurrency === currency;
   const closedWonCents: number | null =
     forecastMissingFx.length > 0
-      ? null
+      ? hasMatchingMeasureClosedWon
+        ? (m.closed_won_revenue_cents as number)
+        : null
       : m.closed_won_revenue_cents === null && !forecastHasQuarterScope
         ? null
         : hasForecastClosedWon

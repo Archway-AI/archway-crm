@@ -2855,6 +2855,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       kb_sources: (kbPacket?.sources ?? []).map((s) => ({ title: s.title, path: s.ref })),
       user_memories_applied: userMemories.length,
       created_at: saved.created_at,
+      ...(askResult.data_unavailable ? { data_unavailable: true } : {}),
+      ...(askResult.pipeline_summary ? { pipeline_summary: askResult.pipeline_summary } : {}),
     };
   };
 
@@ -13544,21 +13546,45 @@ export function createCrmApp(cfg: CrmApiConfig) {
         ? forecastFiltered.currency
         : null;
     const hasMissingFx = Array.isArray(forecastFiltered?.missing_fx_pairs) && (forecastFiltered.missing_fx_pairs as unknown[]).length > 0;
-    const singleCur =
-      typeof revMeasures?.closed_won_currency === 'string'
-        ? revMeasures.closed_won_currency
-        : typeof revMeasures?.open_pipeline_currency === 'string'
-          ? revMeasures.open_pipeline_currency
-          : null;
-    const digestCurrency = currency ?? (forecastCur && !hasMissingFx ? forecastCur : singleCur) ?? undefined;
+    const revCurrencies = new Set(
+      [revMeasures?.closed_won_currency, revMeasures?.open_pipeline_currency]
+        .filter((cur): cur is string => typeof cur === 'string' && /^[A-Z]{3}$/.test(cur.trim().toUpperCase()))
+        .map((cur) => cur.trim().toUpperCase()),
+    );
+    const singleCur = revCurrencies.size === 1 ? [...revCurrencies][0]! : null;
+    let forecastForDigest = forecastFiltered;
+    let attrForDigest = attrFiltered;
+    if (!currency && hasMissingFx && singleCur && singleCur !== forecastCur) {
+      const [refetchedForecast, refetchedAttr] = await Promise.all([
+        revenue.getQuarterlyForecast(actor, { quarter, currency: singleCur }).catch(() => null),
+        revenue.getMultiTouchAttribution(actor, { currency: singleCur }).catch(() => null),
+      ]);
+      if (refetchedForecast) {
+        forecastForDigest = (
+          filterAndMaskRevenueReport({ forecast: refetchedForecast }, policy) as { forecast: Record<string, unknown> }
+        ).forecast;
+      }
+      if (refetchedAttr) {
+        attrForDigest = (
+          filterAndMaskRevenueReport({ attribution: refetchedAttr }, policy) as { attribution: Record<string, unknown> }
+        ).attribution;
+      }
+    }
+    const effectiveForecastCur =
+      typeof forecastForDigest?.currency === 'string' && /^[A-Z]{3}$/.test(forecastForDigest.currency)
+        ? forecastForDigest.currency
+        : null;
+    const effectiveMissingFx =
+      Array.isArray(forecastForDigest?.missing_fx_pairs) && (forecastForDigest.missing_fx_pairs as unknown[]).length > 0;
+    const digestCurrency = currency ?? (effectiveForecastCur && !effectiveMissingFx ? effectiveForecastCur : singleCur) ?? undefined;
 
     const digest = buildExecutivePipelineDigest({
       quarter,
       currency: digestCurrency,
       measures: revMeasures,
       board: (boardFiltered as Record<string, unknown> | null) ?? null,
-      forecast: forecastFiltered,
-      attribution: attrFiltered,
+      forecast: forecastForDigest,
+      attribution: attrForDigest,
       funnel: (funnelRaw as Record<string, unknown> | null) ?? null,
       renewals,
       originBuckets,

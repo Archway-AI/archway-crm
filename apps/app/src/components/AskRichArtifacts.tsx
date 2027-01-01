@@ -787,7 +787,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                 fill="var(--ds-dim)"
                 style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
               >
-                {formatAxisTick(maxVal * t, artifact.unit)}
+                {formatAxisTick(maxVal * t, artifact.unit, singleCurrency, hasMixedCurrencies)}
               </text>
             </g>
           );
