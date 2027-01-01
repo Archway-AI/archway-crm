@@ -308,17 +308,21 @@ describe(
       const appPassword = `r8_pass_${suffix}`;
 
       serverPool = createCrmPool(ADMIN_URL, { max: 2, pipeline: false });
+      serverPool.on('error', () => {});
       await serverPool.query(`CREATE DATABASE ${dbName}`);
 
       const targetUrl = new URL(ADMIN_URL);
       targetUrl.pathname = `/${dbName}`;
       adminPool = createCrmPool(targetUrl.toString(), { max: 4, pipeline: false });
+      adminPool.on('error', () => {});
       await applyCrmMigrations(adminPool, { appRole, appPassword });
+      await adminPool.end();
+      adminPool = null;
 
       const appUrl = new URL(targetUrl.toString());
       appUrl.username = appRole;
       appUrl.password = appPassword;
-      pool = createCrmPool(appUrl.toString(), { max: 8, pipeline: false });
+      pool = createCrmPool(appUrl.toString(), { max: 16, pipeline: false });
       pool.on('error', () => {});
 
       repo = new CrmRepository(pool);
@@ -619,6 +623,88 @@ describe(
       assert.equal(bulkJpyAfter.rows[0].status, 'open');
     });
 
+    it('P0-1 deadlock regression: 15 concurrent mixed { deal_id }, { deal_id, quote_id }, and { company_id } POST /v1/abm/rooms races converge with zero 500 deadlocks', async () => {
+      const coRace = await repo.createRecord(actor, 'company', {
+        name: 'Lock Hierarchy Labs',
+        domain_norm: 'lock-hierarchy-labs.example',
+      });
+      const dealRace = await repo.createRecord(actor, 'deal', {
+        title: 'Concurrent Buyer Room Race Deal',
+        company_id: String(coRace.id),
+        amount_cents: 450_000,
+        currency: 'USD',
+        stage_slug: 'proposal',
+      });
+      const quoteRace = await repo.createQuote(actor, String(dealRace.id), {
+        title: 'Concurrent Race Proposal',
+        currency: 'USD',
+        sync_to_deal: false,
+        line_items: [{ name: 'Core Plan', quantity: 1, unit_price_cents: 450_000, billing_frequency: 'annual' }],
+      });
+
+      const payloads = Array.from({ length: 15 }, (_, idx) => {
+        if (idx % 3 === 0) {
+          return { deal_id: String(dealRace.id), quote_id: String(quoteRace.quote.id) };
+        }
+        if (idx % 3 === 1) {
+          return { deal_id: String(dealRace.id) };
+        }
+        return { company_id: String(coRace.id) };
+      });
+
+      // Wave 1 (cold): 15 concurrent mixed requests racing to mint the first buyer room token
+      const coldResults = await Promise.all(payloads.map((body) => api('POST', '/v1/abm/rooms', body)));
+      const cold500s = coldResults.filter((r) => r.status >= 500);
+      assert.equal(
+        cold500s.length,
+        0,
+        `Expected zero 500 deadlocks in cold 15x mixed race, got ${cold500s.length}: ${JSON.stringify(cold500s.map((r) => r.json))}`,
+      );
+      for (const r of coldResults) {
+        assert.ok(r.status === 200 || r.status === 201, `Unexpected status ${r.status}: ${JSON.stringify(r.json)}`);
+        assert.equal(r.json.quote_id, String(quoteRace.quote.id));
+        assert.equal(r.json.deal_id, String(dealRace.id));
+      }
+      assert.equal(
+        coldResults.filter((r) => r.status === 201 && r.json.reused === false).length,
+        1,
+        'Exactly one request must mint the room token',
+      );
+      assert.equal(
+        coldResults.filter((r) => r.status === 200 && r.json.reused === true).length,
+        14,
+        'All other 14 concurrent requests must reuse the single minted room token',
+      );
+      const coldTokens = new Set(coldResults.map((r) => r.json.token));
+      assert.equal(coldTokens.size, 1, 'All 15 cold mixed-payload races must converge to 1 token');
+
+      // Wave 2 (warm): 15 more concurrent mixed requests hitting reuse path simultaneously
+      const warmResults = await Promise.all(payloads.map((body) => api('POST', '/v1/abm/rooms', body)));
+      const warm500s = warmResults.filter((r) => r.status >= 500);
+      assert.equal(
+        warm500s.length,
+        0,
+        `Expected zero 500 deadlocks in warm 15x mixed race, got ${warm500s.length}: ${JSON.stringify(warm500s.map((r) => r.json))}`,
+      );
+      for (const r of warmResults) {
+        assert.equal(r.status, 200, `Unexpected warm status ${r.status}: ${JSON.stringify(r.json)}`);
+        assert.equal(r.json.reused, true);
+        assert.equal(r.json.token, [...coldTokens][0]);
+      }
+
+      const activeRoomRows = await withOrgReadQuery(
+        pool,
+        orgId,
+        `SELECT count(*)::int AS cnt
+         FROM public.crm_portal_tokens
+         WHERE kind = 'quote_room'
+           AND target_record_id = $1::uuid
+           AND revoked_at IS NULL`,
+        [String(quoteRace.quote.id)],
+      );
+      assert.equal(activeRoomRows.rows[0].cnt, 1, 'PostgreSQL must contain exactly 1 active quote_room token row');
+    });
+
     it('P0-2: aligns estimator totals with persisted quotes, rejects indivisible annual->monthly, and produces distinct monthly vs annual PDFs and emails', async () => {
       // 1. Custom annual $1,200 package estimator submitted with monthly billing -> $100/mo everywhere (zero 12x mismatch)
       const estToken = await api('POST', '/v1/portals/tokens', {
@@ -643,6 +729,69 @@ describe(
         },
       });
       assert.equal(estToken.status, 201);
+
+      const defaultEstGet = await api('GET', `/v1/public/estimator/${estToken.json.token}`, undefined, { unauth: true });
+      assert.equal(defaultEstGet.status, 200);
+      assert.equal(defaultEstGet.json.estimator.currency, 'USD');
+
+      // Non-USD estimator propagates currency on GET and aligns created deal + quote currencies on submit
+      const eurEstToken = await api('POST', '/v1/portals/tokens', {
+        kind: 'lead_form',
+        slug: 'r8_eur_estimator',
+        config: {
+          mode: 'pricing_estimator',
+          currency: 'eur',
+          packages: [
+            {
+              id: 'eu_core',
+              name: 'EU Core Workspace',
+              description: 'Monthly EU platform subscription',
+              unit_label: 'workspace',
+              unit_price_cents: 50_000,
+              billing_interval: 'monthly',
+              min_qty: 1,
+              max_qty: 20,
+              default_qty: 1,
+              included_by_default: true,
+            },
+          ],
+        },
+      });
+      assert.equal(eurEstToken.status, 201);
+      const eurEstGet = await api('GET', `/v1/public/estimator/${eurEstToken.json.token}`, undefined, { unauth: true });
+      assert.equal(eurEstGet.status, 200);
+      assert.equal(eurEstGet.json.estimator.currency, 'EUR');
+
+      const eurEstSubmit = await api(
+        'POST',
+        `/v1/public/estimator/${eurEstToken.json.token}/submit`,
+        {
+          first_name: 'Lukas',
+          email: 'lukas@berlin-cloud.example',
+          company_name: 'Berlin Cloud GmbH',
+          billing_cycle: 'monthly',
+          selections: [{ package_id: 'eu_core', quantity: 2 }],
+        },
+        { unauth: true },
+      );
+      assert.equal(eurEstSubmit.status, 201, JSON.stringify(eurEstSubmit.json));
+      assert.equal(eurEstSubmit.json.currency, 'EUR');
+      const eurDealRow = await withOrgReadQuery(
+        pool,
+        orgId,
+        `SELECT currency, amount_cents FROM public.crm_deals WHERE id = $1::uuid`,
+        [String(eurEstSubmit.json.deal_id)],
+      );
+      assert.equal(eurDealRow.rows[0].currency, 'EUR');
+      assert.equal(Number(eurDealRow.rows[0].amount_cents), 100_000);
+      const eurQuoteRow = await withOrgReadQuery(
+        pool,
+        orgId,
+        `SELECT currency, total_cents FROM public.crm_quotes WHERE id = $1::uuid`,
+        [String(eurEstSubmit.json.quote_id)],
+      );
+      assert.equal(eurQuoteRow.rows[0].currency, 'EUR');
+      assert.equal(Number(eurQuoteRow.rows[0].total_cents), 100_000);
 
       const estSubmit = await api('POST', `/v1/public/estimator/${estToken.json.token}/submit`, {
         first_name: 'Hana',

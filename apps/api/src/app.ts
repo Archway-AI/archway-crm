@@ -8672,6 +8672,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const preset = typeof cfgJson.preset === 'string' ? cfgJson.preset : 'saas_pricing';
     const packages = resolveEstimatorPackages(cfgJson.packages, preset);
     const annualDiscountPct = annualDiscount(cfgJson.annual_discount_pct);
+    const currency =
+      typeof cfgJson.currency === 'string' && cfgJson.currency.trim()
+        ? cfgJson.currency.trim().toUpperCase()
+        : 'USD';
     const safeBookingUrl = sanitizePublicHttpsUrl(cfgJson.booking_url);
     return c.json({
       ok: true,
@@ -8679,6 +8683,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       estimator: {
         slug: typeof portal.slug === 'string' ? portal.slug : 'pricing-estimator',
         preset,
+        currency,
         eyebrow:
           typeof cfgJson.eyebrow === 'string' && cfgJson.eyebrow.trim() ? cfgJson.eyebrow.trim() : 'Interactive Pricing & Scope',
         title:
@@ -8769,6 +8774,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       create_deal: true,
       deal_title: `Self-Serve Proposal: ${inferredCompany}`,
       deal_amount_cents: totals.quote_total_cents,
+      deal_currency: totals.currency,
       pipeline_slug: typeof portalCfg.pipeline_slug === 'string' && portalCfg.pipeline_slug.trim() ? portalCfg.pipeline_slug.trim() : undefined,
       round_robin_pool: Array.isArray(portalCfg.round_robin_pool) ? (portalCfg.round_robin_pool as string[]) : undefined,
     });

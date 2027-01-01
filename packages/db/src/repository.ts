@@ -4001,21 +4001,21 @@ export class CrmRepository {
     const ELIGIBLE_OPEN_QUOTE_STATUSES = new Set(['draft', 'pending_approval', 'sent']);
 
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      let explicitQuote: Record<string, unknown> | null = null;
       let resolvedDealId: string | null = input.dealId ?? null;
       let resolvedCompanyId: string | null = input.companyId ?? null;
       let companyName = 'Your Team';
 
+      // Canonical lock order: always lock crm_deals before crm_quotes.
       if (input.quoteId) {
-        const qRes = await client.query<Record<string, unknown>>(
-          `SELECT * FROM public.crm_quotes WHERE id = $1::uuid FOR UPDATE`,
+        const qLookup = await client.query<{ deal_id: string }>(
+          `SELECT deal_id FROM public.crm_quotes WHERE id = $1::uuid`,
           [input.quoteId],
         );
-        explicitQuote = qRes.rows[0] ?? null;
-        if (!explicitQuote) {
+        const quoteLookupRow = qLookup.rows[0];
+        if (!quoteLookupRow) {
           throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${input.quoteId}' not found`);
         }
-        const quoteDealId = String(explicitQuote.deal_id);
+        const quoteDealId = String(quoteLookupRow.deal_id);
         if (resolvedDealId && resolvedDealId !== quoteDealId) {
           throw new CrmDomainError(
             422,
@@ -4130,7 +4130,24 @@ export class CrmRepository {
       let targetQuote: Record<string, unknown> | null = null;
       let quoteCreated = false;
 
-      if (explicitQuote) {
+      if (input.quoteId) {
+        const qRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM public.crm_quotes WHERE id = $1::uuid FOR UPDATE`,
+          [input.quoteId],
+        );
+        const explicitQuote = qRes.rows[0] ?? null;
+        if (!explicitQuote) {
+          throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${input.quoteId}' not found`);
+        }
+        const lockedQuoteDealId = String(explicitQuote.deal_id);
+        if (lockedQuoteDealId !== resolvedDealId) {
+          throw new CrmDomainError(
+            422,
+            'QUOTE_DEAL_MISMATCH',
+            `Quote '${input.quoteId}' does not belong to deal '${resolvedDealId}'`,
+            { quote_id: input.quoteId, deal_id: resolvedDealId, quote_deal_id: lockedQuoteDealId },
+          );
+        }
         const qStatus = String(explicitQuote.status ?? '');
         const allowedExplicit =
           ELIGIBLE_OPEN_QUOTE_STATUSES.has(qStatus) ||
@@ -7096,7 +7113,7 @@ export class CrmRepository {
     ctx: ActorContext,
     // Public volume estimates inform territory matching only. Persisting one as
     // company ARR would change customer status and commercial cadence eligibility.
-    input: InboundLeadRouteRequest & { estimated_annual_cents?: number },
+    input: InboundLeadRouteRequest & { estimated_annual_cents?: number; deal_currency?: string },
   ): Promise<{
     assignedOwnerId: string;
     assignedTeamId: string | null;
@@ -7112,7 +7129,7 @@ export class CrmRepository {
   async routeInboundLeadTx(
     client: PoolClient,
     ctx: ActorContext,
-    input: InboundLeadRouteRequest & { estimated_annual_cents?: number },
+    input: InboundLeadRouteRequest & { estimated_annual_cents?: number; deal_currency?: string },
   ): Promise<{
     assignedOwnerId: string;
     assignedTeamId: string | null;
@@ -7301,6 +7318,7 @@ export class CrmRepository {
           pipeline_slug: pip?.slug ?? input.pipeline_slug ?? 'sales',
           stage_slug: pip?.first_stage ?? 'qualification',
           amount_cents: input.deal_amount_cents ?? 0,
+          ...(input.deal_currency ? { currency: input.deal_currency } : {}),
           company_id: company.id,
           primary_person_id: person.id,
           owner_id: assignedOwnerId,
