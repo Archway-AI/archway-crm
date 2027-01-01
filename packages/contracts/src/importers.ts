@@ -12,14 +12,108 @@ export interface NormalizedMigrationBundle {
   warnings: string[];
 }
 
-function mapStageName(raw: unknown): { stageSlug: string; status: 'open' | 'won' | 'lost' } {
+export interface PipelineStageRef {
+  slug: string;
+  name?: string;
+  stage_category?: 'open' | 'won' | 'lost';
+  position?: number;
+}
+
+const OPEN_STAGE_FALLBACKS: Record<string, readonly string[]> = {
+  qualification: ['qualification', 'inbound_application', 'inbound_mql', 'warm_intro', 'new_brief', 'discovery'],
+  discovery: ['discovery', 'sample_review', 'scoping', 'discovery_audit', 'technical_demo', 'qualification'],
+  sample_review: ['sample_review', 'discovery', 'scoping', 'discovery_audit', 'technical_demo', 'qualification'],
+  proposal: ['proposal', 'proposal_scope', 'negotiation', 'sow_deposit', 'security_legal'],
+  negotiation: ['negotiation', 'sow_deposit', 'security_legal', 'proposal', 'proposal_scope'],
+};
+
+function mapStageName(
+  raw: unknown,
+  pipelineSlug = 'sales',
+  validStages?: readonly PipelineStageRef[],
+): { stageSlug: string; status: 'open' | 'won' | 'lost' } {
   const s = String(raw ?? '').trim().toLowerCase();
-  if (/closed\s*won|won\b|contract\s*signed/.test(s)) return { stageSlug: 'closed_won', status: 'won' };
-  if (/closed\s*lost|lost\b|disqualified/.test(s)) return { stageSlug: 'closed_lost', status: 'lost' };
-  if (/negotiat|decision|contract\s*sent|review/.test(s)) return { stageSlug: 'negotiation', status: 'open' };
-  if (/proposal|quote|presentation/.test(s)) return { stageSlug: 'proposal', status: 'open' };
-  if (/sample|demo|discover|qualified/.test(s)) return { stageSlug: 'sample_review', status: 'open' };
+  const isWholesale =
+    pipelineSlug === 'wholesale' ||
+    pipelineSlug.startsWith('wholesale_') ||
+    Boolean(validStages?.some((st) => st.slug === 'sample_review'));
+
+  if (/closed\s*won|\bwon\b|contract\s*signed/.test(s)) return { stageSlug: 'closed_won', status: 'won' };
+  if (/closed\s*lost|\blost\b|disqualif|declin/.test(s)) return { stageSlug: 'closed_lost', status: 'lost' };
+  if (isWholesale && /sample|demo|discover/.test(s)) return { stageSlug: 'sample_review', status: 'open' };
+  if (/sample/.test(s)) return { stageSlug: 'discovery', status: 'open' };
+  if (/negotiat|decision|contract|review/.test(s)) return { stageSlug: 'negotiation', status: 'open' };
+  if (/propos|quote|presentation/.test(s)) return { stageSlug: 'proposal', status: 'open' };
+  if (/discover|demo|scop/.test(s)) return { stageSlug: 'discovery', status: 'open' };
+  if (/qualif|lead|inbound|new|prospect/.test(s)) return { stageSlug: 'qualification', status: 'open' };
   return { stageSlug: 'qualification', status: 'open' };
+}
+
+export function resolveImportedDealStage(
+  mapped: { stageSlug: string; status: 'open' | 'won' | 'lost'; rawStage?: string },
+  pipelineStages: readonly PipelineStageRef[],
+): { stageSlug: string; status: 'open' | 'won' | 'lost' } {
+  if (pipelineStages.length === 0) {
+    return { stageSlug: mapped.stageSlug, status: mapped.status };
+  }
+
+  const ordered = [...pipelineStages].sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+  const bySlug = new Map(ordered.map((st) => [st.slug, st]));
+  const categoryOf = (st: PipelineStageRef): 'open' | 'won' | 'lost' =>
+    st.stage_category === 'won' || st.stage_category === 'lost' ? st.stage_category : 'open';
+
+  const raw = mapped.rawStage?.trim().toLowerCase() ?? '';
+  if (raw) {
+    const rawSlug = raw.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+    const exactRaw = ordered.find(
+      (st) => st.slug === raw || st.slug === rawSlug || (st.name && st.name.trim().toLowerCase() === raw),
+    );
+    if (exactRaw) {
+      return { stageSlug: exactRaw.slug, status: categoryOf(exactRaw) };
+    }
+  }
+
+  const exactMapped = bySlug.get(mapped.stageSlug);
+  if (exactMapped) {
+    return { stageSlug: exactMapped.slug, status: categoryOf(exactMapped) };
+  }
+
+  const openStages = ordered.filter((st) => categoryOf(st) === 'open');
+  const wonStages = ordered.filter((st) => categoryOf(st) === 'won');
+  const lostStages = ordered.filter((st) => categoryOf(st) === 'lost');
+
+  if (mapped.status === 'won') {
+    const pick = wonStages[0] ?? ordered[ordered.length - 1]!;
+    return { stageSlug: pick.slug, status: categoryOf(pick) };
+  }
+  if (mapped.status === 'lost') {
+    const pick = lostStages[0] ?? ordered[ordered.length - 1]!;
+    return { stageSlug: pick.slug, status: categoryOf(pick) };
+  }
+
+  const candidates = OPEN_STAGE_FALLBACKS[mapped.stageSlug] ?? [];
+  for (const slug of candidates) {
+    const found = bySlug.get(slug);
+    if (found && categoryOf(found) === 'open') {
+      return { stageSlug: found.slug, status: 'open' };
+    }
+  }
+
+  if (openStages.length > 0) {
+    if (mapped.stageSlug === 'negotiation') {
+      return { stageSlug: openStages[openStages.length - 1]!.slug, status: 'open' };
+    }
+    if (mapped.stageSlug === 'proposal') {
+      return { stageSlug: openStages[Math.min(2, openStages.length - 1)]!.slug, status: 'open' };
+    }
+    if (mapped.stageSlug === 'discovery' || mapped.stageSlug === 'sample_review') {
+      return { stageSlug: openStages[Math.min(1, openStages.length - 1)]!.slug, status: 'open' };
+    }
+    return { stageSlug: openStages[0]!.slug, status: 'open' };
+  }
+
+  const fallback = ordered[0]!;
+  return { stageSlug: fallback.slug, status: categoryOf(fallback) };
 }
 
 function parseMoneyCents(raw: unknown): number {
@@ -86,7 +180,7 @@ export function parseIncumbentCrmExport(
     peopleCsv?: string;
     dealsCsv?: string;
   },
-  opts: { defaultPipelineSlug?: string } = {},
+  opts: { defaultPipelineSlug?: string; validStages?: readonly PipelineStageRef[] } = {},
 ): NormalizedMigrationBundle {
   const defaultPipeline = opts.defaultPipelineSlug?.trim() || 'sales';
   const companies: Array<Record<string, unknown>> = [];
@@ -224,7 +318,11 @@ export function parseIncumbentCrmExport(
         warnings.push(`${source}: skipped deal row without title`);
         continue;
       }
-      const mapped = mapStageName(firstNonEmpty(r, ['stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage']));
+      const rawStage = firstNonEmpty(r, ['stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage']);
+      const baseMapped = mapStageName(rawStage, defaultPipeline, opts.validStages);
+      const mapped = opts.validStages?.length
+        ? resolveImportedDealStage({ ...baseMapped, rawStage }, opts.validStages)
+        : baseMapped;
       const amountCents = parseMoneyCents(
         r.amount ?? r.deal_value ?? r.value ?? r.estimated_value ?? r.deal_amount ?? 0,
       );
@@ -256,6 +354,7 @@ export function parseIncumbentCrmExport(
         pipeline_slug: defaultPipeline,
         stage_slug: mapped.stageSlug,
         status: mapped.status,
+        ...(rawStage ? { source_stage: rawStage } : {}),
         amount_cents: amountCents,
         currency,
         close_date: closeDate,
