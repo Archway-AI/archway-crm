@@ -1,5 +1,9 @@
 ---
-import { formatBillingFrequencyLabel } from '@archwayai/crm-contracts';
+import {
+  formatBillingFrequencyLabel,
+  getCurrencyMinorUnitExponent,
+  normalizeIsoCurrency,
+} from '@archwayai/crm-contracts';
 import { buyerError } from '../../lib/buyer-errors';
 import { sampleBrand } from '../../lib/portal-client';
 import PortalLayout from '../../layouts/PortalLayout.astro';
@@ -22,6 +26,7 @@ interface EstimatorPackage {
 interface EstimatorConfig {
   slug: string;
   preset: string;
+  currency?: string;
   eyebrow: string;
   title: string;
   description: string;
@@ -35,6 +40,7 @@ interface EstimatorConfig {
 const DEFAULT_DEMO_ESTIMATOR: EstimatorConfig = {
   slug: 'saas-pricing-estimator',
   preset: 'saas_pricing',
+  currency: 'USD',
   eyebrow: 'Interactive Pricing & Scope',
   title: 'Price your order',
   description:
@@ -122,10 +128,19 @@ if (apiUrl && token && token !== 'demo') {
   }
 }
 
+const resolveCurrency = (raw?: string | null, fallback = 'USD'): string => {
+  const parsed = normalizeIsoCurrency(raw);
+  return parsed.ok && parsed.currency ? parsed.currency : fallback;
+};
+
+const estimatorCurrency = resolveCurrency(estimator.currency);
+const minorExponent = getCurrencyMinorUnitExponent(estimatorCurrency);
+
 let submitted: {
   quoteRoomUrl: string | null;
   bookingUrl: string | null;
   totalCents: number | null;
+  currency: string;
   assignedOwner: string;
 } | null = null;
 let missingChoice = false;
@@ -190,6 +205,7 @@ if (form) {
         quote_room_url?: string | null;
         booking_handoff_url?: string | null;
         quote_total_cents?: number;
+        currency?: string;
         assigned_owner_id?: string;
         error?: { message?: string };
       } | null;
@@ -202,6 +218,7 @@ if (form) {
           quoteRoomUrl: json.quote_room_url?.startsWith('https://') ? json.quote_room_url : null,
           bookingUrl: json.booking_handoff_url?.startsWith('https://') ? json.booking_handoff_url : null,
           totalCents: typeof json.quote_total_cents === 'number' ? json.quote_total_cents : null,
+          currency: resolveCurrency(json.currency, estimatorCurrency),
           assignedOwner: json.assigned_owner_id ?? 'our team',
         };
       }
@@ -238,6 +255,7 @@ if (form) {
         quoteRoomUrl: embed ? '/q/demo?embed=1' : '/q/demo',
         bookingUrl: embed ? '/book/demo?embed=1' : '/book/demo',
         totalCents: demoTotal,
+        currency: estimatorCurrency,
         assignedOwner: 'alice',
       };
     }
@@ -256,7 +274,7 @@ const discountPct = estimator.annual_discount_pct;
     <section class="booking-confirmation" role="status">
       <span class="booking-confirmation-mark" aria-hidden="true">✓</span>
       <h1>{submitted.quoteRoomUrl ? 'Your proposal is ready' : 'We received your estimate'}</h1>
-      <p>{submitted.totalCents === null ? 'Not known' : formatMoney(submitted.totalCents)}
+      <p>{submitted.totalCents === null ? 'Not known' : formatMoney(submitted.totalCents, submitted.currency)}
         {form?.get('company_name') && ' for ' + String(form.get('company_name')).trim()}.
         {submitted.quoteRoomUrl && ' Open the proposal to review your estimate.'}
         {token === 'demo' ? ' Sample only. No quote was created.' : ' Check your selections before accepting.'}</p>
@@ -337,7 +355,7 @@ const discountPct = estimator.annual_discount_pct;
                 </span>
               </label>
               <span class="package-price">
-                {formatMoney(pkg.unit_price_cents)}{' '}
+                {formatMoney(pkg.unit_price_cents, estimatorCurrency)}{' '}
                 {formatBillingFrequencyLabel(pkg.billing_interval, 'short')}
                 <small style="display: block; color: var(--muted); font-size: 0.75rem;">
                   {formatBillingFrequencyLabel(pkg.billing_interval, 'title')}
@@ -434,7 +452,7 @@ const discountPct = estimator.annual_discount_pct;
     </section>
   )}
 
-  <script is:inline define:vars={{ packagesJson, discountPct }}>
+  <script is:inline define:vars={{ packagesJson, discountPct, estimatorCurrency, minorExponent }}>
     (function () {
       var pkgs = JSON.parse(packagesJson);
       var form = document.getElementById('estimator-form');
@@ -444,8 +462,15 @@ const discountPct = estimator.annual_discount_pct;
       var oneEl = document.getElementById('est-onetime');
       var warnEl = document.getElementById('est-compat-warn');
       var submitBtn = form.querySelector('button[type="submit"]');
+      var minorScale = Math.pow(10, minorExponent);
+      var moneyFormatter = new Intl.NumberFormat('en-US', {
+        style: 'currency',
+        currency: estimatorCurrency,
+        minimumFractionDigits: minorExponent,
+        maximumFractionDigits: minorExponent,
+      });
       function fmt(cents) {
-        return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2 }).format(cents / 100);
+        return moneyFormatter.format(cents / minorScale).replace(/\u00a0/g, ' ');
       }
       function recalc() {
         var cycleInput = form.querySelector('input[name="billing_cycle"]:checked');
@@ -504,7 +529,7 @@ const discountPct = estimator.annual_discount_pct;
           } else if (monthly > 0) {
             recEl.textContent = 'Monthly recurring ' + fmt(monthly) + ' /mo';
           } else {
-            recEl.textContent = 'Recurring $0.00';
+            recEl.textContent = 'Recurring ' + fmt(0);
           }
         }
         if (oneEl) oneEl.textContent = 'One-time ' + fmt(oneTime);
