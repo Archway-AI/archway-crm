@@ -19,6 +19,7 @@ export interface BuyerEffectOutboxRow {
   step_receipts_json: BuyerEffectStepReceipts;
   status: BuyerEffectStatus;
   attempts: number;
+  lease_id: string | null;
   next_attempt_at: string | null;
   last_error: string | null;
   created_at: string;
@@ -28,6 +29,15 @@ export interface BuyerEffectOutboxRow {
 export const DEFAULT_BUYER_EFFECT_RETRY_DELAY_SECONDS = 15;
 export const DEFAULT_BUYER_EFFECT_MAX_ATTEMPTS = 10;
 export const DEFAULT_BUYER_EFFECT_LEASE_SECONDS = 60;
+
+export async function listDueBuyerEffectOrgs(pool: Pool, limit = 100): Promise<string[]> {
+  const bounded = Number.isFinite(limit) ? Math.max(1, Math.min(1000, Math.trunc(limit))) : 100;
+  const res = await pool.query<{ org_id: string }>(
+    `SELECT org_id FROM public.crm_buyer_effect_due_orgs($1)`,
+    [bounded],
+  );
+  return res.rows.map((row) => row.org_id);
+}
 
 export async function enqueueBuyerEffectTx(
   client: PoolClient,
@@ -40,8 +50,8 @@ export async function enqueueBuyerEffectTx(
 ): Promise<BuyerEffectOutboxRow> {
   const inserted = await client.query<BuyerEffectOutboxRow>(
     `INSERT INTO public.crm_buyer_effect_outbox
-      (org_id, effect_key, kind, payload_json, step_receipts_json, status, attempts, next_attempt_at)
-     VALUES ($1, $2, $3, $4::jsonb, '{}'::jsonb, 'pending', 0, now())
+      (org_id, effect_key, kind, payload_json, step_receipts_json, status, attempts, lease_id, next_attempt_at)
+     VALUES ($1, $2, $3, $4::jsonb, '{}'::jsonb, 'pending', 0, NULL, now())
      ON CONFLICT (org_id, effect_key) DO NOTHING
      RETURNING *`,
     [input.orgId, input.effectKey, input.kind, JSON.stringify(input.payload)],
@@ -64,6 +74,10 @@ export async function enqueueBuyerEffectTx(
 
 export class CrmBuyerEffectOutboxRepository {
   constructor(private readonly pool: Pool) {}
+
+  async listDueOrgs(limit = 100): Promise<string[]> {
+    return listDueBuyerEffectOrgs(this.pool, limit);
+  }
 
   async enqueueTx(
     client: PoolClient,
@@ -104,10 +118,12 @@ export class CrmBuyerEffectOutboxRepository {
          WHERE org_id = $1
            AND effect_key = $2
            AND status IN ('pending', 'retrying')
+           AND next_attempt_at <= now()
          FOR UPDATE SKIP LOCKED
        )
        UPDATE public.crm_buyer_effect_outbox o
-       SET next_attempt_at = now() + ($3 * interval '1 second'),
+       SET lease_id = gen_random_uuid(),
+           next_attempt_at = now() + make_interval(secs => $3::integer),
            updated_at = now()
        FROM target
        WHERE o.org_id = $1 AND o.effect_key = target.effect_key
@@ -132,13 +148,14 @@ export class CrmBuyerEffectOutboxRepository {
          FROM public.crm_buyer_effect_outbox
          WHERE org_id = $1
            AND status IN ('pending', 'retrying')
-           AND ($2::boolean = true OR next_attempt_at <= now())
+           AND (next_attempt_at <= now() OR ($2::boolean = true AND lease_id IS NULL))
          ORDER BY next_attempt_at ASC NULLS FIRST, created_at ASC, effect_key ASC
          LIMIT $3
          FOR UPDATE SKIP LOCKED
        )
        UPDATE public.crm_buyer_effect_outbox o
-       SET next_attempt_at = now() + ($4 * interval '1 second'),
+       SET lease_id = gen_random_uuid(),
+           next_attempt_at = now() + make_interval(secs => $4::integer),
            updated_at = now()
        FROM due
        WHERE o.org_id = $1 AND o.effect_key = due.effect_key
@@ -151,17 +168,20 @@ export class CrmBuyerEffectOutboxRepository {
   async recordStepReceipts(
     orgId: string,
     effectKey: string,
+    leaseId: string,
     receiptsPatch: BuyerEffectStepReceipts,
   ): Promise<BuyerEffectOutboxRow | null> {
     const res = await withOrgWriteQuery<BuyerEffectOutboxRow>(
       this.pool,
       orgId,
       `UPDATE public.crm_buyer_effect_outbox
-       SET step_receipts_json = step_receipts_json || $3::jsonb,
+       SET step_receipts_json = step_receipts_json || $4::jsonb,
            updated_at = now()
-       WHERE org_id = $1 AND effect_key = $2
+       WHERE org_id = $1
+         AND effect_key = $2
+         AND lease_id = $3::uuid
        RETURNING *`,
-      [orgId, effectKey, JSON.stringify(receiptsPatch)],
+      [orgId, effectKey, leaseId, JSON.stringify(receiptsPatch)],
     );
     return res.rows[0] ?? null;
   }
@@ -169,6 +189,7 @@ export class CrmBuyerEffectOutboxRepository {
   async markCompleted(
     orgId: string,
     effectKey: string,
+    leaseId: string,
     receiptsPatch: BuyerEffectStepReceipts = {},
   ): Promise<BuyerEffectOutboxRow | null> {
     const res = await withOrgWriteQuery<BuyerEffectOutboxRow>(
@@ -176,13 +197,16 @@ export class CrmBuyerEffectOutboxRepository {
       orgId,
       `UPDATE public.crm_buyer_effect_outbox
        SET status = 'completed',
-           step_receipts_json = step_receipts_json || $3::jsonb,
+           step_receipts_json = step_receipts_json || $4::jsonb,
+           lease_id = NULL,
            next_attempt_at = NULL,
            last_error = NULL,
            updated_at = now()
-       WHERE org_id = $1 AND effect_key = $2
+       WHERE org_id = $1
+         AND effect_key = $2
+         AND lease_id = $3::uuid
        RETURNING *`,
-      [orgId, effectKey, JSON.stringify(receiptsPatch)],
+      [orgId, effectKey, leaseId, JSON.stringify(receiptsPatch)],
     );
     return res.rows[0] ?? null;
   }
@@ -190,6 +214,7 @@ export class CrmBuyerEffectOutboxRepository {
   async markFailedAttempt(
     orgId: string,
     effectKey: string,
+    leaseId: string,
     opts: {
       error: string;
       receiptsPatch?: BuyerEffectStepReceipts;
@@ -210,19 +235,23 @@ export class CrmBuyerEffectOutboxRepository {
       orgId,
       `UPDATE public.crm_buyer_effect_outbox
        SET attempts = attempts + 1,
-           status = CASE WHEN attempts + 1 >= $5 THEN 'dead_letter' ELSE 'retrying' END,
+           status = CASE WHEN attempts + 1 >= $6 THEN 'dead_letter' ELSE 'retrying' END,
+           lease_id = NULL,
            next_attempt_at = CASE
-             WHEN attempts + 1 >= $5 THEN NULL
-             ELSE now() + ($4 * interval '1 second')
+             WHEN attempts + 1 >= $6 THEN NULL
+             ELSE now() + make_interval(secs => $5::integer)
            END,
-           step_receipts_json = step_receipts_json || $3::jsonb,
-           last_error = left($6, 2000),
+           step_receipts_json = step_receipts_json || $4::jsonb,
+           last_error = left($7, 2000),
            updated_at = now()
-       WHERE org_id = $1 AND effect_key = $2
+       WHERE org_id = $1
+         AND effect_key = $2
+         AND lease_id = $3::uuid
        RETURNING *`,
       [
         orgId,
         effectKey,
+        leaseId,
         JSON.stringify(opts.receiptsPatch ?? {}),
         retryDelaySeconds,
         maxAttempts,

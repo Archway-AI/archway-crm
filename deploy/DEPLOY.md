@@ -128,7 +128,7 @@ Restore into a fresh, isolated PostgreSQL 18 cluster with the matching CRM schem
    ```
 
 3. Require exit code zero and exactly `CRM_RESTORE_READY`. Any error, missing result or `CRM_RESTORE_NOT_READY` means keep traffic and workers stopped. Review the reported privilege categories and rerun the check after correcting the target. The check reads PostgreSQL catalogs for the schema through migration 0032. It cannot verify passwords, row contents or tenant policy semantics.
-4. Check worker discovery before resuming senders. With a fresh app login, row security on and no active organization, compare the results of `crm_discover_active_orgs` and `crm_connections_due_orgs` against known eligible organizations. Forced row security can silently hide every organization when a restored function has the wrong owner. Each function needs a trusted owner independent of both service roles, with superuser or `BYPASSRLS` status, schema usage and read access to its source tables. Preserve the hardened search path from migration 0020. Never grant bypass to the app. Keep traffic stopped if discovery or permissions are unexpected.
+4. Check worker discovery before resuming senders. With a fresh app login, row security on and no active organization, compare the results of `crm_discover_active_orgs`, `crm_connections_due_orgs`, and `crm_buyer_effect_due_orgs` against known eligible organizations. Forced row security can silently hide every organization when a restored function has the wrong owner. Each function needs a trusted owner independent of both service roles, with superuser or `BYPASSRLS` status, schema usage and read access to its source tables. Preserve the hardened search path from migration 0020. Never grant bypass to the app. Keep traffic stopped if discovery or permissions are unexpected.
 5. A scheduler column failure requires checking the type and name of `crm_cadence_runs.scheduler_polled_at` and following the upgrade instructions below for earlier approval-only candidates. Verify actual app and backup logins, compare records to a trusted snapshot and test tenant isolation. Reconcile uncertain dispatch claims against external acknowledgements before resuming senders.
 
 For an offline regression test with PostgreSQL 18 tools on PATH, run `bash scripts/test-restore-check.sh` as an unprivileged user. It creates its own disposable socket-only cluster and uses no configured database.
@@ -155,7 +155,7 @@ SQL
 )
 ```
 
-For the combined release, apply migrations through `0032` from the combined checkout. Require exit code zero, no diff and the 32-file digest `ff35d169f60a33e72f5c38d7e4d971f02badd24765980850c629246c1e7b67dd`. Stop on a missing ledger, an unexpected entry or any mismatch. Investigate the private `0026` candidate as described [below](#cadence-dispatch-upgrades-and-recovery). Never edit checksums to pass this check or run an older migration job against a newer ledger.
+For the combined release, apply migrations through `0032` from the combined checkout. Require exit code zero, no diff and the 32-file digest `e67e9e0e5291e2df9f7c122384b9388d125a525f2b2c3d58304c5341b8a98173`. Stop on a missing ledger, an unexpected entry or any mismatch. Investigate the private `0026` candidate as described [below](#cadence-dispatch-upgrades-and-recovery). Never edit checksums to pass this check or run an older migration job against a newer ledger.
 
 ## Pre-flight check before migration 0030
 

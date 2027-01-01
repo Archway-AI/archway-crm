@@ -2947,7 +2947,7 @@ export * from './v25-pipeline-tools.js';
 
 const QUOTE_ROOM_TOKEN_RE = /\/q\/(pt1\.[A-Za-z0-9_-]{1,128}\.[0-9a-f]{24}\.[0-9a-f]{16})(?:[?#]|$)/;
 
-function assertQuoteIssuable(quote: Record<string, unknown>, nowMs = Date.now()): number | null {
+export function assertQuoteIssuable(quote: Record<string, unknown>, nowMs = Date.now()): number | null {
   const status = typeof quote.status === 'string' ? quote.status : '';
   if (status === 'expired') {
     throw new CrmDomainError(409, 'QUOTE_EXPIRED', 'Cannot issue an expired quote');
@@ -2955,8 +2955,15 @@ function assertQuoteIssuable(quote: Record<string, unknown>, nowMs = Date.now())
   if (status === 'accepted' || status === 'superseded') {
     throw new CrmDomainError(
       409,
-      'QUOTE_TERMINAL_STATE',
+      'QUOTE_NOT_ISSUABLE',
       `Quote cannot be issued in terminal status '${status}'`,
+    );
+  }
+  if (status && status !== 'draft' && status !== 'pending_approval' && status !== 'sent') {
+    throw new CrmDomainError(
+      409,
+      'QUOTE_NOT_ISSUABLE',
+      `Quote cannot be issued in status '${status}'`,
     );
   }
   const quoteExpMs = quote.expires_at ? Date.parse(String(quote.expires_at)) : NaN;

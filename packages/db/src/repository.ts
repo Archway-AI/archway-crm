@@ -3446,17 +3446,38 @@ export class CrmRepository {
     opts: { ledgerActionId: string; approvalUrl?: string },
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const prevRes = await client.query<{ status: string }>(
+        `SELECT status FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
+        [quoteId],
+      );
+      const prev = prevRes.rows[0];
+      if (!prev) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+      if (prev.status === 'accepted' || prev.status === 'expired' || prev.status === 'superseded') {
+        throw new CrmDomainError(
+          409,
+          'QUOTE_TERMINAL_STATE',
+          `Quote '${quoteId}' is already in terminal status '${prev.status}' and cannot be marked 'pending_approval'`,
+        );
+      }
+
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_quotes SET
            status = 'pending_approval',
            ledger_action_id = $2,
            updated_at = now()
          WHERE id = $1
+           AND status NOT IN ('accepted', 'expired', 'superseded')
          RETURNING *`,
         [quoteId, opts.ledgerActionId],
       );
       const quote = res.rows[0];
-      if (!quote) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+      if (!quote) {
+        throw new CrmDomainError(
+          409,
+          'QUOTE_TERMINAL_STATE',
+          `Quote '${quoteId}' is in a terminal status and cannot be marked 'pending_approval'`,
+        );
+      }
 
       await client.query(
         `INSERT INTO public.crm_activities
@@ -3473,7 +3494,7 @@ export class CrmRepository {
       );
 
       await appendAuditEvent(client, ctx, 'quote', quoteId, 'quote.pending_approval', {
-        status: { before: 'draft', after: 'pending_approval' },
+        status: { before: prev.status, after: 'pending_approval' },
         ledger_action_id: opts.ledgerActionId,
         approval_url: opts.approvalUrl ?? null,
       });

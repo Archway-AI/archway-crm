@@ -193,6 +193,7 @@ import {
   type TransactionalMailTransport,
 } from '@archwayai/crm-mail';
 import {
+  assertQuoteIssuable,
   buildQuoteIssueWarrantBinding,
   buildRecordUpdateWarrantBinding,
   buildWarrantBinding,
@@ -4494,6 +4495,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     const quote = await cfg.repo.getQuote(actor, quoteId);
+    assertQuoteIssuable(quote);
     const recipient = body.recipient_email ?? (quote.recipient_email ? String(quote.recipient_email) : '');
     if (!recipient) {
       throw new CrmDomainError(422, 'MISSING_RECIPIENT', 'recipient_email is required to approve & send quote');
@@ -4613,6 +4615,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const quoteId = c.req.param('quoteId');
     const body = (await c.req.json()) as { recipient_email?: string; warrant_token?: string };
     const quote = await cfg.repo.getQuote(actor, quoteId);
+    assertQuoteIssuable(quote);
     const recipient = body.recipient_email ?? (quote.recipient_email ? String(quote.recipient_email) : '');
     if (!recipient) throw new CrmDomainError(422, 'MISSING_RECIPIENT', 'recipient_email is required to issue quote');
 
@@ -6285,11 +6288,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
     const quoteId = String(room.quote.id);
     const existingSigners = await dealRoom.listQuoteSigners(verified.orgId, quoteId);
+    const quoteStatus = String(room.quote.status ?? '');
     const quoteExpMs = room.quote.expires_at ? Date.parse(String(room.quote.expires_at)) : NaN;
     const quoteExpired =
-      String(room.quote.status) === 'expired' || (Number.isFinite(quoteExpMs) && quoteExpMs <= Date.now());
+      quoteStatus === 'expired' || (Number.isFinite(quoteExpMs) && quoteExpMs <= Date.now());
+    const quoteAcceptable =
+      (quoteStatus === 'draft' || quoteStatus === 'pending_approval' || quoteStatus === 'sent') && !quoteExpired;
 
-    if (existingSigners.length > 0 && String(room.quote.status) !== 'accepted' && !quoteExpired) {
+    if (existingSigners.length > 0 && quoteAcceptable) {
       const signerResult = await dealRoom.recordSignerAction(verified.orgId, quoteId, {
         signer_email: parsed.signer_email,
         action: 'signed',

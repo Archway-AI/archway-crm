@@ -1,5 +1,7 @@
+import type { Pool } from 'pg';
 import {
   buildPostSignEstateHandoff,
+  listDueBuyerEffectOrgs,
   type ActorContext,
   type BuyerEffectKind,
   type BuyerEffectOutboxRow,
@@ -15,6 +17,13 @@ import type { CalendarEventResult, TransactionalMailTransport } from '@archwayai
 import type { OAuthTokenBroker } from '@archwayai/crm-workers';
 import { bookingMessage, quoteMessage } from './buyer-messages.js';
 import type { EventEmitterPort } from './events.js';
+
+export class BuyerEffectLeaseLostError extends Error {
+  constructor(effectKey: string) {
+    super(`Buyer effect lease lost for '${effectKey}'`);
+    this.name = 'BuyerEffectLeaseLostError';
+  }
+}
 
 export interface BuyerEffectDispatchOutcome {
   effectKey: string;
@@ -33,6 +42,14 @@ export interface BuyerEffectDrainResult {
   retrying: number;
   deadLettered: number;
   results: BuyerEffectDispatchOutcome[];
+}
+
+export interface BuyerEffectAcrossOrgsDrainResult {
+  orgs: string[];
+  claimed: number;
+  completed: number;
+  retrying: number;
+  deadLettered: number;
 }
 
 export interface BuyerEffectDispatcherDeps {
@@ -171,18 +188,74 @@ function computeQuoteEstateHandoff(
 export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
   const { outbox, phase2, oauthBroker, mailTransport, mailFrom, events, notifyOwner } = deps;
 
+  const outcomeFromExisting = (
+    effectKey: string,
+    existing: BuyerEffectOutboxRow,
+    pendingFallback: string[] = [],
+  ): BuyerEffectDispatchOutcome => {
+    const receipts = existing.step_receipts_json ?? {};
+    return {
+      effectKey,
+      kind: existing.kind,
+      status: existing.status,
+      deliveryPending: existing.status !== 'completed',
+      pendingEffects: existing.status === 'completed' ? [] : pendingFallback,
+      estateHandoff:
+        existing.kind === 'quote_accepted'
+          ? computeQuoteEstateHandoff(existing.org_id, existing.payload_json)
+          : null,
+      cadencesPaused: Number(receipts.cadences_paused?.count ?? 0),
+      calendarEvent:
+        (receipts.calendar_created?.calendar_event as CalendarEventResult | null | undefined) ?? null,
+    };
+  };
+
+  const handleLeaseLost = async (item: BuyerEffectOutboxRow): Promise<BuyerEffectDispatchOutcome> => {
+    const latest = await outbox.getByKey(item.org_id, item.effect_key).catch(() => null);
+    if (latest) {
+      return outcomeFromExisting(item.effect_key, latest, ['lease_lost']);
+    }
+    return {
+      effectKey: item.effect_key,
+      kind: item.kind,
+      status: 'retrying',
+      deliveryPending: true,
+      pendingEffects: ['lease_lost'],
+      estateHandoff:
+        item.kind === 'quote_accepted'
+          ? computeQuoteEstateHandoff(item.org_id, item.payload_json)
+          : null,
+      cadencesPaused: 0,
+      calendarEvent: null,
+    };
+  };
+
   const persistStep = async (
     orgId: string,
     effectKey: string,
+    leaseId: string,
     stepName: string,
     receipt: BuyerEffectStepReceipts[string],
     receipts: BuyerEffectStepReceipts,
   ): Promise<void> => {
+    let updated: BuyerEffectOutboxRow | null;
+    try {
+      updated = await outbox.recordStepReceipts(orgId, effectKey, leaseId, { [stepName]: receipt });
+    } catch {
+      receipts[stepName] = receipt;
+      return;
+    }
+    if (!updated) {
+      throw new BuyerEffectLeaseLostError(effectKey);
+    }
     receipts[stepName] = receipt;
-    await outbox.recordStepReceipts(orgId, effectKey, { [stepName]: receipt }).catch(() => {});
   };
 
   const runQuoteAccepted = async (item: BuyerEffectOutboxRow): Promise<BuyerEffectDispatchOutcome> => {
+    const leaseId = item.lease_id;
+    if (!leaseId) {
+      throw new BuyerEffectLeaseLostError(item.effect_key);
+    }
     const payload = item.payload_json as unknown as QuoteAcceptedPayload;
     const receipts: BuyerEffectStepReceipts = { ...(item.step_receipts_json ?? {}) };
     const pendingEffects: string[] = [];
@@ -200,12 +273,14 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
         await persistStep(
           item.org_id,
           item.effect_key,
+          leaseId,
           'estate_handoff',
           { completed_at: new Date().toISOString(), targets },
           receipts,
         );
       }
     } catch (err) {
+      if (err instanceof BuyerEffectLeaseLostError) throw err;
       pendingEffects.push('estate_handoff');
       errors.push(`estate_handoff: ${errorMessage(err)}`);
     }
@@ -228,6 +303,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
         await persistStep(
           item.org_id,
           item.effect_key,
+          leaseId,
           'mail_sent',
           {
             completed_at: new Date().toISOString(),
@@ -237,6 +313,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
           receipts,
         );
       } catch (err) {
+        if (err instanceof BuyerEffectLeaseLostError) throw err;
         pendingEffects.push('mail_sent');
         errors.push(`mail_sent: ${errorMessage(err)}`);
       }
@@ -263,11 +340,13 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
           await persistStep(
             item.org_id,
             item.effect_key,
+            leaseId,
             'event_emitted',
             { completed_at: new Date().toISOString(), event_name: 'crm_deal_won' },
             receipts,
           );
         } catch (err) {
+          if (err instanceof BuyerEffectLeaseLostError) throw err;
           pendingEffects.push('event_emitted');
           errors.push(`event_emitted: ${errorMessage(err)}`);
         }
@@ -275,6 +354,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
         await persistStep(
           item.org_id,
           item.effect_key,
+          leaseId,
           'event_emitted',
           { completed_at: new Date().toISOString(), skipped: true },
           receipts,
@@ -305,18 +385,23 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
         await persistStep(
           item.org_id,
           item.effect_key,
+          leaseId,
           'owner_notified',
           { completed_at: new Date().toISOString(), notification_id: row?.id ?? null },
           receipts,
         );
       } catch (err) {
+        if (err instanceof BuyerEffectLeaseLostError) throw err;
         pendingEffects.push('owner_notified');
         errors.push(`owner_notified: ${errorMessage(err)}`);
       }
     }
 
     if (pendingEffects.length === 0) {
-      await outbox.markCompleted(item.org_id, item.effect_key, receipts).catch(() => {});
+      const completed = await outbox.markCompleted(item.org_id, item.effect_key, leaseId, receipts);
+      if (!completed) {
+        throw new BuyerEffectLeaseLostError(item.effect_key);
+      }
       return {
         effectKey: item.effect_key,
         kind: 'quote_accepted',
@@ -329,16 +414,17 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
       };
     }
 
-    const updated = await outbox
-      .markFailedAttempt(item.org_id, item.effect_key, {
-        error: errors.join('; '),
-        receiptsPatch: receipts,
-      })
-      .catch(() => null);
+    const updated = await outbox.markFailedAttempt(item.org_id, item.effect_key, leaseId, {
+      error: errors.join('; '),
+      receiptsPatch: receipts,
+    });
+    if (!updated) {
+      throw new BuyerEffectLeaseLostError(item.effect_key);
+    }
     return {
       effectKey: item.effect_key,
       kind: 'quote_accepted',
-      status: updated?.status ?? 'retrying',
+      status: updated.status,
       deliveryPending: true,
       pendingEffects,
       estateHandoff,
@@ -348,6 +434,10 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
   };
 
   const runBookingCreated = async (item: BuyerEffectOutboxRow): Promise<BuyerEffectDispatchOutcome> => {
+    const leaseId = item.lease_id;
+    if (!leaseId) {
+      throw new BuyerEffectLeaseLostError(item.effect_key);
+    }
     const payload = item.payload_json as unknown as BookingCreatedPayload;
     const receipts: BuyerEffectStepReceipts = { ...(item.step_receipts_json ?? {}) };
     const pendingEffects: string[] = [];
@@ -374,6 +464,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
         await persistStep(
           item.org_id,
           item.effect_key,
+          leaseId,
           'calendar_created',
           {
             completed_at: new Date().toISOString(),
@@ -383,6 +474,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
           receipts,
         );
       } catch (err) {
+        if (err instanceof BuyerEffectLeaseLostError) throw err;
         pendingEffects.push('calendar_created');
         errors.push(`calendar_created: ${errorMessage(err)}`);
       }
@@ -410,6 +502,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
         await persistStep(
           item.org_id,
           item.effect_key,
+          leaseId,
           'mail_sent',
           {
             completed_at: new Date().toISOString(),
@@ -419,6 +512,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
           receipts,
         );
       } catch (err) {
+        if (err instanceof BuyerEffectLeaseLostError) throw err;
         pendingEffects.push('mail_sent');
         errors.push(`mail_sent: ${errorMessage(err)}`);
       }
@@ -444,6 +538,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
         await persistStep(
           item.org_id,
           item.effect_key,
+          leaseId,
           'cadences_paused',
           {
             completed_at: new Date().toISOString(),
@@ -453,6 +548,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
           receipts,
         );
       } catch (err) {
+        if (err instanceof BuyerEffectLeaseLostError) throw err;
         pendingEffects.push('cadences_paused');
         errors.push(`cadences_paused: ${errorMessage(err)}`);
       }
@@ -474,11 +570,13 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
         await persistStep(
           item.org_id,
           item.effect_key,
+          leaseId,
           'event_emitted',
           { completed_at: new Date().toISOString(), event_name: 'crm_booking_created' },
           receipts,
         );
       } catch (err) {
+        if (err instanceof BuyerEffectLeaseLostError) throw err;
         pendingEffects.push('event_emitted');
         errors.push(`event_emitted: ${errorMessage(err)}`);
       }
@@ -505,18 +603,23 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
         await persistStep(
           item.org_id,
           item.effect_key,
+          leaseId,
           'owner_notified',
           { completed_at: new Date().toISOString(), notification_id: row?.id ?? null },
           receipts,
         );
       } catch (err) {
+        if (err instanceof BuyerEffectLeaseLostError) throw err;
         pendingEffects.push('owner_notified');
         errors.push(`owner_notified: ${errorMessage(err)}`);
       }
     }
 
     if (pendingEffects.length === 0) {
-      await outbox.markCompleted(item.org_id, item.effect_key, receipts).catch(() => {});
+      const completed = await outbox.markCompleted(item.org_id, item.effect_key, leaseId, receipts);
+      if (!completed) {
+        throw new BuyerEffectLeaseLostError(item.effect_key);
+      }
       return {
         effectKey: item.effect_key,
         kind: 'booking_created',
@@ -529,16 +632,17 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
       };
     }
 
-    const updated = await outbox
-      .markFailedAttempt(item.org_id, item.effect_key, {
-        error: errors.join('; '),
-        receiptsPatch: receipts,
-      })
-      .catch(() => null);
+    const updated = await outbox.markFailedAttempt(item.org_id, item.effect_key, leaseId, {
+      error: errors.join('; '),
+      receiptsPatch: receipts,
+    });
+    if (!updated) {
+      throw new BuyerEffectLeaseLostError(item.effect_key);
+    }
     return {
       effectKey: item.effect_key,
       kind: 'booking_created',
-      status: updated?.status ?? 'retrying',
+      status: updated.status,
       deliveryPending: true,
       pendingEffects,
       estateHandoff: null,
@@ -548,10 +652,17 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
   };
 
   const dispatchRow = async (item: BuyerEffectOutboxRow): Promise<BuyerEffectDispatchOutcome> => {
-    if (item.kind === 'quote_accepted') {
-      return runQuoteAccepted(item);
+    try {
+      if (item.kind === 'quote_accepted') {
+        return await runQuoteAccepted(item);
+      }
+      return await runBookingCreated(item);
+    } catch (err) {
+      if (err instanceof BuyerEffectLeaseLostError) {
+        return handleLeaseLost(item);
+      }
+      throw err;
     }
-    return runBookingCreated(item);
   };
 
   const dispatchByKey = async (
@@ -565,21 +676,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
       }
       const existing = await outbox.getByKey(orgId, effectKey);
       if (existing) {
-        const receipts = existing.step_receipts_json ?? {};
-        return {
-          effectKey,
-          kind: existing.kind,
-          status: existing.status,
-          deliveryPending: existing.status !== 'completed',
-          pendingEffects: [],
-          estateHandoff:
-            existing.kind === 'quote_accepted'
-              ? computeQuoteEstateHandoff(existing.org_id, existing.payload_json)
-              : null,
-          cadencesPaused: Number(receipts.cadences_paused?.count ?? 0),
-          calendarEvent:
-            (receipts.calendar_created?.calendar_event as CalendarEventResult | null | undefined) ?? null,
-        };
+        return outcomeFromExisting(effectKey, existing);
       }
     } catch {
       // Never convert a committed buyer mutation into HTTP 500; row stays durable for worker retry.
@@ -618,4 +715,42 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     dispatchByKey,
     drainBuyerEffectOutbox,
   };
+}
+
+export async function drainDueBuyerEffectsAcrossOrgs(opts: {
+  pool: Pool;
+  drainBuyerEffectOutbox: (
+    orgId: string,
+    drainOpts?: { forceDue?: boolean; limit?: number },
+  ) => Promise<BuyerEffectDrainResult>;
+  maxOrgs?: number;
+  perOrgLimit?: number;
+  fallbackOrgIds?: string[];
+  onError?: (orgId: string | null, err: unknown) => void;
+}): Promise<BuyerEffectAcrossOrgsDrainResult> {
+  let orgs: string[] = [];
+  try {
+    orgs = await listDueBuyerEffectOrgs(opts.pool, opts.maxOrgs ?? 100);
+  } catch (err) {
+    opts.onError?.(null, err);
+    orgs = [...new Set((opts.fallbackOrgIds ?? []).map((id) => id.trim()).filter(Boolean))];
+  }
+
+  let claimed = 0;
+  let completed = 0;
+  let retrying = 0;
+  let deadLettered = 0;
+  for (const orgId of orgs) {
+    try {
+      const res = await opts.drainBuyerEffectOutbox(orgId, { limit: opts.perOrgLimit });
+      claimed += res.claimed;
+      completed += res.completed;
+      retrying += res.retrying;
+      deadLettered += res.deadLettered;
+    } catch (err) {
+      opts.onError?.(orgId, err);
+    }
+  }
+
+  return { orgs, claimed, completed, retrying, deadLettered };
 }

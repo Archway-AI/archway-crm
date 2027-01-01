@@ -43,6 +43,7 @@ export async function withInstallation(adminUrl, run, adopted = false, makePool 
   const url = new URL(adminUrl);
   url.pathname = '/' + db;
   const pool = makePool(url.href, { pipeline: false });
+  if (typeof pool.on === 'function') pool.on('error', () => {});
   database.defer(() => pool.end());
   const roleQuery = "SELECT oid::text AS oid FROM pg_roles WHERE rolname = 'crm_app'";
   const client = await pool.connect();
@@ -333,6 +334,7 @@ function enforce(m) {
 
   const functions = {
     'public.archway_org_id()': 'pg_catalog',
+    'public.crm_buyer_effect_due_orgs(integer)': 'pg_catalog, pg_temp',
     'public.crm_connections_due_orgs(text)': 'pg_catalog, pg_temp',
     'public.crm_cosine_similarity(real[], real[])': 'pg_catalog, pg_temp',
     'public.crm_discover_active_orgs(integer)': 'pg_catalog, pg_temp',
@@ -344,7 +346,10 @@ function enforce(m) {
     const path = 'routines.' + name;
     requireAccess(path, fn, name === 'public.crm_reject_immutable_change()' ? [] : ['EXECUTE'], creator, rights.routines);
     assert.equal(fn.prokind, 'f', path);
-    const discovery = name === 'public.crm_discover_active_orgs(integer)' || name === 'public.crm_connections_due_orgs(text)';
+    const discovery =
+      name === 'public.crm_buyer_effect_due_orgs(integer)' ||
+      name === 'public.crm_discover_active_orgs(integer)' ||
+      name === 'public.crm_connections_due_orgs(text)';
     assert.equal(fn.prosecdef, discovery, path);
     assert.deepEqual(fn.proconfig, ['search_path=' + search], path + '.proconfig');
   }

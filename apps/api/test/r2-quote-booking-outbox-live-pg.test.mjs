@@ -4,14 +4,24 @@ import { readFileSync } from 'node:fs';
 import { after, before, describe, it } from 'node:test';
 import {
   applyCrmMigrations,
+  CrmBuyerEffectOutboxRepository,
   createCrmPool,
   CrmDomainError,
+  CrmPhase2Repository,
   CrmRepository,
+  enqueueBuyerEffectTx,
+  listDueBuyerEffectOrgs,
   withOrgReadQuery,
+  withOrgTx,
   withOrgWriteQuery,
 } from '@archwayai/crm-db';
 import { ShadowSinkMailTransport } from '@archwayai/crm-mail';
-import { createCrmApp } from '../dist/index.js';
+import {
+  createBuyerEffectDispatcher,
+  createCrmApp,
+  drainDueBuyerEffectsAcrossOrgs,
+} from '../dist/index.js';
+import { drainDueBuyerEffectsAcrossOrgs as serverDrainDueBuyerEffectsAcrossOrgs } from '../dist/server.js';
 import { FixtureEvents } from './fixture-events.mjs';
 
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
@@ -860,6 +870,611 @@ describe(
       });
       assert.equal(okRes.status, 201, JSON.stringify(okRes.json));
       assert.equal(okRes.json.delivery_pending, false);
+    });
+
+    it('P0-7 Blocker #1: crm_buyer_effect_due_orgs discovers booking-only org with zero deals/mailboxes and server drainDueBuyerEffectsAcrossOrgs drains it end-to-end', async () => {
+      const bookingOnlyOrg = 'org_r2_booking_only';
+      const bookTok = await callApp(liveApp, 'POST', '/v1/portals/tokens', {
+        orgId: bookingOnlyOrg,
+        body: {
+          kind: 'booking_link',
+          slug: 'solo_booking_only',
+          config: { host_owner_id: 'solo_host', duration_minutes: 30 },
+        },
+      });
+      assert.equal(bookTok.status, 201, JSON.stringify(bookTok.json));
+
+      const monday = nextFutureMondayUtc();
+      const slotStart = new Date(
+        Date.UTC(monday.getUTCFullYear(), monday.getUTCMonth(), monday.getUTCDate(), 16, 0, 0),
+      ).toISOString();
+
+      const mailBefore = liveMail.sent.length;
+      liveMail.setFailure(new Error('Resend transient outage'));
+      let bookingId;
+      try {
+        const res = await callApp(
+          liveApp,
+          'POST',
+          `/v1/public/bookings/${encodeURIComponent(bookTok.json.token)}`,
+          {
+            unauth: true,
+            body: {
+              guest_name: 'Solo Guest',
+              guest_email: 'solo@bookingonly.example',
+              slot_start_at: slotStart,
+              duration_minutes: 30,
+              timezone: 'America/New_York',
+            },
+          },
+        );
+        assert.equal(res.status, 201, JSON.stringify(res.json));
+        assert.equal(res.json.delivery_pending, true);
+        assert.deepEqual(res.json.pending_effects, ['mail_sent']);
+        bookingId = String(res.json.booking.id);
+      } finally {
+        liveMail.setFailure(null);
+      }
+
+      // crm_discover_active_orgs does NOT see booking-only orgs (zero config revisions/deals/mailboxes/cadences).
+      const activeOrgs = await appPool.query(`SELECT org_id FROM public.crm_discover_active_orgs(100)`);
+      assert.equal(
+        activeOrgs.rows.some((r) => r.org_id === bookingOnlyOrg),
+        false,
+        'booking-only org must not rely on crm_discover_active_orgs',
+      );
+
+      // Move next_attempt_at into the past so the retry row is immediately due for the server loop.
+      await withOrgWriteQuery(
+        appPool,
+        bookingOnlyOrg,
+        `UPDATE public.crm_buyer_effect_outbox
+         SET next_attempt_at = now() - interval '1 second'
+         WHERE effect_key = $1`,
+        [`booking_create:${bookingId}`],
+      );
+
+      const dueOrgs = await listDueBuyerEffectOrgs(appPool, 100);
+      assert.ok(
+        dueOrgs.includes(bookingOnlyOrg),
+        `listDueBuyerEffectOrgs should discover ${bookingOnlyOrg}; got ${JSON.stringify(dueOrgs)}`,
+      );
+
+      assert.equal(serverDrainDueBuyerEffectsAcrossOrgs, drainDueBuyerEffectsAcrossOrgs);
+      const drained = await serverDrainDueBuyerEffectsAcrossOrgs({
+        pool: appPool,
+        drainBuyerEffectOutbox,
+      });
+      assert.ok(drained.orgs.includes(bookingOnlyOrg));
+      assert.equal(drained.claimed, 1);
+      assert.equal(drained.completed, 1);
+      assert.equal(drained.retrying, 0);
+      assert.equal(liveMail.sent.length, mailBefore + 1);
+      assert.equal(liveMail.sent.at(-1).idempotencyKey, `booking_${bookingId}`);
+
+      const rowAfter = await withOrgReadQuery(
+        appPool,
+        bookingOnlyOrg,
+        `SELECT status, lease_id, next_attempt_at, step_receipts_json
+         FROM public.crm_buyer_effect_outbox
+         WHERE effect_key = $1`,
+        [`booking_create:${bookingId}`],
+      );
+      assert.equal(rowAfter.rows[0].status, 'completed');
+      assert.equal(rowAfter.rows[0].lease_id, null);
+      assert.equal(rowAfter.rows[0].next_attempt_at, null);
+      assert.ok(rowAfter.rows[0].step_receipts_json.mail_sent?.message_id);
+
+      const dueOrgsAfter = await listDueBuyerEffectOrgs(appPool, 100);
+      assert.equal(dueOrgsAfter.includes(bookingOnlyOrg), false);
+    });
+
+    it('P0-7 Blocker #2: claimByKey vs claimDue are strictly mutually exclusive and stale lease_id cannot mutate a re-leased row or execute subsequent steps', async () => {
+      const outboxRepo = new CrmBuyerEffectOutboxRepository(appPool);
+
+      // 1. Concurrent race: claimByKey vs claimDue on freshly enqueued due rows
+      for (let i = 0; i < 5; i += 1) {
+        const key = `quote_accept:race_${suffix}_${i}`;
+        await withOrgTx(appPool, ORG, (client) =>
+          enqueueBuyerEffectTx(client, {
+            orgId: ORG,
+            effectKey: key,
+            kind: 'quote_accepted',
+            payload: { race: i },
+          }),
+        );
+
+        const [byKey, dueRows] = await Promise.all([
+          outboxRepo.claimByKey(ORG, key, { leaseSeconds: 60 }),
+          outboxRepo.claimDue(ORG, { limit: 10, leaseSeconds: 60 }),
+        ]);
+        const dueMatch = dueRows.find((r) => r.effect_key === key) ?? null;
+        const winners = [byKey, dueMatch].filter(Boolean);
+        assert.equal(
+          winners.length,
+          1,
+          `Expected strictly 1 winner between claimByKey and claimDue on round ${i}, got ${winners.length}`,
+        );
+        const winner = winners[0];
+        assert.ok(winner.lease_id, 'Winning claim must carry a non-null lease_id UUID');
+
+        // Active lease cannot be stolen by claimByKey or claimDue (even with forceDue: true)
+        const stealByKey = await outboxRepo.claimByKey(ORG, key);
+        assert.equal(stealByKey, null);
+        const stealByDue = await outboxRepo.claimDue(ORG, { forceDue: true, limit: 10 });
+        assert.equal(stealByDue.some((r) => r.effect_key === key), false);
+
+        // Complete cleanly so subsequent rounds stay isolated
+        const done = await outboxRepo.markCompleted(ORG, key, winner.lease_id, {
+          test_done: { completed_at: new Date().toISOString() },
+        });
+        assert.equal(done?.status, 'completed');
+        assert.equal(done?.lease_id, null);
+      }
+
+      // 2. Direct lease_id fencing on recordStepReceipts, markCompleted, and markFailedAttempt
+      const fenceKey = `quote_accept:fence_${suffix}`;
+      await withOrgTx(appPool, ORG, (client) =>
+        enqueueBuyerEffectTx(client, {
+          orgId: ORG,
+          effectKey: fenceKey,
+          kind: 'quote_accepted',
+          payload: { fence: true },
+        }),
+      );
+      const worker1Claim = await outboxRepo.claimByKey(ORG, fenceKey, { leaseSeconds: 60 });
+      assert.ok(worker1Claim?.lease_id);
+      const lease1 = worker1Claim.lease_id;
+
+      // Simulate lease expiry so Worker 2 reclaims the row with a fresh lease_id
+      await withOrgWriteQuery(
+        appPool,
+        ORG,
+        `UPDATE public.crm_buyer_effect_outbox
+         SET next_attempt_at = now() - interval '1 second'
+         WHERE effect_key = $1`,
+        [fenceKey],
+      );
+      const worker2Rows = await outboxRepo.claimDue(ORG, { limit: 10, leaseSeconds: 60 });
+      const worker2Claim = worker2Rows.find((r) => r.effect_key === fenceKey);
+      assert.ok(worker2Claim?.lease_id);
+      const lease2 = worker2Claim.lease_id;
+      assert.notEqual(lease2, lease1);
+
+      // Worker 1's stale lease_id must NOT mutate step_receipts, status, or attempts
+      assert.equal(
+        await outboxRepo.recordStepReceipts(ORG, fenceKey, lease1, {
+          stale_step: { completed_at: new Date().toISOString() },
+        }),
+        null,
+      );
+      assert.equal(
+        await outboxRepo.markCompleted(ORG, fenceKey, lease1, {
+          stale_done: { completed_at: new Date().toISOString() },
+        }),
+        null,
+      );
+      assert.equal(
+        await outboxRepo.markFailedAttempt(ORG, fenceKey, lease1, {
+          error: 'stale error',
+          receiptsPatch: { stale_fail: { completed_at: new Date().toISOString() } },
+        }),
+        null,
+      );
+
+      const untouched = await outboxRepo.getByKey(ORG, fenceKey);
+      assert.equal(untouched?.status, 'pending');
+      assert.equal(untouched?.attempts, 0);
+      assert.equal(untouched?.lease_id, lease2);
+      assert.equal(untouched?.step_receipts_json.stale_step, undefined);
+      assert.equal(untouched?.step_receipts_json.stale_done, undefined);
+      assert.equal(untouched?.step_receipts_json.stale_fail, undefined);
+
+      // Worker 2's active lease_id succeeds and clears lease_id on completion
+      const completedBy2 = await outboxRepo.markCompleted(ORG, fenceKey, lease2, {
+        worker2_done: { completed_at: new Date().toISOString() },
+      });
+      assert.equal(completedBy2?.status, 'completed');
+      assert.equal(completedBy2?.lease_id, null);
+      assert.ok(completedBy2?.step_receipts_json.worker2_done);
+
+      // 3. Dispatcher aborts immediately on mid-flight lease loss without executing subsequent steps
+      const abortKey = `quote_accept:abort_${suffix}`;
+      await withOrgTx(appPool, ORG, (client) =>
+        enqueueBuyerEffectTx(client, {
+          orgId: ORG,
+          effectKey: abortKey,
+          kind: 'quote_accepted',
+          payload: {
+            quote: {
+              id: '00000000-0000-4000-8000-000000000001',
+              version_num: 1,
+              title: 'Lease Abort Quote',
+              total_cents: 100_000,
+              currency: 'USD',
+              signed_at: new Date().toISOString(),
+            },
+            dealId: '00000000-0000-4000-8000-000000000002',
+            deal: null,
+            company: null,
+            line_items: [],
+            signers: [],
+            signer: { signer_name: 'Maya Lin', signer_email: 'maya@northwindfreight.example' },
+            dealTransitionedToWon: true,
+            wonStageSlug: 'closed_won',
+          },
+        }),
+      );
+
+      let emittedAfterLoss = 0;
+      let notifiedAfterLoss = 0;
+      let stolenLeaseId = null;
+      const slowDispatcher = createBuyerEffectDispatcher({
+        outbox: outboxRepo,
+        phase2: new CrmPhase2Repository(appPool, repo),
+        oauthBroker: { createExternalCalendarEvent: async () => null },
+        mailFrom: 'quotes@r2.example',
+        mailTransport: {
+          provider: 'resend',
+          async send() {
+            // While mail send is in-flight, lease expires and another worker reclaims the row.
+            await withOrgWriteQuery(
+              appPool,
+              ORG,
+              `UPDATE public.crm_buyer_effect_outbox
+               SET next_attempt_at = now() - interval '1 second'
+               WHERE effect_key = $1`,
+              [abortKey],
+            );
+            const reclaimed = await outboxRepo.claimDue(ORG, { limit: 10, leaseSeconds: 60 });
+            stolenLeaseId = reclaimed.find((r) => r.effect_key === abortKey)?.lease_id ?? null;
+            return { provider: 'resend', messageId: 'msg_slow_worker1', replyTo: null };
+          },
+        },
+        events: {
+          async emit() {
+            emittedAfterLoss += 1;
+            return {};
+          },
+        },
+        notifyOwner: async () => {
+          notifiedAfterLoss += 1;
+          return { id: 'notif_should_not_run' };
+        },
+      });
+
+      const slowOutcome = await slowDispatcher.dispatchByKey(ORG, abortKey);
+      assert.ok(stolenLeaseId, 'Test setup should have reclaimed the row under a fresh lease');
+      assert.equal(slowOutcome.deliveryPending, true);
+      assert.equal(emittedAfterLoss, 0, 'Worker 1 must NOT emit events after losing its lease');
+      assert.equal(notifiedAfterLoss, 0, 'Worker 1 must NOT notify owner after losing its lease');
+
+      const rowAfterAbort = await outboxRepo.getByKey(ORG, abortKey);
+      assert.equal(rowAfterAbort?.lease_id, stolenLeaseId);
+      assert.equal(rowAfterAbort?.status, 'pending');
+      assert.equal(rowAfterAbort?.step_receipts_json.mail_sent, undefined);
+      assert.equal(rowAfterAbort?.step_receipts_json.event_emitted, undefined);
+
+      // Clean up the reclaimed row so it does not linger in the test DB
+      await outboxRepo.markCompleted(ORG, abortKey, stolenLeaseId);
+    });
+
+    it('P0-9 Blocker #3: POST /v1/quotes/:id/decide and /issue reject expired/accepted/superseded quotes with 409 BEFORE ledger.propose() and markQuotePendingApproval guards terminal states', async () => {
+      const proposeCalls = [];
+      let ledgerMode = 'pending_approval';
+      let ledgerSeq = 0;
+      const trackingLedger = {
+        async propose(req) {
+          proposeCalls.push(req);
+          const actionId = `act_track_${++ledgerSeq}`;
+          if (ledgerMode === 'pending_approval') {
+            return {
+              status: 'pending_approval',
+              actionId,
+              approvalUrl: `https://ledger.r2.example/approve/${actionId}`,
+            };
+          }
+          return { status: 'approved', actionId, warrantToken: `war_v1.track_${ledgerSeq}` };
+        },
+        async verifyWarrant(token) {
+          return { valid: true, actionId: 'act_track_verified', warrantToken: token };
+        },
+        async complete(actionId, _token, outcome) {
+          return { receiptId: `rcpt_${actionId}`, status: outcome };
+        },
+      };
+
+      const trackedEvents = new FixtureEvents();
+      const trackedMail = createToggleMailTransport('resend');
+      const trackedApp = createCrmApp({
+        repo,
+        mail: trackedMail,
+        events: trackedEvents,
+        ledger: trackingLedger,
+        mailFrom: 'quotes@r2.example',
+        replyToDomain: 'inbound.r2.example',
+        replySigningSecret: 'r2_reply_secret_32_bytes_minimum_value',
+        portalSigningSecret: 'r2_portal_secret_32_bytes_minimum_value',
+        portalsBaseUrl: PORTALS_BASE,
+        publicBaseUrl: PUBLIC_API_BASE,
+        auth: { standaloneToken: TOKEN, defaultOrgId: ORG },
+      }).app;
+
+      // Local-ledger standalone app (no external cfg.ledger -> exercises localLedger.propose in /issue)
+      const localLedgerEvents = new FixtureEvents();
+      const localLedgerApp = createCrmApp({
+        repo,
+        mail: createToggleMailTransport('resend'),
+        events: localLedgerEvents,
+        mailFrom: 'quotes@r2.example',
+        replyToDomain: 'inbound.r2.example',
+        replySigningSecret: 'r2_reply_secret_32_bytes_minimum_value',
+        portalSigningSecret: 'r2_portal_secret_32_bytes_minimum_value',
+        portalsBaseUrl: PORTALS_BASE,
+        publicBaseUrl: PUBLIC_API_BASE,
+        auth: { standaloneToken: TOKEN, defaultOrgId: ORG },
+      }).app;
+
+      const dealRes = await callApp(trackedApp, 'POST', '/v1/objects/deal/records', {
+        body: {
+          title: 'Terminal Guard Blocker 3 Deal',
+          stage_slug: 'proposal',
+          amount_cents: 600_000,
+          currency: 'USD',
+          company_id: companyId,
+          primary_person_id: personId,
+        },
+      });
+      assert.equal(dealRes.status, 201);
+      const dealId = dealRes.json.record.id;
+
+      // 1. Expired quote (expires_at in 2020, status still 'draft' AND then explicitly 'expired')
+      const expiredQ = await callApp(trackedApp, 'POST', `/v1/deals/${dealId}/quotes`, {
+        body: {
+          title: 'Past Expiry Quote',
+          recipient_email: 'maya@northwindfreight.example',
+          currency: 'USD',
+          expires_at: '2020-01-01T00:00:00.000Z',
+          line_items: [{ name: 'Expired Plan', quantity: 1, unit_price_cents: 600_000 }],
+        },
+      });
+      assert.equal(expiredQ.status, 201);
+      const expiredQuoteId = expiredQ.json.quote.id;
+
+      // 2. Superseded quote (declined via /decide)
+      const supersededQ = await callApp(trackedApp, 'POST', `/v1/deals/${dealId}/quotes`, {
+        body: {
+          title: 'Superseded Quote',
+          recipient_email: 'maya@northwindfreight.example',
+          currency: 'USD',
+          line_items: [{ name: 'Superseded Plan', quantity: 1, unit_price_cents: 600_000 }],
+        },
+      });
+      assert.equal(supersededQ.status, 201);
+      const supersededQuoteId = supersededQ.json.quote.id;
+      const declineRes = await callApp(trackedApp, 'POST', `/v1/quotes/${supersededQuoteId}/decide`, {
+        body: { decision: 'decline', reason_code: 'wrong_judgment' },
+      });
+      assert.equal(declineRes.status, 200);
+      assert.equal(declineRes.json.status, 'superseded');
+
+      // 3. Accepted quote (accepted via public room)
+      const acceptedQ = await callApp(trackedApp, 'POST', `/v1/deals/${dealId}/quotes`, {
+        body: {
+          title: 'Accepted Quote',
+          recipient_email: 'maya@northwindfreight.example',
+          currency: 'USD',
+          line_items: [{ name: 'Accepted Plan', quantity: 1, unit_price_cents: 600_000 }],
+        },
+      });
+      assert.equal(acceptedQ.status, 201);
+      const acceptedQuoteId = acceptedQ.json.quote.id;
+      const accTok = await callApp(trackedApp, 'POST', '/v1/portals/tokens', {
+        body: { kind: 'quote_room', target_object_slug: 'quote', target_record_id: acceptedQuoteId },
+      });
+      assert.equal(accTok.status, 201);
+      const accRes = await callApp(
+        trackedApp,
+        'POST',
+        `/v1/public/quotes/${encodeURIComponent(accTok.json.token)}/accept`,
+        {
+          unauth: true,
+          body: { signer_name: 'Maya Lin', signer_email: 'maya@northwindfreight.example', mark_deal_won: false },
+        },
+      );
+      assert.equal(accRes.status, 200);
+
+      const cases = [
+        { quoteId: expiredQuoteId, expectedStatus: 'draft', expectedCode: 'QUOTE_EXPIRED' },
+        { quoteId: supersededQuoteId, expectedStatus: 'superseded', expectedCode: 'QUOTE_NOT_ISSUABLE' },
+        { quoteId: acceptedQuoteId, expectedStatus: 'accepted', expectedCode: 'QUOTE_NOT_ISSUABLE' },
+      ];
+
+      const warrantsBefore = await withOrgReadQuery(
+        appPool,
+        ORG,
+        `SELECT count(*)::int AS cnt FROM public.crm_local_warrants`,
+      );
+
+      for (const mode of ['pending_approval', 'approved']) {
+        ledgerMode = mode;
+        for (const tc of cases) {
+          const decideRes = await callApp(trackedApp, 'POST', `/v1/quotes/${tc.quoteId}/decide`, {
+            body: { decision: 'approve', recipient_email: 'maya@northwindfreight.example' },
+          });
+          assert.equal(decideRes.status, 409, `${mode}/${tc.quoteId}: ${JSON.stringify(decideRes.json)}`);
+          assert.equal(decideRes.json.error.code, tc.expectedCode);
+
+          const issueExternalRes = await callApp(trackedApp, 'POST', `/v1/quotes/${tc.quoteId}/issue`, {
+            body: { recipient_email: 'maya@northwindfreight.example' },
+          });
+          assert.equal(issueExternalRes.status, 409, `issue(ext)/${tc.quoteId}: ${JSON.stringify(issueExternalRes.json)}`);
+          assert.equal(issueExternalRes.json.error.code, tc.expectedCode);
+
+          const issueLocalRes = await callApp(localLedgerApp, 'POST', `/v1/quotes/${tc.quoteId}/issue`, {
+            body: { recipient_email: 'maya@northwindfreight.example' },
+          });
+          assert.equal(issueLocalRes.status, 409, `issue(local)/${tc.quoteId}: ${JSON.stringify(issueLocalRes.json)}`);
+          assert.equal(issueLocalRes.json.error.code, tc.expectedCode);
+
+          const dbStatus = await withOrgReadQuery(
+            appPool,
+            ORG,
+            `SELECT status FROM public.crm_quotes WHERE id = $1::uuid`,
+            [tc.quoteId],
+          );
+          assert.equal(
+            dbStatus.rows[0].status,
+            tc.expectedStatus,
+            `Quote ${tc.quoteId} status must remain '${tc.expectedStatus}'`,
+          );
+        }
+      }
+
+      assert.equal(proposeCalls.length, 0, 'Zero spurious Ledger proposals may be created for unissuable quotes');
+      assert.equal(
+        trackedEvents.emitted.filter((e) => e.event.event_name === 'crm_approval_requested').length,
+        0,
+      );
+      const warrantsAfter = await withOrgReadQuery(
+        appPool,
+        ORG,
+        `SELECT count(*)::int AS cnt FROM public.crm_local_warrants`,
+      );
+      assert.equal(
+        warrantsAfter.rows[0].cnt,
+        warrantsBefore.rows[0].cnt,
+        'Zero spurious local warrants may be inserted by /issue for unissuable quotes',
+      );
+
+      // Direct repository guard: markQuotePendingApproval rejects accepted, expired, and superseded quotes
+      await withOrgWriteQuery(
+        appPool,
+        ORG,
+        `UPDATE public.crm_quotes SET status = 'expired' WHERE id = $1::uuid`,
+        [expiredQuoteId],
+      );
+      const actorCtx = {
+        orgId: ORG,
+        actorId: 'alice_admin',
+        actorKind: 'user',
+        sourceKind: 'api',
+        role: 'admin',
+      };
+      for (const [qid, expectedStatus] of [
+        [expiredQuoteId, 'expired'],
+        [supersededQuoteId, 'superseded'],
+        [acceptedQuoteId, 'accepted'],
+      ]) {
+        await assert.rejects(
+          () =>
+            repo.markQuotePendingApproval(actorCtx, qid, {
+              ledgerActionId: `act_terminal_${expectedStatus}`,
+            }),
+          (err) => err instanceof CrmDomainError && err.status === 409 && err.code === 'QUOTE_TERMINAL_STATE',
+        );
+        const dbRow = await withOrgReadQuery(
+          appPool,
+          ORG,
+          `SELECT status FROM public.crm_quotes WHERE id = $1::uuid`,
+          [qid],
+        );
+        assert.equal(dbRow.rows[0].status, expectedStatus);
+      }
+
+      await trackedEvents.settleHooks().catch(() => {});
+      await localLedgerEvents.settleHooks().catch(() => {});
+    });
+
+    it('Moderate finding: superseded multi-signer quote acceptance returns 409 QUOTE_NOT_ACCEPTABLE without mutating crm_quote_signers', async () => {
+      const dealRes = await callApp(liveApp, 'POST', '/v1/objects/deal/records', {
+        body: {
+          title: 'Multi-Signer Superseded Deal',
+          stage_slug: 'proposal',
+          amount_cents: 900_000,
+          currency: 'USD',
+          company_id: companyId,
+          primary_person_id: personId,
+        },
+      });
+      assert.equal(dealRes.status, 201);
+      const dealId = dealRes.json.record.id;
+
+      const quoteRes = await callApp(liveApp, 'POST', `/v1/deals/${dealId}/quotes`, {
+        body: {
+          title: 'Multi-Signer Quote v1',
+          recipient_email: 'maya@northwindfreight.example',
+          currency: 'USD',
+          line_items: [{ name: 'Enterprise Suite', quantity: 1, unit_price_cents: 900_000 }],
+        },
+      });
+      assert.equal(quoteRes.status, 201);
+      const quoteId = quoteRes.json.quote.id;
+
+      const signersRes = await callApp(liveApp, 'PUT', `/v1/quotes/${quoteId}/signers`, {
+        body: {
+          signers: [
+            {
+              signer_role: 'business',
+              signer_name: 'Maya Lin',
+              signer_email: 'maya@northwindfreight.example',
+              signing_order: 1,
+            },
+            {
+              signer_role: 'legal',
+              signer_name: 'Devon Counsel',
+              signer_email: 'legal@northwindfreight.example',
+              signing_order: 2,
+            },
+          ],
+        },
+      });
+      assert.equal(signersRes.status, 200, JSON.stringify(signersRes.json));
+
+      const tokRes = await callApp(liveApp, 'POST', '/v1/portals/tokens', {
+        body: { kind: 'quote_room', target_object_slug: 'quote', target_record_id: quoteId },
+      });
+      assert.equal(tokRes.status, 201);
+
+      // Supersede the quote
+      const declineRes = await callApp(liveApp, 'POST', `/v1/quotes/${quoteId}/decide`, {
+        body: { decision: 'decline', reason_code: 'superseded_by_new_version' },
+      });
+      assert.equal(declineRes.status, 200);
+      assert.equal(declineRes.json.status, 'superseded');
+
+      // First signer tries to accept -> MUST get 409 QUOTE_NOT_ACCEPTABLE and signers MUST remain untouched
+      const acceptRes = await callApp(
+        liveApp,
+        'POST',
+        `/v1/public/quotes/${encodeURIComponent(tokRes.json.token)}/accept`,
+        {
+          unauth: true,
+          body: {
+            signer_name: 'Maya Lin',
+            signer_email: 'maya@northwindfreight.example',
+            po_number: 'PO-SHOULD-NOT-SAVE',
+          },
+        },
+      );
+      assert.equal(acceptRes.status, 409, JSON.stringify(acceptRes.json));
+      assert.equal(acceptRes.json.error.code, 'QUOTE_NOT_ACCEPTABLE');
+
+      const signersDb = await withOrgReadQuery(
+        appPool,
+        ORG,
+        `SELECT signer_email, status, signed_at, po_number
+         FROM public.crm_quote_signers
+         WHERE quote_id = $1::uuid
+         ORDER BY signing_order ASC`,
+        [quoteId],
+      );
+      assert.equal(signersDb.rows.length, 2);
+      for (const s of signersDb.rows) {
+        assert.equal(s.status, 'pending');
+        assert.equal(s.signed_at, null);
+        assert.equal(s.po_number, null);
+      }
     });
   },
 );

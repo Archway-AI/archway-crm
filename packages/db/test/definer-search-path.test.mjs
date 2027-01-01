@@ -110,6 +110,7 @@ describe('PostgreSQL SECURITY DEFINER search_path & TEMP hardening SQL invariant
     assert.match(setupRoleSql, /has_database_privilege\(app_role, current_database\(\), 'TEMP'\)/);
     assert.match(setupRoleSql, /REVOKE ALL ON FUNCTION public\.crm_discover_active_orgs\(integer\) FROM PUBLIC/);
     assert.match(setupRoleSql, /REVOKE ALL ON FUNCTION public\.crm_connections_due_orgs\(text\) FROM PUBLIC/);
+    assert.match(setupRoleSql, /REVOKE ALL ON FUNCTION public\.crm_buyer_effect_due_orgs\(integer\) FROM PUBLIC/);
   });
 
   it('requires every SECURITY DEFINER function in migrations after 0020 to pin pg_catalog, pg_temp', () => {
@@ -189,7 +190,11 @@ describe('PostgreSQL SECURITY DEFINER search_path & TEMP hardening on live Postg
       [scratch],
     );
 
-    const expectedDefiners = ['crm_connections_due_orgs(text)', 'crm_discover_active_orgs(integer)'];
+    const expectedDefiners = [
+      'crm_buyer_effect_due_orgs(integer)',
+      'crm_connections_due_orgs(text)',
+      'crm_discover_active_orgs(integer)',
+    ];
     const definers = res.rows.filter((r) => r.prosecdef).map((r) => r.sig).sort();
     assert.deepEqual(definers, expectedDefiners);
 

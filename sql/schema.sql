@@ -54,6 +54,23 @@ $$;
 COMMENT ON FUNCTION public.archway_org_id() IS 'Returns the transaction-local Archway CRM org_id GUC or NULL (fail-closed) for PG18 InitPlan RLS policies.';
 
 --
+-- Name: crm_buyer_effect_due_orgs(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.crm_buyer_effect_due_orgs(max_orgs integer DEFAULT 100) RETURNS TABLE(org_id text)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+  SELECT o.org_id
+  FROM public.crm_buyer_effect_outbox o
+  WHERE o.status IN ('pending', 'retrying')
+    AND o.next_attempt_at <= now()
+  GROUP BY o.org_id
+  ORDER BY min(o.next_attempt_at), o.org_id
+  LIMIT GREATEST(1, LEAST(COALESCE(max_orgs, 100), 1000))
+$$;
+
+--
 -- Name: crm_connections_due_orgs(text); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -561,12 +578,14 @@ CREATE TABLE public.crm_buyer_effect_outbox (
     step_receipts_json jsonb DEFAULT '{}'::jsonb NOT NULL,
     status text DEFAULT 'pending'::text NOT NULL,
     attempts integer DEFAULT 0 NOT NULL,
+    lease_id uuid,
     next_attempt_at timestamp with time zone DEFAULT now(),
     last_error text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT crm_buyer_effect_outbox_attempts_check CHECK ((attempts >= 0)),
     CONSTRAINT crm_buyer_effect_outbox_check CHECK (((next_attempt_at IS NULL) = (status = ANY (ARRAY['completed'::text, 'dead_letter'::text])))),
+    CONSTRAINT crm_buyer_effect_outbox_check1 CHECK (((lease_id IS NULL) OR (status = ANY (ARRAY['pending'::text, 'retrying'::text])))),
     CONSTRAINT crm_buyer_effect_outbox_effect_key_check CHECK (((length(effect_key) >= 1) AND (length(effect_key) <= 200))),
     CONSTRAINT crm_buyer_effect_outbox_kind_check CHECK ((kind = ANY (ARRAY['quote_accepted'::text, 'booking_created'::text]))),
     CONSTRAINT crm_buyer_effect_outbox_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
@@ -4451,6 +4470,12 @@ CREATE INDEX crm_bulk_jobs_org_created_idx ON public.crm_bulk_jobs USING btree (
 --
 
 CREATE INDEX crm_buyer_effect_outbox_due_idx ON public.crm_buyer_effect_outbox USING btree (org_id, next_attempt_at) WHERE (next_attempt_at IS NOT NULL);
+
+--
+-- Name: crm_buyer_effect_outbox_due_orgs_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_buyer_effect_outbox_due_orgs_idx ON public.crm_buyer_effect_outbox USING btree (next_attempt_at, org_id) WHERE ((status = ANY (ARRAY['pending'::text, 'retrying'::text])) AND (next_attempt_at IS NOT NULL));
 
 --
 -- Name: crm_cadence_runs_due_idx; Type: INDEX; Schema: public; Owner: -

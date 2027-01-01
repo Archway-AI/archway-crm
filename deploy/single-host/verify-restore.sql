@@ -105,9 +105,10 @@ BEGIN
   END IF;
   IF (SELECT count(*) FROM pg_proc WHERE oid IN (
        to_regprocedure('public.crm_discover_active_orgs(integer)'),
-       to_regprocedure('public.crm_connections_due_orgs(text)'))
+       to_regprocedure('public.crm_connections_due_orgs(text)'),
+       to_regprocedure('public.crm_buyer_effect_due_orgs(integer)'))
        AND prosecdef AND has_function_privilege(app, oid, 'EXECUTE')
-       AND NOT has_function_privilege(backup, oid, 'EXECUTE')) <> 2 THEN
+       AND NOT has_function_privilege(backup, oid, 'EXECUTE')) <> 3 THEN
     failures := failures || ARRAY['worker function grants'];
   END IF;
 
@@ -118,7 +119,8 @@ BEGIN
       ('public.crm_discover_active_orgs(integer)', 'public.crm_deals'),
       ('public.crm_discover_active_orgs(integer)', 'public.crm_mailboxes'),
       ('public.crm_discover_active_orgs(integer)', 'public.crm_cadence_runs'),
-      ('public.crm_connections_due_orgs(text)', 'public.crm_connections_outbox')
+      ('public.crm_connections_due_orgs(text)', 'public.crm_connections_outbox'),
+      ('public.crm_buyer_effect_due_orgs(integer)', 'public.crm_buyer_effect_outbox')
     ) AS dependency(signature, source_table)
     LEFT JOIN pg_proc p ON p.oid = to_regprocedure(dependency.signature)
     LEFT JOIN pg_roles r ON r.oid = p.proowner

@@ -4281,6 +4281,24 @@
       ],
       "prosecdef": false
     },
+    "public.crm_buyer_effect_due_orgs(integer)": {
+      "kind": "f",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "@creator", "EXECUTE", false],
+        ["@creator", "crm_app", "EXECUTE", false]
+      ],
+      "public": [],
+      "prokind": "f",
+      "implicit": false,
+      "effective": [
+        "EXECUTE"
+      ],
+      "proconfig": [
+        "search_path=pg_catalog, pg_temp"
+      ],
+      "prosecdef": true
+    },
     "public.crm_connections_due_orgs(text)": {
       "kind": "f",
       "owner": "@creator",
