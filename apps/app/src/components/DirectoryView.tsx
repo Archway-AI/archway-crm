@@ -760,6 +760,31 @@ export function buildDirectoryExportRequest(opts: {
 
 type DirectoryProps = Omit<React.ComponentProps<typeof Directory>, 'onDenied' | 'onDraftRemoved'>;
 
+export function classifyBulkBuyerRoomOutcome(input: {
+  ok: boolean;
+  portalUrl?: unknown;
+  errorCode?: unknown;
+  errorMessage?: unknown;
+}): { url: string | null; reason?: string } {
+  if (input.ok && typeof input.portalUrl === 'string' && URL.canParse(input.portalUrl)) {
+    const parsed = new URL(input.portalUrl);
+    if (parsed.protocol === 'https:') {
+      return { url: parsed.href };
+    }
+  }
+  const code = typeof input.errorCode === 'string' ? input.errorCode : '';
+  if (code === 'QUOTE_REQUIRED_FOR_BUYER_ROOM') {
+    return { url: null, reason: 'Needs a draft quote first (skipped — deal unchanged).' };
+  }
+  if (code === 'DEAL_ALREADY_CLOSED') {
+    return { url: null, reason: 'Deal is already closed (skipped).' };
+  }
+  if (typeof input.errorMessage === 'string' && input.errorMessage.trim()) {
+    return { url: null, reason: input.errorMessage.trim() };
+  }
+  return { url: null, reason: 'Could not create. Check the record before trying again.' };
+}
+
 export function DirectoryView(props: DirectoryProps) {
   const object = props.objects.find(item => item.slug === props.activeSlug);
   const fields = Array.isArray(object?.fields) ? object.fields.map(field => field.slug).sort() : [];
@@ -995,7 +1020,7 @@ function Directory({
     entries: Array<{id: string; title: string; company?: string; detail?: string}>;
     submit?: () => Promise<void>;
   } | null>(null);
-  const [bulkRooms, setBulkRooms] = useState<Array<{id: string; title: string; url: string | null}>>([]);
+  const [bulkRooms, setBulkRooms] = useState<Array<{id: string; title: string; url: string | null; reason?: string}>>([]);
   const selectedListSlug = params.get('list') ?? '';
 
   const [cadenceName, setCadenceName] = useState('');
@@ -2995,8 +3020,17 @@ function Directory({
     setBulkNotice(null);
     setBulkRooms([]);
     const results: typeof bulkRooms = [];
+    const rowById = new Map(selectedRows.map((row) => [String(row.id), row]));
     try {
       for (const {id, title} of previewSelectedRows(5)) {
+        const row = rowById.get(id);
+        if (activeSlug === 'deal') {
+          const dealStatus = String(row?.status ?? 'open').toLowerCase();
+          if (dealStatus === 'won' || dealStatus === 'lost') {
+            results.push({ id, title, url: null, reason: 'Deal is already closed (skipped).' });
+            continue;
+          }
+        }
         const res = await write('/api/crm/abm/rooms', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -3006,10 +3040,18 @@ function Directory({
             welcome_note: `Prepared directly for ${title}. Review pricing, milestones, and next steps below.`,
           }),
         }).catch(() => null);
-        const json = await saveReply(res);
-        const address = typeof json?.portal_url === 'string' && URL.canParse(json.portal_url) ? new URL(json.portal_url) : null;
-        const url = address?.protocol === 'https:' ? address.href : null;
-        results.push({id, title, url});
+        const json = (await res?.json().catch(() => null)) as {
+          ok?: boolean;
+          portal_url?: unknown;
+          error?: { code?: unknown; message?: unknown };
+        } | null;
+        const outcome = classifyBulkBuyerRoomOutcome({
+          ok: Boolean(res?.ok && json?.ok),
+          portalUrl: json?.portal_url,
+          errorCode: json?.error?.code,
+          errorMessage: json?.error?.message,
+        });
+        results.push({ id, title, url: outcome.url, reason: outcome.reason });
       }
       setBulkRooms(results);
       setSelectedIds([]);
@@ -4578,15 +4620,15 @@ function Directory({
           </SidePanel>}
           {bulkRooms.length > 0 && <SidePanel title="Create buyer room links" onClose={() => setBulkRooms([])}
             footer={<div className="crm-panel-buttons">
-              {bulkRooms[0]?.url && <a className="crm-btn" href={bulkRooms[0].url} target="_blank" rel="noreferrer">Open first room</a>}
+              {bulkRooms.find((r) => r.url)?.url && <a className="crm-btn" href={bulkRooms.find((r) => r.url)!.url!} target="_blank" rel="noreferrer">Open first room</a>}
               <Button variant="secondary" onClick={() => setBulkRooms([])}>Done</Button>
             </div>}>
             {recovery}
             <Notice title="Anyone with a link can open the room.">Share each link only with the intended buyer.</Notice>
-            <p>CRM uses up to the first 5 selected {activeSlug === 'company' ? 'companies' : 'deals'}.</p>
+            <p>CRM issues links for up to the first 5 selected {activeSlug === 'company' ? 'companies' : 'deals'} with an eligible open quote. Records without a draft quote are skipped without modifying deal values.</p>
             <div className="crm-work-table"><table className="crm-table" aria-label="Room results" style={{overflowWrap:'anywhere'}}>
               <thead><tr><th scope="col">{activeSlug === 'company' ? 'Company' : 'Deal'}</th><th scope="col">Result</th></tr></thead>
-              <tbody>{bulkRooms.map(({id, title, url}) => <tr key={id}>
+              <tbody>{bulkRooms.map(({id, title, url, reason}) => <tr key={id}>
                 <td>{title}</td>
                 <td style={{width:'55%'}}>{url ? (
                   <span className="crm-panel-buttons">
@@ -4595,7 +4637,7 @@ function Directory({
                       .catch(() => setBulkNotice(`Could not copy the link for ${title}. You can still open it.`))}>Copy link</Button>
                     <a className="crm-btn crm-btn-sm" href={url} target="_blank" rel="noreferrer">Open</a>
                   </span>
-                ) : <span className="crm-result-error">Could not create. Check the record before trying again.</span>}</td>
+                ) : <span className="crm-result-error">{reason ?? 'Could not create. Check the record before trying again.'}</span>}</td>
               </tr>)}</tbody>
             </table></div>
             <p className="crm-help">Share a room only with the people who need it.</p>
@@ -4684,7 +4726,7 @@ function Directory({
                 {(activeSlug === 'company' || activeSlug === 'deal') && (
                   <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy || !selectedRows.length} onClick={() => setBulkReview({
                     title: 'Create buyer room links?',
-                    description: 'Create rooms for up to five selected records. Anyone with a working link can open its room.',
+                    description: 'Create rooms for up to five selected records with an existing open quote. Records without a quote or already closed are skipped without changing deal values.',
                     confirm: 'Create links',
                     entries: previewSelectedRows(5),
                     submit: runBulkCreateAbmRooms,

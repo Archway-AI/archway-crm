@@ -174,13 +174,16 @@ export const batchUpsertRequestSchema = z.object({
   records: z.array(z.record(z.unknown())).min(1).max(100),
 }).strict();
 
+export const billingFrequencySchema = z.enum(['one_time', 'monthly', 'annual']);
+
 export const quoteLineItemInputSchema = z.object({
   name: z.string().min(1).max(256),
   sku: z.string().max(128).optional(),
   quantity: z.number().int().min(1),
   unit_price_cents: z.number().int().min(0),
   discount_bps: z.number().int().min(0).max(10000).default(0),
-  billing_interval: z.enum(['one_time', 'monthly', 'annual']).default('one_time'),
+  billing_interval: billingFrequencySchema.optional(),
+  billing_frequency: billingFrequencySchema.optional(),
   commerce_variant_id: z.string().max(128).optional(),
   selling_plan_id: z.string().max(128).optional(),
 }).strict();
@@ -607,9 +610,17 @@ export const publicPricingEstimatorSubmitSchema = z.object({
 export const createAbmRoomRequestSchema = z.object({
   company_id: z.string().uuid().optional(),
   deal_id: z.string().uuid().optional(),
+  quote_id: z.string().uuid().optional(),
   headline: z.string().trim().max(180).optional(),
   welcome_note: z.string().trim().max(1500).optional(),
-  package_preset: z.enum(['saas_growth', 'agency_retainer', 'custom_quote']).default('saas_growth'),
+  package_preset: z.enum(['saas_growth', 'agency_retainer', 'custom_quote']).optional(),
+  create_draft_quote: z.boolean().default(false),
+  quote_title: z.string().trim().min(1).max(256).optional(),
+  currency: currencySchema.optional(),
+  line_items: z.array(quoteLineItemInputSchema).min(1).optional(),
+  sync_to_deal: z.boolean().default(false),
+  confirm_overwrite_deal_value: z.boolean().default(false),
+  allow_closed_deal_revision: z.boolean().default(false),
   booking_url: z
     .string()
     .trim()

@@ -1,4 +1,5 @@
 ---
+import { formatBillingFrequencyLabel } from '@archwayai/crm-contracts';
 import { buyerError } from '../../lib/buyer-errors';
 import { sampleBrand } from '../../lib/portal-client';
 import PortalLayout from '../../layouts/PortalLayout.astro';
@@ -208,19 +209,38 @@ if (form) {
       errorMsg = 'The proposal may already exist. Check with the team before requesting another one.';
     }
   } else if (payload.first_name && payload.email) {
+    let incompatiblePkg: string | null = null;
+    const discountBps = billingCycle === 'annual' ? estimator.annual_discount_pct * 100 : 0;
     const demoTotal = selections.reduce((sum, sel) => {
       const pkg = estimator.packages.find((p) => p.id === sel.package_id);
       if (!pkg) return sum;
-      if (pkg.billing_interval === 'one_time' || pkg.billing_interval === 'annual') return sum + pkg.unit_price_cents * sel.quantity;
-      const mult = billingCycle === 'annual' ? 12 * (1 - estimator.annual_discount_pct / 100) : 1;
-      return sum + Math.round(pkg.unit_price_cents * sel.quantity * mult);
+      if (pkg.billing_interval === 'one_time') return sum + pkg.unit_price_cents * sel.quantity;
+      if (pkg.billing_interval === 'annual') {
+        if (billingCycle === 'monthly') {
+          if (pkg.unit_price_cents % 12 !== 0) {
+            incompatiblePkg = pkg.name;
+            return sum;
+          }
+          return sum + (pkg.unit_price_cents / 12) * sel.quantity;
+        }
+        return sum + pkg.unit_price_cents * sel.quantity;
+      }
+      if (billingCycle === 'annual') {
+        const annualSub = pkg.unit_price_cents * 12 * sel.quantity;
+        return sum + Math.floor((annualSub * (10000 - discountBps) + 5000) / 10000);
+      }
+      return sum + pkg.unit_price_cents * sel.quantity;
     }, 0);
-    submitted = {
-      quoteRoomUrl: embed ? '/q/demo?embed=1' : '/q/demo',
-      bookingUrl: embed ? '/book/demo?embed=1' : '/book/demo',
-      totalCents: demoTotal,
-      assignedOwner: 'alice',
-    };
+    if (incompatiblePkg) {
+      errorMsg = `Package "${incompatiblePkg}" is billed annually and cannot be converted evenly to monthly billing. Select annual billing.`;
+    } else {
+      submitted = {
+        quoteRoomUrl: embed ? '/q/demo?embed=1' : '/q/demo',
+        bookingUrl: embed ? '/book/demo?embed=1' : '/book/demo',
+        totalCents: demoTotal,
+        assignedOwner: 'alice',
+      };
+    }
   } else {
     errorMsg = 'First name and work email are required.';
   }
@@ -317,8 +337,11 @@ const discountPct = estimator.annual_discount_pct;
                 </span>
               </label>
               <span class="package-price">
-                {formatMoney(pkg.unit_price_cents)}
-                {pkg.billing_interval === 'monthly' ? ' a month' : pkg.billing_interval === 'annual' ? ' a year' : ' once'}
+                {formatMoney(pkg.unit_price_cents)}{' '}
+                {formatBillingFrequencyLabel(pkg.billing_interval, 'short')}
+                <small style="display: block; color: var(--muted); font-size: 0.75rem;">
+                  {formatBillingFrequencyLabel(pkg.billing_interval, 'title')}
+                </small>
               </span>
               <div>
                 <input
@@ -337,15 +360,16 @@ const discountPct = estimator.annual_discount_pct;
         <div id="estimator-summary" aria-live="polite">
           <div>
             <div style="font-size: 0.8125rem; color: var(--muted);">
-              Estimate
+              Due initially
             </div>
             <div id="est-total" style="font-size: 1.5rem; font-weight: 600; color: var(--ink);">
               —
             </div>
+            <div id="est-compat-warn" role="alert" style="font-size: 0.8125rem; color: var(--err, #b91c1c); margin-top: 0.25rem;" hidden></div>
           </div>
           <div style="text-align: right; font-size: 0.8125rem; color: var(--muted);">
-            <div id="est-onetime">One time —</div>
-            <div id="est-recurring">Monthly —</div>
+            <div id="est-onetime">One-time —</div>
+            <div id="est-recurring">Recurring —</div>
           </div>
           </div>
         </div>
@@ -418,15 +442,19 @@ const discountPct = estimator.annual_discount_pct;
       var totalEl = document.getElementById('est-total');
       var recEl = document.getElementById('est-recurring');
       var oneEl = document.getElementById('est-onetime');
+      var warnEl = document.getElementById('est-compat-warn');
+      var submitBtn = form.querySelector('button[type="submit"]');
       function fmt(cents) {
         return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2 }).format(cents / 100);
       }
       function recalc() {
         var cycleInput = form.querySelector('input[name="billing_cycle"]:checked');
         var cycle = cycleInput && cycleInput.value === 'monthly' ? 'monthly' : 'annual';
+        var discountBps = cycle === 'annual' ? discountPct * 100 : 0;
         var monthly = 0;
         var annual = 0;
         var oneTime = 0;
+        var incompatible = null;
         for (var i = 0; i < pkgs.length; i++) {
           var p = pkgs[i];
           var cb = form.querySelector('[data-pkg-toggle="' + p.id + '"]');
@@ -437,24 +465,49 @@ const discountPct = estimator.annual_discount_pct;
           if (p.billing_interval === 'one_time') {
             oneTime += qty * p.unit_price_cents;
           } else if (p.billing_interval === 'annual') {
-            annual += qty * p.unit_price_cents;
-            monthly += Math.round((qty * p.unit_price_cents) / 12);
+            if (cycle === 'monthly') {
+              if (p.unit_price_cents % 12 !== 0) {
+                incompatible = p.name;
+              } else {
+                monthly += qty * (p.unit_price_cents / 12);
+              }
+            } else {
+              annual += qty * p.unit_price_cents;
+            }
           } else if (cycle === 'annual') {
-            var disc = Math.round(qty * p.unit_price_cents * 12 * ((100 - discountPct) / 100));
-            annual += disc;
-            monthly += Math.round(disc / 12);
+            var annualSub = qty * p.unit_price_cents * 12;
+            annual += Math.floor((annualSub * (10000 - discountBps) + 5000) / 10000);
           } else {
             monthly += qty * p.unit_price_cents;
-            annual += qty * p.unit_price_cents * 12;
           }
         }
-        var total = cycle === 'annual' ? annual + oneTime : monthly + oneTime;
+        if (warnEl) {
+          if (incompatible) {
+            warnEl.textContent = incompatible + ' is annual-only and cannot be billed monthly. Switch to Pay yearly.';
+            warnEl.hidden = false;
+          } else {
+            warnEl.textContent = '';
+            warnEl.hidden = true;
+          }
+        }
+        if (submitBtn && pkgs.length > 0) {
+          submitBtn.disabled = Boolean(incompatible);
+        }
+        var total = oneTime + monthly + annual;
         var period = cycle === 'annual'
           ? (oneTime ? ' first year' : ' / yr')
           : (oneTime ? ' first month' : ' / mo');
-        if (totalEl) totalEl.textContent = fmt(total) + (annual || monthly ? period : '');
-        if (recEl) recEl.textContent = 'Monthly ' + fmt(monthly) + (annual && cycle === 'annual' ? ' (billed annually)' : '');
-        if (oneEl) oneEl.textContent = 'One time ' + fmt(oneTime);
+        if (totalEl) totalEl.textContent = incompatible ? 'Switch to annual billing' : fmt(total) + (annual || monthly ? period : '');
+        if (recEl) {
+          if (annual > 0) {
+            recEl.textContent = 'Annual recurring ' + fmt(annual) + ' /yr';
+          } else if (monthly > 0) {
+            recEl.textContent = 'Monthly recurring ' + fmt(monthly) + ' /mo';
+          } else {
+            recEl.textContent = 'Recurring $0.00';
+          }
+        }
+        if (oneEl) oneEl.textContent = 'One-time ' + fmt(oneTime);
       }
       form.addEventListener('input', recalc);
       form.addEventListener('change', recalc);
