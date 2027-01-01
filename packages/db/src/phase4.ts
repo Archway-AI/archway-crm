@@ -12,7 +12,10 @@ import {
   parseIncumbentCrmExport,
   resolveImportedDealStage,
   resolveImportedPipelineSlug,
+  sortWonRevenueByQuarter,
+  toFiscalQuarter,
   type MigrationConsentState,
+  type MigrationDateFormat,
   type MigrationNumberFormat,
   type MigrationSource,
   type PipelineRef,
@@ -43,9 +46,11 @@ export interface MigrationConflict {
     | 'currency_conflict'
     | 'CURRENCY_CHANGE_REQUIRES_AMOUNT'
     | 'invalid_amount'
+    | 'ambiguous_date'
     | 'unmapped_stage'
     | 'ambiguous_stage'
     | 'malformed_csv_row';
+  code?: string;
   incoming_title?: string;
   incoming_name?: string;
   incoming_email?: string;
@@ -55,6 +60,7 @@ export interface MigrationConflict {
   incoming_amount?: string;
   incoming_amount_cents?: number;
   incoming_stage?: string;
+  incoming_close_date?: string;
   source_row_number?: number;
   company_id?: string | null;
   line?: number;
@@ -83,6 +89,7 @@ export interface ExecuteIncumbentMigrationInput {
   dealsCsv?: string;
   dryRun?: boolean;
   numberFormat?: MigrationNumberFormat;
+  dateFormat?: MigrationDateFormat;
   confirmAmbiguousMatches?: boolean;
   stageMap?: Readonly<Record<string, string>>;
 }
@@ -101,6 +108,8 @@ export interface ExecuteIncumbentMigrationResult {
   conflicts: MigrationConflict[];
   suppressed_contacts: number;
   total_deal_amount_by_currency: Record<string, number>;
+  won_revenue_by_quarter: Record<string, Record<string, number>>;
+  unattributed_won_cents: number;
   stage_distribution?: MigrationStageDistributionEntry[];
   warnings: string[];
 }
@@ -566,6 +575,7 @@ export class CrmPhase4Repository {
             validStages: defaultStages,
             validStagesByPipeline: stagesByPipeline,
             numberFormat: input.numberFormat,
+            dateFormat: input.dateFormat,
             stageMap: input.stageMap,
             confirmAmbiguousMatches: confirmAmbiguous,
             deferUnqualifiedMoneyPrecision: true,
@@ -581,6 +591,27 @@ export class CrmPhase4Repository {
       const warnings = [...preParseWarnings, ...bundle.warnings];
       const conflicts: MigrationConflict[] = [...bundle.conflicts];
       const totalDealAmountByCurrency: Record<string, number> = {};
+      const wonRevenueByQuarterRaw: Record<string, Record<string, number>> = {};
+      let unattributedWonCents = 0;
+      const recordWonRevenue = (
+        status: 'open' | 'won' | 'lost',
+        effectiveDate: string | null,
+        currency: string,
+        amountCents: number,
+      ) => {
+        if (status !== 'won') return;
+        const quarter = effectiveDate ? toFiscalQuarter(effectiveDate) : null;
+        if (quarter) {
+          wonRevenueByQuarterRaw[quarter] ??= {};
+          wonRevenueByQuarterRaw[quarter]![currency] =
+            (wonRevenueByQuarterRaw[quarter]![currency] ?? 0) + amountCents;
+        } else {
+          wonRevenueByQuarterRaw.unattributed ??= {};
+          wonRevenueByQuarterRaw.unattributed[currency] =
+            (wonRevenueByQuarterRaw.unattributed[currency] ?? 0) + amountCents;
+          unattributedWonCents += amountCents;
+        }
+      };
       const stageDistributionMap = new Map<string, MigrationStageDistributionEntry>();
       const recordStageDistribution = (entry: {
         sourceStage?: string;
@@ -3122,6 +3153,7 @@ export class CrmPhase4Repository {
           currency: string;
           probability_bps: number;
           close_date: string | null;
+          won_date: string | null;
           company_id: string | null;
           primary_person_id: string | null;
           ext_id: string | null;
@@ -3131,7 +3163,9 @@ export class CrmPhase4Repository {
           lookupDealExtIds.length > 0 || lookupDealTitles.length > 0
             ? await client.query<ExistingDealRow>(
                 `SELECT id, title, pipeline_slug, stage_slug, status, forecast_category, amount_cents::text, currency,
-                        probability_bps, close_date::text, company_id, primary_person_id,
+                        probability_bps, close_date::text,
+                        CASE WHEN won_at IS NOT NULL THEN to_char(won_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') ELSE NULL END AS won_date,
+                        company_id, primary_person_id,
                         custom_fields->'external_refs'->>$1 AS ext_id,
                         CASE
                           WHEN jsonb_typeof(custom_fields->'external_refs') = 'object'
@@ -3411,7 +3445,9 @@ export class CrmPhase4Repository {
 
           const effCurrency = nextCurrency ?? existing.currency;
           const effAmount = nextAmountCents ?? Number(existing.amount_cents);
+          const effWonDate = nextCloseDate ?? existing.won_date ?? existing.close_date ?? null;
           totalDealAmountByCurrency[effCurrency] = (totalDealAmountByCurrency[effCurrency] ?? 0) + effAmount;
+          recordWonRevenue(effStatus, effWonDate, effCurrency, effAmount);
           recordStageDistribution({
             sourceStage: deal.source_stage ?? existing.stage_slug,
             pipelineSlug: effectivePipeline,
@@ -3533,6 +3569,7 @@ export class CrmPhase4Repository {
 
           totalDealAmountByCurrency[insertCurrency] =
             (totalDealAmountByCurrency[insertCurrency] ?? 0) + insertAmountCents;
+          recordWonRevenue(resolved.status, deal.close_date, insertCurrency, insertAmountCents);
           recordStageDistribution({
             sourceStage: deal.source_stage,
             pipelineSlug: insertPipeline,
@@ -3579,8 +3616,14 @@ export class CrmPhase4Repository {
                    stage_slug = COALESCE(u.stage_slug, d.stage_slug),
                    status = COALESCE(u.status, d.status),
                    won_at = CASE
-                     WHEN COALESCE(u.status, d.status) = 'won'
-                       THEN COALESCE(d.won_at, (COALESCE(u.close_date, d.close_date)::timestamp AT TIME ZONE 'UTC'), now())
+                     WHEN COALESCE(u.status, d.status) = 'won' THEN
+                       CASE
+                         WHEN u.close_date IS NOT NULL THEN (u.close_date::timestamp AT TIME ZONE 'UTC')
+                         ELSE COALESCE(
+                           d.won_at,
+                           CASE WHEN d.close_date IS NOT NULL THEN (d.close_date::timestamp AT TIME ZONE 'UTC') ELSE NULL END
+                         )
+                       END
                      ELSE NULL
                    END,
                    forecast_category = COALESCE(u.forecast_category, d.forecast_category),
@@ -3707,7 +3750,7 @@ export class CrmPhase4Repository {
               `INSERT INTO public.crm_deals
                 (org_id, title, pipeline_slug, stage_slug, status, won_at, forecast_category, amount_cents, currency, probability_bps, close_date, company_id, primary_person_id, owner_id, visibility_scope, custom_fields)
                SELECT $1, u.title, u.pipeline_slug, u.stage_slug, u.status,
-                      CASE WHEN u.status = 'won' THEN COALESCE((u.close_date::timestamp AT TIME ZONE 'UTC'), now()) ELSE NULL END,
+                      CASE WHEN u.status = 'won' AND u.close_date IS NOT NULL THEN (u.close_date::timestamp AT TIME ZONE 'UTC') ELSE NULL END,
                       u.forecast_category, u.amount_cents, u.currency, u.probability_bps, u.close_date, u.company_id, u.person_id, u.owner_id, 'org', u.custom_fields
                FROM unnest(
                  $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::text[], $8::smallint[], $9::date[], $10::uuid[], $11::uuid[], $12::text[], $13::jsonb[], $14::text[]
@@ -3993,6 +4036,8 @@ export class CrmPhase4Repository {
         conflicts,
         suppressedContacts,
         totalDealAmountByCurrency,
+        wonRevenueByQuarter: sortWonRevenueByQuarter(wonRevenueByQuarterRaw),
+        unattributedWonCents,
         stageDistribution: [...stageDistributionMap.values()],
         warnings,
       };
@@ -4026,6 +4071,8 @@ export class CrmPhase4Repository {
         conflicts: out.conflicts,
         suppressed_contacts: out.suppressedContacts,
         total_deal_amount_by_currency: out.totalDealAmountByCurrency,
+        won_revenue_by_quarter: out.wonRevenueByQuarter,
+        unattributed_won_cents: out.unattributedWonCents,
         stage_distribution: out.stageDistribution,
         warnings: out.warnings,
       };
@@ -4055,6 +4102,8 @@ export class CrmPhase4Repository {
       conflicts: out.conflicts,
       suppressed_contacts: out.suppressedContacts,
       total_deal_amount_by_currency: out.totalDealAmountByCurrency,
+      won_revenue_by_quarter: out.wonRevenueByQuarter,
+      unattributed_won_cents: out.unattributedWonCents,
       stage_distribution: out.stageDistribution,
       warnings: out.warnings,
     };

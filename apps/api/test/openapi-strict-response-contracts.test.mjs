@@ -250,6 +250,7 @@ describe('OpenAPI 3.1 strict core response and error contracts (Round 7 P1-4)', 
       ['POST', '/v1/bulk/csv', 200, ['ok', 'dryRun', 'headers', 'warnings']],
       ['POST', '/v1/bulk/csv', 201, ['ok', 'dryRun', 'headers', 'warnings', 'job']],
       ['POST', '/v1/bulk/csv/chunked', 201, ['ok', 'fileSha256', 'totalRows', 'totalChunks', 'processedRows', 'reconciliation']],
+      ['GET', '/v1/bulk/csv/manifests', 200, ['ok', 'manifests']],
       ['POST', '/v1/import/migrate', 200, ['ok', 'source', 'dry_run', 'import_batch_id', 'imported', 'conflicts', 'warnings']],
       // 5. Pipelines, stages, forecast
       ['GET', '/v1/pipelines', 200, ['ok', 'pipelines']],
@@ -394,6 +395,12 @@ describe('OpenAPI 3.1 strict core response and error contracts (Round 7 P1-4)', 
         url: 'http://local/v1/pipelines/board',
         expectedStatus: 200,
       },
+      {
+        method: 'GET',
+        oaPath: '/v1/bulk/csv/manifests',
+        url: 'http://local/v1/bulk/csv/manifests?object_slug=deal',
+        expectedStatus: 200,
+      },
     ];
 
     for (const tc of successProbes) {
@@ -484,6 +491,47 @@ describe('OpenAPI 3.1 strict core response and error contracts (Round 7 P1-4)', 
     validateAgainstOpenApiSchema(spec, schema, { ok: true, funnel: { visitors: 42 } }, 'GET /v1/analytics/web-funnel 200 (org)');
     assert.throws(() =>
       validateAgainstOpenApiSchema(spec, schema, { ok: true, funnel: 'not-an-object' }, 'invalid funnel'),
+    );
+  });
+
+  it('Round 8 P1-4: validates live raw-document discovery and extension endpoints against non-OkEnvelope OpenAPI schemas', async () => {
+    const app = makeContractApp();
+    const rawDocEndpoints = [
+      { oaPath: '/v1/openapi.json', url: 'http://local/v1/openapi.json', mustNotRequireOk: true },
+      { oaPath: '/v1/agent-card.json', url: 'http://local/v1/agent-card.json', mustNotRequireOk: true },
+      { oaPath: '/.well-known/agent-card.json', url: 'http://local/.well-known/agent-card.json', mustNotRequireOk: true },
+      { oaPath: '/v1/extensions/manifest', url: 'http://local/v1/extensions/manifest', mustNotRequireOk: true },
+      { oaPath: '/v1/extensions/templates', url: 'http://local/v1/extensions/templates', mustNotRequireOk: false },
+    ];
+
+    for (const ep of rawDocEndpoints) {
+      const schema = getResponseSchema(spec, 'GET', ep.oaPath, 200);
+      if (ep.mustNotRequireOk) {
+        assert.ok(
+          !Array.isArray(schema.required) || !schema.required.includes('ok'),
+          `${ep.oaPath} must NOT require 'ok' in OpenAPI schema`,
+        );
+      }
+
+      const res = await app.fetch(new Request(ep.url, { method: 'GET' }));
+      assert.equal(res.status, 200, `GET ${ep.oaPath} returned ${res.status}`);
+      assert.match(res.headers.get('content-type') ?? '', /^application\/json/i);
+      const payload = await res.json();
+      if (ep.mustNotRequireOk) {
+        assert.equal('ok' in payload, false, `${ep.oaPath} returns a raw document without an ok envelope`);
+      }
+      validateAgainstOpenApiSchema(spec, schema, payload, `GET ${ep.oaPath} 200`);
+    }
+
+    // Negative check: verify OkEnvelope-shaped payload is rejected by OpenApiDocument / AgentCardDocument / ExtensionManifestDocument
+    assert.throws(() =>
+      validateAgainstOpenApiSchema(spec, getResponseSchema(spec, 'GET', '/v1/openapi.json', 200), { ok: true }, 'bad openapi'),
+    );
+    assert.throws(() =>
+      validateAgainstOpenApiSchema(spec, getResponseSchema(spec, 'GET', '/v1/agent-card.json', 200), { ok: true }, 'bad card'),
+    );
+    assert.throws(() =>
+      validateAgainstOpenApiSchema(spec, getResponseSchema(spec, 'GET', '/v1/extensions/manifest', 200), { ok: true }, 'bad manifest'),
     );
   });
 });

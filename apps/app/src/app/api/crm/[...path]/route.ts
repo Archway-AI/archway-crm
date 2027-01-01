@@ -251,7 +251,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         status: upstream.status,
         headers: { 'content-type': ct,
           ...(upstream.status === 429 ? { 'Retry-After': upstream.headers.get('Retry-After') ?? '60' } : {}),
-          ...(joined==='webhooks/transcripts/config' || joined === 'warrants' || joined.startsWith('warrants/') || joined.startsWith('ops/delivery-health')
+          ...(joined==='webhooks/transcripts/config' || joined === 'bulk/csv/manifests' || joined === 'warrants' || joined.startsWith('warrants/') || joined.startsWith('ops/delivery-health')
             ? {'Cache-Control':'no-store'}
             : {}) },
       });
@@ -494,8 +494,16 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     if (rawNumberFormat !== 'auto' && rawNumberFormat !== 'us' && rawNumberFormat !== 'eu') {
       return previewError(400, 'INVALID_NUMBER_FORMAT', `Unsupported number_format "${rawNumberFormat}"`);
     }
+    const rawDateFormat =
+      parsedBody.date_format === undefined || parsedBody.date_format === null || parsedBody.date_format === ''
+        ? 'auto'
+        : String(parsedBody.date_format);
+    if (rawDateFormat !== 'auto' && rawDateFormat !== 'iso' && rawDateFormat !== 'mdy' && rawDateFormat !== 'dmy') {
+      return previewError(400, 'INVALID_DATE_FORMAT', `Unsupported date_format "${rawDateFormat}"`);
+    }
     const source = rawSource as Parameters<typeof parseIncumbentCrmExport>[0];
     const numberFormat = rawNumberFormat as 'auto' | 'us' | 'eu';
+    const dateFormat = rawDateFormat as 'auto' | 'iso' | 'mdy' | 'dmy';
     const defaultPipelineSlug =
       typeof parsedBody.default_pipeline_slug === 'string' && parsedBody.default_pipeline_slug.trim()
         ? parsedBody.default_pipeline_slug.trim()
@@ -509,7 +517,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           peopleCsv: String(parsedBody.people_csv ?? ''),
           dealsCsv: String(parsedBody.deals_csv ?? ''),
         },
-        { numberFormat, defaultPipelineSlug },
+        { numberFormat, dateFormat, defaultPipelineSlug },
       );
     } catch (err) {
       if (err instanceof CsvMalformedError) {
@@ -517,7 +525,16 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       }
       throw err;
     }
-    const { companies, people, deals, listAssignments, conflicts, warnings } = parsedMigration;
+    const {
+      companies,
+      people,
+      deals,
+      listAssignments,
+      won_revenue_by_quarter,
+      unattributed_won_cents,
+      conflicts,
+      warnings,
+    } = parsedMigration;
 
     const existingCompanyDomains = new Set(
       DEMO_COMPANIES.map((c) => String(c.domain_norm ?? '').trim().toLowerCase()).filter(Boolean),
@@ -614,10 +631,16 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         conflicts,
         suppressed_contacts: suppressedContacts,
         total_deal_amount_by_currency: totalDealAmountByCurrency,
+        won_revenue_by_quarter,
+        unattributed_won_cents,
         warnings,
       },
       { status: dryRun ? 200 : 201 },
     );
+  }
+
+  if (joined === 'bulk/csv/manifests' && req.method === 'GET') {
+    return NextResponse.json({ ok: true, previewMode: true, manifests: [] });
   }
 
   if ((joined === 'bulk/csv' || joined === 'bulk/csv/chunked') && req.method === 'POST') {

@@ -46,6 +46,7 @@ import {
   evaluateFormulaFieldsForRecord,
   evaluateValidationRules,
   extractTemplateVariables,
+  fieldSlugSchema,
   filterAndMaskHybridSearchHits,
   filterAndMaskInboxThreads,
   filterAndMaskPipelineBoard,
@@ -10503,6 +10504,64 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
   });
 
+  app.get('/v1/bulk/csv/manifests', async (c) => {
+    const actor = c.get('actor');
+    const rawObjectSlug = c.req.query('object_slug')?.trim();
+    const rawFileSha256 = c.req.query('file_sha256')?.trim();
+    const rawUniqueField = c.req.query('unique_field')?.trim();
+    const rawLimit = c.req.query('limit')?.trim();
+
+    let objectSlug: string | undefined;
+    if (rawObjectSlug) {
+      const check = slugSchema.safeParse(rawObjectSlug);
+      if (!check.success) {
+        throw new CrmDomainError(422, 'INVALID_REQUEST', `Invalid object_slug '${rawObjectSlug}'`);
+      }
+      objectSlug = check.data;
+    }
+
+    let fileSha256: string | undefined;
+    if (rawFileSha256) {
+      if (!/^[0-9a-f]{64}$/i.test(rawFileSha256)) {
+        throw new CrmDomainError(422, 'INVALID_REQUEST', 'file_sha256 must be a 64-character lowercase hex SHA-256 digest');
+      }
+      fileSha256 = rawFileSha256.toLowerCase();
+    }
+
+    let uniqueField: string | undefined;
+    if (rawUniqueField) {
+      const check = fieldSlugSchema.safeParse(rawUniqueField);
+      if (!check.success) {
+        throw new CrmDomainError(422, 'INVALID_REQUEST', `Invalid unique_field '${rawUniqueField}'`);
+      }
+      uniqueField = check.data;
+    }
+
+    let limit = 20;
+    if (rawLimit) {
+      if (!/^\d+$/.test(rawLimit)) {
+        throw new CrmDomainError(422, 'INVALID_REQUEST', 'limit must be an integer between 1 and 100');
+      }
+      const parsedLimit = Number(rawLimit);
+      if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+        throw new CrmDomainError(422, 'INVALID_REQUEST', 'limit must be an integer between 1 and 100');
+      }
+      limit = parsedLimit;
+    }
+
+    c.header('cache-control', 'no-store');
+    const manifests =
+      typeof cfg.repo.listIncompleteImportManifests === 'function'
+        ? await cfg.repo.listIncompleteImportManifests(actor, {
+            objectSlug,
+            fileSha256,
+            uniqueField,
+            limit,
+          })
+        : [];
+    return c.json({ ok: true, manifests });
+  });
+
   // =========================================================================
   // PHASE 4: AI AGENTS (TRANSCRIPT/BRIEF/MAGIC), WATERFALL, IMPORTERS, QUOTAS
   // =========================================================================
@@ -10629,6 +10688,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       dealsCsv: parsed.deals_csv,
       dryRun: parsed.dry_run,
       numberFormat: parsed.number_format,
+      dateFormat: parsed.date_format,
       confirmAmbiguousMatches: parsed.confirm_ambiguous_matches,
       stageMap: parsed.stage_map,
     });

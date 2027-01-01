@@ -12,9 +12,11 @@ import {
   normalizeDomain as normalizeCanonicalDomain,
   normalizeIsoCurrency,
   parseCanonicalMoney,
+  parseImportDate,
   parseStrictCsvMatrix,
   PRIMARY_EMAIL_COLUMN_KEYS,
   resolveConsentEntries,
+  type MigrationDateFormat,
   type MigrationNumberFormat,
 } from '@archwayai/crm-contracts';
 
@@ -59,24 +61,33 @@ export const CSV_IMPORT_SOURCES: readonly CsvImportSourceDefinition[] = [
         'company name': 'name',
         'company domain name': 'domain_norm',
         'annual revenue': 'annual_revenue_cents',
+        annualrevenue: 'annual_revenue_cents',
         'customer arr': 'arr_cents',
         'contracted arr': 'arr_cents',
         arr: 'arr_cents',
         arr_cents: 'arr_cents',
         'lifecycle stage': 'lifecycle_stage',
+        lifecyclestage: 'lifecycle_stage',
         'company owner': 'owner_id',
+        hubspot_owner_id: 'owner_id',
       },
       person: {
         email: 'primary_email_norm',
         'work email': 'primary_email_norm',
+        hs_additional_emails: 'emails_json',
         'first name': 'first_name',
+        firstname: 'first_name',
         'last name': 'last_name',
+        lastname: 'last_name',
         'job title': 'title',
+        jobtitle: 'title',
         'associated company': 'company_name',
         'company name': 'company_name',
         'company domain name': 'domain_norm',
         'contact owner': 'owner_id',
+        hubspot_owner_id: 'owner_id',
         'phone number': 'phone',
+        mobilephone: 'phone',
         'opted out of email': 'consent_state',
         'unsubscribed from all email': 'consent_state',
         hs_email_optout: 'consent_state',
@@ -85,13 +96,20 @@ export const CSV_IMPORT_SOURCES: readonly CsvImportSourceDefinition[] = [
       },
       deal: {
         'deal name': 'title',
+        dealname: 'title',
         'record id': 'external_id',
         'record id - deals': 'external_id',
+        hs_object_id: 'external_id',
         amount: 'amount_cents',
+        deal_currency_code: 'currency',
+        hs_deal_currency_code: 'currency',
         'deal stage': 'stage_slug',
+        dealstage: 'stage_slug',
         pipeline: 'pipeline_slug',
         'close date': 'close_date',
+        closedate: 'close_date',
         'deal owner': 'owner_id',
+        hubspot_owner_id: 'owner_id',
       },
     },
   },
@@ -438,9 +456,11 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     account_currency_code: 'currency',
     'lifecycle stage': 'lifecycle_stage',
     lifecycle_stage: 'lifecycle_stage',
+    lifecyclestage: 'lifecycle_stage',
     'customer status': 'lifecycle_stage',
     owner: 'owner_id',
     owner_id: 'owner_id',
+    hubspot_owner_id: 'owner_id',
     'company owner': 'owner_id',
     'account owner': 'owner_id',
   },
@@ -454,6 +474,7 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     'email address': 'primary_email_norm',
     'email addresses': 'primary_email_norm',
     primary_email_norm: 'primary_email_norm',
+    hs_additional_emails: 'emails_json',
     'first name': 'first_name',
     first_name: 'first_name',
     firstname: 'first_name',
@@ -462,6 +483,7 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     lastname: 'last_name',
     title: 'title',
     'job title': 'title',
+    jobtitle: 'title',
     role: 'title',
     headline: 'title',
     consent_state: 'consent_state',
@@ -505,6 +527,7 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     'profile url': 'linkedin_url',
     linkedin_url: 'linkedin_url',
     phone: 'phone',
+    mobilephone: 'phone',
     'phone number': 'phone',
     'corporate phone': 'phone',
     'work direct phone': 'phone',
@@ -512,16 +535,20 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     'first phone': 'phone',
     owner: 'owner_id',
     owner_id: 'owner_id',
+    hubspot_owner_id: 'owner_id',
     'contact owner': 'owner_id',
   },
   deal: {
     title: 'title',
     'deal name': 'title',
+    dealname: 'title',
     'opportunity name': 'title',
+    opportunityname: 'title',
     'record name': 'title',
     name: 'title',
     external_id: 'external_id',
     'external id': 'external_id',
+    hs_object_id: 'external_id',
     'record id': 'external_id',
     'record id - deals': 'external_id',
     'deal id': 'external_id',
@@ -556,6 +583,7 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     stage: 'stage_slug',
     stagename: 'stage_slug',
     'deal stage': 'stage_slug',
+    dealstage: 'stage_slug',
     'pipeline stage': 'stage_slug',
     stage_slug: 'stage_slug',
     pipeline: 'pipeline_slug',
@@ -567,6 +595,7 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     close_date: 'close_date',
     owner: 'owner_id',
     owner_id: 'owner_id',
+    hubspot_owner_id: 'owner_id',
     'deal owner': 'owner_id',
     'opportunity owner': 'owner_id',
   },
@@ -930,6 +959,7 @@ export function normalizeCellValueDetailed(
   sourceHeader?: string,
   opts?: {
     numberFormat?: MigrationNumberFormat;
+    dateFormat?: MigrationDateFormat;
     moneyUnit?: 'major' | 'cents';
     explicitCurrency?: string;
     allowDeferredCurrencyPrecision?: boolean;
@@ -1050,6 +1080,18 @@ export function normalizeCellValueDetailed(
       ...(parsed.warning ? { warning: parsed.warning } : {}),
     };
   }
+  if (targetField === 'close_date') {
+    const parsedDate = parseImportDate(trimmed, opts?.dateFormat ?? 'auto');
+    if (!parsedDate.ok) {
+      return {
+        value: '',
+        invalid: true,
+        ...(parsedDate.code ? { errorCode: parsedDate.code } : {}),
+        ...(parsedDate.message ? { warning: parsedDate.message } : {}),
+      };
+    }
+    return { value: parsedDate.date ?? '' };
+  }
   if (targetField === 'consent_state') {
     const colKey = isConsentImportColumn(headerSlug) ? headerSlug : 'consent_state';
     return { value: resolveConsentEntries([[colKey, trimmed]]) ?? '' };
@@ -1063,6 +1105,7 @@ export function normalizeCellValue(
   sourceHeader?: string,
   opts?: {
     numberFormat?: MigrationNumberFormat;
+    dateFormat?: MigrationDateFormat;
     moneyUnit?: 'major' | 'cents';
     explicitCurrency?: string;
     allowDeferredCurrencyPrecision?: boolean;
@@ -1088,7 +1131,7 @@ export function buildNormalizedCsv(
   parsed: ParsedCsvPreview,
   mapping: Record<string, string>,
   dedupKey: string,
-  opts?: { numberFormat?: MigrationNumberFormat; requiredField?: string },
+  opts?: { numberFormat?: MigrationNumberFormat; dateFormat?: MigrationDateFormat; requiredField?: string },
 ): {
   csvText: string;
   mappedColumns: string[];
@@ -1744,6 +1787,8 @@ export interface MigrationDryRunPlan {
   stageDistribution?: MigrationStageDistributionEntry[];
   suppressedContacts: number;
   totalDealAmountByCurrency: Record<string, number>;
+  wonRevenueByQuarter?: Record<string, Record<string, number>>;
+  unattributedWonCents?: number;
   warnings: string[];
 }
 
@@ -1753,6 +1798,7 @@ export function buildMigrationRequestPayload(input: {
   csvRaw: string;
   dryRun: boolean;
   numberFormat: MigrationNumberFormat;
+  dateFormat?: MigrationDateFormat;
 }): Record<string, unknown> {
   const csvKey =
     input.objectSlug === 'company'
@@ -1765,6 +1811,7 @@ export function buildMigrationRequestPayload(input: {
     [csvKey]: input.csvRaw,
     dry_run: input.dryRun,
     number_format: input.numberFormat,
+    ...(input.dateFormat ? { date_format: input.dateFormat } : {}),
   };
 }
 
@@ -1813,6 +1860,28 @@ export function parseMigrationDryRunPlan(
       totalDealAmountByCurrency[ccy] = val;
     }
   }
+  const wonQuarterRaw =
+    json.won_revenue_by_quarter &&
+    typeof json.won_revenue_by_quarter === 'object' &&
+    !Array.isArray(json.won_revenue_by_quarter)
+      ? (json.won_revenue_by_quarter as Record<string, unknown>)
+      : null;
+  let wonRevenueByQuarter: Record<string, Record<string, number>> | undefined;
+  if (wonQuarterRaw) {
+    wonRevenueByQuarter = {};
+    for (const [quarter, ccyMapRaw] of Object.entries(wonQuarterRaw)) {
+      if (!ccyMapRaw || typeof ccyMapRaw !== 'object' || Array.isArray(ccyMapRaw)) continue;
+      const ccyMap: Record<string, number> = {};
+      for (const [ccy, val] of Object.entries(ccyMapRaw as Record<string, unknown>)) {
+        if (typeof val === 'number' && Number.isFinite(val)) ccyMap[ccy] = val;
+      }
+      if (Object.keys(ccyMap).length > 0) wonRevenueByQuarter[quarter] = ccyMap;
+    }
+  }
+  const unattributedWonCents =
+    typeof json.unattributed_won_cents === 'number' && Number.isFinite(json.unattributed_won_cents)
+      ? json.unattributed_won_cents
+      : undefined;
   const warnings = Array.isArray(json.warnings)
     ? json.warnings
         .map((w) => (typeof w === 'string' ? w.trim() : ''))
@@ -1862,8 +1931,384 @@ export function parseMigrationDryRunPlan(
         ? json.suppressed_contacts
         : 0,
     totalDealAmountByCurrency,
+    ...(wonRevenueByQuarter ? { wonRevenueByQuarter } : {}),
+    ...(unattributedWonCents !== undefined ? { unattributedWonCents } : {}),
     warnings,
   };
+}
+
+// ===========================================================================
+// RESUMABLE BROWSER CSV IMPORT FINGERPRINT & RELOAD RECOVERY
+// ===========================================================================
+
+const CSV_SHA256_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/**
+ * Synchronous FIPS 180-4 SHA-256 hex digest over UTF-8 text.
+ * Matches server `sha256Hex(csvText)` byte-for-byte across browser HTTP/HTTPS origins and Node SSR.
+ */
+export function computeCsvTextSha256(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes);
+  buf[bytes.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3);
+      const s1 = rotr(w[i - 2]!, 17) ^ rotr(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + CSV_SHA256_K[i]! + w[i]!) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((n) => n.toString(16).padStart(8, '0')).join('');
+}
+
+export function computeCsvOperationFingerprint(input: {
+  objectSlug: string;
+  uniqueField: string;
+  csvText: string;
+  mapping?: Record<string, string>;
+}): string {
+  const fileSha256 = computeCsvTextSha256(input.csvText);
+  const canonicalMapping = Object.entries(input.mapping ?? {})
+    .filter(([, value]) => Boolean(value))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return computeCsvTextSha256(
+    JSON.stringify({
+      objectSlug: input.objectSlug,
+      uniqueField: input.uniqueField,
+      fileSha256,
+      mapping: canonicalMapping,
+    }),
+  );
+}
+
+export const CSV_IMPORT_PENDING_STORAGE_KEY = 'archway.crm.pending_csv_imports.v1';
+
+export interface PersistedCsvImportOperation {
+  operationFingerprint: string;
+  fileSha256: string;
+  manifestId: string | null;
+  objectSlug: string;
+  uniqueField: string;
+  totalRows: number;
+  chunkSize: number;
+  fileName?: string;
+  startedAt: string;
+  status: 'running' | 'partial' | 'unconfirmed';
+  committedChunks: number[];
+  totalChunks: number;
+}
+
+export interface IncompleteImportManifestSummary {
+  id: string;
+  object_slug: string;
+  unique_field: string;
+  file_sha256: string;
+  chunk_size: number;
+  total_source_rows: number;
+  total_chunks: number;
+  committed_chunks_json: number[];
+  status: 'running' | 'partial';
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MatchedIncompleteImport {
+  key: string;
+  manifestId: string | null;
+  fileSha256: string;
+  objectSlug: string;
+  uniqueField: string;
+  totalRows: number;
+  committedChunks: number[];
+  totalChunks: number;
+  status: 'running' | 'partial' | 'unconfirmed';
+  startedAt: string;
+  fileName?: string;
+  exactFileMatch: boolean;
+  source: 'server' | 'local';
+}
+
+function getBrowserLocalStorage(): Storage | null {
+  try {
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis && globalThis.localStorage) {
+      return globalThis.localStorage;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function parseCommittedChunkIndices(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  const nums: number[] = [];
+  for (const item of raw) {
+    const n = typeof item === 'number' ? item : Number(item);
+    if (Number.isInteger(n) && n >= 0) nums.push(n);
+  }
+  return [...new Set(nums)].sort((a, b) => a - b);
+}
+
+export function readPersistedCsvImportOperations(
+  storage?: Pick<Storage, 'getItem'> | null,
+): PersistedCsvImportOperation[] {
+  const store = storage === undefined ? getBrowserLocalStorage() : storage;
+  if (!store) return [];
+  try {
+    const raw = store.getItem(CSV_IMPORT_PENDING_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
+      .map((item): PersistedCsvImportOperation | null => {
+        const fileSha256 = typeof item.fileSha256 === 'string' ? item.fileSha256.trim().toLowerCase() : '';
+        const objectSlug = typeof item.objectSlug === 'string' ? item.objectSlug.trim() : '';
+        const uniqueField = typeof item.uniqueField === 'string' ? item.uniqueField.trim() : '';
+        if (!fileSha256 || !objectSlug || !uniqueField) return null;
+        const status =
+          item.status === 'partial' || item.status === 'unconfirmed' ? item.status : 'running';
+        return {
+          operationFingerprint:
+            typeof item.operationFingerprint === 'string' && item.operationFingerprint
+              ? item.operationFingerprint
+              : fileSha256,
+          fileSha256,
+          manifestId: typeof item.manifestId === 'string' && item.manifestId.trim() ? item.manifestId.trim() : null,
+          objectSlug,
+          uniqueField,
+          totalRows: typeof item.totalRows === 'number' && Number.isFinite(item.totalRows) ? item.totalRows : 0,
+          chunkSize: typeof item.chunkSize === 'number' && Number.isFinite(item.chunkSize) ? item.chunkSize : 250,
+          ...(typeof item.fileName === 'string' && item.fileName ? { fileName: item.fileName } : {}),
+          startedAt: typeof item.startedAt === 'string' && item.startedAt ? item.startedAt : new Date(0).toISOString(),
+          status,
+          committedChunks: parseCommittedChunkIndices(item.committedChunks),
+          totalChunks: typeof item.totalChunks === 'number' && Number.isFinite(item.totalChunks) ? item.totalChunks : 0,
+        };
+      })
+      .filter((x): x is PersistedCsvImportOperation => x !== null);
+  } catch {
+    return [];
+  }
+}
+
+export function upsertPersistedCsvImportOperation(
+  op: PersistedCsvImportOperation,
+  storage?: Pick<Storage, 'getItem' | 'setItem'> | null,
+): PersistedCsvImportOperation[] {
+  const store = storage === undefined ? getBrowserLocalStorage() : storage;
+  const existing = readPersistedCsvImportOperations(store);
+  const filtered = existing.filter(
+    (item) =>
+      item.operationFingerprint !== op.operationFingerprint &&
+      !(op.manifestId && item.manifestId === op.manifestId) &&
+      !(
+        item.objectSlug === op.objectSlug &&
+        item.uniqueField === op.uniqueField &&
+        item.fileSha256 === op.fileSha256
+      ),
+  );
+  const next = [op, ...filtered].slice(0, 20);
+  try {
+    store?.setItem(CSV_IMPORT_PENDING_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore quota/storage errors in restricted browser contexts
+  }
+  return next;
+}
+
+export function removePersistedCsvImportOperation(
+  match: {
+    operationFingerprint?: string | null;
+    manifestId?: string | null;
+    fileSha256?: string | null;
+    objectSlug?: string;
+    uniqueField?: string | null;
+  },
+  storage?: Pick<Storage, 'getItem' | 'setItem'> | null,
+): PersistedCsvImportOperation[] {
+  const store = storage === undefined ? getBrowserLocalStorage() : storage;
+  const existing = readPersistedCsvImportOperations(store);
+  const next = existing.filter((item) => {
+    if (match.operationFingerprint && item.operationFingerprint === match.operationFingerprint) return false;
+    if (match.manifestId && item.manifestId === match.manifestId) return false;
+    if (
+      match.fileSha256 &&
+      item.fileSha256 === match.fileSha256.toLowerCase() &&
+      (!match.objectSlug || item.objectSlug === match.objectSlug) &&
+      (!match.uniqueField || item.uniqueField === match.uniqueField)
+    ) {
+      return false;
+    }
+    return true;
+  });
+  try {
+    store?.setItem(CSV_IMPORT_PENDING_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage errors
+  }
+  return next;
+}
+
+export function findMatchingIncompleteImport(input: {
+  objectSlug: string;
+  uniqueField?: string | null;
+  fileSha256?: string | null;
+  operationFingerprint?: string | null;
+  localOps: readonly PersistedCsvImportOperation[];
+  serverManifests: readonly IncompleteImportManifestSummary[];
+}): MatchedIncompleteImport | null {
+  const sha = input.fileSha256?.trim().toLowerCase() || null;
+  const uniqueField = input.uniqueField?.trim() || null;
+  const scopedServer = input.serverManifests.filter(
+    (m) => m.object_slug === input.objectSlug && (!uniqueField || m.unique_field === uniqueField),
+  );
+  const scopedLocal = input.localOps.filter(
+    (op) => op.objectSlug === input.objectSlug && (!uniqueField || op.uniqueField === uniqueField),
+  );
+
+  // 1. Exact fileSha256 match on server manifests first (authoritative manifestId + committed chunks)
+  if (sha) {
+    const exactServer = scopedServer.find((m) => m.file_sha256.toLowerCase() === sha);
+    if (exactServer) {
+      const localCompanion = scopedLocal.find(
+        (op) => op.manifestId === exactServer.id || op.fileSha256.toLowerCase() === sha,
+      );
+      return {
+        key: `server:${exactServer.id}`,
+        manifestId: exactServer.id,
+        fileSha256: exactServer.file_sha256.toLowerCase(),
+        objectSlug: exactServer.object_slug,
+        uniqueField: exactServer.unique_field,
+        totalRows: Number(exactServer.total_source_rows ?? 0),
+        committedChunks: parseCommittedChunkIndices(exactServer.committed_chunks_json),
+        totalChunks: Number(exactServer.total_chunks ?? 0),
+        status: exactServer.status,
+        startedAt: exactServer.updated_at || exactServer.created_at,
+        fileName: localCompanion?.fileName,
+        exactFileMatch: true,
+        source: 'server',
+      };
+    }
+
+    const exactLocal = scopedLocal.find(
+      (op) =>
+        (input.operationFingerprint && op.operationFingerprint === input.operationFingerprint) ||
+        op.fileSha256.toLowerCase() === sha,
+    );
+    if (exactLocal) {
+      return {
+        key: `local:${exactLocal.manifestId ?? exactLocal.operationFingerprint}`,
+        manifestId: exactLocal.manifestId,
+        fileSha256: exactLocal.fileSha256.toLowerCase(),
+        objectSlug: exactLocal.objectSlug,
+        uniqueField: exactLocal.uniqueField,
+        totalRows: exactLocal.totalRows,
+        committedChunks: exactLocal.committedChunks,
+        totalChunks: exactLocal.totalChunks,
+        status: exactLocal.status,
+        startedAt: exactLocal.startedAt,
+        fileName: exactLocal.fileName,
+        exactFileMatch: true,
+        source: 'local',
+      };
+    }
+    return null;
+  }
+
+  // 2. No file loaded yet: surface the most recent incomplete server manifest or persisted local operation
+  const latestServer = scopedServer[0];
+  if (latestServer) {
+    const localCompanion = scopedLocal.find(
+      (op) => op.manifestId === latestServer.id || op.fileSha256.toLowerCase() === latestServer.file_sha256.toLowerCase(),
+    );
+    return {
+      key: `server:${latestServer.id}`,
+      manifestId: latestServer.id,
+      fileSha256: latestServer.file_sha256.toLowerCase(),
+      objectSlug: latestServer.object_slug,
+      uniqueField: latestServer.unique_field,
+      totalRows: Number(latestServer.total_source_rows ?? 0),
+      committedChunks: parseCommittedChunkIndices(latestServer.committed_chunks_json),
+      totalChunks: Number(latestServer.total_chunks ?? 0),
+      status: latestServer.status,
+      startedAt: latestServer.updated_at || latestServer.created_at,
+      fileName: localCompanion?.fileName,
+      exactFileMatch: false,
+      source: 'server',
+    };
+  }
+
+  const latestLocal = scopedLocal[0];
+  if (latestLocal) {
+    return {
+      key: `local:${latestLocal.manifestId ?? latestLocal.operationFingerprint}`,
+      manifestId: latestLocal.manifestId,
+      fileSha256: latestLocal.fileSha256.toLowerCase(),
+      objectSlug: latestLocal.objectSlug,
+      uniqueField: latestLocal.uniqueField,
+      totalRows: latestLocal.totalRows,
+      committedChunks: latestLocal.committedChunks,
+      totalChunks: latestLocal.totalChunks,
+      status: latestLocal.status,
+      startedAt: latestLocal.startedAt,
+      fileName: latestLocal.fileName,
+      exactFileMatch: false,
+      source: 'local',
+    };
+  }
+
+  return null;
+}
+
+export function shouldBlockNewCreateOnlyImport(
+  matched: MatchedIncompleteImport | null,
+  uniqueField: string | null | undefined,
+  duplicateRiskConfirmed: boolean,
+): boolean {
+  return Boolean(matched && uniqueField === 'none' && !duplicateRiskConfirmed);
 }
 
 export function formatCurrencyTotals(totals: Record<string, number>): string[] {

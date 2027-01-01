@@ -1995,11 +1995,14 @@ export class CrmRepository {
          VALUES (
            $1, $2, $3, $4, $5,
            CASE
-             WHEN $5 = 'won' THEN COALESCE(
-               $18::timestamptz,
-               CASE WHEN $19::boolean AND $10::date IS NOT NULL THEN ($10::date::timestamp AT TIME ZONE 'UTC') ELSE NULL END,
-               now()
-             )
+             WHEN $5 = 'won' THEN
+               CASE
+                 WHEN $19::boolean THEN COALESCE(
+                   $18::timestamptz,
+                   CASE WHEN $10::date IS NOT NULL THEN ($10::date::timestamp AT TIME ZONE 'UTC') ELSE NULL END
+                 )
+                 ELSE COALESCE($18::timestamptz, now())
+               END
              ELSE NULL
            END,
            $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb
@@ -2197,6 +2200,8 @@ export class CrmRepository {
 
       const explicitPatchWonAt =
         typeof patch.won_at === 'string' && patch.won_at.trim().length > 0 ? patch.won_at.trim() : null;
+      const explicitPatchCloseDate =
+        typeof patch.close_date === 'string' && patch.close_date.trim().length > 0 ? patch.close_date.trim() : null;
       const isBulkImport = ctx.sourceKind === 'bulk';
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_deals SET
@@ -2205,12 +2210,16 @@ export class CrmRepository {
            stage_slug = $4,
            status = $5,
            won_at = CASE
-             WHEN $5 = 'won' THEN COALESCE(
-               $19::timestamptz,
-               won_at,
-               CASE WHEN $20::boolean AND $9::date IS NOT NULL THEN ($9::date::timestamp AT TIME ZONE 'UTC') ELSE NULL END,
-               now()
-             )
+             WHEN $5 = 'won' THEN
+               CASE
+                 WHEN $20::boolean THEN COALESCE(
+                   $19::timestamptz,
+                   CASE WHEN $21::date IS NOT NULL THEN ($21::date::timestamp AT TIME ZONE 'UTC') ELSE NULL END,
+                   won_at,
+                   CASE WHEN $9::date IS NOT NULL THEN ($9::date::timestamp AT TIME ZONE 'UTC') ELSE NULL END
+                 )
+                 ELSE COALESCE($19::timestamptz, won_at, now())
+               END
              ELSE NULL
            END,
            amount_cents = $6,
@@ -2250,6 +2259,7 @@ export class CrmRepository {
           String(merged.forecast_category),
           explicitPatchWonAt,
           isBulkImport,
+          explicitPatchCloseDate,
         ],
       );
       const updated = res.rows[0]!;
@@ -5170,6 +5180,37 @@ export class CrmRepository {
       throw new CrmDomainError(404, 'IMPORT_MANIFEST_NOT_FOUND', `Import manifest '${manifestId}' not found`);
     }
     return { manifest: payload.manifest, rows: payload.rows ?? [], chunks: payload.chunks ?? [] };
+  }
+
+  async listIncompleteImportManifests(
+    ctx: ActorContext,
+    opts: {
+      objectSlug?: string;
+      fileSha256?: string;
+      uniqueField?: string;
+      limit?: number;
+    } = {},
+  ): Promise<ImportManifestRecord[]> {
+    const limit = Math.max(1, Math.min(Math.trunc(opts.limit ?? 20), 100));
+    const objectSlug = opts.objectSlug?.trim() || null;
+    const fileSha256 = opts.fileSha256?.trim().toLowerCase() || null;
+    const uniqueField = opts.uniqueField?.trim() || null;
+    const res = await withOrgReadQuery<ImportManifestRecord>(
+      this.pool,
+      ctx.orgId,
+      `SELECT id, org_id, object_slug, unique_field, file_sha256, mapping_json, chunk_size,
+              total_source_rows, total_chunks, committed_chunks_json, reconciliation_json,
+              status, rest_idempotency_key, created_by, created_at, updated_at
+       FROM public.crm_import_manifests
+       WHERE status IN ('running', 'partial')
+         AND ($1::text IS NULL OR object_slug = $1)
+         AND ($2::text IS NULL OR file_sha256 = $2)
+         AND ($3::text IS NULL OR unique_field = $3)
+       ORDER BY updated_at DESC, created_at DESC
+       LIMIT $4`,
+      [objectSlug, fileSha256, uniqueField, limit],
+    );
+    return res.rows;
   }
 
   // =========================================================================

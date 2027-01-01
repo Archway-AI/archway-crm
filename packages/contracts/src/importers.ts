@@ -15,6 +15,15 @@ export type MigrationSource = 'salesforce' | 'hubspot' | 'folk' | 'attio' | 'apo
 
 export type MigrationNumberFormat = 'auto' | 'us' | 'eu';
 
+export type MigrationDateFormat = 'auto' | 'iso' | 'mdy' | 'dmy';
+
+export interface ParsedImportDateResult {
+  ok: boolean;
+  date?: string;
+  code?: 'AMBIGUOUS_DATE_FORMAT' | 'INVALID_DATE';
+  message?: string;
+}
+
 export type MigrationConsentState = 'unknown' | 'granted' | 'withdrawn';
 
 export type StageMatchKind =
@@ -29,6 +38,10 @@ export type MigrationCurrencyConflictCode =
   | 'UNRECOGNIZED_CURRENCY_COLUMN'
   | 'INVALID_CURRENCY_CODE';
 
+export type MigrationParseConflictCode =
+  | MigrationCurrencyConflictCode
+  | 'AMBIGUOUS_DATE_FORMAT';
+
 export interface MigrationParseConflict {
   object: 'company' | 'person' | 'deal';
   reason:
@@ -36,10 +49,11 @@ export interface MigrationParseConflict {
     | 'currency_conflict'
     | 'CURRENCY_CHANGE_REQUIRES_AMOUNT'
     | 'invalid_amount'
+    | 'ambiguous_date'
     | 'unmapped_stage'
     | 'ambiguous_stage'
     | 'malformed_csv_row';
-  code?: MigrationCurrencyConflictCode;
+  code?: MigrationParseConflictCode;
   currency_columns?: string[];
   incoming_title?: string;
   incoming_name?: string;
@@ -50,6 +64,7 @@ export interface MigrationParseConflict {
   incoming_amount?: string;
   incoming_amount_cents?: number;
   incoming_stage?: string;
+  incoming_close_date?: string;
   source_row_number?: number;
   line?: number;
   message?: string;
@@ -64,6 +79,8 @@ export interface NormalizedMigrationBundle {
   people: Array<Record<string, unknown>>;
   deals: Array<Record<string, unknown>>;
   listAssignments: Array<{ listSlug: string; listName: string; email: string }>;
+  won_revenue_by_quarter: Record<string, Record<string, number>>;
+  unattributed_won_cents: number;
   conflicts: MigrationParseConflict[];
   warnings: string[];
 }
@@ -87,6 +104,7 @@ export interface ParseIncumbentOptions {
   validStages?: readonly PipelineStageRef[];
   validStagesByPipeline?: ReadonlyMap<string, readonly PipelineStageRef[]>;
   numberFormat?: MigrationNumberFormat;
+  dateFormat?: MigrationDateFormat;
   stageMap?: Readonly<Record<string, string>>;
   confirmAmbiguousMatches?: boolean;
   /**
@@ -679,17 +697,128 @@ export function resolveImportedDealStage(
   return { stageSlug: fallback.slug, status: categoryOf(fallback) };
 }
 
-function parseIsoDate(raw: string): string | undefined {
-  const m = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/.exec(raw.trim());
-  if (!m) return undefined;
-  const year = Number(m[1]);
-  const month = Number(m[2]);
-  const day = Number(m[3]);
+function buildValidIsoDate(year: number, month: number, day: number): string | undefined {
+  if (year < 1900 || year > 2999 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return undefined;
+  }
   const dt = new Date(Date.UTC(year, month - 1, day));
   if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) {
     return undefined;
   }
-  return `${m[1]}-${m[2]}-${m[3]}`;
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+export function parseImportDate(
+  raw: string,
+  dateFormat: MigrationDateFormat = 'auto',
+): ParsedImportDateResult {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true };
+
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/.exec(trimmed);
+  if (isoMatch) {
+    const date = buildValidIsoDate(Number(isoMatch[1]), Number(isoMatch[2]), Number(isoMatch[3]));
+    if (date) return { ok: true, date };
+    return {
+      ok: false,
+      code: 'INVALID_DATE',
+      message: `Invalid ISO calendar date "${trimmed}"`,
+    };
+  }
+
+  if (dateFormat === 'iso') {
+    return {
+      ok: false,
+      code: 'INVALID_DATE',
+      message: `Date "${trimmed}" must use ISO YYYY-MM-DD when date_format is "iso"`,
+    };
+  }
+
+  const ymdSlashMatch = /^(\d{4})\/(\d{1,2})\/(\d{1,2})(?:$|[T\s])/.exec(trimmed);
+  if (ymdSlashMatch) {
+    const date = buildValidIsoDate(Number(ymdSlashMatch[1]), Number(ymdSlashMatch[2]), Number(ymdSlashMatch[3]));
+    if (date) return { ok: true, date };
+    return {
+      ok: false,
+      code: 'INVALID_DATE',
+      message: `Invalid calendar date "${trimmed}"`,
+    };
+  }
+
+  const delimitedMatch = /^(\d{1,2})([/-])(\d{1,2})\2(\d{4})(?:$|\s)/.exec(trimmed);
+  if (delimitedMatch) {
+    const first = Number(delimitedMatch[1]);
+    const second = Number(delimitedMatch[3]);
+    const year = Number(delimitedMatch[4]);
+
+    if (dateFormat === 'mdy') {
+      const date = buildValidIsoDate(year, first, second);
+      if (date) return { ok: true, date };
+      return { ok: false, code: 'INVALID_DATE', message: `Invalid MDY date "${trimmed}"` };
+    }
+    if (dateFormat === 'dmy') {
+      const date = buildValidIsoDate(year, second, first);
+      if (date) return { ok: true, date };
+      return { ok: false, code: 'INVALID_DATE', message: `Invalid DMY date "${trimmed}"` };
+    }
+
+    const asMdy = buildValidIsoDate(year, first, second);
+    const asDmy = buildValidIsoDate(year, second, first);
+    if (first > 12 && second <= 12) {
+      if (asDmy) return { ok: true, date: asDmy };
+      return { ok: false, code: 'INVALID_DATE', message: `Invalid calendar date "${trimmed}"` };
+    }
+    if (second > 12 && first <= 12) {
+      if (asMdy) return { ok: true, date: asMdy };
+      return { ok: false, code: 'INVALID_DATE', message: `Invalid calendar date "${trimmed}"` };
+    }
+    if (first <= 12 && second <= 12) {
+      if (first === second && asMdy) {
+        return { ok: true, date: asMdy };
+      }
+      if (asMdy && asDmy) {
+        return {
+          ok: false,
+          code: 'AMBIGUOUS_DATE_FORMAT',
+          message: `Ambiguous date "${trimmed}" could be ${asMdy} (mdy) or ${asDmy} (dmy); select dateFormat "mdy" or "dmy" (or use ISO YYYY-MM-DD)`,
+        };
+      }
+      if (asMdy) return { ok: true, date: asMdy };
+      if (asDmy) return { ok: true, date: asDmy };
+    }
+    return { ok: false, code: 'INVALID_DATE', message: `Invalid calendar date "${trimmed}"` };
+  }
+
+  return {
+    ok: false,
+    code: 'INVALID_DATE',
+    message: `Unrecognized date "${trimmed}" (use ISO YYYY-MM-DD or select dateFormat "mdy" or "dmy")`,
+  };
+}
+
+export function toFiscalQuarter(isoDate: string): string | null {
+  const m = /^(\d{4})-(\d{2})-\d{2}/.exec(isoDate.trim());
+  if (!m) return null;
+  const month = Number(m[2]);
+  if (!Number.isInteger(month) || month < 1 || month > 12) return null;
+  const quarter = Math.floor((month - 1) / 3) + 1;
+  return `${m[1]}-Q${quarter}`;
+}
+
+export function sortWonRevenueByQuarter(
+  raw: Record<string, Record<string, number>>,
+): Record<string, Record<string, number>> {
+  const keys = Object.keys(raw).sort((a, b) => {
+    if (a === 'unattributed') return 1;
+    if (b === 'unattributed') return -1;
+    return a.localeCompare(b);
+  });
+  const sorted: Record<string, Record<string, number>> = {};
+  for (const q of keys) {
+    const ccyEntries = Object.entries(raw[q] ?? {}).sort(([a], [b]) => a.localeCompare(b));
+    sorted[q] = Object.fromEntries(ccyEntries);
+  }
+  return sorted;
 }
 
 function parseProbabilityBps(
@@ -934,6 +1063,7 @@ export const SECONDARY_EMAIL_COLUMN_KEYS = [
   'additional_email_address',
   'additional_emails',
   'additional_email',
+  'hs_additional_emails',
   'alternate_email',
   'alternate_emails',
   'email_addresses',
@@ -1365,10 +1495,13 @@ export function parseIncumbentCrmExport(
 ): NormalizedMigrationBundle {
   const defaultPipeline = opts.defaultPipelineSlug?.trim() || 'sales';
   const numberFormat: MigrationNumberFormat = opts.numberFormat ?? 'auto';
+  const dateFormat: MigrationDateFormat = opts.dateFormat ?? 'auto';
   const companies: Array<Record<string, unknown>> = [];
   const people: Array<Record<string, unknown>> = [];
   const deals: Array<Record<string, unknown>> = [];
   const listAssignments: Array<{ listSlug: string; listName: string; email: string }> = [];
+  const wonRevenueByQuarterRaw: Record<string, Record<string, number>> = {};
+  let unattributedWonCents = 0;
   const conflicts: MigrationParseConflict[] = [];
   const warnings: string[] = [];
 
@@ -1405,34 +1538,41 @@ export function parseIncumbentCrmExport(
 
   if (files.companiesCsv?.trim()) {
     const parsed = parseStrictMigrationCsv(files.companiesCsv, 'company', 'companies_csv');
+    const companyExtIdKeys = [
+      'id', 'hs_object_id', 'record_id', 'record_id_companies', 'record_id_company', 'account_id', 'company_id', 'attio_id', 'apollo_id', 'apollo_account_id',
+      'hubspot_company_id', 'salesforce_account_id', 'company_record_id', 'object_record_id', 'external_id', 'external_id__c',
+    ] as const;
+    const companyNameKeys = [
+      'name', 'account_name', 'accountname', 'company_name', 'companyname', 'company', 'record_name', 'recordname', 'organization_name',
+    ] as const;
+    const companyOwnerKeys = ['owner_id', 'hubspot_owner_id', 'ownerid', 'company_owner', 'account_owner'] as const;
+    const companyEmployeeKeys = ['numberofemployees', 'number_of_employees', 'employees', 'employee_count'] as const;
     const knownKeys = new Set([
-      'name', 'account_name', 'company_name', 'company', 'record_name', 'organization_name',
+      ...companyNameKeys,
       'domains', 'primary_domain', 'domain', 'domain_norm', 'website', 'company_domain_name',
       'urls', 'web_url', 'company_website', 'industry', 'categories', 'category', 'sector',
       'annualrevenue', 'annual_revenue', 'estimated_annual_revenue',
       'estimated_arr', 'estimated_arr_usd',
       'arr', 'customer_arr', 'contracted_arr', 'arr_cents',
       ...COMPANY_RECOGNIZED_CURRENCY_COLUMNS,
-      'id', 'account_id', 'company_id', 'record_id', 'record_id_companies', 'record_id_company',
-      'attio_id', 'apollo_id', 'apollo_account_id',
-      'hubspot_company_id', 'salesforce_account_id', 'company_record_id', 'object_record_id', 'external_id', 'external_id__c',
-      'lifecycle_stage', 'type', 'status', 'customer_status',
+      ...companyExtIdKeys,
+      ...companyOwnerKeys,
+      ...companyEmployeeKeys,
+      'city', 'state', 'country',
+      'lifecycle_stage', 'lifecyclestage', 'type', 'status', 'customer_status',
     ]);
     for (let rowIdx = 0; rowIdx < parsed.rows.length; rowIdx++) {
       const r = parsed.rows[rowIdx]!;
       const sourceRowNumber = parsed.rowSourceNumbers[rowIdx] ?? rowIdx + 1;
       const lineNumber = parsed.rowLineNumbers[rowIdx];
-      const name = firstNonEmpty(r, ['name', 'account_name', 'company_name', 'company', 'record_name', 'organization_name']);
+      const name = firstNonEmpty(r, companyNameKeys);
       const domainRaw = firstNonEmpty(r, [
         'domains', 'primary_domain', 'domain', 'domain_norm', 'website', 'company_domain_name', 'urls', 'web_url', 'company_website',
       ]);
       const allDomains = extractAllDomains(domainRaw);
       const domain = allDomains[0];
       const secondaryDomains = allDomains.slice(1);
-      const extId = firstNonEmpty(r, [
-        'id', 'record_id', 'record_id_companies', 'record_id_company', 'account_id', 'company_id', 'attio_id', 'apollo_id', 'apollo_account_id',
-        'hubspot_company_id', 'salesforce_account_id', 'company_record_id', 'object_record_id', 'external_id', 'external_id__c',
-      ]);
+      const extId = firstNonEmpty(r, companyExtIdKeys);
       if (!name && !domain && !extId) {
         warnings.push(`${source}: skipped empty company row`);
         continue;
@@ -1652,8 +1792,21 @@ export function parseIncumbentCrmExport(
       const companyCurrencyExplicit = currency !== undefined;
 
       const industry = firstNonEmpty(r, ['industry', 'categories', 'category', 'sector']) || undefined;
-      const stageRaw = firstNonEmpty(r, ['lifecycle_stage', 'type', 'status', 'customer_status']);
+      const stageRaw = firstNonEmpty(r, ['lifecycle_stage', 'lifecyclestage', 'type', 'status', 'customer_status']);
       const lifecycleStage = stageRaw ? (/customer|client/i.test(stageRaw) ? 'customer' : 'prospect') : undefined;
+      const rawEmployees = firstNonEmpty(r, companyEmployeeKeys);
+      let employeeCount: number | undefined;
+      if (rawEmployees) {
+        const cleanedEmp = rawEmployees.replace(/[,\s]/g, '');
+        if (/^\d+$/.test(cleanedEmp)) {
+          employeeCount = Number(cleanedEmp);
+        }
+      }
+      const city = firstNonEmpty(r, ['city']) || undefined;
+      const state = firstNonEmpty(r, ['state']) || undefined;
+      const country = firstNonEmpty(r, ['country']) || undefined;
+      const explicitOwnerId = firstNonEmpty(r, ['owner_id']) || undefined;
+      const sourceOwnerId = firstNonEmpty(r, companyOwnerKeys) || undefined;
 
       const presentFields: string[] = [];
       if (name) presentFields.push('name');
@@ -1662,9 +1815,16 @@ export function parseIncumbentCrmExport(
       if (arrCents !== undefined || arrDeferredError) presentFields.push('arr_cents');
       if (currency) presentFields.push('currency');
       if (lifecycleStage) presentFields.push('lifecycle_stage');
+      if (employeeCount !== undefined) presentFields.push('employee_count');
+      if (city) presentFields.push('city');
+      if (state) presentFields.push('state');
+      if (country) presentFields.push('country');
+      if (explicitOwnerId) presentFields.push('owner_id');
+      if (sourceOwnerId) presentFields.push('source_owner_id');
 
       companies.push({
         name: name || undefined,
+        ...(extId ? { external_id: extId } : {}),
         domain_norm: domain,
         industry,
         arr_cents: arrCents,
@@ -1677,6 +1837,12 @@ export function parseIncumbentCrmExport(
         ...(annualRevDeferredError ? { annual_revenue_deferred_error: annualRevDeferredError } : {}),
         ...(estArrDeferredError ? { estimated_arr_deferred_error: estArrDeferredError } : {}),
         lifecycle_stage: lifecycleStage,
+        ...(employeeCount !== undefined ? { employee_count: employeeCount } : {}),
+        ...(city ? { city } : {}),
+        ...(state ? { state } : {}),
+        ...(country ? { country } : {}),
+        ...(explicitOwnerId ? { owner_id: explicitOwnerId } : {}),
+        ...(sourceOwnerId ? { source_owner_id: sourceOwnerId } : {}),
         present_fields: presentFields,
         external_refs: extId ? { [`${source}_id`]: extId } : {},
         custom_fields: customFields,
@@ -1687,19 +1853,27 @@ export function parseIncumbentCrmExport(
   if (files.peopleCsv?.trim()) {
     const parsed = parseStrictMigrationCsv(files.peopleCsv, 'person', 'people_csv');
     const personAssocCompanyIdKeys = [
-      'associated_company_ids', 'associated_company_id', 'associated_account_ids', 'associated_account_id',
+      'associated_company_ids', 'associated_company_id', 'associatedcompanyid', 'associated_account_ids', 'associated_account_id',
       'record_id_companies', 'record_id_company',
       'company_id', 'account_id', 'accountid', 'primary_company_id',
     ] as const;
     const personExtIdKeys = [
-      'id', 'record_id', 'record_id_contacts', 'record_id_contact',
+      'id', 'hs_object_id', 'record_id', 'record_id_contacts', 'record_id_contact',
       'contact_id', 'person_id', 'attio_id', 'apollo_id', 'apollo_contact_id',
       'hubspot_contact_id', 'salesforce_contact_id', 'contact_record_id', 'object_record_id', 'external_id', 'external_id__c',
     ] as const;
+    const personPhoneKeys = [
+      'phone', 'mobilephone', 'phone_number', 'mobile_phone', 'work_phone', 'direct_phone',
+      'corporate_phone', 'work_direct_phone', 'first_phone',
+    ] as const;
+    const personOwnerKeys = ['owner_id', 'hubspot_owner_id', 'ownerid', 'contact_owner'] as const;
     const knownKeys = new Set<string>([
       ...ALL_RECOGNIZED_EMAIL_COLUMN_KEYS,
       'firstname', 'first_name', 'lastname', 'last_name', 'full_name', 'name', 'person_name',
-      'title', 'job_title', 'role', 'headline',
+      'title', 'job_title', 'jobtitle', 'role', 'headline',
+      ...personPhoneKeys,
+      'lifecyclestage', 'lifecycle_stage', 'hs_lead_status', 'lead_status', 'leadstatus',
+      ...personOwnerKeys,
       'company_domain', 'company_domains', 'associated_company_domain', 'primary_company_domain', 'company_website', 'website',
       'account_name', 'associated_company', 'primary_company', 'company', 'company_name', 'organization',
       'groups', 'folk_groups', 'lists', 'list', 'list_name', 'attio_lists', 'collections',
@@ -1733,7 +1907,24 @@ export function parseIncumbentCrmExport(
         firstName = split.first_name;
         lastName = split.last_name ?? '';
       }
-      const title = firstNonEmpty(r, ['title', 'job_title', 'role', 'headline']) || undefined;
+      const title = firstNonEmpty(r, ['title', 'job_title', 'jobtitle', 'role', 'headline']) || undefined;
+      const phones: string[] = [];
+      const seenPhones = new Set<string>();
+      for (const pk of personPhoneKeys) {
+        const rawPhone = r[pk];
+        if (rawPhone === undefined || rawPhone === null) continue;
+        for (const piece of String(rawPhone).split(/[;,|]+/)) {
+          const cleaned = piece.trim();
+          if (cleaned && !seenPhones.has(cleaned)) {
+            seenPhones.add(cleaned);
+            phones.push(cleaned);
+          }
+        }
+      }
+      const lifecycleStage = firstNonEmpty(r, ['lifecyclestage', 'lifecycle_stage']) || undefined;
+      const leadStatus = firstNonEmpty(r, ['hs_lead_status', 'lead_status', 'leadstatus']) || undefined;
+      const explicitOwnerId = firstNonEmpty(r, ['owner_id']) || undefined;
+      const sourceOwnerId = firstNonEmpty(r, personOwnerKeys) || undefined;
       const companyDomain = extractFirstDomain(
         firstNonEmpty(r, [
           'company_domain', 'company_domains', 'associated_company_domain', 'primary_company_domain', 'company_website', 'website',
@@ -1798,9 +1989,14 @@ export function parseIncumbentCrmExport(
       const presentFields: string[] = [];
       if (email) presentFields.push('primary_email_norm');
       if (allEmails.length > 0) presentFields.push('emails_json');
+      if (phones.length > 0) presentFields.push('phones_json');
       if (firstName) presentFields.push('first_name');
       if (lastName) presentFields.push('last_name');
       if (title) presentFields.push('title');
+      if (lifecycleStage) presentFields.push('lifecycle_stage');
+      if (leadStatus) presentFields.push('lead_status');
+      if (explicitOwnerId) presentFields.push('owner_id');
+      if (sourceOwnerId) presentFields.push('source_owner_id');
       if (companyDomain) presentFields.push('company_domain');
       if (companyName) presentFields.push('company_name');
       if (associatedCompanyIds.length > 0) presentFields.push('associated_company_ids');
@@ -1809,9 +2005,15 @@ export function parseIncumbentCrmExport(
       people.push({
         first_name: firstName || undefined,
         last_name: lastName || undefined,
+        ...(extId ? { external_id: extId } : {}),
         primary_email_norm: email,
         ...(allEmails.length > 0 ? { emails_json: allEmails } : {}),
+        ...(phones.length > 0 ? { phones_json: phones } : {}),
         title,
+        ...(lifecycleStage ? { lifecycle_stage: lifecycleStage } : {}),
+        ...(leadStatus ? { lead_status: leadStatus } : {}),
+        ...(explicitOwnerId ? { owner_id: explicitOwnerId } : {}),
+        ...(sourceOwnerId ? { source_owner_id: sourceOwnerId } : {}),
         company_domain: companyDomain,
         company_name: companyName,
         ...(associatedCompanyIds.length > 0 ? { associated_company_ids: associatedCompanyIds } : {}),
@@ -1826,28 +2028,37 @@ export function parseIncumbentCrmExport(
   if (files.dealsCsv?.trim()) {
     const parsed = parseStrictMigrationCsv(files.dealsCsv, 'deal', 'deals_csv');
     const dealAssocCompanyIdKeys = [
-      'associated_company_ids', 'associated_company_id', 'associated_account_ids', 'associated_account_id',
+      'associated_company_ids', 'associated_company_id', 'associatedcompanyid', 'associated_account_ids', 'associated_account_id',
       'record_id_companies', 'record_id_company',
       'company_id', 'account_id', 'accountid', 'primary_company_id',
     ] as const;
     const dealAssocContactIdKeys = [
-      'associated_contact_ids', 'associated_contact_id', 'associated_person_ids', 'associated_person_id',
+      'associated_contact_ids', 'associated_contact_id', 'associatedcontactid', 'associatedvids', 'associated_person_ids', 'associated_person_id',
       'record_id_contacts', 'record_id_contact',
       'contact_id', 'contactid', 'primary_contact_id', 'primary_person_id',
     ] as const;
     const dealExtIdKeys = [
-      'id', 'record_id', 'record_id_deals', 'record_id_deal',
+      'id', 'hs_object_id', 'record_id', 'record_id_deals', 'record_id_deal',
       'deal_id', 'opportunity_id', 'attio_id', 'apollo_id', 'apollo_deal_id',
       'hubspot_deal_id', 'salesforce_opportunity_id', 'deal_record_id', 'object_record_id', 'external_id', 'external_id__c',
     ] as const;
+    const dealTitleKeys = [
+      'name', 'opportunity_name', 'opportunityname', 'deal_name', 'dealname', 'title', 'record_name', 'recordname',
+    ] as const;
+    const dealStageKeys = [
+      'stage_slug', 'stagename', 'deal_stage', 'dealstage', 'stage', 'status', 'pipeline_stage', 'opportunity_stage',
+    ] as const;
+    const dealOwnerKeys = ['owner_id', 'hubspot_owner_id', 'ownerid', 'deal_owner', 'opportunity_owner'] as const;
     const knownKeys = new Set<string>([
-      'name', 'opportunity_name', 'deal_name', 'title', 'record_name',
+      ...dealTitleKeys,
       'pipeline', 'pipeline_slug', 'deal_pipeline',
-      'stage_slug', 'stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage',
+      ...dealStageKeys,
       'amount', 'deal_value', 'value', 'estimated_value', 'deal_amount', 'amount_cents',
       ...DEAL_RECOGNIZED_CURRENCY_COLUMNS,
       'probability', 'deal_probability', 'win_probability', 'close_probability', 'probability_bps', 'hs_deal_stage_probability',
       'closedate', 'close_date', 'expected_close_date', 'target_close_date',
+      ...dealOwnerKeys,
+      'dealtype', 'deal_type', 'description', 'deal_description',
       'company_domain', 'account_domain', 'associated_company_domain', 'associated_company_domains', 'domains',
       'account_name', 'associated_company', 'associated_company_name', 'company', 'company_name',
       'contact_email', 'primary_contact_email', 'associated_people', 'associated_person_email', 'associated_contacts', 'people_emails', 'email',
@@ -1859,7 +2070,7 @@ export function parseIncumbentCrmExport(
       const r = parsed.rows[rowIdx]!;
       const sourceRowNumber = parsed.rowSourceNumbers[rowIdx] ?? rowIdx + 1;
       const lineNumber = parsed.rowLineNumbers[rowIdx];
-      const title = firstNonEmpty(r, ['name', 'opportunity_name', 'deal_name', 'title', 'record_name']);
+      const title = firstNonEmpty(r, dealTitleKeys);
       if (!title) {
         warnings.push(`${source}: skipped deal row without title`);
         continue;
@@ -1888,7 +2099,7 @@ export function parseIncumbentCrmExport(
 
       const targetPipelineForStage = explicitCsvPipeline ?? defaultPipeline;
       const stagesForRow = opts.validStagesByPipeline?.get(targetPipelineForStage) ?? opts.validStages;
-      const rawStage = firstNonEmpty(r, ['stage_slug', 'stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage']);
+      const rawStage = firstNonEmpty(r, dealStageKeys);
       let stageSlug: string | undefined;
       let status: 'open' | 'won' | 'lost' | undefined;
       let stageMatchKind: StageMatchKind | undefined;
@@ -2011,12 +2222,23 @@ export function parseIncumbentCrmExport(
 
       const closeRaw = firstNonEmpty(r, ['closedate', 'close_date', 'expected_close_date', 'target_close_date']);
       let closeDate: string | undefined;
+      let ambiguousDateConflict: { message: string } | undefined;
       if (closeRaw) {
-        closeDate = parseIsoDate(closeRaw);
-        if (!closeDate) {
+        const parsedDate = parseImportDate(closeRaw, dateFormat);
+        if (parsedDate.ok) {
+          closeDate = parsedDate.date;
+        } else if (parsedDate.code === 'AMBIGUOUS_DATE_FORMAT') {
+          const msg = `${source}: ambiguous close date "${closeRaw}" for deal "${title}" (AMBIGUOUS_DATE_FORMAT: ${parsedDate.message ?? 'select mdy or dmy'})`;
+          warnings.push(msg);
+          ambiguousDateConflict = { message: msg };
+        } else {
           warnings.push(`${source}: invalid close date "${closeRaw}" for deal "${title}"`);
         }
       }
+      const dealType = firstNonEmpty(r, ['dealtype', 'deal_type']) || undefined;
+      const description = firstNonEmpty(r, ['description', 'deal_description']) || undefined;
+      const explicitOwnerId = firstNonEmpty(r, ['owner_id']) || undefined;
+      const sourceOwnerId = firstNonEmpty(r, dealOwnerKeys) || undefined;
 
       const companyDomain = extractFirstDomain(
         firstNonEmpty(r, ['company_domain', 'account_domain', 'associated_company_domain', 'associated_company_domains', 'domains']),
@@ -2091,6 +2313,26 @@ export function parseIncumbentCrmExport(
         continue;
       }
 
+      if (ambiguousDateConflict) {
+        conflicts.push({
+          object: 'deal',
+          reason: 'ambiguous_date',
+          code: 'AMBIGUOUS_DATE_FORMAT',
+          incoming_title: title,
+          incoming_external_id: extId || null,
+          incoming_close_date: closeRaw,
+          ...(currency ? { incoming_currency: currency } : {}),
+          ...(amountCents !== undefined ? { incoming_amount_cents: amountCents } : {}),
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          message: ambiguousDateConflict.message,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
+      }
+
       const customFields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(r)) {
         if (!knownKeys.has(k) && v !== undefined && v !== '') customFields[k] = v;
@@ -2109,14 +2351,33 @@ export function parseIncumbentCrmExport(
       if (currency !== undefined) presentFields.push('currency');
       if (probabilityBps !== undefined) presentFields.push('probability_bps');
       if (closeDate !== undefined) presentFields.push('close_date');
+      if (dealType !== undefined) presentFields.push('deal_type');
+      if (description !== undefined) presentFields.push('description');
+      if (explicitOwnerId !== undefined) presentFields.push('owner_id');
+      if (sourceOwnerId !== undefined) presentFields.push('source_owner_id');
       if (companyDomain !== undefined) presentFields.push('company_domain');
       if (companyName !== undefined) presentFields.push('company_name');
       if (contactEmail !== undefined) presentFields.push('contact_email');
       if (associatedCompanyIds.length > 0) presentFields.push('associated_company_ids');
       if (associatedContactIds.length > 0) presentFields.push('associated_contact_ids');
 
+      if (status === 'won') {
+        const wonCcy = currency ?? 'USD';
+        const wonAmt = amountCents ?? 0;
+        const quarter = closeDate ? toFiscalQuarter(closeDate) : null;
+        if (quarter) {
+          wonRevenueByQuarterRaw[quarter] ??= {};
+          wonRevenueByQuarterRaw[quarter]![wonCcy] = (wonRevenueByQuarterRaw[quarter]![wonCcy] ?? 0) + wonAmt;
+        } else {
+          wonRevenueByQuarterRaw.unattributed ??= {};
+          wonRevenueByQuarterRaw.unattributed[wonCcy] = (wonRevenueByQuarterRaw.unattributed[wonCcy] ?? 0) + wonAmt;
+          unattributedWonCents += wonAmt;
+        }
+      }
+
       deals.push({
         title,
+        ...(extId ? { external_id: extId } : {}),
         pipeline_slug: pipelineSlug,
         stage_slug: stageSlug,
         status,
@@ -2130,6 +2391,10 @@ export function parseIncumbentCrmExport(
         ...(amountDeferredError ? { amount_deferred_error: amountDeferredError } : {}),
         probability_bps: probabilityBps,
         close_date: closeDate,
+        ...(dealType !== undefined ? { deal_type: dealType } : {}),
+        ...(description !== undefined ? { description } : {}),
+        ...(explicitOwnerId !== undefined ? { owner_id: explicitOwnerId } : {}),
+        ...(sourceOwnerId !== undefined ? { source_owner_id: sourceOwnerId } : {}),
         company_domain: companyDomain,
         company_name: companyName,
         contact_email: contactEmail,
@@ -2142,5 +2407,15 @@ export function parseIncumbentCrmExport(
     }
   }
 
-  return { source, companies, people, deals, listAssignments, conflicts, warnings };
+  return {
+    source,
+    companies,
+    people,
+    deals,
+    listAssignments,
+    won_revenue_by_quarter: sortWonRevenueByQuarter(wonRevenueByQuarterRaw),
+    unattributed_won_cents: unattributedWonCents,
+    conflicts,
+    warnings,
+  };
 }
