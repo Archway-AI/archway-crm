@@ -1,6 +1,6 @@
 import { proposalReview } from './proposal-review.js';
 import { approvalCard } from './slack-decision.js';
-import { applicationMessage, bookingMessage, quoteMessage } from './buyer-messages.js';
+import { applicationMessage } from './buyer-messages.js';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -109,9 +109,9 @@ import {
 } from '@archwayai/crm-contracts/server';
 import {
   assertChannelPolicyAllowed,
-  buildPostSignEstateHandoff,
   buildRestIdempotencyActorScope,
   computeRestIdempotencyDigest,
+  CrmBuyerEffectOutboxRepository,
   CrmCoordinationRepository,
   CrmDealRoomRepository,
   CrmDomainError,
@@ -195,6 +195,7 @@ import {
   type TransactionalMailTransport,
 } from '@archwayai/crm-mail';
 import {
+  assertQuoteIssuable,
   buildQuoteIssueWarrantBinding,
   buildRecordUpdateWarrantBinding,
   buildWarrantBinding,
@@ -276,6 +277,7 @@ import {
 } from '@archwayai/crm-workers';
 import { computePipelineWaterfall } from '@archwayai/crm-semantic-layer';
 import { ConnectionsEventEmitter, type EventEmitterPort } from './events.js';
+import { createBuyerEffectDispatcher } from './buyer-effects.js';
 import { notifyAssignment, notifyLead } from './lead-events.js';
 import { mutateWithRecordEvent } from './record-events.js';
 import { storeClip } from './clipper.js';
@@ -726,6 +728,29 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
     return row;
   };
+  const buyerEffectOutbox = new CrmBuyerEffectOutboxRepository(cfg.repo.pool);
+  const buyerEffects = createBuyerEffectDispatcher({
+    outbox: buyerEffectOutbox,
+    phase2,
+    oauthBroker,
+    mailTransport,
+    mailFrom: cfg.mailFrom,
+    events,
+    notifyOwner: async (actor, input) => {
+      const row = await v20.createNotification(actor, input);
+      await events
+        .emit(actor.orgId, 'crm_notification_created', {
+          notification_id: row.id,
+          recipient_actor_id: row.recipient_actor_id,
+          kind: row.kind,
+          title: row.title,
+          href: row.href,
+          occurred_at: new Date().toISOString(),
+        })
+        .catch(() => {});
+      return row;
+    },
+  });
   const assertDealRoomReadable = async (actor: ActorContext, dealId: string) => {
     const policy = await resolveActorPolicy(actor);
     assertObjectAccess(policy, 'deal', 'read');
@@ -4598,6 +4623,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     const quote = await cfg.repo.getQuote(actor, quoteId);
+    assertQuoteIssuable(quote);
     const recipient = body.recipient_email ?? (quote.recipient_email ? String(quote.recipient_email) : '');
     if (!recipient) {
       throw new CrmDomainError(422, 'MISSING_RECIPIENT', 'recipient_email is required to approve & send quote');
@@ -4717,6 +4743,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const quoteId = c.req.param('quoteId');
     const body = (await c.req.json()) as { recipient_email?: string; warrant_token?: string };
     const quote = await cfg.repo.getQuote(actor, quoteId);
+    assertQuoteIssuable(quote);
     const recipient = body.recipient_email ?? (quote.recipient_email ? String(quote.recipient_email) : '');
     if (!recipient) throw new CrmDomainError(422, 'MISSING_RECIPIENT', 'recipient_email is required to issue quote');
 
@@ -6472,15 +6499,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
     const quoteId = String(room.quote.id);
     const existingSigners = await dealRoom.listQuoteSigners(verified.orgId, quoteId);
+    const quoteStatus = String(room.quote.status ?? '');
+    const quoteExpMs = room.quote.expires_at ? Date.parse(String(room.quote.expires_at)) : NaN;
+    const quoteExpired =
+      quoteStatus === 'expired' || (Number.isFinite(quoteExpMs) && quoteExpMs <= Date.now());
+    const quoteAcceptable =
+      (quoteStatus === 'draft' || quoteStatus === 'pending_approval' || quoteStatus === 'sent') && !quoteExpired;
 
-    let finalSigners = existingSigners;
-    if (existingSigners.length > 0 && String(room.quote.status) !== 'accepted') {
+    if (existingSigners.length > 0 && quoteAcceptable) {
       const signerResult = await dealRoom.recordSignerAction(verified.orgId, quoteId, {
         signer_email: parsed.signer_email,
         action: 'signed',
         po_number: parsed.po_number ?? null,
       });
-      finalSigners = signerResult.signers;
       if (!signerResult.allSigned) {
         await notifyAndBroadcast(
           {
@@ -6526,114 +6557,30 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     const out = await phase2.acceptPublicQuote(verified.orgId, verified.tokenSha256, parsed);
-    const sanitizedOut = { ...out, quote: sanitizePublicQuote(out.quote) };
+    const { outboxEffectKey, ...acceptResult } = out;
+    const sanitizedOut = { ...acceptResult, quote: sanitizePublicQuote(out.quote) };
     if (out.alreadyAccepted) {
-      return c.json({ ok: true, allSigned: true, already_accepted: true, ...sanitizedOut });
-    }
-
-    const signedAtIso = out.quote.signed_at ? new Date(String(out.quote.signed_at)).toISOString() : new Date().toISOString();
-    const handoffSigners =
-      finalSigners.length > 0
-        ? finalSigners
-        : [
-            {
-              id: 'single_signer',
-              org_id: verified.orgId,
-              quote_id: quoteId,
-              signer_role: 'business' as const,
-              signer_name: parsed.signer_name,
-              signer_email: parsed.signer_email,
-              signing_order: 1,
-              status: 'signed' as const,
-              po_number: parsed.po_number ?? null,
-              signed_at: new Date(signedAtIso),
-              created_at: new Date(signedAtIso),
-            },
-          ];
-
-    const estateHandoff = room.deal?.id
-      ? buildPostSignEstateHandoff({
-          orgId: verified.orgId,
-          quote: {
-            id: quoteId,
-            version_num: Number(out.quote.version_num),
-            title: String(out.quote.title),
-            currency: String(out.quote.currency ?? 'USD'),
-            signed_at: signedAtIso,
-            recipient_email: parsed.signer_email,
-          },
-          deal: {
-            id: String(room.deal.id),
-            title: String(room.deal.title ?? out.quote.title),
-            owner_id: room.deal.owner_id ? String(room.deal.owner_id) : null,
-          },
-          company: room.company
-            ? {
-                id: room.company.id ? String(room.company.id) : undefined,
-                name: String(room.company.name ?? ''),
-                domain_norm: room.company.domain_norm ? String(room.company.domain_norm) : null,
-                commerce_company_id: room.company.commerce_company_id ? String(room.company.commerce_company_id) : null,
-              }
-            : null,
-          signers: handoffSigners,
-          lineItems: room.line_items.map((li) => ({
-            id: String(li.id),
-            name: String(li.name),
-            sku: li.sku ? String(li.sku) : null,
-            quantity: Number(li.quantity),
-            unit_price_cents: Number(li.unit_price_cents),
-            discount_bps: Number(li.discount_bps ?? 0),
-            line_total_cents: Number(li.line_total_cents),
-            billing_interval: (String(li.billing_interval ?? 'one_time') as 'one_time' | 'monthly' | 'annual'),
-            commerce_variant_id: li.commerce_variant_id ? String(li.commerce_variant_id) : null,
-            selling_plan_id: li.selling_plan_id ? String(li.selling_plan_id) : null,
-          })),
-        })
-      : null;
-
-    await mailTransport.send({
-      to: [parsed.signer_email],
-      from: cfg.mailFrom,
-      ...quoteMessage(out.quote, parsed.signer_name),
-      category: 'quote_proposal',
-      idempotencyKey: `quote_accept_${String(out.quote.id)}`,
-      orgId: verified.orgId,
-      tags: { org_id: verified.orgId, quote_id: String(out.quote.id), deal_id: out.dealId },
-    });
-
-    if (out.dealTransitionedToWon) {
-      await events.emit(verified.orgId, 'crm_deal_won', {
-        deal_id: out.dealId,
-        stage_slug: out.wonStageSlug ?? 'closed_won',
-        amount_cents: Number(out.quote.total_cents),
-        currency: String(out.quote.currency),
-        estate_handoff_targets: [
-          ...(estateHandoff?.subscriptions ? ['archway-subscriptions'] : []),
-          ...(estateHandoff?.commerce ? ['archway-commerce'] : []),
-          ...(estateHandoff?.helpdesk ? ['archway-helpdesk'] : []),
-        ],
-        occurred_at: new Date().toISOString(),
+      const existingOutbox = await buyerEffectOutbox.getByKey(verified.orgId, outboxEffectKey).catch(() => null);
+      const deliveryPending = existingOutbox ? existingOutbox.status !== 'completed' : false;
+      return c.json({
+        ok: true,
+        allSigned: true,
+        already_accepted: true,
+        ...sanitizedOut,
+        ...(deliveryPending ? { delivery_pending: true } : {}),
       });
     }
-    await notifyAndBroadcast(
-      {
-        orgId: verified.orgId,
-        actorId: parsed.signer_name,
-        actorKind: 'sync',
-        sourceKind: 'sync',
-        role: 'admin',
-      },
-      {
-        recipient_actor_id: room.deal?.owner_id ? String(room.deal.owner_id) : 'operator',
-        kind: 'quote_signed',
-        title: `${parsed.signer_name} signed ${String(out.quote.title)}`,
-        body: `Quote v${out.quote.version_num} accepted (${out.quote.currency} ${(Number(out.quote.total_cents) / 100).toFixed(2)}).`,
-        object_slug: 'deal',
-        record_id: out.dealId,
-        href: `/records/deal/${out.dealId}`,
-      },
-    );
-    return c.json({ ok: true, allSigned: true, already_accepted: false, ...sanitizedOut, estate_handoff: estateHandoff });
+
+    const dispatched = await buyerEffects.dispatchByKey(verified.orgId, outboxEffectKey);
+    return c.json({
+      ok: true,
+      allSigned: true,
+      already_accepted: false,
+      ...sanitizedOut,
+      estate_handoff: dispatched.estateHandoff,
+      delivery_pending: dispatched.deliveryPending,
+      ...(dispatched.deliveryPending ? { pending_effects: dispatched.pendingEffects } : {}),
+    });
   });
 
   app.post('/v1/public/quotes/:token/checkout', async (c) => {
@@ -7156,10 +7103,18 @@ export function createCrmApp(cfg: CrmApiConfig) {
           ? String(portal.created_by)
           : null;
     const days = c.req.query('days') ? Number(c.req.query('days')) : 7;
+    const portalDurationMinutes =
+      typeof portalCfg.duration_minutes === 'number' &&
+      Number.isFinite(portalCfg.duration_minutes) &&
+      portalCfg.duration_minutes >= 15 &&
+      portalCfg.duration_minutes <= 120
+        ? Math.round(portalCfg.duration_minutes)
+        : undefined;
     const externalBusy = await oauthBroker.fetchExternalCalendarBusy(verified.orgId, hostOwnerId, { daysAhead: days });
     const [availability, branding] = await Promise.all([
       workspace.computeFreeBusySlots(verified.orgId, hostOwnerId, {
         daysAhead: days,
+        durationMinutes: portalDurationMinutes,
         observedProvider: externalBusy.provider,
         externalBusy: externalBusy.busy,
       }),
@@ -7220,81 +7175,41 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
     const parsed = publicBookingSubmitSchema.parse(await c.req.json());
-    const out = await phase2.createPublicBooking(verified.orgId, verified.tokenSha256, parsed);
-    const hostOwnerId = out.booking?.host_owner_id ? String(out.booking.host_owner_id) : null;
-    const startAtIso = out.booking?.slot_start_at
-      ? new Date(String(out.booking.slot_start_at)).toISOString()
-      : new Date(parsed.slot_start_at).toISOString();
-    const fallbackDurationMin = parsed.duration_minutes ?? 30;
-    const endAtIso = out.booking?.slot_end_at
-      ? new Date(String(out.booking.slot_end_at)).toISOString()
-      : new Date(new Date(startAtIso).getTime() + fallbackDurationMin * 60_000).toISOString();
-    const effectiveDurationMin = Math.max(
-      1,
-      Math.round((new Date(endAtIso).getTime() - new Date(startAtIso).getTime()) / 60_000) || fallbackDurationMin,
-    );
-    const calendarEvent = await oauthBroker.createExternalCalendarEvent(verified.orgId, hostOwnerId, {
-      summary: `B2B Discovery Call · ${parsed.company_name || parsed.guest_name}`,
-      description: parsed.notes || 'Scheduled via Archway CRM Booking Portal.',
-      startAt: startAtIso,
-      endAt: endAtIso,
-      attendeeEmail: parsed.guest_email,
-      attendeeName: parsed.guest_name,
-      timezone: parsed.timezone,
-      createConferenceLink: true,
-    });
+    const portal = await phase2.resolvePortalToken(verified.orgId, verified.tokenSha256, 'booking_link');
+    const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    const hostOwnerId =
+      typeof portalCfg.host_owner_id === 'string' && portalCfg.host_owner_id.trim()
+        ? portalCfg.host_owner_id.trim()
+        : portal.created_by
+          ? String(portal.created_by)
+          : null;
+    const startMs = Date.parse(parsed.slot_start_at);
+    const externalBusy =
+      Number.isFinite(startMs) && startMs > Date.now()
+        ? await oauthBroker.fetchExternalCalendarBusy(verified.orgId, hostOwnerId, {
+            fromDate: new Date(startMs - 2 * 3_600_000),
+            daysAhead: 1,
+          })
+        : { synced: false, provider: null, busy: [] };
 
-    await mailTransport.send({
-      to: [parsed.guest_email],
-      from: cfg.mailFrom,
-      ...bookingMessage(parsed.guest_name, effectiveDurationMin, startAtIso, parsed.timezone, calendarEvent?.meetingLink),
-      category: 'booking_confirmation',
-      idempotencyKey: `booking_${String(out.booking.id)}`,
-      orgId: verified.orgId,
-      tags: { org_id: verified.orgId },
+    const out = await phase2.createPublicBooking(verified.orgId, verified.tokenSha256, parsed, {
+      externalBusy: externalBusy.busy,
     });
+    const dispatched = await buyerEffects.dispatchByKey(verified.orgId, out.outboxEffectKey);
 
-    const pausedCadences = out.personId
-      ? await phase2.pauseActiveCadencesForPerson(verified.orgId, out.personId, 'meeting_booked').catch(() => [])
-      : [];
-    for (const paused of pausedCadences) {
-      await events.emit(verified.orgId, 'crm_cadence_updated', {
-        cadence_run_id: paused.id,
-        cadence_slug: paused.cadence_slug,
-        action: 'pause',
-        status: 'paused',
-        reason: 'meeting_booked',
-        occurred_at: new Date().toISOString(),
-      });
-    }
-
-    await events.emit(verified.orgId, 'crm_booking_created', {
-      booking_id: String(out.booking.id),
-      guest_name: parsed.guest_name,
-      guest_email: parsed.guest_email,
-      slot_start_at: startAtIso,
-      cadences_paused: pausedCadences.length,
-      calendar_event_id: calendarEvent?.externalEventId ?? null,
-      occurred_at: new Date().toISOString(),
-    });
-    await notifyAndBroadcast(
+    return c.json(
       {
-        orgId: verified.orgId,
-        actorId: parsed.guest_name,
-        actorKind: 'sync',
-        sourceKind: 'sync',
-        role: 'admin',
+        ok: true,
+        booking: out.booking,
+        personId: out.personId,
+        companyId: out.companyId,
+        cadences_paused: dispatched.cadencesPaused,
+        calendar_event: dispatched.calendarEvent,
+        delivery_pending: dispatched.deliveryPending,
+        ...(dispatched.deliveryPending ? { pending_effects: dispatched.pendingEffects } : {}),
       },
-      {
-        recipient_actor_id: hostOwnerId ?? 'operator',
-        kind: 'booking_created',
-        title: `${parsed.guest_name} booked a ${parsed.duration_minutes}m meeting`,
-        body: `${parsed.company_name ? `${parsed.company_name} · ` : ''}${parsed.slot_start_at} (${parsed.timezone})`,
-        href: '/today',
-      },
+      201,
     );
-
-    return c.json({ ok: true, ...out, cadences_paused: pausedCadences.length, calendar_event: calendarEvent }, 201);
   });
 
   // =========================================================================
@@ -12353,5 +12268,5 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json(response);
   });
 
-  return { app, events: emitter };
+  return { app, events: emitter, drainBuyerEffectOutbox: buyerEffects.drainBuyerEffectOutbox };
 }

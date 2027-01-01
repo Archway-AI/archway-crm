@@ -280,6 +280,8 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
       const json = (await res.json()) as {
         ok?: boolean;
         status?: string;
+        delivery_status?: string;
+        simulated?: boolean;
         provider?: string;
         ledgerReceiptId?: string;
         actionId?: string;
@@ -292,14 +294,15 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
         return;
       }
 
-      if (json.status === 'pending_approval' || json.status === 'sent') {
+      const outcome = classifyQuoteDecisionResponse(json, initialData.source === 'preview');
+      if (outcome.kind !== 'uncertain') {
         setUncertain(previous => {
           const next = new Set(previous);
           next.delete(qid);
           return next;
         });
       }
-      if (json.status === 'pending_approval') {
+      if (outcome.kind === 'pending_approval') {
         setQuotes((prev) =>
           prev.map((q) =>
             String(q.id) === qid
@@ -321,14 +324,31 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
         return;
       }
 
-      if (json.status !== 'sent') {
+      if (outcome.kind === 'simulated') {
+        setQuotes((prev) =>
+          initialData.source === 'preview'
+            ? prev.filter((q) => String(q.id) !== qid)
+            : prev.map((q) =>
+                String(q.id) === qid
+                  ? { ...q, status: json.status ?? q.status, delivery_status: 'simulated' }
+                  : q,
+              ),
+        );
+        setStatusBanner({
+          tone: 'success',
+          text: outcome.bannerText,
+        });
+        return;
+      }
+
+      if (outcome.kind !== 'sent') {
         deliveryFailed(qid);
         return;
       }
       setQuotes((prev) => prev.filter((q) => String(q.id) !== qid));
       setStatusBanner({
         tone: 'success',
-        text: initialData.source === 'preview' || json.provider === 'sandbox' ? 'Sample quote reviewed. No email sent.' : 'Quote sent.',
+        text: outcome.bannerText,
       });
     } catch {
       deliveryFailed(qid);
@@ -1390,8 +1410,51 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
   );
 }
 
+export function isSimulatedDeliveryProvider(provider?: string | null): boolean {
+  return provider === 'sandbox' || provider === 'shadow_sink' || provider === 'shadow';
+}
+
+export function classifyQuoteDecisionResponse(
+  json: {
+    status?: string;
+    delivery_status?: string;
+    simulated?: boolean;
+    provider?: string | null;
+  },
+  isPreview = false,
+):
+  | { kind: 'pending_approval' }
+  | { kind: 'simulated'; bannerText: string }
+  | { kind: 'sent'; bannerText: string }
+  | { kind: 'uncertain' } {
+  const simulated =
+    json.simulated === true ||
+    json.delivery_status === 'simulated' ||
+    isSimulatedDeliveryProvider(json.provider);
+  if (simulated) {
+    return {
+      kind: 'simulated',
+      bannerText: isPreview
+        ? 'Sample quote reviewed. No email sent.'
+        : json.provider === 'shadow_sink' || json.provider === 'shadow'
+          ? 'Quote delivery simulated via shadow sink. No external email sent.'
+          : 'Sample quote reviewed. No email sent.',
+    };
+  }
+  if (json.status === 'pending_approval') {
+    return { kind: 'pending_approval' };
+  }
+  if (json.status === 'sent') {
+    return {
+      kind: 'sent',
+      bannerText: isPreview ? 'Sample quote reviewed. No email sent.' : 'Quote sent.',
+    };
+  }
+  return { kind: 'uncertain' };
+}
+
 export function approvalResult(sample: boolean, provider?: string | null) {
-  if (sample || provider === 'sandbox') return 'Sample proposal reviewed. No email sent.';
+  if (sample || isSimulatedDeliveryProvider(provider)) return 'Sample proposal reviewed. No email sent.';
   return provider ? 'Approval recorded. Check History for delivery details.' :
     'Approval recorded. Check the record to see whether the change was applied.';
 }

@@ -102,6 +102,7 @@ DECLARE
     'crm_local_users',
     'crm_local_warrants',
     'crm_rest_idempotency_keys',
+    'crm_buyer_effect_outbox',
     'crm_audit_events',
     'crm_config_revisions'
   ];
@@ -192,6 +193,10 @@ BEGIN
   IF to_regprocedure('public.crm_connections_due_orgs(text)') IS NOT NULL THEN
     EXECUTE 'REVOKE ALL ON FUNCTION public.crm_connections_due_orgs(text) FROM PUBLIC';
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.crm_connections_due_orgs(text) TO %I', app_role);
+  END IF;
+  IF to_regprocedure('public.crm_buyer_effect_due_orgs(integer)') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.crm_buyer_effect_due_orgs(integer) FROM PUBLIC';
+    EXECUTE format('GRANT EXECUTE ON FUNCTION public.crm_buyer_effect_due_orgs(integer) TO %I', app_role);
   END IF;
   IF to_regprocedure('public.crm_reject_immutable_change()') IS NOT NULL THEN
     EXECUTE 'REVOKE ALL ON FUNCTION public.crm_reject_immutable_change() FROM PUBLIC';

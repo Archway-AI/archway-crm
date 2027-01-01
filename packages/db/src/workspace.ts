@@ -25,13 +25,129 @@ export interface FreeBusySlot {
   time_label: string;
 }
 
-const DEFAULT_WORKING_HOURS: WorkingHoursRule = {
+export const DEFAULT_WORKING_HOURS: WorkingHoursRule = {
   days: [1, 2, 3, 4, 5],
   startHour: 9,
   endHour: 17,
   slotMinutes: 30,
   bufferMinutes: 15,
 };
+
+const WEEKDAY_NAME_TO_INDEX: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+export function normalizeWorkingHours(raw?: Partial<WorkingHoursRule> | null): WorkingHoursRule {
+  return {
+    days: Array.isArray(raw?.days) && raw.days.length > 0 ? raw.days : DEFAULT_WORKING_HOURS.days,
+    startHour:
+      typeof raw?.startHour === 'number' && Number.isFinite(raw.startHour)
+        ? raw.startHour
+        : DEFAULT_WORKING_HOURS.startHour,
+    endHour:
+      typeof raw?.endHour === 'number' && Number.isFinite(raw.endHour)
+        ? raw.endHour
+        : DEFAULT_WORKING_HOURS.endHour,
+    slotMinutes: Math.max(
+      15,
+      typeof raw?.slotMinutes === 'number' && Number.isFinite(raw.slotMinutes)
+        ? raw.slotMinutes
+        : DEFAULT_WORKING_HOURS.slotMinutes,
+    ),
+    bufferMinutes: Math.max(
+      0,
+      typeof raw?.bufferMinutes === 'number' && Number.isFinite(raw.bufferMinutes)
+        ? raw.bufferMinutes
+        : DEFAULT_WORKING_HOURS.bufferMinutes,
+    ),
+  };
+}
+
+function getLocalDateParts(
+  date: Date,
+  timeZone: string,
+): { dateKey: string; dow: number; minutesSinceMidnight: number } | null {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      weekday: 'short',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(date);
+    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+    const dow = WEEKDAY_NAME_TO_INDEX[get('weekday')];
+    const hour = Number(get('hour'));
+    const minute = Number(get('minute'));
+    const second = Number(get('second'));
+    if (dow === undefined || !Number.isFinite(hour) || !Number.isFinite(minute) || !Number.isFinite(second)) {
+      return null;
+    }
+    return {
+      dateKey: `${get('year')}-${get('month')}-${get('day')}`,
+      dow,
+      minutesSinceMidnight: hour * 60 + minute + second / 60,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function isSlotWithinWorkingHours(
+  startDate: Date,
+  endDate: Date,
+  rawWorkingHours: Partial<WorkingHoursRule> | null | undefined,
+  timeZone: string,
+): boolean {
+  const wh = normalizeWorkingHours(rawWorkingHours);
+  const startLocal = getLocalDateParts(startDate, timeZone) ?? getLocalDateParts(startDate, 'UTC');
+  const endLocal = getLocalDateParts(endDate, timeZone) ?? getLocalDateParts(endDate, 'UTC');
+  if (!startLocal || !endLocal) return false;
+  if (!wh.days.includes(startLocal.dow)) return false;
+
+  const endMinutes =
+    endLocal.dateKey === startLocal.dateKey
+      ? endLocal.minutesSinceMidnight
+      : endLocal.minutesSinceMidnight === 0 && endDate.getTime() - startDate.getTime() <= 24 * 3_600_000
+        ? 24 * 60
+        : -1;
+  if (endMinutes <= startLocal.minutesSinceMidnight) return false;
+  return startLocal.minutesSinceMidnight >= wh.startHour * 60 && endMinutes <= wh.endHour * 60;
+}
+
+export function hasBusyIntervalConflict(
+  startMs: number,
+  endMs: number,
+  busyIntervals: ReadonlyArray<{ startMs: number; endMs: number }>,
+  bufferMinutes = 0,
+): boolean {
+  const bufferMs = Math.max(0, bufferMinutes) * 60_000;
+  return busyIntervals.some((b) => startMs < b.endMs + bufferMs && endMs > b.startMs - bufferMs);
+}
+
+export function parseExternalBusyIntervals(
+  externalBusy?: ReadonlyArray<{ start: string; end: string }>,
+): Array<{ startMs: number; endMs: number }> {
+  const out: Array<{ startMs: number; endMs: number }> = [];
+  for (const ext of externalBusy ?? []) {
+    const s = new Date(ext.start).getTime();
+    const e = new Date(ext.end).getTime();
+    if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
+      out.push({ startMs: s, endMs: e });
+    }
+  }
+  return out;
+}
 
 function getTzOffsetMinutesAt(dateUtc: Date, timeZone: string): number {
   try {
@@ -55,22 +171,28 @@ function getTzOffsetMinutesAt(dateUtc: Date, timeZone: string): number {
 export function generateFreeBusySlots(opts: {
   workingHours?: Partial<WorkingHoursRule>;
   busyIntervals?: Array<{ startMs: number; endMs: number }>;
+  durationMinutes?: number;
   fromDate?: Date;
   daysAhead?: number;
   maxSlots?: number;
   timezone?: string;
 }): FreeBusySlot[] {
-  const wh: WorkingHoursRule = {
-    days: opts.workingHours?.days?.length ? opts.workingHours.days : DEFAULT_WORKING_HOURS.days,
-    startHour: opts.workingHours?.startHour ?? DEFAULT_WORKING_HOURS.startHour,
-    endHour: opts.workingHours?.endHour ?? DEFAULT_WORKING_HOURS.endHour,
-    slotMinutes: Math.max(15, opts.workingHours?.slotMinutes ?? DEFAULT_WORKING_HOURS.slotMinutes),
-    bufferMinutes: Math.max(0, opts.workingHours?.bufferMinutes ?? DEFAULT_WORKING_HOURS.bufferMinutes),
-  };
+  const wh = normalizeWorkingHours(opts.workingHours);
+  const durationMinutes = Math.max(
+    15,
+    Math.min(
+      120,
+      Math.round(
+        typeof opts.durationMinutes === 'number' && Number.isFinite(opts.durationMinutes)
+          ? opts.durationMinutes
+          : wh.slotMinutes,
+      ),
+    ),
+  );
   const tz = opts.timezone ?? 'America/New_York';
   const busy = opts.busyIntervals ?? [];
-  const bufferMs = wh.bufferMinutes * 60_000;
-  const slotMs = wh.slotMinutes * 60_000;
+  const stepMs = wh.slotMinutes * 60_000;
+  const durationMs = durationMinutes * 60_000;
   const now = opts.fromDate ?? new Date();
   const minStartMs = now.getTime() + 60 * 60_000;
   const daysAhead = Math.min(Math.max(opts.daysAhead ?? 7, 1), 30);
@@ -103,17 +225,18 @@ export function generateFreeBusySlots(opts: {
     const windowStartMs = localMidnightUtcMs + wh.startHour * 3_600_000;
     const windowEndMs = localMidnightUtcMs + wh.endHour * 3_600_000;
 
-    for (let cursor = windowStartMs; cursor + slotMs <= windowEndMs && out.length < maxSlots; cursor += slotMs) {
+    for (let cursor = windowStartMs; cursor + durationMs <= windowEndMs && out.length < maxSlots; cursor += stepMs) {
       if (cursor < minStartMs) continue;
-      const slotEnd = cursor + slotMs;
-      const conflicts = busy.some((b) => cursor < b.endMs + bufferMs && slotEnd > b.startMs - bufferMs);
-      if (conflicts) continue;
-
+      const slotEnd = cursor + durationMs;
       const sDate = new Date(cursor);
+      const eDate = new Date(slotEnd);
+      if (!isSlotWithinWorkingHours(sDate, eDate, wh, tz)) continue;
+      if (hasBusyIntervalConflict(cursor, slotEnd, busy, wh.bufferMinutes)) continue;
+
       out.push({
         start_at: sDate.toISOString(),
-        end_at: new Date(slotEnd).toISOString(),
-        duration_minutes: wh.slotMinutes,
+        end_at: eDate.toISOString(),
+        duration_minutes: durationMinutes,
         day_label: dayFmt.format(sDate),
         time_label: timeFmt.format(sDate),
       });
@@ -220,6 +343,7 @@ export class CrmWorkspaceRepository {
     opts: {
       daysAhead?: number;
       maxSlots?: number;
+      durationMinutes?: number;
       fromDate?: Date;
       observedProvider?: string | null;
       externalBusy?: Array<{ start: string; end: string }>;
@@ -290,22 +414,19 @@ export class CrmWorkspaceRepository {
       bookings: [],
     };
 
-    const busyIntervals: Array<{ startMs: number; endMs: number }> = data.bookings.map((b) => ({
-      startMs: new Date(b.slot_start_at).getTime(),
-      endMs: new Date(b.slot_end_at).getTime(),
-    }));
-    for (const ext of opts.externalBusy ?? []) {
-      const s = new Date(ext.start).getTime();
-      const e = new Date(ext.end).getTime();
-      if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
-        busyIntervals.push({ startMs: s, endMs: e });
-      }
-    }
+    const busyIntervals: Array<{ startMs: number; endMs: number }> = [
+      ...data.bookings.map((b) => ({
+        startMs: new Date(b.slot_start_at).getTime(),
+        endMs: new Date(b.slot_end_at).getTime(),
+      })),
+      ...parseExternalBusyIntervals(opts.externalBusy),
+    ];
 
     const timezone = data.cal?.timezone ?? 'America/New_York';
     const slots = generateFreeBusySlots({
       workingHours: data.cal?.working_hours_json ?? DEFAULT_WORKING_HOURS,
       busyIntervals,
+      durationMinutes: opts.durationMinutes,
       fromDate: opts.fromDate,
       daysAhead: opts.daysAhead ?? 7,
       maxSlots: opts.maxSlots ?? 9,

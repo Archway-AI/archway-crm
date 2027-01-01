@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import {
   assertNonPrivilegedRuntimeRole,
@@ -15,8 +17,11 @@ import {
 import { HttpActionLedgerClient } from '@archwayai/crm-mcp';
 import { resolveCrmAiClientFromEnv } from '@archwayai/crm-workers';
 import { createCrmApp } from './app.js';
+import { drainDueBuyerEffectsAcrossOrgs } from './buyer-effects.js';
 import { ConnectionsEventEmitter } from './events.js';
 import { resolveApiSecretsFromEnv } from './runtime-config.js';
+
+export { drainDueBuyerEffectsAcrossOrgs };
 
 function nonEmpty(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
@@ -58,8 +63,9 @@ async function main() {
 
   const consoleUrl = nonEmpty(process.env.ARCHWAY_CONSOLE_URL)?.replace(/\/+$/, '');
   const consoleClientId = nonEmpty(process.env.ARCHWAY_CONSOLE_CLIENT_ID);
+  const defaultOrgId = nonEmpty(process.env.ARCHWAY_CRM_ORG_ID) ?? 'org_demo';
 
-  const { app } = createCrmApp({
+  const { app, drainBuyerEffectOutbox } = createCrmApp({
     repo: new CrmRepository(pool),
     mail,
     shadow,
@@ -92,7 +98,7 @@ async function main() {
     auth: {
       standaloneToken: secrets.standaloneToken,
       allowStandaloneFallback: process.env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK === '1',
-      defaultOrgId: nonEmpty(process.env.ARCHWAY_CRM_ORG_ID) ?? 'org_demo',
+      defaultOrgId,
       ...(consoleUrl
         ? {
             consoleAuth: {
@@ -130,7 +136,45 @@ async function main() {
     }, 5_000);
     outboxTimer.unref();
     server.once('close', () => {
-      if (outboxTimer) clearInterval(outboxTimer);
+      if (outboxTimer) {
+        clearInterval(outboxTimer);
+        outboxTimer = null;
+      }
+    });
+  }
+
+  let buyerEffectTimer: ReturnType<typeof setInterval> | null = null;
+  {
+    let buyerEffectRunning = false;
+    buyerEffectTimer = setInterval(async () => {
+      if (buyerEffectRunning) return;
+      buyerEffectRunning = true;
+      try {
+        await drainDueBuyerEffectsAcrossOrgs({
+          pool,
+          drainBuyerEffectOutbox,
+          fallbackOrgIds: [defaultOrgId],
+          onError: (orgId, err) => {
+            console.error('CRM buyer-effect outbox scan failed', {
+              orgId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          },
+        });
+      } catch (err) {
+        console.error('CRM buyer-effect outbox loop error', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        buyerEffectRunning = false;
+      }
+    }, 5_000);
+    buyerEffectTimer.unref();
+    server.once('close', () => {
+      if (buyerEffectTimer) {
+        clearInterval(buyerEffectTimer);
+        buyerEffectTimer = null;
+      }
     });
   }
   // Keep upstream HTTP keep-alive sockets warm past Node's 5s default so Cloudflare
@@ -148,6 +192,10 @@ async function main() {
     if (outboxTimer) {
       clearInterval(outboxTimer);
       outboxTimer = null;
+    }
+    if (buyerEffectTimer) {
+      clearInterval(buyerEffectTimer);
+      buyerEffectTimer = null;
     }
     const forceTimer = setTimeout(() => {
       console.error('archway-crm-api shutdown timed out after 10s; forcing exit');
@@ -171,7 +219,16 @@ async function main() {
   process.once('SIGTERM', () => shutdown('SIGTERM'));
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const isEntrypoint = Boolean(
+  process.argv[1] &&
+    (resolve(process.argv[1]) === fileURLToPath(import.meta.url) ||
+      process.argv[1].endsWith('/server.js') ||
+      process.argv[1].endsWith('/server.ts')),
+);
+
+if (isEntrypoint) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
