@@ -110,6 +110,8 @@ import {
 import {
   assertChannelPolicyAllowed,
   buildPostSignEstateHandoff,
+  buildRestIdempotencyActorScope,
+  computeRestIdempotencyDigest,
   CrmCoordinationRepository,
   CrmDealRoomRepository,
   CrmDomainError,
@@ -118,10 +120,12 @@ import {
   CrmOAuthVaultRepository,
   CrmPhase2Repository,
   CrmPhase4Repository,
+  CrmRestIdempotencyRepository,
   CrmRevenueRepository,
   CrmStandaloneAuthRepository,
   currentFiscalQuarter,
   forecastOutcome,
+  isLivePostgresPool,
   CrmV17Repository,
   CrmV20Repository,
   CrmV21WorkerRepository,
@@ -616,17 +620,24 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const orgRateBuckets = new Map<string, { windowStart: number; count: number; prevCount: number }>();
   const publicIpRateBuckets = new Map<string, { windowStart: number; count: number; prevCount: number }>();
   const agentMutationBuckets = new Map<string, { windowStart: number; count: number }>();
-  const idempotencyCache = new Map<
-    string,
-    { bodyHash: string; status: number; contentType: string; responseText: string; expiresAt: number }
-  >();
-  const idempotencyInFlight = new Map<
-    string,
-    {
-      bodyHash: string;
-      promise: Promise<{ status: number; contentType: string; responseText: string } | null>;
-    }
-  >();
+  const restIdempotency = isLivePostgresPool(cfg.repo.pool)
+    ? new CrmRestIdempotencyRepository(cfg.repo.pool)
+    : null;
+  const idempotencyFallbackCache = restIdempotency
+    ? null
+    : new Map<
+        string,
+        { bodyHash: string; status: number; contentType: string; responseText: string; expiresAt: number }
+      >();
+  const idempotencyFallbackInFlight = restIdempotency
+    ? null
+    : new Map<
+        string,
+        {
+          bodyHash: string;
+          promise: Promise<{ status: number; contentType: string; responseText: string } | null>;
+        }
+      >();
   const emitter: EventEmitterPort = cfg.events ?? new ConnectionsEventEmitter();
   if (emitter instanceof ConnectionsEventEmitter && shadow?.enabled) {
     emitter.applyShadowConfig(shadow, cfg.shadowFetch);
@@ -3402,11 +3413,98 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     if (isIdempotentWrite && idemKey) {
       const rawBody = await c.req.raw.clone().text().catch(() => '');
-      const bodyHash = createHash('sha256').update(rawBody).digest('hex');
-      const cacheKey = `${actor.orgId}:${c.req.method}:${c.req.path}:${idemKey}`;
-      const existing = idempotencyCache.get(cacheKey);
+      const requestDigest = computeRestIdempotencyDigest(c.req.method, c.req.path, rawBody);
+      const actorScope = buildRestIdempotencyActorScope(actor.actorId, c.req.method, c.req.path);
+
+      if (restIdempotency) {
+        const claimResult = await restIdempotency.claim(actor.orgId, {
+          actorScope,
+          idempotencyKey: idemKey,
+          requestDigestSha256: requestDigest,
+          ttlMs: IDEMPOTENCY_TTL_MS,
+          nowMs,
+        });
+
+        if (claimResult.kind === 'conflict') {
+          return c.json(
+            {
+              ok: false,
+              error: {
+                code: 'IDEMPOTENCY_KEY_REUSED',
+                message: 'Idempotency-Key was already used with a different request payload.',
+                remediation: buildErrorRemediation('IDEMPOTENCY_KEY_REUSED'),
+              },
+            },
+            409,
+          );
+        }
+
+        if (claimResult.kind === 'in_progress') {
+          return c.json(
+            {
+              ok: false,
+              error: {
+                code: 'IDEMPOTENCY_REQUEST_IN_PROGRESS',
+                message: 'A request with this Idempotency-Key is currently in progress. Retry shortly.',
+              },
+            },
+            409,
+            { 'retry-after': '1' },
+          );
+        }
+
+        if (claimResult.kind === 'replay') {
+          return new Response(claimResult.responseBody, {
+            status: claimResult.statusCode,
+            headers: {
+              'content-type': claimResult.contentType,
+              'x-idempotent-replayed': 'true',
+              'x-idempotency-replayed': 'true',
+              'x-idempotency-key': idemKey,
+            },
+          });
+        }
+
+        let completed = false;
+        try {
+          await runWithLocalLedgerActor(actor, () => next());
+          const status = c.res.status;
+          const isCacheable = status >= 200 && status < 500 && status !== 408 && status !== 429;
+          if (isCacheable) {
+            const resText = await c.res.clone().text().catch(() => '');
+            const contentType = c.res.headers.get('content-type') ?? 'application/json; charset=utf-8';
+            if (Buffer.byteLength(resText, 'utf8') <= MAX_IDEMPOTENCY_RESPONSE_BYTES) {
+              await restIdempotency.complete(actor.orgId, {
+                actorScope,
+                idempotencyKey: idemKey,
+                requestDigestSha256: requestDigest,
+                statusCode: status,
+                contentType,
+                responseBody: resText,
+                ttlMs: IDEMPOTENCY_TTL_MS,
+              });
+              completed = true;
+            }
+            c.header('X-Idempotency-Key', idemKey);
+          }
+        } finally {
+          if (!completed) {
+            await restIdempotency
+              .release(actor.orgId, {
+                actorScope,
+                idempotencyKey: idemKey,
+                requestDigestSha256: requestDigest,
+              })
+              .catch(() => {});
+          }
+        }
+        return;
+      }
+
+      const cacheKey = `${actor.orgId}:${actorScope}:${idemKey}`;
+      const existing = idempotencyFallbackCache?.get(cacheKey);
       if (existing && existing.expiresAt > nowMs) {
-        if (existing.bodyHash !== bodyHash) {
+        if (existing.bodyHash !== requestDigest) {
           return c.json(
             {
               ok: false,
@@ -3424,14 +3522,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
           headers: {
             'content-type': existing.contentType,
             'x-idempotent-replayed': 'true',
+            'x-idempotency-replayed': 'true',
             'x-idempotency-key': idemKey,
           },
         });
       }
 
-      const inflight = idempotencyInFlight.get(cacheKey);
+      const inflight = idempotencyFallbackInFlight?.get(cacheKey);
       if (inflight) {
-        if (inflight.bodyHash !== bodyHash) {
+        if (inflight.bodyHash !== requestDigest) {
           return c.json(
             {
               ok: false,
@@ -3451,6 +3550,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
             headers: {
               'content-type': settled.contentType,
               'x-idempotent-replayed': 'true',
+              'x-idempotency-replayed': 'true',
               'x-idempotency-key': idemKey,
             },
           });
@@ -3463,23 +3563,24 @@ export function createCrmApp(cfg: CrmApiConfig) {
           resolveInFlight = resolve;
         },
       );
-      idempotencyInFlight.set(cacheKey, { bodyHash, promise: inFlightPromise });
+      idempotencyFallbackInFlight?.set(cacheKey, { bodyHash: requestDigest, promise: inFlightPromise });
 
       let settledValue: { status: number; contentType: string; responseText: string } | null = null;
       try {
         await runWithLocalLedgerActor(actor, () => next());
-        if (c.res.status >= 200 && c.res.status < 300) {
+        const status = c.res.status;
+        if (status >= 200 && status < 500 && status !== 408 && status !== 429) {
           const resText = await c.res.clone().text().catch(() => '');
           const contentType = c.res.headers.get('content-type') ?? 'application/json; charset=utf-8';
-          if (Buffer.byteLength(resText, 'utf8') <= MAX_IDEMPOTENCY_RESPONSE_BYTES) {
-            settledValue = { status: c.res.status, contentType, responseText: resText };
-            if (idempotencyCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
-              const oldest = idempotencyCache.keys().next().value;
-              if (oldest !== undefined) idempotencyCache.delete(oldest);
+          if (Buffer.byteLength(resText, 'utf8') <= MAX_IDEMPOTENCY_RESPONSE_BYTES && idempotencyFallbackCache) {
+            settledValue = { status, contentType, responseText: resText };
+            if (idempotencyFallbackCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
+              const oldest = idempotencyFallbackCache.keys().next().value;
+              if (oldest !== undefined) idempotencyFallbackCache.delete(oldest);
             }
-            idempotencyCache.set(cacheKey, {
-              bodyHash,
-              status: c.res.status,
+            idempotencyFallbackCache.set(cacheKey, {
+              bodyHash: requestDigest,
+              status,
               contentType,
               responseText: resText,
               expiresAt: nowMs + IDEMPOTENCY_TTL_MS,
@@ -3488,7 +3589,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           c.header('X-Idempotency-Key', idemKey);
         }
       } finally {
-        idempotencyInFlight.delete(cacheKey);
+        idempotencyFallbackInFlight?.delete(cacheKey);
         resolveInFlight(settledValue);
       }
       return;

@@ -83,11 +83,11 @@ BEGIN
       invalid_app := true;
     END IF;
   END LOOP;
-  -- Migration 0030 has 93 CRM tables. Check the sensitive relations by name too.
-  IF table_count < 93 OR EXISTS (
+  -- Migration 0031 has 94 CRM tables. Check the sensitive relations by name too.
+  IF table_count < 94 OR EXISTS (
     SELECT FROM unnest(ARRAY['crm_people','crm_companies','crm_deals','crm_audit_events',
       'crm_config_revisions','crm_cadence_dispatch_claims','crm_connections_outbox',
-      'crm_local_users','crm_local_warrants']) AS expected(name)
+      'crm_local_users','crm_local_warrants','crm_rest_idempotency_keys']) AS expected(name)
     WHERE NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace
       AND relname = expected.name AND relkind IN ('r','p'))) THEN
     failures := failures || ARRAY['incomplete CRM schema'];

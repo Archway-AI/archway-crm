@@ -1,23 +1,33 @@
 export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record<string, unknown> {
   const bearerSecurity = [{ bearerAuth: [] }];
-  const jsonBody = (description: string, schema: Record<string, unknown>) => ({
+  const jsonBody = (_description: string, schema: Record<string, unknown>) => ({
     required: true,
-    description,
     content: { 'application/json': { schema } },
   });
-  const okResponse = (description: string) => ({
-    '200': {
+  const schemaRef = (name: string) => ({ $ref: `#/components/schemas/${name}` });
+  const okResponse = (description: string, schema?: string) =>
+    schema
+      ? {
+          '200': {
+            description,
+            content: { 'application/json': { schema: schemaRef(schema) } },
+          },
+        }
+      : { '200': { $ref: '#/components/responses/Ok' } };
+  const jsonResponse = (status: string, description: string, schema: string) => ({
+    [status]: {
       description,
-      content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' } } } } },
+      content: { 'application/json': { schema: schemaRef(schema) } },
     },
   });
+  const errRef = (status: string) => ({ [status]: { $ref: '#/components/responses/Error' } });
 
   return {
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
       version: '2.7.0',
-      summary: 'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS (93 tables) and Action Ledger approvals.',
+      summary: 'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS (94 tables) and Action Ledger approvals.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers:
@@ -33,6 +43,145 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
           type: 'http',
           scheme: 'bearer',
           bearerFormat: 'Console OIDC JWT, Standalone User/Operator Token, or Scoped Agent Key (acrm_ag.<org>.<hex>)',
+        },
+      },
+      responses: {
+        Ok: {
+          description: 'OK',
+          content: { 'application/json': { schema: { $ref: '#/components/schemas/OkEnvelope' } } },
+        },
+        Error: {
+          description: 'Error',
+          content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } },
+        },
+      },
+      schemas: {
+        OkEnvelope: {
+          type: 'object',
+          required: ['ok'],
+          properties: { ok: { type: 'boolean' } },
+          additionalProperties: true,
+        },
+        ErrorEnvelope: {
+          type: 'object',
+          required: ['ok', 'error'],
+          properties: {
+            ok: { type: 'boolean', const: false },
+            error: {
+              type: 'object',
+              required: ['code', 'message'],
+              properties: {
+                code: { type: 'string' },
+                message: { type: 'string' },
+                details: { type: 'object', additionalProperties: true },
+                remediation: { type: 'object', additionalProperties: true },
+              },
+            },
+          },
+        },
+        RecordEnvelope: {
+          type: 'object',
+          required: ['ok'],
+          properties: {
+            ok: { type: 'boolean' },
+            record: { type: 'object', additionalProperties: true },
+            redirectedFrom: { type: ['string', 'null'] },
+          },
+          additionalProperties: true,
+        },
+        ListEnvelope: {
+          type: 'object',
+          required: ['ok'],
+          properties: {
+            ok: { type: 'boolean' },
+            rows: { type: 'array', items: { type: 'object', additionalProperties: true } },
+            nextCursor: { type: ['string', 'null'] },
+          },
+          additionalProperties: true,
+        },
+        MigrationResult: {
+          type: 'object',
+          required: ['ok', 'source', 'dry_run', 'import_batch_id', 'imported', 'conflicts', 'warnings'],
+          properties: {
+            ok: { type: 'boolean' },
+            source: { type: 'string', enum: ['salesforce', 'hubspot', 'folk', 'attio', 'apollo'] },
+            dry_run: { type: 'boolean' },
+            import_batch_id: { type: 'string' },
+            imported: { type: 'object', additionalProperties: { type: 'integer' } },
+            conflicts: { type: 'array', items: { type: 'object', additionalProperties: true } },
+            suppressed_contacts: { type: 'integer' },
+            total_deal_amount_by_currency: { type: 'object', additionalProperties: { type: 'integer' } },
+            warnings: { type: 'array', items: { type: 'string' } },
+          },
+          additionalProperties: true,
+        },
+        WarrantEnvelope: {
+          type: 'object',
+          required: ['ok'],
+          properties: {
+            ok: { type: 'boolean' },
+            mode: { type: 'string', enum: ['local', 'external'] },
+            actionId: { type: 'string' },
+            status: { type: 'string', enum: ['pending', 'approved', 'rejected', 'consumed', 'expired'] },
+            warrant_token: { type: 'string' },
+            expires_at: { type: 'string', format: 'date-time' },
+            warrant: { type: ['object', 'null'], additionalProperties: true },
+            warrants: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          },
+          additionalProperties: true,
+        },
+        ApolloSearchResult: {
+          type: 'object',
+          required: ['ok', 'prospects', 'pagination', 'credits_estimated_to_enrich'],
+          properties: {
+            ok: { type: 'boolean' },
+            prospects: { type: 'array', items: { type: 'object', additionalProperties: true } },
+            pagination: { type: 'object', additionalProperties: true },
+            imported: { type: 'object', additionalProperties: true },
+            credits_estimated_to_enrich: { type: 'integer' },
+          },
+        },
+        ApolloEnrichResult: {
+          type: 'object',
+          required: ['ok', 'confirmation_required'],
+          properties: {
+            ok: { type: 'boolean' },
+            confirmation_required: { type: 'boolean' },
+            estimated_credits: { type: 'integer' },
+            credits_estimated: { type: 'integer' },
+            credits_consumed: { type: 'integer' },
+            enriched: { type: 'integer' },
+            updated: { type: 'integer' },
+            unresolved: { type: 'integer' },
+            duplicates: { type: 'integer' },
+            suppressed: { type: 'integer' },
+            people: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          },
+          additionalProperties: true,
+        },
+        QuoteEnvelope: {
+          type: 'object',
+          required: ['ok'],
+          properties: {
+            ok: { type: 'boolean' },
+            quote: { type: 'object', additionalProperties: true },
+            delivery_status: { type: 'string', enum: ['not_sent', 'simulated', 'queued', 'provider_accepted', 'delivered', 'failed'] },
+            buyer_room_url: { type: ['string', 'null'] },
+            allSigned: { type: 'boolean' },
+            already_accepted: { type: 'boolean' },
+          },
+          additionalProperties: true,
+        },
+        BookingEnvelope: {
+          type: 'object',
+          required: ['ok'],
+          properties: {
+            ok: { type: 'boolean' },
+            portal: { type: 'object', additionalProperties: true },
+            booking: { type: 'object', additionalProperties: true },
+            cadences_paused: { type: 'integer' },
+          },
+          additionalProperties: true,
         },
       },
     },
@@ -149,7 +298,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
           summary: 'Create a standard or custom object record',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
           requestBody: jsonBody('Record payload', { type: 'object' }),
-          responses: okResponse('Created record'),
+          responses: { ...jsonResponse('201', 'Created record', 'RecordEnvelope'), ...errRef('409') },
         },
       },
       '/v1/objects/{slug}/records/{id}': {
@@ -161,7 +310,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
             { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
             { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
           ],
-          responses: okResponse('Record'),
+          responses: okResponse('Record', 'RecordEnvelope'),
         },
         patch: {
           tags: ['Records'],
@@ -172,7 +321,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
             { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
           ],
           requestBody: jsonBody('Field patch payload', { type: 'object' }),
-          responses: okResponse('Updated record'),
+          responses: okResponse('Updated record', 'RecordEnvelope'),
         },
         delete: {
           tags: ['Records'],
@@ -182,7 +331,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
             { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
             { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
           ],
-          responses: okResponse('Archived record'),
+          responses: okResponse('Archived record', 'RecordEnvelope'),
         },
       },
       '/v1/records/links': {
@@ -213,7 +362,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
           summary: 'Query records with validated crm-kernel Filter AST and keyset pagination',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
           requestBody: jsonBody('Filter AST query', { type: 'object' }),
-          responses: okResponse('Query results'),
+          responses: okResponse('Query results', 'ListEnvelope'),
         },
       },
       '/v1/objects/{slug}/records/{id}/360': {
@@ -575,6 +724,22 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       '/v1/quotes/price-preview': {
         post: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Compute integer-cents CPQ quote pricing with price book, volume tiers, and FX conversion', responses: okResponse('Priced quote preview') },
       },
+      '/v1/quotes/{quoteId}/issue': {
+        post: {
+          tags: ['Revenue & CPQ'],
+          security: bearerSecurity,
+          summary: 'Issue and send a quote behind Action Ledger approval with separated delivery state',
+          parameters: [{ name: 'quoteId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          requestBody: jsonBody('Quote issue request', {
+            type: 'object',
+            properties: {
+              recipient_email: { type: 'string', format: 'email' },
+              warrant_token: { type: 'string' },
+            },
+          }),
+          responses: { ...okResponse('Issued quote', 'QuoteEnvelope'), ...errRef('403') },
+        },
+      },
       '/v1/fx-rates': {
         get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'List org FX conversion rates (integer micros)', responses: okResponse('FX rates') },
         put: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Upsert FX conversion rate', responses: okResponse('Saved FX rate') },
@@ -746,11 +911,131 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
           responses: okResponse('Shared buyer document'),
         },
       },
+      '/v1/public/bookings/{token}': {
+        get: {
+          tags: ['Public Portals'],
+          summary: 'Fetch public booking portal metadata for a signed booking link token',
+          parameters: [{ name: 'token', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { ...okResponse('Booking portal', 'BookingEnvelope'), ...errRef('401') },
+        },
+        post: {
+          tags: ['Public Portals'],
+          summary: 'Book a meeting slot atomically under GiST overlap exclusion and pause active cadences',
+          parameters: [{ name: 'token', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: jsonBody('Booking submission', {
+            type: 'object',
+            required: ['guest_name', 'guest_email', 'slot_start_at'],
+            properties: {
+              guest_name: { type: 'string' },
+              guest_email: { type: 'string', format: 'email' },
+              company_name: { type: 'string' },
+              slot_start_at: { type: 'string', format: 'date-time' },
+              duration_minutes: { type: 'integer' },
+              timezone: { type: 'string' },
+              notes: { type: 'string' },
+            },
+          }),
+          responses: { ...jsonResponse('201', 'Created booking', 'BookingEnvelope'), ...errRef('409') },
+        },
+      },
       '/v1/public/bookings/{token}/slots': {
         get: { tags: ['Public Portals'], summary: 'Compute live free-busy meeting slots merging connected Google/M365 calendars and CRM bookings', responses: okResponse('Available slots') },
       },
+      '/v1/public/quotes/{token}': {
+        get: {
+          tags: ['Public Portals'],
+          summary: 'Fetch signed public Buyer Quote Room payload',
+          parameters: [{ name: 'token', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { ...okResponse('Public quote room', 'QuoteEnvelope'), ...errRef('401') },
+        },
+      },
+      '/v1/public/quotes/{token}/accept': {
+        post: {
+          tags: ['Public Portals'],
+          summary: 'Idempotently accept and e-sign a quote in the Buyer Quote Room',
+          parameters: [{ name: 'token', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: jsonBody('Quote acceptance', {
+            type: 'object',
+            required: ['signer_name', 'signer_email'],
+            properties: {
+              signer_name: { type: 'string' },
+              signer_email: { type: 'string', format: 'email' },
+              signer_title: { type: 'string' },
+              po_number: { type: 'string' },
+              mark_deal_won: { type: 'boolean', default: true },
+            },
+          }),
+          responses: { ...okResponse('Accepted quote', 'QuoteEnvelope'), ...errRef('401') },
+        },
+      },
       '/v1/public/quotes/{token}/checkout': {
         post: { tags: ['Public Portals'], summary: 'Initiate pending ACH/card/PO settlement intent after buyer quote e-signature', responses: okResponse('Checkout intent initiated') },
+      },
+      '/v1/import/migrate': {
+        post: {
+          tags: ['Migration'],
+          security: bearerSecurity,
+          summary: 'Import or dry-run migrate companies, people, and deals from Salesforce, HubSpot, Folk, Attio, or Apollo CSVs',
+          requestBody: jsonBody('Migration CSV payload', {
+            type: 'object',
+            required: ['source'],
+            properties: {
+              source: { type: 'string', enum: ['salesforce', 'hubspot', 'folk', 'attio', 'apollo'] },
+              default_pipeline_slug: { type: 'string' },
+              companies_csv: { type: 'string' },
+              people_csv: { type: 'string' },
+              deals_csv: { type: 'string' },
+              dry_run: { type: 'boolean' },
+              number_format: { type: 'string', enum: ['auto', 'us', 'eu'] },
+              confirm_ambiguous_matches: { type: 'boolean' },
+            },
+          }),
+          responses: {
+            ...okResponse('Dry-run migration preview', 'MigrationResult'),
+            ...jsonResponse('201', 'Committed migration result', 'MigrationResult'),
+            ...errRef('422'),
+          },
+        },
+      },
+      '/v1/warrants/pending': {
+        get: {
+          tags: ['Agent Governance'],
+          security: bearerSecurity,
+          summary: 'List standalone local Action Ledger warrants filtered by status',
+          parameters: [
+            { name: 'status', in: 'query', schema: { type: 'string', enum: ['pending', 'approved', 'rejected', 'consumed', 'expired', 'all'], default: 'pending' } },
+            { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 } },
+          ],
+          responses: { ...okResponse('Warrants list', 'WarrantEnvelope'), ...errRef('403') },
+        },
+      },
+      '/v1/warrants/{actionId}': {
+        get: {
+          tags: ['Agent Governance'],
+          security: bearerSecurity,
+          summary: 'Inspect a single standalone local Action Ledger warrant by actionId',
+          parameters: [{ name: 'actionId', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { ...okResponse('Warrant details', 'WarrantEnvelope'), ...errRef('404') },
+        },
+      },
+      '/v1/warrants/{actionId}/approve': {
+        post: {
+          tags: ['Agent Governance'],
+          security: bearerSecurity,
+          summary: 'Approve a pending standalone warrant and mint a single-use war_local_v1 token',
+          parameters: [{ name: 'actionId', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { ...okResponse('Approved warrant', 'WarrantEnvelope'), ...errRef('403') },
+        },
+      },
+      '/v1/warrants/{actionId}/reject': {
+        post: {
+          tags: ['Agent Governance'],
+          security: bearerSecurity,
+          summary: 'Reject a pending standalone warrant with optional audit reason',
+          parameters: [{ name: 'actionId', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: jsonBody('Rejection reason', { type: 'object', properties: { reason: { type: 'string', maxLength: 500 } } }),
+          responses: { ...okResponse('Rejected warrant', 'WarrantEnvelope'), ...errRef('403') },
+        },
       },
       '/v1/commerce/payments/webhook': {
         post: {
@@ -1620,7 +1905,19 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
           tags: ['Enrichment'],
           security: bearerSecurity,
           summary: 'Search prospects via BYO Apollo People Search and optionally persist email-less prospects by apollo_id',
-          responses: okResponse('Apollo prospect search results and optional import counts'),
+          requestBody: jsonBody('Apollo prospect search filters', {
+            type: 'object',
+            properties: {
+              q_keywords: { type: 'string' },
+              person_titles: { type: 'array', items: { type: 'string' } },
+              q_organization_domains: { type: 'array', items: { type: 'string' } },
+              page: { type: 'integer', default: 1 },
+              per_page: { type: 'integer', default: 20 },
+              import_to_crm: { type: 'boolean', default: false },
+              selected_apollo_ids: { type: 'array', items: { type: 'string' } },
+            },
+          }),
+          responses: { ...okResponse('Apollo prospect search results', 'ApolloSearchResult'), ...errRef('422') },
         },
       },
       '/v1/enrichment/apollo/enrich': {
@@ -1628,7 +1925,17 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
           tags: ['Enrichment'],
           security: bearerSecurity,
           summary: 'Estimate credits with confirmation gate and run Apollo People Enrichment (/people/match or /people/bulk_match)',
-          responses: okResponse('Credit confirmation preview or merged enrichment outcomes'),
+          requestBody: jsonBody('Apollo enrichment targets', {
+            type: 'object',
+            properties: {
+              person_ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
+              apollo_ids: { type: 'array', items: { type: 'string' } },
+              reveal_personal_emails: { type: 'boolean', default: false },
+              reveal_phone_number: { type: 'boolean', default: false },
+              confirm_credit_spend: { type: 'boolean', default: false },
+            },
+          }),
+          responses: { ...okResponse('Credit confirmation preview or enrichment outcomes', 'ApolloEnrichResult'), ...errRef('422') },
         },
       },
       '/v1/objects/{slug}/enrich-batch': {
