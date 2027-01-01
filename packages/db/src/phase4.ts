@@ -14,6 +14,7 @@ import {
   type PipelineRef,
   type PipelineStageRef,
 } from '@archwayai/crm-contracts';
+import { canonicalDefaultPipelineOrderSql } from './default-pipeline.js';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { UPCOMING_BOOKINGS_SQL } from './upcoming-bookings.js';
 import { CrmDomainError, type ActorContext, type CrmRepository } from './repository.js';
@@ -55,12 +56,56 @@ export interface ExecuteIncumbentMigrationResult {
   imported: { companies: number; people: number; deals: number; lists: number; listEntries: number };
   would_create?: { companies: number; people: number; deals: number };
   would_update?: { companies: number; people: number; deals: number };
+  lists_planned?: number;
+  list_memberships_planned?: number;
   created?: { companies: number; people: number; deals: number };
   updated?: { companies: number; people: number; deals: number };
   conflicts: MigrationConflict[];
   suppressed_contacts: number;
   total_deal_amount_by_currency: Record<string, number>;
   warnings: string[];
+}
+
+export const DEFAULT_SNAPSHOT_EXPORT_LIMIT = 5_000;
+export const MAX_SNAPSHOT_EXPORT_LIMIT = 50_000;
+
+export interface SnapshotExportPage {
+  rows: Record<string, unknown>[];
+  truncated: boolean;
+  limit: number;
+  nextCursor: string | null;
+}
+
+const SNAPSHOT_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function encodeSnapshotExportCursor(snapshotDate: string, dealId: string): string {
+  return Buffer.from(JSON.stringify({ d: snapshotDate, id: dealId }), 'utf8').toString('base64url');
+}
+
+export function decodeSnapshotExportCursor(raw: string): { snapshotDate: string; dealId: string } {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) {
+    throw new CrmDomainError(422, 'INVALID_CURSOR', 'Invalid snapshot export cursor');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(trimmed, 'base64url').toString('utf8'));
+  } catch {
+    throw new CrmDomainError(422, 'INVALID_CURSOR', 'Malformed snapshot export cursor');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new CrmDomainError(422, 'INVALID_CURSOR', 'Malformed snapshot export cursor');
+  }
+  const { d, id } = parsed as { d?: unknown; id?: unknown };
+  if (typeof d !== 'string' || !SNAPSHOT_DATE_RE.test(d) || typeof id !== 'string' || !UUID_RE.test(id)) {
+    throw new CrmDomainError(422, 'INVALID_CURSOR', 'Invalid snapshot export cursor payload');
+  }
+  const dt = new Date(`${d}T00:00:00Z`);
+  if (Number.isNaN(dt.getTime()) || dt.toISOString().slice(0, 10) !== d) {
+    throw new CrmDomainError(422, 'INVALID_CURSOR', 'Invalid snapshot export cursor date');
+  }
+  return { snapshotDate: d, dealId: id };
 }
 
 export interface OrgQuotaPolicy {
@@ -176,7 +221,19 @@ export class CrmPhase4Repository {
     return res.rows.map((r) => ({ ...r, amount_cents: Number(r.amount_cents) }));
   }
 
-  async listSnapshotExportRows(orgId: string, limit = 5000): Promise<Record<string, unknown>[]> {
+  async listSnapshotExportPage(
+    orgId: string,
+    opts: { limit?: number; cursor?: string } = {},
+  ): Promise<SnapshotExportPage> {
+    const rawLimit = opts.limit ?? DEFAULT_SNAPSHOT_EXPORT_LIMIT;
+    if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > MAX_SNAPSHOT_EXPORT_LIMIT) {
+      throw new CrmDomainError(
+        422,
+        'INVALID_REQUEST',
+        `limit must be an integer between 1 and ${MAX_SNAPSHOT_EXPORT_LIMIT}`,
+      );
+    }
+    const decodedCursor = opts.cursor ? decodeSnapshotExportCursor(opts.cursor) : null;
     const res = await withOrgReadQuery<Record<string, unknown>>(
       this.pool,
       orgId,
@@ -184,11 +241,30 @@ export class CrmPhase4Repository {
               amount_cents::text, currency, probability_bps, captured_at
        FROM public.crm_pipeline_snapshots
        WHERE superseded_at IS NULL
+         AND (
+           $2::date IS NULL
+           OR snapshot_date < $2::date
+           OR (snapshot_date = $2::date AND deal_id > $3::uuid)
+         )
        ORDER BY snapshot_date DESC, deal_id ASC
        LIMIT $1`,
-      [Math.min(limit, 25000)],
+      [rawLimit + 1, decodedCursor?.snapshotDate ?? null, decodedCursor?.dealId ?? null],
     );
-    return res.rows.map((r) => ({ ...r, amount_cents: Number(r.amount_cents) }));
+    const truncated = res.rows.length > rawLimit;
+    const slice = truncated ? res.rows.slice(0, rawLimit) : res.rows;
+    const rows: Record<string, unknown>[] = slice.map((r) => ({ ...r, amount_cents: Number(r.amount_cents) }));
+    const lastRow = truncated && rows.length > 0 ? rows[rows.length - 1]! : null;
+    const nextCursor = lastRow
+      ? encodeSnapshotExportCursor(String(lastRow['snapshot_date']), String(lastRow['deal_id']))
+      : null;
+    return { rows, truncated, limit: rawLimit, nextCursor };
+  }
+
+  async listSnapshotExportRows(orgId: string, limit = DEFAULT_SNAPSHOT_EXPORT_LIMIT): Promise<Record<string, unknown>[]> {
+    const page = await this.listSnapshotExportPage(orgId, {
+      limit: Math.max(1, Math.min(Math.trunc(limit), MAX_SNAPSHOT_EXPORT_LIMIT)),
+    });
+    return page.rows;
   }
 
   // =========================================================================
@@ -258,8 +334,7 @@ export class CrmPhase4Repository {
     return updated;
   }
 
-  private async assertRecordQuotaTx(client: PoolClient, orgId: string, incomingCount: number): Promise<void> {
-    const quota = await this.getOrgQuotas(orgId);
+  private async countActiveRecordsTx(client: PoolClient): Promise<number> {
     const r1 = await client.query<{ cnt: string }>(
       `SELECT (
          (SELECT COUNT(*) FROM public.crm_companies WHERE archived_at IS NULL) +
@@ -268,7 +343,12 @@ export class CrmPhase4Repository {
          (SELECT COUNT(*) FROM public.crm_custom_records WHERE archived_at IS NULL)
        )::text AS cnt`,
     );
-    const total = Number(r1.rows[0]?.cnt ?? 0);
+    return Number(r1.rows[0]?.cnt ?? 0);
+  }
+
+  private async assertRecordQuotaTx(client: PoolClient, orgId: string, incomingCount: number): Promise<void> {
+    const quota = await this.getOrgQuotas(orgId);
+    const total = await this.countActiveRecordsTx(client);
     if (total + incomingCount > quota.max_records) {
       throw new CrmDomainError(
         429,
@@ -390,7 +470,7 @@ export class CrmPhase4Repository {
            LEFT JOIN public.crm_pipeline_stages s
              ON s.org_id = p.org_id AND s.pipeline_id = p.id
            WHERE p.archived_at IS NULL
-           ORDER BY p.is_default DESC, p.display_order ASC, p.slug ASC, s.position ASC, s.slug ASC`,
+           ORDER BY ${canonicalDefaultPipelineOrderSql('p')}, s.position ASC, s.slug ASC`,
         );
         const seenPipelines = new Set<string>();
         for (const row of pipelineStagesRes.rows) {
@@ -452,13 +532,49 @@ export class CrmPhase4Repository {
       const conflicts: MigrationConflict[] = [];
       const totalDealAmountByCurrency: Record<string, number> = {};
 
-      if (!dryRun) {
-        await this.assertRecordQuotaTx(
-          client,
-          ctx.orgId,
-          bundle.companies.length + bundle.people.length + bundle.deals.length,
-        );
-      }
+      // Enforce apply-time record quota against net NEW inserts (never rejecting update-only batches).
+      const quotaPolicy = !dryRun ? await this.getOrgQuotas(ctx.orgId) : null;
+      const initialActiveRecords = !dryRun ? await this.countActiveRecordsTx(client) : 0;
+      let netInsertedRecords = 0;
+      const assertNetNewQuota = (pendingNewInserts: number): void => {
+        if (dryRun || !quotaPolicy || pendingNewInserts <= 0) return;
+        const current = initialActiveRecords + netInsertedRecords;
+        if (current + pendingNewInserts > quotaPolicy.max_records) {
+          throw new CrmDomainError(
+            429,
+            'QUOTA_EXCEEDED',
+            `Organization record quota exceeded (${current + pendingNewInserts}/${quotaPolicy.max_records})`,
+            { current, incoming: pendingNewInserts, limit: quotaPolicy.max_records },
+          );
+        }
+      };
+
+      const pendingRecordLinks = new Map<
+        string,
+        {
+          relationSlug: string;
+          sourceObjectSlug: 'person' | 'deal';
+          sourceRecordId: string;
+          targetObjectSlug: 'company' | 'person';
+          targetRecordId: string;
+          role: string;
+          metadata: Record<string, unknown>;
+        }
+      >();
+      const queueSecondaryLink = (link: {
+        relationSlug: string;
+        sourceObjectSlug: 'person' | 'deal';
+        sourceRecordId: string;
+        targetObjectSlug: 'company' | 'person';
+        targetRecordId: string;
+        role: string;
+        metadata: Record<string, unknown>;
+      }): void => {
+        const key = `${link.relationSlug}:${link.sourceRecordId}:${link.targetRecordId}`;
+        if (!pendingRecordLinks.has(key)) {
+          pendingRecordLinks.set(key, link);
+        }
+      };
 
       const companyIdByDomain = new Map<string, string>();
       const companyIdByName = new Map<string, string>();
@@ -1115,6 +1231,7 @@ export class CrmPhase4Repository {
 
           const domainInserts = coInserts.filter((c) => Boolean(c.domain_norm));
           const noDomainInserts = coInserts.filter((c) => !c.domain_norm);
+          assertNetNewQuota(domainInserts.length + noDomainInserts.length);
 
           if (domainInserts.length > 0) {
             const res = await client.query<{
@@ -1157,6 +1274,7 @@ export class CrmPhase4Repository {
               ],
             );
             for (const r of res.rows) {
+              if (r.inserted) netInsertedRecords += 1;
               companyIdByDomain.set(r.domain_norm.toLowerCase(), r.id);
               if (r.ext_id) companyIdByExtId.set(r.ext_id, r.id);
               companyIdByName.set(r.name.toLowerCase(), r.id);
@@ -1212,6 +1330,7 @@ export class CrmPhase4Repository {
               ],
             );
             for (const r of res.rows) {
+              netInsertedRecords += 1;
               companyIdByName.set(r.name.toLowerCase(), r.id);
               if (r.ext_id) companyIdByExtId.set(r.ext_id, r.id);
               auditObjSlugs.push('company');
@@ -1306,6 +1425,7 @@ export class CrmPhase4Repository {
         title: string | null;
         explicitCompanyId: string | null;
         fallbackCompanyId: string | null;
+        secondaryCompanyIds: string[];
         owner_id: string | null;
         ext_id: string | null;
         consent_state: MigrationConsentState | null;
@@ -1320,6 +1440,10 @@ export class CrmPhase4Repository {
         return b ?? a;
       };
 
+      const mergeUniqueIds = (a: readonly string[], b: readonly string[]): string[] => [
+        ...new Set([...a, ...b]),
+      ];
+
       const mergePerson = (prev: PreparedPerson, next: PreparedPerson): PreparedPerson => ({
         first_name: next.first_name ?? prev.first_name,
         last_name: next.last_name ?? prev.last_name,
@@ -1327,6 +1451,7 @@ export class CrmPhase4Repository {
         title: next.title ?? prev.title,
         explicitCompanyId: next.explicitCompanyId ?? prev.explicitCompanyId,
         fallbackCompanyId: next.fallbackCompanyId ?? prev.fallbackCompanyId,
+        secondaryCompanyIds: mergeUniqueIds(prev.secondaryCompanyIds, next.secondaryCompanyIds),
         owner_id: next.owner_id ?? prev.owner_id,
         ext_id: next.ext_id ?? prev.ext_id,
         consent_state: mergeConsentInBatch(prev.consent_state, next.consent_state),
@@ -1346,21 +1471,21 @@ export class CrmPhase4Repository {
         if (!email && !extId) continue;
 
         const assocCompanyIds = asStringList(p.associated_company_ids);
-        let assocCompanyId: string | undefined;
-        let assocDryCompanyMatched = false;
+        const resolvedAssocCompanyIds: string[] = [];
+        const unresolvedAssocCompanyIds: string[] = [];
         for (const cid of assocCompanyIds) {
           const foundId = companyIdByExtId.get(cid);
           if (foundId) {
-            assocCompanyId = foundId;
-            break;
-          }
-          if (dryCompanyKeyByExtId.has(cid)) {
-            assocDryCompanyMatched = true;
+            if (!resolvedAssocCompanyIds.includes(foundId)) resolvedAssocCompanyIds.push(foundId);
+          } else if (!dryCompanyKeyByExtId.has(cid)) {
+            unresolvedAssocCompanyIds.push(cid);
           }
         }
-        if (assocCompanyIds.length > 0 && !assocCompanyId && !assocDryCompanyMatched) {
+        const assocCompanyId = resolvedAssocCompanyIds[0];
+        const secondaryCompanyIds = resolvedAssocCompanyIds.slice(1);
+        if (unresolvedAssocCompanyIds.length > 0) {
           warnings.push(
-            `${input.source}: unresolved associated company ID(s) "${assocCompanyIds.join(', ')}" for contact "${email ?? extId}"`,
+            `${input.source}: unresolved associated company ID(s) "${unresolvedAssocCompanyIds.join(', ')}" for contact "${email ?? extId}" (additional_associations_unlinked=${unresolvedAssocCompanyIds.length})`,
           );
         }
 
@@ -1384,6 +1509,7 @@ export class CrmPhase4Repository {
           title: typeof p.title === 'string' && p.title.trim() ? p.title.trim() : null,
           explicitCompanyId,
           fallbackCompanyId,
+          secondaryCompanyIds,
           owner_id: typeof p.owner_id === 'string' && p.owner_id.trim() ? p.owner_id.trim() : null,
           ext_id: extId,
           consent_state: consentVal,
@@ -1907,6 +2033,18 @@ export class CrmPhase4Repository {
               if (!after) continue;
               if (after.primary_email_norm) personIdByEmail.set(after.primary_email_norm.toLowerCase(), after.id);
               if (after.ext_id) personIdByExtId.set(after.ext_id, after.id);
+              for (const secCompanyId of x.person.secondaryCompanyIds) {
+                if (secCompanyId === after.company_id) continue;
+                queueSecondaryLink({
+                  relationSlug: 'associated_company',
+                  sourceObjectSlug: 'person',
+                  sourceRecordId: after.id,
+                  targetObjectSlug: 'company',
+                  targetRecordId: secCompanyId,
+                  role: 'secondary',
+                  metadata: { migrated_from: input.source, import_batch_id: importBatchId },
+                });
+              }
               if (after.consent_state === 'withdrawn') {
                 withdrawnTargets.push({
                   id: after.id,
@@ -1944,6 +2082,7 @@ export class CrmPhase4Repository {
           }
 
           if (peopleToInsert.length > 0) {
+            assertNetNewQuota(peopleToInsert.length);
             const res = await client.query<{
               id: string;
               first_name: string | null;
@@ -2000,6 +2139,7 @@ export class CrmPhase4Repository {
               ],
             );
             for (const r of res.rows) {
+              if (r.inserted) netInsertedRecords += 1;
               personIdByEmail.set(r.primary_email_norm.toLowerCase(), r.id);
               if (r.ext_id) personIdByExtId.set(r.ext_id, r.id);
               if (r.consent_state === 'withdrawn') {
@@ -2028,6 +2168,24 @@ export class CrmPhase4Repository {
                   },
                 }),
               );
+            }
+            for (const x of peopleToInsert) {
+              if (x.person.secondaryCompanyIds.length === 0 || !x.person.primary_email_norm) continue;
+              const insertedId = personIdByEmail.get(x.person.primary_email_norm.toLowerCase());
+              if (!insertedId) continue;
+              const primaryCoId = x.person.explicitCompanyId ?? x.person.fallbackCompanyId;
+              for (const secCompanyId of x.person.secondaryCompanyIds) {
+                if (secCompanyId === primaryCoId) continue;
+                queueSecondaryLink({
+                  relationSlug: 'associated_company',
+                  sourceObjectSlug: 'person',
+                  sourceRecordId: insertedId,
+                  targetObjectSlug: 'company',
+                  targetRecordId: secCompanyId,
+                  role: 'secondary',
+                  metadata: { migrated_from: input.source, import_batch_id: importBatchId },
+                });
+              }
             }
           }
 
@@ -2175,6 +2333,7 @@ export class CrmPhase4Repository {
         };
 
         interface PreparedDeal {
+          source_row_index: number;
           title: string;
           pipeline_slug: string | null;
           stage_slug: string | null;
@@ -2187,7 +2346,9 @@ export class CrmPhase4Repository {
           close_date: string | null;
           company_id: string | null;
           dry_company_key: string | null;
+          secondaryCompanyIds: string[];
           person_id: string | null;
+          secondaryPersonIds: string[];
           ext_id: string | null;
           has_pipeline: boolean;
           has_stage: boolean;
@@ -2199,6 +2360,7 @@ export class CrmPhase4Repository {
         }
 
         const mergeDeal = (prev: PreparedDeal, next: PreparedDeal): PreparedDeal => ({
+          source_row_index: prev.source_row_index,
           title: next.title || prev.title,
           pipeline_slug: next.has_pipeline ? next.pipeline_slug : (prev.has_pipeline ? prev.pipeline_slug : next.pipeline_slug ?? prev.pipeline_slug),
           stage_slug: next.has_stage ? next.stage_slug : prev.stage_slug,
@@ -2211,7 +2373,9 @@ export class CrmPhase4Repository {
           close_date: next.has_close_date ? next.close_date : prev.close_date,
           company_id: next.company_id ?? prev.company_id,
           dry_company_key: next.dry_company_key ?? prev.dry_company_key,
+          secondaryCompanyIds: mergeUniqueIds(prev.secondaryCompanyIds, next.secondaryCompanyIds),
           person_id: next.person_id ?? prev.person_id,
+          secondaryPersonIds: mergeUniqueIds(prev.secondaryPersonIds, next.secondaryPersonIds),
           ext_id: next.ext_id ?? prev.ext_id,
           has_pipeline: prev.has_pipeline || next.has_pipeline,
           has_stage: prev.has_stage || next.has_stage,
@@ -2228,40 +2392,54 @@ export class CrmPhase4Repository {
         });
 
         const dedupedDeals = new Map<string, PreparedDeal>();
-        for (const d of bundle.deals) {
+        const unkeyedBatchTitleGroups = new Map<string, { title: string; count: number }>();
+        for (let rowIdx = 0; rowIdx < bundle.deals.length; rowIdx++) {
+          const d = bundle.deals[rowIdx]!;
           const title = String(d.title ?? 'Untitled Deal').trim() || 'Untitled Deal';
           const assocCompanyIds = asStringList(d.associated_company_ids);
           const assocContactIds = asStringList(d.associated_contact_ids);
-          let assocCompanyId: string | undefined;
+          const resolvedAssocCompanyIds: string[] = [];
+          const unresolvedAssocCompanyIds: string[] = [];
           let assocDryCompanyKey: string | undefined;
           for (const cid of assocCompanyIds) {
             const foundId = companyIdByExtId.get(cid);
             if (foundId) {
-              assocCompanyId = foundId;
-              break;
+              if (!resolvedAssocCompanyIds.includes(foundId)) resolvedAssocCompanyIds.push(foundId);
+              continue;
             }
             const dryKey = dryCompanyKeyByExtId.get(cid);
-            if (dryKey && !assocDryCompanyKey) assocDryCompanyKey = dryKey;
+            if (dryKey) {
+              if (!assocDryCompanyKey) assocDryCompanyKey = dryKey;
+              continue;
+            }
+            unresolvedAssocCompanyIds.push(cid);
           }
-          if (assocCompanyIds.length > 0 && !assocCompanyId && !assocDryCompanyKey) {
+          const assocCompanyId = resolvedAssocCompanyIds[0];
+          const secondaryCompanyIds = resolvedAssocCompanyIds.slice(1);
+          if (unresolvedAssocCompanyIds.length > 0) {
             warnings.push(
-              `${input.source}: unresolved associated company ID(s) "${assocCompanyIds.join(', ')}" for deal "${title}"`,
+              `${input.source}: unresolved associated company ID(s) "${unresolvedAssocCompanyIds.join(', ')}" for deal "${title}" (additional_associations_unlinked=${unresolvedAssocCompanyIds.length})`,
             );
           }
 
-          let assocPersonId: string | undefined;
-          let assocDryPersonMatched = false;
+          const resolvedAssocPersonIds: string[] = [];
+          const unresolvedAssocPersonIds: string[] = [];
           for (const pid of assocContactIds) {
             const foundId = personIdByExtId.get(pid);
             if (foundId) {
-              assocPersonId = foundId;
-              break;
+              if (!resolvedAssocPersonIds.includes(foundId)) resolvedAssocPersonIds.push(foundId);
+              continue;
             }
-            if (dryPersonKeyByExtId.has(pid)) assocDryPersonMatched = true;
+            if (dryPersonKeyByExtId.has(pid)) {
+              continue;
+            }
+            unresolvedAssocPersonIds.push(pid);
           }
-          if (assocContactIds.length > 0 && !assocPersonId && !assocDryPersonMatched) {
+          const assocPersonId = resolvedAssocPersonIds[0];
+          const secondaryPersonIds = resolvedAssocPersonIds.slice(1);
+          if (unresolvedAssocPersonIds.length > 0) {
             warnings.push(
-              `${input.source}: unresolved associated contact ID(s) "${assocContactIds.join(', ')}" for deal "${title}"`,
+              `${input.source}: unresolved associated contact ID(s) "${unresolvedAssocPersonIds.join(', ')}" for deal "${title}" (additional_associations_unlinked=${unresolvedAssocPersonIds.length})`,
             );
           }
 
@@ -2296,6 +2474,7 @@ export class CrmPhase4Repository {
 
           const rawStatus = d.status === 'won' || d.status === 'lost' ? d.status : (d.status === 'open' ? 'open' : null);
           const prepared: PreparedDeal = {
+            source_row_index: rowIdx,
             title,
             pipeline_slug: typeof d.pipeline_slug === 'string' && d.pipeline_slug.trim() ? d.pipeline_slug.trim() : null,
             stage_slug: hasStage && typeof d.stage_slug === 'string' ? d.stage_slug : null,
@@ -2308,7 +2487,9 @@ export class CrmPhase4Repository {
             close_date: hasCloseDate && d.close_date ? String(d.close_date) : null,
             company_id: companyId,
             dry_company_key: dryCompanyKey,
+            secondaryCompanyIds,
             person_id: personId,
+            secondaryPersonIds,
             ext_id: extId,
             has_pipeline: hasPipeline,
             has_stage: hasStage,
@@ -2319,11 +2500,30 @@ export class CrmPhase4Repository {
             custom_fields: customFields,
           };
 
-          const dedupeKey = extId
-            ? `ext:${extId}`
-            : `ct:${companyId ?? dryCompanyKey ?? ''}:${title.toLowerCase()}`;
-          const prev = dedupedDeals.get(dedupeKey);
-          dedupedDeals.set(dedupeKey, prev ? mergeDeal(prev, prepared) : prepared);
+          // Authoritative external IDs deduplicate on ext_id; unkeyed deal rows each keep
+          // a unique source-row key so duplicate deal titles never silently collapse.
+          if (extId) {
+            const dedupeKey = `ext:${extId}`;
+            const prev = dedupedDeals.get(dedupeKey);
+            dedupedDeals.set(dedupeKey, prev ? mergeDeal(prev, prepared) : prepared);
+          } else {
+            dedupedDeals.set(`row:${rowIdx}`, prepared);
+            const titleGroupKey = `${companyId ?? dryCompanyKey ?? ''}::${title.toLowerCase()}`;
+            const existingGroup = unkeyedBatchTitleGroups.get(titleGroupKey);
+            if (existingGroup) {
+              existingGroup.count += 1;
+            } else {
+              unkeyedBatchTitleGroups.set(titleGroupKey, { title, count: 1 });
+            }
+          }
+        }
+
+        for (const group of unkeyedBatchTitleGroups.values()) {
+          if (group.count > 1) {
+            warnings.push(
+              `${input.source}: preserved ${group.count} unkeyed deals with duplicate title "${group.title}" as distinct records (supply a Record ID / external_id to match or update existing deals)`,
+            );
+          }
         }
 
         const preparedDeals = [...dedupedDeals.values()];
@@ -2422,16 +2622,25 @@ export class CrmPhase4Repository {
           }
 
           // Incoming deal has NO external ID
+          const ctGroupKey = `${deal.company_id ?? deal.dry_company_key ?? ''}::${deal.title.toLowerCase()}`;
+          const batchUnkeyedCount = unkeyedBatchTitleGroups.get(ctGroupKey)?.count ?? 1;
           const candidates = deal.dry_company_key
             ? []
             : (existingDealsByCompanyTitle.get(`${deal.company_id ?? ''}::${deal.title.toLowerCase()}`) ?? []);
           if (candidates.length === 0) {
             dealsToInsert.push(deal);
-          } else if (candidates.length === 1 && !hasAnyExternalId(candidates[0]!.external_refs, candidates[0]!.ext_id)) {
+          } else if (
+            candidates.length === 1 &&
+            batchUnkeyedCount === 1 &&
+            !hasAnyExternalId(candidates[0]!.external_refs, candidates[0]!.ext_id)
+          ) {
             stageDealUpdate(candidates[0]!, deal);
           } else {
-            const reason = candidates.length > 1 ? 'multiple_title_matches' : 'existing_has_external_id';
-            const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
+            const reason =
+              candidates.length > 1 || batchUnkeyedCount > 1
+                ? 'multiple_title_matches'
+                : 'existing_has_external_id';
+            const action = confirmAmbiguous && batchUnkeyedCount === 1 ? 'updated_confirmed' : 'skipped';
             conflicts.push({
               object: 'deal',
               reason,
@@ -2444,7 +2653,7 @@ export class CrmPhase4Repository {
             warnings.push(
               `${input.source}: ambiguous unkeyed deal match for "${deal.title}" (${reason}; ${action}). Supply a Record ID or set confirm_ambiguous_matches=true.`,
             );
-            if (confirmAmbiguous) stageDealUpdate(candidates[0]!, deal);
+            if (action === 'updated_confirmed') stageDealUpdate(candidates[0]!, deal);
           }
         }
 
@@ -2632,6 +2841,30 @@ export class CrmPhase4Repository {
             for (const x of resolvedUpdates) {
               const after = afterById.get(x.existing.id);
               if (!after) continue;
+              for (const secCompanyId of x.deal.secondaryCompanyIds) {
+                if (secCompanyId === after.company_id) continue;
+                queueSecondaryLink({
+                  relationSlug: 'associated_company',
+                  sourceObjectSlug: 'deal',
+                  sourceRecordId: after.id,
+                  targetObjectSlug: 'company',
+                  targetRecordId: secCompanyId,
+                  role: 'secondary',
+                  metadata: { migrated_from: input.source, import_batch_id: importBatchId },
+                });
+              }
+              for (const secPersonId of x.deal.secondaryPersonIds) {
+                if (secPersonId === after.primary_person_id) continue;
+                queueSecondaryLink({
+                  relationSlug: 'deal_buying_committee',
+                  sourceObjectSlug: 'deal',
+                  sourceRecordId: after.id,
+                  targetObjectSlug: 'person',
+                  targetRecordId: secPersonId,
+                  role: 'stakeholder',
+                  metadata: { migrated_from: input.source, import_batch_id: importBatchId },
+                });
+              }
               auditObjSlugs.push('deal');
               auditRecIds.push(after.id);
               auditActions.push('record.updated');
@@ -2669,6 +2902,7 @@ export class CrmPhase4Repository {
           }
 
           if (resolvedInserts.length > 0) {
+            assertNetNewQuota(resolvedInserts.length);
             const res = await client.query<{
               id: string;
               title: string;
@@ -2705,7 +2939,35 @@ export class CrmPhase4Repository {
                 resolvedInserts.map((x) => JSON.stringify(x.deal.custom_fields)),
               ],
             );
-            for (const r of res.rows) {
+            res.rows.forEach((r, idx) => {
+              netInsertedRecords += 1;
+              const srcDeal = resolvedInserts[idx]?.deal;
+              if (srcDeal) {
+                for (const secCompanyId of srcDeal.secondaryCompanyIds) {
+                  if (secCompanyId === r.company_id) continue;
+                  queueSecondaryLink({
+                    relationSlug: 'associated_company',
+                    sourceObjectSlug: 'deal',
+                    sourceRecordId: r.id,
+                    targetObjectSlug: 'company',
+                    targetRecordId: secCompanyId,
+                    role: 'secondary',
+                    metadata: { migrated_from: input.source, import_batch_id: importBatchId },
+                  });
+                }
+                for (const secPersonId of srcDeal.secondaryPersonIds) {
+                  if (secPersonId === r.primary_person_id) continue;
+                  queueSecondaryLink({
+                    relationSlug: 'deal_buying_committee',
+                    sourceObjectSlug: 'deal',
+                    sourceRecordId: r.id,
+                    targetObjectSlug: 'person',
+                    targetRecordId: secPersonId,
+                    role: 'stakeholder',
+                    metadata: { migrated_from: input.source, import_batch_id: importBatchId },
+                  });
+                }
+              }
               auditObjSlugs.push('deal');
               auditRecIds.push(r.id);
               auditActions.push('record.created');
@@ -2728,18 +2990,57 @@ export class CrmPhase4Repository {
                   },
                 }),
               );
-            }
+            });
           }
         }
       }
 
       // =====================================================================
-      // 4. LISTS & AUDIT (skipped completely on dry_run)
+      // 4. SECONDARY ASSOCIATIONS, LISTS & AUDIT
       // =====================================================================
       let listsCount = 0;
       let listEntries = 0;
+      let listsPlanned = 0;
+      let listMembershipsPlanned = 0;
+
+      if (dryRun) {
+        const plannedLists = new Map<string, string>();
+        const plannedMemberships = new Set<string>();
+        for (const assign of bundle.listAssignments) {
+          const lowerEmail = assign.email.toLowerCase();
+          const personKey = personIdByEmail.get(lowerEmail) ?? dryPersonKeyByEmail.get(lowerEmail);
+          if (!personKey) continue;
+          plannedLists.set(assign.listSlug, assign.listName);
+          plannedMemberships.add(`${assign.listSlug}:${personKey}`);
+        }
+        listsPlanned = plannedLists.size;
+        listMembershipsPlanned = plannedMemberships.size;
+      }
 
       if (!dryRun) {
+        const secondaryLinks = [...pendingRecordLinks.values()];
+        if (secondaryLinks.length > 0) {
+          await client.query(
+            `INSERT INTO public.crm_record_links
+               (org_id, relation_slug, source_object_slug, source_record_id, target_object_slug, target_record_id, role, metadata_json)
+             SELECT $1, u.relation_slug, u.source_object_slug, u.source_record_id, u.target_object_slug, u.target_record_id, u.role, u.metadata_json
+             FROM unnest(
+               $2::text[], $3::text[], $4::uuid[], $5::text[], $6::uuid[], $7::text[], $8::jsonb[]
+             ) AS u(relation_slug, source_object_slug, source_record_id, target_object_slug, target_record_id, role, metadata_json)
+             ON CONFLICT (org_id, relation_slug, source_record_id, target_record_id) DO NOTHING`,
+            [
+              ctx.orgId,
+              secondaryLinks.map((l) => l.relationSlug),
+              secondaryLinks.map((l) => l.sourceObjectSlug),
+              secondaryLinks.map((l) => l.sourceRecordId),
+              secondaryLinks.map((l) => l.targetObjectSlug),
+              secondaryLinks.map((l) => l.targetRecordId),
+              secondaryLinks.map((l) => l.role),
+              secondaryLinks.map((l) => JSON.stringify(l.metadata)),
+            ],
+          );
+        }
+
         const uniqueLists = new Map<string, string>();
         const validAssignments: Array<{ listSlug: string; personId: string }> = [];
         for (const assign of bundle.listAssignments) {
@@ -2814,8 +3115,11 @@ export class CrmPhase4Repository {
         peopleUpdated,
         dealsCreated,
         dealsUpdated,
+        netInsertedRecords,
         lists: listsCount,
         listEntries,
+        listsPlanned,
+        listMembershipsPlanned,
         conflicts,
         suppressedContacts,
         totalDealAmountByCurrency,
@@ -2823,6 +3127,9 @@ export class CrmPhase4Repository {
       };
     });
 
+    if (!dryRun && out.netInsertedRecords > 0) {
+      this.recordCountCache.delete(ctx.orgId);
+    }
     if (!dryRun && out.lists > 0) {
       this.core.invalidateOrgCache(ctx.orgId);
     }
@@ -2843,6 +3150,8 @@ export class CrmPhase4Repository {
           people: out.peopleUpdated,
           deals: out.dealsUpdated,
         },
+        lists_planned: out.listsPlanned,
+        list_memberships_planned: out.listMembershipsPlanned,
         conflicts: out.conflicts,
         suppressed_contacts: out.suppressedContacts,
         total_deal_amount_by_currency: out.totalDealAmountByCurrency,

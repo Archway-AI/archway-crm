@@ -14,6 +14,7 @@ import {
   type UpdatePipelineStageRequest,
 } from '@archwayai/crm-contracts';
 import { initKernel, type GateViolation, type StageGateSpec } from '@archwayai/crm-kernel-wasm';
+import { CANONICAL_DEFAULT_PIPELINE_ORDER_SQL } from './default-pipeline.js';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext, type BeforeRecordCommit, type CrmRepository } from './repository.js';
 
@@ -475,7 +476,7 @@ export class CrmPipelineAdminRepository {
       const otherActiveRes = await client.query<{ id: string; slug: string }>(
         `SELECT id, slug FROM public.crm_pipelines
          WHERE archived_at IS NULL AND slug <> $1
-         ORDER BY is_default DESC, display_order ASC, slug ASC`,
+         ORDER BY ${CANONICAL_DEFAULT_PIPELINE_ORDER_SQL}`,
         [slug],
       );
       const activeRemaining = otherActiveRes.rows.length;
