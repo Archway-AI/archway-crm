@@ -95,21 +95,21 @@ describe('Wave 17 Live Postgres 18 FORCE RLS Zero-Waterfall Pass (v2.3.3): SSR-C
            (org_id, host_owner_id, guest_email_norm, guest_name, slot_start_at, slot_end_at)
          SELECT $1, 'admin_a', 'past@example.test', 'Past',
                 now() - n * interval '1 day' - interval '1 hour', now() - n * interval '1 day'
-         FROM generate_series(0, 19) AS days(n)`,
+         FROM generate_series(2, 21) AS days(n)`,
         [orgId],
       );
       await client.query(
         `INSERT INTO public.crm_bookings
            (id, org_id, host_owner_id, guest_email_norm, guest_name, slot_start_at, slot_end_at, status)
-         SELECT id, $1, 'admin_a', 'guest@example.test', name, now() + offset_hours * interval '1 hour',
+         SELECT id, $1, host_owner_id, 'guest@example.test', name, now() + offset_hours * interval '1 hour',
                 now() + (offset_hours + 2) * interval '1 hour', status
          FROM (VALUES
-            ($3::uuid, 'Second', 3, 'confirmed'),
-            ($2::uuid, 'First', 3, 'confirmed'),
-            (uuidv7(), 'Cancelled', 1, 'cancelled'),
-            (uuidv7(), 'Moved', 2, 'rescheduled'),
-            (uuidv7(), 'Ongoing', -1, 'confirmed')
-         ) AS slots(id, name, offset_hours, status)`,
+            ($3::uuid, 'admin_b', 'Second', 3, 'confirmed'),
+            ($2::uuid, 'admin_a', 'First', 3, 'confirmed'),
+            (uuidv7(), 'admin_a', 'Cancelled', 1, 'cancelled'),
+            (uuidv7(), 'admin_a', 'Moved', 2, 'rescheduled'),
+            (uuidv7(), 'admin_a', 'Ongoing', -1, 'confirmed')
+         ) AS slots(id, host_owner_id, name, offset_hours, status)`,
         [orgId, first, second],
       );
     });

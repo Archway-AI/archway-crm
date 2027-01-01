@@ -261,11 +261,14 @@ describe('P0-6 & P0-7 Quote Delivery Separation, Idempotent Acceptance, and Atom
     const rawPortalToken = roomMatch[2];
     const pdfPath = pdfMatch[2];
 
-    // Verify DB persisted delivery_status, delivery_attempts_json, buyer_room_url, and quote_sent activity
+    // Verify DB persisted delivery_status, delivery_attempts_json, buyer_room_url, ledger IDs, and provider_message_id
     const quoteRowRes = await withOrgReadQuery(
       appPool,
       ORG,
-      `SELECT status, delivery_status, buyer_room_url, delivery_attempts_json FROM public.crm_quotes WHERE id = $1`,
+      `SELECT status, delivery_status, buyer_room_url, delivery_attempts_json,
+              ledger_action_id, ledger_receipt_id, provider_message_id
+       FROM public.crm_quotes
+       WHERE id = $1`,
       [quoteId],
     );
     assert.equal(quoteRowRes.rows[0].status, 'sent');
@@ -273,16 +276,32 @@ describe('P0-6 & P0-7 Quote Delivery Separation, Idempotent Acceptance, and Atom
     assert.equal(quoteRowRes.rows[0].buyer_room_url, roomMatch[1]);
     assert.equal(quoteRowRes.rows[0].delivery_attempts_json.length, 1);
     assert.equal(quoteRowRes.rows[0].delivery_attempts_json[0].delivery_status, 'provider_accepted');
+    assert.ok(quoteRowRes.rows[0].ledger_action_id);
+    assert.ok(quoteRowRes.rows[0].ledger_receipt_id);
+    assert.ok(quoteRowRes.rows[0].provider_message_id);
 
-    // GET public buyer room using parsed token (and verify internal delivery_attempts_json is NOT leaked!)
+    const INTERNAL_QUOTE_FIELDS = [
+      'delivery_attempts_json',
+      'delivery_status',
+      'buyer_room_url',
+      'ledger_action_id',
+      'ledger_receipt_id',
+      'provider_message_id',
+    ];
+    const assertPublicQuoteSanitized = (quoteObj, routeLabel) => {
+      for (const field of INTERNAL_QUOTE_FIELDS) {
+        assert.equal(field in quoteObj, false, `${routeLabel} must omit internal quote field ${field}`);
+      }
+    };
+
+    // GET public buyer room using parsed token (and verify internal delivery/ledger fields are NOT leaked)
     const roomRes = await callApp(liveApp, 'GET', `/v1/public/quotes/${encodeURIComponent(rawPortalToken)}`, {
       unauth: true,
     });
     assert.equal(roomRes.status, 200, JSON.stringify(roomRes.json));
     assert.equal(roomRes.json.quote.id, quoteId);
     assert.equal(roomRes.json.line_items.length, 2);
-    assert.equal('delivery_attempts_json' in roomRes.json.quote, false);
-    assert.equal('ledger_receipt_id' in roomRes.json.quote, false);
+    assertPublicQuoteSanitized(roomRes.json.quote, 'GET /v1/public/quotes/:token');
 
     // GET public PDF using parsed URL and verify real PDF header
     const pdfRes = await callApp(liveApp, 'GET', pdfPath, { unauth: true });
@@ -327,7 +346,7 @@ describe('P0-6 & P0-7 Quote Delivery Separation, Idempotent Acceptance, and Atom
     assert.equal(acceptRes.json.dealTransitionedToWon, true);
     assert.equal(acceptRes.json.wonStageSlug, 'contract_executed');
     assert.equal(acceptRes.json.quote.status, 'accepted');
-    assert.equal('delivery_attempts_json' in acceptRes.json.quote, false);
+    assertPublicQuoteSanitized(acceptRes.json.quote, 'POST /v1/public/quotes/:token/accept');
 
     const dealAfter = await withOrgReadQuery(
       appPool,
@@ -344,6 +363,37 @@ describe('P0-6 & P0-7 Quote Delivery Separation, Idempotent Acceptance, and Atom
     const wonEventsAfter = liveEvents.emitted.filter((e) => e.event.event_name === 'crm_deal_won');
     assert.equal(wonEventsAfter.length, wonEventsBefore + 1);
     assert.equal(wonEventsAfter.at(-1).event.properties.stage_slug, 'contract_executed');
+
+    // POST checkout (initial + idempotent replay) also strips internal quote delivery and ledger fields
+    const checkoutRes = await callApp(liveApp, 'POST', `/v1/public/quotes/${encodeURIComponent(rawPortalToken)}/checkout`, {
+      unauth: true,
+      body: {
+        payer_email: 'ap@cascaderoasters.example',
+        payment_method: 'ach',
+        po_number: 'PO-CASCADE-2027',
+      },
+    });
+    assert.equal(checkoutRes.status, 200, JSON.stringify(checkoutRes.json));
+    assert.equal(checkoutRes.json.alreadyProcessed, false);
+    assert.equal(checkoutRes.json.paymentStatus, 'pending');
+    assertPublicQuoteSanitized(checkoutRes.json.quote, 'POST /v1/public/quotes/:token/checkout');
+
+    const checkoutReplayRes = await callApp(
+      liveApp,
+      'POST',
+      `/v1/public/quotes/${encodeURIComponent(rawPortalToken)}/checkout`,
+      {
+        unauth: true,
+        body: {
+          payer_email: 'ap@cascaderoasters.example',
+          payment_method: 'ach',
+          po_number: 'PO-CASCADE-2027',
+        },
+      },
+    );
+    assert.equal(checkoutReplayRes.status, 200, JSON.stringify(checkoutReplayRes.json));
+    assert.equal(checkoutReplayRes.json.alreadyProcessed, true);
+    assertPublicQuoteSanitized(checkoutReplayRes.json.quote, 'POST /v1/public/quotes/:token/checkout (replay)');
   });
 
   it('keeps sandbox quote sends simulated without transitioning status to sent and records failed delivery attempts', async () => {

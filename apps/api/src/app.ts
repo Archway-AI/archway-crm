@@ -5842,6 +5842,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const sanitizePublicQuote = (quote: Record<string, unknown>): Record<string, unknown> => {
     const {
       delivery_attempts_json: _deliveryAttempts,
+      delivery_status: _deliveryStatus,
+      buyer_room_url: _buyerRoomUrl,
       ledger_action_id: _ledgerActionId,
       ledger_receipt_id: _ledgerReceiptId,
       provider_message_id: _providerMessageId,
@@ -6265,7 +6267,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         occurred_at: new Date().toISOString(),
       });
     }
-    return c.json({ ok: true, ...out });
+    return c.json({ ok: true, ...out, quote: sanitizePublicQuote(out.quote) });
   });
 
   /**

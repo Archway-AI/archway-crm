@@ -157,6 +157,34 @@ SQL
 
 For the combined release, apply migrations through `0030` from the combined checkout. Require exit code zero, no diff and the 30-file digest `a0d9c557f697de43753144d90bfcb5b5646b4a605acdbd19a06c222905037173`. Stop on a missing ledger, an unexpected entry or any mismatch. Investigate the private `0026` candidate as described [below](#cadence-dispatch-upgrades-and-recovery). Never edit checksums to pass this check or run an older migration job against a newer ledger.
 
+## Pre-flight check before migration 0030
+
+Migration [`0030_booking_exclusion_and_quote_delivery.sql`](../sql/0030_booking_exclusion_and_quote_delivery.sql) adds the `crm_bookings_no_overlapping_confirmed_slots` GiST exclusion constraint on `public.crm_bookings` for `status = 'confirmed'`. Before upgrading an existing database, run this read-only check as an administrative `BYPASSRLS` role (or per tenant with `SET LOCAL app.org_id = :'org_id'` when row security is enforced) and verify it returns zero rows.
+
+```sql
+BEGIN READ ONLY;
+SELECT a.org_id,
+       a.host_owner_id,
+       a.id AS booking_a_id,
+       a.slot_start_at AS a_start,
+       a.slot_end_at AS a_end,
+       b.id AS booking_b_id,
+       b.slot_start_at AS b_start,
+       b.slot_end_at AS b_end
+FROM public.crm_bookings a
+JOIN public.crm_bookings b
+  ON a.org_id = b.org_id
+ AND a.host_owner_id = b.host_owner_id
+ AND a.id < b.id
+ AND a.status = 'confirmed'
+ AND b.status = 'confirmed'
+ AND tstzrange(a.slot_start_at, a.slot_end_at, '[)') && tstzrange(b.slot_start_at, b.slot_end_at, '[)')
+ORDER BY a.org_id, a.host_owner_id, a.slot_start_at, a.id, b.id;
+ROLLBACK;
+```
+
+If any pairs are returned, cancel or reschedule one booking in each overlapping pair before running migration `0030`.
+
 ## Pipeline snapshot upgrades and recovery
 
 Pause snapshot saves, reports and exports during the upgrade. Apply migration
