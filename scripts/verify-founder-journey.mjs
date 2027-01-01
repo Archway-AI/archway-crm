@@ -4812,10 +4812,12 @@ async function main() {
             const payload = JSON.parse(String(init?.body ?? '{}'));
             const mime = Buffer.from(String(payload.raw ?? ''), 'base64url').toString('utf8');
             const inReplyToMatch = /^In-Reply-To:\s*(.+)$/im.exec(mime);
+            const referencesMatch = /^References:\s*([^\r\n]+(?:\r?\n[ \t]+[^\r\n]+)*)/im.exec(mime);
             const subjectMatch = /^Subject:\s*(.+)$/im.exec(mime);
             j34Sends.push({
               threadId: payload.threadId ?? null,
               inReplyTo: inReplyToMatch ? inReplyToMatch[1].trim() : null,
+              references: referencesMatch ? referencesMatch[1].replace(/\r?\n[ \t]+/g, ' ').trim() : null,
               subject: subjectMatch ? subjectMatch[1].trim() : null,
               mime,
             });
@@ -4923,6 +4925,10 @@ async function main() {
 
         const bootRes = await j34Http('GET', '/v1/inbox/bootstrap', { orgId: j34Org });
         assert.equal(bootRes.status, 200, JSON.stringify(bootRes.json));
+        assert.ok(
+          'next_cursor' in bootRes.json && bootRes.json.next_cursor === null,
+          `bootstrap must expose next_cursor=null when all threads fit, got ${JSON.stringify(bootRes.json.next_cursor)}`,
+        );
         const threadsRes = await j34Http('GET', '/v1/inbox/threads', { orgId: j34Org });
         assert.equal(threadsRes.status, 200, JSON.stringify(threadsRes.json));
 
@@ -4934,6 +4940,8 @@ async function main() {
           const t1 = list.find((t) => t.provider_thread_id === 'thr_j34_1');
           const t2 = list.find((t) => t.provider_thread_id === 'thr_j34_2');
           assert.ok(t1 && t2, `${label} missing expected provider threads`);
+          assert.equal(t1.thread_key, `mailbox:${mb.id}:thread:thr_j34_1`);
+          assert.equal(t2.thread_key, `mailbox:${mb.id}:thread:thr_j34_2`);
           assert.equal(t1.latest_direction, 'inbound');
           assert.equal(t2.latest_direction, 'inbound');
           assert.equal(t1.latest_subject, 'Pricing Q1');
@@ -4977,6 +4985,11 @@ async function main() {
         assert.equal(j34Sends.length, 1);
         assert.equal(j34Sends[0].threadId, 'thr_j34_2');
         assert.equal(j34Sends[0].inReplyTo, '<j34_2@example.org>');
+        assert.equal(j34Sends[0].subject, 'Re: Security review');
+        assert.ok(
+          j34Sends[0].references?.includes('<j34_2@example.org>'),
+          `Expected References header to contain <j34_2@example.org>, got ${JSON.stringify(j34Sends[0].references)}`,
+        );
 
         const afterThreads = (await j34Http('GET', '/v1/inbox/threads', { orgId: j34Org })).json.threads;
         const afterT1 = afterThreads.find((t) => t.provider_thread_id === 'thr_j34_1');
@@ -5035,6 +5048,7 @@ async function main() {
         },
       });
       assert.equal(cap1.status, 201, JSON.stringify(cap1.json));
+      assert.equal(cap1.json.router?.motion_lane, 'HIGH', JSON.stringify(cap1.json));
       assert.equal(cap1.json.consent_state, 'withdrawn');
       assert.equal(cap1.json.suppressed_contacts, 1);
       assert.equal(cap1.json.proposal_queued, false);
@@ -5055,6 +5069,7 @@ async function main() {
         },
       });
       assert.equal(cap2.status, 201, JSON.stringify(cap2.json));
+      assert.equal(cap2.json.router?.motion_lane, 'HIGH', JSON.stringify(cap2.json));
       assert.equal(cap2.json.consent_state, 'withdrawn');
       assert.equal(cap2.json.suppressed_contacts, 1);
       assert.equal(cap2.json.proposal_queued, false);
@@ -5440,6 +5455,54 @@ async function main() {
         assert.equal(losers.length, 3, `Expected 3 blocked sends, got ${JSON.stringify(raceResults)}`);
         assert.equal(capProviderCalls, 1);
 
+        const winner = winners[0];
+        const workerWon = winner.caller.startsWith('worker');
+        if (workerWon) {
+          assert.ok(
+            winner.detail === 'sent' || winner.detail === 'completed',
+            `Expected winning worker detail sent|completed, got ${JSON.stringify(winner)}`,
+          );
+        } else {
+          assert.equal(winner.detail, '200:ok', `Expected winning API detail 200:ok, got ${JSON.stringify(winner)}`);
+        }
+        for (const loser of losers) {
+          if (loser.caller.startsWith('worker')) {
+            assert.equal(
+              loser.detail,
+              'deferred_daily_cap',
+              `Expected losing worker detail deferred_daily_cap, got ${JSON.stringify(raceResults)}`,
+            );
+          } else {
+            assert.equal(
+              loser.detail,
+              '403:DAILY_SEND_CAP_REACHED',
+              `Expected losing API detail 403:DAILY_SEND_CAP_REACHED, got ${JSON.stringify(raceResults)}`,
+            );
+          }
+        }
+
+        const capClaims = (
+          await withOrgReadQuery(
+            appPool,
+            j36Org,
+            `SELECT run_id, receipt_id FROM public.crm_cadence_dispatch_claims WHERE run_id IN ($1, $2)`,
+            [run1.id, run2.id],
+          )
+        ).rows;
+        assert.equal(
+          capClaims.filter((c) => c.receipt_id === null).length,
+          0,
+          `DailyCapExceededRollback must leave zero orphan claims, got ${JSON.stringify(capClaims)}`,
+        );
+        assert.equal(
+          capClaims.length,
+          workerWon ? 1 : 0,
+          `Expected ${workerWon ? 1 : 0} dispatch claim(s) for winner=${winner.caller}, got ${JSON.stringify(capClaims)}`,
+        );
+        if (workerWon) {
+          assert.equal(capClaims[0].run_id, winner.caller === 'worker1' ? run1.id : run2.id);
+        }
+
         const capRow = (
           await withOrgReadQuery(
             appPool,
@@ -5450,7 +5513,7 @@ async function main() {
         ).rows[0];
         assert.equal(Number(capRow?.send_count), 1);
 
-        return 'post-accept fail->500->201->201 with transportCalls=1; 4 concurrent sends under cap=1 -> 1 sent, 3 blocked (send_count=1)';
+        return 'post-accept fail->500->201->201 with transportCalls=1; 4 concurrent sends under cap=1 -> 1 sent, 3 blocked (send_count=1, 0 orphan claims)';
       } finally {
         await j36Srv.close().catch(() => {});
         activeExtraServers.delete(j36Srv);

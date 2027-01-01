@@ -77,6 +77,7 @@ jobs:
           pnpm run check:test
           pnpm run test:db-loop-ratchet
           pnpm run test:source-grep-ratchet
+          pnpm run test:canonical-helpers-ratchet
 
       - name: Run 38-journey founder acceptance suite against PostgreSQL 18
         env:
