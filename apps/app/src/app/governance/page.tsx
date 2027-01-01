@@ -4,18 +4,31 @@ import {ExecutiveAwarenessList} from '@archwayai/ui/decision';
 import {formatHumanLabel, formatRelativeTime} from '@/lib/format';
 import { GovernanceView } from '@/components/GovernanceView';
 import { recordActivitySummary } from '@/components/RecordEvents';
-import { fetchGovernanceBootstrap, fetchTodayBriefing } from '@/lib/crm-api';
+import {
+  fetchGovernanceBootstrap,
+  fetchPendingWarrants,
+  fetchTodayBriefing,
+  fetchWarrantByActionId,
+  type WarrantLedgerMode,
+} from '@/lib/crm-api';
 
 export const dynamic = 'force-dynamic';
 
 export default async function GovernancePage({searchParams}:{searchParams:Promise<Record<string,string|undefined>>}) {
   const params=await searchParams;
-  const section=params.section ?? params.tab ?? (params.connected || params.oauth_error ? 'mailboxes':'agents');
+  const focusedWarrantId = params.warrant?.trim() || undefined;
+  const explicitSection = params.section ?? params.tab;
+  const section =
+    explicitSection ??
+    (focusedWarrantId ? 'agents' : params.connected || params.oauth_error ? 'mailboxes' : 'agents');
   if(section==='policies')redirect('/catalog?tab=rbac&view=Who%20can%20change%20what');
   if(section==='enterprise')redirect('/catalog?tab=rbac&view=Teams%20and%20areas');
-  const [initialData, activity] = await Promise.all([
+  const shouldLoadWarrants = section === 'agents' || Boolean(focusedWarrantId);
+  const [initialData, activity, warrantsRes, focusedWarrantRes] = await Promise.all([
     fetchGovernanceBootstrap(),
     section === 'agents' ? fetchTodayBriefing().then(briefing => briefing.recentActivities).catch(() => null) : Promise.resolve(null),
+    shouldLoadWarrants ? fetchPendingWarrants({ status: 'pending', limit: 50 }) : Promise.resolve(null),
+    focusedWarrantId ? fetchWarrantByActionId(focusedWarrantId) : Promise.resolve(null),
   ]);
   // Stored signing material must never cross the server component boundary.
   const safeData=publicGovernanceData(initialData);
@@ -24,8 +37,27 @@ export default async function GovernancePage({searchParams}:{searchParams:Promis
   const apiBaseUrl =
     configuredPublic ||
     (configuredApi && !configuredApi.includes('://crm-api') ? configuredApi : 'http://127.0.0.1:4201');
-  const view = <GovernanceView key={section+params.view} section={section} initialView={params.view}
-    apiBaseUrl={apiBaseUrl.replace(/\/+$/, '')} initialData={safeData} />;
+  const warrantMode: WarrantLedgerMode | undefined =
+    focusedWarrantRes?.mode === 'unauthorized' || warrantsRes?.mode === 'unauthorized'
+      ? 'unauthorized'
+      : focusedWarrantRes?.mode ?? warrantsRes?.mode;
+  const warrantError = focusedWarrantRes?.errorMessage ?? warrantsRes?.errorMessage;
+  const view = (
+    <GovernanceView
+      key={`${section}:${params.view ?? ''}:${focusedWarrantId ?? ''}`}
+      section={section}
+      initialView={params.view}
+      apiBaseUrl={apiBaseUrl.replace(/\/+$/, '')}
+      initialData={safeData}
+      initialWarrants={warrantsRes?.warrants}
+      focusedWarrantId={focusedWarrantId}
+      focusedWarrant={focusedWarrantRes?.warrant ?? null}
+      focusedWarrantNotFound={Boolean(focusedWarrantId && focusedWarrantRes?.notFound)}
+      warrantMode={warrantMode}
+      warrantError={warrantError}
+      initialNowMs={Date.now()}
+    />
+  );
   if (section !== 'agents' || activity?.length === 0) return view;
   return <>
     {view}

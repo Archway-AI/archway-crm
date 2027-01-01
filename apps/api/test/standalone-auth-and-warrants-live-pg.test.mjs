@@ -480,18 +480,41 @@ describe('standalone auth, SCIM deactivation, and PostgreSQL local warrants (liv
     const stillProposal = await call('GET', `/v1/objects/deal/records/${dealAgentGated.id}`, { bearer: adminToken });
     assert.equal(stillProposal.json.record.stage_slug, 'proposal');
 
-    // Agent CANNOT list or approve its own warrant (403 AGENT_ADMIN_FORBIDDEN)
+    // Agent CANNOT list, inspect, or approve its own warrant (403 AGENT_ADMIN_FORBIDDEN)
     const agentListWarrants = await call('GET', '/v1/warrants/pending', { bearer: agentKey });
     assert.equal(agentListWarrants.status, 403);
     assert.equal(agentListWarrants.json.error.code, 'AGENT_ADMIN_FORBIDDEN');
+
+    const agentInspectWarrant = await call('GET', `/v1/warrants/${pendingActionId}`, { bearer: agentKey });
+    assert.equal(agentInspectWarrant.status, 403);
+    assert.equal(agentInspectWarrant.json.error.code, 'AGENT_ADMIN_FORBIDDEN');
 
     const agentSelfApprove = await call('POST', `/v1/warrants/${pendingActionId}/approve`, { bearer: agentKey });
     assert.equal(agentSelfApprove.status, 403);
     assert.equal(agentSelfApprove.json.error.code, 'AGENT_ADMIN_FORBIDDEN');
 
-    // Non-admin rep also CANNOT approve warrants (403 FORBIDDEN)
+    // Non-admin rep also CANNOT inspect or approve warrants (403 FORBIDDEN)
+    const repInspect = await call('GET', `/v1/warrants/${pendingActionId}`, { bearer: repToken });
+    assert.equal(repInspect.status, 403);
+
     const repApprove = await call('POST', `/v1/warrants/${pendingActionId}/approve`, { bearer: repToken });
     assert.equal(repApprove.status, 403);
+
+    // Human admin can inspect the specific deep-linked warrant directly without leaking warrant_sha256
+    const inspectPending = await call('GET', `/v1/warrants/${pendingActionId}`, { bearer: adminToken });
+    assert.equal(inspectPending.status, 200, JSON.stringify(inspectPending.json));
+    assert.equal(inspectPending.json.ok, true);
+    assert.equal(inspectPending.json.mode, 'local');
+    assert.equal(inspectPending.json.warrant.action_id, pendingActionId);
+    assert.equal(inspectPending.json.warrant.status, 'pending');
+    assert.equal(inspectPending.json.warrant.action, 'crm.update.deal');
+    assert.equal(inspectPending.json.warrant.target, `deal:${dealAgentGated.id}`);
+    assert.equal('warrant_sha256' in inspectPending.json.warrant, false);
+
+    // Missing or cross-org warrant lookup returns 404 WARRANT_NOT_FOUND
+    const inspectMissing = await call('GET', '/v1/warrants/act_local_0000_missing_nonexistent', { bearer: adminToken });
+    assert.equal(inspectMissing.status, 404);
+    assert.equal(inspectMissing.json.error.code, 'WARRANT_NOT_FOUND');
 
     // Human admin sees pending warrant and approves it
     const pendingList = await call('GET', '/v1/warrants/pending', { bearer: adminToken });
@@ -502,6 +525,11 @@ describe('standalone auth, SCIM deactivation, and PostgreSQL local warrants (liv
     assert.equal(approved.status, 200, JSON.stringify(approved.json));
     const warrantToken = approved.json.warrant_token;
     assert.match(warrantToken, /^war_local_v1\./);
+
+    const inspectApproved = await call('GET', `/v1/warrants/${pendingActionId}`, { bearer: adminToken });
+    assert.equal(inspectApproved.status, 200);
+    assert.equal(inspectApproved.json.warrant.status, 'approved');
+    assert.equal('warrant_sha256' in inspectApproved.json.warrant, false);
 
     // 5. Substituting a DIFFERENT dealId returns 403 INVALID_WARRANT (and does NOT consume the warrant)
     const wrongTarget = await call('PATCH', `/v1/objects/deal/records/${dealOtherTarget.id}`, {
@@ -544,6 +572,13 @@ describe('standalone auth, SCIM deactivation, and PostgreSQL local warrants (liv
 
     const closedDeal = await call('GET', `/v1/objects/deal/records/${dealAgentGated.id}`, { bearer: adminToken });
     assert.equal(closedDeal.json.record.stage_slug, 'closed_won');
+
+    // Direct lookup now reports consumed status and receipt
+    const inspectConsumed = await call('GET', `/v1/warrants/${pendingActionId}`, { bearer: adminToken });
+    assert.equal(inspectConsumed.status, 200);
+    assert.equal(inspectConsumed.json.warrant.status, 'consumed');
+    assert.ok(inspectConsumed.json.warrant.consumed_at);
+    assert.match(inspectConsumed.json.warrant.reason ?? '', /^receipt:succeeded:/);
 
     // 8. Replaying the consumed warrant returns 403 INVALID_WARRANT!
     const replayRes = await call('PATCH', `/v1/objects/deal/records/${dealAgentGated.id}`, {
@@ -668,5 +703,34 @@ describe('standalone auth, SCIM deactivation, and PostgreSQL local warrants (liv
       }),
     );
     assert.equal(verifiedAdminRetry.valid, true);
+
+    // 11. External Action Ledger mode returns { ok: true, mode: 'external', warrant: null } on GET /v1/warrants/:actionId
+    const externalApp = createCrmApp({
+      repo: new CrmRepository(appPool),
+      mail,
+      events,
+      ledger: {
+        propose: async () => ({ status: 'pending_approval', actionId: 'act_ext_1', approvalUrl: 'https://ledger.example/requests/act_ext_1' }),
+        dryRun: async () => ({ verdict: 'require_approval', reason: 'External ledger', source: 'action_ledger' }),
+        verifyWarrant: async () => ({ valid: false, actionId: '', warrantToken: '', reason: 'external' }),
+        complete: async () => ({ receiptId: 'rcpt_ext_1', status: 'succeeded' }),
+        recordReceipt: async () => ({ receiptId: 'rcpt_ext_1', status: 'succeeded' }),
+      },
+      mailFrom: 'quotes@standalone.example',
+      replyToDomain: 'inbound.standalone.example',
+      replySigningSecret: 'standalone_test_reply_secret_at_least_32_bytes_ok',
+      portalSigningSecret: 'standalone_test_portal_secret_at_least_32_bytes_ok',
+      standaloneAuthSecret: 'standalone_test_auth_secret_at_least_32_bytes_ok',
+      portalsBaseUrl: 'https://portals.standalone.example',
+      auth: { standaloneToken: STATIC_TOKEN, defaultOrgId: ORG },
+    }).app;
+    const extRes = await externalApp.fetch(
+      new Request(`http://local/v1/warrants/${pendingActionId}`, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${adminToken}` },
+      }),
+    );
+    assert.equal(extRes.status, 200);
+    assert.deepEqual(await extRes.json(), { ok: true, mode: 'external', warrant: null });
   });
 });

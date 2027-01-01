@@ -21,6 +21,8 @@ import { deliveryStatusLabel } from './delivery-status';
 import { AgentEvalBenchPanel } from './AgentEvalBenchPanel';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { ImapCaldavConnectorCard } from './ImapCaldavConnectorCard';
+import { WarrantApprovalPanel } from './WarrantApprovalPanel';
+import type { LocalWarrantRecord, WarrantLedgerMode } from '@/lib/crm-api';
 
 const AUTONOMY_RUNG_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'shadow_mode', label: 'Suggests only', hint: 'Shows what it would do. Changes nothing.' },
@@ -206,11 +208,25 @@ export function GovernanceView({
   initialData = null,
   section = 'agents',
   initialView,
+  initialWarrants,
+  focusedWarrantId,
+  focusedWarrant = null,
+  focusedWarrantNotFound = false,
+  warrantMode,
+  warrantError,
+  initialNowMs,
 }: {
   apiBaseUrl?: string;
   section?: string;
   initialView?: string;
   initialData?: Record<string, unknown> | null;
+  initialWarrants?: LocalWarrantRecord[];
+  focusedWarrantId?: string;
+  focusedWarrant?: LocalWarrantRecord | null;
+  focusedWarrantNotFound?: boolean;
+  warrantMode?: WarrantLedgerMode;
+  warrantError?: string;
+  initialNowMs?: number;
 }) {
   const hasInitial = Boolean(initialData?.ok && Array.isArray(initialData.principals));
   const initIntegrations =
@@ -290,16 +306,26 @@ export function GovernanceView({
   const urlSection = searchParams?.get('section') ?? searchParams?.get('tab');
   const urlConnected = searchParams?.get('connected');
   const urlOauthError = searchParams?.get('oauth_error');
+  const urlWarrant = searchParams?.get('warrant')?.trim() || undefined;
+  const effectiveFocusedWarrantId = urlWarrant ?? focusedWarrantId;
   const effectiveSection =
     urlConnected || urlOauthError
       ? 'connectors'
-      : urlSection || section;
+      : urlSection || (effectiveFocusedWarrantId ? 'agents' : section);
   const govSection =
     effectiveSection === 'runtime'
       ? 'runtime'
       : effectiveSection === 'mailboxes' || effectiveSection === 'connectors'
         ? 'connectors'
         : 'agents';
+  const showWarrantInbox = Boolean(
+    effectiveFocusedWarrantId || warrantMode !== undefined || (initialWarrants && initialWarrants.length > 0),
+  );
+  const prioritizeWarrantInbox = Boolean(
+    effectiveFocusedWarrantId ||
+      warrantMode === 'unauthorized' ||
+      (initialWarrants && initialWarrants.length > 0),
+  );
   const services = ['Mail and calendar', 'Slack', 'Call transcripts', 'Company details', 'Other tools'];
   const development = ['Event deliveries', 'Agents at work'];
   const tabs = govSection === 'connectors' ? services : development;
@@ -1072,6 +1098,17 @@ export function GovernanceView({
                   New agent
                 </Button>
               </PageActions>
+              {showWarrantInbox && prioritizeWarrantInbox && (
+                <WarrantApprovalPanel
+                  initialWarrants={initialWarrants}
+                  focusedWarrantId={effectiveFocusedWarrantId}
+                  focusedWarrant={focusedWarrant}
+                  focusedWarrantNotFound={focusedWarrantNotFound}
+                  warrantMode={warrantMode}
+                  warrantError={warrantError}
+                  initialNowMs={initialNowMs}
+                />
+              )}
               <Dialog open={revoke} onOpenChange={setRevoke}>
                 <DialogContent
                   onCloseAutoFocus={(event) => {
@@ -1340,6 +1377,17 @@ export function GovernanceView({
                   </div>
                 ))}
               </section>}
+              {showWarrantInbox && !prioritizeWarrantInbox && (
+                <WarrantApprovalPanel
+                  initialWarrants={initialWarrants}
+                  focusedWarrantId={effectiveFocusedWarrantId}
+                  focusedWarrant={focusedWarrant}
+                  focusedWarrantNotFound={focusedWarrantNotFound}
+                  warrantMode={warrantMode}
+                  warrantError={warrantError}
+                  initialNowMs={initialNowMs}
+                />
+              )}
               <div className="crm-panel-buttons" hidden={!!panel || !!selected}>
                   <Button variant="secondary" disabled={busy || loading || !!selected} onClick={() => void loadAll()}>
                     Refresh

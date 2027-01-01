@@ -5,6 +5,7 @@ import {
   CrmStandaloneAuthRepository,
   hashPasswordScrypt,
   mapLocalRoleToActorRole,
+  toPublicLocalWarrant,
   verifyPasswordScrypt,
   type ActorContext,
   type LocalUserRole,
@@ -397,6 +398,23 @@ export function registerStandaloneAuthAndWarrantRoutes(
       limit,
     });
     return c.json({ ok: true, mode: 'local', warrants });
+  });
+
+  app.get('/v1/warrants/:actionId', async (c) => {
+    const actor = c.get('actor');
+    assertHumanAdmin(actor, 'inspect workspace warrants');
+    if (!deps.localLedger) {
+      return c.json({ ok: true, mode: 'external', warrant: null });
+    }
+    const actionId = c.req.param('actionId').trim();
+    if (!actionId || actionId.length > 200) {
+      throw new CrmDomainError(404, 'WARRANT_NOT_FOUND', `Local warrant '${actionId}' not found`);
+    }
+    const row = await deps.localLedger.repo.findByActionId(actor.orgId, actionId);
+    if (!row) {
+      throw new CrmDomainError(404, 'WARRANT_NOT_FOUND', `Local warrant '${actionId}' not found`);
+    }
+    return c.json({ ok: true, mode: 'local', warrant: toPublicLocalWarrant(row) });
   });
 
   app.post('/v1/warrants/:actionId/approve', async (c) => {
