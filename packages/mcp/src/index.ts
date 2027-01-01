@@ -23,7 +23,7 @@ import {
   renderTemplateVariables,
   simulateActionRequestSchema,
 } from '@archwayai/crm-contracts';
-import { mintSignedPortalToken } from '@archwayai/crm-contracts/server';
+import { mintSignedPortalToken, verifySignedPortalToken } from '@archwayai/crm-contracts/server';
 import {
   CRM_V24_MCP_TOOLS,
   handleV24McpTool,
@@ -43,7 +43,12 @@ import {
   type SimulationInput,
 } from '@archwayai/crm-db';
 import { initKernel, type FilterNode, type SortSpec } from '@archwayai/crm-kernel-wasm';
-import { buildSignedRecordReplyTo, type TransactionalMailTransport } from '@archwayai/crm-mail';
+import {
+  buildQuoteProposalEmail,
+  buildSignedRecordReplyTo,
+  type QuoteEmailLineItem,
+  type TransactionalMailTransport,
+} from '@archwayai/crm-mail';
 import {
   buildQuoteIssueWarrantBinding,
   buildRecordUpdateWarrantBinding,
@@ -1267,6 +1272,11 @@ export interface CrmMcpRuntime extends CrmMcpV24Runtime, V25PipelineToolRuntime 
   replySigningSecret: string;
   portalSigningSecret?: string;
   portalsBaseUrl?: string;
+  publicBaseUrl?: string;
+  ensureQuoteRoomLinks?: (
+    ctx: ActorContext,
+    quote: Record<string, unknown>,
+  ) => Promise<{ buyerRoomUrl: string; pdfUrl: string; token: string; reused: boolean }>;
   ledger?: ActionLedgerPort;
   assembleBrief?: (ctx: ActorContext, objectSlug: string, recordId: string) => Promise<unknown>;
   hybridSearch?: (
@@ -2711,20 +2721,24 @@ async function dispatchTool(
         throw new CrmDomainError(403, 'ACTION_DENIED', `Action Ledger denied quote issuance: ${proposal.reason}`);
       }
       const sent = await executeGovernedQuoteSend(runtime, ctx, quote, recipientEmail, proposal.warrantToken);
+      if (!sent.simulated) {
+        await emitMcpEvent(runtime, ctx.orgId, 'crm_quote_issued', {
+          quote_id: quoteId,
+          deal_id: String(quote.deal_id),
+          ledger_receipt_id: sent.ledgerReceiptId,
+        });
+      }
+      return sent;
+    }
+
+    const sent = await executeGovernedQuoteSend(runtime, ctx, quote, recipientEmail, warrantToken);
+    if (!sent.simulated) {
       await emitMcpEvent(runtime, ctx.orgId, 'crm_quote_issued', {
         quote_id: quoteId,
         deal_id: String(quote.deal_id),
         ledger_receipt_id: sent.ledgerReceiptId,
       });
-      return sent;
     }
-
-    const sent = await executeGovernedQuoteSend(runtime, ctx, quote, recipientEmail, warrantToken);
-    await emitMcpEvent(runtime, ctx.orgId, 'crm_quote_issued', {
-      quote_id: quoteId,
-      deal_id: String(quote.deal_id),
-      ledger_receipt_id: sent.ledgerReceiptId,
-    });
     return sent;
   }
 
@@ -2930,6 +2944,244 @@ async function dispatchTool(
 export * from './v24-tools.js';
 export * from './v25-pipeline-tools.js';
 
+const QUOTE_ROOM_TOKEN_RE = /\/q\/(pt1\.[A-Za-z0-9_-]{1,128}\.[0-9a-f]{24}\.[0-9a-f]{16})(?:[?#]|$)/;
+
+async function resolveQuoteRoomLinks(
+  runtime: CrmMcpRuntime,
+  ctx: ActorContext,
+  quote: Record<string, unknown>,
+): Promise<{ buyerRoomUrl: string | null; pdfUrl: string | null; token: string | null; reused: boolean }> {
+  if (runtime.ensureQuoteRoomLinks) {
+    return runtime.ensureQuoteRoomLinks(ctx, quote);
+  }
+  if (!runtime.phase2) {
+    return { buyerRoomUrl: null, pdfUrl: null, token: null, reused: false };
+  }
+  const secret = runtime.portalSigningSecret ?? runtime.replySigningSecret;
+  if (!secret) {
+    return { buyerRoomUrl: null, pdfUrl: null, token: null, reused: false };
+  }
+  const portalsBase = (runtime.portalsBaseUrl ?? 'https://portals.crm.archwayai.com').replace(/\/+$/, '');
+  const apiBase = (runtime.publicBaseUrl ?? 'https://api.crm.archwayai.com').replace(/\/+$/, '');
+  const quoteId = String(quote.id);
+
+  const existingUrl = typeof quote.buyer_room_url === 'string' ? quote.buyer_room_url.trim() : '';
+  const match = QUOTE_ROOM_TOKEN_RE.exec(existingUrl);
+  if (match?.[1]) {
+    const existingRawToken = match[1];
+    const verified = verifySignedPortalToken(existingRawToken, secret);
+    if (verified.ok && verified.orgId === ctx.orgId) {
+      const active =
+        typeof runtime.phase2.findActiveQuoteRoomToken === 'function'
+          ? await runtime.phase2.findActiveQuoteRoomToken(ctx, quoteId, verified.tokenSha256)
+          : null;
+      if (active) {
+        return {
+          buyerRoomUrl: `${portalsBase}/q/${existingRawToken}`,
+          pdfUrl: `${apiBase}/v1/public/quotes/${encodeURIComponent(existingRawToken)}/pdf`,
+          token: existingRawToken,
+          reused: true,
+        };
+      }
+    }
+  }
+
+  const minted = mintSignedPortalToken(ctx.orgId, secret);
+  const quoteExpMs = quote.expires_at ? Date.parse(String(quote.expires_at)) : NaN;
+  const defaultExpMs = Date.now() + 24 * 14 * 3_600_000;
+  const expiresAt = new Date(
+    Number.isFinite(quoteExpMs) && quoteExpMs > Date.now() + 3_600_000 ? quoteExpMs : defaultExpMs,
+  ).toISOString();
+
+  await runtime.phase2.createPortalToken(ctx, {
+    kind: 'quote_room',
+    slug: `quote_v${String(quote.version_num ?? 1)}_${quoteId.slice(0, 8)}`,
+    target_object_slug: 'quote',
+    target_record_id: quoteId,
+    tokenSha256: minted.tokenSha256,
+    expiresAt,
+    config: { auto_created_on_issue: true },
+  });
+
+  return {
+    buyerRoomUrl: `${portalsBase}/q/${minted.rawToken}`,
+    pdfUrl: `${apiBase}/v1/public/quotes/${encodeURIComponent(minted.rawToken)}/pdf`,
+    token: minted.rawToken,
+    reused: false,
+  };
+}
+
+async function loadQuoteLineItemsForEmail(
+  runtime: CrmMcpRuntime,
+  ctx: ActorContext,
+  quote: Record<string, unknown>,
+): Promise<QuoteEmailLineItem[]> {
+  if (typeof runtime.repo.listQuoteLineItems === 'function') {
+    return runtime.repo.listQuoteLineItems(ctx, String(quote.id));
+  }
+  if (Array.isArray(quote.line_items)) {
+    return quote.line_items as QuoteEmailLineItem[];
+  }
+  return [];
+}
+
+export async function deliverQuoteProposalEmail(
+  runtime: CrmMcpRuntime,
+  ctx: ActorContext,
+  quote: Record<string, unknown>,
+  recipientEmail: string,
+  opts: {
+    idempotencyKey: string;
+    ledgerActionId: string;
+    ledgerReceiptId?: string;
+    onMailSent?: (sent: { provider: string; messageId: string; replyTo: string | null }) => Promise<{
+      ledgerReceiptId: string;
+    }>;
+  },
+): Promise<Record<string, unknown>> {
+  const quoteId = String(quote.id);
+  const replyTo = buildSignedRecordReplyTo(
+    ctx.orgId,
+    'quote',
+    quoteId,
+    runtime.replyToDomain,
+    runtime.replySigningSecret,
+  );
+
+  const [links, lineItems] = await Promise.all([
+    resolveQuoteRoomLinks(runtime, ctx, quote),
+    loadQuoteLineItemsForEmail(runtime, ctx, quote),
+  ]);
+
+  const rendered = buildQuoteProposalEmail({
+    quote: {
+      title: String(quote.title ?? ''),
+      version_num: (quote.version_num as number | string) ?? 1,
+      total_cents: quote.total_cents as number | string | null | undefined,
+      currency: typeof quote.currency === 'string' ? quote.currency : null,
+      expires_at: quote.expires_at as string | Date | null | undefined,
+    },
+    lineItems,
+    buyerRoomUrl: links.buyerRoomUrl,
+    pdfUrl: links.pdfUrl,
+  });
+
+  const attemptedAt = new Date().toISOString();
+  let sent;
+  try {
+    sent = await runtime.mail.send({
+      to: [recipientEmail],
+      from: runtime.mailFrom,
+      replyTo,
+      subject: rendered.subject,
+      text: rendered.text,
+      ...(rendered.html ? { html: rendered.html } : {}),
+      category: 'quote_proposal',
+      idempotencyKey: opts.idempotencyKey,
+      orgId: ctx.orgId,
+      tags: { org_id: ctx.orgId, deal_id: String(quote.deal_id), quote_id: quoteId },
+    });
+  } catch (err) {
+    if (typeof runtime.repo.recordQuoteDeliveryAttempt === 'function') {
+      await runtime.repo
+        .recordQuoteDeliveryAttempt(ctx, quoteId, {
+          attempted_at: attemptedAt,
+          provider: runtime.mail.provider ?? 'unknown',
+          message_id: null,
+          delivery_status: 'failed',
+          recipient_email: recipientEmail,
+          buyer_room_url: links.buyerRoomUrl,
+          pdf_url: links.pdfUrl,
+          error: err instanceof Error ? err.message : String(err),
+          ledger_action_id: opts.ledgerActionId,
+          ledger_receipt_id: null,
+        })
+        .catch(() => {});
+    }
+    throw err;
+  }
+
+  const resolvedReceipt = opts.onMailSent
+    ? (await opts.onMailSent(sent)).ledgerReceiptId
+    : opts.ledgerReceiptId ?? `direct_rcpt_${Date.now()}`;
+
+  if (sent.provider === 'sandbox') {
+    const attempt = {
+      attempted_at: attemptedAt,
+      provider: sent.provider,
+      message_id: sent.messageId,
+      delivery_status: 'simulated' as const,
+      recipient_email: recipientEmail,
+      buyer_room_url: links.buyerRoomUrl,
+      pdf_url: links.pdfUrl,
+      error: null,
+      ledger_action_id: opts.ledgerActionId,
+      ledger_receipt_id: resolvedReceipt,
+    };
+    const updated =
+      typeof runtime.repo.recordQuoteDeliveryAttempt === 'function'
+        ? await runtime.repo.recordQuoteDeliveryAttempt(
+            { ...ctx, ledgerReceiptId: resolvedReceipt },
+            quoteId,
+            attempt,
+          )
+        : {
+            ...quote,
+            delivery_status: 'simulated',
+            buyer_room_url: links.buyerRoomUrl,
+            provider_message_id: sent.messageId,
+            ledger_action_id: opts.ledgerActionId,
+            ledger_receipt_id: resolvedReceipt,
+          };
+
+    return {
+      status: String(updated.status ?? quote.status ?? 'draft'),
+      delivery_status: 'simulated',
+      simulated: true,
+      quoteId,
+      quote: updated,
+      buyer_room_url: links.buyerRoomUrl,
+      pdf_url: links.pdfUrl,
+      provider: sent.provider,
+      providerMessageId: sent.messageId,
+      replyTo: sent.replyTo,
+      ledgerActionId: opts.ledgerActionId,
+      ledgerReceiptId: resolvedReceipt,
+    };
+  }
+
+  const updated = await runtime.repo.markQuoteIssued(
+    { ...ctx, ledgerReceiptId: resolvedReceipt },
+    quoteId,
+    {
+      ledgerActionId: opts.ledgerActionId,
+      ledgerReceiptId: resolvedReceipt,
+      providerMessageId: sent.messageId,
+      deliveryStatus: 'provider_accepted',
+      provider: sent.provider,
+      recipientEmail,
+      buyerRoomUrl: links.buyerRoomUrl,
+      pdfUrl: links.pdfUrl,
+      attemptedAt,
+    },
+  );
+
+  return {
+    status: String(updated.status ?? 'sent'),
+    delivery_status: 'provider_accepted',
+    simulated: false,
+    quoteId,
+    quote: updated,
+    buyer_room_url: links.buyerRoomUrl,
+    pdf_url: links.pdfUrl,
+    provider: sent.provider,
+    providerMessageId: sent.messageId,
+    replyTo: sent.replyTo,
+    ledgerActionId: opts.ledgerActionId,
+    ledgerReceiptId: resolvedReceipt,
+  };
+}
+
 export async function executeGovernedQuoteSend(
   runtime: CrmMcpRuntime,
   ctx: ActorContext,
@@ -2950,53 +3202,20 @@ export async function executeGovernedQuoteSend(
     throw new CrmDomainError(403, 'INVALID_WARRANT', `Warrant verification failed: ${verified.reason ?? 'invalid'}`);
   }
 
-  const replyTo = buildSignedRecordReplyTo(
-    ctx.orgId,
-    'quote',
-    String(quote.id),
-    runtime.replyToDomain,
-    runtime.replySigningSecret,
-  );
-
   try {
-    const sent = await runtime.mail.send({
-      to: [recipientEmail],
-      from: runtime.mailFrom,
-      replyTo,
-      subject: `Quote v${quote.version_num}: ${quote.title}`,
-      text: `Hello,\n\nPlease review Quote v${quote.version_num} (${quote.title}) for ${quote.currency} ${(Number(quote.total_cents) / 100).toFixed(2)}.\nReply directly to this email to log feedback on the deal timeline.\n`,
-      category: 'quote_proposal',
+    return await deliverQuoteProposalEmail(runtime, ctx, quote, recipientEmail, {
       idempotencyKey: verified.actionId,
-      orgId: ctx.orgId,
-      tags: { org_id: ctx.orgId, deal_id: String(quote.deal_id), quote_id: String(quote.id) },
-    });
-
-    const completion = await runtime.ledger.complete(
-      verified.actionId,
-      warrantToken,
-      'succeeded',
-      sent.messageId,
-    );
-
-    const updated = await runtime.repo.markQuoteIssued(
-      { ...ctx, ledgerReceiptId: completion.receiptId },
-      String(quote.id),
-      {
-        ledgerActionId: verified.actionId,
-        ledgerReceiptId: completion.receiptId,
-        providerMessageId: sent.messageId,
-      },
-    );
-
-    return {
-      status: 'sent',
-      quote: updated,
-      provider: sent.provider,
-      providerMessageId: sent.messageId,
-      replyTo: sent.replyTo,
       ledgerActionId: verified.actionId,
-      ledgerReceiptId: completion.receiptId,
-    };
+      onMailSent: async (sent) => {
+        const completion = await runtime.ledger!.complete(
+          verified.actionId,
+          warrantToken,
+          'succeeded',
+          sent.messageId,
+        );
+        return { ledgerReceiptId: completion.receiptId };
+      },
+    });
   } catch (err) {
     await runtime.ledger.complete(verified.actionId, warrantToken, 'failed').catch(() => {});
     throw err;

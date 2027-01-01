@@ -3,7 +3,103 @@ import type { Pool } from 'pg';
 import { normalizeDomain, normalizeEmail } from '@archwayai/crm-contracts';
 import { initKernel } from '@archwayai/crm-kernel-wasm';
 import { withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
-import { CrmDomainError, type ActorContext, type CrmRepository } from './repository.js';
+import {
+  CrmDomainError,
+  resolvePipelineWonStageSlug,
+  type ActorContext,
+  type CrmRepository,
+} from './repository.js';
+import type { WorkingHoursRule } from './workspace.js';
+
+const DEFAULT_BOOKING_WORKING_HOURS: WorkingHoursRule = {
+  days: [1, 2, 3, 4, 5],
+  startHour: 9,
+  endHour: 17,
+  slotMinutes: 30,
+  bufferMinutes: 15,
+};
+
+const WEEKDAY_NAME_TO_INDEX: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+function getLocalDateParts(
+  date: Date,
+  timeZone: string,
+): { dateKey: string; dow: number; minutesSinceMidnight: number } | null {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      weekday: 'short',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(date);
+    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+    const dow = WEEKDAY_NAME_TO_INDEX[get('weekday')];
+    const hour = Number(get('hour'));
+    const minute = Number(get('minute'));
+    const second = Number(get('second'));
+    if (dow === undefined || !Number.isFinite(hour) || !Number.isFinite(minute) || !Number.isFinite(second)) {
+      return null;
+    }
+    return {
+      dateKey: `${get('year')}-${get('month')}-${get('day')}`,
+      dow,
+      minutesSinceMidnight: hour * 60 + minute + second / 60,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isSlotWithinWorkingHours(
+  startDate: Date,
+  endDate: Date,
+  rawWorkingHours: Partial<WorkingHoursRule> | null | undefined,
+  timeZone: string,
+): boolean {
+  const days =
+    Array.isArray(rawWorkingHours?.days) && rawWorkingHours.days.length > 0
+      ? rawWorkingHours.days
+      : DEFAULT_BOOKING_WORKING_HOURS.days;
+  const startHour =
+    typeof rawWorkingHours?.startHour === 'number' && Number.isFinite(rawWorkingHours.startHour)
+      ? rawWorkingHours.startHour
+      : DEFAULT_BOOKING_WORKING_HOURS.startHour;
+  const endHour =
+    typeof rawWorkingHours?.endHour === 'number' && Number.isFinite(rawWorkingHours.endHour)
+      ? rawWorkingHours.endHour
+      : DEFAULT_BOOKING_WORKING_HOURS.endHour;
+
+  const startLocal = getLocalDateParts(startDate, timeZone) ?? getLocalDateParts(startDate, 'UTC');
+  const endLocal = getLocalDateParts(endDate, timeZone) ?? getLocalDateParts(endDate, 'UTC');
+  if (!startLocal || !endLocal) return false;
+  if (!days.includes(startLocal.dow)) return false;
+
+  const endMinutes =
+    endLocal.dateKey === startLocal.dateKey
+      ? endLocal.minutesSinceMidnight
+      : endLocal.minutesSinceMidnight === 0 && endDate.getTime() - startDate.getTime() <= 24 * 3_600_000
+        ? 24 * 60
+        : -1;
+  if (endMinutes <= startLocal.minutesSinceMidnight) return false;
+  return startLocal.minutesSinceMidnight >= startHour * 60 && endMinutes <= endHour * 60;
+}
+
+function isPgExclusionViolation(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { code?: unknown }).code === '23P01');
+}
 
 interface AttributionRecord {
   id: string;
@@ -486,6 +582,27 @@ export class CrmPhase2Repository {
     });
   }
 
+  async findActiveQuoteRoomToken(
+    ctx: ActorContext,
+    quoteId: string,
+    tokenSha256: string,
+  ): Promise<Record<string, unknown> | null> {
+    const res = await withOrgReadQuery<Record<string, unknown>>(
+      this.pool,
+      ctx.orgId,
+      `SELECT id, org_id, kind, slug, target_object_slug, target_record_id, config_json, expires_at, created_at
+       FROM public.crm_portal_tokens
+       WHERE kind = 'quote_room'
+         AND target_record_id = $1::uuid
+         AND token_sha256 = $2
+         AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > now())
+       LIMIT 1`,
+      [quoteId, tokenSha256],
+    );
+    return res.rows[0] ?? null;
+  }
+
   async resolvePortalToken(
     orgId: string,
     tokenSha256: string,
@@ -744,38 +861,86 @@ export class CrmPhase2Repository {
     orgId: string,
     tokenSha256: string,
     input: { signer_name: string; signer_email: string; signer_title?: string; po_number?: string; mark_deal_won?: boolean },
-  ): Promise<{ quote: Record<string, unknown>; dealId: string }> {
+  ): Promise<{
+    quote: Record<string, unknown>;
+    dealId: string;
+    alreadyAccepted: boolean;
+    dealTransitionedToWon: boolean;
+    wonStageSlug: string | null;
+  }> {
     const portal = await this.resolvePortalToken(orgId, tokenSha256, 'quote_room');
     const quoteId = String(portal.target_record_id ?? '');
 
     return withOrgTx(this.pool, orgId, async (client) => {
+      const lockRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
+        [quoteId],
+      );
+      const existing = lockRes.rows[0];
+      if (!existing) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', 'Quote not found');
+
+      const existingStatus = String(existing.status ?? '');
+      const dealId = String(existing.deal_id);
+      if (existingStatus === 'accepted') {
+        return {
+          quote: { ...existing, total_cents: Number(existing.total_cents) },
+          dealId,
+          alreadyAccepted: true,
+          dealTransitionedToWon: false,
+          wonStageSlug: null,
+        };
+      }
+      if (existingStatus !== 'draft' && existingStatus !== 'pending_approval' && existingStatus !== 'sent') {
+        throw new CrmDomainError(
+          409,
+          'QUOTE_NOT_ACCEPTABLE',
+          `Quote cannot be accepted in status '${existingStatus}'`,
+        );
+      }
+
       const qRes = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_quotes
          SET status = 'accepted', signed_at = now(), updated_at = now()
-         WHERE id = $1 AND status IN ('draft', 'pending_approval', 'sent', 'accepted')
+         WHERE id = $1
          RETURNING *`,
         [quoteId],
       );
-      const quote = qRes.rows[0];
-      if (!quote) throw new CrmDomainError(409, 'QUOTE_NOT_ACCEPTABLE', 'Quote cannot be accepted in its current state');
+      const quote = qRes.rows[0]!;
 
-      const dealId = String(quote.deal_id);
+      let dealTransitionedToWon = false;
+      let wonStageSlug: string | null = null;
       if (input.mark_deal_won !== false) {
-        await client.query(
-          `UPDATE public.crm_deals
-           SET status = 'won', stage_slug = 'closed_won', amount_cents = $2, updated_at = now()
-           WHERE id = $1`,
-          [dealId, Number(quote.total_cents)],
+        const dealRes = await client.query<{ id: string; pipeline_slug: string | null; status: string }>(
+          `SELECT id, pipeline_slug, status FROM public.crm_deals WHERE id = $1 FOR UPDATE`,
+          [dealId],
         );
+        const deal = dealRes.rows[0];
+        if (deal && String(deal.status) !== 'won') {
+          wonStageSlug = await resolvePipelineWonStageSlug(client, deal.pipeline_slug);
+          await client.query(
+            `UPDATE public.crm_deals
+             SET status = 'won',
+                 stage_slug = $2,
+                 probability_bps = 10000,
+                 forecast_category = 'closed',
+                 amount_cents = $3,
+                 stage_entered_at = now(),
+                 updated_at = now()
+             WHERE id = $1`,
+            [dealId, wonStageSlug, Number(quote.total_cents)],
+          );
+          dealTransitionedToWon = true;
+        }
       }
 
       await client.query(
         `INSERT INTO public.crm_activities
           (org_id, object_slug, record_id, kind, summary, body_text, actor_kind, actor_id)
-         VALUES ($1, 'deal', $2, 'deal_won', $3, $4, 'person', $5)`,
+         VALUES ($1, 'deal', $2, $3, $4, $5, 'person', $6)`,
         [
           orgId,
           dealId,
+          dealTransitionedToWon ? 'deal_won' : 'note',
           `Quote v${quote.version_num} accepted & e-signed by ${input.signer_name} (${input.signer_email})`,
           input.po_number ? `PO Number: ${input.po_number}` : null,
           input.signer_email.toLowerCase(),
@@ -791,15 +956,24 @@ export class CrmPhase2Repository {
           quoteId,
           input.signer_email.toLowerCase(),
           JSON.stringify({
-            status: { before: 'sent', after: 'accepted' },
+            status: { before: existingStatus, after: 'accepted' },
             signer_name: input.signer_name,
             signer_title: input.signer_title ?? null,
             po_number: input.po_number ?? null,
+            mark_deal_won: input.mark_deal_won !== false,
+            deal_transitioned_to_won: dealTransitionedToWon,
+            won_stage_slug: wonStageSlug,
           }),
         ],
       );
 
-      return { quote: { ...quote, total_cents: Number(quote.total_cents) }, dealId };
+      return {
+        quote: { ...quote, total_cents: Number(quote.total_cents) },
+        dealId,
+        alreadyAccepted: false,
+        dealTransitionedToWon,
+        wonStageSlug,
+      };
     });
   }
 
@@ -818,72 +992,156 @@ export class CrmPhase2Repository {
   ): Promise<{ booking: Record<string, unknown>; personId: string; companyId: string | null }> {
     const portal = await this.resolvePortalToken(orgId, tokenSha256, 'booking_link');
     const cfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
-    const hostOwnerId = String(cfg.host_owner_id ?? portal.created_by ?? 'operator');
-    const durationMin = input.duration_minutes ?? 30;
-    const startDate = new Date(input.slot_start_at);
-    const endDate = new Date(startDate.getTime() + durationMin * 60_000);
-
-    const ctx: ActorContext = {
-      orgId,
-      actorId: hostOwnerId,
-      actorKind: 'flow',
-      sourceKind: 'ui',
-      role: 'admin',
-    };
-
-    const nameParts = input.guest_name.trim().split(/\s+/);
-    const routed = await this.core.routeInboundLead(ctx, {
-      email: input.guest_email,
-      first_name: nameParts[0] ?? input.guest_name,
-      last_name: nameParts.slice(1).join(' ') || undefined,
-      company_name: input.company_name,
-      source: `booking:${String(portal.slug ?? 'public')}`,
-      create_deal: false,
-      round_robin_pool: [hostOwnerId],
-    });
-
-    return withOrgTx(this.pool, orgId, async (client) => {
-      const bRes = await client.query<Record<string, unknown>>(
-        `INSERT INTO public.crm_bookings
-          (org_id, portal_token_id, host_owner_id, guest_email_norm, guest_name, company_name, person_id, company_id, slot_start_at, slot_end_at, timezone, notes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz, $10::timestamptz, $11, $12)
-         RETURNING *`,
-        [
-          orgId,
-          portal.id,
-          routed.assignedOwnerId,
-          input.guest_email.trim().toLowerCase(),
-          input.guest_name,
-          input.company_name ?? null,
-          routed.person.id,
-          routed.company.id,
-          startDate.toISOString(),
-          endDate.toISOString(),
-          input.timezone ?? 'UTC',
-          input.notes ?? null,
-        ],
+    const configuredDuration =
+      typeof cfg.duration_minutes === 'number' &&
+      Number.isFinite(cfg.duration_minutes) &&
+      cfg.duration_minutes >= 15 &&
+      cfg.duration_minutes <= 120
+        ? Math.round(cfg.duration_minutes)
+        : null;
+    const durationMin = input.duration_minutes ?? configuredDuration ?? 30;
+    if (!Number.isInteger(durationMin) || durationMin < 15 || durationMin > 120) {
+      throw new CrmDomainError(
+        422,
+        'INVALID_BOOKING_DURATION',
+        'duration_minutes must be an integer between 15 and 120',
       );
-
-      await client.query(
-        `INSERT INTO public.crm_activities
-          (org_id, object_slug, record_id, kind, summary, body_text, actor_kind, actor_id, occurred_at)
-         VALUES ($1, 'person', $2, 'meeting', $3, $4, 'person', $5, $6::timestamptz)`,
-        [
-          orgId,
-          routed.person.id,
-          `Booked ${durationMin}m meeting with ${routed.assignedOwnerId} (${input.timezone ?? 'UTC'})`,
-          input.notes ?? null,
-          input.guest_email.trim().toLowerCase(),
-          startDate.toISOString(),
-        ],
+    }
+    if (configuredDuration !== null && durationMin !== configuredDuration) {
+      throw new CrmDomainError(
+        422,
+        'INVALID_BOOKING_DURATION',
+        `This booking link requires a ${configuredDuration}-minute duration`,
       );
+    }
 
-      return {
-        booking: bRes.rows[0]!,
-        personId: String(routed.person.id),
-        companyId: String(routed.company.id),
-      };
-    });
+    const startMs = Date.parse(input.slot_start_at);
+    if (!input.slot_start_at || !Number.isFinite(startMs)) {
+      throw new CrmDomainError(422, 'INVALID_BOOKING_SLOT', 'slot_start_at must be a valid ISO-8601 timestamp');
+    }
+    if (startMs <= Date.now()) {
+      throw new CrmDomainError(422, 'BOOKING_SLOT_IN_PAST', 'Cannot book a time slot in the past');
+    }
+    const startDate = new Date(startMs);
+    const endDate = new Date(startMs + durationMin * 60_000);
+    const portalHost =
+      typeof cfg.host_owner_id === 'string' && cfg.host_owner_id.trim()
+        ? cfg.host_owner_id.trim()
+        : portal.created_by
+          ? String(portal.created_by)
+          : null;
+
+    try {
+      return await withOrgTx(this.pool, orgId, async (client) => {
+        const calRes = await client.query<{
+          owner_id: string;
+          timezone: string;
+          working_hours_json: Partial<WorkingHoursRule> | null;
+        }>(
+          `SELECT owner_id, timezone, working_hours_json
+           FROM public.crm_calendar_connections
+           WHERE status = 'active'
+             AND ($1::text IS NULL OR owner_id = $1::text)
+           ORDER BY updated_at DESC, id DESC
+           LIMIT 1`,
+          [portalHost],
+        );
+        const cal = calRes.rows[0] ?? null;
+        const effectiveHost = cal?.owner_id ?? portalHost ?? 'sales_team';
+        const hostTimezone = cal?.timezone ?? 'America/New_York';
+
+        if (!isSlotWithinWorkingHours(startDate, endDate, cal?.working_hours_json, hostTimezone)) {
+          throw new CrmDomainError(
+            409,
+            'BOOKING_SLOT_UNAVAILABLE',
+            'Selected time slot is outside host availability',
+          );
+        }
+
+        // Serialize booking inserts per (org, host) before touching the GiST exclusion index
+        // so concurrent overlapping requests deterministically hit 23P01 instead of GiST 40P01 deadlocks.
+        await client.query(
+          `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+          [`crm_booking:${orgId}:${effectiveHost}`],
+        );
+
+        // Reserve the slot first so crm_bookings_no_overlapping_confirmed_slots rejects concurrent collisions atomically.
+        const bRes = await client.query<Record<string, unknown>>(
+          `INSERT INTO public.crm_bookings
+            (org_id, portal_token_id, host_owner_id, guest_email_norm, guest_name, company_name, slot_start_at, slot_end_at, timezone, notes)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8::timestamptz, $9, $10)
+           RETURNING *`,
+          [
+            orgId,
+            portal.id,
+            effectiveHost,
+            input.guest_email.trim().toLowerCase(),
+            input.guest_name,
+            input.company_name ?? null,
+            startDate.toISOString(),
+            endDate.toISOString(),
+            input.timezone ?? 'UTC',
+            input.notes ?? null,
+          ],
+        );
+        const reserved = bRes.rows[0]!;
+
+        const ctx: ActorContext = {
+          orgId,
+          actorId: effectiveHost,
+          actorKind: 'flow',
+          sourceKind: 'ui',
+          role: 'admin',
+        };
+        const nameParts = input.guest_name.trim().split(/\s+/);
+        const routed = await this.core.routeInboundLeadTx(client, ctx, {
+          email: input.guest_email,
+          first_name: nameParts[0] ?? input.guest_name,
+          last_name: nameParts.slice(1).join(' ') || undefined,
+          company_name: input.company_name,
+          source: `booking:${String(portal.slug ?? 'public')}`,
+          create_deal: false,
+          round_robin_pool: [effectiveHost],
+        });
+
+        const linkedRes = await client.query<Record<string, unknown>>(
+          `UPDATE public.crm_bookings
+           SET person_id = $2, company_id = $3
+           WHERE id = $1
+           RETURNING *`,
+          [reserved.id, routed.person.id, routed.company.id],
+        );
+
+        await client.query(
+          `INSERT INTO public.crm_activities
+            (org_id, object_slug, record_id, kind, summary, body_text, actor_kind, actor_id, occurred_at)
+           VALUES ($1, 'person', $2, 'meeting', $3, $4, 'person', $5, $6::timestamptz)`,
+          [
+            orgId,
+            routed.person.id,
+            `Booked ${durationMin}m meeting with ${effectiveHost} (${input.timezone ?? 'UTC'})`,
+            input.notes ?? null,
+            input.guest_email.trim().toLowerCase(),
+            startDate.toISOString(),
+          ],
+        );
+
+        return {
+          booking: linkedRes.rows[0]!,
+          personId: String(routed.person.id),
+          companyId: String(routed.company.id),
+        };
+      });
+    } catch (err) {
+      if (isPgExclusionViolation(err)) {
+        throw new CrmDomainError(
+          409,
+          'BOOKING_SLOT_UNAVAILABLE',
+          'Selected time slot is no longer available',
+        );
+      }
+      throw err;
+    }
   }
 
   /** Automatically pauses active outbound cadences for a person when they book a meeting. */

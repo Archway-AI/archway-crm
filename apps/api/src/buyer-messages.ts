@@ -1,17 +1,34 @@
+import {
+  buildQuoteAcceptedEmail,
+  buildQuoteProposalEmail,
+  type QuoteEmailLineItem,
+} from '@archwayai/crm-mail';
+
 type QuoteSummary = Record<string, unknown>;
 
-export function quoteMessage(quote: QuoteSummary, signer?: string) {
-  const amount = Number(quote.total_cents);
-  const price = quote.currency && quote.total_cents != null && quote.total_cents !== '' && Number.isFinite(amount)
-    ? ` (${quote.currency} ${(amount / 100).toFixed(2)})` : '';
-  const label = `Quote v${quote.version_num}${price}`;
-  return signer === undefined ? {
-    subject: `Quote v${quote.version_num}: ${quote.title}`,
-    text: `Please review ${label}. Reply directly to this email to discuss terms.`,
-  } : {
-    subject: `Confirmation: Accepted ${quote.title}`,
-    text: `Thank you ${signer}. Your acceptance of ${label} has been recorded.`,
+export interface QuoteMessageOptions {
+  lineItems?: ReadonlyArray<QuoteEmailLineItem>;
+  buyerRoomUrl?: string | null;
+  pdfUrl?: string | null;
+}
+
+export function quoteMessage(quote: QuoteSummary, signer?: string, opts?: QuoteMessageOptions) {
+  const summary = {
+    title: String(quote.title ?? ''),
+    version_num: (quote.version_num as number | string) ?? 1,
+    total_cents: quote.total_cents as number | string | null | undefined,
+    currency: typeof quote.currency === 'string' ? quote.currency : null,
+    expires_at: quote.expires_at as string | Date | null | undefined,
   };
+  if (signer !== undefined) {
+    return buildQuoteAcceptedEmail(summary, signer);
+  }
+  return buildQuoteProposalEmail({
+    quote: summary,
+    lineItems: opts?.lineItems,
+    buyerRoomUrl: opts?.buyerRoomUrl,
+    pdfUrl: opts?.pdfUrl,
+  });
 }
 
 function linkedMessage(text: string, label: string, address?: string | null) {

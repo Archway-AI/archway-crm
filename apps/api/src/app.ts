@@ -194,6 +194,7 @@ import {
   buildWarrantBinding,
   computeCanonicalInputDigest,
   CRM_MCP_TOOLS,
+  deliverQuoteProposalEmail,
   executeGovernedQuoteSend,
   handleCrmMcpRequest,
   isMcpToolReadOnly,
@@ -1002,6 +1003,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     replySigningSecret: cfg.replySigningSecret,
     portalSigningSecret: portalSecret,
     portalsBaseUrl,
+    publicBaseUrl,
     ledger: effectiveLedger,
     assembleBrief: async (ctx: ActorContext, objectSlug: string, recordId: string) => {
       await assertMcpRecordScope(ctx, objectSlug, recordId, 'read');
@@ -4303,17 +4305,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
       const explicitWarrant = body.warrant_token ?? c.req.header('x-archway-warrant') ?? undefined;
       if (explicitWarrant) {
         const out = await executeGovernedQuoteSend(mcpRuntime, actor, quote, recipient, explicitWarrant);
-        await events.emit(actor.orgId, 'crm_quote_issued', {
-          quote_id: String(quote.id),
-          deal_id: String(quote.deal_id),
-          version_num: Number(quote.version_num),
-          total_cents: Number(quote.total_cents),
-          currency: String(quote.currency),
-          provider: out.provider,
-          ledger_receipt_id: out.ledgerReceiptId,
-          occurred_at: new Date().toISOString(),
-        });
-        return c.json({ ok: true, status: 'sent', ...out });
+        if (!out.simulated) {
+          await events.emit(actor.orgId, 'crm_quote_issued', {
+            quote_id: String(quote.id),
+            deal_id: String(quote.deal_id),
+            version_num: Number(quote.version_num),
+            total_cents: Number(quote.total_cents),
+            currency: String(quote.currency),
+            provider: out.provider,
+            ledger_receipt_id: out.ledgerReceiptId,
+            occurred_at: new Date().toISOString(),
+          });
+        }
+        return c.json({ ok: true, ...out });
       }
 
       const binding = buildQuoteIssueWarrantBinding(quote, recipient);
@@ -4361,17 +4365,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
       }
 
       const out = await executeGovernedQuoteSend(mcpRuntime, actor, quote, recipient, proposal.warrantToken);
-      await events.emit(actor.orgId, 'crm_quote_issued', {
-        quote_id: String(quote.id),
-        deal_id: String(quote.deal_id),
-        version_num: Number(quote.version_num),
-        total_cents: Number(quote.total_cents),
-        currency: String(quote.currency),
-        provider: out.provider,
-        ledger_receipt_id: out.ledgerReceiptId,
-        occurred_at: new Date().toISOString(),
-      });
-      return c.json({ ok: true, status: 'sent', ...out });
+      if (!out.simulated) {
+        await events.emit(actor.orgId, 'crm_quote_issued', {
+          quote_id: String(quote.id),
+          deal_id: String(quote.deal_id),
+          version_num: Number(quote.version_num),
+          total_cents: Number(quote.total_cents),
+          currency: String(quote.currency),
+          provider: out.provider,
+          ledger_receipt_id: out.ledgerReceiptId,
+          occurred_at: new Date().toISOString(),
+        });
+      }
+      return c.json({ ok: true, ...out });
     }
 
     // Standalone open-source fallback when no Action Ledger is wired: admin-only direct send
@@ -4382,47 +4388,25 @@ export function createCrmApp(cfg: CrmApiConfig) {
         'Admin role or configured Action Ledger is required to issue quotes',
       );
     }
-    const replyTo = buildSignedRecordReplyTo(
-      actor.orgId,
-      'quote',
-      String(quote.id),
-      cfg.replyToDomain,
-      cfg.replySigningSecret,
-    );
-    const sendRes = await mailTransport.send({
-      to: [recipient],
-      from: cfg.mailFrom,
-      replyTo,
-      ...quoteMessage(quote),
-      category: 'quote_proposal',
-      idempotencyKey: `quote_direct_${String(quote.id)}_v${String(quote.version_num)}`,
-      orgId: actor.orgId,
-      tags: { org_id: actor.orgId, quote_id: String(quote.id), deal_id: String(quote.deal_id) },
-    });
     const directReceiptId = `direct_rcpt_${Date.now()}`;
-    await cfg.repo.markQuoteIssued(actor, quoteId, {
+    const out = await deliverQuoteProposalEmail(mcpRuntime, actor, quote, recipient, {
+      idempotencyKey: `quote_direct_${String(quote.id)}_v${String(quote.version_num)}`,
       ledgerActionId: `direct_${actor.actorId}`,
       ledgerReceiptId: directReceiptId,
-      providerMessageId: sendRes.messageId,
     });
-    await events.emit(actor.orgId, 'crm_quote_issued', {
-      quote_id: String(quote.id),
-      deal_id: String(quote.deal_id),
-      version_num: Number(quote.version_num),
-      total_cents: Number(quote.total_cents),
-      currency: String(quote.currency),
-      provider: sendRes.provider,
-      ledger_receipt_id: directReceiptId,
-      occurred_at: new Date().toISOString(),
-    });
-    return c.json({
-      ok: true,
-      status: 'sent',
-      quoteId: String(quote.id),
-      provider: sendRes.provider,
-      providerMessageId: sendRes.messageId,
-      ledgerReceiptId: directReceiptId,
-    });
+    if (!out.simulated) {
+      await events.emit(actor.orgId, 'crm_quote_issued', {
+        quote_id: String(quote.id),
+        deal_id: String(quote.deal_id),
+        version_num: Number(quote.version_num),
+        total_cents: Number(quote.total_cents),
+        currency: String(quote.currency),
+        provider: out.provider,
+        ledger_receipt_id: directReceiptId,
+        occurred_at: new Date().toISOString(),
+      });
+    }
+    return c.json({ ok: true, ...out });
   });
 
   app.post('/v1/quotes/:quoteId/issue', async (c) => {
@@ -4456,14 +4440,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     const out = await executeGovernedQuoteSend(mcpRuntime, actor, quote, recipient, warrantToken);
-    await events.emit(actor.orgId, 'crm_quote_issued', {
-      quote_id: String(quote.id),
-      deal_id: String(quote.deal_id),
-      version_num: Number(quote.version_num),
-      total_cents: Number(quote.total_cents),
-      currency: String(quote.currency),
-      occurred_at: new Date().toISOString(),
-    });
+    if (!out.simulated) {
+      await events.emit(actor.orgId, 'crm_quote_issued', {
+        quote_id: String(quote.id),
+        deal_id: String(quote.deal_id),
+        version_num: Number(quote.version_num),
+        total_cents: Number(quote.total_cents),
+        currency: String(quote.currency),
+        occurred_at: new Date().toISOString(),
+      });
+    }
     return c.json({ ok: true, ...out });
   });
 
@@ -5853,6 +5839,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
     );
   });
 
+  const sanitizePublicQuote = (quote: Record<string, unknown>): Record<string, unknown> => {
+    const {
+      delivery_attempts_json: _deliveryAttempts,
+      ledger_action_id: _ledgerActionId,
+      ledger_receipt_id: _ledgerReceiptId,
+      provider_message_id: _providerMessageId,
+      ...publicQuote
+    } = quote;
+    return publicQuote;
+  };
+
   app.get('/v1/public/quotes/:token', async (c) => {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
@@ -5876,7 +5873,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       abm_headline: abmHeadline,
       abm_welcome_note: abmWelcomeNote,
       branding,
-      quote: room.quote,
+      quote: sanitizePublicQuote(room.quote),
       line_items: room.line_items,
       deal: room.deal,
       company: room.company,
@@ -6090,7 +6087,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const existingSigners = await dealRoom.listQuoteSigners(verified.orgId, quoteId);
 
     let finalSigners = existingSigners;
-    if (existingSigners.length > 0) {
+    if (existingSigners.length > 0 && String(room.quote.status) !== 'accepted') {
       const signerResult = await dealRoom.recordSignerAction(verified.orgId, quoteId, {
         signer_email: parsed.signer_email,
         action: 'signed',
@@ -6142,7 +6139,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     const out = await phase2.acceptPublicQuote(verified.orgId, verified.tokenSha256, parsed);
+    const sanitizedOut = { ...out, quote: sanitizePublicQuote(out.quote) };
+    if (out.alreadyAccepted) {
+      return c.json({ ok: true, allSigned: true, already_accepted: true, ...sanitizedOut });
+    }
 
+    const signedAtIso = out.quote.signed_at ? new Date(String(out.quote.signed_at)).toISOString() : new Date().toISOString();
     const handoffSigners =
       finalSigners.length > 0
         ? finalSigners
@@ -6157,8 +6159,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
               signing_order: 1,
               status: 'signed' as const,
               po_number: parsed.po_number ?? null,
-              signed_at: new Date(),
-              created_at: new Date(),
+              signed_at: new Date(signedAtIso),
+              created_at: new Date(signedAtIso),
             },
           ];
 
@@ -6170,7 +6172,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
             version_num: Number(out.quote.version_num),
             title: String(out.quote.title),
             currency: String(out.quote.currency ?? 'USD'),
-            signed_at: new Date().toISOString(),
+            signed_at: signedAtIso,
             recipient_email: parsed.signer_email,
           },
           deal: {
@@ -6212,17 +6214,20 @@ export function createCrmApp(cfg: CrmApiConfig) {
       tags: { org_id: verified.orgId, quote_id: String(out.quote.id), deal_id: out.dealId },
     });
 
-    await events.emit(verified.orgId, 'crm_deal_won', {
-      deal_id: out.dealId,
-      amount_cents: Number(out.quote.total_cents),
-      currency: String(out.quote.currency),
-      estate_handoff_targets: [
-        ...(estateHandoff?.subscriptions ? ['archway-subscriptions'] : []),
-        ...(estateHandoff?.commerce ? ['archway-commerce'] : []),
-        ...(estateHandoff?.helpdesk ? ['archway-helpdesk'] : []),
-      ],
-      occurred_at: new Date().toISOString(),
-    });
+    if (out.dealTransitionedToWon) {
+      await events.emit(verified.orgId, 'crm_deal_won', {
+        deal_id: out.dealId,
+        stage_slug: out.wonStageSlug ?? 'closed_won',
+        amount_cents: Number(out.quote.total_cents),
+        currency: String(out.quote.currency),
+        estate_handoff_targets: [
+          ...(estateHandoff?.subscriptions ? ['archway-subscriptions'] : []),
+          ...(estateHandoff?.commerce ? ['archway-commerce'] : []),
+          ...(estateHandoff?.helpdesk ? ['archway-helpdesk'] : []),
+        ],
+        occurred_at: new Date().toISOString(),
+      });
+    }
     await notifyAndBroadcast(
       {
         orgId: verified.orgId,
@@ -6241,7 +6246,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         href: `/records/deal/${out.dealId}`,
       },
     );
-    return c.json({ ok: true, allSigned: true, ...out, estate_handoff: estateHandoff });
+    return c.json({ ok: true, allSigned: true, already_accepted: false, ...sanitizedOut, estate_handoff: estateHandoff });
   });
 
   app.post('/v1/public/quotes/:token/checkout', async (c) => {
@@ -6830,11 +6835,21 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const parsed = publicBookingSubmitSchema.parse(await c.req.json());
     const out = await phase2.createPublicBooking(verified.orgId, verified.tokenSha256, parsed);
     const hostOwnerId = out.booking?.host_owner_id ? String(out.booking.host_owner_id) : null;
-    const endAtIso = new Date(new Date(parsed.slot_start_at).getTime() + parsed.duration_minutes * 60_000).toISOString();
+    const startAtIso = out.booking?.slot_start_at
+      ? new Date(String(out.booking.slot_start_at)).toISOString()
+      : new Date(parsed.slot_start_at).toISOString();
+    const fallbackDurationMin = parsed.duration_minutes ?? 30;
+    const endAtIso = out.booking?.slot_end_at
+      ? new Date(String(out.booking.slot_end_at)).toISOString()
+      : new Date(new Date(startAtIso).getTime() + fallbackDurationMin * 60_000).toISOString();
+    const effectiveDurationMin = Math.max(
+      1,
+      Math.round((new Date(endAtIso).getTime() - new Date(startAtIso).getTime()) / 60_000) || fallbackDurationMin,
+    );
     const calendarEvent = await oauthBroker.createExternalCalendarEvent(verified.orgId, hostOwnerId, {
       summary: `B2B Discovery Call · ${parsed.company_name || parsed.guest_name}`,
       description: parsed.notes || 'Scheduled via Archway CRM Booking Portal.',
-      startAt: parsed.slot_start_at,
+      startAt: startAtIso,
       endAt: endAtIso,
       attendeeEmail: parsed.guest_email,
       attendeeName: parsed.guest_name,
@@ -6845,7 +6860,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     await mailTransport.send({
       to: [parsed.guest_email],
       from: cfg.mailFrom,
-      ...bookingMessage(parsed.guest_name, parsed.duration_minutes, parsed.slot_start_at, parsed.timezone, calendarEvent?.meetingLink),
+      ...bookingMessage(parsed.guest_name, effectiveDurationMin, startAtIso, parsed.timezone, calendarEvent?.meetingLink),
       category: 'booking_confirmation',
       idempotencyKey: `booking_${String(out.booking.id)}`,
       orgId: verified.orgId,
@@ -6870,7 +6885,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       booking_id: String(out.booking.id),
       guest_name: parsed.guest_name,
       guest_email: parsed.guest_email,
-      slot_start_at: parsed.slot_start_at,
+      slot_start_at: startAtIso,
       cadences_paused: pausedCadences.length,
       calendar_event_id: calendarEvent?.externalEventId ?? null,
       occurred_at: new Date().toISOString(),

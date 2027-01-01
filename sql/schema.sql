@@ -13,6 +13,18 @@ SET client_min_messages = warning;
 SET row_security = off;
 
 --
+-- Name: btree_gist; Type: EXTENSION; Schema: -; Owner: -
+--
+
+CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA public;
+
+--
+-- Name: EXTENSION btree_gist; Type: COMMENT; Schema: -; Owner: -
+--
+
+COMMENT ON EXTENSION btree_gist IS 'support for indexing common datatypes in GiST';
+
+--
 -- Name: pg_trgm; Type: EXTENSION; Schema: -; Owner: -
 --
 
@@ -2176,7 +2188,12 @@ CREATE TABLE public.crm_quotes (
     payment_status text DEFAULT 'unpaid'::text NOT NULL,
     payment_checkout_url text,
     payment_reference text,
+    delivery_status text DEFAULT 'not_sent'::text NOT NULL,
+    delivery_attempts_json jsonb DEFAULT '[]'::jsonb NOT NULL,
+    buyer_room_url text,
     CONSTRAINT crm_quotes_currency_check CHECK ((currency ~ '^[A-Z]{3}$'::text)),
+    CONSTRAINT crm_quotes_delivery_attempts_json_check CHECK ((jsonb_typeof(delivery_attempts_json) = 'array'::text)),
+    CONSTRAINT crm_quotes_delivery_status_check CHECK ((delivery_status = ANY (ARRAY['not_sent'::text, 'simulated'::text, 'queued'::text, 'provider_accepted'::text, 'delivered'::text, 'failed'::text]))),
     CONSTRAINT crm_quotes_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
     CONSTRAINT crm_quotes_payment_status_check CHECK ((payment_status = ANY (ARRAY['unpaid'::text, 'pending'::text, 'paid'::text, 'waived'::text]))),
     CONSTRAINT crm_quotes_status_check CHECK ((status = ANY (ARRAY['draft'::text, 'pending_approval'::text, 'sent'::text, 'accepted'::text, 'expired'::text, 'superseded'::text]))),
@@ -2191,6 +2208,24 @@ ALTER TABLE ONLY public.crm_quotes FORCE ROW LEVEL SECURITY;
 --
 
 COMMENT ON TABLE public.crm_quotes IS 'Versioned CPQ quotes for a deal with approval/signature lifecycle, payment status, and Action Ledger receipts.';
+
+--
+-- Name: COLUMN crm_quotes.delivery_status; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_quotes.delivery_status IS 'Transport delivery state independent of quote business status (not_sent, simulated, queued, provider_accepted, delivered, failed).';
+
+--
+-- Name: COLUMN crm_quotes.delivery_attempts_json; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_quotes.delivery_attempts_json IS 'Append-only JSON array of quote delivery attempts with provider, message_id, delivery_status, links, ledger IDs, and errors.';
+
+--
+-- Name: COLUMN crm_quotes.buyer_room_url; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_quotes.buyer_room_url IS 'Canonical signed buyer quote-room URL generated or reused during quote issuance.';
 
 --
 -- Name: crm_record_layouts; Type: TABLE; Schema: public; Owner: -
@@ -3134,6 +3169,13 @@ ALTER TABLE ONLY public.crm_agent_runs
 
 ALTER TABLE ONLY public.crm_audit_events
     ADD CONSTRAINT crm_audit_events_pkey PRIMARY KEY (id);
+
+--
+-- Name: crm_bookings crm_bookings_no_overlapping_confirmed_slots; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_bookings
+    ADD CONSTRAINT crm_bookings_no_overlapping_confirmed_slots EXCLUDE USING gist (org_id WITH =, host_owner_id WITH =, tstzrange(slot_start_at, slot_end_at, '[)'::text) WITH &&) WHERE ((status = 'confirmed'::text));
 
 --
 -- Name: crm_bookings crm_bookings_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -

@@ -441,7 +441,7 @@ export const publicBookingSubmitSchema = z.object({
   guest_email: z.string().email(),
   company_name: z.string().max(256).optional(),
   slot_start_at: z.string().datetime(),
-  duration_minutes: z.number().int().min(15).max(120).default(30),
+  duration_minutes: z.number().int().min(15).max(120).optional(),
   timezone: z.string().min(2).max(64).default('UTC'),
   notes: z.string().max(1000).optional(),
 }).strict();
