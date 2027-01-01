@@ -15,6 +15,7 @@ import {
 } from '@archwayai/crm-db';
 import {
   applyPrivacyTier,
+  assessMailboxSyncHealth,
   dispatchCrmShadowWebhook,
   enforceRepSendPolicy,
   MailPolicyError,
@@ -270,7 +271,53 @@ export async function runOrgMailboxSyncSweep(
   let deduplicated = 0;
   let inboundClassified = 0;
   const errors: MailboxSyncErrorEntry[] = [];
+  const degradedMailboxes: Array<{ mailboxId: string; error: string; attemptedAt: string }> = [];
   const replyDeps: CrmWorkerDeps = deps.repo ? deps : { ...deps, repo: new CrmRepository(deps.pool) };
+
+  const normalizeSyncCursor = (
+    provider: RepMailboxProvider,
+    prevCursor: Record<string, unknown>,
+    nextCursor: Record<string, unknown>,
+  ): Record<string, unknown> => {
+    if (
+      provider !== 'gmail' &&
+      prevCursor.syncHealth === 'degraded' &&
+      nextCursor.syncHealth === 'degraded' &&
+      (!Array.isArray(nextCursor.pendingMessageIds) || nextCursor.pendingMessageIds.length === 0)
+    ) {
+      const recovered: Record<string, unknown> = { ...nextCursor };
+      const nowIso = new Date().toISOString();
+      recovered.syncHealth = 'healthy';
+      recovered.lastSyncAttemptAt = nowIso;
+      recovered.lastHealthySyncAt = nowIso;
+      delete recovered.lastSyncError;
+      return recovered;
+    }
+    return nextCursor;
+  };
+
+  const recordSyncFailure = (mailboxId: string, provider: RepMailboxProvider, err: unknown) => {
+    const message = err instanceof Error ? err.message : String(err);
+    errors.push({ mailboxId, provider, error: message });
+    degradedMailboxes.push({ mailboxId, error: message, attemptedAt: new Date().toISOString() });
+  };
+
+  const surfacePartialDegradation = (
+    mailboxId: string,
+    provider: RepMailboxProvider,
+    nextCursor: Record<string, unknown>,
+  ) => {
+    if (nextCursor.syncHealth === 'degraded') {
+      errors.push({
+        mailboxId,
+        provider,
+        error:
+          typeof nextCursor.lastSyncError === 'string' && nextCursor.lastSyncError.trim()
+            ? nextCursor.lastSyncError.trim()
+            : 'Mailbox sync degraded',
+      });
+    }
+  };
 
   const classifySyncedInbound = async (
     mailboxId: string,
@@ -317,6 +364,7 @@ export async function runOrgMailboxSyncSweep(
     const provider = String(mb.provider) as RepMailboxProvider;
     if (provider === 'bcc') continue;
     const tier = String(mb.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
+    const prevCursor = (mb.cursor_json as Record<string, unknown>) ?? {};
     const adapter = deps.adapters?.[provider];
 
     if (provider === 'imap_smtp' && !adapter) {
@@ -330,22 +378,20 @@ export async function runOrgMailboxSyncSweep(
           {
             orgId,
             bindingRef: String(mb.connect_binding_ref),
-            cursor: (mb.cursor_json as Record<string, unknown>) ?? {},
+            cursor: prevCursor,
             privacyTier: imapTier,
             selfAddresses: [String(mb.email_address)],
           },
         );
+        const nextCursor = normalizeSyncCursor(provider, prevCursor, syncOut.nextCursor);
         const redacted = syncOut.messages.map((m) => prepareMailboxMessage(m, tier));
-        const ingested = await deps.phase2.ingestMailboxMessages(actor, mailboxId, redacted, syncOut.nextCursor);
+        const ingested = await deps.phase2.ingestMailboxMessages(actor, mailboxId, redacted, nextCursor);
         messagesSynced += ingested.syncedCount;
         deduplicated += ingested.deduplicatedCount;
+        surfacePartialDegradation(mailboxId, provider, nextCursor);
         await classifySyncedInbound(mailboxId, provider, tier, syncOut.messages, ingested.inbound);
       } catch (err) {
-        errors.push({
-          mailboxId,
-          provider,
-          error: err instanceof Error ? err.message : String(err),
-        });
+        recordSyncFailure(mailboxId, provider, err);
       }
       continue;
     }
@@ -359,21 +405,19 @@ export async function runOrgMailboxSyncSweep(
             : undefined;
         if (!accessToken) continue;
         mailboxesPolled += 1;
-        const syncOut = await adapter.sync((mb.cursor_json as Record<string, unknown>) ?? {}, {
+        const syncOut = await adapter.sync(prevCursor, {
           accessToken,
           privacyTier: tier,
         });
+        const nextCursor = normalizeSyncCursor(provider, prevCursor, syncOut.nextCursor);
         const redacted = syncOut.messages.map((m) => prepareMailboxMessage(m, tier));
-        const ingested = await deps.phase2.ingestMailboxMessages(actor, mailboxId, redacted, syncOut.nextCursor);
+        const ingested = await deps.phase2.ingestMailboxMessages(actor, mailboxId, redacted, nextCursor);
         messagesSynced += ingested.syncedCount;
         deduplicated += ingested.deduplicatedCount;
+        surfacePartialDegradation(mailboxId, provider, nextCursor);
         await classifySyncedInbound(mailboxId, provider, tier, syncOut.messages, ingested.inbound);
       } catch (err) {
-        errors.push({
-          mailboxId,
-          provider,
-          error: err instanceof Error ? err.message : String(err),
-        });
+        recordSyncFailure(mailboxId, provider, err);
       }
       continue;
     }
@@ -384,22 +428,41 @@ export async function runOrgMailboxSyncSweep(
           ? await deps.resolveConnectToken(String(mb.connect_binding_ref), orgId)
           : undefined;
       mailboxesPolled += 1;
-      const syncOut = await adapter.sync((mb.cursor_json as Record<string, unknown>) ?? {}, {
+      const syncOut = await adapter.sync(prevCursor, {
         accessToken,
         privacyTier: tier,
       });
+      const nextCursor = normalizeSyncCursor(provider, prevCursor, syncOut.nextCursor);
       const redacted = syncOut.messages.map((m) => prepareMailboxMessage(m, tier));
-      const ingested = await deps.phase2.ingestMailboxMessages(actor, mailboxId, redacted, syncOut.nextCursor);
+      const ingested = await deps.phase2.ingestMailboxMessages(actor, mailboxId, redacted, nextCursor);
       messagesSynced += ingested.syncedCount;
       deduplicated += ingested.deduplicatedCount;
+      surfacePartialDegradation(mailboxId, provider, nextCursor);
       await classifySyncedInbound(mailboxId, provider, tier, syncOut.messages, ingested.inbound);
     } catch (err) {
-      errors.push({
-        mailboxId,
-        provider,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      recordSyncFailure(mailboxId, provider, err);
     }
+  }
+
+  if (degradedMailboxes.length > 0 && deps.pool) {
+    await withOrgWriteQuery(
+      deps.pool,
+      orgId,
+      `UPDATE public.crm_mailboxes m
+       SET cursor_json = COALESCE(m.cursor_json, '{}'::jsonb) || jsonb_build_object(
+             'syncHealth', 'degraded',
+             'lastSyncError', u.error_msg,
+             'lastSyncAttemptAt', u.attempted_at
+           ),
+           updated_at = now()
+       FROM unnest($1::uuid[], $2::text[], $3::text[]) AS u(id, error_msg, attempted_at)
+       WHERE m.id = u.id`,
+      [
+        degradedMailboxes.map((d) => d.mailboxId),
+        degradedMailboxes.map((d) => d.error.slice(0, 1000)),
+        degradedMailboxes.map((d) => d.attemptedAt),
+      ],
+    ).catch(() => null);
   }
 
   return { mailboxesPolled, messagesSynced, deduplicated, inboundClassified, errors };
@@ -542,6 +605,7 @@ export async function advanceRepCadenceStep(
     | 'paused_support_escalation'
     | 'paused_mailbox_error'
     | 'deferred_daily_cap'
+    | 'deferred_mailbox_unhealthy'
     | 'awaiting_approval'
     | 'noop';
   stepExecuted?: number;
@@ -688,6 +752,14 @@ export async function advanceRepCadenceStep(
   if (state.recipientConsentState === 'withdrawn') {
     return markStopped('stopped_consent', 'Recipient withdrew consent');
   }
+  const mailboxSyncHealth = assessMailboxSyncHealth(state.mailbox.cursor_json);
+  if (!mailboxSyncHealth.healthy) {
+    return {
+      cadenceRunId,
+      outcome: 'deferred_mailbox_unhealthy',
+      reason: mailboxSyncHealth.reason ?? 'mailbox_sync_unhealthy',
+    };
+  }
   try {
     enforceRepSendPolicy({
       dailySentCount: state.dailySentCount,
@@ -810,14 +882,20 @@ export async function advanceRepCadenceStep(
   // Commit the unique claim before transport. A timeout or crash never releases it.
   const decision = await withOrgTx(deps.pool, ctx.orgId, async client => {
     const { rows: [current] } = await client.query<{
-      status: string; current_step: number; consent_state: string; has_inbound_reply: boolean;
+      status: string;
+      current_step: number;
+      consent_state: string;
+      has_inbound_reply: boolean;
+      mailbox_cursor_json?: Record<string, unknown> | null;
     }>(
       `SELECT r.status, r.current_step, p.consent_state,
+              mb.cursor_json AS mailbox_cursor_json,
               EXISTS (SELECT 1 FROM public.crm_mailbox_sync_events m
                       WHERE m.person_id = r.person_id AND m.direction = 'inbound'
                         AND m.occurred_at >= r.started_at) AS has_inbound_reply
        FROM public.crm_cadence_runs r
        JOIN public.crm_people p ON p.org_id = r.org_id AND p.id = r.person_id
+       JOIN public.crm_mailboxes mb ON mb.org_id = r.org_id AND mb.id = r.mailbox_id
        WHERE r.id = $1 AND r.person_id = $2 AND r.mailbox_id = $3
          AND p.primary_email_norm = $4 AND p.archived_at IS NULL
          AND (NOT $5::boolean OR r.next_run_at IS NULL OR r.next_run_at <= now())
@@ -827,6 +905,7 @@ export async function advanceRepCadenceStep(
     if (!current || current.status !== 'active' || current.current_step !== stepIdx) return 'noop';
     if (current.consent_state === 'withdrawn') return 'stopped_consent';
     if (current.has_inbound_reply) return 'stopped_reply';
+    if (!assessMailboxSyncHealth(current.mailbox_cursor_json).healthy) return 'deferred_mailbox_unhealthy';
     const latestHold = await commercialHold(person.id);
     if (latestHold === 'noop') return 'noop';
     if (latestHold) return (await markPausedForEligibility(latestHold)).outcome;
@@ -839,6 +918,9 @@ export async function advanceRepCadenceStep(
   });
   if (decision === 'stopped_consent') return markStopped(decision, 'Recipient withdrew consent');
   if (decision === 'stopped_reply') return markStopped(decision, 'Inbound reply detected on mailbox timeline');
+  if (decision === 'deferred_mailbox_unhealthy') {
+    return { cadenceRunId, outcome: 'deferred_mailbox_unhealthy', reason: 'mailbox_sync_unhealthy' };
+  }
   if (decision !== 'claimed') return { cadenceRunId, outcome: decision };
 
   const trackingSecret = (deps.trackingSecret ?? opts.env?.CRM_TRACKING_SECRET ?? '').trim();

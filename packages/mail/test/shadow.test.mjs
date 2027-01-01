@@ -295,9 +295,9 @@ describe('@archwayai/crm-mail shadow safety fence', () => {
       { topic: 'mailbox_send' },
     );
 
-    // Inbound sync stays 100% live!
+    // Inbound sync stays 100% live (/users/me/profile snapshot + /users/me/messages page 1)!
     const synced = await wrappedGmail.sync({}, { accessToken: 'live_oauth_token_secret' });
-    assert.equal(liveSyncCalls, 1);
+    assert.equal(liveSyncCalls, 2);
     assert.equal(synced.messages.length, 1);
     assert.equal(synced.messages[0].externalMessageId, 'gm_in_1');
 
