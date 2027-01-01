@@ -256,9 +256,11 @@ export function formatDeliveryHealthSummary(
 
 export function DeliveryHealthPanel({
   initialSnapshot,
+  initialUnauthorized = false,
   deferLoad = false,
 }: {
   initialSnapshot?: DeliveryHealthSnapshotData | null;
+  initialUnauthorized?: boolean;
   deferLoad?: boolean;
 } = {}) {
   const initialKey = initialSnapshot?.summary
@@ -267,8 +269,9 @@ export function DeliveryHealthPanel({
   const [snapshot, setSnapshot] = useState<DeliveryHealthSnapshotData | null>(() =>
     initialSnapshot?.summary ? initialSnapshot : null,
   );
-  const [loading, setLoading] = useState(!initialSnapshot?.summary);
+  const [loading, setLoading] = useState(!initialSnapshot?.summary && !initialUnauthorized);
   const [failed, setFailed] = useState(false);
+  const [unauthorized, setUnauthorized] = useState(Boolean(initialUnauthorized));
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [receiptInputs, setReceiptInputs] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
@@ -284,9 +287,17 @@ export function DeliveryHealthPanel({
     setLoading(true);
     try {
       const res = await fetch('/api/crm/ops/delivery-health', { signal: controller.signal });
+      if (res.status === 401 || res.status === 403) {
+        if (controller.signal.aborted) return;
+        setUnauthorized(true);
+        setSnapshot(null);
+        setFailed(false);
+        return;
+      }
       const json = (await res.json()) as DeliveryHealthSnapshotData & { ok?: boolean };
       if (!res.ok || !json.ok || !json.summary) throw new Error('Delivery health unavailable');
       if (controller.signal.aborted) return;
+      setUnauthorized(false);
       setSnapshot(json);
       setFailed(false);
     } catch {
@@ -301,16 +312,17 @@ export function DeliveryHealthPanel({
       if (appliedInitialKey.current !== initialKey && initialRef.current?.summary) {
         appliedInitialKey.current = initialKey;
         setSnapshot(initialRef.current);
+        setUnauthorized(false);
         setFailed(false);
         setLoading(false);
       }
       return;
     }
     appliedInitialKey.current = null;
-    if (deferLoad) return;
+    if (deferLoad || initialUnauthorized) return;
     void load();
     return () => requestRef.current?.abort();
-  }, [load, initialKey, deferLoad]);
+  }, [load, initialKey, deferLoad, initialUnauthorized]);
 
   const handleResolveDispatch = async (
     item: CadenceDispatchItem,
@@ -452,13 +464,27 @@ export function DeliveryHealthPanel({
               {summary.label}
             </span>
           )}
-          <Button variant="secondary" disabled={loading || busyKey !== null} onClick={() => void load()}>
-            <RefreshCw size={12} aria-hidden="true" /> {loading ? 'Checking…' : 'Refresh'}
-          </Button>
+          {!unauthorized && (
+            <Button variant="secondary" disabled={loading || busyKey !== null} onClick={() => void load()}>
+              <RefreshCw size={12} aria-hidden="true" /> {loading ? 'Checking…' : 'Refresh'}
+            </Button>
+          )}
         </div>
       </div>
 
-      {failed && (
+      {unauthorized && (
+        <div className="crm-approval-callout" role="status">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 600 }}>
+            <ShieldAlert size={16} aria-hidden="true" />
+            <span>Admin access required</span>
+          </div>
+          <p style={{ margin: 0, fontSize: '0.875rem' }}>
+            Only a signed-in workspace administrator can inspect delivery health or run recovery actions.
+          </p>
+        </div>
+      )}
+
+      {failed && !unauthorized && (
         <div className="crm-subtle-banner crm-read-notice" role="alert">
           <AlertTriangle size={15} color="var(--ds-danger)" aria-hidden="true" />
           <span>Delivery health snapshot could not load right now.</span>
@@ -484,7 +510,7 @@ export function DeliveryHealthPanel({
         </div>
       )}
 
-      {!snapshot && !failed && (
+      {!snapshot && !failed && !unauthorized && (
         <p className="crm-muted" style={{ margin: 0 }}>
           <span role="status" aria-label="Loading delivery health">
             Checking delivery health…
@@ -563,6 +589,8 @@ export function DeliveryHealthPanel({
                       const badge = classifyDispatchBadge(item.status);
                       const rowKey = `${item.run_id}:${item.step_index}`;
                       const isBusy = busyKey === rowKey;
+                      const awaitingInFlight = item.status === 'awaiting_receipt';
+                      const releaseCoolingDown = awaitingInFlight && item.age_seconds < 60;
                       return (
                         <div
                           key={rowKey}
@@ -597,6 +625,13 @@ export function DeliveryHealthPanel({
                           <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
                             {item.recommended_action}
                           </p>
+                          {awaitingInFlight && (
+                            <p className="crm-dim" style={{ margin: 0, fontSize: '0.75rem' }}>
+                              {releaseCoolingDown
+                                ? 'Delivery was recently claimed and may still be in flight. Release & retry unlocks after 60s to prevent duplicate sends.'
+                                : 'Still awaiting provider receipt. Verify your Sent folder before releasing for retry to avoid sending a duplicate.'}
+                            </p>
+                          )}
                           <div
                             style={{
                               display: 'flex',
@@ -626,7 +661,14 @@ export function DeliveryHealthPanel({
                             </Button>
                             <Button
                               variant="secondary"
-                              disabled={isBusy}
+                              disabled={isBusy || releaseCoolingDown}
+                              title={
+                                releaseCoolingDown
+                                  ? 'Wait 60 seconds after claim before releasing for retry to avoid sending a duplicate'
+                                  : awaitingInFlight
+                                    ? 'Verify your Sent folder before releasing an awaiting dispatch for retry'
+                                    : undefined
+                              }
                               onClick={() => void handleResolveDispatch(item, 'release_for_retry')}
                             >
                               <RotateCcw size={13} aria-hidden="true" /> Release &amp; retry

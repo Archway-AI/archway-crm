@@ -4012,7 +4012,12 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
 
   const opsBuyerRetryMatch = joined.match(/^ops\/delivery-health\/buyer-outbox\/([^/]+)\/retry$/);
   if (opsBuyerRetryMatch && req.method === 'POST') {
-    const effectKey = decodeURIComponent(opsBuyerRetryMatch[1]!);
+    let effectKey: string;
+    try {
+      effectKey = decodeURIComponent(opsBuyerRetryMatch[1]!);
+    } catch {
+      return previewError(400, 'INVALID_REQUEST', 'Malformed URL encoding in effectKey');
+    }
     const nowIso = new Date().toISOString();
     const kind = effectKey.startsWith('booking_create:') ? 'booking_created' : 'quote_accepted';
     return NextResponse.json(

@@ -520,16 +520,31 @@ export async function getDeliveryHealthSnapshot(
         consent_stopped_cadences_count: number;
         next_scheduled_cadence_at: unknown;
       }>(
-        `SELECT
+        `WITH unacked_claims AS (
+           SELECT
+             GREATEST(c.claimed_at, COALESCE(reclaim.latest_reclaimed_at, c.claimed_at)) AS effective_claimed_at
+           FROM public.crm_cadence_dispatch_claims c
+           LEFT JOIN LATERAL (
+             SELECT e.occurred_at AS latest_reclaimed_at
+             FROM public.crm_audit_events e
+             WHERE e.org_id = c.org_id
+               AND e.object_slug = 'cadence_run'
+               AND e.record_id = c.run_id
+               AND e.action = 'cadence_dispatch.reclaimed_for_retry'
+               AND (e.field_changes_json ->> 'step_index') = c.step_index::text
+             ORDER BY e.occurred_at DESC
+             LIMIT 1
+           ) reclaim ON true
+           WHERE c.receipt_id IS NULL
+         )
+         SELECT
            (SELECT count(*)::int
-            FROM public.crm_cadence_dispatch_claims
-            WHERE receipt_id IS NULL
-              AND claimed_at > ($1::timestamptz - make_interval(secs => $2::double precision))
+            FROM unacked_claims
+            WHERE effective_claimed_at > ($1::timestamptz - make_interval(secs => $2::double precision))
            ) AS awaiting_receipt_count,
            (SELECT count(*)::int
-            FROM public.crm_cadence_dispatch_claims
-            WHERE receipt_id IS NULL
-              AND claimed_at <= ($1::timestamptz - make_interval(secs => $2::double precision))
+            FROM unacked_claims
+            WHERE effective_claimed_at <= ($1::timestamptz - make_interval(secs => $2::double precision))
            ) AS unknown_outcome_count,
            (SELECT count(*)::int
             FROM public.crm_buyer_effect_outbox
@@ -576,7 +591,7 @@ export async function getDeliveryHealthSnapshot(
            c.run_id,
            c.step_index,
            c.transport,
-           c.claimed_at,
+           GREATEST(c.claimed_at, COALESCE(reclaim.latest_reclaimed_at, c.claimed_at)) AS claimed_at,
            r.cadence_slug,
            r.status AS run_status,
            r.current_step,
@@ -588,12 +603,23 @@ export async function getDeliveryHealthSnapshot(
          FROM public.crm_cadence_dispatch_claims c
          JOIN public.crm_cadence_runs r
            ON r.org_id = c.org_id AND r.id = c.run_id
+         LEFT JOIN LATERAL (
+           SELECT e.occurred_at AS latest_reclaimed_at
+           FROM public.crm_audit_events e
+           WHERE e.org_id = c.org_id
+             AND e.object_slug = 'cadence_run'
+             AND e.record_id = c.run_id
+             AND e.action = 'cadence_dispatch.reclaimed_for_retry'
+             AND (e.field_changes_json ->> 'step_index') = c.step_index::text
+           ORDER BY e.occurred_at DESC
+           LIMIT 1
+         ) reclaim ON true
          LEFT JOIN public.crm_people p
            ON p.org_id = r.org_id AND p.id = r.person_id
          LEFT JOIN public.crm_mailboxes mb
            ON mb.org_id = r.org_id AND mb.id = r.mailbox_id
          WHERE c.receipt_id IS NULL
-         ORDER BY c.claimed_at ASC, c.run_id ASC, c.step_index ASC
+         ORDER BY GREATEST(c.claimed_at, COALESCE(reclaim.latest_reclaimed_at, c.claimed_at)) ASC, c.run_id ASC, c.step_index ASC
          LIMIT $1`,
         [limit],
       );
@@ -853,6 +879,24 @@ export async function resolveCadenceDispatchClaim(
     .slice(0, 64) || 'operator';
 
   return withOrgTx(pool, ctx.orgId, async (client) => {
+    // Lock crm_cadence_runs before crm_cadence_dispatch_claims to match advanceRepCadenceStep
+    // lock acquisition order and avoid AB-BA deadlocks under concurrent worker retries.
+    const runRes = await client.query<{
+      id: string;
+      cadence_slug: string;
+      status: string;
+      current_step: number;
+      steps_json: unknown;
+      next_run_at: unknown;
+    }>(
+      `SELECT id, cadence_slug, status, current_step, steps_json, next_run_at
+       FROM public.crm_cadence_runs
+       WHERE org_id = $1 AND id = $2::uuid
+       FOR UPDATE`,
+      [ctx.orgId, input.runId],
+    );
+    let run = runRes.rows[0] ?? null;
+
     const claimRes = await client.query<{
       org_id: string;
       run_id: string;
@@ -876,22 +920,6 @@ export async function resolveCadenceDispatchClaim(
         `Cadence dispatch claim (${input.runId}, step ${input.stepIndex}) not found`,
       );
     }
-
-    const runRes = await client.query<{
-      id: string;
-      cadence_slug: string;
-      status: string;
-      current_step: number;
-      steps_json: unknown;
-      next_run_at: unknown;
-    }>(
-      `SELECT id, cadence_slug, status, current_step, steps_json, next_run_at
-       FROM public.crm_cadence_runs
-       WHERE org_id = $1 AND id = $2::uuid
-       FOR UPDATE`,
-      [ctx.orgId, input.runId],
-    );
-    let run = runRes.rows[0] ?? null;
 
     const alreadyReleased = isReleasedDispatchReceipt(claim.receipt_id);
     const alreadyAcknowledged = claim.receipt_id !== null && !alreadyReleased;
@@ -1103,8 +1131,8 @@ export async function requeueBuyerEffectForImmediateRetry(
   input: RequeueBuyerEffectInput,
 ): Promise<RequeueBuyerEffectResult> {
   const effectKey = typeof input.effectKey === 'string' ? input.effectKey.trim() : '';
-  if (!effectKey || effectKey.length > 256) {
-    throw new CrmDomainError(422, 'INVALID_REQUEST', 'effectKey must be a non-empty string up to 256 characters');
+  if (!effectKey || effectKey.length > 200) {
+    throw new CrmDomainError(422, 'INVALID_REQUEST', 'effectKey must be a non-empty string up to 200 characters');
   }
 
   return withOrgTx(pool, ctx.orgId, async (client) => {

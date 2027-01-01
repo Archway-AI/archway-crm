@@ -29,13 +29,12 @@ export interface OpsHealthRouteDeps {
   maxMailboxSyncStaleMs?: number;
 }
 
-function assertOpsWritePrivilege(actor: ActorContext): void {
-  if (actor.role !== 'admin' || actor.agentPrincipal) {
-    throw new CrmDomainError(
-      403,
-      'FORBIDDEN',
-      'Only workspace admins can perform delivery health recovery actions',
-    );
+function assertOpsAdminPrivilege(actor: ActorContext, actionDesc: string): void {
+  if (actor.actorKind === 'agent' || actor.agentPrincipal) {
+    throw new CrmDomainError(403, 'AGENT_ADMIN_FORBIDDEN', `Agents cannot ${actionDesc}`);
+  }
+  if (actor.role !== 'admin') {
+    throw new CrmDomainError(403, 'FORBIDDEN', `Only workspace admins can ${actionDesc}`);
   }
 }
 
@@ -58,6 +57,7 @@ export function registerOpsHealthRoutes(
 ): void {
   app.get('/v1/ops/delivery-health', async (c) => {
     const actor = c.get('actor');
+    assertOpsAdminPrivilege(actor, 'inspect delivery health');
     const staleClaimMs = parseOptionalPositiveIntQuery(
       c.req.query('stale_claim_ms'),
       'stale_claim_ms',
@@ -81,7 +81,7 @@ export function registerOpsHealthRoutes(
 
   app.post('/v1/ops/delivery-health/cadence-dispatches/:runId/:stepIndex/resolve', async (c) => {
     const actor = c.get('actor');
-    assertOpsWritePrivilege(actor);
+    assertOpsAdminPrivilege(actor, 'perform delivery health recovery actions');
 
     const runId = c.req.param('runId').trim();
     const rawStepIndex = c.req.param('stepIndex').trim();
@@ -131,7 +131,7 @@ export function registerOpsHealthRoutes(
 
   app.post('/v1/ops/delivery-health/buyer-outbox/:effectKey/retry', async (c) => {
     const actor = c.get('actor');
-    assertOpsWritePrivilege(actor);
+    assertOpsAdminPrivilege(actor, 'perform delivery health recovery actions');
 
     const effectKey = c.req.param('effectKey').trim();
     if (!effectKey) {

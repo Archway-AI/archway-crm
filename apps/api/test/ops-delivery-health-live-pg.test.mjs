@@ -440,10 +440,13 @@ describe(
       // Upcoming cadences populated
       assert.ok(health.upcoming_cadences.length >= 3);
 
-      // 7. RBAC enforcement: read_only and rep blocked with 403 on mutations (read still allowed)
-      const viewerRead = await fetchApi('GET', '/v1/ops/delivery-health', undefined, { bearer: VIEWER_TOKEN });
-      assert.equal(viewerRead.status, 200);
+      // 7. RBAC enforcement: read_only, rep, and agent principals (shadow_mode & bounded_autonomous)
+      //    are ALL rejected with 403 on GET /v1/ops/delivery-health and both POST recovery routes.
       for (const token of [VIEWER_TOKEN, REP_TOKEN]) {
+        const denyRead = await fetchApi('GET', '/v1/ops/delivery-health', undefined, { bearer: token });
+        assert.equal(denyRead.status, 403);
+        assert.equal((await denyRead.json()).error.code, 'FORBIDDEN');
+
         const denyResolve = await fetchApi(
           'POST',
           `/v1/ops/delivery-health/cadence-dispatches/${runUnknown.id}/0/resolve`,
@@ -451,6 +454,8 @@ describe(
           { bearer: token },
         );
         assert.equal(denyResolve.status, 403);
+        assert.equal((await denyResolve.json()).error.code, 'FORBIDDEN');
+
         const denyRetry = await fetchApi(
           'POST',
           `/v1/ops/delivery-health/buyer-outbox/${encodeURIComponent(deadLetterKey)}/retry`,
@@ -458,6 +463,51 @@ describe(
           { bearer: token },
         );
         assert.equal(denyRetry.status, 403);
+        assert.equal((await denyRetry.json()).error.code, 'FORBIDDEN');
+      }
+
+      const mintedShadow = await fetchApi('POST', '/v1/agents/principals', {
+        slug: `ops_shadow_${suffix}`,
+        display_name: 'Ops Shadow Agent',
+        autonomy_rung: 'shadow_mode',
+        allowed_tools: [],
+      });
+      assert.equal(mintedShadow.status, 201);
+      const shadowAgentKey = (await mintedShadow.json()).api_key;
+      assert.ok(shadowAgentKey.startsWith('acrm_ag.'));
+
+      const mintedAutonomous = await fetchApi('POST', '/v1/agents/principals', {
+        slug: `ops_auto_${suffix}`,
+        display_name: 'Ops Autonomous Agent',
+        autonomy_rung: 'bounded_autonomous',
+        allowed_tools: [],
+      });
+      assert.equal(mintedAutonomous.status, 201);
+      const autonomousAgentKey = (await mintedAutonomous.json()).api_key;
+      assert.ok(autonomousAgentKey.startsWith('acrm_ag.'));
+
+      for (const agentKey of [shadowAgentKey, autonomousAgentKey]) {
+        const denyAgentRead = await fetchApi('GET', '/v1/ops/delivery-health', undefined, { bearer: agentKey });
+        assert.equal(denyAgentRead.status, 403);
+        assert.equal((await denyAgentRead.json()).error.code, 'AGENT_ADMIN_FORBIDDEN');
+
+        const denyAgentResolve = await fetchApi(
+          'POST',
+          `/v1/ops/delivery-health/cadence-dispatches/${runUnknown.id}/0/resolve`,
+          { action: 'confirm_sent' },
+          { bearer: agentKey },
+        );
+        assert.equal(denyAgentResolve.status, 403);
+        assert.equal((await denyAgentResolve.json()).error.code, 'AGENT_ADMIN_FORBIDDEN');
+
+        const denyAgentRetry = await fetchApi(
+          'POST',
+          `/v1/ops/delivery-health/buyer-outbox/${encodeURIComponent(deadLetterKey)}/retry`,
+          {},
+          { bearer: agentKey },
+        );
+        assert.equal(denyAgentRetry.status, 403);
+        assert.equal((await denyAgentRetry.json()).error.code, 'AGENT_ADMIN_FORBIDDEN');
       }
 
       // 8. Tenant isolation (FORCE RLS): ORG_B sees empty snapshot and gets 404 on ORG_A IDs
@@ -620,7 +670,7 @@ describe(
       assert.equal(inFlightRes.status, 409);
       assert.equal((await inFlightRes.json()).error.code, 'BUYER_EFFECT_IN_FLIGHT');
 
-      // Unknown buyer effect returns 404
+      // Unknown buyer effect returns 404; >200-char effectKey returns 422 matching DB CHECK constraint
       const missingOutbox = await fetchApi(
         'POST',
         `/v1/ops/delivery-health/buyer-outbox/${encodeURIComponent('quote_accept:00000000-0000-7000-8000-000000000000')}/retry`,
@@ -628,14 +678,220 @@ describe(
       );
       assert.equal(missingOutbox.status, 404);
 
-      // Verify immutable audit events were written for all 3 operator actions
+      const tooLongKeyRes = await fetchApi(
+        'POST',
+        `/v1/ops/delivery-health/buyer-outbox/${encodeURIComponent('k'.repeat(201))}/retry`,
+        {},
+      );
+      assert.equal(tooLongKeyRes.status, 422);
+      assert.equal((await tooLongKeyRes.json()).error.code, 'INVALID_REQUEST');
+
+      // 11b. Re-claimed 15-minute-old released dispatch MUST immediately report awaiting_receipt (age_seconds < 10),
+      //      NOT stale unknown_outcome (~900s), both in summary counts and per-row snapshot while in flight!
+      const personReclaim = await repo.createRecord(adminCtx, 'person', {
+        first_name: 'Clara',
+        last_name: 'Reclaim',
+        primary_email_norm: 'clara.reclaim@harborops.example',
+        company_id: company.id,
+      });
+      const runReclaim = await enrollRepCadence(workerDeps, adminCtx, {
+        mailbox_id: healthyMailbox.id,
+        person_id: personReclaim.id,
+        cadence_slug: 'founder_reclaim_fresh',
+        steps: [{ delay_hours: 0, subject: 'Reclaim Check', body_text: 'Hi {{first_name}}' }],
+      });
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `INSERT INTO public.crm_cadence_dispatch_claims (org_id, run_id, step_index, transport)
+         VALUES ($1, $2, 0, 'adapter')`,
+        [ORG_A, runReclaim.id],
+      );
+      await withOrgTx(adminPool, ORG_A, async (client) => {
+        await client.query(
+          `UPDATE public.crm_cadence_dispatch_claims
+           SET claimed_at = now() - interval '15 minutes'
+           WHERE run_id = $1 AND step_index = 0`,
+          [runReclaim.id],
+        );
+      });
+
+      const beforeReclaimHealth = await (await fetchApi('GET', '/v1/ops/delivery-health')).json();
+      const staleBefore = beforeReclaimHealth.cadence_dispatches.find((r) => r.run_id === runReclaim.id);
+      assert.equal(staleBefore?.status, 'unknown_outcome');
+      assert.ok(staleBefore.age_seconds >= 840, `expected >= 840s age before release, got ${staleBefore.age_seconds}`);
+
+      const relFreshRes = await fetchApi(
+        'POST',
+        `/v1/ops/delivery-health/cadence-dispatches/${runReclaim.id}/0/resolve`,
+        { action: 'release_for_retry', note: null },
+      );
+      assert.equal(relFreshRes.status, 200);
+
+      let midFlightHealth = null;
+      const reclaimDeps = {
+        pool: appPool,
+        repo,
+        phase2,
+        adapters: {
+          gmail: {
+            send: async () => {
+              // Inspect delivery health 0 seconds after re-claim while the outbound send is mid-flight!
+              const res = await fetchApi('GET', '/v1/ops/delivery-health');
+              assert.equal(res.status, 200);
+              midFlightHealth = await res.json();
+              return { externalMessageId: 'gmail_reclaimed_fresh_001' };
+            },
+          },
+        },
+        resolveConnectToken: async () => 'tok_live_reclaim',
+      };
+      const reclaimOut = await advanceRepCadenceStep(reclaimDeps, adminCtx, runReclaim.id, { scheduled: true });
+      assert.equal(reclaimOut.outcome, 'completed');
+      assert.ok(midFlightHealth, 'send callback must have run and captured mid-flight health');
+      const midFlightRow = midFlightHealth.cadence_dispatches.find((r) => r.run_id === runReclaim.id);
+      assert.ok(midFlightRow, 'reclaimed dispatch must be present in delivery health while in flight');
+      assert.equal(midFlightRow.status, 'awaiting_receipt', 'freshly re-claimed dispatch must be awaiting_receipt');
+      assert.ok(
+        midFlightRow.age_seconds < 10,
+        `expected age_seconds < 10 right after re-claim, got ${midFlightRow.age_seconds}`,
+      );
+      assert.equal(
+        midFlightHealth.summary.unknown_outcome_count,
+        0,
+        'freshly re-claimed dispatch must not be counted under unknown_outcome_count',
+      );
+      assert.ok(
+        midFlightHealth.summary.awaiting_receipt_count >= 1,
+        'freshly re-claimed dispatch must be counted under awaiting_receipt_count',
+      );
+
+      // 11c. Spoofed receipt_id with '-' instead of '_' MUST NOT match literal starts_with() prefix or cause double-send!
+      const personSpoof = await repo.createRecord(adminCtx, 'person', {
+        first_name: 'Devon',
+        last_name: 'Spoof',
+        primary_email_norm: 'devon.spoof@harborops.example',
+        company_id: company.id,
+      });
+      const runSpoof = await enrollRepCadence(workerDeps, adminCtx, {
+        mailbox_id: healthyMailbox.id,
+        person_id: personSpoof.id,
+        cadence_slug: 'founder_spoof_check',
+        steps: [
+          { delay_hours: 0, subject: 'Spoof Step 1', body_text: 'Hi {{first_name}}' },
+          { delay_hours: 24, subject: 'Spoof Step 2', body_text: 'Follow up {{first_name}}' },
+        ],
+      });
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `INSERT INTO public.crm_cadence_dispatch_claims (org_id, run_id, step_index, transport)
+         VALUES ($1, $2, 0, 'adapter')`,
+        [ORG_A, runSpoof.id],
+      );
+      const spoofReceipt = 'archway-released-for-retry:spoofed';
+      const confirmSpoofRes = await fetchApi(
+        'POST',
+        `/v1/ops/delivery-health/cadence-dispatches/${runSpoof.id}/0/resolve`,
+        { action: 'confirm_sent', receipt_id: spoofReceipt, note: null },
+      );
+      assert.equal(confirmSpoofRes.status, 200);
+      assert.equal((await confirmSpoofRes.json()).receipt_id, spoofReceipt);
+
+      // Simulate step 0 still being due (e.g., if step progression had not yet happened) to prove BOTH
+      // runner selection (NOT starts_with) and advanceRepCadenceStep (ON CONFLICT WHERE starts_with) reject it.
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `UPDATE public.crm_cadence_runs
+         SET current_step = 0, status = 'active', next_run_at = now() - interval '1 minute', scheduler_polled_at = NULL
+         WHERE id = $1`,
+        [runSpoof.id],
+      );
+      let spoofSendCount = 0;
+      const spoofDeps = {
+        pool: appPool,
+        repo,
+        phase2,
+        adapters: {
+          gmail: {
+            send: async () => {
+              spoofSendCount += 1;
+              return { externalMessageId: 'should_never_send' };
+            },
+          },
+        },
+        resolveConnectToken: async () => 'tok_live_spoof',
+      };
+      await runWorkerTickForOrg(
+        spoofDeps,
+        new CrmEnterpriseRepository(appPool),
+        ORG_A,
+        'ops_health_worker_secret_32_bytes_min',
+      );
+      const directSpoof = await advanceRepCadenceStep(spoofDeps, adminCtx, runSpoof.id, { scheduled: true });
+      assert.equal(directSpoof.outcome, 'noop');
+      assert.equal(spoofSendCount, 0, 'spoofed hyphenated receipt_id must NEVER trigger a duplicate send');
+
+      const spoofClaimRow = await withOrgReadQuery(
+        appPool,
+        ORG_A,
+        `SELECT receipt_id FROM public.crm_cadence_dispatch_claims WHERE run_id = $1 AND step_index = 0`,
+        [runSpoof.id],
+      );
+      assert.equal(spoofClaimRow.rows[0].receipt_id, spoofReceipt);
+
+      // 11d. Concurrent resolve + worker advance uses identical lock order (runs -> claims) with zero deadlocks
+      const personConc = await repo.createRecord(adminCtx, 'person', {
+        first_name: 'Elena',
+        last_name: 'LockOrder',
+        primary_email_norm: 'elena.lockorder@harborops.example',
+        company_id: company.id,
+      });
+      const runConc = await enrollRepCadence(workerDeps, adminCtx, {
+        mailbox_id: healthyMailbox.id,
+        person_id: personConc.id,
+        cadence_slug: 'founder_lock_order',
+        steps: [{ delay_hours: 0, subject: 'Lock Check', body_text: 'Hi {{first_name}}' }],
+      });
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `INSERT INTO public.crm_cadence_dispatch_claims (org_id, run_id, step_index, transport)
+         VALUES ($1, $2, 0, 'adapter')`,
+        [ORG_A, runConc.id],
+      );
+      const concDeps = {
+        pool: appPool,
+        repo,
+        phase2,
+        adapters: {
+          gmail: {
+            send: async () => ({ externalMessageId: 'gmail_conc_ok_001' }),
+          },
+        },
+        resolveConnectToken: async () => 'tok_live_conc',
+      };
+      const [concResolveRes, concAdvanceRes] = await Promise.all([
+        fetchApi('POST', `/v1/ops/delivery-health/cadence-dispatches/${runConc.id}/0/resolve`, {
+          action: 'release_for_retry',
+          receipt_id: null,
+          note: null,
+        }),
+        advanceRepCadenceStep(concDeps, adminCtx, runConc.id, { scheduled: true }),
+      ]);
+      assert.equal(concResolveRes.status, 200);
+      assert.ok(['completed', 'sent', 'noop'].includes(concAdvanceRes.outcome));
+
+      // Verify immutable audit events were written for all operator + reclaim actions
       const audits = await withOrgReadQuery(
         appPool,
         ORG_A,
-        `SELECT action FROM public.crm_audit_events
+        `SELECT DISTINCT action FROM public.crm_audit_events
          WHERE action IN (
            'cadence_dispatch.confirmed_sent',
            'cadence_dispatch.released_for_retry',
+           'cadence_dispatch.reclaimed_for_retry',
            'buyer_effect.requeued_for_retry'
          )
          ORDER BY action ASC`,
@@ -645,6 +901,7 @@ describe(
         [
           'buyer_effect.requeued_for_retry',
           'cadence_dispatch.confirmed_sent',
+          'cadence_dispatch.reclaimed_for_retry',
           'cadence_dispatch.released_for_retry',
         ],
       );

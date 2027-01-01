@@ -928,15 +928,49 @@ export async function advanceRepCadenceStep(
     const latestHold = await commercialHold(person.id);
     if (latestHold === 'noop') return 'noop';
     if (latestHold) return (await markPausedForEligibility(latestHold)).outcome;
-    const claim = await client.query(
+    const claim = await client.query<{ reclaimed?: boolean }>(
       `INSERT INTO public.crm_cadence_dispatch_claims (org_id, run_id, step_index, transport)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (org_id, run_id, step_index) DO UPDATE
          SET receipt_id = NULL, acknowledged_at = NULL
-         WHERE public.crm_cadence_dispatch_claims.receipt_id LIKE $5`,
-      [ctx.orgId, cadenceRunId, stepIdx, transport, `${CADENCE_DISPATCH_RELEASED_PREFIX}%`],
+         WHERE starts_with(public.crm_cadence_dispatch_claims.receipt_id, $5)
+       RETURNING (xmax <> 0) AS reclaimed`,
+      [ctx.orgId, cadenceRunId, stepIdx, transport, CADENCE_DISPATCH_RELEASED_PREFIX],
     );
-    return claim.rowCount === 1 ? 'claimed' : 'noop';
+    if (claim.rowCount !== 1) return 'noop';
+    if (claim.rows[0]?.reclaimed === true) {
+      const auditSourceKind =
+        ctx.sourceKind === 'ui' ||
+        ctx.sourceKind === 'api' ||
+        ctx.sourceKind === 'agent' ||
+        ctx.sourceKind === 'flow' ||
+        ctx.sourceKind === 'sync' ||
+        ctx.sourceKind === 'bulk' ||
+        ctx.sourceKind === 'cli'
+          ? ctx.sourceKind
+          : 'flow';
+      const auditActorKind =
+        ctx.actorKind === 'person' ||
+        ctx.actorKind === 'agent' ||
+        ctx.actorKind === 'flow' ||
+        ctx.actorKind === 'sync'
+          ? ctx.actorKind
+          : 'flow';
+      await client.query(
+        `INSERT INTO public.crm_audit_events
+           (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json, occurred_at)
+         VALUES ($1, 'cadence_run', $2::uuid, 'cadence_dispatch.reclaimed_for_retry', $3, $4, $5, $6::jsonb, clock_timestamp())`,
+        [
+          ctx.orgId,
+          cadenceRunId,
+          auditSourceKind,
+          auditActorKind,
+          ctx.actorId || 'crm-durable-worker',
+          JSON.stringify({ run_id: cadenceRunId, step_index: stepIdx, transport }),
+        ],
+      );
+    }
+    return 'claimed';
   });
   if (decision === 'stopped_consent') return markStopped(decision, 'Recipient withdrew consent');
   if (decision === 'stopped_reply') return markStopped(decision, 'Inbound reply detected on mailbox timeline');

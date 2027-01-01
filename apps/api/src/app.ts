@@ -3531,6 +3531,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
         p.startsWith('/v1/admin') ||
         p.startsWith('/v1/scim/') ||
         p.startsWith('/v1/warrants') ||
+        p === '/v1/ops' ||
+        p.startsWith('/v1/ops/') ||
         p.startsWith('/v1/auth/standalone/users') ||
         p === '/v1/config' ||
         p.startsWith('/v1/config/');

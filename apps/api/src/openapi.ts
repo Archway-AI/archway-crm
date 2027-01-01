@@ -1485,8 +1485,8 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     CadenceDispatchResolveRequest: obj(
       {
         action: { type: 'string', enum: ['confirm_sent', 'release_for_retry'] },
-        receipt_id: { type: 'string', maxLength: 255 },
-        note: { type: 'string', maxLength: 1000 },
+        receipt_id: { type: ['string', 'null'], maxLength: 255 },
+        note: { type: ['string', 'null'], maxLength: 1000 },
       },
       { required: ['action'], additionalProperties: false },
     ),
@@ -3262,7 +3262,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('limit', { type: 'integer', minimum: 1, maximum: 200 }),
     ],
     response: 'DeliveryHealthEnvelope',
-    errors: ['422'],
+    errors: ['403', '422'],
   });
   route('post', '/v1/ops/delivery-health/cadence-dispatches/{runId}/{stepIndex}/resolve', {
     tags: ['System'],
@@ -3278,7 +3278,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('post', '/v1/ops/delivery-health/buyer-outbox/{effectKey}/retry', {
     tags: ['System'],
     summary: 'Requeue a pending, retrying, or dead-letter buyer effect outbox item and trigger an immediate best-effort drain',
-    params: [{ name: 'effectKey', in: 'path', required: true, schema: { type: 'string', minLength: 1, maxLength: 256 } }],
+    params: [{ name: 'effectKey', in: 'path', required: true, schema: { type: 'string', minLength: 1, maxLength: 200 } }],
     response: 'BuyerEffectRetryEnvelope',
     errors: ['403', '404', '409', '422'],
   });

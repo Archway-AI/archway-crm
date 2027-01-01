@@ -125,6 +125,56 @@ describe('DeliveryHealthPanel SSR rendering & GovernanceView mount', () => {
     assert.match(clearHtml, /Unresolved Dispatches/);
     assert.match(clearHtml, /Consent-Suppressed/);
 
+    const unauthorizedHtml = renderToStaticMarkup(
+      createElement(DeliveryHealthPanel, { initialUnauthorized: true }),
+    );
+    assert.match(unauthorizedHtml, /Admin access required/);
+    assert.doesNotMatch(unauthorizedHtml, /could not load right now/);
+    assert.doesNotMatch(unauthorizedHtml, /Refresh/);
+
+    const awaitingHtml = renderToStaticMarkup(
+      createElement(
+        DeliveryHealthPanel,
+        {
+          initialSnapshot: makeSnapshot({
+            summary: {
+              awaiting_receipt_count: 1,
+              unknown_outcome_count: 0,
+              pending_buyer_effects_count: 0,
+              dead_letter_buyer_effects_count: 0,
+              unhealthy_mailboxes_count: 0,
+              pending_approvals_count: 0,
+              consent_suppressed_people_count: 0,
+              consent_stopped_cadences_count: 0,
+              next_scheduled_cadence_at: null,
+            },
+            cadence_dispatches: [
+              {
+                run_id: '01944444-1111-7222-8333-000000000102',
+                step_index: 0,
+                cadence_slug: 'founder_retry',
+                run_status: 'active',
+                current_step: 0,
+                person_id: '01944444-1111-7222-8333-000000000202',
+                person_name: 'Clara Reclaim',
+                person_email: 'clara@northstar.example',
+                mailbox_id: '01944444-1111-7222-8333-000000000301',
+                mailbox_email: 'founder@archway.example',
+                transport: 'adapter',
+                status: 'awaiting_receipt',
+                claimed_at: '2027-01-01T11:59:55.000Z',
+                age_seconds: 5,
+                recommended_action: 'Awaiting provider receipt.',
+              },
+            ],
+          }),
+        },
+      ),
+    );
+    assert.match(awaitingHtml, /Awaiting receipt/);
+    assert.match(awaitingHtml, /unlocks after 60s to prevent duplicate sends/);
+    assert.match(awaitingHtml, /disabled=""[^>]*title="Wait 60 seconds after claim/);
+
     const issueHtml = renderToStaticMarkup(
       createElement(
         DeliveryHealthPanel,
@@ -316,6 +366,24 @@ describe('Next.js crmProxy preview handlers for delivery health and export heade
       const retryJson = await retryRes.json();
       assert.equal(retryJson.ok, true);
       assert.equal(retryJson.item.status, 'completed');
+
+      const malformedRetryRes = await crmProxy.POST(
+        new NextRequest(
+          'http://localhost:3001/api/crm/ops/delivery-health/buyer-outbox/%E0%A4%A/retry',
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({}),
+          },
+        ),
+        {
+          params: Promise.resolve({
+            path: ['ops', 'delivery-health', 'buyer-outbox', '%E0%A4%A', 'retry'],
+          }),
+        },
+      );
+      assert.equal(malformedRetryRes.status, 400);
+      assert.equal((await malformedRetryRes.json()).error.code, 'INVALID_REQUEST');
 
       const exportRes = await crmProxy.POST(
         new NextRequest('http://localhost:3001/api/crm/objects/company/export.csv', {
