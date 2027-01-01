@@ -574,7 +574,24 @@ export class OAuthTokenBroker {
     opts: { throwOnError?: boolean } = {},
   ): Promise<CalendarEventResult | null> {
     const cal = await this.workspace.getActiveCalendarConnection(orgId, hostOwnerId);
-    if (!cal || !cal.connect_binding_ref) return null;
+    if (!cal || !cal.connect_binding_ref || cal.provider === 'local') {
+      if (opts.throwOnError && typeof this.workspace.listHostCalendarHistory === 'function') {
+        const normalizedHost = hostOwnerId?.trim() || null;
+        if (normalizedHost) {
+          const history = await this.workspace.listHostCalendarHistory(orgId, normalizedHost);
+          const isWorkingHoursOnly = workingHoursOnly(
+            normalizedHost,
+            history,
+            cal ? { owner_id: cal.owner_id, provider: cal.provider } : null,
+            cal?.provider ?? null,
+          );
+          if (!isWorkingHoursOnly) {
+            throw new Error('External calendar connection is revoked or unavailable; reconnect required');
+          }
+        }
+      }
+      return null;
+    }
     if (cal.provider !== 'google_calendar' && cal.provider !== 'm365_calendar') return null;
     if (this.shadow?.enabled) {
       const sunk = await dispatchCrmShadowWebhook(

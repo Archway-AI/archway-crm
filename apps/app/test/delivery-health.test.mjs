@@ -52,6 +52,7 @@ function makeSnapshot(overrides = {}) {
     summary: {
       awaiting_receipt_count: 0,
       unknown_outcome_count: 0,
+      acknowledged_unadvanced_count: 0,
       pending_buyer_effects_count: 0,
       dead_letter_buyer_effects_count: 0,
       unhealthy_mailboxes_count: 0,
@@ -73,6 +74,10 @@ describe('DeliveryHealthPanel formatting & classification helpers', () => {
   it('classifies dispatch and buyer effect badges and formats dispatch ages', () => {
     assert.deepEqual(classifyDispatchBadge('awaiting_receipt'), { label: 'Awaiting receipt', tone: 'warn' });
     assert.deepEqual(classifyDispatchBadge('unknown_outcome'), { label: 'Outcome unknown', tone: 'err' });
+    assert.deepEqual(classifyDispatchBadge('acknowledged_unadvanced'), {
+      label: 'Acknowledged · step stuck',
+      tone: 'warn',
+    });
     assert.deepEqual(classifyBuyerEffectBadge('pending'), { label: 'Pending', tone: 'warn' });
     assert.deepEqual(classifyBuyerEffectBadge('retrying'), { label: 'Retrying', tone: 'warn' });
     assert.deepEqual(classifyBuyerEffectBadge('dead_letter'), { label: 'Dead letter', tone: 'err' });
@@ -278,6 +283,51 @@ describe('DeliveryHealthPanel SSR rendering & GovernanceView mount', () => {
     assert.match(issueHtml, /href="\/governance\?section=mailboxes"/);
     assert.match(issueHtml, /href="\/inbox"/);
     assert.match(issueHtml, /href="\/governance\?warrant=act_local_test_42"/);
+
+    const ackUnadvancedHtml = renderToStaticMarkup(
+      createElement(DeliveryHealthPanel, {
+        initialSnapshot: makeSnapshot({
+          summary: {
+            awaiting_receipt_count: 0,
+            unknown_outcome_count: 0,
+            acknowledged_unadvanced_count: 1,
+            pending_buyer_effects_count: 0,
+            dead_letter_buyer_effects_count: 0,
+            unhealthy_mailboxes_count: 0,
+            pending_approvals_count: 0,
+            consent_suppressed_people_count: 0,
+            consent_stopped_cadences_count: 0,
+            next_scheduled_cadence_at: null,
+          },
+          cadence_dispatches: [
+            {
+              run_id: '01944444-1111-7222-8333-000000000199',
+              step_index: 0,
+              cadence_slug: 'founder_ack_stuck',
+              run_status: 'active',
+              current_step: 0,
+              person_id: '01944444-1111-7222-8333-000000000299',
+              person_name: 'Devon Stuck',
+              person_email: 'devon@northstar.example',
+              mailbox_id: '01944444-1111-7222-8333-000000000301',
+              mailbox_email: 'founder@archway.example',
+              transport: 'adapter',
+              status: 'acknowledged_unadvanced',
+              claimed_at: '2027-01-01T11:50:00.000Z',
+              receipt_id: 'gmail_ack_199',
+              acknowledged_at: '2027-01-01T11:50:02.000Z',
+              age_seconds: 598,
+              recommended_action: 'Provider already accepted this step; advance the cadence without re-sending.',
+            },
+          ],
+        }),
+      }),
+    );
+    assert.match(ackUnadvancedHtml, /Acknowledged · step stuck/);
+    assert.match(ackUnadvancedHtml, /gmail_ack_199/);
+    assert.match(ackUnadvancedHtml, /Advance step \(no resend\)/);
+    assert.doesNotMatch(ackUnadvancedHtml, /Release &amp; retry/);
+    assert.doesNotMatch(ackUnadvancedHtml, /Confirm sent/);
   });
 
   it('mounts DeliveryHealthPanel inside GovernanceView on both Agents and Agents at work sections', () => {
@@ -329,6 +379,28 @@ describe('Next.js crmProxy preview handlers for delivery health and export heade
       assert.equal(confirmJson.ok, true);
       assert.equal(confirmJson.receipt_id, 'preview_msg_1');
       assert.equal(confirmJson.released, false);
+
+      const advanceAckRes = await crmProxy.POST(
+        new NextRequest(
+          'http://localhost:3001/api/crm/ops/delivery-health/cadence-dispatches/01944444-1111-7222-8333-000000000101/0/resolve',
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action: 'advance_acknowledged' }),
+          },
+        ),
+        {
+          params: Promise.resolve({
+            path: ['ops', 'delivery-health', 'cadence-dispatches', '01944444-1111-7222-8333-000000000101', '0', 'resolve'],
+          }),
+        },
+      );
+      assert.equal(advanceAckRes.status, 200);
+      const advanceAckJson = await advanceAckRes.json();
+      assert.equal(advanceAckJson.ok, true);
+      assert.equal(advanceAckJson.action, 'advance_acknowledged');
+      assert.equal(advanceAckJson.released, false);
+      assert.equal(advanceAckJson.current_step, 1);
 
       const invalidResolve = await crmProxy.POST(
         new NextRequest(

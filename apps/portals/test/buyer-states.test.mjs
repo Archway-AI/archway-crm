@@ -45,6 +45,11 @@ test('booking submit treats 503 CALENDAR_AVAILABILITY_UNAVAILABLE as retryable u
   assert.equal(bookingSubmitOutcome(500, { ok: false }), 'unconfirmed');
   assert.equal(bookingSubmitOutcome(200, { ok: false }), 'unconfirmed');
   assert.equal(bookingSubmitOutcome(201, { ok: true }), 'booked');
+  assert.equal(bookingSubmitOutcome(201, { ok: true, delivery_pending: false }), 'booked');
+  assert.equal(
+    bookingSubmitOutcome(201, { ok: true, delivery_pending: true }),
+    'booking_reserved_pending',
+  );
   assert.equal(bookingSubmitOutcome(409, { ok: false, error: { code: 'BOOKING_SLOT_UNAVAILABLE' } }), 'slot_taken');
   assert.equal(bookingSubmitOutcome(401, { ok: false, error: { code: 'INVALID_PORTAL_TOKEN' } }), 'expired');
   assert.equal(bookingSubmitOutcome(422, { ok: false, error: { code: 'INVALID_REQUEST' } }), 'error');

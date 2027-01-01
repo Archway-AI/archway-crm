@@ -484,38 +484,44 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     }
 
     if (!receipts.mail_sent) {
-      try {
-        const sent = await mailTransport.send({
-          to: [payload.guest_email],
-          from: mailFrom,
-          ...bookingMessage(
-            payload.guest_name,
-            payload.duration_minutes,
-            payload.slot_start_at,
-            payload.timezone,
-            calendarEvent?.meetingLink,
-          ),
-          category: 'booking_confirmation',
-          idempotencyKey: `booking_${payload.booking_id}`,
-          orgId: item.org_id,
-          tags: { org_id: item.org_id },
-        });
-        await persistStep(
-          item.org_id,
-          item.effect_key,
-          leaseId,
-          'mail_sent',
-          {
-            completed_at: new Date().toISOString(),
-            provider: sent.provider,
-            message_id: sent.messageId,
-          },
-          receipts,
-        );
-      } catch (err) {
-        if (err instanceof BuyerEffectLeaseLostError) throw err;
+      if (!receipts.calendar_created) {
+        // Gate buyer confirmation email behind external calendar creation so buyers
+        // never receive an incomplete confirmation without their meeting link.
         pendingEffects.push('mail_sent');
-        errors.push(`mail_sent: ${errorMessage(err)}`);
+      } else {
+        try {
+          const sent = await mailTransport.send({
+            to: [payload.guest_email],
+            from: mailFrom,
+            ...bookingMessage(
+              payload.guest_name,
+              payload.duration_minutes,
+              payload.slot_start_at,
+              payload.timezone,
+              calendarEvent?.meetingLink,
+            ),
+            category: 'booking_confirmation',
+            idempotencyKey: `booking_${payload.booking_id}`,
+            orgId: item.org_id,
+            tags: { org_id: item.org_id },
+          });
+          await persistStep(
+            item.org_id,
+            item.effect_key,
+            leaseId,
+            'mail_sent',
+            {
+              completed_at: new Date().toISOString(),
+              provider: sent.provider,
+              message_id: sent.messageId,
+            },
+            receipts,
+          );
+        } catch (err) {
+          if (err instanceof BuyerEffectLeaseLostError) throw err;
+          pendingEffects.push('mail_sent');
+          errors.push(`mail_sent: ${errorMessage(err)}`);
+        }
       }
     }
 

@@ -183,6 +183,48 @@ describe('Buyer portals Turnstile, estimator embed, checkout CTA, and upstream e
           }));
           return;
         }
+        if (
+          (url.pathname === '/v1/public/bookings/tok_pending_confirm/slots' ||
+            url.pathname === '/v1/public/bookings/tok_booked_confirmed/slots') &&
+          req.method === 'GET'
+        ) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            availability_status: 'verified',
+            external_calendar_synced: true,
+            external_calendar_provider: 'google_calendar',
+            working_hours_only: false,
+            timezone: 'America/New_York',
+            booking_meta: { title: 'Book a Discovery Call', duration_minutes: 30, host_name: 'Alice Rivera' },
+            slots: [
+              { start_at: '2026-12-23T15:00:00.000Z', day_label: 'Wed 23 Dec', time_label: '10:00 AM EST', duration_minutes: 30 },
+            ],
+          }));
+          return;
+        }
+        if (url.pathname === '/v1/public/bookings/tok_pending_confirm' && req.method === 'POST') {
+          res.writeHead(201, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            delivery_pending: true,
+            pending_effects: ['calendar_created', 'mail_sent'],
+            calendar_event: null,
+          }));
+          return;
+        }
+        if (url.pathname === '/v1/public/bookings/tok_booked_confirmed' && req.method === 'POST') {
+          res.writeHead(201, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            delivery_pending: false,
+            calendar_event: {
+              htmlLink: 'https://calendar.example/event/confirmed',
+              meetingLink: 'https://meet.example/confirmed',
+            },
+          }));
+          return;
+        }
         if (url.pathname.includes('tok_drop_conn')) {
           req.socket.destroy();
           return;
@@ -342,6 +384,42 @@ describe('Buyer portals Turnstile, estimator embed, checkout CTA, and upstream e
     assert.ok(html.includes('value="Northstar"'), html);
     assert.ok(html.includes('Discuss rollout timeline'), html);
     assert.equal(html.includes('The booking may have gone through'), false, 'must not show unconfirmed warning for retryable 503');
+  });
+
+  it('R4 P0-5: renders pending confirmation state on 201 delivery_pending=true and confirmed booked state on delivery_pending=false', async () => {
+    const pendingRes = await fetch(`${portalBaseUrl}/book/tok_pending_confirm`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        slot_start_at: '2026-12-23T15:00:00.000Z',
+        guest_name: 'Maya Chen',
+        guest_email: 'maya@northstar.example',
+        timezone: 'America/New_York',
+      }),
+    });
+    assert.equal(pendingRes.status, 200);
+    const pendingHtml = await pendingRes.text();
+    assert.ok(pendingHtml.includes('Your time is reserved'), pendingHtml);
+    assert.ok(pendingHtml.includes('Your calendar invite and confirmation email are being finalized.'), pendingHtml);
+    assert.ok(pendingHtml.includes('Confirmation pending'), pendingHtml);
+    assert.ok(pendingHtml.includes('data-pending="true"'), pendingHtml);
+    assert.equal(pendingHtml.includes('Your call is booked'), false, 'pending state must not claim call is fully booked');
+
+    const confirmedRes = await fetch(`${portalBaseUrl}/book/tok_booked_confirmed`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        slot_start_at: '2026-12-23T15:00:00.000Z',
+        guest_name: 'Maya Chen',
+        guest_email: 'maya@northstar.example',
+        timezone: 'America/New_York',
+      }),
+    });
+    assert.equal(confirmedRes.status, 200);
+    const confirmedHtml = await confirmedRes.text();
+    assert.ok(confirmedHtml.includes('Your call is booked'), confirmedHtml);
+    assert.ok(confirmedHtml.includes('https://meet.example/confirmed'), confirmedHtml);
+    assert.equal(confirmedHtml.includes('Your time is reserved'), false);
   });
 
   it('derives self-hosted discovery links in /llms.txt fallback without hardcoded archwayai.com URLs', async () => {

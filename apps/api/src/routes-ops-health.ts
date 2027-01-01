@@ -104,11 +104,15 @@ export function registerOpsHealthRoutes(
     }
     const record = body as Record<string, unknown>;
     const action = record.action;
-    if (action !== 'confirm_sent' && action !== 'release_for_retry') {
+    if (
+      action !== 'confirm_sent' &&
+      action !== 'release_for_retry' &&
+      action !== 'advance_acknowledged'
+    ) {
       throw new CrmDomainError(
         422,
         'INVALID_REQUEST',
-        "action must be 'confirm_sent' or 'release_for_retry'",
+        "action must be 'confirm_sent', 'release_for_retry', or 'advance_acknowledged'",
       );
     }
     if (record.receipt_id !== undefined && record.receipt_id !== null && typeof record.receipt_id !== 'string') {
