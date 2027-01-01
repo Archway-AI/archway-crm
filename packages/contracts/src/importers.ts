@@ -804,7 +804,7 @@ function parseProbabilityBps(
 }
 
 function normalizeConsentToken(raw: string): string {
-  return raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  return raw.trim().toLowerCase().replace(/[\s/-]+/g, '_');
 }
 
 export function resolveConsentEntries(

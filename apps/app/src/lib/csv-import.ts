@@ -1129,8 +1129,8 @@ hs_d_2,Northstar Website Redesign Sprint,Discovery,$28000,2027-01-30,Northstar S
 Velocity Cloud,https://velocitycloud.io,SaaS,Prospect
 Northstar Studio,https://northstarstudio.co,Digital Agency,Customer`,
     person: `Full Name,Emails,Job Title,Company,Company Website,Groups
-Elena Park,elena@velocitycloud.io,VP of Revenue Operations,Velocity Cloud,https://velocitycloud.io,"Target Accounts;Q1 Buyers"
-Devon Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,https://northstarstudio.co,Target Accounts`,
+Elena Park,elena@velocitycloud.io,VP of Revenue Operations,Velocity Cloud,https://velocitycloud.io,"Target Contacts;Q1 Buyers"
+Devon Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,https://northstarstudio.co,Target Contacts`,
     deal: `Name,Value,Status,Close Date,Company
 Velocity Cloud Annual Platform,$68000,Proposal,2027-02-15,Velocity Cloud
 Northstar Website Redesign Sprint,$28000,Discovery,2027-01-30,Northstar Studio`,
@@ -1140,8 +1140,8 @@ Northstar Website Redesign Sprint,$28000,Discovery,2027-01-30,Northstar Studio`,
 attio_co_1,Velocity Cloud,velocitycloud.io,SaaS,$120000
 attio_co_2,Northstar Studio,northstarstudio.co,Digital Agency,$85000`,
     person: `Record ID,First Name,Last Name,Primary Email,Job Title,Associated Company,Associated Company Domain,Lists
-attio_p_1,Elena,Park,elena@velocitycloud.io,VP of Revenue Operations,Velocity Cloud,velocitycloud.io,Target Accounts
-attio_p_2,Devon,Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,northstarstudio.co,Target Accounts`,
+attio_p_1,Elena,Park,elena@velocitycloud.io,VP of Revenue Operations,Velocity Cloud,velocitycloud.io,Target Contacts
+attio_p_2,Devon,Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,northstarstudio.co,Target Contacts`,
     deal: `Record ID,Name,Deal Stage,Deal Value,Expected Close Date,Associated Company,Associated Company Domain
 attio_d_1,Velocity Cloud Annual Platform,Proposal,$68000,2027-02-15,Velocity Cloud,velocitycloud.io
 attio_d_2,Northstar Redesign Sprint,Discovery,$28000,2027-01-30,Northstar Studio,northstarstudio.co`,

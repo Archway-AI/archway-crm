@@ -717,5 +717,125 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     const badMigJson = await badMigRes.json();
     assert.equal(badMigJson.error.code, 'MALFORMED_CSV');
     assert.match(badMigJson.error.message, /line 2/i);
+
+    // 6. Preview-mode /api/crm/bulk/csv and /api/crm/bulk/csv/chunked fail closed on unterminated quotes & report inconsistent row widths
+    const brokenQuoteCsv = 'Email,Name,Unsubscribed\na@example.org,"Hello,Yes\nb@example.org,B,Yes';
+    for (const pathParts of [
+      ['bulk', 'csv'],
+      ['bulk', 'csv', 'chunked'],
+    ]) {
+      const res = await crmProxy.POST(
+        new NextRequest(`http://127.0.0.1:3020/api/crm/${pathParts.join('/')}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            object_slug: 'person',
+            unique_field: 'primary_email_norm',
+            csv_text: brokenQuoteCsv,
+          }),
+        }),
+        { params: Promise.resolve({ path: pathParts }) },
+      );
+      assert.equal(res.status, 422, `Expected 422 on /api/crm/${pathParts.join('/')}`);
+      const json = await res.json();
+      assert.equal(json.ok, false);
+      assert.equal(json.error.code, 'MALFORMED_CSV');
+      assert.match(json.error.message, /unterminated quoted field starting on line 2/i);
+    }
+
+    const unevenCsv = 'Email,Name,Unsubscribed\na@example.org,Short\nb@example.org,Good,Yes';
+    const unevenChunkedRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/bulk/csv/chunked', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: 'person',
+          unique_field: 'primary_email_norm',
+          csv_text: unevenCsv,
+        }),
+      }),
+      { params: Promise.resolve({ path: ['bulk', 'csv', 'chunked'] }) },
+    );
+    assert.equal(unevenChunkedRes.status, 200);
+    const unevenChunkedJson = await unevenChunkedRes.json();
+    assert.equal(unevenChunkedJson.ok, true);
+    assert.equal(unevenChunkedJson.totalRows, 2);
+    assert.equal(unevenChunkedJson.processedRows, 1);
+    assert.equal(unevenChunkedJson.failedRows, 1);
+    assert.match(unevenChunkedJson.errorCsv, /Malformed CSV row 2: expected 3 columns, found 2/);
+
+    const unevenDryRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/bulk/csv', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: 'person',
+          unique_field: 'primary_email_norm',
+          dry_run: true,
+          csv_text: unevenCsv,
+        }),
+      }),
+      { params: Promise.resolve({ path: ['bulk', 'csv'] }) },
+    );
+    assert.equal(unevenDryRes.status, 200);
+    const unevenDryJson = await unevenDryRes.json();
+    assert.equal(unevenDryJson.ok, true);
+    assert.equal(unevenDryJson.totalRows, 2);
+    assert.equal(unevenDryJson.creates, 1);
+    assert.equal(unevenDryJson.invalid, 1);
+    assert.equal(unevenDryJson.errors.length, 1);
+    assert.equal(unevenDryJson.errors[0].code, 'INCONSISTENT_ROW_WIDTH');
+    assert.equal(unevenDryJson.errors[0].line, 2);
+    assert.match(unevenDryJson.errors[0].message, /Malformed CSV row 2: expected 3 columns, found 2/);
+    assert.ok(
+      unevenDryJson.preview.some(
+        (p) => p.disposition === 'invalid' && /Malformed CSV row 2: expected 3 columns, found 2/.test(p.reason ?? ''),
+      ),
+    );
+
+    const unevenApplyRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/bulk/csv', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: 'person',
+          unique_field: 'primary_email_norm',
+          dry_run: false,
+          csv_text: unevenCsv,
+        }),
+      }),
+      { params: Promise.resolve({ path: ['bulk', 'csv'] }) },
+    );
+    assert.equal(unevenApplyRes.status, 422);
+    const unevenApplyJson = await unevenApplyRes.json();
+    assert.equal(unevenApplyJson.ok, false);
+    assert.equal(unevenApplyJson.error.code, 'INVALID_CSV_VALUE');
+    assert.match(unevenApplyJson.error.message, /Malformed CSV row 2: expected 3 columns, found 2/);
+
+    // 7. CsvImportWizardDialog visibly surfaces rowWidthErrors and parseError in role="alert" banners
+    const unevenDialogHtml = renderToStaticMarkup(
+      createElement(CsvImportWizardDialog, {
+        open: true,
+        objectSlug: 'person',
+        initialCsvRaw: unevenCsv,
+        onClose: () => {},
+        onImported: () => {},
+      }),
+    );
+    assert.match(unevenDialogHtml, /role="alert"/);
+    assert.match(unevenDialogHtml, /Malformed CSV row 2: expected 3 columns, found 2/);
+    assert.match(unevenDialogHtml, /inconsistent column count/i);
+
+    const brokenDialogHtml = renderToStaticMarkup(
+      createElement(CsvImportWizardDialog, {
+        open: true,
+        objectSlug: 'person',
+        initialCsvRaw: brokenQuoteCsv,
+        onClose: () => {},
+        onImported: () => {},
+      }),
+    );
+    assert.match(brokenDialogHtml, /role="alert"/);
+    assert.match(brokenDialogHtml, /unterminated quoted field starting on line 2/i);
   });
 });

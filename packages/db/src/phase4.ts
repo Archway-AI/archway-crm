@@ -3038,16 +3038,24 @@ export class CrmPhase4Repository {
       let listsPlanned = 0;
       let listMembershipsPlanned = 0;
 
-      // Resolve list slugs against existing org lists so distinct display names
-      // never silently merge into or rename an existing list sharing a base slug.
+      // Resolve list slugs against existing org lists across ALL target objects
+      // (public.crm_lists enforces UNIQUE (org_id, slug) org-wide) so distinct
+      // display names or non-person lists never collide with or receive person entries.
       const resolvedListAssignments: Array<{ listSlug: string; listName: string; email: string }> = [];
       if (bundle.listAssignments.length > 0) {
-        const existingListsRes = await client.query<{ id: string; slug: string; name: string }>(
-          `SELECT id, slug, name FROM public.crm_lists WHERE target_object_slug = 'person'`,
-        );
+        const existingListsRes = await client.query<{
+          id: string;
+          slug: string;
+          name: string;
+          target_object_slug: string;
+        }>(`SELECT id, slug, name, target_object_slug FROM public.crm_lists`);
         const existingBySlug = new Map(existingListsRes.rows.map((r) => [r.slug, r]));
-        const existingByCanonicalName = new Map<string, { id: string; slug: string; name: string }>();
+        const existingByCanonicalName = new Map<
+          string,
+          { id: string; slug: string; name: string; target_object_slug: string }
+        >();
         for (const r of existingListsRes.rows) {
+          if (r.target_object_slug !== 'person') continue;
           const canon = r.name.trim().toLowerCase();
           if (!existingByCanonicalName.has(canon)) existingByCanonicalName.set(canon, r);
         }
@@ -3064,7 +3072,14 @@ export class CrmPhase4Repository {
               resolved = { slug: byName.slug, name: byName.name };
             } else {
               const ownerBySlug = existingBySlug.get(assign.listSlug);
-              if (ownerBySlug && ownerBySlug.name.trim().toLowerCase() !== canon) {
+              if (ownerBySlug && ownerBySlug.target_object_slug !== 'person') {
+                const newSlug = disambiguateListSlug(trimmedName, takenSlugs, assign.listSlug);
+                takenSlugs.add(newSlug);
+                resolved = { slug: newSlug, name: trimmedName };
+                warnings.push(
+                  `${input.source}: List slug collision disambiguated against existing ${ownerBySlug.target_object_slug} list "${ownerBySlug.name}": "${trimmedName}" -> "${newSlug}" (slug "${assign.listSlug}" already belongs to ${ownerBySlug.target_object_slug})`,
+                );
+              } else if (ownerBySlug && ownerBySlug.name.trim().toLowerCase() !== canon) {
                 const newSlug = disambiguateListSlug(trimmedName, takenSlugs, assign.listSlug);
                 takenSlugs.add(newSlug);
                 resolved = { slug: newSlug, name: trimmedName };
@@ -3143,15 +3158,24 @@ export class CrmPhase4Repository {
         if (uniqueLists.size > 0) {
           const listSlugs = [...uniqueLists.keys()];
           const listNames = listSlugs.map((s) => uniqueLists.get(s)!);
-          const lRes = await client.query<{ id: string; slug: string }>(
+          const lRes = await client.query<{ id: string; slug: string; target_object_slug: string }>(
             `INSERT INTO public.crm_lists (org_id, slug, name, target_object_slug)
              SELECT $1, u.slug, u.name, 'person'
              FROM unnest($2::text[], $3::text[]) AS u(slug, name)
              ON CONFLICT (org_id, slug) DO UPDATE SET name = public.crm_lists.name
-             RETURNING id, slug`,
+             RETURNING id, slug, target_object_slug`,
             [ctx.orgId, listSlugs, listNames],
           );
-          const listIdBySlug = new Map(lRes.rows.map((r) => [r.slug, r.id]));
+          const listIdBySlug = new Map<string, string>();
+          for (const r of lRes.rows) {
+            if (r.target_object_slug !== 'person') {
+              warnings.push(
+                `${input.source}: Skipped list "${r.slug}" because it belongs to ${r.target_object_slug}, not person`,
+              );
+              continue;
+            }
+            listIdBySlug.set(r.slug, r.id);
+          }
           const dedupedEntries = new Map<string, { listId: string; personId: string }>();
           for (const a of validAssignments) {
             const listId = listIdBySlug.get(a.listSlug);
@@ -3175,7 +3199,7 @@ export class CrmPhase4Repository {
             );
             listEntries = entries.length;
           }
-          listsCount = uniqueLists.size;
+          listsCount = listIdBySlug.size;
         }
 
         if (auditRecIds.length > 0) {

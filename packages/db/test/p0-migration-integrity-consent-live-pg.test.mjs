@@ -741,4 +741,97 @@ describe('P0-1 / P0-2 / P0-3 migration integrity, consent, revenue & forecast li
     assert.equal(badCcyRes.conflicts[0].incoming_currency, 'XYZ123');
     assert.equal(badCcyRes.conflicts[0].action, 'skipped');
   });
+
+  it('R4 P0-3 Case B regression: disambiguates person list slugs against existing non-person crm_lists without inserting people into company lists', async () => {
+    const ctx = { ...baseCtx, orgId: 'org_p0_r4_cross_obj_list_collision' };
+
+    const seededCompanyList = await withOrgTx(appPool, ctx.orgId, async (client) => {
+      const res = await client.query(
+        `INSERT INTO public.crm_lists (org_id, slug, name, target_object_slug)
+         VALUES ($1, 'vip', 'VIP Accounts', 'company')
+         RETURNING id, slug, name, target_object_slug`,
+        [ctx.orgId],
+      );
+      return res.rows[0];
+    });
+    assert.equal(seededCompanyList.slug, 'vip');
+    assert.equal(seededCompanyList.target_object_slug, 'company');
+
+    const folkCsv = 'Email,Groups\nvip_cross@example.org,VIP!';
+
+    // Dry-run plans disambiguated person list and emits explicit cross-object collision warning
+    const dryRes = await phase4.executeIncumbentMigration(ctx, {
+      source: 'folk',
+      dryRun: true,
+      peopleCsv: folkCsv,
+    });
+    assert.equal(dryRes.lists_planned, 1);
+    assert.equal(dryRes.list_memberships_planned, 1);
+    assert.ok(
+      dryRes.warnings.some((w) => /List slug collision disambiguated against existing company list/i.test(w)),
+      JSON.stringify(dryRes.warnings),
+    );
+
+    // Live migration creates a separate person list, links the person to it, and leaves the company 'vip' list untouched
+    const liveRes = await phase4.executeIncumbentMigration(ctx, {
+      source: 'folk',
+      peopleCsv: folkCsv,
+    });
+    assert.equal(liveRes.imported.people, 1);
+    assert.equal(liveRes.imported.lists, 1);
+    assert.equal(liveRes.imported.listEntries, 1);
+    assert.ok(
+      liveRes.warnings.some((w) => /List slug collision disambiguated against existing company list/i.test(w)),
+      JSON.stringify(liveRes.warnings),
+    );
+
+    const dbState = await withOrgTx(appPool, ctx.orgId, async (client) => {
+      const lists = await client.query(
+        `SELECT id, slug, name, target_object_slug FROM public.crm_lists ORDER BY slug ASC`,
+      );
+      const entries = await client.query(
+        `SELECT e.list_id, e.record_id, l.slug AS list_slug, l.target_object_slug
+         FROM public.crm_list_entries e
+         JOIN public.crm_lists l ON l.id = e.list_id`,
+      );
+      const people = await client.query(
+        `SELECT id, primary_email_norm FROM public.crm_people WHERE primary_email_norm = 'vip_cross@example.org'`,
+      );
+      return { lists: lists.rows, entries: entries.rows, people: people.rows };
+    });
+
+    assert.equal(dbState.lists.length, 2, `Expected separate company + person lists, got ${JSON.stringify(dbState.lists)}`);
+    const companyList = dbState.lists.find((l) => l.id === seededCompanyList.id);
+    const personList = dbState.lists.find((l) => l.target_object_slug === 'person');
+    assert.ok(companyList && personList);
+    assert.equal(companyList.slug, 'vip');
+    assert.equal(companyList.name, 'VIP Accounts');
+    assert.equal(companyList.target_object_slug, 'company');
+    assert.notEqual(personList.slug, 'vip');
+    assert.match(personList.slug, /^vip_[0-9a-f]{4,}$/);
+    assert.equal(personList.name, 'VIP!');
+
+    assert.equal(dbState.people.length, 1);
+    assert.equal(dbState.entries.length, 1);
+    assert.equal(dbState.entries[0].list_id, personList.id);
+    assert.equal(dbState.entries[0].record_id, dbState.people[0].id);
+    assert.equal(dbState.entries[0].target_object_slug, 'person');
+    assert.equal(
+      dbState.entries.filter((e) => e.list_id === seededCompanyList.id).length,
+      0,
+      'Company vip list must have 0 person entries',
+    );
+
+    // Re-importing the same Folk group reuses the disambiguated person list idempotently
+    const secondRes = await phase4.executeIncumbentMigration(ctx, {
+      source: 'folk',
+      peopleCsv: 'Email,Groups\nvip_cross2@example.org,VIP!',
+    });
+    assert.equal(secondRes.imported.lists, 1);
+    assert.equal(secondRes.imported.listEntries, 1);
+    const listsAfterSecond = await withOrgTx(appPool, ctx.orgId, (c) =>
+      c.query(`SELECT id, slug, target_object_slug FROM public.crm_lists`),
+    );
+    assert.equal(listsAfterSecond.rows.length, 2);
+  });
 });

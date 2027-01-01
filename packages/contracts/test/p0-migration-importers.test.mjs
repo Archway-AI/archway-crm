@@ -697,6 +697,12 @@ test('R4 P0-3 Case C: recognizes HubSpot multi-object Record ID headers and Emai
       '124,active1@example.org,456,none',
       '125,active2@example.org,456,false',
       '126,active3@example.org,456,0',
+      '127,active4@example.org,456,N/A',
+      '128,active5@example.org,456,n/a',
+      '129,active6@example.org,456,NA',
+      '130,active7@example.org,456,',
+      '131,fullbox@example.org,456,MAILBOX_FULL',
+      '132,hardb@example.org,456,hard_bounce',
     ].join('\n'),
     dealsCsv: 'Record ID - Deals,Deal Name,Record ID - Companies,Record ID - Contacts,Amount\n789,Acme Annual,456,123,50000',
   });
@@ -716,6 +722,33 @@ test('R4 P0-3 Case C: recognizes HubSpot multi-object Record ID headers and Emai
   assert.equal(byEmail.get('active1@example.org')?.consent_state, undefined);
   assert.equal(byEmail.get('active2@example.org')?.consent_state, undefined);
   assert.equal(byEmail.get('active3@example.org')?.consent_state, undefined);
+  assert.equal(byEmail.get('active4@example.org')?.consent_state, undefined, 'N/A must not suppress');
+  assert.equal(byEmail.get('active5@example.org')?.consent_state, undefined, 'n/a must not suppress');
+  assert.equal(byEmail.get('active6@example.org')?.consent_state, undefined, 'NA must not suppress');
+  assert.equal(byEmail.get('active7@example.org')?.consent_state, undefined, 'empty must not suppress');
+  assert.equal(byEmail.get('fullbox@example.org')?.consent_state, 'withdrawn');
+  assert.equal(byEmail.get('hardb@example.org')?.consent_state, 'withdrawn');
+
+  // Verify generic CSV person parser applies identical N/A exemption & real hard-bounce suppression
+  const genericBounce = parseCsvRecords(
+    [
+      'Email,Email hard bounce reason',
+      'na_upper@example.org,N/A',
+      'na_lower@example.org,n/a',
+      'na_spaced@example.org,N / A',
+      'na_plain@example.org,NA',
+      'real_bounce@example.org,MAILBOX_FULL',
+      'hard_bounce@example.org,hard_bounce',
+    ].join('\n'),
+    'person',
+  );
+  const genericByEmail = new Map(genericBounce.rows.map((r) => [r.primary_email_norm, r]));
+  assert.equal(genericByEmail.get('na_upper@example.org')?.consent_state, undefined);
+  assert.equal(genericByEmail.get('na_lower@example.org')?.consent_state, undefined);
+  assert.equal(genericByEmail.get('na_spaced@example.org')?.consent_state, undefined);
+  assert.equal(genericByEmail.get('na_plain@example.org')?.consent_state, undefined);
+  assert.equal(genericByEmail.get('real_bounce@example.org')?.consent_state, 'withdrawn');
+  assert.equal(genericByEmail.get('hard_bounce@example.org')?.consent_state, 'withdrawn');
 
   assert.deepEqual(bundle.deals[0].external_refs, { hubspot_id: '789' });
   assert.deepEqual(bundle.deals[0].associated_company_ids, ['456']);

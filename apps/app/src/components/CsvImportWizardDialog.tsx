@@ -70,6 +70,7 @@ export function CsvImportWizardDialog({
   objectSlug,
   objectLabel,
   customFields,
+  initialCsvRaw,
   onClose,
   onImported,
 }: {
@@ -77,6 +78,7 @@ export function CsvImportWizardDialog({
   objectSlug: string;
   objectLabel?: string;
   customFields?: CsvCustomFieldMeta[];
+  initialCsvRaw?: string;
   onClose: () => void;
   onImported: (summary: string) => void;
 }) {
@@ -88,7 +90,7 @@ export function CsvImportWizardDialog({
   const [dealImportMode, setDealImportMode] = useState<GenericDealImportMode>('none');
   const [numberFormat, setNumberFormat] = useState<MigrationNumberFormat>('auto');
   const [originBucket, setOriginBucket] = useState('');
-  const [csvRaw, setCsvRaw] = useState('');
+  const [csvRaw, setCsvRaw] = useState(() => initialCsvRaw ?? '');
   const [customMapping, setCustomMapping] = useState<Record<string, string>>({});
   const [importing, setImporting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -151,6 +153,7 @@ export function CsvImportWizardDialog({
   );
 
   const parsed = useMemo(() => parsePreviewCsv(csvRaw), [csvRaw]);
+  const rowWidthErrors = parsed.rowWidthErrors ?? [];
   const selectedSourceDef = useMemo(() => getCsvImportSource(source), [source]);
   const effectiveMapping = useMemo(() => {
     const auto = autoMapCsvHeaders(parsed.headers, objectSlug, customFields, source);
@@ -512,6 +515,24 @@ export function CsvImportWizardDialog({
         <Steps items={['File', 'Columns', 'Check']} current={step} />
         {errorMsg && <p role="alert">{errorMsg}</p>}
         {parsed.parseError && <p role="alert">{parsed.parseError}</p>}
+        {rowWidthErrors.length > 0 && (
+          <div className="crm-subtle-banner crm-sample-note" role="alert" aria-label="Malformed CSV rows">
+            <TriangleAlert size={16} aria-hidden />
+            <div>
+              <strong>
+                {rowWidthErrors.length} malformed {rowWidthErrors.length === 1 ? 'row has' : 'rows have'} an inconsistent column count and {rowWidthErrors.length === 1 ? 'was' : 'were'} skipped:
+              </strong>
+              <ul>
+                {rowWidthErrors.slice(0, 10).map((err, index) => (
+                  <li key={index}>{err}</li>
+                ))}
+                {rowWidthErrors.length > 10 && (
+                  <li>…and {rowWidthErrors.length - 10} more malformed rows.</li>
+                )}
+              </ul>
+            </div>
+          </div>
+        )}
         {step === 1 && <>
         {objectSlug === 'person' && (
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }} role="tablist" aria-label="Import pipeline mode">
@@ -654,10 +675,10 @@ export function CsvImportWizardDialog({
         </>}
         {step > 1 && !result && <>
           {step === 2 && <div className="crm-figures">
-            <span>Rows in the file<strong>{parsed.rows.length}</strong>{fileName}</span>
+            <span>Rows in the file<strong>{parsed.rows.length + rowWidthErrors.length}</strong>{fileName}</span>
             <span>New {plural}<strong>—</strong></span>
             <span>Already here, will update<strong>—</strong></span>
-            <span>Cannot be read<strong>{preset ? '—' : skipped.length}</strong>{skipped[0]?.reason}</span>
+            <span>Cannot be read<strong>{preset ? (rowWidthErrors.length || '—') : skipped.length + rowWidthErrors.length}</strong>{rowWidthErrors[0] ?? skipped[0]?.reason}</span>
           </div>}
           {step === 3 && !preset && <div className="crm-import-context">
             <div className="crm-form-field">
@@ -889,7 +910,8 @@ export function CsvImportWizardDialog({
                 })}</tbody>
               </table>
               <p className="crm-dim" style={{padding:16}}>
-                {parsed.rows.length} rows in the file · {count} ready · {skipped.length} need changes
+                {parsed.rows.length + rowWidthErrors.length} rows in the file · {count} ready · {skipped.length + rowWidthErrors.length} need changes
+                {rowWidthErrors.length > 0 ? ` (${rowWidthErrors.length} malformed column width)` : ''}
                 {activeSuppressedCount > 0 ? ` · ${activeSuppressedCount} suppressed (opt-out)` : ''}
               </p>
             </div>
@@ -964,7 +986,7 @@ export function CsvImportWizardDialog({
             <DialogDescription>The file and column choices will be lost. No new records will be imported.</DialogDescription>
             <dl className="crm-plain-facts">
               <dt>File</dt><dd>{fileName || 'Pasted rows'}</dd>
-              <dt>Rows checked</dt><dd>{parsed.rows.length}</dd>
+              <dt>Rows checked</dt><dd>{parsed.rows.length + rowWidthErrors.length}</dd>
             </dl>
             <DialogFooter>
               <Button variant="secondary" onClick={() => setDiscardOpen(false)}>Keep editing</Button>
