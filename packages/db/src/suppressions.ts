@@ -1,12 +1,27 @@
 import type { Pool, PoolClient } from 'pg';
 import {
+  ADDITIONAL_EMAIL_HEADER_TOKEN_PATTERN,
   ALL_RECOGNIZED_EMAIL_COLUMN_KEYS,
   extractAllEmails,
   isRecognizedEmailColumn,
+  NON_ADDRESS_EMAIL_HEADER_PATTERN,
   normalizeEmail,
 } from '@archwayai/crm-contracts';
 
 export const LEGACY_CUSTOM_FIELD_EMAIL_KEYS: readonly string[] = [...ALL_RECOGNIZED_EMAIL_COLUMN_KEYS];
+
+const LEGACY_EMAIL_KEY_INCLUDE_PG_RE = ADDITIONAL_EMAIL_HEADER_TOKEN_PATTERN.replace(/\\d/g, '[0-9]');
+const LEGACY_EMAIL_KEY_EXCLUDE_PG_RE = NON_ADDRESS_EMAIL_HEADER_PATTERN.replace(/\\d/g, '[0-9]');
+
+function buildLegacyEmailKeyPredicateSql(keysParam: string): string {
+  return `(
+      cf.k = ANY(${keysParam}::text[])
+      OR (
+        lower(regexp_replace(btrim(cf.k), '[^a-zA-Z0-9_]+', '_', 'g')) ~ '${LEGACY_EMAIL_KEY_INCLUDE_PG_RE}'
+        AND lower(regexp_replace(btrim(cf.k), '[^a-zA-Z0-9_]+', '_', 'g')) !~ '${LEGACY_EMAIL_KEY_EXCLUDE_PG_RE}'
+      )
+    )`;
+}
 
 export function buildLegacyCustomFieldsEmailExtractSql(keysParam: string, tableAlias = 'p'): string {
   return `SELECT lower(btrim(
@@ -37,8 +52,8 @@ export function buildLegacyCustomFieldsEmailExtractSql(keysParam: string, tableA
     ) AS vals
     CROSS JOIN LATERAL regexp_split_to_table(vals.raw_val, '[;,|\\r\\n]+') AS seg(tok)
     WHERE jsonb_typeof(${tableAlias}.custom_fields) = 'object'
-      AND ${tableAlias}.custom_fields ?| ${keysParam}::text[]
-      AND cf.k = ANY(${keysParam}::text[])
+      AND ${tableAlias}.custom_fields <> '{}'::jsonb
+      AND ${buildLegacyEmailKeyPredicateSql(keysParam)}
       AND seg.tok ~ '@'`;
 }
 
@@ -49,7 +64,7 @@ export function buildLegacyCustomFieldsEmailMatchSql(
 ): string {
   return `(
     jsonb_typeof(${tableAlias}.custom_fields) = 'object'
-    AND ${tableAlias}.custom_fields ?| ${keysParam}::text[]
+    AND ${tableAlias}.custom_fields <> '{}'::jsonb
     AND EXISTS (
       SELECT 1
       FROM jsonb_each(
@@ -73,7 +88,7 @@ export function buildLegacyCustomFieldsEmailMatchSql(
         WHERE jsonb_typeof(cf.v) = 'string'
       ) AS vals
       CROSS JOIN LATERAL regexp_split_to_table(vals.raw_val, '[;,|\\r\\n]+') AS seg(tok)
-      WHERE cf.k = ANY(${keysParam}::text[])
+      WHERE ${buildLegacyEmailKeyPredicateSql(keysParam)}
         AND lower(btrim(
           CASE
             WHEN seg.tok ~ '<\\s*[^>\\s]+@[^>\\s]+\\s*>' THEN regexp_replace(seg.tok, '^.*<\\s*([^>\\s]+@[^>\\s]+)\\s*>.*$', '\\1')

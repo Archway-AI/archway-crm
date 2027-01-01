@@ -862,6 +862,16 @@ export function assessMailboxSyncHealth(
   };
 }
 
+function hasGmailLabel(labelIds: readonly string[] | undefined, target: string): boolean {
+  if (!Array.isArray(labelIds)) return false;
+  const upper = target.toUpperCase();
+  return labelIds.some((label) => typeof label === 'string' && label.trim().toUpperCase() === upper);
+}
+
+function isGmailDraftLabelSet(labelIds: readonly string[] | undefined): boolean {
+  return hasGmailLabel(labelIds, 'DRAFT');
+}
+
 interface GmailRawCandidate {
   id?: string;
   threadId?: string;
@@ -1017,6 +1027,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
   ): Promise<
     | { kind: 'ok'; message: SyncedEmailMessage }
     | { kind: 'deleted' }
+    | { kind: 'skipped_draft' }
     | { kind: 'failed'; error: string }
   > {
     const detailUrl = opts.fetchFull
@@ -1056,6 +1067,10 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       };
     }
 
+    if (isGmailDraftLabelSet(detail.labelIds)) {
+      return { kind: 'skipped_draft' };
+    }
+
     const hdr = (name: string) =>
       detail.payload?.headers?.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? '';
     const fromVal = hdr('From');
@@ -1069,7 +1084,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       .split(',')
       .map((s) => normalizeAddr(s))
       .filter((s) => s.includes('@'));
-    const isSent = Array.isArray(detail.labelIds) && detail.labelIds.includes('SENT');
+    const isSent = hasGmailLabel(detail.labelIds, 'SENT');
     const rawBodyText = opts.fetchFull
       ? extractGmailBodyText(detail.payload) ?? detail.snippet ?? null
       : detail.snippet ?? null;
@@ -1196,7 +1211,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       const detail = await this.fetchMessageDetail(pendingId, { authHeaders, fetchFull });
       if (detail.kind === 'ok') {
         messages.push(detail.message);
-      } else if (detail.kind === 'deleted') {
+      } else if (detail.kind === 'deleted' || detail.kind === 'skipped_draft') {
         continue;
       } else {
         failedDetailCount += 1;
@@ -1401,6 +1416,12 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         if (!id || seenIds.has(id)) continue;
         seenIds.add(id);
 
+        // Exclude Gmail DRAFT messages before cap/ingestion across all sync paths while still advancing cursors.
+        if (isGmailDraftLabelSet(m.labelIds)) {
+          hasMadeProgress = true;
+          continue;
+        }
+
         if (messages.length + failedDetailCount >= maxMessages) {
           addUnresolved(id);
           continue;
@@ -1417,7 +1438,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
             threadId: m.threadId ?? null,
             rfcMessageId: normalizeRfcHeaderToken(m.rfcMessageId, 512),
             inReplyTo: normalizeRfcHeaderToken(m.inReplyTo, 512),
-            direction: m.direction ?? 'inbound',
+            direction: m.direction ?? (hasGmailLabel(m.labelIds, 'SENT') ? 'outbound' : 'inbound'),
             fromEmail: m.from,
             toEmails: m.to ?? [],
             subject: m.subject ?? '(no subject)',
@@ -1438,7 +1459,8 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         if (detail.kind === 'ok') {
           messages.push(detail.message);
           hasMadeProgress = true;
-        } else if (detail.kind === 'deleted') {
+        } else if (detail.kind === 'deleted' || detail.kind === 'skipped_draft') {
+          hasMadeProgress = true;
           continue;
         } else {
           failedDetailCount += 1;
