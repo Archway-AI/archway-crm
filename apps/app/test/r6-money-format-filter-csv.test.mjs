@@ -1,17 +1,74 @@
 import assert from 'node:assert/strict';
+import { createRequire, registerHooks } from 'node:module';
 import { describe, it } from 'node:test';
-import { formatCurrencyCents } from '../src/lib/format.ts';
-import {
+import { registerAppTsxLoader } from './_tsx-loader.mjs';
+
+registerAppTsxLoader();
+const COMPONENTS_URL = new URL('../src/components/', import.meta.url).href;
+const STUB_NEXT_NAV = 'stub:r6-next/navigation';
+const STATIC_PANEL = 'stub:r6-static-panel';
+const uiUrl = import.meta.resolve('@archwayai/ui/ui');
+
+registerHooks({
+  resolve: (specifier, context, next) => {
+    if (specifier === '@archwayai/ui/ui') return { url: STATIC_PANEL, format: 'module', shortCircuit: true };
+    if (specifier === 'next/navigation') return { url: STUB_NEXT_NAV, format: 'commonjs', shortCircuit: true };
+    if (context.parentURL?.startsWith(COMPONENTS_URL) && /^\.\/[\w-]+$/.test(specifier)) {
+      return next('@/components/' + specifier.slice(2), context);
+    }
+    return next(specifier, context);
+  },
+  load: (url, context, next) => {
+    if (url === STATIC_PANEL) {
+      return {
+        format: 'module',
+        source: `
+          export * from ${JSON.stringify(uiUrl)};
+          import { createElement, Fragment } from ${JSON.stringify(import.meta.resolve('react'))};
+          export function SidePanel({ children, footer }) {
+            return createElement(Fragment, null, children, footer);
+          }
+        `,
+        shortCircuit: true,
+      };
+    }
+    if (url === STUB_NEXT_NAV) {
+      return {
+        format: 'commonjs',
+        source: `
+          exports.useRouter = () => ({ push() {}, refresh() {}, replace() {}, back() {} });
+          exports.usePathname = () => '/directory/deal';
+          exports.useSearchParams = () => new URLSearchParams();
+        `,
+        shortCircuit: true,
+      };
+    }
+    return next(url, context);
+  },
+});
+
+const require = createRequire(import.meta.url);
+const { createElement } = require('react');
+const { renderToStaticMarkup } = require('react-dom/server');
+const { formatCurrencyCents } = require('../src/lib/format.ts');
+const {
   buildFilterAstFromRules,
   getFilterFields,
   parseFilterAstToRules,
-} from '../src/lib/directory-filter-ast.ts';
-import {
+} = require('../src/lib/directory-filter-ast.ts');
+const {
   buildFilteredDirectoryCsv,
   parseInlineFieldValue,
   parseMoneyToCents,
-} from '../src/lib/directory-inline-csv.ts';
-import { formatCurrencyTotals } from '../src/lib/csv-import.ts';
+} = require('../src/lib/directory-inline-csv.ts');
+const {
+  buildCustomObjectValuesPatch,
+  buildStandardCustomFieldsPatch,
+  initCustomFieldStrings,
+  parseCustomFieldValues,
+} = require('../src/lib/record-custom-fields.ts');
+const { formatCurrencyTotals } = require('../src/lib/csv-import.ts');
+const { EditRecordDialog } = require('../src/components/EditRecordDialog.tsx');
 
 describe('Astra R6 P0-1: apps/app canonical multi-currency formatting, filtering, and inline CSV', () => {
   it('formatCurrencyCents renders JPY (0 dec) and KWD (3 dec) without 100x distortion', () => {
@@ -87,5 +144,89 @@ describe('Astra R6 P0-1: apps/app canonical multi-currency formatting, filtering
       'KWD 1.250',
       'USD 10,000.00',
     ]);
+  });
+
+  it('R6 regression #5: record-custom-fields and EditRecordDialog preserve JPY/KWD minor-unit exponents', () => {
+    const moneyFields = [{ slug: 'budget', label: 'Budget', field_type: 'money' }];
+    assert.deepEqual(initCustomFieldStrings(moneyFields, { budget: 10_000 }, 'JPY'), { budget: '10000' });
+    assert.deepEqual(initCustomFieldStrings(moneyFields, { budget: 1_250 }, 'KWD'), { budget: '1.250' });
+    assert.deepEqual(parseCustomFieldValues(moneyFields, { budget: '10000' }, { currency: 'JPY' }), {
+      ok: true,
+      values: { budget: 10_000 },
+    });
+    assert.deepEqual(parseCustomFieldValues(moneyFields, { budget: '1.250' }, { currency: 'KWD' }), {
+      ok: true,
+      values: { budget: 1_250 },
+    });
+    assert.deepEqual(
+      buildStandardCustomFieldsPatch({
+        editableFields: moneyFields,
+        initialValues: { budget: '10000' },
+        currentValues: { budget: '25000' },
+        currency: 'JPY',
+      }),
+      { ok: true, customFields: { budget: 25_000 } },
+    );
+    assert.deepEqual(
+      buildCustomObjectValuesPatch({
+        editableFields: moneyFields,
+        initialValues: { budget: '1.250' },
+        currentValues: { budget: '2.750' },
+        currency: 'KWD',
+      }),
+      { ok: true, values: { budget: 2_750 } },
+    );
+
+    const jpyDealHtml = renderToStaticMarkup(
+      createElement(EditRecordDialog, {
+        open: true,
+        slug: 'deal',
+        objectMeta: { slug: 'deal', singular_name: 'Deal', fields: [] },
+        record: { id: 'd_jpy', title: 'Tokyo Deal', amount_cents: 10_000, currency: 'JPY', status: 'open' },
+        onClose: () => {},
+        onSaved: () => {},
+      }),
+    );
+    assert.ok(jpyDealHtml.includes('value="¥10,000"'), `Expected ¥10,000 in JPY EditRecordDialog, got: ${jpyDealHtml}`);
+    assert.ok(!jpyDealHtml.includes('¥1,000,000'));
+    assert.ok(!jpyDealHtml.includes('¥100'));
+
+    const kwdDealHtml = renderToStaticMarkup(
+      createElement(EditRecordDialog, {
+        open: true,
+        slug: 'deal',
+        objectMeta: { slug: 'deal', singular_name: 'Deal', fields: [] },
+        record: { id: 'd_kwd', title: 'Kuwait Deal', amount_cents: 1_250, currency: 'KWD', status: 'open' },
+        onClose: () => {},
+        onSaved: () => {},
+      }),
+    );
+    assert.ok(kwdDealHtml.includes('value="KWD 1.250"'), `Expected KWD 1.250 in KWD EditRecordDialog, got: ${kwdDealHtml}`);
+    assert.ok(!kwdDealHtml.includes('KWD 0.125'));
+    assert.ok(!kwdDealHtml.includes('KWD 12.50'));
+
+    const jpyCoHtml = renderToStaticMarkup(
+      createElement(EditRecordDialog, {
+        open: true,
+        slug: 'company',
+        objectMeta: { slug: 'company', singular_name: 'Company', fields: [] },
+        record: { id: 'c_jpy', name: 'Tokyo Co', arr_cents: 10_000, currency: 'JPY', lifecycle_stage: 'customer' },
+        onClose: () => {},
+        onSaved: () => {},
+      }),
+    );
+    assert.ok(jpyCoHtml.includes('value="10000"'), `Expected value="10000" in JPY company dialog, got: ${jpyCoHtml}`);
+
+    const kwdCoHtml = renderToStaticMarkup(
+      createElement(EditRecordDialog, {
+        open: true,
+        slug: 'company',
+        objectMeta: { slug: 'company', singular_name: 'Company', fields: [] },
+        record: { id: 'c_kwd', name: 'Kuwait Co', arr_cents: 1_250, currency: 'KWD', lifecycle_stage: 'customer' },
+        onClose: () => {},
+        onSaved: () => {},
+      }),
+    );
+    assert.ok(kwdCoHtml.includes('value="1.250"'), `Expected value="1.250" in KWD company dialog, got: ${kwdCoHtml}`);
   });
 });

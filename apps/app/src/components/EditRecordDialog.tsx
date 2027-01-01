@@ -4,6 +4,7 @@ import { Disclosure } from '@archwayai/ui/ui';
 import { Notice } from './Notice';
 import { WorkDateInput } from './WorkDateInput';
 import { RecordPanel } from './RecordPanel';
+import { getCurrencyMinorUnitExponent, minorUnitsToMajorString } from '@archwayai/crm-contracts';
 import { parseMoneyToCents } from '@/lib/directory-inline-csv';
 
 import { useRouter } from 'next/navigation';
@@ -26,7 +27,7 @@ interface LookupOption {
   sublabel?: string;
 }
 
-const CURRENCY_OPTIONS = ['USD', 'EUR', 'GBP', 'CAD', 'AUD'];
+const CURRENCY_OPTIONS = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY', 'CHF', 'KWD'];
 const LIFECYCLE_OPTIONS = ['prospect', 'lead', 'opportunity', 'customer', 'partner', 'churned'];
 const CONSENT_OPTIONS = ['unknown', 'granted', 'withdrawn'];
 const DEAL_STATUS_OPTIONS = ['open', 'won', 'lost'];
@@ -57,11 +58,11 @@ const BOOLEAN_SELECT_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'false', label: 'No' },
 ];
 
-function centsToInput(raw: unknown): string {
+function centsToInput(raw: unknown, currency?: string): string {
   if (raw === null || raw === undefined || raw === '') return '';
   const num = Number(raw);
   if (!Number.isFinite(num)) return '';
-  return String(Math.round(num) / 100);
+  return minorUnitsToMajorString(num, currency);
 }
 
 function toDateInput(raw: unknown): string {
@@ -123,14 +124,15 @@ export function EditRecordDialog({
   const [companyDomain, setCompanyDomain] = useState(() => (record.domain_norm ? String(record.domain_norm) : ''));
   const [companyIndustry, setCompanyIndustry] = useState(() => (record.industry ? String(record.industry) : ''));
   const [companyLifecycle, setCompanyLifecycle] = useState(() => (record.lifecycle_stage ? String(record.lifecycle_stage) : 'prospect'));
-  const [companyArr, setCompanyArr] = useState(() => centsToInput(record.arr_cents));
-  const [companyCurrency, setCompanyCurrency] = useState(() => (record.currency ? String(record.currency) : 'USD'));
+  const initialRecordCurrency = record.currency ? String(record.currency) : 'USD';
+  const [companyArr, setCompanyArr] = useState(() => centsToInput(record.arr_cents, initialRecordCurrency));
+  const [companyCurrency, setCompanyCurrency] = useState(() => initialRecordCurrency);
 
   // Deal
   const [dealTitle, setDealTitle] = useState(() => (record.title ? String(record.title) : ''));
   const [editingAmount, setEditingAmount] = useState(false);
-  const [dealAmount, setDealAmount] = useState(() => centsToInput(record.amount_cents));
-  const [dealCurrency, setDealCurrency] = useState(() => (record.currency ? String(record.currency) : 'USD'));
+  const [dealAmount, setDealAmount] = useState(() => centsToInput(record.amount_cents, initialRecordCurrency));
+  const [dealCurrency, setDealCurrency] = useState(() => initialRecordCurrency);
   const [dealCloseDate, setDealCloseDate] = useState(() => toDateInput(record.close_date));
   const [dealStatus, setDealStatus] = useState(() => (record.status ? String(record.status) : 'open'));
   const [dealCompanyId, setDealCompanyId] = useState(() => (record.company_id ? String(record.company_id) : ''));
@@ -142,6 +144,7 @@ export function EditRecordDialog({
     initCustomFieldStrings(
       customFields,
       isStandardObject ? initialRecordCustom : ((record.values_json as Record<string, unknown> | undefined) ?? {}),
+      record.currency ? String(record.currency) : undefined,
     ),
   );
 
@@ -177,12 +180,13 @@ export function EditRecordDialog({
     setCompanyDomain(record.domain_norm ? String(record.domain_norm) : '');
     setCompanyIndustry(record.industry ? String(record.industry) : '');
     setCompanyLifecycle(record.lifecycle_stage ? String(record.lifecycle_stage) : 'prospect');
-    setCompanyArr(centsToInput(record.arr_cents));
-    setCompanyCurrency(record.currency ? String(record.currency) : 'USD');
+    const recCurrency = record.currency ? String(record.currency) : 'USD';
+    setCompanyArr(centsToInput(record.arr_cents, recCurrency));
+    setCompanyCurrency(recCurrency);
 
     setDealTitle(record.title ? String(record.title) : '');
-    setDealAmount(centsToInput(record.amount_cents));
-    setDealCurrency(record.currency ? String(record.currency) : 'USD');
+    setDealAmount(centsToInput(record.amount_cents, recCurrency));
+    setDealCurrency(recCurrency);
     setDealCloseDate(toDateInput(record.close_date));
     setDealStatus(record.status ? String(record.status) : 'open');
     setDealCompanyId(record.company_id ? String(record.company_id) : '');
@@ -192,7 +196,7 @@ export function EditRecordDialog({
     const customSource = isStandardObject
       ? rawExistingCustom
       : ((record.values_json as Record<string, unknown> | undefined) ?? {});
-    setCustomValues(initCustomFieldStrings(customFields, customSource));
+    setCustomValues(initCustomFieldStrings(customFields, customSource, record.currency ? String(record.currency) : undefined));
   }, [open, record, slug]); // eslint-disable-line react-hooks/exhaustive-deps
 
 
@@ -437,7 +441,7 @@ export function EditRecordDialog({
         setError('Company name is required.');
         return;
       }
-      const revenue = companyArr.trim() ? parseMoneyToCents(companyArr) : null;
+      const revenue = companyArr.trim() ? parseMoneyToCents(companyArr, companyCurrency) : null;
       if (revenue && !revenue.ok) {
         setError(revenue.error);
         return;
@@ -447,6 +451,7 @@ export function EditRecordDialog({
         editableFields: customFields,
         initialValues: initialCustomStrings,
         currentValues: customValues,
+        currency: companyCurrency,
       });
       if (!nextCf.ok) {
         setError(nextCf.error);
@@ -466,7 +471,7 @@ export function EditRecordDialog({
         setError('Deal name is required.');
         return;
       }
-      const amount = parseMoneyToCents(dealAmount.trim() || '0');
+      const amount = parseMoneyToCents(dealAmount.trim() || '0', dealCurrency);
       if (!amount.ok) {
         setError(amount.error);
         return;
@@ -476,6 +481,7 @@ export function EditRecordDialog({
         editableFields: customFields,
         initialValues: initialCustomStrings,
         currentValues: customValues,
+        currency: dealCurrency,
       });
       if (!nextCf.ok) {
         setError(nextCf.error);
@@ -860,7 +866,11 @@ export function EditRecordDialog({
                       id={`${fieldId}-company-currency`}
                       ariaLabel="Currency"
                       value={companyCurrency}
-                      options={CURRENCY_SELECT_OPTIONS}
+                      options={
+                        companyCurrency && !CURRENCY_OPTIONS.includes(companyCurrency)
+                          ? [{ value: companyCurrency, label: companyCurrency }, ...CURRENCY_SELECT_OPTIONS]
+                          : CURRENCY_SELECT_OPTIONS
+                      }
                       onChange={setCompanyCurrency}
                       mono
                       style={{ width: '100%' }}
@@ -891,10 +901,17 @@ export function EditRecordDialog({
                       id={`${fieldId}-deal-amount`}
                       type={editingAmount ? 'number' : 'text'}
                       min="0"
-                      step="0.01"
+                      step={(() => {
+                        const exp = getCurrencyMinorUnitExponent(dealCurrency);
+                        return exp === 0 ? '1' : `0.${'0'.repeat(exp - 1)}1`;
+                      })()}
                       className="crm-input crm-num crm-deal-amount"
                       onFocus={() => setEditingAmount(true)} onBlur={() => setEditingAmount(false)}
-                      value={editingAmount || !dealAmount ? dealAmount : formatCurrencyCents(Math.round(Number(dealAmount)*100), dealCurrency)}
+                      value={(() => {
+                        if (editingAmount || !dealAmount) return dealAmount;
+                        const parsed = parseMoneyToCents(dealAmount, dealCurrency);
+                        return parsed.ok ? formatCurrencyCents(parsed.cents, dealCurrency) : dealAmount;
+                      })()}
                       onChange={(e) => setDealAmount(e.target.value)}
                     />
                   </div>
@@ -904,7 +921,7 @@ export function EditRecordDialog({
                       id={`${fieldId}-deal-currency`}
                       ariaLabel="Currency"
                       value={dealCurrency}
-                      options={CURRENCY_OPTIONS.map(value => ({value, label:value === 'USD' ? 'US dollar' : new Intl.DisplayNames('en', {type:'currency'}).of(value) ?? value}))}
+                      options={[...new Set([...CURRENCY_OPTIONS, ...(dealCurrency ? [dealCurrency] : [])])].map(value => ({value, label:value === 'USD' ? 'US dollar' : new Intl.DisplayNames('en', {type:'currency'}).of(value) ?? value}))}
                       onChange={setDealCurrency}
                       style={{ width: '100%' }}
                     />

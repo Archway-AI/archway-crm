@@ -104,7 +104,7 @@ import {
 } from '@archwayai/crm-contracts';
 import {
   mintSignedPortalToken,
-  renderQuotePdfBuffer,
+  renderQuotePdfWithMeta,
   verifyConsoleJwt,
   verifySignedPortalToken,
   type CrmConsoleAuthConfig,
@@ -7176,7 +7176,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
     const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
     const branding = await phase2.getPortalBranding(verified.orgId);
-    const pdf = renderQuotePdfBuffer({
+    const rendered = renderQuotePdfWithMeta({
       brandName: branding.brand_name,
       supportEmail: branding.support_email,
       quoteTitle: String(room.quote.title),
@@ -7195,12 +7195,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
         line_total_cents: Number(li.line_total_cents),
       })),
     });
-    return new Response(Buffer.from(pdf), {
+    return new Response(Buffer.from(rendered.pdfBytes), {
       status: 200,
       headers: {
         'content-type': 'application/pdf',
         'content-disposition': `inline; filename="quote-v${String(room.quote.version_num)}.pdf"`,
         'x-content-type-options': 'nosniff',
+        'X-Quote-PDF-Charset': rendered.headers['X-Quote-PDF-Charset'],
+        'X-Quote-PDF-Unsupported-Glyphs': rendered.headers['X-Quote-PDF-Unsupported-Glyphs'],
       },
     });
   });

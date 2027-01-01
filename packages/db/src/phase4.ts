@@ -1339,59 +1339,77 @@ export class CrmPhase4Repository {
 
           let resolvedArrCents = company.arr_cents;
           let nextCustomFields = { ...company.custom_fields };
-          let moneyError: { reason: 'currency_conflict' | 'invalid_amount'; message: string; amount: string } | null = null;
+          let moneyError: { reason: 'currency_conflict' | 'invalid_amount'; message: string; amount?: string } | null = null;
+          const targetCcy = company.currency ?? existing.currency;
 
-          if (!company.currency_explicit) {
-            const targetCcy = existing.currency;
-            if (company.has_arr && company.raw_arr_text !== null) {
-              const reparsed = parseCanonicalMoney({
-                rawAmount: company.raw_arr_text,
-                rawCurrency: targetCcy,
-                numberFormat: input.numberFormat,
-                alreadyMinorUnits: company.arr_is_minor_units,
-              });
-              if (!reparsed.ok || reparsed.minorUnits === undefined) {
-                moneyError = {
-                  reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
-                  message: `${input.source}: company "${companyLabel}" (arr): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`,
-                  amount: company.raw_arr_text,
-                };
-              } else {
-                resolvedArrCents = reparsed.minorUnits;
-              }
+          if (company.has_arr && company.raw_arr_text !== null) {
+            const reparsed = parseCanonicalMoney({
+              rawAmount: company.raw_arr_text,
+              rawCurrency: targetCcy,
+              numberFormat: input.numberFormat,
+              alreadyMinorUnits: company.arr_is_minor_units,
+            });
+            if (!reparsed.ok || reparsed.minorUnits === undefined) {
+              moneyError = {
+                reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+                message: `${input.source}: company "${companyLabel}" (arr): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`,
+                amount: company.raw_arr_text,
+              };
+            } else {
+              resolvedArrCents = reparsed.minorUnits;
             }
-            if (!moneyError && company.raw_annual_revenue_text !== null) {
-              const reparsed = parseCanonicalMoney({
-                rawAmount: company.raw_annual_revenue_text,
-                rawCurrency: targetCcy,
-                numberFormat: input.numberFormat,
-              });
-              if (!reparsed.ok || reparsed.minorUnits === undefined) {
-                moneyError = {
-                  reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
-                  message: `${input.source}: company "${companyLabel}" (annual_revenue): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`,
-                  amount: company.raw_annual_revenue_text,
-                };
-              } else {
-                nextCustomFields.annual_revenue_cents = reparsed.minorUnits;
-              }
+          } else if (company.arr_deferred_error) {
+            moneyError = {
+              reason: company.arr_deferred_error.reason,
+              message: company.arr_deferred_error.message,
+              amount: company.arr_deferred_error.amount ?? company.arr_deferred_error.rawAmount,
+            };
+          }
+
+          if (!moneyError && company.raw_annual_revenue_text !== null) {
+            const reparsed = parseCanonicalMoney({
+              rawAmount: company.raw_annual_revenue_text,
+              rawCurrency: targetCcy,
+              numberFormat: input.numberFormat,
+            });
+            if (!reparsed.ok || reparsed.minorUnits === undefined) {
+              moneyError = {
+                reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+                message: `${input.source}: company "${companyLabel}" (annual_revenue): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`,
+                amount: company.raw_annual_revenue_text,
+              };
+            } else {
+              nextCustomFields.annual_revenue_cents = reparsed.minorUnits;
             }
-            if (!moneyError && company.raw_estimated_arr_text !== null) {
-              const reparsed = parseCanonicalMoney({
-                rawAmount: company.raw_estimated_arr_text,
-                rawCurrency: targetCcy,
-                numberFormat: input.numberFormat,
-              });
-              if (!reparsed.ok || reparsed.minorUnits === undefined) {
-                moneyError = {
-                  reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
-                  message: `${input.source}: company "${companyLabel}" (estimated_arr): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`,
-                  amount: company.raw_estimated_arr_text,
-                };
-              } else {
-                nextCustomFields.estimated_arr_cents = reparsed.minorUnits;
-              }
+          } else if (!moneyError && company.annual_revenue_deferred_error) {
+            moneyError = {
+              reason: company.annual_revenue_deferred_error.reason,
+              message: company.annual_revenue_deferred_error.message,
+              amount: company.annual_revenue_deferred_error.amount ?? company.annual_revenue_deferred_error.rawAmount,
+            };
+          }
+
+          if (!moneyError && company.raw_estimated_arr_text !== null) {
+            const reparsed = parseCanonicalMoney({
+              rawAmount: company.raw_estimated_arr_text,
+              rawCurrency: targetCcy,
+              numberFormat: input.numberFormat,
+            });
+            if (!reparsed.ok || reparsed.minorUnits === undefined) {
+              moneyError = {
+                reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+                message: `${input.source}: company "${companyLabel}" (estimated_arr): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`,
+                amount: company.raw_estimated_arr_text,
+              };
+            } else {
+              nextCustomFields.estimated_arr_cents = reparsed.minorUnits;
             }
+          } else if (!moneyError && company.estimated_arr_deferred_error) {
+            moneyError = {
+              reason: company.estimated_arr_deferred_error.reason,
+              message: company.estimated_arr_deferred_error.message,
+              amount: company.estimated_arr_deferred_error.amount ?? company.estimated_arr_deferred_error.rawAmount,
+            };
           }
 
           if (moneyError) {
@@ -1402,7 +1420,7 @@ export class CrmPhase4Repository {
               incoming_name: companyLabel,
               incoming_domain: company.domain_norm ?? existing.domain_norm ?? undefined,
               incoming_external_id: company.ext_id,
-              incoming_currency: existing.currency,
+              incoming_currency: targetCcy,
               incoming_amount: moneyError.amount,
               message: moneyError.message,
               matched_ids: [existing.id],
@@ -1424,25 +1442,104 @@ export class CrmPhase4Repository {
 
         const validCoInserts: PreparedCompany[] = [];
         for (const c of coInserts) {
-          const deferredErr = c.arr_deferred_error ?? c.annual_revenue_deferred_error ?? c.estimated_arr_deferred_error;
-          if (deferredErr) {
-            warnings.push(deferredErr.message);
+          const companyLabel = c.name ?? c.domain_norm ?? c.ext_id ?? 'unknown';
+          const targetCcy = c.currency ?? undefined;
+          let resolvedArrCents = c.arr_cents;
+          const nextCustomFields = { ...c.custom_fields };
+          let moneyError: { reason: 'currency_conflict' | 'invalid_amount'; message: string; amount?: string } | null = null;
+
+          if (c.has_arr && c.raw_arr_text !== null) {
+            const reparsed = parseCanonicalMoney({
+              rawAmount: c.raw_arr_text,
+              rawCurrency: targetCcy,
+              numberFormat: input.numberFormat,
+              alreadyMinorUnits: c.arr_is_minor_units,
+            });
+            if (!reparsed.ok || reparsed.minorUnits === undefined) {
+              moneyError = {
+                reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+                message: `${input.source}: company "${companyLabel}" (arr): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`,
+                amount: c.raw_arr_text,
+              };
+            } else {
+              resolvedArrCents = reparsed.minorUnits;
+            }
+          } else if (c.arr_deferred_error) {
+            moneyError = {
+              reason: c.arr_deferred_error.reason,
+              message: c.arr_deferred_error.message,
+              amount: c.arr_deferred_error.amount ?? c.arr_deferred_error.rawAmount,
+            };
+          }
+
+          if (!moneyError && c.raw_annual_revenue_text !== null) {
+            const reparsed = parseCanonicalMoney({
+              rawAmount: c.raw_annual_revenue_text,
+              rawCurrency: targetCcy,
+              numberFormat: input.numberFormat,
+            });
+            if (!reparsed.ok || reparsed.minorUnits === undefined) {
+              moneyError = {
+                reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+                message: `${input.source}: company "${companyLabel}" (annual_revenue): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`,
+                amount: c.raw_annual_revenue_text,
+              };
+            } else {
+              nextCustomFields.annual_revenue_cents = reparsed.minorUnits;
+            }
+          } else if (!moneyError && c.annual_revenue_deferred_error) {
+            moneyError = {
+              reason: c.annual_revenue_deferred_error.reason,
+              message: c.annual_revenue_deferred_error.message,
+              amount: c.annual_revenue_deferred_error.amount ?? c.annual_revenue_deferred_error.rawAmount,
+            };
+          }
+
+          if (!moneyError && c.raw_estimated_arr_text !== null) {
+            const reparsed = parseCanonicalMoney({
+              rawAmount: c.raw_estimated_arr_text,
+              rawCurrency: targetCcy,
+              numberFormat: input.numberFormat,
+            });
+            if (!reparsed.ok || reparsed.minorUnits === undefined) {
+              moneyError = {
+                reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+                message: `${input.source}: company "${companyLabel}" (estimated_arr): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`,
+                amount: c.raw_estimated_arr_text,
+              };
+            } else {
+              nextCustomFields.estimated_arr_cents = reparsed.minorUnits;
+            }
+          } else if (!moneyError && c.estimated_arr_deferred_error) {
+            moneyError = {
+              reason: c.estimated_arr_deferred_error.reason,
+              message: c.estimated_arr_deferred_error.message,
+              amount: c.estimated_arr_deferred_error.amount ?? c.estimated_arr_deferred_error.rawAmount,
+            };
+          }
+
+          if (moneyError) {
+            warnings.push(moneyError.message);
             conflicts.push({
               object: 'company',
-              reason: deferredErr.reason,
+              reason: moneyError.reason,
               incoming_name: c.name ?? undefined,
               incoming_domain: c.domain_norm ?? undefined,
               incoming_external_id: c.ext_id,
               incoming_currency: c.currency ?? 'USD',
-              incoming_amount: deferredErr.amount ?? deferredErr.rawAmount,
-              message: deferredErr.message,
+              incoming_amount: moneyError.amount,
+              message: moneyError.message,
               matched_ids: [],
               existing_external_ids: [],
               action: 'skipped',
             });
             continue;
           }
-          validCoInserts.push(c);
+          validCoInserts.push({
+            ...c,
+            arr_cents: resolvedArrCents,
+            custom_fields: nextCustomFields,
+          });
         }
 
         companiesUpdated = coUpdates.length;
@@ -3188,10 +3285,11 @@ export class CrmPhase4Repository {
           }
 
           let nextAmountCents = deal.has_amount ? deal.amount_cents : null;
-          if (deal.has_amount && !deal.currency_explicit && deal.raw_amount_text !== null) {
+          if (deal.has_amount && deal.raw_amount_text !== null) {
+            const targetCcy = deal.has_currency && deal.currency ? deal.currency : existing.currency;
             const reparsed = parseCanonicalMoney({
               rawAmount: deal.raw_amount_text,
-              rawCurrency: existing.currency,
+              rawCurrency: targetCcy,
               numberFormat: input.numberFormat,
               alreadyMinorUnits: deal.amount_is_minor_units,
             });
@@ -3203,7 +3301,7 @@ export class CrmPhase4Repository {
                 reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
                 incoming_title: deal.title,
                 incoming_external_id: deal.ext_id,
-                incoming_currency: existing.currency,
+                incoming_currency: targetCcy,
                 incoming_amount: deal.raw_amount_text,
                 company_id: deal.company_id,
                 message: msg,
@@ -3214,6 +3312,23 @@ export class CrmPhase4Repository {
               continue;
             }
             nextAmountCents = reparsed.minorUnits;
+          } else if (deal.amount_deferred_error) {
+            const err = deal.amount_deferred_error;
+            warnings.push(err.message);
+            conflicts.push({
+              object: 'deal',
+              reason: err.reason,
+              incoming_title: deal.title,
+              incoming_external_id: deal.ext_id,
+              incoming_currency: deal.currency ?? existing.currency,
+              incoming_amount: err.rawAmount ?? err.amount,
+              company_id: deal.company_id,
+              message: err.message,
+              matched_ids: [existing.id],
+              existing_external_ids: collectExternalIds(existing.external_refs, existing.ext_id),
+              action: 'skipped',
+            });
+            continue;
           }
 
           if (deal.has_stage) {
@@ -3332,7 +3447,35 @@ export class CrmPhase4Repository {
           probabilityBps: number;
         }> = [];
         for (const deal of dealsToInsert) {
-          if (deal.amount_deferred_error) {
+          let reconciledAmountCents = deal.has_amount ? deal.amount_cents : 0;
+          if (deal.has_amount && deal.raw_amount_text !== null) {
+            const targetCcy = deal.has_currency && deal.currency ? deal.currency : undefined;
+            const reparsed = parseCanonicalMoney({
+              rawAmount: deal.raw_amount_text,
+              rawCurrency: targetCcy,
+              numberFormat: input.numberFormat,
+              alreadyMinorUnits: deal.amount_is_minor_units,
+            });
+            if (!reparsed.ok || reparsed.minorUnits === undefined) {
+              const msg = `${input.source}: deal "${deal.title}" (amount): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`;
+              warnings.push(msg);
+              conflicts.push({
+                object: 'deal',
+                reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+                incoming_title: deal.title,
+                incoming_external_id: deal.ext_id,
+                incoming_currency: targetCcy ?? 'USD',
+                incoming_amount: deal.raw_amount_text,
+                company_id: deal.company_id,
+                message: msg,
+                matched_ids: [],
+                existing_external_ids: [],
+                action: 'skipped',
+              });
+              continue;
+            }
+            reconciledAmountCents = reparsed.minorUnits;
+          } else if (deal.amount_deferred_error) {
             const err = deal.amount_deferred_error;
             warnings.push(err.message);
             conflicts.push({
@@ -3384,7 +3527,7 @@ export class CrmPhase4Repository {
             deal.source_stage,
           );
           const insertProbabilityBps = deal.has_probability ? deal.probability_bps! : resolved.probabilityBps;
-          const insertAmountCents = deal.has_amount ? deal.amount_cents! : 0;
+          const insertAmountCents = deal.has_amount ? (reconciledAmountCents ?? 0) : 0;
           const insertCurrency = deal.has_currency ? deal.currency! : 'USD';
           const insertForecastCategory = deriveCanonicalForecastCategory(resolved.status, insertProbabilityBps);
 

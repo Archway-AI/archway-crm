@@ -6,6 +6,7 @@ import {
   extractAllEmails,
   extractContactEmailIdentitiesFromRow,
   formatCanonicalMoney,
+  getCsvRowMoneyMeta,
   minorUnitsToMajorString,
   parseCsvRecords,
   parseIncumbentCrmExport,
@@ -271,4 +272,89 @@ test('P0-2: multi-column email identity extraction covers HubSpot Additional ema
   assert.deepEqual(generic.rows[0]?.custom_fields?.secondary_emails, ['w@example.com', 'b@example.com', 'c@example.com']);
   assert.equal(generic.rows[0]?.custom_fields?.additional_email_addresses, undefined);
   assert.equal(generic.rows[0]?.consent_state, 'withdrawn');
+});
+
+test('R6 regression #1: compact money formatter cache is order-independent between USD (1 frac) and JPY (0 frac)', async () => {
+  const usdFirst = await import('../dist/index.js?compact_order=usd_first');
+  const jpyFirst = await import('../dist/index.js?compact_order=jpy_first');
+
+  const usdA1 = usdFirst.formatCanonicalMoney(150_000, 'USD', { compact: true, symbol: false, includeCode: true });
+  const jpyA1 = usdFirst.formatCanonicalMoney(1_500, 'JPY', { compact: true, symbol: false, includeCode: true });
+  const jpyA2 = usdFirst.formatCanonicalMoney(1_500, 'JPY', { compact: true, winAnsiSafe: true });
+  const usdA2 = usdFirst.formatCanonicalMoney(150_000, 'USD', { compact: true, winAnsiSafe: true });
+
+  const jpyB1 = jpyFirst.formatCanonicalMoney(1_500, 'JPY', { compact: true, symbol: false, includeCode: true });
+  const usdB1 = jpyFirst.formatCanonicalMoney(150_000, 'USD', { compact: true, symbol: false, includeCode: true });
+  const jpyB2 = jpyFirst.formatCanonicalMoney(1_500, 'JPY', { compact: true, winAnsiSafe: true });
+  const usdB2 = jpyFirst.formatCanonicalMoney(150_000, 'USD', { compact: true, winAnsiSafe: true });
+
+  assert.equal(usdA1, 'USD 1.5K');
+  assert.equal(usdB1, 'USD 1.5K');
+  assert.equal(jpyA1, 'JPY 2K');
+  assert.equal(jpyB1, 'JPY 2K');
+  assert.equal(usdA2, '$1.5K');
+  assert.equal(usdB2, '$1.5K');
+  assert.equal(jpyA2, '¥2K');
+  assert.equal(jpyB2, '¥2K');
+});
+
+test('R6 regression #2: formatCanonicalMoney keeps exact BigInt precision without IEEE-754 float drift', () => {
+  assert.equal(formatCanonicalMoney(9007199254740991n, 'KWD'), 'KWD 9,007,199,254,740.991');
+  assert.equal(formatCanonicalMoney(-9007199254740991n, 'KWD'), '-KWD 9,007,199,254,740.991');
+  assert.equal(formatCanonicalMoney(9007199254740993n, 'KWD'), 'KWD 9,007,199,254,740.993');
+  assert.equal(formatCanonicalMoney(9007199254740991n, 'CAD'), 'CA$90,071,992,547,409.91');
+  assert.equal(formatCanonicalMoney(9007199254740991n, 'CAD', { includeCode: true }), 'CA$90,071,992,547,409.91 CAD');
+  assert.equal(formatCanonicalMoney(-9007199254740991n, 'CAD'), '-CA$90,071,992,547,409.91');
+  assert.equal(formatCanonicalMoney(9007199254740993n, 'CHF'), 'CHF 90,071,992,547,409.93');
+});
+
+test('R6 regression #4: parseCsvRecords attaches non-enumerable raw money metadata and defers unqualified 3-decimal precision', () => {
+  const dealCsv = parseCsvRecords(
+    'external_id,title,amount\nd_jpy,Tokyo Deal,10000\nd_kwd,Kuwait Deal,1.250',
+    'deal',
+  );
+  assert.equal(dealCsv.errors.length, 0);
+  assert.deepEqual(Object.keys(dealCsv.rows[0] ?? {}), ['external_id', 'title', 'amount_cents']);
+  assert.equal(JSON.stringify(dealCsv.rows[0]), '{"external_id":"d_jpy","title":"Tokyo Deal","amount_cents":1000000}');
+  const jpyMeta = getCsvRowMoneyMeta(dealCsv.rows[0]);
+  assert.equal(jpyMeta?.currencyExplicit, false);
+  assert.equal(jpyMeta?.fields['top:amount_cents']?.rawText, '10000');
+
+  const kwdMeta = getCsvRowMoneyMeta(dealCsv.rows[1]);
+  assert.equal(kwdMeta?.currencyExplicit, false);
+  assert.equal(kwdMeta?.fields['top:amount_cents']?.rawText, '1.250');
+  assert.equal(kwdMeta?.fields['top:amount_cents']?.deferredError?.code, 'AMBIGUOUS_NUMBER_FORMAT');
+});
+
+test('R6 regression #8: parseCsvRecords respects explicit columnMap overrides on recognized email columns', () => {
+  // 1. Explicit columnMap promoting Work Email (or Personal Email) to primary_email_norm takes precedence over Email
+  const promotedWork = parseCsvRecords(
+    'Email,Work Email,Additional email addresses\ndefault@example.com,work@example.com,extra@example.com',
+    'person',
+    { 'Work Email': 'primary_email_norm' },
+  );
+  assert.equal(promotedWork.errors.length, 0);
+  assert.equal(promotedWork.rows[0]?.primary_email_norm, 'work@example.com');
+  assert.deepEqual(promotedWork.rows[0]?.emails_json, ['work@example.com', 'default@example.com', 'extra@example.com']);
+  assert.deepEqual(promotedWork.rows[0]?.custom_fields?.secondary_emails, ['default@example.com', 'extra@example.com']);
+
+  const promotedPersonal = parseCsvRecords(
+    'Email,Personal Email\ndefault@example.com,personal@example.com',
+    'person',
+    { 'Personal Email': 'primary_email_norm' },
+  );
+  assert.equal(promotedPersonal.rows[0]?.primary_email_norm, 'personal@example.com');
+  assert.deepEqual(promotedPersonal.rows[0]?.emails_json, ['personal@example.com', 'default@example.com']);
+
+  // 2. Explicit columnMap targeting custom_fields.legacy_email writes there while still collecting default email columns
+  const customMapped = parseCsvRecords(
+    'Email,Work Email,Additional email addresses\na@example.com,legacy@example.com,b@example.com',
+    'person',
+    { 'Work Email': 'custom_fields.legacy_email' },
+  );
+  assert.equal(customMapped.errors.length, 0);
+  assert.equal(customMapped.rows[0]?.primary_email_norm, 'a@example.com');
+  assert.equal(customMapped.rows[0]?.custom_fields?.legacy_email, 'legacy@example.com');
+  assert.deepEqual(customMapped.rows[0]?.emails_json, ['a@example.com', 'b@example.com']);
+  assert.deepEqual(customMapped.rows[0]?.custom_fields?.secondary_emails, ['b@example.com']);
 });

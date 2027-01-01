@@ -731,19 +731,52 @@ const SYMBOL_CURRENCIES_WINANSI: Readonly<Record<string, string>> = {
 };
 
 const COMPACT_NUMBER_CACHE = new Map<string, Intl.NumberFormat>();
+const CURRENCY_AFFIX_CACHE = new Map<string, { prefix: string; suffix: string }>();
 
 function getCompactFormatter(currency: string | null, useSymbol: boolean): Intl.NumberFormat {
-  const key = `${useSymbol && currency ? currency : 'DEC'}`;
+  const maxFracDigits = currency && getCurrencyMinorUnitExponent(currency) === 0 ? 0 : 1;
+  const key = useSymbol && currency ? `SYM:${currency}:${maxFracDigits}` : `DEC:${maxFracDigits}`;
   let fmt = COMPACT_NUMBER_CACHE.get(key);
   if (!fmt) {
     fmt = new Intl.NumberFormat('en-US', {
       ...(useSymbol && currency ? { style: 'currency', currency } : { style: 'decimal' }),
       notation: 'compact',
-      maximumFractionDigits: currency && getCurrencyMinorUnitExponent(currency) === 0 ? 0 : 1,
+      maximumFractionDigits: maxFracDigits,
     });
     COMPACT_NUMBER_CACHE.set(key, fmt);
   }
   return fmt;
+}
+
+function getCurrencyAffixes(currency: string): { prefix: string; suffix: string } {
+  let cached = CURRENCY_AFFIX_CACHE.get(currency);
+  if (!cached) {
+    const parts = new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency,
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 0,
+    }).formatToParts(0);
+    let prefix = '';
+    let suffix = '';
+    let seenInteger = false;
+    for (const part of parts) {
+      if (part.type === 'integer' || part.type === 'group' || part.type === 'decimal' || part.type === 'fraction') {
+        seenInteger = true;
+        continue;
+      }
+      if (part.type === 'minusSign' || part.type === 'plusSign') continue;
+      const val = part.value.replace(/\u00a0/g, ' ');
+      if (!seenInteger) {
+        prefix += val;
+      } else {
+        suffix += val;
+      }
+    }
+    cached = { prefix: prefix || `${currency} `, suffix };
+    CURRENCY_AFFIX_CACHE.set(currency, cached);
+  }
+  return cached;
 }
 
 function toExactMinorBigInt(minorUnits: number | bigint): bigint | null {
@@ -871,24 +904,13 @@ export function formatCanonicalMoney(
     return includeCode ? `${base} ${code}` : base;
   }
 
-  // Resolve currency symbol via Intl for other ISO-4217 currencies (e.g. CAD -> CA$, AUD -> A$, KWD -> KWD )
-  if (abs <= MAX_SAFE_BIGINT) {
-    const major = Number(raw) / 10 ** exp;
-    const formatted = new Intl.NumberFormat('en-US', {
-      style: 'currency',
-      currency: code,
-      minimumFractionDigits: fractionDigits,
-      maximumFractionDigits: fractionDigits,
-    })
-      .format(major)
-      .replace(/\u00a0/g, ' ');
-    if (includeCode && !formatted.includes(code)) {
-      return `${formatted} ${code}`;
-    }
-    return formatted;
+  // Resolve currency prefix/suffix via Intl without ever converting BigInt into IEEE-754 floats.
+  const affixes = getCurrencyAffixes(code);
+  const formatted = `${sign}${affixes.prefix}${numericPart}${affixes.suffix}`;
+  if (includeCode && !formatted.includes(code)) {
+    return `${formatted} ${code}`;
   }
-
-  return `${sign}${code} ${numericPart}`;
+  return formatted;
 }
 
 /**

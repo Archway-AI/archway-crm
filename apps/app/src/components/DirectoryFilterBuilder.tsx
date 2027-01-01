@@ -149,12 +149,14 @@ export function DirectoryFilterBuilder({
   ruleSet,
   sampleRows,
   recordLabel,
+  currency,
   onChange,
 }: {
   fields: FilterField[];
   ruleSet: FilterRuleSet;
   sampleRows: Array<Record<string, unknown>> | null;
   recordLabel: string;
+  currency?: string;
   onChange: (next: FilterRuleSet) => void;
 }) {
   const [drafts, setDrafts] = useState<Array<Draft | NestedRule>>(() =>
@@ -166,9 +168,9 @@ export function DirectoryFilterBuilder({
       const options = fields.find(field => field.key === rule.field)?.options;
       if (options && !options.includes(rule.values[0] ?? '')) return false;
     }
-    return ruleToNode(rule, fields) !== null;
+    return ruleToNode(rule, fields, currency) !== null;
   });
-  const ast = complete ? buildFilterAstFromRules({ combinator, rules }, fields) : null;
+  const ast = complete ? buildFilterAstFromRules({ combinator, rules }, fields, currency) : null;
   const matching = complete && sampleRows ? sampleRows.filter(row => evaluateRecordAgainstAst(row, ast)).length : null;
   const first = fields[0];
   const firstOperator = first ? operatorsForType(first.type)[0] : undefined;

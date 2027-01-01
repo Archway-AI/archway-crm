@@ -45,7 +45,7 @@ const STANDARD_TABS: Array<{ slug: string; label: string; singular: string }> = 
   { slug: 'deal', label: 'Deal', singular: 'Deal' },
 ];
 
-const CURRENCY_OPTIONS = ['USD', 'EUR', 'GBP', 'CAD', 'AUD'];
+const CURRENCY_OPTIONS = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY', 'CHF', 'KWD'];
 const LIFECYCLE_OPTIONS = ['prospect', 'lead', 'opportunity', 'customer', 'partner'];
 
 const CURRENCY_SELECT_OPTIONS: readonly CrmSelectOption[] = CURRENCY_OPTIONS.map((ccy) => ({
@@ -495,12 +495,12 @@ export function CreateRecordDialog({
         setError('Enter a company name.');
         return;
       }
-      const revenue = companyArr.trim() ? parseMoneyToCents(companyArr) : null;
+      const revenue = companyArr.trim() ? parseMoneyToCents(companyArr, companyCurrency) : null;
       if (revenue && !revenue.ok) {
         setError(revenue.error);
         return;
       }
-      const parsedCustom = parseCustomFieldValues(editableCustomFields, customValues);
+      const parsedCustom = parseCustomFieldValues(editableCustomFields, customValues, { currency: companyCurrency });
       if (!parsedCustom.ok) {
         setError(parsedCustom.error);
         return;
@@ -521,12 +521,12 @@ export function CreateRecordDialog({
         return;
       }
       const chosenStage = activeStageOptions.find((s) => s.slug === dealStage) ?? activeStageOptions[0];
-      const amount = parseMoneyToCents(dealAmount.trim() || '0');
+      const amount = parseMoneyToCents(dealAmount.trim() || '0', dealCurrency);
       if (!amount.ok) {
         setError(amount.error);
         return;
       }
-      const parsedCustom = parseCustomFieldValues(editableCustomFields, customValues);
+      const parsedCustom = parseCustomFieldValues(editableCustomFields, customValues, { currency: dealCurrency });
       if (!parsedCustom.ok) {
         setError(parsedCustom.error);
         return;

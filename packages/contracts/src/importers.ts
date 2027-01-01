@@ -1025,7 +1025,7 @@ export interface ContactEmailIdentitiesResult {
  */
 export function extractContactEmailIdentitiesFromRow(
   row: Record<string, unknown>,
-  rawEntries?: ReadonlyArray<{ normalizedHeader: string; targetField?: string; value: unknown }>,
+  rawEntries?: ReadonlyArray<{ normalizedHeader: string; targetField?: string; value: unknown; explicitPrimary?: boolean }>,
 ): ContactEmailIdentitiesResult {
   const ordered: string[] = [];
   const seen = new Set<string>();
@@ -1040,10 +1040,15 @@ export function extractContactEmailIdentitiesFromRow(
 
   // Group rawEntries by normalizedHeader so duplicate headers (e.g. two Email columns) are both preserved.
   const rawByHeader = new Map<string, unknown[]>();
+  const explicitPrimaryOverrideTargets: unknown[] = [];
   const explicitPrimaryTargets: unknown[] = [];
   const explicitSecondaryTargets: unknown[] = [];
   if (rawEntries) {
     for (const entry of rawEntries) {
+      if (entry.explicitPrimary) {
+        explicitPrimaryOverrideTargets.push(entry.value);
+        continue;
+      }
       const list = rawByHeader.get(entry.normalizedHeader) ?? [];
       list.push(entry.value);
       rawByHeader.set(entry.normalizedHeader, list);
@@ -1054,6 +1059,8 @@ export function extractContactEmailIdentitiesFromRow(
       }
     }
   }
+
+  for (const v of explicitPrimaryOverrideTargets) pushFrom(v);
 
   for (const key of PRIMARY_EMAIL_COLUMN_KEYS) {
     const rawVals = rawByHeader.get(key);

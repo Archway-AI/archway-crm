@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Pool } from 'pg';
 import { convertMinorUnitsWithFxMicros, formatCanonicalMoney } from '@archwayai/crm-contracts';
+import { deriveCanonicalForecastCategory } from './deal-stage.js';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
@@ -490,16 +491,7 @@ export class CrmRevenueRepository {
         totals.closed_won_cents += amt;
         rep.closed_won_cents += amt;
       } else {
-        const cat =
-          deal.forecast_category === 'omitted' ||
-          deal.forecast_category === 'commit' ||
-          deal.forecast_category === 'best_case'
-            ? deal.forecast_category
-            : probBps >= 7500
-              ? 'commit'
-              : probBps >= 5000
-                ? 'best_case'
-                : 'pipeline';
+        const cat = deriveCanonicalForecastCategory('open', probBps, deal.forecast_category);
         if (cat === 'omitted') {
           totals.omitted_cents += amt;
         } else if (cat === 'commit') {

@@ -764,7 +764,21 @@ export async function repairDealIntegrity(
         ...orphanTargets.map((d) => d.deal_id),
         ...statusTargets.map((s) => s.deal_id),
       ]);
-      const remaining = forecastTargets.filter((f) => !alreadyRepairedIds.has(f.deal_id));
+      const repairedProbByDealId = new Map(
+        probTargets.map((m) => [m.deal_id, m.expected_stage_probability_bps]),
+      );
+      const remaining = forecastTargets
+        .filter((f) => !alreadyRepairedIds.has(f.deal_id))
+        .map((f) => {
+          const postRepairProb = repairedProbByDealId.get(f.deal_id);
+          const effectiveStatus: 'open' | 'won' | 'lost' =
+            f.status === 'won' || f.status === 'lost' ? f.status : 'open';
+          const resolvedForecast =
+            postRepairProb !== undefined
+              ? deriveCanonicalForecastCategory(effectiveStatus, postRepairProb)
+              : f.expected_forecast_category;
+          return { ...f, expected_forecast_category: resolvedForecast };
+        });
       if (remaining.length > 0) {
         const ids = remaining.map((f) => f.deal_id);
         const forecasts = remaining.map((f) => f.expected_forecast_category);
