@@ -77,7 +77,7 @@ export function customUnitCents(price: string) {
 export function CpqQuoteBuilder({
   dealId,
   dealTitle,
-  defaultCurrency = 'USD',
+  defaultCurrency = '',
   nextVersionNum,
   onCreated,
   onCheckQuotes,
@@ -104,9 +104,9 @@ export function CpqQuoteBuilder({
       key: 'line-1',
       mode: 'custom',
       sku: '',
-      name: 'Annual Platform Subscription',
+      name: '',
       quantity: 1,
-      unitDollars: '12000',
+      unitDollars: '',
       extraDiscountPct: '0',
       billingInterval: 'one_time',
     },
@@ -133,25 +133,6 @@ export function CpqQuoteBuilder({
       setPriceBooks(loadedBooks);
       const defaultBook = loadedBooks.find((b) => b.is_default);
       if (defaultBook) setPriceBookSlug(defaultBook.slug);
-      if (loadedProducts.length > 0) {
-        const first = loadedProducts[0]!;
-        setLines((cur) =>
-          cur.length === 1 && cur[0]?.name === 'Annual Platform Subscription' && cur[0]?.mode === 'custom'
-            ? [
-                {
-                  key: 'line-1',
-                  mode: 'catalog',
-                  sku: first.sku,
-                  name: first.name,
-                  quantity: 10,
-                  unitDollars: String((first.default_unit_price_cents / 100).toFixed(2)),
-                  extraDiscountPct: '0',
-                  billingInterval: first.billing_interval ?? 'one_time',
-                },
-              ]
-            : cur,
-        );
-      }
     });
     return () => {
       cancelled = true;
@@ -486,6 +467,9 @@ export function CpqQuoteBuilder({
               align="right"
               style={{ width: '100%' }}
             />
+            {!defaultCurrency && currency === 'USD' && (
+              <p className="crm-help">Deal currency unavailable. This draft defaults to USD. Check the currency before saving.</p>
+            )}
           </div>
         </div>
       </div>
@@ -660,7 +644,7 @@ export function CpqQuoteBuilder({
         </strong></div>
           </section>
           <section className="crm-card"><strong>Approval</strong>
-            <p className="crm-help">Saving updates the deal amount and currency. It sends no email. Earlier links still show their original quote until they expire.</p>
+            <p className="crm-help">Saving updates the deal amount and currency. It sends no email. Earlier links still show their original quote until they expire or are revoked.</p>
             <p className="crm-help">Save draft does not send the quote for approval. Review this version in Quotes when it’s ready.</p>
           </section>
           <section className="crm-card"><strong><Link href="/catalog" title="Prices and exchange rates">Volume prices</Link></strong>

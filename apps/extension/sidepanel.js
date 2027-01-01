@@ -405,7 +405,11 @@ async function handleQuickClip() {
     setBanner($('sp-clip-status'), outcome.complete ? 'is-success' : 'is-warn', outcome.title, outcome.detail);
   } catch (err) {
     const detail = err instanceof ArchwayApiError ? err.message : (err?.message || 'Clip failed');
-    setBanner($('sp-clip-status'), 'is-error', 'Quick clip failed', detail);
+    if (err?.saveUnconfirmed) {
+      setBanner($('sp-clip-status'), 'is-warn', 'Save is unconfirmed.', detail);
+    } else {
+      setBanner($('sp-clip-status'), 'is-error', 'Quick clip failed', detail);
+    }
   } finally {
     btn.disabled = false;
     btn.textContent = 'Clip contact';

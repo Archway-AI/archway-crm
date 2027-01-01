@@ -3,7 +3,8 @@
 import { Initials } from './Initials';
 import { Notice } from './Notice';
 import { Disclosure } from '@archwayai/ui/ui';
-import { BuyerLinkAccess } from './BuyerLinkAccess';
+import { BuyerLinkAccess, BuyerRoomAction, IssuedLinkDetails } from './BuyerLinkAccess';
+import { formatQuoteCents, quoteCurrencyCode } from '@/lib/quote-display';
 
 import { EmailRetry } from './EmailRetry';
 
@@ -1183,14 +1184,7 @@ export function Record360View({
                Book a time
             </button>}
             {(slug === 'company' || slug === 'deal') && (
-              <button
-                type="button"
-                className="crm-menu-item"
-                disabled={mintingPortal}
-                onClick={() => void handleMintAbmRoom()}
-              >
-                 Share buyer room
-              </button>
+              <BuyerRoomAction slug={slug} placement="menu" disabled={mintingPortal} onClick={() => void handleMintAbmRoom()} />
             )}
             {slug === 'deal' && Boolean(record.is_rotting) && (
               <StaleDealRescueButton
@@ -1283,7 +1277,7 @@ export function Record360View({
           <div><span className="font-medium">{title}</span><p className="crm-help">{[
             related.company?.name,
             sharedQuote && 'Quote ' + String(sharedQuote.version_num),
-            sharedQuote?.total_cents != null && formatCurrencyCents(Number(sharedQuote.total_cents), String(sharedQuote.currency ?? '')),
+            sharedQuote?.total_cents != null && formatQuoteCents(sharedQuote.total_cents, sharedQuote.currency),
           ].filter(Boolean).join(' · ')}</p></div>
           {!sharedPortal.quoteId && (slug === 'company' || slug === 'deal') && <div className="crm-form-field">
             <span className="crm-form-label">Link to</span>
@@ -1292,10 +1286,14 @@ export function Record360View({
           </div>}
           {!showIssuedLink ? <>
             <p>The previous link stays active. Create a new link to share it.</p>
-            <Button variant="secondary" disabled={mintingPortal} onClick={() => linkKind === 'room' ? void handleMintAbmRoom() :
-              void handleMintPortalLink({kind:'booking_link', label:`Booking link for ${title}`, targetObjectSlug:slug, targetRecordId:recordId})}>
-              {linkKind === 'room' ? 'Create buyer room' : 'Create booking link'}
-            </Button>
+            {linkKind === 'room' ? (
+              <BuyerRoomAction slug={slug} placement="panel" disabled={mintingPortal} onClick={() => void handleMintAbmRoom()} />
+            ) : (
+              <Button variant="secondary" disabled={mintingPortal} onClick={() =>
+                void handleMintPortalLink({kind:'booking_link', label:`Booking link for ${title}`, targetObjectSlug:slug, targetRecordId:recordId})}>
+                Create booking link
+              </Button>
+            )}
             {crudNotice && <p role="alert">{crudNotice}</p>}
           </> : <>
           <label className="crm-form-field">
@@ -1303,19 +1301,7 @@ export function Record360View({
             <input className="crm-input" value={sharedPortal.url} readOnly onFocus={event => event.currentTarget.select()}/>
           </label>
           {sharedPortal.copyFailed && <p role="alert">Could not copy the link. Select the address to copy it manually.</p>}
-          {sharedPortal.quoteId ? <dl className="crm-plain-facts">
-            <dt>Expires</dt><dd>{sharedPortal.expires && Number.isFinite(Date.parse(sharedPortal.expires)) ? formatShortDate(sharedPortal.expires) : 'Not known'}</dd>
-            <dt>Access</dt><dd>Anyone with the link</dd>
-          </dl> : <label className="crm-form-field"><span className="crm-form-label">Good until</span>
-            <input className="crm-input" readOnly value={sharedPortal.expires && Number.isFinite(Date.parse(sharedPortal.expires)) ? formatShortDate(sharedPortal.expires) : 'Not known'} />
-          </label>}
-          <Notice title={sharedPortal.quoteId ? sharedPortal.label.replace('Buyer link for', 'This link opens') + '.' : 'Anyone with the link can open it.'} />
-          <div>
-            {sharedPortal.quoteId && <h3 className="font-medium">Share access</h3>}
-            {sharedPortal.quote && <div className="crm-help"><BuyerLinkAccess expires={sharedPortal.expires}/></div>}
-            <p className="crm-help">Closing this panel leaves the link active.</p>
-          </div>
-          {sharedPortal.quoteId && <p className="crm-help">Check the version and recipient before sharing.</p>}
+          <IssuedLinkDetails portal={sharedPortal} />
           {!sharedPortal.quoteId && <a href={sharedPortal.url} target="_blank" rel="noreferrer" className="crm-btn">Open as buyer</a>}
           {!sharedPortal.quoteId && (slug === 'company' || slug === 'deal') && <>
             <Button variant="secondary" disabled={mintingPortal} onClick={() => void handleMintPortalLink({
@@ -1338,11 +1324,11 @@ export function Record360View({
 
           {!buildingQuote && pendingQuote && (
             <div className="crm-quote-review" role="status">
-              {slug === 'company' ? <span className="crm-decision">Waiting for your decision</span>
-                : <span>Quote {String(pendingQuote.version_num)} waits for your approval.</span>}
+              {slug === 'company' ? <span className="crm-decision">Waiting for approval</span>
+                : <span>Quote {String(pendingQuote.version_num)} is waiting for approval.</span>}
               <div>
               {slug === 'company' && <div>Quote {String(pendingQuote.version_num)}{pendingQuote.total_cents != null &&
-                ', ' + formatCurrencyCents(Number(pendingQuote.total_cents), String(pendingQuote.currency ?? ''))}</div>}
+                ', ' + formatQuoteCents(pendingQuote.total_cents, pendingQuote.currency)}</div>}
               {pendingQuote.discount_bps != null && <span>{Number(pendingQuote.discount_bps)/100}% below list price. </span>}
               {typeof pendingQuote.requested_by_name === 'string' && pendingQuote.requested_at != null
                 ? <span>{pendingQuote.requested_by_name} asked {formatRelativeTime(String(pendingQuote.requested_at))}. </span>
@@ -1352,7 +1338,7 @@ export function Record360View({
                 Recipient · {typeof pendingQuote.recipient_email === 'string' && pendingQuote.recipient_email.trim()
                   ? quoteRecipient(related.people, pendingQuote.recipient_email) : 'Not known'}
                 <br/>{initialContext.source === 'preview' ? 'Sample data. No email will be sent.'
-                  : typeof pendingQuote.recipient_email === 'string' && pendingQuote.recipient_email.trim() ? 'Approval sends the quote by email.' : 'A recipient is required to send this quote.'}
+                  : typeof pendingQuote.recipient_email === 'string' && pendingQuote.recipient_email.trim() ? 'Approval can send the quote by email. Check the recipient first.' : 'A recipient is required to send this quote.'}
               </p>
               <Link className="crm-btn" href={`/today?reviewQuote=${encodeURIComponent(String(pendingQuote.id))}`}>
                 Review quote
@@ -1438,7 +1424,7 @@ export function Record360View({
               <CpqQuoteBuilder
                 dealId={recordId}
                 dealTitle={title}
-                defaultCurrency={String(record.currency ?? 'USD')}
+                defaultCurrency={String(record.currency ?? '')}
                 nextVersionNum={Math.max(0, ...quotes.map(quote => Number(quote.version_num) || 0)) + 1}
                 onCancel={() => setBuildingQuote(false)}
                 onCheckQuotes={async () => {
@@ -1486,7 +1472,7 @@ export function Record360View({
                       cell: quote => quote.expires_at ? formatShortDate(String(quote.expires_at)) : '—'},
                     {id: 'total', label: 'Total', width:'12%', phone: 'value', align: 'right',
                       cell: quote => quote.total_cents == null ? '—'
-                        : formatCurrencyCents(Number(quote.total_cents), String(quote.currency ?? 'USD'))},
+                        : formatQuoteCents(quote.total_cents, quote.currency)},
                   ]}
                   rowActions={quote => <>
                     <Button variant="secondary" onClick={() => setOpenedQuote(String(quote.id))}>Open</Button>
@@ -1511,7 +1497,7 @@ export function Record360View({
               {visibleQuotes.filter(q => String(q.id) === openedQuote).map(q => {
                     const items = Array.isArray(q.line_items) ? q.line_items : [];
 
-                    const quoteCurrency = String(q.currency ?? 'USD');
+                    const quoteCurrency = quoteCurrencyCode(q.currency);
                     const hasDiscounts = items.some(li => Number(li.discount_bps ?? 0) > 0);
                     return <SidePanel key={String(q.id)} title={'Quote ' + String(q.version_num)} onClose={() => setOpenedQuote('')}>
                       <p className="crm-help">{quoteStateLabel(String(q.status))} · Recipient {String(q.recipient_email || 'Not known')}</p>
@@ -1548,7 +1534,7 @@ export function Record360View({
                                     {String(li.quantity)}
                                   </td>
                                   <td className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                                    {li.unit_price_cents == null ? '—' : formatCurrencyCents(Number(li.unit_price_cents), quoteCurrency)}
+                                    {li.unit_price_cents == null ? '—' : formatQuoteCents(li.unit_price_cents, quoteCurrency)}
                                   </td>
                                   {hasDiscounts && (
                                     <td className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
@@ -1562,7 +1548,7 @@ export function Record360View({
                                     </td>
                                   )}
                                   <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                                    {li.line_total_cents == null ? '—' : formatCurrencyCents(Number(li.line_total_cents), quoteCurrency)}
+                                    {li.line_total_cents == null ? '—' : formatQuoteCents(li.line_total_cents, quoteCurrency)}
                                   </td>
                                 </tr>
                               );
@@ -1571,12 +1557,12 @@ export function Record360View({
                         </table>
                         <div className="crm-table-footer">
                           <span className="crm-num">
-                            {items.length} line {items.length === 1 ? 'item' : 'items'} · <span className="crm-mono">{quoteCurrency}</span>
+                            {items.length} line {items.length === 1 ? 'item' : 'items'} · <span className="crm-mono">{quoteCurrency || 'Currency unavailable'}</span>
                           </span>
                           <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: '0.5rem' }}>
                             <span>Quote total</span>
                             <strong className="crm-num" style={{ color: 'var(--ds-foreground)', fontSize: '0.8125rem' }}>
-                              {q.total_cents == null ? 'Total unavailable' : formatCurrencyCents(Number(q.total_cents), quoteCurrency)}
+                              {q.total_cents == null ? 'Total unavailable' : formatQuoteCents(q.total_cents, quoteCurrency)}
                             </strong>
                           </span>
                         </div>

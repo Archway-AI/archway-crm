@@ -27,7 +27,8 @@ import type {
   SignerInput,
   SignerRole,
 } from '@/lib/deal-room-helpers';
-import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
+import { formatHumanLabel, formatShortDate } from '@/lib/format';
+import { formatQuoteCents } from '@/lib/quote-display';
 
 interface Milestone extends MilestoneInput {
   id: string;
@@ -275,8 +276,7 @@ function ShareDealRoomSection({ dealTitle, quotes, contactEmail, contactName, ad
   const quote = toQuoteOptions(quotes).find(item=>item.id===selectedQuoteId);
   const summary = selected && <>
     <p className="crm-help">
-      {selected.version_num == null ? 'Version unknown' : 'Quote ' + selected.version_num} · {formatHumanLabel(String(selected.status ?? 'Not known'))} · {typeof selected.total_cents === 'number'
-        ? formatCurrencyCents(selected.total_cents, String(selected.currency ?? '')) : 'Amount not known'}
+      {selected.version_num == null ? 'Version unknown' : 'Quote ' + selected.version_num} · {formatHumanLabel(String(selected.status ?? 'Not known'))} · {formatQuoteCents(selected.total_cents, selected.currency)}
     </p>
     {(quote?.status === 'draft' || quote?.status === 'pending_approval') && <Notice warning title="Wait for approval before sharing. Anyone with the link may see this version now."/>}
   </>;
@@ -353,7 +353,7 @@ function ShareDealRoomSection({ dealTitle, quotes, contactEmail, contactName, ad
       <label className="crm-form-field">Hosted link<input className="crm-input" readOnly aria-label="Buyer link" value={mintedLinks.portalUrl}/></label>
       <label className="crm-form-field">Embed address<input className="crm-input" readOnly value={mintedLinks.embedUrl}/></label>
       <label className="crm-form-field">Expires<input className="crm-input" readOnly value={mintedLinks.expires ? formatShortDate(mintedLinks.expires) : "Not known"}/></label>
-      <Notice warning title="The link allows viewing and signing."><BuyerLinkAccess expires={mintedLinks.expires}/></Notice>
+      <Notice warning title="Share this link only with intended buyers."><BuyerLinkAccess expires={mintedLinks.expires}/></Notice>
       <button type="button" className="crm-btn" onClick={()=>void copyLink('portal', mintedLinks.portalUrl)}>{copied==='portal'?'Copied':'Copy link'}</button>
       <button type="button" className="crm-btn" onClick={()=>void copyLink('embed', mintedLinks.embedUrl)}>{copied==='embed'?'Copied':'Copy embed address'}</button>
       <a className="crm-btn" href={mintedLinks.portalUrl} target="_blank" rel="noreferrer">Open as buyer</a>
@@ -371,7 +371,7 @@ function ShareDealRoomSection({ dealTitle, quotes, contactEmail, contactName, ad
       {summary}
       {quote.status === 'pending_approval' && quotes.filter(item => item.status === 'sent').map(item =>
         <p className="crm-help" key={String(item.id)}>Already sent · {item.version_num == null ? 'Version unknown' : 'Quote ' + item.version_num}
-          {typeof item.total_cents === 'number' && ' · ' + formatCurrencyCents(item.total_cents, String(item.currency ?? ''))}</p>)}
+          {' · ' + formatQuoteCents(item.total_cents, item.currency)}</p>)}
       {mintedLinks ? <>
         <div style={rowStyle}>
           <button className="crm-btn" onClick={()=>void copyLink('portal',mintedLinks.portalUrl)}>{copied==='portal'?'Copied':'Copy link'}</button>

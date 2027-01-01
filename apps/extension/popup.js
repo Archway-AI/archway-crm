@@ -148,6 +148,7 @@ function populateForm(context) {
   $('company-linkedin').value = company?.linkedin_url || '';
 
   $('clip-note').value = context?.note || '';
+  updateSaveLabel();
 }
 
 function personName() {
@@ -181,6 +182,17 @@ function collectPayloadFromForm() {
     },
     note: $('clip-note').value.trim(),
   });
+}
+
+function recordLabel({ person, company }) {
+  if (person && company) return 'contact and company';
+  if (company) return 'company';
+  return person ? 'contact' : 'record';
+}
+
+function updateSaveLabel() {
+  const button = $('save-clip-btn');
+  if (!button.disabled) button.textContent = 'Save ' + recordLabel(collectPayloadFromForm());
 }
 
 async function detectActiveTab() {
@@ -328,9 +340,10 @@ async function handleClipSubmit(event) {
     return;
   }
 
+  const submittedFromButton = document.activeElement === submitBtn;
   submitBtn.disabled = true;
   submitBtn.textContent = 'Saving…';
-  submitBanner.classList.add('hidden');
+  submitBanner.textContent = '';
 
   try {
     const client = new ArchwayCrmExtensionClient(state.config);
@@ -342,16 +355,25 @@ async function handleClipSubmit(event) {
       link.textContent = saved.person ? 'Open contact' : 'Open company';
       link.classList.remove('hidden');
     }
-    setBanner(submitBanner, outcome.complete ? 'is-success' : 'is-warn', outcome.title, outcome.detail);
+    const title = 'Saved ' + recordLabel(saved) + (outcome.complete ? '' : '. Some details were not stored.');
+    setBanner(submitBanner, outcome.complete ? 'is-success' : 'is-warn', title, outcome.detail);
     scheduleDuplicateLookup(150);
   } catch (err) {
     const detail = err instanceof ArchwayApiError
       ? err.message
       : (err?.message || 'Clip save failed');
-    setBanner(submitBanner, 'is-error', 'Save failed', detail);
+    if (err?.saveUnconfirmed) {
+      setBanner(submitBanner, 'is-warn', 'Save is unconfirmed.', detail);
+    } else {
+      setBanner(submitBanner, 'is-error', 'Save failed', detail);
+    }
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = 'Save contact';
+    updateSaveLabel();
+    // Disabling Save may leave keyboard focus on the page body. Respect any move to another field.
+    if (submittedFromButton && (document.activeElement === document.body || document.activeElement === submitBtn)) {
+      submitBanner.focus();
+    }
   }
 }
 
@@ -370,6 +392,7 @@ function bindEvents() {
   $('use-host-btn').addEventListener('click', () => {
     $('company-domain').value = state.pageHost;
     if (!$('company-name').value.trim()) $('company-name').value = domainToCompanyName(state.pageHost);
+    updateSaveLabel();
     scheduleDuplicateLookup(0);
   });
 
@@ -402,6 +425,9 @@ function bindEvents() {
   const bucketGroup = $('origin-bucket-group');
   bucketGroup.addEventListener('change', () => setSelectedOriginBucket(bucketGroup.value));
 
+  for (const id of ['person-first-name', 'person-last-name', 'person-email', 'person-title', 'person-linkedin', 'company-name', 'company-domain']) {
+    $(id).addEventListener('input', updateSaveLabel);
+  }
   $('clipper-form').addEventListener('submit', handleClipSubmit);
 }
 

@@ -723,3 +723,133 @@ test('compact meeting briefs show when the preparation was generated', () => {
   const html = render(MeetingPrepBrief, { compact: true, prep: { ...prep, generatedAt: new Date().toISOString() } });
   assert.match(html, /Prepared [^<]+/);
 });
+
+function renderLeadSources(data) {
+  const { SearchParamsContext } = require('next/dist/shared/lib/hooks-client-context.shared-runtime');
+  const { ReportsDashboardView } = require('../src/components/ReportsDashboardView.tsx');
+  return renderToStaticMarkup(createElement(SearchParamsContext.Provider,
+    { value: new URLSearchParams('tab=attribution') },
+    createElement(ReportsDashboardView, { initialData: { ok: true, ...data } })));
+}
+
+function websiteActivity(overrides = {}) {
+  return {
+    recent_signals: [], top_forms: [], active_forms: 1, active_trackers: 1, active_booking_links: 1,
+    form_and_portal_views: 10, bookings_confirmed: 1, hot_intent_signals: 0,
+    qualified_web_leads: 1, grade_a_leads: 0, ...overrides,
+  };
+}
+
+test('lead source rows distinguish won and lost averages, same-day results and missing outcomes', () => {
+  function source(wonDays, lostDays) {
+    const row = {
+      bucket: 'search', label: 'Search', leads_count: 64,
+      won_deals_count: wonDays == null ? 0 : 5, lost_deals_count: lostDays == null ? 0 : 2,
+      avg_won_days_in_motion: wonDays, avg_lost_days_in_motion: lostDays,
+      won_revenue_cents: wonDays == null ? 0 : 9640000, revenue_per_lead_cents: wonDays == null ? 0 : 150625,
+    };
+    return renderLeadSources({ origin_buckets: {
+      buckets: [row], currency: 'USD', motion_lanes: { high_count: 8, mid_count: 7, low_count: 49, promoted_count: 0 },
+      totals: {}, calibration_alerts: [], recent_loss_reasons: [],
+    } });
+  }
+  const both = source(37, 11);
+  assert.match(both, /<th>Avg\. days to close<\/th>/);
+  assert.match(both, /data-label="Avg\. days to close"[^>]*>.*?>Won 37<.*?>Lost 11</s);
+  assert.match(both, /All dates, excluding archived deals.*recorded days.*first contact or record creation.*last update.*Invalid dates can count as zero days/s);
+  assert.match(both, /Which leads go to a person.*>8<.*Website activity and form responses unavailable.*More source details/s);
+  assert.match(source(null, 0), />Lost 0</);
+  assert.match(source(0, null), />Won 0</);
+  assert.match(source(null, null), /data-label="Avg\. days to close"[^>]*>—</);
+});
+
+test('lead source responses remain independent of unavailable origin data', () => {
+  const funnel = websiteActivity({ self_reported_sources: [{ bucket: 'referral', count: 12, tier_1_count: 3 }] });
+  const html = renderLeadSources({ funnel });
+  assert.match(html, /Sources unavailable.*How people say they heard of you.*Up to 8 sources by response count.*Referral.*>12</s);
+  assert.doesNotMatch(html, /Which leads go to a person|Change limits|Avg\. days to close/);
+  assert.match(renderLeadSources({ funnel: websiteActivity({ self_reported_sources: [] }) }), /No responses recorded/);
+  const missing = renderLeadSources({ funnel: websiteActivity() });
+  assert.match(missing, /Responses unavailable/);
+  assert.doesNotMatch(missing, /No responses recorded|undefined top priority/);
+  const noWebsite = renderLeadSources({});
+  assert.match(noWebsite, /Website activity and form responses unavailable.*Try again.*More source details/s);
+  assert.doesNotMatch(noWebsite, /No responses recorded|How people say they heard of you/);
+});
+
+test('lead source link counts preserve zero and explain the limit and excluded links', () => {
+  const funnel = websiteActivity({ top_forms: ['lead_form', 'booking_link', 'site_tracker'].map((mode, id) => ({
+    id: String(id), slug: 'example-' + id, title: 'Example ' + id, mode, access_count: id, last_accessed_at: null,
+  })) });
+  const html = renderLeadSources({ funnel });
+  const activity = html.split('aria-label="Page and link access"')[1].split('</table>')[0];
+  const rows = [...activity.matchAll(/<tr>(.*?)<\/tr>/gs)].slice(1);
+  assert.deepEqual(rows.map(([, row]) => [...row.matchAll(/<td[^>]*>(.*?)<\/td>/gs)].map(cell => cell[1])), [
+    ['Example 0', 'Form', '0', '—'],
+    ['Example 1', 'Booking', '1', '—'],
+    ['Example 2', 'Tracker', '2', '—'],
+  ]);
+  assert.match(html, /Up to 8 links by access count across all dates, excluding revoked links.*repeat visits/s);
+  assert.match(renderLeadSources({ funnel: websiteActivity() }), /No links to show/);
+  assert.doesNotMatch(renderLeadSources({}), /No links to show/);
+});
+
+function channel(name, won, open) {
+  return {
+    channel: name, deal_count: 1, touch_count: 2,
+    closed_won_credit_cents: won, open_pipeline_credit_cents: open,
+  };
+}
+
+test('channel credit uses the returned currency, preserves zero and does not invent a total', () => {
+  function credit(currency, won, open) {
+    return renderLeadSources({ attribution: { currency, by_channel: [channel('email', won, open)] } });
+  }
+  assert.match(credit(' gbp ', 105, 202), /Won GBP 1\.05 · Open GBP 2\.02 · Total GBP 3\.07/);
+  assert.match(credit('CAD', 0, 0), /Won CAD 0\.00 · Open CAD 0\.00 · Total CAD 0\.00/);
+  assert.match(credit('USD', null, null), /Won — · Open — · Total —/);
+  for (const missing of [undefined, null, '100', -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.match(credit('EUR', missing, 300), /Won — · Open EUR 3\.00 · Total —/);
+  }
+  assert.match(credit('USD', Number.MAX_SAFE_INTEGER, 1), /Won USD 90,071,992,547,409\.91 · Open USD 0\.01 · Total —/);
+  for (const unsupported of [undefined, null, 123, 'ZZZ', 'JPY', 'KWD']) {
+    assert.match(credit(unsupported, 202, 101), /1 deal · 2 touches.*Won — · Open — · Total —/s);
+  }
+});
+
+test('channel credit hides the server ranking when any amount is unavailable', () => {
+  const known = channel('email', 10, 20);
+  function channels(currency, first) {
+    const by_channel = Object.freeze([first, known]);
+    return renderLeadSources({ attribution: { currency, by_channel } });
+  }
+  const complete = channels('USD', channel('referral', 99, 100));
+  assert.match(complete, /Referral · 1 deal.*Email · 1 deal/s);
+  for (const html of [
+    channels('USD', channel('referral', null, 100)),
+    channels('USD', channel('referral', 99, '100')),
+    channels('USD', channel('referral', Number.MAX_SAFE_INTEGER, 1)),
+    channels(null, channel('referral', 99, 100)),
+  ]) {
+    assert.match(html, /Email · 1 deal.*Referral · 1 deal/s);
+  }
+});
+
+test('channel credit labels preview and separates an empty result from an unavailable one', () => {
+  const empty = renderLeadSources({ attribution: { currency: 'USD', by_channel: [] } });
+  assert.match(empty, /Channel credit · All dates.*Lost deals.*exchange rate.*Missing prices count as zero.*default to USD.*No channel credit to show/s);
+  assert.doesNotMatch(empty, /No recorded touches|Sample data/);
+  const row = channel('email', 202, 101);
+  const sample = renderLeadSources({ previewMode: true, attribution: { currency: 'USD', by_channel: [row] } });
+  assert.match(sample, /Channel credit · All dates · Sample data.*Total USD 3\.03/s);
+  const counts = renderLeadSources({ attribution: {
+    currency: 'EUR', by_channel: [{ ...row, deal_count: null, touch_count: 0 }],
+  } });
+  assert.match(counts, /Email · — deals · 0 touches.*Total EUR 3\.03/s);
+  assert.doesNotMatch(counts, /Sample data|Total USD/);
+  for (const by_channel of [null, [null], [row, row], [{ ...row, channel: ' ' }]]) {
+    const html = renderLeadSources({ attribution: { currency: 'USD', by_channel } });
+    assert.match(html, /Channel attribution unavailable/);
+    assert.doesNotMatch(html, /No channel credit to show|Total USD/);
+  }
+});

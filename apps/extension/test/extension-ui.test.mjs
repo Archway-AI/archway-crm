@@ -70,7 +70,7 @@ function reply(value, status = 200) {
  * A CRM that stores what it is sent. `hits` answers a search by its query. `hold`
  * may delay a reply: it gets the search query, the record id or 'save'.
  */
-function crm(hits, calls, hold) {
+function crm(hits, calls, hold, saveReply) {
   return async (url, init) => {
     const rpc = init.body ? JSON.parse(init.body) : null;
     if (!rpc) {
@@ -81,6 +81,7 @@ function crm(hits, calls, hold) {
     const { name, arguments: args } = rpc.params;
     calls.push({ name, args });
     await hold(name === 'crm_clip_upsert' ? 'save' : args.query);
+    if (name === 'crm_clip_upsert' && saveReply) return saveReply;
     const custom_fields = { source_url: args.source_url, source_kind: args.source_kind };
     const value = name === 'crm_hybrid_search'
       ? { hits: hits(args.query) }
@@ -102,16 +103,21 @@ function crm(hits, calls, hold) {
 /** Runs one extension page script against its own markup and a stubbed `chrome`. */
 async function open(
   page,
-  { url, title = '', hits = () => [], hold = () => {}, baseUrl = 'https://crm.example.com', executeScript = undefined },
+  { url, title = '', hits = () => [], hold = () => {}, saveReply, baseUrl = 'https://crm.example.com', executeScript = undefined },
 ) {
   const elements = new Map(
     [...PAGE_HTML[page].matchAll(/<[a-z][a-z0-9]*\b[^>]*\sid="([^"]+)"[^>]*>/g)].map(([tag, id]) => [id, element(tag)]),
   );
   const $ = (id) => elements.get(id) ?? null;
+  const doc = { getElementById: $, querySelectorAll: () => [], createElement: () => element(), body: element() };
+  doc.activeElement = doc.body;
+  for (const el of elements.values()) {
+    el.focus = () => { doc.activeElement = el; };
+  }
   const calls = [];
   const scriptCalls = [];
   const browser = { tab: url ? { id: 101, url, title, windowId: 1 } : undefined, onMessage: () => {} };
-  const fetch = crm(hits, calls, hold);
+  const fetch = crm(hits, calls, hold, saveReply);
   class Client extends apiClient.ArchwayCrmExtensionClient {
     constructor(options) {
       super({ ...options, fetch });
@@ -136,7 +142,7 @@ async function open(
       URL,
       setTimeout,
       clearTimeout,
-      document: { getElementById: $, querySelectorAll: () => [], createElement: () => element() },
+      document: doc,
       chrome: {
         storage: { local: { get: async () => ({ archwayCrmConfig: config }), set: async () => {} } },
         tabs: { query: async () => (browser.tab ? [browser.tab] : []) },
@@ -160,7 +166,7 @@ async function open(
     browser.onMessage({ type: 'ARCHWAY_TAB_CHANGED' });
     await settle();
   };
-  return { $, calls, scriptCalls, saves, click, goTo, browser, shown: (id) => !$(id).classList.contains('hidden') };
+  return { $, calls, scriptCalls, saves, click, goTo, browser, doc, shown: (id) => !$(id).classList.contains('hidden') };
 }
 
 /** Delays the reply for `key` until the test lets it go or fails it. */
@@ -176,6 +182,61 @@ const ALPHA = { url: 'https://directory.example/organization/alpha', title: 'Alp
 describe('popup company domain on a plain web page', () => {
   const save = (popup) => popup.click('clipper-form', 'submit');
 
+  it('names only the records the form would submit, including an accepted host', async () => {
+    const popup = await open('popup', ALPHA);
+    const button = popup.$('save-clip-btn');
+    assert.equal(button.textContent, 'Save record');
+    popup.$('person-email').value = 'customer@example.test';
+    await popup.click('person-email', 'input');
+    assert.equal(button.textContent, 'Save contact');
+    await popup.click('use-host-btn');
+    assert.equal(button.textContent, 'Save contact and company');
+    popup.$('person-email').value = '';
+    await popup.click('person-email', 'input');
+    assert.equal(button.textContent, 'Save company');
+    assert.equal(popup.saves().length, 0);
+    await popup.click('refresh-detect-btn');
+    assert.equal(button.textContent, 'Save record');
+  });
+
+  it('reports the returned records and missing fields without taking focus from a new edit', async () => {
+    const pending = gate('save');
+    const popup = await open('popup', { ...ALPHA, hold: pending.hold });
+    popup.$('company-name').value = 'Example';
+    popup.$('company-linkedin').value = 'https://www.linkedin.com/company/example';
+    popup.$('person-first-name').value = 'Maya';
+    popup.$('save-clip-btn').focus();
+    const saving = popup.$('clipper-form').dispatch('submit');
+    popup.$('person-first-name').focus();
+    popup.$('person-first-name').value = '';
+    await popup.click('person-first-name', 'input');
+    assert.equal(popup.$('save-clip-btn').textContent, 'Saving…');
+    pending.release();
+    await saving;
+    assert.equal(popup.doc.activeElement, popup.$('person-first-name'));
+    assert.equal(popup.$('save-clip-btn').textContent, 'Save company');
+    assert.match(popup.$('submit-status').textContent, /^Saved contact and company\. Some details were not stored\./);
+    assert.match(popup.$('submit-status').textContent, /Not stored: company LinkedIn URL/);
+    assert.equal(popup.saves().length, 1);
+  });
+
+  it('warns on a lost reply without a second request or a stale saved link', async () => {
+    const pending = gate('save');
+    const popup = await open('popup', { ...ALPHA, baseUrl: apiClient.DEFAULT_BASE_URL, hold: pending.hold });
+    popup.$('company-name').value = 'Example';
+    popup.$('save-clip-btn').focus();
+    const saving = popup.$('clipper-form').dispatch('submit');
+    popup.doc.activeElement = popup.doc.body;
+    pending.fail(new Error('Reply lost'));
+    await saving;
+    assert.equal(popup.doc.activeElement, popup.$('submit-status'));
+    assert.match(popup.$('submit-status').textContent, /^Save is unconfirmed\. .*Check in the CRM before saving again\./);
+    assert.equal(popup.shown('saved-record'), false);
+    assert.equal(popup.saves().length, 1);
+    assert.equal(popup.$('save-clip-btn').disabled, false);
+    assert.equal(popup.$('save-clip-btn').textContent, 'Save company');
+  });
+
   it('keeps the captured contact and restores the save action after submission', async () => {
     const popup = await open('popup', ALPHA);
     popup.$('person-email').value = 'elena@example.test';
@@ -185,12 +246,17 @@ describe('popup company domain on a plain web page', () => {
     assert.equal(popup.$('person-email').value, 'elena@example.test');
     assert.equal(popup.$('person-first-name').value, 'Elena');
     assert.equal(popup.$('save-clip-btn').textContent, 'Save contact');
+    assert.match(popup.$('submit-status').textContent, /^Saved contact /);
   });
 
   it('links the returned company on the hosted CRM without redirecting custom installations', async () => {
     const hosted = await open('popup', { ...ALPHA, baseUrl: apiClient.DEFAULT_BASE_URL });
     hosted.$('company-name').value = 'Example';
+    hosted.$('save-clip-btn').focus();
     await save(hosted);
+    assert.equal(hosted.doc.activeElement, hosted.$('submit-status'));
+    assert.equal(hosted.$('save-clip-btn').textContent, 'Save company');
+    assert.match(hosted.$('submit-status').textContent, /^Saved company /);
     assert.equal(hosted.$('saved-record').href, 'https://app.crm.archwayai.com/records/company/saved-company');
     const custom = await open('popup', ALPHA);
     custom.$('company-name').value = 'Example';
@@ -410,6 +476,40 @@ describe('sidebar save of a plain web page', () => {
     sidebar.$('sp-use-host').checked = true;
     await sidebar.click('sp-quick-clip-btn');
   }
+
+  it('warns after a lost quick clip reply without retrying or opening a record', async () => {
+    const sidebar = await open('sidepanel', {
+      ...ALPHA,
+      hold: (key) => {
+        if (key === 'save') throw new Error('Reply lost');
+      },
+    });
+
+    await sidebar.click('sp-quick-clip-btn');
+    const status = sidebar.$('sp-clip-status');
+    assert.equal(sidebar.shown('sp-clip-status'), true);
+    assert.match(status.textContent, /^Save is unconfirmed\. This may have been saved\. Check in the CRM before saving again\. Reply lost$/);
+    assert.ok(status.classList.contains('is-warn'));
+    assert.ok(!status.classList.contains('is-error'));
+    assert.equal(sidebar.saves().length, 1);
+    assert.equal(sidebar.shown('sp-record-body'), false);
+    assert.equal(sidebar.$('sp-quick-clip-btn').disabled, false);
+  });
+
+  it('keeps a definite quick clip refusal separate from an unconfirmed save', async () => {
+    const sidebar = await open('sidepanel', {
+      ...ALPHA,
+      saveReply: reply({ result: { isError: true, content: [{ text: JSON.stringify({ code: 'SHADOW_MODE_ONLY' }) }] } }),
+    });
+
+    await sidebar.click('sp-quick-clip-btn');
+    const status = sidebar.$('sp-clip-status');
+    assert.match(status.textContent, /^Quick clip failed .*shadow mode.*Nothing was saved\.$/);
+    assert.ok(status.classList.contains('is-error'));
+    assert.ok(!status.classList.contains('is-warn'));
+    assert.equal(sidebar.saves().length, 1);
+    assert.equal(sidebar.$('sp-quick-clip-btn').disabled, false);
+  });
 
   it('offers the page host unchecked and stores no domain unless it is checked', async () => {
     const sidebar = await open('sidepanel', ALPHA);
