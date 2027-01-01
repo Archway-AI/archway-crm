@@ -1,6 +1,7 @@
 import { selectCadenceBatch, type DueCadence } from './cadence-selection.js';
 import {
   assertNonPrivilegedRuntimeRole,
+  CADENCE_DISPATCH_RELEASED_PREFIX,
   createCrmPool,
   CrmEnterpriseRepository,
   CrmPhase2Repository,
@@ -109,6 +110,7 @@ export async function runWorkerTickForOrg(
            AND NOT EXISTS (
              SELECT 1 FROM public.crm_cadence_dispatch_claims c
              WHERE c.org_id = r.org_id AND c.run_id = r.id AND c.step_index = r.current_step
+               AND (c.receipt_id IS NULL OR NOT starts_with(c.receipt_id, $2))
            )
        )
        (SELECT id, current_step, approval_check, priority
@@ -117,7 +119,7 @@ export async function runWorkerTickForOrg(
        (SELECT id, current_step, approval_check, priority
         FROM due WHERE approval_check ORDER BY priority NULLS FIRST, id LIMIT $1)
        ORDER BY approval_check, priority NULLS FIRST, id`,
-      [cadenceBatchSize + 1],
+      [cadenceBatchSize + 1, CADENCE_DISPATCH_RELEASED_PREFIX],
     )
       .then(res => res.rows)
       .catch((err) => {
@@ -181,8 +183,9 @@ export async function runWorkerTickForOrg(
          AND NOT EXISTS (
            SELECT 1 FROM public.crm_cadence_dispatch_claims c
            WHERE c.org_id = r.org_id AND c.run_id = r.id AND c.step_index = r.current_step
+             AND (c.receipt_id IS NULL OR NOT starts_with(c.receipt_id, $3))
          )`,
-      [stalled.map(row => row.id), stalled.map(row => row.current_step)],
+      [stalled.map(row => row.id), stalled.map(row => row.current_step), CADENCE_DISPATCH_RELEASED_PREFIX],
     );
   }
 

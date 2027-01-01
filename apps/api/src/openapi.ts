@@ -712,6 +712,33 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       heartbeats: anyArr,
       status: anyObj,
     }),
+    DeliveryHealthEnvelope: envelope({
+      generated_at: { type: 'string', format: 'date-time' },
+      stale_claim_ms: { type: 'integer' },
+      summary: anyObj,
+      cadence_dispatches: anyArr,
+      buyer_effects: anyArr,
+      mailboxes: anyArr,
+      pending_approvals: anyArr,
+      upcoming_cadences: anyArr,
+    }),
+    CadenceDispatchResolveEnvelope: envelope({
+      run_id: { type: 'string', format: 'uuid' },
+      step_index: { type: 'integer', minimum: 0 },
+      action: { type: 'string', enum: ['confirm_sent', 'release_for_retry'] },
+      receipt_id: { type: 'string' },
+      acknowledged_at: { type: ['string', 'null'], format: 'date-time' },
+      already_resolved: { type: 'boolean' },
+      released: { type: 'boolean' },
+      run_status: { type: ['string', 'null'] },
+      current_step: { type: ['integer', 'null'] },
+      next_run_at: { type: ['string', 'null'], format: 'date-time' },
+    }),
+    BuyerEffectRetryEnvelope: envelope({
+      already_completed: { type: 'boolean' },
+      item: anyObj,
+      drained: { anyOf: [anyObj, { type: 'null' }] },
+    }),
     RelationshipEnvelope: envelope({
       relationship: { anyOf: [anyObj, { type: 'null' }] },
       relationships: anyArr,
@@ -1455,6 +1482,14 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     RottingSweepRequest: obj({
       now: { type: 'string', format: 'date-time' },
     }),
+    CadenceDispatchResolveRequest: obj(
+      {
+        action: { type: 'string', enum: ['confirm_sent', 'release_for_retry'] },
+        receipt_id: { type: ['string', 'null'], maxLength: 255 },
+        note: { type: ['string', 'null'], maxLength: 1000 },
+      },
+      { required: ['action'], additionalProperties: false },
+    ),
     AgentKillSwitchRequest: obj({
       reason: { type: 'string', maxLength: 500 },
     }),
@@ -1950,10 +1985,33 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   });
   route('post', '/v1/objects/{slug}/export.csv', {
     tags: ['Records'],
-    summary: 'Export matching records as RFC 4180 CSV with crm-kernel filtering, RBAC masking, and formula neutralization',
+    summary: 'Export matching records as RFC 4180 CSV with crm-kernel filtering, RBAC masking, formula neutralization, and completeness metadata headers',
     body: 'RecordExportCsvRequest',
     bodyRequired: false,
-    responses: mediaResponse('200', 'RFC 4180 CSV attachment', 'text/csv'),
+    responses: {
+      '200': {
+        description: 'RFC 4180 CSV attachment with export completeness metadata headers',
+        headers: {
+          'X-Export-Row-Count': {
+            description: 'Exact number of exported CSV data rows (excluding the header row)',
+            schema: { type: 'integer', minimum: 0 },
+          },
+          'X-Export-Truncated': {
+            description: 'true when export stopped at the row, byte, or scan-page ceiling',
+            schema: { type: 'string', enum: ['true', 'false'] },
+          },
+          'X-Export-Limit-Rows': {
+            description: 'Effective maximum row cap enforced for this export request',
+            schema: { type: 'integer', minimum: 1 },
+          },
+          'X-Export-Limit-Bytes': {
+            description: 'Effective maximum UTF-8 byte ceiling enforced for this export response',
+            schema: { type: 'integer', minimum: 1 },
+          },
+        },
+        content: { 'text/csv': { schema: { type: 'string' } } },
+      },
+    },
     errors: ['422'],
   });
   route('get', '/v1/objects/{slug}/records/{id}/360', {
@@ -3195,6 +3253,34 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'RottingSweepRequest',
     bodyRequired: false,
     response: 'WorkerStatusEnvelope',
+  });
+  route('get', '/v1/ops/delivery-health', {
+    tags: ['System'],
+    summary: 'Inspect unresolved cadence dispatch claims, buyer-effect outbox status, mailbox sync health, pending approvals, and upcoming outreach',
+    params: [
+      qParam('stale_claim_ms', { type: 'integer', minimum: 1_000, maximum: 86_400_000 }),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 200 }),
+    ],
+    response: 'DeliveryHealthEnvelope',
+    errors: ['403', '422'],
+  });
+  route('post', '/v1/ops/delivery-health/cadence-dispatches/{runId}/{stepIndex}/resolve', {
+    tags: ['System'],
+    summary: 'Resolve an unacknowledged cadence dispatch claim by confirming sent with a receipt or releasing it for retry',
+    params: [
+      { name: 'runId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+      { name: 'stepIndex', in: 'path', required: true, schema: { type: 'integer', minimum: 0 } },
+    ],
+    body: 'CadenceDispatchResolveRequest',
+    response: 'CadenceDispatchResolveEnvelope',
+    errors: ['403', '404', '409', '422'],
+  });
+  route('post', '/v1/ops/delivery-health/buyer-outbox/{effectKey}/retry', {
+    tags: ['System'],
+    summary: 'Requeue a pending, retrying, or dead-letter buyer effect outbox item and trigger an immediate best-effort drain',
+    params: [{ name: 'effectKey', in: 'path', required: true, schema: { type: 'string', minLength: 1, maxLength: 200 } }],
+    response: 'BuyerEffectRetryEnvelope',
+    errors: ['403', '404', '409', '422'],
   });
 
   // =========================================================================

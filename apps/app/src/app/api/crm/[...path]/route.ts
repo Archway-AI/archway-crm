@@ -32,6 +32,7 @@ import {
 } from '@/lib/demo-data';
 import {
   getPreviewCatalogBootstrap,
+  getPreviewDeliveryHealthSnapshot,
   getPreviewGovernanceBootstrap,
   DEMO_INBOX_THREADS,
   getPreviewInboxBootstrap,
@@ -202,7 +203,13 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           'cache-control': upstream.headers.get('cache-control') ?? 'no-store',
           'x-content-type-options': 'nosniff',
         };
-        for (const h of ['content-disposition', 'x-export-truncated', 'x-export-row-count'] as const) {
+        for (const h of [
+          'content-disposition',
+          'x-export-truncated',
+          'x-export-row-count',
+          'x-export-limit-rows',
+          'x-export-limit-bytes',
+        ] as const) {
           const val = upstream.headers.get(h);
           if (val) csvHeaders[h] = val;
         }
@@ -243,7 +250,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         status: upstream.status,
         headers: { 'content-type': ct,
           ...(upstream.status === 429 ? { 'Retry-After': upstream.headers.get('Retry-After') ?? '60' } : {}),
-          ...(joined==='webhooks/transcripts/config' || joined === 'warrants' || joined.startsWith('warrants/')
+          ...(joined==='webhooks/transcripts/config' || joined === 'warrants' || joined.startsWith('warrants/') || joined.startsWith('ops/delivery-health')
             ? {'Cache-Control':'no-store'}
             : {}) },
       });
@@ -465,6 +472,8 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         'content-disposition': `attachment; filename="${slug}-export.csv"`,
         'x-export-truncated': truncated ? 'true' : 'false',
         'x-export-row-count': String(exportedRows.length),
+        'x-export-limit-rows': String(maxRows),
+        'x-export-limit-bytes': String(25 * 1024 * 1024),
         'cache-control': 'no-store',
         'x-content-type-options': 'nosniff',
       },
@@ -3949,6 +3958,105 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         actionId,
         status: updated.status,
         warrant: updated,
+      },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  if (joined === 'ops/delivery-health' && req.method === 'GET') {
+    return NextResponse.json(
+      { ok: true, previewMode: true, ...getPreviewDeliveryHealthSnapshot() },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  const opsDispatchResolveMatch = joined.match(
+    /^ops\/delivery-health\/cadence-dispatches\/([^/]+)\/(\d+)\/resolve$/,
+  );
+  if (opsDispatchResolveMatch && req.method === 'POST') {
+    const runId = opsDispatchResolveMatch[1]!;
+    const stepIndex = Number(opsDispatchResolveMatch[2]!);
+    const action = parsedBody.action;
+    if (action !== 'confirm_sent' && action !== 'release_for_retry') {
+      return previewError(
+        422,
+        'INVALID_REQUEST',
+        "action must be 'confirm_sent' or 'release_for_retry'",
+      );
+    }
+    const nowIso = new Date().toISOString();
+    const receiptId =
+      action === 'confirm_sent'
+        ? (typeof parsedBody.receipt_id === 'string' && parsedBody.receipt_id.trim()
+            ? parsedBody.receipt_id.trim()
+            : `manual_confirmed:preview:${Date.now()}`)
+        : `archway_released_for_retry:preview:${Date.now()}`;
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        run_id: runId,
+        step_index: stepIndex,
+        action,
+        receipt_id: receiptId,
+        acknowledged_at: nowIso,
+        already_resolved: false,
+        released: action === 'release_for_retry',
+        run_status: 'active',
+        current_step: action === 'confirm_sent' ? stepIndex + 1 : stepIndex,
+        next_run_at: nowIso,
+      },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  const opsBuyerRetryMatch = joined.match(/^ops\/delivery-health\/buyer-outbox\/([^/]+)\/retry$/);
+  if (opsBuyerRetryMatch && req.method === 'POST') {
+    let effectKey: string;
+    try {
+      effectKey = decodeURIComponent(opsBuyerRetryMatch[1]!);
+    } catch {
+      return previewError(400, 'INVALID_REQUEST', 'Malformed URL encoding in effectKey');
+    }
+    const nowIso = new Date().toISOString();
+    const kind = effectKey.startsWith('booking_create:') ? 'booking_created' : 'quote_accepted';
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        already_completed: false,
+        item: {
+          org_id: 'org_demo',
+          effect_key: effectKey,
+          kind,
+          payload_json: {},
+          step_receipts_json: { mail_sent: { completed_at: nowIso } },
+          status: 'completed',
+          attempts: 1,
+          lease_id: null,
+          next_attempt_at: null,
+          last_error: null,
+          created_at: nowIso,
+          updated_at: nowIso,
+        },
+        drained: {
+          claimed: 1,
+          completed: 1,
+          retrying: 0,
+          deadLettered: 0,
+          results: [
+            {
+              effectKey,
+              kind,
+              status: 'completed',
+              deliveryPending: false,
+              pendingEffects: [],
+              estateHandoff: null,
+              cadencesPaused: 0,
+              calendarEvent: null,
+            },
+          ],
+        },
       },
       { headers: { 'Cache-Control': 'no-store' } },
     );

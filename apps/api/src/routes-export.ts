@@ -654,6 +654,8 @@ export function registerCsvExportRoutes(
         'content-disposition': `attachment; filename="${slug}-export.csv"`,
         'x-export-truncated': truncated ? 'true' : 'false',
         'x-export-row-count': String(exportedCount),
+        'x-export-limit-rows': String(req.maxRows),
+        'x-export-limit-bytes': String(maxExportBytes),
         'cache-control': 'no-store',
         'x-content-type-options': 'nosniff',
       },
