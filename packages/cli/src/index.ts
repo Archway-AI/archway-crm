@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { planConfigApply, validateConfigPack } from '@archwayai/crm-config';
-import { parseNaturalLanguageFilter } from '@archwayai/crm-contracts';
+import { parseNaturalLanguageFilter, slugSchema } from '@archwayai/crm-contracts';
 import { mintSignedPortalToken } from '@archwayai/crm-contracts/server';
 import {
   applyCrmMigrations,
@@ -1076,10 +1076,20 @@ export async function runCli(argv: string[]): Promise<number> {
     const source = typeof flags.source === 'string' ? flags.source : '';
     const dbUrl = typeof flags['database-url'] === 'string' ? flags['database-url'] : process.env.DATABASE_URL;
     if (!['salesforce', 'hubspot', 'folk', 'attio', 'apollo'].includes(source) || !dbUrl) {
-      console.error('Usage: archway-crm import --source salesforce|hubspot|folk|attio|apollo --database-url <appUrl> [--companies f.csv] [--people f.csv] [--deals f.csv]');
+      console.error('Usage: archway-crm import --source salesforce|hubspot|folk|attio|apollo --database-url <appUrl> [--org <orgId>] [--pipeline <slug>] [--companies f.csv] [--people f.csv] [--deals f.csv]');
       return 2;
     }
     const orgId = typeof flags.org === 'string' ? flags.org : (process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo');
+    let defaultPipelineSlug: string | undefined;
+    if (flags.pipeline !== undefined) {
+      const rawPipeline = typeof flags.pipeline === 'string' ? flags.pipeline.trim() : '';
+      const parsedSlug = slugSchema.safeParse(rawPipeline);
+      if (!parsedSlug.success) {
+        console.error('Invalid --pipeline slug (expected lowercase slug matching ^[a-z][a-z0-9_]{1,62}$)');
+        return 2;
+      }
+      defaultPipelineSlug = parsedSlug.data;
+    }
     const pool = createCrmPool(dbUrl);
     try {
       const repo = new CrmRepository(pool);
@@ -1088,6 +1098,7 @@ export async function runCli(argv: string[]): Promise<number> {
         { orgId, actorId: 'cli_importer', actorKind: 'person', sourceKind: 'cli', role: 'admin' },
         {
           source: source as 'salesforce' | 'hubspot' | 'folk' | 'attio' | 'apollo',
+          defaultPipelineSlug,
           companiesCsv: typeof flags.companies === 'string' ? readFileSync(flags.companies, 'utf8') : undefined,
           peopleCsv: typeof flags.people === 'string' ? readFileSync(flags.people, 'utf8') : undefined,
           dealsCsv: typeof flags.deals === 'string' ? readFileSync(flags.deals, 'utf8') : undefined,
@@ -1485,7 +1496,7 @@ export async function runCli(argv: string[]): Promise<number> {
       commands: [
         'migrate --database-url <adminUrl> --app-password <secret>',
         'seed --database-url <appUrl> [--org org_demo] [--pack b2b-core] [--portal-secret <secret>]',
-        'import --source salesforce|hubspot|folk|attio|apollo --database-url <appUrl> [--companies ... --people ... --deals ...]',
+        'import --source salesforce|hubspot|folk|attio|apollo --database-url <appUrl> [--org org_demo] [--pipeline <slug>] [--companies ... --people ... --deals ...]',
         'validate <pack.json>',
         'plan <pack.json> [--prune]',
         'apply <pack.json> --dry-run=false',

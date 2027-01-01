@@ -386,10 +386,11 @@ describe('CLI portal secret and default local API URL safety', () => {
     }
   });
 
-  it('advertises and accepts apollo as an import source in CLI help and validation', async () => {
+  it('advertises and accepts apollo as an import source and validates --pipeline in CLI help and args', async () => {
     const helpOut = JSON.parse(execFileSync(process.execPath, [CLI, 'help'], { encoding: 'utf8' }));
     const importCmd = helpOut.commands.find((c) => c.startsWith('import '));
     assert.ok(importCmd && importCmd.includes('apollo'), `Expected apollo in CLI help: ${importCmd}`);
+    assert.ok(importCmd && importCmd.includes('--pipeline <slug>'), `Expected --pipeline in CLI help: ${importCmd}`);
 
     const res = await new Promise((resolve) => {
       execFile(
@@ -401,5 +402,28 @@ describe('CLI portal secret and default local API URL safety', () => {
     });
     assert.equal(res.code, 2);
     assert.match(res.stderr, /salesforce\|hubspot\|folk\|attio\|apollo/);
+    assert.match(res.stderr, /--pipeline <slug>/);
+
+    const badPip = await new Promise((resolve) => {
+      execFile(
+        process.execPath,
+        [CLI, 'import', '--source', 'hubspot', '--database-url', 'postgresql://unused', '--pipeline', 'Bad-Slug!'],
+        { env: { PATH: process.env.PATH } },
+        (err, _stdout, stderr) => resolve({ code: err?.code ?? 0, stderr }),
+      );
+    });
+    assert.equal(badPip.code, 2);
+    assert.match(badPip.stderr, /Invalid --pipeline slug/);
+
+    const emptyPip = await new Promise((resolve) => {
+      execFile(
+        process.execPath,
+        [CLI, 'import', '--source', 'hubspot', '--database-url', 'postgresql://unused', '--pipeline'],
+        { env: { PATH: process.env.PATH } },
+        (err, _stdout, stderr) => resolve({ code: err?.code ?? 0, stderr }),
+      );
+    });
+    assert.equal(emptyPip.code, 2);
+    assert.match(emptyPip.stderr, /Invalid --pipeline slug/);
   });
 });

@@ -49,21 +49,21 @@ const PROVIDER_META: Record<
     hint: 'B2B organization & contact firmographics via API key reference.',
     needsCredential: true,
     needsEndpoint: false,
-    credentialPlaceholder: 'env:CRM_ENRICH_APOLLO_API_KEY or connect:apollo/api',
+    credentialPlaceholder: 'env:CRM_ENRICH_APOLLO_KEY or connect:apollo/api',
   },
   pdl: {
     label: 'People Data Labs',
     hint: 'Person role history, social profiles, and company headcount bands.',
     needsCredential: true,
     needsEndpoint: false,
-    credentialPlaceholder: 'env:CRM_ENRICH_PDL_API_KEY',
+    credentialPlaceholder: 'env:CRM_ENRICH_PDL_KEY',
   },
   clearbit: {
     label: 'Clearbit',
     hint: 'Domain resolution, funding stage, HQ region, and brand logos.',
     needsCredential: true,
     needsEndpoint: false,
-    credentialPlaceholder: 'env:CRM_ENRICH_CLEARBIT_API_KEY',
+    credentialPlaceholder: 'env:CRM_ENRICH_CLEARBIT_KEY',
   },
   webhook: {
     label: 'Your own service',
@@ -256,7 +256,7 @@ export function validateEnrichmentDraft(draft: EnrichmentPolicyDraft): string | 
       return `${meta.label}: credential reference must match env:CRM_ENRICH_* or connect:profile/binding. Never paste a raw API key.`;
     }
     if (ref.startsWith('env:') && !ref.startsWith('env:CRM_ENRICH_')) {
-      return `${meta.label}: environment variable references must start with env:CRM_ENRICH_ (for example env:CRM_ENRICH_APOLLO_API_KEY).`;
+      return `${meta.label}: environment variable references must start with env:CRM_ENRICH_ (for example env:CRM_ENRICH_APOLLO_KEY).`;
     }
     if (meta.needsEndpoint) {
       const endpoint = cfg.endpoint_url.trim();

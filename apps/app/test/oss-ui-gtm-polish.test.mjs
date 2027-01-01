@@ -390,9 +390,11 @@ describe('enrichment credential ref validation', () => {
       updated_at: null,
     };
     const bad = validateEnrichmentDraft(baseDraft);
-    assert.match(bad ?? '', /env:CRM_ENRICH_/);
+    assert.match(bad ?? '', /env:CRM_ENRICH_APOLLO_KEY/);
 
-    baseDraft.providers_config.apollo.credential_ref = 'env:CRM_ENRICH_APOLLO_API_KEY';
+    baseDraft.providers_config.apollo.credential_ref = 'env:CRM_ENRICH_APOLLO_KEY';
+    baseDraft.providers_config.pdl.credential_ref = 'env:CRM_ENRICH_PDL_KEY';
+    baseDraft.providers_config.clearbit.credential_ref = 'env:CRM_ENRICH_CLEARBIT_KEY';
     assert.equal(validateEnrichmentDraft(baseDraft), null);
 
     baseDraft.providers_config.apollo.credential_ref = 'connect:apollo/api';
