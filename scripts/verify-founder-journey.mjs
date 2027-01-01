@@ -1410,7 +1410,7 @@ async function main() {
       assert.equal(mbRes.status, 201, JSON.stringify(mbRes.json));
       const mailboxId = mbRes.json.mailbox.id;
 
-      // Suppressed contact stops with stopped_consent and 0 sends
+      // Suppressed contact is refused fail-closed at enrollment with 403 CONSENT_WITHDRAWN and 0 sends
       const supEnroll = await httpCall('POST', '/v1/cadences/enroll', {
         body: {
           cadence_slug: 'founder_optout_check',
@@ -1419,10 +1419,8 @@ async function main() {
           steps: [{ delay_hours: 0, subject: 'Should never send', body_text: 'Blocked' }],
         },
       });
-      assert.equal(supEnroll.status, 201, JSON.stringify(supEnroll.json));
-      const supAdvance = await httpCall('POST', `/v1/cadences/${supEnroll.json.run.id}/advance`, { body: {} });
-      assert.equal(supAdvance.status, 200, JSON.stringify(supAdvance.json));
-      assert.equal(supAdvance.json.outcome, 'stopped_consent');
+      assert.equal(supEnroll.status, 403, JSON.stringify(supEnroll.json));
+      assert.equal(supEnroll.json.error.code, 'CONSENT_WITHDRAWN');
       assert.equal(sentCadenceEmails.length, 0);
 
       // Active buyer at $5M Annual Revenue prospect dispatches cleanly (NOT paused as existing customer)
@@ -1440,7 +1438,7 @@ async function main() {
       assert.equal(buyerAdvance.json.outcome, 'completed');
       assert.equal(sentCadenceEmails.length, 1);
       assert.equal(sentCadenceEmails[0].toEmail, 'buyer@atlasprospect.example');
-      return 'opt-out stopped_consent (0 sends); $5M prospect dispatched cleanly (1 send)';
+      return 'opt-out blocked at enroll 403 CONSENT_WITHDRAWN (0 sends); $5M prospect dispatched cleanly (1 send)';
     });
 
     // -------------------------------------------------------------------------
