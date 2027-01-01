@@ -188,6 +188,9 @@ export const composeRecordEmailSchema = z.object({
   subject: z.string().min(1).max(250),
   text: z.string().min(1).max(16000),
   mailbox_id: z.string().uuid().optional(),
+  thread_id: z.string().min(1).max(512).optional(),
+  in_reply_to_message_id: z.string().min(1).max(512).optional(),
+  references: z.array(z.string().min(1).max(512)).max(20).optional(),
 }).strict();
 
 export const runShadowEvalSchema = z.object({

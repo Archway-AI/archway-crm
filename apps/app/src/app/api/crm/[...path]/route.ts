@@ -1932,6 +1932,9 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         ok: true,
         previewMode: true,
         provider: 'sandbox',
+        transport_provider: 'sandbox',
+        simulated: true,
+        delivery_status: 'simulated',
         providerMessageId: `msg_prev_${Date.now()}`,
         replyTo: `reply+org_demo.d.${composeEmailMatch[2]!.slice(0, 8)}.preview123456@inbound.crm.archwayai.com`,
       },
@@ -2067,8 +2070,8 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     const isEstimator = kind === 'lead_form' && cfgObj.mode === 'pricing_estimator';
     const prefix = kind === 'quote_room' ? '/q/' : isEstimator ? '/estimate/' : kind === 'lead_form' ? '/apply/' : '/book/';
     const portalBase = (
-      process.env.PORTALS_URL ??
       process.env.CRM_PORTALS_URL ??
+      process.env.PORTALS_URL ??
       'https://portals.crm.archwayai.com'
     ).replace(/\/+$/, '');
     const portalPath = `${prefix}demo`;

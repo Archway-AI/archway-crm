@@ -35,7 +35,9 @@ export interface RepOutboundEmailInput {
   text: string;
   html?: string;
   headers?: Record<string, string>;
+  threadId?: string;
   inReplyTo?: string;
+  references?: string[];
   idempotencyKey: string;
 }
 
@@ -134,12 +136,19 @@ function buildRepOutboundMimeMessage(
   const toEmail = assertSafeHeaderValue(input.toEmail, 'To').trim();
   const subject = encodeRfc2047Subject(assertSafeHeaderValue(input.subject, 'Subject'));
   const inReplyTo = input.inReplyTo ? assertSafeHeaderValue(input.inReplyTo, 'In-Reply-To').trim() : undefined;
+  const rawReferences = (input.references ?? [])
+    .map((ref) => assertSafeHeaderValue(ref, 'References').trim())
+    .filter(Boolean);
+  if (inReplyTo && !rawReferences.includes(inReplyTo)) {
+    rawReferences.push(inReplyTo);
+  }
 
   const headerLines = [
     `From: ${fromEmail}`,
     `To: ${toEmail}`,
     `Subject: ${subject}`,
     ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`] : []),
+    ...(rawReferences.length > 0 ? [`References: ${rawReferences.join(' ')}`] : []),
     'MIME-Version: 1.0',
     ...extraHeaders.map(([name, value]) => `${name}: ${value}`),
   ];
@@ -1285,17 +1294,18 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
     const mimeMessage = buildRepOutboundMimeMessage(input, extraHeaders, 'gm');
     const raw = Buffer.from(mimeMessage, 'utf8').toString('base64url');
 
+    const threadId = input.threadId?.trim() || undefined;
     const res = await this.fetchImpl(`${this.baseUrl}/users/me/messages/send`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${opts.accessToken}`,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ raw }),
+      body: JSON.stringify({ raw, ...(threadId ? { threadId } : {}) }),
     });
     if (!res.ok) throw new Error(`Gmail API send failed (${res.status}): ${await res.text()}`);
     const out = (await res.json()) as { id: string; threadId?: string };
-    return { provider: 'gmail', externalMessageId: out.id, threadId: out.threadId ?? null };
+    return { provider: 'gmail', externalMessageId: out.id, threadId: out.threadId ?? threadId ?? null };
   }
 }
 
@@ -1564,7 +1574,7 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     const extraHeaders = sanitizeOutboundHeaders(input.headers);
     const hasNonXHeaders = extraHeaders.some(([name]) => !name.toLowerCase().startsWith('x-'));
 
-    if (hasNonXHeaders || input.inReplyTo) {
+    if (hasNonXHeaders || input.inReplyTo || (input.references && input.references.length > 0)) {
       const mimeMessage = buildRepOutboundMimeMessage(input, extraHeaders, 'm365');
       const mimeBase64 = Buffer.from(mimeMessage, 'utf8').toString('base64');
       const res = await this.fetchImpl(`${this.baseUrl}/me/sendMail`, {
@@ -1579,7 +1589,7 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       return {
         provider: 'm365',
         externalMessageId: `m365_${input.idempotencyKey}`,
-        threadId: null,
+        threadId: input.threadId?.trim() || null,
       };
     }
 
@@ -1608,7 +1618,7 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     return {
       provider: 'm365',
       externalMessageId: `m365_${input.idempotencyKey}`,
-      threadId: null,
+      threadId: input.threadId?.trim() || null,
     };
   }
 }

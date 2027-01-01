@@ -467,7 +467,9 @@ export function wrapShadowRepMailboxAdapter(
           text: input.text,
           ...(input.html ? { html: input.html } : {}),
           ...(input.headers ? { headers: input.headers } : {}),
+          threadId: input.threadId ?? null,
           inReplyTo: input.inReplyTo ?? null,
+          ...(input.references?.length ? { references: input.references } : {}),
           idempotencyKey: input.idempotencyKey,
         },
         {
@@ -482,7 +484,7 @@ export function wrapShadowRepMailboxAdapter(
       return {
         provider: adapter.provider,
         externalMessageId: res.receiptId,
-        threadId: input.inReplyTo ?? null,
+        threadId: input.threadId ?? input.inReplyTo ?? null,
       };
     },
   };

@@ -190,15 +190,19 @@ describe('Archway CRM shadow safety fence (API + Webhooks + Workers + Calendar)'
     const emailJson = await emailRes.json();
     assert.equal(emailJson.provider, 'shadow_sink');
     assert.equal(emailJson.providerMessageId, 'sink_id_1');
+    assert.equal(emailJson.simulated, true);
+    assert.equal(emailJson.delivery_status, 'simulated');
+    assert.equal(emailJson.activity.simulated, true);
+    assert.equal(emailJson.activity.delivery_status, 'simulated');
 
-    // Live Resend and live Connections webhook received ZERO calls, while SSE listener still fired!
+    // Live Resend and live Connections webhook received ZERO calls, while SSE listener still fired simulated event!
     assert.equal(liveResendCalls, 0);
     assert.equal(liveConnectionsCalls, 0);
-    assert.deepEqual(sseReceived, ['crm_email_sent']);
+    assert.deepEqual(sseReceived, ['crm_email_simulated']);
 
-    // Shadow sink caught BOTH the Resend email AND the ConnectionsEventEmitter webhook!
+    // Shadow sink caught BOTH the Resend email AND the ConnectionsEventEmitter simulated webhook!
     const paths = sink.requests.map((r) => r.url);
-    assert.deepEqual(paths, ['/resend/emails', '/webhook/crm/crm_email_sent']);
+    assert.deepEqual(paths, ['/resend/emails', '/webhook/crm/crm_email_simulated']);
     assert.equal(sink.requests[1].headers['x-archway-signature'], undefined);
     assert.equal(sink.requests[1].headers['x-archway-shadow-target'], 'https://live-connections.example.com/v1/events');
     const serialized = JSON.stringify(sink.requests);

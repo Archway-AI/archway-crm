@@ -24,7 +24,7 @@ See the [database bootstrap measurements and full-stack timing procedure](../doc
 
 New installations use sandbox mail and set `CRM_DISABLE_AUTOMATED_OUTBOUND=1` on the API and worker. Existing environment files are preserved. Recreate both services after changing the interlock. Keep automated commercial cadence enrollment and advancement disabled until the operator has reviewed eligibility and outbound policy.
 
-The Compose defaults advertise loopback URLs. For a hosted installation, set `CRM_PUBLIC_BASE_URL` and `CRM_PORTALS_URL` to your public HTTPS origins. If pairing with Console, configure its issuer, client ID and registered resource URI. Set `ARCHWAY_CONSOLE_RESOURCE_URI` explicitly if it differs from the public API URL. Connect broker credentials are optional and scoped to the API and worker. Action Ledger credentials are optional and scoped to the API.
+The Compose defaults advertise loopback URLs. For a hosted installation, set `CRM_PUBLIC_BASE_URL`, `CRM_APP_URL`, and `CRM_PORTALS_URL` to your public HTTPS origins (the API fails fast at startup if any hosted buyer, approval, Slack, unsubscribe, or OAuth link resolves to loopback unless `CRM_ALLOW_LOOPBACK_PUBLIC_URLS=1` is explicitly set). If pairing with Console, configure its issuer, client ID and registered resource URI. Set `ARCHWAY_CONSOLE_RESOURCE_URI` explicitly if it differs from the public API URL. Connect broker credentials are optional and scoped to the API and worker. Action Ledger credentials are optional and scoped to the API.
 
 On a new seeded stack, run `node --env-file=deploy/.env scripts/smoke-standalone.mjs` with Node 24. It reads a demo company through the API and loads the Today page. The CI standalone job uses an isolated runner and a temporary environment file.
 

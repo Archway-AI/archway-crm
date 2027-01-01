@@ -465,6 +465,45 @@ export class CrmPhase2Repository {
     };
   }
 
+  async recordOutboundMailboxSendEvent(
+    ctx: ActorContext,
+    input: {
+      mailboxId: string;
+      externalMessageId: string;
+      toEmail: string;
+      personId?: string | null;
+      companyId?: string | null;
+      activityId?: string | null;
+      privacyTier: string;
+      occurredAt?: string;
+    },
+  ): Promise<void> {
+    const counterparty = normalizeEmail(input.toEmail) ?? input.toEmail.trim().toLowerCase();
+    const tier =
+      input.privacyTier === 'full_content' || input.privacyTier === 'subject_and_metadata'
+        ? input.privacyTier
+        : 'metadata_only';
+    await withOrgWriteQuery(
+      this.pool,
+      ctx.orgId,
+      `INSERT INTO public.crm_mailbox_sync_events
+         (org_id, mailbox_id, external_message_id, direction, counterparty_email_norm, person_id, company_id, activity_id, privacy_tier, occurred_at)
+       VALUES ($1, $2::uuid, $3, 'outbound', $4, $5::uuid, $6::uuid, $7::uuid, $8, COALESCE($9::timestamptz, now()))
+       ON CONFLICT (org_id, mailbox_id, external_message_id) DO NOTHING`,
+      [
+        ctx.orgId,
+        input.mailboxId,
+        input.externalMessageId,
+        counterparty,
+        input.personId ?? null,
+        input.companyId ?? null,
+        input.activityId ?? null,
+        tier,
+        input.occurredAt ?? null,
+      ],
+    );
+  }
+
   // =========================================================================
   // PUBLIC ASTRO PORTALS (SIGNED TOKENS, QUOTE ROOM, LEAD FORM, BOOKING)
   // =========================================================================

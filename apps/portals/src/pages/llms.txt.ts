@@ -2,7 +2,7 @@ import type { APIRoute } from 'astro';
 import { getCrmApiUrl } from '../lib/portal-client';
 
 function resolvePortalOrigin(request: Request): string {
-  const configured = process.env.PORTALS_URL?.trim() || process.env.CRM_PORTALS_URL?.trim();
+  const configured = process.env.CRM_PORTALS_URL?.trim() || process.env.PORTALS_URL?.trim();
   if (configured && /^https?:\/\//i.test(configured)) {
     return configured.replace(/\/+$/, '');
   }
@@ -38,8 +38,8 @@ export const GET: APIRoute = async ({ request }) => {
 
   const portalOrigin = resolvePortalOrigin(request);
   const publicApiUrl = (
-    process.env.CRM_PUBLIC_API_URL?.trim() ||
     process.env.CRM_PUBLIC_BASE_URL?.trim() ||
+    process.env.CRM_PUBLIC_API_URL?.trim() ||
     (apiUrl && !apiUrl.includes('://crm-api') ? apiUrl : '') ||
     'http://127.0.0.1:4201'
   ).replace(/\/+$/, '');

@@ -675,6 +675,10 @@ export class CrmWorkspaceRepository {
       owner_id: string | null;
       record_title: string;
       contact_email: string | null;
+      mailbox_id: string | null;
+      mailbox_email: string | null;
+      mailbox_provider: string | null;
+      in_reply_to_message_id: string | null;
       latest_direction: 'inbound' | 'outbound';
       latest_subject: string;
       latest_occurred_at: string;
@@ -687,6 +691,9 @@ export class CrmWorkspaceRepository {
         actor_id: string;
         actor_kind: string;
         occurred_at: string;
+        mailbox_id?: string | null;
+        external_message_id?: string | null;
+        simulated?: boolean;
       }>;
       triage_state: {
         status: string;
@@ -747,6 +754,13 @@ export class CrmWorkspaceRepository {
           body_text: string;
           mentions_json: string[] | null;
           created_at: string;
+        }>;
+        mailbox_events: Array<{
+          mailbox_id: string;
+          external_message_id: string;
+          activity_id: string;
+          mailbox_email: string | null;
+          mailbox_provider: string | null;
         }>;
       };
     }>(
@@ -816,17 +830,45 @@ export class CrmWorkspaceRepository {
              ORDER BY created_at DESC, id DESC
              LIMIT 200
            ) n
+         ), '[]'::jsonb),
+         'mailbox_events', COALESCE((
+           SELECT jsonb_agg(row_to_json(me))
+           FROM (
+             SELECT mse.mailbox_id, mse.external_message_id, mse.activity_id,
+                    m.email_address AS mailbox_email, m.provider AS mailbox_provider
+             FROM public.crm_mailbox_sync_events mse
+             JOIN public.crm_mailboxes m ON m.id = mse.mailbox_id
+             WHERE mse.activity_id IN (SELECT id FROM acts)
+           ) me
          ), '[]'::jsonb)
        ) AS payload`,
     );
 
     const payload = res.rows[0]?.payload;
     const activities = payload?.activities ?? [];
+    const mailboxEventByActivityId = new Map<
+      string,
+      {
+        mailbox_id: string;
+        external_message_id: string;
+        mailbox_email: string | null;
+        mailbox_provider: string | null;
+      }
+    >();
+    for (const me of payload?.mailbox_events ?? []) {
+      if (me.activity_id && !mailboxEventByActivityId.has(me.activity_id)) {
+        mailboxEventByActivityId.set(me.activity_id, me);
+      }
+    }
     const grouped = new Map<
       string,
       {
         object_slug: string;
         record_id: string;
+        mailbox_id: string | null;
+        mailbox_email: string | null;
+        mailbox_provider: string | null;
+        in_reply_to_message_id: string | null;
         messages: Array<{
           id: string;
           direction: 'inbound' | 'outbound';
@@ -835,6 +877,9 @@ export class CrmWorkspaceRepository {
           actor_id: string;
           actor_kind: string;
           occurred_at: string;
+          mailbox_id?: string | null;
+          external_message_id?: string | null;
+          simulated?: boolean;
         }>;
       }
     >();
@@ -847,10 +892,30 @@ export class CrmWorkspaceRepository {
         lowerSummary.startsWith('received') ||
         row.actor_kind === 'buyer' ||
         row.actor_id === 'cloudflare-reply-worker';
+      const isSimulated =
+        lowerSummary.startsWith('[simulated') ||
+        lowerSummary.startsWith('simulated email');
+      const mbEvent = mailboxEventByActivityId.get(row.id) ?? null;
       let entry = grouped.get(key);
       if (!entry) {
-        entry = { object_slug: row.object_slug, record_id: row.record_id, messages: [] };
+        entry = {
+          object_slug: row.object_slug,
+          record_id: row.record_id,
+          mailbox_id: null,
+          mailbox_email: null,
+          mailbox_provider: null,
+          in_reply_to_message_id: null,
+          messages: [],
+        };
         grouped.set(key, entry);
+      }
+      if (mbEvent && !entry.mailbox_id) {
+        entry.mailbox_id = mbEvent.mailbox_id;
+        entry.mailbox_email = mbEvent.mailbox_email;
+        entry.mailbox_provider = mbEvent.mailbox_provider;
+      }
+      if (mbEvent?.external_message_id && !entry.in_reply_to_message_id) {
+        entry.in_reply_to_message_id = mbEvent.external_message_id;
       }
       entry.messages.push({
         id: row.id,
@@ -860,6 +925,10 @@ export class CrmWorkspaceRepository {
         actor_id: row.actor_id,
         actor_kind: row.actor_kind,
         occurred_at: row.occurred_at,
+        ...(mbEvent
+          ? { mailbox_id: mbEvent.mailbox_id, external_message_id: mbEvent.external_message_id }
+          : {}),
+        ...(isSimulated ? { simulated: true } : {}),
       });
     }
 
@@ -921,6 +990,10 @@ export class CrmWorkspaceRepository {
         owner_id: owners.get(key) ?? null,
         record_title: meta?.title ?? `${g.object_slug} ${g.record_id.slice(0, 8)}`,
         contact_email: extractedEmail,
+        mailbox_id: g.mailbox_id,
+        mailbox_email: g.mailbox_email,
+        mailbox_provider: g.mailbox_provider,
+        in_reply_to_message_id: g.in_reply_to_message_id,
         latest_direction: latest.direction,
         latest_subject: latest.summary,
         latest_occurred_at: latest.occurred_at,
