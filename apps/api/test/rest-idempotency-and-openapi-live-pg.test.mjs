@@ -291,6 +291,180 @@ describe('OpenAPI 3.1 route coverage, typed $ref schemas, and gzipped byte budge
       assert.equal(actualRef, expectedRef, `${method} ${routePath} (${statusCode}) schema $ref`);
     }
   });
+
+  it('matches live handler schemas, enums, required fields, and status codes across all repaired OpenAPI contracts', () => {
+    const spec = buildCrmOpenApiSpec('http://127.0.0.1:4201');
+    const schemas = spec.components.schemas;
+
+    // 1. POST /v1/agent/ask/execute
+    assert.deepEqual(schemas.AskExecuteRequest.properties.mode.enum, ['execute', 'queue_autopilot']);
+    assert.equal(schemas.AskExecuteRequest.properties.deal_id, undefined);
+
+    // 2. CadenceEnvelope & CadenceBatchRequest template_revision
+    assert.equal(schemas.CadenceEnvelope.properties.template_revision.type, 'string');
+    assert.equal(schemas.CadenceBatchRequest.properties.template_revision.type, 'string');
+    assert.equal(schemas.CadenceBatchRequest.properties.max_batch_size.type, 'integer');
+
+    // 3. POST /v1/objects/{slug}/export.csv (RecordExportCsvRequest)
+    assert.deepEqual(
+      Object.keys(schemas.RecordExportCsvRequest.properties).sort(),
+      ['bom', 'columns', 'filter', 'max_rows', 'search', 'sort'],
+    );
+    assert.equal(schemas.RecordExportCsvRequest.additionalProperties, false);
+    assert.equal(schemas.RecordExportCsvRequest.properties.fields, undefined);
+    assert.equal(schemas.RecordExportCsvRequest.properties.limit, undefined);
+
+    // 4. POST /v1/validation-rules (ValidationRuleUpsertRequest)
+    assert.equal(schemas.ValidationRuleUpsertRequest.properties.conditions.type, 'object');
+    assert.equal(schemas.ValidationRuleUpsertRequest.properties.requirements.type, 'object');
+
+    // 5. POST /v1/connectors/mcp (McpConnectorUpsertRequest)
+    assert.deepEqual(
+      Object.keys(schemas.McpConnectorUpsertRequest.properties).sort(),
+      [
+        'allow_in_playbooks',
+        'allow_writes',
+        'auth_mode',
+        'credential_ref',
+        'endpoint_url',
+        'name',
+        'slug',
+        'status',
+        'transport',
+      ],
+    );
+    assert.deepEqual(schemas.McpConnectorUpsertRequest.properties.auth_mode.enum, [
+      'none',
+      'sealed_vault_ref',
+      'connect_binding_ref',
+      'estate_oidc',
+    ]);
+    assert.deepEqual(schemas.McpConnectorUpsertRequest.properties.transport.enum, [
+      'streamable_http',
+      'archway_estate',
+    ]);
+    assert.deepEqual(schemas.McpConnectorUpsertRequest.properties.status.enum, ['active', 'paused', 'error']);
+    assert.equal(schemas.McpConnectorUpsertRequest.properties.enabled, undefined);
+    assert.equal(schemas.McpConnectorUpsertRequest.properties.allowed_tools, undefined);
+
+    // 6. POST /v1/quotes/{quoteId}/decide (QuoteDecideRequest)
+    assert.deepEqual(schemas.QuoteDecideRequest.properties.decision.enum, ['approve', 'decline']);
+    assert.ok(spec.paths['/v1/quotes/{quoteId}/decide'].post.responses['200']);
+    assert.ok(spec.paths['/v1/quotes/{quoteId}/decide'].post.responses['202']);
+
+    // 7. PUT /v1/quotes/{id}/signers (QuoteSignersPutRequest)
+    const signerItem = schemas.QuoteSignersPutRequest.properties.signers.items;
+    assert.equal(signerItem.properties.role, undefined);
+    assert.deepEqual(signerItem.properties.signer_role.enum, ['business', 'legal', 'finance', 'executive']);
+    assert.deepEqual([...signerItem.required].sort(), ['signer_email', 'signer_name']);
+
+    // 8. POST /v1/oauth/{provider}/start (OAuthStartRequest)
+    assert.deepEqual(schemas.OAuthStartRequest.properties.scope_preset.enum, [
+      'mail_only',
+      'calendar_only',
+      'mail_and_calendar',
+    ]);
+
+    // 9. PUT /v1/agent/settings (AgentSettingsPutRequest)
+    const expectedAgentModes = ['ask', 'ask_every_time', 'auto_run', 'auto_approve', 'always_allow', 'never'];
+    for (const key of ['record_writes', 'record_edits', 'external_http', 'external_calls']) {
+      assert.deepEqual(schemas.AgentSettingsPutRequest.properties[key].enum, expectedAgentModes);
+    }
+
+    // 10. POST /v1/formula-fields (FormulaFieldUpsertRequest)
+    assert.deepEqual(schemas.FormulaFieldUpsertRequest.properties.output_type.enum, [
+      'number',
+      'currency',
+      'boolean',
+      'text',
+    ]);
+
+    // 11. POST /v1/mailboxes/imap (ImapMailboxConnectRequest)
+    assert.deepEqual(schemas.ImapMailboxConnectRequest.properties.privacy_tier.enum, [
+      'metadata_only',
+      'subject_and_metadata',
+      'full_content',
+    ]);
+
+    // 12. POST /v1/agent/ask/apply-schema (AskApplySchemaRequest)
+    assert.equal(schemas.AskApplySchemaRequest.properties.launch_backfill, undefined);
+    assert.equal(schemas.AskApplySchemaRequest.properties.run_backfill.type, 'boolean');
+    assert.equal(schemas.AskApplySchemaRequest.properties.backfill_prompt.type, 'string');
+    assert.deepEqual([...schemas.AskApplySchemaRequest.required].sort(), ['field_slug', 'object_slug']);
+    assert.ok(spec.paths['/v1/agent/ask/apply-schema'].post.responses['201']);
+
+    // 13. POST /v1/capture/scan (CaptureScanRequest)
+    assert.equal(schemas.CaptureScanRequest.properties.since, undefined);
+    assert.equal(schemas.CaptureScanRequest.properties.mailbox_id, undefined);
+    assert.equal(schemas.CaptureScanRequest.properties.lookback_days.type, 'integer');
+
+    // 14. POST /v1/inbox/threads/{threadKey}/copilot-draft (InboxCopilotDraftRequest)
+    assert.deepEqual(schemas.InboxCopilotDraftRequest.properties.tone.enum, [
+      'concise',
+      'warm',
+      'executive',
+      'objection_handle',
+    ]);
+
+    // 15. POST /v1/sequence-templates (SequenceTemplateUpsertRequest)
+    assert.equal(schemas.SequenceTemplateUpsertRequest.properties.active, undefined);
+    assert.deepEqual(schemas.SequenceTemplateUpsertRequest.properties.status.enum, ['active', 'paused', 'archived']);
+    assert.equal(schemas.SequenceTemplateUpsertRequest.properties.stop_on_reply.type, 'boolean');
+    assert.equal(schemas.SequenceTemplateUpsertRequest.properties.stop_on_deal_close.type, 'boolean');
+
+    // 16. POST /v1/deals/{id}/milestones & PATCH /v1/deals/{id}/milestones/{milestoneId}
+    assert.equal(schemas.DealMilestoneUpsertRequest.properties.description, undefined);
+    assert.equal(schemas.DealMilestoneUpsertRequest.properties.sort_order, undefined);
+    assert.equal(schemas.DealMilestoneUpsertRequest.properties.id.format, 'uuid');
+    assert.ok(schemas.DealMilestoneUpsertRequest.properties.owner_name);
+    assert.equal(schemas.DealMilestoneUpsertRequest.properties.position.type, 'integer');
+    assert.deepEqual(Object.keys(schemas.DealMilestonePatchRequest.properties), ['status']);
+
+    // 17. PUT /v1/governance/policies (GovernancePoliciesPutRequest & WorkspaceEnvelope)
+    assert.equal(schemas.GovernancePoliciesPutRequest.properties.policies.type, 'array');
+    assert.deepEqual(
+      Object.keys(schemas.GovernancePoliciesPutRequest.properties.policies.items.properties).sort(),
+      ['channel', 'domain', 'level'],
+    );
+    assert.equal(schemas.WorkspaceEnvelope.properties.policies.type, 'array');
+
+    // 18. Minor gaps + status codes + full-sweep checks
+    assert.deepEqual(schemas.EmailTrackingEventCreateRequest.properties.event_type.enum, [
+      'sent',
+      'open',
+      'click',
+      'reply',
+      'bounce',
+      'unsubscribe',
+    ]);
+    assert.deepEqual(schemas.UserMemoryCreateRequest.properties.kind.enum, [
+      'preference',
+      'follow_up',
+      'correction',
+      'context',
+    ]);
+    assert.deepEqual(schemas.PublicMilestoneToggleRequest.properties.status.enum, [
+      'pending',
+      'in_progress',
+      'completed',
+      'blocked',
+    ]);
+    assert.equal(schemas.StaleDealRescueAutopilotRequest.properties.note, undefined);
+    assert.equal(schemas.StaleDealRescueAutopilotRequest.properties.days_since_activity.type, 'number');
+    assert.equal(schemas.StaleDealRescueAutopilotRequest.properties.person_id.format, 'uuid');
+    assert.ok(spec.paths['/v1/autopilot/pricing-objection'].post.responses['201']);
+    assert.equal(spec.paths['/v1/autopilot/pricing-objection'].post.responses['200'], undefined);
+    assert.ok(spec.paths['/v1/autopilot/stale-deal-rescue'].post.responses['201']);
+    assert.equal(spec.paths['/v1/autopilot/stale-deal-rescue'].post.responses['200'], undefined);
+    assert.deepEqual(schemas.ConfigPackEnvelopeRequest.properties.expectedRevision.type, ['string', 'null']);
+    assert.deepEqual(schemas.ConfigEnvelope.properties.revision.type, ['string', 'null']);
+    assert.equal(schemas.ExecutiveDigestRequest.properties.dispatch_slack, undefined);
+    assert.equal(schemas.EvidenceDropRequest.properties.custom_fields, undefined);
+    assert.ok(spec.paths['/v1/gtm/simulate-journey'].post.responses['201']);
+    assert.ok(spec.paths['/v1/clipper/upsert'].post.responses['201']);
+    assert.ok(spec.paths['/v1/estate/helpdesk/ticket'].post.responses['200']);
+    assert.equal(spec.paths['/v1/estate/helpdesk/ticket'].post.responses['201'], undefined);
+  });
 });
 
 describe(
@@ -1722,6 +1896,299 @@ describe(
         if (prevCustomSecret === undefined) delete process.env.CRM_SLACK_CUSTOM_ORG_SECRET;
         else process.env.CRM_SLACK_CUSTOM_ORG_SECRET = prevCustomSecret;
       }
+    });
+
+    it('accepts OpenAPI spec-derived payloads end-to-end across repaired live PG18 endpoints and returns documented status codes', async () => {
+      const app = makeApiInstance(ORG_A);
+      const spec = buildCrmOpenApiSpec('http://127.0.0.1:4201');
+      const schemas = spec.components.schemas;
+
+      // Helper to verify every top-level key we send is declared in the OpenAPI request schema.
+      const assertConformsKeys = (schemaName, payload) => {
+        const schema = schemas[schemaName];
+        assert.ok(schema?.properties, `missing schema ${schemaName}`);
+        for (const key of Object.keys(payload)) {
+          assert.ok(Object.hasOwn(schema.properties, key), `payload key '${key}' not declared in ${schemaName}`);
+        }
+        for (const reqKey of schema.required ?? []) {
+          assert.ok(Object.hasOwn(payload, reqKey), `required key '${reqKey}' missing from payload for ${schemaName}`);
+        }
+      };
+
+      // Seed a deal + quote for deal-room, signers, and autopilot endpoints.
+      const dealRes = await app.fetch(
+        new Request('http://local/v1/objects/deal/records', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify({
+            title: 'OpenAPI Contract Verification Deal',
+            amount_cents: 500_000,
+            currency: 'USD',
+          }),
+        }),
+      );
+      assert.equal(dealRes.status, 201);
+      const dealId = (await dealRes.json()).record.id;
+
+      const quoteRes = await app.fetch(
+        new Request(`http://local/v1/deals/${dealId}/quotes`, {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify({
+            title: 'Contract Test Quote',
+            currency: 'USD',
+            line_items: [{ name: 'Platform Seat', quantity: 5, unit_price_cents: 100_000 }],
+          }),
+        }),
+      );
+      assert.equal(quoteRes.status, 201);
+      const quoteId = (await quoteRes.json()).quote.id;
+
+      // 1. POST /v1/objects/{slug}/export.csv (RecordExportCsvRequest)
+      const exportPayload = { search: 'acme', columns: ['name', 'domain'], max_rows: 100, bom: false };
+      assertConformsKeys('RecordExportCsvRequest', exportPayload);
+      const exportRes = await app.fetch(
+        new Request('http://local/v1/objects/company/export.csv', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify(exportPayload),
+        }),
+      );
+      assert.equal(exportRes.status, 200);
+      assert.match(exportRes.headers.get('content-type') ?? '', /text\/csv/);
+
+      // 2. POST /v1/validation-rules (ValidationRuleUpsertRequest — object conditions/requirements)
+      const rulePayload = {
+        slug: 'require_close_plan',
+        name: 'Require Close Plan',
+        object_slug: 'deal',
+        conditions: { stage_slug: 'proposal' },
+        requirements: { required_fields: ['close_date'] },
+      };
+      assertConformsKeys('ValidationRuleUpsertRequest', rulePayload);
+      const ruleRes = await app.fetch(
+        new Request('http://local/v1/validation-rules', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify(rulePayload),
+        }),
+      );
+      assert.equal(ruleRes.status, 201);
+      assert.ok(spec.paths['/v1/validation-rules'].post.responses[String(ruleRes.status)]);
+
+      // 3. POST /v1/formula-fields (FormulaFieldUpsertRequest — output_type: 'currency')
+      const formulaPayload = {
+        slug: 'weighted_value',
+        object_slug: 'deal',
+        label: 'Weighted Value',
+        expression: 'amount_cents * 0.5',
+        output_type: 'currency',
+      };
+      assertConformsKeys('FormulaFieldUpsertRequest', formulaPayload);
+      const formulaRes = await app.fetch(
+        new Request('http://local/v1/formula-fields', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify(formulaPayload),
+        }),
+      );
+      assert.equal(formulaRes.status, 201);
+      assert.equal((await formulaRes.json()).field.output_type, 'currency');
+
+      // 4. POST /v1/connectors/mcp (McpConnectorUpsertRequest)
+      const connectorPayload = {
+        slug: 'docs_mcp_contract',
+        name: 'Docs MCP Contract',
+        endpoint_url: 'https://mcp.example.com/v1',
+        transport: 'streamable_http',
+        auth_mode: 'none',
+        allow_in_playbooks: false,
+        allow_writes: false,
+        status: 'active',
+      };
+      assertConformsKeys('McpConnectorUpsertRequest', connectorPayload);
+      const connectorRes = await app.fetch(
+        new Request('http://local/v1/connectors/mcp', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify(connectorPayload),
+        }),
+      );
+      assert.equal(connectorRes.status, 201);
+
+      // 5. PUT /v1/governance/policies (GovernancePoliciesPutRequest — array policies)
+      const policyPayload = {
+        policies: [{ channel: 'agents', domain: 'data_model', level: 'owners_and_admins' }],
+      };
+      assertConformsKeys('GovernancePoliciesPutRequest', policyPayload);
+      const policyRes = await app.fetch(
+        new Request('http://local/v1/governance/policies', {
+          method: 'PUT',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify(policyPayload),
+        }),
+      );
+      assert.equal(policyRes.status, 200);
+      assert.ok(Array.isArray((await policyRes.json()).policies));
+
+      // 6. PUT /v1/agent/settings (AgentSettingsPutRequest)
+      const settingsPayload = { record_writes: 'auto_run', external_http: 'ask_every_time' };
+      assertConformsKeys('AgentSettingsPutRequest', settingsPayload);
+      const settingsRes = await app.fetch(
+        new Request('http://local/v1/agent/settings', {
+          method: 'PUT',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify(settingsPayload),
+        }),
+      );
+      assert.equal(settingsRes.status, 200);
+
+      // 7. POST /v1/sequence-templates (SequenceTemplateUpsertRequest) + POST /v1/cadences/preview-batch (CadenceBatchRequest -> string template_revision)
+      const seqPayload = {
+        slug: 'openapi_contract_seq',
+        name: 'OpenAPI Contract Sequence',
+        status: 'active',
+        stop_on_reply: true,
+        stop_on_deal_close: true,
+        steps: [{ delay_days: 0, subject: 'Quick hello', body_template: 'Checking in on your timeline.' }],
+      };
+      assertConformsKeys('SequenceTemplateUpsertRequest', seqPayload);
+      const seqRes = await app.fetch(
+        new Request('http://local/v1/sequence-templates', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify(seqPayload),
+        }),
+      );
+      assert.equal(seqRes.status, 201);
+      const seqBody = await seqRes.json();
+      assert.equal(seqBody.template.status, 'active');
+      assert.equal(seqBody.template.stop_on_reply, true);
+      assert.equal(seqBody.template.stop_on_deal_close, true);
+
+      const personRes = await app.fetch(
+        new Request('http://local/v1/objects/person/records', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify({
+            first_name: 'Taylor',
+            last_name: 'Contract',
+            primary_email: 'taylor.contract@buyer.example',
+          }),
+        }),
+      );
+      assert.equal(personRes.status, 201);
+      const personId = (await personRes.json()).record.id;
+
+      const previewPayload = {
+        sequence_slug: 'openapi_contract_seq',
+        person_ids: [personId],
+        max_batch_size: 10,
+      };
+      assertConformsKeys('CadenceBatchRequest', previewPayload);
+      const previewRes = await app.fetch(
+        new Request('http://local/v1/cadences/preview-batch', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify(previewPayload),
+        }),
+      );
+      assert.equal(previewRes.status, 200);
+      const previewBody = await previewRes.json();
+      assert.equal(typeof previewBody.template_revision, 'string');
+      assert.ok(previewBody.template_revision.length >= 16);
+
+      // 8. POST /v1/deals/{id}/milestones & PUT /v1/quotes/{id}/signers
+      const milestonePayload = {
+        title: 'Security Questionnaire',
+        owner_side: 'buyer',
+        owner_name: 'Pat Security',
+        status: 'pending',
+        position: 0,
+      };
+      assertConformsKeys('DealMilestoneUpsertRequest', milestonePayload);
+      const msRes = await app.fetch(
+        new Request(`http://local/v1/deals/${dealId}/milestones`, {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify(milestonePayload),
+        }),
+      );
+      assert.equal(msRes.status, 201);
+
+      const signersPayload = {
+        signers: [
+          {
+            signer_role: 'legal',
+            signer_name: 'Alex Counsel',
+            signer_email: 'alex.counsel@buyer.example',
+            signing_order: 1,
+          },
+        ],
+      };
+      assertConformsKeys('QuoteSignersPutRequest', signersPayload);
+      const signersRes = await app.fetch(
+        new Request(`http://local/v1/quotes/${quoteId}/signers`, {
+          method: 'PUT',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify(signersPayload),
+        }),
+      );
+      assert.equal(signersRes.status, 200);
+      assert.equal((await signersRes.json()).signers[0].signer_role, 'legal');
+
+      // 9. POST /v1/autopilot/pricing-objection & /v1/autopilot/stale-deal-rescue (status 201)
+      const pricingPayload = {
+        deal_id: dealId,
+        buyer_email: 'cfo@buyer.example',
+        requested_discount_bps: 750,
+        objection_summary: 'Requesting 7.5% multi-year discount',
+      };
+      assertConformsKeys('PricingObjectionAutopilotRequest', pricingPayload);
+      const pricingRes = await app.fetch(
+        new Request('http://local/v1/autopilot/pricing-objection', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify(pricingPayload),
+        }),
+      );
+      assert.equal(pricingRes.status, 201);
+      assert.ok(spec.paths['/v1/autopilot/pricing-objection'].post.responses['201']);
+
+      const rescuePayload = { deal_id: dealId, days_since_activity: 21 };
+      assertConformsKeys('StaleDealRescueAutopilotRequest', rescuePayload);
+      const rescueRes = await app.fetch(
+        new Request('http://local/v1/autopilot/stale-deal-rescue', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify(rescuePayload),
+        }),
+      );
+      assert.equal(rescueRes.status, 201);
+      assert.ok(spec.paths['/v1/autopilot/stale-deal-rescue'].post.responses['201']);
+
+      // 10. POST /v1/email-tracking/events ('unsubscribe') & POST /v1/agent/memory ('follow_up')
+      const trackPayload = { message_ref: 'msg_contract_1', event_type: 'unsubscribe' };
+      assertConformsKeys('EmailTrackingEventCreateRequest', trackPayload);
+      const trackRes = await app.fetch(
+        new Request('http://local/v1/email-tracking/events', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify(trackPayload),
+        }),
+      );
+      assert.equal(trackRes.status, 201);
+
+      const memPayload = { content: 'Always confirm renewal dates with procurement', kind: 'follow_up' };
+      assertConformsKeys('UserMemoryCreateRequest', memPayload);
+      const memRes = await app.fetch(
+        new Request('http://local/v1/agent/memory', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify(memPayload),
+        }),
+      );
+      assert.equal(memRes.status, 201);
     });
   },
 );

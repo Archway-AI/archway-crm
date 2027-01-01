@@ -319,7 +319,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       ai: anyObj,
     }),
     ConfigEnvelope: envelope({
-      revision: { type: 'integer' },
+      revision: { type: ['string', 'null'] },
       plan_hash: { type: 'string' },
       dry_run: { type: 'boolean' },
       pack: anyObj,
@@ -389,7 +389,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     WarrantEnvelope: envelope({
       mode: { type: 'string', enum: ['local', 'external'] },
       actionId: { type: 'string' },
-      status: { type: 'string', enum: ['pending', 'approved', 'rejected', 'consumed', 'expired'] },
+      status: { type: 'string', enum: ['pending', 'pending_approval', 'approved', 'rejected', 'consumed', 'expired'] },
       warrant_token: { type: 'string' },
       expires_at: { type: 'string', format: 'date-time' },
       warrant: { anyOf: [anyObj, { type: 'null' }] },
@@ -476,7 +476,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       enrolled: anyArr,
       skipped: anyArr,
       template_id: { type: 'string' },
-      template_revision: { type: 'integer' },
+      template_revision: { type: 'string' },
     }),
     TaskEnvelope: envelope({
       task: anyObj,
@@ -544,6 +544,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     AgentProposalEnvelope: envelope({
       proposal: anyObj,
       proposals: anyArr,
+      result: anyObj,
       status: { type: 'string' },
       queued_count: { type: 'integer' },
     }),
@@ -597,13 +598,16 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       layout: anyObj,
       views: anyArr,
       view: anyObj,
-      policies: anyObj,
+      policy: anyObj,
+      policies: anyArr,
       settings: anyObj,
       deleted_items: anyArr,
       readiness: anyObj,
     }),
     PortalTokenEnvelope: envelope({
-      token: anyObj,
+      token: { type: 'string' },
+      portal: anyObj,
+      portals: anyArr,
       tokens: anyArr,
       portal_url: { type: 'string', format: 'uri' },
       room_url: { type: 'string', format: 'uri' },
@@ -860,8 +864,8 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
         pack: { $ref: '#/components/schemas/CrmConfigPack' },
         dryRun: { type: 'boolean', default: true },
         prune: { type: 'boolean', default: false },
-        expectedRevision: { type: 'integer', minimum: 0 },
-        expectedPlanHash: { type: 'string' },
+        expectedRevision: { type: ['string', 'null'] },
+        expectedPlanHash: { type: ['string', 'null'] },
       },
       { required: ['pack'] },
     ),
@@ -873,12 +877,50 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       compact: { type: 'boolean', default: false },
       fields: strArr,
     }),
-    RecordExportCsvRequest: obj({
-      filter: { anyOf: [anyObj, { type: 'null' }] },
-      sort: { anyOf: [anyObj, { type: 'null' }] },
-      fields: strArr,
-      limit: { type: 'integer', minimum: 1, maximum: 50_000, default: 10_000 },
-    }),
+    RecordExportCsvRequest: obj(
+      {
+        filter: { anyOf: [anyObj, { type: 'null' }] },
+        search: { type: ['string', 'null'], maxLength: 500 },
+        sort: {
+          anyOf: [
+            obj(
+              {
+                field: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,62}$' },
+                dir: { type: 'string', enum: ['asc', 'desc'], default: 'desc' },
+              },
+              { required: ['field'] },
+            ),
+            { type: 'null' },
+          ],
+        },
+        columns: {
+          anyOf: [
+            {
+              type: 'array',
+              minItems: 1,
+              maxItems: 100,
+              items: {
+                anyOf: [
+                  { type: 'string' },
+                  obj(
+                    {
+                      key: { type: 'string' },
+                      label: { type: 'string', maxLength: 128 },
+                      money: { type: 'boolean' },
+                    },
+                    { required: ['key'] },
+                  ),
+                ],
+              },
+            },
+            { type: 'null' },
+          ],
+        },
+        max_rows: { type: ['integer', 'null'], minimum: 1, maximum: 50_000, default: 10_000 },
+        bom: { type: ['boolean', 'null'], default: false },
+      },
+      { additionalProperties: false },
+    ),
     RecordMutationRequest: obj(
       {
         name: { type: 'string' },
@@ -906,7 +948,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     ),
     QuoteDecideRequest: obj(
       {
-        decision: { type: 'string', enum: ['approve', 'decline', 'supersede'] },
+        decision: { type: 'string', enum: ['approve', 'decline'] },
         reason_code: { type: 'string' },
         note: { type: 'string' },
         recipient_email: { type: 'string', format: 'email' },
@@ -928,8 +970,13 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
         smtp_host: { type: 'string' },
         smtp_port: { type: 'integer', minimum: 1, maximum: 65535 },
         caldav_url: { type: 'string', format: 'uri' },
-        privacy_tier: { type: 'string', enum: ['private', 'metadata_only', 'shared'] },
-        daily_send_cap: { type: 'integer', minimum: 1 },
+        timezone: { type: 'string', default: 'America/New_York' },
+        privacy_tier: {
+          type: 'string',
+          enum: ['metadata_only', 'subject_and_metadata', 'full_content'],
+          default: 'metadata_only',
+        },
+        daily_send_cap: { type: 'integer', minimum: 1, maximum: 500, default: 100 },
       },
       { required: ['email_address', 'password', 'imap_host', 'imap_port', 'smtp_host', 'smtp_port'] },
     ),
@@ -962,29 +1009,25 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     WarrantRejectRequest: obj({
       reason: { type: 'string', maxLength: 500 },
     }),
-    DealMilestoneUpsertRequest: obj(
-      {
-        title: { type: 'string', minLength: 1 },
-        description: { type: 'string' },
-        owner_side: { type: 'string', enum: ['seller', 'buyer', 'joint'], default: 'joint' },
-        due_date: { type: ['string', 'null'] },
-        status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked'], default: 'pending' },
-        sort_order: { type: 'integer' },
-      },
-      { required: ['title'] },
-    ),
+    DealMilestoneUpsertRequest: obj({
+      id: { type: 'string', format: 'uuid' },
+      title: { type: 'string', minLength: 1, maxLength: 240 },
+      owner_side: { type: 'string', enum: ['buyer', 'seller', 'joint'], default: 'joint' },
+      owner_name: { type: ['string', 'null'], maxLength: 160 },
+      due_date: { type: ['string', 'null'], format: 'date' },
+      status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked'], default: 'pending' },
+      position: { type: 'integer', minimum: 0 },
+    }),
     DealMilestonePatchRequest: obj(
       {
         status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked'] },
-        title: { type: 'string' },
-        due_date: { type: ['string', 'null'] },
       },
       { required: ['status'] },
     ),
     DealCommentCreateRequest: obj(
       {
-        body_text: { type: 'string', minLength: 1 },
-        author_name: { type: 'string' },
+        body_text: { type: 'string', minLength: 1, maxLength: 5000 },
+        author_name: { type: 'string', maxLength: 160 },
         author_email: { type: 'string', format: 'email' },
         quote_id: { type: 'string', format: 'uuid' },
       },
@@ -994,14 +1037,15 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       {
         signers: {
           type: 'array',
+          maxItems: 20,
           items: obj(
             {
-              role: { type: 'string' },
-              signer_name: { type: 'string' },
+              signer_role: { type: 'string', enum: ['business', 'legal', 'finance', 'executive'], default: 'business' },
+              signer_name: { type: 'string', minLength: 1, maxLength: 160 },
               signer_email: { type: 'string', format: 'email' },
               signing_order: { type: 'integer', minimum: 1 },
             },
-            { required: ['signer_email'] },
+            { required: ['signer_name', 'signer_email'] },
           ),
         },
       },
@@ -1009,20 +1053,24 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     ),
     PublicQuoteCommentRequest: obj(
       {
-        author_name: { type: 'string', minLength: 1 },
+        author_name: { type: 'string', minLength: 1, maxLength: 160 },
         author_email: { type: 'string', format: 'email' },
-        body_text: { type: 'string', minLength: 1 },
+        body_text: { type: 'string', minLength: 1, maxLength: 5000 },
       },
       { required: ['author_name', 'body_text'] },
     ),
     PublicMilestoneToggleRequest: obj(
       {
-        status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] },
+        status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked'] },
       },
       { required: ['status'] },
     ),
     OAuthStartRequest: obj({
-      scope_preset: { type: 'string', enum: ['mail', 'calendar', 'mail_and_calendar'] },
+      scope_preset: {
+        type: 'string',
+        enum: ['mail_only', 'calendar_only', 'mail_and_calendar'],
+        default: 'mail_and_calendar',
+      },
       return_to: { type: 'string' },
       login_hint: { type: 'string', format: 'email' },
     }),
@@ -1038,7 +1086,8 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
         person_ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
         mailbox_ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
         template_id: { type: 'string', format: 'uuid' },
-        template_revision: { type: 'integer', minimum: 1 },
+        template_revision: { type: 'string', minLength: 1 },
+        max_batch_size: { type: 'integer', minimum: 1 },
       },
       { required: ['sequence_slug', 'person_ids'] },
     ),
@@ -1049,10 +1098,26 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       {
         slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
         name: { type: 'string', minLength: 1 },
-        description: { type: 'string' },
+        description: { type: ['string', 'null'] },
+        status: { type: 'string', enum: ['active', 'paused', 'archived'], default: 'active' },
+        stop_on_reply: { type: 'boolean', default: true },
+        stop_on_deal_close: { type: 'boolean', default: true },
         ab_enabled: { type: 'boolean', default: false },
-        active: { type: 'boolean', default: true },
-        steps: anyArr,
+        steps: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 10,
+          items: obj(
+            {
+              delay_days: { type: 'integer', minimum: 0, maximum: 90 },
+              subject: { type: 'string', minLength: 1, maxLength: 200 },
+              body_template: { type: 'string', minLength: 1, maxLength: 8000 },
+              subject_b: { type: 'string', maxLength: 200 },
+              body_template_b: { type: 'string', maxLength: 8000 },
+            },
+            { required: ['delay_days', 'subject', 'body_template'] },
+          ),
+        },
       },
       { required: ['slug', 'name', 'steps'] },
     ),
@@ -1071,7 +1136,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       { required: ['body_text'] },
     ),
     InboxCopilotDraftRequest: obj({
-      tone: { type: 'string', enum: ['concise', 'warm', 'executive', 'direct'] },
+      tone: { type: 'string', enum: ['concise', 'warm', 'executive', 'objection_handle'] },
       instruction: { type: 'string' },
     }),
     AskLegacyRequest: obj(
@@ -1085,37 +1150,53 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     ),
     AskExecuteRequest: obj(
       {
-        session_id: { type: 'string' },
-        action_id: { type: 'string' },
-        mode: { type: 'string', enum: ['execute', 'propose'] },
-        deal_id: { type: 'string', format: 'uuid' },
+        session_id: { type: 'string', minLength: 1 },
+        action_id: { type: 'string', minLength: 1 },
+        mode: { type: 'string', enum: ['execute', 'queue_autopilot'], default: 'execute' },
       },
       { required: ['session_id', 'action_id'] },
     ),
     AskApplySchemaRequest: obj(
       {
-        object_slug: { type: 'string' },
-        field_slug: { type: 'string' },
+        object_slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
+        field_slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,62}$' },
         label: { type: 'string' },
-        field_type: { type: 'string' },
+        field_type: { type: 'string', default: 'text' },
         options: strArr,
-        launch_backfill: { type: 'boolean', default: false },
+        run_backfill: { type: 'boolean', default: false },
+        backfill_prompt: { type: 'string' },
       },
-      { required: ['object_slug', 'field_slug', 'label', 'field_type'] },
+      { required: ['object_slug', 'field_slug'] },
     ),
     CaptureScanRequest: obj({
-      since: { type: 'string', format: 'date-time' },
+      lookback_days: { type: 'integer', minimum: 1 },
       limit: { type: 'integer', minimum: 1, maximum: 500 },
-      mailbox_id: { type: 'string', format: 'uuid' },
     }),
     CaptureAcceptBatchRequest: obj({
       ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
       min_confidence: { type: 'number', minimum: 0, maximum: 1 },
     }),
     CapturePolicyPutRequest: obj({
-      capture_mode: { type: 'string', enum: ['off', 'on_reply', 'on_outbound', 'always'] },
+      capture_mode: { type: 'string', enum: ['off', 'on_reply', 'on_outbound', 'on_outreach', 'always'] },
+      mode: { type: 'string', enum: ['off', 'on_reply', 'on_outbound', 'on_outreach', 'always'] },
       mailbox_key: { type: 'string' },
-      exclusion_categories: anyArr,
+      exclusion_categories: {
+        type: 'array',
+        items: obj({
+          slug: { type: 'string' },
+          name: { type: 'string' },
+          label: { type: 'string' },
+          description: { type: 'string' },
+          applies_to: {
+            anyOf: [
+              { type: 'string', enum: ['email', 'calendar', 'booking', 'transcript'] },
+              { type: 'array', items: { type: 'string', enum: ['email', 'calendar', 'booking', 'transcript'] } },
+            ],
+          },
+          enabled: { type: 'boolean', default: true },
+          keywords: strArr,
+        }),
+      },
     }),
     FilesystemWriteRequest: obj(
       {
@@ -1132,44 +1213,76 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       { required: ['to_path'] },
     ),
-    KbProposeRequest: obj(
-      {
-        target_ref: { type: 'string' },
-        path: { type: 'string' },
-        title: { type: 'string' },
-        tldr: { type: 'string' },
-        rationale: { type: 'string' },
-        proposed_markdown: { type: 'string' },
-        content_markdown: { type: 'string' },
-        decline_code: { type: 'string' },
+    KbProposeRequest: obj({
+      target_ref: { type: 'string' },
+      path: { type: 'string' },
+      title: { type: 'string' },
+      tldr: { type: 'string' },
+      rationale: { type: 'string' },
+      proposed_markdown: { type: 'string' },
+      content_markdown: { type: 'string' },
+      decline_code: {
+        type: 'string',
+        enum: ['missing_business_rule', 'wrong_judgment', 'wrong_tone_or_creative', 'bad_or_stale_data', 'timing_only'],
       },
-      { required: ['rationale'] },
-    ),
+    }),
     UserMemoryCreateRequest: obj(
       {
-        content: { type: 'string', minLength: 1 },
-        kind: { type: 'string', enum: ['preference', 'correction', 'context'] },
+        content: { type: 'string', minLength: 1, maxLength: 1000 },
+        kind: { type: 'string', enum: ['preference', 'follow_up', 'correction', 'context'] },
       },
       { required: ['content'] },
     ),
     GovernancePoliciesPutRequest: obj({
-      policies: anyObj,
+      policies: {
+        type: 'array',
+        items: obj(
+          {
+            channel: { type: 'string', enum: ['in_app', 'agents', 'api'] },
+            domain: { type: 'string', enum: ['data_model', 'playbooks', 'connectors', 'deletion'] },
+            level: { type: 'string', enum: ['owners_only', 'owners_and_admins', 'no_one'] },
+          },
+          { required: ['channel', 'domain', 'level'] },
+        ),
+      },
       policy: anyObj,
     }),
     AgentSettingsPutRequest: obj({
-      record_writes: { type: 'string', enum: ['ask', 'auto'] },
-      record_edits: { type: 'string', enum: ['ask', 'auto'] },
-      external_http: { type: 'string', enum: ['ask', 'auto'] },
-      external_calls: { type: 'string', enum: ['ask', 'auto'] },
+      record_writes: {
+        type: 'string',
+        enum: ['ask', 'ask_every_time', 'auto_run', 'auto_approve', 'always_allow', 'never'],
+      },
+      record_edits: {
+        type: 'string',
+        enum: ['ask', 'ask_every_time', 'auto_run', 'auto_approve', 'always_allow', 'never'],
+      },
+      external_http: {
+        type: 'string',
+        enum: ['ask', 'ask_every_time', 'auto_run', 'auto_approve', 'always_allow', 'never'],
+      },
+      external_calls: {
+        type: 'string',
+        enum: ['ask', 'ask_every_time', 'auto_run', 'auto_approve', 'always_allow', 'never'],
+      },
     }),
     McpConnectorUpsertRequest: obj(
       {
-        slug: { type: 'string', pattern: '^[a-z][a-z0-9_-]{1,62}$' },
-        name: { type: 'string', minLength: 1 },
+        slug: { type: 'string', pattern: '^[a-z0-9_-]{2,64}$' },
+        name: { type: 'string', minLength: 1, maxLength: 200 },
         endpoint_url: { type: 'string', format: 'uri' },
-        credential_ref: { type: ['string', 'null'] },
-        enabled: { type: 'boolean', default: true },
-        allowed_tools: strArr,
+        transport: { type: 'string', enum: ['streamable_http', 'archway_estate'], default: 'streamable_http' },
+        auth_mode: {
+          type: 'string',
+          enum: ['none', 'sealed_vault_ref', 'connect_binding_ref', 'estate_oidc'],
+          default: 'none',
+        },
+        credential_ref: {
+          type: ['string', 'null'],
+          description: 'vault:... or connect:<profile>/<binding> matching auth_mode; disallowed when auth_mode is none',
+        },
+        allow_in_playbooks: { type: 'boolean', default: false },
+        allow_writes: { type: 'boolean', default: false },
+        status: { type: 'string', enum: ['active', 'paused', 'error'], default: 'active' },
       },
       { required: ['slug', 'name', 'endpoint_url'] },
     ),
@@ -1183,30 +1296,30 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     ),
     ValidationRuleUpsertRequest: obj(
       {
-        slug: { type: 'string' },
-        name: { type: 'string' },
-        object_slug: { type: 'string' },
-        description: { type: 'string' },
+        slug: { type: 'string', pattern: '^[a-z0-9_-]{2,64}$' },
+        name: { type: 'string', minLength: 1, maxLength: 200 },
+        object_slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$', default: 'deal' },
+        description: { type: ['string', 'null'], maxLength: 2000 },
         enabled: { type: 'boolean', default: true },
-        conditions: anyArr,
-        requirements: anyArr,
+        conditions: anyObj,
+        requirements: anyObj,
       },
       { required: ['slug', 'name', 'object_slug'] },
     ),
     FormulaFieldUpsertRequest: obj(
       {
-        slug: { type: 'string' },
-        object_slug: { type: 'string' },
-        label: { type: 'string' },
-        expression: { type: 'string' },
-        output_type: { type: 'string', enum: ['number', 'currency_cents', 'boolean', 'text'] },
-        description: { type: 'string' },
+        slug: { type: 'string', pattern: '^[a-z0-9_]{2,64}$' },
+        object_slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$', default: 'deal' },
+        label: { type: 'string', minLength: 1, maxLength: 200 },
+        expression: { type: 'string', minLength: 1, maxLength: 1000 },
+        output_type: { type: 'string', enum: ['number', 'currency', 'boolean', 'text'], default: 'number' },
+        description: { type: ['string', 'null'], maxLength: 2000 },
         enabled: { type: 'boolean', default: true },
       },
       { required: ['slug', 'object_slug', 'label', 'expression'] },
     ),
     MeetingPrepCreateRequest: obj({
-      object_slug: { type: 'string' },
+      object_slug: { type: 'string', default: 'deal' },
       record_id: { type: 'string', format: 'uuid' },
       booking_id: { type: 'string', format: 'uuid' },
       title: { type: 'string' },
@@ -1234,11 +1347,11 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     ),
     EmailTrackingEventCreateRequest: obj(
       {
-        message_ref: { type: 'string' },
-        event_type: { type: 'string', enum: ['open', 'click', 'reply', 'bounce'] },
+        message_ref: { type: 'string', minLength: 1 },
+        event_type: { type: 'string', enum: ['sent', 'open', 'click', 'reply', 'bounce', 'unsubscribe'] },
         cadence_run_id: { type: 'string', format: 'uuid' },
         template_slug: { type: 'string' },
-        variant_key: { type: 'string' },
+        variant_key: { type: 'string', enum: ['A', 'B'], default: 'A' },
         object_slug: { type: 'string' },
         record_id: { type: 'string', format: 'uuid' },
         recipient_email: { type: 'string', format: 'email' },
@@ -1246,14 +1359,11 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       { required: ['message_ref', 'event_type'] },
     ),
-    TerritoryEvaluateRequest: obj(
-      {
-        object_slug: { type: 'string' },
-        record: anyObj,
-        commit_cursor: { type: 'boolean', default: false },
-      },
-      { required: ['object_slug', 'record'] },
-    ),
+    TerritoryEvaluateRequest: obj({
+      object_slug: { type: 'string', enum: ['company', 'person', 'deal'], default: 'company' },
+      record: anyObj,
+      commit_cursor: { type: 'boolean', default: false },
+    }),
     ScimPatchRequest: obj(
       {
         schemas: strArr,
@@ -1274,22 +1384,31 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     PricingObjectionAutopilotRequest: obj(
       {
         deal_id: { type: 'string', format: 'uuid' },
+        person_id: { type: 'string', format: 'uuid' },
         buyer_email: { type: 'string', format: 'email' },
-        requested_discount_bps: { type: 'integer', minimum: 0, maximum: 10_000 },
+        requested_discount_bps: { type: 'integer', minimum: 0, maximum: 10_000, default: 500 },
+        requested_net_terms_days: { type: 'integer', minimum: 0 },
+        max_auto_discount_bps: { type: 'integer', minimum: 0, maximum: 10_000, default: 1000 },
         objection_summary: { type: 'string' },
+        target_currency: { type: 'string', pattern: '^[A-Z]{3}$' },
       },
-      { required: ['deal_id', 'buyer_email', 'requested_discount_bps'] },
+      { required: ['deal_id', 'buyer_email'] },
     ),
     StaleDealRescueAutopilotRequest: obj(
       {
         deal_id: { type: 'string', format: 'uuid' },
-        note: { type: 'string' },
+        person_id: { type: 'string', format: 'uuid' },
+        days_since_activity: { type: 'number', minimum: 0, default: 14 },
       },
       { required: ['deal_id'] },
     ),
     TranscriptWebhookRequest: obj(
       {
         deal_id: { type: 'string', format: 'uuid' },
+        deal_title: { type: 'string' },
+        missing_stage_gate_fields: strArr,
+        target_stage: { type: 'string' },
+        payload: anyObj,
         title: { type: 'string' },
         transcript_text: { type: 'string' },
         attendees: strArr,
@@ -1298,18 +1417,16 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       { additionalProperties: true },
     ),
     QueueProposalsRequest: obj({
-      max_count: { type: 'integer', minimum: 1, maximum: 100 },
-      max_days: { type: 'integer', minimum: 1 },
-      min_amount_cents: { type: 'integer', minimum: 0 },
+      max_count: { type: 'integer', minimum: 1, maximum: 10, default: 5 },
+      max_days: { type: 'integer', minimum: 0, maximum: 365, default: 60 },
+      min_amount_cents: { type: 'integer', minimum: 0, default: 2_500_000 },
       deal_ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
     }),
-    PromoteLaneRequest: obj(
-      {
-        target_lane: { type: 'string' },
-        reason: { type: 'string' },
-      },
-      { required: ['target_lane'] },
-    ),
+    PromoteLaneRequest: obj({
+      target_lane: { type: 'string', enum: ['HIGH', 'MID', 'LOW'], default: 'HIGH' },
+      reason: { type: 'string', maxLength: 500 },
+      queue_today_draft: { type: 'boolean', default: true },
+    }),
     GtmDreamRequest: obj({
       apply: { type: 'boolean', default: false },
     }),
@@ -1322,17 +1439,15 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     }),
     GtmCommandSweepRequest: obj({
       dry_run: { type: 'boolean', default: false },
-      max_per_category: { type: 'integer', minimum: 1, maximum: 50 },
+      max_per_category: { type: 'integer', minimum: 1, maximum: 8, default: 3 },
     }),
     ExecutiveDigestRequest: obj({
       quarter: { type: 'string', example: '2026-Q4' },
       currency: { type: 'string', pattern: '^[A-Z]{3}$', default: 'USD' },
-      dispatch_slack: { type: 'boolean', default: false },
       dispatch_webhooks: { type: 'boolean', default: false },
     }),
     EvidenceDropRequest: obj({
       quarter: { type: 'string', example: '2026-Q4' },
-      custom_fields: anyObj,
     }),
     AnalyticsSnapshotRequest: obj({
       snapshot_date: { type: 'string', format: 'date' },
@@ -1743,7 +1858,10 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Pipelines'],
     summary: 'Request an Action Ledger approval warrant before moving a deal into a governed stage such as closed_won',
     body: 'StageApprovalRequest',
-    response: 'WarrantEnvelope',
+    responses: {
+      ...jsonResponse('200', 'Approved immediately', 'WarrantEnvelope'),
+      ...jsonResponse('202', 'Pending human approval in Action Ledger', 'WarrantEnvelope'),
+    },
     errors: ['403', '404', '422'],
   });
 
@@ -2039,9 +2157,12 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   });
   route('post', '/v1/quotes/{quoteId}/decide', {
     tags: ['Revenue & CPQ'],
-    summary: 'Approve, decline, or supersede a quote revision (with optional immediate issuance behind warrant)',
+    summary: 'Approve or decline a quote revision (with optional immediate issuance behind warrant)',
     body: 'QuoteDecideRequest',
-    response: 'QuoteEnvelope',
+    responses: {
+      ...jsonResponse('200', 'Decision applied', 'QuoteEnvelope'),
+      ...jsonResponse('202', 'Pending Action Ledger approval', 'QuoteEnvelope'),
+    },
     errors: ['403', '404', '422'],
   });
   route('post', '/v1/quotes/{quoteId}/issue', {
@@ -2333,7 +2454,6 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Estate & Analytics'],
     summary: 'Ingest a Helpdesk ticket signal (including P1 upsell guard alerts) into the CRM account context',
     body: 'EstateHelpdeskTicketRequest',
-    status: '201',
     response: 'GtmEnvelope',
     errors: ['422'],
   });
@@ -3160,7 +3280,10 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Agent Governance'],
     summary: 'Approve or decline a queued agent proposal with audit reason and optional edited reply text',
     body: 'DecideAgentProposalRequest',
-    response: 'AgentProposalEnvelope',
+    responses: {
+      ...jsonResponse('200', 'Decision applied', 'AgentProposalEnvelope'),
+      ...jsonResponse('202', 'Pending Action Ledger approval', 'AgentProposalEnvelope'),
+    },
     errors: ['403', '404', '422'],
   });
   route('get', '/v1/agents/leases', {
@@ -3227,6 +3350,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Autopilot & AI'],
     summary: 'Run closed-loop Deal Desk Pricing Objection Autopilot respecting policy ceilings and /today approval gates',
     body: 'PricingObjectionAutopilotRequest',
+    status: '201',
     response: 'AgentProposalEnvelope',
     errors: ['422'],
   });
@@ -3234,6 +3358,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Autopilot & AI'],
     summary: 'Run Stale Deal Rescue Autopilot with zero-lag opt-out compliance enforcement',
     body: 'StaleDealRescueAutopilotRequest',
+    status: '201',
     response: 'AgentProposalEnvelope',
     errors: ['422'],
   });
@@ -3242,7 +3367,10 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Ingest Granola, Fireflies, Zoom, Google Meet, or Recall.ai call transcript, extract verbatim MEDDPICC memories, and queue Stage-Gate auto-fill diffs',
     params: [{ name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['granola', 'fireflies', 'zoom', 'google_meet', 'recall_ai'] } }],
     body: 'TranscriptWebhookRequest',
-    response: 'AgentProposalEnvelope',
+    responses: {
+      ...jsonResponse('200', 'Dry-run normalized transcript preview (no deal_id provided)', 'AgentProposalEnvelope'),
+      ...jsonResponse('201', 'Transcript ingested and linked to deal', 'AgentProposalEnvelope'),
+    },
   });
   route('get', '/v1/webhooks/transcripts/config', {
     tags: ['Autopilot & AI'],
@@ -3255,7 +3383,10 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Direct zero-middleware public per-org HMAC-verified call transcript webhook with automatic attendee-email and company-domain open-deal matching',
     params: [{ name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['granola', 'fireflies', 'zoom', 'google_meet', 'recall_ai'] } }],
     body: 'TranscriptWebhookRequest',
-    response: 'AgentProposalEnvelope',
+    responses: {
+      ...jsonResponse('201', 'Transcript matched to open deal and ingested', 'AgentProposalEnvelope'),
+      ...jsonResponse('202', 'Transcript accepted and queued for deal-match review', 'AgentProposalEnvelope'),
+    },
     errors: ['401'],
   });
   route('post', '/v1/agent/ask', {
@@ -3316,6 +3447,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['AI & Agents'],
     summary: 'Apply a chat-proposed custom field to workspace schema config and optionally launch batch AI backfill',
     body: 'AskApplySchemaRequest',
+    status: '201',
     response: 'ConfigEnvelope',
     errors: ['403', '422'],
   });
@@ -3746,6 +3878,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Run simulated buyer journey test',
     body: 'GtmSimulateJourneyRequest',
     bodyRequired: false,
+    status: '201',
     response: 'GtmEnvelope',
   });
   route('post', '/v1/gtm/command-sweep', {
@@ -3759,6 +3892,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Extension'],
     summary: 'Upsert clipped record; a match keeps its stored names',
     body: 'ClipperUpsertRequest',
+    status: '201',
     response: 'RecordEnvelope',
     errors: ['422'],
   });
