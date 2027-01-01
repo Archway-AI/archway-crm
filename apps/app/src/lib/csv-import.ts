@@ -1,12 +1,19 @@
 import {
+  COMPANY_RECOGNIZED_CURRENCY_COLUMNS,
+  DEAL_RECOGNIZED_CURRENCY_COLUMNS,
   detectNormalizedHeaderCollisions,
+  extractAllEmails,
+  extractContactEmailIdentitiesFromRow,
   formatCanonicalMoney,
   isConsentImportColumn,
+  isCurrencyBearingColumn,
+  isRecognizedEmailColumn,
+  minorUnitsToMajorString,
   normalizeDomain as normalizeCanonicalDomain,
-  normalizeEmail as normalizeCanonicalEmail,
   normalizeIsoCurrency,
   parseCanonicalMoney,
   parseStrictCsvMatrix,
+  PRIMARY_EMAIL_COLUMN_KEYS,
   resolveConsentEntries,
   type MigrationNumberFormat,
 } from '@archwayai/crm-contracts';
@@ -355,6 +362,7 @@ export const CSV_TARGET_FIELDS: Record<'company' | 'person' | 'deal', readonly C
   ],
   person: [
     { slug: 'primary_email_norm', label: 'Work Email (used to match records)', required: true },
+    { slug: 'emails_json', label: 'Additional Emails (secondary identities)' },
     { slug: 'first_name', label: 'First Name', required: true },
     { slug: 'last_name', label: 'Last Name' },
     { slug: 'title', label: 'Job Title' },
@@ -413,6 +421,21 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     arr_cents: 'arr_cents',
     currency: 'currency',
     'company currency': 'currency',
+    'company currency code': 'currency',
+    company_currency_code: 'currency',
+    hs_company_currency_code: 'currency',
+    'currency code': 'currency',
+    currency_code: 'currency',
+    'currency iso code': 'currency',
+    currency_iso_code: 'currency',
+    'iso currency code': 'currency',
+    iso_currency_code: 'currency',
+    currencyisocode: 'currency',
+    'amount currency': 'currency',
+    amount_currency: 'currency',
+    'account currency': 'currency',
+    account_currency: 'currency',
+    account_currency_code: 'currency',
     'lifecycle stage': 'lifecycle_stage',
     lifecycle_stage: 'lifecycle_stage',
     'customer status': 'lifecycle_stage',
@@ -512,6 +535,24 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     value: 'amount_cents',
     currency: 'currency',
     'deal currency': 'currency',
+    'deal currency code': 'currency',
+    deal_currency_code: 'currency',
+    hs_deal_currency_code: 'currency',
+    'deal currency iso': 'currency',
+    deal_currency_iso: 'currency',
+    deal_currency_iso_code: 'currency',
+    'currency code': 'currency',
+    currency_code: 'currency',
+    'currency iso code': 'currency',
+    currency_iso_code: 'currency',
+    'iso currency code': 'currency',
+    iso_currency_code: 'currency',
+    currencyisocode: 'currency',
+    'amount currency': 'currency',
+    amount_currency: 'currency',
+    'opportunity currency': 'currency',
+    opportunity_currency: 'currency',
+    opportunity_currency_code: 'currency',
     stage: 'stage_slug',
     stagename: 'stage_slug',
     'deal stage': 'stage_slug',
@@ -625,12 +666,59 @@ export function getCsvTargetFields(
   return fields;
 }
 
+export const MULTI_COLUMN_CSV_TARGETS: ReadonlySet<string> = new Set([
+  'consent_state',
+  'emails_json',
+  'currency',
+]);
+
+const COMPANY_CURRENCY_COLUMN_SET: ReadonlySet<string> = new Set(COMPANY_RECOGNIZED_CURRENCY_COLUMNS);
+const DEAL_CURRENCY_COLUMN_SET: ReadonlySet<string> = new Set(DEAL_RECOGNIZED_CURRENCY_COLUMNS);
+const PRIMARY_EMAIL_PRECEDENCE = new Map<string, number>(
+  PRIMARY_EMAIL_COLUMN_KEYS.map((key, idx) => [key, idx]),
+);
+
 function normalizeHeaderSlug(raw: string): string {
   return raw
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_]+/g, '_')
     .replace(/^_+|_+$/g, '');
+}
+
+const EMAIL_HEADER_TOKEN_RE = /(?:^|_)(?:e_?mails?)(?:\d+)?(?:$|_)/;
+const NON_ADDRESS_EMAIL_HEADER_RE =
+  /(?:^|_)(?:status|state|count|counts|num|number|verified|verification|confidence|score|quality|bounce|bounced|bounces|domain|domains|provider|opt_?out|opt_?in|permission|permissions|preference|preferences|consent|date|dates|time|timestamp|at|last|recent|next|opened|opens|open|clicked|clicks|click|replied|replies|reply|sent|sends|send|delivered|deliverability|delivery|subject|body|template|campaign|sequence|cadence|subscription|subscriptions|confirmation|format|language|locale|source|reason|error|flag|valid|invalid|catch_?all|risk|disposable|type|activity|engagement|name|id|has_email|is_email|for_emails|marketing_emails|sales_emails|hs_email)(?:$|_)/;
+
+function isAdditionalEmailIdentityHeader(normalizedHeader: string): boolean {
+  if (!normalizedHeader || isConsentImportColumn(normalizedHeader)) return false;
+  if (NON_ADDRESS_EMAIL_HEADER_RE.test(normalizedHeader)) return false;
+  return EMAIL_HEADER_TOKEN_RE.test(normalizedHeader);
+}
+
+function hasExplicitMajorDecimalFraction(rawAmount: string, numberFormat: MigrationNumberFormat): boolean {
+  let s = rawAmount.trim().replace(/^[$€£¥₹\s]+|[$€£¥₹\s]+$/g, '');
+  const hadSpaceThousands = /[\s\u00A0\u202F']/.test(s);
+  s = s.replace(/[\s\u00A0\u202F']/g, '');
+  const dotCount = (s.match(/\./g) ?? []).length;
+  const commaCount = (s.match(/,/g) ?? []).length;
+  if (dotCount === 0 && commaCount === 0) return false;
+  if (dotCount > 0 && commaCount > 0) return true;
+  if (dotCount > 1 || commaCount > 1) return false;
+  if (commaCount === 1) {
+    const [intPart = '', fracPart = ''] = s.split(',');
+    if (hadSpaceThousands) return fracPart.length > 0;
+    if (fracPart.length === 3 && intPart.length >= 1 && intPart.length <= 3 && intPart !== '0' && numberFormat !== 'eu') {
+      return false;
+    }
+    return fracPart.length > 0;
+  }
+  const [intPart = '', fracPart = ''] = s.split('.');
+  if (hadSpaceThousands) return fracPart.length > 0;
+  if (fracPart.length === 3 && intPart.length >= 1 && intPart.length <= 3 && intPart !== '0' && numberFormat === 'eu') {
+    return false;
+  }
+  return fracPart.length > 0;
 }
 
 export function autoMapCsvHeaders(
@@ -657,6 +745,30 @@ export function autoMapCsvHeaders(
     aliases['display name'] = 'name';
     aliases.display_name = 'name';
   }
+
+  let primaryEmailHeader: string | null = null;
+  if (objectSlug === 'person') {
+    let bestRank = Number.POSITIVE_INFINITY;
+    for (let idx = 0; idx < headers.length; idx++) {
+      const h = headers[idx]!;
+      const exactKey = h.trim().toLowerCase();
+      const key = exactKey.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
+      const headerSlug = normalizeHeaderSlug(h);
+      const aliasTarget = aliases[exactKey] ?? aliases[key] ?? '';
+      const isEmailCol =
+        isRecognizedEmailColumn(headerSlug) ||
+        aliasTarget === 'primary_email_norm' ||
+        aliasTarget === 'emails_json' ||
+        (!aliasTarget && isAdditionalEmailIdentityHeader(headerSlug));
+      if (!isEmailCol) continue;
+      const rank = PRIMARY_EMAIL_PRECEDENCE.get(headerSlug) ?? (PRIMARY_EMAIL_COLUMN_KEYS.length + idx);
+      if (rank < bestRank) {
+        bestRank = rank;
+        primaryEmailHeader = h;
+      }
+    }
+  }
+
   const mapping: Record<string, string> = {};
   const usedTargets = new Set<string>();
   for (const h of headers) {
@@ -664,12 +776,30 @@ export function autoMapCsvHeaders(
     const exactKey = h.trim().toLowerCase();
     const headerSlug = normalizeHeaderSlug(h);
     let target = aliases[exactKey] ?? aliases[key] ?? '';
-    if (!target && objectSlug === 'person' && isConsentImportColumn(headerSlug)) {
-      target = 'consent_state';
+
+    if (objectSlug === 'person') {
+      if (
+        isRecognizedEmailColumn(headerSlug) ||
+        target === 'primary_email_norm' ||
+        target === 'emails_json' ||
+        (!target && isAdditionalEmailIdentityHeader(headerSlug))
+      ) {
+        mapping[h] = h === primaryEmailHeader ? 'primary_email_norm' : 'emails_json';
+        if (h === primaryEmailHeader) usedTargets.add('primary_email_norm');
+        continue;
+      }
+      if (!target && isConsentImportColumn(headerSlug)) {
+        target = 'consent_state';
+      }
+    } else if (objectSlug === 'deal' && DEAL_CURRENCY_COLUMN_SET.has(headerSlug)) {
+      target = 'currency';
+    } else if (objectSlug === 'company' && COMPANY_CURRENCY_COLUMN_SET.has(headerSlug)) {
+      target = 'currency';
     }
-    // Multiple opt-out/consent source columns combine fail-closed into operational consent_state
-    if (target === 'consent_state') {
-      mapping[h] = 'consent_state';
+
+    // Multiple opt-out/consent, additional email, or currency columns combine/cross-check fail-closed
+    if (target && MULTI_COLUMN_CSV_TARGETS.has(target)) {
+      mapping[h] = target;
     } else if (target && !usedTargets.has(target)) {
       mapping[h] = target;
       usedTargets.add(target);
@@ -678,6 +808,55 @@ export function autoMapCsvHeaders(
     }
   }
   return mapping;
+}
+
+export interface DroppedEmailIdentityColumn {
+  header: string;
+  columnIndex: number;
+  nonEmptyRowCount: number;
+  identityCount: number;
+}
+
+export function detectDroppedEmailIdentityColumns(
+  parsed: ParsedCsvPreview,
+  mapping: Record<string, string>,
+  objectSlug: string,
+  opts?: { importMode?: 'standard' | 'gtm_router' },
+): DroppedEmailIdentityColumn[] {
+  if (objectSlug !== 'person') return [];
+  const isGtmRouter = opts?.importMode === 'gtm_router';
+  const dropped: DroppedEmailIdentityColumn[] = [];
+  for (let colIdx = 0; colIdx < parsed.headers.length; colIdx++) {
+    const header = parsed.headers[colIdx]!;
+    const headerSlug = normalizeHeaderSlug(header);
+    const target = mapping[header] ?? '';
+    if (target === 'primary_email_norm') continue;
+    if (!isGtmRouter && target === 'emails_json') continue;
+    if (target === 'consent_state' || isConsentImportColumn(headerSlug)) continue;
+
+    const isEmailHeader =
+      isRecognizedEmailColumn(headerSlug) || isAdditionalEmailIdentityHeader(headerSlug);
+    const isGtmDroppedSecondary = isGtmRouter && target === 'emails_json';
+    if (!isEmailHeader && !isGtmDroppedSecondary && target) continue;
+
+    let nonEmptyRowCount = 0;
+    let identityCount = 0;
+    for (const row of parsed.rows) {
+      const emails = extractAllEmails(row[colIdx] ?? '');
+      if (emails.length > 0) {
+        nonEmptyRowCount += 1;
+        identityCount += emails.length;
+      }
+    }
+    if (!isEmailHeader && !isGtmDroppedSecondary && identityCount === 0) continue;
+    dropped.push({
+      header,
+      columnIndex: colIdx,
+      nonEmptyRowCount,
+      identityCount,
+    });
+  }
+  return dropped;
 }
 
 function escapeCsvCell(val: string): string {
@@ -719,9 +898,27 @@ const MONEY_TARGET_FIELDS = new Set([
   'total_cents',
 ]);
 
+const MAJOR_UNIT_CSV_HEADER: Readonly<Record<string, string>> = {
+  amount_cents: 'amount',
+  arr_cents: 'arr',
+  annual_revenue_cents: 'annual_revenue',
+  estimated_arr_cents: 'estimated_arr',
+  total_cents: 'total',
+};
+
+export function resolveEmittedCsvColumn(targetField: string, sourceHeader: string): string {
+  const headerSlug = normalizeHeaderSlug(sourceHeader);
+  if (!headerSlug.endsWith('_cents') && MAJOR_UNIT_CSV_HEADER[targetField]) {
+    return MAJOR_UNIT_CSV_HEADER[targetField]!;
+  }
+  return targetField;
+}
+
 export interface NormalizedCellValueResult {
   value: string;
   currency?: string;
+  moneyUnit?: 'major' | 'cents';
+  deferredCurrencyPrecision?: boolean;
   invalid?: boolean;
   errorCode?: string;
   warning?: string;
@@ -731,7 +928,12 @@ export function normalizeCellValueDetailed(
   targetField: string,
   raw: string,
   sourceHeader?: string,
-  opts?: { numberFormat?: MigrationNumberFormat; moneyUnit?: 'major' | 'cents'; explicitCurrency?: string },
+  opts?: {
+    numberFormat?: MigrationNumberFormat;
+    moneyUnit?: 'major' | 'cents';
+    explicitCurrency?: string;
+    allowDeferredCurrencyPrecision?: boolean;
+  },
 ): NormalizedCellValueResult {
   const trimmed = raw.trim();
   if (!trimmed) return { value: '' };
@@ -747,17 +949,12 @@ export function normalizeCellValueDetailed(
     return { value: '' };
   }
   if (targetField === 'primary_email_norm') {
-    const unwrapped = unwrapFirstJsonArrayItem(trimmed);
-    if (!unwrapped) return { value: '' };
-    for (const seg of unwrapped.split(/[;,|]+/)) {
-      const candidateRaw = seg.trim();
-      if (!candidateRaw) continue;
-      const angleMatch = candidateRaw.match(/<\s*([^>\s]+@[^>\s]+)\s*>/);
-      const candidate = angleMatch ? angleMatch[1]! : candidateRaw;
-      const norm = normalizeCanonicalEmail(candidate);
-      if (norm) return { value: norm };
-    }
-    return { value: '' };
+    const emails = extractAllEmails(trimmed);
+    return { value: emails[0] ?? '' };
+  }
+  if (targetField === 'emails_json') {
+    const emails = extractAllEmails(trimmed);
+    return { value: emails.length > 0 ? JSON.stringify(emails) : '' };
   }
   if (targetField === 'currency') {
     const ccy = normalizeIsoCurrency(trimmed);
@@ -786,6 +983,26 @@ export function normalizeCellValueDetailed(
       alreadyMinorUnits,
     });
     if (!parsed.ok) {
+      if (
+        !alreadyMinorUnits &&
+        !opts?.explicitCurrency &&
+        opts?.allowDeferredCurrencyPrecision &&
+        (parsed.errorCode === 'AMBIGUOUS_NUMBER_FORMAT' || parsed.errorCode === 'EXCESS_FRACTIONAL_DIGITS')
+      ) {
+        const threeDec = parseCanonicalMoney({
+          rawAmount: trimmed,
+          rawCurrency: 'KWD',
+          numberFormat: opts?.numberFormat ?? 'auto',
+          alreadyMinorUnits: false,
+        });
+        if (threeDec.ok && threeDec.minorUnits !== undefined) {
+          return {
+            value: minorUnitsToMajorString(threeDec.minorUnits, 'KWD'),
+            moneyUnit: 'major',
+            deferredCurrencyPrecision: true,
+          };
+        }
+      }
       return {
         value: '',
         invalid: true,
@@ -794,14 +1011,41 @@ export function normalizeCellValueDetailed(
       };
     }
     if (parsed.minorUnits !== undefined) {
+      if (alreadyMinorUnits) {
+        return {
+          value: String(parsed.minorUnits),
+          moneyUnit: 'cents',
+          ...(parsed.currency ? { currency: parsed.currency } : {}),
+          ...(parsed.warning ? { warning: parsed.warning } : {}),
+        };
+      }
+      const resolvedCcy = opts?.explicitCurrency ?? parsed.currency;
+      let majorValue = minorUnitsToMajorString(parsed.minorUnits, resolvedCcy);
+      if (!resolvedCcy) {
+        const hasExplicitFrac = hasExplicitMajorDecimalFraction(trimmed, opts?.numberFormat ?? 'auto');
+        if (!hasExplicitFrac && majorValue.endsWith('.00')) {
+          majorValue = majorValue.slice(0, -3);
+        }
+        const bareSymbol =
+          parsed.detectedCurrency === 'USD' && trimmed.includes('$')
+            ? '$'
+            : parsed.detectedCurrency === 'JPY' && trimmed.includes('¥')
+              ? '¥'
+              : '';
+        if (bareSymbol) {
+          majorValue = `${bareSymbol}${majorValue}`;
+        }
+      }
       return {
-        value: String(parsed.minorUnits),
+        value: majorValue,
+        moneyUnit: 'major',
         ...(parsed.currency ? { currency: parsed.currency } : {}),
         ...(parsed.warning ? { warning: parsed.warning } : {}),
       };
     }
     return {
       value: '',
+      moneyUnit: alreadyMinorUnits ? 'cents' : 'major',
       ...(parsed.currency ? { currency: parsed.currency } : {}),
       ...(parsed.warning ? { warning: parsed.warning } : {}),
     };
@@ -817,7 +1061,12 @@ export function normalizeCellValue(
   targetField: string,
   raw: string,
   sourceHeader?: string,
-  opts?: { numberFormat?: MigrationNumberFormat; moneyUnit?: 'major' | 'cents'; explicitCurrency?: string },
+  opts?: {
+    numberFormat?: MigrationNumberFormat;
+    moneyUnit?: 'major' | 'cents';
+    explicitCurrency?: string;
+    allowDeferredCurrencyPrecision?: boolean;
+  },
 ): string {
   return normalizeCellValueDetailed(targetField, raw, sourceHeader, opts).value;
 }
@@ -849,9 +1098,15 @@ export function buildNormalizedCsv(
   missingDedupCount: number;
   invalidValueCount: number;
   suppressedCount: number;
+  primaryEmailIdentityCount: number;
+  additionalEmailIdentityCount: number;
+  totalEmailIdentityCount: number;
+  suppressedEmailIdentityCount: number;
+  hasCurrencyOmittedMoneyRows: boolean;
   rejectedRows: ImportFailure[];
   submittedSourceRows: number[];
   rowStatusBySourceRow: Record<number, NormalizedRowStatus>;
+  normalizedRowsBySourceRow: Record<number, Record<string, string>>;
   previewRows: Array<Record<string, string>>;
   warnings: string[];
 } {
@@ -861,18 +1116,67 @@ export function buildNormalizedCsv(
   const totalSourceRows = parsed.totalSourceRows ?? (parsed.rows.length + widthEntries.length);
 
   const activePairs = parsed.headers
-    .map((h, idx) => ({ header: h, idx, target: mapping[h] ?? '' }))
+    .map((h, idx) => ({
+      header: h,
+      headerSlug: normalizeHeaderSlug(h),
+      idx,
+      target: mapping[h] ?? '',
+    }))
     .filter((p) => p.target.length > 0);
 
+  const unmappedCurrencyBearingCols = parsed.headers
+    .map((h, idx) => ({ header: h, headerSlug: normalizeHeaderSlug(h), idx }))
+    .filter((p) => !(mapping[p.header] ?? '') && isCurrencyBearingColumn(p.headerSlug));
+
   const consentPairs = activePairs.filter((p) => p.target === 'consent_state');
-  const nonConsentPairs = activePairs.filter((p) => p.target !== 'consent_state');
-  const currencyPair = nonConsentPairs.find((p) => p.target === 'currency');
-  const baseMappedColumns = [
-    ...nonConsentPairs.map((p) => p.target),
-    ...(consentPairs.length > 0 ? ['consent_state'] : []),
-  ];
+  const emailPairs = activePairs.filter((p) => p.target === 'primary_email_norm' || p.target === 'emails_json');
+  const currencyPairs = activePairs.filter((p) => p.target === 'currency');
+  const otherPairs = activePairs
+    .filter(
+      (p) =>
+        p.target !== 'consent_state' &&
+        p.target !== 'primary_email_norm' &&
+        p.target !== 'emails_json' &&
+        p.target !== 'currency',
+    )
+    .map((p) => ({
+      ...p,
+      emittedColumn: resolveEmittedCsvColumn(p.target, p.header),
+      isMoney:
+        MONEY_TARGET_FIELDS.has(p.target) || p.headerSlug.endsWith('_cents') || p.target.endsWith('_cents'),
+      isExplicitMinorUnit: p.headerSlug.endsWith('_cents'),
+    }));
+
+  const hasExplicitEmailsJsonCol = emailPairs.some((p) => p.target === 'emails_json');
+  const hasMoneyMapping = otherPairs.some((p) => p.isMoney);
+
+  const baseMappedColumns: string[] = [];
+  const addedBaseCols = new Set<string>();
+  const pushBaseCol = (col: string) => {
+    if (!addedBaseCols.has(col)) {
+      addedBaseCols.add(col);
+      baseMappedColumns.push(col);
+    }
+  };
+  for (const pair of activePairs) {
+    if (pair.target === 'consent_state') continue;
+    if (pair.target === 'primary_email_norm') {
+      pushBaseCol('primary_email_norm');
+    } else if (pair.target === 'emails_json') {
+      pushBaseCol('primary_email_norm');
+      pushBaseCol('emails_json');
+    } else if (pair.target === 'currency') {
+      pushBaseCol('currency');
+    } else {
+      pushBaseCol(resolveEmittedCsvColumn(pair.target, pair.header));
+    }
+  }
+  if (consentPairs.length > 0) {
+    pushBaseCol('consent_state');
+  }
 
   const rowStatusBySourceRow: Record<number, NormalizedRowStatus> = {};
+  const normalizedRowsBySourceRow: Record<number, Record<string, string>> = {};
   const rejectedRows: ImportFailure[] = [];
   for (const w of widthEntries) {
     rejectedRows.push({ row: w.row, reason: w.reason });
@@ -896,9 +1200,15 @@ export function buildNormalizedCsv(
       missingDedupCount: parsed.rows.length,
       invalidValueCount: 0,
       suppressedCount: 0,
+      primaryEmailIdentityCount: 0,
+      additionalEmailIdentityCount: 0,
+      totalEmailIdentityCount: 0,
+      suppressedEmailIdentityCount: 0,
+      hasCurrencyOmittedMoneyRows: false,
       rejectedRows,
       submittedSourceRows: [],
       rowStatusBySourceRow,
+      normalizedRowsBySourceRow,
       previewRows: [],
       warnings,
     };
@@ -914,10 +1224,15 @@ export function buildNormalizedCsv(
   let missingDedupCount = 0;
   let invalidValueCount = 0;
   let suppressedCount = 0;
+  let primaryEmailIdentityCount = 0;
+  let additionalEmailIdentityCount = 0;
+  let suppressedEmailIdentityCount = 0;
+  let hasCurrencyOmittedMoneyRows = false;
   const validEntries: Array<{ sourceRow: number; obj: Record<string, string> }> = [];
   const submittedSourceRows: number[] = [];
   const previewRows: Array<Record<string, string>> = [];
   let needsInferredCurrencyCol = false;
+  let needsEmailsJsonCol = hasExplicitEmailsJsonCol;
 
   for (let rowIdx = 0; rowIdx < parsed.rows.length; rowIdx++) {
     const row = parsed.rows[rowIdx]!;
@@ -925,34 +1240,113 @@ export function buildNormalizedCsv(
     const obj: Record<string, string> = {};
     const rowErrorReasons: string[] = [];
 
-    // 1. Validate explicit currency column first so money columns can cross-check against it.
+    // 1. Validate ALL mapped currency columns first and cross-check for conflicts.
     let explicitCurrency: string | undefined;
     let currencyInvalid = false;
-    if (currencyPair) {
-      const rawCurrency = (row[currencyPair.idx] ?? '').trim();
-      if (rawCurrency) {
+    if (currencyPairs.length > 0) {
+      const seenCurrencies = new Map<string, string>();
+      for (const pair of currencyPairs) {
+        const rawCurrency = (row[pair.idx] ?? '').trim();
+        if (!rawCurrency) continue;
         const ccyCheck = normalizeIsoCurrency(rawCurrency);
         if (!ccyCheck.ok) {
           currencyInvalid = true;
           rowErrorReasons.push(ccyCheck.message);
-          warnings.push(`Row ${sourceRow}: column "${currencyPair.header}" — ${ccyCheck.message}`);
-          obj.currency = '';
-        } else {
-          explicitCurrency = ccyCheck.currency;
-          obj.currency = ccyCheck.currency ?? '';
+          warnings.push(`Row ${sourceRow}: column "${pair.header}" — ${ccyCheck.message}`);
+        } else if (ccyCheck.currency) {
+          if (!seenCurrencies.has(ccyCheck.currency)) {
+            seenCurrencies.set(ccyCheck.currency, pair.header);
+          }
         }
-      } else {
-        obj.currency = '';
+      }
+      if (!currencyInvalid && seenCurrencies.size > 1) {
+        currencyInvalid = true;
+        const detail = [...seenCurrencies.entries()].map(([ccy, hdr]) => `${hdr}="${ccy}"`).join(', ');
+        const msg = `Conflicting currency columns (${detail})`;
+        rowErrorReasons.push(msg);
+        warnings.push(`Row ${sourceRow}: ${msg}`);
+      } else if (!currencyInvalid && seenCurrencies.size === 1) {
+        explicitCurrency = [...seenCurrencies.keys()][0];
+      }
+      obj.currency = currencyInvalid ? '' : (explicitCurrency ?? '');
+    }
+
+    // Check unmapped currency-bearing columns when the row carries a monetary amount.
+    if (hasMoneyMapping && unmappedCurrencyBearingCols.length > 0) {
+      const rowHasMoney = otherPairs.some((p) => p.isMoney && (row[p.idx] ?? '').trim().length > 0);
+      if (rowHasMoney) {
+        const populatedUnmapped = unmappedCurrencyBearingCols
+          .map((c) => ({ ...c, rawValue: (row[c.idx] ?? '').trim() }))
+          .filter((c) => c.rawValue.length > 0);
+        if (populatedUnmapped.length > 0) {
+          if (!explicitCurrency && !currencyInvalid) {
+            currencyInvalid = true;
+            const detail = populatedUnmapped.map((c) => `${c.header}="${c.rawValue}"`).join(', ');
+            const msg = `Unrecognized currency-bearing column(s) ${detail} cannot be ignored alongside a monetary amount`;
+            rowErrorReasons.push(msg);
+            warnings.push(`Row ${sourceRow}: ${msg}`);
+          } else if (explicitCurrency && !currencyInvalid) {
+            const conflicting = populatedUnmapped.filter((c) => {
+              const checked = normalizeIsoCurrency(c.rawValue);
+              return !checked.ok || checked.currency !== explicitCurrency;
+            });
+            if (conflicting.length > 0) {
+              currencyInvalid = true;
+              const detail = conflicting.map((c) => `${c.header}="${c.rawValue}"`).join(', ');
+              const msg = `Unrecognized currency-bearing column(s) ${detail} conflict with ${explicitCurrency}`;
+              rowErrorReasons.push(msg);
+              warnings.push(`Row ${sourceRow}: ${msg}`);
+            }
+          }
+        }
       }
     }
 
-    // 2. Evaluate all other non-consent columns with explicitCurrency context.
+    // 2. Collect ALL email identities across ALL mapped email columns and multi-value cells.
+    let rowIdentities: { primaryEmail: string | null; secondaryEmails: string[]; allEmails: string[] } = {
+      primaryEmail: null,
+      secondaryEmails: [],
+      allEmails: [],
+    };
+    if (emailPairs.length > 0) {
+      const rowEmailEntries: Array<{
+        normalizedHeader: string;
+        targetField: string;
+        value: string;
+        explicitPrimary?: boolean;
+      }> = [];
+      for (const pair of emailPairs) {
+        const rawCell = (row[pair.idx] ?? '').trim();
+        if (!rawCell) continue;
+        rowEmailEntries.push({
+          normalizedHeader: pair.headerSlug,
+          targetField: pair.target,
+          value: rawCell,
+          ...(pair.target === 'primary_email_norm' ? { explicitPrimary: true } : {}),
+        });
+      }
+      rowIdentities = extractContactEmailIdentitiesFromRow({}, rowEmailEntries);
+      obj.primary_email_norm = rowIdentities.primaryEmail ?? '';
+      if (rowIdentities.secondaryEmails.length > 0) {
+        needsEmailsJsonCol = true;
+      }
+      if (rowIdentities.allEmails.length > 0) {
+        obj.emails_json = JSON.stringify(rowIdentities.allEmails);
+      } else if (hasExplicitEmailsJsonCol) {
+        obj.emails_json = '';
+      }
+    }
+
+    // 3. Evaluate all other columns with explicitCurrency context (preserving raw major-unit decimals).
     let inferredCurrency: string | undefined;
-    for (const pair of nonConsentPairs) {
-      if (pair.target === 'currency') continue;
-      const detailed = normalizeCellValueDetailed(pair.target, row[pair.idx] ?? '', pair.header, {
+    let rowHasCurrencyOmittedMoney = false;
+    const allowDeferredCurrencyPrecision = !createOnlyMode && !explicitCurrency && !currencyInvalid;
+    for (const pair of otherPairs) {
+      const rawVal = row[pair.idx] ?? '';
+      const detailed = normalizeCellValueDetailed(pair.target, rawVal, pair.header, {
         ...opts,
         explicitCurrency: currencyInvalid ? undefined : explicitCurrency,
+        allowDeferredCurrencyPrecision,
       });
       if (detailed.warning) {
         warnings.push(`Row ${sourceRow}: column "${pair.header}" — ${detailed.warning}`);
@@ -968,14 +1362,24 @@ export function buildNormalizedCsv(
           inferredCurrency = detailed.currency;
         }
       }
-      obj[pair.target] = detailed.value;
+      if (
+        pair.isMoney &&
+        !pair.isExplicitMinorUnit &&
+        detailed.value &&
+        !explicitCurrency &&
+        !detailed.currency
+      ) {
+        rowHasCurrencyOmittedMoney = true;
+      }
+      obj[pair.emittedColumn] = detailed.value;
     }
 
     if (!explicitCurrency && !currencyInvalid && inferredCurrency) {
       obj.currency = inferredCurrency;
-      if (!currencyPair) {
+      if (currencyPairs.length === 0) {
         needsInferredCurrencyCol = true;
       }
+      rowHasCurrencyOmittedMoney = false;
     }
 
     if (consentPairs.length > 0) {
@@ -983,8 +1387,7 @@ export function buildNormalizedCsv(
       for (const pair of consentPairs) {
         const rawCell = (row[pair.idx] ?? '').trim();
         if (!rawCell) continue;
-        const headerSlug = normalizeHeaderSlug(pair.header);
-        const colKey = isConsentImportColumn(headerSlug) ? headerSlug : 'consent_state';
+        const colKey = isConsentImportColumn(pair.headerSlug) ? pair.headerSlug : 'consent_state';
         consentEntries.push([colKey, rawCell]);
       }
       const resolvedConsent = resolveConsentEntries(
@@ -994,7 +1397,6 @@ export function buildNormalizedCsv(
         warnings,
       );
       obj.consent_state = resolvedConsent ?? '';
-      if (resolvedConsent === 'withdrawn') suppressedCount += 1;
     }
 
     if (rowErrorReasons.length > 0) {
@@ -1020,16 +1422,44 @@ export function buildNormalizedCsv(
         seenKeys.add(keyVal);
       }
     }
+
+    if (rowHasCurrencyOmittedMoney) {
+      hasCurrencyOmittedMoneyRows = true;
+    }
+    if (emailPairs.length > 0) {
+      if (rowIdentities.primaryEmail) primaryEmailIdentityCount += 1;
+      additionalEmailIdentityCount += rowIdentities.secondaryEmails.length;
+    }
+    if (obj.consent_state === 'withdrawn') {
+      suppressedCount += 1;
+      suppressedEmailIdentityCount += rowIdentities.allEmails.length || (obj.primary_email_norm ? 1 : 0);
+    }
+
     validEntries.push({ sourceRow, obj });
     submittedSourceRows.push(sourceRow);
     rowStatusBySourceRow[sourceRow] = { status: 'ready' };
+    normalizedRowsBySourceRow[sourceRow] = obj;
     if (previewRows.length < 5) previewRows.push(obj);
   }
 
-  const mappedColumns =
-    needsInferredCurrencyCol && !baseMappedColumns.includes('currency')
-      ? [...baseMappedColumns, 'currency']
-      : baseMappedColumns;
+  let mappedColumns = [...baseMappedColumns];
+  if (needsEmailsJsonCol && !mappedColumns.includes('emails_json')) {
+    const primaryIdx = mappedColumns.indexOf('primary_email_norm');
+    if (primaryIdx >= 0) {
+      mappedColumns.splice(primaryIdx + 1, 0, 'emails_json');
+    } else {
+      mappedColumns.push('emails_json');
+    }
+  }
+  if (needsInferredCurrencyCol && !mappedColumns.includes('currency')) {
+    mappedColumns = [...mappedColumns, 'currency'];
+  }
+  if (!needsEmailsJsonCol) {
+    for (const entry of validEntries) {
+      delete entry.obj.emails_json;
+    }
+  }
+
   const outLines: string[] = [
     mappedColumns.map(escapeCsvCell).join(','),
     ...validEntries.map((entry) => mappedColumns.map((col) => escapeCsvCell(entry.obj[col] ?? '')).join(',')),
@@ -1045,9 +1475,15 @@ export function buildNormalizedCsv(
     missingDedupCount,
     invalidValueCount,
     suppressedCount,
+    primaryEmailIdentityCount,
+    additionalEmailIdentityCount,
+    totalEmailIdentityCount: primaryEmailIdentityCount + additionalEmailIdentityCount,
+    suppressedEmailIdentityCount,
+    hasCurrencyOmittedMoneyRows,
     rejectedRows,
     submittedSourceRows,
     rowStatusBySourceRow,
+    normalizedRowsBySourceRow,
     previewRows,
     warnings,
   };
@@ -1274,6 +1710,8 @@ Velocity Cloud Annual Platform,$68000,Proposal,2027-02-15,Velocity Cloud,https:/
 export interface MigrationDryRunConflict {
   object: 'company' | 'person' | 'deal';
   reason: string;
+  code?: string;
+  message?: string;
   incoming_title?: string;
   incoming_name?: string;
   incoming_email?: string;
@@ -1353,6 +1791,8 @@ export function parseMigrationDryRunPlan(
             | 'person'
             | 'deal',
           reason: String(c.reason ?? 'conflict'),
+          code: typeof c.code === 'string' ? c.code : undefined,
+          message: typeof c.message === 'string' ? c.message : undefined,
           incoming_title: typeof c.incoming_title === 'string' ? c.incoming_title : undefined,
           incoming_name: typeof c.incoming_name === 'string' ? c.incoming_name : undefined,
           incoming_email: typeof c.incoming_email === 'string' ? c.incoming_email : undefined,

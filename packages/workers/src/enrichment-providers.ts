@@ -483,6 +483,33 @@ export function createApolloAdapter(opts: {
 
       if (!payload) return null;
       const person = isRecord(payload.person) ? payload.person : undefined;
+      if (email && person) {
+        const conf = extractApolloConfidence(person);
+        const returnedEmailStatus = cleanText(person.email_status, 64) ?? null;
+        const returnedEmail = cleanApolloEmail(person.email, returnedEmailStatus);
+        const normalizedInputEmail = normalizeEmail(email);
+        const emailMatches = Boolean(normalizedInputEmail && returnedEmail && normalizedInputEmail === returnedEmail);
+        if (normalizedInputEmail && returnedEmail && !emailMatches) {
+          return null;
+        }
+        if (!emailMatches && conf.isExplicitLowConfidence) {
+          return null;
+        }
+        if (!emailMatches && name) {
+          const inputName = splitNameParts({ name });
+          const returnedName = splitNameParts({
+            first_name: person.first_name,
+            last_name: person.last_name,
+            name: person.name,
+          });
+          if (inputName.first && returnedName.first && inputName.first !== returnedName.first) {
+            return null;
+          }
+          if (inputName.last && returnedName.last && inputName.last !== returnedName.last) {
+            return null;
+          }
+        }
+      }
       const org = isRecord(payload.organization)
         ? payload.organization
         : isRecord(person?.organization)
@@ -810,14 +837,46 @@ export interface ApolloEnrichTarget {
   linkedin_url?: string | null;
 }
 
+export type ApolloEnrichmentDisposition =
+  | 'verified'
+  | 'probable'
+  | 'low_confidence'
+  | 'conflicting'
+  | 'unresolved';
+
+export type ApolloIdentityAnchor =
+  | 'apollo_id'
+  | 'email'
+  | 'linkedin_url'
+  | 'full_name_and_domain';
+
+export interface ApolloEnrichmentProvenance {
+  provider: 'apollo';
+  disposition: ApolloEnrichmentDisposition;
+  confidence: number | null;
+  confidenceLabel?: string | null;
+  matchedBy: ApolloIdentityAnchor[];
+  matchingInputs: string[];
+  reason: string;
+}
+
 export interface ApolloEnrichedPersonMatch {
   person_id: string | null;
   apollo_id: string | null;
   matched: boolean;
+  disposition: ApolloEnrichmentDisposition;
+  provenance: ApolloEnrichmentProvenance;
   identity_conflict?: {
     expected_apollo_id: string | null;
     returned_apollo_id: string | null;
-    reason: 'missing_returned_id' | 'apollo_id_mismatch';
+    reason:
+      | 'missing_returned_id'
+      | 'apollo_id_mismatch'
+      | 'first_name_mismatch'
+      | 'last_name_mismatch'
+      | 'email_mismatch'
+      | 'linkedin_url_mismatch'
+      | 'domain_mismatch';
   };
   first_name: string | null;
   last_name: string | null;
@@ -976,19 +1035,170 @@ function buildApolloMatchDetail(target: ApolloEnrichTarget): Record<string, unkn
   return detail;
 }
 
+const LOW_CONFIDENCE_LABELS = new Set([
+  'low',
+  'very_low',
+  'very low',
+  'weak',
+  'poor',
+  'uncertain',
+  'unlikely',
+  'none',
+]);
+const MIN_VERIFIED_CONFIDENCE_SCORE = 0.7;
+
+function normalizePersonNamePart(value: unknown): string | null {
+  const cleaned = cleanText(value, 120);
+  if (!cleaned) return null;
+  const norm = cleaned.toLowerCase().replace(/[^a-z0-9\p{L}]+/gu, '');
+  return norm || null;
+}
+
+function splitNameParts(input: {
+  first_name?: unknown;
+  last_name?: unknown;
+  name?: unknown;
+}): { first: string | null; last: string | null } {
+  let first = normalizePersonNamePart(input.first_name);
+  let last = normalizePersonNamePart(input.last_name);
+  const full = cleanText(input.name, 240);
+  if (full && (!first || !last)) {
+    const tokens = full.split(/\s+/).filter(Boolean);
+    if (!first && tokens[0]) first = normalizePersonNamePart(tokens[0]);
+    if (!last && tokens.length > 1) last = normalizePersonNamePart(tokens.slice(1).join(' '));
+  }
+  return { first, last };
+}
+
+function collectMatchingInputs(target: ApolloEnrichTarget): string[] {
+  const inputs: string[] = [];
+  if (cleanText(target.apollo_id, 120)) inputs.push('apollo_id');
+  if (normalizeEmail(target.email)) inputs.push('email');
+  if (normalizeLinkedinKey(target.linkedin_url)) inputs.push('linkedin_url');
+  const name = splitNameParts(target);
+  if (name.first) inputs.push('first_name');
+  if (name.last) inputs.push('last_name');
+  if (extractBusinessDomain(cleanText(target.domain, 240), cleanText(target.email, 240))) inputs.push('domain');
+  if (cleanText(target.organization_name, 200)) inputs.push('organization_name');
+  return inputs;
+}
+
+function parseConfidenceNumber(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    if (raw <= 1) return Number(raw.toFixed(4));
+    if (raw <= 100) return Number((raw / 100).toFixed(4));
+    return null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim().replace(/%$/, '');
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n) && n >= 0) {
+        if (n <= 1) return Number(n.toFixed(4));
+        if (n <= 100) return Number((n / 100).toFixed(4));
+      }
+    }
+  }
+  return null;
+}
+
+function extractApolloConfidence(rawPerson: JsonRecord): {
+  confidence: number | null;
+  confidenceLabel: string | null;
+  isExplicitLowConfidence: boolean;
+} {
+  let numericConfidence: number | null = null;
+  let confidenceLabel: string | null = null;
+  let isExplicitLowConfidence = false;
+
+  const labelFields = [
+    rawPerson.match_confidence,
+    rawPerson.confidence,
+    rawPerson.confidence_level,
+    rawPerson.match_quality,
+  ];
+  for (const field of labelFields) {
+    if (typeof field === 'string') {
+      const label = field.trim().toLowerCase();
+      if (!label) continue;
+      const asNum = parseConfidenceNumber(label);
+      if (asNum !== null) {
+        if (numericConfidence === null || asNum < numericConfidence) numericConfidence = asNum;
+      } else {
+        if (confidenceLabel === null) confidenceLabel = label;
+        if (LOW_CONFIDENCE_LABELS.has(label)) isExplicitLowConfidence = true;
+      }
+    }
+  }
+
+  const scoreFields = [
+    rawPerson.match_confidence,
+    rawPerson.confidence,
+    rawPerson.confidence_score,
+    rawPerson.match_score,
+    rawPerson.score,
+    rawPerson.extrapolated_email_confidence,
+  ];
+  for (const field of scoreFields) {
+    if (field === null || field === undefined) continue;
+    const score = parseConfidenceNumber(field);
+    if (score !== null && (numericConfidence === null || score < numericConfidence)) {
+      numericConfidence = score;
+    }
+  }
+
+  if (numericConfidence !== null && numericConfidence < MIN_VERIFIED_CONFIDENCE_SCORE) {
+    isExplicitLowConfidence = true;
+  }
+
+  return {
+    confidence: numericConfidence,
+    confidenceLabel,
+    isExplicitLowConfidence,
+  };
+}
+
+function buildCompositeNameDomainKey(
+  first: string | null,
+  last: string | null,
+  domain: string | null,
+): string | null {
+  if (!first || !last || !domain) return null;
+  return `${first}::${last}::${domain}`;
+}
+
 function parseApolloEnrichedPerson(
   target: ApolloEnrichTarget,
   rawPerson: unknown,
+  opts: { unresolvedReason?: string } = {},
 ): ApolloEnrichedPersonMatch {
   const personId = cleanText(target.person_id, 120) ?? null;
   const fallbackApolloId = cleanText(target.apollo_id, 120) ?? null;
-  const unresolvedResult = (
-    identityConflict?: ApolloEnrichedPersonMatch['identity_conflict'],
+  const matchingInputs = collectMatchingInputs(target);
+
+  const rejectedResult = (
+    disposition: Exclude<ApolloEnrichmentDisposition, 'verified'>,
+    reason: string,
+    extra: {
+      confidence?: number | null;
+      confidenceLabel?: string | null;
+      identityConflict?: ApolloEnrichedPersonMatch['identity_conflict'];
+    } = {},
   ): ApolloEnrichedPersonMatch => ({
     person_id: personId,
     apollo_id: fallbackApolloId,
     matched: false,
-    ...(identityConflict ? { identity_conflict: identityConflict } : {}),
+    disposition,
+    provenance: {
+      provider: 'apollo',
+      disposition,
+      confidence: extra.confidence ?? null,
+      ...(extra.confidenceLabel ? { confidenceLabel: extra.confidenceLabel } : {}),
+      matchedBy: [],
+      matchingInputs,
+      reason,
+    },
+    ...(extra.identityConflict ? { identity_conflict: extra.identityConflict } : {}),
     first_name: null,
     last_name: null,
     full_name: null,
@@ -1003,9 +1213,10 @@ function parseApolloEnrichedPerson(
   });
 
   if (!isRecord(rawPerson)) {
-    return unresolvedResult();
+    return rejectedResult('unresolved', opts.unresolvedReason ?? 'no_provider_match');
   }
 
+  const confidenceInfo = extractApolloConfidence(rawPerson);
   const returnedApolloId = cleanText(rawPerson.id, 120) ?? null;
   const identity = validateApolloPersonIdentity({
     expectedApolloId: fallbackApolloId,
@@ -1013,10 +1224,16 @@ function parseApolloEnrichedPerson(
     requireReturnedIdWhenExpected: true,
   });
   if (!identity.valid) {
-    return unresolvedResult({
-      expected_apollo_id: identity.expected_apollo_id,
-      returned_apollo_id: identity.returned_apollo_id,
-      reason: identity.reason === 'missing_returned_id' ? 'missing_returned_id' : 'apollo_id_mismatch',
+    const conflictReason =
+      identity.reason === 'missing_returned_id' ? 'missing_returned_id' : 'apollo_id_mismatch';
+    return rejectedResult('conflicting', conflictReason, {
+      confidence: confidenceInfo.confidence,
+      confidenceLabel: confidenceInfo.confidenceLabel,
+      identityConflict: {
+        expected_apollo_id: identity.expected_apollo_id,
+        returned_apollo_id: identity.returned_apollo_id,
+        reason: conflictReason,
+      },
     });
   }
 
@@ -1038,14 +1255,140 @@ function parseApolloEnrichedPerson(
     joinRegion(org?.city, org?.state, org?.country) ??
     null;
   const company = parseApolloCompany(rawPerson, email);
-  const matched = Boolean(
+  const hasAnyData = Boolean(
     email || phones.length > 0 || firstName || lastName || title || linkedinUrl || returnedApolloId,
   );
+  if (!hasAnyData) {
+    return rejectedResult('unresolved', 'empty_provider_record', {
+      confidence: confidenceInfo.confidence,
+      confidenceLabel: confidenceInfo.confidenceLabel,
+    });
+  }
+
+  const targetEmail = normalizeEmail(target.email);
+  const targetLinkedin = normalizeLinkedinKey(target.linkedin_url);
+  const returnedLinkedin = normalizeLinkedinKey(linkedinUrl);
+  const targetName = splitNameParts(target);
+  const returnedName = splitNameParts({ first_name: firstName, last_name: lastName, name: fullName });
+  const targetDomain = extractBusinessDomain(cleanText(target.domain, 240), cleanText(target.email, 240));
+  const returnedDomain = company?.domain ?? extractBusinessDomain(undefined, email);
+
+  const apolloIdMatched = Boolean(fallbackApolloId && returnedApolloId && fallbackApolloId === returnedApolloId);
+  const emailMatched = Boolean(targetEmail && email && targetEmail === email);
+  const linkedinMatched = Boolean(targetLinkedin && returnedLinkedin && targetLinkedin === returnedLinkedin);
+  const firstNameMatched = Boolean(targetName.first && returnedName.first && targetName.first === returnedName.first);
+  const lastNameMatched = Boolean(targetName.last && returnedName.last && targetName.last === returnedName.last);
+  const domainMatched = Boolean(targetDomain && returnedDomain && targetDomain === returnedDomain);
+  const fullNameAndDomainMatched = firstNameMatched && lastNameMatched && domainMatched;
+
+  const matchedBy: ApolloIdentityAnchor[] = [];
+  if (apolloIdMatched) matchedBy.push('apollo_id');
+  if (emailMatched) matchedBy.push('email');
+  if (linkedinMatched) matchedBy.push('linkedin_url');
+  if (fullNameAndDomainMatched) matchedBy.push('full_name_and_domain');
+
+  const hasHardKeyConfirmation = apolloIdMatched || emailMatched || linkedinMatched;
+
+  if (!hasHardKeyConfirmation) {
+    const firstNameConflict = Boolean(targetName.first && returnedName.first && targetName.first !== returnedName.first);
+    const lastNameConflict = Boolean(targetName.last && returnedName.last && targetName.last !== returnedName.last);
+    const emailConflict = Boolean(targetEmail && email && targetEmail !== email);
+    const linkedinConflict = Boolean(targetLinkedin && returnedLinkedin && targetLinkedin !== returnedLinkedin);
+    const domainConflict = Boolean(targetDomain && returnedDomain && targetDomain !== returnedDomain);
+
+    if (firstNameConflict) {
+      return rejectedResult(
+        'conflicting',
+        confidenceInfo.isExplicitLowConfidence ? 'first_name_mismatch_and_low_confidence' : 'first_name_mismatch',
+        {
+          confidence: confidenceInfo.confidence,
+          confidenceLabel: confidenceInfo.confidenceLabel,
+          identityConflict: {
+            expected_apollo_id: fallbackApolloId,
+            returned_apollo_id: returnedApolloId,
+            reason: 'first_name_mismatch',
+          },
+        },
+      );
+    }
+    if (lastNameConflict) {
+      return rejectedResult('conflicting', 'last_name_mismatch', {
+        confidence: confidenceInfo.confidence,
+        confidenceLabel: confidenceInfo.confidenceLabel,
+        identityConflict: {
+          expected_apollo_id: fallbackApolloId,
+          returned_apollo_id: returnedApolloId,
+          reason: 'last_name_mismatch',
+        },
+      });
+    }
+    if (emailConflict) {
+      return rejectedResult('conflicting', 'email_mismatch', {
+        confidence: confidenceInfo.confidence,
+        confidenceLabel: confidenceInfo.confidenceLabel,
+        identityConflict: {
+          expected_apollo_id: fallbackApolloId,
+          returned_apollo_id: returnedApolloId,
+          reason: 'email_mismatch',
+        },
+      });
+    }
+    if (linkedinConflict) {
+      return rejectedResult('conflicting', 'linkedin_url_mismatch', {
+        confidence: confidenceInfo.confidence,
+        confidenceLabel: confidenceInfo.confidenceLabel,
+        identityConflict: {
+          expected_apollo_id: fallbackApolloId,
+          returned_apollo_id: returnedApolloId,
+          reason: 'linkedin_url_mismatch',
+        },
+      });
+    }
+    if (domainConflict) {
+      return rejectedResult('conflicting', 'domain_mismatch', {
+        confidence: confidenceInfo.confidence,
+        confidenceLabel: confidenceInfo.confidenceLabel,
+        identityConflict: {
+          expected_apollo_id: fallbackApolloId,
+          returned_apollo_id: returnedApolloId,
+          reason: 'domain_mismatch',
+        },
+      });
+    }
+    if (confidenceInfo.isExplicitLowConfidence) {
+      return rejectedResult('low_confidence', 'provider_low_confidence', {
+        confidence: confidenceInfo.confidence,
+        confidenceLabel: confidenceInfo.confidenceLabel,
+      });
+    }
+    if (!fullNameAndDomainMatched) {
+      if ((firstNameMatched && domainMatched) || (firstNameMatched && lastNameMatched)) {
+        return rejectedResult('probable', 'partial_identity_match_requires_review', {
+          confidence: confidenceInfo.confidence,
+          confidenceLabel: confidenceInfo.confidenceLabel,
+        });
+      }
+      return rejectedResult('low_confidence', 'insufficient_identity_anchors', {
+        confidence: confidenceInfo.confidence,
+        confidenceLabel: confidenceInfo.confidenceLabel,
+      });
+    }
+  }
 
   return {
     person_id: personId,
     apollo_id: apolloId,
-    matched,
+    matched: true,
+    disposition: 'verified',
+    provenance: {
+      provider: 'apollo',
+      disposition: 'verified',
+      confidence: confidenceInfo.confidence,
+      ...(confidenceInfo.confidenceLabel ? { confidenceLabel: confidenceInfo.confidenceLabel } : {}),
+      matchedBy,
+      matchingInputs,
+      reason: `verified_by_${matchedBy.join('_and_')}`,
+    },
     first_name: firstName,
     last_name: lastName,
     full_name: fullName,
@@ -1077,10 +1420,11 @@ function normalizeLinkedinKey(value: unknown): string | null {
 function matchApolloBulkChunkResults(
   chunk: Array<{ index: number; target: ApolloEnrichTarget; detail: Record<string, unknown> }>,
   rawMatches: unknown[],
-): Array<JsonRecord | null> {
+): Array<{ record: JsonRecord | null; unresolvedReason?: string }> {
   const byId = new Map<string, number>();
   const byEmail = new Map<string, number[]>();
   const byLinkedin = new Map<string, number[]>();
+  const byNameDomain = new Map<string, number[]>();
 
   for (let rawIdx = 0; rawIdx < rawMatches.length; rawIdx += 1) {
     const entry = rawMatches[rawIdx];
@@ -1100,9 +1444,24 @@ function matchApolloBulkChunkResults(
       list.push(rawIdx);
       byLinkedin.set(linkedin, list);
     }
+    const entryName = splitNameParts({
+      first_name: entry.first_name,
+      last_name: entry.last_name,
+      name: entry.name,
+    });
+    const entryDomain = parseApolloCompany(entry, email)?.domain ?? extractBusinessDomain(undefined, email);
+    const compositeKey = buildCompositeNameDomainKey(entryName.first, entryName.last, entryDomain);
+    if (compositeKey) {
+      const list = byNameDomain.get(compositeKey) ?? [];
+      list.push(rawIdx);
+      byNameDomain.set(compositeKey, list);
+    }
   }
 
-  const matched: Array<JsonRecord | null> = new Array(chunk.length).fill(null);
+  const matched: Array<{ record: JsonRecord | null; unresolvedReason?: string }> = Array.from(
+    { length: chunk.length },
+    () => ({ record: null }),
+  );
   const claimedRawIndices = new Set<number>();
 
   const claimRawIndex = (rawIdx: number | undefined): JsonRecord | null => {
@@ -1137,36 +1496,60 @@ function matchApolloBulkChunkResults(
         requireReturnedIdWhenExpected: true,
       }).valid
     ) {
-      matched[i] = claimRawIndex(candidateIdx);
+      matched[i] = { record: claimRawIndex(candidateIdx) };
     }
   }
 
-  // Pass 2: Targets without apollo_id match unclaimed entries by normalized email or LinkedIn URL.
+  // Pass 2: Targets without apollo_id match unclaimed entries by exact normalized email or LinkedIn URL.
   for (let i = 0; i < chunk.length; i += 1) {
     const target = chunk[i]!.target;
     if (cleanText(target.apollo_id, 120)) continue;
     const targetEmail = normalizeEmail(target.email);
     const targetLinkedin = normalizeLinkedinKey(target.linkedin_url);
-    matched[i] =
+    const found =
       (targetEmail ? claimFirstUnclaimed(byEmail.get(targetEmail)) : null) ??
       (targetLinkedin ? claimFirstUnclaimed(byLinkedin.get(targetLinkedin)) : null);
+    if (found) {
+      matched[i] = { record: found };
+    }
   }
 
-  // Pass 3: Positional fallback ONLY when !target.apollo_id, lengths match, and entry is unclaimed.
-  if (rawMatches.length === chunk.length) {
-    for (let i = 0; i < chunk.length; i += 1) {
-      if (matched[i] !== null) continue;
-      if (cleanText(chunk[i]!.target.apollo_id, 120)) {
-        // Pass through an unclaimed positional record with a mismatched/missing ID ONLY so
-        // parseApolloEnrichedPerson rejects it via validateApolloPersonIdentity and attaches
-        // the same identity_conflict diagnostic as single match (matched remains false).
+  // Pass 2b: Targets without apollo_id that provide full first+last name + business domain
+  // match ONLY when a single unambiguous unclaimed entry matches that exact composite key.
+  for (let i = 0; i < chunk.length; i += 1) {
+    if (matched[i]!.record !== null) continue;
+    const target = chunk[i]!.target;
+    if (cleanText(target.apollo_id, 120)) continue;
+    const targetName = splitNameParts(target);
+    const targetDomain = extractBusinessDomain(cleanText(target.domain, 240), cleanText(target.email, 240));
+    const compositeKey = buildCompositeNameDomainKey(targetName.first, targetName.last, targetDomain);
+    if (!compositeKey) continue;
+    const candidates = (byNameDomain.get(compositeKey) ?? []).filter((idx) => !claimedRawIndices.has(idx));
+    if (candidates.length === 1) {
+      matched[i] = { record: claimRawIndex(candidates[0]) };
+    } else if (candidates.length > 1) {
+      matched[i] = { record: null, unresolvedReason: 'ambiguous_bulk_name_domain_match' };
+    }
+  }
+
+  // Diagnostic passthrough ONLY for explicit apollo_id targets whose positional item has a
+  // mismatched/missing ID so parseApolloEnrichedPerson attaches the identical identity_conflict
+  // diagnostic as single match (matched remains false).
+  // Positional-only zipping for targets without strong identity keys is intentionally forbidden.
+  const hasUnclaimedRawItems = rawMatches.some((entry, idx) => !claimedRawIndices.has(idx) && isRecord(entry));
+  for (let i = 0; i < chunk.length; i += 1) {
+    if (matched[i]!.record !== null) continue;
+    if (cleanText(chunk[i]!.target.apollo_id, 120)) {
+      if (rawMatches.length === chunk.length) {
         const positional = rawMatches[i];
         if (!claimedRawIndices.has(i) && isRecord(positional)) {
-          matched[i] = positional;
+          matched[i] = { record: positional };
         }
-        continue;
       }
-      matched[i] = claimRawIndex(i);
+      continue;
+    }
+    if (!matched[i]!.unresolvedReason && hasUnclaimedRawItems) {
+      matched[i] = { record: null, unresolvedReason: 'bulk_match_missing_identity_key' };
     }
   }
 
@@ -1310,7 +1693,10 @@ export async function enrichApolloProspects(opts: {
       const chunkMatches: ApolloEnrichedPersonMatch[] = [];
       for (let i = 0; i < chunk.length; i += 1) {
         const item = chunk[i]!;
-        const parsedMatch = parseApolloEnrichedPerson(item.target, matchedRecords[i] ?? null);
+        const slot = matchedRecords[i] ?? { record: null };
+        const parsedMatch = parseApolloEnrichedPerson(item.target, slot.record, {
+          unresolvedReason: slot.unresolvedReason,
+        });
         results[item.index] = parsedMatch;
         chunkMatches.push(parsedMatch);
       }

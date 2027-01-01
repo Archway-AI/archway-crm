@@ -1078,8 +1078,9 @@ describe('Commercial enrichment providers', () => {
       'rawMatches[0] was claimed by ap_claimed so positional fallback must not corrupt p-noid',
     );
 
-    // 5. Same-length targets without apollo_id still use positional matching when unclaimed
-    const positionalSafe = await enrichApolloProspects({
+    // 5. Same-length targets without strong identity keys do NOT fall back positionally;
+    //    full first+last name + business domain matches safely even out of order.
+    const positionalRejected = await enrichApolloProspects({
       apiKey: 'apollo-enrich-key',
       targets: [
         { person_id: 'p-a', first_name: 'Alice', domain: 'alice.example' },
@@ -1093,8 +1094,33 @@ describe('Commercial enrichment providers', () => {
           ],
         }),
     });
-    assert.equal(positionalSafe.matches[0].email, 'alice@alice.example');
-    assert.equal(positionalSafe.matches[1].email, 'bob@bob.example');
+    assert.equal(positionalRejected.matches[0].matched, false);
+    assert.equal(positionalRejected.matches[0].disposition, 'unresolved');
+    assert.equal(positionalRejected.matches[0].email, null);
+    assert.equal(positionalRejected.matches[1].matched, false);
+    assert.equal(positionalRejected.matches[1].disposition, 'unresolved');
+    assert.equal(positionalRejected.matches[1].email, null);
+
+    const compositeSafe = await enrichApolloProspects({
+      apiKey: 'apollo-enrich-key',
+      targets: [
+        { person_id: 'p-a', first_name: 'Alice', last_name: 'Ng', domain: 'alice.example' },
+        { person_id: 'p-b', first_name: 'Bob', last_name: 'Silva', domain: 'bob.example' },
+      ],
+      fetchImpl: async () =>
+        jsonResponse({
+          matches: [
+            { id: 'ap_b', first_name: 'Bob', last_name: 'Silva', email: 'bob@bob.example', email_status: 'verified' },
+            { id: 'ap_a', first_name: 'Alice', last_name: 'Ng', email: 'alice@alice.example', email_status: 'verified' },
+          ],
+        }),
+    });
+    assert.equal(compositeSafe.matches[0].matched, true);
+    assert.equal(compositeSafe.matches[0].disposition, 'verified');
+    assert.equal(compositeSafe.matches[0].email, 'alice@alice.example');
+    assert.equal(compositeSafe.matches[1].matched, true);
+    assert.equal(compositeSafe.matches[1].disposition, 'verified');
+    assert.equal(compositeSafe.matches[1].email, 'bob@bob.example');
   });
 
   it('enrichApolloProspects invokes onChunk after each completed chunk and attaches partial progress on mid-batch 429', async () => {

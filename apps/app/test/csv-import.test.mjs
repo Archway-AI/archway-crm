@@ -67,7 +67,8 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     assert.equal(norm.duplicateKeyCount, 0);
     assert.equal(norm.missingDedupCount, 0);
     assert.equal(norm.previewRows[0]?.domain_norm, 'velocitycloud.io');
-    assert.equal(norm.previewRows[0]?.annual_revenue_cents, '12000000');
+    assert.equal(norm.previewRows[0]?.annual_revenue, '$120000');
+    assert.equal(norm.previewRows[0]?.annual_revenue_cents, undefined);
     assert.equal(norm.previewRows[0]?.arr_cents, undefined);
 
     const personParsed = parsePreviewCsv(SAMPLE_CSV_BY_OBJECT.person);
@@ -183,17 +184,21 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     assert.equal(batch.rows[0]?.company?.domain, 'velocitycloud.io');
   });
 
-  it('R2 P0-3: uses column-name units without trailing-digit guessing and separates Annual Revenue from Customer ARR', () => {
-    assert.equal(normalizeCellValue('amount_cents', '5000', 'Amount'), '500000');
-    assert.equal(normalizeCellValue('amount_cents', '5001', 'Amount'), '500100');
+  it('R2 P0-3 & R7 P0-3: preserves major-unit decimal amounts without premature 100x scaling while keeping explicit *_cents lossless and separating Annual Revenue from Customer ARR', () => {
+    assert.equal(normalizeCellValue('amount_cents', '5000', 'Amount'), '5000');
+    assert.equal(normalizeCellValue('amount_cents', '5001', 'Amount'), '5001');
     assert.equal(normalizeCellValue('amount_cents', '12345', 'amount_cents'), '12345');
-    assert.equal(normalizeCellValue('amount_cents', '€1.234,56', 'Amount'), '123456');
+    assert.equal(normalizeCellValue('amount_cents', '€1.234,56', 'Amount'), '1234.56');
 
     const dealParsed = parsePreviewCsv('Deal Name,Amount\nFive Thousand,5000\nFive Thousand One,5001');
     const dealMap = autoMapCsvHeaders(dealParsed.headers, 'deal');
     const dealNorm = buildNormalizedCsv(dealParsed, dealMap, 'none');
-    assert.equal(dealNorm.previewRows[0]?.amount_cents, '500000');
-    assert.equal(dealNorm.previewRows[1]?.amount_cents, '500100');
+    assert.equal(dealNorm.previewRows[0]?.amount, '5000');
+    assert.equal(dealNorm.previewRows[1]?.amount, '5001');
+    assert.equal(dealNorm.previewRows[0]?.amount_cents, undefined);
+    const parsedDeals = parseCsvRecords(dealNorm.csvText, 'deal');
+    assert.equal(parsedDeals.rows[0]?.amount_cents, 500_000);
+    assert.equal(parsedDeals.rows[1]?.amount_cents, 500_100);
 
     const centsDealParsed = parsePreviewCsv('Deal Name,amount_cents\nExact Cents,12345');
     const centsDealMap = autoMapCsvHeaders(centsDealParsed.headers, 'deal');
@@ -204,7 +209,7 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     const prospectMap = autoMapCsvHeaders(prospectParsed.headers, 'company');
     assert.equal(prospectMap['Annual Revenue'], 'annual_revenue_cents');
     const prospectNorm = buildNormalizedCsv(prospectParsed, prospectMap, 'domain_norm');
-    assert.equal(prospectNorm.previewRows[0]?.annual_revenue_cents, '500000000');
+    assert.equal(prospectNorm.previewRows[0]?.annual_revenue, '$5000000');
     assert.equal(prospectNorm.previewRows[0]?.arr_cents, undefined);
     const parsedForApi = parseCsvRecords(prospectNorm.csvText, 'company');
     assert.equal(parsedForApi.rows[0]?.arr_cents, undefined);
@@ -249,8 +254,8 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     const dupNorm = buildNormalizedCsv(dupTitles, dupMap, 'none');
     assert.equal(dupNorm.validRowCount, 2);
     assert.equal(dupNorm.duplicateKeyCount, 0);
-    assert.equal(dupNorm.previewRows[0]?.amount_cents, '500000');
-    assert.equal(dupNorm.previewRows[1]?.amount_cents, '750000');
+    assert.equal(dupNorm.previewRows[0]?.amount, '5000');
+    assert.equal(dupNorm.previewRows[1]?.amount, '7500');
 
     const extDeals = parsePreviewCsv('Record ID,Deal Name,Amount\nd_1,Annual Renewal,5000\n,Missing ID,1000');
     const extMap = autoMapCsvHeaders(extDeals.headers, 'deal');
@@ -880,18 +885,18 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     assert.equal(norm.rowStatusBySourceRow[3]?.status, 'rejected');
     assert.equal(norm.rowStatusBySourceRow[4]?.status, 'rejected');
     assert.equal(norm.rowStatusBySourceRow[5]?.status, 'ready');
-    assert.equal(norm.previewRows[0]?.amount_cents, '50000');
+    assert.equal(norm.previewRows[0]?.amount, '500.00');
     assert.equal(norm.previewRows[0]?.currency, 'EUR');
-    assert.equal(norm.previewRows[1]?.amount_cents, '500');
+    assert.equal(norm.previewRows[1]?.amount, '500');
     assert.equal(norm.previewRows[1]?.currency, 'JPY');
-    assert.equal(norm.previewRows[2]?.amount_cents, '1250');
+    assert.equal(norm.previewRows[2]?.amount, '1.250');
     assert.equal(norm.previewRows[2]?.currency, 'KWD');
 
     // Without an explicit Currency column, €500 still auto-adds `currency` column with `EUR`!
     const euroNoCcyCol = parsePreviewCsv('Deal Name,Amount\nEuro Deal,€500');
     const euroNorm = buildNormalizedCsv(euroNoCcyCol, autoMapCsvHeaders(euroNoCcyCol.headers, 'deal'), 'none');
     assert.ok(euroNorm.mappedColumns.includes('currency'));
-    assert.equal(euroNorm.previewRows[0]?.amount_cents, '50000');
+    assert.equal(euroNorm.previewRows[0]?.amount, '500.00');
     assert.equal(euroNorm.previewRows[0]?.currency, 'EUR');
 
     // failureFile includes ALL rejected rows with exact physical row numbers and original cells

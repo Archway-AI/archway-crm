@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 from .gtm import GtmMixin
 from .v24 import V24Mixin
 from .v25 import V25Mixin
@@ -202,12 +202,58 @@ class ArchwayCrmClient(V24Mixin, V25Mixin, GtmMixin):
         *,
         filter: Optional[Json] = None,
         sort: Any = None,
+        cursor: Optional[Any] = None,
         limit: Optional[int] = None,
         fields: Optional[Sequence[str]] = None,
         compact: Optional[bool] = None,
     ) -> Json:
-        body = _present(filter=filter, sort=sort, limit=limit, fields=fields, compact=compact)
+        body = _present(
+            filter=filter,
+            sort=sort,
+            cursor=cursor,
+            limit=limit,
+            fields=fields,
+            compact=compact,
+        )
         return self._request("POST", f"/v1/objects/{_segment(object_slug)}/query", body)
+
+    def iter_records(
+        self,
+        object_slug: str,
+        *,
+        filter: Optional[Json] = None,
+        sort: Any = None,
+        cursor: Optional[Any] = None,
+        limit: Optional[int] = None,
+        fields: Optional[Sequence[str]] = None,
+        compact: Optional[bool] = None,
+        max_pages: int = 100,
+    ) -> Iterator[Json]:
+        """Yields matching records across keyset-paginated pages until ``nextCursor`` is exhausted."""
+        cap = max(1, int(max_pages))
+        next_cursor = cursor
+        prev_cursor_key: Optional[str] = json.dumps(cursor, sort_keys=True) if cursor else None
+        for _ in range(cap):
+            page = self.query_records(
+                object_slug,
+                filter=filter,
+                sort=sort,
+                cursor=next_cursor,
+                limit=limit,
+                fields=fields,
+                compact=compact,
+            )
+            rows = page.get("rows")
+            if isinstance(rows, list):
+                for row in rows:
+                    yield row
+            next_cursor = page.get("nextCursor")
+            if not next_cursor:
+                break
+            cursor_key = json.dumps(next_cursor, sort_keys=True)
+            if cursor_key == prev_cursor_key:
+                break
+            prev_cursor_key = cursor_key
 
     def get_record(self, object_slug: str, record_id: str) -> Json:
         return self._request("GET", self._record_path(object_slug, record_id))
@@ -305,6 +351,17 @@ class ArchwayCrmClient(V24Mixin, V25Mixin, GtmMixin):
 
     # -- Collaborative inbox -----------------------------------------------
 
+    def list_inbox_threads(
+        self,
+        *,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+        status: Optional[str] = None,
+        assignee: Optional[str] = None,
+    ) -> Json:
+        query = _present(limit=limit, cursor=cursor, status=status, assignee=assignee)
+        return self._request("GET", "/v1/inbox/threads", query=query or None)
+
     def update_inbox_thread_state(
         self, thread_key: str, state: Mapping[str, Any], *, idempotency_key: Optional[str] = None
     ) -> Json:
@@ -340,9 +397,16 @@ class ArchwayCrmClient(V24Mixin, V25Mixin, GtmMixin):
 
     # -- Knowledge, skills, memory and governance --------------------------
 
-    def list_filesystem(self) -> Json:
+    def list_filesystem(
+        self,
+        *,
+        root: Optional[str] = None,
+        scope: Optional[str] = None,
+        query: Optional[str] = None,
+    ) -> Json:
         """Lists knowledge articles and skills."""
-        return self._request("GET", "/v1/filesystem")
+        params = _present(root=root, scope=scope, q=query)
+        return self._request("GET", "/v1/filesystem", query=params or None)
 
     def read_filesystem(self, path: str) -> Json:
         return self._request("GET", f"/v1/filesystem/{_segment(path)}")
