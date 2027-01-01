@@ -41,7 +41,7 @@ node packages/cli/dist/index.js import \
   --deals ./exports/deals.csv
 ```
 
-You can also upload the same CSV strings over HTTP via `POST /v1/import/migrate` with JSON fields `source`, `default_pipeline_slug`, `companies_csv`, `people_csv`, and `deals_csv`, or upload from the **Import** button on `/directory/company`.
+You can also pass `--pipeline <slug>` to `archway-crm import` to override the workspace's active default pipeline (deals default to the workspace's `is_default = true` pipeline, such as `sales` on `b2b-core`), upload the same CSV strings over HTTP via `POST /v1/import/migrate` with JSON fields `source`, `default_pipeline_slug`, `companies_csv`, `people_csv`, and `deals_csv`, or upload from the **Import** button on `/directory/company`.
 
 ### Recognized CSV columns
 

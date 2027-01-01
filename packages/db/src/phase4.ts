@@ -318,6 +318,7 @@ export class CrmPhase4Repository {
     imported: { companies: number; people: number; deals: number; lists: number; listEntries: number };
     warnings: string[];
   }> {
+    const explicitPipelineSlug = input.defaultPipelineSlug?.trim() || undefined;
     const bundle = parseIncumbentCrmExport(
       input.source,
       {
@@ -325,7 +326,7 @@ export class CrmPhase4Repository {
         peopleCsv: input.peopleCsv,
         dealsCsv: input.dealsCsv,
       },
-      { defaultPipelineSlug: input.defaultPipelineSlug },
+      { defaultPipelineSlug: explicitPipelineSlug },
     );
 
     const migCtx: ActorContext = { ...ctx, sourceKind: 'bulk' };
@@ -718,6 +719,17 @@ export class CrmPhase4Repository {
 
       let dealsProcessed = 0;
       if (bundle.deals.length > 0) {
+        let resolvedPipelineSlug = explicitPipelineSlug;
+        if (!resolvedPipelineSlug) {
+          const defaultPipRes = await client.query<{ slug: string }>(
+            `SELECT slug
+             FROM public.crm_pipelines
+             WHERE archived_at IS NULL
+             ORDER BY is_default DESC, display_order ASC, slug ASC
+             LIMIT 1`,
+          );
+          resolvedPipelineSlug = defaultPipRes.rows[0]?.slug ?? 'sales';
+        }
         interface PreparedDeal {
           title: string;
           pipeline_slug: string;
@@ -750,7 +762,7 @@ export class CrmPhase4Repository {
           const currency = /^[A-Z]{3}$/.test(currencyRaw) ? currencyRaw : 'USD';
           dedupedDeals.set(dedupeKey, {
             title,
-            pipeline_slug: String(d.pipeline_slug ?? 'sales'),
+            pipeline_slug: resolvedPipelineSlug,
             stage_slug: String(d.stage_slug ?? 'qualification'),
             status: String(d.status ?? 'open'),
             amount_cents: Number(d.amount_cents ?? 0),

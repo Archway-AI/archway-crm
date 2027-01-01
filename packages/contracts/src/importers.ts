@@ -88,7 +88,7 @@ export function parseIncumbentCrmExport(
   },
   opts: { defaultPipelineSlug?: string } = {},
 ): NormalizedMigrationBundle {
-  const defaultPipeline = opts.defaultPipelineSlug ?? 'wholesale';
+  const defaultPipeline = opts.defaultPipelineSlug?.trim() || 'sales';
   const companies: Array<Record<string, unknown>> = [];
   const people: Array<Record<string, unknown>> = [];
   const deals: Array<Record<string, unknown>> = [];

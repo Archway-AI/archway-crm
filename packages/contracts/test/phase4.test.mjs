@@ -12,8 +12,16 @@ test('parseIncumbentCrmExport normalizes Salesforce, HubSpot, and Folk CRM expor
   assert.equal(sfdc.companies.length, 1);
   assert.equal(sfdc.companies[0].arr_cents, 150_000_000);
   assert.equal(sfdc.companies[0].custom_fields.custom_region__c, 'West');
+  assert.equal(sfdc.deals[0].pipeline_slug, 'sales');
   assert.equal(sfdc.deals[0].stage_slug, 'proposal');
   assert.equal(sfdc.deals[0].amount_cents, 4_800_000);
+
+  const customPip = parseIncumbentCrmExport(
+    'hubspot',
+    { dealsCsv: 'Deal Name,Deal Stage,Amount\nAgency Retainer,Proposal,12000' },
+    { defaultPipelineSlug: 'partnerships' },
+  );
+  assert.equal(customPip.deals[0].pipeline_slug, 'partnerships');
 
   const folk = parseIncumbentCrmExport('folk', {
     peopleCsv: 'Full Name,Email,Company,Groups,Job Title\nDevon Patel,devon@pacific.co,Pacific Craft,"Q1 Buyers;VIP Partners",Director',

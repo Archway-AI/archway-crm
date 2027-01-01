@@ -5,6 +5,7 @@ import {
   createCrmPool,
   CrmPhase4Repository,
   CrmRepository,
+  withOrgTx,
 } from '../dist/index.js';
 
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
@@ -168,5 +169,40 @@ describe('Attio/HubSpot/Folk importer live PG18 linking, idempotency, external_r
     assert.equal(Number(nordicDealAfter.amount_cents), 9_900_000);
     assert.equal(nordicDealAfter.custom_fields.deal_source, 'Partner');
     assert.equal(nordicDealAfter.custom_fields.region, 'Nordics');
+  });
+
+  it('resolves omitted defaultPipelineSlug to the workspace active default pipeline and honors explicit overrides', async () => {
+    const fallbackCtx = { ...ctx, orgId: 'org_mig_default_fallback' };
+    await phase4.executeIncumbentMigration(fallbackCtx, {
+      source: 'hubspot',
+      dealsCsv: 'Deal Name,Deal Stage,Amount\nFallback Deal,Proposal,15000',
+    });
+    const fallbackDeals = (await repo.queryRecords(fallbackCtx, 'deal', { limit: 10 })).rows;
+    assert.equal(fallbackDeals.length, 1);
+    assert.equal(fallbackDeals[0].pipeline_slug, 'sales');
+
+    const agencyCtx = { ...ctx, orgId: 'org_mig_default_partnerships' };
+    await withOrgTx(appPool, agencyCtx.orgId, async (client) => {
+      await client.query(
+        `INSERT INTO public.crm_pipelines (org_id, slug, name, is_default, display_order)
+         VALUES ($1, 'sales', 'Sales', false, 0),
+                ($1, 'partnerships', 'Partnerships', true, 1)`,
+        [agencyCtx.orgId],
+      );
+    });
+    await phase4.executeIncumbentMigration(agencyCtx, {
+      source: 'hubspot',
+      dealsCsv: 'Deal Name,Deal Stage,Amount\nPartner Deal,Proposal,25000',
+    });
+    await phase4.executeIncumbentMigration(agencyCtx, {
+      source: 'hubspot',
+      defaultPipelineSlug: 'sales',
+      dealsCsv: 'Deal Name,Deal Stage,Amount\nExplicit Sales Deal,Proposal,35000',
+    });
+    const agencyDeals = (await repo.queryRecords(agencyCtx, 'deal', { limit: 10 })).rows;
+    const partnerDeal = agencyDeals.find((d) => d.title === 'Partner Deal');
+    const explicitDeal = agencyDeals.find((d) => d.title === 'Explicit Sales Deal');
+    assert.equal(partnerDeal?.pipeline_slug, 'partnerships');
+    assert.equal(explicitDeal?.pipeline_slug, 'sales');
   });
 });
