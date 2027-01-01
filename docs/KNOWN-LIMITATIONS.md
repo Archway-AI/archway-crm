@@ -41,7 +41,11 @@ Contact suppression and lookup index primary, secondary, and historical email ad
 
 ### OpenAPI runtime response validation coverage
 
-All `366` live `/v1` operations (`309` paths, `372` total operations, `242` component schemas) are documented in `/v1/openapi.json` and checked against live Hono `app.routes`, and parameter parity is verified across all `309` paths in `apps/api/test/openapi-parameter-parity.test.mjs`. Runtime response schema validation in `apps/api/test/rest-idempotency-and-openapi-live-pg.test.mjs` covers core founder endpoints (`POST /v1/import/migrate`, `POST /v1/objects/{slug}/records`, `GET /v1/pipelines/board`, `GET /v1/ops/delivery-health`, `GET /v1/warrants/pending`, and `POST /v1/gtm/capture`). Generic object envelopes across secondary routes are not all validated at runtime yet.
+OpenAPI 3.1 (`/v1/openapi.json`) documents `309` paths, `372` total operations (`366` `/v1` operations), and `242` component schemas, verified across three distinct tiers:
+
+1. **Route coverage and path-parameter name parity across all `366` `/v1` operations (`309` paths):** `apps/api/test/rest-idempotency-and-openapi-live-pg.test.mjs` verifies every registered `/v1` route and path-parameter name against live Hono `app.routes`, along with typed JSON request bodies.
+2. **Bidirectional runtime query and path parameter spying and live contract checks:** `apps/api/test/openapi-parameter-parity.test.mjs` runs bidirectional runtime query and path parameter spying across `32` probed operations (`31` paths, including pipeline and stage deletion) and verifies `11` Zod component schemas. `apps/api/test/mcp-cursor-and-openapi-contract-live-pg.test.mjs` adds live PostgreSQL 18 contract checks on pipeline and stage CRUD and delete plus `18` routes.
+3. **Runtime response schema validation on core founder and contract-tested endpoints:** `apps/api/test/rest-idempotency-and-openapi-live-pg.test.mjs` validates live responses on core founder endpoints (`POST /v1/import/migrate`, `POST /v1/objects/{slug}/records`, `GET /v1/pipelines/board`, `GET /v1/ops/delivery-health`, `GET /v1/warrants/pending`, and `POST /v1/gtm/capture`) alongside the contract-tested endpoints in `apps/api/test/mcp-cursor-and-openapi-contract-live-pg.test.mjs`. Generic object envelopes and runtime query-parameter spying across every secondary route are not all covered yet.
 
 ### Live third-party provider verification gate
 
