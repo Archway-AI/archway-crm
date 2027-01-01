@@ -35,6 +35,41 @@ ALTER TABLE public.crm_agent_proposals
       'expired'::text
     ]));
 
+-- Disambiguate any pre-existing duplicate Ask proposals for the same
+-- (org_id, ask_session_id, ask_action_id) before enforcing the partial unique index,
+-- keeping the highest-priority / earliest row intact and preserving the original
+-- key under deduped_ask_action_id on redundant duplicate rows.
+WITH ranked AS (
+  SELECT id,
+         payload_json->>'ask_action_id' AS orig_ask_action_id,
+         ROW_NUMBER() OVER (
+           PARTITION BY org_id, payload_json->>'ask_session_id', payload_json->>'ask_action_id'
+           ORDER BY
+             CASE status
+               WHEN 'executed' THEN 1
+               WHEN 'executing' THEN 2
+               WHEN 'approved' THEN 3
+               WHEN 'pending' THEN 4
+               WHEN 'delivery_uncertain' THEN 5
+               WHEN 'failed' THEN 6
+               WHEN 'declined' THEN 7
+               ELSE 8
+             END ASC,
+             created_at ASC,
+             id ASC
+         ) AS rn
+  FROM public.crm_agent_proposals
+  WHERE payload_json->>'ask_session_id' IS NOT NULL
+    AND payload_json->>'ask_action_id' IS NOT NULL
+)
+UPDATE public.crm_agent_proposals p
+SET payload_json = (p.payload_json - 'ask_action_id')
+                   || jsonb_build_object('deduped_ask_action_id', r.orig_ask_action_id),
+    updated_at = now()
+FROM ranked r
+WHERE p.id = r.id
+  AND r.rn > 1;
+
 CREATE UNIQUE INDEX IF NOT EXISTS crm_agent_proposals_ask_action_uidx
   ON public.crm_agent_proposals (
     org_id,

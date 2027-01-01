@@ -587,7 +587,7 @@ export async function processInboundReplyIntent(
       risk: 'high',
       proposalKind: 'opt_out_compliance',
       headline: `Review inbound reply from ${input.fromEmail} (body hidden by ${opts.mailboxEvent.tier})`,
-      rationale: `Inbound reply from ${input.fromEmail} arrived while mailbox privacy mode (${opts.mailboxEvent.tier}) hid the reply body. Active cadences were paused fail-safe; review the reply before resuming outreach.`,
+      rationale: `Inbound reply from ${input.fromEmail} arrived while mailbox privacy mode (${opts.mailboxEvent.tier}) omitted the full reply body. Automated cadence sends are halted fail-safe on stop-on-reply; review the reply before resuming outreach.`,
       extractedSignals: {
         procurementEmails: [],
         mentionsSecurityReview: false,
@@ -610,17 +610,21 @@ export async function processInboundReplyIntent(
         }
       : null;
 
-    if (!proposal && targetObjectSlug && targetRecordId) {
+    const reviewPersonId = resolvedPersonId ?? ambiguousPersonIds[0] ?? null;
+    const reviewObjectSlug = resolvedDealId ? 'deal' : reviewPersonId ? 'person' : null;
+    const reviewRecordId = resolvedDealId ?? reviewPersonId;
+
+    if (!proposal && reviewObjectSlug && reviewRecordId) {
       proposal = await wave6.createAgentProposal(agentCtx, {
         kind: 'opt_out_compliance',
         intent: 'metadata_only_reply_requires_review',
         confidenceBps: classification.confidenceBps,
         risk: 'high',
         status: 'pending',
-        objectSlug: targetObjectSlug,
-        recordId: targetRecordId,
+        objectSlug: reviewObjectSlug,
+        recordId: reviewRecordId,
         dealId: resolvedDealId,
-        personId: resolvedPersonId,
+        personId: reviewPersonId,
         headline: classification.headline,
         rationale: classification.rationale,
         payload: {

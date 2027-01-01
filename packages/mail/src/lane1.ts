@@ -48,6 +48,7 @@ export interface RedactedEmailMessage {
   bodyText: string | null;
   bodyAvailable?: boolean;
   bodyOmittedByPrivacyTier?: boolean;
+  hasSubjectOrBody?: boolean;
   visibilityLevel: MailboxPrivacyTier;
   occurredAt: string;
 }
@@ -345,13 +346,24 @@ export function applyPrivacyTier(
   const listUnsubscribe = normalizeRfcHeaderToken(msg.listUnsubscribe, 1024);
   const normalizedSubject = normalizeInboundText(msg.subject);
   const normalizedBody = typeof msg.bodyText === 'string' ? normalizeInboundText(msg.bodyText) : null;
+  const isFullTier = isFullBodyPrivacyTier(tier);
+  const hasSubjectOrBody = Boolean(
+    normalizedSubject.trim().length > 0 || (normalizedBody && normalizedBody.trim().length > 0),
+  );
+  // Honor explicit adapter signals first: Gmail format=metadata, M365 subject_and_metadata,
+  // and IMAP snippet/metadata modes explicitly set bodyAvailable=false and bodyOmittedByPrivacyTier=true
+  // because they only fetched a truncated preview or headers. When an explicit adapter flag is absent
+  // (e.g. BCC/direct sync payload), full body was available for in-memory opt-out scanning iff bodyText was provided.
   const hasReadableBody =
-    msg.bodyAvailable === true ||
-    (msg.bodyAvailable === undefined && Boolean(normalizedBody && normalizedBody.trim().length > 0));
+    msg.bodyAvailable !== undefined
+      ? msg.bodyAvailable
+      : Boolean(normalizedBody && normalizedBody.trim().length > 0);
   const bodyOmittedByPrivacyTier =
-    tier === 'full_content'
-      ? false
-      : (msg.bodyOmittedByPrivacyTier ?? !hasReadableBody);
+    msg.bodyOmittedByPrivacyTier !== undefined
+      ? msg.bodyOmittedByPrivacyTier
+      : isFullTier
+        ? false
+        : !hasReadableBody;
 
   if (tier === 'metadata_only') {
     return {
@@ -368,6 +380,7 @@ export function applyPrivacyTier(
       bodyText: null,
       bodyAvailable: hasReadableBody,
       bodyOmittedByPrivacyTier,
+      hasSubjectOrBody,
       visibilityLevel: 'metadata_only',
       occurredAt: msg.occurredAt,
     };
@@ -392,6 +405,7 @@ export function applyPrivacyTier(
       bodyText: null,
       bodyAvailable: hasReadableBody,
       bodyOmittedByPrivacyTier,
+      hasSubjectOrBody,
       visibilityLevel: 'subject_and_metadata',
       occurredAt: msg.occurredAt,
     };
@@ -411,6 +425,7 @@ export function applyPrivacyTier(
     bodyText: content.bodyText || null,
     bodyAvailable: hasReadableBody,
     bodyOmittedByPrivacyTier: false,
+    hasSubjectOrBody,
     visibilityLevel: 'full_content',
     occurredAt: msg.occurredAt,
   };
@@ -1059,8 +1074,11 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       ? extractGmailBodyText(detail.payload) ?? detail.snippet ?? null
       : detail.snippet ?? null;
     const bodyText = rawBodyText !== null ? normalizeInboundText(rawBodyText) : null;
-    const bodyAvailable = Boolean(bodyText && bodyText.trim().length > 0);
-    const bodyOmittedByPrivacyTier = !opts.fetchFull && !bodyAvailable;
+    // In format=metadata (`!opts.fetchFull`), Gmail only returns a truncated ~100-200 char snippet,
+    // never the full message body. Keep snippet in `bodyText` for immediate in-memory opt-out checks,
+    // while always flagging full body as omitted by privacy tier so truncated opt-outs trigger review.
+    const bodyAvailable = opts.fetchFull && Boolean(bodyText && bodyText.trim().length > 0);
+    const bodyOmittedByPrivacyTier = !opts.fetchFull;
     const parsedTs = detail.internalDate ? Number(detail.internalDate) : Number.NaN;
 
     return {
@@ -1390,6 +1408,10 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
 
         if (m.from) {
           const parsedTs = m.internalDate ? Number(m.internalDate) : Number.NaN;
+          const inlineRawBody = m.bodyText ?? m.snippet ?? null;
+          const inlineBodyText = inlineRawBody !== null ? normalizeInboundText(inlineRawBody) : null;
+          const inlineBodyAvailable = fetchFull && Boolean(inlineBodyText && inlineBodyText.trim().length > 0);
+          const inlineBodyOmittedByPrivacyTier = !fetchFull;
           messages.push({
             externalMessageId: id,
             threadId: m.threadId ?? null,
@@ -1399,7 +1421,9 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
             fromEmail: m.from,
             toEmails: m.to ?? [],
             subject: m.subject ?? '(no subject)',
-            bodyText: m.bodyText ?? m.snippet ?? null,
+            bodyText: inlineBodyText,
+            bodyAvailable: inlineBodyAvailable,
+            bodyOmittedByPrivacyTier: inlineBodyOmittedByPrivacyTier,
             occurredAt: Number.isFinite(parsedTs) ? new Date(parsedTs).toISOString() : nowIso,
           });
           hasMadeProgress = true;
@@ -1824,8 +1848,11 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
               : m.body.content;
         }
         const bodyText = rawBodyText !== null ? normalizeInboundText(rawBodyText) : null;
-        const bodyAvailable = Boolean(bodyText && bodyText.trim().length > 0);
-        const bodyOmittedByPrivacyTier = !opts.fullContent && !bodyAvailable;
+        // When fullContent is false, Graph only returns a truncated 255-char bodyPreview (not `body`).
+        // Keep bodyPreview in `bodyText` for immediate opt-out matching, while always marking full body
+        // omitted by privacy tier so opt-outs past char 255 trigger metadata-only human review.
+        const bodyAvailable = opts.fullContent && Boolean(bodyText && bodyText.trim().length > 0);
+        const bodyOmittedByPrivacyTier = !opts.fullContent;
         const rawInternetMessageId = readNonEmptyString(m.internetMessageId);
         const rfcMessageId =
           (rawInternetMessageId ? normalizeRfcMessageId(rawInternetMessageId) : null) ??

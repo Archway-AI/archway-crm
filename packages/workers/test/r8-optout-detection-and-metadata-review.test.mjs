@@ -114,6 +114,42 @@ describe('Round 8 P0-4 Finding B: deterministic inbound opt-out classifier', () 
     assert.equal(hiddenNeutral.explicitOptOut, undefined);
     assert.equal(hiddenNeutral.bodyAvailable, false);
     assert.equal(hiddenNeutral.bodyOmittedByPrivacyTier, true);
+
+    // Truncated snippet/bodyPreview in subject_and_metadata: explicit opt-out inside visible preview
+    // still suppresses immediately, while a neutral preview keeps bodyAvailable=false / bodyOmittedByPrivacyTier=true.
+    const snippetOptOut = prepareMailboxMessage(
+      {
+        externalMessageId: 'gm_snip_optout_1',
+        direction: 'inbound',
+        fromEmail: 'buyer@example.test',
+        toEmails: ['rep@archway.test'],
+        subject: 'Re: hello',
+        bodyText: 'Thanks, please unsubscribe me from future emails.',
+        bodyAvailable: false,
+        bodyOmittedByPrivacyTier: true,
+        occurredAt: '2027-01-02T10:00:00Z',
+      },
+      'subject_and_metadata',
+    );
+    assert.equal(snippetOptOut.explicitOptOut, true);
+
+    const snippetNeutral = prepareMailboxMessage(
+      {
+        externalMessageId: 'gm_snip_neutral_1',
+        direction: 'inbound',
+        fromEmail: 'buyer@example.test',
+        toEmails: ['rep@archway.test'],
+        subject: 'Re: hello',
+        bodyText: 'Thanks for reaching out, quick question about...',
+        bodyAvailable: false,
+        bodyOmittedByPrivacyTier: true,
+        occurredAt: '2027-01-02T10:00:00Z',
+      },
+      'subject_and_metadata',
+    );
+    assert.equal(snippetNeutral.explicitOptOut, undefined);
+    assert.equal(snippetNeutral.bodyAvailable, false);
+    assert.equal(snippetNeutral.bodyOmittedByPrivacyTier, true);
   });
 
   it('emits crm_inbound_reply_metadata_review_required and skips LLM when privacy mode hides inbound body', async () => {

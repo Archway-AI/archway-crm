@@ -6,6 +6,7 @@ import {
 } from '@archwayai/crm-contracts';
 import {
   CrmDomainError,
+  withOrgReadQuery,
   type ActorContext,
   type CreateAgentProposalInput,
   type CrmRepository,
@@ -107,8 +108,10 @@ export async function prevalidateProposalExecution(
   deps: Pick<ProposalExecutorDeps, 'repo' | 'resolveActorPolicy'>,
   actor: ActorContext,
   approval: ProposalApproval,
-): Promise<void> {
-  if (approval.kind === 'review' || approval.kind === 'reply') return;
+): Promise<{ requiresWarrant: boolean }> {
+  if (approval.kind === 'review' || approval.kind === 'reply') {
+    return { requiresWarrant: approval.kind === 'reply' };
+  }
 
   const policy = await deps.resolveActorPolicy(actor);
   if (approval.kind === 'stage_move') {
@@ -116,14 +119,39 @@ export async function prevalidateProposalExecution(
     const { record: existingDeal } = await deps.repo.getRecord(actor, 'deal', approval.dealId);
     assertRecordRowScope(policy, actor, 'deal', existingDeal);
     assertStagePreconditions(existingDeal, approval);
-    return;
+    let requiresWarrant = approval.stageSlug === 'closed_won';
+    if (!requiresWarrant && deps.repo.pool) {
+      const targetPipeline = approval.pipelineSlug ?? String(existingDeal.pipeline_slug ?? '').trim();
+      if (targetPipeline) {
+        const stageRes = await withOrgReadQuery<{
+          stage_category: string | null;
+          requires_approval: boolean;
+        }>(
+          deps.repo.pool,
+          actor.orgId,
+          `SELECT s.stage_category,
+                  COALESCE((s.stage_gate_json->>'requires_approval')::boolean, false) AS requires_approval
+           FROM public.crm_pipelines p
+           JOIN public.crm_pipeline_stages s
+             ON s.org_id = p.org_id AND s.pipeline_id = p.id
+           WHERE p.slug = $1 AND p.archived_at IS NULL AND s.slug = $2
+           LIMIT 1`,
+          [targetPipeline, approval.stageSlug],
+        );
+        const stageRow = stageRes.rows[0];
+        if (stageRow && (stageRow.stage_category === 'won' || stageRow.requires_approval)) {
+          requiresWarrant = true;
+        }
+      }
+    }
+    return { requiresWarrant };
   }
 
   if (approval.kind === 'create_task' || approval.kind === 'log_note') {
     assertObjectAccess(policy, approval.objectSlug, 'update');
     const { record } = await deps.repo.getRecord(actor, approval.objectSlug, approval.recordId);
     assertRecordRowScope(policy, actor, approval.objectSlug, record);
-    return;
+    return { requiresWarrant: false };
   }
 
   if (approval.kind === 'buying_committee_add') {
@@ -134,6 +162,7 @@ export async function prevalidateProposalExecution(
     assertRecordRowScope(policy, actor, 'deal', deal);
     assertRecordRowScope(policy, actor, 'person', person);
   }
+  return { requiresWarrant: false };
 }
 
 /**
@@ -413,7 +442,7 @@ export function materializeAskProposalInput(
         kind: 'stage_move',
         intent: 'ask_agent_stage_move',
         confidenceBps: 8500,
-        risk: action.risk === 'high' ? 'high' : 'standard',
+        risk: action.risk === 'high' || stageSlug === 'closed_won' ? 'high' : 'standard',
         objectSlug: 'deal',
         recordId: dealId,
         dealId,

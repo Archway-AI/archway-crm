@@ -171,7 +171,7 @@ SQL
 )
 ```
 
-For the combined release, apply migrations through `0038` from the combined checkout. Require exit code zero, no diff and the 38-file digest `2db3088ce9cd8ee3a2051b12ab31aad4357092e5a042cabadae9092428f655b7`. Stop on a missing ledger, an unexpected entry or any mismatch. Investigate the private `0026` candidate as described [below](#cadence-dispatch-upgrades-and-recovery). Never edit checksums to pass this check or run an older migration job against a newer ledger.
+For the combined release, apply migrations through `0038` from the combined checkout. Require exit code zero, no diff and the 38-file digest `9e16af7a4d8767a685488ec0b24419442a23d5ddbddc79b8e1c8cacc96902a2b`. Stop on a missing ledger, an unexpected entry or any mismatch. Investigate the private `0026` candidate as described [below](#cadence-dispatch-upgrades-and-recovery). Never edit checksums to pass this check or run an older migration job against a newer ledger.
 
 ## Pre-flight check before migration 0030
 

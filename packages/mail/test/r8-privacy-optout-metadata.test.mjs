@@ -158,4 +158,89 @@ describe('Round 8 P0-4: mailbox privacy metadata and curly-apostrophe normalizat
     assert.equal(full.optOutBodyDetectionAvailable, true);
     assert.equal(full.messages[0].bodyOmittedByPrivacyTier, false);
   });
+
+  it('keeps bodyAvailable=false and bodyOmittedByPrivacyTier=true on Gmail format=metadata even when truncated snippet is present', async () => {
+    const adapter = new GmailWorkspaceAdapter({
+      retryBaseDelayMs: 0,
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes('/users/me/profile')) {
+          return new Response(JSON.stringify({ historyId: '5010' }), { status: 200 });
+        }
+        if (u.includes('/users/me/messages?')) {
+          return new Response(JSON.stringify({ messages: [{ id: 'gm_snip_1', threadId: 'thr_snip_1' }] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            id: 'gm_snip_1',
+            threadId: 'thr_snip_1',
+            labelIds: ['INBOX'],
+            snippet: 'Thanks for reaching out, quick question about your enterprise pricing tiers...',
+            payload: {
+              headers: [
+                { name: 'From', value: 'Buyer <buyer.snip@example.test>' },
+                { name: 'To', value: 'rep@archway.test' },
+                { name: 'Subject', value: 'Re: intro' },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const synced = await adapter.sync({}, { accessToken: 'tok_gm', privacyTier: 'subject_and_metadata' });
+    assert.equal(synced.optOutBodyDetectionAvailable, false);
+    assert.equal(synced.messages.length, 1);
+    const msg = synced.messages[0];
+    assert.match(msg.bodyText ?? '', /Thanks for reaching out/);
+    assert.equal(msg.bodyAvailable, false);
+    assert.equal(msg.bodyOmittedByPrivacyTier, true);
+
+    const redacted = applyPrivacyTier(msg, 'subject_and_metadata');
+    assert.equal(redacted.bodyText, null);
+    assert.equal(redacted.bodyAvailable, false);
+    assert.equal(redacted.bodyOmittedByPrivacyTier, true);
+  });
+
+  it('keeps bodyAvailable=false and bodyOmittedByPrivacyTier=true on M365 subject_and_metadata even when truncated bodyPreview is present', async () => {
+    const adapter = new Microsoft365GraphAdapter({
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes('sentitems')) {
+          return new Response(JSON.stringify({ value: [], '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/sent-delta' }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            value: [
+              {
+                id: 'm365_preview_1',
+                conversationId: 'conv_prev_1',
+                subject: 'Re: deck',
+                bodyPreview: 'Thanks for the deck, quick question about implementation timeline...',
+                from: { emailAddress: { address: 'buyer.prev@contoso.test' } },
+                toRecipients: [{ emailAddress: { address: 'rep@archway.test' } }],
+                receivedDateTime: '2027-01-02T10:00:00Z',
+              },
+            ],
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/inbox-delta',
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const synced = await adapter.sync({}, { accessToken: 'tok_ms', privacyTier: 'subject_and_metadata' });
+    assert.equal(synced.optOutBodyDetectionAvailable, false);
+    assert.equal(synced.messages.length, 1);
+    const msg = synced.messages[0];
+    assert.match(msg.bodyText ?? '', /Thanks for the deck/);
+    assert.equal(msg.bodyAvailable, false);
+    assert.equal(msg.bodyOmittedByPrivacyTier, true);
+
+    const redacted = applyPrivacyTier(msg, 'subject_and_metadata');
+    assert.equal(redacted.bodyText, null);
+    assert.equal(redacted.bodyAvailable, false);
+    assert.equal(redacted.bodyOmittedByPrivacyTier, true);
+  });
 });

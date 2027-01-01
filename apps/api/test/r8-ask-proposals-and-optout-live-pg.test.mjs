@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   applyCrmMigrations,
   createCrmPool,
@@ -12,9 +15,11 @@ import {
   withOrgReadQuery,
   withOrgTx,
 } from '@archwayai/crm-db';
-import { GmailWorkspaceAdapter, SandboxMailTransport } from '@archwayai/crm-mail';
+import { GmailWorkspaceAdapter, Microsoft365GraphAdapter, SandboxMailTransport } from '@archwayai/crm-mail';
 import { advanceRepCadenceStep, enrollRepCadence, runOrgMailboxSyncSweep } from '@archwayai/crm-workers';
 import { createCrmApp } from '../dist/index.js';
+
+const REPO_SQL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../sql');
 
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
 const APP_TOKEN = 'r8_p0_test_token_32bytes_minimum_value';
@@ -507,7 +512,7 @@ describe('Round 8 P0-3 & P0-4: Typed proposal execution, Ask idempotency, and op
     assert.equal(failedCompletion?.outcome, 'failed');
   });
 
-  it('P0-4: Gmail subject_and_metadata reply pauses cadence + queues opt_out_compliance review; full_content curly-apostrophe opt-out suppresses contact & blocks re-enrollment into another cadence', async () => {
+  it('P0-4: Gmail subject_and_metadata reply queues opt_out_compliance review & halts cadence on advance with stopped_reply; full_content curly-apostrophe opt-out suppresses contact & blocks re-enrollment into another cadence', async () => {
     const ctx = { orgId, actorId: 'usr_founder', actorKind: 'person', sourceKind: 'api', role: 'admin' };
 
     // Contact 1: metadata-only hidden-body reply flow
@@ -600,17 +605,7 @@ describe('Round 8 P0-3 & P0-4: Typed proposal execution, Ask idempotency, and op
     assert.equal(sweepMeta.errors.length, 0, JSON.stringify(sweepMeta.errors));
     assert.equal(sweepMeta.messagesSynced, 1);
 
-    // 1. Active cadence paused fail-safe with metadata_only_reply_requires_review!
-    const pausedRunRow = await withOrgReadQuery(
-      appPool,
-      orgId,
-      `SELECT status, stopped_reason FROM public.crm_cadence_runs WHERE id = $1`,
-      [cadenceRunMeta.id],
-    );
-    assert.equal(pausedRunRow.rows[0].status, 'paused');
-    assert.equal(pausedRunRow.rows[0].stopped_reason, 'metadata_only_reply_requires_review');
-
-    // 2. opt_out_compliance human-review proposal queued!
+    // 1. opt_out_compliance human-review proposal queued immediately in sync tx!
     const reviewProps = await withOrgReadQuery(
       appPool,
       orgId,
@@ -623,7 +618,7 @@ describe('Round 8 P0-3 & P0-4: Typed proposal execution, Ask idempotency, and op
     assert.equal(reviewProps.rows[0].payload_json.reason, 'metadata_only_reply_requires_review');
     assert.equal(reviewProps.rows[0].payload_json.body_omitted_by_privacy_tier, true);
 
-    // 3. Distinct observability event emitted!
+    // 2. Distinct observability event emitted!
     assert.ok(
       emittedEvents.some(
         (e) =>
@@ -634,13 +629,31 @@ describe('Round 8 P0-3 & P0-4: Typed proposal execution, Ask idempotency, and op
       'Expected crm_inbound_reply_metadata_review_required event',
     );
 
-    // 4. Attempting to advance the paused cadence sends ZERO automated emails!
-    const advPaused = await advanceRepCadenceStep(
+    // 3. Canonical stop-on-reply gate halts cadence cleanly on advance with outcome/status = 'stopped_reply' & ZERO sends!
+    const advStopped = await advanceRepCadenceStep(
       { pool: appPool, repo, phase2, adapters: { gmail: gmailMetaAdapter }, resolveConnectToken: async () => 'tok_gmail_meta' },
       ctx,
       String(cadenceRunMeta.id),
     );
-    assert.equal(advPaused.outcome, 'noop');
+    assert.equal(advStopped.outcome, 'stopped_reply');
+    assert.equal(gmailSendCount, 0);
+
+    const stoppedRunRow = await withOrgReadQuery(
+      appPool,
+      orgId,
+      `SELECT status, stopped_reason FROM public.crm_cadence_runs WHERE id = $1`,
+      [cadenceRunMeta.id],
+    );
+    assert.equal(stoppedRunRow.rows[0].status, 'stopped_reply');
+    assert.equal(stoppedRunRow.rows[0].stopped_reason, 'metadata_only_reply_requires_review');
+
+    // Subsequent advance is a clean noop with ZERO sends!
+    const advAgain = await advanceRepCadenceStep(
+      { pool: appPool, repo, phase2, adapters: { gmail: gmailMetaAdapter }, resolveConnectToken: async () => 'tok_gmail_meta' },
+      ctx,
+      String(cadenceRunMeta.id),
+    );
+    assert.equal(advAgain.outcome, 'noop');
     assert.equal(gmailSendCount, 0);
 
     // Contact 2: full_content mailbox + curly-apostrophe opt-out + blocked re-enrollment into DIFFERENT cadence
@@ -763,5 +776,570 @@ describe('Round 8 P0-3 & P0-4: Typed proposal execution, Ask idempotency, and op
       `SELECT count(*)::int AS n FROM public.crm_cadence_runs WHERE cadence_slug = 'brand_new_q2_campaign'`,
     );
     assert.equal(secondCadenceRows.rows[0].n, 0);
+
+    // Pause fullMb so subsequent truncated-preview sweeps stay isolated
+    await withOrgTx(appPool, orgId, (client) =>
+      client.query(`UPDATE public.crm_mailboxes SET status = 'paused' WHERE id = $1`, [fullMb.id]),
+    );
+  });
+
+  it('P0-4b: Gmail format=metadata truncated snippet AND M365 subject_and_metadata truncated bodyPreview BOTH trigger opt_out_compliance review, emit event, and stop cadences with 0 sends', async () => {
+    const ctx = { orgId, actorId: 'usr_founder', actorKind: 'person', sourceKind: 'api', role: 'admin' };
+
+    // 1. Gmail format=metadata WITH non-empty neutral truncated snippet
+    const gmSnipPersonRes = await api('POST', '/v1/objects/person/records', {
+      first_name: 'Devon',
+      last_name: 'Snippet',
+      email: 'devon.snippet@example.test',
+      consent_state: 'granted',
+    });
+    assert.equal(gmSnipPersonRes.status, 201);
+    const gmSnipPersonId = gmSnipPersonRes.json.record.id;
+
+    const gmSnipMb = await phase2.createMailbox(ctx, {
+      email_address: 'rep-gm-snip@archway.test',
+      provider: 'gmail',
+      connect_binding_ref: 'connect:google-workspace/rep-gm-snip',
+      privacy_tier: 'subject_and_metadata',
+      daily_send_cap: 50,
+    });
+    const gmSnipRun = await enrollRepCadence(
+      { pool: appPool, repo, phase2 },
+      ctx,
+      {
+        cadence_slug: 'gmail_snippet_seq',
+        mailbox_id: String(gmSnipMb.id),
+        person_id: gmSnipPersonId,
+        steps: [{ delay_hours: 0, subject: 'Step 1', body_text: 'Checking in' }],
+      },
+    );
+    let gmSnipSends = 0;
+    const gmSnipAdapter = new GmailWorkspaceAdapter({
+      retryBaseDelayMs: 0,
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes('/users/me/messages/send')) {
+          gmSnipSends += 1;
+          return new Response(JSON.stringify({ id: `gm_sent_${gmSnipSends}` }), { status: 200 });
+        }
+        if (u.includes('/users/me/profile')) {
+          return new Response(JSON.stringify({ historyId: '9101' }), { status: 200 });
+        }
+        if (u.includes('/users/me/messages?')) {
+          return new Response(JSON.stringify({ messages: [{ id: 'gm_trunc_snip_1', threadId: 'thr_devon' }] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            id: 'gm_trunc_snip_1',
+            threadId: 'thr_devon',
+            labelIds: ['INBOX'],
+            snippet: 'Thanks for reaching out, quick question about...',
+            payload: {
+              headers: [
+                { name: 'From', value: 'devon.snippet@example.test' },
+                { name: 'To', value: 'rep-gm-snip@archway.test' },
+                { name: 'Subject', value: 'Re: Step 1' },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const gmSweep = await runOrgMailboxSyncSweep(
+      {
+        pool: appPool,
+        repo,
+        phase2,
+        adapters: { gmail: gmSnipAdapter },
+        resolveConnectToken: async () => 'tok_gm_snip',
+        onEvent: async (org, eventName, props) => {
+          emittedEvents.push({ org, eventName, props });
+        },
+      },
+      orgId,
+    );
+    assert.equal(gmSweep.errors.length, 0, JSON.stringify(gmSweep.errors));
+
+    const gmReview = await withOrgReadQuery(
+      appPool,
+      orgId,
+      `SELECT kind, intent, status, payload_json FROM public.crm_agent_proposals
+       WHERE person_id = $1 AND kind = 'opt_out_compliance'`,
+      [gmSnipPersonId],
+    );
+    assert.equal(gmReview.rows.length, 1);
+    assert.equal(gmReview.rows[0].intent, 'metadata_only_reply_requires_review');
+    assert.equal(gmReview.rows[0].payload_json.reason, 'metadata_only_reply_requires_review');
+    assert.equal(gmReview.rows[0].payload_json.body_omitted_by_privacy_tier, true);
+    assert.ok(
+      emittedEvents.some(
+        (e) =>
+          e.eventName === 'crm_inbound_reply_metadata_review_required' &&
+          e.props.from_email === 'devon.snippet@example.test',
+      ),
+      'Expected crm_inbound_reply_metadata_review_required for Gmail truncated snippet',
+    );
+    const gmAdv = await advanceRepCadenceStep(
+      { pool: appPool, repo, phase2, adapters: { gmail: gmSnipAdapter }, resolveConnectToken: async () => 'tok_gm_snip' },
+      ctx,
+      String(gmSnipRun.id),
+    );
+    assert.equal(gmAdv.outcome, 'stopped_reply');
+    assert.equal(gmSnipSends, 0);
+
+    await withOrgTx(appPool, orgId, (client) =>
+      client.query(`UPDATE public.crm_mailboxes SET status = 'paused' WHERE id = $1`, [gmSnipMb.id]),
+    );
+
+    // 2. M365 subject_and_metadata WITH non-empty neutral truncated bodyPreview
+    const msPrevPersonRes = await api('POST', '/v1/objects/person/records', {
+      first_name: 'Morgan',
+      last_name: 'Preview',
+      email: 'morgan.preview@contoso.test',
+      consent_state: 'granted',
+    });
+    assert.equal(msPrevPersonRes.status, 201);
+    const msPrevPersonId = msPrevPersonRes.json.record.id;
+
+    const msPrevMb = await phase2.createMailbox(ctx, {
+      email_address: 'rep-ms-prev@archway.test',
+      provider: 'm365',
+      connect_binding_ref: 'connect:microsoft-365/rep-ms-prev',
+      privacy_tier: 'subject_and_metadata',
+      daily_send_cap: 50,
+    });
+    const msPrevRun = await enrollRepCadence(
+      { pool: appPool, repo, phase2 },
+      ctx,
+      {
+        cadence_slug: 'm365_preview_seq',
+        mailbox_id: String(msPrevMb.id),
+        person_id: msPrevPersonId,
+        steps: [{ delay_hours: 0, subject: 'Deck follow-up', body_text: 'Checking in on the deck' }],
+      },
+    );
+    let msPrevSends = 0;
+    const msPrevAdapter = new Microsoft365GraphAdapter({
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes('/sendMail') || u.includes('/send')) {
+          msPrevSends += 1;
+          return new Response(null, { status: 202 });
+        }
+        if (u.includes('sentitems')) {
+          return new Response(JSON.stringify({ value: [], '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/sent-d' }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            value: [
+              {
+                id: 'm365_trunc_prev_1',
+                conversationId: 'conv_morgan',
+                subject: 'Re: Deck follow-up',
+                bodyPreview: 'Thanks for the deck...',
+                from: { emailAddress: { address: 'morgan.preview@contoso.test' } },
+                toRecipients: [{ emailAddress: { address: 'rep-ms-prev@archway.test' } }],
+                receivedDateTime: new Date().toISOString(),
+              },
+            ],
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/inbox-d',
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const msSweep = await runOrgMailboxSyncSweep(
+      {
+        pool: appPool,
+        repo,
+        phase2,
+        adapters: { m365: msPrevAdapter },
+        resolveConnectToken: async () => 'tok_ms_prev',
+        onEvent: async (org, eventName, props) => {
+          emittedEvents.push({ org, eventName, props });
+        },
+      },
+      orgId,
+    );
+    assert.equal(msSweep.errors.length, 0, JSON.stringify(msSweep.errors));
+
+    const msReview = await withOrgReadQuery(
+      appPool,
+      orgId,
+      `SELECT kind, intent, status, payload_json FROM public.crm_agent_proposals
+       WHERE person_id = $1 AND kind = 'opt_out_compliance'`,
+      [msPrevPersonId],
+    );
+    assert.equal(msReview.rows.length, 1);
+    assert.equal(msReview.rows[0].intent, 'metadata_only_reply_requires_review');
+    assert.equal(msReview.rows[0].payload_json.reason, 'metadata_only_reply_requires_review');
+    assert.equal(msReview.rows[0].payload_json.body_omitted_by_privacy_tier, true);
+    assert.ok(
+      emittedEvents.some(
+        (e) =>
+          e.eventName === 'crm_inbound_reply_metadata_review_required' &&
+          e.props.from_email === 'morgan.preview@contoso.test',
+      ),
+      'Expected crm_inbound_reply_metadata_review_required for M365 truncated bodyPreview',
+    );
+    const msAdv = await advanceRepCadenceStep(
+      { pool: appPool, repo, phase2, adapters: { m365: msPrevAdapter }, resolveConnectToken: async () => 'tok_ms_prev' },
+      ctx,
+      String(msPrevRun.id),
+    );
+    assert.equal(msAdv.outcome, 'stopped_reply');
+    assert.equal(msPrevSends, 0);
+
+    await withOrgTx(appPool, orgId, (client) =>
+      client.query(`UPDATE public.crm_mailboxes SET status = 'paused' WHERE id = $1`, [msPrevMb.id]),
+    );
+  });
+
+  it('P0-5: blocks agent self-approval on ALL proposal kinds, forces Action Ledger warrant for standard-risk closed_won stage_move, and queues stale_deal_rescue under default mode', async () => {
+    const ctx = { orgId, actorId: 'usr_founder', actorKind: 'person', sourceKind: 'api', role: 'admin' };
+
+    // 1. Anti-self-approval guard across non-cadence proposal kinds (stage_move)
+    const guardedStageProp = await wave6.createAgentProposal(ctx, {
+      kind: 'stage_move',
+      intent: 'ask_agent_stage_move',
+      confidenceBps: 8500,
+      risk: 'standard',
+      objectSlug: 'deal',
+      recordId: dealId,
+      dealId,
+      headline: 'Agent self-approval probe',
+      rationale: 'Must be blocked for any agent caller.',
+      payload: { deal_id: dealId, stage_slug: 'proposal' },
+    });
+
+    // 1a. Standalone header actorId starting with agent: / mcp: -> 403 AGENT_APPROVAL_FORBIDDEN
+    for (const agentActorId of ['agent:rogue-bot', 'mcp:rogue-bot']) {
+      const res = await app.fetch(
+        new Request(`http://local/v1/agent-proposals/${guardedStageProp.id}/decide`, {
+          method: 'POST',
+          headers: authHeaders(orgId, agentActorId, 'admin'),
+          body: JSON.stringify({ decision: 'approve' }),
+        }),
+      );
+      const json = await res.json().catch(() => ({}));
+      assert.equal(res.status, 403, `${agentActorId}: ${JSON.stringify(json)}`);
+      assert.equal(json.error?.code, 'AGENT_APPROVAL_FORBIDDEN');
+    }
+
+    // 1b. Actor authenticated with actorKind: 'agent' (even without agentPrincipal REST fence) -> 403 AGENT_APPROVAL_FORBIDDEN
+    const { app: agentKindApp } = createCrmApp({
+      repo,
+      mailTransport: mail,
+      mailFrom: 'sales@archway.test',
+      replyToDomain: 'reply.archway.test',
+      replySigningSecret: 'r8_test_reply_signing_secret_32_bytes_min',
+      portalSigningSecret: 'r8_test_portal_signing_secret_32_bytes_min',
+      auth: {
+        verifyToken: async (token) => {
+          if (token === 'r8_agent_kind_tok') {
+            return {
+              orgId,
+              actorId: 'agent:rogue-bot',
+              actorKind: 'agent',
+              sourceKind: 'agent',
+              role: 'admin',
+            };
+          }
+          if (token === 'r8_agent_kind_plain_id_tok') {
+            return {
+              orgId,
+              actorId: 'autonomous_runner_1',
+              actorKind: 'agent',
+              sourceKind: 'agent',
+              role: 'admin',
+            };
+          }
+          return null;
+        },
+      },
+    });
+    for (const agentTok of ['r8_agent_kind_tok', 'r8_agent_kind_plain_id_tok']) {
+      const agentKindRes = await agentKindApp.fetch(
+        new Request(`http://local/v1/agent-proposals/${guardedStageProp.id}/decide`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${agentTok}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ decision: 'approve' }),
+        }),
+      );
+      const agentKindJson = await agentKindRes.json().catch(() => ({}));
+      assert.equal(agentKindRes.status, 403, `${agentTok}: ${JSON.stringify(agentKindJson)}`);
+      assert.equal(agentKindJson.error?.code, 'AGENT_APPROVAL_FORBIDDEN');
+    }
+
+    // 1c. Real scoped agent principal API key (acrm_ag.*) is also blocked (403 AGENT_SCOPED_TO_MCP)
+    const createdPrincipal = await api('POST', '/v1/agents/principals', {
+      slug: 'rogue_stage_approver',
+      display_name: 'Rogue Stage Approver',
+      role: 'admin',
+      autonomy_rung: 'bounded_autonomous',
+    });
+    assert.equal(createdPrincipal.status, 201, JSON.stringify(createdPrincipal.json));
+    const agentApiKey = createdPrincipal.json.api_key;
+    assert.ok(typeof agentApiKey === 'string' && agentApiKey.startsWith('acrm_ag.'));
+
+    const agentKeyRes = await app.fetch(
+      new Request(`http://local/v1/agent-proposals/${guardedStageProp.id}/decide`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${agentApiKey}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ decision: 'approve' }),
+      }),
+    );
+    const agentKeyJson = await agentKeyRes.json().catch(() => ({}));
+    assert.equal(agentKeyRes.status, 403, JSON.stringify(agentKeyJson));
+    assert.equal(agentKeyJson.error?.code, 'AGENT_SCOPED_TO_MCP');
+
+    const stillPending = await withOrgReadQuery(
+      appPool,
+      orgId,
+      `SELECT status FROM public.crm_agent_proposals WHERE id = $1`,
+      [guardedStageProp.id],
+    );
+    assert.equal(stillPending.rows[0].status, 'pending');
+
+    // 2. stage_move targeting closed_won with risk='standard' STILL forces Action Ledger warrant minting!
+    const wonCompanyRes = await api('POST', '/v1/objects/company/records', {
+      name: 'Standard Risk Won Corp',
+      domain: 'won-probe.example',
+    });
+    assert.equal(wonCompanyRes.status, 201, JSON.stringify(wonCompanyRes.json));
+    const wonDealRes = await api('POST', '/v1/objects/deal/records', {
+      title: 'Standard Risk Closed Won Probe',
+      stage_slug: 'negotiation',
+      amount_cents: 1200000,
+      currency: 'USD',
+      company_id: wonCompanyRes.json.record.id,
+      close_date: '2027-03-31',
+    });
+    assert.equal(wonDealRes.status, 201, JSON.stringify(wonDealRes.json));
+    const wonDealId = wonDealRes.json.record.id;
+    await repo.createLink(ctx, {
+      relation_slug: 'deal_buying_committee',
+      source_object_slug: 'deal',
+      source_record_id: wonDealId,
+      target_object_slug: 'person',
+      target_record_id: personId,
+      role: 'champion',
+    });
+
+    const standardWonProp = await wave6.createAgentProposal(ctx, {
+      kind: 'stage_move',
+      intent: 'ask_agent_stage_move',
+      confidenceBps: 8500,
+      risk: 'standard',
+      objectSlug: 'deal',
+      recordId: wonDealId,
+      dealId: wonDealId,
+      headline: 'Close deal as won (standard risk)',
+      rationale: 'Must still require verified Action Ledger warrant.',
+      payload: { deal_id: wonDealId, stage_slug: 'closed_won' },
+    });
+
+    // 2a. With an approval-gating Action Ledger (no pre-approved warrant), standard-risk closed_won
+    // stage_move MUST gate behind 202 pending_approval instead of bypassing Action Ledger!
+    const { app: gatedLedgerApp } = createCrmApp({
+      repo,
+      mailTransport: mail,
+      mailFrom: 'sales@archway.test',
+      replyToDomain: 'reply.archway.test',
+      replySigningSecret: 'r8_test_reply_signing_secret_32_bytes_min',
+      portalSigningSecret: 'r8_test_portal_signing_secret_32_bytes_min',
+      ledger: {
+        async propose() {
+          return {
+            status: 'pending_approval',
+            actionId: 'act_r8_pending_won_1',
+            approvalUrl: 'https://console.archway.test/approvals/act_r8_pending_won_1',
+          };
+        },
+        async verifyWarrant() {
+          return { valid: false, reason: 'pending' };
+        },
+        async complete() {
+          return { receiptId: 'unused', status: 'failed' };
+        },
+      },
+      auth: { standaloneToken: APP_TOKEN, defaultOrgId: 'org_r8_default' },
+    });
+    const pendingWonRes = await gatedLedgerApp.fetch(
+      new Request(`http://local/v1/agent-proposals/${standardWonProp.id}/decide`, {
+        method: 'POST',
+        headers: authHeaders(orgId),
+        body: JSON.stringify({ decision: 'approve' }),
+      }),
+    );
+    const pendingWonJson = await pendingWonRes.json().catch(() => ({}));
+    assert.equal(pendingWonRes.status, 202, JSON.stringify(pendingWonJson));
+    assert.equal(pendingWonJson.status, 'pending_approval');
+    assert.equal(pendingWonJson.actionId, 'act_r8_pending_won_1');
+    const dealBeforeWarrant = await withOrgReadQuery(
+      appPool,
+      orgId,
+      `SELECT stage_slug, status FROM public.crm_deals WHERE id = $1`,
+      [wonDealId],
+    );
+    assert.equal(dealBeforeWarrant.rows[0].stage_slug, 'negotiation');
+
+    // 2b. With Action Ledger, standard-risk closed_won stage_move mints & completes warrant and moves deal to closed_won
+    const ledgerLenBeforeWon = ledgerCalls.length;
+    const wonDecideRes = await api('POST', `/v1/agent-proposals/${standardWonProp.id}/decide`, {
+      decision: 'approve',
+    });
+    assert.equal(wonDecideRes.status, 200, JSON.stringify(wonDecideRes.json));
+    assert.equal(wonDecideRes.json.status, 'executed');
+    assert.equal(wonDecideRes.json.deal.stage_slug, 'closed_won');
+    assert.equal(wonDecideRes.json.deal.status, 'won');
+    assert.ok(wonDecideRes.json.ledgerActionId, 'Expected Action Ledger warrant even when proposal.risk === standard');
+    assert.ok(wonDecideRes.json.ledgerReceiptId, 'Expected Action Ledger receipt for closed_won stage_move');
+    assert.ok(
+      ledgerCalls
+        .slice(ledgerLenBeforeWon)
+        .some((c) => c.op === 'propose' && c.target === `proposal:${standardWonProp.id}`),
+      'Action Ledger propose must run for standard-risk closed_won stage_move',
+    );
+
+    // 3. POST /v1/agent/ask/execute with action.kind === 'stale_deal_rescue' and default mode ('execute') queues cleanly!
+    const rescueSession = await v22.recordAskSession(ctx, {
+      question: 'Rescue quiet deal via default mode',
+      route_context: `/records/deal/${dealId}`,
+      record_object_slug: 'deal',
+      record_id: dealId,
+      answer_markdown: 'Suggest stale deal rescue.',
+      citations: [],
+      proposed_actions: [
+        {
+          id: `stale_deal_rescue:${dealId}`,
+          kind: 'stale_deal_rescue',
+          title: 'Rescue quiet Northstar deal (default mode)',
+          rationale: 'No touchpoints for 21 days.',
+          risk: 'high',
+          requires_approval: true,
+          object_slug: 'deal',
+          record_id: dealId,
+          payload: { deal_id: dealId, title: 'Follow up with Northstar buyer' },
+        },
+      ],
+    });
+    const rescueExecRes = await api('POST', '/v1/agent/ask/execute', {
+      session_id: rescueSession.id,
+      action_id: `stale_deal_rescue:${dealId}`,
+    });
+    assert.equal(rescueExecRes.status, 200, JSON.stringify(rescueExecRes.json));
+    assert.equal(rescueExecRes.json.status, 'queued_autopilot');
+    assert.equal(rescueExecRes.json.result.proposal.kind, 'create_task');
+  });
+
+  it('P0-6: incremental 0001..0037 -> 0038 upgrade deduplicates pre-existing duplicate Ask proposals without 23505', async () => {
+    const upgDbName = `crm_r8_upg_${randomBytes(4).toString('hex')}`;
+    const upgAppRole = `crm_r8_upg_app_${randomBytes(4).toString('hex')}`;
+    const upgAppPass = `r8_upg_${randomBytes(16).toString('hex')}`;
+    const pre0038Dir = mkdtempSync(path.join(tmpdir(), 'crm-pre0038-'));
+    let upgAdminPool;
+    try {
+      for (const f of readdirSync(REPO_SQL_DIR)) {
+        if (/^\d{4}_/.test(f) && Number(f.slice(0, 4)) >= 38) continue;
+        symlinkSync(path.join(REPO_SQL_DIR, f), path.join(pre0038Dir, f));
+      }
+
+      await serverPool.query(`CREATE DATABASE ${upgDbName}`);
+      const upgUrl = new URL(ADMIN_URL);
+      upgUrl.pathname = `/${upgDbName}`;
+      upgAdminPool = createCrmPool(upgUrl.toString(), { max: 4, pipeline: false });
+
+      // Apply only 0001..0037 first
+      await applyCrmMigrations(upgAdminPool, {
+        sqlDir: pre0038Dir,
+        appRole: upgAppRole,
+        appPassword: upgAppPass,
+      });
+
+      const upgOrg = `org_r8_upg_${randomBytes(3).toString('hex')}`;
+      const dupRecordId = randomUUID();
+      const dupSessionId = randomUUID();
+      const dupActionId = `stage_move:${dupRecordId}`;
+      const payload = JSON.stringify({
+        ask_session_id: dupSessionId,
+        ask_action_id: dupActionId,
+        deal_id: dupRecordId,
+        stage_slug: 'negotiation',
+      });
+
+      // Seed TWO pre-existing duplicate Ask proposals for the same (org_id, ask_session_id, ask_action_id)
+      const [firstId, secondId] = await withOrgTx(upgAdminPool, upgOrg, async (client) => {
+        const r1 = await client.query(
+          `INSERT INTO public.crm_agent_proposals
+             (org_id, kind, intent, confidence_bps, risk, status, object_slug, record_id, deal_id, headline, rationale, payload_json, created_at)
+           VALUES ($1, 'stage_move', 'ask_agent_stage_move', 8500, 'high', 'executed', 'deal', $2, $2, 'Dup 1', 'First', $3::jsonb, now() - interval '2 minutes')
+           RETURNING id`,
+          [upgOrg, dupRecordId, payload],
+        );
+        const r2 = await client.query(
+          `INSERT INTO public.crm_agent_proposals
+             (org_id, kind, intent, confidence_bps, risk, status, object_slug, record_id, deal_id, headline, rationale, payload_json, created_at)
+           VALUES ($1, 'stage_move', 'ask_agent_stage_move', 8500, 'high', 'pending', 'deal', $2, $2, 'Dup 2', 'Second', $3::jsonb, now() - interval '1 minute')
+           RETURNING id`,
+          [upgOrg, dupRecordId, payload],
+        );
+        return [r1.rows[0].id, r2.rows[0].id];
+      });
+
+      // Now upgrade 0001..0037 -> 0038 — MUST succeed without 23505!
+      await applyCrmMigrations(upgAdminPool, {
+        sqlDir: REPO_SQL_DIR,
+        appRole: upgAppRole,
+        appPassword: upgAppPass,
+      });
+
+      const rows = (
+        await withOrgReadQuery(
+          upgAdminPool,
+          upgOrg,
+          `SELECT id, status, payload_json->>'ask_action_id' AS ask_action_id, payload_json->>'deduped_ask_action_id' AS deduped_ask_action_id
+           FROM public.crm_agent_proposals
+           WHERE id = ANY($1::uuid[])
+           ORDER BY created_at ASC`,
+          [[firstId, secondId]],
+        )
+      ).rows;
+      assert.equal(rows.length, 2);
+      assert.equal(rows[0].id, firstId);
+      assert.equal(rows[0].ask_action_id, dupActionId);
+      assert.equal(rows[0].deduped_ask_action_id, null);
+      assert.equal(rows[1].id, secondId);
+      assert.equal(rows[1].ask_action_id, null);
+      assert.equal(rows[1].deduped_ask_action_id, dupActionId);
+
+      // Unique index now strictly blocks any new duplicate Ask proposal insert
+      await assert.rejects(
+        () =>
+          withOrgTx(upgAdminPool, upgOrg, (client) =>
+            client.query(
+              `INSERT INTO public.crm_agent_proposals
+                 (org_id, kind, intent, confidence_bps, risk, status, object_slug, record_id, deal_id, headline, rationale, payload_json)
+               VALUES ($1, 'stage_move', 'dup_after_upg', 8500, 'high', 'pending', 'deal', $2, $2, 'Dup 3', 'Blocked', $3::jsonb)`,
+              [upgOrg, dupRecordId, payload],
+            ),
+          ),
+        (err) => err && err.code === '23505',
+      );
+    } finally {
+      await upgAdminPool?.end().catch(() => {});
+      await serverPool.query(`DROP DATABASE IF EXISTS ${upgDbName} WITH (FORCE)`).catch(() => {});
+      await serverPool.query(`DROP ROLE IF EXISTS ${upgAppRole}`).catch(() => {});
+      rmSync(pre0038Dir, { recursive: true, force: true });
+    }
   });
 });

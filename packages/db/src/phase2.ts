@@ -91,6 +91,7 @@ export interface RedactedSyncMessageInput {
   bodyText: string | null;
   bodyAvailable?: boolean;
   bodyOmittedByPrivacyTier?: boolean;
+  hasSubjectOrBody?: boolean;
   visibilityLevel: 'metadata_only' | 'subject_and_metadata' | 'full_content';
   occurredAt: string;
 }
@@ -884,9 +885,12 @@ export class CrmPhase2Repository {
         }
 
         // Fail-safe privacy alignment: when an inbound reply arrives on a privacy tier that omitted
-        // the readable body (`bodyAvailable === false`) and was not already detected as an explicit opt-out,
-        // pause active cadences for the sender immediately and queue an opt_out_compliance human review card.
-        const metadataReviewReplies = toInsert.filter(
+        // the full readable body (`bodyAvailable === false`) and was not already detected as an explicit
+        // opt-out, queue an opt_out_compliance human-review card immediately in the sync transaction.
+        // Do NOT mutate crm_cadence_runs directly here: advanceRepCadenceStep is the canonical
+        // stop-on-reply gate and halts active cadences with outcome/status = 'stopped_reply' (0 sends)
+        // whenever an inbound sync event OR unresolved metadata_only_reply_requires_review proposal exists.
+        const metadataReviewCandidates = toInsert.filter(
           (item) =>
             item.msg.direction === 'inbound' &&
             !item.msg.explicitOptOut &&
@@ -895,63 +899,57 @@ export class CrmPhase2Repository {
               item.msg.visibilityLevel === 'subject_and_metadata' ||
               item.msg.visibilityLevel === 'metadata_only'),
         );
-        const pausedCadencesByPerson = new Map<string, string[]>();
-        const metadataReviewProposalByExtId = new Map<string, string>();
-        if (metadataReviewReplies.length > 0) {
-          const reviewPersonIds = [
-            ...new Set(
-              metadataReviewReplies.flatMap((item) => [
+        // Historical empty-content placeholders (no subject and no body, e.g. metadata_only backfill
+        // predating any active cadence) only trigger metadata review when an active cadence already
+        // started on or before the message's occurredAt timestamp.
+        const emptyContentPersonIds = [
+          ...new Set(
+            metadataReviewCandidates
+              .filter((item) => item.msg.hasSubjectOrBody === false)
+              .flatMap((item) => [
                 ...(item.personId ? [item.personId] : []),
                 ...item.ambiguousPersonIds,
               ]),
-            ),
-          ];
-          if (reviewPersonIds.length > 0) {
-            const pausedRes = await client.query<{ id: string; person_id: string }>(
-              `UPDATE public.crm_cadence_runs
-               SET status = 'paused',
-                   stopped_reason = 'metadata_only_reply_requires_review',
-                   updated_at = now()
-               WHERE org_id = $1
-                 AND status = 'active'
-                 AND person_id = ANY($2::uuid[])
-               RETURNING id, person_id`,
-              [ctx.orgId, reviewPersonIds],
-            );
-            const allPausedRunIds: string[] = [];
-            for (const row of pausedRes.rows) {
-              allPausedRunIds.push(row.id);
-              const list = pausedCadencesByPerson.get(row.person_id) ?? [];
-              list.push(row.id);
-              pausedCadencesByPerson.set(row.person_id, list);
-            }
-            if (allPausedRunIds.length > 0) {
-              await client.query(
-                `UPDATE public.crm_agent_proposals
-                 SET status = 'expired', updated_at = now()
-                 WHERE org_id = $1
-                   AND kind = 'cadence_send'
-                   AND status = 'pending'
-                   AND (payload_json->>'cadence_run_id') = ANY($2::text[])`,
-                [ctx.orgId, allPausedRunIds],
-              );
-            }
+          ),
+        ];
+        const activeCadenceMinStartByPerson = new Map<string, number>();
+        if (emptyContentPersonIds.length > 0) {
+          const activeRunsRes = await client.query<{ person_id: string; min_started_at: string }>(
+            `SELECT person_id, min(started_at)::text AS min_started_at
+             FROM public.crm_cadence_runs
+             WHERE org_id = $1
+               AND status = 'active'
+               AND person_id = ANY($2::uuid[])
+             GROUP BY person_id`,
+            [ctx.orgId, emptyContentPersonIds],
+          );
+          for (const row of activeRunsRes.rows) {
+            const ms = Date.parse(row.min_started_at);
+            if (Number.isFinite(ms)) activeCadenceMinStartByPerson.set(row.person_id, ms);
           }
-
+        }
+        const metadataReviewReplies = metadataReviewCandidates.filter((item) => {
+          if (item.msg.hasSubjectOrBody !== false) return true;
+          const msgMs = Date.parse(item.msg.occurredAt);
+          if (!Number.isFinite(msgMs)) return false;
+          const candidatePeople = [
+            ...(item.personId ? [item.personId] : []),
+            ...item.ambiguousPersonIds,
+          ];
+          return candidatePeople.some((pid) => {
+            const startedMs = activeCadenceMinStartByPerson.get(pid);
+            return startedMs !== undefined && msgMs >= startedMs;
+          });
+        });
+        const metadataReviewProposalByExtId = new Map<string, string>();
+        if (metadataReviewReplies.length > 0) {
           const reviewTargets = metadataReviewReplies
             .map((item) => {
               const targetPersonId = item.personId ?? item.ambiguousPersonIds[0] ?? null;
               const targetRecordId = targetPersonId ?? item.companyId;
               const targetSlug = targetPersonId ? 'person' : item.companyId ? 'company' : null;
               if (!targetRecordId || !targetSlug) return null;
-              const affectedPersonIds = [
-                ...(item.personId ? [item.personId] : []),
-                ...item.ambiguousPersonIds,
-              ];
-              const pausedIds = [
-                ...new Set(affectedPersonIds.flatMap((pid) => pausedCadencesByPerson.get(pid) ?? [])),
-              ];
-              return { item, targetPersonId, targetRecordId, targetSlug, pausedIds };
+              return { item, targetPersonId, targetRecordId, targetSlug };
             })
             .filter((x): x is NonNullable<typeof x> => x !== null);
 
@@ -988,7 +986,7 @@ export class CrmPhase2Repository {
                 ),
                 reviewTargets.map(
                   (t) =>
-                    `Inbound reply from ${t.item.msg.counterparty} arrived while mailbox privacy mode (${t.item.msg.visibilityLevel}) hid the reply body. Active cadences were paused fail-safe; review the reply before resuming outreach.`,
+                    `Inbound reply from ${t.item.msg.counterparty} arrived while mailbox privacy mode (${t.item.msg.visibilityLevel}) omitted the full reply body. Automated cadence sends are halted fail-safe on stop-on-reply; review the reply before resuming outreach.`,
                 ),
                 reviewTargets.map((t) =>
                   JSON.stringify({
@@ -999,7 +997,7 @@ export class CrmPhase2Repository {
                     privacy_tier: t.item.msg.visibilityLevel,
                     body_available: false,
                     body_omitted_by_privacy_tier: true,
-                    paused_cadence_ids: t.pausedIds,
+                    paused_cadence_ids: [],
                   }),
                 ),
               ],
@@ -1019,10 +1017,6 @@ export class CrmPhase2Repository {
           if (withdrawal && !msg.explicitOptOut) continue;
           const norm = normalizeEmail(msg.counterparty);
           const isMetadataReview = metadataReviewExtIds.has(msg.externalMessageId);
-          const affectedPersonIds = [...(personId ? [personId] : []), ...ambiguousPersonIds];
-          const pausedCadenceIds = isMetadataReview
-            ? [...new Set(affectedPersonIds.flatMap((pid) => pausedCadencesByPerson.get(pid) ?? []))]
-            : undefined;
           inbound.set(msg.externalMessageId, {
             personId,
             identityResolution,
@@ -1038,7 +1032,7 @@ export class CrmPhase2Repository {
               ? {
                   metadataReviewRequired: true,
                   metadataReviewProposalId: metadataReviewProposalByExtId.get(msg.externalMessageId) ?? null,
-                  pausedCadenceIds,
+                  pausedCadenceIds: [],
                 }
               : {}),
           });

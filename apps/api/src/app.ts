@@ -1117,7 +1117,21 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const rawProvider = String(mailbox.provider ?? '');
     const provider = normalizeRepMailboxProvider(rawProvider);
 
-    let rawMessages = (opts.messages ?? []).map((m) => ({
+    let rawMessages: Array<{
+      externalMessageId: string;
+      threadId: string | null;
+      rfcMessageId: string | null;
+      inReplyTo: string | null;
+      listUnsubscribe?: string | null;
+      direction: 'inbound' | 'outbound';
+      fromEmail: string;
+      toEmails: string[];
+      subject: string;
+      bodyText: string | null;
+      bodyAvailable?: boolean;
+      bodyOmittedByPrivacyTier?: boolean;
+      occurredAt: string;
+    }> = (opts.messages ?? []).map((m) => ({
       externalMessageId: m.external_message_id,
       threadId: m.thread_id ?? null,
       rfcMessageId: m.rfc_message_id ?? null,
@@ -1184,11 +1198,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
             threadId: m.threadId ?? null,
             rfcMessageId: m.rfcMessageId ?? null,
             inReplyTo: m.inReplyTo ?? null,
+            ...(m.listUnsubscribe ? { listUnsubscribe: m.listUnsubscribe } : {}),
             direction: m.direction,
             fromEmail: m.fromEmail,
             toEmails: m.toEmails,
             subject: m.subject,
             bodyText: m.bodyText ?? null,
+            ...(m.bodyAvailable !== undefined ? { bodyAvailable: m.bodyAvailable } : {}),
+            ...(m.bodyOmittedByPrivacyTier !== undefined
+              ? { bodyOmittedByPrivacyTier: m.bodyOmittedByPrivacyTier }
+              : {}),
             occurredAt: m.occurredAt,
           }));
           nextCursor = adapterRes.nextCursor;
@@ -1217,11 +1236,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
             threadId: m.threadId ?? null,
             rfcMessageId: m.rfcMessageId ?? null,
             inReplyTo: m.inReplyTo ?? null,
+            ...(m.listUnsubscribe ? { listUnsubscribe: m.listUnsubscribe } : {}),
             direction: m.direction,
             fromEmail: m.fromEmail,
             toEmails: m.toEmails,
             subject: m.subject,
             bodyText: m.bodyText ?? null,
+            ...(m.bodyAvailable !== undefined ? { bodyAvailable: m.bodyAvailable } : {}),
+            ...(m.bodyOmittedByPrivacyTier !== undefined
+              ? { bodyOmittedByPrivacyTier: m.bodyOmittedByPrivacyTier }
+              : {}),
             occurredAt: m.occurredAt,
           }));
           nextCursor = adapterRes.nextCursor;
@@ -1275,11 +1299,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
           threadId: m.threadId ?? null,
           rfcMessageId: m.rfcMessageId ?? null,
           inReplyTo: m.inReplyTo ?? null,
+          ...(m.listUnsubscribe ? { listUnsubscribe: m.listUnsubscribe } : {}),
           direction: m.direction,
           fromEmail: m.fromEmail,
           toEmails: m.toEmails,
           subject: m.subject,
           bodyText: m.bodyText ?? null,
+          ...(m.bodyAvailable !== undefined ? { bodyAvailable: m.bodyAvailable } : {}),
+          ...(m.bodyOmittedByPrivacyTier !== undefined
+            ? { bodyOmittedByPrivacyTier: m.bodyOmittedByPrivacyTier }
+            : {}),
           occurredAt: m.occurredAt,
         }));
         nextCursor = adapterRes.nextCursor;
@@ -10880,6 +10909,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot decide agent proposals');
     }
+    if (isAgentActor(actor) || /^(?:agent|mcp):/i.test((actor.actorId ?? '').trim())) {
+      throw new CrmDomainError(
+        403,
+        'AGENT_APPROVAL_FORBIDDEN',
+        'Agents cannot approve or decline agent proposals; human review is required.',
+      );
+    }
     const proposalId = c.req.param('id');
     const parsed = decideAgentProposalRequestSchema.parse(await c.req.json());
     const proposal = await wave6.getAgentProposal(actor, proposalId);
@@ -10963,7 +10999,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       },
     };
 
-    await prevalidateProposalExecution(proposalExecutorDeps, actor, approval);
+    const prevalidation = await prevalidateProposalExecution(proposalExecutorDeps, actor, approval);
 
     if (approval.kind === 'reply') {
       const recipientSup = await checkEmailSuppression(cfg.repo.pool, actor.orgId, approval.recipient);
@@ -10985,7 +11021,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     let grant: { ledger: ActionLedgerPort; actionId: string; warrant: string } | undefined;
-    if (approval.kind === 'reply' || proposal.risk === 'high') {
+    const requiresWarrant =
+      approval.kind === 'reply' || proposal.risk === 'high' || prevalidation.requiresWarrant;
+    if (requiresWarrant) {
       if (!effectiveLedger) {
         throw new CrmDomainError(403, 'LEDGER_REQUIRED', 'Action Ledger is required to approve this proposal.');
       }
@@ -12015,6 +12053,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       const shouldQueue =
         mode === 'queue_autopilot' ||
         action.kind === 'queue_autopilot_proposal' ||
+        String(action.kind) === 'stale_deal_rescue' ||
         action.kind === 'stage_move';
 
       if (shouldQueue) {

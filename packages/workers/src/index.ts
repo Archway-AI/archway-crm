@@ -927,6 +927,25 @@ export async function advanceRepCadenceStep(
       [run.person_id, run.started_at],
     );
 
+    // Stop Condition 1b: Pending metadata-only inbound reply compliance review for this person/email
+    let hasPendingMetadataReview = false;
+    if (isLivePostgresPool(deps.pool)) {
+      const reviewRes = await client.query<{ id: string }>(
+        `SELECT p.id
+         FROM public.crm_agent_proposals p
+         WHERE p.kind = 'opt_out_compliance'
+           AND p.intent = 'metadata_only_reply_requires_review'
+           AND p.status = 'pending'
+           AND (
+             p.person_id = $1
+             OR ($2::text IS NOT NULL AND lower(btrim(COALESCE(p.payload_json->>'from_email', ''))) = $2)
+           )
+         LIMIT 1`,
+        [run.person_id, person.primary_email_norm ? person.primary_email_norm.trim().toLowerCase() : null],
+      );
+      hasPendingMetadataReview = Boolean(reviewRes.rows[0]);
+    }
+
     // Stop Condition 2: Linked deal closed (won or lost)
     let dealClosed = false;
     if (run.deal_id) {
@@ -941,13 +960,14 @@ export async function advanceRepCadenceStep(
       run,
       person,
       hasInboundReply: Boolean(replyRes.rows[0]),
+      hasPendingMetadataReview,
       dealClosed,
       hold,
     };
   });
 
   if (!snapshot) return { cadenceRunId, outcome: 'noop' };
-  const { run, person, hasInboundReply, dealClosed, hold } = snapshot;
+  const { run, person, hasInboundReply, hasPendingMetadataReview, dealClosed, hold } = snapshot;
   if (run.status !== 'active' || (opts.scheduled && !run.is_due)) {
     return { cadenceRunId, outcome: 'noop' };
   }
@@ -1020,6 +1040,9 @@ export async function advanceRepCadenceStep(
   }
   if (person.consent_state === 'withdrawn' || person.is_email_suppressed === true) {
     return markStopped('stopped_consent', 'Recipient withdrew consent');
+  }
+  if (hasPendingMetadataReview) {
+    return markStopped('stopped_reply', 'metadata_only_reply_requires_review');
   }
   if (hasInboundReply) {
     return markStopped('stopped_reply', 'Inbound reply detected on mailbox timeline');
