@@ -5,6 +5,10 @@ import { initKernel } from '@archwayai/crm-kernel-wasm';
 import { enqueueBuyerEffectTx } from './buyer-outbox.js';
 import { withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import {
+  buildLegacyCustomFieldsEmailMatchSql,
+  LEGACY_CUSTOM_FIELD_EMAIL_KEYS,
+} from './suppressions.js';
+import {
   CrmDomainError,
   resolvePipelineWonStageSlug,
   type ActorContext,
@@ -859,6 +863,7 @@ export class CrmPhase2Repository {
                  p.primary_email_norm = $2
                  OR (jsonb_typeof(p.emails_json) = 'array' AND p.emails_json ? $2)
                  OR (jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' AND (p.custom_fields->'secondary_emails') ? $2)
+                 OR ${buildLegacyCustomFieldsEmailMatchSql('$2', '$3', 'p')}
                  OR EXISTS (
                    SELECT 1 FROM public.crm_contact_email_identities i
                    WHERE i.person_id = p.id AND i.email_norm = $2
@@ -877,6 +882,7 @@ export class CrmPhase2Repository {
                  p.primary_email_norm = $2
                  OR (jsonb_typeof(p.emails_json) = 'array' AND p.emails_json ? $2)
                  OR (jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' AND (p.custom_fields->'secondary_emails') ? $2)
+                 OR ${buildLegacyCustomFieldsEmailMatchSql('$2', '$3', 'p')}
                  OR EXISTS (
                    SELECT 1 FROM public.crm_contact_email_identities i
                    WHERE i.person_id = p.id AND i.email_norm = $2
@@ -887,7 +893,7 @@ export class CrmPhase2Repository {
            ) p
          )
        ) AS payload`,
-      [mailboxId, emailNorm],
+      [mailboxId, emailNorm, LEGACY_CUSTOM_FIELD_EMAIL_KEYS],
     );
     const p = res.rows[0]!.payload;
     if (!p.mailbox) throw new CrmDomainError(404, 'MAILBOX_NOT_FOUND', `Mailbox '${mailboxId}' not found`);

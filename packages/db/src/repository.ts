@@ -36,8 +36,10 @@ import {
 import { withOrgRead, withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import { UPCOMING_BOOKINGS_SQL } from './upcoming-bookings.js';
 import {
+  buildLegacyCustomFieldsEmailMatchSql,
   extractPersonEmailIdentities,
   findSuppressedEmailsTx,
+  LEGACY_CUSTOM_FIELD_EMAIL_KEYS,
   suppressAllPersonEmailsTx,
   syncContactEmailIdentitiesTx,
 } from './suppressions.js';
@@ -5995,6 +5997,22 @@ export class CrmRepository {
 
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i]!;
+        if (objectSlug === 'deal' && uniqueField === 'none') {
+          const title = typeof r.title === 'string' ? r.title.trim() : '';
+          if (!title) {
+            invalid += 1;
+            preview.push({
+              rowIndex: i,
+              key: null,
+              disposition: 'invalid',
+              reason: 'Deal row requires a non-empty title',
+            });
+            continue;
+          }
+          creates += 1;
+          preview.push({ rowIndex: i, key: title, disposition: 'create' });
+          continue;
+        }
         const rawKey = r[uniqueField];
         if (typeof rawKey !== 'string' || !rawKey.trim()) {
           invalid += 1;
@@ -6568,6 +6586,7 @@ export class CrmRepository {
                               wp.primary_email_norm = u.email
                               OR (jsonb_typeof(wp.emails_json) = 'array' AND wp.emails_json ? u.email)
                               OR (jsonb_typeof(wp.custom_fields->'secondary_emails') = 'array' AND (wp.custom_fields->'secondary_emails') ? u.email)
+                              OR ${buildLegacyCustomFieldsEmailMatchSql('u.email', '$10', 'wp')}
                               OR EXISTS (
                                 SELECT 1 FROM public.crm_contact_email_identities wi
                                 WHERE wi.person_id = wp.id AND wi.email_norm = u.email
@@ -6632,6 +6651,7 @@ export class CrmRepository {
             batch.map((p) => p.cdpProfileId),
             batch.map((p) => p.consentState),
             syncCtx.actorId,
+            LEGACY_CUSTOM_FIELD_EMAIL_KEYS,
           ],
         );
 

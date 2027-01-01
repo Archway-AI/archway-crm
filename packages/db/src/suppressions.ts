@@ -6,22 +6,68 @@ import {
   normalizeEmail,
 } from '@archwayai/crm-contracts';
 
-const LEGACY_CUSTOM_FIELD_EMAIL_KEYS: readonly string[] = [...ALL_RECOGNIZED_EMAIL_COLUMN_KEYS];
+export const LEGACY_CUSTOM_FIELD_EMAIL_KEYS: readonly string[] = [...ALL_RECOGNIZED_EMAIL_COLUMN_KEYS];
 
-function buildLegacyCustomFieldsEmailMatchSql(targetEmailExpr: string, keysParam: string): string {
+export function buildLegacyCustomFieldsEmailExtractSql(keysParam: string, tableAlias = 'p'): string {
+  return `SELECT lower(btrim(
+      CASE
+        WHEN seg.tok ~ '<\\s*[^>\\s]+@[^>\\s]+\\s*>' THEN regexp_replace(seg.tok, '^.*<\\s*([^>\\s]+@[^>\\s]+)\\s*>.*$', '\\1')
+        ELSE seg.tok
+      END
+    )) AS email_norm
+    FROM jsonb_each(
+      CASE WHEN jsonb_typeof(${tableAlias}.custom_fields) = 'object' THEN ${tableAlias}.custom_fields ELSE '{}'::jsonb END
+    ) AS cf(k, v)
+    CROSS JOIN LATERAL (
+      SELECT CASE
+               WHEN jsonb_typeof(el) = 'string' THEN el #>> '{}'
+               WHEN jsonb_typeof(el) = 'object' THEN COALESCE(el->>'email', el->>'email_norm', el->>'email_address', el->>'value', '')
+               ELSE ''
+             END AS raw_val
+      FROM jsonb_array_elements(
+        CASE
+          WHEN jsonb_typeof(cf.v) = 'array' THEN cf.v
+          WHEN jsonb_typeof(cf.v) = 'object' THEN jsonb_build_array(cf.v)
+          ELSE '[]'::jsonb
+        END
+      ) AS el
+      UNION ALL
+      SELECT cf.v #>> '{}' AS raw_val
+      WHERE jsonb_typeof(cf.v) = 'string'
+    ) AS vals
+    CROSS JOIN LATERAL regexp_split_to_table(vals.raw_val, '[;,|\\r\\n]+') AS seg(tok)
+    WHERE jsonb_typeof(${tableAlias}.custom_fields) = 'object'
+      AND ${tableAlias}.custom_fields ?| ${keysParam}::text[]
+      AND cf.k = ANY(${keysParam}::text[])
+      AND seg.tok ~ '@'`;
+}
+
+export function buildLegacyCustomFieldsEmailMatchSql(
+  targetEmailExpr: string,
+  keysParam: string,
+  tableAlias = 'p',
+): string {
   return `(
-    jsonb_typeof(p.custom_fields) = 'object'
-    AND p.custom_fields ?| ${keysParam}::text[]
+    jsonb_typeof(${tableAlias}.custom_fields) = 'object'
+    AND ${tableAlias}.custom_fields ?| ${keysParam}::text[]
     AND EXISTS (
       SELECT 1
-      FROM jsonb_each(p.custom_fields) AS cf(k, v)
+      FROM jsonb_each(
+        CASE WHEN jsonb_typeof(${tableAlias}.custom_fields) = 'object' THEN ${tableAlias}.custom_fields ELSE '{}'::jsonb END
+      ) AS cf(k, v)
       CROSS JOIN LATERAL (
         SELECT CASE
                  WHEN jsonb_typeof(el) = 'string' THEN el #>> '{}'
                  WHEN jsonb_typeof(el) = 'object' THEN COALESCE(el->>'email', el->>'email_norm', el->>'email_address', el->>'value', '')
                  ELSE ''
                END AS raw_val
-        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(cf.v) = 'array' THEN cf.v ELSE '[]'::jsonb END) AS el
+        FROM jsonb_array_elements(
+          CASE
+            WHEN jsonb_typeof(cf.v) = 'array' THEN cf.v
+            WHEN jsonb_typeof(cf.v) = 'object' THEN jsonb_build_array(cf.v)
+            ELSE '[]'::jsonb
+          END
+        ) AS el
         UNION ALL
         SELECT cf.v #>> '{}' AS raw_val
         WHERE jsonb_typeof(cf.v) = 'string'
@@ -692,13 +738,14 @@ export async function reconsentEmailSuppression(
              p.primary_email_norm = $1
              OR (jsonb_typeof(p.emails_json) = 'array' AND p.emails_json ? $1)
              OR (jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' AND (p.custom_fields->'secondary_emails') ? $1)
+             OR ${buildLegacyCustomFieldsEmailMatchSql('$1', '$2', 'p')}
              OR EXISTS (
                SELECT 1 FROM public.crm_contact_email_identities i
                WHERE i.person_id = p.id AND i.email_norm = $1
              )
            )
          RETURNING p.id`,
-        [emailNorm],
+        [emailNorm, LEGACY_CUSTOM_FIELD_EMAIL_KEYS],
       );
       updatedPersonIds = pRes.rows.map((r) => r.id);
     }
