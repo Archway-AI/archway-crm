@@ -484,4 +484,144 @@ describe('P0-1 / P0-2 / P0-3 migration integrity, consent, revenue & forecast li
     assert.equal(Number(rolloutAfterConfirm.amount_cents), 9_000_000);
     assert.equal(rolloutAfterConfirm.custom_fields.external_refs.hubspot_id, 'hs_deal_99');
   });
+
+  it('migration edge polish: embedded currency inference, raw EU amount_cents, unknown pipeline fallback, and cross-pipeline deal updates', async () => {
+    const ctx = { ...baseCtx, orgId: 'org_mig_edge_polish' };
+    const b2bPack = JSON.parse(
+      readFileSync(new URL('../../../packs/b2b-core.crm.json', import.meta.url), 'utf8'),
+    );
+    await repo.applyConfigPack(ctx, b2bPack, { dryRun: false });
+
+    // Add a non-default 'enterprise' pipeline with custom stages & probabilities
+    await withOrgTx(appPool, ctx.orgId, async (client) => {
+      const pip = await client.query(
+        `INSERT INTO public.crm_pipelines (org_id, slug, name, is_default, display_order)
+         VALUES ($1, 'enterprise', 'Enterprise Sales', false, 2)
+         RETURNING id`,
+        [ctx.orgId],
+      );
+      const pipId = pip.rows[0].id;
+      await client.query(
+        `INSERT INTO public.crm_pipeline_stages (org_id, pipeline_id, slug, name, position, probability_bps, stage_category)
+         VALUES
+           ($1, $2, 'ent_intake', 'Enterprise Intake', 0, 1500, 'open'),
+           ($1, $2, 'ent_eval', 'Enterprise Eval', 1, 3500, 'open'),
+           ($1, $2, 'security_poc', 'Security POC', 2, 6000, 'open'),
+           ($1, $2, 'ent_commit', 'Enterprise Commit', 3, 8500, 'open'),
+           ($1, $2, 'ent_won', 'Enterprise Won', 4, 10000, 'won'),
+           ($1, $2, 'ent_lost', 'Enterprise Lost', 5, 0, 'lost')`,
+        [ctx.orgId, pipId],
+      );
+    });
+
+    // 1. Embedded currencies without Currency column, unknown Pipeline fallback, and known non-default Pipeline by display name
+    const batch1 = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      dealsCsv: [
+        'Record ID,Deal Name,Pipeline,Deal Stage,Amount',
+        'ed_eur,Berlin Expansion,,Proposal,"EUR 1.234,56"',
+        'ed_gbp,London Expansion,,Proposal,"£2,500.00"',
+        'ed_cad,Toronto Renewal,,Proposal,"CAD 500"',
+        'ed_ghost,Ghost Pipe Deal,Nonexistent Pipeline,Discovery,"$1,200.00"',
+        'ed_ent,Enterprise Flagship,Enterprise Sales,Enterprise Intake,"CHF 1\'200.00"',
+      ].join('\n'),
+    });
+    assert.equal(batch1.imported.deals, 5);
+    assert.deepEqual(batch1.total_deal_amount_by_currency, {
+      EUR: 123_456,
+      GBP: 250_000,
+      CAD: 50_000,
+      USD: 120_000,
+      CHF: 120_000,
+    });
+    assert.equal(batch1.warnings.length, 1, JSON.stringify(batch1.warnings));
+    assert.match(batch1.warnings[0], /unknown pipeline "Nonexistent Pipeline".*default pipeline "sales"/i);
+
+    const deals1 = (await repo.queryRecords(ctx, 'deal', { limit: 20 })).rows;
+    const byExt = new Map(deals1.map((d) => [d.custom_fields?.external_refs?.hubspot_id, d]));
+    assert.equal(byExt.get('ed_eur')?.currency, 'EUR');
+    assert.equal(Number(byExt.get('ed_eur')?.amount_cents), 123_456);
+    assert.equal(byExt.get('ed_gbp')?.currency, 'GBP');
+    assert.equal(Number(byExt.get('ed_gbp')?.amount_cents), 250_000);
+    assert.equal(byExt.get('ed_cad')?.currency, 'CAD');
+    assert.equal(byExt.get('ed_ghost')?.pipeline_slug, 'sales');
+    assert.equal(byExt.get('ed_ghost')?.currency, 'USD');
+    assert.equal(byExt.get('ed_ent')?.pipeline_slug, 'enterprise');
+    assert.equal(byExt.get('ed_ent')?.stage_slug, 'ent_intake');
+    assert.equal(byExt.get('ed_ent')?.currency, 'CHF');
+    assert.equal(Number(byExt.get('ed_ent')?.probability_bps), 1500);
+
+    // 2. Partial re-import with bare "$" preserves existing CAD currency; raw EU amount_cents is not mangled
+    const batch2 = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      numberFormat: 'eu',
+      dealsCsv: [
+        'Record ID,Deal Name,Amount,amount_cents',
+        'ed_cad,Toronto Renewal,"$600",',
+        'ed_raw_eu,Raw EU Cents,,123.456',
+      ].join('\n'),
+    });
+    assert.equal(batch2.warnings.length, 0, JSON.stringify(batch2.warnings));
+    const deals2 = (await repo.queryRecords(ctx, 'deal', { limit: 20 })).rows;
+    const byExt2 = new Map(deals2.map((d) => [d.custom_fields?.external_refs?.hubspot_id, d]));
+    assert.equal(byExt2.get('ed_cad')?.currency, 'CAD', 'bare $ must not overwrite existing CAD currency');
+    assert.equal(Number(byExt2.get('ed_cad')?.amount_cents), 60_000);
+    assert.equal(Number(byExt2.get('ed_raw_eu')?.amount_cents), 123_456, 'raw_import must not mangle EU amount_cents "123.456" to 123');
+
+    // 3. Updating existing enterprise deal Stage WITHOUT Pipeline resolves exact custom stage & fuzzy stage against enterprise
+    const batch3Exact = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      dealsCsv: 'Record ID,Deal Name,Deal Stage\ned_ent,Enterprise Flagship,Security POC',
+    });
+    assert.equal(batch3Exact.warnings.length, 0, JSON.stringify(batch3Exact.warnings));
+    let entDeal = (await repo.queryRecords(ctx, 'deal', { limit: 20 })).rows.find(
+      (d) => d.custom_fields?.external_refs?.hubspot_id === 'ed_ent',
+    );
+    assert.equal(entDeal?.pipeline_slug, 'enterprise');
+    assert.equal(entDeal?.stage_slug, 'security_poc');
+    assert.equal(Number(entDeal?.probability_bps), 6000);
+
+    const batch3Fuzzy = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      dealsCsv: 'Record ID,Deal Name,Deal Stage\ned_ent,Enterprise Flagship,Negotiation',
+    });
+    assert.equal(batch3Fuzzy.warnings.length, 0, JSON.stringify(batch3Fuzzy.warnings));
+    entDeal = (await repo.queryRecords(ctx, 'deal', { limit: 20 })).rows.find(
+      (d) => d.custom_fields?.external_refs?.hubspot_id === 'ed_ent',
+    );
+    assert.equal(entDeal?.pipeline_slug, 'enterprise');
+    assert.equal(entDeal?.stage_slug, 'ent_commit');
+    assert.equal(Number(entDeal?.probability_bps), 8500);
+
+    // 4. Changing existing sales deal Pipeline to Enterprise WITHOUT Stage selects enterprise first open stage with warning
+    const batch4Move = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      dealsCsv: 'Record ID,Deal Name,Pipeline\ned_eur,Berlin Expansion,Enterprise Sales',
+    });
+    assert.equal(batch4Move.warnings.length, 1, JSON.stringify(batch4Move.warnings));
+    assert.match(batch4Move.warnings[0], /changed pipeline.*"sales".*"enterprise".*defaulted stage to "ent_intake"/i);
+    const movedDeal = (await repo.queryRecords(ctx, 'deal', { limit: 20 })).rows.find(
+      (d) => d.custom_fields?.external_refs?.hubspot_id === 'ed_eur',
+    );
+    assert.equal(movedDeal?.pipeline_slug, 'enterprise');
+    assert.equal(movedDeal?.stage_slug, 'ent_intake');
+    assert.equal(Number(movedDeal?.probability_bps), 1500);
+
+    // Re-importing same Pipeline without Stage when deal is ALREADY on enterprise preserves its current stage without warning
+    const batch5SamePipe = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      dealsCsv: 'Record ID,Deal Name,Pipeline\ned_ent,Enterprise Flagship,enterprise',
+    });
+    assert.equal(batch5SamePipe.warnings.length, 0, JSON.stringify(batch5SamePipe.warnings));
+    entDeal = (await repo.queryRecords(ctx, 'deal', { limit: 20 })).rows.find(
+      (d) => d.custom_fields?.external_refs?.hubspot_id === 'ed_ent',
+    );
+    assert.equal(entDeal?.stage_slug, 'ent_commit');
+
+    // Every deal on enterprise renders in a real board column (zero orphans)
+    const entBoard = await repo.getPipelineBoard(ctx, 'enterprise');
+    const renderedEntDeals = entBoard.columns.flatMap((col) => col.deals);
+    assert.equal(renderedEntDeals.length, entBoard.totals.dealCount);
+    assert.equal(renderedEntDeals.length, 2);
+  });
 });
