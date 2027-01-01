@@ -617,7 +617,7 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
       'att_pe_99,Astrid Lindqvist,astrid@nordicgrid.eu,VP Sales,Nordic Grid,"EMEA Targets, Founders",https://linkedin.com/in/astrid';
     const dealsCsv =
       'Record ID,Name,Stage,Value,Currency,Close Date,Associated company,Associated people,Deal Source\n' +
-      'att_de_99,Nordic Annual License,Proposal,85000,EUR,2027-03-15,Nordic Grid,Astrid Lindqvist <astrid@nordicgrid.eu>,Outbound';
+      'att_de_99,Nordic Annual License,Discovery,85000,EUR,2027-03-15,Nordic Grid,Astrid Lindqvist <astrid@nordicgrid.eu>,Outbound';
 
     const step2 = await api('POST', '/v1/import/migrate', {
       source: 'attio',
@@ -630,11 +630,17 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
     assert.equal(step2.json.imported.deals, 1);
     assert.equal(step2.json.imported.lists, 2);
 
+    const step2Deals = (await api('POST', '/v1/objects/deal/query', {})).json.rows.filter(
+      (r) => r.title === 'Nordic Annual License',
+    );
+    assert.equal(step2Deals.length, 1);
+    assert.equal(step2Deals[0].stage_slug, 'sample_review');
+
     // Upload 3: Re-import same deal with updated stage/amount -> idempotent upsert, zero duplicates!
     const step3 = await api('POST', '/v1/import/migrate', {
       source: 'attio',
       default_pipeline_slug: 'wholesale',
-      deals_csv: dealsCsv.replace('Proposal,85000', 'Negotiation,92000'),
+      deals_csv: dealsCsv.replace('Discovery,85000', 'Proposal,92000'),
     });
     assert.equal(step3.status, 201);
     assert.equal(step3.json.imported.deals, 1);
@@ -657,7 +663,7 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
     assert.equal(nordicDeals.length, 1, 'Re-importing deal must upsert instead of duplicating');
     assert.equal(nordicDeals[0].company_id, nordicCo.id);
     assert.equal(nordicDeals[0].primary_person_id, astrid.id);
-    assert.equal(nordicDeals[0].stage_slug, 'negotiation');
+    assert.equal(nordicDeals[0].stage_slug, 'proposal');
     assert.equal(Number(nordicDeals[0].amount_cents), 9_200_000);
     assert.equal(nordicDeals[0].currency, 'EUR');
     assert.equal(nordicDeals[0].custom_fields.deal_source, 'Outbound');

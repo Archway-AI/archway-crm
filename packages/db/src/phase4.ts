@@ -3,6 +3,7 @@ import {
   normalizeDomain,
   normalizeEmail,
   parseIncumbentCrmExport,
+  resolveImportedDealStage,
   type MigrationSource,
 } from '@archwayai/crm-contracts';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
@@ -730,6 +731,20 @@ export class CrmPhase4Repository {
           );
           resolvedPipelineSlug = defaultPipRes.rows[0]?.slug ?? 'sales';
         }
+        const pipelineStagesRes = await client.query<{
+          slug: string;
+          name: string;
+          stage_category: 'open' | 'won' | 'lost';
+          position: number;
+        }>(
+          `SELECT s.slug, s.name, s.stage_category, s.position
+           FROM public.crm_pipeline_stages s
+           JOIN public.crm_pipelines p ON p.org_id = s.org_id AND p.id = s.pipeline_id
+           WHERE p.slug = $1 AND p.archived_at IS NULL
+           ORDER BY s.position ASC, s.slug ASC`,
+          [resolvedPipelineSlug],
+        );
+        const pipelineStages = pipelineStagesRes.rows;
         interface PreparedDeal {
           title: string;
           pipeline_slug: string;
@@ -760,11 +775,22 @@ export class CrmPhase4Repository {
           const prev = dedupedDeals.get(dedupeKey);
           const currencyRaw = typeof d.currency === 'string' ? d.currency.trim().toUpperCase() : 'USD';
           const currency = /^[A-Z]{3}$/.test(currencyRaw) ? currencyRaw : 'USD';
+          const rawStatus = String(d.status ?? 'open');
+          const mappedStatus: 'open' | 'won' | 'lost' =
+            rawStatus === 'won' || rawStatus === 'lost' ? rawStatus : 'open';
+          const resolvedStage = resolveImportedDealStage(
+            {
+              stageSlug: String(d.stage_slug ?? 'qualification'),
+              status: mappedStatus,
+              rawStage: typeof d.source_stage === 'string' ? d.source_stage : undefined,
+            },
+            pipelineStages,
+          );
           dedupedDeals.set(dedupeKey, {
             title,
             pipeline_slug: resolvedPipelineSlug,
-            stage_slug: String(d.stage_slug ?? 'qualification'),
-            status: String(d.status ?? 'open'),
+            stage_slug: resolvedStage.stageSlug,
+            status: resolvedStage.status,
             amount_cents: Number(d.amount_cents ?? 0),
             currency,
             close_date: d.close_date ? String(d.close_date) : prev?.close_date ?? null,

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseIncumbentCrmExport } from '../dist/index.js';
+import { parseIncumbentCrmExport, resolveImportedDealStage } from '../dist/index.js';
 import { renderQuotePdfBuffer } from '../dist/server.js';
 
 test('parseIncumbentCrmExport normalizes Salesforce, HubSpot, and Folk CRM exports preserving custom fields & Folk lists', () => {
@@ -210,4 +210,111 @@ test('parseIncumbentCrmExport supports apollo source and maps apollo_id to exter
   assert.equal(apollo.people.length, 1);
   assert.deepEqual(apollo.people[0].external_refs, { apollo_id: 'ap_1' });
   assert.equal(apollo.people[0].custom_fields.apollo_id, undefined);
+});
+
+test('parseIncumbentCrmExport maps sales vs wholesale stages cleanly and resolveImportedDealStage guarantees valid pipeline stages', () => {
+  const dealsCsv = [
+    'Deal Name,Deal Stage,Amount',
+    'Lead Deal,Qualified,10000',
+    'Inbound Deal,Inbound Lead,12000',
+    'Discovery Deal,Discovery,20000',
+    'Demo Deal,Product Demo,22000',
+    'Sample Deal,Sample Review,24000',
+    'Proposal Deal,Quote Sent,30000',
+    'Contract Deal,Contract Review,40000',
+    'Won Deal,Closed Won,50000',
+    'Declined Deal,Declined,15000',
+    'Disqualified Deal,Disqualified,8000',
+  ].join('\n');
+
+  const sales = parseIncumbentCrmExport('hubspot', { dealsCsv });
+  assert.deepEqual(
+    sales.deals.map((d) => [d.title, d.pipeline_slug, d.stage_slug, d.status]),
+    [
+      ['Lead Deal', 'sales', 'qualification', 'open'],
+      ['Inbound Deal', 'sales', 'qualification', 'open'],
+      ['Discovery Deal', 'sales', 'discovery', 'open'],
+      ['Demo Deal', 'sales', 'discovery', 'open'],
+      ['Sample Deal', 'sales', 'discovery', 'open'],
+      ['Proposal Deal', 'sales', 'proposal', 'open'],
+      ['Contract Deal', 'sales', 'negotiation', 'open'],
+      ['Won Deal', 'sales', 'closed_won', 'won'],
+      ['Declined Deal', 'sales', 'closed_lost', 'lost'],
+      ['Disqualified Deal', 'sales', 'closed_lost', 'lost'],
+    ],
+  );
+
+  const wholesale = parseIncumbentCrmExport('hubspot', { dealsCsv }, { defaultPipelineSlug: 'wholesale' });
+  const wsByTitle = new Map(wholesale.deals.map((d) => [d.title, d.stage_slug]));
+  assert.equal(wsByTitle.get('Discovery Deal'), 'sample_review');
+  assert.equal(wsByTitle.get('Demo Deal'), 'sample_review');
+  assert.equal(wsByTitle.get('Sample Deal'), 'sample_review');
+  assert.equal(wsByTitle.get('Proposal Deal'), 'proposal');
+  assert.equal(wsByTitle.get('Won Deal'), 'closed_won');
+  assert.equal(wsByTitle.get('Declined Deal'), 'closed_lost');
+
+  const salesStages = [
+    { slug: 'qualification', name: 'Qualification', stage_category: 'open', position: 0 },
+    { slug: 'discovery', name: 'Discovery', stage_category: 'open', position: 1 },
+    { slug: 'proposal', name: 'Proposal', stage_category: 'open', position: 2 },
+    { slug: 'negotiation', name: 'Negotiation', stage_category: 'open', position: 3 },
+    { slug: 'closed_won', name: 'Closed Won', stage_category: 'won', position: 4 },
+    { slug: 'closed_lost', name: 'Closed Lost', stage_category: 'lost', position: 5 },
+  ];
+  assert.deepEqual(
+    resolveImportedDealStage({ stageSlug: 'sample_review', status: 'open', rawStage: 'Discovery' }, salesStages),
+    { stageSlug: 'discovery', status: 'open' },
+  );
+
+  const wholesaleStages = [
+    { slug: 'inbound_application', name: 'Application', stage_category: 'open', position: 0 },
+    { slug: 'sample_review', name: 'Sample Review', stage_category: 'open', position: 1 },
+    { slug: 'proposal', name: 'Quote & Terms', stage_category: 'open', position: 2 },
+    { slug: 'closed_won', name: 'Approved Wholesale Partner', stage_category: 'won', position: 3 },
+    { slug: 'closed_lost', name: 'Declined', stage_category: 'lost', position: 4 },
+  ];
+  assert.deepEqual(
+    resolveImportedDealStage({ stageSlug: 'qualification', status: 'open', rawStage: 'Qualified' }, wholesaleStages),
+    { stageSlug: 'inbound_application', status: 'open' },
+  );
+  assert.deepEqual(
+    resolveImportedDealStage({ stageSlug: 'discovery', status: 'open', rawStage: 'Demo' }, wholesaleStages),
+    { stageSlug: 'sample_review', status: 'open' },
+  );
+  assert.deepEqual(
+    resolveImportedDealStage({ stageSlug: 'negotiation', status: 'open', rawStage: 'Negotiation' }, wholesaleStages),
+    { stageSlug: 'proposal', status: 'open' },
+  );
+
+  const customStages = [
+    { slug: 'intake', name: 'Intake', stage_category: 'open', position: 0 },
+    { slug: 'eval', name: 'Evaluation', stage_category: 'open', position: 1 },
+    { slug: 'commit', name: 'Commit', stage_category: 'open', position: 2 },
+    { slug: 'signed', name: 'Signed', stage_category: 'won', position: 3 },
+    { slug: 'archived_lost', name: 'Archived Lost', stage_category: 'lost', position: 4 },
+  ];
+  assert.deepEqual(
+    resolveImportedDealStage({ stageSlug: 'qualification', status: 'open', rawStage: 'New' }, customStages),
+    { stageSlug: 'intake', status: 'open' },
+  );
+  assert.deepEqual(
+    resolveImportedDealStage({ stageSlug: 'discovery', status: 'open', rawStage: 'Discovery' }, customStages),
+    { stageSlug: 'eval', status: 'open' },
+  );
+  assert.deepEqual(
+    resolveImportedDealStage({ stageSlug: 'negotiation', status: 'open', rawStage: 'Contract' }, customStages),
+    { stageSlug: 'commit', status: 'open' },
+  );
+  assert.deepEqual(
+    resolveImportedDealStage({ stageSlug: 'closed_won', status: 'won', rawStage: 'Won' }, customStages),
+    { stageSlug: 'signed', status: 'won' },
+  );
+  assert.deepEqual(
+    resolveImportedDealStage({ stageSlug: 'closed_lost', status: 'lost', rawStage: 'Lost' }, customStages),
+    { stageSlug: 'archived_lost', status: 'lost' },
+  );
+  assert.deepEqual(
+    resolveImportedDealStage({ stageSlug: 'qualification', status: 'open', rawStage: 'Evaluation' }, customStages),
+    { stageSlug: 'eval', status: 'open' },
+  );
 });

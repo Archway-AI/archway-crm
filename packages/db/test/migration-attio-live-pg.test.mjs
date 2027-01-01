@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { after, before, describe, it } from 'node:test';
 import {
   applyCrmMigrations,
@@ -204,5 +205,96 @@ describe('Attio/HubSpot/Folk importer live PG18 linking, idempotency, external_r
     const explicitDeal = agencyDeals.find((d) => d.title === 'Explicit Sales Deal');
     assert.equal(partnerDeal?.pipeline_slug, 'partnerships');
     assert.equal(explicitDeal?.pipeline_slug, 'sales');
+  });
+
+  it('maps imported Discovery/Demo/Qualified deals to valid pipeline stages so every deal renders on getPipelineBoard', async () => {
+    const b2bPack = JSON.parse(
+      readFileSync(new URL('../../../packs/b2b-core.crm.json', import.meta.url), 'utf8'),
+    );
+    const b2bCtx = { ...ctx, orgId: 'org_mig_b2b_core_board' };
+    await repo.applyConfigPack(b2bCtx, b2bPack, { dryRun: false });
+
+    const b2bDealsCsv = [
+      'Deal Name,Deal Stage,Amount',
+      'HubSpot Discovery Deal,Discovery,24000',
+      'HubSpot Demo Deal,Product Demo,32000',
+      'HubSpot Qualified Deal,Qualified to Buy,18000',
+      'HubSpot Proposal Deal,Proposal,50000',
+      'HubSpot Contract Deal,Contract Sent,75000',
+      'HubSpot Won Deal,Closed Won,90000',
+      'HubSpot Declined Deal,Declined,12000',
+    ].join('\n');
+
+    await phase4.executeIncumbentMigration(b2bCtx, {
+      source: 'hubspot',
+      dealsCsv: b2bDealsCsv,
+    });
+
+    const b2bDeals = (await repo.queryRecords(b2bCtx, 'deal', { limit: 20 })).rows;
+    const byTitle = new Map(b2bDeals.map((d) => [d.title, d]));
+    assert.equal(byTitle.get('HubSpot Discovery Deal')?.pipeline_slug, 'sales');
+    assert.equal(byTitle.get('HubSpot Discovery Deal')?.stage_slug, 'discovery');
+    assert.equal(byTitle.get('HubSpot Demo Deal')?.stage_slug, 'discovery');
+    assert.equal(byTitle.get('HubSpot Qualified Deal')?.stage_slug, 'qualification');
+    assert.equal(byTitle.get('HubSpot Proposal Deal')?.stage_slug, 'proposal');
+    assert.equal(byTitle.get('HubSpot Contract Deal')?.stage_slug, 'negotiation');
+    assert.equal(byTitle.get('HubSpot Won Deal')?.stage_slug, 'closed_won');
+    assert.equal(byTitle.get('HubSpot Declined Deal')?.stage_slug, 'closed_lost');
+
+    const salesBoard = await repo.getPipelineBoard(b2bCtx, 'sales');
+    const renderedSalesDeals = salesBoard.columns.flatMap((col) => col.deals);
+    assert.equal(
+      renderedSalesDeals.length,
+      salesBoard.totals.dealCount,
+      'Every imported deal on b2b-core sales must render in a real board column',
+    );
+    const discoveryCol = salesBoard.columns.find((col) => col.stage.slug === 'discovery');
+    assert.ok(discoveryCol, 'Expected discovery column on sales board');
+    assert.deepEqual(
+      discoveryCol.deals.map((d) => d.title).sort(),
+      ['HubSpot Demo Deal', 'HubSpot Discovery Deal'],
+    );
+    const qualCol = salesBoard.columns.find((col) => col.stage.slug === 'qualification');
+    assert.ok(qualCol?.deals.some((d) => d.title === 'HubSpot Qualified Deal'));
+
+    // Wholesale pack with omitted defaultPipelineSlug reconciles Discovery/Qualified/Negotiation to wholesale stages
+    const wsPack = JSON.parse(
+      readFileSync(new URL('../../../packs/b2b-wholesale-commerce.crm.json', import.meta.url), 'utf8'),
+    );
+    const wsCtx = { ...ctx, orgId: 'org_mig_wholesale_board' };
+    await repo.applyConfigPack(wsCtx, wsPack, { dryRun: false });
+    await phase4.executeIncumbentMigration(wsCtx, {
+      source: 'attio',
+      dealsCsv: [
+        'Name,Stage,Value',
+        'Wholesale Discovery,Discovery,40000',
+        'Wholesale Qualified,Qualified,20000',
+        'Wholesale Negotiation,Negotiation,65000',
+      ].join('\n'),
+    });
+    const wsBoard = await repo.getPipelineBoard(wsCtx, 'wholesale');
+    assert.equal(wsBoard.columns.flatMap((c) => c.deals).length, 3);
+    assert.ok(wsBoard.columns.find((c) => c.stage.slug === 'sample_review')?.deals.some((d) => d.title === 'Wholesale Discovery'));
+    assert.ok(wsBoard.columns.find((c) => c.stage.slug === 'inbound_application')?.deals.some((d) => d.title === 'Wholesale Qualified'));
+    assert.ok(wsBoard.columns.find((c) => c.stage.slug === 'proposal')?.deals.some((d) => d.title === 'Wholesale Negotiation'));
+
+    // Agency partnerships pack reconciles Discovery/Qualified to scoping/warm_intro
+    const agencyPack = JSON.parse(
+      readFileSync(new URL('../../../packs/agency-partnerships.crm.json', import.meta.url), 'utf8'),
+    );
+    const agencyBoardCtx = { ...ctx, orgId: 'org_mig_agency_board' };
+    await repo.applyConfigPack(agencyBoardCtx, agencyPack, { dryRun: false });
+    await phase4.executeIncumbentMigration(agencyBoardCtx, {
+      source: 'folk',
+      dealsCsv: [
+        'Name,Stage,Value',
+        'Agency Lead,Lead,18000',
+        'Agency Discovery,Demo,36000',
+      ].join('\n'),
+    });
+    const agencyBoard = await repo.getPipelineBoard(agencyBoardCtx, 'partnerships');
+    assert.equal(agencyBoard.columns.flatMap((c) => c.deals).length, 2);
+    assert.ok(agencyBoard.columns.find((c) => c.stage.slug === 'warm_intro')?.deals.some((d) => d.title === 'Agency Lead'));
+    assert.ok(agencyBoard.columns.find((c) => c.stage.slug === 'scoping')?.deals.some((d) => d.title === 'Agency Discovery'));
   });
 });
