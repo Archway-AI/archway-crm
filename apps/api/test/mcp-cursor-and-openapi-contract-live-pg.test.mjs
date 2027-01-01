@@ -500,6 +500,259 @@ describe(
       assert.equal(analyticsRpc.result.isError, undefined, JSON.stringify(analyticsRpc.result));
     });
 
+    it('4.2b: proves real parameter forwarding through apps/api MCP wiring in live PG18 (classify reply threading, enrich_batch overwrite, sequence A/B persistence, ask_v2 stream omission, email template slug pattern)', async () => {
+      const listRpc = await callMcp('tools/list', {}, 250);
+      const byName = new Map(listRpc.result.tools.map((t) => [t.name, t]));
+
+      // 1. crm_ask_v2 must NOT advertise stream on live tools/list
+      const askTool = byName.get('crm_ask_v2');
+      assert.ok(askTool, 'crm_ask_v2 missing from live tools/list');
+      assert.equal(Object.hasOwn(askTool.inputSchema.properties, 'stream'), false);
+
+      // 2. crm_manage_sequence_templates must advertise subject_b/body_template_b and NOT ab_variant
+      const seqTool = byName.get('crm_manage_sequence_templates');
+      assert.ok(seqTool, 'crm_manage_sequence_templates missing from live tools/list');
+      assert.equal(Object.hasOwn(seqTool.inputSchema.properties.steps.items.properties, 'ab_variant'), false);
+      assert.ok(seqTool.inputSchema.properties.steps.items.properties.subject_b);
+      assert.ok(seqTool.inputSchema.properties.steps.items.properties.body_template_b);
+      const seqUpsert = seqTool.inputSchema.oneOf.find((b) => b.properties?.action?.const === 'upsert');
+      assert.equal(Object.hasOwn(seqUpsert.properties.steps.items.properties, 'ab_variant'), false);
+      assert.ok(seqUpsert.properties.steps.items.properties.subject_b);
+      assert.ok(seqUpsert.properties.steps.items.properties.body_template_b);
+
+      // 3. crm_manage_email_templates render/delete slug pattern parity
+      const emailTplTool = byName.get('crm_manage_email_templates');
+      const renderBranch = emailTplTool.inputSchema.oneOf.find((b) => b.properties?.action?.const === 'render');
+      const deleteBranch = emailTplTool.inputSchema.oneOf.find((b) => b.properties?.action?.const === 'delete');
+      assert.equal(renderBranch.properties.slug.pattern, '^[a-z][a-z0-9_]{1,62}$');
+      assert.equal(deleteBranch.properties.slug.pattern, '^[a-z][a-z0-9_]{1,62}$');
+
+      // 4. crm_classify_reply_intent forwards thread_id & external_message_id through apps/api -> processInboundReplyIntent -> PG18 proposal payload
+      const replyPersonRes = await app.fetch(
+        new Request('http://local/v1/objects/person/records', {
+          method: 'POST',
+          headers: headers(),
+          body: JSON.stringify({
+            first_name: 'Marcus',
+            last_name: 'Lin',
+            primary_email: 'marcus@reply-forward.example',
+            consent_state: 'granted',
+          }),
+        }),
+      );
+      assert.equal(replyPersonRes.status, 201);
+      const replyPerson = (await replyPersonRes.json()).record;
+
+      const replyDealRes = await app.fetch(
+        new Request('http://local/v1/objects/deal/records', {
+          method: 'POST',
+          headers: headers(),
+          body: JSON.stringify({
+            title: 'Reply Forwarding Deal',
+            pipeline_slug: 'sales',
+            stage_slug: 'proposal',
+            amount_cents: 450000,
+            currency: 'USD',
+          }),
+        }),
+      );
+      assert.equal(replyDealRes.status, 201);
+      const replyDeal = (await replyDealRes.json()).record;
+
+      const classifyRpc = await callMcp(
+        'tools/call',
+        {
+          name: 'crm_classify_reply_intent',
+          arguments: {
+            from_email: 'marcus@reply-forward.example',
+            subject: 'Re: Final MSA & Order Form',
+            body_text: 'We are ready to sign today. Please send the final contract over.',
+            deal_id: replyDeal.id,
+            person_id: replyPerson.id,
+            thread_id: 'thr_live_pg_forward_94',
+            external_message_id: '<msg-live-pg-94@reply-forward.example>',
+          },
+        },
+        251,
+      );
+      assert.equal(classifyRpc.result.isError, undefined, JSON.stringify(classifyRpc.result));
+      const createdProposal = classifyRpc.result.structuredContent.proposal;
+      assert.ok(createdProposal, 'expected persisted agent proposal');
+      assert.equal(createdProposal.payload_json.thread_id, 'thr_live_pg_forward_94');
+      assert.equal(createdProposal.payload_json.external_message_id, '<msg-live-pg-94@reply-forward.example>');
+
+      const proposalsRes = await app.fetch(
+        new Request('http://local/v1/agent-proposals?status=pending&limit=20', { headers: headers() }),
+      );
+      assert.equal(proposalsRes.status, 200);
+      const persistedProposal = (await proposalsRes.json()).proposals.find((p) => p.id === createdProposal.id);
+      assert.ok(persistedProposal, 'created proposal must persist in PG18');
+      assert.equal(persistedProposal.payload_json.thread_id, 'thr_live_pg_forward_94');
+      assert.equal(persistedProposal.payload_json.external_message_id, '<msg-live-pg-94@reply-forward.example>');
+
+      // 5. crm_manage_sequence_templates persists ab_enabled + subject_b + body_template_b in live PG18
+      const seqUpsertRpc = await callMcp(
+        'tools/call',
+        {
+          name: 'crm_manage_sequence_templates',
+          arguments: {
+            action: 'upsert',
+            slug: 'ab_forward_live_seq',
+            name: 'A/B Forward Live Sequence',
+            ab_enabled: true,
+            steps: [
+              {
+                delay_days: 0,
+                subject: 'Intro A for {{company_name}}',
+                body_template: 'Hi {{first_name}}, variant A body.',
+                subject_b: 'Intro B for {{company_name}}',
+                body_template_b: 'Hi {{first_name}}, variant B body.',
+              },
+            ],
+          },
+        },
+        252,
+      );
+      assert.equal(seqUpsertRpc.result.isError, undefined, JSON.stringify(seqUpsertRpc.result));
+      assert.equal(seqUpsertRpc.result.structuredContent.template.ab_enabled, true);
+      assert.equal(seqUpsertRpc.result.structuredContent.template.steps_json[0].subject_b, 'Intro B for {{company_name}}');
+      assert.equal(
+        seqUpsertRpc.result.structuredContent.template.steps_json[0].body_template_b,
+        'Hi {{first_name}}, variant B body.',
+      );
+
+      const seqListRpc = await callMcp(
+        'tools/call',
+        { name: 'crm_manage_sequence_templates', arguments: { action: 'list' } },
+        253,
+      );
+      assert.equal(seqListRpc.result.isError, undefined, JSON.stringify(seqListRpc.result));
+      const persistedSeq = seqListRpc.result.structuredContent.templates.find((t) => t.slug === 'ab_forward_live_seq');
+      assert.ok(persistedSeq, 'sequence template must persist in PG18');
+      assert.equal(persistedSeq.ab_enabled, true);
+      assert.equal(persistedSeq.steps_json[0].subject_b, 'Intro B for {{company_name}}');
+      assert.equal(persistedSeq.steps_json[0].body_template_b, 'Hi {{first_name}}, variant B body.');
+
+      // 6. crm_enrich_batch forwards overwrite through apps/api -> runBatchEnrichment -> PG18 record update
+      const enrichApp = createCrmApp({
+        repo,
+        events,
+        mail: new SandboxMailTransport(),
+        mailFrom: 'quotes@archway.example',
+        replyToDomain: 'inbound.archway.example',
+        replySigningSecret: 'r5_mcp_oa_reply_secret_32_bytes_min_012345',
+        portalSigningSecret: 'r5_mcp_oa_portal_secret_32_bytes_min_012345',
+        ai: {
+          provider: 'openai_compatible',
+          model: 'test-overwrite-model',
+          configured: true,
+          completeJson: async () => ({
+            provider: 'openai_compatible',
+            model: 'test-overwrite-model',
+            latencyMs: 1,
+            json: {
+              industry: 'Quantum Logistics',
+              segment: 'Enterprise',
+              summary: 'Enriched by deterministic test AI client.',
+              buying_committee_hints: ['Engage VP Supply Chain'],
+            },
+          }),
+        },
+        ledger: {
+          propose: async () => ({
+            status: 'approved',
+            actionId: `act_enrich_${randomUUID()}`,
+            warrantToken: `war_v1_enrich_${randomUUID()}`,
+          }),
+          verifyWarrant: async (token) => ({
+            valid: true,
+            actionId: `act_enrich_${randomUUID()}`,
+            warrantToken: token,
+          }),
+          complete: async () => ({ receiptId: `rcpt_${randomUUID()}`, status: 'succeeded' }),
+        },
+        auth: { standaloneToken: TOKEN, defaultOrgId: ORG_ID },
+      }).app;
+
+      const callEnrichMcp = async (params, id) => {
+        const res = await enrichApp.fetch(
+          new Request('http://local/v1/mcp', {
+            method: 'POST',
+            headers: headers(),
+            body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params }),
+          }),
+        );
+        assert.equal(res.status, 200);
+        return res.json();
+      };
+
+      // Lock enrichment policy to deterministic-only so no live DNS/HTTP calls occur
+      const policyRpc = await callEnrichMcp(
+        {
+          name: 'crm_manage_enrichment_policy',
+          arguments: { action: 'update', policy: { provider_order: ['deterministic'], providers_config: {} } },
+        },
+        254,
+      );
+      assert.equal(policyRpc.result.isError, undefined, JSON.stringify(policyRpc.result));
+
+      const companyRes = await enrichApp.fetch(
+        new Request('http://local/v1/objects/company/records', {
+          method: 'POST',
+          headers: headers(),
+          body: JSON.stringify({
+            name: 'Overwrite Proof Logistics',
+            domain: 'overwrite-proof.example',
+            industry: 'Legacy Manufacturing',
+          }),
+        }),
+      );
+      assert.equal(companyRes.status, 201);
+      const company = (await companyRes.json()).record;
+
+      // overwrite: false must preserve the existing industry value
+      const noOverwriteRpc = await callEnrichMcp(
+        {
+          name: 'crm_enrich_batch',
+          arguments: {
+            object_slug: 'company',
+            record_ids: [company.id],
+            apply_fields: true,
+            overwrite: false,
+          },
+        },
+        255,
+      );
+      assert.equal(noOverwriteRpc.result.isError, undefined, JSON.stringify(noOverwriteRpc.result));
+      assert.equal(noOverwriteRpc.result.structuredContent.succeeded, 1);
+
+      const afterNoOverwrite = await (
+        await enrichApp.fetch(new Request(`http://local/v1/objects/company/records/${company.id}`, { headers: headers() }))
+      ).json();
+      assert.equal(afterNoOverwrite.record.industry, 'Legacy Manufacturing');
+
+      // overwrite: true must propagate through apps/api -> runBatchEnrichment and overwrite industry in PG18
+      const overwriteRpc = await callEnrichMcp(
+        {
+          name: 'crm_enrich_batch',
+          arguments: {
+            object_slug: 'company',
+            record_ids: [company.id],
+            apply_fields: true,
+            overwrite: true,
+          },
+        },
+        256,
+      );
+      assert.equal(overwriteRpc.result.isError, undefined, JSON.stringify(overwriteRpc.result));
+      assert.equal(overwriteRpc.result.structuredContent.succeeded, 1);
+
+      const afterOverwrite = await (
+        await enrichApp.fetch(new Request(`http://local/v1/objects/company/records/${company.id}`, { headers: headers() }))
+      ).json();
+      assert.equal(afterOverwrite.record.industry, 'Quantum Logistics');
+    });
+
     it('4.4: sends real OpenAPI-documented query parameters (including pipeline & stage delete migrations) against live PG18 and validates responses against OpenAPI schemas', async () => {
       // Create two custom pipelines so we can test stage delete + pipeline delete with real deal migration
       const createAlpha = await app.fetch(

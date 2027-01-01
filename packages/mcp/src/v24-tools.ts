@@ -52,7 +52,7 @@ export const CRM_V24_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_ask_v2',
     description: 'Ask a grounded question in a multi-turn thread. Returns a cited answer, tool traces, table and chart artifacts, proposed actions, and proposed schema fields. Pass thread_id to continue a thread.',
     annotations: { readOnlyHint: true, idempotentHint: false, destructiveHint: false },
-    inputSchema: zodToMcpInputSchema(askRequestV24Schema),
+    inputSchema: zodToMcpInputSchema(askRequestV24Schema, { omit: ['stream'] }),
   },
   {
     name: 'crm_list_ask_threads',
@@ -446,7 +446,7 @@ export interface CrmMcpV24Runtime {
   enrichBatch?: (
     ctx: ActorContext,
     objectSlug: string,
-    input: { record_ids: string[]; apply_fields: boolean },
+    input: { record_ids: string[]; apply_fields: boolean; overwrite?: boolean },
   ) => Promise<object>;
   getRelationships?: (
     ctx: ActorContext,

@@ -506,6 +506,156 @@ describe('MCP 94-tool schema-to-runtime contract parity (Astra 4.1 & 4.2)', () =
     // crm_clip_upsert anyOf company/person requirement
     const clip = byName.get('crm_clip_upsert').inputSchema;
     assert.deepEqual(clip.anyOf, [{ required: ['company'] }, { required: ['person'] }]);
+
+    // crm_ask_v2 must NOT advertise non-functional stream parameter
+    const askV2 = byName.get('crm_ask_v2').inputSchema;
+    assert.equal(Object.hasOwn(askV2.properties, 'stream'), false, 'crm_ask_v2 must omit stream from MCP schema');
+
+    // crm_manage_sequence_templates must advertise real A/B step fields (subject_b, body_template_b), not fabricated ab_variant
+    const seq = byName.get('crm_manage_sequence_templates').inputSchema;
+    const topStepProps = seq.properties.steps.items.properties;
+    assert.equal(Object.hasOwn(topStepProps, 'ab_variant'), false);
+    assert.deepEqual(topStepProps.subject_b, { type: 'string', maxLength: 200 });
+    assert.deepEqual(topStepProps.body_template_b, { type: 'string', maxLength: 8000 });
+    const upsertBranch = seq.oneOf.find((b) => b.properties?.action?.const === 'upsert');
+    const upsertStepProps = upsertBranch.properties.steps.items.properties;
+    assert.equal(Object.hasOwn(upsertStepProps, 'ab_variant'), false);
+    assert.deepEqual(upsertStepProps.subject_b, { type: 'string', maxLength: 200 });
+    assert.deepEqual(upsertStepProps.body_template_b, { type: 'string', maxLength: 8000 });
+
+    // crm_manage_email_templates render/delete branches must align slug pattern with upsert
+    const emailTpl = byName.get('crm_manage_email_templates').inputSchema;
+    const renderBranch = emailTpl.oneOf.find((b) => b.properties?.action?.const === 'render');
+    const deleteBranch = emailTpl.oneOf.find((b) => b.properties?.action?.const === 'delete');
+    assert.equal(renderBranch.properties.slug.pattern, '^[a-z][a-z0-9_]{1,62}$');
+    assert.equal(deleteBranch.properties.slug.pattern, '^[a-z][a-z0-9_]{1,62}$');
+  });
+
+  it('forwards thread_id/external_message_id, overwrite, and sequence A/B fields cleanly from MCP arguments to runtime callbacks', async () => {
+    const captured = {
+      classify: null,
+      enrichBatch: [],
+      enrichLedgerProposals: [],
+      sequenceTemplate: null,
+    };
+
+    const runtime = {
+      ...makeContractBoundaryRuntime(),
+      classifyReplyIntent: async (_ctx, input) => {
+        captured.classify = input;
+        return { ok: true, forwarded: input };
+      },
+      ledger: {
+        propose: async (proposal) => {
+          captured.enrichLedgerProposals.push(proposal);
+          return { status: 'approved', actionId: 'act_enrich_1', warrantToken: 'war_v1_enrich_1' };
+        },
+        verifyWarrant: async () => ({ valid: true, actionId: 'act_enrich_1', warrantToken: 'war_v1_enrich_1' }),
+        complete: async () => ({ receiptId: 'rcpt_enrich_1', status: 'succeeded' }),
+      },
+      enrichBatch: async (_ctx, objectSlug, input) => {
+        captured.enrichBatch.push({ objectSlug, input });
+        return { processed: input.record_ids.length, succeeded: input.record_ids.length, failed: 0, results: [] };
+      },
+      manageSequenceTemplates: async (_ctx, input) => {
+        captured.sequenceTemplate = input;
+        return { template: { slug: input.slug, ab_enabled: input.ab_enabled, steps_json: input.steps } };
+      },
+    };
+
+    const classifyRes = await handleCrmMcpRequest(runtime, adminCtx, {
+      jsonrpc: '2.0',
+      id: 701,
+      method: 'tools/call',
+      params: {
+        name: 'crm_classify_reply_intent',
+        arguments: {
+          from_email: 'buyer@acme.example',
+          subject: 'Ready to sign',
+          body_text: 'Please send the final order form.',
+          deal_id: SAMPLE_UUID,
+          person_id: SAMPLE_UUID_2,
+          thread_id: 'thr_mcp_unit_001',
+          external_message_id: '<msg-unit-001@acme.example>',
+        },
+      },
+    });
+    assert.equal(classifyRes.result.isError, undefined, JSON.stringify(classifyRes.result));
+    assert.deepEqual(captured.classify, {
+      fromEmail: 'buyer@acme.example',
+      subject: 'Ready to sign',
+      bodyText: 'Please send the final order form.',
+      dealId: SAMPLE_UUID,
+      personId: SAMPLE_UUID_2,
+      threadId: 'thr_mcp_unit_001',
+      externalMessageId: '<msg-unit-001@acme.example>',
+    });
+
+    const enrichDryRes = await handleCrmMcpRequest(runtime, adminCtx, {
+      jsonrpc: '2.0',
+      id: 702,
+      method: 'tools/call',
+      params: {
+        name: 'crm_enrich_batch',
+        arguments: {
+          object_slug: 'company',
+          record_ids: [SAMPLE_UUID],
+          apply_fields: false,
+          overwrite: true,
+        },
+      },
+    });
+    assert.equal(enrichDryRes.result.isError, undefined, JSON.stringify(enrichDryRes.result));
+
+    const enrichApplyRes = await handleCrmMcpRequest(runtime, adminCtx, {
+      jsonrpc: '2.0',
+      id: 703,
+      method: 'tools/call',
+      params: {
+        name: 'crm_enrich_batch',
+        arguments: {
+          object_slug: 'company',
+          record_ids: [SAMPLE_UUID],
+          apply_fields: true,
+          overwrite: true,
+        },
+      },
+    });
+    assert.equal(enrichApplyRes.result.isError, undefined, JSON.stringify(enrichApplyRes.result));
+    assert.deepEqual(captured.enrichBatch, [
+      { objectSlug: 'company', input: { record_ids: [SAMPLE_UUID], apply_fields: false, overwrite: true } },
+      { objectSlug: 'company', input: { record_ids: [SAMPLE_UUID], apply_fields: true, overwrite: true } },
+    ]);
+    assert.equal(captured.enrichLedgerProposals.length, 1);
+    assert.equal(captured.enrichLedgerProposals[0].input.overwrite, true);
+
+    const seqRes = await handleCrmMcpRequest(runtime, adminCtx, {
+      jsonrpc: '2.0',
+      id: 704,
+      method: 'tools/call',
+      params: {
+        name: 'crm_manage_sequence_templates',
+        arguments: {
+          action: 'upsert',
+          slug: 'ab_unit_seq',
+          name: 'AB Unit Sequence',
+          ab_enabled: true,
+          steps: [
+            {
+              delay_days: 0,
+              subject: 'Subject A',
+              body_template: 'Hello {{first_name}} A',
+              subject_b: 'Subject B',
+              body_template_b: 'Hello {{first_name}} B',
+            },
+          ],
+        },
+      },
+    });
+    assert.equal(seqRes.result.isError, undefined, JSON.stringify(seqRes.result));
+    assert.equal(captured.sequenceTemplate.ab_enabled, true);
+    assert.equal(captured.sequenceTemplate.steps[0].subject_b, 'Subject B');
+    assert.equal(captured.sequenceTemplate.steps[0].body_template_b, 'Hello {{first_name}} B');
   });
 
   it('4.1: exposes canonical cursor schema on crm_query_records, forwards cursor unchanged across pages (including ties & null sort values), preserves nextCursor under compact/fields, and rejects malformed cursors', async () => {

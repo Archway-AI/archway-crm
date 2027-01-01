@@ -1675,6 +1675,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           steps: input.steps,
           stop_on_reply: typeof input.stop_on_reply === 'boolean' ? input.stop_on_reply : undefined,
           stop_on_deal_close: typeof input.stop_on_deal_close === 'boolean' ? input.stop_on_deal_close : undefined,
+          ab_enabled: typeof input.ab_enabled === 'boolean' ? input.ab_enabled : undefined,
         });
         return { template };
       }
@@ -2469,7 +2470,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
       if (input.action === 'get') return { policy: await v24.getEnrichmentPolicy(ctx) };
       return { policy: await v24.upsertEnrichmentPolicy(ctx, input.policy) };
     },
-    enrichBatch: async (ctx: ActorContext, objectSlug: string, input: { record_ids: string[]; apply_fields: boolean }) => {
+    enrichBatch: async (
+      ctx: ActorContext,
+      objectSlug: string,
+      input: { record_ids: string[]; apply_fields: boolean; overwrite?: boolean },
+    ) => {
       const policy = await resolveActorPolicy(ctx);
       assertObjectAccess(policy, objectSlug, input.apply_fields ? 'update' : 'read');
       if (getObjectRule(policy, objectSlug).row_scope !== 'all') {
@@ -2484,7 +2489,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
           }
         }
       }
-      return runBatchEnrichment({ ...workerDeps, v24 }, ctx, objectSlug, input.record_ids, { applyFields: input.apply_fields });
+      return runBatchEnrichment({ ...workerDeps, v24 }, ctx, objectSlug, input.record_ids, {
+        applyFields: input.apply_fields,
+        overwrite: input.overwrite,
+      });
     },
     getRelationships: async (ctx: ActorContext, input: { object_slug?: 'company' | 'person'; record_id?: string; limit?: number }) => {
       const policy = await resolveActorPolicy(ctx);

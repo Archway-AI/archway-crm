@@ -397,7 +397,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
           type: 'object',
           properties: {
             action: { type: 'string', const: 'render' },
-            slug: { type: 'string', minLength: 1 },
+            slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
             variables: { type: 'object' },
           },
           required: ['action', 'slug'],
@@ -406,7 +406,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
           type: 'object',
           properties: {
             action: { type: 'string', const: 'delete' },
-            slug: { type: 'string', minLength: 1 },
+            slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
           },
           required: ['action', 'slug'],
         },
@@ -864,9 +864,10 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
             type: 'object',
             properties: {
               delay_days: { type: 'integer', minimum: 0, maximum: 90 },
-              subject: { type: 'string', minLength: 1 },
-              body_template: { type: 'string', minLength: 1 },
-              ab_variant: { type: 'string', maxLength: 16 },
+              subject: { type: 'string', minLength: 1, maxLength: 200 },
+              body_template: { type: 'string', minLength: 1, maxLength: 8000 },
+              subject_b: { type: 'string', maxLength: 200 },
+              body_template_b: { type: 'string', maxLength: 8000 },
             },
             required: ['delay_days', 'subject', 'body_template'],
           },
@@ -906,9 +907,10 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
                 type: 'object',
                 properties: {
                   delay_days: { type: 'integer', minimum: 0, maximum: 90 },
-                  subject: { type: 'string', minLength: 1 },
-                  body_template: { type: 'string', minLength: 1 },
-                  ab_variant: { type: 'string', maxLength: 16 },
+                  subject: { type: 'string', minLength: 1, maxLength: 200 },
+                  body_template: { type: 'string', minLength: 1, maxLength: 8000 },
+                  subject_b: { type: 'string', maxLength: 200 },
+                  body_template_b: { type: 'string', maxLength: 8000 },
                 },
                 required: ['delay_days', 'subject', 'body_template'],
               },
@@ -1504,7 +1506,15 @@ export interface CrmMcpRuntime extends CrmMcpV24Runtime, V25PipelineToolRuntime 
   simulateAction?: (ctx: ActorContext, input: SimulationInput) => Promise<unknown>;
   classifyReplyIntent?: (
     ctx: ActorContext,
-    input: { fromEmail: string; subject: string; bodyText: string; dealId?: string; personId?: string },
+    input: {
+      fromEmail: string;
+      subject: string;
+      bodyText: string;
+      dealId?: string;
+      personId?: string;
+      threadId?: string;
+      externalMessageId?: string;
+    },
   ) => Promise<unknown>;
   getForecast?: (ctx: ActorContext, opts?: { quarter?: string; currency?: string }) => Promise<unknown>;
   listMemories?: (
@@ -2251,6 +2261,8 @@ async function dispatchTool(
       bodyText: parsed.body_text,
       dealId: parsed.deal_id,
       personId: parsed.person_id,
+      threadId: parsed.thread_id,
+      externalMessageId: parsed.external_message_id,
     });
   }
 
