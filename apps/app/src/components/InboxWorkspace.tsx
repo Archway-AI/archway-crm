@@ -10,6 +10,13 @@ import { useDraftTabGuard, useDraftNavigation } from '@/lib/draft-navigation';
 import { EmailRetry } from './EmailRetry';
 
 import { emailFailure, unconfirmedEmail } from '@/lib/delivery';
+import {
+  buildComposeEmailHeaders,
+  createDraftIdempotencyState,
+  resolveDraftIdempotencyKey,
+  rotateDraftIdempotencyState,
+  type DraftIdempotencyState,
+} from '@/lib/composer-idempotency';
 
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
@@ -456,7 +463,10 @@ export function InboxWorkspace({
   const [deleting, setDeleting] = useState(false);
   const [savingTriage, setSavingTriage] = useState(false);
 
-  const [deliveryWarnings, setDeliveryWarnings] = useState<Record<string, EmailSubmission>>({});
+  const [deliveryWarnings, setDeliveryWarnings] = useState<
+    Record<string, EmailSubmission & { idempotencyKey: string }>
+  >({});
+  const replyDraftIdemKeysRef = useRef<Record<string, DraftIdempotencyState>>({});
   const [sendingReply, setSendingReply] = useState(false);
   /** The Deal Room thread being answered by email. Any other Deal Room thread is answered in the room. */
   const [emailThreadKey, setEmailThreadKey] = useState<string | null>(null);
@@ -747,19 +757,42 @@ export function InboxWorkspace({
     e?.preventDefault();
     if (!activeThread || !effectiveReplySenderEmail || sending.current || sendingReply || unresolvedReplyFields.length ||
       (e && deliveryWarnings[activeThread.thread_key]) || !replyToEmail.trim() || !replySubject.trim() || !replyBody.trim()) return;
-    const submission: EmailSubmission =
-      retainedEmail ??
-      buildInboxReplyPayload({
-        toEmail: replyToEmail,
-        subject: replySubject,
-        text: replyBody,
-        mailboxId: selectedReplyMailboxId || undefined,
-        threadMailboxId: activeThread.mailbox_id ?? null,
-        threadId: activeThread.provider_thread_id ?? activeThread.thread_id ?? undefined,
-        inReplyToMessageId: activeThread.in_reply_to_message_id ?? undefined,
-        preserveThread: activeThreadHasOriginalSubject,
-      });
-    const warn = () => setDeliveryWarnings(prev => ({...prev, [activeThread.thread_key]:submission}));
+    const threadKey = activeThread.thread_key;
+    const submission: EmailSubmission = retainedEmail
+      ? {
+          to_email: retainedEmail.to_email,
+          subject: retainedEmail.subject,
+          text: retainedEmail.text,
+          ...(retainedEmail.mailbox_id ? { mailbox_id: retainedEmail.mailbox_id } : {}),
+          ...(retainedEmail.thread_id ? { thread_id: retainedEmail.thread_id } : {}),
+          ...(retainedEmail.in_reply_to_message_id
+            ? { in_reply_to_message_id: retainedEmail.in_reply_to_message_id }
+            : {}),
+        }
+      : buildInboxReplyPayload({
+          toEmail: replyToEmail,
+          subject: replySubject,
+          text: replyBody,
+          mailboxId: selectedReplyMailboxId || undefined,
+          threadMailboxId: activeThread.mailbox_id ?? null,
+          threadId: activeThread.provider_thread_id ?? activeThread.thread_id ?? undefined,
+          inReplyToMessageId: activeThread.in_reply_to_message_id ?? undefined,
+          preserveThread: activeThreadHasOriginalSubject,
+        });
+    let idempotencyKey: string;
+    if (retainedEmail) {
+      idempotencyKey = retainedEmail.idempotencyKey;
+    } else {
+      const resolved = resolveDraftIdempotencyKey(
+        replyDraftIdemKeysRef.current[threadKey],
+        submission as unknown as Record<string, unknown>,
+        'inbox_reply',
+      );
+      replyDraftIdemKeysRef.current[threadKey] = resolved.nextState;
+      idempotencyKey = resolved.key;
+    }
+    const warn = () =>
+      setDeliveryWarnings((prev) => ({ ...prev, [threadKey]: { ...submission, idempotencyKey } }));
     sending.current = true;
     setSendingReply(true);
     setErrorMsg(null);
@@ -770,7 +803,7 @@ export function InboxWorkspace({
         `/api/crm/objects/${encodeURIComponent(activeThread.object_slug)}/records/${encodeURIComponent(activeThread.record_id)}/compose-email`,
         {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: buildComposeEmailHeaders(idempotencyKey),
           body: JSON.stringify(submission),
         },
       );
@@ -797,11 +830,14 @@ export function InboxWorkspace({
         occurred_at: new Date().toISOString(),
         ...(outcome.simulated ? { simulated: true } : {}),
       };
-      appendSentMessage(activeThread.thread_key, newMsg, {
+      appendSentMessage(threadKey, newMsg, {
         preserveThread: activeThreadHasOriginalSubject,
       });
-      setReplyDrafts((prev) => ({ ...prev, [activeThread.thread_key]: {} }));
-      setDeliveryWarnings(prev => Object.fromEntries(Object.entries(prev).filter(([key]) => key !== activeThread.thread_key)));
+      setReplyDrafts((prev) => ({ ...prev, [threadKey]: {} }));
+      setDeliveryWarnings((prev) =>
+        Object.fromEntries(Object.entries(prev).filter(([key]) => key !== threadKey)),
+      );
+      replyDraftIdemKeysRef.current[threadKey] = rotateDraftIdempotencyState('inbox_reply');
       setNotice(outcome.notice, outcome.simulated ? 'simulated' : 'ok');
     } catch {
       warn();
@@ -2313,6 +2349,7 @@ function NewEmailPanel({
   const [body, setBody] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<{ message: string; reconnectRequired: boolean } | null>(null);
+  const newEmailIdemRef = useRef<DraftIdempotencyState>(createDraftIdempotencyState('inbox_new'));
 
   useEffect(() => {
     if (!mailboxId && mailboxes[0]?.id) {
@@ -2407,6 +2444,18 @@ function NewEmailPanel({
   const handleSend = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!canSubmit) return;
+    const resolved = resolveDraftIdempotencyKey(
+      newEmailIdemRef.current,
+      {
+        mailboxId,
+        contactId,
+        toEmail: toEmail.trim(),
+        subject: subject.trim(),
+        body: body.trim(),
+      },
+      'inbox_new',
+    );
+    newEmailIdemRef.current = resolved.nextState;
     setSending(true);
     setError(null);
     try {
@@ -2416,11 +2465,13 @@ function NewEmailPanel({
         toEmail,
         subject,
         body,
+        idempotencyKey: resolved.key,
       });
       if (outcome.kind === 'error') {
         setError({ message: outcome.message, reconnectRequired: outcome.reconnectRequired });
         return;
       }
+      newEmailIdemRef.current = rotateDraftIdempotencyState('inbox_new');
       onSent(outcome.notice, { simulated: outcome.simulated });
     } finally {
       setSending(false);

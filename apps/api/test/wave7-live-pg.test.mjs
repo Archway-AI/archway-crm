@@ -6,6 +6,7 @@ import {
   applyCrmMigrations,
   createCrmPool,
   CrmRepository,
+  withOrgWriteQuery,
 } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
 import { createCrmApp } from '../dist/index.js';
@@ -500,6 +501,7 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
     assert.equal(room.documents.length, 1);
     assert.equal(room.documents[0].title, 'Archway W-9 2026');
 
+    await withOrgWriteQuery(appPool, ORG_A, `UPDATE public.crm_quotes SET status = 'sent' WHERE id = $1`, [quote.quote.id]);
     await app.fetch(
       new Request(`http://local/v1/public/quotes/${qPortal.token}/accept`, {
         method: 'POST',

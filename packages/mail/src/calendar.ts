@@ -3,6 +3,7 @@ import { MailPolicyError } from './index.js';
 
 export type ExternalCalendarProvider = 'google_calendar' | 'm365_calendar';
 export type CalendarAvailabilityStatus = 'verified' | 'local_only' | 'unavailable';
+export type CalendarConferenceStatus = 'ready' | 'pending' | 'unavailable';
 
 export class CalendarProviderError extends Error {
   readonly provider: ExternalCalendarProvider;
@@ -45,8 +46,103 @@ export interface CalendarEventInput {
 export interface CalendarEventResult {
   provider: ExternalCalendarProvider;
   externalEventId: string;
+  /** Calendar event detail page URL (Google `htmlLink` or M365 `webLink`). Never a video join URL. */
+  calendarEventUrl: string | null;
+  /** Video conferencing join URL (`hangoutLink` / video entryPoint for Google; `onlineMeeting.joinUrl` for M365). Never falls back to `htmlLink`/`webLink`. */
+  meetingJoinUrl: string | null;
+  /** Asynchronous conference provisioning state. */
+  conferenceStatus: CalendarConferenceStatus;
+  /** Back-compat alias for `calendarEventUrl`. */
   htmlLink: string | null;
+  /** Back-compat alias for `meetingJoinUrl` (strictly null when no video join URL exists). */
   meetingLink: string | null;
+}
+
+interface GoogleEventResponseShape {
+  id?: string;
+  status?: string;
+  htmlLink?: string;
+  hangoutLink?: string;
+  conferenceData?: {
+    createRequest?: {
+      status?: { statusCode?: string };
+    };
+    entryPoints?: Array<{
+      entryPointType?: string;
+      uri?: string;
+    }>;
+  };
+}
+
+interface M365EventResponseShape {
+  id: string;
+  webLink?: string;
+  isOnlineMeeting?: boolean;
+  onlineMeeting?: { joinUrl?: string | null } | null;
+  onlineMeetingUrl?: string | null;
+}
+
+function readNonEmptyUrl(raw: unknown): string | null {
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
+}
+
+function buildGoogleCalendarEventResult(
+  event: GoogleEventResponseShape & { id: string },
+  conferenceRequested: boolean,
+): CalendarEventResult {
+  const calendarEventUrl = readNonEmptyUrl(event.htmlLink);
+  const videoEntryUrl = Array.isArray(event.conferenceData?.entryPoints)
+    ? readNonEmptyUrl(
+        event.conferenceData.entryPoints.find(
+          (ep) => ep?.entryPointType === 'video' && typeof ep.uri === 'string' && ep.uri.trim().length > 0,
+        )?.uri,
+      )
+    : null;
+  const meetingJoinUrl = readNonEmptyUrl(event.hangoutLink) ?? videoEntryUrl;
+  const createStatusCode = event.conferenceData?.createRequest?.status?.statusCode?.trim().toLowerCase() ?? '';
+  let conferenceStatus: CalendarConferenceStatus;
+  if (meetingJoinUrl) {
+    conferenceStatus = 'ready';
+  } else if (createStatusCode === 'pending' || (conferenceRequested && createStatusCode !== 'failure')) {
+    conferenceStatus = 'pending';
+  } else {
+    conferenceStatus = 'unavailable';
+  }
+  return {
+    provider: 'google_calendar',
+    externalEventId: event.id,
+    calendarEventUrl,
+    meetingJoinUrl,
+    conferenceStatus,
+    htmlLink: calendarEventUrl,
+    meetingLink: meetingJoinUrl,
+  };
+}
+
+function buildM365CalendarEventResult(
+  event: M365EventResponseShape,
+  conferenceRequested: boolean,
+): CalendarEventResult {
+  const calendarEventUrl = readNonEmptyUrl(event.webLink);
+  const meetingJoinUrl =
+    readNonEmptyUrl(event.onlineMeeting?.joinUrl) ?? readNonEmptyUrl(event.onlineMeetingUrl);
+  let conferenceStatus: CalendarConferenceStatus;
+  if (meetingJoinUrl) {
+    conferenceStatus = 'ready';
+  } else if (conferenceRequested || event.isOnlineMeeting === true) {
+    conferenceStatus = 'pending';
+  } else {
+    conferenceStatus = 'unavailable';
+  }
+  return {
+    provider: 'm365_calendar',
+    externalEventId: event.id,
+    calendarEventUrl,
+    meetingJoinUrl,
+    conferenceStatus,
+    htmlLink: calendarEventUrl,
+    meetingLink: meetingJoinUrl,
+  };
 }
 
 export interface ExternalCalendarAdapter {
@@ -294,24 +390,15 @@ export class GoogleCalendarAdapter implements ExternalCalendarAdapter {
         );
       }
       const lookupBody = (await lookupRes.json()) as {
-        items?: Array<{
-          id?: string;
-          status?: string;
-          htmlLink?: string;
-          hangoutLink?: string;
-        }>;
+        items?: GoogleEventResponseShape[];
       };
       if (Array.isArray(lookupBody.items)) {
         const existing = lookupBody.items.find(
-          (item) => typeof item?.id === 'string' && item.id.trim().length > 0 && item.status !== 'cancelled',
+          (item): item is GoogleEventResponseShape & { id: string } =>
+            typeof item?.id === 'string' && item.id.trim().length > 0 && item.status !== 'cancelled',
         );
         if (existing?.id) {
-          return {
-            provider: 'google_calendar',
-            externalEventId: existing.id,
-            htmlLink: existing.htmlLink ?? null,
-            meetingLink: existing.hangoutLink ?? existing.htmlLink ?? null,
-          };
+          return buildGoogleCalendarEventResult(existing, Boolean(input.createConferenceLink));
         }
       }
     }
@@ -351,17 +438,8 @@ export class GoogleCalendarAdapter implements ExternalCalendarAdapter {
     if (!res.ok) {
       throw new Error(`Google Calendar event create failed (${res.status}): ${await res.text()}`);
     }
-    const out = (await res.json()) as {
-      id: string;
-      htmlLink?: string;
-      hangoutLink?: string;
-    };
-    return {
-      provider: 'google_calendar',
-      externalEventId: out.id,
-      htmlLink: out.htmlLink ?? null,
-      meetingLink: out.hangoutLink ?? out.htmlLink ?? null,
-    };
+    const out = (await res.json()) as GoogleEventResponseShape & { id: string };
+    return buildGoogleCalendarEventResult(out, Boolean(input.createConferenceLink));
   }
 }
 
@@ -515,16 +593,7 @@ export class Microsoft365CalendarAdapter implements ExternalCalendarAdapter {
     if (!res.ok) {
       throw new Error(`M365 Calendar event create failed (${res.status}): ${await res.text()}`);
     }
-    const out = (await res.json()) as {
-      id: string;
-      webLink?: string;
-      onlineMeeting?: { joinUrl?: string };
-    };
-    return {
-      provider: 'm365_calendar',
-      externalEventId: out.id,
-      htmlLink: out.webLink ?? null,
-      meetingLink: out.onlineMeeting?.joinUrl ?? out.webLink ?? null,
-    };
+    const out = (await res.json()) as M365EventResponseShape;
+    return buildM365CalendarEventResult(out, Boolean(input.createConferenceLink));
   }
 }

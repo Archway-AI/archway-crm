@@ -274,6 +274,7 @@ describe(
       });
       assert.equal(quoteRes.status, 201);
       const quoteId = quoteRes.json.quote.id;
+      await withOrgWriteQuery(appPool, ORG, `UPDATE public.crm_quotes SET status = 'sent' WHERE id = $1::uuid`, [quoteId]);
 
       const tokRes = await callApp(liveApp, 'POST', '/v1/portals/tokens', {
         body: { kind: 'quote_room', target_object_slug: 'quote', target_record_id: quoteId },
@@ -671,6 +672,7 @@ describe(
       assert.equal(Number(dealBeforeAccept.rows[0].amount_cents), 100_000);
       assert.equal(dealBeforeAccept.rows[0].currency, 'USD');
 
+      await withOrgWriteQuery(appPool, ORG, `UPDATE public.crm_quotes SET status = 'sent' WHERE id = $1::uuid`, [eurQuoteId]);
       const eurTokRes = await callApp(liveApp, 'POST', '/v1/portals/tokens', {
         body: { kind: 'quote_room', target_object_slug: 'quote', target_record_id: eurQuoteId },
       });
@@ -1273,6 +1275,7 @@ describe(
       });
       assert.equal(acceptedQ.status, 201);
       const acceptedQuoteId = acceptedQ.json.quote.id;
+      await withOrgWriteQuery(appPool, ORG, `UPDATE public.crm_quotes SET status = 'sent' WHERE id = $1::uuid`, [acceptedQuoteId]);
       const accTok = await callApp(trackedApp, 'POST', '/v1/portals/tokens', {
         body: { kind: 'quote_room', target_object_slug: 'quote', target_record_id: acceptedQuoteId },
       });

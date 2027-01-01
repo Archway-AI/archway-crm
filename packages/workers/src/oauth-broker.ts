@@ -761,6 +761,9 @@ export class OAuthTokenBroker {
       return {
         provider: cal.provider,
         externalEventId: sunk.receiptId,
+        calendarEventUrl: null,
+        meetingJoinUrl: null,
+        conferenceStatus: 'unavailable',
         htmlLink: null,
         meetingLink: null,
       };

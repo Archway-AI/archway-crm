@@ -11,6 +11,11 @@ import {
   type CrmRepository,
 } from './repository.js';
 import {
+  recordSignerActionOnClient,
+  summarizeSignerChain,
+  type QuoteSignerRow,
+} from './v18-deal-room.js';
+import {
   hasBusyIntervalConflict,
   isSlotWithinWorkingHours,
   normalizeWorkingHours,
@@ -70,6 +75,241 @@ export interface RedactedSyncMessageInput {
   bodyText: string | null;
   visibilityLevel: 'metadata_only' | 'subject_and_metadata' | 'full_content';
   occurredAt: string;
+}
+
+export interface AcceptPublicQuoteInput {
+  signer_name: string;
+  signer_email: string;
+  signer_title?: string;
+  po_number?: string;
+  mark_deal_won?: boolean;
+}
+
+export interface AcceptPublicQuoteOptions {
+  /** Optional transaction hook invoked after acceptance SQL writes and before commit (for atomic rollback verification). */
+  onBeforeCommitTx?: (client: PoolClient, quote: Record<string, unknown>) => Promise<void>;
+}
+
+export interface AcceptPublicQuoteResult {
+  allSigned: boolean;
+  quote: Record<string, unknown>;
+  dealId: string;
+  alreadyAccepted: boolean;
+  dealTransitionedToWon: boolean;
+  wonStageSlug: string | null;
+  outboxEffectKey: string;
+  signer?: QuoteSignerRow;
+  signers?: QuoteSignerRow[];
+  nextPendingSigner?: QuoteSignerRow | null;
+  convergedFromLegacyFullySigned?: boolean;
+}
+
+export async function acceptPublicQuoteOnClient(
+  client: PoolClient,
+  orgId: string,
+  existing: Record<string, unknown>,
+  input: AcceptPublicQuoteInput,
+  opts: AcceptPublicQuoteOptions = {},
+): Promise<{
+  quote: Record<string, unknown>;
+  dealId: string;
+  dealTransitionedToWon: boolean;
+  wonStageSlug: string | null;
+  outboxEffectKey: string;
+}> {
+  const quoteId = String(existing.id);
+  const existingStatus = String(existing.status ?? '');
+  const dealId = String(existing.deal_id);
+  const outboxEffectKey = `quote_accept:${quoteId}`;
+
+  const qRes = await client.query<Record<string, unknown>>(
+    `UPDATE public.crm_quotes
+     SET status = 'accepted', signed_at = now(), updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [quoteId],
+  );
+  const quote = qRes.rows[0]!;
+  const quoteCurrency = String(quote.currency ?? 'USD');
+
+  let dealTransitionedToWon = false;
+  let wonStageSlug: string | null = null;
+  if (input.mark_deal_won !== false) {
+    const dealRes = await client.query<{ id: string; pipeline_slug: string | null; status: string }>(
+      `SELECT id, pipeline_slug, status FROM public.crm_deals WHERE id = $1 FOR UPDATE`,
+      [dealId],
+    );
+    const deal = dealRes.rows[0];
+    if (deal && String(deal.status) !== 'won') {
+      wonStageSlug = await resolvePipelineWonStageSlug(client, deal.pipeline_slug);
+      await client.query(
+        `UPDATE public.crm_deals
+         SET status = 'won',
+             stage_slug = $2,
+             probability_bps = 10000,
+             forecast_category = 'closed',
+             amount_cents = $3,
+             currency = $4,
+             stage_entered_at = now(),
+             updated_at = now()
+         WHERE id = $1`,
+        [dealId, wonStageSlug, Number(quote.total_cents), quoteCurrency],
+      );
+      dealTransitionedToWon = true;
+    }
+  }
+
+  await client.query(
+    `INSERT INTO public.crm_activities
+      (org_id, object_slug, record_id, kind, summary, body_text, actor_kind, actor_id)
+     VALUES ($1, 'deal', $2, $3, $4, $5, 'person', $6)`,
+    [
+      orgId,
+      dealId,
+      dealTransitionedToWon ? 'deal_won' : 'note',
+      `Quote v${quote.version_num} accepted & e-signed by ${input.signer_name} (${input.signer_email})`,
+      input.po_number ? `PO Number: ${input.po_number}` : null,
+      input.signer_email.toLowerCase(),
+    ],
+  );
+
+  await client.query(
+    `INSERT INTO public.crm_audit_events
+      (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+     VALUES ($1, 'quote', $2, 'quote.accepted', 'ui', 'person', $3, $4::jsonb)`,
+    [
+      orgId,
+      quoteId,
+      input.signer_email.toLowerCase(),
+      JSON.stringify({
+        status: { before: existingStatus, after: 'accepted' },
+        signer_name: input.signer_name,
+        signer_title: input.signer_title ?? null,
+        po_number: input.po_number ?? null,
+        mark_deal_won: input.mark_deal_won !== false,
+        deal_transitioned_to_won: dealTransitionedToWon,
+        won_stage_slug: wonStageSlug,
+        currency: quoteCurrency,
+      }),
+    ],
+  );
+
+  const ctxRes = await client.query<{
+    ctx: {
+      deal: { id: string; title: string; owner_id: string | null } | null;
+      company: { id: string; name: string; domain_norm: string | null; commerce_company_id: string | null } | null;
+      line_items: Array<Record<string, unknown>>;
+      signers: Array<Record<string, unknown>>;
+    };
+  }>(
+    `SELECT jsonb_build_object(
+       'deal', (
+         SELECT jsonb_build_object('id', id, 'title', title, 'owner_id', owner_id)
+         FROM public.crm_deals WHERE id = $1 LIMIT 1
+       ),
+       'company', (
+         SELECT jsonb_build_object(
+           'id', c.id,
+           'name', c.name,
+           'domain_norm', c.domain_norm,
+           'commerce_company_id', c.commerce_company_id
+         )
+         FROM public.crm_companies c
+         WHERE c.id = (SELECT company_id FROM public.crm_deals WHERE id = $1 LIMIT 1)
+         LIMIT 1
+       ),
+       'line_items', COALESCE((
+         SELECT jsonb_agg(
+           jsonb_build_object(
+             'id', li.id,
+             'name', li.name,
+             'sku', li.sku,
+             'quantity', li.quantity,
+             'unit_price_cents', li.unit_price_cents,
+             'discount_bps', li.discount_bps,
+             'line_total_cents', li.line_total_cents,
+             'billing_interval', li.billing_interval,
+             'commerce_variant_id', li.commerce_variant_id,
+             'selling_plan_id', li.selling_plan_id
+           ) ORDER BY li.created_at ASC
+         )
+         FROM public.crm_quote_line_items li
+         WHERE li.quote_id = $2
+       ), '[]'::jsonb),
+       'signers', COALESCE((
+         SELECT jsonb_agg(row_to_json(sg) ORDER BY sg.signing_order ASC, sg.id ASC)
+         FROM (
+           SELECT * FROM public.crm_quote_signers
+           WHERE quote_id = $2
+           ORDER BY signing_order ASC, id ASC
+         ) sg
+       ), '[]'::jsonb)
+     ) AS ctx`,
+    [dealId, quoteId],
+  );
+  const handoffCtx = ctxRes.rows[0]?.ctx ?? { deal: null, company: null, line_items: [], signers: [] };
+  const signedAtIso = quote.signed_at ? new Date(String(quote.signed_at)).toISOString() : new Date().toISOString();
+
+  await enqueueBuyerEffectTx(client, {
+    orgId,
+    effectKey: outboxEffectKey,
+    kind: 'quote_accepted',
+    payload: {
+      quote: {
+        id: quoteId,
+        version_num: Number(quote.version_num),
+        title: String(quote.title ?? ''),
+        total_cents: Number(quote.total_cents),
+        currency: quoteCurrency,
+        signed_at: signedAtIso,
+      },
+      dealId,
+      deal: handoffCtx.deal,
+      company: handoffCtx.company,
+      line_items: handoffCtx.line_items ?? [],
+      signers: handoffCtx.signers ?? [],
+      signer: {
+        signer_name: input.signer_name,
+        signer_email: input.signer_email,
+        signer_title: input.signer_title ?? null,
+        po_number: input.po_number ?? null,
+      },
+      dealTransitionedToWon,
+      wonStageSlug,
+    },
+  });
+
+  const normalizedQuote = { ...quote, total_cents: Number(quote.total_cents) };
+  if (opts.onBeforeCommitTx) {
+    await opts.onBeforeCommitTx(client, normalizedQuote);
+  }
+  return {
+    quote: normalizedQuote,
+    dealId,
+    dealTransitionedToWon,
+    wonStageSlug,
+    outboxEffectKey,
+  };
+}
+
+function assertAcceptableQuoteLifecycleStatus(existingStatus: string): void {
+  if (existingStatus === 'expired') {
+    throw new CrmDomainError(409, 'QUOTE_EXPIRED', 'Quote has expired');
+  }
+  if (existingStatus === 'draft' || existingStatus === 'pending_approval') {
+    throw new CrmDomainError(
+      409,
+      'QUOTE_NOT_ISSUED',
+      `Quote must be issued ('sent') before it can be signed or accepted (current status: '${existingStatus}')`,
+    );
+  }
+  if (existingStatus !== 'sent') {
+    throw new CrmDomainError(
+      409,
+      'QUOTE_NOT_ACCEPTABLE',
+      `Quote cannot be accepted in status '${existingStatus}'`,
+    );
+  }
 }
 
 export class CrmPhase2Repository {
@@ -1480,15 +1720,9 @@ export class CrmPhase2Repository {
   async acceptPublicQuote(
     orgId: string,
     tokenSha256: string,
-    input: { signer_name: string; signer_email: string; signer_title?: string; po_number?: string; mark_deal_won?: boolean },
-  ): Promise<{
-    quote: Record<string, unknown>;
-    dealId: string;
-    alreadyAccepted: boolean;
-    dealTransitionedToWon: boolean;
-    wonStageSlug: string | null;
-    outboxEffectKey: string;
-  }> {
+    input: AcceptPublicQuoteInput,
+    opts: AcceptPublicQuoteOptions = {},
+  ): Promise<AcceptPublicQuoteResult> {
     const portal = await this.resolvePortalToken(orgId, tokenSha256, 'quote_room');
     const quoteId = String(portal.target_record_id ?? '');
     const outboxEffectKey = `quote_accept:${quoteId}`;
@@ -1504,26 +1738,24 @@ export class CrmPhase2Repository {
       const existingStatus = String(existing.status ?? '');
       const dealId = String(existing.deal_id);
       if (existingStatus === 'accepted') {
+        const existingSignersRes = await client.query<QuoteSignerRow>(
+          `SELECT * FROM public.crm_quote_signers WHERE quote_id = $1 ORDER BY signing_order, id`,
+          [quoteId],
+        );
         return {
           expired: false as const,
+          allSigned: true as const,
           quote: { ...existing, total_cents: Number(existing.total_cents) },
           dealId,
           alreadyAccepted: true,
           dealTransitionedToWon: false,
           wonStageSlug: null,
           outboxEffectKey,
+          ...(existingSignersRes.rows.length > 0 ? { signers: existingSignersRes.rows, nextPendingSigner: null } : {}),
         };
       }
-      if (existingStatus === 'expired') {
-        throw new CrmDomainError(409, 'QUOTE_EXPIRED', 'Quote has expired');
-      }
-      if (existingStatus !== 'draft' && existingStatus !== 'pending_approval' && existingStatus !== 'sent') {
-        throw new CrmDomainError(
-          409,
-          'QUOTE_NOT_ACCEPTABLE',
-          `Quote cannot be accepted in status '${existingStatus}'`,
-        );
-      }
+
+      assertAcceptableQuoteLifecycleStatus(existingStatus);
 
       const expiresAtMs = existing.expires_at ? Date.parse(String(existing.expires_at)) : NaN;
       if (Number.isFinite(expiresAtMs) && expiresAtMs <= Date.now()) {
@@ -1536,185 +1768,157 @@ export class CrmPhase2Repository {
         return { expired: true as const };
       }
 
-      const qRes = await client.query<Record<string, unknown>>(
-        `UPDATE public.crm_quotes
-         SET status = 'accepted', signed_at = now(), updated_at = now()
-         WHERE id = $1
-         RETURNING *`,
+      const existingSignersRes = await client.query<QuoteSignerRow>(
+        `SELECT * FROM public.crm_quote_signers WHERE quote_id = $1 ORDER BY signing_order, id`,
         [quoteId],
       );
-      const quote = qRes.rows[0]!;
-      const quoteCurrency = String(quote.currency ?? 'USD');
+      let signerResult:
+        | (Awaited<ReturnType<typeof recordSignerActionOnClient>>)
+        | null = null;
 
-      let dealTransitionedToWon = false;
-      let wonStageSlug: string | null = null;
-      if (input.mark_deal_won !== false) {
-        const dealRes = await client.query<{ id: string; pipeline_slug: string | null; status: string }>(
-          `SELECT id, pipeline_slug, status FROM public.crm_deals WHERE id = $1 FOR UPDATE`,
-          [dealId],
+      if (existingSignersRes.rows.length > 0) {
+        signerResult = await recordSignerActionOnClient(
+          client,
+          orgId,
+          quoteId,
+          {
+            signer_email: input.signer_email,
+            action: 'signed',
+            po_number: input.po_number ?? null,
+          },
+          {
+            skipQuoteLock: true,
+            quoteStatus: existingStatus,
+            allowConvergeFullySigned: true,
+          },
         );
-        const deal = dealRes.rows[0];
-        if (deal && String(deal.status) !== 'won') {
-          wonStageSlug = await resolvePipelineWonStageSlug(client, deal.pipeline_slug);
-          await client.query(
-            `UPDATE public.crm_deals
-             SET status = 'won',
-                 stage_slug = $2,
-                 probability_bps = 10000,
-                 forecast_category = 'closed',
-                 amount_cents = $3,
-                 currency = $4,
-                 stage_entered_at = now(),
-                 updated_at = now()
-             WHERE id = $1`,
-            [dealId, wonStageSlug, Number(quote.total_cents), quoteCurrency],
-          );
-          dealTransitionedToWon = true;
+
+        if (!signerResult.allSigned) {
+          return {
+            expired: false as const,
+            allSigned: false as const,
+            quote: { ...existing, total_cents: Number(existing.total_cents) },
+            dealId,
+            alreadyAccepted: false,
+            dealTransitionedToWon: false,
+            wonStageSlug: null,
+            outboxEffectKey,
+            signer: signerResult.signer,
+            signers: signerResult.signers,
+            nextPendingSigner: signerResult.nextPendingSigner,
+          };
         }
       }
 
-      await client.query(
-        `INSERT INTO public.crm_activities
-          (org_id, object_slug, record_id, kind, summary, body_text, actor_kind, actor_id)
-         VALUES ($1, 'deal', $2, $3, $4, $5, 'person', $6)`,
-        [
-          orgId,
-          dealId,
-          dealTransitionedToWon ? 'deal_won' : 'note',
-          `Quote v${quote.version_num} accepted & e-signed by ${input.signer_name} (${input.signer_email})`,
-          input.po_number ? `PO Number: ${input.po_number}` : null,
-          input.signer_email.toLowerCase(),
-        ],
-      );
-
-      await client.query(
-        `INSERT INTO public.crm_audit_events
-          (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
-         VALUES ($1, 'quote', $2, 'quote.accepted', 'ui', 'person', $3, $4::jsonb)`,
-        [
-          orgId,
-          quoteId,
-          input.signer_email.toLowerCase(),
-          JSON.stringify({
-            status: { before: existingStatus, after: 'accepted' },
-            signer_name: input.signer_name,
-            signer_title: input.signer_title ?? null,
-            po_number: input.po_number ?? null,
-            mark_deal_won: input.mark_deal_won !== false,
-            deal_transitioned_to_won: dealTransitionedToWon,
-            won_stage_slug: wonStageSlug,
-            currency: quoteCurrency,
-          }),
-        ],
-      );
-
-      const ctxRes = await client.query<{
-        ctx: {
-          deal: { id: string; title: string; owner_id: string | null } | null;
-          company: { id: string; name: string; domain_norm: string | null; commerce_company_id: string | null } | null;
-          line_items: Array<Record<string, unknown>>;
-          signers: Array<Record<string, unknown>>;
-        };
-      }>(
-        `SELECT jsonb_build_object(
-           'deal', (
-             SELECT jsonb_build_object('id', id, 'title', title, 'owner_id', owner_id)
-             FROM public.crm_deals WHERE id = $1 LIMIT 1
-           ),
-           'company', (
-             SELECT jsonb_build_object(
-               'id', c.id,
-               'name', c.name,
-               'domain_norm', c.domain_norm,
-               'commerce_company_id', c.commerce_company_id
-             )
-             FROM public.crm_companies c
-             WHERE c.id = (SELECT company_id FROM public.crm_deals WHERE id = $1 LIMIT 1)
-             LIMIT 1
-           ),
-           'line_items', COALESCE((
-             SELECT jsonb_agg(
-               jsonb_build_object(
-                 'id', li.id,
-                 'name', li.name,
-                 'sku', li.sku,
-                 'quantity', li.quantity,
-                 'unit_price_cents', li.unit_price_cents,
-                 'discount_bps', li.discount_bps,
-                 'line_total_cents', li.line_total_cents,
-                 'billing_interval', li.billing_interval,
-                 'commerce_variant_id', li.commerce_variant_id,
-                 'selling_plan_id', li.selling_plan_id
-               ) ORDER BY li.created_at ASC
-             )
-             FROM public.crm_quote_line_items li
-             WHERE li.quote_id = $2
-           ), '[]'::jsonb),
-           'signers', COALESCE((
-             SELECT jsonb_agg(row_to_json(sg) ORDER BY sg.signing_order ASC, sg.id ASC)
-             FROM (
-               SELECT * FROM public.crm_quote_signers
-               WHERE quote_id = $2
-               ORDER BY signing_order ASC, id ASC
-             ) sg
-           ), '[]'::jsonb)
-         ) AS ctx`,
-        [dealId, quoteId],
-      );
-      const handoffCtx = ctxRes.rows[0]?.ctx ?? { deal: null, company: null, line_items: [], signers: [] };
-      const signedAtIso = quote.signed_at ? new Date(String(quote.signed_at)).toISOString() : new Date().toISOString();
-
-      await enqueueBuyerEffectTx(client, {
-        orgId,
-        effectKey: outboxEffectKey,
-        kind: 'quote_accepted',
-        payload: {
-          quote: {
-            id: quoteId,
-            version_num: Number(quote.version_num),
-            title: String(quote.title ?? ''),
-            total_cents: Number(quote.total_cents),
-            currency: quoteCurrency,
-            signed_at: signedAtIso,
-          },
-          dealId,
-          deal: handoffCtx.deal,
-          company: handoffCtx.company,
-          line_items: handoffCtx.line_items ?? [],
-          signers: handoffCtx.signers ?? [],
-          signer: {
-            signer_name: input.signer_name,
-            signer_email: input.signer_email,
-            signer_title: input.signer_title ?? null,
-            po_number: input.po_number ?? null,
-          },
-          dealTransitionedToWon,
-          wonStageSlug,
-        },
-      });
-
+      const accepted = await acceptPublicQuoteOnClient(client, orgId, existing, input, opts);
       return {
         expired: false as const,
-        quote: { ...quote, total_cents: Number(quote.total_cents) },
-        dealId,
+        allSigned: true as const,
+        quote: accepted.quote,
+        dealId: accepted.dealId,
         alreadyAccepted: false,
-        dealTransitionedToWon,
-        wonStageSlug,
-        outboxEffectKey,
+        dealTransitionedToWon: accepted.dealTransitionedToWon,
+        wonStageSlug: accepted.wonStageSlug,
+        outboxEffectKey: accepted.outboxEffectKey,
+        ...(signerResult
+          ? {
+              signer: signerResult.signer,
+              signers: signerResult.signers,
+              nextPendingSigner: null,
+              convergedFromLegacyFullySigned: Boolean(signerResult.convergedAlreadySigned),
+            }
+          : {}),
       };
     });
 
     if (txResult.expired) {
       throw new CrmDomainError(409, 'QUOTE_EXPIRED', 'Quote has expired');
     }
-    return {
-      quote: txResult.quote,
-      dealId: txResult.dealId,
-      alreadyAccepted: txResult.alreadyAccepted,
-      dealTransitionedToWon: txResult.dealTransitionedToWon,
-      wonStageSlug: txResult.wonStageSlug,
-      outboxEffectKey: txResult.outboxEffectKey,
-    };
+    const { expired: _expired, ...result } = txResult;
+    return result;
+  }
+
+  /**
+   * Repairs a legacy or interrupted multi-signer quote where every signer has already signed
+   * (`allSigned === true`) while `crm_quotes.status` is still `'sent'`, converging it atomically
+   * to `'accepted'` with deal transition, audit log, and buyer-effect outbox enqueue.
+   */
+  async reconcileFullySignedQuote(
+    orgId: string,
+    quoteId: string,
+    opts: { mark_deal_won?: boolean; onBeforeCommitTx?: AcceptPublicQuoteOptions['onBeforeCommitTx'] } = {},
+  ): Promise<{
+    reconciled: boolean;
+    alreadyAccepted: boolean;
+    quote: Record<string, unknown>;
+    dealId: string;
+    dealTransitionedToWon: boolean;
+    wonStageSlug: string | null;
+    outboxEffectKey: string;
+  }> {
+    const outboxEffectKey = `quote_accept:${quoteId}`;
+    return withOrgTx(this.pool, orgId, async (client) => {
+      const lockRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
+        [quoteId],
+      );
+      const existing = lockRes.rows[0];
+      if (!existing) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', 'Quote not found');
+
+      const existingStatus = String(existing.status ?? '');
+      const dealId = String(existing.deal_id);
+      if (existingStatus === 'accepted') {
+        return {
+          reconciled: false,
+          alreadyAccepted: true,
+          quote: { ...existing, total_cents: Number(existing.total_cents) },
+          dealId,
+          dealTransitionedToWon: false,
+          wonStageSlug: null,
+          outboxEffectKey,
+        };
+      }
+
+      assertAcceptableQuoteLifecycleStatus(existingStatus);
+
+      const signersRes = await client.query<QuoteSignerRow>(
+        `SELECT * FROM public.crm_quote_signers WHERE quote_id = $1 ORDER BY signing_order ASC, id ASC`,
+        [quoteId],
+      );
+      const signers = signersRes.rows;
+      if (signers.length === 0 || !summarizeSignerChain(signers).allSigned) {
+        throw new CrmDomainError(
+          409,
+          'QUOTE_NOT_FULLY_SIGNED',
+          'Quote does not have a completed multi-signer approval chain to reconcile',
+        );
+      }
+
+      const finalSigner = signers[signers.length - 1]!;
+      const poNumber = [...signers].reverse().find((s) => s.po_number)?.po_number ?? undefined;
+      const accepted = await acceptPublicQuoteOnClient(
+        client,
+        orgId,
+        existing,
+        {
+          signer_name: finalSigner.signer_name,
+          signer_email: finalSigner.signer_email,
+          po_number: poNumber,
+          mark_deal_won: opts.mark_deal_won,
+        },
+        { onBeforeCommitTx: opts.onBeforeCommitTx },
+      );
+
+      return {
+        reconciled: true,
+        alreadyAccepted: false,
+        quote: accepted.quote,
+        dealId: accepted.dealId,
+        dealTransitionedToWon: accepted.dealTransitionedToWon,
+        wonStageSlug: accepted.wonStageSlug,
+        outboxEffectKey: accepted.outboxEffectKey,
+      };
+    });
   }
 
   async createPublicBooking(

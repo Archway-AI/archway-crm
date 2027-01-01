@@ -192,7 +192,7 @@ export const createQuoteRequestSchema = z.object({
   expires_at: z.string().datetime().optional(),
   recipient_email: z.string().email().optional(),
   line_items: z.array(quoteLineItemInputSchema).min(1),
-  sync_to_deal: z.boolean().default(true),
+  sync_to_deal: z.boolean().default(false),
 }).strict();
 
 export const mergeRecordsRequestSchema = z.object({

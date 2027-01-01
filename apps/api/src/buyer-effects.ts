@@ -13,7 +13,12 @@ import {
   type PostSignEstateHandoff,
   type QuoteSignerRow,
 } from '@archwayai/crm-db';
-import type { CalendarEventResult, TransactionalMailTransport } from '@archwayai/crm-mail';
+import {
+  classifyMailSendError,
+  transportSupportsProviderIdempotency,
+  type CalendarEventResult,
+  type TransactionalMailTransport,
+} from '@archwayai/crm-mail';
 import type { OAuthTokenBroker } from '@archwayai/crm-workers';
 import { bookingMessage, quoteMessage } from './buyer-messages.js';
 import type { EventEmitterPort } from './events.js';
@@ -260,6 +265,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     const receipts: BuyerEffectStepReceipts = { ...(item.step_receipts_json ?? {}) };
     const pendingEffects: string[] = [];
     const errors: string[] = [];
+    let mailDeliveryUncertain = false;
 
     let estateHandoff: PostSignEstateHandoff | null = null;
     try {
@@ -315,7 +321,16 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
       } catch (err) {
         if (err instanceof BuyerEffectLeaseLostError) throw err;
         pendingEffects.push('mail_sent');
-        errors.push(`mail_sent: ${errorMessage(err)}`);
+        const classified = classifyMailSendError(err);
+        const supportsIdem = transportSupportsProviderIdempotency(mailTransport);
+        if (!supportsIdem && !classified.definitePreSendFailure) {
+          mailDeliveryUncertain = true;
+          errors.unshift(
+            `DELIVERY_UNCERTAIN: mail_sent via ${mailTransport.provider} failed with ambiguous outcome (${errorMessage(err)})`,
+          );
+        } else {
+          errors.push(`mail_sent: ${errorMessage(err)}`);
+        }
       }
     }
 
@@ -417,6 +432,17 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     const updated = await outbox.markFailedAttempt(item.org_id, item.effect_key, leaseId, {
       error: errors.join('; '),
       receiptsPatch: receipts,
+      ...(mailDeliveryUncertain
+        ? {
+            forceDeadLetter: true,
+            payloadPatch: {
+              delivery_uncertain: true,
+              delivery_uncertain_step: 'mail_sent',
+              delivery_uncertain_provider: mailTransport.provider,
+              delivery_uncertain_at: new Date().toISOString(),
+            },
+          }
+        : {}),
     });
     if (!updated) {
       throw new BuyerEffectLeaseLostError(item.effect_key);
@@ -442,6 +468,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     const receipts: BuyerEffectStepReceipts = { ...(item.step_receipts_json ?? {}) };
     const pendingEffects: string[] = [];
     const errors: string[] = [];
+    let mailDeliveryUncertain = false;
 
     let calendarEvent: CalendarEventResult | null = null;
     if (!receipts.calendar_created) {
@@ -498,7 +525,15 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
               payload.duration_minutes,
               payload.slot_start_at,
               payload.timezone,
-              calendarEvent?.meetingLink,
+              calendarEvent
+                ? {
+                    meetingJoinUrl: calendarEvent.meetingJoinUrl ?? calendarEvent.meetingLink ?? null,
+                    calendarEventUrl: calendarEvent.calendarEventUrl ?? calendarEvent.htmlLink ?? null,
+                    conferenceStatus:
+                      calendarEvent.conferenceStatus ??
+                      ((calendarEvent.meetingJoinUrl ?? calendarEvent.meetingLink) ? 'ready' : 'unavailable'),
+                  }
+                : null,
             ),
             category: 'booking_confirmation',
             idempotencyKey: `booking_${payload.booking_id}`,
@@ -520,7 +555,16 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
         } catch (err) {
           if (err instanceof BuyerEffectLeaseLostError) throw err;
           pendingEffects.push('mail_sent');
-          errors.push(`mail_sent: ${errorMessage(err)}`);
+          const classified = classifyMailSendError(err);
+          const supportsIdem = transportSupportsProviderIdempotency(mailTransport);
+          if (!supportsIdem && !classified.definitePreSendFailure) {
+            mailDeliveryUncertain = true;
+            errors.unshift(
+              `DELIVERY_UNCERTAIN: mail_sent via ${mailTransport.provider} failed with ambiguous outcome (${errorMessage(err)})`,
+            );
+          } else {
+            errors.push(`mail_sent: ${errorMessage(err)}`);
+          }
         }
       }
     }
@@ -642,6 +686,17 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     const updated = await outbox.markFailedAttempt(item.org_id, item.effect_key, leaseId, {
       error: errors.join('; '),
       receiptsPatch: receipts,
+      ...(mailDeliveryUncertain
+        ? {
+            forceDeadLetter: true,
+            payloadPatch: {
+              delivery_uncertain: true,
+              delivery_uncertain_step: 'mail_sent',
+              delivery_uncertain_provider: mailTransport.provider,
+              delivery_uncertain_at: new Date().toISOString(),
+            },
+          }
+        : {}),
     });
     if (!updated) {
       throw new BuyerEffectLeaseLostError(item.effect_key);

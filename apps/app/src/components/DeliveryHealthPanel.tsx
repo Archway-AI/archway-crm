@@ -56,6 +56,8 @@ export interface BuyerEffectItem {
   attempts: number;
   next_attempt_at: string | null;
   last_error: string | null;
+  delivery_uncertain?: boolean;
+  delivery_uncertain_provider?: string | null;
   step_receipts_json: Record<string, unknown>;
   in_flight: boolean;
   created_at: string;
@@ -147,10 +149,14 @@ export function classifyDispatchBadge(status: CadenceDispatchItem['status']): {
   return { label: 'Awaiting receipt', tone: 'warn' };
 }
 
-export function classifyBuyerEffectBadge(status: BuyerEffectItem['status']): {
+export function classifyBuyerEffectBadge(
+  status: BuyerEffectItem['status'],
+  deliveryUncertain = false,
+): {
   label: string;
   tone: BadgeTone;
 } {
+  if (deliveryUncertain) return { label: 'Delivery uncertain', tone: 'err' };
   if (status === 'dead_letter') return { label: 'Dead letter', tone: 'err' };
   if (status === 'retrying') return { label: 'Retrying', tone: 'warn' };
   return { label: 'Pending', tone: 'warn' };
@@ -288,6 +294,7 @@ export function DeliveryHealthPanel({
   const [unauthorized, setUnauthorized] = useState(Boolean(initialUnauthorized));
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [receiptInputs, setReceiptInputs] = useState<Record<string, string>>({});
+  const [buyerReceiptInputs, setBuyerReceiptInputs] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
   const requestRef = useRef<AbortController | null>(null);
   const initialRef = useRef(initialSnapshot);
@@ -431,6 +438,53 @@ export function DeliveryHealthPanel({
       setFeedback({
         tone: 'err',
         text: 'Could not reach CRM API to retry buyer effect.',
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleConfirmBuyerEffectSent = async (item: BuyerEffectItem) => {
+    const key = `buyer:${item.effect_key}`;
+    setBusyKey(key);
+    setFeedback(null);
+    try {
+      const providerMessageId = buyerReceiptInputs[item.effect_key]?.trim();
+      const res = await fetch(
+        `/api/crm/ops/delivery-health/buyer-outbox/${encodeURIComponent(item.effect_key)}/confirm-sent`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(providerMessageId ? { provider_message_id: providerMessageId } : {}),
+        },
+      );
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        already_completed?: boolean;
+        item?: { status?: string; last_error?: string | null };
+        error?: { message?: string };
+      };
+      if (!res.ok || !json.ok) {
+        setFeedback({
+          tone: 'err',
+          text: json.error?.message ?? 'Could not confirm buyer email delivery.',
+        });
+        return;
+      }
+      const nextStatus = json.item?.status ?? 'completed';
+      setFeedback({
+        tone: nextStatus === 'dead_letter' ? 'err' : 'ok',
+        text: json.already_completed
+          ? `${item.effect_key} was already completed.`
+          : nextStatus === 'completed'
+            ? `Confirmed ${item.effect_key} sent without re-sending email and completed remaining steps.`
+            : `Confirmed mail receipt for ${item.effect_key} (status: ${formatHumanLabel(nextStatus)}).`,
+      });
+      await load();
+    } catch {
+      setFeedback({
+        tone: 'err',
+        text: 'Could not reach CRM API to confirm buyer email delivery.',
       });
     } finally {
       setBusyKey(null);
@@ -727,7 +781,10 @@ export function DeliveryHealthPanel({
                       Buyer Confirmation &amp; Calendar Outbox ({snapshot.buyer_effects.length})
                     </h3>
                     {snapshot.buyer_effects.map((item) => {
-                      const badge = classifyBuyerEffectBadge(item.status);
+                      const isUncertain = Boolean(
+                        item.delivery_uncertain || item.last_error?.startsWith('DELIVERY_UNCERTAIN:'),
+                      );
+                      const badge = classifyBuyerEffectBadge(item.status, isUncertain);
                       const isBusy = busyKey === `buyer:${item.effect_key}`;
                       return (
                         <div
@@ -763,14 +820,16 @@ export function DeliveryHealthPanel({
                             </div>
                             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
                               <Badge tone={badge.tone}>{badge.label}</Badge>
-                              <Button
-                                variant="secondary"
-                                disabled={isBusy || item.in_flight}
-                                onClick={() => void handleRetryBuyerEffect(item)}
-                              >
-                                <RotateCcw size={13} aria-hidden="true" />{' '}
-                                {item.in_flight ? 'In flight' : 'Retry now'}
-                              </Button>
+                              {!isUncertain && (
+                                <Button
+                                  variant="secondary"
+                                  disabled={isBusy || item.in_flight}
+                                  onClick={() => void handleRetryBuyerEffect(item)}
+                                >
+                                  <RotateCcw size={13} aria-hidden="true" />{' '}
+                                  {item.in_flight ? 'In flight' : 'Retry now'}
+                                </Button>
+                              )}
                             </div>
                           </div>
                           {item.last_error && (
@@ -784,6 +843,48 @@ export function DeliveryHealthPanel({
                           <p className="crm-dim" style={{ margin: 0, fontSize: '0.75rem' }}>
                             {item.recommended_action}
                           </p>
+                          {isUncertain && (
+                            <div
+                              style={{
+                                display: 'flex',
+                                flexWrap: 'wrap',
+                                alignItems: 'center',
+                                gap: '0.5rem',
+                                marginTop: '0.25rem',
+                              }}
+                            >
+                              <input
+                                type="text"
+                                className="crm-input"
+                                style={{ flex: '1 1 14rem', minWidth: '10rem' }}
+                                aria-label={`Provider message ID for ${item.effect_key}`}
+                                placeholder="Optional SES / provider message ID"
+                                value={buyerReceiptInputs[item.effect_key] ?? ''}
+                                disabled={isBusy || item.in_flight}
+                                onChange={(e) =>
+                                  setBuyerReceiptInputs((prev) => ({
+                                    ...prev,
+                                    [item.effect_key]: e.target.value,
+                                  }))
+                                }
+                              />
+                              <Button
+                                variant="ink"
+                                disabled={isBusy || item.in_flight}
+                                onClick={() => void handleConfirmBuyerEffectSent(item)}
+                              >
+                                Confirm sent
+                              </Button>
+                              <Button
+                                variant="secondary"
+                                disabled={isBusy || item.in_flight}
+                                onClick={() => void handleRetryBuyerEffect(item)}
+                              >
+                                <RotateCcw size={13} aria-hidden="true" />{' '}
+                                {item.in_flight ? 'In flight' : 'Retry now'}
+                              </Button>
+                            </div>
+                          )}
                         </div>
                       );
                     })}

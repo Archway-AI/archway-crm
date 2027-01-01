@@ -220,6 +220,8 @@ export class CrmBuyerEffectOutboxRepository {
       receiptsPatch?: BuyerEffectStepReceipts;
       retryDelaySeconds?: number;
       maxAttempts?: number;
+      forceDeadLetter?: boolean;
+      payloadPatch?: Record<string, unknown>;
     },
   ): Promise<BuyerEffectOutboxRow | null> {
     const retryDelaySeconds = Math.max(
@@ -230,18 +232,24 @@ export class CrmBuyerEffectOutboxRepository {
       1,
       Math.trunc(opts.maxAttempts ?? DEFAULT_BUYER_EFFECT_MAX_ATTEMPTS),
     );
+    const forceDeadLetter = opts.forceDeadLetter === true;
+    const payloadPatch = opts.payloadPatch && Object.keys(opts.payloadPatch).length > 0 ? opts.payloadPatch : null;
     const res = await withOrgWriteQuery<BuyerEffectOutboxRow>(
       this.pool,
       orgId,
       `UPDATE public.crm_buyer_effect_outbox
        SET attempts = attempts + 1,
-           status = CASE WHEN attempts + 1 >= $6 THEN 'dead_letter' ELSE 'retrying' END,
+           status = CASE WHEN $8::boolean OR attempts + 1 >= $6 THEN 'dead_letter' ELSE 'retrying' END,
            lease_id = NULL,
            next_attempt_at = CASE
-             WHEN attempts + 1 >= $6 THEN NULL
+             WHEN $8::boolean OR attempts + 1 >= $6 THEN NULL
              ELSE now() + make_interval(secs => $5::integer)
            END,
            step_receipts_json = step_receipts_json || $4::jsonb,
+           payload_json = CASE
+             WHEN $9::jsonb IS NULL THEN payload_json
+             ELSE payload_json || $9::jsonb
+           END,
            last_error = left($7, 2000),
            updated_at = now()
        WHERE org_id = $1
@@ -256,6 +264,8 @@ export class CrmBuyerEffectOutboxRepository {
         retryDelaySeconds,
         maxAttempts,
         opts.error,
+        forceDeadLetter,
+        payloadPatch ? JSON.stringify(payloadPatch) : null,
       ],
     );
     return res.rows[0] ?? null;

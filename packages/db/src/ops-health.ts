@@ -78,6 +78,8 @@ export interface BuyerEffectHealthItem {
   attempts: number;
   next_attempt_at: string | null;
   last_error: string | null;
+  delivery_uncertain: boolean;
+  delivery_uncertain_provider: string | null;
   step_receipts_json: BuyerEffectStepReceipts;
   in_flight: boolean;
   created_at: string;
@@ -185,6 +187,18 @@ export interface RequeueBuyerEffectInput {
 }
 
 export interface RequeueBuyerEffectResult {
+  alreadyCompleted: boolean;
+  item: BuyerEffectOutboxRow;
+}
+
+export interface ConfirmBuyerEffectMailSentInput {
+  effectKey: string;
+  actorId: string;
+  providerMessageId?: string;
+  note?: string;
+}
+
+export interface ConfirmBuyerEffectMailSentResult {
   alreadyCompleted: boolean;
   item: BuyerEffectOutboxRow;
 }
@@ -565,7 +579,11 @@ function buildCadenceRecommendedAction(
 function buildBuyerEffectRecommendedAction(
   status: Exclude<BuyerEffectStatus, 'completed'>,
   inFlight: boolean,
+  deliveryUncertain = false,
 ): string {
+  if (deliveryUncertain) {
+    return 'Delivery outcome uncertain (provider does not support native retry idempotency). Check your provider/SES logs first: click Confirm sent if the customer already received the email, or Retry now if it did not go out.';
+  }
   if (status === 'dead_letter') {
     return 'Automatic retries exhausted. Resolve the mail or calendar error shown, then click Retry now to replay remaining steps.';
   }
@@ -794,6 +812,7 @@ export async function getDeliveryHealthSnapshot(
         lease_id: string | null;
         next_attempt_at: unknown;
         last_error: string | null;
+        payload_json: Record<string, unknown> | null;
         step_receipts_json: BuyerEffectStepReceipts | null;
         created_at: unknown;
         updated_at: unknown;
@@ -806,6 +825,7 @@ export async function getDeliveryHealthSnapshot(
            lease_id,
            next_attempt_at,
            last_error,
+           payload_json,
            step_receipts_json,
            created_at,
            updated_at
@@ -943,13 +963,28 @@ export async function getDeliveryHealthSnapshot(
         const inFlight = Boolean(
           row.lease_id && nextAttemptAt && Number.isFinite(Date.parse(nextAttemptAt)) && Date.parse(nextAttemptAt) > nowMs,
         );
+        const payloadObj =
+          row.payload_json && typeof row.payload_json === 'object' && !Array.isArray(row.payload_json)
+            ? row.payload_json
+            : {};
+        const lastErrorStr = row.last_error == null ? null : String(row.last_error);
+        const deliveryUncertain = Boolean(
+          payloadObj.delivery_uncertain === true ||
+            (lastErrorStr !== null && lastErrorStr.startsWith('DELIVERY_UNCERTAIN:')),
+        );
+        const deliveryUncertainProvider =
+          typeof payloadObj.delivery_uncertain_provider === 'string' && payloadObj.delivery_uncertain_provider.trim()
+            ? payloadObj.delivery_uncertain_provider.trim()
+            : null;
         return {
           effect_key: String(row.effect_key),
           kind: row.kind,
           status: row.status,
           attempts: Number(row.attempts ?? 0),
           next_attempt_at: nextAttemptAt,
-          last_error: row.last_error == null ? null : String(row.last_error),
+          last_error: lastErrorStr,
+          delivery_uncertain: deliveryUncertain,
+          delivery_uncertain_provider: deliveryUncertainProvider,
           step_receipts_json:
             row.step_receipts_json && typeof row.step_receipts_json === 'object'
               ? row.step_receipts_json
@@ -957,7 +992,7 @@ export async function getDeliveryHealthSnapshot(
           in_flight: inFlight,
           created_at: toIso(row.created_at),
           updated_at: toIso(row.updated_at),
-          recommended_action: buildBuyerEffectRecommendedAction(row.status, inFlight),
+          recommended_action: buildBuyerEffectRecommendedAction(row.status, inFlight, deliveryUncertain),
         };
       });
 
@@ -1485,6 +1520,7 @@ export async function requeueBuyerEffectForImmediateRetry(
        SET status = 'retrying',
            lease_id = NULL,
            next_attempt_at = now(),
+           payload_json = payload_json - 'delivery_uncertain' - 'delivery_uncertain_step' - 'delivery_uncertain_provider' - 'delivery_uncertain_at',
            updated_at = now()
        WHERE org_id = $1 AND effect_key = $2
        RETURNING *`,
@@ -1507,6 +1543,106 @@ export async function requeueBuyerEffectForImmediateRetry(
           kind: updated.kind,
           previous_status: normalizedExisting.status,
           attempts: updated.attempts,
+        }),
+      ],
+    );
+
+    return { alreadyCompleted: false, item: updated };
+  });
+}
+
+export async function confirmBuyerEffectMailSent(
+  pool: Pool,
+  ctx: ActorContext,
+  input: ConfirmBuyerEffectMailSentInput,
+): Promise<ConfirmBuyerEffectMailSentResult> {
+  const effectKey = typeof input.effectKey === 'string' ? input.effectKey.trim() : '';
+  if (!effectKey || effectKey.length > 200) {
+    throw new CrmDomainError(422, 'INVALID_REQUEST', 'effectKey must be a non-empty string up to 200 characters');
+  }
+  const trimmedMsgId = typeof input.providerMessageId === 'string' ? input.providerMessageId.trim() : '';
+  if (trimmedMsgId.length > 255) {
+    throw new CrmDomainError(422, 'INVALID_REQUEST', 'provider_message_id must be at most 255 characters');
+  }
+  const trimmedNote = typeof input.note === 'string' ? input.note.trim() : '';
+  if (trimmedNote.length > 1000) {
+    throw new CrmDomainError(422, 'INVALID_REQUEST', 'note must be at most 1000 characters');
+  }
+  const actorToken =
+    (input.actorId || ctx.actorId || 'operator')
+      .trim()
+      .replace(/[^A-Za-z0-9._-]/g, '_')
+      .slice(0, 64) || 'operator';
+
+  return withOrgTx(pool, ctx.orgId, async (client) => {
+    const lockRes = await client.query<Record<string, unknown>>(
+      `SELECT *,
+              (lease_id IS NOT NULL AND next_attempt_at IS NOT NULL AND next_attempt_at > now()) AS is_in_flight
+       FROM public.crm_buyer_effect_outbox
+       WHERE org_id = $1 AND effect_key = $2
+       FOR UPDATE`,
+      [ctx.orgId, effectKey],
+    );
+    const existing = lockRes.rows[0];
+    if (!existing) {
+      throw new CrmDomainError(404, 'BUYER_EFFECT_NOT_FOUND', `Buyer effect '${effectKey}' not found`);
+    }
+
+    const normalizedExisting = normalizeBuyerEffectRow(existing);
+    if (normalizedExisting.status === 'completed') {
+      return { alreadyCompleted: true, item: normalizedExisting };
+    }
+    if (existing.is_in_flight === true) {
+      throw new CrmDomainError(
+        409,
+        'BUYER_EFFECT_IN_FLIGHT',
+        `Buyer effect '${effectKey}' is currently leased by an active worker attempt`,
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const effectiveMessageId = trimmedMsgId || `manual_confirmed:${actorToken}:${Date.now()}`.slice(0, 255);
+    const receiptPatch: BuyerEffectStepReceipts = {
+      mail_sent: {
+        completed_at: nowIso,
+        provider: 'manual_confirmed',
+        message_id: effectiveMessageId,
+        confirmed_by: input.actorId || ctx.actorId,
+        ...(trimmedNote ? { note: trimmedNote } : {}),
+      },
+    };
+
+    const updRes = await client.query<Record<string, unknown>>(
+      `UPDATE public.crm_buyer_effect_outbox
+       SET status = 'retrying',
+           lease_id = NULL,
+           next_attempt_at = now(),
+           last_error = NULL,
+           step_receipts_json = step_receipts_json || $3::jsonb,
+           payload_json = payload_json - 'delivery_uncertain' - 'delivery_uncertain_step' - 'delivery_uncertain_provider' - 'delivery_uncertain_at',
+           updated_at = now()
+       WHERE org_id = $1 AND effect_key = $2
+       RETURNING *`,
+      [ctx.orgId, effectKey, JSON.stringify(receiptPatch)],
+    );
+    const updated = normalizeBuyerEffectRow(updRes.rows[0]!);
+
+    await client.query(
+      `INSERT INTO public.crm_audit_events
+         (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+       VALUES ($1, 'buyer_effect_outbox', $2::uuid, 'buyer_effect.confirmed_sent', $3, $4, $5, $6::jsonb)`,
+      [
+        ctx.orgId,
+        extractAuditRecordUuidFromBuyerEffect(updated),
+        sanitizeAuditSourceKind(ctx.sourceKind),
+        sanitizeAuditActorKind(ctx.actorKind),
+        input.actorId || ctx.actorId,
+        JSON.stringify({
+          effect_key: effectKey,
+          kind: updated.kind,
+          previous_status: normalizedExisting.status,
+          provider_message_id: effectiveMessageId,
+          note: trimmedNote || null,
         }),
       ],
     );

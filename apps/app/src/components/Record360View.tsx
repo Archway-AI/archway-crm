@@ -12,6 +12,13 @@ import { RecordPanel } from './RecordPanel';
 import { NewRecord, RememberRecord } from './TitleTools';
 import { Changes, RecordHistory } from './RecordEvents';
 import { emailFailure, unconfirmedEmail } from '@/lib/delivery';
+import {
+  buildComposeEmailHeaders,
+  createDraftIdempotencyState,
+  resolveDraftIdempotencyKey,
+  rotateDraftIdempotencyState,
+  type DraftIdempotencyState,
+} from '@/lib/composer-idempotency';
 import { PageActions } from '@archwayai/ui/frame';
 import { Badge, Button, Checkbox, DataTable, SidePanel, Tabs, TabsList, TabsTrigger } from '@archwayai/ui/ui';
 
@@ -264,7 +271,13 @@ export function Record360View({
   const [emailTemplates, setEmailTemplates] = useState<Array<{slug:string; name:string; subject_template:string; body_template:string}>>([]);
   const [emailTemplate, setEmailTemplate] = useState('');
   const [emailTemplatesUnavailable, setEmailTemplatesUnavailable] = useState(false);
-  const [retainedEmail, setRetainedEmail] = useState<{to_email:string; subject:string; text:string} | null>(null);
+  const [retainedEmail, setRetainedEmail] = useState<{
+    to_email: string;
+    subject: string;
+    text: string;
+    idempotencyKey: string;
+  } | null>(null);
+  const emailDraftIdemRef = useRef<DraftIdempotencyState>(createDraftIdempotencyState('rec360'));
   const unresolvedEmailFields = extractTemplateVariables(`${emailSubject}\n${emailBody}`);
   const uploadPicker = useRef<HTMLInputElement>(null);
   const [fileOpen, setFileOpen] = useState(false);
@@ -535,14 +548,29 @@ export function Record360View({
     e?.preventDefault();
     if (busy || unresolvedEmailFields.length || (e && retainedEmail)) return;
     if (!emailTo.trim() || !emailSubject.trim() || !emailBody.trim()) return;
-    const submission = retainedEmail ?? {to_email:emailTo.trim(), subject:emailSubject.trim(), text:emailBody.trim()};
+    const payload = retainedEmail
+      ? {
+          to_email: retainedEmail.to_email,
+          subject: retainedEmail.subject,
+          text: retainedEmail.text,
+        }
+      : { to_email: emailTo.trim(), subject: emailSubject.trim(), text: emailBody.trim() };
+    let idempotencyKey: string;
+    if (retainedEmail) {
+      idempotencyKey = retainedEmail.idempotencyKey;
+    } else {
+      const resolved = resolveDraftIdempotencyKey(emailDraftIdemRef.current, payload, 'rec360');
+      emailDraftIdemRef.current = resolved.nextState;
+      idempotencyKey = resolved.key;
+    }
+    const submissionWithKey = { ...payload, idempotencyKey };
     setBusy(true);
     setEmailNotice(null);
     try {
       const res = await fetch(`/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(recordId)}/compose-email`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(submission),
+        headers: buildComposeEmailHeaders(idempotencyKey),
+        body: JSON.stringify(payload),
       });
       const json = (await res.json()) as {
         ok?: boolean;
@@ -555,7 +583,7 @@ export function Record360View({
       };
       const failure = emailFailure(res, json);
       if (failure) {
-        if (failure === unconfirmedEmail) setRetainedEmail(submission);
+        if (failure === unconfirmedEmail) setRetainedEmail(submissionWithKey);
         setEmailNotice(failure);
         return;
       }
@@ -580,9 +608,10 @@ export function Record360View({
       setEmailBody('');
       setEmailTemplate('');
       setRetainedEmail(null);
+      emailDraftIdemRef.current = rotateDraftIdempotencyState('rec360');
       setShowComposer(false);
     } catch {
-      setRetainedEmail(submission);
+      setRetainedEmail(submissionWithKey);
       setEmailNotice(unconfirmedEmail);
     } finally {
       setBusy(false);
@@ -2338,7 +2367,12 @@ export function Record360View({
         blocked={Boolean(retainedEmail) || unresolvedEmailFields.length > 0}
         onSubmit={handleSendInlineEmail} onClose={() => {
           setShowComposer(false);
-          if (!retainedEmail) {setEmailBody(''); setEmailSubject(''); setEmailTemplate('');}
+          if (!retainedEmail) {
+            setEmailBody('');
+            setEmailSubject('');
+            setEmailTemplate('');
+            emailDraftIdemRef.current = rotateDraftIdempotencyState('rec360');
+          }
         }}>
         {initialContext.source === 'preview' && <p>Sample data. No email will be sent.</p>}
         {emailTemplatesUnavailable && <p role="status">Templates could not load. You can still write your email.</p>}

@@ -1,6 +1,7 @@
 import type { Hono } from 'hono';
 import type { Pool } from 'pg';
 import {
+  confirmBuyerEffectMailSent,
   CrmDomainError,
   getDeliveryHealthSnapshot,
   requeueBuyerEffectForImmediateRetry,
@@ -177,6 +178,85 @@ export function registerOpsHealthRoutes(
     }
 
     const fresh = (await deps.buyerEffectOutbox.getByKey(actor.orgId, effectKey).catch(() => null)) ?? requeued.item;
+    return c.json({
+      ok: true,
+      already_completed: false,
+      item: fresh,
+      drained,
+    });
+  });
+
+  app.post('/v1/ops/delivery-health/buyer-outbox/:effectKey/confirm-sent', async (c) => {
+    const actor = c.get('actor');
+    assertOpsAdminPrivilege(actor, 'perform delivery health recovery actions');
+
+    const effectKey = c.req.param('effectKey').trim();
+    if (!effectKey) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'effectKey is required');
+    }
+
+    let body: Record<string, unknown> = {};
+    const rawText = await c.req.text().catch(() => '');
+    if (rawText.trim()) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        throw new CrmDomainError(400, 'INVALID_JSON', 'Malformed JSON body');
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new CrmDomainError(422, 'INVALID_REQUEST', 'Request body must be a JSON object');
+      }
+      body = parsed as Record<string, unknown>;
+    }
+    if (
+      body.provider_message_id !== undefined &&
+      body.provider_message_id !== null &&
+      typeof body.provider_message_id !== 'string'
+    ) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'provider_message_id must be a string');
+    }
+    if (body.note !== undefined && body.note !== null && typeof body.note !== 'string') {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'note must be a string');
+    }
+
+    const confirmed = await confirmBuyerEffectMailSent(deps.pool, actor, {
+      effectKey,
+      actorId: actor.actorId,
+      providerMessageId: typeof body.provider_message_id === 'string' ? body.provider_message_id : undefined,
+      note: typeof body.note === 'string' ? body.note : undefined,
+    });
+
+    if (confirmed.alreadyCompleted) {
+      return c.json({
+        ok: true,
+        already_completed: true,
+        item: confirmed.item,
+        drained: null,
+      });
+    }
+
+    let drained: BuyerEffectDrainResult | null = null;
+    try {
+      drained = await deps.drainBuyerEffectOutbox(actor.orgId);
+      if (
+        deps.dispatchBuyerEffectByKey &&
+        !drained.results.some((r) => r.effectKey === effectKey)
+      ) {
+        const direct = await deps.dispatchBuyerEffectByKey(actor.orgId, effectKey);
+        drained = {
+          claimed: drained.claimed + 1,
+          completed: drained.completed + (direct.status === 'completed' ? 1 : 0),
+          retrying: drained.retrying + (direct.status === 'retrying' ? 1 : 0),
+          deadLettered: drained.deadLettered + (direct.status === 'dead_letter' ? 1 : 0),
+          results: [...drained.results, direct],
+        };
+      }
+    } catch {
+      drained = null;
+    }
+
+    const fresh = (await deps.buyerEffectOutbox.getByKey(actor.orgId, effectKey).catch(() => null)) ?? confirmed.item;
     return c.json({
       ok: true,
       already_completed: false,

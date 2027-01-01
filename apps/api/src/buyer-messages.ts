@@ -53,7 +53,21 @@ export function applicationMessage(config: Record<string, unknown>, company: str
   };
 }
 
-export function bookingMessage(guest: string, minutes: number, start: string, timezone: string, link?: string | null) {
+export interface BookingCalendarLinkDetails {
+  meetingJoinUrl?: string | null;
+  calendarEventUrl?: string | null;
+  conferenceStatus?: 'ready' | 'pending' | 'unavailable';
+  meetingLink?: string | null;
+  htmlLink?: string | null;
+}
+
+export function bookingMessage(
+  guest: string,
+  minutes: number,
+  start: string,
+  timezone: string,
+  linkOrCalendar?: string | null | BookingCalendarLinkDetails,
+) {
   const when = (timeZone: string) => new Intl.DateTimeFormat('en-US', {
     timeZone, weekday:'long', day:'numeric', month:'short', year:'numeric', hour:'numeric', minute:'2-digit', timeZoneName:'short',
   }).format(new Date(start));
@@ -66,8 +80,45 @@ export function bookingMessage(guest: string, minutes: number, start: string, ti
       date = `${day} at ${time} UK time (${instant.toLocaleDateString('en-GB', {timeZone:timezone, year:'numeric'})})`;
     } else date = when(timezone);
   } catch { date = when('UTC'); }
+
+  const subject = `Meeting Confirmed (${minutes} min)`;
+  const baseIntro = `Hi ${guest}, your meeting is confirmed for ${date}.`;
+
+  if (typeof linkOrCalendar === 'string' || linkOrCalendar === null || linkOrCalendar === undefined) {
+    return {
+      subject,
+      ...linkedMessage(baseIntro, 'Join link', linkOrCalendar),
+    };
+  }
+
+  const meetingJoinUrl =
+    (typeof linkOrCalendar.meetingJoinUrl === 'string' && linkOrCalendar.meetingJoinUrl.trim()) ||
+    (typeof linkOrCalendar.meetingLink === 'string' && linkOrCalendar.meetingLink.trim()) ||
+    null;
+  const calendarEventUrl =
+    (typeof linkOrCalendar.calendarEventUrl === 'string' && linkOrCalendar.calendarEventUrl.trim()) ||
+    (typeof linkOrCalendar.htmlLink === 'string' && linkOrCalendar.htmlLink.trim()) ||
+    null;
+  const conferenceStatus =
+    linkOrCalendar.conferenceStatus ?? (meetingJoinUrl ? 'ready' : 'unavailable');
+
+  if (meetingJoinUrl) {
+    return {
+      subject,
+      ...linkedMessage(baseIntro, 'Join link', meetingJoinUrl),
+    };
+  }
+
+  if (conferenceStatus === 'pending') {
+    const pendingIntro = `${baseIntro} Your video join link is still being provisioned and will appear on the calendar invitation once ready.`;
+    return {
+      subject,
+      ...linkedMessage(pendingIntro, 'Calendar event', calendarEventUrl),
+    };
+  }
+
   return {
-    subject: `Meeting Confirmed (${minutes} min)`,
-    ...linkedMessage(`Hi ${guest}, your meeting is confirmed for ${date}.`, 'Join link', link),
+    subject,
+    ...linkedMessage(baseIntro, 'Calendar event', calendarEventUrl),
   };
 }
