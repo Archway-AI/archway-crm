@@ -640,6 +640,25 @@ describe('OpenAPI 3.1 route coverage, typed $ref schemas, and gzipped byte budge
       schemas.DeliveryHealthEnvelope.properties.cadence_dispatches.items.properties.status.enum,
       ['awaiting_receipt', 'unknown_outcome', 'acknowledged_unadvanced'],
     );
+
+    // 20. R5 4.4: Pipeline & stage deletion query params, RecordQueryCursor, and optional().nullable() parity
+    assert.deepEqual(
+      spec.paths['/v1/pipelines/{slug}'].delete.parameters.filter((p) => p.in === 'query').map((p) => p.name).sort(),
+      ['dry_run', 'migrate_to_pipeline_slug', 'migrate_to_stage_slug', 'mode'],
+    );
+    assert.deepEqual(
+      spec.paths['/v1/pipelines/{slug}/stages/{stageSlug}'].delete.parameters
+        .filter((p) => p.in === 'query')
+        .map((p) => p.name)
+        .sort(),
+      ['dry_run', 'migrate_to_stage_slug'],
+    );
+    assert.equal(schemas.RecordQueryRequest.properties.limit.maximum, 200);
+    assert.deepEqual(schemas.ListEnvelope.properties.nextCursor, {
+      anyOf: [{ $ref: '#/components/schemas/RecordQueryCursor' }, { type: 'null' }],
+    });
+    assert.deepEqual(schemas.DealOutcomeReturnStrokeRequest.required, ['deal_outcome']);
+    assert.deepEqual(schemas.SlackConnectionUpsertRequest.required, undefined);
   });
 });
 

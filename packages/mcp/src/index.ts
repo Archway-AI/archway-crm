@@ -10,6 +10,7 @@ import {
   createPortalTokenRequestSchema,
   createQuoteRequestSchema,
   createTaskRequestSchema,
+  customAnalyticsQuerySchema,
   enrollCadenceRequestSchema,
   enrichRecordRequestSchema,
   extractTemplateVariables,
@@ -42,7 +43,7 @@ import {
   type HybridSearchObjectSlug,
   type SimulationInput,
 } from '@archwayai/crm-db';
-import { initKernel, type FilterNode, type SortSpec } from '@archwayai/crm-kernel-wasm';
+import { initKernel, type CursorSpec, type FilterNode, type SortSpec } from '@archwayai/crm-kernel-wasm';
 import {
   buildQuoteProposalEmail,
   buildSignedRecordReplyTo,
@@ -55,6 +56,7 @@ import {
   buildWarrantBinding,
   type ActionLedgerPort,
 } from './ledger.js';
+import { zodToJsonSchema, zodToMcpInputSchema } from './schema.js';
 
 export * from './ledger.js';
 export * from './local-ledger.js';
@@ -77,14 +79,39 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
   // =========================================================================
   {
     name: 'crm_query_records',
-    description: 'Query standard or custom CRM objects using a validated crm-kernel Filter AST (zero raw SQL). Supports compact=true or fields=[...] to minimize context tokens.',
+    description: 'Query standard or custom CRM objects using a validated crm-kernel Filter AST (zero raw SQL). Supports keyset cursor pagination (pass prior nextCursor as cursor) and compact=true or fields=[...] to minimize context tokens.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: {
       type: 'object',
       properties: {
         object: { type: 'string' },
-        filter: { type: 'object' },
-        sort: { type: 'object' },
+        filter: { type: ['object', 'null'] },
+        sort: {
+          type: ['object', 'null'],
+          properties: {
+            field: { type: 'string' },
+            dir: { type: 'string', enum: ['asc', 'desc'] },
+          },
+          required: ['field', 'dir'],
+          additionalProperties: false,
+        },
+        cursor: {
+          type: ['object', 'null'],
+          description: 'Keyset pagination cursor returned as nextCursor by a previous page ({ sort_value, record_id }).',
+          properties: {
+            sort_value: {
+              type: ['string', 'number', 'boolean', 'null'],
+              description: 'Active sort field value of the last row on the previous page (or null for NULLS LAST rows).',
+            },
+            record_id: {
+              type: 'string',
+              format: 'uuid',
+              description: 'UUID of the last row on the previous page (tie-breaker).',
+            },
+          },
+          required: ['sort_value', 'record_id'],
+          additionalProperties: false,
+        },
         limit: { type: 'integer', minimum: 1, maximum: 200 },
         compact: { type: 'boolean' },
         fields: { type: 'array', items: { type: 'string' } },
@@ -100,7 +127,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         object: { type: 'string' },
-        id: { type: 'string' },
+        id: { type: 'string', format: 'uuid' },
       },
       required: ['object', 'id'],
     },
@@ -113,7 +140,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         object: { type: 'string' },
-        id: { type: 'string' },
+        id: { type: 'string', format: 'uuid' },
         field: { type: 'string' },
       },
       required: ['object', 'id'],
@@ -161,7 +188,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         object: { type: 'string' },
-        id: { type: 'string' },
+        id: { type: 'string', format: 'uuid' },
       },
       required: ['object', 'id'],
     },
@@ -187,7 +214,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         object: { type: 'string' },
-        id: { type: 'string' },
+        id: { type: 'string', format: 'uuid' },
       },
       required: ['object', 'id'],
     },
@@ -196,38 +223,13 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_hybrid_search',
     description: 'Run tenant-isolated hybrid Full-Text + Trigram + Semantic RRF search across deals, companies, people, activities/transcripts, and quotes.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string' },
-        object_slugs: {
-          type: 'array',
-          items: { type: 'string', enum: ['deal', 'company', 'person', 'activity', 'quote', 'memory'] },
-        },
-        limit: { type: 'integer', minimum: 1, maximum: 50 },
-      },
-      required: ['query'],
-    },
+    inputSchema: zodToMcpInputSchema(hybridSearchRequestSchema),
   },
   {
     name: 'crm_simulate_action',
     description: 'Zero-write Agent Simulation & Dry-Run Sandbox: previews Stage-Gate Blueprint violations, integer-cents forecast deltas, merge blast radius, Action Ledger dry-run policy verdict, and RFC 8785 simulation_digest.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        kind: { type: 'string', enum: ['stage_move', 'quote_issue', 'merge'] },
-        deal_id: { type: 'string' },
-        target_stage: { type: 'string' },
-        patch: { type: 'object' },
-        quote_id: { type: 'string' },
-        recipient_email: { type: 'string' },
-        object_slug: { type: 'string' },
-        winner_id: { type: 'string' },
-        loser_id: { type: 'string' },
-      },
-      required: ['kind'],
-    },
+    inputSchema: zodToMcpInputSchema(simulateActionRequestSchema),
   },
   {
     name: 'crm_get_forecast',
@@ -237,7 +239,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         quarter: { type: 'string', description: 'Fiscal quarter such as 2026-Q4' },
-        currency: { type: 'string', description: '3-letter base currency code (default USD)' },
+        currency: { type: 'string', pattern: '^[A-Z]{3}$', description: '3-letter base currency code (default USD)' },
       },
     },
   },
@@ -249,7 +251,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         object_slug: { type: 'string' },
-        record_id: { type: 'string' },
+        record_id: { type: 'string', format: 'uuid' },
         category: {
           type: 'string',
           enum: ['objection', 'concession', 'competitor', 'commitment', 'stakeholder_preference', 'enrichment'],
@@ -261,26 +263,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_price_quote_preview',
     description: 'Compute deterministic integer-cents CPQ quote pricing using org product catalog, price books, volume tiers, and BigInt FX conversion (zero writes).',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        price_book_slug: { type: 'string' },
-        target_currency: { type: 'string' },
-        items: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              sku: { type: 'string' },
-              quantity: { type: 'integer', minimum: 1 },
-              extra_discount_bps: { type: 'integer', minimum: 0, maximum: 9000 },
-            },
-            required: ['sku', 'quantity'],
-          },
-        },
-      },
-      required: ['items'],
-    },
+    inputSchema: zodToMcpInputSchema(priceQuotePreviewSchema),
   },
   {
     name: 'crm_list_playbooks',
@@ -389,31 +372,52 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['list', 'upsert', 'render', 'delete'] },
-        category: { type: 'string', enum: ['follow_up', 'quote_send', 'intro', 'renewal', 'onboarding', 'other'] },
-        slug: { type: 'string' },
-        name: { type: 'string' },
-        subject_template: { type: 'string' },
-        body_template: { type: 'string' },
+        ...(zodToJsonSchema(upsertEmailTemplateSchema).properties as Record<string, unknown>),
         variables: { type: 'object', description: 'Key-value merge map when action=render' },
       },
       required: ['action'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'list' },
+            category: { type: 'string', enum: ['follow_up', 'quote_send', 'intro', 'renewal', 'onboarding', 'other'] },
+          },
+          required: ['action'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'upsert' },
+            ...(zodToJsonSchema(upsertEmailTemplateSchema).properties as Record<string, unknown>),
+          },
+          required: ['action', ...(zodToJsonSchema(upsertEmailTemplateSchema).required as string[])],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'render' },
+            slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
+            variables: { type: 'object' },
+          },
+          required: ['action', 'slug'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'delete' },
+            slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
+          },
+          required: ['action', 'slug'],
+        },
+      ],
     },
   },
   {
     name: 'crm_run_custom_analytics',
-    description: 'Execute a bounded, zero-raw-SQL crm-kernel aggregate query (count, sum_amount_cents, avg_amount_cents, sum_arr_cents) grouped by standard or custom fields under FORCE RLS and RBAC hidden-field checks.',
+    description: 'Execute a bounded, zero-raw-SQL crm-kernel aggregate query (count, sum_amount_cents, avg_amount_cents, sum_arr_cents, win_rate) grouped by standard, joined, or custom fields under FORCE RLS and RBAC hidden-field checks.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object_slug: { type: 'string' },
-        metric: { type: 'string', enum: ['count', 'sum_amount_cents', 'avg_amount_cents', 'sum_arr_cents'] },
-        group_by: { type: 'string' },
-        filter_json: { type: 'object' },
-        limit: { type: 'integer', minimum: 1, maximum: 200 },
-      },
-      required: ['object_slug', 'metric'],
-    },
+    inputSchema: zodToMcpInputSchema(customAnalyticsQuerySchema),
   },
   {
     name: 'crm_list_rbac_policies',
@@ -435,7 +439,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         object_slug: { type: 'string' },
-        record_id: { type: 'string' },
+        record_id: { type: 'string', format: 'uuid' },
       },
       required: ['object_slug', 'record_id'],
     },
@@ -448,13 +452,103 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['list_milestones', 'upsert_milestone', 'add_comment', 'set_signers'] },
-        deal_id: { type: 'string' },
-        quote_id: { type: 'string' },
-        milestone: { type: 'object' },
-        body_text: { type: 'string' },
-        signers: { type: 'array', items: { type: 'object' } },
+        deal_id: { type: 'string', format: 'uuid' },
+        quote_id: { type: 'string', format: 'uuid' },
+        milestone: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+            title: { type: 'string', minLength: 1, maxLength: 240 },
+            owner_side: { type: 'string', enum: ['buyer', 'seller', 'joint'] },
+            owner_name: { type: ['string', 'null'], maxLength: 160 },
+            due_date: { type: ['string', 'null'], format: 'date' },
+            status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked'] },
+            position: { type: 'integer', minimum: 0 },
+          },
+          required: ['title'],
+        },
+        author_name: { type: 'string', maxLength: 160 },
+        body_text: { type: 'string', minLength: 1, maxLength: 5000 },
+        signers: {
+          type: 'array',
+          maxItems: 20,
+          items: {
+            type: 'object',
+            properties: {
+              signer_role: { type: 'string', enum: ['business', 'legal', 'finance', 'executive'] },
+              signer_name: { type: 'string', minLength: 1, maxLength: 160 },
+              signer_email: { type: 'string', format: 'email' },
+              signing_order: { type: 'integer', minimum: 1 },
+            },
+            required: ['signer_name', 'signer_email'],
+          },
+        },
       },
       required: ['action'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'list_milestones' },
+            deal_id: { type: 'string', format: 'uuid' },
+          },
+          required: ['action', 'deal_id'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'upsert_milestone' },
+            deal_id: { type: 'string', format: 'uuid' },
+            milestone: {
+              type: 'object',
+              properties: {
+                id: { type: 'string', format: 'uuid' },
+                title: { type: 'string', minLength: 1, maxLength: 240 },
+                owner_side: { type: 'string', enum: ['buyer', 'seller', 'joint'] },
+                owner_name: { type: ['string', 'null'], maxLength: 160 },
+                due_date: { type: ['string', 'null'], format: 'date' },
+                status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked'] },
+                position: { type: 'integer', minimum: 0 },
+              },
+              required: ['title'],
+            },
+          },
+          required: ['action', 'deal_id', 'milestone'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'add_comment' },
+            deal_id: { type: 'string', format: 'uuid' },
+            quote_id: { type: 'string', format: 'uuid' },
+            author_name: { type: 'string', maxLength: 160 },
+            body_text: { type: 'string', minLength: 1, maxLength: 5000 },
+          },
+          required: ['action', 'deal_id', 'body_text'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'set_signers' },
+            quote_id: { type: 'string', format: 'uuid' },
+            signers: {
+              type: 'array',
+              maxItems: 20,
+              items: {
+                type: 'object',
+                properties: {
+                  signer_role: { type: 'string', enum: ['business', 'legal', 'finance', 'executive'] },
+                  signer_name: { type: 'string', minLength: 1, maxLength: 160 },
+                  signer_email: { type: 'string', format: 'email' },
+                  signing_order: { type: 'integer', minimum: 1 },
+                },
+                required: ['signer_name', 'signer_email'],
+              },
+            },
+          },
+          required: ['action', 'quote_id', 'signers'],
+        },
+      ],
     },
   },
   {
@@ -465,14 +559,44 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         recipe: { type: 'string', enum: ['pricing_objection', 'stale_deal_rescue'] },
-        deal_id: { type: 'string' },
-        buyer_email: { type: 'string' },
-        requested_discount_bps: { type: 'integer' },
-        max_auto_discount_bps: { type: 'integer' },
+        deal_id: { type: 'string', format: 'uuid' },
+        person_id: { type: 'string', format: 'uuid' },
+        buyer_email: { type: 'string', format: 'email' },
+        requested_discount_bps: { type: 'integer', minimum: 0, maximum: 10000 },
+        requested_net_terms_days: { type: 'integer', minimum: 0, maximum: 365 },
+        max_auto_discount_bps: { type: 'integer', minimum: 0, maximum: 10000 },
         objection_summary: { type: 'string' },
-        days_since_activity: { type: 'integer' },
+        target_currency: { type: 'string', pattern: '^[A-Z]{3}$' },
+        days_since_activity: { type: 'integer', minimum: 0 },
       },
       required: ['recipe', 'deal_id'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            recipe: { type: 'string', const: 'pricing_objection' },
+            deal_id: { type: 'string', format: 'uuid' },
+            person_id: { type: 'string', format: 'uuid' },
+            buyer_email: { type: 'string', format: 'email' },
+            requested_discount_bps: { type: 'integer', minimum: 0, maximum: 10000 },
+            requested_net_terms_days: { type: 'integer', minimum: 0, maximum: 365 },
+            max_auto_discount_bps: { type: 'integer', minimum: 0, maximum: 10000 },
+            objection_summary: { type: 'string' },
+            target_currency: { type: 'string', pattern: '^[A-Z]{3}$' },
+          },
+          required: ['recipe', 'deal_id', 'buyer_email'],
+        },
+        {
+          type: 'object',
+          properties: {
+            recipe: { type: 'string', const: 'stale_deal_rescue' },
+            deal_id: { type: 'string', format: 'uuid' },
+            person_id: { type: 'string', format: 'uuid' },
+            days_since_activity: { type: 'integer', minimum: 0 },
+          },
+          required: ['recipe', 'deal_id'],
+        },
+      ],
     },
   },
   {
@@ -483,8 +607,9 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         provider: { type: 'string', enum: ['granola', 'fireflies', 'zoom', 'google_meet', 'recall_ai'] },
-        deal_id: { type: 'string' },
+        deal_id: { type: 'string', format: 'uuid' },
         deal_title: { type: 'string' },
+        target_stage: { type: 'string' },
         missing_stage_gate_fields: { type: 'array', items: { type: 'string' } },
         payload: { type: 'object' },
       },
@@ -499,50 +624,19 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_claim_record',
     description: 'Claim an exclusive time-bounded lease on a CRM record so concurrent bots (Grok Bot, Hermes, OpenClaw, Eve) never collide on the same deal or buyer.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object_slug: { type: 'string' },
-        record_id: { type: 'string' },
-        purpose: { type: 'string' },
-        ttl_seconds: { type: 'integer', minimum: 30, maximum: 3600 },
-      },
-      required: ['object_slug', 'record_id', 'purpose'],
-    },
+    inputSchema: zodToMcpInputSchema(claimAgentLeaseSchema),
   },
   {
     name: 'crm_release_record',
     description: 'Release an active exclusive record lease when work finishes.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object_slug: { type: 'string' },
-        record_id: { type: 'string' },
-        lease_token: { type: 'string' },
-      },
-      required: ['object_slug', 'record_id'],
-    },
+    inputSchema: zodToMcpInputSchema(releaseAgentLeaseSchema),
   },
   {
     name: 'crm_log_handoff',
     description: 'Record a cross-bot run summary or handoff (emits crm_agent_handoff SSE/webhook event so another agent wakes up with full context).',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        run_kind: { type: 'string', enum: ['tool_call', 'workflow', 'handoff', 'proposal', 'eval'] },
-        status: { type: 'string', enum: ['running', 'completed', 'handoff', 'blocked', 'failed'] },
-        object_slug: { type: 'string' },
-        record_id: { type: 'string' },
-        handoff_to_agent: { type: 'string' },
-        summary: { type: 'string' },
-        input: { type: 'object' },
-        output: { type: 'object' },
-        duration_ms: { type: 'integer', minimum: 0 },
-      },
-      required: ['summary'],
-    },
+    inputSchema: zodToMcpInputSchema(logAgentRunSchema),
   },
   {
     name: 'crm_manage_list_entry',
@@ -552,7 +646,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         list_slug: { type: 'string' },
-        record_id: { type: 'string' },
+        record_id: { type: 'string', format: 'uuid' },
         action: { type: 'string', enum: ['upsert', 'remove'] },
         entry_values: { type: 'object' },
       },
@@ -563,17 +657,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_enroll_cadence',
     description: 'Enroll a Contact or Deal into a rep follow-up cadence (automatically stops on reply, opt-out, or deal close).',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        cadence_slug: { type: 'string' },
-        person_id: { type: 'string' },
-        deal_id: { type: 'string' },
-        mailbox_id: { type: 'string' },
-        steps: { type: 'array' },
-      },
-      required: ['cadence_slug', 'person_id'],
-    },
+    inputSchema: zodToMcpInputSchema(enrollCadenceRequestSchema),
   },
   {
     name: 'crm_manage_documents',
@@ -584,13 +668,36 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       properties: {
         action: { type: 'string', enum: ['list', 'attach'] },
         object_slug: { type: 'string' },
-        record_id: { type: 'string' },
-        title: { type: 'string' },
-        doc_kind: { type: 'string', enum: ['w9', 'msa', 'soc2', 'proposal_pdf', 'order_form', 'other'] },
-        storage_ref: { type: 'string' },
-        share_with_buyer_portal: { type: 'boolean' },
+        record_id: { type: 'string', format: 'uuid' },
+        ...(zodToJsonSchema(createDealDocumentSchema).properties as Record<string, unknown>),
       },
       required: ['action', 'object_slug', 'record_id'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'list' },
+            object_slug: { type: 'string' },
+            record_id: { type: 'string', format: 'uuid' },
+          },
+          required: ['action', 'object_slug', 'record_id'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'attach' },
+            object_slug: { type: 'string' },
+            record_id: { type: 'string', format: 'uuid' },
+            ...(zodToJsonSchema(createDealDocumentSchema).properties as Record<string, unknown>),
+          },
+          required: [
+            'action',
+            'object_slug',
+            'record_id',
+            ...(zodToJsonSchema(createDealDocumentSchema).required as string[]),
+          ],
+        },
+      ],
     },
   },
   {
@@ -614,7 +721,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         object: { type: 'string' },
-        id: { type: 'string' },
+        id: { type: 'string', format: 'uuid' },
         patch: { type: 'object' },
       },
       required: ['object', 'id', 'patch'],
@@ -624,110 +731,42 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_queue_proposal',
     description: 'Queue a structured human-review proposal card directly into the operator /today inbox (allowed even in shadow_mode; performs zero CRM record mutations).',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        kind: {
-          type: 'string',
-          enum: ['reply_response', 'quote_revision', 'stage_move', 'buying_committee_add', 'opt_out_compliance', 'portal_link_send'],
-        },
-        intent: { type: 'string' },
-        risk: { type: 'string', enum: ['low', 'standard', 'high'] },
-        confidence_bps: { type: 'integer', minimum: 0, maximum: 10000 },
-        object_slug: { type: 'string' },
-        record_id: { type: 'string' },
-        deal_id: { type: 'string' },
-        person_id: { type: 'string' },
-        headline: { type: 'string' },
-        rationale: { type: 'string' },
-        draft_reply_subject: { type: 'string' },
-        draft_reply_text: { type: 'string' },
-        payload: { type: 'object' },
-      },
-      required: ['kind', 'object_slug', 'record_id', 'headline', 'rationale'],
-    },
+    inputSchema: zodToMcpInputSchema(queueAgentProposalRequestSchema),
   },
   {
     name: 'crm_composite',
     description: 'Execute up to 25 dependent create/upsert/update/link operations atomically in one Postgres transaction with @refId references.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        rollbackOnFail: { type: 'boolean' },
-        operations: { type: 'array' },
-      },
-      required: ['operations'],
-    },
+    inputSchema: zodToMcpInputSchema(compositeRequestSchema),
   },
   {
     name: 'crm_create_task',
     description: 'Create an audited follow-up task optionally linked to a Company, Person, Deal, or custom record.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        title: { type: 'string' },
-        object_slug: { type: 'string' },
-        record_id: { type: 'string' },
-        priority: { type: 'string', enum: ['low', 'normal', 'high', 'urgent'] },
-        assignee_id: { type: 'string' },
-        due_at: { type: 'string' },
-      },
-      required: ['title'],
-    },
+    inputSchema: zodToMcpInputSchema(createTaskRequestSchema),
   },
   {
     name: 'crm_log_activity',
     description: 'Log a call, meeting, note, or email activity onto a record timeline (updating last_contacted_at on people).',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object_slug: { type: 'string' },
-        record_id: { type: 'string' },
-        kind: { type: 'string', enum: ['note', 'call', 'meeting', 'email', 'task_done'] },
-        summary: { type: 'string' },
-        body_text: { type: 'string' },
-        visibility_level: { type: 'string', enum: ['workspace', 'metadata_only', 'private'] },
-      },
-      required: ['object_slug', 'record_id', 'kind', 'summary'],
-    },
+    inputSchema: zodToMcpInputSchema(createActivityRequestSchema),
   },
   {
     name: 'crm_create_link',
     description: 'Create or update a labeled record association (e.g., Buying Committee champion, economic_buyer, blocker).',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        relation_slug: { type: 'string' },
-        source_object_slug: { type: 'string' },
-        source_record_id: { type: 'string' },
-        target_object_slug: { type: 'string' },
-        target_record_id: { type: 'string' },
-        role: { type: 'string' },
-        metadata: { type: 'object' },
-      },
-      required: ['relation_slug', 'source_object_slug', 'source_record_id', 'target_object_slug', 'target_record_id'],
-    },
+    inputSchema: zodToMcpInputSchema(createLinkRequestSchema),
   },
   {
     name: 'crm_create_quote',
     description: 'Draft a versioned B2B quote with integer-cents line items on a deal (surfaces as a Decision Card on /today for human/Action Ledger approval before sending).',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        deal_id: { type: 'string' },
-        title: { type: 'string' },
-        currency: { type: 'string' },
-        recipient_email: { type: 'string' },
-        expires_at: { type: 'string' },
-        line_items: { type: 'array' },
+    inputSchema: zodToMcpInputSchema(createQuoteRequestSchema, {
+      extraProperties: {
+        deal_id: { type: 'string', format: 'uuid', description: 'UUID of the deal this quote belongs to.' },
       },
-      required: ['deal_id', 'title', 'line_items'],
-    },
+      extraRequired: ['deal_id'],
+    }),
   },
   {
     name: 'crm_mint_portal_link',
@@ -737,14 +776,35 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['mint', 'list', 'revoke'], description: 'Default: mint' },
-        portal_id: { type: 'string', description: 'Required when action=revoke' },
-        kind: { type: 'string', enum: ['quote_room', 'lead_form', 'booking_link'] },
-        slug: { type: 'string' },
-        target_object_slug: { type: 'string' },
-        target_record_id: { type: 'string' },
-        expires_in_hours: { type: 'integer', minimum: 1, maximum: 8760 },
-        config: { type: 'object', description: 'Optional form customization (preset, title, eyebrow, description, submit_label, pipeline_slug, round_robin_pool, redirect_url, allowed_origins)' },
+        portal_id: { type: 'string', format: 'uuid', description: 'Required when action=revoke' },
+        ...(zodToJsonSchema(createPortalTokenRequestSchema).properties as Record<string, unknown>),
       },
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'mint' },
+            ...(zodToJsonSchema(createPortalTokenRequestSchema).properties as Record<string, unknown>),
+          },
+          required: ['kind'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'list' },
+            kind: { type: 'string', enum: ['quote_room', 'lead_form', 'booking_link'] },
+          },
+          required: ['action'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'revoke' },
+            portal_id: { type: 'string', format: 'uuid' },
+          },
+          required: ['action', 'portal_id'],
+        },
+      ],
     },
   },
 
@@ -752,54 +812,25 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     name: 'crm_classify_reply_intent',
     description: 'Classify an inbound buyer reply into intent (ready_to_sign, pricing_objection, procurement_handoff, timeline_delay, unsubscribe_optout, general_question), immediately enforce opt-out compliance, or queue a governed Decision Card proposal onto /today.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        from_email: { type: 'string' },
-        subject: { type: 'string' },
-        body_text: { type: 'string' },
-        deal_id: { type: 'string' },
-        person_id: { type: 'string' },
-      },
-      required: ['from_email', 'body_text'],
-    },
+    inputSchema: zodToMcpInputSchema(classifyReplyRequestSchema),
   },
   {
     name: 'crm_add_deal_memory',
     description: 'Persist an institutional account or deal memory (objection, concession, competitor, commitment, stakeholder preference, or enrichment) for future briefs and search.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object_slug: { type: 'string' },
-        record_id: { type: 'string' },
-        category: {
-          type: 'string',
-          enum: ['objection', 'concession', 'competitor', 'commitment', 'stakeholder_preference', 'enrichment'],
-        },
-        summary: { type: 'string' },
-        details: { type: 'object' },
-        confidence_bps: { type: 'integer', minimum: 0, maximum: 10000 },
-      },
-      required: ['object_slug', 'record_id', 'category', 'summary'],
-    },
+    inputSchema: zodToMcpInputSchema(createAccountMemorySchema),
   },
   {
     name: 'crm_enrich_record',
     description: 'Run waterfall domain + AI firmographic enrichment on a Company or Person, updating missing fields and logging an enrichment memory.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        object_slug: { type: 'string' },
-        record_id: { type: 'string' },
-        domain: { type: 'string' },
-        email: { type: 'string' },
-        apply_fields: { type: 'boolean' },
-        overwrite: { type: 'boolean' },
+    inputSchema: zodToMcpInputSchema(enrichRecordRequestSchema, {
+      extraProperties: {
+        object_slug: { type: 'string', enum: ['company', 'person'] },
+        record_id: { type: 'string', format: 'uuid' },
       },
-      required: ['object_slug', 'record_id'],
-    },
+      extraRequired: ['object_slug', 'record_id'],
+    }),
   },
   {
     name: 'crm_list_notifications',
@@ -821,26 +852,76 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['list', 'upsert', 'delete'] },
-        slug: { type: 'string' },
-        name: { type: 'string' },
-        description: { type: 'string' },
+        slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
+        name: { type: 'string', minLength: 1, maxLength: 160 },
+        description: { type: 'string', maxLength: 1000 },
         status: { type: 'string', enum: ['active', 'paused', 'archived'] },
         steps: {
           type: 'array',
+          minItems: 1,
+          maxItems: 10,
           items: {
             type: 'object',
             properties: {
               delay_days: { type: 'integer', minimum: 0, maximum: 90 },
-              subject: { type: 'string' },
-              body_template: { type: 'string' },
+              subject: { type: 'string', minLength: 1, maxLength: 200 },
+              body_template: { type: 'string', minLength: 1, maxLength: 8000 },
+              subject_b: { type: 'string', maxLength: 200 },
+              body_template_b: { type: 'string', maxLength: 8000 },
             },
             required: ['delay_days', 'subject', 'body_template'],
           },
         },
         stop_on_reply: { type: 'boolean' },
         stop_on_deal_close: { type: 'boolean' },
+        ab_enabled: { type: 'boolean' },
       },
       required: ['action'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: { action: { type: 'string', const: 'list' } },
+          required: ['action'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'delete' },
+            slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
+          },
+          required: ['action', 'slug'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'upsert' },
+            slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' },
+            name: { type: 'string', minLength: 1, maxLength: 160 },
+            description: { type: 'string', maxLength: 1000 },
+            status: { type: 'string', enum: ['active', 'paused', 'archived'] },
+            steps: {
+              type: 'array',
+              minItems: 1,
+              maxItems: 10,
+              items: {
+                type: 'object',
+                properties: {
+                  delay_days: { type: 'integer', minimum: 0, maximum: 90 },
+                  subject: { type: 'string', minLength: 1, maxLength: 200 },
+                  body_template: { type: 'string', minLength: 1, maxLength: 8000 },
+                  subject_b: { type: 'string', maxLength: 200 },
+                  body_template_b: { type: 'string', maxLength: 8000 },
+                },
+                required: ['delay_days', 'subject', 'body_template'],
+              },
+            },
+            stop_on_reply: { type: 'boolean' },
+            stop_on_deal_close: { type: 'boolean' },
+            ab_enabled: { type: 'boolean' },
+          },
+          required: ['action', 'slug', 'name', 'steps'],
+        },
+      ],
     },
   },
   {
@@ -859,7 +940,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        cadence_run_id: { type: 'string' },
+        cadence_run_id: { type: 'string', format: 'uuid' },
         action: { type: 'string', enum: ['pause', 'resume', 'cancel'] },
         reason: { type: 'string' },
       },
@@ -882,10 +963,10 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        question: { type: 'string' },
+        question: { type: 'string', minLength: 1 },
         route_context: { type: 'string' },
         record_object_slug: { type: 'string' },
-        record_id: { type: 'string' },
+        record_id: { type: 'string', format: 'uuid' },
       },
       required: ['question'],
     },
@@ -922,11 +1003,38 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['accept', 'dismiss', 'accept_batch'] },
-        suggestion_id: { type: 'string' },
-        ids: { type: 'array', items: { type: 'string' } },
+        suggestion_id: { type: 'string', format: 'uuid' },
+        ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
         min_confidence: { type: 'number', minimum: 0, maximum: 1 },
       },
       required: ['action'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'accept' },
+            suggestion_id: { type: 'string', format: 'uuid' },
+          },
+          required: ['action', 'suggestion_id'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'dismiss' },
+            suggestion_id: { type: 'string', format: 'uuid' },
+          },
+          required: ['action', 'suggestion_id'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'accept_batch' },
+            ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
+            min_confidence: { type: 'number', minimum: 0, maximum: 1 },
+          },
+          required: ['action'],
+        },
+      ],
     },
   },
   {
@@ -936,11 +1044,11 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        thread_key: { type: 'string' },
+        thread_key: { type: 'string', minLength: 1 },
         status: { type: 'string', enum: ['open', 'snoozed', 'closed'] },
         assignee_actor_id: { type: ['string', 'null'] },
         priority: { type: 'string', enum: ['normal', 'high', 'urgent'] },
-        snoozed_until: { type: ['string', 'null'] },
+        snoozed_until: { type: ['string', 'null'], format: 'date-time' },
         tags: { type: 'array', items: { type: 'string' } },
       },
       required: ['thread_key'],
@@ -953,8 +1061,8 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        thread_key: { type: 'string' },
-        body_text: { type: 'string' },
+        thread_key: { type: 'string', minLength: 1 },
+        body_text: { type: 'string', minLength: 1 },
         author_name: { type: 'string' },
       },
       required: ['thread_key', 'body_text'],
@@ -967,7 +1075,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        thread_key: { type: 'string' },
+        thread_key: { type: 'string', minLength: 1 },
         tone: { type: 'string', enum: ['concise', 'warm', 'executive', 'objection_handle'] },
         instruction: { type: 'string' },
       },
@@ -993,7 +1101,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: {
       type: 'object',
-      properties: { path: { type: 'string' } },
+      properties: { path: { type: 'string', minLength: 1 } },
       required: ['path'],
     },
   },
@@ -1004,10 +1112,10 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string' },
+        path: { type: 'string', minLength: 1 },
         title: { type: 'string' },
         tldr: { type: 'string' },
-        content_markdown: { type: 'string' },
+        content_markdown: { type: 'string', minLength: 1 },
         decline_code: { type: 'string' },
       },
       required: ['path', 'content_markdown'],
@@ -1022,10 +1130,34 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       properties: {
         action: { type: 'string', enum: ['list', 'add', 'delete'] },
         kind: { type: 'string', enum: ['preference', 'follow_up', 'correction', 'context'] },
-        content: { type: 'string' },
-        memory_id: { type: 'string' },
+        content: { type: 'string', minLength: 1 },
+        memory_id: { type: 'string', format: 'uuid' },
       },
       required: ['action'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: { action: { type: 'string', const: 'list' } },
+          required: ['action'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'add' },
+            kind: { type: 'string', enum: ['preference', 'follow_up', 'correction', 'context'] },
+            content: { type: 'string', minLength: 1 },
+          },
+          required: ['action', 'content'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'delete' },
+            memory_id: { type: 'string', format: 'uuid' },
+          },
+          required: ['action', 'memory_id'],
+        },
+      ],
     },
   },
   {
@@ -1043,10 +1175,30 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       properties: {
         action: { type: 'string', enum: ['list', 'restore'] },
         object_slug: { type: 'string' },
-        record_id: { type: 'string' },
+        record_id: { type: 'string', format: 'uuid' },
         limit: { type: 'integer', minimum: 1, maximum: 100 },
       },
       required: ['action'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'list' },
+            object_slug: { type: 'string' },
+            limit: { type: 'integer', minimum: 1, maximum: 100 },
+          },
+          required: ['action'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'restore' },
+            object_slug: { type: 'string' },
+            record_id: { type: 'string', format: 'uuid' },
+          },
+          required: ['action', 'object_slug', 'record_id'],
+        },
+      ],
     },
   },
   {
@@ -1058,9 +1210,32 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       properties: {
         action: { type: 'string', enum: ['get_policy', 'list_exclusions', 'restore_exclusion'] },
         mailbox_key: { type: 'string' },
-        exclusion_id: { type: 'string' },
+        exclusion_id: { type: 'string', format: 'uuid' },
       },
       required: ['action'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'get_policy' },
+            mailbox_key: { type: 'string' },
+          },
+          required: ['action'],
+        },
+        {
+          type: 'object',
+          properties: { action: { type: 'string', const: 'list_exclusions' } },
+          required: ['action'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'restore_exclusion' },
+            exclusion_id: { type: 'string', format: 'uuid' },
+          },
+          required: ['action', 'exclusion_id'],
+        },
+      ],
     },
   },
   {
@@ -1077,6 +1252,32 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
         warrant_token: { type: 'string' },
       },
       required: ['action'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: { action: { type: 'string', const: 'list' } },
+          required: ['action'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'discover' },
+            connector_slug: { type: 'string', minLength: 1 },
+          },
+          required: ['action', 'connector_slug'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'invoke' },
+            connector_slug: { type: 'string', minLength: 1 },
+            tool_name: { type: 'string', minLength: 1 },
+            arguments: { type: 'object' },
+            warrant_token: { type: 'string' },
+          },
+          required: ['action', 'connector_slug', 'tool_name'],
+        },
+      ],
     },
   },
   {
@@ -1088,9 +1289,28 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       properties: {
         action: { type: 'string', enum: ['list', 'evaluate'] },
         object_slug: { type: 'string' },
-        record_id: { type: 'string' },
+        record_id: { type: 'string', format: 'uuid' },
       },
       required: ['action'],
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'list' },
+            object_slug: { type: 'string' },
+          },
+          required: ['action'],
+        },
+        {
+          type: 'object',
+          properties: {
+            action: { type: 'string', const: 'evaluate' },
+            object_slug: { type: 'string' },
+            record_id: { type: 'string', format: 'uuid' },
+          },
+          required: ['action', 'object_slug', 'record_id'],
+        },
+      ],
     },
   },
   {
@@ -1101,8 +1321,8 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         object_slug: { type: 'string' },
-        record_id: { type: 'string' },
-        booking_id: { type: 'string' },
+        record_id: { type: 'string', format: 'uuid' },
+        booking_id: { type: 'string', format: 'uuid' },
         title: { type: 'string' },
       },
       required: ['object_slug', 'record_id'],
@@ -1124,8 +1344,8 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        quote_id: { type: 'string' },
-        recipient_email: { type: 'string' },
+        quote_id: { type: 'string', format: 'uuid' },
+        recipient_email: { type: 'string', format: 'email' },
         warrant_token: { type: 'string' },
       },
       required: ['quote_id', 'recipient_email'],
@@ -1143,7 +1363,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        deal_id: { type: 'string' },
+        deal_id: { type: 'string', format: 'uuid' },
         stage_slug: { type: 'string' },
         patch: { type: 'object' },
         warrant_token: { type: 'string' },
@@ -1164,8 +1384,8 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         object: { type: 'string' },
-        winner_id: { type: 'string' },
-        loser_id: { type: 'string' },
+        winner_id: { type: 'string', format: 'uuid' },
+        loser_id: { type: 'string', format: 'uuid' },
         reason: { type: 'string' },
         warrant_token: { type: 'string' },
       },
@@ -1286,7 +1506,15 @@ export interface CrmMcpRuntime extends CrmMcpV24Runtime, V25PipelineToolRuntime 
   simulateAction?: (ctx: ActorContext, input: SimulationInput) => Promise<unknown>;
   classifyReplyIntent?: (
     ctx: ActorContext,
-    input: { fromEmail: string; subject: string; bodyText: string; dealId?: string; personId?: string },
+    input: {
+      fromEmail: string;
+      subject: string;
+      bodyText: string;
+      dealId?: string;
+      personId?: string;
+      threadId?: string;
+      externalMessageId?: string;
+    },
   ) => Promise<unknown>;
   getForecast?: (ctx: ActorContext, opts?: { quarter?: string; currency?: string }) => Promise<unknown>;
   listMemories?: (
@@ -1774,10 +2002,25 @@ async function dispatchTool(
   // === READ-ONLY TOOLS ===
   if (name === 'crm_query_records') {
     const slug = String(args.object);
+    let cursor: CursorSpec | null = null;
+    if (args.cursor !== undefined && args.cursor !== null) {
+      if (typeof args.cursor !== 'object' || Array.isArray(args.cursor)) {
+        throw new CrmDomainError(422, 'INVALID_CURSOR', 'cursor must be an object with sort_value and record_id');
+      }
+      const rawCursor = args.cursor as Record<string, unknown>;
+      if (!Object.prototype.hasOwnProperty.call(rawCursor, 'sort_value') || typeof rawCursor.record_id !== 'string' || !rawCursor.record_id.trim()) {
+        throw new CrmDomainError(422, 'INVALID_CURSOR', 'cursor must include sort_value and non-empty string record_id');
+      }
+      cursor = {
+        sort_value: rawCursor.sort_value,
+        record_id: rawCursor.record_id,
+      };
+    }
     const out = await runtime.repo.queryRecords(ctx, slug, {
       filter: (args.filter as FilterNode | undefined) ?? null,
       sort: (args.sort as SortSpec | undefined) ?? null,
-      limit: args.limit ? Number(args.limit) : 50,
+      cursor,
+      limit: args.limit !== undefined ? Number(args.limit) : 50,
     });
     const requested = Array.isArray(args.fields)
       ? (args.fields as unknown[]).filter((f): f is string => typeof f === 'string' && f.length > 0)
@@ -2018,6 +2261,8 @@ async function dispatchTool(
       bodyText: parsed.body_text,
       dealId: parsed.deal_id,
       personId: parsed.person_id,
+      threadId: parsed.thread_id,
+      externalMessageId: parsed.external_message_id,
     });
   }
 
@@ -2071,9 +2316,11 @@ async function dispatchTool(
     const parsed = createQuoteRequestSchema.parse({
       title: args.title,
       currency: args.currency ?? 'USD',
+      price_list_ref: args.price_list_ref,
       recipient_email: args.recipient_email,
       expires_at: args.expires_at,
       line_items: args.line_items,
+      sync_to_deal: args.sync_to_deal,
     });
     const out = await runtime.repo.createQuote(ctx, dealId, parsed);
     await emitMcpEvent(runtime, ctx.orgId, 'crm_quote_created', {
@@ -2278,6 +2525,8 @@ async function dispatchTool(
       title: args.title,
       doc_kind: args.doc_kind,
       storage_ref: args.storage_ref,
+      content_type: args.content_type,
+      byte_size: args.byte_size,
       share_with_buyer_portal: args.share_with_buyer_portal,
     });
     const document = await runtime.createDealDocument(ctx, objectSlug, recordId, parsed);
@@ -2383,7 +2632,8 @@ async function dispatchTool(
     if (!runtime.runCustomAnalytics) {
       throw new CrmDomainError(501, 'ANALYTICS_NOT_CONFIGURED', 'Custom analytics engine is not enabled on this server');
     }
-    const result = await runtime.runCustomAnalytics(ctx, args);
+    const parsed = customAnalyticsQuerySchema.parse(args);
+    const result = await runtime.runCustomAnalytics(ctx, parsed);
     return { result };
   }
 
