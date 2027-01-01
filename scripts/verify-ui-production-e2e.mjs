@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 /**
- * Production-backed 11-Flow Headless Chromium E2E Release Gate for Archway CRM.
+ * Production-backed 12-Flow Headless Chromium E2E Release Gate for Archway CRM.
  *
- * Boots a real isolated PostgreSQL 18 database (all 36 migrations + least-privilege
+ * Boots a real isolated PostgreSQL 18 database (all 37 migrations + least-privilege
  * NOSUPERUSER NOBYPASSRLS role with FORCE ROW LEVEL SECURITY), a real loopback HTTP
  * crm-api server, a local loopback Apollo stub server, a real production Next.js
  * `apps/app` server with `CRM_API_URL` configured (ZERO preview/sample mode fallback),
  * AND a real compiled Astro `apps/portals` server (`dist/server/entry.mjs`). Drives
- * 11 real operator + buyer end-to-end flows through headless Chromium via portable
- * Apache-2.0 `playwright-core` (default) with optional `gstack/browse` fallback.
+ * 12 real operator + buyer end-to-end flows (including Flow 12 continuous golden-path
+ * founder lineage from empty org through CSV import, deal, quote, warrant approval,
+ * Astro buyer signature, won deal, forecast, and logical pg_dump/psql restore
+ * reconciliation) through headless Chromium via portable Apache-2.0 `playwright-core`
+ * (default) with optional `gstack/browse` fallback.
  *
  * Usage:
  *   CRM_TEST_DATABASE_URL="postgres://user@127.0.0.1:5432/postgres" \
@@ -23,7 +26,7 @@
  *   CRM_E2E_SCREENSHOTS    Optional directory for saving QA screenshots
  */
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -41,6 +44,7 @@ import {
   createCrmPool,
   CrmBuyerEffectOutboxRepository,
   CrmRepository,
+  CrmRevenueRepository,
   withOrgReadQuery,
   withOrgTx,
 } from '../packages/db/dist/index.js';
@@ -156,8 +160,11 @@ if (OUT_DIR) {
 const SUFFIX = `${process.pid}_${Date.now().toString(36)}`;
 const DB_NAME = `archway_test_ui_prod_${SUFFIX}`;
 const APP_ROLE = `crm_app_uiprod_${SUFFIX}`;
+const BACKUP_ROLE = `crm_backup_uiprod_${SUFFIX}`;
 const APP_PASSWORD = `ui_prod_e2e_${randomBytes(16).toString('hex')}`;
+const BACKUP_PASSWORD = `ui_prod_bkp_${randomBytes(16).toString('hex')}`;
 const ORG_ID = `org_uiprod_${SUFFIX}`;
+const GOLDEN_ORG_ID = `org_uiprod_golden_${SUFFIX}`;
 const STATIC_TOKEN = `uiprod_static_${randomBytes(24).toString('hex')}`;
 const STANDALONE_AUTH_SECRET = `uiprod_auth_${randomBytes(24).toString('hex')}`;
 const SESSION_SECRET = `uiprod_sess_${randomBytes(24).toString('hex')}`;
@@ -168,6 +175,180 @@ const BROWSE_SESSION = `crm_uiprod_${SUFFIX}`;
 const IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 if (!IDENT_RE.test(DB_NAME)) throw new Error(`Invalid temporary DB identifier: ${DB_NAME}`);
 if (!IDENT_RE.test(APP_ROLE)) throw new Error(`Invalid application role identifier: ${APP_ROLE}`);
+if (!IDENT_RE.test(BACKUP_ROLE)) throw new Error(`Invalid backup role identifier: ${BACKUP_ROLE}`);
+
+function parsePgMajorVersion(versionOutput) {
+  const match = /\b(\d+)(?:\.\d+)?\b/.exec(versionOutput);
+  return match ? Number(match[1]) : 0;
+}
+
+function resolvePgClientTools(requiredMajor = 18) {
+  const envPgDump = process.env.CRM_PG_DUMP_BIN?.trim();
+  const envPsql = process.env.CRM_PSQL_BIN?.trim();
+  if (envPgDump) {
+    return {
+      mode: 'native',
+      pgDumpBin: envPgDump,
+      psqlBin: envPsql || 'psql',
+      label: `env:${path.basename(envPgDump)}`,
+    };
+  }
+
+  const candidateDirs = [
+    '/usr/lib/postgresql/18/bin',
+    '/opt/homebrew/opt/postgresql@18/bin',
+    '/usr/local/opt/postgresql@18/bin',
+    '',
+  ];
+  for (const dir of candidateDirs) {
+    const dumpCandidate = dir ? path.join(dir, 'pg_dump') : 'pg_dump';
+    const psqlCandidate = dir ? path.join(dir, 'psql') : 'psql';
+    if (dir && !fs.existsSync(dumpCandidate)) continue;
+    try {
+      const dumpVer = execFileSync(dumpCandidate, ['--version'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+      if (parsePgMajorVersion(dumpVer) >= requiredMajor) {
+        const resolvedPsql = envPsql || (dir && fs.existsSync(psqlCandidate) ? psqlCandidate : 'psql');
+        return {
+          mode: 'native',
+          pgDumpBin: dumpCandidate,
+          psqlBin: resolvedPsql,
+          label: dumpVer,
+        };
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+
+  const dockerImage = process.env.CRM_PG_CLIENT_DOCKER_IMAGE?.trim() || 'postgres:18-alpine';
+  try {
+    const dumpVer = execFileSync('docker', ['run', '--rm', dockerImage, 'pg_dump', '--version'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (parsePgMajorVersion(dumpVer) >= requiredMajor) {
+      return {
+        mode: 'docker',
+        dockerImage,
+        label: `docker(${dockerImage}): ${dumpVer}`,
+      };
+    }
+  } catch {
+    // fall through
+  }
+
+  throw new Error(
+    `PostgreSQL ${requiredMajor}+ pg_dump/psql client not found. Install postgresql-client-${requiredMajor}, set CRM_PG_DUMP_BIN/CRM_PSQL_BIN, or ensure Docker can run ${dockerImage}.`,
+  );
+}
+
+async function runPgTool(tools, toolName, connUrl, args, { inputFile, inputString, outputFile, pgOptions } = {}) {
+  const parsed = connUrl instanceof URL ? connUrl : new URL(connUrl);
+  const rawHost = parsed.hostname || '127.0.0.1';
+  const dockerHost =
+    tools.mode === 'docker' &&
+    process.platform !== 'linux' &&
+    (rawHost === '127.0.0.1' || rawHost === 'localhost' || rawHost === '::1')
+      ? 'host.docker.internal'
+      : rawHost;
+
+  const pgEnv = {
+    PGHOST: tools.mode === 'docker' ? dockerHost : rawHost,
+    PGPORT: parsed.port || '5432',
+    PGDATABASE: decodeURIComponent(parsed.pathname.replace(/^\/+/, '') || 'postgres'),
+  };
+  if (parsed.username) pgEnv.PGUSER = decodeURIComponent(parsed.username);
+  if (parsed.password) pgEnv.PGPASSWORD = decodeURIComponent(parsed.password);
+  const sslmode = parsed.searchParams.get('sslmode');
+  if (sslmode) pgEnv.PGSSLMODE = sslmode;
+  if (pgOptions) pgEnv.PGOPTIONS = pgOptions;
+
+  let cmd;
+  let cmdArgs;
+  if (tools.mode === 'docker') {
+    cmd = 'docker';
+    cmdArgs = ['run', '--rm', '-i'];
+    if (process.platform === 'linux') cmdArgs.push('--network', 'host');
+    for (const key of Object.keys(pgEnv)) cmdArgs.push('-e', key);
+    cmdArgs.push(tools.dockerImage, toolName, ...args);
+  } else {
+    cmd = toolName === 'pg_dump' ? tools.pgDumpBin : tools.psqlBin;
+    cmdArgs = args;
+  }
+
+  return await new Promise((resolve, reject) => {
+    const child = spawn(cmd, cmdArgs, {
+      env: { ...process.env, ...pgEnv },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const stderrChunks = [];
+    const stdoutChunks = [];
+    let outStream = null;
+    let outFinished = Promise.resolve();
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      if (outStream) {
+        try {
+          outStream.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      reject(err);
+    };
+
+    child.stderr.on('data', (chunk) => stderrChunks.push(chunk));
+    child.on('error', fail);
+
+    if (outputFile) {
+      outStream = fs.createWriteStream(outputFile, { mode: 0o600 });
+      outFinished = new Promise((res, rej) => {
+        outStream.once('finish', res);
+        outStream.once('error', rej);
+      });
+      child.stdout.pipe(outStream);
+    } else {
+      child.stdout.on('data', (chunk) => stdoutChunks.push(chunk));
+    }
+
+    child.stdin.on('error', () => {});
+    if (inputFile) {
+      const inStream = fs.createReadStream(inputFile);
+      inStream.on('error', fail);
+      inStream.pipe(child.stdin);
+    } else if (inputString !== undefined) {
+      child.stdin.end(inputString);
+    } else {
+      child.stdin.end();
+    }
+
+    child.on('close', async (code, signal) => {
+      if (settled) return;
+      try {
+        await outFinished;
+      } catch (err) {
+        fail(err);
+        return;
+      }
+      const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+      if (code !== 0) {
+        fail(new Error(`${toolName} exited with code=${code} signal=${signal ?? 'none'}: ${stderr}`));
+        return;
+      }
+      settled = true;
+      resolve({
+        stdout: outputFile ? '' : Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr,
+      });
+    });
+  });
+}
 
 function findFreePort() {
   return new Promise((resolve, reject) => {
@@ -501,9 +682,14 @@ async function main() {
   let adminPool;
   let appPool;
   let apiServer;
+  let goldenApiServer;
   let apolloStub;
   let nextChild;
   let portalsChild;
+  let goldenNextChild;
+  let goldenPortalsChild;
+  let activeRestoreDbName = null;
+  let activeRestoreDumpFile = null;
   let cleanupPromise = null;
 
   const nextStderrLines = [];
@@ -528,6 +714,14 @@ async function main() {
         await runB('goto', 'about:blank').catch(() => {});
         await runB('closetab').catch(() => {});
       }
+      await killChildCleanly(goldenPortalsChild);
+      goldenPortalsChild = undefined;
+      await killChildCleanly(goldenNextChild);
+      goldenNextChild = undefined;
+      if (goldenApiServer) {
+        await new Promise((resolve) => goldenApiServer.close(() => resolve()));
+        goldenApiServer = undefined;
+      }
       await killChildCleanly(portalsChild);
       portalsChild = undefined;
       await killChildCleanly(nextChild);
@@ -540,11 +734,20 @@ async function main() {
         await new Promise((resolve) => apiServer.close(() => resolve()));
         apiServer = undefined;
       }
+      if (activeRestoreDumpFile) {
+        fs.rmSync(activeRestoreDumpFile, { force: true });
+        activeRestoreDumpFile = null;
+      }
       await appPool?.end().catch(() => {});
       await adminPool?.end().catch(() => {});
       if (serverPool) {
+        if (activeRestoreDbName) {
+          await serverPool.query(`DROP DATABASE IF EXISTS ${activeRestoreDbName} WITH (FORCE)`).catch(() => {});
+          activeRestoreDbName = null;
+        }
         await serverPool.query(`DROP DATABASE IF EXISTS ${DB_NAME} WITH (FORCE)`).catch(() => {});
         await serverPool.query(`DROP ROLE IF EXISTS ${APP_ROLE}`).catch(() => {});
+        await serverPool.query(`DROP ROLE IF EXISTS ${BACKUP_ROLE}`).catch(() => {});
         await serverPool.end().catch(() => {});
         serverPool = undefined;
       }
@@ -564,10 +767,11 @@ async function main() {
   try {
     await initKernel();
 
-    // 1. Provision isolated PostgreSQL 18 database + least-privilege role + all 36 migrations
+    // 1. Provision isolated PostgreSQL 18 database + least-privilege roles + all 37 migrations
     serverPool = createCrmPool(ADMIN_URL);
     await serverPool.query(`DROP DATABASE IF EXISTS ${DB_NAME} WITH (FORCE)`);
     await serverPool.query(`DROP ROLE IF EXISTS ${APP_ROLE}`);
+    await serverPool.query(`DROP ROLE IF EXISTS ${BACKUP_ROLE}`);
     await serverPool.query(`CREATE DATABASE ${DB_NAME}`);
 
     const dbAdminUrl = new URL(ADMIN_URL);
@@ -575,6 +779,22 @@ async function main() {
     adminPool = createCrmPool(dbAdminUrl.toString());
     adminPool.on('error', () => {});
     await applyCrmMigrations(adminPool, { appRole: APP_ROLE, appPassword: APP_PASSWORD });
+
+    const setupAppSql = fs.readFileSync(path.join(ROOT, 'sql/setup-app-role.sql'), 'utf8');
+    const setupBackupSql = fs.readFileSync(path.join(ROOT, 'sql/setup-backup-role.sql'), 'utf8');
+    const bkpClient = await adminPool.connect();
+    try {
+      await bkpClient.query('BEGIN');
+      await bkpClient.query(`SELECT set_config('crm.backup_role', $1, true)`, [BACKUP_ROLE]);
+      await bkpClient.query(`SELECT set_config('crm.backup_password', $1, true)`, [BACKUP_PASSWORD]);
+      await bkpClient.query(setupBackupSql);
+      await bkpClient.query('COMMIT');
+    } catch (err) {
+      await bkpClient.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      bkpClient.release();
+    }
 
     const pgMeta = await adminPool.query(`
       SELECT
@@ -1919,7 +2139,7 @@ async function main() {
         assert.deepEqual(
           finalUnexpectedApi5xx,
           [],
-          `Unexpected crm-api HTTP 5xx responses across 11 flows: ${JSON.stringify(finalUnexpectedApi5xx)}`,
+          `Unexpected crm-api HTTP 5xx responses across Flows 1-11: ${JSON.stringify(finalUnexpectedApi5xx)}`,
         );
         const finalNetworkRaw = stripUntrustedEnvelope(await runB('network'));
         const finalUnexpectedBrowser5xx = finalNetworkRaw
@@ -1933,10 +2153,753 @@ async function main() {
         assert.deepEqual(
           finalUnexpectedBrowser5xx,
           [],
-          `Unexpected browser HTTP 5xx responses across 11 flows:\n${finalUnexpectedBrowser5xx.join('\n')}`,
+          `Unexpected browser HTTP 5xx responses across Flows 1-11:\n${finalUnexpectedBrowser5xx.join('\n')}`,
         );
 
         return `CadenceApprovalPanel Approve & Send -> war_v1 consumed (${dbProposal.ledger_action_id.slice(0, 18)}..), step=1, 0 console/5xx`;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // Step 12: Continuous Golden-Path Founder Lineage (Empty Org -> CSV Import -> Deal -> Quote -> Warrant -> Astro Buyer Sign -> Won -> Forecast -> pg_dump/psql Restore)
+    // -------------------------------------------------------------------------
+    await runStep(
+      12,
+      'Continuous golden-path founder lineage (empty org -> import -> deal -> quote -> warrant -> sign -> won -> forecast -> restore)',
+      async () => {
+        const goldenBoot = await bootstrapWorkspace(appPool, {
+          orgId: GOLDEN_ORG_ID,
+          env: { CRM_SEED_DEMO_RECORDS: '0' },
+        });
+        assert.equal(goldenBoot.ok, true);
+        assert.equal(goldenBoot.seededDemoRecords, false);
+
+        // Confirm brand-new org starts strictly empty (zero seeded demo records)
+        const emptyCounts = (
+          await withOrgReadQuery(
+            appPool,
+            GOLDEN_ORG_ID,
+            `SELECT
+               (SELECT count(*)::int FROM public.crm_companies) AS companies,
+               (SELECT count(*)::int FROM public.crm_people) AS people,
+               (SELECT count(*)::int FROM public.crm_deals) AS deals,
+               (SELECT count(*)::int FROM public.crm_quotes) AS quotes`,
+          )
+        ).rows[0];
+        assert.deepEqual(emptyCounts, { companies: 0, people: 0, deals: 0, quotes: 0 });
+
+        const goldenStaticToken = `uiprod_golden_static_${randomBytes(24).toString('hex')}`;
+        const goldenAuthSecret = `uiprod_golden_auth_${randomBytes(24).toString('hex')}`;
+        const goldenSessionSecret = `uiprod_golden_sess_${randomBytes(24).toString('hex')}`;
+        const goldenAdminEmail = 'founder@golden-lineage.test';
+        const goldenAdminPassword = 'GoldenLineage2027!Strong';
+        const goldenAppPort = await findFreePort();
+        const goldenAppBaseUrl = `http://127.0.0.1:${goldenAppPort}`;
+        const goldenPortalsPort = await findFreePort();
+        const goldenPortalsBaseUrl = `http://127.0.0.1:${goldenPortalsPort}`;
+        const goldenApiStatusLog = [];
+
+        let goldenApiFetch = null;
+        goldenApiServer = http.createServer(
+          getRequestListener(async (request, env) => {
+            if (!goldenApiFetch) return new Response('Initializing', { status: 503 });
+            const res = await goldenApiFetch(request, env);
+            const u = new URL(request.url);
+            goldenApiStatusLog.push({ method: request.method, path: u.pathname, status: res.status });
+            return res;
+          }),
+        );
+        await new Promise((resolve, reject) => {
+          goldenApiServer.once('error', reject);
+          goldenApiServer.listen(0, '127.0.0.1', resolve);
+        });
+        const goldenApiAddr = goldenApiServer.address();
+        if (!goldenApiAddr || typeof goldenApiAddr === 'string') {
+          throw new Error('Failed to bind golden crm-api loopback port');
+        }
+        const goldenApiBaseUrl = `http://127.0.0.1:${goldenApiAddr.port}`;
+
+        const goldenMail = createStubMailTransport();
+        const { app: goldenApp } = createCrmApp({
+          repo: new CrmRepository(appPool),
+          mail: goldenMail,
+          events: new ConnectionsEventEmitter(),
+          mailFrom: 'quotes@golden-lineage.test',
+          replyToDomain: 'inbound.golden-lineage.test',
+          replySigningSecret: 'golden_reply_secret_32_bytes_min_ok',
+          portalSigningSecret: 'golden_portal_secret_32_bytes_min_ok',
+          standaloneAuthSecret: goldenAuthSecret,
+          publicBaseUrl: goldenApiBaseUrl,
+          portalsBaseUrl: goldenPortalsBaseUrl,
+          appBaseUrl: goldenAppBaseUrl,
+          auth: {
+            standaloneToken: goldenStaticToken,
+            defaultOrgId: GOLDEN_ORG_ID,
+          },
+        });
+        goldenApiFetch = goldenApp.fetch;
+
+        const goldenApiCall = async (method, apiPath, { body, bearer = goldenStaticToken, unauth = false } = {}) => {
+          const headers = { 'x-archway-org-id': GOLDEN_ORG_ID };
+          if (!unauth) {
+            if (bearer) headers.authorization = `Bearer ${bearer}`;
+            if (bearer === goldenStaticToken) {
+              headers['x-archway-actor-id'] = 'golden_e2e_admin';
+              headers['x-archway-role'] = 'admin';
+            }
+          }
+          if (body !== undefined) headers['content-type'] = 'application/json';
+          const res = await fetch(`${goldenApiBaseUrl}${apiPath}`, {
+            method,
+            headers,
+            body: body === undefined ? undefined : JSON.stringify(body),
+          });
+          const json = await res.json().catch(() => null);
+          return { status: res.status, json };
+        };
+
+        const goldenSetup = await goldenApiCall('POST', '/v1/auth/standalone/setup', {
+          unauth: true,
+          body: {
+            email: goldenAdminEmail,
+            display_name: 'Golden Founder',
+            password: goldenAdminPassword,
+          },
+        });
+        assert.equal(goldenSetup.status, 201, JSON.stringify(goldenSetup.json));
+        goldenApiStatusLog.length = 0;
+
+        goldenNextChild = spawn(
+          path.join(APP_DIR, 'node_modules/.bin/next'),
+          ['start', '-H', '127.0.0.1', '-p', String(goldenAppPort)],
+          {
+            cwd: APP_DIR,
+            env: {
+              ...process.env,
+              NODE_ENV: 'production',
+              CRM_API_URL: goldenApiBaseUrl,
+              ARCHWAY_CRM_API_URL: goldenApiBaseUrl,
+              CRM_PUBLIC_API_URL: goldenApiBaseUrl,
+              CRM_APP_URL: goldenAppBaseUrl,
+              ARCHWAY_CRM_ORG_ID: GOLDEN_ORG_ID,
+              ARCHWAY_CRM_SESSION_SECRET: goldenSessionSecret,
+              ARCHWAY_PREVIEW_MODE: '0',
+              ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL: '0',
+              ARCHWAY_CONSOLE_URL: '',
+              ARCHWAY_CONSOLE_ISSUER: '',
+              ARCHWAY_CONSOLE_COOKIE_KEYS: '',
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        );
+        goldenNextChild.stderr?.on('data', (chunk) => {
+          nextStderrLines.push(`[golden-next] ${chunk.toString('utf8')}`);
+        });
+        await waitForHttp(`${goldenAppBaseUrl}/api/health`, 25000);
+
+        goldenPortalsChild = spawn(process.execPath, [PORTALS_ENTRY], {
+          cwd: PORTALS_DIR,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            ...process.env,
+            NODE_ENV: 'production',
+            HOST: '127.0.0.1',
+            PORT: String(goldenPortalsPort),
+            CRM_API_URL: goldenApiBaseUrl,
+            CRM_PORTALS_URL: goldenPortalsBaseUrl,
+            CRM_ALLOW_LOOPBACK_PUBLIC_URLS: '1',
+          },
+        });
+        goldenPortalsChild.stderr?.on('data', (chunk) => {
+          portalsStderrLines.push(`[golden-portals] ${chunk.toString('utf8')}`);
+        });
+        await waitForHttp(`${goldenPortalsBaseUrl}/api/health`, 20000);
+
+        await runB('console', '--clear');
+        await runB('network', '--clear');
+
+        // 1. Sign into the brand-new empty workspace in Chromium (zero preview mode)
+        await runB('goto', `${goldenAppBaseUrl}/sign-in`);
+        await waitForJs(
+          `Boolean(document.querySelector('input[name="email"]:not([disabled])') && document.body.innerText.includes('Sign in to CRM'))`,
+          'golden org /sign-in ready',
+        );
+        await runB('fill', 'input[name="email"]', goldenAdminEmail);
+        await runB('fill', 'input[name="password"]', goldenAdminPassword);
+        await runB('click', 'button[type="submit"]');
+        await waitForJs(`location.pathname !== '/sign-in' && location.pathname.startsWith('/')`, 'golden org login redirect');
+        await runB('wait', '--load');
+        await assertNoPreviewMode('golden-org');
+
+        const fillReactInput = async (selector, value) => {
+          await runB(
+            'js',
+            `(() => {
+              const el = document.querySelector(${JSON.stringify(selector)});
+              if (!el) throw new Error('Input not found: ' + ${JSON.stringify(selector)});
+              const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, ${JSON.stringify(value)});
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+            })()`,
+          );
+        };
+
+        // 2a. Import Golden Lineage Corp via live generic browser CSV import wizard
+        await runB('goto', `${goldenAppBaseUrl}/directory/company`);
+        await waitForJs(`Boolean(document.getElementById('import-records'))`, 'golden /directory/company Import button');
+        await runB('click', '#import-records');
+        await waitForJs(`Boolean(document.getElementById('csv-paste'))`, 'golden company CSV wizard Step 1');
+        await fillReactInput(
+          '#csv-paste',
+          ['Company Name,Website,Industry', 'Golden Lineage Corp,golden-lineage.test,Enterprise Software'].join('\n'),
+        );
+        await runB('js', `[...document.querySelectorAll('button')].find((b) => !b.disabled && b.textContent?.trim() === 'Next').click()`);
+        await waitForJs(`Boolean(document.querySelector('table.crm-csv-map'))`, 'golden company CSV wizard Step 2');
+        await runB('js', `[...document.querySelectorAll('button')].find((b) => !b.disabled && b.textContent?.trim() === 'Next').click()`);
+        await waitForJs(
+          `Boolean([...document.querySelectorAll('button')].find((b) => !b.disabled && /Import 1 row/i.test(b.textContent ?? '')))`,
+          'golden company CSV wizard Step 3 Import button',
+        );
+        await runB('js', `[...document.querySelectorAll('button')].find((b) => !b.disabled && /Import 1 row/i.test(b.textContent ?? '')).click()`);
+        await waitForJs(`Boolean(document.body.innerText.includes('1 company imported.'))`, 'golden company CSV import complete');
+        await runB('js', `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Back to companies').click()`);
+        await waitForJs(`Boolean(document.body.innerText.includes('Golden Lineage Corp'))`, 'Golden Lineage Corp visible in table');
+
+        const goldenCoRow = (
+          await withOrgReadQuery(appPool, GOLDEN_ORG_ID, `SELECT id, name, domain_norm FROM public.crm_companies`)
+        ).rows[0];
+        assert.ok(goldenCoRow, 'Expected Golden Lineage Corp in PG 18');
+        assert.equal(goldenCoRow.name, 'Golden Lineage Corp');
+        assert.equal(goldenCoRow.domain_norm, 'golden-lineage.test');
+        const goldenCompanyId = String(goldenCoRow.id);
+
+        // 2b. Import multi-email contact via live generic browser CSV import wizard & verify Step 3 identity display + PG 18 persistence
+        await runB('goto', `${goldenAppBaseUrl}/directory/person`);
+        await waitForJs(`Boolean(document.getElementById('import-records'))`, 'golden /directory/person Import button');
+        await runB('click', '#import-records');
+        await waitForJs(`Boolean(document.getElementById('csv-paste'))`, 'golden person CSV wizard Step 1');
+        await fillReactInput(
+          '#csv-paste',
+          [
+            'First Name,Last Name,Email,Billing Email',
+            'Ada,Lovelace,founder.buyer@golden-lineage.test,billing@golden-lineage.test',
+          ].join('\n'),
+        );
+        await runB('js', `[...document.querySelectorAll('button')].find((b) => !b.disabled && b.textContent?.trim() === 'Next').click()`);
+        await waitForJs(`Boolean(document.querySelector('table.crm-csv-map'))`, 'golden person CSV wizard Step 2');
+        await runB('js', `[...document.querySelectorAll('button')].find((b) => !b.disabled && b.textContent?.trim() === 'Next').click()`);
+        await waitForJs(
+          `(() => {
+            const box = document.querySelector('[aria-label="Detected email identities and suppressions"]');
+            const t = box?.innerText ?? '';
+            return Boolean(box && t.includes('2') && t.includes('1 primary, 1 additional'));
+          })()`,
+          'Step 3 detected email identities summary (1 primary, 1 additional)',
+        );
+        const step3Body = await runB('js', `document.body.innerText`);
+        assert.ok(
+          step3Body.includes('founder.buyer@golden-lineage.test (+1 additional)'),
+          'Step 3 preview table must display additional email count',
+        );
+        await runB('js', `[...document.querySelectorAll('button')].find((b) => !b.disabled && /Import 1 row/i.test(b.textContent ?? '')).click()`);
+        await waitForJs(`Boolean(document.body.innerText.includes('1 person imported.'))`, 'golden person CSV import complete');
+        await runB('js', `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Back to people').click()`);
+        await waitForJs(`Boolean(document.body.innerText.includes('Ada Lovelace'))`, 'Ada Lovelace visible in /directory/person');
+
+        const goldenPersonRow = (
+          await withOrgReadQuery(appPool, GOLDEN_ORG_ID, `SELECT id, first_name, last_name, primary_email_norm FROM public.crm_people`)
+        ).rows[0];
+        assert.ok(goldenPersonRow, 'Expected Ada Lovelace in PG 18');
+        assert.equal(goldenPersonRow.primary_email_norm, 'founder.buyer@golden-lineage.test');
+        const goldenPersonId = String(goldenPersonRow.id);
+
+        const goldenIdentities = (
+          await withOrgReadQuery(
+            appPool,
+            GOLDEN_ORG_ID,
+            `SELECT email_norm, is_primary FROM public.crm_contact_email_identities WHERE person_id = $1::uuid ORDER BY email_norm`,
+            [goldenPersonId],
+          )
+        ).rows;
+        assert.deepEqual(goldenIdentities, [
+          { email_norm: 'billing@golden-lineage.test', is_primary: false },
+          { email_norm: 'founder.buyer@golden-lineage.test', is_primary: true },
+        ]);
+
+        // 3. Create opportunity (Golden Lineage Enterprise Annual, $18,000) linked to THAT SAME company and contact in Chromium
+        await runB('goto', `${goldenAppBaseUrl}/directory/deal`);
+        await waitForJs(
+          `Boolean([...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'New deal'))`,
+          'New deal button on golden /directory/deal',
+        );
+        await runB('js', `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'New deal').click()`);
+        await waitForJs(`Boolean(document.querySelector('input[id$="-deal-title"]'))`, 'CreateRecordDialog deal form');
+        await fillReactInput('input[id$="-deal-title"]', 'Golden Lineage Enterprise Annual');
+        await fillReactInput('input[id$="-deal-amount"]', '18000');
+
+        // Select Golden Lineage Corp in Company CrmSelect
+        await runB('click', 'button[aria-label="Company"]');
+        await waitForJs(
+          `Boolean([...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => (el.textContent ?? '').includes('Golden Lineage Corp')))`,
+          'Golden Lineage Corp option in Company selector',
+        );
+        await runB(
+          'js',
+          `[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => (el.textContent ?? '').includes('Golden Lineage Corp')).click()`,
+        );
+
+        // Select Ada Lovelace in Contact CrmSelect
+        await runB('click', 'button[aria-label="Contact"]');
+        await waitForJs(
+          `Boolean([...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => (el.textContent ?? '').includes('Ada Lovelace')))`,
+          'Ada Lovelace option in Contact selector',
+        );
+        await runB(
+          'js',
+          `[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => (el.textContent ?? '').includes('Ada Lovelace')).click()`,
+        );
+
+        await runB(
+          'js',
+          `[...document.querySelectorAll('button[type="submit"]')].find((b) => !b.disabled && /Create deal/i.test(b.textContent ?? '')).click()`,
+        );
+        await waitForJs(
+          `Boolean(document.body.innerText.includes('Golden Lineage Enterprise Annual'))`,
+          'Golden Lineage Enterprise Annual visible in /directory/deal',
+        );
+
+        const goldenDealRow = (
+          await withOrgReadQuery(
+            appPool,
+            GOLDEN_ORG_ID,
+            `SELECT id, title, amount_cents, currency, company_id, primary_person_id, status FROM public.crm_deals`,
+          )
+        ).rows[0];
+        assert.ok(goldenDealRow, 'Expected Golden Lineage Enterprise Annual in PG 18');
+        assert.equal(goldenDealRow.title, 'Golden Lineage Enterprise Annual');
+        assert.equal(Number(goldenDealRow.amount_cents), 1_800_000);
+        assert.equal(goldenDealRow.currency, 'USD');
+        assert.equal(String(goldenDealRow.company_id), goldenCompanyId);
+        assert.equal(String(goldenDealRow.primary_person_id), goldenPersonId);
+        const goldenDealId = String(goldenDealRow.id);
+
+        // 4. Open THAT SAME deal's Record360 view, create priced quote in CpqQuoteBuilder (sync_to_deal default unchecked, exact total matches preview),
+        //    issue approval warrant for THAT EXACT quote, approve in /governance, and redeem -> status='sent' with real buyer-room link
+        await runB('goto', `${goldenAppBaseUrl}/records/deal/${encodeURIComponent(goldenDealId)}?tab=quotes`);
+        await waitForJs(
+          `Boolean([...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'New quote'))`,
+          'New quote button on deal Record360 quotes tab',
+        );
+        await runB('js', `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'New quote').click()`);
+        await waitForJs(`Boolean(document.querySelector('form.crm-quote-form'))`, 'CpqQuoteBuilder form rendered');
+
+        // Confirm sync_to_deal checkbox defaults unchecked
+        const syncCheckedDefault = await runB(
+          'js',
+          `(() => {
+            const label = [...document.querySelectorAll('label.crm-checkbox-label')].find((el) =>
+              (el.textContent ?? '').includes('Update deal amount and currency when saving draft')
+            );
+            const ctrl = label?.querySelector('[role="checkbox"], input[type="checkbox"]');
+            if (!ctrl) return 'missing';
+            return ctrl.getAttribute('aria-checked') ?? String(Boolean(ctrl.checked));
+          })()`,
+        );
+        assert.equal(syncCheckedDefault, 'false', 'CpqQuoteBuilder sync_to_deal must default unchecked');
+
+        await fillReactInput('input[id$="-quote-title"]', 'Golden Lineage Annual Order Form');
+        await fillReactInput('input[placeholder="Line item description"]', 'Enterprise Annual Platform');
+        await fillReactInput('input[aria-label="Line 1 quantity"]', '1');
+        await fillReactInput('input[aria-label="Line 1 unit price"]', '18000');
+        await waitForJs(
+          `document.querySelector('form.crm-quote-form strong[aria-live="polite"]')?.textContent?.trim() === '$18,000.00'`,
+          'CpqQuoteBuilder live preview total equals $18,000.00',
+        );
+
+        await runB('click', 'button.crm-quote-save');
+        await waitForJs(
+          `(() => {
+            const t = document.body?.innerText ?? '';
+            return !document.querySelector('form.crm-quote-form') && t.includes('Quote 1') && t.includes('$18,000');
+          })()`,
+          'saved Quote 1 visible in deal Record360 quotes table',
+        );
+
+        const goldenQuoteRow = (
+          await withOrgReadQuery(
+            appPool,
+            GOLDEN_ORG_ID,
+            `SELECT id, deal_id, title, total_cents, currency, status, synced_to_deal FROM public.crm_quotes`,
+          )
+        ).rows[0];
+        assert.ok(goldenQuoteRow, 'Expected Golden Lineage quote persisted in PG 18');
+        assert.equal(String(goldenQuoteRow.deal_id), goldenDealId);
+        assert.equal(Number(goldenQuoteRow.total_cents), 1_800_000, 'Persisted quote total must match preview $18,000.00');
+        assert.equal(goldenQuoteRow.status, 'draft');
+        assert.equal(goldenQuoteRow.synced_to_deal, false);
+        const goldenQuoteId = String(goldenQuoteRow.id);
+
+        // Mint scoped agent key & propose crm_issue_quote for THAT EXACT quote to produce approval warrant
+        const goldenAgentMint = await goldenApiCall('POST', '/v1/agents/principals', {
+          body: {
+            slug: `golden_quote_agent_${SUFFIX}`,
+            display_name: 'Golden Lineage Quote Agent',
+            role: 'admin',
+            autonomy_rung: 'bounded_autonomous',
+            allowed_tools: ['crm_issue_quote'],
+          },
+        });
+        assert.equal(goldenAgentMint.status, 201, JSON.stringify(goldenAgentMint.json));
+
+        const goldenPropose = await goldenApiCall('POST', '/v1/mcp', {
+          bearer: goldenAgentMint.json.api_key,
+          body: {
+            jsonrpc: '2.0',
+            id: 1201,
+            method: 'tools/call',
+            params: {
+              name: 'crm_issue_quote',
+              arguments: { quote_id: goldenQuoteId, recipient_email: 'founder.buyer@golden-lineage.test' },
+            },
+          },
+        });
+        assert.equal(goldenPropose.status, 200, JSON.stringify(goldenPropose.json));
+        const goldenActionId = goldenPropose.json.result.structuredContent.actionId;
+        assert.match(goldenActionId, /^act_local_/);
+
+        // Approve THAT EXACT warrant in Chromium at /governance?warrant=<actionId>
+        await runB('goto', `${goldenAppBaseUrl}/governance?warrant=${encodeURIComponent(goldenActionId)}`);
+        await waitForJs(
+          `Boolean(document.querySelector('article[data-warrant-id="${goldenActionId}"][data-warrant-status="pending"]'))`,
+          'golden pending warrant card rendered in /governance',
+        );
+        await runB(
+          'js',
+          `(() => {
+            const card = document.querySelector('article[data-warrant-id="${goldenActionId}"][data-warrant-status="pending"]');
+            const btn = [...card.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Approve');
+            if (!btn) throw new Error('Approve button missing on golden warrant card');
+            btn.click();
+          })()`,
+        );
+        await waitForJs(
+          `Boolean(
+            document.querySelector('article[data-warrant-id="${goldenActionId}"][data-warrant-status="approved"]') &&
+            document.querySelector('input[aria-label="Issued warrant token"]')?.value.startsWith('war_local_v1.')
+          )`,
+          'golden warrant approved and war_local_v1 token issued in Chromium',
+        );
+        const goldenWarrantToken = await runB('js', `document.querySelector('input[aria-label="Issued warrant token"]').value`);
+        assert.match(goldenWarrantToken, /^war_local_v1\./);
+
+        // Redeem THAT EXACT warrant token -> quote transitions to 'sent' with real buyer-room link
+        const goldenRedeem = await goldenApiCall('POST', '/v1/mcp', {
+          bearer: goldenAgentMint.json.api_key,
+          body: {
+            jsonrpc: '2.0',
+            id: 1202,
+            method: 'tools/call',
+            params: {
+              name: 'crm_issue_quote',
+              arguments: {
+                quote_id: goldenQuoteId,
+                recipient_email: 'founder.buyer@golden-lineage.test',
+                warrant_token: goldenWarrantToken,
+              },
+            },
+          },
+        });
+        assert.equal(goldenRedeem.status, 200, JSON.stringify(goldenRedeem.json));
+        const redeemSc = goldenRedeem.json.result.structuredContent;
+        assert.equal(redeemSc.status, 'sent', JSON.stringify(redeemSc));
+        assert.equal(redeemSc.delivery_status, 'provider_accepted');
+        const goldenBuyerRoomUrl = String(redeemSc.buyer_room_url ?? '');
+        assert.ok(
+          goldenBuyerRoomUrl.startsWith(`${goldenPortalsBaseUrl}/q/`),
+          `Expected golden buyer_room_url under ${goldenPortalsBaseUrl}/q/, got ${goldenBuyerRoomUrl}`,
+        );
+
+        // 5. Open real Astro buyer-room portal for THAT EXACT SAME quote in Chromium & buyer e-signs
+        await runB('goto', goldenBuyerRoomUrl);
+        await waitForJs(
+          `(() => {
+            const t = document.body?.innerText ?? '';
+            return t.includes('Golden Lineage Annual Order Form') &&
+              t.includes('Enterprise Annual Platform') &&
+              t.includes('$18,000.00');
+          })()`,
+          'live Astro golden buyer room with $18,000.00 and line items',
+        );
+        const goldenSampleBanner = await runB('js', `Boolean((document.body?.innerText ?? '').includes('Sample quote'))`);
+        assert.equal(goldenSampleBanner, 'false');
+
+        await runB('js', `location.hash = '#signature'`);
+        await waitForJs(`Boolean(document.querySelector('#signature input[name="signer_name"]'))`, 'golden buyer signature form');
+        await runB('fill', '#signature input[name="signer_name"]', 'Ada Lovelace');
+        await runB('fill', '#signature input[name="signer_email"]', 'founder.buyer@golden-lineage.test');
+        await runB('fill', '#signature input[name="po_number"]', 'PO-GOLDEN-12');
+        await runB(
+          'js',
+          `(() => {
+            const cb = document.querySelector('#signature input[name="accept_quote"]');
+            if (!cb) throw new Error('accept_quote checkbox missing');
+            if (!cb.checked) cb.click();
+          })()`,
+        );
+        await runB('click', '#signature button[type="submit"]');
+        await runB('wait', '--load');
+        await waitForJs(
+          `(() => {
+            const t = document.body?.innerText ?? '';
+            return t.includes('Quote Accepted') && t.includes('Ada Lovelace') && !t.includes('sample signature');
+          })()`,
+          'golden buyer signature confirmation rendered in Astro portal',
+        );
+        await snap('16-prod-golden-lineage-signed.png');
+
+        // 6. Verify THAT SAME deal transitioned to status='won' with won_at populated and exact amount_cents
+        const signedQuoteSource = (
+          await withOrgReadQuery(
+            appPool,
+            GOLDEN_ORG_ID,
+            `SELECT id, deal_id, status, total_cents, signed_at FROM public.crm_quotes WHERE id = $1::uuid`,
+            [goldenQuoteId],
+          )
+        ).rows[0];
+        assert.equal(signedQuoteSource.status, 'accepted');
+        assert.equal(Number(signedQuoteSource.total_cents), 1_800_000);
+        assert.ok(signedQuoteSource.signed_at, 'Expected signed_at on golden quote');
+
+        const wonDealSource = (
+          await withOrgReadQuery(
+            appPool,
+            GOLDEN_ORG_ID,
+            `SELECT id, title, company_id, primary_person_id, status, stage_slug, amount_cents, won_at
+             FROM public.crm_deals WHERE id = $1::uuid`,
+            [goldenDealId],
+          )
+        ).rows[0];
+        assert.equal(wonDealSource.status, 'won');
+        assert.equal(wonDealSource.stage_slug, 'closed_won');
+        assert.ok(wonDealSource.won_at, 'Expected won_at populated on golden won deal');
+        assert.equal(Number(wonDealSource.amount_cents), 1_800_000);
+        assert.equal(String(wonDealSource.company_id), goldenCompanyId);
+        assert.equal(String(wonDealSource.primary_person_id), goldenPersonId);
+
+        const sourceSignAudits = (
+          await withOrgReadQuery(
+            appPool,
+            GOLDEN_ORG_ID,
+            `SELECT id, action, record_id FROM public.crm_audit_events
+             WHERE record_id = $1::uuid AND action IN ('quote.accepted', 'quote.signed', 'public_quote.accepted')
+             ORDER BY occurred_at ASC`,
+            [goldenQuoteId],
+          )
+        ).rows;
+        assert.ok(sourceSignAudits.length >= 1, 'Expected buyer signature audit record for golden quote');
+        const goldenAuditId = String(sourceSignAudits[0].id);
+
+        // 7. Verify Forecast view & API for THAT SAME org reflects $18,000 won in current UTC quarter
+        const nowUtc = new Date();
+        const currentUtcQuarter = `${nowUtc.getUTCFullYear()}-Q${Math.floor(nowUtc.getUTCMonth() / 3) + 1}`;
+        const fcApi = await goldenApiCall('GET', `/v1/forecast?quarter=${encodeURIComponent(currentUtcQuarter)}&currency=USD`);
+        assert.equal(fcApi.status, 200, JSON.stringify(fcApi.json));
+        assert.equal(fcApi.json.forecast.totals.closed_won_cents, 1_800_000);
+
+        await runB('goto', `${goldenAppBaseUrl}/reports`);
+        await waitForJs(
+          `(() => {
+            const t = document.body?.innerText ?? '';
+            return t.includes('$18,000') && Boolean([...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'More'));
+          })()`,
+          'golden /reports displays $18,000 won total and More button',
+        );
+        await runB('js', `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'More').click()`);
+        await waitForJs(
+          `(() => {
+            const t = document.body?.innerText ?? '';
+            return t.includes('Forecast') && t.includes('$18,000');
+          })()`,
+          'golden /reports Forecast panel displays $18,000 won',
+        );
+        await snap('17-prod-golden-lineage-forecast.png');
+
+        // Confirm zero console errors and zero unexpected 5xx across golden browser flow
+        const goldenConsole = stripUntrustedEnvelope(await runB('console', '--errors'));
+        assert.ok(
+          !goldenConsole || goldenConsole.includes('(no console errors)'),
+          `Unexpected browser console errors in Flow 12:\n${goldenConsole}`,
+        );
+        const goldenUnexpected5xx = goldenApiStatusLog.filter((e) => e.status >= 500);
+        assert.deepEqual(goldenUnexpected5xx, [], `Unexpected golden crm-api 5xx: ${JSON.stringify(goldenUnexpected5xx)}`);
+
+        // 8. Real pg_dump + psql restore into fresh temporary PG 18 DB -> verify-restore.sql -> CRM_RESTORE_READY -> reconcile ENTIRE continuous lineage!
+        const pgTools = resolvePgClientTools(18);
+        const restoreDbName = `archway_test_ui_restore_${SUFFIX}`;
+        const dumpFile = path.join(os.tmpdir(), `archway-uiprod-golden-${SUFFIX}.sql`);
+        activeRestoreDbName = restoreDbName;
+        activeRestoreDumpFile = dumpFile;
+
+        const dbBackupUrl = new URL(dbAdminUrl.toString());
+        dbBackupUrl.username = BACKUP_ROLE;
+        dbBackupUrl.password = BACKUP_PASSWORD;
+
+        let restoreAdminPool;
+        let restoreAppPool;
+        try {
+          await runPgTool(
+            pgTools,
+            'pg_dump',
+            dbBackupUrl,
+            ['--format=plain', '--no-owner', '--no-privileges', '--strict-names'],
+            { outputFile: dumpFile },
+          );
+          const dumpBytes = fs.statSync(dumpFile).size;
+          assert.ok(dumpBytes > 10_000, `Expected non-trivial pg_dump SQL file, got ${dumpBytes} bytes`);
+
+          await serverPool.query(`DROP DATABASE IF EXISTS ${restoreDbName} WITH (FORCE)`);
+          await serverPool.query(`CREATE DATABASE ${restoreDbName}`);
+
+          const restoreAdminUrl = new URL(ADMIN_URL);
+          restoreAdminUrl.pathname = `/${restoreDbName}`;
+          await runPgTool(pgTools, 'psql', restoreAdminUrl, ['-X', '-q', '-v', 'ON_ERROR_STOP=1'], {
+            inputFile: dumpFile,
+          });
+
+          restoreAdminPool = createCrmPool(restoreAdminUrl.toString(), { max: 4 });
+          restoreAdminPool.on('error', () => {});
+          const rClient = await restoreAdminPool.connect();
+          try {
+            await rClient.query('BEGIN');
+            await rClient.query(`SELECT set_config('crm.app_role', $1, true)`, [APP_ROLE]);
+            await rClient.query(`SELECT set_config('crm.app_password', $1, true)`, [APP_PASSWORD]);
+            await rClient.query(setupAppSql);
+            await rClient.query(`SELECT set_config('crm.backup_role', $1, true)`, [BACKUP_ROLE]);
+            await rClient.query(`SELECT set_config('crm.backup_password', $1, true)`, [BACKUP_PASSWORD]);
+            await rClient.query(setupBackupSql);
+            await rClient.query('COMMIT');
+          } catch (err) {
+            await rClient.query('ROLLBACK').catch(() => {});
+            throw err;
+          } finally {
+            rClient.release();
+          }
+
+          const verifyOut = await runPgTool(
+            pgTools,
+            'psql',
+            restoreAdminUrl,
+            ['-X', '-qAt', '-v', 'ON_ERROR_STOP=1'],
+            {
+              inputFile: path.join(ROOT, 'deploy/single-host/verify-restore.sql'),
+              pgOptions: `-c default_transaction_read_only=on -c row_security=on -c crm.app_role=${APP_ROLE} -c crm.backup_role=${BACKUP_ROLE}`,
+            },
+          );
+          assert.equal(verifyOut.stdout.trim(), 'CRM_RESTORE_READY', `Unexpected verify-restore.sql output: ${verifyOut.stdout}`);
+
+          const restoreAppUrl = new URL(restoreAdminUrl.toString());
+          restoreAppUrl.username = APP_ROLE;
+          restoreAppUrl.password = APP_PASSWORD;
+          restoreAppPool = createCrmPool(restoreAppUrl.toString(), { max: 4 });
+          restoreAppPool.on('error', () => {});
+          await assertNonPrivilegedRuntimeRole(restoreAppPool);
+
+          // Reconcile EVERY SINGLE record in the continuous lineage on the RESTORED database
+          const rCompany = (
+            await withOrgReadQuery(restoreAppPool, GOLDEN_ORG_ID, `SELECT id, name, domain_norm FROM public.crm_companies WHERE id = $1::uuid`, [goldenCompanyId])
+          ).rows[0];
+          assert.deepEqual(rCompany, { id: goldenCompanyId, name: 'Golden Lineage Corp', domain_norm: 'golden-lineage.test' });
+
+          const rPerson = (
+            await withOrgReadQuery(restoreAppPool, GOLDEN_ORG_ID, `SELECT id, first_name, last_name, primary_email_norm FROM public.crm_people WHERE id = $1::uuid`, [goldenPersonId])
+          ).rows[0];
+          assert.deepEqual(rPerson, {
+            id: goldenPersonId,
+            first_name: 'Ada',
+            last_name: 'Lovelace',
+            primary_email_norm: 'founder.buyer@golden-lineage.test',
+          });
+
+          const rIdentities = (
+            await withOrgReadQuery(
+              restoreAppPool,
+              GOLDEN_ORG_ID,
+              `SELECT email_norm, is_primary FROM public.crm_contact_email_identities WHERE person_id = $1::uuid ORDER BY email_norm`,
+              [goldenPersonId],
+            )
+          ).rows;
+          assert.deepEqual(rIdentities, [
+            { email_norm: 'billing@golden-lineage.test', is_primary: false },
+            { email_norm: 'founder.buyer@golden-lineage.test', is_primary: true },
+          ]);
+
+          const rDeal = (
+            await withOrgReadQuery(
+              restoreAppPool,
+              GOLDEN_ORG_ID,
+              `SELECT id, title, company_id, primary_person_id, status, stage_slug, amount_cents, won_at FROM public.crm_deals WHERE id = $1::uuid`,
+              [goldenDealId],
+            )
+          ).rows[0];
+          assert.equal(rDeal.id, goldenDealId);
+          assert.equal(rDeal.company_id, goldenCompanyId);
+          assert.equal(rDeal.primary_person_id, goldenPersonId);
+          assert.equal(rDeal.status, 'won');
+          assert.equal(rDeal.stage_slug, 'closed_won');
+          assert.equal(Number(rDeal.amount_cents), 1_800_000);
+          assert.equal(new Date(rDeal.won_at).toISOString(), new Date(wonDealSource.won_at).toISOString());
+
+          const rQuote = (
+            await withOrgReadQuery(
+              restoreAppPool,
+              GOLDEN_ORG_ID,
+              `SELECT id, deal_id, status, total_cents, signed_at FROM public.crm_quotes WHERE id = $1::uuid`,
+              [goldenQuoteId],
+            )
+          ).rows[0];
+          assert.equal(rQuote.id, goldenQuoteId);
+          assert.equal(rQuote.deal_id, goldenDealId);
+          assert.equal(rQuote.status, 'accepted');
+          assert.equal(Number(rQuote.total_cents), 1_800_000);
+          assert.equal(new Date(rQuote.signed_at).toISOString(), new Date(signedQuoteSource.signed_at).toISOString());
+
+          const rWarrant = (
+            await withOrgReadQuery(
+              restoreAppPool,
+              GOLDEN_ORG_ID,
+              `SELECT action_id, status FROM public.crm_local_warrants WHERE action_id = $1`,
+              [goldenActionId],
+            )
+          ).rows[0];
+          assert.deepEqual(rWarrant, { action_id: goldenActionId, status: 'consumed' });
+
+          const rAudit = (
+            await withOrgReadQuery(
+              restoreAppPool,
+              GOLDEN_ORG_ID,
+              `SELECT id, record_id FROM public.crm_audit_events WHERE id = $1::uuid`,
+              [goldenAuditId],
+            )
+          ).rows[0];
+          assert.deepEqual(rAudit, { id: goldenAuditId, record_id: goldenQuoteId });
+
+          const restoredRevenue = new CrmRevenueRepository(restoreAppPool);
+          const restoredForecast = await restoredRevenue.getQuarterlyForecast(
+            { orgId: GOLDEN_ORG_ID, actorId: 'golden_restore_check', actorKind: 'person', sourceKind: 'api', role: 'admin' },
+            { quarter: currentUtcQuarter, currency: 'USD' },
+          );
+          assert.equal(restoredForecast.totals.closed_won_cents, 1_800_000);
+
+          return `empty org -> CSV (2 ids) -> deal ($18k) -> quote -> warrant -> Astro sign -> won_at -> forecast=$18k -> CRM_RESTORE_READY (${Math.round(dumpBytes / 1024)}KB)`;
+        } finally {
+          await restoreAppPool?.end().catch(() => {});
+          await restoreAdminPool?.end().catch(() => {});
+          await serverPool.query(`DROP DATABASE IF EXISTS ${restoreDbName} WITH (FORCE)`).catch(() => {});
+          activeRestoreDbName = null;
+          fs.rmSync(dumpFile, { force: true });
+          activeRestoreDumpFile = null;
+        }
       },
     );
 

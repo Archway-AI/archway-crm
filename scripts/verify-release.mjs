@@ -140,8 +140,8 @@ async function main() {
     { name: 'N+1 DB loop ratchet (pnpm run test:db-loop-ratchet)', args: ['run', 'test:db-loop-ratchet'] },
     { name: 'Source-grep test ratchet (pnpm run test:source-grep-ratchet)', args: ['run', 'test:source-grep-ratchet'] },
     { name: 'Canonical contracts helpers ratchet (pnpm run test:canonical-helpers-ratchet)', args: ['run', 'test:canonical-helpers-ratchet'] },
-    { name: '48-journey PG18 + loopback HTTP suite (pnpm run verify:founder)', args: ['run', 'verify:founder'] },
-    { name: 'Production Next.js + Astro 11-flow Chromium E2E (pnpm run verify:ui:prod)', args: ['run', 'verify:ui:prod'] },
+    { name: '52-journey PG18 + loopback HTTP suite (pnpm run verify:founder)', args: ['run', 'verify:founder'] },
+    { name: 'Production Next.js + Astro 12-flow Chromium E2E (pnpm run verify:ui:prod)', args: ['run', 'verify:ui:prod'] },
   ];
 
   const results = [];
