@@ -126,6 +126,8 @@ import {
   currentFiscalQuarter,
   DEFAULT_REST_IDEMPOTENCY_HEARTBEAT_MS,
   DEFAULT_REST_IDEMPOTENCY_STALE_IN_PROGRESS_MS,
+  DEFAULT_SNAPSHOT_EXPORT_LIMIT,
+  MAX_SNAPSHOT_EXPORT_LIMIT,
   forecastOutcome,
   IDEMPOTENCY_UNCACHED_CONTENT_TYPE,
   isLivePostgresPool,
@@ -5202,10 +5204,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const csv = parseCsvRecords(parsed.csv_text, parsed.object_slug, parsed.column_map);
     if (parsed.dry_run) {
       const preview = await cfg.repo.previewCsvDedupe(actor, parsed.object_slug, parsed.unique_field, csv.rows);
-      return c.json({ ok: true, dryRun: true, headers: csv.headers, ...preview });
+      return c.json({ ok: true, dryRun: true, headers: csv.headers, warnings: csv.warnings, errors: csv.errors, ...preview });
+    }
+    if (csv.errors.length > 0) {
+      throw new CrmDomainError(422, 'INVALID_CSV_VALUE', csv.errors[0]!.message, {
+        errors: csv.errors,
+        warnings: csv.warnings,
+      });
     }
     const job = await cfg.repo.createBulkIngestJob(actor, parsed.object_slug, parsed.unique_field, csv.rows);
-    return c.json({ ok: true, dryRun: false, headers: csv.headers, job }, 201);
+    return c.json({ ok: true, dryRun: false, headers: csv.headers, warnings: csv.warnings, job }, 201);
   });
 
   app.post('/v1/routing/inbound', async (c) => {
@@ -9712,17 +9720,49 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/analytics/snapshots/export.ndjson', async (c) => {
     const actor = c.get('actor');
     const policy = await snapshotReportPolicy(actor);
-    const rows = await phase4.listSnapshotExportRows(actor.orgId);
-    const filtered = filterAndMaskRevenueReport({ rows }, policy);
+    const rawLimit = c.req.query('limit');
+    let limit = DEFAULT_SNAPSHOT_EXPORT_LIMIT;
+    if (rawLimit !== undefined && rawLimit !== '') {
+      if (!/^\d+$/.test(rawLimit)) {
+        throw new CrmDomainError(
+          422,
+          'INVALID_REQUEST',
+          `limit must be an integer between 1 and ${MAX_SNAPSHOT_EXPORT_LIMIT}`,
+        );
+      }
+      const parsedLimit = Number(rawLimit);
+      if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > MAX_SNAPSHOT_EXPORT_LIMIT) {
+        throw new CrmDomainError(
+          422,
+          'INVALID_REQUEST',
+          `limit must be an integer between 1 and ${MAX_SNAPSHOT_EXPORT_LIMIT}`,
+        );
+      }
+      limit = parsedLimit;
+    }
+    const cursor = c.req.query('cursor') || undefined;
+    const page = await phase4.listSnapshotExportPage(actor.orgId, { limit, cursor });
+    const filtered = filterAndMaskRevenueReport({ rows: page.rows }, policy);
     const hideDealId = getObjectRule(policy, 'deal').hidden_fields.includes('id');
     const ndjson = filtered.rows.map((row) => {
       const visible = applyReadFieldMask(row, policy, 'deal');
       if (hideDealId) delete visible.deal_id;
       return JSON.stringify(visible);
     }).join('\n');
+    const headers: Record<string, string> = {
+      'content-type': 'application/x-ndjson; charset=utf-8',
+      'x-export-row-count': String(filtered.rows.length),
+      'x-export-truncated': page.truncated ? 'true' : 'false',
+      'x-export-limit-rows': String(page.limit),
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    };
+    if (page.truncated && page.nextCursor) {
+      headers['x-export-next-cursor'] = page.nextCursor;
+    }
     return new Response(ndjson, {
       status: 200,
-      headers: { 'content-type': 'application/x-ndjson; charset=utf-8' },
+      headers,
     });
   });
 

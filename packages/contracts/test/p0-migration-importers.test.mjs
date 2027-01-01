@@ -520,3 +520,97 @@ test('R2 P0-4 & P0-5: Work Email, Apollo Contact Id, HubSpot subscription opt-ou
   assert.deepEqual(apollo.people[0]?.external_refs, { apollo_id: 'apollo_ct_101' });
   assert.equal(apollo.people[0]?.custom_fields.apollo_contact_id, undefined);
 });
+
+test('R3 P0-1: rejects fractional decimals in integer *_cents columns across generic CSV and incumbent importers while preserving lossless integer cents', () => {
+  for (const bad of ['100.00', '12345.00', '12345.67', '12,345.67', '12.345,67', '100,00', '12345.5']) {
+    const res = parseMoneyCentsDetailed(bad, { alreadyCents: true });
+    assert.equal(res.cents, undefined, `Expected rejection for ${bad}`);
+    assert.equal(res.invalid, true, `Expected invalid=true for ${bad}`);
+    assert.match(res.warning ?? '', /Fractional value .* invalid for integer \*_cents column/i);
+  }
+  assert.deepEqual(parseMoneyCentsDetailed('1234567', { alreadyCents: true }), { cents: 1_234_567 });
+  assert.deepEqual(parseMoneyCentsDetailed('0', { alreadyCents: true }), { cents: 0 });
+  assert.equal(parseMoneyCentsDetailed(12345.67, { alreadyCents: true }).invalid, true);
+
+  // Generic CSV parser rejects fractional values in arr_cents, amount_cents, total_cents with structured errors + warnings
+  const badDealCsv = parseCsvRecords('title,amount_cents\nCorrupt Deal,12345.67\nValid Deal,1234567', 'deal');
+  assert.equal(badDealCsv.rows[0].amount_cents, undefined);
+  assert.equal(badDealCsv.rows[1].amount_cents, 1_234_567);
+  assert.equal(badDealCsv.errors.length, 1);
+  assert.equal(badDealCsv.errors[0].rowIndex, 0);
+  assert.match(badDealCsv.errors[0].message, /Fractional value "12345\.67" is invalid for integer \*_cents column/);
+  assert.ok(badDealCsv.warnings.some((w) => w.includes('Fractional value "12345.67"')));
+
+  const badCompanyCsv = parseCsvRecords('name,domain_norm,arr_cents\nAcme,acme.io,100.00\nBeta,beta.io,1234567', 'company');
+  assert.equal(badCompanyCsv.rows[0].arr_cents, undefined);
+  assert.equal(badCompanyCsv.rows[1].arr_cents, 1_234_567);
+  assert.equal(badCompanyCsv.errors.length, 1);
+
+  const quoteCsv = parseCsvRecords('title,total_cents,currency\nQ1,1234567,USD\nQ2,12345.67,USD', 'quote');
+  assert.equal(quoteCsv.rows[0].total_cents, 1_234_567);
+  assert.equal(quoteCsv.rows[1].total_cents, undefined);
+  assert.equal(quoteCsv.errors.length, 1);
+
+  // Incumbent importer rejects fractional *_cents with warning and never silently divides by 100
+  const hsFractional = parseIncumbentCrmExport('hubspot', {
+    companiesCsv: 'name,domain_norm,arr_cents\nAcme,acme.io,12345.67',
+    dealsCsv: 'title,amount_cents\nAnnual,100.00',
+  });
+  assert.equal(hsFractional.companies[0].arr_cents, undefined);
+  assert.equal(hsFractional.deals[0].amount_cents, undefined);
+  assert.ok(hsFractional.warnings.some((w) => w.includes('Fractional value "12345.67"')));
+  assert.ok(hsFractional.warnings.some((w) => w.includes('Fractional value "100.00"')));
+
+  // Canonical integer cents export re-imports cleanly with zero warnings
+  const hsExact = parseIncumbentCrmExport('hubspot', {
+    companiesCsv: 'name,domain_norm,arr_cents\nAcme,acme.io,1234567',
+    dealsCsv: 'title,amount_cents\nAnnual,1234567',
+  });
+  assert.equal(hsExact.warnings.length, 0, JSON.stringify(hsExact.warnings));
+  assert.equal(hsExact.companies[0].arr_cents, 1_234_567);
+  assert.equal(hsExact.deals[0].amount_cents, 1_234_567);
+});
+
+test('R3 P0-2: header punctuation/space collisions never reverse explicit opt-out across Generic and all 5 incumbent importers in both column orders', () => {
+  const csvYesNo = [
+    'Record ID,Email,Opted out of email: News US,Opted out of email: News-US,Email Opt In',
+    '1,p@co.example,Yes,No,Yes',
+  ].join('\n');
+  const csvNoYes = [
+    'Record ID,Email,Opted out of email: News US,Opted out of email: News-US,Email Opt In',
+    '1,p@co.example,No,Yes,Yes',
+  ].join('\n');
+  const csvDuplicateHeader = [
+    'Record ID,Email,Opted out of email,Opted out of email,Email Opt In',
+    '1,p@co.example,Yes,No,Yes',
+  ].join('\n');
+
+  for (const [label, csv] of [
+    ['Yes,No', csvYesNo],
+    ['No,Yes', csvNoYes],
+    ['duplicate header', csvDuplicateHeader],
+  ]) {
+    const generic = parseCsvRecords(csv, 'person');
+    assert.equal(generic.rows.length, 1, `generic (${label})`);
+    assert.equal(generic.rows[0].consent_state, 'withdrawn', `generic (${label}) must stay withdrawn`);
+    assert.ok(generic.headerCollisions.length >= 1, `generic (${label}) must detect header collision`);
+    assert.ok(
+      generic.warnings.some((w) => /Normalized header collision:/i.test(w)),
+      `generic (${label}) expected collision warning, got ${JSON.stringify(generic.warnings)}`,
+    );
+
+    for (const source of ['hubspot', 'salesforce', 'folk', 'attio', 'apollo']) {
+      const bundle = parseIncumbentCrmExport(source, { peopleCsv: csv });
+      assert.equal(bundle.people.length, 1, `${source} (${label})`);
+      assert.equal(
+        bundle.people[0].consent_state,
+        'withdrawn',
+        `${source} (${label}) must NEVER flip explicit opt-out to granted`,
+      );
+      assert.ok(
+        bundle.warnings.some((w) => /Normalized header collision:/i.test(w)),
+        `${source} (${label}) expected collision warning, got ${JSON.stringify(bundle.warnings)}`,
+      );
+    }
+  }
+});

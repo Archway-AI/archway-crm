@@ -22,6 +22,7 @@ import {
   type StageGateSpec,
   type VisibilityContext,
 } from '@archwayai/crm-kernel-wasm';
+import { canonicalDefaultPipelineOrderSql } from './default-pipeline.js';
 import { withOrgRead, withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import { UPCOMING_BOOKINGS_SQL } from './upcoming-bookings.js';
 import {
@@ -108,9 +109,10 @@ export async function resolvePipelineWonStageSlug(
      JOIN public.crm_pipelines p
        ON p.org_id = s.org_id AND p.id = s.pipeline_id
      WHERE s.stage_category = 'won'
-       AND (($1::text IS NOT NULL AND p.slug = $1) OR (p.is_default = true AND p.archived_at IS NULL))
+       AND (($1::text IS NOT NULL AND p.slug = $1) OR p.archived_at IS NULL)
      ORDER BY
        CASE WHEN $1::text IS NOT NULL AND p.slug = $1 THEN 0 ELSE 1 END ASC,
+       ${canonicalDefaultPipelineOrderSql('p')},
        s.position ASC,
        s.id ASC
      LIMIT 1`,
@@ -4346,15 +4348,17 @@ export class CrmRepository {
       this.pool,
       ctx.orgId,
       `WITH all_pips AS (
-           SELECT id, slug, name, description, currency, display_order, is_default
+           SELECT id, slug, name, description, currency, display_order, is_default, created_at
            FROM public.crm_pipelines
            WHERE archived_at IS NULL
-           ORDER BY display_order ASC, is_default DESC, slug ASC
+           ORDER BY display_order ASC, is_default DESC, created_at ASC, slug ASC
          ),
          chosen_pip AS (
-           SELECT * FROM all_pips
+           SELECT id, slug, name, description, currency, display_order, is_default
+           FROM all_pips
            WHERE ($1::text IS NOT NULL AND slug = $1)
               OR ($1::text IS NULL)
+           ORDER BY ${canonicalDefaultPipelineOrderSql()}
            LIMIT 1
          ),
          deal_links AS (
@@ -5567,8 +5571,10 @@ export class CrmRepository {
                    WHERE s.org_id = p.org_id AND s.pipeline_id = p.id
                    ORDER BY s.position ASC LIMIT 1) AS first_stage
            FROM public.crm_pipelines p
-           WHERE ($1::text IS NULL AND p.is_default = true) OR p.slug = $1
-           ORDER BY p.is_default DESC LIMIT 1`,
+           WHERE p.archived_at IS NULL
+             AND (($1::text IS NOT NULL AND p.slug = $1) OR $1::text IS NULL)
+           ORDER BY ${canonicalDefaultPipelineOrderSql('p')}
+           LIMIT 1`,
           [input.pipeline_slug ?? null],
         );
         const pip = pipRes.rows[0];

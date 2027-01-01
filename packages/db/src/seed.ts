@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Pool } from 'pg';
+import { CANONICAL_DEFAULT_PIPELINE_ORDER_SQL } from './default-pipeline.js';
 import { createCrmPool, withOrgReadQuery } from './pool.js';
 import { CrmRepository, type ActorContext } from './repository.js';
 
@@ -80,7 +81,7 @@ async function probeWorkspaceInitialization(pool: Pool, orgId: string): Promise<
        (SELECT slug
         FROM public.crm_pipelines
         WHERE archived_at IS NULL
-        ORDER BY is_default DESC, display_order ASC, slug ASC
+        ORDER BY ${CANONICAL_DEFAULT_PIPELINE_ORDER_SQL}
         LIMIT 1) AS default_pipeline_slug,
        (SELECT revision
         FROM public.crm_config_revisions

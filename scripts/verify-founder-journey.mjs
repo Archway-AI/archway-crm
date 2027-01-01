@@ -3074,6 +3074,7 @@ async function main() {
       assert.equal(adminExport.headers.get('x-export-limit-rows'), '10000');
       assert.equal(adminExport.headers.get('x-export-limit-bytes'), String(25 * 1024 * 1024));
       assert.ok(adminExport.text.includes("'=SUM(1,2)"), `Expected formula neutralization in:\n${adminExport.text}`);
+      assert.ok(adminExport.text.includes(',500000,'), `Expected exact integer minor units 500000 under arr_cents in:\n${adminExport.text}`);
 
       const parsedAdmin = parsePreviewCsv(adminExport.text);
       const dbRows = (
@@ -3112,7 +3113,8 @@ async function main() {
       assert.equal(aliceExport.status, 200, aliceExport.text);
       assert.equal(aliceExport.headers.get('x-export-row-count'), '1');
       assert.equal(aliceExport.text.includes('Bob Confidential Co'), false);
-      assert.equal(aliceExport.text.includes('5000.00'), false, 'Hidden field arr_cents must be masked in CSV export');
+      assert.equal(aliceExport.text.includes('arr_cents'), false, 'Hidden header arr_cents must be stripped in CSV export');
+      assert.equal(aliceExport.text.includes('500000'), false, 'Hidden field arr_cents value must be masked in CSV export');
       return 'headers exact, formula neutralized, RBAC masked arr_cents + row_scope, 2/2 reconciled with PG18';
     });
 

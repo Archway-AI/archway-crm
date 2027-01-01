@@ -7,6 +7,7 @@ import {
   createCrmPool,
   CrmPhase2Repository,
   CrmPhase4Repository,
+  CrmPipelineAdminRepository,
   CrmRepository,
   withOrgTx,
 } from '../dist/index.js';
@@ -736,5 +737,280 @@ describe('Astra 6.3 R2 P0-2..P0-5: generic deal import, money/partial-update saf
     });
     assert.equal(singleEffects.run.status, 'stopped_consent');
     assert.equal(singleEffects.prop.status, 'expired');
+  });
+
+  it('R3 P0-3: preserves unkeyed duplicate deals in both row orders ($20k total), persists secondary associations via crm_record_links + warns on unresolved additional IDs, previews dry-run list memberships, and enforces net-new apply quota', async () => {
+    const b2bPack = JSON.parse(
+      readFileSync(new URL('../../../packs/b2b-core.crm.json', import.meta.url), 'utf8'),
+    );
+
+    // 1. Astra's exact unkeyed duplicate deal CSV in BOTH row orders -> 2 deals totaling $20,000 every time!
+    const orders = [
+      {
+        label: '12000_then_8000',
+        orgId: 'org_r3_p0_3_deals_fwd',
+        csv: [
+          'Deal Name,Amount,Close Date',
+          'Renewal,12000,2027-05-01',
+          'Renewal,8000,2027-07-01',
+        ].join('\n'),
+      },
+      {
+        label: '8000_then_12000',
+        orgId: 'org_r3_p0_3_deals_rev',
+        csv: [
+          'Deal Name,Amount,Close Date',
+          'Renewal,8000,2027-07-01',
+          'Renewal,12000,2027-05-01',
+        ].join('\n'),
+      },
+    ];
+    for (const testCase of orders) {
+      const ctx = { ...baseCtx, orgId: testCase.orgId };
+      await repo.applyConfigPack(ctx, b2bPack, { dryRun: false });
+
+      const dry = await phase4.executeIncumbentMigration(ctx, {
+        source: 'hubspot',
+        dryRun: true,
+        dealsCsv: testCase.csv,
+      });
+      assert.equal(dry.would_create.deals, 2, `${testCase.label}: dry-run must plan 2 deals`);
+      assert.equal(dry.total_deal_amount_by_currency.USD, 2_000_000, `${testCase.label}: dry-run must total $20,000`);
+      assert.ok(
+        dry.warnings.some((w) => /preserved 2 unkeyed deals with duplicate title "Renewal"/i.test(w)),
+        `${testCase.label}: expected informational duplicate unkeyed deal warning, got ${JSON.stringify(dry.warnings)}`,
+      );
+
+      const live = await phase4.executeIncumbentMigration(ctx, {
+        source: 'hubspot',
+        dealsCsv: testCase.csv,
+      });
+      assert.equal(live.created.deals, 2, `${testCase.label}: live apply must create 2 deals`);
+      assert.equal(live.total_deal_amount_by_currency.USD, 2_000_000);
+      const rows = (await repo.queryRecords(ctx, 'deal', { limit: 10 })).rows;
+      assert.equal(rows.length, 2, `${testCase.label}: PG must hold 2 distinct Renewal deals`);
+      const amounts = rows.map((r) => Number(r.amount_cents)).sort((a, b) => a - b);
+      assert.deepEqual(amounts, [800_000, 1_200_000]);
+    }
+
+    // 2. Secondary associations persisted via crm_record_links + explicit additional_associations_unlinked warning for unresolved IDs
+    const assocCtx = { ...baseCtx, orgId: 'org_r3_p0_3_assoc_lists_quota' };
+    await repo.applyConfigPack(assocCtx, b2bPack, { dryRun: false });
+
+    // Dry-run with lists MUST report exact planned lists & list memberships while leaving crm_lists empty
+    const dryWithLists = await phase4.executeIncumbentMigration(assocCtx, {
+      source: 'hubspot',
+      dryRun: true,
+      companiesCsv: [
+        'Record ID,Company Name,Company Domain Name',
+        'c1,Primary Co,primary.example',
+        'c2,Secondary Co,secondary.example',
+      ].join('\n'),
+      peopleCsv: [
+        'Record ID,First Name,Last Name,Email,Associated Company IDs,Lists',
+        'p1,Ada,Lovelace,ada@primary.example,"c1; c2","VIP Buyers; Q2 Targets"',
+        'p2,Grace,Hopper,grace@primary.example,c1,VIP Buyers',
+      ].join('\n'),
+      dealsCsv: [
+        'Record ID,Deal Name,Deal Stage,Amount,Associated Company IDs,Associated Contact IDs',
+        'd1,Multi-Stakeholder Rollout,Proposal,50000,"c1; c2; c_ghost","p1; p2; p_ghost"',
+      ].join('\n'),
+    });
+    assert.equal(dryWithLists.lists_planned, 2);
+    assert.equal(dryWithLists.list_memberships_planned, 3);
+    assert.ok(
+      dryWithLists.warnings.some((w) => w.includes('c_ghost') && w.includes('additional_associations_unlinked=1')),
+      JSON.stringify(dryWithLists.warnings),
+    );
+    assert.ok(
+      dryWithLists.warnings.some((w) => w.includes('p_ghost') && w.includes('additional_associations_unlinked=1')),
+      JSON.stringify(dryWithLists.warnings),
+    );
+    const listsAfterDry = await withOrgTx(appPool, assocCtx.orgId, async (client) => {
+      const r1 = await client.query(
+        `SELECT COUNT(*)::int AS cnt FROM public.crm_lists WHERE slug IN ('vip_buyers', 'q2_targets')`,
+      );
+      const r2 = await client.query(`SELECT COUNT(*)::int AS cnt FROM public.crm_list_entries`);
+      return { lists: r1.rows[0].cnt, entries: r2.rows[0].cnt };
+    });
+    assert.deepEqual(listsAfterDry, { lists: 0, entries: 0 }, 'dry_run must not write migrated crm_lists or crm_list_entries');
+
+    // Live apply creates companies, people, deals, lists, AND secondary crm_record_links
+    const liveAssoc = await phase4.executeIncumbentMigration(assocCtx, {
+      source: 'hubspot',
+      companiesCsv: [
+        'Record ID,Company Name,Company Domain Name',
+        'c1,Primary Co,primary.example',
+        'c2,Secondary Co,secondary.example',
+      ].join('\n'),
+      peopleCsv: [
+        'Record ID,First Name,Last Name,Email,Associated Company IDs,Lists',
+        'p1,Ada,Lovelace,ada@primary.example,"c1; c2","VIP Buyers; Q2 Targets"',
+        'p2,Grace,Hopper,grace@primary.example,c1,VIP Buyers',
+      ].join('\n'),
+      dealsCsv: [
+        'Record ID,Deal Name,Deal Stage,Amount,Associated Company IDs,Associated Contact IDs',
+        'd1,Multi-Stakeholder Rollout,Proposal,50000,"c1; c2; c_ghost","p1; p2; p_ghost"',
+      ].join('\n'),
+    });
+    assert.equal(liveAssoc.imported.lists, 2);
+    assert.equal(liveAssoc.imported.listEntries, 3);
+    assert.ok(
+      liveAssoc.warnings.some((w) => w.includes('c_ghost') && w.includes('additional_associations_unlinked=1')),
+      JSON.stringify(liveAssoc.warnings),
+    );
+    assert.ok(
+      liveAssoc.warnings.some((w) => w.includes('p_ghost') && w.includes('additional_associations_unlinked=1')),
+      JSON.stringify(liveAssoc.warnings),
+    );
+
+    const cos = (await repo.queryRecords(assocCtx, 'company', { limit: 10 })).rows;
+    const c1 = cos.find((c) => c.domain_norm === 'primary.example');
+    const c2 = cos.find((c) => c.domain_norm === 'secondary.example');
+    const ppl = (await repo.queryRecords(assocCtx, 'person', { limit: 10 })).rows;
+    const p1 = ppl.find((p) => p.primary_email_norm === 'ada@primary.example');
+    const p2 = ppl.find((p) => p.primary_email_norm === 'grace@primary.example');
+    const deal = (await repo.queryRecords(assocCtx, 'deal', { limit: 10 })).rows[0];
+    assert.equal(deal.company_id, c1.id);
+    assert.equal(deal.primary_person_id, p1.id);
+
+    const links = await withOrgTx(appPool, assocCtx.orgId, async (client) => {
+      const r = await client.query(
+        `SELECT relation_slug, source_object_slug, source_record_id, target_object_slug, target_record_id, role
+         FROM public.crm_record_links`,
+      );
+      return r.rows;
+    });
+    assert.ok(
+      links.some(
+        (l) =>
+          l.relation_slug === 'deal_buying_committee' &&
+          l.source_record_id === deal.id &&
+          l.target_record_id === p2.id,
+      ),
+      `Expected secondary contact p2 linked to deal via crm_record_links, got ${JSON.stringify(links)}`,
+    );
+    assert.ok(
+      links.some(
+        (l) =>
+          l.relation_slug === 'associated_company' &&
+          l.source_record_id === deal.id &&
+          l.target_record_id === c2.id,
+      ),
+      `Expected secondary company c2 linked to deal via crm_record_links, got ${JSON.stringify(links)}`,
+    );
+    assert.ok(
+      links.some(
+        (l) =>
+          l.relation_slug === 'associated_company' &&
+          l.source_record_id === p1.id &&
+          l.target_record_id === c2.id,
+      ),
+      `Expected secondary company c2 linked to person p1 via crm_record_links, got ${JSON.stringify(links)}`,
+    );
+
+    // 3. Apply-time record quota counts net NEW records (5 existing records: 2 companies + 2 people + 1 deal)
+    await phase4.updateOrgQuotas(assocCtx, { max_records: 5 });
+
+    // Update-only re-import of all 5 existing records MUST PASS even at 5/5 quota!
+    const updateOnly = await phase4.executeIncumbentMigration(assocCtx, {
+      source: 'hubspot',
+      companiesCsv: [
+        'Record ID,Company Name,Company Domain Name,Industry',
+        'c1,Primary Co Updated,primary.example,FinTech',
+        'c2,Secondary Co Updated,secondary.example,Cloud',
+      ].join('\n'),
+      peopleCsv: [
+        'Record ID,Job Title',
+        'p1,CTO',
+        'p2,VP Eng',
+      ].join('\n'),
+      dealsCsv: 'Record ID,Deal Name,Amount\nd1,Multi-Stakeholder Rollout,55000',
+    });
+    assert.equal(updateOnly.updated.companies, 2);
+    assert.equal(updateOnly.updated.people, 2);
+    assert.equal(updateOnly.updated.deals, 1);
+    assert.equal(updateOnly.created.companies, 0);
+    assert.equal(updateOnly.created.people, 0);
+    assert.equal(updateOnly.created.deals, 0);
+
+    // Creating 1 net new record at 5/5 quota MUST fail with 429 QUOTA_EXCEEDED and roll back updates atomically
+    await assert.rejects(
+      () =>
+        phase4.executeIncumbentMigration(assocCtx, {
+          source: 'hubspot',
+          dealsCsv: [
+            'Record ID,Deal Name,Amount',
+            'd1,Should Rollback,99000',
+            'd_over,Quota Breaker,10000',
+          ].join('\n'),
+        }),
+      (err) => err?.status === 429 && err?.code === 'QUOTA_EXCEEDED',
+    );
+    const dealAfterRollback = (await repo.getRecord(assocCtx, 'deal', deal.id)).record;
+    assert.equal(dealAfterRollback.title, 'Multi-Stakeholder Rollout');
+    assert.equal(Number(dealAfterRollback.amount_cents), 5_500_000);
+  });
+
+  it('R3 S5-D: canonical default pipeline resolver aligns board display, deal migration, and inbound routing after switching default pipeline', async () => {
+    const ctx = { ...baseCtx, orgId: 'org_r3_s5_d_default_pipeline' };
+    const b2bPack = JSON.parse(
+      readFileSync(new URL('../../../packs/b2b-core.crm.json', import.meta.url), 'utf8'),
+    );
+    await repo.applyConfigPack(ctx, b2bPack, { dryRun: false });
+
+    const pipAdmin = new CrmPipelineAdminRepository(appPool, repo);
+    // Create a second pipeline with HIGHER display_order (2 > 0) and set it as default
+    const secondPip = await pipAdmin.createPipeline(ctx, {
+      slug: 'enterprise_direct',
+      name: 'Enterprise Direct',
+      currency: 'USD',
+      display_order: 2,
+      is_default: false,
+      stages: [
+        { slug: 'ent_qual', name: 'Qualification', position: 0, probability_bps: 2000, stage_category: 'open' },
+        { slug: 'ent_prop', name: 'Proposal', position: 1, probability_bps: 6000, stage_category: 'open' },
+        { slug: 'ent_won', name: 'Closed Won', position: 2, probability_bps: 10000, stage_category: 'won' },
+      ],
+    });
+    assert.equal(secondPip.slug, 'enterprise_direct');
+
+    // Switch default to enterprise_direct while sales keeps display_order=0 < 2!
+    const promoted = await pipAdmin.setDefaultPipeline(ctx, 'enterprise_direct');
+    assert.equal(promoted.is_default, true);
+    assert.equal(promoted.display_order, 2);
+
+    // 1. Opening pipeline board WITHOUT explicit pipeline_slug resolves to enterprise_direct
+    const board = await repo.getPipelineBoard(ctx);
+    assert.equal(board.pipeline.slug, 'enterprise_direct');
+    assert.equal(board.pipeline.is_default, true);
+
+    // 2. Importing an unassigned deal WITHOUT defaultPipelineSlug resolves to enterprise_direct
+    const mig = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      dealsCsv: 'Record ID,Deal Name,Deal Stage,Amount\nd_unassigned,Unassigned Enterprise Deal,Proposal,75000',
+    });
+    assert.equal(mig.created.deals, 1);
+    const importedDeal = (await repo.queryRecords(ctx, 'deal', { limit: 10 })).rows[0];
+    assert.equal(importedDeal.pipeline_slug, 'enterprise_direct');
+    assert.equal(importedDeal.stage_slug, 'ent_prop');
+
+    // 3. Re-opening board without pipeline_slug displays the newly imported deal
+    const boardWithDeal = await repo.getPipelineBoard(ctx);
+    assert.equal(boardWithDeal.pipeline.slug, 'enterprise_direct');
+    assert.equal(boardWithDeal.totals.dealCount, 1);
+    assert.equal(boardWithDeal.columns.flatMap((c) => c.deals)[0]?.title, 'Unassigned Enterprise Deal');
+
+    // 4. Inbound lead routing without explicit pipeline_slug also creates deal in enterprise_direct
+    const routed = await repo.routeInboundLead(ctx, {
+      email: 'vp@enterprise-inbound.example',
+      first_name: 'Morgan',
+      company_name: 'Enterprise Inbound Inc',
+      company_domain: 'enterprise-inbound.example',
+      create_deal: true,
+      deal_title: 'Inbound Enterprise Deal',
+    });
+    assert.equal(routed.deal?.pipeline_slug, 'enterprise_direct');
+    assert.equal(routed.deal?.stage_slug, 'ent_qual');
   });
 });
