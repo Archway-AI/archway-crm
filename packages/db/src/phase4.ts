@@ -19,10 +19,17 @@ import { UPCOMING_BOOKINGS_SQL } from './upcoming-bookings.js';
 import { CrmDomainError, type ActorContext, type CrmRepository } from './repository.js';
 
 export interface MigrationConflict {
-  object: 'company' | 'deal';
-  reason: 'multiple_title_matches' | 'existing_has_external_id' | 'multiple_external_id_matches' | 'multiple_name_matches';
+  object: 'company' | 'person' | 'deal';
+  reason:
+    | 'multiple_title_matches'
+    | 'existing_has_external_id'
+    | 'multiple_external_id_matches'
+    | 'multiple_name_matches'
+    | 'identity_conflict';
   incoming_title?: string;
   incoming_name?: string;
+  incoming_email?: string;
+  incoming_domain?: string;
   incoming_external_id?: string | null;
   company_id?: string | null;
   matched_ids: string[];
@@ -455,14 +462,26 @@ export class CrmPhase4Repository {
 
       const companyIdByDomain = new Map<string, string>();
       const companyIdByName = new Map<string, string>();
+      const companyIdByExtId = new Map<string, string>();
       const dryCompanyKeyByDomain = new Map<string, string>();
       const dryCompanyKeyByName = new Map<string, string>();
+      const dryCompanyKeyByExtId = new Map<string, string>();
       const personIdByEmail = new Map<string, string>();
+      const personIdByExtId = new Map<string, string>();
+      const dryPersonKeyByEmail = new Map<string, string>();
+      const dryPersonKeyByExtId = new Map<string, string>();
       const auditObjSlugs: string[] = [];
       const auditRecIds: string[] = [];
       const auditActions: string[] = [];
       const auditChanges: string[] = [];
       const extRefKey = `${input.source}_id`;
+
+      const asStringList = (val: unknown): string[] =>
+        Array.isArray(val)
+          ? val
+              .map((v) => (typeof v === 'string' ? v.trim() : ''))
+              .filter(Boolean)
+          : [];
 
       const mergeObj = (a: unknown, b: unknown): Record<string, unknown> => ({
         ...(a && typeof a === 'object' && !Array.isArray(a) ? (a as Record<string, unknown>) : {}),
@@ -510,7 +529,7 @@ export class CrmPhase4Repository {
       ): boolean => collectExternalIds(refs, primaryExtId).length > 0;
 
       // =====================================================================
-      // 1. COMPANIES (Non-destructive partial re-imports + authoritative ext_id)
+      // 1. COMPANIES (Authoritative external IDs BEFORE domain/name matching)
       // =====================================================================
       interface PreparedCompany {
         name: string | null;
@@ -556,10 +575,11 @@ export class CrmPhase4Repository {
           external_refs: refs,
           custom_fields: mergeObj(c.custom_fields, undefined),
         };
-        const dedupeKey = normDom
-          ? `dom:${normDom}`
-          : extId
-            ? `ext:${extId}`
+        // Key by authoritative ext_id FIRST so two distinct external IDs sharing a domain never silently collapse
+        const dedupeKey = extId
+          ? `ext:${extId}`
+          : normDom
+            ? `dom:${normDom}`
             : `name:${(rawName ?? '').toLowerCase()}`;
         const prev = dedupedCompanies.get(dedupeKey);
         dedupedCompanies.set(dedupeKey, prev ? mergeCompany(prev, item) : item);
@@ -615,6 +635,7 @@ export class CrmPhase4Repository {
             const list = existingByExtId.get(row.ext_id) ?? [];
             list.push(row);
             existingByExtId.set(row.ext_id, list);
+            if (!companyIdByExtId.has(row.ext_id)) companyIdByExtId.set(row.ext_id, row.id);
           }
           const lower = row.name.toLowerCase();
           const nameList = existingByLowerName.get(lower) ?? [];
@@ -622,8 +643,71 @@ export class CrmPhase4Repository {
           existingByLowerName.set(lower, nameList);
         }
 
+        // Detect intra-batch domain collisions across distinct external IDs BEFORE staging writes
+        const batchDomainGroups = new Map<string, Array<{ idx: number; item: PreparedCompany }>>();
+        preparedCompanies.forEach((item, idx) => {
+          if (!item.domain_norm) return;
+          const list = batchDomainGroups.get(item.domain_norm) ?? [];
+          list.push({ idx, item });
+          batchDomainGroups.set(item.domain_norm, list);
+        });
+
+        const skippedBatchCoIndices = new Set<number>();
+        for (const [dom, group] of batchDomainGroups.entries()) {
+          if (group.length <= 1) continue;
+          const distinctExtIds = [...new Set(group.map((g) => g.item.ext_id).filter((v): v is string => Boolean(v)))];
+          if (distinctExtIds.length > 1) {
+            const existingDomOwner = existingByDomain.get(dom);
+            const ownerEntry = existingDomOwner?.ext_id
+              ? group.find((g) => g.item.ext_id === existingDomOwner.ext_id)
+              : undefined;
+            if (!ownerEntry) {
+              for (const g of group) skippedBatchCoIndices.add(g.idx);
+              conflicts.push({
+                object: 'company',
+                reason: 'identity_conflict',
+                incoming_name: group.map((g) => g.item.name).filter(Boolean).join(' / ') || undefined,
+                incoming_domain: dom,
+                incoming_external_id: distinctExtIds.join(', '),
+                matched_ids: existingDomOwner ? [existingDomOwner.id] : [],
+                existing_external_ids: distinctExtIds,
+                action: 'skipped',
+              });
+              warnings.push(
+                `${input.source}: identity conflict — multiple distinct external IDs (${distinctExtIds.join(', ')}) share domain "${dom}" in the same import batch (skipped)`,
+              );
+            }
+          } else if (distinctExtIds.length === 1 && group.length > 1) {
+            // One keyed row + one unkeyed row sharing a domain in the same batch
+            const keyed = group.find((g) => Boolean(g.item.ext_id))!;
+            for (const g of group) {
+              if (g.idx === keyed.idx) continue;
+              if (confirmAmbiguous) {
+                keyed.item = mergeCompany(keyed.item, g.item);
+                preparedCompanies[keyed.idx] = keyed.item;
+                skippedBatchCoIndices.add(g.idx);
+              } else {
+                skippedBatchCoIndices.add(g.idx);
+                conflicts.push({
+                  object: 'company',
+                  reason: 'existing_has_external_id',
+                  incoming_name: g.item.name ?? undefined,
+                  incoming_domain: dom,
+                  matched_ids: [],
+                  existing_external_ids: [keyed.item.ext_id!],
+                  action: 'skipped',
+                });
+                warnings.push(
+                  `${input.source}: unkeyed company row "${g.item.name ?? dom}" shares domain "${dom}" with keyed row "${keyed.item.ext_id}" in the same batch (skipped)`,
+                );
+              }
+            }
+          }
+        }
+
         const coUpdatesById = new Map<string, { existing: ExistingCompanyRow; company: PreparedCompany }>();
         const coInserts: PreparedCompany[] = [];
+        const claimedDomainTargets = new Map<string, string>();
 
         const stageCoUpdate = (existing: ExistingCompanyRow, company: PreparedCompany) => {
           const prev = coUpdatesById.get(existing.id);
@@ -631,40 +715,62 @@ export class CrmPhase4Repository {
             existing,
             company: prev ? mergeCompany(prev.company, company) : company,
           });
-          if (existing.domain_norm) companyIdByDomain.set(existing.domain_norm.toLowerCase(), existing.id);
-          if (company.domain_norm) companyIdByDomain.set(company.domain_norm.toLowerCase(), existing.id);
+          const effectiveDomain = company.domain_norm ?? existing.domain_norm;
+          if (effectiveDomain) {
+            claimedDomainTargets.set(effectiveDomain.toLowerCase(), existing.id);
+            companyIdByDomain.set(effectiveDomain.toLowerCase(), existing.id);
+          }
+          if (existing.domain_norm && !company.domain_norm) {
+            companyIdByDomain.set(existing.domain_norm.toLowerCase(), existing.id);
+          }
           companyIdByName.set(existing.name.toLowerCase(), existing.id);
           if (company.name) companyIdByName.set(company.name.toLowerCase(), existing.id);
+          if (existing.ext_id) companyIdByExtId.set(existing.ext_id, existing.id);
+          if (company.ext_id) companyIdByExtId.set(company.ext_id, existing.id);
         };
 
-        for (const c of preparedCompanies) {
-          if (c.domain_norm) {
-            const byDom = existingByDomain.get(c.domain_norm);
-            if (byDom) {
-              stageCoUpdate(byDom, c);
-              continue;
-            }
-            if (c.ext_id) {
-              const extMatches = (existingByExtId.get(c.ext_id) ?? []).filter((r) => r.domain_norm === null);
-              if (extMatches.length === 1) {
-                stageCoUpdate(extMatches[0]!, c);
-                continue;
-              }
-            }
-            coInserts.push(c);
-            continue;
-          }
+        for (let idx = 0; idx < preparedCompanies.length; idx++) {
+          if (skippedBatchCoIndices.has(idx)) continue;
+          const c = preparedCompanies[idx]!;
 
+          // 1. Authoritative external ID matching ALWAYS runs BEFORE domain/name matching
           if (c.ext_id) {
             const extMatches = existingByExtId.get(c.ext_id) ?? [];
             if (extMatches.length === 1) {
-              stageCoUpdate(extMatches[0]!, c);
-            } else if (extMatches.length > 1) {
+              const existing = extMatches[0]!;
+              if (c.domain_norm && c.domain_norm !== existing.domain_norm?.toLowerCase()) {
+                const domOwner = existingByDomain.get(c.domain_norm);
+                const claimedBy = claimedDomainTargets.get(c.domain_norm);
+                if ((domOwner && domOwner.id !== existing.id) || (claimedBy && claimedBy !== existing.id)) {
+                  conflicts.push({
+                    object: 'company',
+                    reason: 'identity_conflict',
+                    incoming_name: c.name ?? undefined,
+                    incoming_domain: c.domain_norm,
+                    incoming_external_id: c.ext_id,
+                    matched_ids: [existing.id, ...(domOwner && domOwner.id !== existing.id ? [domOwner.id] : [])],
+                    existing_external_ids: [
+                      ...collectExternalIds(existing.external_refs, existing.ext_id),
+                      ...(domOwner ? collectExternalIds(domOwner.external_refs, domOwner.ext_id) : []),
+                    ],
+                    action: 'skipped',
+                  });
+                  warnings.push(
+                    `${input.source}: identity conflict — company external ID "${c.ext_id}" cannot update domain to "${c.domain_norm}" because another company already owns that domain (skipped)`,
+                  );
+                  continue;
+                }
+              }
+              stageCoUpdate(existing, c);
+              continue;
+            }
+            if (extMatches.length > 1) {
               const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
               conflicts.push({
                 object: 'company',
                 reason: 'multiple_external_id_matches',
                 incoming_name: c.name ?? undefined,
+                incoming_domain: c.domain_norm ?? undefined,
                 incoming_external_id: c.ext_id,
                 matched_ids: extMatches.map((r) => r.id),
                 existing_external_ids: extMatches.map((r) => r.ext_id).filter((v): v is string => Boolean(v)),
@@ -674,11 +780,93 @@ export class CrmPhase4Repository {
                 `${input.source}: company external ID "${c.ext_id}" matched ${extMatches.length} existing companies (${action})`,
               );
               if (confirmAmbiguous) stageCoUpdate(extMatches[0]!, c);
-            } else if (c.name) {
+              continue;
+            }
+
+            // Incoming ext_id does NOT match any existing ext_id in PostgreSQL
+            if (c.domain_norm) {
+              const byDom = existingByDomain.get(c.domain_norm);
+              if (byDom) {
+                if (byDom.ext_id && byDom.ext_id !== c.ext_id) {
+                  // NEVER silently overwrite ID 1 with ID 2
+                  conflicts.push({
+                    object: 'company',
+                    reason: 'identity_conflict',
+                    incoming_name: c.name ?? undefined,
+                    incoming_domain: c.domain_norm,
+                    incoming_external_id: c.ext_id,
+                    matched_ids: [byDom.id],
+                    existing_external_ids: collectExternalIds(byDom.external_refs, byDom.ext_id),
+                    action: 'skipped',
+                  });
+                  warnings.push(
+                    `${input.source}: identity conflict — incoming company external ID "${c.ext_id}" collides with existing company "${byDom.name}" (external ID "${byDom.ext_id}") on domain "${c.domain_norm}" (skipped)`,
+                  );
+                  continue;
+                }
+                if (hasAnyExternalId(byDom.external_refs, byDom.ext_id)) {
+                  const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
+                  conflicts.push({
+                    object: 'company',
+                    reason: 'identity_conflict',
+                    incoming_name: c.name ?? undefined,
+                    incoming_domain: c.domain_norm,
+                    incoming_external_id: c.ext_id,
+                    matched_ids: [byDom.id],
+                    existing_external_ids: collectExternalIds(byDom.external_refs, byDom.ext_id),
+                    action,
+                  });
+                  warnings.push(
+                    `${input.source}: identity conflict — incoming company external ID "${c.ext_id}" collides with existing externally-keyed company "${byDom.name}" on domain "${c.domain_norm}" (${action})`,
+                  );
+                  if (confirmAmbiguous) stageCoUpdate(byDom, c);
+                  continue;
+                }
+                // Existing company has no external_refs yet: adopt and attach ext_id
+                stageCoUpdate(byDom, c);
+                continue;
+              }
+              if (claimedDomainTargets.has(c.domain_norm)) {
+                conflicts.push({
+                  object: 'company',
+                  reason: 'identity_conflict',
+                  incoming_name: c.name ?? undefined,
+                  incoming_domain: c.domain_norm,
+                  incoming_external_id: c.ext_id,
+                  matched_ids: [],
+                  existing_external_ids: [c.ext_id],
+                  action: 'skipped',
+                });
+                warnings.push(
+                  `${input.source}: identity conflict — domain "${c.domain_norm}" already claimed in this batch for external ID "${c.ext_id}" (skipped)`,
+                );
+                continue;
+              }
+              claimedDomainTargets.set(c.domain_norm, `insert:${c.ext_id}`);
+              coInserts.push(c);
+              continue;
+            }
+
+            if (c.name) {
               coInserts.push(c);
             } else {
               warnings.push(`${input.source}: skipped company row with external ID "${c.ext_id}" (no existing match and no name/domain)`);
             }
+            continue;
+          }
+
+          // 2. Unkeyed incoming company (no ext_id): match by domain, else by unkeyed lowercase name
+          if (c.domain_norm) {
+            const byDom = existingByDomain.get(c.domain_norm);
+            if (byDom) {
+              stageCoUpdate(byDom, c);
+              continue;
+            }
+            if (claimedDomainTargets.has(c.domain_norm)) {
+              continue;
+            }
+            claimedDomainTargets.set(c.domain_norm, `insert:dom:${c.domain_norm}`);
+            coInserts.push(c);
             continue;
           }
 
@@ -715,6 +903,7 @@ export class CrmPhase4Repository {
             const key = `dry_co:${idx}`;
             if (c.domain_norm) dryCompanyKeyByDomain.set(c.domain_norm.toLowerCase(), key);
             if (c.name) dryCompanyKeyByName.set(c.name.toLowerCase(), key);
+            if (c.ext_id) dryCompanyKeyByExtId.set(c.ext_id, key);
           });
         } else {
           if (coUpdates.length > 0) {
@@ -726,10 +915,11 @@ export class CrmPhase4Repository {
               arr_cents: string | null;
               currency: string;
               lifecycle_stage: string;
+              ext_id: string | null;
             }>(
               `UPDATE public.crm_companies AS co
                SET name = COALESCE(NULLIF(u.name, ''), co.name),
-                   domain_norm = COALESCE(co.domain_norm, u.domain_norm),
+                   domain_norm = COALESCE(u.domain_norm, co.domain_norm),
                    industry = COALESCE(u.industry, co.industry),
                    arr_cents = COALESCE(u.arr_cents, co.arr_cents),
                    currency = COALESCE(u.currency, co.currency),
@@ -741,7 +931,7 @@ export class CrmPhase4Repository {
                  $1::uuid[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::text[], $7::text[], $8::jsonb[], $9::jsonb[]
                ) AS u(id, name, domain_norm, industry, arr_cents, currency, lifecycle_stage, external_refs, custom_fields)
                WHERE co.id = u.id
-               RETURNING co.id, co.name, co.domain_norm, co.industry, co.arr_cents::text, co.currency, co.lifecycle_stage`,
+               RETURNING co.id, co.name, co.domain_norm, co.industry, co.arr_cents::text, co.currency, co.lifecycle_stage, co.external_refs->>$10 AS ext_id`,
               [
                 coUpdates.map((x) => x.existing.id),
                 coUpdates.map((x) => x.company.name),
@@ -752,6 +942,7 @@ export class CrmPhase4Repository {
                 coUpdates.map((x) => x.company.lifecycle_stage),
                 coUpdates.map((x) => JSON.stringify(x.company.external_refs)),
                 coUpdates.map((x) => JSON.stringify(x.company.custom_fields)),
+                extRefKey,
               ],
             );
             const afterById = new Map(res.rows.map((r) => [r.id, r]));
@@ -759,6 +950,7 @@ export class CrmPhase4Repository {
               const after = afterById.get(x.existing.id);
               if (!after) continue;
               if (after.domain_norm) companyIdByDomain.set(after.domain_norm.toLowerCase(), after.id);
+              if (after.ext_id) companyIdByExtId.set(after.ext_id, after.id);
               companyIdByName.set(after.name.toLowerCase(), after.id);
               auditObjSlugs.push('company');
               auditRecIds.push(after.id);
@@ -800,6 +992,7 @@ export class CrmPhase4Repository {
               arr_cents: string | null;
               currency: string;
               lifecycle_stage: string;
+              ext_id: string | null;
               inserted: boolean;
             }>(
               `INSERT INTO public.crm_companies
@@ -815,7 +1008,7 @@ export class CrmPhase4Repository {
                  external_refs = public.crm_companies.external_refs || EXCLUDED.external_refs,
                  custom_fields = public.crm_companies.custom_fields || EXCLUDED.custom_fields,
                  updated_at = now()
-               RETURNING id, name, domain_norm, industry, arr_cents::text, currency, lifecycle_stage, (xmax = 0) AS inserted`,
+               RETURNING id, name, domain_norm, industry, arr_cents::text, currency, lifecycle_stage, external_refs->>$11 AS ext_id, (xmax = 0) AS inserted`,
               [
                 ctx.orgId,
                 domainInserts.map((c) => c.name ?? c.domain_norm ?? 'Untitled Company'),
@@ -827,10 +1020,12 @@ export class CrmPhase4Repository {
                 domainInserts.map((c) => c.lifecycle_stage ?? 'prospect'),
                 domainInserts.map((c) => JSON.stringify(c.external_refs)),
                 domainInserts.map((c) => JSON.stringify(c.custom_fields)),
+                extRefKey,
               ],
             );
             for (const r of res.rows) {
               companyIdByDomain.set(r.domain_norm.toLowerCase(), r.id);
+              if (r.ext_id) companyIdByExtId.set(r.ext_id, r.id);
               companyIdByName.set(r.name.toLowerCase(), r.id);
               auditObjSlugs.push('company');
               auditRecIds.push(r.id);
@@ -861,6 +1056,7 @@ export class CrmPhase4Repository {
               arr_cents: string | null;
               currency: string;
               lifecycle_stage: string;
+              ext_id: string | null;
             }>(
               `INSERT INTO public.crm_companies
                 (org_id, name, domain_norm, industry, arr_cents, currency, owner_id, visibility_scope, lifecycle_stage, external_refs, custom_fields)
@@ -868,7 +1064,7 @@ export class CrmPhase4Repository {
                FROM unnest(
                  $2::text[], $3::text[], $4::bigint[], $5::text[], $6::text[], $7::text[], $8::jsonb[], $9::jsonb[]
                ) AS u(name, industry, arr_cents, currency, owner_id, lifecycle_stage, external_refs, custom_fields)
-               RETURNING id, name, industry, arr_cents::text, currency, lifecycle_stage`,
+               RETURNING id, name, industry, arr_cents::text, currency, lifecycle_stage, external_refs->>$10 AS ext_id`,
               [
                 ctx.orgId,
                 noDomainInserts.map((c) => c.name ?? 'Untitled Company'),
@@ -879,10 +1075,12 @@ export class CrmPhase4Repository {
                 noDomainInserts.map((c) => c.lifecycle_stage ?? 'prospect'),
                 noDomainInserts.map((c) => JSON.stringify(c.external_refs)),
                 noDomainInserts.map((c) => JSON.stringify(c.custom_fields)),
+                extRefKey,
               ],
             );
             for (const r of res.rows) {
               companyIdByName.set(r.name.toLowerCase(), r.id);
+              if (r.ext_id) companyIdByExtId.set(r.ext_id, r.id);
               auditObjSlugs.push('company');
               auditRecIds.push(r.id);
               auditActions.push('record.created');
@@ -908,7 +1106,11 @@ export class CrmPhase4Repository {
 
       const missingCompanyDomains = new Set<string>();
       const missingCompanyNames = new Set<string>();
+      const missingCompanyExtIds = new Set<string>();
       for (const p of bundle.people) {
+        for (const cid of asStringList(p.associated_company_ids)) {
+          if (!companyIdByExtId.has(cid)) missingCompanyExtIds.add(cid);
+        }
         const dom = normalizeDomain(p.company_domain);
         if (dom && !companyIdByDomain.has(dom)) missingCompanyDomains.add(dom);
         const email = normalizeEmail(p.primary_email_norm);
@@ -920,6 +1122,9 @@ export class CrmPhase4Repository {
         }
       }
       for (const d of bundle.deals) {
+        for (const cid of asStringList(d.associated_company_ids)) {
+          if (!companyIdByExtId.has(cid)) missingCompanyExtIds.add(cid);
+        }
         const dom = normalizeDomain(d.company_domain);
         if (dom && !companyIdByDomain.has(dom)) missingCompanyDomains.add(dom);
         if (typeof d.company_name === 'string' && d.company_name.trim()) {
@@ -927,22 +1132,31 @@ export class CrmPhase4Repository {
           if (!companyIdByName.has(lower)) missingCompanyNames.add(lower);
         }
       }
-      if (missingCompanyDomains.size > 0 || missingCompanyNames.size > 0) {
-        const existingCos = await client.query<{ id: string; name: string; domain_norm: string | null }>(
-          `SELECT id, name, domain_norm
+      if (missingCompanyDomains.size > 0 || missingCompanyNames.size > 0 || missingCompanyExtIds.size > 0) {
+        const existingCos = await client.query<{
+          id: string;
+          name: string;
+          domain_norm: string | null;
+          ext_id: string | null;
+        }>(
+          `SELECT id, name, domain_norm, external_refs->>$4 AS ext_id
            FROM public.crm_companies
            WHERE archived_at IS NULL
              AND (
                (cardinality($1::text[]) > 0 AND domain_norm = ANY($1::text[]))
                OR (cardinality($2::text[]) > 0 AND lower(name) = ANY($2::text[]))
+               OR (cardinality($3::text[]) > 0 AND external_refs->>$4 = ANY($3::text[]))
              )
            ORDER BY created_at ASC`,
-          [[...missingCompanyDomains], [...missingCompanyNames]],
+          [[...missingCompanyDomains], [...missingCompanyNames], [...missingCompanyExtIds], extRefKey],
         );
         for (const r of existingCos.rows) {
           if (r.domain_norm) {
             const dom = r.domain_norm.toLowerCase();
             if (!companyIdByDomain.has(dom)) companyIdByDomain.set(dom, r.id);
+          }
+          if (r.ext_id && !companyIdByExtId.has(r.ext_id)) {
+            companyIdByExtId.set(r.ext_id, r.id);
           }
           const lower = r.name.toLowerCase();
           if (!companyIdByName.has(lower)) companyIdByName.set(lower, r.id);
@@ -950,16 +1164,17 @@ export class CrmPhase4Repository {
       }
 
       // =====================================================================
-      // 2. PEOPLE (Non-destructive + operational consent + sticky withdrawn)
+      // 2. PEOPLE (Authoritative external IDs BEFORE email + sticky withdrawn)
       // =====================================================================
       interface PreparedPerson {
         first_name: string | null;
         last_name: string | null;
-        primary_email_norm: string;
+        primary_email_norm: string | null;
         title: string | null;
         explicitCompanyId: string | null;
         fallbackCompanyId: string | null;
         owner_id: string | null;
+        ext_id: string | null;
         consent_state: MigrationConsentState | null;
         custom_fields: Record<string, unknown>;
       }
@@ -972,13 +1187,54 @@ export class CrmPhase4Repository {
         return b ?? a;
       };
 
-      const peopleByEmail = new Map<string, PreparedPerson>();
+      const mergePerson = (prev: PreparedPerson, next: PreparedPerson): PreparedPerson => ({
+        first_name: next.first_name ?? prev.first_name,
+        last_name: next.last_name ?? prev.last_name,
+        primary_email_norm: next.primary_email_norm ?? prev.primary_email_norm,
+        title: next.title ?? prev.title,
+        explicitCompanyId: next.explicitCompanyId ?? prev.explicitCompanyId,
+        fallbackCompanyId: next.fallbackCompanyId ?? prev.fallbackCompanyId,
+        owner_id: next.owner_id ?? prev.owner_id,
+        ext_id: next.ext_id ?? prev.ext_id,
+        consent_state: mergeConsentInBatch(prev.consent_state, next.consent_state),
+        custom_fields: {
+          ...mergeObj(prev.custom_fields, next.custom_fields),
+          ...(prev.custom_fields.external_refs || next.custom_fields.external_refs
+            ? { external_refs: mergeObj(prev.custom_fields.external_refs, next.custom_fields.external_refs) }
+            : {}),
+        },
+      });
+
+      const dedupedPeople = new Map<string, PreparedPerson>();
       for (const p of bundle.people) {
         const email = normalizeEmail(p.primary_email_norm);
-        if (!email) continue;
-        const emailDom = normalizeDomain(email.split('@')[1]);
+        const refs = mergeObj(p.external_refs, undefined);
+        const extId = typeof refs[extRefKey] === 'string' && refs[extRefKey].trim() ? refs[extRefKey].trim() : null;
+        if (!email && !extId) continue;
+
+        const assocCompanyIds = asStringList(p.associated_company_ids);
+        let assocCompanyId: string | undefined;
+        let assocDryCompanyMatched = false;
+        for (const cid of assocCompanyIds) {
+          const foundId = companyIdByExtId.get(cid);
+          if (foundId) {
+            assocCompanyId = foundId;
+            break;
+          }
+          if (dryCompanyKeyByExtId.has(cid)) {
+            assocDryCompanyMatched = true;
+          }
+        }
+        if (assocCompanyIds.length > 0 && !assocCompanyId && !assocDryCompanyMatched) {
+          warnings.push(
+            `${input.source}: unresolved associated company ID(s) "${assocCompanyIds.join(', ')}" for contact "${email ?? extId}"`,
+          );
+        }
+
+        const emailDom = email ? normalizeDomain(email.split('@')[1]) : null;
         const compDom = normalizeDomain(p.company_domain);
         const explicitCompanyId =
+          assocCompanyId ??
           (compDom ? companyIdByDomain.get(compDom) : undefined) ??
           (typeof p.company_name === 'string' ? companyIdByName.get(p.company_name.trim().toLowerCase()) : undefined) ??
           null;
@@ -991,111 +1247,336 @@ export class CrmPhase4Repository {
         const item: PreparedPerson = {
           first_name: typeof p.first_name === 'string' && p.first_name.trim() ? p.first_name.trim() : null,
           last_name: typeof p.last_name === 'string' && p.last_name.trim() ? p.last_name.trim() : null,
-          primary_email_norm: email,
+          primary_email_norm: email ?? null,
           title: typeof p.title === 'string' && p.title.trim() ? p.title.trim() : null,
           explicitCompanyId,
           fallbackCompanyId,
           owner_id: typeof p.owner_id === 'string' && p.owner_id.trim() ? p.owner_id.trim() : null,
+          ext_id: extId,
           consent_state: consentVal,
           custom_fields: customFields,
         };
-        const prev = peopleByEmail.get(email);
-        peopleByEmail.set(
-          email,
-          prev
-            ? {
-                first_name: item.first_name ?? prev.first_name,
-                last_name: item.last_name ?? prev.last_name,
-                primary_email_norm: email,
-                title: item.title ?? prev.title,
-                explicitCompanyId: item.explicitCompanyId ?? prev.explicitCompanyId,
-                fallbackCompanyId: item.fallbackCompanyId ?? prev.fallbackCompanyId,
-                owner_id: item.owner_id ?? prev.owner_id,
-                consent_state: mergeConsentInBatch(prev.consent_state, item.consent_state),
-                custom_fields: {
-                  ...mergeObj(prev.custom_fields, item.custom_fields),
-                  ...(prev.custom_fields.external_refs || item.custom_fields.external_refs
-                    ? { external_refs: mergeObj(prev.custom_fields.external_refs, item.custom_fields.external_refs) }
-                    : {}),
-                },
-              }
-            : item,
-        );
+        const dedupeKey = extId ? `ext:${extId}` : `email:${email!}`;
+        const prev = dedupedPeople.get(dedupeKey);
+        dedupedPeople.set(dedupeKey, prev ? mergePerson(prev, item) : item);
       }
 
-      const peopleRows = [...peopleByEmail.values()];
+      const peopleRows = [...dedupedPeople.values()];
       let peopleCreated = 0;
       let peopleUpdated = 0;
       let suppressedContacts = 0;
 
       if (peopleRows.length > 0) {
+        const lookupPersonEmails = [
+          ...new Set(peopleRows.map((p) => p.primary_email_norm).filter((v): v is string => Boolean(v))),
+        ];
+        const lookupPersonExtIds = [
+          ...new Set(peopleRows.map((p) => p.ext_id).filter((v): v is string => Boolean(v))),
+        ];
+
         interface ExistingPersonRow {
           id: string;
           first_name: string | null;
           last_name: string | null;
-          primary_email_norm: string;
+          primary_email_norm: string | null;
           title: string | null;
           company_id: string | null;
           consent_state: MigrationConsentState;
+          ext_id: string | null;
+          external_refs: Record<string, unknown> | null;
         }
         const existingPeopleRes = await client.query<ExistingPersonRow>(
-          `SELECT id, first_name, last_name, primary_email_norm, title, company_id, consent_state
+          `SELECT id, first_name, last_name, primary_email_norm, title, company_id, consent_state,
+                  custom_fields->'external_refs'->>$1 AS ext_id,
+                  CASE
+                    WHEN jsonb_typeof(custom_fields->'external_refs') = 'object'
+                      AND custom_fields->'external_refs' <> '{}'::jsonb
+                    THEN custom_fields->'external_refs'
+                    ELSE NULL
+                  END AS external_refs
            FROM public.crm_people
            WHERE archived_at IS NULL
-             AND primary_email_norm = ANY($1::text[])`,
-          [peopleRows.map((p) => p.primary_email_norm)],
+             AND (
+               (cardinality($2::text[]) > 0 AND primary_email_norm = ANY($2::text[]))
+               OR (cardinality($3::text[]) > 0 AND custom_fields->'external_refs'->>$1 = ANY($3::text[]))
+             )
+           ORDER BY created_at ASC`,
+          [extRefKey, lookupPersonEmails, lookupPersonExtIds],
         );
         const existingPersonByEmail = new Map<string, ExistingPersonRow>();
+        const existingPersonByExtId = new Map<string, ExistingPersonRow[]>();
         for (const r of existingPeopleRes.rows) {
-          existingPersonByEmail.set(r.primary_email_norm.toLowerCase(), r);
+          if (r.primary_email_norm && !existingPersonByEmail.has(r.primary_email_norm.toLowerCase())) {
+            existingPersonByEmail.set(r.primary_email_norm.toLowerCase(), r);
+          }
+          if (r.ext_id) {
+            const list = existingPersonByExtId.get(r.ext_id) ?? [];
+            list.push(r);
+            existingPersonByExtId.set(r.ext_id, list);
+            if (!personIdByExtId.has(r.ext_id)) personIdByExtId.set(r.ext_id, r.id);
+          }
         }
 
-        const peopleToUpdate: Array<{
-          existing: ExistingPersonRow;
-          person: PreparedPerson;
-          nextCompanyId: string | null;
-          effectiveConsent: MigrationConsentState;
-          nextConsentParam: MigrationConsentState | null;
-        }> = [];
+        // Detect intra-batch email collisions across distinct external IDs
+        const batchEmailGroups = new Map<string, Array<{ idx: number; item: PreparedPerson }>>();
+        peopleRows.forEach((item, idx) => {
+          if (!item.primary_email_norm) return;
+          const list = batchEmailGroups.get(item.primary_email_norm) ?? [];
+          list.push({ idx, item });
+          batchEmailGroups.set(item.primary_email_norm, list);
+        });
+        const skippedBatchPersonIndices = new Set<number>();
+        for (const [email, group] of batchEmailGroups.entries()) {
+          if (group.length <= 1) continue;
+          const distinctExtIds = [...new Set(group.map((g) => g.item.ext_id).filter((v): v is string => Boolean(v)))];
+          if (distinctExtIds.length > 1) {
+            const existingEmailOwner = existingPersonByEmail.get(email);
+            const ownerEntry = existingEmailOwner?.ext_id
+              ? group.find((g) => g.item.ext_id === existingEmailOwner.ext_id)
+              : undefined;
+            if (!ownerEntry) {
+              for (const g of group) skippedBatchPersonIndices.add(g.idx);
+              conflicts.push({
+                object: 'person',
+                reason: 'identity_conflict',
+                incoming_email: email,
+                incoming_external_id: distinctExtIds.join(', '),
+                matched_ids: existingEmailOwner ? [existingEmailOwner.id] : [],
+                existing_external_ids: distinctExtIds,
+                action: 'skipped',
+              });
+              warnings.push(
+                `${input.source}: identity conflict — multiple distinct external IDs (${distinctExtIds.join(', ')}) share email "${email}" in the same import batch (skipped)`,
+              );
+            }
+          } else if (distinctExtIds.length === 1 && group.length > 1) {
+            const keyed = group.find((g) => Boolean(g.item.ext_id))!;
+            for (const g of group) {
+              if (g.idx === keyed.idx) continue;
+              if (confirmAmbiguous) {
+                keyed.item = mergePerson(keyed.item, g.item);
+                peopleRows[keyed.idx] = keyed.item;
+                skippedBatchPersonIndices.add(g.idx);
+              } else {
+                skippedBatchPersonIndices.add(g.idx);
+                conflicts.push({
+                  object: 'person',
+                  reason: 'existing_has_external_id',
+                  incoming_email: email,
+                  matched_ids: [],
+                  existing_external_ids: [keyed.item.ext_id!],
+                  action: 'skipped',
+                });
+                warnings.push(
+                  `${input.source}: unkeyed contact "${email}" shares email with keyed contact "${keyed.item.ext_id}" in the same batch (skipped)`,
+                );
+              }
+            }
+          }
+        }
+
+        const peopleUpdatesById = new Map<
+          string,
+          {
+            existing: ExistingPersonRow;
+            person: PreparedPerson;
+            nextCompanyId: string | null;
+            effectiveConsent: MigrationConsentState;
+            nextConsentParam: MigrationConsentState | null;
+          }
+        >();
         const peopleToInsert: Array<{
           person: PreparedPerson;
           effectiveConsent: MigrationConsentState;
         }> = [];
+        const claimedEmailTargets = new Map<string, string>();
 
-        for (const p of peopleRows) {
+        const stagePersonUpdate = (existing: ExistingPersonRow, p: PreparedPerson) => {
+          const prevStaged = peopleUpdatesById.get(existing.id);
+          const mergedP = prevStaged ? mergePerson(prevStaged.person, p) : p;
+          let effectiveConsent: MigrationConsentState = existing.consent_state;
+          let nextConsentParam: MigrationConsentState | null = null;
+          if (existing.consent_state === 'withdrawn') {
+            effectiveConsent = 'withdrawn';
+            if (mergedP.consent_state === 'granted') {
+              warnings.push(
+                `${input.source}: preserved existing 'withdrawn' consent for ${mergedP.primary_email_norm ?? existing.primary_email_norm ?? existing.id} (re-import cannot downgrade withdrawn consent)`,
+              );
+            }
+          } else if (mergedP.consent_state === 'withdrawn') {
+            effectiveConsent = 'withdrawn';
+            nextConsentParam = 'withdrawn';
+          } else if (mergedP.consent_state === 'granted') {
+            effectiveConsent = 'granted';
+            nextConsentParam = 'granted';
+          }
+          const nextCompanyId = mergedP.explicitCompanyId ?? (existing.company_id ? null : mergedP.fallbackCompanyId);
+          const effectiveEmail = mergedP.primary_email_norm ?? existing.primary_email_norm;
+          if (effectiveEmail) {
+            claimedEmailTargets.set(effectiveEmail.toLowerCase(), existing.id);
+            personIdByEmail.set(effectiveEmail.toLowerCase(), existing.id);
+          }
+          if (existing.ext_id) personIdByExtId.set(existing.ext_id, existing.id);
+          if (mergedP.ext_id) personIdByExtId.set(mergedP.ext_id, existing.id);
+          peopleUpdatesById.set(existing.id, {
+            existing,
+            person: mergedP,
+            nextCompanyId,
+            effectiveConsent,
+            nextConsentParam,
+          });
+        };
+
+        for (let idx = 0; idx < peopleRows.length; idx++) {
+          if (skippedBatchPersonIndices.has(idx)) continue;
+          const p = peopleRows[idx]!;
+
+          // 1. Authoritative external ID match BEFORE email match
+          if (p.ext_id) {
+            const extMatches = existingPersonByExtId.get(p.ext_id) ?? [];
+            if (extMatches.length === 1) {
+              const existing = extMatches[0]!;
+              if (p.primary_email_norm && p.primary_email_norm !== existing.primary_email_norm?.toLowerCase()) {
+                const emailOwner = existingPersonByEmail.get(p.primary_email_norm);
+                const claimedBy = claimedEmailTargets.get(p.primary_email_norm);
+                if ((emailOwner && emailOwner.id !== existing.id) || (claimedBy && claimedBy !== existing.id)) {
+                  conflicts.push({
+                    object: 'person',
+                    reason: 'identity_conflict',
+                    incoming_email: p.primary_email_norm,
+                    incoming_external_id: p.ext_id,
+                    matched_ids: [existing.id, ...(emailOwner && emailOwner.id !== existing.id ? [emailOwner.id] : [])],
+                    existing_external_ids: [
+                      ...collectExternalIds(existing.external_refs, existing.ext_id),
+                      ...(emailOwner ? collectExternalIds(emailOwner.external_refs, emailOwner.ext_id) : []),
+                    ],
+                    action: 'skipped',
+                  });
+                  warnings.push(
+                    `${input.source}: identity conflict — contact external ID "${p.ext_id}" cannot update email to "${p.primary_email_norm}" because another contact already owns that email (skipped)`,
+                  );
+                  continue;
+                }
+              }
+              stagePersonUpdate(existing, p);
+              continue;
+            }
+            if (extMatches.length > 1) {
+              const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
+              conflicts.push({
+                object: 'person',
+                reason: 'multiple_external_id_matches',
+                incoming_email: p.primary_email_norm ?? undefined,
+                incoming_external_id: p.ext_id,
+                matched_ids: extMatches.map((r) => r.id),
+                existing_external_ids: extMatches.map((r) => r.ext_id).filter((v): v is string => Boolean(v)),
+                action,
+              });
+              warnings.push(
+                `${input.source}: contact external ID "${p.ext_id}" matched ${extMatches.length} existing contacts (${action})`,
+              );
+              if (confirmAmbiguous) stagePersonUpdate(extMatches[0]!, p);
+              continue;
+            }
+
+            // Incoming ext_id not found in DB yet: check email collision
+            if (p.primary_email_norm) {
+              const byEmail = existingPersonByEmail.get(p.primary_email_norm);
+              if (byEmail) {
+                if (byEmail.ext_id && byEmail.ext_id !== p.ext_id) {
+                  // NEVER silently merge ID 2 into ID 1
+                  conflicts.push({
+                    object: 'person',
+                    reason: 'identity_conflict',
+                    incoming_email: p.primary_email_norm,
+                    incoming_external_id: p.ext_id,
+                    matched_ids: [byEmail.id],
+                    existing_external_ids: collectExternalIds(byEmail.external_refs, byEmail.ext_id),
+                    action: 'skipped',
+                  });
+                  warnings.push(
+                    `${input.source}: identity conflict — incoming contact external ID "${p.ext_id}" collides with existing contact "${p.primary_email_norm}" (external ID "${byEmail.ext_id}") (skipped)`,
+                  );
+                  continue;
+                }
+                if (hasAnyExternalId(byEmail.external_refs, byEmail.ext_id)) {
+                  const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
+                  conflicts.push({
+                    object: 'person',
+                    reason: 'identity_conflict',
+                    incoming_email: p.primary_email_norm,
+                    incoming_external_id: p.ext_id,
+                    matched_ids: [byEmail.id],
+                    existing_external_ids: collectExternalIds(byEmail.external_refs, byEmail.ext_id),
+                    action,
+                  });
+                  warnings.push(
+                    `${input.source}: identity conflict — incoming contact external ID "${p.ext_id}" collides with existing externally-keyed contact "${p.primary_email_norm}" (${action})`,
+                  );
+                  if (confirmAmbiguous) stagePersonUpdate(byEmail, p);
+                  continue;
+                }
+                stagePersonUpdate(byEmail, p);
+                continue;
+              }
+              if (claimedEmailTargets.has(p.primary_email_norm)) {
+                conflicts.push({
+                  object: 'person',
+                  reason: 'identity_conflict',
+                  incoming_email: p.primary_email_norm,
+                  incoming_external_id: p.ext_id,
+                  matched_ids: [],
+                  existing_external_ids: [p.ext_id],
+                  action: 'skipped',
+                });
+                warnings.push(
+                  `${input.source}: identity conflict — email "${p.primary_email_norm}" already claimed in this batch for external ID "${p.ext_id}" (skipped)`,
+                );
+                continue;
+              }
+              claimedEmailTargets.set(p.primary_email_norm, `insert:${p.ext_id}`);
+              const effectiveConsent: MigrationConsentState = p.consent_state ?? 'unknown';
+              peopleToInsert.push({ person: p, effectiveConsent });
+              continue;
+            }
+
+            warnings.push(
+              `${input.source}: skipped contact row with external ID "${p.ext_id}" (no existing match and no email)`,
+            );
+            continue;
+          }
+
+          // 2. Unkeyed contact (no ext_id): match by primary_email_norm
+          if (!p.primary_email_norm) continue;
           const existing = existingPersonByEmail.get(p.primary_email_norm);
           if (existing) {
-            let effectiveConsent: MigrationConsentState = existing.consent_state;
-            let nextConsentParam: MigrationConsentState | null = null;
-            if (existing.consent_state === 'withdrawn') {
-              effectiveConsent = 'withdrawn';
-              if (p.consent_state === 'granted') {
-                warnings.push(
-                  `${input.source}: preserved existing 'withdrawn' consent for ${p.primary_email_norm} (re-import cannot downgrade withdrawn consent)`,
-                );
-              }
-            } else if (p.consent_state === 'withdrawn') {
-              effectiveConsent = 'withdrawn';
-              nextConsentParam = 'withdrawn';
-            } else if (p.consent_state === 'granted') {
-              effectiveConsent = 'granted';
-              nextConsentParam = 'granted';
-            }
-            if (effectiveConsent === 'withdrawn') suppressedContacts += 1;
-            const nextCompanyId = p.explicitCompanyId ?? (existing.company_id ? null : p.fallbackCompanyId);
-            personIdByEmail.set(p.primary_email_norm, existing.id);
-            peopleToUpdate.push({ existing, person: p, nextCompanyId, effectiveConsent, nextConsentParam });
+            stagePersonUpdate(existing, p);
           } else {
+            if (claimedEmailTargets.has(p.primary_email_norm)) continue;
+            claimedEmailTargets.set(p.primary_email_norm, `insert:email:${p.primary_email_norm}`);
             const effectiveConsent: MigrationConsentState = p.consent_state ?? 'unknown';
-            if (effectiveConsent === 'withdrawn') suppressedContacts += 1;
             peopleToInsert.push({ person: p, effectiveConsent });
           }
+        }
+
+        const peopleToUpdate = [...peopleUpdatesById.values()];
+        for (const x of peopleToUpdate) {
+          if (x.effectiveConsent === 'withdrawn') suppressedContacts += 1;
+        }
+        for (const x of peopleToInsert) {
+          if (x.effectiveConsent === 'withdrawn') suppressedContacts += 1;
         }
 
         peopleUpdated = peopleToUpdate.length;
         peopleCreated = peopleToInsert.length;
 
-        if (!dryRun) {
+        if (dryRun) {
+          peopleToInsert.forEach((x, idx) => {
+            const key = `dry_pe:${idx}`;
+            if (x.person.primary_email_norm) dryPersonKeyByEmail.set(x.person.primary_email_norm, key);
+            if (x.person.ext_id) dryPersonKeyByExtId.set(x.person.ext_id, key);
+          });
+        } else {
           const withdrawnTargets: Array<{
             id: string;
             email: string;
@@ -1108,14 +1589,16 @@ export class CrmPhase4Repository {
               id: string;
               first_name: string | null;
               last_name: string | null;
-              primary_email_norm: string;
+              primary_email_norm: string | null;
               title: string | null;
               company_id: string | null;
               consent_state: MigrationConsentState;
+              ext_id: string | null;
             }>(
               `UPDATE public.crm_people AS p
                SET first_name = COALESCE(u.first_name, p.first_name),
                    last_name = COALESCE(u.last_name, p.last_name),
+                   primary_email_norm = COALESCE(u.primary_email_norm, p.primary_email_norm),
                    title = COALESCE(u.title, p.title),
                    company_id = COALESCE(u.company_id, p.company_id),
                    consent_state = CASE
@@ -1134,29 +1617,33 @@ export class CrmPhase4Repository {
                    END,
                    updated_at = now()
                FROM unnest(
-                 $1::uuid[], $2::text[], $3::text[], $4::text[], $5::uuid[], $6::text[], $7::jsonb[]
-               ) AS u(id, first_name, last_name, title, company_id, consent_state, custom_fields)
+                 $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::jsonb[]
+               ) AS u(id, first_name, last_name, primary_email_norm, title, company_id, consent_state, custom_fields)
                WHERE p.id = u.id
-               RETURNING p.id, p.first_name, p.last_name, p.primary_email_norm, p.title, p.company_id, p.consent_state`,
+               RETURNING p.id, p.first_name, p.last_name, p.primary_email_norm, p.title, p.company_id, p.consent_state,
+                         p.custom_fields->'external_refs'->>$9 AS ext_id`,
               [
                 peopleToUpdate.map((x) => x.existing.id),
                 peopleToUpdate.map((x) => x.person.first_name),
                 peopleToUpdate.map((x) => x.person.last_name),
+                peopleToUpdate.map((x) => x.person.primary_email_norm),
                 peopleToUpdate.map((x) => x.person.title),
                 peopleToUpdate.map((x) => x.nextCompanyId),
                 peopleToUpdate.map((x) => x.nextConsentParam),
                 peopleToUpdate.map((x) => JSON.stringify(x.person.custom_fields)),
+                extRefKey,
               ],
             );
             const afterById = new Map(res.rows.map((r) => [r.id, r]));
             for (const x of peopleToUpdate) {
               const after = afterById.get(x.existing.id);
               if (!after) continue;
-              personIdByEmail.set(after.primary_email_norm.toLowerCase(), after.id);
+              if (after.primary_email_norm) personIdByEmail.set(after.primary_email_norm.toLowerCase(), after.id);
+              if (after.ext_id) personIdByExtId.set(after.ext_id, after.id);
               if (after.consent_state === 'withdrawn') {
                 withdrawnTargets.push({
                   id: after.id,
-                  email: after.primary_email_norm,
+                  email: after.primary_email_norm ?? x.existing.primary_email_norm ?? after.id,
                   prevConsent: x.existing.consent_state,
                   newlyWithdrawn: x.existing.consent_state !== 'withdrawn',
                 });
@@ -1198,6 +1685,7 @@ export class CrmPhase4Repository {
               title: string | null;
               company_id: string | null;
               consent_state: MigrationConsentState;
+              ext_id: string | null;
               inserted: boolean;
             }>(
               `INSERT INTO public.crm_people
@@ -1229,21 +1717,24 @@ export class CrmPhase4Repository {
                    ELSE public.crm_people.custom_fields || EXCLUDED.custom_fields
                  END,
                  updated_at = now()
-               RETURNING id, first_name, last_name, primary_email_norm, title, company_id, consent_state, (xmax = 0) AS inserted`,
+               RETURNING id, first_name, last_name, primary_email_norm, title, company_id, consent_state,
+                         custom_fields->'external_refs'->>$10 AS ext_id, (xmax = 0) AS inserted`,
               [
                 ctx.orgId,
                 peopleToInsert.map((x) => x.person.first_name),
                 peopleToInsert.map((x) => x.person.last_name),
-                peopleToInsert.map((x) => x.person.primary_email_norm),
+                peopleToInsert.map((x) => x.person.primary_email_norm!),
                 peopleToInsert.map((x) => x.person.title),
                 peopleToInsert.map((x) => x.person.explicitCompanyId ?? x.person.fallbackCompanyId),
                 peopleToInsert.map((x) => x.person.owner_id ?? migCtx.actorId),
                 peopleToInsert.map((x) => x.effectiveConsent),
                 peopleToInsert.map((x) => JSON.stringify(x.person.custom_fields)),
+                extRefKey,
               ],
             );
             for (const r of res.rows) {
               personIdByEmail.set(r.primary_email_norm.toLowerCase(), r.id);
+              if (r.ext_id) personIdByExtId.set(r.ext_id, r.id);
               if (r.consent_state === 'withdrawn') {
                 withdrawnTargets.push({
                   id: r.id,
@@ -1353,21 +1844,38 @@ export class CrmPhase4Repository {
       }
 
       const missingPersonEmails = new Set<string>();
+      const missingPersonExtIds = new Set<string>();
       for (const d of bundle.deals) {
+        for (const pid of asStringList(d.associated_contact_ids)) {
+          if (!personIdByExtId.has(pid)) missingPersonExtIds.add(pid);
+        }
         const email = normalizeEmail(d.contact_email);
         if (email && !personIdByEmail.has(email)) missingPersonEmails.add(email);
       }
-      if (missingPersonEmails.size > 0) {
-        const existingPeople = await client.query<{ id: string; primary_email_norm: string }>(
-          `SELECT id, primary_email_norm
+      if (missingPersonEmails.size > 0 || missingPersonExtIds.size > 0) {
+        const existingPeople = await client.query<{
+          id: string;
+          primary_email_norm: string | null;
+          ext_id: string | null;
+        }>(
+          `SELECT id, primary_email_norm, custom_fields->'external_refs'->>$1 AS ext_id
            FROM public.crm_people
            WHERE archived_at IS NULL
-             AND primary_email_norm = ANY($1::text[])`,
-          [[...missingPersonEmails]],
+             AND (
+               (cardinality($2::text[]) > 0 AND primary_email_norm = ANY($2::text[]))
+               OR (cardinality($3::text[]) > 0 AND custom_fields->'external_refs'->>$1 = ANY($3::text[]))
+             )
+           ORDER BY created_at ASC`,
+          [extRefKey, [...missingPersonEmails], [...missingPersonExtIds]],
         );
         for (const r of existingPeople.rows) {
-          const email = r.primary_email_norm.toLowerCase();
-          if (!personIdByEmail.has(email)) personIdByEmail.set(email, r.id);
+          if (r.primary_email_norm) {
+            const email = r.primary_email_norm.toLowerCase();
+            if (!personIdByEmail.has(email)) personIdByEmail.set(email, r.id);
+          }
+          if (r.ext_id && !personIdByExtId.has(r.ext_id)) {
+            personIdByExtId.set(r.ext_id, r.id);
+          }
         }
       }
 
@@ -1455,19 +1963,58 @@ export class CrmPhase4Repository {
         const dedupedDeals = new Map<string, PreparedDeal>();
         for (const d of bundle.deals) {
           const title = String(d.title ?? 'Untitled Deal').trim() || 'Untitled Deal';
+          const assocCompanyIds = asStringList(d.associated_company_ids);
+          const assocContactIds = asStringList(d.associated_contact_ids);
+          let assocCompanyId: string | undefined;
+          let assocDryCompanyKey: string | undefined;
+          for (const cid of assocCompanyIds) {
+            const foundId = companyIdByExtId.get(cid);
+            if (foundId) {
+              assocCompanyId = foundId;
+              break;
+            }
+            const dryKey = dryCompanyKeyByExtId.get(cid);
+            if (dryKey && !assocDryCompanyKey) assocDryCompanyKey = dryKey;
+          }
+          if (assocCompanyIds.length > 0 && !assocCompanyId && !assocDryCompanyKey) {
+            warnings.push(
+              `${input.source}: unresolved associated company ID(s) "${assocCompanyIds.join(', ')}" for deal "${title}"`,
+            );
+          }
+
+          let assocPersonId: string | undefined;
+          let assocDryPersonMatched = false;
+          for (const pid of assocContactIds) {
+            const foundId = personIdByExtId.get(pid);
+            if (foundId) {
+              assocPersonId = foundId;
+              break;
+            }
+            if (dryPersonKeyByExtId.has(pid)) assocDryPersonMatched = true;
+          }
+          if (assocContactIds.length > 0 && !assocPersonId && !assocDryPersonMatched) {
+            warnings.push(
+              `${input.source}: unresolved associated contact ID(s) "${assocContactIds.join(', ')}" for deal "${title}"`,
+            );
+          }
+
           const compDom = normalizeDomain(d.company_domain);
           const lowerCompName = typeof d.company_name === 'string' ? d.company_name.trim().toLowerCase() : '';
           const companyId =
+            assocCompanyId ??
             (compDom ? companyIdByDomain.get(compDom) : undefined) ??
             (lowerCompName ? companyIdByName.get(lowerCompName) : undefined) ??
             null;
           const dryCompanyKey = companyId
             ? null
-            : (compDom ? dryCompanyKeyByDomain.get(compDom) : undefined) ??
+            : assocDryCompanyKey ??
+              (compDom ? dryCompanyKeyByDomain.get(compDom) : undefined) ??
               (lowerCompName ? dryCompanyKeyByName.get(lowerCompName) : undefined) ??
               null;
           const contactEmail = normalizeEmail(d.contact_email);
-          const personId = contactEmail ? (personIdByEmail.get(contactEmail) ?? null) : null;
+          const personId =
+            assocPersonId ??
+            (contactEmail ? (personIdByEmail.get(contactEmail) ?? null) : null);
           const refs = mergeObj(d.external_refs, undefined);
           const extId = typeof refs[extRefKey] === 'string' && refs[extRefKey].trim() ? refs[extRefKey].trim() : null;
           const customFields = withExternalRefsInCustomFields(d.custom_fields, d.external_refs);

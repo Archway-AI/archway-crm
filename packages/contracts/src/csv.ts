@@ -1,3 +1,9 @@
+import {
+  isConsentImportColumn,
+  parseMoneyCentsDetailed,
+  resolveRowConsentState,
+} from './importers.js';
+
 export interface ParsedCsvResult {
   headers: string[];
   rows: Record<string, unknown>[];
@@ -17,8 +23,14 @@ const DEFAULT_COLUMN_ALIASES: Record<string, Record<string, string>> = {
     url: 'domain_norm',
     industry: 'industry',
     arr: 'arr_cents',
+    customer_arr: 'arr_cents',
+    contracted_arr: 'arr_cents',
     arr_cents: 'arr_cents',
-    annual_revenue: 'arr_cents',
+    annual_revenue: 'annual_revenue_cents',
+    annualrevenue: 'annual_revenue_cents',
+    estimated_annual_revenue: 'annual_revenue_cents',
+    estimated_arr: 'estimated_arr_cents',
+    estimated_arr_usd: 'estimated_arr_cents',
     currency: 'currency',
     owner: 'owner_id',
     owner_id: 'owner_id',
@@ -33,7 +45,11 @@ const DEFAULT_COLUMN_ALIASES: Record<string, Record<string, string>> = {
     lastname: 'last_name',
     last: 'last_name',
     email: 'primary_email_norm',
+    work_email: 'primary_email_norm',
+    work_email_address: 'primary_email_norm',
+    email_address: 'primary_email_norm',
     primary_email: 'primary_email_norm',
+    primary_email_address: 'primary_email_norm',
     primary_email_norm: 'primary_email_norm',
     title: 'title',
     job_title: 'title',
@@ -46,18 +62,30 @@ const DEFAULT_COLUMN_ALIASES: Record<string, Record<string, string>> = {
     title: 'title',
     deal: 'title',
     deal_name: 'title',
+    opportunity_name: 'title',
     name: 'title',
     pipeline: 'pipeline_slug',
     pipeline_slug: 'pipeline_slug',
     stage: 'stage_slug',
+    deal_stage: 'stage_slug',
+    stagename: 'stage_slug',
     stage_slug: 'stage_slug',
     amount: 'amount_cents',
+    deal_value: 'amount_cents',
+    estimated_value: 'amount_cents',
+    deal_amount: 'amount_cents',
     value: 'amount_cents',
     amount_cents: 'amount_cents',
     currency: 'currency',
     close_date: 'close_date',
+    closedate: 'close_date',
+    expected_close_date: 'close_date',
     owner: 'owner_id',
     owner_id: 'owner_id',
+    external_id: 'external_id',
+    record_id: 'external_id',
+    deal_id: 'external_id',
+    opportunity_id: 'external_id',
   },
 };
 
@@ -119,13 +147,15 @@ function normalizeHeader(raw: string): string {
 
 function coerceValue(targetField: string, rawHeader: string, rawVal: string): unknown {
   if (rawVal === '') return undefined;
-  if (targetField === 'amount_cents' || targetField === 'arr_cents') {
-    const cleaned = rawVal.replace(/[$,\s]/g, '');
-    const num = Number(cleaned);
-    if (!Number.isFinite(num)) return rawVal;
-    // If header explicitly says *_cents, keep integer cents; otherwise treat dollars -> cents
-    if (rawHeader.endsWith('_cents')) return Math.round(num);
-    return Math.round(num * 100);
+  if (
+    targetField === 'amount_cents' ||
+    targetField === 'arr_cents' ||
+    targetField === 'annual_revenue_cents' ||
+    targetField === 'estimated_arr_cents'
+  ) {
+    const parsed = parseMoneyCentsDetailed(rawVal, { alreadyCents: rawHeader.endsWith('_cents') });
+    if (parsed.cents !== undefined) return parsed.cents;
+    return rawVal;
   }
   if (targetField === 'relationship_score' || targetField === 'probability_bps') {
     const num = Number(rawVal);
@@ -184,6 +214,7 @@ const STANDARD_OBJECT_COLUMNS: Record<string, ReadonlySet<string>> = {
     'visibility_scope',
     'store_id',
     'forecast_category',
+    'external_id',
     'custom_fields',
   ]),
 };
@@ -214,10 +245,17 @@ export function parseCsvRecords(
     const cells = matrix[i]!;
     const rec: Record<string, unknown> = {};
     const customFields: Record<string, unknown> = {};
+    const rawConsentRow: Record<string, unknown> = {};
     for (let c = 0; c < mappedHeaders.length; c++) {
       const targetField = mappedHeaders[c]!;
       const rawHeader = normalizeHeader(rawHeaders[c] ?? '');
       const rawCell = cells[c] ?? '';
+      if (!isRawImport && objectSlug === 'person' && (isConsentImportColumn(rawHeader) || targetField === 'consent_state')) {
+        if (rawCell !== '') {
+          rawConsentRow[isConsentImportColumn(rawHeader) ? rawHeader : 'consent_state'] = rawCell;
+        }
+        continue;
+      }
       const val = isRawImport
         ? rawCell === ''
           ? undefined
@@ -252,6 +290,14 @@ export function parseCsvRecords(
       }
       if (!FORBIDDEN_CUSTOM_KEYS.has(targetField)) {
         rec[targetField] = val;
+      }
+    }
+    if (!isRawImport && objectSlug === 'person' && Object.keys(rawConsentRow).length > 0) {
+      const resolvedConsent = resolveRowConsentState(rawConsentRow, 'csv', String(rec.primary_email_norm ?? 'contact'));
+      if (resolvedConsent) {
+        rec.consent_state = resolvedConsent;
+      } else if (rawConsentRow.consent_state === 'unknown') {
+        rec.consent_state = 'unknown';
       }
     }
     if (Object.keys(customFields).length > 0) {

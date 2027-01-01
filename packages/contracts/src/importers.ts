@@ -112,6 +112,25 @@ const CONSENT_STATUS_COLUMNS = [
   'email_opt_in',
 ] as const;
 
+const OPT_OUT_FLAG_COLUMN_SET = new Set<string>(OPT_OUT_FLAG_COLUMNS);
+const BOUNCE_INDICATOR_COLUMN_SET = new Set<string>(BOUNCE_INDICATOR_COLUMNS);
+const CONSENT_STATUS_COLUMN_SET = new Set<string>(CONSENT_STATUS_COLUMNS);
+
+export const SUBSCRIPTION_OPT_OUT_COLUMN_RE =
+  /^(?:opted_out_of_email|hs_email_optout|unsubscribed_from)(?:_|$)/i;
+
+export function isOptOutFlagColumn(normalizedHeader: string): boolean {
+  return OPT_OUT_FLAG_COLUMN_SET.has(normalizedHeader) || SUBSCRIPTION_OPT_OUT_COLUMN_RE.test(normalizedHeader);
+}
+
+export function isConsentImportColumn(normalizedHeader: string): boolean {
+  return (
+    isOptOutFlagColumn(normalizedHeader) ||
+    BOUNCE_INDICATOR_COLUMN_SET.has(normalizedHeader) ||
+    CONSENT_STATUS_COLUMN_SET.has(normalizedHeader)
+  );
+}
+
 const WITHDRAWN_TOKENS = new Set([
   'opted_out',
   'opt_out',
@@ -634,73 +653,99 @@ function normalizeConsentToken(raw: string): string {
   return raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
 }
 
-function resolveRowConsentState(
+export function resolveRowConsentState(
   row: Record<string, unknown>,
-  source: MigrationSource,
-  email: string,
-  warnings: string[],
+  source: string = 'csv',
+  email: string = 'contact',
+  warnings: string[] = [],
 ): MigrationConsentState | undefined {
   let sawWithdrawn = false;
   let sawGranted = false;
 
-  for (const col of BOUNCE_INDICATOR_COLUMNS) {
-    const val = row[col];
-    if (val !== undefined && val !== null && String(val).trim() !== '') {
-      sawWithdrawn = true;
-    }
-  }
-
-  for (const col of OPT_OUT_FLAG_COLUMNS) {
-    const raw = row[col];
+  for (const [col, raw] of Object.entries(row)) {
     if (raw === undefined || raw === null) continue;
     const rawStr = String(raw).trim();
     if (!rawStr) continue;
-    if (col === 'hs_email_bounce' && /^\d+$/.test(rawStr)) {
-      if (Number(rawStr) > 0) sawWithdrawn = true;
+
+    if (BOUNCE_INDICATOR_COLUMN_SET.has(col)) {
+      sawWithdrawn = true;
       continue;
     }
-    const tok = normalizeConsentToken(rawStr);
-    if (TRUTHY_OPT_OUT_TOKENS.has(tok) || WITHDRAWN_TOKENS.has(tok)) {
-      sawWithdrawn = true;
-    } else if (GRANTED_TOKENS.has(tok)) {
-      sawGranted = true;
-    } else if (FALSY_OPT_OUT_TOKENS.has(tok) || NEUTRAL_CONSENT_TOKENS.has(tok)) {
-      // Explicitly not opted out; does not synthesize opt-in consent.
-    } else {
-      warnings.push(`${source}: unrecognized consent value "${rawStr}" in column "${col}" for ${email}`);
-    }
-  }
 
-  for (const col of CONSENT_STATUS_COLUMNS) {
-    const raw = row[col];
-    if (raw === undefined || raw === null) continue;
-    const rawStr = String(raw).trim();
-    if (!rawStr) continue;
-    const tok = normalizeConsentToken(rawStr);
-    if (col === 'email_opt_in' || col === 'marketing_consent' || col === 'email_consent') {
-      if (BOOLEAN_TRUE_TOKENS.has(tok) || GRANTED_TOKENS.has(tok)) {
-        sawGranted = true;
-      } else if (BOOLEAN_FALSE_TOKENS.has(tok) || WITHDRAWN_TOKENS.has(tok)) {
+    if (isOptOutFlagColumn(col)) {
+      if (col === 'hs_email_bounce' && /^\d+$/.test(rawStr)) {
+        if (Number(rawStr) > 0) sawWithdrawn = true;
+        continue;
+      }
+      const tok = normalizeConsentToken(rawStr);
+      if (TRUTHY_OPT_OUT_TOKENS.has(tok) || WITHDRAWN_TOKENS.has(tok)) {
         sawWithdrawn = true;
-      } else if (!NEUTRAL_CONSENT_TOKENS.has(tok)) {
+      } else if (GRANTED_TOKENS.has(tok)) {
+        sawGranted = true;
+      } else if (FALSY_OPT_OUT_TOKENS.has(tok) || NEUTRAL_CONSENT_TOKENS.has(tok)) {
+        // Explicitly not opted out; does not synthesize opt-in consent.
+      } else {
         warnings.push(`${source}: unrecognized consent value "${rawStr}" in column "${col}" for ${email}`);
       }
       continue;
     }
-    if (WITHDRAWN_TOKENS.has(tok)) {
-      sawWithdrawn = true;
-    } else if (GRANTED_TOKENS.has(tok)) {
-      sawGranted = true;
-    } else if (NEUTRAL_CONSENT_TOKENS.has(tok)) {
-      // Neutral status (unknown/verified/deliverable); preserve existing state on updates.
-    } else {
-      warnings.push(`${source}: unrecognized consent value "${rawStr}" in column "${col}" for ${email}`);
+
+    if (CONSENT_STATUS_COLUMN_SET.has(col)) {
+      const tok = normalizeConsentToken(rawStr);
+      if (col === 'email_opt_in' || col === 'marketing_consent' || col === 'email_consent') {
+        if (BOOLEAN_TRUE_TOKENS.has(tok) || GRANTED_TOKENS.has(tok)) {
+          sawGranted = true;
+        } else if (BOOLEAN_FALSE_TOKENS.has(tok) || WITHDRAWN_TOKENS.has(tok)) {
+          sawWithdrawn = true;
+        } else if (!NEUTRAL_CONSENT_TOKENS.has(tok)) {
+          warnings.push(`${source}: unrecognized consent value "${rawStr}" in column "${col}" for ${email}`);
+        }
+        continue;
+      }
+      if (WITHDRAWN_TOKENS.has(tok)) {
+        sawWithdrawn = true;
+      } else if (GRANTED_TOKENS.has(tok)) {
+        sawGranted = true;
+      } else if (NEUTRAL_CONSENT_TOKENS.has(tok)) {
+        // Neutral status (unknown/verified/deliverable); preserve existing state on updates.
+      } else {
+        warnings.push(`${source}: unrecognized consent value "${rawStr}" in column "${col}" for ${email}`);
+      }
     }
   }
 
   if (sawWithdrawn) return 'withdrawn';
   if (sawGranted) return 'granted';
   return undefined;
+}
+
+function parseAssociationIds(raw: string): string[] {
+  if (!raw.trim()) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(/[;,|]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function collectAssociationIds(row: Record<string, unknown>, keys: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const key of keys) {
+    const val = row[key];
+    if (val === undefined || val === null) continue;
+    for (const id of parseAssociationIds(String(val))) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+  }
+  return out;
 }
 
 function splitFullName(full: string): { first_name: string; last_name?: string } {
@@ -800,7 +845,8 @@ export function parseIncumbentCrmExport(
       'estimated_arr', 'estimated_arr_usd',
       'arr', 'customer_arr', 'contracted_arr', 'arr_cents',
       'currency', 'company_currency',
-      'id', 'account_id', 'company_id', 'record_id', 'attio_id', 'apollo_id', 'object_record_id', 'external_id__c',
+      'id', 'account_id', 'company_id', 'record_id', 'attio_id', 'apollo_id', 'apollo_account_id',
+      'hubspot_company_id', 'salesforce_account_id', 'company_record_id', 'object_record_id', 'external_id', 'external_id__c',
       'lifecycle_stage', 'type', 'status', 'customer_status',
     ]);
     for (const r of parsed.rows) {
@@ -809,7 +855,10 @@ export function parseIncumbentCrmExport(
         'domains', 'primary_domain', 'domain', 'domain_norm', 'website', 'company_domain_name', 'urls', 'web_url', 'company_website',
       ]);
       const domain = extractFirstDomain(domainRaw);
-      const extId = firstNonEmpty(r, ['id', 'record_id', 'account_id', 'company_id', 'attio_id', 'apollo_id', 'object_record_id', 'external_id__c']);
+      const extId = firstNonEmpty(r, [
+        'id', 'record_id', 'account_id', 'company_id', 'attio_id', 'apollo_id', 'apollo_account_id',
+        'hubspot_company_id', 'salesforce_account_id', 'company_record_id', 'object_record_id', 'external_id', 'external_id__c',
+      ]);
       if (!name && !domain && !extId) {
         warnings.push(`${source}: skipped empty company row`);
         continue;
@@ -909,23 +958,35 @@ export function parseIncumbentCrmExport(
 
   if (files.peopleCsv?.trim()) {
     const parsed = parseCsvRecords(files.peopleCsv, 'raw_import');
+    const personAssocCompanyIdKeys = [
+      'associated_company_ids', 'associated_company_id', 'associated_account_ids', 'associated_account_id',
+      'company_id', 'account_id', 'accountid', 'primary_company_id',
+    ] as const;
+    const personExtIdKeys = [
+      'id', 'record_id', 'contact_id', 'person_id', 'attio_id', 'apollo_id', 'apollo_contact_id',
+      'hubspot_contact_id', 'salesforce_contact_id', 'contact_record_id', 'object_record_id', 'external_id', 'external_id__c',
+    ] as const;
     const knownKeys = new Set<string>([
-      'email', 'primary_email', 'primary_email_address', 'email_address', 'email_addresses', 'emails',
+      'email', 'work_email', 'work_email_address', 'primary_email', 'primary_email_address', 'email_address', 'email_addresses', 'emails',
       'firstname', 'first_name', 'lastname', 'last_name', 'full_name', 'name', 'person_name',
       'title', 'job_title', 'role', 'headline',
       'company_domain', 'company_domains', 'associated_company_domain', 'primary_company_domain', 'company_website', 'website',
       'account_name', 'associated_company', 'primary_company', 'company', 'company_name', 'organization',
       'groups', 'folk_groups', 'lists', 'list', 'list_name', 'attio_lists', 'collections',
-      'id', 'record_id', 'contact_id', 'person_id', 'attio_id', 'apollo_id', 'object_record_id',
+      ...personAssocCompanyIdKeys,
+      ...personExtIdKeys,
       ...OPT_OUT_FLAG_COLUMNS,
       ...BOUNCE_INDICATOR_COLUMNS,
       ...CONSENT_STATUS_COLUMNS,
     ]);
     for (const r of parsed.rows) {
       const email = extractFirstEmail(
-        firstNonEmpty(r, ['email', 'primary_email', 'primary_email_address', 'email_address', 'email_addresses', 'emails']),
+        firstNonEmpty(r, [
+          'email', 'work_email', 'work_email_address', 'primary_email', 'primary_email_address', 'email_address', 'email_addresses', 'emails',
+        ]),
       );
-      if (!email) {
+      const extId = firstNonEmpty(r, personExtIdKeys);
+      if (!email && !extId) {
         warnings.push(`${source}: skipped contact row without email`);
         continue;
       }
@@ -946,12 +1007,12 @@ export function parseIncumbentCrmExport(
       const companyName =
         firstNonEmpty(r, ['account_name', 'associated_company', 'primary_company', 'company', 'company_name', 'organization']) ||
         undefined;
-      const extId = firstNonEmpty(r, ['id', 'record_id', 'contact_id', 'person_id', 'attio_id', 'apollo_id', 'object_record_id']);
-      const consentState = resolveRowConsentState(r, source, email, warnings);
+      const associatedCompanyIds = collectAssociationIds(r, personAssocCompanyIdKeys);
+      const consentState = resolveRowConsentState(r, source, email ?? extId, warnings);
 
       // Folk groups & Attio/HubSpot lists -> Archway CRM curated lists
       const groupsRaw = firstNonEmpty(r, ['groups', 'folk_groups', 'lists', 'list', 'list_name', 'attio_lists', 'collections']);
-      if (groupsRaw) {
+      if (groupsRaw && email) {
         for (const g of groupsRaw.split(/[;,|]/).map((x) => x.trim()).filter(Boolean)) {
           listAssignments.push({
             listSlug: slugify(g, { prefix: 'l', maxLength: 62, fallback: 'imported_list', collapseUnderscores: true }),
@@ -963,15 +1024,17 @@ export function parseIncumbentCrmExport(
 
       const customFields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(r)) {
-        if (!knownKeys.has(k) && v !== undefined && v !== '') customFields[k] = v;
+        if (!knownKeys.has(k) && !isConsentImportColumn(k) && v !== undefined && v !== '') customFields[k] = v;
       }
 
-      const presentFields: string[] = ['primary_email_norm'];
+      const presentFields: string[] = [];
+      if (email) presentFields.push('primary_email_norm');
       if (firstName) presentFields.push('first_name');
       if (lastName) presentFields.push('last_name');
       if (title) presentFields.push('title');
       if (companyDomain) presentFields.push('company_domain');
       if (companyName) presentFields.push('company_name');
+      if (associatedCompanyIds.length > 0) presentFields.push('associated_company_ids');
       if (consentState) presentFields.push('consent_state');
 
       people.push({
@@ -981,6 +1044,7 @@ export function parseIncumbentCrmExport(
         title,
         company_domain: companyDomain,
         company_name: companyName,
+        ...(associatedCompanyIds.length > 0 ? { associated_company_ids: associatedCompanyIds } : {}),
         consent_state: consentState,
         present_fields: presentFields,
         external_refs: extId ? { [`${source}_id`]: extId } : {},
@@ -991,7 +1055,19 @@ export function parseIncumbentCrmExport(
 
   if (files.dealsCsv?.trim()) {
     const parsed = parseCsvRecords(files.dealsCsv, 'raw_import');
-    const knownKeys = new Set([
+    const dealAssocCompanyIdKeys = [
+      'associated_company_ids', 'associated_company_id', 'associated_account_ids', 'associated_account_id',
+      'company_id', 'account_id', 'accountid', 'primary_company_id',
+    ] as const;
+    const dealAssocContactIdKeys = [
+      'associated_contact_ids', 'associated_contact_id', 'associated_person_ids', 'associated_person_id',
+      'contact_id', 'contactid', 'primary_contact_id', 'primary_person_id',
+    ] as const;
+    const dealExtIdKeys = [
+      'id', 'record_id', 'deal_id', 'opportunity_id', 'attio_id', 'apollo_id', 'apollo_deal_id',
+      'hubspot_deal_id', 'salesforce_opportunity_id', 'deal_record_id', 'object_record_id', 'external_id', 'external_id__c',
+    ] as const;
+    const knownKeys = new Set<string>([
       'name', 'opportunity_name', 'deal_name', 'title', 'record_name',
       'pipeline', 'pipeline_slug', 'deal_pipeline',
       'stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage',
@@ -1002,7 +1078,9 @@ export function parseIncumbentCrmExport(
       'company_domain', 'account_domain', 'associated_company_domain', 'associated_company_domains', 'domains',
       'account_name', 'associated_company', 'associated_company_name', 'company', 'company_name',
       'contact_email', 'primary_contact_email', 'associated_people', 'associated_person_email', 'associated_contacts', 'people_emails', 'email',
-      'id', 'record_id', 'deal_id', 'opportunity_id', 'attio_id', 'apollo_id', 'object_record_id',
+      ...dealAssocCompanyIdKeys,
+      ...dealAssocContactIdKeys,
+      ...dealExtIdKeys,
     ]);
     for (const r of parsed.rows) {
       const title = firstNonEmpty(r, ['name', 'opportunity_name', 'deal_name', 'title', 'record_name']);
@@ -1117,7 +1195,9 @@ export function parseIncumbentCrmExport(
           'associated_contacts', 'people_emails', 'email',
         ]),
       );
-      const extId = firstNonEmpty(r, ['id', 'record_id', 'deal_id', 'opportunity_id', 'attio_id', 'apollo_id', 'object_record_id']);
+      const associatedCompanyIds = collectAssociationIds(r, dealAssocCompanyIdKeys);
+      const associatedContactIds = collectAssociationIds(r, dealAssocContactIdKeys);
+      const extId = firstNonEmpty(r, dealExtIdKeys);
 
       const customFields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(r)) {
@@ -1140,6 +1220,8 @@ export function parseIncumbentCrmExport(
       if (companyDomain !== undefined) presentFields.push('company_domain');
       if (companyName !== undefined) presentFields.push('company_name');
       if (contactEmail !== undefined) presentFields.push('contact_email');
+      if (associatedCompanyIds.length > 0) presentFields.push('associated_company_ids');
+      if (associatedContactIds.length > 0) presentFields.push('associated_contact_ids');
 
       deals.push({
         title,
@@ -1155,6 +1237,8 @@ export function parseIncumbentCrmExport(
         company_domain: companyDomain,
         company_name: companyName,
         contact_email: contactEmail,
+        ...(associatedCompanyIds.length > 0 ? { associated_company_ids: associatedCompanyIds } : {}),
+        ...(associatedContactIds.length > 0 ? { associated_contact_ids: associatedContactIds } : {}),
         present_fields: presentFields,
         external_refs: extId ? { [`${source}_id`]: extId } : {},
         custom_fields: customFields,

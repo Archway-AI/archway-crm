@@ -1,3 +1,12 @@
+import {
+  isConsentImportColumn,
+  normalizeDomain as normalizeCanonicalDomain,
+  normalizeEmail as normalizeCanonicalEmail,
+  parseMoneyCentsDetailed,
+  resolveRowConsentState,
+  type MigrationNumberFormat,
+} from '@archwayai/crm-contracts';
+
 export type CsvImportSource =
   | 'generic'
   | 'hubspot'
@@ -5,6 +14,8 @@ export type CsvImportSource =
   | 'folk'
   | 'attio'
   | 'apollo';
+
+export type GenericDealImportMode = 'none' | 'external_id';
 
 export interface CsvImportSourceDefinition {
   id: CsvImportSource;
@@ -21,7 +32,7 @@ export const CSV_IMPORT_SOURCES: readonly CsvImportSourceDefinition[] = [
     label: 'Any CSV, columns matched for you',
     description: 'Map spreadsheet columns directly to CRM fields.',
     exportHint:
-      'Include a header row with a matching key (website/domain for companies, work email for people, deal name for deals).',
+      'Include a header row with a matching key (website/domain for companies, work email for people, deal name or optional external ID for deals).',
     usesIncumbentMigrator: false,
     aliases: { company: {}, person: {}, deal: {} },
   },
@@ -30,18 +41,23 @@ export const CSV_IMPORT_SOURCES: readonly CsvImportSourceDefinition[] = [
     label: 'HubSpot Export CSV',
     description: 'HubSpot Companies, Contacts, or Deals export.',
     exportHint:
-      'In HubSpot, open Companies, Contacts, or Deals and choose Actions → Export view as CSV. Record IDs and extra columns are preserved.',
+      'In HubSpot, open Companies, Contacts, or Deals and choose Actions → Export view as CSV. Record IDs, opt-out flags, and extra columns are preserved.',
     usesIncumbentMigrator: true,
     aliases: {
       company: {
         'company name': 'name',
         'company domain name': 'domain_norm',
-        'annual revenue': 'arr_cents',
+        'annual revenue': 'annual_revenue_cents',
+        'customer arr': 'arr_cents',
+        'contracted arr': 'arr_cents',
+        arr: 'arr_cents',
+        arr_cents: 'arr_cents',
         'lifecycle stage': 'lifecycle_stage',
         'company owner': 'owner_id',
       },
       person: {
         email: 'primary_email_norm',
+        'work email': 'primary_email_norm',
         'first name': 'first_name',
         'last name': 'last_name',
         'job title': 'title',
@@ -50,9 +66,14 @@ export const CSV_IMPORT_SOURCES: readonly CsvImportSourceDefinition[] = [
         'company domain name': 'domain_norm',
         'contact owner': 'owner_id',
         'phone number': 'phone',
+        'opted out of email': 'consent_state',
+        'unsubscribed from all email': 'consent_state',
+        hs_email_optout: 'consent_state',
+        'consent state': 'consent_state',
       },
       deal: {
         'deal name': 'title',
+        'record id': 'external_id',
         amount: 'amount_cents',
         'deal stage': 'stage_slug',
         pipeline: 'pipeline_slug',
@@ -73,13 +94,17 @@ export const CSV_IMPORT_SOURCES: readonly CsvImportSourceDefinition[] = [
         'account name': 'name',
         website: 'domain_norm',
         industry: 'industry',
-        annualrevenue: 'arr_cents',
-        'annual revenue': 'arr_cents',
+        annualrevenue: 'annual_revenue_cents',
+        'annual revenue': 'annual_revenue_cents',
+        'customer arr': 'arr_cents',
+        'contracted arr': 'arr_cents',
+        arr: 'arr_cents',
         type: 'lifecycle_stage',
         'account owner': 'owner_id',
       },
       person: {
         email: 'primary_email_norm',
+        'work email': 'primary_email_norm',
         firstname: 'first_name',
         'first name': 'first_name',
         lastname: 'last_name',
@@ -89,6 +114,9 @@ export const CSV_IMPORT_SOURCES: readonly CsvImportSourceDefinition[] = [
         website: 'domain_norm',
         phone: 'phone',
         'contact owner': 'owner_id',
+        hasoptedoutofemail: 'consent_state',
+        'do not call': 'consent_state',
+        'email opt out': 'consent_state',
       },
       deal: {
         'opportunity name': 'title',
@@ -119,6 +147,7 @@ export const CSV_IMPORT_SOURCES: readonly CsvImportSourceDefinition[] = [
       person: {
         emails: 'primary_email_norm',
         email: 'primary_email_norm',
+        'work email': 'primary_email_norm',
         'full name': 'first_name',
         'first name': 'first_name',
         'last name': 'last_name',
@@ -154,14 +183,18 @@ export const CSV_IMPORT_SOURCES: readonly CsvImportSourceDefinition[] = [
         categories: 'industry',
         category: 'industry',
         sector: 'industry',
-        'estimated arr': 'arr_cents',
-        'estimated arr usd': 'arr_cents',
+        'estimated arr': 'estimated_arr_cents',
+        'estimated arr usd': 'estimated_arr_cents',
+        'customer arr': 'arr_cents',
+        'contracted arr': 'arr_cents',
+        arr: 'arr_cents',
         'customer status': 'lifecycle_stage',
       },
       person: {
         'primary email': 'primary_email_norm',
         'primary email address': 'primary_email_norm',
         'email addresses': 'primary_email_norm',
+        'work email': 'primary_email_norm',
         'first name': 'first_name',
         'last name': 'last_name',
         'person name': 'first_name',
@@ -180,6 +213,7 @@ export const CSV_IMPORT_SOURCES: readonly CsvImportSourceDefinition[] = [
         'record name': 'title',
         'deal name': 'title',
         name: 'title',
+        'record id': 'external_id',
         'deal stage': 'stage_slug',
         'pipeline stage': 'stage_slug',
         'deal value': 'amount_cents',
@@ -204,12 +238,16 @@ export const CSV_IMPORT_SOURCES: readonly CsvImportSourceDefinition[] = [
         website: 'domain_norm',
         'company website': 'domain_norm',
         industry: 'industry',
-        'annual revenue': 'arr_cents',
+        'annual revenue': 'annual_revenue_cents',
+        'customer arr': 'arr_cents',
+        'contracted arr': 'arr_cents',
+        arr: 'arr_cents',
       },
       person: {
         'first name': 'first_name',
         'last name': 'last_name',
         email: 'primary_email_norm',
+        'work email': 'primary_email_norm',
         title: 'title',
         company: 'company_name',
         'company name': 'company_name',
@@ -269,7 +307,9 @@ export function resolveCsvUniqueField(
 ): string | null {
   if (objectSlug === 'company') return 'domain_norm';
   if (objectSlug === 'person') return 'primary_email_norm';
-  if (objectSlug === 'deal') return 'title';
+  if (objectSlug === 'deal') {
+    return selectedUniqueField === 'external_id' ? 'external_id' : 'none';
+  }
   const uniqueFields = getUniqueCustomFields(customFields);
   if (uniqueFields.length === 0) return null;
   if (selectedUniqueField && uniqueFields.some((f) => f.slug === selectedUniqueField)) {
@@ -283,7 +323,10 @@ export const CSV_TARGET_FIELDS: Record<'company' | 'person' | 'deal', readonly C
     { slug: 'name', label: 'Company Name', required: true },
     { slug: 'domain_norm', label: 'Domain (used to match records)', required: true },
     { slug: 'industry', label: 'Industry' },
-    { slug: 'arr_cents', label: 'Annual recurring revenue (USD or cents)' },
+    { slug: 'annual_revenue_cents', label: 'Annual Revenue (company profile)' },
+    { slug: 'estimated_arr_cents', label: 'Estimated ARR (company profile)' },
+    { slug: 'arr_cents', label: 'Customer ARR (contracted recurring revenue)' },
+    { slug: 'currency', label: 'Currency (ISO 3-letter)' },
     { slug: 'lifecycle_stage', label: 'Lifecycle Stage' },
     { slug: 'owner_id', label: 'Owner ID' },
   ],
@@ -292,6 +335,7 @@ export const CSV_TARGET_FIELDS: Record<'company' | 'person' | 'deal', readonly C
     { slug: 'first_name', label: 'First Name', required: true },
     { slug: 'last_name', label: 'Last Name' },
     { slug: 'title', label: 'Job Title' },
+    { slug: 'consent_state', label: 'Email Consent / Opt-out' },
     { slug: 'company_name', label: 'Company Name (lead routing)' },
     { slug: 'domain_norm', label: 'Company Domain (lead routing)' },
     { slug: 'linkedin_url', label: 'LinkedIn Profile URL' },
@@ -300,7 +344,9 @@ export const CSV_TARGET_FIELDS: Record<'company' | 'person' | 'deal', readonly C
   ],
   deal: [
     { slug: 'title', label: 'Deal Name', required: true },
-    { slug: 'amount_cents', label: 'Amount (USD or cents)' },
+    { slug: 'external_id', label: 'External ID (optional match key)' },
+    { slug: 'amount_cents', label: 'Amount (major currency or *_cents)' },
+    { slug: 'currency', label: 'Currency (ISO 3-letter)' },
     { slug: 'stage_slug', label: 'Stage Slug' },
     { slug: 'pipeline_slug', label: 'Pipeline Slug' },
     { slug: 'close_date', label: 'Close Date (YYYY-MM-DD)' },
@@ -331,12 +377,19 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     categories: 'industry',
     category: 'industry',
     sector: 'industry',
-    'annual revenue': 'arr_cents',
-    annualrevenue: 'arr_cents',
+    'annual revenue': 'annual_revenue_cents',
+    annualrevenue: 'annual_revenue_cents',
+    'estimated annual revenue': 'annual_revenue_cents',
+    annual_revenue_cents: 'annual_revenue_cents',
+    'estimated arr': 'estimated_arr_cents',
+    'estimated arr usd': 'estimated_arr_cents',
+    estimated_arr_cents: 'estimated_arr_cents',
     arr: 'arr_cents',
-    'estimated arr': 'arr_cents',
-    'estimated arr usd': 'arr_cents',
+    'customer arr': 'arr_cents',
+    'contracted arr': 'arr_cents',
     arr_cents: 'arr_cents',
+    currency: 'currency',
+    'company currency': 'currency',
     'lifecycle stage': 'lifecycle_stage',
     lifecycle_stage: 'lifecycle_stage',
     'customer status': 'lifecycle_stage',
@@ -349,6 +402,7 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     email: 'primary_email_norm',
     emails: 'primary_email_norm',
     'work email': 'primary_email_norm',
+    'work email address': 'primary_email_norm',
     'primary email': 'primary_email_norm',
     'primary email address': 'primary_email_norm',
     'email address': 'primary_email_norm',
@@ -364,6 +418,25 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     'job title': 'title',
     role: 'title',
     headline: 'title',
+    consent_state: 'consent_state',
+    'consent state': 'consent_state',
+    unsubscribed: 'consent_state',
+    'do not contact': 'consent_state',
+    'do not call': 'consent_state',
+    donotcall: 'consent_state',
+    'opted out of email': 'consent_state',
+    'unsubscribed from all email': 'consent_state',
+    'email opt out': 'consent_state',
+    hasoptedoutofemail: 'consent_state',
+    'has opted out of email': 'consent_state',
+    'opt out': 'consent_state',
+    'opted out': 'consent_state',
+    suppressed: 'consent_state',
+    bounced: 'consent_state',
+    'email status': 'consent_state',
+    'marketing consent': 'consent_state',
+    'email consent': 'consent_state',
+    'email opt in': 'consent_state',
     company: 'company_name',
     'company name': 'company_name',
     'company name for emails': 'company_name',
@@ -400,12 +473,20 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     'opportunity name': 'title',
     'record name': 'title',
     name: 'title',
+    external_id: 'external_id',
+    'external id': 'external_id',
+    'record id': 'external_id',
+    'deal id': 'external_id',
+    'opportunity id': 'external_id',
+    id: 'external_id',
     amount: 'amount_cents',
     amount_cents: 'amount_cents',
     'deal value': 'amount_cents',
     'estimated value': 'amount_cents',
     'deal amount': 'amount_cents',
     value: 'amount_cents',
+    currency: 'currency',
+    'deal currency': 'currency',
     stage: 'stage_slug',
     stagename: 'stage_slug',
     'deal stage': 'stage_slug',
@@ -510,6 +591,14 @@ export function getCsvTargetFields(
   return fields;
 }
 
+function normalizeHeaderSlug(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
 export function autoMapCsvHeaders(
   headers: readonly string[],
   objectSlug: string,
@@ -539,8 +628,15 @@ export function autoMapCsvHeaders(
   for (const h of headers) {
     const key = h.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
     const exactKey = h.trim().toLowerCase();
-    const target = aliases[exactKey] ?? aliases[key] ?? '';
-    if (target && !usedTargets.has(target)) {
+    const headerSlug = normalizeHeaderSlug(h);
+    let target = aliases[exactKey] ?? aliases[key] ?? '';
+    if (!target && objectSlug === 'person' && isConsentImportColumn(headerSlug)) {
+      target = 'consent_state';
+    }
+    // Multiple opt-out/consent source columns combine fail-closed into operational consent_state
+    if (target === 'consent_state') {
+      mapping[h] = 'consent_state';
+    } else if (target && !usedTargets.has(target)) {
       mapping[h] = target;
       usedTargets.add(target);
     } else {
@@ -581,36 +677,66 @@ function unwrapFirstJsonArrayItem(raw: string): string {
   }
 }
 
-export function normalizeCellValue(targetField: string, raw: string): string {
+const MONEY_TARGET_FIELDS = new Set([
+  'amount_cents',
+  'arr_cents',
+  'annual_revenue_cents',
+  'estimated_arr_cents',
+]);
+
+export function normalizeCellValue(
+  targetField: string,
+  raw: string,
+  sourceHeader?: string,
+  opts?: { numberFormat?: MigrationNumberFormat; moneyUnit?: 'major' | 'cents' },
+): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   if (targetField === 'domain_norm') {
     const unwrapped = unwrapFirstJsonArrayItem(trimmed);
     if (!unwrapped) return '';
-    const firstToken = unwrapped.split(/[;,|\s]+/).find((token) => token.trim().length > 0) ?? unwrapped;
-    return firstToken
-      .toLowerCase()
-      .replace(/^https?:\/\//, '')
-      .replace(/^www\./, '')
-      .split(/[/?#]/)[0]!;
+    for (const token of unwrapped.split(/[;,|\s]+/)) {
+      const cleaned = token.trim();
+      if (!cleaned) continue;
+      const norm = normalizeCanonicalDomain(cleaned);
+      if (norm) return norm;
+    }
+    return '';
   }
   if (targetField === 'primary_email_norm') {
     const unwrapped = unwrapFirstJsonArrayItem(trimmed);
     if (!unwrapped) return '';
-    const firstSegment = unwrapped.split(/[;,|]+/).find((seg) => seg.trim().length > 0) ?? unwrapped;
-    const angleMatch = firstSegment.match(/<\s*([^>\s]+@[^>\s]+)\s*>/);
-    const candidate = angleMatch ? angleMatch[1]! : firstSegment.trim();
-    return candidate.toLowerCase();
-  }
-  if (targetField === 'amount_cents' || targetField === 'arr_cents') {
-    const cleaned = trimmed.replace(/[$,\s]/g, '');
-    const num = Number(cleaned);
-    if (!Number.isFinite(num)) return '';
-    // Treat decimal or typical dollar amounts (< 10M without explicit cents header) cleanly as USD -> cents
-    if (trimmed.includes('$') || trimmed.includes('.') || (num > 0 && num < 10_000_000 && !trimmed.endsWith('00'))) {
-      return String(Math.round(num * 100));
+    for (const seg of unwrapped.split(/[;,|]+/)) {
+      const candidateRaw = seg.trim();
+      if (!candidateRaw) continue;
+      const angleMatch = candidateRaw.match(/<\s*([^>\s]+@[^>\s]+)\s*>/);
+      const candidate = angleMatch ? angleMatch[1]! : candidateRaw;
+      const norm = normalizeCanonicalEmail(candidate);
+      if (norm) return norm;
     }
-    return String(Math.round(num));
+    return '';
+  }
+  if (MONEY_TARGET_FIELDS.has(targetField)) {
+    const headerSlug = sourceHeader ? normalizeHeaderSlug(sourceHeader) : '';
+    const alreadyCents =
+      opts?.moneyUnit === 'cents'
+        ? true
+        : opts?.moneyUnit === 'major'
+          ? false
+          : headerSlug.endsWith('_cents');
+    const parsed = parseMoneyCentsDetailed(trimmed, {
+      numberFormat: opts?.numberFormat ?? 'auto',
+      alreadyCents,
+    });
+    return parsed.cents !== undefined ? String(parsed.cents) : '';
+  }
+  if (targetField === 'consent_state') {
+    const headerSlug = sourceHeader ? normalizeHeaderSlug(sourceHeader) : 'consent_state';
+    const colKey = isConsentImportColumn(headerSlug) ? headerSlug : 'consent_state';
+    return resolveRowConsentState({ [colKey]: trimmed }) ?? '';
+  }
+  if (targetField === 'currency') {
+    return trimmed.toUpperCase();
   }
   return trimmed;
 }
@@ -619,43 +745,79 @@ export function buildNormalizedCsv(
   parsed: ParsedCsvPreview,
   mapping: Record<string, string>,
   dedupKey: string,
+  opts?: { numberFormat?: MigrationNumberFormat; requiredField?: string },
 ): {
   csvText: string;
   mappedColumns: string[];
   validRowCount: number;
   duplicateKeyCount: number;
   missingDedupCount: number;
+  suppressedCount: number;
   previewRows: Array<Record<string, string>>;
 } {
   const activePairs = parsed.headers
     .map((h, idx) => ({ header: h, idx, target: mapping[h] ?? '' }))
     .filter((p) => p.target.length > 0);
 
-  const mappedColumns = activePairs.map((p) => p.target);
+  const consentPairs = activePairs.filter((p) => p.target === 'consent_state');
+  const nonConsentPairs = activePairs.filter((p) => p.target !== 'consent_state');
+  const mappedColumns = [
+    ...nonConsentPairs.map((p) => p.target),
+    ...(consentPairs.length > 0 ? ['consent_state'] : []),
+  ];
   if (mappedColumns.length === 0) {
-    return { csvText: '', mappedColumns: [], validRowCount: 0, duplicateKeyCount: 0, missingDedupCount: parsed.rows.length, previewRows: [] };
+    return {
+      csvText: '',
+      mappedColumns: [],
+      validRowCount: 0,
+      duplicateKeyCount: 0,
+      missingDedupCount: parsed.rows.length,
+      suppressedCount: 0,
+      previewRows: [],
+    };
   }
 
+  const createOnlyMode = dedupKey === 'none';
+  const requiredKey = createOnlyMode
+    ? (opts?.requiredField ?? (mappedColumns.includes('title') ? 'title' : mappedColumns[0]!))
+    : dedupKey;
   const seenKeys = new Set<string>();
   let duplicateKeyCount = 0;
   let missingDedupCount = 0;
+  let suppressedCount = 0;
   const outLines: string[] = [mappedColumns.map(escapeCsvCell).join(',')];
   const previewRows: Array<Record<string, string>> = [];
 
   for (const row of parsed.rows) {
     const obj: Record<string, string> = {};
-    for (const pair of activePairs) {
-      obj[pair.target] = normalizeCellValue(pair.target, row[pair.idx] ?? '');
+    for (const pair of nonConsentPairs) {
+      obj[pair.target] = normalizeCellValue(pair.target, row[pair.idx] ?? '', pair.header, opts);
     }
-    const keyVal = (obj[dedupKey] ?? '').trim().toLowerCase();
+    if (consentPairs.length > 0) {
+      const consentRow: Record<string, unknown> = {};
+      for (const pair of consentPairs) {
+        const rawCell = (row[pair.idx] ?? '').trim();
+        if (!rawCell) continue;
+        const headerSlug = normalizeHeaderSlug(pair.header);
+        const colKey = isConsentImportColumn(headerSlug) ? headerSlug : 'consent_state';
+        consentRow[colKey] = rawCell;
+      }
+      const resolvedConsent = resolveRowConsentState(consentRow);
+      obj.consent_state = resolvedConsent ?? '';
+      if (resolvedConsent === 'withdrawn') suppressedCount += 1;
+    }
+
+    const keyVal = (obj[requiredKey] ?? '').trim().toLowerCase();
     if (!keyVal) {
       missingDedupCount += 1;
       continue;
     }
-    if (seenKeys.has(keyVal)) {
-      duplicateKeyCount += 1;
-    } else {
-      seenKeys.add(keyVal);
+    if (!createOnlyMode) {
+      if (seenKeys.has(keyVal)) {
+        duplicateKeyCount += 1;
+      } else {
+        seenKeys.add(keyVal);
+      }
     }
     outLines.push(mappedColumns.map((col) => escapeCsvCell(obj[col] ?? '')).join(','));
     if (previewRows.length < 5) previewRows.push(obj);
@@ -667,6 +829,7 @@ export function buildNormalizedCsv(
     validRowCount: outLines.length - 1,
     duplicateKeyCount,
     missingDedupCount,
+    suppressedCount,
     previewRows,
   };
 }
@@ -762,6 +925,39 @@ Northstar Website Redesign Sprint,$28000,discovery,2027-01-30,marcus`,
 export const SAMPLE_CSV_BY_SOURCE: Partial<
   Record<CsvImportSource, Record<'company' | 'person' | 'deal', string>>
 > = {
+  hubspot: {
+    company: `Record ID,Company Name,Company Domain Name,Industry,Annual Revenue,Lifecycle Stage
+hs_co_1,Velocity Cloud,velocitycloud.io,SaaS,$12000000,Lead
+hs_co_2,Northstar Studio,northstarstudio.co,Digital Agency,$4500000,Customer`,
+    person: `Record ID,First Name,Last Name,Email,Job Title,Associated Company,Company Domain Name,Opted out of email
+hs_ct_1,Elena,Park,elena@velocitycloud.io,VP of Revenue Operations,Velocity Cloud,velocitycloud.io,FALSE
+hs_ct_2,Devon,Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,northstarstudio.co,FALSE`,
+    deal: `Record ID,Deal Name,Deal Stage,Amount,Close Date,Associated Company,Associated Company Domain
+hs_d_1,Velocity Cloud Annual Platform,Proposal,$68000,2027-02-15,Velocity Cloud,velocitycloud.io
+hs_d_2,Northstar Website Redesign Sprint,Discovery,$28000,2027-01-30,Northstar Studio,northstarstudio.co`,
+  },
+  salesforce: {
+    company: `Id,Account Name,Website,Industry,AnnualRevenue,Type
+001Sf0001,Velocity Cloud,https://velocitycloud.io,SaaS,12000000,Prospect
+001Sf0002,Northstar Studio,https://northstarstudio.co,Digital Agency,4500000,Customer`,
+    person: `Id,FirstName,LastName,Email,Title,Account Name,Website,HasOptedOutOfEmail
+003Sf0001,Elena,Park,elena@velocitycloud.io,VP of Revenue Operations,Velocity Cloud,https://velocitycloud.io,false
+003Sf0002,Devon,Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,https://northstarstudio.co,false`,
+    deal: `Id,Opportunity Name,StageName,Amount,CloseDate,Account Name
+006Sf0001,Velocity Cloud Annual Platform,Proposal/Price Quote,68000,2027-02-15,Velocity Cloud
+006Sf0002,Northstar Website Redesign Sprint,Discovery,28000,2027-01-30,Northstar Studio`,
+  },
+  folk: {
+    company: `Name,URLs,Industry,Status
+Velocity Cloud,https://velocitycloud.io,SaaS,Prospect
+Northstar Studio,https://northstarstudio.co,Digital Agency,Customer`,
+    person: `Full Name,Emails,Job Title,Company,Company Website,Groups
+Elena Park,elena@velocitycloud.io,VP of Revenue Operations,Velocity Cloud,https://velocitycloud.io,"Target Accounts;Q1 Buyers"
+Devon Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,https://northstarstudio.co,Target Accounts`,
+    deal: `Name,Value,Status,Close Date,Company
+Velocity Cloud Annual Platform,$68000,Proposal,2027-02-15,Velocity Cloud
+Northstar Website Redesign Sprint,$28000,Discovery,2027-01-30,Northstar Studio`,
+  },
   attio: {
     company: `Record ID,Name,Domains,Categories,Estimated ARR
 attio_co_1,Velocity Cloud,velocitycloud.io,SaaS,$120000
@@ -784,6 +980,128 @@ Devon,Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,https://
 Velocity Cloud Annual Platform,$68000,Proposal,2027-02-15,Velocity Cloud,https://velocitycloud.io`,
   },
 };
+
+export interface MigrationDryRunConflict {
+  object: 'company' | 'person' | 'deal';
+  reason: string;
+  incoming_title?: string;
+  incoming_name?: string;
+  incoming_email?: string;
+  incoming_domain?: string;
+  incoming_external_id?: string | null;
+  matched_ids: string[];
+  existing_external_ids: string[];
+  action: 'skipped' | 'updated_confirmed';
+}
+
+export interface MigrationDryRunPlan {
+  source: Exclude<CsvImportSource, 'generic'>;
+  importBatchId: string;
+  previewMode: boolean;
+  wouldCreate: { companies: number; people: number; deals: number };
+  wouldUpdate: { companies: number; people: number; deals: number };
+  conflicts: MigrationDryRunConflict[];
+  suppressedContacts: number;
+  totalDealAmountByCurrency: Record<string, number>;
+  warnings: string[];
+}
+
+export function buildMigrationRequestPayload(input: {
+  source: Exclude<CsvImportSource, 'generic'>;
+  objectSlug: 'company' | 'person' | 'deal';
+  csvRaw: string;
+  dryRun: boolean;
+  numberFormat: MigrationNumberFormat;
+}): Record<string, unknown> {
+  const csvKey =
+    input.objectSlug === 'company'
+      ? 'companies_csv'
+      : input.objectSlug === 'person'
+        ? 'people_csv'
+        : 'deals_csv';
+  return {
+    source: input.source,
+    [csvKey]: input.csvRaw,
+    dry_run: input.dryRun,
+    number_format: input.numberFormat,
+  };
+}
+
+export function parseMigrationDryRunPlan(
+  json: Record<string, unknown> | null,
+  source: Exclude<CsvImportSource, 'generic'>,
+): MigrationDryRunPlan | null {
+  if (!json || !json.ok) return null;
+  const readTriplet = (raw: unknown): { companies: number; people: number; deals: number } | null => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    const num = (k: string) => (typeof obj[k] === 'number' && Number.isFinite(obj[k]) ? (obj[k] as number) : 0);
+    return { companies: num('companies'), people: num('people'), deals: num('deals') };
+  };
+  const wouldCreate = readTriplet(json.would_create) ?? readTriplet(json.imported);
+  if (!wouldCreate) return null;
+  const wouldUpdate = readTriplet(json.would_update) ?? { companies: 0, people: 0, deals: 0 };
+  const conflicts: MigrationDryRunConflict[] = Array.isArray(json.conflicts)
+    ? json.conflicts
+        .filter((c): c is Record<string, unknown> => Boolean(c) && typeof c === 'object' && !Array.isArray(c))
+        .map((c) => ({
+          object: (c.object === 'company' || c.object === 'person' || c.object === 'deal' ? c.object : 'company') as
+            | 'company'
+            | 'person'
+            | 'deal',
+          reason: String(c.reason ?? 'conflict'),
+          incoming_title: typeof c.incoming_title === 'string' ? c.incoming_title : undefined,
+          incoming_name: typeof c.incoming_name === 'string' ? c.incoming_name : undefined,
+          incoming_email: typeof c.incoming_email === 'string' ? c.incoming_email : undefined,
+          incoming_domain: typeof c.incoming_domain === 'string' ? c.incoming_domain : undefined,
+          incoming_external_id: typeof c.incoming_external_id === 'string' ? c.incoming_external_id : null,
+          matched_ids: Array.isArray(c.matched_ids) ? c.matched_ids.map(String) : [],
+          existing_external_ids: Array.isArray(c.existing_external_ids) ? c.existing_external_ids.map(String) : [],
+          action: c.action === 'updated_confirmed' ? 'updated_confirmed' : 'skipped',
+        }))
+    : [];
+  const totalsRaw =
+    json.total_deal_amount_by_currency && typeof json.total_deal_amount_by_currency === 'object' && !Array.isArray(json.total_deal_amount_by_currency)
+      ? (json.total_deal_amount_by_currency as Record<string, unknown>)
+      : {};
+  const totalDealAmountByCurrency: Record<string, number> = {};
+  for (const [ccy, val] of Object.entries(totalsRaw)) {
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      totalDealAmountByCurrency[ccy] = val;
+    }
+  }
+  const warnings = Array.isArray(json.warnings)
+    ? json.warnings
+        .map((w) => (typeof w === 'string' ? w.trim() : ''))
+        .filter(Boolean)
+    : [];
+  return {
+    source,
+    importBatchId: typeof json.import_batch_id === 'string' ? json.import_batch_id : '',
+    previewMode: Boolean(json.previewMode),
+    wouldCreate,
+    wouldUpdate,
+    conflicts,
+    suppressedContacts:
+      typeof json.suppressed_contacts === 'number' && Number.isFinite(json.suppressed_contacts)
+        ? json.suppressed_contacts
+        : 0,
+    totalDealAmountByCurrency,
+    warnings,
+  };
+}
+
+export function formatCurrencyTotals(totals: Record<string, number>): string[] {
+  return Object.entries(totals)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([currency, cents]) => {
+      const major = (cents / 100).toLocaleString('en-US', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      });
+      return `${currency} ${major}`;
+    });
+}
 
 export function getSampleCsvForImport(
   objectSlug: 'company' | 'person' | 'deal',
