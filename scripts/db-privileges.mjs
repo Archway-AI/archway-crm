@@ -240,7 +240,7 @@ const tenantTables = [
   'crm_quote_line_items', 'crm_quote_signers', 'crm_quotes', 'crm_record_layouts',
   'crm_record_links', 'crm_record_redirects', 'crm_relation_definitions',
   'crm_relationship_scores', 'crm_rep_quotas', 'crm_report_dashboards', 'crm_report_widgets',
-  'crm_role_policies', 'crm_scim_tokens', 'crm_scim_users', 'crm_semantic_embeddings',
+  'crm_rest_idempotency_keys', 'crm_role_policies', 'crm_scim_tokens', 'crm_scim_users', 'crm_semantic_embeddings',
   'crm_sequence_templates', 'crm_slack_connections', 'crm_slack_deliveries', 'crm_sso_providers',
   'crm_tasks', 'crm_team_members', 'crm_teams', 'crm_territory_rules', 'crm_user_agent_memories',
   'crm_validation_rules', 'crm_views', 'crm_webhook_deliveries', 'crm_webhook_subscriptions',

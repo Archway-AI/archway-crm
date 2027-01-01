@@ -2468,6 +2468,38 @@ ALTER TABLE ONLY public.crm_report_widgets FORCE ROW LEVEL SECURITY;
 COMMENT ON TABLE public.crm_report_widgets IS 'Declarative KPI, chart, funnel, table, and pivot report widgets assigned to dashboards.';
 
 --
+-- Name: crm_rest_idempotency_keys; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_rest_idempotency_keys (
+    org_id text NOT NULL,
+    actor_scope text NOT NULL,
+    idempotency_key text NOT NULL,
+    request_digest_sha256 text NOT NULL,
+    state text DEFAULT 'in_progress'::text NOT NULL,
+    status_code integer,
+    content_type text,
+    response_body text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    CONSTRAINT crm_rest_idempotency_keys_actor_scope_check CHECK (((length(actor_scope) >= 1) AND (length(actor_scope) <= 512))),
+    CONSTRAINT crm_rest_idempotency_keys_check CHECK ((((state = 'in_progress'::text) AND (status_code IS NULL)) OR ((state = 'completed'::text) AND ((status_code >= 100) AND (status_code <= 599))))),
+    CONSTRAINT crm_rest_idempotency_keys_idempotency_key_check CHECK (((length(idempotency_key) >= 1) AND (length(idempotency_key) <= 128))),
+    CONSTRAINT crm_rest_idempotency_keys_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_rest_idempotency_keys_request_digest_sha256_check CHECK ((request_digest_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT crm_rest_idempotency_keys_state_check CHECK ((state = ANY (ARRAY['in_progress'::text, 'completed'::text])))
+);
+
+ALTER TABLE ONLY public.crm_rest_idempotency_keys FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_rest_idempotency_keys; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_rest_idempotency_keys IS 'PostgreSQL-backed REST Idempotency-Key receipts scoped per organization, actor, method, and path with SHA-256 request digests and expiry.';
+
+--
 -- Name: crm_role_policies; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4004,6 +4036,13 @@ ALTER TABLE ONLY public.crm_report_widgets
     ADD CONSTRAINT crm_report_widgets_pkey PRIMARY KEY (id);
 
 --
+-- Name: crm_rest_idempotency_keys crm_rest_idempotency_keys_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_rest_idempotency_keys
+    ADD CONSTRAINT crm_rest_idempotency_keys_pkey PRIMARY KEY (org_id, actor_scope, idempotency_key);
+
+--
 -- Name: crm_role_policies crm_role_policies_org_id_slug_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4745,6 +4784,12 @@ CREATE INDEX crm_report_dashboards_order_idx ON public.crm_report_dashboards USI
 --
 
 CREATE INDEX crm_report_widgets_order_idx ON public.crm_report_widgets USING btree (org_id, display_order, slug);
+
+--
+-- Name: crm_rest_idempotency_keys_org_expires_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_rest_idempotency_keys_org_expires_idx ON public.crm_rest_idempotency_keys USING btree (org_id, expires_at);
 
 --
 -- Name: crm_role_policies_actors_gin_idx; Type: INDEX; Schema: public; Owner: -
@@ -5496,6 +5541,12 @@ ALTER TABLE public.crm_report_dashboards ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.crm_report_widgets ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: crm_rest_idempotency_keys; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_rest_idempotency_keys ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: crm_role_policies; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -6052,6 +6103,12 @@ CREATE POLICY tenant_isolation ON public.crm_report_dashboards USING ((org_id = 
 --
 
 CREATE POLICY tenant_isolation ON public.crm_report_widgets USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_rest_idempotency_keys tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_rest_idempotency_keys USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_role_policies tenant_isolation; Type: POLICY; Schema: public; Owner: -
