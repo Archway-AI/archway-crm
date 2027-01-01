@@ -18,6 +18,7 @@ const TOKEN = 'gtm_compat_operator_token';
 const READ_ONLY_TOKEN = 'gtm_compat_readonly_token';
 const AGENT_TOKEN = 'gtm_compat_agent_token';
 const REP_RESTRICTED_TOKEN = 'gtm_compat_rep_restricted_token';
+const REP_OWNED_SCOPE_TOKEN = 'gtm_compat_rep_owned_scope_token';
 const ORG_NO_APOLLO_TOKEN = 'gtm_compat_org_no_apollo_token';
 const STRIPE_SECRET = 'whsec_test_stripe_signing_secret_32bytes_min';
 const COMMERCE_SECRET = 'archway_commerce_secret_32_bytes_minimum';
@@ -113,6 +114,7 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
   let appPool;
   let app;
   const apolloRequests = [];
+  let failPartialChunkTwoWith429 = false;
   const prevApolloEnv = process.env.CRM_ENRICH_APOLLO_KEY;
 
   const api = async (method, path, body, headers = {}, bearer = TOKEN) => {
@@ -163,7 +165,113 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
           },
         }), { status: 200, headers: { 'content-type': 'application/json' } });
       }
+      if (u.includes('/people/bulk_match')) {
+        const reqBody = JSON.parse(String(init?.body ?? '{}'));
+        if (reqBody.reveal_phone_number && !reqBody.webhook_url) {
+          return new Response(JSON.stringify({ error: 'webhook_url is required for reveal_phone_number' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        const details = Array.isArray(reqBody.details) ? reqBody.details : [];
+        if (failPartialChunkTwoWith429 && details.some((d) => String(d.id ?? '').startsWith('ap_chunk_11'))) {
+          failPartialChunkTwoWith429 = false;
+          return new Response('rate limited', { status: 429 });
+        }
+        return new Response(JSON.stringify({
+          credits_consumed: details.length,
+          matches: details.map((detail) => {
+            if (typeof detail.id === 'string' && detail.id.startsWith('ap_chunk_')) {
+              return {
+                id: detail.id,
+                first_name: detail.first_name ?? 'Chunk',
+                last_name: 'Unlocked',
+                email: `${detail.id}@fjordcold.example`,
+                email_status: 'verified',
+              };
+            }
+            if (detail.id === 'ap_search_soren') {
+              return {
+                id: 'ap_search_soren',
+                first_name: 'Soren',
+                last_name: 'Kjeldsen',
+                name: 'Soren Kjeldsen',
+                title: 'Head of Ops',
+                email: 'soren@fjordcold.example',
+                email_status: 'verified',
+                linkedin_url: 'https://www.linkedin.com/in/soren-kjeldsen',
+                city: 'Oslo',
+                country: 'Norway',
+                phone_numbers: [],
+              };
+            }
+            if (detail.id === 'ap_search_maya') {
+              return {
+                id: 'ap_search_maya',
+                first_name: 'Maya',
+                last_name: 'Chen',
+                name: 'Maya Chen',
+                title: 'VP Logistics',
+                email: 'maya.chen@fjordcold.example',
+                email_status: 'verified',
+                linkedin_url: 'https://www.linkedin.com/in/maya-chen',
+                phone_numbers: [{ sanitized_number: '+12065550188' }],
+              };
+            }
+            if (detail.id === 'ap_search_dup') {
+              return {
+                id: 'ap_search_dup',
+                first_name: 'Dup',
+                last_name: 'Buyer',
+                email: 'nora@cascadecold.example',
+                email_status: 'verified',
+              };
+            }
+            if (detail.id === 'ap_search_unresolved') {
+              return null;
+            }
+            return null;
+          }),
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
       if (u.includes('/people/match')) {
+        const reqBody = JSON.parse(String(init?.body ?? '{}'));
+        if (reqBody.reveal_phone_number && !reqBody.webhook_url) {
+          return new Response(JSON.stringify({ error: 'webhook_url is required for reveal_phone_number' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (reqBody.id === 'ap_owned_self') {
+          return new Response(JSON.stringify({
+            credits_consumed: 1,
+            person: {
+              id: 'ap_owned_self',
+              first_name: 'Owned',
+              last_name: 'Lead',
+              email: 'owned.lead@fjordcold.example',
+              email_status: 'verified',
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (reqBody.id === 'ap_search_soren') {
+          return new Response(JSON.stringify({
+            credits_consumed: 1,
+            person: {
+              id: 'ap_search_soren',
+              first_name: 'Soren',
+              last_name: 'Kjeldsen',
+              name: 'Soren Kjeldsen',
+              title: 'Head of Ops',
+              email: 'soren@fjordcold.example',
+              email_status: 'verified',
+              linkedin_url: 'https://www.linkedin.com/in/soren-kjeldsen',
+              city: 'Oslo',
+              country: 'Norway',
+              phone_numbers: [],
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
         return new Response(JSON.stringify({
           person: {
             title: 'VP of Procurement',
@@ -178,17 +286,14 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
         return new Response(JSON.stringify({
           people: [
             {
-              id: 'ap_search_1',
+              id: 'ap_search_soren',
               first_name: 'Soren',
-              last_name: 'Kjeldsen',
-              name: 'Soren Kjeldsen',
+              last_name_obfuscated: 'Kj***',
               title: 'Head of Ops',
-              email: 'soren@fjordcold.example',
-              email_status: 'verified',
-              linkedin_url: 'https://www.linkedin.com/in/soren-kjeldsen',
+              has_email: true,
+              has_direct_phone: 'Yes',
               city: 'Oslo',
               country: 'Norway',
-              phone_numbers: [{ sanitized_number: '+4721000011' }],
               organization: {
                 name: 'Fjord Cold',
                 primary_domain: 'fjordcold.example',
@@ -197,20 +302,43 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
               },
             },
             {
-              id: 'ap_search_locked',
-              first_name: 'Locked',
-              last_name: 'Prospect',
-              name: 'Locked Prospect',
+              id: 'ap_search_maya',
+              first_name: 'Maya',
+              last_name_obfuscated: 'Ch***',
               title: 'VP Logistics',
-              email: 'email_not_unlocked@domain.com',
-              email_status: 'unavailable',
+              has_email: true,
+              has_direct_phone: 'Maybe: please request direct dial via people/match endpoint',
+              organization: {
+                name: 'Fjord Cold',
+                primary_domain: 'fjordcold.example',
+              },
+            },
+            {
+              id: 'ap_search_dup',
+              first_name: 'Dup',
+              last_name_obfuscated: 'Bu***',
+              title: 'Procurement Lead',
+              has_email: true,
+              has_direct_phone: 'No',
+              organization: {
+                name: 'Fjord Cold',
+                primary_domain: 'fjordcold.example',
+              },
+            },
+            {
+              id: 'ap_search_unresolved',
+              first_name: 'Ghost',
+              last_name_obfuscated: 'Un***',
+              title: 'Advisor',
+              has_email: false,
+              has_direct_phone: 'No',
               organization: {
                 name: 'Fjord Cold',
                 primary_domain: 'fjordcold.example',
               },
             },
           ],
-          pagination: { page: 1, per_page: 20, total_entries: 2, total_pages: 1 },
+          pagination: { page: 1, per_page: 20, total_entries: 4, total_pages: 1 },
         }), { status: 200, headers: { 'content-type': 'application/json' } });
       }
       return new Response('not found', { status: 404 });
@@ -240,6 +368,9 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
           }
           if (token === REP_RESTRICTED_TOKEN) {
             return { orgId: ORG, actorId: 'rep_restricted', actorKind: 'person', sourceKind: 'human', role: 'rep', teamIds: [] };
+          }
+          if (token === REP_OWNED_SCOPE_TOKEN) {
+            return { orgId: ORG, actorId: 'rep_owned_scope', actorKind: 'person', sourceKind: 'human', role: 'rep', teamIds: [] };
           }
           if (token === ORG_NO_APOLLO_TOKEN) {
             return { orgId: ORG_NO_APOLLO, actorId: 'org_b_admin', actorKind: 'person', sourceKind: 'human', role: 'admin', teamIds: [] };
@@ -394,8 +525,35 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
     assert.equal(loadedPerson.json.record.custom_fields.phone, '+12065550144');
     assert.equal(loadedPerson.json.record.custom_fields.linkedin_url, 'https://www.linkedin.com/in/nora-berg');
 
-    // BYO Apollo Prospecting Search + Import (verifying mixed_people/api_search, q_organization_domains_list,
-    // locked email stripping, and migration_source: "apollo" audit events)
+    // Step 1a: Realistic redacted Apollo People Search with selected_apollo_ids persists ONLY the selected email-less prospect
+    const subsetSearchRes = await api('POST', '/v1/enrichment/apollo/search', {
+      q_keywords: 'cold chain',
+      person_titles: ['Head of Ops'],
+      q_organization_domains: ['fjordcold.example'],
+      import_to_crm: true,
+      selected_apollo_ids: ['ap_search_soren'],
+    });
+    assert.equal(subsetSearchRes.status, 200);
+    assert.equal(subsetSearchRes.json.prospects.length, 4);
+    assert.equal(subsetSearchRes.json.prospects[0].apollo_id, 'ap_search_soren');
+    assert.equal(subsetSearchRes.json.prospects[0].email, null, 'realistic /mixed_people/api_search returns no unlocked email');
+    assert.equal(subsetSearchRes.json.prospects[0].phone, null, 'realistic /mixed_people/api_search returns no unlocked phone');
+    assert.equal(subsetSearchRes.json.prospects[0].last_name_obfuscated, 'Kj***');
+    assert.equal(subsetSearchRes.json.prospects[0].has_email, true);
+    assert.equal(subsetSearchRes.json.prospects[0].has_phone, true);
+    assert.equal(subsetSearchRes.json.prospects[0].enrichment_required, true);
+    assert.equal(subsetSearchRes.json.prospects[1].last_name_obfuscated, 'Ch***');
+    assert.equal(subsetSearchRes.json.prospects[3].has_email, false);
+    assert.equal(subsetSearchRes.json.credits_estimated_to_enrich, 1);
+    assert.equal(subsetSearchRes.json.imported.companies, 1);
+    assert.equal(subsetSearchRes.json.imported.people, 1);
+    assert.equal(subsetSearchRes.json.imported.updated, 0);
+    assert.equal(subsetSearchRes.json.imported.enrichment_required, 1);
+    assert.equal(subsetSearchRes.json.imported.duplicates, 0);
+    assert.equal(subsetSearchRes.json.imported.suppressed, 0);
+    assert.equal(subsetSearchRes.json.imported.person_ids.length, 1);
+
+    // Step 1b: Full search import deduplicates already-imported Soren and persists the remaining 3 email-less prospects
     const searchRes = await api('POST', '/v1/enrichment/apollo/search', {
       q_keywords: 'cold chain',
       person_titles: ['Head of Ops'],
@@ -403,10 +561,15 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
       import_to_crm: true,
     });
     assert.equal(searchRes.status, 200);
-    assert.equal(searchRes.json.prospects.length, 2);
-    assert.equal(searchRes.json.prospects[0].email, 'soren@fjordcold.example');
-    assert.equal(searchRes.json.prospects[1].email, null, 'locked Apollo prospect email must be null');
-    assert.deepEqual(searchRes.json.imported, { companies: 1, people: 1 });
+    assert.equal(searchRes.json.prospects.length, 4);
+    assert.equal(searchRes.json.credits_estimated_to_enrich, 4);
+    assert.equal(searchRes.json.imported.companies, 0);
+    assert.equal(searchRes.json.imported.people, 3);
+    assert.equal(searchRes.json.imported.updated, 0);
+    assert.equal(searchRes.json.imported.enrichment_required, 4);
+    assert.equal(searchRes.json.imported.duplicates, 1);
+    assert.equal(searchRes.json.imported.suppressed, 0);
+    assert.equal(searchRes.json.imported.person_ids.length, 4);
 
     const lastApolloReq = apolloRequests.findLast((r) => r.url.includes('/mixed_people/api_search'));
     assert.ok(lastApolloReq, 'Apollo search must hit /mixed_people/api_search');
@@ -414,27 +577,192 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
     assert.deepEqual(lastApolloBody.q_organization_domains_list, ['fjordcold.example']);
     assert.equal(lastApolloBody.q_organization_domains, undefined);
 
-    const peopleAfterApollo = await api('POST', '/v1/objects/person/query', {});
-    assert.equal(
-      peopleAfterApollo.json.rows.some((r) => r.primary_email_norm === 'email_not_unlocked@domain.com'),
-      false,
-      'email_not_unlocked@domain.com must never be imported into crm_people',
+    const peopleAfterSearch = await api('POST', '/v1/objects/person/query', {});
+    const sorenBeforeEnrich = peopleAfterSearch.json.rows.find(
+      (r) => r.custom_fields?.external_refs?.apollo_id === 'ap_search_soren',
     );
-    const soren = peopleAfterApollo.json.rows.find((r) => r.primary_email_norm === 'soren@fjordcold.example');
-    assert.ok(soren);
-    assert.equal(soren.custom_fields.external_refs.apollo_id, 'ap_search_1');
+    const mayaBeforeEnrich = peopleAfterSearch.json.rows.find(
+      (r) => r.custom_fields?.external_refs?.apollo_id === 'ap_search_maya',
+    );
+    const dupBeforeEnrich = peopleAfterSearch.json.rows.find(
+      (r) => r.custom_fields?.external_refs?.apollo_id === 'ap_search_dup',
+    );
+    const unresolvedBeforeEnrich = peopleAfterSearch.json.rows.find(
+      (r) => r.custom_fields?.external_refs?.apollo_id === 'ap_search_unresolved',
+    );
+    assert.ok(sorenBeforeEnrich, 'email-less Soren must be persisted by apollo_id');
+    assert.equal(sorenBeforeEnrich.primary_email_norm, null);
+    assert.equal(sorenBeforeEnrich.last_name, null);
+    assert.equal(sorenBeforeEnrich.custom_fields.apollo_enrichment_required, true);
+    assert.equal(sorenBeforeEnrich.custom_fields.apollo_has_email, true);
+    assert.equal(sorenBeforeEnrich.custom_fields.apollo_has_phone, true);
+    assert.equal(sorenBeforeEnrich.custom_fields.apollo_last_name_obfuscated, 'Kj***');
+    assert.ok(mayaBeforeEnrich && dupBeforeEnrich && unresolvedBeforeEnrich);
+
+    // Step 2: Re-running search import deduplicates cleanly by apollo_id without creating duplicates
+    const repeatSearchRes = await api('POST', '/v1/enrichment/apollo/search', {
+      q_keywords: 'cold chain',
+      q_organization_domains: ['fjordcold.example'],
+      import_to_crm: true,
+    });
+    assert.equal(repeatSearchRes.status, 200);
+    assert.equal(repeatSearchRes.json.imported.companies, 0);
+    assert.equal(repeatSearchRes.json.imported.people, 0);
+    assert.equal(repeatSearchRes.json.imported.updated, 0);
+    assert.equal(repeatSearchRes.json.imported.duplicates, 4);
+    assert.equal(repeatSearchRes.json.imported.enrichment_required, 4);
+
+    const peopleAfterRepeat = await api('POST', '/v1/objects/person/query', {});
+    assert.equal(
+      peopleAfterRepeat.json.rows.filter((r) => r.custom_fields?.external_refs?.apollo_id === 'ap_search_soren').length,
+      1,
+      're-running search import must never duplicate people by apollo_id',
+    );
+
+    // Seed a withdrawn person to verify suppression handling during preview + confirmed enrichment
+    const withdrawnPerson = await api('POST', '/v1/objects/person/records', {
+      first_name: 'Opted',
+      last_name: 'Out',
+      consent_state: 'withdrawn',
+      custom_fields: { external_refs: { apollo_id: 'ap_search_withdrawn' } },
+    });
+    assert.equal(withdrawnPerson.status, 201);
+
+    // Step 3a: Requesting reveal_phone_number: true fails closed with 422 APOLLO_PHONE_REVEAL_UNSUPPORTED on both preview and enrich (ZERO Apollo calls)
+    const reqCountBeforePhoneReject = apolloRequests.length;
+    const phonePreviewReject = await api('POST', '/v1/enrichment/apollo/enrich', {
+      person_ids: [sorenBeforeEnrich.id],
+      reveal_phone_number: true,
+      confirm_credit_spend: false,
+    });
+    assert.equal(phonePreviewReject.status, 422);
+    assert.equal(phonePreviewReject.json.error.code, 'APOLLO_PHONE_REVEAL_UNSUPPORTED');
+
+    const phoneEnrichReject = await api('POST', '/v1/enrichment/apollo/enrich', {
+      person_ids: [sorenBeforeEnrich.id],
+      reveal_phone_number: true,
+      confirm_credit_spend: true,
+    });
+    assert.equal(phoneEnrichReject.status, 422);
+    assert.equal(phoneEnrichReject.json.error.code, 'APOLLO_PHONE_REVEAL_UNSUPPORTED');
+    assert.equal(
+      apolloRequests.length,
+      reqCountBeforePhoneReject,
+      'unsupported reveal_phone_number: true must make ZERO HTTP calls to Apollo',
+    );
+
+    // Step 3b: Calling /v1/enrichment/apollo/enrich WITHOUT confirm_credit_spend returns preview with ZERO Apollo HTTP calls
+    const reqCountBeforePreview = apolloRequests.length;
+    const previewRes = await api('POST', '/v1/enrichment/apollo/enrich', {
+      person_ids: [sorenBeforeEnrich.id, withdrawnPerson.json.record.id],
+      reveal_phone_number: false,
+    });
+    assert.equal(previewRes.status, 200);
+    assert.equal(previewRes.json.ok, true);
+    assert.equal(previewRes.json.confirmation_required, true);
+    assert.equal(previewRes.json.estimated_credits, 1, '1 email credit for Soren (0 phone credits); 0 for withdrawn');
+    assert.equal(previewRes.json.target_count, 1);
+    assert.equal(previewRes.json.skipped_suppressed, 1);
+    assert.equal(previewRes.json.targets.length, 1);
+    assert.equal(previewRes.json.targets[0].person_id, sorenBeforeEnrich.id);
+    assert.equal(previewRes.json.targets[0].needs_phone, false);
+    assert.equal(previewRes.json.targets[0].estimated_credits, 1);
+    assert.equal(
+      apolloRequests.length,
+      reqCountBeforePreview,
+      'unconfirmed enrich preview must make ZERO HTTP calls to Apollo',
+    );
+
+    // Step 4a: Confirm single-target enrichment -> calls /people/match and merges verified email/last_name
+    const singleEnrichRes = await api('POST', '/v1/enrichment/apollo/enrich', {
+      person_ids: [sorenBeforeEnrich.id, withdrawnPerson.json.record.id],
+      reveal_phone_number: false,
+      confirm_credit_spend: true,
+    });
+    assert.equal(singleEnrichRes.status, 200);
+    assert.equal(singleEnrichRes.json.confirmation_required, false);
+    assert.equal(singleEnrichRes.json.credits_estimated, 1);
+    assert.equal(singleEnrichRes.json.enriched, 1);
+    assert.equal(singleEnrichRes.json.updated, 1);
+    assert.equal(singleEnrichRes.json.unresolved, 0);
+    assert.equal(singleEnrichRes.json.duplicates, 0);
+    assert.equal(singleEnrichRes.json.suppressed, 1);
+
+    const lastMatchReq = apolloRequests.at(-1);
+    assert.ok(lastMatchReq.url.includes('/people/match'), 'single confirmed enrich must invoke /people/match');
+    const lastMatchBody = JSON.parse(lastMatchReq.body);
+    assert.equal(lastMatchBody.id, 'ap_search_soren');
+    assert.equal(lastMatchBody.reveal_phone_number, false);
+    assert.equal(lastMatchBody.webhook_url, undefined);
+
+    const sorenAfterEnrich = await api('GET', `/v1/objects/person/records/${sorenBeforeEnrich.id}`);
+    assert.equal(sorenAfterEnrich.json.record.primary_email_norm, 'soren@fjordcold.example');
+    assert.equal(sorenAfterEnrich.json.record.last_name, 'Kjeldsen');
+    assert.deepEqual(sorenAfterEnrich.json.record.phones_json, []);
+    assert.equal(sorenAfterEnrich.json.record.linkedin_url_norm, 'https://www.linkedin.com/in/soren-kjeldsen');
+    assert.equal(sorenAfterEnrich.json.record.custom_fields.apollo_enrichment_required, false);
+    assert.equal(sorenAfterEnrich.json.record.custom_fields.external_refs.apollo_id, 'ap_search_soren');
+
+    // Step 4b: Confirm multi-target enrichment -> calls /people/bulk_match and accurately classifies enriched, duplicate, unresolved, suppressed
+    const bulkEnrichRes = await api('POST', '/v1/enrichment/apollo/enrich', {
+      apollo_ids: ['ap_search_maya', 'ap_search_dup', 'ap_search_unresolved', 'ap_search_withdrawn'],
+      reveal_phone_number: false,
+      confirm_credit_spend: true,
+    });
+    assert.equal(bulkEnrichRes.status, 200);
+    assert.equal(bulkEnrichRes.json.confirmation_required, false);
+    assert.equal(bulkEnrichRes.json.credits_estimated, 3);
+    assert.equal(bulkEnrichRes.json.enriched, 1);
+    assert.equal(bulkEnrichRes.json.updated, 1);
+    assert.equal(bulkEnrichRes.json.duplicates, 1);
+    assert.equal(bulkEnrichRes.json.unresolved, 1);
+    assert.equal(bulkEnrichRes.json.suppressed, 1);
+    assert.equal(bulkEnrichRes.json.duplicate_conflicts.length, 1);
+    assert.equal(bulkEnrichRes.json.duplicate_conflicts[0].existing_person_id, person.json.record.id);
+
+    const lastBulkReq = apolloRequests.at(-1);
+    assert.ok(lastBulkReq.url.includes('/people/bulk_match'), 'multi-target enrich must invoke /people/bulk_match');
+    const lastBulkBody = JSON.parse(lastBulkReq.body);
+    assert.equal(lastBulkBody.details.length, 3, 'withdrawn contact must never be sent to Apollo bulk_match');
+
+    const mayaAfterEnrich = await api('GET', `/v1/objects/person/records/${mayaBeforeEnrich.id}`);
+    assert.equal(mayaAfterEnrich.json.record.primary_email_norm, 'maya.chen@fjordcold.example');
+    assert.equal(mayaAfterEnrich.json.record.last_name, 'Chen');
+    assert.equal(mayaAfterEnrich.json.record.custom_fields.apollo_enrichment_required, false);
+
+    const unresolvedAfterEnrich = await api('GET', `/v1/objects/person/records/${unresolvedBeforeEnrich.id}`);
+    assert.equal(unresolvedAfterEnrich.json.record.primary_email_norm, null);
+    assert.equal(unresolvedAfterEnrich.json.record.custom_fields.apollo_enrichment_required, true);
+
+    const withdrawnAfterEnrich = await api('GET', `/v1/objects/person/records/${withdrawnPerson.json.record.id}`);
+    assert.equal(withdrawnAfterEnrich.json.record.consent_state, 'withdrawn');
+    assert.equal(withdrawnAfterEnrich.json.record.primary_email_norm, null);
+
+    // Re-running preview on already-enriched Soren estimates 0 credits
+    const alreadyEnrichedPreview = await api('POST', '/v1/enrichment/apollo/enrich', {
+      person_ids: [sorenBeforeEnrich.id],
+      reveal_phone_number: false,
+    });
+    assert.equal(alreadyEnrichedPreview.status, 200);
+    assert.equal(alreadyEnrichedPreview.json.estimated_credits, 0);
+    assert.equal(alreadyEnrichedPreview.json.target_count, 0);
 
     const auditRows = await adminPool.query(
       `SELECT object_slug, field_changes_json
        FROM public.crm_audit_events
        WHERE org_id = $1 AND record_id = $2`,
-      [ORG, soren.id],
+      [ORG, sorenBeforeEnrich.id],
     );
-    assert.ok(auditRows.rows.length >= 1, 'expected audit event for imported Apollo person');
+    assert.ok(auditRows.rows.length >= 2, 'expected create + enrich audit events for Apollo person');
     assert.equal(
       auditRows.rows.some((row) => row.field_changes_json?.migration_source === 'apollo'),
       true,
       'Apollo import audit log must record migration_source: "apollo"',
+    );
+    assert.equal(
+      auditRows.rows.some((row) => row.field_changes_json?.apollo_enrichment === true),
+      true,
+      'Apollo enrich audit log must record apollo_enrichment: true',
     );
     assert.equal(
       auditRows.rows.some((row) => row.field_changes_json?.migration_source === 'attio'),
@@ -559,6 +887,214 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
     );
     assert.equal(repSearchOnly.status, 200);
     assert.equal(repSearchOnly.json.imported, undefined);
+
+    // 4b. RBAC and tenant isolation on POST /v1/enrichment/apollo/enrich (must never call Apollo when blocked)
+    const reqCountBeforeEnrichBlocks = apolloRequests.length;
+    const enrichOtherOrg = await api(
+      'POST',
+      '/v1/enrichment/apollo/enrich',
+      { apollo_ids: ['ap_search_soren'], confirm_credit_spend: true },
+      { 'x-archway-org-id': ORG_NO_APOLLO },
+      ORG_NO_APOLLO_TOKEN,
+    );
+    assert.equal(enrichOtherOrg.status, 422);
+    assert.equal(enrichOtherOrg.json.error.code, 'APOLLO_NOT_CONFIGURED');
+
+    const enrichReadOnly = await api(
+      'POST',
+      '/v1/enrichment/apollo/enrich',
+      { apollo_ids: ['ap_search_soren'], confirm_credit_spend: false },
+      {},
+      READ_ONLY_TOKEN,
+    );
+    assert.equal(enrichReadOnly.status, 403);
+    assert.equal(enrichReadOnly.json.error.code, 'FORBIDDEN');
+
+    const enrichAgent = await api(
+      'POST',
+      '/v1/enrichment/apollo/enrich',
+      { apollo_ids: ['ap_search_soren'], confirm_credit_spend: true },
+      {},
+      AGENT_TOKEN,
+    );
+    assert.equal(enrichAgent.status, 403);
+    assert.equal(enrichAgent.json.error.code, 'AGENT_SCOPED_TO_MCP');
+
+    const enrichRbacDenied = await api(
+      'POST',
+      '/v1/enrichment/apollo/enrich',
+      { apollo_ids: ['ap_search_soren'], confirm_credit_spend: true },
+      {},
+      REP_RESTRICTED_TOKEN,
+    );
+    assert.equal(enrichRbacDenied.status, 403);
+    assert.equal(enrichRbacDenied.json.error.code, 'RBAC_OBJECT_FORBIDDEN');
+    assert.equal(
+      apolloRequests.length,
+      reqCountBeforeEnrichBlocks,
+      'blocked /v1/enrichment/apollo/enrich requests must never hit Apollo API',
+    );
+
+    // 4c. RBAC row_scope: 'owned' blocks preview AND enrich on another owner's person, while succeeding on own person
+    const ownedPolicyRes = await api('POST', '/v1/rbac/policies', {
+      slug: 'owned_only_apollo_rep',
+      name: 'Owned Scope Person Rep',
+      base_role: 'rep',
+      rules_json: {
+        person: {
+          object_access: { read: true, create: true, update: true, delete: false },
+          hidden_fields: [],
+          readonly_fields: [],
+          row_scope: 'owned',
+        },
+      },
+      assigned_actor_ids_json: ['rep_owned_scope'],
+    });
+    assert.equal(ownedPolicyRes.status, 201);
+
+    const otherOwnersPerson = await api('POST', '/v1/objects/person/records', {
+      first_name: 'OtherOwner',
+      owner_id: 'another_rep',
+      custom_fields: { external_refs: { apollo_id: 'ap_other_owner' }, apollo_enrichment_required: true },
+    });
+    assert.equal(otherOwnersPerson.status, 201);
+
+    const ownPerson = await api('POST', '/v1/objects/person/records', {
+      first_name: 'Owned',
+      owner_id: 'rep_owned_scope',
+      custom_fields: { external_refs: { apollo_id: 'ap_owned_self' }, apollo_enrichment_required: true },
+    });
+    assert.equal(ownPerson.status, 201);
+
+    const reqCountBeforeRowScope = apolloRequests.length;
+    const rowForbiddenPreview = await api(
+      'POST',
+      '/v1/enrichment/apollo/enrich',
+      { person_ids: [otherOwnersPerson.json.record.id], confirm_credit_spend: false },
+      {},
+      REP_OWNED_SCOPE_TOKEN,
+    );
+    assert.equal(rowForbiddenPreview.status, 403);
+    assert.equal(rowForbiddenPreview.json.error.code, 'RBAC_ROW_FORBIDDEN');
+
+    const rowForbiddenEnrich = await api(
+      'POST',
+      '/v1/enrichment/apollo/enrich',
+      { person_ids: [otherOwnersPerson.json.record.id], confirm_credit_spend: true },
+      {},
+      REP_OWNED_SCOPE_TOKEN,
+    );
+    assert.equal(rowForbiddenEnrich.status, 403);
+    assert.equal(rowForbiddenEnrich.json.error.code, 'RBAC_ROW_FORBIDDEN');
+
+    const rowForbiddenMixedByApolloId = await api(
+      'POST',
+      '/v1/enrichment/apollo/enrich',
+      { apollo_ids: ['ap_owned_self', 'ap_other_owner'], confirm_credit_spend: true },
+      {},
+      REP_OWNED_SCOPE_TOKEN,
+    );
+    assert.equal(rowForbiddenMixedByApolloId.status, 403);
+    assert.equal(rowForbiddenMixedByApolloId.json.error.code, 'RBAC_ROW_FORBIDDEN');
+    assert.equal(
+      apolloRequests.length,
+      reqCountBeforeRowScope,
+      'RBAC row_scope denial must reject before hitting Apollo API',
+    );
+
+    const ownPreview = await api(
+      'POST',
+      '/v1/enrichment/apollo/enrich',
+      { person_ids: [ownPerson.json.record.id], confirm_credit_spend: false },
+      {},
+      REP_OWNED_SCOPE_TOKEN,
+    );
+    assert.equal(ownPreview.status, 200);
+    assert.equal(ownPreview.json.confirmation_required, true);
+    assert.equal(ownPreview.json.target_count, 1);
+
+    const ownEnrich = await api(
+      'POST',
+      '/v1/enrichment/apollo/enrich',
+      { person_ids: [ownPerson.json.record.id], confirm_credit_spend: true },
+      {},
+      REP_OWNED_SCOPE_TOKEN,
+    );
+    assert.equal(ownEnrich.status, 200);
+    assert.equal(ownEnrich.json.enriched, 1);
+    const ownPersonAfter = await api('GET', `/v1/objects/person/records/${ownPerson.json.record.id}`);
+    assert.equal(ownPersonAfter.json.record.primary_email_norm, 'owned.lead@fjordcold.example');
+
+    // 4d. Mid-batch chunk failure (12 targets: chunk 1 succeeds, chunk 2 hits 429) persists chunk 1 in PG18 and retry spends only 2 credits
+    const chunkPersonIds = [];
+    for (let i = 1; i <= 12; i += 1) {
+      const created = await api('POST', '/v1/objects/person/records', {
+        first_name: `ChunkLead${i}`,
+        custom_fields: { external_refs: { apollo_id: `ap_chunk_${i}` }, apollo_enrichment_required: true },
+      });
+      assert.equal(created.status, 201);
+      chunkPersonIds.push(created.json.record.id);
+    }
+
+    failPartialChunkTwoWith429 = true;
+    const partialRes = await api('POST', '/v1/enrichment/apollo/enrich', {
+      person_ids: chunkPersonIds,
+      confirm_credit_spend: true,
+    });
+    assert.equal(partialRes.status, 429);
+    assert.equal(partialRes.json.ok, false);
+    assert.equal(partialRes.json.error.code, 'APOLLO_RATE_LIMITED');
+    assert.equal(partialRes.json.error.details.partial, true);
+    assert.equal(partialRes.json.error.details.completed_chunks, 1);
+    assert.equal(partialRes.json.error.details.total_chunks, 2);
+    assert.equal(partialRes.json.error.details.enriched, 10);
+    assert.equal(partialRes.json.error.details.updated, 10);
+    assert.equal(partialRes.json.error.details.credits_consumed, 10);
+    assert.equal(partialRes.json.error.details.remaining_person_ids.length, 2);
+
+    // Verify directly in PostgreSQL that chunk 1's 10 paid unlocked emails are durably persisted
+    const persistedAfterPartial = await adminPool.query(
+      `SELECT id, primary_email_norm, custom_fields->'external_refs'->>'apollo_id' AS apollo_id
+       FROM public.crm_people
+       WHERE org_id = $1 AND id = ANY($2::uuid[])`,
+      [ORG, chunkPersonIds],
+    );
+    const byChunkId = new Map(persistedAfterPartial.rows.map((r) => [r.apollo_id, r.primary_email_norm]));
+    for (let i = 1; i <= 10; i += 1) {
+      assert.equal(
+        byChunkId.get(`ap_chunk_${i}`),
+        `ap_chunk_${i}@fjordcold.example`,
+        `chunk 1 target ap_chunk_${i} must be durably persisted in PG18 despite chunk 2 429`,
+      );
+    }
+    assert.equal(byChunkId.get('ap_chunk_11'), null);
+    assert.equal(byChunkId.get('ap_chunk_12'), null);
+
+    // Retrying the exact same 12 person_ids skips the 10 persisted records and enriches ONLY the remaining 2
+    const reqCountBeforeRetry = apolloRequests.length;
+    const retryRes = await api('POST', '/v1/enrichment/apollo/enrich', {
+      person_ids: chunkPersonIds,
+      confirm_credit_spend: true,
+    });
+    assert.equal(retryRes.status, 200);
+    assert.equal(retryRes.json.credits_estimated, 2, 'retry must skip 10 already-persisted records and charge only 2');
+    assert.equal(retryRes.json.enriched, 2);
+    assert.equal(retryRes.json.updated, 2);
+    assert.equal(apolloRequests.length, reqCountBeforeRetry + 1);
+    const retryApolloBody = JSON.parse(apolloRequests.at(-1).body);
+    assert.equal(retryApolloBody.details.length, 2);
+
+    const persistedAfterRetry = await adminPool.query(
+      `SELECT primary_email_norm, custom_fields->'external_refs'->>'apollo_id' AS apollo_id
+       FROM public.crm_people
+       WHERE org_id = $1 AND id = ANY($2::uuid[])`,
+      [ORG, chunkPersonIds],
+    );
+    assert.equal(
+      persistedAfterRetry.rows.filter((r) => r.primary_email_norm !== null).length,
+      12,
+      'all 12 targets must have unlocked emails after idempotent retry',
+    );
 
     // 5. Stripe webhook secret isolation: an app without stripeWebhookSecret must NOT fall back to commerceWebhookSecret
     const prevStripeEnv = process.env.STRIPE_WEBHOOK_SECRET;

@@ -175,7 +175,39 @@ export const apolloProspectSearchRequestSchema = z.object({
   page: z.number().int().min(1).max(100).default(1),
   per_page: z.number().int().min(1).max(50).default(20),
   import_to_crm: z.boolean().default(false),
+  selected_apollo_ids: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
 }).strict();
+
+export const apolloProspectEnrichRequestSchema = z
+  .object({
+    person_ids: z.array(z.string().uuid()).max(50).optional(),
+    apollo_ids: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
+    reveal_personal_emails: z.boolean().default(false),
+    reveal_phone_number: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Unsupported until an async Apollo HTTPS webhook receiver is configured; true fails closed with APOLLO_PHONE_REVEAL_UNSUPPORTED',
+      ),
+    confirm_credit_spend: z.boolean().default(false),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    const total = (val.person_ids?.length ?? 0) + (val.apollo_ids?.length ?? 0);
+    if (total === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Provide at least one person_id or apollo_id to enrich',
+        path: ['person_ids'],
+      });
+    } else if (total > 50) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'At most 50 targets (person_ids + apollo_ids) may be enriched per request',
+        path: ['person_ids'],
+      });
+    }
+  });
 
 export const relationshipTierSchema = z.enum(['very_strong', 'strong', 'warm', 'weak', 'cold']);
 
@@ -435,6 +467,7 @@ export type SlackNotifyRequest = z.infer<typeof slackNotifyRequestSchema>;
 export type EnrichmentProviderSlug = z.infer<typeof enrichmentProviderSlugSchema>;
 export type EnrichmentPolicyUpsert = z.infer<typeof enrichmentPolicyUpsertSchema>;
 export type ApolloProspectSearchRequest = z.infer<typeof apolloProspectSearchRequestSchema>;
+export type ApolloProspectEnrichRequest = z.infer<typeof apolloProspectEnrichRequestSchema>;
 export type RelationshipTier = z.infer<typeof relationshipTierSchema>;
 export type ViewColumnsConfig = z.infer<typeof viewColumnsConfigSchema>;
 export type RecordLayoutUpsert = z.infer<typeof recordLayoutUpsertSchema>;

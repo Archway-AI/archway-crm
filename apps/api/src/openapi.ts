@@ -1615,6 +1615,22 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
           responses: okResponse('Updated enrichment policy'),
         },
       },
+      '/v1/enrichment/apollo/search': {
+        post: {
+          tags: ['Enrichment'],
+          security: bearerSecurity,
+          summary: 'Search prospects via BYO Apollo People Search and optionally persist email-less prospects by apollo_id',
+          responses: okResponse('Apollo prospect search results and optional import counts'),
+        },
+      },
+      '/v1/enrichment/apollo/enrich': {
+        post: {
+          tags: ['Enrichment'],
+          security: bearerSecurity,
+          summary: 'Estimate credits with confirmation gate and run Apollo People Enrichment (/people/match or /people/bulk_match)',
+          responses: okResponse('Credit confirmation preview or merged enrichment outcomes'),
+        },
+      },
       '/v1/objects/{slug}/enrich-batch': {
         post: {
           tags: ['Enrichment'],

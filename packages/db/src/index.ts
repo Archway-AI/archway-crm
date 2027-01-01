@@ -21,3 +21,4 @@ export * from './v24-platform.js';
 export * from './v25-pipelines.js';
 export * from './standalone-auth.js';
 export * from './seed.js';
+export * from './apollo-prospects.js';
