@@ -10,6 +10,10 @@ This document lists concrete limitations in Archway CRM `v2.7.0`, defines the da
 - **Incumbent CSV migration (`POST /v1/import/migrate`):** Capped at `4 MiB` of combined UTF-8 CSV text (`MAX_MIGRATION_CSV_BYTES`) inside a `5 MiB` HTTP request body limit (`LARGE_CSV_BODY_LIMIT_BYTES` in `packages/contracts/src/index.ts`). Split larger migrations into batches of companies, contacts, and deals.
 - **Analytics snapshot export (`GET /v1/analytics/snapshots/export.ndjson`):** Uses keyset cursor pagination up to `50,000` rows per page (`MAX_SNAPSHOT_EXPORT_LIMIT`) with explicit `X-Export-Next-Cursor` headers.
 
+### REST idempotency receipt buffer cap and uncertain receipts
+
+Authenticated REST mutations with an `Idempotency-Key` header persist receipts in `crm_rest_idempotency_keys` (`packages/db/src/idempotency.ts`, `apps/api/src/app.ts`) with a 15-minute TTL (`DEFAULT_REST_IDEMPOTENCY_TTL_MS`), 20-second active lease heartbeats (`DEFAULT_REST_IDEMPOTENCY_HEARTBEAT_MS`), and 60-second stale in-progress reclaim (`DEFAULT_REST_IDEMPOTENCY_STALE_IN_PROGRESS_MS`). Response capture buffers up to `512 KiB` (`MAX_IDEMPOTENCY_RESPONSE_BYTES = 512 * 1024`) from a cloned stream. Responses above `512 KiB` still prevent duplicate execution on replay, but store a compact receipt that omits the original body and sets `x-idempotency-body-omitted: true`. If a committed write fails to persist its receipt, the row enters non-reclaimable `receipt_uncertain` (excluded from stale reclaim and TTL sweeps) and retries fail closed with `409 IDEMPOTENCY_RECEIPT_UNCERTAIN` until the caller reconciles the target resource and retries with a fresh key.
+
 ### Ask SSE delivery behavior
 
 `POST /v1/agent/ask/stream` (`streamAskV24Events` in `packages/workers/src/ask-v24-engine.ts`) runs the tool calls and builds the answer before streaming `status`, `tool_call`, `delta`, `artifact`, `schema_proposal`, `pipeline_proposal`, `proposal`, and `done` events over `text/event-stream`. It delivers generated answers and tool traces over SSE rather than streaming incremental provider tokens during model generation.
