@@ -5472,6 +5472,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new MailPolicyError('BCC_CAPTURE_ONLY', 'BCC mailboxes are capture-only and cannot send outbound email');
     }
 
+    if (/[\r\n\0]/.test(parsed.subject) || /[\r\n\0]/.test(parsed.to_email)) {
+      throw new MailPolicyError('CRLF_INJECTION', 'subject and recipient email must not contain CR, LF or NUL characters');
+    }
+
     // Validate credentials and resolve transport BEFORE persisting the pre-send uncertain claim,
     // so disconnected mailboxes fail closed with 503 and 0 sync events.
     let resolvedOAuthToken: string | undefined;
@@ -12600,7 +12604,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
         400,
       );
     }
-    if (!rpc || typeof rpc !== 'object' || Array.isArray(rpc) || typeof rpc.method !== 'string') {
+    if (
+      !rpc ||
+      typeof rpc !== 'object' ||
+      Array.isArray(rpc) ||
+      rpc.jsonrpc !== '2.0' ||
+      typeof rpc.method !== 'string'
+    ) {
       return c.json(
         { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } },
         400,

@@ -1192,7 +1192,7 @@ export async function runCli(argv: string[]): Promise<number> {
         const rpc = JSON.parse(line) as Record<string, unknown>;
         const isObj = Boolean(rpc) && typeof rpc === 'object' && !Array.isArray(rpc);
         const hasId = isObj && Object.prototype.hasOwnProperty.call(rpc, 'id') && rpc.id !== undefined;
-        isNotification = isObj && !hasId;
+        isNotification = isObj && rpc.jsonrpc === '2.0' && typeof rpc.method === 'string' && !hasId;
         parsedId = hasId ? ((rpc.id as string | number | null) ?? null) : null;
         const res = await fetch(`${apiUrl}/v1/mcp`, {
           method: 'POST',

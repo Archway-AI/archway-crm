@@ -1537,9 +1537,17 @@ export async function handleCrmMcpRequest(
 ): Promise<Record<string, unknown> | null> {
   const hasId = Object.prototype.hasOwnProperty.call(rpc, 'id') && rpc.id !== undefined;
   const id = hasId ? (rpc.id ?? null) : null;
+  const result = await dispatchCrmMcpRequest(runtime, ctx, rpc, id);
+  return hasId ? result : null;
+}
 
+async function dispatchCrmMcpRequest(
+  runtime: CrmMcpRuntime,
+  ctx: ActorContext,
+  rpc: JsonRpcRequest,
+  id: string | number | null,
+): Promise<Record<string, unknown>> {
   if (rpc.method === 'ping') {
-    if (!hasId) return null;
     return {
       jsonrpc: '2.0',
       id,
@@ -1548,7 +1556,6 @@ export async function handleCrmMcpRequest(
   }
 
   if (typeof rpc.method === 'string' && rpc.method.startsWith('notifications/')) {
-    if (!hasId) return null;
     return {
       jsonrpc: '2.0',
       id,
@@ -1730,10 +1737,6 @@ export async function handleCrmMcpRequest(
         },
       };
     }
-  }
-
-  if (!hasId) {
-    return null;
   }
 
   return {

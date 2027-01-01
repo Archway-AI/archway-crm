@@ -491,6 +491,10 @@ export class CrmPhase2Repository {
     const occurredAt = input.occurredAt ?? new Date().toISOString();
 
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      // Lock the mailbox row (matching ingestMailboxMessages) so concurrent sends,
+      // uncertain-state transitions, and sent-folder sync serialize cleanly.
+      await client.query(`SELECT id FROM public.crm_mailboxes WHERE id = $1 FOR UPDATE`, [input.mailboxId]);
+
       const existing = await client.query<{ id: string; external_message_id: string }>(
         `SELECT id, external_message_id
          FROM public.crm_mailbox_sync_events
@@ -630,10 +634,55 @@ export class CrmPhase2Repository {
     const kernel = await initKernel();
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const mbRes = await client.query<{ email_address: string }>(
-        `SELECT email_address FROM public.crm_mailboxes WHERE id = $1 LIMIT 1`,
+        `SELECT email_address FROM public.crm_mailboxes WHERE id = $1 FOR UPDATE`,
         [input.mailboxId],
       );
       const mailboxEmail = mbRes.rows[0]?.email_address ?? input.message.fromEmail;
+      const occurredAt = input.message.occurredAt ?? new Date().toISOString();
+
+      // If sent-folder sync already ingested this provider message ID before finalization,
+      // delete the pending placeholder and reuse the synced event/activity cleanly.
+      const alreadySynced = await client.query<{ id: string; activity_id: string | null }>(
+        `SELECT id, activity_id
+         FROM public.crm_mailbox_sync_events
+         WHERE org_id = $1 AND mailbox_id = $2 AND external_message_id = $3
+         LIMIT 1`,
+        [ctx.orgId, input.mailboxId, input.message.externalMessageId],
+      );
+      if (alreadySynced.rows[0] && alreadySynced.rows[0].id !== input.pendingEventId) {
+        await client.query(
+          `DELETE FROM public.crm_mailbox_sync_events
+           WHERE org_id = $1 AND id = $2::uuid AND mailbox_id = $3::uuid AND external_message_id = $4`,
+          [ctx.orgId, input.pendingEventId, input.mailboxId, input.pendingExternalMessageId],
+        );
+        await client.query(
+          `INSERT INTO public.crm_audit_events
+             (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json, occurred_at)
+           VALUES ($1, 'mailbox', $2::uuid, 'mailbox.send.completed', $3, $4, $5, $6::jsonb, $7::timestamptz)`,
+          [
+            ctx.orgId,
+            input.mailboxId,
+            ctx.sourceKind,
+            ctx.actorKind,
+            ctx.actorId,
+            JSON.stringify({
+              idempotency_key: input.idempotencyKey,
+              event_id: alreadySynced.rows[0].id,
+              activity_id: alreadySynced.rows[0].activity_id,
+              provider: input.provider,
+              external_message_id: input.message.externalMessageId,
+              delivery_status: input.deliveryStatus,
+              reconciled_with_sync: true,
+            }),
+            occurredAt,
+          ],
+        );
+        return {
+          eventId: alreadySynced.rows[0].id,
+          activityId: alreadySynced.rows[0].activity_id,
+        };
+      }
+
       const pendingRes = await client.query<{
         id: string;
         person_id: string | null;
@@ -650,7 +699,6 @@ export class CrmPhase2Repository {
       const companyId = pending?.company_id ?? null;
       const targetSlug = personId ? 'person' : companyId ? 'company' : null;
       const targetId = personId ?? companyId ?? null;
-      const occurredAt = input.message.occurredAt ?? new Date().toISOString();
 
       let activityId: string | null = null;
       if (targetSlug && targetId) {
@@ -765,6 +813,7 @@ export class CrmPhase2Repository {
   ): Promise<void> {
     const uncertainExternalMessageId = `uncertain:${input.idempotencyKey}`;
     await withOrgTx(this.pool, ctx.orgId, async (client) => {
+      await client.query(`SELECT id FROM public.crm_mailboxes WHERE id = $1 FOR UPDATE`, [input.mailboxId]);
       await client.query(
         `UPDATE public.crm_mailbox_sync_events
          SET external_message_id = $4

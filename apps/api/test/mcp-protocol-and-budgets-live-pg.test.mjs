@@ -232,6 +232,15 @@ describe(
       assert.deepEqual(ping.json, { jsonrpc: '2.0', id: 'ping-1', result: {} });
       assert.equal(ping.headers.get('x-agent-mutations-remaining'), '10');
 
+      // 4b. Invalid JSON-RPC envelope (missing jsonrpc: '2.0') -> 400/-32600; ID-less recognized method -> 202 empty
+      const badEnvelope = await postMcp({ id: 1, method: 'ping' });
+      assert.equal(badEnvelope.status, 400);
+      assert.equal(badEnvelope.json.error.code, -32600);
+
+      const idlessList = await postMcp({ jsonrpc: '2.0', method: 'tools/list' });
+      assert.equal(idlessList.status, 202);
+      assert.equal(idlessList.text, '');
+
       // 5. tools/list, resources/list, prompts/list, tools/call (read + write)
       const toolsList = await postMcp({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
       assert.equal(toolsList.status, 200);

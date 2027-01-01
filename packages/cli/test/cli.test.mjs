@@ -436,6 +436,12 @@ describe('CLI portal secret and default local API URL safety', () => {
       });
       req.on('end', () => {
         const rpc = JSON.parse(body);
+        if (rpc.jsonrpc !== '2.0' || typeof rpc.method !== 'string') {
+          res.statusCode = 400;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }));
+          return;
+        }
         receivedMethods.push(rpc.method);
         if (!Object.prototype.hasOwnProperty.call(rpc, 'id') || rpc.id === undefined) {
           res.statusCode = 202;
@@ -503,6 +509,28 @@ describe('CLI portal secret and default local API URL safety', () => {
       const lines = mixed.stdout.trim().split('\n');
       assert.equal(lines.length, 1);
       assert.deepEqual(JSON.parse(lines[0]), { jsonrpc: '2.0', id: 'p-1', result: {} });
+
+      // 3. Malformed empty JSON object {} MUST NOT be swallowed as a notification.
+      const invalidReq = await new Promise((resolve) => {
+        const child = spawn(
+          process.execPath,
+          [CLI, 'mcp-stdio', '--api-url', apiUrl, '--token', 'test_tok'],
+          { env: { PATH: process.env.PATH } },
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (d) => {
+          stdout += d.toString();
+        });
+        child.stderr.on('data', (d) => {
+          stderr += d.toString();
+        });
+        child.on('close', (code) => resolve({ code, stdout, stderr }));
+        child.stdin.end('{}\n');
+      });
+      assert.equal(invalidReq.code, 0, invalidReq.stderr);
+      assert.equal(JSON.parse(invalidReq.stdout.trim()).error.code, -32600);
+
       assert.deepEqual(receivedMethods, [
         'notifications/initialized',
         'notifications/cancelled',
