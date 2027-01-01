@@ -1,0 +1,347 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { after, before, describe, it } from 'node:test';
+import {
+  applyCrmMigrations,
+  createCrmPool,
+  CrmPhase2Repository,
+  CrmPhase4Repository,
+  CrmRepository,
+  CrmRevenueRepository,
+  withOrgTx,
+} from '../dist/index.js';
+
+const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
+const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
+
+describe('P0-1 / P0-2 / P0-3 migration integrity, consent, revenue & forecast live PG18', { skip: !ADMIN_URL && !REQUIRE_PG }, () => {
+  const scratch = `crm_p0_mig_${process.pid}_${Date.now()}`;
+  const appPassword = 'crm_p0_mig_test_password_2026';
+  let serverPool;
+  let adminPool;
+  let appPool;
+  let repo;
+  let phase2;
+  let phase4;
+  let revenue;
+
+  const baseCtx = {
+    actorId: 'admin_mig',
+    actorKind: 'person',
+    sourceKind: 'bulk',
+    role: 'admin',
+  };
+
+  before(async () => {
+    if (!ADMIN_URL) throw new Error('CRM_TEST_DATABASE_URL is required when CRM_REQUIRE_PG=1');
+    serverPool = createCrmPool(ADMIN_URL);
+    await serverPool.query(`CREATE DATABASE ${scratch}`);
+    const url = new URL(ADMIN_URL);
+    url.pathname = `/${scratch}`;
+    adminPool = createCrmPool(url.toString());
+    await applyCrmMigrations(adminPool, { appRole: scratch, appPassword });
+    url.username = scratch;
+    url.password = appPassword;
+    appPool = createCrmPool(url.toString());
+    repo = new CrmRepository(appPool);
+    phase2 = new CrmPhase2Repository(appPool);
+    phase4 = new CrmPhase4Repository(appPool, repo);
+    revenue = new CrmRevenueRepository(appPool);
+  });
+
+  after(async () => {
+    await appPool?.end();
+    await adminPool?.end();
+    await serverPool?.query(`DROP DATABASE IF EXISTS ${scratch}`);
+    await serverPool?.query(`DROP ROLE IF EXISTS ${scratch}`);
+    await serverPool?.end();
+  });
+
+  it('P0-1: partial re-imports preserve untouched deal/company/person fields, enforce authoritative external IDs, flag ambiguous matches, support dry_run, and audit import_batch_id', async () => {
+    const ctx = { ...baseCtx, orgId: 'org_p0_1_integrity' };
+    const b2bPack = JSON.parse(
+      readFileSync(new URL('../../../packs/b2b-core.crm.json', import.meta.url), 'utf8'),
+    );
+    await repo.applyConfigPack(ctx, b2bPack, { dryRun: false });
+
+    // Dry run on empty org leaves DB completely untouched
+    const dry1 = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      dryRun: true,
+      companiesCsv: 'Record ID,Name,Domain,Industry,Lifecycle Stage,Customer ARR,Currency\nco_1,Acme Corp,acme.io,SaaS,Customer,120000,EUR',
+      peopleCsv: 'Record ID,First Name,Last Name,Email,Job Title,Company Domain,Consent State\npe_1,Maya,Chen,maya@acme.io,VP Sales,acme.io,granted',
+      dealsCsv: 'Record ID,Deal Name,Deal Stage,Amount,Currency,Close Date,Company Domain,Contact Email\n42,Annual,Closed Won,12000,EUR,2027-06-30,acme.io,maya@acme.io',
+    });
+    assert.equal(dry1.dry_run, true);
+    assert.match(dry1.import_batch_id, /^mig_[0-9a-f-]{36}$/);
+    assert.deepEqual(dry1.would_create, { companies: 1, people: 1, deals: 1 });
+    assert.deepEqual(dry1.would_update, { companies: 0, people: 0, deals: 0 });
+    assert.deepEqual(dry1.total_deal_amount_by_currency, { EUR: 1_200_000 });
+    assert.equal((await repo.queryRecords(ctx, 'company', { limit: 10 })).rows.length, 0);
+    assert.equal((await repo.queryRecords(ctx, 'person', { limit: 10 })).rows.length, 0);
+    assert.equal((await repo.queryRecords(ctx, 'deal', { limit: 10 })).rows.length, 0);
+
+    // Live full import
+    const full = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      companiesCsv: 'Record ID,Name,Domain,Industry,Lifecycle Stage,Customer ARR,Currency\nco_1,Acme Corp,acme.io,SaaS,Customer,120000,EUR',
+      peopleCsv: 'Record ID,First Name,Last Name,Email,Job Title,Company Domain,Consent State\npe_1,Maya,Chen,maya@acme.io,VP Sales,acme.io,granted',
+      dealsCsv: 'Record ID,Deal Name,Deal Stage,Amount,Currency,Close Date,Company Domain,Contact Email\n42,Annual,Closed Won,12000,EUR,2027-06-30,acme.io,maya@acme.io',
+    });
+    assert.equal(full.dry_run, false);
+    assert.match(full.import_batch_id, /^mig_[0-9a-f-]{36}$/);
+    assert.equal(full.imported.deals, 1);
+
+    const dealBefore = (await repo.queryRecords(ctx, 'deal', { limit: 10 })).rows[0];
+    assert.equal(dealBefore.title, 'Annual');
+    assert.equal(dealBefore.stage_slug, 'closed_won');
+    assert.equal(dealBefore.status, 'won');
+    assert.equal(Number(dealBefore.amount_cents), 1_200_000);
+    assert.equal(dealBefore.currency, 'EUR');
+    assert.equal(Number(dealBefore.probability_bps), 10000);
+    assert.ok(dealBefore.company_id);
+    assert.ok(dealBefore.primary_person_id);
+
+    // Partial re-import: ONLY Record ID + Deal Name, Domain + Industry, Email + Job Title
+    const partial = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      companiesCsv: 'Domain,Industry\nacme.io,Enterprise SaaS',
+      peopleCsv: 'Email,Job Title\nmaya@acme.io,CRO',
+      dealsCsv: 'Record ID,Deal Name\n42,Renewal',
+    });
+    assert.match(partial.import_batch_id, /^mig_[0-9a-f-]{36}$/);
+
+    const companyAfter = (await repo.queryRecords(ctx, 'company', { limit: 10 })).rows[0];
+    assert.equal(companyAfter.name, 'Acme Corp');
+    assert.equal(companyAfter.industry, 'Enterprise SaaS');
+    assert.equal(companyAfter.lifecycle_stage, 'customer');
+    assert.equal(Number(companyAfter.arr_cents), 12_000_000);
+    assert.equal(companyAfter.currency, 'EUR');
+
+    const personAfter = (await repo.queryRecords(ctx, 'person', { limit: 10 })).rows[0];
+    assert.equal(personAfter.first_name, 'Maya');
+    assert.equal(personAfter.last_name, 'Chen');
+    assert.equal(personAfter.title, 'CRO');
+    assert.equal(personAfter.company_id, companyAfter.id);
+    assert.equal(personAfter.consent_state, 'granted');
+
+    const dealAfter = (await repo.queryRecords(ctx, 'deal', { limit: 10 })).rows[0];
+    assert.equal(dealAfter.id, dealBefore.id);
+    assert.equal(dealAfter.title, 'Renewal');
+    assert.equal(dealAfter.pipeline_slug, 'sales');
+    assert.equal(dealAfter.stage_slug, 'closed_won');
+    assert.equal(dealAfter.status, 'won');
+    assert.equal(Number(dealAfter.amount_cents), 1_200_000);
+    assert.equal(dealAfter.currency, 'EUR');
+    assert.equal(Number(dealAfter.probability_bps), 10000);
+    assert.equal(new Date(dealAfter.close_date).toISOString().slice(0, 10), '2027-06-30');
+    assert.equal(dealAfter.company_id, dealBefore.company_id);
+    assert.equal(dealAfter.primary_person_id, dealBefore.primary_person_id);
+
+    // Authoritative external IDs: new deal with ext_id='43' and SAME (company, title) creates a distinct deal
+    const secondExt = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      dealsCsv: 'Record ID,Deal Name,Deal Stage,Amount,Currency,Company Domain\n43,Renewal,Discovery,25000,USD,acme.io',
+    });
+    assert.equal(secondExt.imported.deals, 1);
+    const allDeals = (await repo.queryRecords(ctx, 'deal', { limit: 10 })).rows;
+    assert.equal(allDeals.length, 2);
+    const deal42 = allDeals.find((d) => d.custom_fields?.external_refs?.hubspot_id === '42');
+    const deal43 = allDeals.find((d) => d.custom_fields?.external_refs?.hubspot_id === '43');
+    assert.ok(deal42 && deal43 && deal42.id !== deal43.id);
+    assert.equal(Number(deal42.amount_cents), 1_200_000);
+    assert.equal(Number(deal43.amount_cents), 2_500_000);
+
+    // Unkeyed incoming deal matching multiple existing deals (and existing ext_ids) -> flagged in conflicts + skipped
+    const ambiguous = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      dealsCsv: 'Deal Name,Amount,Company Domain\nRenewal,99000,acme.io',
+    });
+    assert.equal(ambiguous.imported.deals, 0);
+    assert.equal(ambiguous.conflicts.length, 1);
+    assert.equal(ambiguous.conflicts[0].action, 'skipped');
+    assert.ok(ambiguous.warnings.some((w) => /ambiguous|conflict/i.test(w)));
+
+    // Neither deal was clobbered
+    const dealsAfterAmb = (await repo.queryRecords(ctx, 'deal', { limit: 10 })).rows;
+    assert.equal(Number(dealsAfterAmb.find((d) => d.id === deal42.id).amount_cents), 1_200_000);
+    assert.equal(Number(dealsAfterAmb.find((d) => d.id === deal43.id).amount_cents), 2_500_000);
+
+    // Verify audit events contain import_batch_id and before/after metadata
+    const auditEvents = await withOrgTx(appPool, ctx.orgId, async (client) => {
+      const res = await client.query(
+        `SELECT object_slug, record_id, action, field_changes_json
+         FROM public.crm_audit_events
+         WHERE field_changes_json->>'import_batch_id' = $1`,
+        [partial.import_batch_id],
+      );
+      return res.rows;
+    });
+    const dealAudit = auditEvents.find((e) => e.object_slug === 'deal' && e.record_id === dealBefore.id);
+    assert.ok(dealAudit, 'Expected deal audit event tagged with import_batch_id');
+    assert.equal(dealAudit.field_changes_json.before.title, 'Annual');
+    assert.equal(dealAudit.field_changes_json.after.title, 'Renewal');
+    assert.equal(dealAudit.field_changes_json.after.amount_cents, 1_200_000);
+  });
+
+  it('P0-2: imported opt-outs persist operational consent_state, stay sticky on re-import, stop active cadences, and expire pending proposals', async () => {
+    const ctx = { ...baseCtx, orgId: 'org_p0_2_consent' };
+
+    // Seed an existing contact with active cadence run and pending reply_response proposal
+    const existingPerson = await repo.createRecord(ctx, 'person', {
+      first_name: 'Pat',
+      last_name: 'Buyer',
+      primary_email_norm: 'pat@optout.example',
+      consent_state: 'granted',
+    });
+    const { mailboxId, cadenceRunId, proposalId } = await withOrgTx(appPool, ctx.orgId, async (client) => {
+      const mb = await client.query(
+        `INSERT INTO public.crm_mailboxes (org_id, owner_id, provider, email_address, status, daily_send_cap)
+         VALUES ($1, 'admin_mig', 'gmail', 'rep@vendor.example', 'active', 50)
+         RETURNING id`,
+        [ctx.orgId],
+      );
+      const run = await client.query(
+        `INSERT INTO public.crm_cadence_runs
+           (org_id, cadence_slug, mailbox_id, person_id, status, current_step, steps_json, next_run_at, started_by)
+         VALUES ($1, 'intro_seq', $2, $3, 'active', 0, $4::jsonb, now(), 'admin_mig')
+         RETURNING id`,
+        [ctx.orgId, mb.rows[0].id, existingPerson.id, JSON.stringify([{ delay_hours: 0, subject: 'Hi', body_text: 'Hello' }])],
+      );
+      const prop = await client.query(
+        `INSERT INTO public.crm_agent_proposals
+           (org_id, kind, intent, risk, confidence_bps, object_slug, record_id, person_id, headline, rationale, payload_json, status)
+         VALUES ($1, 'reply_response', 'follow_up', 'standard', 8000, 'person', $2, $2, 'Follow up', 'Pending', '{"from_email":"pat@optout.example"}'::jsonb, 'pending')
+         RETURNING id`,
+        [ctx.orgId, existingPerson.id],
+      );
+      return { mailboxId: mb.rows[0].id, cadenceRunId: run.rows[0].id, proposalId: prop.rows[0].id };
+    });
+    assert.ok(mailboxId);
+
+    // Import HubSpot opt-out for existing contact + brand-new opted-out contact
+    const mig = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      peopleCsv: [
+        'Email,Opted out of email,Consent State',
+        'pat@optout.example,TRUE,withdrawn',
+        'newopt@optout.example,TRUE,',
+        'ok@optout.example,FALSE,granted',
+      ].join('\n'),
+    });
+    assert.equal(mig.suppressed_contacts, 2);
+
+    const state = await withOrgTx(appPool, ctx.orgId, async (client) => {
+      const people = await client.query(
+        `SELECT primary_email_norm, consent_state FROM public.crm_people ORDER BY primary_email_norm`,
+      );
+      const run = await client.query(
+        `SELECT status, stopped_reason FROM public.crm_cadence_runs WHERE id = $1`,
+        [cadenceRunId],
+      );
+      const prop = await client.query(
+        `SELECT status FROM public.crm_agent_proposals WHERE id = $1`,
+        [proposalId],
+      );
+      const audits = await client.query(
+        `SELECT action, field_changes_json FROM public.crm_audit_events WHERE action = 'person.consent_withdrawn'`,
+      );
+      return { people: people.rows, run: run.rows[0], prop: prop.rows[0], audits: audits.rows };
+    });
+
+    const byEmail = new Map(state.people.map((r) => [r.primary_email_norm, r.consent_state]));
+    assert.equal(byEmail.get('pat@optout.example'), 'withdrawn');
+    assert.equal(byEmail.get('newopt@optout.example'), 'withdrawn');
+    assert.equal(byEmail.get('ok@optout.example'), 'granted');
+    assert.equal(state.run.status, 'stopped_consent');
+    assert.equal(state.prop.status, 'expired');
+    assert.equal(state.audits.length, 2);
+
+    // Sticky withdrawal: re-importing with omitted, unknown, or granted consent NEVER downgrades withdrawn
+    const reimport = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      peopleCsv: [
+        'Email,Consent State',
+        'pat@optout.example,granted',
+        'newopt@optout.example,',
+      ].join('\n'),
+    });
+    assert.equal(reimport.suppressed_contacts, 2);
+    assert.ok(reimport.warnings.some((w) => /withdrawn/i.test(w) && w.includes('pat@optout.example')));
+
+    const afterReimport = (await repo.queryRecords(ctx, 'person', { limit: 10 })).rows;
+    assert.equal(afterReimport.find((p) => p.primary_email_norm === 'pat@optout.example')?.consent_state, 'withdrawn');
+    assert.equal(afterReimport.find((p) => p.primary_email_norm === 'newopt@optout.example')?.consent_state, 'withdrawn');
+  });
+
+  it('P0-3: $5M prospect Annual Revenue is not existing customer, $100k negotiation deal gets 80% probability & $80k weighted forecast, and EU 1.234,56 EUR imports as 123456 cents', async () => {
+    const ctx = { ...baseCtx, orgId: 'org_p0_3_rev_forecast' };
+    const b2bPack = JSON.parse(
+      readFileSync(new URL('../../../packs/b2b-core.crm.json', import.meta.url), 'utf8'),
+    );
+    await repo.applyConfigPack(ctx, b2bPack, { dryRun: false });
+
+    const today = new Date();
+    const closeDate = `${today.getUTCFullYear()}-${String(today.getUTCMonth() + 1).padStart(2, '0')}-28`;
+    const quarter = `${today.getUTCFullYear()}-Q${Math.floor(today.getUTCMonth() / 3) + 1}`;
+
+    const mig = await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      companiesCsv: [
+        'Record ID,Name,Domain,Annual Revenue,Customer ARR',
+        'co_p,Mega Prospect Inc,megaprospect.example,"$5,000,000",',
+        'co_c,Paying Customer LLC,paying.example,"$20,000,000","$120,000"',
+      ].join('\n'),
+      peopleCsv: [
+        'Email,First Name,Company Domain',
+        'vp@megaprospect.example,Alex,megaprospect.example',
+        'cfo@paying.example,Sam,paying.example',
+      ].join('\n'),
+      dealsCsv: [
+        'Record ID,Deal Name,Deal Stage,Amount,Currency,Close Date,Company Domain',
+        `d_neg,Enterprise Platform,Negotiation,100000,USD,${closeDate},megaprospect.example`,
+        `d_eu,Berlin Rollout,Discovery,"1.234,56",EUR,${closeDate},megaprospect.example`,
+      ].join('\n'),
+    });
+    assert.equal(mig.imported.companies, 2);
+    assert.equal(mig.imported.deals, 2);
+    assert.deepEqual(mig.total_deal_amount_by_currency, { USD: 10_000_000, EUR: 123_456 });
+
+    const companies = (await repo.queryRecords(ctx, 'company', { limit: 10 })).rows;
+    const megaProspect = companies.find((c) => c.domain_norm === 'megaprospect.example');
+    const payingCustomer = companies.find((c) => c.domain_norm === 'paying.example');
+    assert.equal(megaProspect.arr_cents, null);
+    assert.equal(megaProspect.custom_fields.annual_revenue_cents, 500_000_000);
+    assert.equal(Number(payingCustomer.arr_cents), 12_000_000);
+
+    const people = (await repo.queryRecords(ctx, 'person', { limit: 10 })).rows;
+    const vp = people.find((p) => p.primary_email_norm === 'vp@megaprospect.example');
+    const cfo = people.find((p) => p.primary_email_norm === 'cfo@paying.example');
+    const flags = await phase2.getCommercialEligibilityFlags(ctx, [vp.id, cfo.id]);
+    assert.equal(flags[vp.id]?.is_existing_customer, false);
+    assert.equal(flags[cfo.id]?.is_existing_customer, true);
+
+    const deals = (await repo.queryRecords(ctx, 'deal', { limit: 10 })).rows;
+    const negDeal = deals.find((d) => d.title === 'Enterprise Platform');
+    const euDeal = deals.find((d) => d.title === 'Berlin Rollout');
+    assert.equal(Number(negDeal.probability_bps), 8000);
+    assert.equal(Number(euDeal.amount_cents), 123_456);
+    assert.equal(euDeal.currency, 'EUR');
+    assert.equal(Number(euDeal.probability_bps), 3000);
+
+    // Forecast for USD sales pipeline reflects $80,000 weighted pipeline for the $100k negotiation deal
+    const forecast = await revenue.getQuarterlyForecast(ctx, { quarter, currency: 'USD' });
+    assert.equal(forecast.totals.weighted_pipeline_cents, 8_000_000);
+
+    // Stage change on re-import updates probability_bps (Discovery 3000 -> Negotiation 8000)
+    await phase4.executeIncumbentMigration(ctx, {
+      source: 'hubspot',
+      dealsCsv: 'Record ID,Deal Name,Deal Stage\nd_eu,Berlin Rollout,Negotiation',
+    });
+    const euDealUpdated = (await repo.queryRecords(ctx, 'deal', { limit: 10 })).rows.find((d) => d.id === euDeal.id);
+    assert.equal(euDealUpdated.stage_slug, 'negotiation');
+    assert.equal(Number(euDealUpdated.probability_bps), 8000);
+    assert.equal(Number(euDealUpdated.amount_cents), 123_456);
+    assert.equal(euDealUpdated.currency, 'EUR');
+  });
+});

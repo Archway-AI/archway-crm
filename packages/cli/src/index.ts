@@ -1076,7 +1076,7 @@ export async function runCli(argv: string[]): Promise<number> {
     const source = typeof flags.source === 'string' ? flags.source : '';
     const dbUrl = typeof flags['database-url'] === 'string' ? flags['database-url'] : process.env.DATABASE_URL;
     if (!['salesforce', 'hubspot', 'folk', 'attio', 'apollo'].includes(source) || !dbUrl) {
-      console.error('Usage: archway-crm import --source salesforce|hubspot|folk|attio|apollo --database-url <appUrl> [--org <orgId>] [--pipeline <slug>] [--companies f.csv] [--people f.csv] [--deals f.csv]');
+      console.error('Usage: archway-crm import --source salesforce|hubspot|folk|attio|apollo --database-url <appUrl> [--org <orgId>] [--pipeline <slug>] [--dry-run] [--number-format auto|us|eu] [--confirm-ambiguous-matches] [--companies f.csv] [--people f.csv] [--deals f.csv]');
       return 2;
     }
     const orgId = typeof flags.org === 'string' ? flags.org : (process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo');
@@ -1090,6 +1090,18 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       defaultPipelineSlug = parsedSlug.data;
     }
+    let numberFormat: 'auto' | 'us' | 'eu' | undefined;
+    if (flags['number-format'] !== undefined) {
+      const rawFmt = typeof flags['number-format'] === 'string' ? flags['number-format'].trim().toLowerCase() : '';
+      if (rawFmt !== 'auto' && rawFmt !== 'us' && rawFmt !== 'eu') {
+        console.error('Invalid --number-format (expected auto, us, or eu)');
+        return 2;
+      }
+      numberFormat = rawFmt;
+    }
+    const dryRun = flags['dry-run'] === true || flags['dry-run'] === 'true';
+    const confirmAmbiguousMatches =
+      flags['confirm-ambiguous-matches'] === true || flags['confirm-ambiguous-matches'] === 'true';
     const pool = createCrmPool(dbUrl);
     try {
       const repo = new CrmRepository(pool);
@@ -1099,6 +1111,9 @@ export async function runCli(argv: string[]): Promise<number> {
         {
           source: source as 'salesforce' | 'hubspot' | 'folk' | 'attio' | 'apollo',
           defaultPipelineSlug,
+          dryRun,
+          numberFormat,
+          confirmAmbiguousMatches,
           companiesCsv: typeof flags.companies === 'string' ? readFileSync(flags.companies, 'utf8') : undefined,
           peopleCsv: typeof flags.people === 'string' ? readFileSync(flags.people, 'utf8') : undefined,
           dealsCsv: typeof flags.deals === 'string' ? readFileSync(flags.deals, 'utf8') : undefined,
@@ -1496,7 +1511,7 @@ export async function runCli(argv: string[]): Promise<number> {
       commands: [
         'migrate --database-url <adminUrl> --app-password <secret>',
         'seed --database-url <appUrl> [--org org_demo] [--pack b2b-core] [--portal-secret <secret>]',
-        'import --source salesforce|hubspot|folk|attio|apollo --database-url <appUrl> [--org org_demo] [--pipeline <slug>] [--companies ... --people ... --deals ...]',
+        'import --source salesforce|hubspot|folk|attio|apollo --database-url <appUrl> [--org org_demo] [--pipeline <slug>] [--dry-run] [--number-format auto|us|eu] [--confirm-ambiguous-matches] [--companies ... --people ... --deals ...]',
         'validate <pack.json>',
         'plan <pack.json> [--prune]',
         'apply <pack.json> --dry-run=false',

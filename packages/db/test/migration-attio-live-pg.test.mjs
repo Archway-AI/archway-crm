@@ -138,20 +138,38 @@ describe('Attio/HubSpot/Folk importer live PG18 linking, idempotency, external_r
     assert.equal(alpineDeal.custom_fields.deal_source, 'Inbound');
 
     // Batch 4: duplicate rows in one CSV matching the SAME existing no-domain company and SAME existing deal
-    // (one by external_ref, one by name/title) must deduplicate by matchedId before batched UPDATE ... FROM unnest(...)
+    // (one by external_ref, one by name/title):
+    // - By default (without confirmAmbiguousMatches), unkeyed rows matching keyed existing records are flagged as conflicts and skipped
+    // - With confirmAmbiguousMatches=true, they collapse cleanly by matchedId before batched UPDATE ... FROM unnest(...)
+    const batch4CompaniesCsv = [
+      'Record ID,Name,Domains,Categories,Estimated ARR,HQ City',
+      ',Alpine Goods,,Specialty Retail,96000,Zurich',
+      'att_co_2,Alpine Goods AG,,Specialty Retail,98000,Basel',
+    ].join('\n');
+    const batch4DealsCsv = [
+      'Record ID,Name,Stage,Value,Currency,Close Date,Associated company,Associated people,Deal Source,Region',
+      'att_de_1,Nordic Annual License,Negotiation,96000,EUR,2027-03-15,Nordic Grid,astrid@nordicgrid.eu,Outbound,EMEA',
+      ',Nordic Annual License,Closed Won,99000,EUR,2027-03-20,Nordic Grid,astrid@nordicgrid.eu,Partner,Nordics',
+    ].join('\n');
+
+    const batch4Safe = await phase4.executeIncumbentMigration(ctx, {
+      source: 'attio',
+      defaultPipelineSlug: 'sales',
+      dryRun: true,
+      companiesCsv: batch4CompaniesCsv,
+      dealsCsv: batch4DealsCsv,
+    });
+    assert.equal(batch4Safe.dry_run, true);
+    assert.deepEqual(batch4Safe.would_update, { companies: 1, people: 0, deals: 1 });
+    assert.equal(batch4Safe.conflicts.length, 2, 'unkeyed rows matching existing keyed records must be flagged as conflicts by default');
+    assert.ok(batch4Safe.conflicts.every((c) => c.action === 'skipped'));
+
     const batch4 = await phase4.executeIncumbentMigration(ctx, {
       source: 'attio',
       defaultPipelineSlug: 'sales',
-      companiesCsv: [
-        'Record ID,Name,Domains,Categories,Estimated ARR,HQ City',
-        ',Alpine Goods,,Specialty Retail,96000,Zurich',
-        'att_co_2,Alpine Goods AG,,Specialty Retail,98000,Basel',
-      ].join('\n'),
-      dealsCsv: [
-        'Record ID,Name,Stage,Value,Currency,Close Date,Associated company,Associated people,Deal Source,Region',
-        'att_de_1,Nordic Annual License,Negotiation,96000,EUR,2027-03-15,Nordic Grid,astrid@nordicgrid.eu,Outbound,EMEA',
-        ',Nordic Annual License,Closed Won,99000,EUR,2027-03-20,Nordic Grid,astrid@nordicgrid.eu,Partner,Nordics',
-      ].join('\n'),
+      confirmAmbiguousMatches: true,
+      companiesCsv: batch4CompaniesCsv,
+      dealsCsv: batch4DealsCsv,
     });
     assert.equal(batch4.imported.companies, 1, 'duplicate CSV rows matching one no-domain company must collapse to 1 update');
     assert.equal(batch4.imported.deals, 1, 'duplicate CSV rows matching one deal must collapse to 1 update');
@@ -160,7 +178,8 @@ describe('Attio/HubSpot/Folk importer live PG18 linking, idempotency, external_r
     assert.equal(companiesAfter.length, 2);
     const alpineAfter = companiesAfter.find((c) => c.id === alpine.id);
     assert.equal(alpineAfter.name, 'Alpine Goods AG');
-    assert.equal(Number(alpineAfter.arr_cents), 9_800_000);
+    assert.equal(alpineAfter.arr_cents, null, 'Estimated ARR must stay in custom_fields and not populate customer arr_cents');
+    assert.equal(Number(alpineAfter.custom_fields.estimated_arr_cents), 9_800_000);
     assert.equal(alpineAfter.custom_fields.hq_city, 'Basel');
 
     const dealsAfter = (await repo.queryRecords(ctx, 'deal', { limit: 50 })).rows;
