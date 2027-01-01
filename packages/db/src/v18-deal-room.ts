@@ -90,6 +90,8 @@ export interface SignerActionResult {
   allSigned: boolean;
   /** Null once everyone has signed, and when a decline has stopped the chain. */
   nextPendingSigner: QuoteSignerRow | null;
+  /** True when the signer chain was already fully signed and converged idempotently instead of throwing SIGNER_ALREADY_RECORDED. */
+  convergedAlreadySigned?: boolean;
 }
 
 const OWNER_SIDES: readonly MilestoneOwnerSide[] = ['buyer', 'seller', 'joint'];
@@ -247,6 +249,80 @@ export function assertSignerTurn<T extends SignerChainEntry>(signers: readonly T
     throw new CrmDomainError(409, 'SIGNER_OUT_OF_ORDER', 'An earlier signer must sign before this one');
   }
   return signer;
+}
+
+export async function recordSignerActionOnClient(
+  client: PoolClient,
+  orgId: string,
+  quoteId: string,
+  input: RecordSignerActionInput,
+  opts: {
+    skipQuoteLock?: boolean;
+    quoteStatus?: string;
+    allowConvergeFullySigned?: boolean;
+  } = {},
+): Promise<SignerActionResult> {
+  const email = requireEmail(input.signer_email, 'signer_email');
+  const action = requireOneOf(input.action ?? 'signed', ['signed', 'declined'] as const, 'action');
+  const poNumber = optionalText(input.po_number, 'po_number', 128);
+
+  const status = opts.skipQuoteLock && opts.quoteStatus !== undefined
+    ? opts.quoteStatus
+    : (await lockQuote(client, quoteId)).status;
+
+  if (status === 'draft' || status === 'pending_approval') {
+    throw new CrmDomainError(
+      409,
+      'QUOTE_NOT_ISSUED',
+      `Quote must be issued ('sent') before it can be signed (current status: '${status}')`,
+    );
+  }
+  if (status === 'expired' || status === 'superseded' || status === 'declined') {
+    throw new CrmDomainError(409, 'QUOTE_NOT_SIGNABLE', `This quote is ${status} and cannot be signed`);
+  }
+
+  const currentSigners = await selectSigners(client, quoteId);
+  const currentSummary = summarizeSignerChain(currentSigners);
+  if (action === 'signed' && currentSummary.allSigned) {
+    const existingSigner = currentSigners.find((s) => s.signer_email.toLowerCase() === email);
+    if (
+      existingSigner &&
+      (opts.allowConvergeFullySigned === true || status === 'sent' || status === 'accepted')
+    ) {
+      return {
+        signer: existingSigner,
+        signers: currentSigners,
+        allSigned: true,
+        nextPendingSigner: null,
+        convergedAlreadySigned: true,
+      };
+    }
+  }
+
+  const turn = assertSignerTurn(currentSigners, email);
+  await client.query(
+    `UPDATE public.crm_quote_signers SET
+       status = $2,
+       po_number = $3,
+       signed_at = CASE WHEN $2 = 'signed' THEN now() END
+     WHERE id = $1`,
+    [turn.id, action, poNumber],
+  );
+  await appendQuoteAudit(
+    client,
+    orgId,
+    quoteId,
+    `quote.signer_${action}`,
+    { actorId: email, actorKind: 'person', sourceKind: 'ui' },
+    { signer_role: turn.signer_role, signing_order: turn.signing_order, po_number: poNumber },
+  );
+  const signers = await selectSigners(client, quoteId);
+  return {
+    signer: signers.find((s) => s.id === turn.id)!,
+    signers,
+    ...summarizeSignerChain(signers),
+    convergedAlreadySigned: false,
+  };
 }
 
 export class CrmDealRoomRepository {
@@ -468,43 +544,18 @@ export class CrmDealRoomRepository {
   }
 
   /**
-   * Records one signature or decline. It never accepts the quote or moves the deal: the caller
-   * does that when `allSigned` is true.
+   * Records one signature or decline. For public buyer acceptance with atomic final-signer
+   * quote acceptance, prefer `CrmPhase2Repository.acceptPublicQuote` which runs both steps
+   * inside one PostgreSQL transaction.
    */
   async recordSignerAction(
     orgId: string,
     quoteId: string,
     input: RecordSignerActionInput,
   ): Promise<SignerActionResult> {
-    const email = requireEmail(input.signer_email, 'signer_email');
-    const action = requireOneOf(input.action ?? 'signed', ['signed', 'declined'] as const, 'action');
-    const poNumber = optionalText(input.po_number, 'po_number', 128);
-
-    return withOrgTx(this.pool, orgId, async (client) => {
-      const quote = await lockQuote(client, quoteId);
-      if (quote.status === 'expired' || quote.status === 'superseded') {
-        throw new CrmDomainError(409, 'QUOTE_NOT_SIGNABLE', `This quote is ${quote.status} and cannot be signed`);
-      }
-      const turn = assertSignerTurn(await selectSigners(client, quoteId), email);
-      await client.query(
-        `UPDATE public.crm_quote_signers SET
-           status = $2,
-           po_number = $3,
-           signed_at = CASE WHEN $2 = 'signed' THEN now() END
-         WHERE id = $1`,
-        [turn.id, action, poNumber],
-      );
-      await appendQuoteAudit(
-        client,
-        orgId,
-        quoteId,
-        `quote.signer_${action}`,
-        { actorId: email, actorKind: 'person', sourceKind: 'ui' },
-        { signer_role: turn.signer_role, signing_order: turn.signing_order, po_number: poNumber },
-      );
-      const signers = await selectSigners(client, quoteId);
-      return { signer: signers.find((s) => s.id === turn.id)!, signers, ...summarizeSignerChain(signers) };
-    });
+    return withOrgTx(this.pool, orgId, (client) =>
+      recordSignerActionOnClient(client, orgId, quoteId, input),
+    );
   }
 }
 

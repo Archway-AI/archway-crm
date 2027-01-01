@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, describe, it } from 'node:test';
-import { applyCrmMigrations, createCrmPool, CrmRepository } from '@archwayai/crm-db';
+import { applyCrmMigrations, createCrmPool, CrmRepository, withOrgWriteQuery } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
 import { createCrmApp } from '../dist/index.js';
 
@@ -229,7 +229,8 @@ describe('Wave 10 Live Postgres 18 FORCE RLS E2E: Deal Room 2.0, Estate Signals,
       .then((r) => r.json());
     assert.ok(inboxA.threads.some((t) => t.record_id === deal.record.id && t.latest_direction === 'inbound'));
 
-    // Multi-signer sequential signing: Legal signs first -> allSigned=false; CFO signs second -> allSigned=true + Estate Handoff
+    // Multi-signer sequential signing (quote must be issued 'sent' first): Legal signs first -> allSigned=false; CFO signs second -> allSigned=true + Estate Handoff
+    await withOrgWriteQuery(appPool, ORG_A, `UPDATE public.crm_quotes SET status = 'sent' WHERE id = $1`, [quote.quote.id]);
     const legalSign = await app
       .fetch(
         new Request(`http://local/v1/public/quotes/${encodeURIComponent(portalTok.token)}/accept`, {

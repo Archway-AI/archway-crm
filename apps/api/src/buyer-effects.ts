@@ -13,7 +13,12 @@ import {
   type PostSignEstateHandoff,
   type QuoteSignerRow,
 } from '@archwayai/crm-db';
-import type { CalendarEventResult, TransactionalMailTransport } from '@archwayai/crm-mail';
+import {
+  classifyMailSendError,
+  transportSupportsProviderIdempotency,
+  type CalendarEventResult,
+  type TransactionalMailTransport,
+} from '@archwayai/crm-mail';
 import type { OAuthTokenBroker } from '@archwayai/crm-workers';
 import { bookingMessage, quoteMessage } from './buyer-messages.js';
 import type { EventEmitterPort } from './events.js';
@@ -185,6 +190,31 @@ function computeQuoteEstateHandoff(
   });
 }
 
+function resolveBookingCalendarLinkDetails(calendarEvent: CalendarEventResult | null) {
+  if (!calendarEvent) return null;
+  const calendarEventUrl =
+    (typeof calendarEvent.calendarEventUrl === 'string' && calendarEvent.calendarEventUrl.trim()) ||
+    (typeof calendarEvent.htmlLink === 'string' && calendarEvent.htmlLink.trim()) ||
+    null;
+  const rawJoinUrl =
+    calendarEvent.meetingJoinUrl !== undefined
+      ? calendarEvent.meetingJoinUrl
+      : calendarEvent.meetingLink ?? null;
+  const trimmedJoinUrl =
+    typeof rawJoinUrl === 'string' && rawJoinUrl.trim().length > 0 ? rawJoinUrl.trim() : null;
+  // Legacy persisted calendar_created receipts stored htmlLink/webLink in meetingLink when no
+  // conference URL existed; ignore meeting links equal to the calendar detail URL.
+  const meetingJoinUrl =
+    trimmedJoinUrl && calendarEventUrl && trimmedJoinUrl === calendarEventUrl ? null : trimmedJoinUrl;
+  const conferenceStatus =
+    calendarEvent.conferenceStatus ?? (meetingJoinUrl ? 'ready' : 'unavailable');
+  return {
+    meetingJoinUrl,
+    calendarEventUrl,
+    conferenceStatus,
+  };
+}
+
 export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
   const { outbox, phase2, oauthBroker, mailTransport, mailFrom, events, notifyOwner } = deps;
 
@@ -251,6 +281,96 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     receipts[stepName] = receipt;
   };
 
+  const persistStepStrict = async (
+    orgId: string,
+    effectKey: string,
+    leaseId: string,
+    stepName: string,
+    receipt: BuyerEffectStepReceipts[string],
+    receipts: BuyerEffectStepReceipts,
+  ): Promise<void> => {
+    const updated = await outbox.recordStepReceipts(orgId, effectKey, leaseId, { [stepName]: receipt });
+    if (!updated) {
+      throw new BuyerEffectLeaseLostError(effectKey);
+    }
+    receipts[stepName] = receipt;
+  };
+
+  const sendBuyerMailGuarded = async (
+    item: BuyerEffectOutboxRow,
+    leaseId: string,
+    receipts: BuyerEffectStepReceipts,
+    msg: Parameters<TransactionalMailTransport['send']>[0],
+  ): Promise<{ ok: true } | { ok: false; deliveryUncertain: boolean; error: string }> => {
+    const supportsIdem = transportSupportsProviderIdempotency(mailTransport);
+    if (!supportsIdem) {
+      const priorAttempt = receipts.mail_attempt_started;
+      if (priorAttempt && priorAttempt.cleared_definite_pre_send_failure !== true) {
+        return {
+          ok: false,
+          deliveryUncertain: true,
+          error: `DELIVERY_UNCERTAIN: prior non-idempotent mail dispatch via ${mailTransport.provider} exited before receipt was recorded; reconcile provider logs before retrying`,
+        };
+      }
+      const startedAt = new Date().toISOString();
+      await persistStepStrict(
+        item.org_id,
+        item.effect_key,
+        leaseId,
+        'mail_attempt_started',
+        {
+          completed_at: startedAt,
+          started_at: startedAt,
+          provider: mailTransport.provider,
+        },
+        receipts,
+      );
+    }
+
+    try {
+      const sent = await mailTransport.send(msg);
+      await persistStep(
+        item.org_id,
+        item.effect_key,
+        leaseId,
+        'mail_sent',
+        {
+          completed_at: new Date().toISOString(),
+          provider: sent.provider,
+          message_id: sent.messageId,
+        },
+        receipts,
+      );
+      return { ok: true };
+    } catch (err) {
+      if (err instanceof BuyerEffectLeaseLostError) throw err;
+      const classified = classifyMailSendError(err);
+      if (!supportsIdem && classified.definitePreSendFailure) {
+        await persistStep(
+          item.org_id,
+          item.effect_key,
+          leaseId,
+          'mail_attempt_started',
+          {
+            completed_at: new Date().toISOString(),
+            provider: mailTransport.provider,
+            cleared_definite_pre_send_failure: true,
+          },
+          receipts,
+        );
+        return { ok: false, deliveryUncertain: false, error: `mail_sent: ${errorMessage(err)}` };
+      }
+      if (!supportsIdem && !classified.definitePreSendFailure) {
+        return {
+          ok: false,
+          deliveryUncertain: true,
+          error: `DELIVERY_UNCERTAIN: mail_sent via ${mailTransport.provider} failed with ambiguous outcome (${errorMessage(err)})`,
+        };
+      }
+      return { ok: false, deliveryUncertain: false, error: `mail_sent: ${errorMessage(err)}` };
+    }
+  };
+
   const runQuoteAccepted = async (item: BuyerEffectOutboxRow): Promise<BuyerEffectDispatchOutcome> => {
     const leaseId = item.lease_id;
     if (!leaseId) {
@@ -260,6 +380,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     const receipts: BuyerEffectStepReceipts = { ...(item.step_receipts_json ?? {}) };
     const pendingEffects: string[] = [];
     const errors: string[] = [];
+    let mailDeliveryUncertain = false;
 
     let estateHandoff: PostSignEstateHandoff | null = null;
     try {
@@ -286,36 +407,27 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     }
 
     if (!receipts.mail_sent) {
-      try {
-        const sent = await mailTransport.send({
-          to: [payload.signer.signer_email],
-          from: mailFrom,
-          ...quoteMessage(payload.quote, payload.signer.signer_name),
-          category: 'quote_proposal',
-          idempotencyKey: `quote_accept_${String(payload.quote.id)}`,
-          orgId: item.org_id,
-          tags: {
-            org_id: item.org_id,
-            quote_id: String(payload.quote.id),
-            deal_id: payload.dealId,
-          },
-        });
-        await persistStep(
-          item.org_id,
-          item.effect_key,
-          leaseId,
-          'mail_sent',
-          {
-            completed_at: new Date().toISOString(),
-            provider: sent.provider,
-            message_id: sent.messageId,
-          },
-          receipts,
-        );
-      } catch (err) {
-        if (err instanceof BuyerEffectLeaseLostError) throw err;
+      const mailOut = await sendBuyerMailGuarded(item, leaseId, receipts, {
+        to: [payload.signer.signer_email],
+        from: mailFrom,
+        ...quoteMessage(payload.quote, payload.signer.signer_name),
+        category: 'quote_proposal',
+        idempotencyKey: `quote_accept_${String(payload.quote.id)}`,
+        orgId: item.org_id,
+        tags: {
+          org_id: item.org_id,
+          quote_id: String(payload.quote.id),
+          deal_id: payload.dealId,
+        },
+      });
+      if (!mailOut.ok) {
         pendingEffects.push('mail_sent');
-        errors.push(`mail_sent: ${errorMessage(err)}`);
+        if (mailOut.deliveryUncertain) {
+          mailDeliveryUncertain = true;
+          errors.unshift(mailOut.error);
+        } else {
+          errors.push(mailOut.error);
+        }
       }
     }
 
@@ -417,6 +529,17 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     const updated = await outbox.markFailedAttempt(item.org_id, item.effect_key, leaseId, {
       error: errors.join('; '),
       receiptsPatch: receipts,
+      ...(mailDeliveryUncertain
+        ? {
+            forceDeadLetter: true,
+            payloadPatch: {
+              delivery_uncertain: true,
+              delivery_uncertain_step: 'mail_sent',
+              delivery_uncertain_provider: mailTransport.provider,
+              delivery_uncertain_at: new Date().toISOString(),
+            },
+          }
+        : {}),
     });
     if (!updated) {
       throw new BuyerEffectLeaseLostError(item.effect_key);
@@ -442,6 +565,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     const receipts: BuyerEffectStepReceipts = { ...(item.step_receipts_json ?? {}) };
     const pendingEffects: string[] = [];
     const errors: string[] = [];
+    let mailDeliveryUncertain = false;
 
     let calendarEvent: CalendarEventResult | null = null;
     if (!receipts.calendar_created) {
@@ -489,38 +613,29 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
         // never receive an incomplete confirmation without their meeting link.
         pendingEffects.push('mail_sent');
       } else {
-        try {
-          const sent = await mailTransport.send({
-            to: [payload.guest_email],
-            from: mailFrom,
-            ...bookingMessage(
-              payload.guest_name,
-              payload.duration_minutes,
-              payload.slot_start_at,
-              payload.timezone,
-              calendarEvent?.meetingLink,
-            ),
-            category: 'booking_confirmation',
-            idempotencyKey: `booking_${payload.booking_id}`,
-            orgId: item.org_id,
-            tags: { org_id: item.org_id },
-          });
-          await persistStep(
-            item.org_id,
-            item.effect_key,
-            leaseId,
-            'mail_sent',
-            {
-              completed_at: new Date().toISOString(),
-              provider: sent.provider,
-              message_id: sent.messageId,
-            },
-            receipts,
-          );
-        } catch (err) {
-          if (err instanceof BuyerEffectLeaseLostError) throw err;
+        const mailOut = await sendBuyerMailGuarded(item, leaseId, receipts, {
+          to: [payload.guest_email],
+          from: mailFrom,
+          ...bookingMessage(
+            payload.guest_name,
+            payload.duration_minutes,
+            payload.slot_start_at,
+            payload.timezone,
+            resolveBookingCalendarLinkDetails(calendarEvent),
+          ),
+          category: 'booking_confirmation',
+          idempotencyKey: `booking_${payload.booking_id}`,
+          orgId: item.org_id,
+          tags: { org_id: item.org_id },
+        });
+        if (!mailOut.ok) {
           pendingEffects.push('mail_sent');
-          errors.push(`mail_sent: ${errorMessage(err)}`);
+          if (mailOut.deliveryUncertain) {
+            mailDeliveryUncertain = true;
+            errors.unshift(mailOut.error);
+          } else {
+            errors.push(mailOut.error);
+          }
         }
       }
     }
@@ -642,6 +757,17 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     const updated = await outbox.markFailedAttempt(item.org_id, item.effect_key, leaseId, {
       error: errors.join('; '),
       receiptsPatch: receipts,
+      ...(mailDeliveryUncertain
+        ? {
+            forceDeadLetter: true,
+            payloadPatch: {
+              delivery_uncertain: true,
+              delivery_uncertain_step: 'mail_sent',
+              delivery_uncertain_provider: mailTransport.provider,
+              delivery_uncertain_at: new Date().toISOString(),
+            },
+          }
+        : {}),
     });
     if (!updated) {
       throw new BuyerEffectLeaseLostError(item.effect_key);

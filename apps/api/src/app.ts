@@ -7209,68 +7209,65 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
     const parsed = acceptPublicQuoteSchema.parse(await c.req.json());
-    const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
-    const quoteId = String(room.quote.id);
-    const existingSigners = await dealRoom.listQuoteSigners(verified.orgId, quoteId);
-    const quoteStatus = String(room.quote.status ?? '');
-    const quoteExpMs = room.quote.expires_at ? Date.parse(String(room.quote.expires_at)) : NaN;
-    const quoteExpired =
-      quoteStatus === 'expired' || (Number.isFinite(quoteExpMs) && quoteExpMs <= Date.now());
-    const quoteAcceptable =
-      (quoteStatus === 'draft' || quoteStatus === 'pending_approval' || quoteStatus === 'sent') && !quoteExpired;
 
-    if (existingSigners.length > 0 && quoteAcceptable) {
-      const signerResult = await dealRoom.recordSignerAction(verified.orgId, quoteId, {
-        signer_email: parsed.signer_email,
-        action: 'signed',
-        po_number: parsed.po_number ?? null,
+    // Single atomic PostgreSQL transaction handles quote lock, lifecycle check ('sent' only),
+    // multi-signer turn recording, final-signer acceptance, deal transition, audit log, and outbox enqueue.
+    const out = await phase2.acceptPublicQuote(verified.orgId, verified.tokenSha256, parsed);
+
+    if (out.allSigned === false && out.signer) {
+      const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256).catch(() => null);
+      const quoteId = String(out.quote.id);
+      await notifyAndBroadcast(
+        {
+          orgId: verified.orgId,
+          actorId: parsed.signer_name,
+          actorKind: 'sync',
+          sourceKind: 'sync',
+          role: 'admin',
+        },
+        {
+          recipient_actor_id: room?.deal?.owner_id ? String(room.deal.owner_id) : 'operator',
+          kind: 'quote_signed',
+          title: `${parsed.signer_name} (${out.signer.signer_role}) signed ${String(out.quote.title ?? 'Quote')}`,
+          body: out.nextPendingSigner
+            ? `Waiting on ${out.nextPendingSigner.signer_name} (${out.nextPendingSigner.signer_role}).`
+            : 'Signer approval recorded.',
+          object_slug: out.dealId ? 'deal' : 'quote',
+          record_id: out.dealId || quoteId,
+          href: out.dealId ? `/records/deal/${out.dealId}` : '/today',
+        },
+      );
+      return c.json({
+        ok: true,
+        allSigned: false,
+        quote: sanitizePublicQuote(out.quote),
+        signer: {
+          id: out.signer.id,
+          signer_role: out.signer.signer_role,
+          signer_name: out.signer.signer_name,
+          signing_order: out.signer.signing_order,
+          status: out.signer.status,
+        },
+        nextPendingSigner: out.nextPendingSigner
+          ? {
+              id: out.nextPendingSigner.id,
+              signer_role: out.nextPendingSigner.signer_role,
+              signer_name: out.nextPendingSigner.signer_name,
+              signing_order: out.nextPendingSigner.signing_order,
+            }
+          : null,
+        signers: (out.signers ?? []).map(({ org_id: _org, signer_email: _em, ...rest }) => rest),
       });
-      if (!signerResult.allSigned) {
-        await notifyAndBroadcast(
-          {
-            orgId: verified.orgId,
-            actorId: parsed.signer_name,
-            actorKind: 'sync',
-            sourceKind: 'sync',
-            role: 'admin',
-          },
-          {
-            recipient_actor_id: room.deal?.owner_id ? String(room.deal.owner_id) : 'operator',
-            kind: 'quote_signed',
-            title: `${parsed.signer_name} (${signerResult.signer.signer_role}) signed ${String(room.quote.title)}`,
-            body: signerResult.nextPendingSigner
-              ? `Waiting on ${signerResult.nextPendingSigner.signer_name} (${signerResult.nextPendingSigner.signer_role}).`
-              : 'Signer approval recorded.',
-            object_slug: room.deal?.id ? 'deal' : 'quote',
-            record_id: room.deal?.id ? String(room.deal.id) : quoteId,
-            href: room.deal?.id ? `/records/deal/${String(room.deal.id)}` : '/today',
-          },
-        );
-        return c.json({
-          ok: true,
-          allSigned: false,
-          signer: {
-            id: signerResult.signer.id,
-            signer_role: signerResult.signer.signer_role,
-            signer_name: signerResult.signer.signer_name,
-            signing_order: signerResult.signer.signing_order,
-            status: signerResult.signer.status,
-          },
-          nextPendingSigner: signerResult.nextPendingSigner
-            ? {
-                id: signerResult.nextPendingSigner.id,
-                signer_role: signerResult.nextPendingSigner.signer_role,
-                signer_name: signerResult.nextPendingSigner.signer_name,
-                signing_order: signerResult.nextPendingSigner.signing_order,
-              }
-            : null,
-          signers: signerResult.signers.map(({ org_id: _org, signer_email: _em, ...rest }) => rest),
-        });
-      }
     }
 
-    const out = await phase2.acceptPublicQuote(verified.orgId, verified.tokenSha256, parsed);
-    const { outboxEffectKey, ...acceptResult } = out;
+    const {
+      outboxEffectKey,
+      allSigned: _allSigned,
+      signer: _signer,
+      signers: _signers,
+      nextPendingSigner: _next,
+      ...acceptResult
+    } = out;
     const sanitizedOut = { ...acceptResult, quote: sanitizePublicQuote(out.quote) };
     if (out.alreadyAccepted) {
       const existingOutbox = await buyerEffectOutbox.getByKey(verified.orgId, outboxEffectKey).catch(() => null);

@@ -273,7 +273,10 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     const badPortal = await api('GET', `/v1/public/quotes/${rawQuoteToken.slice(0, -4)}dead`, undefined, { unauth: true });
     assert.equal(badPortal.status, 401);
 
-    // Public GET quote room + POST buyer acceptance
+    // Public GET quote room + POST buyer acceptance (quote must be issued 'sent' before signing)
+    await withOrgTx(appPool, 'org_p2_a', (client) =>
+      client.query(`UPDATE public.crm_quotes SET status = 'sent' WHERE id = $1`, [quoteId]),
+    );
     const getRoom = await api('GET', `/v1/public/quotes/${rawQuoteToken}`, undefined, { unauth: true });
     assert.equal(getRoom.status, 200);
     assert.equal(getRoom.json.quote.total_cents, 6_000_000);

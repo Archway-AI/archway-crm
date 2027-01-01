@@ -132,6 +132,61 @@ describe('Buyer portals Turnstile, estimator embed, checkout CTA, and upstream e
           }));
           return;
         }
+        if (url.pathname === '/v1/public/quotes/tok_draft_preview' && req.method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            quote: {
+              id: '00000000-0000-4000-8000-000000000081',
+              version_num: 1,
+              title: 'Draft Proposal v1',
+              status: 'draft',
+              total_cents: 150_000,
+              currency: 'USD',
+            },
+            deal: { id: '00000000-0000-4000-8000-000000000082', title: 'Deal', stage_slug: 'proposal' },
+            company: { name: 'Northstar' },
+            line_items: [],
+          }));
+          return;
+        }
+        if (url.pathname === '/v1/public/quotes/tok_pending_approval_preview' && req.method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            quote: {
+              id: '00000000-0000-4000-8000-000000000083',
+              version_num: 2,
+              title: 'Pending Approval Quote v2',
+              status: 'pending_approval',
+              total_cents: 250_000,
+              currency: 'USD',
+            },
+            deal: { id: '00000000-0000-4000-8000-000000000084', title: 'Deal', stage_slug: 'proposal' },
+            company: { name: 'Northstar' },
+            line_items: [],
+          }));
+          return;
+        }
+        if (url.pathname === '/v1/public/quotes/tok_expired_sent' && req.method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            quote: {
+              id: '00000000-0000-4000-8000-000000000085',
+              version_num: 1,
+              title: 'Expired Issued Quote',
+              status: 'sent',
+              expires_at: '2020-01-01T00:00:00.000Z',
+              total_cents: 100_000,
+              currency: 'USD',
+            },
+            deal: { id: '00000000-0000-4000-8000-000000000086', title: 'Deal', stage_slug: 'proposal' },
+            company: { name: 'Northstar' },
+            line_items: [],
+          }));
+          return;
+        }
         if (url.pathname === '/v1/public/quotes/tok_bad_gateway' && req.method === 'GET') {
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify({
@@ -420,6 +475,34 @@ describe('Buyer portals Turnstile, estimator embed, checkout CTA, and upstream e
     assert.ok(confirmedHtml.includes('Your call is booked'), confirmedHtml);
     assert.ok(confirmedHtml.includes('https://meet.example/confirmed'), confirmedHtml);
     assert.equal(confirmedHtml.includes('Your time is reserved'), false);
+  });
+
+  it('R6 P0-3: renders read-only preview banner with zero signature form for draft, pending_approval, and expired quotes (only sent quotes render #signature)', async () => {
+    const draftRes = await fetch(`${portalBaseUrl}/q/tok_draft_preview`);
+    assert.equal(draftRes.status, 200);
+    const draftHtml = await draftRes.text();
+    assert.ok(draftHtml.includes('Draft preview — not yet issued for signature'), draftHtml);
+    assert.equal(draftHtml.includes('id="signature"'), false, 'Draft quote must NOT render signature section');
+    assert.equal(draftHtml.includes('name="accept_quote"'), false, 'Draft quote must NOT render accept_quote form');
+
+    const pendingRes = await fetch(`${portalBaseUrl}/q/tok_pending_approval_preview`);
+    assert.equal(pendingRes.status, 200);
+    const pendingHtml = await pendingRes.text();
+    assert.ok(pendingHtml.includes('Pending internal approval — not yet issued for signature'), pendingHtml);
+    assert.equal(pendingHtml.includes('id="signature"'), false, 'Pending approval quote must NOT render signature section');
+    assert.equal(pendingHtml.includes('name="accept_quote"'), false, 'Pending approval quote must NOT render accept_quote form');
+
+    const expiredRes = await fetch(`${portalBaseUrl}/q/tok_expired_sent`);
+    assert.equal(expiredRes.status, 200);
+    const expiredHtml = await expiredRes.text();
+    assert.ok(expiredHtml.includes('This quote has expired'), expiredHtml);
+    assert.equal(expiredHtml.includes('id="signature"'), false, 'Expired quote must NOT render signature section');
+
+    const sentRes = await fetch(`${portalBaseUrl}/q/tok_bad_gateway`);
+    assert.equal(sentRes.status, 200);
+    const sentHtml = await sentRes.text();
+    assert.ok(sentHtml.includes('id="signature"'), 'Issued sent quote MUST render signature section');
+    assert.ok(sentHtml.includes('name="accept_quote"'), 'Issued sent quote MUST render accept_quote form');
   });
 
   it('derives self-hosted discovery links in /llms.txt fallback without hardcoded archwayai.com URLs', async () => {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, describe, it } from 'node:test';
-import { applyCrmMigrations, createCrmPool, CrmRepository, withOrgReadQuery } from '@archwayai/crm-db';
+import { applyCrmMigrations, createCrmPool, CrmRepository, withOrgReadQuery, withOrgWriteQuery } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
 import { createCrmApp } from '../dist/index.js';
 import { FixtureEvents } from './fixture-events.mjs';
@@ -512,6 +512,7 @@ describe('P0-6 & P0-7 Quote Delivery Separation, Idempotent Acceptance, and Atom
       },
     });
     const quoteId = quoteRes.json.quote.id;
+    await withOrgWriteQuery(appPool, ORG, `UPDATE public.crm_quotes SET status = 'sent' WHERE id = $1`, [quoteId]);
 
     const tokRes = await callApp(liveApp, 'POST', '/v1/portals/tokens', {
       body: {
@@ -598,6 +599,7 @@ describe('P0-6 & P0-7 Quote Delivery Separation, Idempotent Acceptance, and Atom
       },
     });
     const qNoWonId = qNoWonRes.json.quote.id;
+    await withOrgWriteQuery(appPool, ORG, `UPDATE public.crm_quotes SET status = 'sent' WHERE id = $1`, [qNoWonId]);
     const tokNoWon = await callApp(liveApp, 'POST', '/v1/portals/tokens', {
       body: {
         kind: 'quote_room',

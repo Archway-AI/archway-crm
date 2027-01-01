@@ -1629,6 +1629,7 @@ async function main() {
         },
       });
       const quoteId = quoteRes.json.quote.id;
+      await withOrgWriteQuery(appPool, ORG_ID, `UPDATE public.crm_quotes SET status = 'sent' WHERE id = $1`, [quoteId]);
       const tokRes = await httpCall('POST', '/v1/portals/tokens', {
         body: { kind: 'quote_room', target_object_slug: 'quote', target_record_id: quoteId },
       });
@@ -2754,6 +2755,7 @@ async function main() {
           },
         })
       ).json.quote;
+      await withOrgWriteQuery(appPool, ORG_ID, `UPDATE public.crm_quotes SET status = 'sent' WHERE id = $1`, [quote.id]);
       const token = (
         await httpCall('POST', '/v1/portals/tokens', {
           body: { kind: 'quote_room', target_object_slug: 'quote', target_record_id: quote.id },
@@ -2992,6 +2994,7 @@ async function main() {
           },
         })
       ).json.quote;
+      await withOrgWriteQuery(appPool, ORG_ID, `UPDATE public.crm_quotes SET status = 'sent' WHERE id = $1`, [eurQuote.id]);
       const eurToken = (
         await httpCall('POST', '/v1/portals/tokens', {
           body: { kind: 'quote_room', target_object_slug: 'quote', target_record_id: eurQuote.id },

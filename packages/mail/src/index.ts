@@ -30,7 +30,27 @@ export interface MailSendResult {
 
 export interface TransactionalMailTransport {
   readonly provider: 'resend' | 'ses' | 'sandbox' | 'shadow_sink';
+  /**
+   * True ONLY when the provider natively deduplicates retries using `idempotencyKey`
+   * (e.g. Resend `Idempotency-Key` header, Sandbox, Shadow sink).
+   * False for providers like AWS SES `SendEmail` or raw SMTP that do not deduplicate
+   * retries server-side — ambiguous transport failures MUST NOT blind-retry.
+   */
+  readonly supportsProviderIdempotency?: boolean;
   send(msg: TransactionalMailMessage): Promise<MailSendResult>;
+}
+
+export function transportSupportsProviderIdempotency(
+  transport: Pick<TransactionalMailTransport, 'provider' | 'supportsProviderIdempotency'>,
+): boolean {
+  if (typeof transport.supportsProviderIdempotency === 'boolean') {
+    return transport.supportsProviderIdempotency;
+  }
+  return (
+    transport.provider === 'resend' ||
+    transport.provider === 'sandbox' ||
+    transport.provider === 'shadow_sink'
+  );
 }
 
 export class MailPolicyError extends Error {
@@ -40,6 +60,90 @@ export class MailPolicyError extends Error {
     this.name = 'MailPolicyError';
     this.code = code;
   }
+}
+
+export class MailTransportError extends Error {
+  readonly provider: string;
+  readonly statusCode: number | null;
+  /**
+   * True ONLY when the provider deterministically rejected the request before
+   * queuing or transmitting mail (e.g. HTTP 400/401/403/404/422/429).
+   * False for HTTP 408/5xx, network errors, timeouts, and dropped responses where
+   * delivery outcome is uncertain.
+   */
+  readonly definitePreSendFailure: boolean;
+
+  constructor(
+    provider: string,
+    statusCode: number | null,
+    definitePreSendFailure: boolean,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'MailTransportError';
+    this.provider = provider;
+    this.statusCode = statusCode;
+    this.definitePreSendFailure = definitePreSendFailure;
+  }
+}
+
+export function isDefinitePreSendHttpStatus(status: number): boolean {
+  return Number.isInteger(status) && status >= 400 && status < 500 && status !== 408;
+}
+
+export function classifyMailSendError(err: unknown): {
+  definitePreSendFailure: boolean;
+  statusCode: number | null;
+  reason: string;
+} {
+  if (err instanceof MailPolicyError) {
+    return { definitePreSendFailure: true, statusCode: 422, reason: err.message };
+  }
+  if (err instanceof MailTransportError) {
+    return {
+      definitePreSendFailure: err.definitePreSendFailure,
+      statusCode: err.statusCode,
+      reason: err.message,
+    };
+  }
+  if (err && typeof err === 'object') {
+    const rec = err as { statusCode?: unknown; status?: unknown; definitePreSendFailure?: unknown; message?: unknown };
+    if (typeof rec.definitePreSendFailure === 'boolean') {
+      return {
+        definitePreSendFailure: rec.definitePreSendFailure,
+        statusCode: typeof rec.statusCode === 'number' ? rec.statusCode : typeof rec.status === 'number' ? rec.status : null,
+        reason: typeof rec.message === 'string' ? rec.message : String(err),
+      };
+    }
+    const numericStatus =
+      typeof rec.statusCode === 'number'
+        ? rec.statusCode
+        : typeof rec.status === 'number'
+          ? rec.status
+          : null;
+    if (numericStatus !== null) {
+      return {
+        definitePreSendFailure: isDefinitePreSendHttpStatus(numericStatus),
+        statusCode: numericStatus,
+        reason: typeof rec.message === 'string' ? rec.message : String(err),
+      };
+    }
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  const httpMatch = /\b(?:api error|http|status)\s+(\d{3})\b/i.exec(message);
+  if (httpMatch) {
+    const code = Number(httpMatch[1]);
+    return {
+      definitePreSendFailure: isDefinitePreSendHttpStatus(code),
+      statusCode: code,
+      reason: message,
+    };
+  }
+  return {
+    definitePreSendFailure: false,
+    statusCode: null,
+    reason: message,
+  };
 }
 
 /**
@@ -269,6 +373,7 @@ export function resolveTransactionalMailTags(
 
 export class ResendMailTransport implements TransactionalMailTransport {
   readonly provider = 'resend' as const;
+  readonly supportsProviderIdempotency = true as const;
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
 
@@ -300,7 +405,12 @@ export class ResendMailTransport implements TransactionalMailTransport {
       }),
     });
     if (!res.ok) {
-      throw new Error(`Resend API error ${res.status}: ${await res.text()}`);
+      throw new MailTransportError(
+        'resend',
+        res.status,
+        isDefinitePreSendHttpStatus(res.status),
+        `Resend API error ${res.status}: ${await res.text()}`,
+      );
     }
     const body = (await res.json()) as { id: string };
     return { provider: 'resend', messageId: body.id, replyTo: msg.replyTo ?? null };
@@ -471,6 +581,8 @@ export function signAwsSigV4(input: AwsSigV4Input): AwsSigV4SignedRequest {
 
 export class AmazonSesMailTransport implements TransactionalMailTransport {
   readonly provider = 'ses' as const;
+  /** AWS SES v2 SendEmail does NOT deduplicate custom headers; ambiguous failures require reconciliation. */
+  readonly supportsProviderIdempotency = false as const;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
 
@@ -531,7 +643,12 @@ export class AmazonSesMailTransport implements TransactionalMailTransport {
       body: bodyStr,
     });
     if (!res.ok) {
-      throw new Error(`Amazon SES API error ${res.status}: ${await res.text()}`);
+      throw new MailTransportError(
+        'ses',
+        res.status,
+        isDefinitePreSendHttpStatus(res.status),
+        `Amazon SES API error ${res.status}: ${await res.text()}`,
+      );
     }
     const body = (await res.json()) as { MessageId: string };
     return { provider: 'ses', messageId: body.MessageId, replyTo: msg.replyTo ?? null };
@@ -542,6 +659,7 @@ export const DEFAULT_SANDBOX_MAX_SENT = 500;
 
 export class SandboxMailTransport implements TransactionalMailTransport {
   readonly provider = 'sandbox' as const;
+  readonly supportsProviderIdempotency = true as const;
   readonly sent: Array<TransactionalMailMessage & { messageId: string }> = [];
   private readonly maxSent: number;
   private sequence = 0;

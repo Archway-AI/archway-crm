@@ -4116,7 +4116,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     );
   }
 
-  const opsBuyerRetryMatch = joined.match(/^ops\/delivery-health\/buyer-outbox\/([^/]+)\/retry$/);
+  const opsBuyerRetryMatch = joined.match(/^ops\/delivery-health\/buyer-outbox\/([^/]+)\/(retry|confirm-sent)$/);
   if (opsBuyerRetryMatch && req.method === 'POST') {
     let effectKey: string;
     try {
@@ -4124,8 +4124,15 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     } catch {
       return previewError(400, 'INVALID_REQUEST', 'Malformed URL encoding in effectKey');
     }
+    const actionKind = opsBuyerRetryMatch[2]!;
     const nowIso = new Date().toISOString();
     const kind = effectKey.startsWith('booking_create:') ? 'booking_created' : 'quote_accepted';
+    const manualMsgId =
+      actionKind === 'confirm-sent' && typeof parsedBody.provider_message_id === 'string' && parsedBody.provider_message_id.trim()
+        ? parsedBody.provider_message_id.trim()
+        : actionKind === 'confirm-sent'
+          ? `manual_confirmed:preview:${Date.now()}`
+          : undefined;
     return NextResponse.json(
       {
         ok: true,
@@ -4136,7 +4143,14 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           effect_key: effectKey,
           kind,
           payload_json: {},
-          step_receipts_json: { mail_sent: { completed_at: nowIso } },
+          step_receipts_json: {
+            mail_sent: {
+              completed_at: nowIso,
+              ...(actionKind === 'confirm-sent'
+                ? { provider: 'manual_confirmed', message_id: manualMsgId }
+                : {}),
+            },
+          },
           status: 'completed',
           attempts: 1,
           lease_id: null,

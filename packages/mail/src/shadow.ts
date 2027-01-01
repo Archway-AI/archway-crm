@@ -177,6 +177,7 @@ export function readCrmShadowEnv(env: NodeJS.ProcessEnv = process.env): CrmShado
  */
 export class ShadowSinkMailTransport implements TransactionalMailTransport {
   readonly provider = 'shadow_sink' as const;
+  readonly supportsProviderIdempotency = true as const;
   private readonly sinkUrl: string | undefined;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;

@@ -1,5 +1,5 @@
 ---
-import { pendingPayment } from '../../lib/buyer-states';
+import { pendingPayment, quotePortalSigningState } from '../../lib/buyer-states';
 import { buyerError } from '../../lib/buyer-errors';
 import PortalLayout from '../../layouts/PortalLayout.astro';
 import PortalReadIssue from '../../components/PortalReadIssue.astro';
@@ -266,16 +266,28 @@ const sharedDocs = [
   ...(isPreview && sharedBuyerDoc ? [sharedBuyerDoc] : []),
   ...(result.ok ? result.data.documents ?? [] : []),
 ];
+const signingState = result.ok
+  ? quotePortalSigningState(
+      { status: rawStatus, expires_at: result.data.quote.expires_at },
+      { isPreview },
+    )
+  : null;
 const statusLabel =
   rawStatus === 'accepted'
     ? 'Accepted'
     : rawStatus === 'draft'
-      ? 'Draft'
+      ? 'Draft preview'
     : rawStatus === 'sent'
-      ? 'Ready to sign'
+      ? signingState?.mode === 'expired'
+        ? 'Expired'
+        : 'Ready to sign'
       : rawStatus === 'pending_approval'
-        ? 'Pending Approval'
-        : 'Ready for Review';
+        ? 'Pending internal approval'
+        : rawStatus === 'expired'
+          ? 'Expired'
+          : rawStatus === 'superseded' || rawStatus === 'declined'
+            ? 'Superseded'
+            : 'Read-only preview';
 
 // The demo quote has no backend, so this request's change is layered over a copy of the sample data.
 // Live quotes are fetched after the POST and already include it.
@@ -302,6 +314,12 @@ const signedBy = settlementView && signers.length === 1 && signers[0]?.status ==
   ? signers[0] : null;
 const chainDeclined = signers.some((s) => s.status === 'declined');
 const nextOrder = chainDeclined ? undefined : signers.find((s) => s.status === 'pending')?.signing_order;
+const canRenderSignatureForm = Boolean(
+  !acceptedReceipt &&
+    signingState?.canSign &&
+    !chainDeclined &&
+    (!signers.length || nextOrder !== undefined),
+);
 
 const OWNER_LABELS = { buyer: 'Your team', seller: 'Deal team', joint: 'Both' };
 const MILESTONE_LABELS = { pending: 'Not started', in_progress: 'In progress', completed: 'Done', blocked: 'Blocked' };
@@ -407,7 +425,12 @@ const safeCheckoutHref = rawCheckoutUrl && /^https:\/\//i.test(rawCheckoutUrl) ?
               )}
             </div>
             <h1>{result.data.quote.title}</h1>
-            {['draft','pending_approval'].includes(rawStatus) && <p role="alert">This version is still under review. Check with the seller before signing.</p>}
+            {signingState?.readOnlyBanner && (
+              <section class="buyer-warning" role="status" data-quote-readonly={signingState.mode}>
+                <strong>{signingState.readOnlyBanner.heading}</strong>
+                <p>{signingState.readOnlyBanner.detail}</p>
+              </section>
+            )}
             <p class="quote-subtitle">
               Quote {result.data.quote.version_num}, prepared for {result.data.company?.name ?? 'the buyer'}{result.data.quote.expires_at ? `. Good until ${formatDay(result.data.quote.expires_at)}.` : ''}
             </p>
@@ -646,13 +669,13 @@ const safeCheckoutHref = rawCheckoutUrl && /^https:\/\//i.test(rawCheckoutUrl) ?
           <option value="#quote-review">Quote</option>
           <option value={milestones.length ? '#action-plan' : '#deal-room-qa'}>Plan</option>
           <option value="#documents">Files</option>
-          <option value="#signature">Sign</option>
+          {canRenderSignatureForm && <option value="#signature">Sign</option>}
         </select>
       </template>
       <nav data-correction={submitError || signingBlocked ? 'signature' : docError || commentError || milestoneError ? 'plan' : undefined} class="buyer-steps" aria-label="Review quote">
         <a href="#quote-review">Quote</a>
         <a href={milestones.length ? '#action-plan' : '#documents'}>Plan and questions</a>
-        {rawStatus === 'sent' && !chainDeclined && (!signers.length || nextOrder !== undefined) && <a href="#signature">Sign</a>}
+        {canRenderSignatureForm && <a href="#signature">Sign</a>}
       </nav>
       {milestones.length > 0 && (
         <section class="card" id="action-plan">
@@ -935,7 +958,7 @@ const safeCheckoutHref = rawCheckoutUrl && /^https:\/\//i.test(rawCheckoutUrl) ?
         </section>
       )}
 
-      {!acceptedReceipt && ['sent','draft','pending_approval'].includes(result.data.quote.status) && !chainDeclined && (!signers.length || nextOrder !== undefined) && (
+      {canRenderSignatureForm && (
         <section class="card" id="signature">
           <div>
             <h2>Accept and sign</h2>

@@ -339,15 +339,49 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       pack: anyObj,
       changes: anyArr,
     }),
-    MetadataEnvelope: envelope({
-      objects: anyArr,
-      pipelines: anyArr,
-      relations: anyArr,
-      lists: anyArr,
-    }),
-    RecordEnvelope: envelope({
+    MetadataEnvelope: envelope(
+      {
+        objects: anyArr,
+        pipelines: anyArr,
+        relations: anyArr,
+        lists: anyArr,
+      },
+      ['ok', 'objects', 'pipelines', 'relations', 'lists'],
+    ),
+    RecordEnvelope: envelope(
+      {
+        record: anyObj,
+        redirectedFrom: { type: ['string', 'null'] },
+      },
+      ['ok', 'record'],
+    ),
+    RecordArchiveResponse: envelope(
+      {
+        archived: anyObj,
+      },
+      ['ok', 'archived'],
+    ),
+    RecordRestoreResponse: envelope(
+      {
+        restored: { type: 'boolean' },
+        record: anyObj,
+      },
+      ['ok', 'restored'],
+    ),
+    RecordMergeResponse: envelope(
+      {
+        winnerId: { type: 'string', format: 'uuid' },
+        loserId: { type: 'string', format: 'uuid' },
+        redirectRecorded: { type: 'boolean' },
+        appliedFields: strArr,
+      },
+      ['ok', 'winnerId', 'loserId', 'redirectRecorded', 'appliedFields'],
+    ),
+    ClipperUpsertResponse: envelope({
       record: anyObj,
-      redirectedFrom: { type: ['string', 'null'] },
+      company: anyObj,
+      person: anyObj,
+      deal: anyObj,
     }),
     RecordQueryCursor: obj(
       {
@@ -356,37 +390,56 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       { required: ['sort_value', 'record_id'], additionalProperties: false },
     ),
-    ListEnvelope: envelope({
-      rows: anyArr,
-      nextCursor: { anyOf: [{ $ref: '#/components/schemas/RecordQueryCursor' }, { type: 'null' }] },
-    }),
-    Record360Envelope: envelope({
-      record: anyObj,
-      links: anyArr,
-      quotes: anyArr,
-      activities: anyArr,
-      tasks: anyArr,
-      history: anyArr,
-      memories: anyArr,
-      documents: anyArr,
-    }),
+    ListEnvelope: envelope(
+      {
+        rows: anyArr,
+        nextCursor: { anyOf: [{ $ref: '#/components/schemas/RecordQueryCursor' }, { type: 'null' }] },
+      },
+      ['ok', 'rows', 'nextCursor'],
+    ),
+    Record360Envelope: envelope(
+      {
+        object: anyObj,
+        record: anyObj,
+        links: anyArr,
+        related: anyObj,
+        quotes: anyArr,
+        activities: anyArr,
+        tasks: anyArr,
+        history: anyArr,
+        memories: anyArr,
+        documents: anyArr,
+      },
+      ['ok', 'record', 'links', 'activities', 'tasks', 'history'],
+    ),
     LinkEnvelope: envelope({
       link: anyObj,
       deleted: { type: 'boolean' },
     }),
-    HistoryEnvelope: envelope({
-      history: anyArr,
-    }),
-    DuplicateCandidatesEnvelope: envelope({
-      object_slug: { type: 'string' },
-      count: { type: 'integer' },
-      candidates: anyArr,
-    }),
-    BatchUpsertEnvelope: envelope({
-      created: { type: 'integer' },
-      updated: { type: 'integer' },
-      records: anyArr,
-    }),
+    HistoryEnvelope: envelope(
+      {
+        history: anyArr,
+      },
+      ['ok', 'history'],
+    ),
+    DuplicateCandidatesEnvelope: envelope(
+      {
+        object_slug: { type: 'string' },
+        count: { type: 'integer' },
+        candidates: anyArr,
+      },
+      ['ok', 'object_slug', 'count', 'candidates'],
+    ),
+    BatchUpsertEnvelope: envelope(
+      {
+        coalescedInputCount: { type: 'integer', minimum: 0 },
+        results: anyArr,
+        created: { type: 'integer' },
+        updated: { type: 'integer' },
+        records: anyArr,
+      },
+      ['ok', 'coalescedInputCount', 'results'],
+    ),
     CompositeEnvelope: envelope({
       results: anyArr,
     }),
@@ -438,6 +491,31 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       { required: ['object', 'reason', 'matched_ids', 'existing_external_ids', 'action'], additionalProperties: true },
     ),
+    MigrationStageDistributionEntry: obj(
+      {
+        source_stage: { type: 'string' },
+        destination_pipeline: { type: 'string' },
+        destination_stage: { type: ['string', 'null'] },
+        destination_status: { type: 'string', enum: ['open', 'won', 'lost', 'unmapped'] },
+        status: { type: 'string', enum: ['open', 'won', 'lost', 'unmapped'] },
+        requires_mapping: { type: 'boolean' },
+        deal_count: { type: 'integer', minimum: 0 },
+        amount_by_currency: { type: 'object', additionalProperties: { type: 'integer' } },
+      },
+      {
+        required: [
+          'source_stage',
+          'destination_pipeline',
+          'destination_stage',
+          'destination_status',
+          'status',
+          'requires_mapping',
+          'deal_count',
+          'amount_by_currency',
+        ],
+        additionalProperties: false,
+      },
+    ),
     MigrationResult: obj(
       {
         ok: { type: 'boolean' },
@@ -453,6 +531,10 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
         list_memberships_planned: { type: 'integer', minimum: 0 },
         suppressed_contacts: { type: 'integer', minimum: 0 },
         total_deal_amount_by_currency: { type: 'object', additionalProperties: { type: 'integer' } },
+        stage_distribution: {
+          type: 'array',
+          items: { $ref: '#/components/schemas/MigrationStageDistributionEntry' },
+        },
         conflicts: { type: 'array', items: { $ref: '#/components/schemas/MigrationConflictItem' } },
         warnings: strArr,
         reconciliation: anyObj,
@@ -507,17 +589,34 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       { required: ['ok', 'confirmation_required'], additionalProperties: true },
     ),
-    QuoteEnvelope: envelope({
-      quote: anyObj,
-      delivery_status: {
-        type: 'string',
-        enum: ['not_sent', 'simulated', 'queued', 'provider_accepted', 'delivered', 'failed'],
+    QuoteEnvelope: envelope(
+      {
+        quote: anyObj,
+        line_items: anyArr,
+        delivery_status: {
+          type: 'string',
+          enum: ['not_sent', 'simulated', 'queued', 'provider_accepted', 'delivered', 'failed'],
+        },
+        buyer_room_url: { type: ['string', 'null'] },
+        allSigned: { type: 'boolean' },
+        already_accepted: { type: 'boolean' },
+        status: { type: 'string' },
       },
-      buyer_room_url: { type: ['string', 'null'] },
-      allSigned: { type: 'boolean' },
-      already_accepted: { type: 'boolean' },
-      status: { type: 'string' },
+      ['ok', 'quote'],
+    ),
+    CommercePaymentWebhookResponse: envelope({
+      quote: anyObj,
+      settled: { type: 'boolean' },
+      alreadyProcessed: { type: 'boolean' },
+      paymentStatus: { type: 'string' },
+      paymentReference: { type: ['string', 'null'] },
     }),
+    QuoteSignersResponse: envelope(
+      {
+        signers: anyArr,
+      },
+      ['ok', 'signers'],
+    ),
     BookingEnvelope: envelope({
       portal: anyObj,
       booking: anyObj,
@@ -531,13 +630,36 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       delivery_pending: { type: 'boolean' },
       pending_effects: anyArr,
     }),
-    AuthEnvelope: envelope({
-      enabled: { type: 'boolean' },
-      setup_required: { type: 'boolean' },
-      org_id: { type: 'string' },
-      token: { type: 'string' },
-      user: anyObj,
-    }),
+    BookingSlotsResponse: envelope(
+      {
+        slots: anyArr,
+        availability_status: { type: 'string', enum: ['verified', 'local_only', 'unavailable'] },
+        external_calendar_synced: { type: 'boolean' },
+        external_calendar_provider: { type: ['string', 'null'] },
+        external_calendar_error: { type: ['string', 'null'] },
+        branding: { anyOf: [anyObj, { type: 'null' }] },
+        booking_meta: anyObj,
+      },
+      ['ok', 'slots', 'availability_status', 'external_calendar_synced', 'booking_meta'],
+    ),
+    StandaloneAuthStatusResponse: envelope(
+      {
+        enabled: { type: 'boolean' },
+        setup_required: { type: 'boolean' },
+        org_id: { type: 'string' },
+      },
+      ['ok', 'enabled', 'setup_required', 'org_id'],
+    ),
+    AuthEnvelope: envelope(
+      {
+        enabled: { type: 'boolean' },
+        setup_required: { type: 'boolean' },
+        org_id: { type: 'string' },
+        token: { type: 'string' },
+        user: anyObj,
+      },
+      ['ok', 'user'],
+    ),
     AuthUsersEnvelope: envelope({
       user: anyObj,
       users: anyArr,
@@ -549,11 +671,48 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       templates: anyArr,
       deal: anyObj,
     }),
-    PipelineBoardEnvelope: envelope({
-      pipeline: anyObj,
-      stages: anyArr,
-      totals_by_currency: anyObj,
-    }),
+    PipelinesListResponse: envelope(
+      {
+        pipelines: anyArr,
+        templates: anyArr,
+      },
+      ['ok', 'pipelines'],
+    ),
+    PipelineBoardEnvelope: envelope(
+      {
+        pipeline: anyObj,
+        availablePipelines: anyArr,
+        columns: anyArr,
+        totals: anyObj,
+        stages: anyArr,
+        totals_by_currency: anyObj,
+      },
+      ['ok', 'pipeline', 'columns', 'totals'],
+    ),
+    MailboxListResponse: envelope(
+      {
+        mailboxes: anyArr,
+      },
+      ['ok', 'mailboxes'],
+    ),
+    ComposeEmailResponse: envelope(
+      {
+        provider: { type: 'string' },
+        transport_provider: { type: 'string' },
+        sender_email: { type: ['string', 'null'] },
+        mailbox_id: { type: ['string', 'null'] },
+        thread_id: { type: ['string', 'null'] },
+        providerMessageId: { type: 'string' },
+        simulated: { type: 'boolean' },
+        delivery_status: {
+          type: 'string',
+          enum: ['simulated', 'queued', 'provider_accepted', 'delivered', 'failed', 'unknown'],
+        },
+        replyTo: { type: ['string', 'null'] },
+        activity: anyObj,
+      },
+      ['ok', 'provider', 'transport_provider', 'providerMessageId', 'simulated', 'delivery_status', 'activity'],
+    ),
     MailboxEnvelope: envelope({
       mailbox: anyObj,
       mailboxes: anyArr,
@@ -597,25 +756,72 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       recipientEmail: { type: 'string', format: 'email' },
       mailboxEmail: { type: 'string' },
     }),
-    TaskEnvelope: envelope({
-      task: anyObj,
-      tasks: anyArr,
-    }),
-    ActivityEnvelope: envelope({
-      activity: anyObj,
-      mentions_notified: { type: 'integer' },
-    }),
+    TaskEnvelope: envelope(
+      {
+        task: anyObj,
+        tasks: anyArr,
+      },
+      ['ok', 'task'],
+    ),
+    ActivityEnvelope: envelope(
+      {
+        activity: anyObj,
+        mentions_notified: { type: 'integer' },
+      },
+      ['ok', 'activity', 'mentions_notified'],
+    ),
     ListCollectionEnvelope: envelope({
       lists: anyArr,
       entries: anyArr,
       entry: anyObj,
     }),
-    BulkJobEnvelope: envelope({
-      job: anyObj,
-      dryRun: { type: 'boolean' },
-      headers: strArr,
-      chunks: { type: 'integer' },
-    }),
+    BulkJobCreateResponse: envelope(
+      {
+        job: anyObj,
+      },
+      ['ok', 'job'],
+    ),
+    BulkCsvDryRunResponse: envelope(
+      {
+        dryRun: { type: 'boolean' },
+        headers: strArr,
+        warnings: strArr,
+        errors: anyArr,
+      },
+      ['ok', 'dryRun', 'headers', 'warnings'],
+    ),
+    BulkCsvCommitResponse: envelope(
+      {
+        dryRun: { type: 'boolean' },
+        headers: strArr,
+        warnings: strArr,
+        job: anyObj,
+      },
+      ['ok', 'dryRun', 'headers', 'warnings', 'job'],
+    ),
+    BulkJobEnvelope: envelope(
+      {
+        manifestId: { type: ['string', 'null'] },
+        fileSha256: { type: 'string' },
+        resumed: { type: 'boolean' },
+        resumedChunks: { type: 'integer', minimum: 0 },
+        totalRows: { type: 'integer', minimum: 0 },
+        totalChunks: { type: 'integer', minimum: 0 },
+        chunksProcessed: { type: 'integer', minimum: 0 },
+        processedRows: { type: 'integer', minimum: 0 },
+        failedRows: { type: 'integer', minimum: 0 },
+        reconciliation: anyObj,
+        errors: anyArr,
+        errorCsv: { type: 'string' },
+        jobIds: strArr,
+        warnings: strArr,
+        job: anyObj,
+        dryRun: { type: 'boolean' },
+        headers: strArr,
+        chunks: { type: 'integer' },
+      },
+      ['ok', 'fileSha256', 'totalRows', 'totalChunks', 'processedRows', 'reconciliation'],
+    ),
     SlackEnvelope: envelope({
       connection: { anyOf: [anyObj, { type: 'null' }] },
       delivery: anyObj,
@@ -634,12 +840,44 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       digest: anyObj,
       evidence_drop: anyObj,
     }),
+    RevenueAnalyticsResponse: envelope(
+      {
+        group: { type: 'string' },
+        grain: anyObj,
+        basis: { type: 'string' },
+        generatedAt: { type: 'string', format: 'date-time' },
+        measures: anyObj,
+      },
+      ['ok', 'group', 'grain', 'basis', 'generatedAt', 'measures'],
+    ),
+    ForecastResponse: envelope(
+      {
+        forecast: anyObj,
+      },
+      ['ok', 'forecast'],
+    ),
+    ForecastQuotaResponse: envelope(
+      {
+        quota: anyObj,
+      },
+      ['ok', 'quota'],
+    ),
     ForecastEnvelope: envelope({
+      forecast: anyObj,
+      quota: anyObj,
       quarter: { type: 'string' },
       currency: { type: 'string' },
       quotas: anyArr,
       rollup: anyObj,
     }),
+    HybridSearchResponse: envelope(
+      {
+        query: { type: 'string' },
+        hits: anyArr,
+        semantic_chunks: anyArr,
+      },
+      ['ok', 'query', 'hits', 'semantic_chunks'],
+    ),
     SearchEnvelope: envelope({
       query: { type: 'string' },
       hits: anyArr,
@@ -660,6 +898,36 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       api_key: { type: 'string' },
       revoked_count: { type: 'integer' },
     }),
+    AgentProposalsListResponse: envelope(
+      {
+        proposals: anyArr,
+      },
+      ['ok', 'proposals'],
+    ),
+    AgentProposalCreateResponse: envelope(
+      {
+        proposal: anyObj,
+      },
+      ['ok', 'proposal'],
+    ),
+    AgentProposalDecideResponse: envelope(
+      {
+        status: { type: 'string' },
+        proposal: anyObj,
+        actionId: { type: 'string' },
+        approvalUrl: { type: 'string' },
+        cadence_run_id: { type: ['string', 'null'] },
+        cadence_status: { type: ['string', 'null'] },
+        provider: { type: ['string', 'null'] },
+        providerMessageId: { type: ['string', 'null'] },
+        simulated: { type: 'boolean' },
+        delivery_status: {
+          type: ['string', 'null'],
+          enum: ['simulated', 'queued', 'provider_accepted', 'delivered', 'failed', 'unknown', null],
+        },
+      },
+      ['ok', 'status'],
+    ),
     AgentProposalEnvelope: envelope({
       proposal: anyObj,
       proposals: anyArr,
@@ -708,6 +976,27 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       exclusions: anyArr,
       accepted_count: { type: 'integer' },
     }),
+    InboxThreadsResponse: envelope(
+      {
+        threads: anyArr,
+        next_cursor: { type: ['string', 'null'] },
+      },
+      ['ok', 'threads', 'next_cursor'],
+    ),
+    InboxBootstrapResponse: envelope(
+      {
+        threads: anyArr,
+        next_cursor: { type: ['string', 'null'] },
+        templates: anyArr,
+        cadences: anyArr,
+        mailboxes: anyArr,
+        integrations: { anyOf: [anyObj, { type: 'null' }] },
+        people: anyArr,
+        deals: anyArr,
+        sequence_templates: anyArr,
+      },
+      ['ok', 'threads', 'next_cursor', 'templates', 'cadences', 'mailboxes', 'people', 'deals'],
+    ),
     InboxEnvelope: envelope({
       threads: anyArr,
       next_cursor: { type: ['string', 'null'] },
@@ -861,68 +1150,94 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       heartbeats: anyArr,
       status: anyObj,
     }),
-    DeliveryHealthEnvelope: envelope({
-      generated_at: { type: 'string', format: 'date-time' },
-      stale_claim_ms: { type: 'integer' },
-      summary: obj({
-        awaiting_receipt_count: { type: 'integer', minimum: 0 },
-        unknown_outcome_count: { type: 'integer', minimum: 0 },
-        acknowledged_unadvanced_count: { type: 'integer', minimum: 0 },
-        pending_buyer_effects_count: { type: 'integer', minimum: 0 },
-        dead_letter_buyer_effects_count: { type: 'integer', minimum: 0 },
-        unhealthy_mailboxes_count: { type: 'integer', minimum: 0 },
-        pending_approvals_count: { type: 'integer', minimum: 0 },
-        consent_suppressed_people_count: { type: 'integer', minimum: 0 },
-        consent_stopped_cadences_count: { type: 'integer', minimum: 0 },
-        next_scheduled_cadence_at: { type: ['string', 'null'], format: 'date-time' },
-      }),
-      cadence_dispatches: {
-        type: 'array',
-        items: obj({
-          run_id: { type: 'string', format: 'uuid' },
-          step_index: { type: 'integer', minimum: 0 },
-          cadence_slug: { type: 'string' },
-          run_status: { type: 'string' },
-          current_step: { type: 'integer', minimum: 0 },
-          person_id: { type: 'string', format: 'uuid' },
-          person_name: { type: ['string', 'null'] },
-          person_email: { type: ['string', 'null'] },
-          mailbox_id: { type: 'string', format: 'uuid' },
-          mailbox_email: { type: ['string', 'null'] },
-          transport: { type: 'string', enum: ['adapter', 'sandbox', 'shadow'] },
-          status: {
-            type: 'string',
-            enum: ['awaiting_receipt', 'unknown_outcome', 'acknowledged_unadvanced'],
-          },
-          claimed_at: { type: 'string', format: 'date-time' },
-          receipt_id: { type: ['string', 'null'] },
-          acknowledged_at: { type: ['string', 'null'], format: 'date-time' },
-          age_seconds: { type: 'integer', minimum: 0 },
-          recommended_action: { type: 'string' },
+    DeliveryHealthEnvelope: envelope(
+      {
+        generated_at: { type: 'string', format: 'date-time' },
+        stale_claim_ms: { type: 'integer' },
+        summary: obj({
+          awaiting_receipt_count: { type: 'integer', minimum: 0 },
+          unknown_outcome_count: { type: 'integer', minimum: 0 },
+          acknowledged_unadvanced_count: { type: 'integer', minimum: 0 },
+          pending_buyer_effects_count: { type: 'integer', minimum: 0 },
+          dead_letter_buyer_effects_count: { type: 'integer', minimum: 0 },
+          unhealthy_mailboxes_count: { type: 'integer', minimum: 0 },
+          pending_approvals_count: { type: 'integer', minimum: 0 },
+          consent_suppressed_people_count: { type: 'integer', minimum: 0 },
+          consent_stopped_cadences_count: { type: 'integer', minimum: 0 },
+          next_scheduled_cadence_at: { type: ['string', 'null'], format: 'date-time' },
         }),
+        cadence_dispatches: {
+          type: 'array',
+          items: obj({
+            run_id: { type: 'string', format: 'uuid' },
+            step_index: { type: 'integer', minimum: 0 },
+            cadence_slug: { type: 'string' },
+            run_status: { type: 'string' },
+            current_step: { type: 'integer', minimum: 0 },
+            person_id: { type: 'string', format: 'uuid' },
+            person_name: { type: ['string', 'null'] },
+            person_email: { type: ['string', 'null'] },
+            mailbox_id: { type: 'string', format: 'uuid' },
+            mailbox_email: { type: ['string', 'null'] },
+            transport: { type: 'string', enum: ['adapter', 'sandbox', 'shadow'] },
+            status: {
+              type: 'string',
+              enum: ['awaiting_receipt', 'unknown_outcome', 'acknowledged_unadvanced'],
+            },
+            claimed_at: { type: 'string', format: 'date-time' },
+            receipt_id: { type: ['string', 'null'] },
+            acknowledged_at: { type: ['string', 'null'], format: 'date-time' },
+            age_seconds: { type: 'integer', minimum: 0 },
+            recommended_action: { type: 'string' },
+          }),
+        },
+        buyer_effects: anyArr,
+        mailboxes: anyArr,
+        pending_approvals: anyArr,
+        upcoming_cadences: anyArr,
       },
-      buyer_effects: anyArr,
-      mailboxes: anyArr,
-      pending_approvals: anyArr,
-      upcoming_cadences: anyArr,
-    }),
-    CadenceDispatchResolveEnvelope: envelope({
-      run_id: { type: 'string', format: 'uuid' },
-      step_index: { type: 'integer', minimum: 0 },
-      action: { type: 'string', enum: ['confirm_sent', 'release_for_retry', 'advance_acknowledged'] },
-      receipt_id: { type: 'string' },
-      acknowledged_at: { type: ['string', 'null'], format: 'date-time' },
-      already_resolved: { type: 'boolean' },
-      released: { type: 'boolean' },
-      run_status: { type: ['string', 'null'] },
-      current_step: { type: ['integer', 'null'] },
-      next_run_at: { type: ['string', 'null'], format: 'date-time' },
-    }),
-    BuyerEffectRetryEnvelope: envelope({
-      already_completed: { type: 'boolean' },
-      item: anyObj,
-      drained: { anyOf: [anyObj, { type: 'null' }] },
-    }),
+      [
+        'ok',
+        'generated_at',
+        'stale_claim_ms',
+        'summary',
+        'cadence_dispatches',
+        'buyer_effects',
+        'mailboxes',
+        'pending_approvals',
+        'upcoming_cadences',
+      ],
+    ),
+    CadenceDispatchResolveEnvelope: envelope(
+      {
+        run_id: { type: 'string', format: 'uuid' },
+        step_index: { type: 'integer', minimum: 0 },
+        action: { type: 'string', enum: ['confirm_sent', 'release_for_retry', 'advance_acknowledged'] },
+        receipt_id: { type: 'string' },
+        acknowledged_at: { type: ['string', 'null'], format: 'date-time' },
+        already_resolved: { type: 'boolean' },
+        released: { type: 'boolean' },
+        run_status: { type: ['string', 'null'] },
+        current_step: { type: ['integer', 'null'] },
+        next_run_at: { type: ['string', 'null'], format: 'date-time' },
+      },
+      ['ok', 'run_id', 'step_index', 'action', 'receipt_id', 'already_resolved', 'released'],
+    ),
+    BuyerEffectConfirmSentRequest: obj(
+      {
+        provider_message_id: { type: ['string', 'null'], maxLength: 255 },
+        note: { type: ['string', 'null'], maxLength: 1000 },
+      },
+      { additionalProperties: false },
+    ),
+    BuyerEffectRetryEnvelope: envelope(
+      {
+        already_completed: { type: 'boolean' },
+        item: anyObj,
+        drained: { anyOf: [anyObj, { type: 'null' }] },
+      },
+      ['ok', 'already_completed', 'item', 'drained'],
+    ),
     RelationshipEnvelope: envelope({
       relationship: { anyOf: [anyObj, { type: 'null' }] },
       relationships: anyArr,
@@ -1885,7 +2200,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     auth: false,
     summary: 'Check whether standalone password auth is enabled and whether initial admin setup is required',
     params: [qParam('org_id')],
-    response: 'AuthEnvelope',
+    response: 'StandaloneAuthStatusResponse',
   });
   route('post', '/v1/auth/standalone/setup', {
     tags: ['Auth'],
@@ -2022,7 +2337,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Pipelines'],
     summary: 'List deal pipelines, stages, and templates',
     params: [qParam('include_archived', { type: 'boolean' })],
-    response: 'PipelineEnvelope',
+    response: 'PipelinesListResponse',
   });
   route('post', '/v1/pipelines', {
     tags: ['Pipelines'],
@@ -2141,13 +2456,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('delete', '/v1/objects/{slug}/records/{id}', {
     tags: ['Records'],
     summary: 'Soft-archive a record under FORCE RLS while preserving immutable audit history',
-    response: 'RecordEnvelope',
+    response: 'RecordArchiveResponse',
     errors: ['403', '404'],
   });
   route('post', '/v1/objects/{slug}/records/{id}/restore', {
     tags: ['Records'],
     summary: 'Restore a soft-deleted CRM record back to active state',
-    response: 'RecordEnvelope',
+    response: 'RecordRestoreResponse',
     errors: ['404'],
   });
   route('get', '/v1/deleted-items', {
@@ -2180,7 +2495,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Records'],
     summary: 'Lossless record merge with optional side-by-side winning_fields overrides, link/activity transfer, and tombstone redirect',
     body: 'MergeRecordsRequest',
-    response: 'RecordEnvelope',
+    response: 'RecordMergeResponse',
     errors: ['403', '404', '422'],
   });
   route('get', '/v1/objects/{slug}/duplicates', {
@@ -2263,7 +2578,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Send a 1:1 email directly from Record 360 with durable outbound intent idempotency, consent enforcement, and timeline logging',
     body: 'ComposeRecordEmailRequest',
     status: '201',
-    response: 'MailboxEnvelope',
+    response: 'ComposeEmailResponse',
     errors: ['403', '409', '422'],
   });
   route('get', '/v1/objects/{slug}/records/{id}/documents', {
@@ -2375,7 +2690,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Execute a structured bulk record upsert or mutation job behind Action Ledger governance',
     body: 'CreateBulkJobRequest',
     status: '201',
-    response: 'BulkJobEnvelope',
+    response: 'BulkJobCreateResponse',
     errors: ['403', '422'],
   });
   route('post', '/v1/bulk/csv', {
@@ -2383,8 +2698,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Dry-run preview or commit a single-object CSV bulk import with column mapping',
     body: 'CsvBulkRequest',
     responses: {
-      ...jsonResponse('200', 'Dry-run CSV preview', 'BulkJobEnvelope'),
-      ...jsonResponse('201', 'Committed CSV import job', 'BulkJobEnvelope'),
+      ...jsonResponse('200', 'Dry-run CSV preview', 'BulkCsvDryRunResponse'),
+      ...jsonResponse('201', 'Committed CSV import job', 'BulkCsvCommitResponse'),
     },
     errors: ['422'],
   });
@@ -2454,13 +2769,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/quotes/{id}/signers', {
     tags: ['Buyer Portals'],
     summary: 'List sequential multi-signer approval chain on a quote',
-    response: 'DealRoomCollabEnvelope',
+    response: 'QuoteSignersResponse',
   });
   route('put', '/v1/quotes/{id}/signers', {
     tags: ['Buyer Portals'],
     summary: 'Configure sequential Legal / Finance / Executive e-sign chain on a quote',
     body: 'QuoteSignersPutRequest',
-    response: 'DealRoomCollabEnvelope',
+    response: 'QuoteSignersResponse',
     errors: ['422'],
   });
   route('get', '/v1/deals/{id}/milestones', {
@@ -2549,13 +2864,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('currency', { type: 'string', default: 'USD' }),
       qParam('pipeline'),
     ],
-    response: 'ForecastEnvelope',
+    response: 'ForecastResponse',
   });
   route('put', '/v1/forecast/quotas', {
     tags: ['Revenue & CPQ'],
     summary: 'Upsert rep/team quarterly quota and manager commit override',
     body: 'UpsertRepQuotaRequest',
-    response: 'ForecastEnvelope',
+    response: 'ForecastQuotaResponse',
     errors: ['422'],
   });
   route('post', '/v1/deals/{id}/attribution', {
@@ -2569,7 +2884,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/analytics/revenue', {
     tags: ['Analytics'],
     summary: 'Compute semantic-layer pipeline and closed revenue measures in integer cents',
-    response: 'AnalyticsEnvelope',
+    response: 'RevenueAnalyticsResponse',
   });
   route('get', '/v1/analytics/attribution', {
     tags: ['Analytics'],
@@ -2733,7 +3048,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     auth: false,
     summary: 'HMAC-SHA256 verified server-side Commerce/Stripe/ACH settlement webhook transitioning accepted quotes to paid',
     body: 'CommercePaymentWebhookRequest',
-    response: 'QuoteEnvelope',
+    response: 'CommercePaymentWebhookResponse',
     errors: ['401'],
   });
   route('get', '/v1/estate/signals', {
@@ -2772,7 +3087,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/mailboxes', {
     tags: ['Mail'],
     summary: 'List connected rep mailboxes with privacy tiers, daily caps, and signed BCC addresses',
-    response: 'MailboxEnvelope',
+    response: 'MailboxListResponse',
   });
   route('post', '/v1/mailboxes', {
     tags: ['Mail'],
@@ -3043,7 +3358,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('status'),
       qParam('assignee'),
     ],
-    response: 'InboxEnvelope',
+    response: 'InboxThreadsResponse',
     errors: ['422'],
   });
   route('patch', '/v1/inbox/threads/{threadKey}/state', {
@@ -3211,7 +3526,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     auth: false,
     summary: 'Compute live free-busy meeting slots merging connected Google/M365 calendars and CRM bookings',
     params: [qParam('days', { type: 'integer', minimum: 1, maximum: 60, default: 7 })],
-    response: 'BookingEnvelope',
+    response: 'BookingSlotsResponse',
     errors: ['401'],
   });
   route('get', '/v1/public/quotes/{token}', {
@@ -3286,7 +3601,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Search'],
     summary: 'Tenant-isolated Hybrid Full-Text + Trigram + Memory RRF Search',
     body: 'HybridSearchRequest',
-    response: 'SearchEnvelope',
+    response: 'HybridSearchResponse',
     errors: ['422'],
   });
   route('post', '/v1/nl-filter', {
@@ -3565,6 +3880,15 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     response: 'BuyerEffectRetryEnvelope',
     errors: ['403', '404', '409', '422'],
   });
+  route('post', '/v1/ops/delivery-health/buyer-outbox/{effectKey}/confirm-sent', {
+    tags: ['System'],
+    summary: 'Confirm an uncertain buyer-effect email as already sent in provider logs, skip mail re-send, and drain remaining steps',
+    params: [{ name: 'effectKey', in: 'path', required: true, schema: { type: 'string', minLength: 1, maxLength: 200 } }],
+    body: 'BuyerEffectConfirmSentRequest',
+    bodyRequired: false,
+    response: 'BuyerEffectRetryEnvelope',
+    errors: ['400', '403', '404', '409', '422'],
+  });
 
   // =========================================================================
   // Agents, Governance, Multi-Agent Coordination, Ask & Act, Autopilot
@@ -3635,14 +3959,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Agent Governance'],
     summary: 'List pending or decided proposals queued for /today',
     params: [qParam('status'), qParam('limit', { type: 'integer' })],
-    response: 'AgentProposalEnvelope',
+    response: 'AgentProposalsListResponse',
   });
   route('post', '/v1/agent-proposals', {
     tags: ['Agent Governance'],
     summary: 'Queue a human-approval proposal into /today',
     body: 'QueueAgentProposalRequest',
     status: '201',
-    response: 'AgentProposalEnvelope',
+    response: 'AgentProposalCreateResponse',
     errors: ['403', '422'],
   });
   route('post', '/v1/agent-proposals/{id}/decide', {
@@ -3650,8 +3974,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Approve or decline a queued agent proposal with audit reason and optional edited reply text',
     body: 'DecideAgentProposalRequest',
     responses: {
-      ...jsonResponse('200', 'Decision applied', 'AgentProposalEnvelope'),
-      ...jsonResponse('202', 'Pending Action Ledger approval', 'AgentProposalEnvelope'),
+      ...jsonResponse('200', 'Decision applied', 'AgentProposalDecideResponse'),
+      ...jsonResponse('202', 'Pending Action Ledger approval', 'AgentProposalDecideResponse'),
     },
     errors: ['403', '404', '422'],
   });
@@ -4187,7 +4511,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/inbox/bootstrap', {
     tags: ['Inbox & Sequences'],
     summary: 'Fetch cursor-paginated inbox threads (with next_cursor), email templates, cadences, mailboxes, people, deals, and sequence templates in one request',
-    response: 'InboxEnvelope',
+    response: 'InboxBootstrapResponse',
   });
   route('get', '/v1/catalog/bootstrap', {
     tags: ['Revenue & CPQ'],
@@ -4310,7 +4634,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Upsert clipped record; a match keeps its stored names',
     body: 'ClipperUpsertRequest',
     status: '201',
-    response: 'RecordEnvelope',
+    response: 'ClipperUpsertResponse',
     errors: ['422'],
   });
 
@@ -4482,7 +4806,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       title: 'Archway CRM API',
       version: '2.7.0',
       summary:
-        'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS (98 tables) and Action Ledger approvals.',
+        'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS (102 tables across 36 migrations) and Action Ledger approvals.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers:

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { after, before, describe, it } from 'node:test';
-import { applyCrmMigrations, createCrmPool, CrmRepository } from '@archwayai/crm-db';
+import { applyCrmMigrations, createCrmPool, CrmRepository, withOrgWriteQuery } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
 import {
   createCrmApp,
@@ -425,6 +425,7 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
       line_items: [{ name: 'Pallet', quantity: 3, unit_price_cents: 50_000 }],
     });
     assert.equal(quote.status, 201);
+    await withOrgWriteQuery(appPool, ORG, `UPDATE public.crm_quotes SET status = 'sent' WHERE id = $1`, [quote.json.quote.id]);
     const qPortal = await api('POST', '/v1/portals/tokens', {
       kind: 'quote_room',
       target_object_slug: 'quote',

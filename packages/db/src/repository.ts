@@ -3497,7 +3497,7 @@ export class CrmRepository {
           input.currency,
           input.recipient_email ?? null,
           input.expires_at ?? null,
-          input.sync_to_deal ?? true,
+          input.sync_to_deal === true,
         ],
       );
       const quote = qRes.rows[0]!;
@@ -3541,7 +3541,7 @@ export class CrmRepository {
               )
             ).rows;
 
-      if (input.sync_to_deal ?? true) {
+      if (input.sync_to_deal === true) {
         await client.query(
           `UPDATE public.crm_deals SET amount_cents = $2, currency = $3, updated_at = now() WHERE id = $1`,
           [deal.id, totalCents, input.currency],
