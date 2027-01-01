@@ -365,10 +365,10 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(classifyBody.classification.extractedSignals.netTermsDays, 45);
     assert.equal(classifyBody.aiMeta.provider, 'deterministic');
 
-    // /healthz returns version 2.5.0 and AI provider readiness
+    // /healthz returns version 2.7.0 and AI provider readiness
     const healthRes = await app.fetch(new Request('http://local/healthz'));
     const healthBody = await healthRes.json();
-    assert.equal(healthBody.version, '2.5.0');
+    assert.equal(healthBody.version, '2.7.0');
     assert.equal(healthBody.ai.provider, 'deterministic');
 
     // Public A2A Agent Card and llms.txt discovery endpoints honor x-forwarded-proto
