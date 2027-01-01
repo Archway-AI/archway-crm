@@ -1,5 +1,9 @@
 import type { Pool, PoolClient } from 'pg';
-import { normalizeEmail } from '@archwayai/crm-contracts';
+import {
+  extractAllEmails,
+  isRecognizedEmailColumn,
+  normalizeEmail,
+} from '@archwayai/crm-contracts';
 import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
@@ -34,27 +38,8 @@ export interface EmailSuppressionCheckResult {
 
 function collectNormalizedEmailsFromUnknown(val: unknown, out: Set<string>): void {
   if (!val) return;
-  if (typeof val === 'string') {
-    const norm = normalizeEmail(val);
-    if (norm) out.add(norm);
-    return;
-  }
-  if (Array.isArray(val)) {
-    for (const item of val) {
-      if (typeof item === 'string') {
-        const norm = normalizeEmail(item);
-        if (norm) out.add(norm);
-      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
-        const rec = item as Record<string, unknown>;
-        for (const key of ['email', 'email_norm', 'email_address', 'value']) {
-          if (typeof rec[key] === 'string') {
-            const norm = normalizeEmail(rec[key]);
-            if (norm) out.add(norm);
-            break;
-          }
-        }
-      }
-    }
+  for (const email of extractAllEmails(val)) {
+    out.add(email);
   }
 }
 
@@ -65,13 +50,23 @@ export function extractPersonEmailIdentities(input: {
   custom_fields?: unknown;
   extraEmails?: readonly unknown[];
 }): { primaryEmail: string | null; secondaryEmails: string[]; allEmails: string[] } {
-  const primaryEmail = normalizeEmail(input.primary_email_norm ?? input.email);
+  const primaryCandidates = extractAllEmails(input.primary_email_norm ?? input.email);
+  const primaryEmail = primaryCandidates[0] ?? null;
   const collected = new Set<string>();
-  if (primaryEmail) collected.add(primaryEmail);
+  for (const email of primaryCandidates) collected.add(email);
   collectNormalizedEmailsFromUnknown(input.emails_json, collected);
   if (input.custom_fields && typeof input.custom_fields === 'object' && !Array.isArray(input.custom_fields)) {
     const cf = input.custom_fields as Record<string, unknown>;
     collectNormalizedEmailsFromUnknown(cf.secondary_emails, collected);
+    // Scan legacy/additional email custom-field keys (e.g. HubSpot `additional_email_addresses`,
+    // `work_email`, `personal_email`, `secondary_email`, `other_email`, `emails`) so legacy rows
+    // whose extra addresses were stored in custom_fields achieve full suppression parity.
+    for (const [key, value] of Object.entries(cf)) {
+      if (key === 'secondary_emails') continue;
+      if (isRecognizedEmailColumn(key)) {
+        collectNormalizedEmailsFromUnknown(value, collected);
+      }
+    }
   }
   if (input.extraEmails) {
     for (const extra of input.extraEmails) {
@@ -82,6 +77,8 @@ export function extractPersonEmailIdentities(input: {
   const allEmails = primaryEmail ? [primaryEmail, ...secondaryEmails] : secondaryEmails;
   return { primaryEmail, secondaryEmails, allEmails };
 }
+
+export const extractContactEmailIdentities = extractPersonEmailIdentities;
 
 export interface ContactEmailIdentitySyncEntry {
   personId: string;

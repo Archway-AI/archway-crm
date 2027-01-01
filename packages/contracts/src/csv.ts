@@ -1,5 +1,7 @@
 import {
+  extractContactEmailIdentitiesFromRow,
   isConsentImportColumn,
+  isRecognizedEmailColumn,
   resolveConsentEntries,
 } from './importers.js';
 import {
@@ -393,6 +395,7 @@ const STANDARD_OBJECT_COLUMNS: Record<string, ReadonlySet<string>> = {
     'email',
     'primary_email',
     'primary_email_norm',
+    'emails_json',
     'title',
     'company_id',
     'owner_id',
@@ -530,6 +533,7 @@ export function parseCsvRecords(
     const customFields: Record<string, unknown> = {};
     const rawEntries: ParsedCsvCellEntry[] = [];
     const rawConsentEntries: Array<readonly [string, unknown]> = [];
+    const personEmailEntries: Array<{ normalizedHeader: string; targetField: string; value: string }> = [];
     const rowErrors: Array<{ code?: string; column: string; value: string; message: string }> = [];
 
     // Pre-pass: resolve explicit currency cell first so monetary cells validate & scale with exact currency precision.
@@ -586,6 +590,17 @@ export function parseCsvRecords(
       if (!isRawImport && objectSlug === 'person' && (isConsentImportColumn(rawHeader) || targetField === 'consent_state')) {
         if (rawCell !== '') {
           rawConsentEntries.push([isConsentImportColumn(rawHeader) ? rawHeader : 'consent_state', rawCell]);
+        }
+        continue;
+      }
+
+      if (
+        !isRawImport &&
+        objectSlug === 'person' &&
+        (isRecognizedEmailColumn(rawHeader) || targetField === 'primary_email_norm' || targetField === 'emails_json')
+      ) {
+        if (rawCell !== '') {
+          personEmailEntries.push({ normalizedHeader: rawHeader, targetField, value: rawCell });
         }
         continue;
       }
@@ -679,6 +694,22 @@ export function parseCsvRecords(
     if (!isRawImport && !explicitRowCurrency && !currencyInvalid && inferredRowCurrency) {
       if (!standardCols || standardCols.has('currency')) {
         rec.currency = inferredRowCurrency;
+      }
+    }
+
+    if (!isRawImport && objectSlug === 'person' && personEmailEntries.length > 0) {
+      const identities = extractContactEmailIdentitiesFromRow({}, personEmailEntries);
+      if (identities.primaryEmail) {
+        rec.primary_email_norm = identities.primaryEmail;
+        if (identities.secondaryEmails.length > 0) {
+          rec.emails_json = identities.allEmails;
+          customFields.secondary_emails = identities.secondaryEmails;
+        }
+      } else {
+        const rawPrimary = personEmailEntries.find((e) => e.targetField === 'primary_email_norm') ?? personEmailEntries[0];
+        if (rawPrimary?.value) {
+          rec.primary_email_norm = rawPrimary.value;
+        }
       }
     }
 

@@ -6,6 +6,7 @@ import {
   collectFilterFields,
   getObjectRule,
   matchesRowScope,
+  minorUnitsToMajorString,
   parseNaturalLanguageFilter,
   RbacDeniedError,
   slugSchema,
@@ -377,42 +378,39 @@ function isMinorUnitHeader(label: string): boolean {
     .endsWith('_cents');
 }
 
-function formatExactIntegerCents(raw: bigint, minorUnit: boolean): string {
+function formatExactIntegerMinorUnits(raw: bigint, minorUnit: boolean, currency?: string | null): string {
   if (minorUnit) return raw.toString();
-  const neg = raw < 0n;
-  const abs = neg ? -raw : raw;
-  const whole = abs / 100n;
-  const frac = (abs % 100n).toString().padStart(2, '0');
-  return `${neg ? '-' : ''}${whole.toString()}.${frac}`;
+  return minorUnitsToMajorString(raw, currency);
 }
 
 export function formatExportCellValue(
   value: unknown,
   col: ExportColumnSpec,
   dateOnlyFields?: ReadonlySet<string>,
+  currency?: string | null,
 ): string {
   if (value === null || value === undefined || value === '') return '';
   if (col.money) {
     const minorUnit = isMinorUnitHeader(col.label);
     if (typeof value === 'bigint') {
-      return formatExactIntegerCents(value, minorUnit);
+      return formatExactIntegerMinorUnits(value, minorUnit, currency);
     }
     if (typeof value === 'string') {
       const trimmed = value.trim();
       // Preserve arbitrary-precision Postgres bigint integer strings verbatim without IEEE-754 Number precision loss.
       if (/^-?\d+$/.test(trimmed)) {
-        return formatExactIntegerCents(BigInt(trimmed), minorUnit);
+        return formatExactIntegerMinorUnits(BigInt(trimmed), minorUnit, currency);
       }
     }
     const cents = Number(value);
     if (Number.isFinite(cents)) {
       // Columns whose header ends in `_cents` must emit exact integer minor units so
-      // re-importing the exported CSV reconciles to the exact cent with zero 100x loss.
-      // Spreadsheet-friendly display headers (e.g. `amount`, `customer_arr`, `ACV`) emit major units.
+      // re-importing the exported CSV reconciles to the exact minor unit with zero scaling loss.
+      // Spreadsheet-friendly display headers (e.g. `amount`, `customer_arr`, `ACV`) emit currency-aware major units.
       if (minorUnit) {
         return String(Math.trunc(cents));
       }
-      return (cents / 100).toFixed(2);
+      return minorUnitsToMajorString(cents, currency);
     }
   }
   const isDateOnly = col.fieldSlug === 'close_date' || (dateOnlyFields?.has(col.fieldSlug) ?? false);
@@ -632,10 +630,16 @@ export function registerCsvExportRoutes(
           const batchLines: string[] = [];
           for (const rawRow of pageSlice) {
             const maskedRow = applyReadFieldMask(rawRow, policy, slug);
+            const rowCurrency =
+              typeof maskedRow.currency === 'string' && maskedRow.currency.trim()
+                ? maskedRow.currency.trim()
+                : typeof rawRow.currency === 'string' && rawRow.currency.trim()
+                  ? rawRow.currency.trim()
+                  : undefined;
             const line = visibleColumns
               .map((col) =>
                 quoteExportCsvCell(
-                  formatExportCellValue(readRowExportValue(slug, maskedRow, col), col, dateOnlyFields),
+                  formatExportCellValue(readRowExportValue(slug, maskedRow, col), col, dateOnlyFields, rowCurrency),
                 ),
               )
               .join(',');

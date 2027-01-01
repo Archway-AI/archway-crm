@@ -29,6 +29,7 @@ export interface MigrationParseConflict {
   reason:
     | 'invalid_currency'
     | 'currency_conflict'
+    | 'CURRENCY_CHANGE_REQUIRES_AMOUNT'
     | 'invalid_amount'
     | 'unmapped_stage'
     | 'ambiguous_stage'
@@ -81,6 +82,13 @@ export interface ParseIncumbentOptions {
   numberFormat?: MigrationNumberFormat;
   stageMap?: Readonly<Record<string, string>>;
   confirmAmbiguousMatches?: boolean;
+  /**
+   * When true (used by CrmPhase4Repository.executeIncumbentMigration), amounts without an explicit
+   * currency that fail only precision/ambiguity under the default 2-decimal assumption (e.g.
+   * `1.250` on an existing KWD deal) are deferred to the DB reconciliation stage so the persisted
+   * record currency can be resolved before scaling or quarantining.
+   */
+  deferUnqualifiedMoneyPrecision?: boolean;
 }
 
 const SHA256_K = [
@@ -893,37 +901,202 @@ function extractFirstDomain(raw: unknown): string | undefined {
   return extractAllDomains(raw)[0];
 }
 
-function extractAllEmails(raw: unknown): string[] {
-  if (typeof raw !== 'string') return [];
+export const PRIMARY_EMAIL_COLUMN_KEYS = [
+  'primary_email_norm',
+  'email',
+  'primary_email',
+  'primary_email_address',
+  'email_address',
+  'work_email',
+  'work_email_address',
+  'business_email',
+  'business_email_address',
+  'email_1',
+  'email1',
+] as const;
+
+export const SECONDARY_EMAIL_COLUMN_KEYS = [
+  'personal_email',
+  'personal_email_address',
+  'secondary_email',
+  'secondary_email_address',
+  'secondary_emails',
+  'other_email',
+  'other_email_address',
+  'additional_email_addresses',
+  'additional_email_address',
+  'additional_emails',
+  'additional_email',
+  'alternate_email',
+  'alternate_emails',
+  'email_addresses',
+  'emails',
+  'email_2',
+  'email2',
+  'email_3',
+  'email3',
+  'email_4',
+  'email4',
+] as const;
+
+export const ALL_RECOGNIZED_EMAIL_COLUMN_KEYS = [
+  ...PRIMARY_EMAIL_COLUMN_KEYS,
+  ...SECONDARY_EMAIL_COLUMN_KEYS,
+] as const;
+
+const RECOGNIZED_EMAIL_COLUMN_SET = new Set<string>(ALL_RECOGNIZED_EMAIL_COLUMN_KEYS);
+const NUMBERED_EMAIL_COLUMN_RE =
+  /^(?:email|work_email|business_email|personal_email|secondary_email|other_email|additional_email|alternate_email)(?:_address(?:es)?)?_?\d+$/;
+
+export function isRecognizedEmailColumn(normalizedHeader: string): boolean {
+  return RECOGNIZED_EMAIL_COLUMN_SET.has(normalizedHeader) || NUMBERED_EMAIL_COLUMN_RE.test(normalizedHeader);
+}
+
+/**
+ * Extracts and normalizes all email addresses from a string, array, or structured email object.
+ * Supports semicolon, comma, pipe, and newline delimited lists, JSON arrays, and angle-bracket display names.
+ */
+export function extractAllEmails(raw: unknown): string[] {
+  if (raw === undefined || raw === null) return [];
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const chunk of unwrapMultiValueRaw(raw)) {
-    for (const segment of chunk.split(/[;,|]+/)) {
-      const trimmed = segment.trim();
-      if (!trimmed) continue;
-      const angle = trimmed.match(/<\s*([^>\s]+@[^>\s]+)\s*>/);
-      const candidate = angle ? angle[1] : trimmed;
-      const norm = normalizeEmail(candidate);
-      if (norm) {
-        if (!seen.has(norm)) {
-          seen.add(norm);
-          out.push(norm);
-        }
-        continue;
-      }
-      const inline = trimmed.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi);
-      if (inline) {
-        for (const match of inline) {
-          const inlineNorm = normalizeEmail(match);
-          if (inlineNorm && !seen.has(inlineNorm)) {
-            seen.add(inlineNorm);
-            out.push(inlineNorm);
+  const add = (candidate: unknown) => {
+    const norm = normalizeEmail(candidate);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  };
+  const visitString = (str: string) => {
+    for (const chunk of unwrapMultiValueRaw(str)) {
+      for (const segment of chunk.split(/[;,|\r\n]+/)) {
+        const trimmed = segment.trim();
+        if (!trimmed) continue;
+        const angle = trimmed.match(/<\s*([^>\s]+@[^>\s]+)\s*>/);
+        const candidate = angle ? angle[1] : trimmed;
+        const norm = normalizeEmail(candidate);
+        if (norm) {
+          if (!seen.has(norm)) {
+            seen.add(norm);
+            out.push(norm);
           }
+          continue;
+        }
+        const inline = trimmed.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi);
+        if (inline) {
+          for (const match of inline) add(match);
         }
       }
     }
-  }
+  };
+  const visit = (val: unknown) => {
+    if (typeof val === 'string') {
+      visitString(val);
+    } else if (Array.isArray(val)) {
+      for (const item of val) visit(item);
+    } else if (val && typeof val === 'object') {
+      const rec = val as Record<string, unknown>;
+      for (const key of ['email', 'email_norm', 'email_address', 'value']) {
+        if (rec[key] !== undefined && rec[key] !== null) {
+          visit(rec[key]);
+          break;
+        }
+      }
+    }
+  };
+  visit(raw);
   return out;
+}
+
+export interface ContactEmailIdentitiesResult {
+  primaryEmail: string | null;
+  secondaryEmails: string[];
+  allEmails: string[];
+}
+
+/**
+ * Canonical multi-column email identity extractor shared across incumbent CRM migrations,
+ * generic CSV imports, and suppression identity lookups.
+ *
+ * Scans EVERY recognized primary and secondary email column in deterministic precedence order
+ * (`Email` / `Primary Email` / `Email Address` > `Work Email` / `Business Email` > `Email 1` >
+ * `Personal Email` / `Secondary Email` / `Other Email` / `Additional email addresses` / `Emails` / `Email 2..N`),
+ * deduplicates and lowercases all addresses, and returns `{ primaryEmail, secondaryEmails, allEmails }`.
+ */
+export function extractContactEmailIdentitiesFromRow(
+  row: Record<string, unknown>,
+  rawEntries?: ReadonlyArray<{ normalizedHeader: string; targetField?: string; value: unknown }>,
+): ContactEmailIdentitiesResult {
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const pushFrom = (val: unknown) => {
+    for (const email of extractAllEmails(val)) {
+      if (!seen.has(email)) {
+        seen.add(email);
+        ordered.push(email);
+      }
+    }
+  };
+
+  // Group rawEntries by normalizedHeader so duplicate headers (e.g. two Email columns) are both preserved.
+  const rawByHeader = new Map<string, unknown[]>();
+  const explicitPrimaryTargets: unknown[] = [];
+  const explicitSecondaryTargets: unknown[] = [];
+  if (rawEntries) {
+    for (const entry of rawEntries) {
+      const list = rawByHeader.get(entry.normalizedHeader) ?? [];
+      list.push(entry.value);
+      rawByHeader.set(entry.normalizedHeader, list);
+      if (entry.targetField === 'primary_email_norm' && !isRecognizedEmailColumn(entry.normalizedHeader)) {
+        explicitPrimaryTargets.push(entry.value);
+      } else if (entry.targetField === 'emails_json' && !isRecognizedEmailColumn(entry.normalizedHeader)) {
+        explicitSecondaryTargets.push(entry.value);
+      }
+    }
+  }
+
+  for (const key of PRIMARY_EMAIL_COLUMN_KEYS) {
+    const rawVals = rawByHeader.get(key);
+    if (rawVals) {
+      for (const v of rawVals) pushFrom(v);
+    }
+    if (Object.hasOwn(row, key)) pushFrom(row[key]);
+  }
+  for (const v of explicitPrimaryTargets) pushFrom(v);
+
+  for (const key of SECONDARY_EMAIL_COLUMN_KEYS) {
+    const rawVals = rawByHeader.get(key);
+    if (rawVals) {
+      for (const v of rawVals) pushFrom(v);
+    }
+    if (Object.hasOwn(row, key)) pushFrom(row[key]);
+  }
+  for (const v of explicitSecondaryTargets) pushFrom(v);
+
+  // Catch any numbered email column beyond static keys (e.g. email_5, additional_email_2)
+  if (rawEntries) {
+    for (const entry of rawEntries) {
+      if (
+        !RECOGNIZED_EMAIL_COLUMN_SET.has(entry.normalizedHeader) &&
+        NUMBERED_EMAIL_COLUMN_RE.test(entry.normalizedHeader)
+      ) {
+        pushFrom(entry.value);
+      }
+    }
+  }
+  for (const [key, value] of Object.entries(row)) {
+    if (!RECOGNIZED_EMAIL_COLUMN_SET.has(key) && NUMBERED_EMAIL_COLUMN_RE.test(key)) {
+      pushFrom(value);
+    }
+  }
+
+  const primaryEmail = ordered[0] ?? null;
+  const secondaryEmails = ordered.slice(1);
+  return {
+    primaryEmail,
+    secondaryEmails,
+    allEmails: ordered,
+  };
 }
 
 function extractFirstEmail(raw: unknown): string | undefined {
@@ -1079,6 +1252,25 @@ export function parseIncumbentCrmExport(
         | { reason: 'currency_conflict' | 'invalid_amount'; message: string; amount?: string; ccy?: string }
         | undefined;
       let inferredCompanyCurrency: string | undefined;
+      let rawArrText: string | undefined;
+      let arrIsMinorUnits = false;
+      let rawAnnualRevenueText: string | undefined;
+      let rawEstimatedArrText: string | undefined;
+      let arrDeferredError: { reason: 'currency_conflict' | 'invalid_amount'; message: string; amount: string } | undefined;
+      let annualRevDeferredError: { reason: 'currency_conflict' | 'invalid_amount'; message: string; amount: string } | undefined;
+      let estArrDeferredError: { reason: 'currency_conflict' | 'invalid_amount'; message: string; amount: string } | undefined;
+
+      const canDeferMoneyPrecision = (
+        parsedMoney: ReturnType<typeof parseCanonicalMoney>,
+        alreadyMinor: boolean,
+      ): boolean =>
+        Boolean(
+          opts.deferUnqualifiedMoneyPrecision &&
+            !currency &&
+            !alreadyMinor &&
+            (parsedMoney.errorCode === 'AMBIGUOUS_NUMBER_FORMAT' ||
+              parsedMoney.errorCode === 'EXCESS_FRACTIONAL_DIGITS'),
+        );
 
       const adoptCompanyCurrency = (inferred: string | undefined, rawText: string) => {
         if (currency || !inferred) return;
@@ -1097,6 +1289,7 @@ export function parseIncumbentCrmExport(
       // Prospect annual revenue stays on company financial profile (custom_fields.annual_revenue_cents), never arr_cents
       const annualRevPresent = firstPresentValue(r, ['annualrevenue', 'annual_revenue', 'estimated_annual_revenue']);
       if (annualRevPresent) {
+        rawAnnualRevenueText = String(annualRevPresent.value).trim();
         const annualParsed = parseCanonicalMoney({
           rawAmount: annualRevPresent.value,
           rawCurrency: currency,
@@ -1104,13 +1297,17 @@ export function parseIncumbentCrmExport(
         });
         if (!annualParsed.ok) {
           const msg = `${source}: company "${companyLabel}" (${annualRevPresent.key}): ${annualParsed.error ?? annualParsed.warning ?? 'invalid monetary value'}`;
-          warnings.push(msg);
-          moneyRejected = {
-            reason: annualParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
-            message: msg,
-            amount: String(annualRevPresent.value),
-            ccy: currency ?? annualParsed.detectedCurrency,
-          };
+          if (canDeferMoneyPrecision(annualParsed, false)) {
+            annualRevDeferredError = { reason: 'invalid_amount', message: msg, amount: rawAnnualRevenueText };
+          } else {
+            warnings.push(msg);
+            moneyRejected = {
+              reason: annualParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+              message: msg,
+              amount: String(annualRevPresent.value),
+              ccy: currency ?? annualParsed.detectedCurrency,
+            };
+          }
         } else {
           if (annualParsed.warning) {
             warnings.push(`${source}: company "${companyLabel}" (${annualRevPresent.key}): ${annualParsed.warning}`);
@@ -1124,6 +1321,7 @@ export function parseIncumbentCrmExport(
 
       const estArrPresent = firstPresentValue(r, ['estimated_arr', 'estimated_arr_usd']);
       if (!moneyRejected && estArrPresent) {
+        rawEstimatedArrText = String(estArrPresent.value).trim();
         const estParsed = parseCanonicalMoney({
           rawAmount: estArrPresent.value,
           rawCurrency: currency,
@@ -1131,13 +1329,17 @@ export function parseIncumbentCrmExport(
         });
         if (!estParsed.ok) {
           const msg = `${source}: company "${companyLabel}" (${estArrPresent.key}): ${estParsed.error ?? estParsed.warning ?? 'invalid monetary value'}`;
-          warnings.push(msg);
-          moneyRejected = {
-            reason: estParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
-            message: msg,
-            amount: String(estArrPresent.value),
-            ccy: currency ?? estParsed.detectedCurrency,
-          };
+          if (canDeferMoneyPrecision(estParsed, false)) {
+            estArrDeferredError = { reason: 'invalid_amount', message: msg, amount: rawEstimatedArrText };
+          } else {
+            warnings.push(msg);
+            moneyRejected = {
+              reason: estParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+              message: msg,
+              amount: String(estArrPresent.value),
+              ccy: currency ?? estParsed.detectedCurrency,
+            };
+          }
         } else {
           if (estParsed.warning) {
             warnings.push(`${source}: company "${companyLabel}" (${estArrPresent.key}): ${estParsed.warning}`);
@@ -1153,21 +1355,27 @@ export function parseIncumbentCrmExport(
       let arrCents: number | undefined;
       const arrPresent = firstPresentValue(r, ['arr_cents', 'customer_arr', 'contracted_arr', 'arr']);
       if (!moneyRejected && arrPresent) {
+        rawArrText = String(arrPresent.value).trim();
+        arrIsMinorUnits = arrPresent.key === 'arr_cents';
         const arrParsed = parseCanonicalMoney({
           rawAmount: arrPresent.value,
           rawCurrency: currency,
           numberFormat,
-          alreadyMinorUnits: arrPresent.key === 'arr_cents',
+          alreadyMinorUnits: arrIsMinorUnits,
         });
         if (!arrParsed.ok) {
           const msg = `${source}: company "${companyLabel}" (${arrPresent.key}): ${arrParsed.error ?? arrParsed.warning ?? 'invalid monetary value'}`;
-          warnings.push(msg);
-          moneyRejected = {
-            reason: arrParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
-            message: msg,
-            amount: String(arrPresent.value),
-            ccy: currency ?? arrParsed.detectedCurrency,
-          };
+          if (canDeferMoneyPrecision(arrParsed, arrIsMinorUnits)) {
+            arrDeferredError = { reason: 'invalid_amount', message: msg, amount: rawArrText };
+          } else {
+            warnings.push(msg);
+            moneyRejected = {
+              reason: arrParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+              message: msg,
+              amount: String(arrPresent.value),
+              ccy: currency ?? arrParsed.detectedCurrency,
+            };
+          }
         } else {
           if (arrParsed.warning) {
             warnings.push(`${source}: company "${companyLabel}" (${arrPresent.key}): ${arrParsed.warning}`);
@@ -1202,6 +1410,7 @@ export function parseIncumbentCrmExport(
       if (!currency) {
         currency = inferredCompanyCurrency;
       }
+      const companyCurrencyExplicit = currency !== undefined;
 
       const industry = firstNonEmpty(r, ['industry', 'categories', 'category', 'sector']) || undefined;
       const stageRaw = firstNonEmpty(r, ['lifecycle_stage', 'type', 'status', 'customer_status']);
@@ -1211,7 +1420,7 @@ export function parseIncumbentCrmExport(
       if (name) presentFields.push('name');
       if (domain) presentFields.push('domain_norm');
       if (industry) presentFields.push('industry');
-      if (arrCents !== undefined) presentFields.push('arr_cents');
+      if (arrCents !== undefined || arrDeferredError) presentFields.push('arr_cents');
       if (currency) presentFields.push('currency');
       if (lifecycleStage) presentFields.push('lifecycle_stage');
 
@@ -1221,6 +1430,13 @@ export function parseIncumbentCrmExport(
         industry,
         arr_cents: arrCents,
         currency,
+        currency_explicit: companyCurrencyExplicit,
+        ...(rawArrText !== undefined ? { raw_arr_text: rawArrText, arr_is_minor_units: arrIsMinorUnits } : {}),
+        ...(rawAnnualRevenueText !== undefined ? { raw_annual_revenue_text: rawAnnualRevenueText } : {}),
+        ...(rawEstimatedArrText !== undefined ? { raw_estimated_arr_text: rawEstimatedArrText } : {}),
+        ...(arrDeferredError ? { arr_deferred_error: arrDeferredError } : {}),
+        ...(annualRevDeferredError ? { annual_revenue_deferred_error: annualRevDeferredError } : {}),
+        ...(estArrDeferredError ? { estimated_arr_deferred_error: estArrDeferredError } : {}),
         lifecycle_stage: lifecycleStage,
         present_fields: presentFields,
         external_refs: extId ? { [`${source}_id`]: extId } : {},
@@ -1242,7 +1458,7 @@ export function parseIncumbentCrmExport(
       'hubspot_contact_id', 'salesforce_contact_id', 'contact_record_id', 'object_record_id', 'external_id', 'external_id__c',
     ] as const;
     const knownKeys = new Set<string>([
-      'email', 'work_email', 'work_email_address', 'primary_email', 'primary_email_address', 'email_address', 'email_addresses', 'emails',
+      ...ALL_RECOGNIZED_EMAIL_COLUMN_KEYS,
       'firstname', 'first_name', 'lastname', 'last_name', 'full_name', 'name', 'person_name',
       'title', 'job_title', 'role', 'headline',
       'company_domain', 'company_domains', 'associated_company_domain', 'primary_company_domain', 'company_website', 'website',
@@ -1261,13 +1477,10 @@ export function parseIncumbentCrmExport(
     for (let rowIdx = 0; rowIdx < parsed.rows.length; rowIdx++) {
       const r = parsed.rows[rowIdx]!;
       const rawEntries = parsed.rawRows[rowIdx] ?? [];
-      const allEmails = extractAllEmails(
-        firstNonEmpty(r, [
-          'email', 'work_email', 'work_email_address', 'primary_email', 'primary_email_address', 'email_address', 'email_addresses', 'emails',
-        ]),
-      );
-      const email = allEmails[0];
-      const secondaryEmails = allEmails.slice(1);
+      const identities = extractContactEmailIdentitiesFromRow(r, rawEntries);
+      const email = identities.primaryEmail ?? undefined;
+      const secondaryEmails = identities.secondaryEmails;
+      const allEmails = identities.allEmails;
       const extId = firstNonEmpty(r, personExtIdKeys);
       if (!email && !extId) {
         warnings.push(`${source}: skipped contact row without email`);
@@ -1332,7 +1545,9 @@ export function parseIncumbentCrmExport(
 
       const customFields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(r)) {
-        if (!knownKeys.has(k) && !isConsentImportColumn(k) && v !== undefined && v !== '') customFields[k] = v;
+        if (!knownKeys.has(k) && !isConsentImportColumn(k) && !isRecognizedEmailColumn(k) && v !== undefined && v !== '') {
+          customFields[k] = v;
+        }
       }
       if (secondaryEmails.length > 0) {
         customFields.secondary_emails = secondaryEmails;
@@ -1343,6 +1558,7 @@ export function parseIncumbentCrmExport(
 
       const presentFields: string[] = [];
       if (email) presentFields.push('primary_email_norm');
+      if (allEmails.length > 0) presentFields.push('emails_json');
       if (firstName) presentFields.push('first_name');
       if (lastName) presentFields.push('last_name');
       if (title) presentFields.push('title');
@@ -1355,6 +1571,7 @@ export function parseIncumbentCrmExport(
         first_name: firstName || undefined,
         last_name: lastName || undefined,
         primary_email_norm: email,
+        ...(allEmails.length > 0 ? { emails_json: allEmails } : {}),
         title,
         company_domain: companyDomain,
         company_name: companyName,
@@ -1489,26 +1706,48 @@ export function parseIncumbentCrmExport(
       }
 
       let amountCents: number | undefined;
+      let rawAmountText: string | undefined;
+      let amountIsMinorUnits = false;
+      let amountDeferredError:
+        | { reason: 'currency_conflict' | 'invalid_amount'; message: string; rawAmount: string }
+        | undefined;
       let invalidAmountConflict:
         | { reason: 'currency_conflict' | 'invalid_amount'; message: string; rawAmount: string; detectedCcy?: string }
         | undefined;
       const amountPresent = firstPresentValue(r, ['amount_cents', 'amount', 'deal_value', 'value', 'estimated_value', 'deal_amount']);
       if (amountPresent) {
+        rawAmountText = String(amountPresent.value).trim();
+        amountIsMinorUnits = amountPresent.key === 'amount_cents';
         const amountParsed = parseCanonicalMoney({
           rawAmount: amountPresent.value,
           rawCurrency: invalidCurrency ? undefined : currency,
           numberFormat,
-          alreadyMinorUnits: amountPresent.key === 'amount_cents',
+          alreadyMinorUnits: amountIsMinorUnits,
         });
         if (!amountParsed.ok) {
           const msg = `${source}: deal "${title}" (${amountPresent.key}): ${amountParsed.error ?? amountParsed.warning ?? 'invalid monetary value'}`;
-          warnings.push(msg);
-          invalidAmountConflict = {
-            reason: amountParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
-            message: msg,
-            rawAmount: String(amountPresent.value),
-            detectedCcy: amountParsed.detectedCurrency,
-          };
+          if (
+            opts.deferUnqualifiedMoneyPrecision &&
+            !currency &&
+            !invalidCurrency &&
+            !amountIsMinorUnits &&
+            (amountParsed.errorCode === 'AMBIGUOUS_NUMBER_FORMAT' ||
+              amountParsed.errorCode === 'EXCESS_FRACTIONAL_DIGITS')
+          ) {
+            amountDeferredError = {
+              reason: 'invalid_amount',
+              message: msg,
+              rawAmount: rawAmountText,
+            };
+          } else {
+            warnings.push(msg);
+            invalidAmountConflict = {
+              reason: amountParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+              message: msg,
+              rawAmount: String(amountPresent.value),
+              detectedCcy: amountParsed.detectedCurrency,
+            };
+          }
         } else {
           if (amountParsed.warning) {
             warnings.push(`${source}: deal "${title}" (${amountPresent.key}): ${amountParsed.warning}`);
@@ -1521,6 +1760,7 @@ export function parseIncumbentCrmExport(
           }
         }
       }
+      const dealCurrencyExplicit = currency !== undefined;
 
       const probabilityBps = parseProbabilityBps(r, source, title, warnings);
 
@@ -1615,7 +1855,7 @@ export function parseIncumbentCrmExport(
       const presentFields: string[] = ['title'];
       if (explicitCsvPipeline) presentFields.push('pipeline_slug');
       if (stageSlug !== undefined || stageWarningDeferred) presentFields.push('stage_slug', 'status');
-      if (amountCents !== undefined) presentFields.push('amount_cents');
+      if (amountCents !== undefined || amountDeferredError) presentFields.push('amount_cents');
       if (currency !== undefined) presentFields.push('currency');
       if (probabilityBps !== undefined) presentFields.push('probability_bps');
       if (closeDate !== undefined) presentFields.push('close_date');
@@ -1635,6 +1875,9 @@ export function parseIncumbentCrmExport(
         ...(stageWarningDeferred ? { stage_warning_deferred: true } : {}),
         amount_cents: amountCents,
         currency,
+        currency_explicit: dealCurrencyExplicit,
+        ...(rawAmountText !== undefined ? { raw_amount_text: rawAmountText, amount_is_minor_units: amountIsMinorUnits } : {}),
+        ...(amountDeferredError ? { amount_deferred_error: amountDeferredError } : {}),
         probability_bps: probabilityBps,
         close_date: closeDate,
         company_domain: companyDomain,

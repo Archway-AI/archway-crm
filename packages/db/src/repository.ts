@@ -24,7 +24,11 @@ import {
   type VisibilityContext,
 } from '@archwayai/crm-kernel-wasm';
 import { canonicalDefaultPipelineOrderSql } from './default-pipeline.js';
-import { extractExplicitDealProbability, resolveCanonicalDealStageTx } from './deal-stage.js';
+import {
+  deriveCanonicalForecastCategory,
+  extractExplicitDealProbability,
+  resolveCanonicalDealStageTx,
+} from './deal-stage.js';
 import { withOrgRead, withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import { UPCOMING_BOOKINGS_SQL } from './upcoming-bookings.js';
 import {
@@ -1703,6 +1707,7 @@ export class CrmRepository {
         stageInput: typeof data.stage_slug === 'string' ? data.stage_slug : null,
         explicitStatus,
         explicitProbabilityBps: explicitProb.value,
+        explicitForecastCategory: typeof data.forecast_category === 'string' ? data.forecast_category : null,
         hasExplicitProbability: explicitProb.hasExplicit,
         allowDefaultStageWhenOmitted: true,
       });
@@ -1715,6 +1720,7 @@ export class CrmRepository {
           stage_slug: resolvedStage.stageSlug,
           status: resolvedStage.status,
           probability_bps: resolvedStage.probabilityBps,
+          forecast_category: resolvedStage.forecastCategory,
           currency: validCurrency,
         },
         {
@@ -1728,8 +1734,8 @@ export class CrmRepository {
       );
       const res = await client.query<Record<string, unknown>>(
         `INSERT INTO public.crm_deals
-          (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, primary_person_id, owner_id, team_id, visibility_scope, store_id, custom_fields)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb)
+          (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, forecast_category, close_date, company_id, primary_person_id, owner_id, team_id, visibility_scope, store_id, custom_fields)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb)
          RETURNING *`,
         [
           ctx.orgId,
@@ -1740,6 +1746,7 @@ export class CrmRepository {
           exactCents(data.amount_cents ?? 0),
           validCurrency,
           resolvedStage.probabilityBps,
+          resolvedStage.forecastCategory,
           data.close_date ?? null,
           data.company_id ?? null,
           data.primary_person_id ?? null,
@@ -1864,6 +1871,10 @@ export class CrmRepository {
       const stageChanged =
         (patch.stage_slug !== undefined && patch.stage_slug !== existing.stage_slug) ||
         (patch.pipeline_slug !== undefined && patch.pipeline_slug !== existing.pipeline_slug);
+      const explicitPatchForecast =
+        typeof patch.forecast_category === 'string' && patch.forecast_category.trim()
+          ? patch.forecast_category.trim()
+          : null;
       if (stageChanged) {
         const explicitProb = extractExplicitDealProbability(patch);
         const explicitStatus =
@@ -1874,6 +1885,7 @@ export class CrmRepository {
           stageInput: String(merged.stage_slug),
           explicitStatus,
           explicitProbabilityBps: explicitProb.value,
+          explicitForecastCategory: explicitPatchForecast,
           hasExplicitProbability: explicitProb.hasExplicit,
           allowDefaultStageWhenOmitted: false,
         });
@@ -1881,12 +1893,25 @@ export class CrmRepository {
         merged.stage_slug = resolvedStage.stageSlug;
         merged.status = resolvedStage.status;
         merged.probability_bps = resolvedStage.probabilityBps;
-      } else if (patch.probability_bps !== undefined) {
-        const explicitProb = extractExplicitDealProbability(patch);
-        merged.probability_bps =
-          explicitProb.hasExplicit && explicitProb.value !== null
-            ? explicitProb.value
-            : existing.probability_bps;
+        merged.forecast_category = resolvedStage.forecastCategory;
+      } else {
+        if (patch.probability_bps !== undefined) {
+          const explicitProb = extractExplicitDealProbability(patch);
+          merged.probability_bps =
+            explicitProb.hasExplicit && explicitProb.value !== null
+              ? explicitProb.value
+              : existing.probability_bps;
+        }
+        const effectiveStatus: 'open' | 'won' | 'lost' =
+          merged.status === 'won' || merged.status === 'lost' ? merged.status : 'open';
+        const statusChanged = String(merged.status ?? '') !== String(existing.status ?? '');
+        const existingForecast =
+          typeof existing.forecast_category === 'string' ? existing.forecast_category : null;
+        merged.forecast_category = deriveCanonicalForecastCategory(
+          effectiveStatus,
+          Number(merged.probability_bps),
+          statusChanged ? explicitPatchForecast : (explicitPatchForecast ?? existingForecast),
+        );
       }
       const statusBecomingWon =
         String(merged.status ?? '') === 'won' && String(existing.status ?? '') !== 'won';
@@ -1909,6 +1934,7 @@ export class CrmRepository {
            amount_cents = $6,
            currency = $7,
            probability_bps = $8,
+           forecast_category = $18,
            close_date = $9,
            loss_reason_code = $10,
            company_id = $11,
@@ -1939,6 +1965,7 @@ export class CrmRepository {
           String(merged.visibility_scope ?? 'org'),
           stageChanged,
           hasCustomFieldsPatch ? JSON.stringify(nextCustomFields) : null,
+          String(merged.forecast_category),
         ],
       );
       const updated = res.rows[0]!;

@@ -1,6 +1,6 @@
 import {
   detectNormalizedHeaderCollisions,
-  getCurrencyMinorUnitExponent,
+  formatCanonicalMoney,
   isConsentImportColumn,
   normalizeDomain as normalizeCanonicalDomain,
   normalizeEmail as normalizeCanonicalEmail,
@@ -1429,15 +1429,9 @@ export function parseMigrationDryRunPlan(
 export function formatCurrencyTotals(totals: Record<string, number>): string[] {
   return Object.entries(totals)
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([currency, minorUnits]) => {
-      const exp = getCurrencyMinorUnitExponent(currency);
-      const major = minorUnits / 10 ** exp;
-      const formatted = major.toLocaleString('en-US', {
-        minimumFractionDigits: exp,
-        maximumFractionDigits: exp,
-      });
-      return `${currency} ${formatted}`;
-    });
+    .map(([currency, minorUnits]) =>
+      formatCanonicalMoney(minorUnits, currency, { symbol: false, includeCode: true }),
+    );
 }
 
 export function getSampleCsvForImport(

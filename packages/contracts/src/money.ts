@@ -722,3 +722,275 @@ export function parseMoneyCents(
 ): number | undefined {
   return parseMoneyCentsDetailed(raw, opts).cents;
 }
+
+const SYMBOL_CURRENCIES_WINANSI: Readonly<Record<string, string>> = {
+  USD: '$',
+  EUR: '€',
+  GBP: '£',
+  JPY: '¥',
+};
+
+const COMPACT_NUMBER_CACHE = new Map<string, Intl.NumberFormat>();
+
+function getCompactFormatter(currency: string | null, useSymbol: boolean): Intl.NumberFormat {
+  const key = `${useSymbol && currency ? currency : 'DEC'}`;
+  let fmt = COMPACT_NUMBER_CACHE.get(key);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat('en-US', {
+      ...(useSymbol && currency ? { style: 'currency', currency } : { style: 'decimal' }),
+      notation: 'compact',
+      maximumFractionDigits: currency && getCurrencyMinorUnitExponent(currency) === 0 ? 0 : 1,
+    });
+    COMPACT_NUMBER_CACHE.set(key, fmt);
+  }
+  return fmt;
+}
+
+function toExactMinorBigInt(minorUnits: number | bigint): bigint | null {
+  if (typeof minorUnits === 'bigint') return minorUnits;
+  if (!Number.isFinite(minorUnits)) return null;
+  return BigInt(Math.trunc(minorUnits));
+}
+
+function groupIntegerDigits(digits: string): string {
+  return digits.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+/**
+ * Exact BigInt conversion from integer minor units to an ungrouped major-unit decimal string
+ * respecting the ISO-4217 minor-unit exponent (0 for JPY/KRW/VND/etc., 3 for KWD/BHD/OMR/etc.,
+ * 2 for USD/EUR/GBP/CHF/etc.). Never loses precision above Number.MAX_SAFE_INTEGER.
+ */
+export function minorUnitsToMajorString(
+  minorUnits: number | bigint,
+  currency?: string | null,
+): string {
+  const raw = toExactMinorBigInt(minorUnits);
+  if (raw === null) return '';
+  const exp = getCurrencyMinorUnitExponent(currency);
+  if (exp === 0) return raw.toString();
+  const neg = raw < 0n;
+  const abs = neg ? -raw : raw;
+  const scale = 10n ** BigInt(exp);
+  const whole = abs / scale;
+  const frac = (abs % scale).toString().padStart(exp, '0');
+  return `${neg ? '-' : ''}${whole.toString()}.${frac}`;
+}
+
+export interface FormatCanonicalMoneyOptions {
+  compact?: boolean;
+  includeCode?: boolean;
+  symbol?: boolean;
+  /** Drop trailing zero decimals when minorUnits is an exact multiple of 10^exponent. */
+  trimTrailingZeroDecimals?: boolean;
+  /** Restrict symbols to WinAnsi-safe prefixes ($, €, £, ¥); all other currencies use "<CODE> ". */
+  winAnsiSafe?: boolean;
+}
+
+/**
+ * Single canonical ISO-4217 money formatter shared across dashboard UI, buyer portals,
+ * quote emails, quote PDFs, and migration summaries.
+ *
+ * Examples:
+ * - formatCanonicalMoney(10000, 'JPY') -> '¥10,000'
+ * - formatCanonicalMoney(10000, 'JPY', { symbol: false, includeCode: true }) -> 'JPY 10,000'
+ * - formatCanonicalMoney(1250, 'KWD') -> 'KWD 1.250'
+ * - formatCanonicalMoney(1000000, 'USD') -> '$10,000.00'
+ * - formatCanonicalMoney(1000000, 'USD', { trimTrailingZeroDecimals: true }) -> '$10,000'
+ */
+export function formatCanonicalMoney(
+  minorUnits: number | bigint,
+  currency?: string | null,
+  opts: FormatCanonicalMoneyOptions = {},
+): string {
+  const raw = toExactMinorBigInt(minorUnits);
+  if (raw === null) return '';
+
+  const rawCode = (currency ?? '').trim().toUpperCase();
+  const validCode = /^[A-Z]{3}$/.test(rawCode) && KNOWN_ISO_CURRENCIES.has(rawCode);
+  const code = validCode ? rawCode : '';
+  const exp = getCurrencyMinorUnitExponent(code || undefined);
+  const scale = 10n ** BigInt(exp);
+
+  const useSymbol = opts.symbol !== false;
+  const includeCode = opts.includeCode;
+
+  if (opts.compact && code) {
+    const major = Number(raw) / 10 ** exp;
+    if (Number.isFinite(major)) {
+      if (useSymbol && !opts.winAnsiSafe) {
+        const formatted = getCompactFormatter(code, true).format(major).replace(/\u00a0/g, ' ');
+        if (includeCode && !formatted.includes(code)) {
+          return `${formatted} ${code}`;
+        }
+        return formatted;
+      }
+      const numPart = getCompactFormatter(code, false).format(Math.abs(major)).replace(/\u00a0/g, ' ');
+      const sign = raw < 0n ? '-' : '';
+      if (useSymbol && opts.winAnsiSafe) {
+        const sym = SYMBOL_CURRENCIES_WINANSI[code];
+        const base = sym ? `${sign}${sym}${numPart}` : `${sign}${code} ${numPart}`;
+        return includeCode && sym ? `${base} ${code}` : base;
+      }
+      return includeCode === false ? `${sign}${numPart}` : `${sign}${code} ${numPart}`;
+    }
+  }
+
+  const neg = raw < 0n;
+  const abs = neg ? -raw : raw;
+  const whole = abs / scale;
+  const fracRem = abs % scale;
+  const isWhole = exp === 0 || fracRem === 0n;
+  const fractionDigits = opts.trimTrailingZeroDecimals && isWhole ? 0 : exp;
+  const groupedWhole = groupIntegerDigits(whole.toString());
+  const fracStr = fractionDigits > 0 ? `.${fracRem.toString().padStart(exp, '0')}` : '';
+  const numericPart = `${groupedWhole}${fracStr}`;
+  const sign = neg ? '-' : '';
+
+  if (!useSymbol) {
+    if (includeCode === false || !code) return `${sign}${numericPart}`;
+    return `${sign}${code} ${numericPart}`;
+  }
+
+  if (!code) {
+    return `${sign}${numericPart}`;
+  }
+
+  if (opts.winAnsiSafe) {
+    const sym = SYMBOL_CURRENCIES_WINANSI[code];
+    if (sym) {
+      const base = `${sign}${sym}${numericPart}`;
+      return includeCode ? `${base} ${code}` : base;
+    }
+    return `${sign}${code} ${numericPart}`;
+  }
+
+  const winAnsiSym = SYMBOL_CURRENCIES_WINANSI[code];
+  if (winAnsiSym) {
+    const base = `${sign}${winAnsiSym}${numericPart}`;
+    return includeCode ? `${base} ${code}` : base;
+  }
+
+  // Resolve currency symbol via Intl for other ISO-4217 currencies (e.g. CAD -> CA$, AUD -> A$, KWD -> KWD )
+  if (abs <= MAX_SAFE_BIGINT) {
+    const major = Number(raw) / 10 ** exp;
+    const formatted = new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: code,
+      minimumFractionDigits: fractionDigits,
+      maximumFractionDigits: fractionDigits,
+    })
+      .format(major)
+      .replace(/\u00a0/g, ' ');
+    if (includeCode && !formatted.includes(code)) {
+      return `${formatted} ${code}`;
+    }
+    return formatted;
+  }
+
+  return `${sign}${code} ${numericPart}`;
+}
+
+/**
+ * Exact BigInt FX conversion between ISO-4217 currencies using a major-unit FX rate expressed in
+ * micro-units (1_000_000 = 1.000000). Accounts for 10^(exp(to) - exp(from)) whenever source and
+ * target currencies have different decimal exponents (e.g., JPY 0 -> USD 2, KWD 3 -> USD 2).
+ */
+export function convertMinorUnitsWithFxMicros(
+  minorUnits: number | bigint,
+  fromCurrency: string,
+  toCurrency: string,
+  rateMicros: number | bigint,
+  opts: { inverse?: boolean } = {},
+): number {
+  const rawMinor = toExactMinorBigInt(minorUnits);
+  if (rawMinor === null) {
+    throw new RangeError(`Invalid minorUnits value "${String(minorUnits)}"`);
+  }
+  const rateBig = typeof rateMicros === 'bigint' ? rateMicros : BigInt(Math.trunc(rateMicros));
+  if (rateBig <= 0n) {
+    throw new RangeError(`FX rateMicros must be positive, got "${String(rateMicros)}"`);
+  }
+  const from = fromCurrency.trim().toUpperCase();
+  const to = toCurrency.trim().toUpperCase();
+  if (from === to || rawMinor === 0n) {
+    return Number(rawMinor);
+  }
+
+  const expFrom = getCurrencyMinorUnitExponent(from);
+  const expTo = getCurrencyMinorUnitExponent(to);
+  const expDiff = expTo - expFrom;
+  const sign = rawMinor < 0n ? -1n : 1n;
+  const abs = rawMinor < 0n ? -rawMinor : rawMinor;
+
+  let num: bigint;
+  let den: bigint;
+  if (opts.inverse) {
+    // Stored rate is to -> from: 1 major(to) = (rateBig / 1e6) major(from)
+    // minor(to) = minor(from) * 1e6 * 10^(expTo - expFrom) / rateBig
+    num = abs * 1_000_000n;
+    den = rateBig;
+  } else {
+    // Direct rate from -> to: 1 major(from) = (rateBig / 1e6) major(to)
+    // minor(to) = minor(from) * rateBig * 10^(expTo - expFrom) / 1e6
+    num = abs * rateBig;
+    den = 1_000_000n;
+  }
+
+  if (expDiff > 0) {
+    num *= 10n ** BigInt(expDiff);
+  } else if (expDiff < 0) {
+    den *= 10n ** BigInt(-expDiff);
+  }
+
+  const converted = (num + den / 2n) / den;
+  return Number(sign * converted);
+}
+
+/**
+ * Exponent-aware FX conversion using a major-unit exchange rate (1 major unit of fromCurrency =
+ * fxRateMajorToTargetMajor major units of toCurrency).
+ *
+ * Example: convertMinorUnitsWithFx(10_000, 'JPY', 'USD', 0.0067) === 6_700 ($67.00 USD cents).
+ */
+export function convertMinorUnitsWithFx(
+  minorUnits: number,
+  fromCurrency: string,
+  toCurrency: string,
+  fxRateMajorToTargetMajor: number,
+): number {
+  if (!Number.isFinite(minorUnits)) {
+    throw new RangeError(`Invalid minorUnits value "${String(minorUnits)}"`);
+  }
+  if (!Number.isFinite(fxRateMajorToTargetMajor) || fxRateMajorToTargetMajor <= 0) {
+    throw new RangeError(`Invalid FX rate "${String(fxRateMajorToTargetMajor)}"`);
+  }
+  const from = fromCurrency.trim().toUpperCase();
+  const to = toCurrency.trim().toUpperCase();
+  if (from === to || minorUnits === 0) {
+    return Math.trunc(minorUnits);
+  }
+  const rateParts = numberToExactDecimalParts(fxRateMajorToTargetMajor);
+  if (!rateParts) {
+    throw new RangeError(`Invalid FX rate "${String(fxRateMajorToTargetMajor)}"`);
+  }
+  const rateNum = BigInt(`${rateParts.intDigits}${rateParts.fracDigits}`);
+  const rateDen = 10n ** BigInt(rateParts.fracDigits.length);
+  const expFrom = getCurrencyMinorUnitExponent(from);
+  const expTo = getCurrencyMinorUnitExponent(to);
+  const expDiff = expTo - expFrom;
+
+  const rawMinor = BigInt(Math.trunc(minorUnits));
+  const sign = rawMinor < 0n ? -1n : 1n;
+  const abs = rawMinor < 0n ? -rawMinor : rawMinor;
+
+  let num = abs * rateNum;
+  let den = rateDen;
+  if (expDiff > 0) {
+    num *= 10n ** BigInt(expDiff);
+  } else if (expDiff < 0) {
+    den *= 10n ** BigInt(-expDiff);
+  }
+  const converted = (num + den / 2n) / den;
+  return Number(sign * converted);
+}

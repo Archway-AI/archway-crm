@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Pool } from 'pg';
+import { convertMinorUnitsWithFxMicros, formatCanonicalMoney } from '@archwayai/crm-contracts';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
@@ -112,10 +113,10 @@ export function fiscalQuarterRange(quarter: string): { start: string; end: strin
   };
 }
 
-/** A pipeline transition owns the outcome. Feedback fields must never book revenue. */
+/** A pipeline transition owns the outcome. Feedback fields and stale forecast_category must never book revenue. */
 export function forecastOutcome(deal: { status: string; forecast_category?: string | null }): 'won' | 'lost' | 'open' {
   if (deal.status === 'lost') return 'lost';
-  return deal.status === 'won' || deal.forecast_category === 'closed' ? 'won' : 'open';
+  return deal.status === 'won' ? 'won' : 'open';
 }
 
 export type CurrencyConversionResult =
@@ -135,18 +136,17 @@ export function convertCurrencyCents(
   }
   const direct = fxRatesMicros.get(`${from}->${to}`);
   if (direct && direct > 0) {
-    const sign = amountCents < 0 ? -1n : 1n;
-    const abs = BigInt(Math.abs(Math.trunc(amountCents)));
-    const converted = (abs * BigInt(direct) + 500_000n) / 1_000_000n;
-    return { ok: true, convertedCents: Number(sign * converted) };
+    return {
+      ok: true,
+      convertedCents: convertMinorUnitsWithFxMicros(amountCents, from, to, direct),
+    };
   }
   const inverse = fxRatesMicros.get(`${to}->${from}`);
   if (inverse && inverse > 0) {
-    const sign = amountCents < 0 ? -1n : 1n;
-    const abs = BigInt(Math.abs(Math.trunc(amountCents)));
-    const invBig = BigInt(inverse);
-    const converted = (abs * 1_000_000n + invBig / 2n) / invBig;
-    return { ok: true, convertedCents: Number(sign * converted) };
+    return {
+      ok: true,
+      convertedCents: convertMinorUnitsWithFxMicros(amountCents, from, to, inverse, { inverse: true }),
+    };
   }
   return { ok: false, missingPair: `${from}->${to}` };
 }
@@ -1049,7 +1049,7 @@ export class CrmRevenueRepository {
           orgId,
           quote.deal_id,
           `Quote settlement initiated (${input.payment_method}, pending verification) · ${paymentReference}`,
-          `Payer email (buyer-supplied): ${input.payer_email} · Amount: ${quote.currency} ${(Number(quote.total_cents) / 100).toFixed(2)}`,
+          `Payer email (buyer-supplied): ${input.payer_email} · Amount: ${formatCanonicalMoney(Number(quote.total_cents), quote.currency, { symbol: false, includeCode: true })}`,
           portalActorId,
         ],
       );
@@ -1174,7 +1174,7 @@ export class CrmRevenueRepository {
           orgId,
           quote.deal_id,
           `Verified ${input.provider} ${input.event_type} · ${input.payment_reference}`,
-          `Amount: ${input.currency.toUpperCase()} ${(input.amount_cents / 100).toFixed(2)}${input.receipt_url ? ` · Receipt: ${input.receipt_url}` : ''}`,
+          `Amount: ${formatCanonicalMoney(input.amount_cents, input.currency.toUpperCase(), { symbol: false, includeCode: true })}${input.receipt_url ? ` · Receipt: ${input.receipt_url}` : ''}`,
           actorId,
         ],
       );

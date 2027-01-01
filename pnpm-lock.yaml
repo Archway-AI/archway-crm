@@ -214,6 +214,10 @@ importers:
         version: 5.9.3
 
   packages/mail:
+    dependencies:
+      '@archwayai/crm-contracts':
+        specifier: workspace:*
+        version: link:../contracts
     devDependencies:
       '@types/node':
         specifier: ^22.15.0

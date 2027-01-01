@@ -1,16 +1,20 @@
+import { formatCanonicalMoney, isValidIsoCurrency } from '@archwayai/crm-contracts';
 import { ownerDisplay } from './owner-display.ts';
 
 export function formatCurrencyCents(cents: number, currency = 'USD', showCents = false): string {
   if (!Number.isFinite(cents)) return 'No amount';
-  const safe = cents;
-  currency = (currency ?? '').trim().toUpperCase();
-  if (!/^[A-Z]{3}$/.test(currency)) return (safe / 100).toLocaleString('en-US', {maximumFractionDigits:2}) + ' (currency not set)';
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency,
-    minimumFractionDigits: showCents ? 2 : undefined,
-    maximumFractionDigits: !showCents && safe % 100 === 0 ? 0 : 2,
-  }).format(safe / 100);
+  const code = (currency ?? '').trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(code) || !isValidIsoCurrency(code)) {
+    const numeric = formatCanonicalMoney(cents, 'USD', {
+      symbol: false,
+      includeCode: false,
+      trimTrailingZeroDecimals: true,
+    });
+    return `${numeric} (currency not set)`;
+  }
+  return formatCanonicalMoney(cents, code, {
+    trimTrailingZeroDecimals: !showCents,
+  });
 }
 
 export function formatShortDate(iso: string | null | undefined): string {
