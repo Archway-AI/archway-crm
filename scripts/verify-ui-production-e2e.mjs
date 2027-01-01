@@ -782,7 +782,7 @@ async function main() {
   try {
     await initKernel();
 
-    // 1. Provision isolated PostgreSQL 18 database + least-privilege roles + all 37 migrations
+    // 1. Provision isolated PostgreSQL 18 database + least-privilege roles + all 38 migrations
     serverPool = createCrmPool(ADMIN_URL);
     await serverPool.query(`DROP DATABASE IF EXISTS ${DB_NAME} WITH (FORCE)`);
     await serverPool.query(`DROP ROLE IF EXISTS ${APP_ROLE}`);

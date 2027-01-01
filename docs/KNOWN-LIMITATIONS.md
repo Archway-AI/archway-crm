@@ -62,6 +62,10 @@ OpenAPI 3.1 (`/v1/openapi.json`) documents `313` paths, `376` total operations (
 
 Automated CI tests run against real PostgreSQL 18, real loopback HTTP, and real headless Chromium (`playwright-core`) with deterministic local provider adapters. End-to-end verification against real operator-held Google (Gmail and Google Calendar), Microsoft 365 (Graph Mail and Calendar), Apollo, Slack, Resend, and AWS SES accounts remains an open pre-deployment gate tracked in [OSS-RELEASE-CHECKLIST.md](OSS-RELEASE-CHECKLIST.md).
 
+### Native non-Rosetta `x86_64` Linux host verification gate
+
+`deploy/docker-compose.prod.yml` passed production builds, empty installs (`CRM_SEED_DEMO_RECORDS=0`, `5` of `5` healthy containers), `pg_dump` (`321,516` bytes), `psql` restore (`CRM_RESTORE_READY`, `103` `FORCE RLS` tables, `104` public tables, `38` migrations, exact 38-file digest `9e16af7a4d8767a685488ec0b24419442a23d5ddbddc79b8e1c8cacc96902a2b`), and `crm_app` runtime privilege smoke on `2027-01-01` at commit `7cf01de` on native `linux/arm64` and Rosetta 2 OCI `linux/amd64` (verified ELF `0x003e` `EM_X86_64` on all `5` containers). Native non-Rosetta `x86_64` Linux host verification remains an open operator gate in [OSS-RELEASE-CHECKLIST.md](OSS-RELEASE-CHECKLIST.md).
+
 ### Benchmark scale boundaries
 
 Published measurements in [BENCHMARKS.md](BENCHMARKS.md) test single-host workspaces up to `5,000` companies, `2,000` people, `600` deals, and `15` activities with warm PostgreSQL buffers. `GET /v1/pipelines/board` returns the full board payload without per-stage pagination and gets slower as open deal counts grow. Workloads at `25,000` contacts, `5,000` deals, and `500,000+` activities (and `50,000` companies / `1,000,000` activities) have not been benchmarked yet.

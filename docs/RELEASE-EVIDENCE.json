@@ -40,9 +40,45 @@
     "route.ts": 4265,
     "phase4.ts": 4184
   },
+  "docker_verification": {
+    "measured_at_utc": "2027-01-01T21:41:40Z..22:12:12Z",
+    "commit": "7cf01de9c7a4882ce3daebdebafa3b3ec8176e83",
+    "docker_engine": "29.10.2",
+    "docker_compose": "5.8.1",
+    "postgres_version": "18.7",
+    "migrations_count": 38,
+    "migrations_sha256": "9e16af7a4d8767a685488ec0b24419442a23d5ddbddc79b8e1c8cacc96902a2b",
+    "rls_tenant_tables": 103,
+    "public_tables": 104,
+    "restore_verdict": "CRM_RESTORE_READY",
+    "pg_dump_bytes": 321516,
+    "arm64_native": {
+      "status": "verified",
+      "host_env": "Apple Silicon macOS/LinuxKit aarch64",
+      "cold_build_seconds": 459.79,
+      "warm_build_seconds": 9.95,
+      "healthy_containers": 5,
+      "empty_workspace_rows": 0,
+      "pipeline_columns": 6,
+      "openapi_paths": 313,
+      "runtime_privilege_smoke": "passed"
+    },
+    "amd64_rosetta_oci": {
+      "status": "verified",
+      "host_env": "Docker Desktop Apple Rosetta 2 OCI (ELF 0x003e EM_X86_64 on all 5 containers)",
+      "cold_build_seconds": 158.81,
+      "wasm_cache_reused_via_buildplatform": true,
+      "healthy_containers": 5,
+      "empty_workspace_rows": 0,
+      "pipeline_columns": 6,
+      "openapi_paths": 313,
+      "runtime_privilege_smoke": "passed"
+    },
+    "amd64_native_linux_host": "pending_operator_gate"
+  },
   "pending_operator_gates": [
     "Live third-party provider verification against real operator-held Gmail, Microsoft 365, Apollo, Slack, Resend, and AWS SES accounts",
-    "Native non-Rosetta x86_64 Linux Docker Compose cold install, backup, and logical restore verification through migration 0038",
+    "Native non-Rosetta x86_64 Linux host Docker Compose cold install, backup, and logical restore verification through migration 0038 (native linux/arm64 and Rosetta 2 OCI linux/amd64 verified at commit 7cf01de)",
     "Large-dataset multi-year activity benchmark profile (25,000+ contacts, 5,000+ deals, 500,000+ activities)"
   ]
 }
