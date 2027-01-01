@@ -41,6 +41,8 @@ export interface CalendarEventInput {
   createConferenceLink?: boolean;
   /** Stable booking identifier used for retry-idempotent provider keys and reconciliation. */
   bookingId?: string;
+  /** Tenant organization identifier used with bookingId to derive deterministic provider event IDs. */
+  orgId?: string;
 }
 
 export interface CalendarEventResult {
@@ -242,6 +244,38 @@ function deterministicCalendarFallbackDigest(input: CalendarEventInput): string 
     .slice(0, 32);
 }
 
+const BASE32HEX_ALPHABET = '0123456789abcdefghijklmnopqrstuv';
+
+function encodeBase32HexLower(bytes: Uint8Array): string {
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32HEX_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    out += BASE32HEX_ALPHABET[(value << (5 - bits)) & 31];
+  }
+  return out;
+}
+
+export function computeDeterministicGoogleCalendarEventId(orgId: string, bookingId: string): string {
+  const normalizedOrg = orgId.trim();
+  const normalizedBooking = bookingId.trim();
+  if (!normalizedOrg || !normalizedBooking) {
+    throw new Error('orgId and bookingId are required to compute a deterministic Google Calendar event id');
+  }
+  const digest = createHash('sha256')
+    .update(`archway:gcal:v1:${normalizedOrg}:${normalizedBooking}`)
+    .digest();
+  return `acrm${encodeBase32HexLower(digest).slice(0, 32)}`;
+}
+
 function deriveGoogleConferenceRequestId(input: CalendarEventInput): string {
   const bookingId = input.bookingId?.trim();
   if (bookingId) {
@@ -374,6 +408,12 @@ export class GoogleCalendarAdapter implements ExternalCalendarAdapter {
     }
     const calId = encodeURIComponent(input.calendarEmail.trim() || 'primary');
     const bookingId = input.bookingId?.trim() || null;
+    const deterministicEventId = bookingId
+      ? computeDeterministicGoogleCalendarEventId(
+          input.orgId?.trim() || input.calendarEmail.trim().toLowerCase() || 'default',
+          bookingId,
+        )
+      : null;
 
     if (bookingId) {
       const lookupUrl = `${this.baseUrl}/calendars/${calId}/events?privateExtendedProperty=${encodeURIComponent(`archwayBookingId=${bookingId}`)}&maxResults=5&singleEvents=true`;
@@ -405,6 +445,7 @@ export class GoogleCalendarAdapter implements ExternalCalendarAdapter {
 
     const url = `${this.baseUrl}/calendars/${calId}/events?sendUpdates=all${input.createConferenceLink ? '&conferenceDataVersion=1' : ''}`;
     const payload: Record<string, unknown> = {
+      ...(deterministicEventId ? { id: deterministicEventId } : {}),
       summary: input.summary,
       description: input.description ?? '',
       start: { dateTime: input.startAt, timeZone: input.timezone ?? 'UTC' },
@@ -435,6 +476,31 @@ export class GoogleCalendarAdapter implements ExternalCalendarAdapter {
       },
       body: JSON.stringify(payload),
     });
+    if (res.status === 409 && deterministicEventId) {
+      const reconcileUrl = `${this.baseUrl}/calendars/${calId}/events/${encodeURIComponent(deterministicEventId)}`;
+      const reconcileRes = await this.fetchImpl(reconcileUrl, {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${opts.accessToken}`,
+          accept: 'application/json',
+        },
+      });
+      if (!reconcileRes.ok) {
+        throw new Error(
+          `Google Calendar event create conflicted (409) and reconciliation GET failed (${reconcileRes.status}): ${await reconcileRes.text()}`,
+        );
+      }
+      const existing = (await reconcileRes.json()) as GoogleEventResponseShape;
+      if (typeof existing?.id === 'string' && existing.id.trim().length > 0 && existing.status !== 'cancelled') {
+        return buildGoogleCalendarEventResult(
+          existing as GoogleEventResponseShape & { id: string },
+          Boolean(input.createConferenceLink),
+        );
+      }
+      throw new Error(
+        `Google Calendar event '${deterministicEventId}' conflicted (409) and could not be reconciled (status=${existing?.status ?? 'missing'})`,
+      );
+    }
     if (!res.ok) {
       throw new Error(`Google Calendar event create failed (${res.status}): ${await res.text()}`);
     }

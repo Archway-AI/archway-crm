@@ -575,6 +575,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
           item.org_id,
           payload.host_owner_id,
           {
+            orgId: item.org_id,
             bookingId: payload.booking_id,
             summary: `B2B Discovery Call · ${payload.company_name || payload.guest_name}`,
             description: payload.notes || 'Scheduled via Archway CRM Booking Portal.',
@@ -787,10 +788,18 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
 
   const dispatchRow = async (item: BuyerEffectOutboxRow): Promise<BuyerEffectDispatchOutcome> => {
     try {
-      if (item.kind === 'quote_accepted') {
-        return await runQuoteAccepted(item);
+      let activeItem = item;
+      if (item.lease_id && typeof outbox.renewLease === 'function') {
+        const renewed = await outbox.renewLease(item.org_id, item.effect_key, item.lease_id);
+        if (!renewed) {
+          throw new BuyerEffectLeaseLostError(item.effect_key);
+        }
+        activeItem = renewed;
       }
-      return await runBookingCreated(item);
+      if (activeItem.kind === 'quote_accepted') {
+        return await runQuoteAccepted(activeItem);
+      }
+      return await runBookingCreated(activeItem);
     } catch (err) {
       if (err instanceof BuyerEffectLeaseLostError) {
         return handleLeaseLost(item);

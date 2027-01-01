@@ -6,7 +6,18 @@
 [![PostgreSQL 18](https://img.shields.io/badge/PostgreSQL-18_FORCE_RLS-336791.svg)](docs/database.md)
 [![Rust / WASM](https://img.shields.io/badge/Kernel-Rust_%2F_WASM-dea584.svg)](crates/crm-kernel)
 
-**An Apache-2.0, PostgreSQL-only sales CRM for technical founders who own their customer data and delegate work to human-approved AI agents.**
+**An Apache-2.0, PostgreSQL-only sales CRM for technical founders who own their customer data and delegate work to human-approved AI agents.** Currently in **Developer Preview** while live third-party provider and native Linux `x86_64` operator gates remain open.
+
+## What works today
+
+| Area | Maturity | Current status and open gates |
+|---|---|---|
+| Core CRM, PostgreSQL 18 `FORCE RLS` (`103` tables, `38` migrations), Rust/WASM query kernel | **Developer Preview ready** | `56` live PostgreSQL 18 journeys and `13` Chromium flows verified; single-host ARM64 + Rosetta AMD64 cold Docker install and logical restore verified |
+| Commercial quotes, SaaS billing intervals, Buyer Deal Rooms & multi-signer acceptance | **Developer Preview ready** | Atomic multi-signer acceptance, Latin/WinAnsi PDFs, UTF-8 HTML rooms, and transactional buyer outbox verified; live Resend/SES delivery gate pending |
+| Governed MCP (`94` tools), Ask & Act, typed agent proposals & single-use warrants | **Developer Preview ready** | Single-transaction atomic internal proposals, server-enforced approvals, hourly PG budgets, and blocked agent self-approval verified |
+| Incumbent CSV migrations & opt-out suppression | **Developer Preview (hardening in progress)** | Chunked atomic imports, multi-column suppression, and dry-run reconciliation implemented; full historical activity backfill planned |
+| Live third-party integrations (Gmail, M365, Google/M365 Calendar, Resend, SES, Apollo, Slack) | **Pending live-provider operator gate** | Adapters and mocked/contract suites pass; live operator-account verification tracked in [docs/OSS-RELEASE-CHECKLIST.md](docs/OSS-RELEASE-CHECKLIST.md) |
+| Native Linux `x86_64` host install & large-dataset benchmark (`25k` contacts / `500k` activities) | **Pending operator gate** | Native `arm64` (`459.79s` cold) and Rosetta 2 `amd64` (`158.81s` cold) verified; native non-Rosetta `x86_64` Linux host and large-scale benchmark open |
 
 - **Own your customer data.** Run on a single PostgreSQL 18 database with tenant-scoped `FORCE ROW LEVEL SECURITY` (`103` tenant tables across `38` SQL migrations), zero runtime DDL for custom objects, Apache-2.0 licensing, zero `ee/` paywalls, and no Redis, Kafka, or Temporal requirement.
 - **Run a complete small-business sales workflow.** Manage companies, contacts, multi-pipeline deals with `won_at`-anchored UTC forecasting, provider-threaded email conversations, currency-aware quotes with multi-page Latin/WinAnsi PDFs alongside full UTF-8 HTML buyer rooms, duration-aware calendar bookings, and Astro 5 Buyer Deal Rooms.
@@ -28,7 +39,12 @@
 
 ## Quickstart
 
-### Five-minute local demo
+### Local Docker quickstart
+
+Expected startup time depends on whether you pull prebuilt images or compile from source:
+
+- **Prebuilt images (`< 2 minutes`):** Pull multi-arch GHCR images (`CRM_IMAGE_TAG` in [deploy/docker-compose.prod.yml](deploy/docker-compose.prod.yml)), run PostgreSQL 18 migrations, and start the stack. Published by [`.github/workflows/release-images.yml`](.github/workflows/release-images.yml) on release tags (latest tag `v2.6.1`; `v2.7.0` stays held pending operator gates in [docs/OSS-RELEASE-CHECKLIST.md](docs/OSS-RELEASE-CHECKLIST.md)).
+- **First cold build from source (`~7–8 minutes` on `arm64`, `459.79s` measured):** `./deploy/single-host/up.sh` compiles the Rust/WASM query kernel and builds all workspace images locally (`9.95s` warm rebuild on `arm64`; `158.81s` under Rosetta 2 `amd64` with WASM cache reuse).
 
 Install Docker, OpenSSL, `curl`, and `python3`, then start an empty standalone workspace on PostgreSQL 18 (active 6-stage `sales` pipeline, zero demo records, `CRM_MAIL_PROVIDER=sandbox`, `CRM_DISABLE_AUTOMATED_OUTBOUND=1`, fail-closed auth):
 
@@ -38,7 +54,7 @@ cd archway-crm
 ./deploy/single-host/up.sh
 ```
 
-Pass `--seed` (`./deploy/single-host/up.sh --seed`) if you want the pre-seeded `b2b-core` SaaS demo (`Acme Cloud Systems`, sample deals, quotes, and signed buyer portal links). `./deploy/single-host/up.sh` builds container images locally from source, writes random secrets to `deploy/.env` (mode `0600`), migrates PostgreSQL 18 as `crm_admin` to provision least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`), and starts `crm-api` (`:4201`), `crm-worker`, `crm-app` (`:3020`), and `crm-portals` (`:4321`). Prebuilt multi-arch GHCR images (`CRM_IMAGE_TAG` in [deploy/docker-compose.prod.yml](deploy/docker-compose.prod.yml)) will publish via [`.github/workflows/release-images.yml`](.github/workflows/release-images.yml) once a release tag is cut (latest tag `v2.6.1`; `v2.7.0` stays held pending operator gates in [docs/OSS-RELEASE-CHECKLIST.md](docs/OSS-RELEASE-CHECKLIST.md)).
+Pass `--seed` (`./deploy/single-host/up.sh --seed`) if you want the pre-seeded `b2b-core` SaaS demo (`Acme Cloud Systems`, sample deals, quotes, and signed buyer portal links). `./deploy/single-host/up.sh` writes random secrets to `deploy/.env` (mode `0600`), migrates PostgreSQL 18 as `crm_admin` to provision least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`), and starts `crm-api` (`:4201`), `crm-worker`, `crm-app` (`:3020`), and `crm-portals` (`:4321`).
 
 Run this end-to-end sequence against the freshly started stack with zero external credentials:
 
@@ -84,7 +100,7 @@ Stop the local stack with `docker compose --env-file deploy/.env -f deploy/docke
 
 Complete these steps before exposing Archway CRM to real customers or importing live revenue data:
 
-- **Hosted HTTPS origins, backups, and restore checks.** Follow [deploy/DEPLOY.md](deploy/DEPLOY.md) to set non-loopback `CRM_PUBLIC_BASE_URL`, `CRM_APP_URL`, and `CRM_PORTALS_URL`, configure a verified Resend or AWS SES sender (`CRM_MAIL_PROVIDER=resend` or `ses`), run `deploy/single-host/backup.sh`, and verify restore readiness (`deploy/single-host/verify-restore.sql` returning `CRM_RESTORE_READY`) before enabling automated outbound (`CRM_DISABLE_AUTOMATED_OUTBOUND=0`).
+- **Hosted HTTPS origins, verified sender & reply routing, backups, and restore checks.** Follow [deploy/DEPLOY.md](deploy/DEPLOY.md) to set non-loopback `CRM_PUBLIC_BASE_URL`, `CRM_APP_URL`, and `CRM_PORTALS_URL`, configure a verified Resend or AWS SES sender (`CRM_MAIL_PROVIDER=resend` or `ses`, with `CRM_MAIL_REPLY_TO_DOMAIN` left empty until you configure a real inbound MX domain so outbound replies route safely to your monitored `CRM_MAIL_FROM` inbox), run `deploy/single-host/backup.sh`, and verify restore readiness (`deploy/single-host/verify-restore.sql` returning `CRM_RESTORE_READY`) before enabling automated outbound (`CRM_DISABLE_AUTOMATED_OUTBOUND=0`).
 - **Mailbox and calendar OAuth.** Follow [docs/MAILBOX-OAUTH-SETUP.md](docs/MAILBOX-OAUTH-SETUP.md) for Google Cloud Console and Microsoft Entra ID app registration, `privacy_tier` choice, and live sync checks.
 - **Slack interactive approvals.** Follow [docs/SLACK-SETUP.md](docs/SLACK-SETUP.md) for `$secretRef` credentials, fail-closed `X-Slack-Signature` verification, and `response_url` decision card updates.
 

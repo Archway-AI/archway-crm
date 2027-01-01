@@ -239,6 +239,74 @@ function base32ToUuid(b32: string): string | null {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export const ARCHWAY_HOSTED_REPLY_TO_DOMAIN = 'inbound.crm.archwayai.com';
+
+const PLACEHOLDER_REPLY_DOMAIN_EXACT = new Set([
+  'example.com',
+  'example.org',
+  'example.net',
+  'invalid',
+  'localhost',
+  'local',
+]);
+
+const PLACEHOLDER_REPLY_DOMAIN_SUFFIXES = [
+  '.example.com',
+  '.example.org',
+  '.example.net',
+  '.invalid',
+  '.localhost',
+  '.local',
+];
+
+const DNS_REPLY_DOMAIN_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+export function isConfiguredReplyToDomain(
+  domain: string | null | undefined,
+  opts?: { allowArchwayHostedDefault?: boolean },
+): boolean {
+  if (typeof domain !== 'string') return false;
+  const normalized = domain.trim().toLowerCase().replace(/\.+$/, '');
+  if (!normalized || normalized.length > 253) return false;
+  if (!DNS_REPLY_DOMAIN_RE.test(normalized)) return false;
+  if (PLACEHOLDER_REPLY_DOMAIN_EXACT.has(normalized)) return false;
+  if (PLACEHOLDER_REPLY_DOMAIN_SUFFIXES.some((suffix) => normalized.endsWith(suffix))) {
+    return false;
+  }
+  if (normalized === ARCHWAY_HOSTED_REPLY_TO_DOMAIN && opts?.allowArchwayHostedDefault !== true) {
+    return false;
+  }
+  return true;
+}
+
+export function resolveOutboundRecordReplyTo(opts: {
+  orgId: string;
+  targetKind: string;
+  recordId: string;
+  replyToDomain?: string | null;
+  replySigningSecret?: string | null;
+  fallbackReplyTo?: string | null;
+  allowArchwayHostedDefault?: boolean;
+}): string | undefined {
+  const secret = opts.replySigningSecret?.trim() ?? '';
+  const domain = opts.replyToDomain?.trim() ?? '';
+  if (
+    secret.length > 0 &&
+    isConfiguredReplyToDomain(domain, { allowArchwayHostedDefault: opts.allowArchwayHostedDefault })
+  ) {
+    return buildSignedRecordReplyTo(
+      opts.orgId,
+      opts.targetKind,
+      opts.recordId,
+      domain.toLowerCase().replace(/\.+$/, ''),
+      secret,
+    );
+  }
+  const fallback = opts.fallbackReplyTo?.trim();
+  return fallback ? fallback : undefined;
+}
+
 export function buildSignedRecordReplyTo(
   orgId: string,
   targetKind: string,

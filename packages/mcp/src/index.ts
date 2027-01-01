@@ -46,7 +46,7 @@ import {
 import { initKernel, type CursorSpec, type FilterNode, type SortSpec } from '@archwayai/crm-kernel-wasm';
 import {
   buildQuoteProposalEmail,
-  buildSignedRecordReplyTo,
+  resolveOutboundRecordReplyTo,
   type QuoteEmailLineItem,
   type TransactionalMailTransport,
 } from '@archwayai/crm-mail';
@@ -650,7 +650,8 @@ export interface CrmMcpRuntime extends CrmMcpV24Runtime, V25PipelineToolRuntime 
   phase2?: CrmPhase2Repository;
   mail: TransactionalMailTransport;
   mailFrom: string;
-  replyToDomain: string;
+  replyToDomain?: string | null;
+  allowArchwayHostedReplyDomain?: boolean;
   replySigningSecret: string;
   portalSigningSecret?: string;
   portalsBaseUrl?: string;
@@ -2588,13 +2589,15 @@ export async function deliverQuoteProposalEmail(
 ): Promise<Record<string, unknown>> {
   const quoteId = String(quote.id);
   assertQuoteIssuable(quote);
-  const replyTo = buildSignedRecordReplyTo(
-    ctx.orgId,
-    'quote',
-    quoteId,
-    runtime.replyToDomain,
-    runtime.replySigningSecret,
-  );
+  const replyTo = resolveOutboundRecordReplyTo({
+    orgId: ctx.orgId,
+    targetKind: 'quote',
+    recordId: quoteId,
+    replyToDomain: runtime.replyToDomain,
+    replySigningSecret: runtime.replySigningSecret,
+    fallbackReplyTo: runtime.mailFrom,
+    allowArchwayHostedDefault: runtime.allowArchwayHostedReplyDomain,
+  });
 
   const [links, lineItems] = await Promise.all([
     resolveQuoteRoomLinks(runtime, ctx, quote),
