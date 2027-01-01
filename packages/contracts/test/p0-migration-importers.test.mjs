@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   migrationImportRequestSchema,
+  parseCsvRecords,
   parseIncumbentCrmExport,
   parseMoneyCents,
+  parseMoneyCentsDetailed,
+  resolveImportedDealStage,
 } from '../dist/index.js';
 
 test('P0-1: partial deal and company re-imports preserve field presence without synthesizing destructive defaults', () => {
@@ -313,4 +316,164 @@ test('migrationImportRequestSchema accepts dry_run, number_format, and confirm_a
   assert.equal(parsed.dry_run, true);
   assert.equal(parsed.number_format, 'eu');
   assert.equal(parsed.confirm_ambiguous_matches, true);
+});
+
+test('embedded currency inference detects symbols and ISO codes and populates missing Currency cells without overriding bare $ defaults', () => {
+  assert.deepEqual(parseMoneyCentsDetailed('€1.234,56'), { cents: 123_456, detectedCurrency: 'EUR' });
+  assert.deepEqual(parseMoneyCentsDetailed('EUR 1.234,56'), { cents: 123_456, detectedCurrency: 'EUR' });
+  assert.deepEqual(parseMoneyCentsDetailed('£2,500.00'), { cents: 250_000, detectedCurrency: 'GBP' });
+  assert.deepEqual(parseMoneyCentsDetailed('GBP 2500'), { cents: 250_000, detectedCurrency: 'GBP' });
+  assert.deepEqual(parseMoneyCentsDetailed("CHF 1'200.00"), { cents: 120_000, detectedCurrency: 'CHF' });
+  assert.deepEqual(parseMoneyCentsDetailed('CAD 500'), { cents: 50_000, detectedCurrency: 'CAD' });
+  assert.deepEqual(parseMoneyCentsDetailed('AUD 500'), { cents: 50_000, detectedCurrency: 'AUD' });
+  assert.deepEqual(parseMoneyCentsDetailed('JPY 10000'), { cents: 1_000_000, detectedCurrency: 'JPY' });
+  assert.deepEqual(parseMoneyCentsDetailed('$1,200.00'), { cents: 120_000, detectedCurrency: 'USD' });
+  assert.deepEqual(parseMoneyCentsDetailed('1200'), { cents: 120_000 });
+
+  const dealsBundle = parseIncumbentCrmExport('hubspot', {
+    dealsCsv: [
+      'Record ID,Deal Name,Deal Stage,Amount,Currency',
+      'd1,Berlin Deal,Proposal,"EUR 1.234,56",',
+      'd2,Paris Deal,Proposal,"€1.234,56",',
+      'd3,London Deal,Proposal,"£2,500.00",',
+      'd4,Zurich Deal,Proposal,"CHF 1\'200.00",',
+      'd5,Toronto Deal,Proposal,"CAD 500",',
+      'd6,Sydney Deal,Proposal,"AUD 500",',
+      'd7,Tokyo Deal,Proposal,"JPY 10000",',
+      'd8,US Bare Dollar,Proposal,"$1,200.00",',
+      'd9,US Explicit ISO,Proposal,"USD 1,200.00",',
+      'd10,Explicit Col Wins,Proposal,"€1.234,56",CHF',
+    ].join('\n'),
+  });
+  assert.equal(dealsBundle.warnings.length, 0, JSON.stringify(dealsBundle.warnings));
+  const byTitle = new Map(dealsBundle.deals.map((d) => [d.title, d]));
+  assert.equal(byTitle.get('Berlin Deal')?.currency, 'EUR');
+  assert.equal(byTitle.get('Berlin Deal')?.amount_cents, 123_456);
+  assert.ok(byTitle.get('Berlin Deal')?.present_fields.includes('currency'));
+  assert.equal(byTitle.get('Paris Deal')?.currency, 'EUR');
+  assert.equal(byTitle.get('London Deal')?.currency, 'GBP');
+  assert.equal(byTitle.get('London Deal')?.amount_cents, 250_000);
+  assert.equal(byTitle.get('Zurich Deal')?.currency, 'CHF');
+  assert.equal(byTitle.get('Zurich Deal')?.amount_cents, 120_000);
+  assert.equal(byTitle.get('Toronto Deal')?.currency, 'CAD');
+  assert.equal(byTitle.get('Sydney Deal')?.currency, 'AUD');
+  assert.equal(byTitle.get('Tokyo Deal')?.currency, 'JPY');
+  assert.equal(byTitle.get('US Bare Dollar')?.currency, undefined);
+  assert.ok(!byTitle.get('US Bare Dollar')?.present_fields.includes('currency'));
+  assert.equal(byTitle.get('US Explicit ISO')?.currency, 'USD');
+  assert.equal(byTitle.get('Explicit Col Wins')?.currency, 'CHF');
+
+  const companiesBundle = parseIncumbentCrmExport('hubspot', {
+    companiesCsv: [
+      'Name,Domain,Annual Revenue,Customer ARR',
+      'Berlin GmbH,berlin.de,"€5.000.000",',
+      'London Ltd,london.uk,,"£120,000"',
+    ].join('\n'),
+  });
+  const coByDom = new Map(companiesBundle.companies.map((c) => [c.domain_norm, c]));
+  assert.equal(coByDom.get('berlin.de')?.currency, 'EUR');
+  assert.equal(coByDom.get('berlin.de')?.custom_fields.annual_revenue_cents, 500_000_000);
+  assert.equal(coByDom.get('london.uk')?.currency, 'GBP');
+  assert.equal(coByDom.get('london.uk')?.arr_cents, 12_000_000);
+});
+
+test('raw_import preserves raw numeric string cells without destructive coercion before importers parse locale numbers', () => {
+  const raw = parseCsvRecords(
+    'deal_name,amount_cents,arr_cents,probability_bps\nEU Deal,123.456,234.567,not_a_number',
+    'raw_import',
+  );
+  assert.deepEqual(raw.rows[0], {
+    deal_name: 'EU Deal',
+    amount_cents: '123.456',
+    arr_cents: '234.567',
+    probability_bps: 'not_a_number',
+  });
+
+  const euBundle = parseIncumbentCrmExport(
+    'hubspot',
+    {
+      companiesCsv: 'Name,Domain,arr_cents\nEuro Co,euro.de,234.567',
+      dealsCsv: 'Deal Name,Deal Stage,amount_cents,probability_bps\nEU Deal,Discovery,123.456,bad_prob',
+    },
+    { numberFormat: 'eu' },
+  );
+  assert.equal(euBundle.companies[0].arr_cents, 234_567);
+  assert.equal(euBundle.deals[0].amount_cents, 123_456);
+  assert.equal(euBundle.deals[0].probability_bps, undefined);
+  assert.ok(
+    euBundle.warnings.some((w) => /invalid probability_bps "bad_prob"/.test(w)),
+    JSON.stringify(euBundle.warnings),
+  );
+
+  const autoBundle = parseIncumbentCrmExport('hubspot', {
+    dealsCsv: 'Deal Name,Deal Stage,amount_cents\nEU Auto,Discovery,123.456',
+  });
+  assert.ok(
+    autoBundle.warnings.some((w) => /ambiguous monetary format "123\.456"/.test(w)),
+    JSON.stringify(autoBundle.warnings),
+  );
+});
+
+test('CSV Pipeline validation matches active pipelines by slug or name and falls back to default pipeline with warning on unknown pipelines', () => {
+  const salesStages = [
+    { slug: 'qualification', name: 'Qualification', stage_category: 'open', position: 0 },
+    { slug: 'discovery', name: 'Discovery', stage_category: 'open', position: 1 },
+    { slug: 'proposal', name: 'Proposal', stage_category: 'open', position: 2 },
+    { slug: 'closed_won', name: 'Closed Won', stage_category: 'won', position: 3 },
+  ];
+  const enterpriseStages = [
+    { slug: 'ent_intake', name: 'Enterprise Intake', stage_category: 'open', position: 0 },
+    { slug: 'security_poc', name: 'Security POC', stage_category: 'open', position: 1 },
+    { slug: 'ent_commit', name: 'Enterprise Commit', stage_category: 'open', position: 2 },
+    { slug: 'ent_won', name: 'Enterprise Won', stage_category: 'won', position: 3 },
+  ];
+  const validStagesByPipeline = new Map([
+    ['sales_pipeline', salesStages],
+    ['enterprise', enterpriseStages],
+  ]);
+  const validPipelines = [
+    { slug: 'sales_pipeline', name: 'Sales Pipeline' },
+    { slug: 'enterprise', name: 'Enterprise Sales' },
+  ];
+
+  const bundle = parseIncumbentCrmExport(
+    'hubspot',
+    {
+      dealsCsv: [
+        'Record ID,Deal Name,Pipeline,Deal Stage,Amount',
+        'p1,By Slugified Name,Sales Pipeline,Discovery,10000',
+        'p2,By Exact Slug,enterprise,Security POC,80000',
+        'p3,By Display Name,Enterprise Sales,Negotiation,90000',
+        'p4,Unknown Pipe,Ghost Pipeline,Proposal,25000',
+      ].join('\n'),
+    },
+    {
+      defaultPipelineSlug: 'sales_pipeline',
+      validPipelines,
+      validStages: salesStages,
+      validStagesByPipeline,
+    },
+  );
+
+  const byTitle = new Map(bundle.deals.map((d) => [d.title, d]));
+  assert.equal(byTitle.get('By Slugified Name')?.pipeline_slug, 'sales_pipeline');
+  assert.equal(byTitle.get('By Slugified Name')?.stage_slug, 'discovery');
+  assert.equal(byTitle.get('By Exact Slug')?.pipeline_slug, 'enterprise');
+  assert.equal(byTitle.get('By Exact Slug')?.stage_slug, 'security_poc');
+  assert.equal(byTitle.get('By Display Name')?.pipeline_slug, 'enterprise');
+  assert.equal(byTitle.get('By Display Name')?.stage_slug, 'ent_commit');
+  assert.equal(byTitle.get('Unknown Pipe')?.pipeline_slug, 'sales_pipeline');
+  assert.equal(byTitle.get('Unknown Pipe')?.stage_slug, 'proposal');
+  assert.ok(!byTitle.get('Unknown Pipe')?.present_fields.includes('pipeline_slug'));
+  assert.equal(bundle.warnings.length, 1, JSON.stringify(bundle.warnings));
+  assert.match(bundle.warnings[0], /unknown pipeline "Ghost Pipeline".*default pipeline "sales_pipeline"/i);
+
+  // Cross-pipeline fuzzy stage resolution recovers canonical bucket even when prior stageSlug came from a different pipeline
+  assert.deepEqual(
+    resolveImportedDealStage(
+      { stageSlug: 'sow_deposit', status: 'open', rawStage: 'Negotiation', pipelineSlug: 'enterprise' },
+      enterpriseStages,
+    ),
+    { stageSlug: 'ent_commit', status: 'open' },
+  );
 });

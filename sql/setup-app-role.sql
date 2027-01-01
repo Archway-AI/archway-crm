@@ -101,6 +101,7 @@ DECLARE
     'crm_scim_users',
     'crm_local_users',
     'crm_local_warrants',
+    'crm_rest_idempotency_keys',
     'crm_audit_events',
     'crm_config_revisions'
   ];

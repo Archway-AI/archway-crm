@@ -607,6 +607,126 @@ type QueryChange =
 
 type RemovedDraft = 'unsaved' | 'saving' | null;
 
+const KERNEL_SORTABLE_FIELDS_BY_OBJECT: Readonly<Record<string, ReadonlySet<string>>> = {
+  company: new Set([
+    'id', 'name', 'domain_norm', 'industry', 'arr_cents', 'currency',
+    'owner_id', 'lifecycle_stage', 'created_at', 'updated_at',
+  ]),
+  person: new Set([
+    'id', 'first_name', 'last_name', 'primary_email_norm', 'title',
+    'owner_id', 'relationship_score', 'last_contacted_at', 'created_at', 'updated_at',
+  ]),
+  deal: new Set([
+    'id', 'title', 'pipeline_slug', 'stage_slug', 'status', 'amount_cents',
+    'currency', 'probability_bps', 'close_date', 'owner_id', 'stage_entered_at',
+    'created_at', 'updated_at',
+  ]),
+};
+
+const CLIENT_ONLY_EXPORT_COLUMNS = new Set([
+  'ai_score',
+  'deal_health',
+  'open_deal_cents',
+  'purchases_12m_cents',
+  'renewal_window',
+  'company_name',
+]);
+
+export function parseExportFilename(contentDisposition: string | null, fallbackSlug: string): string {
+  if (contentDisposition) {
+    const quoted = contentDisposition.match(/filename="([^"]+)"/i);
+    if (quoted?.[1]) return quoted[1].replace(/[/\\]/g, '');
+    const bare = contentDisposition.match(/filename=([^;\s]+)/i);
+    if (bare?.[1]) return bare[1].replace(/["'/\\]/g, '');
+  }
+  return `${fallbackSlug}-export.csv`;
+}
+
+export interface DirectoryExportRequestPayload {
+  filter: FilterNode | null;
+  sort: { field: string; dir: 'asc' | 'desc' } | null;
+  columns: Array<{ key: string; label: string; money?: boolean }>;
+  bom: true;
+}
+
+export function buildDirectoryExportRequest(opts: {
+  objectSlug: string;
+  filterAst: FilterNode | null;
+  category?: string;
+  owner?: string;
+  sortField: string | null;
+  sortDir: 'asc' | 'desc';
+  lastSort?: unknown;
+  visibleColumns: ReadonlyArray<{ key: string; label: string; money?: boolean }>;
+  customFields?: ReadonlyArray<Record<string, unknown>>;
+}): DirectoryExportRequestPayload {
+  const filterParts: FilterNode[] = [];
+  if (opts.filterAst) filterParts.push(opts.filterAst);
+  if (opts.category) {
+    if (opts.objectSlug === 'company') {
+      filterParts.push({ op: 'eq', field: 'lifecycle_stage', value: opts.category });
+    } else if (opts.objectSlug === 'deal') {
+      filterParts.push({ op: 'eq', field: 'status', value: opts.category });
+    }
+  }
+  if (opts.owner) {
+    filterParts.push({ op: 'eq', field: 'owner_id', value: opts.owner });
+  }
+  const filter: FilterNode | null =
+    filterParts.length === 0
+      ? null
+      : filterParts.length === 1
+        ? filterParts[0]!
+        : { op: 'and', children: filterParts };
+
+  const resolveSortableField = (rawField: string | null | undefined): string | null => {
+    if (!rawField) return null;
+    const standardSet = KERNEL_SORTABLE_FIELDS_BY_OBJECT[opts.objectSlug];
+    if (standardSet) {
+      if (opts.objectSlug === 'person' && rawField === 'name') return 'first_name';
+      return standardSet.has(rawField) ? rawField : null;
+    }
+    if (rawField === 'id' || rawField === 'display_name' || rawField === 'owner_id' || rawField === 'created_at' || rawField === 'updated_at') {
+      return rawField;
+    }
+    if (rawField === 'name') return 'display_name';
+    const customSlug = rawField.startsWith('custom:') ? rawField.slice(7) : rawField;
+    const customField = (opts.customFields ?? []).find((f) => String(f.slug ?? '') === customSlug);
+    return customField && customField.is_indexed ? customSlug : null;
+  };
+
+  let sort: { field: string; dir: 'asc' | 'desc' } | null = null;
+  const activeSortField = resolveSortableField(opts.sortField);
+  if (activeSortField) {
+    sort = { field: activeSortField, dir: opts.sortDir };
+  } else if (opts.lastSort && typeof opts.lastSort === 'object') {
+    const ls = opts.lastSort as { field?: unknown; dir?: unknown };
+    const fallbackSortField = resolveSortableField(typeof ls.field === 'string' ? ls.field : null);
+    if (fallbackSortField) {
+      sort = { field: fallbackSortField, dir: ls.dir === 'asc' ? 'asc' : 'desc' };
+    }
+  }
+
+  const columns = opts.visibleColumns
+    .filter((col) => {
+      if (CLIENT_ONLY_EXPORT_COLUMNS.has(col.key)) return false;
+      if (opts.objectSlug === 'company' && col.key === 'last_contacted_at') return false;
+      return true;
+    })
+    .map((col) => ({
+      key: col.key,
+      label: col.label,
+      ...(col.money ? { money: true } : {}),
+    }));
+
+  return {
+    filter,
+    sort,
+    columns: columns.length > 0 ? columns : [{ key: 'name', label: 'Name' }],
+    bom: true,
+  };
+}
+
 type DirectoryProps = Omit<React.ComponentProps<typeof Directory>, 'onDenied' | 'onDraftRemoved'>;
 
 export function DirectoryView(props: DirectoryProps) {
@@ -726,6 +846,9 @@ function Directory({
   const [truncated, setTruncated] = useState(initialHasMore);
   const [nextCursor, setNextCursor] = useState<unknown>(initialNextCursor);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [listsState, setListsState] = useState(lists);
   useEffect(() => {
     setListsState(lists);
@@ -2254,28 +2377,102 @@ function Directory({
     }
   };
 
-  const handleExportCsv = () => {
-    const exportRows = visibleColumns.some((c) => c.key === 'ai_score')
-      ? sortedRows.map((row) => ({
-          ...row,
-          ai_score: deriveAccountGrade(row, activeSlug).pillLabel,
-        }))
-      : sortedRows;
-    const csvContent = buildFilteredDirectoryCsv(activeSlug, exportRows, visibleColumns, { bom: true });
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const triggerCsvDownload = (blob: Blob, filename: string) => {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `archway-crm-${activeSlug}-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.download = filename;
     document.body.appendChild(link);
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
+  };
+
+  const handleExportRowsCsv = (targetRows: readonly Record<string, unknown>[], mode: 'loaded' | 'selected') => {
+    if (targetRows.length === 0) return;
+    setExportError(null);
+    const exportRows = visibleColumns.some((c) => c.key === 'ai_score')
+      ? targetRows.map((row) => ({
+          ...row,
+          ai_score: deriveAccountGrade(row, activeSlug).pillLabel,
+        }))
+      : targetRows;
+    const csvContent = buildFilteredDirectoryCsv(activeSlug, exportRows, visibleColumns, { bom: true });
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    triggerCsvDownload(blob, `archway-crm-${activeSlug}-${mode}-${new Date().toISOString().slice(0, 10)}.csv`);
+    const scopeWord = mode === 'selected' ? 'selected' : 'loaded';
     setBulkNotice(
-      `Exported ${sortedRows.length} ${activeSlug} record${sortedRows.length === 1 ? '' : 's'} to CSV.${
-        truncated ? ' More records match this filter, and only the loaded rows were exported.' : ''
+      `Exported ${targetRows.length} ${scopeWord} ${activeSlug} record${targetRows.length === 1 ? '' : 's'} to CSV.${
+        mode === 'loaded' && truncated
+          ? ' Use "Export all matching (CSV)" to export every matching record.'
+          : ''
       }`,
     );
+  };
+
+  const handleExportAllMatchingCsv = async () => {
+    if (exportingCsv) return;
+    setExportingCsv(true);
+    setExportError(null);
+    setBulkNotice(null);
+    try {
+      const payload = buildDirectoryExportRequest({
+        objectSlug: activeSlug,
+        filterAst,
+        category,
+        owner,
+        sortField,
+        sortDir,
+        lastSort: lastSort.current,
+        visibleColumns,
+        customFields,
+      });
+      const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/export.csv`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        if (res.status === 401) {
+          setExportError('Sign in required to export records.');
+          return;
+        }
+        if (res.status === 429) {
+          setExportError('Too many export requests. Wait a moment and try again.');
+          return;
+        }
+        const errJson = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
+        setExportError(
+          errJson?.error?.message ??
+            (res.status === 403
+              ? 'Your role policy does not allow exporting these records.'
+              : `Could not export records (${res.status}).`),
+        );
+        return;
+      }
+      const csvBlob = await res.blob();
+      const filename = parseExportFilename(res.headers.get('content-disposition'), activeSlug);
+      triggerCsvDownload(csvBlob, filename);
+      const exportTruncated = res.headers.get('x-export-truncated') === 'true';
+      const parsedCount = Number(res.headers.get('x-export-row-count') ?? '');
+      const hasCount = Number.isFinite(parsedCount) && parsedCount >= 0;
+      const countText = hasCount
+        ? `${parsedCount} matching ${activeSlug} record${parsedCount === 1 ? '' : 's'}`
+        : `all matching ${activeSlug} records`;
+      const clientFilterNote =
+        motionLaneFilter !== 'all' || (activeSlug === 'person' && Boolean(category))
+          ? ' Server export applies query filters, owner, and visible columns.'
+          : '';
+      setBulkNotice(
+        exportTruncated
+          ? `Exported ${countText} to CSV. Export reached the row limit and was truncated; narrow your filters to export the rest.${clientFilterNote}`
+          : `Exported ${countText} to CSV.${clientFilterNote}`,
+      );
+    } catch {
+      setExportError('Network error exporting CSV. Please try again.');
+    } finally {
+      setExportingCsv(false);
+    }
   };
 
   const closeChange = () => {
@@ -3726,7 +3923,9 @@ function Directory({
       <Button variant="ghost" aria-controls="crm-directory-tools"
         onClick={() => {setMoreOpen(false); requestAnimationFrame(() => searchInput.current?.focus());}}>Filter and view</Button>
       <Button variant="ghost" onClick={() => {setMoreOpen(false); showTask('import');}}>Import</Button>
-      <Button variant="ghost" disabled={!sortedRows.length} onClick={() => {setMoreOpen(false); handleExportCsv();}}>Export</Button>
+      <Button variant="ghost" disabled={exportingCsv || (!sortedRows.length && !truncated)} onClick={() => {setMoreOpen(false); void handleExportAllMatchingCsv();}}>Export all matching (CSV)</Button>
+      <Button variant="ghost" disabled={exportingCsv || !sortedRows.length} onClick={() => {setMoreOpen(false); handleExportRowsCsv(sortedRows, 'loaded');}}>Export loaded rows ({sortedRows.length})</Button>
+      {selectedRows.length > 0 && <Button variant="ghost" disabled={exportingCsv} onClick={() => {setMoreOpen(false); handleExportRowsCsv(selectedRows, 'selected');}}>Export selected ({selectedRows.length})</Button>}
     </div>}
     {isCustom && !owner && ownerFilter}
     {isCustom && viewMode === 'table' && <Button variant="ghost" onClick={() => {
@@ -3775,8 +3974,56 @@ function Directory({
           </Popover>}
           <Button id="import-records" className={activeSlug === 'company' ? 'crm-directory-desktop-action' : undefined}
             variant="secondary" onClick={() => showTask('import')}>Import</Button>
-          <Button className={activeSlug === 'company' ? 'crm-directory-desktop-action' : undefined}
-            variant="secondary" disabled={!sortedRows.length} onClick={handleExportCsv}>Export</Button>
+          <Popover open={exportOpen} onOpenChange={setExportOpen}>
+            <PopoverTrigger asChild>
+              <Button
+                className={activeSlug === 'company' ? 'crm-directory-desktop-action' : undefined}
+                variant="secondary"
+                disabled={exportingCsv || (!sortedRows.length && !truncated)}
+              >
+                {exportingCsv ? 'Exporting…' : 'Export'}
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="crm-view-options">
+              <div role="menu" aria-label="Export options" style={{ display: 'grid', gap: '0.25rem', minWidth: '14rem' }}>
+                <Button
+                  variant="ghost"
+                  role="menuitem"
+                  disabled={exportingCsv}
+                  onClick={() => {
+                    setExportOpen(false);
+                    void handleExportAllMatchingCsv();
+                  }}
+                >
+                  Export all matching (CSV)
+                </Button>
+                <Button
+                  variant="ghost"
+                  role="menuitem"
+                  disabled={exportingCsv || !sortedRows.length}
+                  onClick={() => {
+                    setExportOpen(false);
+                    handleExportRowsCsv(sortedRows, 'loaded');
+                  }}
+                >
+                  Export loaded rows ({sortedRows.length})
+                </Button>
+                {selectedRows.length > 0 && (
+                  <Button
+                    variant="ghost"
+                    role="menuitem"
+                    disabled={exportingCsv}
+                    onClick={() => {
+                      setExportOpen(false);
+                      handleExportRowsCsv(selectedRows, 'selected');
+                    }}
+                  >
+                    Export selected ({selectedRows.length})
+                  </Button>
+                )}
+              </div>
+            </PopoverContent>
+          </Popover>
           {allowNew && <Button ref={newRecordButton} variant={createOpen || previewRecordId || rulesOpen || colsOpen || actionsOpen || selectedIds.length > 0 || (viewMode === 'calendar' && expandedDay) ? 'secondary' : 'ink'} onClick={() => setCreateOpen(true)}>New {singular}</Button>}
         </PageActions>
       )}
@@ -4208,9 +4455,18 @@ function Directory({
           </section>
 
           {recordGroups && <Notice title={`Showing loaded ${plural.toLowerCase()}.`}
-            action={<Button variant="secondary" disabled={!sortedRows.length} onClick={handleExportCsv}>Export CSV</Button>}>
-            Export uses only the rows and columns loaded in this view. {sortedRows.length} shown of {rows.length} loaded.
+            action={<Button variant="secondary" disabled={exportingCsv || (!sortedRows.length && !truncated)} onClick={() => void handleExportAllMatchingCsv()}>{exportingCsv ? 'Exporting…' : 'Export all matching (CSV)'}</Button>}>
+            Groups summarize the {sortedRows.length} shown of {rows.length} loaded rows. Use Export all matching to download every matching record.
           </Notice>}
+          {exportError && (
+            <div className="crm-subtle-banner crm-read-notice" role="alert">
+              <TriangleAlert size={15} color="var(--ds-warning)" aria-hidden="true" />
+              <span>{exportError}</span>
+              <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setExportError(null)} aria-label="Dismiss export error">
+                <X size={13} />
+              </button>
+            </div>
+          )}
           {bulkNotice && (
             <div className="crm-subtle-banner" role="status">
               <span>{bulkNotice}</span>
@@ -4556,6 +4812,10 @@ function Directory({
 
                   </PopoverContent>
                 </Popover>
+                <Button variant="secondary" size="sm" disabled={bulkBusy || exportingCsv || !selectedRows.length}
+                  onClick={() => handleExportRowsCsv(selectedRows, 'selected')}>
+                  Export selected ({selectedRows.length})
+                </Button>
                 <Button variant="secondary" size="sm" disabled={bulkBusy || loading || paused || Boolean(readError || throttled) || !archiveTargets.length}
                   onClick={() => setArchiveReview(archiveTargets)}>
                   Archive
