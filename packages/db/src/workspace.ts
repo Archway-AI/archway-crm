@@ -337,6 +337,19 @@ export class CrmWorkspaceRepository {
     return res.rows[0] ?? null;
   }
 
+  async listHostCalendarHistory(orgId: string, hostOwnerId: string): Promise<CalendarEvidence[]> {
+    const res = await withOrgReadQuery<CalendarEvidence>(
+      this.pool,
+      orgId,
+      `SELECT owner_id, provider, status, (connect_binding_ref IS NULL) AS unbound
+       FROM public.crm_calendar_connections
+       WHERE owner_id = $1
+       ORDER BY updated_at DESC, id DESC`,
+      [hostOwnerId],
+    );
+    return res.rows;
+  }
+
   async computeFreeBusySlots(
     orgId: string,
     hostOwnerId: string | null,

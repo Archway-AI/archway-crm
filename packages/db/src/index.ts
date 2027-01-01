@@ -7,6 +7,7 @@ export * from './search.js';
 export * from './simulator.js';
 export * from './enterprise.js';
 export * from './revenue.js';
+export * from './booking-hours.js';
 export * from './workspace.js';
 export * from './coordination.js';
 export * from './oauth-vault.js';

@@ -472,7 +472,20 @@ test('assessMailboxSyncHealth flags degraded, pendingMessageIds, pending pages, 
   assert.equal(DEFAULT_MAILBOX_MAX_SYNC_AGE_MS, 15 * 60_000);
   assert.equal(resolveMailboxMaxSyncAgeMs({ env: {} }), 15 * 60_000);
   assert.equal(resolveMailboxMaxSyncAgeMs({ env: { NODE_ENV: 'production', CRM_MAILBOX_MAX_SYNC_AGE_MS: '0' } }), 15 * 60_000);
+  assert.equal(
+    resolveMailboxMaxSyncAgeMs({ env: { NODE_ENV: 'production', CRM_MAILBOX_MAX_SYNC_AGE_MS: '0.5' } }),
+    DEFAULT_MAILBOX_MAX_SYNC_AGE_MS,
+  );
+  assert.equal(
+    resolveMailboxMaxSyncAgeMs({ explicitMs: 0.5, env: { NODE_ENV: 'production' } }),
+    DEFAULT_MAILBOX_MAX_SYNC_AGE_MS,
+  );
+  assert.equal(
+    resolveMailboxMaxSyncAgeMs({ env: { NODE_ENV: 'test', CRM_MAILBOX_MAX_SYNC_AGE_MS: '   ' } }),
+    DEFAULT_MAILBOX_MAX_SYNC_AGE_MS,
+  );
   assert.equal(resolveMailboxMaxSyncAgeMs({ env: { NODE_ENV: 'test', CRM_MAILBOX_MAX_SYNC_AGE_MS: '0' } }), undefined);
+  assert.equal(resolveMailboxMaxSyncAgeMs({ env: { NODE_ENV: 'test', CRM_MAILBOX_MAX_SYNC_AGE_MS: '0.5' } }), undefined);
   assert.equal(resolveMailboxMaxSyncAgeMs({ env: { CRM_MAILBOX_MAX_SYNC_AGE_MS: '300000' } }), 300_000);
 });
 
@@ -1016,5 +1029,274 @@ test('Finding 3: drain_only recovery runs live /users/me/history catch-up from p
   assert.equal(s3CatchUp.nextCursor.historyId, '250');
   assert.equal(s3CatchUp.nextCursor.syncHealth, 'healthy');
   assert.equal(assessMailboxSyncHealth(s3CatchUp.nextCursor).healthy, true);
+});
+
+test('R3 P0-4A: expired Gmail reconciliation pageToken (HTTP 400 / 410) and historyPageToken (HTTP 400) reset cleanly from page 1 with fresh profile snapshot and recover healthy', async () => {
+  const t1 = new Date('2026-12-23T16:00:00.000Z');
+  const t2 = new Date('2026-12-23T18:00:00.000Z');
+  let clock = t1;
+  let profileVersion = 0;
+  let expireTokP3 = false;
+  const requestedUrls = [];
+
+  const gmail = new GmailWorkspaceAdapter({
+    maxRetries: 0,
+    retryBaseDelayMs: 0,
+    maxReconciliationPages: 2,
+    now: () => clock,
+    fetch: async (url) => {
+      const u = String(url);
+      requestedUrls.push(u);
+      if (u.includes('/users/me/history')) {
+        return new Response(JSON.stringify({ error: { code: 404, message: 'Start historyId too old' } }), { status: 404 });
+      }
+      if (u.endsWith('/users/me/profile')) {
+        profileVersion += 1;
+        return new Response(
+          JSON.stringify({ emailAddress: 'rep@archway.io', historyId: profileVersion === 1 ? '9100' : '9500' }),
+          { status: 200 },
+        );
+      }
+      if (u.includes('/users/me/messages?')) {
+        const pt = new URL(u).searchParams.get('pageToken');
+        if (pt === 'tok_p3_expired' && expireTokP3) {
+          return new Response(
+            JSON.stringify({ error: { code: 400, message: 'Invalid pageToken' } }),
+            { status: 400 },
+          );
+        }
+        if (!expireTokP3) {
+          if (!pt) {
+            return new Response(JSON.stringify({ messages: [{ id: 'p1_msg' }], nextPageToken: 'tok_p2' }), { status: 200 });
+          }
+          if (pt === 'tok_p2') {
+            return new Response(
+              JSON.stringify({ messages: [{ id: 'p2_msg' }], nextPageToken: 'tok_p3_expired' }),
+              { status: 200 },
+            );
+          }
+        } else {
+          // After expired-token reset, Gmail serves a fresh single-page reconciliation from page 1.
+          if (!pt) {
+            return new Response(JSON.stringify({ messages: [{ id: 'fresh_reply' }] }), { status: 200 });
+          }
+        }
+      }
+      const match = /\/users\/me\/messages\/([^?]+)/.exec(u);
+      if (match) {
+        return gmailDetailResponse({ id: match[1], from: `${match[1]}@northstar.io`, subject: `Subject ${match[1]}` });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+
+  // Tick 1: hits per-tick 2-page budget and persists tok_p3_expired
+  const tick1 = await gmail.sync(
+    { historyId: '100', lastHealthySyncAt: '2026-12-23T15:55:00.000Z', syncHealth: 'healthy' },
+    { accessToken: 'tok_exp_rec' },
+  );
+  assert.equal(tick1.nextCursor.syncHealth, 'degraded');
+  assert.equal(tick1.nextCursor.gmailReconcileNextPageToken, 'tok_p3_expired');
+  assert.equal(tick1.nextCursor.reconciliationPageToken, 'tok_p3_expired');
+  assert.equal(tick1.nextCursor.gmailReconcileTargetHistoryId, '9100');
+
+  // Tick 2: tok_p3_expired returns HTTP 400 Invalid pageToken -> resets cleanly from page 1 with fresh profile 9500 and recovers healthy!
+  expireTokP3 = true;
+  clock = t2;
+  const tick2 = await gmail.sync(tick1.nextCursor, { accessToken: 'tok_exp_rec' });
+  assert.deepEqual(tick2.messages.map((m) => m.externalMessageId), ['fresh_reply']);
+  assert.equal(tick2.nextCursor.historyId, '9500');
+  assert.equal(tick2.nextCursor.syncHealth, 'healthy');
+  assert.equal(tick2.nextCursor.lastHealthySyncAt, t2.toISOString());
+  assert.equal('gmailReconcileNextPageToken' in tick2.nextCursor, false);
+  assert.equal('reconciliationPageToken' in tick2.nextCursor, false);
+  assert.equal('reconciliationRequired' in tick2.nextCursor, false);
+  assert.equal('gmailReconcilePending' in tick2.nextCursor, false);
+  assert.equal(assessMailboxSyncHealth(tick2.nextCursor, { now: t2 }).healthy, true);
+  assert.equal(profileVersion, 2, 'must fetch fresh /users/me/profile snapshot after expired pageToken reset');
+
+  // HTTP 410 on expired reconciliation pageToken also resets cleanly from page 1
+  const gmail410 = new GmailWorkspaceAdapter({
+    maxRetries: 0,
+    retryBaseDelayMs: 0,
+    now: () => t2,
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.endsWith('/users/me/profile')) {
+        return new Response(JSON.stringify({ emailAddress: 'rep@archway.io', historyId: '9600' }), { status: 200 });
+      }
+      if (u.includes('/users/me/messages?')) {
+        const pt = new URL(u).searchParams.get('pageToken');
+        if (pt === 'tok_410_gone') {
+          return new Response(JSON.stringify({ error: { code: 410, message: 'Gone' } }), { status: 410 });
+        }
+        return new Response(JSON.stringify({ messages: [{ id: 'recovered_410' }] }), { status: 200 });
+      }
+      if (u.includes('/users/me/messages/recovered_410')) {
+        return gmailDetailResponse({ id: 'recovered_410', from: 'buyer@northstar.io', subject: 'Recovered 410' });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+  const out410 = await gmail410.sync(
+    {
+      historyId: '100',
+      syncHealth: 'degraded',
+      reconciliationRequired: true,
+      gmailReconcilePending: true,
+      reconciliationPageToken: 'tok_410_gone',
+      gmailReconcileNextPageToken: 'tok_410_gone',
+      pendingTargetHistoryId: '9100',
+      gmailReconcileTargetHistoryId: '9100',
+    },
+    { accessToken: 'tok_410' },
+  );
+  assert.deepEqual(out410.messages.map((m) => m.externalMessageId), ['recovered_410']);
+  assert.equal(out410.nextCursor.historyId, '9600');
+  assert.equal(out410.nextCursor.syncHealth, 'healthy');
+  assert.equal('gmailReconcileNextPageToken' in out410.nextCursor, false);
+
+  // HTTP 400 on expired historyPageToken switches to clean reconciliation from page 1 and recovers healthy
+  const gmailHist400 = new GmailWorkspaceAdapter({
+    maxRetries: 0,
+    retryBaseDelayMs: 0,
+    now: () => t2,
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/users/me/history') && u.includes('pageToken=hist_tok_expired')) {
+        return new Response(JSON.stringify({ error: { code: 400, message: 'Invalid pageToken' } }), { status: 400 });
+      }
+      if (u.endsWith('/users/me/profile')) {
+        return new Response(JSON.stringify({ emailAddress: 'rep@archway.io', historyId: '9700' }), { status: 200 });
+      }
+      if (u.includes('/users/me/messages?')) {
+        return new Response(JSON.stringify({ messages: [{ id: 'recovered_hist_400' }] }), { status: 200 });
+      }
+      if (u.includes('/users/me/messages/recovered_hist_400')) {
+        return gmailDetailResponse({ id: 'recovered_hist_400', from: 'lead@northstar.io', subject: 'Recovered hist 400' });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+  const outHist400 = await gmailHist400.sync(
+    {
+      historyId: '100',
+      historyPageToken: 'hist_tok_expired',
+      pendingTargetHistoryId: '200',
+      syncHealth: 'degraded',
+    },
+    { accessToken: 'tok_hist_400' },
+  );
+  assert.deepEqual(outHist400.messages.map((m) => m.externalMessageId), ['recovered_hist_400']);
+  assert.equal(outHist400.nextCursor.historyId, '9700');
+  assert.equal(outHist400.nextCursor.syncHealth, 'healthy');
+  assert.equal('historyPageToken' in outHist400.nextCursor, false);
+});
+
+test('R3 P0-4A: persistent HTTP 400 after expired pageToken reset does not infinite-loop and clears dead tokens cleanly', async () => {
+  const fixedNow = new Date('2026-12-23T18:30:00.000Z');
+
+  // Case A: expired pageToken -> reset -> page 1 also returns HTTP 400
+  let page1LoopCalls = 0;
+  const gmailPersistentPage1 = new GmailWorkspaceAdapter({
+    maxRetries: 0,
+    retryBaseDelayMs: 0,
+    now: () => fixedNow,
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.endsWith('/users/me/profile')) {
+        return new Response(JSON.stringify({ emailAddress: 'rep@archway.io', historyId: '9800' }), { status: 200 });
+      }
+      if (u.includes('/users/me/messages?')) {
+        page1LoopCalls += 1;
+        return new Response(JSON.stringify({ error: { code: 400, message: 'Invalid pageToken' } }), { status: 400 });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+
+  const persistentOut = await gmailPersistentPage1.sync(
+    {
+      historyId: '100',
+      lastHealthySyncAt: '2026-12-23T15:55:00.000Z',
+      syncHealth: 'degraded',
+      reconciliationRequired: true,
+      gmailReconcilePending: true,
+      reconciliationPageToken: 'tok_p3_expired',
+      gmailReconcileNextPageToken: 'tok_p3_expired',
+      pendingTargetHistoryId: '9100',
+      gmailReconcileTargetHistoryId: '9100',
+      reconciliationQuery: 'after:1797954900',
+      reconciliationPagesFetched: 2,
+      gmailReconcilePagesProcessed: 2,
+      pendingPages: true,
+    },
+    { accessToken: 'tok_persist_400' },
+  );
+  assert.equal(page1LoopCalls, 2, 'must attempt expired token once and restarted page 1 once without looping');
+  assert.equal(persistentOut.nextCursor.historyId, '100');
+  assert.equal(persistentOut.nextCursor.syncHealth, 'degraded');
+  assert.equal(persistentOut.nextCursor.reconciliationRequired, true);
+  assert.equal(persistentOut.nextCursor.gmailReconcilePending, true);
+  assert.equal('gmailReconcileNextPageToken' in persistentOut.nextCursor, false);
+  assert.equal('reconciliationPageToken' in persistentOut.nextCursor, false);
+  assert.equal('historyPageToken' in persistentOut.nextCursor, false);
+  assert.equal('gmailReconcileTargetHistoryId' in persistentOut.nextCursor, false);
+  assert.equal('pendingTargetHistoryId' in persistentOut.nextCursor, false);
+  assert.equal('pendingPages' in persistentOut.nextCursor, false);
+  assert.match(String(persistentOut.nextCursor.lastSyncError), /400/);
+
+  // Case B: expired pageToken -> reset -> page 1 succeeds with bad nextPageToken -> page 2 returns HTTP 400 -> stops after single reset and clears dead token
+  let page2LoopCalls = 0;
+  const gmailPersistentPage2 = new GmailWorkspaceAdapter({
+    maxRetries: 0,
+    retryBaseDelayMs: 0,
+    now: () => fixedNow,
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.endsWith('/users/me/profile')) {
+        return new Response(JSON.stringify({ emailAddress: 'rep@archway.io', historyId: '9900' }), { status: 200 });
+      }
+      if (u.includes('/users/me/messages?')) {
+        page2LoopCalls += 1;
+        const pt = new URL(u).searchParams.get('pageToken');
+        if (pt) {
+          return new Response(JSON.stringify({ error: { code: 400, message: 'Invalid pageToken' } }), { status: 400 });
+        }
+        return new Response(
+          JSON.stringify({ messages: [{ id: 'p1_partial' }], nextPageToken: 'tok_also_bad' }),
+          { status: 200 },
+        );
+      }
+      if (u.includes('/users/me/messages/p1_partial')) {
+        return gmailDetailResponse({ id: 'p1_partial', from: 'buyer@northstar.io', subject: 'Page 1 ok' });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+
+  const persistentP2Out = await gmailPersistentPage2.sync(
+    {
+      historyId: '100',
+      syncHealth: 'degraded',
+      reconciliationRequired: true,
+      gmailReconcilePending: true,
+      reconciliationPageToken: 'tok_p3_expired',
+      gmailReconcileNextPageToken: 'tok_p3_expired',
+      pendingTargetHistoryId: '9100',
+      gmailReconcileTargetHistoryId: '9100',
+    },
+    { accessToken: 'tok_persist_p2_400' },
+  );
+  assert.equal(page2LoopCalls, 3, 'expected expired tok_p3_expired (400) -> page 1 (200) -> tok_also_bad (400) and stop');
+  assert.deepEqual(persistentP2Out.messages.map((m) => m.externalMessageId), ['p1_partial']);
+  assert.equal(persistentP2Out.nextCursor.historyId, '100');
+  assert.equal(persistentP2Out.nextCursor.syncHealth, 'degraded');
+  assert.equal(persistentP2Out.nextCursor.reconciliationRequired, true);
+  assert.equal(persistentP2Out.nextCursor.gmailReconcilePending, true);
+  assert.equal('gmailReconcileNextPageToken' in persistentP2Out.nextCursor, false);
+  assert.equal('reconciliationPageToken' in persistentP2Out.nextCursor, false);
+  assert.equal('pendingPages' in persistentP2Out.nextCursor, false);
+  assert.match(String(persistentP2Out.nextCursor.lastSyncError), /400/);
 });
 

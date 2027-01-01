@@ -1133,6 +1133,149 @@ test('R3 P0-5: OAuthTokenBroker.fetchExternalCalendarBusy models verified, local
   assert.equal(gOkRes.synced, true);
   assert.equal(gOkRes.busy.length, 1);
   assert.equal(gOkRes.error, null);
+
+  // 5. Revoked or errored external calendar (no active row, non-active history) -> unavailable (fail-closed)
+  const makeHistoryBroker = (activeRow, historyRows) => {
+    const mockPool = {
+      connect: async () => ({
+        release() {},
+        async query(sql) {
+          const text = String(sql);
+          if (text.includes('AS unbound')) {
+            return { rows: historyRows, rowCount: historyRows.length };
+          }
+          if (text.includes('FROM public.crm_calendar_connections')) {
+            return { rows: activeRow ? [activeRow] : [], rowCount: activeRow ? 1 : 0 };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+      }),
+    };
+    return new OAuthTokenBroker({
+      pool: mockPool,
+      stateSigningSecret: 'calendar_status_secret_32_bytes_002',
+      env: { TEST_CAL_TOK: 'live_cal_token' },
+      fetchImpl: async () => {
+        throw new Error('should not fetch when revoked/error');
+      },
+    });
+  };
+
+  const revokedBroker = makeHistoryBroker(null, [
+    { owner_id: 'rep_1', provider: 'google_calendar', status: 'revoked', unbound: false },
+  ]);
+  const revokedRes = await revokedBroker.fetchExternalCalendarBusy('org_cal', 'rep_1');
+  assert.equal(revokedRes.availability_status, 'unavailable');
+  assert.equal(revokedRes.synced, false);
+  assert.equal(revokedRes.provider, 'google_calendar');
+  assert.match(String(revokedRes.error), /revoked or unavailable/i);
+
+  const errorCalBroker = makeHistoryBroker(null, [
+    { owner_id: 'rep_1', provider: 'm365_calendar', status: 'error', unbound: false },
+  ]);
+  const errorCalRes = await errorCalBroker.fetchExternalCalendarBusy('org_cal', 'rep_1');
+  assert.equal(errorCalRes.availability_status, 'unavailable');
+  assert.equal(errorCalRes.synced, false);
+  assert.equal(errorCalRes.provider, 'm365_calendar');
+
+  // 6. Active local row alongside revoked external row cannot hide revocation -> unavailable
+  const maskedRevokedBroker = makeHistoryBroker(
+    {
+      id: 'cal_local',
+      owner_id: 'rep_1',
+      provider: 'local',
+      calendar_email: 'rep@archway.example',
+      connect_binding_ref: null,
+      timezone: 'UTC',
+      meeting_link_template: null,
+    },
+    [
+      { owner_id: 'rep_1', provider: 'local', status: 'active', unbound: true },
+      { owner_id: 'rep_1', provider: 'google_calendar', status: 'revoked', unbound: false },
+    ],
+  );
+  const maskedRevokedRes = await maskedRevokedBroker.fetchExternalCalendarBusy('org_cal', 'rep_1');
+  assert.equal(maskedRevokedRes.availability_status, 'unavailable');
+  assert.equal(maskedRevokedRes.provider, 'google_calendar');
+});
+
+test('R3 P0-4A: runOrgMailboxSyncSweep preserves cleared pageToken on persistent HTTP 400 rather than re-injecting dead token', async () => {
+  const persistedCursors = [];
+  const degradedUpdates = [];
+  const mockClient = {
+    release() {},
+    async query(sql, params) {
+      const text = sql.replace(/\s+/g, ' ').trim();
+      if (/^(BEGIN|COMMIT|ROLLBACK|SELECT set_config)/.test(text)) return { rows: [], rowCount: 0 };
+      if (text.includes('UPDATE public.crm_mailboxes')) {
+        degradedUpdates.push({ sql: text, params });
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+
+  const gmail = new GmailWorkspaceAdapter({
+    maxRetries: 0,
+    retryBaseDelayMs: 0,
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.endsWith('/users/me/profile')) {
+        return new Response(JSON.stringify({ emailAddress: 'rep@archway.example', historyId: '9999' }), { status: 200 });
+      }
+      if (u.includes('/users/me/messages?')) {
+        return new Response(JSON.stringify({ error: { code: 400, message: 'Invalid pageToken' } }), { status: 400 });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+
+  const out = await runOrgMailboxSyncSweep(
+    {
+      pool: { connect: async () => mockClient },
+      repo: {},
+      phase2: {
+        async listMailboxes() {
+          return [
+            {
+              id: '01944444-3000-7000-8000-000000000599',
+              provider: 'gmail',
+              status: 'active',
+              email_address: 'rep@archway.example',
+              connect_binding_ref: 'connect:google/rep',
+              privacy_tier: 'metadata_only',
+              cursor_json: {
+                historyId: '100',
+                syncHealth: 'degraded',
+                reconciliationRequired: true,
+                gmailReconcilePending: true,
+                reconciliationPageToken: 'tok_p3_expired',
+                gmailReconcileNextPageToken: 'tok_p3_expired',
+                pendingTargetHistoryId: '9100',
+                gmailReconcileTargetHistoryId: '9100',
+              },
+            },
+          ];
+        },
+        async ingestMailboxMessages(_ctx, mailboxId, _msgs, nextCursor) {
+          persistedCursors.push({ mailboxId, nextCursor });
+          return { syncedCount: 0, deduplicatedCount: 0, updatedPeopleIds: [], inbound: new Map() };
+        },
+      },
+      resolveConnectToken: async () => 'tok_gmail_sweep',
+      adapters: { gmail },
+    },
+    'org_expired_token_sweep',
+  );
+
+  assert.equal(out.mailboxesPolled, 1);
+  assert.deepEqual(out.failedMailboxIds, ['01944444-3000-7000-8000-000000000599']);
+  assert.equal(degradedUpdates.length, 0, 'cleared degraded cursor should be written via ingestMailboxMessages without re-merging stale DB cursor');
+  assert.equal(persistedCursors.length, 1);
+  assert.equal(persistedCursors[0].nextCursor.syncHealth, 'degraded');
+  assert.equal(persistedCursors[0].nextCursor.reconciliationRequired, true);
+  assert.equal('gmailReconcileNextPageToken' in persistedCursors[0].nextCursor, false);
+  assert.equal('reconciliationPageToken' in persistedCursors[0].nextCursor, false);
 });
 
 test('runOrgMailboxSyncSweep persists syncHealth=degraded on mailbox sync failure and surfaces degraded Gmail partial sync errors', async () => {

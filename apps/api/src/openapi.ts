@@ -304,6 +304,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
           {
             code: { type: 'string' },
             message: { type: 'string' },
+            retryable: { type: 'boolean' },
             details: anyObj,
             remediation: anyObj,
           },

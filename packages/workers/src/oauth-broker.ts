@@ -5,6 +5,7 @@ import {
   CrmPhase2Repository,
   CrmRepository,
   CrmWorkspaceRepository,
+  workingHoursOnly,
   type ActorContext,
   type OAuthBindingMetadata,
 } from '@archwayai/crm-db';
@@ -453,6 +454,26 @@ export class OAuthTokenBroker {
   }> {
     const cal = await this.workspace.getActiveCalendarConnection(orgId, hostOwnerId);
     if (!cal || !cal.connect_binding_ref || cal.provider === 'local') {
+      const normalizedHost = hostOwnerId?.trim() || null;
+      const history = normalizedHost
+        ? await this.workspace.listHostCalendarHistory(orgId, normalizedHost)
+        : undefined;
+      const isWorkingHoursOnly = workingHoursOnly(
+        normalizedHost,
+        history,
+        cal ? { owner_id: cal.owner_id, provider: cal.provider } : null,
+        cal?.provider ?? null,
+      );
+      if (!isWorkingHoursOnly) {
+        const externalRow = history?.find((row) => row.status !== 'active' || !row.unbound);
+        return {
+          availability_status: 'unavailable',
+          synced: false,
+          provider: externalRow?.provider ?? cal?.provider ?? null,
+          busy: [],
+          error: 'External calendar connection is revoked or unavailable; reconnect required',
+        };
+      }
       return {
         availability_status: 'local_only',
         synced: false,

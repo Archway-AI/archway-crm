@@ -24,3 +24,24 @@ export function bookingAvailability(data: {
       (provider === null || provider === 'local' || external)) return 'working_hours';
   return 'unavailable';
 }
+
+export type BookingSubmitOutcome =
+  | 'booked'
+  | 'expired'
+  | 'slot_taken'
+  | 'calendar_unavailable'
+  | 'unconfirmed'
+  | 'error';
+
+export function bookingSubmitOutcome(
+  status: number,
+  data: { ok?: boolean; error?: { code?: string } } | null | undefined,
+): BookingSubmitOutcome {
+  const code = data?.error?.code;
+  if (status >= 200 && status < 300 && data?.ok === true) return 'booked';
+  if (code === 'INVALID_PORTAL_TOKEN' || code === 'PORTAL_TOKEN_INVALID') return 'expired';
+  if (status === 409) return 'slot_taken';
+  if (status === 503 && code === 'CALENDAR_AVAILABILITY_UNAVAILABLE') return 'calendar_unavailable';
+  if (status >= 500 || (status >= 200 && status < 300)) return 'unconfirmed';
+  return 'error';
+}

@@ -378,11 +378,14 @@ export function resolveMailboxMaxSyncAgeMs(opts: {
   const isProduction = env.NODE_ENV === 'production';
 
   const parseCandidate = (val: unknown): number | null | 'disabled' => {
-    if (val === undefined || val === null || val === '') return null;
-    const num = typeof val === 'number' ? val : Number(String(val).trim());
-    if (!Number.isFinite(num) || num < 0) return null;
-    if (num === 0) return isProduction ? null : 'disabled';
-    return Math.trunc(num);
+    if (val === undefined || val === null) return null;
+    const raw = typeof val === 'number' ? val : String(val).trim();
+    if (raw === '') return null;
+    const parsed = typeof raw === 'number' ? raw : Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) return null;
+    const num = Math.trunc(parsed);
+    if (num <= 0) return isProduction ? null : 'disabled';
+    return num;
   };
 
   for (const candidate of [opts.explicitMs, opts.depsMs, env.CRM_MAILBOX_MAX_SYNC_AGE_MS]) {
@@ -1022,6 +1025,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
     let pagesFetched = 0;
     let hasMadeProgress = messages.length > 0;
     let switchedToReconcile = false;
+    let hasResetExpiredPageToken = false;
 
     // After draining pending IDs cleanly, advance the working watermark and catch up on
     // any replies received during the outage before allowing syncHealth to flip healthy.
@@ -1109,6 +1113,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
           (mode.kind === 'messages_reconcile' && !mode.pageToken && !hasStaleTargetHistoryId)
         ) {
           targetHistoryId = null;
+          activeReconciliationQuery = null;
         }
         if (hasMadeProgress || pagesFetched > 0 || switchedToReconcile) {
           lastError = `Gmail API sync failed (${fetched.error})`;
@@ -1133,6 +1138,35 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         continue;
       }
 
+      const isExpiredPageToken =
+        (mode.kind === 'messages_reconcile' &&
+          Boolean(mode.pageToken) &&
+          (res.status === 400 || res.status === 410)) ||
+        (mode.kind === 'history' &&
+          Boolean(mode.pageToken) &&
+          (res.status === 400 || res.status === 410));
+
+      if (isExpiredPageToken) {
+        const errText = await res.text().catch(() => '');
+        reconciliationRequired = true;
+        activeHistoryPageToken = null;
+        activeReconciliationPageToken = null;
+        activeReconciliationQuery = null;
+        reconciliationPagesFetched = 0;
+        targetHistoryId = null;
+        hasStaleTargetHistoryId = false;
+        liveCatchUpRequired = false;
+        switchedToReconcile = true;
+        if (!hasResetExpiredPageToken) {
+          hasResetExpiredPageToken = true;
+          mode = { kind: 'messages_reconcile', pageToken: null };
+          continue;
+        }
+        lastError = `Gmail API sync failed (${res.status}): ${errText}`;
+        failedDetailCount += 1;
+        break;
+      }
+
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
         if (
@@ -1140,6 +1174,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
           (mode.kind === 'messages_reconcile' && !mode.pageToken && !hasStaleTargetHistoryId)
         ) {
           targetHistoryId = null;
+          activeReconciliationQuery = null;
         }
         if (hasMadeProgress || pagesFetched > 0 || switchedToReconcile) {
           lastError = `Gmail API sync failed (${res.status}): ${errText}`;
