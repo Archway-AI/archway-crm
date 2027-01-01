@@ -88,7 +88,7 @@ BEGIN
       invalid_app := true;
     END IF;
   END LOOP;
-  -- Migration 0035 has 102 CRM tables. Check the sensitive relations by name too.
+  -- Migration 0036 has 102 CRM tables. Check the sensitive relations by name too.
   IF table_count < 102 OR EXISTS (
     SELECT FROM unnest(ARRAY['crm_people','crm_companies','crm_deals','crm_audit_events',
       'crm_config_revisions','crm_cadence_dispatch_claims','crm_connections_outbox',
@@ -200,6 +200,30 @@ BEGIN
   IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid = to_regclass('public.crm_deals')
     AND tgname = 'crm_deals_validate_pipeline_stage' AND NOT tgisinternal AND tgenabled = 'O') THEN
     failures := failures || ARRAY['deal stage integrity trigger'];
+  END IF;
+
+  IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = to_regclass('public.crm_agent_proposals')
+    AND conname = 'crm_agent_proposals_kind_check'
+    AND pg_get_constraintdef(oid) LIKE '%cadence_send%') THEN
+    failures := failures || ARRAY['cadence_send proposal kind constraint'];
+  END IF;
+
+  IF to_regclass('public.crm_agent_proposals_pending_cadence_step_uidx') IS NULL THEN
+    failures := failures || ARRAY['pending cadence_send proposal unique index'];
+  END IF;
+
+  IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.crm_cadence_runs')
+    AND attname = 'origin_actor_type' AND atttypid = 'text'::regtype AND attnotnull AND NOT attisdropped) THEN
+    failures := failures || ARRAY['cadence origin_actor_type column'];
+  END IF;
+
+  IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.crm_quotes')
+      AND attname = 'rest_idempotency_key' AND atttypid = 'text'::regtype AND NOT attisdropped)
+     OR NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.crm_bookings')
+      AND attname = 'rest_idempotency_key' AND atttypid = 'text'::regtype AND NOT attisdropped)
+     OR NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.crm_import_manifests')
+      AND attname = 'rest_idempotency_key' AND atttypid = 'text'::regtype AND NOT attisdropped) THEN
+    failures := failures || ARRAY['rest_idempotency_key linkage columns'];
   END IF;
 
   IF cardinality(failures) > 0 THEN

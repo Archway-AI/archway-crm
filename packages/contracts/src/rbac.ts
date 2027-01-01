@@ -139,6 +139,7 @@ export const playbookRuleActionSchema = z.discriminatedUnion('type', [
       'buying_committee_add',
       'opt_out_compliance',
       'portal_link_send',
+      'cadence_send',
     ]),
     risk: z.enum(['low', 'standard', 'high']).default('standard'),
     headline: z.string().min(1).max(200),

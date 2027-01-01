@@ -1,4 +1,4 @@
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import { sha256Hex } from '@archwayai/crm-contracts/server';
 import { withOrgTx, withOrgWriteQuery } from './pool.js';
 
@@ -24,10 +24,33 @@ export interface RestIdempotencyDigestOptions {
   warrantHeader?: string | null;
 }
 
+export type StaleClaimReconciliationOutcome =
+  | { kind: 'allow_reclaim' }
+  | { kind: 'completed'; statusCode: number; contentType: string | null; responseBody: string }
+  | { kind: 'receipt_uncertain'; statusCode?: number | null; details?: Record<string, unknown> };
+
+export type ReconcileStaleIdempotencyClaimFn = (
+  client: PoolClient,
+  staleRow: {
+    orgId: string;
+    actorScope: string;
+    idempotencyKey: string;
+    requestDigestSha256: string;
+    createdAt: string;
+    updatedAt: string;
+  },
+) => Promise<StaleClaimReconciliationOutcome>;
+
 export interface ClaimRestIdempotencyInput extends RestIdempotencyKeyRef {
   ttlMs?: number;
   staleInProgressMs?: number;
   nowMs?: number;
+  /**
+   * Optional crash-interruption reconciler invoked BEFORE reclaiming a stale `in_progress` row.
+   * When a durable business side effect already committed, returns `completed` or `receipt_uncertain`
+   * so the handler is NEVER re-executed after an abrupt crash between commit and receipt persistence.
+   */
+  reconcileStaleClaim?: ReconcileStaleIdempotencyClaimFn;
 }
 
 export interface CompleteRestIdempotencyInput extends OwnedRestIdempotencyRef {
@@ -54,8 +77,16 @@ export type ClaimRestIdempotencyResult =
   | { kind: 'claimed'; claimToken: string }
   | { kind: 'conflict' }
   | { kind: 'in_progress' }
-  | { kind: 'receipt_uncertain'; statusCode: number | null }
-  | { kind: 'replay'; statusCode: number; contentType: string | null; responseBody: string };
+  | { kind: 'receipt_uncertain'; statusCode: number | null; details?: Record<string, unknown> }
+  | { kind: 'replay'; statusCode: number; contentType: string | null; responseBody: string }
+  | { kind: 'reconciled'; statusCode: number; contentType: string | null; responseBody: string };
+
+interface LockedRestIdempotencyRow extends RestIdempotencyRow {
+  created_at: string;
+  updated_at: string;
+  is_expired: boolean;
+  is_stale_in_progress: boolean;
+}
 
 interface RestIdempotencyRow {
   request_digest_sha256: string;
@@ -181,6 +212,43 @@ const CLAIM_UPSERT_SQL = `
   RETURNING updated_at::text AS claim_token
 `;
 
+export async function completeRestIdempotencyKeyOnClient(
+  client: PoolClient,
+  orgId: string,
+  input: CompleteRestIdempotencyInput,
+): Promise<boolean> {
+  const nowIso = input.nowMs !== undefined ? new Date(input.nowMs).toISOString() : null;
+  const ttlMs = Math.max(1_000, input.ttlMs ?? DEFAULT_REST_IDEMPOTENCY_TTL_MS);
+  const res = await client.query(
+    `UPDATE public.crm_rest_idempotency_keys
+     SET state = 'completed',
+         status_code = $5,
+         content_type = $6,
+         response_body = $7,
+         updated_at = COALESCE($9::timestamptz, clock_timestamp()),
+         expires_at = COALESCE($9::timestamptz, clock_timestamp()) + ($8::double precision * interval '1 millisecond')
+     WHERE org_id = $1
+       AND actor_scope = $2
+       AND idempotency_key = $3
+       AND request_digest_sha256 = $4
+       AND state = 'in_progress'
+       AND updated_at = $10::timestamptz`,
+    [
+      orgId,
+      input.actorScope,
+      input.idempotencyKey,
+      input.requestDigestSha256,
+      input.statusCode,
+      input.contentType,
+      input.responseBody,
+      ttlMs,
+      nowIso,
+      input.claimToken,
+    ],
+  );
+  return (res.rowCount ?? 0) === 1;
+}
+
 export class CrmRestIdempotencyRepository {
   private claimCounter = 0;
 
@@ -220,6 +288,99 @@ export class CrmRestIdempotencyRepository {
            )`,
           [orgId, nowIso],
         );
+      }
+
+      if (input.reconcileStaleClaim) {
+        const lockedRes = await client.query<LockedRestIdempotencyRow>(
+          `SELECT request_digest_sha256,
+                  state,
+                  status_code,
+                  content_type,
+                  response_body,
+                  created_at::text AS created_at,
+                  updated_at::text AS updated_at,
+                  (expires_at <= COALESCE($4::timestamptz, clock_timestamp())) AS is_expired,
+                  (
+                    state = 'in_progress'
+                    AND updated_at <= COALESCE($4::timestamptz, clock_timestamp()) - ($5::double precision * interval '1 millisecond')
+                  ) AS is_stale_in_progress
+           FROM public.crm_rest_idempotency_keys
+           WHERE org_id = $1
+             AND actor_scope = $2
+             AND idempotency_key = $3
+           FOR UPDATE`,
+          [orgId, input.actorScope, input.idempotencyKey, nowIso, staleInProgressMs],
+        );
+        const locked = lockedRes.rows[0];
+        if (locked && locked.state === 'in_progress' && (locked.is_stale_in_progress || locked.is_expired)) {
+          const outcome = await input.reconcileStaleClaim(client, {
+            orgId,
+            actorScope: input.actorScope,
+            idempotencyKey: input.idempotencyKey,
+            requestDigestSha256: locked.request_digest_sha256,
+            createdAt: locked.created_at,
+            updatedAt: locked.updated_at,
+          });
+          if (outcome.kind === 'completed') {
+            await client.query(
+              `UPDATE public.crm_rest_idempotency_keys
+               SET state = 'completed',
+                   status_code = $4,
+                   content_type = $5,
+                   response_body = $6,
+                   updated_at = COALESCE($8::timestamptz, clock_timestamp()),
+                   expires_at = COALESCE($8::timestamptz, clock_timestamp()) + ($7::double precision * interval '1 millisecond')
+               WHERE org_id = $1
+                 AND actor_scope = $2
+                 AND idempotency_key = $3`,
+              [
+                orgId,
+                input.actorScope,
+                input.idempotencyKey,
+                outcome.statusCode,
+                outcome.contentType,
+                outcome.responseBody,
+                ttlMs,
+                nowIso,
+              ],
+            );
+            if (locked.request_digest_sha256 !== input.requestDigestSha256) {
+              return { kind: 'conflict' };
+            }
+            return {
+              kind: 'reconciled',
+              statusCode: outcome.statusCode,
+              contentType: outcome.contentType,
+              responseBody: outcome.responseBody,
+            };
+          }
+          if (outcome.kind === 'receipt_uncertain') {
+            const uncertainStatus =
+              typeof outcome.statusCode === 'number' && outcome.statusCode >= 100 && outcome.statusCode <= 599
+                ? Math.trunc(outcome.statusCode)
+                : null;
+            await client.query(
+              `UPDATE public.crm_rest_idempotency_keys
+               SET state = 'receipt_uncertain',
+                   status_code = $4,
+                   content_type = NULL,
+                   response_body = NULL,
+                   updated_at = COALESCE($5::timestamptz, clock_timestamp())
+               WHERE org_id = $1
+                 AND actor_scope = $2
+                 AND idempotency_key = $3`,
+              [orgId, input.actorScope, input.idempotencyKey, uncertainStatus, nowIso],
+            );
+            if (locked.request_digest_sha256 !== input.requestDigestSha256) {
+              return { kind: 'conflict' };
+            }
+            return {
+              kind: 'receipt_uncertain',
+              statusCode: uncertainStatus,
+              ...(outcome.details ? { details: outcome.details } : {}),
+            };
+          }
+        }
       }
 
       const insertRes = await client.query<ClaimTokenRow>(CLAIM_UPSERT_SQL, claimParams);

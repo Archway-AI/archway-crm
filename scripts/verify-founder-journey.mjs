@@ -3626,7 +3626,7 @@ async function main() {
         );
         assert.equal(verifyOut.stdout.trim(), 'CRM_RESTORE_READY', `Unexpected verify-restore.sql output: ${verifyOut.stdout}`);
 
-        // Assert exact 102 FORCE RLS tables and 35 applied migrations on the RESTORED database
+        // Assert exact 102 FORCE RLS tables and 36 applied migrations on the RESTORED database
         const restoredMeta = (
           await restoreAdminPool.query(`
             SELECT
@@ -3639,7 +3639,7 @@ async function main() {
           `)
         ).rows[0];
         assert.equal(restoredMeta.rls_tables, 102, `Expected 102 FORCE RLS tables on restored DB, got ${restoredMeta.rls_tables}`);
-        assert.equal(restoredMeta.mig_count, 35, `Expected 35 migrations on restored DB, got ${restoredMeta.mig_count}`);
+        assert.equal(restoredMeta.mig_count, 36, `Expected 36 migrations on restored DB, got ${restoredMeta.mig_count}`);
 
         // Connect as unprivileged crm_app to the RESTORED database & verify discovery functions + EXACT row parity
         const restoreAppUrl = new URL(restoreAdminUrl.toString());
@@ -3693,7 +3693,7 @@ async function main() {
         );
         assert.equal(restoredDailySend.sendCount, 1);
 
-        return `pg_dump(${Math.round(dumpSizeBytes / 1024)}KB)->restore(${restoreDbName.slice(0, 22)}..)->CRM_RESTORE_READY (102 RLS, 35 migs, 8/8 tables exact parity)`;
+        return `pg_dump(${Math.round(dumpSizeBytes / 1024)}KB)->restore(${restoreDbName.slice(0, 22)}..)->CRM_RESTORE_READY (102 RLS, 36 migs, 8/8 tables exact parity)`;
       } finally {
         await restoreAppPool?.end().catch(() => {});
         await restoreAdminPool?.end().catch(() => {});

@@ -93,6 +93,7 @@ export interface ImportManifestRecord {
   committed_chunks_json: number[];
   reconciliation_json: Partial<ImportReconciliationSummary>;
   status: 'running' | 'completed' | 'partial' | 'failed';
+  rest_idempotency_key?: string | null;
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -2389,7 +2390,7 @@ export class CrmRepository {
       `UPDATE public.crm_agent_proposals
        SET status = 'expired', updated_at = now()
        WHERE org_id = $1 AND person_id = ANY($2::uuid[]) AND status = 'pending'
-         AND (kind = 'reply_response' OR payload_json ? 'from_email')`,
+         AND (kind IN ('reply_response', 'cadence_send') OR payload_json ? 'from_email')`,
       [orgId, withdrawnIds],
     );
     await client.query(
@@ -3571,6 +3572,8 @@ export class CrmRepository {
       buyerRoomUrl?: string | null;
       pdfUrl?: string | null;
       attemptedAt?: string;
+      restIdempotencyKey?: string | null;
+      onBeforeCommitTx?: (client: PoolClient, quote: Record<string, unknown>) => Promise<void>;
     },
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
@@ -3611,6 +3614,7 @@ export class CrmRepository {
            ledger_action_id = $5,
            ledger_receipt_id = $6,
            provider_message_id = $7,
+           rest_idempotency_key = COALESCE($8, rest_idempotency_key),
            updated_at = now()
          WHERE id = $1
            AND status NOT IN ('accepted', 'expired', 'superseded')
@@ -3623,6 +3627,7 @@ export class CrmRepository {
           opts.ledgerActionId,
           opts.ledgerReceiptId,
           opts.providerMessageId,
+          opts.restIdempotencyKey ?? null,
         ],
       );
       const quote = res.rows[0];
@@ -3659,6 +3664,9 @@ export class CrmRepository {
         ledger_receipt_id: opts.ledgerReceiptId,
         provider_message_id: opts.providerMessageId,
       });
+      if (opts.onBeforeCommitTx) {
+        await opts.onBeforeCommitTx(client, quote);
+      }
       return quote;
     });
   }
@@ -3667,6 +3675,10 @@ export class CrmRepository {
     ctx: ActorContext,
     quoteId: string,
     attempt: QuoteDeliveryAttempt,
+    opts?: {
+      restIdempotencyKey?: string | null;
+      onBeforeCommitTx?: (client: PoolClient, quote: Record<string, unknown>) => Promise<void>;
+    },
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const res = await client.query<Record<string, unknown>>(
@@ -3677,6 +3689,7 @@ export class CrmRepository {
            ledger_action_id = COALESCE($5, ledger_action_id),
            ledger_receipt_id = COALESCE($6, ledger_receipt_id),
            provider_message_id = COALESCE($7, provider_message_id),
+           rest_idempotency_key = COALESCE($8, rest_idempotency_key),
            updated_at = now()
          WHERE id = $1
          RETURNING *`,
@@ -3688,6 +3701,7 @@ export class CrmRepository {
           attempt.ledger_action_id,
           attempt.ledger_receipt_id,
           attempt.message_id,
+          opts?.restIdempotencyKey ?? null,
         ],
       );
       const quote = res.rows[0];
@@ -3733,6 +3747,9 @@ export class CrmRepository {
         });
       }
 
+      if (opts?.onBeforeCommitTx) {
+        await opts.onBeforeCommitTx(client, quote);
+      }
       return quote;
     });
   }
@@ -4208,6 +4225,7 @@ export class CrmRepository {
       totalSourceRows: number;
       totalChunks: number;
       resume?: boolean;
+      restIdempotencyKey?: string | null;
     },
   ): Promise<{ manifest: ImportManifestRecord; resumed: boolean }> {
     const canonicalizeMapping = (mapping: unknown): string => {
@@ -4294,8 +4312,8 @@ export class CrmRepository {
 
       const createdRes = await client.query<ImportManifestRecord>(
         `INSERT INTO public.crm_import_manifests
-           (org_id, object_slug, unique_field, file_sha256, mapping_json, chunk_size, total_source_rows, total_chunks, committed_chunks_json, reconciliation_json, status, created_by)
-         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, '[]'::jsonb, '{}'::jsonb, 'running', $9)
+           (org_id, object_slug, unique_field, file_sha256, mapping_json, chunk_size, total_source_rows, total_chunks, committed_chunks_json, reconciliation_json, status, rest_idempotency_key, created_by)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, '[]'::jsonb, '{}'::jsonb, 'running', $9, $10)
          RETURNING *`,
         [
           ctx.orgId,
@@ -4306,6 +4324,7 @@ export class CrmRepository {
           input.chunkSize,
           input.totalSourceRows,
           input.totalChunks,
+          input.restIdempotencyKey ?? null,
           ctx.actorId,
         ],
       );

@@ -621,6 +621,47 @@ export async function fetchWarrantByActionId(actionId: string): Promise<WarrantD
   return { mode: 'unavailable', warrant: null, errorStatus: live.status, errorMessage: live.error };
 }
 
+export interface AgentProposalRecord {
+  id: string;
+  org_id?: string;
+  kind: string;
+  intent: string;
+  confidence_bps?: number;
+  risk: string;
+  status: string;
+  object_slug: string;
+  record_id: string;
+  deal_id?: string | null;
+  person_id?: string | null;
+  person_email?: string | null;
+  person_name?: string | null;
+  headline: string;
+  rationale: string;
+  draft_reply_subject?: string | null;
+  draft_reply_text?: string | null;
+  payload_json?: Record<string, unknown>;
+  ledger_action_id?: string | null;
+  ledger_receipt_id?: string | null;
+  created_by?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export async function fetchAgentProposals(
+  opts: { status?: 'pending' | 'approved' | 'declined' | 'executed' | 'expired' | 'all'; limit?: number } = {},
+): Promise<AgentProposalRecord[]> {
+  const status = opts.status ?? 'pending';
+  const limit = opts.limit ?? 50;
+  const qs = new URLSearchParams({ status, limit: String(limit) });
+  const live = await crmServerFetch<{ ok: boolean; proposals?: AgentProposalRecord[] }>(
+    `/v1/agent-proposals?${qs.toString()}`,
+  );
+  if (live.ok && Array.isArray(live.data.proposals)) {
+    return live.data.proposals;
+  }
+  return [];
+}
+
 export async function fetchDirectoryRecords(slug: string, filter?: unknown, sort?: unknown) {
   const live = await crmServerFetch<{ rows: Array<Record<string, unknown>>; nextCursor: unknown }>(
     `/v1/objects/${encodeURIComponent(slug)}/query`,

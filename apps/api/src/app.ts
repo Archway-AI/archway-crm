@@ -128,6 +128,7 @@ import {
   beginOutboundMailIntent,
   checkEmailSuppression,
   completeOutboundMailIntent,
+  completeRestIdempotencyKeyOnClient,
   consumeAgentMutationBudget,
   currentFiscalQuarter,
   DEFAULT_REST_IDEMPOTENCY_HEARTBEAT_MS,
@@ -366,6 +367,12 @@ import {
 } from './revival-and-evidence.js';
 import { computeWebLeadQualification, findStarterPack, WORKSPACE_STARTER_PACKS } from './starter-packs.js';
 import { resolveProposalApproval } from './proposal-reply.js';
+import { decideCadenceSendProposal } from './cadence-proposal-decide.js';
+import {
+  reconcilePublicBookingStaleClaim,
+  resolveCriticalRouteStaleClaimReconciler,
+  type RestIdempotencyRequestContext,
+} from './idempotency-reconcile.js';
 import { computeWebIntentSignal, parseTrackerEvents, renderArchwayTrackerScript } from './web-tracker.js';
 import {
   authenticateStandaloneUserBearer,
@@ -461,6 +468,7 @@ type ApiVariables = {
   actor: ActorContext;
   scimScopes?: string[];
   authMeta?: RequestAuthMeta;
+  restIdempotency?: RestIdempotencyRequestContext;
 };
 
 export function createCrmApp(cfg: CrmApiConfig) {
@@ -733,6 +741,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     contentType: string | null,
     responseBody: string,
     idemKey: string,
+    opts?: { reconciled?: boolean },
   ): Response => {
     const nullBody = isNullBodyStatus(status);
     const isBodyOmitted = contentType === IDEMPOTENCY_UNCACHED_CONTENT_TYPE;
@@ -741,6 +750,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
       'x-idempotency-replayed': 'true',
       'x-idempotency-key': idemKey,
     };
+    if (opts?.reconciled) {
+      headers['x-idempotency-reconciled'] = 'true';
+    }
     if (isBodyOmitted) {
       headers['x-idempotency-body-omitted'] = 'true';
     }
@@ -3920,12 +3932,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
       const actorScope = buildRestIdempotencyActorScope(actor.actorId, c.req.method, c.req.path);
 
       if (restIdempotency) {
+        const reconcileStaleClaim = resolveCriticalRouteStaleClaimReconciler(c.req.method, c.req.path);
         const claimResult = await restIdempotency.claim(actor.orgId, {
           actorScope,
           idempotencyKey: idemKey,
           requestDigestSha256: requestDigest,
           ttlMs: IDEMPOTENCY_TTL_MS,
           staleInProgressMs: idempotencyStaleInProgressMs,
+          ...(reconcileStaleClaim ? { reconcileStaleClaim } : {}),
         });
 
         if (claimResult.kind === 'conflict') {
@@ -3968,11 +3982,22 @@ export function createCrmApp(cfg: CrmApiConfig) {
                   idempotency_key: idemKey,
                   prior_status: claimResult.statusCode,
                   reconciliation_required: true,
+                  ...(claimResult.details ?? {}),
                 },
                 remediation: buildErrorRemediation('IDEMPOTENCY_RECEIPT_UNCERTAIN'),
               },
             },
             409,
+          );
+        }
+
+        if (claimResult.kind === 'reconciled') {
+          return buildIdempotentReplayResponse(
+            claimResult.statusCode,
+            claimResult.contentType,
+            claimResult.responseBody,
+            idemKey,
+            { reconciled: true },
           );
         }
 
@@ -3988,6 +4013,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         let activeClaimToken = claimResult.claimToken;
         let leaseTouchInFlight: Promise<void> | null = null;
         let settlingLease = false;
+        let completedInTx = false;
         const leaseHeartbeat = setInterval(() => {
           if (settlingLease || leaseTouchInFlight) return;
           leaseTouchInFlight = restIdempotency
@@ -4018,88 +4044,114 @@ export function createCrmApp(cfg: CrmApiConfig) {
           }
         };
 
+        c.set('restIdempotency', {
+          idempotencyKey: idemKey,
+          actorScope,
+          requestDigestSha256: requestDigest,
+          ttlMs: IDEMPOTENCY_TTL_MS,
+          getClaimToken: () => activeClaimToken,
+          pauseHeartbeat: async () => {
+            await stopLeaseHeartbeat();
+            return activeClaimToken;
+          },
+          markCompletedInTx: () => {
+            completedInTx = true;
+          },
+          isCompletedInTx: () => completedInTx,
+        });
+
         let completed = false;
         let shouldRelease = true;
         try {
           await runWithLocalLedgerActor(actor, () => next());
           await stopLeaseHeartbeat();
-          const status = c.res.status;
-          if (isCacheableIdempotentStatus(status)) {
-            const isSuccess2xx = status >= 200 && status < 300;
-            const compactBody = buildCompactUncachedReceiptBody(status);
-            const tryCompactComplete = async (): Promise<boolean> => {
-              try {
-                return await restIdempotency.complete(actor.orgId, {
-                  actorScope,
-                  idempotencyKey: idemKey,
-                  requestDigestSha256: requestDigest,
-                  claimToken: activeClaimToken,
-                  statusCode: status,
-                  contentType: IDEMPOTENCY_UNCACHED_CONTENT_TYPE,
-                  responseBody: compactBody,
-                  ttlMs: IDEMPOTENCY_TTL_MS,
-                });
-              } catch {
-                return false;
-              }
-            };
-            const tryMarkReceiptUncertain = async (): Promise<void> => {
-              try {
-                await restIdempotency.markReceiptUncertain(actor.orgId, {
-                  actorScope,
-                  idempotencyKey: idemKey,
-                  requestDigestSha256: requestDigest,
-                  claimToken: activeClaimToken,
-                  statusCode: status,
-                });
-              } catch {
-                // Keep claim row unreleased even if PostgreSQL is temporarily unreachable.
-              }
-            };
-
-            const captured = await captureCacheableIdempotentResponse(c.res);
-            if (captured) {
-              try {
-                completed = await restIdempotency.complete(actor.orgId, {
-                  actorScope,
-                  idempotencyKey: idemKey,
-                  requestDigestSha256: requestDigest,
-                  claimToken: activeClaimToken,
-                  statusCode: status,
-                  contentType: captured.contentType,
-                  responseBody: captured.responseBody,
-                  ttlMs: IDEMPOTENCY_TTL_MS,
-                });
-                if (!completed && isSuccess2xx) {
-                  await tryMarkReceiptUncertain();
+          if (completedInTx) {
+            completed = true;
+            shouldRelease = false;
+            try {
+              c.header('X-Idempotency-Key', idemKey);
+            } catch {
+              // Ignore if downstream returned an immutable Response header map
+            }
+          } else {
+            const status = c.res.status;
+            if (isCacheableIdempotentStatus(status)) {
+              const isSuccess2xx = status >= 200 && status < 300;
+              const compactBody = buildCompactUncachedReceiptBody(status);
+              const tryCompactComplete = async (): Promise<boolean> => {
+                try {
+                  return await restIdempotency.complete(actor.orgId, {
+                    actorScope,
+                    idempotencyKey: idemKey,
+                    requestDigestSha256: requestDigest,
+                    claimToken: activeClaimToken,
+                    statusCode: status,
+                    contentType: IDEMPOTENCY_UNCACHED_CONTENT_TYPE,
+                    responseBody: compactBody,
+                    ttlMs: IDEMPOTENCY_TTL_MS,
+                  });
+                } catch {
+                  return false;
                 }
-                shouldRelease = false;
-              } catch {
+              };
+              const tryMarkReceiptUncertain = async (): Promise<void> => {
+                try {
+                  await restIdempotency.markReceiptUncertain(actor.orgId, {
+                    actorScope,
+                    idempotencyKey: idemKey,
+                    requestDigestSha256: requestDigest,
+                    claimToken: activeClaimToken,
+                    statusCode: status,
+                  });
+                } catch {
+                  // Keep claim row unreleased even if PostgreSQL is temporarily unreachable.
+                }
+              };
+
+              const captured = await captureCacheableIdempotentResponse(c.res);
+              if (captured) {
+                try {
+                  completed = await restIdempotency.complete(actor.orgId, {
+                    actorScope,
+                    idempotencyKey: idemKey,
+                    requestDigestSha256: requestDigest,
+                    claimToken: activeClaimToken,
+                    statusCode: status,
+                    contentType: captured.contentType,
+                    responseBody: captured.responseBody,
+                    ttlMs: IDEMPOTENCY_TTL_MS,
+                  });
+                  if (!completed && isSuccess2xx) {
+                    await tryMarkReceiptUncertain();
+                  }
+                  shouldRelease = false;
+                } catch {
+                  completed = await tryCompactComplete();
+                  if (!completed && isSuccess2xx) {
+                    await tryMarkReceiptUncertain();
+                  }
+                  shouldRelease = !completed && !isSuccess2xx;
+                }
+              } else {
                 completed = await tryCompactComplete();
                 if (!completed && isSuccess2xx) {
                   await tryMarkReceiptUncertain();
                 }
                 shouldRelease = !completed && !isSuccess2xx;
               }
-            } else {
-              completed = await tryCompactComplete();
-              if (!completed && isSuccess2xx) {
-                await tryMarkReceiptUncertain();
-              }
-              shouldRelease = !completed && !isSuccess2xx;
-            }
 
-            if (completed) {
-              try {
-                c.header('X-Idempotency-Key', idemKey);
-              } catch {
-                // Ignore if downstream returned an immutable Response header map
+              if (completed) {
+                try {
+                  c.header('X-Idempotency-Key', idemKey);
+                } catch {
+                  // Ignore if downstream returned an immutable Response header map
+                }
               }
             }
           }
         } finally {
           await stopLeaseHeartbeat();
-          if (shouldRelease) {
+          if (shouldRelease && !completedInTx) {
             await restIdempotency
               .release(actor.orgId, {
                 actorScope,
@@ -5157,7 +5209,31 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(403, 'WARRANT_REQUIRED', 'Issuing a quote requires a verified Action Ledger warrant');
     }
 
-    const out = await executeGovernedQuoteSend(mcpRuntime, actor, quote, recipient, warrantToken);
+    const idemCtx = c.get('restIdempotency');
+    let completedIdemInTx = false;
+    const out = await executeGovernedQuoteSend(mcpRuntime, actor, quote, recipient, warrantToken, {
+      restIdempotencyKey: idemCtx?.idempotencyKey ?? null,
+      ...(idemCtx
+        ? {
+            onBeforeCommitTx: async (client, committedResponse) => {
+              const claimToken = await idemCtx.pauseHeartbeat();
+              completedIdemInTx = await completeRestIdempotencyKeyOnClient(client, actor.orgId, {
+                actorScope: idemCtx.actorScope,
+                idempotencyKey: idemCtx.idempotencyKey,
+                requestDigestSha256: idemCtx.requestDigestSha256,
+                claimToken,
+                statusCode: 200,
+                contentType: 'application/json; charset=utf-8',
+                responseBody: JSON.stringify({ ok: true, ...committedResponse }),
+                ttlMs: idemCtx.ttlMs,
+              });
+            },
+          }
+        : {}),
+    });
+    if (completedIdemInTx && idemCtx) {
+      idemCtx.markCompletedInTx();
+    }
     if (!out.simulated) {
       await events.emit(actor.orgId, 'crm_quote_issued', {
         quote_id: String(quote.id),
@@ -7820,50 +7896,172 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.post('/v1/public/bookings/:token', async (c) => {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
-    const parsed = publicBookingSubmitSchema.parse(await c.req.json());
-    const portal = await phase2.resolvePortalToken(verified.orgId, verified.tokenSha256, 'booking_link');
-    const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
-    const hostOwnerId =
-      typeof portalCfg.host_owner_id === 'string' && portalCfg.host_owner_id.trim()
-        ? portalCfg.host_owner_id.trim()
-        : portal.created_by
-          ? String(portal.created_by)
-          : null;
-    const startMs = Date.parse(parsed.slot_start_at);
-    const externalBusy =
-      Number.isFinite(startMs) && startMs > Date.now()
-        ? await oauthBroker.fetchExternalCalendarBusy(verified.orgId, hostOwnerId, {
-            fromDate: new Date(startMs - 2 * 3_600_000),
-            daysAhead: 1,
-          })
-        : { availability_status: 'local_only' as const, synced: false, provider: null, busy: [], error: null };
+    const rawBody = await c.req.raw.clone().text().catch(() => '');
+    const parsed = publicBookingSubmitSchema.parse(rawBody ? JSON.parse(rawBody) : await c.req.json());
 
-    if (externalBusy.availability_status === 'unavailable') {
-      return c.json(
-        {
-          ok: false,
-          error: {
-            code: 'CALENDAR_AVAILABILITY_UNAVAILABLE',
-            message:
-              'External calendar availability could not be verified right now. Please try booking again shortly.',
-            retryable: true,
-            details: {
-              availability_status: 'unavailable',
-              provider: externalBusy.provider,
+    const idemKey = c.req.header('idempotency-key')?.trim();
+    const usePublicIdem = Boolean(idemKey && idemKey.length <= 128 && restIdempotency);
+    let publicActorScope = '';
+    let publicDigest = '';
+    let publicClaimToken = '';
+    let publicCompletedInTx = false;
+    let publicShouldRelease = false;
+
+    if (usePublicIdem && idemKey && restIdempotency) {
+      const reqUrl = new URL(c.req.url, 'http://local');
+      publicActorScope = buildRestIdempotencyActorScope(
+        `public_booking:${verified.tokenSha256.slice(0, 32)}`,
+        'POST',
+        '/v1/public/bookings/:token',
+      );
+      publicDigest = computeRestIdempotencyDigest('POST', c.req.path, rawBody, {
+        searchParams: reqUrl.searchParams,
+      });
+      const claimResult = await restIdempotency.claim(verified.orgId, {
+        actorScope: publicActorScope,
+        idempotencyKey: idemKey,
+        requestDigestSha256: publicDigest,
+        ttlMs: IDEMPOTENCY_TTL_MS,
+        staleInProgressMs: idempotencyStaleInProgressMs,
+        reconcileStaleClaim: reconcilePublicBookingStaleClaim,
+      });
+      if (claimResult.kind === 'conflict') {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'IDEMPOTENCY_KEY_REUSED',
+              message: 'Idempotency-Key was already used with a different booking payload.',
+              remediation: buildErrorRemediation('IDEMPOTENCY_KEY_REUSED'),
             },
           },
-        },
-        503,
-      );
+          409,
+        );
+      }
+      if (claimResult.kind === 'in_progress') {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'IDEMPOTENCY_REQUEST_IN_PROGRESS',
+              message: 'A booking request with this Idempotency-Key is currently in progress. Retry shortly.',
+            },
+          },
+          409,
+          { 'retry-after': '1' },
+        );
+      }
+      if (claimResult.kind === 'receipt_uncertain') {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'IDEMPOTENCY_RECEIPT_UNCERTAIN',
+              message:
+                'A prior booking request with this Idempotency-Key may have committed, but its durable receipt could not be saved.',
+              details: {
+                idempotency_key: idemKey,
+                prior_status: claimResult.statusCode,
+                reconciliation_required: true,
+                ...(claimResult.details ?? {}),
+              },
+              remediation: buildErrorRemediation('IDEMPOTENCY_RECEIPT_UNCERTAIN'),
+            },
+          },
+          409,
+        );
+      }
+      if (claimResult.kind === 'reconciled') {
+        return buildIdempotentReplayResponse(
+          claimResult.statusCode,
+          claimResult.contentType,
+          claimResult.responseBody,
+          idemKey,
+          { reconciled: true },
+        );
+      }
+      if (claimResult.kind === 'replay') {
+        return buildIdempotentReplayResponse(
+          claimResult.statusCode,
+          claimResult.contentType,
+          claimResult.responseBody,
+          idemKey,
+        );
+      }
+      publicClaimToken = claimResult.claimToken;
+      publicShouldRelease = true;
     }
 
-    const out = await phase2.createPublicBooking(verified.orgId, verified.tokenSha256, parsed, {
-      externalBusy: externalBusy.busy,
-    });
-    const dispatched = await buyerEffects.dispatchByKey(verified.orgId, out.outboxEffectKey);
+    try {
+      const portal = await phase2.resolvePortalToken(verified.orgId, verified.tokenSha256, 'booking_link');
+      const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+      const hostOwnerId =
+        typeof portalCfg.host_owner_id === 'string' && portalCfg.host_owner_id.trim()
+          ? portalCfg.host_owner_id.trim()
+          : portal.created_by
+            ? String(portal.created_by)
+            : null;
+      const startMs = Date.parse(parsed.slot_start_at);
+      const externalBusy =
+        Number.isFinite(startMs) && startMs > Date.now()
+          ? await oauthBroker.fetchExternalCalendarBusy(verified.orgId, hostOwnerId, {
+              fromDate: new Date(startMs - 2 * 3_600_000),
+              daysAhead: 1,
+            })
+          : { availability_status: 'local_only' as const, synced: false, provider: null, busy: [], error: null };
 
-    return c.json(
-      {
+      if (externalBusy.availability_status === 'unavailable') {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'CALENDAR_AVAILABILITY_UNAVAILABLE',
+              message:
+                'External calendar availability could not be verified right now. Please try booking again shortly.',
+              retryable: true,
+              details: {
+                availability_status: 'unavailable',
+                provider: externalBusy.provider,
+              },
+            },
+          },
+          503,
+        );
+      }
+
+      const out = await phase2.createPublicBooking(verified.orgId, verified.tokenSha256, parsed, {
+        externalBusy: externalBusy.busy,
+        restIdempotencyKey: usePublicIdem ? idemKey : null,
+        ...(usePublicIdem && idemKey
+          ? {
+              onBeforeCommitTx: async (client, committed) => {
+                publicCompletedInTx = await completeRestIdempotencyKeyOnClient(client, verified.orgId, {
+                  actorScope: publicActorScope,
+                  idempotencyKey: idemKey,
+                  requestDigestSha256: publicDigest,
+                  claimToken: publicClaimToken,
+                  statusCode: 201,
+                  contentType: 'application/json; charset=utf-8',
+                  responseBody: JSON.stringify({
+                    ok: true,
+                    booking: committed.booking,
+                    personId: committed.personId,
+                    companyId: committed.companyId,
+                    availability_status: externalBusy.availability_status,
+                    delivery_pending: true,
+                  }),
+                  ttlMs: IDEMPOTENCY_TTL_MS,
+                });
+              },
+            }
+          : {}),
+      });
+      if (publicCompletedInTx) {
+        publicShouldRelease = false;
+      }
+      const dispatched = await buyerEffects.dispatchByKey(verified.orgId, out.outboxEffectKey);
+
+      const responsePayload = {
         ok: true,
         booking: out.booking,
         personId: out.personId,
@@ -7873,9 +8071,23 @@ export function createCrmApp(cfg: CrmApiConfig) {
         calendar_event: dispatched.calendarEvent,
         delivery_pending: dispatched.deliveryPending,
         ...(dispatched.deliveryPending ? { pending_effects: dispatched.pendingEffects } : {}),
-      },
-      201,
-    );
+      };
+      if (usePublicIdem && idemKey) {
+        c.header('X-Idempotency-Key', idemKey);
+      }
+      return c.json(responsePayload, 201);
+    } finally {
+      if (publicShouldRelease && !publicCompletedInTx && restIdempotency && idemKey) {
+        await restIdempotency
+          .release(verified.orgId, {
+            actorScope: publicActorScope,
+            idempotencyKey: idemKey,
+            requestDigestSha256: publicDigest,
+            claimToken: publicClaimToken,
+          })
+          .catch(() => {});
+      }
+    }
   });
 
   // =========================================================================
@@ -10215,7 +10427,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
       hasApprovalWarrant = true;
     }
     const out = await advanceRepCadenceStep(workerDeps, actor, cadenceId, { hasApprovalWarrant });
-    return c.json({ ok: true, ...out });
+    return c.json({
+      ok: true,
+      ...out,
+      ...(out.proposalId ? { proposal_id: out.proposalId } : {}),
+      ...(out.governanceUrl ? { governance_url: out.governanceUrl } : {}),
+    });
   });
 
   app.post('/v1/cadences/:id/pause', async (c) => {
@@ -10253,16 +10470,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot import CSV');
     const parsed = chunkedCsvIngestRequestSchema.parse(await c.req.json());
+    const idemCtx = c.get('restIdempotency');
     try {
       const out = await runChunkedCsvIngest(workerDeps, actor, {
         objectSlug: parsed.object_slug,
         uniqueField: parsed.unique_field,
         csvText: parsed.csv_text,
         chunkSize: parsed.chunk_size,
+        chunkIndex: parsed.chunk_index,
         manifestId: parsed.manifest_id,
         fileSha256: parsed.file_sha256,
         resume: parsed.resume,
         mapping: parsed.mapping,
+        restIdempotencyKey: idemCtx?.idempotencyKey ?? null,
       });
       return c.json({ ok: true, ...out }, 201);
     } catch (err) {
@@ -10643,6 +10863,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     if (proposal.status !== 'pending') {
       throw new CrmDomainError(409, 'PROPOSAL_ALREADY_DECIDED', 'This proposal already has a decision. Refresh to review it.');
+    }
+
+    if (proposal.kind === 'cadence_send') {
+      const cadenceResult = await decideCadenceSendProposal(
+        {
+          workerDeps,
+          wave6,
+          phase2,
+          effectiveLedger: effectiveLedger ?? null,
+          emitEvent: async (orgId, eventName, props) => {
+            await events.emit(orgId, eventName, props);
+          },
+          isAgentActor,
+        },
+        actor,
+        proposal,
+        parsed,
+        c.req.header('x-archway-warrant') ?? undefined,
+      );
+      return c.json(cadenceResult.body, cadenceResult.status as 200 | 202);
     }
 
     if (parsed.decision === 'decline') {

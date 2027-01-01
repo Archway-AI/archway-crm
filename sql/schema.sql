@@ -508,7 +508,7 @@ CREATE TABLE public.crm_agent_proposals (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT crm_agent_proposals_confidence_bps_check CHECK (((confidence_bps >= 0) AND (confidence_bps <= 10000))),
-    CONSTRAINT crm_agent_proposals_kind_check CHECK ((kind = ANY (ARRAY['reply_response'::text, 'quote_revision'::text, 'stage_move'::text, 'buying_committee_add'::text, 'opt_out_compliance'::text, 'portal_link_send'::text]))),
+    CONSTRAINT crm_agent_proposals_kind_check CHECK ((kind = ANY (ARRAY['reply_response'::text, 'quote_revision'::text, 'stage_move'::text, 'buying_committee_add'::text, 'opt_out_compliance'::text, 'portal_link_send'::text, 'cadence_send'::text]))),
     CONSTRAINT crm_agent_proposals_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
     CONSTRAINT crm_agent_proposals_risk_check CHECK ((risk = ANY (ARRAY['low'::text, 'standard'::text, 'high'::text]))),
     CONSTRAINT crm_agent_proposals_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'approved'::text, 'declined'::text, 'executed'::text, 'expired'::text])))
@@ -604,8 +604,10 @@ CREATE TABLE public.crm_bookings (
     status text DEFAULT 'confirmed'::text NOT NULL,
     notes text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    rest_idempotency_key text,
     CONSTRAINT crm_bookings_check CHECK ((slot_end_at > slot_start_at)),
     CONSTRAINT crm_bookings_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_bookings_rest_idempotency_key_len_check CHECK (((rest_idempotency_key IS NULL) OR ((length(rest_idempotency_key) >= 1) AND (length(rest_idempotency_key) <= 128)))),
     CONSTRAINT crm_bookings_status_check CHECK ((status = ANY (ARRAY['confirmed'::text, 'cancelled'::text, 'rescheduled'::text])))
 );
 
@@ -734,9 +736,11 @@ CREATE TABLE public.crm_cadence_runs (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     variant_key text DEFAULT 'A'::text NOT NULL,
     scheduler_polled_at timestamp with time zone,
+    origin_actor_type text DEFAULT 'human'::text NOT NULL,
     CONSTRAINT crm_cadence_runs_cadence_slug_check CHECK ((cadence_slug ~ '^[a-z][a-z0-9_]{1,62}$'::text)),
     CONSTRAINT crm_cadence_runs_current_step_check CHECK ((current_step >= 0)),
     CONSTRAINT crm_cadence_runs_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_cadence_runs_origin_actor_type_check CHECK ((origin_actor_type = ANY (ARRAY['human'::text, 'agent'::text, 'system'::text]))),
     CONSTRAINT crm_cadence_runs_status_check CHECK ((status = ANY (ARRAY['active'::text, 'paused'::text, 'completed'::text, 'stopped_reply'::text, 'stopped_consent'::text, 'stopped_deal_closed'::text, 'cancelled'::text]))),
     CONSTRAINT crm_cadence_runs_variant_key_check CHECK ((variant_key = ANY (ARRAY['A'::text, 'B'::text])))
 );
@@ -1594,11 +1598,13 @@ CREATE TABLE public.crm_import_manifests (
     created_by text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    rest_idempotency_key text,
     CONSTRAINT crm_import_manifests_chunk_size_check CHECK (((chunk_size >= 1) AND (chunk_size <= 1000))),
     CONSTRAINT crm_import_manifests_created_by_check CHECK (((length(btrim(created_by)) >= 1) AND (length(btrim(created_by)) <= 160))),
     CONSTRAINT crm_import_manifests_file_sha256_check CHECK ((file_sha256 ~ '^[0-9a-f]{64}$'::text)),
     CONSTRAINT crm_import_manifests_object_slug_check CHECK ((object_slug ~ '^[a-z][a-z0-9_]{1,62}$'::text)),
     CONSTRAINT crm_import_manifests_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_import_manifests_rest_idempotency_key_len_check CHECK (((rest_idempotency_key IS NULL) OR ((length(rest_idempotency_key) >= 1) AND (length(rest_idempotency_key) <= 128)))),
     CONSTRAINT crm_import_manifests_status_check CHECK ((status = ANY (ARRAY['running'::text, 'completed'::text, 'partial'::text, 'failed'::text]))),
     CONSTRAINT crm_import_manifests_total_chunks_check CHECK ((total_chunks >= 0)),
     CONSTRAINT crm_import_manifests_total_source_rows_check CHECK ((total_source_rows >= 0)),
@@ -2523,11 +2529,13 @@ CREATE TABLE public.crm_quotes (
     delivery_status text DEFAULT 'not_sent'::text NOT NULL,
     delivery_attempts_json jsonb DEFAULT '[]'::jsonb NOT NULL,
     buyer_room_url text,
+    rest_idempotency_key text,
     CONSTRAINT crm_quotes_currency_check CHECK ((currency ~ '^[A-Z]{3}$'::text)),
     CONSTRAINT crm_quotes_delivery_attempts_json_check CHECK ((jsonb_typeof(delivery_attempts_json) = 'array'::text)),
     CONSTRAINT crm_quotes_delivery_status_check CHECK ((delivery_status = ANY (ARRAY['not_sent'::text, 'simulated'::text, 'queued'::text, 'provider_accepted'::text, 'delivered'::text, 'failed'::text]))),
     CONSTRAINT crm_quotes_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
     CONSTRAINT crm_quotes_payment_status_check CHECK ((payment_status = ANY (ARRAY['unpaid'::text, 'pending'::text, 'paid'::text, 'waived'::text]))),
+    CONSTRAINT crm_quotes_rest_idempotency_key_len_check CHECK (((rest_idempotency_key IS NULL) OR ((length(rest_idempotency_key) >= 1) AND (length(rest_idempotency_key) <= 128)))),
     CONSTRAINT crm_quotes_status_check CHECK ((status = ANY (ARRAY['draft'::text, 'pending_approval'::text, 'sent'::text, 'accepted'::text, 'expired'::text, 'superseded'::text]))),
     CONSTRAINT crm_quotes_total_cents_check CHECK ((total_cents >= 0)),
     CONSTRAINT crm_quotes_version_num_check CHECK ((version_num > 0))
@@ -4761,6 +4769,12 @@ CREATE INDEX crm_agent_leases_org_expires_idx ON public.crm_agent_leases USING b
 CREATE INDEX crm_agent_principals_status_idx ON public.crm_agent_principals USING btree (org_id, status);
 
 --
+-- Name: crm_agent_proposals_pending_cadence_step_uidx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX crm_agent_proposals_pending_cadence_step_uidx ON public.crm_agent_proposals USING btree (org_id, ((payload_json ->> 'cadence_run_id'::text)), (((payload_json ->> 'step_index'::text))::integer)) WHERE ((kind = 'cadence_send'::text) AND (status = 'pending'::text));
+
+--
 -- Name: crm_agent_proposals_pending_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4795,6 +4809,12 @@ CREATE INDEX crm_audit_events_org_rec_idx ON public.crm_audit_events USING btree
 --
 
 CREATE INDEX crm_bookings_host_slot_idx ON public.crm_bookings USING btree (org_id, host_owner_id, slot_start_at);
+
+--
+-- Name: crm_bookings_org_rest_idempotency_key_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_bookings_org_rest_idempotency_key_idx ON public.crm_bookings USING btree (org_id, rest_idempotency_key) WHERE (rest_idempotency_key IS NOT NULL);
 
 --
 -- Name: crm_bulk_jobs_org_created_idx; Type: INDEX; Schema: public; Owner: -
@@ -5043,6 +5063,12 @@ CREATE INDEX crm_field_backfill_jobs_recent_idx ON public.crm_field_backfill_job
 CREATE INDEX crm_import_manifest_rows_disp_idx ON public.crm_import_manifest_rows USING btree (org_id, manifest_id, disposition, source_row_number);
 
 --
+-- Name: crm_import_manifests_org_rest_idempotency_key_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_import_manifests_org_rest_idempotency_key_idx ON public.crm_import_manifests USING btree (org_id, rest_idempotency_key) WHERE (rest_idempotency_key IS NOT NULL);
+
+--
 -- Name: crm_import_manifests_org_sha_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5203,6 +5229,12 @@ CREATE INDEX crm_portal_tokens_kind_slug_idx ON public.crm_portal_tokens USING b
 --
 
 CREATE INDEX crm_quotes_fts_idx ON public.crm_quotes USING gin (to_tsvector('english'::regconfig, COALESCE(title, ''::text)));
+
+--
+-- Name: crm_quotes_org_rest_idempotency_key_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_quotes_org_rest_idempotency_key_idx ON public.crm_quotes USING btree (org_id, rest_idempotency_key) WHERE (rest_idempotency_key IS NOT NULL);
 
 --
 -- Name: crm_quotes_org_status_created_idx; Type: INDEX; Schema: public; Owner: -

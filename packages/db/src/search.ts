@@ -36,7 +36,8 @@ export interface CreateAgentProposalInput {
     | 'stage_move'
     | 'buying_committee_add'
     | 'opt_out_compliance'
-    | 'portal_link_send';
+    | 'portal_link_send'
+    | 'cadence_send';
   intent: string;
   confidenceBps: number;
   risk: 'low' | 'standard' | 'high';
@@ -853,6 +854,51 @@ export class CrmWave6Repository {
       );
 
       return row;
+    });
+  }
+
+  async revertApprovedCadenceProposalToPending(
+    ctx: ActorContext,
+    proposalId: string,
+    ledgerActionId?: string | null,
+  ): Promise<Record<string, unknown> | null> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_agent_proposals
+         SET status = 'pending',
+             decided_by = NULL,
+             decided_at = NULL,
+             ledger_action_id = NULL,
+             updated_at = now()
+         WHERE id = $1
+           AND kind = 'cadence_send'
+           AND status = 'approved'
+           AND ledger_action_id IS NOT DISTINCT FROM $2
+         RETURNING *`,
+        [proposalId, ledgerActionId ?? null],
+      );
+      return res.rows[0] ?? null;
+    });
+  }
+
+  async expireAgentProposal(
+    ctx: ActorContext,
+    proposalId: string,
+    opts: { declineReason?: string | null; allowedStatuses?: ReadonlyArray<'pending' | 'approved'> } = {},
+  ): Promise<Record<string, unknown> | null> {
+    const allowed = opts.allowedStatuses ?? ['pending', 'approved'];
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_agent_proposals
+         SET status = 'expired',
+             decline_reason = COALESCE($2, decline_reason),
+             updated_at = now()
+         WHERE id = $1
+           AND status = ANY($3::text[])
+         RETURNING *`,
+        [proposalId, opts.declineReason ?? null, [...allowed]],
+      );
+      return res.rows[0] ?? null;
     });
   }
 

@@ -45,6 +45,7 @@ const {
   resolveFocusedWarrantRefreshId,
 } = require('../src/components/WarrantApprovalPanel.tsx');
 const { GovernanceView } = require('../src/components/GovernanceView.tsx');
+const { CadenceApprovalPanel } = require('../src/components/CadenceApprovalPanel.tsx');
 const { standalonePostSignInPath } = require('../src/lib/sign-in.ts');
 const {
   fetchPendingWarrants,
@@ -101,6 +102,8 @@ describe('warrant domain helpers', () => {
     assert.match(describeWarrantAction('crm.email.send').label, /Send external email/);
     assert.equal(describeWarrantAction('crm.send.cadence_email').label, 'Send cadence email');
     assert.equal(describeWarrantAction('crm.send.cadence_email').riskLabel, 'External send');
+    assert.equal(describeWarrantAction('crm.cadence.send').label, 'Send cadence email');
+    assert.equal(describeWarrantAction('crm.cadence.send').riskLabel, 'External send');
   });
 
   it('links deal, company, and person UUID targets directly and routes quote targets to their parent deal or plain text', () => {
@@ -563,5 +566,55 @@ describe('warrant BFF proxy and server fetch helpers', () => {
     const unauthDetail = await fetchWarrantByActionId('act_local_123');
     assert.equal(unauthDetail.mode, 'unauthorized');
     assert.equal(unauthDetail.warrant, null);
+  });
+});
+
+describe('CadenceApprovalPanel and GovernanceView cadence_send rendering (P0-8)', () => {
+  it('renders cadence_send proposal with recipient email, sender mailbox, cadence slug, step, subject, body, and Approve & Send / Decline buttons', () => {
+    const cadenceProposal = {
+      id: '01890000-0000-7000-8000-00000000c001',
+      kind: 'cadence_send',
+      intent: 'cadence_step_send',
+      risk: 'high',
+      status: 'pending',
+      object_slug: 'person',
+      record_id: '01944444-2000-7000-8000-000000000001',
+      person_id: '01944444-2000-7000-8000-000000000001',
+      headline: 'Approve cadence step 1 email to alice@buyer.example',
+      rationale: 'Agent-originated cadence step requires approval.',
+      draft_reply_subject: 'Quick intro, Alice',
+      draft_reply_text: 'Hi Alice, sharing our follow-up note.',
+      payload_json: {
+        cadence_run_id: '01944444-9000-7000-8000-000000000001',
+        cadence_slug: 'outbound_intro',
+        step_index: 0,
+        step_number: 1,
+        total_steps: 2,
+        mailbox_id: '01944444-8000-7000-8000-000000000001',
+        mailbox_email: 'founder@acme.example',
+        recipient_email: 'alice@buyer.example',
+        subject: 'Quick intro, Alice',
+        body_text: 'Hi Alice, sharing our follow-up note.',
+        origin_actor_type: 'agent',
+      },
+    };
+    const html = withSearch('proposal=01890000-0000-7000-8000-00000000c001', () =>
+      renderToStaticMarkup(
+        createElement(CadenceApprovalPanel, {
+          initialProposals: [cadenceProposal],
+          focusedProposalId: cadenceProposal.id,
+        }),
+      ),
+    );
+    assert.match(html, /Cadence Send Approvals/);
+    assert.match(html, /alice@buyer\.example/);
+    assert.match(html, /founder@acme\.example/);
+    assert.match(html, /outbound_intro/);
+    assert.match(html, /Step 1 of 2/);
+    assert.match(html, /Quick intro, Alice/);
+    assert.match(html, /Hi Alice, sharing our follow-up note\./);
+    assert.match(html, /Agent-enrolled/);
+    assert.match(html, /Approve &amp; Send/);
+    assert.match(html, /Decline/);
   });
 });
