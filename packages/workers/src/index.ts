@@ -368,7 +368,10 @@ export async function runOrgMailboxSyncSweep(
     const adapter = deps.adapters?.[provider];
 
     if (provider === 'imap_smtp' && !adapter) {
-      if (!mb.connect_binding_ref || !deps.vaultMasterKey) continue;
+      if (!mb.connect_binding_ref || !deps.vaultMasterKey) {
+        recordSyncFailure(mailboxId, provider, new Error('Mailbox credentials unavailable or disconnected'));
+        continue;
+      }
       try {
         mailboxesPolled += 1;
         const imapTier: ImapPrivacyTier =
@@ -759,7 +762,7 @@ export async function advanceRepCadenceStep(
   if (state.recipientConsentState === 'withdrawn') {
     return markStopped('stopped_consent', 'Recipient withdrew consent');
   }
-  const envMaxStaleRaw = Number(opts.env?.CRM_MAILBOX_MAX_SYNC_AGE_MS);
+  const envMaxStaleRaw = Number((opts.env ?? process.env).CRM_MAILBOX_MAX_SYNC_AGE_MS);
   const maxStaleMs =
     opts.maxMailboxSyncStaleMs ??
     deps.maxMailboxSyncStaleMs ??

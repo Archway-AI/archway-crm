@@ -1787,7 +1787,9 @@ export function classifyMailboxSendResponse(
   const reconnectFlag = body?.error?.details?.reconnect_required === true;
   if (!ok || !body?.ok) {
     const reconnectRequired =
-      errorCode === 'MAILBOX_CREDENTIALS_UNAVAILABLE' || status === 503 || reconnectFlag;
+      errorCode === 'MAILBOX_CREDENTIALS_UNAVAILABLE' ||
+      (status === 503 && errorCode !== 'UPSTREAM_UNAVAILABLE') ||
+      reconnectFlag;
     return {
       kind: 'error',
       message:

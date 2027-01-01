@@ -138,4 +138,31 @@ test('Inbox mailbox send distinguishes simulated delivery from real provider_acc
   assert.match(plainBanner, /role="alert"/);
   assert.match(plainBanner, /Recipient withdrew consent/);
   assert.doesNotMatch(plainBanner, new RegExp(MAILBOX_RECONNECT_HREF.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  // 503 UPSTREAM_UNAVAILABLE (CRM API outage) must NOT show the misleading "Reconnect mailbox" button
+  const upstreamOutage = classifyMailboxSendResponse(
+    503,
+    false,
+    {
+      ok: false,
+      error: {
+        code: 'UPSTREAM_UNAVAILABLE',
+        message: 'CRM API is unreachable. Check your server and try again.',
+      },
+    },
+    'buyer@northstar.example',
+  );
+  assert.equal(upstreamOutage.kind, 'error');
+  assert.equal(upstreamOutage.reconnectRequired, false);
+  assert.equal(upstreamOutage.reconnectHref, undefined);
+  assert.match(upstreamOutage.message, /CRM API is unreachable/i);
+
+  const outageBanner = renderToStaticMarkup(
+    createElement(MailboxSendErrorBanner, {
+      message: upstreamOutage.message,
+      reconnectRequired: upstreamOutage.reconnectRequired,
+    }),
+  );
+  assert.match(outageBanner, /role="alert"/);
+  assert.doesNotMatch(outageBanner, /Reconnect mailbox/);
 });

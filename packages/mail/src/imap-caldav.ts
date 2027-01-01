@@ -1159,7 +1159,8 @@ export class ImapSmtpMailboxAdapter implements RepMailboxAdapter {
         .map(Number)
         .filter((n) => Number.isInteger(n) && n > lastUid)
         .sort((a, b) => a - b);
-      const batch = [...new Set(found)].slice(0, max);
+      const uniqueFound = [...new Set(found)];
+      const batch = uniqueFound.slice(0, max);
 
       let fetched: ImapFetchedMessage[] = [];
       if (batch.length) {
@@ -1175,17 +1176,32 @@ export class ImapSmtpMailboxAdapter implements RepMailboxAdapter {
 
       const messages = fetched.map((m) => this.toSynced(m, tier, uidValidity));
       const newLastUid = batch.length ? batch[batch.length - 1]! : lastUid;
+      const hasMore = uniqueFound.length > batch.length;
+      const nowIso = this.now().toISOString();
+      const nextCursor: Record<string, unknown> = {
+        ...cursor,
+        cursor: `uid:${newLastUid}`,
+        lastUid: newLastUid,
+        uidValidity,
+        folder,
+        hasMore,
+        lastSyncAttemptAt: nowIso,
+      };
+      if (hasMore) {
+        nextCursor.syncHealth = 'degraded';
+        nextCursor.hasPendingPages = true;
+        nextCursor.lastSyncError = `IMAP sync has ${uniqueFound.length - batch.length} remaining message(s) pending`;
+      } else {
+        nextCursor.syncHealth = 'healthy';
+        nextCursor.lastSyncedAt = nowIso;
+        nextCursor.lastHealthySyncAt = nowIso;
+        delete nextCursor.lastSyncError;
+        delete nextCursor.imapPendingUids;
+        delete nextCursor.hasPendingPages;
+      }
       return {
         messages,
-        nextCursor: {
-          ...cursor,
-          cursor: `uid:${newLastUid}`,
-          lastUid: newLastUid,
-          uidValidity,
-          folder,
-          hasMore: found.length > batch.length,
-          lastSyncedAt: this.now().toISOString(),
-        },
+        nextCursor,
       };
     } finally {
       await ex.close().catch(() => undefined);

@@ -267,6 +267,122 @@ test('R2 P0-8: advanceRepCadenceStep defers across M365 unfinished @odata.nextLi
   assert.equal(m365Fx.sent.length, 1);
 });
 
+test('advanceRepCadenceStep honors process.env.CRM_MAILBOX_MAX_SYNC_AGE_MS when opts.env is omitted', async () => {
+  const prevEnv = process.env.CRM_MAILBOX_MAX_SYNC_AGE_MS;
+  process.env.CRM_MAILBOX_MAX_SYNC_AGE_MS = String(15 * 60_000);
+  try {
+    const fx = makeUnitCadenceFixture({
+      deltaLink: 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=stale',
+      syncHealth: 'healthy',
+      lastHealthySyncAt: new Date(now.getTime() - 45 * 60_000).toISOString(),
+    });
+    const deferred = await advanceRepCadenceStep(fx.deps, ctx, fx.run.id, {
+      scheduled: true,
+      now,
+    });
+    assert.equal(deferred.outcome, 'deferred_mailbox_unhealthy');
+    assert.equal(deferred.reason, 'mailbox_sync_unhealthy');
+    assert.equal(fx.sent.length, 0);
+    assert.equal(fx.claims.length, 0);
+
+    fx.setCursor({
+      deltaLink: 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=fresh',
+      syncHealth: 'healthy',
+      lastHealthySyncAt: new Date(now.getTime() - 60_000).toISOString(),
+    });
+    const dispatched = await advanceRepCadenceStep(fx.deps, ctx, fx.run.id, {
+      scheduled: true,
+      now,
+    });
+    assert.equal(dispatched.outcome, 'completed');
+    assert.equal(fx.sent.length, 1);
+  } finally {
+    if (prevEnv === undefined) {
+      delete process.env.CRM_MAILBOX_MAX_SYNC_AGE_MS;
+    } else {
+      process.env.CRM_MAILBOX_MAX_SYNC_AGE_MS = prevEnv;
+    }
+  }
+});
+
+test('runOrgMailboxSyncSweep marks active imap_smtp mailbox degraded when vaultMasterKey or connect_binding_ref is missing', async () => {
+  const degradedUpdates = [];
+  const mockClient = {
+    release() {},
+    async query(sql, params) {
+      const text = sql.replace(/\s+/g, ' ').trim();
+      if (/^(BEGIN|COMMIT|ROLLBACK|SELECT set_config)/.test(text)) return { rows: [], rowCount: 0 };
+      if (text.includes('UPDATE public.crm_mailboxes')) {
+        degradedUpdates.push(params);
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+
+  const missingKeyMailboxId = '01944444-3000-7000-8000-000000000801';
+  const missingRefMailboxId = '01944444-3000-7000-8000-000000000802';
+  const out = await runOrgMailboxSyncSweep(
+    {
+      pool: { connect: async () => mockClient },
+      repo: {},
+      phase2: {
+        async listMailboxes() {
+          return [
+            {
+              id: missingKeyMailboxId,
+              provider: 'imap_smtp',
+              status: 'active',
+              email_address: 'imap-no-key@archway.example',
+              connect_binding_ref: 'vault:imap_smtp/rep-1',
+              privacy_tier: 'metadata_only',
+              cursor_json: { cursor: 'uid:10', syncHealth: 'healthy' },
+            },
+            {
+              id: missingRefMailboxId,
+              provider: 'imap_smtp',
+              status: 'active',
+              email_address: 'imap-no-ref@archway.example',
+              connect_binding_ref: null,
+              privacy_tier: 'metadata_only',
+              cursor_json: { cursor: 'uid:20', syncHealth: 'healthy' },
+            },
+          ];
+        },
+        async ingestMailboxMessages() {
+          throw new Error('ingestMailboxMessages must not be called for unconfigured imap_smtp mailboxes');
+        },
+      },
+      // vaultMasterKey intentionally omitted and no custom imap_smtp adapter injected
+    },
+    'org_imap_unconfigured_sweep',
+  );
+
+  assert.equal(out.mailboxesPolled, 0);
+  assert.equal(out.errors.length, 2);
+  assert.deepEqual(
+    out.errors.map((e) => ({ mailboxId: e.mailboxId, provider: e.provider, error: e.error })),
+    [
+      {
+        mailboxId: missingKeyMailboxId,
+        provider: 'imap_smtp',
+        error: 'Mailbox credentials unavailable or disconnected',
+      },
+      {
+        mailboxId: missingRefMailboxId,
+        provider: 'imap_smtp',
+        error: 'Mailbox credentials unavailable or disconnected',
+      },
+    ],
+  );
+  assert.equal(degradedUpdates.length, 1);
+  assert.deepEqual(degradedUpdates[0][0], [missingKeyMailboxId, missingRefMailboxId]);
+  assert.deepEqual(degradedUpdates[0][1], [
+    'Mailbox credentials unavailable or disconnected',
+    'Mailbox credentials unavailable or disconnected',
+  ]);
+});
+
 test('R2 P0-8: runOrgMailboxSyncSweep preserves degraded health while M365 has unfinished @odata.nextLink pages and records degraded health when OAuth token is missing', async () => {
   const persistedCursors = new Map();
   const degradedUpdates = [];
