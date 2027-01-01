@@ -16,18 +16,14 @@ Open `http://127.0.0.1:3020/sign-in` and create the initial workspace admin acco
 
 Use the `archway-crm import` CLI command or `POST /v1/import/migrate`. Pass `--source` with one of `hubspot`, `attio`, `folk`, `apollo`, or `salesforce`.
 
-When running inside the single-host Docker Compose stack, execute the CLI through the `crm-api` container:
+When you run the single-host Docker Compose stack, execute the CLI through the `crm-api` container. The container reads `DATABASE_URL` and `ARCHWAY_CRM_ORG_ID` from `deploy/.env` (pass `--org <org_id>` to target another workspace):
 
 ```sh
-set -a && source deploy/.env && set +a
 docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml run --rm --no-deps \
   -v "$(pwd)/exports:/exports:ro" \
-  -e APP_DATABASE_URL="postgres://crm_app:${CRM_APP_PASSWORD}@postgres:5432/archway_crm" \
   crm-api \
   node packages/cli/dist/index.js import \
     --source hubspot \
-    --database-url "$APP_DATABASE_URL" \
-    --org "${ARCHWAY_CRM_ORG_ID:-org_demo}" \
     --companies /exports/companies.csv \
     --people /exports/contacts.csv \
     --deals /exports/deals.csv
@@ -92,7 +88,6 @@ curl -fsS -X PUT http://127.0.0.1:4201/v1/enrichment/policy \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
-    "enabled": true,
     "auto_enrich_on_create": false,
     "provider_order": ["apollo", "live_domain", "deterministic"],
     "providers_config": {
@@ -128,7 +123,7 @@ Archway CRM exposes 94 tools over `/v1/mcp` (HTTP JSON-RPC 2.0) and a stdio brid
 
 ### Option A. Stdio MCP bridge for Claude Desktop and Cursor
 
-Build the CLI package once with `pnpm --filter @archwayai/crm-cli... build`, then add the server entry to `claude_desktop_config.json` or `.cursor/mcp.json`:
+Build the CLI once with `pnpm --filter @archwayai/crm-cli... build`. Add this entry to `claude_desktop_config.json` or `.cursor/mcp.json`, and set `/path/to/archway-crm` to the absolute path of your checkout:
 
 ```json
 {
@@ -136,7 +131,7 @@ Build the CLI package once with `pnpm --filter @archwayai/crm-cli... build`, the
 		"archway-crm": {
 			"command": "node",
 			"args": [
-				"packages/cli/dist/index.js",
+				"/path/to/archway-crm/packages/cli/dist/index.js",
 				"mcp-stdio",
 				"--api-url",
 				"http://127.0.0.1:4201",

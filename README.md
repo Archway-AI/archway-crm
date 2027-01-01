@@ -63,7 +63,7 @@ To start the optional local Temporal dev server (`http://127.0.0.1:8233/`), pass
 
 ## Connect Claude Desktop or Cursor in 30 seconds
 
-Mint a scoped agent key (`acrm_ag.<org>.<hex>`) on `/governance` with an explicit tool list, or use your local `ARCHWAY_CRM_TOKEN` during local testing, then add this entry to `claude_desktop_config.json` or `.cursor/mcp.json`:
+Build the CLI once with `pnpm --filter @archwayai/crm-cli... build`. Mint a scoped agent key (`acrm_ag.<org>.<hex>`) on `/governance` with an explicit tool list, or use your local `ARCHWAY_CRM_TOKEN` for local testing. Add this entry to `claude_desktop_config.json` or `.cursor/mcp.json`, and set `/path/to/archway-crm` to the absolute path of your checkout:
 
 ```json
 {
@@ -71,7 +71,7 @@ Mint a scoped agent key (`acrm_ag.<org>.<hex>`) on `/governance` with an explici
 		"archway-crm": {
 			"command": "node",
 			"args": [
-				"packages/cli/dist/index.js",
+				"/path/to/archway-crm/packages/cli/dist/index.js",
 				"mcp-stdio",
 				"--api-url",
 				"http://127.0.0.1:4201",
