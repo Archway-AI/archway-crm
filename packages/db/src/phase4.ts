@@ -8,6 +8,7 @@ import {
   isValidIsoCurrency,
   normalizeDomain,
   normalizeEmail,
+  parseCanonicalMoney,
   parseIncumbentCrmExport,
   resolveImportedDealStage,
   resolveImportedPipelineSlug,
@@ -18,6 +19,7 @@ import {
   type PipelineStageRef,
 } from '@archwayai/crm-contracts';
 import { canonicalDefaultPipelineOrderSql } from './default-pipeline.js';
+import { deriveCanonicalForecastCategory, type DealForecastCategory } from './deal-stage.js';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { UPCOMING_BOOKINGS_SQL } from './upcoming-bookings.js';
 import { CrmDomainError, type ActorContext, type CrmRepository } from './repository.js';
@@ -39,6 +41,7 @@ export interface MigrationConflict {
     | 'identity_conflict'
     | 'invalid_currency'
     | 'currency_conflict'
+    | 'CURRENCY_CHANGE_REQUIRES_AMOUNT'
     | 'invalid_amount'
     | 'unmapped_stage'
     | 'ambiguous_stage'
@@ -565,6 +568,7 @@ export class CrmPhase4Repository {
             numberFormat: input.numberFormat,
             stageMap: input.stageMap,
             confirmAmbiguousMatches: confirmAmbiguous,
+            deferUnqualifiedMoneyPrecision: true,
           },
         );
       } catch (err) {
@@ -738,12 +742,28 @@ export class CrmPhase4Repository {
       // =====================================================================
       // 1. COMPANIES (Authoritative external IDs BEFORE domain/name matching)
       // =====================================================================
+      interface DeferredMoneyError {
+        reason: 'currency_conflict' | 'invalid_amount';
+        message: string;
+        amount?: string;
+        rawAmount?: string;
+      }
+
       interface PreparedCompany {
         name: string | null;
         domain_norm: string | null;
         industry: string | null;
         arr_cents: number | null;
+        has_arr: boolean;
         currency: string | null;
+        currency_explicit: boolean;
+        raw_arr_text: string | null;
+        arr_is_minor_units: boolean;
+        raw_annual_revenue_text: string | null;
+        raw_estimated_arr_text: string | null;
+        arr_deferred_error: DeferredMoneyError | null;
+        annual_revenue_deferred_error: DeferredMoneyError | null;
+        estimated_arr_deferred_error: DeferredMoneyError | null;
         lifecycle_stage: string | null;
         owner_id: string | null;
         ext_id: string | null;
@@ -755,8 +775,19 @@ export class CrmPhase4Repository {
         name: next.name ?? prev.name,
         domain_norm: next.domain_norm ?? prev.domain_norm,
         industry: next.industry ?? prev.industry,
-        arr_cents: next.arr_cents !== null ? next.arr_cents : prev.arr_cents,
+        arr_cents: next.has_arr ? next.arr_cents : prev.arr_cents,
+        has_arr: prev.has_arr || next.has_arr,
         currency: next.currency ?? prev.currency,
+        currency_explicit: prev.currency_explicit || next.currency_explicit,
+        raw_arr_text: next.has_arr ? next.raw_arr_text : prev.raw_arr_text,
+        arr_is_minor_units: next.has_arr ? next.arr_is_minor_units : prev.arr_is_minor_units,
+        raw_annual_revenue_text: next.raw_annual_revenue_text ?? prev.raw_annual_revenue_text,
+        raw_estimated_arr_text: next.raw_estimated_arr_text ?? prev.raw_estimated_arr_text,
+        arr_deferred_error: next.has_arr ? next.arr_deferred_error : prev.arr_deferred_error,
+        annual_revenue_deferred_error:
+          next.raw_annual_revenue_text !== null ? next.annual_revenue_deferred_error : prev.annual_revenue_deferred_error,
+        estimated_arr_deferred_error:
+          next.raw_estimated_arr_text !== null ? next.estimated_arr_deferred_error : prev.estimated_arr_deferred_error,
         lifecycle_stage: next.lifecycle_stage ?? prev.lifecycle_stage,
         owner_id: next.owner_id ?? prev.owner_id,
         ext_id: next.ext_id ?? prev.ext_id,
@@ -788,12 +819,38 @@ export class CrmPhase4Repository {
           );
           continue;
         }
+        const presentCo = mergePresentFields(c.present_fields, undefined);
+        const arrDeferred =
+          c.arr_deferred_error && typeof c.arr_deferred_error === 'object'
+            ? (c.arr_deferred_error as DeferredMoneyError)
+            : null;
+        const annualDeferred =
+          c.annual_revenue_deferred_error && typeof c.annual_revenue_deferred_error === 'object'
+            ? (c.annual_revenue_deferred_error as DeferredMoneyError)
+            : null;
+        const estDeferred =
+          c.estimated_arr_deferred_error && typeof c.estimated_arr_deferred_error === 'object'
+            ? (c.estimated_arr_deferred_error as DeferredMoneyError)
+            : null;
+        const hasArr =
+          presentCo.has('arr_cents') ||
+          (c.arr_cents !== undefined && c.arr_cents !== null) ||
+          arrDeferred !== null;
         const item: PreparedCompany = {
           name: rawName,
           domain_norm: normDom,
           industry: typeof c.industry === 'string' && c.industry.trim() ? c.industry.trim() : null,
           arr_cents: c.arr_cents !== undefined && c.arr_cents !== null ? Number(c.arr_cents) : null,
+          has_arr: hasArr,
           currency: rawCurrencyStr || null,
+          currency_explicit: typeof c.currency_explicit === 'boolean' ? c.currency_explicit : rawCurrencyStr !== '',
+          raw_arr_text: typeof c.raw_arr_text === 'string' ? c.raw_arr_text : null,
+          arr_is_minor_units: Boolean(c.arr_is_minor_units),
+          raw_annual_revenue_text: typeof c.raw_annual_revenue_text === 'string' ? c.raw_annual_revenue_text : null,
+          raw_estimated_arr_text: typeof c.raw_estimated_arr_text === 'string' ? c.raw_estimated_arr_text : null,
+          arr_deferred_error: arrDeferred,
+          annual_revenue_deferred_error: annualDeferred,
+          estimated_arr_deferred_error: estDeferred,
           lifecycle_stage: typeof c.lifecycle_stage === 'string' && c.lifecycle_stage.trim() ? c.lifecycle_stage.trim() : null,
           owner_id: typeof c.owner_id === 'string' && c.owner_id.trim() ? c.owner_id.trim() : null,
           ext_id: extId,
@@ -1252,12 +1309,244 @@ export class CrmPhase4Repository {
           }
         }
 
-        const coUpdates = [...coUpdatesById.values()];
+        const coUpdates: Array<{ existing: ExistingCompanyRow; company: PreparedCompany }> = [];
+        for (const { existing, company } of coUpdatesById.values()) {
+          const companyLabel = company.name ?? existing.name;
+          const existingArrNum = existing.arr_cents !== null ? Number(existing.arr_cents) : 0;
+          // Reject currency-only update when persisted company has non-zero ARR to prevent silent minor-unit reinterpretation.
+          if (
+            !company.has_arr &&
+            company.currency &&
+            company.currency !== existing.currency &&
+            existingArrNum > 0
+          ) {
+            const msg = `${input.source}: quarantined company "${companyLabel}" — changing currency from ${existing.currency} to ${company.currency} requires an explicit ARR amount (existing arr_cents=${existingArrNum})`;
+            warnings.push(msg);
+            conflicts.push({
+              object: 'company',
+              reason: 'CURRENCY_CHANGE_REQUIRES_AMOUNT',
+              incoming_name: companyLabel,
+              incoming_domain: company.domain_norm ?? existing.domain_norm ?? undefined,
+              incoming_external_id: company.ext_id,
+              incoming_currency: company.currency,
+              message: msg,
+              matched_ids: [existing.id],
+              existing_external_ids: collectExternalIds(existing.external_refs, existing.ext_id),
+              action: 'skipped',
+            });
+            continue;
+          }
+
+          let resolvedArrCents = company.arr_cents;
+          let nextCustomFields = { ...company.custom_fields };
+          let moneyError: { reason: 'currency_conflict' | 'invalid_amount'; message: string; amount?: string } | null = null;
+          const targetCcy = company.currency ?? existing.currency;
+
+          if (company.has_arr && company.raw_arr_text !== null) {
+            const reparsed = parseCanonicalMoney({
+              rawAmount: company.raw_arr_text,
+              rawCurrency: targetCcy,
+              numberFormat: input.numberFormat,
+              alreadyMinorUnits: company.arr_is_minor_units,
+            });
+            if (!reparsed.ok || reparsed.minorUnits === undefined) {
+              moneyError = {
+                reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+                message: `${input.source}: company "${companyLabel}" (arr): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`,
+                amount: company.raw_arr_text,
+              };
+            } else {
+              resolvedArrCents = reparsed.minorUnits;
+            }
+          } else if (company.arr_deferred_error) {
+            moneyError = {
+              reason: company.arr_deferred_error.reason,
+              message: company.arr_deferred_error.message,
+              amount: company.arr_deferred_error.amount ?? company.arr_deferred_error.rawAmount,
+            };
+          }
+
+          if (!moneyError && company.raw_annual_revenue_text !== null) {
+            const reparsed = parseCanonicalMoney({
+              rawAmount: company.raw_annual_revenue_text,
+              rawCurrency: targetCcy,
+              numberFormat: input.numberFormat,
+            });
+            if (!reparsed.ok || reparsed.minorUnits === undefined) {
+              moneyError = {
+                reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+                message: `${input.source}: company "${companyLabel}" (annual_revenue): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`,
+                amount: company.raw_annual_revenue_text,
+              };
+            } else {
+              nextCustomFields.annual_revenue_cents = reparsed.minorUnits;
+            }
+          } else if (!moneyError && company.annual_revenue_deferred_error) {
+            moneyError = {
+              reason: company.annual_revenue_deferred_error.reason,
+              message: company.annual_revenue_deferred_error.message,
+              amount: company.annual_revenue_deferred_error.amount ?? company.annual_revenue_deferred_error.rawAmount,
+            };
+          }
+
+          if (!moneyError && company.raw_estimated_arr_text !== null) {
+            const reparsed = parseCanonicalMoney({
+              rawAmount: company.raw_estimated_arr_text,
+              rawCurrency: targetCcy,
+              numberFormat: input.numberFormat,
+            });
+            if (!reparsed.ok || reparsed.minorUnits === undefined) {
+              moneyError = {
+                reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+                message: `${input.source}: company "${companyLabel}" (estimated_arr): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`,
+                amount: company.raw_estimated_arr_text,
+              };
+            } else {
+              nextCustomFields.estimated_arr_cents = reparsed.minorUnits;
+            }
+          } else if (!moneyError && company.estimated_arr_deferred_error) {
+            moneyError = {
+              reason: company.estimated_arr_deferred_error.reason,
+              message: company.estimated_arr_deferred_error.message,
+              amount: company.estimated_arr_deferred_error.amount ?? company.estimated_arr_deferred_error.rawAmount,
+            };
+          }
+
+          if (moneyError) {
+            warnings.push(moneyError.message);
+            conflicts.push({
+              object: 'company',
+              reason: moneyError.reason,
+              incoming_name: companyLabel,
+              incoming_domain: company.domain_norm ?? existing.domain_norm ?? undefined,
+              incoming_external_id: company.ext_id,
+              incoming_currency: targetCcy,
+              incoming_amount: moneyError.amount,
+              message: moneyError.message,
+              matched_ids: [existing.id],
+              existing_external_ids: collectExternalIds(existing.external_refs, existing.ext_id),
+              action: 'skipped',
+            });
+            continue;
+          }
+
+          coUpdates.push({
+            existing,
+            company: {
+              ...company,
+              arr_cents: resolvedArrCents,
+              custom_fields: nextCustomFields,
+            },
+          });
+        }
+
+        const validCoInserts: PreparedCompany[] = [];
+        for (const c of coInserts) {
+          const companyLabel = c.name ?? c.domain_norm ?? c.ext_id ?? 'unknown';
+          const targetCcy = c.currency ?? undefined;
+          let resolvedArrCents = c.arr_cents;
+          const nextCustomFields = { ...c.custom_fields };
+          let moneyError: { reason: 'currency_conflict' | 'invalid_amount'; message: string; amount?: string } | null = null;
+
+          if (c.has_arr && c.raw_arr_text !== null) {
+            const reparsed = parseCanonicalMoney({
+              rawAmount: c.raw_arr_text,
+              rawCurrency: targetCcy,
+              numberFormat: input.numberFormat,
+              alreadyMinorUnits: c.arr_is_minor_units,
+            });
+            if (!reparsed.ok || reparsed.minorUnits === undefined) {
+              moneyError = {
+                reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+                message: `${input.source}: company "${companyLabel}" (arr): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`,
+                amount: c.raw_arr_text,
+              };
+            } else {
+              resolvedArrCents = reparsed.minorUnits;
+            }
+          } else if (c.arr_deferred_error) {
+            moneyError = {
+              reason: c.arr_deferred_error.reason,
+              message: c.arr_deferred_error.message,
+              amount: c.arr_deferred_error.amount ?? c.arr_deferred_error.rawAmount,
+            };
+          }
+
+          if (!moneyError && c.raw_annual_revenue_text !== null) {
+            const reparsed = parseCanonicalMoney({
+              rawAmount: c.raw_annual_revenue_text,
+              rawCurrency: targetCcy,
+              numberFormat: input.numberFormat,
+            });
+            if (!reparsed.ok || reparsed.minorUnits === undefined) {
+              moneyError = {
+                reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+                message: `${input.source}: company "${companyLabel}" (annual_revenue): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`,
+                amount: c.raw_annual_revenue_text,
+              };
+            } else {
+              nextCustomFields.annual_revenue_cents = reparsed.minorUnits;
+            }
+          } else if (!moneyError && c.annual_revenue_deferred_error) {
+            moneyError = {
+              reason: c.annual_revenue_deferred_error.reason,
+              message: c.annual_revenue_deferred_error.message,
+              amount: c.annual_revenue_deferred_error.amount ?? c.annual_revenue_deferred_error.rawAmount,
+            };
+          }
+
+          if (!moneyError && c.raw_estimated_arr_text !== null) {
+            const reparsed = parseCanonicalMoney({
+              rawAmount: c.raw_estimated_arr_text,
+              rawCurrency: targetCcy,
+              numberFormat: input.numberFormat,
+            });
+            if (!reparsed.ok || reparsed.minorUnits === undefined) {
+              moneyError = {
+                reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+                message: `${input.source}: company "${companyLabel}" (estimated_arr): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`,
+                amount: c.raw_estimated_arr_text,
+              };
+            } else {
+              nextCustomFields.estimated_arr_cents = reparsed.minorUnits;
+            }
+          } else if (!moneyError && c.estimated_arr_deferred_error) {
+            moneyError = {
+              reason: c.estimated_arr_deferred_error.reason,
+              message: c.estimated_arr_deferred_error.message,
+              amount: c.estimated_arr_deferred_error.amount ?? c.estimated_arr_deferred_error.rawAmount,
+            };
+          }
+
+          if (moneyError) {
+            warnings.push(moneyError.message);
+            conflicts.push({
+              object: 'company',
+              reason: moneyError.reason,
+              incoming_name: c.name ?? undefined,
+              incoming_domain: c.domain_norm ?? undefined,
+              incoming_external_id: c.ext_id,
+              incoming_currency: c.currency ?? 'USD',
+              incoming_amount: moneyError.amount,
+              message: moneyError.message,
+              matched_ids: [],
+              existing_external_ids: [],
+              action: 'skipped',
+            });
+            continue;
+          }
+          validCoInserts.push({
+            ...c,
+            arr_cents: resolvedArrCents,
+            custom_fields: nextCustomFields,
+          });
+        }
+
         companiesUpdated = coUpdates.length;
-        companiesCreated = coInserts.length;
+        companiesCreated = validCoInserts.length;
 
         if (dryRun) {
-          coInserts.forEach((c, idx) => {
+          validCoInserts.forEach((c, idx) => {
             const key = `dry_co:${idx}`;
             if (c.domain_norm) dryCompanyKeyByDomain.set(c.domain_norm.toLowerCase(), key);
             if (c.name) dryCompanyKeyByName.set(c.name.toLowerCase(), key);
@@ -1338,8 +1627,8 @@ export class CrmPhase4Repository {
             }
           }
 
-          const domainInserts = coInserts.filter((c) => Boolean(c.domain_norm));
-          const noDomainInserts = coInserts.filter((c) => !c.domain_norm);
+          const domainInserts = validCoInserts.filter((c) => Boolean(c.domain_norm));
+          const noDomainInserts = validCoInserts.filter((c) => !c.domain_norm);
           assertNetNewQuota(domainInserts.length + noDomainInserts.length);
 
           if (domainInserts.length > 0) {
@@ -1531,6 +1820,7 @@ export class CrmPhase4Repository {
         first_name: string | null;
         last_name: string | null;
         primary_email_norm: string | null;
+        emails_json: string[];
         title: string | null;
         explicitCompanyId: string | null;
         fallbackCompanyId: string | null;
@@ -1553,28 +1843,51 @@ export class CrmPhase4Repository {
         ...new Set([...a, ...b]),
       ];
 
-      const mergePerson = (prev: PreparedPerson, next: PreparedPerson): PreparedPerson => ({
-        first_name: next.first_name ?? prev.first_name,
-        last_name: next.last_name ?? prev.last_name,
-        primary_email_norm: next.primary_email_norm ?? prev.primary_email_norm,
-        title: next.title ?? prev.title,
-        explicitCompanyId: next.explicitCompanyId ?? prev.explicitCompanyId,
-        fallbackCompanyId: next.fallbackCompanyId ?? prev.fallbackCompanyId,
-        secondaryCompanyIds: mergeUniqueIds(prev.secondaryCompanyIds, next.secondaryCompanyIds),
-        owner_id: next.owner_id ?? prev.owner_id,
-        ext_id: next.ext_id ?? prev.ext_id,
-        consent_state: mergeConsentInBatch(prev.consent_state, next.consent_state),
-        custom_fields: {
+      const mergePerson = (prev: PreparedPerson, next: PreparedPerson): PreparedPerson => {
+        const mergedPrimary = next.primary_email_norm ?? prev.primary_email_norm;
+        const mergedIdentities = extractPersonEmailIdentities({
+          primary_email_norm: mergedPrimary,
+          emails_json: [...prev.emails_json, ...next.emails_json],
+          custom_fields: prev.custom_fields,
+          extraEmails: [
+            ...(prev.primary_email_norm ? [prev.primary_email_norm] : []),
+            ...(next.primary_email_norm ? [next.primary_email_norm] : []),
+            ...extractPersonEmailIdentities({ custom_fields: next.custom_fields }).allEmails,
+          ],
+        });
+        const mergedCustomFields: Record<string, unknown> = {
           ...mergeObj(prev.custom_fields, next.custom_fields),
           ...(prev.custom_fields.external_refs || next.custom_fields.external_refs
             ? { external_refs: mergeObj(prev.custom_fields.external_refs, next.custom_fields.external_refs) }
             : {}),
-        },
-      });
+        };
+        if (mergedIdentities.secondaryEmails.length > 0) {
+          mergedCustomFields.secondary_emails = mergedIdentities.secondaryEmails;
+        }
+        return {
+          first_name: next.first_name ?? prev.first_name,
+          last_name: next.last_name ?? prev.last_name,
+          primary_email_norm: mergedPrimary,
+          emails_json: mergedIdentities.allEmails,
+          title: next.title ?? prev.title,
+          explicitCompanyId: next.explicitCompanyId ?? prev.explicitCompanyId,
+          fallbackCompanyId: next.fallbackCompanyId ?? prev.fallbackCompanyId,
+          secondaryCompanyIds: mergeUniqueIds(prev.secondaryCompanyIds, next.secondaryCompanyIds),
+          owner_id: next.owner_id ?? prev.owner_id,
+          ext_id: next.ext_id ?? prev.ext_id,
+          consent_state: mergeConsentInBatch(prev.consent_state, next.consent_state),
+          custom_fields: mergedCustomFields,
+        };
+      };
 
       const dedupedPeople = new Map<string, PreparedPerson>();
       for (const p of bundle.people) {
-        const email = normalizeEmail(p.primary_email_norm);
+        const identities = extractPersonEmailIdentities({
+          primary_email_norm: p.primary_email_norm,
+          emails_json: p.emails_json,
+          custom_fields: p.custom_fields,
+        });
+        const email = identities.primaryEmail;
         const refs = mergeObj(p.external_refs, undefined);
         const extId = typeof refs[extRefKey] === 'string' && refs[extRefKey].trim() ? refs[extRefKey].trim() : null;
         if (!email && !extId) continue;
@@ -1607,6 +1920,9 @@ export class CrmPhase4Repository {
           null;
         const fallbackCompanyId = emailDom ? (companyIdByDomain.get(emailDom) ?? null) : null;
         const customFields = withExternalRefsInCustomFields(p.custom_fields, p.external_refs);
+        if (identities.secondaryEmails.length > 0) {
+          customFields.secondary_emails = identities.secondaryEmails;
+        }
         const consentVal: MigrationConsentState | null =
           p.consent_state === 'withdrawn' || p.consent_state === 'granted' || p.consent_state === 'unknown'
             ? p.consent_state
@@ -1615,6 +1931,7 @@ export class CrmPhase4Repository {
           first_name: typeof p.first_name === 'string' && p.first_name.trim() ? p.first_name.trim() : null,
           last_name: typeof p.last_name === 'string' && p.last_name.trim() ? p.last_name.trim() : null,
           primary_email_norm: email ?? null,
+          emails_json: identities.allEmails,
           title: typeof p.title === 'string' && p.title.trim() ? p.title.trim() : null,
           explicitCompanyId,
           fallbackCompanyId,
@@ -1647,6 +1964,7 @@ export class CrmPhase4Repository {
             peopleRows.flatMap((p) =>
               extractPersonEmailIdentities({
                 primary_email_norm: p.primary_email_norm,
+                emails_json: p.emails_json,
                 custom_fields: p.custom_fields,
               }).allEmails,
             ),
@@ -1656,6 +1974,7 @@ export class CrmPhase4Repository {
         const isPersonEmailDurablySuppressed = (p: PreparedPerson, existingEmail?: string | null): boolean => {
           const all = extractPersonEmailIdentities({
             primary_email_norm: p.primary_email_norm,
+            emails_json: p.emails_json,
             custom_fields: p.custom_fields,
             extraEmails: existingEmail ? [existingEmail] : [],
           }).allEmails;
@@ -2133,6 +2452,7 @@ export class CrmPhase4Repository {
               JSON.stringify(
                 extractPersonEmailIdentities({
                   primary_email_norm: x.person.primary_email_norm ?? x.existing.primary_email_norm,
+                  emails_json: x.person.emails_json,
                   custom_fields: x.person.custom_fields,
                   extraEmails: x.existing.primary_email_norm ? [x.existing.primary_email_norm] : [],
                 }).allEmails,
@@ -2202,6 +2522,7 @@ export class CrmPhase4Repository {
               if (after.ext_id) personIdByExtId.set(after.ext_id, after.id);
               const extracted = extractPersonEmailIdentities({
                 primary_email_norm: after.primary_email_norm,
+                emails_json: x.person.emails_json,
                 custom_fields: x.person.custom_fields,
                 extraEmails: x.existing.primary_email_norm ? [x.existing.primary_email_norm] : [],
               });
@@ -2266,6 +2587,7 @@ export class CrmPhase4Repository {
             const insertExtracted = peopleToInsert.map((x) =>
               extractPersonEmailIdentities({
                 primary_email_norm: x.person.primary_email_norm,
+                emails_json: x.person.emails_json,
                 custom_fields: x.person.custom_fields,
               }),
             );
@@ -2563,6 +2885,10 @@ export class CrmPhase4Repository {
           stage_warning_deferred: boolean;
           amount_cents: number | null;
           currency: string | null;
+          currency_explicit: boolean;
+          raw_amount_text: string | null;
+          amount_is_minor_units: boolean;
+          amount_deferred_error: DeferredMoneyError | null;
           probability_bps: number | null;
           close_date: string | null;
           company_id: string | null;
@@ -2590,6 +2916,10 @@ export class CrmPhase4Repository {
           stage_warning_deferred: next.has_stage ? next.stage_warning_deferred : prev.stage_warning_deferred,
           amount_cents: next.has_amount ? next.amount_cents : prev.amount_cents,
           currency: next.has_currency ? next.currency : prev.currency,
+          currency_explicit: prev.currency_explicit || next.currency_explicit,
+          raw_amount_text: next.has_amount ? next.raw_amount_text : prev.raw_amount_text,
+          amount_is_minor_units: next.has_amount ? next.amount_is_minor_units : prev.amount_is_minor_units,
+          amount_deferred_error: next.has_amount ? next.amount_deferred_error : prev.amount_deferred_error,
           probability_bps: next.has_probability ? next.probability_bps : prev.probability_bps,
           close_date: next.has_close_date ? next.close_date : prev.close_date,
           company_id: next.company_id ?? prev.company_id,
@@ -2705,9 +3035,16 @@ export class CrmPhase4Repository {
             continue;
           }
 
+          const amountDeferred =
+            d.amount_deferred_error && typeof d.amount_deferred_error === 'object'
+              ? (d.amount_deferred_error as DeferredMoneyError)
+              : null;
           const hasPipeline = present.has('pipeline_slug');
           const hasStage = present.has('stage_slug') || (d.stage_slug !== undefined && d.stage_slug !== null);
-          const hasAmount = present.has('amount_cents') || (d.amount_cents !== undefined && d.amount_cents !== null);
+          const hasAmount =
+            present.has('amount_cents') ||
+            (d.amount_cents !== undefined && d.amount_cents !== null) ||
+            amountDeferred !== null;
           const hasCurrency = present.has('currency') || (rawCurrencyStr !== '' && isValidIsoCurrency(rawCurrencyStr));
           const hasProbability = present.has('probability_bps') || (d.probability_bps !== undefined && d.probability_bps !== null);
           const hasCloseDate = present.has('close_date') || Boolean(d.close_date);
@@ -2721,8 +3058,12 @@ export class CrmPhase4Repository {
             status: hasStage ? (rawStatus ?? 'open') : null,
             source_stage: typeof d.source_stage === 'string' ? d.source_stage : undefined,
             stage_warning_deferred: Boolean(d.stage_warning_deferred),
-            amount_cents: hasAmount ? Number(d.amount_cents) : null,
+            amount_cents: d.amount_cents !== undefined && d.amount_cents !== null ? Number(d.amount_cents) : null,
             currency: hasCurrency && typeof d.currency === 'string' ? d.currency.trim().toUpperCase() : null,
+            currency_explicit: typeof d.currency_explicit === 'boolean' ? d.currency_explicit : hasCurrency,
+            raw_amount_text: typeof d.raw_amount_text === 'string' ? d.raw_amount_text : null,
+            amount_is_minor_units: Boolean(d.amount_is_minor_units),
+            amount_deferred_error: amountDeferred,
             probability_bps: hasProbability ? Number(d.probability_bps) : null,
             close_date: hasCloseDate && d.close_date ? String(d.close_date) : null,
             company_id: companyId,
@@ -2776,6 +3117,7 @@ export class CrmPhase4Repository {
           pipeline_slug: string;
           stage_slug: string;
           status: 'open' | 'won' | 'lost';
+          forecast_category: string;
           amount_cents: string;
           currency: string;
           probability_bps: number;
@@ -2788,7 +3130,7 @@ export class CrmPhase4Repository {
         const existingDealsRes =
           lookupDealExtIds.length > 0 || lookupDealTitles.length > 0
             ? await client.query<ExistingDealRow>(
-                `SELECT id, title, pipeline_slug, stage_slug, status, amount_cents::text, currency,
+                `SELECT id, title, pipeline_slug, stage_slug, status, forecast_category, amount_cents::text, currency,
                         probability_bps, close_date::text, company_id, primary_person_id,
                         custom_fields->'external_refs'->>$1 AS ext_id,
                         CASE
@@ -2903,6 +3245,8 @@ export class CrmPhase4Repository {
           nextPipelineSlug: string | null;
           nextStageSlug: string | null;
           nextStatus: 'open' | 'won' | 'lost' | null;
+          nextForecastCategory: DealForecastCategory | null;
+          stageChanged: boolean;
           nextAmountCents: number | null;
           nextCurrency: string | null;
           nextProbabilityBps: number | null;
@@ -2914,6 +3258,78 @@ export class CrmPhase4Repository {
           let nextStageSlug: string | null = null;
           let nextStatus: 'open' | 'won' | 'lost' | null = null;
           let nextProbabilityBps: number | null = deal.has_probability ? deal.probability_bps : null;
+
+          // Reject currency-only update when persisted deal has non-zero amount to prevent silent minor-unit reinterpretation.
+          if (
+            !deal.has_amount &&
+            deal.has_currency &&
+            deal.currency &&
+            deal.currency !== existing.currency &&
+            Number(existing.amount_cents) > 0
+          ) {
+            const msg = `${input.source}: quarantined deal "${deal.title}" — changing currency from ${existing.currency} to ${deal.currency} requires an explicit amount (existing amount_cents=${existing.amount_cents})`;
+            warnings.push(msg);
+            conflicts.push({
+              object: 'deal',
+              reason: 'CURRENCY_CHANGE_REQUIRES_AMOUNT',
+              incoming_title: deal.title,
+              incoming_external_id: deal.ext_id,
+              incoming_currency: deal.currency,
+              company_id: deal.company_id,
+              message: msg,
+              matched_ids: [existing.id],
+              existing_external_ids: collectExternalIds(existing.external_refs, existing.ext_id),
+              action: 'skipped',
+            });
+            continue;
+          }
+
+          let nextAmountCents = deal.has_amount ? deal.amount_cents : null;
+          if (deal.has_amount && deal.raw_amount_text !== null) {
+            const targetCcy = deal.has_currency && deal.currency ? deal.currency : existing.currency;
+            const reparsed = parseCanonicalMoney({
+              rawAmount: deal.raw_amount_text,
+              rawCurrency: targetCcy,
+              numberFormat: input.numberFormat,
+              alreadyMinorUnits: deal.amount_is_minor_units,
+            });
+            if (!reparsed.ok || reparsed.minorUnits === undefined) {
+              const msg = `${input.source}: deal "${deal.title}" (amount): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`;
+              warnings.push(msg);
+              conflicts.push({
+                object: 'deal',
+                reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+                incoming_title: deal.title,
+                incoming_external_id: deal.ext_id,
+                incoming_currency: targetCcy,
+                incoming_amount: deal.raw_amount_text,
+                company_id: deal.company_id,
+                message: msg,
+                matched_ids: [existing.id],
+                existing_external_ids: collectExternalIds(existing.external_refs, existing.ext_id),
+                action: 'skipped',
+              });
+              continue;
+            }
+            nextAmountCents = reparsed.minorUnits;
+          } else if (deal.amount_deferred_error) {
+            const err = deal.amount_deferred_error;
+            warnings.push(err.message);
+            conflicts.push({
+              object: 'deal',
+              reason: err.reason,
+              incoming_title: deal.title,
+              incoming_external_id: deal.ext_id,
+              incoming_currency: deal.currency ?? existing.currency,
+              incoming_amount: err.rawAmount ?? err.amount,
+              company_id: deal.company_id,
+              message: err.message,
+              matched_ids: [existing.id],
+              existing_external_ids: collectExternalIds(existing.external_refs, existing.ext_id),
+              action: 'skipped',
+            });
+            continue;
+          }
 
           if (deal.has_stage) {
             if (
@@ -2981,9 +3397,17 @@ export class CrmPhase4Repository {
             }
           }
 
-          const nextAmountCents = deal.has_amount ? deal.amount_cents : null;
           const nextCurrency = deal.has_currency ? deal.currency : null;
           const nextCloseDate = deal.has_close_date ? deal.close_date : null;
+          const stageChanged =
+            (nextStageSlug !== null && nextStageSlug !== existing.stage_slug) ||
+            (nextPipelineSlug !== null && nextPipelineSlug !== existing.pipeline_slug);
+          const effStatus = nextStatus ?? existing.status;
+          const effProb = nextProbabilityBps ?? Number(existing.probability_bps);
+          const nextForecastCategory: DealForecastCategory | null =
+            stageChanged || nextStatus !== null || (effStatus === 'open' && existing.forecast_category === 'closed')
+              ? deriveCanonicalForecastCategory(effStatus, effProb)
+              : null;
 
           const effCurrency = nextCurrency ?? existing.currency;
           const effAmount = nextAmountCents ?? Number(existing.amount_cents);
@@ -2992,7 +3416,7 @@ export class CrmPhase4Repository {
             sourceStage: deal.source_stage ?? existing.stage_slug,
             pipelineSlug: effectivePipeline,
             stageSlug: nextStageSlug ?? existing.stage_slug,
-            status: nextStatus ?? existing.status,
+            status: effStatus,
             currency: effCurrency,
             amountCents: effAmount,
           });
@@ -3003,6 +3427,8 @@ export class CrmPhase4Repository {
             nextPipelineSlug,
             nextStageSlug,
             nextStatus,
+            nextForecastCategory,
+            stageChanged,
             nextAmountCents,
             nextCurrency,
             nextProbabilityBps,
@@ -3015,11 +3441,58 @@ export class CrmPhase4Repository {
           pipelineSlug: string;
           stageSlug: string;
           status: 'open' | 'won' | 'lost';
+          forecastCategory: DealForecastCategory;
           amountCents: number;
           currency: string;
           probabilityBps: number;
         }> = [];
         for (const deal of dealsToInsert) {
+          let reconciledAmountCents = deal.has_amount ? deal.amount_cents : 0;
+          if (deal.has_amount && deal.raw_amount_text !== null) {
+            const targetCcy = deal.has_currency && deal.currency ? deal.currency : undefined;
+            const reparsed = parseCanonicalMoney({
+              rawAmount: deal.raw_amount_text,
+              rawCurrency: targetCcy,
+              numberFormat: input.numberFormat,
+              alreadyMinorUnits: deal.amount_is_minor_units,
+            });
+            if (!reparsed.ok || reparsed.minorUnits === undefined) {
+              const msg = `${input.source}: deal "${deal.title}" (amount): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`;
+              warnings.push(msg);
+              conflicts.push({
+                object: 'deal',
+                reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+                incoming_title: deal.title,
+                incoming_external_id: deal.ext_id,
+                incoming_currency: targetCcy ?? 'USD',
+                incoming_amount: deal.raw_amount_text,
+                company_id: deal.company_id,
+                message: msg,
+                matched_ids: [],
+                existing_external_ids: [],
+                action: 'skipped',
+              });
+              continue;
+            }
+            reconciledAmountCents = reparsed.minorUnits;
+          } else if (deal.amount_deferred_error) {
+            const err = deal.amount_deferred_error;
+            warnings.push(err.message);
+            conflicts.push({
+              object: 'deal',
+              reason: err.reason,
+              incoming_title: deal.title,
+              incoming_external_id: deal.ext_id,
+              incoming_currency: deal.currency ?? 'USD',
+              incoming_amount: err.rawAmount ?? err.amount ?? deal.raw_amount_text ?? undefined,
+              company_id: deal.company_id,
+              message: err.message,
+              matched_ids: [],
+              existing_external_ids: [],
+              action: 'skipped',
+            });
+            continue;
+          }
           const insertPipeline = deal.pipeline_slug ?? defaultPipeline;
           if (
             deal.stage_warning_deferred &&
@@ -3054,8 +3527,9 @@ export class CrmPhase4Repository {
             deal.source_stage,
           );
           const insertProbabilityBps = deal.has_probability ? deal.probability_bps! : resolved.probabilityBps;
-          const insertAmountCents = deal.has_amount ? deal.amount_cents! : 0;
+          const insertAmountCents = deal.has_amount ? (reconciledAmountCents ?? 0) : 0;
           const insertCurrency = deal.has_currency ? deal.currency! : 'USD';
+          const insertForecastCategory = deriveCanonicalForecastCategory(resolved.status, insertProbabilityBps);
 
           totalDealAmountByCurrency[insertCurrency] =
             (totalDealAmountByCurrency[insertCurrency] ?? 0) + insertAmountCents;
@@ -3073,6 +3547,7 @@ export class CrmPhase4Repository {
             pipelineSlug: insertPipeline,
             stageSlug: resolved.stageSlug,
             status: resolved.status,
+            forecastCategory: insertForecastCategory,
             amountCents: insertAmountCents,
             currency: insertCurrency,
             probabilityBps: insertProbabilityBps,
@@ -3090,6 +3565,7 @@ export class CrmPhase4Repository {
               pipeline_slug: string;
               stage_slug: string;
               status: string;
+              forecast_category: string;
               amount_cents: string;
               currency: string;
               probability_bps: number;
@@ -3102,12 +3578,14 @@ export class CrmPhase4Repository {
                    pipeline_slug = COALESCE(u.pipeline_slug, d.pipeline_slug),
                    stage_slug = COALESCE(u.stage_slug, d.stage_slug),
                    status = COALESCE(u.status, d.status),
+                   forecast_category = COALESCE(u.forecast_category, d.forecast_category),
                    amount_cents = COALESCE(u.amount_cents, d.amount_cents),
                    currency = COALESCE(u.currency, d.currency),
                    probability_bps = COALESCE(u.probability_bps, d.probability_bps),
                    close_date = COALESCE(u.close_date, d.close_date),
                    company_id = COALESCE(u.company_id, d.company_id),
                    primary_person_id = COALESCE(u.person_id, d.primary_person_id),
+                   stage_entered_at = CASE WHEN u.stage_changed THEN now() ELSE d.stage_entered_at END,
                    custom_fields = CASE
                      WHEN u.custom_fields ? 'external_refs' THEN
                        (d.custom_fields || u.custom_fields) ||
@@ -3120,10 +3598,10 @@ export class CrmPhase4Repository {
                    END,
                    updated_at = now()
                FROM unnest(
-                 $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::text[], $8::smallint[], $9::date[], $10::uuid[], $11::uuid[], $12::jsonb[]
-               ) AS u(id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, person_id, custom_fields)
+                 $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::text[], $8::smallint[], $9::date[], $10::uuid[], $11::uuid[], $12::jsonb[], $13::text[], $14::boolean[]
+               ) AS u(id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, person_id, custom_fields, forecast_category, stage_changed)
                WHERE d.id = u.id
-               RETURNING d.id, d.title, d.pipeline_slug, d.stage_slug, d.status, d.amount_cents::text, d.currency, d.probability_bps, d.close_date::text, d.company_id, d.primary_person_id`,
+               RETURNING d.id, d.title, d.pipeline_slug, d.stage_slug, d.status, d.forecast_category, d.amount_cents::text, d.currency, d.probability_bps, d.close_date::text, d.company_id, d.primary_person_id`,
               [
                 resolvedUpdates.map((x) => x.existing.id),
                 resolvedUpdates.map((x) => x.deal.title),
@@ -3137,6 +3615,8 @@ export class CrmPhase4Repository {
                 resolvedUpdates.map((x) => x.deal.company_id),
                 resolvedUpdates.map((x) => x.deal.person_id),
                 resolvedUpdates.map((x) => JSON.stringify(x.deal.custom_fields)),
+                resolvedUpdates.map((x) => x.nextForecastCategory),
+                resolvedUpdates.map((x) => x.stageChanged),
               ],
             );
             const afterById = new Map(res.rows.map((r) => [r.id, r]));
@@ -3211,6 +3691,7 @@ export class CrmPhase4Repository {
               pipeline_slug: string;
               stage_slug: string;
               status: string;
+              forecast_category: string;
               amount_cents: string;
               currency: string;
               probability_bps: number;
@@ -3219,12 +3700,12 @@ export class CrmPhase4Repository {
               primary_person_id: string | null;
             }>(
               `INSERT INTO public.crm_deals
-                (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, primary_person_id, owner_id, visibility_scope, custom_fields)
-               SELECT $1, u.title, u.pipeline_slug, u.stage_slug, u.status, u.amount_cents, u.currency, u.probability_bps, u.close_date, u.company_id, u.person_id, u.owner_id, 'org', u.custom_fields
+                (org_id, title, pipeline_slug, stage_slug, status, forecast_category, amount_cents, currency, probability_bps, close_date, company_id, primary_person_id, owner_id, visibility_scope, custom_fields)
+               SELECT $1, u.title, u.pipeline_slug, u.stage_slug, u.status, u.forecast_category, u.amount_cents, u.currency, u.probability_bps, u.close_date, u.company_id, u.person_id, u.owner_id, 'org', u.custom_fields
                FROM unnest(
-                 $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::text[], $8::smallint[], $9::date[], $10::uuid[], $11::uuid[], $12::text[], $13::jsonb[]
-               ) AS u(title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, person_id, owner_id, custom_fields)
-               RETURNING id, title, pipeline_slug, stage_slug, status, amount_cents::text, currency, probability_bps, close_date::text, company_id, primary_person_id`,
+                 $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::text[], $8::smallint[], $9::date[], $10::uuid[], $11::uuid[], $12::text[], $13::jsonb[], $14::text[]
+               ) AS u(title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, person_id, owner_id, custom_fields, forecast_category)
+               RETURNING id, title, pipeline_slug, stage_slug, status, forecast_category, amount_cents::text, currency, probability_bps, close_date::text, company_id, primary_person_id`,
               [
                 ctx.orgId,
                 resolvedInserts.map((x) => x.deal.title),
@@ -3239,6 +3720,7 @@ export class CrmPhase4Repository {
                 resolvedInserts.map((x) => x.deal.person_id),
                 resolvedInserts.map(() => migCtx.actorId),
                 resolvedInserts.map((x) => JSON.stringify(x.deal.custom_fields)),
+                resolvedInserts.map((x) => x.forecastCategory),
               ],
             );
             res.rows.forEach((r, idx) => {

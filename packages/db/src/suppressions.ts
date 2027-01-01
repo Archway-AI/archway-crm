@@ -1,5 +1,42 @@
 import type { Pool, PoolClient } from 'pg';
-import { normalizeEmail } from '@archwayai/crm-contracts';
+import {
+  ALL_RECOGNIZED_EMAIL_COLUMN_KEYS,
+  extractAllEmails,
+  isRecognizedEmailColumn,
+  normalizeEmail,
+} from '@archwayai/crm-contracts';
+
+const LEGACY_CUSTOM_FIELD_EMAIL_KEYS: readonly string[] = [...ALL_RECOGNIZED_EMAIL_COLUMN_KEYS];
+
+function buildLegacyCustomFieldsEmailMatchSql(targetEmailExpr: string, keysParam: string): string {
+  return `(
+    jsonb_typeof(p.custom_fields) = 'object'
+    AND p.custom_fields ?| ${keysParam}::text[]
+    AND EXISTS (
+      SELECT 1
+      FROM jsonb_each(p.custom_fields) AS cf(k, v)
+      CROSS JOIN LATERAL (
+        SELECT CASE
+                 WHEN jsonb_typeof(el) = 'string' THEN el #>> '{}'
+                 WHEN jsonb_typeof(el) = 'object' THEN COALESCE(el->>'email', el->>'email_norm', el->>'email_address', el->>'value', '')
+                 ELSE ''
+               END AS raw_val
+        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(cf.v) = 'array' THEN cf.v ELSE '[]'::jsonb END) AS el
+        UNION ALL
+        SELECT cf.v #>> '{}' AS raw_val
+        WHERE jsonb_typeof(cf.v) = 'string'
+      ) AS vals
+      CROSS JOIN LATERAL regexp_split_to_table(vals.raw_val, '[;,|\\r\\n]+') AS seg(tok)
+      WHERE cf.k = ANY(${keysParam}::text[])
+        AND lower(btrim(
+          CASE
+            WHEN seg.tok ~ '<\\s*[^>\\s]+@[^>\\s]+\\s*>' THEN regexp_replace(seg.tok, '^.*<\\s*([^>\\s]+@[^>\\s]+)\\s*>.*$', '\\1')
+            ELSE seg.tok
+          END
+        )) = ${targetEmailExpr}
+    )
+  )`;
+}
 import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
@@ -34,27 +71,8 @@ export interface EmailSuppressionCheckResult {
 
 function collectNormalizedEmailsFromUnknown(val: unknown, out: Set<string>): void {
   if (!val) return;
-  if (typeof val === 'string') {
-    const norm = normalizeEmail(val);
-    if (norm) out.add(norm);
-    return;
-  }
-  if (Array.isArray(val)) {
-    for (const item of val) {
-      if (typeof item === 'string') {
-        const norm = normalizeEmail(item);
-        if (norm) out.add(norm);
-      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
-        const rec = item as Record<string, unknown>;
-        for (const key of ['email', 'email_norm', 'email_address', 'value']) {
-          if (typeof rec[key] === 'string') {
-            const norm = normalizeEmail(rec[key]);
-            if (norm) out.add(norm);
-            break;
-          }
-        }
-      }
-    }
+  for (const email of extractAllEmails(val)) {
+    out.add(email);
   }
 }
 
@@ -65,13 +83,23 @@ export function extractPersonEmailIdentities(input: {
   custom_fields?: unknown;
   extraEmails?: readonly unknown[];
 }): { primaryEmail: string | null; secondaryEmails: string[]; allEmails: string[] } {
-  const primaryEmail = normalizeEmail(input.primary_email_norm ?? input.email);
+  const primaryCandidates = extractAllEmails(input.primary_email_norm ?? input.email);
+  const primaryEmail = primaryCandidates[0] ?? null;
   const collected = new Set<string>();
-  if (primaryEmail) collected.add(primaryEmail);
+  for (const email of primaryCandidates) collected.add(email);
   collectNormalizedEmailsFromUnknown(input.emails_json, collected);
   if (input.custom_fields && typeof input.custom_fields === 'object' && !Array.isArray(input.custom_fields)) {
     const cf = input.custom_fields as Record<string, unknown>;
     collectNormalizedEmailsFromUnknown(cf.secondary_emails, collected);
+    // Scan legacy/additional email custom-field keys (e.g. HubSpot `additional_email_addresses`,
+    // `work_email`, `personal_email`, `secondary_email`, `other_email`, `emails`) so legacy rows
+    // whose extra addresses were stored in custom_fields achieve full suppression parity.
+    for (const [key, value] of Object.entries(cf)) {
+      if (key === 'secondary_emails') continue;
+      if (isRecognizedEmailColumn(key)) {
+        collectNormalizedEmailsFromUnknown(value, collected);
+      }
+    }
   }
   if (input.extraEmails) {
     for (const extra of input.extraEmails) {
@@ -82,6 +110,8 @@ export function extractPersonEmailIdentities(input: {
   const allEmails = primaryEmail ? [primaryEmail, ...secondaryEmails] : secondaryEmails;
   return { primaryEmail, secondaryEmails, allEmails };
 }
+
+export const extractContactEmailIdentities = extractPersonEmailIdentities;
 
 export interface ContactEmailIdentitySyncEntry {
   personId: string;
@@ -369,11 +399,12 @@ export async function findSuppressedEmailsTx(
        AND (
          (jsonb_typeof(p.emails_json) = 'array' AND p.emails_json ? u.email_norm)
          OR (jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' AND (p.custom_fields->'secondary_emails') ? u.email_norm)
+         OR ${buildLegacyCustomFieldsEmailMatchSql('u.email_norm', '$2')}
        )
      LEFT JOIN public.crm_email_suppressions s
        ON s.org_id = p.org_id AND s.email_norm = u.email_norm
      WHERE NOT (s.status = 'reconsented' AND s.reconsented_at IS NOT NULL AND s.reconsented_at >= p.updated_at)`,
-    [normalized],
+    [normalized, LEGACY_CUSTOM_FIELD_EMAIL_KEYS],
   );
   return new Set(res.rows.map((r) => r.email_norm.toLowerCase()));
 }
@@ -503,6 +534,7 @@ export async function checkEmailSuppressionTx(
                p.primary_email_norm = $1
                OR (jsonb_typeof(p.emails_json) = 'array' AND p.emails_json ? $1)
                OR (jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' AND (p.custom_fields->'secondary_emails') ? $1)
+               OR ${buildLegacyCustomFieldsEmailMatchSql('$1', '$2')}
                OR EXISTS (
                  SELECT 1 FROM public.crm_contact_email_identities i
                  WHERE i.person_id = p.id AND i.email_norm = $1
@@ -521,6 +553,7 @@ export async function checkEmailSuppressionTx(
                p.primary_email_norm = $1
                OR (jsonb_typeof(p.emails_json) = 'array' AND p.emails_json ? $1)
                OR (jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' AND (p.custom_fields->'secondary_emails') ? $1)
+               OR ${buildLegacyCustomFieldsEmailMatchSql('$1', '$2')}
                OR EXISTS (
                  SELECT 1 FROM public.crm_contact_email_identities i
                  WHERE i.person_id = p.id AND i.email_norm = $1
@@ -531,7 +564,7 @@ export async function checkEmailSuppressionTx(
          ) ap
        )
      ) AS payload`,
-    [emailNorm],
+    [emailNorm, LEGACY_CUSTOM_FIELD_EMAIL_KEYS],
   );
 
   const p = res.rows[0]?.payload;

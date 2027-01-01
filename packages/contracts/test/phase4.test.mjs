@@ -144,7 +144,7 @@ test('quote PDF keeps all items across pages, renders discounts/subtotal, wraps 
     quoteTitle: 'JP Order', versionNum: 1, status: 'sent', companyName: 'Tokyo Coffee',
     currency: 'JPY', totalCents: 50_000, lineItems: [{ name: 'Box', quantity: 1, unit_price_cents: 50_000, line_total_cents: 50_000 }],
   }));
-  assert.ok(jpyPdf.includes('(Total  \\245500.00) Tj'));
+  assert.ok(jpyPdf.includes('(Total  \\24550,000) Tj'));
   assert.ok(jpyPdf.includes('<A5> <00A5>'));
 });
 

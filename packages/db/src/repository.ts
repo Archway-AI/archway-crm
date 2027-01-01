@@ -4,10 +4,14 @@ import {
   type ConfigPlan,
 } from '@archwayai/crm-config';
 import {
+  getCsvRowMoneyMeta,
   gtmOriginBucketSchema,
+  mergeCsvRowMoneyMeta,
   normalizeDomain,
   normalizeEmail,
   normalizeIsoCurrency,
+  parseCanonicalMoney,
+  setCsvRowMoneyMeta,
   summarizeDealMoney,
   type CdpCohortSyncRequest,
   type CompositeRequest,
@@ -24,7 +28,11 @@ import {
   type VisibilityContext,
 } from '@archwayai/crm-kernel-wasm';
 import { canonicalDefaultPipelineOrderSql } from './default-pipeline.js';
-import { extractExplicitDealProbability, resolveCanonicalDealStageTx } from './deal-stage.js';
+import {
+  deriveCanonicalForecastCategory,
+  extractExplicitDealProbability,
+  resolveCanonicalDealStageTx,
+} from './deal-stage.js';
 import { withOrgRead, withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import { UPCOMING_BOOKINGS_SQL } from './upcoming-bookings.js';
 import {
@@ -239,21 +247,129 @@ function mergeImportFields(
   row: Record<string, unknown>,
   isPersonEmail: boolean,
 ): Record<string, unknown> {
-  const merged = { ...previous, ...row };
-  if (isPersonEmail && previous) {
-    if (previous.consent_state === 'withdrawn' || row.consent_state === 'withdrawn') {
-      merged.consent_state = 'withdrawn';
-    } else if (row.consent_state == null || row.consent_state === 'unknown') {
-      merged.consent_state = previous.consent_state;
-    }
-  }
+  const merged: Record<string, unknown> = { ...previous, ...row };
   if (previous?.custom_fields !== undefined || row.custom_fields !== undefined) {
     merged.custom_fields = {
       ...asPlainJsonObject(previous?.custom_fields),
       ...asPlainJsonObject(row.custom_fields),
     };
   }
+  if (isPersonEmail && previous) {
+    if (previous.consent_state === 'withdrawn' || row.consent_state === 'withdrawn') {
+      merged.consent_state = 'withdrawn';
+    } else if (row.consent_state == null || row.consent_state === 'unknown') {
+      merged.consent_state = previous.consent_state;
+    }
+    const prevIds = extractPersonEmailIdentities({
+      primary_email_norm: previous.primary_email_norm ?? previous.email,
+      emails_json: previous.emails_json,
+      custom_fields: previous.custom_fields,
+    });
+    const nextIds = extractPersonEmailIdentities({
+      primary_email_norm: row.primary_email_norm ?? row.email,
+      emails_json: row.emails_json,
+      custom_fields: row.custom_fields,
+    });
+    const primaryNorm = nextIds.primaryEmail ?? prevIds.primaryEmail;
+    const unionAll: string[] = [];
+    const seen = new Set<string>();
+    const pushEmail = (e: string | null | undefined) => {
+      if (e && !seen.has(e)) {
+        seen.add(e);
+        unionAll.push(e);
+      }
+    };
+    pushEmail(primaryNorm);
+    for (const e of prevIds.allEmails) pushEmail(e);
+    for (const e of nextIds.allEmails) pushEmail(e);
+    const unionSecondary = unionAll.filter((e) => e !== primaryNorm);
+    if (unionSecondary.length > 0 || previous.emails_json !== undefined || row.emails_json !== undefined) {
+      merged.emails_json = unionAll;
+    }
+    if (unionSecondary.length > 0) {
+      merged.custom_fields = {
+        ...asPlainJsonObject(merged.custom_fields),
+        secondary_emails: unionSecondary,
+      };
+    }
+  }
+  const mergedMoneyMeta = mergeCsvRowMoneyMeta(getCsvRowMoneyMeta(previous), getCsvRowMoneyMeta(row));
+  if (mergedMoneyMeta) {
+    setCsvRowMoneyMeta(merged, mergedMoneyMeta);
+  }
   return merged;
+}
+
+function reconcileCsvMoneyForRecord(
+  objectSlug: 'company' | 'deal',
+  data: Record<string, unknown>,
+  existing: { currency: string; amount_cents?: unknown; arr_cents?: unknown } | null,
+): Record<string, unknown> {
+  const meta = getCsvRowMoneyMeta(data);
+  const incomingCurrency =
+    typeof data.currency === 'string' && data.currency.trim() ? requireValidCurrency(data.currency) : null;
+  const amountField = objectSlug === 'deal' ? 'amount_cents' : 'arr_cents';
+  const hasAmount =
+    (data[amountField] !== undefined && data[amountField] !== null && data[amountField] !== '') ||
+    Boolean(meta?.fields[`top:${amountField}`]);
+
+  if (existing !== null) {
+    const existingCurrency = String(existing.currency ?? 'USD').trim().toUpperCase();
+    const existingMinorRaw = objectSlug === 'deal' ? existing.amount_cents : existing.arr_cents;
+    const existingMinor =
+      existingMinorRaw !== null && existingMinorRaw !== undefined && existingMinorRaw !== ''
+        ? Number(existingMinorRaw)
+        : 0;
+    if (!hasAmount && incomingCurrency && incomingCurrency !== existingCurrency && Number.isFinite(existingMinor) && existingMinor > 0) {
+      throw new CrmDomainError(
+        422,
+        'CURRENCY_CHANGE_REQUIRES_AMOUNT',
+        `Changing ${objectSlug} currency from ${existingCurrency} to ${incomingCurrency} requires an explicit amount (existing ${amountField}=${existingMinor})`,
+      );
+    }
+  }
+
+  if (!meta || Object.keys(meta.fields).length === 0) {
+    return data;
+  }
+
+  const targetCurrency =
+    existing !== null
+      ? (incomingCurrency ?? String(existing.currency ?? 'USD').trim().toUpperCase())
+      : (incomingCurrency ?? undefined);
+  const out: Record<string, unknown> = { ...data };
+  let nextCustomFields: Record<string, unknown> | null = null;
+
+  for (const fieldMeta of Object.values(meta.fields)) {
+    const reparsed = parseCanonicalMoney({
+      rawAmount: fieldMeta.rawText,
+      rawCurrency: targetCurrency,
+      alreadyMinorUnits: fieldMeta.alreadyMinorUnits,
+    });
+    if (!reparsed.ok || reparsed.minorUnits === undefined) {
+      throw new CrmDomainError(
+        422,
+        reparsed.errorCode ?? fieldMeta.deferredError?.code ?? 'INVALID_AMOUNT',
+        reparsed.error ?? reparsed.warning ?? fieldMeta.deferredError?.message ?? `Invalid monetary value "${fieldMeta.rawText}"`,
+      );
+    }
+    if (fieldMeta.location === 'top') {
+      out[fieldMeta.fieldKey] = reparsed.minorUnits;
+    } else {
+      if (!nextCustomFields) {
+        nextCustomFields = asPlainJsonObject(out.custom_fields);
+      }
+      nextCustomFields[fieldMeta.fieldKey] = reparsed.minorUnits;
+    }
+    if (!incomingCurrency && existing === null && reparsed.currency && !out.currency) {
+      out.currency = reparsed.currency;
+    }
+  }
+
+  if (nextCustomFields) {
+    out.custom_fields = nextCustomFields;
+  }
+  return out;
 }
 
 const RECOGNIZED_ORIGIN_BUCKETS = new Set<string>(gtmOriginBucketSchema.options);
@@ -1703,6 +1819,7 @@ export class CrmRepository {
         stageInput: typeof data.stage_slug === 'string' ? data.stage_slug : null,
         explicitStatus,
         explicitProbabilityBps: explicitProb.value,
+        explicitForecastCategory: typeof data.forecast_category === 'string' ? data.forecast_category : null,
         hasExplicitProbability: explicitProb.hasExplicit,
         allowDefaultStageWhenOmitted: true,
       });
@@ -1715,6 +1832,7 @@ export class CrmRepository {
           stage_slug: resolvedStage.stageSlug,
           status: resolvedStage.status,
           probability_bps: resolvedStage.probabilityBps,
+          forecast_category: resolvedStage.forecastCategory,
           currency: validCurrency,
         },
         {
@@ -1728,8 +1846,8 @@ export class CrmRepository {
       );
       const res = await client.query<Record<string, unknown>>(
         `INSERT INTO public.crm_deals
-          (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, primary_person_id, owner_id, team_id, visibility_scope, store_id, custom_fields)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb)
+          (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, forecast_category, close_date, company_id, primary_person_id, owner_id, team_id, visibility_scope, store_id, custom_fields)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb)
          RETURNING *`,
         [
           ctx.orgId,
@@ -1740,6 +1858,7 @@ export class CrmRepository {
           exactCents(data.amount_cents ?? 0),
           validCurrency,
           resolvedStage.probabilityBps,
+          resolvedStage.forecastCategory,
           data.close_date ?? null,
           data.company_id ?? null,
           data.primary_person_id ?? null,
@@ -1864,6 +1983,10 @@ export class CrmRepository {
       const stageChanged =
         (patch.stage_slug !== undefined && patch.stage_slug !== existing.stage_slug) ||
         (patch.pipeline_slug !== undefined && patch.pipeline_slug !== existing.pipeline_slug);
+      const explicitPatchForecast =
+        typeof patch.forecast_category === 'string' && patch.forecast_category.trim()
+          ? patch.forecast_category.trim()
+          : null;
       if (stageChanged) {
         const explicitProb = extractExplicitDealProbability(patch);
         const explicitStatus =
@@ -1874,6 +1997,7 @@ export class CrmRepository {
           stageInput: String(merged.stage_slug),
           explicitStatus,
           explicitProbabilityBps: explicitProb.value,
+          explicitForecastCategory: explicitPatchForecast,
           hasExplicitProbability: explicitProb.hasExplicit,
           allowDefaultStageWhenOmitted: false,
         });
@@ -1881,12 +2005,25 @@ export class CrmRepository {
         merged.stage_slug = resolvedStage.stageSlug;
         merged.status = resolvedStage.status;
         merged.probability_bps = resolvedStage.probabilityBps;
-      } else if (patch.probability_bps !== undefined) {
-        const explicitProb = extractExplicitDealProbability(patch);
-        merged.probability_bps =
-          explicitProb.hasExplicit && explicitProb.value !== null
-            ? explicitProb.value
-            : existing.probability_bps;
+        merged.forecast_category = resolvedStage.forecastCategory;
+      } else {
+        if (patch.probability_bps !== undefined) {
+          const explicitProb = extractExplicitDealProbability(patch);
+          merged.probability_bps =
+            explicitProb.hasExplicit && explicitProb.value !== null
+              ? explicitProb.value
+              : existing.probability_bps;
+        }
+        const effectiveStatus: 'open' | 'won' | 'lost' =
+          merged.status === 'won' || merged.status === 'lost' ? merged.status : 'open';
+        const statusChanged = String(merged.status ?? '') !== String(existing.status ?? '');
+        const existingForecast =
+          typeof existing.forecast_category === 'string' ? existing.forecast_category : null;
+        merged.forecast_category = deriveCanonicalForecastCategory(
+          effectiveStatus,
+          Number(merged.probability_bps),
+          statusChanged ? explicitPatchForecast : (explicitPatchForecast ?? existingForecast),
+        );
       }
       const statusBecomingWon =
         String(merged.status ?? '') === 'won' && String(existing.status ?? '') !== 'won';
@@ -1909,6 +2046,7 @@ export class CrmRepository {
            amount_cents = $6,
            currency = $7,
            probability_bps = $8,
+           forecast_category = $18,
            close_date = $9,
            loss_reason_code = $10,
            company_id = $11,
@@ -1939,6 +2077,7 @@ export class CrmRepository {
           String(merged.visibility_scope ?? 'org'),
           stageChanged,
           hasCustomFieldsPatch ? JSON.stringify(nextCustomFields) : null,
+          String(merged.forecast_category),
         ],
       );
       const updated = res.rows[0]!;
@@ -2219,23 +2358,25 @@ export class CrmRepository {
     if (objectSlug === 'company' && (uniqueField === 'domain_norm' || uniqueField === 'domain')) {
       const norm = normalizeDomain(rawValue);
       if (!norm) throw new CrmDomainError(422, 'INVALID_UNIQUE_VALUE', `Invalid domain '${rawValue}'`);
-      const found = await client.query<{ id: string }>(
-        `SELECT id FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1${revise || beforeUpdateMatch ? ' FOR NO KEY UPDATE' : ''}`,
+      const found = await client.query<{ id: string; currency: string; arr_cents: string | null }>(
+        `SELECT id, currency, arr_cents::text FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1${revise || beforeUpdateMatch ? ' FOR NO KEY UPDATE' : ''}`,
         [norm],
       );
       if (found.rows[0]) {
+        const reconciled = reconcileCsvMoneyForRecord('company', data, found.rows[0]);
         const record = await this.updateMatchTx(
           client,
           ctx,
           'company',
           found.rows[0].id,
-          { ...data, domain_norm: norm },
+          { ...reconciled, domain_norm: norm },
           revise,
           beforeUpdateMatch,
         );
         return { action: 'updated', record };
       }
-      const record = await this.createRecordTx(client, ctx, 'company', { ...data, domain_norm: norm });
+      const reconciled = reconcileCsvMoneyForRecord('company', data, null);
+      const record = await this.createRecordTx(client, ctx, 'company', { ...reconciled, domain_norm: norm });
       return { action: 'created', record };
     }
 
@@ -2276,8 +2417,10 @@ export class CrmRepository {
     }
 
     if (objectSlug === 'deal' && (uniqueField === 'none' || uniqueField === 'external_id')) {
+      const dealMoneyMeta = getCsvRowMoneyMeta(data);
       const { external_id: rawExtField, ...restDeal } = data;
       const dealPatch: Record<string, unknown> = { ...restDeal };
+      if (dealMoneyMeta) setCsvRowMoneyMeta(dealPatch, dealMoneyMeta);
       if (typeof dealPatch.stage_slug === 'string') {
         const trimmedStage = dealPatch.stage_slug.trim();
         if (trimmedStage) {
@@ -2302,7 +2445,8 @@ export class CrmRepository {
             external_refs: { ...refs, generic_id: extId },
           };
         }
-        const record = await this.createRecordTx(client, ctx, 'deal', dealPatch);
+        const reconciled = reconcileCsvMoneyForRecord('deal', dealPatch, null);
+        const record = await this.createRecordTx(client, ctx, 'deal', reconciled);
         return { action: 'created', record };
       }
 
@@ -2316,8 +2460,8 @@ export class CrmRepository {
         external_id: extId,
         external_refs: { ...refs, generic_id: extId },
       };
-      const found = await client.query<{ id: string }>(
-        `SELECT id FROM public.crm_deals
+      const found = await client.query<{ id: string; currency: string; amount_cents: string | null }>(
+        `SELECT id, currency, amount_cents::text FROM public.crm_deals
          WHERE archived_at IS NULL
            AND (custom_fields->'external_refs'->>'generic_id' = $1 OR custom_fields->>'external_id' = $1)
          ORDER BY created_at ASC
@@ -2325,12 +2469,13 @@ export class CrmRepository {
         [extId],
       );
       if (found.rows[0]) {
+        const reconciled = reconcileCsvMoneyForRecord('deal', dealPatch, found.rows[0]);
         const record = await this.updateMatchTx(
           client,
           ctx,
           'deal',
           found.rows[0].id,
-          dealPatch,
+          reconciled,
           revise,
           beforeUpdateMatch,
         );
@@ -2341,7 +2486,8 @@ export class CrmRepository {
         throw new CrmDomainError(422, 'MISSING_DEAL_TITLE', `Deal row for external_id '${extId}' requires a non-empty title`);
       }
       dealPatch.title = title;
-      const record = await this.createRecordTx(client, ctx, 'deal', dealPatch);
+      const reconciled = reconcileCsvMoneyForRecord('deal', dealPatch, null);
+      const record = await this.createRecordTx(client, ctx, 'deal', reconciled);
       return { action: 'created', record };
     }
 
@@ -2441,10 +2587,25 @@ export class CrmRepository {
     const meta = await loadObjectMeta(client, objectSlug, ctx.orgId);
     if (!meta) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${objectSlug}'`);
 
+    let workingEntries = entries;
+    if (objectSlug === 'company') {
+      const existingCosRes = await client.query<{ domain_norm: string; currency: string; arr_cents: string | null }>(
+        `SELECT domain_norm, currency, arr_cents::text
+         FROM public.crm_companies
+         WHERE archived_at IS NULL AND domain_norm = ANY($1::text[])`,
+        [entries.map((e) => e.normKey)],
+      );
+      const existingByDomain = new Map(existingCosRes.rows.map((r) => [r.domain_norm.toLowerCase(), r]));
+      workingEntries = entries.map((e) => ({
+        normKey: e.normKey,
+        merged: reconcileCsvMoneyForRecord('company', e.merged, existingByDomain.get(e.normKey.toLowerCase()) ?? null),
+      }));
+    }
+
     const reqFields = [...meta.customFieldsBySlug.values()].filter((f) => f.isRequired).map((f) => f.slug);
     if (reqFields.length > 0 || meta.validationRules.length > 0) {
       const kernel = await initKernel();
-      for (const e of entries) {
+      for (const e of workingEntries) {
         const cfObj = asPlainJsonObject(e.merged.custom_fields);
         const candidate =
           objectSlug === 'company'
@@ -2472,7 +2633,7 @@ export class CrmRepository {
       hasNonEmptyString(val) ? val.trim() : null;
 
     if (objectSlug === 'company') {
-      const validatedCurrencies = entries.map((e) => requireValidCurrency(e.merged.currency));
+      const validatedCurrencies = workingEntries.map((e) => requireValidCurrency(e.merged.currency));
       const res = await client.query<{ id: string; domain_norm: string; inserted: boolean }>(
         `INSERT INTO public.crm_companies
           (org_id, name, domain_norm, parent_company_id, industry, arr_cents, currency, owner_id, team_id, visibility_scope, lifecycle_stage, commerce_company_id, cdp_account_id, custom_fields)
@@ -2503,24 +2664,24 @@ export class CrmRepository {
          RETURNING id, domain_norm, (xmax = 0) AS inserted`,
         [
           ctx.orgId,
-          entries.map((e) => nullableNonEmptyString(e.merged.name) ?? 'Untitled Company'),
-          entries.map((e) => e.normKey),
-          entries.map((e) => (e.merged.parent_company_id ? String(e.merged.parent_company_id) : null)),
-          entries.map((e) => nullableNonEmptyString(e.merged.industry)),
-          entries.map((e) => (e.merged.arr_cents !== undefined && e.merged.arr_cents !== null && e.merged.arr_cents !== '' ? Number(e.merged.arr_cents) : null)),
+          workingEntries.map((e) => nullableNonEmptyString(e.merged.name) ?? 'Untitled Company'),
+          workingEntries.map((e) => e.normKey),
+          workingEntries.map((e) => (e.merged.parent_company_id ? String(e.merged.parent_company_id) : null)),
+          workingEntries.map((e) => nullableNonEmptyString(e.merged.industry)),
+          workingEntries.map((e) => (e.merged.arr_cents !== undefined && e.merged.arr_cents !== null && e.merged.arr_cents !== '' ? Number(e.merged.arr_cents) : null)),
           validatedCurrencies,
-          entries.map((e) => nullableNonEmptyString(e.merged.owner_id) ?? ctx.actorId),
-          entries.map((e) => (e.merged.team_id ? String(e.merged.team_id) : null)),
-          entries.map((e) => nullableNonEmptyString(e.merged.visibility_scope) ?? 'org'),
-          entries.map((e) => nullableNonEmptyString(e.merged.lifecycle_stage) ?? 'prospect'),
-          entries.map((e) => nullableNonEmptyString(e.merged.commerce_company_id)),
-          entries.map((e) => nullableNonEmptyString(e.merged.cdp_account_id)),
-          entries.map((e) => JSON.stringify(e.merged.custom_fields ?? {})),
-          entries.filter((e) => hasNonEmptyString(e.merged.name)).map((e) => e.normKey),
-          entries.filter((e) => hasNonEmptyString(e.merged.currency)).map((e) => e.normKey),
-          entries.filter((e) => hasNonEmptyString(e.merged.owner_id)).map((e) => e.normKey),
-          entries.filter((e) => hasNonEmptyString(e.merged.visibility_scope)).map((e) => e.normKey),
-          entries.filter((e) => hasNonEmptyString(e.merged.lifecycle_stage)).map((e) => e.normKey),
+          workingEntries.map((e) => nullableNonEmptyString(e.merged.owner_id) ?? ctx.actorId),
+          workingEntries.map((e) => (e.merged.team_id ? String(e.merged.team_id) : null)),
+          workingEntries.map((e) => nullableNonEmptyString(e.merged.visibility_scope) ?? 'org'),
+          workingEntries.map((e) => nullableNonEmptyString(e.merged.lifecycle_stage) ?? 'prospect'),
+          workingEntries.map((e) => nullableNonEmptyString(e.merged.commerce_company_id)),
+          workingEntries.map((e) => nullableNonEmptyString(e.merged.cdp_account_id)),
+          workingEntries.map((e) => JSON.stringify(e.merged.custom_fields ?? {})),
+          workingEntries.filter((e) => hasNonEmptyString(e.merged.name)).map((e) => e.normKey),
+          workingEntries.filter((e) => hasNonEmptyString(e.merged.currency)).map((e) => e.normKey),
+          workingEntries.filter((e) => hasNonEmptyString(e.merged.owner_id)).map((e) => e.normKey),
+          workingEntries.filter((e) => hasNonEmptyString(e.merged.visibility_scope)).map((e) => e.normKey),
+          workingEntries.filter((e) => hasNonEmptyString(e.merged.lifecycle_stage)).map((e) => e.normKey),
         ],
       );
 
@@ -2542,7 +2703,7 @@ export class CrmRepository {
       );
 
       const byKey = new Map(res.rows.map((r) => [r.domain_norm.toLowerCase(), r]));
-      return entries.map((e) => {
+      return workingEntries.map((e) => {
         const r = byKey.get(e.normKey)!;
         return { key: e.normKey, action: r.inserted ? 'created' : 'updated', id: r.id };
       });
@@ -2890,7 +3051,10 @@ export class CrmRepository {
     for (let idx = 0; idx < records.length; idx++) {
       const rec = records[idx]!;
       if (isDealCreateOnly) {
-        coalesced.set(`create:${idx}`, { raw: '', merged: { ...rec } });
+        const copy: Record<string, unknown> = { ...rec };
+        const recMoneyMeta = getCsvRowMoneyMeta(rec);
+        if (recMoneyMeta) setCsvRowMoneyMeta(copy, recMoneyMeta);
+        coalesced.set(`create:${idx}`, { raw: '', merged: copy });
         continue;
       }
       const rawVal = rec[uniqueField];

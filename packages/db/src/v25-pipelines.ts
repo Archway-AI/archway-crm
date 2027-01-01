@@ -15,6 +15,7 @@ import {
 } from '@archwayai/crm-contracts';
 import { initKernel, type GateViolation, type StageGateSpec } from '@archwayai/crm-kernel-wasm';
 import { CANONICAL_DEFAULT_PIPELINE_ORDER_SQL } from './default-pipeline.js';
+import { deriveCanonicalForecastCategory } from './deal-stage.js';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext, type BeforeRecordCommit, type CrmRepository } from './repository.js';
 
@@ -543,12 +544,14 @@ export class CrmPipelineAdminRepository {
             `Target pipeline '${opts.migrate_to_pipeline_slug}' / stage '${opts.migrate_to_stage_slug}' not found or archived`,
           );
         }
+        const destForecast = deriveCanonicalForecastCategory(destStage.stage_category, destStage.probability_bps);
         const migRes = await client.query(
           `UPDATE public.crm_deals
            SET pipeline_slug = $2,
                stage_slug = $3,
                status = CASE WHEN status = 'open' THEN $4 ELSE status END,
                probability_bps = CASE WHEN status = 'open' THEN $5 ELSE probability_bps END,
+               forecast_category = CASE WHEN status = 'open' THEN $7 ELSE forecast_category END,
                stage_entered_at = CASE WHEN status = 'open' THEN now() ELSE stage_entered_at END,
                updated_at = now()
            WHERE pipeline_slug = $1 AND ($6::boolean = true OR archived_at IS NULL)`,
@@ -559,6 +562,7 @@ export class CrmPipelineAdminRepository {
             destStage.stage_category,
             destStage.probability_bps,
             opts.mode === 'delete',
+            destForecast,
           ],
         );
         migratedDeals = migRes.rowCount ?? 0;
@@ -898,15 +902,17 @@ export class CrmPipelineAdminRepository {
       for (const rem of removedStages) {
         if (rem.deal_count > 0 && rem.migrate_to_stage_slug) {
           const dest = nextStageBySlug.get(rem.migrate_to_stage_slug)!;
+          const destForecast = deriveCanonicalForecastCategory(dest.stage_category, dest.probability_bps);
           const m = await client.query(
             `UPDATE public.crm_deals
              SET stage_slug = $3,
                  status = CASE WHEN status = 'open' THEN $4 ELSE status END,
                  probability_bps = CASE WHEN status = 'open' THEN $5 ELSE probability_bps END,
+                 forecast_category = CASE WHEN status = 'open' THEN $6 ELSE forecast_category END,
                  stage_entered_at = CASE WHEN status = 'open' THEN now() ELSE stage_entered_at END,
                  updated_at = now()
              WHERE pipeline_slug = $1 AND stage_slug = $2 AND archived_at IS NULL`,
-            [pipelineSlug, rem.stage_slug, dest.slug, dest.stage_category, dest.probability_bps],
+            [pipelineSlug, rem.stage_slug, dest.slug, dest.stage_category, dest.probability_bps, destForecast],
           );
           migratedDeals += m.rowCount ?? 0;
         }
@@ -1022,15 +1028,17 @@ export class CrmPipelineAdminRepository {
             `Target stage '${opts.migrate_to_stage_slug}' not found in pipeline '${pipelineSlug}'`,
           );
         }
+        const destForecast = deriveCanonicalForecastCategory(dest.stage_category, dest.probability_bps);
         const m = await client.query(
           `UPDATE public.crm_deals
            SET stage_slug = $3,
                status = CASE WHEN status = 'open' THEN $4 ELSE status END,
                probability_bps = CASE WHEN status = 'open' THEN $5 ELSE probability_bps END,
+               forecast_category = CASE WHEN status = 'open' THEN $6 ELSE forecast_category END,
                stage_entered_at = CASE WHEN status = 'open' THEN now() ELSE stage_entered_at END,
                updated_at = now()
            WHERE pipeline_slug = $1 AND stage_slug = $2 AND archived_at IS NULL`,
-          [pipelineSlug, stageSlug, dest.slug, dest.stage_category, dest.probability_bps],
+          [pipelineSlug, stageSlug, dest.slug, dest.stage_category, dest.probability_bps, destForecast],
         );
         migratedDeals = m.rowCount ?? 0;
       }
@@ -1148,17 +1156,29 @@ export class CrmPipelineAdminRepository {
 
       const fromPipeline = String(existingDeal.pipeline_slug);
       const fromStage = String(existingDeal.stage_slug);
+      const nextForecastCategory = deriveCanonicalForecastCategory(
+        targetStage.stage_category,
+        targetStage.probability_bps,
+      );
       const updatedRes = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_deals
          SET pipeline_slug = $2,
              stage_slug = $3,
              status = $4,
              probability_bps = $5,
+             forecast_category = $6,
              stage_entered_at = now(),
              updated_at = now()
          WHERE id = $1::uuid
          RETURNING *`,
-        [dealId, targetPipelineSlug, targetStageSlug, targetStage.stage_category, targetStage.probability_bps],
+        [
+          dealId,
+          targetPipelineSlug,
+          targetStageSlug,
+          targetStage.stage_category,
+          targetStage.probability_bps,
+          nextForecastCategory,
+        ],
       );
       const updatedDeal = updatedRes.rows[0]!;
 

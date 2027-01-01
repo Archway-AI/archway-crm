@@ -36,6 +36,8 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { minorUnitsToMajorString } from '@archwayai/crm-contracts';
+import { parseMoneyToCents } from '@/lib/directory-inline-csv';
 import { stageAge, pipelineSum, targetShare, stageRule, quarterLabel, percentFromBps, formatCurrencyCents, formatHumanLabel, formatShortDate, formatWorkDate, recordOwnerLabel } from '@/lib/format';
 import { ensureQuarterInOptions, getCurrentQuarter, getSurroundingQuarters } from '@/lib/quarters';
 import { computeDealHealthScore } from '@/lib/deal-health';
@@ -450,7 +452,8 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
         defaults[v.field] = existing || new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10);
       } else if (v.field === 'amount_cents') {
         const cents = Number(deal.amount_cents ?? 0);
-        defaults[v.field] = cents > 0 ? String(Math.round(cents / 100)) : '';
+        const dealCcy = typeof deal.currency === 'string' && deal.currency.trim() ? deal.currency.trim() : undefined;
+        defaults[v.field] = cents > 0 ? minorUnitsToMajorString(cents, dealCcy) : '';
       } else if (v.field === 'probability_bps') {
         const bps = Number(deal.probability_bps ?? 0);
         defaults[v.field] = bps > 0 ? String(Math.round(bps / 100)) : '';
@@ -537,12 +540,16 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
       new Set((feedback.violations ?? []).map((v) => v.field).filter((f): f is string => Boolean(f))),
     );
     const patch: Record<string, unknown> = {};
+    const dealCcy =
+      typeof feedback.deal.currency === 'string' && feedback.deal.currency.trim()
+        ? feedback.deal.currency.trim()
+        : undefined;
     for (const field of missingFields) {
       const raw = (remediateValues[field] ?? '').trim();
       if (!raw) continue;
       if (field === 'amount_cents') {
-        const dollars = Number(raw);
-        if (!Number.isNaN(dollars)) patch.amount_cents = Math.round(dollars * 100);
+        const money = parseMoneyToCents(raw, dealCcy);
+        if (money.ok) patch.amount_cents = money.cents;
       } else if (field === 'probability_bps') {
         const pct = Number(raw);
         if (!Number.isNaN(pct)) patch.probability_bps = Math.round(pct * 100);
@@ -563,12 +570,16 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     setSimulating(true);
     try {
       const patch: Record<string, unknown> = {};
+      const dealCcy =
+        typeof feedback.deal.currency === 'string' && feedback.deal.currency.trim()
+          ? feedback.deal.currency.trim()
+          : undefined;
       for (const [field, raw] of Object.entries(remediateValues)) {
         const trimmed = raw.trim();
         if (!trimmed) continue;
         if (field === 'amount_cents') {
-          const d = Number(trimmed);
-          if (!Number.isNaN(d)) patch.amount_cents = Math.round(d * 100);
+          const money = parseMoneyToCents(trimmed, dealCcy);
+          if (money.ok) patch.amount_cents = money.cents;
         } else if (field === 'probability_bps') {
           const p = Number(trimmed);
           if (!Number.isNaN(p)) patch.probability_bps = Math.round(p * 100);

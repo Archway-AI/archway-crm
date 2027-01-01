@@ -4,12 +4,41 @@ import { canonicalDefaultPipelineOrderSql } from './default-pipeline.js';
 import { withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
+export type DealForecastCategory = 'pipeline' | 'best_case' | 'commit' | 'closed' | 'omitted';
+
+/**
+ * Single canonical forecast_category state machine for deals.
+ *
+ * Guarantees:
+ * - `won` -> `'closed'`
+ * - `lost` -> `'omitted'`
+ * - `open` -> NEVER `'closed'`! Honors explicit valid open categories (`pipeline`, `best_case`,
+ *   `commit`, `omitted`) and otherwise derives cleanly from `probabilityBps`
+ *   (`>= 8000` `'commit'`, `>= 5000` `'best_case'`, else `'pipeline'`).
+ */
+export function deriveCanonicalForecastCategory(
+  stageCategory: 'open' | 'won' | 'lost',
+  probabilityBps: number,
+  explicitCategory?: string | null,
+): DealForecastCategory {
+  if (stageCategory === 'won') return 'closed';
+  if (stageCategory === 'lost') return 'omitted';
+  const norm = typeof explicitCategory === 'string' ? explicitCategory.trim().toLowerCase() : '';
+  if (norm === 'pipeline' || norm === 'best_case' || norm === 'commit' || norm === 'omitted') {
+    return norm;
+  }
+  if (probabilityBps >= 8000) return 'commit';
+  if (probabilityBps >= 5000) return 'best_case';
+  return 'pipeline';
+}
+
 export interface ResolveDealStageInput {
   orgId: string;
   pipelineSlug?: string | null;
   stageInput?: string | null;
   explicitStatus?: 'open' | 'won' | 'lost' | null;
   explicitProbabilityBps?: number | null;
+  explicitForecastCategory?: string | null;
   /** True when the caller intentionally supplied a probability_bps value (not omitted/null/undefined). */
   hasExplicitProbability?: boolean;
   /** When true and stageInput is omitted/blank, selects the pipeline's first open stage. */
@@ -25,6 +54,7 @@ export interface ResolvedDealStage {
   stageCategory: 'open' | 'won' | 'lost';
   status: 'open' | 'won' | 'lost';
   probabilityBps: number;
+  forecastCategory: DealForecastCategory;
   probabilitySource: 'explicit_override' | 'stage_default' | 'terminal_category';
   stageDefaultProbabilityBps: number;
   stageGate: StageGateConfig | null;
@@ -208,6 +238,7 @@ export async function resolveCanonicalDealStageTx(
       stageCategory: derivedCat,
       status,
       probabilityBps,
+      forecastCategory: deriveCanonicalForecastCategory(status, probabilityBps, input.explicitForecastCategory),
       probabilitySource: input.hasExplicitProbability
         ? 'explicit_override'
         : status === 'open'
@@ -321,6 +352,7 @@ export async function resolveCanonicalDealStageTx(
     stageCategory: chosenStage.stageCategory,
     status,
     probabilityBps,
+    forecastCategory: deriveCanonicalForecastCategory(status, probabilityBps, input.explicitForecastCategory),
     probabilitySource,
     stageDefaultProbabilityBps: chosenStage.probabilityBps,
     stageGate: chosenStage.stageGate,
@@ -359,6 +391,17 @@ export interface DealStatusMismatchDiagnostic {
   stage_slug: string;
   current_status: string;
   expected_stage_category: 'open' | 'won' | 'lost';
+  expected_forecast_category: DealForecastCategory;
+}
+
+export interface DealForecastCategoryMismatchDiagnostic {
+  deal_id: string;
+  title: string;
+  pipeline_slug: string;
+  stage_slug: string;
+  status: string;
+  current_forecast_category: string;
+  expected_forecast_category: DealForecastCategory;
 }
 
 export interface DealIntegrityReport {
@@ -366,11 +409,13 @@ export interface DealIntegrityReport {
   orphaned_deals: OrphanedDealDiagnostic[];
   probability_mismatches: DealProbabilityMismatchDiagnostic[];
   status_mismatches: DealStatusMismatchDiagnostic[];
+  forecast_category_mismatches: DealForecastCategoryMismatchDiagnostic[];
   summary: {
     orphaned_count: number;
     probability_mismatch_count: number;
     legacy_default_2500_count: number;
     status_mismatch_count: number;
+    forecast_category_mismatch_count: number;
   };
 }
 
@@ -384,6 +429,7 @@ export async function inspectDealIntegrityTx(
     pipeline_slug: string;
     stage_slug: string;
     status: string;
+    forecast_category: string;
     amount_cents: string;
     currency: string;
     probability_bps: number;
@@ -396,6 +442,7 @@ export async function inspectDealIntegrityTx(
             d.pipeline_slug,
             d.stage_slug,
             d.status,
+            d.forecast_category,
             d.amount_cents::text,
             d.currency,
             d.probability_bps,
@@ -418,10 +465,12 @@ export async function inspectDealIntegrityTx(
   const orphaned_deals: OrphanedDealDiagnostic[] = [];
   const probability_mismatches: DealProbabilityMismatchDiagnostic[] = [];
   const status_mismatches: DealStatusMismatchDiagnostic[] = [];
+  const forecast_category_mismatches: DealForecastCategoryMismatchDiagnostic[] = [];
 
   for (const row of res.rows) {
     const amount = Number(row.amount_cents);
     const currentProb = Number(row.probability_bps);
+    const currentForecast = String(row.forecast_category ?? '').trim().toLowerCase();
     if (row.matched_stage_slug === null) {
       orphaned_deals.push({
         deal_id: row.id,
@@ -433,6 +482,17 @@ export async function inspectDealIntegrityTx(
         currency: row.currency,
         probability_bps: currentProb,
       });
+      if (row.status === 'open' && currentForecast === 'closed') {
+        forecast_category_mismatches.push({
+          deal_id: row.id,
+          title: row.title,
+          pipeline_slug: row.pipeline_slug,
+          stage_slug: row.stage_slug,
+          status: row.status,
+          current_forecast_category: row.forecast_category,
+          expected_forecast_category: deriveCanonicalForecastCategory('open', currentProb),
+        });
+      }
       continue;
     }
 
@@ -443,6 +503,7 @@ export async function inspectDealIntegrityTx(
         : expectedCat === 'lost'
           ? 0
           : Number(row.expected_probability_bps ?? 0);
+    const expectedForecastForStatus = deriveCanonicalForecastCategory(expectedCat, expectedProb);
 
     if (row.status !== expectedCat) {
       status_mismatches.push({
@@ -452,6 +513,25 @@ export async function inspectDealIntegrityTx(
         stage_slug: row.stage_slug,
         current_status: row.status,
         expected_stage_category: expectedCat,
+        expected_forecast_category: expectedForecastForStatus,
+      });
+    }
+
+    const effectiveStatusForForecast: 'open' | 'won' | 'lost' =
+      row.status === 'won' || row.status === 'lost' ? row.status : 'open';
+    const hasIllegalForecast =
+      (effectiveStatusForForecast === 'open' && currentForecast === 'closed') ||
+      (effectiveStatusForForecast === 'won' && currentForecast !== 'closed') ||
+      (effectiveStatusForForecast === 'lost' && currentForecast !== 'omitted');
+    if (hasIllegalForecast) {
+      forecast_category_mismatches.push({
+        deal_id: row.id,
+        title: row.title,
+        pipeline_slug: row.pipeline_slug,
+        stage_slug: row.stage_slug,
+        status: row.status,
+        current_forecast_category: row.forecast_category,
+        expected_forecast_category: deriveCanonicalForecastCategory(effectiveStatusForForecast, currentProb),
       });
     }
 
@@ -476,11 +556,13 @@ export async function inspectDealIntegrityTx(
     orphaned_deals,
     probability_mismatches,
     status_mismatches,
+    forecast_category_mismatches,
     summary: {
       orphaned_count: orphaned_deals.length,
       probability_mismatch_count: probability_mismatches.length,
       legacy_default_2500_count: probability_mismatches.filter((m) => m.is_legacy_default_2500).length,
       status_mismatch_count: status_mismatches.length,
+      forecast_category_mismatch_count: forecast_category_mismatches.length,
     },
   };
 }
@@ -500,6 +582,8 @@ export interface RepairDealIntegrityOptions {
   onlyLegacyDefault2500?: boolean;
   /** Repair deals whose status disagrees with their configured stage_category. */
   repairStatusMismatches?: boolean;
+  /** Repair deals carrying an invalid forecast_category (e.g. open deal with stale `closed`). */
+  repairForecastCategoryMismatches?: boolean;
   /** Explicitly chosen valid (pipelineSlug, stageSlug) to relocate orphaned deals onto the board. */
   orphanTarget?: { pipelineSlug: string; stageSlug: string };
 }
@@ -510,6 +594,7 @@ export interface RepairDealIntegrityResult {
   repaired_orphans: number;
   repaired_probabilities: number;
   repaired_statuses: number;
+  repaired_forecast_categories: number;
   after?: DealIntegrityReport;
 }
 
@@ -528,6 +613,7 @@ export async function repairDealIntegrity(
       ? before.probability_mismatches.filter((m) => (!onlyLegacy2500 ? true : m.is_legacy_default_2500))
       : [];
     const statusTargets = opts.repairStatusMismatches ? before.status_mismatches : [];
+    const forecastTargets = opts.repairForecastCategoryMismatches ? before.forecast_category_mismatches : [];
     const orphanTargets = opts.orphanTarget ? before.orphaned_deals : [];
 
     let resolvedOrphanTarget: ResolvedDealStage | null = null;
@@ -547,12 +633,14 @@ export async function repairDealIntegrity(
         repaired_orphans: orphanTargets.length,
         repaired_probabilities: probTargets.length,
         repaired_statuses: statusTargets.length,
+        repaired_forecast_categories: forecastTargets.length,
       };
     }
 
     let repairedOrphans = 0;
     let repairedProbabilities = 0;
     let repairedStatuses = 0;
+    let repairedForecastCategories = 0;
 
     if (orphanTargets.length > 0 && resolvedOrphanTarget) {
       const ids = orphanTargets.map((d) => d.deal_id);
@@ -562,6 +650,7 @@ export async function repairDealIntegrity(
              stage_slug = $3,
              status = $4,
              probability_bps = $5,
+             forecast_category = $6,
              stage_entered_at = now(),
              updated_at = now()
          WHERE id = ANY($1::uuid[]) AND archived_at IS NULL`,
@@ -571,6 +660,7 @@ export async function repairDealIntegrity(
           resolvedOrphanTarget.stageSlug,
           resolvedOrphanTarget.status,
           resolvedOrphanTarget.probabilityBps,
+          resolvedOrphanTarget.forecastCategory,
         ],
       );
       repairedOrphans = upd.rowCount ?? 0;
@@ -589,6 +679,7 @@ export async function repairDealIntegrity(
               pipeline_slug: { before: d.pipeline_slug, after: resolvedOrphanTarget!.pipelineSlug },
               stage_slug: { before: d.stage_slug, after: resolvedOrphanTarget!.stageSlug },
               probability_bps: { before: d.probability_bps, after: resolvedOrphanTarget!.probabilityBps },
+              forecast_category: { after: resolvedOrphanTarget!.forecastCategory },
             }),
           ),
           ctx.sourceKind,
@@ -634,12 +725,15 @@ export async function repairDealIntegrity(
     if (statusTargets.length > 0) {
       const ids = statusTargets.map((s) => s.deal_id);
       const statuses = statusTargets.map((s) => s.expected_stage_category);
+      const forecasts = statusTargets.map((s) => s.expected_forecast_category);
       const upd = await client.query(
         `UPDATE public.crm_deals d
-         SET status = u.status, updated_at = now()
-         FROM unnest($1::uuid[], $2::text[]) AS u(id, status)
+         SET status = u.status,
+             forecast_category = u.forecast_category,
+             updated_at = now()
+         FROM unnest($1::uuid[], $2::text[], $3::text[]) AS u(id, status, forecast_category)
          WHERE d.id = u.id AND d.archived_at IS NULL`,
-        [ids, statuses],
+        [ids, statuses, forecasts],
       );
       repairedStatuses = upd.rowCount ?? 0;
 
@@ -655,6 +749,7 @@ export async function repairDealIntegrity(
             JSON.stringify({
               repair: 'stage_status_sync',
               status: { before: s.current_status, after: s.expected_stage_category },
+              forecast_category: { after: s.expected_forecast_category },
             }),
           ),
           ctx.sourceKind,
@@ -664,6 +759,60 @@ export async function repairDealIntegrity(
       );
     }
 
+    if (forecastTargets.length > 0) {
+      const alreadyRepairedIds = new Set([
+        ...orphanTargets.map((d) => d.deal_id),
+        ...statusTargets.map((s) => s.deal_id),
+      ]);
+      const repairedProbByDealId = new Map(
+        probTargets.map((m) => [m.deal_id, m.expected_stage_probability_bps]),
+      );
+      const remaining = forecastTargets
+        .filter((f) => !alreadyRepairedIds.has(f.deal_id))
+        .map((f) => {
+          const postRepairProb = repairedProbByDealId.get(f.deal_id);
+          const effectiveStatus: 'open' | 'won' | 'lost' =
+            f.status === 'won' || f.status === 'lost' ? f.status : 'open';
+          const resolvedForecast =
+            postRepairProb !== undefined
+              ? deriveCanonicalForecastCategory(effectiveStatus, postRepairProb)
+              : f.expected_forecast_category;
+          return { ...f, expected_forecast_category: resolvedForecast };
+        });
+      if (remaining.length > 0) {
+        const ids = remaining.map((f) => f.deal_id);
+        const forecasts = remaining.map((f) => f.expected_forecast_category);
+        const upd = await client.query(
+          `UPDATE public.crm_deals d
+           SET forecast_category = u.forecast_category, updated_at = now()
+           FROM unnest($1::uuid[], $2::text[]) AS u(id, forecast_category)
+           WHERE d.id = u.id AND d.archived_at IS NULL`,
+          [ids, forecasts],
+        );
+        repairedForecastCategories = upd.rowCount ?? 0;
+
+        await client.query(
+          `INSERT INTO public.crm_audit_events
+             (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+           SELECT $1, 'deal', u.id, 'deal.integrity_repaired', $4, $5, $6, u.changes
+           FROM unnest($2::uuid[], $3::jsonb[]) AS u(id, changes)`,
+          [
+            ctx.orgId,
+            ids,
+            remaining.map((f) =>
+              JSON.stringify({
+                repair: 'forecast_category_sync',
+                forecast_category: { before: f.current_forecast_category, after: f.expected_forecast_category },
+              }),
+            ),
+            ctx.sourceKind,
+            ctx.actorKind,
+            ctx.actorId,
+          ],
+        );
+      }
+    }
+
     const after = await inspectDealIntegrityTx(client, ctx.orgId);
     return {
       dry_run: false,
@@ -671,6 +820,7 @@ export async function repairDealIntegrity(
       repaired_orphans: repairedOrphans,
       repaired_probabilities: repairedProbabilities,
       repaired_statuses: repairedStatuses,
+      repaired_forecast_categories: repairedForecastCategories,
       after,
     };
   });

@@ -30,7 +30,7 @@ import {
   type ReactNode,
 } from 'react';
 import { BookUser, LockKeyhole, TriangleAlert, Archive, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, ExternalLink, Filter, GitMerge, ListPlus, PanelRightOpen, Pencil, Search, Send, Share2, Gauge, UserCheck, X } from 'lucide-react';
-import { slugify, type FilterChip, type FilterNode } from '@archwayai/crm-contracts';
+import { minorUnitsToMajorString, slugify, type FilterChip, type FilterNode } from '@archwayai/crm-contracts';
 import {
   buildFilterAstFromRules,
   evaluateRecordAgainstAst,
@@ -367,11 +367,40 @@ interface QuickEditDraft {
   customValues: Record<string, string>;
 }
 
-function centsToDollarInput(raw: unknown): string {
+function centsToDollarInput(raw: unknown, currency?: string): string {
   if (raw === null || raw === undefined || raw === '') return '';
   const num = Number(raw);
   if (!Number.isFinite(num)) return '';
-  return String(Math.round(num) / 100);
+  return minorUnitsToMajorString(num, currency);
+}
+
+function rowCurrencyOf(row: Record<string, unknown> | null | undefined): string | undefined {
+  const raw = row?.currency;
+  return typeof raw === 'string' && raw.trim() ? raw.trim().toUpperCase() : undefined;
+}
+
+function inferDirectoryFilterCurrency(
+  rows: ReadonlyArray<Record<string, unknown>>,
+  pipelines?: ReadonlyArray<{ slug?: string; currency?: string }>,
+): string | undefined {
+  const rowCurrencies = new Set<string>();
+  for (const row of rows) {
+    const ccy = rowCurrencyOf(row);
+    if (ccy) rowCurrencies.add(ccy);
+  }
+  if (rowCurrencies.size === 1) {
+    return [...rowCurrencies][0];
+  }
+  const pipelineCurrencies = new Set<string>();
+  for (const p of pipelines ?? []) {
+    if (typeof p.currency === 'string' && p.currency.trim()) {
+      pipelineCurrencies.add(p.currency.trim().toUpperCase());
+    }
+  }
+  if (pipelineCurrencies.size === 1) {
+    return [...pipelineCurrencies][0];
+  }
+  return undefined;
 }
 
 function toDateInputValue(raw: unknown): string {
@@ -441,6 +470,7 @@ function buildQuickEditDraft(
   row: Record<string, unknown>,
   customFields: ReadonlyArray<Record<string, unknown>>,
 ): QuickEditDraft {
+  const rowCurrency = rowCurrencyOf(row);
   const rawVals = (row.values_json as Record<string, unknown> | undefined) ?? {};
   const customValues: Record<string, string> = {};
   for (const f of customFields) {
@@ -449,7 +479,7 @@ function buildQuickEditDraft(
     if (val === null || val === undefined) {
       customValues[fSlug] = '';
     } else if (f.field_type === 'money') {
-      customValues[fSlug] = centsToDollarInput(val);
+      customValues[fSlug] = centsToDollarInput(val, rowCurrency);
     } else if (f.field_type === 'date') {
       customValues[fSlug] = toDateInputValue(val);
     } else if (f.field_type === 'boolean') {
@@ -464,7 +494,7 @@ function buildQuickEditDraft(
     domain_norm: row.domain_norm ? String(row.domain_norm) : '',
     industry: row.industry ? String(row.industry) : '',
     lifecycle_stage: row.lifecycle_stage ? String(row.lifecycle_stage) : 'prospect',
-    arr: centsToDollarInput(row.arr_cents),
+    arr: centsToDollarInput(row.arr_cents, rowCurrency),
     first_name: row.first_name ? String(row.first_name) : '',
     last_name: row.last_name ? String(row.last_name) : '',
     title: row.title ? String(row.title) : '',
@@ -473,7 +503,7 @@ function buildQuickEditDraft(
     deal_title: row.title ? String(row.title) : '',
     stage_slug: row.stage_slug ? String(row.stage_slug) : '',
     status: row.status ? String(row.status) : 'open',
-    amount: centsToDollarInput(row.amount_cents),
+    amount: centsToDollarInput(row.amount_cents, rowCurrency),
     close_date: toDateInputValue(row.close_date),
     display_name: row.display_name ? String(row.display_name) : row.name ? String(row.name) : '',
     customValues,
@@ -791,7 +821,7 @@ function Directory({
   objects: Array<Record<string, unknown>>;
   lists: Array<Record<string, unknown>>;
   initialViews?: Array<Record<string, unknown>>;
-  initialPipelines?: Array<{ slug?: string; stages?: Array<{ slug: string; rotting_days?: number | null }> }>;
+  initialPipelines?: Array<{ slug?: string; currency?: string; stages?: Array<{ slug: string; rotting_days?: number | null }> }>;
   initialRows: Array<Record<string, unknown>>;
   initialQuery: string;
   initialChips: FilterChip[];
@@ -833,13 +863,17 @@ function Directory({
     [activeSlug, customFields, stageSlugs],
   );
 
+  const filterCurrency = useMemo(
+    () => inferDirectoryFilterCurrency(initialRows, initialPipelines),
+    [initialRows, initialPipelines],
+  );
   const [queryText, setQueryText] = useState(initialQuery);
   const searchInput = useRef<HTMLInputElement>(null);
-  const [ruleSet, setRuleSet] = useState<FilterRuleSet>(() => parseFilterAstToRules(initialFilterAst, filterFields));
+  const [ruleSet, setRuleSet] = useState<FilterRuleSet>(() => parseFilterAstToRules(initialFilterAst, filterFields, filterCurrency));
   const [searchBase, setSearchBase] = useState<{ rules: FilterRuleSet; sort: unknown; viewSlug: string | null } | null>(
     initialQuery ? { rules: { combinator: 'and', rules: [] }, sort: null, viewSlug: null } : null,
   );
-  const filterAst = useMemo(() => buildFilterAstFromRules(ruleSet, filterFields), [ruleSet, filterFields]);
+  const filterAst = useMemo(() => buildFilterAstFromRules(ruleSet, filterFields, filterCurrency), [ruleSet, filterFields, filterCurrency]);
   const [expandedDay, setExpandedDay] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>('table');
   const [groupBy, setGroupBy] = useState('');
@@ -1627,11 +1661,12 @@ function Directory({
         setPreviewEditError('Deal title is required.');
         return;
       }
+      const previewCurrency = rowCurrencyOf(previewRow);
       for (const field of dealEditFields) {
         const value = previewDraft[field].trim();
         if (value === editStart[field].trim()) continue;
         if (field === 'amount') {
-          const parsed = parseMoneyToCents(value || '0');
+          const parsed = parseMoneyToCents(value || '0', previewCurrency);
           if (!parsed.ok) {
             setPreviewEditError(parsed.error);
             return;
@@ -1645,6 +1680,7 @@ function Directory({
         setPreviewEditError('Name is required.');
         return;
       }
+      const previewCurrency = rowCurrencyOf(previewRow);
       const nextVals: Record<string, unknown> = {};
       for (const f of customFields) {
         const fSlug = String(f.slug);
@@ -1653,7 +1689,7 @@ function Directory({
         if (!rawVal) {
           nextVals[fSlug] = null;
         } else if (fType === 'money') {
-          const parsed = parseMoneyToCents(rawVal);
+          const parsed = parseMoneyToCents(rawVal, previewCurrency);
           if (!parsed.ok) {
             setPreviewEditError(`${String(f.label ?? fSlug)}: ${parsed.error}`);
             return;
@@ -2171,7 +2207,7 @@ function Directory({
     if (next.rules.length === 0) {
       setShowAst(false);
     }
-    await runQuery(buildFilterAstFromRules(next, filterFields));
+    await runQuery(buildFilterAstFromRules(next, filterFields, filterCurrency));
   };
 
   const needsSummary = truncated && rows.length < SUMMARY_LIMIT;
@@ -2223,11 +2259,11 @@ function Directory({
       const json = (await res.json()) as { ok?: boolean; filter?: FilterNode | null; sort?: unknown };
       if (seq !== querySeq.current) return;
       if (res.ok && json.ok) {
-        const next = parseFilterAstToRules(json.filter, filterFields);
+        const next = parseFilterAstToRules(json.filter, filterFields, filterCurrency);
         if (activeSlug === 'deal' && next.rules.some(rule => rule.kind === 'condition' && rule.field === 'status')) setCategory('');
         setSearchBase(searchBase ?? { rules: ruleSet, sort: lastSort.current, viewSlug: activeViewSlug });
         setRuleSet(next);
-        await runQuery(buildFilterAstFromRules(next, filterFields), { sort: json.sort }, seq);
+        await runQuery(buildFilterAstFromRules(next, filterFields, filterCurrency), { sort: json.sort }, seq);
       } else {
         setReadError('Could not apply this filter.');
       }
@@ -2258,7 +2294,7 @@ function Directory({
     setRuleSet(searchBase.rules);
     setSearchBase(null);
     if (searchBase.rules.rules.length === 0) setShowAst(false);
-    await runQuery(buildFilterAstFromRules(searchBase.rules, filterFields), { sort: searchBase.sort });
+    await runQuery(buildFilterAstFromRules(searchBase.rules, filterFields, filterCurrency), { sort: searchBase.sort });
     searchInput.current?.focus();
   };
 
@@ -2266,7 +2302,7 @@ function Directory({
     setActiveViewSlug(view.slug);
     if (activeSlug === 'deal') setCategory('');
     setSearchBase(null);
-    const nextRules = parseFilterAstToRules(view.filter_ast_json, filterFields);
+    const nextRules = parseFilterAstToRules(view.filter_ast_json, filterFields, filterCurrency);
     setRuleSet(nextRules);
     if (nextRules.rules.length === 0) setShowAst(false);
     setQueryText(view.sort_json?.query ?? '');
@@ -2300,7 +2336,7 @@ function Directory({
     } else {
       setSortField(null);
     }
-    await runQuery(buildFilterAstFromRules(nextRules, filterFields), {
+    await runQuery(buildFilterAstFromRules(nextRules, filterFields, filterCurrency), {
       limit: recordLimit(nextViewMode, nextGroupBy),
     });
   };
@@ -2532,10 +2568,11 @@ function Directory({
     if (!row || rawVal === cell.initial.trim()) return;
 
     let patch: Record<string, unknown>;
+    const rowCurrency = rowCurrencyOf(row);
     if (cell.isCustom) {
       let value: unknown = rawVal;
       if (customFields.find((f) => String(f.slug) === field)?.field_type === 'money') {
-        const money = parseMoneyToCents(rawVal);
+        const money = parseMoneyToCents(rawVal, rowCurrency);
         if (!money.ok) {
           setBulkNotice(money.error);
           return;
@@ -2544,7 +2581,7 @@ function Directory({
       }
       patch = { values_json: { [field]: value } };
     } else if (isInlineEditableField(activeSlug, field)) {
-      const parsed = parseInlineFieldValue(field, rawVal);
+      const parsed = parseInlineFieldValue(field, rawVal, rowCurrency);
       if (!parsed.ok) {
         setBulkNotice(parsed.error);
         return;
@@ -3231,10 +3268,11 @@ function Directory({
                   e.preventDefault();
                   commitInlineEdit();
                   const nextRaw = row[nextField];
+                  const nextRowCurrency = rowCurrencyOf(row);
                   const nextInit =
                     nextField === 'amount_cents' || nextField === 'arr_cents'
-                      ? nextRaw
-                        ? (Number(nextRaw) / 100).toFixed(2)
+                      ? nextRaw != null && nextRaw !== ''
+                        ? minorUnitsToMajorString(Number(nextRaw), nextRowCurrency)
                         : ''
                       : nextField === 'close_date'
                         ? nextRaw
@@ -3390,7 +3428,7 @@ function Directory({
                 {renderInlineText(
                   'amount_cents',
                   amountCents == null ? 'No amount' : formatCurrencyCents(amountCents, String(row.currency ?? '')),
-                  { type: 'money', className: 'crm-edit-amount', initial: amountCents == null ? '' : (amountCents / 100).toFixed(2) },
+                  { type: 'money', className: 'crm-edit-amount', initial: amountCents == null ? '' : minorUnitsToMajorString(amountCents, rowCurrencyOf(row)) },
                 )}
               </td>
             );
@@ -3532,7 +3570,7 @@ function Directory({
                 {renderInlineText(
                   'arr_cents',
                   row.arr_cents != null ? formatCurrencyCents(arrCents, String(row.currency ?? '')) : '-',
-                  { type: 'money', initial: row.arr_cents != null ? (arrCents / 100).toFixed(2) : '' },
+                  { type: 'money', initial: row.arr_cents != null ? minorUnitsToMajorString(arrCents, rowCurrencyOf(row)) : '' },
                 )}
               </td>
             );
@@ -3725,7 +3763,7 @@ function Directory({
         const isSelect = f?.field_type === 'select';
         const formatted =
           isMoney && typeof v === 'number'
-            ? formatCurrencyCents(v)
+            ? formatCurrencyCents(v, rowCurrencyOf(row))
             : v !== undefined && v !== null
               ? isSelect
                 ? formatHumanLabel(String(v))
@@ -3747,7 +3785,7 @@ function Directory({
           >
             {renderInlineText(fSlug, formatted, {
               type: isMoney ? 'money' : f?.field_type === 'date' ? 'date' : 'text',
-              initial: isMoney && typeof v === 'number' ? (v / 100).toFixed(2) : v ? String(v) : '',
+              initial: isMoney && typeof v === 'number' ? minorUnitsToMajorString(v, rowCurrencyOf(row)) : v ? String(v) : '',
               isCustomField: true,
             })}
           </td>
@@ -4339,7 +4377,7 @@ function Directory({
                     <span>{plural} {queryText}</span>
                     {ruleSet.rules.length > 0 && <div>
                       <span>{ruleSet.combinator === 'or' ? 'Any of these' : 'All of these'}</span>
-                      <ul>{suggestedFilters(ruleSet, filterFields).map((label, index) => <li key={index}>{label}</li>)}</ul>
+                      <ul>{suggestedFilters(ruleSet, filterFields, filterCurrency).map((label, index) => <li key={index}>{label}</li>)}</ul>
                     </div>}
                     <label className="crm-form-field">Name
                     <input
@@ -4452,6 +4490,7 @@ function Directory({
                     ruleSet={ruleSet}
                     sampleRows={sampleRows}
                     recordLabel={plural.toLowerCase()}
+                    currency={filterCurrency}
                     onChange={rules => changeQuery({kind:'rules', rules})}
                   />}
             {ruleSet.rules.length > 0 && !loading && !!sortedRows.length && viewMode === "table" && <Disclosure className="crm-receipt" open={showAst} onToggle={event => setShowAst(event.currentTarget.open)} summary="For developers">
@@ -4464,7 +4503,7 @@ function Directory({
 
             {searchBase && !loading && !readError && sortedRows.length > 0 && ruleSet.rules.length > 0 && <div className="crm-panel-buttons">
               <span className="crm-help">Suggested filters</span>
-              {suggestedFilters(ruleSet, filterFields).map((label, index) => <span key={index} className="crm-pill crm-suggested">{label}</span>)}
+              {suggestedFilters(ruleSet, filterFields, filterCurrency).map((label, index) => <span key={index} className="crm-pill crm-suggested">{label}</span>)}
               <Button style={{marginInlineStart:'auto'}} variant="secondary" onClick={() => setRulesOpen(true)}>Edit filters</Button>
               <Button variant="secondary" disabled={loading} onClick={() => changeQuery({kind:'rules', rules:ruleSet})}>Apply filters</Button>
             </div>}
@@ -5704,7 +5743,7 @@ function Directory({
                               const isSelect = f.field_type === 'select';
                               const text =
                                 isMoney && typeof v === 'number'
-                                  ? formatCurrencyCents(v)
+                                  ? formatCurrencyCents(v, rowCurrencyOf(previewRow))
                                   : v !== undefined && v !== null
                                     ? isSelect
                                       ? formatHumanLabel(String(v))

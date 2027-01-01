@@ -1,5 +1,7 @@
 import {
+  extractContactEmailIdentitiesFromRow,
   isConsentImportColumn,
+  isRecognizedEmailColumn,
   resolveConsentEntries,
 } from './importers.js';
 import {
@@ -393,6 +395,7 @@ const STANDARD_OBJECT_COLUMNS: Record<string, ReadonlySet<string>> = {
     'email',
     'primary_email',
     'primary_email_norm',
+    'emails_json',
     'title',
     'company_id',
     'owner_id',
@@ -436,6 +439,52 @@ const STANDARD_OBJECT_COLUMNS: Record<string, ReadonlySet<string>> = {
 };
 
 const FORBIDDEN_CUSTOM_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+const CSV_ROW_MONEY_META_SYMBOL = Symbol.for('archway.csvRowMoneyMeta');
+
+export interface CsvRawMoneyField {
+  rawText: string;
+  alreadyMinorUnits: boolean;
+  location: 'top' | 'custom_fields';
+  fieldKey: string;
+  deferredError?: {
+    code: string;
+    message: string;
+  };
+}
+
+export interface CsvRowMoneyMeta {
+  currencyExplicit: boolean;
+  fields: Record<string, CsvRawMoneyField>;
+}
+
+export function getCsvRowMoneyMeta(row: Record<string, unknown> | undefined | null): CsvRowMoneyMeta | undefined {
+  if (!row || typeof row !== 'object') return undefined;
+  return (row as Record<symbol, CsvRowMoneyMeta | undefined>)[CSV_ROW_MONEY_META_SYMBOL];
+}
+
+export function setCsvRowMoneyMeta(row: Record<string, unknown>, meta: CsvRowMoneyMeta): void {
+  Object.defineProperty(row, CSV_ROW_MONEY_META_SYMBOL, {
+    value: meta,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+}
+
+export function mergeCsvRowMoneyMeta(
+  prev: CsvRowMoneyMeta | undefined,
+  next: CsvRowMoneyMeta | undefined,
+): CsvRowMoneyMeta | undefined {
+  if (!prev && !next) return undefined;
+  return {
+    currencyExplicit: Boolean(prev?.currencyExplicit || next?.currencyExplicit),
+    fields: {
+      ...(prev?.fields ?? {}),
+      ...(next?.fields ?? {}),
+    },
+  };
+}
 
 export function parseCsvRecords(
   csvText: string,
@@ -497,6 +546,14 @@ export function parseCsvRecords(
     const norm = normalizeCsvHeader(h);
     return columnMap?.[h] ?? columnMap?.[norm] ?? aliases[norm] ?? norm;
   });
+  const hasExplicitMapping = rawHeaders.map((h) => {
+    const norm = normalizeCsvHeader(h);
+    return Boolean(
+      columnMap &&
+        ((Object.hasOwn(columnMap, h) && columnMap[h] !== undefined) ||
+          (Object.hasOwn(columnMap, norm) && columnMap[norm] !== undefined)),
+    );
+  });
 
   const headerCollisions = detectNormalizedHeaderCollisions(rawHeaders);
   const warnings: string[] = headerCollisions.map((c) => c.warning);
@@ -530,6 +587,8 @@ export function parseCsvRecords(
     const customFields: Record<string, unknown> = {};
     const rawEntries: ParsedCsvCellEntry[] = [];
     const rawConsentEntries: Array<readonly [string, unknown]> = [];
+    const personEmailEntries: Array<{ normalizedHeader: string; targetField: string; value: string; explicitPrimary?: boolean }> = [];
+    const rawMoneyFields: Record<string, CsvRawMoneyField> = {};
     const rowErrors: Array<{ code?: string; column: string; value: string; message: string }> = [];
 
     // Pre-pass: resolve explicit currency cell first so monetary cells validate & scale with exact currency precision.
@@ -590,6 +649,25 @@ export function parseCsvRecords(
         continue;
       }
 
+      const explicitMapped = hasExplicitMapping[c]!;
+      if (
+        !isRawImport &&
+        objectSlug === 'person' &&
+        (explicitMapped
+          ? targetField === 'primary_email_norm' || targetField === 'emails_json'
+          : isRecognizedEmailColumn(rawHeader) || targetField === 'primary_email_norm' || targetField === 'emails_json')
+      ) {
+        if (rawCell !== '') {
+          personEmailEntries.push({
+            normalizedHeader: rawHeader,
+            targetField,
+            value: rawCell,
+            ...(explicitMapped && targetField === 'primary_email_norm' ? { explicitPrimary: true } : {}),
+          });
+        }
+        continue;
+      }
+
       if (!isRawImport && targetField === 'currency') {
         if (!currencyInvalid && explicitRowCurrency) {
           rec.currency = explicitRowCurrency;
@@ -603,13 +681,45 @@ export function parseCsvRecords(
       } else if (rawCell === '') {
         val = undefined;
       } else if (isMoneyTarget(targetField, rawHeader)) {
+        const alreadyMinorUnits = rawHeader.endsWith('_cents');
+        const trackRawMoney = objectSlug === 'deal' || objectSlug === 'company';
+        let moneyLocation: 'top' | 'custom_fields' = 'top';
+        let moneyFieldKey = targetField;
+        if (standardCols) {
+          if (targetField.startsWith('custom_fields.')) {
+            moneyLocation = 'custom_fields';
+            moneyFieldKey = targetField.slice('custom_fields.'.length);
+          } else if (!standardCols.has(targetField)) {
+            moneyLocation = 'custom_fields';
+            moneyFieldKey = targetField;
+          }
+        }
         const money = parseCanonicalMoney({
           rawAmount: rawCell,
           rawCurrency: currencyInvalid ? undefined : explicitRowCurrency,
-          alreadyMinorUnits: rawHeader.endsWith('_cents'),
+          alreadyMinorUnits,
         });
         if (!money.ok) {
           const msg = money.error ?? money.warning ?? `Invalid monetary value "${rawCell}"`;
+          const canDeferPrecision =
+            trackRawMoney &&
+            !explicitRowCurrency &&
+            !currencyInvalid &&
+            !alreadyMinorUnits &&
+            (money.errorCode === 'AMBIGUOUS_NUMBER_FORMAT' || money.errorCode === 'EXCESS_FRACTIONAL_DIGITS');
+          if (canDeferPrecision && moneyFieldKey && !FORBIDDEN_CUSTOM_KEYS.has(moneyFieldKey)) {
+            rawMoneyFields[`${moneyLocation}:${moneyFieldKey}`] = {
+              rawText: rawCell,
+              alreadyMinorUnits,
+              location: moneyLocation,
+              fieldKey: moneyFieldKey,
+              deferredError: {
+                code: money.errorCode ?? 'INVALID_AMOUNT',
+                message: msg,
+              },
+            };
+            continue;
+          }
           rowErrors.push({
             code: money.errorCode ?? 'INVALID_AMOUNT',
             column: rawHeaderOriginal || targetField,
@@ -620,6 +730,14 @@ export function parseCsvRecords(
           continue;
         }
         val = money.minorUnits;
+        if (trackRawMoney && moneyFieldKey && !FORBIDDEN_CUSTOM_KEYS.has(moneyFieldKey)) {
+          rawMoneyFields[`${moneyLocation}:${moneyFieldKey}`] = {
+            rawText: rawCell,
+            alreadyMinorUnits,
+            location: moneyLocation,
+            fieldKey: moneyFieldKey,
+          };
+        }
         if (money.warning) {
           warnings.push(`Row ${physicalRow.line}: column "${rawHeaderOriginal || targetField}" — ${money.warning}`);
         }
@@ -682,6 +800,36 @@ export function parseCsvRecords(
       }
     }
 
+    if (
+      !isRawImport &&
+      (objectSlug === 'deal' || objectSlug === 'company') &&
+      (Object.keys(rawMoneyFields).length > 0 || Boolean(!currencyInvalid && (explicitRowCurrency || inferredRowCurrency)))
+    ) {
+      setCsvRowMoneyMeta(rec, {
+        currencyExplicit: Boolean(!currencyInvalid && (explicitRowCurrency || inferredRowCurrency)),
+        fields: rawMoneyFields,
+      });
+    }
+
+    if (!isRawImport && objectSlug === 'person' && personEmailEntries.length > 0) {
+      const identities = extractContactEmailIdentitiesFromRow({}, personEmailEntries);
+      if (identities.primaryEmail) {
+        rec.primary_email_norm = identities.primaryEmail;
+        if (identities.secondaryEmails.length > 0) {
+          rec.emails_json = identities.allEmails;
+          customFields.secondary_emails = identities.secondaryEmails;
+        }
+      } else {
+        const rawPrimary =
+          personEmailEntries.find((e) => e.explicitPrimary) ??
+          personEmailEntries.find((e) => e.targetField === 'primary_email_norm') ??
+          personEmailEntries[0];
+        if (rawPrimary?.value) {
+          rec.primary_email_norm = rawPrimary.value;
+        }
+      }
+    }
+
     if (!isRawImport && objectSlug === 'person' && rawConsentEntries.length > 0) {
       const resolvedConsent = resolveConsentEntries(
         rawConsentEntries,
@@ -698,7 +846,7 @@ export function parseCsvRecords(
     if (Object.keys(customFields).length > 0) {
       rec.custom_fields = customFields;
     }
-    if (Object.keys(rec).length > 0 || rowErrors.length > 0) {
+    if (Object.keys(rec).length > 0 || Object.keys(rawMoneyFields).length > 0 || rowErrors.length > 0) {
       const rowIndex = rows.length;
       rows.push(rec);
       rawRows.push(rawEntries);

@@ -261,7 +261,7 @@ describe('Routing evidence and accounting', () => {
     }
   });
 
-  it('keeps open feedback out of won revenue, converts currencies, and discloses missing FX', () => {
+  it('keeps open feedback and stale closed forecast_category out of won revenue, converts currencies, and discloses missing FX', () => {
     const deal = { status: 'won', amount_cents: 1000, custom_fields: { origin_bucket: 'referral' } };
     const report = computeOriginBucketAnalytics({
       people: [], companies: [],
@@ -274,9 +274,9 @@ describe('Routing evidence and accounting', () => {
         { ...deal, id: 'forecast', currency: 'USD', status: 'open', forecast_category: 'closed' },
       ],
     });
-    assert.equal(report.totals.total_won_revenue_cents, 3200);
-    assert.equal(report.totals.total_won_deals, 4);
-    assert.equal(report.buckets[0].open_pipeline_cents, 1000);
+    assert.equal(report.totals.total_won_revenue_cents, 2200);
+    assert.equal(report.totals.total_won_deals, 3);
+    assert.equal(report.buckets[0].open_pipeline_cents, 2000);
     assert.deepEqual(report.missing_fx_pairs, ['CAD->USD']);
     assert.equal(report.currency, 'USD');
     assert.ok(report.calibration_alerts.some(a => a.code === 'MISSING_FX'));

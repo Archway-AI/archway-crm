@@ -1,3 +1,5 @@
+import { formatCanonicalMoney, isValidIsoCurrency } from '@archwayai/crm-contracts';
+
 export interface PublicMilestone {
   id: string;
   title: string;
@@ -85,11 +87,9 @@ export interface PublicQuoteData {
 
 export function formatMoney(cents: number, currency = 'USD'): string {
   if (!Number.isFinite(cents)) return 'Amount unavailable';
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency: /^[A-Z]{3}$/.test(currency) ? currency : 'USD',
-    maximumFractionDigits: currency === 'USD' || cents % 100 !== 0 ? 2 : 0,
-  }).format(cents / 100);
+  const normalized = (currency ?? '').trim().toUpperCase();
+  const code = /^[A-Z]{3}$/.test(normalized) && isValidIsoCurrency(normalized) ? normalized : 'USD';
+  return formatCanonicalMoney(cents, code);
 }
 
 export function getCrmApiUrl(): string {

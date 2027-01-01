@@ -1,3 +1,5 @@
+import { formatCanonicalMoney } from '@archwayai/crm-contracts';
+
 export interface QuoteEmailSummary {
   title: string;
   version_num: number | string;
@@ -52,9 +54,13 @@ function sanitizeHttpUrl(raw?: string | null): string | null {
 function formatMoney(cents: unknown, currency: unknown): string | null {
   if (typeof currency !== 'string' || !currency.trim()) return null;
   if (cents == null || cents === '') return null;
-  const numeric = Number(cents);
-  if (!Number.isFinite(numeric)) return null;
-  return `${currency.trim()} ${(numeric / 100).toFixed(2)}`;
+  const numeric = typeof cents === 'bigint' ? cents : Number(cents);
+  if (typeof numeric === 'number' && !Number.isFinite(numeric)) return null;
+  const formatted = formatCanonicalMoney(numeric, currency.trim().toUpperCase(), {
+    symbol: false,
+    includeCode: true,
+  });
+  return formatted || null;
 }
 
 function quoteLabel(quote: QuoteEmailSummary): string {
