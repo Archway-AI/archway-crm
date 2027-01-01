@@ -331,6 +331,163 @@ export function enforceRepSendPolicy(opts: {
   }
 }
 
+export type MailboxSyncHealth = 'healthy' | 'degraded';
+
+export interface MailboxSyncHealthAssessment {
+  healthy: boolean;
+  reason?: 'mailbox_sync_unhealthy';
+  detail?: string;
+  syncHealth: MailboxSyncHealth;
+  pendingCount: number;
+  reconciliationRequired: boolean;
+  hasPendingPages: boolean;
+  lastSyncError: string | null;
+}
+
+export interface GmailSyncCursor {
+  historyId?: string;
+  lastSyncedAt?: string;
+  lastSyncAttemptAt?: string;
+  lastHealthySyncAt?: string;
+  syncHealth?: MailboxSyncHealth;
+  lastSyncError?: string;
+  historyPageToken?: string;
+  pendingMessageIds?: string[];
+  pendingTargetHistoryId?: string;
+  reconciliationRequired?: boolean;
+  reconciliationPageToken?: string;
+}
+
+export interface GmailWorkspaceAdapterOptions {
+  baseUrl?: string;
+  fetch?: typeof fetch;
+  /** Maximum retry attempts for transient HTTP (429/5xx) and network errors (default: 3). */
+  maxRetries?: number;
+  /** Base exponential backoff delay in milliseconds (default: 150; set 0 in tests). */
+  retryBaseDelayMs?: number;
+  /** Injectable sleep hook for deterministic retry backoff tests. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Injectable clock for deterministic cursor timestamps in tests. */
+  now?: () => Date;
+  /** Maximum history/message list pages to consume in one sync call (default: 20). */
+  maxPagesPerSync?: number;
+}
+
+const TRANSIENT_GMAIL_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+const DEFAULT_GMAIL_MAX_RETRIES = 3;
+const DEFAULT_GMAIL_RETRY_BASE_DELAY_MS = 150;
+const DEFAULT_GMAIL_MAX_RETRY_DELAY_MS = 5000;
+const DEFAULT_GMAIL_MAX_PAGES_PER_SYNC = 20;
+
+function readNonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function readHistoryIdValue(value: unknown): string | null {
+  if (typeof value === 'string' && value.trim()) return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(Math.trunc(value));
+  return null;
+}
+
+function readUniqueStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    const clean = readNonEmptyString(item);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+function pickHigherHistoryId(current: string | null, candidate: string | null): string | null {
+  if (!candidate) return current;
+  if (!current) return candidate;
+  if (/^\d+$/.test(current) && /^\d+$/.test(candidate)) {
+    return BigInt(candidate) >= BigInt(current) ? candidate : current;
+  }
+  return candidate;
+}
+
+export function assessMailboxSyncHealth(cursor: unknown): MailboxSyncHealthAssessment {
+  const obj =
+    cursor && typeof cursor === 'object' && !Array.isArray(cursor)
+      ? (cursor as Record<string, unknown>)
+      : {};
+  const syncHealth: MailboxSyncHealth = obj.syncHealth === 'degraded' ? 'degraded' : 'healthy';
+  const pendingIds = readUniqueStringArray(obj.pendingMessageIds);
+  const reconciliationRequired = obj.reconciliationRequired === true;
+  const hasPendingPages = Boolean(
+    readNonEmptyString(obj.historyPageToken) || readNonEmptyString(obj.reconciliationPageToken),
+  );
+  const lastSyncError = readNonEmptyString(obj.lastSyncError);
+
+  const reasons: string[] = [];
+  if (syncHealth === 'degraded') {
+    reasons.push(lastSyncError ? `syncHealth is degraded (${lastSyncError})` : 'syncHealth is degraded');
+  }
+  if (pendingIds.length > 0) {
+    reasons.push(`${pendingIds.length} unresolved pending message(s)`);
+  }
+  if (reconciliationRequired) {
+    reasons.push('history reconciliation incomplete');
+  }
+  if (hasPendingPages) {
+    reasons.push('paginated sync continuation pending');
+  }
+
+  if (reasons.length > 0) {
+    return {
+      healthy: false,
+      reason: 'mailbox_sync_unhealthy',
+      detail: reasons.join('; '),
+      syncHealth,
+      pendingCount: pendingIds.length,
+      reconciliationRequired,
+      hasPendingPages,
+      lastSyncError,
+    };
+  }
+
+  return {
+    healthy: true,
+    syncHealth: 'healthy',
+    pendingCount: 0,
+    reconciliationRequired: false,
+    hasPendingPages: false,
+    lastSyncError: null,
+  };
+}
+
+interface GmailRawCandidate {
+  id?: string;
+  threadId?: string;
+  labelIds?: string[];
+  direction?: 'inbound' | 'outbound';
+  from?: string;
+  to?: string[];
+  subject?: string;
+  snippet?: string;
+  bodyText?: string;
+  internalDate?: string;
+}
+
+interface GmailListResponse {
+  historyId?: string | number;
+  nextPageToken?: string;
+  history?: Array<{
+    messagesAdded?: Array<{ message?: GmailRawCandidate }>;
+  }>;
+  messages?: GmailRawCandidate[];
+}
+
+type GmailSyncMode =
+  | { kind: 'drain_only' }
+  | { kind: 'history'; startHistoryId: string; pageToken: string | null }
+  | { kind: 'messages_reconcile'; pageToken: string | null; isExpiredHistoryReconcile: boolean };
+
 /**
  * Adapter 1: Google Workspace (Gmail REST API v1).
  * Credentials live exclusively in Archway Connect (`connect:` binding ref); short-lived access tokens are injected at runtime.
@@ -339,10 +496,170 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
   readonly provider = 'gmail' as const;
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly maxRetries: number;
+  private readonly retryBaseDelayMs: number;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly now: () => Date;
+  private readonly maxPagesPerSync: number;
 
-  constructor(opts: { baseUrl?: string; fetch?: typeof fetch } = {}) {
+  constructor(opts: GmailWorkspaceAdapterOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? 'https://gmail.googleapis.com/gmail/v1').replace(/\/+$/, '');
     this.fetchImpl = opts.fetch ?? fetch;
+    this.maxRetries = Math.max(0, Math.trunc(opts.maxRetries ?? DEFAULT_GMAIL_MAX_RETRIES));
+    this.retryBaseDelayMs = Math.max(0, Math.trunc(opts.retryBaseDelayMs ?? DEFAULT_GMAIL_RETRY_BASE_DELAY_MS));
+    this.sleep = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.now = opts.now ?? (() => new Date());
+    this.maxPagesPerSync = Math.max(1, Math.trunc(opts.maxPagesPerSync ?? DEFAULT_GMAIL_MAX_PAGES_PER_SYNC));
+  }
+
+  private computeRetryDelayMs(attempt: number, retryAfterHeader: string | null): number {
+    if (this.retryBaseDelayMs <= 0) return 0;
+    if (retryAfterHeader) {
+      const parsedSec = Number(retryAfterHeader.trim());
+      if (Number.isFinite(parsedSec) && parsedSec >= 0) {
+        return Math.min(Math.round(parsedSec * 1000), DEFAULT_GMAIL_MAX_RETRY_DELAY_MS);
+      }
+    }
+    return Math.min(this.retryBaseDelayMs * 2 ** attempt, DEFAULT_GMAIL_MAX_RETRY_DELAY_MS);
+  }
+
+  private async fetchWithTransientRetry(
+    url: string,
+    init: RequestInit,
+  ): Promise<{ ok: true; response: Response } | { ok: false; status: number | null; error: string }> {
+    const maxAttempts = 1 + this.maxRetries;
+    let lastStatus: number | null = null;
+    let lastError = 'Unknown Gmail API request failure';
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        const res = await this.fetchImpl(url, init);
+        if (res.ok || !TRANSIENT_GMAIL_HTTP_STATUSES.has(res.status)) {
+          return { ok: true, response: res };
+        }
+        lastStatus = res.status;
+        const bodyText = await res.text().catch(() => '');
+        lastError = `HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 200)}` : ''}`;
+        if (attempt + 1 < maxAttempts) {
+          const delayMs = this.computeRetryDelayMs(attempt, res.headers?.get?.('retry-after') ?? null);
+          if (delayMs > 0) await this.sleep(delayMs);
+        }
+      } catch (err) {
+        lastStatus = null;
+        lastError = err instanceof Error ? err.message : String(err);
+        if (attempt + 1 < maxAttempts) {
+          const delayMs = this.computeRetryDelayMs(attempt, null);
+          if (delayMs > 0) await this.sleep(delayMs);
+        }
+      }
+    }
+
+    return { ok: false, status: lastStatus, error: lastError };
+  }
+
+  private async fetchProfileHistoryId(
+    authHeaders: Record<string, string>,
+  ): Promise<{ ok: true; historyId: string | null } | { ok: false; status: number | null; error: string }> {
+    const fetched = await this.fetchWithTransientRetry(`${this.baseUrl}/users/me/profile`, {
+      headers: authHeaders,
+    });
+    if (!fetched.ok) {
+      return { ok: false, status: fetched.status, error: `Gmail profile lookup failed (${fetched.error})` };
+    }
+    const res = fetched.response;
+    if (!res.ok) {
+      const bodyText = await res.text().catch(() => '');
+      return {
+        ok: false,
+        status: res.status,
+        error: `Gmail profile lookup failed (HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 200)}` : ''})`,
+      };
+    }
+    try {
+      const profile = (await res.json()) as { historyId?: string | number } | null;
+      return { ok: true, historyId: readHistoryIdValue(profile?.historyId) };
+    } catch (err) {
+      return {
+        ok: false,
+        status: res.status,
+        error: `Gmail profile JSON parse failed: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  private async fetchMessageDetail(
+    messageId: string,
+    opts: { authHeaders: Record<string, string>; fetchFull: boolean; fallbackThreadId?: string },
+  ): Promise<
+    | { kind: 'ok'; message: SyncedEmailMessage }
+    | { kind: 'deleted' }
+    | { kind: 'failed'; error: string }
+  > {
+    const detailUrl = opts.fetchFull
+      ? `${this.baseUrl}/users/me/messages/${encodeURIComponent(messageId)}?format=full`
+      : `${this.baseUrl}/users/me/messages/${encodeURIComponent(messageId)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date`;
+
+    const fetched = await this.fetchWithTransientRetry(detailUrl, { headers: opts.authHeaders });
+    if (!fetched.ok) {
+      return { kind: 'failed', error: `Gmail message ${messageId} detail failed (${fetched.error})` };
+    }
+    const detailRes = fetched.response;
+    if (detailRes.status === 404) {
+      return { kind: 'deleted' };
+    }
+    if (!detailRes.ok) {
+      const bodyText = await detailRes.text().catch(() => '');
+      return {
+        kind: 'failed',
+        error: `Gmail message ${messageId} detail failed (HTTP ${detailRes.status}${bodyText ? `: ${bodyText.slice(0, 200)}` : ''})`,
+      };
+    }
+
+    let detail: {
+      id?: string;
+      threadId?: string;
+      labelIds?: string[];
+      snippet?: string;
+      internalDate?: string;
+      payload?: GmailMimePart & { headers?: Array<{ name?: string; value?: string }> };
+    };
+    try {
+      detail = (await detailRes.json()) as typeof detail;
+    } catch (err) {
+      return {
+        kind: 'failed',
+        error: `Gmail message ${messageId} detail JSON parse failed: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    const hdr = (name: string) =>
+      detail.payload?.headers?.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? '';
+    const fromVal = hdr('From');
+    const toVal = hdr('To');
+    const subjectVal = hdr('Subject');
+    const toEmails = toVal
+      .split(',')
+      .map((s) => normalizeAddr(s))
+      .filter((s) => s.includes('@'));
+    const isSent = Array.isArray(detail.labelIds) && detail.labelIds.includes('SENT');
+    const bodyText = opts.fetchFull
+      ? extractGmailBodyText(detail.payload) ?? detail.snippet ?? null
+      : detail.snippet ?? null;
+    const parsedTs = detail.internalDate ? Number(detail.internalDate) : Number.NaN;
+
+    return {
+      kind: 'ok',
+      message: {
+        externalMessageId: detail.id || messageId,
+        threadId: detail.threadId ?? opts.fallbackThreadId ?? null,
+        direction: isSent ? 'outbound' : 'inbound',
+        fromEmail: fromVal ? normalizeAddr(fromVal) : 'unknown@example.com',
+        toEmails,
+        subject: subjectVal || '(no subject)',
+        bodyText,
+        occurredAt: Number.isFinite(parsedTs) ? new Date(parsedTs).toISOString() : this.now().toISOString(),
+      },
+    };
   }
 
   async sync(
@@ -352,131 +669,310 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
     if (!opts.accessToken) {
       throw new MailPolicyError('MISSING_CONNECT_TOKEN', 'Gmail sync requires a runtime token resolved from connect_binding_ref');
     }
-    const max = opts.maxMessages ?? 50;
-    const authHeaders = { authorization: `Bearer ${opts.accessToken}`, accept: 'application/json' };
-    const historyId = typeof cursor.historyId === 'string' && cursor.historyId.trim() ? cursor.historyId.trim() : null;
-    let usedHistory = Boolean(historyId);
-    const listUrl = `${this.baseUrl}/users/me/messages?maxResults=${max}`;
-    const initialUrl = historyId
-      ? `${this.baseUrl}/users/me/history?startHistoryId=${encodeURIComponent(historyId)}&maxResults=${max}`
-      : listUrl;
 
-    let res = await this.fetchImpl(initialUrl, { headers: authHeaders });
-    if (usedHistory && res.status === 404) {
-      usedHistory = false;
-      res = await this.fetchImpl(listUrl, { headers: authHeaders });
+    const maxMessages = Math.max(1, Math.trunc(opts.maxMessages ?? 50));
+    const nowIso = this.now().toISOString();
+    const fetchFull = opts.privacyTier === 'full_content';
+    const authHeaders = { authorization: `Bearer ${opts.accessToken}`, accept: 'application/json' };
+
+    const safeHistoryId = readHistoryIdValue(cursor.historyId);
+    const initialPendingIds = readUniqueStringArray(cursor.pendingMessageIds);
+    let targetHistoryId = readHistoryIdValue(cursor.pendingTargetHistoryId);
+    let activeHistoryPageToken = readNonEmptyString(cursor.historyPageToken);
+    let reconciliationRequired = cursor.reconciliationRequired === true;
+    let activeReconciliationPageToken = readNonEmptyString(cursor.reconciliationPageToken);
+
+    let mode: GmailSyncMode;
+    if (reconciliationRequired || activeReconciliationPageToken) {
+      if (activeReconciliationPageToken) {
+        mode = {
+          kind: 'messages_reconcile',
+          pageToken: activeReconciliationPageToken,
+          isExpiredHistoryReconcile: reconciliationRequired,
+        };
+      } else if (initialPendingIds.length > 0 && targetHistoryId) {
+        mode = { kind: 'drain_only' };
+      } else {
+        mode = {
+          kind: 'messages_reconcile',
+          pageToken: null,
+          isExpiredHistoryReconcile: reconciliationRequired,
+        };
+      }
+    } else if (activeHistoryPageToken) {
+      if (safeHistoryId) {
+        mode = { kind: 'history', startHistoryId: safeHistoryId, pageToken: activeHistoryPageToken };
+      } else {
+        reconciliationRequired = true;
+        activeHistoryPageToken = null;
+        mode = { kind: 'messages_reconcile', pageToken: null, isExpiredHistoryReconcile: true };
+      }
+    } else if (initialPendingIds.length > 0) {
+      mode = { kind: 'drain_only' };
+    } else if (safeHistoryId) {
+      mode = { kind: 'history', startHistoryId: safeHistoryId, pageToken: null };
+    } else {
+      mode = { kind: 'messages_reconcile', pageToken: null, isExpiredHistoryReconcile: false };
     }
-    if (!res.ok) throw new Error(`Gmail API sync failed (${res.status}): ${await res.text()}`);
-    const body = (await res.json()) as {
-      historyId?: string;
-      history?: Array<{
-        messagesAdded?: Array<{ message?: { id: string; threadId?: string; labelIds?: string[] } }>;
-      }>;
-      messages?: Array<{
-        id: string;
-        threadId?: string;
-        direction?: 'inbound' | 'outbound';
-        from?: string;
-        to?: string[];
-        subject?: string;
-        snippet?: string;
-        bodyText?: string;
-        internalDate?: string;
-      }>;
+
+    const messages: SyncedEmailMessage[] = [];
+    const seenIds = new Set<string>();
+    const unresolvedIds: string[] = [];
+    const unresolvedSet = new Set<string>();
+    let failedDetailCount = 0;
+    let profileFailed = false;
+    let lastError: string | null = null;
+
+    const addUnresolved = (id: string) => {
+      if (!unresolvedSet.has(id)) {
+        unresolvedSet.add(id);
+        unresolvedIds.push(id);
+      }
     };
 
-    let nextHistoryId: string | undefined =
-      typeof body.historyId === 'string' && body.historyId.trim() ? body.historyId.trim() : undefined;
-    if (!nextHistoryId && !usedHistory) {
-      const profileRes = await this.fetchImpl(`${this.baseUrl}/users/me/profile`, { headers: authHeaders }).catch(
-        () => null,
-      );
-      if (profileRes?.ok) {
-        const profile = (await profileRes.json().catch(() => null)) as { historyId?: string | number } | null;
-        if (profile?.historyId !== undefined && profile.historyId !== null && String(profile.historyId).trim()) {
-          nextHistoryId = String(profile.historyId).trim();
-        }
+    for (const pendingId of initialPendingIds) {
+      if (seenIds.has(pendingId)) continue;
+      seenIds.add(pendingId);
+      if (messages.length + failedDetailCount >= maxMessages) {
+        addUnresolved(pendingId);
+        continue;
       }
-    } else if (!nextHistoryId && usedHistory && historyId) {
-      nextHistoryId = historyId;
+      const detail = await this.fetchMessageDetail(pendingId, { authHeaders, fetchFull });
+      if (detail.kind === 'ok') {
+        messages.push(detail.message);
+      } else if (detail.kind === 'deleted') {
+        continue;
+      } else {
+        failedDetailCount += 1;
+        lastError = detail.error;
+        addUnresolved(pendingId);
+      }
     }
 
-    const rawList =
-      body.messages ??
-      (body.history ?? [])
-        .flatMap((h) => (h.messagesAdded ?? []).map((a) => a.message).filter((m): m is NonNullable<typeof m> => Boolean(m?.id)))
-        .slice(0, max);
+    let pagesFetched = 0;
+    let hasMadeProgress = messages.length > 0;
+    let switchedToReconcile = false;
 
-    const fetchFull = opts.privacyTier === 'full_content';
-    const seenIds = new Set<string>();
-    const messages: SyncedEmailMessage[] = [];
-    for (const m of rawList) {
-      if (!m.id || seenIds.has(m.id)) continue;
-      seenIds.add(m.id);
-      if ('from' in m && m.from) {
-        messages.push({
-          externalMessageId: m.id,
-          threadId: m.threadId ?? null,
-          direction: m.direction ?? 'inbound',
-          fromEmail: m.from,
-          toEmails: m.to ?? [],
-          subject: m.subject ?? '(no subject)',
-          bodyText: m.bodyText ?? m.snippet ?? null,
-          occurredAt: m.internalDate
-            ? new Date(Number(m.internalDate)).toISOString()
-            : new Date().toISOString(),
-        });
+    while (
+      mode.kind !== 'drain_only' &&
+      pagesFetched < this.maxPagesPerSync &&
+      messages.length + failedDetailCount < maxMessages &&
+      failedDetailCount === 0 &&
+      unresolvedIds.length === 0
+    ) {
+      const remaining = maxMessages - (messages.length + failedDetailCount);
+      let requestUrl: string;
+      if (mode.kind === 'history') {
+        const pageSize = Math.max(1, Math.min(500, maxMessages));
+        requestUrl = `${this.baseUrl}/users/me/history?startHistoryId=${encodeURIComponent(mode.startHistoryId)}&maxResults=${pageSize}`;
+        if (mode.pageToken) {
+          requestUrl += `&pageToken=${encodeURIComponent(mode.pageToken)}`;
+        }
+      } else {
+        const pageSize = Math.max(1, Math.min(100, remaining));
+        requestUrl = `${this.baseUrl}/users/me/messages?maxResults=${pageSize}`;
+        if (mode.pageToken) {
+          requestUrl += `&pageToken=${encodeURIComponent(mode.pageToken)}`;
+        }
+      }
+
+      const fetched = await this.fetchWithTransientRetry(requestUrl, { headers: authHeaders });
+      if (!fetched.ok) {
+        if (hasMadeProgress || pagesFetched > 0 || switchedToReconcile) {
+          lastError = `Gmail API sync failed (${fetched.error})`;
+          failedDetailCount += 1;
+          break;
+        }
+        throw new Error(`Gmail API sync failed (${fetched.error})`);
+      }
+
+      const res = fetched.response;
+      if (mode.kind === 'history' && res.status === 404) {
+        reconciliationRequired = true;
+        activeHistoryPageToken = null;
+        activeReconciliationPageToken = null;
+        targetHistoryId = null;
+        switchedToReconcile = true;
+        mode = { kind: 'messages_reconcile', pageToken: null, isExpiredHistoryReconcile: true };
         continue;
       }
 
-      const detailUrl = fetchFull
-        ? `${this.baseUrl}/users/me/messages/${encodeURIComponent(m.id)}?format=full`
-        : `${this.baseUrl}/users/me/messages/${encodeURIComponent(m.id)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date`;
-      const detailRes = await this.fetchImpl(detailUrl, { headers: authHeaders }).catch(() => null);
-      if (!detailRes || !detailRes.ok) continue;
-      const detail = (await detailRes.json()) as {
-        id: string;
-        threadId?: string;
-        labelIds?: string[];
-        snippet?: string;
-        internalDate?: string;
-        payload?: GmailMimePart & { headers?: Array<{ name?: string; value?: string }> };
-      };
-      const hdr = (name: string) =>
-        detail.payload?.headers?.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? '';
-      const fromVal = hdr('From');
-      const toVal = hdr('To');
-      const subjectVal = hdr('Subject');
-      const toEmails = toVal
-        .split(',')
-        .map((s) => normalizeAddr(s))
-        .filter((s) => s.includes('@'));
-      const isSent = Array.isArray(detail.labelIds) && detail.labelIds.includes('SENT');
-      const bodyText = fetchFull
-        ? extractGmailBodyText(detail.payload) ?? detail.snippet ?? null
-        : detail.snippet ?? null;
-      messages.push({
-        externalMessageId: detail.id,
-        threadId: detail.threadId ?? m.threadId ?? null,
-        direction: isSent ? 'outbound' : 'inbound',
-        fromEmail: fromVal ? normalizeAddr(fromVal) : 'unknown@example.com',
-        toEmails,
-        subject: subjectVal || '(no subject)',
-        bodyText,
-        occurredAt: detail.internalDate
-          ? new Date(Number(detail.internalDate)).toISOString()
-          : new Date().toISOString(),
-      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        if (hasMadeProgress || pagesFetched > 0 || switchedToReconcile) {
+          lastError = `Gmail API sync failed (${res.status}): ${errText}`;
+          failedDetailCount += 1;
+          break;
+        }
+        throw new Error(`Gmail API sync failed (${res.status}): ${errText}`);
+      }
+
+      pagesFetched += 1;
+      const body = (await res.json()) as GmailListResponse;
+      const returnedHistoryId = readHistoryIdValue(body.historyId);
+      if (returnedHistoryId) {
+        targetHistoryId = pickHigherHistoryId(targetHistoryId, returnedHistoryId);
+      }
+
+      if (mode.kind === 'messages_reconcile' && !targetHistoryId) {
+        const profile = await this.fetchProfileHistoryId(authHeaders);
+        if (profile.ok) {
+          if (profile.historyId) {
+            targetHistoryId = pickHigherHistoryId(targetHistoryId, profile.historyId);
+          } else if (mode.isExpiredHistoryReconcile) {
+            profileFailed = true;
+            lastError = 'Gmail reconciliation profile response omitted historyId';
+          }
+        } else if (mode.isExpiredHistoryReconcile || profile.status !== 404) {
+          profileFailed = true;
+          reconciliationRequired = true;
+          lastError = profile.error;
+        }
+      }
+
+      const nextPageToken = readNonEmptyString(body.nextPageToken);
+      if (mode.kind === 'history') {
+        activeHistoryPageToken = nextPageToken;
+      } else {
+        // If we still lack a reconciliation historyId snapshot, restart from page 1 on retry so new mail cannot slip into a gap.
+        activeReconciliationPageToken = profileFailed && !targetHistoryId ? null : nextPageToken;
+      }
+
+      const rawCandidates: GmailRawCandidate[] =
+        mode.kind === 'messages_reconcile'
+          ? (body.messages ?? [])
+          : (body.history ?? []).flatMap((h) =>
+              (h.messagesAdded ?? [])
+                .map((a) => a.message)
+                .filter((m): m is NonNullable<typeof m> => Boolean(m?.id)),
+            );
+
+      for (const m of rawCandidates) {
+        const id = readNonEmptyString(m?.id);
+        if (!id || seenIds.has(id)) continue;
+        seenIds.add(id);
+
+        if (messages.length + failedDetailCount >= maxMessages) {
+          addUnresolved(id);
+          continue;
+        }
+
+        if (m.from) {
+          const parsedTs = m.internalDate ? Number(m.internalDate) : Number.NaN;
+          messages.push({
+            externalMessageId: id,
+            threadId: m.threadId ?? null,
+            direction: m.direction ?? 'inbound',
+            fromEmail: m.from,
+            toEmails: m.to ?? [],
+            subject: m.subject ?? '(no subject)',
+            bodyText: m.bodyText ?? m.snippet ?? null,
+            occurredAt: Number.isFinite(parsedTs) ? new Date(parsedTs).toISOString() : nowIso,
+          });
+          hasMadeProgress = true;
+          continue;
+        }
+
+        const detail = await this.fetchMessageDetail(id, {
+          authHeaders,
+          fetchFull,
+          fallbackThreadId: m.threadId,
+        });
+        if (detail.kind === 'ok') {
+          messages.push(detail.message);
+          hasMadeProgress = true;
+        } else if (detail.kind === 'deleted') {
+          continue;
+        } else {
+          failedDetailCount += 1;
+          lastError = detail.error;
+          addUnresolved(id);
+        }
+      }
+
+      if (failedDetailCount > 0 || unresolvedIds.length > 0 || !nextPageToken) {
+        break;
+      }
+
+      mode = { ...mode, pageToken: nextPageToken };
     }
+
+    const isDegraded = failedDetailCount > 0 || profileFailed;
+    const hasPendingWork =
+      unresolvedIds.length > 0 ||
+      Boolean(activeHistoryPageToken) ||
+      Boolean(activeReconciliationPageToken) ||
+      profileFailed ||
+      (pagesFetched === 0 && mode.kind !== 'drain_only');
 
     const nextCursor: Record<string, unknown> = {
       ...cursor,
-      lastSyncedAt: new Date().toISOString(),
+      lastSyncAttemptAt: nowIso,
     };
-    if (nextHistoryId) {
-      nextCursor.historyId = nextHistoryId;
+
+    if (!isDegraded && !hasPendingWork) {
+      const committedHistoryId = pickHigherHistoryId(safeHistoryId, targetHistoryId);
+      nextCursor.lastSyncedAt = nowIso;
+      nextCursor.lastHealthySyncAt = nowIso;
+      nextCursor.syncHealth = 'healthy';
+      if (committedHistoryId) {
+        nextCursor.historyId = committedHistoryId;
+      } else {
+        delete nextCursor.historyId;
+      }
+      delete nextCursor.historyPageToken;
+      delete nextCursor.pendingMessageIds;
+      delete nextCursor.pendingTargetHistoryId;
+      delete nextCursor.reconciliationRequired;
+      delete nextCursor.reconciliationPageToken;
+      delete nextCursor.lastSyncError;
+      return { messages, nextCursor };
+    }
+
+    // Never advance historyId past unresolved messages, unconsumed pages, or failed reconciliation.
+    if (safeHistoryId) {
+      nextCursor.historyId = safeHistoryId;
     } else {
       delete nextCursor.historyId;
+    }
+
+    if (unresolvedIds.length > 0) {
+      nextCursor.pendingMessageIds = unresolvedIds;
+    } else {
+      delete nextCursor.pendingMessageIds;
+    }
+
+    if (activeHistoryPageToken) {
+      nextCursor.historyPageToken = activeHistoryPageToken;
+    } else {
+      delete nextCursor.historyPageToken;
+    }
+
+    if (targetHistoryId) {
+      nextCursor.pendingTargetHistoryId = targetHistoryId;
+    } else {
+      delete nextCursor.pendingTargetHistoryId;
+    }
+
+    if (reconciliationRequired) {
+      nextCursor.reconciliationRequired = true;
+    } else {
+      delete nextCursor.reconciliationRequired;
+    }
+
+    if (activeReconciliationPageToken) {
+      nextCursor.reconciliationPageToken = activeReconciliationPageToken;
+    } else {
+      delete nextCursor.reconciliationPageToken;
+    }
+
+    if (isDegraded) {
+      nextCursor.syncHealth = 'degraded';
+      nextCursor.lastSyncError = lastError ?? 'Gmail mailbox sync degraded';
+    } else {
+      nextCursor.lastSyncedAt = nowIso;
+      nextCursor.syncHealth = 'healthy';
+      delete nextCursor.lastSyncError;
     }
 
     return { messages, nextCursor };
@@ -655,14 +1151,23 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       messages.push(msg);
     }
 
+    const nowIso = new Date().toISOString();
+    const nextCursor: Record<string, unknown> = {
+      ...cursor,
+      deltaLink: inboxOut.deltaLink ?? inboxDelta,
+      sentDeltaLink: sentOut.deltaLink ?? sentDelta,
+      lastSyncedAt: nowIso,
+    };
+    if (nextCursor.syncHealth === 'degraded') {
+      nextCursor.syncHealth = 'healthy';
+      nextCursor.lastSyncAttemptAt = nowIso;
+      nextCursor.lastHealthySyncAt = nowIso;
+      delete nextCursor.lastSyncError;
+    }
+
     return {
       messages,
-      nextCursor: {
-        ...cursor,
-        deltaLink: inboxOut.deltaLink ?? inboxDelta,
-        sentDeltaLink: sentOut.deltaLink ?? sentDelta,
-        lastSyncedAt: new Date().toISOString(),
-      },
+      nextCursor,
     };
   }
 
@@ -741,9 +1246,17 @@ export class ImapSmtpAdapter implements RepMailboxAdapter {
   async sync(cursor: Record<string, unknown>): Promise<MailboxSyncResult> {
     const lastUid = typeof cursor.lastUid === 'number' ? cursor.lastUid : 0;
     const res = await this.driver.fetchSinceUid(lastUid);
+    const nowIso = new Date().toISOString();
+    const nextCursor: Record<string, unknown> = { ...cursor, lastUid: res.lastUid, lastSyncedAt: nowIso };
+    if (nextCursor.syncHealth === 'degraded') {
+      nextCursor.syncHealth = 'healthy';
+      nextCursor.lastSyncAttemptAt = nowIso;
+      nextCursor.lastHealthySyncAt = nowIso;
+      delete nextCursor.lastSyncError;
+    }
     return {
       messages: res.messages,
-      nextCursor: { ...cursor, lastUid: res.lastUid, lastSyncedAt: new Date().toISOString() },
+      nextCursor,
     };
   }
 
