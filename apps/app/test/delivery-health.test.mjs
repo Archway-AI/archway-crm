@@ -340,6 +340,106 @@ describe('DeliveryHealthPanel SSR rendering & GovernanceView mount', () => {
     );
     assert.match(runtimeHtml, /Delivery &amp; Operations Health/);
   });
+
+  it('surfaces Microsoft 365 re-consent notice directly in the GovernanceView Accounts table row', () => {
+    const legacyHtml = renderToStaticMarkup(
+      createElement(GovernanceView, {
+        section: 'connectors',
+        initialData: {
+          ok: true,
+          principals: [],
+          integrations: {
+            oauth: {
+              vault_configured: true,
+              providers: {
+                google: { configured: true, client_id_present: true, redirect_uri: 'http://local/g' },
+                microsoft: { configured: true, client_id_present: true, redirect_uri: 'http://local/ms' },
+              },
+            },
+            mail_transport: {
+              provider: 'resend',
+              from: 'founder@archway.example',
+              reply_to_domain: 'replies.archway.example',
+              cloudflare_bcc_ready: false,
+            },
+            bindings: [
+              {
+                id: 'bnd_ms_legacy',
+                binding_ref: 'vault:microsoft/legacy',
+                provider: 'microsoft',
+                account_email: 'legacy-ms@contoso.example',
+                scopes_json: ['openid', 'email', 'User.Read', 'Mail.Read', 'Mail.Send'],
+                status: 'active',
+                token_expires_at: null,
+                last_error: null,
+              },
+            ],
+            mailboxes: [
+              {
+                id: 'mb_ms_legacy',
+                email_address: 'legacy-ms@contoso.example',
+                provider: 'm365',
+                privacy_tier: 'subject_and_metadata',
+                status: 'active',
+              },
+            ],
+            calendars: [],
+          },
+        },
+      }),
+    );
+    assert.match(legacyHtml, /legacy-ms@contoso\.example/);
+    assert.match(legacyHtml, /Re-consent required \(missing Mail\.ReadWrite \/ Mail\.Send\)/);
+
+    const upgradedHtml = renderToStaticMarkup(
+      createElement(GovernanceView, {
+        section: 'connectors',
+        initialData: {
+          ok: true,
+          principals: [],
+          integrations: {
+            oauth: {
+              vault_configured: true,
+              providers: {
+                google: { configured: true, client_id_present: true, redirect_uri: 'http://local/g' },
+                microsoft: { configured: true, client_id_present: true, redirect_uri: 'http://local/ms' },
+              },
+            },
+            mail_transport: {
+              provider: 'resend',
+              from: 'founder@archway.example',
+              reply_to_domain: 'replies.archway.example',
+              cloudflare_bcc_ready: false,
+            },
+            bindings: [
+              {
+                id: 'bnd_ms_ok',
+                binding_ref: 'vault:microsoft/upgraded',
+                provider: 'microsoft',
+                account_email: 'ready-ms@contoso.example',
+                scopes_json: ['openid', 'email', 'User.Read', 'Mail.ReadWrite', 'Mail.Send'],
+                status: 'active',
+                token_expires_at: null,
+                last_error: null,
+              },
+            ],
+            mailboxes: [
+              {
+                id: 'mb_ms_ok',
+                email_address: 'ready-ms@contoso.example',
+                provider: 'm365',
+                privacy_tier: 'subject_and_metadata',
+                status: 'active',
+              },
+            ],
+            calendars: [],
+          },
+        },
+      }),
+    );
+    assert.match(upgradedHtml, /ready-ms@contoso\.example/);
+    assert.doesNotMatch(upgradedHtml, /Re-consent required/);
+  });
 });
 
 describe('Next.js crmProxy preview handlers for delivery health and export headers', () => {

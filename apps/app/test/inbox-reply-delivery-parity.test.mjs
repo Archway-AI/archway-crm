@@ -9,9 +9,11 @@ const { createElement } = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
 const {
   InboxWorkspace,
+  applySentMessageToThread,
   buildInboxReplyPayload,
   classifyInboxReplyResponse,
   classifyMailboxSendResponse,
+  hasOriginalEmailSubject,
   isRfc5322MessageId,
   isSimulatedEmailResponse,
   MAILBOX_RECONNECT_HREF,
@@ -349,7 +351,11 @@ test('InboxWorkspace SSR excludes capture-only bcc mailboxes, preserves revoked 
   assert.doesNotMatch(mailboxOnlyHtml, /<button type="submit"[^>]*disabled[^>]*>Send reply<\/button>/);
 });
 
-test('resolveDefaultReplySubject prefers real email subject over CRM record title and handles metadata_only redaction + EMAIL_DELIVERY_UNCERTAIN', () => {
+test('resolveDefaultReplySubject preserves real email subjects, NEVER fabricates Re: <Contact Name>, prompts for new thread when subjectless, and handles MAILBOX_INSUFFICIENT_SCOPE + EMAIL_DELIVERY_UNCERTAIN', () => {
+  assert.equal(
+    hasOriginalEmailSubject({ latest_subject: 'Annual renewal pricing' }),
+    true,
+  );
   assert.equal(
     resolveDefaultReplySubject({ latest_subject: 'Annual renewal pricing', record_title: 'Chris Park' }),
     'Re: Annual renewal pricing',
@@ -365,13 +371,91 @@ test('resolveDefaultReplySubject prefers real email subject over CRM record titl
     }),
     'Re: SOC 2 questionnaire',
   );
-  assert.equal(
-    resolveDefaultReplySubject({
-      latest_subject: 'Email from chris@example.org [subject redacted · metadata_only]',
-      record_title: 'Chris Park',
+
+  // Redacted, role-restricted, empty, or subjectless threads NEVER fabricate "Re: Chris Park"
+  for (const missingSubject of [
+    'Email from chris@example.org [subject redacted · metadata_only]',
+    'Email details are restricted by your role policy',
+    '(no subject)',
+    'Email from chris@example.org: (no subject)',
+    '',
+    null,
+  ]) {
+    assert.equal(hasOriginalEmailSubject({ latest_subject: missingSubject }), false, String(missingSubject));
+    const resolved = resolveDefaultReplySubject({ latest_subject: missingSubject, record_title: 'Chris Park' });
+    assert.equal(resolved, '', `subject must remain empty when original subject is unavailable (${String(missingSubject)})`);
+    assert.notEqual(resolved, 'Re: Chris Park');
+    assert.doesNotMatch(resolved, /Chris Park/i);
+  }
+
+  // When no original subject exists, preserveThread: false omits Gmail thread_id and in_reply_to_message_id
+  const mbId = '01944444-3000-7000-8000-000000000010';
+  const newThreadPayload = buildInboxReplyPayload({
+    toEmail: 'chris@example.org',
+    subject: 'Follow-up on renewal',
+    text: 'Starting a fresh thread.',
+    mailboxId: mbId,
+    threadMailboxId: mbId,
+    threadId: 'gm_thread_redacted',
+    inReplyToMessageId: '<redacted-1@example.org>',
+    preserveThread: false,
+  });
+  assert.deepEqual(newThreadPayload, {
+    to_email: 'chris@example.org',
+    subject: 'Follow-up on renewal',
+    text: 'Starting a fresh thread.',
+    mailbox_id: mbId,
+  });
+
+  // SSR on a legacy metadata_only thread shows the explicit prompt and NEVER renders "Re: Chris Park"
+  const redactedHtml = renderToStaticMarkup(
+    createElement(InboxWorkspace, {
+      initialData: {
+        ok: true,
+        integrations: { mail_transport: { from: 'quotes@crm.example.org', provider: 'resend' } },
+        mailboxes: [{ id: mbId, email_address: 'founder@acme.example', provider: 'gmail', status: 'active' }],
+        threads: [
+          {
+            thread_key: 'person:p_chris',
+            record_title: 'Chris Park',
+            object_slug: 'person',
+            record_id: 'p_chris',
+            contact_email: 'chris@example.org',
+            mailbox_id: mbId,
+            mailbox_email: 'founder@acme.example',
+            mailbox_provider: 'gmail',
+            provider_thread_id: 'gm_thread_redacted',
+            in_reply_to_message_id: '<redacted-1@example.org>',
+            latest_subject: 'Email from chris@example.org [subject redacted · metadata_only]',
+            messages: [],
+            message_count: 1,
+            latest_occurred_at: new Date().toISOString(),
+            latest_direction: 'inbound',
+          },
+        ],
+      },
     }),
-    'Re: Chris Park',
   );
+  assert.doesNotMatch(redactedHtml, /Re: Chris Park/);
+  assert.match(redactedHtml, /No original email subject available/);
+
+  // 403 MAILBOX_INSUFFICIENT_SCOPE surfaces reconnect / re-consent CTA
+  const insufficientScope = classifyInboxReplyResponse(
+    403,
+    false,
+    {
+      ok: false,
+      error: {
+        code: 'MAILBOX_INSUFFICIENT_SCOPE',
+        message: 'Microsoft 365 mailbox lacks Mail.ReadWrite. Reconnect and re-consent.',
+        details: { reconnect_required: true },
+      },
+    },
+    'chris@example.org',
+  );
+  assert.equal(insufficientScope.kind, 'error');
+  assert.equal(insufficientScope.reconnectRequired, true);
+  assert.equal(insufficientScope.reconnectHref, MAILBOX_RECONNECT_HREF);
 
   // 409 EMAIL_DELIVERY_UNCERTAIN must be treated as unconfirmed (warning banner, never safe auto-retry)
   const uncertainOutcome = classifyInboxReplyResponse(
@@ -387,4 +471,115 @@ test('resolveDefaultReplySubject prefers real email subject over CRM record titl
     'chris@example.org',
   );
   assert.equal(uncertainOutcome.kind, 'unconfirmed');
+});
+
+test('applySentMessageToThread keeps redacted metadata_only threads detached so a second send before reload never attaches to the old redacted thread ID', () => {
+  const mbId = '01944444-3000-7000-8000-000000000010';
+  const redactedThread = {
+    thread_key: `mailbox:${mbId}:thread:gm_thread_redacted`,
+    object_slug: 'person',
+    record_id: 'p_chris',
+    record_title: 'Chris Park',
+    contact_email: 'chris@example.org',
+    mailbox_id: mbId,
+    mailbox_email: 'founder@acme.example',
+    mailbox_provider: 'gmail',
+    provider_thread_id: 'gm_thread_redacted',
+    thread_id: 'gm_thread_redacted',
+    in_reply_to_message_id: '<redacted-1@example.org>',
+    latest_direction: 'inbound',
+    latest_subject: 'Email from chris@example.org [subject redacted · metadata_only]',
+    latest_occurred_at: '2027-01-01T10:00:00.000Z',
+    message_count: 1,
+    messages: [],
+  };
+
+  // First send starts a brand new thread (preserveThread: false)
+  const firstPreserve = hasOriginalEmailSubject(redactedThread);
+  assert.equal(firstPreserve, false);
+  const firstPayload = buildInboxReplyPayload({
+    toEmail: 'chris@example.org',
+    subject: 'New renewal kickoff',
+    text: 'Starting a fresh thread.',
+    mailboxId: mbId,
+    threadMailboxId: redactedThread.mailbox_id,
+    threadId: redactedThread.provider_thread_id ?? redactedThread.thread_id,
+    inReplyToMessageId: redactedThread.in_reply_to_message_id,
+    preserveThread: firstPreserve,
+  });
+  assert.deepEqual(firstPayload, {
+    to_email: 'chris@example.org',
+    subject: 'New renewal kickoff',
+    text: 'Starting a fresh thread.',
+    mailbox_id: mbId,
+  });
+
+  // Update client thread state after first send (before reload)
+  const afterFirst = applySentMessageToThread(
+    redactedThread,
+    {
+      id: 'local-msg-1',
+      direction: 'outbound',
+      summary: 'Email to chris@example.org: New renewal kickoff',
+      body_text: 'Starting a fresh thread.',
+      actor_id: 'founder',
+      actor_kind: 'user',
+      occurred_at: '2027-01-01T10:05:00.000Z',
+    },
+    { preserveThread: firstPreserve },
+  );
+
+  assert.equal(afterFirst.latest_subject, redactedThread.latest_subject);
+  assert.equal(afterFirst.provider_thread_id, null);
+  assert.equal(afterFirst.thread_id, null);
+  assert.equal(afterFirst.in_reply_to_message_id, null);
+  assert.equal(afterFirst.message_count, 2);
+  assert.equal(afterFirst.messages.length, 1);
+
+  // Second send before reload must NEVER attach to gm_thread_redacted or <redacted-1@example.org>
+  assert.equal(hasOriginalEmailSubject(afterFirst), false);
+  assert.equal(resolveDefaultReplySubject(afterFirst), '');
+  const secondPayload = buildInboxReplyPayload({
+    toEmail: 'chris@example.org',
+    subject: 'Second follow-up',
+    text: 'Another note before reload.',
+    mailboxId: mbId,
+    threadMailboxId: afterFirst.mailbox_id,
+    threadId: afterFirst.provider_thread_id ?? afterFirst.thread_id ?? undefined,
+    inReplyToMessageId: afterFirst.in_reply_to_message_id ?? undefined,
+    preserveThread: hasOriginalEmailSubject(afterFirst),
+  });
+  assert.deepEqual(secondPayload, {
+    to_email: 'chris@example.org',
+    subject: 'Second follow-up',
+    text: 'Another note before reload.',
+    mailbox_id: mbId,
+  });
+  assert.equal('thread_id' in secondPayload, false);
+  assert.equal('in_reply_to_message_id' in secondPayload, false);
+
+  // Positive control: normal thread with real subject preserves thread IDs and updates latest_subject
+  const normalThread = {
+    ...redactedThread,
+    latest_subject: 'Annual renewal pricing',
+    provider_thread_id: 'gm_thread_live',
+    thread_id: 'gm_thread_live',
+    in_reply_to_message_id: '<live-1@example.org>',
+  };
+  const afterNormal = applySentMessageToThread(
+    normalThread,
+    {
+      id: 'local-msg-2',
+      direction: 'outbound',
+      summary: 'Email to chris@example.org: Re: Annual renewal pricing',
+      body_text: 'Reply on thread.',
+      actor_id: 'founder',
+      actor_kind: 'user',
+      occurred_at: '2027-01-01T10:10:00.000Z',
+    },
+    { preserveThread: true },
+  );
+  assert.equal(afterNormal.latest_subject, 'Email to chris@example.org: Re: Annual renewal pricing');
+  assert.equal(afterNormal.provider_thread_id, 'gm_thread_live');
+  assert.equal(afterNormal.in_reply_to_message_id, '<live-1@example.org>');
 });

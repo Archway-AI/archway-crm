@@ -977,8 +977,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     vaultMasterKey: cfg.vaultMasterKey,
     trackingSecret,
     publicBaseUrl,
-    resolveConnectToken: (bindingRef, targetOrgId) =>
-      oauthBroker.resolveAccessToken(targetOrgId ?? cfg.auth.defaultOrgId ?? 'org_demo', bindingRef),
+    resolveConnectToken: (bindingRef, targetOrgId, opts) =>
+      oauthBroker.resolveAccessToken(targetOrgId ?? cfg.auth.defaultOrgId ?? 'org_demo', bindingRef, opts),
     onEvent: async (orgId, eventName, props) => {
       await events.emit(orgId, eventName, props);
     },
@@ -1106,16 +1106,38 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }));
     let nextCursor = opts.nextCursor;
 
-    const persistDegradedSyncHealth = async (errorMessage: string) => {
-      const prevCursor =
-        mailbox.cursor_json && typeof mailbox.cursor_json === 'object' && !Array.isArray(mailbox.cursor_json)
-          ? (mailbox.cursor_json as Record<string, unknown>)
-          : {};
+    const prevCursor =
+      mailbox.cursor_json && typeof mailbox.cursor_json === 'object' && !Array.isArray(mailbox.cursor_json)
+        ? (mailbox.cursor_json as Record<string, unknown>)
+        : {};
+    let adapterSynced = false;
+
+    const persistDegradedSyncHealth = async (errorMessage: string, err?: unknown) => {
+      const isInsufficientScope =
+        (err instanceof CrmDomainError || err instanceof MailPolicyError) &&
+        err.code === 'MAILBOX_INSUFFICIENT_SCOPE';
+      const rawMissingScopes =
+        isInsufficientScope &&
+        err instanceof CrmDomainError &&
+        err.details &&
+        typeof err.details === 'object' &&
+        !Array.isArray(err.details)
+          ? (err.details as Record<string, unknown>).missing_scopes
+          : undefined;
+      const missingScopes = Array.isArray(rawMissingScopes)
+        ? rawMissingScopes.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        : [];
       const degradedCursor: Record<string, unknown> = {
         ...prevCursor,
         syncHealth: 'degraded',
         lastSyncError: errorMessage.slice(0, 1000),
         lastSyncAttemptAt: new Date().toISOString(),
+        ...(isInsufficientScope
+          ? {
+              reconsentRequired: true,
+              ...(missingScopes.length > 0 ? { missingScopes } : {}),
+            }
+          : {}),
       };
       await phase2.ingestMailboxMessages(actor, mailboxId, [], degradedCursor);
     };
@@ -1145,8 +1167,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
             occurredAt: m.occurredAt,
           }));
           nextCursor = adapterRes.nextCursor;
+          adapterSynced = true;
         } catch (err) {
-          await persistDegradedSyncHealth(err instanceof Error ? err.message : 'IMAP sync failed');
+          await persistDegradedSyncHealth(err instanceof Error ? err.message : 'IMAP sync failed', err);
           throw err;
         }
       } else {
@@ -1177,6 +1200,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
             occurredAt: m.occurredAt,
           }));
           nextCursor = adapterRes.nextCursor;
+          adapterSynced = true;
         } catch (err) {
           if (
             err instanceof MailPolicyError &&
@@ -1184,7 +1208,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           ) {
             return failSyncCredentialsUnavailable(err.message);
           }
-          await persistDegradedSyncHealth(err instanceof Error ? err.message : 'IMAP sync failed');
+          await persistDegradedSyncHealth(err instanceof Error ? err.message : 'IMAP sync failed', err);
           throw err;
         }
       }
@@ -1200,10 +1224,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
         resolvedToken =
           opts.explicitAccessToken?.trim() ||
           (mailbox.connect_binding_ref
-            ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
+            ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref), {
+                requiredOperation: 'sync',
+              })
             : undefined);
       } catch (err) {
-        await persistDegradedSyncHealth(err instanceof Error ? err.message : 'Mailbox token resolution failed');
+        await persistDegradedSyncHealth(err instanceof Error ? err.message : 'Mailbox token resolution failed', err);
         throw err;
       }
       const hasCustomAdapter = isCustomNonBuiltinMailboxAdapter(provider, cfg.mailboxAdapters?.[provider]);
@@ -1232,15 +1258,60 @@ export function createCrmApp(cfg: CrmApiConfig) {
           occurredAt: m.occurredAt,
         }));
         nextCursor = adapterRes.nextCursor;
+        adapterSynced = true;
       } catch (err) {
         if (err instanceof MailPolicyError && err.code === 'MISSING_CONNECT_TOKEN') {
           return failSyncCredentialsUnavailable(err.message);
         }
-        await persistDegradedSyncHealth(err instanceof Error ? err.message : 'Mailbox sync failed');
+        await persistDegradedSyncHealth(err instanceof Error ? err.message : 'Mailbox sync failed', err);
         throw err;
       }
     } else if (rawMessages.length === 0) {
       return failSyncCredentialsUnavailable(`Unsupported mailbox provider '${rawProvider || provider}'`);
+    }
+
+    if (nextCursor) {
+      const candidate: Record<string, unknown> = { ...nextCursor };
+      delete candidate.reconsentRequired;
+      delete candidate.missingScopes;
+      const nowIso = new Date().toISOString();
+      if (
+        adapterSynced &&
+        (provider !== 'gmail' || prevCursor.reconsentRequired === true) &&
+        prevCursor.syncHealth === 'degraded' &&
+        candidate.syncHealth === 'degraded' &&
+        candidate.lastSyncError === prevCursor.lastSyncError &&
+        assessMailboxSyncHealth({ ...candidate, syncHealth: 'healthy' }).healthy
+      ) {
+        delete candidate.lastSyncError;
+        candidate.syncHealth = 'healthy';
+        candidate.lastSyncAttemptAt = nowIso;
+        candidate.lastSyncedAt = nowIso;
+        candidate.lastHealthySyncAt = nowIso;
+        nextCursor = candidate;
+      } else if (assessMailboxSyncHealth(candidate).healthy) {
+        delete candidate.lastSyncError;
+        if (adapterSynced) {
+          const hasNewHealthyTs =
+            typeof candidate.lastHealthySyncAt === 'string' &&
+            candidate.lastHealthySyncAt.trim().length > 0 &&
+            candidate.lastHealthySyncAt !== prevCursor.lastHealthySyncAt;
+          const hasNewSyncedTs =
+            typeof candidate.lastSyncedAt === 'string' &&
+            candidate.lastSyncedAt.trim().length > 0 &&
+            candidate.lastSyncedAt !== prevCursor.lastSyncedAt;
+          candidate.syncHealth = 'healthy';
+          candidate.lastSyncAttemptAt =
+            typeof candidate.lastSyncAttemptAt === 'string' &&
+            candidate.lastSyncAttemptAt.trim().length > 0 &&
+            candidate.lastSyncAttemptAt !== prevCursor.lastSyncAttemptAt
+              ? candidate.lastSyncAttemptAt
+              : nowIso;
+          candidate.lastSyncedAt = hasNewSyncedTs ? candidate.lastSyncedAt : nowIso;
+          candidate.lastHealthySyncAt = hasNewHealthyTs ? candidate.lastHealthySyncAt : nowIso;
+        }
+        nextCursor = candidate;
+      }
     }
 
     const redacted = rawMessages.map((m) => prepareMailboxMessage(m, tier));
@@ -5621,7 +5692,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
         resolvedOAuthToken =
           opts.explicitAccessToken?.trim() ||
           (mailbox.connect_binding_ref
-            ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
+            ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref), {
+                requiredOperation: 'send',
+              })
             : undefined);
         const customAdapter = cfg.mailboxAdapters?.[provider];
         hasCustomOAuthAdapter = isCustomNonBuiltinMailboxAdapter(provider, customAdapter);
@@ -5779,7 +5852,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
         err instanceof MailPolicyError &&
         (err.code === 'IMAP_CREDENTIALS_UNAVAILABLE' ||
           err.code === 'IMAP_CREDENTIALS_UNSEAL_FAILED' ||
-          err.code === 'MISSING_CONNECT_TOKEN')
+          err.code === 'MISSING_CONNECT_TOKEN' ||
+          err.code === 'MAILBOX_INSUFFICIENT_SCOPE')
       ) {
         if (reservedDailySendCount !== null && isLivePostgresPool(cfg.repo.pool)) {
           await releaseMailboxDailySendSlot(
@@ -5795,6 +5869,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
               pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
             })
             .catch(() => {});
+        }
+        if (err.code === 'MAILBOX_INSUFFICIENT_SCOPE') {
+          throw new CrmDomainError(403, 'MAILBOX_INSUFFICIENT_SCOPE', err.message, {
+            mailbox_id: mailboxId,
+            provider: rawProvider || provider,
+            reconnect_required: true,
+            reconsent_required: true,
+          });
         }
         throw mailboxCredentialsUnavailableError('sending', rawProvider || provider, mailboxId, err.message);
       }
@@ -11764,6 +11846,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
     const body = (await c.req.json().catch(() => ({}))) as {
       scope_preset?: string;
+      privacy_tier?: string;
+      privacy_mode?: string;
       return_to?: string;
       login_hint?: string;
     };
@@ -11774,6 +11858,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const started = await oauthBroker.startAuthorization(actor, {
       provider,
       scopePreset: preset,
+      privacyTier: body.privacy_tier ?? body.privacy_mode,
       returnTo: body.return_to,
       loginHint: body.login_hint,
     });

@@ -1196,6 +1196,8 @@ export class ImapSmtpMailboxAdapter implements RepMailboxAdapter {
         nextCursor.lastSyncedAt = nowIso;
         nextCursor.lastHealthySyncAt = nowIso;
         delete nextCursor.lastSyncError;
+        delete nextCursor.reconsentRequired;
+        delete nextCursor.missingScopes;
         delete nextCursor.imapPendingUids;
         delete nextCursor.hasPendingPages;
       }
