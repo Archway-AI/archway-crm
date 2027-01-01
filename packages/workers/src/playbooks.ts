@@ -367,6 +367,8 @@ export interface DrainedPlaybookRunsSummary {
   errors: string[];
 }
 
+const PAYLOAD_DEPENDENT_PLAYBOOK_ACTIONS = new Set(['queue_proposal', 'add_memory', 'enroll_cadence']);
+
 export async function drainQueuedPlaybookRuns(
   deps: CrmWorkerDeps,
   orgId: string,
@@ -438,6 +440,48 @@ export async function drainQueuedPlaybookRuns(
         });
         continue;
       }
+
+      const runnableEntries: Array<{ stepIndex: number; action: (typeof remainingActions)[number] }> = [];
+      const skippedStepLabels: string[] = [];
+      const missingPayloadTypes: string[] = [];
+      let skippedMissingWebhookSecret = false;
+
+      for (let i = 0; i < remainingActions.length; i += 1) {
+        const action = remainingActions[i]!;
+        const stepIndex = resumeFrom + i;
+        if (PAYLOAD_DEPENDENT_PLAYBOOK_ACTIONS.has(action.type)) {
+          skippedStepLabels.push(`step_${stepIndex}:${action.type}:skipped_missing_trigger_payload`);
+          missingPayloadTypes.push(action.type);
+        } else if (action.type === 'emit_webhook' && !opts.webhookMasterSecret) {
+          skippedStepLabels.push(`step_${stepIndex}:emit_webhook:skipped_missing_webhook_secret`);
+          skippedMissingWebhookSecret = true;
+        } else {
+          runnableEntries.push({ stepIndex, action });
+        }
+      }
+
+      const skipReasonParts: string[] = [];
+      if (missingPayloadTypes.length > 0) {
+        skipReasonParts.push(
+          `no stored trigger payload available for ${Array.from(new Set(missingPayloadTypes)).join(', ')}`,
+        );
+      }
+      if (skippedMissingWebhookSecret) {
+        skipReasonParts.push('webhook master secret not configured for emit_webhook');
+      }
+      const skipReason = skipReasonParts.length > 0 ? `Skipped queued replay: ${skipReasonParts.join('; ')}` : null;
+
+      if (runnableEntries.length === 0) {
+        skipped += 1;
+        updates.push({
+          id: run.id,
+          status: 'skipped',
+          actions: [...existingActions, ...skippedStepLabels],
+          errorMessage: skipReason ?? 'Skipped queued replay: no executable actions without trigger payload',
+        });
+        continue;
+      }
+
       const replayEvent: PlaybookTriggerEvent = {
         event_id: run.trigger_event_id,
         org_id: orgId,
@@ -447,11 +491,14 @@ export async function drainQueuedPlaybookRuns(
       };
       const handlers = buildCustomRuleActionHandlers(deps, sysActor, replayEvent, opts);
       const outcome = await evaluateCustomPlaybookRules(
-        [{ ...customRule, filter_json: null, actions_json: remainingActions }],
+        [{ ...customRule, filter_json: null, actions_json: runnableEntries.map((e) => e.action) }],
         replayEvent,
         handlers,
       );
-      const executedNames = outcome.executedActions.map((a) => `step_${resumeFrom + a.action_index}:${a.action_type}`);
+      const executedNames = outcome.executedActions.map((a) => {
+        const stepIdx = runnableEntries[a.action_index]?.stepIndex ?? resumeFrom + a.action_index;
+        return `step_${stepIdx}:${a.action_type}`;
+      });
       if (outcome.errors.length > 0) {
         const msg = outcome.errors.map((e) => e.message).join('; ');
         failed += 1;
@@ -459,16 +506,16 @@ export async function drainQueuedPlaybookRuns(
         updates.push({
           id: run.id,
           status: 'failed',
-          actions: [...existingActions, ...executedNames],
-          errorMessage: msg,
+          actions: [...existingActions, ...executedNames, ...skippedStepLabels],
+          errorMessage: skipReason ? `${msg}; ${skipReason}` : msg,
         });
       } else {
         completed += 1;
         updates.push({
           id: run.id,
           status: 'completed',
-          actions: [...existingActions, ...executedNames],
-          errorMessage: null,
+          actions: [...existingActions, ...executedNames, ...skippedStepLabels],
+          errorMessage: skipReason,
         });
       }
       continue;
@@ -480,7 +527,7 @@ export async function drainQueuedPlaybookRuns(
         id: run.id,
         status: 'skipped',
         actions: [...existingActions, 'resumed_without_trigger_payload'],
-        errorMessage: null,
+        errorMessage: 'Skipped queued replay: no stored trigger payload available for built-in playbook',
       });
       continue;
     }
@@ -490,7 +537,7 @@ export async function drainQueuedPlaybookRuns(
       id: run.id,
       status: 'skipped',
       actions: [...existingActions, 'unknown_playbook_slug'],
-      errorMessage: null,
+      errorMessage: `Skipped queued replay: unknown or disabled playbook '${run.playbook_slug}'`,
     });
   }
 

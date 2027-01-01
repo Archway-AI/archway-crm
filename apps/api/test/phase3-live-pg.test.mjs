@@ -243,13 +243,13 @@ test('Phase 3 Live Postgres 18 FORCE RLS E2E: Idempotent Rotting Sweep, Stop-on-
     const closedStop = await api('POST', `/v1/cadences/${cad3.json.run.id}/advance`, {});
     assert.equal(closedStop.json.outcome, 'stopped_deal_closed');
 
-    // 7. Chunked CSV Bulk Ingest with RFC-4180 Error CSV Report
+    // 7. Chunked CSV Bulk Ingest with RFC-4180 Error CSV Report & standard-object custom_fields persistence
     const csv = [
-      'Company Name,Domain,Industry',
-      'Alpha Coffee,alphacoffee.io,Beverage',
-      'Beta Tea,betatea.io,Beverage',
-      'Broken Row,not_a_valid_domain,Retail',
-      'Gamma Roasters,gammaroasters.io,Beverage',
+      'Company Name,Domain,Industry,HQ City,Account Tier',
+      'Alpha Coffee,alphacoffee.io,Beverage,Seattle,Enterprise',
+      'Beta Tea,betatea.io,Beverage,Portland,Growth',
+      'Broken Row,not_a_valid_domain,Retail,Austin,Starter',
+      'Gamma Roasters,gammaroasters.io,Beverage,Denver,Enterprise',
     ].join('\n');
     const chunked = await api('POST', '/v1/bulk/csv/chunked', {
       object_slug: 'company',
@@ -262,6 +262,63 @@ test('Phase 3 Live Postgres 18 FORCE RLS E2E: Idempotent Rotting Sweep, Stop-on-
     assert.equal(chunked.json.processedRows, 3);
     assert.equal(chunked.json.failedRows, 1);
     assert.ok(chunked.json.errorCsv.includes('not_a_valid_domain'));
+
+    const alphaQuery = await api('POST', '/v1/objects/company/query', {
+      filter: { op: 'eq', field: 'domain_norm', value: 'alphacoffee.io' },
+    });
+    assert.equal(alphaQuery.status, 200);
+    assert.equal(alphaQuery.json.rows[0].custom_fields.hq_city, 'Seattle');
+    assert.equal(alphaQuery.json.rows[0].custom_fields.account_tier, 'Enterprise');
+
+    // Seed immutable attribution on Alpha Coffee, then re-import via generic POST /v1/bulk/csv with new custom field + conflicting origin_bucket
+    const alphaId = alphaQuery.json.rows[0].id;
+    const setOrigin = await api('PATCH', `/v1/objects/company/records/${alphaId}`, {
+      custom_fields: {
+        origin_bucket: 'referral',
+        origin_captured_at: '2026-01-15T00:00:00.000Z',
+        first_seen_at: '2026-01-15T00:00:00.000Z',
+      },
+    });
+    assert.equal(setOrigin.status, 200);
+
+    const reimport = await api('POST', '/v1/bulk/csv', {
+      object_slug: 'company',
+      unique_field: 'domain_norm',
+      dry_run: false,
+      csv_text: [
+        'Company Name,Domain,Sales Region,origin_bucket',
+        'Alpha Coffee,alphacoffee.io,PNW,cold_outbound',
+      ].join('\n'),
+    });
+    assert.equal(reimport.status, 201);
+    assert.equal(reimport.json.job.processed_rows, 1);
+
+    const alphaAfter = await api('GET', `/v1/objects/company/records/${alphaId}`);
+    assert.equal(alphaAfter.status, 200);
+    assert.equal(alphaAfter.json.record.custom_fields.hq_city, 'Seattle');
+    assert.equal(alphaAfter.json.record.custom_fields.account_tier, 'Enterprise');
+    assert.equal(alphaAfter.json.record.custom_fields.sales_region, 'PNW');
+    assert.equal(alphaAfter.json.record.custom_fields.origin_bucket, 'referral');
+    assert.equal(alphaAfter.json.record.custom_fields.origin_captured_at, '2026-01-15T00:00:00.000Z');
+
+    // Person CSV import persists custom columns (phone, linkedin_url, persona_tier) into custom_fields
+    const personCsvImport = await api('POST', '/v1/bulk/csv', {
+      object_slug: 'person',
+      unique_field: 'primary_email_norm',
+      dry_run: false,
+      csv_text: [
+        'First Name,Last Name,Email,Phone,Persona Tier',
+        'Nora,Berg,nora@alphacoffee.io,+1-206-555-0199,Champion',
+      ].join('\n'),
+    });
+    assert.equal(personCsvImport.status, 201);
+    assert.equal(personCsvImport.json.job.processed_rows, 1);
+    const noraQuery = await api('POST', '/v1/objects/person/query', {
+      filter: { op: 'eq', field: 'primary_email_norm', value: 'nora@alphacoffee.io' },
+    });
+    assert.equal(noraQuery.status, 200);
+    assert.equal(noraQuery.json.rows[0].custom_fields.phone, '+1-206-555-0199');
+    assert.equal(noraQuery.json.rows[0].custom_fields.persona_tier, 'Champion');
 
     // 8. Cross-Tenant FORCE RLS Isolation on crm_cadence_runs
     const bCadences = await api('GET', '/v1/cadences', undefined, 'org_p3_b');

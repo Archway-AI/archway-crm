@@ -272,6 +272,26 @@ describe('Buyer portals Turnstile, estimator embed, checkout CTA, and upstream e
     assert.equal(await docDrop.text(), 'Document unavailable');
   });
 
+  it('returns a clean 400 error message on malformed POST payloads to /book/:token instead of 500', async () => {
+    const jsonPost = await fetch(`${portalBaseUrl}/book/demo`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{"bad":"payload"}',
+    });
+    assert.equal(jsonPost.status, 400);
+    const jsonHtml = await jsonPost.text();
+    assert.ok(jsonHtml.includes('Could not read your booking submission. Please try again.'), jsonHtml);
+
+    const brokenMultipart = await fetch(`${portalBaseUrl}/book/demo`, {
+      method: 'POST',
+      headers: { 'content-type': 'multipart/form-data; boundary=---broken-boundary' },
+      body: 'not valid multipart content',
+    });
+    assert.equal(brokenMultipart.status, 400);
+    const multipartHtml = await brokenMultipart.text();
+    assert.ok(multipartHtml.includes('Could not read your booking submission. Please try again.'), multipartHtml);
+  });
+
   it('derives self-hosted discovery links in /llms.txt fallback without hardcoded archwayai.com URLs', async () => {
     const res = await fetch(`${portalBaseUrl}/llms.txt`);
     assert.equal(res.status, 200);

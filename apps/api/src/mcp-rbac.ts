@@ -77,7 +77,22 @@ export async function assertRecordWritableAndValidate(
     if (existing && !matchesRowScope(existing, policy, slug, actor.actorId, actor.teamIds ?? [])) {
       throw new CrmDomainError(403, 'RBAC_ROW_FORBIDDEN', `Role policy restricts updating '${slug}' record '${id}'`);
     }
-    const mergedRecord = { ...(existing ?? {}), ...patch };
+    const mergedCustomFields =
+      patch.custom_fields !== undefined
+        ? {
+            ...(existing?.custom_fields && typeof existing.custom_fields === 'object' && !Array.isArray(existing.custom_fields)
+              ? (existing.custom_fields as Record<string, unknown>)
+              : {}),
+            ...(patch.custom_fields && typeof patch.custom_fields === 'object' && !Array.isArray(patch.custom_fields)
+              ? (patch.custom_fields as Record<string, unknown>)
+              : {}),
+          }
+        : existing?.custom_fields;
+    const mergedRecord = {
+      ...(existing ?? {}),
+      ...patch,
+      ...(mergedCustomFields !== undefined ? { custom_fields: mergedCustomFields } : {}),
+    };
     const ruleEval = evaluateValidationRules(
       activeRules.map((r) => ({
         id: r.id,
@@ -292,7 +307,7 @@ export function createRbacEnforcedRepo(deps: RbacEnforcementDeps): CrmRepository
       const policy = await resolveActorPolicy(ctx);
       assertObjectAccess(policy, objectSlug, 'create');
       assertObjectAccess(policy, objectSlug, 'update');
-      assertFieldWriteAllowed(data, policy, objectSlug);
+      assertFieldWriteAllowed({ ...data, [uniqueField]: rawValue }, policy, objectSlug);
       if (repo.pool) {
         await phase4.assertRecordQuotaAvailable(ctx.orgId, 1);
       }
@@ -319,8 +334,43 @@ export function createRbacEnforcedRepo(deps: RbacEnforcementDeps): CrmRepository
 
     async executeComposite(ctx, input) {
       const policy = await resolveActorPolicy(ctx);
+      const objectByRef = new Map<string, string>();
+      for (const op of input.operations) {
+        if (op.object) objectByRef.set(op.refId, op.object);
+      }
+      const assertCompositeRefsAllowed = (value: unknown): void => {
+        if (typeof value === 'string' && value.startsWith('@')) {
+          const dot = value.indexOf('.');
+          const refId = dot === -1 ? value.slice(1) : value.slice(1, dot);
+          const field = dot === -1 ? 'id' : value.slice(dot + 1);
+          const targetObject = objectByRef.get(refId);
+          if (targetObject) {
+            const hidden = new Set(getObjectRule(policy, targetObject).hidden_fields);
+            if (hidden.has(field)) {
+              throw new RbacDeniedError(
+                'RBAC_FIELD_FORBIDDEN',
+                `Role policy hides field '${field}' on '${targetObject}'`,
+                [field],
+              );
+            }
+          }
+          return;
+        }
+        if (Array.isArray(value)) {
+          for (const item of value) assertCompositeRefsAllowed(item);
+          return;
+        }
+        if (value && typeof value === 'object') {
+          for (const nested of Object.values(value as Record<string, unknown>)) {
+            assertCompositeRefsAllowed(nested);
+          }
+        }
+      };
+
       let creates = 0;
       for (const op of input.operations) {
+        assertCompositeRefsAllowed(op.data);
+        if (op.recordId) assertCompositeRefsAllowed(op.recordId);
         if (op.op === 'create') {
           if (!op.object) continue;
           creates += 1;
@@ -367,11 +417,11 @@ export function createRbacEnforcedRepo(deps: RbacEnforcementDeps): CrmRepository
             );
           }
         },
+        maskIntermediateResult: (slug, row) => applyReadFieldMask(row, policy, slug),
+        assertWriteAllowed: (slug, resolvedData) => {
+          assertFieldWriteAllowed(resolvedData, policy, slug);
+        },
       });
-      const objectByRef = new Map<string, string>();
-      for (const op of input.operations) {
-        if (op.object) objectByRef.set(op.refId, op.object);
-      }
       const maskedResults: Record<string, Record<string, unknown>> = {};
       for (const [refId, rec] of Object.entries(out.results)) {
         const objSlug = objectByRef.get(refId);

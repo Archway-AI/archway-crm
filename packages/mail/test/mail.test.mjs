@@ -207,6 +207,68 @@ describe('@archwayai/crm-mail', () => {
     assert.ok(capturedHeaders.authorization.includes('SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-archway-idempotency-key'));
   });
 
+  it('double-encodes canonical URI segments for non-S3 AWS services and single-encodes for S3', () => {
+    // AWS SigV4 non-S3 path double-encoding vector (UTF-8 U+1234 -> %E1%88%B4 -> %25E1%2588%25B4)
+    const utf8Signed = signAwsSigV4({
+      method: 'GET',
+      url: 'https://example.amazonaws.com/%E1%88%B4',
+      region: 'us-east-1',
+      service: 'service',
+      accessKeyId: 'AKIDEXAMPLE',
+      secretAccessKey: 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+      body: '',
+      now: new Date('2015-08-30T12:36:00Z'),
+      includeContentSha256Header: false,
+    });
+    assert.equal(utf8Signed.canonicalRequest.split('\n')[1], '/%25E1%2588%25B4');
+    assert.equal(
+      utf8Signed.canonicalRequest,
+      [
+        'GET',
+        '/%25E1%2588%25B4',
+        '',
+        'host:example.amazonaws.com',
+        'x-amz-date:20150830T123600Z',
+        '',
+        'host;x-amz-date',
+        'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      ].join('\n'),
+    );
+    assert.equal(utf8Signed.signature, '697b34846207a3f72246f99d74ae1ee4fe54f44bb06730c58a0d339eb079596d');
+
+    // Non-S3 SES v2 path with reserved characters (+, @, space) double-encodes each path segment
+    const sesIdentitySigned = signAwsSigV4({
+      method: 'GET',
+      url: 'https://email.us-east-1.amazonaws.com/v2/email/identities/ops+sales@example.com/custom%20tag',
+      region: 'us-east-1',
+      service: 'ses',
+      accessKeyId: 'AKIDEXAMPLE',
+      secretAccessKey: 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+      body: '',
+      now: new Date('2026-04-15T14:22:10Z'),
+    });
+    assert.equal(
+      sesIdentitySigned.canonicalRequest.split('\n')[1],
+      '/v2/email/identities/ops%252Bsales%2540example.com/custom%2520tag',
+    );
+
+    // Amazon S3 single-encodes URI path segments (never double-encodes)
+    const s3PathSigned = signAwsSigV4({
+      method: 'GET',
+      url: 'https://examplebucket.s3.amazonaws.com/folder/ops+sales@example.com/report%201.pdf',
+      region: 'us-east-1',
+      service: 's3',
+      accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+      secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+      body: '',
+      now: new Date('2026-04-15T14:22:10Z'),
+    });
+    assert.equal(
+      s3PathSigned.canonicalRequest.split('\n')[1],
+      '/folder/ops%2Bsales%40example.com/report%201.pdf',
+    );
+  });
+
   it('caps SandboxMailTransport in-memory sent buffer to prevent unbounded memory growth', async () => {
     assert.equal(DEFAULT_SANDBOX_MAX_SENT, 500);
     const sbx = new SandboxMailTransport({ maxSent: 3 });

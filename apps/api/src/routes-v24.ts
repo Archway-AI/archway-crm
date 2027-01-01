@@ -74,6 +74,7 @@ import { storeClip } from './clipper.js';
 
 export interface V24RouteDeps {
   repo: CrmRepository;
+  rbacRepo?: CrmRepository;
   v17: CrmV17Repository;
   v23: CrmV23Repository;
   v24: CrmV24Repository;
@@ -1220,13 +1221,31 @@ export function registerV24Routes(
       throw new CrmDomainError(422, 'INVALID_CLIP', 'Clip payload must include at least a company or person');
     }
 
+    const policy = await resolvePolicy(actor);
+    if (parsed.company) {
+      assertObjectAccess(policy, 'company', 'create');
+      assertObjectAccess(policy, 'company', 'update');
+      assertFieldWriteAllowed(parsed.company as unknown as Record<string, unknown>, policy, 'company');
+    }
+    if (parsed.person) {
+      assertObjectAccess(policy, 'person', 'create');
+      assertObjectAccess(policy, 'person', 'update');
+      assertFieldWriteAllowed(parsed.person as unknown as Record<string, unknown>, policy, 'person');
+    }
+    if (parsed.note?.trim()) {
+      assertObjectAccess(policy, 'activity', 'create');
+    }
+
+    const clipRepo = deps.rbacRepo ?? repo;
     const {
-      company: companyRecord,
-      person: personRecord,
+      company: rawCompanyRecord,
+      person: rawPersonRecord,
       origin_bucket: lockedOriginBucket,
       origin_locked: originLocked,
       router: routerDecision,
-    } = await storeClip(repo, actor, parsed);
+    } = await storeClip(clipRepo, actor, parsed);
+    const companyRecord = rawCompanyRecord ? applyReadFieldMask(rawCompanyRecord, policy, 'company') : rawCompanyRecord;
+    const personRecord = rawPersonRecord ? applyReadFieldMask(rawPersonRecord, policy, 'person') : rawPersonRecord;
     let enrichment: Record<string, unknown> | null = null;
     if (parsed.auto_enrich) {
       const enrichTarget = companyRecord
@@ -1236,7 +1255,7 @@ export function registerV24Routes(
           : null;
       if (enrichTarget) {
         enrichment = (await enrichRecordWithOrgPolicy(
-          { ...workerDeps, v24 },
+          { ...workerDeps, repo: clipRepo, v24 },
           actor,
           enrichTarget.slug,
           enrichTarget.id,

@@ -30,7 +30,16 @@ type Availability =
 const token = Astro.params.token ?? '';
 const sample = token === 'demo';
 const embed = Astro.url.searchParams.get('embed') === '1';
-const form = Astro.request.method === 'POST' ? await Astro.request.formData() : null;
+let errorMsg: string | null = null;
+let form: FormData | null = null;
+if (Astro.request.method === 'POST') {
+  try {
+    form = await Astro.request.formData();
+  } catch {
+    Astro.response.status = 400;
+    errorMsg = 'Could not read your booking submission. Please try again.';
+  }
+}
 const timezoneOptions = [
   { value: 'America/New_York', label: 'Eastern time' },
   { value: 'America/Chicago', label: 'Central time' },
@@ -56,7 +65,6 @@ let bookingMeta: BookingMeta = {
 let branding: PublicPortalBranding | null = token === 'demo' ? sampleBrand : null;
 let availability: Availability = { kind: 'unavailable' };
 let booked: { slot: Slot; calendarLink?: string | null; meetingLink?: string | null } | null = null;
-let errorMsg: string | null = null;
 let calendarConfirmed = false;
 let unconfirmed = false;
 let slotChanged = false;

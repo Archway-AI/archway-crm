@@ -73,3 +73,58 @@ test('parseCsvRecords handles quoted commas, dollar parsing, and header aliases'
     arr_cents: 45_000_000,
   });
 });
+
+test('parseCsvRecords places non-standard columns into custom_fields for standard objects while keeping custom/raw objects flat', () => {
+  const companyCsv = [
+    'Company Name,Domain,Industry,HQ City,Account Tier,custom_fields',
+    'Nordic Grid,nordicgrid.eu,Energy,Stockholm,Enterprise,"{""source_tag"":""csv_2026""}"',
+  ].join('\n');
+  const companies = parseCsvRecords(companyCsv, 'company');
+  assert.deepEqual(companies.rows[0], {
+    name: 'Nordic Grid',
+    domain_norm: 'nordicgrid.eu',
+    industry: 'Energy',
+    custom_fields: {
+      hq_city: 'Stockholm',
+      account_tier: 'Enterprise',
+      source_tag: 'csv_2026',
+    },
+  });
+
+  const personCsv = [
+    'First Name,Last Name,Email,Phone,LinkedIn URL,Region',
+    'Astrid,Lind,astrid@nordicgrid.eu,+46 70 123 4567,https://linkedin.com/in/astrid,EMEA',
+  ].join('\n');
+  const people = parseCsvRecords(personCsv, 'person', { Region: 'custom_fields.sales_region' });
+  assert.deepEqual(people.rows[0], {
+    first_name: 'Astrid',
+    last_name: 'Lind',
+    primary_email_norm: 'astrid@nordicgrid.eu',
+    custom_fields: {
+      phone: '+46 70 123 4567',
+      linkedin_url: 'https://linkedin.com/in/astrid',
+      sales_region: 'EMEA',
+    },
+  });
+
+  const dealCsv = [
+    'Deal Name,Stage,Amount,Deal Source,Renewal Quarter',
+    'Nordic Annual,proposal,95000,Outbound,2027-Q1',
+  ].join('\n');
+  const deals = parseCsvRecords(dealCsv, 'deal');
+  assert.deepEqual(deals.rows[0], {
+    title: 'Nordic Annual',
+    stage_slug: 'proposal',
+    amount_cents: 9_500_000,
+    custom_fields: {
+      deal_source: 'Outbound',
+      renewal_quarter: '2027-Q1',
+    },
+  });
+
+  // Non-standard / raw_import objects preserve top-level columns unchanged
+  const raw = parseCsvRecords('Name,HQ City\nNordic Grid,Stockholm', 'raw_import');
+  assert.deepEqual(raw.rows[0], { name: 'Nordic Grid', hq_city: 'Stockholm' });
+  const customObj = parseCsvRecords('Contract Code,Tier\nC-100,Enterprise', 'wholesale_contract');
+  assert.deepEqual(customObj.rows[0], { contract_code: 'C-100', tier: 'Enterprise' });
+});

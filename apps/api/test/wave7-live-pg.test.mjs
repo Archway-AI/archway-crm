@@ -375,6 +375,57 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
     assert.equal(forecastRes.forecast.totals.quota_cents, 10_000_000);
     assert.ok(forecastRes.forecast.totals.commit_cents >= 5_000_000);
 
+    // Forecast ?pipeline=<slug> filters crm_deals to that pipeline and rejects invalid slugs
+    const secondDeal = await app
+      .fetch(
+        new Request('http://local/v1/objects/deal/records', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify({
+            title: 'Partner Channel Deal',
+            company_id: comp.record.id,
+            pipeline_slug: 'partner_channel',
+            stage_slug: 'proposal',
+            amount_cents: 2_500_000,
+            currency: 'USD',
+            probability_bps: 8000,
+            owner_id: 'rep_elena',
+          }),
+        }),
+      )
+      .then((r) => r.json());
+    assert.equal(secondDeal.ok, true);
+
+    const allPipelinesForecast = await app
+      .fetch(new Request(`http://local/v1/forecast?quarter=${currentQuarter}&currency=USD`, { headers: authHeaders(ORG_A) }))
+      .then((r) => r.json());
+    const wholesaleOnlyForecast = await app
+      .fetch(
+        new Request(`http://local/v1/forecast?quarter=${currentQuarter}&currency=USD&pipeline=wholesale`, {
+          headers: authHeaders(ORG_A),
+        }),
+      )
+      .then((r) => r.json());
+    const partnerOnlyForecast = await app
+      .fetch(
+        new Request(`http://local/v1/forecast?quarter=${currentQuarter}&currency=USD&pipeline=partner_channel`, {
+          headers: authHeaders(ORG_A),
+        }),
+      )
+      .then((r) => r.json());
+    assert.equal(wholesaleOnlyForecast.forecast.pipeline_slug, 'wholesale');
+    assert.equal(partnerOnlyForecast.forecast.pipeline_slug, 'partner_channel');
+    assert.equal(wholesaleOnlyForecast.forecast.totals.commit_cents, 5_000_000);
+    assert.equal(partnerOnlyForecast.forecast.totals.commit_cents, 2_500_000);
+    assert.equal(allPipelinesForecast.forecast.totals.commit_cents, 7_500_000);
+
+    const invalidPipelineForecast = await app.fetch(
+      new Request(`http://local/v1/forecast?quarter=${currentQuarter}&pipeline=BAD!!PIPELINE`, {
+        headers: authHeaders(ORG_A),
+      }),
+    );
+    assert.ok(invalidPipelineForecast.status === 400 || invalidPipelineForecast.status === 422);
+
     const attrRes = await app
       .fetch(new Request('http://local/v1/analytics/attribution', { headers: authHeaders(ORG_A) }))
       .then((r) => r.json());

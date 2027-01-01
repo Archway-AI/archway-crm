@@ -496,6 +496,249 @@ describe('PR-1 Security Hardening Live Postgres 18 Suite (MCP RBAC, Search Visib
     const briefAlice = await mcpCall('crm_get_meeting_brief', { object: 'deal', id: dealAlice.id }, aliceHdr);
     assert.equal(briefAlice.json.result.isError, undefined);
     assert.equal(briefAlice.json.result.structuredContent.recordId, dealAlice.id);
+
+    // 14. Composite @ref.<hidden_field> smuggling is blocked on BOTH MCP and REST POST /v1/composite
+    const leakOps = {
+      operations: [
+        {
+          refId: 'deal_1',
+          op: 'update',
+          object: 'deal',
+          recordId: dealAlice.id,
+          data: { title: 'Alice Owned Deal Ping' },
+        },
+        {
+          refId: 'smuggle_co',
+          op: 'create',
+          object: 'company',
+          data: { name: '@deal_1.amount_cents' },
+        },
+      ],
+    };
+    const mcpLeakAttempt = await mcpCall('crm_composite', leakOps, aliceHdr);
+    assert.equal(mcpLeakAttempt.json.result.isError, true);
+    assert.equal(JSON.parse(mcpLeakAttempt.json.result.content[0].text).code, 'RBAC_FIELD_FORBIDDEN');
+
+    const restLeakAttempt = await apiJson('/v1/composite', {
+      method: 'POST',
+      headers: aliceHdr,
+      body: JSON.stringify(leakOps),
+    });
+    assert.equal(restLeakAttempt.status, 403);
+    assert.equal(restLeakAttempt.json.error.code, 'RBAC_FIELD_FORBIDDEN');
+
+    // Nested hidden custom field cannot be smuggled via @ref.custom_fields either (intermediate result is masked)
+    const nestedSecretDeal = (
+      await apiJson('/v1/objects/deal/records', {
+        method: 'POST',
+        headers: authHeaders('admin_alice', 'admin'),
+        body: JSON.stringify({
+          title: 'Nested Secret Deal',
+          pipeline_slug: 'wholesale',
+          stage_slug: 'inbound_application',
+          amount_cents: 120_000,
+          owner_id: 'rep_cf_hide',
+          custom_fields: { secret_margin: '42pct', public_tier: 'gold' },
+        }),
+      })
+    ).json.record;
+    const nestedPolRes = await apiJson('/v1/rbac/policies', {
+      method: 'POST',
+      headers: authHeaders('admin_alice', 'admin'),
+      body: JSON.stringify({
+        slug: 'hide_nested_margin',
+        name: 'Hide Nested Margin',
+        base_role: 'rep',
+        assigned_actor_ids_json: ['rep_cf_hide'],
+        rules_json: {
+          deal: {
+            object_access: { read: true, create: true, update: true, delete: false },
+            hidden_fields: ['secret_margin'],
+            readonly_fields: [],
+            row_scope: 'owned',
+          },
+          company: {
+            object_access: { read: true, create: true, update: true, delete: false },
+            hidden_fields: [],
+            readonly_fields: [],
+            row_scope: 'owned',
+          },
+        },
+      }),
+    });
+    assert.equal(nestedPolRes.status, 201);
+    const cfCopyComposite = await apiJson('/v1/composite', {
+      method: 'POST',
+      headers: authHeaders('rep_cf_hide', 'rep'),
+      body: JSON.stringify({
+        operations: [
+          {
+            refId: 'd_cf',
+            op: 'update',
+            object: 'deal',
+            recordId: nestedSecretDeal.id,
+            data: { title: 'Nested Secret Deal Touched' },
+          },
+          {
+            refId: 'co_cf',
+            op: 'create',
+            object: 'company',
+            data: { name: 'Copied CF Co', custom_fields: '@d_cf.custom_fields' },
+          },
+        ],
+      }),
+    });
+    assert.equal(cfCopyComposite.status, 201, JSON.stringify(cfCopyComposite.json));
+    const copiedCoAdmin = (
+      await apiJson(`/v1/objects/company/records/${cfCopyComposite.json.results.co_cf.id}`, { headers: authHeaders() })
+    ).json.record;
+    assert.equal(copiedCoAdmin.custom_fields.public_tier, 'gold');
+    assert.equal('secret_margin' in copiedCoAdmin.custom_fields, false);
+
+    // 15. REST POST /v1/composite enforces row_scope, readonly_fields, and response masking identically to MCP
+    const restCompositeBobCo = await apiJson('/v1/composite', {
+      method: 'POST',
+      headers: aliceHdr,
+      body: JSON.stringify({
+        operations: [
+          {
+            refId: 'hijack_rest_co',
+            op: 'upsert',
+            object: 'company',
+            uniqueField: 'domain_norm',
+            data: { name: 'REST Composite Hijack', domain_norm: 'bobtea.example' },
+          },
+        ],
+      }),
+    });
+    assert.equal(restCompositeBobCo.status, 403);
+    assert.equal(restCompositeBobCo.json.error.code, 'RBAC_ROW_FORBIDDEN');
+
+    const restCompositeReadonly = await apiJson('/v1/composite', {
+      method: 'POST',
+      headers: aliceHdr,
+      body: JSON.stringify({
+        operations: [
+          {
+            refId: 'ro_deal',
+            op: 'update',
+            object: 'deal',
+            recordId: dealAlice.id,
+            data: { probability_bps: 9900 },
+          },
+        ],
+      }),
+    });
+    assert.equal(restCompositeReadonly.status, 403);
+    assert.equal(restCompositeReadonly.json.error.code, 'RBAC_FIELD_FORBIDDEN');
+
+    const restCompositeOwnOk = await apiJson('/v1/composite', {
+      method: 'POST',
+      headers: aliceHdr,
+      body: JSON.stringify({
+        operations: [
+          {
+            refId: 'own_rest_co',
+            op: 'upsert',
+            object: 'company',
+            uniqueField: 'domain_norm',
+            data: { name: 'Alice Coffee Co REST Composite', domain_norm: 'alicecoffee.example' },
+          },
+        ],
+      }),
+    });
+    assert.equal(restCompositeOwnOk.status, 201);
+    assert.equal('arr_cents' in restCompositeOwnOk.json.results.own_rest_co, false);
+
+    // 16. REST POST /v1/clipper/upsert enforces row_scope, object_access, readonly_fields, and response masking identically to MCP
+    const restClipBobCo = await apiJson('/v1/clipper/upsert', {
+      method: 'POST',
+      headers: aliceHdr,
+      body: JSON.stringify({
+        source_url: 'https://bobtea.example/about',
+        company: { name: 'REST Clipped Bob Tea', domain: 'bobtea.example' },
+      }),
+    });
+    assert.equal(restClipBobCo.status, 403);
+    assert.equal(restClipBobCo.json.error.code, 'RBAC_ROW_FORBIDDEN');
+
+    const restClipBobPerson = await apiJson('/v1/clipper/upsert', {
+      method: 'POST',
+      headers: aliceHdr,
+      body: JSON.stringify({
+        source_url: 'https://bobtea.example/team',
+        person: { full_name: 'REST Clipped Bob', email: 'bob@bobtea.example', title: 'Intruder' },
+      }),
+    });
+    assert.equal(restClipBobPerson.status, 403);
+    assert.equal(restClipBobPerson.json.error.code, 'RBAC_ROW_FORBIDDEN');
+
+    const restClipAliceCo = await apiJson('/v1/clipper/upsert', {
+      method: 'POST',
+      headers: aliceHdr,
+      body: JSON.stringify({
+        source_url: 'https://alicecoffee.example/about',
+        company: { name: 'Alice Coffee Co', domain: 'alicecoffee.example' },
+      }),
+    });
+    assert.equal(restClipAliceCo.status, 201);
+    assert.equal(restClipAliceCo.json.company.id, co1.id);
+    assert.equal('arr_cents' in restClipAliceCo.json.company, false);
+
+    // 17. Standard-object PATCH merges custom_fields cleanly so editing field A never collides with readonly sibling field B
+    const siblingPerson = (
+      await apiJson('/v1/objects/person/records', {
+        method: 'POST',
+        headers: authHeaders('admin_alice', 'admin'),
+        body: JSON.stringify({
+          first_name: 'Sibling',
+          last_name: 'Tester',
+          primary_email_norm: 'sibling@alicecoffee.example',
+          owner_id: 'rep_sibling_ro',
+          custom_fields: {
+            secret_readonly: 'keep_untouched',
+            origin_bucket: 'referral',
+            origin_captured_at: '2026-02-01T00:00:00.000Z',
+            phone: '+1-555-0100',
+            tier: 'silver',
+          },
+        }),
+      })
+    ).json.record;
+    const siblingPol = await apiJson('/v1/rbac/policies', {
+      method: 'POST',
+      headers: authHeaders('admin_alice', 'admin'),
+      body: JSON.stringify({
+        slug: 'sibling_ro_policy',
+        name: 'Sibling Readonly Policy',
+        base_role: 'rep',
+        assigned_actor_ids_json: ['rep_sibling_ro'],
+        rules_json: {
+          person: {
+            object_access: { read: true, create: true, update: true, delete: false },
+            hidden_fields: [],
+            readonly_fields: ['secret_readonly', 'origin_bucket'],
+            row_scope: 'owned',
+          },
+        },
+      }),
+    });
+    assert.equal(siblingPol.status, 201);
+
+    const siblingPatchOk = await apiJson(`/v1/objects/person/records/${siblingPerson.id}`, {
+      method: 'PATCH',
+      headers: authHeaders('rep_sibling_ro', 'rep'),
+      body: JSON.stringify({ custom_fields: { phone: '+1-555-0199' } }),
+    });
+    assert.equal(siblingPatchOk.status, 200, JSON.stringify(siblingPatchOk.json));
+    const siblingReadBack = (
+      await apiJson(`/v1/objects/person/records/${siblingPerson.id}`, { headers: authHeaders() })
+    ).json.record;
+    assert.equal(siblingReadBack.custom_fields.phone, '+1-555-0199');
+    assert.equal(siblingReadBack.custom_fields.secret_readonly, 'keep_untouched');
+    assert.equal(siblingReadBack.custom_fields.tier, 'silver');
+    assert.equal(siblingReadBack.custom_fields.origin_bucket, 'referral');
+    assert.equal(siblingReadBack.custom_fields.origin_captured_at, '2026-02-01T00:00:00.000Z');
   });
 
   it('enforces activity private visibility_level and company/person/deal visibility_scope in hybridSearch', async () => {

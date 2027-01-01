@@ -360,11 +360,17 @@ function safeDecodeUriComponent(raw: string): string {
   }
 }
 
-function canonicalizeAwsUri(pathname: string): string {
+function canonicalizeAwsUri(pathname: string, service: string): string {
   if (!pathname || pathname === '/') return '/';
+  // Per AWS SigV4 specification, Amazon S3 single-encodes URI path segments,
+  // whereas all other AWS services (SES v2, IAM, SQS, etc.) double-encode them.
+  const doubleEncode = service.trim().toLowerCase() !== 's3';
   return pathname
     .split('/')
-    .map((segment) => awsUriEncode(safeDecodeUriComponent(segment), true))
+    .map((segment) => {
+      const encodedOnce = awsUriEncode(safeDecodeUriComponent(segment), true);
+      return doubleEncode ? awsUriEncode(encodedOnce, true) : encodedOnce;
+    })
     .join('/');
 }
 
@@ -420,7 +426,7 @@ export function signAwsSigV4(input: AwsSigV4Input): AwsSigV4SignedRequest {
   const sortedHeaderKeys = [...headerMap.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const canonicalHeaders = sortedHeaderKeys.map((k) => `${k}:${headerMap.get(k)}\n`).join('');
   const signedHeaders = sortedHeaderKeys.join(';');
-  const canonicalUri = canonicalizeAwsUri(parsed.pathname);
+  const canonicalUri = canonicalizeAwsUri(parsed.pathname, input.service);
   const canonicalQuery = canonicalizeAwsQuery(parsed.search);
 
   const canonicalRequest = [
