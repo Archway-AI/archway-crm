@@ -5,7 +5,7 @@ Configure Google Cloud Console and Microsoft Entra ID OAuth 2.0 apps so operator
 ## Prerequisites
 
 - **Public HTTPS origins for hosted deployments.** Set `CRM_PUBLIC_BASE_URL`, `CRM_APP_URL`, and `CRM_PORTALS_URL` to your public HTTPS origins before starting `crm-api` and `crm-worker`.
-- **Sealed vault master key.** Set `CRM_VAULT_MASTER_KEY` to a random secret of at least 16 characters (use 32-byte hex from `openssl rand -hex 32` in production) on both `crm-api` and `crm-worker`. Archway CRM derives an AES-256-GCM key via HKDF-SHA256 to seal PKCE verifiers and OAuth token bundles in `crm_oauth_sealed_bindings`.
+- **Sealed vault master key.** Set `CRM_VAULT_MASTER_KEY` to a random secret of at least 16 characters (use 32-byte hex from `openssl rand -hex 32` in production) on both `crm-api` and `crm-worker`. Archway CRM derives an AES-256-GCM key via HKDF-SHA256 to seal PKCE verifiers in `crm_oauth_states` and OAuth token bundles in `crm_oauth_sealed_bindings`.
 - **Human operator account.** Only non-read-only human operators can initiate OAuth connections (`POST /v1/oauth/:provider/start`) or revoke bindings (`POST /v1/oauth/bindings/revoke`). Agent principals receive `403 FORBIDDEN`.
 - **Provider console access.** Access to Google Cloud Console (for Gmail and Google Calendar) or Microsoft Entra admin center (for Microsoft 365 Graph Mail and Calendar).
 
@@ -119,7 +119,7 @@ Set these variables for both `crm-api` and `crm-worker`:
 
 ## 4. Apply environment variables and restart services
 
-`deploy/docker-compose.prod.yml` forwards `CRM_VAULT_MASTER_KEY`, `CRM_PUBLIC_BASE_URL`, `CRM_APP_URL`, `CRM_PORTALS_URL`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `MICROSOFT_OAUTH_CLIENT_ID`, and `MICROSOFT_OAUTH_CLIENT_SECRET` to both `crm-api` and `crm-worker`.
+`deploy/docker-compose.prod.yml` forwards `CRM_PUBLIC_BASE_URL`, `CRM_APP_URL`, and `CRM_PORTALS_URL` to `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`, and forwards `CRM_VAULT_MASTER_KEY`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `MICROSOFT_OAUTH_CLIENT_ID`, and `MICROSOFT_OAUTH_CLIENT_SECRET` to both `crm-api` and `crm-worker`.
 
 Add your values to `deploy/.env` (mode `0600`):
 
@@ -140,10 +140,10 @@ MICROSOFT_OAUTH_CLIENT_SECRET=replace-with-entra-client-secret-value
 
 If you need `MICROSOFT_OAUTH_TENANT_ID`, `GOOGLE_OAUTH_REDIRECT_URI`, or `MICROSOFT_OAUTH_REDIRECT_URI` on Docker Compose, forward those variables in the `environment` blocks of both `crm-api` and `crm-worker` in `deploy/docker-compose.prod.yml` (or a Compose override file).
 
-Recreate both `crm-api` and `crm-worker` so both processes share the same OAuth client credentials and `CRM_VAULT_MASTER_KEY`:
+Recreate all four services (`crm-api`, `crm-worker`, `crm-app`, and `crm-portals`) after changing hosted public URLs or OAuth credentials in `deploy/.env` so `crm-api` and `crm-worker` share the same OAuth client credentials and `CRM_VAULT_MASTER_KEY`, and so Next.js (`crm-app`) and Astro (`crm-portals`) also pick up updated `CRM_PUBLIC_BASE_URL`, `CRM_APP_URL`, and `CRM_PORTALS_URL`:
 
 ```sh
-docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml up -d crm-api crm-worker
+docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml up -d crm-api crm-worker crm-app crm-portals
 ```
 
 Confirm both providers report `"configured": true` and show your expected redirect URIs:
@@ -158,8 +158,8 @@ curl -fsS https://api.crm.example.com/v1/integrations/status \
 
 ### Connect from the operator UI
 
-1. Sign in to Archway CRM as a human operator and open `/governance?section=mailboxes` (also linked from **Connect a mailbox** in `/inbox` and under **Governance**, **Mail and calendar**).
-2. Under **Connect**, select **Connect** next to **Google** or **Microsoft**.
+1. Sign in to Archway CRM as a human operator and open `/governance?section=mailboxes` (**Governance**, **Mail and services**, **Mail and calendar**). You can also open it from **Connect a mailbox** in `/inbox`.
+2. Under **Connect**, select **Connect** next to **Google Workspace** or **Microsoft 365**.
 3. Enter your work email address (sent as `login_hint`) and select **Continue at Google** or **Continue at Microsoft**.
 4. Approve the requested scopes on the provider consent screen. The provider redirects to `/v1/oauth/google/callback` or `/v1/oauth/microsoft/callback`, which exchanges the authorization code with PKCE, seals the token bundle in `crm_oauth_sealed_bindings`, provisions the mailbox and calendar rows, and redirects back to `/governance?connected=<provider>&account=<email>`.
 
@@ -182,7 +182,7 @@ curl -fsS -X POST https://api.crm.example.com/v1/oauth/google/start \
 
 1. On `/governance?section=mailboxes`, select **Check sync** (or **Sync**) next to your connected mailbox. Verify the status stays active with no check error.
 2. Open `/inbox`. Confirm synced threads appear, select a thread, choose the connected mailbox, and send a reply to a controlled test address. Verify the response reports `delivery_status: "provider_accepted"` (`simulated: false`) and the message appears in your provider Sent folder.
-3. Create or open a booking portal link (`/book/[token]`) assigned to the connected host. Confirm `availability_status` returns `"verified"` and real busy slots from Google Calendar or Microsoft 365 are excluded.
+3. Create or open a booking portal link (`/book/[token]`) assigned to the connected host. Confirm the page renders the HTML confirmation (`Times confirmed by ... calendar.`) and excludes real busy slots from Google Calendar or Microsoft 365. To verify the API payload directly, call `GET /v1/public/bookings/:token/slots` or `POST /v1/public/bookings/:token` and confirm the JSON response includes `availability_status: "verified"`.
 4. To disconnect an account cleanly, select **Disconnect** on `/governance?section=mailboxes` (or call `POST /v1/oauth/bindings/revoke`). Archway CRM attempts provider token revocation, wipes the sealed ciphertext, pauses the mailbox and calendar, and fails closed on future booking availability checks until reconnected.
 
 ## 6. Monitor sync health and troubleshoot

@@ -60,10 +60,10 @@ CRM_SLACK_SIGNING_SECRET=replace-with-your-app-signing-secret
 # CRM_SLACK_WEBHOOK_URL=https://hooks.slack.com/services/T000/B000/XXXX
 ```
 
-Recreate both `crm-api` and `crm-worker` so both containers load the new environment:
+Recreate all four services (`crm-api`, `crm-worker`, `crm-app`, and `crm-portals`) after changing hosted public URLs (`CRM_PUBLIC_BASE_URL`, `CRM_APP_URL`, and `CRM_PORTALS_URL`) or Slack variables in `deploy/.env` so `crm-api` and `crm-worker` load the Slack credentials and Next.js (`crm-app`) and Astro (`crm-portals`) also pick up the updated hosted URLs:
 
 ```sh
-docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml up -d crm-api crm-worker
+docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml up -d crm-api crm-worker crm-app crm-portals
 ```
 
 For multi-org hosts that need separate Slack apps per organization, define additional environment variables starting with `CRM_SLACK_` (for example `CRM_SLACK_ACME_SIGNING_SECRET`) and pass them into both `crm-api` and `crm-worker`. `resolveSlackSecretRef` accepts only `env:CRM_SLACK_*` references.
