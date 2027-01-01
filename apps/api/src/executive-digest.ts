@@ -1,3 +1,4 @@
+import { formatCanonicalMoney } from '@archwayai/crm-contracts';
 import { percent, rateBps, roundedPercent } from './report-rates.js';
 import type { GtmDreamingProposal, ThreadingGapsReport } from './gtm-dreaming.js';
 import type { OriginBucketAnalyticsReport } from './gtm-router.js';
@@ -23,6 +24,8 @@ export interface ExecutiveDigestOutput extends RenewalSourceStatus {
     open_pipeline_cents: number | null;
     weighted_pipeline_cents: number | null;
     closed_won_cents: number | null;
+    closed_won_currency: string | null;
+    lifetime_closed_won_cents: number | null;
     commit_cents: number;
     win_rate_bps: number | null;
     quote_acceptance_bps: number | null;
@@ -77,14 +80,17 @@ function revenueCents(measure: unknown, forecast: unknown): number | null {
   return measure === null ? null : Number(measure ?? forecast ?? 0);
 }
 
-function formatAmount(cents: number | null, currency: string | null): string {
+function formatAmount(
+  cents: number | null,
+  currency: string | null,
+  opts: { includeCode?: boolean } = {},
+): string {
   if (cents === null || !Number.isFinite(cents)) return 'Unavailable';
   if (!currency) return (cents / 100).toLocaleString('en-US') + ' · Currency unavailable';
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency,
-    maximumFractionDigits: 0,
-  }).format(cents / 100);
+  return formatCanonicalMoney(cents, currency, {
+    trimTrailingZeroDecimals: true,
+    ...(opts.includeCode ? { includeCode: true } : {}),
+  });
 }
 
 export function buildExecutivePipelineDigest(input: {
@@ -102,15 +108,65 @@ export function buildExecutivePipelineDigest(input: {
   dreamingProposal?: GtmDreamingProposal | null;
   nowIso?: string;
 }): ExecutiveDigestOutput {
-  const currency = input.currency && /^[A-Z]{3}$/.test(input.currency) ? input.currency : null;
-  const generatedAt = input.nowIso ?? new Date().toISOString();
+  const explicitCurrency =
+    input.currency && /^[A-Z]{3}$/.test(input.currency.trim().toUpperCase())
+      ? input.currency.trim().toUpperCase()
+      : null;
+  const forecastCurrency =
+    typeof input.forecast?.currency === 'string' && /^[A-Z]{3}$/.test(input.forecast.currency.trim().toUpperCase())
+      ? input.forecast.currency.trim().toUpperCase()
+      : null;
+  const forecastMissingFx = Array.isArray(input.forecast?.missing_fx_pairs)
+    ? (input.forecast!.missing_fx_pairs as unknown[]).map(String).filter(Boolean)
+    : [];
   const m = input.measures ?? {};
+  const measureClosedWonCurrency =
+    typeof m.closed_won_currency === 'string' && /^[A-Z]{3}$/.test(m.closed_won_currency.trim().toUpperCase())
+      ? m.closed_won_currency.trim().toUpperCase()
+      : null;
+  const measureOpenPipelineCurrency =
+    typeof m.open_pipeline_currency === 'string' && /^[A-Z]{3}$/.test(m.open_pipeline_currency.trim().toUpperCase())
+      ? m.open_pipeline_currency.trim().toUpperCase()
+      : null;
+  const measureCurrencies = new Set([measureClosedWonCurrency, measureOpenPipelineCurrency].filter((c): c is string => c !== null));
+  const singleMeasureCurrency = measureCurrencies.size === 1 ? [...measureCurrencies][0]! : null;
+  const currency = explicitCurrency ?? (forecastMissingFx.length === 0 ? forecastCurrency : singleMeasureCurrency);
+  const generatedAt = input.nowIso ?? new Date().toISOString();
   const fcTotals = ((input.forecast?.totals ?? {}) as Record<string, unknown>) ?? {};
   const f = input.funnel ?? {};
 
   const openPipelineCents = revenueCents(m.open_pipeline_cents, fcTotals.pipeline_cents);
   const weightedPipelineCents = revenueCents(m.weighted_pipeline_cents, fcTotals.weighted_pipeline_cents);
-  const closedWonCents = revenueCents(m.closed_won_revenue_cents, fcTotals.closed_won_cents);
+  const hasForecastClosedWon =
+    input.forecast != null &&
+    fcTotals.closed_won_cents !== undefined &&
+    fcTotals.closed_won_cents !== null &&
+    Number.isFinite(Number(fcTotals.closed_won_cents));
+  const forecastHasQuarterScope =
+    hasForecastClosedWon &&
+    (typeof input.forecast?.fiscal_quarter === 'string' || typeof input.forecast?.currency === 'string');
+  const hasMatchingMeasureClosedWon =
+    typeof m.closed_won_revenue_cents === 'number' &&
+    Number.isFinite(m.closed_won_revenue_cents) &&
+    currency !== null &&
+    measureClosedWonCurrency === currency;
+  const closedWonCents: number | null =
+    forecastMissingFx.length > 0
+      ? hasMatchingMeasureClosedWon
+        ? (m.closed_won_revenue_cents as number)
+        : null
+      : m.closed_won_revenue_cents === null && !forecastHasQuarterScope
+        ? null
+        : hasForecastClosedWon
+          ? Number(fcTotals.closed_won_cents)
+          : revenueCents(m.closed_won_revenue_cents, fcTotals.closed_won_cents);
+  const closedWonCurrency = closedWonCents === null ? null : currency;
+  const lifetimeClosedWonCents: number | null =
+    typeof m.lifetime_closed_won_revenue_cents === 'number' && Number.isFinite(m.lifetime_closed_won_revenue_cents)
+      ? m.lifetime_closed_won_revenue_cents
+      : typeof m.closed_won_revenue_cents === 'number' && Number.isFinite(m.closed_won_revenue_cents)
+        ? m.closed_won_revenue_cents
+        : null;
   const commitCents = Number(fcTotals.commit_cents ?? 0);
   const winRateBps = rateBps(m.win_rate_bps);
   const quoteAcceptanceBps = rateBps(m.quote_acceptance_rate_bps);
@@ -260,7 +316,7 @@ export function buildExecutivePipelineDigest(input: {
     recommendedActions.push('Keep pipeline stages current, review open /today decisions, and publish a web lead form to accelerate inbound.');
   }
 
-  const headline = `${input.quarter} GTM Review: ${formatAmount(closedWonCents, currency)} Closed Won · ${formatAmount(weightedPipelineCents, currency)} Weighted Pipeline · ${winRateBps == null ? 'Unavailable' : (winRateBps / 100).toFixed(1) + '%'} Win Rate`;
+  const headline = `${input.quarter} GTM Review: ${formatAmount(closedWonCents, closedWonCurrency, { includeCode: true })} Closed Won · ${formatAmount(weightedPipelineCents, currency)} Weighted Pipeline · ${winRateBps == null ? 'Unavailable' : (winRateBps / 100).toFixed(1) + '%'} Win Rate`;
 
   const lines: string[] = [
     `# Executive GTM Pipeline Digest (${input.quarter})`,
@@ -268,7 +324,7 @@ export function buildExecutivePipelineDigest(input: {
     `**${headline}**`,
     '',
     '## Pipeline & Revenue KPIs',
-    `- **Closed Won:** ${formatAmount(closedWonCents, currency)} (${winRateBps == null ? 'Unavailable' : (winRateBps / 100).toFixed(1) + '%'} win rate)`,
+    `- **Closed Won (${input.quarter}):** ${formatAmount(closedWonCents, closedWonCurrency, { includeCode: true })} (${winRateBps == null ? 'Unavailable' : (winRateBps / 100).toFixed(1) + '%'} win rate)`,
     `- **Open / Weighted Pipeline:** ${formatAmount(openPipelineCents, currency)} open · ${formatAmount(weightedPipelineCents, currency)} weighted · ${formatAmount(commitCents, currency)} commit`,
     `- **Quote Acceptance:** ${quoteAcceptanceBps == null ? 'Unavailable' : (quoteAcceptanceBps / 100).toFixed(1) + '%'}`,
     `- **Recurring Revenue & Renewals:** ${formatAmount(activeArrCents, activeArrCurrency)} ARR (${formatAmount(impliedMrrCents, impliedMrrCurrency)}/mo MRR) · ${renewalSummary}`,
@@ -315,6 +371,8 @@ export function buildExecutivePipelineDigest(input: {
       open_pipeline_cents: openPipelineCents,
       weighted_pipeline_cents: weightedPipelineCents,
       closed_won_cents: closedWonCents,
+      closed_won_currency: closedWonCurrency,
+      lifetime_closed_won_cents: lifetimeClosedWonCents,
       commit_cents: commitCents,
       win_rate_bps: winRateBps,
       quote_acceptance_bps: quoteAcceptanceBps,

@@ -29,6 +29,7 @@ import { CrmDomainError, type ActorContext, type CrmRepository } from './reposit
 import {
   extractPersonEmailIdentities,
   findSuppressedEmailsTx,
+  recordEmailSuppressionsTx,
   suppressAllPersonEmailsTx,
   syncContactEmailIdentitiesTx,
   type ContactEmailIdentitySyncEntry,
@@ -42,6 +43,8 @@ export interface MigrationConflict {
     | 'multiple_external_id_matches'
     | 'multiple_name_matches'
     | 'identity_conflict'
+    | 'consent_conflict'
+    | 'duplicate_deal_conflict'
     | 'invalid_currency'
     | 'currency_conflict'
     | 'CURRENCY_CHANGE_REQUIRES_AMOUNT'
@@ -62,6 +65,10 @@ export interface MigrationConflict {
   incoming_stage?: string;
   incoming_close_date?: string;
   source_row_number?: number;
+  source_row_indices?: number[];
+  competing_values?: Array<Record<string, unknown>>;
+  conflicting_fields?: string[];
+  proposed_resolution?: string;
   company_id?: string | null;
   line?: number;
   message?: string;
@@ -107,6 +114,7 @@ export interface ExecuteIncumbentMigrationResult {
   updated?: { companies: number; people: number; deals: number };
   conflicts: MigrationConflict[];
   suppressed_contacts: number;
+  suppressed_emails?: string[];
   total_deal_amount_by_currency: Record<string, number>;
   won_revenue_by_quarter: Record<string, Record<string, number>>;
   unattributed_won_cents: number;
@@ -1929,6 +1937,61 @@ export class CrmPhase4Repository {
         };
       };
 
+      // Consent-first pre-scan BEFORE duplicate/conflict resolution: collect all withdrawal
+      // evidence across ALL incoming rows so duplicate/identity conflicts never drop opt-outs.
+      const batchWithdrawnEmails = new Set<string>();
+      const batchWithdrawnExtIds = new Set<string>();
+      const batchNonWithdrawnEmails = new Set<string>();
+      const batchExtIdsByEmail = new Map<string, Set<string>>();
+      for (const p of bundle.people) {
+        const preIdentities = extractPersonEmailIdentities({
+          primary_email_norm: p.primary_email_norm,
+          emails_json: p.emails_json,
+          custom_fields: p.custom_fields,
+        });
+        const preRefs = mergeObj(p.external_refs, undefined);
+        const preExtId =
+          typeof preRefs[extRefKey] === 'string' && preRefs[extRefKey].trim()
+            ? preRefs[extRefKey].trim()
+            : null;
+        for (const em of preIdentities.allEmails) {
+          if (preExtId) {
+            const set = batchExtIdsByEmail.get(em) ?? new Set<string>();
+            set.add(preExtId);
+            batchExtIdsByEmail.set(em, set);
+          }
+          if (p.consent_state === 'withdrawn') {
+            batchWithdrawnEmails.add(em);
+          } else if (p.consent_state === 'granted' || p.consent_not_opted_out === true) {
+            batchNonWithdrawnEmails.add(em);
+          }
+        }
+        if (p.consent_state === 'withdrawn' && preExtId) {
+          batchWithdrawnExtIds.add(preExtId);
+        }
+      }
+
+      const batchConflictWithdrawnEmails = new Set<string>();
+      for (const email of [...batchWithdrawnEmails].sort()) {
+        if (batchNonWithdrawnEmails.has(email)) {
+          batchConflictWithdrawnEmails.add(email);
+          const extIds = [...(batchExtIdsByEmail.get(email) ?? [])].sort();
+          const msg = `${input.source}: consent conflict for "${email}" — withdrawal wins fail-closed over conflicting non-withdrawn row (CONSENT_WITHDRAWN_CONFLICT)`;
+          conflicts.push({
+            object: 'person',
+            reason: 'consent_conflict',
+            code: 'CONSENT_WITHDRAWN_CONFLICT',
+            incoming_email: email,
+            message: msg,
+            proposed_resolution: `Honor opt-out withdrawal for "${email}" and remove contradictory non-withdrawn rows before re-importing.`,
+            matched_ids: [],
+            existing_external_ids: extIds,
+            action: 'skipped',
+          });
+          warnings.push(msg);
+        }
+      }
+
       const dedupedPeople = new Map<string, PreparedPerson>();
       for (const p of bundle.people) {
         const identities = extractPersonEmailIdentities({
@@ -2010,6 +2073,7 @@ export class CrmPhase4Repository {
       let peopleCreated = 0;
       let peopleUpdated = 0;
       let suppressedContacts = 0;
+      const suppressedEmailsSet = new Set<string>(batchWithdrawnEmails);
 
       if (peopleRows.length > 0) {
         const lookupPersonEmails = [
@@ -2039,6 +2103,30 @@ export class CrmPhase4Repository {
             extraEmails: existingEmail ? [existingEmail] : [],
           }).allEmails;
           return all.some((em) => durablySuppressedEmails.has(em));
+        };
+        const isPersonBatchWithdrawn = (p: PreparedPerson, existingEmail?: string | null): boolean => {
+          if (p.consent_state === 'withdrawn') return true;
+          if (p.ext_id && batchWithdrawnExtIds.has(p.ext_id)) return true;
+          const all = extractPersonEmailIdentities({
+            primary_email_norm: p.primary_email_norm,
+            emails_json: p.emails_json,
+            custom_fields: p.custom_fields,
+            extraEmails: existingEmail ? [existingEmail] : [],
+          }).allEmails;
+          return all.some((em) => batchWithdrawnEmails.has(em));
+        };
+        const recordSkippedWithdrawnPerson = (p: PreparedPerson): void => {
+          if (!isPersonBatchWithdrawn(p)) return;
+          const all = extractPersonEmailIdentities({
+            primary_email_norm: p.primary_email_norm,
+            emails_json: p.emails_json,
+            custom_fields: p.custom_fields,
+          }).allEmails;
+          for (const em of all) {
+            batchWithdrawnEmails.add(em);
+            batchConflictWithdrawnEmails.add(em);
+            suppressedEmailsSet.add(em);
+          }
         };
 
         interface ExistingPersonRow {
@@ -2102,7 +2190,10 @@ export class CrmPhase4Repository {
               ? group.find((g) => g.item.ext_id === existingEmailOwner.ext_id)
               : undefined;
             if (!ownerEntry) {
-              for (const g of group) skippedBatchPersonIndices.add(g.idx);
+              for (const g of group) {
+                skippedBatchPersonIndices.add(g.idx);
+                recordSkippedWithdrawnPerson(g.item);
+              }
               conflicts.push({
                 object: 'person',
                 reason: 'identity_conflict',
@@ -2126,6 +2217,7 @@ export class CrmPhase4Repository {
                 skippedBatchPersonIndices.add(g.idx);
               } else {
                 skippedBatchPersonIndices.add(g.idx);
+                recordSkippedWithdrawnPerson(g.item);
                 conflicts.push({
                   object: 'person',
                   reason: 'existing_has_external_id',
@@ -2168,19 +2260,17 @@ export class CrmPhase4Repository {
           let effectiveConsent: MigrationConsentState = existing.consent_state;
           let nextConsentParam: MigrationConsentState | null = null;
           const durablySuppressed = isPersonEmailDurablySuppressed(mergedP, existing.primary_email_norm);
-          if (existing.consent_state === 'withdrawn' || durablySuppressed) {
+          const batchWithdrawn = isPersonBatchWithdrawn(mergedP, existing.primary_email_norm);
+          if (existing.consent_state === 'withdrawn' || durablySuppressed || batchWithdrawn) {
             effectiveConsent = 'withdrawn';
             if (existing.consent_state !== 'withdrawn') {
               nextConsentParam = 'withdrawn';
             }
-            if (mergedP.consent_state === 'granted') {
+            if ((existing.consent_state === 'withdrawn' || durablySuppressed) && mergedP.consent_state === 'granted') {
               warnings.push(
                 `${input.source}: preserved existing 'withdrawn' consent for ${mergedP.primary_email_norm ?? existing.primary_email_norm ?? existing.id} (re-import cannot downgrade withdrawn consent)`,
               );
             }
-          } else if (mergedP.consent_state === 'withdrawn') {
-            effectiveConsent = 'withdrawn';
-            nextConsentParam = 'withdrawn';
           } else if (mergedP.consent_state === 'granted') {
             effectiveConsent = 'granted';
             nextConsentParam = 'granted';
@@ -2252,6 +2342,7 @@ export class CrmPhase4Repository {
               const existing = extMatches[0]!;
               const collision = findPersonEmailCollision(existing, p.primary_email_norm);
               if (collision) {
+                recordSkippedWithdrawnPerson(p);
                 conflicts.push({
                   object: 'person',
                   reason: 'identity_conflict',
@@ -2276,6 +2367,7 @@ export class CrmPhase4Repository {
             }
             if (extMatches.length > 1) {
               if (!confirmAmbiguous) {
+                recordSkippedWithdrawnPerson(p);
                 conflicts.push({
                   object: 'person',
                   reason: 'multiple_external_id_matches',
@@ -2293,6 +2385,7 @@ export class CrmPhase4Repository {
               const target = extMatches[0]!;
               const collision = findPersonEmailCollision(target, p.primary_email_norm);
               if (collision) {
+                recordSkippedWithdrawnPerson(p);
                 conflicts.push({
                   object: 'person',
                   reason: 'identity_conflict',
@@ -2342,6 +2435,7 @@ export class CrmPhase4Repository {
               if (byEmail) {
                 if (byEmail.ext_id && byEmail.ext_id !== p.ext_id) {
                   // NEVER silently merge ID 2 into ID 1
+                  recordSkippedWithdrawnPerson(p);
                   conflicts.push({
                     object: 'person',
                     reason: 'identity_conflict',
@@ -2359,6 +2453,7 @@ export class CrmPhase4Repository {
                 if (hasAnyExternalId(byEmail.external_refs, byEmail.ext_id)) {
                   const collision = confirmAmbiguous ? findPersonEmailCollision(byEmail, p.primary_email_norm) : null;
                   const action = confirmAmbiguous && !collision ? 'updated_confirmed' : 'skipped';
+                  if (action === 'skipped') recordSkippedWithdrawnPerson(p);
                   conflicts.push({
                     object: 'person',
                     reason: 'identity_conflict',
@@ -2376,6 +2471,7 @@ export class CrmPhase4Repository {
                 }
                 const collision = findPersonEmailCollision(byEmail, p.primary_email_norm);
                 if (collision) {
+                  recordSkippedWithdrawnPerson(p);
                   conflicts.push({
                     object: 'person',
                     reason: 'identity_conflict',
@@ -2394,6 +2490,7 @@ export class CrmPhase4Repository {
                 continue;
               }
               if (claimedEmailTargets.has(p.primary_email_norm)) {
+                recordSkippedWithdrawnPerson(p);
                 conflicts.push({
                   object: 'person',
                   reason: 'identity_conflict',
@@ -2410,9 +2507,9 @@ export class CrmPhase4Repository {
               }
               claimedEmailTargets.set(p.primary_email_norm, `insert:${p.ext_id}`);
               const durablySuppressed = isPersonEmailDurablySuppressed(p);
-              const effectiveConsent: MigrationConsentState = durablySuppressed
-                ? 'withdrawn'
-                : (p.consent_state ?? 'unknown');
+              const batchWithdrawn = isPersonBatchWithdrawn(p);
+              const effectiveConsent: MigrationConsentState =
+                durablySuppressed || batchWithdrawn ? 'withdrawn' : (p.consent_state ?? 'unknown');
               if (durablySuppressed && p.consent_state === 'granted') {
                 warnings.push(
                   `${input.source}: preserved durable email suppression for ${p.primary_email_norm} (re-import cannot clear suppression)`,
@@ -2436,6 +2533,7 @@ export class CrmPhase4Repository {
             const stagedByKey = peopleUpdatesById.get(existing.id);
             if (stagedByKey?.person.ext_id) {
               const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
+              if (action === 'skipped') recordSkippedWithdrawnPerson(p);
               conflicts.push({
                 object: 'person',
                 reason: 'existing_has_external_id',
@@ -2453,6 +2551,7 @@ export class CrmPhase4Repository {
             stagePersonUpdate(existing, p);
           } else {
             if (claimedEmailTargets.has(p.primary_email_norm)) {
+              recordSkippedWithdrawnPerson(p);
               conflicts.push({
                 object: 'person',
                 reason: 'identity_conflict',
@@ -2468,9 +2567,9 @@ export class CrmPhase4Repository {
             }
             claimedEmailTargets.set(p.primary_email_norm, `insert:email:${p.primary_email_norm}`);
             const durablySuppressed = isPersonEmailDurablySuppressed(p);
-            const effectiveConsent: MigrationConsentState = durablySuppressed
-              ? 'withdrawn'
-              : (p.consent_state ?? 'unknown');
+            const batchWithdrawn = isPersonBatchWithdrawn(p);
+            const effectiveConsent: MigrationConsentState =
+              durablySuppressed || batchWithdrawn ? 'withdrawn' : (p.consent_state ?? 'unknown');
             if (durablySuppressed && p.consent_state === 'granted') {
               warnings.push(
                 `${input.source}: preserved durable email suppression for ${p.primary_email_norm} (re-import cannot clear suppression)`,
@@ -2481,11 +2580,41 @@ export class CrmPhase4Repository {
         }
 
         const peopleToUpdate = [...peopleUpdatesById.values()];
+        const countedWithdrawnEmails = new Set<string>();
         for (const x of peopleToUpdate) {
-          if (x.effectiveConsent === 'withdrawn') suppressedContacts += 1;
+          if (x.effectiveConsent === 'withdrawn') {
+            suppressedContacts += 1;
+            const emails = extractPersonEmailIdentities({
+              primary_email_norm: x.person.primary_email_norm ?? x.existing.primary_email_norm,
+              emails_json: x.person.emails_json,
+              custom_fields: x.person.custom_fields,
+              extraEmails: x.existing.primary_email_norm ? [x.existing.primary_email_norm] : [],
+            }).allEmails;
+            for (const em of emails) {
+              suppressedEmailsSet.add(em);
+              countedWithdrawnEmails.add(em);
+            }
+          }
         }
         for (const x of peopleToInsert) {
-          if (x.effectiveConsent === 'withdrawn') suppressedContacts += 1;
+          if (x.effectiveConsent === 'withdrawn') {
+            suppressedContacts += 1;
+            const emails = extractPersonEmailIdentities({
+              primary_email_norm: x.person.primary_email_norm,
+              emails_json: x.person.emails_json,
+              custom_fields: x.person.custom_fields,
+            }).allEmails;
+            for (const em of emails) {
+              suppressedEmailsSet.add(em);
+              countedWithdrawnEmails.add(em);
+            }
+          }
+        }
+        for (const em of batchWithdrawnEmails) {
+          suppressedEmailsSet.add(em);
+          if (!countedWithdrawnEmails.has(em)) {
+            suppressedContacts += 1;
+          }
         }
 
         peopleUpdated = peopleToUpdate.length;
@@ -2894,6 +3023,54 @@ export class CrmPhase4Repository {
               }
             }
           }
+          // Persist address-level conflict suppressions unconditionally so withdrawn addresses
+          // from skipped or consent-conflicting rows can NEVER escape suppression.
+          const conflictSuppressedEmails = [...batchConflictWithdrawnEmails].sort();
+          if (conflictSuppressedEmails.length > 0) {
+            await recordEmailSuppressionsTx(
+              client,
+              ctx.orgId,
+              conflictSuppressedEmails.map((em) => ({
+                email: em,
+                reason: 'unsubscribe',
+                sourcePersonId: personIdByEmail.get(em) ?? existingPersonByEmail.get(em)?.id ?? null,
+                provenance: 'incumbent_migration_conflict_suppression',
+              })),
+            );
+            const forcedWithdrawnRes = await client.query<{ id: string }>(
+              `UPDATE public.crm_people p
+               SET consent_state = 'withdrawn', updated_at = now()
+               WHERE p.archived_at IS NULL
+                 AND p.consent_state <> 'withdrawn'
+                 AND (
+                   p.primary_email_norm = ANY($1::text[])
+                   OR (
+                     jsonb_typeof(p.emails_json) = 'array'
+                     AND EXISTS (
+                       SELECT 1 FROM jsonb_array_elements_text(p.emails_json) AS el(val)
+                       WHERE lower(btrim(el.val)) = ANY($1::text[])
+                     )
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM public.crm_contact_email_identities i
+                     WHERE i.person_id = p.id AND i.email_norm = ANY($1::text[])
+                   )
+                 )
+               RETURNING p.id`,
+              [conflictSuppressedEmails],
+            );
+            const forcedIds = forcedWithdrawnRes.rows.map((r) => r.id);
+            if (forcedIds.length > 0) {
+              await client.query(
+                `UPDATE public.crm_cadence_runs
+                 SET status = 'stopped_consent',
+                     stopped_reason = 'incumbent_migration_conflict_suppression',
+                     updated_at = now()
+                 WHERE person_id = ANY($1::uuid[]) AND status = 'active'`,
+                [forcedIds],
+              );
+            }
+          }
         }
       }
 
@@ -3029,6 +3206,7 @@ export class CrmPhase4Repository {
         });
 
         const dedupedDeals = new Map<string, PreparedDeal>();
+        const keyedDealGroups = new Map<string, PreparedDeal[]>();
         const unkeyedBatchTitleGroups = new Map<string, { title: string; count: number }>();
         for (let rowIdx = 0; rowIdx < bundle.deals.length; rowIdx++) {
           const d = bundle.deals[rowIdx]!;
@@ -3176,12 +3354,12 @@ export class CrmPhase4Repository {
             custom_fields: customFields,
           };
 
-          // Authoritative external IDs deduplicate on ext_id; unkeyed deal rows each keep
-          // a unique source-row key so duplicate deal titles never silently collapse.
+          // Authoritative external IDs group by ext_id for order-independent conflict verification;
+          // unkeyed deal rows each keep a unique source-row key so duplicate deal titles never silently collapse.
           if (extId) {
-            const dedupeKey = `ext:${extId}`;
-            const prev = dedupedDeals.get(dedupeKey);
-            dedupedDeals.set(dedupeKey, prev ? mergeDeal(prev, prepared) : prepared);
+            const list = keyedDealGroups.get(extId) ?? [];
+            list.push(prepared);
+            keyedDealGroups.set(extId, list);
           } else {
             dedupedDeals.set(`row:${rowIdx}`, prepared);
             const titleGroupKey = `${companyId ?? dryCompanyKey ?? ''}::${title.toLowerCase()}`;
@@ -3194,6 +3372,203 @@ export class CrmPhase4Repository {
           }
         }
 
+        // Order-independent reconciliation for duplicate keyed vendor deal rows:
+        // (amount, currency) is ONE indivisible commercial value, and (pipeline, stage, status, close_date, probability)
+        // is ONE coherent lifecycle state. Identical or strictly complementary rows (e.g. one row supplies
+        // an unqualified amount and another supplies the sole currency or association with zero contradicting
+        // values) merge cleanly in any order; ANY contradictory currency, amount, lifecycle state, or title
+        // quarantines the deal with DUPLICATE_DEAL_CONFLICT and emits ZERO bogus deal.
+        const canonicalDealStageKey = (d: PreparedDeal): string =>
+          `${d.stage_slug ?? ''}::${d.status ?? ''}::${d.stage_warning_deferred ? (d.source_stage?.trim().toLowerCase() ?? '') : ''}`;
+
+        const canonicalAmountKeyUnderCurrency = (d: PreparedDeal, agreedCurrency: string | undefined): string => {
+          if (d.raw_amount_text !== null) {
+            const parsed = parseCanonicalMoney({
+              rawAmount: d.raw_amount_text,
+              rawCurrency: agreedCurrency,
+              numberFormat: input.numberFormat,
+              alreadyMinorUnits: d.amount_is_minor_units,
+            });
+            if (parsed.ok && parsed.minorUnits !== undefined) {
+              return `minor:${parsed.minorUnits}`;
+            }
+            return `raw:${d.raw_amount_text.trim()}:${d.amount_is_minor_units ? 'minor' : 'major'}`;
+          }
+          return `minor:${d.amount_cents ?? 'null'}`;
+        };
+
+        for (const [extId, group] of keyedDealGroups.entries()) {
+          if (group.length === 1) {
+            dedupedDeals.set(`ext:${extId}`, group[0]!);
+            continue;
+          }
+
+          const conflictingFields = new Set<string>();
+
+          // 1. Indivisible commercial value (amount, currency):
+          //    - Any two distinct explicit currencies (e.g. USD vs JPY, even if one row omits Amount) -> CONFLICT
+          //    - Any two amount-bearing rows that evaluate to different amounts under the agreed currency -> CONFLICT
+          const currencyRows = group.filter((r) => r.has_currency && r.currency);
+          const explicitCurrencies = new Set(currencyRows.map((r) => r.currency!));
+          const agreedCurrency = explicitCurrencies.size === 1 ? [...explicitCurrencies][0] : undefined;
+          const amountRows = group.filter((r) => r.has_amount);
+          const distinctAmountKeys = new Set(
+            amountRows.map((r) => canonicalAmountKeyUnderCurrency(r, agreedCurrency)),
+          );
+          if (explicitCurrencies.size > 1 || distinctAmountKeys.size > 1) {
+            conflictingFields.add('commercial_value');
+          }
+
+          // 2. Coherent lifecycle state (pipeline, stage, status, close_date, probability_bps)
+          const distinctPipelines = new Set(
+            group.filter((r) => r.has_pipeline && r.pipeline_slug).map((r) => r.pipeline_slug!),
+          );
+          const distinctStages = new Set(group.filter((r) => r.has_stage).map(canonicalDealStageKey));
+          const distinctCloseDates = new Set(
+            group.filter((r) => r.has_close_date && r.close_date).map((r) => r.close_date!),
+          );
+          const distinctProbs = new Set(
+            group.filter((r) => r.has_probability && r.probability_bps !== null).map((r) => r.probability_bps!),
+          );
+          if (
+            distinctPipelines.size > 1 ||
+            distinctStages.size > 1 ||
+            distinctCloseDates.size > 1 ||
+            distinctProbs.size > 1
+          ) {
+            conflictingFields.add('lifecycle_state');
+          }
+
+          // 3. Deal title consistency (excluding blank/placeholder titles)
+          const distinctTitles = [
+            ...new Set(
+              group
+                .map((r) => r.title.trim())
+                .filter((t) => Boolean(t) && t !== 'Untitled Deal'),
+            ),
+          ].sort();
+          if (distinctTitles.length > 1) {
+            conflictingFields.add('title');
+          }
+
+          if (conflictingFields.size > 0) {
+            const sortedConflictingFields = [...conflictingFields].sort();
+            const sourceRowIndices = group.map((r) => r.source_row_index).sort((a, b) => a - b);
+            const competingValues = group
+              .map((r) => ({
+                title: r.title,
+                amount_cents: r.has_amount ? r.amount_cents : null,
+                raw_amount: r.raw_amount_text,
+                currency: r.has_currency ? r.currency : null,
+                pipeline_slug: r.has_pipeline ? r.pipeline_slug : null,
+                stage_slug: r.has_stage ? r.stage_slug : null,
+                status: r.has_stage ? r.status : null,
+                source_stage: r.source_stage ?? null,
+                close_date: r.has_close_date ? r.close_date : null,
+                probability_bps: r.has_probability ? r.probability_bps : null,
+              }))
+              .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+            const incomingTitle = distinctTitles.length > 0 ? distinctTitles.join(' | ') : group[0]!.title;
+            const proposedResolution = `Resolve conflicting duplicate rows for deal Record ID "${extId}" so commercial value (amount, currency) and lifecycle state (pipeline, stage, status, close_date) agree before re-importing.`;
+            const msg = `${input.source}: quarantined duplicate deal Record ID "${extId}" due to contradictory ${sortedConflictingFields.join(', ')} across ${group.length} rows (DUPLICATE_DEAL_CONFLICT)`;
+            conflicts.push({
+              object: 'deal',
+              reason: 'duplicate_deal_conflict',
+              code: 'DUPLICATE_DEAL_CONFLICT',
+              incoming_title: incomingTitle,
+              incoming_external_id: extId,
+              source_row_indices: sourceRowIndices,
+              competing_values: competingValues,
+              conflicting_fields: sortedConflictingFields,
+              proposed_resolution: proposedResolution,
+              message: msg,
+              matched_ids: [],
+              existing_external_ids: [extId],
+              action: 'skipped',
+            });
+            warnings.push(msg);
+            continue;
+          }
+
+          // Compatible (identical or strictly complementary) duplicate rows: merge order-independently
+          const amountSource =
+            amountRows.find((r) => r.raw_amount_text !== null && r.amount_deferred_error === null) ??
+            amountRows.find((r) => r.raw_amount_text !== null) ??
+            amountRows[0];
+          const currencySource = currencyRows[0];
+          const pipelineSource = group.find((r) => r.has_pipeline && r.pipeline_slug);
+          const stageSource = group.find((r) => r.has_stage);
+          const closeDateSource = group.find((r) => r.has_close_date && r.close_date);
+          const probSource = group.find((r) => r.has_probability && r.probability_bps !== null);
+          const allCompanyIds = [
+            ...new Set(
+              group.flatMap((r) => [
+                ...(r.company_id ? [r.company_id] : []),
+                ...r.secondaryCompanyIds,
+              ]),
+            ),
+          ].sort();
+          const allDryCompanyKeys = [
+            ...new Set(group.map((r) => r.dry_company_key).filter((v): v is string => Boolean(v))),
+          ].sort();
+          const allPersonIds = [
+            ...new Set(
+              group.flatMap((r) => [
+                ...(r.person_id ? [r.person_id] : []),
+                ...r.secondaryPersonIds,
+              ]),
+            ),
+          ].sort();
+          const mergedCustomFields: Record<string, unknown> = {};
+          const mergedExternalRefs: Record<string, unknown> = {};
+          const sortedForCustomFields = [...group].sort((a, b) =>
+            JSON.stringify(a.custom_fields).localeCompare(JSON.stringify(b.custom_fields)),
+          );
+          for (const r of sortedForCustomFields) {
+            for (const [k, v] of Object.entries(r.custom_fields)) {
+              if (k === 'external_refs' && v && typeof v === 'object' && !Array.isArray(v)) {
+                Object.assign(mergedExternalRefs, v as Record<string, unknown>);
+              } else if (v !== undefined && !(k in mergedCustomFields)) {
+                mergedCustomFields[k] = v;
+              }
+            }
+          }
+          if (Object.keys(mergedExternalRefs).length > 0) {
+            mergedCustomFields.external_refs = mergedExternalRefs;
+          }
+
+          dedupedDeals.set(`ext:${extId}`, {
+            source_row_index: Math.min(...group.map((r) => r.source_row_index)),
+            title: distinctTitles[0] ?? group[0]!.title,
+            pipeline_slug: pipelineSource?.pipeline_slug ?? group.find((r) => r.pipeline_slug)?.pipeline_slug ?? null,
+            stage_slug: stageSource?.stage_slug ?? null,
+            status: stageSource?.status ?? null,
+            source_stage: stageSource?.source_stage,
+            stage_warning_deferred: stageSource?.stage_warning_deferred ?? false,
+            amount_cents: amountSource ? amountSource.amount_cents : null,
+            currency: currencySource ? currencySource.currency : null,
+            currency_explicit: Boolean(currencySource?.currency_explicit),
+            raw_amount_text: amountSource ? amountSource.raw_amount_text : null,
+            amount_is_minor_units: Boolean(amountSource?.amount_is_minor_units),
+            amount_deferred_error: amountSource ? amountSource.amount_deferred_error : null,
+            probability_bps: probSource?.probability_bps ?? null,
+            close_date: closeDateSource?.close_date ?? null,
+            company_id: allCompanyIds[0] ?? null,
+            dry_company_key: allCompanyIds.length > 0 ? null : (allDryCompanyKeys[0] ?? null),
+            secondaryCompanyIds: allCompanyIds.slice(1),
+            person_id: allPersonIds[0] ?? null,
+            secondaryPersonIds: allPersonIds.slice(1),
+            ext_id: extId,
+            has_pipeline: Boolean(pipelineSource),
+            has_stage: Boolean(stageSource),
+            has_amount: Boolean(amountSource),
+            has_currency: Boolean(currencySource),
+            has_probability: Boolean(probSource),
+            has_close_date: Boolean(closeDateSource),
+            custom_fields: mergedCustomFields,
+          });
+        }
+
         for (const group of unkeyedBatchTitleGroups.values()) {
           if (group.count > 1) {
             warnings.push(
@@ -3202,7 +3577,7 @@ export class CrmPhase4Repository {
           }
         }
 
-        const preparedDeals = [...dedupedDeals.values()];
+        const preparedDeals = [...dedupedDeals.values()].sort((a, b) => a.source_row_index - b.source_row_index);
         const lookupDealExtIds = [...new Set(preparedDeals.map((d) => d.ext_id).filter((v): v is string => Boolean(v)))];
         const lookupDealTitles = [...new Set(preparedDeals.filter((d) => !d.ext_id).map((d) => d.title.toLowerCase()))];
 
@@ -4099,6 +4474,7 @@ export class CrmPhase4Repository {
         listMembershipsPlanned,
         conflicts,
         suppressedContacts,
+        suppressedEmails: [...suppressedEmailsSet].sort(),
         totalDealAmountByCurrency,
         wonRevenueByQuarter: sortWonRevenueByQuarter(wonRevenueByQuarterRaw),
         unattributedWonCents,
@@ -4134,6 +4510,7 @@ export class CrmPhase4Repository {
         list_memberships_planned: out.listMembershipsPlanned,
         conflicts: out.conflicts,
         suppressed_contacts: out.suppressedContacts,
+        suppressed_emails: out.suppressedEmails,
         total_deal_amount_by_currency: out.totalDealAmountByCurrency,
         won_revenue_by_quarter: out.wonRevenueByQuarter,
         unattributed_won_cents: out.unattributedWonCents,
@@ -4165,6 +4542,7 @@ export class CrmPhase4Repository {
       },
       conflicts: out.conflicts,
       suppressed_contacts: out.suppressedContacts,
+      suppressed_emails: out.suppressedEmails,
       total_deal_amount_by_currency: out.totalDealAmountByCurrency,
       won_revenue_by_quarter: out.wonRevenueByQuarter,
       unattributed_won_cents: out.unattributedWonCents,

@@ -16,6 +16,7 @@ import {
   type ActorContext,
   type CrmRepository,
 } from './repository.js';
+import { fiscalQuarterRange } from './revenue.js';
 import {
   recordSignerActionOnClient,
   summarizeSignerChain,
@@ -221,6 +222,39 @@ export async function acceptPublicQuoteOnClient(
       dealTransitionedToWon = true;
     }
   }
+
+  // Materialize accepted quote line items onto the deal atomically so SaaS ARR / one-time
+  // analysis reads the exact accepted commercial breakdown (replacing any superseded quote's lines).
+  await client.query(
+    `DELETE FROM public.crm_deal_line_items
+     WHERE org_id = $1
+       AND deal_id = $2
+       AND EXISTS (
+         SELECT 1
+         FROM public.crm_quote_line_items li
+         WHERE li.org_id = $1 AND li.quote_id = $3
+       )`,
+    [orgId, dealId, quoteId],
+  );
+  await client.query(
+    `INSERT INTO public.crm_deal_line_items
+       (org_id, deal_id, name, sku, quantity, unit_price_cents, discount_bps, billing_interval, commerce_variant_id, selling_plan_id)
+     SELECT
+       $1,
+       $2,
+       li.name,
+       li.sku,
+       li.quantity,
+       li.unit_price_cents,
+       li.discount_bps,
+       li.billing_interval,
+       li.commerce_variant_id,
+       li.selling_plan_id
+     FROM public.crm_quote_line_items li
+     WHERE li.org_id = $1 AND li.quote_id = $3
+     ORDER BY li.created_at ASC, li.id ASC`,
+    [orgId, dealId, quoteId],
+  );
 
   await client.query(
     `INSERT INTO public.crm_activities
@@ -2991,8 +3025,11 @@ export class CrmPhase2Repository {
       status: 'open' | 'won' | 'lost';
       currency: string | null;
       amount_cents: number;
-      recurring_arr_cents: number;
+      recurring_arr_cents: number | null;
+      one_time_cents: number | null;
+      line_item_count: number;
       close_date: string | null;
+      won_at: string | null;
       company_id: string | null;
       primary_person_id: string | null;
       owner_id: string | null;
@@ -3023,8 +3060,11 @@ export class CrmPhase2Repository {
           status: 'open' | 'won' | 'lost';
           currency: string | null;
           amount_cents: number;
-          recurring_arr_cents: number;
+          recurring_arr_cents: number | null;
+          one_time_cents: number | null;
+          line_item_count: number;
           close_date: string | null;
+          won_at: string | null;
           company_id: string | null;
           primary_person_id: string | null;
           owner_id: string | null;
@@ -3065,8 +3105,11 @@ export class CrmPhase2Repository {
              'status', d.status,
              'currency', d.currency,
              'amount_cents', COALESCE(d.amount_cents, 0)::bigint,
-             'recurring_arr_cents', COALESCE(li.recurring_arr_cents, 0)::bigint,
+             'recurring_arr_cents', CASE WHEN li.deal_id IS NOT NULL THEN COALESCE(li.recurring_arr_cents, 0)::bigint ELSE NULL END,
+             'one_time_cents', CASE WHEN li.deal_id IS NOT NULL THEN COALESCE(li.one_time_cents, 0)::bigint ELSE NULL END,
+             'line_item_count', COALESCE(li.line_item_count, 0),
              'close_date', d.close_date,
+             'won_at', CASE WHEN d.won_at IS NOT NULL THEN to_char(d.won_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END,
              'company_id', d.company_id,
              'primary_person_id', d.primary_person_id,
              'owner_id', d.owner_id,
@@ -3075,7 +3118,7 @@ export class CrmPhase2Repository {
              'updated_at', d.updated_at
            ) ORDER BY d.updated_at DESC, d.id)
            FROM (
-             SELECT id, title, stage_slug, status, currency, amount_cents, close_date, company_id, primary_person_id, owner_id, subscription_contract_id, custom_fields, updated_at
+             SELECT id, title, stage_slug, status, currency, amount_cents, close_date, won_at, company_id, primary_person_id, owner_id, subscription_contract_id, custom_fields, updated_at
              FROM public.crm_deals
              WHERE archived_at IS NULL
              ORDER BY updated_at DESC, id
@@ -3084,12 +3127,19 @@ export class CrmPhase2Repository {
            LEFT JOIN (
              SELECT
                deal_id,
+               COUNT(*)::integer AS line_item_count,
                SUM(
                  ROUND(
                    quantity * unit_price_cents * ((10000 - discount_bps) / 10000.0) *
                    CASE billing_interval WHEN 'monthly' THEN 12 WHEN 'annual' THEN 1 ELSE 0 END
                  )
-               )::bigint AS recurring_arr_cents
+               )::bigint AS recurring_arr_cents,
+               SUM(
+                 ROUND(
+                   quantity * unit_price_cents * ((10000 - discount_bps) / 10000.0) *
+                   CASE billing_interval WHEN 'one_time' THEN 1 ELSE 0 END
+                 )
+               )::bigint AS one_time_cents
              FROM public.crm_deal_line_items
              GROUP BY deal_id
            ) li ON li.deal_id = d.id
@@ -3530,15 +3580,23 @@ export class CrmPhase2Repository {
   // SEMANTIC LAYER V3 LIVE REVENUE ANALYTICS ROLLUP (POSTGRES 18 / DUCKDB)
   // =========================================================================
 
-  async getRevenueAnalytics(ctx: ActorContext): Promise<{
+  async getRevenueAnalytics(
+    ctx: ActorContext,
+    opts: { quarter?: string } = {},
+  ): Promise<{
     group: 'crm_revenue';
     grain: { temporal: 'daily'; entity: 'merchant' };
     basis: 'business';
+    period_scope: string;
     generatedAt: string;
     measures: {
       open_pipeline_cents: number | null;
+      open_pipeline_currency: string | null;
       weighted_pipeline_cents: number | null;
       closed_won_revenue_cents: number | null;
+      closed_won_currency: string | null;
+      lifetime_closed_won_revenue_cents: number | null;
+      lifetime_closed_won_currency: string | null;
       deals_created: number;
       deals_won: number;
       deals_lost: number;
@@ -3549,10 +3607,16 @@ export class CrmPhase2Repository {
       bookings_confirmed: number;
     };
   }> {
+    const quarter = opts.quarter?.trim() || null;
+    const range = quarter ? fiscalQuarterRange(quarter) : null;
     const res = await withOrgReadQuery<{
       open_pipeline_cents: string | null;
+      open_pipeline_currency?: string | null;
       weighted_pipeline_cents: string | null;
       closed_won_revenue_cents: string | null;
+      closed_won_currency?: string | null;
+      lifetime_closed_won_revenue_cents?: string | null;
+      lifetime_closed_won_currency?: string | null;
       deals_created: string;
       deals_won: string;
       deals_lost: string;
@@ -3562,42 +3626,118 @@ export class CrmPhase2Repository {
     }>(
       this.pool,
       ctx.orgId,
-      `SELECT
-         d.open_pipeline_cents,
-         d.weighted_pipeline_cents,
-         d.closed_won_revenue_cents,
-         d.deals_created,
-         d.deals_won,
-         d.deals_lost,
-         q.issued AS quotes_issued,
-         q.accepted AS quotes_accepted,
-         b.cnt AS bookings_confirmed
-       FROM (
-         SELECT
-           CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'open') <= 1
-             THEN COALESCE(SUM(amount_cents) FILTER (WHERE status = 'open'), 0)::text
-           END AS open_pipeline_cents,
-           CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'open') <= 1
-             THEN COALESCE(SUM(ROUND((amount_cents * probability_bps) / 10000.0)) FILTER (WHERE status = 'open'), 0)::text
-           END AS weighted_pipeline_cents,
-           CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'won') <= 1
-             THEN COALESCE(SUM(amount_cents) FILTER (WHERE status = 'won'), 0)::text
-           END AS closed_won_revenue_cents,
-           COUNT(*)::text AS deals_created,
-           COUNT(*) FILTER (WHERE status = 'won')::text AS deals_won,
-           COUNT(*) FILTER (WHERE status = 'lost')::text AS deals_lost
-         FROM public.crm_deals
-         WHERE archived_at IS NULL
-       ) d
-       CROSS JOIN (
-         SELECT
-           COUNT(*) FILTER (WHERE status IN ('sent', 'accepted', 'expired'))::text AS issued,
-           COUNT(*) FILTER (WHERE status = 'accepted')::text AS accepted
-         FROM public.crm_quotes
-       ) q
-       CROSS JOIN (
-         SELECT COUNT(*)::text AS cnt FROM public.crm_bookings WHERE status = 'confirmed'
-       ) b`,
+      range
+        ? `SELECT
+             d.open_pipeline_cents,
+             d.open_pipeline_currency,
+             d.weighted_pipeline_cents,
+             d.closed_won_revenue_cents,
+             d.closed_won_currency,
+             d.lifetime_closed_won_revenue_cents,
+             d.lifetime_closed_won_currency,
+             d.deals_created,
+             d.deals_won,
+             d.deals_lost,
+             q.issued AS quotes_issued,
+             q.accepted AS quotes_accepted,
+             b.cnt AS bookings_confirmed
+           FROM (
+             SELECT
+               CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'open') <= 1
+                 THEN COALESCE(SUM(amount_cents) FILTER (WHERE status = 'open'), 0)::text
+               END AS open_pipeline_cents,
+               CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'open') = 1
+                 THEN MAX(currency) FILTER (WHERE status = 'open')
+               END AS open_pipeline_currency,
+               CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'open') <= 1
+                 THEN COALESCE(SUM(ROUND((amount_cents * probability_bps) / 10000.0)) FILTER (WHERE status = 'open'), 0)::text
+               END AS weighted_pipeline_cents,
+               CASE WHEN COUNT(DISTINCT currency) FILTER (
+                 WHERE status = 'won'
+                   AND COALESCE((won_at AT TIME ZONE 'UTC')::date, close_date) BETWEEN $1::date AND $2::date
+               ) <= 1
+                 THEN COALESCE(SUM(amount_cents) FILTER (
+                   WHERE status = 'won'
+                     AND COALESCE((won_at AT TIME ZONE 'UTC')::date, close_date) BETWEEN $1::date AND $2::date
+                 ), 0)::text
+               END AS closed_won_revenue_cents,
+               CASE WHEN COUNT(DISTINCT currency) FILTER (
+                 WHERE status = 'won'
+                   AND COALESCE((won_at AT TIME ZONE 'UTC')::date, close_date) BETWEEN $1::date AND $2::date
+               ) = 1
+                 THEN MAX(currency) FILTER (
+                   WHERE status = 'won'
+                     AND COALESCE((won_at AT TIME ZONE 'UTC')::date, close_date) BETWEEN $1::date AND $2::date
+                 )
+               END AS closed_won_currency,
+               CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'won') <= 1
+                 THEN COALESCE(SUM(amount_cents) FILTER (WHERE status = 'won'), 0)::text
+               END AS lifetime_closed_won_revenue_cents,
+               CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'won') = 1
+                 THEN MAX(currency) FILTER (WHERE status = 'won')
+               END AS lifetime_closed_won_currency,
+               COUNT(*)::text AS deals_created,
+               COUNT(*) FILTER (WHERE status = 'won')::text AS deals_won,
+               COUNT(*) FILTER (WHERE status = 'lost')::text AS deals_lost
+             FROM public.crm_deals
+             WHERE archived_at IS NULL
+           ) d
+           CROSS JOIN (
+             SELECT
+               COUNT(*) FILTER (WHERE status IN ('sent', 'accepted', 'expired'))::text AS issued,
+               COUNT(*) FILTER (WHERE status = 'accepted')::text AS accepted
+             FROM public.crm_quotes
+           ) q
+           CROSS JOIN (
+             SELECT COUNT(*)::text AS cnt FROM public.crm_bookings WHERE status = 'confirmed'
+           ) b`
+        : `SELECT
+             d.open_pipeline_cents,
+             d.open_pipeline_currency,
+             d.weighted_pipeline_cents,
+             d.closed_won_revenue_cents,
+             d.closed_won_currency,
+             d.closed_won_revenue_cents AS lifetime_closed_won_revenue_cents,
+             d.closed_won_currency AS lifetime_closed_won_currency,
+             d.deals_created,
+             d.deals_won,
+             d.deals_lost,
+             q.issued AS quotes_issued,
+             q.accepted AS quotes_accepted,
+             b.cnt AS bookings_confirmed
+           FROM (
+             SELECT
+               CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'open') <= 1
+                 THEN COALESCE(SUM(amount_cents) FILTER (WHERE status = 'open'), 0)::text
+               END AS open_pipeline_cents,
+               CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'open') = 1
+                 THEN MAX(currency) FILTER (WHERE status = 'open')
+               END AS open_pipeline_currency,
+               CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'open') <= 1
+                 THEN COALESCE(SUM(ROUND((amount_cents * probability_bps) / 10000.0)) FILTER (WHERE status = 'open'), 0)::text
+               END AS weighted_pipeline_cents,
+               CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'won') <= 1
+                 THEN COALESCE(SUM(amount_cents) FILTER (WHERE status = 'won'), 0)::text
+               END AS closed_won_revenue_cents,
+               CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'won') = 1
+                 THEN MAX(currency) FILTER (WHERE status = 'won')
+               END AS closed_won_currency,
+               COUNT(*)::text AS deals_created,
+               COUNT(*) FILTER (WHERE status = 'won')::text AS deals_won,
+               COUNT(*) FILTER (WHERE status = 'lost')::text AS deals_lost
+             FROM public.crm_deals
+             WHERE archived_at IS NULL
+           ) d
+           CROSS JOIN (
+             SELECT
+               COUNT(*) FILTER (WHERE status IN ('sent', 'accepted', 'expired'))::text AS issued,
+               COUNT(*) FILTER (WHERE status = 'accepted')::text AS accepted
+             FROM public.crm_quotes
+           ) q
+           CROSS JOIN (
+             SELECT COUNT(*)::text AS cnt FROM public.crm_bookings WHERE status = 'confirmed'
+           ) b`,
+      range ? [range.start, range.end] : undefined,
     );
 
     const row = res.rows[0]!;
@@ -3606,16 +3746,28 @@ export class CrmPhase2Repository {
     const closed = won + lost;
     const issued = Number(row.quotes_issued);
     const accepted = Number(row.quotes_accepted);
+    const closedWonCents = row.closed_won_revenue_cents === null ? null : Number(row.closed_won_revenue_cents);
+    const lifetimeClosedWonCents =
+      row.lifetime_closed_won_revenue_cents !== undefined
+        ? row.lifetime_closed_won_revenue_cents === null
+          ? null
+          : Number(row.lifetime_closed_won_revenue_cents)
+        : closedWonCents;
 
     return {
       group: 'crm_revenue',
       grain: { temporal: 'daily', entity: 'merchant' },
       basis: 'business',
+      period_scope: quarter ?? 'lifetime',
       generatedAt: new Date().toISOString(),
       measures: {
         open_pipeline_cents: row.open_pipeline_cents === null ? null : Number(row.open_pipeline_cents),
+        open_pipeline_currency: row.open_pipeline_currency ?? null,
         weighted_pipeline_cents: row.weighted_pipeline_cents === null ? null : Number(row.weighted_pipeline_cents),
-        closed_won_revenue_cents: row.closed_won_revenue_cents === null ? null : Number(row.closed_won_revenue_cents),
+        closed_won_revenue_cents: closedWonCents,
+        closed_won_currency: row.closed_won_currency ?? null,
+        lifetime_closed_won_revenue_cents: lifetimeClosedWonCents,
+        lifetime_closed_won_currency: row.lifetime_closed_won_currency ?? row.closed_won_currency ?? null,
         deals_created: Number(row.deals_created),
         deals_won: won,
         deals_lost: lost,

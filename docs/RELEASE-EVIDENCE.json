@@ -35,10 +35,10 @@
     "browser_e2e_lines": 3385
   },
   "module_lines": {
-    "app.ts": 14041,
+    "app.ts": 14067,
     "repository.ts": 7786,
     "route.ts": 4265,
-    "phase4.ts": 4184
+    "phase4.ts": 4562
   },
   "docker_verification": {
     "measured_at_utc": "2027-01-01T21:41:40Z..22:12:12Z",
