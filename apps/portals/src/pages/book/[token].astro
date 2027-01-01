@@ -118,8 +118,8 @@ if (sample) {
   }
 }
 
-const slots = availability.kind === 'ready' ? availability.slots : [];
-const selectedSlot = slots.find(slot => slot.start_at === selectedTime);
+let slots = availability.kind === 'ready' ? availability.slots : [];
+let selectedSlot = slots.find(slot => slot.start_at === selectedTime);
 
 if (form && form.get('intent') !== 'check-times' && availability.kind === 'ready') {
   if (!selectedSlot) {
@@ -158,7 +158,21 @@ if (form && form.get('intent') !== 'check-times' && availability.kind === 'ready
         availability = { kind: 'expired' };
       } else if (res.status === 409) {
         slotChanged = true;
-        errorMsg = buyerError(data.error?.message) || null;
+        selectedSlot = undefined;
+        let remaining = slots.filter(slot => slot.start_at !== selectedTime);
+        try {
+          const refreshRes = await fetch(`${bookingPath}/slots`, { cache: 'no-store' });
+          const refreshData = (await refreshRes.json()) as { ok?: boolean; slots?: Slot[] };
+          if (refreshRes.ok && refreshData.ok && Array.isArray(refreshData.slots)) {
+            remaining = refreshData.slots
+              .filter(slot => slot.start_at !== selectedTime)
+              .slice(0, 6);
+          }
+        } catch {
+          // Keep locally filtered remaining slots if the refresh call fails.
+        }
+        slots = remaining;
+        availability = { kind: 'ready', slots };
       } else if (res.status >= 500 || res.ok) {
         unconfirmed = true;
       } else {
@@ -193,7 +207,7 @@ for (const slot of slots) {
 }
 const unavailable = availability.kind === 'unavailable';
 const noTimes = availability.kind === 'ready' && !slots.length;
-const retryTimes = unavailable || noTimes || slotChanged;
+const retryTimes = unavailable || noTimes;
 const bookAgainUrl = Astro.url.pathname + Astro.url.search;
 let endTime: string | undefined;
 if (booked && calendarTimezone && booked.slot.duration_minutes > 0) {
@@ -258,31 +272,44 @@ if (slotChanged && calendarTimezone) {
             <path d="M12 4 3 20h18L12 4Z M12 10v4m0 3v1" />
           </svg>
           <div>
-            <strong>{unavailable ? 'We could not check the calendar.' : slotChanged ? `${removedTime ?? 'That time'} is no longer available.` : 'No times are available.'}</strong>
-            <p>{unavailable ? 'Try again for available times.' : slotChanged ? 'Your details are still here.' : branding?.support_email ? 'Ask us about another day.' : 'Check again for openings.'}</p>
+            <strong>{unavailable ? 'We could not check the calendar.' : slotChanged ? `${removedTime ?? 'That time'} was just taken.` : 'No times are available.'}</strong>
+            <p>{unavailable ? 'Try again for available times.' : slotChanged ? 'Your details are still here. Check again for another opening.' : branding?.support_email ? 'Ask us about another day.' : 'Check again for openings.'}</p>
           </div>
           <button class="btn btn-secondary btn-sm" type="submit" name="intent" value="check-times" formnovalidate>
             {unavailable ? 'Try again' : slotChanged ? 'Check times' : 'Check again'}
           </button>
         </div>
       ) : (
-        <fieldset class="booking-times" aria-label="Choose a time">
-          {[...groups].map(([day, options]) => (
-            <div class="booking-day">
-              <strong>{day}</strong>
-              <div class="slot-grid">
-                {options.map(slot => (
-                  <label class="slot-option">
-                    <input type="radio" name="slot_start_at" value={slot.start_at}
-                      checked={slot === (selectedSlot ?? (!form ? slots[0] : undefined))} required />
-                    <span class="slot-card">{slot.time_label.replace(/^0(?=\d:)/, '')}</span>
-                  </label>
-                ))}
+        <>
+          {slotChanged && (
+            <div class="booking-notice" role="alert">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M12 4 3 20h18L12 4Z M12 10v4m0 3v1" />
+              </svg>
+              <div>
+                <strong>{`${removedTime ?? 'That time'} was just taken.`}</strong>
+                <p>Your details are still here. Please choose another available time below.</p>
               </div>
             </div>
-          ))}
-          {calendarConfirmed && <p class="trust-note">Times confirmed by {hostName ? hostName + '’s' : 'the'} calendar.</p>}
-        </fieldset>
+          )}
+          <fieldset class="booking-times" aria-label="Choose a time">
+            {[...groups].map(([day, options]) => (
+              <div class="booking-day">
+                <strong>{day}</strong>
+                <div class="slot-grid">
+                  {options.map(slot => (
+                    <label class="slot-option">
+                      <input type="radio" name="slot_start_at" value={slot.start_at}
+                        checked={slot === (selectedSlot ?? (!form ? slots[0] : undefined))} required />
+                      <span class="slot-card">{slot.time_label.replace(/^0(?=\d:)/, '')}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            ))}
+            {calendarConfirmed && <p class="trust-note">Times confirmed by {hostName ? hostName + '’s' : 'the'} calendar.</p>}
+          </fieldset>
+        </>
       )}
 
       {!retryTimes && <div class="booking-choice" aria-live="polite">

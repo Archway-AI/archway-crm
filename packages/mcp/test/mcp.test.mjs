@@ -666,6 +666,8 @@ describe('@archwayai/crm-mcp', () => {
         return { receiptId: `rcpt_${actionId}`, status: outcome };
       },
     };
+    const sentEmails = [];
+    const createdTokens = [];
     const runtime = {
       repo: {
         getQuote: async (_ctx, id) => ({
@@ -676,8 +678,16 @@ describe('@archwayai/crm-mcp', () => {
           total_cents: 120000,
           currency: 'USD',
         }),
+        listQuoteLineItems: async () => [
+          { id: 'li_1', quote_id: 'q_1', name: 'Enterprise Seats', sku: 'ENT-1', quantity: 2, unit_price_cents: 60000, discount_bps: 0, line_total_cents: 120000, billing_interval: 'annual' },
+        ],
         markQuotePendingApproval: async (_ctx, id) => ({ id, status: 'pending_approval' }),
-        markQuoteIssued: async (_ctx, id) => ({ id, status: 'sent' }),
+        markQuoteIssued: async (_ctx, id, opts) => ({
+          id,
+          status: 'sent',
+          delivery_status: opts.deliveryStatus ?? 'provider_accepted',
+          buyer_room_url: opts.buyerRoomUrl ?? null,
+        }),
         getRecord: async (_ctx, _slug, id) => ({
           record: { id, stage_slug: 'proposal', amount_cents: 120000, currency: 'USD' },
         }),
@@ -689,10 +699,26 @@ describe('@archwayai/crm-mcp', () => {
         },
         mergeRecords: async (_ctx, _slug, winnerId, loserId) => ({ winnerId, loserId, redirectRecorded: true }),
       },
-      mail: new SandboxMailTransport(),
+      phase2: {
+        findActiveQuoteRoomToken: async () => null,
+        createPortalToken: async (_ctx, input) => {
+          createdTokens.push(input);
+          return { id: 'pt_1', ...input };
+        },
+      },
+      mail: {
+        provider: 'resend',
+        send: async (msg) => {
+          sentEmails.push(msg);
+          return { provider: 'resend', messageId: 're_strict_1', replyTo: msg.replyTo ?? null };
+        },
+      },
       mailFrom: 'quotes@archway.example',
       replyToDomain: 'inbound.archway.example',
       replySigningSecret: 'secret_1234567890_secret_1234567890',
+      portalSigningSecret: 'portal_secret_1234567890_secret_1234567890',
+      portalsBaseUrl: 'https://portals.archway.example',
+      publicBaseUrl: 'https://api.archway.example',
       ledger: strictLedger,
     };
 
@@ -725,6 +751,15 @@ describe('@archwayai/crm-mcp', () => {
     });
     assert.equal(qOk.result.isError, undefined);
     assert.equal(qOk.result.structuredContent.status, 'sent');
+    assert.equal(qOk.result.structuredContent.delivery_status, 'provider_accepted');
+    assert.equal(qOk.result.structuredContent.simulated, false);
+    assert.equal(createdTokens.length, 1);
+    assert.equal(sentEmails.length, 1);
+    assert.ok(sentEmails[0].text.includes(qOk.result.structuredContent.buyer_room_url));
+    assert.ok(sentEmails[0].text.includes(qOk.result.structuredContent.pdf_url));
+    assert.ok(sentEmails[0].text.includes('Enterprise Seats'));
+    assert.ok(sentEmails[0].html.includes(qOk.result.structuredContent.buyer_room_url));
+    assert.ok(sentEmails[0].html.includes(qOk.result.structuredContent.pdf_url));
 
     // Deal stage advance round-trip + tampered deal rejection
     const dPending = await handleCrmMcpRequest(runtime, baseCtx, {
@@ -785,5 +820,74 @@ describe('@archwayai/crm-mcp', () => {
     });
     assert.equal(mOk.result.isError, undefined);
     assert.equal(mOk.result.structuredContent.redirectRecorded, true);
+  });
+
+  it('keeps sandbox quote deliveries simulated without transitioning status to sent or emitting crm_quote_issued', async () => {
+    const events = [];
+    const attempts = [];
+    let markIssuedCalls = 0;
+    const runtime = {
+      repo: {
+        getQuote: async (_ctx, id) => ({
+          id,
+          deal_id: 'd_1',
+          version_num: 1,
+          title: 'Sandbox Proposal',
+          status: 'draft',
+          total_cents: 99000,
+          currency: 'USD',
+        }),
+        listQuoteLineItems: async () => [
+          { id: 'li_1', quote_id: 'q_sbx', name: 'Starter Plan', sku: 'STR-1', quantity: 1, unit_price_cents: 99000, discount_bps: 0, line_total_cents: 99000, billing_interval: 'monthly' },
+        ],
+        markQuoteIssued: async () => {
+          markIssuedCalls += 1;
+          throw new Error('markQuoteIssued must not be called for sandbox delivery');
+        },
+        recordQuoteDeliveryAttempt: async (_ctx, id, attempt) => {
+          attempts.push({ id, attempt });
+          return {
+            id,
+            status: 'draft',
+            delivery_status: attempt.delivery_status,
+            buyer_room_url: attempt.buyer_room_url,
+          };
+        },
+      },
+      phase2: {
+        findActiveQuoteRoomToken: async () => null,
+        createPortalToken: async (_ctx, input) => ({ id: 'pt_sbx', ...input }),
+      },
+      mail: new SandboxMailTransport(),
+      mailFrom: 'quotes@archway.example',
+      replyToDomain: 'inbound.archway.example',
+      replySigningSecret: 'secret_1234567890_secret_1234567890',
+      portalSigningSecret: 'portal_secret_1234567890_secret_1234567890',
+      portalsBaseUrl: 'https://portals.archway.example',
+      publicBaseUrl: 'https://api.archway.example',
+      ledger: {
+        propose: async () => ({ status: 'approved', actionId: 'act_sbx', warrantToken: 'war_v1.sbx' }),
+        verifyWarrant: async (token) => ({ valid: true, actionId: 'act_sbx', warrantToken: token }),
+        complete: async (actionId, _t, outcome) => ({ receiptId: `rcpt_${actionId}`, status: outcome }),
+      },
+      onEvent: async (orgId, eventName, props) => {
+        events.push({ orgId, eventName, props });
+      },
+    };
+
+    const res = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4100,
+      method: 'tools/call',
+      params: { name: 'crm_issue_quote', arguments: { quote_id: 'q_sbx', recipient_email: 'buyer@northstar.io' } },
+    });
+    assert.equal(res.result.isError, undefined);
+    assert.equal(res.result.structuredContent.simulated, true);
+    assert.equal(res.result.structuredContent.delivery_status, 'simulated');
+    assert.equal(res.result.structuredContent.status, 'draft');
+    assert.equal(markIssuedCalls, 0);
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].attempt.delivery_status, 'simulated');
+    assert.equal(events.filter((e) => e.eventName === 'crm_quote_issued').length, 0);
   });
 });

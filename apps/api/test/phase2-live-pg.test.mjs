@@ -588,6 +588,9 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
       slug: 'alice_discovery',
       config: { host_owner_id: 'alice' },
     });
+    const bookSlots = await api('GET', `/v1/public/bookings/${bookTok.json.token}/slots`, undefined, { unauth: true });
+    assert.equal(bookSlots.status, 200);
+    assert.ok(bookSlots.json.slots.length > 0, 'Expected at least one available booking slot');
     const bookRes = await api(
       'POST',
       `/v1/public/bookings/${bookTok.json.token}`,
@@ -595,7 +598,7 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
         guest_name: 'Maya Chen',
         guest_email: 'maya@northstar.io',
         company_name: 'Northstar Roasters',
-        slot_start_at: '2026-12-23T16:00:00.000Z',
+        slot_start_at: bookSlots.json.slots[0].start_at,
         timezone: 'America/Chicago',
       },
       { unauth: true },

@@ -1288,9 +1288,17 @@ describe('PR-1 Security Hardening Live Postgres 18 Suite (MCP RBAC, Search Visib
     };
 
     const REST_AGENT_TOKEN = 'strict_rest_agent_token_32_bytes_minimum_ok';
+    let strictMailSeq = 0;
     const strictApp = createCrmApp({
       repo,
-      mail: new SandboxMailTransport(),
+      mail: {
+        provider: 'resend',
+        send: async (msg) => ({
+          provider: 'resend',
+          messageId: `re_strict_${++strictMailSeq}`,
+          replyTo: msg.replyTo ?? null,
+        }),
+      },
       mailFrom: 'quotes@archwayai.com',
       replyToDomain: 'inbound.crm.archwayai.com',
       replySigningSecret: 'pr1_reply_signing_secret_32_bytes_minimum_ok',

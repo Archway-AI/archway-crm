@@ -64,6 +64,61 @@ export type BeforeRecordCommit<T = Record<string, unknown>> = (
   previous?: Record<string, unknown>,
 ) => Promise<void>;
 
+export type QuoteDeliveryStatus =
+  | 'not_sent'
+  | 'simulated'
+  | 'queued'
+  | 'provider_accepted'
+  | 'delivered'
+  | 'failed';
+
+export interface QuoteDeliveryAttempt {
+  attempted_at: string;
+  provider: string;
+  message_id: string | null;
+  delivery_status: QuoteDeliveryStatus;
+  recipient_email: string;
+  buyer_room_url: string | null;
+  pdf_url: string | null;
+  error: string | null;
+  ledger_action_id: string | null;
+  ledger_receipt_id: string | null;
+}
+
+export interface QuoteLineItemRow {
+  id: string;
+  quote_id: string;
+  name: string;
+  sku: string | null;
+  quantity: number;
+  unit_price_cents: number;
+  discount_bps: number;
+  line_total_cents: number;
+  billing_interval: string;
+}
+
+export async function resolvePipelineWonStageSlug(
+  client: PoolClient,
+  pipelineSlug: string | null | undefined,
+): Promise<string> {
+  const normalizedSlug = pipelineSlug?.trim() || null;
+  const res = await client.query<{ slug: string }>(
+    `SELECT s.slug
+     FROM public.crm_pipeline_stages s
+     JOIN public.crm_pipelines p
+       ON p.org_id = s.org_id AND p.id = s.pipeline_id
+     WHERE s.stage_category = 'won'
+       AND (($1::text IS NOT NULL AND p.slug = $1) OR (p.is_default = true AND p.archived_at IS NULL))
+     ORDER BY
+       CASE WHEN $1::text IS NOT NULL AND p.slug = $1 THEN 0 ELSE 1 END ASC,
+       s.position ASC,
+       s.id ASC
+     LIMIT 1`,
+    [normalizedSlug],
+  );
+  return res.rows[0]?.slug ?? 'closed_won';
+}
+
 export class CrmDomainError extends Error {
   readonly status: number;
   readonly code: string;
@@ -3190,22 +3245,59 @@ export class CrmRepository {
       ledgerActionId: string;
       ledgerReceiptId: string;
       providerMessageId: string;
+      deliveryStatus?: QuoteDeliveryStatus;
+      provider?: string;
+      recipientEmail?: string;
+      buyerRoomUrl?: string | null;
+      pdfUrl?: string | null;
+      attemptedAt?: string;
     },
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const prevRes = await client.query<{ status: string; recipient_email: string | null }>(
+        `SELECT status, recipient_email FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
+        [quoteId],
+      );
+      const prev = prevRes.rows[0];
+      if (!prev) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+
+      const deliveryStatus: QuoteDeliveryStatus = opts.deliveryStatus ?? 'provider_accepted';
+      const attempt: QuoteDeliveryAttempt = {
+        attempted_at: opts.attemptedAt ?? new Date().toISOString(),
+        provider: opts.provider ?? 'unknown',
+        message_id: opts.providerMessageId,
+        delivery_status: deliveryStatus,
+        recipient_email: opts.recipientEmail ?? prev.recipient_email ?? '',
+        buyer_room_url: opts.buyerRoomUrl ?? null,
+        pdf_url: opts.pdfUrl ?? null,
+        error: null,
+        ledger_action_id: opts.ledgerActionId,
+        ledger_receipt_id: opts.ledgerReceiptId,
+      };
+
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_quotes SET
            status = 'sent',
-           ledger_action_id = $2,
-           ledger_receipt_id = $3,
-           provider_message_id = $4,
+           delivery_status = $2,
+           delivery_attempts_json = delivery_attempts_json || jsonb_build_array($3::jsonb),
+           buyer_room_url = COALESCE($4, buyer_room_url),
+           ledger_action_id = $5,
+           ledger_receipt_id = $6,
+           provider_message_id = $7,
            updated_at = now()
          WHERE id = $1
          RETURNING *`,
-        [quoteId, opts.ledgerActionId, opts.ledgerReceiptId, opts.providerMessageId],
+        [
+          quoteId,
+          deliveryStatus,
+          JSON.stringify(attempt),
+          opts.buyerRoomUrl ?? null,
+          opts.ledgerActionId,
+          opts.ledgerReceiptId,
+          opts.providerMessageId,
+        ],
       );
-      const quote = res.rows[0];
-      if (!quote) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+      const quote = res.rows[0]!;
 
       await client.query(
         `INSERT INTO public.crm_activities
@@ -3223,13 +3315,113 @@ export class CrmRepository {
       );
 
       await appendAuditEvent(client, ctx, 'quote', quoteId, 'quote.issued', {
-        status: { before: 'draft', after: 'sent' },
+        status: { before: prev.status, after: 'sent' },
+        delivery_status: deliveryStatus,
+        provider: attempt.provider,
+        buyer_room_url: attempt.buyer_room_url,
+        pdf_url: attempt.pdf_url,
         ledger_action_id: opts.ledgerActionId,
         ledger_receipt_id: opts.ledgerReceiptId,
         provider_message_id: opts.providerMessageId,
       });
       return quote;
     });
+  }
+
+  async recordQuoteDeliveryAttempt(
+    ctx: ActorContext,
+    quoteId: string,
+    attempt: QuoteDeliveryAttempt,
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_quotes SET
+           delivery_status = $2,
+           delivery_attempts_json = delivery_attempts_json || jsonb_build_array($3::jsonb),
+           buyer_room_url = COALESCE($4, buyer_room_url),
+           ledger_action_id = COALESCE($5, ledger_action_id),
+           ledger_receipt_id = COALESCE($6, ledger_receipt_id),
+           provider_message_id = COALESCE($7, provider_message_id),
+           updated_at = now()
+         WHERE id = $1
+         RETURNING *`,
+        [
+          quoteId,
+          attempt.delivery_status,
+          JSON.stringify(attempt),
+          attempt.buyer_room_url,
+          attempt.ledger_action_id,
+          attempt.ledger_receipt_id,
+          attempt.message_id,
+        ],
+      );
+      const quote = res.rows[0];
+      if (!quote) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+
+      if (attempt.delivery_status === 'simulated') {
+        await client.query(
+          `INSERT INTO public.crm_activities
+            (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id, ledger_action_id, ledger_receipt_id)
+           VALUES ($1, 'deal', $2, 'note', $3, $4, $5, $6, $7)`,
+          [
+            ctx.orgId,
+            quote.deal_id,
+            `Simulated sandbox delivery for Quote v${quote.version_num}: ${quote.title} (${quote.currency} ${(Number(quote.total_cents) / 100).toFixed(2)}) - not sent via live mail provider`,
+            ctx.actorKind,
+            ctx.actorId,
+            attempt.ledger_action_id,
+            attempt.ledger_receipt_id,
+          ],
+        );
+        await appendAuditEvent(client, ctx, 'quote', quoteId, 'quote.delivery_simulated', {
+          status: quote.status,
+          delivery_status: 'simulated',
+          provider: attempt.provider,
+          recipient_email: attempt.recipient_email,
+          buyer_room_url: attempt.buyer_room_url,
+          pdf_url: attempt.pdf_url,
+          ledger_action_id: attempt.ledger_action_id,
+          ledger_receipt_id: attempt.ledger_receipt_id,
+          provider_message_id: attempt.message_id,
+        });
+      } else if (attempt.delivery_status === 'failed') {
+        await appendAuditEvent(client, ctx, 'quote', quoteId, 'quote.delivery_failed', {
+          status: quote.status,
+          delivery_status: 'failed',
+          provider: attempt.provider,
+          recipient_email: attempt.recipient_email,
+          buyer_room_url: attempt.buyer_room_url,
+          pdf_url: attempt.pdf_url,
+          error: attempt.error,
+          ledger_action_id: attempt.ledger_action_id,
+        });
+      }
+
+      return quote;
+    });
+  }
+
+  async listQuoteLineItems(ctx: ActorContext, quoteId: string): Promise<QuoteLineItemRow[]> {
+    const res = await withOrgReadQuery<Record<string, unknown>>(
+      this.pool,
+      ctx.orgId,
+      `SELECT id, quote_id, name, sku, quantity, unit_price_cents, discount_bps, line_total_cents, billing_interval
+       FROM public.crm_quote_line_items
+       WHERE quote_id = $1
+       ORDER BY created_at ASC, id ASC`,
+      [quoteId],
+    );
+    return res.rows.map((row) => ({
+      id: String(row.id),
+      quote_id: String(row.quote_id),
+      name: String(row.name),
+      sku: row.sku ? String(row.sku) : null,
+      quantity: Number(row.quantity),
+      unit_price_cents: Number(row.unit_price_cents),
+      discount_bps: Number(row.discount_bps ?? 0),
+      line_total_cents: Number(row.line_total_cents),
+      billing_interval: String(row.billing_interval ?? 'one_time'),
+    }));
   }
 
   async markQuotePendingApproval(
@@ -5011,6 +5203,22 @@ export class CrmRepository {
     deal: Record<string, unknown> | null;
     task: Record<string, unknown>;
   }> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => this.routeInboundLeadTx(client, ctx, input));
+  }
+
+  async routeInboundLeadTx(
+    client: PoolClient,
+    ctx: ActorContext,
+    input: InboundLeadRouteRequest & { estimated_annual_cents?: number },
+  ): Promise<{
+    assignedOwnerId: string;
+    assignedTeamId: string | null;
+    routingReason: string;
+    company: Record<string, unknown>;
+    person: Record<string, unknown>;
+    deal: Record<string, unknown> | null;
+    task: Record<string, unknown>;
+  }> {
     const kernel = await initKernel();
     const emailNorm = normalizeEmail(input.email);
     if (!emailNorm) throw new CrmDomainError(422, 'INVALID_EMAIL', `Invalid email '${input.email}'`);
@@ -5019,7 +5227,7 @@ export class CrmRepository {
     const domainNorm =
       normalizeDomain(input.domain) ?? (emailDomain && !FREE_MAIL_DOMAINS.has(emailDomain) ? emailDomain : null);
 
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+    {
       // Lock only the selected company before routing so every write uses the same assignment.
       let matchedCompany: Record<string, unknown> | null = null;
       if (domainNorm) {
@@ -5239,7 +5447,7 @@ export class CrmRepository {
         deal,
         task: taskRes.rows[0]!,
       };
-    });
+    }
   }
 
   /**

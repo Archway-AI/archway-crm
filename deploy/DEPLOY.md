@@ -4,7 +4,7 @@ Archway CRM runs as a standalone Apache-2.0 self-hosted stack or inside the Arch
 
 ## Option 1. Single-host self-hosted stack
 
-Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), including `ARCHWAY_CRM_SESSION_SECRET` with `ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL=0`. It starts Postgres 18, runs migrations `0001` through `0029` (93 `FORCE ROW LEVEL SECURITY` tables) as `crm_admin` to provision least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`), and seeds the default `b2b-core` SaaS workspace as `crm_app` when `--seed` is passed. It then starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`. Pass `--profile temporal` to Docker Compose to start the optional local Temporal dev server.
+Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), including `ARCHWAY_CRM_SESSION_SECRET` with `ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL=0`. It starts Postgres 18, runs migrations `0001` through `0030` (93 `FORCE ROW LEVEL SECURITY` tables) as `crm_admin` to provision least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`), and seeds the default `b2b-core` SaaS workspace as `crm_app` when `--seed` is passed. It then starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`. Pass `--profile temporal` to Docker Compose to start the optional local Temporal dev server.
 
 ```sh
 ./deploy/single-host/up.sh --seed
@@ -60,7 +60,7 @@ Optional AI gateway variables in `deploy/.env` include `CRM_AI_PROVIDER`, `CRM_A
 
 ### 1. Database on Neon Postgres 18
 
-Create a Neon Postgres 18 project and run migrations `sql/0001_init.sql` through `sql/0029_standalone_auth_and_warrants.sql` (93 tenant-isolated `FORCE RLS` tables plus `pg_trgm`, `tsvector` GIN indexes, and pure SQL `crm_cosine_similarity`) together with `sql/setup-app-role.sql` to create the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`).
+Create a Neon Postgres 18 project and run migrations `sql/0001_init.sql` through `sql/0030_booking_exclusion_and_quote_delivery.sql` (93 tenant-isolated `FORCE RLS` tables plus `pg_trgm`, `btree_gist`, `tsvector` GIN indexes, and pure SQL `crm_cosine_similarity`) together with `sql/setup-app-role.sql` to create the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`).
 
 ```sh
 CRM_APP_PASSWORD=$(openssl rand -hex 24)
@@ -127,7 +127,7 @@ Restore into a fresh, isolated PostgreSQL 18 cluster with the matching CRM schem
    psql -X -qAt -v ON_ERROR_STOP=1 -f deploy/single-host/verify-restore.sql
    ```
 
-3. Require exit code zero and exactly `CRM_RESTORE_READY`. Any error, missing result or `CRM_RESTORE_NOT_READY` means keep traffic and workers stopped. Review the reported privilege categories and rerun the check after correcting the target. The check reads PostgreSQL catalogs for the schema through migration 0028. It cannot verify passwords, row contents or tenant policy semantics.
+3. Require exit code zero and exactly `CRM_RESTORE_READY`. Any error, missing result or `CRM_RESTORE_NOT_READY` means keep traffic and workers stopped. Review the reported privilege categories and rerun the check after correcting the target. The check reads PostgreSQL catalogs for the schema through migration 0030. It cannot verify passwords, row contents or tenant policy semantics.
 4. Check worker discovery before resuming senders. With a fresh app login, row security on and no active organization, compare the results of `crm_discover_active_orgs` and `crm_connections_due_orgs` against known eligible organizations. Forced row security can silently hide every organization when a restored function has the wrong owner. Each function needs a trusted owner independent of both service roles, with superuser or `BYPASSRLS` status, schema usage and read access to its source tables. Preserve the hardened search path from migration 0020. Never grant bypass to the app. Keep traffic stopped if discovery or permissions are unexpected.
 5. A scheduler column failure requires checking the type and name of `crm_cadence_runs.scheduler_polled_at` and following the upgrade instructions below for earlier approval-only candidates. Verify actual app and backup logins, compare records to a trusted snapshot and test tenant isolation. Reconcile uncertain dispatch claims against external acknowledgements before resuming senders.
 
@@ -155,7 +155,35 @@ SQL
 )
 ```
 
-For the combined release, apply migrations through `0028` from the combined checkout. Require exit code zero, no diff and the 28-file digest `9c05f8dc2d3110f8100e1ffc5520bdff71f1f119d000422b6f2adab781552f42`. Stop on a missing ledger, an unexpected entry or any mismatch. Investigate the private `0026` candidate as described [below](#cadence-dispatch-upgrades-and-recovery). Never edit checksums to pass this check or run an older migration job against a newer ledger.
+For the combined release, apply migrations through `0030` from the combined checkout. Require exit code zero, no diff and the 30-file digest `a0d9c557f697de43753144d90bfcb5b5646b4a605acdbd19a06c222905037173`. Stop on a missing ledger, an unexpected entry or any mismatch. Investigate the private `0026` candidate as described [below](#cadence-dispatch-upgrades-and-recovery). Never edit checksums to pass this check or run an older migration job against a newer ledger.
+
+## Pre-flight check before migration 0030
+
+Migration [`0030_booking_exclusion_and_quote_delivery.sql`](../sql/0030_booking_exclusion_and_quote_delivery.sql) adds the `crm_bookings_no_overlapping_confirmed_slots` GiST exclusion constraint on `public.crm_bookings` for `status = 'confirmed'`. Before upgrading an existing database, run this read-only check as an administrative `BYPASSRLS` role (or per tenant with `SET LOCAL app.org_id = :'org_id'` when row security is enforced) and verify it returns zero rows.
+
+```sql
+BEGIN READ ONLY;
+SELECT a.org_id,
+       a.host_owner_id,
+       a.id AS booking_a_id,
+       a.slot_start_at AS a_start,
+       a.slot_end_at AS a_end,
+       b.id AS booking_b_id,
+       b.slot_start_at AS b_start,
+       b.slot_end_at AS b_end
+FROM public.crm_bookings a
+JOIN public.crm_bookings b
+  ON a.org_id = b.org_id
+ AND a.host_owner_id = b.host_owner_id
+ AND a.id < b.id
+ AND a.status = 'confirmed'
+ AND b.status = 'confirmed'
+ AND tstzrange(a.slot_start_at, a.slot_end_at, '[)') && tstzrange(b.slot_start_at, b.slot_end_at, '[)')
+ORDER BY a.org_id, a.host_owner_id, a.slot_start_at, a.id, b.id;
+ROLLBACK;
+```
+
+If any pairs are returned, cancel or reschedule one booking in each overlapping pair before running migration `0030`.
 
 ## Pipeline snapshot upgrades and recovery
 

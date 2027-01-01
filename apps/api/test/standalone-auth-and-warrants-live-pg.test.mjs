@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, describe, it } from 'node:test';
 import { applyCrmMigrations, createCrmPool, CrmRepository, withOrgTx } from '@archwayai/crm-db';
-import { SandboxMailTransport } from '@archwayai/crm-mail';
 import { PostgresLocalActionLedger, runWithLocalLedgerActor } from '@archwayai/crm-mcp';
 import { createCrmApp } from '../dist/index.js';
 import { FixtureEvents } from './fixture-events.mjs';
@@ -50,7 +49,19 @@ describe('standalone auth, SCIM deactivation, and PostgreSQL local warrants (liv
     url.password = appPassword;
     appPool = createCrmPool(url.toString());
     appPool.on('error', () => {});
-    mail = new SandboxMailTransport();
+    let mailSeq = 0;
+    mail = {
+      provider: 'resend',
+      sent: [],
+      async send(msg) {
+        this.sent.push(msg);
+        return {
+          provider: 'resend',
+          messageId: `re_standalone_${++mailSeq}`,
+          replyTo: msg.replyTo ?? null,
+        };
+      },
+    };
     events = new FixtureEvents();
 
     // Notice: NO external `ledger` is passed! PostgresLocalActionLedger is wired automatically.

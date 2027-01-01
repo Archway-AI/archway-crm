@@ -83,10 +83,11 @@ BEGIN
       invalid_app := true;
     END IF;
   END LOOP;
-  -- Migration 0026 has 91 CRM tables. Check the sensitive relations by name too.
-  IF table_count < 91 OR EXISTS (
+  -- Migration 0030 has 93 CRM tables. Check the sensitive relations by name too.
+  IF table_count < 93 OR EXISTS (
     SELECT FROM unnest(ARRAY['crm_people','crm_companies','crm_deals','crm_audit_events',
-      'crm_config_revisions','crm_cadence_dispatch_claims','crm_connections_outbox']) AS expected(name)
+      'crm_config_revisions','crm_cadence_dispatch_claims','crm_connections_outbox',
+      'crm_local_users','crm_local_warrants']) AS expected(name)
     WHERE NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace
       AND relname = expected.name AND relkind IN ('r','p'))) THEN
     failures := failures || ARRAY['incomplete CRM schema'];
@@ -155,6 +156,19 @@ BEGIN
     AND attname = 'helpdesk_ticket_json' AND atttypid = 'jsonb'::regtype
     AND NOT attisdropped AND NOT attnotnull AND NOT atthasdef AND attgenerated = '') THEN
     failures := failures || ARRAY['Helpdesk ticket metadata column'];
+  END IF;
+
+  IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = to_regclass('public.crm_bookings')
+    AND conname = 'crm_bookings_no_overlapping_confirmed_slots' AND contype = 'x') THEN
+    failures := failures || ARRAY['booking exclusion constraint'];
+  END IF;
+
+  IF (SELECT count(*) FROM pg_attribute WHERE attrelid = to_regclass('public.crm_quotes')
+    AND NOT attisdropped
+    AND ((attname = 'delivery_status' AND atttypid = 'text'::regtype AND attnotnull)
+      OR (attname = 'delivery_attempts_json' AND atttypid = 'jsonb'::regtype AND attnotnull)
+      OR (attname = 'buyer_room_url' AND atttypid = 'text'::regtype AND NOT attnotnull))) <> 3 THEN
+    failures := failures || ARRAY['quote delivery columns'];
   END IF;
 
   IF cardinality(failures) > 0 THEN
