@@ -232,7 +232,7 @@ class ArchwayCrmClient(V24Mixin, V25Mixin, GtmMixin):
         """Yields matching records across keyset-paginated pages until ``nextCursor`` is exhausted."""
         cap = max(1, int(max_pages))
         next_cursor = cursor
-        prev_cursor_key: Optional[str] = None
+        prev_cursor_key: Optional[str] = json.dumps(cursor, sort_keys=True) if cursor else None
         for _ in range(cap):
             page = self.query_records(
                 object_slug,

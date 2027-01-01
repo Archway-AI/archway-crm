@@ -286,4 +286,62 @@ describe('@archwayai/crm-sdk', () => {
     assert.equal(calls, 3);
     assert.deepEqual(ids, ['row_1', 'row_2', 'row_3']);
   });
+
+  it('stops iterateRecords immediately on echoed initial cursor or key-reordered duplicate cursor', async () => {
+    const initialCursor = { record_id: '00000000-0000-4000-8000-000000000010', sort_value: 42 };
+    let echoCalls = 0;
+    const echoClient = createCrmClient({
+      baseUrl: 'https://api.crm.archwayai.com',
+      token: 'acrm_ag.org_demo.abc123',
+      fetchImpl: async () => {
+        echoCalls += 1;
+        return Response.json({
+          ok: true,
+          rows: [{ id: `echo_${echoCalls}` }],
+          nextCursor: { sort_value: 42, record_id: '00000000-0000-4000-8000-000000000010' },
+        });
+      },
+    });
+
+    const echoIds = [];
+    for await (const row of echoClient.iterateRecords('deal', { cursor: initialCursor, limit: 10, maxPages: 5 })) {
+      echoIds.push(row.id);
+    }
+    assert.equal(echoCalls, 1);
+    assert.deepEqual(echoIds, ['echo_1']);
+
+    let reorderCalls = 0;
+    const reorderPages = [
+      {
+        ok: true,
+        rows: [{ id: 'p1' }],
+        nextCursor: { sort_value: 100, record_id: '00000000-0000-4000-8000-000000000020' },
+      },
+      {
+        ok: true,
+        rows: [{ id: 'p2' }],
+        nextCursor: { record_id: '00000000-0000-4000-8000-000000000020', sort_value: 100 },
+      },
+      {
+        ok: true,
+        rows: [{ id: 'p3_unreachable' }],
+        nextCursor: null,
+      },
+    ];
+    const reorderClient = createCrmClient({
+      baseUrl: 'https://api.crm.archwayai.com',
+      token: 'acrm_ag.org_demo.abc123',
+      fetchImpl: async () => {
+        reorderCalls += 1;
+        return Response.json(reorderPages.shift());
+      },
+    });
+
+    const reorderIds = [];
+    for await (const row of reorderClient.iterateRecords('deal', { limit: 1, maxPages: 5 })) {
+      reorderIds.push(row.id);
+    }
+    assert.equal(reorderCalls, 2);
+    assert.deepEqual(reorderIds, ['p1', 'p2']);
+  });
 });

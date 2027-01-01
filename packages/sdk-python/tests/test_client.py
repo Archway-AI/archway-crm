@@ -304,6 +304,27 @@ class RequestTests(ClientTestCase):
         self.assertEqual([r["id"] for r in rows], ["c1", "c2"])
         self.assertEqual(len(self.server.seen), 2)
 
+    def test_iter_records_stops_on_echoed_initial_or_reordered_cursor(self):
+        initial_cursor = {"record_id": "id1", "sort_value": 42}
+        self.reply(
+            (200, {"ok": True, "rows": [{"id": "r1"}], "nextCursor": {"sort_value": 42, "record_id": "id1"}}),
+            (200, {"ok": True, "rows": [{"id": "r2_unreachable"}], "nextCursor": None}),
+        )
+        rows = list(self.crm.iter_records("deal", cursor=initial_cursor, limit=10, max_pages=5))
+        self.assertEqual([r["id"] for r in rows], ["r1"])
+        self.assertEqual(len(self.server.seen), 1)
+
+        self.server.seen.clear()
+        self.server.replies.clear()
+        self.reply(
+            (200, {"ok": True, "rows": [{"id": "p1"}], "nextCursor": {"sort_value": 100, "record_id": "id2"}}),
+            (200, {"ok": True, "rows": [{"id": "p2"}], "nextCursor": {"record_id": "id2", "sort_value": 100}}),
+            (200, {"ok": True, "rows": [{"id": "p3_unreachable"}], "nextCursor": None}),
+        )
+        rows2 = list(self.crm.iter_records("deal", limit=1, max_pages=5))
+        self.assertEqual([r["id"] for r in rows2], ["p1", "p2"])
+        self.assertEqual(len(self.server.seen), 2)
+
 
 class FailureTests(ClientTestCase):
     def test_api_error_fields(self):

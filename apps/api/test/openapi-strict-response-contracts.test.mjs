@@ -91,14 +91,20 @@ function getResponseSchema(spec, method, routePath, statusCode) {
   return schema.$ref ? resolveRef(spec, schema.$ref) : schema;
 }
 
-function makeContractApp() {
+function makeContractApp(opts = {}) {
+  const rolePolicies = opts.rolePolicies ?? [];
   const client = {
-    query: async () => ({ rows: [], rowCount: 0 }),
+    query: async (sql) => {
+      if (typeof sql === 'string' && sql.includes('crm_role_policies')) {
+        return { rows: rolePolicies, rowCount: rolePolicies.length };
+      }
+      return { rows: [], rowCount: 0 };
+    },
     release: () => {},
   };
   const pool = {
     connect: async () => client,
-    query: async () => ({ rows: [], rowCount: 0 }),
+    query: async (sql) => client.query(sql),
   };
 
   const repo = new Proxy(
@@ -439,6 +445,41 @@ describe('OpenAPI 3.1 strict core response and error contracts (Round 7 P1-4)', 
       getResponseSchema(spec, 'GET', '/v1/objects/{slug}/records/{id}', 404),
       await notFoundRes.json(),
       '404',
+    );
+  });
+
+  it('validates GET /v1/analytics/web-funnel returning { ok: true, funnel: null } for a scoped rep actor against WebFunnelResponse', async () => {
+    const app = makeContractApp({
+      rolePolicies: [
+        {
+          slug: 'scoped_reps',
+          base_role: 'rep',
+          assigned_actor_ids_json: ['rep_scoped_1'],
+          rules_json: { deal: { row_scope: 'owned' } },
+        },
+      ],
+    });
+
+    const res = await app.fetch(
+      new Request('http://local/v1/analytics/web-funnel', {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${TOKEN}`,
+          'x-archway-org-id': ORG_ID,
+          'x-archway-actor-id': 'rep_scoped_1',
+          'x-archway-role': 'rep',
+        },
+      }),
+    );
+    assert.equal(res.status, 200);
+    const payload = await res.json();
+    assert.deepEqual(payload, { ok: true, funnel: null });
+
+    const schema = getResponseSchema(spec, 'GET', '/v1/analytics/web-funnel', 200);
+    validateAgainstOpenApiSchema(spec, schema, payload, 'GET /v1/analytics/web-funnel 200 (scoped)');
+    validateAgainstOpenApiSchema(spec, schema, { ok: true, funnel: { visitors: 42 } }, 'GET /v1/analytics/web-funnel 200 (org)');
+    assert.throws(() =>
+      validateAgainstOpenApiSchema(spec, schema, { ok: true, funnel: 'not-an-object' }, 'invalid funnel'),
     );
   });
 });

@@ -174,56 +174,146 @@ function isSimplePrimitiveTypeSchema(schema: JsonSchema): boolean {
   return keys.length === 1 && keys[0] === 'type' && typeof schema.type === 'string';
 }
 
+function isObjectLikeSchema(schema: JsonSchema): boolean {
+  return schema.type === 'object' || (Array.isArray(schema.type) && schema.type.includes('object'));
+}
+
+function isObjectSchemaWithProperties(schema: JsonSchema): boolean {
+  return (
+    isObjectLikeSchema(schema) &&
+    Boolean(schema.properties) &&
+    typeof schema.properties === 'object' &&
+    !Array.isArray(schema.properties)
+  );
+}
+
+function firstDescription(schemas: JsonSchema[]): string | undefined {
+  for (const s of schemas) {
+    if (typeof s.description === 'string' && s.description.length > 0) {
+      return s.description;
+    }
+  }
+  return undefined;
+}
+
+function stripAnnotationKeys(schema: JsonSchema): JsonSchema {
+  const out: JsonSchema = {};
+  for (const key of Object.keys(schema).sort()) {
+    if (key === 'description' || key === 'default') continue;
+    const val = schema[key];
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      out[key] = stripAnnotationKeys(val as JsonSchema);
+    } else if (Array.isArray(val)) {
+      out[key] = val.map((item) =>
+        item && typeof item === 'object' && !Array.isArray(item) ? stripAnnotationKeys(item as JsonSchema) : item,
+      );
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function mergePropertySchemas(schemas: JsonSchema[], isDiscriminator = false): JsonSchema {
+  if (schemas.length === 1 && !isDiscriminator) return schemas[0]!;
+
+  const desc = firstDescription(schemas);
+
+  const allConstOrEnumString = schemas.every(
+    (v) =>
+      v.type === 'string' &&
+      (('const' in v && typeof v.const === 'string') ||
+        (Array.isArray(v.enum) && v.enum.every((item) => typeof item === 'string'))),
+  );
+  if (allConstOrEnumString) {
+    const vals: string[] = [];
+    for (const v of schemas) {
+      if ('const' in v && typeof v.const === 'string') {
+        if (!vals.includes(v.const)) vals.push(v.const);
+      } else if (Array.isArray(v.enum)) {
+        for (const item of v.enum) {
+          if (typeof item === 'string' && !vals.includes(item)) vals.push(item);
+        }
+      }
+    }
+    if (vals.length > 0 && (isDiscriminator || vals.length > 1)) {
+      return {
+        type: 'string',
+        enum: vals,
+        ...(desc ? { description: desc } : {}),
+      };
+    }
+  }
+
+  if (schemas.every(isObjectSchemaWithProperties)) {
+    const propBuckets = new Map<string, JsonSchema[]>();
+    for (const s of schemas) {
+      for (const [subKey, subSchema] of Object.entries(s.properties as Record<string, JsonSchema>)) {
+        const list = propBuckets.get(subKey) ?? [];
+        list.push(subSchema);
+        propBuckets.set(subKey, list);
+      }
+    }
+
+    const mergedProperties: Record<string, JsonSchema> = {};
+    for (const [subKey, subSchemas] of propBuckets.entries()) {
+      mergedProperties[subKey] = mergePropertySchemas(subSchemas);
+    }
+
+    const reqSets = schemas.map(
+      (s) => new Set(Array.isArray(s.required) ? (s.required as string[]) : []),
+    );
+    const firstReqs = Array.isArray(schemas[0]?.required) ? (schemas[0].required as string[]) : [];
+    const commonRequired = firstReqs.filter((k) => reqSets.every((set) => set.has(k)));
+
+    const firstKeySet = new Set(Object.keys(schemas[0]!.properties as Record<string, JsonSchema>));
+    const samePropertyKeySets = schemas.every((s) => {
+      const keys = Object.keys(s.properties as Record<string, JsonSchema>);
+      return keys.length === firstKeySet.size && keys.every((k) => firstKeySet.has(k));
+    });
+
+    const nullable = schemas.some((s) => Array.isArray(s.type) && s.type.includes('null'));
+    const out: JsonSchema = {
+      type: nullable ? ['object', 'null'] : 'object',
+      properties: mergedProperties,
+    };
+    if (commonRequired.length > 0) out.required = commonRequired;
+    if (samePropertyKeySets && schemas.every((s) => s.additionalProperties === false)) {
+      out.additionalProperties = false;
+    } else if (schemas.some((s) => s.additionalProperties === true)) {
+      out.additionalProperties = true;
+    }
+    return withDescription(out, desc);
+  }
+
+  const normalizedFirst = JSON.stringify(stripAnnotationKeys(schemas[0]!));
+  const structurallyEquivalent = schemas
+    .slice(1)
+    .every((s) => JSON.stringify(stripAnnotationKeys(s)) === normalizedFirst);
+  if (structurallyEquivalent) {
+    return withDescription(schemas[0]!, desc);
+  }
+
+  return withDescription({ anyOf: schemas }, desc);
+}
+
 function mergeObjectUnionBranches(
   branches: JsonSchema[],
   discriminator?: string,
 ): JsonSchema {
-  const mergedProps: Record<string, JsonSchema> = {};
-  const enumBuckets = new Map<string, unknown[]>();
-  const enumCandidate = new Map<string, boolean>();
-
+  const propBuckets = new Map<string, JsonSchema[]>();
   for (const branch of branches) {
     const bProps = (branch.properties ?? {}) as Record<string, JsonSchema>;
     for (const [k, v] of Object.entries(bProps)) {
-      const isConstOrEnumString =
-        v.type === 'string' &&
-        (('const' in v && typeof v.const === 'string') ||
-          (Array.isArray(v.enum) && v.enum.every((item) => typeof item === 'string')));
-
-      if (isConstOrEnumString && enumCandidate.get(k) !== false) {
-        enumCandidate.set(k, true);
-        const list = enumBuckets.get(k) ?? [];
-        if ('const' in v) {
-          if (!list.includes(v.const)) list.push(v.const);
-        } else if (Array.isArray(v.enum)) {
-          for (const item of v.enum) {
-            if (!list.includes(item)) list.push(item);
-          }
-        }
-        enumBuckets.set(k, list);
-      } else {
-        enumCandidate.set(k, false);
-      }
-
-      if (!(k in mergedProps)) {
-        mergedProps[k] = v;
-      } else if (!mergedProps[k]?.properties && v.properties) {
-        mergedProps[k] = v;
-      }
+      const list = propBuckets.get(k) ?? [];
+      list.push(v);
+      propBuckets.set(k, list);
     }
   }
 
-  for (const [k, isEnum] of enumCandidate.entries()) {
-    if (!isEnum) continue;
-    const vals = enumBuckets.get(k) ?? [];
-    if (vals.length > 0 && (k === discriminator || vals.length > 1)) {
-      const existingDesc = typeof mergedProps[k]?.description === 'string' ? mergedProps[k].description : undefined;
-      mergedProps[k] = {
-        type: 'string',
-        enum: vals,
-        ...(existingDesc ? { description: existingDesc } : {}),
-      };
-    }
+  const mergedProps: Record<string, JsonSchema> = {};
+  for (const [k, list] of propBuckets.entries()) {
+    mergedProps[k] = mergePropertySchemas(list, k === discriminator);
   }
 
   const branchReqs = branches.map((b) => new Set(Array.isArray(b.required) ? (b.required as string[]) : []));

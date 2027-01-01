@@ -115,6 +115,19 @@ export function verifyArchwayWebhookSignature(input: {
   return { valid: true, timestamp: ts };
 }
 
+function canonicalJsonKey(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? 'null' : canonicalJsonKey(item))).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJsonKey(v)}`).join(',')}}`;
+}
+
 export function createCrmClient(cfg: CrmClientConfig) {
   const baseUrl = cfg.baseUrl.replace(/\/+$/, '');
   const fetchFn = cfg.fetchImpl ?? fetch;
@@ -211,7 +224,8 @@ export function createCrmClient(cfg: CrmClientConfig) {
       const { maxPages = 100, cursor: initialCursor, ...rest } = opts;
       const cap = Math.max(1, Math.floor(maxPages));
       let cursor: RecordQueryCursor | string | null | undefined = initialCursor;
-      let prevCursorKey: string | null = null;
+      let prevCursorKey: string | null =
+        initialCursor != null && initialCursor !== '' ? canonicalJsonKey(initialCursor) : null;
       for (let page = 0; page < cap; page += 1) {
         const body: QueryRecordsOptions = cursor !== undefined ? { ...rest, cursor } : { ...rest };
         const res = await request<QueryRecordsResponse<T>>(
@@ -224,7 +238,7 @@ export function createCrmClient(cfg: CrmClientConfig) {
           yield row;
         }
         if (!res.nextCursor) break;
-        const nextCursorKey = JSON.stringify(res.nextCursor);
+        const nextCursorKey = canonicalJsonKey(res.nextCursor);
         if (nextCursorKey === prevCursorKey) break;
         prevCursorKey = nextCursorKey;
         cursor = res.nextCursor;

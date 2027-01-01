@@ -511,7 +511,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     CatalogBootstrapResponse: reqEnv({ products: anyArr, price_books: anyArr, fx_rates: anyArr, calendars: anyArr }),
     AttributionTouchResponse: reqEnv({ touch: anyObj }),
     AttributionReportResponse: reqEnv({ attribution: anyObj }),
-    WebFunnelResponse: reqEnv({ funnel: anyObj }),
+    WebFunnelResponse: reqEnv({ funnel: { anyOf: [anyObj, { type: 'null' }] } }),
     RenewalRadarResponse: reqEnv({ renewals: { anyOf: [anyObj, { type: 'null' }] } }),
     PipelineWaterfallResponse: reqEnv({ waterfall: anyObj }),
     ExecutiveDigestResponse: reqEnv({
