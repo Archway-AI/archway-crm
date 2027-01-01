@@ -103,6 +103,7 @@ DECLARE
     'crm_local_warrants',
     'crm_rest_idempotency_keys',
     'crm_buyer_effect_outbox',
+    'crm_agent_mutation_budgets',
     'crm_audit_events',
     'crm_config_revisions'
   ];

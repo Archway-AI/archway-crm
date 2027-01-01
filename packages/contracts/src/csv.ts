@@ -4,10 +4,37 @@ import {
   resolveConsentEntries,
 } from './importers.js';
 
+export interface ParsedCsvCellEntry {
+  columnIndex: number;
+  rawHeader: string;
+  normalizedHeader: string;
+  targetField: string;
+  value: string;
+}
+
+export interface NormalizedHeaderCollision {
+  normalizedHeader: string;
+  rawHeaders: string[];
+  columnIndices: number[];
+  warning: string;
+}
+
+export interface CsvParseRowError {
+  rowIndex: number;
+  column: string;
+  value: string;
+  message: string;
+}
+
 export interface ParsedCsvResult {
   headers: string[];
+  rawHeaders: string[];
   rows: Record<string, unknown>[];
+  rawRows: ParsedCsvCellEntry[][];
   rawRowCount: number;
+  headerCollisions: NormalizedHeaderCollision[];
+  warnings: string[];
+  errors: CsvParseRowError[];
 }
 
 const DEFAULT_COLUMN_ALIASES: Record<string, Record<string, string>> = {
@@ -87,6 +114,16 @@ const DEFAULT_COLUMN_ALIASES: Record<string, Record<string, string>> = {
     deal_id: 'external_id',
     opportunity_id: 'external_id',
   },
+  quote: {
+    title: 'title',
+    deal_id: 'deal_id',
+    version_num: 'version_num',
+    status: 'status',
+    total: 'total_cents',
+    total_cents: 'total_cents',
+    currency: 'currency',
+    expires_at: 'expires_at',
+  },
 };
 
 function parseCsvLine(text: string): string[][] {
@@ -137,7 +174,7 @@ function parseCsvLine(text: string): string[][] {
   return rows;
 }
 
-function normalizeHeader(raw: string): string {
+export function normalizeCsvHeader(raw: string): string {
   return raw
     .trim()
     .toLowerCase()
@@ -145,23 +182,68 @@ function normalizeHeader(raw: string): string {
     .replace(/^_+|_+$/g, '');
 }
 
-function coerceValue(targetField: string, rawHeader: string, rawVal: string): unknown {
-  if (rawVal === '') return undefined;
-  if (
-    targetField === 'amount_cents' ||
-    targetField === 'arr_cents' ||
-    targetField === 'annual_revenue_cents' ||
-    targetField === 'estimated_arr_cents'
-  ) {
-    const parsed = parseMoneyCentsDetailed(rawVal, { alreadyCents: rawHeader.endsWith('_cents') });
-    if (parsed.cents !== undefined) return parsed.cents;
-    return rawVal;
+export function detectNormalizedHeaderCollisions(rawHeaders: readonly string[]): NormalizedHeaderCollision[] {
+  const byNorm = new Map<string, { rawHeaders: string[]; columnIndices: number[] }>();
+  for (let idx = 0; idx < rawHeaders.length; idx++) {
+    const rawHeader = rawHeaders[idx] ?? '';
+    const norm = normalizeCsvHeader(rawHeader);
+    if (!norm) continue;
+    const group = byNorm.get(norm) ?? { rawHeaders: [], columnIndices: [] };
+    group.rawHeaders.push(rawHeader);
+    group.columnIndices.push(idx);
+    byNorm.set(norm, group);
+  }
+  const collisions: NormalizedHeaderCollision[] = [];
+  for (const [normalizedHeader, group] of byNorm.entries()) {
+    if (group.columnIndices.length <= 1) continue;
+    const uniqueRaw = [...new Set(group.rawHeaders)];
+    const warning =
+      uniqueRaw.length === 1
+        ? `Normalized header collision: duplicate header "${uniqueRaw[0]}" (columns ${group.columnIndices.map((i) => i + 1).join(', ')} normalize to "${normalizedHeader}")`
+        : uniqueRaw.length === 2
+          ? `Normalized header collision: "${uniqueRaw[0]}" and "${uniqueRaw[1]}" (both normalize to "${normalizedHeader}")`
+          : `Normalized header collision: ${uniqueRaw.slice(0, -1).map((h) => `"${h}"`).join(', ')}, and "${uniqueRaw[uniqueRaw.length - 1]}" (all normalize to "${normalizedHeader}")`;
+    collisions.push({
+      normalizedHeader,
+      rawHeaders: group.rawHeaders,
+      columnIndices: group.columnIndices,
+      warning,
+    });
+  }
+  return collisions;
+}
+
+const MONEY_COERCE_FIELDS = new Set([
+  'amount_cents',
+  'arr_cents',
+  'annual_revenue_cents',
+  'estimated_arr_cents',
+  'total_cents',
+]);
+
+function coerceValue(
+  targetField: string,
+  rawHeader: string,
+  rawVal: string,
+): { value: unknown; error?: string } {
+  if (rawVal === '') return { value: undefined };
+  const isCentsHeader = rawHeader.endsWith('_cents');
+  if (MONEY_COERCE_FIELDS.has(targetField) || isCentsHeader || targetField.endsWith('_cents')) {
+    const parsed = parseMoneyCentsDetailed(rawVal, { alreadyCents: isCentsHeader });
+    if (parsed.cents !== undefined) return { value: parsed.cents };
+    if (parsed.invalid) {
+      return {
+        value: undefined,
+        error: parsed.warning ?? `Invalid monetary value "${rawVal}"`,
+      };
+    }
+    return { value: rawVal };
   }
   if (targetField === 'relationship_score' || targetField === 'probability_bps') {
     const num = Number(rawVal);
-    return Number.isFinite(num) ? Math.round(num) : undefined;
+    return { value: Number.isFinite(num) ? Math.round(num) : undefined };
   }
-  return rawVal;
+  return { value: rawVal };
 }
 
 const STANDARD_OBJECT_COLUMNS: Record<string, ReadonlySet<string>> = {
@@ -217,6 +299,16 @@ const STANDARD_OBJECT_COLUMNS: Record<string, ReadonlySet<string>> = {
     'external_id',
     'custom_fields',
   ]),
+  quote: new Set([
+    'deal_id',
+    'version_num',
+    'title',
+    'status',
+    'total_cents',
+    'currency',
+    'expires_at',
+    'custom_fields',
+  ]),
 };
 
 const FORBIDDEN_CUSTOM_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -226,9 +318,20 @@ export function parseCsvRecords(
   objectSlug: string,
   columnMap?: Record<string, string>,
 ): ParsedCsvResult {
-  const matrix = parseCsvLine(csvText.trim());
+  const matrix = parseCsvLine(csvText.replace(/^\uFEFF/, '').trim());
   if (matrix.length < 2) {
-    return { headers: matrix[0] ?? [], rows: [], rawRowCount: 0 };
+    const rawHeaders = matrix[0] ?? [];
+    const headerCollisions = detectNormalizedHeaderCollisions(rawHeaders);
+    return {
+      headers: rawHeaders,
+      rawHeaders,
+      rows: [],
+      rawRows: [],
+      rawRowCount: 0,
+      headerCollisions,
+      warnings: headerCollisions.map((c) => c.warning),
+      errors: [],
+    };
   }
 
   const rawHeaders = matrix[0]!;
@@ -236,31 +339,61 @@ export function parseCsvRecords(
   const aliases = DEFAULT_COLUMN_ALIASES[objectSlug] ?? {};
   const standardCols = STANDARD_OBJECT_COLUMNS[objectSlug];
   const mappedHeaders = rawHeaders.map((h) => {
-    const norm = normalizeHeader(h);
+    const norm = normalizeCsvHeader(h);
     return columnMap?.[h] ?? columnMap?.[norm] ?? aliases[norm] ?? norm;
   });
 
+  const headerCollisions = detectNormalizedHeaderCollisions(rawHeaders);
+  const warnings: string[] = headerCollisions.map((c) => c.warning);
+  const errors: CsvParseRowError[] = [];
+
   const rows: Record<string, unknown>[] = [];
+  const rawRows: ParsedCsvCellEntry[][] = [];
   for (let i = 1; i < matrix.length; i++) {
     const cells = matrix[i]!;
     const rec: Record<string, unknown> = {};
     const customFields: Record<string, unknown> = {};
+    const rawEntries: ParsedCsvCellEntry[] = [];
     const rawConsentEntries: Array<readonly [string, unknown]> = [];
+    const rowErrors: Array<{ column: string; value: string; message: string }> = [];
+
     for (let c = 0; c < mappedHeaders.length; c++) {
+      const rawHeaderOriginal = rawHeaders[c] ?? '';
       const targetField = mappedHeaders[c]!;
-      const rawHeader = normalizeHeader(rawHeaders[c] ?? '');
+      const rawHeader = normalizeCsvHeader(rawHeaderOriginal);
       const rawCell = cells[c] ?? '';
+      rawEntries.push({
+        columnIndex: c,
+        rawHeader: rawHeaderOriginal,
+        normalizedHeader: rawHeader,
+        targetField,
+        value: rawCell,
+      });
+
       if (!isRawImport && objectSlug === 'person' && (isConsentImportColumn(rawHeader) || targetField === 'consent_state')) {
         if (rawCell !== '') {
           rawConsentEntries.push([isConsentImportColumn(rawHeader) ? rawHeader : 'consent_state', rawCell]);
         }
         continue;
       }
-      const val = isRawImport
-        ? rawCell === ''
-          ? undefined
-          : rawCell
-        : coerceValue(targetField, rawHeader, rawCell);
+
+      let val: unknown;
+      if (isRawImport) {
+        val = rawCell === '' ? undefined : rawCell;
+      } else {
+        const coerced = coerceValue(targetField, rawHeader, rawCell);
+        if (coerced.error) {
+          rowErrors.push({
+            column: rawHeaderOriginal || targetField,
+            value: rawCell,
+            message: coerced.error,
+          });
+          warnings.push(`Row ${i}: column "${rawHeaderOriginal || targetField}" — ${coerced.error}`);
+          continue;
+        }
+        val = coerced.value;
+      }
+
       if (val === undefined || !targetField) continue;
       if (standardCols) {
         if (targetField === 'custom_fields') {
@@ -293,7 +426,12 @@ export function parseCsvRecords(
       }
     }
     if (!isRawImport && objectSlug === 'person' && rawConsentEntries.length > 0) {
-      const resolvedConsent = resolveConsentEntries(rawConsentEntries, 'csv', String(rec.primary_email_norm ?? 'contact'));
+      const resolvedConsent = resolveConsentEntries(
+        rawConsentEntries,
+        'csv',
+        String(rec.primary_email_norm ?? 'contact'),
+        warnings,
+      );
       if (resolvedConsent) {
         rec.consent_state = resolvedConsent;
       } else if (rawConsentEntries.some(([k, v]) => k === 'consent_state' && String(v).trim().toLowerCase() === 'unknown')) {
@@ -303,8 +441,24 @@ export function parseCsvRecords(
     if (Object.keys(customFields).length > 0) {
       rec.custom_fields = customFields;
     }
-    if (Object.keys(rec).length > 0) rows.push(rec);
+    if (Object.keys(rec).length > 0 || rowErrors.length > 0) {
+      const rowIndex = rows.length;
+      rows.push(rec);
+      rawRows.push(rawEntries);
+      for (const re of rowErrors) {
+        errors.push({ rowIndex, ...re });
+      }
+    }
   }
 
-  return { headers: mappedHeaders, rows, rawRowCount: rows.length };
+  return {
+    headers: mappedHeaders,
+    rawHeaders,
+    rows,
+    rawRows,
+    rawRowCount: rows.length,
+    headerCollisions,
+    warnings,
+    errors,
+  };
 }

@@ -88,3 +88,4 @@ expect_failure 'function search path' 'ALTER FUNCTION public.crm_connections_due
 expect_failure 'function search path' 'ALTER FUNCTION public.crm_buyer_effect_due_orgs(integer) RESET search_path'
 expect_failure 'similarity function grant' 'REVOKE EXECUTE ON FUNCTION public.crm_cosine_similarity(real[], real[]) FROM crm_app'
 expect_failure 'tenant helper grant' 'REVOKE EXECUTE ON FUNCTION public.archway_org_id() FROM crm_app'
+expect_failure 'idempotency receipt_uncertain state' 'ALTER TABLE public.crm_rest_idempotency_keys DROP CONSTRAINT crm_rest_idempotency_keys_state_check'

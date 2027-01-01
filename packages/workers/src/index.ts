@@ -1213,6 +1213,7 @@ export async function runChunkedCsvIngest(
   failedRows: number;
   errorCsv: string;
   jobIds: string[];
+  warnings: string[];
 }> {
   const parsed = parseCsvRecords(input.csvText, input.objectSlug);
   const chunkSize = Math.max(1, Math.min(input.chunkSize ?? 250, 1000));
@@ -1225,8 +1226,29 @@ export async function runChunkedCsvIngest(
   const csvEscape = (v: string) =>
     /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
 
-  for (let offset = 0; offset < parsed.rows.length; offset += chunkSize) {
-    const slice = parsed.rows.slice(offset, offset + chunkSize);
+  const parseErrorsByRow = new Map<number, string[]>();
+  for (const err of parsed.errors) {
+    const list = parseErrorsByRow.get(err.rowIndex) ?? [];
+    list.push(err.message);
+    parseErrorsByRow.set(err.rowIndex, list);
+  }
+
+  const validIndexedRows: Array<{ originalRowIndex: number; row: Record<string, unknown> }> = [];
+  for (let i = 0; i < parsed.rows.length; i++) {
+    const row = parsed.rows[i]!;
+    const rowParseErrors = parseErrorsByRow.get(i);
+    if (rowParseErrors && rowParseErrors.length > 0) {
+      failedRows += 1;
+      const keyVal = String(row[input.uniqueField] ?? '');
+      errorLines.push(`${i + 1},${csvEscape(keyVal)},${csvEscape(rowParseErrors.join('; '))}`);
+      continue;
+    }
+    validIndexedRows.push({ originalRowIndex: i, row });
+  }
+
+  for (let offset = 0; offset < validIndexedRows.length; offset += chunkSize) {
+    const indexedSlice = validIndexedRows.slice(offset, offset + chunkSize);
+    const slice = indexedSlice.map((entry) => entry.row);
     const job = await deps.repo.createBulkIngestJob(ctx, input.objectSlug, input.uniqueField, slice);
     chunksProcessed += 1;
     jobIds.push(String(job.id));
@@ -1235,7 +1257,8 @@ export async function runChunkedCsvIngest(
 
     const errs = (job.error_summary_json as Array<{ rowIndex: number; message: string }>) ?? [];
     for (const e of errs) {
-      const globalIdx = offset + e.rowIndex + 1;
+      const entry = indexedSlice[e.rowIndex];
+      const globalIdx = (entry ? entry.originalRowIndex : offset + e.rowIndex) + 1;
       const keyVal = String(slice[e.rowIndex]?.[input.uniqueField] ?? '');
       errorLines.push(`${globalIdx},${csvEscape(keyVal)},${csvEscape(e.message)}`);
     }
@@ -1248,6 +1271,7 @@ export async function runChunkedCsvIngest(
     failedRows,
     errorCsv: errorLines.join('\n'),
     jobIds,
+    warnings: parsed.warnings,
   };
 }
 

@@ -499,7 +499,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       typeof parsedBody.default_pipeline_slug === 'string' && parsedBody.default_pipeline_slug.trim()
         ? parsedBody.default_pipeline_slug.trim()
         : undefined;
-    const { companies, people, deals, warnings } = parseIncumbentCrmExport(
+    const { companies, people, deals, listAssignments, warnings } = parseIncumbentCrmExport(
       source,
       {
         companiesCsv: String(parsedBody.companies_csv ?? ''),
@@ -565,6 +565,13 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       totalDealAmountByCurrency[ccy] = (totalDealAmountByCurrency[ccy] ?? 0) + cents;
     }
 
+    const plannedListSlugs = new Set<string>();
+    const plannedMemberships = new Set<string>();
+    for (const assign of listAssignments) {
+      plannedListSlugs.add(assign.listSlug);
+      plannedMemberships.add(`${assign.listSlug}:${assign.email.toLowerCase()}`);
+    }
+
     const dryRun = Boolean(parsedBody.dry_run);
     const wouldCreate = { companies: companiesCreate, people: peopleCreate, deals: dealsCreate };
     const wouldUpdate = { companies: companiesUpdate, people: peopleUpdate, deals: dealsUpdate };
@@ -579,10 +586,21 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         import_batch_id: importBatchId,
         imported: dryRun
           ? { companies: 0, people: 0, deals: 0, lists: 0, listEntries: 0 }
-          : { companies: companies.length, people: people.length, deals: deals.length, lists: 0, listEntries: 0 },
+          : {
+              companies: companies.length,
+              people: people.length,
+              deals: deals.length,
+              lists: plannedListSlugs.size,
+              listEntries: plannedMemberships.size,
+            },
         would_create: wouldCreate,
         would_update: wouldUpdate,
-        ...(dryRun ? {} : { created: wouldCreate, updated: wouldUpdate }),
+        ...(dryRun
+          ? {
+              lists_planned: plannedListSlugs.size,
+              list_memberships_planned: plannedMemberships.size,
+            }
+          : { created: wouldCreate, updated: wouldUpdate }),
         conflicts: [],
         suppressed_contacts: suppressedContacts,
         total_deal_amount_by_currency: totalDealAmountByCurrency,

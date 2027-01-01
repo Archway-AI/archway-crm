@@ -83,11 +83,12 @@ BEGIN
       invalid_app := true;
     END IF;
   END LOOP;
-  -- Migration 0032 has 95 CRM tables. Check the sensitive relations by name too.
-  IF table_count < 95 OR EXISTS (
+  -- Migration 0033 has 96 CRM tables. Check the sensitive relations by name too.
+  IF table_count < 96 OR EXISTS (
     SELECT FROM unnest(ARRAY['crm_people','crm_companies','crm_deals','crm_audit_events',
       'crm_config_revisions','crm_cadence_dispatch_claims','crm_connections_outbox',
-      'crm_local_users','crm_local_warrants','crm_rest_idempotency_keys','crm_buyer_effect_outbox']) AS expected(name)
+      'crm_local_users','crm_local_warrants','crm_rest_idempotency_keys','crm_buyer_effect_outbox',
+      'crm_agent_mutation_budgets']) AS expected(name)
     WHERE NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace
       AND relname = expected.name AND relkind IN ('r','p'))) THEN
     failures := failures || ARRAY['incomplete CRM schema'];
@@ -171,6 +172,12 @@ BEGIN
       OR (attname = 'delivery_attempts_json' AND atttypid = 'jsonb'::regtype AND attnotnull)
       OR (attname = 'buyer_room_url' AND atttypid = 'text'::regtype AND NOT attnotnull))) <> 3 THEN
     failures := failures || ARRAY['quote delivery columns'];
+  END IF;
+
+  IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = to_regclass('public.crm_rest_idempotency_keys')
+    AND conname = 'crm_rest_idempotency_keys_state_check'
+    AND pg_get_constraintdef(oid) LIKE '%receipt_uncertain%') THEN
+    failures := failures || ARRAY['idempotency receipt_uncertain state'];
   END IF;
 
   IF cardinality(failures) > 0 THEN

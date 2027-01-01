@@ -3074,6 +3074,7 @@ async function main() {
       assert.equal(adminExport.headers.get('x-export-limit-rows'), '10000');
       assert.equal(adminExport.headers.get('x-export-limit-bytes'), String(25 * 1024 * 1024));
       assert.ok(adminExport.text.includes("'=SUM(1,2)"), `Expected formula neutralization in:\n${adminExport.text}`);
+      assert.ok(adminExport.text.includes(',500000,'), `Expected exact integer minor units 500000 under arr_cents in:\n${adminExport.text}`);
 
       const parsedAdmin = parsePreviewCsv(adminExport.text);
       const dbRows = (
@@ -3112,7 +3113,8 @@ async function main() {
       assert.equal(aliceExport.status, 200, aliceExport.text);
       assert.equal(aliceExport.headers.get('x-export-row-count'), '1');
       assert.equal(aliceExport.text.includes('Bob Confidential Co'), false);
-      assert.equal(aliceExport.text.includes('5000.00'), false, 'Hidden field arr_cents must be masked in CSV export');
+      assert.equal(aliceExport.text.includes('arr_cents'), false, 'Hidden header arr_cents must be stripped in CSV export');
+      assert.equal(aliceExport.text.includes('500000'), false, 'Hidden field arr_cents value must be masked in CSV export');
       return 'headers exact, formula neutralized, RBAC masked arr_cents + row_scope, 2/2 reconciled with PG18';
     });
 
@@ -3199,9 +3201,9 @@ async function main() {
       }
 
       // Assert exact schema & migration counts + worker SECURITY DEFINER org discovery via crm_app
-      assert.equal(pgMeta.rows[0]?.rls_tables, 95, `Expected 95 FORCE RLS tables, got ${pgMeta.rows[0]?.rls_tables}`);
+      assert.equal(pgMeta.rows[0]?.rls_tables, 96, `Expected 96 FORCE RLS tables, got ${pgMeta.rows[0]?.rls_tables}`);
       const migCount = (await adminPool.query(`SELECT COUNT(*)::int AS c FROM public.crm_schema_migrations`)).rows[0].c;
-      assert.equal(migCount, 32, `Expected 32 applied migrations, got ${migCount}`);
+      assert.equal(migCount, 33, `Expected 33 applied migrations, got ${migCount}`);
 
       const activeOrgs = (await appPool.query(`SELECT org_id FROM public.crm_discover_active_orgs(100)`)).rows.map((r) => r.org_id);
       assert.ok(activeOrgs.includes(j26Org), 'crm_discover_active_orgs must discover active org under crm_app');
@@ -3240,7 +3242,7 @@ async function main() {
       );
       await backupPool.end();
       backupPool = undefined;
-      return 'verify-restore.sql=CRM_RESTORE_READY (95 RLS tables, 32 migrations); backup role reads claims+outbox & denies writes';
+      return 'verify-restore.sql=CRM_RESTORE_READY (96 RLS tables, 33 migrations); backup role reads claims+outbox & denies writes';
     });
 
     // -------------------------------------------------------------------------

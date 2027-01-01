@@ -68,12 +68,24 @@ function readCsvValue(slug: string, row: Record<string, unknown>, key: string): 
   return row[key] ?? values[key];
 }
 
+function isMinorUnitHeader(label: string): boolean {
+  return label
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .endsWith('_cents');
+}
+
 function formatCsvValue(value: unknown, column: DirectoryCsvColumn): string {
   if (value === null || value === undefined || value === '') return '';
   if (column.money || column.key.endsWith('_cents')) {
     const cents = Number(value);
     // An unreadable amount is exported as stored, so the file never shows NaN or a made-up zero.
-    if (Number.isFinite(cents)) return (cents / 100).toFixed(2);
+    if (Number.isFinite(cents)) {
+      const headerLabel = column.label ?? humanizeKey(column.key);
+      return isMinorUnitHeader(headerLabel) ? String(Math.trunc(cents)) : (cents / 100).toFixed(2);
+    }
   }
   // Numbers cannot carry a formula, and quoting a negative one would turn it into text.
   if (typeof value === 'number') return String(value);

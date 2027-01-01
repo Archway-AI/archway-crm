@@ -1186,25 +1186,37 @@ export async function runCli(argv: string[]): Promise<number> {
     for await (const rawLine of rl) {
       const line = rawLine.trim();
       if (!line) continue;
+      let isNotification = false;
       let parsedId: string | number | null = null;
       try {
-        const rpc = JSON.parse(line) as { id?: string | number | null };
-        parsedId = rpc.id ?? null;
+        const rpc = JSON.parse(line) as Record<string, unknown>;
+        const isObj = Boolean(rpc) && typeof rpc === 'object' && !Array.isArray(rpc);
+        const hasId = isObj && Object.prototype.hasOwnProperty.call(rpc, 'id') && rpc.id !== undefined;
+        isNotification = isObj && rpc.jsonrpc === '2.0' && typeof rpc.method === 'string' && !hasId;
+        parsedId = hasId ? ((rpc.id as string | number | null) ?? null) : null;
         const res = await fetch(`${apiUrl}/v1/mcp`, {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
             authorization: `Bearer ${token}`,
             ...(orgId ? { 'x-archway-org-id': orgId } : {}),
           },
           body: line,
         });
-        const text = await res.text();
+        const text = (await res.text()).trim();
+        if (isNotification || res.status === 202 || res.status === 204 || !text) {
+          continue;
+        }
         process.stdout.write(`${text.replace(/\r?\n/g, ' ')}\n`);
       } catch (err) {
+        if (isNotification) {
+          continue;
+        }
         const msg = err instanceof Error ? err.message : String(err);
+        const code = err instanceof SyntaxError ? -32700 : -32603;
         process.stdout.write(
-          `${JSON.stringify({ jsonrpc: '2.0', id: parsedId, error: { code: -32603, message: msg } })}\n`,
+          `${JSON.stringify({ jsonrpc: '2.0', id: parsedId, error: { code, message: msg } })}\n`,
         );
       }
     }

@@ -371,12 +371,20 @@ export function parseMoneyCentsDetailed(
   opts: { numberFormat?: MigrationNumberFormat; currency?: string; alreadyCents?: boolean } = {},
 ): ParsedMoneyResult {
   const numberFormat: MigrationNumberFormat = opts.numberFormat ?? 'auto';
+  const rejectFractionalCents = (valueText: string): ParsedMoneyResult => ({
+    cents: undefined,
+    invalid: true,
+    warning: `Fractional value "${valueText}" is invalid for integer *_cents column; use integer cents or rename column to "amount"`,
+  });
   if (raw === undefined || raw === null) return { cents: undefined };
   if (typeof raw === 'number') {
     if (!Number.isFinite(raw) || raw < 0) {
       return { cents: undefined, invalid: true, warning: `invalid monetary value "${String(raw)}"` };
     }
-    const cents = opts.alreadyCents ? Math.round(raw) : Math.round(raw * 100);
+    if (opts.alreadyCents && !Number.isInteger(raw)) {
+      return rejectFractionalCents(String(raw));
+    }
+    const cents = opts.alreadyCents ? Math.trunc(raw) : Math.round(raw * 100);
     if (!Number.isSafeInteger(cents)) {
       return { cents: undefined, invalid: true, warning: `out-of-range monetary value "${String(raw)}"` };
     }
@@ -453,6 +461,7 @@ export function parseMoneyCentsDetailed(
           warning: `EU-formatted monetary value "${rawStr}" conflicts with number_format="us"`,
         };
       }
+      if (opts.alreadyCents) return rejectFractionalCents(rawStr);
       return toCents(Number(s.replace(/\./g, '').replace(',', '.')));
     }
     if (dotCount !== 1 || !/^\d{1,3}(?:,\d{3})+\.\d+$/.test(s)) {
@@ -465,6 +474,7 @@ export function parseMoneyCentsDetailed(
         warning: `US-formatted monetary value "${rawStr}" conflicts with number_format="eu"`,
       };
     }
+    if (opts.alreadyCents) return rejectFractionalCents(rawStr);
     return toCents(Number(s.replace(/,/g, '')));
   }
 
@@ -506,6 +516,7 @@ export function parseMoneyCentsDetailed(
           warning: `EU decimal comma "${rawStr}" conflicts with number_format="us"`,
         };
       }
+      if (opts.alreadyCents) return rejectFractionalCents(rawStr);
       return toCents(Number(`${intPart}.${fracPart}`));
     }
     if (fracPart.length === 1 || fracPart.length === 2) {
@@ -516,11 +527,23 @@ export function parseMoneyCentsDetailed(
           warning: `EU decimal comma "${rawStr}" conflicts with number_format="us"`,
         };
       }
+      if (opts.alreadyCents) return rejectFractionalCents(rawStr);
       return toCents(Number(`${intPart}.${fracPart}`));
     }
     if (fracPart.length === 3 && intPart.length >= 1 && intPart.length <= 3 && intPart !== '0') {
       if (numberFormat === 'us') return toCents(Number(`${intPart}${fracPart}`));
-      if (numberFormat === 'eu') return toCents(Number(`${intPart}.${fracPart}`));
+      if (numberFormat === 'eu') {
+        if (opts.alreadyCents) return rejectFractionalCents(rawStr);
+        return toCents(Number(`${intPart}.${fracPart}`));
+      }
+      if (opts.alreadyCents) {
+        return {
+          cents: undefined,
+          invalid: true,
+          ambiguous: true,
+          warning: `ambiguous monetary format "${rawStr}" (3 digits after comma); pass integer cents or number_format="us"`,
+        };
+      }
       const parsed = toCents(Number(`${intPart}${fracPart}`));
       return {
         ...parsed,
@@ -535,6 +558,7 @@ export function parseMoneyCentsDetailed(
         warning: `EU decimal comma "${rawStr}" conflicts with number_format="us"`,
       };
     }
+    if (opts.alreadyCents) return rejectFractionalCents(rawStr);
     return toCents(Number(`${intPart}.${fracPart}`));
   }
 
@@ -548,6 +572,7 @@ export function parseMoneyCentsDetailed(
         warning: `US decimal dot "${rawStr}" conflicts with number_format="eu"`,
       };
     }
+    if (opts.alreadyCents) return rejectFractionalCents(rawStr);
     return toCents(Number(s));
   }
   if (fracPart.length === 1 || fracPart.length === 2) {
@@ -558,11 +583,23 @@ export function parseMoneyCentsDetailed(
         warning: `US decimal dot "${rawStr}" conflicts with number_format="eu"`,
       };
     }
+    if (opts.alreadyCents) return rejectFractionalCents(rawStr);
     return toCents(Number(s));
   }
   if (fracPart.length === 3 && intPart.length >= 1 && intPart.length <= 3 && intPart !== '0') {
     if (numberFormat === 'eu') return toCents(Number(`${intPart}${fracPart}`));
-    if (numberFormat === 'us') return toCents(Number(s));
+    if (numberFormat === 'us') {
+      if (opts.alreadyCents) return rejectFractionalCents(rawStr);
+      return toCents(Number(s));
+    }
+    if (opts.alreadyCents) {
+      return {
+        cents: undefined,
+        invalid: true,
+        ambiguous: true,
+        warning: `ambiguous monetary format "${rawStr}" (3 digits after dot); pass integer cents or number_format="eu"`,
+      };
+    }
     const preferThousands = Boolean(effectiveCurrency && EU_DEFAULT_CURRENCIES.has(effectiveCurrency));
     const parsed = preferThousands ? toCents(Number(`${intPart}${fracPart}`)) : toCents(Number(s));
     return {
@@ -578,6 +615,7 @@ export function parseMoneyCentsDetailed(
       warning: `US decimal dot "${rawStr}" conflicts with number_format="eu"`,
     };
   }
+  if (opts.alreadyCents) return rejectFractionalCents(rawStr);
   return toCents(Number(s));
 }
 
@@ -846,6 +884,7 @@ export function parseIncumbentCrmExport(
 
   if (files.companiesCsv?.trim()) {
     const parsed = parseCsvRecords(files.companiesCsv, 'raw_import');
+    for (const w of parsed.warnings) warnings.push(`${source}: ${w}`);
     const knownKeys = new Set([
       'name', 'account_name', 'company_name', 'company', 'record_name', 'organization_name',
       'domains', 'primary_domain', 'domain', 'domain_norm', 'website', 'company_domain_name',
@@ -967,6 +1006,7 @@ export function parseIncumbentCrmExport(
 
   if (files.peopleCsv?.trim()) {
     const parsed = parseCsvRecords(files.peopleCsv, 'raw_import');
+    for (const w of parsed.warnings) warnings.push(`${source}: ${w}`);
     const personAssocCompanyIdKeys = [
       'associated_company_ids', 'associated_company_id', 'associated_account_ids', 'associated_account_id',
       'company_id', 'account_id', 'accountid', 'primary_company_id',
@@ -988,7 +1028,9 @@ export function parseIncumbentCrmExport(
       ...BOUNCE_INDICATOR_COLUMNS,
       ...CONSENT_STATUS_COLUMNS,
     ]);
-    for (const r of parsed.rows) {
+    for (let rowIdx = 0; rowIdx < parsed.rows.length; rowIdx++) {
+      const r = parsed.rows[rowIdx]!;
+      const rawEntries = parsed.rawRows[rowIdx] ?? [];
       const email = extractFirstEmail(
         firstNonEmpty(r, [
           'email', 'work_email', 'work_email_address', 'primary_email', 'primary_email_address', 'email_address', 'email_addresses', 'emails',
@@ -1017,7 +1059,11 @@ export function parseIncumbentCrmExport(
         firstNonEmpty(r, ['account_name', 'associated_company', 'primary_company', 'company', 'company_name', 'organization']) ||
         undefined;
       const associatedCompanyIds = collectAssociationIds(r, personAssocCompanyIdKeys);
-      const consentState = resolveRowConsentState(r, source, email ?? extId, warnings);
+      const consentEntries: Array<readonly [string, unknown]> =
+        rawEntries.length > 0
+          ? rawEntries.map((entry) => [entry.normalizedHeader, entry.value] as const)
+          : Object.entries(r);
+      const consentState = resolveConsentEntries(consentEntries, source, email ?? extId, warnings);
 
       // Folk groups & Attio/HubSpot lists -> Archway CRM curated lists
       const groupsRaw = firstNonEmpty(r, ['groups', 'folk_groups', 'lists', 'list', 'list_name', 'attio_lists', 'collections']);
@@ -1064,6 +1110,7 @@ export function parseIncumbentCrmExport(
 
   if (files.dealsCsv?.trim()) {
     const parsed = parseCsvRecords(files.dealsCsv, 'raw_import');
+    for (const w of parsed.warnings) warnings.push(`${source}: ${w}`);
     const dealAssocCompanyIdKeys = [
       'associated_company_ids', 'associated_company_id', 'associated_account_ids', 'associated_account_id',
       'company_id', 'account_id', 'accountid', 'primary_company_id',
@@ -1079,7 +1126,7 @@ export function parseIncumbentCrmExport(
     const knownKeys = new Set<string>([
       'name', 'opportunity_name', 'deal_name', 'title', 'record_name',
       'pipeline', 'pipeline_slug', 'deal_pipeline',
-      'stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage',
+      'stage_slug', 'stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage',
       'amount', 'deal_value', 'value', 'estimated_value', 'deal_amount', 'amount_cents',
       'currency', 'deal_currency',
       'probability', 'deal_probability', 'win_probability', 'close_probability', 'probability_bps', 'hs_deal_stage_probability',
@@ -1120,7 +1167,7 @@ export function parseIncumbentCrmExport(
 
       const targetPipelineForStage = explicitCsvPipeline ?? defaultPipeline;
       const stagesForRow = opts.validStagesByPipeline?.get(targetPipelineForStage) ?? opts.validStages;
-      const rawStage = firstNonEmpty(r, ['stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage']);
+      const rawStage = firstNonEmpty(r, ['stage_slug', 'stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage']);
       let stageSlug: string | undefined;
       let status: 'open' | 'won' | 'lost' | undefined;
       let stageWarningDeferred = false;

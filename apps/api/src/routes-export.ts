@@ -368,6 +368,15 @@ function formatLocalDateYmd(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 
+function isMinorUnitHeader(label: string): boolean {
+  return label
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .endsWith('_cents');
+}
+
 export function formatExportCellValue(
   value: unknown,
   col: ExportColumnSpec,
@@ -377,6 +386,12 @@ export function formatExportCellValue(
   if (col.money) {
     const cents = Number(value);
     if (Number.isFinite(cents)) {
+      // Columns whose header ends in `_cents` must emit exact integer minor units so
+      // re-importing the exported CSV reconciles to the exact cent with zero 100x loss.
+      // Spreadsheet-friendly display headers (e.g. `amount`, `customer_arr`, `ACV`) emit major units.
+      if (isMinorUnitHeader(col.label)) {
+        return String(Math.trunc(cents));
+      }
       return (cents / 100).toFixed(2);
     }
   }
