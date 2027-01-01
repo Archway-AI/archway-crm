@@ -5997,6 +5997,22 @@ export class CrmRepository {
 
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i]!;
+        if (objectSlug === 'deal' && uniqueField === 'none') {
+          const title = typeof r.title === 'string' ? r.title.trim() : '';
+          if (!title) {
+            invalid += 1;
+            preview.push({
+              rowIndex: i,
+              key: null,
+              disposition: 'invalid',
+              reason: 'Deal row requires a non-empty title',
+            });
+            continue;
+          }
+          creates += 1;
+          preview.push({ rowIndex: i, key: title, disposition: 'create' });
+          continue;
+        }
         const rawKey = r[uniqueField];
         if (typeof rawKey !== 'string' || !rawKey.trim()) {
           invalid += 1;

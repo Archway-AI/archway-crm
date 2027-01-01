@@ -8136,6 +8136,24 @@ async function main() {
         assert.deepEqual(genDealMap.get('Gen JPY Deal'), { currency: 'JPY', amount: 25_000 });
         assert.deepEqual(genDealMap.get('Gen KWD Deal'), { currency: 'KWD', amount: 2_750 });
 
+        // 4b. Generic deal CSV dry_run with unique_field='none' classifies valid rows as creates (not invalid)
+        const dealDryRun = await j45Http('POST', '/v1/bulk/csv', {
+          orgId: j45Org,
+          body: {
+            object_slug: 'deal',
+            unique_field: 'none',
+            dry_run: true,
+            csv_text: [
+              'title,amount,currency,close_date',
+              'Dry Run Tokyo Deal,10000,JPY,2029-11-20',
+              'Dry Run Kuwait Deal,1.250,KWD,2029-11-20',
+            ].join('\n'),
+          },
+        });
+        assert.equal(dealDryRun.status, 200, JSON.stringify(dealDryRun.json));
+        assert.equal(dealDryRun.json.creates, 2);
+        assert.equal(dealDryRun.json.invalid, 0);
+
         // 5. Currency-only change on a non-zero deal rejects with CURRENCY_CHANGE_REQUIRES_AMOUNT (both incumbent & generic CSV)
         const ccyOnlyIncumbent = await j45Http('POST', '/v1/import/migrate', {
           orgId: j45Org,
@@ -8190,9 +8208,10 @@ async function main() {
         assert.equal(fcAll5.json.forecast.totals.closed_won_cents, 0);
         assert.equal(fcAll5.json.forecast.totals.best_case_cents, 1_000_000 + 6_700 + 406 + 55_000 + 138_264);
 
-        const revRes = await j45Http('GET', '/v1/analytics/revenue?currency=USD', { orgId: j45Org });
+        const revRes = await j45Http('GET', '/v1/analytics/revenue', { orgId: j45Org });
         assert.equal(revRes.status, 200, JSON.stringify(revRes.json));
-        assert.deepEqual(revRes.json.missing_fx_pairs ?? [], []);
+        assert.equal(revRes.json.measures.open_pipeline_cents, null);
+        assert.equal(revRes.json.measures.weighted_pipeline_cents, null);
 
         // 7. CSV display export preserves exact major-unit amounts for all 5 currencies BEFORE quote acceptance mutates deals
         const exportRes = await j45Http('POST', '/v1/objects/deal/export.csv', {
@@ -8328,8 +8347,9 @@ async function main() {
         if (j45Mail.sent.length === mailCountBeforeAccept) {
           await j45Created.drainBuyerEffectOutbox(j45Org, { forceDue: true });
         }
-        const acceptEmail = j45Mail.sent.find((m) => m.idempotencyKey === `quote_accept_${jpQuote.id}`) ?? j45Mail.sent.at(-1);
-        assert.ok(acceptEmail, 'Expected quote acceptance email');
+        assert.equal(j45Mail.sent.length, mailCountBeforeAccept + 1, 'Expected exactly 1 quote acceptance email');
+        const acceptEmail = j45Mail.sent.find((m) => m.idempotencyKey === `quote_accept_${jpQuote.id}`);
+        assert.ok(acceptEmail, `Expected quote acceptance email with idempotencyKey quote_accept_${jpQuote.id}`);
         assert.match(acceptEmail.text, /JPY 10,000/);
         assert.doesNotMatch(acceptEmail.text, /JPY 100\.00/);
 
@@ -8428,10 +8448,12 @@ async function main() {
             orgId: j46Org,
             body: { to_email: blockedTo, subject: 'Check in', text: 'Must never send' },
           });
-          assert.ok(
-            sendBlocked.status === 403 || sendBlocked.status === 409,
-            `Expected blocked outbound send for ${blockedTo}, got ${sendBlocked.status}: ${sendBlocked.text}`,
+          assert.equal(
+            sendBlocked.status,
+            403,
+            `Expected 403 CONSENT_WITHDRAWN for ${blockedTo}, got ${sendBlocked.status}: ${sendBlocked.text}`,
           );
+          assert.equal(sendBlocked.json?.error?.code, 'CONSENT_WITHDRAWN');
         }
         assert.equal(j46SmtpSends.length, 0, 'Zero outbound emails may reach suppressed identities');
 
@@ -8486,6 +8508,194 @@ async function main() {
         for (const email of allSuppressed) {
           assert.equal((await checkEmailSuppression(appPool, j46Org, email)).suppressed, true);
         }
+
+        // Part A2: Live PG18 cadence snapshot & locked pre-dispatch recheck on standalone JSONB custom_fields email objects + audited re-consent control
+        const j46FreshSyncIso = new Date().toISOString();
+        await withOrgWriteQuery(
+          appPool,
+          j46Org,
+          `UPDATE public.crm_mailboxes SET cursor_json = $2::jsonb WHERE id = $1::uuid`,
+          [mb.id, JSON.stringify({ syncHealth: 'healthy', lastSyncedAt: j46FreshSyncIso, lastHealthySyncAt: j46FreshSyncIso })],
+        );
+
+        const j46Ctx = {
+          orgId: j46Org,
+          actorId: 'founder_operator',
+          actorKind: 'person',
+          sourceKind: 'api',
+          role: 'admin',
+        };
+        const j46Repo = new CrmRepository(appPool);
+        const j46Phase2 = new CrmPhase2Repository(appPool, j46Repo);
+        const j46CadAdapter = {
+          provider: 'imap_smtp',
+          async send(msg) {
+            j46SmtpSends.push(msg);
+            return { externalMessageId: `j46_cad_${j46SmtpSends.length}`, threadId: `j46_cthr_${j46SmtpSends.length}` };
+          },
+          async sync(cursor) {
+            return { messages: [], nextCursor: cursor ?? {} };
+          },
+        };
+        const j46CadSteps = [{ delay_hours: 0, subject: 'J46 Legacy Check', body_text: 'Hello {{first_name}}', requires_approval: false }];
+
+        // 1. Snapshot check (packages/workers/src/index.ts:881,901) via standalone JSONB objects on both granted recipient & withdrawn legacy contact
+        const cadRecip1Id = (
+          await withOrgWriteQuery(
+            appPool,
+            j46Org,
+            `INSERT INTO public.crm_people
+               (org_id, first_name, last_name, primary_email_norm, emails_json, consent_state, owner_id, custom_fields)
+             VALUES
+               ($1, 'CadRecip', 'One', 'cad-recip-1@example.com', '[]'::jsonb, 'granted', 'founder_operator', $2::jsonb)
+             RETURNING id`,
+            [j46Org, JSON.stringify({ work_email: { value: 'legacy_cad_obj@example.com' } })],
+          )
+        ).rows[0].id;
+
+        let snapTokenCalls = 0;
+        const j46SnapDeps = {
+          pool: appPool,
+          repo: j46Repo,
+          phase2: j46Phase2,
+          adapters: { imap_smtp: j46CadAdapter },
+          resolveConnectToken: async () => {
+            snapTokenCalls += 1;
+            return 'tok_j46_snap';
+          },
+        };
+        const runSnap = await enrollRepCadence(j46SnapDeps, j46Ctx, {
+          mailbox_id: mb.id,
+          person_id: cadRecip1Id,
+          cadence_slug: 'j46_cad_snap',
+          steps: j46CadSteps,
+        });
+
+        const cadWithdrawn1Id = (
+          await withOrgWriteQuery(
+            appPool,
+            j46Org,
+            `INSERT INTO public.crm_people
+               (org_id, first_name, last_name, primary_email_norm, emails_json, consent_state, owner_id, custom_fields)
+             VALUES
+               ($1, 'LegacyObj', 'Withdrawn', 'legacy-cad-w1@example.com', '[]'::jsonb, 'withdrawn', 'founder_operator', $2::jsonb)
+             RETURNING id`,
+            [j46Org, JSON.stringify({ additional_email_addresses: { email: 'legacy_cad_obj@example.com' } })],
+          )
+        ).rows[0].id;
+
+        assert.equal((await checkEmailSuppression(appPool, j46Org, 'legacy_cad_obj@example.com')).suppressed, true);
+        const snapAdv = await advanceRepCadenceStep(j46SnapDeps, j46Ctx, runSnap.id, { env: {} });
+        assert.equal(snapAdv.outcome, 'stopped_consent', JSON.stringify(snapAdv));
+        assert.equal(snapTokenCalls, 0, 'Snapshot suppression stop must trigger before token resolution');
+        assert.equal(j46SmtpSends.length, 0);
+        const snapRunRow = (
+          await withOrgReadQuery(appPool, j46Org, `SELECT status FROM public.crm_cadence_runs WHERE id = $1::uuid`, [runSnap.id])
+        ).rows[0];
+        assert.equal(snapRunRow?.status, 'stopped_consent');
+
+        // 2. Locked pre-dispatch recheck (packages/workers/src/index.ts:1386,1406) catching mid-flight withdrawal via standalone JSONB object
+        const cadRecip2Id = (
+          await withOrgWriteQuery(
+            appPool,
+            j46Org,
+            `INSERT INTO public.crm_people
+               (org_id, first_name, last_name, primary_email_norm, emails_json, consent_state, owner_id, custom_fields)
+             VALUES
+               ($1, 'CadRecip', 'Two', 'cad-recip-2@example.com', '[]'::jsonb, 'granted', 'founder_operator', $2::jsonb)
+             RETURNING id`,
+            [j46Org, JSON.stringify({ additional_email_addresses: { email: 'legacy_cad_race@example.com' } })],
+          )
+        ).rows[0].id;
+
+        let raceHookFired = false;
+        const j46RaceDeps = {
+          pool: appPool,
+          repo: j46Repo,
+          phase2: j46Phase2,
+          adapters: { imap_smtp: j46CadAdapter },
+          resolveConnectToken: async () => {
+            raceHookFired = true;
+            await withOrgWriteQuery(
+              appPool,
+              j46Org,
+              `INSERT INTO public.crm_people
+                 (org_id, first_name, last_name, primary_email_norm, emails_json, consent_state, owner_id, custom_fields)
+               VALUES
+                 ($1, 'LegacyRace', 'Withdrawn', 'legacy-cad-w2@example.com', '[]'::jsonb, 'withdrawn', 'founder_operator', $2::jsonb)`,
+              [j46Org, JSON.stringify({ work_email: { email: 'legacy_cad_race@example.com' } })],
+            );
+            return 'tok_j46_race';
+          },
+        };
+        const runRace = await enrollRepCadence(j46RaceDeps, j46Ctx, {
+          mailbox_id: mb.id,
+          person_id: cadRecip2Id,
+          cadence_slug: 'j46_cad_race',
+          steps: j46CadSteps,
+        });
+
+        const raceAdv = await advanceRepCadenceStep(j46RaceDeps, j46Ctx, runRace.id, { env: {} });
+        assert.equal(raceHookFired, true, 'Mid-flight withdrawal hook must run between snapshot check and locked pre-dispatch recheck');
+        assert.equal(raceAdv.outcome, 'stopped_consent', JSON.stringify(raceAdv));
+        assert.equal(j46SmtpSends.length, 0);
+        const raceRunRow = (
+          await withOrgReadQuery(appPool, j46Org, `SELECT status FROM public.crm_cadence_runs WHERE id = $1::uuid`, [runRace.id])
+        ).rows[0];
+        assert.equal(raceRunRow?.status, 'stopped_consent');
+
+        // 3. Audited reconsentEmailSuppression control restores clean send while unrelated suppressed identities remain blocked
+        const reconsentObj = await reconsentEmailSuppression(appPool, j46Ctx, {
+          email: 'legacy_cad_obj@example.com',
+          reason: 'Verified buyer opt-in renewal',
+          updatePersonConsent: true,
+        });
+        assert.ok(
+          reconsentObj.updatedPersonIds.includes(cadWithdrawn1Id),
+          `Expected reconsentEmailSuppression to match standalone JSONB object person ${cadWithdrawn1Id}`,
+        );
+        assert.equal((await checkEmailSuppression(appPool, j46Org, 'legacy_cad_obj@example.com')).suppressed, false);
+        const reconsentAudit = await withOrgReadQuery(
+          appPool,
+          j46Org,
+          `SELECT action, actor_id, field_changes_json->>'email_norm' AS email_norm
+           FROM public.crm_audit_events
+           WHERE action = 'email_suppression.reconsented'
+             AND field_changes_json->>'email_norm' = 'legacy_cad_obj@example.com'`,
+        );
+        assert.equal(reconsentAudit.rows.length, 1);
+
+        const runReconsented = await enrollRepCadence(j46SnapDeps, j46Ctx, {
+          mailbox_id: mb.id,
+          person_id: cadRecip1Id,
+          cadence_slug: 'j46_cad_reconsented',
+          steps: j46CadSteps,
+        });
+        const reconsentAdv = await advanceRepCadenceStep(j46SnapDeps, j46Ctx, runReconsented.id, { env: {} });
+        assert.equal(reconsentAdv.outcome, 'completed', JSON.stringify(reconsentAdv));
+        assert.equal(j46SmtpSends.length, 1);
+        assert.equal(j46SmtpSends[0]?.toEmail, 'cad-recip-1@example.com');
+
+        const reconsentAlias = await reconsentEmailSuppression(appPool, j46Ctx, {
+          email: 'b@example.com',
+          reason: 'Audited alias re-consent',
+          updatePersonConsent: false,
+        });
+        assert.equal(reconsentAlias.suppression?.status, 'reconsented');
+        assert.equal((await checkEmailSuppression(appPool, j46Org, 'b@example.com')).suppressed, false);
+        const sendReconsented = await j46Http('POST', `/v1/mailboxes/${mb.id}/send`, {
+          orgId: j46Org,
+          body: { to_email: 'b@example.com', subject: 'Welcome back', text: 'Re-consented send' },
+        });
+        assert.equal(sendReconsented.status, 200, JSON.stringify(sendReconsented.json));
+        assert.equal(j46SmtpSends.length, 2);
+        const stillBlocked = await j46Http('POST', `/v1/mailboxes/${mb.id}/send`, {
+          orgId: j46Org,
+          body: { to_email: 'a@example.com', subject: 'Still suppressed', text: 'Must stay blocked' },
+        });
+        assert.equal(stillBlocked.status, 403);
+        assert.equal(stillBlocked.json?.error?.code, 'CONSENT_WITHDRAWN');
+        assert.equal(j46SmtpSends.length, 2);
 
         // Part B: R6 P0-6 deal win -> reopen -> pipeline transfer -> incumbent stage re-import + forecast + combined repair
         const entPipe = await j46Http('POST', '/v1/pipelines', {

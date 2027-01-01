@@ -24,7 +24,13 @@ export function buildLegacyCustomFieldsEmailExtractSql(keysParam: string, tableA
                WHEN jsonb_typeof(el) = 'object' THEN COALESCE(el->>'email', el->>'email_norm', el->>'email_address', el->>'value', '')
                ELSE ''
              END AS raw_val
-      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(cf.v) = 'array' THEN cf.v ELSE '[]'::jsonb END) AS el
+      FROM jsonb_array_elements(
+        CASE
+          WHEN jsonb_typeof(cf.v) = 'array' THEN cf.v
+          WHEN jsonb_typeof(cf.v) = 'object' THEN jsonb_build_array(cf.v)
+          ELSE '[]'::jsonb
+        END
+      ) AS el
       UNION ALL
       SELECT cf.v #>> '{}' AS raw_val
       WHERE jsonb_typeof(cf.v) = 'string'
@@ -46,14 +52,22 @@ export function buildLegacyCustomFieldsEmailMatchSql(
     AND ${tableAlias}.custom_fields ?| ${keysParam}::text[]
     AND EXISTS (
       SELECT 1
-      FROM jsonb_each(${tableAlias}.custom_fields) AS cf(k, v)
+      FROM jsonb_each(
+        CASE WHEN jsonb_typeof(${tableAlias}.custom_fields) = 'object' THEN ${tableAlias}.custom_fields ELSE '{}'::jsonb END
+      ) AS cf(k, v)
       CROSS JOIN LATERAL (
         SELECT CASE
                  WHEN jsonb_typeof(el) = 'string' THEN el #>> '{}'
                  WHEN jsonb_typeof(el) = 'object' THEN COALESCE(el->>'email', el->>'email_norm', el->>'email_address', el->>'value', '')
                  ELSE ''
                END AS raw_val
-        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(cf.v) = 'array' THEN cf.v ELSE '[]'::jsonb END) AS el
+        FROM jsonb_array_elements(
+          CASE
+            WHEN jsonb_typeof(cf.v) = 'array' THEN cf.v
+            WHEN jsonb_typeof(cf.v) = 'object' THEN jsonb_build_array(cf.v)
+            ELSE '[]'::jsonb
+          END
+        ) AS el
         UNION ALL
         SELECT cf.v #>> '{}' AS raw_val
         WHERE jsonb_typeof(cf.v) = 'string'
