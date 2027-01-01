@@ -569,9 +569,11 @@ export function sequenceActionNotice(
 }
 
 export function emptyEnrollmentMessage(active?: number) {
-  return (active ?? 0) > 0
-    ? 'The latest results don’t show the active enrollments. Open More and choose Refresh people.'
-    : 'No people in this selection. Choose Add a contact to start.';
+  if (active === 0) return 'No people in this selection. Choose Add a contact to start.';
+  if (typeof active === 'number' && active > 0) {
+    return 'The latest results don’t show the active enrollments. Only people among the latest 100 enrollments across all sequences can be listed here. Anyone active who enrolled earlier is counted but not listed. Under More, Refresh people loads the latest 100 again.';
+  }
+  return 'This list is empty and the active total is unknown. It can show only people among the latest 100 enrollments across all sequences.';
 }
 
 function ActiveCadenceRotationPanel({
@@ -686,7 +688,7 @@ function ActiveCadenceRotationPanel({
 
       {failed || loadingRuns ? null : visibleRuns.length === 0 ? (
         <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
-          {emptyEnrollmentMessage(sequence?.metrics?.active)}
+          {emptyEnrollmentMessage(sequence ? sequence.metrics?.active : 0)}
         </p>
       ) : (
         <div className={showAll?'crm-enrollment-cards':'crm-enrollment-list'}>

@@ -367,7 +367,7 @@ export function InboxWorkspace({
   const [inboxSequenceCount, setInboxSequenceCount] = useState<number | null>(
     hasInitial && Array.isArray(initialData!.sequence_templates) ? initialData!.sequence_templates.length : null,
   );
-  // Use the inbox snapshot only until the list mounts. A failed list read must clear the badge.
+  // The list's count wins over the Inbox read. A failed read shows a dash.
   const [listedSequenceCount, setListedSequenceCount] = useState<number | null>();
   const sequenceCount = listedSequenceCount === undefined ? inboxSequenceCount : listedSequenceCount;
   const [transport, setTransport] = useState(() => asObject(asObject(initialData?.integrations).mail_transport));
@@ -512,8 +512,12 @@ export function InboxWorkspace({
       ]);
 
       setTransport(asObject(mbRes?.mail_transport));
-      setThreadsKnown(tRes?.ok !== false && Array.isArray(tRes?.threads));
-      if (tRes?.ok === false || !Array.isArray(tRes?.threads)) {
+      const threadsRead = tRes?.ok !== false && Array.isArray(tRes?.threads);
+      const readSequenceCount = threadsRead && Array.isArray(seqTplRes?.templates) ? seqTplRes.templates.length : null;
+      setInboxSequenceCount(readSequenceCount);
+      if (readSequenceCount === null) setListedSequenceCount(undefined);
+      setThreadsKnown(threadsRead);
+      if (!threadsRead) {
         setErrorMsg('Threads unavailable. Refresh to try again.');
         return;
       }
@@ -522,7 +526,6 @@ export function InboxWorkspace({
       setSelectedThreadKey((key) => key || (loadedThreads[0]?.thread_key ?? ''));
 
       if (Array.isArray(tplRes?.templates)) setTemplates(tplRes.templates);
-      setInboxSequenceCount(Array.isArray(seqTplRes?.templates) ? seqTplRes.templates.length : null);
       if (Array.isArray(seqTplRes?.templates)) {
         setSavedSequenceTemplates(
           (seqTplRes.templates as SavedSequenceTemplate[]).filter((t) => (t.status ?? 'active') === 'active'),

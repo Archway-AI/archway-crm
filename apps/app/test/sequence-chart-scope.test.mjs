@@ -19,11 +19,33 @@ test('Inbox counts sequence templates independently of enrollment rows and activ
   assert.match(inbox({}), /Sequences\s*–/);
 });
 
-test('An empty selection with active enrollments suggests refreshing instead of adding a contact', () => {
+test('An empty selection with active enrollments says what the list covers instead of adding a contact', () => {
   const { emptyEnrollmentMessage } = require('../src/components/SequenceTemplatesPanel.tsx');
-  assert.match(emptyEnrollmentMessage(5), /More.*Refresh people/);
-  assert.doesNotMatch(emptyEnrollmentMessage(5), /Add a contact/);
+  const message = emptyEnrollmentMessage(5);
+  assert.match(message, /Only people among the latest 100 enrollments across all sequences can be listed here\./);
+  assert.match(message, /Anyone active who enrolled earlier is counted but not listed\./);
+  assert.match(message, /Under More, Refresh people loads the latest 100 again\./);
+  assert.doesNotMatch(message, /Add a contact/);
   assert.match(emptyEnrollmentMessage(0), /Add a contact/);
+});
+
+test('An unknown active total does not read as none', () => {
+  const { emptyEnrollmentMessage } = require('../src/components/SequenceTemplatesPanel.tsx');
+  for (const active of [undefined, null, NaN]) {
+    const message = emptyEnrollmentMessage(active);
+    assert.match(message, /the active total is unknown/);
+    assert.match(message, /latest 100 enrollments across all sequences/);
+    assert.doesNotMatch(message, /No people|Add a contact|counted/);
+  }
+});
+
+test('The sample active total gets no promise that a refresh lists those people', () => {
+  const { emptyEnrollmentMessage } = require('../src/components/SequenceTemplatesPanel.tsx');
+  const { getPreviewInboxBootstrap } = require('../src/lib/preview-bootstraps.ts');
+  const message = emptyEnrollmentMessage(getPreviewInboxBootstrap().sequence_templates[0].metrics.active);
+  assert.match(message, /The latest results don’t show the active enrollments\./);
+  assert.match(message, /latest 100 enrollments across all sequences/);
+  assert.doesNotMatch(message, /choose Refresh people|Add a contact/);
 });
 
 test('Your charts distinguishes chart periods from the forecast quarter', () => {
