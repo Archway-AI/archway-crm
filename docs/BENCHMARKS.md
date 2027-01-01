@@ -1,62 +1,95 @@
 # Runtime benchmarks
 
-This document records measured PostgreSQL 18.7 `FORCE ROW LEVEL SECURITY` and Rust/WASM `crm-kernel` performance for Archway CRM `v2.7.0` using `scripts/bench-runtime.mjs`.
+This document records measured end-to-end loopback HTTP, PostgreSQL 18.7 `FORCE ROW LEVEL SECURITY`, and Rust/WASM `crm-kernel` performance for Archway CRM `v2.7.0` using `scripts/bench-runtime.mjs`.
 
-## Test environment and methodology
+## Test topology and methodology
 
-All numbers below come from 5 consecutive runs on 2027-01-01 against a fresh isolated PostgreSQL 18.7 database per run. Each run dropped its scratch database on exit.
+All numbers below come from 5 consecutive runs on 2027-01-01 against a fresh isolated PostgreSQL 18.7 database per run. Each run dropped its temporary database and temporary least-privilege role on exit.
 
-- **Hardware.** Apple M6 (12 CPU cores, 32 GiB RAM, `darwin` `arm64`). Load average during measurement was 4.12 before and 3.86 after on 12 cores with background macOS services active.
-- **Database.** PostgreSQL 18.7 (Homebrew) on `127.0.0.1:5432`, running migrations `0001` through `0029` across all 93 `FORCE ROW LEVEL SECURITY` tables. All runtime operations connected as least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`).
-- **Runtimes.** Node `v26.15.0`, pnpm `11.6.0`, Rust `1.100.1` (`wasm32-unknown-unknown --release`, `crm_kernel.wasm` binary size 391,614 bytes).
-- **Seeded tenant dataset.** 500 companies, 200 people, 60 deals, 15 tasks, 15 activities, 1 quote, and 1 mailbox under a single `org_bench_*` tenant.
-- **Correctness checks.** Every timed operation consumed and validated its response body or return count. Zero errors occurred across all 5 runs (`errors: 0`).
-- **Reporting format.** Tables report the median across the 5 runs for average, p50, and p95 latency, plus the min to max range of run averages.
+- **API and client host.** Apple M3 (8 CPU cores, 24 GiB RAM, `darwin` `arm64`), Node `v26.8.2`, pnpm `11.21.0`, `crm_kernel.wasm` binary size 391,624 bytes (`wasm32-unknown-unknown --release`). Load average on the API host ranged from `6.03` down to `4.15` on 8 cores across the 5 trials.
+- **Database host.** PostgreSQL `18.7 (Homebrew)` on an Apple M6 PostgreSQL 18.7 host over LAN SSH tunnel (12 CPU cores, 32 GiB RAM), measured on migrations `0001` through `0030` across all 93 `FORCE ROW LEVEL SECURITY` tables. Migration `0031` (`crm_rest_idempotency_keys`, bringing the release candidate to 94 `FORCE ROW LEVEL SECURITY` tables) was added afterward for durable write-path `Idempotency-Key` receipts and does not sit on the measured read paths. All runtime operations connected as a least-privilege `NOSUPERUSER NOBYPASSRLS` application role verified at startup via `assertNonPrivilegedRuntimeRole`.
+- **Network topology caveat.** Every HTTP measurement used real loopback TCP (`http.createServer` via `@hono/node-server` on `127.0.0.1:0` with Node `fetch()`, not in-process `app.request()`). Database queries traveled from the API host to PostgreSQL 18.7 over an encrypted LAN SSH tunnel (`127.0.0.1:15439` to `127.0.0.1:5432`). Baseline `SELECT 1` ping latency across this tunnel was `3.69 ms` p50 (range `3.62 to 4.07 ms`, `5.00 ms` p95, `6.03 ms` p99). Same-host deployments remove that LAN and SSH overhead, while cloud multi-AZ or managed-Postgres deployments add their own network latency.
+- **Multi-scale datasets.** Each trial seeded two isolated tenants under `FORCE RLS` using the `b2b-core` configuration pack:
+  - **500-company tenant.** 500 companies, 200 people, 60 deals, 205 custom `subscription` records (with ties and NULLs), 15 tasks, 15 activities, 1 quote, and 1 mailbox.
+  - **5,000-company tenant.** 5,000 companies, 2,000 people, 600 deals, 205 custom `subscription` records, 15 tasks, 15 activities, 1 quote, and 1 mailbox.
+- **Client query batch metric.** The `client_query_batches` column counts client-side JavaScript microtask query submission batches on `pg`. It measures client-side scheduling, not wire-level TCP round-trips. Earlier benchmark docs mislabeled this counter as "1 pipelined TCP round-trip". That claim has been removed because the `SELECT 1` baseline (`3.69 ms`) versus `POST /v1/objects/company/query` (`7.21 ms` to `9.05 ms` p50) proves multiple wire exchanges occur even when `client_query_batches` is `1.0`.
+- **Correctness and error checks.** Every timed operation parsed and validated its HTTP response body or repository return count inside the timed region. Total errors across all 5 trials were `0` (`errors: 0`).
+- **Reporting format.** Tables report the median across the 5 trials for cold (first uncached request), warm average (plus min to max range of trial averages), p50, p95, and p99 latency.
 
-## PostgreSQL 18 `FORCE RLS` runtime operations
+## End-to-end loopback HTTP latency at 500 companies
 
-Each `withOrgReadQuery` and `withOrgWriteQuery` call queues `BEGIN [READ ONLY]; SELECT set_config('app.org_id', ..., true)`, the parameterized query, and `COMMIT` synchronously in one tick on a pooled `pg` connection. That produces 3 PostgreSQL protocol statements in 1 pipelined TCP round-trip (`1.0` RTT).
+Measured over real loopback HTTP TCP (`http.createServer` + `fetch()`) against PostgreSQL 18.7 over the LAN SSH tunnel (`SELECT 1` p50 `3.69 ms`).
 
-| Operation | Runs per trial | Avg (ms, median of 5) | Avg range (ms) | p50 (ms) | p95 (ms) | Pipelined RTTs | Protocol queries |
-| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
-| `GET /v1/today` | 25 | 1.72 | 1.60 to 2.36 | 1.62 | 2.40 | 1.0 | 3.0 |
-| `GET /v1/pipelines/board` | 25 | 1.30 | 1.02 to 1.78 | 1.26 | 1.74 | 1.0 | 3.0 |
-| `POST /v1/objects/company/query` | 25 | 0.73 | 0.53 to 0.94 | 0.69 | 1.05 | 1.0 | 3.0 |
-| `repo.getMetadata` (uncached PG18) | 25 | 0.36 | 0.34 to 0.57 | 0.35 | 0.41 | 1.0 | 3.0 |
-| `repo.createRecord` (company, atomic audit) | 15 | 0.30 | 0.22 to 0.39 | 0.24 | 0.43 | 1.0 | 3.0 |
-| `GET /v1/objects/deal/records/:id/context` | 25 | 0.94 | 0.85 to 1.32 | 0.86 | 1.30 | 2.0 | 6.0 |
-| `GET /v1/objects/company/records/:id/context` | 25 | 0.95 | 0.73 to 1.16 | 0.81 | 2.68 | 3.0 | 9.0 |
-| `GET /v1/shell` (5s per-actor TTL cache) | 25 | 0.05 | 0.03 to 0.07 | 0.04 | 0.07 | 0.0 | 0.0 |
-| `GET /v1/metadata` (15s per-org TTL cache) | 25 | 0.08 | 0.03 to 0.13 | 0.07 | 0.10 | 0.0 | 0.0 |
-| `POST /v1/objects/company/records` (full HTTP create) | 15 | 1.14 | 1.02 to 1.48 | 0.72 | 4.56 | 8.1 | 18.2 |
-| `previewCsvDedupe` (250 rows vs 500 existing) | 5 | 6.91 | 6.50 to 8.10 | 6.52 | 9.42 | 2.0 | 4.4 |
-| `ingestMailboxMessages` (100 emails) | 3 | 7.14 | 6.89 to 8.71 | 7.21 | 7.89 | 10.7 | 11.3 |
-| `batchUpsert` (250 companies, 125 update + 125 insert) | 5 | 9.70 | 8.57 to 11.59 | 8.90 | 9.99 | 6.0 | 6.8 |
-| `executeIncumbentMigration` (100c + 100p + 50d) | 3 | 10.19 | 9.93 to 12.52 | 10.43 | 10.97 | 10.7 | 11.3 |
+| Operation | Warm runs per trial | Cold (ms) | Warm avg (ms, median of 5) | Warm avg range (ms) | p50 (ms) | p95 (ms) | p99 (ms) | `client_query_batches` | SQL statements |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `GET /v1/today` | 25 | 33.84 | 11.41 | 10.80 to 12.39 | 10.93 | 13.72 | 19.93 | 1.0 | 3.0 |
+| `GET /v1/pipelines/board` | 25 | 11.35 | 9.80 | 8.92 to 11.80 | 9.84 | 11.19 | 11.27 | 1.0 | 3.0 |
+| `POST /v1/objects/company/query` | 25 | 13.79 | 7.35 | 6.79 to 12.02 | 7.21 | 8.89 | 10.80 | 1.0 | 3.0 |
+| `POST /v1/objects/subscription/query` | 25 | 11.63 | 14.33 | 10.63 to 34.91 | 12.16 | 24.53 | 24.65 | 1.0 | 3.0 |
+| `GET /v1/objects/company/records/:id/context` | 25 | 30.50 | 10.36 | 7.33 to 10.64 | 9.77 | 13.98 | 14.11 | 3.0 | 9.0 |
+| `GET /v1/objects/deal/records/:id/context` | 25 | 11.78 | 8.68 | 7.83 to 10.50 | 8.40 | 10.88 | 13.54 | 2.0 | 6.0 |
+| `GET /v1/shell` (5s per-actor TTL cache) | 25 | 6.03 | 0.46 | 0.41 to 0.87 | 0.46 | 0.57 | 0.59 | 0.0 | 0.0 |
+| `GET /v1/metadata` (15s per-org TTL cache) | 25 | 9.61 | 0.67 | 0.49 to 1.03 | 0.55 | 1.28 | 1.43 | 0.0 | 0.0 |
+| `repo.getMetadata` (uncached PG18) | 25 | 6.23 | 6.06 | 6.02 to 6.27 | 5.93 | 6.91 | 7.85 | 1.0 | 3.0 |
+| `POST /v1/objects/company/records` | 15 | 19.05 | 12.68 | 12.20 to 13.37 | 11.34 | 23.18 | 23.18 | 9.3 | 19.7 |
 
-### Notes on round-trips and caches
+## End-to-end loopback HTTP latency at 5,000 companies
 
-- **1-RTT pipelined `FORCE RLS` reads and writes.** `GET /v1/today`, `GET /v1/pipelines/board`, `POST /v1/objects/company/query`, uncached `repo.getMetadata`, and `repo.createRecord` each complete in 1 pipelined PostgreSQL round-trip on 1 pool checkout.
-- **Parallel record context reads.** `GET /v1/objects/deal/records/:id/context` (2 checkouts) and `GET /v1/objects/company/records/:id/context` (3 checkouts) execute their 1-RTT queries in parallel via `Promise.all`, keeping median latency under 1 ms.
-- **Warm TTL caches.** `GET /v1/shell` (5-second per-actor TTL) and `GET /v1/metadata` (15-second per-org TTL) serve repeated reads from memory with 0 database round-trips. Uncached `repo.getMetadata(orgId, { bypassCache: true })` is included above to show the cold 1-RTT PostgreSQL cost (`0.36 ms`).
-- **Full HTTP record creation.** `POST /v1/objects/company/records` runs quota verification, territory auto-assignment, the 1-RTT record write, event emission, enrichment policy lookup, and playbook evaluation (`1.14 ms` median avg).
+Measured on the 5,000-company, 2,000-person, 600-deal, and 205-subscription tenant under the same topology (`SELECT 1` p50 `3.69 ms`).
+
+| Operation | Warm runs per trial | Cold (ms) | Warm avg (ms, median of 5) | Warm avg range (ms) | p50 (ms) | p95 (ms) | p99 (ms) | `client_query_batches` | SQL statements |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `GET /v1/today` | 25 | 40.85 | 28.47 | 27.89 to 32.31 | 28.44 | 30.09 | 31.57 | 1.0 | 3.0 |
+| `GET /v1/pipelines/board` | 25 | 29.71 | 30.57 | 30.02 to 31.29 | 30.25 | 32.98 | 34.08 | 1.0 | 3.0 |
+| `POST /v1/objects/company/query` | 25 | 9.84 | 9.02 | 8.96 to 9.75 | 9.05 | 10.39 | 11.00 | 1.0 | 3.0 |
+| `POST /v1/objects/subscription/query` | 25 | 11.58 | 11.69 | 11.38 to 12.50 | 11.51 | 13.45 | 14.33 | 1.0 | 3.0 |
+| `GET /v1/objects/company/records/:id/context` | 25 | 11.00 | 7.75 | 7.38 to 10.43 | 7.73 | 10.26 | 12.55 | 3.0 | 9.0 |
+| `GET /v1/objects/deal/records/:id/context` | 25 | 9.12 | 8.58 | 7.39 to 11.73 | 8.26 | 9.96 | 11.94 | 2.0 | 6.0 |
+| `GET /v1/shell` (5s per-actor TTL cache) | 25 | 5.65 | 0.60 | 0.32 to 0.71 | 0.55 | 0.83 | 0.93 | 0.0 | 0.0 |
+| `GET /v1/metadata` (15s per-org TTL cache) | 25 | 8.30 | 0.52 | 0.42 to 0.60 | 0.49 | 0.72 | 0.96 | 0.0 | 0.0 |
+| `repo.getMetadata` (uncached PG18) | 25 | 6.62 | 6.11 | 5.94 to 17.70 | 6.00 | 6.84 | 7.10 | 1.0 | 3.0 |
+| `POST /v1/objects/company/records` | 15 | 15.85 | 11.89 | 10.82 to 13.57 | 11.68 | 15.18 | 15.18 | 9.1 | 19.5 |
+
+## Concurrent HTTP reads (8 concurrent callers)
+
+Each trial ran 1 warmup wave followed by 5 waves of 8 concurrent `fetch()` requests (40 requests per endpoint per trial) over loopback HTTP TCP.
+
+| Dataset scale | Operation | Requests per trial | Avg (ms, median of 5) | Avg range (ms) | p50 (ms) | p95 (ms) | p99 (ms) |
+| --- | --- | ---: | ---: | --- | ---: | ---: | ---: |
+| 500 companies (60 deals) | `POST /v1/objects/company/query` (8 concurrent) | 40 | 12.99 | 12.09 to 14.30 | 13.58 | 16.00 | 16.10 |
+| 500 companies (60 deals) | `GET /v1/pipelines/board` (8 concurrent) | 40 | 15.63 | 14.15 to 18.00 | 16.14 | 18.99 | 19.20 |
+| 5,000 companies (600 deals) | `POST /v1/objects/company/query` (8 concurrent) | 40 | 14.88 | 12.50 to 15.40 | 15.19 | 16.74 | 17.76 |
+| 5,000 companies (600 deals) | `GET /v1/pipelines/board` (8 concurrent) | 40 | 63.32 | 55.02 to 67.95 | 63.09 | 92.42 | 93.68 |
+
+## Bulk repository operations
+
+Measured directly on the repository layer against the 500-company tenant over the LAN SSH tunnel. `previewCsvDedupe` runs immediately after 5 `batchUpsert` iterations (each adding 125 new companies), so it scans both seeded and newly inserted companies.
+
+| Operation | Runs per trial | Cold (ms) | Warm avg (ms, median of 5) | Warm avg range (ms) | p50 (ms) | p95 (ms) | p99 (ms) | `client_query_batches` | SQL statements |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `batchUpsert` (250 companies, 125 update + 125 insert) | 5 | 39.36 | 36.78 | 36.24 to 38.76 | 37.18 | 38.56 | 38.56 | 8.8 | 10.8 |
+| `previewCsvDedupe` (250 rows vs existing companies) | 5 | 49.42 | 40.22 | 13.16 to 43.58 | 40.43 | 41.80 | 41.80 | 2.6 | 5.4 |
+| `executeIncumbentMigration` (100c + 100p + 50d) | 3 | 71.72 | 71.04 | 68.96 to 75.71 | 70.49 | 72.53 | 72.53 | 11.0 | 11.0 |
+| `ingestMailboxMessages` (100 emails) | 3 | 57.45 | 55.68 | 52.19 to 68.25 | 54.97 | 58.24 | 58.24 | 9.0 | 9.0 |
 
 ## Rust and WebAssembly `crm-kernel` micro-benchmark
 
-Each trial ran 50 warmup iterations followed by 1,000 timed iterations in Node through `@archwayai/crm-kernel-wasm` (`crm_kernel.wasm`, 391,614 bytes).
+Each trial ran 50 warmup iterations followed by 1,000 timed iterations in Node `v26.8.2` on Apple M3 through `@archwayai/crm-kernel-wasm` (`crm_kernel.wasm`, 391,624 bytes).
 
-| Operation | Iterations per run | Avg (us, median of 5) | Avg range (us) | p50 (us) | p95 (us) | Throughput (ops/s) |
-| --- | ---: | ---: | --- | ---: | ---: | ---: |
-| `compileViewQuery` (compound Filter AST + RBAC to SQL) | 1,000 | 15.98 | 15.02 to 16.44 | 14.38 | 19.96 | 62,559 |
-| `evalFormula` (weighted ARR conditional expression) | 1,000 | 3.69 | 3.59 to 4.04 | 3.58 | 4.25 | 271,118 |
-| `scoreDedupe` (fuzzy name, domain, and email match) | 1,000 | 2.58 | 2.50 to 3.80 | 2.46 | 3.21 | 388,172 |
+| Operation | Iterations per run | Avg (us, median of 5) | Avg range (us) | p50 (us) | p95 (us) | p99 (us) | Throughput (ops/s) |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| `compileViewQuery` (compound Filter AST + RBAC to SQL) | 1,000 | 20.66 | 20.24 to 28.32 | 19.83 | 26.33 | 32.08 | 48,397 |
+| `evalFormula` (weighted ARR conditional expression) | 1,000 | 5.30 | 5.10 to 8.44 | 4.92 | 7.04 | 11.50 | 188,684 |
+| `scoreDedupe` (fuzzy name, domain, and email match) | 1,000 | 3.79 | 3.68 to 5.04 | 3.46 | 5.08 | 7.96 | 263,691 |
 
 ## What limits the numbers
 
-A separate diagnostic run profiled both the PostgreSQL query plan and the WebAssembly boundary to identify the limiting factor for each path.
+A separate diagnostic pass after trial 5 ran `EXPLAIN (ANALYZE, BUFFERS)` as the least-privilege application role on the 5,000-company dataset so profiling did not perturb the reported latencies.
 
-- **PostgreSQL 18 `InitPlan` hoisting and HTTP query limiter.** Running `EXPLAIN (ANALYZE, BUFFERS)` as `crm_app` on the compiled `crm_companies` query (`lifecycle_stage = 'customer' LIMIT 50`) produced `InitPlan 1` (`Result`, actual time `0.004 ms`, `loops=1`) feeding `Index Scan using crm_companies_org_owner_idx` (`Index Cond: (org_id = (InitPlan 1).col1)`, `shared hit=10`). Server planning took `0.050 ms` and execution took `0.063 ms` (`0.113 ms` total inside PostgreSQL). Out of the `0.73 ms` (`730 us`) end-to-end `POST /v1/objects/company/query` request, Rust/WASM compilation accounts for `15.98 us` (`2.2%`), PostgreSQL planning and execution account for `113 us` (`15.5%`), and Hono routing, loopback TCP, `pg` protocol framing, RBAC projection, and JSON encoding account for the remaining `~600 us` (`~82%`).
-- **WASM FFI serialization limiter.** Measuring `JSON.parse(decoder.decode(encoder.encode(JSON.stringify(req))))` alone across 1,000 iterations took `4.77 us` per call. `evalFormula` (`3.69 us`) and `scoreDedupe` (`2.58 us`) are therefore bound primarily by JS-to-WASM JSON and UTF-8 marshaling across linear memory, while `compileViewQuery` (`15.98 us`) spends roughly 30% in marshaling and 70% in Rust AST validation and SQL emission.
+- **Network and `pg` wire exchanges dominate small paginated reads.** On `POST /v1/objects/company/query` (`LIMIT 50`, `lifecycle_stage = 'customer'`) at 5,000 companies (`9.05 ms` warm p50), `EXPLAIN (ANALYZE, BUFFERS)` shows `0.632 ms` planning and `1.387 ms` execution (`2.02 ms` total inside PostgreSQL, using `InitPlan 1` for tenant scoping, `Index Scan using crm_companies_org_owner_idx`, and a 36 kB top-N heapsort across `shared hit=312`). Rust/WASM compilation takes `0.020 ms` (`0.2%`), cached loopback HTTP adds `~0.50 ms` (as measured on `GET /v1/shell`), and the remaining `~6.5 ms` (`~72%`) is wire round-trips across the LAN SSH tunnel (`SELECT 1` p50 `3.69 ms`).
+- **Custom-object side-index join scales with indexed field fan-out.** On `POST /v1/objects/subscription/query` (`mrr_cents DESC NULLS LAST LIMIT 50` across 205 custom records, `11.51 ms` warm p50), `EXPLAIN (ANALYZE, BUFFERS)` shows `1.973 ms` planning and `2.720 ms` execution (`4.69 ms` total inside PostgreSQL, using `InitPlan` tenant hoisting, `Index Only Scan using crm_fi_point_cover_idx`, and a 49 kB top-N heapsort).
+- **Full-board payload size limits `GET /v1/pipelines/board` and `GET /v1/today` at higher deal counts.** Increasing open deals 10x (60 deals at 500 companies to 600 deals at 5,000 companies) moved `GET /v1/pipelines/board` p50 from `9.84 ms` to `30.25 ms`, and 8 concurrent callers moved p50 to `63.09 ms` (`92.42 ms` p95). Meanwhile `POST /v1/objects/company/query` (`LIMIT 50`) moved only from `7.21 ms` to `9.05 ms` single-caller and `13.58 ms` to `15.19 ms` at 8 concurrent callers. Workspaces with thousands of concurrent open deals will need per-stage pagination on board views before reaching enterprise board scale.
+- **What these benchmarks do not cover.** These runs test one API process, up to 5,000 companies and 600 deals, warm PostgreSQL shared buffers, and deterministic mock adapters. They do not measure multi-hundred-thousand-row tenants, cold disk I/O after cache eviction, or third-party mail and enrichment API latency.
 
 ## Reproduce on your machine
 
@@ -74,16 +107,18 @@ Run the standalone Rust/WASM `crm-kernel` micro-benchmark with no PostgreSQL dep
 node scripts/bench-runtime.mjs --wasm-only
 ```
 
-Run the full live PostgreSQL 18 `FORCE RLS` and WASM benchmark against a fresh disposable local database (requires PostgreSQL 18 on `127.0.0.1:5432` and drops the scratch database automatically on exit):
+Run the live loopback HTTP and PostgreSQL 18 `FORCE RLS` benchmark across 500-company and 5,000-company scales against a fresh disposable local database (requires PostgreSQL 18 on `127.0.0.1:5432` and drops the scratch database and role on exit):
 
 ```sh
 set -euo pipefail
-DB="crm_bench_$(date +%s)"
-PW="bench_$(openssl rand -hex 8)"
-trap 'psql -h 127.0.0.1 -p 5432 -d postgres -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '\''$DB'\'' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true; dropdb -h 127.0.0.1 -p 5432 --if-exists "$DB"' EXIT
+DB="archway_bench_runtime_$(date +%s)"
+ROLE="crm_app_bench_$(date +%s)"
+PW="bench_$(openssl rand -hex 12)"
+trap 'psql -h 127.0.0.1 -p 5432 -d postgres -c "DROP DATABASE IF EXISTS $DB WITH (FORCE);" -c "DROP ROLE IF EXISTS $ROLE;" >/dev/null 2>&1 || true' EXIT
 createdb -h 127.0.0.1 -p 5432 "$DB"
 BENCH_ADMIN_URL="postgres://$USER@127.0.0.1:5432/$DB" \
-BENCH_APP_URL="postgres://crm_app:$PW@127.0.0.1:5432/$DB" \
+BENCH_APP_URL="postgres://$ROLE:$PW@127.0.0.1:5432/$DB" \
+BENCH_APP_ROLE="$ROLE" \
 BENCH_APP_PASSWORD="$PW" \
 node scripts/bench-runtime.mjs
 ```

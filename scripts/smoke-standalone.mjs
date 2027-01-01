@@ -1,4 +1,4 @@
-// Verify fail-closed standalone auth and read seeded b2b-core records after up.sh --seed.
+// Verify fail-closed standalone auth, API routes, CSV export, local warrants, and SSR after up.sh --seed.
 import assert from 'node:assert/strict';
 
 const token = process.env.ARCHWAY_CRM_TOKEN;
@@ -10,6 +10,13 @@ const apiBaseUrl = (
   process.env.CRM_PUBLIC_BASE_URL ??
   'http://127.0.0.1:4201'
 ).replace(/\/+$/, '');
+
+function extractSessionCookie(res) {
+  const raw = res.headers.get('set-cookie');
+  if (!raw) return null;
+  const firstPair = raw.split(';')[0]?.trim();
+  return firstPair && firstPair.includes('=') ? firstPair : null;
+}
 
 // 1. Unauthenticated BFF API calls must fail closed with 401 AUTH_REQUIRED.
 const unauthMetadata = await fetch(`${appBaseUrl}/api/crm/metadata`, {
@@ -40,7 +47,8 @@ assert.doesNotMatch(
   'Unauthenticated /today must not expose seeded workspace data',
 );
 
-// 3. Authenticated API queries must read seeded b2b-core companies and subscription custom object records.
+// 3. Authenticated API queries must read seeded b2b-core companies, subscriptions, pipeline board,
+//    local warrant ledger status, and full filtered CSV export.
 const authHeaders = { authorization: 'Bearer ' + token, 'content-type': 'application/json' };
 
 const companies = await fetch(`${apiBaseUrl}/v1/objects/company/query`, {
@@ -77,6 +85,134 @@ assert.ok(
   'Missing seeded subscription SUB-2027-002',
 );
 
+const board = await fetch(`${apiBaseUrl}/v1/pipelines/board`, {
+  redirect: 'error',
+  headers: { authorization: 'Bearer ' + token },
+  signal: AbortSignal.timeout(30000),
+});
+assert.equal(board.status, 200, `GET /v1/pipelines/board returned HTTP ${board.status}`);
+const boardJson = await board.json();
+assert.equal(boardJson.ok, true);
+assert.ok(boardJson.pipeline?.slug, 'GET /v1/pipelines/board missing active pipeline slug');
+assert.ok(
+  Array.isArray(boardJson.columns) && boardJson.columns.length > 0,
+  'GET /v1/pipelines/board missing configured stages',
+);
+
+const pendingWarrants = await fetch(`${apiBaseUrl}/v1/warrants/pending`, {
+  redirect: 'error',
+  headers: { authorization: 'Bearer ' + token },
+  signal: AbortSignal.timeout(30000),
+});
+assert.equal(pendingWarrants.status, 200, `GET /v1/warrants/pending returned HTTP ${pendingWarrants.status}`);
+const pendingWarrantsJson = await pendingWarrants.json();
+assert.equal(pendingWarrantsJson.ok, true);
+assert.equal(pendingWarrantsJson.mode, 'local', `Expected local warrant mode, got ${pendingWarrantsJson.mode}`);
+assert.ok(Array.isArray(pendingWarrantsJson.warrants), 'Expected warrants array from /v1/warrants/pending');
+
+const csvExport = await fetch(`${apiBaseUrl}/v1/objects/company/export.csv`, {
+  method: 'POST',
+  redirect: 'error',
+  headers: authHeaders,
+  body: JSON.stringify({}),
+  signal: AbortSignal.timeout(30000),
+});
+assert.equal(csvExport.status, 200, `POST /v1/objects/company/export.csv returned HTTP ${csvExport.status}`);
+assert.match(
+  csvExport.headers.get('content-type') ?? '',
+  /^text\/csv\b/i,
+  'POST /v1/objects/company/export.csv must return text/csv',
+);
+assert.equal(csvExport.headers.get('x-export-truncated'), 'false');
+const csvBody = await csvExport.text();
+assert.match(csvBody, /acmecloud\.io/, 'CSV export missing seeded company acmecloud.io');
+
+// 4. Verify /governance?warrant=act_local_smoke_check renders SSR cleanly with no 500 crash.
+//    In CI (or when CRM_SMOKE_SETUP_ADMIN=1 / credentials are provided), sign in as a human admin
+//    so GovernancePage executes its full live SSR path (bootstrap + pending warrants + warrant lookup).
+let sessionCookie = null;
+const smokeAdminEmail = process.env.CRM_SMOKE_ADMIN_EMAIL?.trim();
+const smokeAdminPassword = process.env.CRM_SMOKE_ADMIN_PASSWORD?.trim();
+const allowSetupSmokeAdmin = process.env.CI === 'true' || process.env.CRM_SMOKE_SETUP_ADMIN === '1';
+
+if (smokeAdminEmail && smokeAdminPassword) {
+  const loginRes = await fetch(`${appBaseUrl}/api/auth/standalone/login`, {
+    method: 'POST',
+    redirect: 'error',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: smokeAdminEmail, password: smokeAdminPassword }),
+    signal: AbortSignal.timeout(30000),
+  });
+  assert.equal(loginRes.status, 200, `Standalone admin login failed with HTTP ${loginRes.status}`);
+  sessionCookie = extractSessionCookie(loginRes);
+  assert.ok(sessionCookie, 'Standalone admin login did not return a session cookie');
+} else if (allowSetupSmokeAdmin) {
+  const statusRes = await fetch(`${appBaseUrl}/api/auth/standalone/status`, {
+    redirect: 'error',
+    signal: AbortSignal.timeout(30000),
+  });
+  assert.equal(statusRes.status, 200);
+  const statusJson = await statusRes.json();
+  if (statusJson.setup_required) {
+    const setupRes = await fetch(`${appBaseUrl}/api/auth/standalone/setup`, {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'smoke-admin@archway-smoke.example',
+        display_name: 'Standalone Smoke Admin',
+        password: 'SmokeAdminPassword2027!',
+      }),
+      signal: AbortSignal.timeout(30000),
+    });
+    assert.equal(setupRes.status, 201, `Standalone admin setup failed with HTTP ${setupRes.status}`);
+    sessionCookie = extractSessionCookie(setupRes);
+    assert.ok(sessionCookie, 'Standalone admin setup did not return a session cookie');
+
+    // Repeat setup must fail closed with 409 ALREADY_INITIALIZED.
+    const repeatSetup = await fetch(`${appBaseUrl}/api/auth/standalone/setup`, {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'second-admin@archway-smoke.example',
+        display_name: 'Duplicate Admin',
+        password: 'DuplicatePassword2027!',
+      }),
+      signal: AbortSignal.timeout(30000),
+    });
+    assert.equal(repeatSetup.status, 409, 'Repeat standalone setup must fail closed with 409');
+  }
+}
+
+const govRes = await fetch(`${appBaseUrl}/governance?warrant=act_local_smoke_check`, {
+  redirect: 'error',
+  headers: sessionCookie ? { cookie: sessionCookie } : {},
+  signal: AbortSignal.timeout(30000),
+});
+assert.equal(govRes.status, 200, `GET /governance?warrant=act_local_smoke_check returned HTTP ${govRes.status}`);
+assert.match(govRes.headers.get('content-type') ?? '', /text\/html/i);
+const govHtml = await govRes.text();
+assert.ok(govHtml.includes('<html'), 'Governance SSR response did not render HTML');
+assert.ok(!govHtml.includes('__next_error__'), 'Governance SSR rendered Next.js error boundary');
+
+if (sessionCookie) {
+  assert.doesNotMatch(
+    govHtml,
+    /Create admin account|Sign in to Archway CRM/i,
+    'Authenticated /governance SSR unexpectedly fell back to sign-in gate',
+  );
+  const bffWarrants = await fetch(`${appBaseUrl}/api/crm/warrants/pending`, {
+    redirect: 'error',
+    headers: { cookie: sessionCookie },
+    signal: AbortSignal.timeout(30000),
+  });
+  assert.equal(bffWarrants.status, 200, `Authenticated /api/crm/warrants/pending returned HTTP ${bffWarrants.status}`);
+  const bffWarrantsJson = await bffWarrants.json();
+  assert.equal(bffWarrantsJson.ok, true);
+  assert.equal(bffWarrantsJson.mode, 'local');
+}
+
 console.log(
-  'Verified standalone fail-closed auth gate, unauthenticated /today sign-in wall, and seeded company + subscription records.',
+  `Verified standalone fail-closed auth gate, /today sign-in wall, seeded company + subscription records, pipeline board (${boardJson.columns.length} stages), local warrants, CSV export, and /governance?warrant=act_local_smoke_check SSR${sessionCookie ? ' (authenticated admin session)' : ''}.`,
 );
