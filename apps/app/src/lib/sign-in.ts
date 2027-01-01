@@ -41,6 +41,23 @@ export function crmReturnPath(path: string | null): string {
   }
 }
 
+function isSignInPath(path: string): boolean {
+  return path === '/sign-in' || path.startsWith('/sign-in/') || path.startsWith('/sign-in?');
+}
+
+export function standalonePostSignInPath(pathname: string, search = ''): string {
+  const normalizedPath = pathname.trim();
+  const query = search ? (search.startsWith('?') ? search : `?${search}`) : '';
+  if (!isSignInPath(normalizedPath)) {
+    const destination = crmReturnPath(normalizedPath + query);
+    return isSignInPath(destination) ? '/today' : destination;
+  }
+  const next = new URLSearchParams(query).get('next');
+  if (!next) return '/today';
+  const destination = crmReturnPath(next);
+  return isSignInPath(destination) ? '/today' : destination;
+}
+
 export function organizationMismatch(): Response {
   return new Response('Choose the requested organization in Console and open CRM again.', {
     status: 403,

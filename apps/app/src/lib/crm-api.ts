@@ -479,6 +479,148 @@ export const fetchGovernanceBootstrap = cache(async (): Promise<Record<string, u
   return getPreviewGovernanceBootstrap();
 });
 
+export type LocalWarrantStatus = 'pending' | 'approved' | 'rejected' | 'consumed' | 'expired';
+
+export interface LocalWarrantRecord {
+  id: string;
+  org_id: string;
+  action_id: string;
+  action: string;
+  target: string;
+  subject: string;
+  input_digest_sha256: string;
+  status: LocalWarrantStatus;
+  requested_by: string;
+  requested_actor_kind: string;
+  approved_by: string | null;
+  summary: string | null;
+  reason: string | null;
+  expires_at: string;
+  consumed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type WarrantLedgerMode = 'local' | 'external' | 'preview' | 'unauthorized' | 'unavailable';
+
+export interface WarrantsListResult {
+  mode: WarrantLedgerMode;
+  warrants: LocalWarrantRecord[];
+  errorStatus?: number;
+  errorMessage?: string;
+}
+
+export interface WarrantDetailResult {
+  mode: WarrantLedgerMode;
+  warrant: LocalWarrantRecord | null;
+  notFound?: boolean;
+  errorStatus?: number;
+  errorMessage?: string;
+}
+
+export function getPreviewWarrants(nowMs = Date.now()): LocalWarrantRecord[] {
+  const dealId = String(DEMO_DEALS[0]?.id ?? '01944444-3000-7000-8000-000000000001');
+  const dealTitle = String(DEMO_DEALS[0]?.title ?? 'Northstar Q1 Regional Wholesale Rollout');
+  return [
+    {
+      id: '01890000-0000-7000-8000-000000009001',
+      org_id: 'org_demo',
+      action_id: 'act_local_6f72675f64656d6f_000000000000000000000001',
+      action: 'crm.deal.close_won',
+      target: `deal:${dealId}`,
+      subject: 'org:org_demo',
+      input_digest_sha256: '9e4c8b02d6a1f47c5520a1b8e3c7d904128a5f6b7c8d9e0f1a2b3c4d5e6f7081',
+      status: 'pending',
+      requested_by: 'agent:deal-desk-bot',
+      requested_actor_kind: 'agent',
+      approved_by: null,
+      summary: `Move ${dealTitle} to Closed Won ($48,000)`,
+      reason: null,
+      expires_at: new Date(nowMs + 30 * 60_000).toISOString(),
+      consumed_at: null,
+      created_at: new Date(nowMs - 4 * 60_000).toISOString(),
+      updated_at: new Date(nowMs - 4 * 60_000).toISOString(),
+    },
+    {
+      id: '01890000-0000-7000-8000-000000009002',
+      org_id: 'org_demo',
+      action_id: 'act_local_6f72675f64656d6f_000000000000000000000002',
+      action: 'crm.issue_quote',
+      target: 'quote:01944444-5000-7000-8000-000000000001',
+      subject: `deal:${dealId}`,
+      input_digest_sha256: '4a1f9c08e2b7d31490ab67cd5512ef3490ab12cd34ef567890abcdef12345678',
+      status: 'consumed',
+      requested_by: 'agent:sales-follow-up',
+      requested_actor_kind: 'agent',
+      approved_by: 'user:preview_admin',
+      summary: 'Send Quote v2 ($48,000) externally to maya@example.com',
+      reason: 'receipt:succeeded:rcpt_preview_quote_v2',
+      expires_at: new Date(nowMs - 15 * 60_000).toISOString(),
+      consumed_at: new Date(nowMs - 42 * 60_000).toISOString(),
+      created_at: new Date(nowMs - 50 * 60_000).toISOString(),
+      updated_at: new Date(nowMs - 42 * 60_000).toISOString(),
+    },
+  ];
+}
+
+export async function fetchPendingWarrants(
+  opts: { status?: LocalWarrantStatus | 'all'; limit?: number } = {},
+): Promise<WarrantsListResult> {
+  const status = opts.status ?? 'pending';
+  const limit = opts.limit ?? 50;
+  const qs = new URLSearchParams({ status, limit: String(limit) });
+  const live = await crmServerFetch<{
+    ok: boolean;
+    mode?: 'local' | 'external';
+    warrants?: LocalWarrantRecord[];
+  }>(`/v1/warrants/pending?${qs.toString()}`);
+  if (live.ok) {
+    return {
+      mode: live.data.mode === 'external' ? 'external' : 'local',
+      warrants: Array.isArray(live.data.warrants) ? live.data.warrants : [],
+    };
+  }
+  if (isPreviewFallbackAllowed()) {
+    const sample = getPreviewWarrants();
+    const filtered = status === 'all' ? sample : sample.filter((w) => w.status === status);
+    return { mode: 'preview', warrants: filtered.slice(0, limit) };
+  }
+  if (live.status === 401 || live.status === 403) {
+    return { mode: 'unauthorized', warrants: [], errorStatus: live.status, errorMessage: live.error };
+  }
+  return { mode: 'unavailable', warrants: [], errorStatus: live.status, errorMessage: live.error };
+}
+
+export async function fetchWarrantByActionId(actionId: string): Promise<WarrantDetailResult> {
+  const trimmed = actionId.trim();
+  if (!trimmed) {
+    return { mode: 'local', warrant: null, notFound: true };
+  }
+  const live = await crmServerFetch<{
+    ok: boolean;
+    mode?: 'local' | 'external';
+    warrant?: LocalWarrantRecord | null;
+  }>(`/v1/warrants/${encodeURIComponent(trimmed)}`);
+  if (live.ok) {
+    if (live.data.mode === 'external') {
+      return { mode: 'external', warrant: null };
+    }
+    const warrant = live.data.warrant ?? null;
+    return { mode: 'local', warrant, notFound: !warrant };
+  }
+  if (isPreviewFallbackAllowed()) {
+    const found = getPreviewWarrants().find((w) => w.action_id === trimmed) ?? null;
+    return { mode: 'preview', warrant: found, notFound: !found };
+  }
+  if (live.status === 404) {
+    return { mode: 'local', warrant: null, notFound: true, errorStatus: 404, errorMessage: live.error };
+  }
+  if (live.status === 401 || live.status === 403) {
+    return { mode: 'unauthorized', warrant: null, errorStatus: live.status, errorMessage: live.error };
+  }
+  return { mode: 'unavailable', warrant: null, errorStatus: live.status, errorMessage: live.error };
+}
+
 export async function fetchDirectoryRecords(slug: string, filter?: unknown, sort?: unknown) {
   const live = await crmServerFetch<{ rows: Array<Record<string, unknown>>; nextCursor: unknown }>(
     `/v1/objects/${encodeURIComponent(slug)}/query`,
