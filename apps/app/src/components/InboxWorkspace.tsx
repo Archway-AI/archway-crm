@@ -335,7 +335,6 @@ export function InboxWorkspace({
   const hasInitial = Boolean(initialData?.ok && Array.isArray(initialData.threads));
   const initialThreads = hasInitial ? (initialData!.threads as InboxThread[]) : [];
   const initialTemplates = hasInitial && Array.isArray(initialData!.templates) ? (initialData!.templates as EmailTemplateRow[]) : [];
-  const initialCadences = hasInitial && Array.isArray(initialData!.cadences) ? (initialData!.cadences as CadenceRunRow[]) : [];
   const initialMailboxes =
     hasInitial && Array.isArray(initialData!.mailboxes)
       ? (initialData!.mailboxes as Array<{ id: string; email_address: string; provider: string; status?: string }>)
@@ -365,8 +364,12 @@ export function InboxWorkspace({
   const [threadsKnown, setThreadsKnown] = useState(hasInitial);
   const [threads, setThreads] = useState<InboxThread[]>(initialThreads);
   const [templates, setTemplates] = useState<EmailTemplateRow[]>(initialTemplates);
-  const [cadences, setCadences] = useState<CadenceRunRow[]>(initialCadences);
-  const [liveCadenceCount, setLiveCadenceCount] = useState<number | null>(null);
+  const [inboxSequenceCount, setInboxSequenceCount] = useState<number | null>(
+    hasInitial && Array.isArray(initialData!.sequence_templates) ? initialData!.sequence_templates.length : null,
+  );
+  // Use the inbox snapshot only until the list mounts. A failed list read must clear the badge.
+  const [listedSequenceCount, setListedSequenceCount] = useState<number | null>();
+  const sequenceCount = listedSequenceCount === undefined ? inboxSequenceCount : listedSequenceCount;
   const [transport, setTransport] = useState(() => asObject(asObject(initialData?.integrations).mail_transport));
   const [mailboxes, setMailboxes] = useState<Array<{ id: string; email_address: string; provider: string; status?: string }>>(initialMailboxes);
   const [people, setPeople] = useState<InboxPerson[]>(initialPeople);
@@ -471,7 +474,7 @@ export function InboxWorkspace({
         setThreads(loadedThreads);
         setSelectedThreadKey((key) => key || (loadedThreads[0]?.thread_key ?? ''));
         if (Array.isArray(bootRes.templates)) setTemplates(bootRes.templates);
-        if (Array.isArray(bootRes.cadences)) setCadences(bootRes.cadences);
+        setInboxSequenceCount(Array.isArray(bootRes.sequence_templates) ? bootRes.sequence_templates.length : null);
         if (Array.isArray(bootRes.sequence_templates)) {
           setSavedSequenceTemplates(
             (bootRes.sequence_templates as SavedSequenceTemplate[]).filter((t) => (t.status ?? 'active') === 'active'),
@@ -486,7 +489,7 @@ export function InboxWorkspace({
         return;
       }
 
-      const [tRes, tplRes, cadRes, mbRes, pRes, dRes, seqTplRes] = await Promise.all([
+      const [tRes, tplRes, , mbRes, pRes, dRes, seqTplRes] = await Promise.all([
         fetch('/api/crm/inbox/threads').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/email-templates').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/cadences').then((r) => (r.ok ? r.json() : null)).catch(() => null),
@@ -519,7 +522,7 @@ export function InboxWorkspace({
       setSelectedThreadKey((key) => key || (loadedThreads[0]?.thread_key ?? ''));
 
       if (Array.isArray(tplRes?.templates)) setTemplates(tplRes.templates);
-      if (Array.isArray(cadRes?.runs)) setCadences(cadRes.runs);
+      setInboxSequenceCount(Array.isArray(seqTplRes?.templates) ? seqTplRes.templates.length : null);
       if (Array.isArray(seqTplRes?.templates)) {
         setSavedSequenceTemplates(
           (seqTplRes.templates as SavedSequenceTemplate[]).filter((t) => (t.status ?? 'active') === 'active'),
@@ -897,7 +900,6 @@ export function InboxWorkspace({
         setErrorMsg(json.error?.message ?? `Enrollment failed (${res.status}).`);
         return;
       }
-      setCadences((prev) => [json.run!, ...prev]);
       setCadenceRefreshTick((t) => t + 1);
       closeEnrollment();
       setNotice("Contact enrolled. Check the sequence for delivery status.");
@@ -1036,7 +1038,7 @@ export function InboxWorkspace({
           <TabsList variant="page" aria-label="Inbox">
             <TabsTrigger value="threads" count={threadsKnown ? threads.length : '–'}>Threads</TabsTrigger>
             <TabsTrigger value="templates" count={threadsKnown ? templates.length : '–'}>Templates</TabsTrigger>
-            <TabsTrigger value="sequences" count={threadsKnown ? liveCadenceCount ?? cadences.length : '–'}>Sequences</TabsTrigger>
+            <TabsTrigger value="sequences" count={sequenceCount ?? '–'}>Sequences</TabsTrigger>
           </TabsList>
         </Tabs>
       </div>
@@ -1512,7 +1514,7 @@ export function InboxWorkspace({
         <div style={{ display: 'grid', gap: '1rem' }}>
           <SequenceTemplatesPanel mailboxTools={mailboxTools} enrolling={panel === 'contact'} editor={{open: sequenceEditorOpen, setOpen: setSequenceEditorOpen}}
             onEnrolled={() => void loadAll()}
-            onRunsLoaded={setLiveCadenceCount}
+            onSequenceCount={setListedSequenceCount}
             refreshSignal={cadenceRefreshTick}
           />
 

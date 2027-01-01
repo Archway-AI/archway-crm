@@ -1063,7 +1063,11 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         </div>}
       </SidePanel>}
 
-      {view !== 'Your charts' && <small className="crm-help">All time unless dated. Time sets the forecast and summary quarter. Open and won totals are unavailable across currencies. Other unlabelled amounts may combine currencies without conversion.</small>}
+      <small className="crm-help">
+        {view === 'Your charts'
+          ? 'Time sets the forecast and sales summary quarter. Charts use their own date filters.'
+          : 'All time unless dated. Time sets the forecast and summary quarter. Open and won totals are unavailable across currencies. Other unlabelled amounts may combine currencies without conversion.'}
+      </small>
       {notice && !denied && (
         <div
           className="crm-subtle-banner"

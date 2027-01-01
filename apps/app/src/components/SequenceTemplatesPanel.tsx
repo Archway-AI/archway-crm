@@ -568,19 +568,23 @@ export function sequenceActionNotice(
   return { pause: 'Paused sequence run.', resume: 'Resumed sequence run.', cancel: 'Cancelled sequence run.' }[action];
 }
 
+export function emptyEnrollmentMessage(active?: number) {
+  return (active ?? 0) > 0
+    ? 'The latest results don’t show the active enrollments. Open More and choose Refresh people.'
+    : 'No people in this selection. Choose Add a contact to start.';
+}
+
 function ActiveCadenceRotationPanel({
   options,
   onRead,
   sequence,
   onChanged,
-  onRunsLoaded,
   refreshSignal = 0,
 }: {
   options: ReactNode;
   onRead: (runs: CadenceRunItem[] | null) => void;
   sequence?: SequenceTemplate;
   onChanged?: () => void;
-  onRunsLoaded?: (count: number) => void;
   refreshSignal?: number;
 }) {
   const [review, setReview] = useState<{ id: string; action: 'advance' | 'cancel' | 'preview' } | null>(null);
@@ -608,7 +612,6 @@ function ActiveCadenceRotationPanel({
       const nextRuns = Array.isArray(cadRes?.runs) ? (cadRes.runs as CadenceRunItem[]) : [];
       setRuns(nextRuns);
       onRead(nextRuns);
-      onRunsLoaded?.(nextRuns.length);
       if (cadRes?.health) {
         setHealth(cadRes.health as CadenceHealthView);
       } else {
@@ -629,7 +632,7 @@ function ActiveCadenceRotationPanel({
     } finally {
       setLoadingRuns(false);
     }
-  }, [onRunsLoaded, onRead]);
+  }, [onRead]);
 
   useEffect(() => {
     void loadRunsAndMailboxes();
@@ -683,7 +686,7 @@ function ActiveCadenceRotationPanel({
 
       {failed || loadingRuns ? null : visibleRuns.length === 0 ? (
         <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
-          No people in this selection. Choose Add a contact to start.
+          {emptyEnrollmentMessage(sequence?.metrics?.active)}
         </p>
       ) : (
         <div className={showAll?'crm-enrollment-cards':'crm-enrollment-list'}>
@@ -856,14 +859,14 @@ export function SequenceTemplatesPanel({
   enrolling = false,
   editor,
   onEnrolled,
-  onRunsLoaded,
+  onSequenceCount,
   refreshSignal = 0,
 }: {
   mailboxTools?: ReactNode;
   enrolling?: boolean;
   editor?: {open: boolean; setOpen: (open: boolean) => void};
   onEnrolled?: () => void;
-  onRunsLoaded?: (count: number) => void;
+  onSequenceCount?: (count: number | null) => void;
   refreshSignal?: number;
 }) {
   const [state, setState] = useState<LoadState>({ status: 'loading' });
@@ -933,6 +936,10 @@ export function SequenceTemplatesPanel({
   };
 
   const templates = state.status === 'ready' ? state.templates : [];
+  const sequenceCount = state.status === 'ready' ? templates.length : null;
+  useEffect(() => {
+    onSequenceCount?.(sequenceCount);
+  }, [onSequenceCount, sequenceCount]);
   const [selectedSlug, selectSequence] = useState('');
   const current = templates.find(t => t.slug === selectedSlug) ?? templates[0];
   return (
@@ -1088,7 +1095,7 @@ export function SequenceTemplatesPanel({
              {loadingStats ? 'Loading stats...' : 'Opens and clicks'}
           </button>
         {current && <Button variant="secondary" disabled={!!deletingSlug} onClick={()=>setDeleteReview(current)}>Delete {current.name}</Button>}
-      </>} onRead={setLoadedRuns} sequence={current} onChanged={onEnrolled} onRunsLoaded={onRunsLoaded} refreshSignal={refreshSignal} />
+      </>} onRead={setLoadedRuns} sequence={current} onChanged={onEnrolled} refreshSignal={refreshSignal} />
         </section>
       </div>
     </section>
