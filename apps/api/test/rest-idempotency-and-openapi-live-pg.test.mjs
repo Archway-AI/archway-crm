@@ -8,6 +8,7 @@ import {
   buildRestIdempotencyActorScope,
   computeRestIdempotencyDigest,
   createCrmPool,
+  CrmPhase2Repository,
   CrmRepository,
   CrmRestIdempotencyRepository,
   IDEMPOTENCY_UNCACHED_CONTENT_TYPE,
@@ -82,7 +83,7 @@ describe('OpenAPI 3.1 route coverage, typed $ref schemas, and gzipped byte budge
     const gzipBytes = gzipSync(Buffer.from(json, 'utf8')).length;
 
     assert.equal(spec.openapi, '3.1.0');
-    assert.match(spec.info.summary, /95 tables/);
+    assert.match(spec.info.summary, /96 tables/);
     assert.ok(
       gzipBytes < 65_000,
       `expected gzipped OpenAPI < 65,000 bytes, got ${gzipBytes} bytes`,
@@ -1467,8 +1468,11 @@ describe(
       assert.equal(fallbackCount.rows[0].c, 1);
 
       // 4b. If BOTH full-body and compact complete() throw after a committed 2xx mutation,
-      //     response stays 201 (not 500), omits X-Idempotency-Key, and RETAINS the in_progress claim
-      //     so an immediate retry returns 409 IDEMPOTENCY_REQUEST_IN_PROGRESS instead of double-executing!
+      //     response stays 201 (not 500), omits X-Idempotency-Key, and marks the claim
+      //     'receipt_uncertain' (storing status_code = 201). Even AFTER backdating updated_at
+      //     by 120 seconds (2x past the 60s stale window), a retry from a second independent
+      //     API instance MUST fail closed with 409 IDEMPOTENCY_RECEIPT_UNCERTAIN and NEVER
+      //     double-execute!
       const totalFailDomain = `complete-err-${suffix}.example`;
       const totalFailPayload = JSON.stringify({
         name: 'Committed Despite Total Complete Error Co',
@@ -1494,15 +1498,24 @@ describe(
         CrmRestIdempotencyRepository.prototype.complete = origComplete;
       }
 
-      // Claim MUST still be held as in_progress in PostgreSQL (NEVER released after a committed 2xx!).
-      const retainedClaim = await withOrgReadQuery(
+      // Claim MUST transition to non-reclaimable 'receipt_uncertain' with status_code = 201.
+      const uncertainClaim = await withOrgReadQuery(
         appPool,
         ORG_A,
-        `SELECT state FROM public.crm_rest_idempotency_keys WHERE idempotency_key = 'k_complete_error'`,
+        `SELECT state, status_code FROM public.crm_rest_idempotency_keys WHERE idempotency_key = 'k_complete_error'`,
       );
-      assert.deepEqual(retainedClaim.rows, [{ state: 'in_progress' }]);
+      assert.deepEqual(uncertainClaim.rows, [{ state: 'receipt_uncertain', status_code: 201 }]);
 
-      // Immediate retry MUST fail closed with 409 IDEMPOTENCY_REQUEST_IN_PROGRESS, preventing silent double execution!
+      // Backdate updated_at by 120 seconds (2x past the 60s stale in_progress window!).
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `UPDATE public.crm_rest_idempotency_keys
+         SET updated_at = now() - interval '120 seconds'
+         WHERE idempotency_key = 'k_complete_error'`,
+      );
+
+      // Retry from a second independent API instance past stale timeout MUST return 409 IDEMPOTENCY_RECEIPT_UNCERTAIN.
       const blockedRetry = await app2.fetch(
         new Request('http://local/v1/objects/company/records', {
           method: 'POST',
@@ -1511,8 +1524,31 @@ describe(
         }),
       );
       assert.equal(blockedRetry.status, 409);
-      assert.equal(blockedRetry.headers.get('retry-after'), '1');
-      assert.equal((await blockedRetry.json()).error.code, 'IDEMPOTENCY_REQUEST_IN_PROGRESS');
+      const blockedJson = await blockedRetry.json();
+      assert.equal(blockedJson.error.code, 'IDEMPOTENCY_RECEIPT_UNCERTAIN');
+      assert.equal(blockedJson.error.details.prior_status, 201);
+      assert.equal(blockedJson.error.details.reconciliation_required, true);
+      assert.equal(blockedJson.error.remediation.action, 'reconcile_before_retrying');
+
+      // pruneExpired() MUST also preserve receipt_uncertain rows even if expires_at passed.
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `UPDATE public.crm_rest_idempotency_keys
+         SET expires_at = now() - interval '5 minutes'
+         WHERE idempotency_key = 'k_complete_error'`,
+      );
+      const idemRepoForPrune = new CrmRestIdempotencyRepository(appPool);
+      await idemRepoForPrune.pruneExpired(ORG_A);
+      const retryAfterExpiry = await app2.fetch(
+        new Request('http://local/v1/objects/company/records', {
+          method: 'POST',
+          headers: authHeaders(ORG_A, { 'idempotency-key': 'k_complete_error' }),
+          body: totalFailPayload,
+        }),
+      );
+      assert.equal(retryAfterExpiry.status, 409);
+      assert.equal((await retryAfterExpiry.json()).error.code, 'IDEMPOTENCY_RECEIPT_UNCERTAIN');
 
       const persistedCompany = await withOrgReadQuery(
         appPool,
@@ -1520,7 +1556,62 @@ describe(
         `SELECT count(*)::int AS c FROM public.crm_companies WHERE domain_norm = $1`,
         [totalFailDomain],
       );
-      assert.equal(persistedCompany.rows[0].c, 1, 'committed mutation must NOT execute twice after complete() failure');
+      assert.equal(persistedCompany.rows[0].c, 1, 'committed mutation must NOT execute twice after complete() failure even past stale interval');
+
+      // 4c. If BOTH complete() AND markReceiptUncertain() throw (total DB outage after commit),
+      //     response stays 201 and claim stays unreleased as 'in_progress' so immediate retry gets 409.
+      const outageDomain = `complete-outage-${suffix}.example`;
+      const outagePayload = JSON.stringify({
+        name: 'Committed Despite Total DB Outage Co',
+        domain: outageDomain,
+      });
+      const origMarkUncertain = CrmRestIdempotencyRepository.prototype.markReceiptUncertain;
+      CrmRestIdempotencyRepository.prototype.complete = async () => {
+        throw new Error('simulated total db outage on complete');
+      };
+      CrmRestIdempotencyRepository.prototype.markReceiptUncertain = async () => {
+        throw new Error('simulated total db outage on markReceiptUncertain');
+      };
+      try {
+        const resOutage = await app1.fetch(
+          new Request('http://local/v1/objects/company/records', {
+            method: 'POST',
+            headers: authHeaders(ORG_A, { 'idempotency-key': 'k_complete_outage' }),
+            body: outagePayload,
+          }),
+        );
+        assert.equal(resOutage.status, 201);
+        assert.equal(resOutage.headers.get('x-idempotency-key'), null);
+      } finally {
+        CrmRestIdempotencyRepository.prototype.complete = origComplete;
+        CrmRestIdempotencyRepository.prototype.markReceiptUncertain = origMarkUncertain;
+      }
+
+      const retainedOutage = await withOrgReadQuery(
+        appPool,
+        ORG_A,
+        `SELECT state FROM public.crm_rest_idempotency_keys WHERE idempotency_key = 'k_complete_outage'`,
+      );
+      assert.deepEqual(retainedOutage.rows, [{ state: 'in_progress' }]);
+
+      const blockedOutageRetry = await app2.fetch(
+        new Request('http://local/v1/objects/company/records', {
+          method: 'POST',
+          headers: authHeaders(ORG_A, { 'idempotency-key': 'k_complete_outage' }),
+          body: outagePayload,
+        }),
+      );
+      assert.equal(blockedOutageRetry.status, 409);
+      assert.equal(blockedOutageRetry.headers.get('retry-after'), '1');
+      assert.equal((await blockedOutageRetry.json()).error.code, 'IDEMPOTENCY_REQUEST_IN_PROGRESS');
+
+      const outageCount = await withOrgReadQuery(
+        appPool,
+        ORG_A,
+        `SELECT count(*)::int AS c FROM public.crm_companies WHERE domain_norm = $1`,
+        [outageDomain],
+      );
+      assert.equal(outageCount.rows[0].c, 1);
 
       // 5. Verify in-memory fallback cache also prevents double execution on oversized (> 512 KiB) 2xx responses.
       const fallbackRepo = {
@@ -2189,6 +2280,151 @@ describe(
         }),
       );
       assert.equal(memRes.status, 201);
+    });
+
+    it('persists pre-send pending mailbox event before provider dispatch and records uncertain delivery state on post-send persistence failure', async () => {
+      let providerCalls = 0;
+      let sawPendingEventDuringSend = false;
+      let sawPendingAuditDuringSend = false;
+      const sendIdemKey = `mb_send_uncertain_${randomBytes(4).toString('hex')}`;
+
+      const mbRepo = new CrmRepository(appPool);
+      const mbRes = await createCrmApp({
+        repo: mbRepo,
+        mail: new SandboxMailTransport(),
+        mailFrom: 'quotes@archway.example',
+        replyToDomain: 'inbound.archway.example',
+        replySigningSecret: 'idem_live_reply_signing_secret_32_bytes_min_0123',
+        auth: { standaloneToken: TOKEN, defaultOrgId: ORG_A },
+      }).app.fetch(
+        new Request('http://local/v1/mailboxes', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify({
+            email_address: `rep-uncertain-${randomBytes(3).toString('hex')}@archway.example`,
+            provider: 'gmail',
+            connect_binding_ref: 'connect:google/rep-uncertain',
+            privacy_tier: 'full_content',
+            daily_send_cap: 50,
+          }),
+        }),
+      );
+      assert.equal(mbRes.status, 201);
+      const mailboxId = (await mbRes.json()).mailbox.id;
+
+      const { app: sendApp } = createCrmApp({
+        repo: mbRepo,
+        mail: new SandboxMailTransport(),
+        mailFrom: 'quotes@archway.example',
+        replyToDomain: 'inbound.archway.example',
+        replySigningSecret: 'idem_live_reply_signing_secret_32_bytes_min_0123',
+        oauthFetch: async (url) => {
+          if (String(url).includes('/users/me/messages/send')) {
+            providerCalls += 1;
+            const pendingRow = await withOrgReadQuery(
+              appPool,
+              ORG_A,
+              `SELECT external_message_id
+               FROM public.crm_mailbox_sync_events
+               WHERE mailbox_id = $1 AND external_message_id = $2`,
+              [mailboxId, `pending:${sendIdemKey}`],
+            );
+            sawPendingEventDuringSend = pendingRow.rows.length === 1;
+            const pendingAudit = await withOrgReadQuery(
+              appPool,
+              ORG_A,
+              `SELECT action
+               FROM public.crm_audit_events
+               WHERE object_slug = 'mailbox' AND record_id = $1::uuid AND action = 'mailbox.send.pending'
+                 AND field_changes_json->>'idempotency_key' = $2`,
+              [mailboxId, sendIdemKey],
+            );
+            sawPendingAuditDuringSend = pendingAudit.rows.length === 1;
+            return new Response(
+              JSON.stringify({ id: 'gm_accepted_then_db_fail_1', threadId: 'thr_fail_1' }),
+              { status: 200 },
+            );
+          }
+          return new Response('unexpected', { status: 500 });
+        },
+        auth: { standaloneToken: TOKEN, defaultOrgId: ORG_A },
+      });
+
+      const origFinalize = CrmPhase2Repository.prototype.finalizeOutboundMailboxSend;
+      CrmPhase2Repository.prototype.finalizeOutboundMailboxSend = async () => {
+        throw new Error('simulated pg failure after provider accepted outbound mail');
+      };
+      try {
+        const res = await sendApp.fetch(
+          new Request(`http://local/v1/mailboxes/${mailboxId}/send`, {
+            method: 'POST',
+            headers: authHeaders(ORG_A, { 'x-connect-access-token': 'tok_live_gmail_pre_send' }),
+            body: JSON.stringify({
+              to_email: 'buyer-uncertain@northstar.example',
+              subject: 'Order form',
+              text: 'Please review the attached order form.',
+              idempotency_key: sendIdemKey,
+            }),
+          }),
+        );
+        assert.equal(res.status, 502);
+        const body = await res.json();
+        assert.equal(body.ok, false);
+        assert.equal(body.error.code, 'MAILBOX_DELIVERY_PERSISTENCE_UNCERTAIN');
+        assert.equal(body.error.details.external_message_id, 'gm_accepted_then_db_fail_1');
+        assert.equal(body.error.details.reconciliation_required, true);
+      } finally {
+        CrmPhase2Repository.prototype.finalizeOutboundMailboxSend = origFinalize;
+      }
+
+      assert.equal(providerCalls, 1);
+      assert.equal(sawPendingEventDuringSend, true, 'pending sync event MUST be committed BEFORE provider dispatch');
+      assert.equal(sawPendingAuditDuringSend, true, 'mailbox.send.pending audit event MUST be committed BEFORE provider dispatch');
+
+      const uncertainSyncRows = await withOrgReadQuery(
+        appPool,
+        ORG_A,
+        `SELECT external_message_id
+         FROM public.crm_mailbox_sync_events
+         WHERE mailbox_id = $1`,
+        [mailboxId],
+      );
+      assert.deepEqual(
+        uncertainSyncRows.rows.map((r) => r.external_message_id),
+        [`uncertain:${sendIdemKey}`],
+      );
+
+      const uncertainAudit = await withOrgReadQuery(
+        appPool,
+        ORG_A,
+        `SELECT field_changes_json
+         FROM public.crm_audit_events
+         WHERE object_slug = 'mailbox' AND record_id = $1::uuid AND action = 'mailbox.send.delivery_uncertain'
+           AND field_changes_json->>'idempotency_key' = $2`,
+        [mailboxId, sendIdemKey],
+      );
+      assert.equal(uncertainAudit.rows.length, 1);
+      assert.equal(uncertainAudit.rows[0].field_changes_json.external_message_id, 'gm_accepted_then_db_fail_1');
+      assert.equal(uncertainAudit.rows[0].field_changes_json.reconciliation_required, true);
+
+      // Retrying with the same idempotency_key MUST fail closed with 409 MAILBOX_SEND_DELIVERY_UNCERTAIN
+      // and invoke ZERO additional external provider sends.
+      const retryRes = await sendApp.fetch(
+        new Request(`http://local/v1/mailboxes/${mailboxId}/send`, {
+          method: 'POST',
+          headers: authHeaders(ORG_A, { 'x-connect-access-token': 'tok_live_gmail_pre_send' }),
+          body: JSON.stringify({
+            to_email: 'buyer-uncertain@northstar.example',
+            subject: 'Order form',
+            text: 'Please review the attached order form.',
+            idempotency_key: sendIdemKey,
+          }),
+        }),
+      );
+      assert.equal(retryRes.status, 409);
+      const retryBody = await retryRes.json();
+      assert.equal(retryBody.error.code, 'MAILBOX_SEND_DELIVERY_UNCERTAIN');
+      assert.equal(providerCalls, 1, 'uncertain outbound send MUST NOT be double-sent on retry');
     });
   },
 );

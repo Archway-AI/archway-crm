@@ -1492,7 +1492,7 @@ export interface CrmMcpRuntime extends CrmMcpV24Runtime, V25PipelineToolRuntime 
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';
-  id: string | number | null;
+  id?: string | number | null;
   method: string;
   params?: Record<string, unknown>;
 }
@@ -1534,8 +1534,27 @@ export async function handleCrmMcpRequest(
   runtime: CrmMcpRuntime,
   ctx: ActorContext,
   rpc: JsonRpcRequest,
-): Promise<Record<string, unknown>> {
-  const id = rpc.id ?? null;
+): Promise<Record<string, unknown> | null> {
+  const hasId = Object.prototype.hasOwnProperty.call(rpc, 'id') && rpc.id !== undefined;
+  const id = hasId ? (rpc.id ?? null) : null;
+
+  if (rpc.method === 'ping') {
+    if (!hasId) return null;
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {},
+    };
+  }
+
+  if (typeof rpc.method === 'string' && rpc.method.startsWith('notifications/')) {
+    if (!hasId) return null;
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {},
+    };
+  }
 
   if (rpc.method === 'initialize') {
     return {
@@ -1711,6 +1730,10 @@ export async function handleCrmMcpRequest(
         },
       };
     }
+  }
+
+  if (!hasId) {
+    return null;
   }
 
   return {
