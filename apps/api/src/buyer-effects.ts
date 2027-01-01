@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { formatCanonicalMoney } from '@archwayai/crm-contracts';
 import {
   buildPostSignEstateHandoff,
   listDueBuyerEffectOrgs,
@@ -488,7 +489,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
             recipient_actor_id: payload.deal?.owner_id ? String(payload.deal.owner_id) : 'operator',
             kind: 'quote_signed',
             title: `${payload.signer.signer_name} signed ${String(payload.quote.title)}`,
-            body: `Quote v${payload.quote.version_num} accepted (${payload.quote.currency} ${(Number(payload.quote.total_cents) / 100).toFixed(2)}).`,
+            body: `Quote v${payload.quote.version_num} accepted (${formatCanonicalMoney(Number(payload.quote.total_cents), String(payload.quote.currency), { symbol: false, includeCode: true })}).`,
             object_slug: 'deal',
             record_id: payload.dealId,
             href: `/records/deal/${payload.dealId}`,

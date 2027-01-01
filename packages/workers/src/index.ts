@@ -1805,6 +1805,35 @@ export async function runChunkedCsvIngest(
   let resumed = false;
   const committedChunks = new Set<number>();
 
+  const parseCommittedIndices = (raw: unknown): number[] => {
+    if (!Array.isArray(raw)) return [];
+    const out: number[] = [];
+    for (const idx of raw) {
+      const n =
+        typeof idx === 'number'
+          ? idx
+          : typeof idx === 'string' && /^\d+$/.test(idx.trim())
+            ? Number(idx.trim())
+            : NaN;
+      if (Number.isInteger(n) && n >= 0) out.push(n);
+    }
+    return out;
+  };
+  const collectCommittedFromSnapshot = (
+    snapshot: { manifest?: { committed_chunks_json?: unknown }; chunks?: Array<{ status: string; chunk_index: number }> } | null,
+  ): number[] => {
+    if (!snapshot) return [...committedChunks].sort((a, b) => a - b);
+    const merged = new Set<number>(parseCommittedIndices(snapshot.manifest?.committed_chunks_json));
+    if (Array.isArray(snapshot.chunks)) {
+      for (const ch of snapshot.chunks) {
+        if (ch.status === 'committed' && Number.isInteger(Number(ch.chunk_index)) && Number(ch.chunk_index) >= 0) {
+          merged.add(Number(ch.chunk_index));
+        }
+      }
+    }
+    return [...merged].sort((a, b) => a - b);
+  };
+
   if (canUseManifest) {
     const created = await deps.repo.getOrCreateImportManifest(ctx, {
       manifestId: input.manifestId,
@@ -1820,12 +1849,8 @@ export async function runChunkedCsvIngest(
     });
     manifestId = created.manifest.id;
     resumed = created.resumed;
-    if (Array.isArray(created.manifest.committed_chunks_json)) {
-      for (const idx of created.manifest.committed_chunks_json) {
-        if (typeof idx === 'number' && Number.isInteger(idx) && idx >= 0) {
-          committedChunks.add(idx);
-        }
-      }
+    for (const idx of parseCommittedIndices(created.manifest.committed_chunks_json)) {
+      committedChunks.add(idx);
     }
     if (parseRejectedRows.length > 0) {
       await deps.repo.recordImportManifestRows(ctx, manifestId, parseRejectedRows);
@@ -1870,7 +1895,6 @@ export async function runChunkedCsvIngest(
           indexedRows: indexedSlice,
           onAfterRowRecordingTx: input.onChunkAfterRowRecordingTx?.(chunkIndex),
         });
-        committedChunks.clear();
         for (const idx of chunkOut.committedChunks) {
           committedChunks.add(idx);
         }
@@ -1960,12 +1984,9 @@ export async function runChunkedCsvIngest(
     } catch (err) {
       if (canUseManifest && manifestId) {
         const snapshot = await deps.repo.getImportManifest(ctx, manifestId).catch(() => null);
-        const committedFromDb =
-          snapshot && Array.isArray((snapshot as { chunks?: Array<{ status: string; chunk_index: number }> }).chunks)
-            ? (snapshot as { chunks: Array<{ status: string; chunk_index: number }> }).chunks
-                .filter((ch) => ch.status === 'committed')
-                .map((ch) => Number(ch.chunk_index))
-            : [...committedChunks];
+        const committedFromDb = collectCommittedFromSnapshot(
+          snapshot as { manifest?: { committed_chunks_json?: unknown }; chunks?: Array<{ status: string; chunk_index: number }> } | null,
+        );
         const partialRec = summarizeImportReconciliation(
           totalSourceRows,
           snapshot ? snapshot.rows : [...inMemoryRows.values()],
@@ -1992,14 +2013,12 @@ export async function runChunkedCsvIngest(
 
   if (canUseManifest && manifestId) {
     const stored = await deps.repo.getImportManifest(ctx, manifestId);
-    if (Array.isArray((stored as { chunks?: Array<{ status: string; chunk_index: number }> }).chunks)) {
-      const dbCommitted = (stored as { chunks: Array<{ status: string; chunk_index: number }> }).chunks
-        .filter((ch) => ch.status === 'committed')
-        .map((ch) => Number(ch.chunk_index));
-      if (dbCommitted.length > 0 || committedChunks.size === 0) {
-        committedChunks.clear();
-        for (const idx of dbCommitted) committedChunks.add(idx);
-      }
+    const dbCommitted = collectCommittedFromSnapshot(
+      stored as { manifest?: { committed_chunks_json?: unknown }; chunks?: Array<{ status: string; chunk_index: number }> },
+    );
+    if (dbCommitted.length > 0 || committedChunks.size === 0) {
+      committedChunks.clear();
+      for (const idx of dbCommitted) committedChunks.add(idx);
     }
     finalRows = stored.rows.map((r) => ({
       sourceRowNumber: r.source_row_number,

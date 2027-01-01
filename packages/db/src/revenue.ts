@@ -50,6 +50,23 @@ export function verifySignedWebhookSignature(
   return { ok: true, timestampSec: ts };
 }
 
+function toUtcDateOnly(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed.length < 10) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const direct = Date.parse(trimmed);
+  if (Number.isFinite(direct)) {
+    return new Date(direct).toISOString().slice(0, 10);
+  }
+  const pgIso = trimmed.replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00');
+  const parsedPg = Date.parse(pgIso);
+  if (Number.isFinite(parsedPg)) {
+    return new Date(parsedPg).toISOString().slice(0, 10);
+  }
+  return trimmed.slice(0, 10);
+}
+
 export interface VolumeTier {
   min_qty: number;
   discount_bps: number;
@@ -313,7 +330,10 @@ export class CrmRevenueRepository {
            SELECT jsonb_agg(jsonb_build_object(
              'id', id, 'title', title, 'owner_id', owner_id, 'status', status, 'stage_slug', stage_slug,
              'forecast_category', forecast_category, 'amount_cents', amount_cents, 'probability_bps', probability_bps,
-             'currency', currency, 'close_date', close_date::text, 'won_at', won_at::text, 'updated_at', updated_at::text
+             'currency', currency,
+             'close_date', close_date::text,
+             'won_at', CASE WHEN won_at IS NOT NULL THEN to_char(won_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END,
+             'updated_at', updated_at::text
            ))
            FROM public.crm_deals
            WHERE archived_at IS NULL
@@ -409,12 +429,7 @@ export class CrmRevenueRepository {
       if (outcome === 'lost') continue;
 
       if (outcome === 'won') {
-        const wonDate =
-          typeof deal.won_at === 'string' && deal.won_at.trim().length >= 10
-            ? deal.won_at.trim().slice(0, 10)
-            : typeof deal.close_date === 'string' && deal.close_date.trim().length >= 10
-              ? deal.close_date.trim().slice(0, 10)
-              : null;
+        const wonDate = toUtcDateOnly(deal.won_at) ?? toUtcDateOnly(deal.close_date);
         if (!wonDate) {
           const fxUnattr = convertCurrencyCents(
             Number(deal.amount_cents ?? 0),

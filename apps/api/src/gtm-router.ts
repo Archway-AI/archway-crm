@@ -1,7 +1,7 @@
 import { convertCurrencyCents, forecastOutcome, type OriginBucketSourceData } from '@archwayai/crm-db';
 export type { OriginBucketSourceData } from '@archwayai/crm-db';
 
-import type { GtmOriginBucket } from '@archwayai/crm-contracts';
+import { formatCanonicalMoney, type GtmOriginBucket } from '@archwayai/crm-contracts';
 export type { GtmOriginBucket } from '@archwayai/crm-contracts';
 
 export type GtmMotionLane = 'HIGH' | 'MID' | 'LOW';
@@ -747,7 +747,7 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
       severity: 'info',
       code: 'TOP_EFFICIENCY_BUCKET',
       title: `${topEfficiencyBucket.label} leads conversion efficiency`,
-      detail: `${topEfficiencyBucket.leads_count} leads produced ${topEfficiencyBucket.won_deals_count} won deal${topEfficiencyBucket.won_deals_count === 1 ? '' : 's'} ($${Math.round(topEfficiencyBucket.revenue_per_lead_cents / 100).toLocaleString('en-US')}/lead).`,
+      detail: `${topEfficiencyBucket.leads_count} leads produced ${topEfficiencyBucket.won_deals_count} won deal${topEfficiencyBucket.won_deals_count === 1 ? '' : 's'} (${formatCanonicalMoney(topEfficiencyBucket.revenue_per_lead_cents, 'USD', { trimTrailingZeroDecimals: true })}/lead).`,
     });
   }
 

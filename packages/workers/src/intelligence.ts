@@ -1,3 +1,4 @@
+import { formatCanonicalMoney } from '@archwayai/crm-contracts';
 import {
   withOrgTx,
   type ActorContext,
@@ -295,7 +296,11 @@ export async function assembleMeetingBrief(
   }
   if (related.quotes.length > 0) {
     const q = related.quotes[0]!;
-    talkingPoints.push(`Walk through Quote v${String(q.version_num)} (${String(q.status)} · $${(Number(q.total_cents ?? 0) / 100).toLocaleString('en-US')})`);
+    const quoteCurrency = String(q.currency ?? record.currency ?? 'USD');
+    const formattedTotal = formatCanonicalMoney(Number(q.total_cents ?? 0), quoteCurrency, {
+      trimTrailingZeroDecimals: true,
+    });
+    talkingPoints.push(`Walk through Quote v${String(q.version_num)} (${String(q.status)} · ${formattedTotal})`);
   }
   if (related.people.length > 0) {
     const top = related.people[0]!;

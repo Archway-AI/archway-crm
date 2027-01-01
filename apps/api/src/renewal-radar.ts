@@ -1,3 +1,5 @@
+import { formatCanonicalMoney } from '@archwayai/crm-contracts';
+
 export interface RenewalRadarCompanyInput {
   id: string;
   name: string;
@@ -404,11 +406,7 @@ export function buildRenewalCheckinProposal(item: UpcomingRenewalItem): {
   draftReplyText: string;
 } {
   const arrLabel = item.arr_cents !== null && item.currency
-    ? new Intl.NumberFormat('en-US', {
-        style: 'currency',
-        currency: item.currency,
-        maximumFractionDigits: 0,
-      }).format(item.arr_cents / 100)
+    ? formatCanonicalMoney(item.arr_cents, item.currency, { trimTrailingZeroDecimals: true })
     : null;
   const timing =
     item.days_until_renewal < 0

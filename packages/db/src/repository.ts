@@ -273,8 +273,58 @@ export interface QuoteDeliveryAttempt {
   ledger_action_id: string | null;
   ledger_receipt_id: string | null;
   event_kind?: string;
+  mail_attempt_started?: boolean;
+  mail_attempt_started_at?: string | null;
   reason?: string | null;
   actor_id?: string | null;
+}
+
+function mergeFinalizedQuoteDeliveryAttempt(
+  existingRaw: unknown,
+  finalized: QuoteDeliveryAttempt,
+): QuoteDeliveryAttempt[] {
+  const existing: QuoteDeliveryAttempt[] = Array.isArray(existingRaw)
+    ? (existingRaw.filter(
+        (entry): entry is QuoteDeliveryAttempt => Boolean(entry && typeof entry === 'object'),
+      ) as QuoteDeliveryAttempt[])
+    : [];
+  const last = existing.at(-1);
+  const sameAction =
+    !finalized.ledger_action_id ||
+    !last?.ledger_action_id ||
+    last.ledger_action_id === finalized.ledger_action_id;
+  const isMatchingInFlight =
+    Boolean(last) &&
+    last!.delivery_status === 'queued' &&
+    (last!.mail_attempt_started === true || last!.event_kind === 'mail_attempt_started') &&
+    sameAction;
+
+  if (isMatchingInFlight && last) {
+    const merged: QuoteDeliveryAttempt = {
+      ...finalized,
+      mail_attempt_started: true,
+      mail_attempt_started_at: last.mail_attempt_started_at ?? last.attempted_at,
+    };
+    return [...existing.slice(0, -1), merged];
+  }
+  return [...existing, finalized];
+}
+
+function parseCommittedChunkIndices(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  const out = new Set<number>();
+  for (const val of raw) {
+    const idx =
+      typeof val === 'number'
+        ? val
+        : typeof val === 'string' && /^\d+$/.test(val.trim())
+          ? Number(val.trim())
+          : NaN;
+    if (Number.isInteger(idx) && idx >= 0) {
+      out.add(idx);
+    }
+  }
+  return [...out].sort((a, b) => a - b);
 }
 
 export interface QuoteLineItemRow {
@@ -3923,9 +3973,12 @@ export class CrmRepository {
           },
         );
       }
+      const startedAt = opts.attemptedAt ?? new Date().toISOString();
       const startedAttempt: QuoteDeliveryAttempt = {
         event_kind: 'mail_attempt_started',
-        attempted_at: opts.attemptedAt ?? new Date().toISOString(),
+        mail_attempt_started: true,
+        mail_attempt_started_at: startedAt,
+        attempted_at: startedAt,
         provider: opts.provider ?? 'unknown',
         message_id: null,
         delivery_status: 'queued',
@@ -3969,8 +4022,12 @@ export class CrmRepository {
     },
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      const prevRes = await client.query<{ status: string; recipient_email: string | null }>(
-        `SELECT status, recipient_email FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
+      const prevRes = await client.query<{
+        status: string;
+        recipient_email: string | null;
+        delivery_attempts_json: unknown;
+      }>(
+        `SELECT status, recipient_email, delivery_attempts_json FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
         [quoteId],
       );
       const prev = prevRes.rows[0];
@@ -3996,12 +4053,13 @@ export class CrmRepository {
         ledger_action_id: opts.ledgerActionId,
         ledger_receipt_id: opts.ledgerReceiptId,
       };
+      const mergedAttempts = mergeFinalizedQuoteDeliveryAttempt(prev.delivery_attempts_json, attempt);
 
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_quotes SET
            status = 'sent',
            delivery_status = $2,
-           delivery_attempts_json = delivery_attempts_json || jsonb_build_array($3::jsonb),
+           delivery_attempts_json = $3::jsonb,
            buyer_room_url = COALESCE($4, buyer_room_url),
            ledger_action_id = $5,
            ledger_receipt_id = $6,
@@ -4014,7 +4072,7 @@ export class CrmRepository {
         [
           quoteId,
           deliveryStatus,
-          JSON.stringify(attempt),
+          JSON.stringify(mergedAttempts),
           opts.buyerRoomUrl ?? null,
           opts.ledgerActionId,
           opts.ledgerReceiptId,
@@ -4073,10 +4131,18 @@ export class CrmRepository {
     },
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const prevRes = await client.query<{ delivery_attempts_json: unknown }>(
+        `SELECT delivery_attempts_json FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
+        [quoteId],
+      );
+      const prev = prevRes.rows[0];
+      if (!prev) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+      const mergedAttempts = mergeFinalizedQuoteDeliveryAttempt(prev.delivery_attempts_json, attempt);
+
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_quotes SET
            delivery_status = $2,
-           delivery_attempts_json = delivery_attempts_json || jsonb_build_array($3::jsonb),
+           delivery_attempts_json = $3::jsonb,
            buyer_room_url = COALESCE($4, buyer_room_url),
            ledger_action_id = COALESCE($5, ledger_action_id),
            ledger_receipt_id = COALESCE($6, ledger_receipt_id),
@@ -4088,7 +4154,7 @@ export class CrmRepository {
         [
           quoteId,
           attempt.delivery_status,
-          JSON.stringify(attempt),
+          JSON.stringify(mergedAttempts),
           attempt.buyer_room_url,
           attempt.ledger_action_id,
           attempt.ledger_receipt_id,
@@ -4096,8 +4162,7 @@ export class CrmRepository {
           opts?.restIdempotencyKey ?? null,
         ],
       );
-      const quote = res.rows[0];
-      if (!quote) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+      const quote = res.rows[0]!;
 
       if (attempt.delivery_status === 'simulated') {
         const providerLabel = attempt.provider === 'sandbox' ? 'sandbox' : attempt.provider;
@@ -4684,6 +4749,28 @@ export class CrmRepository {
         throw new CrmDomainError(404, 'IMPORT_MANIFEST_NOT_FOUND', `Import manifest '${input.manifestId}' not found`);
       }
 
+      const legacyCommitted = parseCommittedChunkIndices(manifest.committed_chunks_json);
+      if (legacyCommitted.length > 0) {
+        const chunkSize = Math.max(1, Number(manifest.chunk_size) || 250);
+        const manifestTotalRows = Math.max(0, Number(manifest.total_source_rows) || input.totalSourceRows);
+        const legacyCommittedAt = manifest.updated_at ?? manifest.created_at ?? null;
+        await client.query(
+          `INSERT INTO public.crm_import_manifest_chunks
+             (org_id, manifest_id, chunk_index, status, row_start, row_count, committed_at)
+           SELECT
+             $1,
+             $2::uuid,
+             u.chunk_index,
+             'committed',
+             u.chunk_index * $3::integer,
+             LEAST($3::integer, GREATEST(0, $4::integer - u.chunk_index * $3::integer)),
+             COALESCE($5::timestamptz, now())
+           FROM unnest($6::integer[]) AS u(chunk_index)
+           ON CONFLICT (org_id, manifest_id, chunk_index) DO NOTHING`,
+          [ctx.orgId, input.manifestId, chunkSize, manifestTotalRows, legacyCommittedAt, legacyCommitted],
+        );
+      }
+
       await client.query(
         `INSERT INTO public.crm_import_manifest_chunks
            (org_id, manifest_id, chunk_index, status, row_start, row_count)
@@ -4709,7 +4796,9 @@ export class CrmRepository {
            ORDER BY chunk_index ASC`,
           [input.manifestId],
         );
-        const committedChunks = committedChunksRes.rows.map((r) => Number(r.chunk_index));
+        const committedChunks = [
+          ...new Set([...legacyCommitted, ...committedChunksRes.rows.map((r) => Number(r.chunk_index))]),
+        ].sort((a, b) => a - b);
         const allRowsRes = await client.query<{ disposition: string }>(
           `SELECT disposition FROM public.crm_import_manifest_rows WHERE manifest_id = $1::uuid`,
           [input.manifestId],
@@ -4802,7 +4891,9 @@ export class CrmRepository {
          ORDER BY chunk_index ASC`,
         [input.manifestId],
       );
-      const committedChunks = committedChunksRes.rows.map((r) => Number(r.chunk_index));
+      const committedChunks = [
+        ...new Set([...legacyCommitted, ...committedChunksRes.rows.map((r) => Number(r.chunk_index))]),
+      ].sort((a, b) => a - b);
 
       const allRowsRes = await client.query<{ disposition: string }>(
         `SELECT disposition FROM public.crm_import_manifest_rows WHERE manifest_id = $1::uuid`,

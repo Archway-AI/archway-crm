@@ -151,6 +151,7 @@ export async function acceptPublicQuoteOnClient(
   const quoteCurrency = String(quote.currency ?? 'USD');
 
   // Atomically supersede any competing open quote versions on the same deal inside this transaction.
+  // Preserve already-expired quotes so they continue to report QUOTE_EXPIRED instead of QUOTE_NOT_ISSUABLE.
   const supersededRes = await client.query<{ id: string; version_num: number; status: string }>(
     `UPDATE public.crm_quotes
      SET status = 'superseded', updated_at = now()
@@ -158,6 +159,7 @@ export async function acceptPublicQuoteOnClient(
        AND deal_id = $2
        AND id <> $3
        AND status IN ('draft', 'pending_approval', 'sent')
+       AND (expires_at IS NULL OR expires_at > now())
      RETURNING id, version_num, status`,
     [orgId, dealId, quoteId],
   );
@@ -3004,6 +3006,7 @@ export class CrmPhase2Repository {
       title: string;
       stage_slug: string;
       amount_cents: number;
+      currency: string;
       close_date: string | null;
       company_id: string | null;
       company_name: string | null;
@@ -3018,6 +3021,7 @@ export class CrmPhase2Repository {
         title: string;
         stage_slug: string;
         amount_cents: number;
+        currency: string;
         close_date: string | null;
         company_id: string | null;
         company_name: string | null;
@@ -3033,6 +3037,7 @@ export class CrmPhase2Repository {
          'title', d.title,
          'stage_slug', d.stage_slug,
          'amount_cents', COALESCE(d.amount_cents, 0)::bigint,
+         'currency', COALESCE(d.currency, 'USD'),
          'close_date', d.close_date,
          'company_id', d.company_id,
          'company_name', c.name,
@@ -3041,7 +3046,7 @@ export class CrmPhase2Repository {
          'linked_people', COALESCE(lp.people, '[]'::jsonb)
        ) ORDER BY COALESCE(d.amount_cents, 0) DESC, d.updated_at DESC), '[]'::jsonb) AS rows
        FROM (
-         SELECT id, title, stage_slug, amount_cents, close_date, company_id, owner_id, primary_person_id, updated_at
+         SELECT id, title, stage_slug, amount_cents, currency, close_date, company_id, owner_id, primary_person_id, updated_at
          FROM public.crm_deals
          WHERE archived_at IS NULL
            AND status = 'open'

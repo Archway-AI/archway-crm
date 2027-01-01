@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { mkdtempSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { parseCsvRecords } from '@archwayai/crm-contracts';
 import {
   applyCrmMigrations,
   checkEmailSuppression,
@@ -17,13 +22,19 @@ import { MailTransportError, SandboxMailTransport } from '@archwayai/crm-mail';
 import { deliverQuoteProposalEmail } from '@archwayai/crm-mcp';
 import {
   advanceRepCadenceStep,
+  assembleMeetingBrief,
   enrollRepCadence,
   prepareMailboxMessage,
   processInboundReplyIntent,
   runChunkedCsvIngest,
 } from '@archwayai/crm-workers';
+import { createBuyerEffectDispatcher } from '../dist/buyer-effects.js';
+import { buildGtmCommandSweepSummary, summarizeCadenceRunHealth } from '../dist/cadence-rotation.js';
 import { createCrmApp } from '../dist/index.js';
+import { buildRenewalCheckinProposal } from '../dist/renewal-radar.js';
 import { approvalCard, slackDecision } from '../dist/slack-decision.js';
+
+const REPO_SQL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../sql');
 
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
 const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
@@ -66,6 +77,184 @@ describe('Round 7 P0-4 / P0-7 / P0-8 non-live behavioral regressions', () => {
     const kwdJson = JSON.stringify(kwdDecision);
     assert.match(kwdJson, /KWD 12,000\.500/);
     assert.doesNotMatch(kwdJson, /120,005/);
+  });
+
+  it('P0-4: buyer-effects owner notification, assembleMeetingBrief, renewal-radar, and cadence-rotation honor ISO-4217 exponents for JPY and KWD', async () => {
+    // 1. buyer-effects owner notification for accepted JPY 12,000 quote
+    const notifications = [];
+    const jpyItem = {
+      org_id: 'org_jpy_notify',
+      effect_key: 'quote_accept:01944444-1111-7000-8000-000000000001',
+      kind: 'quote_accepted',
+      status: 'pending',
+      attempt_count: 1,
+      payload_json: {
+        quote: {
+          id: '01944444-1111-7000-8000-000000000001',
+          version_num: 2,
+          title: 'Tokyo Annual Plan',
+          total_cents: 12_000,
+          currency: 'JPY',
+          signed_at: '2026-10-01T00:00:00.000Z',
+        },
+        dealId: '01944444-1111-7000-8000-000000000099',
+        deal: { id: '01944444-1111-7000-8000-000000000099', title: 'Tokyo Enterprise', owner_id: 'usr_owner' },
+        company: { id: 'co_jp', name: 'Tokyo Robotics' },
+        line_items: [{ id: 'li_1', name: 'Core License', quantity: 1, unit_price_cents: 12_000, discount_bps: 0, line_total_cents: 12_000, billing_interval: 'annual' }],
+        signers: [],
+        signer: { signer_name: 'Kenji Sato', signer_email: 'kenji@tokyo.example' },
+        dealTransitionedToWon: false,
+        wonStageSlug: null,
+      },
+      step_receipts_json: {
+        mail_sent: { completed_at: '2026-10-01T00:00:01Z' },
+        event_emitted: { completed_at: '2026-10-01T00:00:01Z' },
+      },
+      lease_id: 'lease_jpy_1',
+    };
+    const dispatcher = createBuyerEffectDispatcher({
+      outbox: {
+        async claimByKey() {
+          return jpyItem;
+        },
+        async recordStepReceipts() {
+          return jpyItem;
+        },
+        async getByKey() {
+          return jpyItem;
+        },
+        async markCompleted() {
+          return true;
+        },
+        async markFailedAttempt() {
+          return { status: 'retrying' };
+        },
+      },
+      phase2: {},
+      oauthBroker: {},
+      mailTransport: new SandboxMailTransport(),
+      mailFrom: 'quotes@archway.example',
+      events: { async emit() {} },
+      notifyOwner: async (_actor, input) => {
+        notifications.push(input);
+        return { id: 'notif_jpy_1' };
+      },
+    });
+    const dispatchOut = await dispatcher.dispatchByKey('org_jpy_notify', jpyItem.effect_key);
+    assert.equal(dispatchOut.status, 'completed');
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0].body, /JPY 12,000/);
+    assert.doesNotMatch(notifications[0].body, /120\.00/);
+
+    // 2. assembleMeetingBrief formats JPY and KWD quotes via canonical ISO-4217 exponents (never hardcoded $ / 100)
+    const jpyBrief = await assembleMeetingBrief(
+      {
+        repo: {
+          async getRecordContext() {
+            return {
+              record: { id: 'deal_jp', title: 'Tokyo Deal', currency: 'JPY' },
+              related: {
+                company: null,
+                people: [],
+                quotes: [{ version_num: 1, status: 'sent', total_cents: 12_000, currency: 'JPY' }],
+              },
+              activities: [],
+              tasks: [],
+            };
+          },
+        },
+      },
+      UNIT_CTX,
+      'deal',
+      'deal_jp',
+    );
+    const jpyTalkingPoint = jpyBrief.talkingPoints.find((tp) => tp.includes('Quote v1')) ?? '';
+    assert.match(jpyTalkingPoint, /¥12,000/);
+    assert.doesNotMatch(jpyTalkingPoint, /\$120|¥120/);
+
+    const kwdBrief = await assembleMeetingBrief(
+      {
+        repo: {
+          async getRecordContext() {
+            return {
+              record: { id: 'deal_kw', title: 'Kuwait Deal', currency: 'KWD' },
+              related: {
+                company: null,
+                people: [],
+                quotes: [{ version_num: 2, status: 'draft', total_cents: 12_000_500, currency: 'KWD' }],
+              },
+              activities: [],
+              tasks: [],
+            };
+          },
+        },
+      },
+      UNIT_CTX,
+      'deal',
+      'deal_kw',
+    );
+    const kwdTalkingPoint = kwdBrief.talkingPoints.find((tp) => tp.includes('Quote v2')) ?? '';
+    assert.match(kwdTalkingPoint, /KWD 12,000\.500/);
+    assert.doesNotMatch(kwdTalkingPoint, /\$120,005/);
+
+    // 3. renewal-radar & cadence-rotation honor JPY exponents
+    const jpyRenewal = buildRenewalCheckinProposal({
+      company_id: 'co_jp',
+      company_name: 'Tokyo Robotics',
+      deal_id: 'deal_jp',
+      owner_id: 'usr_owner',
+      arr_cents: 12_000,
+      currency: 'JPY',
+      renewal_date: '2026-12-15',
+      days_until_renewal: 14,
+      window: 'next_30d',
+      risk_level: 'high',
+      risk_reasons: ['Renewal within 30 days'],
+      subscription_contract_id: null,
+      open_renewal_deal_id: 'deal_jp',
+    });
+    assert.match(jpyRenewal.headline, /¥12,000 ARR/);
+    assert.doesNotMatch(jpyRenewal.headline, /¥120 ARR/);
+
+    const jpySweep = buildGtmCommandSweepSummary({
+      dryRun: true,
+      cadenceHealth: summarizeCadenceRunHealth([]),
+      queuedRevivals: 0,
+      queuedThreading: 0,
+      threadingGaps: {
+        generated_at: '2026-12-01T00:00:00Z',
+        min_amount_cents: 0,
+        open_deals_evaluated: 1,
+        avg_stakeholders_per_deal: 1,
+        single_threaded_count: 1,
+        missing_champion_count: 1,
+        at_risk_pipeline_cents: 12_000,
+        gaps: [
+          {
+            deal_id: 'deal_jp',
+            deal_title: 'Tokyo Deal',
+            company_id: 'co_jp',
+            company_name: 'Tokyo Robotics',
+            stage_slug: 'negotiation',
+            owner_id: 'usr_owner',
+            primary_person_id: null,
+            amount_cents: 12_000,
+            currency: 'JPY',
+            close_date: '2026-12-15',
+            stakeholder_count: 1,
+            roles_present: [],
+            missing_roles: ['champion'],
+            severity: 'high',
+            gap_codes: ['SINGLE_THREADED'],
+            summary: 'Tokyo Deal: single-threaded',
+          },
+        ],
+      },
+    });
+    const mtAction = jpySweep.top_actions.find((a) => a.code === 'MULTI_THREAD_DEALS');
+    assert.ok(mtAction);
+    assert.match(mtAction.detail, /JPY 12,000/);
+    assert.doesNotMatch(mtAction.detail, /120 USD/);
   });
 
   it('P0-7: SES lost-response transitions initial quote delivery to delivery_uncertain and blocks blind resend (transport called ONCE)', async () => {
@@ -222,16 +411,19 @@ describe(
     before(async () => {
       if (!ADMIN_URL) throw new Error('CRM_TEST_DATABASE_URL is required when CRM_REQUIRE_PG=1');
       serverPool = createCrmPool(ADMIN_URL, { max: 2, pipeline: false });
+      serverPool.on('error', () => {});
       await serverPool.query(`CREATE DATABASE ${dbName}`);
       const targetUrl = new URL(ADMIN_URL);
       targetUrl.pathname = `/${dbName}`;
       adminPool = createCrmPool(targetUrl.toString(), { max: 4, pipeline: false });
+      adminPool.on('error', () => {});
       await applyCrmMigrations(adminPool, { appRole, appPassword });
 
       const appUrl = new URL(targetUrl.toString());
       appUrl.username = appRole;
       appUrl.password = appPassword;
       appPool = createCrmPool(appUrl.toString(), { max: 8, pipeline: false });
+      appPool.on('error', () => {});
 
       repo = new CrmRepository(appPool);
       phase2 = new CrmPhase2Repository(appPool, repo);
@@ -677,6 +869,14 @@ describe(
       // Blind retry on q1 MUST fail closed with 409 QUOTE_DELIVERY_UNCERTAIN
       const q1Fresh = await repo.getQuote(ctx, String(q1.id));
       assert.equal(q1Fresh.delivery_status, 'delivery_uncertain');
+      assert.equal(
+        q1Fresh.delivery_attempts_json.length,
+        1,
+        'Finalized delivery_uncertain attempt must coalesce the in-flight queued entry into 1 entry',
+      );
+      assert.equal(q1Fresh.delivery_attempts_json[0].delivery_status, 'delivery_uncertain');
+      assert.equal(q1Fresh.delivery_attempts_json[0].mail_attempt_started, true);
+      assert.ok(q1Fresh.delivery_attempts_json[0].mail_attempt_started_at);
       await assert.rejects(
         deliverQuoteProposalEmail(sesFailingRuntime, ctx, q1Fresh, 'buyer1@example.test', {
           ledgerActionId: 'act_q1_retry',
@@ -685,6 +885,25 @@ describe(
         (err) => err?.status === 409 && err?.code === 'QUOTE_DELIVERY_UNCERTAIN',
       );
       assert.equal(sesCalls, 2);
+
+      // Crash-before-finalize durability: reserveQuoteIssueDispatch alone persists 1 queued + mail_attempt_started entry
+      const { quote: qCrash } = await repo.createQuote(ctx, String(deal.id), {
+        title: 'Quote Crash Before Finalize',
+        currency: 'USD',
+        recipient_email: 'crash@example.test',
+        line_items: [{ name: 'Core', quantity: 1, unit_price_cents: 10_000 }],
+      });
+      await repo.reserveQuoteIssueDispatch(ctx, String(qCrash.id), {
+        ledgerActionId: 'act_crash_1',
+        provider: 'ses',
+        recipientEmail: 'crash@example.test',
+      });
+      const qCrashRow = await repo.getQuote(ctx, String(qCrash.id));
+      assert.equal(qCrashRow.delivery_status, 'queued');
+      assert.equal(qCrashRow.delivery_attempts_json.length, 1);
+      assert.equal(qCrashRow.delivery_attempts_json[0].delivery_status, 'queued');
+      assert.equal(qCrashRow.delivery_attempts_json[0].mail_attempt_started, true);
+      assert.ok(qCrashRow.delivery_attempts_json[0].mail_attempt_started_at);
 
       // GET /v1/ops/delivery-health surfaces both uncertain quotes
       const healthRes = await app.fetch(
@@ -713,6 +932,9 @@ describe(
       assert.equal(confirmJson.quote.delivery_status, 'provider_accepted');
       assert.equal(confirmJson.quote.status, 'sent');
       assert.equal(confirmJson.quote.provider_message_id, 'ses_confirmed_001');
+      assert.equal(confirmJson.quote.delivery_attempts_json.length, 2);
+      assert.equal(confirmJson.quote.delivery_attempts_json[0].delivery_status, 'delivery_uncertain');
+      assert.equal(confirmJson.quote.delivery_attempts_json[1].event_kind, 'operator_confirmed_sent');
 
       // Admin release-for-retry on q2 -> delivery_status='failed' -> explicit retry now succeeds!
       const releaseRes = await app.fetch(
@@ -725,6 +947,8 @@ describe(
       assert.equal(releaseRes.status, 200);
       const releaseJson = await releaseRes.json();
       assert.equal(releaseJson.quote.delivery_status, 'failed');
+      assert.equal(releaseJson.quote.delivery_attempts_json.length, 2);
+      assert.equal(releaseJson.quote.delivery_attempts_json[1].event_kind, 'operator_released_for_retry');
 
       const q2Released = await repo.getQuote(ctx, String(q2.id));
       const retrySuccess = await deliverQuoteProposalEmail(
@@ -745,6 +969,11 @@ describe(
       );
       assert.equal(retrySuccess.delivery_status, 'provider_accepted');
       assert.equal(retrySuccess.status, 'sent');
+      const q2Final = await repo.getQuote(ctx, String(q2.id));
+      assert.equal(q2Final.delivery_attempts_json.length, 3);
+      assert.equal(q2Final.delivery_attempts_json[2].delivery_status, 'provider_accepted');
+      assert.equal(q2Final.delivery_attempts_json[2].mail_attempt_started, true);
+      assert.ok(q2Final.delivery_attempts_json[2].mail_attempt_started_at);
     });
 
     it('P0-8 & P1-1 live PG18: accepting v2 supersedes open v1 atomically, blocks stale decline with 409 QUOTE_ALREADY_TERMINAL, and anchors won revenue to won_at across edits', async () => {
@@ -884,6 +1113,218 @@ describe(
         status: 'open',
       });
       assert.equal(reopened.won_at, null);
+    });
+
+    it('P0-5 & P1-1 live PG18 upgrade + runtime guard: legacy committed_chunks_json=[0] without chunk rows resumes without duplicates AND America/Chicago TimeZone attributes close_date=2026-10-01 to 2026-Q4 ($1,500) and 2026-Q3 ($0)', async () => {
+      // Part 1: Runtime guard for a legacy manifest with committed_chunks_json=[0] and NO crm_import_manifest_chunks row
+      const legacyOrg = `org_r7_legacy_rt_${randomBytes(3).toString('hex')}`;
+      const legacyCtx = makeCtx(legacyOrg);
+      const legacyCsv = [
+        'title,amount_cents',
+        'Legacy Deal 1,100000',
+        'Legacy Deal 2,200000',
+        'Legacy Deal 3,300000',
+        'Legacy Deal 4,400000',
+      ].join('\n');
+      const legacySha = createHash('sha256').update(legacyCsv, 'utf8').digest('hex');
+      const parsedLegacy = parseCsvRecords(legacyCsv, 'deal');
+      const { manifest: legacyManifest } = await repo.getOrCreateImportManifest(legacyCtx, {
+        objectSlug: 'deal',
+        uniqueField: 'none',
+        fileSha256: legacySha,
+        chunkSize: 2,
+        totalSourceRows: 4,
+        totalChunks: 2,
+      });
+      const legacyChunk0 = await repo.createBulkIngestJob(legacyCtx, 'deal', 'none', parsedLegacy.rows.slice(0, 2));
+      await repo.recordImportManifestRows(
+        legacyCtx,
+        legacyManifest.id,
+        legacyChunk0.rowDispositions.map((d, idx) => ({
+          sourceRowNumber: idx + 1,
+          chunkIndex: 0,
+          disposition: d.disposition,
+          recordId: d.recordId ?? null,
+          uniqueValue: d.uniqueValue ?? '',
+        })),
+      );
+      await repo.updateImportManifestProgress(legacyCtx, legacyManifest.id, {
+        committedChunks: [0],
+        status: 'running',
+        reconciliation: {
+          total_source_rows: 4,
+          created: 2,
+          updated: 0,
+          matched_unchanged: 0,
+          consolidated_duplicate: 0,
+          rejected: 0,
+          skipped: 0,
+          unconfirmed: 2,
+          balanced: false,
+        },
+      });
+      const chunkRowsBefore = await withOrgReadQuery(
+        appPool,
+        legacyOrg,
+        `SELECT count(*)::int AS c FROM public.crm_import_manifest_chunks WHERE manifest_id = $1::uuid`,
+        [legacyManifest.id],
+      );
+      assert.equal(chunkRowsBefore.rows[0].c, 0, 'Precondition: zero rows in crm_import_manifest_chunks');
+
+      // Direct executeImportManifestChunk(chunkIndex=0) MUST treat chunk 0 as already committed and NEVER re-insert deals!
+      const directChunk0 = await repo.executeImportManifestChunk(legacyCtx, {
+        manifestId: legacyManifest.id,
+        chunkIndex: 0,
+        rowStart: 0,
+        totalSourceRows: 4,
+        totalChunks: 2,
+        objectSlug: 'deal',
+        uniqueField: 'none',
+        indexedRows: [
+          { sourceRowNumber: 1, row: parsedLegacy.rows[0] },
+          { sourceRowNumber: 2, row: parsedLegacy.rows[1] },
+        ],
+      });
+      assert.equal(directChunk0.alreadyCommitted, true);
+      assert.deepEqual(directChunk0.committedChunks, [0]);
+
+      // Resume via runChunkedCsvIngest commits chunk 1 ONLY and preserves [0, 1] -> completed with 4 deals total!
+      const resumedLegacy = await runChunkedCsvIngest(
+        { pool: appPool, repo },
+        legacyCtx,
+        {
+          objectSlug: 'deal',
+          uniqueField: 'none',
+          csvText: legacyCsv,
+          chunkSize: 2,
+          manifestId: legacyManifest.id,
+          resume: true,
+        },
+      );
+      assert.equal(resumedLegacy.status, 'completed');
+      assert.equal(resumedLegacy.resumedChunks, 1);
+      assert.equal(resumedLegacy.chunksProcessed, 1);
+      assert.equal(resumedLegacy.reconciliation.created, 4);
+      const legacyDealsCount = await withOrgReadQuery(appPool, legacyOrg, `SELECT count(*)::int AS c FROM public.crm_deals`);
+      assert.equal(legacyDealsCount.rows[0].c, 4, 'Zero duplicate deals when resuming legacy manifest');
+
+      // Part 2: True pre-0037 -> 0037 migration upgrade + America/Chicago TimeZone quarter-boundary verification
+      const upgDbName = `crm_r7_upg_${randomBytes(4).toString('hex')}`;
+      const upgAppRole = `crm_r7_upg_app_${randomBytes(4).toString('hex')}`;
+      const upgAppPass = `r7_upg_${randomBytes(16).toString('hex')}`;
+      const pre0037Dir = mkdtempSync(path.join(tmpdir(), 'crm-pre0037-'));
+      let upgAdminPool;
+      let upgAppPool;
+      let chicagoPool;
+      try {
+        for (const f of readdirSync(REPO_SQL_DIR)) {
+          if (f.startsWith('0037_')) continue;
+          symlinkSync(path.join(REPO_SQL_DIR, f), path.join(pre0037Dir, f));
+        }
+
+        await serverPool.query(`CREATE DATABASE ${upgDbName}`);
+        const upgUrl = new URL(ADMIN_URL);
+        upgUrl.pathname = `/${upgDbName}`;
+        upgAdminPool = createCrmPool(upgUrl.toString(), { max: 4, pipeline: false });
+        upgAdminPool.on('error', () => {});
+
+        // Migrate only through 0036
+        await applyCrmMigrations(upgAdminPool, {
+          sqlDir: pre0037Dir,
+          appRole: upgAppRole,
+          appPassword: upgAppPass,
+        });
+
+        const upgOrg = `org_r7_upg_${randomBytes(3).toString('hex')}`;
+        const upgManifestId = randomUUID();
+        const upgDealId = randomUUID();
+        await withOrgTx(upgAdminPool, upgOrg, async (client) => {
+          await client.query(
+            `INSERT INTO public.crm_import_manifests
+               (id, org_id, object_slug, unique_field, file_sha256, mapping_json, chunk_size, total_source_rows, total_chunks, committed_chunks_json, reconciliation_json, status, created_by)
+             VALUES ($1::uuid, $2, 'deal', 'none', $3, '{}'::jsonb, 2, 5, 3, '[0, 2]'::jsonb, '{}'::jsonb, 'running', 'usr_pre0037')`,
+            [upgManifestId, upgOrg, 'b'.repeat(64)],
+          );
+          await client.query(
+            `INSERT INTO public.crm_deals
+               (id, org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, forecast_category, close_date)
+             VALUES ($1::uuid, $2, 'Q4 Boundary Deal', 'default', 'closed_won', 'won', 150000, 'USD', 10000, 'closed', '2026-10-01')`,
+            [upgDealId, upgOrg],
+          );
+        });
+
+        // Upgrade through 0037!
+        await applyCrmMigrations(upgAdminPool, {
+          appRole: upgAppRole,
+          appPassword: upgAppPass,
+        });
+
+        const upgAppUrl = new URL(upgUrl.toString());
+        upgAppUrl.username = upgAppRole;
+        upgAppUrl.password = upgAppPass;
+        upgAppPool = createCrmPool(upgAppUrl.toString(), { max: 4, pipeline: false });
+        upgAppPool.on('error', () => {});
+
+        // Verify 0037 backfilled crm_import_manifest_chunks from legacy committed_chunks_json=[0, 2]
+        const backfilledChunks = await withOrgReadQuery(
+          upgAppPool,
+          upgOrg,
+          `SELECT chunk_index, status, row_start, row_count, committed_at
+           FROM public.crm_import_manifest_chunks
+           WHERE manifest_id = $1::uuid
+           ORDER BY chunk_index ASC`,
+          [upgManifestId],
+        );
+        assert.equal(backfilledChunks.rows.length, 2);
+        assert.equal(Number(backfilledChunks.rows[0].chunk_index), 0);
+        assert.equal(backfilledChunks.rows[0].status, 'committed');
+        assert.equal(Number(backfilledChunks.rows[0].row_start), 0);
+        assert.equal(Number(backfilledChunks.rows[0].row_count), 2);
+        assert.ok(backfilledChunks.rows[0].committed_at);
+        assert.equal(Number(backfilledChunks.rows[1].chunk_index), 2);
+        assert.equal(backfilledChunks.rows[1].status, 'committed');
+        assert.equal(Number(backfilledChunks.rows[1].row_start), 4);
+        assert.equal(Number(backfilledChunks.rows[1].row_count), 1);
+
+        // Verify under explicit SET LOCAL TimeZone = 'America/Chicago' that raw won_at::text shifts to 2026-09-30
+        // while our UTC-formatted SQL & CrmRevenueRepository keep 2026-Q3 = $0 and 2026-Q4 = $1,500!
+        await withOrgTx(upgAppPool, upgOrg, async (client) => {
+          await client.query(`SET LOCAL TimeZone = 'America/Chicago'`);
+          const tzCheck = await client.query(
+            `SELECT current_setting('TimeZone') AS tz,
+                    won_at::text AS local_won_at,
+                    to_char(won_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS utc_won_at
+             FROM public.crm_deals
+             WHERE id = $1::uuid`,
+            [upgDealId],
+          );
+          assert.equal(tzCheck.rows[0].tz, 'America/Chicago');
+          assert.match(String(tzCheck.rows[0].local_won_at), /^2026-09-30/);
+          assert.equal(tzCheck.rows[0].utc_won_at, '2026-10-01T00:00:00Z');
+        });
+
+        // Dedicated app pool forced to America/Chicago session TimeZone via PG options
+        const chicagoUrl = new URL(upgAppUrl.toString());
+        chicagoUrl.searchParams.set('options', '-c TimeZone=America/Chicago');
+        chicagoPool = createCrmPool(chicagoUrl.toString(), { max: 2, pipeline: false });
+        chicagoPool.on('error', () => {});
+        const sessionTz = await chicagoPool.query(`SELECT current_setting('TimeZone') AS tz`);
+        assert.equal(sessionTz.rows[0].tz, 'America/Chicago');
+
+        const chicagoRevenue = new CrmRevenueRepository(chicagoPool);
+        const upgCtx = makeCtx(upgOrg);
+        const q3 = await chicagoRevenue.getQuarterlyForecast(upgCtx, { quarter: '2026-Q3', currency: 'USD' });
+        const q4 = await chicagoRevenue.getQuarterlyForecast(upgCtx, { quarter: '2026-Q4', currency: 'USD' });
+        assert.equal(q3.totals.closed_won_cents, 0, 'America/Chicago TZ must NOT shift 2026-10-01 deal into 2026-Q3');
+        assert.equal(q4.totals.closed_won_cents, 150_000, 'America/Chicago TZ must keep 2026-10-01 deal ($1,500) in 2026-Q4');
+      } finally {
+        await chicagoPool?.end().catch(() => {});
+        await upgAppPool?.end().catch(() => {});
+        await upgAdminPool?.end().catch(() => {});
+        await serverPool.query(`DROP DATABASE IF EXISTS ${upgDbName} WITH (FORCE)`).catch(() => {});
+        await serverPool.query(`DROP ROLE IF EXISTS ${upgAppRole}`).catch(() => {});
+        rmSync(pre0037Dir, { recursive: true, force: true });
+      }
     });
   },
 );

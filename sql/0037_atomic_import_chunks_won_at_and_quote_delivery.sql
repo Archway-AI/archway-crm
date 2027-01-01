@@ -68,6 +68,40 @@ BEGIN
   END IF;
 END $$;
 
+-- Backfill committed chunk receipts from legacy pre-0037 crm_import_manifests.committed_chunks_json rows
+-- so in-flight resumable manifests never lose or re-execute previously committed chunks across upgrades.
+INSERT INTO public.crm_import_manifest_chunks (
+  org_id,
+  manifest_id,
+  chunk_index,
+  status,
+  row_start,
+  row_count,
+  committed_at,
+  created_at,
+  updated_at
+)
+SELECT
+  m.org_id,
+  m.id,
+  (elem.chunk_idx)::integer,
+  'committed',
+  (elem.chunk_idx)::integer * m.chunk_size,
+  LEAST(m.chunk_size, GREATEST(0, m.total_source_rows - (elem.chunk_idx)::integer * m.chunk_size)),
+  COALESCE(m.updated_at, m.created_at, now()),
+  COALESCE(m.created_at, now()),
+  COALESCE(m.updated_at, m.created_at, now())
+FROM public.crm_import_manifests m
+CROSS JOIN LATERAL jsonb_array_elements_text(
+  CASE
+    WHEN jsonb_typeof(m.committed_chunks_json) = 'array' THEN m.committed_chunks_json
+    ELSE '[]'::jsonb
+  END
+) AS elem(chunk_idx)
+WHERE elem.chunk_idx ~ '^[0-9]{1,6}$'
+  AND (elem.chunk_idx)::integer >= 0
+ON CONFLICT (org_id, manifest_id, chunk_index) DO NOTHING;
+
 -- 2. Stable won_at timestamp on public.crm_deals for historical won revenue attribution
 ALTER TABLE public.crm_deals
   ADD COLUMN IF NOT EXISTS won_at timestamptz;
