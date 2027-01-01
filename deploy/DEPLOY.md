@@ -26,7 +26,7 @@ New installations use sandbox mail and set `CRM_DISABLE_AUTOMATED_OUTBOUND=1` on
 
 The Compose defaults advertise loopback URLs. For a hosted installation, set `CRM_PUBLIC_BASE_URL`, `CRM_APP_URL`, and `CRM_PORTALS_URL` to your public HTTPS origins (the API fails fast at startup if any hosted buyer, approval, Slack, unsubscribe, or OAuth link resolves to loopback unless `CRM_ALLOW_LOOPBACK_PUBLIC_URLS=1` is explicitly set). If pairing with Console, configure its issuer, client ID and registered resource URI. Set `ARCHWAY_CONSOLE_RESOURCE_URI` explicitly if it differs from the public API URL. Connect broker credentials are optional and scoped to the API and worker. Action Ledger credentials are optional and scoped to the API.
 
-On a new seeded stack, run `node --env-file=deploy/.env scripts/smoke-standalone.mjs` with Node 24. It reads a demo company through the API and loads the Today page. The CI standalone job uses an isolated runner and a temporary environment file.
+On a seeded stack (`./deploy/single-host/up.sh --seed`), run `node --env-file=deploy/.env scripts/smoke-standalone.mjs` (or `pnpm run smoke:standalone`) with Node 24. The smoke check requires the seeded `b2b-core` workspace (`Acme Cloud Systems`) and verifies fail-closed auth, the API, pipeline board, local warrants, CSV export, and Today/Governance SSR. The CI standalone job uses an isolated runner and a temporary environment file.
 
 Local endpoints after boot
 
@@ -63,6 +63,10 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml up -d --
 To stop the stack, run `docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml down`.
 
 Optional AI gateway variables in `deploy/.env` include `CRM_AI_PROVIDER`, `CRM_AI_GEMINI_MODEL`, `GEMINI_API_KEY`, `NEON_AI_GATEWAY_BASE_URL`, and `NEON_AI_GATEWAY_TOKEN`. Without an AI key, agents fall back to the deterministic engine.
+
+### Gmail and Microsoft 365 OAuth setup
+
+`deploy/docker-compose.prod.yml` forwards `CRM_VAULT_MASTER_KEY`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `MICROSOFT_OAUTH_CLIENT_ID`, and `MICROSOFT_OAUTH_CLIENT_SECRET` to both `crm-api` and `crm-worker`. Follow [docs/MAILBOX-OAUTH-SETUP.md](../docs/MAILBOX-OAUTH-SETUP.md) for Google Cloud Console and Microsoft Entra ID app registration, exact scopes, redirect URIs, hosted URL preflight checks, and mailbox verification.
 
 ### Standalone Slack notifications and interactive approvals
 
@@ -295,7 +299,7 @@ Day-to-day operational recovery does not require raw SQL. Sign in as a workspace
 
 - **Unresolved sequence dispatches** (`awaiting_receipt` and `unknown_outcome` claims) with age, contact, mailbox, and recommended action. After verifying your Sent folder, select **Confirm sent** (with an optional provider message ID or note; calls `POST /v1/ops/delivery-health/cadence-dispatches/:runId/:stepIndex/resolve` with `action: "confirm_sent"`) or select **Release & retry** (`action: "release_for_retry"`, unlocked after the 60-second in-flight cooldown so active sends cannot duplicate).
 - **Buyer confirmation and calendar outbox** (`crm_buyer_effect_outbox`) items in `pending`, `retrying`, or `dead_letter` state for quote acceptances and confirmed bookings. `crm-api` runs an automatic background recovery loop over `crm_buyer_effect_due_orgs` with `lease_id` fencing to retry transient mail and calendar failures. Select **Retry now** (`POST /v1/ops/delivery-health/buyer-outbox/:effectKey/retry`) to re-queue and immediately drain a stalled or dead-lettered item.
-- **Unhealthy or disconnected mailboxes** (including `503 MAILBOX_CREDENTIALS_UNAVAILABLE`, M365 `@odata.nextLink` continuation holds, and Gmail pending history recovery) with direct links to reconnect the mailbox or open `/inbox`.
+- **Unhealthy or disconnected mailboxes** (including `503 MAILBOX_CREDENTIALS_UNAVAILABLE`, M365 `@odata.nextLink` continuation holds, multi-tick Gmail `nextPageToken` reconciliation, fail-closed worker sweeps with the 15-minute default `CRM_MAILBOX_MAX_SYNC_AGE_MS` freshness window, and revoked external calendars returning `503 CALENDAR_AVAILABILITY_UNAVAILABLE`) with direct links to `/governance?section=mailboxes` or `/inbox`.
 - **Waiting agent approvals**, consent-suppressed contacts and stopped sequences, and the next scheduled outreach timestamp.
 
 ### Upgrade prerequisites and advanced SQL inspection

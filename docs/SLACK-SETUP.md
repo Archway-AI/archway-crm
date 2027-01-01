@@ -48,11 +48,12 @@ Archway CRM stores third-party credentials behind `$secretRef` pointers (`env:CR
 - `CRM_SLACK_SIGNING_SECRET`
 - `CRM_SLACK_WEBHOOK_URL`
 
-Add the variables to `deploy/.env` (mode `0600`) and set `CRM_PUBLIC_BASE_URL` and `CRM_APP_PUBLIC_URL` to your public HTTPS origins so record links inside Slack cards open outside localhost:
+Add the variables to `deploy/.env` (mode `0600`) and set `CRM_PUBLIC_BASE_URL`, `CRM_APP_URL`, and `CRM_PORTALS_URL` to your public HTTPS origins so record links inside Slack cards open outside localhost:
 
 ```sh
 CRM_PUBLIC_BASE_URL=https://api.crm.example.com
-CRM_APP_PUBLIC_URL=https://crm.example.com
+CRM_APP_URL=https://crm.example.com
+CRM_PORTALS_URL=https://portals.crm.example.com
 CRM_SLACK_BOT_TOKEN=xoxb-replace-with-your-bot-token
 CRM_SLACK_SIGNING_SECRET=replace-with-your-app-signing-secret
 # Optional fallback if not using CRM_SLACK_BOT_TOKEN:
