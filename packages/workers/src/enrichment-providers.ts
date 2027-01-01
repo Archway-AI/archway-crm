@@ -855,6 +855,9 @@ export interface ApolloEnrichmentProvenance {
   disposition: ApolloEnrichmentDisposition;
   confidence: number | null;
   confidenceLabel?: string | null;
+  email_confidence?: number | null;
+  apollo_id_matched?: boolean;
+  low_confidence_email_withheld?: boolean;
   matchedBy: ApolloIdentityAnchor[];
   matchingInputs: string[];
   reason: string;
@@ -876,7 +879,8 @@ export interface ApolloEnrichedPersonMatch {
       | 'last_name_mismatch'
       | 'email_mismatch'
       | 'linkedin_url_mismatch'
-      | 'domain_mismatch';
+      | 'domain_mismatch'
+      | 'attribute_conflict';
   };
   first_name: string | null;
   last_name: string | null;
@@ -1046,6 +1050,7 @@ const LOW_CONFIDENCE_LABELS = new Set([
   'none',
 ]);
 const MIN_VERIFIED_CONFIDENCE_SCORE = 0.7;
+const MIN_VERIFIED_EMAIL_CONFIDENCE_SCORE = 0.5;
 
 function normalizePersonNamePart(value: unknown): string | null {
   const cleaned = cleanText(value, 120);
@@ -1105,11 +1110,16 @@ function parseConfidenceNumber(raw: unknown): number | null {
 function extractApolloConfidence(rawPerson: JsonRecord): {
   confidence: number | null;
   confidenceLabel: string | null;
+  matchConfidence: number | null;
+  emailConfidence: number | null;
+  isLowMatchConfidence: boolean;
+  isLowEmailConfidence: boolean;
   isExplicitLowConfidence: boolean;
 } {
-  let numericConfidence: number | null = null;
+  let matchConfidence: number | null = null;
+  let emailConfidence: number | null = null;
   let confidenceLabel: string | null = null;
-  let isExplicitLowConfidence = false;
+  let isLowMatchConfidence = false;
 
   const labelFields = [
     rawPerson.match_confidence,
@@ -1123,37 +1133,61 @@ function extractApolloConfidence(rawPerson: JsonRecord): {
       if (!label) continue;
       const asNum = parseConfidenceNumber(label);
       if (asNum !== null) {
-        if (numericConfidence === null || asNum < numericConfidence) numericConfidence = asNum;
+        if (matchConfidence === null || asNum < matchConfidence) matchConfidence = asNum;
       } else {
         if (confidenceLabel === null) confidenceLabel = label;
-        if (LOW_CONFIDENCE_LABELS.has(label)) isExplicitLowConfidence = true;
+        if (LOW_CONFIDENCE_LABELS.has(label)) isLowMatchConfidence = true;
       }
     }
   }
 
-  const scoreFields = [
+  const matchScoreFields = [
     rawPerson.match_confidence,
     rawPerson.confidence,
     rawPerson.confidence_score,
     rawPerson.match_score,
     rawPerson.score,
-    rawPerson.extrapolated_email_confidence,
   ];
-  for (const field of scoreFields) {
+  for (const field of matchScoreFields) {
     if (field === null || field === undefined) continue;
     const score = parseConfidenceNumber(field);
-    if (score !== null && (numericConfidence === null || score < numericConfidence)) {
-      numericConfidence = score;
+    if (score !== null && (matchConfidence === null || score < matchConfidence)) {
+      matchConfidence = score;
     }
   }
 
-  if (numericConfidence !== null && numericConfidence < MIN_VERIFIED_CONFIDENCE_SCORE) {
-    isExplicitLowConfidence = true;
+  const emailScoreFields = [rawPerson.email_confidence, rawPerson.extrapolated_email_confidence];
+  for (const field of emailScoreFields) {
+    if (field === null || field === undefined) continue;
+    const score = parseConfidenceNumber(field);
+    if (score !== null && (emailConfidence === null || score < emailConfidence)) {
+      emailConfidence = score;
+    }
   }
+
+  if (matchConfidence !== null && matchConfidence < MIN_VERIFIED_CONFIDENCE_SCORE) {
+    isLowMatchConfidence = true;
+  }
+
+  const isLowEmailConfidence =
+    emailConfidence !== null && emailConfidence < MIN_VERIFIED_EMAIL_CONFIDENCE_SCORE;
+
+  let numericConfidence: number | null = matchConfidence;
+  if (emailConfidence !== null && (numericConfidence === null || emailConfidence < numericConfidence)) {
+    numericConfidence = emailConfidence;
+  }
+
+  const isExplicitLowConfidence =
+    isLowMatchConfidence ||
+    (numericConfidence !== null && numericConfidence < MIN_VERIFIED_CONFIDENCE_SCORE);
 
   return {
     confidence: numericConfidence,
     confidenceLabel,
+    matchConfidence,
+    emailConfidence,
+    isLowMatchConfidence,
+    isLowEmailConfidence,
     isExplicitLowConfidence,
   };
 }
@@ -1182,6 +1216,8 @@ function parseApolloEnrichedPerson(
     extra: {
       confidence?: number | null;
       confidenceLabel?: string | null;
+      emailConfidence?: number | null;
+      apolloIdMatched?: boolean;
       identityConflict?: ApolloEnrichedPersonMatch['identity_conflict'];
     } = {},
   ): ApolloEnrichedPersonMatch => ({
@@ -1194,6 +1230,10 @@ function parseApolloEnrichedPerson(
       disposition,
       confidence: extra.confidence ?? null,
       ...(extra.confidenceLabel ? { confidenceLabel: extra.confidenceLabel } : {}),
+      ...(extra.emailConfidence !== undefined && extra.emailConfidence !== null
+        ? { email_confidence: extra.emailConfidence }
+        : {}),
+      ...(extra.apolloIdMatched ? { apollo_id_matched: true } : {}),
       matchedBy: [],
       matchingInputs,
       reason,
@@ -1288,14 +1328,44 @@ function parseApolloEnrichedPerson(
   if (fullNameAndDomainMatched) matchedBy.push('full_name_and_domain');
 
   const hasHardKeyConfirmation = apolloIdMatched || emailMatched || linkedinMatched;
+  const firstNameConflict = Boolean(targetName.first && returnedName.first && targetName.first !== returnedName.first);
+  const lastNameConflict = Boolean(targetName.last && returnedName.last && targetName.last !== returnedName.last);
+  const emailConflict = Boolean(targetEmail && email && targetEmail !== email);
+  const linkedinConflict = Boolean(targetLinkedin && returnedLinkedin && targetLinkedin !== returnedLinkedin);
+  const domainConflict = Boolean(targetDomain && returnedDomain && targetDomain !== returnedDomain);
 
-  if (!hasHardKeyConfirmation) {
-    const firstNameConflict = Boolean(targetName.first && returnedName.first && targetName.first !== returnedName.first);
-    const lastNameConflict = Boolean(targetName.last && returnedName.last && targetName.last !== returnedName.last);
-    const emailConflict = Boolean(targetEmail && email && targetEmail !== email);
-    const linkedinConflict = Boolean(targetLinkedin && returnedLinkedin && targetLinkedin !== returnedLinkedin);
-    const domainConflict = Boolean(targetDomain && returnedDomain && targetDomain !== returnedDomain);
-
+  if (hasHardKeyConfirmation) {
+    // Separate record-identity matching (e.g. apollo_id) from returned attribute & confidence verification.
+    const bothNamePartsConflict = firstNameConflict && lastNameConflict;
+    const nameAndDomainConflict = (firstNameConflict || lastNameConflict) && domainConflict;
+    if (nameAndDomainConflict || bothNamePartsConflict) {
+      return rejectedResult(
+        'conflicting',
+        confidenceInfo.isLowMatchConfidence
+          ? 'apollo_id_attribute_conflict_and_low_confidence'
+          : 'apollo_id_attribute_conflict',
+        {
+          confidence: confidenceInfo.confidence,
+          confidenceLabel: confidenceInfo.confidenceLabel,
+          emailConfidence: confidenceInfo.emailConfidence,
+          apolloIdMatched,
+          identityConflict: {
+            expected_apollo_id: fallbackApolloId,
+            returned_apollo_id: returnedApolloId,
+            reason: 'attribute_conflict',
+          },
+        },
+      );
+    }
+    if (confidenceInfo.isLowMatchConfidence) {
+      return rejectedResult('low_confidence', 'provider_low_confidence', {
+        confidence: confidenceInfo.confidence,
+        confidenceLabel: confidenceInfo.confidenceLabel,
+        emailConfidence: confidenceInfo.emailConfidence,
+        apolloIdMatched,
+      });
+    }
+  } else {
     if (firstNameConflict) {
       return rejectedResult(
         'conflicting',
@@ -1375,6 +1445,8 @@ function parseApolloEnrichedPerson(
     }
   }
 
+  const withholdLowConfidenceEmail = Boolean(email && confidenceInfo.isLowEmailConfidence);
+
   return {
     person_id: personId,
     apollo_id: apolloId,
@@ -1385,6 +1457,9 @@ function parseApolloEnrichedPerson(
       disposition: 'verified',
       confidence: confidenceInfo.confidence,
       ...(confidenceInfo.confidenceLabel ? { confidenceLabel: confidenceInfo.confidenceLabel } : {}),
+      ...(confidenceInfo.emailConfidence !== null ? { email_confidence: confidenceInfo.emailConfidence } : {}),
+      ...(apolloIdMatched ? { apollo_id_matched: true } : {}),
+      ...(withholdLowConfidenceEmail ? { low_confidence_email_withheld: true } : {}),
       matchedBy,
       matchingInputs,
       reason: `verified_by_${matchedBy.join('_and_')}`,
@@ -1393,7 +1468,7 @@ function parseApolloEnrichedPerson(
     last_name: lastName,
     full_name: fullName,
     title,
-    email,
+    email: withholdLowConfidenceEmail ? null : email,
     email_status: emailStatus,
     phone,
     phones,

@@ -3,13 +3,20 @@ import { CrmWave6Repository, type ActorContext } from '@archwayai/crm-db';
 import type { CrmAiClient, CrmAiExecutionMeta } from './ai-gateway.js';
 import type { CrmWorkerDeps } from './index.js';
 
-const STANDALONE_OPT_OUT = /^(?:please\s+)?(?:stop|unsubscribe|opt[\s-]?out|remove|no\s+more)$/i;
-const REJECTION_CONTEXT = /\b(?:not\s+interested|no\s+thanks?|no\s+thank\s+you)\b/i;
-const STANDALONE_STOP_CLAUSE = /^(?:please\s+)?stop$/i;
+const STANDALONE_OPT_OUT =
+  /^(?:please\s+)?(?:stop|unsubscribe|opt[\s-]?out|remove(?:\s+(?:me|us))?|no\s+more)(?:\s+please)?$/i;
+const REJECTION_CONTEXT =
+  /\b(?:not\s+interested|no\s+longer\s+interested|no\s+thanks?|no\s+thank\s+you)\b/i;
+const POLITE_OR_GREETING_CLAUSE =
+  /^(?:hi|hello|hey|dear\s+\S+|thanks?(?:\s+so\s+much)?|thank\s+you(?:\s+very\s+much)?|please|regards|best|cheers)$/i;
+const POLITE_STOP_CLAUSE = /^(?:please\s+stop|stop\s+please)(?:\s+now)?$/i;
+const BARE_STOP_CLAUSE = /^(?:please\s+)?stop(?:\s+(?:please|now))?$/i;
 const OPT_OUT_POSITIVE =
-  /\b(unsubscribe(?:\s+me)?|opt(?:\s+me)?[\s-]+out|opt[\s-]?out|remove\s+(?:me|my\s+(?:email(?:\s+address)?|address))|delete\s+my\s+(?:email(?:\s+address)?|address)|take\s+me\s+off(?:\s+(?:this|your|the)\s+(?:mailing\s+)?list)?|stop\s+(?:emailing|messaging|contacting|reaching\s+out|sending(?:\s+me)?(?:\s+(?:any(?:\s*more)?|more|further|these|your))?\s+(?:emails?|messages?|mail|outreach)))\b/i;
+  /\b(unsubscribe(?:\s+(?:me|us))?|opt(?:\s+(?:me|us))?[\s-]+out|opt[\s-]?out|remove\s+(?:me|us|my\s+(?:email(?:\s+address)?|address|team|company|org(?:anization)?)|our\s+(?:email(?:\s+address(?:es)?)?|address(?:es)?|team|company|org(?:anization)?)|this\s+(?:email(?:\s+address)?|address))(?:\s+from\s+(?:this|your|the)\s+(?:mailing\s+|email\s+|contact\s+|outreach\s+)?list)?|delete\s+(?:my|our|this)\s+(?:email(?:\s+address)?|address)|take\s+(?:me|us|my\s+(?:email(?:\s+address)?|address)|our\s+(?:email(?:\s+address(?:es)?)?|address(?:es)?)|this\s+(?:email(?:\s+address)?|address))\s+off(?:\s+(?:this|your|the)\s+(?:mailing\s+|email\s+|contact\s+|outreach\s+)?list)?|stop\s+(?:emailing|messaging|contacting|reaching\s+out(?:\s+to)?|sending(?:\s+(?:me|us))?(?:\s+(?:any(?:\s*more)?|more|further|future|these|your))?\s+(?:emails?|e-?mails?|messages?|mail|outreach)))\b/i;
 const OPT_OUT_DIRECTIVE =
-  /\b((?:do\s+not|don't|never)\s+(?:contact|email|message|reach\s+out(?:\s+to)?|send(?:\s+me)?(?:\s+(?:any(?:\s*more)?|more|further|these|your))?\s+(?:emails?|messages?|mail|outreach))|no\s+more\s+(?:emails?|messages?|mail|outreach))\b/i;
+  /\b((?:do\s+not|don't|never)\s+(?:contact|email|message|reach\s+out(?:\s+to)?|send(?:\s+(?:me|us))?(?:\s+(?:any(?:\s*more)?|more|further|future|these|your))?\s+(?:emails?|e-?mails?|messages?|mail|outreach))|(?:do\s+not|don't|no\s+longer)\s+want(?:\s+to\s+(?:receive|get))?(?:\s+(?:any(?:\s*more)?|more|further|future|additional|these|your))?\s+(?:emails?|e-?mails?|messages?|mail|outreach|correspondence|communications?)|(?:do\s+not|don't)\s+want\s+to\s+be\s+(?:emailed|contacted|messaged|on\s+(?:this|your|the)\s+(?:mailing\s+|email\s+)?list)|no\s+more\s+(?:emails?|e-?mails?|messages?|mail|outreach))\b/i;
+const AMBIGUOUS_OPT_OUT_CANDIDATE =
+  /\b((?:not\s+sure|don't\s+know|confused)\s+why\s+(?:i(?:'m|\s+am)|we(?:'re|\s+are)|this\s+(?:email|address)\s+is)\s+on\s+(?:this|your|the)\s+(?:mailing\s+|email\s+)?list|why\s+(?:am\s+i|are\s+we)\s+(?:on\s+(?:this|your|the)\s+(?:mailing\s+|email\s+)?list|getting\s+(?:these|your)\s+(?:emails?|messages?)|receiving\s+(?:these|your)\s+(?:emails?|messages?))|how\s+did\s+you\s+get\s+(?:my|our|this)\s+(?:email(?:\s+address)?|address|contact)|wrong\s+(?:person|email|address|recipient)[^.!?\n]{0,80}\b(?:stop|sending|emails?|mail|list|outreach|remove|address)\b|(?:stop|pause|hold\s+off(?:\s+on)?)\s+(?:sending|outreach|these\s+emails?)(?:\s+to\s+(?:this|my|our)\s+(?:email(?:\s+address)?|address))?|is\s+there\s+a\s+way\s+to\s+(?:opt[\s-]?out|unsubscribe)|should\s+(?:i|we)\s+(?:opt[\s-]?out|unsubscribe)|too\s+many\s+(?:emails?|messages?))\b/i;
 
 function extractAuthorReplyLines(body: string): string[] {
   const rawLines = normalizeInboundText(body).split(/\r?\n/);
@@ -56,11 +63,21 @@ function explicitOptOut(
     if (standalone) return standalone[0];
 
     const hasRejectionContext = REJECTION_CONTEXT.test(line);
-    for (const rawClause of line.split(/[.!?;,]+/)) {
-      const clause = rawClause.trim();
-      if (!clause) continue;
+    const clauses = line
+      .split(/[.!?;,]+/)
+      .map((rawClause) => rawClause.trim())
+      .filter(Boolean);
+    const otherClausesOnlyPolite = (skipIdx: number): boolean =>
+      clauses.every((c, idx) => idx === skipIdx || POLITE_OR_GREETING_CLAUSE.test(c));
 
-      if (hasRejectionContext && STANDALONE_STOP_CLAUSE.test(clause)) {
+    for (let idx = 0; idx < clauses.length; idx += 1) {
+      const clause = clauses[idx]!;
+
+      if (POLITE_STOP_CLAUSE.test(clause)) {
+        return clause;
+      }
+
+      if (BARE_STOP_CLAUSE.test(clause) && (hasRejectionContext || otherClausesOnlyPolite(idx))) {
         return clause;
       }
 
@@ -84,12 +101,40 @@ function explicitOptOut(
   }
 }
 
+function ambiguousOptOutCandidate(
+  subject: string,
+  body: string,
+  opts?: { bodyAvailable?: boolean },
+): string | undefined {
+  const lines = extractAuthorReplyLines(body);
+  const normalizedSubject = normalizeInboundText(subject).trim();
+  if (normalizedSubject && !/^\s*(?:re|fw|fwd):/i.test(normalizedSubject)) {
+    lines.unshift(normalizedSubject);
+  } else if (normalizedSubject && opts?.bodyAvailable === false && lines.length === 0) {
+    const strippedSubject = normalizedSubject.replace(/^(?:\s*(?:re|fw|fwd):\s*)+/i, '').trim();
+    if (strippedSubject) lines.unshift(strippedSubject);
+  }
+
+  for (const line of lines) {
+    const match = AMBIGUOUS_OPT_OUT_CANDIDATE.exec(line);
+    if (!match) continue;
+    const before = line.slice(0, match.index).trim();
+    if (/\b(?:don't|do\s+not|never|didn't|won't|not)\s*$/i.test(before)) continue;
+    return match[0];
+  }
+  return undefined;
+}
+
 export function prepareMailboxMessage(message: SyncedEmailMessage, tier: MailboxPrivacyTier) {
   const redacted = applyPrivacyTier(message, tier);
-  return message.direction === 'inbound' &&
-    explicitOptOut(message.subject, message.bodyText ?? '', { bodyAvailable: redacted.bodyAvailable })
-    ? { ...redacted, explicitOptOut: true }
-    : redacted;
+  if (message.direction !== 'inbound') return redacted;
+  if (explicitOptOut(message.subject, message.bodyText ?? '', { bodyAvailable: redacted.bodyAvailable })) {
+    return { ...redacted, explicitOptOut: true };
+  }
+  if (ambiguousOptOutCandidate(message.subject, message.bodyText ?? '', { bodyAvailable: redacted.bodyAvailable })) {
+    return { ...redacted, complianceReviewRequired: true };
+  }
+  return redacted;
 }
 
 export type BuyerReplyIntent =
@@ -111,6 +156,7 @@ export interface ReplyIntentClassification {
     | 'quote_revision'
     | 'buying_committee_add'
     | 'reply_response';
+  requiresComplianceReview?: boolean;
   headline: string;
   rationale: string;
   extractedSignals: {
@@ -120,6 +166,7 @@ export interface ReplyIntentClassification {
     procurementEmails: string[];
     mentionsSecurityReview: boolean;
     optOutPhrase?: string;
+    complianceReviewPhrase?: string;
   };
   draftReplySubject: string;
   draftReplyText: string;
@@ -180,6 +227,28 @@ export function classifyBuyerReplyIntent(input: {
         procurementEmails: [],
         mentionsSecurityReview: false,
         optOutPhrase,
+      },
+      draftReplySubject: baseSubject,
+      draftReplyText: '',
+    };
+  }
+
+  // 1b. AMBIGUOUS OPT-OUT CANDIDATE: Hold automated outreach for human compliance review
+  const reviewPhrase = ambiguousOptOutCandidate(input.subject, input.bodyText);
+  if (reviewPhrase) {
+    return {
+      intent: 'general_question',
+      confidenceBps: 8200,
+      urgency: 'high',
+      risk: 'high',
+      proposalKind: 'opt_out_compliance',
+      requiresComplianceReview: true,
+      headline: `Review potential opt-out from ${input.fromEmail}`,
+      rationale: `Detected ambiguous withdrawal signal ("${reviewPhrase}"). Automated outreach is held pending human compliance review.`,
+      extractedSignals: {
+        procurementEmails: allEmails,
+        mentionsSecurityReview,
+        complianceReviewPhrase: reviewPhrase,
       },
       draftReplySubject: baseSubject,
       draftReplyText: '',
@@ -365,11 +434,17 @@ export async function classifyBuyerReplyWithAi(
 ): Promise<{ classification: ReplyIntentClassification; aiMeta: CrmAiExecutionMeta }> {
   const deterministic = classifyBuyerReplyIntent(input);
 
-  // HARD COMPLIANCE GUARD: never let an LLM override explicit opt-out phrases
+  // HARD COMPLIANCE GUARD: never let an LLM override explicit opt-out phrases or ambiguous compliance review holds
   if (deterministic.intent === 'unsubscribe_optout') {
     return {
       classification: deterministic,
       aiMeta: { provider: 'deterministic', model: 'compliance-guard-v1', usedLlm: false },
+    };
+  }
+  if (deterministic.requiresComplianceReview) {
+    return {
+      classification: deterministic,
+      aiMeta: { provider: 'deterministic', model: 'compliance-review-guard-v1', usedLlm: false },
     };
   }
 
@@ -831,9 +906,10 @@ export async function processInboundReplyIntent(
   let createdTaskId: string | null = null;
 
   if (targetObjectSlug && targetRecordId) {
+    const proposalIntent = classification.requiresComplianceReview ? 'opt_out_review' : classification.intent;
     proposal = await wave6.createAgentProposal(agentCtx, {
       kind: classification.proposalKind,
-      intent: classification.intent,
+      intent: proposalIntent,
       confidenceBps: classification.confidenceBps,
       risk: classification.risk,
       status: 'pending',
@@ -852,6 +928,7 @@ export async function processInboundReplyIntent(
         external_message_id: input.externalMessageId ?? null,
         ai_provider: aiMeta.provider,
         ai_model: aiMeta.model,
+        ...(classification.requiresComplianceReview ? { requires_compliance_review: true } : {}),
         extracted_signals: classification.extractedSignals,
       },
     });
