@@ -62,6 +62,17 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     replyToDomain: 'inbound.archway.local',
     replySigningSecret: 'p2_reply_secret_2026',
     portalSigningSecret: 'p2_portal_secret_2026',
+    connectBrokerUrl: 'https://connect.phase2.fixture.invalid',
+    oauthFetch: async (url) => {
+      const u = String(url);
+      if (u.includes('/v1/bindings/')) {
+        return new Response(JSON.stringify({ access_token: 'tok_p2_gmail_fixture' }), { status: 200 });
+      }
+      if (u.includes('/users/me/messages/send')) {
+        return new Response(JSON.stringify({ id: 'gm_p2_sent_1', threadId: 'thr_p2_1' }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    },
     webhookFetch: async (url, init) => {
       webhookCalls.push({ url: String(url), body: String(init?.body ?? '') });
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -199,13 +210,16 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(blockedConsent.status, 403);
     assert.equal(blockedConsent.json.error.code, 'CONSENT_WITHDRAWN');
 
-    // First valid send succeeds (1/1 cap); second hits DAILY_SEND_CAP_REACHED (403)
+    // First valid send succeeds (1/1 cap) with explicit provider_accepted status; second hits DAILY_SEND_CAP_REACHED (403)
     const send1 = await api('POST', `/v1/mailboxes/${mailboxId}/send`, {
       to_email: 'maya@northstar.io',
       subject: 'Follow up',
       text: 'Sent quote link',
     });
     assert.equal(send1.status, 200);
+    assert.equal(send1.json.delivery_status, 'provider_accepted');
+    assert.equal(send1.json.simulated, false);
+    assert.equal(send1.json.external_message_id, 'gm_p2_sent_1');
     assert.equal(send1.json.daily_sent_count, 1);
 
     const send2 = await api('POST', `/v1/mailboxes/${mailboxId}/send`, {
