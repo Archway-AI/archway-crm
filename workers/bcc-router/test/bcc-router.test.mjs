@@ -119,6 +119,7 @@ test('handleFetchRequest serves /healthz and 404 for unknown paths', async () =>
   const json = await health.json();
   assert.equal(json.ok, true);
   assert.equal(json.service, 'archway-crm-bcc-router');
+  assert.equal(json.version, '2.7.0');
   assert.deepEqual(json.supported_routes, ['bcc+', 'reply+']);
 
   const miss = handleFetchRequest(new Request('https://bcc.example/nope'), {
