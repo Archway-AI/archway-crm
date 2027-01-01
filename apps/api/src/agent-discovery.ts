@@ -10,7 +10,7 @@ export function buildAgentCard(baseUrl: string, appBaseUrl?: string): Record<str
     schema: 'archway.agent-card.v1',
     protocol: 'a2a-mcp-hybrid',
     name: 'Archway CRM',
-    version: '2.5.0',
+    version: '2.7.0',
     license: 'Apache-2.0',
     description:
       'Agent-first B2B CRM governed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS, and Archway Action Ledger. Usable standalone or across the Archway Estate.',

@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "crm-kernel"
-version = "0.1.0"
+version = "2.7.0"
 dependencies = [
  "hex",
  "serde",

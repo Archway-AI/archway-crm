@@ -15,7 +15,7 @@ from .gtm import GtmMixin
 from .v24 import V24Mixin
 from .v25 import V25Mixin
 
-__version__ = "2.5.0"
+__version__ = "2.7.0"
 
 Json = Dict[str, Any]
 

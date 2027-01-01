@@ -32,11 +32,14 @@ Status is ready for public release tagging (`v2.7.0`). All engineering, security
 - [x] Python SDK (`packages/sdk-python`) unittest suite green across core, v2.4, v2.5 multi-pipeline, and GTM Command Center routes.
 - [x] Live single-host Docker Compose stack (`./deploy/single-host/up.sh --seed`) verified end to end across all 5 healthy containers (`postgres`, `crm-api`, `crm-worker`, `crm-app`, `crm-portals`), standalone auth setup, local `war_local_v1.*` deal close, quote issue and `%PDF-1.4` rendering, public buyer portals with `frame-ancestors` CSP, `scripts/smoke-standalone.mjs`, `/v1/mcp`, and 4 Retina workspace screenshots (`docs/assets/crm-*.png`) with zero console errors and zero horizontal overflow.
 - [x] Multi-arch GHCR container publish workflow (`.github/workflows/release-images.yml`) configured for `linux/amd64` and `linux/arm64` with SHA-pinned GitHub Actions.
+- [x] Live PostgreSQL 18.7 `FORCE RLS` (93 tables) and Rust/WASM `crm-kernel` benchmarks measured across 5 isolated runs and published in `docs/BENCHMARKS.md` with copy-paste reproduction commands.
+- [x] Zero-dependency 1-command Chrome Extension release ZIP packager (`pnpm --filter @archwayai/crm-extension package` writing `apps/extension/dist/archway-crm-clipper-v2.7.0.zip`) verified by behavioral PKZIP and `unzip -t` tests.
+- [x] Workspace package versions, `Cargo.toml`, `Cargo.lock`, `packages/sdk-python`, `apps/extension/manifest.json`, `agent-pack/archway.manifest.json`, and `CHANGELOG.md` (`v2.6.0`, `v2.6.1`, `v2.7.0`) aligned to `2.7.0`.
 - [x] Live PostgreSQL 18 `FORCE RLS` CI E2E (`phase0` through `phase3`, `wave23`, `5a` through `5k`).
 
 ## Public release and announcement gate (held pending operator approval)
 
-- [ ] Complete final operator review of `README.md`, `docs/MIGRATING.md`, and `docs/LAUNCH-KIT.md`.
+- [ ] Complete final operator review of `README.md`, `docs/MIGRATING.md`, `docs/BENCHMARKS.md`, `docs/LAUNCH-KIT.md`, and `CHANGELOG.md`.
 - [ ] Cut annotated release tag with `git tag -a v2.7.0 -m "Archway CRM v2.7.0"`.
 - [ ] Push `v2.7.0` tag to publish multi-arch GHCR images and create the GitHub Release from `CHANGELOG.md`.
 - [ ] Publish Show HN, Product Hunt, and public documentation links.

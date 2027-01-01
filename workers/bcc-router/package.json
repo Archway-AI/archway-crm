@@ -1,6 +1,6 @@
 {
   "name": "@archwayai/crm-bcc-router",
-  "version": "0.8.0",
+  "version": "2.7.0",
   "private": true,
   "type": "module",
   "scripts": {

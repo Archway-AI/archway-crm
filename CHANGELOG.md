@@ -2,9 +2,31 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
-## [Unreleased]
+## [2.7.0] - 2027-01-01
 
-- Open-source day-one polish: added tracked-file local workstation path guard in `scripts/check-invariants.mjs`, pinned SHA-256 checksums for migrations `0025` through `0028` in `sql/frozen-migrations.json`, aligned the local OpenAPI dev server URL to `http://127.0.0.1:4201`, added a 2-minute quickstart and architecture diagram to `README.md`, and aligned documentation counts across `SECURITY.md`, `CHANGELOG.md`, `docs/database.md`, `docs/OSS-RELEASE-CHECKLIST.md`, and `.env.example`.
+### Standalone auth, local PostgreSQL warrants, GTM compatibility, GHCR release images, benchmarks, and unified packaging
+
+- **Standalone email and password login plus local PostgreSQL warrants (`sql/0029_standalone_auth_and_warrants.sql`, `apps/api/src/standalone-auth.ts`, `packages/db/src/standalone-auth.ts`, `packages/mcp/src/local-ledger.ts`).** Added first-run admin account creation at `/sign-in` backed by scrypt password hashes (`crm_local_users`) and AES-256-GCM encrypted `HttpOnly` session cookies (`ARCHWAY_CRM_SESSION_SECRET`), with `/api/crm/[...path]` failing closed unless authenticated. Added `PostgresLocalActionLedger` (`crm_local_warrants`, `war_local_v1.*`) so standalone installs enforce single-use, target-bound approval warrants for `closed_won` moves, quote sends, and destructive pipeline edits with zero external Action Ledger dependency.
+- **Default B2B SaaS seed and self-hosted deploy polish (`packs/b2b-core.crm.json`, `packages/cli/src/index.ts`, `deploy/single-host/up.sh`, `deploy/docker-compose.prod.yml`, `scripts/smoke-standalone.mjs`).** Switched `archway-crm seed` default starter pack to `b2b-core` (companies, people, deals, subscriptions custom object, quotes, and signed buyer portal links), probed PostgreSQL TCP readiness in Docker Compose healthchecks, and hardened `scripts/smoke-standalone.mjs` to prove end-to-end API, MCP, and `/today` workspace readiness.
+- **GTM compatibility, Chrome Clipper packaging, and CSV stage reconciliation (`apps/extension/`, `packages/contracts/src/importers.ts`, `packages/db/src/phase4.ts`, `apps/api/src/routes-gtm-compat.ts`).** Added real MV3 `chrome.scripting.executeScript` DOM extraction for LinkedIn profiles, LinkedIn company pages, Gmail threads, and web pages, plus a zero-dependency 1-command release ZIP packager (`pnpm --filter @archwayai/crm-extension package` outputting `apps/extension/dist/archway-crm-clipper-v2.7.0.zip`). Shipped Cloudflare Turnstile verification on public portals, multi-page Unicode `%PDF-1.4` quote rendering, Apollo prospecting search, Attio CSV import, native Stripe webhook verification, active default pipeline resolution, and CSV deal stage reconciliation against target pipelines.
+- **Security, mail deliverability, operator UI, and SDK hardening (`crates/crm-kernel`, `packages/mail/`, `packages/workers/`, `packages/sdk/`, `apps/app/`).** Hardened Rust/WASM kernel UTF-8 and trap handling, MCP RBAC parity, DB concurrency locks, API auth boundaries, AWS SES SigV4 signing, open and click tracking, RFC 8058 unsubscribe headers, webhook replay checks, and worker loop error recovery. Kept REST retries consistent without replaying MCP calls after server errors, kept ongoing and upcoming meetings visible in `/today`, and added read-only Python SDK quickstart docs.
+- **Multi-arch GHCR images, migration guide, launch kit, and measured benchmarks (`.github/workflows/release-images.yml`, `docs/MIGRATING.md`, `docs/LAUNCH-KIT.md`, `docs/BENCHMARKS.md`, `README.md`).** Added SHA-pinned GitHub Actions publishing `linux/amd64` and `linux/arm64` images to `ghcr.io/archway-ai/crm-{api,worker,app,portals}`, embedded five Retina workspace and buyer portal screenshots, published a 5-minute migration guide from HubSpot, Attio, Folk, and Apollo, and published 5-run PostgreSQL 18.7 `FORCE RLS` and Rust/WASM `crm-kernel` runtime benchmarks.
+- **Workspace version alignment.** Aligned root `package.json`, `Cargo.toml`, `Cargo.lock`, all 15 workspace packages and apps, `packages/sdk-python`, `apps/extension/manifest.json`, `agent-pack/archway.manifest.json`, OpenAPI, Agent Card, MCP server metadata, CLI, and worker version strings to `2.7.0`.
+
+## [2.6.1] - 2026-12-30
+
+### Kaniko container build compatibility
+
+- **Dockerfile healthcheck compatibility (`deploy/Dockerfile.api`, `deploy/Dockerfile.worker`).** Replaced unsupported `--start-interval` with `--interval=5s` so Kaniko container builds succeed cleanly across CI and self-hosted image pipelines.
+
+## [2.6.0] - 2026-12-30
+
+### PostgreSQL 18 contract gates, SHA-256 migration ledger, N+1 batching, behavioral test checks, and OSS release hygiene
+
+- **PostgreSQL 18 migration ledger, privilege manifest, and `public.archway_org_id()` RLS helper (`sql/0024` through `sql/0028`, `packages/db/src/pool.ts`, `scripts/db-privileges.mjs`, `scripts/db-schema.mjs`, `docs/database.md`).** Added advisory-locked SHA-256 migration tracking (`crm_schema_migrations`), pinned frozen migration checksums in `sql/frozen-migrations.json`, hoisted tenant isolation policies onto `(SELECT public.archway_org_id())` for PostgreSQL 18 `InitPlan` evaluation, enforced 100% table comments and zero `sql/schema.sql` drift, and added a live privilege manifest gate (`sql/privileges.json`) plus `runtime-smoke.mjs`.
+- **N+1 loop batching and canonical helpers (`packages/db/`, `packages/contracts/`, `scripts/check-db-loop-queries.mjs`, `scripts/check-canonical-helpers.mjs`, `scripts/check-source-grep-tests.mjs`).** Batched 8 N+1 database loops into bulk `UNNEST` and CTE queries, unified canonical domain, email, and hash helpers, migrated source-grep tests to behavioral suites, and added AST regression checks in CI.
+- **Outreach safety, snapshot concurrency, and meeting brief fixes (`packages/db/`, `packages/workers/`, `apps/api/`).** Preserved contact opt-outs across cohort imports and edits, kept outreach paused across overlapping critical Helpdesk tickets (`sql/0028`), serialized daily pipeline snapshot superseding (`sql/0027`), bound meeting briefs to the target record with retained evidence, and fixed negative mail fixture assertions.
+- **Open-source day-one hygiene (`scripts/check-invariants.mjs`, `apps/api/src/openapi.ts`, `README.md`, `docs/OSS-RELEASE-CHECKLIST.md`).** Added tracked-file local workstation path checks (`[no-local-paths]`), aligned the local OpenAPI dev server URL to `http://127.0.0.1:4201`, added the 2-minute quickstart and architecture diagram to `README.md`, and synchronized table, path, and MCP tool counts across documentation.
 
 ## [2.5.0-rc.1] - 2026-12-25 (OSS Prod Preview)
 

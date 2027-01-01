@@ -1,8 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { crc32, inflateRawSync } from 'node:zlib';
 
 import {
   buildClipperPayload,
@@ -25,7 +28,7 @@ import {
   DEFAULT_BASE_URL,
   describeClipResult,
 } from '../src/api-client.js';
-import { buildExtension, validateDistBundle } from '../scripts/build.mjs';
+import { buildExtension, RUNTIME_FILES, validateDistBundle } from '../scripts/build.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const EXTENSION_ROOT = path.resolve(TEST_DIR, '..');
@@ -897,7 +900,7 @@ describe('dist/manifest.json bundle integrity', () => {
 
     const manifest = validation.manifest;
     assert.equal(manifest.manifest_version, 3);
-    assert.equal(manifest.version, '2.5.0');
+    assert.equal(manifest.version, '2.7.0');
     assert.deepEqual(manifest.permissions, ['activeTab', 'scripting', 'storage', 'sidePanel']);
     assert.deepEqual(manifest.host_permissions, ['https://api.crm.archwayai.com/*']);
     assert.deepEqual(manifest.optional_host_permissions, [
@@ -944,5 +947,84 @@ describe('dist/manifest.json bundle integrity', () => {
     const sidepanelHtml = readFileSync(path.join(DIST_DIR, 'sidepanel.html'), 'utf8');
     assert.doesNotMatch(popupHtml, /(?:src|href)=["'](?:https?:)?\/\/|\bon[a-z]+\s*=/i);
     assert.doesNotMatch(sidepanelHtml, /(?:src|href)=["'](?:https?:)?\/\/|\bon[a-z]+\s*=/i);
+  });
+
+  it('packages a standards-compliant release ZIP archive with valid PK headers and all runtime files', () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'archway-ext-zip-'));
+    try {
+      execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: EXTENSION_ROOT, stdio: 'pipe' });
+      execFileSync(process.execPath, ['scripts/package-zip.mjs'], { cwd: EXTENSION_ROOT, stdio: 'pipe' });
+
+      const defaultZipPath = path.join(DIST_DIR, 'archway-crm-clipper-v2.7.0.zip');
+      assert.equal(existsSync(defaultZipPath), true, 'Expected release ZIP in apps/extension/dist/');
+
+      const tmpZipPath = path.join(tmpDir, 'archway-crm-clipper-v2.7.0.zip');
+      execFileSync(process.execPath, ['scripts/package-zip.mjs', '--out', tmpZipPath], {
+        cwd: EXTENSION_ROOT,
+        stdio: 'pipe',
+      });
+
+      const zip = readFileSync(tmpZipPath);
+      assert.equal(statSync(defaultZipPath).size, zip.length, 'Default dist ZIP must match deterministic size');
+      assert.equal(zip.readUInt32LE(0), 0x04034b50, 'ZIP must start with PK local file header signature');
+
+      let eocdOffset = -1;
+      for (let i = zip.length - 22; i >= Math.max(0, zip.length - 65_557); i -= 1) {
+        if (zip.readUInt32LE(i) === 0x06054b50) {
+          eocdOffset = i;
+          break;
+        }
+      }
+      assert.ok(eocdOffset >= 0, 'ZIP must contain an End of Central Directory record');
+
+      const totalEntries = zip.readUInt16LE(eocdOffset + 10);
+      const cdSize = zip.readUInt32LE(eocdOffset + 12);
+      const cdOffset = zip.readUInt32LE(eocdOffset + 16);
+      assert.equal(totalEntries, RUNTIME_FILES.length);
+      assert.equal(cdOffset + cdSize, eocdOffset);
+
+      const extracted = new Map();
+      let cursor = cdOffset;
+      for (let i = 0; i < totalEntries; i += 1) {
+        assert.equal(zip.readUInt32LE(cursor), 0x02014b50, 'Central directory entry must have PK0102 signature');
+        const method = zip.readUInt16LE(cursor + 10);
+        const expectedCrc = zip.readUInt32LE(cursor + 16);
+        const compressedSize = zip.readUInt32LE(cursor + 20);
+        const uncompressedSize = zip.readUInt32LE(cursor + 24);
+        const nameLen = zip.readUInt16LE(cursor + 28);
+        const extraLen = zip.readUInt16LE(cursor + 30);
+        const commentLen = zip.readUInt16LE(cursor + 32);
+        const localOffset = zip.readUInt32LE(cursor + 42);
+        const entryName = zip.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8');
+        cursor += 46 + nameLen + extraLen + commentLen;
+
+        assert.equal(zip.readUInt32LE(localOffset), 0x04034b50, `Local header missing for ${entryName}`);
+        const localNameLen = zip.readUInt16LE(localOffset + 26);
+        const localExtraLen = zip.readUInt16LE(localOffset + 28);
+        const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+        const payload = zip.subarray(dataStart, dataStart + compressedSize);
+        const content = method === 0 ? payload : method === 8 ? inflateRawSync(payload) : null;
+        assert.ok(content !== null, `Unsupported compression method ${method} for ${entryName}`);
+        assert.equal(content.length, uncompressedSize, `Uncompressed length mismatch for ${entryName}`);
+        assert.equal(crc32(content) >>> 0, expectedCrc, `CRC-32 mismatch for ${entryName}`);
+        extracted.set(entryName, content);
+      }
+
+      assert.deepEqual([...extracted.keys()], [...RUNTIME_FILES]);
+
+      const zippedManifest = JSON.parse(extracted.get('manifest.json').toString('utf8'));
+      assert.equal(zippedManifest.manifest_version, 3);
+      assert.equal(zippedManifest.version, '2.7.0');
+      assert.equal(extracted.has('package.json'), false);
+      assert.equal(extracted.has('archway-crm-clipper-v2.7.0.zip'), false);
+
+      for (const size of ['16', '32', '48', '128']) {
+        const iconBuf = extracted.get(`icons/icon-${size}.png`);
+        assert.ok(iconBuf, `Missing icon-${size}.png inside ZIP`);
+        assert.deepEqual([...iconBuf.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

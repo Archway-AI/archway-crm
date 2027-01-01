@@ -379,7 +379,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     );
     assert.equal(cardRes.status, 200);
     const cardJson = await cardRes.json();
-    assert.equal(cardJson.version, '2.5.0');
+    assert.equal(cardJson.version, '2.7.0');
     assert.equal(cardJson.capabilities.mcp_tools, 94);
     assert.equal(cardJson.endpoints.mcp, 'https://api.crm.archwayai.com/v1/mcp');
     assert.equal(cardJson.authentication.schemes[0].mint_ui, 'http://127.0.0.1:3020/governance');
@@ -413,7 +413,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     const openapiRes = await app.fetch(new Request('http://local/v1/openapi.json'));
     assert.equal(openapiRes.status, 200);
     const openapiJson = await openapiRes.json();
-    assert.equal(openapiJson.info.version, '2.5.0');
+    assert.equal(openapiJson.info.version, '2.7.0');
     assert.ok(
       openapiJson.servers.some((entry) => entry.url === 'http://127.0.0.1:4201'),
       'OpenAPI servers should advertise the local standalone API port 4201',
