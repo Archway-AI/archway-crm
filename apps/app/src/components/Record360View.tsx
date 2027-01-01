@@ -544,7 +544,15 @@ export function Record360View({
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(submission),
       });
-      const json = (await res.json()) as { ok?: boolean; providerMessageId?: string; activity?: Record<string, unknown>; provider?: string; error?: { message?: string } };
+      const json = (await res.json()) as {
+        ok?: boolean;
+        providerMessageId?: string;
+        activity?: Record<string, unknown>;
+        provider?: string;
+        simulated?: boolean;
+        delivery_status?: string;
+        error?: { message?: string };
+      };
       const failure = emailFailure(res, json);
       if (failure) {
         if (failure === unconfirmedEmail) setRetainedEmail(submission);
@@ -552,9 +560,22 @@ export function Record360View({
         return;
       }
       if (json.activity) setActivities((prev) => [json.activity!, ...prev]);
-      setEmailNotice(initialContext.source === 'preview' || json.provider === 'sandbox'
-        ? 'Sample email. No message sent.'
-        : json.activity ? 'Email submitted and logged.' : 'Email submitted. Logging was not confirmed.');
+      const isSimulated =
+        initialContext.source === 'preview' ||
+        json.simulated === true ||
+        json.delivery_status === 'simulated' ||
+        json.provider === 'sandbox' ||
+        json.provider === 'shadow_sink' ||
+        json.provider === 'shadow';
+      setEmailNotice(
+        isSimulated
+          ? json.provider === 'shadow_sink' || json.provider === 'shadow'
+            ? 'Simulated only - no external email was sent.'
+            : 'Sample email. No message sent.'
+          : json.activity
+            ? 'Email submitted and logged.'
+            : 'Email submitted. Logging was not confirmed.',
+      );
       setEmailSubject('');
       setEmailBody('');
       setEmailTemplate('');

@@ -361,4 +361,43 @@ describe('@archwayai/crm-mail shadow safety fence', () => {
     assert.equal(sink.requests[2].headers['x-archway-shadow-target'], 'https://hooks.customer.example/crm');
     assert.equal(JSON.stringify(sink.requests[2]).includes('api_key=secret'), false);
   });
+
+  it('rejects CRLF/NUL header injection in wrapShadowRepMailboxAdapter with parity to live adapters', async () => {
+    const sink = await startEphemeralSink();
+    closers.push(sink.close);
+
+    const wrappedGmail = wrapShadowRepMailboxAdapter(
+      new GmailWorkspaceAdapter({
+        fetch: async () => {
+          throw new Error('live Gmail send must never fire');
+        },
+      }),
+      { enabled: true, sinkUrl: sink.url },
+      { topic: 'mailbox_send' },
+    );
+
+    const baseInput = {
+      fromEmail: 'rep@archwayai.com',
+      toEmail: 'buyer@customer.example',
+      subject: 'Follow up',
+      text: 'Checking in.',
+      idempotencyKey: 'l1_shadow_crlf',
+    };
+
+    for (const poisoned of ['\r\nBcc: attacker@evil.test', '<a@b>\r\n', '<a@b>\0']) {
+      await assert.rejects(
+        () => wrappedGmail.send({ ...baseInput, inReplyTo: poisoned }),
+        (err) => err instanceof MailPolicyError && err.code === 'CRLF_INJECTION',
+      );
+      await assert.rejects(
+        () => wrappedGmail.send({ ...baseInput, references: ['<ok@customer.example>', poisoned] }),
+        (err) => err instanceof MailPolicyError && err.code === 'CRLF_INJECTION',
+      );
+      await assert.rejects(
+        () => wrappedGmail.send({ ...baseInput, threadId: poisoned }),
+        (err) => err instanceof MailPolicyError && err.code === 'CRLF_INJECTION',
+      );
+    }
+    assert.equal(sink.requests.length, 0);
+  });
 });

@@ -1236,6 +1236,11 @@ export class ImapSmtpMailboxAdapter implements RepMailboxAdapter {
   }
 
   async send(input: RepOutboundEmailInput): Promise<RepOutboundResult> {
+    const references = input.references?.length
+      ? input.references
+      : input.inReplyTo
+        ? [input.inReplyTo]
+        : undefined;
     const out = await this.smtp.send({
       from: input.fromEmail,
       to: [input.toEmail],
@@ -1244,12 +1249,13 @@ export class ImapSmtpMailboxAdapter implements RepMailboxAdapter {
       ...(input.html ? { html: input.html } : {}),
       ...(input.headers ? { headers: input.headers } : {}),
       idempotencyKey: input.idempotencyKey,
-      ...(input.inReplyTo ? { inReplyTo: input.inReplyTo, references: [input.inReplyTo] } : {}),
+      ...(input.inReplyTo ? { inReplyTo: input.inReplyTo } : {}),
+      ...(references ? { references } : {}),
     });
     return {
       provider: 'imap_smtp',
       externalMessageId: out.messageId.replace(/^<|>$/g, ''),
-      threadId: input.inReplyTo ? input.inReplyTo.replace(/^<|>$/g, '') : null,
+      threadId: input.threadId?.trim() || (input.inReplyTo ? input.inReplyTo.replace(/^<|>$/g, '') : null),
     };
   }
 }

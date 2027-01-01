@@ -174,6 +174,7 @@ import {
 } from '@archwayai/crm-kernel-wasm';
 import {
   applyPrivacyTier,
+  assertSafeHeaderValue,
   assessMailboxSyncHealth,
   buildSignedBccAddress,
   buildSignedRecordReplyTo,
@@ -294,6 +295,7 @@ import { handleCommercePaymentWebhook, registerGtmCompatRoutes } from './routes-
 import { registerCsvExportRoutes } from './routes-export.js';
 import { registerOpsHealthRoutes } from './routes-ops-health.js';
 import { registerMailWebhookRoutes } from './mail-webhooks.js';
+import { classifyMailDeliveryResult, type ClassifiedMailDelivery } from './delivery-status.js';
 import {
   assertMergeAllowed,
   assertRecordWritableAndValidate,
@@ -578,7 +580,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
   ).trim();
   const portalsBaseUrl = (cfg.portalsBaseUrl ?? 'https://portals.crm.archwayai.com').replace(/\/+$/, '');
   const publicBaseUrl = (cfg.publicBaseUrl ?? 'https://api.crm.archwayai.com').replace(/\/+$/, '');
-  const appBaseUrl = (cfg.appBaseUrl ?? 'https://crm.archwayai.com').replace(/\/+$/, '');
+  const appBaseUrl = (
+    cfg.appBaseUrl?.trim() ||
+    process.env.CRM_APP_URL?.trim() ||
+    process.env.CRM_APP_PUBLIC_URL?.trim() ||
+    'https://crm.archwayai.com'
+  ).replace(/\/+$/, '');
   const standaloneAuthRepo =
     cfg.repo.pool && standaloneAuthSecret ? new CrmStandaloneAuthRepository(cfg.repo.pool) : null;
   const localLedger =
@@ -2187,7 +2194,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     };
   };
 
-  const appPublicUrlForMcp = (process.env.CRM_APP_PUBLIC_URL ?? 'https://crm.archwayai.com').replace(/\/+$/, '');
+  const appPublicUrlForMcp = appBaseUrl;
   Object.assign(mcpRuntime, {
     askV2: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['askV2']>>[1]) => {
       const startedAt = performance.now();
@@ -3281,7 +3288,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       paths?: Record<string, Record<string, { summary?: string; tags?: string[] }>>;
     };
     const openapi = JSON.stringify(specObj);
-    const card = JSON.stringify(buildAgentCard(origin));
+    const card = JSON.stringify(buildAgentCard(origin, cfg.appBaseUrl));
     const llms = buildLlmsTxt(origin);
     const llmsFull = buildLlmsFullTxt(origin, CRM_MCP_TOOLS, specObj.paths ?? {});
     const tag = (body: string) => `"${createHash('sha256').update(body).digest('hex').slice(0, 16)}"`;
@@ -3347,7 +3354,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/llms-full.txt', (c) =>
     sendCachedDiscovery(c.req.url, c.req.raw.headers, 'llmsFull', 'text/markdown; charset=utf-8'),
   );
-  const docsHtml = renderOpenApiDocsHtml('/v1/openapi.json');
+  const docsHtml = renderOpenApiDocsHtml('/v1/openapi.json', cfg.appBaseUrl);
   const sendDocsHtml = () =>
     new Response(docsHtml, {
       status: 200,
@@ -5454,35 +5461,67 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json(out);
   });
 
-  app.post('/v1/mailboxes/:id/send', async (c) => {
-    const actor = c.get('actor');
-    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot send mail');
-    const mailboxId = c.req.param('id');
-    const parsed = sendMailboxEmailRequestSchema.parse(await c.req.json());
-    const state = await phase2.getRecipientConsentAndDailyCount(actor, mailboxId, parsed.to_email);
+  const executeMailboxSendForActor = async (
+    actor: ActorContext,
+    mailboxId: string,
+    opts: {
+      toEmail: string;
+      subject: string;
+      text: string;
+      threadId?: string;
+      inReplyTo?: string;
+      references?: string[];
+      idempotencyKey: string;
+      explicitAccessToken?: string;
+      persistPendingClaim?: boolean;
+    },
+  ) => {
+    const state = await phase2.getRecipientConsentAndDailyCount(actor, mailboxId, opts.toEmail);
     const mailbox = state.mailbox;
+    const rawProvider = String(mailbox.provider ?? '');
+    const provider = normalizeRepMailboxProvider(rawProvider);
+    const mailboxStatus = String(mailbox.status ?? 'active');
+
+    if (mailboxStatus === 'revoked' || mailboxStatus === 'error') {
+      throw mailboxCredentialsUnavailableError(
+        'sending',
+        rawProvider || provider,
+        mailboxId,
+        `Mailbox status is '${mailboxStatus}'`,
+      );
+    }
 
     enforceRepSendPolicy({
       dailySentCount: state.dailySentCount,
       dailySendCap: Number(mailbox.daily_send_cap ?? 100),
       recipientConsentState: state.recipientConsentState,
-      mailboxStatus: String(mailbox.status ?? 'active'),
+      mailboxStatus,
     });
-
-    const rawProvider = String(mailbox.provider ?? '');
-    const provider = normalizeRepMailboxProvider(rawProvider);
-    const idempotencyKey =
-      parsed.idempotency_key ??
-      c.req.header('idempotency-key')?.trim() ??
-      `l1_${mailboxId.slice(0, 8)}_${Date.now()}_${randomUUID().slice(0, 8)}`;
 
     if (provider === 'bcc') {
       throw new MailPolicyError('BCC_CAPTURE_ONLY', 'BCC mailboxes are capture-only and cannot send outbound email');
     }
 
-    if (/[\r\n\0]/.test(parsed.subject) || /[\r\n\0]/.test(parsed.to_email)) {
-      throw new MailPolicyError('CRLF_INJECTION', 'subject and recipient email must not contain CR, LF or NUL characters');
-    }
+    const senderEmail = String(mailbox.email_address);
+    assertSafeHeaderValue(opts.subject, 'Subject');
+    assertSafeHeaderValue(opts.toEmail, 'To');
+    const safeThreadId =
+      opts.threadId !== undefined ? assertSafeHeaderValue(opts.threadId, 'Thread-Id').trim() || undefined : undefined;
+    const safeInReplyTo =
+      opts.inReplyTo !== undefined ? assertSafeHeaderValue(opts.inReplyTo, 'In-Reply-To').trim() || undefined : undefined;
+    const safeReferences = opts.references?.length
+      ? opts.references.map((ref) => assertSafeHeaderValue(ref, 'References').trim()).filter(Boolean)
+      : undefined;
+    const outboundInput = {
+      fromEmail: senderEmail,
+      toEmail: opts.toEmail,
+      subject: opts.subject,
+      text: opts.text,
+      ...(safeThreadId ? { threadId: safeThreadId } : {}),
+      ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
+      ...(safeReferences?.length ? { references: safeReferences } : {}),
+      idempotencyKey: opts.idempotencyKey,
+    };
 
     // Validate credentials and resolve transport BEFORE persisting the pre-send uncertain claim,
     // so disconnected mailboxes fail closed with 503 and 0 sync events.
@@ -5504,7 +5543,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         }
       } else if (provider === 'gmail' || provider === 'm365') {
         resolvedOAuthToken =
-          c.req.header('x-connect-access-token')?.trim() ||
+          opts.explicitAccessToken?.trim() ||
           (mailbox.connect_binding_ref
             ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
             : undefined);
@@ -5539,29 +5578,28 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     const tier = String(mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
     const attemptedAt = new Date().toISOString();
-    const pendingClaim = await phase2.beginOutboundMailboxSend(actor, {
-      mailboxId,
-      idempotencyKey,
-      toEmail: parsed.to_email,
-      provider,
-      privacyTier: tier,
-      occurredAt: attemptedAt,
-    });
+    const pendingClaim = opts.persistPendingClaim
+      ? await phase2.beginOutboundMailboxSend(actor, {
+          mailboxId,
+          idempotencyKey: opts.idempotencyKey,
+          toEmail: opts.toEmail,
+          provider,
+          privacyTier: tier,
+          occurredAt: attemptedAt,
+        })
+      : null;
 
     let externalMessageId: string;
+    let resolvedThreadId: string | null = safeThreadId ?? null;
     let deliveryStatus: MailboxDeliveryStatus;
+    let simulatedFlag = false;
 
     try {
       if (shadow?.enabled) {
         if (mailboxAdapters[provider]) {
-          const sent = await mailboxAdapters[provider]!.send({
-            fromEmail: String(mailbox.email_address),
-            toEmail: parsed.to_email,
-            subject: parsed.subject,
-            text: parsed.text,
-            idempotencyKey,
-          });
+          const sent = await mailboxAdapters[provider]!.send(outboundInput);
           externalMessageId = sent.externalMessageId;
+          resolvedThreadId = sent.threadId ?? resolvedThreadId;
         } else {
           const sunk = await dispatchCrmShadowWebhook(
             shadow,
@@ -5569,13 +5607,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
             {
               mailboxId,
               provider,
-              fromEmail: String(mailbox.email_address),
-              toEmail: parsed.to_email,
-              subject: parsed.subject,
-              text: parsed.text,
-              idempotencyKey,
+              fromEmail: senderEmail,
+              toEmail: opts.toEmail,
+              subject: opts.subject,
+              text: opts.text,
+              threadId: safeThreadId ?? null,
+              inReplyTo: safeInReplyTo ?? null,
+              ...(safeReferences?.length ? { references: safeReferences } : {}),
+              idempotencyKey: opts.idempotencyKey,
             },
-            { idempotencyKey, fetch: cfg.shadowFetch },
+            { idempotencyKey: opts.idempotencyKey, fetch: cfg.shadowFetch },
           );
           if (!sunk.ok) {
             throw new CrmDomainError(502, 'MAILBOX_DELIVERY_FAILED', sunk.error ?? 'CRM shadow mailbox send failed');
@@ -5583,52 +5624,35 @@ export function createCrmApp(cfg: CrmApiConfig) {
           externalMessageId = sunk.receiptId;
         }
         deliveryStatus = 'simulated';
+        simulatedFlag = true;
       } else if (provider === 'imap_smtp') {
         if (customImapAdapter && mailboxAdapters.imap_smtp) {
-          const sent = await mailboxAdapters.imap_smtp.send({
-            fromEmail: String(mailbox.email_address),
-            toEmail: parsed.to_email,
-            subject: parsed.subject,
-            text: parsed.text,
-            idempotencyKey,
-          });
+          const sent = await mailboxAdapters.imap_smtp.send(outboundInput);
           externalMessageId = sent.externalMessageId;
-          deliveryStatus =
-            (customImapAdapter as { simulated?: boolean }).simulated === true ? 'simulated' : 'provider_accepted';
+          resolvedThreadId = sent.threadId ?? resolvedThreadId;
+          simulatedFlag = (customImapAdapter as { simulated?: boolean }).simulated === true;
+          deliveryStatus = simulatedFlag ? 'simulated' : 'provider_accepted';
         } else {
           const sent = await sendViaSealedImapSmtp(
             { vault: oauthVault, vaultMasterKey: cfg.vaultMasterKey },
             {
               orgId: actor.orgId,
               bindingRef: String(mailbox.connect_binding_ref),
-              message: {
-                fromEmail: String(mailbox.email_address),
-                toEmail: parsed.to_email,
-                subject: parsed.subject,
-                text: parsed.text,
-                idempotencyKey,
-              },
+              message: outboundInput,
             },
           );
           externalMessageId = sent.externalMessageId;
+          resolvedThreadId = sent.threadId ?? resolvedThreadId;
           deliveryStatus = 'provider_accepted';
         }
       } else {
-        const sent = await resolvedOAuthAdapter!.send(
-          {
-            fromEmail: String(mailbox.email_address),
-            toEmail: parsed.to_email,
-            subject: parsed.subject,
-            text: parsed.text,
-            idempotencyKey,
-          },
-          { accessToken: resolvedOAuthToken },
-        );
+        const sent = await resolvedOAuthAdapter!.send(outboundInput, { accessToken: resolvedOAuthToken });
         externalMessageId = sent.externalMessageId;
-        deliveryStatus =
-          hasCustomOAuthAdapter && (cfg.mailboxAdapters?.[provider] as { simulated?: boolean } | undefined)?.simulated === true
-            ? 'simulated'
-            : 'provider_accepted';
+        resolvedThreadId = sent.threadId ?? resolvedThreadId;
+        simulatedFlag =
+          hasCustomOAuthAdapter &&
+          (cfg.mailboxAdapters?.[provider] as { simulated?: boolean } | undefined)?.simulated === true;
+        deliveryStatus = simulatedFlag ? 'simulated' : 'provider_accepted';
       }
     } catch (err) {
       if (
@@ -5637,45 +5661,51 @@ export function createCrmApp(cfg: CrmApiConfig) {
           err.code === 'IMAP_CREDENTIALS_UNSEAL_FAILED' ||
           err.code === 'MISSING_CONNECT_TOKEN')
       ) {
+        if (pendingClaim) {
+          await phase2
+            .cancelPendingOutboundMailboxSend(actor, {
+              mailboxId,
+              pendingEventId: pendingClaim.pendingEventId,
+              pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
+            })
+            .catch(() => {});
+        }
+        throw mailboxCredentialsUnavailableError('sending', rawProvider || provider, mailboxId, err.message);
+      }
+      if (pendingClaim) {
         await phase2
-          .cancelPendingOutboundMailboxSend(actor, {
+          .recordUncertainOutboundMailboxSend(actor, {
             mailboxId,
             pendingEventId: pendingClaim.pendingEventId,
             pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
+            idempotencyKey: opts.idempotencyKey,
+            provider,
+            externalMessageId: null,
+            deliveryStatus: null,
+            toEmail: opts.toEmail,
+            errorMessage: err instanceof Error ? err.message : String(err),
           })
           .catch(() => {});
-        throw mailboxCredentialsUnavailableError('sending', rawProvider || provider, mailboxId, err.message);
       }
-      await phase2
-        .recordUncertainOutboundMailboxSend(actor, {
-          mailboxId,
-          pendingEventId: pendingClaim.pendingEventId,
-          pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
-          idempotencyKey,
-          provider,
-          externalMessageId: null,
-          deliveryStatus: null,
-          toEmail: parsed.to_email,
-          errorMessage: err instanceof Error ? err.message : String(err),
-        })
-        .catch(() => {});
       throw err;
     }
 
     if (!externalMessageId || !externalMessageId.trim()) {
-      await phase2
-        .recordUncertainOutboundMailboxSend(actor, {
-          mailboxId,
-          pendingEventId: pendingClaim.pendingEventId,
-          pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
-          idempotencyKey,
-          provider,
-          externalMessageId: null,
-          deliveryStatus,
-          toEmail: parsed.to_email,
-          errorMessage: 'Mail provider did not return a confirmed message identifier.',
-        })
-        .catch(() => {});
+      if (pendingClaim) {
+        await phase2
+          .recordUncertainOutboundMailboxSend(actor, {
+            mailboxId,
+            pendingEventId: pendingClaim.pendingEventId,
+            pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
+            idempotencyKey: opts.idempotencyKey,
+            provider,
+            externalMessageId: null,
+            deliveryStatus,
+            toEmail: opts.toEmail,
+            errorMessage: 'Mail provider did not return a confirmed message identifier.',
+          })
+          .catch(() => {});
+      }
       throw new CrmDomainError(
         502,
         'MAILBOX_DELIVERY_UNCONFIRMED',
@@ -5683,38 +5713,82 @@ export function createCrmApp(cfg: CrmApiConfig) {
       );
     }
 
+    const classified = classifyMailDeliveryResult({
+      provider,
+      simulated: simulatedFlag,
+      shadow: shadow?.enabled,
+      delivery_status: deliveryStatus,
+      messageId: externalMessageId,
+    });
+
+    return {
+      state,
+      mailbox,
+      provider,
+      senderEmail,
+      tier,
+      externalMessageId,
+      threadId: resolvedThreadId,
+      pendingClaim,
+      classified,
+    };
+  };
+
+  app.post('/v1/mailboxes/:id/send', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot send mail');
+    const mailboxId = c.req.param('id');
+    const parsed = sendMailboxEmailRequestSchema.parse(await c.req.json());
+    const idempotencyKey =
+      parsed.idempotency_key ??
+      c.req.header('idempotency-key')?.trim() ??
+      `l1_${mailboxId.slice(0, 8)}_${Date.now()}_${randomUUID().slice(0, 8)}`;
+
+    const sent = await executeMailboxSendForActor(actor, mailboxId, {
+      toEmail: parsed.to_email,
+      subject: parsed.subject,
+      text: parsed.text,
+      threadId: parsed.thread_id,
+      inReplyTo: parsed.in_reply_to_message_id,
+      references: parsed.references,
+      idempotencyKey,
+      explicitAccessToken: c.req.header('x-connect-access-token') ?? undefined,
+      persistPendingClaim: true,
+    });
+
     const redacted = applyPrivacyTier(
       {
-        externalMessageId,
+        externalMessageId: sent.externalMessageId,
+        threadId: sent.threadId,
         direction: 'outbound',
-        fromEmail: String(mailbox.email_address),
+        fromEmail: sent.senderEmail,
         toEmails: [parsed.to_email],
         subject: parsed.subject,
         bodyText: parsed.text,
         occurredAt: new Date().toISOString(),
       },
-      tier,
+      sent.tier,
     );
     try {
       await phase2.finalizeOutboundMailboxSend(actor, {
         mailboxId,
-        pendingEventId: pendingClaim.pendingEventId,
-        pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
+        pendingEventId: sent.pendingClaim!.pendingEventId,
+        pendingExternalMessageId: sent.pendingClaim!.pendingExternalMessageId,
         idempotencyKey,
-        provider,
-        deliveryStatus,
+        provider: sent.provider,
+        deliveryStatus: sent.classified.delivery_status,
         message: redacted,
       });
     } catch (persistErr) {
       await phase2
         .recordUncertainOutboundMailboxSend(actor, {
           mailboxId,
-          pendingEventId: pendingClaim.pendingEventId,
-          pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
+          pendingEventId: sent.pendingClaim!.pendingEventId,
+          pendingExternalMessageId: sent.pendingClaim!.pendingExternalMessageId,
           idempotencyKey,
-          provider,
-          externalMessageId,
-          deliveryStatus,
+          provider: sent.provider,
+          externalMessageId: sent.externalMessageId,
+          deliveryStatus: sent.classified.delivery_status,
           toEmail: parsed.to_email,
           errorMessage: persistErr instanceof Error ? persistErr.message : String(persistErr),
         })
@@ -5725,23 +5799,27 @@ export function createCrmApp(cfg: CrmApiConfig) {
         'Mail provider accepted the message, but CRM could not finalize the outbound sync record. Reconcile before retrying.',
         {
           mailbox_id: mailboxId,
-          provider,
-          external_message_id: externalMessageId,
-          delivery_status: deliveryStatus,
+          provider: sent.provider,
+          external_message_id: sent.externalMessageId,
+          delivery_status: sent.classified.delivery_status,
           idempotency_key: idempotencyKey,
-          pending_event_id: pendingClaim.pendingEventId,
+          pending_event_id: sent.pendingClaim!.pendingEventId,
           reconciliation_required: true,
         },
       );
     }
     return c.json({
       ok: true,
-      provider,
-      delivery_status: deliveryStatus,
-      simulated: deliveryStatus === 'simulated',
-      external_message_id: externalMessageId,
-      daily_sent_count: state.dailySentCount + 1,
-      daily_send_cap: Number(mailbox.daily_send_cap ?? 100),
+      provider: sent.provider,
+      transport_provider: sent.provider,
+      sender_email: sent.senderEmail,
+      mailbox_id: mailboxId,
+      thread_id: sent.threadId,
+      delivery_status: sent.classified.delivery_status,
+      simulated: sent.classified.simulated,
+      external_message_id: sent.externalMessageId,
+      daily_sent_count: sent.state.dailySentCount + 1,
+      daily_send_cap: Number(sent.mailbox.daily_send_cap ?? 100),
     });
   });
 
@@ -10327,6 +10405,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     });
 
     let mailResult: { provider: string; messageId: string } | null = null;
+    let mailClassification: ClassifiedMailDelivery | null = null;
     if (approval.kind === 'reply') {
       const replyTo = buildSignedRecordReplyTo(
         actor.orgId,
@@ -10349,6 +10428,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
         });
         if (!sent.messageId?.trim()) throw new Error('Missing delivery acknowledgement');
         mailResult = { provider: sent.provider, messageId: sent.messageId };
+        mailClassification = classifyMailDeliveryResult({
+          provider: sent.provider,
+          messageId: sent.messageId,
+          shadow: shadow?.enabled,
+        });
       } catch (err) {
         const blocked = err instanceof MailPolicyError;
         await completeLedger(blocked ? 'failed' : 'unknown');
@@ -10362,18 +10446,41 @@ export function createCrmApp(cfg: CrmApiConfig) {
       status: 'executed',
       ledgerActionId,
       ledgerReceiptId,
-      activitySummary: mailResult && approval.kind === 'reply'
-        ? `Approved & sent Reply Agent response (${String(proposal.intent)}) to ${approval.recipient} via ${mailResult.provider}`
-        : `Approved & executed Reply Agent proposal (${String(proposal.intent)}): ${String(proposal.headline)}`,
+      activitySummary:
+        mailResult && mailClassification && approval.kind === 'reply'
+          ? mailClassification.simulated
+            ? `Approved (simulated) Reply Agent response (${String(proposal.intent)}) to ${approval.recipient} via ${mailResult.provider}`
+            : `Approved & sent Reply Agent response (${String(proposal.intent)}) to ${approval.recipient} via ${mailResult.provider}`
+          : `Approved & executed Reply Agent proposal (${String(proposal.intent)}): ${String(proposal.headline)}`,
     });
+
+    const decidedAt = new Date().toISOString();
+    if (mailResult && mailClassification && approval.kind === 'reply') {
+      await events.emit(actor.orgId, mailClassification.event_name, {
+        proposal_id: proposalId,
+        object_slug: String(proposal.object_slug ?? 'deal'),
+        record_id: String(proposal.record_id ?? ''),
+        to_email: approval.recipient,
+        sender_email: cfg.mailFrom,
+        subject: approval.subject,
+        provider: mailResult.provider,
+        transport_provider: mailResult.provider,
+        provider_message_id: mailResult.messageId,
+        simulated: mailClassification.simulated,
+        delivery_status: mailClassification.delivery_status,
+        occurred_at: decidedAt,
+      });
+    }
 
     await events.emit(actor.orgId, 'crm_agent_proposal_executed', {
       proposal_id: proposalId,
       intent: String(proposal.intent),
       kind: String(proposal.kind),
       provider: mailResult?.provider ?? null,
+      simulated: mailClassification?.simulated ?? false,
+      delivery_status: mailClassification?.delivery_status ?? null,
       ledger_receipt_id: ledgerReceiptId,
-      occurred_at: new Date().toISOString(),
+      occurred_at: decidedAt,
     });
 
     return c.json({
@@ -10382,6 +10489,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       proposal: updated,
       provider: mailResult?.provider ?? null,
       providerMessageId: mailResult?.messageId ?? null,
+      simulated: mailClassification?.simulated ?? false,
+      delivery_status: mailClassification?.delivery_status ?? null,
       ledgerActionId,
       ledgerReceiptId,
     });
@@ -10728,66 +10837,158 @@ export function createCrmApp(cfg: CrmApiConfig) {
     // Validate target record exists under FORCE RLS before any external mail send
     await cfg.repo.getRecord(actor, slug, recordId);
 
-    // Fail closed if recipient has withdrawn consent in this org
-    const resolved = await wave6.resolveContactAndOpenDealByEmail(actor, parsed.to_email);
-    if (resolved.person && String(resolved.person.consent_state) === 'withdrawn') {
-      throw new MailPolicyError(
-        'CONSENT_WITHDRAWN',
-        `Cannot send email to ${parsed.to_email}: recipient withdrew consent`,
-      );
-    }
-
-    const replyTo = buildSignedRecordReplyTo(
-      actor.orgId,
-      slug,
-      recordId,
-      cfg.replyToDomain,
-      cfg.replySigningSecret,
-    );
     const stableKey =
       c.req.header('idempotency-key')?.trim() ||
       `compose_${createHash('sha256')
-        .update(`${actor.orgId}:${recordId}:${parsed.to_email.toLowerCase()}:${parsed.subject}:${parsed.text}`)
+        .update(
+          `${actor.orgId}:${recordId}:${parsed.mailbox_id ?? ''}:${parsed.thread_id ?? ''}:${parsed.to_email.toLowerCase()}:${parsed.subject}:${parsed.text}`,
+        )
         .digest('hex')
         .slice(0, 32)}`;
-    const sent = await mailTransport.send({
-      to: [parsed.to_email],
-      from: cfg.mailFrom,
-      replyTo,
-      subject: parsed.subject,
-      text: parsed.text,
-      category: 'quote_proposal',
-      idempotencyKey: stableKey,
-      orgId: actor.orgId,
-      tags: { org_id: actor.orgId, object_slug: slug, record_id: recordId },
-    });
+
+    let transportProvider: string;
+    let providerMessageId: string;
+    let senderEmail: string;
+    let mailboxId: string | null = parsed.mailbox_id ?? null;
+    let resolvedThreadId: string | null = parsed.thread_id?.trim() || null;
+    let replyTo: string | null = null;
+    let classified: ClassifiedMailDelivery;
+    let mailboxSendMeta: { personId: string | null; privacyTier: string } | null = null;
+
+    if (parsed.mailbox_id) {
+      const sent = await executeMailboxSendForActor(actor, parsed.mailbox_id, {
+        toEmail: parsed.to_email,
+        subject: parsed.subject,
+        text: parsed.text,
+        threadId: parsed.thread_id,
+        inReplyTo: parsed.in_reply_to_message_id,
+        references: parsed.references,
+        idempotencyKey: stableKey,
+        explicitAccessToken: c.req.header('x-connect-access-token') ?? undefined,
+      });
+      transportProvider = sent.provider;
+      providerMessageId = sent.externalMessageId;
+      senderEmail = sent.senderEmail;
+      resolvedThreadId = sent.threadId;
+      classified = sent.classified;
+      mailboxSendMeta = {
+        personId: sent.state.personId,
+        privacyTier: String(sent.mailbox.privacy_tier ?? 'metadata_only'),
+      };
+    } else {
+      // Fail closed if recipient has withdrawn consent in this org
+      const resolved = await wave6.resolveContactAndOpenDealByEmail(actor, parsed.to_email);
+      if (resolved.person && String(resolved.person.consent_state) === 'withdrawn') {
+        throw new MailPolicyError(
+          'CONSENT_WITHDRAWN',
+          `Cannot send email to ${parsed.to_email}: recipient withdrew consent`,
+        );
+      }
+
+      replyTo = buildSignedRecordReplyTo(
+        actor.orgId,
+        slug,
+        recordId,
+        cfg.replyToDomain,
+        cfg.replySigningSecret,
+      );
+      const sent = await mailTransport.send({
+        to: [parsed.to_email],
+        from: cfg.mailFrom,
+        replyTo,
+        subject: parsed.subject,
+        text: parsed.text,
+        category: 'quote_proposal',
+        idempotencyKey: stableKey,
+        orgId: actor.orgId,
+        tags: { org_id: actor.orgId, object_slug: slug, record_id: recordId },
+      });
+      transportProvider = sent.provider;
+      providerMessageId = sent.messageId;
+      senderEmail = cfg.mailFrom;
+      classified = classifyMailDeliveryResult({
+        provider: sent.provider,
+        messageId: sent.messageId,
+        shadow: shadow?.enabled,
+      });
+    }
+
+    const summary = classified.simulated
+      ? mailboxId
+        ? `[Simulated (${transportProvider})] Email via ${senderEmail} to ${parsed.to_email}: ${parsed.subject}`
+        : `[Simulated (${transportProvider})] Email to ${parsed.to_email}: ${parsed.subject}`
+      : mailboxId
+        ? `Email via ${senderEmail} to ${parsed.to_email}: ${parsed.subject}`
+        : `Email to ${parsed.to_email}: ${parsed.subject}`;
 
     const activity = await cfg.repo.createActivity(actor, {
       object_slug: slug,
       record_id: recordId,
       kind: 'email',
-      summary: `Email to ${parsed.to_email}: ${parsed.subject}`,
+      summary,
       body_text: parsed.text,
       visibility_level: 'workspace',
+      skip_contact_touch: classified.simulated,
     });
 
-    await events.emit(actor.orgId, 'crm_email_sent', {
+    if (mailboxId && mailboxSendMeta && !classified.simulated) {
+      await phase2.recordOutboundMailboxSendEvent(actor, {
+        mailboxId,
+        externalMessageId: providerMessageId,
+        toEmail: parsed.to_email,
+        personId: slug === 'person' ? recordId : mailboxSendMeta.personId,
+        companyId: slug === 'company' ? recordId : null,
+        activityId: typeof activity.id === 'string' ? activity.id : null,
+        privacyTier: mailboxSendMeta.privacyTier,
+      });
+    }
+
+    const deliveryMetadata = {
+      simulated: classified.simulated,
+      delivery_status: classified.delivery_status,
+      transport: transportProvider,
+      sender_email: senderEmail,
+      ...(mailboxId ? { mailbox_id: mailboxId } : {}),
+      ...(resolvedThreadId ? { thread_id: resolvedThreadId } : {}),
+    };
+
+    const activityResponse = {
+      ...activity,
+      simulated: classified.simulated,
+      delivery_status: classified.delivery_status,
+      transport: transportProvider,
+      delivery_metadata: deliveryMetadata,
+    };
+
+    await events.emit(actor.orgId, classified.event_name, {
       object_slug: slug,
       record_id: recordId,
       to_email: parsed.to_email,
+      sender_email: senderEmail,
+      mailbox_id: mailboxId,
+      thread_id: resolvedThreadId,
       subject: parsed.subject,
-      provider: sent.provider,
-      provider_message_id: sent.messageId,
+      provider: transportProvider,
+      transport_provider: transportProvider,
+      provider_message_id: providerMessageId,
+      simulated: classified.simulated,
+      delivery_status: classified.delivery_status,
       occurred_at: new Date().toISOString(),
     });
 
     return c.json(
       {
         ok: true,
-        provider: sent.provider,
-        providerMessageId: sent.messageId,
+        provider: transportProvider,
+        transport_provider: transportProvider,
+        sender_email: senderEmail,
+        mailbox_id: mailboxId,
+        thread_id: resolvedThreadId,
+        providerMessageId,
+        simulated: classified.simulated,
+        delivery_status: classified.delivery_status,
         replyTo,
-        activity,
+        activity: activityResponse,
       },
       201,
     );
@@ -12581,8 +12782,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     wave6,
     workerDeps,
     aiClient: cfg.ai,
-    publicBaseUrl: (cfg.publicBaseUrl ?? 'https://api.crm.archwayai.com').replace(/\/+$/, ''),
-    appBaseUrl: (process.env.CRM_APP_PUBLIC_URL ?? 'https://crm.archwayai.com').replace(/\/+$/, ''),
+    publicBaseUrl,
+    appBaseUrl,
     trackingSecret: process.env.CRM_TRACKING_SECRET ?? webhookMasterSecret,
     slackMasterSigningSecret: process.env.CRM_SLACK_SIGNING_SECRET ?? webhookMasterSecret,
     buildAskSnapshot: buildAskSnapshotForActor,

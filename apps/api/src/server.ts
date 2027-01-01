@@ -19,6 +19,7 @@ import { resolveCrmAiClientFromEnv } from '@archwayai/crm-workers';
 import { createCrmApp } from './app.js';
 import { drainDueBuyerEffectsAcrossOrgs } from './buyer-effects.js';
 import { ConnectionsEventEmitter } from './events.js';
+import { resolvePublicServiceUrls, validateHostedPublicUrls } from './public-urls.js';
 import { resolveApiSecretsFromEnv } from './runtime-config.js';
 
 export { drainDueBuyerEffectsAcrossOrgs };
@@ -32,6 +33,8 @@ async function main() {
   const databaseUrl = nonEmpty(process.env.DATABASE_URL);
   if (!databaseUrl) throw new Error('DATABASE_URL is required (must connect as least-privilege crm_app)');
   const secrets = resolveApiSecretsFromEnv(process.env);
+  const publicUrls = resolvePublicServiceUrls(process.env, { logger: console });
+  validateHostedPublicUrls(publicUrls, process.env);
 
   const pool = createCrmPool(databaseUrl);
   const [{ role }] = await Promise.all([assertNonPrivilegedRuntimeRole(pool), initKernel()]);
@@ -49,10 +52,7 @@ async function main() {
       : undefined;
 
   const ai = resolveCrmAiClientFromEnv(process.env);
-  const publicBaseUrl =
-    nonEmpty(process.env.CRM_PUBLIC_BASE_URL) ??
-    nonEmpty(process.env.ARCHWAY_CONSOLE_RESOURCE_URI) ??
-    'https://api.crm.archwayai.com';
+  const publicBaseUrl = publicUrls.publicBaseUrl;
 
   const events = new ConnectionsEventEmitter({
     pool,
@@ -79,8 +79,8 @@ async function main() {
     stripeWebhookSecret: nonEmpty(process.env.STRIPE_WEBHOOK_SECRET) ?? nonEmpty(process.env.CRM_STRIPE_WEBHOOK_SECRET),
     bccForwardSecret: secrets.bccForwardSecret,
     publicBaseUrl,
-    portalsBaseUrl: nonEmpty(process.env.PORTALS_URL) ?? nonEmpty(process.env.CRM_PORTALS_URL) ?? 'https://portals.crm.archwayai.com',
-    appBaseUrl: nonEmpty(process.env.CRM_APP_URL) ?? 'https://crm.archwayai.com',
+    portalsBaseUrl: publicUrls.portalsBaseUrl,
+    appBaseUrl: publicUrls.appBaseUrl,
     vaultMasterKey: nonEmpty(process.env.CRM_VAULT_MASTER_KEY),
     oauthProviders: resolveOAuthProvidersFromEnv(process.env, publicBaseUrl),
     connectBrokerUrl: nonEmpty(process.env.ARCHWAY_CONNECT_URL),

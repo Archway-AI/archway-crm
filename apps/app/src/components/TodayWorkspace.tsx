@@ -553,6 +553,8 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
         ok?: boolean;
         status?: string;
         provider?: string | null;
+        simulated?: boolean;
+        delivery_status?: string | null;
         ledgerReceiptId?: string | null;
         actionId?: string;
         approvalUrl?: string;
@@ -591,9 +593,15 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
         return;
       }
       setProposals((prev) => prev.filter((p) => String(p.id) !== pid));
+      const isSimulatedReply =
+        json.simulated === true ||
+        json.delivery_status === 'simulated' ||
+        isSimulatedDeliveryProvider(json.provider);
       setStatusBanner({
-        tone: 'success',
-        text: reviewed ? 'Draft reviewed. No email sent.' : approvalResult(initialData.source === 'preview', json.provider),
+        tone: isSimulatedReply ? 'warn' : 'success',
+        text: reviewed
+          ? 'Draft reviewed. No email sent.'
+          : approvalResult(initialData.source === 'preview' || isSimulatedReply, json.provider),
       });
     } catch {
       failed();

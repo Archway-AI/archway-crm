@@ -32,7 +32,7 @@ export default async function GovernancePage({searchParams}:{searchParams:Promis
   ]);
   // Stored signing material must never cross the server component boundary.
   const safeData=publicGovernanceData(initialData);
-  const configuredPublic = process.env.CRM_PUBLIC_API_URL?.trim() || process.env.CRM_PUBLIC_BASE_URL?.trim();
+  const configuredPublic = process.env.CRM_PUBLIC_BASE_URL?.trim() || process.env.CRM_PUBLIC_API_URL?.trim();
   const configuredApi = process.env.CRM_API_URL?.trim();
   const apiBaseUrl =
     configuredPublic ||

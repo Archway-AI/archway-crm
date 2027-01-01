@@ -4800,6 +4800,7 @@ export class CrmRepository {
       body_text?: string;
       visibility_level?: string;
       occurred_at?: string;
+      skip_contact_touch?: boolean;
     },
   ): Promise<Record<string, unknown>> {
     const BUILTIN_TABLES: Record<string, string> = {
@@ -4832,6 +4833,7 @@ export class CrmRepository {
            SET last_contacted_at = now(), updated_at = now()
            WHERE $2 = 'person'
              AND $4 IN ('email', 'meeting', 'call')
+             AND NOT $12::boolean
              AND id = (SELECT id FROM target LIMIT 1)
            RETURNING 1
          )
@@ -4848,6 +4850,7 @@ export class CrmRepository {
           ctx.actorId,
           ctx.ledgerReceiptId ?? null,
           input.occurred_at ?? null,
+          Boolean(input.skip_contact_touch),
         ],
       );
       if (fastRes.rows[0]?.activity) {
@@ -4876,7 +4879,7 @@ export class CrmRepository {
           input.occurred_at ?? null,
         ],
       );
-      if (input.object_slug === 'person' && ['email', 'meeting', 'call'].includes(input.kind)) {
+      if (!input.skip_contact_touch && input.object_slug === 'person' && ['email', 'meeting', 'call'].includes(input.kind)) {
         await client.query(
           `UPDATE public.crm_people SET last_contacted_at = now(), updated_at = now() WHERE id = $1`,
           [record.id],
