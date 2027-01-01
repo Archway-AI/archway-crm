@@ -216,6 +216,21 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
           responses: okResponse('Query results'),
         },
       },
+      '/v1/objects/{slug}/export.csv': {
+        post: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Export matching records as RFC 4180 CSV with crm-kernel filtering, RBAC masking, and formula neutralization',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: jsonBody('Filtered CSV export', { type: 'object' }),
+          responses: {
+            '200': {
+              description: 'RFC 4180 CSV attachment',
+              content: { 'text/csv': { schema: { type: 'string' } } },
+            },
+          },
+        },
+      },
       '/v1/objects/{slug}/records/{id}/360': {
         get: {
           tags: ['Records'],

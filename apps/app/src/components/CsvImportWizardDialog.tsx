@@ -11,6 +11,9 @@ import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 import {
   autoMapCsvHeaders,
+  CSV_IMPORT_SOURCES,
+  getCsvImportSource,
+  getSampleCsvForImport,
   normalizeCellValue,
   failureFile,
   formatMigrateImportSummary,
@@ -22,18 +25,15 @@ import {
   buildNormalizedCsv,
   extractGtmRouterRows,
   parsePreviewCsv,
-  SAMPLE_CSV_BY_OBJECT,
   SAMPLE_LINKEDIN_AUDIENCE_CSV,
   type CsvImportSource,
 } from '@/lib/csv-import';
 import { formatHumanLabel } from '@/lib/format';
 
-const SOURCE_OPTIONS: readonly SelectFieldOption[] = [
-  { value: 'generic', label: 'Any CSV, columns matched for you' },
-  { value: 'hubspot', label: 'HubSpot Export CSV' },
-  { value: 'salesforce', label: 'Salesforce Export CSV' },
-  { value: 'folk', label: 'Folk CRM Export CSV' },
-];
+const SOURCE_OPTIONS: readonly SelectFieldOption[] = CSV_IMPORT_SOURCES.map((src) => ({
+  value: src.id,
+  label: src.label,
+}));
 
 const BATCH_ORIGIN_BUCKET_OPTIONS: readonly SelectFieldOption[] = [
   { value: 'linkedin_post_engager', label: 'LinkedIn Post Engager' },
@@ -110,10 +110,11 @@ export function CsvImportWizardDialog({
   );
 
   const parsed = useMemo(() => parsePreviewCsv(csvRaw), [csvRaw]);
+  const selectedSourceDef = useMemo(() => getCsvImportSource(source), [source]);
   const effectiveMapping = useMemo(() => {
-    const auto = autoMapCsvHeaders(parsed.headers, objectSlug, customFields);
+    const auto = autoMapCsvHeaders(parsed.headers, objectSlug, customFields, source);
     return { ...auto, ...customMapping };
-  }, [customFields, customMapping, objectSlug, parsed.headers]);
+  }, [customFields, customMapping, objectSlug, parsed.headers, source]);
 
   const normalized = useMemo(
     () => buildNormalizedCsv(parsed, effectiveMapping, dedupKey ?? ''),
@@ -147,7 +148,7 @@ export function CsvImportWizardDialog({
         : objectSlug === 'deal'
           ? 'title'
           : (uniqueFields.find((f) => f.slug === dedupKey)?.label ?? dedupKey ?? 'unique field');
-  const preset = isStandardObject && !gtmBatch && source !== 'generic';
+  const preset = isStandardObject && !gtmBatch && selectedSourceDef.usesIncumbentMigrator;
   const keyIndex = dedupKey ? parsed.headers.findIndex(header => effectiveMapping[header] === dedupKey) : -1;
   const skipped: ImportFailure[] = [];
   const submittedRows: number[] = [];
@@ -185,12 +186,12 @@ export function CsvImportWizardDialog({
   };
 
   const handleLoadSample = () => {
-    setFileName('Sample CSV');
+    setFileName(source === 'generic' ? 'Sample CSV' : `${selectedSourceDef.label} (sample)`);
     setErrorMsg(null);
     if (importMode === 'gtm_router') setOriginBucket('linkedin_post_engager');
     const standardSample =
       objectSlug === 'company' || objectSlug === 'person' || objectSlug === 'deal'
-        ? SAMPLE_CSV_BY_OBJECT[objectSlug]
+        ? getSampleCsvForImport(objectSlug, source)
         : dedupKey && dedupKey !== 'name'
           ? `name,${dedupKey}\nSample ${formatHumanLabel(objectSlug)} 1,${objectSlug.toUpperCase()}-001\nSample ${formatHumanLabel(objectSlug)} 2,${objectSlug.toUpperCase()}-002`
           : `name\nSample ${formatHumanLabel(objectSlug)} 1\nSample ${formatHumanLabel(objectSlug)} 2`;
@@ -402,7 +403,7 @@ export function CsvImportWizardDialog({
                 options={SOURCE_OPTIONS}
                 onValueChange={(val) => setSource(val as CsvImportSource)}
               />
-              <small>HubSpot, Salesforce and Folk exports have their own matching.</small>
+              <small>{selectedSourceDef.exportHint}</small>
             </div>
           ) : missingCustomUniqueField ? (
             <div className="crm-gate-callout" role="alert">
@@ -493,10 +494,43 @@ export function CsvImportWizardDialog({
             </div>
             {gtmBatch && <p>Routing scores, assigns and can schedule follow-up.</p>}
           </div>}
-          {preset ? <p>The source controls matching. The original file goes to the importer. It may update existing records or add new ones.</p> :
+          {preset ? (
+            <p>
+              <strong>{selectedSourceDef.label}:</strong> {selectedSourceDef.description} The importer matches existing records automatically and preserves unrecognized columns in custom fields.
+            </p>
+          ) : (
             <p>Matching {keyName} values can update existing records. Mapped fields can replace saved values.
               {gtmBatch ? ' Only the first 100 different contacts are routed. Their source is saved once. This can queue drafts.' :
-                normalized.duplicateKeyCount ? ' Repeated keys in this file: ' + normalized.duplicateKeyCount + '.' : ''}</p>}
+                normalized.duplicateKeyCount ? ' Repeated keys in this file: ' + normalized.duplicateKeyCount + '.' : ''}</p>
+          )}
+          {step === 2 && preset && parsed.headers.length > 0 && (
+            <div className="crm-table-wrap">
+              <table className="crm-table crm-csv-map" aria-label="Recognized preset columns">
+                <thead>
+                  <tr>
+                    <th scope="col">Column in your file</th>
+                    <th scope="col">First row</th>
+                    <th scope="col">Matched field</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {parsed.headers.map((header, index) => {
+                    const matched = effectiveMapping[header];
+                    const matchedLabel = matched
+                      ? (targetFieldOptions.find((o) => o.value === matched)?.label ?? matched)
+                      : 'Preserved by preset importer';
+                    return (
+                      <tr key={`${header}-${index}`}>
+                        <td>{header}</td>
+                        <td>{parsed.rows[0]?.[index] || '—'}</td>
+                        <td>{matchedLabel}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
           {ambiguous && <p role="alert">Use different column names and map each field once.</p>}
           {step === 2 && missingMappedKey && (
             <p role="alert">Map a CSV column to {keyName} before continuing.</p>
