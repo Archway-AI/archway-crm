@@ -1109,6 +1109,349 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
+  if (
+    (joined === 'enrichment/apollo/search' || joined === 'enrichment/apollo/enrich') &&
+    req.method === 'POST'
+  ) {
+    const PREVIEW_APOLLO_PROSPECTS = [
+    {
+      person_id: '01944444-2000-7000-8000-000000000901',
+      apollo_id: 'ap_preview_soren',
+      first_name: 'Soren',
+      last_name: null,
+      last_name_obfuscated: 'Kj***',
+      resolved_last_name: 'Kjeldsen',
+      full_name: 'Soren Kj***',
+      title: 'VP of Operations',
+      email: null,
+      resolved_email: 'soren@fjordcold.example',
+      email_status: 'verified',
+      has_email: true,
+      has_phone: true,
+      enrichment_required: true,
+      linkedin_url: 'https://www.linkedin.com/in/soren-kjeldsen',
+      hq_region: 'Seattle, WA, United States',
+      phone: null,
+      seniority: 'vp',
+      suppressed: false,
+      duplicate: false,
+      unresolved: false,
+      company: {
+        name: 'Fjord Cold Chain',
+        domain: 'fjordcold.example',
+        industry: 'Logistics & Cold Chain',
+        employee_count: 140,
+        employee_band: '51,200',
+        linkedin_url: null,
+        logo_url: null,
+      },
+    },
+    {
+      person_id: '01944444-2000-7000-8000-000000000902',
+      apollo_id: 'ap_preview_priya',
+      first_name: 'Priya',
+      last_name: null,
+      last_name_obfuscated: 'Na***',
+      resolved_last_name: 'Nair',
+      full_name: 'Priya Na***',
+      title: 'Head of Wholesale',
+      email: null,
+      resolved_email: 'priya@example.com',
+      email_status: 'verified',
+      has_email: true,
+      has_phone: false,
+      enrichment_required: true,
+      linkedin_url: 'https://www.linkedin.com/in/priya-nair',
+      hq_region: 'Portland, OR, United States',
+      phone: null,
+      seniority: 'head',
+      suppressed: false,
+      duplicate: false,
+      unresolved: false,
+      company: {
+        name: 'Northstar Roasters',
+        domain: 'example.com',
+        industry: 'Specialty Beverage',
+        employee_count: 85,
+        employee_band: '51,200',
+        linkedin_url: null,
+        logo_url: null,
+      },
+    },
+    {
+      person_id: '01944444-2000-7000-8000-000000000903',
+      apollo_id: 'ap_preview_withdrawn',
+      first_name: 'Morgan',
+      last_name: null,
+      last_name_obfuscated: 'Re***',
+      resolved_last_name: 'Reed',
+      full_name: 'Morgan Re***',
+      title: 'Director of Supply Chain',
+      email: null,
+      resolved_email: 'morgan@harborline.io',
+      email_status: 'verified',
+      has_email: true,
+      has_phone: false,
+      enrichment_required: true,
+      linkedin_url: null,
+      hq_region: 'San Francisco, CA, United States',
+      phone: null,
+      seniority: 'director',
+      suppressed: true,
+      duplicate: false,
+      unresolved: false,
+      company: {
+        name: 'Harborline Hospitality',
+        domain: 'harborline.io',
+        industry: 'Hospitality',
+        employee_count: 320,
+        employee_band: '201,500',
+        linkedin_url: null,
+        logo_url: null,
+      },
+    },
+    {
+      person_id: '01944444-2000-7000-8000-000000000904',
+      apollo_id: 'ap_preview_already',
+      first_name: 'Devon',
+      last_name: 'Patel',
+      last_name_obfuscated: null,
+      resolved_last_name: 'Patel',
+      full_name: 'Devon Patel',
+      title: 'Director of Merchandising',
+      email: 'devon@pacificcraft.co',
+      resolved_email: 'devon@pacificcraft.co',
+      email_status: 'verified',
+      has_email: true,
+      has_phone: false,
+      enrichment_required: false,
+      linkedin_url: null,
+      hq_region: 'Seattle, WA, United States',
+      phone: null,
+      seniority: 'director',
+      suppressed: false,
+      duplicate: false,
+      unresolved: false,
+      company: {
+        name: 'Pacific Craft Grocers',
+        domain: 'pacificcraft.co',
+        industry: 'Regional Retail',
+        employee_count: 420,
+        employee_band: '201,500',
+        linkedin_url: null,
+        logo_url: null,
+      },
+    },
+  ] as const;
+
+  if (joined === 'enrichment/apollo/search' && req.method === 'POST') {
+    const keywords = typeof parsedBody.q_keywords === 'string' ? parsedBody.q_keywords.trim().toLowerCase() : '';
+    const titles = Array.isArray(parsedBody.person_titles)
+      ? parsedBody.person_titles.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
+      : [];
+    const domains = Array.isArray(parsedBody.q_organization_domains)
+      ? parsedBody.q_organization_domains.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
+      : [];
+    const locations = Array.isArray(parsedBody.person_locations)
+      ? parsedBody.person_locations.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
+      : [];
+    const seniorities = Array.isArray(parsedBody.person_seniorities)
+      ? parsedBody.person_seniorities.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
+      : [];
+    const empRanges = Array.isArray(parsedBody.organization_num_employees_ranges)
+      ? parsedBody.organization_num_employees_ranges.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
+      : [];
+
+    const matchesPreviewLocation = (hqRegion: string, loc: string): boolean => {
+      const regionSegments = hqRegion
+        .toLowerCase()
+        .split(',')
+        .map((segment) => segment.trim())
+        .filter(Boolean);
+      const locSegments = loc
+        .split(',')
+        .map((segment) => segment.trim())
+        .filter(Boolean);
+      if (locSegments.length === 0) return false;
+      return locSegments.every((part) =>
+        regionSegments.some(
+          (segment) =>
+            segment === part ||
+            segment.startsWith(part) ||
+            (part.length >= 3 && segment.includes(part)),
+        ),
+      );
+    };
+
+    const matched = PREVIEW_APOLLO_PROSPECTS.filter((p) => {
+      const hay = `${p.first_name} ${p.title} ${p.hq_region} ${p.company.name} ${p.company.domain} ${p.company.industry}`.toLowerCase();
+      if (keywords && !hay.includes(keywords)) return false;
+      if (titles.length > 0 && !titles.some((t) => p.title.toLowerCase().includes(t))) return false;
+      if (domains.length > 0 && !domains.some((d) => p.company.domain.toLowerCase().includes(d))) return false;
+      if (locations.length > 0 && !locations.some((loc) => matchesPreviewLocation(p.hq_region, loc))) return false;
+      if (seniorities.length > 0 && !seniorities.includes(p.seniority)) return false;
+      if (empRanges.length > 0 && !empRanges.includes(p.company.employee_band)) return false;
+      return true;
+    });
+
+    const page = Math.max(1, Math.min(100, Math.round(Number(parsedBody.page ?? 1) || 1)));
+    const perPage = Math.max(1, Math.min(50, Math.round(Number(parsedBody.per_page ?? 20) || 20)));
+    const offset = (page - 1) * perPage;
+    const pageRows = matched.slice(offset, offset + perPage);
+    const prospects = pageRows.map((p) => ({
+      apollo_id: p.apollo_id,
+      first_name: p.first_name,
+      last_name: p.last_name,
+      last_name_obfuscated: p.last_name_obfuscated,
+      full_name: p.full_name,
+      title: p.title,
+      email: p.email,
+      email_status: p.email_status,
+      has_email: p.has_email,
+      has_phone: p.has_phone,
+      enrichment_required: p.enrichment_required,
+      linkedin_url: p.linkedin_url,
+      hq_region: p.hq_region,
+      phone: p.phone,
+      company: p.company,
+    }));
+
+    const selectedSet = Array.isArray(parsedBody.selected_apollo_ids)
+      ? new Set(parsedBody.selected_apollo_ids.map((id) => String(id).trim()).filter(Boolean))
+      : null;
+    const selectedRows = selectedSet
+      ? pageRows.filter((p) => selectedSet.has(p.apollo_id))
+      : pageRows;
+
+    const imported =
+      parsedBody.import_to_crm === true
+        ? {
+            companies: new Set(selectedRows.map((p) => p.company.domain)).size,
+            people: selectedRows.filter((p) => !p.suppressed).length,
+            updated: 0,
+            enrichment_required: selectedRows.filter((p) => !p.suppressed && p.enrichment_required).length,
+            duplicates: 0,
+            suppressed: selectedRows.filter((p) => p.suppressed).length,
+            person_ids: selectedRows.filter((p) => !p.suppressed).map((p) => p.person_id),
+          }
+        : undefined;
+
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      prospects,
+      pagination: {
+        page,
+        per_page: perPage,
+        total_entries: matched.length,
+        total_pages: matched.length > 0 ? Math.ceil(matched.length / perPage) : 0,
+      },
+      ...(imported ? { imported } : {}),
+      credits_estimated_to_enrich: imported
+        ? imported.enrichment_required
+        : selectedRows.filter((p) => p.enrichment_required).length,
+    });
+  }
+
+  if (joined === 'enrichment/apollo/enrich' && req.method === 'POST') {
+    if (parsedBody.reveal_phone_number === true) {
+      return previewError(
+        422,
+        'APOLLO_PHONE_REVEAL_UNSUPPORTED',
+        'Apollo phone number reveals require an asynchronous HTTPS webhook receiver (webhook_url), which is not yet configured for this endpoint. Retry with reveal_phone_number: false.',
+      );
+    }
+
+    const personIds = Array.isArray(parsedBody.person_ids)
+      ? [...new Set(parsedBody.person_ids.map((v) => String(v).trim()).filter(Boolean))]
+      : [];
+    const apolloIds = Array.isArray(parsedBody.apollo_ids)
+      ? [...new Set(parsedBody.apollo_ids.map((v) => String(v).trim()).filter(Boolean))]
+      : [];
+    const totalRequested = personIds.length + apolloIds.length;
+    if (totalRequested === 0) {
+      return previewError(422, 'INVALID_REQUEST', 'Provide at least one person_id or apollo_id to enrich');
+    }
+    if (totalRequested > 50) {
+      return previewError(422, 'INVALID_REQUEST', 'At most 50 targets (person_ids + apollo_ids) may be enriched per request');
+    }
+
+    const matched = PREVIEW_APOLLO_PROSPECTS.filter(
+      (p) => personIds.includes(p.person_id) || apolloIds.includes(p.apollo_id),
+    );
+    const matchedPersonIds = new Set<string>(matched.map((p) => p.person_id));
+    const matchedApolloIds = new Set<string>(matched.map((p) => p.apollo_id));
+    const unmatchedCount =
+      personIds.filter((id) => !matchedPersonIds.has(id)).length +
+      apolloIds.filter((id) => !matchedApolloIds.has(id)).length;
+
+    const suppressedRows = matched.filter((p) => p.suppressed);
+    const alreadyEnrichedRows = matched.filter((p) => !p.suppressed && !p.enrichment_required);
+    const eligibleRows = matched.filter((p) => !p.suppressed && p.enrichment_required);
+    const estimatedCredits = eligibleRows.length;
+
+    if (parsedBody.confirm_credit_spend !== true) {
+      return NextResponse.json({
+        ok: true,
+        previewMode: true,
+        confirmation_required: true,
+        estimated_credits: estimatedCredits,
+        target_count: eligibleRows.length,
+        skipped_suppressed: suppressedRows.length,
+        skipped_already_enriched: alreadyEnrichedRows.length,
+        unresolved_targets: unmatchedCount,
+        targets: eligibleRows.map((row) => ({
+          person_id: row.person_id,
+          apollo_id: row.apollo_id,
+          first_name: row.first_name,
+          last_name: row.last_name,
+          last_name_obfuscated: row.last_name_obfuscated,
+          title: row.title,
+          company_name: row.company.name,
+          company_domain: row.company.domain,
+          has_email: row.has_email,
+          has_phone: row.has_phone,
+          needs_email: true,
+          needs_phone: false,
+          estimated_credits: 1,
+        })),
+      });
+    }
+
+    const people = [
+      ...suppressedRows.map((row) => ({
+        person_id: row.person_id,
+        apollo_id: row.apollo_id,
+        status: 'suppressed',
+        email: row.email,
+        phone: null,
+      })),
+      ...eligibleRows.map((row) => ({
+        person_id: row.person_id,
+        apollo_id: row.apollo_id,
+        status: 'enriched',
+        email: row.resolved_email,
+        phone: null,
+      })),
+    ];
+
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      confirmation_required: false,
+      credits_estimated: estimatedCredits,
+      credits_consumed: eligibleRows.length,
+      enriched: eligibleRows.length,
+      updated: eligibleRows.length,
+      unresolved: unmatchedCount,
+      duplicates: 0,
+      suppressed: suppressedRows.length,
+      duplicate_conflicts: [],
+      people,
+    });
+  }
+  }
+
   if (joined === 'inbox/threads' && req.method === 'GET') {
     return NextResponse.json({
       ok: true,
