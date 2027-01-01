@@ -9288,8 +9288,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
       companiesCsv: parsed.companies_csv,
       peopleCsv: parsed.people_csv,
       dealsCsv: parsed.deals_csv,
+      dryRun: parsed.dry_run,
+      numberFormat: parsed.number_format,
+      confirmAmbiguousMatches: parsed.confirm_ambiguous_matches,
     });
-    return c.json({ ok: true, ...out }, 201);
+    return c.json({ ok: true, ...out }, parsed.dry_run ? 200 : 201);
   });
 
   app.get('/v1/admin/quotas', async (c) => {

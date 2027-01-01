@@ -10,7 +10,8 @@ test('parseIncumbentCrmExport normalizes Salesforce, HubSpot, and Folk CRM expor
     dealsCsv: 'Name,StageName,Amount,CloseDate,Account Name\nAcme Q1 Deal,Proposal/Price Quote,48000,2027-01-31,Acme Corp',
   });
   assert.equal(sfdc.companies.length, 1);
-  assert.equal(sfdc.companies[0].arr_cents, 150_000_000);
+  assert.equal(sfdc.companies[0].arr_cents, undefined);
+  assert.equal(sfdc.companies[0].custom_fields.annual_revenue_cents, 150_000_000);
   assert.equal(sfdc.companies[0].custom_fields.custom_region__c, 'West');
   assert.equal(sfdc.deals[0].pipeline_slug, 'sales');
   assert.equal(sfdc.deals[0].stage_slug, 'proposal');
@@ -41,7 +42,8 @@ test('parseIncumbentCrmExport normalizes Salesforce, HubSpot, and Folk CRM expor
   assert.equal(attio.companies.length, 1);
   assert.equal(attio.companies[0].domain_norm, 'nordicgrid.eu');
   assert.equal(attio.companies[0].industry, 'Energy');
-  assert.equal(attio.companies[0].arr_cents, 24_000_000);
+  assert.equal(attio.companies[0].arr_cents, undefined);
+  assert.equal(attio.companies[0].custom_fields.estimated_arr_cents, 24_000_000);
   assert.deepEqual(attio.companies[0].external_refs, { attio_id: 'att_co_1' });
   assert.equal(attio.companies[0].custom_fields.hq_city, 'Stockholm');
   assert.equal(attio.people[0].primary_email_norm, 'astrid@nordicgrid.eu');

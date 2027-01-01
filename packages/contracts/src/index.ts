@@ -709,12 +709,17 @@ export const transcriptIngestRequestSchema = z.object({
   channel: z.enum(['call', 'meeting', 'chat', 'voice']).default('call'),
 }).strict();
 
+export const migrationNumberFormatSchema = z.enum(['auto', 'us', 'eu']);
+
 export const migrationImportRequestSchema = z.object({
   source: z.enum(['salesforce', 'hubspot', 'folk', 'attio', 'apollo']),
   default_pipeline_slug: slugSchema.optional(),
   companies_csv: z.string().max(5_000_000).optional(),
   people_csv: z.string().max(5_000_000).optional(),
   deals_csv: z.string().max(5_000_000).optional(),
+  dry_run: z.boolean().optional(),
+  number_format: migrationNumberFormatSchema.optional(),
+  confirm_ambiguous_matches: z.boolean().optional(),
 }).strict();
 
 export const pipelineWaterfallRequestSchema = z.object({
