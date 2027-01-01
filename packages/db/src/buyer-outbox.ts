@@ -165,23 +165,49 @@ export class CrmBuyerEffectOutboxRepository {
     return res.rows;
   }
 
+  async renewLease(
+    orgId: string,
+    effectKey: string,
+    leaseId: string,
+    opts: { leaseSeconds?: number } = {},
+  ): Promise<BuyerEffectOutboxRow | null> {
+    const leaseSeconds = Math.max(5, Math.trunc(opts.leaseSeconds ?? DEFAULT_BUYER_EFFECT_LEASE_SECONDS));
+    const res = await withOrgWriteQuery<BuyerEffectOutboxRow>(
+      this.pool,
+      orgId,
+      `UPDATE public.crm_buyer_effect_outbox
+       SET next_attempt_at = now() + make_interval(secs => $4::integer),
+           updated_at = now()
+       WHERE org_id = $1
+         AND effect_key = $2
+         AND lease_id = $3::uuid
+         AND status IN ('pending', 'retrying')
+       RETURNING *`,
+      [orgId, effectKey, leaseId, leaseSeconds],
+    );
+    return res.rows[0] ?? null;
+  }
+
   async recordStepReceipts(
     orgId: string,
     effectKey: string,
     leaseId: string,
     receiptsPatch: BuyerEffectStepReceipts,
+    opts: { leaseSeconds?: number } = {},
   ): Promise<BuyerEffectOutboxRow | null> {
+    const leaseSeconds = Math.max(5, Math.trunc(opts.leaseSeconds ?? DEFAULT_BUYER_EFFECT_LEASE_SECONDS));
     const res = await withOrgWriteQuery<BuyerEffectOutboxRow>(
       this.pool,
       orgId,
       `UPDATE public.crm_buyer_effect_outbox
        SET step_receipts_json = step_receipts_json || $4::jsonb,
+           next_attempt_at = now() + make_interval(secs => $5::integer),
            updated_at = now()
        WHERE org_id = $1
          AND effect_key = $2
          AND lease_id = $3::uuid
        RETURNING *`,
-      [orgId, effectKey, leaseId, JSON.stringify(receiptsPatch)],
+      [orgId, effectKey, leaseId, JSON.stringify(receiptsPatch), leaseSeconds],
     );
     return res.rows[0] ?? null;
   }

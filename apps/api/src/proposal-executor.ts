@@ -13,8 +13,8 @@ import {
   type CrmWave6Repository,
 } from '@archwayai/crm-db';
 import {
-  buildSignedRecordReplyTo,
   MailPolicyError,
+  resolveOutboundRecordReplyTo,
   type TransactionalMailTransport,
 } from '@archwayai/crm-mail';
 import type { AskProposedAction } from '@archwayai/crm-workers';
@@ -30,11 +30,16 @@ export interface ProposalExecutorDeps {
   wave6: CrmWave6Repository;
   mailTransport: TransactionalMailTransport;
   mailFrom: string;
-  replyToDomain: string;
+  replyToDomain?: string | null;
+  allowArchwayHostedReplyDomain?: boolean;
   replySigningSecret: string;
   shadowEnabled?: boolean;
   resolveActorPolicy: (actor: ActorContext) => Promise<EffectiveRolePolicy>;
   emitEvent: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<void>;
+  beforeInternalCommit?: (args: {
+    proposalId: string;
+    effect: Record<string, unknown>;
+  }) => Promise<void> | void;
 }
 
 export interface ExecutedProposalOutcome {
@@ -46,6 +51,29 @@ export interface ExecutedProposalOutcome {
   mailResult?: { provider: string; messageId: string };
   mailClassification?: ClassifiedMailDelivery;
   activitySummary: string;
+  postCommitEvents?: Array<{ eventName: string; properties: Record<string, unknown> }>;
+}
+
+export type InternalProposalApproval = Exclude<ProposalApproval, { kind: 'review' | 'reply' }>;
+
+export interface ApprovedProposalExecutionResult {
+  proposal: Record<string, unknown>;
+  outcome: ExecutedProposalOutcome;
+  ledgerReceiptId: string | null;
+  ledgerReceiptPending: boolean;
+}
+
+const PROPOSAL_CLAIM_ERROR_CODES = new Set([
+  'PROPOSAL_NOT_FOUND',
+  'PROPOSAL_EXPIRED',
+  'PROPOSAL_ALREADY_DECIDED',
+  'PROPOSAL_UNAVAILABLE',
+]);
+
+export function isInternalProposalApproval(
+  approval: Exclude<ProposalApproval, { kind: 'review' }>,
+): approval is InternalProposalApproval {
+  return approval.kind !== 'reply';
 }
 
 function validUuid(value: unknown): string | null {
@@ -165,6 +193,309 @@ export async function prevalidateProposalExecution(
   return { requiresWarrant: false };
 }
 
+async function runInternalProposalMutation(
+  deps: Pick<ProposalExecutorDeps, 'repo'>,
+  actor: ActorContext,
+  approval: InternalProposalApproval,
+  opts: {
+    proposalId: string;
+    ledgerActionId: string | null;
+    hasApprovalWarrant: boolean;
+  },
+): Promise<ExecutedProposalOutcome> {
+  const { proposalId, ledgerActionId, hasApprovalWarrant } = opts;
+
+  if (approval.kind === 'stage_move') {
+    const { record: existingDeal } = await deps.repo.getRecord(actor, 'deal', approval.dealId);
+    assertStagePreconditions(existingDeal, approval);
+    const fromStage = String(existingDeal.stage_slug ?? '');
+    const updatedDeal = await deps.repo.updateRecord(
+      actor,
+      'deal',
+      approval.dealId,
+      {
+        stage_slug: approval.stageSlug,
+        ...(approval.pipelineSlug ? { pipeline_slug: approval.pipelineSlug } : {}),
+      },
+      { hasApprovalWarrant },
+    );
+    if (!updatedDeal || String(updatedDeal.stage_slug ?? '') !== approval.stageSlug) {
+      throw new CrmDomainError(
+        500,
+        'PROPOSAL_EFFECT_UNVERIFIED',
+        `Deal '${approval.dealId}' did not transition to stage '${approval.stageSlug}'.`,
+      );
+    }
+    return {
+      deal: updatedDeal,
+      effect: {
+        type: 'stage_move',
+        deal_id: String(updatedDeal.id),
+        from_stage: fromStage,
+        stage_slug: String(updatedDeal.stage_slug),
+        status: String(updatedDeal.status ?? 'open'),
+        probability_bps: Number(updatedDeal.probability_bps ?? 0),
+        forecast_category: String(updatedDeal.forecast_category ?? ''),
+      },
+      activitySummary: `Approved & moved deal to stage '${String(updatedDeal.stage_slug)}' (from '${fromStage}')`,
+      postCommitEvents: [
+        {
+          eventName: 'crm_deal_stage_changed',
+          properties: {
+            deal_id: String(updatedDeal.id),
+            pipeline_slug: String(updatedDeal.pipeline_slug ?? ''),
+            from_stage: fromStage,
+            to_stage: String(updatedDeal.stage_slug),
+            amount_cents: Number(updatedDeal.amount_cents ?? 0),
+            currency: String(updatedDeal.currency ?? 'USD'),
+            proposal_id: proposalId,
+            ledger_action_id: ledgerActionId,
+            occurred_at: new Date().toISOString(),
+          },
+        },
+      ],
+    };
+  }
+
+  if (approval.kind === 'create_task') {
+    const task = await deps.repo.createTask(actor, {
+      object_slug: approval.objectSlug,
+      record_id: approval.recordId,
+      title: approval.title,
+      priority: approval.priority,
+      due_at: approval.dueAt,
+      assignee_id: approval.assigneeId ?? actor.actorId,
+    });
+    const taskId = typeof task?.id === 'string' ? task.id.trim() : '';
+    if (!taskId) {
+      throw new CrmDomainError(500, 'PROPOSAL_EFFECT_UNVERIFIED', 'Task creation did not return a valid task id.');
+    }
+    return {
+      task,
+      effect: {
+        type: 'create_task',
+        task_id: taskId,
+        object_slug: approval.objectSlug,
+        record_id: approval.recordId,
+        title: String(task.title ?? approval.title),
+      },
+      activitySummary: `Approved & created task '${String(task.title ?? approval.title)}' (${taskId})`,
+    };
+  }
+
+  if (approval.kind === 'log_note') {
+    const activity = await deps.repo.createActivity(actor, {
+      object_slug: approval.objectSlug,
+      record_id: approval.recordId,
+      kind: 'note',
+      summary: approval.summary,
+      body_text: approval.bodyText,
+    });
+    const activityId = typeof activity?.id === 'string' ? activity.id.trim() : '';
+    if (!activityId) {
+      throw new CrmDomainError(
+        500,
+        'PROPOSAL_EFFECT_UNVERIFIED',
+        'Note activity creation did not return a valid activity id.',
+      );
+    }
+    return {
+      activity,
+      effect: {
+        type: 'log_note',
+        activity_id: activityId,
+        object_slug: approval.objectSlug,
+        record_id: approval.recordId,
+        summary: String(activity.summary ?? approval.summary),
+      },
+      activitySummary: `Approved & logged note on ${approval.objectSlug}: ${String(activity.summary ?? approval.summary)}`,
+    };
+  }
+
+  const link = await deps.repo.createLink(actor, {
+    relation_slug: 'deal_buying_committee',
+    source_object_slug: 'deal',
+    source_record_id: approval.dealId,
+    target_object_slug: 'person',
+    target_record_id: approval.personId,
+    role: approval.role ?? 'stakeholder',
+  });
+  const linkId = typeof link?.id === 'string' ? link.id.trim() : '';
+  if (!linkId) {
+    throw new CrmDomainError(
+      500,
+      'PROPOSAL_EFFECT_UNVERIFIED',
+      'Buying committee link creation did not return a valid link id.',
+    );
+  }
+  return {
+    link,
+    effect: {
+      type: 'buying_committee_add',
+      link_id: linkId,
+      deal_id: approval.dealId,
+      person_id: approval.personId,
+      role: String(link.role ?? approval.role ?? 'stakeholder'),
+    },
+    activitySummary: `Approved & added buying committee member (${approval.personId}) to deal ${approval.dealId}`,
+  };
+}
+
+/**
+ * Executes an approved proposal with crash-safe durability:
+ * - Internal DB-only proposals (`stage_move`, `create_task`, `log_note`, `buying_committee_add`)
+ *   execute claim (`FOR UPDATE`), domain mutation, and `'executed'` status + `execution_effect`
+ *   persistence inside ONE single atomic PostgreSQL transaction. Action Ledger completion runs
+ *   best-effort right after commit without ever duplicating or rolling back committed internal effects.
+ * - External-side-effect proposals (`reply`) keep durable pre-send `'executing'` claim and
+ *   fail-closed `'delivery_uncertain'` / `'failed'` recovery.
+ */
+export async function executeApprovedProposal(
+  deps: ProposalExecutorDeps,
+  actor: ActorContext,
+  proposal: Record<string, unknown>,
+  approval: Exclude<ProposalApproval, { kind: 'review' }>,
+  opts: {
+    proposalId: string;
+    ledgerActionId: string | null;
+    hasApprovalWarrant: boolean;
+    completeLedger: (outcome: 'succeeded' | 'failed' | 'unknown') => Promise<string | null>;
+  },
+): Promise<ApprovedProposalExecutionResult> {
+  const { proposalId, ledgerActionId, hasApprovalWarrant, completeLedger } = opts;
+
+  if (isInternalProposalApproval(approval) && typeof deps.wave6.executeInternalAgentProposalTx === 'function') {
+    let committedProposal: Record<string, unknown>;
+    let outcome: ExecutedProposalOutcome;
+    try {
+      const txOut = await deps.wave6.executeInternalAgentProposalTx(actor, proposalId, {
+        ledgerActionId,
+        ledgerReceiptPending: hasApprovalWarrant,
+        runMutation: () =>
+          runInternalProposalMutation(deps, actor, approval, {
+            proposalId,
+            ledgerActionId,
+            hasApprovalWarrant,
+          }),
+        beforeCommit: deps.beforeInternalCommit
+          ? ({ result }) => deps.beforeInternalCommit!({ proposalId, effect: result.effect })
+          : undefined,
+      });
+      committedProposal = txOut.proposal;
+      outcome = txOut.result;
+    } catch (err) {
+      const isClaimError = err instanceof CrmDomainError && PROPOSAL_CLAIM_ERROR_CODES.has(err.code);
+      const isDeterministicDomainFailure =
+        err instanceof CrmDomainError && err.status >= 400 && err.status < 500 && !isClaimError;
+      if (isDeterministicDomainFailure) {
+        const reason = err.message.slice(0, 500);
+        await deps.wave6
+          .updateAgentProposalDecision(actor, proposalId, {
+            status: 'failed',
+            ledgerActionId,
+            failureReason: reason,
+          })
+          .catch(() => null);
+        await completeLedger('failed').catch(() => null);
+      } else if (!isClaimError && hasApprovalWarrant) {
+        await completeLedger('failed').catch(() => null);
+      }
+      throw err;
+    }
+
+    for (const ev of outcome.postCommitEvents ?? []) {
+      await deps.emitEvent(actor.orgId, ev.eventName, ev.properties);
+    }
+
+    if (!hasApprovalWarrant) {
+      return {
+        proposal: committedProposal,
+        outcome,
+        ledgerReceiptId: null,
+        ledgerReceiptPending: false,
+      };
+    }
+
+    try {
+      const ledgerReceiptId = await completeLedger('succeeded');
+      const reconciled =
+        typeof deps.wave6.reconcileExecutedProposalLedgerReceipt === 'function'
+          ? await deps.wave6
+              .reconcileExecutedProposalLedgerReceipt(actor, proposalId, { ledgerReceiptId })
+              .catch(() => null)
+          : null;
+      return {
+        proposal: reconciled ?? committedProposal,
+        outcome,
+        ledgerReceiptId,
+        ledgerReceiptPending: false,
+      };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'LEDGER_RECEIPT_UNCONFIRMED';
+      const flagged =
+        typeof deps.wave6.reconcileExecutedProposalLedgerReceipt === 'function'
+          ? await deps.wave6
+              .reconcileExecutedProposalLedgerReceipt(actor, proposalId, { error: errMsg })
+              .catch(() => null)
+          : null;
+      return {
+        proposal: flagged ?? committedProposal,
+        outcome,
+        ledgerReceiptId: null,
+        ledgerReceiptPending: true,
+      };
+    }
+  }
+
+  // External-side-effect proposal (`reply`) or fallback mock repository without atomic TX method.
+  await deps.wave6.updateAgentProposalDecision(actor, proposalId, {
+    status: 'approved',
+    ledgerActionId,
+    recipient: approval.kind === 'reply' ? { email: approval.recipient, personId: approval.personId } : undefined,
+  });
+  await deps.wave6.updateAgentProposalDecision(actor, proposalId, {
+    status: 'executing',
+    ledgerActionId,
+  });
+
+  const outcome = await executeClaimedProposalEffect(deps, actor, proposal, approval, {
+    proposalId,
+    ledgerActionId,
+    hasApprovalWarrant,
+    completeLedger,
+  });
+
+  let ledgerReceiptId: string | null = null;
+  try {
+    ledgerReceiptId = await completeLedger('succeeded');
+  } catch (err) {
+    await deps.wave6
+      .updateAgentProposalDecision(actor, proposalId, {
+        status: 'delivery_uncertain',
+        ledgerActionId,
+        failureReason: err instanceof Error ? err.message : 'LEDGER_RECEIPT_UNCONFIRMED',
+        executionResult: outcome.effect,
+      })
+      .catch(() => null);
+    throw err;
+  }
+
+  const updated = await deps.wave6.updateAgentProposalDecision(actor, proposalId, {
+    status: 'executed',
+    ledgerActionId,
+    ledgerReceiptId,
+    executionResult: outcome.effect,
+    activitySummary: outcome.activitySummary,
+  });
+
+  return {
+    proposal: updated,
+    outcome,
+    ledgerReceiptId,
+    ledgerReceiptPending: false,
+  };
+}
+
 /**
  * Executes a claimed (`status = 'executing'`) proposal via its typed domain handler,
  * verifies the concrete post-execution state, and returns the structured effect.
@@ -203,162 +534,32 @@ export async function executeClaimedProposalEffect(
     throw overrideError ?? err;
   };
 
-  if (approval.kind === 'stage_move') {
+  if (isInternalProposalApproval(approval)) {
     try {
-      const { record: existingDeal } = await deps.repo.getRecord(actor, 'deal', approval.dealId);
-      assertStagePreconditions(existingDeal, approval);
-      const fromStage = String(existingDeal.stage_slug ?? '');
-      const updatedDeal = await deps.repo.updateRecord(
-        actor,
-        'deal',
-        approval.dealId,
-        {
-          stage_slug: approval.stageSlug,
-          ...(approval.pipelineSlug ? { pipeline_slug: approval.pipelineSlug } : {}),
-        },
-        { hasApprovalWarrant },
-      );
-      if (!updatedDeal || String(updatedDeal.stage_slug ?? '') !== approval.stageSlug) {
-        throw new CrmDomainError(
-          500,
-          'PROPOSAL_EFFECT_UNVERIFIED',
-          `Deal '${approval.dealId}' did not transition to stage '${approval.stageSlug}'.`,
-        );
-      }
-      await deps.emitEvent(actor.orgId, 'crm_deal_stage_changed', {
-        deal_id: String(updatedDeal.id),
-        pipeline_slug: String(updatedDeal.pipeline_slug ?? ''),
-        from_stage: fromStage,
-        to_stage: String(updatedDeal.stage_slug),
-        amount_cents: Number(updatedDeal.amount_cents ?? 0),
-        currency: String(updatedDeal.currency ?? 'USD'),
-        proposal_id: proposalId,
-        ledger_action_id: ledgerActionId,
-        occurred_at: new Date().toISOString(),
+      const outcome = await runInternalProposalMutation(deps, actor, approval, {
+        proposalId,
+        ledgerActionId,
+        hasApprovalWarrant,
       });
-      return {
-        deal: updatedDeal,
-        effect: {
-          type: 'stage_move',
-          deal_id: String(updatedDeal.id),
-          from_stage: fromStage,
-          stage_slug: String(updatedDeal.stage_slug),
-          status: String(updatedDeal.status ?? 'open'),
-          probability_bps: Number(updatedDeal.probability_bps ?? 0),
-          forecast_category: String(updatedDeal.forecast_category ?? ''),
-        },
-        activitySummary: `Approved & moved deal to stage '${String(updatedDeal.stage_slug)}' (from '${fromStage}')`,
-      };
-    } catch (err) {
-      return markFailedAndThrow(err, 'failed', 'failed');
-    }
-  }
-
-  if (approval.kind === 'create_task') {
-    try {
-      const task = await deps.repo.createTask(actor, {
-        object_slug: approval.objectSlug,
-        record_id: approval.recordId,
-        title: approval.title,
-        priority: approval.priority,
-        due_at: approval.dueAt,
-        assignee_id: approval.assigneeId ?? actor.actorId,
-      });
-      const taskId = typeof task?.id === 'string' ? task.id.trim() : '';
-      if (!taskId) {
-        throw new CrmDomainError(500, 'PROPOSAL_EFFECT_UNVERIFIED', 'Task creation did not return a valid task id.');
+      for (const ev of outcome.postCommitEvents ?? []) {
+        await deps.emitEvent(actor.orgId, ev.eventName, ev.properties);
       }
-      return {
-        task,
-        effect: {
-          type: 'create_task',
-          task_id: taskId,
-          object_slug: approval.objectSlug,
-          record_id: approval.recordId,
-          title: String(task.title ?? approval.title),
-        },
-        activitySummary: `Approved & created task '${String(task.title ?? approval.title)}' (${taskId})`,
-      };
-    } catch (err) {
-      return markFailedAndThrow(err, 'failed', 'failed');
-    }
-  }
-
-  if (approval.kind === 'log_note') {
-    try {
-      const activity = await deps.repo.createActivity(actor, {
-        object_slug: approval.objectSlug,
-        record_id: approval.recordId,
-        kind: 'note',
-        summary: approval.summary,
-        body_text: approval.bodyText,
-      });
-      const activityId = typeof activity?.id === 'string' ? activity.id.trim() : '';
-      if (!activityId) {
-        throw new CrmDomainError(
-          500,
-          'PROPOSAL_EFFECT_UNVERIFIED',
-          'Note activity creation did not return a valid activity id.',
-        );
-      }
-      return {
-        activity,
-        effect: {
-          type: 'log_note',
-          activity_id: activityId,
-          object_slug: approval.objectSlug,
-          record_id: approval.recordId,
-          summary: String(activity.summary ?? approval.summary),
-        },
-        activitySummary: `Approved & logged note on ${approval.objectSlug}: ${String(activity.summary ?? approval.summary)}`,
-      };
-    } catch (err) {
-      return markFailedAndThrow(err, 'failed', 'failed');
-    }
-  }
-
-  if (approval.kind === 'buying_committee_add') {
-    try {
-      const link = await deps.repo.createLink(actor, {
-        relation_slug: 'deal_buying_committee',
-        source_object_slug: 'deal',
-        source_record_id: approval.dealId,
-        target_object_slug: 'person',
-        target_record_id: approval.personId,
-        role: approval.role ?? 'stakeholder',
-      });
-      const linkId = typeof link?.id === 'string' ? link.id.trim() : '';
-      if (!linkId) {
-        throw new CrmDomainError(
-          500,
-          'PROPOSAL_EFFECT_UNVERIFIED',
-          'Buying committee link creation did not return a valid link id.',
-        );
-      }
-      return {
-        link,
-        effect: {
-          type: 'buying_committee_add',
-          link_id: linkId,
-          deal_id: approval.dealId,
-          person_id: approval.personId,
-          role: String(link.role ?? approval.role ?? 'stakeholder'),
-        },
-        activitySummary: `Approved & added buying committee member (${approval.personId}) to deal ${approval.dealId}`,
-      };
+      return outcome;
     } catch (err) {
       return markFailedAndThrow(err, 'failed', 'failed');
     }
   }
 
   // approval.kind === 'reply'
-  const replyTo = buildSignedRecordReplyTo(
-    actor.orgId,
-    'proposal',
-    proposalId,
-    deps.replyToDomain,
-    deps.replySigningSecret,
-  );
+  const replyTo = resolveOutboundRecordReplyTo({
+    orgId: actor.orgId,
+    targetKind: 'proposal',
+    recordId: proposalId,
+    replyToDomain: deps.replyToDomain,
+    replySigningSecret: deps.replySigningSecret,
+    fallbackReplyTo: deps.mailFrom,
+    allowArchwayHostedDefault: deps.allowArchwayHostedReplyDomain,
+  });
   try {
     const sent = await deps.mailTransport.send({
       to: [approval.recipient],

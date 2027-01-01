@@ -199,14 +199,15 @@ import {
   assertSafeHeaderValue,
   assessMailboxSyncHealth,
   buildSignedBccAddress,
-  buildSignedRecordReplyTo,
   CloudflareBccAdapter,
   dispatchCrmShadowWebhook,
   enforceRepSendPolicy,
   GmailWorkspaceAdapter,
+  isConfiguredReplyToDomain,
   MailPolicyError,
   Microsoft365GraphAdapter,
   parseImapSmtpConfig,
+  resolveOutboundRecordReplyTo,
   sealImapSmtpCredentials,
   ShadowSinkMailTransport,
   verifySignedBccAddress,
@@ -372,7 +373,7 @@ import {
 import { computeWebLeadQualification, findStarterPack, WORKSPACE_STARTER_PACKS } from './starter-packs.js';
 import { resolveProposalApproval } from './proposal-reply.js';
 import {
-  executeClaimedProposalEffect,
+  executeApprovedProposal,
   materializeAskProposalInput,
   prevalidateProposalExecution,
 } from './proposal-executor.js';
@@ -394,7 +395,8 @@ export interface CrmApiConfig {
   repo: CrmRepository;
   mail: TransactionalMailTransport;
   mailFrom: string;
-  replyToDomain: string;
+  replyToDomain?: string | null;
+  allowArchwayHostedReplyDomain?: boolean;
   replySigningSecret: string;
   portalSigningSecret?: string;
   standaloneAuthSecret?: string;
@@ -583,11 +585,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
       };
     },
   });
+  const rawReplyToDomain = cfg.replyToDomain?.trim() || null;
+  const configuredReplyToDomain = isConfiguredReplyToDomain(rawReplyToDomain, {
+    allowArchwayHostedDefault: cfg.allowArchwayHostedReplyDomain,
+  })
+    ? rawReplyToDomain!.toLowerCase().replace(/\.+$/, '')
+    : null;
   const captureInternalDomains = Array.from(
     new Set(
       [
         cfg.mailFrom?.split('@')[1]?.trim().toLowerCase(),
-        cfg.replyToDomain?.trim().toLowerCase(),
+        configuredReplyToDomain,
       ].filter((d): d is string => Boolean(d)),
     ),
   );
@@ -1022,9 +1030,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (isAgentActor(actor)) {
       return safeMailbox;
     }
+    const bccAddress =
+      configuredReplyToDomain && cfg.replySigningSecret?.trim()
+        ? buildSignedBccAddress(actor.orgId, String(mailbox.id), configuredReplyToDomain, cfg.replySigningSecret)
+        : undefined;
     return {
       ...safeMailbox,
-      bcc_address: buildSignedBccAddress(actor.orgId, String(mailbox.id), cfg.replyToDomain, cfg.replySigningSecret),
+      ...(bccAddress ? { bcc_address: bccAddress } : {}),
     };
   };
 
@@ -1054,8 +1066,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       mail_transport: {
         provider: mailTransport.provider,
         from: cfg.mailFrom,
-        reply_to_domain: cfg.replyToDomain,
-        cloudflare_bcc_ready: Boolean(cfg.replyToDomain && cfg.replySigningSecret),
+        reply_to_domain: configuredReplyToDomain,
+        cloudflare_bcc_ready: Boolean(configuredReplyToDomain && cfg.replySigningSecret?.trim()),
       },
       portals_base_url: portalsBaseUrl,
       bindings,
@@ -1458,6 +1470,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     mail: mailTransport,
     mailFrom: cfg.mailFrom,
     replyToDomain: cfg.replyToDomain,
+    allowArchwayHostedReplyDomain: cfg.allowArchwayHostedReplyDomain,
     replySigningSecret: cfg.replySigningSecret,
     portalSigningSecret: portalSecret,
     portalsBaseUrl,
@@ -5619,9 +5632,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     await phase4.assertMailboxQuotaAvailable(actor.orgId);
     const parsed = createMailboxRequestSchema.parse(await c.req.json());
     const mailbox = await phase2.createMailbox(actor, parsed);
-    const bccAddress = isAgentActor(actor)
-      ? undefined
-      : buildSignedBccAddress(actor.orgId, String(mailbox.id), cfg.replyToDomain, cfg.replySigningSecret);
+    const bccAddress =
+      isAgentActor(actor) || !configuredReplyToDomain || !cfg.replySigningSecret?.trim()
+        ? undefined
+        : buildSignedBccAddress(actor.orgId, String(mailbox.id), configuredReplyToDomain, cfg.replySigningSecret);
     return c.json({ ok: true, mailbox, ...(bccAddress ? { bcc_address: bccAddress } : {}) }, 201);
   });
 
@@ -5682,9 +5696,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
       privacy_tier: privacyTier,
       daily_send_cap: dailySendCap,
     });
-    const bccAddress = isAgentActor(actor)
-      ? undefined
-      : buildSignedBccAddress(actor.orgId, String(mailbox.id), cfg.replyToDomain, cfg.replySigningSecret);
+    const bccAddress =
+      isAgentActor(actor) || !configuredReplyToDomain || !cfg.replySigningSecret?.trim()
+        ? undefined
+        : buildSignedBccAddress(actor.orgId, String(mailbox.id), configuredReplyToDomain, cfg.replySigningSecret);
 
     let calendar: Record<string, unknown> | null = null;
     if (creds.caldavUrl) {
@@ -11274,6 +11289,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       mailTransport,
       mailFrom: cfg.mailFrom,
       replyToDomain: cfg.replyToDomain,
+      allowArchwayHostedReplyDomain: cfg.allowArchwayHostedReplyDomain,
       replySigningSecret: cfg.replySigningSecret,
       shadowEnabled: shadow?.enabled,
       resolveActorPolicy,
@@ -11368,45 +11384,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
     };
 
     const ledgerActionId = grant?.actionId ?? null;
-    // Enforce strict lifecycle: pending -> approved -> executing -> executed | failed | delivery_uncertain.
-    await wave6.updateAgentProposalDecision(actor, proposalId, {
-      status: 'approved',
-      ledgerActionId,
-      recipient: approval.kind === 'reply' ? { email: approval.recipient, personId: approval.personId } : undefined,
-    });
-    await wave6.updateAgentProposalDecision(actor, proposalId, {
-      status: 'executing',
-      ledgerActionId,
-    });
-
-    const outcome = await executeClaimedProposalEffect(proposalExecutorDeps, actor, proposal, approval, {
+    const {
+      proposal: updated,
+      outcome,
+      ledgerReceiptId,
+      ledgerReceiptPending,
+    } = await executeApprovedProposal(proposalExecutorDeps, actor, proposal, approval, {
       proposalId,
       ledgerActionId,
       hasApprovalWarrant: Boolean(grant),
       completeLedger,
-    });
-
-    let ledgerReceiptId: string | null = null;
-    try {
-      ledgerReceiptId = await completeLedger('succeeded');
-    } catch (err) {
-      await wave6
-        .updateAgentProposalDecision(actor, proposalId, {
-          status: 'delivery_uncertain',
-          ledgerActionId,
-          failureReason: err instanceof Error ? err.message : 'LEDGER_RECEIPT_UNCONFIRMED',
-          executionResult: outcome.effect,
-        })
-        .catch(() => null);
-      throw err;
-    }
-
-    const updated = await wave6.updateAgentProposalDecision(actor, proposalId, {
-      status: 'executed',
-      ledgerActionId,
-      ledgerReceiptId,
-      executionResult: outcome.effect,
-      activitySummary: outcome.activitySummary,
     });
 
     const decidedAt = new Date().toISOString();
@@ -11455,6 +11442,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       delivery_status: mailClassification?.delivery_status ?? null,
       ledgerActionId,
       ledgerReceiptId,
+      ...(ledgerReceiptPending ? { ledger_receipt_pending: true } : {}),
     });
   });
 
@@ -11929,17 +11917,20 @@ export function createCrmApp(cfg: CrmApiConfig) {
             }
           }
 
-          replyTo = buildSignedRecordReplyTo(
-            actor.orgId,
-            slug,
-            recordId,
-            cfg.replyToDomain,
-            cfg.replySigningSecret,
-          );
+          replyTo =
+            resolveOutboundRecordReplyTo({
+              orgId: actor.orgId,
+              targetKind: slug,
+              recordId,
+              replyToDomain: cfg.replyToDomain,
+              replySigningSecret: cfg.replySigningSecret,
+              fallbackReplyTo: cfg.mailFrom,
+              allowArchwayHostedDefault: cfg.allowArchwayHostedReplyDomain,
+            }) ?? null;
           const sent = await mailTransport.send({
             to: [parsed.to_email],
             from: cfg.mailFrom,
-            replyTo,
+            replyTo: replyTo ?? undefined,
             subject: parsed.subject,
             text: parsed.text,
             category: 'quote_proposal',
@@ -13266,8 +13257,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
           mail_transport: {
             provider: mailTransport.provider,
             from: cfg.mailFrom,
-            reply_to_domain: cfg.replyToDomain,
-            cloudflare_bcc_ready: Boolean(cfg.replyToDomain && cfg.replySigningSecret),
+            reply_to_domain: configuredReplyToDomain,
+            cloudflare_bcc_ready: Boolean(configuredReplyToDomain && cfg.replySigningSecret?.trim()),
           },
           portals_base_url: portalsBaseUrl,
           bindings: core.bindings,
@@ -13316,8 +13307,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
           mail_transport: {
             provider: mailTransport.provider,
             from: cfg.mailFrom,
-            reply_to_domain: cfg.replyToDomain,
-            cloudflare_bcc_ready: Boolean(cfg.replyToDomain && cfg.replySigningSecret),
+            reply_to_domain: configuredReplyToDomain,
+            cloudflare_bcc_ready: Boolean(configuredReplyToDomain && cfg.replySigningSecret?.trim()),
           },
           portals_base_url: portalsBaseUrl,
           bindings: support.bindings,

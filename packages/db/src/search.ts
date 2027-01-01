@@ -1,5 +1,5 @@
 import { withdrawConsent } from './withdraw-consent.js';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { formatCanonicalMoney, normalizeEmail } from '@archwayai/crm-contracts';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import {
@@ -61,6 +61,27 @@ export interface CreateAgentProposalInput {
   payload?: Record<string, unknown>;
   ledgerActionId?: string | null;
   ledgerReceiptId?: string | null;
+}
+
+export const DEFAULT_STALE_PROPOSAL_EXECUTING_MS = 5 * 60 * 1000;
+
+export interface InternalProposalAtomicExecutionResult<T> {
+  proposal: Record<string, unknown>;
+  result: T;
+}
+
+export interface StaleExecutingProposalItem {
+  proposal_id: string;
+  kind: string;
+  intent: string;
+  object_slug: string;
+  record_id: string;
+  ledger_action_id: string | null;
+  decided_by: string | null;
+  execution_started_at: string;
+  updated_at: string;
+  age_seconds: number;
+  recommended_action: string;
 }
 
 /**
@@ -851,8 +872,12 @@ export class CrmWave6Repository {
         }
       }
       const payloadPatch: Record<string, unknown> = {};
+      if (opts.status === 'executing') {
+        payloadPatch.execution_started_at = new Date().toISOString();
+      }
       if (opts.executionResult !== undefined && opts.executionResult !== null) {
         payloadPatch.execution_result = opts.executionResult;
+        payloadPatch.execution_effect = opts.executionResult;
       }
       if (opts.failureReason !== undefined && opts.failureReason !== null) {
         payloadPatch.failure_reason = opts.failureReason;
@@ -873,7 +898,7 @@ export class CrmWave6Repository {
            decided_at = now(),
            updated_at = now()
          WHERE id = $1 AND (
-           ($2 IN ('approved', 'declined') AND status = 'pending')
+           ($2 IN ('approved', 'declined', 'failed') AND status = 'pending')
            OR ($2 = 'executing' AND status = 'approved' AND decided_by = $6
              AND ledger_action_id IS NOT DISTINCT FROM $4)
            OR ($2 IN ('executed', 'failed', 'delivery_uncertain') AND status = 'executing' AND decided_by = $6
@@ -941,6 +966,7 @@ export class CrmWave6Repository {
             kind: row.kind,
             decline_reason: opts.declineReason ?? null,
             failure_reason: opts.failureReason ?? null,
+            execution_effect: opts.executionResult ?? null,
             execution_result: opts.executionResult ?? null,
             ledger_action_id: opts.ledgerActionId ?? null,
           }),
@@ -949,6 +975,385 @@ export class CrmWave6Repository {
       );
 
       return row;
+    });
+  }
+
+  /**
+   * Executes an internal DB-only agent proposal (claim `FOR UPDATE`, domain mutation,
+   * `'executed'` status update with `execution_effect`, activity note, and audit event)
+   * inside ONE single atomic PostgreSQL transaction.
+   */
+  async executeInternalAgentProposalTx<
+    T extends { effect: Record<string, unknown>; activitySummary: string },
+  >(
+    ctx: ActorContext,
+    proposalId: string,
+    opts: {
+      ledgerActionId?: string | null;
+      ledgerReceiptPending?: boolean;
+      runMutation: (lockedProposal: Record<string, unknown>, client: PoolClient) => Promise<T>;
+      beforeCommit?: (args: {
+        proposal: Record<string, unknown>;
+        result: T;
+        client: PoolClient;
+      }) => Promise<void> | void;
+    },
+  ): Promise<InternalProposalAtomicExecutionResult<T>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const lockedRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM public.crm_agent_proposals WHERE id = $1 FOR UPDATE`,
+        [proposalId],
+      );
+      const locked = lockedRes.rows[0];
+      if (!locked) {
+        throw new CrmDomainError(404, 'PROPOSAL_NOT_FOUND', `Agent proposal '${proposalId}' not found`);
+      }
+      if (locked.status === 'expired') {
+        throw new CrmDomainError(409, 'PROPOSAL_EXPIRED', 'This suggestion expired. Refresh to review the latest reply.');
+      }
+      if (locked.status !== 'pending') {
+        throw new CrmDomainError(
+          409,
+          'PROPOSAL_ALREADY_DECIDED',
+          'This proposal already has a decision. Refresh to review it.',
+        );
+      }
+
+      const result = await opts.runMutation(locked, client);
+
+      const payloadPatch: Record<string, unknown> = {
+        execution_effect: result.effect,
+        execution_result: result.effect,
+      };
+      if (opts.ledgerReceiptPending) {
+        payloadPatch.ledger_receipt_pending = true;
+      }
+
+      const updatedRes = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_agent_proposals
+         SET status = 'executed',
+             ledger_action_id = COALESCE($2, ledger_action_id),
+             payload_json = COALESCE(payload_json, '{}'::jsonb) || $3::jsonb,
+             decided_by = $4,
+             decided_at = now(),
+             updated_at = now()
+         WHERE id = $1 AND status = 'pending'
+         RETURNING *`,
+        [proposalId, opts.ledgerActionId ?? null, JSON.stringify(payloadPatch), ctx.actorId],
+      );
+      const row = updatedRes.rows[0];
+      if (!row) {
+        throw new CrmDomainError(
+          409,
+          'PROPOSAL_ALREADY_DECIDED',
+          'This proposal already has a decision. Refresh to review it.',
+        );
+      }
+
+      if (result.activitySummary) {
+        await client.query(
+          `INSERT INTO public.crm_activities
+             (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id, ledger_action_id, ledger_receipt_id)
+           VALUES ($1, $2, $3, 'note', $4, $5, $6, $7, NULL)`,
+          [
+            ctx.orgId,
+            String(row.object_slug),
+            String(row.record_id),
+            result.activitySummary,
+            ctx.actorKind,
+            ctx.actorId,
+            opts.ledgerActionId ?? null,
+          ],
+        );
+      }
+
+      const lifecycleAuditBase = JSON.stringify({
+        intent: row.intent,
+        kind: row.kind,
+        decline_reason: null,
+        failure_reason: null,
+        execution_effect: null,
+        execution_result: null,
+        ledger_action_id: opts.ledgerActionId ?? null,
+      });
+      const executedAuditPayload = JSON.stringify({
+        intent: row.intent,
+        kind: row.kind,
+        decline_reason: null,
+        failure_reason: null,
+        execution_effect: result.effect,
+        execution_result: result.effect,
+        ledger_action_id: opts.ledgerActionId ?? null,
+        ledger_receipt_pending: Boolean(opts.ledgerReceiptPending),
+      });
+
+      await client.query(
+        `INSERT INTO public.crm_audit_events
+           (org_id, actor_kind, actor_id, source_kind, object_slug, record_id, action, field_changes_json, ledger_receipt_id)
+         VALUES
+           ($1, $2, $3, $4, 'agent_proposal', $5, 'agent_proposal.approved', $6::jsonb, NULL),
+           ($1, $2, $3, $4, 'agent_proposal', $5, 'agent_proposal.executing', $6::jsonb, NULL),
+           ($1, $2, $3, $4, 'agent_proposal', $5, 'agent_proposal.executed', $7::jsonb, NULL)`,
+        [
+          ctx.orgId,
+          ctx.actorKind,
+          ctx.actorId,
+          ctx.sourceKind,
+          proposalId,
+          lifecycleAuditBase,
+          executedAuditPayload,
+        ],
+      );
+
+      if (opts.beforeCommit) {
+        await opts.beforeCommit({ proposal: row, result, client });
+      }
+
+      return { proposal: row, result };
+    });
+  }
+
+  /**
+   * Post-commit best-effort reconciliation attaching an Action Ledger receipt onto an
+   * already-committed `'executed'` internal proposal, or flagging `ledger_receipt_pending`
+   * without rolling back or duplicating the committed domain mutation.
+   */
+  async reconcileExecutedProposalLedgerReceipt(
+    ctx: ActorContext,
+    proposalId: string,
+    opts: { ledgerReceiptId?: string | null; error?: string | null },
+  ): Promise<Record<string, unknown> | null> {
+    const nowIso = new Date().toISOString();
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      if (opts.ledgerReceiptId?.trim()) {
+        const receiptId = opts.ledgerReceiptId.trim();
+        const res = await client.query<Record<string, unknown>>(
+          `UPDATE public.crm_agent_proposals
+           SET ledger_receipt_id = $2,
+               payload_json = (COALESCE(payload_json, '{}'::jsonb) - 'ledger_receipt_pending' - 'ledger_receipt_error' - 'ledger_receipt_failed_at')
+                              || jsonb_build_object('ledger_receipt_reconciled_at', $3::text),
+               updated_at = now()
+           WHERE id = $1 AND status = 'executed'
+           RETURNING *`,
+          [proposalId, receiptId, nowIso],
+        );
+        return res.rows[0] ?? null;
+      }
+      const errText = (opts.error ?? 'LEDGER_RECEIPT_UNCONFIRMED').slice(0, 500);
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_agent_proposals
+         SET payload_json = COALESCE(payload_json, '{}'::jsonb)
+                            || jsonb_build_object(
+                              'ledger_receipt_pending', true,
+                              'ledger_receipt_error', $2::text,
+                              'ledger_receipt_failed_at', $3::text
+                            ),
+             updated_at = now()
+         WHERE id = $1 AND status = 'executed'
+         RETURNING *`,
+        [proposalId, errText, nowIso],
+      );
+      return res.rows[0] ?? null;
+    });
+  }
+
+  /**
+   * Lists external-effect proposals stranded in `status = 'executing'` past the stale lease threshold
+   * so ops health and reconciliation tooling can surface and recover them cleanly.
+   */
+  async listStaleExecutingProposals(
+    ctx: ActorContext,
+    opts: { staleThresholdMs?: number; now?: Date; limit?: number } = {},
+  ): Promise<StaleExecutingProposalItem[]> {
+    const staleMs =
+      typeof opts.staleThresholdMs === 'number' && Number.isFinite(opts.staleThresholdMs) && opts.staleThresholdMs >= 0
+        ? Math.min(86_400_000, Math.trunc(opts.staleThresholdMs))
+        : DEFAULT_STALE_PROPOSAL_EXECUTING_MS;
+    const limit = Math.max(1, Math.min(200, Math.trunc(opts.limit ?? 50)));
+    const now = opts.now ?? new Date();
+    const nowIso = now.toISOString();
+    const staleSeconds = staleMs / 1000;
+
+    const res = await withOrgReadQuery<{
+      id: string;
+      kind: string;
+      intent: string;
+      object_slug: string;
+      record_id: string;
+      ledger_action_id: string | null;
+      decided_by: string | null;
+      effective_started_at: Date | string;
+      updated_at: Date | string;
+      age_seconds: number;
+    }>(
+      this.pool,
+      ctx.orgId,
+      `WITH executing_rows AS (
+         SELECT
+           id,
+           kind,
+           intent,
+           object_slug,
+           record_id,
+           ledger_action_id,
+           decided_by,
+           CASE
+             WHEN (payload_json->>'execution_started_at') ~ '^\\d{4}-\\d{2}-\\d{2}T'
+               THEN (payload_json->>'execution_started_at')::timestamptz
+             ELSE updated_at
+           END AS effective_started_at,
+           updated_at
+         FROM public.crm_agent_proposals
+         WHERE status = 'executing'
+       )
+       SELECT
+         id,
+         kind,
+         intent,
+         object_slug,
+         record_id,
+         ledger_action_id,
+         decided_by,
+         effective_started_at,
+         updated_at,
+         GREATEST(0, FLOOR(EXTRACT(EPOCH FROM ($1::timestamptz - effective_started_at))))::int AS age_seconds
+       FROM executing_rows
+       WHERE effective_started_at <= ($1::timestamptz - make_interval(secs => $2::double precision))
+       ORDER BY effective_started_at ASC, id ASC
+       LIMIT $3`,
+      [nowIso, staleSeconds, limit],
+    );
+
+    return res.rows.map((row) => ({
+      proposal_id: String(row.id),
+      kind: String(row.kind),
+      intent: String(row.intent),
+      object_slug: String(row.object_slug),
+      record_id: String(row.record_id),
+      ledger_action_id: row.ledger_action_id ? String(row.ledger_action_id) : null,
+      decided_by: row.decided_by ? String(row.decided_by) : null,
+      execution_started_at:
+        row.effective_started_at instanceof Date
+          ? row.effective_started_at.toISOString()
+          : new Date(String(row.effective_started_at)).toISOString(),
+      updated_at:
+        row.updated_at instanceof Date
+          ? row.updated_at.toISOString()
+          : new Date(String(row.updated_at)).toISOString(),
+      age_seconds: Number(row.age_seconds ?? 0),
+      recommended_action:
+        row.kind === 'reply_response'
+          ? 'Verify outbound provider logs, then reconcile to delivery_uncertain, executed, or failed.'
+          : 'Inspect domain record state, then reconcile stranded executing proposal.',
+    }));
+  }
+
+  /**
+   * Transitions a stale `'executing'` proposal to a terminal or operator-reconciled state
+   * (`'delivery_uncertain'`, `'failed'`, or `'executed'`) under a `FOR UPDATE` row lock.
+   */
+  async reconcileStaleExecutingProposal(
+    ctx: ActorContext,
+    proposalId: string,
+    opts: {
+      resolution?: 'delivery_uncertain' | 'failed' | 'executed';
+      reason: string;
+      executionEffect?: Record<string, unknown> | null;
+      ledgerReceiptId?: string | null;
+      staleThresholdMs?: number;
+      now?: Date;
+    },
+  ): Promise<{ alreadyResolved: boolean; proposal: Record<string, unknown> }> {
+    const resolution = opts.resolution ?? 'delivery_uncertain';
+    const staleMs =
+      typeof opts.staleThresholdMs === 'number' && Number.isFinite(opts.staleThresholdMs) && opts.staleThresholdMs >= 0
+        ? Math.min(86_400_000, Math.trunc(opts.staleThresholdMs))
+        : DEFAULT_STALE_PROPOSAL_EXECUTING_MS;
+    const now = opts.now ?? new Date();
+    const nowIso = now.toISOString();
+
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const lockedRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM public.crm_agent_proposals WHERE id = $1 FOR UPDATE`,
+        [proposalId],
+      );
+      const locked = lockedRes.rows[0];
+      if (!locked) {
+        throw new CrmDomainError(404, 'PROPOSAL_NOT_FOUND', `Agent proposal '${proposalId}' not found`);
+      }
+      if (locked.status !== 'executing') {
+        return { alreadyResolved: true, proposal: locked };
+      }
+
+      const payload = (locked.payload_json ?? {}) as Record<string, unknown>;
+      const rawStarted =
+        typeof payload.execution_started_at === 'string' && payload.execution_started_at.trim()
+          ? payload.execution_started_at
+          : String(locked.updated_at ?? '');
+      const startedMs = Date.parse(rawStarted);
+      if (Number.isFinite(startedMs) && now.getTime() - startedMs < staleMs) {
+        throw new CrmDomainError(
+          409,
+          'PROPOSAL_EXECUTION_IN_FLIGHT',
+          `Proposal '${proposalId}' is actively executing and has not exceeded the stale lease threshold.`,
+        );
+      }
+
+      const patch: Record<string, unknown> = {
+        reconciled_from_stale_executing: true,
+        reconciled_at: nowIso,
+        reconciled_by: ctx.actorId,
+        reconciled_reason: opts.reason.slice(0, 500),
+      };
+      if (resolution !== 'executed') {
+        patch.failure_reason = opts.reason.slice(0, 500);
+      }
+      if (opts.executionEffect) {
+        patch.execution_effect = opts.executionEffect;
+        patch.execution_result = opts.executionEffect;
+      }
+
+      const updRes = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_agent_proposals
+         SET status = $2,
+             decline_reason = CASE WHEN $2 = 'executed' THEN decline_reason ELSE COALESCE($3, decline_reason) END,
+             ledger_receipt_id = COALESCE($4, ledger_receipt_id),
+             payload_json = COALESCE(payload_json, '{}'::jsonb) || $5::jsonb,
+             updated_at = now()
+         WHERE id = $1 AND status = 'executing'
+         RETURNING *`,
+        [
+          proposalId,
+          resolution,
+          resolution === 'executed' ? null : opts.reason.slice(0, 500),
+          opts.ledgerReceiptId ?? null,
+          JSON.stringify(patch),
+        ],
+      );
+      const updated = updRes.rows[0]!;
+
+      await client.query(
+        `INSERT INTO public.crm_audit_events
+           (org_id, actor_kind, actor_id, source_kind, object_slug, record_id, action, field_changes_json, ledger_receipt_id)
+         VALUES ($1, $2, $3, $4, 'agent_proposal', $5, 'agent_proposal.stale_executing_reconciled', $6::jsonb, $7)`,
+        [
+          ctx.orgId,
+          ctx.actorKind,
+          ctx.actorId,
+          ctx.sourceKind,
+          proposalId,
+          JSON.stringify({
+            from_status: 'executing',
+            to_status: resolution,
+            reason: opts.reason.slice(0, 500),
+            execution_effect: opts.executionEffect ?? null,
+            ledger_action_id: updated.ledger_action_id ?? null,
+          }),
+          opts.ledgerReceiptId ?? null,
+        ],
+      );
+
+      return { alreadyResolved: false, proposal: updated };
     });
   }
 
