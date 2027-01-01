@@ -213,7 +213,7 @@ export function extractMentionHandles(text: string): string[] {
   return extractMentionedHandles(text);
 }
 
-/** Parses the `<object slug>:<record uuid>` key that the inbox gives each thread. */
+/** Parses the `<object slug>:<record uuid>` key that the inbox gives each legacy record thread. */
 export function normalizeThreadKey(
   raw: string,
 ): { threadKey: string; objectSlug: string; recordId: string } | null {
@@ -221,6 +221,26 @@ export function normalizeThreadKey(
   const [objectSlug = '', recordId = '', ...rest] = raw.trim().toLowerCase().split(':');
   if (rest.length > 0 || !OBJECT_SLUG_RE.test(objectSlug) || !UUID_RE.test(recordId)) return null;
   return { threadKey: `${objectSlug}:${recordId}`, objectSlug, recordId };
+}
+
+/** Parses a provider-threaded mailbox conversation key: `mailbox:<mailbox_uuid>:thread:<provider_thread_id>`. */
+export function parseMailboxThreadKey(
+  raw: string,
+): { threadKey: string; mailboxId: string; providerThreadId: string } | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const match = /^mailbox:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):thread:([^\r\n\0]{1,320})$/i.exec(
+    trimmed,
+  );
+  if (!match) return null;
+  const mailboxId = match[1]!.toLowerCase();
+  const providerThreadId = match[2]!.trim();
+  if (!providerThreadId || providerThreadId.length > 320) return null;
+  return {
+    threadKey: `mailbox:${mailboxId}:thread:${providerThreadId}`,
+    mailboxId,
+    providerThreadId,
+  };
 }
 
 /** The email identifies a person, so the domain only counts when there is no usable email. */
@@ -231,14 +251,27 @@ export function buildCaptureDedupeKey(emailNorm?: string | null, domain?: string
   return host ? `domain:${host}` : null;
 }
 
-function requireThreadKey(raw: string): NonNullable<ReturnType<typeof normalizeThreadKey>> {
-  const key = normalizeThreadKey(raw);
-  if (!key) throw invalid('INVALID_THREAD', 'thread_key must look like <object slug>:<record uuid>');
+function normalizeAnyThreadKey(raw: string): string | null {
+  const rec = normalizeThreadKey(raw);
+  if (rec) return rec.threadKey;
+  const mb = parseMailboxThreadKey(raw);
+  if (mb) return mb.threadKey;
+  return null;
+}
+
+function requireAnyThreadKey(raw: string): string {
+  const key = normalizeAnyThreadKey(raw);
+  if (!key) {
+    throw invalid(
+      'INVALID_THREAD',
+      'thread_key must look like <object slug>:<record uuid> or mailbox:<mailbox uuid>:thread:<provider thread id>',
+    );
+  }
   return key;
 }
 
 function validThreadKeys(threadKeys: string[]): string[] {
-  return [...new Set(threadKeys.flatMap((raw) => normalizeThreadKey(raw)?.threadKey ?? []))];
+  return [...new Set(threadKeys.flatMap((raw) => normalizeAnyThreadKey(raw) ?? []))];
 }
 
 function normalizeTags(tags: unknown): string[] {
@@ -757,8 +790,21 @@ export class CrmV22Repository {
   async upsertThreadState(ctx: ActorContext, input: UpsertThreadStateInput): Promise<InboxThreadStateRow> {
     assertCanWrite(ctx, 'change inbox threads');
     const code = 'INVALID_THREAD_STATE';
-    const key = requireThreadKey(input.thread_key);
-    if (input.object_slug !== key.objectSlug || input.record_id?.toLowerCase() !== key.recordId) {
+    const recordKey = normalizeThreadKey(input.thread_key);
+    const mailboxKey = recordKey ? null : parseMailboxThreadKey(input.thread_key);
+    if (!recordKey && !mailboxKey) {
+      throw invalid(
+        'INVALID_THREAD',
+        'thread_key must look like <object slug>:<record uuid> or mailbox:<mailbox uuid>:thread:<provider thread id>',
+      );
+    }
+    const threadKey = recordKey ? recordKey.threadKey : mailboxKey!.threadKey;
+    const objectSlug = input.object_slug?.trim().toLowerCase() ?? '';
+    const recordId = input.record_id?.trim().toLowerCase() ?? '';
+    if (!OBJECT_SLUG_RE.test(objectSlug) || !UUID_RE.test(recordId)) {
+      throw invalid(code, 'object_slug and record_id must be valid record identifiers');
+    }
+    if (recordKey && (objectSlug !== recordKey.objectSlug || recordId !== recordKey.recordId)) {
       throw invalid(code, 'object_slug and record_id must match thread_key');
     }
     const snoozedUntil = parseSnoozedUntil(input.snoozed_until);
@@ -796,9 +842,9 @@ export class CrmV22Repository {
          RETURNING *`,
         [
           ctx.orgId,
-          key.threadKey,
-          key.objectSlug,
-          key.recordId,
+          threadKey,
+          objectSlug,
+          recordId,
           status,
           assignee,
           input.priority ?? null,
@@ -855,7 +901,7 @@ export class CrmV22Repository {
   }
 
   async listThreadNotes(ctx: ActorContext, threadKey: string): Promise<InboxThreadNoteRow[]> {
-    return this.listThreadNotesByKeys(ctx, [requireThreadKey(threadKey).threadKey]);
+    return this.listThreadNotesByKeys(ctx, [requireAnyThreadKey(threadKey)]);
   }
 
   async addThreadNote(
@@ -863,7 +909,7 @@ export class CrmV22Repository {
     input: { thread_key: string; body_text: string; author_name?: string },
   ): Promise<InboxThreadNoteRow> {
     assertCanWrite(ctx, 'add thread notes');
-    const { threadKey } = requireThreadKey(input.thread_key);
+    const threadKey = requireAnyThreadKey(input.thread_key);
     const body = input.body_text?.trim();
     if (!body || body.length > MAX_NOTE) {
       throw invalid('INVALID_THREAD_NOTE', `body_text is required and must be at most ${MAX_NOTE} characters`);

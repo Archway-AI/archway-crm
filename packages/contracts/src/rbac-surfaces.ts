@@ -353,6 +353,7 @@ const RESTRICTED_EMAIL_TEXT = 'Email details are restricted by your role policy'
 function redactInboxMessage(message: Row): Row {
   const out: Row = { ...message };
   if ('summary' in out) out.summary = RESTRICTED_EMAIL_TEXT;
+  if ('subject_metadata' in out) out.subject_metadata = null;
   if ('body_text' in out) out.body_text = null;
   if (out.actor_kind === 'buyer' || String(out.actor_id ?? '').includes('@')) out.actor_id = 'restricted';
   return out;

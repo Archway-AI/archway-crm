@@ -170,6 +170,7 @@ interface InboxThread {
   mailbox_id?: string | null;
   mailbox_email?: string | null;
   mailbox_provider?: string | null;
+  provider_thread_id?: string | null;
   thread_id?: string | null;
   in_reply_to_message_id?: string | null;
   latest_direction: 'inbound' | 'outbound';
@@ -324,7 +325,25 @@ function formatWakeTime(iso: string | null | undefined): string {
 }
 
 function threadSubject(subject: string) {
-  return subject.replace(/^(Inbound reply from |Email to )[^:\n]+:\s*/i, '');
+  return subject
+    .replace(/^\[Simulated \([^)]+\)\]\s*/i, '')
+    .replace(/^(?:Inbound reply from |Email from |Email via [^\n:]+ to |Email to )[^:\n]+:\s*/i, '')
+    .trim();
+}
+
+export function resolveDefaultReplySubject(
+  thread?: { latest_subject?: string | null; record_title?: string | null } | null,
+): string {
+  if (!thread) return 'Re: ';
+  const rawLatest = (thread.latest_subject ?? '').trim();
+  const isRedacted =
+    !rawLatest ||
+    /\[subject redacted\b/i.test(rawLatest) ||
+    /^Email details are restricted by your role policy$/i.test(rawLatest);
+  const cleanLatest = isRedacted ? '' : threadSubject(rawLatest);
+  const base = cleanLatest || (thread.record_title ?? '').trim();
+  if (!base) return 'Re: ';
+  return /^re:\s*/i.test(base) ? base : `Re: ${base}`;
 }
 
 function messageLabel(message: InboxMessage): string {
@@ -380,6 +399,10 @@ export function InboxWorkspace({
   }, []);
   const [threadsKnown, setThreadsKnown] = useState(hasInitial);
   const [threads, setThreads] = useState<InboxThread[]>(initialThreads);
+  const [nextCursor, setNextCursor] = useState<string | null>(
+    hasInitial && typeof initialData?.next_cursor === 'string' ? initialData.next_cursor : null,
+  );
+  const [loadingMoreThreads, setLoadingMoreThreads] = useState(false);
   const [templates, setTemplates] = useState<EmailTemplateRow[]>(initialTemplates);
   const [cadences, setCadences] = useState<CadenceRunRow[]>(initialCadences);
   const [liveCadenceCount, setLiveCadenceCount] = useState<number | null>(null);
@@ -489,6 +512,7 @@ export function InboxWorkspace({
         setTransport(asObject(bootRes.integrations?.mail_transport));
         const loadedThreads: InboxThread[] = bootRes.threads;
         setThreads(loadedThreads);
+        setNextCursor(typeof bootRes.next_cursor === 'string' ? bootRes.next_cursor : null);
         setSelectedThreadKey((key) => key || (loadedThreads[0]?.thread_key ?? ''));
         if (Array.isArray(bootRes.templates)) setTemplates(bootRes.templates);
         if (Array.isArray(bootRes.cadences)) setCadences(bootRes.cadences);
@@ -536,6 +560,7 @@ export function InboxWorkspace({
       }
       const loadedThreads: InboxThread[] = Array.isArray(tRes?.threads) ? tRes.threads : [];
       setThreads(loadedThreads);
+      setNextCursor(typeof tRes?.next_cursor === 'string' ? tRes.next_cursor : null);
       setSelectedThreadKey((key) => key || (loadedThreads[0]?.thread_key ?? ''));
 
       if (Array.isArray(tplRes?.templates)) setTemplates(tplRes.templates);
@@ -607,7 +632,35 @@ export function InboxWorkspace({
   const replyIsShadowTransport = transportProvider === 'shadow_sink' || transportProvider === 'shadow';
   const replyIsSimulatedTransport =
     replyIsShadowTransport || (!selectedReplyMailbox && transportProvider === 'sandbox');
-  const replySubject = replyDraft.subject ?? `Re: ${activeThread?.record_title ?? ''}`;
+  const loadMoreThreads = async () => {
+    if (!nextCursor || loadingMoreThreads) return;
+    setLoadingMoreThreads(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/crm/inbox/threads?cursor=${encodeURIComponent(nextCursor)}&limit=50`);
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        threads?: InboxThread[];
+        next_cursor?: string | null;
+      } | null;
+      if (!res.ok || !json?.ok || !Array.isArray(json.threads)) {
+        setErrorMsg('Unable to load additional threads.');
+        return;
+      }
+      setThreads((prev) => {
+        const seen = new Set(prev.map((t) => t.thread_key));
+        const appended = json.threads!.filter((t) => !seen.has(t.thread_key));
+        return [...prev, ...appended];
+      });
+      setNextCursor(typeof json.next_cursor === 'string' ? json.next_cursor : null);
+    } catch {
+      setErrorMsg('Unable to load additional threads.');
+    } finally {
+      setLoadingMoreThreads(false);
+    }
+  };
+
+  const replySubject = replyDraft.subject ?? resolveDefaultReplySubject(activeThread);
   const replyBody = replyDraft.body ?? '';
   const retainedEmail = activeThread ? deliveryWarnings[activeThread.thread_key] : undefined;
   const unresolvedReplyFields = extractTemplateVariables(`${replySubject}\n${replyBody}`);
@@ -692,7 +745,7 @@ export function InboxWorkspace({
         text: replyBody,
         mailboxId: selectedReplyMailboxId || undefined,
         threadMailboxId: activeThread.mailbox_id ?? null,
-        threadId: activeThread.thread_id ?? undefined,
+        threadId: activeThread.provider_thread_id ?? activeThread.thread_id ?? undefined,
         inReplyToMessageId: activeThread.in_reply_to_message_id ?? undefined,
       });
     const warn = () => setDeliveryWarnings(prev => ({...prev, [activeThread.thread_key]:submission}));
@@ -1196,13 +1249,23 @@ export function InboxWorkspace({
 
                       {replyDrafts[t.thread_key]?.body?.trim() && !deliveryWarnings[t.thread_key] &&
                         (replyDrafts[t.thread_key]?.recipient ?? t.contact_email) && threadEffectiveReplySenderEmail &&
-                        (replyDrafts[t.thread_key]?.subject ?? t.record_title).trim() &&
+                        (replyDrafts[t.thread_key]?.subject ?? resolveDefaultReplySubject(t)).trim() &&
                         !extractTemplateVariables([replyDrafts[t.thread_key]?.body, replyDrafts[t.thread_key]?.subject].join(' ')).length ? <small><span className="crm-assistant-mark" aria-hidden>A</span> Reply ready</small> :
                         t.latest_direction === 'inbound' && triageStatus(t.triage_state ?? DEFAULT_TRIAGE) === 'open' && <small className="crm-state" data-tone="warn">Needs a reply</small>}
                       <TriageBadges thread={t} />
                     </button>
                   );
                 })}
+                {nextCursor && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={loadingMoreThreads}
+                    onClick={() => void loadMoreThreads()}
+                  >
+                    {loadingMoreThreads ? 'Loading more…' : 'Load more conversations'}
+                  </Button>
+                )}
               </div>
             )}
           </div>
@@ -1967,6 +2030,9 @@ export function classifyInboxReplyResponse(
         reconnectRequired: true,
         reconnectHref: MAILBOX_RECONNECT_HREF,
       };
+    }
+    if (errorCode === 'EMAIL_DELIVERY_UNCERTAIN' || errorCode === 'MAILBOX_SEND_DELIVERY_UNCERTAIN') {
+      return { kind: 'unconfirmed' };
     }
     const failure = response
       ? emailFailure(response, {

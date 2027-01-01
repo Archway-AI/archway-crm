@@ -8,8 +8,10 @@ import {
   CrmPhase2Repository,
   CrmRepository,
   CrmV24Repository,
+  isLivePostgresPool,
   isReleasedDispatchReceipt,
   openSequenceRuns,
+  reserveMailboxDailySendSlotOnClient,
   withOrgReadQuery,
   withOrgTx,
   withOrgWriteQuery,
@@ -946,83 +948,124 @@ export async function advanceRepCadenceStep(
 
   const transport = deps.shadow?.enabled ? 'shadow' : sealedSend || adapter ? 'adapter' : 'sandbox';
   const idempotencyKey = `cadence_${run.id}_step_${stepIdx}`;
+  const dailySendCap = Number(state.mailbox.daily_send_cap ?? 100);
 
-  // Commit the unique claim before transport. A timeout or crash never releases it.
-  const decision = await withOrgTx(deps.pool, ctx.orgId, async client => {
-    const { rows: [current] } = await client.query<{
-      status: string;
-      current_step: number;
-      consent_state: string;
-      has_inbound_reply: boolean;
-      mailbox_cursor_json?: Record<string, unknown> | null;
-    }>(
-      `SELECT r.status, r.current_step, p.consent_state,
-              mb.cursor_json AS mailbox_cursor_json,
-              EXISTS (SELECT 1 FROM public.crm_mailbox_sync_events m
-                      WHERE m.person_id = r.person_id AND m.direction = 'inbound'
-                        AND m.occurred_at >= r.started_at) AS has_inbound_reply
-       FROM public.crm_cadence_runs r
-       JOIN public.crm_people p ON p.org_id = r.org_id AND p.id = r.person_id
-       JOIN public.crm_mailboxes mb ON mb.org_id = r.org_id AND mb.id = r.mailbox_id
-       WHERE r.id = $1 AND r.person_id = $2 AND r.mailbox_id = $3
-         AND p.primary_email_norm = $4 AND p.archived_at IS NULL
-         AND (NOT $5::boolean OR r.next_run_at IS NULL OR r.next_run_at <= now())
-       FOR UPDATE OF r SKIP LOCKED`,
-      [cadenceRunId, run.person_id, mailboxId, toEmail, opts.scheduled === true],
-    );
-    if (!current || current.status !== 'active' || current.current_step !== stepIdx) return 'noop';
-    if (current.consent_state === 'withdrawn') return 'stopped_consent';
-    if (current.has_inbound_reply) return 'stopped_reply';
-    if (!assessMailboxSyncHealth(current.mailbox_cursor_json, { now, maxStaleMs, requireFreshSync }).healthy) {
-      return 'deferred_mailbox_unhealthy';
+  class DailyCapExceededRollback extends Error {
+    constructor() {
+      super('DAILY_SEND_CAP_REACHED');
     }
-    const latestHold = await commercialHold(person.id);
-    if (latestHold === 'noop') return 'noop';
-    if (latestHold) return (await markPausedForEligibility(latestHold)).outcome;
-    const claim = await client.query<{ reclaimed?: boolean }>(
-      `INSERT INTO public.crm_cadence_dispatch_claims (org_id, run_id, step_index, transport)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (org_id, run_id, step_index) DO UPDATE
-         SET receipt_id = NULL, acknowledged_at = NULL
-         WHERE starts_with(public.crm_cadence_dispatch_claims.receipt_id, $5)
-       RETURNING (xmax <> 0) AS reclaimed`,
-      [ctx.orgId, cadenceRunId, stepIdx, transport, CADENCE_DISPATCH_RELEASED_PREFIX],
-    );
-    if (claim.rowCount !== 1) return 'noop';
-    if (claim.rows[0]?.reclaimed === true) {
-      const auditSourceKind =
-        ctx.sourceKind === 'ui' ||
-        ctx.sourceKind === 'api' ||
-        ctx.sourceKind === 'agent' ||
-        ctx.sourceKind === 'flow' ||
-        ctx.sourceKind === 'sync' ||
-        ctx.sourceKind === 'bulk' ||
-        ctx.sourceKind === 'cli'
-          ? ctx.sourceKind
-          : 'flow';
-      const auditActorKind =
-        ctx.actorKind === 'person' ||
-        ctx.actorKind === 'agent' ||
-        ctx.actorKind === 'flow' ||
-        ctx.actorKind === 'sync'
-          ? ctx.actorKind
-          : 'flow';
-      await client.query(
-        `INSERT INTO public.crm_audit_events
-           (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json, occurred_at)
-         VALUES ($1, 'cadence_run', $2::uuid, 'cadence_dispatch.reclaimed_for_retry', $3, $4, $5, $6::jsonb, clock_timestamp())`,
-        [
-          ctx.orgId,
-          cadenceRunId,
-          auditSourceKind,
-          auditActorKind,
-          ctx.actorId || 'crm-durable-worker',
-          JSON.stringify({ run_id: cadenceRunId, step_index: stepIdx, transport }),
-        ],
+  }
+
+  // Commit the unique claim (and atomic daily send cap slot for live adapter sends)
+  // before transport. A timeout or crash never releases it; cap exhaustion rolls back
+  // the dispatch claim cleanly so the step defers without wedging.
+  let decision:
+    | 'claimed'
+    | 'noop'
+    | 'stopped_consent'
+    | 'stopped_reply'
+    | 'deferred_mailbox_unhealthy'
+    | 'deferred_daily_cap'
+    | 'paused_outbound_interlock'
+    | 'paused_existing_customer'
+    | 'paused_support_escalation';
+  try {
+    decision = await withOrgTx(deps.pool, ctx.orgId, async client => {
+      const { rows: [current] } = await client.query<{
+        status: string;
+        current_step: number;
+        consent_state: string;
+        has_inbound_reply: boolean;
+        mailbox_cursor_json?: Record<string, unknown> | null;
+      }>(
+        `SELECT r.status, r.current_step, p.consent_state,
+                mb.cursor_json AS mailbox_cursor_json,
+                EXISTS (SELECT 1 FROM public.crm_mailbox_sync_events m
+                        WHERE m.person_id = r.person_id AND m.direction = 'inbound'
+                          AND m.occurred_at >= r.started_at) AS has_inbound_reply
+         FROM public.crm_cadence_runs r
+         JOIN public.crm_people p ON p.org_id = r.org_id AND p.id = r.person_id
+         JOIN public.crm_mailboxes mb ON mb.org_id = r.org_id AND mb.id = r.mailbox_id
+         WHERE r.id = $1 AND r.person_id = $2 AND r.mailbox_id = $3
+           AND p.primary_email_norm = $4 AND p.archived_at IS NULL
+           AND (NOT $5::boolean OR r.next_run_at IS NULL OR r.next_run_at <= now())
+         FOR UPDATE OF r SKIP LOCKED`,
+        [cadenceRunId, run.person_id, mailboxId, toEmail, opts.scheduled === true],
       );
+      if (!current || current.status !== 'active' || current.current_step !== stepIdx) return 'noop';
+      if (current.consent_state === 'withdrawn') return 'stopped_consent';
+      if (current.has_inbound_reply) return 'stopped_reply';
+      if (!assessMailboxSyncHealth(current.mailbox_cursor_json, { now, maxStaleMs, requireFreshSync }).healthy) {
+        return 'deferred_mailbox_unhealthy';
+      }
+      const latestHold = await commercialHold(person.id);
+      if (latestHold === 'noop') return 'noop';
+      if (latestHold) return (await markPausedForEligibility(latestHold)).outcome;
+      const claim = await client.query<{ reclaimed?: boolean }>(
+        `INSERT INTO public.crm_cadence_dispatch_claims (org_id, run_id, step_index, transport)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (org_id, run_id, step_index) DO UPDATE
+           SET receipt_id = NULL, acknowledged_at = NULL
+           WHERE starts_with(public.crm_cadence_dispatch_claims.receipt_id, $5)
+         RETURNING (xmax <> 0) AS reclaimed`,
+        [ctx.orgId, cadenceRunId, stepIdx, transport, CADENCE_DISPATCH_RELEASED_PREFIX],
+      );
+      if (claim.rowCount !== 1) return 'noop';
+      if (transport === 'adapter' && isLivePostgresPool(deps.pool)) {
+        const reserved = await reserveMailboxDailySendSlotOnClient(client, {
+          mailboxId,
+          dailyCap: dailySendCap,
+          now,
+        });
+        if (!reserved.allowed) {
+          throw new DailyCapExceededRollback();
+        }
+      }
+      if (claim.rows[0]?.reclaimed === true) {
+        const auditSourceKind =
+          ctx.sourceKind === 'ui' ||
+          ctx.sourceKind === 'api' ||
+          ctx.sourceKind === 'agent' ||
+          ctx.sourceKind === 'flow' ||
+          ctx.sourceKind === 'sync' ||
+          ctx.sourceKind === 'bulk' ||
+          ctx.sourceKind === 'cli'
+            ? ctx.sourceKind
+            : 'flow';
+        const auditActorKind =
+          ctx.actorKind === 'person' ||
+          ctx.actorKind === 'agent' ||
+          ctx.actorKind === 'flow' ||
+          ctx.actorKind === 'sync'
+            ? ctx.actorKind
+            : 'flow';
+        await client.query(
+          `INSERT INTO public.crm_audit_events
+             (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json, occurred_at)
+           VALUES ($1, 'cadence_run', $2::uuid, 'cadence_dispatch.reclaimed_for_retry', $3, $4, $5, $6::jsonb, clock_timestamp())`,
+          [
+            ctx.orgId,
+            cadenceRunId,
+            auditSourceKind,
+            auditActorKind,
+            ctx.actorId || 'crm-durable-worker',
+            JSON.stringify({ run_id: cadenceRunId, step_index: stepIdx, transport }),
+          ],
+        );
+      }
+      return 'claimed';
+    });
+  } catch (err) {
+    if (err instanceof DailyCapExceededRollback) {
+      const result = await withOrgTx(deps.pool, ctx.orgId, client => client.query(
+        `UPDATE public.crm_cadence_runs SET next_run_at = $2::timestamptz + interval '12 hours', updated_at = now()
+         WHERE id = $1 AND status = 'active' AND current_step = $3`,
+        [cadenceRunId, now.toISOString(), stepIdx],
+      ));
+      return { cadenceRunId, outcome: result.rowCount ? 'deferred_daily_cap' : 'noop' };
     }
-    return 'claimed';
-  });
+    throw err;
+  }
   if (decision === 'stopped_consent') return markStopped(decision, 'Recipient withdrew consent');
   if (decision === 'stopped_reply') return markStopped(decision, 'Inbound reply detected on mailbox timeline');
   if (decision === 'deferred_mailbox_unhealthy') {
@@ -1082,6 +1125,8 @@ export async function advanceRepCadenceStep(
   }
 
   let externalMessageId: string;
+  let sentThreadId: string | null = null;
+  let sentRfcMessageId: string | null = null;
   if (deps.shadow?.enabled) {
     const sunk = await dispatchCrmShadowWebhook(
       deps.shadow,
@@ -1121,6 +1166,8 @@ export async function advanceRepCadenceStep(
     };
     const sent = sealedSend ? await sealedSend(message) : await adapter!.send(message, { accessToken });
     externalMessageId = sent.externalMessageId;
+    sentThreadId = sent.threadId ?? null;
+    sentRfcMessageId = sent.rfcMessageId ?? null;
   } else {
     externalMessageId = `cadence_sbx_${idempotencyKey}`;
   }
@@ -1157,6 +1204,8 @@ export async function advanceRepCadenceStep(
   const redacted = applyPrivacyTier(
     {
       externalMessageId,
+      threadId: sentThreadId,
+      rfcMessageId: sentRfcMessageId,
       direction: 'outbound',
       fromEmail: String(state.mailbox.email_address),
       toEmails: [toEmail],

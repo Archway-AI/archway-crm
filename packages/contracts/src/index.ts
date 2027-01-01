@@ -356,7 +356,9 @@ export const syncMailboxRequestSchema = z.object({
     .array(
       z.object({
         external_message_id: z.string().min(1).max(256),
-        thread_id: z.string().max(256).optional(),
+        thread_id: z.string().max(320).optional(),
+        rfc_message_id: safeEmailHeaderTokenSchema.optional(),
+        in_reply_to: safeEmailHeaderTokenSchema.optional(),
         direction: z.enum(['inbound', 'outbound']),
         from_email: z.string().min(3).max(255),
         to_emails: z.array(z.string().min(3).max(255)).min(1),
@@ -384,6 +386,9 @@ export const sendMailboxEmailRequestSchema = z.object({
 export const inboundBccWebhookSchema = z.object({
   bcc_address: z.string().email(),
   external_message_id: z.string().min(1).max(256),
+  thread_id: safeEmailHeaderTokenSchema.optional(),
+  rfc_message_id: safeEmailHeaderTokenSchema.optional(),
+  in_reply_to: safeEmailHeaderTokenSchema.optional(),
   from_email: z.string().min(3).max(255),
   to_emails: z.array(z.string().min(3).max(255)).min(1),
   subject: z.string().max(500).default(''),
@@ -394,6 +399,9 @@ export const inboundBccWebhookSchema = z.object({
 export const inboundReplyWebhookSchema = z.object({
   reply_address: z.string().email(),
   external_message_id: z.string().min(1).max(256),
+  thread_id: safeEmailHeaderTokenSchema.optional(),
+  rfc_message_id: safeEmailHeaderTokenSchema.optional(),
+  in_reply_to: safeEmailHeaderTokenSchema.optional(),
   from_email: z.string().min(3).max(255),
   to_emails: z.array(z.string().min(3).max(255)).min(1),
   subject: z.string().max(500).default(''),

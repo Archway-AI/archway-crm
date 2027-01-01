@@ -8,7 +8,7 @@
 
 Archway CRM is an open-source, self-hosted Postgres CRM for technical founders and their AI agents. Own your customer data in PostgreSQL, manage prospects, deals, and quotes, and give agents scoped access to your sales pipeline with human approval before consequential actions run.
 
-- **Own your data.** Single PostgreSQL 18 database with 96 tenant-scoped `FORCE ROW LEVEL SECURITY` tables across 33 SQL migrations, lossless CSV and paginated NDJSON exports, Apache-2.0 license, zero `ee/` paywalls, and no Redis, Kafka, or Temporal requirement.
+- **Own your data.** Single PostgreSQL 18 database with 98 tenant-scoped `FORCE ROW LEVEL SECURITY` tables across 34 SQL migrations, lossless CSV and paginated NDJSON exports, Apache-2.0 license, zero `ee/` paywalls, and no Redis, Kafka, or Temporal requirement.
 - **Run your sales process.** Contacts, companies, deals, zero-DDL custom objects, multi-pipeline stages, tasks, mailbox sync, quotes with downloadable PDF order forms, and interactive Astro 5 Buyer Deal Rooms.
 - **Control your agents.** Default-deny 94-tool MCP `2025-06-18` server (`@archwayai/crm-mcp`) with exact-name tool allowlists, 9 warrant-annotated high-risk tools paused behind single-use approval warrants (`war_v1` or standalone local `war_local_v1`), cross-process PostgreSQL hourly mutation budgets, a `/governance?warrant=<actionId>` approval inbox, unified `DeliveryStatus` (`simulated` vs `provider_accepted`) parity, and append-only audit history.
 - **Bring your providers.** Connect your own Gmail, Microsoft 365, IMAP/SMTP, Resend, AWS SES, Apollo, Slack, and AI models behind `$secretRef` pointers (`env:` or `connect:`) or AES-256-GCM sealed OAuth vault bindings without bundling a proprietary contact database.
@@ -46,7 +46,7 @@ To try a **seeded demo workspace** (`b2b-core` SaaS sample records including `Ac
 ./deploy/single-host/up.sh --seed
 ```
 
-`./deploy/single-host/up.sh` generates random local secrets in `deploy/.env` (mode `0600`), including `ARCHWAY_CRM_SESSION_SECRET`, `CRM_VAULT_MASTER_KEY`, `CRM_PORTAL_SIGNING_SECRET`, and `CRM_REPLY_SIGNING_SECRET`, with `ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL=0`. It runs migrations `0001` through `0033` as `crm_admin` to provision the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`) and starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`. Pass `--pack b2b-wholesale-commerce` or `--pack agency-partnerships` to `archway-crm seed` for optional vertical starter packs.
+`./deploy/single-host/up.sh` generates random local secrets in `deploy/.env` (mode `0600`), including `ARCHWAY_CRM_SESSION_SECRET`, `CRM_VAULT_MASTER_KEY`, `CRM_PORTAL_SIGNING_SECRET`, and `CRM_REPLY_SIGNING_SECRET`, with `ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL=0`. It runs migrations `0001` through `0034` as `crm_admin` to provision the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`) and starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`. Pass `--pack b2b-wholesale-commerce` or `--pack agency-partnerships` to `archway-crm seed` for optional vertical starter packs.
 
 Initial installation gives you a local loopback stack with sandbox mail. Before exposing Archway CRM to real traffic or migrating customer data, configure your hosted HTTPS origins and providers:
 
@@ -85,7 +85,7 @@ To start the optional local Temporal dev server (`http://127.0.0.1:8234/`, overr
 Archway CRM separates live local database and browser verification from live third-party provider account checks:
 
 - **Single-host smoke check (requires `--seed`).** Run `node --env-file=deploy/.env scripts/smoke-standalone.mjs` against a stack started with `./deploy/single-host/up.sh --seed`. The smoke script expects the seeded `b2b-core` workspace (`Acme Cloud Systems`) and verifies fail-closed auth, the API, pipeline board, local warrants, CSV export, and workspace SSR.
-- **Live PostgreSQL 18 and loopback HTTP acceptance suite (`pnpm run verify:founder`).** Run `CRM_TEST_DATABASE_URL="postgres://..." pnpm run verify:founder` to execute all 33 founder acceptance journeys against real PostgreSQL 18 (`96` `FORCE RLS` tables across `33` migrations, `NOSUPERUSER NOBYPASSRLS`) and real loopback HTTP (`@hono/node-server` + `fetch()`) with deterministic local adapters. Journey 26 runs a real `pg_dump` to a fresh database `psql` restore, verifies `deploy/single-host/verify-restore.sql` (`CRM_RESTORE_READY`), and reconciles business row, dispatch claim, buyer-outbox, and agent mutation budget counts.
+- **Live PostgreSQL 18 and loopback HTTP acceptance suite (`pnpm run verify:founder`).** Run `CRM_TEST_DATABASE_URL="postgres://..." pnpm run verify:founder` to execute all 33 founder acceptance journeys against real PostgreSQL 18 (`98` `FORCE RLS` tables across `34` migrations, `NOSUPERUSER NOBYPASSRLS`) and real loopback HTTP (`@hono/node-server` + `fetch()`) with deterministic local adapters. Journey 26 runs a real `pg_dump` to a fresh database `psql` restore, verifies `deploy/single-host/verify-restore.sql` (`CRM_RESTORE_READY`), and reconciles business row, dispatch claim, buyer-outbox, and agent mutation budget counts.
 - **Production-backed browser E2E (`CRM_REQUIRE_BROWSER=1 pnpm run verify:ui:prod`).** Runs headless Chromium against live `crm-api` and PostgreSQL 18 with zero preview fallback, covering both the Next.js operator app and Astro buyer portals. Always pass `CRM_REQUIRE_BROWSER=1` so a missing browser fails instead of skipping.
 - **Full release verification gate (`pnpm run verify:release`).** Requires pre-built artifacts (run `pnpm run build` first) and runs workspace invariants (`check`, `check:test`), AST ratchets (`test:db-loop-ratchet`, `test:source-grep-ratchet`), the 33-journey PostgreSQL 18 suite (`verify:founder`), and mandatory Next.js + Astro Chromium E2E (`CRM_REQUIRE_BROWSER=1 verify:ui:prod`) in one fail-closed command.
 - **Live third-party account checks.** Real external Gmail, Microsoft 365, Apollo, Slack, and transactional mail (Resend or AWS SES) account checks require operator credentials and remain explicit pre-release gates in [docs/OSS-RELEASE-CHECKLIST.md](docs/OSS-RELEASE-CHECKLIST.md).
@@ -126,7 +126,7 @@ Use Archway as your self-hosted CRM and governed sales workspace. Bring Apollo o
 | Dimension | Archway CRM | Attio | Folk | HubSpot Sales Hub | Apollo (with BYO enrichment in Archway) | Twenty |
 | --- | --- | --- | --- | --- | --- | --- |
 | License and paywalls | Apache-2.0, zero `ee/` directories (enforced in CI) | Proprietary SaaS | Proprietary SaaS | Proprietary SaaS | Proprietary SaaS | AGPL-3.0 plus Enterprise license |
-| Hosting and database | Self-hosted single PostgreSQL 18 (96 `FORCE RLS` tables, zero Redis or Kafka) | Managed SaaS | Managed SaaS | Managed SaaS | Managed SaaS | Self-hostable (PostgreSQL, Redis, worker) |
+| Hosting and database | Self-hosted single PostgreSQL 18 (98 `FORCE RLS` tables, zero Redis or Kafka) | Managed SaaS | Managed SaaS | Managed SaaS | Managed SaaS | Self-hostable (PostgreSQL, Redis, worker) |
 | Custom objects and data model | Zero-DDL JSONB + typed side-index (`O(1)` `pg_catalog`); Attio multi-value cells import primary domain and email first | Flexible objects, list attributes, multi-value fields | Lightweight contacts, groups, workflow fields | Enterprise-tier custom objects | Fixed sales engagement schema | Runtime per-workspace DDL tables |
 | Sales pipeline, CPQ, and buyer rooms | Multi-pipeline boards, exact integer-cents FX quotes, downloadable PDFs, Astro 5 Buyer Deal Rooms, duration-aware bookings + `btree_gist` | Pipeline views; no built-in CPQ or buyer rooms | Pipeline and relationship tracking; no built-in CPQ | Full Sales Hub and Commerce ecosystem | Sequences and deal tracking; no CPQ or buyer rooms | Pipeline boards; no built-in CPQ or buyer rooms |
 | Prospecting and enrichment | Two-step BYO Apollo modal (`ApolloProspectModal`) and REST API + waterfall enrichers; no bundled contact database or phone dialer | Enrichment built into SaaS plans | Built-in enrichment and browser clipper | Breeze enrichment on paid plans | Native proprietary contact database, phone data, and multichannel dialer | API and third-party integrations |
@@ -141,7 +141,7 @@ flowchart LR
   PORTALS["Buyer Portals (Astro 5, :4321)"] --> API
   AGENTS["AI Agents, CLI and SDKs (/v1/mcp)"] --> API
   API --> KERNEL["crm-kernel (Rust / WASM)"]
-  API --> PG[("PostgreSQL 18 (96 FORCE RLS tables)")]
+  API --> PG[("PostgreSQL 18 (98 FORCE RLS tables)")]
   API --> LEDGER["Approval Gate (Local PG or Action Ledger warrants)"]
   WORKER["Background Worker (PostgreSQL polling)"] --> PG
   WORKER --> MAIL["Mail and Sync (Gmail, M365, IMAP, Resend, SES)"]

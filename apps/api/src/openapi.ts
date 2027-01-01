@@ -670,6 +670,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     }),
     InboxEnvelope: envelope({
       threads: anyArr,
+      next_cursor: { type: ['string', 'null'] },
       thread: anyObj,
       notes: anyArr,
       note: anyObj,
@@ -2184,10 +2185,10 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   });
   route('post', '/v1/objects/{slug}/records/{id}/compose-email', {
     tags: ['Records'],
-    summary: 'Send a 1:1 email directly from Record 360 with consent enforcement and timeline logging',
+    summary: 'Send a 1:1 email directly from Record 360 with durable outbound intent idempotency, consent enforcement, and timeline logging',
     body: 'ComposeRecordEmailRequest',
     response: 'MailboxEnvelope',
-    errors: ['403', '422'],
+    errors: ['403', '409', '422'],
   });
   route('get', '/v1/objects/{slug}/records/{id}/documents', {
     tags: ['Documents'],
@@ -2953,8 +2954,15 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   });
   route('get', '/v1/inbox/threads', {
     tags: ['Inbox & Sequences'],
-    summary: 'List unified inbound and outbound email threads grouped by CRM record',
+    summary: 'List cursor-paginated inbound and outbound email conversations grouped by provider thread or CRM record',
+    params: [
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 100 }),
+      qParam('cursor'),
+      qParam('status'),
+      qParam('assignee'),
+    ],
     response: 'InboxEnvelope',
+    errors: ['422'],
   });
   route('patch', '/v1/inbox/threads/{threadKey}/state', {
     tags: ['Inbox & Sequences'],
@@ -4031,7 +4039,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   });
   route('get', '/v1/inbox/bootstrap', {
     tags: ['Inbox & Sequences'],
-    summary: 'Fetch inbox threads, email templates, cadences, mailboxes, people, deals, and sequence templates in one request',
+    summary: 'Fetch cursor-paginated inbox threads (with next_cursor), email templates, cadences, mailboxes, people, deals, and sequence templates in one request',
     response: 'InboxEnvelope',
   });
   route('get', '/v1/catalog/bootstrap', {
@@ -4320,7 +4328,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       title: 'Archway CRM API',
       version: '2.7.0',
       summary:
-        'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS (96 tables) and Action Ledger approvals.',
+        'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS (98 tables) and Action Ledger approvals.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers:

@@ -197,7 +197,7 @@ describe('OpenAPI 3.1 route coverage, typed $ref schemas, and gzipped byte budge
     const gzipBytes = gzipSync(Buffer.from(json, 'utf8')).length;
 
     assert.equal(spec.openapi, '3.1.0');
-    assert.match(spec.info.summary, /96 tables/);
+    assert.match(spec.info.summary, /98 tables/);
     assert.ok(
       gzipBytes < 65_000,
       `expected gzipped OpenAPI < 65,000 bytes, got ${gzipBytes} bytes`,

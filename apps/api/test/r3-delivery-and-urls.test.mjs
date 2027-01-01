@@ -639,18 +639,23 @@ describe('R3 P0-7 live PG18: compose-email simulation parity, mailbox/thread rou
     assert.equal((await revokedRes.json()).error.code, 'MAILBOX_CREDENTIALS_UNAVAILABLE');
     assert.equal(gmailApiCalls.length, 1);
 
-    // 6. GET /v1/inbox/threads exposes mailbox_id, mailbox_email, mailbox_provider, and in_reply_to_message_id
+    // 6. GET /v1/inbox/threads exposes provider-threaded conversation with mailbox_id, mailbox_email, mailbox_provider, provider_thread_id, and real RFC in_reply_to_message_id
     const threadsRes = await app.fetch(
       new Request('http://local/v1/inbox/threads', { headers: authHeaders() }),
     );
     assert.equal(threadsRes.status, 200);
     const threadsJson = await threadsRes.json();
-    const personThread = threadsJson.threads.find((t) => t.thread_key === `person:${personId}`);
-    assert.ok(personThread, 'expected person inbox thread');
-    assert.equal(personThread.mailbox_id, mailboxId);
-    assert.equal(personThread.mailbox_email, 'founder@acme.example');
-    assert.equal(personThread.mailbox_provider, 'gmail');
-    assert.equal(personThread.in_reply_to_message_id, 'gm_msg_threaded_42');
+    const gmailThread = threadsJson.threads.find(
+      (t) => t.thread_key === `mailbox:${mailboxId}:thread:gm_thread_orig_777`,
+    );
+    assert.ok(gmailThread, 'expected provider-threaded Gmail inbox conversation');
+    assert.equal(gmailThread.record_id, personId);
+    assert.equal(gmailThread.mailbox_id, mailboxId);
+    assert.equal(gmailThread.mailbox_email, 'founder@acme.example');
+    assert.equal(gmailThread.mailbox_provider, 'gmail');
+    assert.equal(gmailThread.provider_thread_id, 'gm_thread_orig_777');
+    assert.equal(gmailThread.thread_id, 'gm_thread_orig_777');
+    assert.match(gmailThread.in_reply_to_message_id ?? '', /^<acrm\.gm\.[0-9a-f]{32}@acme\.example>$/);
   });
 
   it('rejects leading CRLF/NUL injection in in_reply_to_message_id, references, and thread_id across both live and shadow modes', async () => {
