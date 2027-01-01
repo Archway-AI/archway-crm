@@ -942,6 +942,38 @@ export function resolveConsentEntries(
   return undefined;
 }
 
+export function hasExplicitNonWithdrawnConsentEntries(
+  entries: ReadonlyArray<readonly [string, unknown]>,
+): boolean {
+  for (const [col, raw] of entries) {
+    if (raw === undefined || raw === null) continue;
+    const rawStr = String(raw).trim();
+    if (!rawStr) continue;
+
+    if (isOptOutFlagColumn(col)) {
+      if (col === 'hs_email_bounce' && /^\d+$/.test(rawStr)) {
+        if (Number(rawStr) === 0) return true;
+        continue;
+      }
+      const tok = normalizeConsentToken(rawStr);
+      if (FALSY_OPT_OUT_TOKENS.has(tok) || GRANTED_TOKENS.has(tok)) {
+        return true;
+      }
+      continue;
+    }
+
+    if (CONSENT_STATUS_COLUMN_SET.has(col)) {
+      const tok = normalizeConsentToken(rawStr);
+      if (col === 'email_opt_in' || col === 'marketing_consent' || col === 'email_consent') {
+        if (BOOLEAN_TRUE_TOKENS.has(tok) || GRANTED_TOKENS.has(tok)) return true;
+      } else if (GRANTED_TOKENS.has(tok)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function resolveRowConsentState(
   row: Record<string, unknown>,
   source: string = 'csv',
@@ -1085,8 +1117,43 @@ const RECOGNIZED_EMAIL_COLUMN_SET = new Set<string>(ALL_RECOGNIZED_EMAIL_COLUMN_
 const NUMBERED_EMAIL_COLUMN_RE =
   /^(?:email|work_email|business_email|personal_email|secondary_email|other_email|additional_email|alternate_email)(?:_address(?:es)?)?_?\d+$/;
 
+export const ADDITIONAL_EMAIL_HEADER_TOKEN_PATTERN = '(?:^|_)(?:e_?mails?)(?:\\d+)?(?:$|_)';
+export const NON_ADDRESS_EMAIL_HEADER_PATTERN =
+  '(?:^|_)(?:status|state|count|counts|num|number|verified|verification|confidence|score|quality|bounce|bounced|bounces|domain|domains|provider|opt_?out|opt_?in|opted_out|unsubscribed|quarantined|bad_address|permission|permissions|preference|preferences|consent|date|dates|time|timestamp|at|last|recent|next|opened|opens|open|clicked|clicks|click|replied|replies|reply|sent|sends|send|delivered|deliverability|delivery|subject|body|template|campaign|sequence|cadence|subscription|subscriptions|confirmation|format|language|locale|source|reason|error|flag|valid|invalid|catch_?all|risk|disposable|type|activity|engagement|name|id|has_email|is_email|for_emails|marketing_emails|sales_emails|hs_email)(?:$|_)';
+
+const EMAIL_HEADER_TOKEN_RE = new RegExp(ADDITIONAL_EMAIL_HEADER_TOKEN_PATTERN);
+const NON_ADDRESS_EMAIL_HEADER_RE = new RegExp(NON_ADDRESS_EMAIL_HEADER_PATTERN);
+
+function normalizeEmailHeaderSlug(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+/**
+ * Canonical detector for additional email identity columns (e.g. `Billing Email`, `Backup Email`,
+ * `Recovery Email`, `Email (Personal)`, `Alt Email`, `E-mail 2`, `Work Email`, `Personal Email`,
+ * `Additional email addresses`) while excluding consent and email-metadata headers (`Email Status`,
+ * `Email Count`, `Email Verified`, `Email Domain`, `Last Email Opened`, `Company Name for Emails`).
+ * Shared across generic CSV imports, browser CSV wizard, incumbent vendor importers, and suppression extraction.
+ */
+export function isAdditionalEmailIdentityColumn(normalizedHeader: string): boolean {
+  const slug = normalizeEmailHeaderSlug(normalizedHeader);
+  if (!slug || isConsentImportColumn(slug)) return false;
+  if (NON_ADDRESS_EMAIL_HEADER_RE.test(slug)) return false;
+  return EMAIL_HEADER_TOKEN_RE.test(slug);
+}
+
 export function isRecognizedEmailColumn(normalizedHeader: string): boolean {
-  return RECOGNIZED_EMAIL_COLUMN_SET.has(normalizedHeader) || NUMBERED_EMAIL_COLUMN_RE.test(normalizedHeader);
+  const slug = normalizeEmailHeaderSlug(normalizedHeader);
+  if (!slug) return false;
+  return (
+    RECOGNIZED_EMAIL_COLUMN_SET.has(slug) ||
+    NUMBERED_EMAIL_COLUMN_RE.test(slug) ||
+    isAdditionalEmailIdentityColumn(slug)
+  );
 }
 
 /**
@@ -1217,19 +1284,23 @@ export function extractContactEmailIdentitiesFromRow(
   }
   for (const v of explicitSecondaryTargets) pushFrom(v);
 
-  // Catch any numbered email column beyond static keys (e.g. email_5, additional_email_2)
+  // Catch any numbered or additional email identity column beyond static keys
+  // (e.g. billing_email, backup_email, recovery_email, email_personal, alt_email, e_mail_2, email_5)
   if (rawEntries) {
     for (const entry of rawEntries) {
+      const normKey = normalizeEmailHeaderSlug(entry.normalizedHeader);
       if (
-        !RECOGNIZED_EMAIL_COLUMN_SET.has(entry.normalizedHeader) &&
-        NUMBERED_EMAIL_COLUMN_RE.test(entry.normalizedHeader)
+        normKey &&
+        !RECOGNIZED_EMAIL_COLUMN_SET.has(normKey) &&
+        isRecognizedEmailColumn(normKey)
       ) {
         pushFrom(entry.value);
       }
     }
   }
   for (const [key, value] of Object.entries(row)) {
-    if (!RECOGNIZED_EMAIL_COLUMN_SET.has(key) && NUMBERED_EMAIL_COLUMN_RE.test(key)) {
+    const normKey = normalizeEmailHeaderSlug(key);
+    if (normKey && !RECOGNIZED_EMAIL_COLUMN_SET.has(normKey) && isRecognizedEmailColumn(normKey)) {
       pushFrom(value);
     }
   }
@@ -1939,6 +2010,8 @@ export function parseIncumbentCrmExport(
           ? rawEntries.map((entry) => [entry.normalizedHeader, entry.value] as const)
           : Object.entries(r);
       const consentState = resolveConsentEntries(consentEntries, source, email ?? extId, warnings);
+      const consentNotOptedOut =
+        consentState !== 'withdrawn' && hasExplicitNonWithdrawnConsentEntries(consentEntries);
 
       // Folk groups & Attio/HubSpot lists -> Archway CRM curated lists with collision-safe slugs
       const groupsRaw = firstNonEmpty(r, ['groups', 'folk_groups', 'lists', 'list', 'list_name', 'attio_lists', 'collections']);
@@ -2018,6 +2091,7 @@ export function parseIncumbentCrmExport(
         company_name: companyName,
         ...(associatedCompanyIds.length > 0 ? { associated_company_ids: associatedCompanyIds } : {}),
         consent_state: consentState,
+        ...(consentNotOptedOut ? { consent_not_opted_out: true } : {}),
         present_fields: presentFields,
         external_refs: extId ? { [`${source}_id`]: extId } : {},
         custom_fields: customFields,

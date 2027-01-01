@@ -5,6 +5,7 @@ import {
   extractAllEmails,
   extractContactEmailIdentitiesFromRow,
   formatCanonicalMoney,
+  isAdditionalEmailIdentityColumn,
   isConsentImportColumn,
   isCurrencyBearingColumn,
   isRecognizedEmailColumn,
@@ -715,16 +716,6 @@ function normalizeHeaderSlug(raw: string): string {
     .replace(/^_+|_+$/g, '');
 }
 
-const EMAIL_HEADER_TOKEN_RE = /(?:^|_)(?:e_?mails?)(?:\d+)?(?:$|_)/;
-const NON_ADDRESS_EMAIL_HEADER_RE =
-  /(?:^|_)(?:status|state|count|counts|num|number|verified|verification|confidence|score|quality|bounce|bounced|bounces|domain|domains|provider|opt_?out|opt_?in|permission|permissions|preference|preferences|consent|date|dates|time|timestamp|at|last|recent|next|opened|opens|open|clicked|clicks|click|replied|replies|reply|sent|sends|send|delivered|deliverability|delivery|subject|body|template|campaign|sequence|cadence|subscription|subscriptions|confirmation|format|language|locale|source|reason|error|flag|valid|invalid|catch_?all|risk|disposable|type|activity|engagement|name|id|has_email|is_email|for_emails|marketing_emails|sales_emails|hs_email)(?:$|_)/;
-
-function isAdditionalEmailIdentityHeader(normalizedHeader: string): boolean {
-  if (!normalizedHeader || isConsentImportColumn(normalizedHeader)) return false;
-  if (NON_ADDRESS_EMAIL_HEADER_RE.test(normalizedHeader)) return false;
-  return EMAIL_HEADER_TOKEN_RE.test(normalizedHeader);
-}
-
 function hasExplicitMajorDecimalFraction(rawAmount: string, numberFormat: MigrationNumberFormat): boolean {
   let s = rawAmount.trim().replace(/^[$€£¥₹\s]+|[$€£¥₹\s]+$/g, '');
   const hadSpaceThousands = /[\s\u00A0\u202F']/.test(s);
@@ -784,11 +775,14 @@ export function autoMapCsvHeaders(
       const key = exactKey.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
       const headerSlug = normalizeHeaderSlug(h);
       const aliasTarget = aliases[exactKey] ?? aliases[key] ?? '';
+      const isNonEmailAlias = Boolean(
+        aliasTarget && aliasTarget !== 'primary_email_norm' && aliasTarget !== 'emails_json',
+      );
       const isEmailCol =
-        isRecognizedEmailColumn(headerSlug) ||
         aliasTarget === 'primary_email_norm' ||
         aliasTarget === 'emails_json' ||
-        (!aliasTarget && isAdditionalEmailIdentityHeader(headerSlug));
+        (!isNonEmailAlias &&
+          (isRecognizedEmailColumn(headerSlug) || isAdditionalEmailIdentityColumn(headerSlug)));
       if (!isEmailCol) continue;
       const rank = PRIMARY_EMAIL_PRECEDENCE.get(headerSlug) ?? (PRIMARY_EMAIL_COLUMN_KEYS.length + idx);
       if (rank < bestRank) {
@@ -807,11 +801,14 @@ export function autoMapCsvHeaders(
     let target = aliases[exactKey] ?? aliases[key] ?? '';
 
     if (objectSlug === 'person') {
+      const isNonEmailTarget = Boolean(
+        target && target !== 'primary_email_norm' && target !== 'emails_json',
+      );
       if (
-        isRecognizedEmailColumn(headerSlug) ||
         target === 'primary_email_norm' ||
         target === 'emails_json' ||
-        (!target && isAdditionalEmailIdentityHeader(headerSlug))
+        (!isNonEmailTarget &&
+          (isRecognizedEmailColumn(headerSlug) || isAdditionalEmailIdentityColumn(headerSlug)))
       ) {
         mapping[h] = h === primaryEmailHeader ? 'primary_email_norm' : 'emails_json';
         if (h === primaryEmailHeader) usedTargets.add('primary_email_norm');
@@ -864,7 +861,7 @@ export function detectDroppedEmailIdentityColumns(
     if (target === 'consent_state' || isConsentImportColumn(headerSlug)) continue;
 
     const isEmailHeader =
-      isRecognizedEmailColumn(headerSlug) || isAdditionalEmailIdentityHeader(headerSlug);
+      isRecognizedEmailColumn(headerSlug) || isAdditionalEmailIdentityColumn(headerSlug);
     const isGtmDroppedSecondary = isGtmRouter && target === 'emails_json';
     if (!isEmailHeader && !isGtmDroppedSecondary && target) continue;
 
