@@ -168,7 +168,7 @@ jobs:
           pnpm db:privileges:provision
           pnpm --filter @archwayai/crm-db test
           pnpm -r --filter '!@archwayai/crm-db' --filter '!@archwayai/crm-workspace' --filter '!@archwayai/crm-app' --workspace-concurrency=1 test
-      - name: Run 33-journey founder acceptance suite against PostgreSQL 18
+      - name: Run 38-journey founder acceptance suite against PostgreSQL 18
         env:
           CRM_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/postgres
           CRM_REQUIRE_PG: "1"

@@ -19,9 +19,76 @@ concurrency:
   group: release-images-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
 jobs:
+  verify-candidate:
+    name: Verify release candidate (invariants, ratchets & 38-journey PG18 suite)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: ci_postgres_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust toolchain
+        uses: Archway-AI/.github/actions/setup-rust@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Set up Node.js and pnpm
+        uses: Archway-AI/.github/actions/setup-node-pnpm@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
+        with:
+          node-version: '24'
+          pnpm-version: '10'
+          install: 'false'
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build WASM kernel and workspace packages
+        run: |
+          node packages/kernel-wasm/scripts/build.mjs
+          pnpm run build
+
+      - name: Verify repository invariants and quality ratchets
+        env:
+          CRM_REQUIRE_CARGO: "1"
+        run: |
+          pnpm run check
+          pnpm run check:test
+          pnpm run test:db-loop-ratchet
+          pnpm run test:source-grep-ratchet
+          pnpm run test:canonical-helpers-ratchet
+
+      - name: Run 38-journey founder acceptance suite against PostgreSQL 18
+        env:
+          CRM_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/postgres
+          CRM_REQUIRE_PG: "1"
+          CRM_LIVE_DOMAIN_ENRICH: "0"
+        run: pnpm run verify:founder
+
   build-and-push:
     name: Build and push crm-${{ matrix.service.name }}
+    needs: [verify-candidate]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:

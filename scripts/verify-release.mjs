@@ -98,7 +98,8 @@ async function main() {
     { name: 'Invariants unit tests (pnpm run check:test)', args: ['run', 'check:test'] },
     { name: 'N+1 DB loop ratchet (pnpm run test:db-loop-ratchet)', args: ['run', 'test:db-loop-ratchet'] },
     { name: 'Source-grep test ratchet (pnpm run test:source-grep-ratchet)', args: ['run', 'test:source-grep-ratchet'] },
-    { name: '33-journey PG18 + loopback HTTP suite (pnpm run verify:founder)', args: ['run', 'verify:founder'] },
+    { name: 'Canonical contracts helpers ratchet (pnpm run test:canonical-helpers-ratchet)', args: ['run', 'test:canonical-helpers-ratchet'] },
+    { name: '38-journey PG18 + loopback HTTP suite (pnpm run verify:founder)', args: ['run', 'verify:founder'] },
     { name: 'Production Next.js + Astro Chromium E2E (pnpm run verify:ui:prod)', args: ['run', 'verify:ui:prod'] },
   ];
 
