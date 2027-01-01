@@ -499,7 +499,7 @@ describe('P0 fresh-deploy hardening and Estate alignment (API)', () => {
     assert.equal((await r1.json()).task.id, (await r2.json()).task.id);
   });
 
-  it('resolves ARCHWAY_CRM_SESSION_SECRET, advertises 94 FORCE RLS tables under 15KB gzipped OpenAPI, and defaults omitted report quarters dynamically', async () => {
+  it('resolves ARCHWAY_CRM_SESSION_SECRET, advertises 94 FORCE RLS tables under 65KB gzipped OpenAPI, and defaults omitted report quarters dynamically', async () => {
     const strongSecret = 'prod_reply_signing_secret_with_32_plus_bytes_0123';
     const strongSession = 'prod_standalone_session_secret_32_plus_bytes_89ab';
 

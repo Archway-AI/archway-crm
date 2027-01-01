@@ -750,13 +750,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
         if (!value || value.byteLength === 0) continue;
         totalBytes += value.byteLength;
         if (totalBytes > MAX_IDEMPOTENCY_RESPONSE_BYTES) {
-          await reader.cancel().catch(() => {});
+          // Do not await cancel() on a cloned tee() branch: per WHATWG Streams,
+          // branch2's cancelPromise settles only after branch1 is also consumed/cancelled.
+          void reader.cancel().catch(() => {});
           return null;
         }
         chunks.push(value);
       }
     } catch {
-      await reader.cancel().catch(() => {});
+      void reader.cancel().catch(() => {});
       return null;
     }
     const resText = Buffer.concat(chunks, totalBytes).toString('utf8');
