@@ -1,17 +1,32 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { describe, it } from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { parseCsvRecords, parseIncumbentCrmExport } from '@archwayai/crm-contracts';
+import { registerAppTsxLoader } from './_tsx-loader.mjs';
 import {
   autoMapCsvHeaders,
+  buildMigrationRequestPayload,
   buildNormalizedCsv,
   CSV_IMPORT_SOURCES,
   extractGtmRouterRows,
+  formatCurrencyTotals,
   getCsvImportSource,
   getSampleCsvForImport,
   normalizeCellValue,
+  parseMigrationDryRunPlan,
   parsePreviewCsv,
+  resolveCsvUniqueField,
   SAMPLE_CSV_BY_OBJECT,
   SAMPLE_LINKEDIN_AUDIENCE_CSV,
 } from '../src/lib/csv-import.ts';
+
+registerAppTsxLoader();
+const require = createRequire(import.meta.url);
+const { NextRequest } = require('next/server');
+const { CsvImportWizardDialog } = require('../src/components/CsvImportWizardDialog.tsx');
+const crmProxy = require('../src/app/api/crm/[...path]/route.ts');
 
 describe('Wave L CSV quick-import parser and auto-mapper', () => {
   it('exposes a unified source registry covering Generic, HubSpot, Salesforce, Folk, Attio, and Apollo', () => {
@@ -39,19 +54,20 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     assert.equal(parsed.rows[0]?.[2], 'SaaS, B2B');
   });
 
-  it('auto-maps HubSpot/Salesforce company, person, and deal columns and normalizes values', () => {
+  it('auto-maps company, person, and deal columns while separating Annual Revenue from Customer ARR', () => {
     const parsed = parsePreviewCsv(SAMPLE_CSV_BY_OBJECT.company);
     const mapping = autoMapCsvHeaders(parsed.headers, 'company');
     assert.equal(mapping['Company Name'], 'name');
     assert.equal(mapping['Website URL'], 'domain_norm');
-    assert.equal(mapping['Annual Revenue'], 'arr_cents');
+    assert.equal(mapping['Annual Revenue'], 'annual_revenue_cents');
 
     const norm = buildNormalizedCsv(parsed, mapping, 'domain_norm');
     assert.equal(norm.validRowCount, 3);
     assert.equal(norm.duplicateKeyCount, 0);
     assert.equal(norm.missingDedupCount, 0);
     assert.equal(norm.previewRows[0]?.domain_norm, 'velocitycloud.io');
-    assert.equal(norm.previewRows[0]?.arr_cents, '12000000');
+    assert.equal(norm.previewRows[0]?.annual_revenue_cents, '12000000');
+    assert.equal(norm.previewRows[0]?.arr_cents, undefined);
 
     const personParsed = parsePreviewCsv(SAMPLE_CSV_BY_OBJECT.person);
     const personMap = autoMapCsvHeaders(personParsed.headers, 'person');
@@ -65,7 +81,7 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     assert.equal(companyMap.Name, 'name');
     assert.equal(companyMap.Domains, 'domain_norm');
     assert.equal(companyMap.Categories, 'industry');
-    assert.equal(companyMap['Estimated ARR'], 'arr_cents');
+    assert.equal(companyMap['Estimated ARR'], 'estimated_arr_cents');
 
     const personParsed = parsePreviewCsv(getSampleCsvForImport('person', 'attio'));
     const personMap = autoMapCsvHeaders(personParsed.headers, 'person', undefined, 'attio');
@@ -100,7 +116,7 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     assert.equal(companyMap.Company, 'name');
     assert.equal(companyMap.Website, 'domain_norm');
     assert.equal(companyMap.Industry, 'industry');
-    assert.equal(companyMap['Annual Revenue'], 'arr_cents');
+    assert.equal(companyMap['Annual Revenue'], 'annual_revenue_cents');
 
     const apolloPersonCsv = getSampleCsvForImport('person', 'apollo');
     const personParsed = parsePreviewCsv(apolloPersonCsv);
@@ -164,5 +180,385 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     assert.equal(batch.rows[0]?.person.linkedin_url, 'https://www.linkedin.com/in/elena-park');
     assert.equal(batch.rows[0]?.company?.name, 'Velocity Cloud');
     assert.equal(batch.rows[0]?.company?.domain, 'velocitycloud.io');
+  });
+
+  it('R2 P0-3: uses column-name units without trailing-digit guessing and separates Annual Revenue from Customer ARR', () => {
+    assert.equal(normalizeCellValue('amount_cents', '5000', 'Amount'), '500000');
+    assert.equal(normalizeCellValue('amount_cents', '5001', 'Amount'), '500100');
+    assert.equal(normalizeCellValue('amount_cents', '12345', 'amount_cents'), '12345');
+    assert.equal(normalizeCellValue('amount_cents', '€1.234,56', 'Amount'), '123456');
+
+    const dealParsed = parsePreviewCsv('Deal Name,Amount\nFive Thousand,5000\nFive Thousand One,5001');
+    const dealMap = autoMapCsvHeaders(dealParsed.headers, 'deal');
+    const dealNorm = buildNormalizedCsv(dealParsed, dealMap, 'none');
+    assert.equal(dealNorm.previewRows[0]?.amount_cents, '500000');
+    assert.equal(dealNorm.previewRows[1]?.amount_cents, '500100');
+
+    const centsDealParsed = parsePreviewCsv('Deal Name,amount_cents\nExact Cents,12345');
+    const centsDealMap = autoMapCsvHeaders(centsDealParsed.headers, 'deal');
+    const centsDealNorm = buildNormalizedCsv(centsDealParsed, centsDealMap, 'none');
+    assert.equal(centsDealNorm.previewRows[0]?.amount_cents, '12345');
+
+    const prospectParsed = parsePreviewCsv('Company Name,Website,Annual Revenue\nAcme,acme.test,$5000000');
+    const prospectMap = autoMapCsvHeaders(prospectParsed.headers, 'company');
+    assert.equal(prospectMap['Annual Revenue'], 'annual_revenue_cents');
+    const prospectNorm = buildNormalizedCsv(prospectParsed, prospectMap, 'domain_norm');
+    assert.equal(prospectNorm.previewRows[0]?.annual_revenue_cents, '500000000');
+    assert.equal(prospectNorm.previewRows[0]?.arr_cents, undefined);
+    const parsedForApi = parseCsvRecords(prospectNorm.csvText, 'company');
+    assert.equal(parsedForApi.rows[0]?.arr_cents, undefined);
+    assert.equal(parsedForApi.rows[0]?.custom_fields?.annual_revenue_cents, 500_000_000);
+  });
+
+  it('R2 P0-4: normalizes generic UI Unsubscribed, Do Not Contact, and subscription opt-out columns into operational consent_state', () => {
+    const parsed = parsePreviewCsv(
+      [
+        'Email,Unsubscribed,Do Not Contact,Opted out of email: Marketing Information',
+        'alice@example.com,Yes,true,',
+        'bob@example.com,No,true,',
+        'carol@example.com,No,false,TRUE',
+        'dan@example.com,No,false,FALSE',
+      ].join('\n'),
+    );
+    const mapping = autoMapCsvHeaders(parsed.headers, 'person');
+    assert.equal(mapping.Unsubscribed, 'consent_state');
+    assert.equal(mapping['Do Not Contact'], 'consent_state');
+    assert.equal(mapping['Opted out of email: Marketing Information'], 'consent_state');
+
+    const norm = buildNormalizedCsv(parsed, mapping, 'primary_email_norm');
+    assert.equal(norm.validRowCount, 4);
+    assert.equal(norm.suppressedCount, 3);
+    assert.deepEqual(
+      norm.previewRows.map((r) => [r.primary_email_norm, r.consent_state]),
+      [
+        ['alice@example.com', 'withdrawn'],
+        ['bob@example.com', 'withdrawn'],
+        ['carol@example.com', 'withdrawn'],
+        ['dan@example.com', ''],
+      ],
+    );
+  });
+
+  it('R2 P0-2: generic deals default to create-only mode (none), allow duplicate titles, and support external_id mode', () => {
+    assert.equal(resolveCsvUniqueField('deal'), 'none');
+    assert.equal(resolveCsvUniqueField('deal', undefined, 'external_id'), 'external_id');
+
+    const dupTitles = parsePreviewCsv('Deal Name,Amount,Deal Stage\nAnnual Renewal,5000,proposal\nAnnual Renewal,7500,discovery');
+    const dupMap = autoMapCsvHeaders(dupTitles.headers, 'deal');
+    const dupNorm = buildNormalizedCsv(dupTitles, dupMap, 'none');
+    assert.equal(dupNorm.validRowCount, 2);
+    assert.equal(dupNorm.duplicateKeyCount, 0);
+    assert.equal(dupNorm.previewRows[0]?.amount_cents, '500000');
+    assert.equal(dupNorm.previewRows[1]?.amount_cents, '750000');
+
+    const extDeals = parsePreviewCsv('Record ID,Deal Name,Amount\nd_1,Annual Renewal,5000\n,Missing ID,1000');
+    const extMap = autoMapCsvHeaders(extDeals.headers, 'deal');
+    assert.equal(extMap['Record ID'], 'external_id');
+    const extNorm = buildNormalizedCsv(extDeals, extMap, 'external_id');
+    assert.equal(extNorm.validRowCount, 1);
+    assert.equal(extNorm.missingDedupCount, 1);
+    assert.equal(extNorm.previewRows[0]?.external_id, 'd_1');
+
+    const dealDialogHtml = renderToStaticMarkup(
+      createElement(CsvImportWizardDialog, {
+        open: true,
+        objectSlug: 'deal',
+        onClose: () => {},
+        onImported: () => {},
+      }),
+    );
+    assert.match(dealDialogHtml, /How to match deals/);
+    assert.match(dealDialogHtml, /Create new deals \(allow duplicate names\)/);
+  });
+
+  it('R2 P0-2 & P0-5: all 6 bundled sample CSV sources across company, person, and deal parse cleanly with zero skips or warnings', () => {
+    for (const src of CSV_IMPORT_SOURCES) {
+      for (const obj of ['company', 'person', 'deal']) {
+        const csv = getSampleCsvForImport(obj, src.id);
+        const preview = parsePreviewCsv(csv);
+        assert.ok(preview.rows.length > 0, `${src.id}/${obj} sample should have rows`);
+
+        if (src.usesIncumbentMigrator) {
+          const input =
+            obj === 'company'
+              ? { companiesCsv: csv }
+              : obj === 'person'
+                ? { peopleCsv: csv }
+                : { dealsCsv: csv };
+          const bundle = parseIncumbentCrmExport(src.id, input);
+          assert.equal(bundle.warnings.length, 0, `${src.id}/${obj} warnings: ${JSON.stringify(bundle.warnings)}`);
+          const parsedCount =
+            obj === 'company'
+              ? bundle.companies.length
+              : obj === 'person'
+                ? bundle.people.length
+                : bundle.deals.length;
+          assert.equal(parsedCount, preview.rows.length, `${src.id}/${obj} must not skip any sample rows`);
+          if (src.id === 'apollo' && obj === 'person') {
+            assert.deepEqual(bundle.people[0]?.external_refs, { apollo_id: 'apollo_ct_101' });
+            assert.equal(bundle.people[0]?.custom_fields?.apollo_contact_id, undefined);
+          }
+        } else {
+          const mapping = autoMapCsvHeaders(preview.headers, obj);
+          const uniqueField = resolveCsvUniqueField(obj);
+          const norm = buildNormalizedCsv(preview, mapping, uniqueField);
+          assert.equal(norm.validRowCount, preview.rows.length, `${src.id}/${obj} generic valid rows`);
+          assert.equal(norm.missingDedupCount, 0, `${src.id}/${obj} generic missing keys`);
+          const serverRows = parseCsvRecords(norm.csvText, obj);
+          assert.equal(serverRows.rows.length, preview.rows.length, `${src.id}/${obj} server parse count`);
+        }
+      }
+    }
+  });
+
+  it('R2 P0-6: builds dry_run=true preview and dry_run=false apply payloads with number_format and parses server dry-run plans', () => {
+    const dryPayload = buildMigrationRequestPayload({
+      source: 'hubspot',
+      objectSlug: 'deal',
+      csvRaw: 'Record ID,Deal Name,Amount\n1,Alpha,1.234',
+      dryRun: true,
+      numberFormat: 'eu',
+    });
+    assert.deepEqual(dryPayload, {
+      source: 'hubspot',
+      deals_csv: 'Record ID,Deal Name,Amount\n1,Alpha,1.234',
+      dry_run: true,
+      number_format: 'eu',
+    });
+
+    const livePayload = buildMigrationRequestPayload({
+      source: 'hubspot',
+      objectSlug: 'deal',
+      csvRaw: 'Record ID,Deal Name,Amount\n1,Alpha,1.234',
+      dryRun: false,
+      numberFormat: 'eu',
+    });
+    assert.equal(livePayload.dry_run, false);
+    assert.equal(livePayload.number_format, 'eu');
+
+    const plan = parseMigrationDryRunPlan(
+      {
+        ok: true,
+        dry_run: true,
+        import_batch_id: 'mig_1234',
+        would_create: { companies: 0, people: 2, deals: 1 },
+        would_update: { companies: 1, people: 0, deals: 1 },
+        conflicts: [
+          {
+            object: 'company',
+            reason: 'identity_conflict',
+            incoming_name: 'Collision Co',
+            incoming_domain: 'old.test',
+            incoming_external_id: '2',
+            matched_ids: ['co_1'],
+            existing_external_ids: ['1'],
+            action: 'skipped',
+          },
+        ],
+        suppressed_contacts: 1,
+        total_deal_amount_by_currency: { EUR: 123_456, USD: 500_000 },
+        warnings: ['hubspot: identity conflict'],
+      },
+      'hubspot',
+    );
+    assert.ok(plan);
+    assert.equal(plan.importBatchId, 'mig_1234');
+    assert.deepEqual(plan.wouldCreate, { companies: 0, people: 2, deals: 1 });
+    assert.deepEqual(plan.wouldUpdate, { companies: 1, people: 0, deals: 1 });
+    assert.equal(plan.conflicts.length, 1);
+    assert.equal(plan.conflicts[0]?.reason, 'identity_conflict');
+    assert.equal(plan.suppressedContacts, 1);
+    assert.deepEqual(formatCurrencyTotals(plan.totalDealAmountByCurrency), ['EUR 1,234.56', 'USD 5,000.00']);
+    assert.deepEqual(plan.warnings, ['hubspot: identity conflict']);
+  });
+
+  it('merges two custom headers mapped to consent_state fail-closed in buildNormalizedCsv', () => {
+    const parsed = parsePreviewCsv(
+      [
+        'Email,Flag A,Flag B',
+        'alice@example.com,withdrawn,granted',
+        'bob@example.com,granted,withdrawn',
+        'carol@example.com,unknown,granted',
+        'dan@example.com,opted_out,subscribed',
+      ].join('\n'),
+    );
+    const mapping = {
+      Email: 'primary_email_norm',
+      'Flag A': 'consent_state',
+      'Flag B': 'consent_state',
+    };
+    const norm = buildNormalizedCsv(parsed, mapping, 'primary_email_norm');
+    assert.equal(norm.validRowCount, 4);
+    assert.equal(norm.suppressedCount, 3);
+    assert.deepEqual(
+      norm.previewRows.map((r) => [r.primary_email_norm, r.consent_state]),
+      [
+        ['alice@example.com', 'withdrawn'],
+        ['bob@example.com', 'withdrawn'],
+        ['carol@example.com', 'granted'],
+        ['dan@example.com', 'withdrawn'],
+      ],
+    );
+  });
+
+  it('preview-mode POST /api/crm/bulk/csv/chunked accepts Generic Deal unique_field=none and partial company CSV updates', async (t) => {
+    const prevApiUrl = process.env.CRM_API_URL;
+    const prevPreview = process.env.ARCHWAY_PREVIEW_MODE;
+    t.after(() => {
+      if (prevApiUrl === undefined) delete process.env.CRM_API_URL;
+      else process.env.CRM_API_URL = prevApiUrl;
+      if (prevPreview === undefined) delete process.env.ARCHWAY_PREVIEW_MODE;
+      else process.env.ARCHWAY_PREVIEW_MODE = prevPreview;
+    });
+    delete process.env.CRM_API_URL;
+    process.env.ARCHWAY_PREVIEW_MODE = '1';
+
+    // (a) Bundled Generic Deal sample with unique_field='none'
+    const dealSample = getSampleCsvForImport('deal', 'generic');
+    const dealRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/bulk/csv/chunked', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: 'deal',
+          unique_field: 'none',
+          csv_text: dealSample,
+        }),
+      }),
+      { params: Promise.resolve({ path: ['bulk', 'csv', 'chunked'] }) },
+    );
+    assert.equal(dealRes.status, 200);
+    const dealJson = await dealRes.json();
+    assert.equal(dealJson.ok, true);
+    assert.equal(dealJson.previewMode, true);
+    assert.equal(dealJson.totalRows, 2);
+    assert.equal(dealJson.processedRows, 2);
+    assert.equal(dealJson.failedRows, 0);
+
+    // Missing deal title under unique_field='none' must still be rejected cleanly
+    const badDealRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/bulk/csv/chunked', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: 'deal',
+          unique_field: 'none',
+          csv_text: 'Deal Name,Amount\n,$1000\nValid Deal,$2000',
+        }),
+      }),
+      { params: Promise.resolve({ path: ['bulk', 'csv', 'chunked'] }) },
+    );
+    const badDealJson = await badDealRes.json();
+    assert.equal(badDealJson.processedRows, 1);
+    assert.equal(badDealJson.failedRows, 1);
+    assert.match(badDealJson.errorCsv, /Missing deal title/);
+
+    // (b) Partial company CSV (domain_norm present, name omitted) must NOT fail with Missing company name
+    const partialCoRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/bulk/csv/chunked', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: 'company',
+          unique_field: 'domain_norm',
+          csv_text: 'domain_norm,industry\nacme.test,SaaS',
+        }),
+      }),
+      { params: Promise.resolve({ path: ['bulk', 'csv', 'chunked'] }) },
+    );
+    assert.equal(partialCoRes.status, 200);
+    const partialCoJson = await partialCoRes.json();
+    assert.equal(partialCoJson.ok, true);
+    assert.equal(partialCoJson.totalRows, 1);
+    assert.equal(partialCoJson.processedRows, 1);
+    assert.equal(partialCoJson.failedRows, 0);
+  });
+
+  it('preview-mode POST /api/crm/import/migrate honors number_format=eu and returns full server-compatible dry_run plan', async (t) => {
+    const prevApiUrl = process.env.CRM_API_URL;
+    const prevPreview = process.env.ARCHWAY_PREVIEW_MODE;
+    t.after(() => {
+      if (prevApiUrl === undefined) delete process.env.CRM_API_URL;
+      else process.env.CRM_API_URL = prevApiUrl;
+      if (prevPreview === undefined) delete process.env.ARCHWAY_PREVIEW_MODE;
+      else process.env.ARCHWAY_PREVIEW_MODE = prevPreview;
+    });
+    delete process.env.CRM_API_URL;
+    process.env.ARCHWAY_PREVIEW_MODE = '1';
+
+    // (a) number_format='eu' with 1.234 resolves as 123400 cents (EUR) with zero ambiguity warnings
+    const euRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/import/migrate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          source: 'hubspot',
+          dry_run: true,
+          number_format: 'eu',
+          deals_csv: 'Record ID,Deal Name,Deal Stage,Amount,Currency\nhs_eu_1,Berlin Rollout,Proposal,1.234,EUR',
+        }),
+      }),
+      { params: Promise.resolve({ path: ['import', 'migrate'] }) },
+    );
+    assert.equal(euRes.status, 200);
+    const euJson = await euRes.json();
+    assert.equal(euJson.ok, true);
+    assert.equal(euJson.previewMode, true);
+    assert.equal(euJson.dry_run, true);
+    assert.deepEqual(euJson.warnings, []);
+    assert.equal(euJson.total_deal_amount_by_currency.EUR, 123_400);
+    assert.deepEqual(euJson.would_create, { companies: 0, people: 0, deals: 1 });
+    assert.deepEqual(euJson.would_update, { companies: 0, people: 0, deals: 0 });
+    assert.deepEqual(euJson.conflicts, []);
+
+    // (b) dry_run=true on an opted-out HubSpot contact + EUR deal parses cleanly through parseMigrationDryRunPlan
+    const comboRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/import/migrate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          source: 'hubspot',
+          dry_run: true,
+          number_format: 'eu',
+          people_csv:
+            'Record ID,First Name,Last Name,Email,Opted out of email\nhs_opt_1,Lukas,Weber,lukas@berlin.test,TRUE',
+          deals_csv:
+            'Record ID,Deal Name,Deal Stage,Amount,Currency\nhs_eu_2,Munich Expansion,Proposal,€1.234,EUR',
+        }),
+      }),
+      { params: Promise.resolve({ path: ['import', 'migrate'] }) },
+    );
+    assert.equal(comboRes.status, 200);
+    const comboJson = await comboRes.json();
+    assert.equal(comboJson.ok, true);
+    assert.equal(comboJson.dry_run, true);
+    assert.ok(comboJson.suppressed_contacts >= 1);
+    assert.ok(comboJson.total_deal_amount_by_currency.EUR > 0);
+    assert.equal(comboJson.total_deal_amount_by_currency.EUR, 123_400);
+    assert.deepEqual(comboJson.would_create, { companies: 0, people: 1, deals: 1 });
+    assert.deepEqual(comboJson.warnings, []);
+
+    const parsedPlan = parseMigrationDryRunPlan(comboJson, 'hubspot');
+    assert.ok(parsedPlan);
+    assert.equal(parsedPlan.suppressedContacts, 1);
+    assert.equal(parsedPlan.totalDealAmountByCurrency.EUR, 123_400);
+    assert.deepEqual(parsedPlan.wouldCreate, { companies: 0, people: 1, deals: 1 });
+    assert.deepEqual(parsedPlan.warnings, []);
+
+    // Rejects invalid number_format cleanly
+    const badFmtRes = await crmProxy.POST(
+      new NextRequest('http://127.0.0.1:3020/api/crm/import/migrate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          source: 'hubspot',
+          dry_run: true,
+          number_format: 'bogus',
+          deals_csv: 'Deal Name,Amount\nTest,100',
+        }),
+      }),
+      { params: Promise.resolve({ path: ['import', 'migrate'] }) },
+    );
+    assert.equal(badFmtRes.status, 400);
   });
 });

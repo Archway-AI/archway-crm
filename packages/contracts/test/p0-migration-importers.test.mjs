@@ -477,3 +477,46 @@ test('CSV Pipeline validation matches active pipelines by slug or name and falls
     { stageSlug: 'ent_commit', status: 'open' },
   );
 });
+
+test('R2 P0-4 & P0-5: Work Email, Apollo Contact Id, HubSpot subscription opt-out columns, and Associated Company/Contact IDs normalize cleanly', () => {
+  const hsSubOptOut = parseIncumbentCrmExport('hubspot', {
+    peopleCsv: [
+      'Record ID,First Name,Last Name,Work Email,Associated Company IDs,Opted out of email: Marketing Information,hs_email_optout_newsletter,Unsubscribed from: Product Updates',
+      'hs_ct_1,Elena,Park,elena@velocitycloud.io,"hs_co_1; hs_co_2",TRUE,,',
+      'hs_ct_2,Devon,Brooks,devon@northstarstudio.co,hs_co_2,FALSE,yes,',
+      'hs_ct_3,Sam,Lee,sam@harborline.com,hs_co_3,FALSE,FALSE,1',
+      'hs_ct_4,Priya,Nair,priya@harborline.com,hs_co_3,FALSE,FALSE,FALSE',
+    ].join('\n'),
+    dealsCsv: [
+      'Record ID,Deal Name,Deal Stage,Amount,Associated Company IDs,Associated Contact IDs',
+      'hs_d_1,Velocity Annual,Proposal,68000,hs_co_1,"hs_ct_1; hs_ct_2"',
+    ].join('\n'),
+  });
+  assert.equal(hsSubOptOut.warnings.length, 0, JSON.stringify(hsSubOptOut.warnings));
+  assert.equal(hsSubOptOut.people.length, 4);
+  const byEmail = new Map(hsSubOptOut.people.map((p) => [p.primary_email_norm, p]));
+  assert.equal(byEmail.get('elena@velocitycloud.io')?.consent_state, 'withdrawn');
+  assert.deepEqual(byEmail.get('elena@velocitycloud.io')?.associated_company_ids, ['hs_co_1', 'hs_co_2']);
+  assert.equal(byEmail.get('elena@velocitycloud.io')?.custom_fields.opted_out_of_email_marketing_information, undefined);
+  assert.equal(byEmail.get('elena@velocitycloud.io')?.custom_fields.associated_company_ids, undefined);
+  assert.equal(byEmail.get('devon@northstarstudio.co')?.consent_state, 'withdrawn');
+  assert.equal(byEmail.get('sam@harborline.com')?.consent_state, 'withdrawn');
+  assert.equal(byEmail.get('priya@harborline.com')?.consent_state, undefined);
+
+  assert.equal(hsSubOptOut.deals.length, 1);
+  assert.deepEqual(hsSubOptOut.deals[0]?.associated_company_ids, ['hs_co_1']);
+  assert.deepEqual(hsSubOptOut.deals[0]?.associated_contact_ids, ['hs_ct_1', 'hs_ct_2']);
+  assert.equal(hsSubOptOut.deals[0]?.custom_fields.associated_company_ids, undefined);
+  assert.equal(hsSubOptOut.deals[0]?.custom_fields.associated_contact_ids, undefined);
+
+  const apollo = parseIncumbentCrmExport('apollo', {
+    peopleCsv: [
+      'First Name,Last Name,Email,Title,Company,Website,Apollo Contact Id',
+      'Elena,Park,elena@velocitycloud.io,VP RevOps,Velocity Cloud,https://velocitycloud.io,apollo_ct_101',
+    ].join('\n'),
+  });
+  assert.equal(apollo.warnings.length, 0);
+  assert.equal(apollo.people.length, 1);
+  assert.deepEqual(apollo.people[0]?.external_refs, { apollo_id: 'apollo_ct_101' });
+  assert.equal(apollo.people[0]?.custom_fields.apollo_contact_id, undefined);
+});

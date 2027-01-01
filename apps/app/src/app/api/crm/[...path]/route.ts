@@ -472,27 +472,173 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'import/migrate' && req.method === 'POST') {
+    const allowedSources = new Set(['salesforce', 'hubspot', 'folk', 'attio', 'apollo']);
+    const rawSource = String(parsedBody.source ?? '');
+    if (!allowedSources.has(rawSource)) {
+      return previewError(400, 'INVALID_SOURCE', `Unsupported migration source "${rawSource}"`);
+    }
+    const rawNumberFormat =
+      parsedBody.number_format === undefined || parsedBody.number_format === null || parsedBody.number_format === ''
+        ? 'auto'
+        : String(parsedBody.number_format);
+    if (rawNumberFormat !== 'auto' && rawNumberFormat !== 'us' && rawNumberFormat !== 'eu') {
+      return previewError(400, 'INVALID_NUMBER_FORMAT', `Unsupported number_format "${rawNumberFormat}"`);
+    }
+    const source = rawSource as Parameters<typeof parseIncumbentCrmExport>[0];
+    const numberFormat = rawNumberFormat as 'auto' | 'us' | 'eu';
+    const defaultPipelineSlug =
+      typeof parsedBody.default_pipeline_slug === 'string' && parsedBody.default_pipeline_slug.trim()
+        ? parsedBody.default_pipeline_slug.trim()
+        : undefined;
     const { companies, people, deals, warnings } = parseIncumbentCrmExport(
-      parsedBody.source as Parameters<typeof parseIncumbentCrmExport>[0], {
+      source,
+      {
         companiesCsv: String(parsedBody.companies_csv ?? ''),
         peopleCsv: String(parsedBody.people_csv ?? ''),
         dealsCsv: String(parsedBody.deals_csv ?? ''),
-      });
-    return NextResponse.json({ ok: true, previewMode: true, warnings,
-      imported: { companies: companies.length, people: people.length, deals: deals.length } });
+      },
+      { numberFormat, defaultPipelineSlug },
+    );
+
+    const existingCompanyDomains = new Set(
+      DEMO_COMPANIES.map((c) => String(c.domain_norm ?? '').trim().toLowerCase()).filter(Boolean),
+    );
+    const existingCompanyNames = new Set(
+      DEMO_COMPANIES.map((c) => String(c.name ?? '').trim().toLowerCase()).filter(Boolean),
+    );
+    const existingPersonEmails = new Set(
+      DEMO_PEOPLE.map((p) => String(p.primary_email_norm ?? '').trim().toLowerCase()).filter(Boolean),
+    );
+    const existingDealTitles = new Set(
+      DEMO_DEALS.map((d) => String(d.title ?? '').trim().toLowerCase()).filter(Boolean),
+    );
+
+    let companiesCreate = 0;
+    let companiesUpdate = 0;
+    for (const c of companies) {
+      const dom = String(c.domain_norm ?? '').trim().toLowerCase();
+      const name = String(c.name ?? '').trim().toLowerCase();
+      if ((dom && existingCompanyDomains.has(dom)) || (!dom && name && existingCompanyNames.has(name))) {
+        companiesUpdate += 1;
+      } else {
+        companiesCreate += 1;
+      }
+    }
+
+    let peopleCreate = 0;
+    let peopleUpdate = 0;
+    let suppressedContacts = 0;
+    for (const p of people) {
+      const email = String(p.primary_email_norm ?? '').trim().toLowerCase();
+      if (email && existingPersonEmails.has(email)) {
+        peopleUpdate += 1;
+      } else {
+        peopleCreate += 1;
+      }
+      if (p.consent_state === 'withdrawn') {
+        suppressedContacts += 1;
+      }
+    }
+
+    let dealsCreate = 0;
+    let dealsUpdate = 0;
+    const totalDealAmountByCurrency: Record<string, number> = {};
+    for (const d of deals) {
+      const title = String(d.title ?? '').trim().toLowerCase();
+      if (title && existingDealTitles.has(title)) {
+        dealsUpdate += 1;
+      } else {
+        dealsCreate += 1;
+      }
+      const ccy = typeof d.currency === 'string' && d.currency.trim() ? d.currency.trim().toUpperCase() : 'USD';
+      const cents =
+        typeof d.amount_cents === 'number' && Number.isFinite(d.amount_cents) ? Math.round(d.amount_cents) : 0;
+      totalDealAmountByCurrency[ccy] = (totalDealAmountByCurrency[ccy] ?? 0) + cents;
+    }
+
+    const dryRun = Boolean(parsedBody.dry_run);
+    const wouldCreate = { companies: companiesCreate, people: peopleCreate, deals: dealsCreate };
+    const wouldUpdate = { companies: companiesUpdate, people: peopleUpdate, deals: dealsUpdate };
+    const importBatchId = `mig_preview_${crypto.randomUUID().slice(0, 8)}`;
+
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        source,
+        dry_run: dryRun,
+        import_batch_id: importBatchId,
+        imported: dryRun
+          ? { companies: 0, people: 0, deals: 0, lists: 0, listEntries: 0 }
+          : { companies: companies.length, people: people.length, deals: deals.length, lists: 0, listEntries: 0 },
+        would_create: wouldCreate,
+        would_update: wouldUpdate,
+        ...(dryRun ? {} : { created: wouldCreate, updated: wouldUpdate }),
+        conflicts: [],
+        suppressed_contacts: suppressedContacts,
+        total_deal_amount_by_currency: totalDealAmountByCurrency,
+        warnings,
+      },
+      { status: dryRun ? 200 : 201 },
+    );
   }
 
   if ((joined === 'bulk/csv' || joined === 'bulk/csv/chunked') && req.method === 'POST') {
     const slug = String(parsedBody.object_slug ?? 'company');
-    const uniqueField = String(parsedBody.unique_field ?? 'domain_norm');
+    const uniqueField = String(parsedBody.unique_field ?? (slug === 'deal' ? 'none' : 'domain_norm'));
     const csv = parseCsvRecords(String(parsedBody.csv_text ?? ''), slug);
+    const resolveKey = (row: Record<string, unknown>): string => {
+      const cf =
+        row.custom_fields && typeof row.custom_fields === 'object' && !Array.isArray(row.custom_fields)
+          ? (row.custom_fields as Record<string, unknown>)
+          : undefined;
+      if (uniqueField === 'none') {
+        return slug === 'deal' ? String(row.title ?? '').trim() : String(row.name ?? row.title ?? '').trim();
+      }
+      if (uniqueField === 'domain') return String(row.domain_norm ?? row.domain ?? '').trim();
+      if (uniqueField === 'email') return String(row.primary_email_norm ?? row.email ?? '').trim();
+      if (uniqueField === 'external_id') return String(row.external_id ?? cf?.external_id ?? '').trim();
+      return String(row[uniqueField] ?? cf?.[uniqueField] ?? '').trim();
+    };
+    const validateRow = (row: Record<string, unknown>): { key: string; reason: string } => {
+      const cf =
+        row.custom_fields && typeof row.custom_fields === 'object' && !Array.isArray(row.custom_fields)
+          ? (row.custom_fields as Record<string, unknown>)
+          : undefined;
+      const key = resolveKey(row);
+      if (uniqueField === 'none') {
+        if (slug === 'deal') {
+          return { key, reason: !String(row.title ?? '').trim() ? 'Missing deal title' : '' };
+        }
+        if (slug === 'company') {
+          const hasIdentity = Boolean(
+            String(row.name ?? '').trim() ||
+              String(row.domain_norm ?? row.domain ?? '').trim() ||
+              String(row.external_id ?? cf?.external_id ?? '').trim(),
+          );
+          return { key, reason: hasIdentity ? '' : 'Missing company name' };
+        }
+        return { key, reason: '' };
+      }
+      if (!key) return { key, reason: 'Missing key' };
+      if (slug === 'company') {
+        const hasIdentity = Boolean(
+          String(row.name ?? '').trim() ||
+            String(row.domain_norm ?? row.domain ?? '').trim() ||
+            String(row.external_id ?? cf?.external_id ?? '').trim(),
+        );
+        return { key, reason: hasIdentity ? '' : 'Missing company name' };
+      }
+      if (slug === 'person' && (uniqueField === 'primary_email_norm' || uniqueField === 'email') && !key.includes('@')) {
+        return { key, reason: 'Invalid email' };
+      }
+      return { key, reason: '' };
+    };
+
     if (joined === 'bulk/csv/chunked') {
       const errors = ['row_index,unique_value,error'];
       csv.rows.forEach((row, index) => {
-        const key = String(row[uniqueField] ?? '').trim();
-        const reason = !key ? 'Missing key' :
-          slug === 'company' && !String(row.name ?? '').trim() ? 'Missing company name' :
-          slug === 'person' && !key.includes('@') ? 'Invalid email' : '';
+        const { key, reason } = validateRow(row);
         if (reason) errors.push(`${index + 1},"${key.replaceAll('"', '""')}",${reason}`);
       });
       const failedRows = errors.length - 1;
@@ -501,12 +647,15 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         processedRows: csv.rows.length - failedRows, failedRows, errorCsv: errors.join('\n'),
       });
     }
-    const preview = csv.rows.map((r, i) => ({
-      rowIndex: i,
-      key: r[uniqueField] ? String(r[uniqueField]) : null,
-      disposition: r[uniqueField] ? 'create' : 'invalid',
-      reason: r[uniqueField] ? undefined : `Missing '${uniqueField}'`,
-    }));
+    const preview = csv.rows.map((r, i) => {
+      const { key, reason } = validateRow(r);
+      return {
+        rowIndex: i,
+        key: key || null,
+        disposition: reason ? 'invalid' : 'create',
+        reason: reason || undefined,
+      };
+    });
     return NextResponse.json({
       ok: true,
       previewMode: true,

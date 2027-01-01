@@ -4,11 +4,13 @@ Move companies, contacts, deals, and lists into a self-hosted Archway CRM worksp
 
 ## Prerequisites
 
-Start the local stack before importing records:
+Start the local stack with an **empty production workspace** before importing real customer records:
 
 ```sh
-./deploy/single-host/up.sh --seed
+./deploy/single-host/up.sh
 ```
+
+> **Evaluating with sample data?** Pass `./deploy/single-host/up.sh --seed` only for local demos or sandboxes. Omit `--seed` for real migrations so sample companies, contacts, and deals are not mixed into your production workspace.
 
 Open `http://127.0.0.1:3020/sign-in` and create the initial workspace admin account. Export CSV files for companies, contacts, and deals from your current CRM.
 
@@ -63,28 +65,34 @@ Every CLI flag maps directly to a field on `POST /v1/import/migrate`:
 
 Open `/directory/company`, `/directory/person`, or `/directory/deal` and select **Import** to upload CSVs in the browser. The Workspace UI offers six presets:
 
-- **Generic** (`Any CSV, columns matched for you`), direct spreadsheet column mapping to CRM fields and custom fields.
-- **HubSpot** (`HubSpot Export CSV`), routes through the incumbent migrator preserving HubSpot Record IDs, opt-out flags, and extra columns.
-- **Salesforce** (`Salesforce Export CSV`), normalizes Accounts, Contacts, and Opportunities including `AnnualRevenue`, `HasOptedOutOfEmail`, and `StageName`.
-- **Folk** (`Folk CRM Export CSV`), splits full names and converts Folk `groups` into curated CRM lists.
-- **Attio** (`Attio Export CSV`), extracts primary domains and emails from multi-value cells and converts Attio `lists` into CRM lists.
-- **Apollo** (`Apollo.io Export CSV`), maps `apollo_id`, `Email Status`, and company links into contacts and accounts.
+- **Generic** (`Any CSV, columns matched for you`), direct spreadsheet column mapping using the shared monetary and consent normalizers (`Annual Revenue` maps to company profile `annual_revenue_cents`, never customer `arr_cents`; `Unsubscribed`, `Do Not Contact`, and subscription opt-out columns combine into operational `consent_state`). Generic deal imports default to **Create new deals** (`unique_field: "none"`, allowing duplicate deal names) or **Update by external ID** (`unique_field: "external_id"`).
+- **HubSpot** (`HubSpot Export CSV`), runs a server-backed `dry_run: true` preview before apply, preserving HubSpot Record IDs, associated company/contact IDs, opt-out flags (including subscription-specific opt-out columns), and extra columns.
+- **Salesforce** (`Salesforce Export CSV`), runs a server-backed dry-run preview before apply and normalizes Accounts, Contacts, and Opportunities including `AnnualRevenue`, `HasOptedOutOfEmail`, and `StageName`.
+- **Folk** (`Folk CRM Export CSV`), runs a server-backed dry-run preview before apply, splits full names, and converts Folk `groups` into curated CRM lists.
+- **Attio** (`Attio Export CSV`), runs a server-backed dry-run preview before apply, extracts primary domains and emails from multi-value cells, and converts Attio `lists` into CRM lists.
+- **Apollo** (`Apollo.io Export CSV`), runs a server-backed dry-run preview before apply and maps `Apollo Contact Id` / `apollo_id`, `Email Status`, and company links into contacts and accounts.
+
+For every incumbent preset, Step 3 calls `POST /api/crm/import/migrate` with `dry_run: true` and displays server-computed creates, updates, skipped rows, conflicts, suppressed contacts, warnings, and deal monetary totals by currency (with an `auto | us | eu` number-format selector) before requiring explicit confirmation to apply.
 
 ### Non-destructive partial re-imports and authoritative external IDs
 
 Re-running an import with a subset of columns updates only the fields present in the CSV and leaves omitted fields untouched:
 
-- **Companies** preserve existing `name`, `domain_norm`, `industry`, `arr_cents`, `currency`, and `lifecycle_stage` when those columns are omitted.
+- **Companies** preserve existing `name`, `domain_norm`, `industry`, `arr_cents`, `currency`, `owner_id`, `visibility_scope`, and `lifecycle_stage` when those columns are omitted (both in incumbent migrations and generic bulk upserts).
 - **People** preserve existing names, titles, `consent_state`, and existing `company_id` links during partial updates without clobbering `company_id` via email-domain fallback.
 - **Deals** preserve existing `pipeline_slug`, `stage_slug`, `status`, `amount_cents`, `currency`, `probability_bps`, `close_date`, and associations when omitted.
 
-External ID matching is authoritative. When a CSV row provides a source ID (`Record ID`, `Id`, `Deal ID`, `Account ID`, `apollo_id`, `attio_id`, and similar columns), Archway CRM matches only on `external_refs.<source>_id` and never falls back to company name or deal title. When an incoming row omits an external ID and matches multiple existing records or matches an existing record that already owns an external ID, the importer skips the row and records it in `conflicts` unless `--confirm-ambiguous-matches` (`confirm_ambiguous_matches: true`) is passed. Every created or updated record logs an audit event tagged with `import_batch_id` and before/after field values.
+External ID matching is strictly authoritative **before** domain, email, or name matching across companies, people, and deals:
+
+- When a CSV row provides a source ID (`Record ID`, `Id`, `Deal ID`, `Account ID`, `Apollo Contact Id`, `apollo_id`, `attio_id`, and similar columns), Archway CRM resolves `external_refs.<source>_id` first. If an existing company changes domain (`old.test` -> `new.test`) or an existing contact changes email (`old@co.test` -> `new@co.test`) under the same external ID, Archway CRM updates the existing record instead of creating a duplicate (after verifying the new domain/email does not collide with another record). If an unkeyed row in the same batch carries the freed `old.test` domain or `old@co.test` email, it is never merged back into the moved record; it is created as a separate record on the freed key while the keyed record keeps its new domain or email.
+- If an incoming row carries a **new** external ID whose domain or email already belongs to a record with a **different** external ID (or if two distinct external IDs share one domain or email in the same CSV batch, or if `multiple_external_id_matches` with `confirm_ambiguous_matches: true` would collide with another record's domain or email), Archway CRM skips the collision and reports an explicit `identity_conflict` in `conflicts` instead of silently overwriting or crashing the batch.
+- When an incoming unkeyed row omits an external ID and matches multiple existing records by name/title, matches an existing keyed record by name/title, or matches a keyed record updated in the same batch, the importer skips the row and records it in `conflicts` unless `--confirm-ambiguous-matches` (`confirm_ambiguous_matches: true`) is passed. Every created or updated record logs an audit event tagged with `import_batch_id` and before/after field values.
 
 ### Operational opt-out and unsubscribe suppression
 
-The importer converts opt-out, unsubscribe, bounce, and do-not-contact columns into operational `crm_people.consent_state` (`withdrawn` or `granted`) rather than burying them in `custom_fields`:
+The importer converts opt-out, unsubscribe, bounce, and do-not-contact columns into operational `crm_people.consent_state` (`withdrawn` or `granted`) across both incumbent migrations and generic CSV imports:
 
-- **HubSpot**: `Opted out of email`, `hs_email_optout`, `Unsubscribed from all email`, `hs_email_quarantined`, `hs_email_bad_address`, and numeric `hs_email_bounce` counts greater than zero.
+- **HubSpot**: `Opted out of email`, subscription-specific opt-out columns (`Opted out of email: Marketing Information`, `hs_email_optout_*`, `unsubscribed_from_*`), `hs_email_optout`, `Unsubscribed from all email`, `hs_email_quarantined`, `hs_email_bad_address`, and numeric `hs_email_bounce` counts greater than zero.
 - **Salesforce**: `HasOptedOutOfEmail`, `Do Not Call`, `EmailBouncedReason`, and `EmailBouncedDate`.
 - **Apollo, Attio, Folk, and generic exports**: `Email Opt Out`, `Email Status`, `Do Not Contact`, `Unsubscribed`, `Suppressed`, `Bounced`, `Consent State`, `Marketing Consent`, `Email Consent`, and `Email Opt In`.
 
@@ -94,7 +102,7 @@ When a contact resolves to `withdrawn`:
 2. Any active cadence runs for that contact stop immediately with status `stopped_consent`.
 3. Any pending outbound reply proposals for that contact expire immediately.
 4. An activity note and `person.consent_withdrawn` audit event record the batch ID and stopped runs.
-5. `withdrawn` consent is sticky. Later re-imports with omitted, unknown, or `granted` consent never downgrade an already-withdrawn contact and emit a warning instead.
+5. `withdrawn` consent is sticky across every import and bulk-upsert path. Later re-imports with omitted, unknown, or `granted` consent never downgrade an already-withdrawn contact.
 
 ### Revenue semantics, currency parsing, and deal probabilities
 
@@ -112,18 +120,18 @@ Archway CRM separates prospect company size from contracted customer recurring r
 
 | Object | Recognized headers | Normalization behavior |
 | --- | --- | --- |
-| Companies | Names (`name`, `account_name`, `company_name`, `company`, `record_name`, `organization_name`), domains (`domains`, `primary_domain`, `domain`, `domain_norm`, `website`, `company_domain_name`, `urls`, `web_url`, `company_website`), industries (`industry`, `categories`, `category`, `sector`), prospect revenue (`annualrevenue`, `annual_revenue`, `estimated_annual_revenue`, `estimated_arr`, `estimated_arr_usd`), customer ARR (`arr`, `customer_arr`, `contracted_arr`, `arr_cents`), currency (`currency`, `company_currency`), lifecycle (`lifecycle_stage`, `type`, `status`, `customer_status`), and IDs (`id`, `account_id`, `company_id`, `record_id`, `attio_id`, `apollo_id`, `object_record_id`, `external_id__c`). | Matches on domain, authoritative `external_refs.<source>_id`, or unkeyed lowercase name with ambiguity protection. Keeps prospect revenue in `custom_fields.annual_revenue_cents` and explicit customer ARR in `arr_cents`. |
-| People | Emails (`email`, `primary_email`, `primary_email_address`, `email_address`, `email_addresses`, `emails`), names (`firstname`, `first_name`, `lastname`, `last_name`, `full_name`, `name`, `person_name`), titles (`title`, `job_title`, `role`, `headline`), company links (`company_domain`, `company_domains`, `associated_company_domain`, `primary_company_domain`, `company_website`, `website`, `account_name`, `associated_company`, `primary_company`, `company`, `company_name`, `organization`), consent and opt-out columns (`opted_out_of_email`, `hs_email_optout`, `hs_email_bounce`, `hasoptedoutofemail`, `do_not_call`, `do_not_contact`, `unsubscribed`, `suppressed`, `email_status`, `consent_state`, and related flags), lists (`groups`, `folk_groups`, `lists`, `list`, `list_name`, `attio_lists`, `collections`), and IDs (`id`, `record_id`, `contact_id`, `person_id`, `attio_id`, `apollo_id`, `object_record_id`). | Upserts people on `(org_id, primary_email_norm)` without overwriting omitted fields or existing `company_id` links. Enforces sticky `withdrawn` consent and converts Folk `groups` and Attio or HubSpot `lists` into curated CRM lists. |
-| Deals | Titles (`name`, `opportunity_name`, `deal_name`, `title`, `record_name`), pipelines (`pipeline`, `pipeline_slug`, `deal_pipeline`), stages (`stagename`, `deal_stage`, `stage`, `status`, `pipeline_stage`), values (`amount`, `deal_value`, `value`, `estimated_value`, `deal_amount`, `amount_cents`), currencies (`currency`, `deal_currency`), probabilities (`probability`, `deal_probability`, `win_probability`, `close_probability`, `probability_bps`, `hs_deal_stage_probability`), close dates (`closedate`, `close_date`, `expected_close_date`, `target_close_date`), associations (`company_domain`, `account_domain`, `associated_company_domain`, `associated_company_domains`, `domains`, `account_name`, `associated_company`, `associated_company_name`, `company`, `company_name`, `contact_email`, `primary_contact_email`, `associated_people`, `associated_person_email`, `associated_contacts`, `people_emails`, `email`), and IDs (`id`, `record_id`, `deal_id`, `opportunity_id`, `attio_id`, `apollo_id`, `object_record_id`). | Validates pipelines against active workspace pipelines, resolves stages and stage-derived probabilities on the deal's target pipeline, parses US/EU monetary formats and embedded currencies into integer `amount_cents`, and validates ISO `YYYY-MM-DD` close dates. |
+| Companies | Names (`name`, `account_name`, `company_name`, `company`, `record_name`, `organization_name`), domains (`domains`, `primary_domain`, `domain`, `domain_norm`, `website`, `company_domain_name`, `urls`, `web_url`, `company_website`), industries (`industry`, `categories`, `category`, `sector`), prospect revenue (`annualrevenue`, `annual_revenue`, `estimated_annual_revenue`, `estimated_arr`, `estimated_arr_usd`), customer ARR (`arr`, `customer_arr`, `contracted_arr`, `arr_cents`), currency (`currency`, `company_currency`), lifecycle (`lifecycle_stage`, `type`, `status`, `customer_status`), and IDs (`id`, `account_id`, `company_id`, `record_id`, `attio_id`, `apollo_id`, `apollo_account_id`, `object_record_id`, `external_id`, `external_id__c`). | Matches strictly on authoritative `external_refs.<source>_id` first (supporting domain updates and flagging `identity_conflict` on cross-ID domain collisions), then domain or unkeyed lowercase name with ambiguity protection. Keeps prospect revenue in `custom_fields.annual_revenue_cents` and explicit customer ARR in `arr_cents`. |
+| People | Emails (`email`, `work_email`, `primary_email`, `primary_email_address`, `email_address`, `email_addresses`, `emails`), names (`firstname`, `first_name`, `lastname`, `last_name`, `full_name`, `name`, `person_name`), titles (`title`, `job_title`, `role`, `headline`), company links (`associated_company_ids`, `associated_company_id`, `company_domain`, `company_domains`, `associated_company_domain`, `primary_company_domain`, `company_website`, `website`, `account_name`, `associated_company`, `primary_company`, `company`, `company_name`, `organization`), consent and opt-out columns (`opted_out_of_email`, `opted_out_of_email_*`, `hs_email_optout`, `hs_email_optout_*`, `unsubscribed_from_*`, `hs_email_bounce`, `hasoptedoutofemail`, `do_not_call`, `do_not_contact`, `unsubscribed`, `suppressed`, `email_status`, `consent_state`, and related flags), lists (`groups`, `folk_groups`, `lists`, `list`, `list_name`, `attio_lists`, `collections`), and IDs (`id`, `record_id`, `contact_id`, `person_id`, `attio_id`, `apollo_id`, `apollo_contact_id`, `object_record_id`, `external_id`). | Matches strictly on authoritative `external_refs.<source>_id` first (supporting email updates and flagging `identity_conflict` on cross-ID email collisions), then `primary_email_norm` without overwriting omitted fields or existing `company_id` links. Resolves `associated_company_ids` into `company_id`, enforces sticky `withdrawn` consent, and converts Folk `groups` and Attio or HubSpot `lists` into curated CRM lists. |
+| Deals | Titles (`name`, `opportunity_name`, `deal_name`, `title`, `record_name`), pipelines (`pipeline`, `pipeline_slug`, `deal_pipeline`), stages (`stagename`, `deal_stage`, `stage`, `status`, `pipeline_stage`), values (`amount`, `deal_value`, `value`, `estimated_value`, `deal_amount`, `amount_cents`), currencies (`currency`, `deal_currency`), probabilities (`probability`, `deal_probability`, `win_probability`, `close_probability`, `probability_bps`, `hs_deal_stage_probability`), close dates (`closedate`, `close_date`, `expected_close_date`, `target_close_date`), associations (`associated_company_ids`, `associated_company_id`, `associated_contact_ids`, `associated_contact_id`, `company_domain`, `account_domain`, `associated_company_domain`, `associated_company_domains`, `domains`, `account_name`, `associated_company`, `associated_company_name`, `company`, `company_name`, `contact_email`, `primary_contact_email`, `associated_people`, `associated_person_email`, `associated_contacts`, `people_emails`, `email`), and IDs (`id`, `record_id`, `deal_id`, `opportunity_id`, `attio_id`, `apollo_id`, `object_record_id`, `external_id`). | Validates pipelines against active workspace pipelines, resolves stages and stage-derived probabilities on the deal's target pipeline, resolves `associated_company_ids` and `associated_contact_ids` into `company_id` and `primary_person_id` before falling back to domain/name/email, parses US/EU monetary formats and embedded currencies into integer `amount_cents`, and validates ISO `YYYY-MM-DD` close dates. |
 
 ### Cross-upload company and contact association linking
 
 You do not need to upload companies, people, and deals in the same file or the same request. `executeIncumbentMigration` (`packages/db/src/phase4.ts`) resolves associations across both the current upload batch and existing `crm_companies` and `crm_people` rows in PostgreSQL:
 
-1. Companies upsert first, populating lookup maps by normalized domain and lowercase company name.
-2. Before upserting people and deals, the importer queries `public.crm_companies` for any company domain, work email domain, or lowercase company name not already in the current upload.
-3. New or unlinked people link to `company_id` in priority order of explicit `company_domain`, exact lowercase `company_name`, and email domain fallback. Existing linked people keep their current `company_id` unless an explicit company column is provided.
-4. Before upserting deals, the importer queries `public.crm_people` for any `contact_email` not already in the current upload and links each deal to both `company_id` and `primary_person_id`.
+1. Companies upsert first, populating lookup maps by authoritative `external_refs.<source>_id`, normalized domain, and lowercase company name.
+2. Before upserting people and deals, the importer queries `public.crm_companies` for any associated company external ID, company domain, work email domain, or lowercase company name not already in the current upload.
+3. New or unlinked people link to `company_id` in priority order of `associated_company_ids`, explicit `company_domain`, exact lowercase `company_name`, and email domain fallback. Existing linked people keep their current `company_id` unless an explicit company column is provided.
+4. Before upserting deals, the importer queries `public.crm_people` for any associated contact external ID or `contact_email` not already in the current upload and links each deal to both `company_id` and `primary_person_id` (resolving `associated_company_ids` and `associated_contact_ids` before domain/name/email fallbacks).
 
 ## Step 2. Configure a BYO Apollo API key
 

@@ -11,29 +11,46 @@ import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 import {
   autoMapCsvHeaders,
+  buildMigrationRequestPayload,
   CSV_IMPORT_SOURCES,
+  formatCurrencyTotals,
   getCsvImportSource,
   getSampleCsvForImport,
   normalizeCellValue,
+  parseMigrationDryRunPlan,
   failureFile,
   formatMigrateImportSummary,
   getCsvTargetFields,
   getUniqueCustomFields,
   resolveCsvUniqueField,
   type CsvCustomFieldMeta,
+  type GenericDealImportMode,
   type ImportFailure,
+  type MigrationDryRunPlan,
   buildNormalizedCsv,
   extractGtmRouterRows,
   parsePreviewCsv,
   SAMPLE_LINKEDIN_AUDIENCE_CSV,
   type CsvImportSource,
 } from '@/lib/csv-import';
+import type { MigrationNumberFormat } from '@archwayai/crm-contracts';
 import { formatHumanLabel } from '@/lib/format';
 
 const SOURCE_OPTIONS: readonly SelectFieldOption[] = CSV_IMPORT_SOURCES.map((src) => ({
   value: src.id,
   label: src.label,
 }));
+
+const NUMBER_FORMAT_OPTIONS: readonly SelectFieldOption[] = [
+  { value: 'auto', label: 'Auto (warn on ambiguous)' },
+  { value: 'us', label: 'US (1,234.56)' },
+  { value: 'eu', label: 'EU (1.234,56)' },
+];
+
+const DEAL_IMPORT_MODE_OPTIONS: readonly SelectFieldOption[] = [
+  { value: 'none', label: 'Create new deals (allow duplicate names)' },
+  { value: 'external_id', label: 'Update by external ID / Record ID' },
+];
 
 const BATCH_ORIGIN_BUCKET_OPTIONS: readonly SelectFieldOption[] = [
   { value: 'linkedin_post_engager', label: 'LinkedIn Post Engager' },
@@ -68,12 +85,20 @@ export function CsvImportWizardDialog({
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [source, setSource] = useState<CsvImportSource>('generic');
   const [importMode, setImportMode] = useState<'standard' | 'gtm_router'>('standard');
+  const [dealImportMode, setDealImportMode] = useState<GenericDealImportMode>('none');
+  const [numberFormat, setNumberFormat] = useState<MigrationNumberFormat>('auto');
   const [originBucket, setOriginBucket] = useState('');
   const [csvRaw, setCsvRaw] = useState('');
   const [customMapping, setCustomMapping] = useState<Record<string, string>>({});
   const [importing, setImporting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [discardOpen, setDiscardOpen] = useState(false);
+  const [dryRunPlan, setDryRunPlan] = useState<MigrationDryRunPlan | null>(null);
+  const [dryRunLoading, setDryRunLoading] = useState(false);
+  const [dryRunError, setDryRunError] = useState<string | null>(null);
+  const [dryRunNonce, setDryRunNonce] = useState(0);
+  const [planConfirmed, setPlanConfirmed] = useState(false);
+  const [reconciliationReport, setReconciliationReport] = useState<Record<string, unknown> | null>(null);
 
   const isStandardObject = objectSlug === 'company' || objectSlug === 'person' || objectSlug === 'deal';
   const uniqueFields = useMemo(() => getUniqueCustomFields(customFields), [customFields]);
@@ -85,7 +110,11 @@ export function CsvImportWizardDialog({
     );
   }, [isStandardObject, uniqueFields]);
 
-  const dedupKey = resolveCsvUniqueField(objectSlug, customFields, selectedUniqueField);
+  const dedupKey = resolveCsvUniqueField(
+    objectSlug,
+    customFields,
+    objectSlug === 'deal' ? dealImportMode : selectedUniqueField,
+  );
   const missingCustomUniqueField = !isStandardObject && !dedupKey;
   const uniqueFieldOptions = useMemo<CrmSelectOption[]>(
     () =>
@@ -102,9 +131,21 @@ export function CsvImportWizardDialog({
   const targetFieldOptions = useMemo<SelectFieldOption[]>(
     () => [
       { value: '__skip', label: 'Skip this column' },
-      ...targetFields.map((f) => ({ value: f.slug, label: objectSlug === 'company'
-        ? ({name:'Company name',domain_norm:'Website',owner_id:'Owner',arr_cents:'Yearly revenue',lifecycle_stage:'Lifecycle'} as Record<string,string>)[f.slug] ?? f.label
-        : f.label })),
+      ...targetFields.map((f) => ({
+        value: f.slug,
+        label:
+          objectSlug === 'company'
+            ? ({
+                name: 'Company name',
+                domain_norm: 'Website',
+                owner_id: 'Owner',
+                arr_cents: 'Customer ARR',
+                annual_revenue_cents: 'Annual revenue (profile)',
+                estimated_arr_cents: 'Estimated ARR (profile)',
+                lifecycle_stage: 'Lifecycle',
+              } as Record<string, string>)[f.slug] ?? f.label
+            : f.label,
+      })),
     ],
     [targetFields, objectSlug],
   );
@@ -117,8 +158,12 @@ export function CsvImportWizardDialog({
   }, [customFields, customMapping, objectSlug, parsed.headers, source]);
 
   const normalized = useMemo(
-    () => buildNormalizedCsv(parsed, effectiveMapping, dedupKey ?? ''),
-    [dedupKey, effectiveMapping, parsed],
+    () =>
+      buildNormalizedCsv(parsed, effectiveMapping, dedupKey ?? '', {
+        numberFormat,
+        requiredField: objectSlug === 'deal' && dedupKey === 'none' ? 'title' : undefined,
+      }),
+    [dedupKey, effectiveMapping, numberFormat, objectSlug, parsed],
   );
   const gtmBatch = useMemo(
     () =>
@@ -132,6 +177,75 @@ export function CsvImportWizardDialog({
   const [result, setResult] = useState('');
   const [failures, setFailures] = useState<ImportFailure[]>([]);
   const submitted = useRef(false);
+  const preset = isStandardObject && !gtmBatch && selectedSourceDef.usesIncumbentMigrator;
+
+  useEffect(() => {
+    setDryRunPlan(null);
+    setDryRunError(null);
+    setPlanConfirmed(false);
+    setReconciliationReport(null);
+  }, [csvRaw, numberFormat, objectSlug, source]);
+
+  useEffect(() => {
+    if (!open || !preset || step !== 3 || result || !csvRaw.trim()) return;
+    if (objectSlug !== 'company' && objectSlug !== 'person' && objectSlug !== 'deal') return;
+    if (source === 'generic') return;
+
+    let cancelled = false;
+    setDryRunLoading(true);
+    setDryRunError(null);
+    setPlanConfirmed(false);
+
+    const payload = buildMigrationRequestPayload({
+      source,
+      objectSlug,
+      csvRaw,
+      dryRun: true,
+      numberFormat,
+    });
+
+    void (async () => {
+      try {
+        const res = await fetch('/api/crm/import/migrate', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (cancelled) return;
+        if (res.status === 401) {
+          setDryRunPlan(null);
+          setDryRunError('Sign in required to preview migration plan. Sign in and try again.');
+          return;
+        }
+        const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok || !json?.ok) {
+          const apiError = (json?.error as { message?: string } | undefined)?.message;
+          setDryRunPlan(null);
+          setDryRunError(apiError ?? `Migration dry-run preview failed (${res.status}).`);
+          return;
+        }
+        const plan = parseMigrationDryRunPlan(json, source);
+        if (!plan) {
+          setDryRunPlan(null);
+          setDryRunError('Unexpected response from migration dry-run preview.');
+          return;
+        }
+        setDryRunPlan(plan);
+      } catch {
+        if (!cancelled) {
+          setDryRunPlan(null);
+          setDryRunError('Could not load server migration preview. Check connection and retry.');
+        }
+      } finally {
+        if (!cancelled) setDryRunLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [csvRaw, dryRunNonce, numberFormat, objectSlug, open, preset, result, source, step]);
+
   useDraftNavigation(open && !!csvRaw && !result);
   if (!open) return null;
 
@@ -140,21 +254,29 @@ export function CsvImportWizardDialog({
     if (!result && csvRaw) {setDiscardOpen(true); return;}
     onClose();
   };
+  const isDealCreateOnly = objectSlug === 'deal' && !preset && dedupKey === 'none';
+  const requiredRowField = isDealCreateOnly ? 'title' : dedupKey;
   const keyName =
     objectSlug === 'company'
       ? 'domain'
       : objectSlug === 'person'
         ? 'email'
         : objectSlug === 'deal'
-          ? 'title'
+          ? isDealCreateOnly
+            ? 'deal name'
+            : 'external ID'
           : (uniqueFields.find((f) => f.slug === dedupKey)?.label ?? dedupKey ?? 'unique field');
-  const preset = isStandardObject && !gtmBatch && selectedSourceDef.usesIncumbentMigrator;
-  const keyIndex = dedupKey ? parsed.headers.findIndex(header => effectiveMapping[header] === dedupKey) : -1;
+  const keyIndex = requiredRowField
+    ? parsed.headers.findIndex((header) => effectiveMapping[header] === requiredRowField)
+    : -1;
   const skipped: ImportFailure[] = [];
   const submittedRows: number[] = [];
   const seen = new Set<string>();
   if (!preset) parsed.rows.forEach((row, index) => {
-    const key = dedupKey && keyIndex >= 0 ? normalizeCellValue(dedupKey, row[keyIndex] ?? '').toLowerCase() : '';
+    const keyHeader = keyIndex >= 0 ? parsed.headers[keyIndex] : undefined;
+    const key = requiredRowField && keyIndex >= 0
+      ? normalizeCellValue(requiredRowField, row[keyIndex] ?? '', keyHeader).toLowerCase()
+      : '';
     const reason = !key || (gtmBatch && !key.includes('@')) ? 'Missing or invalid ' + keyName :
       gtmBatch && seen.has(key) ? 'Duplicate email' :
       gtmBatch && submittedRows.length >= 100 ? 'Beyond the first 100 contacts' : '';
@@ -274,14 +396,27 @@ export function CsvImportWizardDialog({
     try {
       let res: Response;
       if (preset) {
-        const csvKey = objectSlug === 'company' ? 'companies_csv' : objectSlug === 'person' ? 'people_csv' : 'deals_csv';
+        if (source === 'generic' || (objectSlug !== 'company' && objectSlug !== 'person' && objectSlug !== 'deal')) {
+          submitted.current = false;
+          setErrorMsg('Invalid migration preset configuration.');
+          return;
+        }
+        if (!dryRunPlan || !planConfirmed) {
+          submitted.current = false;
+          setErrorMsg('Review and confirm the server migration dry-run plan before applying.');
+          return;
+        }
+        const payload = buildMigrationRequestPayload({
+          source,
+          objectSlug,
+          csvRaw,
+          dryRun: false,
+          numberFormat,
+        });
         res = await fetch('/api/crm/import/migrate', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            source,
-            [csvKey]: csvRaw,
-          }),
+          body: JSON.stringify(payload),
         });
       } else {
         res = await fetch('/api/crm/bulk/csv/chunked', {
@@ -310,6 +445,7 @@ export function CsvImportWizardDialog({
         return;
       }
       if (preset) {
+        setReconciliationReport(json);
         const summary = formatMigrateImportSummary(json.imported, objectSlug, parsed.rows.length, json.warnings);
         if (!summary) throw new Error();
         finish(summary);
@@ -335,9 +471,21 @@ export function CsvImportWizardDialog({
     ? 'title' : objectSlug === 'person' ? 'first_name' : 'name'));
   const lastNameColumn = objectSlug === 'person'
     ? parsed.headers.findIndex(header => effectiveMapping[header] === 'last_name') : -1;
-  const ambiguous = !preset && (new Set(normalized.mappedColumns).size !== normalized.mappedColumns.length ||
-    new Set(parsed.headers).size !== parsed.headers.length);
+  const nonConsentMappedTargets = parsed.headers
+    .map((header) => effectiveMapping[header] ?? '')
+    .filter((target) => target.length > 0 && target !== 'consent_state');
+  const ambiguous = !preset && (
+    new Set(nonConsentMappedTargets).size !== nonConsentMappedTargets.length ||
+    new Set(parsed.headers).size !== parsed.headers.length
+  );
   const missingMappedKey = !preset && !gtmBatch && keyIndex === -1;
+  const presetPrimaryKey = objectSlug === 'company' ? 'companies' : objectSlug === 'person' ? 'people' : 'deals';
+  const presetWouldCreate = dryRunPlan?.wouldCreate[presetPrimaryKey] ?? 0;
+  const presetWouldUpdate = dryRunPlan?.wouldUpdate[presetPrimaryKey] ?? 0;
+  const presetSkippedRows = dryRunPlan
+    ? Math.max(0, parsed.rows.length - (presetWouldCreate + presetWouldUpdate))
+    : 0;
+  const presetCurrencyTotals = dryRunPlan ? formatCurrencyTotals(dryRunPlan.totalDealAmountByCurrency) : [];
   const nextDisabled =
     missingCustomUniqueField ||
     !parsed.rows.length ||
@@ -394,17 +542,49 @@ export function CsvImportWizardDialog({
               />
             </div>
           ) : isStandardObject ? (
-            <div className="crm-form-field">
-              <label htmlFor="csv-source" className="crm-form-label">Where the file comes from</label>
-              <SelectField
-                id="csv-source"
-                aria-label="CSV export source"
-                value={source}
-                options={SOURCE_OPTIONS}
-                onValueChange={(val) => setSource(val as CsvImportSource)}
-              />
-              <small>{selectedSourceDef.exportHint}</small>
-            </div>
+            <>
+              <div className="crm-form-field">
+                <label htmlFor="csv-source" className="crm-form-label">Where the file comes from</label>
+                <SelectField
+                  id="csv-source"
+                  aria-label="CSV export source"
+                  value={source}
+                  options={SOURCE_OPTIONS}
+                  onValueChange={(val) => setSource(val as CsvImportSource)}
+                />
+                <small>{selectedSourceDef.exportHint}</small>
+              </div>
+              {objectSlug === 'deal' && !preset && (
+                <div className="crm-form-field">
+                  <label htmlFor="csv-deal-mode" className="crm-form-label">How to match deals</label>
+                  <SelectField
+                    id="csv-deal-mode"
+                    aria-label="How to match deals"
+                    value={dealImportMode}
+                    options={DEAL_IMPORT_MODE_OPTIONS}
+                    onValueChange={(val) => setDealImportMode(val === 'external_id' ? 'external_id' : 'none')}
+                  />
+                  <small>
+                    {dealImportMode === 'external_id'
+                      ? 'Rows with an External ID / Record ID update matching deals and create new ones when unmatched.'
+                      : 'Creates a new deal for each row. Duplicate deal names are never silently merged.'}
+                  </small>
+                </div>
+              )}
+              {preset && (
+                <div className="crm-form-field">
+                  <label htmlFor="csv-number-format" className="crm-form-label">Number format</label>
+                  <SelectField
+                    id="csv-number-format"
+                    aria-label="Number format"
+                    value={numberFormat}
+                    options={NUMBER_FORMAT_OPTIONS}
+                    onValueChange={(val) => setNumberFormat(val as MigrationNumberFormat)}
+                  />
+                  <small>Select US or EU if amounts use 3-digit separators like 1.234 or 1,234.</small>
+                </div>
+              )}
+            </>
           ) : missingCustomUniqueField ? (
             <div className="crm-gate-callout" role="alert">
               CSV import for {plural} requires a unique field to match records. Add a unique field in Studio (Settings → Fields and objects) before importing.
@@ -496,12 +676,115 @@ export function CsvImportWizardDialog({
           </div>}
           {preset ? (
             <p>
-              <strong>{selectedSourceDef.label}:</strong> {selectedSourceDef.description} The importer matches existing records automatically and preserves unrecognized columns in custom fields.
+              <strong>{selectedSourceDef.label}:</strong> {selectedSourceDef.description} The server runs a read-only dry-run plan before applying changes and preserves unrecognized columns in custom fields.
             </p>
+          ) : isDealCreateOnly ? (
+            <p>Every valid row creates a new deal. Two deals can share the same name. Switch to Update by external ID if your file includes Record IDs.</p>
           ) : (
-            <p>Matching {keyName} values can update existing records. Mapped fields can replace saved values.
+            <p>Matching {keyName} values can update existing records. Omitted fields keep their saved values.
               {gtmBatch ? ' Only the first 100 different contacts are routed. Their source is saved once. This can queue drafts.' :
                 normalized.duplicateKeyCount ? ' Repeated keys in this file: ' + normalized.duplicateKeyCount + '.' : ''}</p>
+          )}
+          {step === 3 && preset && (
+            <div style={{ display: 'grid', gap: '0.75rem' }}>
+              <div className="crm-import-context">
+                <div className="crm-form-field">
+                  <label className="crm-form-label" htmlFor="review-number-format">Number format</label>
+                  <SelectField
+                    id="review-number-format"
+                    aria-label="Number format"
+                    disabled={importing || dryRunLoading}
+                    value={numberFormat}
+                    options={NUMBER_FORMAT_OPTIONS}
+                    onValueChange={(val) => setNumberFormat(val as MigrationNumberFormat)}
+                  />
+                </div>
+                <div style={{ display: 'flex', alignItems: 'end' }}>
+                  <Button
+                    variant="secondary"
+                    disabled={importing || dryRunLoading}
+                    onClick={() => setDryRunNonce((n) => n + 1)}
+                  >
+                    {dryRunLoading ? 'Previewing…' : 'Refresh preview'}
+                  </Button>
+                </div>
+              </div>
+              {dryRunLoading && <p role="status">Running server dry-run preview…</p>}
+              {dryRunError && <p role="alert">{dryRunError}</p>}
+              {dryRunPlan && (
+                <>
+                  <div className="crm-figures" aria-label="Server migration dry-run plan">
+                    <span>Will create<strong>{presetWouldCreate}</strong>{plural}</span>
+                    <span>Will update<strong>{presetWouldUpdate}</strong>{plural}</span>
+                    <span>Skipped / conflicts<strong>{Math.max(dryRunPlan.conflicts.length, presetSkippedRows)}</strong>{dryRunPlan.conflicts.length ? `${dryRunPlan.conflicts.length} conflict(s)` : undefined}</span>
+                    <span>Suppressed contacts<strong>{dryRunPlan.suppressedContacts}</strong>{dryRunPlan.suppressedContacts > 0 ? 'Opt-out enforced' : 'None'}</span>
+                  </div>
+                  {presetCurrencyTotals.length > 0 && (
+                    <p>
+                      <strong>Deal monetary totals:</strong> {presetCurrencyTotals.join(' · ')}
+                    </p>
+                  )}
+                  {dryRunPlan.conflicts.length > 0 && (
+                    <div className="crm-table-wrap">
+                      <table className="crm-table" aria-label="Migration conflicts">
+                        <thead>
+                          <tr>
+                            <th scope="col">Object</th>
+                            <th scope="col">Reason</th>
+                            <th scope="col">Incoming</th>
+                            <th scope="col">Existing IDs</th>
+                            <th scope="col">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {dryRunPlan.conflicts.map((conflict, index) => (
+                            <tr key={`${conflict.object}-${conflict.reason}-${index}`}>
+                              <td>{conflict.object}</td>
+                              <td>{conflict.reason}</td>
+                              <td>
+                                {[
+                                  conflict.incoming_name,
+                                  conflict.incoming_title,
+                                  conflict.incoming_email,
+                                  conflict.incoming_domain,
+                                  conflict.incoming_external_id ? `ID ${conflict.incoming_external_id}` : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ') || '—'}
+                              </td>
+                              <td>{conflict.existing_external_ids.join(', ') || '—'}</td>
+                              <td>{conflict.action}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {dryRunPlan.warnings.length > 0 && (
+                    <div className="crm-subtle-banner crm-sample-note" role="status">
+                      <TriangleAlert size={16} aria-hidden />
+                      <div>
+                        <strong>Server warnings ({dryRunPlan.warnings.length}):</strong>
+                        <ul>
+                          {dryRunPlan.warnings.map((warning, index) => (
+                            <li key={index}>{warning}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+                  )}
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={planConfirmed}
+                      disabled={importing || dryRunLoading}
+                      onChange={(e) => setPlanConfirmed(e.target.checked)}
+                    />
+                    <span>I reviewed this server dry-run plan and confirm applying these changes.</span>
+                  </label>
+                </>
+              )}
+            </div>
           )}
           {step === 2 && preset && parsed.headers.length > 0 && (
             <div className="crm-table-wrap">
@@ -542,7 +825,10 @@ export function CsvImportWizardDialog({
                   <thead><tr><th scope="col">Column in your file</th><th scope="col">First row</th><th scope="col">Goes to</th></tr></thead>
                   <tbody>{parsed.headers.map((header, index) => {
                     const chosen = effectiveMapping[header];
-                    const duplicate = chosen && parsed.headers.some((other, position) => position !== index && effectiveMapping[other] === chosen);
+                    const duplicate =
+                      chosen &&
+                      chosen !== 'consent_state' &&
+                      parsed.headers.some((other, position) => position !== index && effectiveMapping[other] === chosen);
                     return <tr key={`${header}-${index}`}>
                       <td>{header}</td>
                       <td>{parsed.rows[0]?.[index] || '—'}</td>
@@ -576,7 +862,7 @@ export function CsvImportWizardDialog({
                         const field = effectiveMapping[header];
                         return field && <div key={header}>
                           <dt>{targetFieldOptions.find(option => option.value === field)?.label ?? header}</dt>
-                          <dd>{normalizeCellValue(field, row[column] ?? '') || '—'}</dd>
+                          <dd>{normalizeCellValue(field, row[column] ?? '', header, { numberFormat }) || '—'}</dd>
                         </div>;
                       })}</dl>
                     </PopoverContent>
@@ -585,7 +871,10 @@ export function CsvImportWizardDialog({
                     <td><span className="crm-state" data-tone={reason ? "warn" : "ok"}>{reason ?? 'Ready'}</span></td></tr>;
                 })}</tbody>
               </table>
-              <p className="crm-dim" style={{padding:16}}>{parsed.rows.length} rows in the file · {count} ready · {skipped.length} need changes</p>
+              <p className="crm-dim" style={{padding:16}}>
+                {parsed.rows.length} rows in the file · {count} ready · {skipped.length} need changes
+                {normalized.suppressedCount > 0 ? ` · ${normalized.suppressedCount} suppressed (opt-out)` : ''}
+              </p>
             </div>
           </>}
         </>}
@@ -593,6 +882,15 @@ export function CsvImportWizardDialog({
           <div className="crm-subtle-banner crm-sample-note crm-import-result">
             <TriangleAlert size={16} aria-hidden/>
             <span role="status">{result ? <><strong>{result.split('.')[0]}.</strong>{result.slice(result.indexOf('.') + 1)}</> : `${issues.length} rows need changes.`}</span>
+            {reconciliationReport && (
+              <a
+                className="crm-btn crm-btn-sm"
+                download={`migration-reconciliation-${String(reconciliationReport.import_batch_id ?? source)}.json`}
+                href={'data:application/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(reconciliationReport, null, 2))}
+              >
+                Download reconciliation report
+              </a>
+            )}
             {issues.length > 0 && <a className="crm-btn crm-btn-sm" download="rows-to-check.csv"
               href={'data:text/csv;charset=utf-8,' + encodeURIComponent(failureFile(parsed, issues))}>
               {result ? 'Download failed rows' : 'Download rows to check'}
@@ -615,11 +913,29 @@ export function CsvImportWizardDialog({
           {result && <Button variant="secondary" onClick={() => {
             submitted.current = false;
             setStep(1); setFileName(''); setCsvRaw(''); setCustomMapping({});
+            setDryRunPlan(null); setDryRunError(null); setPlanConfirmed(false); setReconciliationReport(null);
             setFailures([]); setResult(''); setErrorMsg(null);
           }}>Import another file</Button>}
           {step === 1 && next}
           {!submitted.current && step === 3 && <>{back}
-            <Button variant="ink" disabled={access.paused || !count || ambiguous || missingCustomUniqueField || missingMappedKey} onClick={handleImport}>{gtmBatch ? `Route ${count} ${count === 1 ? 'lead' : 'leads'}` : `Import ${count} ${count === 1 ? 'row' : 'rows'}`}</Button>
+            <Button
+              variant="ink"
+              disabled={
+                access.paused ||
+                !count ||
+                ambiguous ||
+                missingCustomUniqueField ||
+                missingMappedKey ||
+                (preset && (dryRunLoading || !dryRunPlan || !planConfirmed))
+              }
+              onClick={handleImport}
+            >
+              {gtmBatch
+                ? `Route ${count} ${count === 1 ? 'lead' : 'leads'}`
+                : preset
+                  ? 'Confirm & apply migration'
+                  : `Import ${count} ${count === 1 ? 'row' : 'rows'}`}
+            </Button>
           </>}
           {!result && step !== 2 && cancel}
           {importing && <span role="status">Importing…</span>}

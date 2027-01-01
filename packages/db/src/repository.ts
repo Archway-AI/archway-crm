@@ -147,8 +147,12 @@ function mergeImportFields(
   isPersonEmail: boolean,
 ): Record<string, unknown> {
   const merged = { ...previous, ...row };
-  if (isPersonEmail && previous && (row.consent_state == null || row.consent_state === 'unknown')) {
-    merged.consent_state = previous.consent_state;
+  if (isPersonEmail && previous) {
+    if (previous.consent_state === 'withdrawn' || row.consent_state === 'withdrawn') {
+      merged.consent_state = 'withdrawn';
+    } else if (row.consent_state == null || row.consent_state === 'unknown') {
+      merged.consent_state = previous.consent_state;
+    }
   }
   if (previous?.custom_fields !== undefined || row.custom_fields !== undefined) {
     merged.custom_fields = {
@@ -2101,22 +2105,107 @@ export class CrmRepository {
       const norm = normalizeEmail(rawValue);
       if (!norm) throw new CrmDomainError(422, 'INVALID_UNIQUE_VALUE', `Invalid email '${rawValue}'`);
       const found = await client.query<{ id: string }>(
-        `SELECT id FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1${revise || beforeUpdateMatch ? ' FOR NO KEY UPDATE' : ''}`,
+        `SELECT id FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1 FOR NO KEY UPDATE`,
         [norm],
       );
       if (found.rows[0]) {
+        const stickyConsentRevise: ReviseUpdate = (stored, patch) => {
+          const next = revise ? revise(stored, patch) : { ...patch };
+          if (stored.consent_state === 'withdrawn') {
+            next.consent_state = 'withdrawn';
+          }
+          return next;
+        };
         const record = await this.updateMatchTx(
           client,
           ctx,
           'person',
           found.rows[0].id,
           { ...data, primary_email_norm: norm },
+          stickyConsentRevise,
+          beforeUpdateMatch,
+        );
+        if (record.consent_state === 'withdrawn') {
+          await this.enforceWithdrawnConsentSideEffectsTx(client, ctx.orgId, [String(record.id)]);
+        }
+        return { action: 'updated', record };
+      }
+      const record = await this.createRecordTx(client, ctx, 'person', { ...data, primary_email_norm: norm });
+      if (record.consent_state === 'withdrawn') {
+        await this.enforceWithdrawnConsentSideEffectsTx(client, ctx.orgId, [String(record.id)]);
+      }
+      return { action: 'created', record };
+    }
+
+    if (objectSlug === 'deal' && (uniqueField === 'none' || uniqueField === 'external_id')) {
+      const { external_id: rawExtField, ...restDeal } = data;
+      const dealPatch: Record<string, unknown> = { ...restDeal };
+      if (typeof dealPatch.stage_slug === 'string' && dealPatch.stage_slug.trim()) {
+        const stageSlug = dealPatch.stage_slug.trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
+        if (stageSlug) {
+          dealPatch.stage_slug = stageSlug;
+          if (dealPatch.status === undefined) {
+            if (stageSlug === 'closed_won') dealPatch.status = 'won';
+            else if (stageSlug === 'closed_lost') dealPatch.status = 'lost';
+          }
+        }
+      }
+      const extId = (rawValue.trim() || (typeof rawExtField === 'string' ? rawExtField.trim() : '')).trim();
+      if (uniqueField === 'none') {
+        const title = typeof dealPatch.title === 'string' ? dealPatch.title.trim() : '';
+        if (!title) {
+          throw new CrmDomainError(422, 'MISSING_DEAL_TITLE', 'Deal row requires a non-empty title');
+        }
+        dealPatch.title = title;
+        if (extId) {
+          const cf = asPlainJsonObject(dealPatch.custom_fields);
+          const refs = asPlainJsonObject(cf.external_refs);
+          dealPatch.custom_fields = {
+            ...cf,
+            external_id: extId,
+            external_refs: { ...refs, generic_id: extId },
+          };
+        }
+        const record = await this.createRecordTx(client, ctx, 'deal', dealPatch);
+        return { action: 'created', record };
+      }
+
+      if (!extId) {
+        throw new CrmDomainError(422, 'INVALID_UNIQUE_VALUE', `Deal upsert by 'external_id' requires a non-empty external_id`);
+      }
+      const cf = asPlainJsonObject(dealPatch.custom_fields);
+      const refs = asPlainJsonObject(cf.external_refs);
+      dealPatch.custom_fields = {
+        ...cf,
+        external_id: extId,
+        external_refs: { ...refs, generic_id: extId },
+      };
+      const found = await client.query<{ id: string }>(
+        `SELECT id FROM public.crm_deals
+         WHERE archived_at IS NULL
+           AND (custom_fields->'external_refs'->>'generic_id' = $1 OR custom_fields->>'external_id' = $1)
+         ORDER BY created_at ASC
+         LIMIT 1${revise || beforeUpdateMatch ? ' FOR NO KEY UPDATE' : ''}`,
+        [extId],
+      );
+      if (found.rows[0]) {
+        const record = await this.updateMatchTx(
+          client,
+          ctx,
+          'deal',
+          found.rows[0].id,
+          dealPatch,
           revise,
           beforeUpdateMatch,
         );
         return { action: 'updated', record };
       }
-      const record = await this.createRecordTx(client, ctx, 'person', { ...data, primary_email_norm: norm });
+      const title = typeof dealPatch.title === 'string' ? dealPatch.title.trim() : '';
+      if (!title) {
+        throw new CrmDomainError(422, 'MISSING_DEAL_TITLE', `Deal row for external_id '${extId}' requires a non-empty title`);
+      }
+      dealPatch.title = title;
+      const record = await this.createRecordTx(client, ctx, 'deal', dealPatch);
       return { action: 'created', record };
     }
 
@@ -2148,6 +2237,29 @@ export class CrmRepository {
     }
 
     throw new CrmDomainError(422, 'UNSUPPORTED_UPSERT_FIELD', `Cannot upsert '${objectSlug}' by '${uniqueField}'`);
+  }
+
+  private async enforceWithdrawnConsentSideEffectsTx(
+    client: PoolClient,
+    orgId: string,
+    withdrawnIds: string[],
+  ): Promise<void> {
+    if (withdrawnIds.length === 0) return;
+    await client.query(
+      `UPDATE public.crm_agent_proposals
+       SET status = 'expired', updated_at = now()
+       WHERE org_id = $1 AND person_id = ANY($2::uuid[]) AND status = 'pending'
+         AND (kind = 'reply_response' OR payload_json ? 'from_email')`,
+      [orgId, withdrawnIds],
+    );
+    await client.query(
+      `UPDATE public.crm_cadence_runs
+       SET status = 'stopped_consent',
+           stopped_reason = 'bulk_import_opt_out',
+           updated_at = now()
+       WHERE person_id = ANY($1::uuid[]) AND status = 'active'`,
+      [withdrawnIds],
+    );
   }
 
   private async updateMatchTx(
@@ -2213,6 +2325,11 @@ export class CrmRepository {
       }
     }
 
+    const hasNonEmptyString = (val: unknown): val is string =>
+      typeof val === 'string' && val.trim().length > 0;
+    const nullableNonEmptyString = (val: unknown): string | null =>
+      hasNonEmptyString(val) ? val.trim() : null;
+
     if (objectSlug === 'company') {
       const res = await client.query<{ id: string; domain_norm: string; inserted: boolean }>(
         `INSERT INTO public.crm_companies
@@ -2223,15 +2340,20 @@ export class CrmRepository {
          ) AS u(name, domain_norm, parent_company_id, industry, arr_cents, currency, owner_id, team_id, visibility_scope, lifecycle_stage, commerce_company_id, cdp_account_id, custom_fields)
          ON CONFLICT (org_id, domain_norm) WHERE domain_norm IS NOT NULL AND archived_at IS NULL
          DO UPDATE SET
-           name = COALESCE(NULLIF(EXCLUDED.name, ''), public.crm_companies.name),
+           name = CASE WHEN EXCLUDED.domain_norm = ANY($15::text[])
+             THEN EXCLUDED.name ELSE public.crm_companies.name END,
            parent_company_id = COALESCE(EXCLUDED.parent_company_id, public.crm_companies.parent_company_id),
            industry = COALESCE(EXCLUDED.industry, public.crm_companies.industry),
            arr_cents = COALESCE(EXCLUDED.arr_cents, public.crm_companies.arr_cents),
-           currency = COALESCE(EXCLUDED.currency, public.crm_companies.currency),
-           owner_id = COALESCE(EXCLUDED.owner_id, public.crm_companies.owner_id),
+           currency = CASE WHEN EXCLUDED.domain_norm = ANY($16::text[])
+             THEN EXCLUDED.currency ELSE public.crm_companies.currency END,
+           owner_id = CASE WHEN EXCLUDED.domain_norm = ANY($17::text[])
+             THEN EXCLUDED.owner_id ELSE public.crm_companies.owner_id END,
            team_id = COALESCE(EXCLUDED.team_id, public.crm_companies.team_id),
-           visibility_scope = COALESCE(EXCLUDED.visibility_scope, public.crm_companies.visibility_scope),
-           lifecycle_stage = COALESCE(EXCLUDED.lifecycle_stage, public.crm_companies.lifecycle_stage),
+           visibility_scope = CASE WHEN EXCLUDED.domain_norm = ANY($18::text[])
+             THEN EXCLUDED.visibility_scope ELSE public.crm_companies.visibility_scope END,
+           lifecycle_stage = CASE WHEN EXCLUDED.domain_norm = ANY($19::text[])
+             THEN EXCLUDED.lifecycle_stage ELSE public.crm_companies.lifecycle_stage END,
            commerce_company_id = COALESCE(EXCLUDED.commerce_company_id, public.crm_companies.commerce_company_id),
            cdp_account_id = COALESCE(EXCLUDED.cdp_account_id, public.crm_companies.cdp_account_id),
            custom_fields = ${buildImmutableCustomFieldsMergeSql('public.crm_companies')},
@@ -2239,19 +2361,24 @@ export class CrmRepository {
          RETURNING id, domain_norm, (xmax = 0) AS inserted`,
         [
           ctx.orgId,
-          entries.map((e) => String(e.merged.name ?? 'Untitled Company')),
+          entries.map((e) => nullableNonEmptyString(e.merged.name) ?? 'Untitled Company'),
           entries.map((e) => e.normKey),
           entries.map((e) => (e.merged.parent_company_id ? String(e.merged.parent_company_id) : null)),
-          entries.map((e) => (e.merged.industry !== undefined && e.merged.industry !== null ? String(e.merged.industry) : null)),
-          entries.map((e) => (e.merged.arr_cents !== undefined && e.merged.arr_cents !== null ? Number(e.merged.arr_cents) : null)),
-          entries.map((e) => String(e.merged.currency ?? 'USD')),
-          entries.map((e) => (e.merged.owner_id !== undefined && e.merged.owner_id !== null ? String(e.merged.owner_id) : ctx.actorId)),
+          entries.map((e) => nullableNonEmptyString(e.merged.industry)),
+          entries.map((e) => (e.merged.arr_cents !== undefined && e.merged.arr_cents !== null && e.merged.arr_cents !== '' ? Number(e.merged.arr_cents) : null)),
+          entries.map((e) => nullableNonEmptyString(e.merged.currency)?.toUpperCase() ?? 'USD'),
+          entries.map((e) => nullableNonEmptyString(e.merged.owner_id) ?? ctx.actorId),
           entries.map((e) => (e.merged.team_id ? String(e.merged.team_id) : null)),
-          entries.map((e) => String(e.merged.visibility_scope ?? 'org')),
-          entries.map((e) => String(e.merged.lifecycle_stage ?? 'prospect')),
-          entries.map((e) => (e.merged.commerce_company_id ? String(e.merged.commerce_company_id) : null)),
-          entries.map((e) => (e.merged.cdp_account_id ? String(e.merged.cdp_account_id) : null)),
+          entries.map((e) => nullableNonEmptyString(e.merged.visibility_scope) ?? 'org'),
+          entries.map((e) => nullableNonEmptyString(e.merged.lifecycle_stage) ?? 'prospect'),
+          entries.map((e) => nullableNonEmptyString(e.merged.commerce_company_id)),
+          entries.map((e) => nullableNonEmptyString(e.merged.cdp_account_id)),
           entries.map((e) => JSON.stringify(e.merged.custom_fields ?? {})),
+          entries.filter((e) => hasNonEmptyString(e.merged.name)).map((e) => e.normKey),
+          entries.filter((e) => hasNonEmptyString(e.merged.currency)).map((e) => e.normKey),
+          entries.filter((e) => hasNonEmptyString(e.merged.owner_id)).map((e) => e.normKey),
+          entries.filter((e) => hasNonEmptyString(e.merged.visibility_scope)).map((e) => e.normKey),
+          entries.filter((e) => hasNonEmptyString(e.merged.lifecycle_stage)).map((e) => e.normKey),
         ],
       );
 
@@ -2299,28 +2426,36 @@ export class CrmRepository {
            THEN EXCLUDED.visibility_scope ELSE public.crm_people.visibility_scope END,
          relationship_score = CASE WHEN EXCLUDED.relationship_score > 0 THEN EXCLUDED.relationship_score ELSE public.crm_people.relationship_score END,
          cdp_profile_id = COALESCE(EXCLUDED.cdp_profile_id, public.crm_people.cdp_profile_id),
-         consent_state = COALESCE(NULLIF(EXCLUDED.consent_state, 'unknown'), public.crm_people.consent_state),
+         consent_state = CASE
+           WHEN public.crm_people.consent_state = 'withdrawn' OR EXCLUDED.consent_state = 'withdrawn' THEN 'withdrawn'
+           ELSE COALESCE(NULLIF(EXCLUDED.consent_state, 'unknown'), public.crm_people.consent_state)
+         END,
          custom_fields = ${buildImmutableCustomFieldsMergeSql('public.crm_people')},
          updated_at = now()
        RETURNING id, primary_email_norm, consent_state, (xmax = 0) AS inserted`,
       [
         ctx.orgId,
-        entries.map((e) => (e.merged.first_name !== undefined && e.merged.first_name !== null ? String(e.merged.first_name) : null)),
-        entries.map((e) => (e.merged.last_name !== undefined && e.merged.last_name !== null ? String(e.merged.last_name) : null)),
+        entries.map((e) => nullableNonEmptyString(e.merged.first_name)),
+        entries.map((e) => nullableNonEmptyString(e.merged.last_name)),
         entries.map((e) => e.normKey),
-        entries.map((e) => (e.merged.title !== undefined && e.merged.title !== null ? String(e.merged.title) : null)),
+        entries.map((e) => nullableNonEmptyString(e.merged.title)),
         entries.map((e) => (e.merged.company_id ? String(e.merged.company_id) : null)),
-        entries.map((e) => (e.merged.owner_id !== undefined && e.merged.owner_id !== null ? String(e.merged.owner_id) : ctx.actorId)),
+        entries.map((e) => nullableNonEmptyString(e.merged.owner_id) ?? ctx.actorId),
         entries.map((e) => (e.merged.team_id ? String(e.merged.team_id) : null)),
-        entries.map((e) => String(e.merged.visibility_scope ?? 'org')),
+        entries.map((e) => nullableNonEmptyString(e.merged.visibility_scope) ?? 'org'),
         entries.map((e) => Number(e.merged.relationship_score ?? 0)),
-        entries.map((e) => (e.merged.cdp_profile_id ? String(e.merged.cdp_profile_id) : null)),
+        entries.map((e) => nullableNonEmptyString(e.merged.cdp_profile_id)),
         entries.map((e) => JSON.stringify(e.merged.custom_fields ?? {})),
         entries.map((e) => personConsent(e.merged.consent_state)),
-        entries.filter((e) => e.merged.owner_id != null).map((e) => e.normKey),
-        entries.filter((e) => e.merged.visibility_scope != null).map((e) => e.normKey),
+        entries.filter((e) => hasNonEmptyString(e.merged.owner_id)).map((e) => e.normKey),
+        entries.filter((e) => hasNonEmptyString(e.merged.visibility_scope)).map((e) => e.normKey),
       ],
     );
+
+    const withdrawnIds = res.rows.filter((r) => r.consent_state === 'withdrawn').map((r) => r.id);
+    if (withdrawnIds.length > 0) {
+      await this.enforceWithdrawnConsentSideEffectsTx(client, ctx.orgId, withdrawnIds);
+    }
 
     await client.query(
       `INSERT INTO public.crm_audit_events
@@ -2571,9 +2706,16 @@ export class CrmRepository {
   }> {
     const isCompanyDomain = objectSlug === 'company' && (uniqueField === 'domain_norm' || uniqueField === 'domain');
     const isPersonEmail = objectSlug === 'person' && (uniqueField === 'primary_email_norm' || uniqueField === 'email');
+    const isDealCreateOnly = objectSlug === 'deal' && uniqueField === 'none';
+    const isDealExternalId = objectSlug === 'deal' && uniqueField === 'external_id';
 
     const coalesced = new Map<string, { raw: string; merged: Record<string, unknown> }>();
-    for (const rec of records) {
+    for (let idx = 0; idx < records.length; idx++) {
+      const rec = records[idx]!;
+      if (isDealCreateOnly) {
+        coalesced.set(`create:${idx}`, { raw: '', merged: { ...rec } });
+        continue;
+      }
       const rawVal = rec[uniqueField];
       if (typeof rawVal !== 'string' || !rawVal.trim()) {
         throw new CrmDomainError(422, 'MISSING_UNIQUE_FIELD', `Every batch record must provide string '${uniqueField}'`);
@@ -2582,7 +2724,9 @@ export class CrmRepository {
         ? normalizeDomain(rawVal)
         : isPersonEmail
           ? normalizeEmail(rawVal)
-          : rawVal.trim().toLowerCase();
+          : isDealExternalId
+            ? rawVal.trim()
+            : rawVal.trim().toLowerCase();
       if (!normKey) {
         throw new CrmDomainError(422, 'INVALID_UNIQUE_VALUE', `Invalid ${uniqueField} '${rawVal}'`);
       }
