@@ -19,8 +19,12 @@ export interface RenewalRadarDealInput {
   stage_slug: string;
   status: 'open' | 'won' | 'lost';
   amount_cents: number;
-  recurring_arr_cents?: number;
+  recurring_arr_cents?: number | null;
+  recurring_cents?: number | null;
+  one_time_cents?: number | null;
+  line_item_count?: number | null;
   close_date?: string | null;
+  won_at?: string | null;
   company_id?: string | null;
   primary_person_id?: string | null;
   owner_id?: string | null;
@@ -55,6 +59,10 @@ export interface RenewalRadarSummary extends RenewalSourceStatus {
   generated_at: string;
   active_arr_cents: number | null;
   active_arr_currency: string | null;
+  one_time_won_cents: number | null;
+  one_time_won_currency: string | null;
+  unclassified_won_cents: number | null;
+  unclassified_won_currency: string | null;
   implied_mrr_cents: number | null;
   implied_mrr_currency: string | null;
   expansion_pipeline_cents: number | null;
@@ -116,9 +124,153 @@ function combine(a: Amount, b: Amount, operation: 'add' | 'subtract' | 'max' = '
   return { cents, currency: a.currency ?? b.currency };
 }
 
+function finiteNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function explicitSubscriptionKey(deal: RenewalRadarDealInput): string | null {
+  const cf = deal.custom_fields ?? {};
+  return (
+    nonEmptyString(deal.subscription_contract_id) ??
+    nonEmptyString(cf.subscription_key) ??
+    nonEmptyString(cf.subscription_id) ??
+    nonEmptyString(cf.contract_key) ??
+    nonEmptyString(cf.contract_id)
+  );
+}
+
+function renewalOfDealId(deal: RenewalRadarDealInput): string | null {
+  const cf = deal.custom_fields ?? {};
+  return (
+    nonEmptyString(cf.renewal_of_deal_id) ??
+    nonEmptyString(cf.supersedes_deal_id) ??
+    nonEmptyString(cf.previous_deal_id)
+  );
+}
+
+function effectiveTermDate(deal: RenewalRadarDealInput): string {
+  const cf = deal.custom_fields ?? {};
+  const candidates = [
+    cf.term_start_date,
+    cf.effective_date,
+    deal.won_at,
+    deal.close_date,
+    deal.updated_at,
+  ];
+  for (const raw of candidates) {
+    const parsed = parseIsoDateOnly(raw);
+    if (parsed) return formatDateOnly(parsed);
+  }
+  return '';
+}
+
+function isRenewalDeal(deal: RenewalRadarDealInput): boolean {
+  return (
+    Boolean(explicitSubscriptionKey(deal)) ||
+    Boolean(renewalOfDealId(deal)) ||
+    RENEWAL_HINT_RE.test(deal.title) ||
+    RENEWAL_HINT_RE.test(deal.stage_slug)
+  );
+}
+
+interface DealRevenueClassification {
+  recurring: Amount;
+  oneTime: Amount;
+  unclassified: Amount;
+  explicitlyNonRecurring: boolean;
+}
+
+function classifyDealRevenue(deal: RenewalRadarDealInput): DealRevenueClassification {
+  const cf = deal.custom_fields ?? {};
+  const totalCents = Number(deal.amount_cents ?? 0);
+  const explicitRecurring =
+    finiteNumber(deal.recurring_arr_cents) ??
+    finiteNumber(deal.recurring_cents) ??
+    finiteNumber(cf.recurring_arr_cents) ??
+    finiteNumber(cf.recurring_cents);
+  const explicitOneTime = finiteNumber(deal.one_time_cents) ?? finiteNumber(cf.one_time_cents);
+  const billingInterval = nonEmptyString(cf.billing_interval)?.toLowerCase() ?? null;
+
+  // 1. Explicit recurring amount (including explicit 0 from one-time line items!) never falls back to deal.amount_cents.
+  if (explicitRecurring !== null) {
+    const recurringVal = amount(explicitRecurring, deal.currency);
+    const oneTimeCents =
+      explicitOneTime !== null ? explicitOneTime : explicitRecurring === 0 ? totalCents : 0;
+    return {
+      recurring: recurringVal,
+      oneTime: amount(oneTimeCents, deal.currency),
+      unclassified: empty,
+      explicitlyNonRecurring: explicitRecurring === 0,
+    };
+  }
+
+  // 2. Explicit one-time billing interval or all-one-time breakdown.
+  if (
+    billingInterval === 'one_time' ||
+    (explicitOneTime !== null && explicitOneTime > 0 && explicitOneTime >= totalCents)
+  ) {
+    return {
+      recurring: empty,
+      oneTime: amount(explicitOneTime ?? totalCents, deal.currency),
+      unclassified: empty,
+      explicitlyNonRecurring: true,
+    };
+  }
+
+  // 3. Explicit recurring billing interval on custom_fields without line items.
+  if (billingInterval === 'monthly' || billingInterval === 'annual') {
+    const annualized = billingInterval === 'monthly' ? totalCents * 12 : totalCents;
+    return {
+      recurring: amount(annualized, deal.currency),
+      oneTime: amount(explicitOneTime ?? 0, deal.currency),
+      unclassified: empty,
+      explicitlyNonRecurring: false,
+    };
+  }
+
+  // 4. Legacy won deal explicitly reported with zero line items / null recurring metadata.
+  const hasExplicitNoLineItems =
+    deal.line_item_count === 0 || deal.recurring_arr_cents === null || deal.recurring_cents === null;
+  if (hasExplicitNoLineItems && deal.status === 'won') {
+    const isExpansion = EXPANSION_HINT_RE.test(deal.title) || EXPANSION_HINT_RE.test(deal.stage_slug);
+    if (isRenewalDeal(deal) || isExpansion) {
+      return {
+        recurring: amount(totalCents, deal.currency),
+        oneTime: empty,
+        unclassified: empty,
+        explicitlyNonRecurring: false,
+      };
+    }
+    return {
+      recurring: empty,
+      oneTime: empty,
+      unclassified: amount(totalCents, deal.currency),
+      explicitlyNonRecurring: true,
+    };
+  }
+
+  // 5. Fallback for open/lost deals or legacy fixtures without line-item metadata.
+  return {
+    recurring: amount(totalCents, deal.currency),
+    oneTime: amount(explicitOneTime ?? 0, deal.currency),
+    unclassified: empty,
+    explicitlyNonRecurring: false,
+  };
+}
+
 function recurringAmount(deal: RenewalRadarDealInput): Amount {
-  const cents = (deal.recurring_arr_cents ?? 0) > 0 ? Number(deal.recurring_arr_cents) : Number(deal.amount_cents ?? 0);
-  return amount(cents, deal.currency);
+  return classifyDealRevenue(deal).recurring;
 }
 
 function parseIsoDateOnly(raw: unknown): Date | null {
@@ -175,6 +327,8 @@ export function computeRenewalRadar(input: {
     ? { cents: null, currency: null, reason: 'Incomplete company or deal data' }
     : empty;
   let activeArr: Amount = initialTotal;
+  let oneTimeWon: Amount = initialTotal;
+  let unclassifiedWon: Amount = initialTotal;
   let expansionPipeline: Amount = initialTotal;
   let renewalPipeline: Amount = initialTotal;
   let openRenewals = 0;
@@ -188,30 +342,115 @@ export function computeRenewalRadar(input: {
     }
   }
 
+  // Deduplicate consecutive renewal terms per subscription so renewing an annual contract
+  // replaces the prior term's active ARR instead of double-counting historical wins.
+  const wonDeals = input.deals.filter((d) => d.status === 'won');
+  const supersededWonDealIds = new Set<string>();
+  for (const d of wonDeals) {
+    const prevId = renewalOfDealId(d);
+    if (prevId) supersededWonDealIds.add(prevId);
+  }
+
+  // Identify companies whose non-expansion recurring won deals represent consecutive terms of a primary subscription.
+  const companyUnkeyedRecurring = new Map<string, RenewalRadarDealInput[]>();
+  for (const d of wonDeals) {
+    if (supersededWonDealIds.has(d.id)) continue;
+    const rev = classifyDealRevenue(d);
+    if (rev.recurring.cents === 0) continue;
+    const isExpansion = EXPANSION_HINT_RE.test(d.title) || EXPANSION_HINT_RE.test(d.stage_slug);
+    if (!d.company_id || explicitSubscriptionKey(d) || isExpansion) continue;
+    const list = companyUnkeyedRecurring.get(d.company_id) ?? [];
+    list.push(d);
+    companyUnkeyedRecurring.set(d.company_id, list);
+  }
+
+  const companiesWithSequentialBaseSub = new Set<string>();
+  for (const [companyId, list] of companyUnkeyedRecurring) {
+    if (list.length < 2) continue;
+    if (list.some((d) => isRenewalDeal(d))) {
+      companiesWithSequentialBaseSub.add(companyId);
+      continue;
+    }
+    const dated = list
+      .map((d) => parseIsoDateOnly(effectiveTermDate(d)))
+      .filter((dt): dt is Date => dt !== null)
+      .sort((a, b) => a.getTime() - b.getTime());
+    if (dated.length >= 2 && daysBetweenUtc(dated[0]!, dated[dated.length - 1]!) >= 180) {
+      companiesWithSequentialBaseSub.add(companyId);
+    }
+  }
+
+  const activeWonTermByGroup = new Map<
+    string,
+    { deal: RenewalRadarDealInput; recurringValue: Amount; termDate: string; isExpansion: boolean }
+  >();
+
   for (const d of input.deals) {
-    const recurringValue = recurringAmount(d);
-    const isRenewal =
-      Boolean(d.subscription_contract_id) ||
-      RENEWAL_HINT_RE.test(d.title) ||
-      RENEWAL_HINT_RE.test(d.stage_slug);
+    const rev = classifyDealRevenue(d);
+    const recurringValue = rev.recurring;
+    const isRenewal = isRenewalDeal(d);
     const isExpansion = EXPANSION_HINT_RE.test(d.title) || EXPANSION_HINT_RE.test(d.stage_slug);
 
     if (d.status === 'won') {
-      if (isExpansion) expansionWon = combine(expansionWon, recurringValue);
+      oneTimeWon = combine(oneTimeWon, rev.oneTime);
+      unclassifiedWon = combine(unclassifiedWon, rev.unclassified);
+
       if (d.company_id) {
         customerCompanyIds.add(d.company_id);
-        wonArrByCompany.set(d.company_id, combine(wonArrByCompany.get(d.company_id) ?? empty, recurringValue));
-        const existing = latestWonDealByCompany.get(d.company_id);
-        const date = d.close_date ?? d.updated_at ?? '';
-        const previousDate = existing?.close_date ?? existing?.updated_at ?? '';
-        if (!existing || date > previousDate || (date === previousDate && d.id < existing.id)) {
-          latestWonDealByCompany.set(d.company_id, d);
+        if (recurringValue.cents === null || recurringValue.cents > 0) {
+          const existingLatest = latestWonDealByCompany.get(d.company_id);
+          const date = effectiveTermDate(d);
+          const previousDate = existingLatest ? effectiveTermDate(existingLatest) : '';
+          if (!existingLatest || date > previousDate || (date === previousDate && d.id < existingLatest.id)) {
+            latestWonDealByCompany.set(d.company_id, d);
+          }
         }
-      } else {
-        activeArr = combine(activeArr, recurringValue);
+      }
+
+      if (supersededWonDealIds.has(d.id)) continue;
+      if (recurringValue.cents === 0) continue;
+
+      const subKey = explicitSubscriptionKey(d);
+      const groupKey = subKey
+        ? d.company_id
+          ? `company:${d.company_id}:sub:${subKey}`
+          : `sub:${subKey}`
+        : isExpansion
+          ? `expansion:${d.id}`
+          : d.company_id && companiesWithSequentialBaseSub.has(d.company_id)
+            ? `company:${d.company_id}:primary`
+            : `deal:${d.id}`;
+
+      const termDate = effectiveTermDate(d);
+      const existing = activeWonTermByGroup.get(groupKey);
+      if (
+        !existing ||
+        termDate > existing.termDate ||
+        (termDate === existing.termDate && d.id > existing.deal.id)
+      ) {
+        activeWonTermByGroup.set(groupKey, {
+          deal: d,
+          recurringValue,
+          termDate,
+          isExpansion,
+        });
       }
     } else if (d.status === 'lost' && isRenewal) {
       churnLost = combine(churnLost, recurringValue);
+    }
+  }
+
+  for (const active of activeWonTermByGroup.values()) {
+    if (active.isExpansion) {
+      expansionWon = combine(expansionWon, active.recurringValue);
+    }
+    if (active.deal.company_id) {
+      wonArrByCompany.set(
+        active.deal.company_id,
+        combine(wonArrByCompany.get(active.deal.company_id) ?? empty, active.recurringValue),
+      );
+    } else {
+      activeArr = combine(activeArr, active.recurringValue);
     }
   }
 
@@ -219,10 +458,7 @@ export function computeRenewalRadar(input: {
   for (const d of input.deals) {
     if (d.status !== 'open') continue;
     const val = recurringAmount(d);
-    const isRenewal =
-      Boolean(d.subscription_contract_id) ||
-      RENEWAL_HINT_RE.test(d.title) ||
-      RENEWAL_HINT_RE.test(d.stage_slug);
+    const isRenewal = isRenewalDeal(d);
     const isExpansion = EXPANSION_HINT_RE.test(d.title) || EXPANSION_HINT_RE.test(d.stage_slug);
 
     if (isRenewal) {
@@ -323,7 +559,7 @@ export function computeRenewalRadar(input: {
   // Include standalone open renewal deals not linked to a company row already captured
   for (const d of input.deals) {
     if (d.status !== 'open') continue;
-    const isRenewal = Boolean(d.subscription_contract_id) || RENEWAL_HINT_RE.test(d.title) || RENEWAL_HINT_RE.test(d.stage_slug);
+    const isRenewal = isRenewalDeal(d);
     if (!isRenewal) continue;
     if (d.company_id && seenKeys.has(`company:${d.company_id}`)) continue;
     const closeDate = parseIsoDateOnly(d.close_date);
@@ -383,6 +619,10 @@ export function computeRenewalRadar(input: {
     incomplete_reason: incompleteReason,
     active_arr_cents: activeArr.cents,
     active_arr_currency: activeArr.currency,
+    one_time_won_cents: oneTimeWon.cents,
+    one_time_won_currency: oneTimeWon.currency,
+    unclassified_won_cents: unclassifiedWon.cents,
+    unclassified_won_currency: unclassifiedWon.currency,
     implied_mrr_cents: activeArr.cents === null ? null : Math.round(activeArr.cents / 12),
     implied_mrr_currency: activeArr.currency,
     expansion_pipeline_cents: expansionPipeline.cents,

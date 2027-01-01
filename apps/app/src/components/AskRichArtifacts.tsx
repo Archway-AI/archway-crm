@@ -5,10 +5,12 @@ import { useMemo, useState, type CSSProperties } from 'react';
 import Link from 'next/link';
 import {Button, SidePanel} from '@archwayai/ui/ui';
 
-import type {
-  AskArtifactChart,
-  AskArtifactTable,
-  AskSchemaProposal,
+import {
+  formatCanonicalMoney,
+  isValidIsoCurrency,
+  type AskArtifactChart,
+  type AskArtifactTable,
+  type AskSchemaProposal,
 } from '@archwayai/crm-contracts';
 import {
   ArrowDown,
@@ -249,9 +251,13 @@ export function AskArtifactTableCard({ artifact }: { artifact: AskArtifactTable 
                       }
                       if (col.format === 'currency_cents') {
                         const num = toFiniteNumber(rawVal);
+                        const rowCurrency =
+                          extractIsoCurrency(row[`${col.key}_currency`]) ??
+                          extractIsoCurrency(row.currency) ??
+                          'USD';
                         return (
                           <td key={col.key} className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                            {num === null ? '—' : formatCurrencyCents(num, 'USD')}
+                            {num === null ? '—' : formatCurrencyCents(num, rowCurrency)}
                           </td>
                         );
                       }
@@ -301,20 +307,51 @@ export function AskArtifactTableCard({ artifact }: { artifact: AskArtifactTable 
   );
 }
 
-function formatChartValue(value: number, unit: AskArtifactChart['unit']): string {
+function extractIsoCurrency(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const code = raw.trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(code) && isValidIsoCurrency(code) ? code : null;
+}
+
+function extractCurrencyFromLabel(label: string): string | null {
+  const match = /\(([A-Z]{3})\)\s*$/i.exec(label.trim());
+  return match ? extractIsoCurrency(match[1]) : null;
+}
+
+function extractSingleCurrencyFromSubtitle(subtitle: string | undefined): string | null {
+  if (!subtitle) return null;
+  if (/\([A-Z]{3}\s*,/i.test(subtitle)) return null;
+  const match = /(?:·|in)\s+([A-Z]{3})\s*$/i.exec(subtitle.trim());
+  return match ? extractIsoCurrency(match[1]) : null;
+}
+
+function resolveChartSeriesCurrency(
+  item: AskArtifactChart['series'][number],
+  artifact: AskArtifactChart,
+): string {
+  const itemCurrency = extractIsoCurrency((item as Record<string, unknown>).currency);
+  if (itemCurrency) return itemCurrency;
+  const labelCurrency = extractCurrencyFromLabel(item.label);
+  if (labelCurrency) return labelCurrency;
+  const artifactCurrency = extractIsoCurrency((artifact as Record<string, unknown>).currency);
+  if (artifactCurrency) return artifactCurrency;
+  const subtitleCurrency = extractSingleCurrencyFromSubtitle(artifact.subtitle);
+  if (subtitleCurrency) return subtitleCurrency;
+  return 'USD';
+}
+
+function formatChartValue(value: number, unit: AskArtifactChart['unit'], currency = 'USD'): string {
   const safe = Number.isFinite(value) ? value : 0;
-  if (unit === 'currency_cents') return formatCurrencyCents(safe, 'USD');
+  if (unit === 'currency_cents') return formatCurrencyCents(safe, currency);
   if (unit === 'percent') return `${Number.isInteger(safe) ? safe : safe.toFixed(1)}%`;
   return new Intl.NumberFormat('en-US').format(safe);
 }
 
-function formatAxisTick(value: number, unit: AskArtifactChart['unit']): string {
+function formatAxisTick(value: number, unit: AskArtifactChart['unit'], currency = 'USD', multiCurrency = false): string {
   const safe = Number.isFinite(value) ? value : 0;
   if (unit === 'currency_cents') {
-    const dollars = safe / 100;
-    if (Math.abs(dollars) >= 1_000_000) return `$${(dollars / 1_000_000).toFixed(1)}M`;
-    if (Math.abs(dollars) >= 1_000) return `$${Math.round(dollars / 1_000)}k`;
-    return `$${Math.round(dollars)}`;
+    if (multiCurrency) return '';
+    return formatCanonicalMoney(safe, currency, { compact: true });
   }
   if (unit === 'percent') return `${Math.round(safe)}%`;
   if (Math.abs(safe) >= 1_000) return `${(safe / 1_000).toFixed(1)}k`;
@@ -325,36 +362,50 @@ function truncateLabel(label: string, maxChars: number): string {
   return label.length > maxChars ? `${label.slice(0, Math.max(1, maxChars - 1))}…` : label;
 }
 
-function formatSecondarySummary(secondaryValue: number, unit: AskArtifactChart['unit']): string {
+function formatSecondarySummary(secondaryValue: number, unit: AskArtifactChart['unit'], currency = 'USD'): string {
   if (unit === 'currency_cents') {
     return `${new Intl.NumberFormat('en-US').format(secondaryValue)} ${secondaryValue === 1 ? 'record' : 'records'}`;
   }
-  return formatChartValue(secondaryValue, unit);
+  return formatChartValue(secondaryValue, unit, currency);
 }
 
 export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart }) {
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const series = artifact.series.filter(item => Number.isFinite(item.value));
   const missing = artifact.series.filter(item => !Number.isFinite(item.value));
+  const itemCurrencies = series.map((item) => resolveChartSeriesCurrency(item, artifact));
+  const uniqueCurrencies = new Set(itemCurrencies);
+  const hasMixedCurrencies = artifact.unit === 'currency_cents' && uniqueCurrencies.size > 1;
+  const singleCurrency = uniqueCurrencies.size === 1 ? [...uniqueCurrencies][0]! : 'USD';
   const destinations = new Set(series.map(item => sanitizeSafeChartHref(item.href)));
   const [destination] = destinations;
   const pipeline = destinations.size === 1 && destination?.startsWith('/directory/deal?q=') ? destination : null;
   const hasSecondary = series.some((s) => typeof s.secondary_value === 'number' && Number.isFinite(s.secondary_value));
   const activeItem = activeIndex !== null ? series[activeIndex] ?? null : null;
+  const activeCurrency = activeIndex !== null ? itemCurrencies[activeIndex] ?? singleCurrency : singleCurrency;
   const activeHref = activeItem ? sanitizeSafeChartHref(activeItem.href) : null;
 
   const horizontal = artifact.chart_type === 'bar' && series.length > 0 && series.every(item => item.value >= 0);
   const chartBody = (() => {
     if (horizontal) {
       const maximum = Math.max(1, ...series.map(item => item.value));
+      const maxByCurrency = new Map<string, number>();
+      if (hasMixedCurrencies) {
+        series.forEach((item, index) => {
+          const cur = itemCurrencies[index]!;
+          maxByCurrency.set(cur, Math.max(maxByCurrency.get(cur) ?? 1, item.value));
+        });
+      }
       return series.map((item, index) => {
         const href = sanitizeSafeChartHref(item.href);
         const pipeline = href?.startsWith('/directory/deal?q=');
+        const itemCurrency = itemCurrencies[index] ?? singleCurrency;
+        const barMax = hasMixedCurrencies ? (maxByCurrency.get(itemCurrency) ?? 1) : maximum;
         return <div className="crm-stage-bar" key={index}>
           {href ? <Link href={href} aria-label={(pipeline ? 'Open pipeline · ' : 'Open · ') + item.label}>{item.label}</Link> : <span>{item.label}</span>}
-          <div><div style={{width:item.value / maximum * 100 + '%'}}/></div>
-          <span>{typeof item.secondary_value === 'number' && formatSecondarySummary(item.secondary_value, artifact.unit)}</span>
-          <strong>{formatChartValue(item.value, artifact.unit)}</strong>
+          <div><div style={{width:item.value / barMax * 100 + '%'}}/></div>
+          <span>{typeof item.secondary_value === 'number' && formatSecondarySummary(item.secondary_value, artifact.unit, itemCurrency)}</span>
+          <strong>{formatChartValue(item.value, artifact.unit, itemCurrency)}</strong>
         </div>;
       });
     }
@@ -437,7 +488,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   fill="var(--ds-foreground)"
                   style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
                 >
-                  {formatChartValue(item.value, artifact.unit)} ({pct}%)
+                  {formatChartValue(item.value, artifact.unit, itemCurrencies[idx] ?? singleCurrency)}{hasMixedCurrencies ? '' : ` (${pct}%)`}
                 </text>
               </g>
             );
@@ -522,7 +573,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   fill="var(--ds-foreground)"
                   style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
                 >
-                  {formatChartValue(item.value, artifact.unit)}
+                  {formatChartValue(item.value, artifact.unit, itemCurrencies[idx] ?? singleCurrency)}
                 </text>
               </g>
             );
@@ -607,7 +658,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   fill="var(--ds-dim)"
                   style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
                 >
-                  {formatAxisTick(maxVal * t, artifact.unit)}
+                  {formatAxisTick(maxVal * t, artifact.unit, singleCurrency, hasMixedCurrencies)}
                 </text>
               </g>
             );
@@ -682,7 +733,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                     fill="var(--ds-foreground)"
                     style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
                   >
-                    {formatChartValue(item.value, artifact.unit)}
+                    {formatChartValue(item.value, artifact.unit, itemCurrencies[idx] ?? singleCurrency)}
                   </text>
                 )}
                 {showTick && (
@@ -796,7 +847,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   fill="var(--ds-foreground)"
                   style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
                 >
-                  {formatChartValue(isStacked ? primaryVal + secondaryVal : primaryVal, artifact.unit)}
+                  {formatChartValue(isStacked ? primaryVal + secondaryVal : primaryVal, artifact.unit, itemCurrencies[idx] ?? singleCurrency)}
                 </text>
               )}
               <text
@@ -867,10 +918,10 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
               }}
             >
               <span>{activeItem.label}:</span>
-              <strong className="crm-num">{formatChartValue(activeItem.value, artifact.unit)}</strong>
+              <strong className="crm-num">{formatChartValue(activeItem.value, artifact.unit, activeCurrency)}</strong>
               {typeof activeItem.secondary_value === 'number' && (
                 <span className="crm-dim">
-                  ({formatSecondarySummary(activeItem.secondary_value, artifact.unit)})
+                  ({formatSecondarySummary(activeItem.secondary_value, artifact.unit, activeCurrency)})
                 </span>
               )}
               {activeHref && (
@@ -913,7 +964,13 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
           <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.75rem', fontSize: '0.75rem', color: 'var(--ds-muted)' }}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
               <span style={swatchStyle('var(--ds-accent)')} aria-hidden="true" />
-              {artifact.unit === 'currency_cents' ? 'Value (USD)' : artifact.unit === 'percent' ? 'Share (%)' : 'Primary'}
+              {artifact.unit === 'currency_cents'
+                ? hasMixedCurrencies
+                  ? 'Value (per currency)'
+                  : `Value (${singleCurrency})`
+                : artifact.unit === 'percent'
+                  ? 'Share (%)'
+                  : 'Primary'}
             </span>
             {hasSecondary && (artifact.chart_type === 'stacked_bar' || artifact.chart_type === 'line' || artifact.chart_type === 'area') && (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
@@ -937,7 +994,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                 <>
                   <span>{truncateLabel(item.label, 18)}</span>
                   <span className="crm-num" style={{ color: 'var(--ds-muted)' }}>
-                    {formatChartValue(item.value, artifact.unit)}
+                    {formatChartValue(item.value, artifact.unit, itemCurrencies[idx] ?? singleCurrency)}
                   </span>
                 </>
               );
