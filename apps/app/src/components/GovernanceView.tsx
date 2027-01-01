@@ -31,6 +31,7 @@ const AUTONOMY_RUNG_OPTIONS: readonly CrmSelectOption[] = [
 ];
 import { McpConnectorsSection } from './GovernancePoliciesPanel';
 import { TranscriptConnectorsPanel } from './TranscriptConnectorsPanel';
+import { DeliveryHealthPanel } from './DeliveryHealthPanel';
 import { WorkerHealthCard } from './WorkerHealthCard';
 
 const SlackConnectorPanel = dynamic(() => import('./SlackConnectorPanel').then((m) => m.SlackConnectorPanel), {
@@ -1104,6 +1105,7 @@ export function GovernanceView({
                   initialNowMs={initialNowMs}
                 />
               )}
+              {!panel && !selected && <DeliveryHealthPanel deferLoad={!bootExtra.loaded} />}
               <Dialog open={revoke} onOpenChange={setRevoke}>
                 <DialogContent
                   onCloseAutoFocus={(event) => {
@@ -1818,6 +1820,7 @@ export function GovernanceView({
       )}
       {developer && view === development[1] && (
         <>
+          <DeliveryHealthPanel deferLoad={!bootExtra.loaded} />
           <WorkerHealthCard
               initialStatus={
                 bootExtra.worker_status as NonNullable<Parameters<typeof WorkerHealthCard>[0]>['initialStatus']

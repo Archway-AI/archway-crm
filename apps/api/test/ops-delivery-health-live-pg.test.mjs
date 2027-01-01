@@ -1,0 +1,664 @@
+import assert from 'node:assert/strict';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { after, before, describe, it } from 'node:test';
+import {
+  applyCrmMigrations,
+  CADENCE_DISPATCH_RELEASED_PREFIX,
+  createCrmPool,
+  CrmBuyerEffectOutboxRepository,
+  CrmEnterpriseRepository,
+  CrmLocalWarrantRepository,
+  CrmPhase2Repository,
+  CrmRepository,
+  withOrgReadQuery,
+  withOrgTx,
+  withOrgWriteQuery,
+} from '@archwayai/crm-db';
+import { SandboxMailTransport } from '@archwayai/crm-mail';
+import { advanceRepCadenceStep, enrollRepCadence } from '@archwayai/crm-workers';
+import { runWorkerTickForOrg } from '../../../packages/workers/dist/runner.js';
+import { createCrmApp } from '../dist/index.js';
+import { FixtureEvents } from './fixture-events.mjs';
+
+const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
+const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
+
+describe(
+  'Solo-Founder Delivery & Operations Health API + Export Completeness Headers (Live PG18 + crm_app FORCE RLS)',
+  { skip: !ADMIN_URL && !REQUIRE_PG },
+  () => {
+    const suffix = randomBytes(4).toString('hex');
+    const scratchDb = `crm_ops_health_${suffix}`;
+    const appRole = `crm_ops_app_${suffix}`;
+    const appPassword = `crm_ops_pw_${suffix}_2026!`;
+    const ORG_A = `org_ops_a_${suffix}`;
+    const ORG_B = `org_ops_b_${suffix}`;
+    const ADMIN_TOKEN = 'ops_health_admin_token_at_least_32_bytes_0123456';
+    const VIEWER_TOKEN = 'ops_health_viewer_token_at_least_32_bytes_012345';
+    const REP_TOKEN = 'ops_health_rep_token_at_least_32_bytes_012345678';
+
+    let serverPool;
+    let adminPool;
+    let appPool;
+    let repo;
+    let phase2;
+    let outbox;
+    let warrants;
+    let mailTransport;
+    let events;
+    let app;
+
+    const adminCtx = {
+      orgId: ORG_A,
+      actorId: 'founder_admin',
+      actorKind: 'person',
+      sourceKind: 'api',
+      role: 'admin',
+    };
+
+    const fetchApi = (method, path, body, { bearer = ADMIN_TOKEN, orgId = ORG_A } = {}) =>
+      app.fetch(
+        new Request(`http://local${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${bearer}`,
+            'x-archway-org-id': orgId,
+            'content-type': 'application/json',
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+      );
+
+    before(async () => {
+      if (!ADMIN_URL) throw new Error('CRM_TEST_DATABASE_URL is required when CRM_REQUIRE_PG=1');
+      events = new FixtureEvents();
+      mailTransport = new SandboxMailTransport();
+
+      serverPool = createCrmPool(ADMIN_URL, { max: 2 });
+      serverPool.on('error', () => {});
+      await serverPool.query(`CREATE DATABASE ${scratchDb}`);
+
+      const adminUrl = new URL(ADMIN_URL);
+      adminUrl.pathname = `/${scratchDb}`;
+      adminPool = createCrmPool(adminUrl.toString(), { max: 4 });
+      adminPool.on('error', () => {});
+      await applyCrmMigrations(adminPool, { appRole, appPassword });
+
+      const appUrl = new URL(adminUrl.toString());
+      appUrl.username = appRole;
+      appUrl.password = appPassword;
+      appPool = createCrmPool(appUrl.toString(), { max: 6 });
+      appPool.on('error', () => {});
+
+      repo = new CrmRepository(appPool);
+      phase2 = new CrmPhase2Repository(appPool, repo);
+      outbox = new CrmBuyerEffectOutboxRepository(appPool);
+      warrants = new CrmLocalWarrantRepository(appPool);
+
+      const created = createCrmApp({
+        repo,
+        events,
+        mail: mailTransport,
+        mailFrom: 'founder@archway.example',
+        replyToDomain: 'inbound.archway.example',
+        replySigningSecret: 'ops_health_reply_signing_secret_32_bytes_min_01',
+        portalSigningSecret: 'ops_health_portal_signing_secret_32_bytes_min_0',
+        auth: {
+          standaloneToken: ADMIN_TOKEN,
+          defaultOrgId: ORG_A,
+          verifyToken: async (tok, headers) => {
+            const orgId = headers.get('x-archway-org-id') ?? ORG_A;
+            if (tok === ADMIN_TOKEN) {
+              return { orgId, actorId: 'founder_admin', actorKind: 'person', sourceKind: 'api', role: 'admin' };
+            }
+            if (tok === VIEWER_TOKEN) {
+              return { orgId, actorId: 'readonly_viewer', actorKind: 'person', sourceKind: 'api', role: 'read_only' };
+            }
+            if (tok === REP_TOKEN) {
+              return { orgId, actorId: 'sales_rep', actorKind: 'person', sourceKind: 'api', role: 'rep' };
+            }
+            return null;
+          },
+        },
+      });
+      app = created.app;
+
+      const pack = JSON.parse(
+        readFileSync(new URL('../../../packs/b2b-core.crm.json', import.meta.url), 'utf8'),
+      );
+      for (const orgId of [ORG_A, ORG_B]) {
+        const res = await fetchApi('PUT', '/v1/config', { pack, dryRun: false }, { orgId });
+        assert.equal(res.status, 200, `failed to seed pack for ${orgId}`);
+      }
+      await events.settleHooks().catch(() => {});
+    });
+
+    after(async () => {
+      await events?.settleHooks().catch(() => {});
+      await appPool?.end().catch(() => {});
+      await adminPool?.end().catch(() => {});
+      await serverPool?.query(`DROP DATABASE IF EXISTS ${scratchDb} WITH (FORCE)`).catch(() => {});
+      await serverPool?.query(`DROP ROLE IF EXISTS ${appRole}`).catch(() => {});
+      await serverPool?.end().catch(() => {});
+    });
+
+    it('aggregates all 5 health categories, enforces RBAC and tenant isolation, resolves cadence dispatches (confirm_sent & release_for_retry), retries buyer effects, and emits export completeness headers', async () => {
+      // 1. Seed mailboxes: 1 healthy Gmail, 1 unhealthy M365 with pending @odata.nextLink, 1 revoked Gmail
+      const healthyMailbox = await phase2.createMailbox(adminCtx, {
+        email_address: 'healthy@founder.example',
+        provider: 'gmail',
+        connect_binding_ref: 'connect:google-workspace/founder-healthy',
+      });
+      const m365Mailbox = await phase2.createMailbox(adminCtx, {
+        email_address: 'm365-paged@founder.example',
+        provider: 'm365',
+        connect_binding_ref: 'connect:microsoft-365/founder-m365',
+      });
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `UPDATE public.crm_mailboxes
+         SET cursor_json = $2::jsonb
+         WHERE id = $1`,
+        [
+          m365Mailbox.id,
+          JSON.stringify({
+            inboxNextLink: 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=page2',
+            syncHealth: 'healthy',
+          }),
+        ],
+      );
+      const revokedMailbox = await phase2.createMailbox(adminCtx, {
+        email_address: 'revoked@founder.example',
+        provider: 'gmail',
+        connect_binding_ref: 'connect:google-workspace/founder-revoked',
+      });
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `UPDATE public.crm_mailboxes SET status = 'revoked' WHERE id = $1`,
+        [revokedMailbox.id],
+      );
+
+      // 2. Seed contacts (including 1 consent-suppressed) + company + deal
+      const company = await repo.createRecord(adminCtx, 'company', {
+        name: 'Harbor Ops Buyer LLC',
+        domain_norm: 'harborops.example',
+      });
+      const personAwaiting = await repo.createRecord(adminCtx, 'person', {
+        first_name: 'Maya',
+        last_name: 'Awaiting',
+        primary_email_norm: 'maya.awaiting@harborops.example',
+        company_id: company.id,
+      });
+      const personUnknown = await repo.createRecord(adminCtx, 'person', {
+        first_name: 'Liam',
+        last_name: 'Unknown',
+        primary_email_norm: 'liam.unknown@harborops.example',
+        company_id: company.id,
+      });
+      const personRetry = await repo.createRecord(adminCtx, 'person', {
+        first_name: 'Nora',
+        last_name: 'Retry',
+        primary_email_norm: 'nora.retry@harborops.example',
+        company_id: company.id,
+      });
+      const personWithdrawn = await repo.createRecord(adminCtx, 'person', {
+        first_name: 'Owen',
+        last_name: 'OptedOut',
+        primary_email_norm: 'owen.optedout@harborops.example',
+        company_id: company.id,
+      });
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `UPDATE public.crm_people SET consent_state = 'withdrawn' WHERE id = $1`,
+        [personWithdrawn.id],
+      );
+
+      // 3. Seed 4 cadence runs:
+      //    - runAwaiting: unacknowledged claim < 5m (awaiting_receipt)
+      //    - runUnknown: unacknowledged claim > 5m (unknown_outcome), 2 steps so confirm_sent advances to step 1
+      //    - runRetry: unacknowledged claim > 5m (unknown_outcome), 1 step so release_for_retry + worker completes it
+      //    - runConsentStopped: status = 'stopped_consent'
+      const workerDeps = { pool: appPool, repo, phase2 };
+      const stepSpec = [
+        { delay_hours: 0, subject: 'Step 1', body_text: 'Hello {{first_name}}' },
+        { delay_hours: 24, subject: 'Step 2', body_text: 'Follow up {{first_name}}' },
+      ];
+      const runAwaiting = await enrollRepCadence(workerDeps, adminCtx, {
+        mailbox_id: healthyMailbox.id,
+        person_id: personAwaiting.id,
+        cadence_slug: 'founder_intro',
+        steps: stepSpec,
+      });
+      const runUnknown = await enrollRepCadence(workerDeps, adminCtx, {
+        mailbox_id: healthyMailbox.id,
+        person_id: personUnknown.id,
+        cadence_slug: 'founder_followup',
+        steps: stepSpec,
+      });
+      const runRetry = await enrollRepCadence(workerDeps, adminCtx, {
+        mailbox_id: healthyMailbox.id,
+        person_id: personRetry.id,
+        cadence_slug: 'founder_retry_seq',
+        steps: [{ delay_hours: 0, subject: 'Retry Hello', body_text: 'Checking in {{first_name}}' }],
+      });
+      const runConsentStopped = await enrollRepCadence(workerDeps, adminCtx, {
+        mailbox_id: healthyMailbox.id,
+        person_id: personWithdrawn.id,
+        cadence_slug: 'founder_stopped_seq',
+        steps: [{ delay_hours: 0, subject: 'Stopped', body_text: 'Never send' }],
+      });
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `UPDATE public.crm_cadence_runs SET status = 'stopped_consent', stopped_reason = 'Recipient withdrew consent' WHERE id = $1`,
+        [runConsentStopped.id],
+      );
+
+      // Push runRetry next_run_at slightly into the future so we can verify release_for_retry pulls it to <= now().
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `UPDATE public.crm_cadence_runs SET next_run_at = now() + interval '4 hours' WHERE id = $1`,
+        [runRetry.id],
+      );
+
+      // Insert unacknowledged claims via crm_app (only uses authorized INSERT columns!).
+      await withOrgWriteQuery(
+        appPool,
+        ORG_A,
+        `INSERT INTO public.crm_cadence_dispatch_claims (org_id, run_id, step_index, transport)
+         VALUES ($1, $2, 0, 'adapter'), ($1, $3, 0, 'adapter'), ($1, $4, 0, 'adapter')`,
+        [ORG_A, runAwaiting.id, runUnknown.id, runRetry.id],
+      );
+      // Backdate runUnknown and runRetry claimed_at by 12 minutes using adminPool (simulating >5m stale claims).
+      await withOrgTx(adminPool, ORG_A, async (client) => {
+        await client.query(
+          `UPDATE public.crm_cadence_dispatch_claims
+           SET claimed_at = now() - interval '12 minutes'
+           WHERE run_id = ANY($1::uuid[])`,
+          [[runUnknown.id, runRetry.id]],
+        );
+      });
+
+      // 4. Seed Buyer Effect Outbox rows:
+      //    - 1 dead_letter quote_accepted item (will be retried and drained to completed!)
+      //    - 1 active in-flight leased booking_created item (must return 409 BUYER_EFFECT_IN_FLIGHT!)
+      const deal = await repo.createRecord(adminCtx, 'deal', {
+        title: 'Harbor Annual Plan',
+        pipeline_slug: 'default',
+        stage_slug: 'proposal',
+        amount_cents: 120_000,
+        currency: 'USD',
+        company_id: company.id,
+        primary_person_id: personAwaiting.id,
+      });
+      const quoteId = randomUUID();
+      const deadLetterKey = `quote_accept:${quoteId}`;
+      const inFlightKey = `booking_create:${randomUUID()}`;
+
+      await withOrgTx(appPool, ORG_A, async (client) => {
+        await outbox.enqueueTx(client, {
+          orgId: ORG_A,
+          effectKey: deadLetterKey,
+          kind: 'quote_accepted',
+          payload: {
+            quote: {
+              id: quoteId,
+              version_num: 1,
+              title: 'Harbor Annual Quote',
+              total_cents: 120_000,
+              currency: 'USD',
+              signed_at: new Date().toISOString(),
+            },
+            dealId: deal.id,
+            deal: { id: deal.id, title: 'Harbor Annual Plan', owner_id: 'founder_admin' },
+            company: { id: company.id, name: 'Harbor Ops Buyer LLC', domain_norm: 'harborops.example' },
+            line_items: [],
+            signers: [],
+            signer: { signer_name: 'Maya Awaiting', signer_email: 'maya.awaiting@harborops.example' },
+            dealTransitionedToWon: false,
+            wonStageSlug: null,
+          },
+        });
+        await client.query(
+          `UPDATE public.crm_buyer_effect_outbox
+           SET status = 'dead_letter',
+               attempts = 10,
+               lease_id = NULL,
+               next_attempt_at = NULL,
+               last_error = 'mail_sent: temporary provider 503'
+           WHERE org_id = $1 AND effect_key = $2`,
+          [ORG_A, deadLetterKey],
+        );
+
+        await outbox.enqueueTx(client, {
+          orgId: ORG_A,
+          effectKey: inFlightKey,
+          kind: 'booking_created',
+          payload: {
+            booking_id: randomUUID(),
+            host_owner_id: 'founder_admin',
+            person_id: personAwaiting.id,
+            company_id: company.id,
+            guest_name: 'Maya Awaiting',
+            guest_email: 'maya.awaiting@harborops.example',
+            company_name: 'Harbor Ops Buyer LLC',
+            slot_start_at: new Date(Date.now() + 86_400_000).toISOString(),
+            slot_end_at: new Date(Date.now() + 88_200_000).toISOString(),
+            duration_minutes: 30,
+            timezone: 'UTC',
+            notes: null,
+          },
+        });
+        await client.query(
+          `UPDATE public.crm_buyer_effect_outbox
+           SET status = 'retrying',
+               attempts = 1,
+               lease_id = gen_random_uuid(),
+               next_attempt_at = now() + interval '5 minutes',
+               last_error = 'calendar_created: timeout'
+           WHERE org_id = $1 AND effect_key = $2`,
+          [ORG_A, inFlightKey],
+        );
+      });
+
+      // 5. Seed pending local approval warrant (plus 1 expired pending warrant that must be excluded)
+      const pendingActionId = `act_local_ops_${suffix}`;
+      await warrants.insertWarrant(ORG_A, {
+        actionId: pendingActionId,
+        action: 'crm.deal.close_won',
+        target: `deal:${deal.id}`,
+        subject: `org:${ORG_A}`,
+        inputDigestSha256: 'a'.repeat(64),
+        status: 'pending',
+        requestedBy: 'agent:sdr_bot',
+        requestedActorKind: 'agent',
+        summary: 'Close Harbor Annual Plan as Won',
+        expiresAt: new Date(Date.now() + 3_600_000),
+      });
+      await warrants.insertWarrant(ORG_A, {
+        actionId: `act_local_expired_${suffix}`,
+        action: 'crm.quote.send',
+        target: `quote:${quoteId}`,
+        subject: `org:${ORG_A}`,
+        inputDigestSha256: 'b'.repeat(64),
+        status: 'pending',
+        requestedBy: 'agent:sdr_bot',
+        requestedActorKind: 'agent',
+        summary: 'Expired pending warrant',
+        expiresAt: new Date(Date.now() - 60_000),
+      });
+
+      // 6. GET /v1/ops/delivery-health returns all 5 categories accurately
+      const healthRes = await fetchApi('GET', '/v1/ops/delivery-health');
+      assert.equal(healthRes.status, 200);
+      const health = await healthRes.json();
+      assert.equal(health.ok, true);
+      assert.equal(health.summary.awaiting_receipt_count, 1);
+      assert.equal(health.summary.unknown_outcome_count, 2);
+      assert.equal(health.summary.pending_buyer_effects_count, 1);
+      assert.equal(health.summary.dead_letter_buyer_effects_count, 1);
+      assert.equal(health.summary.unhealthy_mailboxes_count, 2);
+      assert.equal(health.summary.pending_approvals_count, 1);
+      assert.equal(health.summary.consent_suppressed_people_count, 1);
+      assert.equal(health.summary.consent_stopped_cadences_count, 1);
+      assert.ok(health.summary.next_scheduled_cadence_at);
+
+      const awaitingRow = health.cadence_dispatches.find((r) => r.run_id === runAwaiting.id);
+      const unknownRow = health.cadence_dispatches.find((r) => r.run_id === runUnknown.id);
+      assert.equal(awaitingRow?.status, 'awaiting_receipt');
+      assert.equal(unknownRow?.status, 'unknown_outcome');
+      assert.ok(unknownRow.age_seconds >= 600);
+      assert.match(unknownRow.recommended_action, /Sent folder/i);
+
+      // Buyer effects ordered with dead_letter first
+      assert.equal(health.buyer_effects[0].effect_key, deadLetterKey);
+      assert.equal(health.buyer_effects[0].status, 'dead_letter');
+      assert.equal(health.buyer_effects[1].effect_key, inFlightKey);
+      assert.equal(health.buyer_effects[1].in_flight, true);
+
+      // Mailbox sync health surfaces M365 nextLink continuation + revoked mailbox cleanly
+      const m365Health = health.mailboxes.find((m) => m.id === m365Mailbox.id);
+      const revokedHealth = health.mailboxes.find((m) => m.id === revokedMailbox.id);
+      const healthyHealth = health.mailboxes.find((m) => m.id === healthyMailbox.id);
+      assert.equal(m365Health?.healthy, false);
+      assert.equal(m365Health?.code, 'm365_continuation_pending');
+      assert.equal(revokedHealth?.healthy, false);
+      assert.equal(revokedHealth?.code, 'mailbox_revoked');
+      assert.equal(healthyHealth?.healthy, true);
+
+      // Pending approvals link directly to /governance?warrant=...
+      assert.equal(health.pending_approvals.length, 1);
+      assert.equal(health.pending_approvals[0].action_id, pendingActionId);
+      assert.equal(health.pending_approvals[0].tool_name, 'crm.deal.close_won');
+      assert.equal(health.pending_approvals[0].review_url, `/governance?warrant=${encodeURIComponent(pendingActionId)}`);
+
+      // Upcoming cadences populated
+      assert.ok(health.upcoming_cadences.length >= 3);
+
+      // 7. RBAC enforcement: read_only and rep blocked with 403 on mutations (read still allowed)
+      const viewerRead = await fetchApi('GET', '/v1/ops/delivery-health', undefined, { bearer: VIEWER_TOKEN });
+      assert.equal(viewerRead.status, 200);
+      for (const token of [VIEWER_TOKEN, REP_TOKEN]) {
+        const denyResolve = await fetchApi(
+          'POST',
+          `/v1/ops/delivery-health/cadence-dispatches/${runUnknown.id}/0/resolve`,
+          { action: 'confirm_sent' },
+          { bearer: token },
+        );
+        assert.equal(denyResolve.status, 403);
+        const denyRetry = await fetchApi(
+          'POST',
+          `/v1/ops/delivery-health/buyer-outbox/${encodeURIComponent(deadLetterKey)}/retry`,
+          {},
+          { bearer: token },
+        );
+        assert.equal(denyRetry.status, 403);
+      }
+
+      // 8. Tenant isolation (FORCE RLS): ORG_B sees empty snapshot and gets 404 on ORG_A IDs
+      const orgBHealth = await (await fetchApi('GET', '/v1/ops/delivery-health', undefined, { orgId: ORG_B })).json();
+      assert.equal(orgBHealth.summary.awaiting_receipt_count, 0);
+      assert.equal(orgBHealth.summary.unknown_outcome_count, 0);
+      assert.equal(orgBHealth.summary.dead_letter_buyer_effects_count, 0);
+      assert.equal(orgBHealth.summary.pending_approvals_count, 0);
+      assert.equal(orgBHealth.summary.unhealthy_mailboxes_count, 0);
+      assert.equal(
+        (
+          await fetchApi(
+            'POST',
+            `/v1/ops/delivery-health/cadence-dispatches/${runUnknown.id}/0/resolve`,
+            { action: 'confirm_sent' },
+            { orgId: ORG_B },
+          )
+        ).status,
+        404,
+      );
+      assert.equal(
+        (
+          await fetchApi(
+            'POST',
+            `/v1/ops/delivery-health/buyer-outbox/${encodeURIComponent(deadLetterKey)}/retry`,
+            {},
+            { orgId: ORG_B },
+          )
+        ).status,
+        404,
+      );
+
+      // 9. Resolve cadence dispatch claim: confirm_sent (acknowledges, advances step, idempotent, blocks release_for_retry with 409)
+      const confirmRes = await fetchApi(
+        'POST',
+        `/v1/ops/delivery-health/cadence-dispatches/${runUnknown.id}/0/resolve`,
+        { action: 'confirm_sent', receipt_id: 'gmail_msg_confirmed_001', note: 'Verified in Sent folder' },
+      );
+      assert.equal(confirmRes.status, 200);
+      const confirmJson = await confirmRes.json();
+      assert.equal(confirmJson.ok, true);
+      assert.equal(confirmJson.already_resolved, false);
+      assert.equal(confirmJson.receipt_id, 'gmail_msg_confirmed_001');
+      assert.equal(confirmJson.current_step, 1);
+      assert.equal(confirmJson.run_status, 'active');
+
+      // Repeat confirm_sent is idempotent and does NOT double-advance step
+      const confirmRepeat = await (
+        await fetchApi('POST', `/v1/ops/delivery-health/cadence-dispatches/${runUnknown.id}/0/resolve`, {
+          action: 'confirm_sent',
+          receipt_id: 'different_receipt_should_not_overwrite',
+        })
+      ).json();
+      assert.equal(confirmRepeat.ok, true);
+      assert.equal(confirmRepeat.already_resolved, true);
+      assert.equal(confirmRepeat.receipt_id, 'gmail_msg_confirmed_001');
+      assert.equal(confirmRepeat.current_step, 1);
+
+      // Attempting release_for_retry on an already acknowledged claim fails with 409
+      const releaseAfterConfirm = await fetchApi(
+        'POST',
+        `/v1/ops/delivery-health/cadence-dispatches/${runUnknown.id}/0/resolve`,
+        { action: 'release_for_retry' },
+      );
+      assert.equal(releaseAfterConfirm.status, 409);
+      assert.equal((await releaseAfterConfirm.json()).error.code, 'CADENCE_DISPATCH_ALREADY_ACKNOWLEDGED');
+
+      // 10. Resolve cadence dispatch claim: release_for_retry works under crm_app and lets worker re-claim & send!
+      const releaseRes = await fetchApi(
+        'POST',
+        `/v1/ops/delivery-health/cadence-dispatches/${runRetry.id}/0/resolve`,
+        { action: 'release_for_retry', note: 'Confirmed absent from Sent folder' },
+      );
+      assert.equal(releaseRes.status, 200);
+      const releaseJson = await releaseRes.json();
+      assert.equal(releaseJson.ok, true);
+      assert.equal(releaseJson.released, true);
+      assert.equal(releaseJson.already_resolved, false);
+      assert.ok(releaseJson.receipt_id.startsWith(CADENCE_DISPATCH_RELEASED_PREFIX));
+      assert.ok(Date.parse(releaseJson.next_run_at) <= Date.now() + 2_000, 'next_run_at should be due now');
+
+      // Verify runRetry is eligible again in runner & advanceRepCadenceStep re-claims and completes it!
+      let sentCalls = 0;
+      const retryWorkerDeps = {
+        pool: appPool,
+        repo,
+        phase2,
+        adapters: {
+          gmail: {
+            send: async () => {
+              sentCalls += 1;
+              return { externalMessageId: 'gmail_retry_delivered_777' };
+            },
+          },
+        },
+        resolveConnectToken: async () => 'tok_live_retry',
+      };
+      const tickSummary = await runWorkerTickForOrg(
+        retryWorkerDeps,
+        new CrmEnterpriseRepository(appPool),
+        ORG_A,
+        'ops_health_worker_secret_32_bytes_min',
+      );
+      assert.ok(tickSummary.cadencesAdvanced >= 1);
+      assert.equal(sentCalls, 1, 'released cadence step must dispatch cleanly on next worker tick');
+
+      const retryClaimAfter = await withOrgReadQuery(
+        appPool,
+        ORG_A,
+        `SELECT receipt_id, acknowledged_at FROM public.crm_cadence_dispatch_claims WHERE run_id = $1 AND step_index = 0`,
+        [runRetry.id],
+      );
+      assert.equal(retryClaimAfter.rows[0].receipt_id, 'gmail_retry_delivered_777');
+      assert.ok(retryClaimAfter.rows[0].acknowledged_at);
+
+      const retryRunAfter = await withOrgReadQuery(
+        appPool,
+        ORG_A,
+        `SELECT status, current_step FROM public.crm_cadence_runs WHERE id = $1`,
+        [runRetry.id],
+      );
+      assert.equal(retryRunAfter.rows[0].status, 'completed');
+      assert.equal(retryRunAfter.rows[0].current_step, 1);
+
+      // Direct advanceRepCadenceStep after completion is a no-op
+      const noopRes = await advanceRepCadenceStep(retryWorkerDeps, adminCtx, runRetry.id, { scheduled: false });
+      assert.equal(noopRes.outcome, 'noop');
+
+      // 11. Buyer Effect Outbox retry: dead_letter -> requeued -> live drained to completed + idempotent repeat + 409 in-flight
+      const retryOutboxRes = await fetchApi(
+        'POST',
+        `/v1/ops/delivery-health/buyer-outbox/${encodeURIComponent(deadLetterKey)}/retry`,
+        {},
+      );
+      assert.equal(retryOutboxRes.status, 200);
+      const retryOutboxJson = await retryOutboxRes.json();
+      assert.equal(retryOutboxJson.ok, true);
+      assert.equal(retryOutboxJson.already_completed, false);
+      assert.equal(retryOutboxJson.item.status, 'completed');
+      assert.ok(retryOutboxJson.drained.completed >= 1);
+
+      // Repeat retry on completed effect is idempotent 200
+      const retryCompletedRes = await fetchApi(
+        'POST',
+        `/v1/ops/delivery-health/buyer-outbox/${encodeURIComponent(deadLetterKey)}/retry`,
+        {},
+      );
+      assert.equal(retryCompletedRes.status, 200);
+      const retryCompletedJson = await retryCompletedRes.json();
+      assert.equal(retryCompletedJson.ok, true);
+      assert.equal(retryCompletedJson.already_completed, true);
+      assert.equal(retryCompletedJson.item.status, 'completed');
+
+      // Active-lease buyer effect refuses manual requeue with 409 BUYER_EFFECT_IN_FLIGHT
+      const inFlightRes = await fetchApi(
+        'POST',
+        `/v1/ops/delivery-health/buyer-outbox/${encodeURIComponent(inFlightKey)}/retry`,
+        {},
+      );
+      assert.equal(inFlightRes.status, 409);
+      assert.equal((await inFlightRes.json()).error.code, 'BUYER_EFFECT_IN_FLIGHT');
+
+      // Unknown buyer effect returns 404
+      const missingOutbox = await fetchApi(
+        'POST',
+        `/v1/ops/delivery-health/buyer-outbox/${encodeURIComponent('quote_accept:00000000-0000-7000-8000-000000000000')}/retry`,
+        {},
+      );
+      assert.equal(missingOutbox.status, 404);
+
+      // Verify immutable audit events were written for all 3 operator actions
+      const audits = await withOrgReadQuery(
+        appPool,
+        ORG_A,
+        `SELECT action FROM public.crm_audit_events
+         WHERE action IN (
+           'cadence_dispatch.confirmed_sent',
+           'cadence_dispatch.released_for_retry',
+           'buyer_effect.requeued_for_retry'
+         )
+         ORDER BY action ASC`,
+      );
+      assert.deepEqual(
+        audits.rows.map((r) => r.action),
+        [
+          'buyer_effect.requeued_for_retry',
+          'cadence_dispatch.confirmed_sent',
+          'cadence_dispatch.released_for_retry',
+        ],
+      );
+
+      // 12. CSV export completeness metadata headers (Section 5.2)
+      const exportRes = await fetchApi('POST', '/v1/objects/company/export.csv', {
+        max_rows: 5,
+        columns: ['name', 'domain_norm'],
+      });
+      assert.equal(exportRes.status, 200);
+      assert.equal(exportRes.headers.get('x-export-row-count'), '1');
+      assert.equal(exportRes.headers.get('x-export-truncated'), 'false');
+      assert.equal(exportRes.headers.get('x-export-limit-rows'), '5');
+      assert.equal(exportRes.headers.get('x-export-limit-bytes'), String(25 * 1024 * 1024));
+    });
+  },
+);

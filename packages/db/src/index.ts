@@ -22,5 +22,6 @@ export * from './v25-pipelines.js';
 export * from './standalone-auth.js';
 export * from './idempotency.js';
 export * from './buyer-outbox.js';
+export * from './ops-health.js';
 export * from './seed.js';
 export * from './apollo-prospects.js';

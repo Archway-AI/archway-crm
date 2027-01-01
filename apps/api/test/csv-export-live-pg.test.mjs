@@ -170,6 +170,8 @@ describe('CSV export formula neutralization & quoting unit checks', () => {
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('x-export-truncated'), 'true');
     assert.equal(res.headers.get('x-export-row-count'), '2');
+    assert.equal(res.headers.get('x-export-limit-rows'), '10000');
+    assert.equal(res.headers.get('x-export-limit-bytes'), '90');
     assert.equal(queryCalls, 1, 'must stop scanning once byte cap is hit');
     const body = await res.text();
     assert.ok(Buffer.byteLength(body, 'utf8') <= 90, `body bytes ${Buffer.byteLength(body, 'utf8')} must stay <= 90`);
@@ -425,6 +427,8 @@ describe('Server-side streaming CSV export (Live PG18 + FORCE RLS)', { skip: !AD
     assert.equal(res.headers.get('content-disposition'), 'attachment; filename="company-export.csv"');
     assert.equal(res.headers.get('x-export-truncated'), 'false');
     assert.equal(res.headers.get('x-export-row-count'), '230');
+    assert.equal(res.headers.get('x-export-limit-rows'), '10000');
+    assert.equal(res.headers.get('x-export-limit-bytes'), String(25 * 1024 * 1024));
     assert.equal(res.headers.get('cache-control'), 'no-store');
 
     const body = await res.text();
@@ -461,6 +465,8 @@ describe('Server-side streaming CSV export (Live PG18 + FORCE RLS)', { skip: !AD
     assert.equal(boundaryRes.status, 200);
     assert.equal(boundaryRes.headers.get('x-export-truncated'), 'true');
     assert.equal(boundaryRes.headers.get('x-export-row-count'), '200');
+    assert.equal(boundaryRes.headers.get('x-export-limit-rows'), '200');
+    assert.equal(boundaryRes.headers.get('x-export-limit-bytes'), String(25 * 1024 * 1024));
     assert.equal(parseRfc4180Rows(await boundaryRes.text()).length, 201);
 
     // Mid-page cap (210 of 230)
@@ -661,12 +667,16 @@ describe('Server-side streaming CSV export (Live PG18 + FORCE RLS)', { skip: !AD
     ]);
   });
 
-  it('documents POST /v1/objects/{slug}/export.csv in OpenAPI', async () => {
+  it('documents POST /v1/objects/{slug}/export.csv and completeness headers in OpenAPI', async () => {
     const res = await app.fetch(new Request('http://local/v1/openapi.json'));
     assert.equal(res.status, 200);
     const spec = await res.json();
     const op = spec.paths?.['/v1/objects/{slug}/export.csv']?.post;
     assert.ok(op, 'OpenAPI spec must document POST /v1/objects/{slug}/export.csv');
     assert.ok(op.responses?.['200']?.content?.['text/csv']);
+    const headers = op.responses?.['200']?.headers ?? {};
+    for (const name of ['X-Export-Row-Count', 'X-Export-Truncated', 'X-Export-Limit-Rows', 'X-Export-Limit-Bytes']) {
+      assert.ok(headers[name], `OpenAPI export.csv 200 response must document header ${name}`);
+    }
   });
 });

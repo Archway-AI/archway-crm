@@ -288,6 +288,7 @@ import { registerV24Routes } from './routes-v24.js';
 import { registerV25PipelineRoutes } from './routes-v25-pipelines.js';
 import { handleCommercePaymentWebhook, registerGtmCompatRoutes } from './routes-gtm-compat.js';
 import { registerCsvExportRoutes } from './routes-export.js';
+import { registerOpsHealthRoutes } from './routes-ops-health.js';
 import { registerMailWebhookRoutes } from './mail-webhooks.js';
 import {
   assertMergeAllowed,
@@ -12384,6 +12385,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
   });
 
   registerCsvExportRoutes(app, { repo: cfg.repo, resolveActorPolicy });
+  registerOpsHealthRoutes(app, {
+    pool: cfg.repo.pool,
+    buyerEffectOutbox,
+    drainBuyerEffectOutbox: buyerEffects.drainBuyerEffectOutbox,
+    dispatchBuyerEffectByKey: buyerEffects.dispatchByKey,
+  });
 
   // =========================================================================
   // AGENT-SAFE MCP ENDPOINT (JSON-RPC 2.0)

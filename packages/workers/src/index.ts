@@ -2,11 +2,13 @@ import { prepareMailboxMessage, processInboundReplyIntent } from './reply-intent
 import type { Pool } from 'pg';
 import { parseCsvRecords } from '@archwayai/crm-contracts';
 import {
+  CADENCE_DISPATCH_RELEASED_PREFIX,
   CrmDomainError,
   CrmOAuthVaultRepository,
   CrmPhase2Repository,
   CrmRepository,
   CrmV24Repository,
+  isReleasedDispatchReceipt,
   openSequenceRuns,
   withOrgReadQuery,
   withOrgTx,
@@ -928,8 +930,11 @@ export async function advanceRepCadenceStep(
     if (latestHold) return (await markPausedForEligibility(latestHold)).outcome;
     const claim = await client.query(
       `INSERT INTO public.crm_cadence_dispatch_claims (org_id, run_id, step_index, transport)
-       VALUES ($1, $2, $3, $4) ON CONFLICT (org_id, run_id, step_index) DO NOTHING`,
-      [ctx.orgId, cadenceRunId, stepIdx, transport],
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (org_id, run_id, step_index) DO UPDATE
+         SET receipt_id = NULL, acknowledged_at = NULL
+         WHERE public.crm_cadence_dispatch_claims.receipt_id LIKE $5`,
+      [ctx.orgId, cadenceRunId, stepIdx, transport, `${CADENCE_DISPATCH_RELEASED_PREFIX}%`],
     );
     return claim.rowCount === 1 ? 'claimed' : 'noop';
   });
@@ -1036,7 +1041,7 @@ export async function advanceRepCadenceStep(
   }
 
   // Save the acknowledgement independently of history ingestion and advancement.
-  if (typeof externalMessageId !== 'string' || !externalMessageId.trim()) {
+  if (typeof externalMessageId !== 'string' || !externalMessageId.trim() || isReleasedDispatchReceipt(externalMessageId)) {
     throw new Error('Missing cadence dispatch receipt');
   }
   await withOrgTx(deps.pool, ctx.orgId, async client => {

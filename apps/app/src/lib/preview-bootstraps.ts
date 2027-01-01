@@ -1,6 +1,68 @@
 import { DEMO_ADDITIONAL_THREADS, DEMO_DEALS, DEMO_METADATA, DEMO_PEOPLE, getDemoPipelineBoard } from './demo-data';
 import { getCurrentQuarter } from './quarters';
 
+export function getPreviewDeliveryHealthSnapshot() {
+  const now = Date.now();
+  const nextRunAt = new Date(now + 2 * 3_600_000).toISOString();
+  return {
+    generated_at: new Date(now).toISOString(),
+    stale_claim_ms: 300_000,
+    summary: {
+      awaiting_receipt_count: 0,
+      unknown_outcome_count: 0,
+      pending_buyer_effects_count: 0,
+      dead_letter_buyer_effects_count: 0,
+      unhealthy_mailboxes_count: 0,
+      pending_approvals_count: 0,
+      consent_suppressed_people_count: 0,
+      consent_stopped_cadences_count: 0,
+      next_scheduled_cadence_at: nextRunAt,
+    },
+    cadence_dispatches: [],
+    buyer_effects: [],
+    mailboxes: [
+      {
+        id: '01890000-0000-7000-8000-000000000901',
+        owner_id: 'operator',
+        email_address: 'alice@archwayai.com',
+        provider: 'bcc',
+        status: 'active',
+        binding_status: null,
+        connect_binding_ref: null,
+        healthy: true,
+        code: 'healthy',
+        reason: null,
+        next_action: null,
+        cursor_summary: {
+          sync_health: 'healthy' as const,
+          last_synced_at: new Date(now - 120_000).toISOString(),
+          last_healthy_sync_at: new Date(now - 120_000).toISOString(),
+          pending_count: 0,
+          has_pending_pages: false,
+          reconciliation_required: false,
+          stale: false,
+          last_sync_error: null,
+          has_m365_continuation: false,
+        },
+        updated_at: new Date(now - 120_000).toISOString(),
+      },
+    ],
+    pending_approvals: [],
+    upcoming_cadences: [
+      {
+        id: '01890000-0000-7000-8000-000000001901',
+        cadence_slug: 'wholesale_intro_sequence',
+        current_step: 1,
+        total_steps: 3,
+        next_run_at: nextRunAt,
+        person_id: '01944444-2000-7000-8000-000000000001',
+        person_email: 'maya@example.com',
+        mailbox_email: 'alice@archwayai.com',
+      },
+    ],
+  };
+}
+
 export function getPreviewGovernanceBootstrap() {
   const now = Date.now();
   return {
