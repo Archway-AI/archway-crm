@@ -159,7 +159,12 @@ export async function runWorkerTickForOrg(
       console.error('CRM cadence advancement failed', { orgId, runId: row.id, error: errMsg(err) });
       return null;
     });
-    if (res && res.outcome !== 'noop' && res.outcome !== 'awaiting_approval') {
+    if (
+      res &&
+      res.outcome !== 'noop' &&
+      res.outcome !== 'awaiting_approval' &&
+      res.outcome !== 'deferred_mailbox_unhealthy'
+    ) {
       cadencesAdvanced += 1;
     } else if (hasBacklog(row)) {
       stalled.push(row);
