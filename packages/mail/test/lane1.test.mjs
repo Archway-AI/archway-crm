@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   applyPrivacyTier,
+  assessMailboxSyncHealth,
   buildRfc5322Message,
   buildSignedBccAddress,
   CloudflareBccAdapter,
@@ -480,21 +481,35 @@ test('M365 delta pagination resumes across >50 messages and >5 pages without wed
     },
   });
 
-  // Sync 1: consumes pages 1..5 (50 messages) and saves page 6 @odata.nextLink as resumable cursor
+  // Sync 1: consumes pages 1..5 (50 messages), keeps deltaLink unset, and stores page 6 @odata.nextLink separately
   const sync1 = await m365.sync({}, { accessToken: 'tok_ms_page', maxMessages: 100 });
   assert.equal(sync1.messages.length, 50);
+  assert.equal(sync1.nextCursor.deltaLink, undefined);
   assert.equal(
-    sync1.nextCursor.deltaLink,
+    sync1.nextCursor.inboxNextLink,
     'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$top=50&$skiptoken=50',
   );
+  assert.equal(
+    sync1.nextCursor.m365NextLink,
+    'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$top=50&$skiptoken=50',
+  );
+  assert.equal(sync1.nextCursor.hasPendingPages, true);
+  assert.equal(sync1.nextCursor.syncHealth, 'degraded');
+  const health1 = assessMailboxSyncHealth(sync1.nextCursor);
+  assert.equal(health1.healthy, false);
+  assert.equal(health1.hasPendingPages, true);
 
-  // Sync 2: resumes directly at $skiptoken=50, consumes remaining 20 messages, and stores final @odata.deltaLink
+  // Sync 2: resumes directly at $skiptoken=50, consumes remaining 20 messages, clears nextLink, and stores final @odata.deltaLink
   const sync2 = await m365.sync(sync1.nextCursor, { accessToken: 'tok_ms_page', maxMessages: 100 });
   assert.equal(sync2.messages.length, 20);
   assert.equal(
     sync2.nextCursor.deltaLink,
     'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=done70',
   );
+  assert.equal(sync2.nextCursor.inboxNextLink, undefined);
+  assert.equal(sync2.nextCursor.m365NextLink, undefined);
+  assert.equal(sync2.nextCursor.syncHealth, 'healthy');
+  assert.equal(assessMailboxSyncHealth(sync2.nextCursor).healthy, true);
 
   const collectedIds = [...sync1.messages, ...sync2.messages].map((m) => m.externalMessageId);
   assert.deepEqual(
@@ -554,10 +569,12 @@ test('M365 delta adjusts $top to remaining capacity and refuses to advance curso
   const capSync1 = await honoringAdapter.sync({}, { accessToken: 'tok_cap', maxMessages: 65 });
   assert.equal(capSync1.messages.length, 65);
   assert.deepEqual(seenTops, [50, 15]);
+  assert.equal(capSync1.nextCursor.deltaLink, undefined);
   assert.equal(
-    capSync1.nextCursor.deltaLink,
+    capSync1.nextCursor.m365NextLink,
     'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$top=50&$skiptoken=65',
   );
+  assert.equal(assessMailboxSyncHealth(capSync1.nextCursor).healthy, false);
   const capSync2 = await honoringAdapter.sync(capSync1.nextCursor, { accessToken: 'tok_cap', maxMessages: 65 });
   assert.equal(capSync2.messages.length, 15);
   assert.deepEqual(seenTops, [50, 15, 50]);
@@ -565,6 +582,8 @@ test('M365 delta adjusts $top to remaining capacity and refuses to advance curso
     capSync2.nextCursor.deltaLink,
     'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=cap_done',
   );
+  assert.equal(capSync2.nextCursor.m365NextLink, undefined);
+  assert.equal(assessMailboxSyncHealth(capSync2.nextCursor).healthy, true);
   assert.deepEqual(
     [...capSync1.messages, ...capSync2.messages].map((m) => m.externalMessageId),
     allItems.map((m) => m.id),
@@ -615,17 +634,208 @@ test('M365 delta adjusts $top to remaining capacity and refuses to advance curso
     },
   });
 
-  // maxMessages=6: page 1 (4) fully consumed, page 2 (4) truncated to 2 -> cursor stays on trunc-page-2, NOT trunc-delta-final
+  // maxMessages=6: page 1 (4) fully consumed, page 2 (4) truncated to 2 -> continuation stays on trunc-page-2, NOT deltaLink
   const trunc1 = await oversizedPageAdapter.sync({}, { accessToken: 'tok_trunc', maxMessages: 6 });
   assert.deepEqual(
     trunc1.messages.map((m) => m.externalMessageId),
     ['trunc_1', 'trunc_2', 'trunc_3', 'trunc_4', 'trunc_5', 'trunc_6'],
   );
-  assert.equal(trunc1.nextCursor.deltaLink, 'https://graph.microsoft.com/v1.0/trunc-page-2');
+  assert.equal(trunc1.nextCursor.deltaLink, undefined);
+  assert.equal(trunc1.nextCursor.inboxNextLink, 'https://graph.microsoft.com/v1.0/trunc-page-2');
+  assert.equal(trunc1.nextCursor.m365NextLink, 'https://graph.microsoft.com/v1.0/trunc-page-2');
+  assert.equal(assessMailboxSyncHealth(trunc1.nextCursor).healthy, false);
 
-  // Next sync replays trunc-page-2 (4 <= 6), consumes trunc_5..trunc_8, and advances to trunc-delta-final
+  // Next sync replays trunc-page-2 (4 <= 6), consumes trunc_5..trunc_8, clears nextLink, and advances to trunc-delta-final
   const trunc2 = await oversizedPageAdapter.sync(trunc1.nextCursor, { accessToken: 'tok_trunc', maxMessages: 6 });
   assert.equal(trunc2.nextCursor.deltaLink, 'https://graph.microsoft.com/v1.0/trunc-delta-final');
+  assert.equal(trunc2.nextCursor.inboxNextLink, undefined);
+  assert.equal(trunc2.nextCursor.m365NextLink, undefined);
+  assert.equal(assessMailboxSyncHealth(trunc2.nextCursor).healthy, true);
   const recoveredUnique = [...new Set([...trunc1.messages, ...trunc2.messages].map((m) => m.externalMessageId))];
   assert.deepEqual(recoveredUnique, ['trunc_1', 'trunc_2', 'trunc_3', 'trunc_4', 'trunc_5', 'trunc_6', 'trunc_7', 'trunc_8']);
+});
+
+test('R2 P0-8: M365 preserves prior completed deltaLink while @odata.nextLink is pending, tracks inbox and sent independently, and unifies assessMailboxSyncHealth across Gmail, M365, IMAP, and staleness', async () => {
+  const t1 = new Date('2027-01-01T10:00:00.000Z');
+  const t2 = new Date('2027-01-01T10:05:00.000Z');
+  let clock = t1;
+
+  const priorInboxDelta = 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=old_inbox';
+  const priorSentDelta = 'https://graph.microsoft.com/v1.0/me/mailFolders/sentitems/messages/delta?$deltatoken=old_sent';
+  const inboxNext = 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=inbox_p2';
+  const sentNext = 'https://graph.microsoft.com/v1.0/me/mailFolders/sentitems/messages/delta?$skiptoken=sent_p2';
+  const finalInboxDelta = 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=new_inbox';
+  const finalSentDelta = 'https://graph.microsoft.com/v1.0/me/mailFolders/sentitems/messages/delta?$deltatoken=new_sent';
+
+  const requestedUrls = [];
+  const adapter = new Microsoft365GraphAdapter({
+    now: () => clock,
+    fetch: async (url) => {
+      const u = String(url);
+      requestedUrls.push(u);
+      if (u === priorInboxDelta) {
+        return new Response(
+          JSON.stringify({
+            '@odata.nextLink': inboxNext,
+            value: [
+              {
+                id: 'in_p1',
+                subject: 'Page 1 inbound',
+                from: { emailAddress: { address: 'lead1@acme.io' } },
+                toRecipients: [{ emailAddress: { address: 'rep@archway.io' } }],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u === inboxNext) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': finalInboxDelta,
+            value: [
+              {
+                id: 'in_p2_reply',
+                subject: 'Re: Intro (page 2 reply)',
+                from: { emailAddress: { address: 'buyer@acme.io' } },
+                toRecipients: [{ emailAddress: { address: 'rep@archway.io' } }],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u === priorSentDelta) {
+        return new Response(
+          JSON.stringify({
+            '@odata.nextLink': sentNext,
+            value: [
+              {
+                id: 'sent_p1',
+                subject: 'Sent page 1',
+                from: { emailAddress: { address: 'rep@archway.io' } },
+                toRecipients: [{ emailAddress: { address: 'lead1@acme.io' } }],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u === sentNext) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': finalSentDelta,
+            value: [
+              {
+                id: 'sent_p2',
+                subject: 'Sent page 2',
+                from: { emailAddress: { address: 'rep@archway.io' } },
+                toRecipients: [{ emailAddress: { address: 'buyer@acme.io' } }],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u === finalInboxDelta) {
+        return new Response(JSON.stringify({ '@odata.deltaLink': finalInboxDelta, value: [] }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+
+  // Sync 1 with maxMessages=1 stops on @odata.nextLink for BOTH inbox and sent:
+  // prior completed deltaLink & sentDeltaLink MUST stay untouched while nextLinks are persisted separately!
+  const seedCursor = {
+    deltaLink: priorInboxDelta,
+    sentDeltaLink: priorSentDelta,
+    lastHealthySyncAt: '2027-01-01T09:50:00.000Z',
+    syncHealth: 'healthy',
+  };
+  const s1 = await adapter.sync(seedCursor, { accessToken: 'tok_ms_p08', maxMessages: 1 });
+  assert.deepEqual(s1.messages.map((m) => m.externalMessageId), ['in_p1', 'sent_p1']);
+  assert.equal(s1.nextCursor.deltaLink, priorInboxDelta);
+  assert.equal(s1.nextCursor.inboxDeltaLink, priorInboxDelta);
+  assert.equal(s1.nextCursor.sentDeltaLink, priorSentDelta);
+  assert.equal(s1.nextCursor.inboxNextLink, inboxNext);
+  assert.equal(s1.nextCursor.sentNextLink, sentNext);
+  assert.equal(s1.nextCursor.m365NextLink, inboxNext);
+  assert.equal(s1.nextCursor.hasPendingPages, true);
+  assert.equal(s1.nextCursor.syncHealth, 'degraded');
+  assert.equal(s1.nextCursor.lastHealthySyncAt, '2027-01-01T09:50:00.000Z');
+  const h1 = assessMailboxSyncHealth(s1.nextCursor);
+  assert.equal(h1.healthy, false);
+  assert.equal(h1.reason, 'mailbox_sync_unhealthy');
+  assert.equal(h1.hasPendingPages, true);
+
+  // Sync 2 resumes from inboxNext and sentNext, completes both -> deltaLinks advance, nextLinks clear, healthy!
+  clock = t2;
+  const s2 = await adapter.sync(s1.nextCursor, { accessToken: 'tok_ms_p08', maxMessages: 1 });
+  assert.deepEqual(s2.messages.map((m) => m.externalMessageId), ['in_p2_reply', 'sent_p2']);
+  assert.equal(s2.nextCursor.deltaLink, finalInboxDelta);
+  assert.equal(s2.nextCursor.inboxDeltaLink, finalInboxDelta);
+  assert.equal(s2.nextCursor.sentDeltaLink, finalSentDelta);
+  assert.equal(s2.nextCursor.inboxNextLink, undefined);
+  assert.equal(s2.nextCursor.sentNextLink, undefined);
+  assert.equal(s2.nextCursor.m365NextLink, undefined);
+  assert.equal(s2.nextCursor.hasPendingPages, undefined);
+  assert.equal(s2.nextCursor.syncHealth, 'healthy');
+  assert.equal(s2.nextCursor.lastHealthySyncAt, t2.toISOString());
+  assert.equal(assessMailboxSyncHealth(s2.nextCursor).healthy, true);
+  assert.ok(requestedUrls.includes(inboxNext));
+  assert.ok(requestedUrls.includes(sentNext));
+
+  // Independent folder completion: Inbox completed while Sent still has pending continuation -> overall unhealthy
+  const sentOnlyPending = assessMailboxSyncHealth({
+    deltaLink: finalInboxDelta,
+    sentDeltaLink: priorSentDelta,
+    sentNextLink: sentNext,
+    syncHealth: 'healthy',
+  });
+  assert.equal(sentOnlyPending.healthy, false);
+  assert.equal(sentOnlyPending.hasPendingPages, true);
+
+  // Legacy cursor that stored a $skiptoken= URL directly in deltaLink MUST be flagged unhealthy
+  const legacySkipToken = assessMailboxSyncHealth({
+    deltaLink: 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$top=50&$skiptoken=50',
+    syncHealth: 'healthy',
+  });
+  assert.equal(legacySkipToken.healthy, false);
+  assert.equal(legacySkipToken.hasPendingPages, true);
+
+  // Unified IMAP pending UIDs and hasMore detection
+  const imapPending = assessMailboxSyncHealth({ lastUid: 40, imapPendingUids: [41, 42], syncHealth: 'healthy' });
+  assert.equal(imapPending.healthy, false);
+  assert.equal(imapPending.pendingCount, 2);
+
+  const imapMore = assessMailboxSyncHealth({ lastUid: 40, hasMore: true, syncHealth: 'healthy' });
+  assert.equal(imapMore.healthy, false);
+  assert.equal(imapMore.hasPendingPages, true);
+
+  // Unified staleness check via opts.maxStaleMs and cursor.maxHealthyAgeMs
+  const fresh = assessMailboxSyncHealth(
+    { deltaLink: finalInboxDelta, syncHealth: 'healthy', lastHealthySyncAt: '2027-01-01T10:00:00.000Z' },
+    { now: new Date('2027-01-01T10:05:00.000Z'), maxStaleMs: 10 * 60_000 },
+  );
+  assert.equal(fresh.healthy, true);
+  assert.equal(fresh.stale, false);
+
+  const staleByOpt = assessMailboxSyncHealth(
+    { deltaLink: finalInboxDelta, syncHealth: 'healthy', lastHealthySyncAt: '2027-01-01T10:00:00.000Z' },
+    { now: new Date('2027-01-01T10:25:00.000Z'), maxStaleMs: 10 * 60_000 },
+  );
+  assert.equal(staleByOpt.healthy, false);
+  assert.equal(staleByOpt.stale, true);
+
+  const staleByCursor = assessMailboxSyncHealth(
+    {
+      historyId: '500',
+      syncHealth: 'healthy',
+      lastHealthySyncAt: '2027-01-01T10:00:00.000Z',
+      maxHealthyAgeMs: 5 * 60_000,
+    },
+    { now: new Date('2027-01-01T10:15:00.000Z') },
+  );
+  assert.equal(staleByCursor.healthy, false);
+  assert.equal(staleByCursor.stale, true);
 });

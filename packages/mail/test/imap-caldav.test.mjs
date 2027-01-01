@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applyPrivacyTier, buildSignedRecordReplyTo, MailPolicyError, verifySignedRecordReplyTo } from '../dist/index.js';
+import {
+  applyPrivacyTier,
+  assessMailboxSyncHealth,
+  buildSignedRecordReplyTo,
+  MailPolicyError,
+  verifySignedRecordReplyTo,
+} from '../dist/index.js';
 import {
   assertHostResolvesPublic,
   assertSafeMailHost,
@@ -414,6 +420,71 @@ test('IMAP incremental sync: uid cursor, n:* quirk filtering, maxMessages paging
   assert.equal(reset.commands[2], 'UID SEARCH SINCE 23-Nov-2026');
   assert.equal(resetRes.nextCursor.uidValidity, '9999');
   assert.equal(resetRes.nextCursor.cursor, 'uid:47');
+});
+
+test('ImapSmtpMailboxAdapter.sync updates syncHealth, pending page flags, and lastHealthySyncAt across paged and recovered syncs', async () => {
+  const priorHealthyIso = '2026-12-20T00:00:00.000Z';
+  const later = new Date('2026-12-23T12:05:00.000Z');
+  const degradedSeedCursor = {
+    cursor: 'uid:45',
+    lastUid: 45,
+    uidValidity: '1700',
+    folder: 'INBOX',
+    syncHealth: 'degraded',
+    lastSyncError: 'Mailbox credentials unavailable or disconnected',
+    imapPendingUids: [46],
+    hasPendingPages: true,
+    lastHealthySyncAt: priorHealthyIso,
+    lastSyncedAt: priorHealthyIso,
+  };
+
+  // 1. Paged sync (hasMore: true) stays degraded with hasPendingPages=true and preserves prior lastHealthySyncAt.
+  const pagedImap = fakeImap({ searchUids: [46, 47] });
+  const pagedRes = await new ImapSmtpMailboxAdapter({
+    credentials: CREDS,
+    imapExecutorFactory: pagedImap.factory,
+    now: () => NOW,
+  }).sync(degradedSeedCursor, { maxMessages: 1 });
+  assert.equal(pagedRes.nextCursor.hasMore, true);
+  assert.equal(pagedRes.nextCursor.hasPendingPages, true);
+  assert.equal(pagedRes.nextCursor.syncHealth, 'degraded');
+  assert.equal(pagedRes.nextCursor.lastSyncAttemptAt, NOW.toISOString());
+  assert.equal(pagedRes.nextCursor.lastHealthySyncAt, priorHealthyIso);
+  assert.equal(pagedRes.nextCursor.lastSyncedAt, priorHealthyIso);
+  const pagedHealth = assessMailboxSyncHealth(pagedRes.nextCursor, { now: NOW });
+  assert.equal(pagedHealth.healthy, false);
+  assert.equal(pagedHealth.hasPendingPages, true);
+
+  // 2. Final page (hasMore: false) clears degraded state/error/pending markers and advances lastHealthySyncAt.
+  const finalImap = fakeImap({ searchUids: [47] });
+  const finalRes = await new ImapSmtpMailboxAdapter({
+    credentials: CREDS,
+    imapExecutorFactory: finalImap.factory,
+    now: () => later,
+  }).sync(pagedRes.nextCursor, { maxMessages: 50 });
+  assert.equal(finalRes.nextCursor.hasMore, false);
+  assert.equal(finalRes.nextCursor.syncHealth, 'healthy');
+  assert.equal(finalRes.nextCursor.lastSyncAttemptAt, later.toISOString());
+  assert.equal(finalRes.nextCursor.lastHealthySyncAt, later.toISOString());
+  assert.equal(finalRes.nextCursor.lastSyncedAt, later.toISOString());
+  assert.equal('lastSyncError' in finalRes.nextCursor, false);
+  assert.equal('imapPendingUids' in finalRes.nextCursor, false);
+  assert.equal('hasPendingPages' in finalRes.nextCursor, false);
+  assert.equal(assessMailboxSyncHealth(finalRes.nextCursor, { now: later, maxStaleMs: 60_000 }).healthy, true);
+
+  // 3. Direct recovery after reconnect (hasMore: false on previously degraded cursor) clears stale markers immediately.
+  const recoveredImap = fakeImap({ searchUids: [46, 47] });
+  const recoveredRes = await new ImapSmtpMailboxAdapter({
+    credentials: CREDS,
+    imapExecutorFactory: recoveredImap.factory,
+    now: () => later,
+  }).sync(degradedSeedCursor, { maxMessages: 50 });
+  assert.equal(recoveredRes.nextCursor.syncHealth, 'healthy');
+  assert.equal(recoveredRes.nextCursor.lastHealthySyncAt, later.toISOString());
+  assert.equal('lastSyncError' in recoveredRes.nextCursor, false);
+  assert.equal('imapPendingUids' in recoveredRes.nextCursor, false);
+  assert.equal('hasPendingPages' in recoveredRes.nextCursor, false);
+  assert.equal(assessMailboxSyncHealth(recoveredRes.nextCursor, { now: later, maxStaleMs: 60_000 }).healthy, true);
 });
 
 test('IMAP failures fail closed without leaking the password, and folders are encoded safely', async () => {

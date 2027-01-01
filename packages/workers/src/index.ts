@@ -103,6 +103,7 @@ export interface CrmWorkerDeps {
   trackingSecret?: string;
   publicBaseUrl?: string;
   allowSandboxFallback?: boolean;
+  maxMailboxSyncStaleMs?: number;
   resolveConnectToken?: (bindingRef: string, orgId?: string) => Promise<string | undefined>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<void>;
 }
@@ -283,7 +284,8 @@ export async function runOrgMailboxSyncSweep(
       provider !== 'gmail' &&
       prevCursor.syncHealth === 'degraded' &&
       nextCursor.syncHealth === 'degraded' &&
-      (!Array.isArray(nextCursor.pendingMessageIds) || nextCursor.pendingMessageIds.length === 0)
+      nextCursor.lastSyncError === prevCursor.lastSyncError &&
+      assessMailboxSyncHealth({ ...nextCursor, syncHealth: 'healthy' }).healthy
     ) {
       const recovered: Record<string, unknown> = { ...nextCursor };
       const nowIso = new Date().toISOString();
@@ -307,14 +309,12 @@ export async function runOrgMailboxSyncSweep(
     provider: RepMailboxProvider,
     nextCursor: Record<string, unknown>,
   ) => {
-    if (nextCursor.syncHealth === 'degraded') {
+    const health = assessMailboxSyncHealth(nextCursor);
+    if (!health.healthy) {
       errors.push({
         mailboxId,
         provider,
-        error:
-          typeof nextCursor.lastSyncError === 'string' && nextCursor.lastSyncError.trim()
-            ? nextCursor.lastSyncError.trim()
-            : 'Mailbox sync degraded',
+        error: health.lastSyncError ?? health.detail ?? 'Mailbox sync degraded',
       });
     }
   };
@@ -368,7 +368,10 @@ export async function runOrgMailboxSyncSweep(
     const adapter = deps.adapters?.[provider];
 
     if (provider === 'imap_smtp' && !adapter) {
-      if (!mb.connect_binding_ref || !deps.vaultMasterKey) continue;
+      if (!mb.connect_binding_ref || !deps.vaultMasterKey) {
+        recordSyncFailure(mailboxId, provider, new Error('Mailbox credentials unavailable or disconnected'));
+        continue;
+      }
       try {
         mailboxesPolled += 1;
         const imapTier: ImapPrivacyTier =
@@ -403,7 +406,12 @@ export async function runOrgMailboxSyncSweep(
           mb.connect_binding_ref && deps.resolveConnectToken
             ? await deps.resolveConnectToken(String(mb.connect_binding_ref), orgId)
             : undefined;
-        if (!accessToken) continue;
+        if (!accessToken) {
+          if (deps.resolveConnectToken && mb.connect_binding_ref) {
+            recordSyncFailure(mailboxId, provider, new Error('Mailbox credentials unavailable or disconnected'));
+          }
+          continue;
+        }
         mailboxesPolled += 1;
         const syncOut = await adapter.sync(prevCursor, {
           accessToken,
@@ -591,6 +599,8 @@ export async function advanceRepCadenceStep(
     approvalCheckOnly?: boolean;
     /** Explicit opt-in ONLY for isolated unit tests without live mailbox adapters. */
     allowSandboxFallback?: boolean;
+    /** Optional max acceptable age (ms) since last healthy mailbox sync before deferring sends. */
+    maxMailboxSyncStaleMs?: number;
   } = {},
 ): Promise<{
   cadenceRunId: string;
@@ -752,7 +762,12 @@ export async function advanceRepCadenceStep(
   if (state.recipientConsentState === 'withdrawn') {
     return markStopped('stopped_consent', 'Recipient withdrew consent');
   }
-  const mailboxSyncHealth = assessMailboxSyncHealth(state.mailbox.cursor_json);
+  const envMaxStaleRaw = Number((opts.env ?? process.env).CRM_MAILBOX_MAX_SYNC_AGE_MS);
+  const maxStaleMs =
+    opts.maxMailboxSyncStaleMs ??
+    deps.maxMailboxSyncStaleMs ??
+    (Number.isFinite(envMaxStaleRaw) && envMaxStaleRaw > 0 ? envMaxStaleRaw : undefined);
+  const mailboxSyncHealth = assessMailboxSyncHealth(state.mailbox.cursor_json, { now, maxStaleMs });
   if (!mailboxSyncHealth.healthy) {
     return {
       cadenceRunId,
@@ -905,7 +920,9 @@ export async function advanceRepCadenceStep(
     if (!current || current.status !== 'active' || current.current_step !== stepIdx) return 'noop';
     if (current.consent_state === 'withdrawn') return 'stopped_consent';
     if (current.has_inbound_reply) return 'stopped_reply';
-    if (!assessMailboxSyncHealth(current.mailbox_cursor_json).healthy) return 'deferred_mailbox_unhealthy';
+    if (!assessMailboxSyncHealth(current.mailbox_cursor_json, { now, maxStaleMs }).healthy) {
+      return 'deferred_mailbox_unhealthy';
+    }
     const latestHold = await commercialHold(person.id);
     if (latestHold === 'noop') return 'noop';
     if (latestHold) return (await markPausedForEligibility(latestHold)).outcome;

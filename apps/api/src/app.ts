@@ -170,6 +170,7 @@ import {
 } from '@archwayai/crm-kernel-wasm';
 import {
   applyPrivacyTier,
+  assessMailboxSyncHealth,
   buildSignedBccAddress,
   buildSignedRecordReplyTo,
   CloudflareBccAdapter,
@@ -187,6 +188,7 @@ import {
   type CrmShadowConfig,
   type ExternalCalendarAdapter,
   type ExternalCalendarProvider,
+  type MailboxDeliveryStatus,
   type MailboxPrivacyTier,
   type OAuthProviderConfig,
   type OAuthProviderSlug,
@@ -978,6 +980,38 @@ export function createCrmApp(cfg: CrmApiConfig) {
       calendars,
     };
   };
+  const normalizeRepMailboxProvider = (rawProvider: unknown): RepMailboxProvider => {
+    const clean = String(rawProvider ?? '').trim().toLowerCase();
+    return (clean === 'microsoft_365' ? 'm365' : clean) as RepMailboxProvider;
+  };
+  const isCustomNonBuiltinMailboxAdapter = (
+    provider: RepMailboxProvider,
+    adapter: RepMailboxAdapter | undefined,
+  ): boolean =>
+    Boolean(
+      adapter &&
+        !(adapter instanceof GmailWorkspaceAdapter) &&
+        !(adapter instanceof Microsoft365GraphAdapter) &&
+        !(provider === 'bcc' && adapter instanceof CloudflareBccAdapter),
+    );
+  const mailboxCredentialsUnavailableError = (
+    action: 'sending' | 'syncing',
+    provider: string,
+    mailboxId: string,
+    detail?: string,
+  ) =>
+    new CrmDomainError(
+      503,
+      'MAILBOX_CREDENTIALS_UNAVAILABLE',
+      `Mailbox credentials are unavailable or disconnected. Reconnect this mailbox in Governance -> Mailboxes before ${action}.`,
+      {
+        mailbox_id: mailboxId,
+        provider,
+        reconnect_required: true,
+        ...(detail ? { detail } : {}),
+      },
+    );
+
   const runMailboxSyncForActor = async (
     actor: ActorContext,
     mailboxId: string,
@@ -998,7 +1032,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
   ) => {
     const mailbox = await phase2.getMailbox(actor, mailboxId);
     const tier = String(mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
-    const provider = String(mailbox.provider) as RepMailboxProvider;
+    const rawProvider = String(mailbox.provider ?? '');
+    const provider = normalizeRepMailboxProvider(rawProvider);
 
     let rawMessages = (opts.messages ?? []).map((m) => ({
       externalMessageId: m.external_message_id,
@@ -1012,36 +1047,112 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }));
     let nextCursor = opts.nextCursor;
 
-    if (rawMessages.length === 0 && provider === 'imap_smtp' && !cfg.mailboxAdapters?.imap_smtp && mailbox.connect_binding_ref) {
-      const adapterRes = await syncSealedImapMailbox(
-        { vault: oauthVault, vaultMasterKey: cfg.vaultMasterKey },
-        {
-          orgId: actor.orgId,
-          bindingRef: String(mailbox.connect_binding_ref),
-          cursor: (mailbox.cursor_json as Record<string, unknown>) ?? {},
-          privacyTier: tier,
-          selfAddresses: [String(mailbox.email_address)],
-        },
+    const persistDegradedSyncHealth = async (errorMessage: string) => {
+      const prevCursor =
+        mailbox.cursor_json && typeof mailbox.cursor_json === 'object' && !Array.isArray(mailbox.cursor_json)
+          ? (mailbox.cursor_json as Record<string, unknown>)
+          : {};
+      const degradedCursor: Record<string, unknown> = {
+        ...prevCursor,
+        syncHealth: 'degraded',
+        lastSyncError: errorMessage.slice(0, 1000),
+        lastSyncAttemptAt: new Date().toISOString(),
+      };
+      await phase2.ingestMailboxMessages(actor, mailboxId, [], degradedCursor);
+    };
+
+    const failSyncCredentialsUnavailable = async (detail: string): Promise<never> => {
+      await persistDegradedSyncHealth('Mailbox credentials unavailable or disconnected');
+      throw mailboxCredentialsUnavailableError('syncing', rawProvider || provider, mailboxId, detail);
+    };
+
+    if (rawMessages.length === 0 && provider === 'imap_smtp') {
+      if (cfg.mailboxAdapters?.imap_smtp && mailboxAdapters.imap_smtp) {
+        try {
+          const adapterRes = await mailboxAdapters.imap_smtp.sync(
+            (mailbox.cursor_json as Record<string, unknown>) ?? {},
+            { privacyTier: tier },
+          );
+          rawMessages = adapterRes.messages.map((m) => ({
+            externalMessageId: m.externalMessageId,
+            threadId: m.threadId ?? null,
+            direction: m.direction,
+            fromEmail: m.fromEmail,
+            toEmails: m.toEmails,
+            subject: m.subject,
+            bodyText: m.bodyText ?? null,
+            occurredAt: m.occurredAt,
+          }));
+          nextCursor = adapterRes.nextCursor;
+        } catch (err) {
+          await persistDegradedSyncHealth(err instanceof Error ? err.message : 'IMAP sync failed');
+          throw err;
+        }
+      } else {
+        if (!mailbox.connect_binding_ref) {
+          return failSyncCredentialsUnavailable('Missing IMAP/SMTP credential binding');
+        }
+        try {
+          const adapterRes = await syncSealedImapMailbox(
+            { vault: oauthVault, vaultMasterKey: cfg.vaultMasterKey },
+            {
+              orgId: actor.orgId,
+              bindingRef: String(mailbox.connect_binding_ref),
+              cursor: (mailbox.cursor_json as Record<string, unknown>) ?? {},
+              privacyTier: tier,
+              selfAddresses: [String(mailbox.email_address)],
+            },
+          );
+          rawMessages = adapterRes.messages.map((m) => ({
+            externalMessageId: m.externalMessageId,
+            threadId: m.threadId ?? null,
+            direction: m.direction,
+            fromEmail: m.fromEmail,
+            toEmails: m.toEmails,
+            subject: m.subject,
+            bodyText: m.bodyText ?? null,
+            occurredAt: m.occurredAt,
+          }));
+          nextCursor = adapterRes.nextCursor;
+        } catch (err) {
+          if (
+            err instanceof MailPolicyError &&
+            (err.code === 'IMAP_CREDENTIALS_UNAVAILABLE' || err.code === 'IMAP_CREDENTIALS_UNSEAL_FAILED')
+          ) {
+            return failSyncCredentialsUnavailable(err.message);
+          }
+          await persistDegradedSyncHealth(err instanceof Error ? err.message : 'IMAP sync failed');
+          throw err;
+        }
+      }
+    } else if (rawMessages.length === 0 && provider === 'bcc' && mailboxAdapters.bcc) {
+      const adapterRes = await mailboxAdapters.bcc.sync(
+        (mailbox.cursor_json as Record<string, unknown>) ?? {},
+        { privacyTier: tier },
       );
-      rawMessages = adapterRes.messages.map((m) => ({
-        externalMessageId: m.externalMessageId,
-        threadId: m.threadId ?? null,
-        direction: m.direction,
-        fromEmail: m.fromEmail,
-        toEmails: m.toEmails,
-        subject: m.subject,
-        bodyText: m.bodyText ?? null,
-        occurredAt: m.occurredAt,
-      }));
       nextCursor = adapterRes.nextCursor;
-    } else if (rawMessages.length === 0 && mailboxAdapters[provider]) {
-      const resolvedToken =
-        opts.explicitAccessToken ??
-        (mailbox.connect_binding_ref
-          ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
-          : undefined);
-      if (cfg.mailboxAdapters?.[provider] || resolvedToken || provider === 'bcc' || provider === 'imap_smtp') {
-        const adapterRes = await mailboxAdapters[provider]!.sync(
+    } else if (rawMessages.length === 0 && (provider === 'gmail' || provider === 'm365')) {
+      let resolvedToken: string | undefined;
+      try {
+        resolvedToken =
+          opts.explicitAccessToken?.trim() ||
+          (mailbox.connect_binding_ref
+            ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
+            : undefined);
+      } catch (err) {
+        await persistDegradedSyncHealth(err instanceof Error ? err.message : 'Mailbox token resolution failed');
+        throw err;
+      }
+      const hasCustomAdapter = isCustomNonBuiltinMailboxAdapter(provider, cfg.mailboxAdapters?.[provider]);
+      if (!hasCustomAdapter && !resolvedToken) {
+        return failSyncCredentialsUnavailable('Unable to resolve OAuth or Connect access token');
+      }
+      const adapter = mailboxAdapters[provider];
+      if (!adapter) {
+        return failSyncCredentialsUnavailable(`No mailbox adapter configured for provider '${provider}'`);
+      }
+      try {
+        const adapterRes = await adapter.sync(
           (mailbox.cursor_json as Record<string, unknown>) ?? {},
           { accessToken: resolvedToken, privacyTier: tier },
         );
@@ -1056,11 +1167,21 @@ export function createCrmApp(cfg: CrmApiConfig) {
           occurredAt: m.occurredAt,
         }));
         nextCursor = adapterRes.nextCursor;
+      } catch (err) {
+        if (err instanceof MailPolicyError && err.code === 'MISSING_CONNECT_TOKEN') {
+          return failSyncCredentialsUnavailable(err.message);
+        }
+        await persistDegradedSyncHealth(err instanceof Error ? err.message : 'Mailbox sync failed');
+        throw err;
       }
+    } else if (rawMessages.length === 0) {
+      return failSyncCredentialsUnavailable(`Unsupported mailbox provider '${rawProvider || provider}'`);
     }
 
     const redacted = rawMessages.map((m) => prepareMailboxMessage(m, tier));
     const { inbound, ...result } = await phase2.ingestMailboxMessages(actor, mailboxId, redacted, nextCursor);
+    const effectiveCursor = nextCursor ?? mailbox.cursor_json;
+    const syncHealth = assessMailboxSyncHealth(effectiveCursor);
 
     const inboundClassifications: Array<Record<string, unknown>> = [];
     let ordinary = 0;
@@ -1086,7 +1207,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
       }
     }
 
-    return { ok: true, privacy_tier: tier, ...result, inbound_classifications: inboundClassifications };
+    return {
+      ok: true,
+      privacy_tier: tier,
+      sync_health: syncHealth.syncHealth,
+      has_pending_pages: syncHealth.hasPendingPages,
+      ...result,
+      inbound_classifications: inboundClassifications,
+    };
   };
   const ledgerDryRun: LedgerDryRunFn | undefined = effectiveLedger?.dryRun
     ? (input) => effectiveLedger.dryRun!(input)
@@ -5202,13 +5330,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
       mailboxStatus: String(mailbox.status ?? 'active'),
     });
 
-    const provider = String(mailbox.provider) as RepMailboxProvider;
+    const rawProvider = String(mailbox.provider ?? '');
+    const provider = normalizeRepMailboxProvider(rawProvider);
     const idempotencyKey = parsed.idempotency_key ?? `l1_${mailboxId.slice(0, 8)}_${Date.now()}`;
-    let externalMessageId = `l1_sandbox_${idempotencyKey}`;
 
     if (provider === 'bcc') {
       throw new MailPolicyError('BCC_CAPTURE_ONLY', 'BCC mailboxes are capture-only and cannot send outbound email');
     }
+
+    let externalMessageId: string;
+    let deliveryStatus: MailboxDeliveryStatus;
+
     if (shadow?.enabled) {
       if (mailboxAdapters[provider]) {
         const sent = await mailboxAdapters[provider]!.send({
@@ -5235,34 +5367,87 @@ export function createCrmApp(cfg: CrmApiConfig) {
           { idempotencyKey, fetch: cfg.shadowFetch },
         );
         if (!sunk.ok) {
-          throw new Error(sunk.error ?? 'CRM shadow mailbox send failed');
+          throw new CrmDomainError(502, 'MAILBOX_DELIVERY_FAILED', sunk.error ?? 'CRM shadow mailbox send failed');
         }
         externalMessageId = sunk.receiptId;
       }
-    } else if (provider === 'imap_smtp' && !cfg.mailboxAdapters?.imap_smtp && mailbox.connect_binding_ref) {
-      const sent = await sendViaSealedImapSmtp(
-        { vault: oauthVault, vaultMasterKey: cfg.vaultMasterKey },
-        {
-          orgId: actor.orgId,
-          bindingRef: String(mailbox.connect_binding_ref),
-          message: {
-            fromEmail: String(mailbox.email_address),
-            toEmail: parsed.to_email,
-            subject: parsed.subject,
-            text: parsed.text,
-            idempotencyKey,
-          },
-        },
-      );
-      externalMessageId = sent.externalMessageId;
-    } else {
+      deliveryStatus = 'simulated';
+    } else if (provider === 'imap_smtp') {
+      const customImapAdapter = cfg.mailboxAdapters?.imap_smtp;
+      if (customImapAdapter && mailboxAdapters.imap_smtp) {
+        const sent = await mailboxAdapters.imap_smtp.send({
+          fromEmail: String(mailbox.email_address),
+          toEmail: parsed.to_email,
+          subject: parsed.subject,
+          text: parsed.text,
+          idempotencyKey,
+        });
+        externalMessageId = sent.externalMessageId;
+        deliveryStatus =
+          (customImapAdapter as { simulated?: boolean }).simulated === true ? 'simulated' : 'provider_accepted';
+      } else {
+        if (!mailbox.connect_binding_ref) {
+          throw mailboxCredentialsUnavailableError(
+            'sending',
+            rawProvider || provider,
+            mailboxId,
+            'Missing IMAP/SMTP credential binding',
+          );
+        }
+        try {
+          const sent = await sendViaSealedImapSmtp(
+            { vault: oauthVault, vaultMasterKey: cfg.vaultMasterKey },
+            {
+              orgId: actor.orgId,
+              bindingRef: String(mailbox.connect_binding_ref),
+              message: {
+                fromEmail: String(mailbox.email_address),
+                toEmail: parsed.to_email,
+                subject: parsed.subject,
+                text: parsed.text,
+                idempotencyKey,
+              },
+            },
+          );
+          externalMessageId = sent.externalMessageId;
+          deliveryStatus = 'provider_accepted';
+        } catch (err) {
+          if (
+            err instanceof MailPolicyError &&
+            (err.code === 'IMAP_CREDENTIALS_UNAVAILABLE' || err.code === 'IMAP_CREDENTIALS_UNSEAL_FAILED')
+          ) {
+            throw mailboxCredentialsUnavailableError('sending', rawProvider || provider, mailboxId, err.message);
+          }
+          throw err;
+        }
+      }
+    } else if (provider === 'gmail' || provider === 'm365') {
       const resolvedAccessToken =
-        c.req.header('x-connect-access-token') ??
+        c.req.header('x-connect-access-token')?.trim() ||
         (mailbox.connect_binding_ref
           ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
           : undefined);
-      if (mailboxAdapters[provider] && (cfg.mailboxAdapters?.[provider] || resolvedAccessToken)) {
-        const sent = await mailboxAdapters[provider]!.send(
+      const customAdapter = cfg.mailboxAdapters?.[provider];
+      const hasCustomAdapter = isCustomNonBuiltinMailboxAdapter(provider, customAdapter);
+      if (!hasCustomAdapter && !resolvedAccessToken) {
+        throw mailboxCredentialsUnavailableError(
+          'sending',
+          rawProvider || provider,
+          mailboxId,
+          'Unable to resolve OAuth or Connect access token',
+        );
+      }
+      const adapter = mailboxAdapters[provider];
+      if (!adapter) {
+        throw mailboxCredentialsUnavailableError(
+          'sending',
+          rawProvider || provider,
+          mailboxId,
+          `No mailbox adapter configured for provider '${provider}'`,
+        );
+      }
+      try {
+        const sent = await adapter.send(
           {
             fromEmail: String(mailbox.email_address),
             toEmail: parsed.to_email,
@@ -5273,7 +5458,31 @@ export function createCrmApp(cfg: CrmApiConfig) {
           { accessToken: resolvedAccessToken },
         );
         externalMessageId = sent.externalMessageId;
+        deliveryStatus =
+          hasCustomAdapter && (customAdapter as { simulated?: boolean }).simulated === true
+            ? 'simulated'
+            : 'provider_accepted';
+      } catch (err) {
+        if (err instanceof MailPolicyError && err.code === 'MISSING_CONNECT_TOKEN') {
+          throw mailboxCredentialsUnavailableError('sending', rawProvider || provider, mailboxId, err.message);
+        }
+        throw err;
       }
+    } else {
+      throw mailboxCredentialsUnavailableError(
+        'sending',
+        rawProvider || provider,
+        mailboxId,
+        `Unsupported mailbox provider '${rawProvider || provider}'`,
+      );
+    }
+
+    if (!externalMessageId || !externalMessageId.trim()) {
+      throw new CrmDomainError(
+        502,
+        'MAILBOX_DELIVERY_UNCONFIRMED',
+        'Mail provider did not return a confirmed message identifier.',
+      );
     }
 
     const tier = String(mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
@@ -5293,6 +5502,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({
       ok: true,
       provider,
+      delivery_status: deliveryStatus,
+      simulated: deliveryStatus === 'simulated',
       external_message_id: externalMessageId,
       daily_sent_count: state.dailySentCount + 1,
       daily_send_cap: Number(mailbox.daily_send_cap ?? 100),
