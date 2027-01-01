@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { after, before, describe, it } from 'node:test';
+import { after, afterEach, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   applyCrmMigrations,
@@ -69,11 +69,12 @@ describe(
     let adminPool;
     let appPool;
     let repo;
+    let events;
 
     const makeApi = () =>
       createCrmApp({
         repo,
-        events: new FixtureEvents(),
+        events,
         mail: new SandboxMailTransport(),
         mailFrom: 'quotes@archway.example',
         replyToDomain: 'inbound.archway.example',
@@ -94,18 +95,22 @@ describe(
       if (!ADMIN_URL) {
         throw new Error('CRM_TEST_DATABASE_URL is required when CRM_REQUIRE_PG=1');
       }
+      events = new FixtureEvents();
       serverPool = createCrmPool(ADMIN_URL);
+      serverPool.on('error', () => {});
       await serverPool.query(`CREATE DATABASE ${scratchDb}`);
 
       const url = new URL(ADMIN_URL);
       url.pathname = `/${scratchDb}`;
       adminPool = createCrmPool(url.toString());
+      adminPool.on('error', () => {});
       await applyCrmMigrations(adminPool, { appRole, appPassword });
 
       const appUrl = new URL(url.toString());
       appUrl.username = appRole;
       appUrl.password = appPassword;
       appPool = createCrmPool(appUrl.toString());
+      appPool.on('error', () => {});
       const roleInfo = await assertNonPrivilegedRuntimeRole(appPool);
       assert.equal(roleInfo.role, appRole);
 
@@ -120,15 +125,21 @@ describe(
           { dryRun: false },
         );
       }
+      await events.settleHooks().catch(() => {});
+    });
+
+    afterEach(async () => {
+      await events?.settleHooks().catch(() => {});
     });
 
     after(async () => {
-      await appPool?.end();
-      await adminPool?.end();
+      await events?.settleHooks().catch(() => {});
+      await appPool?.end().catch(() => {});
+      await adminPool?.end().catch(() => {});
       if (serverPool) {
-        await serverPool.query(`DROP DATABASE IF EXISTS ${scratchDb} WITH (FORCE)`);
-        await serverPool.query(`DROP ROLE IF EXISTS ${appRole}`);
-        await serverPool.end();
+        await serverPool.query(`DROP DATABASE IF EXISTS ${scratchDb} WITH (FORCE)`).catch(() => {});
+        await serverPool.query(`DROP ROLE IF EXISTS ${appRole}`).catch(() => {});
+        await serverPool.end().catch(() => {});
       }
     });
 

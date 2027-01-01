@@ -2291,6 +2291,7 @@ describe(
       const mbRepo = new CrmRepository(appPool);
       const mbRes = await createCrmApp({
         repo: mbRepo,
+        events,
         mail: new SandboxMailTransport(),
         mailFrom: 'quotes@archway.example',
         replyToDomain: 'inbound.archway.example',
@@ -2314,6 +2315,7 @@ describe(
 
       const { app: sendApp } = createCrmApp({
         repo: mbRepo,
+        events,
         mail: new SandboxMailTransport(),
         mailFrom: 'quotes@archway.example',
         replyToDomain: 'inbound.archway.example',
