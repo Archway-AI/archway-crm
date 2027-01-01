@@ -105,6 +105,22 @@ class RequestTests(ClientTestCase):
                 {"filter": {"field": "status"}, "limit": 2, "fields": ["id"], "compact": False},
             ),
             (
+                lambda: crm.query_records(
+                    "deal",
+                    cursor={"sort_value": 50000, "record_id": "00000000-0000-4000-8000-000000000001"},
+                    limit=10,
+                ),
+                "POST",
+                "/v1/objects/deal/query",
+                {"cursor": {"sort_value": 50000, "record_id": "00000000-0000-4000-8000-000000000001"}, "limit": 10},
+            ),
+            (
+                lambda: crm.list_inbox_threads(limit=25, cursor="cur_1", status="open", assignee="mine"),
+                "GET",
+                "/v1/inbox/threads?limit=25&cursor=cur_1&status=open&assignee=mine",
+                None,
+            ),
+            (
                 lambda: crm.hybrid_search("acme", object_slugs=["deal"], limit=4),
                 "POST",
                 "/v1/search/hybrid",
@@ -258,6 +274,35 @@ class RequestTests(ClientTestCase):
         ):
             self.assertRaises(ValueError, call)
         self.assertEqual(self.server.seen, [])
+
+    def test_iter_records_paginates_until_cursor_exhausted(self):
+        c1 = {"sort_value": 50000, "record_id": "00000000-0000-4000-8000-000000000002"}
+        c2 = {"sort_value": None, "record_id": "00000000-0000-4000-8000-000000000003"}
+        self.reply(
+            (200, {"ok": True, "rows": [{"id": "d1"}, {"id": "d2"}], "nextCursor": c1}),
+            (200, {"ok": True, "rows": [{"id": "d3"}], "nextCursor": c2}),
+            (200, {"ok": True, "rows": [{"id": "d4"}], "nextCursor": None}),
+        )
+        rows = list(self.crm.iter_records("deal", sort={"field": "amount_cents", "dir": "desc"}, limit=2, compact=True))
+        self.assertEqual([r["id"] for r in rows], ["d1", "d2", "d3", "d4"])
+        self.assertEqual(
+            [seen["body"] for seen in self.server.seen],
+            [
+                {"sort": {"field": "amount_cents", "dir": "desc"}, "limit": 2, "compact": True},
+                {"sort": {"field": "amount_cents", "dir": "desc"}, "limit": 2, "compact": True, "cursor": c1},
+                {"sort": {"field": "amount_cents", "dir": "desc"}, "limit": 2, "compact": True, "cursor": c2},
+            ],
+        )
+
+    def test_iter_records_respects_max_pages(self):
+        self.reply(
+            (200, {"ok": True, "rows": [{"id": "c1"}], "nextCursor": {"sort_value": 1, "record_id": "id1"}}),
+            (200, {"ok": True, "rows": [{"id": "c2"}], "nextCursor": {"sort_value": 2, "record_id": "id2"}}),
+            (200, {"ok": True, "rows": [{"id": "c3"}], "nextCursor": {"sort_value": 3, "record_id": "id3"}}),
+        )
+        rows = list(self.crm.iter_records("company", limit=1, max_pages=2))
+        self.assertEqual([r["id"] for r in rows], ["c1", "c2"])
+        self.assertEqual(len(self.server.seen), 2)
 
 
 class FailureTests(ClientTestCase):

@@ -24,6 +24,44 @@ export interface CadenceTemplateConfirmation {
   template_revision: string;
 }
 
+export interface RecordQueryCursor {
+  sort_value: string | number | boolean | null;
+  record_id: string;
+}
+
+export interface QueryRecordsOptions {
+  filter?: unknown;
+  sort?: unknown;
+  cursor?: RecordQueryCursor | string | null;
+  limit?: number;
+  compact?: boolean;
+  fields?: string[];
+}
+
+export interface QueryRecordsResponse<T = Record<string, unknown>> {
+  ok: true;
+  rows: T[];
+  nextCursor: RecordQueryCursor | null;
+}
+
+export interface IterateRecordsOptions extends QueryRecordsOptions {
+  /** Maximum pages to fetch before stopping (default 100). */
+  maxPages?: number;
+}
+
+export interface ListInboxThreadsOptions {
+  limit?: number;
+  cursor?: string | null;
+  status?: 'open' | 'snoozed' | 'closed';
+  assignee?: string;
+}
+
+export interface ListInboxThreadsResponse<T = Record<string, unknown>> {
+  ok: true;
+  threads: T[];
+  next_cursor: string | null;
+}
+
 export interface AgentBudgetSnapshot {
   slug: string | null;
   autonomyRung: string | null;
@@ -162,10 +200,36 @@ export function createCrmClient(cfg: CrmClientConfig) {
     getLlmsTxt: () => request<string>('GET', '/v1/llms.txt', { skipAuth: true, expectText: true }),
     getOpenApi: () => request('GET', '/v1/openapi.json', { skipAuth: true }),
 
-    queryRecords: (
+    queryRecords: <T = Record<string, unknown>>(
       slug: string,
-      opts: { filter?: unknown; sort?: unknown; limit?: number; compact?: boolean; fields?: string[] } = {},
-    ) => request('POST', `/v1/objects/${encodeURIComponent(slug)}/query`, { body: opts }),
+      opts: QueryRecordsOptions = {},
+    ) => request<QueryRecordsResponse<T>>('POST', `/v1/objects/${encodeURIComponent(slug)}/query`, { body: opts }),
+    async *iterateRecords<T = Record<string, unknown>>(
+      slug: string,
+      opts: IterateRecordsOptions = {},
+    ): AsyncGenerator<T, void, undefined> {
+      const { maxPages = 100, cursor: initialCursor, ...rest } = opts;
+      const cap = Math.max(1, Math.floor(maxPages));
+      let cursor: RecordQueryCursor | string | null | undefined = initialCursor;
+      let prevCursorKey: string | null = null;
+      for (let page = 0; page < cap; page += 1) {
+        const body: QueryRecordsOptions = cursor !== undefined ? { ...rest, cursor } : { ...rest };
+        const res = await request<QueryRecordsResponse<T>>(
+          'POST',
+          `/v1/objects/${encodeURIComponent(slug)}/query`,
+          { body },
+        );
+        const rows = Array.isArray(res.rows) ? res.rows : [];
+        for (const row of rows) {
+          yield row;
+        }
+        if (!res.nextCursor) break;
+        const nextCursorKey = JSON.stringify(res.nextCursor);
+        if (nextCursorKey === prevCursorKey) break;
+        prevCursorKey = nextCursorKey;
+        cursor = res.nextCursor;
+      }
+    },
     createRecord: (slug: string, data: Record<string, unknown>, idempotencyKey?: string) =>
       request('POST', `/v1/objects/${encodeURIComponent(slug)}/records`, { body: data, idempotencyKey }),
     getRecord: (slug: string, id: string) =>
@@ -206,10 +270,20 @@ export function createCrmClient(cfg: CrmClientConfig) {
       request('POST', '/v1/agents/leases', { body: input }),
     releaseLease: (input: { object_slug: string; record_id: string; lease_token?: string }) =>
       request('POST', '/v1/agents/leases/release', { body: input }),
-    listRuns: (opts: { agent_slug?: string; handoff_to_agent?: string; limit?: number } = {}) => {
+    listRuns: (
+      opts: {
+        agent_slug?: string;
+        handoff_to_agent?: string;
+        object_slug?: string;
+        record_id?: string;
+        limit?: number;
+      } = {},
+    ) => {
       const qs = new URLSearchParams();
       if (opts.agent_slug) qs.set('agent_slug', opts.agent_slug);
       if (opts.handoff_to_agent) qs.set('handoff_to_agent', opts.handoff_to_agent);
+      if (opts.object_slug) qs.set('object_slug', opts.object_slug);
+      if (opts.record_id) qs.set('record_id', opts.record_id);
       if (opts.limit) qs.set('limit', String(opts.limit));
       const q = qs.toString();
       return request('GET', `/v1/agents/runs${q ? `?${q}` : ''}`);
@@ -274,8 +348,19 @@ export function createCrmClient(cfg: CrmClientConfig) {
       idempotencyKey?: string,
     ) => request('POST', `/v1/objects/${encodeURIComponent(slug)}/merge`, { body: input, idempotencyKey }),
 
-    listInboxThreads: (limit?: number) =>
-      request('GET', `/v1/inbox/threads${limit ? `?limit=${encodeURIComponent(String(limit))}` : ''}`),
+    listInboxThreads: <T = Record<string, unknown>>(
+      limitOrOpts?: number | ListInboxThreadsOptions,
+    ) => {
+      const opts: ListInboxThreadsOptions =
+        typeof limitOrOpts === 'number' ? { limit: limitOrOpts } : (limitOrOpts ?? {});
+      const qs = new URLSearchParams();
+      if (opts.limit !== undefined) qs.set('limit', String(opts.limit));
+      if (opts.cursor) qs.set('cursor', opts.cursor);
+      if (opts.status) qs.set('status', opts.status);
+      if (opts.assignee) qs.set('assignee', opts.assignee);
+      const q = qs.toString();
+      return request<ListInboxThreadsResponse<T>>('GET', `/v1/inbox/threads${q ? `?${q}` : ''}`);
+    },
     listEmailTemplates: (category?: string) =>
       request('GET', `/v1/email-templates${category ? `?category=${encodeURIComponent(category)}` : ''}`),
     saveEmailTemplate: (input: {
@@ -344,8 +429,15 @@ export function createCrmClient(cfg: CrmClientConfig) {
         'GET',
         `/v1/estate/signals?object_slug=${encodeURIComponent(objectSlug)}&record_id=${encodeURIComponent(recordId)}`,
       ),
-    listEvalRuns: (agentSlug?: string) =>
-      request('GET', `/v1/agents/eval/runs${agentSlug ? `?agent_slug=${encodeURIComponent(agentSlug)}` : ''}`),
+    listEvalRuns: (agentSlugOrOpts?: string | { agent_slug?: string; limit?: number }) => {
+      const opts =
+        typeof agentSlugOrOpts === 'string' ? { agent_slug: agentSlugOrOpts } : (agentSlugOrOpts ?? {});
+      const qs = new URLSearchParams();
+      if (opts.agent_slug) qs.set('agent_slug', opts.agent_slug);
+      if (opts.limit !== undefined) qs.set('limit', String(opts.limit));
+      const q = qs.toString();
+      return request('GET', `/v1/agents/eval/runs${q ? `?${q}` : ''}`);
+    },
     runAgentEval: (input: { agent_slug: string; mode?: 'deterministic' | 'shadow_ai' }) =>
       request('POST', '/v1/agents/eval/runs', { body: input }),
     listDealMilestones: (dealId: string) => request('GET', `/v1/deals/${encodeURIComponent(dealId)}/milestones`),

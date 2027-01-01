@@ -209,4 +209,81 @@ describe('@archwayai/crm-sdk', () => {
       'GET /v1/documents/doc_123/download',
     ]);
   });
+
+  it('forwards keyset cursor on queryRecords and traverses multi-page results with iterateRecords', async () => {
+    const requests = [];
+    const cursor1 = { sort_value: 50000, record_id: '00000000-0000-4000-8000-000000000002' };
+    const cursor2 = { sort_value: null, record_id: '00000000-0000-4000-8000-000000000003' };
+    const pages = [
+      { ok: true, rows: [{ id: 'd1', title: 'Alpha' }, { id: 'd2', title: 'Beta' }], nextCursor: cursor1 },
+      { ok: true, rows: [{ id: 'd3', title: 'Gamma' }], nextCursor: cursor2 },
+      { ok: true, rows: [{ id: 'd4', title: 'Delta' }], nextCursor: null },
+    ];
+
+    const client = createCrmClient({
+      baseUrl: 'https://api.crm.archwayai.com',
+      token: 'acrm_ag.org_demo.abc123',
+      fetchImpl: async (url, init) => {
+        const u = new URL(url);
+        requests.push({ method: init?.method, path: `${u.pathname}${u.search}`, body: init?.body ? JSON.parse(init.body) : null });
+        if (u.pathname === '/v1/inbox/threads') {
+          return Response.json({ ok: true, threads: [{ thread_key: 't1' }], next_cursor: 'cur_inbox_2' });
+        }
+        return Response.json(pages.shift());
+      },
+    });
+
+    const collected = [];
+    for await (const row of client.iterateRecords('deal', {
+      sort: { field: 'amount_cents', dir: 'desc' },
+      limit: 2,
+      compact: true,
+    })) {
+      collected.push(row.id);
+    }
+
+    assert.deepEqual(collected, ['d1', 'd2', 'd3', 'd4']);
+    assert.deepEqual(
+      requests.map((r) => r.body),
+      [
+        { sort: { field: 'amount_cents', dir: 'desc' }, limit: 2, compact: true },
+        { sort: { field: 'amount_cents', dir: 'desc' }, limit: 2, compact: true, cursor: cursor1 },
+        { sort: { field: 'amount_cents', dir: 'desc' }, limit: 2, compact: true, cursor: cursor2 },
+      ],
+    );
+
+    // Explicit cursor on direct queryRecords and inbox pagination params
+    pages.push({ ok: true, rows: [{ id: 'd5' }], nextCursor: null });
+    const direct = await client.queryRecords('deal', { cursor: cursor1, limit: 10 });
+    assert.equal(direct.rows.length, 1);
+    assert.equal(direct.nextCursor, null);
+    assert.deepEqual(requests.at(-1).body, { cursor: cursor1, limit: 10 });
+
+    const inbox = await client.listInboxThreads({ limit: 25, cursor: 'cur_inbox_1', status: 'open', assignee: 'mine' });
+    assert.equal(inbox.next_cursor, 'cur_inbox_2');
+    assert.equal(requests.at(-1).path, '/v1/inbox/threads?limit=25&cursor=cur_inbox_1&status=open&assignee=mine');
+  });
+
+  it('respects maxPages safety cap on iterateRecords when server keeps returning nextCursor', async () => {
+    let calls = 0;
+    const client = createCrmClient({
+      baseUrl: 'https://api.crm.archwayai.com',
+      token: 'acrm_ag.org_demo.abc123',
+      fetchImpl: async () => {
+        calls += 1;
+        return Response.json({
+          ok: true,
+          rows: [{ id: `row_${calls}` }],
+          nextCursor: { sort_value: calls, record_id: `00000000-0000-4000-8000-00000000000${calls}` },
+        });
+      },
+    });
+
+    const ids = [];
+    for await (const row of client.iterateRecords('company', { limit: 1, maxPages: 3 })) {
+      ids.push(row.id);
+    }
+    assert.equal(calls, 3);
+    assert.deepEqual(ids, ['row_1', 'row_2', 'row_3']);
+  });
 });
