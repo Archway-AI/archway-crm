@@ -32,6 +32,136 @@ test('extractEmailAddresses parses RFC-5322 headers cleanly', () => {
     extractEmailAddresses('=?UTF-8?B?TWF5YSBDaGVu?= <maya@northstar.io>, =?ISO-8859-1?Q?Jos=E9_Garc=EDa?= <jose@example.es>'),
     ['maya@northstar.io', 'jose@example.es'],
   );
+  assert.deepEqual(
+    extractEmailAddresses('Contact maya@northstar.io., user@a.com@other.com, foo@bar@baz.com'),
+    ['maya@northstar.io', 'user@a.com', 'bar@baz.com'],
+  );
+});
+
+test('HTML-to-text handles list items, tables, and literal less-than comparisons cleanly', () => {
+  const raw = [
+    'Content-Type: text/html; charset=utf-8',
+    '',
+    '<html><body>',
+    '<ul><li>First item</li><li>Second item</li></ul>',
+    '<p>Discount applies when qty < 50 and total > 10.</p>',
+    '<table><tr><td>SKU</td><td>$40</td></tr><tr><td>Tax</td><td>$4</td></tr></table>',
+    '</body></html>',
+  ].join('\r\n');
+
+  const text = extractPlainTextFromRawMime(raw);
+  assert.match(text, /- First item/);
+  assert.match(text, /- Second item/);
+  assert.match(text, /Discount applies when qty < 50 and total > 10\./);
+  assert.match(text, /SKU \$40/);
+  assert.match(text, /Tax \$4/);
+});
+
+test('adversarial 100KB-256KB MIME, HTML, and header payloads complete in linear time (<100ms)', () => {
+  const BUDGET_MS = 100;
+
+  const cases = [
+    {
+      name: 'multipart body line with 100K leading spaces + x',
+      run: () =>
+        extractPlainTextFromRawMime(
+          [
+            'Content-Type: multipart/mixed; boundary=adv_bound',
+            '',
+            '--adv_bound',
+            'Content-Type: text/plain; charset=utf-8',
+            '',
+            `${' '.repeat(100_000)}x`,
+            '--adv_bound--',
+          ].join('\r\n'),
+        ),
+      expected: 'x',
+    },
+    {
+      name: '256KB unclosed HTML comments',
+      run: () =>
+        extractPlainTextFromRawMime(
+          `Content-Type: text/html; charset=utf-8\r\n\r\n<p>Keep me</p>${'<!--'.repeat(64_000)}`,
+        ),
+      expected: 'Keep me',
+    },
+    {
+      name: '252KB unclosed <head> tags',
+      run: () =>
+        extractPlainTextFromRawMime(
+          `Content-Type: text/html; charset=utf-8\r\n\r\n<p>Keep me</p>${'<head>'.repeat(42_000)}`,
+        ),
+      expected: 'Keep me',
+    },
+    {
+      name: '224KB unclosed <style> tags',
+      run: () =>
+        extractPlainTextFromRawMime(
+          `Content-Type: text/html; charset=utf-8\r\n\r\n<p>Keep me</p>${'<style>'.repeat(32_000)}`,
+        ),
+      expected: 'Keep me',
+    },
+    {
+      name: '240KB unclosed <script  open tags',
+      run: () =>
+        extractPlainTextFromRawMime(
+          `Content-Type: text/html; charset=utf-8\r\n\r\n<p>Keep me</p>${'<script '.repeat(30_000)}`,
+        ),
+      expected: 'Keep me',
+    },
+    {
+      name: '250KB unclosed <div  open tags',
+      run: () =>
+        extractPlainTextFromRawMime(
+          `Content-Type: text/html; charset=utf-8\r\n\r\n<p>Keep me</p>${'<div '.repeat(50_000)}`,
+        ),
+      expected: 'Keep me',
+    },
+    {
+      name: '100KB repeated bare < characters',
+      run: () =>
+        extractPlainTextFromRawMime(`Content-Type: text/html; charset=utf-8\r\n\r\n${'<'.repeat(100_000)}`),
+      expected: '<'.repeat(16_000),
+    },
+    {
+      name: '100KB repeated bare < followed by >',
+      run: () =>
+        extractPlainTextFromRawMime(`Content-Type: text/html; charset=utf-8\r\n\r\n${'<'.repeat(100_000)}>`),
+      expected: '<'.repeat(16_000),
+    },
+    {
+      name: '100KB non-email To/Cc header in extractEmailAddresses',
+      run: () => extractEmailAddresses('a'.repeat(100_000)),
+      expected: [],
+    },
+    {
+      name: '100KB non-email To + Cc headers with valid recipient in buildInboundBccPayload',
+      run: () =>
+        buildInboundBccPayload({
+          envelopeTo: 'bcc+org_demo.mb1.sig@inbound.crm.archwayai.com',
+          envelopeFrom: 'maya@northstar.io',
+          headers: new Headers({
+            from: 'maya@northstar.io',
+            to: `${'a'.repeat(100_000)}, buyer@northstar.io`,
+            cc: 'a'.repeat(100_000),
+            subject: 'Adversarial header check',
+          }),
+          rawText: 'Subject: Adversarial header check\r\n\r\nClean body.',
+        }).to_emails,
+      expected: ['buyer@northstar.io'],
+    },
+  ];
+
+  for (const tc of cases) {
+    const start = performance.now();
+    const actual = tc.run();
+    const elapsedMs = performance.now() - start;
+    assert.deepEqual(actual, tc.expected, `${tc.name}: unexpected output`);
+    assert.ok(
+      elapsedMs < BUDGET_MS,
+      `${tc.name}: took ${elapsedMs.toFixed(2)}ms (budget < ${BUDGET_MS}ms)`,
+    );
+  }
 });
 
 test('buildInboundBccPayload strips BCC address from to_emails and extracts body text', () => {

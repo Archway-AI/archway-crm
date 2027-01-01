@@ -53,6 +53,28 @@ const NAMED_HTML_ENTITIES: Record<string, string> = {
   bull: '\u2022',
 };
 
+const HTML_HIDDEN_TAGS = new Set(['head', 'style', 'script']);
+const HTML_BLOCK_TAGS = new Set([
+  'p',
+  'div',
+  'br',
+  'hr',
+  'tr',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'blockquote',
+  'section',
+  'article',
+  'header',
+  'footer',
+  'pre',
+  'table',
+]);
+
 const utf8Encoder = new TextEncoder();
 
 export interface ParsedContentType {
@@ -338,14 +360,14 @@ function splitHeadersAndBody(raw: string): { headers: Map<string, string>; body:
   if (!match) {
     // Check if the entire string is just a header block with no body or body-only text.
     const firstLine = raw.split(/\r?\n/, 1)[0] ?? '';
-    if (/^[A-Za-z0-9-]+:\s*/.test(firstLine)) {
+    if (/^[A-Za-z0-9-]+:/.test(firstLine)) {
       return { headers: parseHeaderBlock(raw), body: '', hasHeaderBlock: true };
     }
     return { headers: new Map(), body: raw, hasHeaderBlock: false };
   }
   const head = raw.slice(0, match.index);
   const firstLine = head.split(/\r?\n/, 1)[0] ?? '';
-  if (!/^[A-Za-z0-9-]+:\s*/.test(firstLine)) {
+  if (!/^[A-Za-z0-9-]+:/.test(firstLine)) {
     return { headers: new Map(), body: raw, hasHeaderBlock: false };
   }
   const body = raw.slice(match.index + match[0].length);
@@ -363,6 +385,16 @@ function inferImplicitBoundary(body: string): string | null {
   return candidate;
 }
 
+function trimRightLinearWhitespace(value: string): string {
+  let end = value.length;
+  while (end > 0) {
+    const code = value.charCodeAt(end - 1);
+    if (code !== 32 && code !== 9) break;
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
 function splitMultipartParts(body: string, boundary: string): string[] {
   const dashBoundary = `--${boundary}`;
   const closeBoundary = `--${boundary}--`;
@@ -376,8 +408,8 @@ function splitMultipartParts(body: string, boundary: string): string[] {
     const nl = body.indexOf('\n', pos);
     const lineEnd = nl < 0 ? body.length : nl + 1;
     const rawLine = body.slice(pos, lineEnd);
-    const lineNoEol = rawLine.replace(/\r?\n$/, '');
-    const trimmedRight = lineNoEol.replace(/[ \t]+$/, '');
+    const lineNoEol = stripSingleTrailingEol(rawLine);
+    const trimmedRight = trimRightLinearWhitespace(lineNoEol);
 
     if (trimmedRight === dashBoundary) {
       if (inPart) {
@@ -436,21 +468,122 @@ export function decodeHtmlEntities(input: string): string {
   });
 }
 
-export function htmlToPlainText(html: string): string {
-  const withoutHidden = html
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, ' ')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ');
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
+}
 
-  const withBreaks = withoutHidden
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<hr\s*\/?>/gi, '\n')
-    .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote|section|article|header|footer|pre|table)>/gi, '\n')
-    .replace(/<(?:p|div|h[1-6]|blockquote|section|article|header|footer|pre|table)\b[^>]*>/gi, '\n')
-    .replace(/<li\b[^>]*>/gi, '\n- ')
-    .replace(/<\/(?:td|th)>/gi, ' ')
-    .replace(/<[^>]+>/g, '');
+function isHtmlTagStartCode(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 47 ||
+    code === 33 ||
+    code === 63
+  );
+}
+
+function stripHtmlToStructuredText(html: string): string {
+  const out: string[] = [];
+  const len = html.length;
+  let lower: string | null = null;
+  let i = 0;
+  let textStart = 0;
+
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt < 0) break;
+
+    if (html.startsWith('<!--', lt)) {
+      if (lt > textStart) out.push(html.slice(textStart, lt));
+      const closeComment = html.indexOf('-->', lt + 4);
+      if (closeComment < 0) {
+        out.push(' ');
+        textStart = len;
+        break;
+      }
+      out.push(' ');
+      i = closeComment + 3;
+      textStart = i;
+      continue;
+    }
+
+    const nextCode = lt + 1 < len ? html.charCodeAt(lt + 1) : -1;
+    if (!isHtmlTagStartCode(nextCode)) {
+      i = lt + 1;
+      continue;
+    }
+
+    if (lt > textStart) out.push(html.slice(textStart, lt));
+
+    const nextGt = html.indexOf('>', lt + 1);
+    if (nextGt < 0) {
+      textStart = len;
+      break;
+    }
+
+    let pos = lt + 1;
+    const isClosing = html.charCodeAt(pos) === 47;
+    if (isClosing) pos += 1;
+
+    const nameStart = pos;
+    while (pos < nextGt) {
+      const c = html.charCodeAt(pos);
+      if (isAsciiWhitespace(c) || c === 47) break;
+      pos += 1;
+    }
+    const tagName = html.slice(nameStart, pos).toLowerCase();
+
+    if (!isClosing && HTML_HIDDEN_TAGS.has(tagName)) {
+      lower ??= html.toLowerCase();
+      const closeNeedle = `</${tagName}`;
+      let searchFrom = nextGt + 1;
+      let closedAt = -1;
+      while (searchFrom < len) {
+        const hit = lower.indexOf(closeNeedle, searchFrom);
+        if (hit < 0) break;
+        const afterName = hit + closeNeedle.length;
+        const afterCode = afterName < len ? lower.charCodeAt(afterName) : 62;
+        if (afterCode === 62 || isAsciiWhitespace(afterCode)) {
+          const endGt = html.indexOf('>', afterName);
+          closedAt = endGt < 0 ? len : endGt + 1;
+          break;
+        }
+        searchFrom = afterName;
+      }
+      if (closedAt < 0) {
+        out.push(' ');
+        textStart = len;
+        break;
+      }
+      out.push(' ');
+      i = closedAt;
+      textStart = i;
+      continue;
+    }
+
+    if (!isClosing && tagName === 'li') {
+      out.push('\n- ');
+    } else if (isClosing && tagName === 'li') {
+      out.push('\n');
+    } else if (HTML_BLOCK_TAGS.has(tagName)) {
+      out.push('\n');
+    } else if (isClosing && (tagName === 'td' || tagName === 'th')) {
+      out.push(' ');
+    }
+
+    i = nextGt + 1;
+    textStart = i;
+  }
+
+  if (textStart < len) {
+    out.push(html.slice(textStart));
+  }
+
+  return out.join('');
+}
+
+export function htmlToPlainText(html: string): string {
+  const withBreaks = stripHtmlToStructuredText(html);
 
   const decoded = decodeHtmlEntities(withBreaks);
   const lines = decoded

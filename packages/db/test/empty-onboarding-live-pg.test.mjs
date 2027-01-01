@@ -12,6 +12,7 @@ import {
   CrmRepository,
   CrmPipelineAdminRepository,
   parseSeedDemoRecordsFlag,
+  runWorkspaceBootstrapCli,
   withOrgReadQuery,
 } from '../dist/index.js';
 
@@ -28,6 +29,53 @@ describe('parseSeedDemoRecordsFlag', () => {
     assert.equal(parseSeedDemoRecordsFlag('1'), true);
     assert.equal(parseSeedDemoRecordsFlag('TRUE'), true);
     assert.throws(() => parseSeedDemoRecordsFlag('yes'), /CRM_SEED_DEMO_RECORDS/);
+  });
+});
+
+describe('bootstrapWorkspace fail-closed demo records guard', () => {
+  const unusedPool = {
+    async connect() {
+      throw new Error('DB pool must not be touched when demo records are requested');
+    },
+    async query() {
+      throw new Error('DB pool must not be touched when demo records are requested');
+    },
+  };
+
+  it('rejects includeDemoRecords: true and CRM_SEED_DEMO_RECORDS=1 without touching the database', async () => {
+    await assert.rejects(
+      () => bootstrapWorkspace(unusedPool, { orgId: 'org_fail_closed', includeDemoRecords: true }),
+      /packages\/db\/src\/seed\.ts.*node packages\/cli\/dist\/index\.js seed.*up\.sh --seed/i,
+    );
+
+    await assert.rejects(
+      () =>
+        bootstrapWorkspace(unusedPool, {
+          orgId: 'org_fail_closed',
+          env: { CRM_SEED_DEMO_RECORDS: '1' },
+        }),
+      /node packages\/cli\/dist\/index\.js seed/i,
+    );
+  });
+
+  it('rejects unsupported --demo-records flag and CRM_SEED_DEMO_RECORDS=1 in runWorkspaceBootstrapCli', async () => {
+    await assert.rejects(
+      () =>
+        runWorkspaceBootstrapCli(
+          ['--database-url', 'postgres://unused:unused@127.0.0.1:5432/unused', '--demo-records'],
+          { CRM_SEED_DEMO_RECORDS: '0' },
+        ),
+      /node packages\/cli\/dist\/index\.js seed/i,
+    );
+
+    await assert.rejects(
+      () =>
+        runWorkspaceBootstrapCli(
+          ['--database-url', 'postgres://unused:unused@127.0.0.1:5432/unused'],
+          { CRM_SEED_DEMO_RECORDS: '1' },
+        ),
+      /node packages\/cli\/dist\/index\.js seed/i,
+    );
   });
 });
 
@@ -249,6 +297,30 @@ describe(
       assert.equal(cliOut2.appliedPack, false);
       assert.equal(cliOut2.alreadyInitialized, true);
       assert.equal(cliOut2.defaultPipelineSlug, 'sales');
+
+      // Requesting demo records fails closed even on an already-initialized workspace
+      await assert.rejects(
+        () => bootstrapWorkspace(appPool, { orgId, includeDemoRecords: true }),
+        /node packages\/cli\/dist\/index\.js seed/i,
+      );
+      assert.throws(
+        () =>
+          execFileSync(
+            process.execPath,
+            [SEED_CLI_PATH, '--database-url', appDbUrl, '--org', cliOrg],
+            {
+              encoding: 'utf8',
+              cwd: path.resolve(path.dirname(SEED_CLI_PATH), '../../..'),
+              env: {
+                PATH: process.env.PATH,
+                HOME: process.env.HOME,
+                CRM_SEED_DEMO_RECORDS: '1',
+              },
+              stdio: 'pipe',
+            },
+          ),
+        /node packages\/cli\/dist\/index\.js seed/i,
+      );
     });
   },
 );

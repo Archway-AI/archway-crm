@@ -8,6 +8,9 @@ import { CrmRepository, type ActorContext } from './repository.js';
 export const DEFAULT_STARTER_PACK_SLUG = 'b2b-core';
 const PACK_SLUG_RE = /^[a-z0-9-]+$/;
 const DEFAULT_PACKS_DIR = fileURLToPath(new URL('../../../packs', import.meta.url));
+const DEMO_RECORDS_UNSUPPORTED_MESSAGE =
+  'packages/db/src/seed.ts bootstraps empty workspace schema and pipeline metadata only and does not seed demo records; use `node packages/cli/dist/index.js seed` (or `./deploy/single-host/up.sh --seed`) to seed demo records.';
+const ALLOWED_CLI_FLAGS = new Set(['database-url', 'org', 'pack']);
 
 export interface BootstrapWorkspaceOptions {
   readonly orgId: string;
@@ -22,7 +25,7 @@ export interface BootstrapWorkspaceResult {
   readonly ok: true;
   readonly orgId: string;
   readonly packSlug: string;
-  readonly includeDemoRecords: boolean;
+  readonly includeDemoRecords: false;
   readonly appliedPack: boolean;
   readonly alreadyInitialized: boolean;
   readonly revision: string | null;
@@ -109,6 +112,9 @@ export async function bootstrapWorkspace(
 ): Promise<BootstrapWorkspaceResult> {
   const packSlug = opts.packSlug?.trim() || DEFAULT_STARTER_PACK_SLUG;
   const includeDemoRecords = resolveIncludeDemoRecords(opts.includeDemoRecords, opts.env);
+  if (includeDemoRecords) {
+    throw new Error(DEMO_RECORDS_UNSUPPORTED_MESSAGE);
+  }
   const existing = await probeWorkspaceInitialization(pool, opts.orgId);
 
   if (existing.active_pipeline_count > 0 || existing.latest_revision !== null) {
@@ -116,7 +122,7 @@ export async function bootstrapWorkspace(
       ok: true,
       orgId: opts.orgId,
       packSlug,
-      includeDemoRecords,
+      includeDemoRecords: false,
       appliedPack: false,
       alreadyInitialized: true,
       revision: existing.latest_revision,
@@ -143,7 +149,7 @@ export async function bootstrapWorkspace(
     ok: true,
     orgId: opts.orgId,
     packSlug,
-    includeDemoRecords,
+    includeDemoRecords: false,
     appliedPack: applied.applied,
     alreadyInitialized: false,
     revision: applied.revision,
@@ -179,6 +185,20 @@ export async function runWorkspaceBootstrapCli(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<number> {
   const flags = parseCliFlags(argv);
+  if ('demo-records' in flags) {
+    throw new Error(DEMO_RECORDS_UNSUPPORTED_MESSAGE);
+  }
+  for (const key of Object.keys(flags)) {
+    if (!ALLOWED_CLI_FLAGS.has(key)) {
+      throw new Error(
+        `Unknown option '--${key}'. Usage: node packages/db/dist/seed.js --database-url <appUrl> [--org <orgId>] [--pack b2b-core]`,
+      );
+    }
+  }
+  if (resolveIncludeDemoRecords(undefined, env)) {
+    throw new Error(DEMO_RECORDS_UNSUPPORTED_MESSAGE);
+  }
+
   const dbUrl = typeof flags['database-url'] === 'string' ? flags['database-url'] : env.DATABASE_URL;
   if (!dbUrl) {
     console.error(
@@ -189,19 +209,12 @@ export async function runWorkspaceBootstrapCli(
 
   const orgId = typeof flags.org === 'string' ? flags.org : (env.ARCHWAY_CRM_ORG_ID ?? 'org_demo');
   const packSlug = typeof flags.pack === 'string' ? flags.pack : DEFAULT_STARTER_PACK_SLUG;
-  const includeDemoRecords =
-    flags['no-demo-records'] === true
-      ? false
-      : flags['demo-records'] === true
-        ? true
-        : undefined;
 
   const pool = createCrmPool(dbUrl);
   try {
     const result = await bootstrapWorkspace(pool, {
       orgId,
       packSlug,
-      includeDemoRecords,
       env,
     });
     console.log(JSON.stringify(result, null, 2));

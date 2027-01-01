@@ -38,11 +38,86 @@ export interface ParsedReplyPayload {
 
 const PERMANENT_REJECT_STATUSES = new Set([400, 401, 403, 422]);
 
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isEmailLocalChar(code: number): boolean {
+  return (
+    isAsciiAlpha(code) ||
+    isAsciiDigit(code) ||
+    code === 46 ||
+    code === 95 ||
+    code === 37 ||
+    code === 43 ||
+    code === 45
+  );
+}
+
+function isEmailDomainChar(code: number): boolean {
+  return isAsciiAlpha(code) || isAsciiDigit(code) || code === 46 || code === 45;
+}
+
+function stripTrailingSlashes(url: string): string {
+  let end = url.length;
+  while (end > 0 && url.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return end === url.length ? url : url.slice(0, end);
+}
+
 export function extractEmailAddresses(headerValue: string | null): string[] {
   if (!headerValue) return [];
   const decoded = decodeRfc2047Header(headerValue);
-  const matches = decoded.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) ?? [];
-  return Array.from(new Set(matches.map((m) => m.toLowerCase())));
+  const found = new Set<string>();
+  const len = decoded.length;
+  let pos = 0;
+  let minLocalBound = 0;
+
+  while (pos < len) {
+    const at = decoded.indexOf('@', pos);
+    if (at < 0) break;
+
+    let left = at;
+    while (left > minLocalBound && isEmailLocalChar(decoded.charCodeAt(left - 1))) {
+      left -= 1;
+    }
+
+    let right = at + 1;
+    while (right < len && isEmailDomainChar(decoded.charCodeAt(right))) {
+      right += 1;
+    }
+
+    if (left < at && right > at + 1) {
+      let domainEnd = -1;
+      for (let d = right - 1; d > at + 1; d--) {
+        if (decoded.charCodeAt(d) !== 46) continue;
+        let tldEnd = d + 1;
+        while (tldEnd < right && isAsciiAlpha(decoded.charCodeAt(tldEnd))) {
+          tldEnd += 1;
+        }
+        if (tldEnd - (d + 1) >= 2) {
+          domainEnd = tldEnd;
+          break;
+        }
+      }
+
+      if (domainEnd > 0) {
+        found.add(decoded.slice(left, domainEnd).toLowerCase());
+        minLocalBound = domainEnd;
+        pos = domainEnd;
+        continue;
+      }
+    }
+
+    pos = right > at ? right : at + 1;
+  }
+
+  return Array.from(found);
 }
 
 export function extractPlainTextFromRawMime(rawEmail: string | Uint8Array): string {
@@ -156,7 +231,7 @@ export async function handleEmailEvent(
 
   const rawBytes = await readStreamBytes(message.raw);
   const rawText = new TextDecoder('utf-8', { fatal: false }).decode(rawBytes);
-  const apiUrl = env.CRM_API_URL.replace(/\/+$/, '');
+  const apiUrl = stripTrailingSlashes(env.CRM_API_URL);
   const endpoint = isReply ? '/v1/mail/inbound/reply' : '/v1/mail/inbound/bcc';
   const payload = isReply
     ? buildInboundReplyPayload({
