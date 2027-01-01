@@ -708,12 +708,26 @@ export function registerV24Routes(
       return c.json({ ok: false, error: { code: 'SLACK_NOT_ENABLED', message: 'Slack integration is not enabled for this org' } }, 403);
     }
     let signingSecret: string;
+    const envSlackSigningSecret = process.env.CRM_SLACK_SIGNING_SECRET?.trim() ?? '';
     if (conn.signing_secret_ref) {
       const resolved = resolveSlackSecretRef(conn.signing_secret_ref);
       if (!resolved) {
         return c.json({ ok: false, error: { code: 'SLACK_SECRET_UNRESOLVED', message: 'Configured Slack signing secret ref could not be resolved' } }, 401);
       }
       signingSecret = resolved;
+    } else if (envSlackSigningSecret) {
+      signingSecret = envSlackSigningSecret;
+    } else if (process.env.NODE_ENV === 'production') {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'SLACK_SIGNING_SECRET_NOT_CONFIGURED',
+            message: 'Configure CRM_SLACK_SIGNING_SECRET or an org signing_secret_ref (env:CRM_SLACK_*) to verify Slack callbacks in production',
+          },
+        },
+        503,
+      );
     } else {
       signingSecret = deriveOrgSlackSigningSecret(deps.slackMasterSigningSecret, orgId);
     }

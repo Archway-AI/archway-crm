@@ -124,7 +124,10 @@ import {
   CrmRevenueRepository,
   CrmStandaloneAuthRepository,
   currentFiscalQuarter,
+  DEFAULT_REST_IDEMPOTENCY_HEARTBEAT_MS,
+  DEFAULT_REST_IDEMPOTENCY_STALE_IN_PROGRESS_MS,
   forecastOutcome,
+  IDEMPOTENCY_UNCACHED_CONTENT_TYPE,
   isLivePostgresPool,
   CrmV17Repository,
   CrmV20Repository,
@@ -614,6 +617,27 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const IDEMPOTENCY_TTL_MS = 15 * 60_000;
   const MAX_IDEMPOTENCY_ENTRIES = 2_000;
   const MAX_IDEMPOTENCY_RESPONSE_BYTES = 512 * 1024;
+  const parseIdempotencyTimingMs = (
+    raw: string | undefined,
+    fallbackMs: number,
+    minMs: number,
+  ): number => {
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed >= minMs ? Math.trunc(parsed) : fallbackMs;
+  };
+  const idempotencyStaleInProgressMs = parseIdempotencyTimingMs(
+    process.env.CRM_IDEMPOTENCY_STALE_IN_PROGRESS_MS,
+    DEFAULT_REST_IDEMPOTENCY_STALE_IN_PROGRESS_MS,
+    1_000,
+  );
+  const idempotencyHeartbeatMs = Math.min(
+    parseIdempotencyTimingMs(
+      process.env.CRM_IDEMPOTENCY_HEARTBEAT_MS,
+      DEFAULT_REST_IDEMPOTENCY_HEARTBEAT_MS,
+      100,
+    ),
+    Math.max(100, Math.floor(idempotencyStaleInProgressMs / 2)),
+  );
   const publicRateLimitRpm = Math.max(
     1,
     cfg.publicRateLimitRpm ?? (Number(process.env.CRM_PUBLIC_IP_RPM) || 120),
@@ -658,6 +682,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (mime.startsWith('text/')) return true;
     return false;
   };
+  const buildCompactUncachedReceiptBody = (status: number): string =>
+    JSON.stringify({
+      ok: status >= 200 && status < 300,
+      idempotency_replayed: true,
+      idempotency_body_omitted: true,
+      status,
+      original_status: status,
+    });
   const buildIdempotentReplayResponse = (
     status: number,
     contentType: string | null,
@@ -665,13 +697,21 @@ export function createCrmApp(cfg: CrmApiConfig) {
     idemKey: string,
   ): Response => {
     const nullBody = isNullBodyStatus(status);
+    const isBodyOmitted = contentType === IDEMPOTENCY_UNCACHED_CONTENT_TYPE;
     const headers: Record<string, string> = {
       'x-idempotent-replayed': 'true',
       'x-idempotency-replayed': 'true',
       'x-idempotency-key': idemKey,
     };
-    if (!nullBody && contentType) {
-      headers['content-type'] = contentType;
+    if (isBodyOmitted) {
+      headers['x-idempotency-body-omitted'] = 'true';
+    }
+    if (!nullBody) {
+      if (isBodyOmitted) {
+        headers['content-type'] = 'application/json; charset=utf-8';
+      } else if (contentType) {
+        headers['content-type'] = contentType;
+      }
     }
     return new Response(nullBody ? null : responseBody, { status, headers });
   };
@@ -694,9 +734,30 @@ export function createCrmApp(cfg: CrmApiConfig) {
         return null;
       }
     }
-    const resText = await res.clone().text().catch(() => null);
-    if (resText === null) return null;
-    if (Buffer.byteLength(resText, 'utf8') > MAX_IDEMPOTENCY_RESPONSE_BYTES) return null;
+    const clone = res.clone();
+    if (!clone.body) {
+      return { contentType: rawContentType, responseBody: '' };
+    }
+    const reader = clone.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_IDEMPOTENCY_RESPONSE_BYTES) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    } catch {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    const resText = Buffer.concat(chunks, totalBytes).toString('utf8');
     if (resText.includes('\u0000')) return null;
     return { contentType: rawContentType, responseBody: resText };
   };
@@ -3490,6 +3551,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           idempotencyKey: idemKey,
           requestDigestSha256: requestDigest,
           ttlMs: IDEMPOTENCY_TTL_MS,
+          staleInProgressMs: idempotencyStaleInProgressMs,
         });
 
         if (claimResult.kind === 'conflict') {
@@ -3529,29 +3591,88 @@ export function createCrmApp(cfg: CrmApiConfig) {
           );
         }
 
+        let activeClaimToken = claimResult.claimToken;
+        let leaseTouchInFlight: Promise<void> | null = null;
+        let settlingLease = false;
+        const leaseHeartbeat = setInterval(() => {
+          if (settlingLease || leaseTouchInFlight) return;
+          leaseTouchInFlight = restIdempotency
+            .touchLease(actor.orgId, {
+              actorScope,
+              idempotencyKey: idemKey,
+              requestDigestSha256: requestDigest,
+              claimToken: activeClaimToken,
+              ttlMs: IDEMPOTENCY_TTL_MS,
+            })
+            .then((refreshedToken) => {
+              if (refreshedToken) {
+                activeClaimToken = refreshedToken;
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              leaseTouchInFlight = null;
+            });
+        }, idempotencyHeartbeatMs);
+        leaseHeartbeat.unref?.();
+
+        const stopLeaseHeartbeat = async (): Promise<void> => {
+          settlingLease = true;
+          clearInterval(leaseHeartbeat);
+          if (leaseTouchInFlight) {
+            await leaseTouchInFlight;
+          }
+        };
+
         let completed = false;
         let shouldRelease = true;
         try {
           await runWithLocalLedgerActor(actor, () => next());
+          await stopLeaseHeartbeat();
           const status = c.res.status;
-          const captured = await captureCacheableIdempotentResponse(c.res);
-          if (captured) {
-            try {
-              completed = await restIdempotency.complete(actor.orgId, {
-                actorScope,
-                idempotencyKey: idemKey,
-                requestDigestSha256: requestDigest,
-                claimToken: claimResult.claimToken,
-                statusCode: status,
-                contentType: captured.contentType,
-                responseBody: captured.responseBody,
-                ttlMs: IDEMPOTENCY_TTL_MS,
-              });
-              shouldRelease = false;
-            } catch {
-              completed = false;
-              shouldRelease = true;
+          if (isCacheableIdempotentStatus(status)) {
+            const isSuccess2xx = status >= 200 && status < 300;
+            const compactBody = buildCompactUncachedReceiptBody(status);
+            const tryCompactComplete = async (): Promise<boolean> => {
+              try {
+                return await restIdempotency.complete(actor.orgId, {
+                  actorScope,
+                  idempotencyKey: idemKey,
+                  requestDigestSha256: requestDigest,
+                  claimToken: activeClaimToken,
+                  statusCode: status,
+                  contentType: IDEMPOTENCY_UNCACHED_CONTENT_TYPE,
+                  responseBody: compactBody,
+                  ttlMs: IDEMPOTENCY_TTL_MS,
+                });
+              } catch {
+                return false;
+              }
+            };
+
+            const captured = await captureCacheableIdempotentResponse(c.res);
+            if (captured) {
+              try {
+                completed = await restIdempotency.complete(actor.orgId, {
+                  actorScope,
+                  idempotencyKey: idemKey,
+                  requestDigestSha256: requestDigest,
+                  claimToken: activeClaimToken,
+                  statusCode: status,
+                  contentType: captured.contentType,
+                  responseBody: captured.responseBody,
+                  ttlMs: IDEMPOTENCY_TTL_MS,
+                });
+                shouldRelease = false;
+              } catch {
+                completed = await tryCompactComplete();
+                shouldRelease = !completed && !isSuccess2xx;
+              }
+            } else {
+              completed = await tryCompactComplete();
+              shouldRelease = !completed && !isSuccess2xx;
             }
+
             if (completed) {
               try {
                 c.header('X-Idempotency-Key', idemKey);
@@ -3561,13 +3682,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
             }
           }
         } finally {
+          await stopLeaseHeartbeat();
           if (shouldRelease) {
             await restIdempotency
               .release(actor.orgId, {
                 actorScope,
                 idempotencyKey: idemKey,
                 requestDigestSha256: requestDigest,
-                claimToken: claimResult.claimToken,
+                claimToken: activeClaimToken,
               })
               .catch(() => {});
           }
@@ -3637,12 +3759,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
       try {
         await runWithLocalLedgerActor(actor, () => next());
         const status = c.res.status;
-        const captured = await captureCacheableIdempotentResponse(c.res);
-        if (captured && idempotencyFallbackCache) {
+        if (isCacheableIdempotentStatus(status) && idempotencyFallbackCache) {
+          const captured = await captureCacheableIdempotentResponse(c.res);
+          const storedContentType = captured ? captured.contentType : IDEMPOTENCY_UNCACHED_CONTENT_TYPE;
+          const storedResponseText = captured
+            ? captured.responseBody
+            : buildCompactUncachedReceiptBody(status);
           settledValue = {
             status,
-            contentType: captured.contentType,
-            responseText: captured.responseBody,
+            contentType: storedContentType,
+            responseText: storedResponseText,
           };
           if (idempotencyFallbackCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
             const oldest = idempotencyFallbackCache.keys().next().value;
@@ -3651,8 +3777,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
           idempotencyFallbackCache.set(cacheKey, {
             bodyHash: requestDigest,
             status,
-            contentType: captured.contentType,
-            responseText: captured.responseBody,
+            contentType: storedContentType,
+            responseText: storedResponseText,
             expiresAt: nowMs + IDEMPOTENCY_TTL_MS,
           });
           try {
