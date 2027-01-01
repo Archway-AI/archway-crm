@@ -627,7 +627,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     ? null
     : new Map<
         string,
-        { bodyHash: string; status: number; contentType: string; responseText: string; expiresAt: number }
+        { bodyHash: string; status: number; contentType: string | null; responseText: string; expiresAt: number }
       >();
   const idempotencyFallbackInFlight = restIdempotency
     ? null
@@ -635,9 +635,70 @@ export function createCrmApp(cfg: CrmApiConfig) {
         string,
         {
           bodyHash: string;
-          promise: Promise<{ status: number; contentType: string; responseText: string } | null>;
+          promise: Promise<{ status: number; contentType: string | null; responseText: string } | null>;
         }
       >();
+  const isNullBodyStatus = (status: number): boolean =>
+    status === 204 || status === 205 || status === 304;
+  const isCacheableIdempotentStatus = (status: number): boolean =>
+    status >= 200 &&
+    status < 500 &&
+    status !== 401 &&
+    status !== 403 &&
+    status !== 408 &&
+    status !== 429;
+  const isCacheableIdempotentContentType = (rawContentType: string | null): boolean => {
+    if (!rawContentType) return true;
+    const mime = rawContentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+    if (!mime) return true;
+    if (mime === 'text/event-stream') return false;
+    if (mime === 'application/json' || mime.endsWith('+json')) return true;
+    if (mime === 'application/xml' || mime.endsWith('+xml')) return true;
+    if (mime.startsWith('text/')) return true;
+    return false;
+  };
+  const buildIdempotentReplayResponse = (
+    status: number,
+    contentType: string | null,
+    responseBody: string,
+    idemKey: string,
+  ): Response => {
+    const nullBody = isNullBodyStatus(status);
+    const headers: Record<string, string> = {
+      'x-idempotent-replayed': 'true',
+      'x-idempotency-replayed': 'true',
+      'x-idempotency-key': idemKey,
+    };
+    if (!nullBody && contentType) {
+      headers['content-type'] = contentType;
+    }
+    return new Response(nullBody ? null : responseBody, { status, headers });
+  };
+  const captureCacheableIdempotentResponse = async (
+    res: Response,
+  ): Promise<{ contentType: string | null; responseBody: string } | null> => {
+    const status = res.status;
+    if (!isCacheableIdempotentStatus(status)) return null;
+    if (isNullBodyStatus(status)) {
+      return { contentType: null, responseBody: '' };
+    }
+    const contentEncoding = res.headers.get('content-encoding')?.trim().toLowerCase();
+    if (contentEncoding && contentEncoding !== 'identity') return null;
+    const rawContentType = res.headers.get('content-type');
+    if (!isCacheableIdempotentContentType(rawContentType)) return null;
+    const contentLengthRaw = res.headers.get('content-length');
+    if (contentLengthRaw !== null) {
+      const contentLength = Number(contentLengthRaw);
+      if (Number.isFinite(contentLength) && contentLength > MAX_IDEMPOTENCY_RESPONSE_BYTES) {
+        return null;
+      }
+    }
+    const resText = await res.clone().text().catch(() => null);
+    if (resText === null) return null;
+    if (Buffer.byteLength(resText, 'utf8') > MAX_IDEMPOTENCY_RESPONSE_BYTES) return null;
+    if (resText.includes('\u0000')) return null;
+    return { contentType: rawContentType, responseBody: resText };
+  };
   const emitter: EventEmitterPort = cfg.events ?? new ConnectionsEventEmitter();
   if (emitter instanceof ConnectionsEventEmitter && shadow?.enabled) {
     emitter.applyShadowConfig(shadow, cfg.shadowFetch);
@@ -3406,14 +3467,20 @@ export function createCrmApp(cfg: CrmApiConfig) {
       Boolean(idemKey && idemKey.length <= 128) &&
       (c.req.method === 'POST' || c.req.method === 'PUT' || c.req.method === 'PATCH' || c.req.method === 'DELETE') &&
       c.req.path !== '/v1/mcp' &&
+      c.req.path !== '/v1/agent/ask/stream' &&
       !c.req.path.endsWith('/query') &&
+      !c.req.path.endsWith('/export.csv') &&
       c.req.path !== '/v1/search/hybrid' &&
       c.req.path !== '/v1/nl-filter' &&
       c.req.path !== '/v1/agents/simulate';
 
     if (isIdempotentWrite && idemKey) {
       const rawBody = await c.req.raw.clone().text().catch(() => '');
-      const requestDigest = computeRestIdempotencyDigest(c.req.method, c.req.path, rawBody);
+      const reqUrl = new URL(c.req.url, 'http://local');
+      const requestDigest = computeRestIdempotencyDigest(c.req.method, c.req.path, rawBody, {
+        searchParams: reqUrl.searchParams,
+        warrantHeader: c.req.header('x-archway-warrant'),
+      });
       const actorScope = buildRestIdempotencyActorScope(actor.actorId, c.req.method, c.req.path);
 
       if (restIdempotency) {
@@ -3422,7 +3489,6 @@ export function createCrmApp(cfg: CrmApiConfig) {
           idempotencyKey: idemKey,
           requestDigestSha256: requestDigest,
           ttlMs: IDEMPOTENCY_TTL_MS,
-          nowMs,
         });
 
         if (claimResult.kind === 'conflict') {
@@ -3454,46 +3520,53 @@ export function createCrmApp(cfg: CrmApiConfig) {
         }
 
         if (claimResult.kind === 'replay') {
-          return new Response(claimResult.responseBody, {
-            status: claimResult.statusCode,
-            headers: {
-              'content-type': claimResult.contentType,
-              'x-idempotent-replayed': 'true',
-              'x-idempotency-replayed': 'true',
-              'x-idempotency-key': idemKey,
-            },
-          });
+          return buildIdempotentReplayResponse(
+            claimResult.statusCode,
+            claimResult.contentType,
+            claimResult.responseBody,
+            idemKey,
+          );
         }
 
         let completed = false;
+        let shouldRelease = true;
         try {
           await runWithLocalLedgerActor(actor, () => next());
           const status = c.res.status;
-          const isCacheable = status >= 200 && status < 500 && status !== 408 && status !== 429;
-          if (isCacheable) {
-            const resText = await c.res.clone().text().catch(() => '');
-            const contentType = c.res.headers.get('content-type') ?? 'application/json; charset=utf-8';
-            if (Buffer.byteLength(resText, 'utf8') <= MAX_IDEMPOTENCY_RESPONSE_BYTES) {
-              await restIdempotency.complete(actor.orgId, {
+          const captured = await captureCacheableIdempotentResponse(c.res);
+          if (captured) {
+            try {
+              completed = await restIdempotency.complete(actor.orgId, {
                 actorScope,
                 idempotencyKey: idemKey,
                 requestDigestSha256: requestDigest,
+                claimToken: claimResult.claimToken,
                 statusCode: status,
-                contentType,
-                responseBody: resText,
+                contentType: captured.contentType,
+                responseBody: captured.responseBody,
                 ttlMs: IDEMPOTENCY_TTL_MS,
               });
-              completed = true;
+              shouldRelease = false;
+            } catch {
+              completed = false;
+              shouldRelease = true;
             }
-            c.header('X-Idempotency-Key', idemKey);
+            if (completed) {
+              try {
+                c.header('X-Idempotency-Key', idemKey);
+              } catch {
+                // Ignore if downstream returned an immutable Response header map
+              }
+            }
           }
         } finally {
-          if (!completed) {
+          if (shouldRelease) {
             await restIdempotency
               .release(actor.orgId, {
                 actorScope,
                 idempotencyKey: idemKey,
                 requestDigestSha256: requestDigest,
+                claimToken: claimResult.claimToken,
               })
               .catch(() => {});
           }
@@ -3517,15 +3590,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
             409,
           );
         }
-        return new Response(existing.responseText, {
-          status: existing.status,
-          headers: {
-            'content-type': existing.contentType,
-            'x-idempotent-replayed': 'true',
-            'x-idempotency-replayed': 'true',
-            'x-idempotency-key': idemKey,
-          },
-        });
+        return buildIdempotentReplayResponse(
+          existing.status,
+          existing.contentType,
+          existing.responseText,
+          idemKey,
+        );
       }
 
       const inflight = idempotencyFallbackInFlight?.get(cacheKey);
@@ -3545,48 +3615,50 @@ export function createCrmApp(cfg: CrmApiConfig) {
         }
         const settled = await inflight.promise;
         if (settled) {
-          return new Response(settled.responseText, {
-            status: settled.status,
-            headers: {
-              'content-type': settled.contentType,
-              'x-idempotent-replayed': 'true',
-              'x-idempotency-replayed': 'true',
-              'x-idempotency-key': idemKey,
-            },
-          });
+          return buildIdempotentReplayResponse(
+            settled.status,
+            settled.contentType,
+            settled.responseText,
+            idemKey,
+          );
         }
       }
 
-      let resolveInFlight!: (val: { status: number; contentType: string; responseText: string } | null) => void;
-      const inFlightPromise = new Promise<{ status: number; contentType: string; responseText: string } | null>(
+      let resolveInFlight!: (val: { status: number; contentType: string | null; responseText: string } | null) => void;
+      const inFlightPromise = new Promise<{ status: number; contentType: string | null; responseText: string } | null>(
         (resolve) => {
           resolveInFlight = resolve;
         },
       );
       idempotencyFallbackInFlight?.set(cacheKey, { bodyHash: requestDigest, promise: inFlightPromise });
 
-      let settledValue: { status: number; contentType: string; responseText: string } | null = null;
+      let settledValue: { status: number; contentType: string | null; responseText: string } | null = null;
       try {
         await runWithLocalLedgerActor(actor, () => next());
         const status = c.res.status;
-        if (status >= 200 && status < 500 && status !== 408 && status !== 429) {
-          const resText = await c.res.clone().text().catch(() => '');
-          const contentType = c.res.headers.get('content-type') ?? 'application/json; charset=utf-8';
-          if (Buffer.byteLength(resText, 'utf8') <= MAX_IDEMPOTENCY_RESPONSE_BYTES && idempotencyFallbackCache) {
-            settledValue = { status, contentType, responseText: resText };
-            if (idempotencyFallbackCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
-              const oldest = idempotencyFallbackCache.keys().next().value;
-              if (oldest !== undefined) idempotencyFallbackCache.delete(oldest);
-            }
-            idempotencyFallbackCache.set(cacheKey, {
-              bodyHash: requestDigest,
-              status,
-              contentType,
-              responseText: resText,
-              expiresAt: nowMs + IDEMPOTENCY_TTL_MS,
-            });
+        const captured = await captureCacheableIdempotentResponse(c.res);
+        if (captured && idempotencyFallbackCache) {
+          settledValue = {
+            status,
+            contentType: captured.contentType,
+            responseText: captured.responseBody,
+          };
+          if (idempotencyFallbackCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
+            const oldest = idempotencyFallbackCache.keys().next().value;
+            if (oldest !== undefined) idempotencyFallbackCache.delete(oldest);
           }
-          c.header('X-Idempotency-Key', idemKey);
+          idempotencyFallbackCache.set(cacheKey, {
+            bodyHash: requestDigest,
+            status,
+            contentType: captured.contentType,
+            responseText: captured.responseBody,
+            expiresAt: nowMs + IDEMPOTENCY_TTL_MS,
+          });
+          try {
+            c.header('X-Idempotency-Key', idemKey);
+          } catch {
+            // Ignore if downstream returned an immutable Response header map
+          }
         }
       } finally {
         idempotencyFallbackInFlight?.delete(cacheKey);

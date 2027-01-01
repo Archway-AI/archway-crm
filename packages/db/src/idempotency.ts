@@ -13,25 +13,36 @@ export interface RestIdempotencyKeyRef {
   requestDigestSha256: string;
 }
 
+export interface OwnedRestIdempotencyRef extends RestIdempotencyKeyRef {
+  claimToken: string;
+}
+
+export interface RestIdempotencyDigestOptions {
+  searchParams?: URLSearchParams | string | null;
+  warrantHeader?: string | null;
+}
+
 export interface ClaimRestIdempotencyInput extends RestIdempotencyKeyRef {
   ttlMs?: number;
   staleInProgressMs?: number;
   nowMs?: number;
 }
 
-export interface CompleteRestIdempotencyInput extends RestIdempotencyKeyRef {
+export interface CompleteRestIdempotencyInput extends OwnedRestIdempotencyRef {
   statusCode: number;
-  contentType: string;
+  contentType: string | null;
   responseBody: string;
   ttlMs?: number;
   nowMs?: number;
 }
 
+export type ReleaseRestIdempotencyInput = OwnedRestIdempotencyRef;
+
 export type ClaimRestIdempotencyResult =
-  | { kind: 'claimed' }
+  | { kind: 'claimed'; claimToken: string }
   | { kind: 'conflict' }
   | { kind: 'in_progress' }
-  | { kind: 'replay'; statusCode: number; contentType: string; responseBody: string };
+  | { kind: 'replay'; statusCode: number; contentType: string | null; responseBody: string };
 
 interface RestIdempotencyRow {
   request_digest_sha256: string;
@@ -39,6 +50,10 @@ interface RestIdempotencyRow {
   status_code: number | null;
   content_type: string | null;
   response_body: string | null;
+}
+
+interface ClaimTokenRow {
+  claim_token: string;
 }
 
 export function isLivePostgresPool(pool: unknown): pool is Pool {
@@ -49,6 +64,26 @@ export function normalizeRestIdempotencyPath(rawPath: string): string {
   const trimmed = rawPath.trim();
   if (!trimmed || trimmed === '/') return '/';
   return trimmed.replace(/\/+$/, '') || '/';
+}
+
+export function canonicalizeRestIdempotencyQuery(
+  searchParams?: URLSearchParams | string | null,
+): string {
+  if (!searchParams) return '';
+  const params =
+    typeof searchParams === 'string'
+      ? new URLSearchParams(searchParams.startsWith('?') ? searchParams.slice(1) : searchParams)
+      : searchParams;
+  const entries = Array.from(params.entries());
+  if (entries.length === 0) return '';
+  entries.sort(([ka, va], [kb, vb]) => {
+    if (ka < kb) return -1;
+    if (ka > kb) return 1;
+    if (va < vb) return -1;
+    if (va > vb) return 1;
+    return 0;
+  });
+  return entries.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
 }
 
 export function buildRestIdempotencyActorScope(actorId: string, method: string, rawPath: string): string {
@@ -62,11 +97,73 @@ export function buildRestIdempotencyActorScope(actorId: string, method: string, 
   return `${actorPrefix}:${normalizedMethod}:sha256:${sha256Hex(rawScope)}`;
 }
 
-export function computeRestIdempotencyDigest(method: string, rawPath: string, rawBody: string): string {
+export function computeRestIdempotencyDigest(
+  method: string,
+  rawPath: string,
+  rawBody: string,
+  options?: RestIdempotencyDigestOptions,
+): string {
   const normalizedMethod = method.trim().toUpperCase();
-  const normalizedPath = normalizeRestIdempotencyPath(rawPath);
-  return sha256Hex(`${normalizedMethod}\n${normalizedPath}\n${rawBody}`);
+  const qIndex = rawPath.indexOf('?');
+  const pathPart = qIndex === -1 ? rawPath : rawPath.slice(0, qIndex);
+  const querySource =
+    options?.searchParams !== undefined
+      ? options.searchParams
+      : qIndex === -1
+        ? null
+        : rawPath.slice(qIndex + 1);
+  const normalizedPath = normalizeRestIdempotencyPath(pathPart);
+  const canonicalQuery = canonicalizeRestIdempotencyQuery(querySource);
+  const normalizedWarrant = options?.warrantHeader?.trim() ?? '';
+  return sha256Hex(
+    JSON.stringify([normalizedMethod, normalizedPath, canonicalQuery, normalizedWarrant, rawBody]),
+  );
 }
+
+const CLAIM_UPSERT_SQL = `
+  WITH ts AS (
+    SELECT COALESCE($7::timestamptz, clock_timestamp()) AS now_ts
+  )
+  INSERT INTO public.crm_rest_idempotency_keys (
+    org_id,
+    actor_scope,
+    idempotency_key,
+    request_digest_sha256,
+    state,
+    created_at,
+    updated_at,
+    expires_at
+  )
+  SELECT
+    $1,
+    $2,
+    $3,
+    $4,
+    'in_progress',
+    ts.now_ts,
+    ts.now_ts,
+    ts.now_ts + ($5::double precision * interval '1 millisecond')
+  FROM ts
+  ON CONFLICT (org_id, actor_scope, idempotency_key) DO UPDATE
+  SET request_digest_sha256 = EXCLUDED.request_digest_sha256,
+      state = 'in_progress',
+      status_code = NULL,
+      content_type = NULL,
+      response_body = NULL,
+      created_at = EXCLUDED.created_at,
+      updated_at = CASE
+        WHEN public.crm_rest_idempotency_keys.updated_at = EXCLUDED.updated_at
+          THEN EXCLUDED.updated_at + interval '1 microsecond'
+        ELSE EXCLUDED.updated_at
+      END,
+      expires_at = EXCLUDED.expires_at
+  WHERE public.crm_rest_idempotency_keys.expires_at <= EXCLUDED.created_at
+     OR (
+       public.crm_rest_idempotency_keys.state = 'in_progress'
+       AND public.crm_rest_idempotency_keys.updated_at <= EXCLUDED.created_at - ($6::double precision * interval '1 millisecond')
+     )
+  RETURNING updated_at::text AS claim_token
+`;
 
 export class CrmRestIdempotencyRepository {
   private claimCounter = 0;
@@ -74,32 +171,26 @@ export class CrmRestIdempotencyRepository {
   constructor(private readonly pool: Pool) {}
 
   async claim(orgId: string, input: ClaimRestIdempotencyInput): Promise<ClaimRestIdempotencyResult> {
-    const nowMs = input.nowMs ?? Date.now();
+    const nowIso = input.nowMs !== undefined ? new Date(input.nowMs).toISOString() : null;
     const ttlMs = Math.max(1_000, input.ttlMs ?? DEFAULT_REST_IDEMPOTENCY_TTL_MS);
     const staleInProgressMs = Math.max(
       1_000,
       input.staleInProgressMs ?? DEFAULT_REST_IDEMPOTENCY_STALE_IN_PROGRESS_MS,
     );
-    const nowIso = new Date(nowMs).toISOString();
-    const expiresAtIso = new Date(nowMs + ttlMs).toISOString();
-    const staleBeforeIso = new Date(nowMs - staleInProgressMs).toISOString();
 
     this.claimCounter += 1;
     const shouldPrune = this.claimCounter % PRUNE_INTERVAL_CLAIMS === 0;
+    const claimParams = [
+      orgId,
+      input.actorScope,
+      input.idempotencyKey,
+      input.requestDigestSha256,
+      ttlMs,
+      staleInProgressMs,
+      nowIso,
+    ];
 
     return withOrgTx(this.pool, orgId, async (client) => {
-      await client.query(
-        `DELETE FROM public.crm_rest_idempotency_keys
-         WHERE org_id = $1
-           AND actor_scope = $2
-           AND idempotency_key = $3
-           AND (
-             expires_at <= $4::timestamptz
-             OR (state = 'in_progress' AND updated_at <= $5::timestamptz)
-           )`,
-        [orgId, input.actorScope, input.idempotencyKey, nowIso, staleBeforeIso],
-      );
-
       if (shouldPrune) {
         await client.query(
           `DELETE FROM public.crm_rest_idempotency_keys
@@ -107,32 +198,16 @@ export class CrmRestIdempotencyRepository {
              SELECT ctid
              FROM public.crm_rest_idempotency_keys
              WHERE org_id = $1
-               AND expires_at <= $2::timestamptz
+               AND expires_at <= COALESCE($2::timestamptz, clock_timestamp())
              LIMIT 100
            )`,
           [orgId, nowIso],
         );
       }
 
-      const insertRes = await client.query(
-        `INSERT INTO public.crm_rest_idempotency_keys (
-           org_id,
-           actor_scope,
-           idempotency_key,
-           request_digest_sha256,
-           state,
-           created_at,
-           updated_at,
-           expires_at
-         )
-         VALUES ($1, $2, $3, $4, 'in_progress', $5::timestamptz, $5::timestamptz, $6::timestamptz)
-         ON CONFLICT (org_id, actor_scope, idempotency_key) DO NOTHING
-         RETURNING created_at`,
-        [orgId, input.actorScope, input.idempotencyKey, input.requestDigestSha256, nowIso, expiresAtIso],
-      );
-
-      if ((insertRes.rowCount ?? 0) === 1) {
-        return { kind: 'claimed' };
+      const insertRes = await client.query<ClaimTokenRow>(CLAIM_UPSERT_SQL, claimParams);
+      if ((insertRes.rowCount ?? 0) === 1 && insertRes.rows[0]?.claim_token) {
+        return { kind: 'claimed', claimToken: insertRes.rows[0].claim_token };
       }
 
       const existingRes = await client.query<RestIdempotencyRow>(
@@ -141,31 +216,16 @@ export class CrmRestIdempotencyRepository {
          WHERE org_id = $1
            AND actor_scope = $2
            AND idempotency_key = $3
-           AND expires_at > $4::timestamptz
+           AND expires_at > COALESCE($4::timestamptz, clock_timestamp())
          LIMIT 1`,
         [orgId, input.actorScope, input.idempotencyKey, nowIso],
       );
 
       let row = existingRes.rows[0];
       if (!row) {
-        const retryInsert = await client.query(
-          `INSERT INTO public.crm_rest_idempotency_keys (
-             org_id,
-             actor_scope,
-             idempotency_key,
-             request_digest_sha256,
-             state,
-             created_at,
-             updated_at,
-             expires_at
-           )
-           VALUES ($1, $2, $3, $4, 'in_progress', $5::timestamptz, $5::timestamptz, $6::timestamptz)
-           ON CONFLICT (org_id, actor_scope, idempotency_key) DO NOTHING
-           RETURNING created_at`,
-          [orgId, input.actorScope, input.idempotencyKey, input.requestDigestSha256, nowIso, expiresAtIso],
-        );
-        if ((retryInsert.rowCount ?? 0) === 1) {
-          return { kind: 'claimed' };
+        const retryInsert = await client.query<ClaimTokenRow>(CLAIM_UPSERT_SQL, claimParams);
+        if ((retryInsert.rowCount ?? 0) === 1 && retryInsert.rows[0]?.claim_token) {
+          return { kind: 'claimed', claimToken: retryInsert.rows[0].claim_token };
         }
         const secondRead = await client.query<RestIdempotencyRow>(
           `SELECT request_digest_sha256, state, status_code, content_type, response_body
@@ -189,7 +249,7 @@ export class CrmRestIdempotencyRepository {
         return {
           kind: 'replay',
           statusCode: row.status_code,
-          contentType: row.content_type ?? 'application/json; charset=utf-8',
+          contentType: row.content_type,
           responseBody: row.response_body ?? '',
         };
       }
@@ -198,10 +258,8 @@ export class CrmRestIdempotencyRepository {
   }
 
   async complete(orgId: string, input: CompleteRestIdempotencyInput): Promise<boolean> {
-    const nowMs = input.nowMs ?? Date.now();
+    const nowIso = input.nowMs !== undefined ? new Date(input.nowMs).toISOString() : null;
     const ttlMs = Math.max(1_000, input.ttlMs ?? DEFAULT_REST_IDEMPOTENCY_TTL_MS);
-    const nowIso = new Date(nowMs).toISOString();
-    const expiresAtIso = new Date(nowMs + ttlMs).toISOString();
     const res = await withOrgWriteQuery(
       this.pool,
       orgId,
@@ -210,13 +268,14 @@ export class CrmRestIdempotencyRepository {
            status_code = $5,
            content_type = $6,
            response_body = $7,
-           updated_at = $8::timestamptz,
-           expires_at = $9::timestamptz
+           updated_at = COALESCE($9::timestamptz, clock_timestamp()),
+           expires_at = COALESCE($9::timestamptz, clock_timestamp()) + ($8::double precision * interval '1 millisecond')
        WHERE org_id = $1
          AND actor_scope = $2
          AND idempotency_key = $3
          AND request_digest_sha256 = $4
-         AND state = 'in_progress'`,
+         AND state = 'in_progress'
+         AND updated_at = $10::timestamptz`,
       [
         orgId,
         input.actorScope,
@@ -225,14 +284,15 @@ export class CrmRestIdempotencyRepository {
         input.statusCode,
         input.contentType,
         input.responseBody,
+        ttlMs,
         nowIso,
-        expiresAtIso,
+        input.claimToken,
       ],
     );
     return (res.rowCount ?? 0) === 1;
   }
 
-  async release(orgId: string, input: RestIdempotencyKeyRef): Promise<boolean> {
+  async release(orgId: string, input: ReleaseRestIdempotencyInput): Promise<boolean> {
     const res = await withOrgWriteQuery(
       this.pool,
       orgId,
@@ -241,14 +301,21 @@ export class CrmRestIdempotencyRepository {
          AND actor_scope = $2
          AND idempotency_key = $3
          AND request_digest_sha256 = $4
-         AND state = 'in_progress'`,
-      [orgId, input.actorScope, input.idempotencyKey, input.requestDigestSha256],
+         AND state = 'in_progress'
+         AND updated_at = $5::timestamptz`,
+      [
+        orgId,
+        input.actorScope,
+        input.idempotencyKey,
+        input.requestDigestSha256,
+        input.claimToken,
+      ],
     );
     return (res.rowCount ?? 0) === 1;
   }
 
   async pruneExpired(orgId: string, opts: { nowMs?: number; limit?: number } = {}): Promise<number> {
-    const nowIso = new Date(opts.nowMs ?? Date.now()).toISOString();
+    const nowIso = opts.nowMs !== undefined ? new Date(opts.nowMs).toISOString() : null;
     const limit = Math.max(1, Math.min(1000, Math.trunc(opts.limit ?? 200)));
     const res = await withOrgWriteQuery(
       this.pool,
@@ -258,7 +325,7 @@ export class CrmRestIdempotencyRepository {
          SELECT ctid
          FROM public.crm_rest_idempotency_keys
          WHERE org_id = $1
-           AND expires_at <= $2::timestamptz
+           AND expires_at <= COALESCE($2::timestamptz, clock_timestamp())
          LIMIT $3
        )`,
       [orgId, nowIso, limit],
