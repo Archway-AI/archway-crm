@@ -2218,7 +2218,12 @@ export class CrmRepository {
                    won_at,
                    CASE WHEN $9::date IS NOT NULL THEN ($9::date::timestamp AT TIME ZONE 'UTC') ELSE NULL END
                  )
-                 ELSE COALESCE($19::timestamptz, won_at, now())
+                 WHEN $22::boolean THEN COALESCE($19::timestamptz, won_at, now())
+                 ELSE COALESCE(
+                   $19::timestamptz,
+                   won_at,
+                   CASE WHEN $21::date IS NOT NULL THEN ($21::date::timestamp AT TIME ZONE 'UTC') ELSE NULL END
+                 )
                END
              ELSE NULL
            END,
@@ -2260,6 +2265,7 @@ export class CrmRepository {
           explicitPatchWonAt,
           isBulkImport,
           explicitPatchCloseDate,
+          statusBecomingWon,
         ],
       );
       const updated = res.rows[0]!;

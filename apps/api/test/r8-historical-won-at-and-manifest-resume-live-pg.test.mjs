@@ -313,9 +313,66 @@ describe('Round 8 P1-1, P1-2, P1-3 live PostgreSQL 18 behavioral verification', 
     });
     assert.equal(liveWon.status, 200, JSON.stringify(liveWon.json));
     assert.ok(liveWon.json.record.won_at, 'Live operational PATCH moving open deal to won must populate won_at = now()');
+
+    // 6. Non-bulk PATCH on an already-won undated historical deal must NEVER fabricate won_at = now()
+    const undatedPatchOrg = `org_r8_patch_${randomBytes(4).toString('hex')}`;
+    await bootstrapOrg(undatedPatchOrg);
+
+    const undatedPatchCsv = [
+      'Record ID,Deal Name,Amount,Deal Stage,Close Date',
+      '11,Annual,35000,Closed Won,',
+    ].join('\n');
+    const importUndatedPatch = await api(undatedPatchOrg, 'POST', '/v1/import/migrate', {
+      source: 'hubspot',
+      deals_csv: undatedPatchCsv,
+      dry_run: false,
+    });
+    assert.equal(importUndatedPatch.status, 201, JSON.stringify(importUndatedPatch.json));
+
+    const deal11Row = await withOrgReadQuery(
+      pool,
+      undatedPatchOrg,
+      `SELECT id, won_at, close_date::text FROM public.crm_deals WHERE custom_fields->'external_refs'->>'hubspot_id' = '11'`,
+    );
+    assert.equal(deal11Row.rows.length, 1);
+    const deal11Id = deal11Row.rows[0].id;
+    assert.equal(deal11Row.rows[0].won_at, null);
+
+    // 6a. Renaming title on already-won undated deal keeps won_at = NULL and currentQuarter closed_won_cents === 0
+    const renamedUndated = await api(undatedPatchOrg, 'PATCH', `/v1/objects/deal/records/${deal11Id}`, {
+      title: 'Annual (Renamed)',
+    });
+    assert.equal(renamedUndated.status, 200, JSON.stringify(renamedUndated.json));
+    assert.equal(renamedUndated.json.record.title, 'Annual (Renamed)');
+    assert.equal(renamedUndated.json.record.won_at, null, 'Non-bulk PATCH renaming undated historical won deal must NOT fabricate won_at = now()');
+
+    const fcNowAfterRename = await api(undatedPatchOrg, 'GET', `/v1/forecast?quarter=${currentQuarter}`);
+    assert.equal(fcNowAfterRename.status, 200);
+    assert.equal(fcNowAfterRename.json.forecast.totals.closed_won_cents, 0);
+    assert.equal(fcNowAfterRename.json.forecast.totals.unattributed_won_cents, 3_500_000);
+
+    // 6b. Setting close_date = '2024-12-31' via non-bulk PATCH cleanly anchors won_at to 2024-12-31T00:00:00.000Z and moves revenue to 2024-Q4
+    const backfilledDate = await api(undatedPatchOrg, 'PATCH', `/v1/objects/deal/records/${deal11Id}`, {
+      close_date: '2024-12-31',
+    });
+    assert.equal(backfilledDate.status, 200, JSON.stringify(backfilledDate.json));
+    assert.equal(
+      new Date(String(backfilledDate.json.record.won_at)).toISOString(),
+      '2024-12-31T00:00:00.000Z',
+    );
+
+    const fc2024Q4AfterBackfill = await api(undatedPatchOrg, 'GET', '/v1/forecast?quarter=2024-Q4');
+    assert.equal(fc2024Q4AfterBackfill.status, 200);
+    assert.equal(fc2024Q4AfterBackfill.json.forecast.totals.closed_won_cents, 3_500_000);
+    assert.equal(fc2024Q4AfterBackfill.json.forecast.totals.unattributed_won_cents, 0);
+
+    const fcNowAfterBackfill = await api(undatedPatchOrg, 'GET', `/v1/forecast?quarter=${currentQuarter}`);
+    assert.equal(fcNowAfterBackfill.status, 200);
+    assert.equal(fcNowAfterBackfill.json.forecast.totals.closed_won_cents, 0);
+    assert.equal(fcNowAfterBackfill.json.forecast.totals.unattributed_won_cents, 0);
   });
 
-  it('P1-2 live PG18: HubSpot internal API property headers import cleanly with JPY minor units and zero custom_fields leaks', async () => {
+  it('P1-2 live PG18: HubSpot internal API property headers persist ALL structured company, contact, and deal fields (including crm_people.phones_json) without dropping or clobbering on update', async () => {
     const orgId = `org_r8_hs_${randomBytes(4).toString('hex')}`;
     await bootstrapOrg(orgId);
 
@@ -351,6 +408,151 @@ describe('Round 8 P1-1, P1-2, P1-3 live PostgreSQL 18 behavioral verification', 
     assert.equal(deal.close_date, '2024-12-31');
     assert.equal(deal.won_at_utc, '2024-12-31T00:00:00Z');
     assert.deepEqual(deal.custom_fields, { external_refs: { hubspot_id: '9001' } });
+
+    // Full HubSpot company 5001, contact 3001, and deal 9002 via live POST /v1/import/migrate
+    const hsCompaniesCsv = [
+      'hs_object_id,name,domain,website,industry,numberofemployees,annualrevenue,city,state,country,hubspot_owner_id',
+      '5001,Acme Japan,acme.jp,https://acme.jp,SaaS,240,8500000,Tokyo,Tokyo,JP,42001',
+    ].join('\n');
+    const hsContactsCsv = [
+      'hs_object_id,firstname,lastname,email,hs_additional_emails,hs_email_optout,jobtitle,phone,mobilephone,company,associatedcompanyid,lifecyclestage,hs_lead_status,hubspot_owner_id',
+      '3001,Mina,Sato,mina@acme.jp,"mina.alt@acme.jp;billing@acme.jp",true,VP Engineering,+81-3-5555-0100,+81-90-5555-0101,Acme Japan,5001,customer,CONNECTED,42001',
+    ].join('\n');
+    const hsFullDealCsv = [
+      'hs_object_id,dealname,dealstage,amount,hs_deal_currency_code,closedate,pipeline,hubspot_owner_id,hs_deal_stage_probability,dealtype,description,associatedcompanyid,associatedcontactid',
+      '9002,Expansion FY25,proposal,12000,EUR,2025-03-15,sales,42001,0.6,existingbusiness,Multi-year seat expansion,5001,3001',
+    ].join('\n');
+
+    const fullRes = await api(orgId, 'POST', '/v1/import/migrate', {
+      source: 'hubspot',
+      companies_csv: hsCompaniesCsv,
+      people_csv: hsContactsCsv,
+      deals_csv: hsFullDealCsv,
+      dry_run: false,
+    });
+    assert.equal(fullRes.status, 201, JSON.stringify(fullRes.json));
+    assert.equal(fullRes.json.imported.companies, 1);
+    assert.equal(fullRes.json.imported.people, 1);
+    assert.equal(fullRes.json.imported.deals, 1);
+
+    const companyRes = await withOrgReadQuery(
+      pool,
+      orgId,
+      `SELECT id, name, domain_norm, industry, external_refs, custom_fields
+       FROM public.crm_companies
+       WHERE external_refs->>'hubspot_id' = '5001'`,
+    );
+    assert.equal(companyRes.rows.length, 1);
+    const company5001 = companyRes.rows[0];
+    assert.equal(company5001.name, 'Acme Japan');
+    assert.equal(company5001.domain_norm, 'acme.jp');
+    assert.equal(company5001.industry, 'SaaS');
+    assert.deepEqual(company5001.external_refs, { hubspot_id: '5001' });
+    assert.equal(company5001.custom_fields.annual_revenue_cents, 850_000_000);
+    assert.equal(company5001.custom_fields.employee_count, 240);
+    assert.equal(company5001.custom_fields.city, 'Tokyo');
+    assert.equal(company5001.custom_fields.state, 'Tokyo');
+    assert.equal(company5001.custom_fields.country, 'JP');
+    assert.equal(company5001.custom_fields.source_owner_id, '42001');
+
+    const personRes = await withOrgReadQuery(
+      pool,
+      orgId,
+      `SELECT id, first_name, last_name, primary_email_norm, emails_json, phones_json, title, company_id, consent_state, custom_fields
+       FROM public.crm_people
+       WHERE custom_fields->'external_refs'->>'hubspot_id' = '3001'`,
+    );
+    assert.equal(personRes.rows.length, 1);
+    const person3001 = personRes.rows[0];
+    assert.equal(person3001.first_name, 'Mina');
+    assert.equal(person3001.last_name, 'Sato');
+    assert.equal(person3001.primary_email_norm, 'mina@acme.jp');
+    assert.deepEqual(person3001.emails_json, ['mina@acme.jp', 'mina.alt@acme.jp', 'billing@acme.jp']);
+    assert.deepEqual(person3001.phones_json, ['+81-3-5555-0100', '+81-90-5555-0101']);
+    assert.equal(person3001.title, 'VP Engineering');
+    assert.equal(person3001.company_id, company5001.id);
+    assert.equal(person3001.consent_state, 'withdrawn');
+    assert.equal(person3001.custom_fields.lifecycle_stage, 'customer');
+    assert.equal(person3001.custom_fields.lead_status, 'CONNECTED');
+    assert.equal(person3001.custom_fields.source_owner_id, '42001');
+
+    const deal9002Res = await withOrgReadQuery(
+      pool,
+      orgId,
+      `SELECT title, stage_slug, status, currency, amount_cents::text, probability_bps, company_id, primary_person_id, custom_fields
+       FROM public.crm_deals
+       WHERE custom_fields->'external_refs'->>'hubspot_id' = '9002'`,
+    );
+    assert.equal(deal9002Res.rows.length, 1);
+    const deal9002 = deal9002Res.rows[0];
+    assert.equal(deal9002.title, 'Expansion FY25');
+    assert.equal(deal9002.stage_slug, 'proposal');
+    assert.equal(deal9002.status, 'open');
+    assert.equal(deal9002.currency, 'EUR');
+    assert.equal(Number(deal9002.amount_cents), 1_200_000);
+    assert.equal(Number(deal9002.probability_bps), 6000);
+    assert.equal(deal9002.company_id, company5001.id);
+    assert.equal(deal9002.primary_person_id, person3001.id);
+    assert.equal(deal9002.custom_fields.deal_type, 'existingbusiness');
+    assert.equal(deal9002.custom_fields.description, 'Multi-year seat expansion');
+    assert.equal(deal9002.custom_fields.source_owner_id, '42001');
+
+    // Partial re-import UPDATE merges phones_json (deduplicated) and custom_fields without clobbering omitted attributes
+    const updateRes = await api(orgId, 'POST', '/v1/import/migrate', {
+      source: 'hubspot',
+      companies_csv: 'hs_object_id,name,industry\n5001,Acme Japan,Enterprise SaaS',
+      people_csv: 'hs_object_id,email,phone,mobilephone\n3001,mina@acme.jp,+81-3-5555-0100,+81-80-5555-0202',
+      deals_csv: 'hs_object_id,dealname,amount,hs_deal_currency_code\n9002,Expansion FY25,15000,EUR',
+      dry_run: false,
+    });
+    assert.equal(updateRes.status, 201, JSON.stringify(updateRes.json));
+    assert.equal(updateRes.json.updated.companies, 1);
+    assert.equal(updateRes.json.updated.people, 1);
+    assert.equal(updateRes.json.updated.deals, 1);
+
+    const companyAfterUpdate = (
+      await withOrgReadQuery(
+        pool,
+        orgId,
+        `SELECT industry, custom_fields FROM public.crm_companies WHERE id = $1::uuid`,
+        [company5001.id],
+      )
+    ).rows[0];
+    assert.equal(companyAfterUpdate.industry, 'Enterprise SaaS');
+    assert.equal(companyAfterUpdate.custom_fields.employee_count, 240);
+    assert.equal(companyAfterUpdate.custom_fields.city, 'Tokyo');
+    assert.equal(companyAfterUpdate.custom_fields.state, 'Tokyo');
+    assert.equal(companyAfterUpdate.custom_fields.country, 'JP');
+    assert.equal(companyAfterUpdate.custom_fields.source_owner_id, '42001');
+
+    const personAfterUpdate = (
+      await withOrgReadQuery(
+        pool,
+        orgId,
+        `SELECT phones_json, custom_fields FROM public.crm_people WHERE id = $1::uuid`,
+        [person3001.id],
+      )
+    ).rows[0];
+    assert.deepEqual(personAfterUpdate.phones_json, [
+      '+81-3-5555-0100',
+      '+81-90-5555-0101',
+      '+81-80-5555-0202',
+    ]);
+    assert.equal(personAfterUpdate.custom_fields.lifecycle_stage, 'customer');
+    assert.equal(personAfterUpdate.custom_fields.lead_status, 'CONNECTED');
+    assert.equal(personAfterUpdate.custom_fields.source_owner_id, '42001');
+
+    const dealAfterUpdate = (
+      await withOrgReadQuery(
+        pool,
+        orgId,
+        `SELECT amount_cents::text, custom_fields FROM public.crm_deals WHERE custom_fields->'external_refs'->>'hubspot_id' = '9002'`,
+      )
+    ).rows[0];
+    assert.equal(Number(dealAfterUpdate.amount_cents), 1_500_000);
+    assert.equal(dealAfterUpdate.custom_fields.deal_type, 'existingbusiness');
+    assert.equal(dealAfterUpdate.custom_fields.description, 'Multi-year seat expansion');
+    assert.equal(dealAfterUpdate.custom_fields.source_owner_id, '42001');
   });
 
   it('P1-3 live PG18: 251-row create-only import interrupted after chunk 0 surfaces via GET /v1/bulk/csv/manifests and resumes with exact 251 rows (zero duplicates)', async () => {

@@ -243,6 +243,7 @@ export function CsvImportWizardDialog({
   const [result, setResult] = useState('');
   const [failures, setFailures] = useState<ImportFailure[]>([]);
   const submitted = useRef(false);
+  const inFlight = useRef(false);
   const preset = isStandardObject && !gtmBatch && selectedSourceDef.usesIncumbentMigrator;
   const droppedEmailColumns = useMemo(
     () => (!preset ? detectDroppedEmailIdentityColumns(parsed, effectiveMapping, objectSlug, { importMode }) : []),
@@ -496,7 +497,9 @@ export function CsvImportWizardDialog({
   };
 
   const handleImport = async (opts?: { resumeManifestId?: string | null; forceNewManifest?: boolean }) => {
-    if (!access.canWrite() || submitted.current || !count || missingCustomUniqueField || !dedupKey) return;
+    const isExplicitRecovery = Boolean(opts?.resumeManifestId || opts?.forceNewManifest);
+    if (!access.canWrite() || inFlight.current || importing || !count || missingCustomUniqueField || !dedupKey) return;
+    if (submitted.current && !isExplicitRecovery) return;
     if (requiresDroppedEmailAck && !droppedEmailColsConfirmed) {
       setErrorMsg('Acknowledge skipped email identity columns before proceeding with import.');
       return;
@@ -508,14 +511,15 @@ export function CsvImportWizardDialog({
         return;
       }
     }
-    submitted.current = true;
-    const failed: ImportFailure[] = [];
     if (objectSlug === 'person' && importMode === 'gtm_router') {
       const batchRows = gtmBatch?.rows ?? [];
       if (batchRows.length === 0) {
         setErrorMsg('Map a work email column and add at least one valid address before routing leads.');
         return;
       }
+      submitted.current = true;
+      inFlight.current = true;
+      const failed: ImportFailure[] = [];
       setImporting(true);
       setErrorMsg(null);
       let routed = 0;
@@ -570,6 +574,7 @@ export function CsvImportWizardDialog({
       } catch {
         setErrorMsg('Routing unconfirmed. Check People before starting another import.');
       } finally {
+        inFlight.current = false;
         setImporting(false);
       }
       return;
@@ -579,24 +584,27 @@ export function CsvImportWizardDialog({
       setErrorMsg(`No valid rows with a mapped "${keyName}" column found to import.`);
       return;
     }
+    if (preset) {
+      if (source === 'generic' || (objectSlug !== 'company' && objectSlug !== 'person' && objectSlug !== 'deal')) {
+        setErrorMsg('Invalid migration preset configuration.');
+        return;
+      }
+      if (!dryRunPlan || !planConfirmed) {
+        setErrorMsg('Review and confirm the server migration dry-run plan before applying.');
+        return;
+      }
+    }
+    submitted.current = true;
+    inFlight.current = true;
+    const failed: ImportFailure[] = [];
     setImporting(true);
     setErrorMsg(null);
     try {
       let res: Response;
       if (preset) {
-        if (source === 'generic' || (objectSlug !== 'company' && objectSlug !== 'person' && objectSlug !== 'deal')) {
-          submitted.current = false;
-          setErrorMsg('Invalid migration preset configuration.');
-          return;
-        }
-        if (!dryRunPlan || !planConfirmed) {
-          submitted.current = false;
-          setErrorMsg('Review and confirm the server migration dry-run plan before applying.');
-          return;
-        }
         const payload = buildMigrationRequestPayload({
-          source,
-          objectSlug,
+          source: source as Exclude<CsvImportSource, 'generic'>,
+          objectSlug: objectSlug as 'company' | 'person' | 'deal',
           csvRaw,
           dryRun: false,
           numberFormat,
@@ -656,8 +664,25 @@ export function CsvImportWizardDialog({
 
       const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
       if (!res.ok || !json?.ok) {
-        if (res.status >= 400 && res.status < 500) submitted.current = false;
-        if (!preset) setManifestRefreshNonce((n) => n + 1);
+        if (res.status >= 400 && res.status < 500) {
+          submitted.current = false;
+          if (!preset) {
+            setLocalPendingOps(
+              removePersistedCsvImportOperation({
+                operationFingerprint,
+                manifestId: resumeManifestId,
+                fileSha256: normalizedFileSha256,
+                objectSlug,
+                uniqueField: dedupKey,
+              }),
+            );
+            setManifestRefreshNonce((n) => n + 1);
+          }
+        } else if (!preset) {
+          setDismissedRecoveryKey(null);
+          setCreateOnlyDuplicateConfirmed(false);
+          setManifestRefreshNonce((n) => n + 1);
+        }
         const apiError = (json?.error as { message?: string } | undefined)?.message;
         setErrorMsg(apiError ?? `Import request failed (${res.status}). Check records before trying again.`);
         return;
@@ -727,9 +752,14 @@ export function CsvImportWizardDialog({
           (rejected ? ` ${rejected} ${rejected === 1 ? 'row needs' : 'rows need'} changes.` : ''), failed);
       }
     } catch {
-      if (!preset) setManifestRefreshNonce((n) => n + 1);
+      if (!preset) {
+        setDismissedRecoveryKey(null);
+        setCreateOnlyDuplicateConfirmed(false);
+        setManifestRefreshNonce((n) => n + 1);
+      }
       setErrorMsg('Import unconfirmed. Resume the interrupted import below or check records before starting another import.');
     } finally {
+      inFlight.current = false;
       setImporting(false);
     }
   };
@@ -826,6 +856,7 @@ export function CsvImportWizardDialog({
                   variant="secondary"
                   disabled={importing || startAnotherBlocked}
                   onClick={() => {
+                    submitted.current = false;
                     setDismissedRecoveryKey(activeIncompleteImport.key);
                     setErrorMsg(null);
                   }}
@@ -926,32 +957,30 @@ export function CsvImportWizardDialog({
                 </div>
               )}
               {preset && (
-                <>
-                  <div className="crm-form-field">
-                    <label htmlFor="csv-number-format" className="crm-form-label">Number format</label>
-                    <SelectField
-                      id="csv-number-format"
-                      aria-label="Number format"
-                      value={numberFormat}
-                      options={NUMBER_FORMAT_OPTIONS}
-                      onValueChange={(val) => setNumberFormat(val as MigrationNumberFormat)}
-                    />
-                    <small>Select US or EU if amounts use 3-digit separators like 1.234 or 1,234.</small>
-                  </div>
-                  {objectSlug === 'deal' && (
-                    <div className="crm-form-field">
-                      <label htmlFor="csv-date-format" className="crm-form-label">Close date format</label>
-                      <SelectField
-                        id="csv-date-format"
-                        aria-label="Close date format"
-                        value={dateFormat}
-                        options={DATE_FORMAT_OPTIONS}
-                        onValueChange={(val) => setDateFormat(val as MigrationDateFormat)}
-                      />
-                      <small>Auto parses ISO and unambiguous dates (e.g. 12/31/2024) and flags ambiguous dates like 04/05/2024.</small>
-                    </div>
-                  )}
-                </>
+                <div className="crm-form-field">
+                  <label htmlFor="csv-number-format" className="crm-form-label">Number format</label>
+                  <SelectField
+                    id="csv-number-format"
+                    aria-label="Number format"
+                    value={numberFormat}
+                    options={NUMBER_FORMAT_OPTIONS}
+                    onValueChange={(val) => setNumberFormat(val as MigrationNumberFormat)}
+                  />
+                  <small>Select US or EU if amounts use 3-digit separators like 1.234 or 1,234.</small>
+                </div>
+              )}
+              {objectSlug === 'deal' && (
+                <div className="crm-form-field">
+                  <label htmlFor="csv-date-format" className="crm-form-label">Close date format</label>
+                  <SelectField
+                    id="csv-date-format"
+                    aria-label="Close date format"
+                    value={dateFormat}
+                    options={DATE_FORMAT_OPTIONS}
+                    onValueChange={(val) => setDateFormat(val as MigrationDateFormat)}
+                  />
+                  <small>Auto parses ISO and unambiguous dates (e.g. 12/31/2024) and flags ambiguous dates like 04/05/2024.</small>
+                </div>
               )}
             </>
           ) : missingCustomUniqueField ? (
@@ -1041,6 +1070,19 @@ export function CsvImportWizardDialog({
                   setStep(2);
                 }}/>
             </div>
+            {objectSlug === 'deal' && (
+              <div className="crm-form-field">
+                <label className="crm-form-label" htmlFor="review-date-format">Close date format</label>
+                <SelectField
+                  id="review-date-format"
+                  aria-label="Close date format"
+                  disabled={importing}
+                  value={dateFormat}
+                  options={DATE_FORMAT_OPTIONS}
+                  onValueChange={(val) => setDateFormat(val as MigrationDateFormat)}
+                />
+              </div>
+            )}
             {gtmBatch && (
               <p>
                 Routing scores, assigns and can schedule follow-up.

@@ -867,6 +867,22 @@ export class CrmPhase4Repository {
           presentCo.has('arr_cents') ||
           (c.arr_cents !== undefined && c.arr_cents !== null) ||
           arrDeferred !== null;
+        const companyCustomFields = mergeObj(c.custom_fields, undefined);
+        if (typeof c.employee_count === 'number' && Number.isFinite(c.employee_count)) {
+          companyCustomFields.employee_count = c.employee_count;
+        }
+        if (typeof c.city === 'string' && c.city.trim()) {
+          companyCustomFields.city = c.city.trim();
+        }
+        if (typeof c.state === 'string' && c.state.trim()) {
+          companyCustomFields.state = c.state.trim();
+        }
+        if (typeof c.country === 'string' && c.country.trim()) {
+          companyCustomFields.country = c.country.trim();
+        }
+        if (typeof c.source_owner_id === 'string' && c.source_owner_id.trim()) {
+          companyCustomFields.source_owner_id = c.source_owner_id.trim();
+        }
         const item: PreparedCompany = {
           name: rawName,
           domain_norm: normDom,
@@ -886,7 +902,7 @@ export class CrmPhase4Repository {
           owner_id: typeof c.owner_id === 'string' && c.owner_id.trim() ? c.owner_id.trim() : null,
           ext_id: extId,
           external_refs: refs,
-          custom_fields: mergeObj(c.custom_fields, undefined),
+          custom_fields: companyCustomFields,
         };
         // Key by authoritative ext_id FIRST so two distinct external IDs sharing a domain never silently collapse
         const dedupeKey = extId
@@ -1852,6 +1868,7 @@ export class CrmPhase4Repository {
         last_name: string | null;
         primary_email_norm: string | null;
         emails_json: string[];
+        phones_json: string[];
         title: string | null;
         explicitCompanyId: string | null;
         fallbackCompanyId: string | null;
@@ -1900,6 +1917,7 @@ export class CrmPhase4Repository {
           last_name: next.last_name ?? prev.last_name,
           primary_email_norm: mergedPrimary,
           emails_json: mergedIdentities.allEmails,
+          phones_json: mergeUniqueIds(prev.phones_json, next.phones_json),
           title: next.title ?? prev.title,
           explicitCompanyId: next.explicitCompanyId ?? prev.explicitCompanyId,
           fallbackCompanyId: next.fallbackCompanyId ?? prev.fallbackCompanyId,
@@ -1954,6 +1972,16 @@ export class CrmPhase4Repository {
         if (identities.secondaryEmails.length > 0) {
           customFields.secondary_emails = identities.secondaryEmails;
         }
+        if (typeof p.lifecycle_stage === 'string' && p.lifecycle_stage.trim()) {
+          customFields.lifecycle_stage = p.lifecycle_stage.trim();
+        }
+        if (typeof p.lead_status === 'string' && p.lead_status.trim()) {
+          customFields.lead_status = p.lead_status.trim();
+        }
+        if (typeof p.source_owner_id === 'string' && p.source_owner_id.trim()) {
+          customFields.source_owner_id = p.source_owner_id.trim();
+        }
+        const phonesJson = mergeUniqueIds([], asStringList(p.phones_json));
         const consentVal: MigrationConsentState | null =
           p.consent_state === 'withdrawn' || p.consent_state === 'granted' || p.consent_state === 'unknown'
             ? p.consent_state
@@ -1963,6 +1991,7 @@ export class CrmPhase4Repository {
           last_name: typeof p.last_name === 'string' && p.last_name.trim() ? p.last_name.trim() : null,
           primary_email_norm: email ?? null,
           emails_json: identities.allEmails,
+          phones_json: phonesJson,
           title: typeof p.title === 'string' && p.title.trim() ? p.title.trim() : null,
           explicitCompanyId,
           fallbackCompanyId,
@@ -2509,6 +2538,18 @@ export class CrmPhase4Repository {
                        COALESCE(p.emails_json, '[]'::jsonb) || COALESCE(u.emails_json, '[]'::jsonb)
                      ) AS t(v)
                    ), '[]'::jsonb),
+                   phones_json = COALESCE((
+                     SELECT jsonb_agg(v ORDER BY first_ord)
+                     FROM (
+                       SELECT v, min(ord) AS first_ord
+                       FROM jsonb_array_elements_text(
+                         (CASE WHEN jsonb_typeof(p.phones_json) = 'array' THEN p.phones_json ELSE '[]'::jsonb END) ||
+                         (CASE WHEN jsonb_typeof(u.phones_json) = 'array' THEN u.phones_json ELSE '[]'::jsonb END)
+                       ) WITH ORDINALITY AS t(v, ord)
+                       WHERE btrim(v) <> ''
+                       GROUP BY v
+                     ) dedup
+                   ), '[]'::jsonb),
                    title = COALESCE(u.title, p.title),
                    company_id = COALESCE(u.company_id, p.company_id),
                    consent_state = CASE
@@ -2527,8 +2568,8 @@ export class CrmPhase4Repository {
                    END,
                    updated_at = now()
                FROM unnest(
-                 $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::jsonb[], $10::jsonb[]
-               ) AS u(id, first_name, last_name, primary_email_norm, title, company_id, consent_state, custom_fields, emails_json)
+                 $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::jsonb[], $10::jsonb[], $11::jsonb[]
+               ) AS u(id, first_name, last_name, primary_email_norm, title, company_id, consent_state, custom_fields, emails_json, phones_json)
                WHERE p.id = u.id
                RETURNING p.id, p.first_name, p.last_name, p.primary_email_norm, p.title, p.company_id, p.consent_state,
                          p.custom_fields->'external_refs'->>$9 AS ext_id`,
@@ -2543,6 +2584,7 @@ export class CrmPhase4Repository {
                 peopleToUpdate.map((x) => JSON.stringify(x.person.custom_fields)),
                 extRefKey,
                 updateEmailsJson,
+                peopleToUpdate.map((x) => JSON.stringify(x.person.phones_json)),
               ],
             );
             const afterById = new Map(res.rows.map((r) => [r.id, r]));
@@ -2634,11 +2676,11 @@ export class CrmPhase4Repository {
               inserted: boolean;
             }>(
               `INSERT INTO public.crm_people
-                (org_id, first_name, last_name, primary_email_norm, emails_json, title, company_id, owner_id, visibility_scope, consent_state, custom_fields)
-               SELECT $1, u.first_name, u.last_name, u.email, u.emails_json, u.title, u.company_id, u.owner_id, 'org', u.consent_state, u.custom_fields
+                (org_id, first_name, last_name, primary_email_norm, emails_json, phones_json, title, company_id, owner_id, visibility_scope, consent_state, custom_fields)
+               SELECT $1, u.first_name, u.last_name, u.email, u.emails_json, u.phones_json, u.title, u.company_id, u.owner_id, 'org', u.consent_state, u.custom_fields
                FROM unnest(
-                 $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::text[], $9::jsonb[], $11::jsonb[]
-               ) AS u(first_name, last_name, email, title, company_id, owner_id, consent_state, custom_fields, emails_json)
+                 $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::text[], $9::jsonb[], $11::jsonb[], $12::jsonb[]
+               ) AS u(first_name, last_name, email, title, company_id, owner_id, consent_state, custom_fields, emails_json, phones_json)
                ON CONFLICT (org_id, primary_email_norm) WHERE primary_email_norm IS NOT NULL AND archived_at IS NULL
                DO UPDATE SET
                  first_name = COALESCE(EXCLUDED.first_name, public.crm_people.first_name),
@@ -2648,6 +2690,18 @@ export class CrmPhase4Repository {
                    FROM jsonb_array_elements_text(
                      COALESCE(public.crm_people.emails_json, '[]'::jsonb) || COALESCE(EXCLUDED.emails_json, '[]'::jsonb)
                    ) AS t(v)
+                 ), '[]'::jsonb),
+                 phones_json = COALESCE((
+                   SELECT jsonb_agg(v ORDER BY first_ord)
+                   FROM (
+                     SELECT v, min(ord) AS first_ord
+                     FROM jsonb_array_elements_text(
+                       (CASE WHEN jsonb_typeof(public.crm_people.phones_json) = 'array' THEN public.crm_people.phones_json ELSE '[]'::jsonb END) ||
+                       (CASE WHEN jsonb_typeof(EXCLUDED.phones_json) = 'array' THEN EXCLUDED.phones_json ELSE '[]'::jsonb END)
+                     ) WITH ORDINALITY AS t(v, ord)
+                     WHERE btrim(v) <> ''
+                     GROUP BY v
+                   ) dedup
                  ), '[]'::jsonb),
                  title = COALESCE(EXCLUDED.title, public.crm_people.title),
                  company_id = COALESCE(EXCLUDED.company_id, public.crm_people.company_id),
@@ -2682,6 +2736,7 @@ export class CrmPhase4Repository {
                 peopleToInsert.map((x) => JSON.stringify(x.person.custom_fields)),
                 extRefKey,
                 insertExtracted.map((ex) => JSON.stringify(ex.allEmails)),
+                peopleToInsert.map((x) => JSON.stringify(x.person.phones_json)),
               ],
             );
             const extractedByPrimary = new Map<string, ReturnType<typeof extractPersonEmailIdentities>>();
@@ -3045,6 +3100,15 @@ export class CrmPhase4Repository {
           const refs = mergeObj(d.external_refs, undefined);
           const extId = typeof refs[extRefKey] === 'string' && refs[extRefKey].trim() ? refs[extRefKey].trim() : null;
           const customFields = withExternalRefsInCustomFields(d.custom_fields, d.external_refs);
+          if (typeof d.deal_type === 'string' && d.deal_type.trim()) {
+            customFields.deal_type = d.deal_type.trim();
+          }
+          if (typeof d.description === 'string' && d.description.trim()) {
+            customFields.description = d.description.trim();
+          }
+          if (typeof d.source_owner_id === 'string' && d.source_owner_id.trim()) {
+            customFields.source_owner_id = d.source_owner_id.trim();
+          }
           const present = mergePresentFields(d.present_fields, undefined);
 
           const rawCurrencyStr = typeof d.currency === 'string' ? d.currency.trim().toUpperCase() : '';
