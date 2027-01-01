@@ -8,6 +8,9 @@ export type MailboxDeliveryStatus = 'provider_accepted' | 'simulated' | 'failed'
 export interface SyncedEmailMessage {
   externalMessageId: string;
   threadId?: string | null;
+  rfcMessageId?: string | null;
+  inReplyTo?: string | null;
+  references?: string[];
   direction: 'inbound' | 'outbound';
   fromEmail: string;
   toEmails: string[];
@@ -19,6 +22,9 @@ export interface SyncedEmailMessage {
 export interface RedactedEmailMessage {
   externalMessageId: string;
   threadId: string | null;
+  rfcMessageId: string | null;
+  inReplyTo: string | null;
+  subjectMetadata: string | null;
   direction: 'inbound' | 'outbound';
   fromEmail: string;
   toEmails: string[];
@@ -45,6 +51,7 @@ export interface RepOutboundResult {
   provider: RepMailboxProvider;
   externalMessageId: string;
   threadId: string | null;
+  rfcMessageId?: string | null;
 }
 
 export interface MailboxSyncResult {
@@ -127,14 +134,21 @@ function encodeRfc2047Subject(subject: string): string {
   return words.map((w) => `=?UTF-8?B?${Buffer.from(w, 'utf8').toString('base64')}?=`).join('\r\n ');
 }
 
+function generateOutboundRfcMessageId(fromEmail: string, idempotencyKey: string, prefix: string): string {
+  const domain = normalizeAddr(fromEmail).split('@')[1] || 'archway-crm.local';
+  const digest = createHash('sha256').update(`${prefix}:${idempotencyKey}`).digest('hex').slice(0, 32);
+  return `<acrm.${prefix}.${digest}@${domain}>`;
+}
+
 function buildRepOutboundMimeMessage(
   input: RepOutboundEmailInput,
   extraHeaders: Array<[string, string]>,
   boundaryPrefix: string,
-): string {
+): { mime: string; messageId: string } {
   const fromEmail = assertSafeHeaderValue(input.fromEmail, 'From').trim();
   const toEmail = assertSafeHeaderValue(input.toEmail, 'To').trim();
   const subject = encodeRfc2047Subject(assertSafeHeaderValue(input.subject, 'Subject'));
+  const messageId = generateOutboundRfcMessageId(fromEmail, input.idempotencyKey, boundaryPrefix);
   const inReplyTo = input.inReplyTo ? assertSafeHeaderValue(input.inReplyTo, 'In-Reply-To').trim() : undefined;
   const rawReferences = (input.references ?? [])
     .map((ref) => assertSafeHeaderValue(ref, 'References').trim())
@@ -147,6 +161,7 @@ function buildRepOutboundMimeMessage(
     `From: ${fromEmail}`,
     `To: ${toEmail}`,
     `Subject: ${subject}`,
+    `Message-ID: ${messageId}`,
     ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`] : []),
     ...(rawReferences.length > 0 ? [`References: ${rawReferences.join(' ')}`] : []),
     'MIME-Version: 1.0',
@@ -158,31 +173,37 @@ function buildRepOutboundMimeMessage(
       .update(`${input.idempotencyKey}:${randomBytes(8).toString('hex')}`)
       .digest('hex')
       .slice(0, 24)}`;
-    return [
-      ...headerLines,
-      `Content-Type: multipart/alternative; boundary="${boundary}"`,
-      '',
-      `--${boundary}`,
-      'Content-Type: text/plain; charset="UTF-8"',
-      'Content-Transfer-Encoding: base64',
-      '',
-      wrapBase64Lines(input.text),
-      `--${boundary}`,
-      'Content-Type: text/html; charset="UTF-8"',
-      'Content-Transfer-Encoding: base64',
-      '',
-      wrapBase64Lines(input.html),
-      `--${boundary}--`,
-      '',
-    ].join('\r\n');
+    return {
+      messageId,
+      mime: [
+        ...headerLines,
+        `Content-Type: multipart/alternative; boundary="${boundary}"`,
+        '',
+        `--${boundary}`,
+        'Content-Type: text/plain; charset="UTF-8"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        wrapBase64Lines(input.text),
+        `--${boundary}`,
+        'Content-Type: text/html; charset="UTF-8"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        wrapBase64Lines(input.html),
+        `--${boundary}--`,
+        '',
+      ].join('\r\n'),
+    };
   }
 
-  return [
-    ...headerLines,
-    'Content-Type: text/plain; charset="UTF-8"',
-    '',
-    input.text.replace(/\r?\n/g, '\r\n'),
-  ].join('\r\n');
+  return {
+    messageId,
+    mime: [
+      ...headerLines,
+      'Content-Type: text/plain; charset="UTF-8"',
+      '',
+      input.text.replace(/\r?\n/g, '\r\n'),
+    ].join('\r\n'),
+  };
 }
 
 function stripHtmlToPlainText(html: string): string {
@@ -260,6 +281,13 @@ export function mailboxReplyContent(
   };
 }
 
+function normalizeRfcHeaderToken(raw: string | null | undefined, maxLen = 512): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\r\n\0]+/g, ' ').trim();
+  if (!cleaned) return null;
+  return cleaned.slice(0, maxLen);
+}
+
 /**
  * Enforces mailbox privacy tier before anything is persisted to crm_activities.
  * Default is `metadata_only`: preserves participant relationship graph without storing content.
@@ -271,11 +299,17 @@ export function applyPrivacyTier(
   const fromEmail = normalizeAddr(msg.fromEmail);
   const toEmails = msg.toEmails.map(normalizeAddr).filter(Boolean);
   const directionLabel = msg.direction === 'inbound' ? `Email from ${fromEmail}` : `Email to ${toEmails[0] ?? 'recipient'}`;
+  const threadId = normalizeRfcHeaderToken(msg.threadId, 320);
+  const rfcMessageId = normalizeRfcHeaderToken(msg.rfcMessageId, 512);
+  const inReplyTo = normalizeRfcHeaderToken(msg.inReplyTo, 512);
 
   if (tier === 'metadata_only') {
     return {
       externalMessageId: msg.externalMessageId,
-      threadId: msg.threadId ?? null,
+      threadId,
+      rfcMessageId,
+      inReplyTo,
+      subjectMetadata: null,
       direction: msg.direction,
       fromEmail,
       toEmails,
@@ -288,10 +322,15 @@ export function applyPrivacyTier(
 
   const content = mailboxReplyContent(msg, tier);
   const cleanSubject = content.subject || '(no subject)';
+  const subjectMetadata =
+    msg.subject.replace(RAW_SECRET_REDACT, '[REDACTED]').replace(/[\r\n\0]+/g, ' ').trim().slice(0, 500) || null;
   if (tier === 'subject_and_metadata') {
     return {
       externalMessageId: msg.externalMessageId,
-      threadId: msg.threadId ?? null,
+      threadId,
+      rfcMessageId,
+      inReplyTo,
+      subjectMetadata,
       direction: msg.direction,
       fromEmail,
       toEmails,
@@ -304,7 +343,10 @@ export function applyPrivacyTier(
 
   return {
     externalMessageId: msg.externalMessageId,
-    threadId: msg.threadId ?? null,
+    threadId,
+    rfcMessageId,
+    inReplyTo,
+    subjectMetadata,
     direction: msg.direction,
     fromEmail,
     toEmails,
@@ -709,6 +751,8 @@ export function assessMailboxSyncHealth(
 interface GmailRawCandidate {
   id?: string;
   threadId?: string;
+  rfcMessageId?: string;
+  inReplyTo?: string;
   labelIds?: string[];
   direction?: 'inbound' | 'outbound';
   from?: string;
@@ -863,7 +907,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
   > {
     const detailUrl = opts.fetchFull
       ? `${this.baseUrl}/users/me/messages/${encodeURIComponent(messageId)}?format=full`
-      : `${this.baseUrl}/users/me/messages/${encodeURIComponent(messageId)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date`;
+      : `${this.baseUrl}/users/me/messages/${encodeURIComponent(messageId)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=In-Reply-To&metadataHeaders=References`;
 
     const fetched = await this.fetchWithTransientRetry(detailUrl, { headers: opts.authHeaders });
     if (!fetched.ok) {
@@ -903,6 +947,8 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
     const fromVal = hdr('From');
     const toVal = hdr('To');
     const subjectVal = hdr('Subject');
+    const rfcMessageId = normalizeRfcHeaderToken(hdr('Message-ID'), 512);
+    const inReplyTo = normalizeRfcHeaderToken(hdr('In-Reply-To'), 512);
     const toEmails = toVal
       .split(',')
       .map((s) => normalizeAddr(s))
@@ -918,6 +964,8 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       message: {
         externalMessageId: detail.id || messageId,
         threadId: detail.threadId ?? opts.fallbackThreadId ?? null,
+        rfcMessageId,
+        inReplyTo,
         direction: isSent ? 'outbound' : 'inbound',
         fromEmail: fromVal ? normalizeAddr(fromVal) : 'unknown@example.com',
         toEmails,
@@ -1237,6 +1285,8 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
           messages.push({
             externalMessageId: id,
             threadId: m.threadId ?? null,
+            rfcMessageId: normalizeRfcHeaderToken(m.rfcMessageId, 512),
+            inReplyTo: normalizeRfcHeaderToken(m.inReplyTo, 512),
             direction: m.direction ?? 'inbound',
             fromEmail: m.from,
             toEmails: m.to ?? [],
@@ -1455,7 +1505,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       throw new MailPolicyError('MISSING_CONNECT_TOKEN', 'Gmail send requires a runtime token resolved from connect_binding_ref');
     }
     const extraHeaders = sanitizeOutboundHeaders(input.headers);
-    const mimeMessage = buildRepOutboundMimeMessage(input, extraHeaders, 'gm');
+    const { mime: mimeMessage, messageId } = buildRepOutboundMimeMessage(input, extraHeaders, 'gm');
     const raw = Buffer.from(mimeMessage, 'utf8').toString('base64url');
 
     const threadId =
@@ -1470,7 +1520,12 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
     });
     if (!res.ok) throw new Error(`Gmail API send failed (${res.status}): ${await res.text()}`);
     const out = (await res.json()) as { id: string; threadId?: string };
-    return { provider: 'gmail', externalMessageId: out.id, threadId: out.threadId ?? threadId ?? null };
+    return {
+      provider: 'gmail',
+      externalMessageId: out.id,
+      threadId: out.threadId ?? threadId ?? null,
+      rfcMessageId: messageId,
+    };
   }
 }
 
@@ -1546,6 +1601,8 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
         value?: Array<{
           id: string;
           conversationId?: string;
+          internetMessageId?: string;
+          internetMessageHeaders?: Array<{ name?: string; value?: string }>;
           subject?: string;
           bodyPreview?: string;
           body?: { contentType?: string; content?: string };
@@ -1568,9 +1625,15 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
               ? stripHtmlToPlainText(m.body.content) || m.bodyPreview || null
               : m.body.content;
         }
+        const m365InReplyTo = normalizeRfcHeaderToken(
+          m.internetMessageHeaders?.find((h) => h.name?.toLowerCase() === 'in-reply-to')?.value,
+          512,
+        );
         messages.push({
           externalMessageId: m.id,
           threadId: m.conversationId ?? null,
+          rfcMessageId: normalizeRfcHeaderToken(m.internetMessageId, 512),
+          inReplyTo: m365InReplyTo,
           direction,
           fromEmail: m.from?.emailAddress?.address ?? 'unknown@example.com',
           toEmails: (m.toRecipients ?? []).map((r) => r.emailAddress?.address ?? '').filter(Boolean),
@@ -1742,7 +1805,7 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     const hasNonXHeaders = extraHeaders.some(([name]) => !name.toLowerCase().startsWith('x-'));
 
     if (hasNonXHeaders || input.inReplyTo || (input.references && input.references.length > 0)) {
-      const mimeMessage = buildRepOutboundMimeMessage(input, extraHeaders, 'm365');
+      const { mime: mimeMessage, messageId } = buildRepOutboundMimeMessage(input, extraHeaders, 'm365');
       const mimeBase64 = Buffer.from(mimeMessage, 'utf8').toString('base64');
       const res = await this.fetchImpl(`${this.baseUrl}/me/sendMail`, {
         method: 'POST',
@@ -1757,6 +1820,7 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
         provider: 'm365',
         externalMessageId: `m365_${input.idempotencyKey}`,
         threadId: safeThreadId,
+        rfcMessageId: messageId,
       };
     }
 

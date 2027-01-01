@@ -9,6 +9,10 @@ DECLARE
     'crm_audit_events',
     'crm_config_revisions'
   ];
+  no_delete_tables text[] := ARRAY[
+    'crm_outbound_mail_intents',
+    'crm_mailbox_daily_sends'
+  ];
   known_tables text[] := ARRAY[
     'crm_object_definitions',
     'crm_field_definitions',
@@ -104,6 +108,8 @@ DECLARE
     'crm_rest_idempotency_keys',
     'crm_buyer_effect_outbox',
     'crm_agent_mutation_budgets',
+    'crm_outbound_mail_intents',
+    'crm_mailbox_daily_sends',
     'crm_audit_events',
     'crm_config_revisions'
   ];
@@ -173,6 +179,8 @@ BEGIN
       EXECUTE format('GRANT SELECT, INSERT (org_id, run_id, step_index, transport), UPDATE (receipt_id, acknowledged_at) ON TABLE public.%I TO %I', table_name, app_role);
     ELSIF table_name = ANY (append_only_tables) THEN
       EXECUTE format('GRANT SELECT, INSERT ON TABLE public.%I TO %I', table_name, app_role);
+    ELSIF table_name = ANY (no_delete_tables) THEN
+      EXECUTE format('GRANT SELECT, INSERT, UPDATE ON TABLE public.%I TO %I', table_name, app_role);
     ELSE
       EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO %I', table_name, app_role);
     END IF;

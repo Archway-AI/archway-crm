@@ -85,7 +85,7 @@ Multi-arch (`linux/amd64`, `linux/arm64`) images publish to `ghcr.io/archway-ai/
 ## X launch thread draft
 
 1. Archway CRM is an open-source, self-hosted Postgres CRM for technical founders and their AI agents. Own your customer data in PostgreSQL, manage prospects, deals, and quotes, and approve consequential agent actions before they run. Apache-2.0, zero `ee/` paywalls, no Redis or Kafka. https://github.com/Archway-AI/archway-crm
-2. Data isolation lives in PostgreSQL 18: 96 tenant-scoped `FORCE ROW LEVEL SECURITY` tables across 33 migrations, least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`), zero runtime DDL for custom objects (`O(1)` `pg_catalog`), and a Rust/WASM query compiler (`crates/crm-kernel`).
+2. Data isolation lives in PostgreSQL 18: 98 tenant-scoped `FORCE ROW LEVEL SECURITY` tables across 34 migrations, least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`), zero runtime DDL for custom objects (`O(1)` `pg_catalog`), and a Rust/WASM query compiler (`crates/crm-kernel`).
 3. AI agents connect over a default-deny 94-tool MCP `2025-06-18` server (`@archwayai/crm-mcp`) with cross-process PostgreSQL hourly mutation budgets. Nine warrant-annotated high-risk tools (quote sends, `closed_won` moves, merges, batch backfills, destructive pipeline edits) pause for a single-use human approval warrant in `/governance?warrant=<actionId>`.
 4. Built for operational trust: multi-tick Gmail `nextPageToken` reconciliation, fail-closed worker sweeps with a 15-minute freshness window, verified calendar availability (`503` on revoked calendars, retry-idempotent event writes), transactional `crm_buyer_effect_outbox`, non-reclaimable `receipt_uncertain` REST idempotency, unified `DeliveryStatus` parity, and 1-click `/governance` **Delivery & Operations Health** recovery.
 5. Clear scope: bring your own Gmail, Microsoft 365 (`docs/MAILBOX-OAUTH-SETUP.md`), IMAP, Resend/SES, Apollo (`ApolloProspectModal`, no bundled contact DB), and Slack App (`docs/SLACK-SETUP.md`). `366/366` live `/v1` OpenAPI 3.1 coverage and 33 live PG18 journeys. Start an empty workspace with `./deploy/single-host/up.sh` (or `--seed` for demo data).
@@ -106,7 +106,7 @@ Multi-arch (`linux/amd64`, `linux/arm64`) images publish to `ghcr.io/archway-ai/
 
 Hey Product Hunt. We built Archway CRM as an open-source, self-hosted Postgres CRM for technical founders and their AI agents. Own your customer data in PostgreSQL, manage prospects, deals, and quotes, and give agents scoped access to your sales pipeline with human approval before consequential actions run.
 
-Run `./deploy/single-host/up.sh` for an empty workspace (or pass `--seed` for a `b2b-core` SaaS demo). One single-host Compose stack starts PostgreSQL 18 (`96` `FORCE RLS` tables), the Hono API with Rust/WASM query compilation, the background worker, the Next.js 16 operator app, and Astro 5 Buyer Deal Rooms, with no Redis, Kafka, or Temporal required.
+Run `./deploy/single-host/up.sh` for an empty workspace (or pass `--seed` for a `b2b-core` SaaS demo). One single-host Compose stack starts PostgreSQL 18 (`98` `FORCE RLS` tables), the Hono API with Rust/WASM query compilation, the background worker, the Next.js 16 operator app, and Astro 5 Buyer Deal Rooms, with no Redis, Kafka, or Temporal required.
 
 What ships in `v2.7.0`:
 
@@ -131,7 +131,7 @@ Upload the five verified images from `docs/assets/` in this order:
 Do not execute these release commands until the operator gives explicit go-ahead:
 
 1. Confirm `main` and PR CI are green across all 7 checks (the 5 `.github/workflows/ci.yml` jobs `rust-and-wasm`, `next-app`, `workspace`, `typescript-and-postgres18`, and `standalone`, plus the 2 Vercel preview and deploy checks), and confirm `pnpm run verify:founder` (33 journeys including real `pg_dump`/restore in Journey 26), `CRM_REQUIRE_BROWSER=1 pnpm run verify:ui:prod` (Next.js operator app + Astro buyer portals), and `pnpm run verify:release` pass.
-2. Complete the operator pre-announcement gates in `docs/OSS-RELEASE-CHECKLIST.md` (single-host restore check on `0001` through `0033` with 33-file digest `2c7b2b2a5ba58c70d9b3b8ecf91d96e94268160becbe7ee56576a80f071ef20a`, plus authorized live Gmail, Microsoft 365, Apollo, Slack, and Resend/SES checks).
+2. Complete the operator pre-announcement gates in `docs/OSS-RELEASE-CHECKLIST.md` (single-host restore check on `0001` through `0034` with 34-file digest `91f2dfe93a707284588fc38c896e90560eea51b70ae2639bd17ad295781ac059`, plus authorized live Gmail, Microsoft 365, Apollo, Slack, and Resend/SES checks).
 3. Confirm `CHANGELOG.md` has an accurate dated release section aligned with all merged PRs.
 4. Cut the annotated release tag:
    ```sh

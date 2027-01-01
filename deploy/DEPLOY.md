@@ -6,7 +6,7 @@ Archway CRM runs as a standalone Apache-2.0 self-hosted stack or inside the Arch
 
 ### Initial installation (empty workspace vs demo workspace)
 
-Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), including `ARCHWAY_CRM_SESSION_SECRET` with `ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL=0`. It starts Postgres 18, runs migrations `0001` through `0033` (96 `FORCE ROW LEVEL SECURITY` tables) as `crm_admin` to provision least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`), and starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`.
+Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), including `ARCHWAY_CRM_SESSION_SECRET` with `ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL=0`. It starts Postgres 18, runs migrations `0001` through `0034` (98 `FORCE ROW LEVEL SECURITY` tables) as `crm_admin` to provision least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`), and starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`.
 
 ```sh
 # Empty production workspace (active 6-stage sales pipeline, zero demo records)
@@ -76,7 +76,7 @@ Optional AI gateway variables in `deploy/.env` include `CRM_AI_PROVIDER`, `CRM_A
 
 ### 1. Database on Neon Postgres 18
 
-Create a Neon Postgres 18 project and run migrations `sql/0001_init.sql` through `sql/0033_agent_mutation_budgets_and_idempotency_uncertain.sql` (96 tenant-isolated `FORCE RLS` tables plus `pg_trgm`, `btree_gist`, `tsvector` GIN indexes, and pure SQL `crm_cosine_similarity`) together with `sql/setup-app-role.sql` to create the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`).
+Create a Neon Postgres 18 project and run migrations `sql/0001_init.sql` through `sql/0034_inbox_threads_outbound_intents_and_daily_caps.sql` (98 tenant-isolated `FORCE RLS` tables plus `pg_trgm`, `btree_gist`, `tsvector` GIN indexes, and pure SQL `crm_cosine_similarity`) together with `sql/setup-app-role.sql` to create the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`).
 
 ```sh
 CRM_APP_PASSWORD=$(openssl rand -hex 24)
@@ -143,7 +143,7 @@ Restore into a fresh, isolated PostgreSQL 18 cluster with the matching CRM schem
    psql -X -qAt -v ON_ERROR_STOP=1 -f deploy/single-host/verify-restore.sql
    ```
 
-3. Require exit code zero and exactly `CRM_RESTORE_READY`. Any error, missing result or `CRM_RESTORE_NOT_READY` means keep traffic and workers stopped. Review the reported privilege categories and rerun the check after correcting the target. The check reads PostgreSQL catalogs for the schema through migration 0033. It cannot verify passwords, row contents or tenant policy semantics.
+3. Require exit code zero and exactly `CRM_RESTORE_READY`. Any error, missing result or `CRM_RESTORE_NOT_READY` means keep traffic and workers stopped. Review the reported privilege categories and rerun the check after correcting the target. The check reads PostgreSQL catalogs for the schema through migration 0034. It cannot verify passwords, row contents or tenant policy semantics.
 4. Check worker discovery before resuming senders. With a fresh app login, row security on and no active organization, compare the results of `crm_discover_active_orgs`, `crm_connections_due_orgs`, and `crm_buyer_effect_due_orgs` against known eligible organizations. Forced row security can silently hide every organization when a restored function has the wrong owner. Each function needs a trusted owner independent of both service roles, with superuser or `BYPASSRLS` status, schema usage and read access to its source tables. Preserve the hardened search path from migration 0020. Never grant bypass to the app. Keep traffic stopped if discovery or permissions are unexpected.
 5. A scheduler column failure requires checking the type and name of `crm_cadence_runs.scheduler_polled_at` and following the upgrade instructions below for earlier approval-only candidates. Verify actual app and backup logins, compare records to a trusted snapshot and test tenant isolation. Reconcile uncertain dispatch claims against external acknowledgements before resuming senders.
 
@@ -171,7 +171,7 @@ SQL
 )
 ```
 
-For the combined release, apply migrations through `0033` from the combined checkout. Require exit code zero, no diff and the 33-file digest `2c7b2b2a5ba58c70d9b3b8ecf91d96e94268160becbe7ee56576a80f071ef20a`. Stop on a missing ledger, an unexpected entry or any mismatch. Investigate the private `0026` candidate as described [below](#cadence-dispatch-upgrades-and-recovery). Never edit checksums to pass this check or run an older migration job against a newer ledger.
+For the combined release, apply migrations through `0034` from the combined checkout. Require exit code zero, no diff and the 34-file digest `91f2dfe93a707284588fc38c896e90560eea51b70ae2639bd17ad295781ac059`. Stop on a missing ledger, an unexpected entry or any mismatch. Investigate the private `0026` candidate as described [below](#cadence-dispatch-upgrades-and-recovery). Never edit checksums to pass this check or run an older migration job against a newer ledger.
 
 ## Pre-flight check before migration 0030
 

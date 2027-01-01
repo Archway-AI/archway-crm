@@ -15,6 +15,7 @@ const {
   isRfc5322MessageId,
   isSimulatedEmailResponse,
   MAILBOX_RECONNECT_HREF,
+  resolveDefaultReplySubject,
   resolveReplyMailboxId,
 } = require('../src/components/InboxWorkspace.tsx');
 
@@ -346,4 +347,44 @@ test('InboxWorkspace SSR excludes capture-only bcc mailboxes, preserves revoked 
   assert.match(mailboxOnlyHtml, /From founder@acme\.example \(Gmail\)/);
   assert.match(mailboxOnlyHtml, /<button type="submit"[^>]*>Send reply<\/button>/);
   assert.doesNotMatch(mailboxOnlyHtml, /<button type="submit"[^>]*disabled[^>]*>Send reply<\/button>/);
+});
+
+test('resolveDefaultReplySubject prefers real email subject over CRM record title and handles metadata_only redaction + EMAIL_DELIVERY_UNCERTAIN', () => {
+  assert.equal(
+    resolveDefaultReplySubject({ latest_subject: 'Annual renewal pricing', record_title: 'Chris Park' }),
+    'Re: Annual renewal pricing',
+  );
+  assert.equal(
+    resolveDefaultReplySubject({ latest_subject: 'Re: Annual renewal pricing', record_title: 'Chris Park' }),
+    'Re: Annual renewal pricing',
+  );
+  assert.equal(
+    resolveDefaultReplySubject({
+      latest_subject: 'Email from chris@example.org: SOC 2 questionnaire',
+      record_title: 'Chris Park',
+    }),
+    'Re: SOC 2 questionnaire',
+  );
+  assert.equal(
+    resolveDefaultReplySubject({
+      latest_subject: 'Email from chris@example.org [subject redacted · metadata_only]',
+      record_title: 'Chris Park',
+    }),
+    'Re: Chris Park',
+  );
+
+  // 409 EMAIL_DELIVERY_UNCERTAIN must be treated as unconfirmed (warning banner, never safe auto-retry)
+  const uncertainOutcome = classifyInboxReplyResponse(
+    409,
+    false,
+    {
+      ok: false,
+      error: {
+        code: 'EMAIL_DELIVERY_UNCERTAIN',
+        message: 'A prior outbound email with this Idempotency-Key has uncertain delivery.',
+      },
+    },
+    'chris@example.org',
+  );
+  assert.equal(uncertainOutcome.kind, 'unconfirmed');
 });

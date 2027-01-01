@@ -839,3 +839,104 @@ test('R2 P0-8: M365 preserves prior completed deltaLink while @odata.nextLink is
   assert.equal(staleByCursor.healthy, false);
   assert.equal(staleByCursor.stale, true);
 });
+
+test('R4 P0-1: Gmail and M365 sync extract rfcMessageId/inReplyTo/threadId and applyPrivacyTier enforces metadata_only subject redaction', async () => {
+  const gmUrls = [];
+  const gm = new GmailWorkspaceAdapter({
+    retryBaseDelayMs: 0,
+    fetch: async (url, init) => {
+      const u = String(url);
+      gmUrls.push(u);
+      if (u.includes('/users/me/profile')) {
+        return new Response(JSON.stringify({ historyId: '900' }), { status: 200 });
+      }
+      if (u.includes('/users/me/messages/send')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        const mime = Buffer.from(body.raw, 'base64url').toString('utf8');
+        assert.match(mime, /^Message-ID:\s*<acrm\.gm\.[0-9a-f]{32}@archway\.io>/m);
+        return new Response(JSON.stringify({ id: 'gm_out_1', threadId: body.threadId ?? 'gm_thr_1' }), { status: 200 });
+      }
+      if (u.includes('/users/me/messages?')) {
+        return new Response(JSON.stringify({ messages: [{ id: 'gm_1', threadId: 'gm_thr_1' }] }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          id: 'gm_1',
+          threadId: 'gm_thr_1',
+          labelIds: ['INBOX'],
+          payload: {
+            headers: [
+              { name: 'From', value: 'chris@example.org' },
+              { name: 'To', value: 'rep@archway.io' },
+              { name: 'Subject', value: 'Confidential Pricing' },
+              { name: 'Message-ID', value: '<gm-rfc-1@example.org>' },
+              { name: 'In-Reply-To', value: '<gm-rfc-0@archway.io>' },
+            ],
+          },
+        }),
+        { status: 200 },
+      );
+    },
+  });
+
+  const gmSynced = await gm.sync({}, { accessToken: 'tok_gm', privacyTier: 'subject_and_metadata' });
+  assert.ok(gmUrls.some((u) => u.includes('metadataHeaders=Message-ID') && u.includes('metadataHeaders=In-Reply-To')));
+  assert.equal(gmSynced.messages.length, 1);
+  assert.equal(gmSynced.messages[0].threadId, 'gm_thr_1');
+  assert.equal(gmSynced.messages[0].rfcMessageId, '<gm-rfc-1@example.org>');
+  assert.equal(gmSynced.messages[0].inReplyTo, '<gm-rfc-0@archway.io>');
+
+  const metaRedacted = applyPrivacyTier(gmSynced.messages[0], 'metadata_only');
+  assert.equal(metaRedacted.subjectMetadata, null);
+  assert.equal(metaRedacted.rfcMessageId, '<gm-rfc-1@example.org>');
+  assert.equal(metaRedacted.inReplyTo, '<gm-rfc-0@archway.io>');
+
+  const subjRedacted = applyPrivacyTier(gmSynced.messages[0], 'subject_and_metadata');
+  assert.equal(subjRedacted.subjectMetadata, 'Confidential Pricing');
+
+  const gmSent = await gm.send(
+    {
+      fromEmail: 'rep@archway.io',
+      toEmail: 'chris@example.org',
+      subject: 'Re: Confidential Pricing',
+      text: 'Attached.',
+      threadId: 'gm_thr_1',
+      inReplyTo: '<gm-rfc-1@example.org>',
+      idempotencyKey: 'gm_send_rfc_1',
+    },
+    { accessToken: 'tok_gm' },
+  );
+  assert.match(gmSent.rfcMessageId ?? '', /^<acrm\.gm\.[0-9a-f]{32}@archway\.io>$/);
+
+  const m365 = new Microsoft365GraphAdapter({
+    fetch: async (url) => {
+      if (String(url).includes('/inbox/')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/delta?i=1',
+            value: [
+              {
+                id: 'm365_in_1',
+                conversationId: 'm365_conv_1',
+                internetMessageId: '<m365-rfc-1@example.org>',
+                internetMessageHeaders: [{ name: 'In-Reply-To', value: '<m365-rfc-0@archway.io>' }],
+                subject: 'M365 Thread Subject',
+                from: { emailAddress: { address: 'chris@example.org' } },
+                toRecipients: [{ emailAddress: { address: 'rep@archway.io' } }],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/delta?s=1', value: [] }), {
+        status: 200,
+      });
+    },
+  });
+  const msSynced = await m365.sync({}, { accessToken: 'tok_ms' });
+  assert.equal(msSynced.messages.length, 1);
+  assert.equal(msSynced.messages[0].threadId, 'm365_conv_1');
+  assert.equal(msSynced.messages[0].rfcMessageId, '<m365-rfc-1@example.org>');
+  assert.equal(msSynced.messages[0].inReplyTo, '<m365-rfc-0@archway.io>');
+});

@@ -221,6 +221,7 @@ const creator = '@creator';
 const app = 'crm_app';
 const ledger = 'public.crm_schema_migrations';
 const appendOnly = ['public.crm_audit_events', 'public.crm_config_revisions'];
+const noDelete = ['public.crm_mailbox_daily_sends', 'public.crm_outbound_mail_intents'];
 
 const tenantTables = [
   'crm_account_memories', 'crm_activities', 'crm_agent_ask_sessions', 'crm_agent_ask_threads',
@@ -233,9 +234,9 @@ const tenantTables = [
   'crm_email_tracking_events', 'crm_enrichment_policies', 'crm_excluded_activities',
   'crm_field_backfill_jobs', 'crm_field_definitions', 'crm_field_index', 'crm_field_unique',
   'crm_formula_fields', 'crm_fx_rates', 'crm_inbox_thread_notes', 'crm_inbox_thread_states',
-  'crm_list_entries', 'crm_lists', 'crm_local_users', 'crm_local_warrants', 'crm_mailbox_sync_events', 'crm_mailboxes',
+  'crm_list_entries', 'crm_lists', 'crm_local_users', 'crm_local_warrants', 'crm_mailbox_daily_sends', 'crm_mailbox_sync_events', 'crm_mailboxes',
   'crm_mcp_connectors', 'crm_meeting_preps', 'crm_notifications', 'crm_oauth_sealed_bindings',
-  'crm_oauth_states', 'crm_object_definitions', 'crm_org_quotas', 'crm_people',
+  'crm_oauth_states', 'crm_object_definitions', 'crm_org_quotas', 'crm_outbound_mail_intents', 'crm_people',
   'crm_pipeline_snapshots', 'crm_pipeline_stages', 'crm_pipelines', 'crm_playbook_rules',
   'crm_playbook_runs', 'crm_portal_tokens', 'crm_price_books', 'crm_products',
   'crm_quote_line_items', 'crm_quote_signers', 'crm_quotes', 'crm_record_layouts',
@@ -316,7 +317,14 @@ function enforce(m) {
     const path = 'tables.' + name;
     const tenant = name !== ledger;
     const immutable = appendOnly.includes(name);
-    const allowed = name === claims ? ['SELECT'] : immutable ? ['INSERT', 'SELECT'] : ['DELETE', 'INSERT', 'SELECT', 'UPDATE'];
+    const keepHistory = noDelete.includes(name);
+    const allowed = name === claims
+      ? ['SELECT']
+      : immutable
+        ? ['INSERT', 'SELECT']
+        : keepHistory
+          ? ['INSERT', 'SELECT', 'UPDATE']
+          : ['DELETE', 'INSERT', 'SELECT', 'UPDATE'];
     requireAccess(path, table, tenant ? allowed : [], creator, rights.tables);
     assert.equal(table.relkind, 'r', path + '.relkind');
     assert.equal(table.relispartition, false, path + '.relispartition');

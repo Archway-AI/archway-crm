@@ -123,6 +123,8 @@ import {
   CrmRestIdempotencyRepository,
   CrmRevenueRepository,
   CrmStandaloneAuthRepository,
+  beginOutboundMailIntent,
+  completeOutboundMailIntent,
   consumeAgentMutationBudget,
   currentFiscalQuarter,
   DEFAULT_REST_IDEMPOTENCY_HEARTBEAT_MS,
@@ -133,6 +135,13 @@ import {
   getAgentMutationBudgetUsage,
   IDEMPOTENCY_UNCACHED_CONTENT_TYPE,
   isLivePostgresPool,
+  markOutboundMailIntentAccepted,
+  markOutboundMailIntentFailed,
+  markOutboundMailIntentUncertain,
+  parseMailboxThreadKey,
+  releaseMailboxDailySendSlot,
+  reserveMailboxDailySendSlot,
+  withOrgReadQuery,
   CrmV17Repository,
   CrmV20Repository,
   CrmV21WorkerRepository,
@@ -1063,6 +1072,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       messages?: Array<{
         external_message_id: string;
         thread_id?: string | null;
+        rfc_message_id?: string | null;
+        in_reply_to?: string | null;
         direction: 'inbound' | 'outbound';
         from_email: string;
         to_emails: string[];
@@ -1082,6 +1093,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     let rawMessages = (opts.messages ?? []).map((m) => ({
       externalMessageId: m.external_message_id,
       threadId: m.thread_id ?? null,
+      rfcMessageId: m.rfc_message_id ?? null,
+      inReplyTo: m.in_reply_to ?? null,
       direction: m.direction,
       fromEmail: m.from_email,
       toEmails: m.to_emails,
@@ -1120,6 +1133,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
           rawMessages = adapterRes.messages.map((m) => ({
             externalMessageId: m.externalMessageId,
             threadId: m.threadId ?? null,
+            rfcMessageId: m.rfcMessageId ?? null,
+            inReplyTo: m.inReplyTo ?? null,
             direction: m.direction,
             fromEmail: m.fromEmail,
             toEmails: m.toEmails,
@@ -1150,6 +1165,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
           rawMessages = adapterRes.messages.map((m) => ({
             externalMessageId: m.externalMessageId,
             threadId: m.threadId ?? null,
+            rfcMessageId: m.rfcMessageId ?? null,
+            inReplyTo: m.inReplyTo ?? null,
             direction: m.direction,
             fromEmail: m.fromEmail,
             toEmails: m.toEmails,
@@ -1203,6 +1220,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
         rawMessages = adapterRes.messages.map((m) => ({
           externalMessageId: m.externalMessageId,
           threadId: m.threadId ?? null,
+          rfcMessageId: m.rfcMessageId ?? null,
+          inReplyTo: m.inReplyTo ?? null,
           direction: m.direction,
           fromEmail: m.fromEmail,
           toEmails: m.toEmails,
@@ -1429,26 +1448,24 @@ export function createCrmApp(cfg: CrmApiConfig) {
       mcpRepo.findDuplicateCandidates(ctx, objectSlug, opts),
     listInboxThreads: async (
       ctx: ActorContext,
-      opts?: { limit?: number; status?: string; assignee?: string },
+      opts?: { limit?: number; cursor?: string | null; status?: string; assignee?: string },
     ) => {
+      const normalizedAssignee =
+        opts?.assignee === 'unassigned'
+          ? '__unassigned__'
+          : opts?.assignee === 'mine'
+            ? ctx.actorId
+            : opts?.assignee;
       const [rawThreads, policy] = await Promise.all([
-        workspace.listInboxThreads(ctx, { limit: opts?.limit }),
+        workspace.listInboxThreads(ctx, {
+          limit: opts?.limit,
+          cursor: opts?.cursor,
+          status: opts?.status,
+          assignee: normalizedAssignee,
+        }),
         resolveActorPolicy(ctx),
       ]);
-      let enriched = filterAndMaskInboxThreads(rawThreads, policy, ctx.actorId, ctx.teamIds ?? []);
-      if (opts?.status && opts.status !== 'all') {
-        enriched = enriched.filter((t) => t.triage_state.status === opts.status);
-      }
-      if (opts?.assignee) {
-        if (opts.assignee === 'unassigned') {
-          enriched = enriched.filter((t) => !t.triage_state.assignee_actor_id);
-        } else if (opts.assignee === 'mine') {
-          enriched = enriched.filter((t) => t.triage_state.assignee_actor_id === ctx.actorId);
-        } else {
-          enriched = enriched.filter((t) => t.triage_state.assignee_actor_id === opts.assignee);
-        }
-      }
-      return enriched;
+      return filterAndMaskInboxThreads(rawThreads, policy, ctx.actorId, ctx.teamIds ?? []);
     },
     listEmailTemplates: async (ctx: ActorContext, category?: string) => {
       const all = await workspace.listEmailTemplates(ctx);
@@ -3017,9 +3034,42 @@ export function createCrmApp(cfg: CrmApiConfig) {
   };
 
   const assertThreadReadable = async (ctx: ActorContext, rawThreadKey: string) => {
-    const parsed = normalizeThreadKey(rawThreadKey);
-    if (!parsed) {
-      throw new CrmDomainError(422, 'INVALID_THREAD_KEY', "threadKey must be formatted as '<object_slug>:<record_uuid>'");
+    const recordParsed = normalizeThreadKey(rawThreadKey);
+    let parsed: { threadKey: string; objectSlug: string; recordId: string };
+    if (recordParsed) {
+      parsed = recordParsed;
+    } else {
+      const mbParsed = parseMailboxThreadKey(rawThreadKey);
+      if (!mbParsed) {
+        throw new CrmDomainError(
+          422,
+          'INVALID_THREAD_KEY',
+          "threadKey must be formatted as '<object_slug>:<record_uuid>' or 'mailbox:<mailbox_uuid>:thread:<provider_thread_id>'",
+        );
+      }
+      const res = await withOrgReadQuery<{
+        object_slug: string | null;
+        record_id: string | null;
+        person_id: string | null;
+        company_id: string | null;
+      }>(
+        cfg.repo.pool,
+        ctx.orgId,
+        `SELECT a.object_slug, a.record_id, e.person_id, e.company_id
+         FROM public.crm_mailbox_sync_events e
+         LEFT JOIN public.crm_activities a ON a.id = e.activity_id
+         WHERE e.mailbox_id = $1::uuid AND e.provider_thread_id = $2
+         ORDER BY e.occurred_at DESC, e.id DESC
+         LIMIT 1`,
+        [mbParsed.mailboxId, mbParsed.providerThreadId],
+      );
+      const row = res.rows[0];
+      const objectSlug = row?.object_slug ?? (row?.person_id ? 'person' : row?.company_id ? 'company' : null);
+      const recordId = row?.record_id ?? row?.person_id ?? row?.company_id ?? null;
+      if (!objectSlug || !recordId) {
+        throw new CrmDomainError(404, 'THREAD_NOT_FOUND', `Inbox thread '${mbParsed.threadKey}' not found`);
+      }
+      parsed = { threadKey: mbParsed.threadKey, objectSlug, recordId };
     }
     const policy = await resolveActorPolicy(ctx);
     assertObjectAccess(policy, parsed.objectSlug, 'read');
@@ -5577,20 +5627,60 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     const tier = String(mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
+    const dailySendCap = Number(mailbox.daily_send_cap ?? 100);
+    const isSimulatedSend =
+      Boolean(shadow?.enabled) ||
+      (provider === 'imap_smtp' &&
+        Boolean(customImapAdapter) &&
+        (customImapAdapter as { simulated?: boolean }).simulated === true) ||
+      ((provider === 'gmail' || provider === 'm365') &&
+        hasCustomOAuthAdapter &&
+        (cfg.mailboxAdapters?.[provider] as { simulated?: boolean } | undefined)?.simulated === true);
+
     const attemptedAt = new Date().toISOString();
-    const pendingClaim = opts.persistPendingClaim
-      ? await phase2.beginOutboundMailboxSend(actor, {
+    let reservedDailySendCount: number | null = null;
+    if (!isSimulatedSend && isLivePostgresPool(cfg.repo.pool)) {
+      const reserved = await reserveMailboxDailySendSlot(
+        { pool: cfg.repo.pool, orgId: actor.orgId },
+        { mailboxId, dailyCap: dailySendCap, now: new Date(attemptedAt) },
+      );
+      if (!reserved.allowed) {
+        throw new MailPolicyError(
+          'DAILY_SEND_CAP_REACHED',
+          `Mailbox daily send cap reached (${reserved.sendCount}/${reserved.dailyCap})`,
+        );
+      }
+      reservedDailySendCount = reserved.sendCount;
+    }
+
+    let pendingClaim: Awaited<ReturnType<CrmPhase2Repository['beginOutboundMailboxSend']>> | null = null;
+    if (opts.persistPendingClaim) {
+      try {
+        pendingClaim = await phase2.beginOutboundMailboxSend(actor, {
           mailboxId,
           idempotencyKey: opts.idempotencyKey,
           toEmail: opts.toEmail,
           provider,
           privacyTier: tier,
           occurredAt: attemptedAt,
-        })
-      : null;
+          threadId: safeThreadId ?? null,
+          inReplyTo: safeInReplyTo ?? null,
+          subjectMetadata: opts.subject,
+        });
+      } catch (claimErr) {
+        if (reservedDailySendCount !== null && isLivePostgresPool(cfg.repo.pool)) {
+          await releaseMailboxDailySendSlot(
+            { pool: cfg.repo.pool, orgId: actor.orgId },
+            { mailboxId, now: new Date(attemptedAt) },
+          ).catch(() => {});
+        }
+        throw claimErr;
+      }
+    }
 
     let externalMessageId: string;
     let resolvedThreadId: string | null = safeThreadId ?? null;
+    let resolvedRfcMessageId: string | null = null;
     let deliveryStatus: MailboxDeliveryStatus;
     let simulatedFlag = false;
 
@@ -5600,6 +5690,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           const sent = await mailboxAdapters[provider]!.send(outboundInput);
           externalMessageId = sent.externalMessageId;
           resolvedThreadId = sent.threadId ?? resolvedThreadId;
+          resolvedRfcMessageId = sent.rfcMessageId ?? null;
         } else {
           const sunk = await dispatchCrmShadowWebhook(
             shadow,
@@ -5630,6 +5721,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           const sent = await mailboxAdapters.imap_smtp.send(outboundInput);
           externalMessageId = sent.externalMessageId;
           resolvedThreadId = sent.threadId ?? resolvedThreadId;
+          resolvedRfcMessageId = sent.rfcMessageId ?? null;
           simulatedFlag = (customImapAdapter as { simulated?: boolean }).simulated === true;
           deliveryStatus = simulatedFlag ? 'simulated' : 'provider_accepted';
         } else {
@@ -5643,12 +5735,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
           );
           externalMessageId = sent.externalMessageId;
           resolvedThreadId = sent.threadId ?? resolvedThreadId;
+          resolvedRfcMessageId = sent.rfcMessageId ?? null;
           deliveryStatus = 'provider_accepted';
         }
       } else {
         const sent = await resolvedOAuthAdapter!.send(outboundInput, { accessToken: resolvedOAuthToken });
         externalMessageId = sent.externalMessageId;
         resolvedThreadId = sent.threadId ?? resolvedThreadId;
+        resolvedRfcMessageId = sent.rfcMessageId ?? null;
         simulatedFlag =
           hasCustomOAuthAdapter &&
           (cfg.mailboxAdapters?.[provider] as { simulated?: boolean } | undefined)?.simulated === true;
@@ -5661,6 +5755,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
           err.code === 'IMAP_CREDENTIALS_UNSEAL_FAILED' ||
           err.code === 'MISSING_CONNECT_TOKEN')
       ) {
+        if (reservedDailySendCount !== null && isLivePostgresPool(cfg.repo.pool)) {
+          await releaseMailboxDailySendSlot(
+            { pool: cfg.repo.pool, orgId: actor.orgId },
+            { mailboxId, now: new Date(attemptedAt) },
+          ).catch(() => {});
+        }
         if (pendingClaim) {
           await phase2
             .cancelPendingOutboundMailboxSend(actor, {
@@ -5729,6 +5829,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       tier,
       externalMessageId,
       threadId: resolvedThreadId,
+      rfcMessageId: resolvedRfcMessageId,
+      dailySentCount: reservedDailySendCount ?? state.dailySentCount + 1,
       pendingClaim,
       classified,
     };
@@ -5760,6 +5862,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       {
         externalMessageId: sent.externalMessageId,
         threadId: sent.threadId,
+        rfcMessageId: sent.rfcMessageId,
+        inReplyTo: parsed.in_reply_to_message_id ?? null,
         direction: 'outbound',
         fromEmail: sent.senderEmail,
         toEmails: [parsed.to_email],
@@ -5818,7 +5922,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       delivery_status: sent.classified.delivery_status,
       simulated: sent.classified.simulated,
       external_message_id: sent.externalMessageId,
-      daily_sent_count: sent.state.dailySentCount + 1,
+      daily_sent_count: sent.dailySentCount,
       daily_send_cap: Number(sent.mailbox.daily_send_cap ?? 100),
     });
   });
@@ -5864,6 +5968,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const redacted = prepareMailboxMessage(
       {
         externalMessageId: parsed.external_message_id,
+        threadId: parsed.thread_id ?? null,
+        rfcMessageId: parsed.rfc_message_id ?? null,
+        inReplyTo: parsed.in_reply_to ?? null,
         direction: isOutbound ? 'outbound' : 'inbound',
         fromEmail: parsed.from_email,
         toEmails: parsed.to_emails,
@@ -10865,80 +10972,229 @@ export function createCrmApp(cfg: CrmApiConfig) {
     // Validate target record exists under FORCE RLS before any external mail send
     await cfg.repo.getRecord(actor, slug, recordId);
 
-    const stableKey =
-      c.req.header('idempotency-key')?.trim() ||
-      `compose_${createHash('sha256')
-        .update(
-          `${actor.orgId}:${recordId}:${parsed.mailbox_id ?? ''}:${parsed.thread_id ?? ''}:${parsed.to_email.toLowerCase()}:${parsed.subject}:${parsed.text}`,
-        )
-        .digest('hex')
-        .slice(0, 32)}`;
+    const headerIdemKey = c.req.header('idempotency-key')?.trim() || '';
+    const requestDigest = createHash('sha256')
+      .update(
+        JSON.stringify({
+          object_slug: slug,
+          record_id: recordId,
+          to_email: parsed.to_email.trim().toLowerCase(),
+          subject: parsed.subject,
+          text: parsed.text,
+          mailbox_id: parsed.mailbox_id ?? null,
+          thread_id: parsed.thread_id ?? null,
+          in_reply_to_message_id: parsed.in_reply_to_message_id ?? null,
+          references: parsed.references ?? null,
+        }),
+      )
+      .digest('hex');
+    const intentKey = headerIdemKey
+      ? headerIdemKey.length <= 240
+        ? `compose:${headerIdemKey}`
+        : `compose:sha256:${createHash('sha256').update(headerIdemKey).digest('hex')}`
+      : `compose_once:${randomUUID()}`;
+    const stableKey = headerIdemKey || `compose_${requestDigest.slice(0, 32)}`;
+    const useDurableIntent = isLivePostgresPool(cfg.repo.pool);
 
-    let transportProvider: string;
-    let providerMessageId: string;
-    let senderEmail: string;
+    let transportProvider = '';
+    let providerMessageId = '';
+    let senderEmail = '';
     let mailboxId: string | null = parsed.mailbox_id ?? null;
     let resolvedThreadId: string | null = parsed.thread_id?.trim() || null;
+    let resolvedRfcMessageId: string | null = null;
     let replyTo: string | null = null;
-    let classified: ClassifiedMailDelivery;
+    let classified!: ClassifiedMailDelivery;
     let mailboxSendMeta: { personId: string | null; privacyTier: string } | null = null;
+    let skipTransport = false;
 
-    if (parsed.mailbox_id) {
-      const sent = await executeMailboxSendForActor(actor, parsed.mailbox_id, {
-        toEmail: parsed.to_email,
-        subject: parsed.subject,
-        text: parsed.text,
-        threadId: parsed.thread_id,
-        inReplyTo: parsed.in_reply_to_message_id,
-        references: parsed.references,
-        idempotencyKey: stableKey,
-        explicitAccessToken: c.req.header('x-connect-access-token') ?? undefined,
-      });
-      transportProvider = sent.provider;
-      providerMessageId = sent.externalMessageId;
-      senderEmail = sent.senderEmail;
-      resolvedThreadId = sent.threadId;
-      classified = sent.classified;
-      mailboxSendMeta = {
-        personId: sent.state.personId,
-        privacyTier: String(sent.mailbox.privacy_tier ?? 'metadata_only'),
-      };
-    } else {
-      // Fail closed if recipient has withdrawn consent in this org
-      const resolved = await wave6.resolveContactAndOpenDealByEmail(actor, parsed.to_email);
-      if (resolved.person && String(resolved.person.consent_state) === 'withdrawn') {
-        throw new MailPolicyError(
-          'CONSENT_WITHDRAWN',
-          `Cannot send email to ${parsed.to_email}: recipient withdrew consent`,
+    if (useDurableIntent) {
+      const intentRes = await beginOutboundMailIntent(
+        { pool: cfg.repo.pool, orgId: actor.orgId },
+        {
+          intentKey,
+          requestDigest,
+          recipientEmail: parsed.to_email,
+          mailboxId: parsed.mailbox_id ?? null,
+        },
+      );
+      if (intentRes.kind === 'conflict') {
+        throw new CrmDomainError(
+          409,
+          'IDEMPOTENCY_KEY_REUSED',
+          'Idempotency-Key was already used with a different compose-email payload.',
+          { intent_key: intentKey },
         );
       }
+      if (intentRes.kind === 'delivery_uncertain') {
+        throw new CrmDomainError(
+          409,
+          'EMAIL_DELIVERY_UNCERTAIN',
+          'A prior outbound email with this Idempotency-Key is still in flight or has an uncertain delivery status. Reconcile sent mail before retrying with a fresh key.',
+          {
+            intent_key: intentKey,
+            state: intentRes.intent.state,
+            provider_message_id: intentRes.intent.provider_message_id,
+            reconciliation_required: true,
+          },
+        );
+      }
+      if (intentRes.kind === 'completed' && intentRes.intent.response_json) {
+        return c.json(intentRes.intent.response_json, 201);
+      }
+      if (intentRes.kind === 'resume_after_accept') {
+        skipTransport = true;
+        const meta = (intentRes.intent.response_json ?? {}) as Record<string, unknown>;
+        transportProvider =
+          intentRes.intent.transport_provider ??
+          (typeof meta.transport_provider === 'string' ? meta.transport_provider : mailTransport.provider);
+        providerMessageId =
+          intentRes.intent.provider_message_id ??
+          (typeof meta.provider_message_id === 'string' ? meta.provider_message_id : '');
+        senderEmail = typeof meta.sender_email === 'string' ? meta.sender_email : cfg.mailFrom;
+        mailboxId = intentRes.intent.mailbox_id ?? (typeof meta.mailbox_id === 'string' ? meta.mailbox_id : mailboxId);
+        resolvedThreadId = typeof meta.thread_id === 'string' ? meta.thread_id : resolvedThreadId;
+        resolvedRfcMessageId = typeof meta.rfc_message_id === 'string' ? meta.rfc_message_id : null;
+        replyTo = typeof meta.reply_to === 'string' ? meta.reply_to : null;
+        classified = classifyMailDeliveryResult({
+          provider: transportProvider,
+          messageId: providerMessageId,
+          simulated: intentRes.intent.simulated,
+          delivery_status:
+            typeof meta.delivery_status === 'string'
+              ? (meta.delivery_status as MailboxDeliveryStatus)
+              : undefined,
+        });
+        if (mailboxId) {
+          mailboxSendMeta = {
+            personId: typeof meta.person_id === 'string' ? meta.person_id : null,
+            privacyTier: typeof meta.privacy_tier === 'string' ? meta.privacy_tier : 'metadata_only',
+          };
+        }
+      }
+    }
 
-      replyTo = buildSignedRecordReplyTo(
-        actor.orgId,
-        slug,
-        recordId,
-        cfg.replyToDomain,
-        cfg.replySigningSecret,
-      );
-      const sent = await mailTransport.send({
-        to: [parsed.to_email],
-        from: cfg.mailFrom,
-        replyTo,
-        subject: parsed.subject,
-        text: parsed.text,
-        category: 'quote_proposal',
-        idempotencyKey: stableKey,
-        orgId: actor.orgId,
-        tags: { org_id: actor.orgId, object_slug: slug, record_id: recordId },
-      });
-      transportProvider = sent.provider;
-      providerMessageId = sent.messageId;
-      senderEmail = cfg.mailFrom;
-      classified = classifyMailDeliveryResult({
-        provider: sent.provider,
-        messageId: sent.messageId,
-        shadow: shadow?.enabled,
-      });
+    if (!skipTransport) {
+      try {
+        if (parsed.mailbox_id) {
+          const sent = await executeMailboxSendForActor(actor, parsed.mailbox_id, {
+            toEmail: parsed.to_email,
+            subject: parsed.subject,
+            text: parsed.text,
+            threadId: parsed.thread_id,
+            inReplyTo: parsed.in_reply_to_message_id,
+            references: parsed.references,
+            idempotencyKey: stableKey,
+            explicitAccessToken: c.req.header('x-connect-access-token') ?? undefined,
+          });
+          transportProvider = sent.provider;
+          providerMessageId = sent.externalMessageId;
+          senderEmail = sent.senderEmail;
+          resolvedThreadId = sent.threadId;
+          resolvedRfcMessageId = sent.rfcMessageId;
+          classified = sent.classified;
+          mailboxSendMeta = {
+            personId: sent.state.personId,
+            privacyTier: String(sent.mailbox.privacy_tier ?? 'metadata_only'),
+          };
+        } else {
+          // Fail closed if recipient has withdrawn consent in this org
+          const resolved = await wave6.resolveContactAndOpenDealByEmail(actor, parsed.to_email);
+          if (resolved.person && String(resolved.person.consent_state) === 'withdrawn') {
+            throw new MailPolicyError(
+              'CONSENT_WITHDRAWN',
+              `Cannot send email to ${parsed.to_email}: recipient withdrew consent`,
+            );
+          }
+
+          replyTo = buildSignedRecordReplyTo(
+            actor.orgId,
+            slug,
+            recordId,
+            cfg.replyToDomain,
+            cfg.replySigningSecret,
+          );
+          const sent = await mailTransport.send({
+            to: [parsed.to_email],
+            from: cfg.mailFrom,
+            replyTo,
+            subject: parsed.subject,
+            text: parsed.text,
+            category: 'quote_proposal',
+            idempotencyKey: stableKey,
+            orgId: actor.orgId,
+            tags: { org_id: actor.orgId, object_slug: slug, record_id: recordId },
+          });
+          transportProvider = sent.provider;
+          providerMessageId = sent.messageId;
+          senderEmail = cfg.mailFrom;
+          classified = classifyMailDeliveryResult({
+            provider: sent.provider,
+            messageId: sent.messageId,
+            shadow: shadow?.enabled,
+          });
+        }
+      } catch (transportErr) {
+        if (useDurableIntent) {
+          const errCode =
+            transportErr instanceof CrmDomainError || transportErr instanceof MailPolicyError
+              ? transportErr.code
+              : null;
+          const isUncertain =
+            errCode === 'MAILBOX_DELIVERY_UNCONFIRMED' || errCode === 'MAILBOX_SEND_DELIVERY_UNCERTAIN';
+          const errMsg = transportErr instanceof Error ? transportErr.message : String(transportErr);
+          if (isUncertain) {
+            await markOutboundMailIntentUncertain(
+              { pool: cfg.repo.pool, orgId: actor.orgId },
+              { intentKey, error: errMsg, transportProvider: transportProvider || null },
+            ).catch(() => {});
+          } else {
+            await markOutboundMailIntentFailed(
+              { pool: cfg.repo.pool, orgId: actor.orgId },
+              { intentKey, error: errMsg, transportProvider: transportProvider || null },
+            ).catch(() => {});
+          }
+        }
+        throw transportErr;
+      }
+
+      if (useDurableIntent) {
+        try {
+          await markOutboundMailIntentAccepted(
+            { pool: cfg.repo.pool, orgId: actor.orgId },
+            {
+              intentKey,
+              transportProvider,
+              providerMessageId,
+              simulated: classified.simulated,
+              mailboxId,
+              acceptedMetadata: {
+                transport_provider: transportProvider,
+                provider_message_id: providerMessageId,
+                sender_email: senderEmail,
+                mailbox_id: mailboxId,
+                thread_id: resolvedThreadId,
+                rfc_message_id: resolvedRfcMessageId,
+                reply_to: replyTo,
+                delivery_status: classified.delivery_status,
+                event_name: classified.event_name,
+                person_id: mailboxSendMeta?.personId ?? null,
+                privacy_tier: mailboxSendMeta?.privacyTier ?? null,
+              },
+            },
+          );
+        } catch (acceptErr) {
+          await markOutboundMailIntentUncertain(
+            { pool: cfg.repo.pool, orgId: actor.orgId },
+            {
+              intentKey,
+              error: acceptErr instanceof Error ? acceptErr.message : String(acceptErr),
+              transportProvider,
+              providerMessageId,
+            },
+          ).catch(() => {});
+          throw acceptErr;
+        }
+      }
     }
 
     const summary = classified.simulated
@@ -10968,6 +11224,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
         companyId: slug === 'company' ? recordId : null,
         activityId: typeof activity.id === 'string' ? activity.id : null,
         privacyTier: mailboxSendMeta.privacyTier,
+        threadId: resolvedThreadId,
+        rfcMessageId: resolvedRfcMessageId,
+        inReplyTo: parsed.in_reply_to_message_id ?? null,
+        subjectMetadata: parsed.subject,
       });
     }
 
@@ -10988,6 +11248,31 @@ export function createCrmApp(cfg: CrmApiConfig) {
       delivery_metadata: deliveryMetadata,
     };
 
+    const responseBody = {
+      ok: true,
+      provider: transportProvider,
+      transport_provider: transportProvider,
+      sender_email: senderEmail,
+      mailbox_id: mailboxId,
+      thread_id: resolvedThreadId,
+      providerMessageId,
+      simulated: classified.simulated,
+      delivery_status: classified.delivery_status,
+      replyTo,
+      activity: activityResponse,
+    };
+
+    if (useDurableIntent) {
+      await completeOutboundMailIntent(
+        { pool: cfg.repo.pool, orgId: actor.orgId },
+        {
+          intentKey,
+          activityId: typeof activity.id === 'string' ? activity.id : null,
+          responseJson: responseBody,
+        },
+      );
+    }
+
     await events.emit(actor.orgId, classified.event_name, {
       object_slug: slug,
       record_id: recordId,
@@ -11004,22 +11289,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       occurred_at: new Date().toISOString(),
     });
 
-    return c.json(
-      {
-        ok: true,
-        provider: transportProvider,
-        transport_provider: transportProvider,
-        sender_email: senderEmail,
-        mailbox_id: mailboxId,
-        thread_id: resolvedThreadId,
-        providerMessageId,
-        simulated: classified.simulated,
-        delivery_status: classified.delivery_status,
-        replyTo,
-        activity: activityResponse,
-      },
-      201,
-    );
+    return c.json(responseBody, 201);
   });
 
   app.get('/v1/memory', async (c) => {
@@ -11110,10 +11380,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/inbox/threads', async (c) => {
     const actor = c.get('actor');
     const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 50;
+    const cursor = c.req.query('cursor') || undefined;
     const status = c.req.query('status') || undefined;
     const assignee = c.req.query('assignee') || undefined;
-    const threads = await mcpRuntime.listInboxThreads(actor, { limit, status, assignee });
-    return c.json({ ok: true, threads });
+    const normalizedAssignee =
+      assignee === 'unassigned' ? '__unassigned__' : assignee === 'mine' ? actor.actorId : assignee;
+    const [page, policy] = await Promise.all([
+      workspace.listInboxThreadsPage(actor, { limit, cursor, status, assignee: normalizedAssignee }),
+      resolveActorPolicy(actor),
+    ]);
+    const threads = filterAndMaskInboxThreads(page.threads, policy, actor.actorId, actor.teamIds ?? []);
+    return c.json({ ok: true, threads, next_cursor: page.next_cursor });
   });
 
   app.patch('/v1/inbox/threads/:threadKey/state', async (c) => {

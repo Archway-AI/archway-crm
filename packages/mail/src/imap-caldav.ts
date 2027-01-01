@@ -1220,6 +1220,7 @@ export class ImapSmtpMailboxAdapter implements RepMailboxAdapter {
     return {
       externalMessageId: m.messageId ?? `imap:${uidValidity ?? '0'}:${m.uid}`,
       threadId: m.references[0] ?? m.inReplyTo ?? m.messageId ?? null,
+      rfcMessageId: m.messageId,
       direction: this.selfAddresses.has(fromEmail) ? 'outbound' : 'inbound',
       fromEmail,
       toEmails: m.to,
@@ -1256,6 +1257,7 @@ export class ImapSmtpMailboxAdapter implements RepMailboxAdapter {
       provider: 'imap_smtp',
       externalMessageId: out.messageId.replace(/^<|>$/g, ''),
       threadId: input.threadId?.trim() || (input.inReplyTo ? input.inReplyTo.replace(/^<|>$/g, '') : null),
+      rfcMessageId: out.messageId,
     };
   }
 }

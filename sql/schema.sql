@@ -1587,6 +1587,28 @@ ALTER TABLE ONLY public.crm_local_warrants FORCE ROW LEVEL SECURITY;
 COMMENT ON TABLE public.crm_local_warrants IS 'Single-use target-bound Action Ledger warrants and pending approvals persisted locally for standalone self-hosting.';
 
 --
+-- Name: crm_mailbox_daily_sends; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_mailbox_daily_sends (
+    org_id text NOT NULL,
+    mailbox_id uuid NOT NULL,
+    send_date_utc date NOT NULL,
+    send_count integer DEFAULT 0 NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_mailbox_daily_sends_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_mailbox_daily_sends_send_count_check CHECK ((send_count >= 0))
+);
+
+ALTER TABLE ONLY public.crm_mailbox_daily_sends FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_mailbox_daily_sends; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_mailbox_daily_sends IS 'Atomic per-organization, per-mailbox UTC daily outbound send cap reservation counters shared across concurrent API and worker processes.';
+
+--
 -- Name: crm_mailbox_sync_events; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1603,9 +1625,17 @@ CREATE TABLE public.crm_mailbox_sync_events (
     privacy_tier text NOT NULL,
     occurred_at timestamp with time zone DEFAULT now() NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    provider_thread_id text,
+    rfc_message_id text,
+    in_reply_to text,
+    subject_metadata text,
     CONSTRAINT crm_mailbox_sync_events_direction_check CHECK ((direction = ANY (ARRAY['inbound'::text, 'outbound'::text]))),
+    CONSTRAINT crm_mailbox_sync_events_in_reply_to_len_check CHECK (((in_reply_to IS NULL) OR (length(in_reply_to) <= 512))),
     CONSTRAINT crm_mailbox_sync_events_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
-    CONSTRAINT crm_mailbox_sync_events_privacy_tier_check CHECK ((privacy_tier = ANY (ARRAY['metadata_only'::text, 'subject_and_metadata'::text, 'full_content'::text])))
+    CONSTRAINT crm_mailbox_sync_events_privacy_tier_check CHECK ((privacy_tier = ANY (ARRAY['metadata_only'::text, 'subject_and_metadata'::text, 'full_content'::text]))),
+    CONSTRAINT crm_mailbox_sync_events_provider_thread_id_len_check CHECK (((provider_thread_id IS NULL) OR (length(provider_thread_id) <= 320))),
+    CONSTRAINT crm_mailbox_sync_events_rfc_message_id_len_check CHECK (((rfc_message_id IS NULL) OR (length(rfc_message_id) <= 512))),
+    CONSTRAINT crm_mailbox_sync_events_subject_metadata_len_check CHECK (((subject_metadata IS NULL) OR (length(subject_metadata) <= 500)))
 );
 
 ALTER TABLE ONLY public.crm_mailbox_sync_events FORCE ROW LEVEL SECURITY;
@@ -1876,6 +1906,43 @@ ALTER TABLE ONLY public.crm_org_quotas FORCE ROW LEVEL SECURITY;
 --
 
 COMMENT ON TABLE public.crm_org_quotas IS 'Per-organization record, mailbox, bulk-job, and API rate-limit quotas.';
+
+--
+-- Name: crm_outbound_mail_intents; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_outbound_mail_intents (
+    org_id text NOT NULL,
+    intent_key text NOT NULL,
+    request_digest text NOT NULL,
+    state text DEFAULT 'prepared'::text NOT NULL,
+    transport_provider text,
+    mailbox_id uuid,
+    recipient_email text NOT NULL,
+    provider_message_id text,
+    activity_id uuid,
+    simulated boolean DEFAULT false NOT NULL,
+    response_json jsonb,
+    last_error text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_outbound_mail_intents_intent_key_check CHECK (((length(btrim(intent_key)) >= 1) AND (length(btrim(intent_key)) <= 256))),
+    CONSTRAINT crm_outbound_mail_intents_last_error_check CHECK (((last_error IS NULL) OR (length(last_error) <= 2000))),
+    CONSTRAINT crm_outbound_mail_intents_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_outbound_mail_intents_provider_message_id_check CHECK (((provider_message_id IS NULL) OR (length(provider_message_id) <= 512))),
+    CONSTRAINT crm_outbound_mail_intents_recipient_email_check CHECK (((length(btrim(recipient_email)) >= 1) AND (length(btrim(recipient_email)) <= 320))),
+    CONSTRAINT crm_outbound_mail_intents_request_digest_check CHECK ((request_digest ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT crm_outbound_mail_intents_state_check CHECK ((state = ANY (ARRAY['prepared'::text, 'dispatching'::text, 'provider_accepted'::text, 'completed'::text, 'delivery_uncertain'::text, 'failed'::text]))),
+    CONSTRAINT crm_outbound_mail_intents_transport_provider_check CHECK (((transport_provider IS NULL) OR (length(transport_provider) <= 64)))
+);
+
+ALTER TABLE ONLY public.crm_outbound_mail_intents FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_outbound_mail_intents; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_outbound_mail_intents IS 'Durable outbound email intent state machine preventing duplicate provider sends across post-acceptance local write failures and client retries.';
 
 --
 -- Name: crm_people; Type: TABLE; Schema: public; Owner: -
@@ -3697,6 +3764,13 @@ ALTER TABLE ONLY public.crm_local_warrants
     ADD CONSTRAINT crm_local_warrants_pkey PRIMARY KEY (id);
 
 --
+-- Name: crm_mailbox_daily_sends crm_mailbox_daily_sends_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_mailbox_daily_sends
+    ADD CONSTRAINT crm_mailbox_daily_sends_pkey PRIMARY KEY (org_id, mailbox_id, send_date_utc);
+
+--
 -- Name: crm_mailbox_sync_events crm_mailbox_sync_events_org_id_mailbox_id_external_message__key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -3821,6 +3895,13 @@ ALTER TABLE ONLY public.crm_object_definitions
 
 ALTER TABLE ONLY public.crm_org_quotas
     ADD CONSTRAINT crm_org_quotas_pkey PRIMARY KEY (org_id);
+
+--
+-- Name: crm_outbound_mail_intents crm_outbound_mail_intents_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_outbound_mail_intents
+    ADD CONSTRAINT crm_outbound_mail_intents_pkey PRIMARY KEY (org_id, intent_key);
 
 --
 -- Name: crm_people crm_people_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
@@ -4748,6 +4829,24 @@ CREATE INDEX crm_local_warrants_org_warrant_sha256_idx ON public.crm_local_warra
 CREATE INDEX crm_mailbox_sync_daily_idx ON public.crm_mailbox_sync_events USING btree (org_id, mailbox_id, direction, occurred_at DESC);
 
 --
+-- Name: crm_mailbox_sync_events_activity_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_mailbox_sync_events_activity_idx ON public.crm_mailbox_sync_events USING btree (org_id, activity_id, occurred_at DESC, id DESC) WHERE (activity_id IS NOT NULL);
+
+--
+-- Name: crm_mailbox_sync_events_rfc_msg_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_mailbox_sync_events_rfc_msg_idx ON public.crm_mailbox_sync_events USING btree (org_id, mailbox_id, rfc_message_id) WHERE (rfc_message_id IS NOT NULL);
+
+--
+-- Name: crm_mailbox_sync_events_thread_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_mailbox_sync_events_thread_idx ON public.crm_mailbox_sync_events USING btree (org_id, mailbox_id, provider_thread_id, occurred_at DESC) WHERE (provider_thread_id IS NOT NULL);
+
+--
 -- Name: crm_meeting_preps_booking_uidx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4776,6 +4875,12 @@ CREATE INDEX crm_oauth_sealed_bindings_org_status_idx ON public.crm_oauth_sealed
 --
 
 CREATE INDEX crm_oauth_states_expires_idx ON public.crm_oauth_states USING btree (org_id, expires_at DESC);
+
+--
+-- Name: crm_outbound_mail_intents_state_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_outbound_mail_intents_state_idx ON public.crm_outbound_mail_intents USING btree (org_id, state, updated_at DESC);
 
 --
 -- Name: crm_people_fts_idx; Type: INDEX; Schema: public; Owner: -
@@ -5479,6 +5584,12 @@ ALTER TABLE public.crm_local_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.crm_local_warrants ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: crm_mailbox_daily_sends; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_mailbox_daily_sends ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: crm_mailbox_sync_events; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -5531,6 +5642,12 @@ ALTER TABLE public.crm_object_definitions ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.crm_org_quotas ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: crm_outbound_mail_intents; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_outbound_mail_intents ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: crm_people; Type: ROW SECURITY; Schema: public; Owner: -
@@ -6055,6 +6172,12 @@ CREATE POLICY tenant_isolation ON public.crm_local_users USING ((org_id = ( SELE
 CREATE POLICY tenant_isolation ON public.crm_local_warrants USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
+-- Name: crm_mailbox_daily_sends tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_mailbox_daily_sends USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
 -- Name: crm_mailbox_sync_events tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
@@ -6107,6 +6230,12 @@ CREATE POLICY tenant_isolation ON public.crm_object_definitions USING ((org_id =
 --
 
 CREATE POLICY tenant_isolation ON public.crm_org_quotas USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_outbound_mail_intents tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_outbound_mail_intents USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_people tenant_isolation; Type: POLICY; Schema: public; Owner: -

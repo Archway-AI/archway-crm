@@ -49,9 +49,20 @@ export interface IngestedInbound {
   withdrawal?: Awaited<ReturnType<typeof withdrawConsent>>;
 }
 
+function trimNullableText(value: string | null | undefined, maxLen: number): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.replace(/[\r\n\0]+/g, ' ').trim();
+  if (!cleaned) return null;
+  return cleaned.slice(0, maxLen);
+}
+
 export interface RedactedSyncMessageInput {
   explicitOptOut?: boolean;
   externalMessageId: string;
+  threadId?: string | null;
+  rfcMessageId?: string | null;
+  inReplyTo?: string | null;
+  subjectMetadata?: string | null;
   direction: 'inbound' | 'outbound';
   fromEmail: string;
   toEmails: string[];
@@ -76,9 +87,20 @@ export class CrmPhase2Repository {
       this.pool,
       ctx.orgId,
       `SELECT m.*,
-              (SELECT COUNT(*)::int FROM public.crm_mailbox_sync_events e
-               WHERE e.org_id = m.org_id AND e.mailbox_id = m.id
-                 AND e.direction = 'outbound' AND e.occurred_at >= date_trunc('day', now())) AS sent_today
+              GREATEST(
+                COALESCE((
+                  SELECT d.send_count
+                  FROM public.crm_mailbox_daily_sends d
+                  WHERE d.org_id = m.org_id
+                    AND d.mailbox_id = m.id
+                    AND d.send_date_utc = (now() AT TIME ZONE 'UTC')::date
+                  LIMIT 1
+                ), 0),
+                (SELECT COUNT(*)::int FROM public.crm_mailbox_sync_events e
+                 WHERE e.org_id = m.org_id AND e.mailbox_id = m.id
+                   AND e.direction = 'outbound'
+                   AND e.occurred_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+              )::int AS sent_today
        FROM public.crm_mailboxes m
        ORDER BY m.created_at DESC`,
     );
@@ -90,9 +112,20 @@ export class CrmPhase2Repository {
       this.pool,
       ctx.orgId,
       `SELECT m.*,
-              (SELECT COUNT(*)::int FROM public.crm_mailbox_sync_events e
-               WHERE e.org_id = m.org_id AND e.mailbox_id = m.id
-                 AND e.direction = 'outbound' AND e.occurred_at >= date_trunc('day', now())) AS sent_today
+              GREATEST(
+                COALESCE((
+                  SELECT d.send_count
+                  FROM public.crm_mailbox_daily_sends d
+                  WHERE d.org_id = m.org_id
+                    AND d.mailbox_id = m.id
+                    AND d.send_date_utc = (now() AT TIME ZONE 'UTC')::date
+                  LIMIT 1
+                ), 0),
+                (SELECT COUNT(*)::int FROM public.crm_mailbox_sync_events e
+                 WHERE e.org_id = m.org_id AND e.mailbox_id = m.id
+                   AND e.direction = 'outbound'
+                   AND e.occurred_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+              )::int AS sent_today
        FROM public.crm_mailboxes m
        WHERE m.id = $1`,
       [mailboxId],
@@ -168,7 +201,16 @@ export class CrmPhase2Repository {
       const mailboxEmail = String(mailbox.email_address).toLowerCase();
 
       // Normalize valid messages & deduplicate within the incoming batch first
-      const prepared: Array<RedactedSyncMessageInput & { counterparty: string; domain: string | null }> = [];
+      const prepared: Array<
+        RedactedSyncMessageInput & {
+          counterparty: string;
+          domain: string | null;
+          providerThreadId: string | null;
+          rfcMessageIdNorm: string | null;
+          inReplyToNorm: string | null;
+          subjectMetadataNorm: string | null;
+        }
+      > = [];
       const seenBatchIds = new Set<string>();
       let deduplicatedCount = 0;
 
@@ -183,7 +225,16 @@ export class CrmPhase2Repository {
           continue;
         }
         seenBatchIds.add(m.externalMessageId);
-        prepared.push({ ...m, counterparty, domain: counterparty.split('@')[1] ?? null });
+        prepared.push({
+          ...m,
+          counterparty,
+          domain: counterparty.split('@')[1] ?? null,
+          providerThreadId: trimNullableText(m.threadId, 320),
+          rfcMessageIdNorm: trimNullableText(m.rfcMessageId, 512),
+          inReplyToNorm: trimNullableText(m.inReplyTo, 512),
+          subjectMetadataNorm:
+            m.visibilityLevel === 'metadata_only' ? null : trimNullableText(m.subjectMetadata, 500),
+        });
       }
 
       if (prepared.length === 0) {
@@ -196,13 +247,26 @@ export class CrmPhase2Repository {
         return { syncedCount: 0, deduplicatedCount, updatedPeopleIds: [], inbound };
       }
 
-      // 1 single query: check already-synced external_message_ids AND match people/companies in bulk
+      // 1 single query: check already-synced external_message_ids, outbound rfc_message_id matches,
+      // AND match people/companies in bulk
       const extIds = prepared.map((m) => m.externalMessageId);
       const uniqueEmails = [...new Set(prepared.map((m) => m.counterparty))];
       const uniqueDomains = [...new Set(prepared.map((m) => m.domain).filter((d): d is string => Boolean(d)))];
+      const uniqueOutboundRfcIds = [
+        ...new Set(
+          prepared
+            .filter((m) => m.direction === 'outbound' && Boolean(m.rfcMessageIdNorm))
+            .map((m) => m.rfcMessageIdNorm!),
+        ),
+      ];
 
       const lookupRes = await client.query<{
         existing_ext_ids: string[];
+        existing_by_rfc: Array<{
+          id: string;
+          external_message_id: string;
+          rfc_message_id: string;
+        }>;
         people: Array<{ id: string; primary_email_norm: string; company_id: string | null }>;
         companies: Array<{ id: string; domain_norm: string }>;
       }>(
@@ -213,6 +277,19 @@ export class CrmPhase2Repository {
               WHERE mailbox_id = $1 AND external_message_id = ANY($2::text[])),
              ARRAY[]::text[]
            ) AS existing_ext_ids,
+           COALESCE(
+             (SELECT jsonb_agg(jsonb_build_object(
+                'id', id,
+                'external_message_id', external_message_id,
+                'rfc_message_id', rfc_message_id
+              ))
+              FROM public.crm_mailbox_sync_events
+              WHERE mailbox_id = $1
+                AND direction = 'outbound'
+                AND rfc_message_id IS NOT NULL
+                AND rfc_message_id = ANY($5::text[])),
+             '[]'::jsonb
+           ) AS existing_by_rfc,
            COALESCE(
              (SELECT jsonb_agg(jsonb_build_object('id', id, 'primary_email_norm', primary_email_norm, 'company_id', company_id))
               FROM public.crm_people
@@ -225,11 +302,20 @@ export class CrmPhase2Repository {
               WHERE archived_at IS NULL AND domain_norm = ANY($4::text[])),
              '[]'::jsonb
            ) AS companies`,
-        [mailboxId, extIds, uniqueEmails, uniqueDomains],
+        [mailboxId, extIds, uniqueEmails, uniqueDomains, uniqueOutboundRfcIds],
       );
 
       const lookup = lookupRes.rows[0]!;
       const existingExtSet = new Set(lookup.existing_ext_ids ?? []);
+      const existingByRfc = new Map<string, { id: string; external_message_id: string }>();
+      for (const row of lookup.existing_by_rfc ?? []) {
+        if (row.rfc_message_id && !existingByRfc.has(row.rfc_message_id)) {
+          existingByRfc.set(row.rfc_message_id, {
+            id: row.id,
+            external_message_id: row.external_message_id,
+          });
+        }
+      }
       const personByEmail = new Map<string, { id: string; company_id: string | null }>();
       for (const p of lookup.people ?? []) {
         personByEmail.set(p.primary_email_norm.toLowerCase(), { id: p.id, company_id: p.company_id });
@@ -239,8 +325,15 @@ export class CrmPhase2Repository {
         companyByDomain.set(c.domain_norm.toLowerCase(), c.id);
       }
 
+      const toReconcile: Array<{
+        eventId: string;
+        externalMessageId: string;
+        providerThreadId: string | null;
+        inReplyTo: string | null;
+        subjectMetadata: string | null;
+      }> = [];
       const toInsert: Array<{
-        msg: RedactedSyncMessageInput & { counterparty: string; domain: string | null };
+        msg: (typeof prepared)[number];
         personId: string | null;
         companyId: string | null;
         activityTargetSlug: 'person' | 'company' | null;
@@ -253,6 +346,22 @@ export class CrmPhase2Repository {
           deduplicatedCount += 1;
           continue;
         }
+        if (m.direction === 'outbound' && m.rfcMessageIdNorm) {
+          const matchedOutbound = existingByRfc.get(m.rfcMessageIdNorm);
+          if (matchedOutbound) {
+            existingByRfc.delete(m.rfcMessageIdNorm);
+            existingExtSet.add(m.externalMessageId);
+            toReconcile.push({
+              eventId: matchedOutbound.id,
+              externalMessageId: m.externalMessageId,
+              providerThreadId: m.providerThreadId,
+              inReplyTo: m.inReplyToNorm,
+              subjectMetadata: m.subjectMetadataNorm,
+            });
+            deduplicatedCount += 1;
+            continue;
+          }
+        }
         const matchedPerson = personByEmail.get(m.counterparty);
         const personId = matchedPerson?.id ?? null;
         const companyId = matchedPerson?.company_id ?? (m.domain ? companyByDomain.get(m.domain) ?? null : null);
@@ -264,6 +373,31 @@ export class CrmPhase2Repository {
           activityTargetSlug: personId ? 'person' : companyId ? 'company' : null,
           activityTargetId: personId ?? companyId ?? null,
         });
+      }
+
+      if (toReconcile.length > 0) {
+        await client.query(
+          `UPDATE public.crm_mailbox_sync_events AS e
+           SET external_message_id = u.ext_id,
+               provider_thread_id = COALESCE(u.provider_thread_id, e.provider_thread_id),
+               in_reply_to = COALESCE(u.in_reply_to, e.in_reply_to),
+               subject_metadata = COALESCE(u.subject_metadata, e.subject_metadata)
+           FROM unnest(
+             $3::uuid[], $4::text[], $5::text[], $6::text[], $7::text[]
+           ) AS u(id, ext_id, provider_thread_id, in_reply_to, subject_metadata)
+           WHERE e.org_id = $1
+             AND e.mailbox_id = $2::uuid
+             AND e.id = u.id`,
+          [
+            ctx.orgId,
+            mailboxId,
+            toReconcile.map((r) => r.eventId),
+            toReconcile.map((r) => r.externalMessageId),
+            toReconcile.map((r) => r.providerThreadId),
+            toReconcile.map((r) => r.inReplyTo),
+            toReconcile.map((r) => r.subjectMetadata),
+          ],
+        );
       }
 
       if (toInsert.length > 0) {
@@ -313,11 +447,11 @@ export class CrmPhase2Repository {
         // Bulk UNNEST insert sync events
         await client.query(
           `INSERT INTO public.crm_mailbox_sync_events
-            (org_id, mailbox_id, external_message_id, direction, counterparty_email_norm, person_id, company_id, activity_id, privacy_tier, occurred_at)
-           SELECT $1, $2, u.ext_id, u.direction, u.counterparty, u.person_id, u.company_id, u.activity_id, u.privacy_tier, u.occurred_at
+            (org_id, mailbox_id, external_message_id, direction, counterparty_email_norm, person_id, company_id, activity_id, privacy_tier, occurred_at, provider_thread_id, rfc_message_id, in_reply_to, subject_metadata)
+           SELECT $1, $2, u.ext_id, u.direction, u.counterparty, u.person_id, u.company_id, u.activity_id, u.privacy_tier, u.occurred_at, u.provider_thread_id, u.rfc_message_id, u.in_reply_to, u.subject_metadata
            FROM unnest(
-             $3::text[], $4::text[], $5::text[], $6::uuid[], $7::uuid[], $8::uuid[], $9::text[], $10::timestamptz[]
-           ) AS u(ext_id, direction, counterparty, person_id, company_id, activity_id, privacy_tier, occurred_at)`,
+             $3::text[], $4::text[], $5::text[], $6::uuid[], $7::uuid[], $8::uuid[], $9::text[], $10::timestamptz[], $11::text[], $12::text[], $13::text[], $14::text[]
+           ) AS u(ext_id, direction, counterparty, person_id, company_id, activity_id, privacy_tier, occurred_at, provider_thread_id, rfc_message_id, in_reply_to, subject_metadata)`,
           [
             ctx.orgId,
             mailboxId,
@@ -329,6 +463,10 @@ export class CrmPhase2Repository {
             toInsert.map((_, idx) => activityIdByIdx.get(idx) ?? null),
             toInsert.map((x) => x.msg.visibilityLevel),
             toInsert.map((x) => x.msg.occurredAt),
+            toInsert.map((x) => x.msg.providerThreadId),
+            toInsert.map((x) => x.msg.rfcMessageIdNorm),
+            toInsert.map((x) => x.msg.inReplyToNorm),
+            toInsert.map((x) => x.msg.subjectMetadataNorm),
           ],
         );
 
@@ -441,9 +579,18 @@ export class CrmPhase2Repository {
       ctx.orgId,
       `SELECT jsonb_build_object(
          'mailbox', (SELECT row_to_json(m) FROM public.crm_mailboxes m WHERE m.id = $1 LIMIT 1),
-         'dailySentCount', (
-           SELECT COUNT(*)::int FROM public.crm_mailbox_sync_events
-           WHERE mailbox_id = $1 AND direction = 'outbound' AND occurred_at >= date_trunc('day', now())
+         'dailySentCount', GREATEST(
+           COALESCE((
+             SELECT d.send_count
+             FROM public.crm_mailbox_daily_sends d
+             WHERE d.mailbox_id = $1 AND d.send_date_utc = (now() AT TIME ZONE 'UTC')::date
+             LIMIT 1
+           ), 0),
+           (
+             SELECT COUNT(*)::int FROM public.crm_mailbox_sync_events
+             WHERE mailbox_id = $1 AND direction = 'outbound'
+               AND occurred_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+           )
          ),
          'person', (
            SELECT row_to_json(p) FROM (
@@ -476,6 +623,10 @@ export class CrmPhase2Repository {
       activityId?: string | null;
       privacyTier: string;
       occurredAt?: string;
+      threadId?: string | null;
+      rfcMessageId?: string | null;
+      inReplyTo?: string | null;
+      subjectMetadata?: string | null;
     },
   ): Promise<void> {
     const counterparty = normalizeEmail(input.toEmail) ?? input.toEmail.trim().toLowerCase();
@@ -483,13 +634,23 @@ export class CrmPhase2Repository {
       input.privacyTier === 'full_content' || input.privacyTier === 'subject_and_metadata'
         ? input.privacyTier
         : 'metadata_only';
+    const providerThreadId = trimNullableText(input.threadId, 320);
+    const rfcMessageId = trimNullableText(input.rfcMessageId, 512);
+    const inReplyTo = trimNullableText(input.inReplyTo, 512);
+    const subjectMetadata = tier === 'metadata_only' ? null : trimNullableText(input.subjectMetadata, 500);
+
     await withOrgWriteQuery(
       this.pool,
       ctx.orgId,
       `INSERT INTO public.crm_mailbox_sync_events
-         (org_id, mailbox_id, external_message_id, direction, counterparty_email_norm, person_id, company_id, activity_id, privacy_tier, occurred_at)
-       VALUES ($1, $2::uuid, $3, 'outbound', $4, $5::uuid, $6::uuid, $7::uuid, $8, COALESCE($9::timestamptz, now()))
-       ON CONFLICT (org_id, mailbox_id, external_message_id) DO NOTHING`,
+         (org_id, mailbox_id, external_message_id, direction, counterparty_email_norm, person_id, company_id, activity_id, privacy_tier, occurred_at, provider_thread_id, rfc_message_id, in_reply_to, subject_metadata)
+       VALUES ($1, $2::uuid, $3, 'outbound', $4, $5::uuid, $6::uuid, $7::uuid, $8, COALESCE($9::timestamptz, now()), $10, $11, $12, $13)
+       ON CONFLICT (org_id, mailbox_id, external_message_id) DO UPDATE SET
+         activity_id = COALESCE(public.crm_mailbox_sync_events.activity_id, EXCLUDED.activity_id),
+         provider_thread_id = COALESCE(public.crm_mailbox_sync_events.provider_thread_id, EXCLUDED.provider_thread_id),
+         rfc_message_id = COALESCE(public.crm_mailbox_sync_events.rfc_message_id, EXCLUDED.rfc_message_id),
+         in_reply_to = COALESCE(public.crm_mailbox_sync_events.in_reply_to, EXCLUDED.in_reply_to),
+         subject_metadata = COALESCE(public.crm_mailbox_sync_events.subject_metadata, EXCLUDED.subject_metadata)`,
       [
         ctx.orgId,
         input.mailboxId,
@@ -500,6 +661,10 @@ export class CrmPhase2Repository {
         input.activityId ?? null,
         tier,
         input.occurredAt ?? null,
+        providerThreadId,
+        rfcMessageId,
+        inReplyTo,
+        subjectMetadata,
       ],
     );
   }
@@ -513,6 +678,10 @@ export class CrmPhase2Repository {
       provider: string;
       privacyTier: 'metadata_only' | 'subject_and_metadata' | 'full_content';
       occurredAt?: string;
+      threadId?: string | null;
+      rfcMessageId?: string | null;
+      inReplyTo?: string | null;
+      subjectMetadata?: string | null;
     },
   ): Promise<{
     pendingEventId: string;
@@ -528,6 +697,11 @@ export class CrmPhase2Repository {
     const pendingExternalMessageId = `pending:${input.idempotencyKey}`;
     const uncertainExternalMessageId = `uncertain:${input.idempotencyKey}`;
     const occurredAt = input.occurredAt ?? new Date().toISOString();
+    const providerThreadId = trimNullableText(input.threadId, 320);
+    const rfcMessageId = trimNullableText(input.rfcMessageId, 512);
+    const inReplyTo = trimNullableText(input.inReplyTo, 512);
+    const subjectMetadata =
+      input.privacyTier === 'metadata_only' ? null : trimNullableText(input.subjectMetadata, 500);
 
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       // Lock the mailbox row (matching ingestMailboxMessages) so concurrent sends,
@@ -577,8 +751,8 @@ export class CrmPhase2Repository {
 
       const insertRes = await client.query<{ id: string }>(
         `INSERT INTO public.crm_mailbox_sync_events
-           (org_id, mailbox_id, external_message_id, direction, counterparty_email_norm, person_id, company_id, activity_id, privacy_tier, occurred_at)
-         VALUES ($1, $2, $3, 'outbound', $4, $5, $6, NULL, $7, $8::timestamptz)
+           (org_id, mailbox_id, external_message_id, direction, counterparty_email_norm, person_id, company_id, activity_id, privacy_tier, occurred_at, provider_thread_id, rfc_message_id, in_reply_to, subject_metadata)
+         VALUES ($1, $2, $3, 'outbound', $4, $5, $6, NULL, $7, $8::timestamptz, $9, $10, $11, $12)
          ON CONFLICT (org_id, mailbox_id, external_message_id) DO NOTHING
          RETURNING id`,
         [
@@ -590,6 +764,10 @@ export class CrmPhase2Repository {
           companyId,
           input.privacyTier,
           occurredAt,
+          providerThreadId,
+          rfcMessageId,
+          inReplyTo,
+          subjectMetadata,
         ],
       );
       const inserted = insertRes.rows[0];
@@ -679,16 +857,39 @@ export class CrmPhase2Repository {
       const mailboxEmail = mbRes.rows[0]?.email_address ?? input.message.fromEmail;
       const occurredAt = input.message.occurredAt ?? new Date().toISOString();
 
-      // If sent-folder sync already ingested this provider message ID before finalization,
-      // delete the pending placeholder and reuse the synced event/activity cleanly.
+      const providerThreadId = trimNullableText(input.message.threadId, 320);
+      const rfcMessageId = trimNullableText(input.message.rfcMessageId, 512);
+      const inReplyTo = trimNullableText(input.message.inReplyTo, 512);
+      const subjectMetadata =
+        input.message.visibilityLevel === 'metadata_only'
+          ? null
+          : trimNullableText(input.message.subjectMetadata, 500);
+
+      // If sent-folder sync already ingested this provider message ID (or RFC Message-ID)
+      // before finalization, delete the pending placeholder and reuse the synced event/activity cleanly.
       const alreadySynced = await client.query<{ id: string; activity_id: string | null }>(
         `SELECT id, activity_id
          FROM public.crm_mailbox_sync_events
-         WHERE org_id = $1 AND mailbox_id = $2 AND external_message_id = $3
+         WHERE org_id = $1
+           AND mailbox_id = $2
+           AND (
+             external_message_id = $3
+             OR ($4::text IS NOT NULL AND direction = 'outbound' AND rfc_message_id = $4::text)
+           )
+           AND id <> $5::uuid
          LIMIT 1`,
-        [ctx.orgId, input.mailboxId, input.message.externalMessageId],
+        [ctx.orgId, input.mailboxId, input.message.externalMessageId, rfcMessageId, input.pendingEventId],
       );
-      if (alreadySynced.rows[0] && alreadySynced.rows[0].id !== input.pendingEventId) {
+      if (alreadySynced.rows[0]) {
+        await client.query(
+          `UPDATE public.crm_mailbox_sync_events
+           SET provider_thread_id = COALESCE(provider_thread_id, $3),
+               rfc_message_id = COALESCE(rfc_message_id, $4),
+               in_reply_to = COALESCE(in_reply_to, $5),
+               subject_metadata = COALESCE(subject_metadata, $6)
+           WHERE org_id = $1 AND id = $2::uuid`,
+          [ctx.orgId, alreadySynced.rows[0].id, providerThreadId, rfcMessageId, inReplyTo, subjectMetadata],
+        );
         await client.query(
           `DELETE FROM public.crm_mailbox_sync_events
            WHERE org_id = $1 AND id = $2::uuid AND mailbox_id = $3::uuid AND external_message_id = $4`,
@@ -768,7 +969,11 @@ export class CrmPhase2Repository {
         `UPDATE public.crm_mailbox_sync_events
          SET external_message_id = $4,
              activity_id = $5,
-             occurred_at = $6::timestamptz
+             occurred_at = $6::timestamptz,
+             provider_thread_id = COALESCE($7, provider_thread_id),
+             rfc_message_id = COALESCE($8, rfc_message_id),
+             in_reply_to = COALESCE($9, in_reply_to),
+             subject_metadata = COALESCE($10, subject_metadata)
          WHERE org_id = $1
            AND id = $2::uuid
            AND mailbox_id = $3::uuid
@@ -780,6 +985,10 @@ export class CrmPhase2Repository {
           input.message.externalMessageId,
           activityId,
           occurredAt,
+          providerThreadId,
+          rfcMessageId,
+          inReplyTo,
+          subjectMetadata,
         ],
       );
       const eventId = updRes.rows[0]?.id ?? input.pendingEventId;
