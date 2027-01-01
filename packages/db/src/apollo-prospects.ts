@@ -92,6 +92,85 @@ export interface ApolloEnrichmentPersonOutcome {
   email: string | null;
   phone: string | null;
   existing_person_id?: string;
+  reason?: string;
+  conflicting_apollo_id?: string | null;
+}
+
+export interface ApolloIdentityValidationResult {
+  valid: boolean;
+  reason: 'exact_id_match' | 'adopted_new_id' | 'no_id_constraint' | 'missing_returned_id' | 'apollo_id_mismatch';
+  expected_apollo_id: string | null;
+  returned_apollo_id: string | null;
+  resolved_apollo_id: string | null;
+}
+
+/**
+ * Shared identity validation policy for Apollo single match, bulk match, and DB merge.
+ * Rejects mismatched (and, when required, missing) provider IDs so an established
+ * Apollo person identity is never silently replaced or cross-contaminated.
+ */
+export function validateApolloPersonIdentity(input: {
+  expectedApolloId?: string | null;
+  returnedApolloId?: string | null;
+  requireReturnedIdWhenExpected?: boolean;
+}): ApolloIdentityValidationResult {
+  const expected = cleanOptionalText(input.expectedApolloId, 120);
+  const returned = cleanOptionalText(input.returnedApolloId, 120);
+
+  if (expected) {
+    if (!returned) {
+      if (input.requireReturnedIdWhenExpected !== false) {
+        return {
+          valid: false,
+          reason: 'missing_returned_id',
+          expected_apollo_id: expected,
+          returned_apollo_id: null,
+          resolved_apollo_id: expected,
+        };
+      }
+      return {
+        valid: true,
+        reason: 'no_id_constraint',
+        expected_apollo_id: expected,
+        returned_apollo_id: null,
+        resolved_apollo_id: expected,
+      };
+    }
+    if (returned !== expected) {
+      return {
+        valid: false,
+        reason: 'apollo_id_mismatch',
+        expected_apollo_id: expected,
+        returned_apollo_id: returned,
+        resolved_apollo_id: expected,
+      };
+    }
+    return {
+      valid: true,
+      reason: 'exact_id_match',
+      expected_apollo_id: expected,
+      returned_apollo_id: returned,
+      resolved_apollo_id: expected,
+    };
+  }
+
+  if (returned) {
+    return {
+      valid: true,
+      reason: 'adopted_new_id',
+      expected_apollo_id: null,
+      returned_apollo_id: returned,
+      resolved_apollo_id: returned,
+    };
+  }
+
+  return {
+    valid: true,
+    reason: 'no_id_constraint',
+    expected_apollo_id: null,
+    returned_apollo_id: null,
+    resolved_apollo_id: null,
+  };
 }
 
 export interface MergeApolloEnrichmentResult {
@@ -1015,7 +1094,43 @@ export async function mergeApolloEnrichmentResults(
         continue;
       }
 
-      const resolvedApolloId = requestedApolloId ?? target.apollo_id ?? null;
+      const identityCheck = validateApolloPersonIdentity({
+        expectedApolloId: target.apollo_id,
+        returnedApolloId: requestedApolloId,
+        requireReturnedIdWhenExpected: false,
+      });
+      if (!identityCheck.valid) {
+        unresolved += 1;
+        outcomes.push({
+          person_id: target.id,
+          apollo_id: target.apollo_id,
+          status: 'unresolved',
+          email: target.primary_email_norm,
+          phone: null,
+          reason: identityCheck.reason,
+          conflicting_apollo_id: identityCheck.returned_apollo_id,
+        });
+        continue;
+      }
+
+      const resolvedApolloId = identityCheck.resolved_apollo_id;
+      if (resolvedApolloId && !target.apollo_id) {
+        const existingApolloOwner = byApolloId.get(resolvedApolloId);
+        if (existingApolloOwner && existingApolloOwner.id !== target.id) {
+          unresolved += 1;
+          outcomes.push({
+            person_id: target.id,
+            apollo_id: null,
+            status: 'unresolved',
+            email: target.primary_email_norm,
+            phone: null,
+            existing_person_id: existingApolloOwner.id,
+            reason: 'apollo_id_conflict_existing_person',
+            conflicting_apollo_id: resolvedApolloId,
+          });
+          continue;
+        }
+      }
 
       if (processedTargetIds.has(target.id)) {
         duplicates += 1;
@@ -1135,7 +1250,8 @@ export async function mergeApolloEnrichmentResults(
 
       const nextCf: Record<string, unknown> = { ...existingCf };
       const nextRefs: Record<string, unknown> = { ...existingRefs };
-      if (resolvedApolloId) nextRefs.apollo_id = resolvedApolloId;
+      const authoritativeApolloId = target.apollo_id ?? resolvedApolloId;
+      if (authoritativeApolloId) nextRefs.apollo_id = authoritativeApolloId;
       if (Object.keys(nextRefs).length > 0) nextCf.external_refs = nextRefs;
 
       nextCf.apollo_enrichment_required = !nextEmailNorm;

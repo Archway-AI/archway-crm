@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { MailPolicyError } from './index.js';
+import { assertGrantedMailboxScopes, validateGrantedMailboxScopes } from './oauth.js';
 
 export type RepMailboxProvider = 'gmail' | 'm365' | 'imap_smtp' | 'bcc';
 export type MailboxPrivacyTier = 'metadata_only' | 'subject_and_metadata' | 'full_content';
@@ -66,7 +67,10 @@ export interface RepMailboxAdapter {
     cursor: Record<string, unknown>,
     opts?: { accessToken?: string; maxMessages?: number; privacyTier?: MailboxPrivacyTier },
   ): Promise<MailboxSyncResult>;
-  send(input: RepOutboundEmailInput, opts?: { accessToken?: string }): Promise<RepOutboundResult>;
+  send(
+    input: RepOutboundEmailInput,
+    opts?: { accessToken?: string; grantedScopes?: readonly string[] | string },
+  ): Promise<RepOutboundResult>;
 }
 
 const RAW_SECRET_REDACT = /\b(sk_live_[A-Za-z0-9]{16,}|re_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})\b/g;
@@ -292,6 +296,20 @@ function normalizeRfcHeaderToken(raw: string | null | undefined, maxLen = 512): 
   return cleaned.slice(0, maxLen);
 }
 
+function parseRfcReferencesHeader(raw: string | null | undefined): string[] | undefined {
+  const normalized = normalizeRfcHeaderToken(raw, 2048);
+  if (!normalized) return undefined;
+  const seen = new Set<string>();
+  const refs: string[] = [];
+  for (const part of normalized.split(/\s+/)) {
+    const token = part.trim();
+    if (!token || seen.has(token)) continue;
+    seen.add(token);
+    refs.push(token);
+  }
+  return refs.length > 0 ? refs : undefined;
+}
+
 /**
  * Enforces mailbox privacy tier before anything is persisted to crm_activities.
  * Default is `metadata_only`: preserves participant relationship graph without storing content.
@@ -399,6 +417,7 @@ export type MailboxSyncHealthCode =
   | 'sync_cursor_stale'
   | 'sync_pages_pending'
   | 'sync_messages_pending'
+  | 'reconsent_required'
   | 'mailbox_sync_unhealthy';
 
 export interface AssessMailboxSyncHealthOptions {
@@ -408,12 +427,15 @@ export interface AssessMailboxSyncHealthOptions {
   requireFreshSync?: boolean;
   /** Injectable clock for deterministic staleness checks (defaults to Date.now()). */
   now?: Date | number;
+  /** Optional provider + granted OAuth scopes to surface re-consent requirements in mailbox health. */
+  provider?: RepMailboxProvider;
+  grantedScopes?: readonly string[] | string | null;
 }
 
 export interface MailboxSyncHealthAssessment {
   healthy: boolean;
   code?: MailboxSyncHealthCode;
-  reason?: 'mailbox_sync_unhealthy';
+  reason?: 'mailbox_sync_unhealthy' | 'reconsent_required';
   detail?: string;
   syncHealth: MailboxSyncHealth;
   pendingCount: number;
@@ -422,6 +444,8 @@ export interface MailboxSyncHealthAssessment {
   hasPendingPages: boolean;
   stale: boolean;
   lastSyncError: string | null;
+  reconsentRequired?: boolean;
+  missingScopes?: string[];
 }
 
 export function resolveMailboxMaxSyncAgeMs(opts: {
@@ -685,7 +709,26 @@ export function assessMailboxSyncHealth(
     }
   }
 
+  const scopeValidation =
+    (opts.provider === 'm365' || opts.provider === 'gmail') && opts.grantedScopes !== undefined
+      ? validateGrantedMailboxScopes(opts.provider, opts.grantedScopes, 'send')
+      : null;
+  const cursorReconsentRequired = obj.reconsentRequired === true;
+  const reconsentRequired = cursorReconsentRequired || Boolean(scopeValidation && !scopeValidation.ok);
+  const missingScopes =
+    scopeValidation && !scopeValidation.ok
+      ? scopeValidation.missingScopes
+      : readUniqueStringArray(obj.missingScopes);
+
   const reasons: string[] = [];
+  if (reconsentRequired) {
+    reasons.push(
+      scopeValidation?.message ??
+        (missingScopes.length > 0
+          ? `MAILBOX_INSUFFICIENT_SCOPE: re-consent required for missing scope(s): ${missingScopes.join(', ')}`
+          : 'MAILBOX_INSUFFICIENT_SCOPE: mailbox re-consent required'),
+    );
+  }
   if (syncHealth === 'degraded') {
     reasons.push(lastSyncError ? `syncHealth is degraded (${lastSyncError})` : 'syncHealth is degraded');
   } else if (missingDeltaCheckpoint) {
@@ -718,7 +761,9 @@ export function assessMailboxSyncHealth(
 
   if (reasons.length > 0) {
     let code: MailboxSyncHealthCode = 'mailbox_sync_unhealthy';
-    if (m365PendingPages) {
+    if (reconsentRequired) {
+      code = 'reconsent_required';
+    } else if (m365PendingPages) {
       code = 'm365_continuation_pending';
     } else if (gmailReconcilePending || reconciliationRequired) {
       code = 'gmail_reconcile_incomplete';
@@ -732,10 +777,10 @@ export function assessMailboxSyncHealth(
     return {
       healthy: false,
       code,
-      reason: 'mailbox_sync_unhealthy',
+      reason: reconsentRequired ? 'reconsent_required' : 'mailbox_sync_unhealthy',
       detail: reasons.join('; '),
       syncHealth:
-        syncHealth === 'degraded' || stale || reconciliationRequired || missingDeltaCheckpoint
+        reconsentRequired || syncHealth === 'degraded' || stale || reconciliationRequired || missingDeltaCheckpoint
           ? 'degraded'
           : syncHealth,
       pendingCount,
@@ -744,6 +789,7 @@ export function assessMailboxSyncHealth(
       hasPendingPages,
       stale,
       lastSyncError,
+      ...(reconsentRequired ? { reconsentRequired: true, missingScopes } : {}),
     };
   }
 
@@ -961,6 +1007,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
     const subjectVal = hdr('Subject');
     const rfcMessageId = normalizeRfcHeaderToken(hdr('Message-ID'), 512);
     const inReplyTo = normalizeRfcHeaderToken(hdr('In-Reply-To'), 512);
+    const references = parseRfcReferencesHeader(hdr('References'));
     const toEmails = toVal
       .split(',')
       .map((s) => normalizeAddr(s))
@@ -978,6 +1025,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         threadId: detail.threadId ?? opts.fallbackThreadId ?? null,
         rfcMessageId,
         inReplyTo,
+        ...(references ? { references } : {}),
         direction: isSent ? 'outbound' : 'inbound',
         fromEmail: fromVal ? normalizeAddr(fromVal) : 'unknown@example.com',
         toEmails,
@@ -1545,6 +1593,34 @@ const MAX_M365_DELTA_PAGES = 5;
 const MAX_M365_PAGE_SIZE = 50;
 const ARCHWAY_M365_RFC_MSG_ID_RE = /^<acrm\.m365\.[0-9a-f]{32}@[^>]+>$/i;
 
+/**
+ * Explicit Microsoft Graph message fields requested via `$select` on delta sync.
+ * Graph omits `internetMessageHeaders` unless `$select` explicitly requests it.
+ */
+export const M365_DELTA_BASE_SELECT_FIELDS = [
+  'id',
+  'subject',
+  'from',
+  'toRecipients',
+  'ccRecipients',
+  'bccRecipients',
+  'receivedDateTime',
+  'sentDateTime',
+  'conversationId',
+  'internetMessageId',
+  'internetMessageHeaders',
+  'bodyPreview',
+  'isDraft',
+  'isRead',
+  'parentFolderId',
+] as const;
+
+export function buildM365DeltaSelect(fullContent = false): string {
+  return fullContent
+    ? [...M365_DELTA_BASE_SELECT_FIELDS, 'body'].join(',')
+    : M365_DELTA_BASE_SELECT_FIELDS.join(',');
+}
+
 function buildDeterministicM365RfcMessageId(
   input: Pick<RepOutboundEmailInput, 'fromEmail' | 'idempotencyKey'>,
 ): string {
@@ -1703,6 +1779,9 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
           m.internetMessageHeaders?.find((h) => h.name?.toLowerCase() === 'in-reply-to')?.value,
           512,
         );
+        const m365References = parseRfcReferencesHeader(
+          m.internetMessageHeaders?.find((h) => h.name?.toLowerCase() === 'references')?.value,
+        );
         const threadId = readNonEmptyString(m.conversationId);
         const externalMessageId = direction === 'outbound' && rfcMessageId ? rfcMessageId : id;
         messages.push({
@@ -1710,6 +1789,7 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
           rfcMessageId,
           threadId,
           inReplyTo: m365InReplyTo,
+          ...(m365References ? { references: m365References } : {}),
           direction,
           fromEmail: fromAddress,
           toEmails: (m.toRecipients ?? []).map((r) => r.emailAddress?.address ?? '').filter(Boolean),
@@ -1787,14 +1867,15 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       legacyInboxNext;
     const priorSentNext = rawSentNext ?? legacySentNext;
 
+    const selectParam = buildM365DeltaSelect(fullContent);
     const inboxUrl =
       priorInboxNext ??
       priorInboxDelta ??
-      `${this.baseUrl}/me/mailFolders/inbox/messages/delta?$top=${initialPageSize}`;
+      `${this.baseUrl}/me/mailFolders/inbox/messages/delta?$top=${initialPageSize}&$select=${selectParam}`;
     const sentUrl =
       priorSentNext ??
       priorSentDelta ??
-      `${this.baseUrl}/me/mailFolders/sentitems/messages/delta?$top=${initialPageSize}`;
+      `${this.baseUrl}/me/mailFolders/sentitems/messages/delta?$top=${initialPageSize}&$select=${selectParam}`;
 
     const inboxOut = await this.syncFolderDelta(inboxUrl, 'inbound', {
       accessToken: opts.accessToken,
@@ -1892,10 +1973,13 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
 
   async send(
     input: RepOutboundEmailInput,
-    opts: { accessToken?: string } = {},
+    opts: { accessToken?: string; grantedScopes?: readonly string[] | string } = {},
   ): Promise<RepOutboundResult> {
     if (!opts.accessToken) {
       throw new MailPolicyError('MISSING_CONNECT_TOKEN', 'M365 Graph send requires a runtime token resolved from connect_binding_ref');
+    }
+    if (opts.grantedScopes !== undefined) {
+      assertGrantedMailboxScopes('microsoft', opts.grantedScopes, 'send');
     }
     if (typeof input.idempotencyKey !== 'string' || !input.idempotencyKey.trim()) {
       throw new MailPolicyError('MISSING_IDEMPOTENCY_KEY', 'M365 Graph send requires an idempotencyKey');
@@ -1932,7 +2016,16 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
         },
         body: mimeBase64,
       });
-      if (!res.ok) throw new Error(`Microsoft Graph send failed (${res.status}): ${await res.text()}`);
+      if (!res.ok) {
+        const errBody = await res.text();
+        if (res.status === 403) {
+          throw new MailPolicyError(
+            'MAILBOX_INSUFFICIENT_SCOPE',
+            `Microsoft Graph sendMail rejected with HTTP 403. Reconnect and re-consent Microsoft 365 with Mail.ReadWrite and Mail.Send in Governance -> Mailboxes. (${errBody.slice(0, 200)})`,
+          );
+        }
+        throw new Error(`Microsoft Graph send failed (${res.status}): ${errBody}`);
+      }
       return {
         provider: 'm365',
         externalMessageId: rfcMessageId,
@@ -1964,7 +2057,14 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       }),
     });
     if (!createRes.ok) {
-      throw new Error(`Microsoft Graph draft create failed (${createRes.status}): ${await createRes.text()}`);
+      const errBody = await createRes.text();
+      if (createRes.status === 403) {
+        throw new MailPolicyError(
+          'MAILBOX_INSUFFICIENT_SCOPE',
+          `Microsoft Graph draft create rejected with HTTP 403 (delegated Mail.ReadWrite is required for Draft-then-Send). Reconnect and re-consent Microsoft 365 in Governance -> Mailboxes. (${errBody.slice(0, 200)})`,
+        );
+      }
+      throw new Error(`Microsoft Graph draft create failed (${createRes.status}): ${errBody}`);
     }
     const draft = (await createRes.json()) as {
       id?: string;
@@ -1983,7 +2083,14 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       },
     });
     if (!sendRes.ok) {
-      throw new Error(`Microsoft Graph send failed (${sendRes.status}): ${await sendRes.text()}`);
+      const errBody = await sendRes.text();
+      if (sendRes.status === 403) {
+        throw new MailPolicyError(
+          'MAILBOX_INSUFFICIENT_SCOPE',
+          `Microsoft Graph draft send rejected with HTTP 403 (delegated Mail.Send is required). Reconnect and re-consent Microsoft 365 in Governance -> Mailboxes. (${errBody.slice(0, 200)})`,
+        );
+      }
+      throw new Error(`Microsoft Graph send failed (${sendRes.status}): ${errBody}`);
     }
 
     const rawDraftInternetMessageId = readNonEmptyString(draft.internetMessageId);

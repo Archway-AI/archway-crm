@@ -12,6 +12,7 @@ const {
   buildInboxReplyPayload,
   classifyInboxReplyResponse,
   classifyMailboxSendResponse,
+  hasOriginalEmailSubject,
   isRfc5322MessageId,
   isSimulatedEmailResponse,
   MAILBOX_RECONNECT_HREF,
@@ -349,7 +350,11 @@ test('InboxWorkspace SSR excludes capture-only bcc mailboxes, preserves revoked 
   assert.doesNotMatch(mailboxOnlyHtml, /<button type="submit"[^>]*disabled[^>]*>Send reply<\/button>/);
 });
 
-test('resolveDefaultReplySubject prefers real email subject over CRM record title and handles metadata_only redaction + EMAIL_DELIVERY_UNCERTAIN', () => {
+test('resolveDefaultReplySubject preserves real email subjects, NEVER fabricates Re: <Contact Name>, prompts for new thread when subjectless, and handles MAILBOX_INSUFFICIENT_SCOPE + EMAIL_DELIVERY_UNCERTAIN', () => {
+  assert.equal(
+    hasOriginalEmailSubject({ latest_subject: 'Annual renewal pricing' }),
+    true,
+  );
   assert.equal(
     resolveDefaultReplySubject({ latest_subject: 'Annual renewal pricing', record_title: 'Chris Park' }),
     'Re: Annual renewal pricing',
@@ -365,13 +370,91 @@ test('resolveDefaultReplySubject prefers real email subject over CRM record titl
     }),
     'Re: SOC 2 questionnaire',
   );
-  assert.equal(
-    resolveDefaultReplySubject({
-      latest_subject: 'Email from chris@example.org [subject redacted · metadata_only]',
-      record_title: 'Chris Park',
+
+  // Redacted, role-restricted, empty, or subjectless threads NEVER fabricate "Re: Chris Park"
+  for (const missingSubject of [
+    'Email from chris@example.org [subject redacted · metadata_only]',
+    'Email details are restricted by your role policy',
+    '(no subject)',
+    'Email from chris@example.org: (no subject)',
+    '',
+    null,
+  ]) {
+    assert.equal(hasOriginalEmailSubject({ latest_subject: missingSubject }), false, String(missingSubject));
+    const resolved = resolveDefaultReplySubject({ latest_subject: missingSubject, record_title: 'Chris Park' });
+    assert.equal(resolved, '', `subject must remain empty when original subject is unavailable (${String(missingSubject)})`);
+    assert.notEqual(resolved, 'Re: Chris Park');
+    assert.doesNotMatch(resolved, /Chris Park/i);
+  }
+
+  // When no original subject exists, preserveThread: false omits Gmail thread_id and in_reply_to_message_id
+  const mbId = '01944444-3000-7000-8000-000000000010';
+  const newThreadPayload = buildInboxReplyPayload({
+    toEmail: 'chris@example.org',
+    subject: 'Follow-up on renewal',
+    text: 'Starting a fresh thread.',
+    mailboxId: mbId,
+    threadMailboxId: mbId,
+    threadId: 'gm_thread_redacted',
+    inReplyToMessageId: '<redacted-1@example.org>',
+    preserveThread: false,
+  });
+  assert.deepEqual(newThreadPayload, {
+    to_email: 'chris@example.org',
+    subject: 'Follow-up on renewal',
+    text: 'Starting a fresh thread.',
+    mailbox_id: mbId,
+  });
+
+  // SSR on a legacy metadata_only thread shows the explicit prompt and NEVER renders "Re: Chris Park"
+  const redactedHtml = renderToStaticMarkup(
+    createElement(InboxWorkspace, {
+      initialData: {
+        ok: true,
+        integrations: { mail_transport: { from: 'quotes@crm.example.org', provider: 'resend' } },
+        mailboxes: [{ id: mbId, email_address: 'founder@acme.example', provider: 'gmail', status: 'active' }],
+        threads: [
+          {
+            thread_key: 'person:p_chris',
+            record_title: 'Chris Park',
+            object_slug: 'person',
+            record_id: 'p_chris',
+            contact_email: 'chris@example.org',
+            mailbox_id: mbId,
+            mailbox_email: 'founder@acme.example',
+            mailbox_provider: 'gmail',
+            provider_thread_id: 'gm_thread_redacted',
+            in_reply_to_message_id: '<redacted-1@example.org>',
+            latest_subject: 'Email from chris@example.org [subject redacted · metadata_only]',
+            messages: [],
+            message_count: 1,
+            latest_occurred_at: new Date().toISOString(),
+            latest_direction: 'inbound',
+          },
+        ],
+      },
     }),
-    'Re: Chris Park',
   );
+  assert.doesNotMatch(redactedHtml, /Re: Chris Park/);
+  assert.match(redactedHtml, /No original email subject available/);
+
+  // 403 MAILBOX_INSUFFICIENT_SCOPE surfaces reconnect / re-consent CTA
+  const insufficientScope = classifyInboxReplyResponse(
+    403,
+    false,
+    {
+      ok: false,
+      error: {
+        code: 'MAILBOX_INSUFFICIENT_SCOPE',
+        message: 'Microsoft 365 mailbox lacks Mail.ReadWrite. Reconnect and re-consent.',
+        details: { reconnect_required: true },
+      },
+    },
+    'chris@example.org',
+  );
+  assert.equal(insufficientScope.kind, 'error');
+  assert.equal(insufficientScope.reconnectRequired, true);
+  assert.equal(insufficientScope.reconnectHref, MAILBOX_RECONNECT_HREF);
 
   // 409 EMAIL_DELIVERY_UNCERTAIN must be treated as unconfirmed (warning banner, never safe auto-retry)
   const uncertainOutcome = classifyInboxReplyResponse(

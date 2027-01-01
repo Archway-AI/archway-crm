@@ -3,6 +3,7 @@ import {
   assertSafeWebhookUrlResolved,
   CrmDomainError,
   isPrivateOrBlockedHost,
+  validateApolloPersonIdentity,
   type ActorContext,
   type CrmV24Repository,
   type EnrichmentPolicyRow,
@@ -813,6 +814,11 @@ export interface ApolloEnrichedPersonMatch {
   person_id: string | null;
   apollo_id: string | null;
   matched: boolean;
+  identity_conflict?: {
+    expected_apollo_id: string | null;
+    returned_apollo_id: string | null;
+    reason: 'missing_returned_id' | 'apollo_id_mismatch';
+  };
   first_name: string | null;
   last_name: string | null;
   full_name: string | null;
@@ -976,27 +982,46 @@ function parseApolloEnrichedPerson(
 ): ApolloEnrichedPersonMatch {
   const personId = cleanText(target.person_id, 120) ?? null;
   const fallbackApolloId = cleanText(target.apollo_id, 120) ?? null;
+  const unresolvedResult = (
+    identityConflict?: ApolloEnrichedPersonMatch['identity_conflict'],
+  ): ApolloEnrichedPersonMatch => ({
+    person_id: personId,
+    apollo_id: fallbackApolloId,
+    matched: false,
+    ...(identityConflict ? { identity_conflict: identityConflict } : {}),
+    first_name: null,
+    last_name: null,
+    full_name: null,
+    title: null,
+    email: null,
+    email_status: null,
+    phone: null,
+    phones: [],
+    linkedin_url: null,
+    hq_region: null,
+    company: null,
+  });
+
   if (!isRecord(rawPerson)) {
-    return {
-      person_id: personId,
-      apollo_id: fallbackApolloId,
-      matched: false,
-      first_name: null,
-      last_name: null,
-      full_name: null,
-      title: null,
-      email: null,
-      email_status: null,
-      phone: null,
-      phones: [],
-      linkedin_url: null,
-      hq_region: null,
-      company: null,
-    };
+    return unresolvedResult();
+  }
+
+  const returnedApolloId = cleanText(rawPerson.id, 120) ?? null;
+  const identity = validateApolloPersonIdentity({
+    expectedApolloId: fallbackApolloId,
+    returnedApolloId,
+    requireReturnedIdWhenExpected: true,
+  });
+  if (!identity.valid) {
+    return unresolvedResult({
+      expected_apollo_id: identity.expected_apollo_id,
+      returned_apollo_id: identity.returned_apollo_id,
+      reason: identity.reason === 'missing_returned_id' ? 'missing_returned_id' : 'apollo_id_mismatch',
+    });
   }
 
   const org = isRecord(rawPerson.organization) ? rawPerson.organization : undefined;
-  const apolloId = cleanText(rawPerson.id, 120) ?? fallbackApolloId;
+  const apolloId = identity.resolved_apollo_id;
   const firstName = cleanText(rawPerson.first_name, 120) ?? null;
   const lastName = cleanText(rawPerson.last_name, 120) ?? null;
   const fullName =
@@ -1014,7 +1039,7 @@ function parseApolloEnrichedPerson(
     null;
   const company = parseApolloCompany(rawPerson, email);
   const matched = Boolean(
-    email || phones.length > 0 || firstName || lastName || title || linkedinUrl || cleanText(rawPerson.id, 120),
+    email || phones.length > 0 || firstName || lastName || title || linkedinUrl || returnedApolloId,
   );
 
   return {
@@ -1097,11 +1122,23 @@ function matchApolloBulkChunkResults(
     return null;
   };
 
-  // Pass 1: Explicit apollo_id targets ONLY match by exact apollo_id (never positional fallback).
+  // Pass 1: Explicit apollo_id targets ONLY match by exact apollo_id verified through the
+  // shared identity validator (never positional fallback).
   for (let i = 0; i < chunk.length; i += 1) {
     const targetApolloId = cleanText(chunk[i]!.target.apollo_id, 120);
     if (!targetApolloId) continue;
-    matched[i] = claimRawIndex(byId.get(targetApolloId));
+    const candidateIdx = byId.get(targetApolloId);
+    const candidate = candidateIdx !== undefined ? rawMatches[candidateIdx] : undefined;
+    if (
+      isRecord(candidate) &&
+      validateApolloPersonIdentity({
+        expectedApolloId: targetApolloId,
+        returnedApolloId: cleanText(candidate.id, 120) ?? null,
+        requireReturnedIdWhenExpected: true,
+      }).valid
+    ) {
+      matched[i] = claimRawIndex(candidateIdx);
+    }
   }
 
   // Pass 2: Targets without apollo_id match unclaimed entries by normalized email or LinkedIn URL.
@@ -1119,7 +1156,16 @@ function matchApolloBulkChunkResults(
   if (rawMatches.length === chunk.length) {
     for (let i = 0; i < chunk.length; i += 1) {
       if (matched[i] !== null) continue;
-      if (cleanText(chunk[i]!.target.apollo_id, 120)) continue;
+      if (cleanText(chunk[i]!.target.apollo_id, 120)) {
+        // Pass through an unclaimed positional record with a mismatched/missing ID ONLY so
+        // parseApolloEnrichedPerson rejects it via validateApolloPersonIdentity and attaches
+        // the same identity_conflict diagnostic as single match (matched remains false).
+        const positional = rawMatches[i];
+        if (!claimedRawIndices.has(i) && isRecord(positional)) {
+          matched[i] = positional;
+        }
+        continue;
+      }
       matched[i] = claimRawIndex(i);
     }
   }

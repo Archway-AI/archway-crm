@@ -61,7 +61,16 @@ export interface ParsedSlackInteraction {
   slack_user_name: string | null;
   action_id: string | null;
   action_value: string | null;
+  response_url?: string | null;
   proposal_decision?: { proposal_id: string; decision: 'approved' | 'rejected' } | null;
+}
+
+export interface SlackResponseUrlUpdateResult {
+  attempted: boolean;
+  ok: boolean;
+  status: 'sent' | 'skipped_no_url' | 'rejected_unsafe_url' | 'failed';
+  http_status?: number;
+  error?: string;
 }
 
 export type SlackDispatchRepository = Pick<CrmV24Repository, 'getSlackConnection' | 'recordSlackDelivery'>;
@@ -86,6 +95,7 @@ export interface DispatchSlackInput {
 const SLACK_REPLAY_WINDOW_SEC = 300;
 const SLACK_POST_MESSAGE_URL = 'https://slack.com/api/chat.postMessage';
 const SLACK_FETCH_TIMEOUT_MS = 10_000;
+const SLACK_RESPONSE_URL_TIMEOUT_MS = 2_500;
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SLACK_TS_RE = /^\d{1,12}$/;
 
@@ -134,6 +144,95 @@ function isSafeSlackWebhookUrl(rawUrl: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Strictly validates a Slack interactive `response_url` against the exact
+ * `https://hooks.slack.com/` origin (HTTPS only, default port 443, no credentials,
+ * non-empty path) to prevent SSRF via attacker-supplied callback URLs.
+ */
+export function isSafeSlackResponseUrl(rawUrl: string | null | undefined): boolean {
+  const candidate = asNonEmptyString(rawUrl);
+  if (!candidate) return false;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (parsed.port !== '') return false;
+    if (parsed.origin !== 'https://hooks.slack.com') return false;
+    if (!parsed.pathname.startsWith('/') || parsed.pathname.length <= 1) return false;
+    if (isPrivateOrBlockedHost(parsed.hostname.toLowerCase())) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function postSlackResponseUrlUpdate(opts: {
+  responseUrl: string | null | undefined;
+  payload: {
+    replace_original: boolean;
+    text: string;
+    blocks?: Record<string, unknown>[];
+  };
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<SlackResponseUrlUpdateResult> {
+  const rawUrl = asNonEmptyString(opts.responseUrl);
+  if (!rawUrl) {
+    return { attempted: false, ok: false, status: 'skipped_no_url' };
+  }
+  if (!isSafeSlackResponseUrl(rawUrl)) {
+    return {
+      attempted: false,
+      ok: false,
+      status: 'rejected_unsafe_url',
+      error: 'unsafe_slack_response_url',
+    };
+  }
+
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const timeoutMs = Math.max(250, Math.min(opts.timeoutMs ?? SLACK_RESPONSE_URL_TIMEOUT_MS, SLACK_FETCH_TIMEOUT_MS));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetchImpl(rawUrl, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({
+        replace_original: opts.payload.replace_original,
+        text: opts.payload.text,
+        ...(opts.payload.blocks ? { blocks: opts.payload.blocks } : {}),
+      }),
+      signal: controller.signal,
+    });
+    if (resp.ok) {
+      return {
+        attempted: true,
+        ok: true,
+        status: 'sent',
+        http_status: resp.status,
+      };
+    }
+    const errText = await resp.text().catch(() => '');
+    return {
+      attempted: true,
+      ok: false,
+      status: 'failed',
+      http_status: resp.status,
+      error: errText ? truncateText(errText, 240) : `slack_response_url_http_${resp.status}`,
+    };
+  } catch (err) {
+    return {
+      attempted: true,
+      ok: false,
+      status: 'failed',
+      error: truncateText(err instanceof Error ? err.message : String(err), 240),
+    };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -434,6 +533,8 @@ export function parseSlackInteractionPayload(rawFormOrJson: string): ParsedSlack
     }
   }
 
+  const responseUrl = asNonEmptyString(parsed.response_url);
+
   return {
     type: asNonEmptyString(parsed.type) ?? 'unknown',
     team_id: asNonEmptyString(team?.id) ?? asNonEmptyString(parsed.team_id),
@@ -446,6 +547,7 @@ export function parseSlackInteractionPayload(rawFormOrJson: string): ParsedSlack
       asNonEmptyString(user?.username) ?? asNonEmptyString(user?.name) ?? asNonEmptyString(parsed.user_name),
     action_id: actionId,
     action_value: actionValue,
+    ...(responseUrl ? { response_url: responseUrl } : {}),
     proposal_decision: proposalDecision,
   };
 }

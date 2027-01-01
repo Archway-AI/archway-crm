@@ -5613,7 +5613,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
         resolvedOAuthToken =
           opts.explicitAccessToken?.trim() ||
           (mailbox.connect_binding_ref
-            ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
+            ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref), {
+                requiredOperation: 'send',
+              })
             : undefined);
         const customAdapter = cfg.mailboxAdapters?.[provider];
         hasCustomOAuthAdapter = isCustomNonBuiltinMailboxAdapter(provider, customAdapter);
@@ -5771,7 +5773,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
         err instanceof MailPolicyError &&
         (err.code === 'IMAP_CREDENTIALS_UNAVAILABLE' ||
           err.code === 'IMAP_CREDENTIALS_UNSEAL_FAILED' ||
-          err.code === 'MISSING_CONNECT_TOKEN')
+          err.code === 'MISSING_CONNECT_TOKEN' ||
+          err.code === 'MAILBOX_INSUFFICIENT_SCOPE')
       ) {
         if (reservedDailySendCount !== null && isLivePostgresPool(cfg.repo.pool)) {
           await releaseMailboxDailySendSlot(
@@ -5787,6 +5790,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
               pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
             })
             .catch(() => {});
+        }
+        if (err.code === 'MAILBOX_INSUFFICIENT_SCOPE') {
+          throw new CrmDomainError(403, 'MAILBOX_INSUFFICIENT_SCOPE', err.message, {
+            mailbox_id: mailboxId,
+            provider: rawProvider || provider,
+            reconnect_required: true,
+            reconsent_required: true,
+          });
         }
         throw mailboxCredentialsUnavailableError('sending', rawProvider || provider, mailboxId, err.message);
       }
@@ -11756,6 +11767,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
     const body = (await c.req.json().catch(() => ({}))) as {
       scope_preset?: string;
+      privacy_tier?: string;
+      privacy_mode?: string;
       return_to?: string;
       login_hint?: string;
     };
@@ -11766,6 +11779,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const started = await oauthBroker.startAuthorization(actor, {
       provider,
       scopePreset: preset,
+      privacyTier: body.privacy_tier ?? body.privacy_mode,
       returnTo: body.return_to,
       loginHint: body.login_hint,
     });

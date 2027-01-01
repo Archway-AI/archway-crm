@@ -102,11 +102,13 @@ Replace `<your-api-host>` with the host from `CRM_PUBLIC_BASE_URL` (for example 
 
 | Scope preset (`scope_preset`) | Exact Microsoft Graph delegated scopes requested |
 | --- | --- |
-| `mail_only` | `openid`, `email`, `profile`, `offline_access`, `User.Read`, `Mail.Read`, `Mail.Send` |
+| `mail_only` | `openid`, `email`, `profile`, `offline_access`, `User.Read`, `Mail.ReadWrite`, `Mail.Send` |
 | `calendar_only` | `openid`, `email`, `profile`, `offline_access`, `User.Read`, `Calendars.ReadWrite` |
-| `mail_and_calendar` (default) | `openid`, `email`, `profile`, `offline_access`, `User.Read`, `Mail.Read`, `Mail.Send`, `Calendars.ReadWrite` |
+| `mail_and_calendar` (default) | `openid`, `email`, `profile`, `offline_access`, `User.Read`, `Mail.ReadWrite`, `Mail.Send`, `Calendars.ReadWrite` |
 
-5. If your Entra tenant restricts user consent, select **Grant admin consent for <your tenant>** on the **API permissions** page.
+5. Standard Microsoft 365 outbound sends use Microsoft Graph Draft-then-Send (`POST /v1.0/me/messages` followed by `POST /v1.0/me/messages/{id}/send`) so Exchange Online assigns authoritative `internetMessageId` and `conversationId` values for Sent Items reconciliation. Creating the draft requires delegated `Mail.ReadWrite`, and sending requires `Mail.Send`.
+6. **Upgrading existing Entra connections:** If an earlier connection only consented `Mail.Read` + `Mail.Send`, add `Mail.ReadWrite` under **API permissions** -> **Microsoft Graph** -> **Delegated permissions**, grant admin consent if your tenant restricts user consent, then disconnect and reconnect the mailbox on `/governance?section=mailboxes`. Until re-consented, outbound Microsoft 365 sends fail closed with `403 MAILBOX_INSUFFICIENT_SCOPE`.
+7. If your Entra tenant restricts user consent, select **Grant admin consent for <your tenant>** on the **API permissions** page.
 
 ### 3.3 Microsoft environment variables
 
@@ -160,12 +162,15 @@ curl -fsS https://api.crm.example.com/v1/integrations/status \
 
 1. Sign in to Archway CRM as a human operator and open `/governance?section=mailboxes` (**Governance**, **Mail and services**, **Mail and calendar**). You can also open it from **Connect a mailbox** in `/inbox`.
 2. Under **Connect**, select **Connect** next to **Google Workspace** or **Microsoft 365**.
-3. Enter your work email address (sent as `login_hint`) and select **Continue at Google** or **Continue at Microsoft**.
-4. Approve the requested scopes on the provider consent screen. The provider redirects to `/v1/oauth/google/callback` or `/v1/oauth/microsoft/callback`, which exchanges the authorization code with PKCE, seals the token bundle in `crm_oauth_sealed_bindings`, provisions the mailbox and calendar rows, and redirects back to `/governance?connected=<provider>&account=<email>`.
+3. Enter your work email address (sent as `login_hint`) and choose the mailbox privacy tier (**Save from each message**):
+	- `subject_and_metadata` (**recommended default**, alias `headers_and_snippet`): preserves email `Subject`, `Message-ID`, `In-Reply-To`, and thread headers so threaded Gmail and Microsoft 365 inbox replies keep the original `Re: <Subject>` without storing message bodies.
+	- `full_content`: stores subjects, headers, and message bodies inside the shared inbox.
+	- `metadata_only`: stores participants and timestamps only and redacts subjects and bodies. Because the original email subject is not stored, replying from `/inbox` prompts for a new subject rather than fabricating one from the contact name.
+4. Select **Continue at Google** or **Continue at Microsoft** and approve the requested scopes on the provider consent screen. The provider redirects to `/v1/oauth/google/callback` or `/v1/oauth/microsoft/callback`, which exchanges the authorization code with PKCE, seals the token bundle in `crm_oauth_sealed_bindings`, provisions the mailbox and calendar rows, and redirects back to `/governance?connected=<provider>&account=<email>`.
 
-### Connect via REST API (optional custom `scope_preset`)
+### Connect via REST API (optional custom `scope_preset` and `privacy_tier`)
 
-To request `mail_only` or `calendar_only` instead of the default `mail_and_calendar` preset, call `POST /v1/oauth/:provider/start` and open the returned `authorize_url` in a browser:
+To request `mail_only` or `calendar_only` instead of the default `mail_and_calendar` preset, or pick an explicit `privacy_tier` (`subject_and_metadata`, `full_content`, or `metadata_only`), call `POST /v1/oauth/:provider/start` and open the returned `authorize_url` in a browser:
 
 ```sh
 curl -fsS -X POST https://api.crm.example.com/v1/oauth/google/start \
@@ -173,6 +178,7 @@ curl -fsS -X POST https://api.crm.example.com/v1/oauth/google/start \
   -H "Content-Type: application/json" \
   -d '{
     "scope_preset": "mail_and_calendar",
+    "privacy_tier": "subject_and_metadata",
     "return_to": "/governance",
     "login_hint": "founder@example.com"
   }'
@@ -202,6 +208,7 @@ Open `/governance` (or `/governance?section=runtime&view=Agents%20at%20work`) to
 | `503 VAULT_MASTER_KEY_MISSING` | `CRM_VAULT_MASTER_KEY` is unset or shorter than 16 characters. | Generate a 32-byte hex key with `openssl rand -hex 32`, add it to `deploy/.env`, and recreate `crm-api` and `crm-worker`. |
 | Provider shows `redirect_uri_mismatch` or `AADSTS50011` | Callback URL registered in Google Cloud Console or Microsoft Entra ID does not match `${CRM_PUBLIC_BASE_URL}/v1/oauth/<provider>/callback`. | Match scheme, host, port, and exact path (`/v1/oauth/google/callback` or `/v1/oauth/microsoft/callback`) on both sides. |
 | `400 INVALID_OAUTH_STATE` or `400 OAUTH_STATE_EXPIRED` | OAuth consent took longer than 10 minutes, callback was replayed, or `crm-api` signing secret changed mid-flow. | Start a fresh authorization from `/governance?section=mailboxes`. |
+| `403 MAILBOX_INSUFFICIENT_SCOPE` | Connected Microsoft 365 or Gmail OAuth token lacks required send scopes (for example an existing Entra connection granted only `Mail.Read` instead of `Mail.ReadWrite` + `Mail.Send`). | Add `Mail.ReadWrite` and `Mail.Send` in Microsoft Entra ID (with admin consent if required), then disconnect and reconnect the mailbox on `/governance?section=mailboxes`. |
 | `503 MAILBOX_CREDENTIALS_UNAVAILABLE` | Sealed OAuth token was revoked, expired without refresh, or Google external app is in 7-day Testing expiry. | Check **Delivery & Operations Health** on `/governance`, reconnect the mailbox on `/governance?section=mailboxes`, and move external Google apps out of Testing mode if tokens expire weekly. |
 | `503 CALENDAR_AVAILABILITY_UNAVAILABLE` on `/book/[token]` | Host's external calendar binding was revoked, token refresh failed, or provider returned a per-calendar error. | Reconnect the host's Google or Microsoft account on `/governance?section=mailboxes` and confirm Calendar scopes were granted. |
 | Startup error: `Hosted public URL preflight failed` | A hosted deployment left `CRM_PUBLIC_BASE_URL`, `CRM_APP_URL`, `CRM_PORTALS_URL`, or an OAuth redirect URI pointing at loopback. | Set all three canonical URLs to public HTTPS origins and remove legacy loopback variables. |

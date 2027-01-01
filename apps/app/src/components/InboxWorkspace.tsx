@@ -331,19 +331,33 @@ function threadSubject(subject: string) {
     .trim();
 }
 
-export function resolveDefaultReplySubject(
-  thread?: { latest_subject?: string | null; record_title?: string | null } | null,
+function extractOriginalEmailSubject(
+  thread?: { latest_subject?: string | null } | null,
 ): string {
-  if (!thread) return 'Re: ';
+  if (!thread) return '';
   const rawLatest = (thread.latest_subject ?? '').trim();
   const isRedacted =
     !rawLatest ||
     /\[subject redacted\b/i.test(rawLatest) ||
     /^Email details are restricted by your role policy$/i.test(rawLatest);
-  const cleanLatest = isRedacted ? '' : threadSubject(rawLatest);
-  const base = cleanLatest || (thread.record_title ?? '').trim();
-  if (!base) return 'Re: ';
-  return /^re:\s*/i.test(base) ? base : `Re: ${base}`;
+  if (isRedacted) return '';
+  const cleanLatest = threadSubject(rawLatest);
+  if (!cleanLatest || /^\(no subject\)$/i.test(cleanLatest)) return '';
+  return cleanLatest;
+}
+
+export function hasOriginalEmailSubject(
+  thread?: { latest_subject?: string | null } | null,
+): boolean {
+  return extractOriginalEmailSubject(thread).length > 0;
+}
+
+export function resolveDefaultReplySubject(
+  thread?: { latest_subject?: string | null; record_title?: string | null } | null,
+): string {
+  const cleanLatest = extractOriginalEmailSubject(thread);
+  if (!cleanLatest) return '';
+  return /^re:\s*/i.test(cleanLatest) ? cleanLatest : `Re: ${cleanLatest}`;
 }
 
 function messageLabel(message: InboxMessage): string {
@@ -660,6 +674,7 @@ export function InboxWorkspace({
     }
   };
 
+  const activeThreadHasOriginalSubject = hasOriginalEmailSubject(activeThread);
   const replySubject = replyDraft.subject ?? resolveDefaultReplySubject(activeThread);
   const replyBody = replyDraft.body ?? '';
   const retainedEmail = activeThread ? deliveryWarnings[activeThread.thread_key] : undefined;
@@ -747,6 +762,7 @@ export function InboxWorkspace({
         threadMailboxId: activeThread.mailbox_id ?? null,
         threadId: activeThread.provider_thread_id ?? activeThread.thread_id ?? undefined,
         inReplyToMessageId: activeThread.in_reply_to_message_id ?? undefined,
+        preserveThread: activeThreadHasOriginalSubject,
       });
     const warn = () => setDeliveryWarnings(prev => ({...prev, [activeThread.thread_key]:submission}));
     sending.current = true;
@@ -1398,11 +1414,20 @@ export function InboxWorkspace({
                           aria-label="Reply subject"
                           className="crm-input"
                           required
-                          placeholder="Subject line"
+                          placeholder={
+                            activeThreadHasOriginalSubject
+                              ? 'Subject line'
+                              : 'Enter a subject to start a new thread'
+                          }
                           value={replySubject}
                           readOnly={Boolean(retainedEmail) || sendingReply}
                           onChange={(e) => updateReplyDraft(activeThread.thread_key, { subject: e.target.value })}
                         />
+                        {!activeThreadHasOriginalSubject && (
+                          <small className="crm-help">
+                            No original email subject available — enter a subject to start a new thread.
+                          </small>
+                        )}
                       </div>
                     </div>
                     <div className="crm-form-field">
@@ -1983,6 +2008,7 @@ export function buildInboxReplyPayload(input: {
   threadMailboxId?: string | null;
   threadId?: string | null;
   inReplyToMessageId?: string | null;
+  preserveThread?: boolean;
 }): EmailSubmission {
   const payload: EmailSubmission = {
     to_email: input.toEmail.trim(),
@@ -1993,13 +2019,14 @@ export function buildInboxReplyPayload(input: {
   const threadMailboxId = input.threadMailboxId?.trim();
   const threadId = input.threadId?.trim();
   const inReplyTo = input.inReplyToMessageId?.trim();
+  const preserveThread = input.preserveThread !== false;
   const sameMailbox =
     input.threadMailboxId === undefined
       ? Boolean(mailboxId)
       : Boolean(mailboxId && threadMailboxId && mailboxId === threadMailboxId);
   if (mailboxId) payload.mailbox_id = mailboxId;
-  if (sameMailbox && threadId) payload.thread_id = threadId;
-  if (sameMailbox && inReplyTo && isRfc5322MessageId(inReplyTo)) {
+  if (preserveThread && sameMailbox && threadId) payload.thread_id = threadId;
+  if (preserveThread && sameMailbox && inReplyTo && isRfc5322MessageId(inReplyTo)) {
     payload.in_reply_to_message_id = inReplyTo;
   }
   return payload;
@@ -2021,12 +2048,18 @@ export function classifyInboxReplyResponse(
   const errorCode = body?.error?.code;
   const reconnectFlag = body?.error?.details?.reconnect_required === true;
   if (!ok || !body?.ok) {
-    if (errorCode === 'MAILBOX_CREDENTIALS_UNAVAILABLE' || reconnectFlag) {
+    if (
+      errorCode === 'MAILBOX_CREDENTIALS_UNAVAILABLE' ||
+      errorCode === 'MAILBOX_INSUFFICIENT_SCOPE' ||
+      reconnectFlag
+    ) {
       return {
         kind: 'error',
         message:
           body?.error?.message?.trim() ||
-          'Mailbox credentials are unavailable or disconnected. Reconnect this mailbox before sending.',
+          (errorCode === 'MAILBOX_INSUFFICIENT_SCOPE'
+            ? 'Mailbox connection lacks required send permissions. Reconnect and re-consent this mailbox before sending.'
+            : 'Mailbox credentials are unavailable or disconnected. Reconnect this mailbox before sending.'),
         reconnectRequired: true,
         reconnectHref: MAILBOX_RECONNECT_HREF,
       };
@@ -2097,6 +2130,7 @@ export function classifyMailboxSendResponse(
   if (!ok || !body?.ok) {
     const reconnectRequired =
       errorCode === 'MAILBOX_CREDENTIALS_UNAVAILABLE' ||
+      errorCode === 'MAILBOX_INSUFFICIENT_SCOPE' ||
       (status === 503 && errorCode !== 'UPSTREAM_UNAVAILABLE') ||
       reconnectFlag;
     return {

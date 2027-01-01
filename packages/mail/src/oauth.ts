@@ -11,6 +11,21 @@ import { MailPolicyError } from './index.js';
 
 export type OAuthProviderSlug = 'google' | 'microsoft';
 export type OAuthScopePreset = 'mail_and_calendar' | 'mail_only' | 'calendar_only';
+export type MailboxOAuthOperation = 'send' | 'sync';
+
+export const MICROSOFT_MAIL_SEND_SCOPES = ['Mail.ReadWrite', 'Mail.Send'] as const;
+export const GOOGLE_MAIL_SEND_SCOPES = ['https://www.googleapis.com/auth/gmail.send'] as const;
+
+export interface GrantedMailboxScopeValidation {
+  ok: boolean;
+  provider: OAuthProviderSlug;
+  operation: MailboxOAuthOperation;
+  grantedScopes: string[];
+  missingScopes: string[];
+  reconsentRequired: boolean;
+  code?: 'MAILBOX_INSUFFICIENT_SCOPE';
+  message?: string;
+}
 
 export interface SealedEnvelope {
   keyVersion: string;
@@ -178,11 +193,150 @@ export function resolveProviderScopes(
     return [...base, ...mail, ...cal];
   }
   const base = ['openid', 'email', 'profile', 'offline_access', 'User.Read'];
-  const mail = ['Mail.Read', 'Mail.Send'];
+  const mail = [...MICROSOFT_MAIL_SEND_SCOPES];
   const cal = ['Calendars.ReadWrite'];
   if (preset === 'mail_only') return [...base, ...mail];
   if (preset === 'calendar_only') return [...base, ...cal];
   return [...base, ...mail, ...cal];
+}
+
+export function normalizeOAuthScopeList(
+  scopes: string | readonly string[] | null | undefined,
+): string[] {
+  if (!scopes) return [];
+  const rawList = typeof scopes === 'string' ? [scopes] : scopes;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of rawList) {
+    if (typeof item !== 'string') continue;
+    for (const token of item.split(/[\s,]+/)) {
+      const cleaned = token.trim();
+      if (!cleaned || seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+function normalizeProviderForScopeCheck(
+  provider: OAuthProviderSlug | 'gmail' | 'm365' | 'microsoft_365',
+): OAuthProviderSlug {
+  return provider === 'google' || provider === 'gmail' ? 'google' : 'microsoft';
+}
+
+function normalizeMicrosoftScopeToken(scope: string): string {
+  return scope
+    .trim()
+    .replace(/^https:\/\/graph\.microsoft\.com\//i, '')
+    .toLowerCase();
+}
+
+export function hasRequiredM365SendScopes(
+  grantedScopes: string | readonly string[] | null | undefined,
+): boolean {
+  const normalized = new Set(normalizeOAuthScopeList(grantedScopes).map(normalizeMicrosoftScopeToken));
+  return normalized.has('mail.readwrite') && normalized.has('mail.send');
+}
+
+export function validateGrantedMailboxScopes(
+  provider: OAuthProviderSlug | 'gmail' | 'm365' | 'microsoft_365',
+  grantedScopes: string | readonly string[] | null | undefined,
+  operation: MailboxOAuthOperation = 'send',
+): GrantedMailboxScopeValidation {
+  const canonicalProvider = normalizeProviderForScopeCheck(provider);
+  const scopeList = normalizeOAuthScopeList(grantedScopes);
+
+  if (canonicalProvider === 'microsoft') {
+    const normalized = new Set(scopeList.map(normalizeMicrosoftScopeToken));
+    const missingScopes: string[] = [];
+    if (operation === 'send') {
+      if (!normalized.has('mail.readwrite')) missingScopes.push('Mail.ReadWrite');
+      if (!normalized.has('mail.send')) missingScopes.push('Mail.Send');
+    } else {
+      if (!normalized.has('mail.readwrite') && !normalized.has('mail.read')) {
+        missingScopes.push('Mail.ReadWrite');
+      }
+    }
+    if (missingScopes.length > 0) {
+      return {
+        ok: false,
+        provider: 'microsoft',
+        operation,
+        grantedScopes: scopeList,
+        missingScopes,
+        reconsentRequired: true,
+        code: 'MAILBOX_INSUFFICIENT_SCOPE',
+        message:
+          operation === 'send'
+            ? `Microsoft 365 mailbox lacks required delegated Graph scope(s): ${missingScopes.join(', ')}. Draft-then-Send requires Mail.ReadWrite and Mail.Send. Reconnect and re-consent Microsoft 365 in Governance -> Mailboxes.`
+            : `Microsoft 365 mailbox lacks required delegated Graph scope(s) to sync mail: ${missingScopes.join(', ')}. Reconnect and re-consent Microsoft 365 in Governance -> Mailboxes.`,
+      };
+    }
+    return {
+      ok: true,
+      provider: 'microsoft',
+      operation,
+      grantedScopes: scopeList,
+      missingScopes: [],
+      reconsentRequired: false,
+    };
+  }
+
+  const normalizedGoogle = new Set(scopeList.map((s) => s.toLowerCase()));
+  const missingScopes: string[] = [];
+  if (operation === 'send') {
+    if (
+      !normalizedGoogle.has('https://www.googleapis.com/auth/gmail.send') &&
+      !normalizedGoogle.has('https://mail.google.com/')
+    ) {
+      missingScopes.push('https://www.googleapis.com/auth/gmail.send');
+    }
+  } else {
+    if (
+      !normalizedGoogle.has('https://www.googleapis.com/auth/gmail.readonly') &&
+      !normalizedGoogle.has('https://www.googleapis.com/auth/gmail.modify') &&
+      !normalizedGoogle.has('https://mail.google.com/')
+    ) {
+      missingScopes.push('https://www.googleapis.com/auth/gmail.readonly');
+    }
+  }
+
+  if (missingScopes.length > 0) {
+    return {
+      ok: false,
+      provider: 'google',
+      operation,
+      grantedScopes: scopeList,
+      missingScopes,
+      reconsentRequired: true,
+      code: 'MAILBOX_INSUFFICIENT_SCOPE',
+      message: `Google Workspace mailbox lacks required Gmail OAuth scope(s): ${missingScopes.join(', ')}. Reconnect and re-consent Google Workspace in Governance -> Mailboxes.`,
+    };
+  }
+
+  return {
+    ok: true,
+    provider: 'google',
+    operation,
+    grantedScopes: scopeList,
+    missingScopes: [],
+    reconsentRequired: false,
+  };
+}
+
+export function assertGrantedMailboxScopes(
+  provider: OAuthProviderSlug | 'gmail' | 'm365' | 'microsoft_365',
+  grantedScopes: string | readonly string[] | null | undefined,
+  operation: MailboxOAuthOperation = 'send',
+): void {
+  const result = validateGrantedMailboxScopes(provider, grantedScopes, operation);
+  if (!result.ok) {
+    throw new MailPolicyError(
+      'MAILBOX_INSUFFICIENT_SCOPE',
+      result.message ?? 'Mailbox OAuth connection lacks required scopes; reconnect and re-consent.',
+    );
+  }
 }
 
 export function buildOAuthAuthorizeUrl(
