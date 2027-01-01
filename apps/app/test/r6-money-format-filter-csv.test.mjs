@@ -7,11 +7,14 @@ registerAppTsxLoader();
 const COMPONENTS_URL = new URL('../src/components/', import.meta.url).href;
 const STUB_NEXT_NAV = 'stub:r6-next/navigation';
 const STATIC_PANEL = 'stub:r6-static-panel';
+const STATIC_FRAME = 'stub:r6-static-frame';
 const uiUrl = import.meta.resolve('@archwayai/ui/ui');
+const frameUrl = import.meta.resolve('@archwayai/ui/frame');
 
 registerHooks({
   resolve: (specifier, context, next) => {
     if (specifier === '@archwayai/ui/ui') return { url: STATIC_PANEL, format: 'module', shortCircuit: true };
+    if (specifier === '@archwayai/ui/frame') return { url: STATIC_FRAME, format: 'module', shortCircuit: true };
     if (specifier === 'next/navigation') return { url: STUB_NEXT_NAV, format: 'commonjs', shortCircuit: true };
     if (context.parentURL?.startsWith(COMPONENTS_URL) && /^\.\/[\w-]+$/.test(specifier)) {
       return next('@/components/' + specifier.slice(2), context);
@@ -27,6 +30,19 @@ registerHooks({
           import { createElement, Fragment } from ${JSON.stringify(import.meta.resolve('react'))};
           export function SidePanel({ children, footer }) {
             return createElement(Fragment, null, children, footer);
+          }
+        `,
+        shortCircuit: true,
+      };
+    }
+    if (url === STATIC_FRAME) {
+      return {
+        format: 'module',
+        source: `
+          export * from ${JSON.stringify(frameUrl)};
+          import { createElement } from ${JSON.stringify(import.meta.resolve('react'))};
+          export function PageActions({ titleBadge, children }) {
+            return createElement('div', { className: 'aui-frame__actions' }, titleBadge, children);
           }
         `,
         shortCircuit: true,
@@ -68,6 +84,13 @@ const {
   parseCustomFieldValues,
 } = require('../src/lib/record-custom-fields.ts');
 const { formatCurrencyTotals } = require('../src/lib/csv-import.ts');
+const { CreateRecordDialog } = require('../src/components/CreateRecordDialog.tsx');
+const {
+  DirectoryFilterBuilder,
+  filterDescription,
+  suggestedFilters,
+} = require('../src/components/DirectoryFilterBuilder.tsx');
+const { DirectoryView } = require('../src/components/DirectoryView.tsx');
 const { EditRecordDialog } = require('../src/components/EditRecordDialog.tsx');
 
 describe('Astra R6 P0-1: apps/app canonical multi-currency formatting, filtering, and inline CSV', () => {
@@ -228,5 +251,208 @@ describe('Astra R6 P0-1: apps/app canonical multi-currency formatting, filtering
       }),
     );
     assert.ok(kwdCoHtml.includes('value="1.250"'), `Expected value="1.250" in KWD company dialog, got: ${kwdCoHtml}`);
+  });
+
+  it('R6 SSR regressions: DirectoryFilterBuilder, Edit/CreateRecordDialog steps, and DirectoryView custom money columns', () => {
+    const dealFields = getFilterFields('deal');
+
+    // 1a. DirectoryFilterBuilder with JPY: condition rule + nested rule + dynamic step="1" + currency placeholder
+    const jpyFilterHtml = renderToStaticMarkup(
+      createElement(DirectoryFilterBuilder, {
+        fields: dealFields,
+        ruleSet: {
+          combinator: 'and',
+          rules: [
+            { kind: 'condition', id: 'rule_1', field: 'amount_cents', op: 'gte', values: ['10000'] },
+            {
+              kind: 'nested',
+              id: 'rule_2',
+              node: { op: 'not', child: { op: 'gte', field: 'amount_cents', value: 10_000 } },
+            },
+          ],
+        },
+        sampleRows: [{ id: 'd_jpy', amount_cents: 10_000, currency: 'JPY' }],
+        recordLabel: 'deals',
+        currency: 'JPY',
+        onChange: () => {},
+      }),
+    );
+    assert.ok(jpyFilterHtml.includes('value="¥10,000"'), `Expected value="¥10,000" in JPY filter builder, got: ${jpyFilterHtml}`);
+    assert.ok(jpyFilterHtml.includes('step="1"'), `Expected step="1" in JPY filter builder, got: ${jpyFilterHtml}`);
+    assert.ok(!jpyFilterHtml.includes('step="0.01"'), `JPY filter builder must not emit step="0.01": ${jpyFilterHtml}`);
+    assert.ok(jpyFilterHtml.includes('placeholder="Amount (JPY)"'), `Expected Amount (JPY) placeholder, got: ${jpyFilterHtml}`);
+    assert.ok(
+      jpyFilterHtml.includes('not (Amount is at least ¥10,000)'),
+      `Expected nested JPY rule to render ¥10,000, got: ${jpyFilterHtml}`,
+    );
+    assert.ok(!jpyFilterHtml.includes('$100'), `JPY filter builder must not render $100: ${jpyFilterHtml}`);
+    assert.ok(!jpyFilterHtml.includes('Amount in dollars'), `Must not render hardcoded dollars placeholder: ${jpyFilterHtml}`);
+
+    // 1b. DirectoryFilterBuilder with KWD: 3-decimal value + dynamic step="0.001" + nested rule
+    const kwdFilterHtml = renderToStaticMarkup(
+      createElement(DirectoryFilterBuilder, {
+        fields: dealFields,
+        ruleSet: {
+          combinator: 'and',
+          rules: [
+            { kind: 'condition', id: 'rule_1', field: 'amount_cents', op: 'eq', values: ['1.255'] },
+            {
+              kind: 'nested',
+              id: 'rule_2',
+              node: { op: 'not', child: { op: 'eq', field: 'amount_cents', value: 1_255 } },
+            },
+          ],
+        },
+        sampleRows: [{ id: 'd_kwd', amount_cents: 1_255, currency: 'KWD' }],
+        recordLabel: 'deals',
+        currency: 'KWD',
+        onChange: () => {},
+      }),
+    );
+    assert.ok(kwdFilterHtml.includes('value="KWD 1.255"'), `Expected value="KWD 1.255" in KWD filter builder, got: ${kwdFilterHtml}`);
+    assert.ok(kwdFilterHtml.includes('step="0.001"'), `Expected step="0.001" in KWD filter builder, got: ${kwdFilterHtml}`);
+    assert.ok(!kwdFilterHtml.includes('step="0.01"'), `KWD filter builder must not emit step="0.01": ${kwdFilterHtml}`);
+    assert.ok(kwdFilterHtml.includes('placeholder="Amount (KWD)"'), `Expected Amount (KWD) placeholder, got: ${kwdFilterHtml}`);
+    assert.ok(
+      kwdFilterHtml.includes('not (Amount is KWD 1.255)'),
+      `Expected nested KWD rule to render KWD 1.255, got: ${kwdFilterHtml}`,
+    );
+
+    // 1c. filterDescription & suggestedFilters respect currency instead of hardcoded '$'
+    assert.equal(
+      filterDescription({ kind: 'condition', id: 'r1', field: 'amount_cents', op: 'gt', values: ['10000'] }, dealFields, 'JPY'),
+      'Amount is more than ¥10,000',
+    );
+    assert.deepEqual(
+      suggestedFilters(
+        { combinator: 'and', rules: [{ kind: 'condition', id: 'r1', field: 'amount_cents', op: 'gt', values: ['10000'] }] },
+        dealFields,
+        'JPY',
+      ),
+      ['Amount over ¥10,000'],
+    );
+    assert.deepEqual(
+      suggestedFilters(
+        { combinator: 'and', rules: [{ kind: 'condition', id: 'r1', field: 'amount_cents', op: 'eq', values: ['1.255'] }] },
+        dealFields,
+        'KWD',
+      ),
+      ['Amount is KWD 1.255'],
+    );
+
+    // 2a. EditRecordDialog company ARR renders dynamic step matching currency exponent
+    const editKwdCoHtml = renderToStaticMarkup(
+      createElement(EditRecordDialog, {
+        open: true,
+        slug: 'company',
+        objectMeta: { slug: 'company', singular_name: 'Company', fields: [] },
+        record: { id: 'c_kwd_2', name: 'Kuwait Co', arr_cents: 1_255, currency: 'KWD', lifecycle_stage: 'customer' },
+        onClose: () => {},
+        onSaved: () => {},
+      }),
+    );
+    assert.ok(editKwdCoHtml.includes('value="1.255"'), `Expected value="1.255" in KWD EditRecordDialog, got: ${editKwdCoHtml}`);
+    assert.ok(editKwdCoHtml.includes('step="0.001"'), `Expected step="0.001" in KWD EditRecordDialog, got: ${editKwdCoHtml}`);
+    assert.ok(!editKwdCoHtml.includes('step="0.01"'), `KWD EditRecordDialog must not emit step="0.01": ${editKwdCoHtml}`);
+
+    const editJpyCoHtml = renderToStaticMarkup(
+      createElement(EditRecordDialog, {
+        open: true,
+        slug: 'company',
+        objectMeta: { slug: 'company', singular_name: 'Company', fields: [] },
+        record: { id: 'c_jpy_2', name: 'Tokyo Co', arr_cents: 10_000, currency: 'JPY', lifecycle_stage: 'customer' },
+        onClose: () => {},
+        onSaved: () => {},
+      }),
+    );
+    assert.ok(editJpyCoHtml.includes('value="10000"'), `Expected value="10000" in JPY EditRecordDialog, got: ${editJpyCoHtml}`);
+    assert.ok(editJpyCoHtml.includes('step="1"'), `Expected step="1" in JPY EditRecordDialog, got: ${editJpyCoHtml}`);
+    assert.ok(!editJpyCoHtml.includes('step="0.01"'), `JPY EditRecordDialog must not emit step="0.01": ${editJpyCoHtml}`);
+
+    // 2b. CreateRecordDialog company ARR and deal Amount render dynamic step for KWD and JPY
+    const createKwdCompanyHtml = renderToStaticMarkup(
+      createElement(CreateRecordDialog, {
+        open: true,
+        initialObjectSlug: 'company',
+        defaultCurrency: 'KWD',
+        onClose: () => {},
+      }),
+    );
+    assert.ok(
+      createKwdCompanyHtml.includes('step="0.001"'),
+      `Expected step="0.001" in KWD CreateRecordDialog (company), got: ${createKwdCompanyHtml}`,
+    );
+    assert.ok(!createKwdCompanyHtml.includes('step="0.01"'), `KWD CreateRecordDialog (company) must not emit step="0.01"`);
+
+    const createJpyCompanyHtml = renderToStaticMarkup(
+      createElement(CreateRecordDialog, {
+        open: true,
+        initialObjectSlug: 'company',
+        defaultCurrency: 'JPY',
+        onClose: () => {},
+      }),
+    );
+    assert.ok(
+      createJpyCompanyHtml.includes('step="1"'),
+      `Expected step="1" in JPY CreateRecordDialog (company), got: ${createJpyCompanyHtml}`,
+    );
+    assert.ok(!createJpyCompanyHtml.includes('step="0.01"'), `JPY CreateRecordDialog (company) must not emit step="0.01"`);
+
+    const createKwdDealHtml = renderToStaticMarkup(
+      createElement(CreateRecordDialog, {
+        open: true,
+        initialObjectSlug: 'deal',
+        defaultCurrency: 'KWD',
+        onClose: () => {},
+      }),
+    );
+    assert.ok(
+      createKwdDealHtml.includes('step="0.001"'),
+      `Expected step="0.001" in KWD CreateRecordDialog (deal), got: ${createKwdDealHtml}`,
+    );
+    assert.ok(!createKwdDealHtml.includes('step="0.01"'), `KWD CreateRecordDialog (deal) must not emit step="0.01"`);
+
+    const createJpyDealHtml = renderToStaticMarkup(
+      createElement(CreateRecordDialog, {
+        open: true,
+        initialObjectSlug: 'deal',
+        defaultCurrency: 'JPY',
+        onClose: () => {},
+      }),
+    );
+    assert.ok(
+      createJpyDealHtml.includes('step="1"'),
+      `Expected step="1" in JPY CreateRecordDialog (deal), got: ${createJpyDealHtml}`,
+    );
+    assert.ok(!createJpyDealHtml.includes('step="0.01"'), `JPY CreateRecordDialog (deal) must not emit step="0.01"`);
+
+    // 3. DirectoryView custom money column uses rowCurrencyOf(row) so JPY 10000 renders ¥10,000 instead of $100
+    const customDirHtml = renderToStaticMarkup(
+      createElement(DirectoryView, {
+        activeSlug: 'contract',
+        objects: [
+          {
+            slug: 'contract',
+            singular_name: 'Contract',
+            plural_name: 'Contracts',
+            kind: 'custom',
+            fields: [{ slug: 'budget', label: 'Budget', field_type: 'money' }],
+          },
+        ],
+        lists: [],
+        initialRows: [
+          { id: 'ct_jpy', display_name: 'Tokyo Contract', currency: 'JPY', values_json: { budget: 10_000 } },
+          { id: 'ct_kwd', display_name: 'Kuwait Contract', currency: 'KWD', values_json: { budget: 1_255 } },
+        ],
+        initialQuery: '',
+        initialChips: [],
+        initialFilterAst: null,
+        dataSource: 'live',
+      }),
+    );
+    assert.ok(customDirHtml.includes('¥10,000'), `Expected ¥10,000 for JPY custom money column, got: ${customDirHtml}`);
+    assert.ok(customDirHtml.includes('KWD 1.255'), `Expected KWD 1.255 for KWD custom money column, got: ${customDirHtml}`);
+    assert.ok(!customDirHtml.includes('$100'), `JPY custom money column must not render $100: ${customDirHtml}`);
+    assert.ok(!customDirHtml.includes('$12.55'), `KWD custom money column must not render $12.55: ${customDirHtml}`);
   });
 });

@@ -5,12 +5,13 @@ import { CustomValueInput } from './CustomValueInput';
 import { Button, Checkbox, Popover, PopoverContent, PopoverTrigger, Tabs, TabsList, TabsTrigger } from '@archwayai/ui/ui';
 import { WorkDateInput } from './WorkDateInput';
 import { RecordPanel } from './RecordPanel';
+import { getCurrencyMinorUnitExponent } from '@archwayai/crm-contracts';
 import { parseMoneyToCents } from '@/lib/directory-inline-csv';
 
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
-import { formatHumanLabel } from '@/lib/format';
+import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
 import {
   extractFieldSelectOptions,
   getEditableCustomFields,
@@ -64,6 +65,11 @@ const BOOLEAN_SELECT_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'false', label: 'No' },
 ];
 
+function moneyInputStep(currency?: string): string {
+  const exp = getCurrencyMinorUnitExponent(currency);
+  return exp === 0 ? '1' : `0.${'0'.repeat(exp - 1)}1`;
+}
+
 export function CreateRecordDialog({
   open,
   initialObjectSlug = 'person',
@@ -72,6 +78,7 @@ export function CreateRecordDialog({
   allowSwitchObject = true,
   ownerOptions = [],
   defaultOpenRecord = false,
+  defaultCurrency = 'USD',
   objects: providedObjects,
   defaultPipelineSlug,
   pipelineStages,
@@ -85,6 +92,7 @@ export function CreateRecordDialog({
   allowSwitchObject?: boolean;
   ownerOptions?: CrmSelectOption[];
   defaultOpenRecord?: boolean;
+  defaultCurrency?: string;
   objects?: Array<Record<string, unknown>>;
   defaultPipelineSlug?: string;
   pipelineStages?: Array<{ slug: string; name: string; probabilityBps?: number }>;
@@ -93,6 +101,7 @@ export function CreateRecordDialog({
 }) {
   const router = useRouter();
   const fieldId = useId();
+  const initialCurrency = defaultCurrency.trim().toUpperCase() || 'USD';
   const [slug, setSlug] = useState(initialObjectSlug === 'lists' ? 'person' : initialObjectSlug);
   const [typesOpen, setTypesOpen] = useState(false);
   const [openAfterCreate, setOpenAfterCreate] = useState(defaultOpenRecord);
@@ -125,7 +134,7 @@ export function CreateRecordDialog({
   const [companyIndustry, setCompanyIndustry] = useState('');
   const [companyLifecycle, setCompanyLifecycle] = useState('prospect');
   const [companyArr, setCompanyArr] = useState('');
-  const [companyCurrency, setCompanyCurrency] = useState('USD');
+  const [companyCurrency, setCompanyCurrency] = useState(initialCurrency);
 
   // Deal fields
   const [dealTitle, setDealTitle] = useState('');
@@ -133,7 +142,7 @@ export function CreateRecordDialog({
   const [dealStage, setDealStage] = useState('');
   const [amountFocused, setAmountFocused] = useState(false);
   const [dealAmount, setDealAmount] = useState('');
-  const [dealCurrency, setDealCurrency] = useState('USD');
+  const [dealCurrency, setDealCurrency] = useState(initialCurrency);
   const [dealCloseDate, setDealCloseDate] = useState('');
   const [dealCompanyId, setDealCompanyId] = useState('');
   const [dealPersonId, setDealPersonId] = useState('');
@@ -164,20 +173,20 @@ export function CreateRecordDialog({
     setCompanyIndustry('');
     setCompanyLifecycle('prospect');
     setCompanyArr('');
-    setCompanyCurrency('USD');
+    setCompanyCurrency(initialCurrency);
 
     setDealTitle('');
     setDealPipeline(defaultPipelineSlug ?? '');
     setDealStage(pipelineStages?.[0]?.slug ?? '');
     setDealAmount('');
-    setDealCurrency('USD');
+    setDealCurrency(initialCurrency);
     setDealCloseDate('');
     setDealCompanyId(initialCompany?.id ?? '');
     setDealPersonId('');
 
     setCustomDisplayName('');
     setCustomValues({});
-  }, [open, initialObjectSlug, initialCompany?.id, defaultOpenRecord, defaultPipelineSlug, pipelineStages]);
+  }, [open, initialObjectSlug, initialCompany?.id, defaultOpenRecord, initialCurrency, defaultPipelineSlug, pipelineStages]);
 
 
   useEffect(() => {
@@ -638,11 +647,12 @@ export function CreateRecordDialog({
               </div>
             );
           }
+          const activeCurrency = slug === 'company' ? companyCurrency : slug === 'deal' ? dealCurrency : undefined;
           return (
             <div key={field.slug} className="crm-form-field">
               <label htmlFor={inputId} className="crm-form-label">
                 {field.label}
-                {field.field_type === 'money' ? ' (USD)' : ''}
+                {field.field_type === 'money' ? ` (${activeCurrency || 'USD'})` : ''}
               </label>
               {field.field_type === 'money' || field.field_type === 'date' ? (
                 <CustomValueInput id={inputId} kind={field.field_type} value={val} onChange={setVal} />
@@ -858,7 +868,7 @@ export function CreateRecordDialog({
                       placeholder="Not known"
                       type="number"
                       min="0"
-                      step="0.01"
+                      step={moneyInputStep(companyCurrency)}
                       className="crm-input crm-num"
                       value={companyArr}
                       onChange={(e) => setCompanyArr(e.target.value)}
@@ -870,7 +880,11 @@ export function CreateRecordDialog({
                       id={`${fieldId}-company-currency`}
                       ariaLabel="Currency"
                       value={companyCurrency}
-                      options={CURRENCY_SELECT_OPTIONS}
+                      options={
+                        companyCurrency && !CURRENCY_OPTIONS.includes(companyCurrency)
+                          ? [{ value: companyCurrency, label: companyCurrency }, ...CURRENCY_SELECT_OPTIONS]
+                          : CURRENCY_SELECT_OPTIONS
+                      }
                       onChange={setCompanyCurrency}
                       mono
                       style={{ width: '100%' }}
@@ -957,7 +971,10 @@ export function CreateRecordDialog({
                     <label htmlFor={`${fieldId}-deal-amount`} className="crm-form-label">Amount</label>
                     <div className="crm-deal-amount-field">
                     {!amountFocused && dealAmount && <span className="crm-deal-formatted" aria-hidden="true">
-                      {new Intl.NumberFormat('en-US', {style:'currency', currency:dealCurrency, minimumFractionDigits:0}).format(Number(dealAmount))}
+                      {(() => {
+                        const parsed = parseMoneyToCents(dealAmount, dealCurrency);
+                        return parsed.ok ? formatCurrencyCents(parsed.cents, dealCurrency) : dealAmount;
+                      })()}
                     </span>}
                     <input
                       onFocus={() => setAmountFocused(true)}
@@ -965,7 +982,7 @@ export function CreateRecordDialog({
                       id={`${fieldId}-deal-amount`}
                       type="number"
                       min="0"
-                      step="0.01"
+                      step={moneyInputStep(dealCurrency)}
                       className="crm-input crm-num"
                       value={dealAmount}
                       onChange={(e) => setDealAmount(e.target.value)}
@@ -978,7 +995,11 @@ export function CreateRecordDialog({
                       id={`${fieldId}-deal-currency`}
                       ariaLabel="Currency"
                       value={dealCurrency}
-                      options={CURRENCY_SELECT_OPTIONS}
+                      options={
+                        dealCurrency && !CURRENCY_OPTIONS.includes(dealCurrency)
+                          ? [{ value: dealCurrency, label: dealCurrency }, ...CURRENCY_SELECT_OPTIONS]
+                          : CURRENCY_SELECT_OPTIONS
+                      }
                       onChange={setDealCurrency}
                     />
                   </div>

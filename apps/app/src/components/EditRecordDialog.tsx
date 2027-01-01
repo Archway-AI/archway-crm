@@ -58,6 +58,11 @@ const BOOLEAN_SELECT_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'false', label: 'No' },
 ];
 
+function moneyInputStep(currency?: string): string {
+  const exp = getCurrencyMinorUnitExponent(currency);
+  return exp === 0 ? '1' : `0.${'0'.repeat(exp - 1)}1`;
+}
+
 function centsToInput(raw: unknown, currency?: string): string {
   if (raw === null || raw === undefined || raw === '') return '';
   const num = Number(raw);
@@ -404,7 +409,11 @@ export function EditRecordDialog({
     const initialCustomSource = isStandardObject
       ? existingCustomFields
       : ((record.values_json as Record<string, unknown> | undefined) ?? {});
-    const initialCustomStrings = initCustomFieldStrings(customFields, initialCustomSource);
+    const initialCustomStrings = initCustomFieldStrings(
+      customFields,
+      initialCustomSource,
+      record.currency ? String(record.currency) : undefined,
+    );
     const initialPhone = String(record.phone ?? record.phone_norm ?? existingCustomFields.phone ?? '');
     const initialLinkedin = String(record.linkedin_url ?? existingCustomFields.linkedin_url ?? '');
 
@@ -628,11 +637,12 @@ export function EditRecordDialog({
               </div>
             );
           }
+          const activeCurrency = slug === 'company' ? companyCurrency : slug === 'deal' ? dealCurrency : undefined;
           return (
             <div key={field.slug} className="crm-form-field">
               <label htmlFor={inputId} className="crm-form-label">
                 {field.label}
-                {field.field_type === 'money' ? ' (USD)' : ''}
+                {field.field_type === 'money' ? ` (${activeCurrency || 'USD'})` : ''}
               </label>
               <input
                 id={inputId}
@@ -650,7 +660,7 @@ export function EditRecordDialog({
                             : 'text'
                 }
                 min={field.field_type === 'money' ? '0' : undefined}
-                step={field.field_type === 'money' ? '0.01' : undefined}
+                step={field.field_type === 'money' ? moneyInputStep(activeCurrency) : undefined}
                 className={`crm-input ${field.field_type === 'money' || field.field_type === 'number' || field.field_type === 'date' ? 'crm-num' : ''}`}
                 value={val}
                 onChange={(e) => setVal(e.target.value)}
@@ -854,7 +864,7 @@ export function EditRecordDialog({
                       id={`${fieldId}-company-arr`}
                       type="number"
                       min="0"
-                      step="0.01"
+                      step={moneyInputStep(companyCurrency)}
                       className="crm-input crm-num"
                       value={companyArr}
                       onChange={(e) => setCompanyArr(e.target.value)}
@@ -901,10 +911,7 @@ export function EditRecordDialog({
                       id={`${fieldId}-deal-amount`}
                       type={editingAmount ? 'number' : 'text'}
                       min="0"
-                      step={(() => {
-                        const exp = getCurrencyMinorUnitExponent(dealCurrency);
-                        return exp === 0 ? '1' : `0.${'0'.repeat(exp - 1)}1`;
-                      })()}
+                      step={moneyInputStep(dealCurrency)}
                       className="crm-input crm-num crm-deal-amount"
                       onFocus={() => setEditingAmount(true)} onBlur={() => setEditingAmount(false)}
                       value={(() => {

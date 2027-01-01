@@ -3763,7 +3763,7 @@ function Directory({
         const isSelect = f?.field_type === 'select';
         const formatted =
           isMoney && typeof v === 'number'
-            ? formatCurrencyCents(v)
+            ? formatCurrencyCents(v, rowCurrencyOf(row))
             : v !== undefined && v !== null
               ? isSelect
                 ? formatHumanLabel(String(v))
@@ -4377,7 +4377,7 @@ function Directory({
                     <span>{plural} {queryText}</span>
                     {ruleSet.rules.length > 0 && <div>
                       <span>{ruleSet.combinator === 'or' ? 'Any of these' : 'All of these'}</span>
-                      <ul>{suggestedFilters(ruleSet, filterFields).map((label, index) => <li key={index}>{label}</li>)}</ul>
+                      <ul>{suggestedFilters(ruleSet, filterFields, filterCurrency).map((label, index) => <li key={index}>{label}</li>)}</ul>
                     </div>}
                     <label className="crm-form-field">Name
                     <input
@@ -4503,7 +4503,7 @@ function Directory({
 
             {searchBase && !loading && !readError && sortedRows.length > 0 && ruleSet.rules.length > 0 && <div className="crm-panel-buttons">
               <span className="crm-help">Suggested filters</span>
-              {suggestedFilters(ruleSet, filterFields).map((label, index) => <span key={index} className="crm-pill crm-suggested">{label}</span>)}
+              {suggestedFilters(ruleSet, filterFields, filterCurrency).map((label, index) => <span key={index} className="crm-pill crm-suggested">{label}</span>)}
               <Button style={{marginInlineStart:'auto'}} variant="secondary" onClick={() => setRulesOpen(true)}>Edit filters</Button>
               <Button variant="secondary" disabled={loading} onClick={() => changeQuery({kind:'rules', rules:ruleSet})}>Apply filters</Button>
             </div>}
@@ -5743,7 +5743,7 @@ function Directory({
                               const isSelect = f.field_type === 'select';
                               const text =
                                 isMoney && typeof v === 'number'
-                                  ? formatCurrencyCents(v)
+                                  ? formatCurrencyCents(v, rowCurrencyOf(previewRow))
                                   : v !== undefined && v !== null
                                     ? isSelect
                                       ? formatHumanLabel(String(v))
