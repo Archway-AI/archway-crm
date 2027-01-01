@@ -43,16 +43,19 @@ async function detectBrowserDriver() {
   try {
     const pw = await import('playwright-core');
     if (pw?.chromium) {
-      if (explicitChromiumBin && fs.existsSync(explicitChromiumBin)) {
-        return { kind: 'playwright', executablePath: explicitChromiumBin };
-      }
-      const execPath = pw.chromium.executablePath();
-      if (execPath && fs.existsSync(execPath)) {
-        return { kind: 'playwright', executablePath: execPath };
-      }
-      const revMatch = /(.*)[/\\]chromium-(\d+)[/\\]/.exec(execPath || '');
-      if (revMatch && fs.existsSync(path.join(revMatch[1], `chromium_headless_shell-${revMatch[2]}`))) {
-        return { kind: 'playwright', executablePath: undefined };
+      if (explicitChromiumBin) {
+        if (fs.existsSync(explicitChromiumBin)) {
+          return { kind: 'playwright', executablePath: explicitChromiumBin };
+        }
+      } else {
+        const execPath = pw.chromium.executablePath();
+        if (execPath && fs.existsSync(execPath)) {
+          return { kind: 'playwright', executablePath: execPath };
+        }
+        const revMatch = /(.*)[/\\]chromium-(\d+)[/\\]/.exec(execPath || '');
+        if (revMatch && fs.existsSync(path.join(revMatch[1], `chromium_headless_shell-${revMatch[2]}`))) {
+          return { kind: 'playwright', executablePath: undefined };
+        }
       }
     }
   } catch {

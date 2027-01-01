@@ -205,6 +205,7 @@ function stripUntrustedEnvelope(raw) {
 let pwBrowser = null;
 let pwContext = null;
 let pwPage = null;
+let browserSessionStarted = false;
 const pwConsoleErrors = [];
 const pwNetworkEntries = [];
 
@@ -245,6 +246,7 @@ async function closePlaywrightDriver() {
 
 async function runB(...args) {
   if (DRIVER.kind === 'gstack') {
+    if (args[0] !== 'closetab') browserSessionStarted = true;
     const { stdout } = await execFileAsync(DRIVER.browseBin, args, {
       maxBuffer: 10 * 1024 * 1024,
       env: { ...process.env, BROWSE_SESSION },
@@ -515,8 +517,17 @@ async function main() {
       if (prevApolloKey === undefined) delete process.env.CRM_ENRICH_APOLLO_KEY;
       else process.env.CRM_ENRICH_APOLLO_KEY = prevApolloKey;
 
-      await runB('goto', 'about:blank').catch(() => {});
-      await runB('closetab').catch(() => {});
+      if (DRIVER.kind === 'playwright') {
+        if (pwPage) {
+          await runB('goto', 'about:blank').catch(() => {});
+        }
+        if (pwBrowser || pwContext || pwPage) {
+          await runB('closetab').catch(() => {});
+        }
+      } else if (browserSessionStarted) {
+        await runB('goto', 'about:blank').catch(() => {});
+        await runB('closetab').catch(() => {});
+      }
       await killChildCleanly(portalsChild);
       portalsChild = undefined;
       await killChildCleanly(nextChild);
@@ -553,7 +564,7 @@ async function main() {
   try {
     await initKernel();
 
-    // 1. Provision isolated PostgreSQL 18 database + least-privilege role + all 32 migrations
+    // 1. Provision isolated PostgreSQL 18 database + least-privilege role + all 36 migrations
     serverPool = createCrmPool(ADMIN_URL);
     await serverPool.query(`DROP DATABASE IF EXISTS ${DB_NAME} WITH (FORCE)`);
     await serverPool.query(`DROP ROLE IF EXISTS ${APP_ROLE}`);
