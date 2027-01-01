@@ -21,6 +21,8 @@ Archway CRM is a clean-room Apache-2.0, self-hosted B2B CRM built on a single Po
 
 [![Archway CRM interactive buyer deal room and quote portal](docs/assets/crm-deal-room-portal.png)](https://portals.crm.archwayai.com/q/demo)
 
+**Can two agents work on one deal?** [Run the handoff example](examples/deal-handoff.md) to see two scripted clients race for a claim, hand off the review and find a missing close date before a proposed stage change. The example uses the CRM API and PostgreSQL 18. No model account or Console is required.
+
 ## Quickstart
 
 Install Docker and OpenSSL, then clone the repository and start the self-hosted stack with a seeded B2B SaaS workspace (`org_demo`). See [database bootstrap timing](docs/database.md#database-bootstrap-timing) for measured PostgreSQL 18 install times.

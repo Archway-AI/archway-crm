@@ -4,6 +4,7 @@ import { after, before, describe, it } from 'node:test';
 import { applyCrmMigrations, createCrmPool, CrmRepository } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
 import { CRM_MCP_TOOLS } from '@archwayai/crm-mcp';
+import { runHandoff } from '../../../examples/deal-handoff.mjs';
 import { createCrmApp } from '../dist/index.js';
 import { FixtureEvents } from './fixture-events.mjs';
 
@@ -166,6 +167,79 @@ describe('agent principals are default-deny over REST and MCP', { skip: !ADMIN_U
     assert.equal(Boolean(allowed.result.isError), false);
     const refused = await mcp(key, 'tools/call', { name: 'crm_create_task', arguments: { title: 'no' } });
     assert.match(refused.result.content[0].text, /not permitted/);
+  });
+
+  it('two agents hand off one deal without moving it', async (t) => {
+    const tools = ['crm_claim_record', 'crm_list_agent_runs', 'crm_log_handoff', 'crm_release_record', 'crm_simulate_action'];
+    const slugs = ['reviewer_a', 'reviewer_b'];
+    const created = await send(TOKEN, 'POST', '/v1/objects/deal/records', {
+      title: 'Synthetic wholesale application',
+      pipeline_slug: 'wholesale',
+      stage_slug: 'inbound_application',
+      amount_cents: 200000,
+      currency: 'USD',
+    });
+    assert.equal(created.status, 201);
+    const dealId = created.body.record.id;
+    const dealPath = `/v1/objects/deal/records/${dealId}`;
+    const readAsOwner = async (path) => {
+      const { status, body } = await send(TOKEN, 'GET', path);
+      assert.equal(status, 200);
+      return body;
+    };
+    const { record } = await readAsOwner(dealPath);
+    const { history } = await readAsOwner(`${dealPath}/history`);
+    assert.equal(record.stage_slug, 'inbound_application');
+    assert.ok(history.length > 0);
+
+    const filter = `?object_slug=deal&record_id=${dealId}`;
+    const observations = [];
+    const agents = await Promise.all(slugs.map(async (slug) => {
+      const { status, body } = await mint(slug, { role: 'rep', autonomy_rung: 'shadow_mode', allowed_tools: tools });
+      assert.equal(status, 201);
+      assert.equal(body.principal.role, 'rep');
+      assert.equal(body.principal.autonomy_rung, 'shadow_mode');
+      const listed = await mcp(body.api_key, 'tools/list');
+      assert.deepEqual(listed.result.tools.map((tool) => tool.name).sort(), tools);
+      return {
+        slug,
+        async callTool(name, args) {
+          if (name === 'crm_log_handoff' || name === 'crm_list_agent_runs' || name === 'crm_simulate_action') {
+            const { leases } = await readAsOwner(`/v1/agents/leases${filter}`);
+            observations.push([name, slug, leases.map((lease) => lease.holder_agent_slug)]);
+          }
+          return mcp(body.api_key, 'tools/call', { name, arguments: args });
+        },
+      };
+    }));
+
+    const { winner, recipient, conflict, missingCloseDate, wouldPass } = await runHandoff({ agents, dealId });
+    assert.deepEqual([winner, recipient].sort(), slugs);
+    assert.equal(conflict, 'RECORD_LEASE_HELD');
+    assert.equal(missingCloseDate, true);
+    assert.equal(wouldPass, false);
+    assert.deepEqual(observations, [
+      ['crm_log_handoff', winner, [winner]],
+      ['crm_list_agent_runs', recipient, []],
+      ['crm_simulate_action', recipient, [recipient]],
+    ]);
+
+    const { runs } = await readAsOwner(`/v1/agents/runs${filter}`);
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0].agent_slug, winner);
+    assert.equal(runs[0].handoff_to_agent, recipient);
+    assert.equal(runs[0].run_kind, 'handoff');
+    assert.equal(runs[0].status, 'handoff');
+    assert.equal(runs[0].object_slug, 'deal');
+    assert.equal(runs[0].record_id, dealId);
+    const { leases } = await readAsOwner(`/v1/agents/leases${filter}`);
+    assert.equal(leases.length, 0);
+    assert.deepEqual((await readAsOwner(dealPath)).record, record);
+    assert.deepEqual((await readAsOwner(`${dealPath}/history`)).history, history);
+    t.diagnostic(
+      `${winner} claimed the deal. ${recipient} saw ${conflict} and received the handoff. ` +
+      `Proposal preview found a missing close_date. Deal and history unchanged. ${leases.length} active leases.`,
+    );
   });
 
   it('does not let a resource named query pass as a query route', async () => {
