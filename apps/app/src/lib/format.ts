@@ -34,12 +34,13 @@ export function formatRelativeTime(iso: string | null | undefined): string {
   if (!iso) return '-';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return String(iso);
-  const diffMin = Math.round((Date.now() - d.getTime()) / 60_000);
-  if (d.getUTCFullYear() !== new Date().getUTCFullYear()) return formatShortDate(iso);
+  const now = new Date();
+  const diffMin = Math.round((now.getTime() - d.getTime()) / 60_000);
   if (Math.abs(diffMin) < 1) return 'just now';
   if (diffMin > 0 && diffMin < 60) return `${diffMin}m ago`;
   const diffHr = Math.round(diffMin / 60);
   if (diffHr > 0 && diffHr < 48) return `${diffHr}h ago`;
+  if (d.getUTCFullYear() !== now.getUTCFullYear()) return formatShortDate(iso);
   const diffDays = Math.round(diffHr / 24);
   if (diffDays > 0 && diffDays < 30) return `${diffDays}d ago`;
   return formatShortDate(iso);
