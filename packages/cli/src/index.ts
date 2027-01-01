@@ -1492,7 +1492,7 @@ export async function runCli(argv: string[]): Promise<number> {
   emitFormatted(
     {
       cli: 'archway-crm',
-      version: '2.5.0',
+      version: '2.7.0',
       commands: [
         'migrate --database-url <adminUrl> --app-password <secret>',
         'seed --database-url <appUrl> [--org org_demo] [--pack b2b-core] [--portal-secret <secret>]',

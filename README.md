@@ -23,7 +23,7 @@ Archway CRM is a clean-room Apache-2.0, self-hosted B2B CRM built on a single Po
 
 ## Quickstart
 
-Install Docker and OpenSSL, then clone the repository and start the self-hosted stack with a seeded B2B SaaS workspace (`org_demo`). See [database bootstrap timing](docs/database.md#database-bootstrap-timing) for measured PostgreSQL 18 install times.
+Install Docker and OpenSSL, then clone the repository and start the self-hosted stack with a seeded B2B SaaS workspace (`org_demo`). See [database bootstrap timing](docs/database.md#database-bootstrap-timing) and [runtime benchmarks](docs/BENCHMARKS.md) for measured PostgreSQL 18 and Rust/WASM latency.
 
 ```sh
 git clone https://github.com/Archway-AI/archway-crm.git
@@ -183,6 +183,7 @@ PYTHONPATH=packages/sdk-python python3 -m unittest discover -s packages/sdk-pyth
 ## Documentation
 
 - [docs/MIGRATING.md](docs/MIGRATING.md) walks through migrating from HubSpot, Attio, Folk, and Apollo in five minutes, configuring BYO Apollo keys, loading the Chrome Clipper, and connecting MCP clients.
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) reports reproducible PostgreSQL 18 `FORCE RLS` query latencies, pipelined round-trip counts, and Rust/WASM `crm-kernel` micro-benchmarks.
 - [docs/LAUNCH-KIT.md](docs/LAUNCH-KIT.md) holds the Show HN post drafts, Product Hunt listing copy, gallery captions, and release checklist.
 - [docs/database.md](docs/database.md) explains PostgreSQL 18 `FORCE ROW LEVEL SECURITY` across 93 tenant tables, migrations `0001` through `0029`, and least-privilege role separation.
 - [deploy/DEPLOY.md](deploy/DEPLOY.md) explains single-host Docker Compose self-hosting and cloud deployment on Vercel, Neon, and DigitalOcean.
