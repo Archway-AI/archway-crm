@@ -103,6 +103,8 @@ services:
         value: resend
       - key: CRM_MAIL_FROM
         value: quotes@crm.archwayai.com
+      - key: CRM_HOSTED_MODE
+        value: "1"
       - key: CRM_MAIL_REPLY_TO_DOMAIN
         value: inbound.crm.archwayai.com
       - key: RESEND_API_KEY
@@ -176,6 +178,8 @@ workers:
     envs:
       - key: NODE_ENV
         value: production
+      - key: CRM_HOSTED_MODE
+        value: "1"
       - key: DATABASE_URL
         scope: RUN_TIME
         type: SECRET

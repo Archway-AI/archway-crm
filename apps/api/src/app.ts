@@ -1031,8 +1031,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       return safeMailbox;
     }
     const bccAddress =
-      rawReplyToDomain && cfg.replySigningSecret?.trim()
-        ? buildSignedBccAddress(actor.orgId, String(mailbox.id), rawReplyToDomain, cfg.replySigningSecret)
+      configuredReplyToDomain && cfg.replySigningSecret?.trim()
+        ? buildSignedBccAddress(actor.orgId, String(mailbox.id), configuredReplyToDomain, cfg.replySigningSecret)
         : undefined;
     return {
       ...safeMailbox,
@@ -5633,9 +5633,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const parsed = createMailboxRequestSchema.parse(await c.req.json());
     const mailbox = await phase2.createMailbox(actor, parsed);
     const bccAddress =
-      isAgentActor(actor) || !rawReplyToDomain || !cfg.replySigningSecret?.trim()
+      isAgentActor(actor) || !configuredReplyToDomain || !cfg.replySigningSecret?.trim()
         ? undefined
-        : buildSignedBccAddress(actor.orgId, String(mailbox.id), rawReplyToDomain, cfg.replySigningSecret);
+        : buildSignedBccAddress(actor.orgId, String(mailbox.id), configuredReplyToDomain, cfg.replySigningSecret);
     return c.json({ ok: true, mailbox, ...(bccAddress ? { bcc_address: bccAddress } : {}) }, 201);
   });
 
@@ -5697,9 +5697,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
       daily_send_cap: dailySendCap,
     });
     const bccAddress =
-      isAgentActor(actor) || !rawReplyToDomain || !cfg.replySigningSecret?.trim()
+      isAgentActor(actor) || !configuredReplyToDomain || !cfg.replySigningSecret?.trim()
         ? undefined
-        : buildSignedBccAddress(actor.orgId, String(mailbox.id), rawReplyToDomain, cfg.replySigningSecret);
+        : buildSignedBccAddress(actor.orgId, String(mailbox.id), configuredReplyToDomain, cfg.replySigningSecret);
 
     let calendar: Record<string, unknown> | null = null;
     if (creds.caldavUrl) {

@@ -20,6 +20,7 @@ import {
 import {
   computeDeterministicGoogleCalendarEventId,
   GoogleCalendarAdapter,
+  verifySignedBccAddress,
   verifySignedRecordReplyTo,
 } from '@archwayai/crm-mail';
 import { createBuyerEffectDispatcher, createCrmApp } from '../dist/index.js';
@@ -187,17 +188,25 @@ describe('R9 P1-3, P1-4, P1-5 live PG18 behavioral verification', () => {
     const serverUrl = new URL(ADMIN_URL);
     serverUrl.pathname = '/postgres';
     serverPool = createCrmPool(serverUrl.toString());
+    serverPool.on('error', () => {});
     await serverPool.query(`CREATE DATABASE ${scratch}`);
 
     const dbUrl = new URL(ADMIN_URL);
     dbUrl.pathname = `/${scratch}`;
     adminPool = createCrmPool(dbUrl.toString());
-    await applyCrmMigrations(adminPool, { appRole: scratch, appPassword });
+    adminPool.on('error', () => {});
+    try {
+      await applyCrmMigrations(adminPool, { appRole: scratch, appPassword });
+    } finally {
+      await adminPool.end().catch(() => {});
+      adminPool = null;
+    }
 
     const appUrl = new URL(dbUrl.toString());
     appUrl.username = scratch;
     appUrl.password = appPassword;
     appPool = createCrmPool(appUrl.toString());
+    appPool.on('error', () => {});
 
     repo = new CrmRepository(appPool);
     wave6 = new CrmWave6Repository(appPool);
@@ -276,13 +285,13 @@ describe('R9 P1-3, P1-4, P1-5 live PG18 behavioral verification', () => {
     for (const ev of createdEvents) {
       await ev.settleHooks().catch(() => {});
     }
-    await appPool?.end();
-    await adminPool?.end();
+    await appPool?.end().catch(() => {});
+    await adminPool?.end().catch(() => {});
     if (serverPool && scratch) {
       await serverPool.query(`DROP DATABASE IF EXISTS ${scratch} WITH (FORCE)`).catch(() => {});
       await serverPool.query(`DROP ROLE IF EXISTS ${scratch}`).catch(() => {});
-      await serverPool.end().catch(() => {});
     }
+    await serverPool?.end().catch(() => {});
   });
 
   it('P1-3: rolls back BOTH task mutation and proposal status on crash after createTask inside atomic TX, then retry succeeds with exact 1 task', async () => {
@@ -823,9 +832,36 @@ describe('R9 P1-3, P1-4, P1-5 live PG18 behavioral verification', () => {
       });
       assert.equal(decideQuoteRes.status, 200, JSON.stringify(decideQuoteRes.json));
       assert.equal(mail.sent.at(-1).replyTo, MAIL_FROM, `quote decide with domain=${String(badDomain)}`);
+
+      // 4. Mailbox BCC address is omitted when self-hosted without a configured inbound domain
+      const mboxTag = badDomain ? badDomain.replace(/[^a-z0-9]/gi, '_') : 'null';
+      const mboxCreateRes = await callApp(app, 'POST', '/v1/mailboxes', {
+        email_address: `bcc-${mboxTag}@acme-founder.com`,
+        provider: 'bcc',
+        privacy_tier: 'metadata_only',
+      });
+      assert.equal(mboxCreateRes.status, 201, JSON.stringify(mboxCreateRes.json));
+      assert.equal(
+        mboxCreateRes.json.bcc_address,
+        undefined,
+        `POST /v1/mailboxes must omit bcc_address when domain=${String(badDomain)}`,
+      );
+      const mboxListRes = await callApp(app, 'GET', '/v1/mailboxes');
+      assert.equal(mboxListRes.status, 200);
+      const createdRow = mboxListRes.json.mailboxes.find((m) => m.id === mboxCreateRes.json.mailbox.id);
+      assert.ok(createdRow, 'created mailbox should be listed');
+      assert.equal(
+        createdRow.bcc_address,
+        undefined,
+        `GET /v1/mailboxes must omit bcc_address when domain=${String(badDomain)}`,
+      );
+      const unconfiguredIntRes = await callApp(app, 'GET', '/v1/integrations/status');
+      assert.equal(unconfiguredIntRes.status, 200);
+      assert.equal(unconfiguredIntRes.json.mail_transport.reply_to_domain, null);
+      assert.equal(unconfiguredIntRes.json.mail_transport.cloudflare_bcc_ready, false);
     }
 
-    // Configured real operator inbound MX domain stamps verified signed reply+ address
+    // Configured real operator inbound MX domain stamps verified signed reply+ and bcc+ addresses
     const configuredMail = createStubMailTransport('resend');
     const configuredApp = createCrmApp({
       repo,
@@ -867,9 +903,81 @@ describe('R9 P1-3, P1-4, P1-5 live PG18 behavioral verification', () => {
       recordId: okProp.id,
     });
 
+    const configuredMboxRes = await callApp(configuredApp, 'POST', '/v1/mailboxes', {
+      email_address: 'bcc-custom@acme-founder.com',
+      provider: 'bcc',
+      privacy_tier: 'metadata_only',
+    });
+    assert.equal(configuredMboxRes.status, 201, JSON.stringify(configuredMboxRes.json));
+    assert.ok(
+      typeof configuredMboxRes.json.bcc_address === 'string' &&
+        configuredMboxRes.json.bcc_address.endsWith('@inbound.acme-crm.com'),
+      `expected custom signed bcc_address, got ${JSON.stringify(configuredMboxRes.json.bcc_address)}`,
+    );
+    assert.deepEqual(verifySignedBccAddress(configuredMboxRes.json.bcc_address, REPLY_SECRET), {
+      ok: true,
+      orgId: ORG,
+      mailboxId: configuredMboxRes.json.mailbox.id,
+    });
+
     const integrationsRes = await callApp(configuredApp, 'GET', '/v1/integrations/status');
     assert.equal(integrationsRes.status, 200);
     assert.equal(integrationsRes.json.mail_transport.reply_to_domain, 'inbound.acme-crm.com');
     assert.equal(integrationsRes.json.mail_transport.cloudflare_bcc_ready, true);
+    const listedCustomMbox = integrationsRes.json.mailboxes.find((m) => m.id === configuredMboxRes.json.mailbox.id);
+    assert.equal(listedCustomMbox?.bcc_address, configuredMboxRes.json.bcc_address);
+
+    // Hosted mode (CRM_HOSTED_MODE=1 -> allowArchwayHostedReplyDomain: true) keeps signed inbound.crm.archwayai.com reply+ and bcc+ routing active
+    const hostedMail = createStubMailTransport('resend');
+    const hostedApp = createCrmApp({
+      repo,
+      mail: hostedMail,
+      events: makeEvents(),
+      ledger: createAutoApprovingLedger(),
+      mailFrom: 'quotes@crm.archwayai.com',
+      replyToDomain: 'inbound.crm.archwayai.com',
+      allowArchwayHostedReplyDomain: true,
+      replySigningSecret: REPLY_SECRET,
+      portalSigningSecret: PORTAL_SECRET,
+      auth: { standaloneToken: TOKEN, defaultOrgId: ORG },
+    }).app;
+
+    const hostedSendRes = await callApp(hostedApp, 'POST', `/v1/objects/deal/records/${dealId}/compose-email`, {
+      to_email: 'jordan@acmebuyer.io',
+      subject: 'Hosted mode signed reply-to',
+      text: 'Checking hosted reply routing.',
+    });
+    assert.equal(hostedSendRes.status, 201, JSON.stringify(hostedSendRes.json));
+    assert.ok(hostedMail.sent.at(-1).replyTo.endsWith('@inbound.crm.archwayai.com'));
+    assert.deepEqual(verifySignedRecordReplyTo(hostedMail.sent.at(-1).replyTo, REPLY_SECRET), {
+      ok: true,
+      orgId: ORG,
+      targetKind: 'deal',
+      recordId: dealId,
+    });
+
+    const hostedMboxRes = await callApp(hostedApp, 'POST', '/v1/mailboxes', {
+      email_address: 'bcc-hosted@crm.archwayai.com',
+      provider: 'bcc',
+      privacy_tier: 'metadata_only',
+    });
+    assert.equal(hostedMboxRes.status, 201, JSON.stringify(hostedMboxRes.json));
+    assert.ok(
+      typeof hostedMboxRes.json.bcc_address === 'string' &&
+        hostedMboxRes.json.bcc_address.endsWith('@inbound.crm.archwayai.com'),
+      `expected hosted signed bcc_address, got ${JSON.stringify(hostedMboxRes.json.bcc_address)}`,
+    );
+    assert.deepEqual(verifySignedBccAddress(hostedMboxRes.json.bcc_address, REPLY_SECRET), {
+      ok: true,
+      orgId: ORG,
+      mailboxId: hostedMboxRes.json.mailbox.id,
+    });
+
+    const hostedIntRes = await callApp(hostedApp, 'GET', '/v1/integrations/status');
+    assert.equal(hostedIntRes.status, 200);
+    assert.equal(hostedIntRes.json.mail_transport.reply_to_domain, 'inbound.crm.archwayai.com');
+    assert.equal(hostedIntRes.json.mail_transport.cloudflare_bcc_ready, true);
+    const listedHostedMbox = hostedIntRes.json.mailboxes.find((m) => m.id === hostedMboxRes.json.mailbox.id);
+    assert.equal(listedHostedMbox?.bcc_address, hostedMboxRes.json.bcc_address);
   });
 });

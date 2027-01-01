@@ -44,7 +44,7 @@
 Expected startup time depends on whether you pull prebuilt images or compile from source:
 
 - **Prebuilt images (`< 2 minutes`):** Pull multi-arch GHCR images (`CRM_IMAGE_TAG` in [deploy/docker-compose.prod.yml](deploy/docker-compose.prod.yml)), run PostgreSQL 18 migrations, and start the stack. Published by [`.github/workflows/release-images.yml`](.github/workflows/release-images.yml) on release tags (latest tag `v2.6.1`; `v2.7.0` stays held pending operator gates in [docs/OSS-RELEASE-CHECKLIST.md](docs/OSS-RELEASE-CHECKLIST.md)).
-- **First cold build from source (`~7–8 minutes` on `arm64`, `459.79s` measured):** `./deploy/single-host/up.sh` compiles the Rust/WASM query kernel and builds all workspace images locally (`9.95s` warm rebuild on `arm64`; `158.81s` under Rosetta 2 `amd64` with WASM cache reuse).
+- **First cold build from source (`~7-8 minutes` on `arm64`, `459.79s` measured):** `./deploy/single-host/up.sh` compiles the Rust/WASM query kernel and builds all workspace images locally (`9.95s` warm rebuild on `arm64`; `158.81s` under Rosetta 2 `amd64` with WASM cache reuse).
 
 Install Docker, OpenSSL, `curl`, and `python3`, then start an empty standalone workspace on PostgreSQL 18 (active 6-stage `sales` pipeline, zero demo records, `CRM_MAIL_PROVIDER=sandbox`, `CRM_DISABLE_AUTOMATED_OUTBOUND=1`, fail-closed auth):
 

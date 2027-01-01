@@ -59,7 +59,7 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     repo: new CrmRepository(appPool),
     mail,
     mailFrom: 'quotes@crm.archway.local',
-    replyToDomain: 'inbound.archway.local',
+    replyToDomain: 'inbound.archway.example',
     replySigningSecret: 'p2_reply_secret_2026',
     portalSigningSecret: 'p2_portal_secret_2026',
     connectBrokerUrl: 'https://connect.phase2.fixture.invalid',
