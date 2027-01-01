@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { after, before, describe, it } from 'node:test';
+import { after, afterEach, before, describe, it } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import {
   applyCrmMigrations,
@@ -16,6 +16,7 @@ import {
 import { SandboxMailTransport } from '@archwayai/crm-mail';
 import { createCrmApp } from '../dist/index.js';
 import { buildCrmOpenApiSpec } from '../dist/openapi.js';
+import { FixtureEvents } from './fixture-events.mjs';
 
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
 const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
@@ -182,11 +183,13 @@ describe(
     let serverPool;
     let adminPool;
     let appPool;
+    let events;
 
     function makeApiInstance(orgId, repoOverride) {
       const repo = repoOverride ?? new CrmRepository(appPool);
       return createCrmApp({
         repo,
+        events,
         mail: new SandboxMailTransport(),
         mailFrom: 'quotes@archway.example',
         replyToDomain: 'inbound.archway.example',
@@ -206,18 +209,22 @@ describe(
 
     before(async () => {
       if (!ADMIN_URL) throw new Error('CRM_TEST_DATABASE_URL is required when CRM_REQUIRE_PG=1');
-      serverPool = createCrmPool(ADMIN_URL, { max: 2, pipeline: false });
+      events = new FixtureEvents();
+      serverPool = createCrmPool(ADMIN_URL, { max: 2 });
+      serverPool.on('error', () => {});
       await serverPool.query(`CREATE DATABASE ${scratchDb}`);
 
       const adminUrl = new URL(ADMIN_URL);
       adminUrl.pathname = `/${scratchDb}`;
-      adminPool = createCrmPool(adminUrl.toString(), { max: 4, pipeline: false });
+      adminPool = createCrmPool(adminUrl.toString(), { max: 4 });
+      adminPool.on('error', () => {});
       await applyCrmMigrations(adminPool, { appRole, appPassword });
 
       const appUrl = new URL(adminUrl.toString());
       appUrl.username = appRole;
       appUrl.password = appPassword;
-      appPool = createCrmPool(appUrl.toString(), { max: 6, pipeline: false });
+      appPool = createCrmPool(appUrl.toString(), { max: 6 });
+      appPool.on('error', () => {});
 
       const pack = JSON.parse(
         readFileSync(new URL('../../../packs/b2b-core.crm.json', import.meta.url), 'utf8'),
@@ -233,9 +240,15 @@ describe(
         );
         assert.equal(res.status, 200, `failed to seed pack for ${orgId}`);
       }
+      await events.settleHooks().catch(() => {});
+    });
+
+    afterEach(async () => {
+      await events?.settleHooks().catch(() => {});
     });
 
     after(async () => {
+      await events?.settleHooks().catch(() => {});
       await appPool?.end().catch(() => {});
       await adminPool?.end().catch(() => {});
       await serverPool?.query(`DROP DATABASE IF EXISTS ${scratchDb} WITH (FORCE)`).catch(() => {});
@@ -598,6 +611,7 @@ describe(
       const makeGovernedApp = () =>
         createCrmApp({
           repo: new CrmRepository(appPool),
+          events,
           mail: {
             provider: 'resend',
             send: async (msg) => {
