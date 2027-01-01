@@ -173,16 +173,41 @@ export async function authenticateStandaloneUserBearer(
   };
 }
 
-function resolveOrgId(c: StandaloneApiContext, bodyOrgId: unknown, defaultOrgId: string): string {
-  const raw =
-    c.req.header('x-archway-org-id')?.trim() ||
-    (typeof bodyOrgId === 'string' ? bodyOrgId.trim() : '') ||
-    c.req.query('org_id')?.trim() ||
-    defaultOrgId;
-  if (!ORG_ID_RE.test(raw)) {
+function parseJsonObjectBody(raw: unknown): Record<string, unknown> {
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+}
+
+function resolvePinnedOrgId(
+  c: StandaloneApiContext,
+  bodyOrgId: unknown,
+  defaultOrgId: string,
+): string {
+  const pinnedOrgId = defaultOrgId.trim();
+  if (!ORG_ID_RE.test(pinnedOrgId)) {
     throw new CrmDomainError(422, 'INVALID_ORG_ID', 'Invalid org_id format');
   }
-  return raw;
+  if (bodyOrgId !== undefined && bodyOrgId !== null && typeof bodyOrgId !== 'string') {
+    throw new CrmDomainError(422, 'INVALID_ORG_ID', 'Invalid org_id format');
+  }
+
+  const requestedValues = [
+    c.req.header('x-archway-org-id')?.trim() ?? '',
+    typeof bodyOrgId === 'string' ? bodyOrgId.trim() : '',
+    c.req.query('org_id')?.trim() ?? '',
+  ];
+  for (const requested of requestedValues) {
+    if (!requested) continue;
+    if (requested !== pinnedOrgId) {
+      throw new CrmDomainError(
+        403,
+        'ORG_MISMATCH',
+        'Requested organization does not match this standalone workspace',
+      );
+    }
+  }
+  return pinnedOrgId;
 }
 
 function parseEmail(raw: unknown): string {
@@ -239,7 +264,7 @@ export function registerStandaloneAuthAndWarrantRoutes(
   deps: StandaloneRoutesDeps,
 ): void {
   app.get('/v1/auth/standalone/status', async (c) => {
-    const orgId = resolveOrgId(c, undefined, deps.defaultOrgId);
+    const orgId = resolvePinnedOrgId(c, undefined, deps.defaultOrgId);
     if (!deps.standaloneAuthEnabled || !deps.standaloneAuthRepo) {
       return c.json({ ok: true, enabled: false, setup_required: false, org_id: orgId });
     }
@@ -256,8 +281,8 @@ export function registerStandaloneAuthAndWarrantRoutes(
     if (!deps.standaloneAuthEnabled || !deps.standaloneAuthRepo) {
       throw new CrmDomainError(403, 'STANDALONE_AUTH_DISABLED', 'Standalone authentication is disabled');
     }
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const orgId = resolveOrgId(c, body.org_id, deps.defaultOrgId);
+    const body = parseJsonObjectBody(await c.req.json().catch(() => ({})));
+    const orgId = resolvePinnedOrgId(c, body.org_id, deps.defaultOrgId);
     const email = parseEmail(body.email);
     const password = parsePassword(body.password, { requireMinLength: true });
     const displayName = parseDisplayName(body.display_name);
@@ -276,8 +301,8 @@ export function registerStandaloneAuthAndWarrantRoutes(
     if (!deps.standaloneAuthEnabled || !deps.standaloneAuthRepo) {
       throw new CrmDomainError(403, 'STANDALONE_AUTH_DISABLED', 'Standalone authentication is disabled');
     }
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const orgId = resolveOrgId(c, body.org_id, deps.defaultOrgId);
+    const body = parseJsonObjectBody(await c.req.json().catch(() => ({})));
+    const orgId = resolvePinnedOrgId(c, body.org_id, deps.defaultOrgId);
     const email = parseEmail(body.email);
     const password = parsePassword(body.password, { requireMinLength: false });
 

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { after, before, describe, it } from 'node:test';
 import { applyCrmMigrations, createCrmPool, CrmRepository, withOrgTx } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
+import { PostgresLocalActionLedger, runWithLocalLedgerActor } from '@archwayai/crm-mcp';
 import { createCrmApp } from '../dist/index.js';
 import { FixtureEvents } from './fixture-events.mjs';
 
@@ -43,10 +44,12 @@ describe('standalone auth, SCIM deactivation, and PostgreSQL local warrants (liv
     const url = new URL(ADMIN_URL);
     url.pathname = `/${scratch}`;
     adminPool = createCrmPool(url.toString());
+    adminPool.on('error', () => {});
     await applyCrmMigrations(adminPool, { appRole: scratch, appPassword });
     url.username = scratch;
     url.password = appPassword;
     appPool = createCrmPool(url.toString());
+    appPool.on('error', () => {});
     mail = new SandboxMailTransport();
     events = new FixtureEvents();
 
@@ -126,10 +129,68 @@ describe('standalone auth, SCIM deactivation, and PostgreSQL local warrants (liv
     assert.equal(winner.json.user.role, 'admin');
     assert.equal('password_scrypt_hash' in winner.json.user, false);
 
-    // 4. Status now reports setup_required: false
+    // 4. Status now reports setup_required: false (and omits x-archway-org-id cleanly using defaultOrgId)
     const statusAfter = await call('GET', '/v1/auth/standalone/status', { orgId: ORG });
     assert.equal(statusAfter.status, 200);
     assert.equal(statusAfter.json.setup_required, false);
+
+    const statusDefaultOrg = await call('GET', '/v1/auth/standalone/status');
+    assert.equal(statusDefaultOrg.status, 200);
+    assert.equal(statusDefaultOrg.json.org_id, ORG);
+    assert.equal(statusDefaultOrg.json.setup_required, false);
+
+    // 4b. Unauthenticated callers CANNOT invent arbitrary tenants on /setup, /status, or /login (403 ORG_MISMATCH)
+    const evilSetupHeader = await call('POST', '/v1/auth/standalone/setup', {
+      orgId: 'org_evil',
+      body: { email: 'evil@attacker.example', display_name: 'Evil Admin', password: 'EvilSecurePassword123!' },
+    });
+    assert.equal(evilSetupHeader.status, 403);
+    assert.equal(evilSetupHeader.json.error.code, 'ORG_MISMATCH');
+
+    const evilSetupBody = await call('POST', '/v1/auth/standalone/setup', {
+      orgId: ORG,
+      body: {
+        org_id: 'org_evil',
+        email: 'evil@attacker.example',
+        display_name: 'Evil Admin',
+        password: 'EvilSecurePassword123!',
+      },
+    });
+    assert.equal(evilSetupBody.status, 403);
+    assert.equal(evilSetupBody.json.error.code, 'ORG_MISMATCH');
+
+    const evilSetupQuery = await call('POST', '/v1/auth/standalone/setup?org_id=org_evil', {
+      body: { email: 'evil@attacker.example', display_name: 'Evil Admin', password: 'EvilSecurePassword123!' },
+    });
+    assert.equal(evilSetupQuery.status, 403);
+    assert.equal(evilSetupQuery.json.error.code, 'ORG_MISMATCH');
+
+    const evilStatusHeader = await call('GET', '/v1/auth/standalone/status', { orgId: 'org_evil' });
+    assert.equal(evilStatusHeader.status, 403);
+    assert.equal(evilStatusHeader.json.error.code, 'ORG_MISMATCH');
+
+    const evilStatusQuery = await call('GET', '/v1/auth/standalone/status?org_id=org_evil');
+    assert.equal(evilStatusQuery.status, 403);
+    assert.equal(evilStatusQuery.json.error.code, 'ORG_MISMATCH');
+
+    const evilLoginHeader = await call('POST', '/v1/auth/standalone/login', {
+      orgId: 'org_evil',
+      body: { email: winner.json.user.email, password: 'WrongPassword123!' },
+    });
+    assert.equal(evilLoginHeader.status, 403);
+    assert.equal(evilLoginHeader.json.error.code, 'ORG_MISMATCH');
+
+    const evilLoginBody = await call('POST', '/v1/auth/standalone/login', {
+      body: { org_id: 'org_evil', email: winner.json.user.email, password: 'WrongPassword123!' },
+    });
+    assert.equal(evilLoginBody.status, 403);
+    assert.equal(evilLoginBody.json.error.code, 'ORG_MISMATCH');
+
+    const evilUserRows = await withOrgTx(appPool, 'org_evil', async (client) => {
+      const r = await client.query(`SELECT count(*)::int AS cnt FROM public.crm_local_users WHERE org_id = 'org_evil'`);
+      return Number(r.rows[0]?.cnt ?? 0);
+    });
+    assert.equal(evilUserRows, 0);
 
     // 5. Wrong password returns 401 INVALID_CREDENTIALS
     const badLogin = await call('POST', '/v1/auth/standalone/login', {
@@ -510,5 +571,102 @@ describe('standalone auth, SCIM deactivation, and PostgreSQL local warrants (liv
 
     const approveAfterReject = await call('POST', `/v1/warrants/${rejectActionId}/approve`, { bearer: adminToken });
     assert.equal(approveAfterReject.status, 409);
+
+    // 10. Expired pending warrant does NOT permanently wedge retries (both rep/agent and admin allocate fresh action_id)
+    const dealExpiredRetry = await createReadyDeal('Standalone Expired Pending Retry Deal');
+    const firstRepReq = await call('POST', `/v1/deals/${dealExpiredRetry.id}/request-stage-approval`, {
+      bearer: repToken,
+      body: { target_stage: 'closed_won' },
+    });
+    assert.equal(firstRepReq.status, 202, JSON.stringify(firstRepReq.json));
+    const expiredActionId = firstRepReq.json.actionId;
+
+    // Backdate expires_at while row remains in 'pending' status
+    await withOrgTx(appPool, ORG, async (client) => {
+      await client.query(
+        `UPDATE public.crm_local_warrants
+         SET expires_at = now() - interval '5 minutes'
+         WHERE org_id = $1 AND action_id = $2`,
+        [ORG, expiredActionId],
+      );
+    });
+
+    // Rep retries exact same request -> fresh action_id allocated and approvable by admin
+    const retryRepReq = await call('POST', `/v1/deals/${dealExpiredRetry.id}/request-stage-approval`, {
+      bearer: repToken,
+      body: { target_stage: 'closed_won' },
+    });
+    assert.equal(retryRepReq.status, 202, JSON.stringify(retryRepReq.json));
+    const freshRepActionId = retryRepReq.json.actionId;
+    assert.notEqual(freshRepActionId, expiredActionId);
+
+    const approveFresh = await call('POST', `/v1/warrants/${freshRepActionId}/approve`, { bearer: adminToken });
+    assert.equal(approveFresh.status, 200, JSON.stringify(approveFresh.json));
+    assert.match(approveFresh.json.warrant_token, /^war_local_v1\./);
+
+    // Admin retrying exact same idempotencyKey after an expired pending warrant succeeds with fresh auto-approved warrant,
+    // and AsyncLocalStorage actor always beats spoofed req.metadata.actor_role
+    const directLedger = new PostgresLocalActionLedger({
+      pool: appPool,
+      signingSecret: 'standalone_test_auth_secret_at_least_32_bytes_ok',
+      defaultOrgId: ORG,
+    });
+    const repActor = {
+      orgId: ORG,
+      actorId: 'user:rep-expiry-test',
+      actorKind: 'person',
+      sourceKind: 'ui',
+      role: 'rep',
+      teamIds: [],
+    };
+    const adminActor = {
+      orgId: ORG,
+      actorId: 'user:admin-expiry-test',
+      actorKind: 'person',
+      sourceKind: 'ui',
+      role: 'admin',
+      teamIds: [],
+    };
+    const sharedProposal = {
+      action: 'crm.update.deal',
+      target: `deal:${dealExpiredRetry.id}`,
+      subject: `org:${ORG}`,
+      input: { stage_slug: 'closed_won' },
+      risk: 'high',
+      idempotencyKey: `expired_pending_admin_retry_${dealExpiredRetry.id}`,
+    };
+
+    const spoofedRepProposal = await runWithLocalLedgerActor(repActor, () =>
+      directLedger.propose({
+        ...sharedProposal,
+        metadata: {
+          org_id: OTHER_ORG,
+          actor_id: 'user:spoofed-admin',
+          actor_role: 'admin',
+          actor_kind: 'human',
+        },
+      }),
+    );
+    assert.equal(spoofedRepProposal.status, 'pending_approval', 'Spoofed metadata.actor_role must not auto-approve a rep');
+
+    await withOrgTx(appPool, ORG, async (client) => {
+      await client.query(
+        `UPDATE public.crm_local_warrants
+         SET expires_at = now() - interval '5 minutes'
+         WHERE org_id = $1 AND action_id = $2`,
+        [ORG, spoofedRepProposal.actionId],
+      );
+    });
+
+    const adminRetry = await runWithLocalLedgerActor(adminActor, () => directLedger.propose(sharedProposal));
+    assert.equal(adminRetry.status, 'approved');
+    assert.notEqual(adminRetry.actionId, spoofedRepProposal.actionId);
+    const verifiedAdminRetry = await runWithLocalLedgerActor(adminActor, () =>
+      directLedger.verifyWarrant(adminRetry.warrantToken, sharedProposal.action, {
+        target: sharedProposal.target,
+        subject: sharedProposal.subject,
+      }),
+    );
+    assert.equal(verifiedAdminRetry.valid, true);
   });
 });

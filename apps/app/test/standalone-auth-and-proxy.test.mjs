@@ -10,6 +10,7 @@ const { NextRequest } = require('next/server');
 const {
   deriveStandaloneSessionKey,
   getStandaloneSessionCookieName,
+  isSecureStandaloneRequest,
   openStandaloneSessionCookie,
   readStandaloneSessionFromCookies,
   sealStandaloneSessionCookie,
@@ -19,6 +20,7 @@ const {
   fetchDirectoryRecords,
   fetchTodayBriefing,
   isPreviewFallbackAllowed,
+  resolveRequestConsoleAuth,
 } = require('../src/lib/crm-api.ts');
 const crmProxy = require('../src/app/api/crm/[...path]/route.ts');
 const setupRoute = require('../src/app/api/auth/standalone/setup/route.ts');
@@ -110,6 +112,7 @@ describe('standalone BFF auth gate and zero silent preview fallback', () => {
   it('blocks unauthenticated /api/crm/* with 401 and forwards Bearer acrm_usr.* without spoofed headers when signed in', async (t) => {
     const prevEnv = {
       CRM_API_URL: process.env.CRM_API_URL,
+      CRM_APP_URL: process.env.CRM_APP_URL,
       ARCHWAY_CRM_SESSION_SECRET: process.env.ARCHWAY_CRM_SESSION_SECRET,
       ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL: process.env.ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL,
       ARCHWAY_CONSOLE_URL: process.env.ARCHWAY_CONSOLE_URL,
@@ -125,6 +128,7 @@ describe('standalone BFF auth gate and zero silent preview fallback', () => {
     delete process.env.ARCHWAY_CONSOLE_URL;
     delete process.env.ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL;
     delete process.env.ARCHWAY_PREVIEW_MODE;
+    delete process.env.CRM_APP_URL;
     process.env.CRM_API_URL = 'http://127.0.0.1:4299';
     process.env.ARCHWAY_CRM_SESSION_SECRET = TEST_SECRET;
 
@@ -211,6 +215,7 @@ describe('standalone BFF auth gate and zero silent preview fallback', () => {
   it('seals HttpOnly session cookies on /api/auth/standalone/setup & login without leaking raw token and clears on logout', async (t) => {
     const prevEnv = {
       CRM_API_URL: process.env.CRM_API_URL,
+      CRM_APP_URL: process.env.CRM_APP_URL,
       ARCHWAY_CRM_SESSION_SECRET: process.env.ARCHWAY_CRM_SESSION_SECRET,
       ARCHWAY_CRM_ORG_ID: process.env.ARCHWAY_CRM_ORG_ID,
     };
@@ -221,6 +226,7 @@ describe('standalone BFF auth gate and zero silent preview fallback', () => {
       }
     });
 
+    delete process.env.CRM_APP_URL;
     process.env.CRM_API_URL = 'http://crm-api.internal:4201';
     process.env.ARCHWAY_CRM_SESSION_SECRET = TEST_SECRET;
     process.env.ARCHWAY_CRM_ORG_ID = 'org_acme';
@@ -290,5 +296,150 @@ describe('standalone BFF auth gate and zero silent preview fallback', () => {
     );
     assert.equal(logoutRes.status, 200);
     assert.match(logoutRes.headers.get('set-cookie') ?? '', /Max-Age=0/);
+  });
+
+  it('resolves identical __Host- secure cookie semantics between /login, /setup, /api/crm/*, and SSR when CRM_APP_URL is https without x-forwarded-proto', async (t) => {
+    const prevEnv = {
+      CRM_API_URL: process.env.CRM_API_URL,
+      CRM_APP_URL: process.env.CRM_APP_URL,
+      ARCHWAY_CRM_SESSION_SECRET: process.env.ARCHWAY_CRM_SESSION_SECRET,
+      ARCHWAY_CRM_ORG_ID: process.env.ARCHWAY_CRM_ORG_ID,
+      ARCHWAY_CONSOLE_URL: process.env.ARCHWAY_CONSOLE_URL,
+      ARCHWAY_CONSOLE_CLIENT_ID: process.env.ARCHWAY_CONSOLE_CLIENT_ID,
+      ARCHWAY_CONSOLE_REDIRECT_URI: process.env.ARCHWAY_CONSOLE_REDIRECT_URI,
+      ARCHWAY_CONSOLE_COOKIE_KEYS: process.env.ARCHWAY_CONSOLE_COOKIE_KEYS,
+      ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK: process.env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK,
+      ARCHWAY_PREVIEW_MODE: process.env.ARCHWAY_PREVIEW_MODE,
+    };
+    t.after(() => {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    });
+
+    delete process.env.ARCHWAY_CONSOLE_URL;
+    delete process.env.ARCHWAY_CONSOLE_CLIENT_ID;
+    delete process.env.ARCHWAY_CONSOLE_REDIRECT_URI;
+    delete process.env.ARCHWAY_CONSOLE_COOKIE_KEYS;
+    delete process.env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK;
+    delete process.env.ARCHWAY_PREVIEW_MODE;
+    process.env.CRM_API_URL = 'http://crm-api.internal:4201';
+    process.env.CRM_APP_URL = 'https://crm.example.com';
+    process.env.ARCHWAY_CRM_SESSION_SECRET = TEST_SECRET;
+    process.env.ARCHWAY_CRM_ORG_ID = 'org_acme';
+
+    // 1. Direct helper parity: internal reverse-proxy req.url (http://127.0.0.1:3020) and SSR (no req.url) both resolve secure=true
+    const routeSecure = isSecureStandaloneRequest({
+      url: 'http://127.0.0.1:3020/api/auth/standalone/login',
+      forwardedProto: null,
+    });
+    const ssrSecure = isSecureStandaloneRequest({ forwardedProto: null });
+    assert.equal(routeSecure, true);
+    assert.equal(ssrSecure, true);
+    assert.equal(getStandaloneSessionCookieName(routeSecure), '__Host-archway-crm-standalone-session');
+    assert.equal(getStandaloneSessionCookieName(ssrSecure), '__Host-archway-crm-standalone-session');
+
+    let capturedProxyAuth = null;
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      const target = String(url);
+      if (target.endsWith('/v1/auth/standalone/login') || target.endsWith('/v1/auth/standalone/setup')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            token: 'acrm_usr.proxy_payload.proxy_sig',
+            user: {
+              id: '00000000-0000-4000-8000-000000000042',
+              org_id: 'org_acme',
+              email: 'admin@acme.example',
+              display_name: 'Alice Admin',
+              role: 'admin',
+            },
+          }),
+          { status: target.endsWith('/setup') ? 201 : 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      capturedProxyAuth = init?.headers?.authorization ?? null;
+      return new Response(JSON.stringify({ ok: true, rows: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    // 2. /login and /setup behind reverse proxy without x-forwarded-proto emit __Host- Secure cookie
+    const loginRes = await loginRoute.POST(
+      new NextRequest('http://127.0.0.1:3020/api/auth/standalone/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: 'admin@acme.example', password: 'StrongPassword123!' }),
+      }),
+    );
+    assert.equal(loginRes.status, 200);
+    const loginSetCookie = loginRes.headers.get('set-cookie') ?? '';
+    assert.match(loginSetCookie, /^__Host-archway-crm-standalone-session=/);
+    assert.match(loginSetCookie, /;\s*Secure\b/);
+
+    const setupRes = await setupRoute.POST(
+      new NextRequest('http://127.0.0.1:3020/api/auth/standalone/setup', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          display_name: 'Alice Admin',
+          email: 'admin@acme.example',
+          password: 'StrongPassword123!',
+        }),
+      }),
+    );
+    assert.equal(setupRes.status, 201);
+    const setupSetCookie = setupRes.headers.get('set-cookie') ?? '';
+    assert.match(setupSetCookie, /^__Host-archway-crm-standalone-session=/);
+    assert.match(setupSetCookie, /;\s*Secure\b/);
+
+    // Parse exact cookie pair emitted by /login and verify BOTH SSR and /api/crm/* accept it without x-forwarded-proto
+    const cookiePair = loginSetCookie.split(';')[0];
+    const eqIdx = cookiePair.indexOf('=');
+    const cookieName = cookiePair.slice(0, eqIdx);
+    const cookieValue = cookiePair.slice(eqIdx + 1);
+    assert.equal(cookieName, '__Host-archway-crm-standalone-session');
+
+    const ssrAuth = await resolveRequestConsoleAuth({
+      getCookie: (name) => (name === cookieName ? cookieValue : undefined),
+      getHeader: () => null,
+    });
+    assert.equal(ssrAuth.standaloneSession?.token, 'acrm_usr.proxy_payload.proxy_sig');
+    assert.equal(ssrAuth.standaloneSession?.user.email, 'admin@acme.example');
+
+    const proxyRes = await crmProxy.GET(
+      new NextRequest('http://127.0.0.1:3020/api/crm/tasks', {
+        headers: { cookie: `${cookieName}=${cookieValue}` },
+      }),
+      { params: Promise.resolve({ path: ['tasks'] }) },
+    );
+    assert.equal(proxyRes.status, 200);
+    assert.equal(capturedProxyAuth, 'Bearer acrm_usr.proxy_payload.proxy_sig');
+
+    // 3. When Console OAuth is configured, SSR reads standalone cookie iff ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK=1
+    const consoleCookieKey = Buffer.alloc(32, 7).toString('base64');
+    process.env.ARCHWAY_CONSOLE_URL = 'https://console.example.com';
+    process.env.ARCHWAY_CONSOLE_CLIENT_ID = 'crm-client';
+    process.env.ARCHWAY_CONSOLE_REDIRECT_URI = 'https://crm.example.com/api/auth/callback';
+    process.env.ARCHWAY_CONSOLE_COOKIE_KEYS = consoleCookieKey;
+
+    const consoleStrict = await resolveRequestConsoleAuth({
+      getCookie: (name) => (name === cookieName ? cookieValue : undefined),
+      getHeader: () => null,
+    });
+    assert.equal(consoleStrict.consoleConfigured, true);
+    assert.equal(consoleStrict.allowStandaloneFallback, false);
+    assert.equal(consoleStrict.standaloneSession, null);
+
+    process.env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK = '1';
+    const consoleWithFallback = await resolveRequestConsoleAuth({
+      getCookie: (name) => (name === cookieName ? cookieValue : undefined),
+      getHeader: () => null,
+    });
+    assert.equal(consoleWithFallback.consoleConfigured, true);
+    assert.equal(consoleWithFallback.allowStandaloneFallback, true);
+    assert.equal(consoleWithFallback.standaloneSession?.token, 'acrm_usr.proxy_payload.proxy_sig');
   });
 });

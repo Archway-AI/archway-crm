@@ -47,28 +47,28 @@ export function isPreviewFallbackAllowed(env: NodeJS.ProcessEnv = process.env): 
   return env.ARCHWAY_PREVIEW_MODE === '1';
 }
 
-export const getRequestConsoleAuth = cache(async (): Promise<RequestConsoleAuth> => {
-  const allowStandaloneFallback = process.env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK === '1';
-  const allowUnauthenticatedLocal = process.env.ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL === '1';
-  const apiConfigured = Boolean((process.env.CRM_API_URL ?? '').trim());
+export async function resolveRequestConsoleAuth(deps: {
+  getCookie: (name: string) => string | undefined;
+  getHeader: (name: string) => string | null;
+  env?: NodeJS.ProcessEnv;
+}): Promise<RequestConsoleAuth> {
+  const env = deps.env ?? process.env;
+  const allowStandaloneFallback = env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK === '1';
+  const allowUnauthenticatedLocal = env.ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL === '1';
+  const apiConfigured = Boolean((env.CRM_API_URL ?? '').trim());
+
+  const readStandalone = (): StandaloneSession | null => {
+    if (!apiConfigured) return null;
+    const secure = isSecureStandaloneRequest({
+      forwardedProto: deps.getHeader('x-forwarded-proto'),
+      env,
+    });
+    return readStandaloneSessionFromCookies(deps.getCookie, { secure, env });
+  };
+
   try {
-    const cfg = readConsoleConfig();
+    const cfg = readConsoleConfig(env);
     if (!cfg) {
-      let standaloneSession: StandaloneSession | null = null;
-      if (apiConfigured) {
-        try {
-          const [cookieStore, headerStore] = await Promise.all([cookies(), headers()]);
-          const secure = isSecureStandaloneRequest({
-            forwardedProto: headerStore.get('x-forwarded-proto'),
-          });
-          standaloneSession = readStandaloneSessionFromCookies(
-            (name) => cookieStore.get(name)?.value,
-            { secure },
-          );
-        } catch {
-          standaloneSession = null;
-        }
-      }
       return {
         consoleConfigured: false,
         allowStandaloneFallback: true,
@@ -76,11 +76,10 @@ export const getRequestConsoleAuth = cache(async (): Promise<RequestConsoleAuth>
         apiConfigured,
         cfg: null,
         session: null,
-        standaloneSession,
+        standaloneSession: readStandalone(),
       };
     }
-    const cookieStore = await cookies();
-    const rawSession = cookieStore.get(getCookieNames(cfg).sessionCookie)?.value;
+    const rawSession = deps.getCookie(getCookieNames(cfg).sessionCookie);
     const session = await readConsoleSessionFromCookie(rawSession, cfg);
     return {
       consoleConfigured: true,
@@ -89,7 +88,7 @@ export const getRequestConsoleAuth = cache(async (): Promise<RequestConsoleAuth>
       apiConfigured,
       cfg,
       session,
-      standaloneSession: null,
+      standaloneSession: !session && allowStandaloneFallback ? readStandalone() : null,
     };
   } catch {
     return {
@@ -99,9 +98,20 @@ export const getRequestConsoleAuth = cache(async (): Promise<RequestConsoleAuth>
       apiConfigured,
       cfg: null,
       session: null,
-      standaloneSession: null,
+      standaloneSession: allowStandaloneFallback ? readStandalone() : null,
     };
   }
+}
+
+export const getRequestConsoleAuth = cache(async (): Promise<RequestConsoleAuth> => {
+  const [cookieStore, headerStore] = await Promise.all([
+    Promise.resolve().then(() => cookies()).catch(() => null),
+    Promise.resolve().then(() => headers()).catch(() => null),
+  ]);
+  return resolveRequestConsoleAuth({
+    getCookie: (name) => cookieStore?.get(name)?.value,
+    getHeader: (name) => headerStore?.get(name) ?? null,
+  });
 });
 
 function getApiConfig() {

@@ -143,14 +143,21 @@ export class PostgresLocalActionLedger implements ActionLedgerPort {
     const active = localLedgerActorStore.getStore();
     const subjectOrgMatch = /^org:([a-zA-Z0-9_-]{1,64})$/.exec(req.subject);
     const orgId =
-      req.metadata?.org_id?.trim() ||
       active?.orgId ||
+      req.metadata?.org_id?.trim() ||
       subjectOrgMatch?.[1] ||
       this.defaultOrgId;
-    const actorId = req.metadata?.actor_id?.trim() || active?.actorId || 'unknown';
-    const actorRole = req.metadata?.actor_role?.trim() || active?.role || 'rep';
-    const actorKind = req.metadata?.actor_kind?.trim() || (active?.isAgent ? 'agent' : active?.actorKind === 'person' ? 'human' : active?.actorKind || 'human');
-    const isAgent = actorKind === 'agent' || Boolean(active?.isAgent);
+    const actorId = active?.actorId || req.metadata?.actor_id?.trim() || 'unknown';
+    const actorRole = active?.role || req.metadata?.actor_role?.trim() || 'rep';
+    const activeActorKind = active
+      ? active.isAgent
+        ? 'agent'
+        : active.actorKind === 'person'
+          ? 'human'
+          : active.actorKind
+      : undefined;
+    const actorKind = activeActorKind || req.metadata?.actor_kind?.trim() || 'human';
+    const isAgent = Boolean(active?.isAgent) || actorKind === 'agent';
     const autoApprove =
       !isAgent &&
       actorRole === 'admin' &&
@@ -182,7 +189,7 @@ export class PostgresLocalActionLedger implements ActionLedgerPort {
           reason: existing.reason ?? 'Warrant request was rejected',
         };
       }
-      if (existing.status === 'pending') {
+      if (existing.status === 'pending' && Date.parse(existing.expires_at) > Date.now()) {
         if (existing.input_digest_sha256 !== inputDigest) {
           return {
             status: 'denied',

@@ -70,17 +70,17 @@ export function isSecureStandaloneRequest(
   const proto = opts.forwardedProto?.split(',')[0]?.trim().toLowerCase();
   if (proto === 'https') return true;
   if (proto === 'http') return false;
-  if (opts.url) {
-    try {
-      return new URL(opts.url).protocol === 'https:';
-    } catch {
-      // fall through
-    }
-  }
   const appUrl = env.CRM_APP_URL?.trim();
   if (appUrl) {
     try {
       return new URL(appUrl).protocol === 'https:';
+    } catch {
+      // fall through
+    }
+  }
+  if (opts.url) {
+    try {
+      return new URL(opts.url).protocol === 'https:';
     } catch {
       // fall through
     }
