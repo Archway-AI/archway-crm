@@ -36,8 +36,10 @@ import {
 import { withOrgRead, withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import { UPCOMING_BOOKINGS_SQL } from './upcoming-bookings.js';
 import {
+  buildLegacyCustomFieldsEmailMatchSql,
   extractPersonEmailIdentities,
   findSuppressedEmailsTx,
+  LEGACY_CUSTOM_FIELD_EMAIL_KEYS,
   suppressAllPersonEmailsTx,
   syncContactEmailIdentitiesTx,
 } from './suppressions.js';
@@ -6568,6 +6570,7 @@ export class CrmRepository {
                               wp.primary_email_norm = u.email
                               OR (jsonb_typeof(wp.emails_json) = 'array' AND wp.emails_json ? u.email)
                               OR (jsonb_typeof(wp.custom_fields->'secondary_emails') = 'array' AND (wp.custom_fields->'secondary_emails') ? u.email)
+                              OR ${buildLegacyCustomFieldsEmailMatchSql('u.email', '$10', 'wp')}
                               OR EXISTS (
                                 SELECT 1 FROM public.crm_contact_email_identities wi
                                 WHERE wi.person_id = wp.id AND wi.email_norm = u.email
@@ -6632,6 +6635,7 @@ export class CrmRepository {
             batch.map((p) => p.cdpProfileId),
             batch.map((p) => p.consentState),
             syncCtx.actorId,
+            LEGACY_CUSTOM_FIELD_EMAIL_KEYS,
           ],
         );
 

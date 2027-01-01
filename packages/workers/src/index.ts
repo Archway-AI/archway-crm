@@ -3,6 +3,8 @@ import type { Pool } from 'pg';
 import { parseCsvRecords } from '@archwayai/crm-contracts';
 import { sha256Hex } from '@archwayai/crm-contracts/server';
 import {
+  buildLegacyCustomFieldsEmailExtractSql,
+  buildLegacyCustomFieldsEmailMatchSql,
   CADENCE_DISPATCH_RELEASED_PREFIX,
   CrmDomainError,
   CrmOAuthVaultRepository,
@@ -13,6 +15,7 @@ import {
   findSuppressedEmailsTx,
   isLivePostgresPool,
   isReleasedDispatchReceipt,
+  LEGACY_CUSTOM_FIELD_EMAIL_KEYS,
   openSequenceRuns,
   reserveMailboxDailySendSlotOnClient,
   withOrgReadQuery,
@@ -874,6 +877,8 @@ export async function advanceRepCadenceStep(
                   FROM jsonb_array_elements_text(
                     CASE WHEN jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' THEN p.custom_fields->'secondary_emails' ELSE '[]'::jsonb END
                   ) AS elem
+                  UNION
+                  ${buildLegacyCustomFieldsEmailExtractSql('$2', 'p')}
                 )
                 SELECT 1
                 FROM person_emails pe
@@ -893,6 +898,7 @@ export async function advanceRepCadenceStep(
                           wp.primary_email_norm = pe.email_norm
                           OR (jsonb_typeof(wp.emails_json) = 'array' AND wp.emails_json ? pe.email_norm)
                           OR (jsonb_typeof(wp.custom_fields->'secondary_emails') = 'array' AND (wp.custom_fields->'secondary_emails') ? pe.email_norm)
+                          OR ${buildLegacyCustomFieldsEmailMatchSql('pe.email_norm', '$2', 'wp')}
                           OR EXISTS (
                             SELECT 1 FROM public.crm_contact_email_identities wi
                             WHERE wi.person_id = wp.id AND wi.email_norm = pe.email_norm
@@ -904,7 +910,7 @@ export async function advanceRepCadenceStep(
        FROM public.crm_people p
        LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = p.company_id AND c.archived_at IS NULL
        WHERE p.id = $1`,
-      [run.person_id],
+      [run.person_id, LEGACY_CUSTOM_FIELD_EMAIL_KEYS],
     );
     const person = personRes.rows[0];
     if (!person) throw new CrmDomainError(404, 'PERSON_NOT_FOUND', 'Cadence recipient no longer exists');
@@ -1376,6 +1382,8 @@ export async function advanceRepCadenceStep(
                     FROM jsonb_array_elements_text(
                       CASE WHEN jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' THEN p.custom_fields->'secondary_emails' ELSE '[]'::jsonb END
                     ) AS elem
+                    UNION
+                    ${buildLegacyCustomFieldsEmailExtractSql('$7', 'p')}
                   )
                   SELECT 1
                   FROM person_emails pe
@@ -1395,6 +1403,7 @@ export async function advanceRepCadenceStep(
                             wp.primary_email_norm = pe.email_norm
                             OR (jsonb_typeof(wp.emails_json) = 'array' AND wp.emails_json ? pe.email_norm)
                             OR (jsonb_typeof(wp.custom_fields->'secondary_emails') = 'array' AND (wp.custom_fields->'secondary_emails') ? pe.email_norm)
+                            OR ${buildLegacyCustomFieldsEmailMatchSql('pe.email_norm', '$7', 'wp')}
                             OR EXISTS (
                               SELECT 1 FROM public.crm_contact_email_identities wi
                               WHERE wi.person_id = wp.id AND wi.email_norm = pe.email_norm
@@ -1411,7 +1420,7 @@ export async function advanceRepCadenceStep(
            AND r.current_step = $6
            AND (NOT $5::boolean OR r.next_run_at IS NULL OR r.next_run_at <= now())
          FOR UPDATE OF r SKIP LOCKED`,
-        [cadenceRunId, requiredPersonId, requiredMailboxId, requiredRecipientEmail, opts.scheduled === true, requiredStepIdx],
+        [cadenceRunId, requiredPersonId, requiredMailboxId, requiredRecipientEmail, opts.scheduled === true, requiredStepIdx, LEGACY_CUSTOM_FIELD_EMAIL_KEYS],
       );
       if (
         !current ||
