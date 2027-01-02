@@ -40,17 +40,257 @@ export interface TransactionalMailTransport {
   send(msg: TransactionalMailMessage): Promise<MailSendResult>;
 }
 
+export const RESEND_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+
+export function providerSupportsIdempotency(
+  provider: string | null | undefined,
+  explicitFlag?: boolean | null,
+): boolean {
+  if (typeof explicitFlag === 'boolean') {
+    return explicitFlag;
+  }
+  const normalized = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
+  return normalized === 'resend' || normalized === 'sandbox' || normalized === 'shadow_sink';
+}
+
 export function transportSupportsProviderIdempotency(
   transport: Pick<TransactionalMailTransport, 'provider' | 'supportsProviderIdempotency'>,
 ): boolean {
-  if (typeof transport.supportsProviderIdempotency === 'boolean') {
-    return transport.supportsProviderIdempotency;
+  return providerSupportsIdempotency(transport.provider, transport.supportsProviderIdempotency);
+}
+
+export function computeProviderIdempotencyExpiresAt(
+  provider: string | null | undefined,
+  firstDispatchedAtIso: string,
+  supportsProviderIdempotency: boolean,
+): string | null {
+  if (!supportsProviderIdempotency) return null;
+  const normalized = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
+  if (normalized !== 'resend') return null;
+  const firstMs = Date.parse(firstDispatchedAtIso);
+  if (!Number.isFinite(firstMs)) return null;
+  return new Date(firstMs + RESEND_IDEMPOTENCY_TTL_MS).toISOString();
+}
+
+export interface MailAttemptReceipt {
+  provider: string;
+  from_address?: string | null;
+  operation_key?: string | null;
+  request_digest?: string | null;
+  first_dispatched_at?: string | null;
+  idempotency_expires_at?: string | null;
+  supports_provider_idempotency?: boolean;
+  state?: 'dispatched_unresolved' | 'cleared_definite_pre_send_failure' | 'completed';
+  completed_at?: string;
+  started_at?: string;
+  cleared_definite_pre_send_failure?: boolean;
+  [key: string]: unknown;
+}
+
+export interface CurrentMailAttemptContext {
+  provider: string;
+  supportsProviderIdempotency: boolean;
+  fromAddress?: string | null;
+  operationKey?: string | null;
+  requestDigest?: string | null;
+}
+
+export type PriorMailAttemptSafetyResult =
+  | {
+      allowRetry: true;
+      reuseOriginalDispatchAt: string | null;
+      priorIdempotencyExpiresAt: string | null;
+    }
+  | {
+      allowRetry: false;
+      reason:
+        | 'prior_provider_non_idempotent'
+        | 'current_provider_non_idempotent'
+        | 'provider_changed'
+        | 'from_address_changed'
+        | 'operation_key_changed'
+        | 'request_digest_changed'
+        | 'idempotency_window_expired';
+      priorProvider: string | null;
+      message: string;
+    };
+
+export function computeMailAttemptRequestDigest(input: {
+  to: readonly string[];
+  from: string;
+  replyTo?: string | null;
+  subject: string;
+  text: string;
+  html?: string | null;
+  category?: string | null;
+  idempotencyKey?: string | null;
+}): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        to: input.to.map((addr) => addr.trim().toLowerCase()),
+        from: input.from.trim().toLowerCase(),
+        replyTo: input.replyTo ? input.replyTo.trim().toLowerCase() : null,
+        subject: input.subject,
+        text: input.text,
+        html: input.html ?? null,
+        category: input.category ?? null,
+        idempotencyKey: input.idempotencyKey ?? null,
+      }),
+    )
+    .digest('hex');
+}
+
+function normalizeNullableLower(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeNullableRaw(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Evaluates whether an existing mail attempt receipt allows automatic retry on the
+ * currently configured transport. ALWAYS evaluates the prior attempt BEFORE trusting
+ * the current transport so switching from a non-idempotent provider (e.g. SES) to an
+ * idempotent one (e.g. Resend/Sandbox), changing sender identity, or retrying past a
+ * provider's idempotency window (Resend 24h TTL) always fails closed.
+ */
+export function evaluatePriorMailAttemptRetrySafety(
+  prior: MailAttemptReceipt | Record<string, unknown> | null | undefined,
+  current: CurrentMailAttemptContext,
+  nowMs: number = Date.now(),
+): PriorMailAttemptSafetyResult {
+  if (!prior || typeof prior !== 'object') {
+    return { allowRetry: true, reuseOriginalDispatchAt: null, priorIdempotencyExpiresAt: null };
   }
-  return (
-    transport.provider === 'resend' ||
-    transport.provider === 'sandbox' ||
-    transport.provider === 'shadow_sink'
-  );
+  const rec = prior as MailAttemptReceipt;
+  if (
+    rec.cleared_definite_pre_send_failure === true ||
+    rec.state === 'cleared_definite_pre_send_failure' ||
+    rec.state === 'completed'
+  ) {
+    return { allowRetry: true, reuseOriginalDispatchAt: null, priorIdempotencyExpiresAt: null };
+  }
+
+  const priorProvider = normalizeNullableLower(rec.provider);
+  const currentProvider = normalizeNullableLower(current.provider) ?? 'unknown';
+  const priorSupportsIdem =
+    typeof rec.supports_provider_idempotency === 'boolean'
+      ? rec.supports_provider_idempotency
+      : providerSupportsIdempotency(priorProvider);
+
+  if (!priorSupportsIdem) {
+    return {
+      allowRetry: false,
+      reason: 'prior_provider_non_idempotent',
+      priorProvider,
+      message: `prior non-idempotent mail dispatch via ${priorProvider ?? 'unknown'} exited before receipt was recorded (current provider: ${currentProvider}); reconcile provider logs before retrying`,
+    };
+  }
+
+  if (!current.supportsProviderIdempotency) {
+    return {
+      allowRetry: false,
+      reason: 'current_provider_non_idempotent',
+      priorProvider,
+      message: `cannot retry unresolved mail dispatch from ${priorProvider ?? 'unknown'} onto non-idempotent provider ${currentProvider}; reconcile provider logs before retrying`,
+    };
+  }
+
+  if (!priorProvider || priorProvider !== currentProvider) {
+    return {
+      allowRetry: false,
+      reason: 'provider_changed',
+      priorProvider,
+      message: `mail transport provider changed from ${priorProvider ?? 'unknown'} to ${currentProvider} while a prior dispatch was unresolved; reconcile provider logs before retrying`,
+    };
+  }
+
+  const priorFrom = normalizeNullableLower(rec.from_address);
+  const currentFrom = normalizeNullableLower(current.fromAddress);
+  if (priorFrom && currentFrom && priorFrom !== currentFrom) {
+    return {
+      allowRetry: false,
+      reason: 'from_address_changed',
+      priorProvider,
+      message: `mail sender address changed from ${priorFrom} to ${currentFrom} while a prior dispatch via ${priorProvider} was unresolved; reconcile provider logs before retrying`,
+    };
+  }
+
+  const priorOpKey = normalizeNullableRaw(rec.operation_key);
+  const currentOpKey = normalizeNullableRaw(current.operationKey);
+  if (priorOpKey && currentOpKey && priorOpKey !== currentOpKey) {
+    return {
+      allowRetry: false,
+      reason: 'operation_key_changed',
+      priorProvider,
+      message: `mail operation key changed while a prior dispatch via ${priorProvider} was unresolved; reconcile provider logs before retrying`,
+    };
+  }
+
+  const priorDigest = normalizeNullableLower(rec.request_digest);
+  const currentDigest = normalizeNullableLower(current.requestDigest);
+  if (priorDigest && currentDigest && priorDigest !== currentDigest) {
+    return {
+      allowRetry: false,
+      reason: 'request_digest_changed',
+      priorProvider,
+      message: `mail request payload changed while a prior dispatch via ${priorProvider} was unresolved; reconcile provider logs before retrying`,
+    };
+  }
+
+  const firstDispatchedAt =
+    normalizeNullableRaw(rec.first_dispatched_at) ??
+    normalizeNullableRaw(rec.started_at) ??
+    normalizeNullableRaw(rec.completed_at);
+
+  let expiresAt: string | null;
+  if (typeof rec.idempotency_expires_at === 'string' && rec.idempotency_expires_at.trim()) {
+    expiresAt = rec.idempotency_expires_at.trim();
+  } else if (rec.idempotency_expires_at === null) {
+    // Explicit null on Resend still falls back to 24h from first_dispatched_at if available
+    expiresAt =
+      priorProvider === 'resend' && firstDispatchedAt
+        ? computeProviderIdempotencyExpiresAt(priorProvider, firstDispatchedAt, true)
+        : null;
+  } else {
+    expiresAt =
+      priorProvider === 'resend' && firstDispatchedAt
+        ? computeProviderIdempotencyExpiresAt(priorProvider, firstDispatchedAt, true)
+        : null;
+  }
+
+  if (priorProvider === 'resend' && expiresAt === null) {
+    return {
+      allowRetry: false,
+      reason: 'idempotency_window_expired',
+      priorProvider,
+      message: `prior Resend dispatch is missing first_dispatched_at / idempotency_expires_at metadata; failing closed so expired 24h idempotency keys cannot duplicate mail`,
+    };
+  }
+
+  if (expiresAt !== null) {
+    const expiresMs = Date.parse(expiresAt);
+    if (!Number.isFinite(expiresMs) || nowMs >= expiresMs) {
+      return {
+        allowRetry: false,
+        reason: 'idempotency_window_expired',
+        priorProvider,
+        message: `provider idempotency window for ${priorProvider} expired at ${expiresAt}; reconcile provider logs before retrying`,
+      };
+    }
+  }
+
+  return {
+    allowRetry: true,
+    reuseOriginalDispatchAt: firstDispatchedAt,
+    priorIdempotencyExpiresAt: expiresAt,
+  };
 }
 
 export class MailPolicyError extends Error {

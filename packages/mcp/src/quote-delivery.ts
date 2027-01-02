@@ -2,7 +2,10 @@ import { mintSignedPortalToken, verifySignedPortalToken } from '@archwayai/crm-c
 import { CrmDomainError, type ActorContext, type CrmRepository } from '@archwayai/crm-db';
 import {
   buildQuoteProposalEmail,
+  classifyMailSendError,
+  computeMailAttemptRequestDigest,
   resolveOutboundRecordReplyTo,
+  transportSupportsProviderIdempotency,
   type QuoteEmailLineItem,
 } from '@archwayai/crm-mail';
 import { buildQuoteIssueWarrantBinding } from './ledger.js';
@@ -197,11 +200,29 @@ export async function deliverQuoteProposalEmail(
       },
     );
   }
+  const mailPayload = {
+    to: [recipientEmail],
+    from: runtime.mailFrom,
+    replyTo,
+    subject: rendered.subject,
+    text: rendered.text,
+    ...(rendered.html ? { html: rendered.html } : {}),
+    category: 'quote_proposal' as const,
+    idempotencyKey: opts.idempotencyKey,
+    orgId: ctx.orgId,
+    tags: { org_id: ctx.orgId, deal_id: String(quote.deal_id), quote_id: quoteId },
+  };
+  const requestDigest = computeMailAttemptRequestDigest(mailPayload);
+  const supportsIdem = transportSupportsProviderIdempotency(runtime.mail);
   if (typeof runtime.repo.reserveQuoteIssueDispatch === 'function') {
     await runtime.repo.reserveQuoteIssueDispatch(ctx, quoteId, {
       ledgerActionId: opts.ledgerActionId,
       restIdempotencyKey: opts.restIdempotencyKey ?? null,
       provider: runtime.mail.provider ?? 'unknown',
+      fromAddress: runtime.mailFrom,
+      operationKey: opts.idempotencyKey,
+      requestDigest,
+      supportsProviderIdempotency: supportsIdem,
       recipientEmail,
       buyerRoomUrl: links.buyerRoomUrl,
       pdfUrl: links.pdfUrl,
@@ -210,22 +231,9 @@ export async function deliverQuoteProposalEmail(
   }
   let sent;
   try {
-    sent = await runtime.mail.send({
-      to: [recipientEmail],
-      from: runtime.mailFrom,
-      replyTo,
-      subject: rendered.subject,
-      text: rendered.text,
-      ...(rendered.html ? { html: rendered.html } : {}),
-      category: 'quote_proposal',
-      idempotencyKey: opts.idempotencyKey,
-      orgId: ctx.orgId,
-      tags: { org_id: ctx.orgId, deal_id: String(quote.deal_id), quote_id: quoteId },
-    });
+    sent = await runtime.mail.send(mailPayload);
   } catch (err) {
     if (typeof runtime.repo.recordQuoteDeliveryAttempt === 'function') {
-      const { classifyMailSendError, transportSupportsProviderIdempotency } = await import('@archwayai/crm-mail');
-      const supportsIdem = transportSupportsProviderIdempotency(runtime.mail);
       const classified = classifyMailSendError(err);
       const nextDeliveryStatus =
         !supportsIdem && !classified.definitePreSendFailure ? 'delivery_uncertain' : 'failed';
@@ -241,6 +249,13 @@ export async function deliverQuoteProposalEmail(
           error: err instanceof Error ? err.message : String(err),
           ledger_action_id: opts.ledgerActionId,
           ledger_receipt_id: null,
+          from_address: runtime.mailFrom,
+          operation_key: opts.idempotencyKey,
+          request_digest: requestDigest,
+          supports_provider_idempotency: supportsIdem,
+          attempt_state: classified.definitePreSendFailure
+            ? 'cleared_definite_pre_send_failure'
+            : 'dispatched_unresolved',
         })
         .catch(() => {});
     }
@@ -347,6 +362,30 @@ export async function deliverQuoteProposalEmail(
   return buildLiveResult(updated);
 }
 
+function resolveGovernedQuoteMailIdempotencyKey(
+  quote: Record<string, unknown>,
+  fallbackActionId: string,
+): string {
+  if (String(quote.delivery_status ?? '') !== 'failed') {
+    return fallbackActionId;
+  }
+  const attempts = Array.isArray(quote.delivery_attempts_json) ? quote.delivery_attempts_json : [];
+  const latest = attempts.at(-1);
+  if (!latest || typeof latest !== 'object') {
+    return fallbackActionId;
+  }
+  const rec = latest as Record<string, unknown>;
+  if (
+    rec.event_kind === 'operator_released_for_retry' ||
+    rec.attempt_state === 'cleared_definite_pre_send_failure' ||
+    rec.attempt_state === 'completed'
+  ) {
+    return fallbackActionId;
+  }
+  const priorOpKey = typeof rec.operation_key === 'string' ? rec.operation_key.trim() : '';
+  return priorOpKey || fallbackActionId;
+}
+
 export async function executeGovernedQuoteSend(
   runtime: CrmMcpRuntime,
   ctx: ActorContext,
@@ -374,9 +413,11 @@ export async function executeGovernedQuoteSend(
     throw new CrmDomainError(403, 'INVALID_WARRANT', `Warrant verification failed: ${verified.reason ?? 'invalid'}`);
   }
 
+  const mailIdempotencyKey = resolveGovernedQuoteMailIdempotencyKey(quote, verified.actionId);
+
   try {
     return await deliverQuoteProposalEmail(runtime, ctx, quote, recipientEmail, {
-      idempotencyKey: verified.actionId,
+      idempotencyKey: mailIdempotencyKey,
       ledgerActionId: verified.actionId,
       restIdempotencyKey: opts?.restIdempotencyKey ?? null,
       onBeforeCommitTx: opts?.onBeforeCommitTx,

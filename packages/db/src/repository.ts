@@ -40,6 +40,12 @@ import {
   resolveCanonicalDealStageTx,
   type OrgPipelineCatalog,
 } from './deal-stage.js';
+import {
+  computeOutboundIdempotencyExpiresAt,
+  evaluateOutboundMailAttemptRetrySafety,
+  outboundProviderSupportsIdempotency,
+  type OutboundMailAttemptMeta,
+} from './outbound-intents.js';
 import { withOrgRead, withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import { UPCOMING_BOOKINGS_SQL } from './upcoming-bookings.js';
 import {
@@ -535,6 +541,14 @@ export interface QuoteDeliveryAttempt {
   event_kind?: string;
   mail_attempt_started?: boolean;
   mail_attempt_started_at?: string | null;
+  from_address?: string | null;
+  operation_key?: string | null;
+  request_digest?: string | null;
+  first_dispatched_at?: string | null;
+  idempotency_expires_at?: string | null;
+  supports_provider_idempotency?: boolean;
+  attempt_state?: 'dispatched_unresolved' | 'cleared_definite_pre_send_failure' | 'completed';
+  had_ambiguous_failure?: boolean;
   reason?: string | null;
   actor_id?: string | null;
 }
@@ -560,10 +574,37 @@ function mergeFinalizedQuoteDeliveryAttempt(
     sameAction;
 
   if (isMatchingInFlight && last) {
+    const hadEarlierAmbiguous = Boolean(last.had_ambiguous_failure);
+    const mergedAttemptState =
+      finalized.delivery_status === 'provider_accepted' ||
+      finalized.delivery_status === 'delivered' ||
+      finalized.delivery_status === 'simulated'
+        ? 'completed'
+        : hadEarlierAmbiguous
+          ? 'dispatched_unresolved'
+          : finalized.attempt_state === 'cleared_definite_pre_send_failure'
+            ? 'cleared_definite_pre_send_failure'
+            : finalized.attempt_state ?? 'dispatched_unresolved';
     const merged: QuoteDeliveryAttempt = {
       ...finalized,
       mail_attempt_started: true,
       mail_attempt_started_at: last.mail_attempt_started_at ?? last.attempted_at,
+      from_address: finalized.from_address ?? last.from_address ?? null,
+      operation_key: finalized.operation_key ?? last.operation_key ?? null,
+      request_digest: finalized.request_digest ?? last.request_digest ?? null,
+      first_dispatched_at: finalized.first_dispatched_at ?? last.first_dispatched_at ?? last.attempted_at,
+      idempotency_expires_at:
+        finalized.idempotency_expires_at !== undefined
+          ? finalized.idempotency_expires_at
+          : last.idempotency_expires_at ?? null,
+      supports_provider_idempotency:
+        finalized.supports_provider_idempotency !== undefined
+          ? finalized.supports_provider_idempotency
+          : last.supports_provider_idempotency,
+      attempt_state: mergedAttemptState,
+      ...(mergedAttemptState === 'dispatched_unresolved' || hadEarlierAmbiguous
+        ? { had_ambiguous_failure: true }
+        : {}),
     };
     return [...existing.slice(0, -1), merged];
   }
@@ -4711,13 +4752,21 @@ export class CrmRepository {
       ledgerActionId?: string | null;
       restIdempotencyKey?: string | null;
       provider?: string;
+      fromAddress?: string | null;
+      operationKey?: string | null;
+      requestDigest?: string | null;
+      supportsProviderIdempotency?: boolean | null;
       recipientEmail?: string;
       buyerRoomUrl?: string | null;
       pdfUrl?: string | null;
       attemptedAt?: string;
+      now?: Date;
     } = {},
   ): Promise<Record<string, unknown>> {
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+    const outcome = await withOrgTx<
+      | { ok: true; quote: Record<string, unknown> }
+      | { ok: false; error: CrmDomainError }
+    >(this.pool, ctx.orgId, async (client) => {
       // Lock linked deal FOR UPDATE first (matching merge & public accept lock order) so
       // concurrent deal merges cannot race with quote issuance.
       const dealLockRes = await client.query<{
@@ -4746,8 +4795,9 @@ export class CrmRepository {
         delivery_status: string;
         recipient_email: string | null;
         rest_idempotency_key: string | null;
+        delivery_attempts_json: unknown;
       }>(
-        `SELECT deal_id, status, delivery_status, recipient_email, rest_idempotency_key
+        `SELECT deal_id, status, delivery_status, recipient_email, rest_idempotency_key, delivery_attempts_json
          FROM public.crm_quotes
          WHERE id = $1
          FOR UPDATE`,
@@ -4789,13 +4839,126 @@ export class CrmRepository {
           },
         );
       }
-      const startedAt = opts.attemptedAt ?? new Date().toISOString();
+
+      const nowDate = opts.now ?? new Date();
+      const startedAt = opts.attemptedAt ?? nowDate.toISOString();
+      const nowMs = nowDate.getTime();
+      const provider = opts.provider ?? 'unknown';
+      const currentSupportsIdem = outboundProviderSupportsIdempotency(
+        provider,
+        opts.supportsProviderIdempotency,
+      );
+
+      let firstDispatchedAt = startedAt;
+      let idempotencyExpiresAt = computeOutboundIdempotencyExpiresAt(
+        provider,
+        startedAt,
+        currentSupportsIdem,
+      );
+      let hadAmbiguousFailure = false;
+
+      const priorAttempts: QuoteDeliveryAttempt[] = Array.isArray(prev.delivery_attempts_json)
+        ? (prev.delivery_attempts_json.filter(
+            (entry): entry is QuoteDeliveryAttempt => Boolean(entry && typeof entry === 'object'),
+          ) as QuoteDeliveryAttempt[])
+        : [];
+      const latestAttempt = priorAttempts.at(-1);
+      if (
+        prev.delivery_status === 'failed' &&
+        latestAttempt &&
+        latestAttempt.event_kind !== 'operator_released_for_retry' &&
+        latestAttempt.attempt_state !== 'cleared_definite_pre_send_failure' &&
+        latestAttempt.attempt_state !== 'completed'
+      ) {
+        const priorMeta: OutboundMailAttemptMeta = {
+          provider: latestAttempt.provider,
+          from_address: latestAttempt.from_address ?? null,
+          operation_key: latestAttempt.operation_key ?? null,
+          request_digest: latestAttempt.request_digest ?? null,
+          first_dispatched_at:
+            latestAttempt.first_dispatched_at ??
+            latestAttempt.mail_attempt_started_at ??
+            latestAttempt.attempted_at,
+          idempotency_expires_at: latestAttempt.idempotency_expires_at ?? null,
+          supports_provider_idempotency: latestAttempt.supports_provider_idempotency,
+          state: latestAttempt.attempt_state ?? 'dispatched_unresolved',
+        };
+        const retrySafety = evaluateOutboundMailAttemptRetrySafety(
+          priorMeta,
+          {
+            provider,
+            supportsProviderIdempotency: currentSupportsIdem,
+            fromAddress: opts.fromAddress ?? null,
+            operationKey: opts.operationKey ?? null,
+            requestDigest: opts.requestDigest ?? null,
+          },
+          nowMs,
+        );
+        if (!retrySafety.allowRetry) {
+          const uncertainAttempt: QuoteDeliveryAttempt = {
+            event_kind: 'delivery_uncertain_retry_blocked',
+            attempted_at: startedAt,
+            provider,
+            message_id: null,
+            delivery_status: 'delivery_uncertain',
+            recipient_email: opts.recipientEmail ?? prev.recipient_email ?? '',
+            buyer_room_url: opts.buyerRoomUrl ?? null,
+            pdf_url: opts.pdfUrl ?? null,
+            error: `DELIVERY_UNCERTAIN: ${retrySafety.message}`,
+            ledger_action_id: opts.ledgerActionId ?? null,
+            ledger_receipt_id: null,
+            from_address: opts.fromAddress ?? null,
+            operation_key: opts.operationKey ?? null,
+            request_digest: opts.requestDigest ?? null,
+            first_dispatched_at: priorMeta.first_dispatched_at ?? null,
+            idempotency_expires_at: priorMeta.idempotency_expires_at ?? null,
+            supports_provider_idempotency: currentSupportsIdem,
+            attempt_state: 'dispatched_unresolved',
+          };
+          await client.query(
+            `UPDATE public.crm_quotes
+             SET delivery_status = 'delivery_uncertain',
+                 delivery_attempts_json = delivery_attempts_json || jsonb_build_array($2::jsonb),
+                 updated_at = now()
+             WHERE id = $1`,
+            [quoteId, JSON.stringify(uncertainAttempt)],
+          );
+          return {
+            ok: false,
+            error: new CrmDomainError(
+              409,
+              'QUOTE_DELIVERY_UNCERTAIN',
+              `DELIVERY_UNCERTAIN: ${retrySafety.message}`,
+              {
+                quote_id: quoteId,
+                delivery_status: 'delivery_uncertain',
+                prior_provider: retrySafety.priorProvider,
+                current_provider: provider,
+                reason: retrySafety.reason,
+                rest_idempotency_key: prev.rest_idempotency_key,
+                reconciliation_required: true,
+              },
+            ),
+          };
+        }
+        if (retrySafety.reuseOriginalDispatchAt) {
+          firstDispatchedAt = retrySafety.reuseOriginalDispatchAt;
+          idempotencyExpiresAt =
+            retrySafety.priorIdempotencyExpiresAt ??
+            computeOutboundIdempotencyExpiresAt(provider, firstDispatchedAt, currentSupportsIdem);
+        }
+        hadAmbiguousFailure =
+          Boolean(latestAttempt.had_ambiguous_failure) ||
+          retrySafety.reuseOriginalDispatchAt !== null ||
+          latestAttempt.attempt_state === 'dispatched_unresolved';
+      }
+
       const startedAttempt: QuoteDeliveryAttempt = {
         event_kind: 'mail_attempt_started',
         mail_attempt_started: true,
         mail_attempt_started_at: startedAt,
         attempted_at: startedAt,
-        provider: opts.provider ?? 'unknown',
+        provider,
         message_id: null,
         delivery_status: 'queued',
         recipient_email: opts.recipientEmail ?? prev.recipient_email ?? '',
@@ -4804,6 +4967,14 @@ export class CrmRepository {
         error: null,
         ledger_action_id: opts.ledgerActionId ?? null,
         ledger_receipt_id: null,
+        from_address: opts.fromAddress ?? null,
+        operation_key: opts.operationKey ?? null,
+        request_digest: opts.requestDigest ?? null,
+        first_dispatched_at: firstDispatchedAt,
+        idempotency_expires_at: idempotencyExpiresAt,
+        supports_provider_idempotency: currentSupportsIdem,
+        attempt_state: 'dispatched_unresolved',
+        ...(hadAmbiguousFailure ? { had_ambiguous_failure: true } : {}),
       };
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_quotes
@@ -4816,8 +4987,12 @@ export class CrmRepository {
          RETURNING *`,
         [quoteId, opts.ledgerActionId ?? null, opts.restIdempotencyKey ?? null, JSON.stringify(startedAttempt)],
       );
-      return res.rows[0]!;
+      return { ok: true, quote: res.rows[0]! };
     });
+    if (!outcome.ok) {
+      throw outcome.error;
+    }
+    return outcome.quote;
   }
 
   async markQuoteIssued(
@@ -7272,6 +7447,11 @@ export class CrmRepository {
       mailboxCount: number;
       agentCount: number;
       evalRunCount: number;
+      companyCount: number;
+      personCount: number;
+      dealCount: number;
+      taskCount: number;
+      proposalCount: number;
     };
     pendingCaptures: Array<Record<string, unknown>>;
     pendingCaptureCount: number;
@@ -7300,6 +7480,11 @@ export class CrmRepository {
           mailboxCount: number;
           agentCount: number;
           evalRunCount: number;
+          companyCount?: number;
+          personCount?: number;
+          dealCount?: number;
+          taskCount?: number;
+          proposalCount?: number;
         };
         pendingCaptures?: Array<Record<string, unknown>>;
         pendingCaptureCount?: number;
@@ -7455,7 +7640,12 @@ export class CrmRepository {
            'onboardingCounts', jsonb_build_object(
              'mailboxCount', (SELECT COUNT(*)::int FROM public.crm_mailboxes),
              'agentCount', (SELECT COUNT(*)::int FROM public.crm_agent_principals),
-             'evalRunCount', (SELECT COUNT(*)::int FROM public.crm_agent_eval_runs WHERE passed_promotion_gate = true)
+             'evalRunCount', (SELECT COUNT(*)::int FROM public.crm_agent_eval_runs WHERE passed_promotion_gate = true),
+             'companyCount', (SELECT COUNT(*)::int FROM public.crm_companies WHERE archived_at IS NULL),
+             'personCount', (SELECT COUNT(*)::int FROM public.crm_people WHERE archived_at IS NULL),
+             'dealCount', (SELECT COUNT(*)::int FROM public.crm_deals WHERE archived_at IS NULL),
+             'taskCount', (SELECT COUNT(*)::int FROM public.crm_tasks WHERE status <> 'cancelled'),
+             'proposalCount', (SELECT COUNT(*)::int FROM public.crm_agent_proposals)
            ),
            'pendingCaptureCount', (SELECT COUNT(*)::int FROM public.crm_capture_suggestions WHERE status = 'pending'),
            'pendingCaptures', COALESCE((
@@ -7514,6 +7704,11 @@ export class CrmRepository {
         mailboxCount: Number(p.onboardingCounts?.mailboxCount ?? 0),
         agentCount: Number(p.onboardingCounts?.agentCount ?? 0),
         evalRunCount: Number(p.onboardingCounts?.evalRunCount ?? 0),
+        companyCount: Number(p.onboardingCounts?.companyCount ?? 0),
+        personCount: Number(p.onboardingCounts?.personCount ?? 0),
+        dealCount: Number(p.onboardingCounts?.dealCount ?? 0),
+        taskCount: Number(p.onboardingCounts?.taskCount ?? 0),
+        proposalCount: Number(p.onboardingCounts?.proposalCount ?? 0),
       },
       pendingCaptures: p.pendingCaptures ?? [],
       pendingCaptureCount: Number(p.pendingCaptureCount ?? (p.pendingCaptures?.length ?? 0)),

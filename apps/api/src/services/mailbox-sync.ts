@@ -21,6 +21,7 @@ import {
   isM365ExpiredDeltaError,
   type MailboxDeliveryStatus,
   type MailboxPrivacyTier,
+  type MailContentStatus,
   MailPolicyError,
   Microsoft365GraphAdapter,
   type RepMailboxAdapter,
@@ -111,6 +112,7 @@ export async function runMailboxSyncForActor(
     bodyText: string | null;
     bodyAvailable?: boolean;
     bodyOmittedByPrivacyTier?: boolean;
+    contentStatus?: MailContentStatus;
     occurredAt: string;
   }> = (opts.messages ?? []).map((m) => ({
     externalMessageId: m.external_message_id,
@@ -309,6 +311,7 @@ export async function runMailboxSyncForActor(
         ...(m.bodyOmittedByPrivacyTier !== undefined
           ? { bodyOmittedByPrivacyTier: m.bodyOmittedByPrivacyTier }
           : {}),
+        ...(m.contentStatus !== undefined ? { contentStatus: m.contentStatus } : {}),
         occurredAt: m.occurredAt,
       }));
       nextCursor = adapterRes.nextCursor;

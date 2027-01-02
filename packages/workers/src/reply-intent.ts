@@ -1,4 +1,11 @@
-import { applyPrivacyTier, mailboxReplyContent, normalizeInboundText, type MailboxPrivacyTier, type SyncedEmailMessage } from '@archwayai/crm-mail';
+import {
+  applyPrivacyTier,
+  mailboxReplyContent,
+  normalizeInboundText,
+  type MailboxPrivacyTier,
+  type MailContentStatus,
+  type SyncedEmailMessage,
+} from '@archwayai/crm-mail';
 import { CrmWave6Repository, type ActorContext } from '@archwayai/crm-db';
 import type { CrmAiClient, CrmAiExecutionMeta } from './ai-gateway.js';
 import type { CrmWorkerDeps } from './index.js';
@@ -562,6 +569,7 @@ export async function processInboundReplyIntent(
       withdrawal?: { personUpdated: boolean; stoppedCadenceIds: string[] };
       bodyAvailable?: boolean;
       bodyOmittedByPrivacyTier?: boolean;
+      contentStatus?: MailContentStatus;
       metadataReviewRequired?: boolean;
       metadataReviewProposalId?: string | null;
       pausedCadenceIds?: string[];
@@ -655,14 +663,24 @@ export async function processInboundReplyIntent(
         ? input.subject.trim()
         : `Re: ${input.subject.trim()}`
       : `Re: ${dealTitle ?? 'Your Archway inquiry'}`;
+    const omittedByPrivacy =
+      opts.mailboxEvent.bodyOmittedByPrivacyTier === true ||
+      opts.mailboxEvent.tier === 'metadata_only' ||
+      opts.mailboxEvent.tier === 'subject_and_metadata';
+    const contentStatus =
+      opts.mailboxEvent.contentStatus ?? (omittedByPrivacy ? 'privacy_redacted' : 'snippet_only');
     const classification: ReplyIntentClassification = {
       intent: 'general_question',
       confidenceBps: 7500,
       urgency: 'high',
       risk: 'high',
       proposalKind: 'opt_out_compliance',
-      headline: `Review inbound reply from ${input.fromEmail} (body hidden by ${opts.mailboxEvent.tier})`,
-      rationale: `Inbound reply from ${input.fromEmail} arrived while mailbox privacy mode (${opts.mailboxEvent.tier}) omitted the full reply body. Automated cadence sends are halted fail-safe on stop-on-reply; review the reply before resuming outreach.`,
+      headline: omittedByPrivacy
+        ? `Review inbound reply from ${input.fromEmail} (body hidden by ${opts.mailboxEvent.tier})`
+        : `Review inbound reply from ${input.fromEmail} (full body unavailable: ${contentStatus})`,
+      rationale: omittedByPrivacy
+        ? `Inbound reply from ${input.fromEmail} arrived while mailbox privacy mode (${opts.mailboxEvent.tier}) omitted the full reply body. Automated cadence sends are halted fail-safe on stop-on-reply; review the reply before resuming outreach.`
+        : `Inbound reply from ${input.fromEmail} arrived without a full decoded body (content_status: ${contentStatus}). Automated cadence sends are halted fail-safe so opt-out requests beyond a snippet cannot be missed; review the reply before resuming outreach.`,
       extractedSignals: {
         procurementEmails: [],
         mentionsSecurityReview: false,
@@ -708,8 +726,9 @@ export async function processInboundReplyIntent(
           subject: input.subject,
           external_message_id: input.externalMessageId ?? null,
           privacy_tier: opts.mailboxEvent.tier,
+          content_status: contentStatus,
           body_available: false,
-          body_omitted_by_privacy_tier: true,
+          body_omitted_by_privacy_tier: omittedByPrivacy,
           paused_cadence_ids: opts.mailboxEvent.pausedCadenceIds ?? [],
         },
       });
@@ -722,9 +741,10 @@ export async function processInboundReplyIntent(
         deal_id: resolvedDealId,
         proposal_id: proposal ? String(proposal.id) : null,
         privacy_tier: opts.mailboxEvent.tier,
+        content_status: contentStatus,
         reason: 'metadata_only_reply_requires_review',
         body_available: false,
-        body_omitted_by_privacy_tier: true,
+        body_omitted_by_privacy_tier: omittedByPrivacy,
         paused_cadences: opts.mailboxEvent.pausedCadenceIds?.length ?? 0,
         paused_cadence_ids: opts.mailboxEvent.pausedCadenceIds ?? [],
         occurred_at: new Date().toISOString(),

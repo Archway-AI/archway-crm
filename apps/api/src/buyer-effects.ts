@@ -16,6 +16,9 @@ import {
 } from '@archwayai/crm-db';
 import {
   classifyMailSendError,
+  computeMailAttemptRequestDigest,
+  computeProviderIdempotencyExpiresAt,
+  evaluatePriorMailAttemptRetrySafety,
   transportSupportsProviderIdempotency,
   type CalendarEventResult,
   type TransactionalMailTransport,
@@ -69,6 +72,7 @@ export interface BuyerEffectDispatcherDeps {
     actor: ActorContext,
     input: Parameters<CrmV20Repository['createNotification']>[1],
   ) => Promise<{ id: string } | null>;
+  now?: () => Date;
 }
 
 interface QuoteAcceptedPayload {
@@ -218,6 +222,7 @@ function resolveBookingCalendarLinkDetails(calendarEvent: CalendarEventResult | 
 
 export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
   const { outbox, phase2, oauthBroker, mailTransport, mailFrom, events, notifyOwner } = deps;
+  const nowFn = deps.now ?? (() => new Date());
 
   const outcomeFromExisting = (
     effectKey: string,
@@ -302,41 +307,76 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     leaseId: string,
     receipts: BuyerEffectStepReceipts,
     msg: Parameters<TransactionalMailTransport['send']>[0],
-  ): Promise<{ ok: true } | { ok: false; deliveryUncertain: boolean; error: string }> => {
+  ): Promise<
+    | { ok: true }
+    | { ok: false; deliveryUncertain: boolean; uncertainProvider?: string; error: string }
+  > => {
     const supportsIdem = transportSupportsProviderIdempotency(mailTransport);
-    if (!supportsIdem) {
-      const priorAttempt = receipts.mail_attempt_started;
-      if (priorAttempt && priorAttempt.cleared_definite_pre_send_failure !== true) {
-        return {
-          ok: false,
-          deliveryUncertain: true,
-          error: `DELIVERY_UNCERTAIN: prior non-idempotent mail dispatch via ${mailTransport.provider} exited before receipt was recorded; reconcile provider logs before retrying`,
-        };
-      }
-      const startedAt = new Date().toISOString();
-      await persistStepStrict(
-        item.org_id,
-        item.effect_key,
-        leaseId,
-        'mail_attempt_started',
-        {
-          completed_at: startedAt,
-          started_at: startedAt,
-          provider: mailTransport.provider,
-        },
-        receipts,
-      );
+    const requestDigest = computeMailAttemptRequestDigest(msg);
+    const nowDate = nowFn();
+    const nowIso = nowDate.toISOString();
+    const nowMs = nowDate.getTime();
+
+    // ALWAYS evaluate any existing unresolved mail_attempt_started receipt BEFORE trusting
+    // the currently configured transport so switching providers (e.g. SES -> Resend/Sandbox),
+    // changing sender identity, or retrying past Resend's 24h idempotency window fails closed.
+    const priorAttempt = receipts.mail_attempt_started;
+    const retrySafety = evaluatePriorMailAttemptRetrySafety(
+      priorAttempt,
+      {
+        provider: mailTransport.provider,
+        supportsProviderIdempotency: supportsIdem,
+        fromAddress: msg.from,
+        operationKey: msg.idempotencyKey,
+        requestDigest,
+      },
+      nowMs,
+    );
+    if (!retrySafety.allowRetry) {
+      return {
+        ok: false,
+        deliveryUncertain: true,
+        uncertainProvider: retrySafety.priorProvider ?? mailTransport.provider,
+        error: `DELIVERY_UNCERTAIN: ${retrySafety.message}`,
+      };
     }
+
+    const firstDispatchedAt = retrySafety.reuseOriginalDispatchAt ?? nowIso;
+    const idempotencyExpiresAt =
+      retrySafety.priorIdempotencyExpiresAt ??
+      computeProviderIdempotencyExpiresAt(mailTransport.provider, firstDispatchedAt, supportsIdem);
+    const hadEarlierAmbiguous = retrySafety.reuseOriginalDispatchAt !== null;
+
+    await persistStepStrict(
+      item.org_id,
+      item.effect_key,
+      leaseId,
+      'mail_attempt_started',
+      {
+        completed_at: nowIso,
+        started_at: nowIso,
+        provider: mailTransport.provider,
+        from_address: msg.from,
+        operation_key: msg.idempotencyKey,
+        request_digest: requestDigest,
+        first_dispatched_at: firstDispatchedAt,
+        idempotency_expires_at: idempotencyExpiresAt,
+        supports_provider_idempotency: supportsIdem,
+        state: 'dispatched_unresolved',
+      },
+      receipts,
+    );
 
     try {
       const sent = await mailTransport.send(msg);
+      const sentAtIso = nowFn().toISOString();
       await persistStep(
         item.org_id,
         item.effect_key,
         leaseId,
         'mail_sent',
         {
-          completed_at: new Date().toISOString(),
+          completed_at: sentAtIso,
           provider: sent.provider,
           message_id: sent.messageId,
         },
@@ -346,25 +386,35 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     } catch (err) {
       if (err instanceof BuyerEffectLeaseLostError) throw err;
       const classified = classifyMailSendError(err);
-      if (!supportsIdem && classified.definitePreSendFailure) {
+      if (classified.definitePreSendFailure && !hadEarlierAmbiguous) {
+        const clearedAtIso = nowFn().toISOString();
         await persistStep(
           item.org_id,
           item.effect_key,
           leaseId,
           'mail_attempt_started',
           {
-            completed_at: new Date().toISOString(),
+            completed_at: clearedAtIso,
+            started_at: nowIso,
             provider: mailTransport.provider,
+            from_address: msg.from,
+            operation_key: msg.idempotencyKey,
+            request_digest: requestDigest,
+            first_dispatched_at: firstDispatchedAt,
+            idempotency_expires_at: idempotencyExpiresAt,
+            supports_provider_idempotency: supportsIdem,
+            state: 'cleared_definite_pre_send_failure',
             cleared_definite_pre_send_failure: true,
           },
           receipts,
         );
         return { ok: false, deliveryUncertain: false, error: `mail_sent: ${errorMessage(err)}` };
       }
-      if (!supportsIdem && !classified.definitePreSendFailure) {
+      if (!supportsIdem) {
         return {
           ok: false,
           deliveryUncertain: true,
+          uncertainProvider: mailTransport.provider,
           error: `DELIVERY_UNCERTAIN: mail_sent via ${mailTransport.provider} failed with ambiguous outcome (${errorMessage(err)})`,
         };
       }
@@ -382,6 +432,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     const pendingEffects: string[] = [];
     const errors: string[] = [];
     let mailDeliveryUncertain = false;
+    let mailDeliveryUncertainProvider: string = mailTransport.provider;
 
     let estateHandoff: PostSignEstateHandoff | null = null;
     try {
@@ -425,6 +476,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
         pendingEffects.push('mail_sent');
         if (mailOut.deliveryUncertain) {
           mailDeliveryUncertain = true;
+          mailDeliveryUncertainProvider = mailOut.uncertainProvider ?? mailTransport.provider;
           errors.unshift(mailOut.error);
         } else {
           errors.push(mailOut.error);
@@ -536,8 +588,8 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
             payloadPatch: {
               delivery_uncertain: true,
               delivery_uncertain_step: 'mail_sent',
-              delivery_uncertain_provider: mailTransport.provider,
-              delivery_uncertain_at: new Date().toISOString(),
+              delivery_uncertain_provider: mailDeliveryUncertainProvider,
+              delivery_uncertain_at: nowFn().toISOString(),
             },
           }
         : {}),
@@ -567,6 +619,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
     const pendingEffects: string[] = [];
     const errors: string[] = [];
     let mailDeliveryUncertain = false;
+    let mailDeliveryUncertainProvider: string = mailTransport.provider;
 
     let calendarEvent: CalendarEventResult | null = null;
     if (!receipts.calendar_created) {
@@ -634,6 +687,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
           pendingEffects.push('mail_sent');
           if (mailOut.deliveryUncertain) {
             mailDeliveryUncertain = true;
+            mailDeliveryUncertainProvider = mailOut.uncertainProvider ?? mailTransport.provider;
             errors.unshift(mailOut.error);
           } else {
             errors.push(mailOut.error);
@@ -765,8 +819,8 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
             payloadPatch: {
               delivery_uncertain: true,
               delivery_uncertain_step: 'mail_sent',
-              delivery_uncertain_provider: mailTransport.provider,
-              delivery_uncertain_at: new Date().toISOString(),
+              delivery_uncertain_provider: mailDeliveryUncertainProvider,
+              delivery_uncertain_at: nowFn().toISOString(),
             },
           }
         : {}),

@@ -1086,6 +1086,11 @@ export function registerRecordsRoutes(app: ApiApp, appCtx: CrmAppContext): void 
           recipientEmail: parsed.to_email,
           mailboxId: parsed.mailbox_id ?? null,
           transportProvider: initialTransportProvider,
+          fromAddress: parsed.mailbox_id ? null : cfg.mailFrom,
+          operationKey: stableKey,
+          supportsProviderIdempotency: parsed.mailbox_id
+            ? false
+            : transportSupportsProviderIdempotency(mailTransport),
         },
       );
       if (intentRes.kind === 'conflict') {
@@ -1254,7 +1259,12 @@ export function registerRecordsRoutes(app: ApiApp, appCtx: CrmAppContext): void 
           } else {
             await markOutboundMailIntentFailed(
               { pool: cfg.repo.pool, orgId: actor.orgId },
-              { intentKey, error: errMsg, transportProvider: effectiveProvider },
+              {
+                intentKey,
+                error: errMsg,
+                transportProvider: effectiveProvider,
+                definitePreSendFailure: isDefinitePreSend,
+              },
             ).catch(() => {});
           }
         }

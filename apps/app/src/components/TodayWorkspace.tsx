@@ -67,6 +67,11 @@ interface TodayData {
     mailboxCount: number;
     agentCount: number;
     evalRunCount: number;
+    companyCount?: number;
+    personCount?: number;
+    dealCount?: number;
+    taskCount?: number;
+    proposalCount?: number;
   };
   pendingCaptures?: Array<Record<string, unknown>>;
   pendingCaptureCount?: number;
@@ -114,7 +119,17 @@ interface StatusBanner {
   actionLabel?: string;
 }
 
-export function TodayWorkspace({ initialData, organizationName, organizationConnected = false }: { initialData: TodayData; organizationName?: string; organizationConnected?: boolean }) {
+export function TodayWorkspace({
+  initialData,
+  organizationName,
+  organizationConnected = false,
+  initialShowSetup = false,
+}: {
+  initialData: TodayData;
+  organizationName?: string;
+  organizationConnected?: boolean;
+  initialShowSetup?: boolean;
+}) {
   const router = useRouter();
   const searchParams = useSearchParams();
   const reviewQuoteId = searchParams?.get('reviewQuote');
@@ -187,8 +202,13 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
     mailboxCount: number;
     agentCount: number;
     evalRunCount: number;
+    companyCount?: number;
+    personCount?: number;
+    dealCount?: number;
+    taskCount?: number;
+    proposalCount?: number;
   } | null>(initialData.onboardingCounts ?? null);
-  const [setupRequested, setSetupRequested] = useState(false);
+  const [setupRequested, setSetupRequested] = useState(initialShowSetup);
   const [setupDismissed, setSetupDismissed] = useState<boolean | null>(null);
   const [briefing, setBriefing] = useState<{ kind: 'booking'; booking: Record<string, unknown> } | { kind: 'archive' } | null>(null);
   useEffect(() => {
@@ -204,25 +224,51 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    if (initialData.onboardingCounts) {
-      setOnboardingCounts(initialData.onboardingCounts);
+    const initial = initialData.onboardingCounts;
+    if (
+      initial &&
+      typeof initial.companyCount === 'number' &&
+      typeof initial.personCount === 'number'
+    ) {
+      setOnboardingCounts(initial);
       return;
     }
     let cancelled = false;
+    const safeFetchJson = (url: string, init?: RequestInit) =>
+      fetch(url, init)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+    const queryOne = (slug: 'company' | 'person' | 'deal') =>
+      safeFetchJson(`/api/crm/objects/${slug}/query`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ filter: null, limit: 1 }),
+      });
     Promise.all([
-      fetch('/api/crm/mailboxes').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-      fetch('/api/crm/agents/principals').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-      fetch('/api/crm/agents/eval/runs').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-    ]).then(([mb, ag, ev]) => {
-      if (cancelled || !mb?.ok || !ag?.ok || !ev?.ok) return;
-      const mailboxes = Array.isArray(mb?.mailboxes) ? mb.mailboxes : [];
-      const principals = Array.isArray(ag?.principals) ? ag.principals : [];
-      const runs = Array.isArray(ev?.runs) ? ev.runs : [];
+      initial ? Promise.resolve(null) : safeFetchJson('/api/crm/mailboxes'),
+      initial ? Promise.resolve(null) : safeFetchJson('/api/crm/agents/principals'),
+      initial ? Promise.resolve(null) : safeFetchJson('/api/crm/agents/eval/runs'),
+      queryOne('company'),
+      queryOne('person'),
+      typeof initial?.dealCount === 'number' ? Promise.resolve(null) : queryOne('deal'),
+    ]).then(([mb, ag, ev, co, pe, dl]) => {
+      if (cancelled) return;
+      const mailboxes = mb?.ok && Array.isArray(mb.mailboxes) ? mb.mailboxes : [];
+      const principals = ag?.ok && Array.isArray(ag.principals) ? ag.principals : [];
+      const runs = ev?.ok && Array.isArray(ev.runs) ? ev.runs : [];
       const passingEvals = runs.filter((r: Record<string, unknown>) => Boolean(r.passed_promotion_gate)).length;
+      const companies = co?.ok && Array.isArray(co.rows) ? co.rows.length : 0;
+      const people = pe?.ok && Array.isArray(pe.rows) ? pe.rows.length : 0;
+      const deals = dl?.ok && Array.isArray(dl.rows) ? dl.rows.length : 0;
       setOnboardingCounts({
-        mailboxCount: mailboxes.length,
-        agentCount: principals.length,
-        evalRunCount: passingEvals,
+        mailboxCount: initial ? initial.mailboxCount : mailboxes.length,
+        agentCount: initial ? initial.agentCount : principals.length,
+        evalRunCount: initial ? initial.evalRunCount : passingEvals,
+        companyCount: typeof initial?.companyCount === 'number' ? initial.companyCount : companies,
+        personCount: typeof initial?.personCount === 'number' ? initial.personCount : people,
+        dealCount: typeof initial?.dealCount === 'number' ? initial.dealCount : deals,
+        taskCount: initial?.taskCount,
+        proposalCount: initial?.proposalCount,
       });
     });
     return () => {
@@ -1125,9 +1171,20 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
           The page may be out of date. Refresh to check for new work.
         </Notice>
       )}
-      {showSetup ? <TodayOnboardingChecklist organizationName={organizationName} organizationConnected={organizationConnected}
-        mailboxCount={onboardingCounts?.mailboxCount ?? 0}
-        agentReady={Boolean(onboardingCounts?.agentCount && onboardingCounts?.evalRunCount)} onDismiss={dismissSetup}/> : <>
+      {showSetup ? (
+        <TodayOnboardingChecklist
+          organizationName={organizationName}
+          organizationConnected={organizationConnected}
+          companyCount={onboardingCounts?.companyCount ?? 0}
+          personCount={onboardingCounts?.personCount ?? 0}
+          mailboxCount={onboardingCounts?.mailboxCount ?? 0}
+          dealCount={Math.max(onboardingCounts?.dealCount ?? 0, summary.openDealsCount ?? 0)}
+          taskCount={Math.max(onboardingCounts?.taskCount ?? 0, summary.openTasksCount ?? 0, tasks.length)}
+          proposalCount={Math.max(onboardingCounts?.proposalCount ?? 0, proposals.length)}
+          agentReady={Boolean(onboardingCounts?.agentCount && onboardingCounts?.evalRunCount)}
+          onDismiss={dismissSetup}
+        />
+      ) : <>
       {showFirstRunChecklist && (
         <FirstRunOnboardingChecklist
           previewMode={sample}

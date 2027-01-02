@@ -18,16 +18,26 @@ import {
   RbacDeniedError,
   upsertCalendarConnectionSchema,
 } from '@archwayai/crm-contracts';
-import { mintSignedPortalToken, verifySignedPortalToken } from '@archwayai/crm-contracts/server';
+import { mintSignedPortalToken, sha256Hex, verifySignedPortalToken } from '@archwayai/crm-contracts/server';
 import {
   type ActorContext,
+  beginOutboundMailIntent,
   buildRestIdempotencyActorScope,
   checkEmailSuppression,
+  completeOutboundMailIntent,
   completeRestIdempotencyKeyOnClient,
   computeRestIdempotencyDigest,
   CrmDomainError,
+  isLivePostgresPool,
+  markOutboundMailIntentAccepted,
+  markOutboundMailIntentFailed,
+  markOutboundMailIntentUncertain,
   type PipelineBoardSort,
 } from '@archwayai/crm-db';
+import {
+  classifyMailSendError,
+  transportSupportsProviderIdempotency,
+} from '@archwayai/crm-mail';
 import {
   dispatchSlackMessage,
   enrichRecordWaterfall,
@@ -135,7 +145,7 @@ export function registerPortalsAndWorkspaceRoutes(app: ApiApp, appCtx: CrmAppCon
       c.header('Access-Control-Allow-Origin', '*');
     }
     c.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    c.header('Access-Control-Allow-Headers', 'Content-Type, X-Turnstile-Token');
+    c.header('Access-Control-Allow-Headers', 'Content-Type, X-Turnstile-Token, Idempotency-Key');
     c.header('Access-Control-Max-Age', '86400');
   };
 
@@ -1072,15 +1082,139 @@ export function registerPortalsAndWorkspaceRoutes(app: ApiApp, appCtx: CrmAppCon
         String(routed.person?.consent_state ?? '') === 'withdrawn' ||
         (await checkEmailSuppression(cfg.repo.pool, verified.orgId, parsed.email)).suppressed;
       if (!formEmailSuppressed) {
-        await mailTransport.send({
+        const autoReplyContent = applicationMessage(
+          portalCfg,
+          inferredCompany,
+          parsed.first_name,
+          bookingHandoffUrl,
+        );
+        const headerIdemKey = c.req.header('idempotency-key')?.trim() || '';
+        const submissionId = headerIdemKey
+          ? headerIdemKey.length <= 160
+            ? headerIdemKey
+            : sha256Hex(headerIdemKey)
+          : `${String(portal.id)}_${String(routed.person.id)}`;
+        const intentKey = `form_submission:${submissionId}:auto_reply`;
+        const operationKey = `form_reply_${submissionId}`;
+        const requestDigest = sha256Hex(
+          JSON.stringify({
+            kind: 'form_auto_reply',
+            portal_id: String(portal.id),
+            person_id: String(routed.person.id),
+            to: parsed.email.trim().toLowerCase(),
+            subject: autoReplyContent.subject,
+            text: autoReplyContent.text,
+          }),
+        );
+        const supportsIdem = transportSupportsProviderIdempotency(mailTransport);
+        const mailPayload = {
           to: [parsed.email],
           from: cfg.mailFrom,
-          ...applicationMessage(portalCfg, inferredCompany, parsed.first_name, bookingHandoffUrl),
-          category: 'form_auto_reply',
-          idempotencyKey: `form_reply_${String(routed.person.id)}_${String(portal.id)}`,
+          ...autoReplyContent,
+          category: 'form_auto_reply' as const,
+          idempotencyKey: operationKey,
           orgId: verified.orgId,
-          tags: { org_id: verified.orgId },
-        }).catch(() => console.error('CRM form auto-reply failed after assignment'));
+          tags: { org_id: verified.orgId, portal_id: String(portal.id) },
+        };
+
+        if (isLivePostgresPool(cfg.repo.pool)) {
+          const intentCtx = { pool: cfg.repo.pool, orgId: verified.orgId };
+          try {
+            const intentRes = await beginOutboundMailIntent(intentCtx, {
+              intentKey,
+              requestDigest,
+              recipientEmail: parsed.email,
+              transportProvider: mailTransport.provider,
+              fromAddress: cfg.mailFrom,
+              operationKey,
+              supportsProviderIdempotency: supportsIdem,
+            });
+            if (intentRes.kind === 'resume_after_accept') {
+              await completeOutboundMailIntent(intentCtx, {
+                intentKey,
+                responseJson: {
+                  ...(intentRes.intent.response_json ?? {}),
+                  ok: true,
+                  kind: 'form_auto_reply',
+                  portal_id: String(portal.id),
+                  person_id: String(routed.person.id),
+                  provider: intentRes.intent.transport_provider ?? mailTransport.provider,
+                  provider_message_id: intentRes.intent.provider_message_id,
+                },
+              }).catch(() => {});
+            } else if (intentRes.kind === 'dispatch') {
+              let sent: Awaited<ReturnType<typeof mailTransport.send>> | null = null;
+              try {
+                sent = await mailTransport.send(mailPayload);
+              } catch (sendErr) {
+                const classifiedErr = classifyMailSendError(sendErr);
+                const errMsg = sendErr instanceof Error ? sendErr.message : String(sendErr);
+                if (!supportsIdem && !classifiedErr.definitePreSendFailure) {
+                  await markOutboundMailIntentUncertain(intentCtx, {
+                    intentKey,
+                    error: `DELIVERY_UNCERTAIN: form auto-reply via ${mailTransport.provider} failed with ambiguous outcome (${errMsg})`,
+                    transportProvider: mailTransport.provider,
+                  }).catch(() => {});
+                } else {
+                  await markOutboundMailIntentFailed(intentCtx, {
+                    intentKey,
+                    error: errMsg,
+                    transportProvider: mailTransport.provider,
+                    definitePreSendFailure: classifiedErr.definitePreSendFailure,
+                  }).catch(() => {});
+                }
+              }
+              if (sent) {
+                const simulated = sent.provider === 'sandbox' || sent.provider === 'shadow_sink';
+                let accepted = false;
+                try {
+                  await markOutboundMailIntentAccepted(intentCtx, {
+                    intentKey,
+                    transportProvider: sent.provider,
+                    providerMessageId: sent.messageId,
+                    simulated,
+                    acceptedMetadata: {
+                      kind: 'form_auto_reply',
+                      portal_id: String(portal.id),
+                      person_id: String(routed.person.id),
+                      provider: sent.provider,
+                      provider_message_id: sent.messageId,
+                    },
+                  });
+                  accepted = true;
+                } catch (acceptErr) {
+                  await markOutboundMailIntentUncertain(intentCtx, {
+                    intentKey,
+                    error: acceptErr instanceof Error ? acceptErr.message : String(acceptErr),
+                    transportProvider: sent.provider,
+                    providerMessageId: sent.messageId,
+                  }).catch(() => {});
+                }
+                if (accepted) {
+                  await completeOutboundMailIntent(intentCtx, {
+                    intentKey,
+                    responseJson: {
+                      ok: true,
+                      kind: 'form_auto_reply',
+                      portal_id: String(portal.id),
+                      person_id: String(routed.person.id),
+                      provider: sent.provider,
+                      provider_message_id: sent.messageId,
+                      simulated,
+                      delivery_status: simulated ? 'simulated' : 'provider_accepted',
+                    },
+                  }).catch(() => {});
+                }
+              }
+            }
+          } catch {
+            // Never convert a committed public lead capture into HTTP 500; intent row remains durable for reconciliation.
+          }
+        } else {
+          await mailTransport.send(mailPayload).catch(() => {
+            console.error('CRM form auto-reply failed after assignment');
+          });
+        }
       }
     }
 

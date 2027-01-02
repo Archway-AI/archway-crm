@@ -6,6 +6,207 @@ import { CrmDomainError } from './repository.js';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_AUDIT_ACTOR_KINDS = new Set(['person', 'agent', 'flow', 'sync']);
 const VALID_AUDIT_SOURCE_KINDS = new Set(['ui', 'api', 'agent', 'flow', 'sync', 'bulk', 'cli']);
+export const OUTBOUND_RESEND_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+
+export interface OutboundMailAttemptMeta {
+  provider: string;
+  from_address?: string | null;
+  operation_key?: string | null;
+  request_digest?: string | null;
+  first_dispatched_at?: string | null;
+  idempotency_expires_at?: string | null;
+  supports_provider_idempotency?: boolean;
+  state?: 'dispatched_unresolved' | 'cleared_definite_pre_send_failure' | 'completed';
+  had_ambiguous_failure?: boolean;
+  cleared_definite_pre_send_failure?: boolean;
+  started_at?: string;
+  completed_at?: string;
+}
+
+export interface OutboundMailAttemptCurrentContext {
+  provider: string;
+  supportsProviderIdempotency?: boolean | null;
+  fromAddress?: string | null;
+  operationKey?: string | null;
+  requestDigest?: string | null;
+}
+
+export type OutboundMailAttemptRetrySafety =
+  | {
+      allowRetry: true;
+      reuseOriginalDispatchAt: string | null;
+      priorIdempotencyExpiresAt: string | null;
+    }
+  | {
+      allowRetry: false;
+      reason:
+        | 'prior_provider_non_idempotent'
+        | 'current_provider_non_idempotent'
+        | 'provider_changed'
+        | 'from_address_changed'
+        | 'operation_key_changed'
+        | 'request_digest_changed'
+        | 'idempotency_window_expired';
+      priorProvider: string | null;
+      message: string;
+    };
+
+export function outboundProviderSupportsIdempotency(
+  provider: string | null | undefined,
+  explicitFlag?: boolean | null,
+): boolean {
+  if (typeof explicitFlag === 'boolean') return explicitFlag;
+  const normalized = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
+  return normalized === 'resend' || normalized === 'sandbox' || normalized === 'shadow_sink';
+}
+
+export function computeOutboundIdempotencyExpiresAt(
+  provider: string | null | undefined,
+  firstDispatchedAtIso: string,
+  supportsProviderIdempotency: boolean,
+): string | null {
+  if (!supportsProviderIdempotency) return null;
+  const normalized = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
+  if (normalized !== 'resend') return null;
+  const firstMs = Date.parse(firstDispatchedAtIso);
+  if (!Number.isFinite(firstMs)) return null;
+  return new Date(firstMs + OUTBOUND_RESEND_IDEMPOTENCY_TTL_MS).toISOString();
+}
+
+function normLower(val: unknown): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normRaw(val: unknown): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function evaluateOutboundMailAttemptRetrySafety(
+  prior: OutboundMailAttemptMeta | Record<string, unknown> | null | undefined,
+  current: OutboundMailAttemptCurrentContext,
+  nowMs: number = Date.now(),
+): OutboundMailAttemptRetrySafety {
+  if (!prior || typeof prior !== 'object') {
+    return { allowRetry: true, reuseOriginalDispatchAt: null, priorIdempotencyExpiresAt: null };
+  }
+  const rec = prior as OutboundMailAttemptMeta;
+  if (
+    rec.cleared_definite_pre_send_failure === true ||
+    rec.state === 'cleared_definite_pre_send_failure' ||
+    rec.state === 'completed'
+  ) {
+    return { allowRetry: true, reuseOriginalDispatchAt: null, priorIdempotencyExpiresAt: null };
+  }
+
+  const priorProvider = normLower(rec.provider);
+  const currentProvider = normLower(current.provider) ?? 'unknown';
+  const priorSupportsIdem =
+    typeof rec.supports_provider_idempotency === 'boolean'
+      ? rec.supports_provider_idempotency
+      : outboundProviderSupportsIdempotency(priorProvider);
+  const currentSupportsIdem = outboundProviderSupportsIdempotency(
+    currentProvider,
+    current.supportsProviderIdempotency,
+  );
+
+  if (!priorSupportsIdem) {
+    return {
+      allowRetry: false,
+      reason: 'prior_provider_non_idempotent',
+      priorProvider,
+      message: `prior non-idempotent mail dispatch via ${priorProvider ?? 'unknown'} exited before receipt was recorded (current provider: ${currentProvider}); reconcile provider logs before retrying`,
+    };
+  }
+  if (!currentSupportsIdem) {
+    return {
+      allowRetry: false,
+      reason: 'current_provider_non_idempotent',
+      priorProvider,
+      message: `cannot retry unresolved mail dispatch from ${priorProvider ?? 'unknown'} onto non-idempotent provider ${currentProvider}; reconcile provider logs before retrying`,
+    };
+  }
+  if (!priorProvider || priorProvider !== currentProvider) {
+    return {
+      allowRetry: false,
+      reason: 'provider_changed',
+      priorProvider,
+      message: `mail transport provider changed from ${priorProvider ?? 'unknown'} to ${currentProvider} while a prior dispatch was unresolved; reconcile provider logs before retrying`,
+    };
+  }
+
+  const priorFrom = normLower(rec.from_address);
+  const currentFrom = normLower(current.fromAddress);
+  if (priorFrom && currentFrom && priorFrom !== currentFrom) {
+    return {
+      allowRetry: false,
+      reason: 'from_address_changed',
+      priorProvider,
+      message: `mail sender address changed from ${priorFrom} to ${currentFrom} while a prior dispatch via ${priorProvider} was unresolved; reconcile provider logs before retrying`,
+    };
+  }
+
+  const priorOpKey = normRaw(rec.operation_key);
+  const currentOpKey = normRaw(current.operationKey);
+  if (priorOpKey && currentOpKey && priorOpKey !== currentOpKey) {
+    return {
+      allowRetry: false,
+      reason: 'operation_key_changed',
+      priorProvider,
+      message: `mail operation key changed while a prior dispatch via ${priorProvider} was unresolved; reconcile provider logs before retrying`,
+    };
+  }
+
+  const priorDigest = normLower(rec.request_digest);
+  const currentDigest = normLower(current.requestDigest);
+  if (priorDigest && currentDigest && priorDigest !== currentDigest) {
+    return {
+      allowRetry: false,
+      reason: 'request_digest_changed',
+      priorProvider,
+      message: `mail request payload changed while a prior dispatch via ${priorProvider} was unresolved; reconcile provider logs before retrying`,
+    };
+  }
+
+  const firstDispatchedAt =
+    normRaw(rec.first_dispatched_at) ?? normRaw(rec.started_at) ?? normRaw(rec.completed_at);
+  const expiresAt =
+    typeof rec.idempotency_expires_at === 'string' && rec.idempotency_expires_at.trim()
+      ? rec.idempotency_expires_at.trim()
+      : priorProvider === 'resend' && firstDispatchedAt
+        ? computeOutboundIdempotencyExpiresAt(priorProvider, firstDispatchedAt, true)
+        : null;
+
+  if (priorProvider === 'resend' && expiresAt === null) {
+    return {
+      allowRetry: false,
+      reason: 'idempotency_window_expired',
+      priorProvider,
+      message: `prior Resend dispatch is missing first_dispatched_at / idempotency_expires_at metadata; failing closed so expired 24h idempotency keys cannot duplicate mail`,
+    };
+  }
+
+  if (expiresAt !== null) {
+    const expiresMs = Date.parse(expiresAt);
+    if (!Number.isFinite(expiresMs) || nowMs >= expiresMs) {
+      return {
+        allowRetry: false,
+        reason: 'idempotency_window_expired',
+        priorProvider,
+        message: `provider idempotency window for ${priorProvider} expired at ${expiresAt}; reconcile provider logs before retrying`,
+      };
+    }
+  }
+
+  return {
+    allowRetry: true,
+    reuseOriginalDispatchAt: firstDispatchedAt,
+    priorIdempotencyExpiresAt: expiresAt,
+  };
+}
 
 export type OutboundMailIntentState =
   | 'prepared'
@@ -43,6 +244,10 @@ export interface BeginOutboundMailIntentInput {
   recipientEmail: string;
   mailboxId?: string | null;
   transportProvider?: string | null;
+  fromAddress?: string | null;
+  operationKey?: string | null;
+  supportsProviderIdempotency?: boolean | null;
+  now?: Date;
 }
 
 export type BeginOutboundMailIntentResult =
@@ -101,6 +306,15 @@ export async function beginOutboundMailIntent(
   const recipientEmail = normalizeRecipient(input.recipientEmail);
   const mailboxId = input.mailboxId?.trim() || null;
   const transportProvider = trimNullable(input.transportProvider, 64);
+  const fromAddress = trimNullable(input.fromAddress, 320);
+  const operationKey = trimNullable(input.operationKey, 256) ?? intentKey;
+  const nowDate = input.now ?? new Date();
+  const nowIso = nowDate.toISOString();
+  const nowMs = nowDate.getTime();
+  const currentSupportsIdem = outboundProviderSupportsIdempotency(
+    transportProvider,
+    input.supportsProviderIdempotency,
+  );
 
   return withOrgTx(ctx.pool, ctx.orgId, async (client) => {
     await client.query(
@@ -140,19 +354,95 @@ export async function beginOutboundMailIntent(
       return { kind: 'delivery_uncertain', intent: row };
     }
 
-    // state is 'prepared' or 'failed' (definite pre-acceptance failure): transition to 'dispatching'
+    const existingResp =
+      row.response_json && typeof row.response_json === 'object' && !Array.isArray(row.response_json)
+        ? row.response_json
+        : {};
+    const existingAttempt =
+      existingResp._mail_attempt && typeof existingResp._mail_attempt === 'object'
+        ? (existingResp._mail_attempt as OutboundMailAttemptMeta)
+        : null;
+
+    let firstDispatchedAt = nowIso;
+    let idempotencyExpiresAt = computeOutboundIdempotencyExpiresAt(
+      transportProvider,
+      nowIso,
+      currentSupportsIdem,
+    );
+    let hadAmbiguousFailure = false;
+
+    if (row.state === 'failed' && existingAttempt) {
+      const retrySafety = evaluateOutboundMailAttemptRetrySafety(
+        existingAttempt,
+        {
+          provider: transportProvider ?? row.transport_provider ?? 'unknown',
+          supportsProviderIdempotency: currentSupportsIdem,
+          fromAddress,
+          operationKey,
+          requestDigest,
+        },
+        nowMs,
+      );
+      if (!retrySafety.allowRetry) {
+        const uncertainRes = await client.query<OutboundMailIntentRow>(
+          `UPDATE public.crm_outbound_mail_intents
+           SET state = 'delivery_uncertain',
+               last_error = $3,
+               updated_at = now()
+           WHERE org_id = $1 AND intent_key = $2
+           RETURNING *`,
+          [ctx.orgId, intentKey, `DELIVERY_UNCERTAIN: ${retrySafety.message}`.slice(0, 2000)],
+        );
+        return { kind: 'delivery_uncertain', intent: uncertainRes.rows[0] ?? row };
+      }
+      if (retrySafety.reuseOriginalDispatchAt) {
+        firstDispatchedAt = retrySafety.reuseOriginalDispatchAt;
+        idempotencyExpiresAt =
+          retrySafety.priorIdempotencyExpiresAt ??
+          computeOutboundIdempotencyExpiresAt(transportProvider, firstDispatchedAt, currentSupportsIdem);
+      }
+      if (
+        existingAttempt.had_ambiguous_failure ||
+        retrySafety.reuseOriginalDispatchAt !== null ||
+        (existingAttempt.state !== 'cleared_definite_pre_send_failure' &&
+          existingAttempt.state !== 'completed' &&
+          existingAttempt.cleared_definite_pre_send_failure !== true)
+      ) {
+        hadAmbiguousFailure = true;
+      }
+    }
+
+    const nextAttempt: OutboundMailAttemptMeta = {
+      provider: transportProvider ?? row.transport_provider ?? 'unknown',
+      from_address: fromAddress,
+      operation_key: operationKey,
+      request_digest: requestDigest,
+      first_dispatched_at: firstDispatchedAt,
+      idempotency_expires_at: idempotencyExpiresAt,
+      supports_provider_idempotency: currentSupportsIdem,
+      state: 'dispatched_unresolved',
+      ...(hadAmbiguousFailure ? { had_ambiguous_failure: true } : {}),
+      started_at: nowIso,
+    };
+    const nextResponseJson = {
+      ...existingResp,
+      _mail_attempt: nextAttempt,
+    };
+
+    // state is 'prepared' or retry-safe 'failed': transition to 'dispatching' with attempt ledger
     const updatedRes = await client.query<OutboundMailIntentRow>(
       `UPDATE public.crm_outbound_mail_intents
        SET state = 'dispatching',
            transport_provider = COALESCE($3, transport_provider),
            mailbox_id = COALESCE($4::uuid, mailbox_id),
+           response_json = $5::jsonb,
            last_error = NULL,
            updated_at = now()
        WHERE org_id = $1
          AND intent_key = $2
          AND state IN ('prepared', 'failed')
        RETURNING *`,
-      [ctx.orgId, intentKey, transportProvider, mailboxId],
+      [ctx.orgId, intentKey, transportProvider, mailboxId, JSON.stringify(nextResponseJson)],
     );
     return { kind: 'dispatch', intent: updatedRes.rows[0] ?? row };
   });
@@ -278,27 +568,69 @@ export async function markOutboundMailIntentFailed(
     intentKey: string;
     error: string;
     transportProvider?: string | null;
+    definitePreSendFailure?: boolean;
   },
 ): Promise<OutboundMailIntentRow | null> {
   const intentKey = normalizeIntentKey(input.intentKey);
   const lastError = trimNullable(input.error, 2000) ?? 'Outbound mail send failed before provider acceptance';
   const transportProvider = trimNullable(input.transportProvider, 64);
+  const definitePreSendFailure = input.definitePreSendFailure !== false;
 
-  const res = await withOrgWriteQuery<OutboundMailIntentRow>(
-    ctx.pool,
-    ctx.orgId,
-    `UPDATE public.crm_outbound_mail_intents
-     SET state = 'failed',
-         transport_provider = COALESCE($3, transport_provider),
-         last_error = $4,
-         updated_at = now()
-     WHERE org_id = $1
-       AND intent_key = $2
-       AND state IN ('prepared', 'dispatching')
-     RETURNING *`,
-    [ctx.orgId, intentKey, transportProvider, lastError],
-  );
-  return res.rows[0] ?? null;
+  return withOrgTx(ctx.pool, ctx.orgId, async (client) => {
+    const lockRes = await client.query<OutboundMailIntentRow>(
+      `SELECT *
+       FROM public.crm_outbound_mail_intents
+       WHERE org_id = $1
+         AND intent_key = $2
+         AND state IN ('prepared', 'dispatching')
+       FOR UPDATE`,
+      [ctx.orgId, intentKey],
+    );
+    const existing = lockRes.rows[0];
+    if (!existing) return null;
+
+    const existingResp =
+      existing.response_json &&
+      typeof existing.response_json === 'object' &&
+      !Array.isArray(existing.response_json)
+        ? existing.response_json
+        : {};
+    const priorAttempt =
+      existingResp._mail_attempt && typeof existingResp._mail_attempt === 'object'
+        ? (existingResp._mail_attempt as OutboundMailAttemptMeta)
+        : null;
+    const hadEarlierAmbiguous = Boolean(priorAttempt?.had_ambiguous_failure);
+    const updatedAttempt: OutboundMailAttemptMeta | null = priorAttempt
+      ? definitePreSendFailure && !hadEarlierAmbiguous
+        ? {
+            ...priorAttempt,
+            state: 'cleared_definite_pre_send_failure',
+            cleared_definite_pre_send_failure: true,
+            completed_at: new Date().toISOString(),
+          }
+        : {
+            ...priorAttempt,
+            state: 'dispatched_unresolved',
+            had_ambiguous_failure: true,
+          }
+      : null;
+    const nextResp = updatedAttempt ? { ...existingResp, _mail_attempt: updatedAttempt } : existingResp;
+
+    const res = await client.query<OutboundMailIntentRow>(
+      `UPDATE public.crm_outbound_mail_intents
+       SET state = 'failed',
+           transport_provider = COALESCE($3, transport_provider),
+           response_json = $5::jsonb,
+           last_error = $4,
+           updated_at = now()
+       WHERE org_id = $1
+         AND intent_key = $2
+         AND state IN ('prepared', 'dispatching')
+       RETURNING *`,
+      [ctx.orgId, intentKey, transportProvider, lastError, JSON.stringify(nextResp)],
+    );
+    return res.rows[0] ?? null;
+  });
 }
 
 export async function getOutboundMailIntent(
@@ -559,8 +891,23 @@ export async function releaseOutboundMailIntentForRetry(
       !Array.isArray(existing.response_json)
         ? existing.response_json
         : {};
+    const existingAttempt =
+      existingResp._mail_attempt && typeof existingResp._mail_attempt === 'object'
+        ? (existingResp._mail_attempt as OutboundMailAttemptMeta)
+        : null;
     const mergedResponse: Record<string, unknown> = {
       ...existingResp,
+      ...(existingAttempt
+        ? {
+            _mail_attempt: {
+              ...existingAttempt,
+              state: 'cleared_definite_pre_send_failure',
+              cleared_definite_pre_send_failure: true,
+              had_ambiguous_failure: false,
+              completed_at: nowIso,
+            },
+          }
+        : {}),
       operator_reconciliation: {
         action: 'release_for_retry',
         actor_id: actorId,
