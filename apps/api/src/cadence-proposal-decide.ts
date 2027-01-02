@@ -3,6 +3,7 @@ import { sha256Hex } from '@archwayai/crm-contracts/server';
 import {
   CADENCE_DISPATCH_RELEASED_PREFIX,
   checkEmailSuppression,
+  checkRecipientComplianceHold,
   CrmDomainError,
   CrmPhase2Repository,
   CrmWave6Repository,
@@ -345,6 +346,33 @@ export async function decideCadenceSendProposal(
         403,
         'CONSENT_WITHDRAWN',
         'The recipient has a suppressed email identity and cannot receive cadence email.',
+      );
+    }
+    const complianceHold = await checkRecipientComplianceHold(pool, actor.orgId, {
+      personId: target.personId,
+      email: target.recipientEmail,
+    });
+    if (complianceHold.held) {
+      const leadHold = complianceHold.holds[0]!;
+      await withOrgTx(pool, actor.orgId, async (client) => {
+        await client.query(
+          `UPDATE public.crm_cadence_runs
+           SET status = 'stopped_reply', stopped_reason = $2, updated_at = now()
+           WHERE id = $1::uuid AND status = 'active'`,
+          [target.cadenceRunId, leadHold.intent],
+        );
+        await client.query(
+          `UPDATE public.crm_agent_proposals
+           SET status = 'expired', decline_reason = $2, updated_at = now()
+           WHERE id = $1::uuid AND status IN ('pending', 'approved')`,
+          [proposalId, leadHold.intent],
+        );
+      });
+      throw new CrmDomainError(
+        409,
+        'COMPLIANCE_REVIEW_HOLD',
+        `Cannot approve or send cadence email while an unresolved compliance review hold (${leadHold.intent}) is pending for this contact.`,
+        { proposal_id: leadHold.proposalId, intent: leadHold.intent },
       );
     }
   }

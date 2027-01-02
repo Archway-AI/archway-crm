@@ -3,8 +3,21 @@ import {
   crmConfigPackSchema,
   type CrmConfigPack,
 } from '@archwayai/crm-contracts';
-import { sha256Hex as rawSha256Hex } from '@archwayai/crm-contracts/server';
+import {
+  loadRootEnvIfPresent,
+  parseDotEnvContent,
+  sha256Hex as rawSha256Hex,
+  type LoadRootEnvOptions,
+  type LoadRootEnvResult,
+} from '@archwayai/crm-contracts/server';
 import { initKernel, type SecretFinding } from '@archwayai/crm-kernel-wasm';
+
+export {
+  loadRootEnvIfPresent,
+  parseDotEnvContent,
+  type LoadRootEnvOptions,
+  type LoadRootEnvResult,
+};
 
 export interface ConfigValidationError {
   path: string;

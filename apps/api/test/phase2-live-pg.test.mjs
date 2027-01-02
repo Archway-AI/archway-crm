@@ -587,6 +587,26 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     );
 
     // Public Meeting Scheduler -> creates crm_bookings + Lane 2 booking confirmation + auto-pauses active outbound cadence
+    // Earlier metadata_only inbound sync/BCC for Maya opened compliance review hold(s); clear them explicitly
+    // before enrolling Maya in an outbound cadence so P0-4 compliance holds remain strictly enforced.
+    const mayaProposalsBeforeEnroll = await api('GET', '/v1/agent-proposals?limit=50');
+    assert.equal(mayaProposalsBeforeEnroll.status, 200);
+    const mayaHolds = mayaProposalsBeforeEnroll.json.proposals.filter(
+      (p) =>
+        String(p.person_id) === String(personId) &&
+        p.kind === 'opt_out_compliance' &&
+        p.status === 'pending',
+    );
+    assert.ok(mayaHolds.length >= 1, 'Expected metadata_only inbound reply to open a compliance review hold for Maya');
+    for (const hold of mayaHolds) {
+      const clearRes = await api('POST', `/v1/agent-proposals/${hold.id}/decide`, {
+        decision: 'decline',
+        compliance_resolution: 'clear_hold',
+        note: 'Reviewed metadata_only inbound sync before enrolling outbound cadence',
+      });
+      assert.equal(clearRes.status, 200, `Expected 200 clearing compliance hold: ${JSON.stringify(clearRes.json)}`);
+    }
+
     const cadenceEnroll = await api('POST', '/v1/cadences/enroll', {
       cadence_slug: 'saas_outbound_auto_pause',
       mailbox_id: mailboxId,

@@ -87,7 +87,9 @@ interface GtmSweepView {
     revivals_ready_now: number;
     revivals_total: number;
     single_threaded_deals: number;
-    threading_at_risk_cents: number;
+    threading_at_risk_cents: number | null;
+    threading_at_risk_currency?: string | null;
+    threading_at_risk_by_currency?: Record<string, number>;
     renewals_upcoming_90d: number;
     renewals_incomplete?: boolean;
     dreaming_has_drift: boolean;

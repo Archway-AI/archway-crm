@@ -1,6 +1,13 @@
 import { publicCadenceRun } from './cadence-view.js';
 import type { Pool } from 'pg';
-import { CrmDomainError, withOrgTx, type ActorContext } from '@archwayai/crm-db';
+import {
+  checkRecipientComplianceHoldTx,
+  CrmDomainError,
+  findSuppressedPersonIdsTx,
+  isLivePostgresPool,
+  withOrgTx,
+  type ActorContext,
+} from '@archwayai/crm-db';
 
 export type CadenceAction = 'pause' | 'resume' | 'cancel';
 export type CadenceControlStatus = 'paused' | 'active' | 'cancelled';
@@ -50,8 +57,8 @@ export async function transitionRepCadenceRun(
   if (!UUID_RE.test(cadenceRunId)) throw cadenceNotFound(cadenceRunId);
 
   return withOrgTx(pool, ctx.orgId, async (client) => {
-    const current = await client.query<{ status: string }>(
-      `SELECT status FROM public.crm_cadence_runs WHERE id = $1 FOR UPDATE`,
+    const current = await client.query<{ status: string; person_id?: string | null }>(
+      `SELECT status, person_id FROM public.crm_cadence_runs WHERE id = $1 FOR UPDATE`,
       [cadenceRunId],
     );
     const run = current.rows[0];
@@ -59,6 +66,30 @@ export async function transitionRepCadenceRun(
 
     const status = assertCadenceTransition(run.status, action);
     if (action === 'resume') {
+      if (isLivePostgresPool(pool) && run.person_id) {
+        const personId = String(run.person_id);
+        const suppressedIds = await findSuppressedPersonIdsTx(client, [personId]);
+        if (suppressedIds.has(personId)) {
+          throw new CrmDomainError(
+            409,
+            'CONSENT_WITHDRAWN',
+            'Cannot resume cadence for a contact whose consent is withdrawn or whose email address is suppressed.',
+            { person_id: personId },
+          );
+        }
+        const complianceHold = await checkRecipientComplianceHoldTx(client, ctx.orgId, {
+          personId,
+        });
+        if (complianceHold.held) {
+          const leadHold = complianceHold.holds[0]!;
+          throw new CrmDomainError(
+            409,
+            'COMPLIANCE_REVIEW_HOLD',
+            `Cannot resume cadence while an unresolved compliance review hold (${leadHold.intent}) is pending.`,
+            { proposal_id: leadHold.proposalId, intent: leadHold.intent },
+          );
+        }
+      }
       const resumed = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_cadence_runs
          SET status = $2,

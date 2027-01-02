@@ -7,6 +7,7 @@ import {
   computeBuyingCommitteeThreadingGaps,
   synthesizeGtmDreamingProposal,
 } from '../dist/gtm-dreaming.js';
+import { buildExecutivePipelineDigest } from '../dist/executive-digest.js';
 
 describe('Wave T GTM Knowledge Dreaming & Buying Committee Threading Gaps', () => {
   it('flags high-value single-threaded deals and missing late-stage executive buyers', () => {
@@ -115,5 +116,74 @@ describe('Wave T GTM Knowledge Dreaming & Buying Committee Threading Gaps', () =
     assert.ok(proposal.lines_removed >= 1);
     assert.match(proposal.content_markdown, /LinkedIn Post Engager/);
     assert.match(proposal.diff_preview, /\+ /);
+  });
+
+  it('Wave 17B P0-5B: USD 30,000 + JPY 3,000,000 never sums to $60,000; preserves per-currency totals without FX and converts accurately with FX', () => {
+    const mixedRows = [
+      {
+        id: 'd_usd',
+        title: 'US Enterprise Deal',
+        stage_slug: 'proposal',
+        amount_cents: 3_000_000,
+        currency: 'USD',
+        close_date: '2027-02-01',
+        company_id: 'c_us',
+        company_name: 'US Corp',
+        owner_id: 'alice',
+        primary_person_id: 'p_us',
+        linked_people: [],
+      },
+      {
+        id: 'd_jpy',
+        title: 'Tokyo Enterprise Deal',
+        stage_slug: 'proposal',
+        amount_cents: 3_000_000,
+        currency: 'JPY',
+        close_date: '2027-02-01',
+        company_id: 'c_jp',
+        company_name: 'Tokyo Corp',
+        owner_id: 'alice',
+        primary_person_id: 'p_jp',
+        linked_people: [],
+      },
+    ];
+
+    // Without FX rates: withhold consolidated total, keep exact per-currency totals
+    const noFx = computeBuyingCommitteeThreadingGaps(mixedRows, { displayLimit: 1 });
+    assert.equal(noFx.single_threaded_count, 2, 'Aggregates full population before displayLimit');
+    assert.equal(noFx.gaps.length, 1);
+    assert.equal(noFx.at_risk_pipeline_cents, null);
+    assert.equal(noFx.currency, null);
+    assert.deepEqual(noFx.totals_by_currency, { JPY: 3_000_000, USD: 3_000_000 });
+    assert.deepEqual(noFx.missing_fx_pairs, ['JPY->USD']);
+
+    const ob = computeOriginBucketAnalytics({ fx: [], people: [], companies: [], deals: [] });
+    const dream = synthesizeGtmDreamingProposal({ originBuckets: ob, threadingGaps: noFx });
+    const dreamText = `${dream.highlights.join('\n')}\n${dream.content_markdown}`;
+    assert.doesNotMatch(dreamText, /\$60,000/);
+    assert.match(dreamText, /\$30,000/);
+    assert.match(dreamText, /¥3,000,000/);
+
+    const digest = buildExecutivePipelineDigest({
+      quarter: '2027-Q1',
+      currency: 'USD',
+      threadingGaps: noFx,
+      dreamingProposal: dream,
+    });
+    assert.equal(digest.gtm_command_center.threading_at_risk_cents, null);
+    assert.deepEqual(digest.gtm_command_center.threading_at_risk_by_currency, { JPY: 3_000_000, USD: 3_000_000 });
+    assert.doesNotMatch(digest.markdown, /\$60,000/);
+    assert.match(digest.markdown, /\$30,000 \+ ¥3,000,000/);
+
+    // With USD -> JPY = 150 FX rate: JPY 3,000,000 = USD 20,000 -> total USD 50,000 (5,000,000 cents)
+    const withFx = computeBuyingCommitteeThreadingGaps(mixedRows, {
+      minAmountCents: 1_000_000,
+      targetCurrency: 'USD',
+      fxRates: [{ from_currency: 'USD', to_currency: 'JPY', rate_micros: 150_000_000 }],
+    });
+    assert.equal(withFx.currency, 'USD');
+    assert.equal(withFx.at_risk_pipeline_cents, 5_000_000);
+    assert.deepEqual(withFx.totals_by_currency, { JPY: 3_000_000, USD: 3_000_000 });
+    assert.deepEqual(withFx.missing_fx_pairs, []);
   });
 });

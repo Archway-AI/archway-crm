@@ -36,7 +36,7 @@ export async function withdrawConsent(
      SET status = 'stopped_consent',
          stopped_reason = $2,
          updated_at = now()
-     WHERE person_id = $1 AND status = 'active'
+     WHERE person_id = $1 AND status IN ('active', 'paused')
      RETURNING id`,
     [personId, opts.reason],
   );
@@ -47,7 +47,7 @@ export async function withdrawConsent(
     [
       ctx.orgId,
       personId,
-      `Auto-enforced opt-out compliance: consent set to 'withdrawn' (${stoppedRes.rows.length} active cadence(s) stopped)`,
+      `Auto-enforced opt-out compliance: consent set to 'withdrawn' (${stoppedRes.rows.length} cadence(s) stopped)`,
       ctx.actorKind,
       ctx.actorId,
     ],

@@ -488,15 +488,14 @@ export async function getDealThreadingSourceData(
        'owner_id', d.owner_id,
        'primary_person_id', d.primary_person_id,
        'linked_people', COALESCE(lp.people, '[]'::jsonb)
-     ) ORDER BY COALESCE(d.amount_cents, 0) DESC, d.updated_at DESC), '[]'::jsonb) AS rows
+     ) ORDER BY d.updated_at DESC, d.id ASC), '[]'::jsonb) AS rows
      FROM (
        SELECT id, title, stage_slug, amount_cents, currency, close_date, company_id, owner_id, primary_person_id, updated_at
        FROM public.crm_deals
        WHERE archived_at IS NULL
          AND status = 'open'
          AND stage_slug NOT IN ('closed_won', 'closed_lost')
-       ORDER BY COALESCE(amount_cents, 0) DESC, updated_at DESC
-       LIMIT 200
+       ORDER BY updated_at DESC, id ASC
      ) d
      LEFT JOIN public.crm_companies c ON c.id = d.company_id AND c.archived_at IS NULL
      LEFT JOIN LATERAL (

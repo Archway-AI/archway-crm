@@ -1,5 +1,6 @@
 import {
   applyPrivacyTier,
+  extractAuthoredReplyText,
   mailboxReplyContent,
   normalizeInboundText,
   type MailboxPrivacyTier,
@@ -23,30 +24,15 @@ const OPT_OUT_POSITIVE =
 const OPT_OUT_DIRECTIVE =
   /\b((?:do\s+not|don't|never)\s+(?:contact|email|message|reach\s+out(?:\s+to)?|send(?:\s+(?:me|us))?(?:\s+(?:any(?:\s*more)?|more|further|future|these|your))?\s+(?:emails?|e-?mails?|messages?|mail|outreach))|(?:do\s+not|don't|no\s+longer)\s+want(?:\s+to\s+(?:receive|get))?(?:\s+(?:any(?:\s*more)?|more|further|future|additional|these|your))?\s+(?:emails?|e-?mails?|messages?|mail|outreach|correspondence|communications?)|(?:do\s+not|don't)\s+want\s+to\s+be\s+(?:emailed|contacted|messaged|on\s+(?:this|your|the)\s+(?:mailing\s+|email\s+)?list)|no\s+more\s+(?:emails?|e-?mails?|messages?|mail|outreach))\b/i;
 const AMBIGUOUS_OPT_OUT_CANDIDATE =
-  /\b((?:not\s+sure|don't\s+know|confused)\s+why\s+(?:i(?:'m|\s+am)|we(?:'re|\s+are)|this\s+(?:email|address)\s+is)\s+on\s+(?:this|your|the)\s+(?:mailing\s+|email\s+)?list|why\s+(?:am\s+i|are\s+we)\s+(?:on\s+(?:this|your|the)\s+(?:mailing\s+|email\s+)?list|getting\s+(?:these|your)\s+(?:emails?|messages?)|receiving\s+(?:these|your)\s+(?:emails?|messages?))|how\s+did\s+you\s+get\s+(?:my|our|this)\s+(?:email(?:\s+address)?|address|contact)|wrong\s+(?:person|email|address|recipient)[^.!?\n]{0,80}\b(?:stop|sending|emails?|mail|list|outreach|remove|address)\b|(?:stop|pause|hold\s+off(?:\s+on)?)\s+(?:sending|outreach|these\s+emails?)(?:\s+to\s+(?:this|my|our)\s+(?:email(?:\s+address)?|address))?|is\s+there\s+a\s+way\s+to\s+(?:opt[\s-]?out|unsubscribe)|should\s+(?:i|we)\s+(?:opt[\s-]?out|unsubscribe)|too\s+many\s+(?:emails?|messages?))\b/i;
+  /\b((?:not\s+sure|don't\s+know|confused)\s+why\s+(?:i(?:'m|\s+am)|we(?:'re|\s+are)|this\s+(?:email|address)\s+is)\s+on\s+(?:this|your|the)\s+(?:mailing\s+|email\s+)?list|why\s+(?:am\s+i|are\s+we)\s+(?:on\s+(?:this|your|the)\s+(?:mailing\s+|email\s+)?list|getting\s+(?:these|your)\s+(?:emails?|messages?)|receiving\s+(?:these|your)\s+(?:emails?|messages?))|how\s+did\s+you\s+get\s+(?:my|our|this)\s+(?:email(?:\s+address)?|address|contact)|wrong\s+(?:person|email|address|recipient)[^.!?\n]{0,80}\b(?:stop|sending|emails?|mail|list|outreach|remove|address)\b|(?:stop|pause|hold\s+off(?:\s+on)?)\s+(?:sending|outreach|these\s+emails?)(?:\s+to\s+(?:this|my|our)\s+(?:email(?:\s+address)?|address))?|how\s+(?:do|can|would|should|to)\s+(?:i|we)\s+(?:opt[\s-]?out|unsubscribe)|where\s+(?:do|can)\s+(?:i|we)\s+(?:opt[\s-]?out|unsubscribe)|(?:opt[\s-]?out|unsubscribe)\s+from\s+(?:your\s+)?(?:product\s+)?(?:notifications?|alerts?|digests?)|is\s+there\s+a\s+way\s+to\s+(?:opt[\s-]?out|unsubscribe)|should\s+(?:i|we)\s+(?:opt[\s-]?out|unsubscribe)|too\s+many\s+(?:emails?|messages?))\b/i;
+
+const CONTEXTUAL_UNSUB_QUESTION_BEFORE_RE =
+  /\b(?:how\s+(?:do|can|would|should|to)\s+(?:i|we|you|users?|someone)?|where\s+(?:do|can)\s+(?:i|we)|can\s+you\s+(?:show|tell)\s+(?:me|us)\s+how\s+to|is\s+there\s+a\s+way\s+to|should\s+(?:i|we)|would\s+(?:i|we)\s+need\s+to)\s*$/i;
+const PRODUCT_NOTIFICATION_UNSUB_AFTER_RE =
+  /^from\s+(?:your\s+|these\s+|the\s+)?(?:product\s+)?(?:notifications?|alerts?|digests?)\b/i;
 
 function extractAuthorReplyLines(body: string): string[] {
-  const rawLines = normalizeInboundText(body).split(/\r?\n/);
-  const authorLines: string[] = [];
-  for (let i = 0; i < rawLines.length; i += 1) {
-    const line = rawLines[i]!.trim();
-    if (
-      /^On\s+.+\s+wrote:\s*$/i.test(line) ||
-      (/^On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|[A-Z][a-z]{2},?\s|\d)/i.test(line) &&
-        rawLines.slice(i + 1, i + 3).some((next) => /wrote:\s*$/i.test(next.trim()))) ||
-      /^-{2,}\s*(?:Original Message|Forwarded message)\s*-{2,}$/i.test(line) ||
-      /^Begin forwarded message:\s*$/i.test(line) ||
-      (/^From:\s*.+$/i.test(line) &&
-        rawLines.slice(i + 1, i + 4).some((next) => /^(?:Sent|Date|To|Subject):/i.test(next.trim()))) ||
-      /^--\s*$/.test(line) ||
-      /^Sent from my (?:iPhone|iPad|Android|Galaxy|Pixel|BlackBerry|Mobile)/i.test(line)
-    ) {
-      break;
-    }
-    if (!line || line.startsWith('>')) continue;
-    authorLines.push(line);
-  }
-  return authorLines;
+  return extractAuthoredReplyText(body).authoredLines;
 }
 
 function explicitOptOut(
@@ -101,6 +87,8 @@ function explicitOptOut(
       const before = clause.slice(0, match.index).trim();
       const after = clause.slice(match.index + match[0].length).trim();
       if (/\b(?:not|never|no\s+longer|don't|didn't|cannot|can't|won't|wouldn't|shouldn't)\b/i.test(before)) continue;
+      if (CONTEXTUAL_UNSUB_QUESTION_BEFORE_RE.test(before)) continue;
+      if (PRODUCT_NOTIFICATION_UNSUB_AFTER_RE.test(after)) continue;
       if (/\b(?:to|or|click|reply|type|select|link|the)$/i.test(before) && !/\b(?:(?:want|like|need|wish)(?: you)?|writing|asking|requesting|trying) to$/i.test(before)) continue;
       if (/^(?:link|button|page|option|here|click|by|at|https?:|instructions)/i.test(after)) continue;
       return match[0];
@@ -138,8 +126,11 @@ export function prepareMailboxMessage(message: SyncedEmailMessage, tier: Mailbox
   if (explicitOptOut(message.subject, message.bodyText ?? '', { bodyAvailable: redacted.bodyAvailable })) {
     return { ...redacted, explicitOptOut: true };
   }
-  if (ambiguousOptOutCandidate(message.subject, message.bodyText ?? '', { bodyAvailable: redacted.bodyAvailable })) {
-    return { ...redacted, complianceReviewRequired: true };
+  const reviewPhrase = ambiguousOptOutCandidate(message.subject, message.bodyText ?? '', {
+    bodyAvailable: redacted.bodyAvailable,
+  });
+  if (reviewPhrase) {
+    return { ...redacted, complianceReviewRequired: true, complianceReviewPhrase: reviewPhrase };
   }
   return redacted;
 }
@@ -195,7 +186,12 @@ export function classifyBuyerReplyIntent(input: {
   companyName?: string | null;
   withdrawalRecorded?: boolean;
 }): ReplyIntentClassification {
-  const combined = `${input.subject}\n${input.bodyText}`;
+  const authored = extractAuthoredReplyText(input.bodyText);
+  const authoredBody = authored.authoredText;
+  const isQuotedOnlyReply = authored.authoredLines.length === 0 && authored.hasQuotedHistory;
+  const normalizedSubject = normalizeInboundText(input.subject).trim();
+  const cueSubject = isQuotedOnlyReply && /^\s*(?:re|fw|fwd):/i.test(normalizedSubject) ? '' : normalizedSubject;
+  const combined = `${cueSubject}\n${authoredBody}`;
   const lower = combined.toLowerCase();
   const baseSubject = input.subject.trim()
     ? /^re:/i.test(input.subject.trim())
@@ -204,7 +200,7 @@ export function classifyBuyerReplyIntent(input: {
     : `Re: ${input.dealTitle ?? 'Your Archway inquiry'}`;
   const dealLabel = input.dealTitle || input.companyName || 'this opportunity';
 
-  // Extract structured cues
+  // Extract structured cues strictly from newly authored content (never quoted thread history)
   const discountMatch = combined.match(/(\d{1,2})\s*%\s*(?:off|discount|reduction|price\s*break)/i);
   const netTermsMatch = combined.match(/\bnet[\s-]?(30|45|60|90)\b/i);
   const poMatch = combined.match(
@@ -259,6 +255,26 @@ export function classifyBuyerReplyIntent(input: {
       },
       draftReplySubject: baseSubject,
       draftReplyText: '',
+    };
+  }
+
+  // 1c. QUOTED-HISTORY-ONLY REPLY: insufficient newly authored text (NEVER suppress from quoted footer)
+  if (isQuotedOnlyReply) {
+    return {
+      intent: 'general_question',
+      confidenceBps: 5000,
+      urgency: 'low',
+      risk: 'standard',
+      proposalKind: 'reply_response',
+      headline: `Quoted-only reply from ${input.fromEmail} on ${dealLabel}`,
+      rationale:
+        'Inbound reply contained only quoted historical content with insufficient newly authored text; ignored quoted footers without suppressing consent.',
+      extractedSignals: {
+        procurementEmails: [],
+        mentionsSecurityReview: false,
+      },
+      draftReplySubject: baseSubject,
+      draftReplyText: `Thanks for replying regarding ${dealLabel} — it looks like your message came through without new text above the quoted thread. Let me know how I can help.`,
     };
   }
 
@@ -572,6 +588,8 @@ export async function processInboundReplyIntent(
       contentStatus?: MailContentStatus;
       metadataReviewRequired?: boolean;
       metadataReviewProposalId?: string | null;
+      complianceReviewRequired?: boolean;
+      complianceReviewProposalId?: string | null;
       pausedCadenceIds?: string[];
     };
     classifier?: (arg: {
@@ -730,6 +748,7 @@ export async function processInboundReplyIntent(
           body_available: false,
           body_omitted_by_privacy_tier: omittedByPrivacy,
           paused_cadence_ids: opts.mailboxEvent.pausedCadenceIds ?? [],
+          ...(ambiguousPersonIds.length > 0 ? { ambiguous_person_ids: ambiguousPersonIds } : {}),
         },
       });
     }
@@ -925,56 +944,78 @@ export async function processInboundReplyIntent(
   let proposal: Record<string, unknown> | null = null;
   let createdTaskId: string | null = null;
 
-  if (targetObjectSlug && targetRecordId) {
+  const proposalPersonId =
+    resolvedPersonId ??
+    (classification.requiresComplianceReview && ambiguousPersonIds.length > 0
+      ? ambiguousPersonIds[0]!
+      : null);
+  const proposalObjectSlug = targetObjectSlug ?? (proposalPersonId ? 'person' : null);
+  const proposalRecordId = targetRecordId ?? proposalPersonId;
+
+  if (proposalObjectSlug && proposalRecordId) {
     const proposalIntent = classification.requiresComplianceReview ? 'opt_out_review' : classification.intent;
-    proposal = await wave6.createAgentProposal(agentCtx, {
-      kind: classification.proposalKind,
-      intent: proposalIntent,
-      confidenceBps: classification.confidenceBps,
-      risk: classification.risk,
-      status: 'pending',
-      objectSlug: targetObjectSlug,
-      recordId: targetRecordId,
-      dealId: resolvedDealId,
-      personId: resolvedPersonId,
-      headline: classification.headline,
-      rationale: classification.rationale,
-      draftReplySubject: classification.draftReplySubject,
-      draftReplyText: classification.draftReplyText,
-      payload: {
-        from_email: input.fromEmail,
-        subject: input.subject,
-        thread_id: input.threadId ?? null,
-        external_message_id: input.externalMessageId ?? null,
-        ai_provider: aiMeta.provider,
-        ai_model: aiMeta.model,
-        ...(classification.requiresComplianceReview ? { requires_compliance_review: true } : {}),
-        extracted_signals: classification.extractedSignals,
-      },
-    });
+    if (classification.requiresComplianceReview && opts.mailboxEvent?.complianceReviewProposalId) {
+      proposal = {
+        id: opts.mailboxEvent.complianceReviewProposalId,
+        kind: 'opt_out_compliance',
+        intent: 'opt_out_review',
+        status: 'pending',
+      };
+    } else {
+      proposal = await wave6.createAgentProposal(agentCtx, {
+        kind: classification.proposalKind,
+        intent: proposalIntent,
+        confidenceBps: classification.confidenceBps,
+        risk: classification.risk,
+        status: 'pending',
+        objectSlug: proposalObjectSlug,
+        recordId: proposalRecordId,
+        dealId: resolvedDealId,
+        personId: proposalPersonId,
+        headline: classification.headline,
+        rationale: classification.rationale,
+        draftReplySubject: classification.draftReplySubject,
+        draftReplyText: classification.draftReplyText,
+        payload: {
+          from_email: input.fromEmail,
+          subject: input.subject,
+          thread_id: input.threadId ?? null,
+          external_message_id: input.externalMessageId ?? null,
+          ai_provider: aiMeta.provider,
+          ai_model: aiMeta.model,
+          ...(classification.requiresComplianceReview ? { requires_compliance_review: true } : {}),
+          ...(classification.requiresComplianceReview && ambiguousPersonIds.length > 0
+            ? { ambiguous_person_ids: ambiguousPersonIds }
+            : {}),
+          extracted_signals: classification.extractedSignals,
+        },
+      });
+    }
 
-    await deps.repo.createActivity(agentCtx, {
-      object_slug: targetObjectSlug,
-      record_id: targetRecordId,
-      kind: 'note',
-      summary: `[Reply Agent · ${classification.intent}] ${classification.headline}`,
-      body_text: `${classification.rationale}\n\nInbound message (${input.fromEmail}): ${input.bodyText.slice(0, 600)}`,
-    });
-
-    if (
-      classification.intent === 'ready_to_sign' ||
-      classification.intent === 'pricing_objection' ||
-      classification.intent === 'procurement_handoff'
-    ) {
-      const task = await deps.repo.createTask(agentCtx, {
+    if (targetObjectSlug && targetRecordId) {
+      await deps.repo.createActivity(agentCtx, {
         object_slug: targetObjectSlug,
         record_id: targetRecordId,
-        title: `[Reply Agent] ${classification.headline}`,
-        priority: classification.urgency === 'urgent' ? 'urgent' : 'high',
-        assignee_id: deal?.owner_id ? String(deal.owner_id) : ctx.actorId,
-        due_at: new Date(Date.now() + 8 * 3_600_000).toISOString(),
+        kind: 'note',
+        summary: `[Reply Agent · ${classification.intent}] ${classification.headline}`,
+        body_text: `${classification.rationale}\n\nInbound message (${input.fromEmail}): ${input.bodyText.slice(0, 600)}`,
       });
-      createdTaskId = String(task.id);
+
+      if (
+        classification.intent === 'ready_to_sign' ||
+        classification.intent === 'pricing_objection' ||
+        classification.intent === 'procurement_handoff'
+      ) {
+        const task = await deps.repo.createTask(agentCtx, {
+          object_slug: targetObjectSlug,
+          record_id: targetRecordId,
+          title: `[Reply Agent] ${classification.headline}`,
+          priority: classification.urgency === 'urgent' ? 'urgent' : 'high',
+          assignee_id: deal?.owner_id ? String(deal.owner_id) : ctx.actorId,
+          due_at: new Date(Date.now() + 8 * 3_600_000).toISOString(),
+        });
+        createdTaskId = String(task.id);
+      }
     }
   }
 
