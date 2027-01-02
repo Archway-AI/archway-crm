@@ -992,6 +992,7 @@ export class SandboxMailTransport implements TransactionalMailTransport {
   }
 }
 
+export * from './reply-content.js';
 export * from './lane1.js';
 export * from './backfill.js';
 export * from './oauth.js';

@@ -6081,7 +6081,10 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/analytics/threading-gaps', {
     tags: ['Analytics'],
     summary: 'Get threading gaps',
-    params: [qParam('min_amount_cents', { type: 'integer', minimum: 0, default: 2500000 })],
+    params: [
+      qParam('min_amount_cents', { type: 'integer', minimum: 0, default: 2500000 }),
+      qParam('currency', { type: 'string' }),
+    ],
     response: 'ThreadingGapsResponse',
   });
   route('post', '/v1/analytics/threading-gaps/queue-proposals', {

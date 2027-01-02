@@ -29,6 +29,8 @@ export interface IngestedInbound {
     | 'retrieval_failed';
   metadataReviewRequired?: boolean;
   metadataReviewProposalId?: string | null;
+  complianceReviewRequired?: boolean;
+  complianceReviewProposalId?: string | null;
   pausedCadenceIds?: string[];
 }
 
@@ -61,6 +63,8 @@ function isQualifyingContactMessage(msg: RedactedSyncMessageInput): boolean {
 
 export interface RedactedSyncMessageInput {
   explicitOptOut?: boolean;
+  complianceReviewRequired?: boolean;
+  complianceReviewPhrase?: string;
   isDraft?: boolean;
   deliveryStatus?: 'provider_accepted' | 'simulated' | 'failed' | 'unknown';
   externalMessageId: string;
@@ -594,18 +598,93 @@ export async function ingestMailboxMessages(
         }
       }
 
+      // Persist ambiguous opt-out compliance review holds atomically in the sync transaction
+      // so there is zero race window before reply-intent classification runs.
+      const complianceReviewReplies = toInsert.filter(
+        (item) =>
+          item.msg.direction === 'inbound' &&
+          !item.msg.explicitOptOut &&
+          item.msg.complianceReviewRequired === true,
+      );
+      const complianceReviewProposalByExtId = new Map<string, string>();
+      if (complianceReviewReplies.length > 0) {
+        const compTargets = complianceReviewReplies
+          .map((item) => {
+            const targetPersonId = item.personId ?? item.ambiguousPersonIds[0] ?? null;
+            const targetRecordId = targetPersonId ?? item.companyId;
+            const targetSlug = targetPersonId ? 'person' : item.companyId ? 'company' : null;
+            if (!targetRecordId || !targetSlug) return null;
+            return { item, targetPersonId, targetRecordId, targetSlug };
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null);
+
+        if (compTargets.length > 0) {
+          const compPropRes = await client.query<{ ord: number; id: string }>(
+            `WITH src AS (
+               SELECT * FROM unnest(
+                 $2::int[], $3::text[], $4::uuid[], $5::uuid[], $6::text[], $7::text[], $8::jsonb[]
+               ) AS u(ord, object_slug, record_id, person_id, headline, rationale, payload_json)
+             ),
+             inserted AS (
+               INSERT INTO public.crm_agent_proposals
+                 (org_id, kind, intent, confidence_bps, risk, status, object_slug, record_id, person_id,
+                  headline, rationale, payload_json, created_by)
+               SELECT $1, 'opt_out_compliance', 'opt_out_review', 8200, 'high', 'pending',
+                      src.object_slug, src.record_id, src.person_id, src.headline, src.rationale, src.payload_json,
+                      'archway-reply-agent'
+               FROM src
+               ORDER BY src.ord
+               RETURNING id
+             )
+             SELECT i.ord, ins.id
+             FROM (SELECT ord, row_number() OVER (ORDER BY ord) AS rn FROM src) i
+             JOIN (SELECT id, row_number() OVER () AS rn FROM inserted) ins ON ins.rn = i.rn`,
+            [
+              ctx.orgId,
+              compTargets.map((_, idx) => idx),
+              compTargets.map((t) => t.targetSlug),
+              compTargets.map((t) => t.targetRecordId),
+              compTargets.map((t) => t.targetPersonId),
+              compTargets.map((t) => `Review potential opt-out from ${t.item.msg.counterparty}`),
+              compTargets.map((t) =>
+                t.item.msg.complianceReviewPhrase
+                  ? `Detected ambiguous withdrawal signal ("${t.item.msg.complianceReviewPhrase}"). Automated outreach is held pending human compliance review.`
+                  : `Detected ambiguous withdrawal signal from ${t.item.msg.counterparty}. Automated outreach is held pending human compliance review.`,
+              ),
+              compTargets.map((t) =>
+                JSON.stringify({
+                  from_email: t.item.msg.counterparty,
+                  subject: t.item.msg.subjectMetadata ?? null,
+                  external_message_id: t.item.msg.externalMessageId,
+                  requires_compliance_review: true,
+                  ...(t.item.msg.complianceReviewPhrase
+                    ? { compliance_review_phrase: t.item.msg.complianceReviewPhrase }
+                    : {}),
+                }),
+              ),
+            ],
+          );
+          for (const row of compPropRes.rows) {
+            const matched = compTargets[row.ord];
+            if (matched) complianceReviewProposalByExtId.set(matched.item.msg.externalMessageId, row.id);
+          }
+        }
+      }
+
       // Fail-safe review alignment: whenever an inbound reply lacks a full readable body
       // (`bodyAvailable === false` — whether omitted by privacy tier OR because only a snippet
       // was returned / external MIME part retrieval failed on `full_content`) and was not already
-      // detected as an explicit opt-out, queue an opt_out_compliance human-review card immediately
-      // in the sync transaction so opt-outs beyond a snippet are never silently missed.
+      // detected as an explicit opt-out or ambiguous opt-out review, queue an opt_out_compliance
+      // human-review card immediately in the sync transaction so opt-outs beyond a snippet are
+      // never silently missed.
       // Do NOT mutate crm_cadence_runs directly here: advanceRepCadenceStep is the canonical
       // stop-on-reply gate and halts active cadences with outcome/status = 'stopped_reply' (0 sends)
-      // whenever an inbound sync event OR unresolved metadata_only_reply_requires_review proposal exists.
+      // whenever an inbound sync event OR unresolved compliance review proposal exists.
       const metadataReviewCandidates = toInsert.filter(
         (item) =>
           item.msg.direction === 'inbound' &&
           !item.msg.explicitOptOut &&
+          item.msg.complianceReviewRequired !== true &&
           item.msg.bodyAvailable === false,
       );
       // Historical empty-content placeholders (no subject and no body, e.g. metadata_only backfill
@@ -739,6 +818,7 @@ export async function ingestMailboxMessages(
       }
 
       const metadataReviewExtIds = new Set(metadataReviewReplies.map((item) => item.msg.externalMessageId));
+      const complianceReviewExtIds = new Set(complianceReviewReplies.map((item) => item.msg.externalMessageId));
 
       for (const { personId, identityResolution, ambiguousPersonIds, msg } of toInsert) {
         if (msg.direction !== 'inbound') continue;
@@ -746,6 +826,7 @@ export async function ingestMailboxMessages(
         if (withdrawal && !msg.explicitOptOut) continue;
         const norm = normalizeEmail(msg.counterparty);
         const isMetadataReview = metadataReviewExtIds.has(msg.externalMessageId);
+        const isComplianceReview = complianceReviewExtIds.has(msg.externalMessageId);
         inbound.set(msg.externalMessageId, {
           personId,
           identityResolution,
@@ -758,6 +839,12 @@ export async function ingestMailboxMessages(
             ? { bodyOmittedByPrivacyTier: msg.bodyOmittedByPrivacyTier }
             : {}),
           ...(msg.contentStatus !== undefined ? { contentStatus: msg.contentStatus } : {}),
+          ...(isComplianceReview
+            ? {
+                complianceReviewRequired: true,
+                complianceReviewProposalId: complianceReviewProposalByExtId.get(msg.externalMessageId) ?? null,
+              }
+            : {}),
           ...(isMetadataReview
             ? {
                 metadataReviewRequired: true,

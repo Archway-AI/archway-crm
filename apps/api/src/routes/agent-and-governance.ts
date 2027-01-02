@@ -18,9 +18,11 @@ import {
   CrmDomainError,
   CrmV23Repository,
   findSuppressedPersonIds,
+  isComplianceReviewHoldIntent,
   type PolicyAccess,
   type PolicyChannel,
   type PolicyDomain,
+  resolveComplianceReviewProposal,
   simulateCrmAction,
   type UserMemoryKind,
   type WorkspacePolicyPatch,
@@ -353,6 +355,83 @@ export function registerAgentAndGovernanceRoutes(app: ApiApp, appCtx: CrmAppCont
         c.req.header('x-archway-warrant') ?? undefined,
       );
       return c.json(cadenceResult.body, cadenceResult.status as 200 | 202);
+    }
+
+    if (proposal.kind === 'opt_out_compliance' && isComplianceReviewHoldIntent(String(proposal.intent ?? ''))) {
+      const explicitResolution = parsed.compliance_resolution;
+      if (explicitResolution === 'confirm_withdrawal') {
+        if (parsed.decision !== 'approve') {
+          throw new CrmDomainError(
+            422,
+            'INVALID_PROPOSAL_ACTION',
+            "Use decision 'approve' with compliance_resolution 'confirm_withdrawal'.",
+          );
+        }
+        const resolved = await resolveComplianceReviewProposal(cfg.repo.pool, actor, proposalId, {
+          resolution: 'confirm_withdrawal',
+          note: parsed.note,
+          reasonCode: parsed.reason_code,
+        });
+        const occurredAt = new Date().toISOString();
+        await events.emit(actor.orgId, 'crm_consent_optout_enforced', {
+          proposal_id: proposalId,
+          intent: String(proposal.intent),
+          withdrawn_person_ids: resolved.withdrawnPersonIds,
+          stopped_cadences: resolved.stoppedCadenceIds.length,
+          suppressed_emails: resolved.suppressedEmails,
+          source: 'compliance_review_confirm_withdrawal',
+          occurred_at: occurredAt,
+        });
+        await events.emit(actor.orgId, 'crm_agent_proposal_executed', {
+          proposal_id: proposalId,
+          intent: String(proposal.intent),
+          kind: String(proposal.kind),
+          compliance_resolution: 'confirm_withdrawal',
+          occurred_at: occurredAt,
+        });
+        return c.json({
+          ok: true,
+          status: resolved.status,
+          compliance_resolution: resolved.resolution,
+          proposal: resolved.proposal,
+          withdrawn_person_ids: resolved.withdrawnPersonIds,
+          stopped_cadence_ids: resolved.stoppedCadenceIds,
+          suppressed_emails: resolved.suppressedEmails,
+        });
+      }
+      if (explicitResolution === 'clear_hold' || (parsed.decision === 'decline' && !explicitResolution)) {
+        if (actor.role !== 'admin') {
+          throw new CrmDomainError(
+            403,
+            'FORBIDDEN',
+            'Only workspace admins can clear an opt-out compliance review hold.',
+          );
+        }
+        const resolved = await resolveComplianceReviewProposal(cfg.repo.pool, actor, proposalId, {
+          resolution: 'clear_hold',
+          note: parsed.note,
+          reasonCode: parsed.reason_code,
+        });
+        await events.emit(actor.orgId, 'crm_agent_proposal_declined', {
+          proposal_id: proposalId,
+          intent: String(proposal.intent),
+          reason_code: parsed.reason_code ?? 'compliance_hold_cleared',
+          compliance_resolution: 'clear_hold',
+          occurred_at: new Date().toISOString(),
+        });
+        return c.json({
+          ok: true,
+          status: resolved.status,
+          compliance_resolution: resolved.resolution,
+          proposal: resolved.proposal,
+        });
+      }
+    } else if (parsed.compliance_resolution !== undefined) {
+      throw new CrmDomainError(
+        422,
+        'UNSUPPORTED_PROPOSAL_ACTION',
+        'compliance_resolution is only supported for pending opt-out compliance review holds.',
+      );
     }
 
     if (parsed.decision === 'decline') {

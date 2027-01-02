@@ -25,6 +25,7 @@ export interface RotationPersonInput {
   primary_email?: string | null;
   consent_state?: string | null;
   deal_id?: string | null;
+  has_compliance_review_hold?: boolean;
   is_existing_customer?: boolean;
   has_open_critical_support?: boolean;
 }
@@ -49,6 +50,7 @@ export interface MultiInboxSkippedItem {
   reason:
     | 'MISSING_EMAIL'
     | 'CONSENT_WITHDRAWN'
+    | 'COMPLIANCE_REVIEW_HOLD'
     | 'ALREADY_ENROLLED'
     | 'CADENCE_LEGACY_ALIAS_AMBIGUOUS'
     | 'EXISTING_CUSTOMER_SUPPRESSED'
@@ -135,6 +137,10 @@ export function planMultiInboxBatchEnrollment(input: {
     }
     if (['withdrawn', 'revoked', 'unsubscribed', 'do_not_contact'].includes((person.consent_state ?? 'unknown').toLowerCase().trim().replace(/[\s-]+/g, '_'))) {
       skipped.push({ person_id: person.id, reason: 'CONSENT_WITHDRAWN' });
+      continue;
+    }
+    if (person.has_compliance_review_hold) {
+      skipped.push({ person_id: person.id, reason: 'COMPLIANCE_REVIEW_HOLD' });
       continue;
     }
     if (person.is_existing_customer) {
@@ -236,7 +242,9 @@ export interface GtmCommandSweepSummary extends RenewalSourceStatus {
     revivals_ready_now: number;
     revivals_total: number;
     single_threaded_deals: number;
-    threading_at_risk_cents: number;
+    threading_at_risk_cents: number | null;
+    threading_at_risk_currency?: string | null;
+    threading_at_risk_by_currency?: Record<string, number>;
     renewals_upcoming_90d: number;
     renewals_incomplete: boolean;
     dreaming_has_drift: boolean;
@@ -271,7 +279,9 @@ export function buildGtmCommandSweepSummary(input: {
   const revivalsReady = input.revivalRadar?.counts.ready_now ?? 0;
   const revivalsTotal = input.revivalRadar?.total_revivable_deals ?? 0;
   const singleThreaded = input.threadingGaps?.single_threaded_count ?? 0;
-  const threadingAtRisk = input.threadingGaps?.at_risk_pipeline_cents ?? 0;
+  const threadingAtRisk = input.threadingGaps ? input.threadingGaps.at_risk_pipeline_cents : 0;
+  const threadingAtRiskCurrency = input.threadingGaps?.currency ?? null;
+  const threadingAtRiskByCurrency = input.threadingGaps?.totals_by_currency;
   const renewalStatus = renewalSourceStatus(input.renewals);
   const renewalsUpcoming = input.renewals?.counts.total_upcoming ?? 0;
   const dreamingHasDrift = Boolean(input.dreamingProposal?.changed);
@@ -350,6 +360,8 @@ export function buildGtmCommandSweepSummary(input: {
       revivals_total: revivalsTotal,
       single_threaded_deals: singleThreaded,
       threading_at_risk_cents: threadingAtRisk,
+      ...(threadingAtRiskCurrency !== undefined ? { threading_at_risk_currency: threadingAtRiskCurrency } : {}),
+      ...(threadingAtRiskByCurrency ? { threading_at_risk_by_currency: threadingAtRiskByCurrency } : {}),
       renewals_upcoming_90d: renewalsUpcoming,
       renewals_incomplete: renewalStatus.source_incomplete,
       dreaming_has_drift: dreamingHasDrift,

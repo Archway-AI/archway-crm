@@ -272,12 +272,15 @@ interface RevivalRadarData {
 
 interface ThreadingGapsData {
   generated_at: string;
+  currency?: string | null;
   min_amount_cents: number;
   open_deals_evaluated: number;
   avg_stakeholders_per_deal: number;
   single_threaded_count: number;
   missing_champion_count: number;
-  at_risk_pipeline_cents: number;
+  at_risk_pipeline_cents: number | null;
+  totals_by_currency?: Record<string, number>;
+  missing_fx_pairs?: string[];
   gaps: Array<{
     deal_id: string;
     deal_title: string;
@@ -288,6 +291,7 @@ interface ThreadingGapsData {
     owner_name?: string | null;
     primary_person_id: string | null;
     amount_cents: number;
+    currency?: string | null;
     close_date: string | null;
     stakeholder_count: number;
     roles_present: string[];
@@ -346,7 +350,9 @@ interface ExecutiveDigestPayload {
     revivable_pipeline_cents: number | null;
     ready_revivals: number | null;
     single_threaded_deals: number;
-    threading_at_risk_cents: number;
+    threading_at_risk_cents: number | null;
+    threading_at_risk_currency?: string | null;
+    threading_at_risk_by_currency?: Record<string, number>;
     dreaming_has_drift: boolean;
   };
   recommended_actions: string[];
@@ -635,7 +641,7 @@ export function ExecutiveDigestCommandPills({
         <dt>Top source</dt><dd>{!missingFx && gtm.top_origin_bucket ? formatHumanLabel(gtm.top_origin_bucket) : 'Not known'}</dd>
         <dt>Personal follow-up</dt><dd>{gtm.high_lane_share_pct == null ? 'Not known' : gtm.high_lane_share_pct + '%'}</dd>
         <dt>Ready for follow-up</dt><dd>{gtm.ready_revivals ?? 'Not known'} · {amount(gtm.revivable_pipeline_cents, resolveRevivalCurrency(gtm))}</dd>
-        <dt>One contact</dt><dd>{gtm.single_threaded_deals ?? 'Not known'} · {amount(gtm.threading_at_risk_cents, digest.currency)}</dd>
+        <dt>One contact</dt><dd>{gtm.single_threaded_deals ?? 'Not known'} · {gtm.threading_at_risk_cents != null ? amount(gtm.threading_at_risk_cents, gtm.threading_at_risk_currency ?? digest.currency) : gtm.threading_at_risk_by_currency && Object.keys(gtm.threading_at_risk_by_currency).length > 0 ? Object.entries(gtm.threading_at_risk_by_currency).map(([cur, val]) => formatCurrencyCents(val, cur)).join(' + ') : 'Not known'}</dd>
         <dt>Dreaming</dt><dd>{gtm.dreaming_has_drift == null ? 'Not known' : gtm.dreaming_has_drift ? 'Update ready' : 'Synced'}</dd>
       </dl>
     </>
@@ -1721,7 +1727,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
           {label:threadingGaps.gaps.some(gap => gap.stakeholder_count === 0) ? 'Big open deals with one or no contacts' : 'Big open deals with one contact', value:threadingGaps.single_threaded_count},
           {label:'With no champion', value:threadingGaps.missing_champion_count},
           {label:'People per deal', value:threadingGaps.avg_stakeholders_per_deal, caption:threadingGaps.open_deals_evaluated == null ? undefined : 'Across ' + threadingGaps.open_deals_evaluated + ' deals'},
-          {label:'Amount at risk', value:salesAmount(threadingGaps.at_risk_pipeline_cents)},
+          {label:'Amount at risk', value:threadingGaps.at_risk_pipeline_cents != null ? formatCurrencyCents(threadingGaps.at_risk_pipeline_cents, threadingGaps.currency ?? 'USD') : threadingGaps.totals_by_currency && Object.keys(threadingGaps.totals_by_currency).length > 0 ? Object.entries(threadingGaps.totals_by_currency).map(([cur, val]) => formatCurrencyCents(val, cur)).join(' + ') : salesAmount(threadingGaps.at_risk_pipeline_cents)},
         ]}/>
 
         <p className="crm-help">
@@ -1739,7 +1745,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                   {role === 'economic_buyer' ? 'A person who decides' : role === 'champion' ? 'A champion inside' : formatHumanLabel(role)}
                 </span>)
               : 'More contacts'},
-            {id:'amount', label:'Amount', width:'13%', phone:'extra', align:'right', cell:gap => salesAmount(gap.amount_cents)},
+            {id:'amount', label:'Amount', width:'13%', phone:'extra', align:'right', cell:gap => gap.currency ? formatCurrencyCents(gap.amount_cents, gap.currency) : salesAmount(gap.amount_cents)},
           ]}
           rowActions={gap => <Button variant="secondary" size="sm" disabled={queueingThreading}
             onClick={() => setReviewGap(gap)}>Suggest contact</Button>}/>

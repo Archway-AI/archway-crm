@@ -1,3 +1,4 @@
+import { loadRootEnvIfPresent } from '@archwayai/crm-contracts/server';
 import { selectCadenceBatch, type DueCadence } from './cadence-selection.js';
 import {
   assertNonPrivilegedRuntimeRole,
@@ -406,7 +407,8 @@ export function resolveWorkerWebhookMasterSecret(env: NodeJS.ProcessEnv = proces
 }
 
 async function main() {
-  const dbUrl = process.env.DATABASE_URL;
+  loadRootEnvIfPresent();
+  const dbUrl = process.env.DATABASE_URL?.trim();
   if (!dbUrl) {
     console.error('[crm-worker] DATABASE_URL is required');
     process.exit(1);

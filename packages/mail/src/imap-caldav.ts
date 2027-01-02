@@ -16,6 +16,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import type { CalendarBusyInterval } from './calendar.js';
 import { MailPolicyError } from './index.js';
+import { stripHtmlToPlainText } from './reply-content.js';
 import {
   sanitizeOutboundHeaders,
   type MailboxPrivacyTier,
@@ -697,13 +698,7 @@ function safeCodePoint(n: number): string {
 }
 
 function htmlToText(html: string): string {
-  return decodeEntities(
-    html
-      .replace(/<(script|style|head)\b[\s\S]*?<\/\1\s*>/gi, ' ')
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<\/(p|div|li|tr|h[1-6])\s*>/gi, '\n')
-      .replace(/<[^>]+>/g, ' '),
-  );
+  return stripHtmlToPlainText(html);
 }
 
 /**

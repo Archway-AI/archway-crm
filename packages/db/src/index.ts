@@ -3,6 +3,7 @@ export * from './schema-meta.js';
 export * from './default-pipeline.js';
 export * from './deal-stage.js';
 export * from './suppressions.js';
+export * from './compliance-holds.js';
 export * from './repository.js';
 export * from './phase2.js';
 export * from './phase4.js';

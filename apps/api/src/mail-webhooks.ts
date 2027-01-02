@@ -51,6 +51,33 @@ function renderUnsubscribeHtml(opts: { ok: boolean; email?: string; message: str
 </html>`;
 }
 
+function renderUnsubscribeConfirmHtml(opts: { token: string; email?: string }): string {
+  const title = 'Confirm Unsubscribe';
+  const actionUrl = `/v1/public/unsubscribe/${encodeURIComponent(opts.token)}`;
+  const emailLine = opts.email
+    ? `<p style="margin:0 0 16px;color:#475569;font-size:14px;">Address: <strong>${escapeHtml(opts.email)}</strong></p>`
+    : '';
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(title)}</title>
+</head>
+<body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:48px 16px;">
+  <main style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:32px;box-shadow:0 1px 2px rgba(15,23,42,0.06);">
+    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;">${escapeHtml(title)}</h1>
+    <p style="margin:0 0 16px;color:#334155;font-size:15px;line-height:1.5;">Click the button below to opt out of future outreach emails.</p>
+    ${emailLine}
+    <form method="POST" action="${escapeHtml(actionUrl)}">
+      <input type="hidden" name="List-Unsubscribe" value="One-Click" />
+      <button type="submit" style="background:#0f172a;color:#ffffff;border:0;border-radius:8px;padding:10px 18px;font-size:14px;font-weight:600;cursor:pointer;">Confirm Unsubscribe</button>
+    </form>
+  </main>
+</body>
+</html>`;
+}
+
 function extractResendTags(rawTags: unknown): Map<string, string> {
   const map = new Map<string, string>();
   if (Array.isArray(rawTags)) {
@@ -142,15 +169,50 @@ function wantsHtml(c: Context): boolean {
   return accept.includes('text/html') && !accept.includes('application/json');
 }
 
+function wantsJson(c: Context): boolean {
+  const accept = (c.req.header('accept') ?? '').toLowerCase();
+  return accept.includes('application/json') && !accept.includes('text/html');
+}
+
 export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
   app: Hono<{ Variables: V }>,
   deps: MailWebhookRoutesDeps,
 ): void {
-  const handleUnsubscribe = async (c: Context<{ Variables: V }>, method: 'GET' | 'POST') => {
+  // RFC 8058 safety: GET validates the signed token and renders a confirmation form with ZERO DB mutations
+  // so email security gateways and link scanners prefetching the URL never silently unsubscribe buyers.
+  app.get('/v1/public/unsubscribe/:token', (c) => {
+    const token = c.req.param('token') ?? '';
+    const payload = verifyUnsubscribeToken(token, deps.trackingSecret);
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Referrer-Policy', 'no-referrer');
+    if (!payload || !ORG_ID_RE.test(payload.org_id)) {
+      if (wantsJson(c)) {
+        return c.json(
+          { ok: false, error: { code: 'INVALID_UNSUBSCRIBE_TOKEN', message: 'Invalid or expired unsubscribe token' } },
+          400,
+        );
+      }
+      return c.html(
+        renderUnsubscribeHtml({
+          ok: false,
+          message: 'This unsubscribe link is invalid or has expired.',
+        }),
+        400,
+      );
+    }
+
+    const emailNorm = normalizeEmail(payload.email) ?? payload.email;
+    return c.html(renderUnsubscribeConfirmHtml({ token, email: emailNorm }), 200);
+  });
+
+  // RFC 8058 POST performs idempotent consent withdrawal and suppression for both
+  // one-click mail clients (`List-Unsubscribe=One-Click` or empty body) and browser form submits.
+  app.post('/v1/public/unsubscribe/:token', async (c) => {
     const token = c.req.param('token') ?? '';
     const payload = verifyUnsubscribeToken(token, deps.trackingSecret);
     if (!payload || !ORG_ID_RE.test(payload.org_id)) {
-      if (method === 'GET' && wantsHtml(c)) {
+      if (wantsHtml(c)) {
         c.header('Cache-Control', 'no-store');
         c.header('X-Content-Type-Options', 'nosniff');
         c.header('Referrer-Policy', 'no-referrer');
@@ -197,8 +259,7 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
     let personUpdated = false;
     let stoppedCadenceIds: string[] = [];
     if (resolvedPersonId) {
-      const reason =
-        method === 'POST' ? 'One-click unsubscribe (RFC 8058)' : 'Unsubscribed via public email link';
+      const reason = 'One-click unsubscribe (RFC 8058)';
       const enforced = await deps.wave6.enforceOptOutCompliance(sysActor, resolvedPersonId, { reason });
       personUpdated = enforced.personUpdated;
       stoppedCadenceIds = enforced.stoppedCadenceIds;
@@ -219,7 +280,7 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
             email: emailNorm,
             reason: 'unsubscribe',
             sourcePersonId: null,
-            provenance: method === 'POST' ? 'public_unsubscribe:rfc8058' : 'public_unsubscribe:link',
+            provenance: 'public_unsubscribe:rfc8058',
           },
         ]);
       });
@@ -252,7 +313,7 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
             resolvedPersonId ? 'person' : null,
             resolvedPersonId,
             emailNorm ?? payload.email,
-            (c.req.header('user-agent') ?? `rfc8058_${method.toLowerCase()}`).slice(0, 300),
+            (c.req.header('user-agent') ?? 'rfc8058_post').slice(0, 300),
           ],
         );
       }
@@ -265,13 +326,13 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
           person_id: resolvedPersonId,
           cadence_run_id: payload.cadence_run_id ?? null,
           stopped_cadences: stoppedCadenceIds.length,
-          source: method === 'POST' ? 'rfc8058_one_click' : 'unsubscribe_link',
+          source: 'rfc8058_one_click',
           occurred_at: new Date().toISOString(),
         })
         .catch(() => null);
     }
 
-    if (method === 'GET' && wantsHtml(c)) {
+    if (wantsHtml(c)) {
       c.header('Cache-Control', 'no-store');
       c.header('X-Content-Type-Options', 'nosniff');
       c.header('Referrer-Policy', 'no-referrer');
@@ -296,10 +357,7 @@ export function registerMailWebhookRoutes<V extends { actor: ActorContext }>(
       },
       200,
     );
-  };
-
-  app.get('/v1/public/unsubscribe/:token', (c) => handleUnsubscribe(c, 'GET'));
-  app.post('/v1/public/unsubscribe/:token', (c) => handleUnsubscribe(c, 'POST'));
+  });
 
   app.post('/v1/mail/webhooks/resend', async (c) => {
     const secret = (deps.resendWebhookSecret ?? process.env.RESEND_WEBHOOK_SECRET ?? '').trim();

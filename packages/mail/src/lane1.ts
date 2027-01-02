@@ -1,6 +1,9 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { MailPolicyError } from './index.js';
 import { assertGrantedMailboxScopes, validateGrantedMailboxScopes } from './oauth.js';
+import { normalizeInboundText, stripHtmlToPlainText } from './reply-content.js';
+
+export { normalizeInboundText, stripHtmlToPlainText };
 
 export type RepMailboxProvider = 'gmail' | 'm365' | 'imap_smtp' | 'bcc';
 export type MailboxPrivacyTier = 'metadata_only' | 'subject_and_metadata' | 'full_content';
@@ -18,13 +21,6 @@ export const DEFAULT_GMAIL_ATTACHMENT_TIMEOUT_MS = 15_000;
 
 export function isFullBodyPrivacyTier(tier: string | null | undefined): boolean {
   return tier === 'full_content' || tier === 'full_body';
-}
-
-export function normalizeInboundText(raw: string): string {
-  return raw
-    .replace(/[\u2018\u2019\u201A\u201B\u2032\u02BC]/g, "'")
-    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
-    .replace(/\u00A0/g, ' ');
 }
 
 export interface SyncedEmailMessage {
@@ -248,21 +244,51 @@ function buildRepOutboundMimeMessage(
   };
 }
 
-function stripHtmlToPlainText(html: string): string {
-  return html
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<(?:br|\/p|\/div|\/li|\/tr|\/h[1-6])\b[^>]*>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+export function resolveM365MessageBody(opts: {
+  body?: { contentType?: string; content?: string } | null;
+  bodyPreview?: string | null;
+  fullContent: boolean;
+}): {
+  bodyText: string | null;
+  bodyAvailable: boolean;
+  bodyOmittedByPrivacyTier: boolean;
+  contentStatus: MailContentStatus;
+} {
+  const previewNormalized =
+    typeof opts.bodyPreview === 'string' && opts.bodyPreview.trim().length > 0
+      ? normalizeInboundText(opts.bodyPreview)
+      : null;
+
+  if (!opts.fullContent) {
+    return {
+      bodyText: previewNormalized,
+      bodyAvailable: false,
+      bodyOmittedByPrivacyTier: true,
+      contentStatus: 'privacy_redacted',
+    };
+  }
+
+  const rawContent = typeof opts.body?.content === 'string' ? opts.body.content : '';
+  if (rawContent.trim().length > 0) {
+    const isHtml = opts.body?.contentType?.toLowerCase() === 'html';
+    const extracted = isHtml ? stripHtmlToPlainText(rawContent) : normalizeInboundText(rawContent).trim();
+    if (extracted.length > 0) {
+      return {
+        bodyText: extracted,
+        bodyAvailable: true,
+        bodyOmittedByPrivacyTier: false,
+        contentStatus: 'complete',
+      };
+    }
+  }
+
+  // Never promote truncated 255-char bodyPreview to bodyAvailable: true when full body.content is absent/empty.
+  return {
+    bodyText: previewNormalized,
+    bodyAvailable: false,
+    bodyOmittedByPrivacyTier: false,
+    contentStatus: 'snippet_only',
+  };
 }
 
 export interface GmailMimePart {
@@ -2237,19 +2263,11 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
           break;
         }
 
-        let rawBodyText: string | null = m.bodyPreview ?? null;
-        if (opts.fullContent && m.body?.content) {
-          rawBodyText =
-            m.body.contentType?.toLowerCase() === 'html'
-              ? stripHtmlToPlainText(m.body.content) || m.bodyPreview || null
-              : m.body.content;
-        }
-        const bodyText = rawBodyText !== null ? normalizeInboundText(rawBodyText) : null;
-        // When fullContent is false, Graph only returns a truncated 255-char bodyPreview (not `body`).
-        // Keep bodyPreview in `bodyText` for immediate opt-out matching, while always marking full body
-        // omitted by privacy tier so opt-outs past char 255 trigger metadata-only human review.
-        const bodyAvailable = opts.fullContent && Boolean(bodyText && bodyText.trim().length > 0);
-        const bodyOmittedByPrivacyTier = !opts.fullContent;
+        const resolvedBody = resolveM365MessageBody({
+          body: m.body ?? null,
+          bodyPreview: m.bodyPreview ?? null,
+          fullContent: opts.fullContent,
+        });
         const rawInternetMessageId = readNonEmptyString(m.internetMessageId);
         const rfcMessageId =
           (rawInternetMessageId ? normalizeRfcMessageId(rawInternetMessageId) : null) ??
@@ -2278,9 +2296,10 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
           fromEmail: fromAddress,
           toEmails: (m.toRecipients ?? []).map((r) => r.emailAddress?.address ?? '').filter(Boolean),
           subject: normalizeInboundText(m.subject ?? '(no subject)'),
-          bodyText,
-          bodyAvailable,
-          bodyOmittedByPrivacyTier,
+          bodyText: resolvedBody.bodyText,
+          bodyAvailable: resolvedBody.bodyAvailable,
+          bodyOmittedByPrivacyTier: resolvedBody.bodyOmittedByPrivacyTier,
+          contentStatus: resolvedBody.contentStatus,
           occurredAt:
             (direction === 'outbound' ? m.sentDateTime ?? m.receivedDateTime : m.receivedDateTime ?? m.sentDateTime) ??
             this.now().toISOString(),

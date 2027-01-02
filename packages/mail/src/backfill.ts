@@ -4,6 +4,7 @@ import {
   MAX_GMAIL_BODY_ATTACHMENT_BYTES,
   normalizeInboundText,
   resolveGmailMessageBody,
+  resolveM365MessageBody,
   type GmailMimePart,
   type MailboxPrivacyTier,
   type MailContentStatus,
@@ -57,23 +58,6 @@ function normalizeM365InternetMessageId(raw: string): string | null {
       : `<${trimmed.replace(/^<+|>+$/g, '')}>`;
   if (wrapped.length < 4 || !wrapped.includes('@')) return null;
   return ARCHWAY_M365_RFC_MSG_ID_RE.test(wrapped) ? wrapped.toLowerCase() : wrapped;
-}
-
-function stripHtmlBody(html: string): string {
-  return html
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<(?:br|\/p|\/div|\/li|\/tr|\/h[1-6])\b[^>]*>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
 }
 
 function hasGmailLabel(labelIds: readonly string[] | undefined, target: string): boolean {
@@ -823,15 +807,11 @@ export async function fetchM365BackfillPage(
       continue;
     }
 
-    let rawBodyText: string | null = m.bodyPreview ?? null;
-    if (fullContent && m.body?.content) {
-      rawBodyText =
-        m.body.contentType?.toLowerCase() === 'html'
-          ? stripHtmlBody(m.body.content) || m.bodyPreview || null
-          : m.body.content;
-    }
-    const bodyText = rawBodyText !== null ? normalizeInboundText(rawBodyText) : null;
-    const bodyAvailable = fullContent && Boolean(bodyText && bodyText.trim().length > 0);
+    const resolvedBody = resolveM365MessageBody({
+      body: m.body ?? null,
+      bodyPreview: m.bodyPreview ?? null,
+      fullContent,
+    });
     const rawInternetMessageId = readNonEmptyString(m.internetMessageId);
     const rfcMessageId =
       (rawInternetMessageId ? normalizeM365InternetMessageId(rawInternetMessageId) : null) ??
@@ -863,9 +843,10 @@ export async function fetchM365BackfillPage(
         .map((r) => normalizeAddressToken(r.emailAddress?.address ?? ''))
         .filter((e) => e.includes('@')),
       subject: normalizeInboundText(m.subject ?? '(no subject)'),
-      bodyText,
-      bodyAvailable,
-      bodyOmittedByPrivacyTier: !fullContent,
+      bodyText: resolvedBody.bodyText,
+      bodyAvailable: resolvedBody.bodyAvailable,
+      bodyOmittedByPrivacyTier: resolvedBody.bodyOmittedByPrivacyTier,
+      contentStatus: resolvedBody.contentStatus,
       occurredAt:
         (direction === 'outbound'
           ? m.sentDateTime ?? m.receivedDateTime
