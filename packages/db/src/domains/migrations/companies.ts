@@ -9,9 +9,10 @@ import {
   assertNetNewQuota,
   collectExternalIds,
   hasAnyExternalId,
-  jsonObjectMergeWouldChange,
+  listChangedJsonObjectKeys,
   mergeObj,
   mergePresentFields,
+  normalizeMatchReason,
   pushJobItem,
   pushPlanDisposition,
 } from './helpers.js';
@@ -49,18 +50,25 @@ function mergeCompany(prev: PreparedCompany, next: PreparedCompany): PreparedCom
   };
 }
 
-function companyWouldChange(existing: ExistingCompanyRow, incoming: PreparedCompany): boolean {
-  if (incoming.name && incoming.name !== existing.name) return true;
-  if (incoming.domain_norm !== null && incoming.domain_norm !== existing.domain_norm) return true;
-  if (incoming.industry !== null && incoming.industry !== existing.industry) return true;
+function computeCompanyChangedFields(existing: ExistingCompanyRow, incoming: PreparedCompany): string[] {
+  const changed: string[] = [];
+  if (incoming.name && incoming.name !== existing.name) changed.push('name');
+  if (incoming.domain_norm !== null && incoming.domain_norm !== existing.domain_norm) changed.push('domain_norm');
+  if (incoming.industry !== null && incoming.industry !== existing.industry) changed.push('industry');
   const existingArr = existing.arr_cents !== null ? Number(existing.arr_cents) : null;
-  if (incoming.arr_cents !== null && incoming.arr_cents !== existingArr) return true;
-  if (incoming.currency !== null && incoming.currency !== existing.currency) return true;
-  if (incoming.owner_id !== null && incoming.owner_id !== (existing.owner_id ?? null)) return true;
-  if (incoming.lifecycle_stage !== null && incoming.lifecycle_stage !== existing.lifecycle_stage) return true;
-  if (jsonObjectMergeWouldChange(existing.external_refs, incoming.external_refs)) return true;
-  if (jsonObjectMergeWouldChange(existing.custom_fields, incoming.custom_fields)) return true;
-  return false;
+  if (incoming.arr_cents !== null && incoming.arr_cents !== existingArr) changed.push('arr_cents');
+  if (incoming.currency !== null && incoming.currency !== existing.currency) changed.push('currency');
+  if (incoming.owner_id !== null && incoming.owner_id !== (existing.owner_id ?? null)) changed.push('owner_id');
+  if (incoming.lifecycle_stage !== null && incoming.lifecycle_stage !== existing.lifecycle_stage) {
+    changed.push('lifecycle_stage');
+  }
+  if (listChangedJsonObjectKeys(existing.external_refs, incoming.external_refs).length > 0) {
+    changed.push('external_refs');
+  }
+  for (const key of listChangedJsonObjectKeys(existing.custom_fields, incoming.custom_fields)) {
+    changed.push(`custom_fields.${key}`);
+  }
+  return changed;
 }
 
 export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
@@ -325,11 +333,15 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
       }
     }
 
-    const coUpdatesById = new Map<string, { existing: ExistingCompanyRow; company: PreparedCompany }>();
+    const coUpdatesById = new Map<
+      string,
+      { existing: ExistingCompanyRow; company: PreparedCompany; matchReason: string | null }
+    >();
     const coInserts: PreparedCompany[] = [];
     const claimedDomainTargets = new Map<string, string>();
 
     const stageCoUpdate = (existing: ExistingCompanyRow, company: PreparedCompany, matchKey: string) => {
+      const matchReason = normalizeMatchReason(matchKey);
       if (existing.domain_norm) {
         companyIdByDomain.set(existing.domain_norm.toLowerCase(), existing.id);
       }
@@ -352,6 +364,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
           targetUpdatedAt: existing.updated_at ?? null,
+          matchReason,
         });
         return;
       }
@@ -378,6 +391,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
           targetUpdatedAt: existing.updated_at ?? null,
+          matchReason,
         });
         return;
       }
@@ -394,6 +408,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           errorMessage: `Merged duplicate company update targeting existing company ${existing.id}`,
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
+          matchReason,
         });
       }
       const merged = !prev
@@ -404,6 +419,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
       coUpdatesById.set(existing.id, {
         existing,
         company: merged,
+        matchReason: prev?.matchReason ?? matchReason,
       });
       const effectiveDomain = merged.domain_norm ?? existing.domain_norm;
       if (effectiveDomain) {
@@ -753,8 +769,13 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
       }
     }
 
-    const coUpdates: Array<{ existing: ExistingCompanyRow; company: PreparedCompany }> = [];
-    for (const { existing, company } of coUpdatesById.values()) {
+    const coUpdates: Array<{
+      existing: ExistingCompanyRow;
+      company: PreparedCompany;
+      matchReason: string | null;
+      changedFields: string[];
+    }> = [];
+    for (const { existing, company, matchReason } of coUpdatesById.values()) {
       const companyLabel = company.name ?? existing.name;
       const existingArrNum = existing.arr_cents !== null ? Number(existing.arr_cents) : 0;
       // Reject currency-only update when persisted company has non-zero ARR to prevent silent minor-unit reinterpretation.
@@ -879,7 +900,8 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
         arr_cents: resolvedArrCents,
         custom_fields: nextCustomFields,
       };
-      if (!companyWouldChange(existing, resolvedCompany)) {
+      const changedFields = computeCompanyChangedFields(existing, resolvedCompany);
+      if (changedFields.length === 0) {
         companiesUnchanged += 1;
         pushJobItem(txCtx, {
           entityType: 'company',
@@ -892,12 +914,16 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
           targetUpdatedAt: existing.updated_at ?? null,
+          matchReason,
+          changedFields: [],
         });
         continue;
       }
       coUpdates.push({
         existing,
         company: resolvedCompany,
+        matchReason,
+        changedFields,
       });
     }
 
@@ -1016,6 +1042,8 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           targetRecordId: x.existing.id,
           targetUpdatedAt: x.existing.updated_at ?? null,
           reasonCode: null,
+          matchReason: x.matchReason,
+          changedFields: x.changedFields,
         });
       }
       validCoInserts.forEach((c, idx) => {
@@ -1031,6 +1059,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           targetRecordId: null,
           targetUpdatedAt: null,
           reasonCode: null,
+          matchReason: 'new_record',
         });
       });
     } else {

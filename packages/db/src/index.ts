@@ -36,6 +36,7 @@ export * from './seed.js';
 export * from './apollo-prospects.js';
 export * from './migrations-v2.js';
 export {
+  buildUnkeyedActivityFallbackSignature,
   buildUnkeyedTaskFallbackSignature,
   computeActivityAndTaskDispositions,
 } from './domains/migrations/activities-tasks.js';

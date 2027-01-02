@@ -1,0 +1,4 @@
+Record ID,First Name,Last Name,Email,Additional email addresses,Job Title,Associated Company IDs,Opted out of email,Contact owner
+hs_ct_2001,Elena,Vance,elena.vance@northstar-robotics.example,"evance@northstar-robotics.example; elena.alt@northstar-robotics.example",VP Operations,hs_co_1001,false,hs_owner_alice
+hs_ct_2002,Marcus,Lindholm,marcus.lindholm@kestrel-biolabs.example,,Head of Procurement,hs_co_1002,false,hs_owner_bob
+hs_ct_2003,Priya,Natarajan,priya.natarajan@veridian-cloud.example,,Chief Security Officer,hs_co_1003,true,hs_owner_alice
