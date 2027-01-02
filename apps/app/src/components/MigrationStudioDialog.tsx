@@ -151,7 +151,7 @@ export interface StudioReconciliationPayload {
   status: string;
   balanced: boolean;
   clean?: boolean;
-  file_hashes: Record<string, { chunk_count?: number; total_rows?: number; combined_sha256?: string }>;
+  file_hashes: Record<string, { chunk_count?: number; total_rows?: number; combined_sha256?: string } | unknown>;
   before_totals: Record<string, unknown>;
   after_totals: Record<string, unknown>;
   deltas: Record<string, number>;
@@ -524,6 +524,18 @@ export function MigrationReconciliationPanel({
     ? classifyRollbackConflicts(rollbackConflict.conflicts)
     : null;
   const skippedConflicts = rollbackResult?.skipped_conflicts ?? [];
+  const verifiedFileHashEntries = Object.entries(reconciliation.file_hashes ?? {}).filter(
+    (entry): entry is [string, { chunk_count?: number; total_rows?: number; combined_sha256: string }] => {
+      const val = entry[1];
+      return (
+        typeof val === 'object' &&
+        val !== null &&
+        !Array.isArray(val) &&
+        typeof (val as { combined_sha256?: unknown }).combined_sha256 === 'string' &&
+        (val as { combined_sha256: string }).combined_sha256.length > 0
+      );
+    },
+  );
 
   return (
     <div style={{ display: 'grid', gap: '0.9rem' }}>
@@ -615,13 +627,13 @@ export function MigrationReconciliationPanel({
         </div>
       )}
 
-      {Object.keys(reconciliation.file_hashes ?? {}).length > 0 && (
+      {verifiedFileHashEntries.length > 0 && (
         <div style={{ fontSize: '0.82rem' }}>
           <strong>Verified SHA-256 File Digests</strong>
           <ul>
-            {Object.entries(reconciliation.file_hashes).map(([entity, info]) => (
+            {verifiedFileHashEntries.map(([entity, info]) => (
               <li key={entity}>
-                <code>{entity}</code>: <code>{info.combined_sha256 ?? '-'}</code> ({info.chunk_count ?? 0} chunk(s),{' '}
+                <code>{entity}</code>: <code>{info.combined_sha256}</code> ({info.chunk_count ?? 0} chunk(s),{' '}
                 {info.total_rows ?? 0} rows)
               </li>
             ))}

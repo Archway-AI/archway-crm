@@ -212,7 +212,15 @@ describe('Wave 14A Migration Studio UX, CsvImportWizardDialog completion persist
       status: 'completed',
       balanced: true,
       clean: false,
-      file_hashes: {},
+      file_hashes: {
+        person: {
+          chunk_count: 1,
+          total_rows: 3,
+          combined_sha256: 'b'.repeat(64),
+        },
+        last_plan_sha256: 'c'.repeat(64),
+        staged_payloads_purged_at: '2027-01-01T12:00:00.000Z',
+      },
       before_totals: {},
       after_totals: {},
       deltas: { people: 1 },
@@ -255,6 +263,13 @@ describe('Wave 14A Migration Studio UX, CsvImportWizardDialog completion persist
     assert.match(conflictHtml, /Outcome:.*Needs Review/);
     assert.match(conflictHtml, /Purge Staged CSVs/);
     assert.match(conflictHtml, /Download Row-Level Reconciliation CSV/);
+    assert.match(conflictHtml, /Verified SHA-256 File Digests/);
+    assert.match(conflictHtml, /bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/);
+    assert.doesNotMatch(
+      conflictHtml,
+      /<code>last_plan_sha256<\/code>|<code>staged_payloads_purged_at<\/code>|0 chunk\(s\), 0 rows/,
+      'Metadata string entries in file_hashes must not render as fake 0-chunk digest rows',
+    );
     assert.match(conflictHtml, /dependent work in crm_quotes: 1/);
     assert.match(conflictHtml, /Roll back unmodified records only \(preserve dependent work\)/);
     assert.doesNotMatch(
@@ -420,5 +435,108 @@ describe('Wave 14A Migration Studio UX, CsvImportWizardDialog completion persist
     const purgeAgain = await invokePreview('DELETE', ['migrations', 'jobs', jobId, 'staged-payloads']);
     assert.equal(purgeAgain.status, 200);
     assert.equal((await purgeAgain.json()).purge.purged_chunks, 0);
+  });
+
+  it('persists /plan dedupe_strategy and appends deduplicated items across multi-step chunk_limit commits in preview simulator', async () => {
+    // 1. /plan override dedupe_strategy='fail' persists into job options and blocks /commit on demo duplicate
+    const failJobRes = await invokePreview('POST', ['migrations', 'jobs'], {
+      source: 'hubspot',
+      options: { dedupe_strategy: 'update' },
+    });
+    assert.equal(failJobRes.status, 201);
+    const failJobId = (await failJobRes.json()).job.id;
+
+    // DEMO_COMPANIES includes pacificcraft.co — staging it and planning with dedupe_strategy='fail' must persist and block /commit with 409 DEDUPE_CONFLICT
+    const dupCsv = 'Record ID,Name,Domain\nhs_1,Pacific Craft Grocers,pacificcraft.co\n';
+    const stageDup = await invokePreview('POST', ['migrations', 'jobs', failJobId, 'chunks'], {
+      entity_type: 'company',
+      chunk_index: 0,
+      file_sha256: sha256Hex(dupCsv),
+      row_start: 0,
+      row_count: 1,
+      payload_csv: dupCsv,
+    });
+    assert.equal(stageDup.status, 201);
+
+    const failPlan = await invokePreview('POST', ['migrations', 'jobs', failJobId, 'plan'], {
+      dedupe_strategy: 'fail',
+    });
+    assert.equal(failPlan.status, 200);
+    const failPlanJson = await failPlan.json();
+    assert.equal(failPlanJson.plan.dedupe_strategy, 'fail');
+    assert.equal(failPlanJson.plan.has_blocking_conflicts, true);
+
+    const detailAfterPlan = await invokePreview('GET', ['migrations', 'jobs', failJobId]);
+    assert.equal(detailAfterPlan.status, 200);
+    assert.equal((await detailAfterPlan.json()).job.options_json.dedupe_strategy, 'fail');
+
+    const blockedCommit = await invokePreview('POST', ['migrations', 'jobs', failJobId, 'commit'], {
+      expected_plan_sha256: failPlanJson.plan.plan_sha256,
+    });
+    assert.equal(blockedCommit.status, 409);
+    assert.equal((await blockedCommit.json()).error.code, 'DEDUPE_CONFLICT');
+
+    // 2. Multi-step chunk_limit=1 commits preserve items from BOTH chunks (no overwrite)
+    const multiJobRes = await invokePreview('POST', ['migrations', 'jobs'], {
+      source: 'hubspot',
+      options: { dedupe_strategy: 'update' },
+    });
+    assert.equal(multiJobRes.status, 201);
+    const multiJobId = (await multiJobRes.json()).job.id;
+
+    const chunk0Csv = 'Record ID,Name,Domain\nprev_c0,Preview Chunk Zero Co,prev-c0.example\n';
+    const chunk1Csv = 'Record ID,Name,Domain\nprev_c1,Preview Chunk One Co,prev-c1.example\n';
+    assert.equal(
+      (
+        await invokePreview('POST', ['migrations', 'jobs', multiJobId, 'chunks'], {
+          entity_type: 'company',
+          chunk_index: 0,
+          file_sha256: sha256Hex(chunk0Csv),
+          row_start: 0,
+          row_count: 1,
+          payload_csv: chunk0Csv,
+        })
+      ).status,
+      201,
+    );
+    assert.equal(
+      (
+        await invokePreview('POST', ['migrations', 'jobs', multiJobId, 'chunks'], {
+          entity_type: 'company',
+          chunk_index: 1,
+          file_sha256: sha256Hex(chunk1Csv),
+          row_start: 1,
+          row_count: 1,
+          payload_csv: chunk1Csv,
+        })
+      ).status,
+      201,
+    );
+
+    const step1 = await invokePreview('POST', ['migrations', 'jobs', multiJobId, 'commit'], { chunk_limit: 1 });
+    assert.equal(step1.status, 200);
+    const step1Json = await step1.json();
+    assert.equal(step1Json.job.status, 'partial');
+    assert.equal(step1Json.committed_chunks, 1);
+    assert.equal(step1Json.remaining_chunks, 1);
+
+    const step2 = await invokePreview('POST', ['migrations', 'jobs', multiJobId, 'commit'], { chunk_limit: 1 });
+    assert.equal(step2.status, 200);
+    const step2Json = await step2.json();
+    assert.equal(step2Json.job.status, 'completed');
+    assert.equal(step2Json.committed_chunks, 1);
+    assert.equal(step2Json.remaining_chunks, 0);
+
+    // Repeat commit is idempotent and does not duplicate items
+    const step3 = await invokePreview('POST', ['migrations', 'jobs', multiJobId, 'commit'], {});
+    assert.equal(step3.status, 200);
+    assert.equal((await step3.json()).committed_chunks, 0);
+
+    const csvRes = await invokePreview('GET', ['migrations', 'jobs', multiJobId, 'reconciliation'], undefined, '?format=csv');
+    assert.equal(csvRes.status, 200);
+    const csvLines = (await csvRes.text()).trimEnd().split('\n');
+    assert.equal(csvLines.length, 3, `Expected header + 2 chunk rows without overwrite or duplicates:\n${csvLines.join('\n')}`);
+    assert.match(csvLines[1], /company,0,1,created,,prev_c0,/);
+    assert.match(csvLines[2], /company,1,2,created,,prev_c1,/);
   });
 });

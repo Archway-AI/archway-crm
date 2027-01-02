@@ -1,23 +1,32 @@
-import { toFiscalQuarter } from '@archwayai/crm-contracts';
+import {
+  toFiscalQuarter,
+  type MigrationV2ChunkEntityType,
+  type MigrationV2ItemEntityType,
+  type MigrationV2OrphanedAssociation,
+} from '@archwayai/crm-contracts';
 import { CrmDomainError } from '../../repository.js';
 import type { MigrationJobItemRecordInput, MigrationTxContext, PendingRecordLink } from './types.js';
+
+function resolveOriginEntity(entityType: MigrationV2ItemEntityType): MigrationV2ChunkEntityType | null {
+  if (
+    entityType === 'company' ||
+    entityType === 'person' ||
+    entityType === 'deal' ||
+    entityType === 'activity'
+  ) {
+    return entityType;
+  }
+  if (entityType === 'task') return 'activity';
+  if (entityType === 'list_entry' || entityType === 'list') return 'list';
+  return null;
+}
 
 export function pushJobItem(
   txCtx: MigrationTxContext,
   item: MigrationJobItemRecordInput,
 ): void {
   if (!txCtx.jobItems) return;
-  const originEntity: 'company' | 'person' | 'deal' | 'activity' | 'list' | null =
-    item.entityType === 'company' ||
-    item.entityType === 'person' ||
-    item.entityType === 'deal' ||
-    item.entityType === 'activity'
-      ? item.entityType
-      : item.entityType === 'task'
-        ? 'activity'
-        : item.entityType === 'list_entry' || item.entityType === 'list'
-          ? 'list'
-          : null;
+  const originEntity = resolveOriginEntity(item.entityType);
   let chunkIndex = item.chunkIndex ?? null;
   let sourceRowNumber = item.sourceRowNumber ?? null;
   if (originEntity && txCtx.resolveRowOrigin && sourceRowNumber !== null) {
@@ -31,6 +40,23 @@ export function pushJobItem(
     sourceRowNumber,
     reasonCode: item.reasonCode ?? null,
     errorMessage: item.errorMessage ?? null,
+  });
+}
+
+export function pushOrphanedAssociation(
+  txCtx: MigrationTxContext,
+  orphan: MigrationV2OrphanedAssociation,
+): void {
+  if (!txCtx.orphanedAssociations) return;
+  const originEntity = resolveOriginEntity(orphan.entity_type);
+  let sourceRowNumber = orphan.source_row_number ?? null;
+  if (originEntity && txCtx.resolveRowOrigin && sourceRowNumber !== null) {
+    const resolved = txCtx.resolveRowOrigin(originEntity, sourceRowNumber);
+    if (resolved.sourceRowNumber !== null) sourceRowNumber = resolved.sourceRowNumber;
+  }
+  txCtx.orphanedAssociations.push({
+    ...orphan,
+    source_row_number: sourceRowNumber,
   });
 }
 

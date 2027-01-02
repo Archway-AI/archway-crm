@@ -853,6 +853,7 @@ function handleMigrationV2Preview(ctx: PreviewRequestContext): Response | null {
     ) as MigrationV2DedupeStrategy;
     const evaluated = evaluatePreviewMigrationChunks(job, job.chunks, dedupeStrategy);
     if ('error' in evaluated) return evaluated.error;
+    job.options_json = { ...job.options_json, dedupe_strategy: dedupeStrategy };
     job.status = 'planned';
     job.plan_sha256 = String(evaluated.plan.plan_sha256);
     job.plan_json = evaluated.plan;
@@ -864,6 +865,16 @@ function handleMigrationV2Preview(ctx: PreviewRequestContext): Response | null {
   }
 
   if (sub === 'commit' && req.method === 'POST') {
+    if (job.status === 'completed' && job.reconciliation_json) {
+      return noStoreJson({
+        ok: true,
+        previewMode: true,
+        job: serializePreviewJob(job),
+        reconciliation: job.reconciliation_json,
+        committed_chunks: 0,
+        remaining_chunks: 0,
+      });
+    }
     if (
       typeof parsedBody.expected_plan_sha256 === 'string' &&
       job.plan_sha256 &&
@@ -875,6 +886,7 @@ function handleMigrationV2Preview(ctx: PreviewRequestContext): Response | null {
     const dedupeStrategy = (
       rawDedupe === 'skip' || rawDedupe === 'fail' ? rawDedupe : 'update'
     ) as MigrationV2DedupeStrategy;
+    const alreadyCommittedChunks = job.chunks.filter((c) => c.status === 'committed');
     const pendingChunks = [...job.chunks]
       .filter((c) => c.status !== 'committed')
       .sort((a, b) => {
@@ -912,11 +924,31 @@ function handleMigrationV2Preview(ctx: PreviewRequestContext): Response | null {
     job.status = remainingChunks > 0 ? 'partial' : 'completed';
     if (remainingChunks === 0) job.completed_at = now;
     job.updated_at = now;
-    job.items = evaluated.items;
-    job.suppressed_emails = evaluated.suppressedEmails;
-    job.committed_created = evaluated.createdTotal;
-    job.committed_updated = evaluated.updatedTotal;
-    const reconciliation = { ...evaluated.reconciliation, status: job.status };
+
+    const itemKey = (it: PreviewMigrationItem) =>
+      `${it.entity_type}|${it.chunk_index ?? ''}|${it.source_row_number ?? ''}|${it.action}|${it.source_external_id ?? ''}`;
+    const mergedItems: PreviewMigrationItem[] = alreadyCommittedChunks.length > 0 ? [...job.items] : [];
+    const seenItemKeys = new Set(mergedItems.map(itemKey));
+    for (const item of evaluated.items) {
+      const k = itemKey(item);
+      if (seenItemKeys.has(k)) continue;
+      seenItemKeys.add(k);
+      mergedItems.push(item);
+    }
+    job.items = mergedItems;
+
+    const allCommittedChunks = job.chunks.filter((c) => c.status === 'committed');
+    const cumulativeEval =
+      alreadyCommittedChunks.length > 0 && allCommittedChunks.length > 0
+        ? evaluatePreviewMigrationChunks(job, allCommittedChunks, dedupeStrategy)
+        : evaluated;
+    const finalEval = 'error' in cumulativeEval ? evaluated : cumulativeEval;
+    job.suppressed_emails = [
+      ...new Set([...(alreadyCommittedChunks.length > 0 ? job.suppressed_emails : []), ...finalEval.suppressedEmails]),
+    ].sort();
+    job.committed_created = finalEval.createdTotal;
+    job.committed_updated = finalEval.updatedTotal;
+    const reconciliation = { ...finalEval.reconciliation, status: job.status };
     job.reconciliation_json = reconciliation;
 
     return noStoreJson({

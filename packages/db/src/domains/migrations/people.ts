@@ -20,6 +20,7 @@ import {
   mergeObj,
   mergeUniqueIds,
   pushJobItem,
+  pushOrphanedAssociation,
   queueSecondaryLink,
   withExternalRefsInCustomFields,
 } from './helpers.js';
@@ -244,7 +245,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
         `${input.source}: unresolved associated company ID(s) "${unresolvedAssocCompanyIds.join(', ')}" for contact "${email ?? extId}" (additional_associations_unlinked=${unresolvedAssocCompanyIds.length})`,
       );
       for (const unresolvedCid of unresolvedAssocCompanyIds) {
-        txCtx.orphanedAssociations?.push({
+        pushOrphanedAssociation(txCtx, {
           entity_type: 'person',
           source_row_number: typeof p.source_row_number === 'number' ? p.source_row_number : null,
           source_external_id: extId,

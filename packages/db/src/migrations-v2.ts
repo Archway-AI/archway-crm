@@ -46,7 +46,7 @@ import {
 import { migrateAssociationsAndAuditTx } from './domains/migrations/associations.js';
 import { migrateCompaniesTx } from './domains/migrations/companies.js';
 import { migrateDealsTx } from './domains/migrations/deals.js';
-import { pushJobItem, recordStageDistribution } from './domains/migrations/helpers.js';
+import { pushJobItem, pushOrphanedAssociation, recordStageDistribution } from './domains/migrations/helpers.js';
 import { migratePeopleTx } from './domains/migrations/people.js';
 import type {
   MigrationConflict,
@@ -1177,7 +1177,7 @@ async function migrateActivitiesAndTasksTx(
         act.company_domain ??
         '(missing association key)';
       const reason = `No matching ${targetEntityType} found for reference "${targetRef}" on ${entityType} "${act.summary}"`;
-      orphanedAssociations?.push({
+      pushOrphanedAssociation(txCtx, {
         entity_type: entityType,
         source_row_number: act.source_row_number,
         source_external_id: act.source_external_id,
@@ -1660,7 +1660,7 @@ async function migrateStandaloneListsTx(
       listEntriesOrphaned += 1;
       const targetRef = row.externalId ?? row.email ?? row.domain ?? '(missing ref)';
       const reason = `Unresolved ${row.targetObject} "${targetRef}" for list "${row.listName}"`;
-      orphanedAssociations?.push({
+      pushOrphanedAssociation(txCtx, {
         entity_type: 'list_entry',
         source_row_number: row.sourceRowNumber,
         source_external_id: row.externalId,
@@ -2223,6 +2223,24 @@ async function runMigrationPipelineTx(
     }
   }
 
+  const resolvedConflicts: MigrationConflict[] = txCtx.conflicts.map((conflict) => {
+    const rawObj = conflict.object as string;
+    const originEntity: MigrationV2ChunkEntityType =
+      rawObj === 'company' || rawObj === 'person' || rawObj === 'deal' ? rawObj : 'activity';
+    const nextRowNum =
+      typeof conflict.source_row_number === 'number'
+        ? (resolveRowOrigin(originEntity, conflict.source_row_number).sourceRowNumber ?? conflict.source_row_number)
+        : conflict.source_row_number;
+    const nextRowNums = Array.isArray(conflict.source_row_numbers)
+      ? conflict.source_row_numbers.map((n) => resolveRowOrigin(originEntity, n).sourceRowNumber ?? n)
+      : conflict.source_row_numbers;
+    return {
+      ...conflict,
+      ...(nextRowNum !== undefined ? { source_row_number: nextRowNum } : {}),
+      ...(nextRowNums !== undefined ? { source_row_numbers: nextRowNums } : {}),
+    };
+  });
+
   const unmappedOwners = [
     ...new Set([...bundle.unmappedOwners, ...parsedActivities.unmappedOwners]),
   ].sort((a, b) => a.localeCompare(b));
@@ -2275,7 +2293,7 @@ async function runMigrationPipelineTx(
     wonRevenueByQuarter: sortWonRevenueByQuarter(txCtx.wonRevenueByQuarterRaw),
     stageDistribution: [...txCtx.stageDistributionMap.values()],
     orphanedAssociations,
-    conflicts: txCtx.conflicts,
+    conflicts: resolvedConflicts,
     dedupeConflicts,
     warnings: txCtx.warnings,
     jobItems,
@@ -2510,26 +2528,37 @@ export function formatMigrationReconciliationCsv(report: MigrationV2Reconciliati
   }
 
   for (const conflict of report.conflicts ?? []) {
-    const rowNum = conflict.source_row_number ?? conflict.line ?? '';
-    const key = `${conflict.object}|${rowNum}|rejected|${conflict.incoming_external_id ?? ''}`;
-    if (seenKeys.has(key)) continue;
-    seenKeys.add(key);
-    lines.push(
-      [
-        conflict.object,
-        '',
-        rowNum,
-        'rejected',
-        conflict.code ?? conflict.reason,
-        conflict.incoming_external_id ?? '',
-        '',
-        conflict.message ?? conflict.reason,
-        '',
-        '',
-      ]
-        .map(csvEscapeCell)
-        .join(','),
-    );
+    if (conflict.action !== 'skipped' || conflict.reason === 'consent_conflict') continue;
+    const rawObj = conflict.object as string;
+    const entityType =
+      rawObj === 'company' || rawObj === 'person' || rawObj === 'deal' || rawObj === 'task'
+        ? rawObj
+        : 'activity';
+    const rowNums =
+      Array.isArray(conflict.source_row_numbers) && conflict.source_row_numbers.length > 0
+        ? conflict.source_row_numbers
+        : [conflict.source_row_number ?? conflict.line ?? ''];
+    for (const rowNum of rowNums) {
+      const key = `${entityType}|${rowNum}|rejected|${conflict.incoming_external_id ?? ''}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      lines.push(
+        [
+          entityType,
+          '',
+          rowNum,
+          'rejected',
+          conflict.code ?? conflict.reason,
+          conflict.incoming_external_id ?? '',
+          '',
+          conflict.message ?? conflict.reason,
+          '',
+          '',
+        ]
+          .map(csvEscapeCell)
+          .join(','),
+      );
+    }
   }
 
   return `${lines.join('\n')}\n`;
@@ -2927,9 +2956,14 @@ export async function commitMigrationJob(
     const job = normalizeJobRow(jobRow);
 
     if (job.status === 'completed') {
+      const stored =
+        job.reconciliation_json && typeof job.reconciliation_json === 'object'
+          ? (job.reconciliation_json as Record<string, unknown>)
+          : {};
+      const { inline_list_entries_created: _ignored, ...rest } = stored;
       return {
         job,
-        reconciliation: job.reconciliation_json as unknown as MigrationV2ReconciliationReport,
+        reconciliation: rest as unknown as MigrationV2ReconciliationReport,
         committedChunks: 0,
         remainingChunks: 0,
         netInsertedRecords: 0,

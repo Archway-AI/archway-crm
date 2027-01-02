@@ -1050,5 +1050,214 @@ describe(
         await serverPool?.query(`DROP ROLE IF EXISTS ${upgRole}`).catch(() => {});
       }
     });
+
+    it('Reconciliation CSV & idempotent commit + chunk>=1 orphan row origins: zero bogus rejected rows for confirmed updates or consent conflicts, zero phantom DUPLICATE_DEAL_CONFLICT duplicates, stripped internal fields on repeat commit, and exact global row numbers on partial resumes', async () => {
+      // Seed an existing externally-keyed company so an unkeyed name match triggers existing_has_external_id
+      const keyedCo = (
+        await apiJson('/v1/objects/company/records', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({
+            name: 'Ambiguous Keyed Corp',
+            domain_norm: 'ambiguous-keyed.example',
+            industry: 'Legacy SaaS',
+          }),
+        })
+      ).json.record;
+      await withOrgTx(appPool, ORG_ID, async (client) => {
+        await client.query(
+          `UPDATE public.crm_companies SET external_refs = '{"hubspot_id":"hs_existing_keyed_co"}'::jsonb WHERE id = $1::uuid`,
+          [keyedCo.id],
+        );
+      });
+
+      const jobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({
+            source: 'hubspot',
+            options: {
+              default_pipeline_slug: 'sales',
+              confirm_ambiguous_matches: true,
+              date_format: 'iso',
+            },
+          }),
+        })
+      ).json.job.id;
+
+      // 1) Unkeyed company matching existing keyed company by name (updated_confirmed)
+      const companyCsv = ['Name,Industry', 'Ambiguous Keyed Corp,Modern AI'].join('\n');
+      // 2) Two contact rows triggering consent_conflict (CONSENT_WITHDRAWN_CONFLICT) — withdrawn wins, processed not rejected
+      const peopleCsv = [
+        'First Name,Last Name,Email,Opted Out of Email',
+        'Morgan,Consent,consent-csv-conflict@example.test,true',
+        'Morgan,Consent,consent-csv-conflict@example.test,false',
+      ].join('\n');
+      // 3) Two deals triggering DUPLICATE_DEAL_CONFLICT with source_row_numbers: [1, 2]
+      const dealsCsv = [
+        'Record ID,Deal Name,Deal Stage,Amount,Currency',
+        'hs_dup_deal_csv,Contradictory Deal,Proposal,10000,USD',
+        'hs_dup_deal_csv,Contradictory Deal,Negotiation,25000,USD',
+      ].join('\n');
+
+      assert.equal((await stageChunk(jobId, 'company', 0, companyCsv)).status, 201);
+      assert.equal((await stageChunk(jobId, 'person', 0, peopleCsv)).status, 201);
+      assert.equal((await stageChunk(jobId, 'deal', 0, dealsCsv)).status, 201);
+
+      const commitRes = await apiJson(`/v1/migrations/jobs/${jobId}/commit`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(commitRes.status, 200, JSON.stringify(commitRes.json));
+      const rec = commitRes.json.reconciliation;
+      assert.equal(rec.balanced, true);
+      assert.equal(rec.totals_by_entity.company.updated, 1);
+      assert.equal(rec.totals_by_entity.company.rejected, 0);
+      assert.equal(rec.totals_by_entity.person.created, 1);
+      assert.equal(rec.totals_by_entity.person.skipped, 1);
+      assert.equal(rec.totals_by_entity.person.rejected, 0);
+      assert.equal(rec.totals_by_entity.deal.rejected, 2);
+
+      // Confirm all 3 conflict records actually fired in report.conflicts
+      assert.ok(
+        rec.conflicts.some((c) => c.object === 'company' && c.action === 'updated_confirmed'),
+        `Expected company updated_confirmed conflict in report.conflicts: ${JSON.stringify(rec.conflicts)}`,
+      );
+      assert.ok(
+        rec.conflicts.some((c) => c.object === 'person' && c.reason === 'consent_conflict'),
+        `Expected person consent_conflict in report.conflicts: ${JSON.stringify(rec.conflicts)}`,
+      );
+      assert.ok(
+        rec.conflicts.some((c) => c.object === 'deal' && c.code === 'DUPLICATE_DEAL_CONFLICT'),
+        `Expected deal DUPLICATE_DEAL_CONFLICT in report.conflicts: ${JSON.stringify(rec.conflicts)}`,
+      );
+
+      // Verify exact CSV rows: header + 1 updated company + 2 person rows (1 created, 1 merged_duplicate_in_batch) + 2 rejected deal rows = 6 lines!
+      const csvRes = await apiJson(`/v1/migrations/jobs/${jobId}/reconciliation?format=csv`, {
+        headers: adminHeaders,
+      });
+      assert.equal(csvRes.status, 200);
+      const csvLines = csvRes.text.trimEnd().split('\n');
+      assert.equal(
+        csvLines.length,
+        6,
+        `Expected exactly 6 CSV lines (header + 5 accounted source rows) with zero bogus rejected rows or phantom duplicates:\n${csvRes.text}`,
+      );
+      const dataLines = csvLines.slice(1);
+      assert.equal(
+        dataLines.filter((l) => l.startsWith('company,') && l.includes(',updated,')).length,
+        1,
+        `Expected 1 updated company row:\n${csvRes.text}`,
+      );
+      assert.equal(
+        dataLines.filter((l) => l.startsWith('company,') && l.includes(',rejected,')).length,
+        0,
+        `Confirmed company update MUST NOT emit a bogus rejected row:\n${csvRes.text}`,
+      );
+      assert.equal(
+        dataLines.filter((l) => l.startsWith('person,') && l.includes(',rejected,')).length,
+        0,
+        `consent_conflict MUST NOT emit a bogus rejected row:\n${csvRes.text}`,
+      );
+      const dealRejectedLines = dataLines.filter((l) => l.startsWith('deal,') && l.includes(',rejected,DUPLICATE_DEAL_CONFLICT,'));
+      assert.equal(
+        dealRejectedLines.length,
+        2,
+        `DUPLICATE_DEAL_CONFLICT MUST emit exactly 2 rows (rows 1 & 2) with zero phantom 3rd row:\n${csvRes.text}`,
+      );
+      assert.ok(dealRejectedLines.some((l) => l.startsWith('deal,0,1,rejected,DUPLICATE_DEAL_CONFLICT,hs_dup_deal_csv,')));
+      assert.ok(dealRejectedLines.some((l) => l.startsWith('deal,0,2,rejected,DUPLICATE_DEAL_CONFLICT,hs_dup_deal_csv,')));
+
+      // Verify idempotent repeat commit strips internal inline_list_entries_created key
+      const repeatCommit = await apiJson(`/v1/migrations/jobs/${jobId}/commit`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(repeatCommit.status, 200, JSON.stringify(repeatCommit.json));
+      assert.equal(repeatCommit.json.committed_chunks, 0);
+      assert.equal(
+        'inline_list_entries_created' in repeatCommit.json.reconciliation,
+        false,
+        'Idempotent repeat commit MUST strip internal inline_list_entries_created field',
+      );
+
+      // Verify chunk >= 1 partial resume translates orphaned_associations source_row_number to exact global row numbers
+      const orphanJobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ source: 'hubspot', options: { date_format: 'iso' } }),
+        })
+      ).json.job.id;
+      const actChunk0 = [
+        'Record ID,Activity Type,Summary,Occurred At,Associated Company Domain',
+        'act_ok_0,note,Valid Chunk 0 Activity,2026-01-10T10:00:00Z,ambiguous-keyed.example',
+      ].join('\n');
+      const actChunk1 = [
+        'Record ID,Activity Type,Summary,Occurred At,Associated Company Domain',
+        'act_orph_1,note,Orphaned Chunk 1 Activity,2026-01-11T10:00:00Z,missing-chunk1-co.example',
+      ].join('\n');
+      const listChunk0 = [
+        'list_name,target_object,domain',
+        'Chunked List,company,ambiguous-keyed.example',
+      ].join('\n');
+      const listChunk1 = [
+        'list_name,target_object,domain',
+        'Chunked List,company,missing-list-chunk1.example',
+      ].join('\n');
+
+      assert.equal((await stageChunk(orphanJobId, 'activity', 0, actChunk0, { row_start: 0 })).status, 201);
+      assert.equal((await stageChunk(orphanJobId, 'activity', 1, actChunk1, { row_start: 1 })).status, 201);
+      assert.equal((await stageChunk(orphanJobId, 'list', 0, listChunk0, { row_start: 0 })).status, 201);
+      assert.equal((await stageChunk(orphanJobId, 'list', 1, listChunk1, { row_start: 1 })).status, 201);
+
+      // Commit 1 chunk at a time across all 4 chunks so chunk 1 runs as an isolated partial resume
+      for (let step = 0; step < 4; step += 1) {
+        const stepRes = await apiJson(`/v1/migrations/jobs/${orphanJobId}/commit`, {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ chunk_limit: 1 }),
+        });
+        assert.equal(stepRes.status, 200, JSON.stringify(stepRes.json));
+      }
+
+      const orphanRecRes = await apiJson(`/v1/migrations/jobs/${orphanJobId}/reconciliation`, {
+        headers: adminHeaders,
+      });
+      assert.equal(orphanRecRes.status, 200);
+      const actOrphan = orphanRecRes.json.reconciliation.orphaned_associations.find(
+        (o) => o.entity_type === 'activity' && o.source_external_id === 'act_orph_1',
+      );
+      assert.ok(actOrphan, `Expected activity orphan in reconciliation: ${JSON.stringify(orphanRecRes.json.reconciliation.orphaned_associations)}`);
+      assert.equal(actOrphan.source_row_number, 2, 'Chunk 1 activity orphan must carry global source_row_number=2');
+
+      const listOrphan = orphanRecRes.json.reconciliation.orphaned_associations.find(
+        (o) => o.entity_type === 'list_entry' && o.target_ref === 'missing-list-chunk1.example',
+      );
+      assert.ok(listOrphan, `Expected list_entry orphan in reconciliation: ${JSON.stringify(orphanRecRes.json.reconciliation.orphaned_associations)}`);
+      assert.equal(listOrphan.source_row_number, 2, 'Chunk 1 list_entry orphan must carry global source_row_number=2');
+
+      const orphanCsvRes = await apiJson(`/v1/migrations/jobs/${orphanJobId}/reconciliation?format=csv`, {
+        headers: adminHeaders,
+      });
+      assert.equal(orphanCsvRes.status, 200);
+      const orphanCsvLines = orphanCsvRes.text.trimEnd().split('\n');
+      assert.equal(
+        orphanCsvLines.filter((l) => l.includes(',orphaned,')).length,
+        2,
+        `Expected exactly 2 orphan CSV rows (no duplicate chunk-local fallback rows):\n${orphanCsvRes.text}`,
+      );
+      assert.ok(
+        orphanCsvLines.some((l) => l.startsWith('activity,1,2,orphaned,orphaned_association,act_orph_1,') && l.endsWith(',company,missing-chunk1-co.example')),
+        `Activity orphan CSV row must merge target metadata via matching global row 2:\n${orphanCsvRes.text}`,
+      );
+      assert.ok(
+        orphanCsvLines.some((l) => l.startsWith('list_entry,1,2,orphaned,unresolved_list_target,') && l.endsWith(',company,missing-list-chunk1.example')),
+        `List entry orphan CSV row must merge target metadata via matching global row 2:\n${orphanCsvRes.text}`,
+      );
+    });
   },
 );

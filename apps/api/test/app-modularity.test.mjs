@@ -13,9 +13,9 @@ const REPO_ROOT = path.resolve(API_DIR, '../..');
 const SRC_ROOT = path.join(API_DIR, 'src');
 
 const MAX_APP_TS_LINES = 1_500;
-const EXPECTED_OPENAPI_PATHS = 336;
+const EXPECTED_OPENAPI_PATHS = 337;
 const EXPECTED_MCP_TOOLS = 104;
-const EXPECTED_REGISTERED_ROUTES = 411;
+const EXPECTED_REGISTERED_ROUTES = 412;
 
 function loadApiSourceProgram() {
   const tsconfigPath = path.join(API_DIR, 'tsconfig.json');
@@ -185,7 +185,7 @@ describe('Wave 13B-2: apps/api/src/app.ts modular decomposition invariants', () 
     );
   });
 
-  it('preserves exact public exports, route table precedence, 336 OpenAPI paths, and 104 MCP tools', async () => {
+  it('preserves exact public exports, route table precedence, 337 OpenAPI paths, and 104 MCP tools', async () => {
     assert.deepEqual(Object.keys(appModule).sort(), ['createCrmApp']);
 
     const token = 'tok_modularity_contract_secret_32_bytes_min';
@@ -261,7 +261,7 @@ describe('Wave 13B-2: apps/api/src/app.ts modular decomposition invariants', () 
       idxOf(expectedRoute);
     }
 
-    // OpenAPI contract: 336 paths
+    // OpenAPI contract: 337 paths
     const openapiRes = await created.app.request('http://local/v1/openapi.json');
     assert.equal(openapiRes.status, 200);
     const openapiJson = await openapiRes.json();

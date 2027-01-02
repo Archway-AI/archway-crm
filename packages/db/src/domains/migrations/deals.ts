@@ -18,6 +18,7 @@ import {
   mergePresentFields,
   mergeUniqueIds,
   pushJobItem,
+  pushOrphanedAssociation,
   queueSecondaryLink,
   recordStageDistribution,
   recordWonRevenue,
@@ -215,7 +216,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
       );
       const dealExtForOrphan = mergeObj(d.external_refs, undefined)[extRefKey];
       for (const unresolvedCid of unresolvedAssocCompanyIds) {
-        txCtx.orphanedAssociations?.push({
+        pushOrphanedAssociation(txCtx, {
           entity_type: 'deal',
           source_row_number: typeof d.source_row_number === 'number' ? d.source_row_number : rowIdx + 1,
           source_external_id: typeof dealExtForOrphan === 'string' ? dealExtForOrphan : null,
@@ -247,7 +248,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
       );
       const dealExtForOrphan = mergeObj(d.external_refs, undefined)[extRefKey];
       for (const unresolvedPid of unresolvedAssocPersonIds) {
-        txCtx.orphanedAssociations?.push({
+        pushOrphanedAssociation(txCtx, {
           entity_type: 'deal',
           source_row_number: typeof d.source_row_number === 'number' ? d.source_row_number : rowIdx + 1,
           source_external_id: typeof dealExtForOrphan === 'string' ? dealExtForOrphan : null,
