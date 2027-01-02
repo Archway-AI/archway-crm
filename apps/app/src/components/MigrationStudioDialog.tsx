@@ -909,7 +909,7 @@ export function MigrationStudioDialog({
 
       const trimmedTimezone = timezone.trim();
       const trimmedTargetListName = targetListName.trim();
-      const trimmedListFilename = listFilename.trim();
+      const trimmedListFilename = listsCsv.trim() ? listFilename.trim() : '';
       const createOptions: Record<string, unknown> = {
         number_format: numberFormat,
         date_format: dateFormat,
@@ -1429,7 +1429,12 @@ export function MigrationStudioDialog({
                     className="crm-input"
                     placeholder={`Paste or upload ${slot.label}…`}
                     value={slot.value}
-                    onChange={(e) => slot.setter(e.target.value)}
+                    onChange={(e) => {
+                      slot.setter(e.target.value);
+                      if (slot.id === 'lists') {
+                        setListFilename('');
+                      }
+                    }}
                   />
                 </div>
               ))}

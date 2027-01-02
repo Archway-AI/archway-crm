@@ -1582,6 +1582,25 @@ async function migrateStandaloneListsTx(
         item.row.email ??
         item.row.domain ??
         String(item.row.sourceRowNumber);
+      const exListId = existingListIdBySlug.get(item.row.listSlug);
+      const existingEntry =
+        exListId && item.recordId ? existingEntryByListRecord.get(`${exListId}:${item.recordId}`) : undefined;
+      if (existingEntry) {
+        const existingSourceEntryId =
+          typeof existingEntry.entry_values_json.source_entry_id === 'string' &&
+          existingEntry.entry_values_json.source_entry_id.trim()
+            ? existingEntry.entry_values_json.source_entry_id.trim()
+            : null;
+        if (
+          existingSourceEntryId &&
+          item.row.entryExternalId &&
+          existingSourceEntryId !== item.row.entryExternalId
+        ) {
+          emitRepeatedListMembershipConflict(item, existingSourceEntryId, existingEntry.id);
+          continue;
+        }
+      }
+
       const dedupeKey = `${item.row.listSlug}:${targetKey}`;
       const seenFirst = seenEntryByKey.get(dedupeKey);
       if (seenFirst) {
@@ -1590,7 +1609,7 @@ async function migrateStandaloneListsTx(
           item.row.entryExternalId &&
           seenFirst.entryExternalId !== item.row.entryExternalId
         ) {
-          emitRepeatedListMembershipConflict(item, seenFirst.entryExternalId, null);
+          emitRepeatedListMembershipConflict(item, seenFirst.entryExternalId, existingEntry?.id ?? null);
           continue;
         }
         listEntriesSkipped += 1;
@@ -1613,23 +1632,7 @@ async function migrateStandaloneListsTx(
         sourceRowNumber: item.row.sourceRowNumber,
       });
 
-      const exListId = existingListIdBySlug.get(item.row.listSlug);
-      const existingEntry =
-        exListId && item.recordId ? existingEntryByListRecord.get(`${exListId}:${item.recordId}`) : undefined;
       if (existingEntry) {
-        const existingSourceEntryId =
-          typeof existingEntry.entry_values_json.source_entry_id === 'string' &&
-          existingEntry.entry_values_json.source_entry_id.trim()
-            ? existingEntry.entry_values_json.source_entry_id.trim()
-            : null;
-        if (
-          existingSourceEntryId &&
-          item.row.entryExternalId &&
-          existingSourceEntryId !== item.row.entryExternalId
-        ) {
-          emitRepeatedListMembershipConflict(item, existingSourceEntryId, existingEntry.id);
-          continue;
-        }
         const semanticIncoming = buildSemanticIncomingValues(item.row);
         const changedFields = listChangedJsonObjectKeys(existingEntry.entry_values_json, semanticIncoming, {
           ignoreKeys: LIST_ENTRY_INTERNAL_META_KEYS,
@@ -1794,6 +1797,23 @@ async function migrateStandaloneListsTx(
     const listId = listIdBySlug.get(item.row.listSlug);
     if (!listId || !item.recordId) continue;
     const key = `${listId}:${item.recordId}`;
+    const existingEntry = existingEntryByListRecord.get(key);
+    if (existingEntry) {
+      const existingSourceEntryId =
+        typeof existingEntry.entry_values_json.source_entry_id === 'string' &&
+        existingEntry.entry_values_json.source_entry_id.trim()
+          ? existingEntry.entry_values_json.source_entry_id.trim()
+          : null;
+      if (
+        existingSourceEntryId &&
+        item.row.entryExternalId &&
+        existingSourceEntryId !== item.row.entryExternalId
+      ) {
+        emitRepeatedListMembershipConflict(item, existingSourceEntryId, existingEntry.id);
+        continue;
+      }
+    }
+
     const seenFirst = seenCommitEntryByKey.get(key);
     if (seenFirst) {
       if (
@@ -1801,7 +1821,7 @@ async function migrateStandaloneListsTx(
         item.row.entryExternalId &&
         seenFirst.entryExternalId !== item.row.entryExternalId
       ) {
-        emitRepeatedListMembershipConflict(item, seenFirst.entryExternalId, null);
+        emitRepeatedListMembershipConflict(item, seenFirst.entryExternalId, existingEntry?.id ?? null);
         continue;
       }
       listEntriesSkipped += 1;
@@ -1824,21 +1844,7 @@ async function migrateStandaloneListsTx(
     });
 
     const semanticIncoming = buildSemanticIncomingValues(item.row);
-    const existingEntry = existingEntryByListRecord.get(key);
     if (existingEntry) {
-      const existingSourceEntryId =
-        typeof existingEntry.entry_values_json.source_entry_id === 'string' &&
-        existingEntry.entry_values_json.source_entry_id.trim()
-          ? existingEntry.entry_values_json.source_entry_id.trim()
-          : null;
-      if (
-        existingSourceEntryId &&
-        item.row.entryExternalId &&
-        existingSourceEntryId !== item.row.entryExternalId
-      ) {
-        emitRepeatedListMembershipConflict(item, existingSourceEntryId, existingEntry.id);
-        continue;
-      }
       const changedFields = listChangedJsonObjectKeys(existingEntry.entry_values_json, semanticIncoming, {
         ignoreKeys: LIST_ENTRY_INTERNAL_META_KEYS,
       });
@@ -2846,6 +2852,10 @@ async function computeJobWideGuardsTx(
       lastName: string | null;
       title: string | null;
       ownerId: string | null;
+      ownerRef: string | null;
+      companyDomain: string | null;
+      companyName: string | null;
+      associatedCompanyIds: string[];
       consentState: MigrationConsentState | null;
       customFields: Record<string, unknown>;
       dedupeKey: string;
@@ -2916,6 +2926,10 @@ async function computeJobWideGuardsTx(
         lastName: typeof p.last_name === 'string' && p.last_name.trim() ? p.last_name.trim() : null,
         title: typeof p.title === 'string' && p.title.trim() ? p.title.trim() : null,
         ownerId: typeof p.owner_id === 'string' && p.owner_id.trim() ? p.owner_id.trim() : null,
+        ownerRef,
+        companyDomain: normalizeDomain(p.company_domain),
+        companyName: typeof p.company_name === 'string' && p.company_name.trim() ? p.company_name.trim() : null,
+        associatedCompanyIds: mergeUniqueIds([], asStringList(p.associated_company_ids)),
         consentState:
           p.consent_state === 'withdrawn' || p.consent_state === 'granted' || p.consent_state === 'unknown'
             ? p.consent_state
@@ -3019,6 +3033,14 @@ async function computeJobWideGuardsTx(
       }
     }
 
+    const lastNonNull = <T,>(items: readonly T[], pick: (item: T) => string | null): string | null => {
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        const val = pick(items[i]!);
+        if (val !== null) return val;
+      }
+      return null;
+    };
+
     // Cross-chunk compatible duplicate persons sharing the same dedupeKey
     for (const [dedupeKey, group] of entriesByDedupeKey.entries()) {
       const distinctChunks = [...new Set(group.map((g) => g.chunkIndex))].sort((a, b) => a - b);
@@ -3026,15 +3048,18 @@ async function computeJobWideGuardsTx(
       // Skip if quarantined by identity_conflict
       if (group.some((g) => g.primaryEmail && g.primaryEmail in guards.quarantinedPersonIdentityEmails)) continue;
       const ordered = [...group].sort((a, b) => a.chunkIndex - b.chunkIndex || a.globalRowNumber - b.globalRowNumber);
-      const mergedEmails = mergeUniqueIds([], ordered.flatMap((g) => g.allEmails)).sort();
-      const primaryEmail = ordered.find((g) => g.primaryEmail)?.primaryEmail ?? mergedEmails[0] ?? null;
+      const primaryEmail = lastNonNull(ordered, (g) => g.primaryEmail);
+      const mergedIdentities = extractPersonEmailIdentities({
+        primary_email_norm: primaryEmail,
+        emails_json: ordered.flatMap((g) => g.allEmails),
+      });
       const mergedIdCols: Record<string, string> = {};
       for (const g of ordered) {
         for (const [k, v] of Object.entries(g.identitySourceColumns)) {
           if (!(k in mergedIdCols)) mergedIdCols[k] = v;
         }
       }
-      const mergedPhones = mergeUniqueIds([], ordered.flatMap((g) => g.phones)).sort();
+      const mergedPhones = mergeUniqueIds([], ordered.flatMap((g) => g.phones));
       let mergedConsent: MigrationConsentState | null = null;
       for (const g of ordered) {
         if (g.consentState === 'withdrawn') mergedConsent = 'withdrawn';
@@ -3052,19 +3077,30 @@ async function computeJobWideGuardsTx(
         }
       }
       if (Object.keys(mergedExtRefs).length > 0) mergedCf.external_refs = mergedExtRefs;
-      const secEmails = mergedEmails.filter((e) => e !== primaryEmail);
-      if (secEmails.length > 0) mergedCf.secondary_emails = secEmails;
+      if (mergedIdentities.secondaryEmails.length > 0) {
+        mergedCf.secondary_emails = mergedIdentities.secondaryEmails;
+      }
 
       const guard: CrossChunkCompatiblePersonGuard = {
         ownerChunkIndex: distinctChunks[0]!,
-        first_name: ordered.find((g) => g.firstName)?.firstName ?? null,
-        last_name: ordered.find((g) => g.lastName)?.lastName ?? null,
-        primary_email_norm: primaryEmail,
-        emails_json: mergedEmails,
+        first_name: lastNonNull(ordered, (g) => g.firstName),
+        last_name: lastNonNull(ordered, (g) => g.lastName),
+        primary_email_norm: mergedIdentities.primaryEmail,
+        emails_json: mergedIdentities.allEmails,
         identity_source_columns: mergedIdCols,
         phones_json: mergedPhones,
-        title: ordered.find((g) => g.title)?.title ?? null,
-        owner_id: ordered.find((g) => g.ownerId)?.ownerId ?? null,
+        title: lastNonNull(ordered, (g) => g.title),
+        owner_id: lastNonNull(ordered, (g) => g.ownerId),
+        owner_ref: lastNonNull(ordered, (g) => g.ownerRef),
+        company_domain: lastNonNull(ordered, (g) => g.companyDomain),
+        company_name: lastNonNull(ordered, (g) => g.companyName),
+        associated_company_ids: mergeUniqueIds([], ordered.flatMap((g) => g.associatedCompanyIds)),
+        company_assoc_rows: ordered.map((g) => ({
+          associated_company_ids: g.associatedCompanyIds,
+          company_domain: g.companyDomain,
+          company_name: g.companyName,
+          primary_email_norm: g.primaryEmail,
+        })),
         consent_state: mergedConsent,
         custom_fields: mergedCf,
       };
@@ -3088,7 +3124,20 @@ async function computeJobWideGuardsTx(
       parseOpts,
     );
 
-    const keyedGroups = new Map<string, Array<{ prepared: PreparedDeal; chunkIndex: number }>>();
+    const keyedGroups = new Map<
+      string,
+      Array<{
+        prepared: PreparedDeal;
+        chunkIndex: number;
+        assoc: {
+          associated_company_ids: string[];
+          company_domain: string | null;
+          company_name: string | null;
+          associated_contact_ids: string[];
+          contact_email: string | null;
+        };
+      }>
+    >();
     for (let rowIdx = 0; rowIdx < parsedDeals.deals.length; rowIdx += 1) {
       const d = parsedDeals.deals[rowIdx]!;
       const refs = mergeObj(d.external_refs, undefined);
@@ -3158,9 +3207,27 @@ async function computeJobWideGuardsTx(
         custom_fields: customFields,
       };
       const list = keyedGroups.get(extId) ?? [];
-      list.push({ prepared, chunkIndex });
+      list.push({
+        prepared,
+        chunkIndex,
+        assoc: {
+          associated_company_ids: mergeUniqueIds([], asStringList(d.associated_company_ids)),
+          company_domain: normalizeDomain(d.company_domain),
+          company_name: typeof d.company_name === 'string' && d.company_name.trim() ? d.company_name.trim() : null,
+          associated_contact_ids: mergeUniqueIds([], asStringList(d.associated_contact_ids)),
+          contact_email: normalizeEmail(d.contact_email),
+        },
+      });
       keyedGroups.set(extId, list);
     }
+
+    const lastNonNullDealRef = <T,>(items: readonly T[], pick: (item: T) => string | null): string | null => {
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        const val = pick(items[i]!);
+        if (val !== null) return val;
+      }
+      return null;
+    };
 
     for (const [extId, entries] of keyedGroups.entries()) {
       const distinctChunks = [...new Set(entries.map((e) => e.chunkIndex))].sort((a, b) => a - b);
@@ -3177,9 +3244,16 @@ async function computeJobWideGuardsTx(
       if (evaluated.kind === 'conflict') {
         guards.quarantinedDealExtIds[extId] = evaluated.conflict;
       } else {
+        const orderedEntries = [...entries].sort((a, b) => a.prepared.source_row_index - b.prepared.source_row_index);
         const compatGuard: CrossChunkCompatibleDealGuard = {
           ownerChunkIndex: distinctChunks[0]!,
           ...evaluated.compatibleGuard,
+          company_domain: lastNonNullDealRef(orderedEntries, (e) => e.assoc.company_domain),
+          company_name: lastNonNullDealRef(orderedEntries, (e) => e.assoc.company_name),
+          associated_company_ids: mergeUniqueIds([], orderedEntries.flatMap((e) => e.assoc.associated_company_ids)),
+          contact_email: lastNonNullDealRef(orderedEntries, (e) => e.assoc.contact_email),
+          associated_contact_ids: mergeUniqueIds([], orderedEntries.flatMap((e) => e.assoc.associated_contact_ids)),
+          assoc_rows: orderedEntries.map((e) => e.assoc),
         };
         guards.crossChunkCompatibleDeals[extId] = compatGuard;
       }
@@ -3844,7 +3918,7 @@ export async function stageMigrationChunk(
       `UPDATE public.crm_migration_jobs
        SET file_hashes_json = $2::jsonb,
            options_json = $3::jsonb,
-           reconciliation_json = COALESCE(reconciliation_json, '{}'::jsonb) - 'pre_commit_plan' - 'plan_sha256',
+           reconciliation_json = COALESCE(reconciliation_json, '{}'::jsonb) - 'pre_commit_plan' - 'plan_sha256' - 'job_wide_guards',
            status = $4,
            updated_at = now()
        WHERE id = $1::uuid
@@ -3924,7 +3998,10 @@ export async function planMigrationJob(
     const planFileHashes = buildFileHashesSummary(chunksToPlan);
 
     const existingJobWideGuards =
-      alreadyCommittedChunks.length > 0 ? extractStoredJobWideGuards(job.reconciliation_json) : null;
+      alreadyCommittedChunks.length > 0
+        ? (extractStoredJobWideGuards(job.reconciliation_json) ??
+          (await computeJobWideGuardsTx(client, job, chunks, options)))
+        : null;
     const exec = await runMigrationPipelineTx(pool, client, ctx, job, chunksToPlan, options, {
       dryRun: true,
       quotaCache,

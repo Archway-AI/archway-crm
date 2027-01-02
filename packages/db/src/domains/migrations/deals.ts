@@ -711,6 +711,75 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         }
       }
       const baseDeal = evaluated?.kind === 'merged' ? evaluated.merged : group[0]!;
+      const guardAssocRows =
+        compatGuard.assoc_rows && compatGuard.assoc_rows.length > 0
+          ? compatGuard.assoc_rows
+          : [
+              {
+                associated_company_ids: compatGuard.associated_company_ids ?? [],
+                company_domain: compatGuard.company_domain ?? null,
+                company_name: compatGuard.company_name ?? null,
+                associated_contact_ids: compatGuard.associated_contact_ids ?? [],
+                contact_email: compatGuard.contact_email ?? null,
+              },
+            ];
+      const mergedCompanyIds = new Set<string>([
+        ...(baseDeal.company_id ? [baseDeal.company_id] : []),
+        ...baseDeal.secondaryCompanyIds,
+      ]);
+      const mergedDryCompanyKeys = new Set<string>(
+        baseDeal.dry_company_key ? [baseDeal.dry_company_key] : [],
+      );
+      const mergedPersonIds = new Set<string>([
+        ...(baseDeal.person_id ? [baseDeal.person_id] : []),
+        ...baseDeal.secondaryPersonIds,
+      ]);
+      for (const assocRow of guardAssocRows) {
+        const rowAssocCompanyIds: string[] = [];
+        let rowAssocDryKey: string | undefined;
+        for (const cid of assocRow.associated_company_ids) {
+          const foundId = companyIdByExtId.get(cid);
+          if (foundId) {
+            if (!rowAssocCompanyIds.includes(foundId)) rowAssocCompanyIds.push(foundId);
+            continue;
+          }
+          const dryKey = dryCompanyKeyByExtId.get(cid);
+          if (dryKey && !rowAssocDryKey) rowAssocDryKey = dryKey;
+        }
+        const rowCompDom = normalizeDomain(assocRow.company_domain);
+        const rowLowerCompName =
+          typeof assocRow.company_name === 'string' ? assocRow.company_name.trim().toLowerCase() : '';
+        const rowCompanyId =
+          rowAssocCompanyIds[0] ??
+          (rowCompDom ? companyIdByDomain.get(rowCompDom) : undefined) ??
+          (rowLowerCompName ? companyIdByName.get(rowLowerCompName) : undefined) ??
+          null;
+        const rowDryCompanyKey = rowCompanyId
+          ? null
+          : rowAssocDryKey ??
+            (rowCompDom ? dryCompanyKeyByDomain.get(rowCompDom) : undefined) ??
+            (rowLowerCompName ? dryCompanyKeyByName.get(rowLowerCompName) : undefined) ??
+            null;
+        if (rowCompanyId) mergedCompanyIds.add(rowCompanyId);
+        for (const secCid of rowAssocCompanyIds.slice(1)) mergedCompanyIds.add(secCid);
+        if (rowDryCompanyKey) mergedDryCompanyKeys.add(rowDryCompanyKey);
+
+        const rowAssocPersonIds: string[] = [];
+        for (const pid of assocRow.associated_contact_ids) {
+          const foundId = personIdByExtId.get(pid);
+          if (foundId && !rowAssocPersonIds.includes(foundId)) rowAssocPersonIds.push(foundId);
+        }
+        const rowContactEmail = normalizeEmail(assocRow.contact_email);
+        const rowPersonId =
+          rowAssocPersonIds[0] ??
+          (rowContactEmail ? (personIdByEmail.get(rowContactEmail) ?? null) : null);
+        if (rowPersonId) mergedPersonIds.add(rowPersonId);
+        for (const secPid of rowAssocPersonIds.slice(1)) mergedPersonIds.add(secPid);
+      }
+      const allCompanyIds = [...mergedCompanyIds].sort();
+      const allDryCompanyKeys = [...mergedDryCompanyKeys].sort();
+      const allPersonIds = [...mergedPersonIds].sort();
+
       dedupedDeals.set(`ext:${extId}`, {
         ...baseDeal,
         title: compatGuard.title || baseDeal.title,
@@ -727,6 +796,11 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         amount_deferred_error: compatGuard.has_currency ? null : baseDeal.amount_deferred_error,
         probability_bps: compatGuard.has_probability ? compatGuard.probability_bps : baseDeal.probability_bps,
         close_date: compatGuard.has_close_date ? compatGuard.close_date : baseDeal.close_date,
+        company_id: allCompanyIds[0] ?? null,
+        dry_company_key: allCompanyIds.length > 0 ? null : (allDryCompanyKeys[0] ?? null),
+        secondaryCompanyIds: allCompanyIds.slice(1),
+        person_id: allPersonIds[0] ?? null,
+        secondaryPersonIds: allPersonIds.slice(1),
         owner_id: compatGuard.owner_id ?? baseDeal.owner_id,
         has_pipeline: compatGuard.has_pipeline || baseDeal.has_pipeline,
         has_stage: compatGuard.has_stage || baseDeal.has_stage,
@@ -735,9 +809,9 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         has_probability: compatGuard.has_probability || baseDeal.has_probability,
         has_close_date: compatGuard.has_close_date || baseDeal.has_close_date,
         custom_fields: {
-          ...mergeObj(compatGuard.custom_fields, baseDeal.custom_fields),
+          ...mergeObj(baseDeal.custom_fields, compatGuard.custom_fields),
           ...(compatGuard.custom_fields.external_refs || baseDeal.custom_fields.external_refs
-            ? { external_refs: mergeObj(compatGuard.custom_fields.external_refs, baseDeal.custom_fields.external_refs) }
+            ? { external_refs: mergeObj(baseDeal.custom_fields.external_refs, compatGuard.custom_fields.external_refs) }
             : {}),
         },
       });

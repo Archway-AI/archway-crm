@@ -191,18 +191,22 @@ describe('Wave 17A Migration contracts: P0-1 owner/role email exclusion, P1-1 Hu
     assert.equal(matrix.rows[1]?.cells[1], '  tail spaces  ');
 
     // Chunk splitting + recombining preserves quoted whitespace even when cell contains no comma
-    const chunks = splitCsvIntoChunks(csv, { maxRowsPerChunk: 1 });
-    assert.equal(chunks.length, 2);
+    // or uses Unicode whitespace like NBSP (\u00A0)
+    const rawNbspBody = '\u00A0nbsp padded note\u00A0';
+    const nbspCsv = `${csv}\nn3,"${rawNbspBody}",2026-04-02T11:00:00Z,buyer@acme.example`;
+    const chunks = splitCsvIntoChunks(nbspCsv, { maxRowsPerChunk: 1 });
+    assert.equal(chunks.length, 3);
     const recombined = combineCsvChunks(chunks, { requireMatchingHeaders: true });
 
     const parsed = parseIncumbentActivitiesCsv('hubspot', recombined.csvText);
-    assert.equal(parsed.activities.length, 2);
+    assert.equal(parsed.activities.length, 3);
     assert.equal(parsed.activities[0]?.body_text, rawQuotedBody);
     assert.equal(parsed.activities[0]?.original_body_length, rawQuotedBody.length);
     assert.equal(parsed.activities[0]?.stored_body_length, rawQuotedBody.length);
     assert.equal(parsed.activities[0]?.content_preserved, true);
     assert.equal(parsed.activities[1]?.body_text, rawNoCommaBody);
-    assert.equal(parsed.contentFidelity.unchanged_rows, 2);
+    assert.equal(parsed.activities[2]?.body_text, rawNbspBody);
+    assert.equal(parsed.contentFidelity.unchanged_rows, 3);
     assert.equal(parsed.contentFidelity.normalized_rows, 0);
     assert.equal(parsed.contentFidelity.truncated_rows, 0);
     assert.equal(parsed.contentFidelity.content_preserved, true);

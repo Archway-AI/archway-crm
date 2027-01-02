@@ -927,7 +927,7 @@ export function parseCsvRecords(
 }
 
 function encodeCsvCellRfc4180(cell: string): string {
-  if (/^[ \t]|[ \t]$|[",\r\n]/.test(cell)) {
+  if (/^\s|\s$|[",\r\n]/.test(cell)) {
     return `"${cell.replaceAll('"', '""')}"`;
   }
   return cell;

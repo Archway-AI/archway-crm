@@ -48,10 +48,10 @@
     "openapi_all_unconstrained_response_operations": 0,
     "openapi_request_body_typed_operations": 200,
     "openapi_runtime_conformance_operations_verified": 85,
-    "hosted_raw_bytes": 557620,
-    "hosted_gzip_bytes": 63146,
-    "local_raw_bytes": 557548,
-    "local_gzip_bytes": 63121
+    "hosted_raw_bytes": 557752,
+    "hosted_gzip_bytes": 63198,
+    "local_raw_bytes": 557680,
+    "local_gzip_bytes": 63172
   },
   "mcp": {
     "total_tools": 104,

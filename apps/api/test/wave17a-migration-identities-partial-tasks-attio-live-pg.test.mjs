@@ -887,7 +887,47 @@ describe(
       assert.equal(commit2.json.reconciliation.clean, false);
       assert.equal(commit2.json.reconciliation.totals_by_entity.list_entry.rejected, 1);
 
-      // P1-5: OpenAPI MigrationV2Reconciliation schema declares all runtime parity fields!
+      // Order-independent check: [Row 1: attio_ent_4 (conflicts with existing attio_ent_1), Row 2: attio_ent_1 (Stage=Expanded)]
+      // MUST reject ONLY attio_ent_4 and update existing attio_ent_1 to Stage=Expanded!
+      const attioReversedOrderCsv = [
+        'Entry ID,Record ID,Name,Email addresses,Stage',
+        'attio_ent_4,attio_rec_1,Ada Attio,ada@attio-list.example,Blocked',
+        'attio_ent_1,attio_rec_1,Ada Attio,ada@attio-list.example,Expanded',
+      ].join('\n');
+      const job3Id = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({
+            source: 'attio',
+            options: { target_list_name: 'Enterprise Outbound' },
+          }),
+        })
+      ).json.job.id;
+      await stageCsvAutoChunked(orgId, job3Id, 'list', attioReversedOrderCsv);
+      const plan3 = await apiJson(`/v1/migrations/jobs/${job3Id}/plan`, { method: 'POST', headers: hdrs, body: '{}' });
+      assert.equal(plan3.status, 200, JSON.stringify(plan3.json));
+      assert.equal(plan3.json.plan.would_update.list_entry, 1);
+      assert.equal(plan3.json.plan.estimated_counts.list_entry.rejected, 1);
+      const commit3 = await apiJson(`/v1/migrations/jobs/${job3Id}/commit`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ expected_plan_sha256: plan3.json.plan.plan_sha256 }),
+      });
+      assert.equal(commit3.status, 200, JSON.stringify(commit3.json));
+      assert.equal(commit3.json.reconciliation.totals_by_entity.list_entry.updated, 1);
+      assert.equal(commit3.json.reconciliation.totals_by_entity.list_entry.rejected, 1);
+      await withOrgRead(appPool, orgId, async (client) => {
+        const entryRow = (
+          await client.query(
+            `SELECT entry_values_json FROM public.crm_list_entries LIMIT 1`,
+          )
+        ).rows[0];
+        assert.equal(entryRow?.entry_values_json?.stage, 'Expanded');
+        assert.equal(entryRow?.entry_values_json?.source_entry_id, 'attio_ent_1');
+      });
+
+      // P1-5: OpenAPI MigrationV2Reconciliation & MigrationConflictItem schemas declare all runtime parity fields & enums!
       const spec = buildCrmOpenApiSpec();
       const recSchema = spec.components?.schemas?.MigrationV2Reconciliation;
       assert.ok(recSchema?.properties, 'Expected MigrationV2Reconciliation OpenAPI schema');
@@ -904,6 +944,25 @@ describe(
           `OpenAPI MigrationV2Reconciliation missing field "${field}"`,
         );
       }
+      const conflictSchema = spec.components?.schemas?.MigrationConflictItem;
+      assert.ok(conflictSchema?.properties?.object?.enum, 'Expected MigrationConflictItem object enum');
+      for (const objVal of ['company', 'person', 'deal', 'activity', 'task', 'list_entry']) {
+        assert.ok(
+          conflictSchema.properties.object.enum.includes(objVal),
+          `OpenAPI MigrationConflictItem.object enum missing "${objVal}"`,
+        );
+      }
+      for (const reasonVal of [
+        'repeated_list_membership_unsupported',
+        'invalid_timestamp',
+        'content_exceeds_limit',
+        'dedupe_conflict',
+      ]) {
+        assert.ok(
+          conflictSchema.properties.reason.enum.includes(reasonVal),
+          `OpenAPI MigrationConflictItem.reason enum missing "${reasonVal}"`,
+        );
+      }
       const itemSchema = spec.components?.schemas?.MigrationV2JobItem;
       assert.ok(itemSchema?.properties?.identity_source_columns, 'OpenAPI MigrationV2JobItem missing identity_source_columns');
       assert.ok(itemSchema?.properties?.source_column, 'OpenAPI MigrationV2JobItem missing source_column');
@@ -911,6 +970,224 @@ describe(
       assert.ok(fidSchema?.properties?.unchanged_rows, 'OpenAPI MigrationV2ContentFidelitySummary missing unchanged_rows');
       assert.ok(fidSchema?.properties?.normalized_rows, 'OpenAPI MigrationV2ContentFidelitySummary missing normalized_rows');
       assert.ok(fidSchema?.properties?.truncated_rows, 'OpenAPI MigrationV2ContentFidelitySummary missing truncated_rows');
+    });
+
+    it('P0-2 regression: staging an updated chunk in partial state invalidates stale job_wide_guards, recomputes plan_sha256 cleanly (0 PLAN_HASH_MISMATCH), and enforces new cross-chunk guards', async () => {
+      const orgId = `org_w17a_p02_restage_${suffix}`;
+      await ensurePipeline(orgId);
+      const hdrs = headersForOrg(orgId);
+
+      const companyCsv = [
+        'Record ID,Company name,Company Domain Name',
+        'co_rs_1,Restage Corp,restage.example',
+      ].join('\n');
+      const personHeader = 'Record ID,First Name,Last Name,Email,Unsubscribed from all email,Associated Company IDs';
+      const personChunk0 = `${personHeader}\npe_rs_1,Clara,Restage,clara@restage.example,false,co_rs_1`;
+      const personChunk1Initial = `${personHeader}\npe_rs_2,Dan,Restage,dan@restage.example,false,co_rs_1`;
+      // Updated person chunk 1 withdraws Clara (contradicting already-committed chunk 0!)
+      const personChunk1Updated = `${personHeader}\npe_rs_1,Clara,Restage,clara@restage.example,true,co_rs_1`;
+
+      const dealHeader = 'Record ID,Deal Name,Amount,Currency,Deal Stage,Associated Company IDs';
+      const dealChunk0 = `${dealHeader}\ndl_rs_1,Platform Renewal,100,USD,qualification,co_rs_1`;
+      const dealChunk1Initial = `${dealHeader}\ndl_rs_2,Expansion Addon,250,USD,proposal,co_rs_1`;
+      // Updated deal chunk 1 introduces contradictory Amount=200 for dl_rs_1
+      const dealChunk1Updated = `${dealHeader}\ndl_rs_1,Platform Renewal,200,USD,qualification,co_rs_1`;
+
+      const jobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ source: 'hubspot', options: { dedupe_strategy: 'update' } }),
+        })
+      ).json.job.id;
+
+      await stageChunk(orgId, jobId, 'company', 0, companyCsv, 0, 1, 1, 1);
+      await stageChunk(orgId, jobId, 'person', 0, personChunk0, 0, 1, 2, 2);
+      await stageChunk(orgId, jobId, 'person', 1, personChunk1Initial, 1, 1, 2, 2);
+      await stageChunk(orgId, jobId, 'deal', 0, dealChunk0, 0, 1, 2, 2);
+      await stageChunk(orgId, jobId, 'deal', 1, dealChunk1Initial, 1, 1, 2, 2);
+
+      const initPlan = await apiJson(`/v1/migrations/jobs/${jobId}/plan`, { method: 'POST', headers: hdrs, body: '{}' });
+      assert.equal(initPlan.status, 200);
+
+      // Commit company[0] + person[0] (2 chunks) -> job is now 'partial' with persisted job_wide_guards
+      const part1 = await apiJson(`/v1/migrations/jobs/${jobId}/commit`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ expected_plan_sha256: initPlan.json.plan.plan_sha256, chunk_limit: 2 }),
+      });
+      assert.equal(part1.status, 200, JSON.stringify(part1.json));
+      assert.equal(part1.json.job.status, 'partial');
+
+      // Re-stage person[1] (withdrawing Clara) and deal[1] (conflicting dl_rs_1) while in 'partial' state!
+      await stageChunk(orgId, jobId, 'person', 1, personChunk1Updated, 1, 1, 2, 2);
+      await stageChunk(orgId, jobId, 'deal', 1, dealChunk1Updated, 1, 1, 2, 2);
+
+      // Re-plan in 'partial' state MUST recompute job_wide_guards cleanly
+      const midPlan = await apiJson(`/v1/migrations/jobs/${jobId}/plan`, { method: 'POST', headers: hdrs, body: '{}' });
+      assert.equal(midPlan.status, 200, JSON.stringify(midPlan.json));
+      assert.equal(midPlan.json.plan.would_create.deal, 0, 'Contradictory dl_rs_1 across deal chunks 0 & 1 MUST NOT plan to create');
+      assert.equal(midPlan.json.plan.estimated_counts.deal.rejected, 2);
+      assert.ok(midPlan.json.plan.suppressed_emails.includes('clara@restage.example'));
+
+      // Commit next chunk (person[1]) with expected_plan_sha256 -> MUST NOT fail with 409 PLAN_HASH_MISMATCH!
+      const part2 = await apiJson(`/v1/migrations/jobs/${jobId}/commit`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ expected_plan_sha256: midPlan.json.plan.plan_sha256, chunk_limit: 1 }),
+      });
+      assert.equal(part2.status, 200, `Expected 200 (0 PLAN_HASH_MISMATCH), got ${part2.status}: ${JSON.stringify(part2.json)}`);
+      assert.equal(part2.json.job.status, 'partial');
+
+      // Commit remaining deal chunks one by one via plan-then-commit
+      const dealPlan = await apiJson(`/v1/migrations/jobs/${jobId}/plan`, { method: 'POST', headers: hdrs, body: '{}' });
+      assert.equal(dealPlan.status, 200);
+      const part3 = await apiJson(`/v1/migrations/jobs/${jobId}/commit`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ expected_plan_sha256: dealPlan.json.plan.plan_sha256, chunk_limit: 1 }),
+      });
+      assert.equal(part3.status, 200, JSON.stringify(part3.json));
+      const part4 = await apiJson(`/v1/migrations/jobs/${jobId}/commit`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ chunk_limit: 1 }),
+      });
+      assert.equal(part4.status, 200, JSON.stringify(part4.json));
+      assert.equal(part4.json.remaining_chunks, 0);
+
+      await withOrgRead(appPool, orgId, async (client) => {
+        const clara = (
+          await client.query(`SELECT consent_state FROM public.crm_people WHERE primary_email_norm = 'clara@restage.example'`)
+        ).rows[0];
+        assert.equal(clara?.consent_state, 'withdrawn', 'Late-staged person[1] withdrawal MUST flip committed Clara to withdrawn');
+        const sup = (
+          await client.query(`SELECT email_norm FROM public.crm_email_suppressions WHERE email_norm = 'clara@restage.example'`)
+        ).rows;
+        assert.equal(sup.length, 1, 'Late-staged person[1] withdrawal MUST record suppression');
+        const deals = (await client.query(`SELECT id FROM public.crm_deals WHERE archived_at IS NULL`)).rows;
+        assert.equal(deals.length, 0, 'Contradictory deal dl_rs_1 MUST be rejected across both chunks');
+      });
+    });
+
+    it('P0-2 regression: full commit vs chunk_limit=1 produce IDENTICAL last-non-null title, non-owner company/contact associations, and active-chunk-scoped intermediate suppressions', async () => {
+      const companyCsv = [
+        'Record ID,Company name,Company Domain Name',
+        'co_m_1,Acme Corp,acme.example',
+      ].join('\n');
+      // Chunk 0 has Jane with Title=Manager and NO company; Chunk 1 updates Jane to Title=VP Sales + company_domain=acme.example
+      // AND introduces unrelated withdrawn contact Dave (dave@acme.example) ONLY in chunk 1!
+      const personHeader = 'Record ID,First Name,Last Name,Email,Job Title,company_domain,Unsubscribed from all email';
+      const personChunk0 = `${personHeader}\npe_m_1,Jane,Doe,jane@personal.example,Manager,,false`;
+      const personChunk1 = [
+        personHeader,
+        'pe_m_1,Jane,Doe,jane@personal.example,VP Sales,acme.example,false',
+        'pe_m_2,Dave,Optout,dave@acme.example,Director,acme.example,true',
+      ].join('\n');
+      // Deal chunk 0 has Amount=500 and NO company/contact; Deal chunk 1 supplies Currency=USD + company_domain + contact_email!
+      const dealHeader = 'Record ID,Deal Name,Amount,Currency,Deal Stage,company_domain,contact_email';
+      const dealChunk0 = `${dealHeader}\ndl_m_1,Acme Enterprise,500,,proposal,,`;
+      const dealChunk1 = `${dealHeader}\ndl_m_1,Acme Enterprise,,USD,proposal,acme.example,jane@personal.example`;
+
+      const runScenario = async (orgId, mode) => {
+        await ensurePipeline(orgId);
+        const hdrs = headersForOrg(orgId);
+        const jobId = (
+          await apiJson('/v1/migrations/jobs', {
+            method: 'POST',
+            headers: hdrs,
+            body: JSON.stringify({ source: 'hubspot', options: { dedupe_strategy: 'update' } }),
+          })
+        ).json.job.id;
+
+        await stageChunk(orgId, jobId, 'company', 0, companyCsv, 0, 1, 1, 1);
+        await stageChunk(orgId, jobId, 'person', 0, personChunk0, 0, 1, 2, 3);
+        await stageChunk(orgId, jobId, 'person', 1, personChunk1, 1, 2, 2, 3);
+        await stageChunk(orgId, jobId, 'deal', 0, dealChunk0, 0, 1, 2, 2);
+        await stageChunk(orgId, jobId, 'deal', 1, dealChunk1, 1, 1, 2, 2);
+
+        const planRes = await apiJson(`/v1/migrations/jobs/${jobId}/plan`, { method: 'POST', headers: hdrs, body: '{}' });
+        assert.equal(planRes.status, 200, JSON.stringify(planRes.json));
+
+        let finalCommit = null;
+        if (mode === 'full') {
+          const res = await apiJson(`/v1/migrations/jobs/${jobId}/commit`, {
+            method: 'POST',
+            headers: hdrs,
+            body: JSON.stringify({ expected_plan_sha256: planRes.json.plan.plan_sha256 }),
+          });
+          assert.equal(res.status, 200, JSON.stringify(res.json));
+          finalCommit = res.json;
+        } else {
+          for (let step = 1; step <= 5; step += 1) {
+            const res = await apiJson(`/v1/migrations/jobs/${jobId}/commit`, {
+              method: 'POST',
+              headers: hdrs,
+              body: JSON.stringify(
+                step === 1
+                  ? { chunk_limit: 1, expected_plan_sha256: planRes.json.plan.plan_sha256 }
+                  : { chunk_limit: 1 },
+              ),
+            });
+            assert.equal(res.status, 200, `Step ${step} failed: ${JSON.stringify(res.json)}`);
+            if (step === 1) {
+              // Company chunk 0 only -> MUST NOT report future person chunk 1's dave@acme.example
+              assert.deepEqual(res.json.reconciliation.withdrawn_addresses.suppressed_emails, []);
+            }
+            if (step === 2) {
+              // Person chunk 0 only (Jane, not Dave) -> MUST NOT report future chunk 1's dave@acme.example yet!
+              assert.equal(
+                res.json.reconciliation.withdrawn_addresses.suppressed_emails.includes('dave@acme.example'),
+                false,
+                'Intermediate chunk 0 reconciliation MUST NOT leak future chunk 1 withdrawn email dave@acme.example',
+              );
+            }
+            if (step === 3) {
+              // Person chunk 1 committed -> NOW dave@acme.example MUST be reported!
+              assert.deepEqual(res.json.reconciliation.withdrawn_addresses.suppressed_emails, ['dave@acme.example']);
+            }
+            finalCommit = res.json;
+          }
+        }
+        assert.equal(finalCommit.remaining_chunks, 0);
+
+        return withOrgRead(appPool, orgId, async (client) => {
+          const jane = (
+            await client.query(
+              `SELECT p.title, p.primary_email_norm, c.domain_norm AS company_domain
+               FROM public.crm_people p
+               LEFT JOIN public.crm_companies c ON c.id = p.company_id
+               WHERE p.primary_email_norm = 'jane@personal.example'`,
+            )
+          ).rows[0];
+          const deal = (
+            await client.query(
+              `SELECT d.title, d.amount_cents::int AS amount_cents, d.currency,
+                      c.domain_norm AS company_domain, p.primary_email_norm AS contact_email
+               FROM public.crm_deals d
+               LEFT JOIN public.crm_companies c ON c.id = d.company_id
+               LEFT JOIN public.crm_people p ON p.id = d.primary_person_id
+               WHERE d.custom_fields->'external_refs'->>'hubspot_id' = 'dl_m_1'`,
+            )
+          ).rows[0];
+          return {
+            jane,
+            deal,
+            suppressedEmails: finalCommit.reconciliation.withdrawn_addresses.suppressed_emails,
+          };
+        });
+      };
+
+      const fullState = await runScenario(`org_w17a_m_full_${suffix}`, 'full');
+      const stepState = await runScenario(`org_w17a_m_step_${suffix}`, 'step');
+
+      assert.equal(fullState.jane?.title, 'VP Sales');
+      assert.equal(fullState.jane?.company_domain, 'acme.example');
+      assert.equal(fullState.deal?.amount_cents, 50000);
+      assert.equal(fullState.deal?.currency, 'USD');
+      assert.equal(fullState.deal?.company_domain, 'acme.example');
+      assert.equal(fullState.deal?.contact_email, 'jane@personal.example');
+      assert.deepEqual(stepState, fullState, 'chunk_limit=1 MUST match full commit identically for title, associations, and suppressions');
     });
   },
 );

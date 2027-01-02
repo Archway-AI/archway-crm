@@ -322,6 +322,14 @@ export interface ExistingDealRow {
   updated_at?: string | null;
 }
 
+export interface CrossChunkDealAssocRow {
+  associated_company_ids: string[];
+  company_domain: string | null;
+  company_name: string | null;
+  associated_contact_ids: string[];
+  contact_email: string | null;
+}
+
 export interface CrossChunkCompatibleDealGuard {
   ownerChunkIndex: number;
   title: string;
@@ -338,6 +346,12 @@ export interface CrossChunkCompatibleDealGuard {
   probability_bps: number | null;
   close_date: string | null;
   owner_id: string | null;
+  company_domain?: string | null;
+  company_name?: string | null;
+  associated_company_ids?: string[];
+  contact_email?: string | null;
+  associated_contact_ids?: string[];
+  assoc_rows?: CrossChunkDealAssocRow[];
   has_pipeline: boolean;
   has_stage: boolean;
   has_amount: boolean;
@@ -345,6 +359,13 @@ export interface CrossChunkCompatibleDealGuard {
   has_probability: boolean;
   has_close_date: boolean;
   custom_fields: Record<string, unknown>;
+}
+
+export interface CrossChunkPersonCompanyAssocRow {
+  associated_company_ids: string[];
+  company_domain: string | null;
+  company_name: string | null;
+  primary_email_norm: string | null;
 }
 
 export interface CrossChunkCompatiblePersonGuard {
@@ -357,6 +378,11 @@ export interface CrossChunkCompatiblePersonGuard {
   phones_json: string[];
   title: string | null;
   owner_id: string | null;
+  owner_ref?: string | null;
+  company_domain?: string | null;
+  company_name?: string | null;
+  associated_company_ids?: string[];
+  company_assoc_rows?: CrossChunkPersonCompanyAssocRow[];
   consent_state: MigrationConsentState | null;
   custom_fields: Record<string, unknown>;
 }

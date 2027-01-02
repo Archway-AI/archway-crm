@@ -1345,6 +1345,44 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
       if (!companyIdByName.has(lower)) missingCompanyNames.add(lower);
     }
   }
+  const jobWideGuards = txCtx.jobWideGuards ?? null;
+  if (jobWideGuards) {
+    const collectCompanyRef = (ref: {
+      associated_company_ids?: readonly string[];
+      company_domain?: string | null;
+      company_name?: string | null;
+      primary_email_norm?: string | null;
+    }) => {
+      for (const cid of ref.associated_company_ids ?? []) {
+        if (cid && !companyIdByExtId.has(cid)) missingCompanyExtIds.add(cid);
+      }
+      const dom = normalizeDomain(ref.company_domain);
+      if (dom && !companyIdByDomain.has(dom)) missingCompanyDomains.add(dom);
+      const email = normalizeEmail(ref.primary_email_norm);
+      const emailDom = email ? normalizeDomain(email.split('@')[1]) : null;
+      if (emailDom && !companyIdByDomain.has(emailDom)) missingCompanyDomains.add(emailDom);
+      if (typeof ref.company_name === 'string' && ref.company_name.trim()) {
+        const lower = ref.company_name.trim().toLowerCase();
+        if (!companyIdByName.has(lower)) missingCompanyNames.add(lower);
+      }
+    };
+    if (bundle.people.length > 0) {
+      for (const guard of Object.values(jobWideGuards.crossChunkPersonKeys)) {
+        collectCompanyRef(guard);
+        for (const row of guard.company_assoc_rows ?? []) {
+          collectCompanyRef(row);
+        }
+      }
+    }
+    if (bundle.deals.length > 0) {
+      for (const guard of Object.values(jobWideGuards.crossChunkCompatibleDeals)) {
+        collectCompanyRef(guard);
+        for (const row of guard.assoc_rows ?? []) {
+          collectCompanyRef(row);
+        }
+      }
+    }
+  }
   if (missingCompanyDomains.size > 0 || missingCompanyNames.size > 0 || missingCompanyExtIds.size > 0) {
     const existingCos = await client.query<{
       id: string;
