@@ -91,6 +91,38 @@ export function pushJobItem(
   return recorded;
 }
 
+export function truncateMigrationText(raw: string, maxLen: number): string {
+  if (raw.length <= maxLen) return raw;
+  if (maxLen <= 3) return raw.slice(0, maxLen);
+  return `${raw.slice(0, maxLen - 3)}...`;
+}
+
+export function normalizeOrphanedAssociation(
+  orphan: MigrationV2OrphanedAssociation,
+): MigrationV2OrphanedAssociation {
+  const rowNum =
+    typeof orphan.source_row_number === 'number' &&
+    Number.isInteger(orphan.source_row_number) &&
+    orphan.source_row_number >= 1
+      ? orphan.source_row_number
+      : null;
+  const sourceExternalId =
+    typeof orphan.source_external_id === 'string'
+      ? truncateMigrationText(orphan.source_external_id, 256)
+      : (orphan.source_external_id ?? null);
+  const targetRefRaw = typeof orphan.target_ref === 'string' ? orphan.target_ref.trim() : '';
+  const targetRef = truncateMigrationText(targetRefRaw || '(missing ref)', 256);
+  const reasonRaw = typeof orphan.reason === 'string' ? orphan.reason.trim() : '';
+  const reason = truncateMigrationText(reasonRaw || 'Orphaned association', 500);
+  return {
+    ...orphan,
+    source_row_number: rowNum,
+    source_external_id: sourceExternalId,
+    target_ref: targetRef,
+    reason,
+  };
+}
+
 export function pushOrphanedAssociation(
   txCtx: MigrationTxContext,
   orphan: MigrationV2OrphanedAssociation,
@@ -102,10 +134,12 @@ export function pushOrphanedAssociation(
     const resolved = txCtx.resolveRowOrigin(originEntity, sourceRowNumber);
     if (resolved.sourceRowNumber !== null) sourceRowNumber = resolved.sourceRowNumber;
   }
-  txCtx.orphanedAssociations.push({
-    ...orphan,
-    source_row_number: sourceRowNumber,
-  });
+  txCtx.orphanedAssociations.push(
+    normalizeOrphanedAssociation({
+      ...orphan,
+      source_row_number: sourceRowNumber,
+    }),
+  );
 }
 
 function stableJsonEqual(a: unknown, b: unknown): boolean {

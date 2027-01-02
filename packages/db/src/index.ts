@@ -41,7 +41,9 @@ export {
 } from './domains/migrations/activities-tasks.js';
 export {
   assertMigrationTransition,
+  isLockedMigrationStatus,
   isMigrationRollbackEligible,
+  isTerminalMigrationStatus,
   resolvePostPlanStatus,
   resolvePostStageStatus,
 } from './domains/migrations/state-machine.js';

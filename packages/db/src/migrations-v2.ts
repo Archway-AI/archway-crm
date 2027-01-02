@@ -49,20 +49,31 @@ import { migrateActivitiesAndTasksTx } from './domains/migrations/activities-tas
 import { migrateAssociationsAndAuditTx } from './domains/migrations/associations.js';
 import { migrateCompaniesTx } from './domains/migrations/companies.js';
 import { migrateDealsTx } from './domains/migrations/deals.js';
-import { pushJobItem, pushOrphanedAssociation, pushPlanDisposition, recordStageDistribution } from './domains/migrations/helpers.js';
+import {
+  normalizeOrphanedAssociation,
+  pushJobItem,
+  pushOrphanedAssociation,
+  pushPlanDisposition,
+  recordStageDistribution,
+  truncateMigrationText,
+} from './domains/migrations/helpers.js';
 import { migratePeopleTx } from './domains/migrations/people.js';
 import {
+  attachSourceIdentitySnapshotsToJobItems,
+  extractSourceIdentitySnapshotsFromBeforeJson,
   revertSourceIdentitiesOnRollbackTx,
   upsertSourceIdentitiesTx,
+  type RevertSourceIdentityTarget,
   type SourceIdentityEntry,
   type SourceIdentityObjectType,
+  type SourceIdentitySnapshotEntry,
 } from './domains/migrations/source-identities.js';
 import {
   assertFrozenManifestEntryUnchanged,
   assertFrozenMigrationOptionsUnchanged,
   assertMigrationTransition,
+  isLockedMigrationStatus,
   isMigrationRollbackEligible,
-  isTerminalMigrationStatus,
   resolvePostPlanStatus,
   resolvePostStageStatus,
 } from './domains/migrations/state-machine.js';
@@ -513,7 +524,7 @@ function normalizeJobRow(row: Record<string, unknown>): MigrationV2Job {
         ? (row.reconciliation_json as Record<string, unknown>)
         : {},
     orphaned_associations_json: Array.isArray(row.orphaned_associations_json)
-      ? (row.orphaned_associations_json as MigrationV2OrphanedAssociation[])
+      ? (row.orphaned_associations_json as MigrationV2OrphanedAssociation[]).map(normalizeOrphanedAssociation)
       : [],
     created_by: String(row.created_by),
     committed_at: toNullableIso(row.committed_at),
@@ -2297,7 +2308,7 @@ export async function stageMigrationChunk(
       throw new CrmDomainError(404, 'MIGRATION_JOB_NOT_FOUND', `Migration job '${jobId}' not found`);
     }
     const status = String(jobRow.status) as MigrationV2JobStatus;
-    if (isTerminalMigrationStatus(status)) {
+    if (isLockedMigrationStatus(status)) {
       throw new CrmDomainError(
         409,
         'MIGRATION_JOB_LOCKED',
@@ -2408,7 +2419,17 @@ export async function stageMigrationChunk(
        ORDER BY entity_type ASC, chunk_index ASC`,
       [jobId],
     );
-    const fileHashes = buildFileHashesSummary(allChunksRes.rows);
+    const existingFileHashes =
+      jobRow.file_hashes_json && typeof jobRow.file_hashes_json === 'object' && !Array.isArray(jobRow.file_hashes_json)
+        ? (jobRow.file_hashes_json as Record<string, unknown>)
+        : {};
+    const fileHashes = {
+      ...buildFileHashesSummary(allChunksRes.rows),
+      ...(typeof existingFileHashes.staged_payloads_purged_at === 'string' &&
+      allChunksRes.rows.some((c) => Boolean(c.payload_purged_at))
+        ? { staged_payloads_purged_at: existingFileHashes.staged_payloads_purged_at }
+        : {}),
+    };
 
     if (input.totalChunks !== undefined || input.expectedRows !== undefined) {
       existingManifest[input.entityType] = {
@@ -2456,6 +2477,14 @@ export async function planMigrationJob(
       throw new CrmDomainError(404, 'MIGRATION_JOB_NOT_FOUND', `Migration job '${jobId}' not found`);
     }
     const job = normalizeJobRow(jobRow);
+    if (isLockedMigrationStatus(job.status)) {
+      throw new CrmDomainError(
+        409,
+        'MIGRATION_JOB_LOCKED',
+        `Cannot plan migration job '${jobId}' with status '${job.status}'`,
+        { job_id: jobId, status: job.status },
+      );
+    }
     const storedOptions = mergeMigrationOptions(job.options_json);
     const options = mergeMigrationOptions(job.options_json, override);
 
@@ -2545,7 +2574,25 @@ export async function planMigrationJob(
     const storedFileHashes = {
       ...fileHashes,
       last_plan_sha256: planSha,
+      ...(typeof job.file_hashes_json?.staged_payloads_purged_at === 'string'
+        ? { staged_payloads_purged_at: job.file_hashes_json.staged_payloads_purged_at }
+        : {}),
     };
+
+    const committedOrphansRaw =
+      alreadyCommittedChunks.length > 0 &&
+      job.reconciliation_json &&
+      typeof job.reconciliation_json === 'object' &&
+      Array.isArray((job.reconciliation_json as Record<string, unknown>).orphaned_associations)
+        ? ((job.reconciliation_json as Record<string, unknown>)
+            .orphaned_associations as MigrationV2OrphanedAssociation[])
+        : alreadyCommittedChunks.length > 0
+          ? job.orphaned_associations_json
+          : [];
+    const persistedOrphans = [
+      ...committedOrphansRaw.map(normalizeOrphanedAssociation),
+      ...exec.orphanedAssociations,
+    ];
 
     const nextStatus = resolvePostPlanStatus(job.status, hasCommittedWork);
     assertMigrationTransition(jobId, job.status, nextStatus, { hasCommittedWork });
@@ -2558,7 +2605,7 @@ export async function planMigrationJob(
            status = $5,
            updated_at = now()
        WHERE id = $1::uuid`,
-      [jobId, JSON.stringify(options), JSON.stringify(storedFileHashes), JSON.stringify(exec.orphanedAssociations), nextStatus],
+      [jobId, JSON.stringify(options), JSON.stringify(storedFileHashes), JSON.stringify(persistedOrphans), nextStatus],
     );
 
     const planTotals = buildTotalsByEntityFromCounts(
@@ -2762,8 +2809,41 @@ export async function commitMigrationJob(
       );
     }
 
-    // Persist ALL touched items in ONE batched unnest(...) INSERT (0 DB loops!)
+    // Persist durable source-identity mappings FIRST so snapshotted prior mappings attach to
+    // exec.jobItems before inserting ALL touched items in ONE batched unnest(...) INSERT (0 DB loops!)
     if (exec.jobItems.length > 0) {
+      const identityLinks: Array<{ entry: SourceIdentityEntry; item: MigrationJobItemRecordInput }> = [];
+      for (const item of exec.jobItems) {
+        if (item.action !== 'created' && item.action !== 'updated') continue;
+        if (!item.recordId || !item.sourceExternalId?.trim()) continue;
+        if (
+          item.entityType === 'company' ||
+          item.entityType === 'person' ||
+          item.entityType === 'deal' ||
+          item.entityType === 'list'
+        ) {
+          identityLinks.push({
+            entry: {
+              sourceProvider: job.source,
+              sourceObjectType: item.entityType,
+              sourceRecordId: item.sourceExternalId.trim(),
+              targetEntityType: item.entityType,
+              targetRecordId: item.recordId,
+              lastJobId: jobId,
+            },
+            item,
+          });
+        }
+      }
+      if (identityLinks.length > 0) {
+        const upsertResult = await upsertSourceIdentitiesTx(
+          client,
+          ctx.orgId,
+          identityLinks.map((x) => x.entry),
+        );
+        attachSourceIdentitySnapshotsToJobItems(identityLinks, upsertResult.changes);
+      }
+
       await client.query(
         `INSERT INTO public.crm_migration_job_items
            (org_id, job_id, entity_type, action, record_id, chunk_index, source_row_number, source_external_id, reason_code, error_message, before_snapshot_json, record_updated_at_after)
@@ -2786,31 +2866,6 @@ export async function commitMigrationJob(
           exec.jobItems.map((i) => i.recordUpdatedAtAfter),
         ],
       );
-
-      // Persist durable source-identity mappings for created/updated keyed entities in ONE batched upsert
-      const identityEntries: SourceIdentityEntry[] = [];
-      for (const item of exec.jobItems) {
-        if (item.action !== 'created' && item.action !== 'updated') continue;
-        if (!item.recordId || !item.sourceExternalId?.trim()) continue;
-        if (
-          item.entityType === 'company' ||
-          item.entityType === 'person' ||
-          item.entityType === 'deal' ||
-          item.entityType === 'list'
-        ) {
-          identityEntries.push({
-            sourceProvider: job.source,
-            sourceObjectType: item.entityType,
-            sourceRecordId: item.sourceExternalId.trim(),
-            targetEntityType: item.entityType,
-            targetRecordId: item.recordId,
-            lastJobId: jobId,
-          });
-        }
-      }
-      if (identityEntries.length > 0) {
-        await upsertSourceIdentitiesTx(client, ctx.orgId, identityEntries);
-      }
     }
 
     // Mark ONLY the committed batch of chunks as 'committed'
@@ -2930,10 +2985,15 @@ export async function commitMigrationJob(
       ...reconciliation,
       inline_list_entries_created: cumulativeInlineListEntries,
     };
-    const storedFileHashes =
-      typeof job.file_hashes_json?.last_plan_sha256 === 'string'
-        ? { ...fileHashes, last_plan_sha256: job.file_hashes_json.last_plan_sha256 }
-        : fileHashes;
+    const storedFileHashes = {
+      ...fileHashes,
+      ...(typeof job.file_hashes_json?.last_plan_sha256 === 'string'
+        ? { last_plan_sha256: job.file_hashes_json.last_plan_sha256 }
+        : {}),
+      ...(typeof job.file_hashes_json?.staged_payloads_purged_at === 'string'
+        ? { staged_payloads_purged_at: job.file_hashes_json.staged_payloads_purged_at }
+        : {}),
+    };
 
     const updatedRes = await client.query<Record<string, unknown>>(
       `UPDATE public.crm_migration_jobs
@@ -3243,6 +3303,139 @@ interface JobItemRow {
   record_updated_at_after: string | null;
 }
 
+interface RecordRollbackGroup {
+  key: string;
+  entityType: MigrationV2ItemEntityType;
+  recordId: string;
+  wasCreated: boolean;
+  representativeItemId: string;
+  allItemIds: string[];
+  earliestBeforeSnapshot: Record<string, unknown> | null;
+  latestExpectedUpdatedAt: string | null;
+  latestPostImportEmailIdentities: unknown[] | null;
+  trackedSourceIdentitySnapshots: SourceIdentitySnapshotEntry[] | null;
+}
+
+const PG_TS_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}(?::?\d{2})?)$/i;
+
+function parsePgTimestampToEpochMicros(raw: string): bigint | null {
+  const m = PG_TS_RE.exec(raw.trim());
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  const fracStr = (m[7] ?? '').slice(0, 6).padEnd(6, '0');
+  const tz = m[8]!;
+  let offsetSeconds = 0;
+  if (tz.toUpperCase() !== 'Z') {
+    const sign = tz.startsWith('-') ? -1 : 1;
+    const digits = tz.slice(1).replace(':', '');
+    const tzH = Number(digits.slice(0, 2));
+    const tzM = digits.length >= 4 ? Number(digits.slice(2, 4)) : 0;
+    offsetSeconds = sign * (tzH * 3600 + tzM * 60);
+  }
+  const baseMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  if (!Number.isFinite(baseMs)) return null;
+  return BigInt(baseMs) * 1000n - BigInt(offsetSeconds) * 1_000_000n + BigInt(fracStr);
+}
+
+function comparePgTimestampsMicros(a: string, b: string): number {
+  const am = parsePgTimestampToEpochMicros(a);
+  const bm = parsePgTimestampToEpochMicros(b);
+  if (am !== null && bm !== null) {
+    return am < bm ? -1 : am > bm ? 1 : 0;
+  }
+  const ad = new Date(a).getTime();
+  const bd = new Date(b).getTime();
+  if (Number.isFinite(ad) && Number.isFinite(bd)) {
+    return ad < bd ? -1 : ad > bd ? 1 : 0;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function formatEmailConflictList(
+  emails: readonly string[],
+  maxBudgetChars: number,
+  maxItems = 5,
+): string {
+  if (emails.length === 0) return '';
+  const shown: string[] = [];
+  let used = 0;
+  for (let i = 0; i < emails.length && shown.length < maxItems; i += 1) {
+    const em = emails[i]!;
+    const sep = shown.length > 0 ? 2 : 0;
+    const remainingAfter = emails.length - (shown.length + 1);
+    const suffixReserve = remainingAfter > 0 ? ` (+${remainingAfter} more)`.length : 0;
+    if (shown.length > 0 && used + sep + em.length + suffixReserve > maxBudgetChars) {
+      break;
+    }
+    if (shown.length === 0 && em.length + suffixReserve > maxBudgetChars) {
+      const avail = Math.max(12, maxBudgetChars - suffixReserve);
+      shown.push(truncateMigrationText(em, avail));
+      used += shown[0]!.length;
+      break;
+    }
+    shown.push(em);
+    used += sep + em.length;
+  }
+  const omitted = emails.length - shown.length;
+  return omitted > 0 ? `${shown.join(', ')} (+${omitted} more)` : shown.join(', ');
+}
+
+function buildRecordRollbackGroups(chronologicalItems: readonly JobItemRow[]): RecordRollbackGroup[] {
+  const byKey = new Map<string, RecordRollbackGroup>();
+  for (const item of chronologicalItems) {
+    const key = `${item.entity_type}:${item.record_id}`;
+    const postEmails = Array.isArray(item.before_snapshot_json?.__post_import_email_identities)
+      ? (item.before_snapshot_json.__post_import_email_identities as unknown[])
+      : null;
+    const idSnaps = extractSourceIdentitySnapshotsFromBeforeJson(item.before_snapshot_json);
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, {
+        key,
+        entityType: item.entity_type,
+        recordId: item.record_id,
+        wasCreated: item.action === 'created',
+        representativeItemId: item.id,
+        allItemIds: [item.id],
+        earliestBeforeSnapshot:
+          item.action === 'updated' && item.before_snapshot_json ? item.before_snapshot_json : null,
+        latestExpectedUpdatedAt: item.record_updated_at_after,
+        latestPostImportEmailIdentities: postEmails,
+        trackedSourceIdentitySnapshots: idSnaps !== null ? [...idSnaps] : null,
+      });
+    } else {
+      existing.allItemIds.push(item.id);
+      existing.representativeItemId = item.id;
+      if (item.action === 'created') existing.wasCreated = true;
+      if (!existing.earliestBeforeSnapshot && item.action === 'updated' && item.before_snapshot_json) {
+        existing.earliestBeforeSnapshot = item.before_snapshot_json;
+      }
+      if (
+        item.record_updated_at_after &&
+        (!existing.latestExpectedUpdatedAt ||
+          comparePgTimestampsMicros(item.record_updated_at_after, existing.latestExpectedUpdatedAt) > 0)
+      ) {
+        existing.latestExpectedUpdatedAt = item.record_updated_at_after;
+      }
+      if (postEmails !== null) {
+        existing.latestPostImportEmailIdentities = postEmails;
+      }
+      if (idSnaps !== null) {
+        existing.trackedSourceIdentitySnapshots = existing.trackedSourceIdentitySnapshots
+          ? [...existing.trackedSourceIdentitySnapshots, ...idSnaps]
+          : [...idSnaps];
+      }
+    }
+  }
+  return [...byKey.values()];
+}
+
 async function detectModifiedRecordsTx(
   client: PoolClient,
   tableName: 'crm_companies' | 'crm_people' | 'crm_deals' | 'crm_tasks' | 'crm_lists' | 'crm_list_entries' | 'crm_field_definitions' | 'crm_custom_records',
@@ -3267,7 +3460,10 @@ async function detectModifiedRecordsTx(
         item_id: item.itemId,
         entity_type: item.entityType,
         record_id: item.recordId,
-        reason: `Modified after import (current updated_at ${currentTs} > post-import ${item.expectedUpdatedAt})`,
+        reason: truncateMigrationText(
+          `Modified after import (current updated_at ${currentTs} > post-import ${item.expectedUpdatedAt})`,
+          500,
+        ),
       });
     }
   }
@@ -3432,14 +3628,14 @@ function extractPriorEmailIdentitiesFromSnapshot(
 /**
  * Detects intervening manual edits to `public.crm_contact_email_identities` after migration commit
  * in ONE batched SQL query (0 DB loops): checks added aliases, removed aliases, primary changes,
- * and post-import `updated_at` bumps.
+ * source mutations, and exact microsecond post-import `updated_at` changes.
  */
 async function detectModifiedEmailIdentitiesTx(
   client: PoolClient,
-  personItems: readonly JobItemRow[],
+  personGroups: readonly RecordRollbackGroup[],
 ): Promise<MigrationV2RollbackConflict[]> {
-  if (personItems.length === 0) return [];
-  const personIds = [...new Set(personItems.map((i) => i.record_id))];
+  if (personGroups.length === 0) return [];
+  const personIds = [...new Set(personGroups.map((g) => g.recordId))];
   const curRes = await client.query<{
     person_id: string;
     email_norm: string;
@@ -3469,9 +3665,9 @@ async function detectModifiedEmailIdentitiesTx(
   }
 
   const conflicts: MigrationV2RollbackConflict[] = [];
-  for (const item of personItems) {
-    const currentRows = currentByPerson.get(item.record_id) ?? [];
-    const postSnapRaw = item.before_snapshot_json?.__post_import_email_identities;
+  for (const group of personGroups) {
+    const currentRows = currentByPerson.get(group.recordId) ?? [];
+    const postSnapRaw = group.latestPostImportEmailIdentities;
     if (Array.isArray(postSnapRaw)) {
       const expectedByEmail = new Map<string, SnapshottedEmailIdentity>();
       for (const raw of postSnapRaw) {
@@ -3495,9 +3691,9 @@ async function detectModifiedEmailIdentitiesTx(
         const exp = expectedByEmail.get(em);
         if (!exp) {
           added.push(em);
-        } else if (cur.is_primary !== exp.is_primary) {
+        } else if (cur.is_primary !== exp.is_primary || cur.source !== exp.source) {
           modified.push(em);
-        } else if (exp.updated_at && new Date(cur.updated_at).getTime() > new Date(exp.updated_at).getTime()) {
+        } else if (exp.updated_at && comparePgTimestampsMicros(cur.updated_at, exp.updated_at) !== 0) {
           modified.push(em);
         }
       }
@@ -3507,28 +3703,41 @@ async function detectModifiedEmailIdentitiesTx(
 
       const diffCount = added.length + removed.length + modified.length;
       if (diffCount > 0) {
+        const activeBuckets = (added.length > 0 ? 1 : 0) + (removed.length > 0 ? 1 : 0) + (modified.length > 0 ? 1 : 0);
+        const perBucketBudget = Math.max(80, Math.floor(380 / Math.max(1, activeBuckets)));
         const parts: string[] = [];
-        if (added.length > 0) parts.push(`added [${added.join(', ')}]`);
-        if (removed.length > 0) parts.push(`removed [${removed.join(', ')}]`);
-        if (modified.length > 0) parts.push(`modified [${modified.join(', ')}]`);
+        if (added.length > 0) parts.push(`added [${formatEmailConflictList(added, perBucketBudget)}]`);
+        if (removed.length > 0) parts.push(`removed [${formatEmailConflictList(removed, perBucketBudget)}]`);
+        if (modified.length > 0) parts.push(`modified [${formatEmailConflictList(modified, perBucketBudget)}]`);
         conflicts.push({
-          item_id: item.id,
+          item_id: group.representativeItemId,
           entity_type: 'person',
-          record_id: item.record_id,
-          reason: `Email identities in crm_contact_email_identities modified after import (${parts.join('; ')})`,
+          record_id: group.recordId,
+          reason: truncateMigrationText(
+            `Email identities in crm_contact_email_identities modified after import (${parts.join('; ')})`,
+            500,
+          ),
           dependent_table: 'crm_contact_email_identities',
           dependent_count: diffCount,
         });
       }
-    } else if (item.record_updated_at_after) {
-      const expMs = new Date(item.record_updated_at_after).getTime();
-      const newer = currentRows.filter((r) => new Date(r.updated_at).getTime() > expMs);
+    } else if (group.latestExpectedUpdatedAt) {
+      const newer = currentRows.filter(
+        (r) => comparePgTimestampsMicros(r.updated_at, group.latestExpectedUpdatedAt!) > 0,
+      );
       if (newer.length > 0) {
+        const summary = formatEmailConflictList(
+          newer.map((n) => n.email_norm),
+          380,
+        );
         conflicts.push({
-          item_id: item.id,
+          item_id: group.representativeItemId,
           entity_type: 'person',
-          record_id: item.record_id,
-          reason: `Email identities in crm_contact_email_identities modified after import (${newer.map((n) => n.email_norm).join(', ')})`,
+          record_id: group.recordId,
+          reason: truncateMigrationText(
+            `Email identities in crm_contact_email_identities modified after import (${summary})`,
+            500,
+          ),
           dependent_table: 'crm_contact_email_identities',
           dependent_count: newer.length,
         });
@@ -3743,11 +3952,11 @@ async function reverseCreatedCompaniesTx(client: PoolClient, ids: readonly strin
 async function detectExternalDependentWorkTx(
   client: PoolClient,
   jobId: string,
-  items: readonly JobItemRow[],
+  groups: readonly RecordRollbackGroup[],
 ): Promise<MigrationV2RollbackConflict[]> {
   const ownBatchNotePattern = `%(migration %, batch migv2_${jobId})%`;
   const createdIdsOf = (et: MigrationV2ItemEntityType) => [
-    ...new Set(items.filter((i) => i.entity_type === et && i.action === 'created').map((i) => i.record_id)),
+    ...new Set(groups.filter((g) => g.entityType === et && g.wasCreated).map((g) => g.recordId)),
   ];
   const jobActivityIds = createdIdsOf('activity');
   const jobTaskIds = createdIdsOf('task');
@@ -3759,12 +3968,12 @@ async function detectExternalDependentWorkTx(
 
   const conflicts: MigrationV2RollbackConflict[] = [];
 
-  const dealItems = items.filter((i) => i.entity_type === 'deal');
-  if (dealItems.length > 0) {
-    const dealItemByRecordId = new Map(dealItems.map((i) => [i.record_id, i]));
-    const dealIds = [...dealItemByRecordId.keys()];
-    const dealIsCreated = dealIds.map((id) => dealItemByRecordId.get(id)!.action === 'created');
-    const dealAfterTs = dealIds.map((id) => dealItemByRecordId.get(id)!.record_updated_at_after);
+  const dealGroups = groups.filter((g) => g.entityType === 'deal');
+  if (dealGroups.length > 0) {
+    const dealGroupByRecordId = new Map(dealGroups.map((g) => [g.recordId, g]));
+    const dealIds = [...dealGroupByRecordId.keys()];
+    const dealIsCreated = dealIds.map((id) => dealGroupByRecordId.get(id)!.wasCreated);
+    const dealAfterTs = dealIds.map((id) => dealGroupByRecordId.get(id)!.latestExpectedUpdatedAt);
 
     const dealDepRes = await client.query<{ record_id: string; dependent_table: string; dependent_count: number }>(
       `WITH targets AS (
@@ -3824,25 +4033,28 @@ async function detectExternalDependentWorkTx(
     );
 
     for (const r of dealDepRes.rows) {
-      const item = dealItemByRecordId.get(r.record_id);
-      if (!item) continue;
+      const group = dealGroupByRecordId.get(r.record_id);
+      if (!group) continue;
       conflicts.push({
-        item_id: item.id,
+        item_id: group.representativeItemId,
         entity_type: 'deal',
         record_id: r.record_id,
-        reason: `Dependent work exists in ${r.dependent_table} (${r.dependent_count} row(s) created outside this migration)`,
+        reason: truncateMigrationText(
+          `Dependent work exists in ${r.dependent_table} (${r.dependent_count} row(s) created outside this migration)`,
+          500,
+        ),
         dependent_table: r.dependent_table,
         dependent_count: Number(r.dependent_count),
       });
     }
   }
 
-  const companyItems = items.filter((i) => i.entity_type === 'company');
-  if (companyItems.length > 0) {
-    const coItemByRecordId = new Map(companyItems.map((i) => [i.record_id, i]));
-    const coIds = [...coItemByRecordId.keys()];
-    const coIsCreated = coIds.map((id) => coItemByRecordId.get(id)!.action === 'created');
-    const coAfterTs = coIds.map((id) => coItemByRecordId.get(id)!.record_updated_at_after);
+  const companyGroups = groups.filter((g) => g.entityType === 'company');
+  if (companyGroups.length > 0) {
+    const coGroupByRecordId = new Map(companyGroups.map((g) => [g.recordId, g]));
+    const coIds = [...coGroupByRecordId.keys()];
+    const coIsCreated = coIds.map((id) => coGroupByRecordId.get(id)!.wasCreated);
+    const coAfterTs = coIds.map((id) => coGroupByRecordId.get(id)!.latestExpectedUpdatedAt);
 
     const coDepRes = await client.query<{ record_id: string; dependent_table: string; dependent_count: number }>(
       `WITH targets AS (
@@ -3919,25 +4131,28 @@ async function detectExternalDependentWorkTx(
     );
 
     for (const r of coDepRes.rows) {
-      const item = coItemByRecordId.get(r.record_id);
-      if (!item) continue;
+      const group = coGroupByRecordId.get(r.record_id);
+      if (!group) continue;
       conflicts.push({
-        item_id: item.id,
+        item_id: group.representativeItemId,
         entity_type: 'company',
         record_id: r.record_id,
-        reason: `Dependent work exists in ${r.dependent_table} (${r.dependent_count} row(s) created outside this migration)`,
+        reason: truncateMigrationText(
+          `Dependent work exists in ${r.dependent_table} (${r.dependent_count} row(s) created outside this migration)`,
+          500,
+        ),
         dependent_table: r.dependent_table,
         dependent_count: Number(r.dependent_count),
       });
     }
   }
 
-  const personItems = items.filter((i) => i.entity_type === 'person');
-  if (personItems.length > 0) {
-    const pItemByRecordId = new Map(personItems.map((i) => [i.record_id, i]));
-    const pIds = [...pItemByRecordId.keys()];
-    const pIsCreated = pIds.map((id) => pItemByRecordId.get(id)!.action === 'created');
-    const pAfterTs = pIds.map((id) => pItemByRecordId.get(id)!.record_updated_at_after);
+  const personGroups = groups.filter((g) => g.entityType === 'person');
+  if (personGroups.length > 0) {
+    const pGroupByRecordId = new Map(personGroups.map((g) => [g.recordId, g]));
+    const pIds = [...pGroupByRecordId.keys()];
+    const pIsCreated = pIds.map((id) => pGroupByRecordId.get(id)!.wasCreated);
+    const pAfterTs = pIds.map((id) => pGroupByRecordId.get(id)!.latestExpectedUpdatedAt);
 
     const pDepRes = await client.query<{ record_id: string; dependent_table: string; dependent_count: number }>(
       `WITH targets AS (
@@ -4000,13 +4215,16 @@ async function detectExternalDependentWorkTx(
     );
 
     for (const r of pDepRes.rows) {
-      const item = pItemByRecordId.get(r.record_id);
-      if (!item) continue;
+      const group = pGroupByRecordId.get(r.record_id);
+      if (!group) continue;
       conflicts.push({
-        item_id: item.id,
+        item_id: group.representativeItemId,
         entity_type: 'person',
         record_id: r.record_id,
-        reason: `Dependent work exists in ${r.dependent_table} (${r.dependent_count} row(s) created outside this migration)`,
+        reason: truncateMigrationText(
+          `Dependent work exists in ${r.dependent_table} (${r.dependent_count} row(s) created outside this migration)`,
+          500,
+        ),
         dependent_table: r.dependent_table,
         dependent_count: Number(r.dependent_count),
       });
@@ -4049,7 +4267,11 @@ export async function rollbackMigrationJob(
          AND reverted_at IS NULL
          AND action IN ('created', 'updated')
          AND record_id IS NOT NULL
-       ORDER BY created_at DESC`,
+       ORDER BY COALESCE(record_updated_at_after, created_at) ASC,
+                created_at ASC,
+                chunk_index ASC NULLS LAST,
+                source_row_number ASC NULLS LAST,
+                id ASC`,
       [jobId],
     );
     const statsRes = await client.query<{ total_committed_items: number; committed_chunks: number }>(
@@ -4063,6 +4285,7 @@ export async function rollbackMigrationJob(
       [jobId],
     );
     const items = itemsRes.rows;
+    const groups = buildRecordRollbackGroups(items);
     const totalCommittedItemCount = Number(statsRes.rows[0]?.total_committed_items ?? 0);
     const committedChunkCount = Number(statsRes.rows[0]?.committed_chunks ?? 0);
 
@@ -4121,14 +4344,16 @@ export async function rollbackMigrationJob(
     }
 
     // Detect BOTH post-import timestamp edits AND external dependent work across ALL dependent tables (0 DB loops!)
+    // Aggregate per (entity_type, record_id) so multi-chunk updates use MAX(record_updated_at_after)
+    // and earliest pre-job before_snapshot_json (consistent with rollbackImportManifest).
     const byEntity = (et: MigrationV2ItemEntityType) =>
-      items
-        .filter((i) => i.entity_type === et)
-        .map((i) => ({
-          itemId: i.id,
-          entityType: i.entity_type,
-          recordId: i.record_id,
-          expectedUpdatedAt: i.record_updated_at_after,
+      groups
+        .filter((g) => g.entityType === et)
+        .map((g) => ({
+          itemId: g.representativeItemId,
+          entityType: g.entityType,
+          recordId: g.recordId,
+          expectedUpdatedAt: g.latestExpectedUpdatedAt,
         }));
 
     const modifiedConflicts: MigrationV2RollbackConflict[] = [
@@ -4136,7 +4361,7 @@ export async function rollbackMigrationJob(
       ...(await detectModifiedRecordsTx(client, 'crm_people', byEntity('person'))),
       ...(await detectModifiedEmailIdentitiesTx(
         client,
-        items.filter((i) => i.entity_type === 'person'),
+        groups.filter((g) => g.entityType === 'person'),
       )),
       ...(await detectModifiedRecordsTx(client, 'crm_deals', byEntity('deal'))),
       ...(await detectModifiedRecordsTx(client, 'crm_tasks', byEntity('task'))),
@@ -4144,7 +4369,7 @@ export async function rollbackMigrationJob(
       ...(await detectModifiedRecordsTx(client, 'crm_list_entries', byEntity('list_entry'))),
       ...(await detectModifiedRecordsTx(client, 'crm_field_definitions', byEntity('custom_field'))),
     ];
-    const dependentWorkConflicts = await detectExternalDependentWorkTx(client, jobId, items);
+    const dependentWorkConflicts = await detectExternalDependentWorkTx(client, jobId, groups);
     const conflicts: MigrationV2RollbackConflict[] = [...dependentWorkConflicts, ...modifiedConflicts];
 
     // NEVER allow hard deletion of records with external dependent work (even when force=true).
@@ -4169,30 +4394,152 @@ export async function rollbackMigrationJob(
       );
     }
 
-    const conflictedItemIds = new Set<string>();
+    const conflictedRecordKeys = new Set<string>();
     const skippedConflicts: MigrationV2RollbackConflict[] = [];
     if (skipModified) {
       for (const c of conflicts) {
-        conflictedItemIds.add(c.item_id);
+        conflictedRecordKeys.add(`${c.entity_type}:${c.record_id}`);
         skippedConflicts.push(c);
       }
 
-      // Propagate transitive parent protection when preserving a created deal or person so
-      // we never delete or archive the parent company/person of a kept deal!
-      const keptCreatedDealIds = [
-        ...new Set(
-          items
-            .filter((i) => i.entity_type === 'deal' && i.action === 'created' && conflictedItemIds.has(i.id))
-            .map((i) => i.record_id),
-        ),
-      ];
-      const createdPersonItemByRecordId = new Map(
-        items.filter((i) => i.entity_type === 'person' && i.action === 'created').map((i) => [i.record_id, i]),
+      const createdDealGroupByRecordId = new Map(
+        groups.filter((g) => g.entityType === 'deal' && g.wasCreated).map((g) => [g.recordId, g]),
       );
-      const createdCompanyItemByRecordId = new Map(
-        items.filter((i) => i.entity_type === 'company' && i.action === 'created').map((i) => [i.record_id, i]),
+      const createdPersonGroupByRecordId = new Map(
+        groups.filter((g) => g.entityType === 'person' && g.wasCreated).map((g) => [g.recordId, g]),
+      );
+      const createdCompanyGroupByRecordId = new Map(
+        groups.filter((g) => g.entityType === 'company' && g.wasCreated).map((g) => [g.recordId, g]),
+      );
+      const createdLinkGroupByRecordId = new Map(
+        groups.filter((g) => g.entityType === 'record_link' && g.wasCreated).map((g) => [g.recordId, g]),
       );
 
+      const preserveGroup = (
+        g: RecordRollbackGroup | undefined,
+        reason: string,
+        dependentTable: string,
+      ) => {
+        if (!g || conflictedRecordKeys.has(g.key)) return;
+        conflictedRecordKeys.add(g.key);
+        skippedConflicts.push({
+          item_id: g.representativeItemId,
+          entity_type: g.entityType,
+          record_id: g.recordId,
+          reason: truncateMigrationText(reason, 500),
+          dependent_table: dependentTable,
+          dependent_count: 1,
+        });
+      };
+
+      const preserveParentByObjectSlug = (
+        objectSlug: string | null,
+        recordId: string | null,
+        reason: string,
+        dependentTable: string,
+      ) => {
+        if (!objectSlug || !recordId) return;
+        if (objectSlug === 'deal') {
+          preserveGroup(createdDealGroupByRecordId.get(recordId), reason, dependentTable);
+        } else if (objectSlug === 'person') {
+          preserveGroup(createdPersonGroupByRecordId.get(recordId), reason, dependentTable);
+        } else if (objectSlug === 'company') {
+          preserveGroup(createdCompanyGroupByRecordId.get(recordId), reason, dependentTable);
+        }
+      };
+
+      // Step 1: Propagate transitive parent AND secondary link preservation from kept modified tasks/activities
+      const keptTaskIds = [
+        ...new Set(
+          groups
+            .filter((g) => g.entityType === 'task' && conflictedRecordKeys.has(g.key))
+            .map((g) => g.recordId),
+        ),
+      ];
+      const keptActivityIds = [
+        ...new Set(
+          groups
+            .filter((g) => g.entityType === 'activity' && conflictedRecordKeys.has(g.key))
+            .map((g) => g.recordId),
+        ),
+      ];
+      if (keptTaskIds.length > 0) {
+        const taskParentsRes = await client.query<{
+          id: string;
+          object_slug: string | null;
+          record_id: string | null;
+        }>(`SELECT id, object_slug, record_id FROM public.crm_tasks WHERE id = ANY($1::uuid[])`, [
+          keptTaskIds,
+        ]);
+        for (const row of taskParentsRes.rows) {
+          preserveParentByObjectSlug(
+            row.object_slug,
+            row.record_id,
+            'Preserved because a protected task with post-migration work references this record',
+            'crm_tasks',
+          );
+        }
+      }
+      if (keptActivityIds.length > 0) {
+        const actParentsRes = await client.query<{
+          id: string;
+          object_slug: string | null;
+          record_id: string | null;
+        }>(`SELECT id, object_slug, record_id FROM public.crm_activities WHERE id = ANY($1::uuid[])`, [
+          keptActivityIds,
+        ]);
+        for (const row of actParentsRes.rows) {
+          preserveParentByObjectSlug(
+            row.object_slug,
+            row.record_id,
+            'Preserved because a protected activity with post-migration work references this record',
+            'crm_activities',
+          );
+        }
+      }
+      if ((keptTaskIds.length > 0 || keptActivityIds.length > 0) && createdLinkGroupByRecordId.size > 0) {
+        const keptTaskIdSet = new Set(keptTaskIds);
+        const keptActivityIdSet = new Set(keptActivityIds);
+        const linkRes = await client.query<{
+          id: string;
+          source_object_slug: string;
+          source_record_id: string;
+          target_object_slug: string;
+          target_record_id: string;
+        }>(
+          `SELECT id, source_object_slug, source_record_id, target_object_slug, target_record_id
+           FROM public.crm_record_links
+           WHERE id = ANY($1::uuid[])`,
+          [[...createdLinkGroupByRecordId.keys()]],
+        );
+        for (const link of linkRes.rows) {
+          const isKeptTaskLink = link.source_object_slug === 'task' && keptTaskIdSet.has(link.source_record_id);
+          const isKeptActivityLink =
+            link.source_object_slug === 'activity' && keptActivityIdSet.has(link.source_record_id);
+          if (!isKeptTaskLink && !isKeptActivityLink) continue;
+          const depTable = isKeptTaskLink ? 'crm_tasks' : 'crm_activities';
+          preserveGroup(
+            createdLinkGroupByRecordId.get(link.id),
+            `Preserved because a protected ${link.source_object_slug} with post-migration work owns this association link`,
+            depTable,
+          );
+          preserveParentByObjectSlug(
+            link.target_object_slug,
+            link.target_record_id,
+            `Preserved because a protected ${link.source_object_slug} association link references this record`,
+            'crm_record_links',
+          );
+        }
+      }
+
+      // Step 2: Propagate transitive parent protection when preserving a created deal (including deals preserved above)
+      const keptCreatedDealIds = [
+        ...new Set(
+          groups
+            .filter((g) => g.entityType === 'deal' && g.wasCreated && conflictedRecordKeys.has(g.key))
+            .map((g) => g.recordId),
+        ),
+      ];
       if (keptCreatedDealIds.length > 0) {
         const parentsRes = await client.query<{ company_id: string | null; primary_person_id: string | null }>(
           `SELECT company_id, primary_person_id FROM public.crm_deals WHERE id = ANY($1::uuid[])`,
@@ -4200,41 +4547,28 @@ export async function rollbackMigrationJob(
         );
         for (const pRow of parentsRes.rows) {
           if (pRow.primary_person_id) {
-            const pItem = createdPersonItemByRecordId.get(pRow.primary_person_id);
-            if (pItem && !conflictedItemIds.has(pItem.id)) {
-              conflictedItemIds.add(pItem.id);
-              skippedConflicts.push({
-                item_id: pItem.id,
-                entity_type: 'person',
-                record_id: pItem.record_id,
-                reason: 'Preserved because a protected deal with post-migration work references this contact',
-                dependent_table: 'crm_deals',
-                dependent_count: 1,
-              });
-            }
+            preserveGroup(
+              createdPersonGroupByRecordId.get(pRow.primary_person_id),
+              'Preserved because a protected deal with post-migration work references this contact',
+              'crm_deals',
+            );
           }
           if (pRow.company_id) {
-            const cItem = createdCompanyItemByRecordId.get(pRow.company_id);
-            if (cItem && !conflictedItemIds.has(cItem.id)) {
-              conflictedItemIds.add(cItem.id);
-              skippedConflicts.push({
-                item_id: cItem.id,
-                entity_type: 'company',
-                record_id: cItem.record_id,
-                reason: 'Preserved because a protected deal with post-migration work references this company',
-                dependent_table: 'crm_deals',
-                dependent_count: 1,
-              });
-            }
+            preserveGroup(
+              createdCompanyGroupByRecordId.get(pRow.company_id),
+              'Preserved because a protected deal with post-migration work references this company',
+              'crm_deals',
+            );
           }
         }
       }
 
+      // Step 3: Propagate transitive parent protection when preserving a created person (including people preserved above)
       const keptCreatedPersonIds = [
         ...new Set(
-          items
-            .filter((i) => i.entity_type === 'person' && i.action === 'created' && conflictedItemIds.has(i.id))
-            .map((i) => i.record_id),
+          groups
+            .filter((g) => g.entityType === 'person' && g.wasCreated && conflictedRecordKeys.has(g.key))
+            .map((g) => g.recordId),
         ),
       ];
       if (keptCreatedPersonIds.length > 0) {
@@ -4244,23 +4578,19 @@ export async function rollbackMigrationJob(
         );
         for (const row of pParentsRes.rows) {
           if (!row.company_id) continue;
-          const cItem = createdCompanyItemByRecordId.get(row.company_id);
-          if (cItem && !conflictedItemIds.has(cItem.id)) {
-            conflictedItemIds.add(cItem.id);
-            skippedConflicts.push({
-              item_id: cItem.id,
-              entity_type: 'company',
-              record_id: cItem.record_id,
-              reason: 'Preserved because a protected contact with post-migration work references this company',
-              dependent_table: 'crm_people',
-              dependent_count: 1,
-            });
-          }
+          preserveGroup(
+            createdCompanyGroupByRecordId.get(row.company_id),
+            'Preserved because a protected contact with post-migration work references this company',
+            'crm_people',
+          );
         }
       }
     }
 
-    const actionableItems = skipModified ? items.filter((i) => !conflictedItemIds.has(i.id)) : items;
+    const actionableGroups = skipModified
+      ? groups.filter((g) => !conflictedRecordKeys.has(g.key))
+      : groups;
+    const actionableItemIds = actionableGroups.flatMap((g) => g.allItemIds);
     const skippedModified = skipModified ? new Set(skippedConflicts.map((c) => c.item_id)).size : 0;
 
     if (dryRun) {
@@ -4268,8 +4598,8 @@ export async function rollbackMigrationJob(
         job_id: job.id,
         status: job.status,
         dry_run: true,
-        reverted_created: actionableItems.filter((i) => i.action === 'created').length,
-        reverted_updated: actionableItems.filter((i) => i.action === 'updated').length,
+        reverted_created: actionableGroups.filter((g) => g.wasCreated).length,
+        reverted_updated: actionableGroups.filter((g) => !g.wasCreated && Boolean(g.earliestBeforeSnapshot)).length,
         skipped_modified: skippedModified,
         preserved_suppressions_count: preservedSuppressionsCount,
         reverted_by_entity: {},
@@ -4281,20 +4611,12 @@ export async function rollbackMigrationJob(
     }
 
     const createdIdsOf = (et: MigrationV2ItemEntityType) => [
-      ...new Set(actionableItems.filter((i) => i.entity_type === et && i.action === 'created').map((i) => i.record_id)),
+      ...new Set(actionableGroups.filter((g) => g.entityType === et && g.wasCreated).map((g) => g.recordId)),
     ];
-    const updatedOf = (et: MigrationV2ItemEntityType) => {
-      const seen = new Set<string>();
-      const outArr: Array<{ recordId: string; snapshot: Record<string, unknown> }> = [];
-      for (const i of actionableItems) {
-        if (i.entity_type !== et || i.action !== 'updated' || !i.before_snapshot_json || seen.has(i.record_id)) {
-          continue;
-        }
-        seen.add(i.record_id);
-        outArr.push({ recordId: i.record_id, snapshot: i.before_snapshot_json });
-      }
-      return outArr;
-    };
+    const updatedOf = (et: MigrationV2ItemEntityType) =>
+      actionableGroups
+        .filter((g) => g.entityType === et && !g.wasCreated && Boolean(g.earliestBeforeSnapshot))
+        .map((g) => ({ recordId: g.recordId, snapshot: g.earliestBeforeSnapshot! }));
 
     const revertedByEntity: Record<string, number> = {};
     let revertedCreated = 0;
@@ -4405,25 +4727,23 @@ export async function rollbackMigrationJob(
       revertedCreated += r.rows.length;
     }
 
-    // Clean up durable source-identity pointers for all reverted records
-    const revertedSourceIdentityTargets: Array<{
-      entityType: SourceIdentityObjectType;
-      recordId: string;
-      wasCreated: boolean;
-    }> = [];
-    for (const item of actionableItems) {
+    // Clean up durable source-identity pointers for all reverted records (restoring repointed rows
+    // first, deleting newly-inserted rows, and NEVER deleting pre-existing earlier-job rows!)
+    const revertedSourceIdentityTargets: RevertSourceIdentityTarget[] = [];
+    for (const group of actionableGroups) {
       if (
-        item.entity_type === 'company' ||
-        item.entity_type === 'person' ||
-        item.entity_type === 'deal' ||
-        item.entity_type === 'activity' ||
-        item.entity_type === 'task' ||
-        item.entity_type === 'list'
+        group.entityType === 'company' ||
+        group.entityType === 'person' ||
+        group.entityType === 'deal' ||
+        group.entityType === 'activity' ||
+        group.entityType === 'task' ||
+        group.entityType === 'list'
       ) {
         revertedSourceIdentityTargets.push({
-          entityType: item.entity_type,
-          recordId: item.record_id,
-          wasCreated: item.action === 'created',
+          entityType: group.entityType,
+          recordId: group.recordId,
+          wasCreated: group.wasCreated,
+          trackedSnapshots: group.trackedSourceIdentitySnapshots,
         });
       }
     }
@@ -4431,12 +4751,12 @@ export async function rollbackMigrationJob(
       await revertSourceIdentitiesOnRollbackTx(client, jobId, revertedSourceIdentityTargets);
     }
 
-    if (actionableItems.length > 0) {
+    if (actionableItemIds.length > 0) {
       await client.query(
         `UPDATE public.crm_migration_job_items
          SET reverted_at = now()
          WHERE id = ANY($1::uuid[])`,
-        [actionableItems.map((i) => i.id)],
+        [actionableItemIds],
       );
     }
 

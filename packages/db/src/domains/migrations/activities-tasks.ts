@@ -11,11 +11,12 @@ import {
   queueSecondaryLink,
 } from './helpers.js';
 import {
+  attachSourceIdentitySnapshotsToJobItems,
   lookupSourceIdentitiesTx,
   upsertSourceIdentitiesTx,
   type SourceIdentityEntry,
 } from './source-identities.js';
-import type { MigrationTxContext } from './types.js';
+import type { MigrationJobItemRecordInput, MigrationTxContext } from './types.js';
 
 export interface ResolvedAssociationTarget {
   objectSlug: 'deal' | 'person' | 'company';
@@ -620,7 +621,7 @@ export async function migrateActivitiesAndTasksTx(
           action: 'created',
           sourceRowNumber: d.item.activity.source_row_number,
           sourceExternalId: d.item.activity.source_external_id,
-          targetRecordId: null,
+          targetRecordId: d.item.recordId ?? null,
           targetUpdatedAt: null,
           reasonCode: null,
         });
@@ -648,7 +649,7 @@ export async function migrateActivitiesAndTasksTx(
           action: 'created',
           sourceRowNumber: d.item.activity.source_row_number,
           sourceExternalId: d.item.activity.source_external_id,
-          targetRecordId: null,
+          targetRecordId: d.item.recordId ?? null,
           targetUpdatedAt: null,
           reasonCode: null,
         });
@@ -665,7 +666,10 @@ export async function migrateActivitiesAndTasksTx(
   }
 
   // 5. Commit path: execute the exact decided creates + record skips, source identities, & secondary links
-  const sourceIdentitiesToUpsert: SourceIdentityEntry[] = [];
+  const sourceIdentitiesToUpsert: Array<{
+    entry: SourceIdentityEntry;
+    item: MigrationJobItemRecordInput | null;
+  }> = [];
   const toCreateKeyedActivities: ResolvedActivityTargetItem[] = [];
   const toCreateUnkeyedActivities: ResolvedActivityTargetItem[] = [];
 
@@ -745,7 +749,7 @@ export async function migrateActivitiesAndTasksTx(
       const created = insertedByExtId.get(ext);
       if (created) {
         activitiesCreated += 1;
-        pushJobItem(txCtx, {
+        const jobItem = pushJobItem(txCtx, {
           entityType: 'activity',
           action: 'created',
           recordId: created.id,
@@ -757,12 +761,15 @@ export async function migrateActivitiesAndTasksTx(
           recordUpdatedAtAfter: created.created_at,
         });
         sourceIdentitiesToUpsert.push({
-          sourceProvider,
-          sourceObjectType: 'activity',
-          sourceRecordId: ext,
-          targetEntityType: 'activity',
-          targetRecordId: created.id,
-          lastJobId: migrationJobId,
+          entry: {
+            sourceProvider,
+            sourceObjectType: 'activity',
+            sourceRecordId: ext,
+            targetEntityType: 'activity',
+            targetRecordId: created.id,
+            lastJobId: migrationJobId,
+          },
+          item: jobItem,
         });
         queueSecondaryLinksForRecord('activity', created.id, item.secondaryTargets);
       } else {
@@ -868,7 +875,7 @@ export async function migrateActivitiesAndTasksTx(
       tasksCreated += 1;
       const src = toInsertTasks[idx]!;
       const ext = src.activity.source_external_id?.trim() || null;
-      pushJobItem(txCtx, {
+      const jobItem = pushJobItem(txCtx, {
         entityType: 'task',
         action: 'created',
         recordId: r.id,
@@ -881,12 +888,15 @@ export async function migrateActivitiesAndTasksTx(
       });
       if (ext) {
         sourceIdentitiesToUpsert.push({
-          sourceProvider,
-          sourceObjectType: 'task',
-          sourceRecordId: ext,
-          targetEntityType: 'task',
-          targetRecordId: r.id,
-          lastJobId: migrationJobId,
+          entry: {
+            sourceProvider,
+            sourceObjectType: 'task',
+            sourceRecordId: ext,
+            targetEntityType: 'task',
+            targetRecordId: r.id,
+            lastJobId: migrationJobId,
+          },
+          item: jobItem,
         });
       }
       queueSecondaryLinksForRecord('task', r.id, src.secondaryTargets);
@@ -894,7 +904,17 @@ export async function migrateActivitiesAndTasksTx(
   }
 
   if (sourceIdentitiesToUpsert.length > 0) {
-    await upsertSourceIdentitiesTx(client, ctx.orgId, sourceIdentitiesToUpsert);
+    const upsertResult = await upsertSourceIdentitiesTx(
+      client,
+      ctx.orgId,
+      sourceIdentitiesToUpsert.map((x) => x.entry),
+    );
+    attachSourceIdentitySnapshotsToJobItems(
+      sourceIdentitiesToUpsert.filter(
+        (x): x is { entry: SourceIdentityEntry; item: MigrationJobItemRecordInput } => x.item !== null,
+      ),
+      upsertResult.changes,
+    );
   }
 
   return {

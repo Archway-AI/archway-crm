@@ -31,6 +31,10 @@ export function isTerminalMigrationStatus(status: MigrationV2JobStatus): boolean
   return TERMINAL_STATUSES.has(status);
 }
 
+export function isLockedMigrationStatus(status: MigrationV2JobStatus): boolean {
+  return isTerminalMigrationStatus(status) || status === 'failed' || status === 'running';
+}
+
 export function assertMigrationTransition(
   jobId: string,
   current: MigrationV2JobStatus,
@@ -73,7 +77,6 @@ export function resolvePostPlanStatus(
   current: MigrationV2JobStatus,
   hasCommittedWork: boolean,
 ): MigrationV2JobStatus {
-  if (isTerminalMigrationStatus(current)) return current;
   if (hasCommittedWork || current === 'partial') return 'partial';
   return 'planning';
 }

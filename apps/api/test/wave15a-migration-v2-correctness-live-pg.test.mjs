@@ -937,5 +937,713 @@ describe(
         await serverPool?.query(`DROP ROLE IF EXISTS ${upgRole}`).catch(() => {});
       }
     });
+
+    it('Fix-Round Blocker 1: rejects /plan (and /chunks) with 409 MIGRATION_JOB_LOCKED on completed, rolled_back, and failed jobs without mutating options_json, orphaned_associations_json, or staged_payloads_purged_at', async () => {
+      // 1) Completed job with orphaned association + purged staged payloads
+      const completedJobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({
+            source: 'hubspot',
+            options: { dedupe_strategy: 'update', date_format: 'iso' },
+          }),
+        })
+      ).json.job.id;
+
+      const actWithOrphanCsv = [
+        'hs_task_id,hs_engagement_type,hs_task_subject,hs_timestamp,contact_email',
+        'b1_orph_1,TASK,Orphaned task on completed job,2026-06-16T12:00:00Z,nobody-b1@missing.example',
+      ].join('\n');
+      assert.equal((await stageChunk(completedJobId, 'activity', 0, actWithOrphanCsv)).status, 201);
+      assert.equal(
+        (await apiJson(`/v1/migrations/jobs/${completedJobId}/commit`, { method: 'POST', headers: adminHeaders, body: JSON.stringify({}) })).status,
+        200,
+      );
+      assert.equal(
+        (await apiJson(`/v1/migrations/jobs/${completedJobId}/staged-payloads`, { method: 'DELETE', headers: adminHeaders })).status,
+        200,
+      );
+
+      const beforeCompleted = (await apiJson(`/v1/migrations/jobs/${completedJobId}`, { headers: adminHeaders })).json.job;
+      assert.equal(beforeCompleted.status, 'completed');
+      assert.equal(beforeCompleted.orphaned_associations_json.length, 1);
+      assert.ok(typeof beforeCompleted.file_hashes_json.staged_payloads_purged_at === 'string');
+
+      const planCompleted = await apiJson(`/v1/migrations/jobs/${completedJobId}/plan`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ dedupe_strategy: 'skip' }),
+      });
+      assert.equal(planCompleted.status, 409, JSON.stringify(planCompleted.json));
+      assert.equal(planCompleted.json.error.code, 'MIGRATION_JOB_LOCKED');
+
+      const afterCompleted = (await apiJson(`/v1/migrations/jobs/${completedJobId}`, { headers: adminHeaders })).json.job;
+      assert.deepEqual(afterCompleted.options_json, beforeCompleted.options_json);
+      assert.deepEqual(afterCompleted.orphaned_associations_json, beforeCompleted.orphaned_associations_json);
+      assert.equal(
+        afterCompleted.file_hashes_json.staged_payloads_purged_at,
+        beforeCompleted.file_hashes_json.staged_payloads_purged_at,
+      );
+
+      // 2) Rolled-back job rejects /plan with 409 MIGRATION_JOB_LOCKED without mutating options or orphans
+      const rbJobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({
+            source: 'hubspot',
+            options: { dedupe_strategy: 'update' },
+          }),
+        })
+      ).json.job.id;
+      assert.equal(
+        (await stageChunk(rbJobId, 'company', 0, 'Record ID,Name,Domain\nb1_rb_1,B1 Rollback Co,b1-rb.example\n')).status,
+        201,
+      );
+      assert.equal((await stageChunk(rbJobId, 'activity', 0, actWithOrphanCsv)).status, 201);
+      assert.equal(
+        (await apiJson(`/v1/migrations/jobs/${rbJobId}/commit`, { method: 'POST', headers: adminHeaders, body: JSON.stringify({}) })).status,
+        200,
+      );
+      assert.equal(
+        (await apiJson(`/v1/migrations/jobs/${rbJobId}/rollback`, { method: 'POST', headers: adminHeaders, body: JSON.stringify({}) })).status,
+        200,
+      );
+
+      const beforeRb = (await apiJson(`/v1/migrations/jobs/${rbJobId}`, { headers: adminHeaders })).json.job;
+      assert.equal(beforeRb.status, 'rolled_back');
+      assert.equal(beforeRb.orphaned_associations_json.length, 1);
+
+      const planRb = await apiJson(`/v1/migrations/jobs/${rbJobId}/plan`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ dedupe_strategy: 'fail' }),
+      });
+      assert.equal(planRb.status, 409, JSON.stringify(planRb.json));
+      assert.equal(planRb.json.error.code, 'MIGRATION_JOB_LOCKED');
+
+      const afterRb = (await apiJson(`/v1/migrations/jobs/${rbJobId}`, { headers: adminHeaders })).json.job;
+      assert.deepEqual(afterRb.options_json, beforeRb.options_json);
+      assert.deepEqual(afterRb.orphaned_associations_json, beforeRb.orphaned_associations_json);
+
+      // 3) Failed job rejects BOTH /plan and /chunks with 409 MIGRATION_JOB_LOCKED
+      const failedJobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ source: 'hubspot' }),
+        })
+      ).json.job.id;
+      await withOrgTx(appPool, ORG_ID, async (client) => {
+        await client.query(`UPDATE public.crm_migration_jobs SET status = 'failed' WHERE id = $1::uuid`, [failedJobId]);
+      });
+      const planFailed = await apiJson(`/v1/migrations/jobs/${failedJobId}/plan`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(planFailed.status, 409, JSON.stringify(planFailed.json));
+      assert.equal(planFailed.json.error.code, 'MIGRATION_JOB_LOCKED');
+
+      const stageFailed = await stageChunk(failedJobId, 'company', 0, 'Record ID,Name,Domain\nb1_f1,Fail Co,b1-f1.example\n');
+      assert.equal(stageFailed.status, 409, JSON.stringify(stageFailed.json));
+      assert.equal(stageFailed.json.error.code, 'MIGRATION_JOB_LOCKED');
+    });
+
+    it('Fix-Round Blocker 2: rolling back an update job preserves earlier-job source identities, restores repointed identities, and deletes only newly introduced identities', async () => {
+      // Seed a manually-created company (no prior crm_migration_source_identities row)
+      const manualCo = (
+        await apiJson('/v1/objects/company/records', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ name: 'Manual B2 Corp', domain_norm: 'manual-b2.example', industry: 'Seed' }),
+        })
+      ).json.record;
+      assert.ok(manualCo.id);
+
+      // Job 1 creates keyed Company 1 and Company RepointA
+      const job1Id = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ source: 'hubspot' }),
+        })
+      ).json.job.id;
+      const job1Csv = [
+        'Record ID,Name,Domain,Industry',
+        'b2_co_1,B2 Original Co,b2-co1.example,Fintech',
+        'b2_repoint,B2 Repoint Old Co,b2-repoint-old.example,Energy',
+      ].join('\n');
+      assert.equal((await stageChunk(job1Id, 'company', 0, job1Csv)).status, 201);
+      assert.equal(
+        (await apiJson(`/v1/migrations/jobs/${job1Id}/commit`, { method: 'POST', headers: adminHeaders, body: JSON.stringify({}) })).status,
+        200,
+      );
+
+      let co1Id;
+      let repointOldId;
+      await withOrgRead(appPool, ORG_ID, async (client) => {
+        const rows = (
+          await client.query(
+            `SELECT source_record_id, target_record_id, last_job_id
+             FROM public.crm_migration_source_identities
+             WHERE source_provider = 'hubspot' AND source_record_id IN ('b2_co_1', 'b2_repoint')
+             ORDER BY source_record_id ASC`,
+          )
+        ).rows;
+        assert.equal(rows.length, 2);
+        assert.equal(rows[0].last_job_id, job1Id);
+        assert.equal(rows[1].last_job_id, job1Id);
+        co1Id = rows[0].target_record_id;
+        repointOldId = rows[1].target_record_id;
+      });
+
+      // Archive repointOld so Job 2 creates a new company for 'b2_repoint' (repointing b2_repoint from repointOld -> repointNew)
+      await withOrgTx(appPool, ORG_ID, async (client) => {
+        await client.query(`UPDATE public.crm_companies SET archived_at = now() WHERE id = $1::uuid`, [repointOldId]);
+      });
+
+      // Job 2:
+      // - Updates b2_co_1 (existing identity owned by Job 1 -> MUST NOT overwrite last_job_id or delete on rollback)
+      // - Updates Manual B2 Corp by domain while introducing brand-new source ID b2_manual_new (MUST delete on rollback)
+      // - Creates brand-new keyed company b2_brand_new (MUST delete on rollback)
+      // - Creates new company for b2_repoint, repointing b2_repoint from (repointOldId, job1Id) -> (repointNewId, job2Id) (MUST restore on rollback)
+      const job2Id = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ source: 'hubspot' }),
+        })
+      ).json.job.id;
+      const job2Csv = [
+        'Record ID,Name,Domain,Industry',
+        'b2_co_1,B2 Original Co,b2-co1.example,Updated By Job2',
+        'b2_manual_new,Manual B2 Corp,manual-b2.example,Updated Manual By Job2',
+        'b2_brand_new,B2 Brand New Co,b2-brand-new.example,SaaS',
+        'b2_repoint,B2 Repoint New Co,b2-repoint-new.example,Solar',
+      ].join('\n');
+      assert.equal((await stageChunk(job2Id, 'company', 0, job2Csv)).status, 201);
+      assert.equal(
+        (await apiJson(`/v1/migrations/jobs/${job2Id}/commit`, { method: 'POST', headers: adminHeaders, body: JSON.stringify({}) })).status,
+        200,
+      );
+
+      let repointNewId;
+      await withOrgRead(appPool, ORG_ID, async (client) => {
+        const rows = (
+          await client.query(
+            `SELECT source_record_id, target_record_id, last_job_id
+             FROM public.crm_migration_source_identities
+             WHERE source_provider = 'hubspot'
+               AND source_record_id IN ('b2_co_1', 'b2_manual_new', 'b2_brand_new', 'b2_repoint')
+             ORDER BY source_record_id ASC`,
+          )
+        ).rows;
+        const bySrc = new Map(rows.map((r) => [r.source_record_id, r]));
+        assert.equal(bySrc.get('b2_co_1')?.target_record_id, co1Id);
+        assert.equal(bySrc.get('b2_co_1')?.last_job_id, job1Id, 'Updating same target MUST preserve Job 1 last_job_id');
+        assert.equal(bySrc.get('b2_manual_new')?.target_record_id, manualCo.id);
+        assert.equal(bySrc.get('b2_manual_new')?.last_job_id, job2Id);
+        assert.equal(bySrc.get('b2_brand_new')?.last_job_id, job2Id);
+        assert.equal(bySrc.get('b2_repoint')?.last_job_id, job2Id);
+        assert.notEqual(bySrc.get('b2_repoint')?.target_record_id, repointOldId);
+        repointNewId = bySrc.get('b2_repoint')?.target_record_id;
+      });
+
+      // Roll back Job 2
+      const rb2 = await apiJson(`/v1/migrations/jobs/${job2Id}/rollback`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ reason: 'Verify source-identity rollback preservation and restoration' }),
+      });
+      assert.equal(rb2.status, 200, JSON.stringify(rb2.json));
+      assert.equal(rb2.json.rollback.status, 'rolled_back');
+
+      await withOrgRead(appPool, ORG_ID, async (client) => {
+        const rows = (
+          await client.query(
+            `SELECT source_record_id, target_record_id, last_job_id
+             FROM public.crm_migration_source_identities
+             WHERE source_provider = 'hubspot'
+               AND source_record_id IN ('b2_co_1', 'b2_manual_new', 'b2_brand_new', 'b2_repoint')
+             ORDER BY source_record_id ASC`,
+          )
+        ).rows;
+        const bySrc = new Map(rows.map((r) => [r.source_record_id, r]));
+
+        // 1) Job 1's identity row STILL EXISTS intact!
+        assert.equal(bySrc.get('b2_co_1')?.target_record_id, co1Id, 'Job 1 source identity MUST survive Job 2 rollback');
+        assert.equal(bySrc.get('b2_co_1')?.last_job_id, job1Id);
+
+        // 2) Repointed identity row RESTORED to Job 1's prior mapping!
+        assert.equal(
+          bySrc.get('b2_repoint')?.target_record_id,
+          repointOldId,
+          'Repointed source identity MUST be restored to prior target_record_id on rollback',
+        );
+        assert.equal(
+          bySrc.get('b2_repoint')?.last_job_id,
+          job1Id,
+          'Repointed source identity MUST restore prior last_job_id on rollback',
+        );
+
+        // 3) Rows newly introduced by Job 2 ARE DELETED!
+        assert.equal(bySrc.has('b2_manual_new'), false, 'Identity newly added on updated record by Job 2 MUST be deleted');
+        assert.equal(bySrc.has('b2_brand_new'), false, 'Identity on record created by Job 2 MUST be deleted');
+
+        // Also confirm company field restoration and created company deletion
+        const co1Row = (await client.query(`SELECT industry FROM public.crm_companies WHERE id = $1::uuid`, [co1Id])).rows[0];
+        assert.equal(co1Row.industry, 'Fintech');
+        const repointNewCount = (
+          await client.query(`SELECT count(*)::int AS c FROM public.crm_companies WHERE id = $1::uuid`, [repointNewId])
+        ).rows[0].c;
+        assert.equal(repointNewCount, 0);
+      });
+    });
+
+    it('Fix-Round Blocker 3: bounds long orphan reason/target_ref/source_external_id in /plan and summarizes 16+ modified email aliases with (+N more) in /rollback without ZodError', async () => {
+      // 1) /plan with 300-char task summary + 180-char missing ref AND 290-char source_external_id + 280-char missing ref
+      const longSummary = `Follow up on ${'X'.repeat(287)}`; // 300 chars
+      const longMissingEmail = `${'a'.repeat(160)}@missing-domain.example`; // 183 chars
+      const hugeExtId = `ext_${'E'.repeat(286)}`; // 290 chars
+      const hugeMissingRef = `ref_${'R'.repeat(276)}`; // 280 chars
+
+      const orphanJobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ source: 'hubspot' }),
+        })
+      ).json.job.id;
+      const longOrphanCsv = [
+        'hs_task_id,hs_engagement_type,hs_task_subject,hs_timestamp,contact_email,contact_external_id',
+        `b3_t1,TASK,${longSummary},2026-06-16T12:00:00Z,${longMissingEmail},`,
+        `${hugeExtId},TASK,${longSummary},2026-06-16T12:00:00Z,,${hugeMissingRef}`,
+      ].join('\n');
+      assert.equal((await stageChunk(orphanJobId, 'activity', 0, longOrphanCsv)).status, 201);
+
+      const planRes = await apiJson(`/v1/migrations/jobs/${orphanJobId}/plan`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(planRes.status, 200, JSON.stringify(planRes.json));
+      const parsedPlan = migrationV2PlanResponseSchema.parse(planRes.json.plan);
+      assert.equal(parsedPlan.orphaned_associations.length, 2);
+      for (const orph of parsedPlan.orphaned_associations) {
+        assert.ok(orph.reason.length >= 1 && orph.reason.length <= 500, `reason length ${orph.reason.length}`);
+        assert.ok(orph.target_ref.length >= 1 && orph.target_ref.length <= 256, `target_ref length ${orph.target_ref.length}`);
+        assert.ok(
+          !orph.source_external_id || orph.source_external_id.length <= 256,
+          `source_external_id length ${orph.source_external_id?.length}`,
+        );
+      }
+
+      // 2) /rollback with 18 manually added email aliases (>700 chars if joined raw) MUST NOT throw ZodError
+      const aliasJobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ source: 'hubspot' }),
+        })
+      ).json.job.id;
+      const peopleCsv = [
+        'Record ID,First Name,Last Name,Email',
+        'b3_person_1,Bulk,Aliases,b3-primary@aliases.example',
+      ].join('\n');
+      assert.equal((await stageChunk(aliasJobId, 'person', 0, peopleCsv)).status, 201);
+      assert.equal(
+        (await apiJson(`/v1/migrations/jobs/${aliasJobId}/commit`, { method: 'POST', headers: adminHeaders, body: JSON.stringify({}) })).status,
+        200,
+      );
+
+      let b3PersonId;
+      await withOrgTx(appPool, ORG_ID, async (client) => {
+        b3PersonId = (
+          await client.query(`SELECT id FROM public.crm_people WHERE primary_email_norm = 'b3-primary@aliases.example'`)
+        ).rows[0].id;
+        const extraAliases = Array.from(
+          { length: 18 },
+          (_, idx) => `extra-alias-${String(idx + 1).padStart(2, '0')}@very-long-manual-domain.example`,
+        );
+        await client.query(
+          `INSERT INTO public.crm_contact_email_identities (org_id, person_id, email_norm, is_primary, source)
+           SELECT $1, $2::uuid, u.email_norm, false, 'manual_operator'
+           FROM unnest($3::text[]) AS u(email_norm)`,
+          [ORG_ID, b3PersonId, extraAliases],
+        );
+      });
+
+      const rbDry = await apiJson(`/v1/migrations/jobs/${aliasJobId}/rollback`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ dry_run: true }),
+      });
+      assert.equal(rbDry.status, 200, JSON.stringify(rbDry.json));
+      const parsedDry = migrationV2RollbackResponseSchema.parse(rbDry.json.rollback);
+      assert.equal(parsedDry.conflicts.length, 1);
+      assert.ok(parsedDry.conflicts[0].reason.length <= 500, `reason length ${parsedDry.conflicts[0].reason.length}`);
+      assert.match(parsedDry.conflicts[0].reason, /\(\+\d+ more\)/);
+
+      const rbSkip = await apiJson(`/v1/migrations/jobs/${aliasJobId}/rollback`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ skip_modified: true }),
+      });
+      assert.equal(rbSkip.status, 200, JSON.stringify(rbSkip.json));
+      const parsedSkip = migrationV2RollbackResponseSchema.parse(rbSkip.json.rollback);
+      assert.equal(parsedSkip.status, 'partially_rolled_back');
+      assert.ok(parsedSkip.skipped_conflicts[0].reason.length <= 500);
+      assert.match(parsedSkip.skipped_conflicts[0].reason, /\(\+\d+ more\)/);
+    });
+
+    it('Fix-Round Polish 1-4: detects email-identity source & microsecond edits, binds task/activity parent targetRecordId in plan_sha256, preserves committed-chunk orphans & purged timestamp on partial replan, restores earliest pre-job multi-chunk snapshot, and preserves modified task parents + secondary links under skip_modified', async () => {
+      // --- Polish 1: detectModifiedEmailIdentitiesTx catches source mutation AND sub-millisecond updated_at mutation ---
+      const p1JobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ source: 'hubspot' }),
+        })
+      ).json.job.id;
+      assert.equal(
+        (await stageChunk(p1JobId, 'person', 0, 'Record ID,First Name,Last Name,Email\np1_src_1,Pol,One,polish1@example.test\n')).status,
+        201,
+      );
+      assert.equal(
+        (await apiJson(`/v1/migrations/jobs/${p1JobId}/commit`, { method: 'POST', headers: adminHeaders, body: JSON.stringify({}) })).status,
+        200,
+      );
+
+      let p1PersonId;
+      let p1OriginalSource;
+      let p1OriginalUpdatedAt;
+      await withOrgTx(appPool, ORG_ID, async (client) => {
+        p1PersonId = (
+          await client.query(`SELECT id FROM public.crm_people WHERE primary_email_norm = 'polish1@example.test'`)
+        ).rows[0].id;
+        const orig = (
+          await client.query(
+            `SELECT source, updated_at::text FROM public.crm_contact_email_identities
+             WHERE person_id = $1::uuid AND email_norm = 'polish1@example.test'`,
+            [p1PersonId],
+          )
+        ).rows[0];
+        p1OriginalSource = orig.source;
+        p1OriginalUpdatedAt = orig.updated_at;
+        // Mutate ONLY `source` without changing `is_primary` or `updated_at`
+        await client.query(
+          `UPDATE public.crm_contact_email_identities
+           SET source = 'operator_override'
+           WHERE person_id = $1::uuid AND email_norm = 'polish1@example.test'`,
+          [p1PersonId],
+        );
+      });
+
+      const rbSrcConflict = await apiJson(`/v1/migrations/jobs/${p1JobId}/rollback`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(rbSrcConflict.status, 409, JSON.stringify(rbSrcConflict.json));
+      assert.equal(rbSrcConflict.json.error.code, 'ROLLBACK_CONFLICT');
+      assert.ok(
+        rbSrcConflict.json.error.details.conflicts.some(
+          (c) => c.record_id === p1PersonId && c.dependent_table === 'crm_contact_email_identities',
+        ),
+      );
+
+      // Restore original `source` AND advance `updated_at` by ONLY +100 microseconds (same JS millisecond!)
+      await withOrgTx(appPool, ORG_ID, async (client) => {
+        await client.query(
+          `UPDATE public.crm_contact_email_identities
+           SET source = $2,
+               updated_at = $3::timestamptz + interval '100 microseconds'
+           WHERE person_id = $1::uuid AND email_norm = 'polish1@example.test'`,
+          [p1PersonId, p1OriginalSource, p1OriginalUpdatedAt],
+        );
+      });
+      const rbMicrosConflict = await apiJson(`/v1/migrations/jobs/${p1JobId}/rollback`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(rbMicrosConflict.status, 409, JSON.stringify(rbMicrosConflict.json));
+      assert.equal(rbMicrosConflict.json.error.code, 'ROLLBACK_CONFLICT');
+
+      // --- Polish 2: plan_sha256 detects intervening contact email reassignment to a different record ---
+      const contactA = (
+        await apiJson('/v1/objects/person/records', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ first_name: 'Contact', last_name: 'Alpha', primary_email_norm: 'reassign-p2@example.test' }),
+        })
+      ).json.record;
+      const contactB = (
+        await apiJson('/v1/objects/person/records', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ first_name: 'Contact', last_name: 'Beta', primary_email_norm: 'beta-p2@example.test' }),
+        })
+      ).json.record;
+
+      const p2JobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ source: 'hubspot' }),
+        })
+      ).json.job.id;
+      const p2TaskCsv = [
+        'hs_task_id,hs_engagement_type,hs_task_subject,hs_timestamp,contact_email',
+        'p2_task_1,TASK,Check reassigned target,2026-06-16T12:00:00Z,reassign-p2@example.test',
+      ].join('\n');
+      assert.equal((await stageChunk(p2JobId, 'activity', 0, p2TaskCsv)).status, 201);
+      const p2Plan = await apiJson(`/v1/migrations/jobs/${p2JobId}/plan`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(p2Plan.status, 200);
+
+      // Reassign reassign-p2@example.test from Contact A to Contact B
+      await withOrgTx(appPool, ORG_ID, async (client) => {
+        await client.query(
+          `UPDATE public.crm_people SET primary_email_norm = 'old-alpha-p2@example.test' WHERE id = $1::uuid`,
+          [contactA.id],
+        );
+        await client.query(
+          `DELETE FROM public.crm_contact_email_identities WHERE person_id = $1::uuid AND email_norm = 'reassign-p2@example.test'`,
+          [contactA.id],
+        );
+        await client.query(
+          `INSERT INTO public.crm_contact_email_identities (org_id, person_id, email_norm, is_primary, source)
+           VALUES ($1, $2::uuid, 'reassign-p2@example.test', false, 'crm')
+           ON CONFLICT (org_id, person_id, email_norm) DO NOTHING`,
+          [ORG_ID, contactB.id],
+        );
+      });
+
+      const p2Commit = await apiJson(`/v1/migrations/jobs/${p2JobId}/commit`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ expected_plan_sha256: p2Plan.json.plan.plan_sha256 }),
+      });
+      assert.equal(p2Commit.status, 409, JSON.stringify(p2Commit.json));
+      assert.equal(p2Commit.json.error.code, 'PLAN_HASH_MISMATCH');
+
+      // --- Polish 3: Partial job replan preserves committed-chunk orphans AND staged_payloads_purged_at ---
+      const p3JobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ source: 'hubspot' }),
+        })
+      ).json.job.id;
+      const p3Chunk0 = [
+        'hs_task_id,hs_engagement_type,hs_task_subject,hs_timestamp,contact_email',
+        'p3_ch0_1,TASK,Chunk0 orphan,2026-06-16T12:00:00Z,missing-p3-ch0@example.test',
+      ].join('\n');
+      const p3Chunk1 = [
+        'hs_task_id,hs_engagement_type,hs_task_subject,hs_timestamp,contact_email',
+        'p3_ch1_1,TASK,Chunk1 orphan,2026-06-16T12:00:00Z,missing-p3-ch1@example.test',
+      ].join('\n');
+      assert.equal((await stageChunk(p3JobId, 'activity', 0, p3Chunk0, { row_start: 0, total_chunks: 2, expected_rows: 2 })).status, 201);
+      assert.equal((await stageChunk(p3JobId, 'activity', 1, p3Chunk1, { row_start: 1, total_chunks: 2, expected_rows: 2 })).status, 201);
+
+      const p3Commit0 = await apiJson(`/v1/migrations/jobs/${p3JobId}/commit`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ chunk_limit: 1 }),
+      });
+      assert.equal(p3Commit0.status, 200);
+      assert.equal(p3Commit0.json.job.status, 'partial');
+
+      // Stamp staged_payloads_purged_at on file_hashes_json to verify replan preserves it
+      const syntheticPurgedAt = '2027-01-02T05:00:00.000Z';
+      await withOrgTx(appPool, ORG_ID, async (client) => {
+        await client.query(
+          `UPDATE public.crm_migration_jobs
+           SET file_hashes_json = jsonb_set(file_hashes_json, '{staged_payloads_purged_at}', to_jsonb($2::text), true)
+           WHERE id = $1::uuid`,
+          [p3JobId, syntheticPurgedAt],
+        );
+      });
+
+      const p3Replan1 = await apiJson(`/v1/migrations/jobs/${p3JobId}/plan`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(p3Replan1.status, 200, JSON.stringify(p3Replan1.json));
+      const p3JobAfterReplan1 = (await apiJson(`/v1/migrations/jobs/${p3JobId}`, { headers: adminHeaders })).json.job;
+      assert.equal(p3JobAfterReplan1.status, 'partial');
+      assert.equal(p3JobAfterReplan1.file_hashes_json.staged_payloads_purged_at, syntheticPurgedAt);
+      const orphanRefs1 = p3JobAfterReplan1.orphaned_associations_json.map((o) => o.target_ref).sort();
+      assert.deepEqual(orphanRefs1, ['missing-p3-ch0@example.test', 'missing-p3-ch1@example.test']);
+
+      // Replanning a second time MUST NOT duplicate orphans!
+      assert.equal(
+        (await apiJson(`/v1/migrations/jobs/${p3JobId}/plan`, { method: 'POST', headers: adminHeaders, body: JSON.stringify({}) })).status,
+        200,
+      );
+      const p3JobAfterReplan2 = (await apiJson(`/v1/migrations/jobs/${p3JobId}`, { headers: adminHeaders })).json.job;
+      assert.deepEqual(
+        p3JobAfterReplan2.orphaned_associations_json.map((o) => o.target_ref).sort(),
+        ['missing-p3-ch0@example.test', 'missing-p3-ch1@example.test'],
+      );
+
+      // --- Polish 4A: Multi-chunk updates to same record restore earliest pre-job snapshot cleanly ---
+      const multiCo = (
+        await apiJson('/v1/objects/company/records', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({
+            name: 'Multi Chunk Corp',
+            domain_norm: 'multi-chunk-p4.example',
+            industry: 'Pre-Job Original Industry',
+          }),
+        })
+      ).json.record;
+
+      const p4MultiJobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ source: 'hubspot' }),
+        })
+      ).json.job.id;
+      const mcChunk0 = 'Record ID,Name,Domain,Industry\np4_mc_1,Multi Chunk Corp,multi-chunk-p4.example,Chunk Zero Industry\n';
+      const mcChunk1 = 'Record ID,Name,Domain,Industry\np4_mc_1,Multi Chunk Corp,multi-chunk-p4.example,Chunk One Industry\n';
+      assert.equal((await stageChunk(p4MultiJobId, 'company', 0, mcChunk0, { row_start: 0, total_chunks: 2, expected_rows: 2 })).status, 201);
+      assert.equal((await stageChunk(p4MultiJobId, 'company', 1, mcChunk1, { row_start: 1, total_chunks: 2, expected_rows: 2 })).status, 201);
+
+      // Commit chunks in TWO separate commits so two distinct crm_migration_job_items rows exist with different timestamps
+      assert.equal(
+        (await apiJson(`/v1/migrations/jobs/${p4MultiJobId}/commit`, { method: 'POST', headers: adminHeaders, body: JSON.stringify({ chunk_limit: 1 }) })).status,
+        200,
+      );
+      assert.equal(
+        (await apiJson(`/v1/migrations/jobs/${p4MultiJobId}/commit`, { method: 'POST', headers: adminHeaders, body: JSON.stringify({ chunk_limit: 1 }) })).status,
+        200,
+      );
+
+      const rbMulti = await apiJson(`/v1/migrations/jobs/${p4MultiJobId}/rollback`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ reason: 'Restore earliest pre-job snapshot across multi-chunk update' }),
+      });
+      assert.equal(rbMulti.status, 200, JSON.stringify(rbMulti.json));
+      assert.equal(rbMulti.json.rollback.status, 'rolled_back');
+      assert.equal(rbMulti.json.rollback.reverted_updated, 1);
+
+      await withOrgRead(appPool, ORG_ID, async (client) => {
+        const restored = (await client.query(`SELECT industry FROM public.crm_companies WHERE id = $1::uuid`, [multiCo.id])).rows[0];
+        assert.equal(
+          restored.industry,
+          'Pre-Job Original Industry',
+          'Multi-chunk rollback MUST restore earliest pre-job snapshot (not Chunk 0 intermediate state)',
+        );
+      });
+
+      // --- Polish 4B: Transitive parent + secondary link preservation for kept modified task under skip_modified: true ---
+      const p4TaskJobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ source: 'hubspot' }),
+        })
+      ).json.job.id;
+
+      const p4CoCsv = [
+        'Record ID,Name,Domain',
+        'p4_co_parent,Protected Task Parent Co,p4-parent-co.example',
+        'p4_co_disposable,Disposable Task Test Co,p4-disposable-co.example',
+      ].join('\n');
+      const p4PeopleCsv = [
+        'Record ID,First Name,Last Name,Email,Company Domain',
+        'p4_p_parent,Pat,Parent,pat@p4-parent-co.example,p4-parent-co.example',
+      ].join('\n');
+      const p4DealsCsv = [
+        'Record ID,Deal Name,Stage,Amount,Currency,Company Domain,Contact Email',
+        'p4_d_parent,Protected Parent Deal,Proposal,50000,USD,p4-parent-co.example,pat@p4-parent-co.example',
+      ].join('\n');
+      const p4ActCsv = [
+        'hs_task_id,hs_engagement_type,hs_task_subject,hs_timestamp,deal_external_id,company_domain',
+        'p4_t_protected,TASK,Edited Protected Task,2026-06-16T14:00:00Z,p4_d_parent,p4-parent-co.example',
+      ].join('\n');
+
+      assert.equal((await stageChunk(p4TaskJobId, 'company', 0, p4CoCsv)).status, 201);
+      assert.equal((await stageChunk(p4TaskJobId, 'person', 0, p4PeopleCsv)).status, 201);
+      assert.equal((await stageChunk(p4TaskJobId, 'deal', 0, p4DealsCsv)).status, 201);
+      assert.equal((await stageChunk(p4TaskJobId, 'activity', 0, p4ActCsv)).status, 201);
+
+      const p4TaskCommit = await apiJson(`/v1/migrations/jobs/${p4TaskJobId}/commit`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(p4TaskCommit.status, 200, JSON.stringify(p4TaskCommit.json));
+
+      // Operator edits the imported task post-commit (bumping crm_tasks.updated_at)
+      let protectedTaskId;
+      await withOrgTx(appPool, ORG_ID, async (client) => {
+        const res = await client.query(
+          `UPDATE public.crm_tasks
+           SET title = 'Edited Protected Task (Operator Updated)',
+               updated_at = updated_at + interval '5 seconds'
+           WHERE title = 'Edited Protected Task'
+           RETURNING id`,
+        );
+        assert.equal(res.rows.length, 1);
+        protectedTaskId = res.rows[0].id;
+      });
+
+      const rbTaskSkip = await apiJson(`/v1/migrations/jobs/${p4TaskJobId}/rollback`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ skip_modified: true }),
+      });
+      assert.equal(rbTaskSkip.status, 200, JSON.stringify(rbTaskSkip.json));
+      const parsedTaskSkip = migrationV2RollbackResponseSchema.parse(rbTaskSkip.json.rollback);
+      assert.equal(parsedTaskSkip.status, 'partially_rolled_back');
+
+      await withOrgRead(appPool, ORG_ID, async (client) => {
+        const taskCount = (
+          await client.query(`SELECT count(*)::int AS c FROM public.crm_tasks WHERE id = $1::uuid`, [protectedTaskId])
+        ).rows[0].c;
+        assert.equal(taskCount, 1, 'Modified task MUST be preserved');
+
+        const linkCount = (
+          await client.query(
+            `SELECT count(*)::int AS c FROM public.crm_record_links
+             WHERE source_object_slug = 'task' AND source_record_id = $1::uuid`,
+            [protectedTaskId],
+          )
+        ).rows[0].c;
+        assert.equal(linkCount, 1, 'Secondary record_link owned by preserved task MUST be preserved');
+
+        const dealCount = (
+          await client.query(`SELECT count(*)::int AS c FROM public.crm_deals WHERE title = 'Protected Parent Deal'`)
+        ).rows[0].c;
+        assert.equal(dealCount, 1, 'Parent deal of preserved task MUST be preserved');
+
+        const personCount = (
+          await client.query(`SELECT count(*)::int AS c FROM public.crm_people WHERE primary_email_norm = 'pat@p4-parent-co.example'`)
+        ).rows[0].c;
+        assert.equal(personCount, 1, 'Parent contact of preserved deal MUST be preserved transitively');
+
+        const parentCoCount = (
+          await client.query(`SELECT count(*)::int AS c FROM public.crm_companies WHERE domain_norm = 'p4-parent-co.example'`)
+        ).rows[0].c;
+        assert.equal(parentCoCount, 1, 'Parent company of preserved task/deal MUST be preserved transitively');
+
+        const disposableCoCount = (
+          await client.query(`SELECT count(*)::int AS c FROM public.crm_companies WHERE domain_norm = 'p4-disposable-co.example'`)
+        ).rows[0].c;
+        assert.equal(disposableCoCount, 0, 'Unrelated disposable company MUST be rolled back cleanly');
+      });
+    });
   },
 );
