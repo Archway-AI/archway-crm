@@ -692,6 +692,8 @@ export function checkDocEvidenceParity(root = ROOT) {
   const mcpTotal = Number(evidence.mcp?.total_tools);
   const founderJourneys = Number(evidence.suites?.founder_journeys);
   const browserFlows = Number(evidence.suites?.browser_e2e_flows);
+  const openapiSchemas = Number(evidence.openapi?.schemas);
+  const runtimeConformanceOps = Number(evidence.openapi?.openapi_runtime_conformance_operations_verified);
   const rawReceiptCommit =
     typeof evidence.docker_verification?.commit === 'string' &&
     /^[0-9a-f]{7,40}$/i.test(evidence.docker_verification.commit.trim())
@@ -761,6 +763,25 @@ export function checkDocEvidenceParity(root = ROOT) {
       });
     }
   }
+  if (Number.isInteger(openapiSchemas) && openapiSchemas > 680) {
+    for (let n = 680; n < openapiSchemas; n += 1) {
+      stalePatterns.push({
+        label: `stale OpenAPI schema count (${n})`,
+        re: new RegExp(`\\b${n}\`?\\s+(?:component\\s+|OpenAPI\\s+)?schemas?\\b`, 'i'),
+      });
+    }
+  }
+  if (Number.isInteger(runtimeConformanceOps) && runtimeConformanceOps > 50) {
+    for (let n = 50; n < runtimeConformanceOps; n += 1) {
+      stalePatterns.push({
+        label: `stale OpenAPI runtime conformance operation count (${n})`,
+        re: new RegExp(
+          `\\b${n}\`?(?:-operation\\s+(?:live[- ]PG|live\\s+PostgreSQL)|\\s+(?:live[- ]PG|live\\s+PostgreSQL\\s+18(?:\\.\\d+)?)\\s+(?:runtime[- ]conformance|validated)|\\s+operations?\\s+validated\\s+against\\s+live\\s+PostgreSQL)`,
+          'i',
+        ),
+      });
+    }
+  }
   if (legacyDigest && legacyDigest !== migrationsSha) {
     stalePatterns.push({
       label: `stale legacy migration digest (${legacyDigest.slice(0, 12)}...)`,
@@ -780,7 +801,7 @@ export function checkDocEvidenceParity(root = ROOT) {
       for (const pat of stalePatterns) {
         if (pat.re.test(line)) {
           errors.push(
-            `[doc-evidence-parity] ${relPath}:${i + 1} contains ${pat.label} outside a commit-pinned historical receipt. Update it to match docs/RELEASE-EVIDENCE.json (${migrationsCount} migrations, ${rlsTables} FORCE RLS tables, ${mcpTotal} MCP tools, ${founderJourneys} journeys, ${browserFlows} flows, digest ${migrationsSha}).`,
+            `[doc-evidence-parity] ${relPath}:${i + 1} contains ${pat.label} outside a commit-pinned historical receipt. Update it to match docs/RELEASE-EVIDENCE.json (${migrationsCount} migrations, ${rlsTables} FORCE RLS tables, ${mcpTotal} MCP tools, ${founderJourneys} journeys, ${browserFlows} flows${Number.isInteger(openapiSchemas) ? `, ${openapiSchemas} schemas` : ''}${Number.isInteger(runtimeConformanceOps) ? `, ${runtimeConformanceOps} conformance ops` : ''}, digest ${migrationsSha}).`,
           );
         }
       }
@@ -804,6 +825,40 @@ export function checkDocEvidenceParity(root = ROOT) {
     }
     if (Number.isInteger(browserFlows) && !new RegExp(`\`?${browserFlows}\`?(?:-flow|\\s+(?:Playwright\\s+)?(?:Chromium\\s+)?flows?)\\b`, 'i').test(readme)) {
       errors.push(`[doc-evidence-parity] README.md must reference current Chromium E2E flow count (${browserFlows} flows).`);
+    }
+    if (Number.isInteger(openapiSchemas) && !new RegExp(`\`?${openapiSchemas}\`?\\s+(?:component\\s+|OpenAPI\\s+)?schemas?\\b`, 'i').test(readme)) {
+      errors.push(`[doc-evidence-parity] README.md must reference current OpenAPI schema count (${openapiSchemas} schemas).`);
+    }
+    if (
+      Number.isInteger(runtimeConformanceOps) &&
+      !new RegExp(
+        `\`?${runtimeConformanceOps}\`?(?:-operation|\\s+(?:live[- ]PG|live\\s+PostgreSQL\\s+18(?:\\.\\d+)?|operations?))`,
+        'i',
+      ).test(readme)
+    ) {
+      errors.push(
+        `[doc-evidence-parity] README.md must reference current OpenAPI runtime conformance count (${runtimeConformanceOps} operations).`,
+      );
+    }
+  }
+
+  for (const relPath of ['docs/KNOWN-LIMITATIONS.md', 'docs/OSS-RELEASE-CHECKLIST.md', 'docs/ARCHITECTURE.md']) {
+    const fullPath = path.join(root, relPath);
+    if (!existsSync(fullPath)) continue;
+    const text = readFileSync(fullPath, 'utf8');
+    if (Number.isInteger(openapiSchemas) && !new RegExp(`\`?${openapiSchemas}\`?\\s+(?:component\\s+|OpenAPI\\s+)?schemas?\\b`, 'i').test(text)) {
+      errors.push(`[doc-evidence-parity] ${relPath} must reference current OpenAPI schema count (${openapiSchemas} schemas).`);
+    }
+    if (
+      Number.isInteger(runtimeConformanceOps) &&
+      !new RegExp(
+        `\`?${runtimeConformanceOps}\`?(?:-operation|\\s+(?:live[- ]PG|live\\s+PostgreSQL\\s+18(?:\\.\\d+)?|operations?|distinct\\s+operations?))`,
+        'i',
+      ).test(text)
+    ) {
+      errors.push(
+        `[doc-evidence-parity] ${relPath} must reference current OpenAPI runtime conformance count (${runtimeConformanceOps} operations).`,
+      );
     }
   }
 

@@ -583,6 +583,71 @@ test('doc evidence parity guard blocks stale migration/RLS counts and digests wh
     );
     const wave15PassRes = runCli();
     assert.equal(wave15PassRes.status, 0, `expected CLI pass on synced Wave 15C docs, got stderr=${wave15PassRes.stderr}`);
+
+    // 8. Wave 16C counts (43 migrations, 112 FORCE RLS tables, 78 journeys, 705 schemas, 85 conformance ops) catch stale 74 journeys, 702 schemas, and 70 conformance ops
+    writeFileSync(
+      path.join(dir, 'docs/RELEASE-EVIDENCE.json'),
+      JSON.stringify({
+        migrations_count: 43,
+        migrations_sha256: currentSha,
+        rls_tenant_tables: 112,
+        openapi: {
+          schemas: 705,
+          openapi_runtime_conformance_operations_verified: 85,
+        },
+        mcp: { total_tools: 104 },
+        suites: { founder_journeys: 78, browser_e2e_flows: 16 },
+        docker_verification: {
+          commit: 'abcdef1234567890abcdef1234567890abcdef12',
+          migrations_count: 38,
+          migrations_sha256: legacySha,
+          rls_tenant_tables: 103,
+        },
+      }),
+    );
+    writeFileSync(
+      path.join(dir, 'README.md'),
+      'Core CRM runs `112` FORCE RLS tables across `43` migrations with `104` tools, `78` live PostgreSQL 18 journeys, `16` Chromium flows, `702` schemas, and `70` live-PG runtime-conformance operations.\n',
+    );
+    writeFileSync(
+      path.join(dir, 'docs/KNOWN-LIMITATIONS.md'),
+      `Current schema: 43 migrations, 112 FORCE RLS tables, 702 component schemas, 70 operations validated against live PostgreSQL, digest ${currentSha}.\n`,
+    );
+    writeFileSync(
+      path.join(dir, 'docs/OSS-RELEASE-CHECKLIST.md'),
+      `Current release candidate: 112 tenant tables across 43 migrations, 74 journeys, 702 schemas, 85 live-PG operations (${currentSha}).\n`,
+    );
+    writeFileSync(
+      path.join(dir, 'docs/ARCHITECTURE.md'),
+      'Topology: 112 FORCE RLS tables across 43 migrations, 705 component schemas, 85 live-PG runtime conformance operations.\n',
+    );
+    writeFileSync(
+      path.join(dir, 'CONTRIBUTING.md'),
+      'Current contributor note: 43 migrations, 112 FORCE RLS tables, 78 journeys, and 16 flows.\n',
+    );
+    const wave16StaleRes = runCli();
+    assert.equal(wave16StaleRes.status, 1, `expected CLI failure on stale Wave 16C counts, got status=${wave16StaleRes.status}`);
+    assert.match(wave16StaleRes.stderr, /README\.md:1.*stale OpenAPI schema count \(702\)/);
+    assert.match(wave16StaleRes.stderr, /README\.md:1.*stale OpenAPI runtime conformance operation count \(70\)/);
+    assert.match(wave16StaleRes.stderr, /README\.md must reference current OpenAPI schema count \(705/);
+    assert.match(wave16StaleRes.stderr, /README\.md must reference current OpenAPI runtime conformance count \(85/);
+    assert.match(wave16StaleRes.stderr, /docs\/OSS-RELEASE-CHECKLIST\.md:1.*stale founder journey count \(74\)/);
+    assert.match(wave16StaleRes.stderr, /docs\/KNOWN-LIMITATIONS\.md:1.*stale OpenAPI schema count \(702\)/);
+
+    writeFileSync(
+      path.join(dir, 'README.md'),
+      'Core CRM runs `112` FORCE RLS tables across `43` migrations with `104` tools, `78` live PostgreSQL 18 journeys, `16` Chromium flows, `705` schemas, and an `85`-operation live PostgreSQL 18.7 runtime conformance suite.\n',
+    );
+    writeFileSync(
+      path.join(dir, 'docs/KNOWN-LIMITATIONS.md'),
+      `Current schema: 43 migrations, 112 FORCE RLS tables, 705 component schemas, 85 distinct operations validated against live PostgreSQL 18.7, digest ${currentSha}.\n`,
+    );
+    writeFileSync(
+      path.join(dir, 'docs/OSS-RELEASE-CHECKLIST.md'),
+      `Current release candidate: 112 tenant tables across 43 migrations, 78 journeys, 705 component schemas, 85 live-PG operations (${currentSha}).\n`,
+    );
+    const wave16PassRes = runCli();
+    assert.equal(wave16PassRes.status, 0, `expected CLI pass on synced Wave 16C docs, got stderr=${wave16PassRes.stderr}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

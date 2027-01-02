@@ -43,7 +43,7 @@ Run the narrowest test suite that exercises the behavior you changed before runn
 # Contracts, money, quote pricing, and README quote example
 pnpm --filter @archwayai/crm-contracts test
 
-# OpenAPI 3.1 contracts, modularity, and 1:1 TS + Python SDK parity
+# OpenAPI 3.1 contracts, modularity, and TypeScript/Python SDK route parity (342 methods, 61 excluded routes)
 node --test apps/api/test/openapi-strict-response-contracts.test.mjs apps/api/test/openapi-parameter-parity.test.mjs apps/api/test/app-modularity.test.mjs
 pnpm --filter @archwayai/crm-sdk test
 PYTHONPATH=packages/sdk-python python3 -m unittest discover -s packages/sdk-python/tests
@@ -76,7 +76,7 @@ pnpm run test:canonical-helpers-ratchet
 pnpm run test
 ```
 
-For full release verification against live PostgreSQL 18 and headless Chromium (`74` founder journeys and `16` Playwright flows), run:
+For full release verification against live PostgreSQL 18 and headless Chromium (`78` founder journeys and `16` Playwright flows), run:
 
 ```sh
 CRM_TEST_DATABASE_URL="$POSTGRES_ADMIN_URL" pnpm run verify:release

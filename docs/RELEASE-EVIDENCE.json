@@ -19,7 +19,7 @@
     ],
     "execution_receipt_note": "Commit-pinned execution receipts record historical verification runs with exact commit SHA, host label, platform, and UTC timestamp. Receipts remain pinned to their measured commit until re-run.",
     "ci_and_local_verification_scope": {
-      "founder_suite": "pnpm run verify:founder runs 74 journeys against live PostgreSQL 18 and loopback HTTP with deterministic local provider adapters",
+      "founder_suite": "pnpm run verify:founder runs 78 journeys against live PostgreSQL 18 and loopback HTTP with deterministic local provider adapters",
       "browser_e2e_suite": "CRM_REQUIRE_BROWSER=1 pnpm run verify:ui:prod runs 16 Playwright Chromium flows against live Next.js, Astro, crm-api, and PostgreSQL 18",
       "openapi_runtime_conformance": "apps/api/test/openapi-runtime-conformance-live-pg.test.mjs validates live PostgreSQL 18 HTTP JSON responses against OpenAPI 3.1 component schemas across core domains",
       "release_gate": "pnpm run verify:release enforces all 7 fail-closed gates with CRM_REQUIRE_PG=1 and CRM_REQUIRE_BROWSER=1",
@@ -62,8 +62,8 @@
     "structured_object_enforced": true
   },
   "suites": {
-    "founder_journeys": 74,
-    "founder_suite_lines": 16459,
+    "founder_journeys": 78,
+    "founder_suite_lines": 17885,
     "browser_e2e_flows": 16,
     "browser_e2e_lines": 4569
   },
