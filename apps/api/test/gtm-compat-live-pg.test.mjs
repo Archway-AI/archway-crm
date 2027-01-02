@@ -321,8 +321,8 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
               has_email: true,
               has_direct_phone: 'No',
               organization: {
-                name: 'Fjord Cold',
-                primary_domain: 'fjordcold.example',
+                name: 'Cascade Cold',
+                primary_domain: 'cascadecold.example',
               },
             },
             {

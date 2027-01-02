@@ -357,6 +357,24 @@ describe('@archwayai/crm-sdk', () => {
       truncIds.push(row.id);
     }
     assert.deepEqual(truncIds, ['row_1', 'row_2']);
+
+    let invalidCalls = 0;
+    const invalidClient = createCrmClient({
+      baseUrl: 'https://api.crm.archwayai.com',
+      token: 'acrm_ag.org_demo.abc123',
+      fetchImpl: async () => {
+        invalidCalls += 1;
+        return Response.json({ ok: true, rows: [], nextCursor: null });
+      },
+    });
+    for (const badMaxPages of [1.5, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await assert.rejects(async () => {
+        for await (const _row of invalidClient.iterateRecords('company', { maxPages: badMaxPages })) {
+          // should reject before fetching
+        }
+      }, RangeError);
+    }
+    assert.equal(invalidCalls, 0, 'invalid maxPages must fail closed before any HTTP request');
   });
 
   it('throws PaginationCursorLoopError on echoed initial cursor, key-reordered duplicate cursor, or cursor cycle', async () => {

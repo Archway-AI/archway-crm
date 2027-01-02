@@ -471,6 +471,7 @@ export async function confirmOutboundMailIntentDelivered(
         `DELETE FROM public.crm_rest_idempotency_keys
          WHERE org_id = $1
            AND idempotency_key = $2
+           AND actor_scope LIKE '%:POST:/v1/objects/%/compose-email'
            AND (state <> 'completed' OR status_code >= 400)`,
         [ctx.orgId, restKey],
       );
@@ -592,6 +593,7 @@ export async function releaseOutboundMailIntentForRetry(
         `DELETE FROM public.crm_rest_idempotency_keys
          WHERE org_id = $1
            AND idempotency_key = $2
+           AND actor_scope LIKE '%:POST:/v1/objects/%/compose-email'
            AND (state <> 'completed' OR status_code >= 400)`,
         [ctx.orgId, restKey],
       );

@@ -1193,7 +1193,7 @@ export async function mergeRecordsReversible(
     }
 
     // Commercial dependency merge guard for deals: never archive a losing deal that still owns
-    // sent/accepted/in-flight quotes, active buyer rooms, pending e-signers, or linked subscriptions.
+    // pending_approval/sent/accepted/in-flight quotes, active buyer rooms, pending e-signers, or linked subscriptions.
     if (objectSlug === 'deal') {
       const blockingQuotesRes = await client.query<{
         id: string;
@@ -1229,7 +1229,7 @@ export async function mergeRecordsReversible(
          FROM public.crm_quotes q
          WHERE q.deal_id = $1
            AND (
-             q.status IN ('sent', 'accepted')
+             q.status IN ('pending_approval', 'sent', 'accepted')
              OR q.delivery_status IN ('queued', 'delivery_uncertain', 'provider_accepted', 'delivered')
              OR (
                q.status NOT IN ('expired', 'superseded')

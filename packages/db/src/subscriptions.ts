@@ -275,6 +275,7 @@ export interface CanonicalCohortRow {
   starting_subscriptions: number;
   starting_customers: number;
   starting_arr_cents: number;
+  customer_cohort_starting_arr_cents: number;
   retained_subscriptions: number;
   retained_customers: number;
   current_arr_cents: number;
@@ -3239,6 +3240,7 @@ interface RawCohortCellRow {
   starting_subscriptions: number;
   starting_customers: number;
   starting_arr_cents: string;
+  customer_cohort_starting_arr_cents: string;
   current_retained_subscriptions: number;
   current_retained_customers: number;
   current_arr_cents: string;
@@ -3262,6 +3264,7 @@ function assembleCohortRows(rows: ReadonlyArray<RawCohortCellRow>): CanonicalCoh
     const currency = r.currency.toUpperCase();
     const key = `${currency}\u0000${r.cohort_start}`;
     const startingArr = toSafeInt(r.starting_arr_cents);
+    const customerCohortStartingArr = toSafeInt(r.customer_cohort_starting_arr_cents);
     const startingSubs = toSafeInt(r.starting_subscriptions);
     const startingCustomers = toSafeInt(r.starting_customers);
     const currentRetainedSubs = toSafeInt(r.current_retained_subscriptions);
@@ -3275,14 +3278,14 @@ function assembleCohortRows(rows: ReadonlyArray<RawCohortCellRow>): CanonicalCoh
     const retainedCustomerArr = toSafeInt(r.customer_cohort_retained_arr_cents);
     const customerGrrRetainedArr = toSafeInt(r.customer_cohort_grr_retained_arr_cents);
 
-    const cellCustomerNrrBps = computeBpsExact(retainedCustomerArr, startingArr);
-    const cellCustomerGrrBps = computeBpsExact(customerGrrRetainedArr, startingArr);
+    const cellCustomerNrrBps = computeBpsExact(retainedCustomerArr, customerCohortStartingArr);
+    const cellCustomerGrrBps = computeBpsExact(customerGrrRetainedArr, customerCohortStartingArr);
     const cellSubRetentionBps = computeBpsExact(retainedSubArr, startingArr);
 
     let cohort = byKey.get(key);
     if (!cohort) {
-      const rowCustomerNrrBps = computeBpsExact(currentCustomerArr, startingArr);
-      const rowCustomerGrrBps = computeBpsExact(currentCustomerGrrArr, startingArr);
+      const rowCustomerNrrBps = computeBpsExact(currentCustomerArr, customerCohortStartingArr);
+      const rowCustomerGrrBps = computeBpsExact(currentCustomerGrrArr, customerCohortStartingArr);
       const rowSubRetentionBps = computeBpsExact(currentSubArr, startingArr);
       cohort = {
         cohort_period: r.cohort_period,
@@ -3291,6 +3294,7 @@ function assembleCohortRows(rows: ReadonlyArray<RawCohortCellRow>): CanonicalCoh
         starting_subscriptions: startingSubs,
         starting_customers: startingCustomers,
         starting_arr_cents: startingArr,
+        customer_cohort_starting_arr_cents: customerCohortStartingArr,
         retained_subscriptions: currentRetainedSubs,
         retained_customers: currentRetainedCustomers,
         current_arr_cents: currentCustomerArr,
@@ -3690,32 +3694,67 @@ export async function getCanonicalSaasMetrics(
            AND s.status <> 'paused'
            AND NOT (s.status = 'pending' AND s.current_arr_cents > 0)
        ),
-       cohorts AS (
+       customer_first_cohort AS (
+         SELECT
+           currency,
+           company_id,
+           MIN(cohort_start) AS first_cohort_start
+         FROM base_subs
+         WHERE initial_arr_cents > 0
+         GROUP BY currency, company_id
+       ),
+       cohort_customers AS (
+         SELECT
+           bs.currency,
+           bs.cohort_start,
+           bs.company_id,
+           COALESCE(SUM(bs.initial_arr_cents), 0)::bigint AS start_arr_cents
+         FROM base_subs bs
+         JOIN customer_first_cohort cfc
+           ON cfc.currency = bs.currency
+          AND cfc.company_id = bs.company_id
+          AND cfc.first_cohort_start = bs.cohort_start
+         GROUP BY bs.currency, bs.cohort_start, bs.company_id
+       ),
+       cohort_customer_totals AS (
          SELECT
            currency,
            cohort_start,
+           COUNT(*)::int AS starting_customers,
+           COALESCE(SUM(start_arr_cents), 0)::bigint AS customer_cohort_starting_arr_cents
+         FROM cohort_customers
+         GROUP BY currency, cohort_start
+       ),
+       cohorts AS (
+         SELECT
+           bs.currency,
+           bs.cohort_start,
            CASE
              WHEN $2 = 'quarter' THEN
-               EXTRACT(YEAR FROM cohort_start)::int::text || '-Q' || EXTRACT(QUARTER FROM cohort_start)::int::text
+               EXTRACT(YEAR FROM bs.cohort_start)::int::text || '-Q' || EXTRACT(QUARTER FROM bs.cohort_start)::int::text
              ELSE
-               to_char(cohort_start, 'YYYY-MM')
+               to_char(bs.cohort_start, 'YYYY-MM')
            END AS cohort_period,
            COUNT(*)::int AS starting_subscriptions,
-           COUNT(DISTINCT company_id)::int AS starting_customers,
-           COALESCE(SUM(initial_arr_cents), 0)::bigint AS starting_arr_cents,
+           COALESCE(cct.starting_customers, 0)::int AS starting_customers,
+           COALESCE(SUM(bs.initial_arr_cents), 0)::bigint AS starting_arr_cents,
+           COALESCE(cct.customer_cohort_starting_arr_cents, 0)::bigint AS customer_cohort_starting_arr_cents,
            LEAST(
              24,
              CASE
                WHEN $2 = 'quarter' THEN
-                 ((EXTRACT(YEAR FROM date_trunc('quarter', $1::date))::int - EXTRACT(YEAR FROM cohort_start)::int) * 4)
-                 + (EXTRACT(QUARTER FROM date_trunc('quarter', $1::date))::int - EXTRACT(QUARTER FROM cohort_start)::int)
+                 ((EXTRACT(YEAR FROM date_trunc('quarter', $1::date))::int - EXTRACT(YEAR FROM bs.cohort_start)::int) * 4)
+                 + (EXTRACT(QUARTER FROM date_trunc('quarter', $1::date))::int - EXTRACT(QUARTER FROM bs.cohort_start)::int)
                ELSE
-                 ((EXTRACT(YEAR FROM date_trunc('month', $1::date))::int - EXTRACT(YEAR FROM cohort_start)::int) * 12)
-                 + (EXTRACT(MONTH FROM date_trunc('month', $1::date))::int - EXTRACT(MONTH FROM cohort_start)::int)
+                 ((EXTRACT(YEAR FROM date_trunc('month', $1::date))::int - EXTRACT(YEAR FROM bs.cohort_start)::int) * 12)
+                 + (EXTRACT(MONTH FROM date_trunc('month', $1::date))::int - EXTRACT(MONTH FROM bs.cohort_start)::int)
              END
            )::int AS max_period_idx
-         FROM base_subs
-         GROUP BY currency, cohort_start
+         FROM base_subs bs
+         LEFT JOIN cohort_customer_totals cct
+           ON cct.currency = bs.currency
+          AND cct.cohort_start = bs.cohort_start
+         GROUP BY bs.currency, bs.cohort_start, cct.starting_customers, cct.customer_cohort_starting_arr_cents
        ),
        cohort_summary AS (
          SELECT
@@ -3734,15 +3773,6 @@ export async function getCanonicalSaasMetrics(
            LIMIT 1
          ) end_snap ON true
          GROUP BY bs.currency, bs.cohort_start
-       ),
-       cohort_customers AS (
-         SELECT
-           currency,
-           cohort_start,
-           company_id,
-           COALESCE(SUM(initial_arr_cents), 0)::bigint AS start_arr_cents
-         FROM base_subs
-         GROUP BY currency, cohort_start, company_id
        ),
        cohort_customer_summary AS (
          SELECT
@@ -3780,6 +3810,7 @@ export async function getCanonicalSaasMetrics(
            c.starting_subscriptions,
            c.starting_customers,
            c.starting_arr_cents,
+           c.customer_cohort_starting_arr_cents,
            gs.period_idx,
            LEAST(
              $1::date,
@@ -3806,6 +3837,7 @@ export async function getCanonicalSaasMetrics(
          cp.starting_subscriptions,
          cp.starting_customers,
          cp.starting_arr_cents::text AS starting_arr_cents,
+         cp.customer_cohort_starting_arr_cents::text AS customer_cohort_starting_arr_cents,
          COALESCE(cs.current_retained_subscriptions, 0)::int AS current_retained_subscriptions,
          COALESCE(ccs.current_retained_customers, 0)::int AS current_retained_customers,
          COALESCE(cs.current_arr_cents, 0)::text AS current_arr_cents,
@@ -3825,7 +3857,7 @@ export async function getCanonicalSaasMetrics(
        JOIN cohort_summary cs
          ON cs.currency = cp.currency
         AND cs.cohort_start = cp.cohort_start
-       JOIN cohort_customer_summary ccs
+       LEFT JOIN cohort_customer_summary ccs
          ON ccs.currency = cp.currency
         AND ccs.cohort_start = cp.cohort_start
        LEFT JOIN LATERAL (
@@ -4378,31 +4410,61 @@ export async function getCanonicalSaasMetrics(
                AND s.status <> 'paused'
                AND NOT (s.status = 'pending' AND s.current_arr_cents > 0)
            ),
-           cohorts AS (
+           customer_first_cohort AS (
+             SELECT
+               company_id,
+               MIN(cohort_start) AS first_cohort_start
+             FROM base_subs
+             WHERE initial_arr_cents > 0
+             GROUP BY company_id
+           ),
+           cohort_customers AS (
+             SELECT
+               bs.cohort_start,
+               bs.company_id,
+               COALESCE(SUM(bs.initial_arr_cents), 0)::bigint AS start_arr_cents
+             FROM base_subs bs
+             JOIN customer_first_cohort cfc
+               ON cfc.company_id = bs.company_id
+              AND cfc.first_cohort_start = bs.cohort_start
+             GROUP BY bs.cohort_start, bs.company_id
+           ),
+           cohort_customer_totals AS (
              SELECT
                cohort_start,
+               COUNT(*)::int AS starting_customers,
+               COALESCE(SUM(start_arr_cents), 0)::bigint AS customer_cohort_starting_arr_cents
+             FROM cohort_customers
+             GROUP BY cohort_start
+           ),
+           cohorts AS (
+             SELECT
+               bs.cohort_start,
                CASE
                  WHEN $2 = 'quarter' THEN
-                   EXTRACT(YEAR FROM cohort_start)::int::text || '-Q' || EXTRACT(QUARTER FROM cohort_start)::int::text
+                   EXTRACT(YEAR FROM bs.cohort_start)::int::text || '-Q' || EXTRACT(QUARTER FROM bs.cohort_start)::int::text
                  ELSE
-                   to_char(cohort_start, 'YYYY-MM')
+                   to_char(bs.cohort_start, 'YYYY-MM')
                END AS cohort_period,
                COUNT(*)::int AS starting_subscriptions,
-               COUNT(DISTINCT company_id)::int AS starting_customers,
-               COALESCE(SUM(initial_arr_cents), 0)::bigint AS starting_arr_cents,
+               COALESCE(cct.starting_customers, 0)::int AS starting_customers,
+               COALESCE(SUM(bs.initial_arr_cents), 0)::bigint AS starting_arr_cents,
+               COALESCE(cct.customer_cohort_starting_arr_cents, 0)::bigint AS customer_cohort_starting_arr_cents,
                LEAST(
                  24,
                  CASE
                    WHEN $2 = 'quarter' THEN
-                     ((EXTRACT(YEAR FROM date_trunc('quarter', $1::date))::int - EXTRACT(YEAR FROM cohort_start)::int) * 4)
-                     + (EXTRACT(QUARTER FROM date_trunc('quarter', $1::date))::int - EXTRACT(QUARTER FROM cohort_start)::int)
+                     ((EXTRACT(YEAR FROM date_trunc('quarter', $1::date))::int - EXTRACT(YEAR FROM bs.cohort_start)::int) * 4)
+                     + (EXTRACT(QUARTER FROM date_trunc('quarter', $1::date))::int - EXTRACT(QUARTER FROM bs.cohort_start)::int)
                    ELSE
-                     ((EXTRACT(YEAR FROM date_trunc('month', $1::date))::int - EXTRACT(YEAR FROM cohort_start)::int) * 12)
-                     + (EXTRACT(MONTH FROM date_trunc('month', $1::date))::int - EXTRACT(MONTH FROM cohort_start)::int)
+                     ((EXTRACT(YEAR FROM date_trunc('month', $1::date))::int - EXTRACT(YEAR FROM bs.cohort_start)::int) * 12)
+                     + (EXTRACT(MONTH FROM date_trunc('month', $1::date))::int - EXTRACT(MONTH FROM bs.cohort_start)::int)
                  END
                )::int AS max_period_idx
-             FROM base_subs
-             GROUP BY cohort_start
+             FROM base_subs bs
+             LEFT JOIN cohort_customer_totals cct
+               ON cct.cohort_start = bs.cohort_start
+             GROUP BY bs.cohort_start, cct.starting_customers, cct.customer_cohort_starting_arr_cents
            ),
            cohort_summary AS (
              SELECT
@@ -4420,14 +4482,6 @@ export async function getCanonicalSaasMetrics(
                LIMIT 1
              ) end_snap ON true
              GROUP BY bs.cohort_start
-           ),
-           cohort_customers AS (
-             SELECT
-               cohort_start,
-               company_id,
-               COALESCE(SUM(initial_arr_cents), 0)::bigint AS start_arr_cents
-             FROM base_subs
-             GROUP BY cohort_start, company_id
            ),
            cohort_customer_summary AS (
              SELECT
@@ -4463,6 +4517,7 @@ export async function getCanonicalSaasMetrics(
                c.starting_subscriptions,
                c.starting_customers,
                c.starting_arr_cents,
+               c.customer_cohort_starting_arr_cents,
                gs.period_idx,
                LEAST(
                  $1::date,
@@ -4489,6 +4544,7 @@ export async function getCanonicalSaasMetrics(
              cp.starting_subscriptions,
              cp.starting_customers,
              cp.starting_arr_cents::text AS starting_arr_cents,
+             cp.customer_cohort_starting_arr_cents::text AS customer_cohort_starting_arr_cents,
              COALESCE(cs.current_retained_subscriptions, 0)::int AS current_retained_subscriptions,
              COALESCE(ccs.current_retained_customers, 0)::int AS current_retained_customers,
              COALESCE(cs.current_arr_cents, 0)::text AS current_arr_cents,
@@ -4506,7 +4562,7 @@ export async function getCanonicalSaasMetrics(
              COALESCE(cagg.customer_cohort_grr_retained_arr_cents, 0)::text AS customer_cohort_grr_retained_arr_cents
            FROM cohort_periods cp
            JOIN cohort_summary cs ON cs.cohort_start = cp.cohort_start
-           JOIN cohort_customer_summary ccs ON ccs.cohort_start = cp.cohort_start
+           LEFT JOIN cohort_customer_summary ccs ON ccs.cohort_start = cp.cohort_start
            LEFT JOIN LATERAL (
              SELECT
                COUNT(*) FILTER (WHERE COALESCE(snap.arr_cents, 0) > 0)::int AS retained_subscriptions,

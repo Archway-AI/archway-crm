@@ -16,7 +16,6 @@ import {
   classifyMailSendError,
   MailPolicyError,
   resolveOutboundRecordReplyTo,
-  transportSupportsProviderIdempotency,
   type TransactionalMailTransport,
 } from '@archwayai/crm-mail';
 import type { AskProposedAction } from '@archwayai/crm-workers';

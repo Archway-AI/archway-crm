@@ -10,12 +10,14 @@ import {
   CrmRepository,
   getCanonicalSaasMetrics,
   getOutboundMailIntent,
+  mergeApolloEnrichmentResults,
   mergeRecordsReversible,
   undoRecordMerge,
+  upsertApolloSearchProspects,
   withOrgReadQuery,
 } from '@archwayai/crm-db';
 import { MailTransportError } from '@archwayai/crm-mail';
-import { runOrgMailboxBackfillTick } from '@archwayai/crm-workers';
+import { enrichApolloProspects, runOrgMailboxBackfillTick } from '@archwayai/crm-workers';
 import { createCrmApp } from '../dist/index.js';
 import { FixtureEvents } from './fixture-events.mjs';
 
@@ -180,7 +182,16 @@ describe(
         ),
       );
 
-      // 5. Explicit operator release-for-retry unlocks retry cleanly
+      // 5. Explicit operator release-for-retry unlocks compose-email retry cleanly WITHOUT deleting unrelated endpoint idempotency keys
+      const unrelatedSubRes = await app2.fetch(
+        new Request('http://local/v1/subscriptions', {
+          method: 'POST',
+          headers: authHeaders(orgId, { 'idempotency-key': idemKey1 }),
+          body: JSON.stringify({}),
+        }),
+      );
+      assert.equal(unrelatedSubRes.status, 422, 'expected 422 validation error to seed >=400 unrelated idempotency row');
+
       const releaseRes = await app2.fetch(
         new Request(
           `http://local/v1/ops/delivery-health/outbound-mail/${encodeURIComponent(intentKey1)}/release-for-retry`,
@@ -195,6 +206,22 @@ describe(
       const releaseJson = await releaseRes.json();
       assert.equal(releaseJson.already_resolved, false);
       assert.equal(releaseJson.intent.state, 'failed');
+
+      const unrelatedKeysAfterRelease = await withOrgReadQuery(
+        appPool,
+        orgId,
+        `SELECT actor_scope FROM public.crm_rest_idempotency_keys WHERE idempotency_key = $1`,
+        [idemKey1],
+      );
+      assert.ok(
+        unrelatedKeysAfterRelease.rows.some((r) => String(r.actor_scope).includes(':POST:/v1/subscriptions')),
+        'release-for-retry must NOT clear unrelated endpoint idempotency keys',
+      );
+      assert.equal(
+        unrelatedKeysAfterRelease.rows.some((r) => String(r.actor_scope).includes('/compose-email')),
+        false,
+        'release-for-retry must clear the failed compose-email idempotency key',
+      );
 
       const retryAfterRelease = await app2.fetch(
         new Request(composeUrl, {
@@ -342,6 +369,38 @@ describe(
           err.details.blocking_quote_ids.includes(String(quote1.id)),
       );
 
+      // (a2) Losing deal with an in-flight 'pending_approval' quote MUST also be rejected with 409 MERGE_COMMERCIAL_DEPENDENCY
+      const dealWithPendingApprovalQuote = await repo.createRecord(ctx, 'deal', {
+        title: 'Deal With Pending Approval Quote',
+        company_id: company.id,
+        amount_cents: 180_000,
+        currency: 'USD',
+      });
+      const { quote: pendingApprovalQuote } = await repo.createQuote(ctx, String(dealWithPendingApprovalQuote.id), {
+        title: 'Pending Ledger Quote',
+        currency: 'USD',
+        recipient_email: 'approvals@commguard.example',
+        line_items: [{ name: 'Pro Seat Pack', quantity: 1, unit_price_cents: 180_000, billing_interval: 'annual' }],
+      });
+      await repo.markQuotePendingApproval(ctx, String(pendingApprovalQuote.id), {
+        ledgerActionId: `act_pend_${randomUUID().slice(0, 8)}`,
+        approvalUrl: 'https://ledger.archway.example/approvals/1',
+      });
+      await assert.rejects(
+        () =>
+          mergeRecordsReversible(appPool, ctx, {
+            objectSlug: 'deal',
+            winnerId: String(dealWinner.id),
+            loserId: String(dealWithPendingApprovalQuote.id),
+            reason: 'Attempted merge stranding pending_approval quote',
+          }),
+        (err) =>
+          err.status === 409 &&
+          err.code === 'MERGE_COMMERCIAL_DEPENDENCY' &&
+          Array.isArray(err.details?.blocking_quote_ids) &&
+          err.details.blocking_quote_ids.includes(String(pendingApprovalQuote.id)),
+      );
+
       // (b) Two concurrent DB connections racing deal merge against public quote acceptance
       const rawPortalToken = `pt1.${orgId}.${randomBytes(12).toString('hex')}.${randomBytes(8).toString('hex')}`;
       const tokenSha256 = createHash('sha256').update(rawPortalToken).digest('hex');
@@ -426,6 +485,14 @@ describe(
           repo.reserveQuoteIssueDispatch(ctx, String(draftQuote.id), {
             provider: 'resend',
             recipientEmail: 'draft@commguard.example',
+          }),
+        (err) => err.status === 409 && err.code === 'DEAL_ARCHIVED_OR_MERGED',
+      );
+
+      await assert.rejects(
+        () =>
+          repo.markQuotePendingApproval(ctx, String(draftQuote.id), {
+            ledgerActionId: `act_arch_pend_${randomUUID().slice(0, 8)}`,
           }),
         (err) => err.status === 409 && err.code === 'DEAL_ARCHIVED_OR_MERGED',
       );
@@ -983,6 +1050,296 @@ describe(
         assert.equal(cons.new_business_mrr_cents, 6_000);
         assert.equal(cons.churn_mrr_cents, 10_000);
       }
+
+      // Scenario D: Monthly Cohort Retention Matrix — existing Jan customer ($100/mo) adds Feb add-on ($50/mo) then churns add-on in Mar ($0).
+      // Verifies Jan customer is NEVER double-counted into Feb's customer cohort (non-overlapping org ARR across cohorts) in BOTH cohorts and consolidated_cohorts.
+      {
+        const orgId = makeOrgId('p17d');
+        const api = makeApi(orgId);
+        const compJan = (await api('POST', '/v1/objects/company/records', { name: 'Jan Cohort Co', currency: 'USD' })).json.record;
+
+        assert.equal(
+          (
+            await api('POST', '/v1/subscriptions', {
+              company_id: compJan.id,
+              plan_name: 'Core Plan',
+              currency: 'USD',
+              billing_interval: 'monthly',
+              current_arr_cents: 120_000,
+              current_mrr_cents: 10_000,
+              started_on: '2026-01-01',
+              current_term_start: '2026-01-01',
+              current_term_end: '2027-01-01',
+            })
+          ).status,
+          201,
+        );
+        const addonSub = (
+          await api('POST', '/v1/subscriptions', {
+            company_id: compJan.id,
+            plan_name: 'Feb Add-on',
+            currency: 'USD',
+            billing_interval: 'monthly',
+            current_arr_cents: 60_000,
+            current_mrr_cents: 5_000,
+            started_on: '2026-02-01',
+            current_term_start: '2026-02-01',
+            current_term_end: '2027-02-01',
+          })
+        ).json.subscription;
+        assert.equal(
+          (
+            await api('POST', `/v1/subscriptions/${addonSub.id}/revisions`, {
+              event_type: 'churn',
+              effective_from: '2026-03-01',
+              currency: 'USD',
+              new_arr_cents: 0,
+              new_mrr_cents: 0,
+            })
+          ).status,
+          201,
+        );
+
+        const metricsMar = await getCanonicalSaasMetrics(
+          appPool,
+          { orgId, actorId: 'founder-w15b', actorKind: 'person', sourceKind: 'api', role: 'admin' },
+          { startDate: '2026-01-01', endDate: '2026-03-31', cohortGrain: 'month', targetCurrency: 'USD' },
+        );
+        assert.equal(metricsMar.by_currency[0].active_arr_cents, 120_000);
+        assert.equal(metricsMar.consolidated.active_arr_cents, 120_000);
+
+        for (const cohortList of [metricsMar.cohorts, metricsMar.consolidated_cohorts]) {
+          assert.ok(Array.isArray(cohortList));
+          const jan = cohortList.find((c) => c.cohort_period === '2026-01');
+          const feb = cohortList.find((c) => c.cohort_period === '2026-02');
+          assert.ok(jan && feb, 'expected both 2026-01 and 2026-02 cohorts');
+
+          // Jan cohort owns Customer Jan ($120k starting ARR)
+          assert.equal(jan.starting_customers, 1);
+          assert.equal(jan.starting_subscriptions, 1);
+          assert.equal(jan.starting_arr_cents, 120_000);
+          assert.equal(jan.customer_cohort_starting_arr_cents, 120_000);
+          assert.equal(jan.current_arr_cents, 120_000);
+          assert.equal(jan.customer_cohort_nrr_pct, 100);
+          assert.equal(jan.gross_retention_pct, 100);
+          assert.equal(jan.subscription_cohort_retention_pct, 100);
+          assert.equal(jan.periods[0].period_label, '2026-01');
+          assert.equal(jan.periods[0].customer_cohort_nrr_pct, 100);
+          assert.equal(jan.periods[1].period_label, '2026-02');
+          assert.equal(jan.periods[1].customer_cohort_nrr_pct, 150);
+          assert.equal(jan.periods[1].gross_retention_pct, 100);
+          assert.equal(jan.periods[1].subscription_cohort_retention_pct, 100);
+          assert.equal(jan.periods[1].customer_cohort_retained_arr_cents, 180_000);
+          assert.equal(jan.periods[2].period_label, '2026-03');
+          assert.equal(jan.periods[2].customer_cohort_nrr_pct, 100);
+          assert.equal(jan.periods[2].gross_retention_pct, 100);
+          assert.equal(jan.periods[2].subscription_cohort_retention_pct, 100);
+          assert.equal(jan.periods[2].customer_cohort_retained_arr_cents, 120_000);
+
+          // Feb cohort has 0 newly acquired customers (existing Jan customer is NOT re-counted!)
+          assert.equal(feb.starting_customers, 0);
+          assert.equal(feb.starting_subscriptions, 1);
+          assert.equal(feb.starting_arr_cents, 60_000);
+          assert.equal(feb.customer_cohort_starting_arr_cents, 0);
+          assert.equal(feb.current_arr_cents, 0);
+          assert.equal(feb.customer_cohort_nrr_pct, null);
+          assert.equal(feb.gross_retention_pct, null);
+          assert.equal(feb.subscription_cohort_retention_pct, 0);
+          assert.equal(feb.periods[0].period_label, '2026-02');
+          assert.equal(feb.periods[0].customer_cohort_nrr_pct, null);
+          assert.equal(feb.periods[0].gross_retention_pct, null);
+          assert.equal(feb.periods[0].customer_cohort_retained_arr_cents, 0);
+          assert.equal(feb.periods[0].subscription_cohort_retention_pct, 100);
+          assert.equal(feb.periods[1].period_label, '2026-03');
+          assert.equal(feb.periods[1].customer_cohort_nrr_pct, null);
+          assert.equal(feb.periods[1].gross_retention_pct, null);
+          assert.equal(feb.periods[1].customer_cohort_retained_arr_cents, 0);
+          assert.equal(feb.periods[1].subscription_cohort_retention_pct, 0);
+
+          // Sum of cohort ARR across all cohorts equals actual total org ARR (never 2x!)
+          const totalCohortArr = cohortList.reduce((acc, c) => acc + c.current_arr_cents, 0);
+          assert.equal(totalCohortArr, 120_000);
+        }
+
+        // Also check as-of end of Feb (2026-02-28) when both Core ($120k) + Add-on ($60k) are active -> total org ARR = $180k, never $360k!
+        const metricsFeb = await getCanonicalSaasMetrics(
+          appPool,
+          { orgId, actorId: 'founder-w15b', actorKind: 'person', sourceKind: 'api', role: 'admin' },
+          { startDate: '2026-01-01', endDate: '2026-02-28', cohortGrain: 'month', targetCurrency: 'USD' },
+        );
+        assert.equal(metricsFeb.by_currency[0].active_arr_cents, 180_000);
+        for (const cohortList of [metricsFeb.cohorts, metricsFeb.consolidated_cohorts]) {
+          const totalFebCohortArr = cohortList.reduce((acc, c) => acc + c.current_arr_cents, 0);
+          assert.equal(totalFebCohortArr, 180_000);
+          const feb = cohortList.find((c) => c.cohort_period === '2026-02');
+          assert.equal(feb.starting_customers, 0);
+          assert.equal(feb.customer_cohort_nrr_pct, null);
+          assert.equal(feb.subscription_cohort_retention_pct, 100);
+        }
+
+        // Add a brand-new Feb customer ($200/mo = $240k ARR) to verify mixed expansion + new-customer cohort denominators stay separate!
+        const compFeb = (await api('POST', '/v1/objects/company/records', { name: 'Feb New Co', currency: 'USD' })).json.record;
+        assert.equal(
+          (
+            await api('POST', '/v1/subscriptions', {
+              company_id: compFeb.id,
+              plan_name: 'Feb Core',
+              currency: 'USD',
+              billing_interval: 'monthly',
+              current_arr_cents: 240_000,
+              current_mrr_cents: 20_000,
+              started_on: '2026-02-10',
+              current_term_start: '2026-02-10',
+              current_term_end: '2027-02-10',
+            })
+          ).status,
+          201,
+        );
+        const metricsMixed = await getCanonicalSaasMetrics(
+          appPool,
+          { orgId, actorId: 'founder-w15b', actorKind: 'person', sourceKind: 'api', role: 'admin' },
+          { startDate: '2026-01-01', endDate: '2026-03-31', cohortGrain: 'month', targetCurrency: 'USD' },
+        );
+        assert.equal(metricsMixed.by_currency[0].active_arr_cents, 360_000);
+        for (const cohortList of [metricsMixed.cohorts, metricsMixed.consolidated_cohorts]) {
+          const feb = cohortList.find((c) => c.cohort_period === '2026-02');
+          assert.equal(feb.starting_customers, 1);
+          assert.equal(feb.starting_subscriptions, 2);
+          assert.equal(feb.starting_arr_cents, 300_000);
+          assert.equal(feb.customer_cohort_starting_arr_cents, 240_000);
+          assert.equal(feb.current_arr_cents, 240_000);
+          assert.equal(feb.customer_cohort_nrr_pct, 100);
+          assert.equal(feb.gross_retention_pct, 100);
+          assert.equal(feb.subscription_cohort_retention_pct, 80);
+          assert.equal(feb.periods[0].customer_cohort_nrr_pct, 100);
+          assert.equal(feb.periods[0].subscription_cohort_retention_pct, 100);
+          assert.equal(feb.periods[1].customer_cohort_nrr_pct, 100);
+          assert.equal(feb.periods[1].subscription_cohort_retention_pct, 80);
+          const totalMixedArr = cohortList.reduce((acc, c) => acc + c.current_arr_cents, 0);
+          assert.equal(totalMixedArr, 360_000);
+        }
+      }
+    });
+
+    it('P1-6 live PG18: Apollo employer-domain change (alpha.example -> beta.example) classifies as probable_employment_change and preserves existing email untouched while matching prospect enriches cleanly', async () => {
+      const orgId = makeOrgId('p16');
+      const repo = new CrmRepository(appPool);
+      const ctx = {
+        orgId,
+        actorId: 'founder-w15b',
+        actorKind: 'person',
+        sourceKind: 'api',
+        role: 'admin',
+      };
+
+      const alphaCo = await repo.createRecord(ctx, 'company', {
+        name: 'Alpha Corp',
+        domain_norm: 'alpha.example',
+      });
+      const existingJane = await repo.createRecord(ctx, 'person', {
+        first_name: 'Jane',
+        last_name: 'Doe',
+        primary_email_norm: 'jane@alpha.example',
+        company_id: alphaCo.id,
+        custom_fields: { external_refs: { apollo_id: 'ap_live_jane' } },
+      });
+
+      const staged = await upsertApolloSearchProspects(appPool, ctx, [
+        {
+          apollo_id: 'ap_live_sam',
+          first_name: 'Sam',
+          last_name: null,
+          last_name_obfuscated: 'Ki***',
+          full_name: 'Sam Ki***',
+          title: 'Head of Ops',
+          email: null,
+          email_status: null,
+          has_email: true,
+          has_phone: false,
+          enrichment_required: true,
+          linkedin_url: null,
+          hq_region: 'Seattle, US',
+          phone: null,
+          company: {
+            name: 'Alpha Corp',
+            domain: 'alpha.example',
+            industry: 'Software',
+            employee_count: 100,
+            employee_band: '51-200',
+            linkedin_url: null,
+            logo_url: null,
+          },
+        },
+      ]);
+      assert.equal(staged.people, 1);
+      const samId = staged.person_ids[0];
+
+      const enrichOut = await enrichApolloProspects({
+        apiKey: 'apollo-w15b-live-pg',
+        targets: [
+          {
+            person_id: String(existingJane.id),
+            apollo_id: 'ap_live_jane',
+            first_name: 'Jane',
+            last_name: 'Doe',
+            email: 'jane@alpha.example',
+            domain: 'alpha.example',
+          },
+          {
+            person_id: samId,
+            apollo_id: 'ap_live_sam',
+            first_name: 'Sam',
+            domain: 'alpha.example',
+          },
+        ],
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              credits_consumed: 2,
+              matches: [
+                {
+                  id: 'ap_live_jane',
+                  first_name: 'Jane',
+                  last_name: 'Doe',
+                  email: 'jane.doe@beta.example',
+                  email_status: 'verified',
+                  organization: { name: 'Beta Corp', primary_domain: 'beta.example' },
+                },
+                {
+                  id: 'ap_live_sam',
+                  first_name: 'Sam',
+                  last_name: 'Kim',
+                  email: 'sam.kim@alpha.example',
+                  email_status: 'verified',
+                  organization: { name: 'Alpha Corp', primary_domain: 'alpha.example' },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      });
+
+      assert.equal(enrichOut.matches[0].matched, false);
+      assert.equal(enrichOut.matches[0].disposition, 'probable_employment_change');
+      assert.equal(enrichOut.matches[0].email, null);
+      assert.equal(enrichOut.matches[0].provenance.requires_review, true);
+      assert.equal(enrichOut.matches[1].matched, true);
+      assert.equal(enrichOut.matches[1].disposition, 'verified');
+      assert.equal(enrichOut.matches[1].email, 'sam.kim@alpha.example');
+
+      const merged = await mergeApolloEnrichmentResults(appPool, ctx, enrichOut.matches);
+      assert.equal(merged.enriched, 1);
+      assert.equal(merged.unresolved, 1);
+      const janeOutcome = merged.people.find((p) => p.person_id === String(existingJane.id));
+      assert.equal(janeOutcome.status, 'unresolved');
+      assert.equal(janeOutcome.reason, 'probable_employment_change');
+
+      const janeRow = (await repo.getRecord(ctx, 'person', String(existingJane.id))).record;
+      assert.equal(janeRow.primary_email_norm, 'jane@alpha.example', 'existing email must stay untouched on employment change');
+
+      const samRow = (await repo.getRecord(ctx, 'person', samId)).record;
+      assert.equal(samRow.primary_email_norm, 'sam.kim@alpha.example');
+      assert.equal(samRow.last_name, 'Kim');
     });
   },
 );

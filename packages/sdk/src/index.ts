@@ -113,7 +113,7 @@ export class PaginationLimitExceededError extends Error {
   readonly code = 'PAGINATION_LIMIT_EXCEEDED' as const;
   constructor(
     public readonly maxPages: number,
-    public readonly nextCursor: RecordQueryCursor,
+    public readonly nextCursor: RecordQueryCursor | string,
     public readonly pagesFetched: number,
     public readonly itemsYielded: number,
     message?: string,
@@ -268,10 +268,10 @@ export function createCrmClient(cfg: CrmClientConfig) {
       const { maxPages, allowTruncate = false, cursor: initialCursor, ...rest } = opts;
       let cap: number | null = null;
       if (maxPages !== undefined) {
-        if (!Number.isFinite(maxPages) || Math.floor(maxPages) < 1) {
+        if (!Number.isInteger(maxPages) || maxPages < 1) {
           throw new RangeError('maxPages must be a positive integer');
         }
-        cap = Math.floor(maxPages);
+        cap = maxPages;
       }
 
       let cursor: RecordQueryCursor | string | null | undefined = initialCursor;
