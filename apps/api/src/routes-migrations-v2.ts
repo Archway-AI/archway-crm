@@ -372,6 +372,9 @@ export function registerMigrationV2Routes(
       pipelineMap: parsed.pipeline_map,
       stageMap: parsed.stage_map,
       columnMaps: parsed.column_maps,
+      targetListName: parsed.target_list_name,
+      listName: parsed.list_name,
+      listFilename: parsed.list_filename,
       manifest: parsed.manifest,
     });
     return c.json({ ok: true, plan });
@@ -449,7 +452,7 @@ export function registerMigrationV2Routes(
       throw new CrmDomainError(422, 'INVALID_REQUEST', `Unsupported reconciliation format '${formatRaw}' (expected json or csv)`);
     }
     const reconciliation = await migrationsV2.getMigrationReconciliation(actor, jobId, {
-      includeItems: formatRaw === 'csv',
+      includeItems: true,
     });
     if (formatRaw === 'csv') {
       const csv = formatMigrationReconciliationCsv(reconciliation);

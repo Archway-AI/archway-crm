@@ -1,4 +1,5 @@
 import { readFileSync, writeFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import {
   CsvChunkRowTooLargeError,
   DEFAULT_MIGRATION_V2_CHUNK_MAX_BYTES,
@@ -229,7 +230,7 @@ export async function runCliImportCommand(
 
   if (!VALID_SOURCES.has(sourceRaw as MigrationV2Source) || (!useApiMode && !dbUrl)) {
     console.error(
-      'Usage: archway-crm import --source salesforce|hubspot|folk|attio|apollo|generic (--api-url <url> --token <token> | --database-url <appUrl>) [--org <orgId>] [--pipeline <slug>] [--dry-run] [--number-format auto|us|eu] [--date-format auto|iso|mdy|dmy] [--confirm-ambiguous-matches] [--preserve-custom-schema] [--owner-map file.json] [--pipeline-map file.json] [--stage-map file.json] [--reconciliation-out file.json] [--companies f.csv] [--people f.csv] [--deals f.csv] [--activities f.csv] [--lists f.csv]\n' +
+      'Usage: archway-crm import --source salesforce|hubspot|folk|attio|apollo|generic (--api-url <url> --token <token> | --database-url <appUrl>) [--org <orgId>] [--pipeline <slug>] [--dry-run] [--number-format auto|us|eu] [--date-format auto|iso|mdy|dmy] [--confirm-ambiguous-matches] [--preserve-custom-schema] [--target-list-name <name> | --list-name <name>] [--owner-map file.json] [--pipeline-map file.json] [--stage-map file.json] [--reconciliation-out file.json] [--companies f.csv] [--people f.csv] [--deals f.csv] [--activities f.csv] [--lists f.csv]\n' +
         '       archway-crm import status <jobId> [--api-url <url>] [--token <token>]\n' +
         '       archway-crm import rollback <jobId> [--force] [--dry-run] [--api-url <url>] [--token <token>]',
     );
@@ -350,6 +351,14 @@ export async function runCliImportCommand(
   if (typeof flags.activities === 'string') filesByEntity.activity = readFileSync(flags.activities, 'utf8');
   if (typeof flags.lists === 'string') filesByEntity.list = readFileSync(flags.lists, 'utf8');
 
+  const listFilename = typeof flags.lists === 'string' && flags.lists.trim() ? basename(flags.lists.trim()) : undefined;
+  const targetListName =
+    typeof flags['target-list-name'] === 'string' && flags['target-list-name'].trim()
+      ? flags['target-list-name'].trim()
+      : typeof flags['list-name'] === 'string' && flags['list-name'].trim()
+        ? flags['list-name'].trim()
+        : undefined;
+
   const reconciliationOut =
     typeof flags['reconciliation-out'] === 'string' && flags['reconciliation-out'].trim()
       ? flags['reconciliation-out'].trim()
@@ -366,6 +375,8 @@ export async function runCliImportCommand(
     confirm_ambiguous_matches: parsedConfirmAmbiguous.value,
     preserve_custom_schema: parsedPreserveCustomSchema.value,
     create_missing_custom_fields: parsedPreserveCustomSchema.value,
+    ...(targetListName ? { target_list_name: targetListName } : {}),
+    ...(listFilename ? { list_filename: listFilename } : {}),
     ...(ownerMapRes.value ? { owner_map: ownerMapRes.value } : {}),
     ...(pipelineMapRes.value ? { pipeline_map: pipelineMapRes.value } : {}),
     ...(stageMapRes.value ? { stage_map: stageMapRes.value } : {}),

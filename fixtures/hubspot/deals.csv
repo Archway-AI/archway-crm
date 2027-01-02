@@ -1,0 +1,3 @@
+Record ID,Deal Name,Pipeline,Deal Stage,Amount,Deal Currency Code,Close Date,Associated Company IDs,Associated Contact IDs,Deal owner
+hs_dl_3001,Northstar Annual Platform Renewal,sales,Closed Won,125000,USD,2026-02-18,hs_co_1001,hs_ct_2001,hs_owner_alice
+hs_dl_3002,Kestrel Multi-Site Rollout,sales,Proposal,84000,EUR,2026-06-30,hs_co_1002,hs_ct_2002,hs_owner_bob

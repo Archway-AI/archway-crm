@@ -13,10 +13,11 @@ import {
   assertNetNewQuota,
   collectExternalIds,
   hasAnyExternalId,
-  jsonObjectMergeWouldChange,
+  listChangedJsonObjectKeys,
   mergeObj,
   mergePresentFields,
   mergeUniqueIds,
+  normalizeMatchReason,
   pushJobItem,
   pushOrphanedAssociation,
   pushPlanDisposition,
@@ -76,7 +77,7 @@ function mergeDeal(prev: PreparedDeal, next: PreparedDeal): PreparedDeal {
   };
 }
 
-function dealWouldChange(
+function computeDealChangedFields(
   existing: ExistingDealRow,
   candidate: {
     deal: PreparedDeal;
@@ -89,33 +90,48 @@ function dealWouldChange(
     nextProbabilityBps: number | null;
     nextCloseDate: string | null;
   },
-): boolean {
+): string[] {
   const { deal } = candidate;
-  if (deal.title && deal.title !== existing.title) return true;
-  if (candidate.nextPipelineSlug !== null && candidate.nextPipelineSlug !== existing.pipeline_slug) return true;
-  if (candidate.nextStageSlug !== null && candidate.nextStageSlug !== existing.stage_slug) return true;
-  if (candidate.nextStatus !== null && candidate.nextStatus !== existing.status) return true;
-  if (candidate.nextForecastCategory !== null && candidate.nextForecastCategory !== existing.forecast_category) {
-    return true;
+  const changed: string[] = [];
+  if (deal.title && deal.title !== existing.title) changed.push('title');
+  if (candidate.nextPipelineSlug !== null && candidate.nextPipelineSlug !== existing.pipeline_slug) {
+    changed.push('pipeline_slug');
   }
-  if (candidate.nextAmountCents !== null && candidate.nextAmountCents !== Number(existing.amount_cents)) return true;
-  if (candidate.nextCurrency !== null && candidate.nextCurrency !== existing.currency) return true;
+  if (candidate.nextStageSlug !== null && candidate.nextStageSlug !== existing.stage_slug) {
+    changed.push('stage_slug');
+  }
+  if (candidate.nextStatus !== null && candidate.nextStatus !== existing.status) changed.push('status');
+  if (candidate.nextForecastCategory !== null && candidate.nextForecastCategory !== existing.forecast_category) {
+    changed.push('forecast_category');
+  }
+  if (candidate.nextAmountCents !== null && candidate.nextAmountCents !== Number(existing.amount_cents)) {
+    changed.push('amount_cents');
+  }
+  if (candidate.nextCurrency !== null && candidate.nextCurrency !== existing.currency) changed.push('currency');
   if (candidate.nextProbabilityBps !== null && candidate.nextProbabilityBps !== Number(existing.probability_bps)) {
-    return true;
+    changed.push('probability_bps');
   }
   const existingClose = existing.close_date ? existing.close_date.slice(0, 10) : null;
-  if (candidate.nextCloseDate !== null && candidate.nextCloseDate !== existingClose) return true;
-  if (deal.company_id !== null && deal.company_id !== existing.company_id) return true;
-  if (deal.person_id !== null && deal.person_id !== existing.primary_person_id) return true;
+  if (candidate.nextCloseDate !== null && candidate.nextCloseDate !== existingClose) changed.push('close_date');
+  if (deal.company_id !== null && deal.company_id !== existing.company_id) changed.push('company_id');
+  if (deal.person_id !== null && deal.person_id !== existing.primary_person_id) changed.push('primary_person_id');
   if (deal.owner_id !== null && deal.owner_id !== undefined && deal.owner_id !== (existing.owner_id ?? null)) {
-    return true;
+    changed.push('owner_id');
   }
   const effStatus = candidate.nextStatus ?? existing.status;
-  if (effStatus === 'won' && !existing.won_at && (candidate.nextCloseDate ?? existingClose)) return true;
-  if (jsonObjectMergeWouldChange(existing.custom_fields, deal.custom_fields)) return true;
-  if (deal.secondaryCompanyIds.some((cid) => cid !== (deal.company_id ?? existing.company_id))) return true;
-  if (deal.secondaryPersonIds.some((pid) => pid !== (deal.person_id ?? existing.primary_person_id))) return true;
-  return false;
+  if (effStatus === 'won' && !existing.won_at && (candidate.nextCloseDate ?? existingClose)) {
+    changed.push('won_at');
+  }
+  for (const key of listChangedJsonObjectKeys(existing.custom_fields, deal.custom_fields)) {
+    changed.push(`custom_fields.${key}`);
+  }
+  if (deal.secondaryCompanyIds.some((cid) => cid !== (deal.company_id ?? existing.company_id))) {
+    changed.push('secondary_company_links');
+  }
+  if (deal.secondaryPersonIds.some((pid) => pid !== (deal.person_id ?? existing.primary_person_id))) {
+    changed.push('secondary_person_links');
+  }
+  return changed;
 }
 
 export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
@@ -654,10 +670,14 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
     existingDealsByCompanyTitle.set(ctKey, ctList);
   }
 
-  const dealsToUpdateById = new Map<string, { existing: ExistingDealRow; deal: PreparedDeal }>();
+  const dealsToUpdateById = new Map<
+    string,
+    { existing: ExistingDealRow; deal: PreparedDeal; matchReason: string | null }
+  >();
   const dealsToInsert: PreparedDeal[] = [];
 
   const stageDealUpdate = (existing: ExistingDealRow, deal: PreparedDeal, matchKey: string) => {
+    const matchReason = normalizeMatchReason(matchKey);
     if (existing.ext_id && txCtx.dealIdByExtId) txCtx.dealIdByExtId.set(existing.ext_id, existing.id);
     if (deal.ext_id && txCtx.dealIdByExtId) txCtx.dealIdByExtId.set(deal.ext_id, existing.id);
 
@@ -674,6 +694,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         beforeSnapshot: null,
         recordUpdatedAtAfter: null,
         targetUpdatedAt: existing.updated_at ?? null,
+        matchReason,
       });
       return;
     }
@@ -700,6 +721,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         beforeSnapshot: null,
         recordUpdatedAtAfter: null,
         targetUpdatedAt: existing.updated_at ?? null,
+        matchReason,
       });
       return;
     }
@@ -716,11 +738,13 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         errorMessage: `Merged duplicate deal update targeting existing deal ${existing.id}`,
         beforeSnapshot: null,
         recordUpdatedAtAfter: null,
+        matchReason,
       });
     }
     dealsToUpdateById.set(existing.id, {
       existing,
       deal: prev ? mergeDeal(prev.deal, deal) : deal,
+      matchReason: prev?.matchReason ?? matchReason,
     });
   };
 
@@ -802,8 +826,10 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
     nextCurrency: string | null;
     nextProbabilityBps: number | null;
     nextCloseDate: string | null;
+    matchReason: string | null;
+    changedFields: string[];
   }> = [];
-  for (const { existing, deal } of dealsToUpdateById.values()) {
+  for (const { existing, deal, matchReason } of dealsToUpdateById.values()) {
     const nextPipelineSlug = deal.has_pipeline ? deal.pipeline_slug : null;
     const effectivePipeline = nextPipelineSlug ?? existing.pipeline_slug;
     let nextStageSlug: string | null = null;
@@ -988,7 +1014,8 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
       nextCloseDate,
     };
 
-    if (!dealWouldChange(existing, candidateUpdate)) {
+    const changedFields = computeDealChangedFields(existing, candidateUpdate);
+    if (changedFields.length === 0) {
       dealsUnchanged += 1;
       pushJobItem(txCtx, {
         entityType: 'deal',
@@ -1001,11 +1028,13 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         beforeSnapshot: null,
         recordUpdatedAtAfter: null,
         targetUpdatedAt: existing.updated_at ?? null,
+        matchReason,
+        changedFields: [],
       });
       continue;
     }
 
-    resolvedUpdates.push(candidateUpdate);
+    resolvedUpdates.push({ ...candidateUpdate, matchReason, changedFields });
   }
 
   const resolvedInserts: Array<{
@@ -1140,6 +1169,8 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         targetRecordId: x.existing.id,
         targetUpdatedAt: x.existing.updated_at ?? null,
         reasonCode: null,
+        matchReason: x.matchReason,
+        changedFields: x.changedFields,
       });
     }
     resolvedInserts.forEach((x, idx) => {
@@ -1154,6 +1185,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         targetRecordId: null,
         targetUpdatedAt: null,
         reasonCode: null,
+        matchReason: 'new_record',
       });
     });
   }

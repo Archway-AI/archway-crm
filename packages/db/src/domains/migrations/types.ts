@@ -18,7 +18,7 @@ import type { OrgQuotaPolicy } from '../snapshots-quotas.js';
 export type MigrationDedupeStrategy = 'skip' | 'update' | 'fail';
 
 export interface MigrationDedupeConflict {
-  entity_type: 'company' | 'person' | 'deal';
+  entity_type: 'company' | 'person' | 'deal' | 'activity' | 'task' | 'list_entry';
   source_row_number: number | null;
   source_external_id: string | null;
   matched_record_id: string;
@@ -40,6 +40,14 @@ export interface MigrationJobItemRecordInput {
   recordUpdatedAtAfter: string | null;
   /** Optional target record updated_at observed during dry-run planning for plan_sha256 binding. */
   targetUpdatedAt?: string | null;
+  /** Optional pre-commit / reconciliation enrichment fields. */
+  matchReason?: string | null;
+  changedFields?: string[];
+  warnings?: string[];
+  consentEffect?: string | null;
+  originalBodyLength?: number | null;
+  storedBodyLength?: number | null;
+  contentPreserved?: boolean | null;
 }
 
 export interface MigrationPlanDisposition {
@@ -51,10 +59,18 @@ export interface MigrationPlanDisposition {
   target_record_id: string | null;
   target_updated_at: string | null;
   reason_code: string | null;
+  error_message?: string | null;
+  match_reason?: string | null;
+  changed_fields?: string[];
+  warnings?: string[];
+  consent_effect?: string | null;
+  original_body_length?: number | null;
+  stored_body_length?: number | null;
+  content_preserved?: boolean | null;
 }
 
 export interface MigrationConflict {
-  object: 'company' | 'person' | 'deal';
+  object: 'company' | 'person' | 'deal' | 'activity' | 'task';
   reason:
     | 'multiple_title_matches'
     | 'existing_has_external_id'
@@ -69,6 +85,8 @@ export interface MigrationConflict {
     | 'CURRENCY_CHANGE_REQUIRES_AMOUNT'
     | 'invalid_amount'
     | 'ambiguous_date'
+    | 'invalid_timestamp'
+    | 'content_exceeds_limit'
     | 'unmapped_stage'
     | 'ambiguous_stage'
     | 'malformed_csv_row';

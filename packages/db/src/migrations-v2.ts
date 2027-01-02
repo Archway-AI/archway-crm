@@ -2,6 +2,8 @@ import type { Pool, PoolClient } from 'pg';
 import {
   CsvMalformedError,
   combineCsvChunks,
+  extractAllDomains,
+  extractAllEmails,
   migrationV2OptionsSchema,
   migrationV2PlanResponseSchema,
   migrationV2RollbackResponseSchema,
@@ -15,6 +17,7 @@ import {
   sortWonRevenueByQuarter,
   type CombinedCsvRowOrigin,
   type InferredCustomFieldMetadata,
+  type MigrationContentFidelitySummary,
   type MigrationImportSource,
   type MigrationV2ChunkEntityType,
   type MigrationV2EntityCounts,
@@ -50,6 +53,7 @@ import { migrateAssociationsAndAuditTx } from './domains/migrations/associations
 import { migrateCompaniesTx } from './domains/migrations/companies.js';
 import { migrateDealsTx } from './domains/migrations/deals.js';
 import {
+  listChangedJsonObjectKeys,
   normalizeOrphanedAssociation,
   pushJobItem,
   pushOrphanedAssociation,
@@ -61,6 +65,7 @@ import { migratePeopleTx } from './domains/migrations/people.js';
 import {
   attachSourceIdentitySnapshotsToJobItems,
   extractSourceIdentitySnapshotsFromBeforeJson,
+  lookupSourceIdentitiesTx,
   revertSourceIdentitiesOnRollbackTx,
   upsertSourceIdentitiesTx,
   type RevertSourceIdentityTarget,
@@ -127,6 +132,14 @@ export interface MigrationV2ReconciliationItemRow {
   source_external_id: string | null;
   record_id: string | null;
   error_message: string | null;
+  commit_status?: 'pending' | 'committed';
+  match_reason?: string | null;
+  changed_fields?: string[];
+  warnings?: string[];
+  consent_effect?: string | null;
+  original_body_length?: number | null;
+  stored_body_length?: number | null;
+  content_preserved?: boolean | null;
 }
 
 export interface MigrationV2ReconciliationReport {
@@ -175,6 +188,8 @@ export interface MigrationV2ReconciliationReport {
   remaining_chunks?: number;
   balanced: boolean;
   clean: boolean;
+  plan_sha256?: string | null;
+  content_fidelity?: MigrationContentFidelitySummary;
   items?: MigrationV2ReconciliationItemRow[];
   skipped_conflicts?: MigrationV2RollbackConflict[];
   warnings: string[];
@@ -205,6 +220,7 @@ export interface MigrationV2PlanResult {
   total_deal_amount_by_currency: Record<string, number>;
   won_revenue_by_quarter: Record<string, Record<string, number>>;
   ambiguous_matches: number;
+  content_fidelity?: MigrationContentFidelitySummary;
   warnings: string[];
 }
 
@@ -283,6 +299,9 @@ export interface PlanMigrationJobInput {
   pipelineMap?: Record<string, string>;
   stageMap?: Record<string, string>;
   columnMaps?: Partial<Record<MigrationV2ChunkEntityType, Record<string, string>>>;
+  targetListName?: string;
+  listName?: string;
+  listFilename?: string;
   manifest?: MigrationV2Options['manifest'];
 }
 
@@ -745,6 +764,9 @@ function mergeMigrationOptions(
     if (override.pipelineMap !== undefined) mergedRaw.pipeline_map = override.pipelineMap;
     if (override.stageMap !== undefined) mergedRaw.stage_map = override.stageMap;
     if (override.columnMaps !== undefined) mergedRaw.column_maps = override.columnMaps;
+    if (override.targetListName !== undefined) mergedRaw.target_list_name = override.targetListName;
+    if (override.listName !== undefined) mergedRaw.list_name = override.listName;
+    if (override.listFilename !== undefined) mergedRaw.list_filename = override.listFilename;
     if (override.manifest !== undefined) mergedRaw.manifest = override.manifest;
   }
   const parsed = migrationV2OptionsSchema.safeParse(mergedRaw);
@@ -756,10 +778,13 @@ interface StandaloneListRow {
   sourceRowNumber: number;
   listName: string;
   listSlug: string;
-  targetObject: 'company' | 'person' | 'deal';
+  targetObject: 'company' | 'person' | 'deal' | 'auto';
   email: string | null;
+  emails: string[];
   domain: string | null;
+  domains: string[];
   externalId: string | null;
+  entryExternalId: string | null;
   entryValues: Record<string, unknown>;
 }
 
@@ -769,10 +794,61 @@ interface SkippedStandaloneListRow {
   message: string;
 }
 
+const STANDALONE_LIST_STRUCTURAL_KEYS = new Set([
+  'list_name',
+  'list',
+  'group',
+  'name',
+  'list_slug',
+  'slug',
+  'target_object',
+  'target_object_slug',
+  'object_slug',
+  'contact_email',
+  'person_email',
+  'email',
+  'email_address',
+  'email_addresses',
+  'company_domain',
+  'domain',
+  'domain_norm',
+  'domains',
+  'primary_domain',
+  'website',
+  'entry_id',
+  'list_entry_id',
+  'entry_external_id',
+  'record_id',
+  'external_id',
+  'record_external_id',
+  'source_external_id',
+]);
+
+const LIST_ENTRY_INTERNAL_META_KEYS = new Set(['migrated_from', 'import_batch_id']);
+
+function deriveListNameFromFilename(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const base = trimmed.split(/[\\/]/).pop() ?? trimmed;
+  const withoutExt = base.replace(/\.(?:csv|tsv|txt|json)$/i, '');
+  const words = withoutExt
+    .replace(/[-_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!words) return null;
+  return words
+    .split(' ')
+    .map((w) => (w.length > 0 ? `${w[0]!.toUpperCase()}${w.slice(1)}` : w))
+    .join(' ')
+    .slice(0, 128);
+}
+
 function parseStandaloneListsCsv(
   source: MigrationImportSource,
   csvText: string,
   columnMap?: Record<string, string>,
+  opts?: { targetListName?: string; listFilename?: string },
 ): { rows: StandaloneListRow[]; skippedRows: SkippedStandaloneListRow[]; warnings: string[] } {
   const warnings: string[] = [];
   const skippedRows: SkippedStandaloneListRow[] = [];
@@ -786,57 +862,92 @@ function parseStandaloneListsCsv(
       source,
     });
   }
+
+  const normalizedHeadersSet = new Set(parsed.headers.map((h) => h.trim().toLowerCase()));
+  const hasAttioListColumns = Boolean(
+    normalizedHeadersSet.has('entry_id') ||
+      normalizedHeadersSet.has('record_id') ||
+      (source === 'attio' && (normalizedHeadersSet.has('email_addresses') || normalizedHeadersSet.has('domains'))),
+  );
+  const explicitOptionListName = opts?.targetListName?.trim() || null;
+  const filenameDerivedListName = deriveListNameFromFilename(opts?.listFilename);
+  let emittedDefaultListNameWarning = false;
+
   const rows: StandaloneListRow[] = [];
   for (let i = 0; i < parsed.rows.length; i += 1) {
     const r = parsed.rows[i]!;
     const sourceRowNumber = parsed.rowSourceNumbers[i] ?? i + 1;
-    const listName = String(r.list_name ?? r.list ?? r.group ?? r.name ?? '').trim();
+    const explicitRowListName = String(r.list_name ?? r.list ?? r.group ?? '').trim();
+    let listName = explicitRowListName;
+    if (!listName) {
+      if (hasAttioListColumns) {
+        // In Attio native list exports (`Entry ID`, `Record ID`, `Name`, `Email addresses`, `Domains`),
+        // `Name` is the target record's display name, NOT the destination list name.
+        listName =
+          explicitOptionListName ??
+          filenameDerivedListName ??
+          (source === 'attio' ? 'Attio List' : 'Imported List');
+        if (!explicitOptionListName && !filenameDerivedListName && !emittedDefaultListNameWarning) {
+          emittedDefaultListNameWarning = true;
+          warnings.push(
+            `${source}: native list export omitted list_name/target_list_name; defaulted destination list to "${listName}" (pass options.target_list_name or options.list_filename to customize)`,
+          );
+        }
+      } else {
+        listName = String(r.name ?? '').trim() || explicitOptionListName || filenameDerivedListName || '';
+      }
+    }
     if (!listName) {
       const msg = `${source}: skipped list row ${sourceRowNumber} without list_name`;
       warnings.push(msg);
       skippedRows.push({ sourceRowNumber, reasonCode: 'missing_list_name', message: msg });
       continue;
     }
+
     const rawSlug = String(r.list_slug ?? r.slug ?? '').trim();
     const listSlug =
       rawSlug && /^[a-z][a-z0-9_]{1,62}$/.test(rawSlug)
         ? rawSlug
         : slugify(listName, { prefix: 'l', maxLength: 62, fallback: 'imported_list', collapseUnderscores: true });
     const rawTarget = String(r.target_object ?? r.target_object_slug ?? r.object_slug ?? '').trim().toLowerCase();
-    const email = normalizeEmail(r.contact_email ?? r.person_email ?? r.email);
-    const domain = normalizeDomain(r.company_domain ?? r.domain);
-    const externalId = String(r.external_id ?? r.record_external_id ?? r.source_external_id ?? '').trim() || null;
-    const targetObject: 'company' | 'person' | 'deal' =
-      rawTarget === 'company' || (!rawTarget && domain && !email)
-        ? 'company'
-        : rawTarget === 'deal'
-          ? 'deal'
-          : 'person';
+
+    const emailsSet = new Set<string>();
+    for (const rawEmailVal of [r.email_addresses, r.email_address, r.contact_email, r.person_email, r.email]) {
+      for (const em of extractAllEmails(rawEmailVal)) {
+        emailsSet.add(em);
+      }
+    }
+    const emails = [...emailsSet];
+    const email = emails[0] ?? null;
+
+    const domainsSet = new Set<string>();
+    for (const rawDomainVal of [r.domains, r.company_domain, r.domain, r.domain_norm, r.primary_domain, r.website]) {
+      for (const dom of extractAllDomains(rawDomainVal)) {
+        domainsSet.add(dom);
+      }
+    }
+    const domains = [...domainsSet];
+    const domain = domains[0] ?? null;
+
+    const entryExternalId =
+      String(r.entry_id ?? r.list_entry_id ?? r.entry_external_id ?? '').trim() || null;
+    const externalId =
+      String(r.record_id ?? r.external_id ?? r.record_external_id ?? r.source_external_id ?? '').trim() || null;
+
+    const targetObject: 'company' | 'person' | 'deal' | 'auto' =
+      rawTarget === 'company' || rawTarget === 'person' || rawTarget === 'deal'
+        ? rawTarget
+        : domains.length > 0 && emails.length === 0
+          ? 'company'
+          : emails.length > 0
+            ? 'person'
+            : externalId
+              ? 'auto'
+              : 'person';
+
     const entryValues: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(r)) {
-      if (
-        ![
-          'list_name',
-          'list',
-          'group',
-          'name',
-          'list_slug',
-          'slug',
-          'target_object',
-          'target_object_slug',
-          'object_slug',
-          'contact_email',
-          'person_email',
-          'email',
-          'company_domain',
-          'domain',
-          'external_id',
-          'record_external_id',
-          'source_external_id',
-        ].includes(k) &&
-        v !== undefined &&
-        v !== ''
-      ) {
+      if (!STANDALONE_LIST_STRUCTURAL_KEYS.has(k) && v !== undefined && v !== '') {
         entryValues[k] = v;
       }
     }
@@ -846,8 +957,11 @@ function parseStandaloneListsCsv(
       listSlug: listSlug.length < 2 ? `l_${listSlug}` : listSlug,
       targetObject,
       email,
+      emails,
       domain,
+      domains,
       externalId,
+      entryExternalId,
       entryValues,
     });
   }
@@ -985,9 +1099,23 @@ async function resolveMissingCustomFieldsTx(
 async function migrateStandaloneListsTx(
   txCtx: MigrationTxContext,
   rows: readonly StandaloneListRow[],
-): Promise<{ listsCreated: number; listEntriesCreated: number; listEntriesOrphaned: number }> {
+): Promise<{
+  listsCreated: number;
+  listEntriesCreated: number;
+  listEntriesUpdated: number;
+  listEntriesUnchanged: number;
+  listEntriesSkipped: number;
+  listEntriesOrphaned: number;
+}> {
   if (rows.length === 0) {
-    return { listsCreated: 0, listEntriesCreated: 0, listEntriesOrphaned: 0 };
+    return {
+      listsCreated: 0,
+      listEntriesCreated: 0,
+      listEntriesUpdated: 0,
+      listEntriesUnchanged: 0,
+      listEntriesSkipped: 0,
+      listEntriesOrphaned: 0,
+    };
   }
   const {
     client,
@@ -1006,9 +1134,10 @@ async function migrateStandaloneListsTx(
     dryPersonKeyByExtId,
     dealIdByExtId,
     dryDealKeyByExtId,
-    orphanedAssociations,
   } = txCtx;
 
+  const dedupeStrategy = txCtx.dedupeStrategy ?? input.dedupeStrategy ?? 'update';
+  const sourceProvider = input.source as MigrationV2Source;
   const dealMap = dealIdByExtId ?? new Map<string, string>();
   const dryDealMap = dryDealKeyByExtId ?? new Map<string, string>();
 
@@ -1020,21 +1149,27 @@ async function migrateStandaloneListsTx(
   const missingDealExtIds = new Set<string>();
 
   for (const row of rows) {
-    if (row.targetObject === 'person') {
+    if (row.targetObject === 'person' || row.targetObject === 'auto') {
       if (row.externalId && !personIdByExtId.has(row.externalId) && !(dryRun && dryPersonKeyByExtId.has(row.externalId))) {
         missingPersonExtIds.add(row.externalId);
       }
-      if (row.email && !personIdByEmail.has(row.email) && !(dryRun && dryPersonKeyByEmail.has(row.email))) {
-        missingPersonEmails.add(row.email);
+      for (const em of row.emails) {
+        if (!personIdByEmail.has(em) && !(dryRun && dryPersonKeyByEmail.has(em))) {
+          missingPersonEmails.add(em);
+        }
       }
-    } else if (row.targetObject === 'company') {
+    }
+    if (row.targetObject === 'company' || row.targetObject === 'auto') {
       if (row.externalId && !companyIdByExtId.has(row.externalId) && !(dryRun && dryCompanyKeyByExtId.has(row.externalId))) {
         missingCompanyExtIds.add(row.externalId);
       }
-      if (row.domain && !companyIdByDomain.has(row.domain) && !(dryRun && dryCompanyKeyByDomain.has(row.domain))) {
-        missingCompanyDomains.add(row.domain);
+      for (const dom of row.domains) {
+        if (!companyIdByDomain.has(dom) && !(dryRun && dryCompanyKeyByDomain.has(dom))) {
+          missingCompanyDomains.add(dom);
+        }
       }
-    } else if (row.targetObject === 'deal') {
+    }
+    if (row.targetObject === 'deal' || row.targetObject === 'auto') {
       if (row.externalId && !dealMap.has(row.externalId) && !(dryRun && dryDealMap.has(row.externalId))) {
         missingDealExtIds.add(row.externalId);
       }
@@ -1042,15 +1177,37 @@ async function migrateStandaloneListsTx(
   }
 
   if (missingPersonExtIds.size > 0) {
+    const pIds = [...missingPersonExtIds];
     const pRes = await client.query<{ id: string; ext_id: string }>(
       `SELECT id, custom_fields->'external_refs'->>$1 AS ext_id
        FROM public.crm_people
        WHERE archived_at IS NULL
          AND custom_fields->'external_refs'->>$1 = ANY($2::text[])`,
-      [extRefKey, [...missingPersonExtIds]],
+      [extRefKey, pIds],
     );
     for (const r of pRes.rows) {
       if (r.ext_id && !personIdByExtId.has(r.ext_id)) personIdByExtId.set(r.ext_id, r.id);
+    }
+    const stillMissingP = pIds.filter((id) => !personIdByExtId.has(id));
+    if (stillMissingP.length > 0) {
+      const idMap = await lookupSourceIdentitiesTx(client, {
+        sourceProvider,
+        sourceObjectType: 'person',
+        sourceRecordIds: stillMissingP,
+      });
+      const candidateIds = [...new Set([...idMap.values()].map((e) => e.target_record_id))];
+      if (candidateIds.length > 0) {
+        const liveRes = await client.query<{ id: string }>(
+          `SELECT id FROM public.crm_people WHERE archived_at IS NULL AND id = ANY($1::uuid[])`,
+          [candidateIds],
+        );
+        const liveIds = new Set(liveRes.rows.map((r) => r.id));
+        for (const [srcId, entry] of idMap.entries()) {
+          if (liveIds.has(entry.target_record_id) && !personIdByExtId.has(srcId)) {
+            personIdByExtId.set(srcId, entry.target_record_id);
+          }
+        }
+      }
     }
   }
 
@@ -1064,6 +1221,7 @@ async function migrateStandaloneListsTx(
   }
 
   if (missingCompanyExtIds.size > 0 || missingCompanyDomains.size > 0) {
+    const coIds = [...missingCompanyExtIds];
     const cRes = await client.query<{ id: string; domain_norm: string | null; ext_id: string | null }>(
       `SELECT id, domain_norm, external_refs->>$1 AS ext_id
        FROM public.crm_companies
@@ -1072,7 +1230,7 @@ async function migrateStandaloneListsTx(
            (cardinality($2::text[]) > 0 AND external_refs->>$1 = ANY($2::text[]))
            OR (cardinality($3::text[]) > 0 AND domain_norm = ANY($3::text[]))
          )`,
-      [extRefKey, [...missingCompanyExtIds], [...missingCompanyDomains]],
+      [extRefKey, coIds, [...missingCompanyDomains]],
     );
     for (const r of cRes.rows) {
       if (r.ext_id && !companyIdByExtId.has(r.ext_id)) companyIdByExtId.set(r.ext_id, r.id);
@@ -1080,59 +1238,189 @@ async function migrateStandaloneListsTx(
         companyIdByDomain.set(r.domain_norm.toLowerCase(), r.id);
       }
     }
+    const stillMissingCo = coIds.filter((id) => !companyIdByExtId.has(id));
+    if (stillMissingCo.length > 0) {
+      const idMap = await lookupSourceIdentitiesTx(client, {
+        sourceProvider,
+        sourceObjectType: 'company',
+        sourceRecordIds: stillMissingCo,
+      });
+      const candidateIds = [...new Set([...idMap.values()].map((e) => e.target_record_id))];
+      if (candidateIds.length > 0) {
+        const liveRes = await client.query<{ id: string }>(
+          `SELECT id FROM public.crm_companies WHERE archived_at IS NULL AND id = ANY($1::uuid[])`,
+          [candidateIds],
+        );
+        const liveIds = new Set(liveRes.rows.map((r) => r.id));
+        for (const [srcId, entry] of idMap.entries()) {
+          if (liveIds.has(entry.target_record_id) && !companyIdByExtId.has(srcId)) {
+            companyIdByExtId.set(srcId, entry.target_record_id);
+          }
+        }
+      }
+    }
   }
 
   if (missingDealExtIds.size > 0) {
+    const dIds = [...missingDealExtIds];
     const dRes = await client.query<{ id: string; ext_id: string }>(
       `SELECT id, custom_fields->'external_refs'->>$1 AS ext_id
        FROM public.crm_deals
        WHERE archived_at IS NULL
          AND custom_fields->'external_refs'->>$1 = ANY($2::text[])`,
-      [extRefKey, [...missingDealExtIds]],
+      [extRefKey, dIds],
     );
     for (const r of dRes.rows) {
       if (r.ext_id && !dealMap.has(r.ext_id)) dealMap.set(r.ext_id, r.id);
     }
+    const stillMissingD = dIds.filter((id) => !dealMap.has(id));
+    if (stillMissingD.length > 0) {
+      const idMap = await lookupSourceIdentitiesTx(client, {
+        sourceProvider,
+        sourceObjectType: 'deal',
+        sourceRecordIds: stillMissingD,
+      });
+      const candidateIds = [...new Set([...idMap.values()].map((e) => e.target_record_id))];
+      if (candidateIds.length > 0) {
+        const liveRes = await client.query<{ id: string }>(
+          `SELECT id FROM public.crm_deals WHERE archived_at IS NULL AND id = ANY($1::uuid[])`,
+          [candidateIds],
+        );
+        const liveIds = new Set(liveRes.rows.map((r) => r.id));
+        for (const [srcId, entry] of idMap.entries()) {
+          if (liveIds.has(entry.target_record_id) && !dealMap.has(srcId)) {
+            dealMap.set(srcId, entry.target_record_id);
+          }
+        }
+      }
+    }
   }
 
-  const resolved: Array<{ row: StandaloneListRow; recordId: string | null }> = [];
+  const resolved: Array<{
+    row: StandaloneListRow;
+    resolvedTargetObject: 'company' | 'person' | 'deal';
+    recordId: string | null;
+    dryTargetKey: string | null;
+    matchReason: string;
+    sourceExternalId: string | null;
+  }> = [];
   let listEntriesOrphaned = 0;
 
   for (const row of rows) {
+    let resolvedTargetObject: 'company' | 'person' | 'deal' =
+      row.targetObject === 'auto' ? 'person' : row.targetObject;
     let recordId: string | null = null;
-    let dryOk = false;
+    let dryTargetKey: string | null = null;
+    let matchReason = 'external_id';
+
+    const tryPerson = (): boolean => {
+      if (row.externalId) {
+        const id = personIdByExtId.get(row.externalId);
+        if (id) {
+          resolvedTargetObject = 'person';
+          recordId = id;
+          matchReason = 'external_id';
+          return true;
+        }
+        if (dryRun && dryPersonKeyByExtId.has(row.externalId)) {
+          resolvedTargetObject = 'person';
+          dryTargetKey = dryPersonKeyByExtId.get(row.externalId)!;
+          matchReason = 'external_id';
+          return true;
+        }
+      }
+      for (const em of row.emails) {
+        const id = personIdByEmail.get(em);
+        if (id) {
+          resolvedTargetObject = 'person';
+          recordId = id;
+          matchReason = 'email';
+          return true;
+        }
+        if (dryRun && dryPersonKeyByEmail.has(em)) {
+          resolvedTargetObject = 'person';
+          dryTargetKey = dryPersonKeyByEmail.get(em)!;
+          matchReason = 'email';
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const tryCompany = (): boolean => {
+      if (row.externalId) {
+        const id = companyIdByExtId.get(row.externalId);
+        if (id) {
+          resolvedTargetObject = 'company';
+          recordId = id;
+          matchReason = 'external_id';
+          return true;
+        }
+        if (dryRun && dryCompanyKeyByExtId.has(row.externalId)) {
+          resolvedTargetObject = 'company';
+          dryTargetKey = dryCompanyKeyByExtId.get(row.externalId)!;
+          matchReason = 'external_id';
+          return true;
+        }
+      }
+      for (const dom of row.domains) {
+        const id = companyIdByDomain.get(dom);
+        if (id) {
+          resolvedTargetObject = 'company';
+          recordId = id;
+          matchReason = 'domain';
+          return true;
+        }
+        if (dryRun && dryCompanyKeyByDomain.has(dom)) {
+          resolvedTargetObject = 'company';
+          dryTargetKey = dryCompanyKeyByDomain.get(dom)!;
+          matchReason = 'domain';
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const tryDeal = (): boolean => {
+      if (row.externalId) {
+        const id = dealMap.get(row.externalId);
+        if (id) {
+          resolvedTargetObject = 'deal';
+          recordId = id;
+          matchReason = 'external_id';
+          return true;
+        }
+        if (dryRun && dryDealMap.has(row.externalId)) {
+          resolvedTargetObject = 'deal';
+          dryTargetKey = dryDealMap.get(row.externalId)!;
+          matchReason = 'external_id';
+          return true;
+        }
+      }
+      return false;
+    };
+
+    let matched = false;
     if (row.targetObject === 'person') {
-      if (row.externalId) {
-        recordId = personIdByExtId.get(row.externalId) ?? null;
-        if (!recordId && dryRun && dryPersonKeyByExtId.has(row.externalId)) dryOk = true;
-      }
-      if (!recordId && !dryOk && row.email) {
-        recordId = personIdByEmail.get(row.email) ?? null;
-        if (!recordId && dryRun && dryPersonKeyByEmail.has(row.email)) dryOk = true;
-      }
+      matched = tryPerson();
     } else if (row.targetObject === 'company') {
-      if (row.externalId) {
-        recordId = companyIdByExtId.get(row.externalId) ?? null;
-        if (!recordId && dryRun && dryCompanyKeyByExtId.has(row.externalId)) dryOk = true;
-      }
-      if (!recordId && !dryOk && row.domain) {
-        recordId = companyIdByDomain.get(row.domain) ?? null;
-        if (!recordId && dryRun && dryCompanyKeyByDomain.has(row.domain)) dryOk = true;
-      }
-    } else if (row.targetObject === 'deal' && row.externalId) {
-      recordId = dealMap.get(row.externalId) ?? null;
-      if (!recordId && dryRun && dryDealMap.has(row.externalId)) dryOk = true;
+      matched = tryCompany();
+    } else if (row.targetObject === 'deal') {
+      matched = tryDeal();
+    } else {
+      matched = tryPerson() || tryCompany() || tryDeal();
     }
 
-    if (!recordId && !dryOk) {
+    const itemExternalId = row.entryExternalId ?? row.externalId;
+    if (!matched) {
       listEntriesOrphaned += 1;
       const targetRef = row.externalId ?? row.email ?? row.domain ?? '(missing ref)';
-      const reason = `Unresolved ${row.targetObject} "${targetRef}" for list "${row.listName}"`;
+      const reason = `Unresolved ${resolvedTargetObject} "${targetRef}" for list "${row.listName}"`;
       pushOrphanedAssociation(txCtx, {
         entity_type: 'list_entry',
         source_row_number: row.sourceRowNumber,
-        source_external_id: row.externalId,
-        target_entity_type: row.targetObject,
+        source_external_id: itemExternalId,
+        target_entity_type: resolvedTargetObject,
         target_ref: targetRef,
         reason,
       });
@@ -1141,15 +1429,24 @@ async function migrateStandaloneListsTx(
         action: 'orphaned',
         recordId: null,
         sourceRowNumber: row.sourceRowNumber,
-        sourceExternalId: row.externalId,
+        sourceExternalId: itemExternalId,
         reasonCode: 'unresolved_list_target',
         errorMessage: reason,
         beforeSnapshot: null,
         recordUpdatedAtAfter: null,
+        matchReason: null,
       });
       continue;
     }
-    resolved.push({ row, recordId });
+
+    resolved.push({
+      row,
+      resolvedTargetObject,
+      recordId,
+      dryTargetKey,
+      matchReason,
+      sourceExternalId: itemExternalId,
+    });
   }
 
   const uniqueLists = new Map<string, { slug: string; name: string; target: 'company' | 'person' | 'deal' }>();
@@ -1158,81 +1455,209 @@ async function migrateStandaloneListsTx(
       uniqueLists.set(item.row.listSlug, {
         slug: item.row.listSlug,
         name: item.row.listName,
-        target: item.row.targetObject,
+        target: item.resolvedTargetObject,
       });
     }
   }
 
-  if (dryRun || uniqueLists.size === 0) {
-    if (dryRun && uniqueLists.size > 0) {
-      const existingListsRes = await client.query<{ id: string; slug: string }>(
-        `SELECT id, slug FROM public.crm_lists WHERE slug = ANY($1::text[])`,
-        [[...uniqueLists.keys()]],
-      );
-      const existingListIdBySlug = new Map(existingListsRes.rows.map((r) => [r.slug, r.id]));
-      const existingListIds = [...existingListIdBySlug.values()];
-      const existingEntryKeys = new Set<string>();
-      if (existingListIds.length > 0) {
-        const existingEntriesRes = await client.query<{ list_id: string; record_id: string }>(
-          `SELECT list_id, record_id FROM public.crm_list_entries WHERE list_id = ANY($1::uuid[])`,
-          [existingListIds],
-        );
-        for (const r of existingEntriesRes.rows) {
-          existingEntryKeys.add(`${r.list_id}:${r.record_id}`);
-        }
+  if (uniqueLists.size === 0) {
+    return {
+      listsCreated: 0,
+      listEntriesCreated: 0,
+      listEntriesUpdated: 0,
+      listEntriesUnchanged: 0,
+      listEntriesSkipped: 0,
+      listEntriesOrphaned,
+    };
+  }
+
+  // Batch-load existing lists AND existing list entries with entry_values_json + updated_at (0 DB loops!)
+  const existingListsRes = await client.query<{ id: string; slug: string }>(
+    `SELECT id, slug FROM public.crm_lists WHERE slug = ANY($1::text[])`,
+    [[...uniqueLists.keys()]],
+  );
+  const existingListIdBySlug = new Map(existingListsRes.rows.map((r) => [r.slug, r.id]));
+  const existingListIds = [...existingListIdBySlug.values()];
+  const existingEntryByListRecord = new Map<
+    string,
+    { id: string; list_id: string; record_id: string; entry_values_json: Record<string, unknown>; updated_at: string }
+  >();
+  if (existingListIds.length > 0) {
+    const existingEntriesRes = await client.query<{
+      id: string;
+      list_id: string;
+      record_id: string;
+      entry_values_json: Record<string, unknown> | null;
+      updated_at: string;
+    }>(
+      `SELECT id, list_id, record_id, entry_values_json, updated_at::text
+       FROM public.crm_list_entries
+       WHERE list_id = ANY($1::uuid[])`,
+      [existingListIds],
+    );
+    for (const r of existingEntriesRes.rows) {
+      existingEntryByListRecord.set(`${r.list_id}:${r.record_id}`, {
+        id: r.id,
+        list_id: r.list_id,
+        record_id: r.record_id,
+        entry_values_json:
+          r.entry_values_json && typeof r.entry_values_json === 'object' && !Array.isArray(r.entry_values_json)
+            ? r.entry_values_json
+            : {},
+        updated_at: r.updated_at,
+      });
+    }
+  }
+
+  const buildSemanticIncomingValues = (row: StandaloneListRow): Record<string, unknown> => ({
+    ...row.entryValues,
+    ...(row.entryExternalId ? { source_entry_id: row.entryExternalId } : {}),
+  });
+
+  if (dryRun) {
+    const newListsCount = [...uniqueLists.keys()].filter((s) => !existingListIdBySlug.has(s)).length;
+    const seenEntryKeys = new Set<string>();
+    let listEntriesCreated = 0;
+    let listEntriesUpdated = 0;
+    let listEntriesUnchanged = 0;
+    let listEntriesSkipped = 0;
+
+    for (const item of resolved) {
+      const targetKey =
+        item.recordId ??
+        item.dryTargetKey ??
+        item.row.externalId ??
+        item.row.email ??
+        item.row.domain ??
+        String(item.row.sourceRowNumber);
+      const dedupeKey = `${item.row.listSlug}:${targetKey}`;
+      if (seenEntryKeys.has(dedupeKey)) {
+        listEntriesSkipped += 1;
+        pushJobItem(txCtx, {
+          entityType: 'list_entry',
+          action: 'skipped',
+          recordId: null,
+          sourceRowNumber: item.row.sourceRowNumber,
+          sourceExternalId: item.sourceExternalId,
+          reasonCode: 'duplicate_in_batch',
+          errorMessage: `Duplicate membership for list "${item.row.listName}" within batch`,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+          matchReason: 'list_membership',
+        });
+        continue;
       }
-      const newListsCount = [...uniqueLists.keys()].filter((s) => !existingListIdBySlug.has(s)).length;
-      const seenEntryKeys = new Set<string>();
-      let newEntriesCount = 0;
-      for (const item of resolved) {
-        const targetKey = item.recordId ?? item.row.externalId ?? item.row.email ?? item.row.domain ?? String(item.row.sourceRowNumber);
-        const dedupeKey = `${item.row.listSlug}:${targetKey}`;
-        if (seenEntryKeys.has(dedupeKey)) {
-          pushPlanDisposition(txCtx, {
+      seenEntryKeys.add(dedupeKey);
+
+      const exListId = existingListIdBySlug.get(item.row.listSlug);
+      const existingEntry =
+        exListId && item.recordId ? existingEntryByListRecord.get(`${exListId}:${item.recordId}`) : undefined;
+      if (existingEntry) {
+        const semanticIncoming = buildSemanticIncomingValues(item.row);
+        const changedFields = listChangedJsonObjectKeys(existingEntry.entry_values_json, semanticIncoming, {
+          ignoreKeys: LIST_ENTRY_INTERNAL_META_KEYS,
+        });
+
+        if (dedupeStrategy === 'fail') {
+          const message = `${input.source}: duplicate list entry for list "${item.row.listName}" matched existing entry ${existingEntry.id} under dedupe_strategy=fail`;
+          txCtx.dedupeConflicts?.push({
+            entity_type: 'list_entry',
+            source_row_number: item.row.sourceRowNumber,
+            source_external_id: item.sourceExternalId,
+            matched_record_id: existingEntry.id,
+            match_key: `${item.row.listSlug}:${existingEntry.record_id}`,
+            reason: 'duplicate_record',
+            message,
+          });
+          pushJobItem(txCtx, {
+            entityType: 'list_entry',
+            action: 'rejected',
+            recordId: existingEntry.id,
+            sourceRowNumber: item.row.sourceRowNumber,
+            sourceExternalId: item.sourceExternalId,
+            reasonCode: 'dedupe_conflict',
+            errorMessage: message,
+            beforeSnapshot: null,
+            recordUpdatedAtAfter: null,
+            targetUpdatedAt: existingEntry.updated_at,
+            matchReason: 'list_membership',
+            changedFields,
+          });
+          continue;
+        }
+
+        if (dedupeStrategy === 'skip') {
+          listEntriesSkipped += 1;
+          pushJobItem(txCtx, {
             entityType: 'list_entry',
             action: 'skipped',
+            recordId: existingEntry.id,
             sourceRowNumber: item.row.sourceRowNumber,
-            sourceExternalId: item.row.externalId,
-            targetRecordId: item.recordId,
-            targetUpdatedAt: null,
-            reasonCode: 'duplicate_in_batch',
+            sourceExternalId: item.sourceExternalId,
+            reasonCode: 'duplicate_skipped',
+            errorMessage: `Skipped duplicate list entry for list "${item.row.listName}" matched existing entry ${existingEntry.id}`,
+            beforeSnapshot: null,
+            recordUpdatedAtAfter: null,
+            targetUpdatedAt: existingEntry.updated_at,
+            matchReason: 'list_membership',
+            changedFields,
           });
           continue;
         }
-        seenEntryKeys.add(dedupeKey);
-        const exListId = existingListIdBySlug.get(item.row.listSlug);
-        if (exListId && item.recordId && existingEntryKeys.has(`${exListId}:${item.recordId}`)) {
-          pushPlanDisposition(txCtx, {
+
+        if (changedFields.length === 0) {
+          listEntriesUnchanged += 1;
+          pushJobItem(txCtx, {
             entityType: 'list_entry',
             action: 'unchanged',
+            recordId: existingEntry.id,
             sourceRowNumber: item.row.sourceRowNumber,
-            sourceExternalId: item.row.externalId,
-            targetRecordId: item.recordId,
-            targetUpdatedAt: null,
+            sourceExternalId: item.sourceExternalId,
             reasonCode: 'already_member',
+            errorMessage: null,
+            beforeSnapshot: null,
+            recordUpdatedAtAfter: null,
+            targetUpdatedAt: existingEntry.updated_at,
+            matchReason: 'list_membership',
+            changedFields: [],
           });
           continue;
         }
-        newEntriesCount += 1;
+
+        listEntriesUpdated += 1;
         pushPlanDisposition(txCtx, {
           entityType: 'list_entry',
-          action: 'created',
+          action: 'updated',
           sourceRowNumber: item.row.sourceRowNumber,
-          sourceExternalId: item.row.externalId,
-          targetRecordId: item.recordId,
-          targetUpdatedAt: null,
+          sourceExternalId: item.sourceExternalId,
+          targetRecordId: existingEntry.id,
+          targetUpdatedAt: existingEntry.updated_at,
           reasonCode: null,
+          matchReason: 'list_membership',
+          changedFields,
         });
+        continue;
       }
-      return {
-        listsCreated: newListsCount,
-        listEntriesCreated: newEntriesCount,
-        listEntriesOrphaned,
-      };
+
+      listEntriesCreated += 1;
+      pushPlanDisposition(txCtx, {
+        entityType: 'list_entry',
+        action: 'created',
+        sourceRowNumber: item.row.sourceRowNumber,
+        sourceExternalId: item.sourceExternalId,
+        targetRecordId: item.recordId,
+        targetUpdatedAt: null,
+        reasonCode: null,
+        matchReason: 'new_record',
+      });
     }
+
     return {
-      listsCreated: uniqueLists.size,
-      listEntriesCreated: resolved.length,
+      listsCreated: newListsCount,
+      listEntriesCreated,
+      listEntriesUpdated,
+      listEntriesUnchanged,
+      listEntriesSkipped,
       listEntriesOrphaned,
     };
   }
@@ -1270,38 +1695,164 @@ async function migrateStandaloneListsTx(
     }
   }
 
-  const entryMap = new Map<
+  const entriesToInsert = new Map<
     string,
     { listId: string; recordId: string; values: Record<string, unknown>; rowNum: number; extId: string | null }
   >();
+  const entriesToUpdate: Array<{
+    entryId: string;
+    recordId: string;
+    beforeValues: Record<string, unknown>;
+    nextValues: Record<string, unknown>;
+    rowNum: number;
+    extId: string | null;
+  }> = [];
+  const seenCommitKeys = new Set<string>();
+  let listEntriesCreated = 0;
+  let listEntriesUpdated = 0;
+  let listEntriesUnchanged = 0;
+  let listEntriesSkipped = 0;
+
   for (const item of resolved) {
     const listId = listIdBySlug.get(item.row.listSlug);
     if (!listId || !item.recordId) continue;
     const key = `${listId}:${item.recordId}`;
-    if (!entryMap.has(key)) {
-      entryMap.set(key, {
-        listId,
-        recordId: item.recordId,
-        values: { ...item.row.entryValues, migrated_from: input.source, import_batch_id: importBatchId },
-        rowNum: item.row.sourceRowNumber,
-        extId: item.row.externalId,
-      });
-    } else {
+    if (seenCommitKeys.has(key)) {
+      listEntriesSkipped += 1;
       pushJobItem(txCtx, {
         entityType: 'list_entry',
         action: 'skipped',
-        recordId: item.recordId,
+        recordId: null,
         sourceRowNumber: item.row.sourceRowNumber,
-        sourceExternalId: item.row.externalId,
+        sourceExternalId: item.sourceExternalId,
         reasonCode: 'duplicate_in_batch',
         errorMessage: `Duplicate membership for list "${item.row.listName}" within batch`,
         beforeSnapshot: null,
         recordUpdatedAtAfter: null,
       });
+      continue;
+    }
+    seenCommitKeys.add(key);
+
+    const semanticIncoming = buildSemanticIncomingValues(item.row);
+    const existingEntry = existingEntryByListRecord.get(key);
+    if (existingEntry) {
+      const changedFields = listChangedJsonObjectKeys(existingEntry.entry_values_json, semanticIncoming, {
+        ignoreKeys: LIST_ENTRY_INTERNAL_META_KEYS,
+      });
+
+      if (dedupeStrategy === 'fail') {
+        const message = `${input.source}: duplicate list entry for list "${item.row.listName}" matched existing entry ${existingEntry.id} under dedupe_strategy=fail`;
+        txCtx.dedupeConflicts?.push({
+          entity_type: 'list_entry',
+          source_row_number: item.row.sourceRowNumber,
+          source_external_id: item.sourceExternalId,
+          matched_record_id: existingEntry.id,
+          match_key: `${item.row.listSlug}:${existingEntry.record_id}`,
+          reason: 'duplicate_record',
+          message,
+        });
+        pushJobItem(txCtx, {
+          entityType: 'list_entry',
+          action: 'rejected',
+          recordId: existingEntry.id,
+          sourceRowNumber: item.row.sourceRowNumber,
+          sourceExternalId: item.sourceExternalId,
+          reasonCode: 'dedupe_conflict',
+          errorMessage: message,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+        continue;
+      }
+
+      if (dedupeStrategy === 'skip') {
+        listEntriesSkipped += 1;
+        pushJobItem(txCtx, {
+          entityType: 'list_entry',
+          action: 'skipped',
+          recordId: existingEntry.id,
+          sourceRowNumber: item.row.sourceRowNumber,
+          sourceExternalId: item.sourceExternalId,
+          reasonCode: 'duplicate_skipped',
+          errorMessage: `Skipped duplicate list entry for list "${item.row.listName}" matched existing entry ${existingEntry.id}`,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+        continue;
+      }
+
+      if (changedFields.length === 0) {
+        listEntriesUnchanged += 1;
+        pushJobItem(txCtx, {
+          entityType: 'list_entry',
+          action: 'unchanged',
+          recordId: existingEntry.id,
+          sourceRowNumber: item.row.sourceRowNumber,
+          sourceExternalId: item.sourceExternalId,
+          reasonCode: 'already_member',
+          errorMessage: null,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+        continue;
+      }
+
+      entriesToUpdate.push({
+        entryId: existingEntry.id,
+        recordId: existingEntry.record_id,
+        beforeValues: existingEntry.entry_values_json,
+        nextValues: {
+          ...existingEntry.entry_values_json,
+          ...semanticIncoming,
+          migrated_from: input.source,
+          import_batch_id: importBatchId,
+        },
+        rowNum: item.row.sourceRowNumber,
+        extId: item.sourceExternalId,
+      });
+      continue;
+    }
+
+    entriesToInsert.set(key, {
+      listId,
+      recordId: item.recordId,
+      values: { ...semanticIncoming, migrated_from: input.source, import_batch_id: importBatchId },
+      rowNum: item.row.sourceRowNumber,
+      extId: item.sourceExternalId,
+    });
+  }
+
+  if (entriesToUpdate.length > 0) {
+    const updRes = await client.query<{ id: string; updated_at: string }>(
+      `UPDATE public.crm_list_entries AS e
+       SET entry_values_json = u.vals,
+           updated_at = now()
+       FROM unnest($1::uuid[], $2::jsonb[]) AS u(id, vals)
+       WHERE e.id = u.id
+       RETURNING e.id, e.updated_at::text`,
+      [entriesToUpdate.map((e) => e.entryId), entriesToUpdate.map((e) => JSON.stringify(e.nextValues))],
+    );
+    const updatedAtById = new Map(updRes.rows.map((r) => [r.id, r.updated_at]));
+    for (const upd of entriesToUpdate) {
+      const updatedAt = updatedAtById.get(upd.entryId);
+      if (!updatedAt) continue;
+      listEntriesUpdated += 1;
+      pushJobItem(txCtx, {
+        entityType: 'list_entry',
+        action: 'updated',
+        recordId: upd.entryId,
+        sourceRowNumber: upd.rowNum,
+        sourceExternalId: upd.extId,
+        reasonCode: null,
+        errorMessage: null,
+        beforeSnapshot: { entry_values_json: upd.beforeValues },
+        recordUpdatedAtAfter: updatedAt,
+      });
     }
   }
-  const entries = [...entryMap.values()];
-  let listEntriesCreated = 0;
+
+  const entries = [...entriesToInsert.values()];
   if (entries.length > 0) {
     const eRes = await client.query<{ id: string; list_id: string; record_id: string; updated_at: string }>(
       `INSERT INTO public.crm_list_entries (org_id, list_id, record_id, entry_values_json, added_by)
@@ -1322,7 +1873,7 @@ async function migrateStandaloneListsTx(
       listEntriesCreated += 1;
       const key = `${r.list_id}:${r.record_id}`;
       insertedKeys.add(key);
-      const src = entryMap.get(key);
+      const src = entriesToInsert.get(key);
       pushJobItem(txCtx, {
         entityType: 'list_entry',
         action: 'created',
@@ -1335,8 +1886,9 @@ async function migrateStandaloneListsTx(
         recordUpdatedAtAfter: r.updated_at,
       });
     }
-    for (const [key, src] of entryMap.entries()) {
+    for (const [key, src] of entriesToInsert.entries()) {
       if (!insertedKeys.has(key)) {
+        listEntriesUnchanged += 1;
         pushJobItem(txCtx, {
           entityType: 'list_entry',
           action: 'unchanged',
@@ -1352,7 +1904,14 @@ async function migrateStandaloneListsTx(
     }
   }
 
-  return { listsCreated, listEntriesCreated, listEntriesOrphaned };
+  return {
+    listsCreated,
+    listEntriesCreated,
+    listEntriesUpdated,
+    listEntriesUnchanged,
+    listEntriesSkipped,
+    listEntriesOrphaned,
+  };
 }
 
 async function runMigrationPipelineTx(
@@ -1384,6 +1943,9 @@ async function runMigrationPipelineTx(
   tasksOrphaned: number;
   listsCreated: number;
   listEntriesCreated: number;
+  listEntriesUpdated: number;
+  listEntriesUnchanged: number;
+  listEntriesSkipped: number;
   listEntriesOrphaned: number;
   inlineListEntriesCreated: number;
   sourceRowsByEntity: Record<MigrationV2ChunkEntityType, number>;
@@ -1398,6 +1960,7 @@ async function runMigrationPipelineTx(
   orphanedAssociations: MigrationV2OrphanedAssociation[];
   conflicts: MigrationConflict[];
   dedupeConflicts: MigrationDedupeConflict[];
+  contentFidelity: MigrationContentFidelitySummary;
   warnings: string[];
   jobItems: MigrationJobItemRecordInput[];
   planDispositions: MigrationPlanDisposition[];
@@ -1555,6 +2118,10 @@ async function runMigrationPipelineTx(
       job.source,
       combinedList.csvText,
       options.column_maps?.list,
+      {
+        targetListName: options.target_list_name ?? options.list_name,
+        listFilename: options.list_filename,
+      },
     );
   } catch (err) {
     if (err instanceof CsvMalformedError) {
@@ -1780,6 +2347,9 @@ async function runMigrationPipelineTx(
     listsCreated: (opts.dryRun ? assocRes.listsPlanned : assocRes.lists) + listChunkRes.listsCreated,
     listEntriesCreated:
       (opts.dryRun ? assocRes.listMembershipsPlanned : assocRes.listEntries) + listChunkRes.listEntriesCreated,
+    listEntriesUpdated: listChunkRes.listEntriesUpdated,
+    listEntriesUnchanged: listChunkRes.listEntriesUnchanged,
+    listEntriesSkipped: listChunkRes.listEntriesSkipped,
     listEntriesOrphaned: listChunkRes.listEntriesOrphaned,
     inlineListEntriesCreated: opts.dryRun ? assocRes.listMembershipsPlanned : assocRes.listEntries,
     sourceRowsByEntity: {
@@ -1800,11 +2370,144 @@ async function runMigrationPipelineTx(
     orphanedAssociations,
     conflicts: resolvedConflicts,
     dedupeConflicts,
+    contentFidelity: parsedActivities.contentFidelity,
     warnings: txCtx.warnings,
     jobItems,
     planDispositions,
     netInsertedRecords: txCtx.netInsertedRecords,
   };
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function resolveChunkEntityForItem(entityType: MigrationV2ItemEntityType): MigrationV2ChunkEntityType | null {
+  if (entityType === 'company' || entityType === 'person' || entityType === 'deal' || entityType === 'activity') {
+    return entityType;
+  }
+  if (entityType === 'task') return 'activity';
+  if (entityType === 'list' || entityType === 'list_entry') return 'list';
+  return null;
+}
+
+function emptyContentFidelity(): MigrationContentFidelitySummary {
+  return {
+    total_rows_with_body: 0,
+    preserved_rows: 0,
+    rejected_over_limit_rows: 0,
+    original_body_length: 0,
+    stored_body_length: 0,
+    max_original_body_length: 0,
+    max_stored_body_length: 0,
+    content_preserved: true,
+  };
+}
+
+function mergeContentFidelity(
+  a: MigrationContentFidelitySummary | null | undefined,
+  b: MigrationContentFidelitySummary | null | undefined,
+): MigrationContentFidelitySummary {
+  const left = a ?? emptyContentFidelity();
+  const right = b ?? emptyContentFidelity();
+  return {
+    total_rows_with_body: left.total_rows_with_body + right.total_rows_with_body,
+    preserved_rows: left.preserved_rows + right.preserved_rows,
+    rejected_over_limit_rows: left.rejected_over_limit_rows + right.rejected_over_limit_rows,
+    original_body_length: left.original_body_length + right.original_body_length,
+    stored_body_length: left.stored_body_length + right.stored_body_length,
+    max_original_body_length: Math.max(left.max_original_body_length, right.max_original_body_length),
+    max_stored_body_length: Math.max(left.max_stored_body_length, right.max_stored_body_length),
+    content_preserved: left.content_preserved && right.content_preserved,
+  };
+}
+
+interface StoredPreCommitPlanPayload {
+  plan_sha256: string;
+  planned_rows: MigrationV2ReconciliationItemRow[];
+  pre_commit_summary: {
+    totals_by_entity: Record<MigrationV2ItemEntityType, MigrationV2EntityReconciliationRow>;
+    orphaned_associations: MigrationV2OrphanedAssociation[];
+    conflicts: MigrationConflict[];
+    unmapped_owners: string[];
+    stage_distribution: MigrationStageDistributionEntry[];
+    suppressed_emails: string[];
+    warnings: string[];
+    content_fidelity: MigrationContentFidelitySummary;
+  };
+}
+
+function sortReconciliationItems(
+  items: readonly MigrationV2ReconciliationItemRow[],
+): MigrationV2ReconciliationItemRow[] {
+  return [...items].sort((a, b) => {
+    const entityCmp = a.entity_type.localeCompare(b.entity_type);
+    if (entityCmp !== 0) return entityCmp;
+    const chunkA = a.chunk_index ?? Number.MAX_SAFE_INTEGER;
+    const chunkB = b.chunk_index ?? Number.MAX_SAFE_INTEGER;
+    if (chunkA !== chunkB) return chunkA - chunkB;
+    const rowA = a.source_row_number ?? Number.MAX_SAFE_INTEGER;
+    const rowB = b.source_row_number ?? Number.MAX_SAFE_INTEGER;
+    if (rowA !== rowB) return rowA - rowB;
+    return (a.source_external_id ?? '').localeCompare(b.source_external_id ?? '');
+  });
+}
+
+function buildPlannedReconciliationItems(
+  dispositions: readonly MigrationPlanDisposition[],
+): MigrationV2ReconciliationItemRow[] {
+  const rows: MigrationV2ReconciliationItemRow[] = dispositions.map((d) => ({
+    entity_type: d.entity_type,
+    chunk_index: d.chunk_index,
+    source_row_number: d.source_row_number,
+    action: d.action,
+    reason_code: d.reason_code,
+    source_external_id: d.source_external_id,
+    record_id:
+      d.action !== 'created' && d.target_record_id && UUID_RE.test(d.target_record_id) ? d.target_record_id : null,
+    error_message: d.error_message ?? null,
+    commit_status: 'pending',
+    match_reason: d.match_reason ?? (d.action === 'created' ? 'new_record' : null),
+    changed_fields: d.changed_fields ?? [],
+    warnings: d.warnings ?? [],
+    consent_effect: d.consent_effect ?? null,
+    ...(d.original_body_length !== undefined ? { original_body_length: d.original_body_length } : {}),
+    ...(d.stored_body_length !== undefined ? { stored_body_length: d.stored_body_length } : {}),
+    ...(d.content_preserved !== undefined ? { content_preserved: d.content_preserved } : {}),
+  }));
+  return sortReconciliationItems(rows);
+}
+
+function extractStoredPreCommitPlan(rawRec: unknown): StoredPreCommitPlanPayload | null {
+  if (!rawRec || typeof rawRec !== 'object' || Array.isArray(rawRec)) return null;
+  const candidate = (rawRec as Record<string, unknown>).pre_commit_plan;
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return null;
+  const rec = candidate as Record<string, unknown>;
+  if (typeof rec.plan_sha256 !== 'string' || !Array.isArray(rec.planned_rows)) return null;
+  if (!rec.pre_commit_summary || typeof rec.pre_commit_summary !== 'object') return null;
+  return rec as unknown as StoredPreCommitPlanPayload;
+}
+
+function filterPlannedRowsByChunkKeys(
+  rows: readonly MigrationV2ReconciliationItemRow[],
+  allowedChunkKeys: ReadonlySet<string>,
+): MigrationV2ReconciliationItemRow[] {
+  const out: MigrationV2ReconciliationItemRow[] = [];
+  for (const row of rows) {
+    const chunkEntity = resolveChunkEntityForItem(row.entity_type);
+    if (!chunkEntity || row.chunk_index === null || row.chunk_index === undefined) continue;
+    if (allowedChunkKeys.has(`${chunkEntity}:${row.chunk_index}`)) {
+      out.push({ ...row, commit_status: 'pending' });
+    }
+  }
+  return sortReconciliationItems(out);
+}
+
+function stripInternalReconciliationFields(raw: Record<string, unknown>): MigrationV2ReconciliationReport {
+  const {
+    inline_list_entries_created: _ignoredInline,
+    pre_commit_plan: _ignoredPreCommit,
+    ...rest
+  } = raw;
+  return rest as unknown as MigrationV2ReconciliationReport;
 }
 
 function buildPlanEstimatedCounts(
@@ -1977,6 +2680,8 @@ function buildReconciliationFromExecution(input: {
   unmappedOwners: string[];
   stageDistribution: MigrationStageDistributionEntry[];
   customFieldsRegistered: Array<{ object_slug: string; slug: string; label: string; field_type: string }>;
+  contentFidelity?: MigrationContentFidelitySummary;
+  planSha256?: string | null;
   warnings: string[];
 }): MigrationV2ReconciliationReport {
   const {
@@ -1995,8 +2700,9 @@ function buildReconciliationFromExecution(input: {
     sourceRowsByEntity,
     inlineListEntriesCreated,
   );
+  const contentPreserved = input.contentFidelity ? input.contentFidelity.content_preserved : true;
   const balanced = unconfirmedChunks === 0 && allBalanced;
-  const clean = balanced && allClean;
+  const clean = balanced && allClean && contentPreserved;
 
   return {
     job_id: job.id,
@@ -2042,6 +2748,8 @@ function buildReconciliationFromExecution(input: {
     remaining_chunks: unconfirmedChunks,
     balanced,
     clean,
+    ...(input.planSha256 !== undefined ? { plan_sha256: input.planSha256 } : {}),
+    ...(input.contentFidelity ? { content_fidelity: input.contentFidelity } : {}),
     warnings: input.warnings,
   };
 }
@@ -2446,6 +3154,7 @@ export async function stageMigrationChunk(
       `UPDATE public.crm_migration_jobs
        SET file_hashes_json = $2::jsonb,
            options_json = $3::jsonb,
+           reconciliation_json = COALESCE(reconciliation_json, '{}'::jsonb) - 'pre_commit_plan' - 'plan_sha256',
            status = $4,
            updated_at = now()
        WHERE id = $1::uuid
@@ -2543,6 +3252,7 @@ export async function planMigrationJob(
     wouldUpdate.company = exec.companiesUpdated;
     wouldUpdate.person = exec.peopleUpdated;
     wouldUpdate.deal = exec.dealsUpdated;
+    wouldUpdate.list_entry = exec.listEntriesUpdated;
 
     const estimatedCounts = buildPlanEstimatedCounts(exec, wouldCreate, wouldUpdate);
 
@@ -2594,6 +3304,39 @@ export async function planMigrationJob(
       ...exec.orphanedAssociations,
     ];
 
+    const planTotals = buildTotalsByEntityFromCounts(
+      estimatedCounts,
+      exec.sourceRowsByEntity,
+      exec.inlineListEntriesCreated,
+    );
+
+    const plannedRows = buildPlannedReconciliationItems(exec.planDispositions);
+    const preCommitPlan: StoredPreCommitPlanPayload = {
+      plan_sha256: planSha,
+      planned_rows: plannedRows,
+      pre_commit_summary: {
+        totals_by_entity: planTotals.totalsByEntity,
+        orphaned_associations: exec.orphanedAssociations,
+        conflicts: exec.conflicts,
+        unmapped_owners: exec.unmappedOwners,
+        stage_distribution: exec.stageDistribution,
+        suppressed_emails: exec.suppressedEmails,
+        warnings: exec.warnings,
+        content_fidelity: exec.contentFidelity,
+      },
+    };
+    const nextReconciliationJson: Record<string, unknown> =
+      alreadyCommittedChunks.length > 0 &&
+      job.reconciliation_json &&
+      typeof job.reconciliation_json === 'object' &&
+      !Array.isArray(job.reconciliation_json)
+        ? {
+            ...(job.reconciliation_json as Record<string, unknown>),
+            plan_sha256: planSha,
+            pre_commit_plan: preCommitPlan,
+          }
+        : { pre_commit_plan: preCommitPlan };
+
     const nextStatus = resolvePostPlanStatus(job.status, hasCommittedWork);
     assertMigrationTransition(jobId, job.status, nextStatus, { hasCommittedWork });
 
@@ -2602,16 +3345,18 @@ export async function planMigrationJob(
        SET options_json = $2::jsonb,
            file_hashes_json = $3::jsonb,
            orphaned_associations_json = $4::jsonb,
-           status = $5,
+           reconciliation_json = $5::jsonb,
+           status = $6,
            updated_at = now()
        WHERE id = $1::uuid`,
-      [jobId, JSON.stringify(options), JSON.stringify(storedFileHashes), JSON.stringify(persistedOrphans), nextStatus],
-    );
-
-    const planTotals = buildTotalsByEntityFromCounts(
-      estimatedCounts,
-      exec.sourceRowsByEntity,
-      exec.inlineListEntriesCreated,
+      [
+        jobId,
+        JSON.stringify(options),
+        JSON.stringify(storedFileHashes),
+        JSON.stringify(persistedOrphans),
+        JSON.stringify(nextReconciliationJson),
+        nextStatus,
+      ],
     );
 
     const planResult: MigrationV2PlanResult = {
@@ -2639,6 +3384,7 @@ export async function planMigrationJob(
       total_deal_amount_by_currency: exec.totalDealAmountByCurrency,
       won_revenue_by_quarter: exec.wonRevenueByQuarter,
       ambiguous_matches: ambiguousMatches,
+      content_fidelity: exec.contentFidelity,
       warnings: exec.warnings,
     };
     migrationV2PlanResponseSchema.parse(planResult);
@@ -2670,10 +3416,9 @@ export async function commitMigrationJob(
         job.reconciliation_json && typeof job.reconciliation_json === 'object'
           ? (job.reconciliation_json as Record<string, unknown>)
           : {};
-      const { inline_list_entries_created: _ignored, ...rest } = stored;
       return {
         job,
-        reconciliation: rest as unknown as MigrationV2ReconciliationReport,
+        reconciliation: stripInternalReconciliationFields(stored),
         committedChunks: 0,
         remainingChunks: 0,
         netInsertedRecords: 0,
@@ -2743,6 +3488,7 @@ export async function commitMigrationJob(
       dryUpdate.company = dryExec.companiesUpdated;
       dryUpdate.person = dryExec.peopleUpdated;
       dryUpdate.deal = dryExec.dealsUpdated;
+      dryUpdate.list_entry = dryExec.listEntriesUpdated;
       const dryEstimatedCounts = buildPlanEstimatedCounts(dryExec, dryCreate, dryUpdate);
       const currentPlanSha = computeMigrationPlanHash({
         jobId: job.id,
@@ -2950,6 +3696,7 @@ export async function commitMigrationJob(
       ...(priorRec?.stage_distribution ?? []),
       ...exec.stageDistribution,
     ];
+    const mergedContentFidelity = mergeContentFidelity(priorRec?.content_fidelity, exec.contentFidelity);
     const cumulativeInlineListEntries =
       (priorRec?.inline_list_entries_created ?? 0) + exec.inlineListEntriesCreated;
 
@@ -2962,6 +3709,12 @@ export async function commitMigrationJob(
       status: nextStatus,
       committed_at: committedAt,
     };
+
+    const activePlanSha =
+      typeof job.file_hashes_json?.last_plan_sha256 === 'string' &&
+      /^[0-9a-f]{64}$/.test(job.file_hashes_json.last_plan_sha256)
+        ? job.file_hashes_json.last_plan_sha256
+        : null;
 
     const reconciliation = buildReconciliationFromExecution({
       job: jobStub,
@@ -2978,12 +3731,79 @@ export async function commitMigrationJob(
       unmappedOwners: mergedUnmappedOwners,
       stageDistribution: mergedStageDistribution,
       customFieldsRegistered: mergedCustomFields,
+      contentFidelity: mergedContentFidelity,
+      planSha256: activePlanSha,
       warnings: mergedWarnings,
     });
+
+    let remainingPreCommitPlan: StoredPreCommitPlanPayload | null = null;
+    if (remainingChunks > 0) {
+      const remainingPendingChunks = pendingChunks.slice(chunkLimit);
+      const remainingChunkKeySet = new Set(
+        remainingPendingChunks.map((c) => `${c.entity_type}:${Number(c.chunk_index)}`),
+      );
+      const priorPreCommit = extractStoredPreCommitPlan(job.reconciliation_json);
+      if (priorPreCommit) {
+        remainingPreCommitPlan = {
+          ...priorPreCommit,
+          planned_rows: filterPlannedRowsByChunkKeys(priorPreCommit.planned_rows, remainingChunkKeySet),
+        };
+      } else {
+        const remExec = await runMigrationPipelineTx(pool, client, ctx, job, remainingPendingChunks, options, {
+          dryRun: true,
+          quotaCache,
+        });
+        const remCreate = emptyNumberByEntity();
+        remCreate.company = remExec.companiesCreated;
+        remCreate.person = remExec.peopleCreated;
+        remCreate.deal = remExec.dealsCreated;
+        remCreate.activity = remExec.activitiesCreated;
+        remCreate.task = remExec.tasksCreated;
+        remCreate.list = remExec.listsCreated;
+        remCreate.list_entry = remExec.listEntriesCreated;
+        remCreate.custom_field = remExec.customFieldsToRegister.length;
+        const remUpdate = emptyNumberByEntity();
+        remUpdate.company = remExec.companiesUpdated;
+        remUpdate.person = remExec.peopleUpdated;
+        remUpdate.deal = remExec.dealsUpdated;
+        remUpdate.list_entry = remExec.listEntriesUpdated;
+        const remEst = buildPlanEstimatedCounts(remExec, remCreate, remUpdate);
+        const remTotals = buildTotalsByEntityFromCounts(
+          remEst,
+          remExec.sourceRowsByEntity,
+          remExec.inlineListEntriesCreated,
+        );
+        const remSha = computeMigrationPlanHash({
+          jobId: job.id,
+          source: job.source,
+          fileHashes: buildFileHashesSummary(remainingPendingChunks),
+          options,
+          wouldCreate: remCreate,
+          wouldUpdate: remUpdate,
+          estimatedCounts: remEst,
+          dispositions: remExec.planDispositions,
+        });
+        remainingPreCommitPlan = {
+          plan_sha256: remSha,
+          planned_rows: buildPlannedReconciliationItems(remExec.planDispositions),
+          pre_commit_summary: {
+            totals_by_entity: remTotals.totalsByEntity,
+            orphaned_associations: remExec.orphanedAssociations,
+            conflicts: remExec.conflicts,
+            unmapped_owners: remExec.unmappedOwners,
+            stage_distribution: remExec.stageDistribution,
+            suppressed_emails: remExec.suppressedEmails,
+            warnings: remExec.warnings,
+            content_fidelity: remExec.contentFidelity,
+          },
+        };
+      }
+    }
 
     const persistedRecPayload = {
       ...reconciliation,
       inline_list_entries_created: cumulativeInlineListEntries,
+      ...(remainingPreCommitPlan ? { pre_commit_plan: remainingPreCommitPlan } : {}),
     };
     const storedFileHashes = {
       ...fileHashes,
@@ -3071,14 +3891,17 @@ export async function getMigrationReconciliation(
   jobId: string,
   opts: { includeItems?: boolean } = {},
 ): Promise<MigrationV2ReconciliationReport> {
+  const includeItems = opts.includeItems ?? true;
   return withOrgRead(pool, ctx.orgId, async (client) => {
     const res = await client.query<{
       job: Record<string, unknown> | null;
       unconfirmed_chunks: number;
+      staged_chunk_keys: string[] | null;
     }>(
       `SELECT
          (SELECT row_to_json(j) FROM public.crm_migration_jobs j WHERE j.id = $1::uuid LIMIT 1) AS job,
-         (SELECT count(*)::int FROM public.crm_migration_job_chunks ch WHERE ch.job_id = $1::uuid AND ch.status <> 'committed') AS unconfirmed_chunks`,
+         (SELECT count(*)::int FROM public.crm_migration_job_chunks ch WHERE ch.job_id = $1::uuid AND ch.status <> 'committed') AS unconfirmed_chunks,
+         (SELECT array_agg(ch.entity_type || ':' || ch.chunk_index::text) FROM public.crm_migration_job_chunks ch WHERE ch.job_id = $1::uuid AND ch.status = 'staged') AS staged_chunk_keys`,
       [jobId],
     );
     const row = res.rows[0];
@@ -3086,9 +3909,16 @@ export async function getMigrationReconciliation(
       throw new CrmDomainError(404, 'MIGRATION_JOB_NOT_FOUND', `Migration job '${jobId}' not found`);
     }
     const job = normalizeJobRow(row.job);
+    const unconfirmedChunks = Number(row.unconfirmed_chunks ?? 0);
+    const stagedChunkKeySet = new Set(row.staged_chunk_keys ?? []);
+    const activePlanSha =
+      typeof job.file_hashes_json?.last_plan_sha256 === 'string' &&
+      /^[0-9a-f]{64}$/.test(job.file_hashes_json.last_plan_sha256)
+        ? job.file_hashes_json.last_plan_sha256
+        : null;
 
-    let items: MigrationV2ReconciliationItemRow[] | undefined;
-    if (opts.includeItems) {
+    let committedItems: MigrationV2ReconciliationItemRow[] | undefined;
+    if (includeItems) {
       const itemsRes = await client.query<{
         entity_type: MigrationV2ItemEntityType;
         chunk_index: number | null;
@@ -3105,7 +3935,7 @@ export async function getMigrationReconciliation(
          ORDER BY entity_type ASC, chunk_index ASC NULLS LAST, source_row_number ASC NULLS LAST, created_at ASC`,
         [jobId],
       );
-      items = itemsRes.rows.map((r) => ({
+      committedItems = itemsRes.rows.map((r) => ({
         entity_type: r.entity_type,
         chunk_index: r.chunk_index !== null ? Number(r.chunk_index) : null,
         source_row_number: r.source_row_number !== null ? Number(r.source_row_number) : null,
@@ -3114,6 +3944,7 @@ export async function getMigrationReconciliation(
         source_external_id: r.source_external_id,
         record_id: r.record_id,
         error_message: r.error_message,
+        commit_status: 'committed' as const,
       }));
     }
 
@@ -3123,27 +3954,50 @@ export async function getMigrationReconciliation(
       'totals_by_entity' in job.reconciliation_json
     ) {
       const stored = job.reconciliation_json as Record<string, unknown>;
+      const storedPreCommit = extractStoredPreCommitPlan(stored);
+      const pendingItems =
+        includeItems && unconfirmedChunks > 0 && storedPreCommit
+          ? filterPlannedRowsByChunkKeys(storedPreCommit.planned_rows, stagedChunkKeySet)
+          : [];
+      const combinedItems = includeItems
+        ? sortReconciliationItems([...(committedItems ?? []), ...pendingItems])
+        : undefined;
+      const contentPreserved =
+        stored.content_fidelity &&
+        typeof stored.content_fidelity === 'object' &&
+        typeof (stored.content_fidelity as Record<string, unknown>).content_preserved === 'boolean'
+          ? Boolean((stored.content_fidelity as Record<string, unknown>).content_preserved)
+          : true;
       const cleanRaw =
         typeof stored.clean === 'boolean'
-          ? stored.clean
+          ? stored.clean && contentPreserved
           : Boolean(stored.balanced) &&
+            contentPreserved &&
             ALL_ITEM_ENTITY_TYPES.every((et) => {
               const r = (stored.totals_by_entity as Record<string, MigrationV2EntityReconciliationRow>)?.[et];
               return !r || (r.skipped === 0 && r.rejected === 0 && r.orphaned === 0);
             });
-      const { inline_list_entries_created: _ignored, ...rest } = stored;
+      const stripped = stripInternalReconciliationFields(stored);
       return {
-        ...(rest as unknown as MigrationV2ReconciliationReport),
+        ...stripped,
         status: job.status,
         rolled_back_at: job.rolled_back_at,
+        unconfirmed_chunks: unconfirmedChunks,
+        remaining_chunks: unconfirmedChunks,
+        plan_sha256: activePlanSha ?? (unconfirmedChunks === 0 ? (stripped.plan_sha256 ?? null) : null),
         clean: cleanRaw,
-        ...(items ? { items } : {}),
+        ...(combinedItems ? { items: combinedItems } : {}),
       };
     }
 
-    // Job is not committed yet; synthesize live deterministic pre-commit reconciliation snapshot
+    // Job is not committed yet; serve persisted plan rows bound to plan_sha256 when planned,
+    // or synthesize empty snapshot before /plan (or after chunk upload invalidation).
     const beforeTotals = parseOrgTotals(job.before_totals_json);
     const currentTotals = await snapshotOrgTotalsTx(client);
+    const preCommitPlan = extractStoredPreCommitPlan(job.reconciliation_json);
+    const preCommitValid =
+      preCommitPlan !== null && activePlanSha !== null && preCommitPlan.plan_sha256 === activePlanSha;
+
     const emptyRows: Record<MigrationV2ItemEntityType, MigrationV2EntityReconciliationRow> = {
       company: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, suppressed: 0, unaccounted: 0, balanced: false },
       person: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, suppressed: 0, unaccounted: 0, balanced: false },
@@ -3155,6 +4009,14 @@ export async function getMigrationReconciliation(
       list_entry: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, suppressed: 0, unaccounted: 0, balanced: false },
       custom_field: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, suppressed: 0, unaccounted: 0, balanced: false },
     };
+
+    const preSummary = preCommitValid ? preCommitPlan.pre_commit_summary : null;
+    const preItems = includeItems
+      ? preCommitValid
+        ? preCommitPlan.planned_rows.map((r) => ({ ...r, commit_status: 'pending' as const }))
+        : []
+      : undefined;
+
     return {
       job_id: job.id,
       source: job.source,
@@ -3183,24 +4045,26 @@ export async function getMigrationReconciliation(
           currentTotals.deal_totals_by_status_currency,
         ),
       },
-      totals_by_entity: emptyRows,
+      totals_by_entity: preSummary?.totals_by_entity ?? emptyRows,
       withdrawn_addresses: {
         before_suppressions: beforeTotals.withdrawn_suppressions,
         after_suppressions: currentTotals.withdrawn_suppressions,
         newly_suppressed: Math.max(0, currentTotals.withdrawn_suppressions - beforeTotals.withdrawn_suppressions),
-        suppressed_emails: [],
+        suppressed_emails: preSummary?.suppressed_emails ?? [],
       },
-      orphaned_associations: job.orphaned_associations_json,
-      conflicts: [],
-      unmapped_owners: [],
-      stage_distribution: [],
+      orphaned_associations: preSummary?.orphaned_associations ?? job.orphaned_associations_json,
+      conflicts: preSummary?.conflicts ?? [],
+      unmapped_owners: preSummary?.unmapped_owners ?? [],
+      stage_distribution: preSummary?.stage_distribution ?? [],
       custom_fields_registered: [],
-      unconfirmed_chunks: Number(row.unconfirmed_chunks ?? 0),
-      remaining_chunks: Number(row.unconfirmed_chunks ?? 0),
+      unconfirmed_chunks: unconfirmedChunks,
+      remaining_chunks: unconfirmedChunks,
       balanced: false,
       clean: false,
-      ...(items ? { items } : {}),
-      warnings: [],
+      plan_sha256: preCommitValid ? preCommitPlan.plan_sha256 : null,
+      ...(preSummary?.content_fidelity ? { content_fidelity: preSummary.content_fidelity } : {}),
+      ...(preItems ? { items: preItems } : {}),
+      warnings: preSummary?.warnings ?? [],
     };
   });
 }
@@ -3468,6 +4332,30 @@ async function detectModifiedRecordsTx(
     }
   }
   return conflicts;
+}
+
+async function restoreUpdatedListEntriesTx(
+  client: PoolClient,
+  items: ReadonlyArray<{ recordId: string; snapshot: Record<string, unknown> }>,
+): Promise<number> {
+  if (items.length === 0) return 0;
+  const res = await client.query<{ id: string }>(
+    `UPDATE public.crm_list_entries AS e
+     SET entry_values_json = COALESCE(u.entry_values_json, e.entry_values_json),
+         updated_at = now()
+     FROM unnest($1::uuid[], $2::jsonb[]) AS u(id, entry_values_json)
+     WHERE e.id = u.id
+     RETURNING e.id`,
+    [
+      items.map((x) => x.recordId),
+      items.map((x) =>
+        x.snapshot.entry_values_json && typeof x.snapshot.entry_values_json === 'object'
+          ? JSON.stringify(x.snapshot.entry_values_json)
+          : null,
+      ),
+    ],
+  );
+  return res.rows.length;
 }
 
 async function restoreUpdatedDealsTx(
@@ -4624,14 +5512,20 @@ export async function rollbackMigrationJob(
 
     // Reverse dependency order:
     // 1. list_entry -> 2. list -> 3. record_link -> 4. activity -> 5. task -> 6. deal -> 7. person -> 8. company -> 9. custom_field
+    const listEntriesRestored = await restoreUpdatedListEntriesTx(client, updatedOf('list_entry'));
+    revertedUpdated += listEntriesRestored;
     const listEntryIds = createdIdsOf('list_entry');
+    let listEntriesDeleted = 0;
     if (listEntryIds.length > 0) {
       const r = await client.query<{ id: string }>(
         `DELETE FROM public.crm_list_entries WHERE id = ANY($1::uuid[]) RETURNING id`,
         [listEntryIds],
       );
-      revertedByEntity.list_entry = r.rows.length;
-      revertedCreated += r.rows.length;
+      listEntriesDeleted = r.rows.length;
+      revertedCreated += listEntriesDeleted;
+    }
+    if (listEntriesRestored + listEntriesDeleted > 0) {
+      revertedByEntity.list_entry = listEntriesRestored + listEntriesDeleted;
     }
 
     const listIds = createdIdsOf('list');

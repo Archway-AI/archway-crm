@@ -1,0 +1,4 @@
+Record ID,Company name,Company Domain Name,Industry,Annual Revenue,Company Currency Code,Company owner,Lifecycle Stage
+hs_co_1001,Northstar Robotics,northstar-robotics.example,Robotics,18500000,USD,hs_owner_alice,customer
+hs_co_1002,Kestrel BioLabs,kestrel-biolabs.example,Biotechnology,9200000,EUR,hs_owner_bob,opportunity
+hs_co_1003,Veridian Cloud,veridian-cloud.example,Software,4400000,USD,hs_owner_alice,lead

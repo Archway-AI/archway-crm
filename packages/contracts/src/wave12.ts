@@ -114,6 +114,9 @@ export const migrationV2OptionsSchema = z
     column_maps: z
       .record(migrationV2ChunkEntityTypeSchema, z.record(z.string().min(1).max(160), z.string().min(1).max(160)))
       .default({}),
+    target_list_name: z.string().trim().min(1).max(128).optional(),
+    list_name: z.string().trim().min(1).max(128).optional(),
+    list_filename: z.string().trim().min(1).max(256).optional(),
     manifest: z.record(migrationV2ChunkEntityTypeSchema, migrationV2EntityManifestEntrySchema).optional(),
   })
   .strict();
@@ -168,6 +171,9 @@ export const planMigrationV2JobRequestSchema = z
     column_maps: z
       .record(migrationV2ChunkEntityTypeSchema, z.record(z.string().min(1).max(160), z.string().min(1).max(160)))
       .optional(),
+    target_list_name: z.string().trim().min(1).max(128).optional(),
+    list_name: z.string().trim().min(1).max(128).optional(),
+    list_filename: z.string().trim().min(1).max(256).optional(),
     manifest: z.record(migrationV2ChunkEntityTypeSchema, migrationV2EntityManifestEntrySchema).optional(),
   })
   .strict();
@@ -250,7 +256,7 @@ export type MigrationV2EntityReconciliationRowContract = z.infer<typeof migratio
 
 export const migrationV2DedupeConflictSchema = z
   .object({
-    entity_type: z.enum(['company', 'person', 'deal']),
+    entity_type: z.enum(['company', 'person', 'deal', 'activity', 'task', 'list_entry']),
     source_row_number: z.number().int().min(1).nullable(),
     source_external_id: z.string().nullable(),
     matched_record_id: z.string().uuid(),
@@ -330,6 +336,20 @@ export const migrationV2OrgTotalsSnapshotSchema = z
   })
   .strict();
 
+export const migrationV2ContentFidelitySchema = z
+  .object({
+    total_rows_with_body: z.number().int().min(0),
+    preserved_rows: z.number().int().min(0),
+    rejected_over_limit_rows: z.number().int().min(0),
+    original_body_length: z.number().int().min(0),
+    stored_body_length: z.number().int().min(0),
+    max_original_body_length: z.number().int().min(0),
+    max_stored_body_length: z.number().int().min(0),
+    content_preserved: z.boolean(),
+  })
+  .strict();
+export type MigrationV2ContentFidelityContract = z.infer<typeof migrationV2ContentFidelitySchema>;
+
 export const migrationV2ReconciliationItemRowSchema = z
   .object({
     entity_type: migrationV2ItemEntityTypeSchema,
@@ -340,6 +360,14 @@ export const migrationV2ReconciliationItemRowSchema = z
     source_external_id: z.string().nullable(),
     record_id: z.string().uuid().nullable(),
     error_message: z.string().nullable(),
+    commit_status: z.enum(['pending', 'committed']).optional(),
+    match_reason: z.string().nullable().optional(),
+    changed_fields: z.array(z.string()).optional(),
+    warnings: z.array(z.string()).optional(),
+    consent_effect: z.string().nullable().optional(),
+    original_body_length: z.number().int().min(0).nullable().optional(),
+    stored_body_length: z.number().int().min(0).nullable().optional(),
+    content_preserved: z.boolean().nullable().optional(),
   })
   .strict();
 
@@ -412,6 +440,8 @@ export const migrationV2ReconciliationSchema = z
     remaining_chunks: z.number().int().min(0).optional(),
     balanced: z.boolean(),
     clean: z.boolean(),
+    plan_sha256: sha256HexSchema.nullable().optional(),
+    content_fidelity: migrationV2ContentFidelitySchema.optional(),
     items: z.array(migrationV2ReconciliationItemRowSchema).optional(),
     skipped_conflicts: z.array(migrationV2RollbackConflictSchema).optional(),
     warnings: z.array(z.string()),
@@ -505,6 +535,7 @@ export const migrationV2PlanResponseSchema = z
     total_deal_amount_by_currency: z.record(z.string(), z.number().int()),
     won_revenue_by_quarter: z.record(z.string(), z.record(z.string(), z.number().int())),
     ambiguous_matches: z.number().int().min(0),
+    content_fidelity: migrationV2ContentFidelitySchema.optional(),
     warnings: z.array(z.string()),
   })
   .strict();
