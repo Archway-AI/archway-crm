@@ -296,7 +296,25 @@ function searchSubtitle(slug: HybridSearchObjectSlug, subtitle: string, metadata
 }
 
 export class CrmWave6Repository {
+  private hybridDefinerAvailable: boolean | null = null;
+
   constructor(private readonly pool: Pool) {}
+
+  private async hasHybridDefinerHelper(orgId: string): Promise<boolean> {
+    if (this.hybridDefinerAvailable !== null) return this.hybridDefinerAvailable;
+    try {
+      const res = await withOrgReadQuery<{ available: boolean }>(
+        this.pool,
+        orgId,
+        `SELECT pg_catalog.to_regprocedure('public.crm_hybrid_search_candidate_ids(text[],text,text,boolean,text,uuid[])') IS NOT NULL AS available`,
+        [],
+      );
+      this.hybridDefinerAvailable = res.rows[0]?.available === true;
+    } catch {
+      this.hybridDefinerAvailable = false;
+    }
+    return this.hybridDefinerAvailable;
+  }
 
   /**
    * Hybrid Cross-Object Search strictly isolated by Postgres 18 FORCE ROW LEVEL SECURITY.
@@ -320,12 +338,21 @@ export class CrmWave6Repository {
         ? input.objectSlugs
         : ['deal', 'company', 'person', 'activity', 'quote', 'memory'],
     );
+    const allSlugs: readonly HybridSearchObjectSlug[] = ['deal', 'company', 'person', 'activity', 'quote', 'memory'];
+    const activeSlugs = allSlugs.filter((slug) => scopes.has(slug));
+    if (activeSlugs.length === 0) {
+      return { query, expandedTerms: [], totalCandidates: 0, hits: [] };
+    }
     const limit = Math.min(Math.max(input.limit ?? 15, 1), 50);
 
     const { expanded } = tokenizeAndExpand(query);
-    const expandedOrLexemes = expanded
-      .map((t) => t.replace(/[^a-z0-9]+/gi, '').toLowerCase())
-      .filter((t) => t.length >= 2)
+    const expandedOrLexemes = Array.from(
+      new Set(
+        expanded
+          .map((t) => t.replace(/[^a-z0-9]+/gi, '').toLowerCase())
+          .filter((t) => t.length >= 2),
+      ),
+    )
       .slice(0, 16)
       .join(' | ');
 
@@ -346,289 +373,423 @@ export class CrmWave6Repository {
     const isAdmin = ctx.role === 'admin';
     const teamIds = (ctx.teamIds ?? []).filter((t) => UUID_RE.test(t));
 
-    const runHybridQuery = async (indexFiltered: boolean) => {
-      const qRes = await withOrgReadQuery<CandidateRow>(
-        this.pool,
-        ctx.orgId,
-        `WITH q AS (
-           SELECT
-             websearch_to_tsquery('english', $1) AS tsq,
-             COALESCE(NULLIF($8::text, ''), '') AS exp_raw,
-             CASE
-               WHEN NULLIF($8::text, '') IS NOT NULL THEN to_tsquery('english', $8::text)
-               ELSE websearch_to_tsquery('english', $1)
-             END AS tsq_exp,
-             $1::text AS raw_q
-         ),
-         deal_rows AS (
-           SELECT
-             'deal'::text AS object_slug,
-             d.id::text AS record_id,
-             ('/records/deal/' || d.id::text) AS href,
-             d.title AS title,
-             (COALESCE(c.name, 'Deal') || ' · ' || d.stage_slug) AS subtitle,
-             (d.title || ' (' || d.pipeline_slug || ' / ' || d.stage_slug || ')') AS snippet,
-             (d.title || ' ' || COALESCE(c.name, '') || ' ' || d.stage_slug || ' ' || d.pipeline_slug || ' ' || COALESCE(d.custom_fields::text, '')) AS searchable_text,
-             ts_rank_cd(
-               to_tsvector('english', COALESCE(d.title, '') || ' ' || COALESCE(d.stage_slug, '')),
-               q.tsq
-             )::double precision AS fts_score,
-             GREATEST(
-               word_similarity(q.raw_q, d.title),
-               word_similarity(q.raw_q, COALESCE(c.name, ''))
-             )::double precision AS trgm_score,
-             jsonb_build_object(
-               'stage_slug', d.stage_slug,
-               'status', d.status,
-               'amount_cents', d.amount_cents,
-               'currency', d.currency,
-               'company_name', c.name,
-               'owner_id', d.owner_id
-             ) AS metadata_json
-           FROM public.crm_deals d
-           LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id
-           CROSS JOIN q
-           WHERE $2::boolean
-             AND d.archived_at IS NULL
-             AND (
-               $10::boolean
-               OR d.visibility_scope = 'org'
-               OR d.owner_id = $11::text
-               OR (d.visibility_scope = 'team' AND d.team_id = ANY($12::uuid[]))
-             )
-             AND (
-               NOT $9::boolean
-               OR to_tsvector('english', COALESCE(d.title, '') || ' ' || COALESCE(d.stage_slug, '')) @@ q.tsq_exp
-               OR q.raw_q <% d.title
-               OR (c.id IS NOT NULL AND (
-                 to_tsvector('english', COALESCE(c.name, '') || ' ' || COALESCE(c.industry, '') || ' ' || COALESCE(c.domain_norm, '')) @@ q.tsq_exp
-                 OR q.raw_q <% c.name
-               ))
-             )
-           ORDER BY fts_score DESC, trgm_score DESC, d.updated_at DESC
-           LIMIT 40
-         ),
-         company_rows AS (
-           SELECT
-             'company'::text AS object_slug,
-             c.id::text AS record_id,
-             ('/records/company/' || c.id::text) AS href,
-             c.name AS title,
-             (COALESCE(c.domain_norm, 'Account') || COALESCE(' · ' || c.industry, '')) AS subtitle,
-             (c.name || COALESCE(' (' || c.industry || ')', '') || COALESCE(' · ' || c.domain_norm, '')) AS snippet,
-             (c.name || ' ' || COALESCE(c.domain_norm, '') || ' ' || COALESCE(c.industry, '') || ' ' || c.lifecycle_stage || ' ' || COALESCE(c.custom_fields::text, '')) AS searchable_text,
-             ts_rank_cd(
-               to_tsvector('english', COALESCE(c.name, '') || ' ' || COALESCE(c.industry, '') || ' ' || COALESCE(c.domain_norm, '')),
-               q.tsq
-             )::double precision AS fts_score,
-             GREATEST(
-               word_similarity(q.raw_q, c.name),
-               word_similarity(q.raw_q, COALESCE(c.domain_norm, ''))
-             )::double precision AS trgm_score,
-             jsonb_build_object(
-               'domain_norm', c.domain_norm,
-               'industry', c.industry,
-               'arr_cents', c.arr_cents,
-               'lifecycle_stage', c.lifecycle_stage,
-               'owner_id', c.owner_id
-             ) AS metadata_json
-           FROM public.crm_companies c
-           CROSS JOIN q
-           WHERE $3::boolean
-             AND c.archived_at IS NULL
-             AND (
-               $10::boolean
-               OR c.visibility_scope = 'org'
-               OR c.owner_id = $11::text
-               OR (c.visibility_scope = 'team' AND c.team_id = ANY($12::uuid[]))
-             )
-             AND (
-               NOT $9::boolean
-               OR to_tsvector('english', COALESCE(c.name, '') || ' ' || COALESCE(c.industry, '') || ' ' || COALESCE(c.domain_norm, '')) @@ q.tsq_exp
-               OR q.raw_q <% (COALESCE(c.name, '') || ' ' || COALESCE(c.domain_norm, ''))
-             )
-           ORDER BY fts_score DESC, trgm_score DESC, c.updated_at DESC
-           LIMIT 40
-         ),
-         person_rows AS (
-           SELECT
-             'person'::text AS object_slug,
-             p.id::text AS record_id,
-             ('/records/person/' || p.id::text) AS href,
-             TRIM(COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '')) AS title,
-             (COALESCE(p.title, 'Contact') || COALESCE(' · ' || p.primary_email_norm, '')) AS subtitle,
-             (TRIM(COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '')) || COALESCE(' — ' || p.title, '') || COALESCE(' (' || c.name || ')', '')) AS snippet,
-             (COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.primary_email_norm, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(c.name, '')) AS searchable_text,
-             ts_rank_cd(
-               to_tsvector('english', COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(p.primary_email_norm, '')),
-               q.tsq
-             )::double precision AS fts_score,
-             word_similarity(
-               q.raw_q,
-               COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.primary_email_norm, '')
-             )::double precision AS trgm_score,
-             jsonb_build_object(
-               'primary_email_norm', p.primary_email_norm,
-               'title', p.title,
-               'company_name', c.name,
-               'relationship_score', p.relationship_score,
-               'consent_state', p.consent_state,
-               'owner_id', p.owner_id
-             ) AS metadata_json
-           FROM public.crm_people p
-           LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = p.company_id
-           CROSS JOIN q
-           WHERE $4::boolean
-             AND p.archived_at IS NULL
-             AND (
-               $10::boolean
-               OR p.visibility_scope = 'org'
-               OR p.owner_id = $11::text
-               OR (p.visibility_scope = 'team' AND p.team_id = ANY($12::uuid[]))
-             )
-             AND (
-               NOT $9::boolean
-               OR to_tsvector('english', COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(p.primary_email_norm, '')) @@ q.tsq_exp
-               OR q.raw_q <% (COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.primary_email_norm, ''))
-             )
-           ORDER BY fts_score DESC, trgm_score DESC, p.updated_at DESC
-           LIMIT 40
-         ),
-         activity_rows AS (
-           SELECT
-             'activity'::text AS object_slug,
-             a.id::text AS record_id,
-             ('/records/' || a.object_slug || '/' || a.record_id::text) AS href,
-             a.summary AS title,
-             (a.kind || ' · ' || a.object_slug || ' · ' || a.actor_id) AS subtitle,
-             LEFT(COALESCE(a.body_text, a.summary), 200) AS snippet,
-             (a.summary || ' ' || COALESCE(a.body_text, '') || ' ' || a.kind) AS searchable_text,
-             ts_rank_cd(
-               to_tsvector('english', COALESCE(a.summary, '') || ' ' || COALESCE(a.body_text, '')),
-               q.tsq
-             )::double precision AS fts_score,
-             word_similarity(q.raw_q, a.summary)::double precision AS trgm_score,
-             jsonb_build_object(
-               'parent_object_slug', a.object_slug,
-               'parent_record_id', a.record_id,
-               'kind', a.kind,
-               'occurred_at', a.occurred_at,
-               'owner_id', a.actor_id,
-               'visibility_level', a.visibility_level
-             ) AS metadata_json
-           FROM public.crm_activities a
-           CROSS JOIN q
-           WHERE $5::boolean
-             AND (
-               $10::boolean
-               OR a.visibility_level <> 'private'
-               OR a.actor_id = $11::text
-             )
-             AND (
-               NOT $9::boolean
-               OR to_tsvector('english', COALESCE(a.summary, '') || ' ' || COALESCE(a.body_text, '')) @@ q.tsq_exp
-               OR q.raw_q <% a.summary
-             )
-           ORDER BY fts_score DESC, trgm_score DESC, a.occurred_at DESC
-           LIMIT 50
-         ),
-         quote_rows AS (
-           SELECT
-             'quote'::text AS object_slug,
-             qt.id::text AS record_id,
-             ('/records/deal/' || qt.deal_id::text) AS href,
-             qt.title AS title,
-             ('Quote v' || qt.version_num::text || ' · ' || qt.status) AS subtitle,
-             (qt.title || ' (' || qt.status || COALESCE(' · ' || qt.recipient_email, '') || ')') AS snippet,
-             (qt.title || ' ' || COALESCE(qt.recipient_email, '') || ' ' || qt.status || ' quote proposal') AS searchable_text,
-             ts_rank_cd(to_tsvector('english', COALESCE(qt.title, '')), q.tsq)::double precision AS fts_score,
-             word_similarity(q.raw_q, qt.title)::double precision AS trgm_score,
-             jsonb_build_object(
-               'deal_id', qt.deal_id,
-               'version_num', qt.version_num,
-               'status', qt.status,
-               'total_cents', qt.total_cents,
-               'currency', qt.currency,
-               'owner_id', d.owner_id
-             ) AS metadata_json
-           FROM public.crm_quotes qt
-           LEFT JOIN public.crm_deals d ON d.org_id = qt.org_id AND d.id = qt.deal_id
-           CROSS JOIN q
-           WHERE $6::boolean
-             AND (
-               d.id IS NULL
-               OR $10::boolean
-               OR d.visibility_scope = 'org'
-               OR d.owner_id = $11::text
-               OR (d.visibility_scope = 'team' AND d.team_id = ANY($12::uuid[]))
-             )
-             AND (
-               NOT $9::boolean
-               OR to_tsvector('english', COALESCE(qt.title, '')) @@ q.tsq_exp
-               OR q.raw_q <% qt.title
-             )
-           ORDER BY fts_score DESC, trgm_score DESC, qt.updated_at DESC
-           LIMIT 30
-         ),
-         memory_rows AS (
-           SELECT
-             'memory'::text AS object_slug,
-             m.id::text AS record_id,
-             ('/records/' || m.object_slug || '/' || m.record_id::text) AS href,
-             m.summary AS title,
-             ('Memory · ' || m.category || ' · ' || m.object_slug) AS subtitle,
-             LEFT(m.summary, 200) AS snippet,
-             (m.summary || ' ' || m.category || ' ' || COALESCE(m.details_json::text, '')) AS searchable_text,
-             ts_rank_cd(to_tsvector('english', COALESCE(m.summary, '')), q.tsq)::double precision AS fts_score,
-             word_similarity(q.raw_q, m.summary)::double precision AS trgm_score,
-             jsonb_build_object(
-               'parent_object_slug', m.object_slug,
-               'parent_record_id', m.record_id,
-               'category', m.category,
-               'confidence_bps', m.confidence_bps,
-               'owner_id', m.created_by
-             ) AS metadata_json
-           FROM public.crm_account_memories m
-           CROSS JOIN q
-           WHERE $7::boolean
-             AND (
-               NOT $9::boolean
-               OR to_tsvector('english', COALESCE(m.summary, '')) @@ q.tsq_exp
-               OR q.raw_q <% m.summary
-             )
-             AND NOT (m.object_slug = 'deal' AND EXISTS (SELECT 1 FROM public.crm_deals d WHERE d.id = m.record_id AND d.archived_at IS NOT NULL))
-             AND NOT (m.object_slug = 'company' AND EXISTS (SELECT 1 FROM public.crm_companies c WHERE c.id = m.record_id AND c.archived_at IS NOT NULL))
-             AND NOT (m.object_slug = 'person' AND EXISTS (SELECT 1 FROM public.crm_people p WHERE p.id = m.record_id AND p.archived_at IS NOT NULL))
-           ORDER BY fts_score DESC, trgm_score DESC, m.created_at DESC
-           LIMIT 30
-         )
-         SELECT * FROM deal_rows
-         UNION ALL SELECT * FROM company_rows
-         UNION ALL SELECT * FROM person_rows
-         UNION ALL SELECT * FROM activity_rows
-         UNION ALL SELECT * FROM quote_rows
-         UNION ALL SELECT * FROM memory_rows`,
-        [
-          query,
-          scopes.has('deal'),
-          scopes.has('company'),
-          scopes.has('person'),
-          scopes.has('activity'),
-          scopes.has('quote'),
-          scopes.has('memory'),
-          expandedOrLexemes,
-          indexFiltered,
-          isAdmin,
-          ctx.actorId,
-          teamIds,
-        ],
+    const whereClause = (...conds: string[]): string => {
+      const active = conds.filter(Boolean);
+      return active.length > 0 ? `WHERE ${active.join('\n  AND ')}` : '';
+    };
+
+    const buildVisibilityConds = (
+      bind: (val: unknown) => string,
+      preset?: { actorParam: string; teamParam: string },
+    ) => {
+      if (isAdmin) {
+        return { deal: '', company: '', person: '', activity: '', quote: '' };
+      }
+      const needsTeamVis = activeSlugs.some(
+        (slug) => slug === 'deal' || slug === 'company' || slug === 'person' || slug === 'quote',
       );
+      const needsActorVis = needsTeamVis || activeSlugs.includes('activity');
+      const actorParam = preset ? preset.actorParam : needsActorVis ? bind(ctx.actorId ?? '') : '';
+      const teamParam = preset ? preset.teamParam : needsTeamVis ? bind(teamIds) : '';
+      const scopedCond = (alias: 'd' | 'c' | 'p') =>
+        `(${alias}.visibility_scope = 'org' OR ${alias}.owner_id = ${actorParam}::text OR (${alias}.visibility_scope = 'team' AND ${alias}.team_id = ANY(${teamParam}::uuid[])))`;
+      return {
+        deal: scopedCond('d'),
+        company: scopedCond('c'),
+        person: scopedCond('p'),
+        activity: `(a.visibility_level <> 'private' OR a.actor_id = ${actorParam}::text)`,
+        quote: `(d.id IS NULL OR d.visibility_scope = 'org' OR d.owner_id = ${actorParam}::text OR (d.visibility_scope = 'team' AND d.team_id = ANY(${teamParam}::uuid[])))`,
+      };
+    };
+
+    // Pass 'definer': calls hardened SECURITY DEFINER candidate-ID helper (migration 0041) so
+    // PostgreSQL 18 uses the 12 GIN FTS/trigram indexes despite non-leakproof operators under
+    // FORCE ROW LEVEL SECURITY, then joins those UUIDs back through FORCE RLS tables as crm_app.
+    // Pass 'indexed': direct GIN-predicate query used when migration 0041 is absent.
+    // Pass 'fallback': invoked only when indexed matching returns 0 rows; bounds each scope to a
+    // recent index-ordered slice before scoring so 500k+ activity tables are never full-scanned.
+    const runHybridPass = async (mode: 'definer' | 'indexed' | 'fallback'): Promise<CandidateRow[]> => {
+      const params: unknown[] = [query];
+      const bind = (val: unknown): string => {
+        params.push(val);
+        return `$${params.length}`;
+      };
+      const tsqRankSql = `websearch_to_tsquery('english', $1::text)`;
+      const tsqExpSql =
+        mode === 'indexed' && expandedOrLexemes.length > 0
+          ? `to_tsquery('english', ${bind(expandedOrLexemes)}::text)`
+          : tsqRankSql;
+
+      const ctes: string[] = [];
+      const unions: string[] = [];
+      let vis: ReturnType<typeof buildVisibilityConds>;
+
+      if (mode === 'definer') {
+        const scopesParam = bind(activeSlugs);
+        const expParam = bind(expandedOrLexemes || null);
+        const isAdminParam = bind(isAdmin);
+        const actorDefParam = bind(ctx.actorId ?? '');
+        const teamDefParam = bind(teamIds);
+        vis = buildVisibilityConds(bind, { actorParam: actorDefParam, teamParam: teamDefParam });
+        ctes.push(`candidate_ids AS MATERIALIZED (
+          SELECT ci.object_slug, ci.record_id
+          FROM public.crm_hybrid_search_candidate_ids(
+            ${scopesParam}::text[],
+            $1::text,
+            ${expParam}::text,
+            ${isAdminParam}::boolean,
+            ${actorDefParam}::text,
+            ${teamDefParam}::uuid[]
+          ) ci
+        )`);
+      } else {
+        vis = buildVisibilityConds(bind);
+      }
+
+      const memoryParentLiveConds = [
+        `NOT (m.object_slug = 'deal' AND EXISTS (SELECT 1 FROM public.crm_deals d WHERE d.id = m.record_id AND d.archived_at IS NOT NULL))`,
+        `NOT (m.object_slug = 'company' AND EXISTS (SELECT 1 FROM public.crm_companies c WHERE c.id = m.record_id AND c.archived_at IS NOT NULL))`,
+        `NOT (m.object_slug = 'person' AND EXISTS (SELECT 1 FROM public.crm_people p WHERE p.id = m.record_id AND p.archived_at IS NOT NULL))`,
+      ];
+
+      for (const slug of activeSlugs) {
+        switch (slug) {
+          case 'deal': {
+            if (mode === 'indexed') {
+              ctes.push(`deal_matched_ids AS (
+                SELECT d.id
+                FROM public.crm_deals d
+                ${whereClause(
+                  'd.archived_at IS NULL',
+                  vis.deal,
+                  `(to_tsvector('english', COALESCE(d.title, '') || ' ' || COALESCE(d.stage_slug, '')) @@ ${tsqExpSql} OR $1::text <% d.title)`,
+                )}
+                UNION
+                SELECT d.id
+                FROM public.crm_companies c
+                JOIN public.crm_deals d ON d.org_id = c.org_id AND d.company_id = c.id
+                ${whereClause(
+                  'd.archived_at IS NULL',
+                  'd.company_id IS NOT NULL',
+                  vis.deal,
+                  `(to_tsvector('english', COALESCE(c.name, '') || ' ' || COALESCE(c.industry, '') || ' ' || COALESCE(c.domain_norm, '')) @@ ${tsqExpSql} OR $1::text <% c.name)`,
+                )}
+              )`);
+            }
+            const dealFrom =
+              mode === 'definer'
+                ? `FROM candidate_ids ci
+                   JOIN public.crm_deals d ON d.id = ci.record_id
+                   LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id
+                   ${whereClause(`ci.object_slug = 'deal'`, 'd.archived_at IS NULL', vis.deal)}`
+                : mode === 'indexed'
+                  ? `FROM deal_matched_ids dm
+                     JOIN public.crm_deals d ON d.id = dm.id
+                     LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id`
+                  : `FROM (
+                       SELECT d.*
+                       FROM public.crm_deals d
+                       ${whereClause('d.archived_at IS NULL', vis.deal)}
+                       ORDER BY d.updated_at DESC, d.id ASC
+                       LIMIT 200
+                     ) d
+                     LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id`;
+            ctes.push(`deal_rows AS (
+              SELECT
+                'deal'::text AS object_slug,
+                d.id::text AS record_id,
+                ('/records/deal/' || d.id::text) AS href,
+                d.title AS title,
+                (COALESCE(c.name, 'Deal') || ' · ' || d.stage_slug) AS subtitle,
+                (d.title || ' (' || d.pipeline_slug || ' / ' || d.stage_slug || ')') AS snippet,
+                (d.title || ' ' || COALESCE(c.name, '') || ' ' || d.stage_slug || ' ' || d.pipeline_slug || ' ' || COALESCE(d.custom_fields::text, '')) AS searchable_text,
+                ts_rank_cd(
+                  to_tsvector('english', COALESCE(d.title, '') || ' ' || COALESCE(d.stage_slug, '')),
+                  ${tsqRankSql}
+                )::double precision AS fts_score,
+                GREATEST(
+                  word_similarity($1::text, d.title),
+                  word_similarity($1::text, COALESCE(c.name, ''))
+                )::double precision AS trgm_score,
+                jsonb_build_object(
+                  'stage_slug', d.stage_slug,
+                  'status', d.status,
+                  'amount_cents', d.amount_cents,
+                  'currency', d.currency,
+                  'company_name', c.name,
+                  'owner_id', d.owner_id
+                ) AS metadata_json
+              ${dealFrom}
+              ORDER BY fts_score DESC, trgm_score DESC, d.updated_at DESC
+              LIMIT 40
+            )`);
+            unions.push('SELECT * FROM deal_rows');
+            break;
+          }
+
+          case 'company': {
+            const companyFrom =
+              mode === 'definer'
+                ? `FROM candidate_ids ci
+                   JOIN public.crm_companies c ON c.id = ci.record_id
+                   ${whereClause(`ci.object_slug = 'company'`, 'c.archived_at IS NULL', vis.company)}`
+                : mode === 'indexed'
+                  ? `FROM public.crm_companies c
+                     ${whereClause(
+                       'c.archived_at IS NULL',
+                       vis.company,
+                       `(to_tsvector('english', COALESCE(c.name, '') || ' ' || COALESCE(c.industry, '') || ' ' || COALESCE(c.domain_norm, '')) @@ ${tsqExpSql} OR $1::text <% (COALESCE(c.name, '') || ' ' || COALESCE(c.domain_norm, '')))`,
+                     )}`
+                  : `FROM (
+                       SELECT c.*
+                       FROM public.crm_companies c
+                       ${whereClause('c.archived_at IS NULL', vis.company)}
+                       ORDER BY c.created_at DESC, c.id DESC
+                       LIMIT 200
+                     ) c`;
+            ctes.push(`company_rows AS (
+              SELECT
+                'company'::text AS object_slug,
+                c.id::text AS record_id,
+                ('/records/company/' || c.id::text) AS href,
+                c.name AS title,
+                (COALESCE(c.domain_norm, 'Account') || COALESCE(' · ' || c.industry, '')) AS subtitle,
+                (c.name || COALESCE(' (' || c.industry || ')', '') || COALESCE(' · ' || c.domain_norm, '')) AS snippet,
+                (c.name || ' ' || COALESCE(c.domain_norm, '') || ' ' || COALESCE(c.industry, '') || ' ' || c.lifecycle_stage || ' ' || COALESCE(c.custom_fields::text, '')) AS searchable_text,
+                ts_rank_cd(
+                  to_tsvector('english', COALESCE(c.name, '') || ' ' || COALESCE(c.industry, '') || ' ' || COALESCE(c.domain_norm, '')),
+                  ${tsqRankSql}
+                )::double precision AS fts_score,
+                GREATEST(
+                  word_similarity($1::text, c.name),
+                  word_similarity($1::text, COALESCE(c.domain_norm, ''))
+                )::double precision AS trgm_score,
+                jsonb_build_object(
+                  'domain_norm', c.domain_norm,
+                  'industry', c.industry,
+                  'arr_cents', c.arr_cents,
+                  'lifecycle_stage', c.lifecycle_stage,
+                  'owner_id', c.owner_id
+                ) AS metadata_json
+              ${companyFrom}
+              ORDER BY fts_score DESC, trgm_score DESC, c.updated_at DESC
+              LIMIT 40
+            )`);
+            unions.push('SELECT * FROM company_rows');
+            break;
+          }
+
+          case 'person': {
+            const personFrom =
+              mode === 'definer'
+                ? `FROM candidate_ids ci
+                   JOIN public.crm_people p ON p.id = ci.record_id
+                   LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = p.company_id
+                   ${whereClause(`ci.object_slug = 'person'`, 'p.archived_at IS NULL', vis.person)}`
+                : mode === 'indexed'
+                  ? `FROM public.crm_people p
+                     LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = p.company_id
+                     ${whereClause(
+                       'p.archived_at IS NULL',
+                       vis.person,
+                       `(to_tsvector('english', COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(p.primary_email_norm, '')) @@ ${tsqExpSql} OR $1::text <% (COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.primary_email_norm, '')))`,
+                     )}`
+                  : `FROM (
+                       SELECT p.*
+                       FROM public.crm_people p
+                       ${whereClause('p.archived_at IS NULL', vis.person)}
+                       ORDER BY p.created_at DESC, p.id DESC
+                       LIMIT 200
+                     ) p
+                     LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = p.company_id`;
+            ctes.push(`person_rows AS (
+              SELECT
+                'person'::text AS object_slug,
+                p.id::text AS record_id,
+                ('/records/person/' || p.id::text) AS href,
+                TRIM(COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '')) AS title,
+                (COALESCE(p.title, 'Contact') || COALESCE(' · ' || p.primary_email_norm, '')) AS subtitle,
+                (TRIM(COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '')) || COALESCE(' — ' || p.title, '') || COALESCE(' (' || c.name || ')', '')) AS snippet,
+                (COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.primary_email_norm, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(c.name, '')) AS searchable_text,
+                ts_rank_cd(
+                  to_tsvector('english', COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(p.primary_email_norm, '')),
+                  ${tsqRankSql}
+                )::double precision AS fts_score,
+                word_similarity(
+                  $1::text,
+                  COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.primary_email_norm, '')
+                )::double precision AS trgm_score,
+                jsonb_build_object(
+                  'primary_email_norm', p.primary_email_norm,
+                  'title', p.title,
+                  'company_name', c.name,
+                  'relationship_score', p.relationship_score,
+                  'consent_state', p.consent_state,
+                  'owner_id', p.owner_id
+                ) AS metadata_json
+              ${personFrom}
+              ORDER BY fts_score DESC, trgm_score DESC, p.updated_at DESC
+              LIMIT 40
+            )`);
+            unions.push('SELECT * FROM person_rows');
+            break;
+          }
+
+          case 'activity': {
+            const activityFrom =
+              mode === 'definer'
+                ? `FROM candidate_ids ci
+                   JOIN public.crm_activities a ON a.id = ci.record_id
+                   ${whereClause(`ci.object_slug = 'activity'`, vis.activity)}`
+                : mode === 'indexed'
+                  ? `FROM public.crm_activities a
+                     ${whereClause(
+                       `(to_tsvector('english', COALESCE(a.summary, '') || ' ' || COALESCE(a.body_text, '')) @@ ${tsqExpSql} OR $1::text <% a.summary)`,
+                       vis.activity,
+                     )}`
+                  : `FROM (
+                       SELECT a.*
+                       FROM public.crm_activities a
+                       ${whereClause(vis.activity)}
+                       ORDER BY a.occurred_at DESC, a.id DESC
+                       LIMIT 250
+                     ) a`;
+            ctes.push(`activity_rows AS (
+              SELECT
+                'activity'::text AS object_slug,
+                a.id::text AS record_id,
+                ('/records/' || a.object_slug || '/' || a.record_id::text) AS href,
+                a.summary AS title,
+                (a.kind || ' · ' || a.object_slug || ' · ' || a.actor_id) AS subtitle,
+                LEFT(COALESCE(a.body_text, a.summary), 200) AS snippet,
+                (a.summary || ' ' || COALESCE(a.body_text, '') || ' ' || a.kind) AS searchable_text,
+                ts_rank_cd(
+                  to_tsvector('english', COALESCE(a.summary, '') || ' ' || COALESCE(a.body_text, '')),
+                  ${tsqRankSql}
+                )::double precision AS fts_score,
+                word_similarity($1::text, a.summary)::double precision AS trgm_score,
+                jsonb_build_object(
+                  'parent_object_slug', a.object_slug,
+                  'parent_record_id', a.record_id,
+                  'kind', a.kind,
+                  'occurred_at', a.occurred_at,
+                  'owner_id', a.actor_id,
+                  'visibility_level', a.visibility_level
+                ) AS metadata_json
+              ${activityFrom}
+              ORDER BY fts_score DESC, trgm_score DESC, a.occurred_at DESC
+              LIMIT 50
+            )`);
+            unions.push('SELECT * FROM activity_rows');
+            break;
+          }
+
+          case 'quote': {
+            const quoteFrom =
+              mode === 'definer'
+                ? `FROM candidate_ids ci
+                   JOIN public.crm_quotes qt ON qt.id = ci.record_id
+                   LEFT JOIN public.crm_deals d ON d.org_id = qt.org_id AND d.id = qt.deal_id
+                   ${whereClause(`ci.object_slug = 'quote'`, vis.quote)}`
+                : mode === 'indexed'
+                  ? `FROM public.crm_quotes qt
+                     LEFT JOIN public.crm_deals d ON d.org_id = qt.org_id AND d.id = qt.deal_id
+                     ${whereClause(
+                       `(to_tsvector('english', COALESCE(qt.title, '')) @@ ${tsqExpSql} OR $1::text <% qt.title)`,
+                       vis.quote,
+                     )}`
+                  : `FROM (
+                       SELECT qt.*
+                       FROM public.crm_quotes qt
+                       LEFT JOIN public.crm_deals d ON d.org_id = qt.org_id AND d.id = qt.deal_id
+                       ${whereClause(vis.quote)}
+                       ORDER BY qt.updated_at DESC
+                       LIMIT 200
+                     ) qt
+                     LEFT JOIN public.crm_deals d ON d.org_id = qt.org_id AND d.id = qt.deal_id`;
+            ctes.push(`quote_rows AS (
+              SELECT
+                'quote'::text AS object_slug,
+                qt.id::text AS record_id,
+                ('/records/deal/' || qt.deal_id::text) AS href,
+                qt.title AS title,
+                ('Quote v' || qt.version_num::text || ' · ' || qt.status) AS subtitle,
+                (qt.title || ' (' || qt.status || COALESCE(' · ' || qt.recipient_email, '') || ')') AS snippet,
+                (qt.title || ' ' || COALESCE(qt.recipient_email, '') || ' ' || qt.status || ' quote proposal') AS searchable_text,
+                ts_rank_cd(to_tsvector('english', COALESCE(qt.title, '')), ${tsqRankSql})::double precision AS fts_score,
+                word_similarity($1::text, qt.title)::double precision AS trgm_score,
+                jsonb_build_object(
+                  'deal_id', qt.deal_id,
+                  'version_num', qt.version_num,
+                  'status', qt.status,
+                  'total_cents', qt.total_cents,
+                  'currency', qt.currency,
+                  'owner_id', d.owner_id
+                ) AS metadata_json
+              ${quoteFrom}
+              ORDER BY fts_score DESC, trgm_score DESC, qt.updated_at DESC
+              LIMIT 30
+            )`);
+            unions.push('SELECT * FROM quote_rows');
+            break;
+          }
+
+          case 'memory': {
+            const memoryFrom =
+              mode === 'definer'
+                ? `FROM candidate_ids ci
+                   JOIN public.crm_account_memories m ON m.id = ci.record_id
+                   ${whereClause(`ci.object_slug = 'memory'`, ...memoryParentLiveConds)}`
+                : mode === 'indexed'
+                  ? `FROM public.crm_account_memories m
+                     ${whereClause(
+                       `(to_tsvector('english', m.summary) @@ ${tsqExpSql} OR $1::text <% m.summary)`,
+                       ...memoryParentLiveConds,
+                     )}`
+                  : `FROM (
+                       SELECT m.*
+                       FROM public.crm_account_memories m
+                       ${whereClause(...memoryParentLiveConds)}
+                       ORDER BY m.created_at DESC
+                       LIMIT 200
+                     ) m`;
+            ctes.push(`memory_rows AS (
+              SELECT
+                'memory'::text AS object_slug,
+                m.id::text AS record_id,
+                ('/records/' || m.object_slug || '/' || m.record_id::text) AS href,
+                m.summary AS title,
+                ('Memory · ' || m.category || ' · ' || m.object_slug) AS subtitle,
+                LEFT(m.summary, 200) AS snippet,
+                (m.summary || ' ' || m.category || ' ' || COALESCE(m.details_json::text, '')) AS searchable_text,
+                ts_rank_cd(to_tsvector('english', m.summary), ${tsqRankSql})::double precision AS fts_score,
+                word_similarity($1::text, m.summary)::double precision AS trgm_score,
+                jsonb_build_object(
+                  'parent_object_slug', m.object_slug,
+                  'parent_record_id', m.record_id,
+                  'category', m.category,
+                  'confidence_bps', m.confidence_bps,
+                  'owner_id', m.created_by
+                ) AS metadata_json
+              ${memoryFrom}
+              ORDER BY fts_score DESC, trgm_score DESC, m.created_at DESC
+              LIMIT 30
+            )`);
+            unions.push('SELECT * FROM memory_rows');
+            break;
+          }
+        }
+      }
+
+      const sql = `WITH ${ctes.join(',\n')}\n${unions.join('\nUNION ALL ')}`;
+      const qRes = await withOrgReadQuery<CandidateRow>(this.pool, ctx.orgId, sql, params);
       return qRes.rows;
     };
 
-    let rows = await runHybridQuery(true);
+    const useDefiner = await this.hasHybridDefinerHelper(ctx.orgId);
+    let rows = await runHybridPass(useDefiner ? 'definer' : 'indexed');
     if (rows.length === 0) {
-      rows = await runHybridQuery(false);
+      rows = await runHybridPass('fallback');
     }
 
     const candidates = rows.map((row) => ({

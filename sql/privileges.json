@@ -5038,6 +5038,24 @@
       ],
       "prosecdef": true
     },
+    "public.crm_hybrid_search_candidate_ids(text[], text, text, boolean, text, uuid[])": {
+      "kind": "f",
+      "owner": "@creator",
+      "grants": [
+        ["@creator", "@creator", "EXECUTE", false],
+        ["@creator", "crm_app", "EXECUTE", false]
+      ],
+      "public": [],
+      "prokind": "f",
+      "implicit": false,
+      "effective": [
+        "EXECUTE"
+      ],
+      "proconfig": [
+        "search_path=pg_catalog, pg_temp"
+      ],
+      "prosecdef": true
+    },
     "public.crm_reject_immutable_change()": {
       "kind": "f",
       "owner": "@creator",

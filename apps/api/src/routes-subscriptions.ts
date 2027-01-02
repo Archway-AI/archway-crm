@@ -4,6 +4,7 @@ import {
   assertObjectAccess,
   createSubscriptionRequestSchema,
   createSubscriptionRevisionRequestSchema,
+  filterAndMaskRevenueReport,
   getObjectRule,
   isValidIsoCurrency,
   RbacDeniedError,
@@ -505,12 +506,20 @@ export function registerSubscriptionRoutes(
     }
     const targetCurrency = parseOptionalCurrencyQuery(qCurrency);
 
-    const metrics = await getCanonicalSaasMetrics(pool, actor, {
+    const metricsRaw = await getCanonicalSaasMetrics(pool, actor, {
       startDate,
       endDate,
       cohortGrain: rawGrain,
       targetCurrency: targetCurrency ?? null,
     });
-    return c.json({ ok: true, metrics });
+    const filtered = filterAndMaskRevenueReport(
+      { metrics: metricsRaw } as unknown as Record<string, unknown>,
+      policy,
+    ) as { metrics: unknown; redacted_fields?: string[] };
+    return c.json({
+      ok: true,
+      metrics: filtered.metrics,
+      ...(filtered.redacted_fields ? { redacted_fields: filtered.redacted_fields } : {}),
+    });
   });
 }

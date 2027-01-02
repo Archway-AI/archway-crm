@@ -130,13 +130,14 @@ BEGIN
   IF (SELECT count(*) FROM pg_proc WHERE oid IN (
        to_regprocedure('public.crm_discover_active_orgs(integer)'),
        to_regprocedure('public.crm_connections_due_orgs(text)'),
-       to_regprocedure('public.crm_buyer_effect_due_orgs(integer)'))
+       to_regprocedure('public.crm_buyer_effect_due_orgs(integer)'),
+       to_regprocedure('public.crm_hybrid_search_candidate_ids(text[],text,text,boolean,text,uuid[])'))
        AND prosecdef AND has_function_privilege(app, oid, 'EXECUTE')
-       AND NOT has_function_privilege(backup, oid, 'EXECUTE')) <> 3 THEN
+       AND NOT has_function_privilege(backup, oid, 'EXECUTE')) <> 4 THEN
     failures := failures || ARRAY['worker function grants'];
   END IF;
 
-  -- FORCE RLS otherwise returns an empty scheduler queue even when EXECUTE works.
+  -- FORCE RLS otherwise returns an empty scheduler queue or blocks GIN index scans even when EXECUTE works.
   IF EXISTS (
     SELECT FROM (VALUES
       ('public.crm_discover_active_orgs(integer)', 'public.crm_config_revisions'),
@@ -144,7 +145,13 @@ BEGIN
       ('public.crm_discover_active_orgs(integer)', 'public.crm_mailboxes'),
       ('public.crm_discover_active_orgs(integer)', 'public.crm_cadence_runs'),
       ('public.crm_connections_due_orgs(text)', 'public.crm_connections_outbox'),
-      ('public.crm_buyer_effect_due_orgs(integer)', 'public.crm_buyer_effect_outbox')
+      ('public.crm_buyer_effect_due_orgs(integer)', 'public.crm_buyer_effect_outbox'),
+      ('public.crm_hybrid_search_candidate_ids(text[],text,text,boolean,text,uuid[])', 'public.crm_deals'),
+      ('public.crm_hybrid_search_candidate_ids(text[],text,text,boolean,text,uuid[])', 'public.crm_companies'),
+      ('public.crm_hybrid_search_candidate_ids(text[],text,text,boolean,text,uuid[])', 'public.crm_people'),
+      ('public.crm_hybrid_search_candidate_ids(text[],text,text,boolean,text,uuid[])', 'public.crm_activities'),
+      ('public.crm_hybrid_search_candidate_ids(text[],text,text,boolean,text,uuid[])', 'public.crm_quotes'),
+      ('public.crm_hybrid_search_candidate_ids(text[],text,text,boolean,text,uuid[])', 'public.crm_account_memories')
     ) AS dependency(signature, source_table)
     LEFT JOIN pg_proc p ON p.oid = to_regprocedure(dependency.signature)
     LEFT JOIN pg_roles r ON r.oid = p.proowner

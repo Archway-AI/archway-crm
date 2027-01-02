@@ -230,6 +230,10 @@ BEGIN
     EXECUTE 'REVOKE ALL ON FUNCTION public.crm_buyer_effect_due_orgs(integer) FROM PUBLIC';
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.crm_buyer_effect_due_orgs(integer) TO %I', app_role);
   END IF;
+  IF to_regprocedure('public.crm_hybrid_search_candidate_ids(text[],text,text,boolean,text,uuid[])') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.crm_hybrid_search_candidate_ids(text[], text, text, boolean, text, uuid[]) FROM PUBLIC';
+    EXECUTE format('GRANT EXECUTE ON FUNCTION public.crm_hybrid_search_candidate_ids(text[], text, text, boolean, text, uuid[]) TO %I', app_role);
+  END IF;
   IF to_regprocedure('public.crm_reject_immutable_change()') IS NOT NULL THEN
     EXECUTE 'REVOKE ALL ON FUNCTION public.crm_reject_immutable_change() FROM PUBLIC';
     EXECUTE format('REVOKE ALL ON FUNCTION public.crm_reject_immutable_change() FROM %I', app_role);

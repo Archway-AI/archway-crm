@@ -370,6 +370,7 @@ function enforce(m) {
     'public.crm_connections_due_orgs(text)': 'pg_catalog, pg_temp',
     'public.crm_cosine_similarity(real[], real[])': 'pg_catalog, pg_temp',
     'public.crm_discover_active_orgs(integer)': 'pg_catalog, pg_temp',
+    'public.crm_hybrid_search_candidate_ids(text[], text, text, boolean, text, uuid[])': 'pg_catalog, pg_temp',
     'public.crm_reject_immutable_change()': 'pg_catalog, pg_temp',
     'public.crm_validate_deal_pipeline_stage()': 'pg_catalog, pg_temp',
   };
@@ -384,7 +385,8 @@ function enforce(m) {
     const discovery =
       name === 'public.crm_buyer_effect_due_orgs(integer)' ||
       name === 'public.crm_discover_active_orgs(integer)' ||
-      name === 'public.crm_connections_due_orgs(text)';
+      name === 'public.crm_connections_due_orgs(text)' ||
+      name === 'public.crm_hybrid_search_candidate_ids(text[], text, text, boolean, text, uuid[])';
     assert.equal(fn.prosecdef, discovery, path);
     assert.deepEqual(fn.proconfig, ['search_path=' + search], path + '.proconfig');
   }

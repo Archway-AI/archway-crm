@@ -33,6 +33,7 @@ const JOINED_FIELDS: Readonly<Record<string, readonly [objectSlug: string, field
   deal_stage_slug: ['deal', 'stage_slug'],
   deal_amount_cents: ['deal', 'amount_cents'],
   deal_currency: ['deal', 'currency'],
+  deal_owner_id: ['deal', 'owner_id'],
   person_email: ['person', 'primary_email_norm'],
   person_name: ['person', 'last_name'],
 };
