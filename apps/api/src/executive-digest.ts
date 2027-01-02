@@ -2,7 +2,12 @@ import { formatCanonicalMoney } from '@archwayai/crm-contracts';
 import { percent, rateBps, roundedPercent } from './report-rates.js';
 import type { GtmDreamingProposal, ThreadingGapsReport } from './gtm-dreaming.js';
 import type { OriginBucketAnalyticsReport } from './gtm-router.js';
-import { renewalSourceStatus, type RenewalRadarSummary, type RenewalSourceStatus } from './renewal-radar.js';
+import {
+  renewalSourceStatus,
+  type RenewalDataSource,
+  type RenewalRadarSummary,
+  type RenewalSourceStatus,
+} from './renewal-radar.js';
 import type { RevivalRadarSummary } from './revival-and-evidence.js';
 
 export interface ExecutiveDigestDealRisk {
@@ -18,6 +23,7 @@ export interface ExecutiveDigestDealRisk {
 export interface ExecutiveDigestOutput extends RenewalSourceStatus {
   quarter: string;
   currency: string | null;
+  data_source: RenewalDataSource;
   generated_at: string;
   headline: string;
   kpis: {
@@ -35,6 +41,10 @@ export interface ExecutiveDigestOutput extends RenewalSourceStatus {
     bookings_confirmed: number;
     active_arr_cents: number | null;
     active_arr_currency: string | null;
+    net_new_arr_cents: number | null;
+    ndr_bps: number | null;
+    grr_bps: number | null;
+    data_source: RenewalDataSource;
     implied_mrr_cents: number | null;
     implied_mrr_currency: string | null;
     upcoming_renewals_90d: number;
@@ -176,6 +186,10 @@ export function buildExecutivePipelineDigest(input: {
   const bookingsConfirmed = Number(f.bookings_confirmed ?? m.bookings_confirmed ?? 0);
   const activeArrCents = input.renewals?.active_arr_cents ?? null;
   const activeArrCurrency = input.renewals?.active_arr_currency ?? null;
+  const netNewArrCents = input.renewals?.net_new_arr_cents ?? null;
+  const ndrBps = input.renewals?.net_dollar_retention_bps ?? null;
+  const grrBps = input.renewals?.grr_bps ?? null;
+  const dataSource: RenewalDataSource = input.renewals?.data_source ?? 'legacy_deal_fallback';
   const impliedMrrCents = input.renewals?.implied_mrr_cents ?? null;
   const impliedMrrCurrency = input.renewals?.implied_mrr_currency ?? null;
   const renewalStatus = renewalSourceStatus(input.renewals);
@@ -327,7 +341,7 @@ export function buildExecutivePipelineDigest(input: {
     `- **Closed Won (${input.quarter}):** ${formatAmount(closedWonCents, closedWonCurrency, { includeCode: true })} (${winRateBps == null ? 'Unavailable' : (winRateBps / 100).toFixed(1) + '%'} win rate)`,
     `- **Open / Weighted Pipeline:** ${formatAmount(openPipelineCents, currency)} open · ${formatAmount(weightedPipelineCents, currency)} weighted · ${formatAmount(commitCents, currency)} commit`,
     `- **Quote Acceptance:** ${quoteAcceptanceBps == null ? 'Unavailable' : (quoteAcceptanceBps / 100).toFixed(1) + '%'}`,
-    `- **Recurring Revenue & Renewals:** ${formatAmount(activeArrCents, activeArrCurrency)} ARR (${formatAmount(impliedMrrCents, impliedMrrCurrency)}/mo MRR) · ${renewalSummary}`,
+    `- **Recurring Revenue & Renewals:** ${formatAmount(activeArrCents, activeArrCurrency)} ARR (${formatAmount(impliedMrrCents, impliedMrrCurrency)}/mo MRR)${dataSource === 'canonical_subscriptions' ? ` · Net New ARR ${formatAmount(netNewArrCents, activeArrCurrency)} · NDR ${ndrBps == null ? 'Unavailable' : (ndrBps / 100).toFixed(1) + '%'} · GRR ${grrBps == null ? 'Unavailable' : (grrBps / 100).toFixed(1) + '%'}` : ''} · ${renewalSummary}`,
     `- **Website & Intent Funnel:** ${qualifiedWebLeads} qualified leads (${gradeALeads} Grade A) · ${hotIntentSignals} hot archway.js signals · ${bookingsConfirmed} meetings booked`,
     ...(selfReportedSources.length > 0
       ? [
@@ -364,6 +378,7 @@ export function buildExecutivePipelineDigest(input: {
   return {
     quarter: input.quarter,
     currency,
+    data_source: dataSource,
     generated_at: generatedAt,
     ...renewalStatus,
     headline,
@@ -382,6 +397,10 @@ export function buildExecutivePipelineDigest(input: {
       bookings_confirmed: bookingsConfirmed,
       active_arr_cents: activeArrCents,
       active_arr_currency: activeArrCurrency,
+      net_new_arr_cents: netNewArrCents,
+      ndr_bps: ndrBps,
+      grr_bps: grrBps,
+      data_source: dataSource,
       implied_mrr_cents: impliedMrrCents,
       implied_mrr_currency: impliedMrrCurrency,
       upcoming_renewals_90d: upcomingRenewals90d,
