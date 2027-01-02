@@ -97,8 +97,13 @@ import { recordActivitySummary } from './RecordEvents';
 import { suggestedFilters } from './DirectoryFilterBuilder';
 import { DirectoryFilterBuilder } from './DirectoryFilterBuilder';
 import { DuplicateMergeDialog } from './DuplicateMergeDialog';
+import { ListAttributeEditorDrawer } from './ListAttributeEditorDrawer';
+import { ListEntriesGrid, type HydratedListGridEntry } from './ListEntriesGrid';
+import { MergeHistoryDrawer, executeUndoMerge } from './MergeHistoryDrawer';
+import type { ListAttributeDefinition } from '@archwayai/crm-contracts';
 
 interface CuratedListEntry {
+  entry_id?: string;
   record_id: string;
   label: string;
   sublabel?: string;
@@ -106,7 +111,13 @@ interface CuratedListEntry {
   owner?: string;
   warmth?: number;
   arr_cents?: number;
-  values?: Record<string, string>;
+  values?: Record<string, unknown>;
+  score?: number | null;
+  tier?: string | null;
+  touch_count?: number;
+  last_inbound_at?: string | null;
+  last_outbound_at?: string | null;
+  response_rate_bps?: number | null;
 }
 
 interface SavedViewRow {
@@ -914,6 +925,14 @@ function Directory({
     setListsState(lists);
   }, [lists]);
   const [createListOpen, setCreateListOpen] = useState(false);
+  const [listAttrEditorOpen, setListAttrEditorOpen] = useState(false);
+  const [mergeHistoryOpen, setMergeHistoryOpen] = useState(false);
+  const [recentMergeBanner, setRecentMergeBanner] = useState<{
+    mergeId: string;
+    busy: boolean;
+    error: string | null;
+    conflict: boolean;
+  } | null>(null);
   const [newListName, setNewListName] = useState('');
   const [newListTarget, setNewListTarget] = useState('company');
   const [creatingList, setCreatingList] = useState(false);
@@ -2098,11 +2117,12 @@ function Directory({
 
     if (viewMode !== 'table' || sortedRows.length === 0) return;
 
-    if (key === 'j' || key === 'k') {
+    if (key === 'j' || key === 'k' || event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       if (!mayDiscard()) return;
       event.preventDefault();
+      const stepDown = key === 'j' || event.key === 'ArrowDown';
       const nextIdx =
-        key === 'j'
+        stepDown
           ? effectiveFocusedIdx < 0
             ? 0
             : Math.min(sortedRows.length - 1, effectiveFocusedIdx + 1)
@@ -2135,6 +2155,15 @@ function Directory({
       return;
     }
 
+    if (key === 'o') {
+      if (previewEditMode || !focusedRow) return;
+      event.preventDefault();
+      router.push(
+        `/records/${encodeURIComponent(activeSlug)}/${encodeURIComponent(String(focusedRow.id))}`,
+      );
+      return;
+    }
+
     if (event.key === 'Enter') {
       if (previewEditMode || !focusedRow) return;
       if (
@@ -2144,9 +2173,14 @@ function Directory({
         return;
       }
       event.preventDefault();
-      router.push(
-        `/records/${encodeURIComponent(activeSlug)}/${encodeURIComponent(String(focusedRow.id))}`,
-      );
+      if (!paused && !changingQuery) {
+        setPreviewRecordId(String(focusedRow.id));
+        openPreviewEdit(focusedRow);
+      } else {
+        router.push(
+          `/records/${encodeURIComponent(activeSlug)}/${encodeURIComponent(String(focusedRow.id))}`,
+        );
+      }
       return;
     }
 
@@ -2727,6 +2761,15 @@ function Directory({
     }
   };
   const activeListTarget = String(activeList?.target_object_slug ?? 'company');
+  const activeListSchema = useMemo<ListAttributeDefinition[]>(() => {
+    const raw = activeList?.attributes_schema ?? activeList?.attributes_schema_json;
+    return Array.isArray(raw) ? (raw as ListAttributeDefinition[]) : [];
+  }, [activeList]);
+  useEffect(() => {
+    if (activeSlug === 'lists' && activeList && params.get('action') === 'add_column') {
+      setListAttrEditorOpen(true);
+    }
+  }, [activeSlug, activeList, params]);
   const [members, setMembers] = useState<CuratedListEntry[] | string | null>(null);
   useEffect(() => {
     setRemoval(null);
@@ -2737,6 +2780,7 @@ function Directory({
       try {
         const res = await fetch(`/api/crm/lists/${encodeURIComponent(selectedListSlug)}/entries`, {
           signal: controller.signal,
+          cache: 'no-store',
         });
         if (controller.signal.aborted) return;
         if (res.status === 401 || res.status === 403) {
@@ -2744,18 +2788,37 @@ function Directory({
           return;
         }
         const body = await res.json();
-        if (!res.ok || !body.ok || !Array.isArray(body.entries)) throw new Error();
+        if (!res.ok || !body.ok || !Array.isArray(body.entries)) {
+          throw new Error(body?.error?.message ?? `Failed to load list entries (HTTP ${res.status}).`);
+        }
+        if (body.list && typeof body.list === 'object') {
+          setListsState((prev) =>
+            prev.map((l) => (String(l.slug) === selectedListSlug ? { ...l, ...body.list } : l)),
+          );
+        }
         if (!controller.signal.aborted) setMembers(body.entries.map((row: Record<string, unknown>) => ({
-          record_id: row.record_id,
+          entry_id: row.entry_id ? String(row.entry_id) : undefined,
+          record_id: String(row.record_id),
           label: recordDisplayTitle(activeListTarget, row),
-          sublabel: row.domain_norm || row.primary_email_norm,
+          sublabel: row.domain_norm ? String(row.domain_norm) : row.primary_email_norm ? String(row.primary_email_norm) : undefined,
           type: row.lifecycle_stage ? formatHumanLabel(String(row.lifecycle_stage)) : undefined,
           owner: row.owner_id || row.owner_name ? recordOwnerLabel(row.owner_id, row.owner_name) : undefined,
-          arr_cents: row.arr_cents,
-          values: row.entry_values_json,
+          arr_cents: row.arr_cents != null ? Number(row.arr_cents) : undefined,
+          values:
+            row.entry_values_json && typeof row.entry_values_json === 'object' && !Array.isArray(row.entry_values_json)
+              ? (row.entry_values_json as Record<string, unknown>)
+              : {},
+          score: row.score != null ? Number(row.score) : row.relationship_score != null ? Number(row.relationship_score) : null,
+          tier: row.tier ? String(row.tier) : row.relationship_tier ? String(row.relationship_tier) : null,
+          touch_count: row.touch_count != null ? Number(row.touch_count) : 0,
+          last_inbound_at: row.last_inbound_at ? String(row.last_inbound_at) : null,
+          last_outbound_at: row.last_outbound_at ? String(row.last_outbound_at) : null,
+          response_rate_bps: row.response_rate_bps != null ? Number(row.response_rate_bps) : null,
         })));
-      } catch {
-        if (!controller.signal.aborted) setMembers('Could not load this list.');
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setMembers(err instanceof Error && err.message ? err.message : 'Could not load this list.');
+        }
       }
     }
     void loadMembers();
@@ -3987,13 +4050,24 @@ function Directory({
       open={dupOpen}
       objectSlug={activeSlug}
       onClose={() => showTask(null)}
-      onMerged={(winnerId, loserId, winningFields) => {
+      onOpenHistory={() => {
+        showTask(null);
+        setMergeHistoryOpen(true);
+      }}
+      onMerged={(winnerId, loserId, winningFields, mergeId) => {
         setRows((prev) =>
           prev
             .filter((r) => String(r.id) !== loserId)
             .map((r) => (String(r.id) === winnerId ? { ...r, ...winningFields } : r)),
         );
+        if (mergeId) {
+          setRecentMergeBanner({ mergeId, busy: false, error: null, conflict: false });
+        }
         setBulkNotice('Merged two records into one.');
+      }}
+      onUndone={() => {
+        setRecentMergeBanner(null);
+        void runQuery(filterAst);
       }}
     />
   </div></DirectoryAccess.Provider>;
@@ -4020,6 +4094,10 @@ function Directory({
       setMoreOpen(false);
       showTask('duplicates');
     }}><GitMerge size={13} aria-hidden/> Duplicates</Button>}
+    {(activeSlug === 'company' || activeSlug === 'person') && <Button variant="ghost" onClick={() => {
+      setMoreOpen(false);
+      setMergeHistoryOpen(true);
+    }}>Merge History / Undo</Button>}
     <Button variant="ghost" disabled={paused || mintingIntake} onClick={() => {
       setMoreOpen(false);
       void handleShareIntakeLink();
@@ -4229,6 +4307,87 @@ function Directory({
       )}
 
 
+      {recentMergeBanner && activeSlug !== 'lists' && (
+        <div
+          className="crm-subtle-banner"
+          role="status"
+          style={{
+            backgroundColor: 'var(--ds-success-soft)',
+            color: 'var(--ds-success)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '0.75rem',
+            flexWrap: 'wrap',
+            marginBottom: '0.75rem',
+          }}
+        >
+          <span>
+            Merged — Undo available.
+            {recentMergeBanner.error ? ` ${recentMergeBanner.error}` : ''}
+          </span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+            <Button
+              type="button"
+              size="sm"
+              variant={recentMergeBanner.conflict ? 'danger' : 'secondary'}
+              disabled={recentMergeBanner.busy}
+              onClick={async () => {
+                const mergeId = recentMergeBanner.mergeId;
+                const force = recentMergeBanner.conflict;
+                setRecentMergeBanner((prev) => (prev ? { ...prev, busy: true, error: null } : null));
+                const out = await executeUndoMerge(mergeId, { force });
+                if (out.conflict) {
+                  setRecentMergeBanner({
+                    mergeId,
+                    busy: false,
+                    conflict: true,
+                    error: out.error ?? 'Winner modified after merge. Click Force undo to restore both records (suppressions preserved).',
+                  });
+                  return;
+                }
+                if (!out.ok) {
+                  setRecentMergeBanner({
+                    mergeId,
+                    busy: false,
+                    conflict: false,
+                    error: out.error ?? 'Could not undo merge.',
+                  });
+                  return;
+                }
+                setRecentMergeBanner(null);
+                setBulkNotice('Merge undone and both records restored.');
+                void runQuery(filterAst);
+              }}
+            >
+              {recentMergeBanner.busy
+                ? 'Undoing…'
+                : recentMergeBanner.conflict
+                  ? 'Force undo'
+                  : 'Undo merge'}
+            </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setMergeHistoryOpen(true)}>
+              Merge history
+            </Button>
+            <Button type="button" size="sm" variant="ghost" aria-label="Dismiss merge undo banner" onClick={() => setRecentMergeBanner(null)}>
+              <X size={13} />
+            </Button>
+          </div>
+        </div>
+      )}
+
+      <MergeHistoryDrawer
+        open={mergeHistoryOpen}
+        objectSlug={activeSlug !== 'lists' ? activeSlug : undefined}
+        disabled={paused}
+        onClose={() => setMergeHistoryOpen(false)}
+        onUndone={() => {
+          setRecentMergeBanner(null);
+          setBulkNotice('Merge undone and both records restored.');
+          void runQuery(filterAst);
+        }}
+      />
+
       {activeSlug === 'lists' ? (
         <>
           {!activeList && (
@@ -4305,6 +4464,9 @@ function Directory({
           ) : (
           <div className="crm-list-controls">
             <PageActions title={String(activeList.name)} back={{label:'Lists',href:'/directory/lists'}}>
+              <Button variant="secondary" disabled={paused} onClick={() => setListAttrEditorOpen(true)}>
+                + Add column
+              </Button>
               <Button variant="secondary" onClick={() => router.push('/directory/' + encodeURIComponent(activeListTarget) +
                 '?addTo=' + encodeURIComponent(selectedListSlug))}>Add records</Button>
             </PageActions>
@@ -4313,6 +4475,21 @@ function Directory({
               {activeListColumns.length > 0 && ' ' + new Intl.ListFormat('en').format(activeListColumns.map(name => '“' + name + '”')) +
                 (activeListColumns.length === 1 ? ' belongs' : ' belong') + ' to this list only.'}
             </p>}
+            <ListAttributeEditorDrawer
+              open={listAttrEditorOpen}
+              listSlug={selectedListSlug}
+              listName={String(activeList.name)}
+              initialDescription={activeList.description ? String(activeList.description) : ''}
+              initialAttributes={activeListSchema}
+              disabled={paused}
+              onClose={() => setListAttrEditorOpen(false)}
+              onSaved={(updatedList) => {
+                setListsState((prev) =>
+                  prev.map((l) => (String(l.slug) === selectedListSlug ? { ...l, ...updatedList } : l)),
+                );
+                setBulkNotice(`Updated columns for "${String(activeList.name)}".`);
+              }}
+            />
             <Dialog open={!!removal} onOpenChange={open => {if (!open && !removing) setRemoval(null);}}>
               {removal && <DialogContent>
                 {recovery}
@@ -4326,37 +4503,66 @@ function Directory({
                 </DialogFooter>
               </DialogContent>}
             </Dialog>
-            {typeof activeListEntries === 'string' ? (
-              <p role="alert">{activeListEntries}</p>
-            ) : !activeListEntries || activeListEntries.length > 0 ? (
-              <DataTable<CuratedListEntry>
-                label={String(activeList.name)}
-                rows={activeListEntries ?? []}
-                state={activeListEntries ? 'ready' : 'loading'}
-                loadingRows={5}
-                rowId={row => row.record_id}
-                rowLabel={row => row.label}
-                rowActions={row => <Button variant="ghost" size="sm" aria-label={'Remove ' + row.label + ' from list'}
-                  onClick={() => {setRemoveError('');setRemoval(row);}}><X size={14}/></Button>}
-                onOpen={row => router.push(`/records/${encodeURIComponent(activeListTarget)}/${encodeURIComponent(row.record_id)}`)}
-                columns={[
-                  { id: 'record', width:'26%', label: formatHumanLabel(activeListTarget), phone: 'primary', cell: row =>
-                    <span style={{display:'flex', alignItems:'center', gap:8, fontWeight:400}} title={[row.sublabel, row.arr_cents != null ? formatCurrencyCents(row.arr_cents) : null].filter(Boolean).join(' · ')}><EntityAvatar label={row.label} round={activeListTarget === 'person'}/> {row.label}</span> },
-                  ...(activeListTarget === 'company' ? [
-                    {id:'type', label:'Type', phone:'secondary' as const, cell:(row:CuratedListEntry) => row.type ?? '—'},
-                    {id:'owner', label:'Owner', phone:'state' as const, cell:(row:CuratedListEntry) => row.owner ?
-                      <span style={{display:'inline-flex',alignItems:'center',gap:8}}><EntityAvatar label={row.owner} round/>{row.owner}</span> : '—'},
-                  ] : []),
-                  ...activeListColumns.map((key, index) => ({
-                    phone: index === 0 ? 'value' as const : 'extra' as const,
-                    id: 'field-' + key, label: key.includes('_') ? formatHumanLabel(key) : key,
-                    cell: (row: CuratedListEntry) => String(row.values?.[key] ?? '—'),
-                  })),
-                ]}
-              />
-            ) : (
-              <p role="status">No entries yet. Select records and choose Add to List. <Link href={`/directory/${activeListTarget}`}>Browse records</Link></p>
-            )}
+            <ListEntriesGrid
+              listSlug={selectedListSlug}
+              listName={String(activeList.name)}
+              targetObjectSlug={activeListTarget}
+              attributesSchema={
+                activeListSchema.length > 0
+                  ? activeListSchema
+                  : activeListColumns.map((key) => ({
+                      slug: key,
+                      label: key.includes('_') ? formatHumanLabel(key) : key,
+                      type: 'text',
+                      required: false,
+                    }))
+              }
+              entries={
+                Array.isArray(activeListEntries)
+                  ? activeListEntries.map((row): HydratedListGridEntry => ({
+                      entry_id: row.entry_id,
+                      record_id: row.record_id,
+                      label: row.label,
+                      sublabel: row.sublabel ?? null,
+                      type: row.type ?? null,
+                      owner: row.owner ?? null,
+                      arr_cents: row.arr_cents ?? null,
+                      values: row.values ?? {},
+                      score: row.score ?? row.warmth ?? null,
+                      tier: row.tier ?? null,
+                      touch_count: row.touch_count ?? 0,
+                      last_inbound_at: row.last_inbound_at ?? null,
+                      last_outbound_at: row.last_outbound_at ?? null,
+                      response_rate_bps: row.response_rate_bps ?? null,
+                    }))
+                  : []
+              }
+              loading={activeListEntries === null}
+              loadError={typeof activeListEntries === 'string' ? activeListEntries : null}
+              disabled={paused}
+              onAddColumn={() => setListAttrEditorOpen(true)}
+              onOpenRecord={(recordId) =>
+                router.push(`/records/${encodeURIComponent(activeListTarget)}/${encodeURIComponent(recordId)}`)
+              }
+              onRemoveEntry={(entry) => {
+                setRemoveError('');
+                setRemoval({
+                  record_id: entry.record_id,
+                  label: entry.label,
+                  sublabel: entry.sublabel ?? undefined,
+                  values: entry.values,
+                });
+              }}
+              onEntryUpdated={(recordId, nextValues) => {
+                setMembers((prev) =>
+                  Array.isArray(prev)
+                    ? prev.map((row) =>
+                        row.record_id === recordId ? { ...row, values: nextValues } : row,
+                      )
+                    : prev,
+                );
+              }}
+            />
           </div>
           )}
         </>

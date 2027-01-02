@@ -66,6 +66,7 @@ import {
   mergeRecordsRequestSchema,
   migrationImportRequestSchema,
   nlFilterRequestSchema,
+  patchListEntryValuesRequestSchema,
   pipelineWaterfallRequestSchema,
   planMigrationV2JobRequestSchema,
   portalBrandingSchema,
@@ -99,7 +100,9 @@ import {
   territoryRuleUpsertSchema,
   transcriptIngestRequestSchema,
   transferDealPipelineRequestSchema,
+  undoRecordMergeRequestSchema,
   updateAgentPrincipalSchema,
+  updateListSchemaRequestSchema,
   updatePipelineRequestSchema,
   updatePipelineStageRequestSchema,
   updateQuotasRequestSchema,
@@ -435,13 +438,33 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     ),
     RecordMergeResponse: envelope(
       {
+        merge_id: { type: 'string', format: 'uuid' },
         winnerId: { type: 'string', format: 'uuid' },
         loserId: { type: 'string', format: 'uuid' },
         redirectRecorded: { type: 'boolean' },
         appliedFields: strArr,
+        undoable: { type: 'boolean' },
+        merged_at: { type: 'string', format: 'date-time' },
+        repointed: anyObj,
       },
       ['ok', 'winnerId', 'loserId', 'redirectRecorded', 'appliedFields'],
     ),
+    RecordMergeHistoryResponse: reqEnv({ merges: anyArr }),
+    UndoRecordMergeResponse: reqEnv({
+      snapshot_id: { type: 'string', format: 'uuid' },
+      merge_id: { type: 'string', format: 'uuid' },
+      status: { type: 'string', const: 'undone' },
+      object_slug: { type: 'string' },
+      winner_id: { type: 'string', format: 'uuid' },
+      loser_id: { type: 'string', format: 'uuid' },
+      restored_winner: { type: 'boolean' },
+      restored_loser: { type: 'boolean' },
+      restored_links_count: { type: 'integer' },
+      restored_counts: anyObj,
+      compliance_preserved: { type: 'boolean' },
+      already_undone: { type: 'boolean' },
+      conflicts: strArr,
+    }),
     ClipperUpsertResponse: reqEnv({
       company: { anyOf: [anyObj, { type: 'null' }] },
       person: { anyOf: [anyObj, { type: 'null' }] },
@@ -516,7 +539,9 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     ViewColumnsResponse: reqEnv({ slug: { type: 'string' }, columns_config: anyObj }),
     RecordLayoutResponse: reqEnv({ object_slug: { type: 'string' }, layout: { anyOf: [anyObj, { type: 'null' }] } }),
     ListsResponse: reqEnv({ lists: anyArr }),
+    ListItemResponse: reqEnv({ list: anyObj }),
     ListEntriesResponse: reqEnv({ list: anyObj, entries: anyArr }),
+    ListEntryPatchResponse: reqEnv({ list: anyObj, entry: anyObj }),
     DocumentsListResponse: reqEnv({ documents: anyArr }),
     DocumentItemResponse: reqEnv({ document: anyObj }),
     RelationshipScoreResponse: reqEnv({ relationship: { anyOf: [anyObj, { type: 'null' }] } }),
@@ -2212,6 +2237,9 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     InboundLeadRouteRequest: zodToOpenApiSchema(inboundLeadRouteRequestSchema),
     InboundReplyWebhookRequest: zodToOpenApiSchema(inboundReplyWebhookSchema),
     ListEntryRequest: zodToOpenApiSchema(listEntryRequestSchema),
+    PatchListEntryValuesRequest: zodToOpenApiSchema(patchListEntryValuesRequestSchema),
+    UpdateListSchemaRequest: zodToOpenApiSchema(updateListSchemaRequestSchema),
+    UndoRecordMergeRequest: zodToOpenApiSchema(undoRecordMergeRequestSchema),
     LogAgentRunRequest: zodToOpenApiSchema(logAgentRunSchema),
     MailboxLimitsUpdateRequest: zodToOpenApiSchema(mailboxLimitsUpdateSchema),
     StartMailboxBackfillRequest: {
@@ -3425,9 +3453,28 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   });
   route('post', '/v1/objects/{slug}/merge', {
     tags: ['Records'],
-    summary: 'Lossless record merge with optional side-by-side winning_fields overrides, link/activity transfer, and tombstone redirect',
+    summary: 'Reversible record merge with pre-merge snapshots, winning_fields overrides, association repointing, and tombstone redirect',
     body: 'MergeRecordsRequest',
     response: 'RecordMergeResponse',
+    errors: ['400', '403', '404', '409', '422'],
+  });
+  route('get', '/v1/records/merges', {
+    tags: ['Records'],
+    summary: 'List reversible record merge snapshots and undo audit metadata',
+    params: [
+      qParam('object_slug'),
+      qParam('record_id', { type: 'string', format: 'uuid' }),
+      qParam('status', { type: 'string', enum: ['applied', 'undone'] }),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 100, default: 50 }),
+    ],
+    response: 'RecordMergeHistoryResponse',
+    errors: ['403', '422'],
+  });
+  route('post', '/v1/records/merges/{id}/undo', {
+    tags: ['Records'],
+    summary: 'Atomically undo a reversible record merge while preserving withdrawn consent and email suppressions (warrant-gated for agents)',
+    body: 'UndoRecordMergeRequest',
+    response: 'UndoRecordMergeResponse',
     errors: ['400', '403', '404', '409', '422'],
   });
   route('get', '/v1/objects/{slug}/duplicates', {
@@ -3601,11 +3648,37 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'List curated workspace collections and segments',
     response: 'ListsResponse',
   });
+  route('get', '/v1/lists/{slug}', {
+    tags: ['Lists'],
+    summary: 'Fetch curated list metadata and typed per-list custom attributes schema',
+    response: 'ListItemResponse',
+    errors: ['403', '404'],
+  });
+  route('patch', '/v1/lists/{slug}/attributes', {
+    tags: ['Lists'],
+    summary: 'Update a curated list name, description, and typed per-list custom attribute columns',
+    body: 'UpdateListSchemaRequest',
+    response: 'ListItemResponse',
+    errors: ['400', '403', '404', '422'],
+  });
   route('get', '/v1/lists/{slug}/entries', {
     tags: ['Lists'],
-    summary: 'List records and entry metadata inside a curated list',
+    summary: 'List hydrated records, typed entry values, and relationship strength inside a curated list',
+    params: [
+      qParam('sort_by'),
+      qParam('sort_dir', { type: 'string', enum: ['asc', 'desc'] }),
+      qParam('filter_attr'),
+      qParam('filter_value'),
+    ],
     response: 'ListEntriesResponse',
-    errors: ['404'],
+    errors: ['403', '404', '422'],
+  });
+  route('patch', '/v1/lists/{slug}/entries/{recordId}', {
+    tags: ['Lists'],
+    summary: 'Validate and inline-patch typed per-list custom attribute values on a list entry',
+    body: 'PatchListEntryValuesRequest',
+    response: 'ListEntryPatchResponse',
+    errors: ['400', '403', '404', '422'],
   });
   route('post', '/v1/lists/{slug}/entries', {
     tags: ['Lists'],

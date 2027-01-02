@@ -51,6 +51,12 @@ import {
   syncContactEmailIdentitiesTx,
 } from './suppressions.js';
 import {
+  getHydratedListEntries,
+  mergeRecordsReversible,
+  type ListEntriesQueryOptions,
+  type MergeRecordsReversibleResult,
+} from './lists-and-merges.js';
+import {
   getCachedObjectMeta,
   invalidateOrgSchemaMeta,
   loadObjectMeta,
@@ -2217,10 +2223,36 @@ export class CrmRepository {
         primary_email_norm: emailNorm,
         consent_state: effectiveConsent,
       });
+      const sanitizePhones = (raw: unknown): unknown[] => {
+        if (!Array.isArray(raw)) return [];
+        const out: unknown[] = [];
+        const seen = new Set<string>();
+        for (const item of raw) {
+          if (typeof item === 'string') {
+            const val = item.trim();
+            const key = val.replace(/\s+/g, ' ').toLowerCase();
+            if (val && !seen.has(key)) {
+              seen.add(key);
+              out.push(val);
+            }
+          } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+            const rec = item as Record<string, unknown>;
+            const val = typeof rec.value === 'string' ? rec.value.trim() : '';
+            const label = typeof rec.label === 'string' ? rec.label.trim().slice(0, 64) : '';
+            const key = val.replace(/\s+/g, ' ').toLowerCase();
+            if (val && !seen.has(key)) {
+              seen.add(key);
+              out.push(label ? { label, value: val } : { value: val });
+            }
+          }
+        }
+        return out;
+      };
+      const phonesJson = sanitizePhones(data.phones_json);
       const res = await client.query<Record<string, unknown>>(
         `INSERT INTO public.crm_people
-          (org_id, first_name, last_name, primary_email_norm, emails_json, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields, consent_state)
-         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14)
+          (org_id, first_name, last_name, primary_email_norm, emails_json, phones_json, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields, consent_state)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $15::jsonb, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14)
          RETURNING *`,
         [
           ctx.orgId,
@@ -2237,6 +2269,7 @@ export class CrmRepository {
           data.cdp_profile_id ?? null,
           JSON.stringify(data.custom_fields ?? {}),
           effectiveConsent,
+          JSON.stringify(phonesJson),
         ],
       );
       const row = res.rows[0]!;
@@ -2676,18 +2709,50 @@ export class CrmRepository {
           }
         }
       }
+      const normalizePhonesJson = (raw: unknown): unknown[] => {
+        if (!Array.isArray(raw)) return [];
+        const out: unknown[] = [];
+        const seen = new Set<string>();
+        for (const item of raw) {
+          if (typeof item === 'string') {
+            const val = item.trim();
+            const key = val.replace(/\s+/g, ' ').toLowerCase();
+            if (val && !seen.has(key)) {
+              seen.add(key);
+              out.push(val);
+            }
+          } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+            const rec = item as Record<string, unknown>;
+            const val = typeof rec.value === 'string' ? rec.value.trim() : '';
+            const label = typeof rec.label === 'string' ? rec.label.trim().slice(0, 64) : '';
+            const key = val.replace(/\s+/g, ' ').toLowerCase();
+            if (val && !seen.has(key)) {
+              seen.add(key);
+              out.push(label ? { label, value: val } : { value: val });
+            }
+          }
+        }
+        return out;
+      };
+      const nextPhones =
+        patch.phones_json !== undefined
+          ? normalizePhonesJson(patch.phones_json)
+          : Array.isArray(existing.phones_json)
+            ? existing.phones_json
+            : [];
       const merged: Record<string, unknown> = {
         ...existing,
         ...patch,
         primary_email_norm: emailNorm,
         emails_json: nextEmails.allEmails,
+        phones_json: nextPhones,
         consent_state: effectiveConsent,
         custom_fields: nextCustomFields,
       };
       await enforceValidationAndStageGate(client, meta, merged, { recordId: id });
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_people SET
-           first_name = $2, last_name = $3, primary_email_norm = $4, emails_json = $13::jsonb, title = $5,
+           first_name = $2, last_name = $3, primary_email_norm = $4, emails_json = $13::jsonb, phones_json = $14::jsonb, title = $5,
            company_id = $6, owner_id = $7, team_id = $8, visibility_scope = $9,
            relationship_score = $10, custom_fields = ${buildImmutableCustomFieldsUpdateSql('$11')}, consent_state = $12, updated_at = now()
          WHERE id = $1 RETURNING *`,
@@ -2705,6 +2770,7 @@ export class CrmRepository {
           hasCustomFieldsPatch ? JSON.stringify(nextCustomFields) : null,
           effectiveConsent,
           JSON.stringify(nextEmails.allEmails),
+          JSON.stringify(nextPhones),
         ],
       );
       const updated = res.rows[0]!;
@@ -3839,7 +3905,8 @@ export class CrmRepository {
   }
 
   /**
-   * Merge loser record into winner record, repoint links & activities, and persist redirect tombstone.
+   * Reversible record merge: locks winner & loser in deterministic UUID order, snapshots pre-merge state,
+   * repoints all links, activities, tasks, list entries, child FKs, and email identities, and records a redirect tombstone.
    */
   async mergeRecords(
     ctx: ActorContext,
@@ -3848,108 +3915,13 @@ export class CrmRepository {
     loserId: string,
     reason?: string,
     winningFields?: Record<string, unknown>,
-  ): Promise<{ winnerId: string; loserId: string; redirectRecorded: boolean; appliedFields: string[] }> {
-    if (winnerId === loserId) {
-      throw new CrmDomainError(422, 'SAME_RECORD_MERGE', 'Cannot merge a record into itself');
-    }
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      const meta = await loadObjectMeta(client, objectSlug);
-      if (!meta) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${objectSlug}'`);
-
-      await this.getRecordTx(client, ctx, objectSlug, winnerId);
-      await this.getRecordTx(client, ctx, objectSlug, loserId);
-
-      // Re-point outgoing/incoming record links (skipping duplicate edges)
-      await client.query(
-        `DELETE FROM public.crm_record_links l
-         WHERE l.source_object_slug = $1 AND l.source_record_id = $2
-           AND EXISTS (
-             SELECT 1 FROM public.crm_record_links w
-             WHERE w.org_id = l.org_id AND w.relation_slug = l.relation_slug
-               AND w.source_record_id = $3 AND w.target_record_id = l.target_record_id
-           )`,
-        [objectSlug, loserId, winnerId],
-      );
-      await client.query(
-        `UPDATE public.crm_record_links SET source_record_id = $3
-         WHERE source_object_slug = $1 AND source_record_id = $2`,
-        [objectSlug, loserId, winnerId],
-      );
-      await client.query(
-        `UPDATE public.crm_record_links SET target_record_id = $3
-         WHERE target_object_slug = $1 AND target_record_id = $2
-           AND NOT EXISTS (
-             SELECT 1 FROM public.crm_record_links w
-             WHERE w.org_id = public.crm_record_links.org_id
-               AND w.relation_slug = public.crm_record_links.relation_slug
-               AND w.source_record_id = public.crm_record_links.source_record_id
-               AND w.target_record_id = $3
-           )`,
-        [objectSlug, loserId, winnerId],
-      );
-
-      // Re-point timeline activities
-      await client.query(
-        `UPDATE public.crm_activities SET record_id = $3
-         WHERE object_slug = $1 AND record_id = $2`,
-        [objectSlug, loserId, winnerId],
-      );
-
-      // Archive loser
-      if (meta.kind === 'custom') {
-        await client.query(
-          `UPDATE public.crm_custom_records SET archived_at = now(), updated_at = now() WHERE id = $1`,
-          [loserId],
-        );
-        await client.query(`DELETE FROM public.crm_field_unique WHERE record_id = $1`, [loserId]);
-      } else {
-        await client.query(
-          `UPDATE public.${meta.storageTable} SET archived_at = now(), updated_at = now() WHERE id = $1`,
-          [loserId],
-        );
-      }
-
-      // Record redirect tombstone
-      await client.query(
-        `INSERT INTO public.crm_record_redirects (org_id, object_slug, merged_from_id, merged_into_id, reason, merged_by)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (org_id, object_slug, merged_from_id) DO UPDATE SET merged_into_id = EXCLUDED.merged_into_id`,
-        [ctx.orgId, objectSlug, loserId, winnerId, reason ?? null, ctx.actorId],
-      );
-
-      const appliedFields: string[] = [];
-      if (winningFields && Object.keys(winningFields).length > 0) {
-        const companyCols = new Set(['name', 'domain_norm', 'industry', 'arr_cents', 'currency', 'lifecycle_stage', 'owner_id']);
-        const personCols = new Set(['first_name', 'last_name', 'title', 'primary_email_norm', 'consent_state', 'owner_id']);
-        const allowedCols = objectSlug === 'company' ? companyCols : objectSlug === 'person' ? personCols : null;
-        if (allowedCols && meta.kind !== 'custom') {
-          const sets: string[] = [];
-          const vals: unknown[] = [];
-          for (const [key, rawVal] of Object.entries(winningFields)) {
-            if (!allowedCols.has(key)) continue;
-            vals.push(rawVal ?? null);
-            sets.push(`${key} = $${vals.length}`);
-            appliedFields.push(key);
-          }
-          if (sets.length > 0) {
-            vals.push(winnerId);
-            await client.query(
-              `UPDATE public.${meta.storageTable}
-               SET ${sets.join(', ')}, updated_at = now()
-               WHERE id = $${vals.length}`,
-              vals,
-            );
-          }
-        }
-      }
-
-      await appendAuditEvent(client, ctx, objectSlug, winnerId, 'record.merged', {
-        merged_from_id: loserId,
-        reason: reason ?? null,
-        applied_fields: appliedFields,
-      });
-
-      return { winnerId, loserId, redirectRecorded: true, appliedFields };
+  ): Promise<MergeRecordsReversibleResult> {
+    return mergeRecordsReversible(this.pool, ctx, {
+      objectSlug,
+      winnerId,
+      loserId,
+      reason,
+      winningFields,
     });
   }
 
@@ -7033,7 +7005,11 @@ export class CrmRepository {
            'lists', COALESCE((
              SELECT jsonb_agg(
                jsonb_build_object(
-                 'id', l.id, 'slug', l.slug, 'name', l.name, 'target_object_slug', l.target_object_slug,
+                 'id', l.id, 'slug', l.slug, 'name', l.name, 'description', l.description,
+                 'target_object_slug', l.target_object_slug,
+                 'attributes_schema', l.attributes_schema_json,
+                 'attributes_schema_json', l.attributes_schema_json,
+                 'updated_at', l.updated_at,
                  'entry_count', COALESCE(cnt.entry_count, 0)
                ) ORDER BY l.slug ASC
              )
@@ -8558,66 +8534,31 @@ export class CrmRepository {
   async listLists(ctx: ActorContext): Promise<Array<Record<string, unknown>>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const res = await client.query<Record<string, unknown>>(
-        `SELECT l.id, l.slug, l.name, l.target_object_slug, l.created_at,
+        `SELECT l.id, l.slug, l.name, l.description, l.target_object_slug,
+                l.attributes_schema_json, l.created_at, l.updated_at,
                 COUNT(e.id)::int AS entry_count
          FROM public.crm_lists l
          LEFT JOIN public.crm_list_entries e ON e.org_id = l.org_id AND e.list_id = l.id
          GROUP BY l.id
          ORDER BY l.name ASC`,
       );
-      return res.rows;
+      return res.rows.map((r) => ({
+        ...r,
+        attributes_schema: Array.isArray(r.attributes_schema_json) ? r.attributes_schema_json : [],
+      }));
     });
   }
 
   async getListEntries(
     ctx: ActorContext,
     listSlug: string,
+    opts?: ListEntriesQueryOptions,
   ): Promise<{ list: Record<string, unknown>; entries: Array<Record<string, unknown>> }> {
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      const lRes = await client.query<Record<string, unknown>>(
-        `SELECT id, slug, name, target_object_slug, created_at FROM public.crm_lists WHERE slug = $1`,
-        [listSlug],
-      );
-      const list = lRes.rows[0];
-      if (!list) throw new CrmDomainError(404, 'LIST_NOT_FOUND', `List '${listSlug}' not found`);
-
-      const targetSlug = String(list.target_object_slug);
-      let entries: Array<Record<string, unknown>> = [];
-      if (targetSlug === 'person') {
-        const res = await client.query<Record<string, unknown>>(
-          `SELECT e.id AS entry_id, e.record_id, e.entry_values_json, e.added_by, e.created_at AS added_at,
-                  p.first_name, p.last_name, p.primary_email_norm, p.title, p.relationship_score, p.consent_state,
-                  c.name AS company_name
-           FROM public.crm_list_entries e
-           JOIN public.crm_people p ON p.org_id = e.org_id AND p.id = e.record_id AND p.archived_at IS NULL
-           LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = p.company_id
-           WHERE e.list_id = $1
-           ORDER BY e.created_at DESC`,
-          [list.id],
-        );
-        entries = res.rows.map(hydrateNumericCols);
-      } else if (targetSlug === 'company') {
-        const res = await client.query<Record<string, unknown>>(
-          `SELECT e.id AS entry_id, e.record_id, e.entry_values_json, e.added_by, e.created_at AS added_at,
-                  c.name, c.domain_norm, c.industry, c.arr_cents, c.currency, c.lifecycle_stage
-           FROM public.crm_list_entries e
-           JOIN public.crm_companies c ON c.org_id = e.org_id AND c.id = e.record_id AND c.archived_at IS NULL
-           WHERE e.list_id = $1
-           ORDER BY e.created_at DESC`,
-          [list.id],
-        );
-        entries = res.rows.map(hydrateNumericCols);
-      } else {
-        const res = await client.query<Record<string, unknown>>(
-          `SELECT id AS entry_id, record_id, entry_values_json, added_by, created_at AS added_at
-           FROM public.crm_list_entries WHERE list_id = $1 ORDER BY created_at DESC`,
-          [list.id],
-        );
-        entries = res.rows;
-      }
-
-      return { list, entries };
-    });
+    const out = await getHydratedListEntries(this.pool, ctx, listSlug, opts);
+    return {
+      list: out.list as unknown as Record<string, unknown>,
+      entries: out.entries as unknown as Array<Record<string, unknown>>,
+    };
   }
 
   async upsertListEntry(

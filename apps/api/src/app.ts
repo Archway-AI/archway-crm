@@ -332,6 +332,7 @@ import { registerOpsHealthRoutes } from './routes-ops-health.js';
 import { registerSubscriptionRoutes } from './routes-subscriptions.js';
 import { registerMailWebhookRoutes } from './mail-webhooks.js';
 import { registerMigrationV2Routes } from './routes-migrations-v2.js';
+import { registerListsAndMergesRoutes } from './routes-lists-merges.js';
 import { classifyMailDeliveryResult, type ClassifiedMailDelivery } from './delivery-status.js';
 import {
   assertMergeAllowed,
@@ -5123,6 +5124,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       parsed.reason,
       parsed.winning_fields,
     );
+    cfg.repo.invalidateOrgCache?.(actor.orgId);
     return c.json({ ok: true, ...out });
   });
 
@@ -5755,12 +5757,6 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     const lists = await cfg.repo.listLists(actor);
     return c.json({ ok: true, lists });
-  });
-
-  app.get('/v1/lists/:slug/entries', async (c) => {
-    const actor = c.get('actor');
-    const out = await cfg.repo.getListEntries(actor, c.req.param('slug'));
-    return c.json({ ok: true, ...out });
   });
 
   app.post('/v1/lists/:slug/entries', async (c) => {
@@ -14338,6 +14334,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
     emitEvent: async (orgId, eventType, payload) => {
       await events.emit(orgId, eventType, payload);
     },
+  });
+  registerListsAndMergesRoutes(app, {
+    pool: cfg.repo.pool,
+    repo: cfg.repo,
+    events,
+    ledger: effectiveLedger,
+    isLocalLedger: Boolean(localLedger && !cfg.ledger),
+    resolveActorPolicy,
   });
 
   // =========================================================================
