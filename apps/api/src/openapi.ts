@@ -311,7 +311,6 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     // -----------------------------------------------------------------------
     // Response Envelopes
     // -----------------------------------------------------------------------
-    OkEnvelope: envelope({}),
     OpenApiDocument: obj(
       {
         openapi: { type: 'string' },
@@ -398,13 +397,6 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       version: { type: 'string' },
       ai: anyObj,
     }),
-    ConfigEnvelope: envelope({
-      revision: { type: ['string', 'null'] },
-      plan_hash: { type: 'string' },
-      dry_run: { type: 'boolean' },
-      pack: anyObj,
-      changes: anyArr,
-    }),
     MetadataEnvelope: envelope(
       {
         objects: anyArr,
@@ -479,10 +471,6 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       ['ok', 'record', 'links', 'activities', 'tasks', 'history'],
     ),
-    LinkEnvelope: envelope({
-      link: anyObj,
-      deleted: { type: 'boolean' },
-    }),
     HistoryEnvelope: envelope(
       {
         history: anyArr,
@@ -585,13 +573,23 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     OriginBucketsResponse: reqEnv({ origin_buckets: anyObj, catalog: anyArr }),
     RevivalRadarResponse: reqEnv({ revival_radar: anyObj }),
     ThreadingGapsResponse: reqEnv({ threading_gaps: anyObj }),
-    QueuedProposalsBatchResponse: reqEnv({ queued: anyArr, skipped: anyArr, eligible_count: { type: 'integer' } }),
+    QueuedProposalsBatchResponse: reqEnv({
+      queued: { type: 'integer', minimum: 0 },
+      skipped: { type: 'integer', minimum: 0 },
+      eligible_count: { type: 'integer', minimum: 0 },
+    }),
     ImapMailboxConnectResponse: reqEnv({
       sealed: { type: 'boolean' },
       binding_ref: { type: 'string' },
       mailbox: anyObj,
     }),
-    MailboxItemResponse: reqEnv({ mailbox: anyObj }),
+    MailboxItemResponse: reqEnv(
+      {
+        mailbox: anyObj,
+        bcc_address: { type: ['string', 'null'] },
+      },
+      ['mailbox'],
+    ),
     MailboxQuotaResponse: reqEnv({ quota: anyObj }),
     EmailTrackingStatsResponse: reqEnv({ stats: anyArr }),
     EmailTrackingEventResponse: reqEnv({ event: anyObj }),
@@ -846,15 +844,753 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
         additionalProperties: true,
       },
     ),
-    WarrantEnvelope: envelope({
+    // Group 1 — Admin, Warrants & Config-as-Code
+    WarrantsListResponse: reqEnv({
       mode: { type: 'string', enum: ['local', 'external'] },
+      warrants: anyArr,
+    }),
+    WarrantDetailResponse: reqEnv({
+      mode: { type: 'string', enum: ['local', 'external'] },
+      warrant: { anyOf: [anyObj, { type: 'null' }] },
+    }),
+    WarrantApproveResponse: reqEnv({
       actionId: { type: 'string' },
       status: { type: 'string', enum: ['pending', 'pending_approval', 'approved', 'rejected', 'consumed', 'expired'] },
       warrant_token: { type: 'string' },
-      expires_at: { type: 'string', format: 'date-time' },
-      warrant: { anyOf: [anyObj, { type: 'null' }] },
-      warrants: anyArr,
+      expires_at: { type: ['string', 'null'], format: 'date-time' },
+      warrant: anyObj,
     }),
+    WarrantRejectResponse: reqEnv({
+      actionId: { type: 'string' },
+      status: { type: 'string', enum: ['pending', 'pending_approval', 'approved', 'rejected', 'consumed', 'expired'] },
+      warrant: anyObj,
+    }),
+    ConfigGetResponse: reqEnv({
+      config: { anyOf: [anyObj, { type: 'null' }] },
+    }),
+    ConfigApplyResponse: reqEnv({
+      applied: { type: 'boolean' },
+      plan: anyObj,
+      revision: { type: ['string', 'null'] },
+    }),
+    ConfigExportResponse: reqEnv({
+      config: { anyOf: [anyObj, { type: 'null' }] },
+      revision: { type: ['string', 'null'] },
+      content_sha256: { type: ['string', 'null'] },
+      pack: { anyOf: [anyObj, { type: 'null' }] },
+    }),
+    ScimTokenCreateResponse: reqEnv({
+      raw_token: { type: 'string' },
+      token: anyObj,
+    }),
+    // Group 2 — Workspace, Shell, Bootstrap & Portal Settings
+    ShellSummaryResponse: reqEnv({
+      pendingDecisionsCount: { type: 'integer', minimum: 0 },
+      customObjects: anyArr,
+      notifications: anyArr,
+      unreadNotificationsCount: { type: 'integer', minimum: 0 },
+    }),
+    TodayBriefingResponse: reqEnv(
+      {
+        generatedAt: { type: 'string', format: 'date-time' },
+        summary: anyObj,
+        pendingQuotes: anyArr,
+        agentProposals: anyArr,
+        rottingDeals: anyArr,
+        openDeals: anyArr,
+        openTasks: anyArr,
+        recentActivities: anyArr,
+        upcomingBookings: anyArr,
+        onboardingCounts: anyObj,
+        pendingCaptures: anyArr,
+        pendingCaptureCount: { type: 'integer', minimum: 0 },
+        meetingPreps: anyArr,
+      },
+      [
+        'generatedAt',
+        'summary',
+        'pendingQuotes',
+        'agentProposals',
+        'rottingDeals',
+        'openTasks',
+        'recentActivities',
+        'upcomingBookings',
+        'onboardingCounts',
+        'pendingCaptures',
+        'pendingCaptureCount',
+        'meetingPreps',
+      ],
+    ),
+    GovernanceBootstrapResponse: reqEnv({
+      principals: anyArr,
+      subscriptions: anyArr,
+      deliveries: anyArr,
+      runs: anyArr,
+      leases: anyArr,
+      agent_runs: anyArr,
+      integrations: { anyOf: [anyObj, { type: 'null' }] },
+      worker_status: { anyOf: [anyObj, { type: 'null' }] },
+      governance_policy: { anyOf: [anyObj, { type: 'null' }] },
+      agent_settings: { anyOf: [anyObj, { type: 'null' }] },
+      mcp_connectors: anyObj,
+      deleted_items: anyObj,
+      transcript_config: { anyOf: [anyObj, { type: 'null' }] },
+      eval_runs: anyArr,
+    }),
+    ReportsBootstrapResponse: reqEnv({
+      measures: { anyOf: [anyObj, { type: 'null' }] },
+      board: { anyOf: [anyObj, { type: 'null' }] },
+      forecast: { anyOf: [anyObj, { type: 'null' }] },
+      attribution: { anyOf: [anyObj, { type: 'null' }] },
+      funnel: { anyOf: [anyObj, { type: 'null' }] },
+      renewals: { anyOf: [anyObj, { type: 'null' }] },
+      origin_buckets: { anyOf: [anyObj, { type: 'null' }] },
+      revival_radar: { anyOf: [anyObj, { type: 'null' }] },
+      threading_gaps: { anyOf: [anyObj, { type: 'null' }] },
+      widgets: anyArr,
+      widget_results: anyObj,
+      objects: anyArr,
+    }),
+    StarterPacksListResponse: reqEnv({ packs: anyArr }),
+    StarterPackApplyResponse: reqEnv({
+      pack_id: { type: 'string' },
+      pack_name: { type: 'string' },
+      pipeline_slug: { type: 'string' },
+      pipeline_created: { type: 'boolean' },
+      knowledge_files_written: strArr,
+      playbook_slug: { type: 'string' },
+      playbook_applied: { type: 'boolean' },
+      lead_form: anyObj,
+      booking_link: anyObj,
+    }),
+    PortalBrandingResponse: reqEnv({
+      branding: { anyOf: [anyObj, { type: 'null' }] },
+    }),
+    GtmScoringPolicyResponse: reqEnv({ policy: anyObj }),
+    SyncReadinessResponse: reqEnv({ readiness: anyObj }),
+    // Group 3 — Pipelines, Lists & Search
+    PipelineStagesReplaceResponse: {
+      anyOf: [
+        reqEnv({
+          dry_run: { type: 'boolean', const: true },
+          pipeline_slug: { type: 'string' },
+          removed_stages: anyArr,
+          weakened_stages: anyArr,
+          total_deals_to_migrate: { type: 'integer', minimum: 0 },
+        }),
+        reqEnv({
+          pipeline: anyObj,
+          migrated_deals: { type: 'integer', minimum: 0 },
+          removed_stages: strArr,
+        }),
+      ],
+    },
+    PipelineStageDeleteResponse: {
+      anyOf: [
+        reqEnv({
+          dry_run: { type: 'boolean', const: true },
+          pipeline_slug: { type: 'string' },
+          stage_slug: { type: 'string' },
+          affected_deals: { type: 'integer', minimum: 0 },
+          open_deals: { type: 'integer', minimum: 0 },
+          migrate_to_stage_slug: { type: ['string', 'null'] },
+        }),
+        reqEnv({
+          pipeline: anyObj,
+          deleted_stage_slug: { type: 'string' },
+          migrated_deals: { type: 'integer', minimum: 0 },
+        }),
+      ],
+    },
+    ListEntryCreateResponse: reqEnv({ entry: anyObj }),
+    ListEntrySkippedResponse: reqEnv({ skipped: { type: 'boolean' } }),
+    NlFilterResponse: reqEnv({
+      rawQuery: { type: 'string' },
+      objectSlug: { type: 'string' },
+      chips: anyArr,
+      filter: { anyOf: [anyObj, { type: 'null' }] },
+      sort: { anyOf: [anyObj, { type: 'null' }] },
+    }),
+    ReindexEmbeddingsResponse: reqEnv({
+      indexed_chunks: { type: 'integer', minimum: 0 },
+      model: { type: 'string' },
+      dimensions: { type: 'integer', minimum: 0 },
+      used_api: { type: 'boolean' },
+    }),
+    // Group 4 — Forecasting, Analytics, Dashboards, Renewals & Estate Revenue
+    AnalyticsSnapshotResponse: reqEnv({
+      snapshotDate: { type: 'string' },
+      capturedDeals: { type: 'integer', minimum: 0 },
+    }),
+    ReportWidgetsReorderResponse: reqEnv({
+      dashboard_slug: { type: 'string' },
+      updated: { type: 'integer', minimum: 0 },
+      slugs: strArr,
+    }),
+    DashboardDigestPreviewResponse: reqEnv({
+      previewOnly: { type: 'boolean', const: true },
+      preview: obj(
+        {
+          headline: { type: 'string' },
+          body: { type: 'string' },
+        },
+        { required: ['headline', 'body'], additionalProperties: true },
+      ),
+    }),
+    DashboardDigestSendResponse: {
+      anyOf: [
+        { $ref: '#/components/schemas/DashboardDigestPreviewResponse' },
+        reqEnv({
+          dashboard_slug: { type: 'string' },
+          widget_count: { type: 'integer', minimum: 0 },
+          delivery: anyObj,
+        }),
+      ],
+    },
+    EstateSignalsResponse: reqEnv({
+      commerce_orders_count: { type: 'integer', minimum: 0 },
+      commerce_gmv_cents: { type: 'integer' },
+      subscription_mrr_cents: { type: 'integer' },
+      subscription_risk_band: { type: 'string' },
+      open_critical_tickets: { type: 'integer', minimum: 0 },
+      campaign_touches_count: { type: 'integer', minimum: 0 },
+      upsell_blocked: { type: 'boolean' },
+      upsell_blocked_reason: { type: ['string', 'null'] },
+      currency: { type: 'string' },
+      excluded_currencies: strArr,
+      signals: anyArr,
+    }),
+    EstateCommerceOrderResponse: reqEnv({
+      company: anyObj,
+      activity: anyObj,
+    }),
+    EstateSubscriptionRenewalResponse: reqEnv({
+      company: anyObj,
+      deal: anyObj,
+      task: { anyOf: [anyObj, { type: 'null' }] },
+    }),
+    EstateHelpdeskTicketResponse: reqEnv({
+      personId: { type: ['string', 'null'] },
+      companyId: { type: ['string', 'null'] },
+      loggedActivities: { type: 'integer', minimum: 0 },
+    }),
+    // Group 5 — Public Portals, ABM Rooms, Estimator & Bookings
+    AbmRoomResponse: reqEnv({
+      reused: { type: 'boolean' },
+      deal_id: { type: 'string' },
+      company_id: { type: ['string', 'null'] },
+      quote_id: { type: 'string' },
+      token: { type: 'string' },
+      portal_url: { type: 'string', format: 'uri' },
+      embed_iframe_url: { type: 'string', format: 'uri' },
+      portal: anyObj,
+    }),
+    PortalTokenCreateResponse: reqEnv(
+      {
+        token: { type: 'string' },
+        portal_path: { type: 'string' },
+        portal_url: { type: 'string', format: 'uri' },
+        portal: anyObj,
+        embed_iframe_url: { type: 'string', format: 'uri' },
+        estimator_url: { type: 'string', format: 'uri' },
+        estimator_embed_url: { type: 'string', format: 'uri' },
+        submit_url: { type: 'string', format: 'uri' },
+        tracker_script_url: { type: 'string', format: 'uri' },
+        tracker_events_url: { type: 'string', format: 'uri' },
+      },
+      ['token', 'portal_path', 'portal_url', 'portal'],
+    ),
+    PublicFormConfigResponse: reqEnv({
+      branding: { anyOf: [anyObj, { type: 'null' }] },
+      form: anyObj,
+    }),
+    PublicFormSubmitResponse: {
+      anyOf: [
+        reqEnv(
+          {
+            spam_filtered: { type: 'boolean', const: true },
+            redirect_url: { type: 'string', format: 'uri' },
+          },
+          ['spam_filtered'],
+        ),
+        reqEnv(
+          {
+            assigned_owner_id: { type: 'string' },
+            routing_reason: { type: 'string' },
+            deal_id: { type: ['string', 'null'] },
+            person_id: { type: 'string' },
+            company_id: { type: 'string' },
+            qualification_queued: { type: 'boolean' },
+            booking_handoff_url: { type: 'string', format: 'uri' },
+            success_message: { type: 'string' },
+            redirect_url: { type: 'string', format: 'uri' },
+          },
+          ['assigned_owner_id', 'routing_reason', 'deal_id', 'person_id', 'company_id', 'qualification_queued'],
+        ),
+      ],
+    },
+    PublicTrackerEventsResponse: reqEnv({
+      accepted: { type: 'integer', minimum: 0 },
+      high_intent_recorded: { type: 'boolean' },
+    }),
+    PublicEstimatorConfigResponse: reqEnv({
+      branding: { anyOf: [anyObj, { type: 'null' }] },
+      estimator: anyObj,
+    }),
+    PublicEstimatorSubmitResponse: {
+      anyOf: [
+        reqEnv({ spam_filtered: { type: 'boolean', const: true } }),
+        reqEnv({
+          assigned_owner_id: { type: 'string' },
+          deal_id: { type: ['string', 'null'] },
+          quote_id: { type: ['string', 'null'] },
+          quote_room_url: { type: ['string', 'null'] },
+          quote_room_embed_url: { type: ['string', 'null'] },
+          booking_handoff_url: { type: ['string', 'null'] },
+          currency: { type: 'string' },
+          quote_total_cents: { type: 'integer' },
+          monthly_recurring_cents: { type: 'integer' },
+          annual_recurring_cents: { type: 'integer' },
+          one_time_cents: { type: 'integer' },
+          one_time_total_cents: { type: 'integer' },
+          initial_due_cents: { type: 'integer' },
+          contract_term_months: { type: ['integer', 'null'] },
+          total_contract_value_cents: { type: 'integer' },
+          gtm_tier: { type: 'string' },
+          qualification_score: { type: 'number' },
+        }),
+      ],
+    },
+    PublicBookingPortalResponse: reqEnv({
+      portal: obj(
+        {
+          id: { type: 'string' },
+          slug: { type: 'string' },
+          config: anyObj,
+          expires_at: { type: ['string', 'null'] },
+        },
+        { required: ['id', 'slug'], additionalProperties: true },
+      ),
+    }),
+    PublicBookingCreateResponse: reqEnv(
+      {
+        booking: anyObj,
+        personId: { type: ['string', 'null'] },
+        companyId: { type: ['string', 'null'] },
+        availability_status: { type: 'string', enum: ['verified', 'local_only', 'unavailable'] },
+        delivery_pending: { type: 'boolean' },
+        cadences_paused: { type: 'integer', minimum: 0 },
+        calendar_event: { anyOf: [anyObj, { type: 'null' }] },
+        pending_effects: anyArr,
+      },
+      ['booking', 'personId', 'companyId', 'availability_status', 'delivery_pending'],
+    ),
+    // Group 6 — Mailboxes, Inbound Mail, Webhooks & OAuth Integrations
+    MailboxSyncResponse: reqEnv({
+      privacy_tier: { type: 'string' },
+      optOutBodyDetectionAvailable: { type: 'boolean' },
+      opt_out_body_detection_available: { type: 'boolean' },
+      sync_health: { type: 'string' },
+      has_pending_pages: { type: 'boolean' },
+      syncedCount: { type: 'integer', minimum: 0 },
+      deduplicatedCount: { type: 'integer', minimum: 0 },
+      updatedPeopleIds: strArr,
+      inbound_classifications: anyArr,
+    }),
+    MailboxSendResponse: reqEnv({
+      provider: { type: 'string' },
+      transport_provider: { type: 'string' },
+      sender_email: { type: 'string' },
+      mailbox_id: { type: 'string' },
+      thread_id: { type: ['string', 'null'] },
+      delivery_status: {
+        type: 'string',
+        enum: ['simulated', 'queued', 'provider_accepted', 'delivered', 'failed', 'unknown'],
+      },
+      simulated: { type: 'boolean' },
+      external_message_id: { type: 'string' },
+      daily_sent_count: { type: 'integer', minimum: 0 },
+      daily_send_cap: { type: 'integer', minimum: 0 },
+    }),
+    InboundBccResponse: reqEnv({
+      org_id: { type: 'string' },
+      mailbox_id: { type: 'string' },
+      privacy_tier: { type: 'string' },
+      syncedCount: { type: 'integer', minimum: 0 },
+      deduplicatedCount: { type: 'integer', minimum: 0 },
+      updatedPeopleIds: strArr,
+      reply_intent: { anyOf: [anyObj, { type: 'null' }] },
+    }),
+    InboundReplyResponse: reqEnv({
+      org_id: { type: 'string' },
+      target_kind: { type: 'string' },
+      object_slug: { type: 'string' },
+      record_id: { type: 'string' },
+      activity_id: { type: ['string', 'null'] },
+      reply_intent: { anyOf: [anyObj, { type: 'null' }] },
+    }),
+    ResendWebhookResponse: reqEnv(
+      {
+        event_type: { type: 'string' },
+        ignored: { type: 'boolean' },
+        handled: { type: 'boolean' },
+        reason: { type: 'string' },
+        deduplicated: { type: 'boolean' },
+        org_id: { type: 'string' },
+        affected_emails: strArr,
+        affected_person_ids: strArr,
+        paused_cadence_ids: strArr,
+      },
+      ['event_type'],
+    ),
+    PublicUnsubscribeResponse: reqEnv({
+      unsubscribed: { type: 'boolean' },
+      email: { type: 'string' },
+      person_id: { type: ['string', 'null'] },
+      person_updated: { type: 'boolean' },
+      stopped_cadence_ids: strArr,
+    }),
+    IntegrationsStatusResponse: reqEnv({
+      oauth: anyObj,
+      mail_transport: anyObj,
+      portals_base_url: { type: 'string' },
+      bindings: anyArr,
+      mailboxes: anyArr,
+      calendars: anyArr,
+    }),
+    OAuthStartResponse: reqEnv({
+      provider: { type: 'string', enum: ['google', 'microsoft'] },
+      authorize_url: { type: 'string', format: 'uri' },
+      state: { type: 'string' },
+      expires_at: { type: 'string', format: 'date-time' },
+      scopes: strArr,
+      privacy_tier: { type: 'string' },
+    }),
+    OAuthCallbackResponse: reqEnv({
+      orgId: { type: 'string' },
+      ownerId: { type: 'string' },
+      provider: { type: 'string', enum: ['google', 'microsoft'] },
+      accountEmail: { type: 'string' },
+      bindingRef: { type: 'string' },
+      scopes: strArr,
+      privacyTier: { type: 'string' },
+      reconsentRequired: { type: 'boolean' },
+      missingSendScopes: strArr,
+      mailboxId: { type: ['string', 'null'] },
+      calendarId: { type: ['string', 'null'] },
+      returnTo: { type: 'string' },
+    }),
+    OAuthRevokeResponse: reqEnv({
+      binding_ref: { type: 'string' },
+      revoked: { type: 'boolean' },
+      pausedMailboxes: { type: 'integer', minimum: 0 },
+      pausedCalendars: { type: 'integer', minimum: 0 },
+    }),
+    // Group 7 — Cadences, Inbox Threads & Notifications
+    CadenceAdvanceResponse: reqEnv(
+      {
+        cadenceRunId: { type: 'string', format: 'uuid' },
+        outcome: { type: 'string' },
+        stepExecuted: { type: 'integer' },
+        stepIndex: { type: 'integer' },
+        externalMessageId: { type: 'string' },
+        variantKey: { type: 'string', enum: ['A', 'B'] },
+        reason: { type: 'string' },
+        proposalId: { type: 'string', format: 'uuid' },
+        proposal_id: { type: 'string', format: 'uuid' },
+        governanceUrl: { type: 'string' },
+        governance_url: { type: 'string' },
+        recipientEmail: { type: 'string', format: 'email' },
+        mailboxEmail: { type: 'string' },
+      },
+      ['cadenceRunId', 'outcome'],
+    ),
+    InboxThreadStateResponse: reqEnv({ state: anyObj }),
+    InboxThreadNoteCreateResponse: reqEnv({ note: anyObj, mentions: strArr }),
+    InboxCopilotDraftResponse: reqEnv({ draft: anyObj }),
+    NotificationsReadResponse: reqEnv({ updated: { type: 'integer', minimum: 0 } }),
+    // Group 8 — Agents, Autopilot, Transcripts, Ask, Meeting Prep & Workers
+    RottingSweepResponse: reqEnv({
+      checkedCount: { type: 'integer', minimum: 0 },
+      escalatedCount: { type: 'integer', minimum: 0 },
+      skippedExistingCount: { type: 'integer', minimum: 0 },
+      createdTaskIds: strArr,
+    }),
+    ClassifyReplyResponse: reqEnv(
+      {
+        classification: anyObj,
+        aiMeta: anyObj,
+        resolvedPersonId: { type: ['string', 'null'] },
+        resolvedDealId: { type: ['string', 'null'] },
+        proposal: { anyOf: [anyObj, { type: 'null' }] },
+        createdTaskId: { type: ['string', 'null'] },
+        identityResolution: { type: 'string' },
+        ambiguousPersonIds: strArr,
+        addressSuppressed: { type: 'boolean' },
+        complianceEnforcement: anyObj,
+      },
+      ['classification', 'aiMeta', 'resolvedPersonId', 'resolvedDealId', 'proposal', 'createdTaskId'],
+    ),
+    TranscriptIngestResponse: reqEnv({
+      activity: anyObj,
+      createdTasks: anyArr,
+      extraction: anyObj,
+      governedProposals: anyArr,
+      aiMeta: anyObj,
+    }),
+    MagicFieldsResponse: reqEnv({
+      evaluatedFields: anyObj,
+      updatedRecord: anyObj,
+      aiMeta: anyObj,
+    }),
+    AutopilotResultResponse: reqEnv({ result: anyObj }),
+    TranscriptWebhookDryRunResponse: reqEnv({
+      dry_run: { type: 'boolean', const: true },
+      normalized: anyObj,
+      meddpicc: anyObj,
+      stageGateDiffProposal: { anyOf: [anyObj, { type: 'null' }] },
+      queued_proposal: { anyOf: [anyObj, { type: 'null' }] },
+      activity_id: { type: ['string', 'null'] },
+    }),
+    TranscriptWebhookIngestResponse: reqEnv({
+      normalized: anyObj,
+      meddpicc: anyObj,
+      memoriesToCreate: anyArr,
+      stageGateDiffProposal: { anyOf: [anyObj, { type: 'null' }] },
+      created_memories: anyArr,
+      queued_proposal: { anyOf: [anyObj, { type: 'null' }] },
+      activity_id: { type: ['string', 'null'] },
+    }),
+    TranscriptWebhookConfigResponse: reqEnv({
+      org_id: { type: 'string' },
+      providers: anyArr,
+    }),
+    PublicTranscriptMatchedResponse: reqEnv({
+      matched: { type: 'boolean', const: true },
+      resolution: anyObj,
+      normalized: anyObj,
+      meddpicc: anyObj,
+      memoriesToCreate: anyArr,
+      stageGateDiffProposal: { anyOf: [anyObj, { type: 'null' }] },
+      created_memories: anyArr,
+      queued_proposal: { anyOf: [anyObj, { type: 'null' }] },
+      activity_id: { type: ['string', 'null'] },
+    }),
+    PublicTranscriptUnmatchedResponse: reqEnv({
+      matched: { type: 'boolean', const: false },
+      resolution: anyObj,
+      normalized: anyObj,
+      meddpicc: anyObj,
+      queued_proposal: { anyOf: [anyObj, { type: 'null' }] },
+    }),
+    AskLegacyResponse: reqEnv(
+      {
+        session_id: { type: 'string' },
+        question: { type: 'string' },
+        answer_markdown: { type: 'string' },
+        citations: anyArr,
+        proposed_actions: anyArr,
+        ai_meta: anyObj,
+        kb_mode: { type: 'string' },
+        kb_sources: anyArr,
+        user_memories_applied: { type: 'integer', minimum: 0 },
+        created_at: { type: 'string' },
+        data_unavailable: { type: 'boolean' },
+        pipeline_summary: anyObj,
+      },
+      [
+        'session_id',
+        'question',
+        'answer_markdown',
+        'citations',
+        'proposed_actions',
+        'ai_meta',
+        'kb_mode',
+        'kb_sources',
+        'user_memories_applied',
+        'created_at',
+      ],
+    ),
+    MeetingPrepCreateResponse: reqEnv({
+      prep: anyObj,
+      ai_meta: anyObj,
+    }),
+    // Group 9 — Auto-Capture, Knowledge Filesystem, Slack & Outbound MCP Connectors
+    CaptureSuggestionsListResponse: reqEnv({
+      suggestions: anyArr,
+      pending_count: { type: 'integer', minimum: 0 },
+    }),
+    CaptureScanResponse: reqEnv({
+      scanned_activities: { type: 'integer', minimum: 0 },
+      scanned_bookings: { type: 'integer', minimum: 0 },
+      scanned_sync_events: { type: 'integer', minimum: 0 },
+      suggestions_created: { type: 'integer', minimum: 0 },
+      suggestions_updated: { type: 'integer', minimum: 0 },
+      suggestions: anyArr,
+    }),
+    CaptureAcceptBatchResponse: reqEnv({
+      accepted_count: { type: 'integer', minimum: 0 },
+      accepted: anyArr,
+      skipped_ids: strArr,
+    }),
+    CaptureAcceptResponse: reqEnv({
+      suggestion: anyObj,
+      created_company_id: { type: ['string', 'null'] },
+      created_person_id: { type: ['string', 'null'] },
+      merged_existing: { type: 'boolean' },
+    }),
+    CaptureSuggestionItemResponse: reqEnv({ suggestion: anyObj }),
+    CapturePolicyResponse: reqEnv({
+      mailbox_key: { type: 'string' },
+      capture_mode: { type: 'string' },
+      mode: { type: 'string' },
+      source: { type: 'string' },
+      exclusion_categories_json: anyArr,
+      exclusion_categories: anyArr,
+    }),
+    CaptureExclusionRestoreResponse: reqEnv({
+      restored: { type: 'boolean' },
+      exclusion: anyObj,
+    }),
+    FilesystemListResponse: {
+      anyOf: [
+        reqEnv({
+          mode: { type: 'string' },
+          kb_url: { type: ['string', 'null'] },
+          files: anyArr,
+        }),
+        reqEnv({
+          mode: { type: 'string' },
+          kb_url: { type: ['string', 'null'] },
+          hits: anyArr,
+          availability: { type: 'string' },
+        }),
+      ],
+    },
+    FilesystemReadResponse: reqEnv({
+      mode: { type: 'string' },
+      file: anyObj,
+    }),
+    KbProposeResponse: reqEnv({
+      mode: { type: 'string', enum: ['archway_kb', 'standalone'] },
+      status: { type: 'string', enum: ['proposed', 'draft_saved'] },
+      ref: { type: ['string', 'null'] },
+      url: { type: ['string', 'null'] },
+    }),
+    SlackInteractionResponse: {
+      anyOf: [
+        reqEnv({
+          replace_original: { type: 'boolean', const: false },
+          text: { type: 'string' },
+        }),
+        reqEnv(
+          {
+            replace_original: { type: 'boolean' },
+            text: { type: 'string' },
+            decision: { anyOf: [anyObj, { type: 'null' }] },
+            response_url_update: anyObj,
+            outcome_state: { type: 'string' },
+            blocks: anyArr,
+            error: anyObj,
+          },
+          ['replace_original', 'text', 'decision', 'response_url_update'],
+        ),
+      ],
+    },
+    McpConnectorDiscoverResponse: reqEnv({
+      connector: anyObj,
+      tools: anyArr,
+      discovered_count: { type: 'integer', minimum: 0 },
+    }),
+    McpConnectorInvokeResponse: reqEnv({
+      connector: { type: 'string' },
+      tool: { type: 'string' },
+      content: anyArr,
+      structuredContent: {},
+      isError: { type: 'boolean' },
+      warrantActionId: { type: ['string', 'null'] },
+    }),
+    // Group 10 — GTM Router, Lead Capture, Cohort Sync, Revivals & Dreaming
+    InboundLeadRouteResponse: reqEnv({
+      assignedOwnerId: { type: 'string' },
+      assignedTeamId: { type: ['string', 'null'] },
+      routingReason: { type: 'string' },
+      company: anyObj,
+      person: anyObj,
+      deal: { anyOf: [anyObj, { type: 'null' }] },
+      task: anyObj,
+      notification_status: { type: 'string', enum: ['dispatched', 'skipped', 'failed'] },
+    }),
+    CdpCohortSyncResponse: reqEnv({
+      listSlug: { type: 'string' },
+      upserted: { type: 'integer', minimum: 0 },
+      removed: { type: 'integer', minimum: 0 },
+      consentSuppressed: { type: 'integer', minimum: 0 },
+    }),
+    GtmConfigExportResponse: reqEnv({
+      content_sha256: { type: 'string' },
+      bundle: anyObj,
+    }),
+    GtmConfigDiffResponse: reqEnv({ diff: anyObj }),
+    GtmConfigApplyResponse: reqEnv({
+      content_sha256: { type: 'string' },
+      applied: anyObj,
+      diff: anyObj,
+    }),
+    DealOutcomeResponse: reqEnv({
+      deal_id: { type: 'string' },
+      return_stroke: anyObj,
+      deal: anyObj,
+    }),
+    GtmCaptureResponse: reqEnv({
+      deduplicated: { type: 'boolean' },
+      submission_id: { type: ['string', 'null'] },
+      person: { anyOf: [anyObj, { type: 'null' }] },
+      company: { anyOf: [anyObj, { type: 'null' }] },
+      origin_bucket: { type: 'string' },
+      origin_locked: { type: 'boolean' },
+      origin_captured_at: { type: 'string', format: 'date-time' },
+      capture_event_count: { type: 'integer', minimum: 0 },
+      distinct_bucket_count: { type: 'integer', minimum: 0 },
+      router: anyObj,
+      consent_state: { type: ['string', 'null'], enum: ['unknown', 'granted', 'withdrawn', null] },
+      suppressed_contacts: { type: 'integer', minimum: 0 },
+      proposal_queued: { type: 'boolean' },
+      notification_status: { type: 'string', enum: ['dispatched', 'skipped', 'failed'] },
+    }),
+    PromoteLaneResponse: reqEnv({
+      object_slug: { type: 'string' },
+      record_id: { type: 'string' },
+      previous_lane: { type: 'string', enum: ['HIGH', 'MID', 'LOW'] },
+      motion_lane: { type: 'string', enum: ['HIGH', 'MID', 'LOW'] },
+      promoted: { type: 'boolean' },
+      origin_bucket: { type: 'string' },
+      proposal_queued: { type: 'boolean' },
+      record: anyObj,
+    }),
+    GtmDreamResponse: reqEnv({
+      applied: { type: 'boolean' },
+      file: { anyOf: [anyObj, { type: 'null' }] },
+      proposal: anyObj,
+    }),
+    GtmSimulateJourneyResponse: reqEnv({
+      person_id: { type: 'string' },
+      company_id: { type: 'string' },
+      email: { type: 'string' },
+      company_name: { type: 'string' },
+      origin_bucket: { type: 'string' },
+      origin_locked: { type: 'boolean' },
+      initial_lane: { type: 'string' },
+      motion_lane: { type: 'string' },
+      promoted: { type: 'boolean' },
+      score: { type: 'number' },
+      proposal_queued: { type: 'boolean' },
+      notification_status: { type: 'string', enum: ['dispatched', 'skipped', 'failed'] },
+      webhook_emitted: { type: 'boolean' },
+      record_url: { type: 'string' },
+      steps: anyArr,
+    }),
+    GtmCommandSweepResponse: reqEnv({ sweep: anyObj }),
     ApolloSearchResult: obj(
       {
         ok: { type: 'boolean' },
@@ -896,32 +1632,28 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       ['ok', 'quote'],
     ),
-    CommercePaymentWebhookResponse: envelope({
-      quote: anyObj,
-      settled: { type: 'boolean' },
-      alreadyProcessed: { type: 'boolean' },
-      paymentStatus: { type: 'string' },
-      paymentReference: { type: ['string', 'null'] },
-    }),
+    CommercePaymentWebhookResponse: {
+      anyOf: [
+        reqEnv({
+          ignored: { type: 'boolean', const: true },
+          reason: { type: 'string' },
+          event_type: { type: 'string' },
+        }),
+        reqEnv({
+          quote: anyObj,
+          dealId: { type: 'string' },
+          paymentStatus: { type: 'string' },
+          paymentReference: { type: ['string', 'null'] },
+          alreadySettled: { type: 'boolean' },
+        }),
+      ],
+    },
     QuoteSignersResponse: envelope(
       {
         signers: anyArr,
       },
       ['ok', 'signers'],
     ),
-    BookingEnvelope: envelope({
-      portal: anyObj,
-      booking: anyObj,
-      slots: anyArr,
-      cadences_paused: { type: 'integer' },
-      availability_status: { type: 'string', enum: ['verified', 'local_only', 'unavailable'] },
-      external_calendar_synced: { type: 'boolean' },
-      external_calendar_provider: { type: ['string', 'null'] },
-      external_calendar_error: { type: ['string', 'null'] },
-      calendar_event: { anyOf: [anyObj, { type: 'null' }] },
-      delivery_pending: { type: 'boolean' },
-      pending_effects: anyArr,
-    }),
     BookingSlotsResponse: envelope(
       {
         slots: anyArr,
@@ -952,17 +1684,6 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       ['ok', 'user'],
     ),
-    AuthUsersEnvelope: envelope({
-      user: anyObj,
-      users: anyArr,
-    }),
-    PipelineEnvelope: envelope({
-      pipeline: anyObj,
-      pipelines: anyArr,
-      stage: anyObj,
-      templates: anyArr,
-      deal: anyObj,
-    }),
     PipelinesListResponse: envelope(
       {
         pipelines: anyArr,
@@ -1020,49 +1741,6 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       ['ok', 'provider', 'transport_provider', 'providerMessageId', 'simulated', 'delivery_status', 'activity'],
     ),
-    MailboxEnvelope: envelope({
-      mailbox: anyObj,
-      mailboxes: anyArr,
-      bcc_address: { type: ['string', 'null'] },
-      quota: anyObj,
-      receipt: anyObj,
-      synced: { type: 'integer' },
-      provider: { type: ['string', 'null'] },
-      transport_provider: { type: ['string', 'null'] },
-      sender_email: { type: ['string', 'null'] },
-      mailbox_id: { type: ['string', 'null'] },
-      thread_id: { type: ['string', 'null'] },
-      providerMessageId: { type: ['string', 'null'] },
-      external_message_id: { type: ['string', 'null'] },
-      replyTo: { type: ['string', 'null'] },
-      simulated: { type: 'boolean' },
-      delivery_status: {
-        type: 'string',
-        enum: ['simulated', 'queued', 'provider_accepted', 'delivered', 'failed', 'unknown'],
-      },
-      activity: anyObj,
-    }),
-    CadenceEnvelope: envelope({
-      run: anyObj,
-      runs: anyArr,
-      health: anyObj,
-      enrolled: anyArr,
-      skipped: anyArr,
-      template_id: { type: 'string' },
-      template_revision: { type: 'string' },
-      cadenceRunId: { type: 'string', format: 'uuid' },
-      outcome: { type: 'string' },
-      stepExecuted: { type: 'integer' },
-      stepIndex: { type: 'integer' },
-      externalMessageId: { type: 'string' },
-      reason: { type: 'string' },
-      proposalId: { type: 'string', format: 'uuid' },
-      proposal_id: { type: 'string', format: 'uuid' },
-      governanceUrl: { type: 'string' },
-      governance_url: { type: 'string' },
-      recipientEmail: { type: 'string', format: 'email' },
-      mailboxEmail: { type: 'string' },
-    }),
     TaskEnvelope: envelope(
       {
         task: anyObj,
@@ -1077,11 +1755,6 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       ['ok', 'activity', 'mentions_notified'],
     ),
-    ListCollectionEnvelope: envelope({
-      lists: anyArr,
-      entries: anyArr,
-      entry: anyObj,
-    }),
     BulkJobCreateResponse: envelope(
       {
         job: anyObj,
@@ -1165,24 +1838,6 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     IncompleteImportManifestsResponse: reqEnv({
       manifests: { type: 'array', items: { $ref: '#/components/schemas/ImportManifestSummary' } },
     }),
-    SlackEnvelope: envelope({
-      connection: { anyOf: [anyObj, { type: 'null' }] },
-      delivery: anyObj,
-      deliveries: anyArr,
-      interaction_webhook_url: { type: 'string', format: 'uri' },
-      deleted: { type: 'boolean' },
-    }),
-    AnalyticsEnvelope: envelope({
-      result: anyObj,
-      widgets: anyArr,
-      widget: anyObj,
-      dashboards: anyArr,
-      dashboard: anyObj,
-      waterfall: anyObj,
-      renewals: { anyOf: [anyObj, { type: 'null' }] },
-      digest: anyObj,
-      evidence_drop: anyObj,
-    }),
     RevenueAnalyticsResponse: envelope(
       {
         group: { type: 'string' },
@@ -1205,14 +1860,6 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       ['ok', 'quota'],
     ),
-    ForecastEnvelope: envelope({
-      forecast: anyObj,
-      quota: anyObj,
-      quarter: { type: 'string' },
-      currency: { type: 'string' },
-      quotas: anyArr,
-      rollup: anyObj,
-    }),
     HybridSearchResponse: envelope(
       {
         query: { type: 'string' },
@@ -1221,26 +1868,6 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       ['ok', 'query', 'hits', 'semantic_chunks'],
     ),
-    SearchEnvelope: envelope({
-      query: { type: 'string' },
-      hits: anyArr,
-      filter: anyObj,
-      embedding_model: { type: 'string' },
-      dimensions: { type: 'integer' },
-    }),
-    WebhookEnvelope: envelope({
-      subscription: anyObj,
-      subscriptions: anyArr,
-      delivery: anyObj,
-      deliveries: anyArr,
-      signing_secret: { type: 'string' },
-    }),
-    AgentPrincipalEnvelope: envelope({
-      principal: anyObj,
-      principals: anyArr,
-      api_key: { type: 'string' },
-      revoked_count: { type: 'integer' },
-    }),
     AgentProposalsListResponse: envelope(
       {
         proposals: anyArr,
@@ -1271,54 +1898,6 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       ['ok', 'status'],
     ),
-    AgentProposalEnvelope: envelope({
-      proposal: anyObj,
-      proposals: anyArr,
-      result: anyObj,
-      status: { type: 'string' },
-      outcome: { type: 'string' },
-      cadence_run_id: { type: ['string', 'null'] },
-      cadence_status: { type: ['string', 'null'] },
-      step_executed: { type: 'integer' },
-      queued_count: { type: 'integer' },
-      provider: { type: ['string', 'null'] },
-      providerMessageId: { type: ['string', 'null'] },
-      simulated: { type: 'boolean' },
-      delivery_status: {
-        type: ['string', 'null'],
-        enum: ['simulated', 'queued', 'provider_accepted', 'delivered', 'failed', 'unknown', null],
-      },
-      ledgerActionId: { type: ['string', 'null'] },
-      ledgerReceiptId: { type: ['string', 'null'] },
-      actionId: { type: 'string' },
-      approvalUrl: { type: 'string' },
-    }),
-    AgentLeaseEnvelope: envelope({
-      lease: anyObj,
-      leases: anyArr,
-      released: { type: 'boolean' },
-    }),
-    AgentRunEnvelope: envelope({
-      run: anyObj,
-      runs: anyArr,
-      brief: anyObj,
-    }),
-    AskEnvelope: envelope({
-      session: anyObj,
-      sessions: anyArr,
-      thread: anyObj,
-      threads: anyArr,
-      answer_markdown: { type: 'string' },
-      artifacts: anyArr,
-      proposals: anyArr,
-    }),
-    CaptureEnvelope: envelope({
-      suggestion: anyObj,
-      suggestions: anyArr,
-      policy: anyObj,
-      exclusions: anyArr,
-      accepted_count: { type: 'integer' },
-    }),
     InboxThreadsResponse: envelope(
       {
         threads: anyArr,
@@ -1340,58 +1919,6 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       ['ok', 'threads', 'next_cursor', 'templates', 'cadences', 'mailboxes', 'people', 'deals'],
     ),
-    InboxEnvelope: envelope({
-      threads: anyArr,
-      next_cursor: { type: ['string', 'null'] },
-      thread: anyObj,
-      notes: anyArr,
-      note: anyObj,
-      draft: anyObj,
-      templates: anyArr,
-      template: anyObj,
-      stats: anyObj,
-    }),
-    FilesystemEnvelope: envelope({
-      mode: { type: 'string' },
-      entries: anyArr,
-      file: anyObj,
-      proposal: anyObj,
-    }),
-    WorkspaceEnvelope: envelope({
-      today: anyObj,
-      branding: anyObj,
-      scoring: anyObj,
-      packs: anyArr,
-      layout: anyObj,
-      views: anyArr,
-      view: anyObj,
-      policy: anyObj,
-      policies: anyArr,
-      settings: anyObj,
-      deleted_items: anyArr,
-      readiness: anyObj,
-    }),
-    PortalTokenEnvelope: envelope({
-      token: { type: 'string' },
-      portal: anyObj,
-      portals: anyArr,
-      tokens: anyArr,
-      portal_url: { type: 'string', format: 'uri' },
-      room_url: { type: 'string', format: 'uri' },
-    }),
-    AdminEnvelope: envelope({
-      teams: anyArr,
-      team: anyObj,
-      rules: anyArr,
-      rule: anyObj,
-      providers: anyArr,
-      provider: anyObj,
-      tokens: anyArr,
-      quotas: anyObj,
-      policy: anyObj,
-      policies: anyArr,
-      evaluation: anyObj,
-    }),
     ScimUserResource: obj(
       {
         schemas: strArr,
@@ -1411,88 +1938,6 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       { required: ['schemas', 'totalResults', 'Resources'], additionalProperties: true },
     ),
-    DeleteResultEnvelope: envelope({
-      deleted: { type: 'boolean' },
-      revoked: { type: 'boolean' },
-    }),
-    DocumentEnvelope: envelope({
-      document: anyObj,
-      documents: anyArr,
-    }),
-    MemoryEnvelope: envelope({
-      memory: anyObj,
-      memories: anyArr,
-    }),
-    CatalogEnvelope: envelope({
-      product: anyObj,
-      products: anyArr,
-      price_book: anyObj,
-      price_books: anyArr,
-      fx_rate: anyObj,
-      fx_rates: anyArr,
-      preview: anyObj,
-    }),
-    CalendarEnvelope: envelope({
-      calendar: anyObj,
-      calendars: anyArr,
-    }),
-    NotificationEnvelope: envelope({
-      notifications: anyArr,
-      unread_count: { type: 'integer' },
-      updated_count: { type: 'integer' },
-    }),
-    EvalRunEnvelope: envelope({
-      run: anyObj,
-      runs: anyArr,
-      scorecard: anyObj,
-    }),
-    ConnectorEnvelope: envelope({
-      connector: anyObj,
-      connectors: anyArr,
-      catalog: anyArr,
-      tools: anyArr,
-      result: anyObj,
-    }),
-    BackfillJobEnvelope: envelope({
-      job: anyObj,
-      jobs: anyArr,
-      applied_count: { type: 'integer' },
-    }),
-    GtmEnvelope: envelope({
-      bundle: anyObj,
-      diff: anyObj,
-      journey: anyObj,
-      signals: anyObj,
-      proposal: anyObj,
-      sweep: anyObj,
-      simulation: anyObj,
-      deduplicated: { type: 'boolean' },
-      submission_id: { type: ['string', 'null'] },
-      person: { anyOf: [anyObj, { type: 'null' }] },
-      company: { anyOf: [anyObj, { type: 'null' }] },
-      origin_bucket: { type: 'string' },
-      origin_locked: { type: 'boolean' },
-      origin_captured_at: { type: 'string', format: 'date-time' },
-      capture_event_count: { type: 'integer', minimum: 0 },
-      distinct_bucket_count: { type: 'integer', minimum: 0 },
-      router: anyObj,
-      consent_state: { type: ['string', 'null'], enum: ['unknown', 'granted', 'withdrawn', null] },
-      suppressed_contacts: { type: 'integer', minimum: 0 },
-      proposal_queued: { type: 'boolean' },
-      notification_status: { type: 'string', enum: ['dispatched', 'skipped', 'failed'] },
-    }),
-    PlaybookEnvelope: envelope({
-      playbooks: anyArr,
-      rules: anyArr,
-      rule: anyObj,
-      run: anyObj,
-      runs: anyArr,
-    }),
-    WorkerStatusEnvelope: envelope({
-      workflows: anyArr,
-      heartbeats: anyArr,
-      status: anyObj,
-    }),
     DeliveryHealthEnvelope: envelope(
       {
         generated_at: { type: 'string', format: 'date-time' },
@@ -1601,33 +2046,6 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       },
       ['ok', 'already_resolved', 'quote'],
     ),
-    RelationshipEnvelope: envelope({
-      relationship: { anyOf: [anyObj, { type: 'null' }] },
-      relationships: anyArr,
-      recomputed: { type: 'integer' },
-    }),
-    EnrichmentEnvelope: envelope({
-      policy: anyObj,
-      enrichment: anyObj,
-      results: anyArr,
-    }),
-    DealRoomCollabEnvelope: envelope({
-      milestone: anyObj,
-      milestones: anyArr,
-      comment: anyObj,
-      comments: anyArr,
-      signers: anyArr,
-    }),
-    DataModelRuleEnvelope: envelope({
-      rule: anyObj,
-      rules: anyArr,
-      field: anyObj,
-      fields: anyArr,
-    }),
-    MeetingPrepEnvelope: envelope({
-      prep: anyObj,
-      preps: anyArr,
-    }),
     McpRpcResponse: obj(
       {
         jsonrpc: { type: 'string', const: '2.0' },
@@ -1635,7 +2053,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
         result: anyObj,
         error: anyObj,
       },
-      { required: ['jsonrpc'], additionalProperties: true },
+      { required: ['jsonrpc', 'id'], additionalProperties: true },
     ),
 
     // -----------------------------------------------------------------------
@@ -2450,9 +2868,12 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
         content: { [def.bodyMediaType ?? 'application/json']: { schema: def.bodySchema } },
       };
     }
+    if (!def.responses && !def.response) {
+      throw new Error(`OpenAPI route ${method.toUpperCase()} ${routePath} must declare an explicit strict response schema`);
+    }
     const responses: Record<string, unknown> = def.responses
       ? { ...def.responses }
-      : jsonResponse(def.status ?? '200', 'Success', def.response ?? 'OkEnvelope');
+      : jsonResponse(def.status ?? '200', 'Success', def.response!);
     if (def.auth !== false && routePath.startsWith('/v1/')) {
       Object.assign(responses, errRef('401'));
     }
@@ -2614,19 +3035,19 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('status', { type: 'string', enum: ['pending', 'approved', 'rejected', 'consumed', 'expired', 'all'], default: 'pending' }),
       qParam('limit', { type: 'integer', minimum: 1, maximum: 200, default: 50 }),
     ],
-    response: 'WarrantEnvelope',
+    response: 'WarrantsListResponse',
     errors: ['400', '403'],
   });
   route('get', '/v1/warrants/{actionId}', {
     tags: ['Agent Governance'],
     summary: 'Inspect a single standalone local Action Ledger warrant by actionId',
-    response: 'WarrantEnvelope',
+    response: 'WarrantDetailResponse',
     errors: ['403', '404'],
   });
   route('post', '/v1/warrants/{actionId}/approve', {
     tags: ['Agent Governance'],
     summary: 'Approve a pending standalone warrant and mint a single-use war_local_v1 token',
-    response: 'WarrantEnvelope',
+    response: 'WarrantApproveResponse',
     errors: ['403', '404', '409'],
   });
   route('post', '/v1/warrants/{actionId}/reject', {
@@ -2634,7 +3055,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Reject a pending standalone warrant with optional audit reason',
     body: 'WarrantRejectRequest',
     bodyRequired: false,
-    response: 'WarrantEnvelope',
+    response: 'WarrantRejectResponse',
     errors: ['403', '404', '409'],
   });
 
@@ -2644,43 +3065,43 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/config', {
     tags: ['Config'],
     summary: 'Fetch latest applied archway.crm.config.v1 revision',
-    response: 'ConfigEnvelope',
+    response: 'ConfigGetResponse',
   });
   route('put', '/v1/config', {
     tags: ['Config'],
     summary: 'Plan (dryRun=true) or apply an archway.crm.config.v1 config pack',
     body: 'ConfigPackEnvelopeRequest',
-    response: 'ConfigEnvelope',
+    response: 'ConfigApplyResponse',
     errors: ['403', '409', '422'],
   });
   route('get', '/v1/config/export', {
     tags: ['Config'],
     summary: 'Export active archway.crm.config.v1 pack and revision (Estate standard alias)',
-    response: 'ConfigEnvelope',
+    response: 'ConfigExportResponse',
   });
   route('post', '/v1/config/plan', {
     tags: ['Config'],
     summary: 'Dry-run plan for an archway.crm.config.v1 config pack (Estate standard alias)',
     body: 'ConfigPackEnvelopeRequest',
-    response: 'ConfigEnvelope',
+    response: 'ConfigApplyResponse',
     errors: ['403', '422'],
   });
   route('post', '/v1/config/apply', {
     tags: ['Config'],
     summary: 'Apply an archway.crm.config.v1 pack with optional CAS guards',
     body: 'ConfigPackEnvelopeRequest',
-    response: 'ConfigEnvelope',
+    response: 'ConfigApplyResponse',
     errors: ['403', '409', '422'],
   });
   route('get', '/v1/today', {
     tags: ['Workspace'],
     summary: 'Calm Today action briefing with pending proposals, tasks, meetings, and rotting deals',
-    response: 'WorkspaceEnvelope',
+    response: 'TodayBriefingResponse',
   });
   route('get', '/v1/shell', {
     tags: ['Workspace'],
     summary: 'Fetch lightweight workspace shell counts (pending approvals, unread notifications, active pipelines)',
-    response: 'WorkspaceEnvelope',
+    response: 'ShellSummaryResponse',
   });
   route('get', '/v1/metadata', {
     tags: ['Metadata'],
@@ -2788,7 +3209,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Pipelines'],
     summary: 'Reorder, upsert, or remove stages',
     body: 'ReplacePipelineStagesRequest',
-    response: 'PipelineEnvelope',
+    response: 'PipelineStagesReplaceResponse',
     errors: ['400', '403', '404', '409', '422'],
   });
   route('patch', '/v1/pipelines/{slug}/stages/{stageSlug}', {
@@ -2804,7 +3225,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     params: [qParam('migrate_to_stage_slug'), qParam('dry_run', { type: 'boolean' })],
     body: 'DeletePipelineStageRequest',
     bodyRequired: false,
-    response: 'PipelineEnvelope',
+    response: 'PipelineStageDeleteResponse',
     errors: ['403', '404', '409'],
   });
   route('post', '/v1/deals/{id}/transfer-pipeline', {
@@ -3076,8 +3497,10 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Lists'],
     summary: 'Add or update a record entry inside a curated list',
     body: 'ListEntryRequest',
-    status: '201',
-    response: 'ListCollectionEnvelope',
+    responses: {
+      ...jsonResponse('200', 'Existing list entry skipped when add_only is true', 'ListEntrySkippedResponse'),
+      ...jsonResponse('201', 'Created or updated list entry', 'ListEntryCreateResponse'),
+    },
     errors: ['403', '404', '422'],
   });
   route('delete', '/v1/lists/{slug}/entries/{recordId}', {
@@ -3139,14 +3562,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Route an inbound lead deterministically to company, person, deal, and owner',
     body: 'InboundLeadRouteRequest',
     status: '201',
-    response: 'GtmEnvelope',
+    response: 'InboundLeadRouteResponse',
     errors: ['422'],
   });
   route('post', '/v1/cdp/cohort-sync', {
     tags: ['Estate & Analytics'],
     summary: 'Sync a B2C/B2B cohort from Archway Connections into CRM companies, people, and opt-out consent state',
     body: 'CdpCohortSyncRequest',
-    response: 'GtmEnvelope',
+    response: 'CdpCohortSyncResponse',
     errors: ['422'],
   });
 
@@ -3324,7 +3747,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'AnalyticsSnapshotRequest',
     bodyRequired: false,
     status: '201',
-    response: 'AnalyticsEnvelope',
+    response: 'AnalyticsSnapshotResponse',
   });
   route('post', '/v1/analytics/pipeline-waterfall', {
     tags: ['Analytics'],
@@ -3380,7 +3803,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Queue deduplicated renewal check-in proposals to /today',
     body: 'QueueProposalsRequest',
     bodyRequired: false,
-    response: 'AgentProposalEnvelope',
+    response: 'QueuedProposalsBatchResponse',
   });
   route('post', '/v1/reports/executive-digest', {
     tags: ['Analytics'],
@@ -3413,7 +3836,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Analytics'],
     summary: 'Persist shared display_order for custom report widgets on a dashboard tab',
     body: 'ReorderReportWidgetsRequest',
-    response: 'AnalyticsEnvelope',
+    response: 'ReportWidgetsReorderResponse',
     errors: ['422'],
   });
   route('delete', '/v1/reports/widgets/{slug}', {
@@ -3451,13 +3874,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/reports/dashboards/{slug}/preview-digest', {
     tags: ['Analytics'],
     summary: 'Preview a dashboard digest without delivery',
-    response: 'AnalyticsEnvelope',
+    response: 'DashboardDigestPreviewResponse',
   });
   route('post', '/v1/reports/dashboards/{slug}/send-digest', {
     tags: ['Analytics'],
     summary: 'Dispatch a report dashboard digest summary to Slack or configured channel',
     params: [qParam('preview', { type: 'string', enum: ['1'] })],
-    response: 'AnalyticsEnvelope',
+    response: 'DashboardDigestSendResponse',
   });
   route('post', '/v1/commerce/payments/webhook', {
     tags: ['Revenue & CPQ'],
@@ -3471,14 +3894,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Estate & Analytics'],
     summary: 'Aggregate live Archway Estate revenue graph signals (Commerce GMV, Subscription MRR, Helpdesk P1 upsell guard, Campaign touches)',
     params: [qParam('object_slug', { type: 'string', default: 'deal' }), qParam('record_id', { type: 'string', format: 'uuid' }, true)],
-    response: 'GtmEnvelope',
+    response: 'EstateSignalsResponse',
   });
   route('post', '/v1/estate/commerce/order', {
     tags: ['Estate & Analytics'],
     summary: 'Ingest a Commerce order event into the CRM account revenue timeline',
     body: 'EstateCommerceOrderSyncRequest',
     status: '201',
-    response: 'GtmEnvelope',
+    response: 'EstateCommerceOrderResponse',
     errors: ['422'],
   });
   route('post', '/v1/estate/subscriptions/renewal', {
@@ -3486,14 +3909,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Ingest a subscription renewal or expansion event into the CRM renewal radar',
     body: 'EstateSubscriptionRenewalRequest',
     status: '201',
-    response: 'GtmEnvelope',
+    response: 'EstateSubscriptionRenewalResponse',
     errors: ['422'],
   });
   route('post', '/v1/estate/helpdesk/ticket', {
     tags: ['Estate & Analytics'],
     summary: 'Ingest a Helpdesk ticket signal (including P1 upsell guard alerts) into the CRM account context',
     body: 'EstateHelpdeskTicketRequest',
-    response: 'GtmEnvelope',
+    response: 'EstateHelpdeskTicketResponse',
     errors: ['422'],
   });
 
@@ -3511,7 +3934,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Connect or register a rep mailbox for synced timeline logging and governed 1:1 sending',
     body: 'CreateMailboxRequest',
     status: '201',
-    response: 'MailboxEnvelope',
+    response: 'MailboxItemResponse',
     errors: ['400', '403', '409', '422'],
   });
   route('post', '/v1/mailboxes/imap', {
@@ -3526,14 +3949,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Mail'],
     summary: 'Sync inbound and outbound messages for a connected mailbox with thread matching and capture rules',
     body: 'SyncMailboxRequest',
-    response: 'MailboxEnvelope',
+    response: 'MailboxSyncResponse',
     errors: ['400', '403', '404', '422'],
   });
   route('post', '/v1/mailboxes/{id}/send', {
     tags: ['Mail'],
     summary: 'Send a 1:1 email through a connected rep mailbox enforcing opt-out consent, caps, and Action Ledger warrants',
     body: 'SendMailboxEmailRequest',
-    response: 'MailboxEnvelope',
+    response: 'MailboxSendResponse',
     errors: ['400', '403', '404', '409', '422'],
   });
   route('patch', '/v1/mailboxes/{id}/limits', {
@@ -3554,7 +3977,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     auth: false,
     summary: 'HMAC-verified Cloudflare Email Routing webhook for signed bcc+ rep mailbox logging and buyer reply-intent classification',
     body: 'InboundBccWebhookRequest',
-    response: 'MailboxEnvelope',
+    response: 'InboundBccResponse',
     errors: ['401', '422'],
   });
   route('post', '/v1/mail/inbound/reply', {
@@ -3562,7 +3985,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     auth: false,
     summary: 'HMAC-verified Cloudflare Email Routing webhook for signed reply+ buyer responses, Record 360 timeline logging, and automated opt-out/proposal routing',
     body: 'InboundReplyWebhookRequest',
-    response: 'MailboxEnvelope',
+    response: 'InboundReplyResponse',
     errors: ['401', '422'],
   });
   route('post', '/v1/mail/webhooks/resend', {
@@ -3579,7 +4002,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       },
       additionalProperties: true,
     },
-    response: 'OkEnvelope',
+    response: 'ResendWebhookResponse',
     errors: ['401', '503'],
   });
   route('get', '/v1/public/unsubscribe/{token}', {
@@ -3593,7 +4016,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Mail'],
     auth: false,
     summary: 'RFC 8058 List-Unsubscribe-Post one-click opt-out suppressing contact email consent immediately',
-    response: 'OkEnvelope',
+    response: 'PublicUnsubscribeResponse',
     errors: ['401'],
   });
   route('get', '/v1/email-tracking/stats', {
@@ -3637,7 +4060,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/integrations/status', {
     tags: ['Integrations & OAuth'],
     summary: 'Inspect Google Workspace and Microsoft 365 OAuth provider readiness, sealed token bindings, mailboxes (with signed BCC addresses), and calendars',
-    response: 'WorkspaceEnvelope',
+    response: 'IntegrationsStatusResponse',
   });
   route('post', '/v1/oauth/{provider}/start', {
     tags: ['Integrations & OAuth'],
@@ -3645,7 +4068,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     params: [{ name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['google', 'microsoft'] } }],
     body: 'OAuthStartRequest',
     bodyRequired: false,
-    response: 'WorkspaceEnvelope',
+    response: 'OAuthStartResponse',
   });
   route('get', '/v1/oauth/{provider}/callback', {
     tags: ['Integrations & OAuth'],
@@ -3660,13 +4083,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('format', { type: 'string', enum: ['json', 'html'] }),
       qParam('timezone'),
     ],
-    response: 'WorkspaceEnvelope',
+    response: 'OAuthCallbackResponse',
   });
   route('post', '/v1/oauth/bindings/revoke', {
     tags: ['Integrations & OAuth'],
     summary: 'Revoke a sealed OAuth binding, wipe ciphertext, and pause associated mailboxes and calendars',
     body: 'OAuthRevokeRequest',
-    response: 'DeleteResultEnvelope',
+    response: 'OAuthRevokeResponse',
     errors: ['422'],
   });
   route('get', '/v1/cadences', {
@@ -3680,7 +4103,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Enroll a single contact into a multi-step sales cadence with consent and bounce protection',
     body: 'EnrollCadenceRequest',
     status: '201',
-    response: 'CadenceEnvelope',
+    response: 'CadenceRunItemResponse',
     errors: ['400', '403', '409', '422'],
   });
   route('post', '/v1/cadences/preview-batch', {
@@ -3709,7 +4132,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('post', '/v1/cadences/{id}/advance', {
     tags: ['Inbox & Sequences'],
     summary: 'Advance a due sequence cadence run to its next step under durable dispatch claim protection',
-    response: 'CadenceEnvelope',
+    response: 'CadenceAdvanceResponse',
     errors: ['403', '404', '409'],
   });
   route('post', '/v1/cadences/{id}/pause', {
@@ -3788,7 +4211,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Inbox & Sequences'],
     summary: 'Assign, snooze, close, reopen, tag, or reprioritize a shared inbox thread',
     body: 'InboxThreadStatePatchRequest',
-    response: 'InboxEnvelope',
+    response: 'InboxThreadStateResponse',
     errors: ['400', '403', '404', '422'],
   });
   route('get', '/v1/inbox/threads/{threadKey}/notes', {
@@ -3802,7 +4225,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Post a private internal team note with @mentions on an inbox thread',
     body: 'InboxThreadNoteCreateRequest',
     status: '201',
-    response: 'InboxEnvelope',
+    response: 'InboxThreadNoteCreateResponse',
     errors: ['422'],
   });
   route('post', '/v1/inbox/threads/{threadKey}/copilot-draft', {
@@ -3810,7 +4233,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Draft a context-grounded buyer reply using Inbox AI Copilot without leaking internal team notes',
     body: 'InboxCopilotDraftRequest',
     bodyRequired: false,
-    response: 'InboxEnvelope',
+    response: 'InboxCopilotDraftResponse',
   });
 
   // =========================================================================
@@ -3819,49 +4242,51 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/workspace/starter-packs', {
     tags: ['Workspace'],
     summary: 'List curated vertical workspace starter packs (B2B SaaS GTM, Digital Agency & Studio, B2B Wholesale)',
-    response: 'WorkspaceEnvelope',
+    response: 'StarterPacksListResponse',
   });
   route('post', '/v1/workspace/starter-packs/{packId}/apply', {
     tags: ['Workspace'],
     summary: 'Idempotently install a vertical starter pack (pipeline, ICP knowledge docs, SLA playbook, linked web form + booking scheduler)',
     status: '201',
-    response: 'WorkspaceEnvelope',
+    response: 'StarterPackApplyResponse',
   });
   route('get', '/v1/workspace/portal-branding', {
     tags: ['Workspace'],
     summary: 'Read workspace white-label portal branding (brand name, logo URL, accent color, support email, footer copy)',
-    response: 'WorkspaceEnvelope',
+    response: 'PortalBrandingResponse',
   });
   route('put', '/v1/workspace/portal-branding', {
     tags: ['Workspace'],
     summary: 'Update workspace white-label branding applied across Quote Rooms, Web Forms, and Booking Schedulers',
     body: 'PortalBrandingRequest',
-    response: 'WorkspaceEnvelope',
+    response: 'PortalBrandingResponse',
     errors: ['422'],
   });
   route('get', '/v1/workspace/gtm-scoring', {
     tags: ['Portals & Capture'],
     summary: 'Read workspace GTM ICP scoring rules and key buyer pages',
-    response: 'WorkspaceEnvelope',
+    response: 'GtmScoringPolicyResponse',
   });
   route('put', '/v1/workspace/gtm-scoring', {
     tags: ['Portals & Capture'],
     summary: 'Update workspace GTM ICP scoring policy (admin only)',
     body: 'GtmScoringPolicyRequest',
-    response: 'WorkspaceEnvelope',
+    response: 'GtmScoringPolicyResponse',
     errors: ['403', '422'],
   });
   route('get', '/v1/workspace/sync-readiness', {
     tags: ['Portals & Capture'],
     summary: 'Workspace live sync readiness summary',
-    response: 'WorkspaceEnvelope',
+    response: 'SyncReadinessResponse',
   });
   route('post', '/v1/abm/rooms', {
     tags: ['Portals & Capture'],
     summary: 'Generate a personalized 1:1 ABM Buyer Quote Room',
     body: 'CreateAbmRoomRequest',
-    status: '201',
-    response: 'PortalTokenEnvelope',
+    responses: {
+      ...jsonResponse('200', 'Reused existing 1:1 ABM Buyer Quote Room', 'AbmRoomResponse'),
+      ...jsonResponse('201', 'Created 1:1 ABM Buyer Quote Room', 'AbmRoomResponse'),
+    },
     errors: ['422'],
   });
   route('get', '/v1/portals/tokens', {
@@ -3875,7 +4300,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Mint a signed, expiring buyer portal URL (quote_room, lead_form, or booking_link)',
     body: 'CreatePortalTokenRequest',
     status: '201',
-    response: 'PortalTokenEnvelope',
+    response: 'PortalTokenCreateResponse',
     errors: ['422'],
   });
   route('delete', '/v1/portals/tokens/{id}', {
@@ -3888,7 +4313,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Public Portals'],
     auth: false,
     summary: 'Fetch public display configuration for a hosted or embedded website lead form',
-    response: 'PortalTokenEnvelope',
+    response: 'PublicFormConfigResponse',
     errors: ['401'],
   });
   route('post', '/v1/public/forms/{token}/submit', {
@@ -3897,7 +4322,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'CORS-enabled website form submission with UTM attribution, spam honeypot, optional Turnstile, and deterministic lead routing',
     body: 'PublicLeadFormSubmitRequest',
     status: '201',
-    response: 'GtmEnvelope',
+    response: 'PublicFormSubmitResponse',
     errors: ['401', '422'],
   });
   route('get', '/v1/public/tracker/{token}/archway.js', {
@@ -3912,14 +4337,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'CORS-enabled website and SaaS product intent event ingestion with real-time buying signal scoring and deduplicated /today outreach proposals',
     body: 'PublicTrackerIngestRequest',
     status: '202',
-    response: 'GtmEnvelope',
+    response: 'PublicTrackerEventsResponse',
     errors: ['401', '422'],
   });
   route('get', '/v1/public/estimator/{token}', {
     tags: ['Public Portals'],
     auth: false,
     summary: 'Read public white-label interactive pricing estimator configuration and package catalog',
-    response: 'PortalTokenEnvelope',
+    response: 'PublicEstimatorConfigResponse',
     errors: ['401'],
   });
   route('post', '/v1/public/estimator/{token}/submit', {
@@ -3928,14 +4353,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Submit interactive pricing selections to route lead, create draft Quote + Mutual Action Plan, and return an instant 1:1 Buyer Quote Room URL',
     body: 'PublicPricingEstimatorSubmitRequest',
     status: '201',
-    response: 'PortalTokenEnvelope',
+    response: 'PublicEstimatorSubmitResponse',
     errors: ['401', '422'],
   });
   route('get', '/v1/public/bookings/{token}', {
     tags: ['Public Portals'],
     auth: false,
     summary: 'Fetch public booking portal metadata for a signed booking link token',
-    response: 'BookingEnvelope',
+    response: 'PublicBookingPortalResponse',
     errors: ['401'],
   });
   route('post', '/v1/public/bookings/{token}', {
@@ -3944,7 +4369,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Book a meeting slot atomically under GiST overlap exclusion and pause active cadences',
     body: 'PublicBookingSubmitRequest',
     status: '201',
-    response: 'BookingEnvelope',
+    response: 'PublicBookingCreateResponse',
     errors: ['401', '409', '422', '503'],
   });
   route('get', '/v1/public/bookings/{token}/slots', {
@@ -4034,7 +4459,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Search'],
     summary: 'Compile a natural-language record filter question into a validated crm-kernel Filter AST',
     body: 'NlFilterRequest',
-    response: 'SearchEnvelope',
+    response: 'NlFilterResponse',
     errors: ['422'],
   });
   route('get', '/v1/search/embeddings/stats', {
@@ -4047,7 +4472,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Reindex org records, emails, transcripts, notes, and workspace files into dense semantic embeddings',
     body: 'ReindexEmbeddingsRequest',
     bodyRequired: false,
-    response: 'SearchEnvelope',
+    response: 'ReindexEmbeddingsResponse',
   });
   route('post', '/v1/search/semantic', {
     tags: ['Search'],
@@ -4226,7 +4651,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       required: ['payload'],
       properties: { payload: { type: 'string', description: 'URL-encoded Slack interactive JSON payload' } },
     },
-    response: 'OkEnvelope',
+    response: 'SlackInteractionResponse',
     errors: ['401', '403', '503'],
   });
   route('get', '/v1/connectors/mcp', {
@@ -4250,13 +4675,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('post', '/v1/connectors/mcp/{slug}/discover', {
     tags: ['Connectors'],
     summary: 'Discover remote tools from an SSRF-verified outbound MCP server',
-    response: 'ConnectorEnvelope',
+    response: 'McpConnectorDiscoverResponse',
   });
   route('post', '/v1/connectors/mcp/{slug}/invoke', {
     tags: ['Connectors'],
     summary: 'Invoke a tool on a registered outbound MCP connector under SSRF and Action Ledger guards',
     body: 'McpConnectorInvokeRequest',
-    response: 'ConnectorEnvelope',
+    response: 'McpConnectorInvokeResponse',
     errors: ['403', '422'],
   });
   route('get', '/v1/connectors/catalog', {
@@ -4279,7 +4704,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Trigger an immediate deal rotting sweep evaluating stage SLA thresholds',
     body: 'RottingSweepRequest',
     bodyRequired: false,
-    response: 'WorkerStatusEnvelope',
+    response: 'RottingSweepResponse',
   });
   route('get', '/v1/ops/delivery-health', {
     tags: ['System'],
@@ -4379,7 +4804,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Classify an inbound buyer email reply intent (opt-out, objection, meeting request, positive) and queue follow-up proposals',
     body: 'ClassifyReplyRequest',
     status: '201',
-    response: 'AgentProposalEnvelope',
+    response: 'ClassifyReplyResponse',
     errors: ['422'],
   });
   route('post', '/v1/agents/transcript', {
@@ -4387,7 +4812,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Ingest a call transcript directly for a record and extract institutional memories and follow-up proposals',
     body: 'TranscriptIngestRequest',
     status: '201',
-    response: 'AgentRunEnvelope',
+    response: 'TranscriptIngestResponse',
     errors: ['422'],
   });
   route('get', '/v1/agents/brief/{slug}/{id}', {
@@ -4399,7 +4824,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('post', '/v1/agents/magic-fields/{slug}/{id}', {
     tags: ['AI & Agents'],
     summary: 'Infer and propose AI-populated magic custom field values from record emails, notes, and transcripts',
-    response: 'AgentProposalEnvelope',
+    response: 'MagicFieldsResponse',
     errors: ['404'],
   });
   route('get', '/v1/agent-proposals', {
@@ -4508,7 +4933,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Run closed-loop Deal Desk Pricing Objection Autopilot respecting policy ceilings and /today approval gates',
     body: 'PricingObjectionAutopilotRequest',
     status: '201',
-    response: 'AgentProposalEnvelope',
+    response: 'AutopilotResultResponse',
     errors: ['422'],
   });
   route('post', '/v1/autopilot/stale-deal-rescue', {
@@ -4516,7 +4941,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Run Stale Deal Rescue Autopilot with zero-lag opt-out compliance enforcement',
     body: 'StaleDealRescueAutopilotRequest',
     status: '201',
-    response: 'AgentProposalEnvelope',
+    response: 'AutopilotResultResponse',
     errors: ['422'],
   });
   route('post', '/v1/webhooks/transcripts/{provider}', {
@@ -4528,14 +4953,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     ],
     body: 'TranscriptWebhookRequest',
     responses: {
-      ...jsonResponse('200', 'Dry-run normalized transcript preview (no deal_id provided)', 'AgentProposalEnvelope'),
-      ...jsonResponse('201', 'Transcript ingested and linked to deal', 'AgentProposalEnvelope'),
+      ...jsonResponse('200', 'Dry-run normalized transcript preview (no deal_id provided)', 'TranscriptWebhookDryRunResponse'),
+      ...jsonResponse('201', 'Transcript ingested and linked to deal', 'TranscriptWebhookIngestResponse'),
     },
   });
   route('get', '/v1/webhooks/transcripts/config', {
     tags: ['Autopilot & AI'],
     summary: 'List per-org direct public transcript webhook URLs and HMAC signing configuration across all 5 providers',
-    response: 'WebhookEnvelope',
+    response: 'TranscriptWebhookConfigResponse',
   });
   route('post', '/v1/public/webhooks/transcripts/{orgId}/{provider}', {
     tags: ['Autopilot & AI'],
@@ -4544,8 +4969,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     params: [{ name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['granola', 'fireflies', 'zoom', 'google_meet', 'recall_ai'] } }],
     body: 'TranscriptWebhookRequest',
     responses: {
-      ...jsonResponse('201', 'Transcript matched to open deal and ingested', 'AgentProposalEnvelope'),
-      ...jsonResponse('202', 'Transcript accepted and queued for deal-match review', 'AgentProposalEnvelope'),
+      ...jsonResponse('201', 'Transcript matched to open deal and ingested', 'PublicTranscriptMatchedResponse'),
+      ...jsonResponse('202', 'Transcript accepted and queued for deal-match review', 'PublicTranscriptUnmatchedResponse'),
     },
     errors: ['401'],
   });
@@ -4553,7 +4978,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['AI & Agents'],
     summary: 'Run the grounded Ask & Act Revenue Agent across live CRM data with verified citations and proposed actions',
     body: 'AskLegacyRequest',
-    response: 'AskEnvelope',
+    response: 'AskLegacyResponse',
     errors: ['422'],
   });
   route('post', '/v1/agent/ask/execute', {
@@ -4659,45 +5084,45 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('status', { type: 'string', enum: ['pending', 'accepted', 'dismissed', 'all'], default: 'pending' }),
       qParam('limit', { type: 'integer', minimum: 1, maximum: 200, default: 40 }),
     ],
-    response: 'CaptureEnvelope',
+    response: 'CaptureSuggestionsListResponse',
   });
   route('post', '/v1/capture/scan', {
     tags: ['AI & Agents'],
     summary: 'Scan recent synced activity for uncaptured external contacts and companies',
     body: 'CaptureScanRequest',
     bodyRequired: false,
-    response: 'CaptureEnvelope',
+    response: 'CaptureScanResponse',
   });
   route('post', '/v1/capture/suggestions/accept-batch', {
     tags: ['AI & Agents'],
     summary: 'Accept multiple high-confidence auto-capture suggestions atomically',
     body: 'CaptureAcceptBatchRequest',
     bodyRequired: false,
-    response: 'CaptureEnvelope',
+    response: 'CaptureAcceptBatchResponse',
   });
   route('post', '/v1/capture/suggestions/{id}/accept', {
     tags: ['AI & Agents'],
     summary: 'Accept an auto-capture suggestion, creating or enriching company and contact records atomically',
-    response: 'CaptureEnvelope',
+    response: 'CaptureAcceptResponse',
     errors: ['404'],
   });
   route('post', '/v1/capture/suggestions/{id}/dismiss', {
     tags: ['AI & Agents'],
     summary: 'Dismiss an auto-capture suggestion permanently so future scans do not resurrect it',
-    response: 'CaptureEnvelope',
+    response: 'CaptureSuggestionItemResponse',
     errors: ['404'],
   });
   route('get', '/v1/capture/policy', {
     tags: ['AI & Agents'],
     summary: 'Read mailbox auto-capture mode and plain-English exclusion categories',
     params: [qParam('mailbox_key')],
-    response: 'CaptureEnvelope',
+    response: 'CapturePolicyResponse',
   });
   route('put', '/v1/capture/policy', {
     tags: ['AI & Agents'],
     summary: 'Update mailbox auto-capture mode and exclusion categories',
     body: 'CapturePolicyPutRequest',
-    response: 'CaptureEnvelope',
+    response: 'CapturePolicyResponse',
   });
   route('get', '/v1/capture/exclusions', {
     tags: ['AI & Agents'],
@@ -4708,7 +5133,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('post', '/v1/capture/exclusions/{id}/restore', {
     tags: ['AI & Agents'],
     summary: 'Restore a quarantined activity back into the CRM',
-    response: 'CaptureEnvelope',
+    response: 'CaptureExclusionRestoreResponse',
   });
   route('get', '/v1/agent/memory', {
     tags: ['AI & Agents'],
@@ -4744,7 +5169,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'MeetingPrepCreateRequest',
     bodyRequired: false,
     status: '201',
-    response: 'MeetingPrepEnvelope',
+    response: 'MeetingPrepCreateResponse',
   });
   route('patch', '/v1/meetings/prep/{id}/correction', {
     tags: ['AI & Agents'],
@@ -4761,12 +5186,12 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Knowledge & Skills'],
     summary: 'List or search Knowledge and Skills virtual filesystem (Dual-Mode archway-kb bridge or standalone)',
     params: [qParam('root'), qParam('scope'), qParam('q')],
-    response: 'FilesystemEnvelope',
+    response: 'FilesystemListResponse',
   });
   route('get', '/v1/filesystem/{path}', {
     tags: ['Knowledge & Skills'],
     summary: 'Read a Knowledge or Skills Markdown file by virtual path',
-    response: 'FilesystemEnvelope',
+    response: 'FilesystemReadResponse',
     errors: ['404'],
   });
   route('put', '/v1/filesystem/{path}', {
@@ -4793,7 +5218,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Submit a governed kb_propose_update draft to archway-kb (or standalone fallback) with Action Ledger decline codes',
     body: 'KbProposeRequest',
     status: '201',
-    response: 'FilesystemEnvelope',
+    response: 'KbProposeResponse',
     errors: ['422'],
   });
   route('get', '/v1/views', {
@@ -4849,7 +5274,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Mark specific notification IDs or all unread notifications as read',
     body: 'NotificationsReadRequest',
     bodyRequired: false,
-    response: 'NotificationEnvelope',
+    response: 'NotificationsReadResponse',
   });
   route('get', '/v1/playbooks', {
     tags: ['Playbooks'],
@@ -4954,7 +5379,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/governance/bootstrap', {
     tags: ['Governance & RBAC'],
     summary: 'Fetch principals, webhooks, deliveries, playbooks, leases, runs, integrations, worker health, policies, connectors, deleted items, transcript config, and eval runs in one request',
-    response: 'WorkspaceEnvelope',
+    response: 'GovernanceBootstrapResponse',
   });
   route('get', '/v1/inbox/bootstrap', {
     tags: ['Inbox & Sequences'],
@@ -4973,7 +5398,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('quarter'),
       qParam('currency'),
     ],
-    response: 'AnalyticsEnvelope',
+    response: 'ReportsBootstrapResponse',
   });
 
   // =========================================================================
@@ -4982,35 +5407,37 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   route('get', '/v1/gtm/config/export', {
     tags: ['GTM Router'],
     summary: 'Export the full workspace GTM engine (branding, ICP scoring, pipelines, sequences, playbooks, knowledge) as a versioned GitOps JSON bundle with SHA-256 hash',
-    response: 'GtmEnvelope',
+    response: 'GtmConfigExportResponse',
   });
   route('post', '/v1/gtm/config/diff', {
     tags: ['GTM Router'],
     summary: 'Dry-run diff a proposed archway.gtm.bundle.v1 JSON payload against the live workspace before applying',
     body: 'GtmConfigBundleRequest',
-    response: 'GtmEnvelope',
+    response: 'GtmConfigDiffResponse',
     errors: ['422'],
   });
   route('post', '/v1/gtm/config/apply', {
     tags: ['GTM Router'],
     summary: 'Idempotently apply a versioned archway.gtm.bundle.v1 JSON bundle (branding, scoring, pipelines, sequences, playbooks, knowledge)',
     body: 'GtmConfigBundleRequest',
-    response: 'GtmEnvelope',
+    response: 'GtmConfigApplyResponse',
     errors: ['422'],
   });
   route('post', '/v1/deals/{id}/outcome', {
     tags: ['GTM Router'],
     summary: 'Record feedback for the current closed deal outcome',
     body: 'DealOutcomeReturnStrokeRequest',
-    response: 'GtmEnvelope',
+    response: 'DealOutcomeResponse',
     errors: ['409', '422'],
   });
   route('post', '/v1/gtm/capture', {
     tags: ['GTM Router'],
     summary: 'Capture lead into GTM router with immutable origin bucket',
     body: 'GtmCaptureRequest',
-    status: '201',
-    response: 'GtmEnvelope',
+    responses: {
+      ...jsonResponse('200', 'Deduplicated lead capture replay', 'GtmCaptureResponse'),
+      ...jsonResponse('201', 'Captured and routed lead', 'GtmCaptureResponse'),
+    },
     errors: ['422'],
   });
   route('get', '/v1/analytics/origin-buckets', {
@@ -5028,7 +5455,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Queue closed-lost revival drafts to Today',
     body: 'QueueProposalsRequest',
     bodyRequired: false,
-    response: 'AgentProposalEnvelope',
+    response: 'QueuedProposalsBatchResponse',
   });
   route('get', '/v1/records/{slug}/{id}/gtm-journey', {
     tags: ['GTM Router'],
@@ -5039,7 +5466,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['GTM Router'],
     summary: 'Promote record motion lane',
     body: 'PromoteLaneRequest',
-    response: 'GtmEnvelope',
+    response: 'PromoteLaneResponse',
     errors: ['422'],
   });
   route('post', '/v1/gtm/dream', {
@@ -5047,7 +5474,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Synthesize or apply GTM Knowledge Dreaming diff',
     body: 'GtmDreamRequest',
     bodyRequired: false,
-    response: 'GtmEnvelope',
+    response: 'GtmDreamResponse',
   });
   route('get', '/v1/analytics/threading-gaps', {
     tags: ['Analytics'],
@@ -5068,14 +5495,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     body: 'GtmSimulateJourneyRequest',
     bodyRequired: false,
     status: '201',
-    response: 'GtmEnvelope',
+    response: 'GtmSimulateJourneyResponse',
   });
   route('post', '/v1/gtm/command-sweep', {
     tags: ['GTM Router'],
     summary: 'Run daily GTM command sweep',
     body: 'GtmCommandSweepRequest',
     bodyRequired: false,
-    response: 'GtmEnvelope',
+    response: 'GtmCommandSweepResponse',
   });
   route('post', '/v1/clipper/upsert', {
     tags: ['Extension'],
@@ -5198,7 +5625,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     summary: 'Mint SCIM token',
     body: 'ScimTokenCreateRequest',
     status: '201',
-    response: 'AdminEnvelope',
+    response: 'ScimTokenCreateResponse',
     errors: ['422'],
   });
   route('delete', '/v1/admin/scim/tokens/{id}', {
@@ -5273,10 +5700,6 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
         },
       },
       responses: {
-        Ok: {
-          description: 'OK',
-          content: { 'application/json': { schema: schemaRef('OkEnvelope') } },
-        },
         Error: {
           description: 'Error',
           content: { 'application/json': { schema: schemaRef('ErrorEnvelope') } },

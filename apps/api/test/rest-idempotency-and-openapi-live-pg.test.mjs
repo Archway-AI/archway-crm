@@ -203,24 +203,33 @@ describe('OpenAPI 3.1 route coverage, typed $ref schemas, and gzipped byte budge
       `expected gzipped OpenAPI < 65,000 bytes, got ${gzipBytes} bytes`,
     );
 
+    assert.equal(spec.components?.schemas?.OkEnvelope, undefined, 'OkEnvelope must be pruned once all /v1 JSON 2xx responses are strict');
+
     const requiredSchemas = [
-      'OkEnvelope',
       'ErrorEnvelope',
       'RecordEnvelope',
       'ListEnvelope',
       'MigrationResult',
-      'WarrantEnvelope',
+      'WarrantsListResponse',
+      'WarrantDetailResponse',
+      'WarrantApproveResponse',
+      'WarrantRejectResponse',
       'ApolloSearchResult',
       'ApolloEnrichResult',
       'QuoteEnvelope',
-      'BookingEnvelope',
+      'PublicBookingPortalResponse',
+      'PublicBookingCreateResponse',
       'AuthEnvelope',
-      'PipelineEnvelope',
+      'PipelineStagesReplaceResponse',
       'PipelineBoardEnvelope',
-      'MailboxEnvelope',
-      'CadenceEnvelope',
+      'MailboxItemResponse',
+      'MailboxSyncResponse',
+      'MailboxSendResponse',
+      'CadenceRunItemResponse',
+      'CadenceAdvanceResponse',
       'TaskEnvelope',
-      'SlackEnvelope',
+      'SlackConfigResponse',
+      'SlackInteractionResponse',
     ];
     for (const schemaName of requiredSchemas) {
       assert.ok(
@@ -406,17 +415,17 @@ describe('OpenAPI 3.1 route coverage, typed $ref schemas, and gzipped byte budge
       ['POST', '/v1/import/migrate', '201', '#/components/schemas/MigrationResult'],
       ['POST', '/v1/enrichment/apollo/search', '200', '#/components/schemas/ApolloSearchResult'],
       ['POST', '/v1/enrichment/apollo/enrich', '200', '#/components/schemas/ApolloEnrichResult'],
-      ['GET', '/v1/warrants/pending', '200', '#/components/schemas/WarrantEnvelope'],
-      ['GET', '/v1/warrants/{actionId}', '200', '#/components/schemas/WarrantEnvelope'],
-      ['POST', '/v1/warrants/{actionId}/approve', '200', '#/components/schemas/WarrantEnvelope'],
-      ['POST', '/v1/warrants/{actionId}/reject', '200', '#/components/schemas/WarrantEnvelope'],
+      ['GET', '/v1/warrants/pending', '200', '#/components/schemas/WarrantsListResponse'],
+      ['GET', '/v1/warrants/{actionId}', '200', '#/components/schemas/WarrantDetailResponse'],
+      ['POST', '/v1/warrants/{actionId}/approve', '200', '#/components/schemas/WarrantApproveResponse'],
+      ['POST', '/v1/warrants/{actionId}/reject', '200', '#/components/schemas/WarrantRejectResponse'],
       ['POST', '/v1/quotes/{quoteId}/issue', '200', '#/components/schemas/QuoteEnvelope'],
       ['POST', '/v1/quotes/{quoteId}/decide', '200', '#/components/schemas/QuoteEnvelope'],
       ['POST', '/v1/deals/{dealId}/quotes', '201', '#/components/schemas/QuoteEnvelope'],
       ['GET', '/v1/public/quotes/{token}', '200', '#/components/schemas/QuoteEnvelope'],
       ['POST', '/v1/public/quotes/{token}/accept', '200', '#/components/schemas/QuoteEnvelope'],
-      ['GET', '/v1/public/bookings/{token}', '200', '#/components/schemas/BookingEnvelope'],
-      ['POST', '/v1/public/bookings/{token}', '201', '#/components/schemas/BookingEnvelope'],
+      ['GET', '/v1/public/bookings/{token}', '200', '#/components/schemas/PublicBookingPortalResponse'],
+      ['POST', '/v1/public/bookings/{token}', '201', '#/components/schemas/PublicBookingCreateResponse'],
       ['POST', '/v1/objects/{slug}/records', '201', '#/components/schemas/RecordEnvelope'],
       ['POST', '/v1/objects/{slug}/query', '200', '#/components/schemas/ListEnvelope'],
       ['PUT', '/v1/objects/{slug}/upsert/{uniqueField}/{value}', '200', '#/components/schemas/RecordEnvelope'],
@@ -426,11 +435,11 @@ describe('OpenAPI 3.1 route coverage, typed $ref schemas, and gzipped byte budge
       ['POST', '/v1/auth/standalone/setup', '201', '#/components/schemas/AuthEnvelope'],
       ['POST', '/v1/auth/standalone/login', '200', '#/components/schemas/AuthEnvelope'],
       ['GET', '/v1/auth/me', '200', '#/components/schemas/AuthEnvelope'],
-      ['POST', '/v1/mailboxes', '201', '#/components/schemas/MailboxEnvelope'],
-      ['POST', '/v1/mailboxes/{id}/sync', '200', '#/components/schemas/MailboxEnvelope'],
-      ['POST', '/v1/mailboxes/{id}/send', '200', '#/components/schemas/MailboxEnvelope'],
-      ['POST', '/v1/cadences/enroll', '201', '#/components/schemas/CadenceEnvelope'],
-      ['POST', '/v1/cadences/{id}/advance', '200', '#/components/schemas/CadenceEnvelope'],
+      ['POST', '/v1/mailboxes', '201', '#/components/schemas/MailboxItemResponse'],
+      ['POST', '/v1/mailboxes/{id}/sync', '200', '#/components/schemas/MailboxSyncResponse'],
+      ['POST', '/v1/mailboxes/{id}/send', '200', '#/components/schemas/MailboxSendResponse'],
+      ['POST', '/v1/cadences/enroll', '201', '#/components/schemas/CadenceRunItemResponse'],
+      ['POST', '/v1/cadences/{id}/advance', '200', '#/components/schemas/CadenceAdvanceResponse'],
       ['POST', '/v1/tasks', '201', '#/components/schemas/TaskEnvelope'],
       ['POST', '/v1/bulk/csv/chunked', '201', '#/components/schemas/BulkJobEnvelope'],
     ];
@@ -456,8 +465,8 @@ describe('OpenAPI 3.1 route coverage, typed $ref schemas, and gzipped byte budge
     assert.deepEqual(schemas.AskExecuteRequest.properties.mode.enum, ['execute', 'queue_autopilot']);
     assert.equal(schemas.AskExecuteRequest.properties.deal_id, undefined);
 
-    // 2. CadenceEnvelope & CadenceBatchRequest template_revision
-    assert.equal(schemas.CadenceEnvelope.properties.template_revision.type, 'string');
+    // 2. CadenceBatchPreviewResponse & CadenceBatchRequest template_revision
+    assert.equal(schemas.CadenceBatchPreviewResponse.properties.template_revision.type, 'string');
     assert.equal(schemas.CadenceBatchRequest.properties.template_revision.type, 'string');
     assert.equal(schemas.CadenceBatchRequest.properties.max_batch_size.type, 'integer');
 
@@ -576,13 +585,13 @@ describe('OpenAPI 3.1 route coverage, typed $ref schemas, and gzipped byte budge
     assert.equal(schemas.DealMilestoneUpsertRequest.properties.position.type, 'integer');
     assert.deepEqual(Object.keys(schemas.DealMilestonePatchRequest.properties), ['status']);
 
-    // 17. PUT /v1/governance/policies (GovernancePoliciesPutRequest & WorkspaceEnvelope)
+    // 17. PUT /v1/governance/policies (GovernancePoliciesPutRequest & GovernancePoliciesResponse)
     assert.equal(schemas.GovernancePoliciesPutRequest.properties.policies.type, 'array');
     assert.deepEqual(
       Object.keys(schemas.GovernancePoliciesPutRequest.properties.policies.items.properties).sort(),
       ['channel', 'domain', 'level'],
     );
-    assert.equal(schemas.WorkspaceEnvelope.properties.policies.type, 'array');
+    assert.equal(schemas.GovernancePoliciesResponse.properties.policies.type, 'array');
 
     // 18. Minor gaps + status codes + full-sweep checks
     assert.deepEqual(schemas.EmailTrackingEventCreateRequest.properties.event_type.enum, [
@@ -613,7 +622,8 @@ describe('OpenAPI 3.1 route coverage, typed $ref schemas, and gzipped byte budge
     assert.ok(spec.paths['/v1/autopilot/stale-deal-rescue'].post.responses['201']);
     assert.equal(spec.paths['/v1/autopilot/stale-deal-rescue'].post.responses['200'], undefined);
     assert.deepEqual(schemas.ConfigPackEnvelopeRequest.properties.expectedRevision.type, ['string', 'null']);
-    assert.deepEqual(schemas.ConfigEnvelope.properties.revision.type, ['string', 'null']);
+    assert.deepEqual(schemas.ConfigApplyResponse.properties.revision.type, ['string', 'null']);
+    assert.deepEqual(schemas.ConfigExportResponse.properties.revision.type, ['string', 'null']);
     assert.equal(schemas.ExecutiveDigestRequest.properties.dispatch_slack, undefined);
     assert.equal(schemas.EvidenceDropRequest.properties.custom_fields, undefined);
     assert.ok(spec.paths['/v1/gtm/simulate-journey'].post.responses['201']);

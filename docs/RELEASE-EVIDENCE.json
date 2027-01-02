@@ -34,16 +34,16 @@
     "paths": 314,
     "operations": 377,
     "v1_operations": 371,
-    "schemas": 409,
+    "schemas": 457,
     "v1_json_2xx_operations": 355,
-    "strict_multi_key_2xx_operations": 255,
-    "mcp_rpc_2xx_operations": 1,
-    "ok_only_2xx_operations": 99,
-    "ok_envelope_2xx_operations": 3,
-    "hosted_raw_bytes": 398082,
-    "hosted_gzip_bytes": 46069,
-    "local_raw_bytes": 398010,
-    "local_gzip_bytes": 46044
+    "strict_multi_key_2xx_operations": 355,
+    "mcp_rpc_2xx_operations": 0,
+    "ok_only_2xx_operations": 0,
+    "ok_envelope_2xx_operations": 0,
+    "hosted_raw_bytes": 423206,
+    "hosted_gzip_bytes": 50021,
+    "local_raw_bytes": 423134,
+    "local_gzip_bytes": 49996
   },
   "mcp": {
     "total_tools": 94,
@@ -63,7 +63,7 @@
     "app.ts": 14201,
     "repository.ts": 9316,
     "route.ts": 4407,
-    "phase4.ts": 4562
+    "phase4.ts": 126
   },
   "docker_verification": {
     "receipt_kind": "commit_pinned_execution_receipt",
