@@ -1021,5 +1021,346 @@ describe(
         '#/components/schemas/MigrationV2OrphanedAssociation',
       );
     });
+
+    it('Fix-round regressions: quote Resend 5xx -> 4xx never clears attempt_state before SES/>24h retry, booking_created records prior uncertain provider=ses, /v1/today populates full onboardingCounts, and form CORS allows Idempotency-Key', async () => {
+      const orgId = makeOrgId('fixrnd');
+      const actor = makeActor(orgId);
+      const repo = new CrmRepository(appPool);
+      const phase2 = new CrmPhase2Repository(appPool);
+      const v20 = new CrmV20Repository(appPool);
+      const outbox = new CrmBuyerEffectOutboxRepository(appPool);
+      const events = new FixtureEvents();
+      const mailFrom = 'deals@archway-w16b.example';
+
+      // 1. Blocker 2: Quote Resend 5xx (ambiguous) -> Resend 4xx (definite) -> SES switch AND >24h retry MUST fail closed (0 duplicate sends)!
+      const deal = await repo.createRecord(actor, 'deal', { title: 'Ambiguous Then 4xx Deal', amount_cents: 400_000 });
+      const createQ = async (title) =>
+        (
+          await repo.createQuote(actor, String(deal.id), {
+            title,
+            currency: 'USD',
+            recipient_email: 'cfo@w16b.example',
+            line_items: [{ name: 'Pro Plan', quantity: 1, unit_price_cents: 400_000, billing_interval: 'annual' }],
+          })
+        ).quote;
+
+      const t0 = new Date('2026-12-20T00:00:00.000Z');
+      const t1 = new Date('2026-12-20T01:00:00.000Z');
+      const t25h = new Date(t0.getTime() + 25 * 3600_000);
+
+      // Subcase A: Resend 502 -> Resend 422 -> switch to SES -> MUST reject with QUOTE_DELIVERY_UNCERTAIN
+      const qSwitch = await createQ('Resend 502 -> 422 -> SES');
+      const opKeySwitch = `quote_5xx_4xx_ses_${qSwitch.id}`;
+      const digestSwitch = 'b'.repeat(64);
+      await repo.reserveQuoteIssueDispatch(actor, String(qSwitch.id), {
+        provider: 'resend',
+        fromAddress: mailFrom,
+        operationKey: opKeySwitch,
+        requestDigest: digestSwitch,
+        supportsProviderIdempotency: true,
+        recipientEmail: 'cfo@w16b.example',
+        attemptedAt: t0.toISOString(),
+        now: t0,
+      });
+      await repo.recordQuoteDeliveryAttempt(actor, String(qSwitch.id), {
+        attempted_at: t0.toISOString(),
+        provider: 'resend',
+        message_id: null,
+        delivery_status: 'failed',
+        recipient_email: 'cfo@w16b.example',
+        buyer_room_url: null,
+        pdf_url: null,
+        error: 'Resend API error 502',
+        ledger_action_id: null,
+        ledger_receipt_id: null,
+        operation_key: opKeySwitch,
+        request_digest: digestSwitch,
+        supports_provider_idempotency: true,
+        attempt_state: 'dispatched_unresolved',
+      });
+      // Attempt 2 within 24h on Resend succeeds at reserve, then fails with definite 422
+      await repo.reserveQuoteIssueDispatch(actor, String(qSwitch.id), {
+        provider: 'resend',
+        fromAddress: mailFrom,
+        operationKey: opKeySwitch,
+        requestDigest: digestSwitch,
+        supportsProviderIdempotency: true,
+        recipientEmail: 'cfo@w16b.example',
+        attemptedAt: t1.toISOString(),
+        now: t1,
+      });
+      await repo.recordQuoteDeliveryAttempt(actor, String(qSwitch.id), {
+        attempted_at: t1.toISOString(),
+        provider: 'resend',
+        message_id: null,
+        delivery_status: 'failed',
+        recipient_email: 'cfo@w16b.example',
+        buyer_room_url: null,
+        pdf_url: null,
+        error: 'Resend API error 422: Invalid recipient',
+        ledger_action_id: null,
+        ledger_receipt_id: null,
+        operation_key: opKeySwitch,
+        request_digest: digestSwitch,
+        supports_provider_idempotency: true,
+        attempt_state: 'cleared_definite_pre_send_failure',
+      });
+      const qSwitchMid = await withOrgReadQuery(
+        appPool,
+        orgId,
+        `SELECT delivery_attempts_json FROM public.crm_quotes WHERE id = $1`,
+        [qSwitch.id],
+      );
+      const latestSwitchAttempt = qSwitchMid.rows[0].delivery_attempts_json.at(-1);
+      assert.equal(latestSwitchAttempt.attempt_state, 'dispatched_unresolved');
+      assert.equal(latestSwitchAttempt.had_ambiguous_failure, true);
+      // Attempt 3 switches to SES -> MUST fail closed with QUOTE_DELIVERY_UNCERTAIN
+      await assert.rejects(
+        () =>
+          repo.reserveQuoteIssueDispatch(actor, String(qSwitch.id), {
+            provider: 'ses',
+            fromAddress: mailFrom,
+            operationKey: opKeySwitch,
+            requestDigest: digestSwitch,
+            supportsProviderIdempotency: false,
+            recipientEmail: 'cfo@w16b.example',
+            attemptedAt: t1.toISOString(),
+            now: t1,
+          }),
+        (err) => err?.code === 'QUOTE_DELIVERY_UNCERTAIN',
+      );
+
+      // Subcase B: Resend 502 -> Resend 422 -> Resend retry after >24h -> MUST reject with QUOTE_DELIVERY_UNCERTAIN
+      const qTtl = await createQ('Resend 502 -> 422 -> >24h');
+      const opKeyTtl = `quote_5xx_4xx_ttl_${qTtl.id}`;
+      const digestTtl = 'c'.repeat(64);
+      await repo.reserveQuoteIssueDispatch(actor, String(qTtl.id), {
+        provider: 'resend',
+        fromAddress: mailFrom,
+        operationKey: opKeyTtl,
+        requestDigest: digestTtl,
+        supportsProviderIdempotency: true,
+        recipientEmail: 'cfo@w16b.example',
+        attemptedAt: t0.toISOString(),
+        now: t0,
+      });
+      await repo.recordQuoteDeliveryAttempt(actor, String(qTtl.id), {
+        attempted_at: t0.toISOString(),
+        provider: 'resend',
+        message_id: null,
+        delivery_status: 'failed',
+        recipient_email: 'cfo@w16b.example',
+        buyer_room_url: null,
+        pdf_url: null,
+        error: 'Resend API error 502',
+        ledger_action_id: null,
+        ledger_receipt_id: null,
+        operation_key: opKeyTtl,
+        request_digest: digestTtl,
+        supports_provider_idempotency: true,
+        attempt_state: 'dispatched_unresolved',
+      });
+      await repo.reserveQuoteIssueDispatch(actor, String(qTtl.id), {
+        provider: 'resend',
+        fromAddress: mailFrom,
+        operationKey: opKeyTtl,
+        requestDigest: digestTtl,
+        supportsProviderIdempotency: true,
+        recipientEmail: 'cfo@w16b.example',
+        attemptedAt: t1.toISOString(),
+        now: t1,
+      });
+      await repo.recordQuoteDeliveryAttempt(actor, String(qTtl.id), {
+        attempted_at: t1.toISOString(),
+        provider: 'resend',
+        message_id: null,
+        delivery_status: 'failed',
+        recipient_email: 'cfo@w16b.example',
+        buyer_room_url: null,
+        pdf_url: null,
+        error: 'Resend API error 422: Validation error',
+        ledger_action_id: null,
+        ledger_receipt_id: null,
+        operation_key: opKeyTtl,
+        request_digest: digestTtl,
+        supports_provider_idempotency: true,
+        attempt_state: 'cleared_definite_pre_send_failure',
+      });
+      await assert.rejects(
+        () =>
+          repo.reserveQuoteIssueDispatch(actor, String(qTtl.id), {
+            provider: 'resend',
+            fromAddress: mailFrom,
+            operationKey: opKeyTtl,
+            requestDigest: digestTtl,
+            supportsProviderIdempotency: true,
+            recipientEmail: 'cfo@w16b.example',
+            attemptedAt: t25h.toISOString(),
+            now: t25h,
+          }),
+        (err) => err?.code === 'QUOTE_DELIVERY_UNCERTAIN',
+      );
+
+      // 2. Blocker 1 end-to-end: Governed POST /v1/quotes/:id/issue Resend 503 -> retry reuses exact Resend idempotencyKey and succeeds!
+      const seenKeys = [];
+      let failOnce503 = true;
+      const flakyResendIssue = {
+        provider: 'resend',
+        supportsProviderIdempotency: true,
+        async send(msg) {
+          seenKeys.push(msg.idempotencyKey);
+          if (failOnce503) {
+            failOnce503 = false;
+            throw new MailTransportError('resend', 503, false, 'Resend API error 503: Service Unavailable');
+          }
+          return { provider: 'resend', messageId: 're_retry_ok_1', replyTo: msg.replyTo ?? null };
+        },
+      };
+      const issueApp = createCrmApp({
+        repo,
+        events,
+        mail: flakyResendIssue,
+        mailFrom,
+        portalSigningSecret: portalSecret,
+        auth: { standaloneToken: token, defaultOrgId: orgId },
+      }).app;
+      const qGov = await createQ('Governed Resend 503 Retry');
+      const govIdem = `idem_gov_503_${randomUUID()}`;
+      const govAttempt1 = await issueApp.fetch(
+        new Request(`http://local/v1/quotes/${qGov.id}/issue`, {
+          method: 'POST',
+          headers: authHeaders(orgId, { 'idempotency-key': govIdem }),
+          body: JSON.stringify({ recipient_email: 'cfo@w16b.example' }),
+        }),
+      );
+      assert.equal(govAttempt1.status, 500);
+      const govAttempt2 = await issueApp.fetch(
+        new Request(`http://local/v1/quotes/${qGov.id}/issue`, {
+          method: 'POST',
+          headers: authHeaders(orgId, { 'idempotency-key': govIdem }),
+          body: JSON.stringify({ recipient_email: 'cfo@w16b.example' }),
+        }),
+      );
+      assert.equal(govAttempt2.status, 200, JSON.stringify(await govAttempt2.clone().json()));
+      assert.equal(seenKeys.length, 2);
+      assert.equal(
+        seenKeys[1],
+        seenKeys[0],
+        'Governed Resend retry MUST send the exact same Resend Idempotency-Key so provider deduplicates',
+      );
+
+      // 3. Blocker 3: booking_created SES -> Resend/Sandbox switch records delivery_uncertain_provider === 'ses' with 0 sends!
+      const makeBookingPayload = (bookingId) => ({
+        booking_id: bookingId,
+        portal_id: randomUUID(),
+        host_owner_id: 'founder-w16b',
+        guest_name: 'Riley Guest',
+        guest_email: 'riley@guest-w16b.example',
+        company_name: 'GuestCorp',
+        notes: 'Discovery call',
+        slot_start_at: '2026-12-22T15:00:00.000Z',
+        slot_end_at: '2026-12-22T15:30:00.000Z',
+        duration_minutes: 30,
+        timezone: 'UTC',
+        person_id: null,
+      });
+      const bookingEffectResend = `booking_created:${randomUUID()}`;
+      await withOrgWriteQuery(
+        appPool,
+        orgId,
+        `INSERT INTO public.crm_buyer_effect_outbox
+          (org_id, effect_key, kind, payload_json, step_receipts_json, status, attempts, lease_id, next_attempt_at)
+         VALUES ($1, $2, 'booking_created', $3::jsonb, $4::jsonb, 'retrying', 1, NULL, now() - interval '1 minute')`,
+        [
+          orgId,
+          bookingEffectResend,
+          JSON.stringify(makeBookingPayload(randomUUID())),
+          JSON.stringify({
+            calendar_created: { completed_at: '2026-12-20T00:00:00.000Z', skipped: true, calendar_event: null },
+            mail_attempt_started: {
+              completed_at: '2026-12-20T00:00:00.000Z',
+              started_at: '2026-12-20T00:00:00.000Z',
+              provider: 'ses',
+              from_address: mailFrom,
+              supports_provider_idempotency: false,
+              state: 'dispatched_unresolved',
+            },
+          }),
+        ],
+      );
+      let bookingResendCalls = 0;
+      const bookingResendDispatcher = createBuyerEffectDispatcher({
+        outbox,
+        phase2,
+        oauthBroker: { createExternalCalendarEvent: async () => null },
+        mailTransport: {
+          provider: 'resend',
+          supportsProviderIdempotency: true,
+          async send(msg) {
+            bookingResendCalls += 1;
+            return { provider: 'resend', messageId: `re_bk_${bookingResendCalls}`, replyTo: msg.replyTo ?? null };
+          },
+        },
+        mailFrom,
+        events,
+        notifyOwner: (a, input) => v20.createNotification(a, input),
+      });
+      const bkDrain = await bookingResendDispatcher.drainBuyerEffectOutbox(orgId, { forceDue: true });
+      assert.equal(bkDrain.deadLettered, 1);
+      assert.equal(bookingResendCalls, 0);
+      const bkRow = await outbox.getByKey(orgId, bookingEffectResend);
+      assert.equal(bkRow.status, 'dead_letter');
+      assert.equal(bkRow.payload_json.delivery_uncertain, true);
+      assert.equal(
+        bkRow.payload_json.delivery_uncertain_provider,
+        'ses',
+        'booking_created provider-switch dead-letter must report the prior uncertain provider (ses)',
+      );
+
+      // 4. Blocker 4: GET /v1/today populates persisted companyCount, personCount, dealCount, taskCount, proposalCount
+      const liveCompany = await repo.createRecord(actor, 'company', { name: 'Live Onboarding Co', domain_norm: 'live-onb.example' });
+      const archivedCompany = await repo.createRecord(actor, 'company', { name: 'Archived Onboarding Co', domain_norm: 'arch-onb.example' });
+      await repo.archiveRecord(actor, 'company', String(archivedCompany.id));
+      await repo.createRecord(actor, 'person', {
+        first_name: 'Nora',
+        last_name: 'Buyer',
+        primary_email_norm: 'nora@live-onb.example',
+        company_id: String(liveCompany.id),
+      });
+      await repo.createTask(actor, {
+        title: 'Follow up with Nora',
+        object_slug: 'company',
+        record_id: String(liveCompany.id),
+      });
+      const todayRes = await issueApp.fetch(
+        new Request('http://local/v1/today', { method: 'GET', headers: authHeaders(orgId) }),
+      );
+      assert.equal(todayRes.status, 200);
+      const todayJson = await todayRes.json();
+      assert.equal(todayJson.onboardingCounts.companyCount, 1);
+      assert.equal(todayJson.onboardingCounts.personCount, 1);
+      assert.ok(todayJson.onboardingCounts.dealCount >= 1);
+      assert.ok(todayJson.onboardingCounts.taskCount >= 1);
+      assert.equal(typeof todayJson.onboardingCounts.proposalCount, 'number');
+
+      // 5. Polish 1: Public form CORS preflight includes Idempotency-Key in Access-Control-Allow-Headers
+      const formTokenRes = await issueApp.fetch(
+        new Request('http://local/v1/portals/tokens', {
+          method: 'POST',
+          headers: authHeaders(orgId),
+          body: JSON.stringify({ kind: 'lead_form', slug: 'cors_idem_form', config: { title: 'CORS Test' } }),
+        }),
+      );
+      assert.equal(formTokenRes.status, 201);
+      const { token: corsFormToken } = await formTokenRes.json();
+      const optRes = await issueApp.fetch(
+        new Request(`http://local/v1/public/forms/${encodeURIComponent(corsFormToken)}/submit`, {
+          method: 'OPTIONS',
+          headers: { origin: 'https://buyer-site.example' },
+        }),
+      );
+      const allowHeaders = optRes.headers.get('access-control-allow-headers') ?? '';
+      assert.match(allowHeaders, /\bIdempotency-Key\b/i, `Expected Idempotency-Key in CORS allow-headers: ${allowHeaders}`);
+    });
   },
 );

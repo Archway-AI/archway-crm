@@ -48,10 +48,10 @@
     "openapi_all_unconstrained_response_operations": 0,
     "openapi_request_body_typed_operations": 200,
     "openapi_runtime_conformance_operations_verified": 85,
-    "hosted_raw_bytes": 554923,
-    "hosted_gzip_bytes": 62801,
-    "local_raw_bytes": 554851,
-    "local_gzip_bytes": 62774
+    "hosted_raw_bytes": 555156,
+    "hosted_gzip_bytes": 62841,
+    "local_raw_bytes": 555084,
+    "local_gzip_bytes": 62814
   },
   "mcp": {
     "total_tools": 104,
@@ -69,7 +69,7 @@
   },
   "module_lines": {
     "app.ts": 564,
-    "repository.ts": 9847,
+    "repository.ts": 9872,
     "route.ts": 298,
     "phase4.ts": 126
   },

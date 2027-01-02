@@ -145,7 +145,7 @@ export function registerPortalsAndWorkspaceRoutes(app: ApiApp, appCtx: CrmAppCon
       c.header('Access-Control-Allow-Origin', '*');
     }
     c.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    c.header('Access-Control-Allow-Headers', 'Content-Type, X-Turnstile-Token');
+    c.header('Access-Control-Allow-Headers', 'Content-Type, X-Turnstile-Token, Idempotency-Key');
     c.header('Access-Control-Max-Age', '86400');
   };
 
@@ -1143,35 +1143,9 @@ export function registerPortalsAndWorkspaceRoutes(app: ApiApp, appCtx: CrmAppCon
                 },
               }).catch(() => {});
             } else if (intentRes.kind === 'dispatch') {
+              let sent: Awaited<ReturnType<typeof mailTransport.send>> | null = null;
               try {
-                const sent = await mailTransport.send(mailPayload);
-                const simulated = sent.provider === 'sandbox' || sent.provider === 'shadow_sink';
-                await markOutboundMailIntentAccepted(intentCtx, {
-                  intentKey,
-                  transportProvider: sent.provider,
-                  providerMessageId: sent.messageId,
-                  simulated,
-                  acceptedMetadata: {
-                    kind: 'form_auto_reply',
-                    portal_id: String(portal.id),
-                    person_id: String(routed.person.id),
-                    provider: sent.provider,
-                    provider_message_id: sent.messageId,
-                  },
-                });
-                await completeOutboundMailIntent(intentCtx, {
-                  intentKey,
-                  responseJson: {
-                    ok: true,
-                    kind: 'form_auto_reply',
-                    portal_id: String(portal.id),
-                    person_id: String(routed.person.id),
-                    provider: sent.provider,
-                    provider_message_id: sent.messageId,
-                    simulated,
-                    delivery_status: simulated ? 'simulated' : 'provider_accepted',
-                  },
-                });
+                sent = await mailTransport.send(mailPayload);
               } catch (sendErr) {
                 const classifiedErr = classifyMailSendError(sendErr);
                 const errMsg = sendErr instanceof Error ? sendErr.message : String(sendErr);
@@ -1187,6 +1161,48 @@ export function registerPortalsAndWorkspaceRoutes(app: ApiApp, appCtx: CrmAppCon
                     error: errMsg,
                     transportProvider: mailTransport.provider,
                     definitePreSendFailure: classifiedErr.definitePreSendFailure,
+                  }).catch(() => {});
+                }
+              }
+              if (sent) {
+                const simulated = sent.provider === 'sandbox' || sent.provider === 'shadow_sink';
+                let accepted = false;
+                try {
+                  await markOutboundMailIntentAccepted(intentCtx, {
+                    intentKey,
+                    transportProvider: sent.provider,
+                    providerMessageId: sent.messageId,
+                    simulated,
+                    acceptedMetadata: {
+                      kind: 'form_auto_reply',
+                      portal_id: String(portal.id),
+                      person_id: String(routed.person.id),
+                      provider: sent.provider,
+                      provider_message_id: sent.messageId,
+                    },
+                  });
+                  accepted = true;
+                } catch (acceptErr) {
+                  await markOutboundMailIntentUncertain(intentCtx, {
+                    intentKey,
+                    error: acceptErr instanceof Error ? acceptErr.message : String(acceptErr),
+                    transportProvider: sent.provider,
+                    providerMessageId: sent.messageId,
+                  }).catch(() => {});
+                }
+                if (accepted) {
+                  await completeOutboundMailIntent(intentCtx, {
+                    intentKey,
+                    responseJson: {
+                      ok: true,
+                      kind: 'form_auto_reply',
+                      portal_id: String(portal.id),
+                      person_id: String(routed.person.id),
+                      provider: sent.provider,
+                      provider_message_id: sent.messageId,
+                      simulated,
+                      delivery_status: simulated ? 'simulated' : 'provider_accepted',
+                    },
                   }).catch(() => {});
                 }
               }

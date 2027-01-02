@@ -580,9 +580,11 @@ function mergeFinalizedQuoteDeliveryAttempt(
       finalized.delivery_status === 'delivered' ||
       finalized.delivery_status === 'simulated'
         ? 'completed'
-        : finalized.attempt_state === 'cleared_definite_pre_send_failure' && !hadEarlierAmbiguous
-          ? 'cleared_definite_pre_send_failure'
-          : finalized.attempt_state ?? 'dispatched_unresolved';
+        : hadEarlierAmbiguous
+          ? 'dispatched_unresolved'
+          : finalized.attempt_state === 'cleared_definite_pre_send_failure'
+            ? 'cleared_definite_pre_send_failure'
+            : finalized.attempt_state ?? 'dispatched_unresolved';
     const merged: QuoteDeliveryAttempt = {
       ...finalized,
       mail_attempt_started: true,
@@ -4944,8 +4946,11 @@ export class CrmRepository {
           idempotencyExpiresAt =
             retrySafety.priorIdempotencyExpiresAt ??
             computeOutboundIdempotencyExpiresAt(provider, firstDispatchedAt, currentSupportsIdem);
-          hadAmbiguousFailure = Boolean(latestAttempt.had_ambiguous_failure);
         }
+        hadAmbiguousFailure =
+          Boolean(latestAttempt.had_ambiguous_failure) ||
+          retrySafety.reuseOriginalDispatchAt !== null ||
+          latestAttempt.attempt_state === 'dispatched_unresolved';
       }
 
       const startedAttempt: QuoteDeliveryAttempt = {
@@ -7442,6 +7447,11 @@ export class CrmRepository {
       mailboxCount: number;
       agentCount: number;
       evalRunCount: number;
+      companyCount: number;
+      personCount: number;
+      dealCount: number;
+      taskCount: number;
+      proposalCount: number;
     };
     pendingCaptures: Array<Record<string, unknown>>;
     pendingCaptureCount: number;
@@ -7470,6 +7480,11 @@ export class CrmRepository {
           mailboxCount: number;
           agentCount: number;
           evalRunCount: number;
+          companyCount?: number;
+          personCount?: number;
+          dealCount?: number;
+          taskCount?: number;
+          proposalCount?: number;
         };
         pendingCaptures?: Array<Record<string, unknown>>;
         pendingCaptureCount?: number;
@@ -7625,7 +7640,12 @@ export class CrmRepository {
            'onboardingCounts', jsonb_build_object(
              'mailboxCount', (SELECT COUNT(*)::int FROM public.crm_mailboxes),
              'agentCount', (SELECT COUNT(*)::int FROM public.crm_agent_principals),
-             'evalRunCount', (SELECT COUNT(*)::int FROM public.crm_agent_eval_runs WHERE passed_promotion_gate = true)
+             'evalRunCount', (SELECT COUNT(*)::int FROM public.crm_agent_eval_runs WHERE passed_promotion_gate = true),
+             'companyCount', (SELECT COUNT(*)::int FROM public.crm_companies WHERE archived_at IS NULL),
+             'personCount', (SELECT COUNT(*)::int FROM public.crm_people WHERE archived_at IS NULL),
+             'dealCount', (SELECT COUNT(*)::int FROM public.crm_deals WHERE archived_at IS NULL),
+             'taskCount', (SELECT COUNT(*)::int FROM public.crm_tasks WHERE status <> 'cancelled'),
+             'proposalCount', (SELECT COUNT(*)::int FROM public.crm_agent_proposals)
            ),
            'pendingCaptureCount', (SELECT COUNT(*)::int FROM public.crm_capture_suggestions WHERE status = 'pending'),
            'pendingCaptures', COALESCE((
@@ -7684,6 +7704,11 @@ export class CrmRepository {
         mailboxCount: Number(p.onboardingCounts?.mailboxCount ?? 0),
         agentCount: Number(p.onboardingCounts?.agentCount ?? 0),
         evalRunCount: Number(p.onboardingCounts?.evalRunCount ?? 0),
+        companyCount: Number(p.onboardingCounts?.companyCount ?? 0),
+        personCount: Number(p.onboardingCounts?.personCount ?? 0),
+        dealCount: Number(p.onboardingCounts?.dealCount ?? 0),
+        taskCount: Number(p.onboardingCounts?.taskCount ?? 0),
+        proposalCount: Number(p.onboardingCounts?.proposalCount ?? 0),
       },
       pendingCaptures: p.pendingCaptures ?? [],
       pendingCaptureCount: Number(p.pendingCaptureCount ?? (p.pendingCaptures?.length ?? 0)),

@@ -701,6 +701,76 @@ describe('PipelineBoard inline filters and Today auth error banner', () => {
     );
     assert.doesNotMatch(cleanHtml, /Sign-in did not finish/);
   });
+
+  it('feeds persisted /v1/today onboardingCounts through TodayWorkspace to TodayOnboardingChecklist so Step 2 completes and reaches 100%', () => {
+    const makeLiveToday = (onboardingCounts) => ({
+      source: 'live',
+      generatedAt: '2026-12-22T12:00:00Z',
+      summary: {
+        openDealsCount: onboardingCounts.dealCount,
+        openPipelineCents: onboardingCounts.dealCount > 0 ? 500000 : 0,
+        weightedPipelineCents: onboardingCounts.dealCount > 0 ? 250000 : 0,
+        rottingDealsCount: 0,
+        openTasksCount: onboardingCounts.taskCount,
+        pendingDecisionsCount: onboardingCounts.proposalCount,
+        currency: 'USD',
+      },
+      pendingQuotes: [],
+      agentProposals: [],
+      rottingDeals: [],
+      openTasks: [],
+      recentActivities: [],
+      upcomingBookings: [],
+      onboardingCounts,
+    });
+
+    const withoutCustomersHtml = withSearchParams('', '/today', () =>
+      renderToStaticMarkup(
+        createElement(TodayWorkspace, {
+          initialData: makeLiveToday({
+            mailboxCount: 1,
+            agentCount: 1,
+            evalRunCount: 1,
+            companyCount: 0,
+            personCount: 0,
+            dealCount: 1,
+            taskCount: 1,
+            proposalCount: 1,
+          }),
+          organizationConnected: true,
+          organizationName: 'North',
+          initialShowSetup: true,
+        }),
+      ),
+    );
+    assert.match(withoutCustomersHtml, /4 of 5 done \(80%\)/);
+    assert.match(withoutCustomersHtml, /Bring in your companies/);
+
+    const completeLiveHtml = withSearchParams('', '/today', () =>
+      renderToStaticMarkup(
+        createElement(TodayWorkspace, {
+          initialData: makeLiveToday({
+            mailboxCount: 1,
+            agentCount: 1,
+            evalRunCount: 1,
+            companyCount: 2,
+            personCount: 1,
+            dealCount: 1,
+            taskCount: 1,
+            proposalCount: 1,
+          }),
+          organizationConnected: true,
+          organizationName: 'North',
+          initialShowSetup: true,
+        }),
+      ),
+    );
+    assert.match(completeLiveHtml, /5 of 5 done \(100%\)/);
+    assert.match(completeLiveHtml, /Customers ready in your CRM/);
+    assert.match(completeLiveHtml, /3 customer records persisted in your workspace/);
+    assert.match(completeLiveHtml, /Setup complete/);
+    assert.match(completeLiveHtml, /Finish setup/);
+  });
 });
 
 describe('Inbox standalone compose, Directory lists + Load more, Governance section, and copy scrub', () => {

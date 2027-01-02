@@ -2542,7 +2542,7 @@ export async function undoRecordMerge(
              SET status = 'stopped_consent',
                  stopped_reason = 'record_merge_consent_withdrawn',
                  updated_at = now()
-             WHERE person_id = ANY($1::uuid[]) AND status = 'active'`,
+             WHERE person_id = ANY($1::uuid[]) AND status IN ('active', 'paused')`,
             [withdrawnRestoredIds],
           );
         }

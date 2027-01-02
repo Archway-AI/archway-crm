@@ -119,7 +119,17 @@ interface StatusBanner {
   actionLabel?: string;
 }
 
-export function TodayWorkspace({ initialData, organizationName, organizationConnected = false }: { initialData: TodayData; organizationName?: string; organizationConnected?: boolean }) {
+export function TodayWorkspace({
+  initialData,
+  organizationName,
+  organizationConnected = false,
+  initialShowSetup = false,
+}: {
+  initialData: TodayData;
+  organizationName?: string;
+  organizationConnected?: boolean;
+  initialShowSetup?: boolean;
+}) {
   const router = useRouter();
   const searchParams = useSearchParams();
   const reviewQuoteId = searchParams?.get('reviewQuote');
@@ -198,7 +208,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
     taskCount?: number;
     proposalCount?: number;
   } | null>(initialData.onboardingCounts ?? null);
-  const [setupRequested, setSetupRequested] = useState(false);
+  const [setupRequested, setSetupRequested] = useState(initialShowSetup);
   const [setupDismissed, setSetupDismissed] = useState<boolean | null>(null);
   const [briefing, setBriefing] = useState<{ kind: 'booking'; booking: Record<string, unknown> } | { kind: 'archive' } | null>(null);
   useEffect(() => {
@@ -214,24 +224,34 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    if (initialData.onboardingCounts) {
-      setOnboardingCounts(initialData.onboardingCounts);
+    const initial = initialData.onboardingCounts;
+    if (
+      initial &&
+      typeof initial.companyCount === 'number' &&
+      typeof initial.personCount === 'number'
+    ) {
+      setOnboardingCounts(initial);
       return;
     }
     let cancelled = false;
-    const safeFetchJson = (url: string) =>
-      fetch(url)
+    const safeFetchJson = (url: string, init?: RequestInit) =>
+      fetch(url, init)
         .then((r) => (r.ok ? r.json() : null))
         .catch(() => null);
+    const queryOne = (slug: 'company' | 'person' | 'deal') =>
+      safeFetchJson(`/api/crm/objects/${slug}/query`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ filter: null, limit: 1 }),
+      });
     Promise.all([
-      safeFetchJson('/api/crm/mailboxes'),
-      safeFetchJson('/api/crm/agents/principals'),
-      safeFetchJson('/api/crm/agents/eval/runs'),
-      safeFetchJson('/api/crm/objects/company/records?limit=1'),
-      safeFetchJson('/api/crm/objects/person/records?limit=1'),
-      safeFetchJson('/api/crm/objects/deal/records?limit=1'),
-      safeFetchJson('/api/crm/tasks?limit=1'),
-    ]).then(([mb, ag, ev, co, pe, dl, tk]) => {
+      initial ? Promise.resolve(null) : safeFetchJson('/api/crm/mailboxes'),
+      initial ? Promise.resolve(null) : safeFetchJson('/api/crm/agents/principals'),
+      initial ? Promise.resolve(null) : safeFetchJson('/api/crm/agents/eval/runs'),
+      queryOne('company'),
+      queryOne('person'),
+      typeof initial?.dealCount === 'number' ? Promise.resolve(null) : queryOne('deal'),
+    ]).then(([mb, ag, ev, co, pe, dl]) => {
       if (cancelled) return;
       const mailboxes = mb?.ok && Array.isArray(mb.mailboxes) ? mb.mailboxes : [];
       const principals = ag?.ok && Array.isArray(ag.principals) ? ag.principals : [];
@@ -240,15 +260,15 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
       const companies = co?.ok && Array.isArray(co.rows) ? co.rows.length : 0;
       const people = pe?.ok && Array.isArray(pe.rows) ? pe.rows.length : 0;
       const deals = dl?.ok && Array.isArray(dl.rows) ? dl.rows.length : 0;
-      const taskRows = tk?.ok && Array.isArray(tk.tasks) ? tk.tasks.length : 0;
       setOnboardingCounts({
-        mailboxCount: mailboxes.length,
-        agentCount: principals.length,
-        evalRunCount: passingEvals,
-        companyCount: companies,
-        personCount: people,
-        dealCount: deals,
-        taskCount: taskRows,
+        mailboxCount: initial ? initial.mailboxCount : mailboxes.length,
+        agentCount: initial ? initial.agentCount : principals.length,
+        evalRunCount: initial ? initial.evalRunCount : passingEvals,
+        companyCount: typeof initial?.companyCount === 'number' ? initial.companyCount : companies,
+        personCount: typeof initial?.personCount === 'number' ? initial.personCount : people,
+        dealCount: typeof initial?.dealCount === 'number' ? initial.dealCount : deals,
+        taskCount: initial?.taskCount,
+        proposalCount: initial?.proposalCount,
       });
     });
     return () => {

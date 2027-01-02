@@ -687,6 +687,7 @@ export function createBuyerEffectDispatcher(deps: BuyerEffectDispatcherDeps) {
           pendingEffects.push('mail_sent');
           if (mailOut.deliveryUncertain) {
             mailDeliveryUncertain = true;
+            mailDeliveryUncertainProvider = mailOut.uncertainProvider ?? mailTransport.provider;
             errors.unshift(mailOut.error);
           } else {
             errors.push(mailOut.error);

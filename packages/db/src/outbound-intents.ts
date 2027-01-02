@@ -400,7 +400,15 @@ export async function beginOutboundMailIntent(
         idempotencyExpiresAt =
           retrySafety.priorIdempotencyExpiresAt ??
           computeOutboundIdempotencyExpiresAt(transportProvider, firstDispatchedAt, currentSupportsIdem);
-        hadAmbiguousFailure = Boolean(existingAttempt.had_ambiguous_failure);
+      }
+      if (
+        existingAttempt.had_ambiguous_failure ||
+        retrySafety.reuseOriginalDispatchAt !== null ||
+        (existingAttempt.state !== 'cleared_definite_pre_send_failure' &&
+          existingAttempt.state !== 'completed' &&
+          existingAttempt.cleared_definite_pre_send_failure !== true)
+      ) {
+        hadAmbiguousFailure = true;
       }
     }
 

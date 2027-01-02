@@ -362,6 +362,30 @@ export async function deliverQuoteProposalEmail(
   return buildLiveResult(updated);
 }
 
+function resolveGovernedQuoteMailIdempotencyKey(
+  quote: Record<string, unknown>,
+  fallbackActionId: string,
+): string {
+  if (String(quote.delivery_status ?? '') !== 'failed') {
+    return fallbackActionId;
+  }
+  const attempts = Array.isArray(quote.delivery_attempts_json) ? quote.delivery_attempts_json : [];
+  const latest = attempts.at(-1);
+  if (!latest || typeof latest !== 'object') {
+    return fallbackActionId;
+  }
+  const rec = latest as Record<string, unknown>;
+  if (
+    rec.event_kind === 'operator_released_for_retry' ||
+    rec.attempt_state === 'cleared_definite_pre_send_failure' ||
+    rec.attempt_state === 'completed'
+  ) {
+    return fallbackActionId;
+  }
+  const priorOpKey = typeof rec.operation_key === 'string' ? rec.operation_key.trim() : '';
+  return priorOpKey || fallbackActionId;
+}
+
 export async function executeGovernedQuoteSend(
   runtime: CrmMcpRuntime,
   ctx: ActorContext,
@@ -389,9 +413,11 @@ export async function executeGovernedQuoteSend(
     throw new CrmDomainError(403, 'INVALID_WARRANT', `Warrant verification failed: ${verified.reason ?? 'invalid'}`);
   }
 
+  const mailIdempotencyKey = resolveGovernedQuoteMailIdempotencyKey(quote, verified.actionId);
+
   try {
     return await deliverQuoteProposalEmail(runtime, ctx, quote, recipientEmail, {
-      idempotencyKey: verified.actionId,
+      idempotencyKey: mailIdempotencyKey,
       ledgerActionId: verified.actionId,
       restIdempotencyKey: opts?.restIdempotencyKey ?? null,
       onBeforeCommitTx: opts?.onBeforeCommitTx,

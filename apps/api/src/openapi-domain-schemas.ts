@@ -3369,8 +3369,24 @@ export function buildDomainComponentSchemas(): Record<string, OpenApiSchema> {
         mailboxCount: int(),
         agentCount: int(),
         evalRunCount: int(),
+        companyCount: int(),
+        personCount: int(),
+        dealCount: int(),
+        taskCount: int(),
+        proposalCount: int(),
       },
-      { required: ['mailboxCount', 'agentCount', 'evalRunCount'] },
+      {
+        required: [
+          'mailboxCount',
+          'agentCount',
+          'evalRunCount',
+          'companyCount',
+          'personCount',
+          'dealCount',
+          'taskCount',
+          'proposalCount',
+        ],
+      },
     ),
     OAuthProviderStatus: obj(
       {
