@@ -3373,32 +3373,6 @@ export async function getUncoveredLegacyRenewalData(
      uncovered_won_deals AS (
        SELECT * FROM uncovered_won_deals_raw LIMIT $1
      ),
-     uncovered_companies_raw AS (
-       SELECT
-         c.id,
-         c.name,
-         c.domain_norm,
-         c.currency,
-         CASE
-           WHEN EXISTS (SELECT 1 FROM canonical_companies cc WHERE cc.company_id = c.id) THEN 0::bigint
-           ELSE COALESCE(c.arr_cents, 0)::bigint
-         END AS arr_cents,
-         c.owner_id,
-         c.lifecycle_stage,
-         COALESCE(c.custom_fields, '{}'::jsonb) AS custom_fields,
-         c.updated_at
-       FROM public.crm_companies c
-       WHERE c.archived_at IS NULL
-         AND (
-           (COALESCE(c.arr_cents, 0) > 0 AND NOT EXISTS (SELECT 1 FROM canonical_companies cc WHERE cc.company_id = c.id))
-           OR EXISTS (SELECT 1 FROM uncovered_won_deals uwd WHERE uwd.company_id = c.id)
-         )
-       ORDER BY COALESCE(c.arr_cents, 0) DESC, c.updated_at DESC, c.id
-       LIMIT $2
-     ),
-     uncovered_companies AS (
-       SELECT * FROM uncovered_companies_raw LIMIT $1
-     ),
      uncovered_open_renewals_raw AS (
        SELECT
          d.id,
@@ -3422,8 +3396,11 @@ export async function getUncoveredLegacyRenewalData(
        LEFT JOIN deal_lines dl ON dl.deal_id = d.id
        WHERE d.archived_at IS NULL
          AND d.status = 'open'
-         AND EXISTS (SELECT 1 FROM uncovered_companies uc WHERE uc.id = d.company_id)
-         AND NOT EXISTS (SELECT 1 FROM canonical_companies cc WHERE cc.company_id = d.company_id)
+         AND NOT EXISTS (SELECT 1 FROM covered_deals cd WHERE cd.deal_id = d.id)
+         AND (
+           d.company_id IS NULL
+           OR NOT EXISTS (SELECT 1 FROM canonical_companies cc WHERE cc.company_id = d.company_id)
+         )
          AND (
            d.subscription_contract_id IS NOT NULL
            OR d.title ~* '\\m(renew|renewal|retainer|annual|subscription|contract)\\M'
@@ -3434,6 +3411,33 @@ export async function getUncoveredLegacyRenewalData(
      ),
      uncovered_open_renewals AS (
        SELECT * FROM uncovered_open_renewals_raw LIMIT $1
+     ),
+     uncovered_companies_raw AS (
+       SELECT
+         c.id,
+         c.name,
+         c.domain_norm,
+         c.currency,
+         CASE
+           WHEN EXISTS (SELECT 1 FROM canonical_companies cc WHERE cc.company_id = c.id) THEN 0::bigint
+           ELSE COALESCE(c.arr_cents, 0)::bigint
+         END AS arr_cents,
+         c.owner_id,
+         c.lifecycle_stage,
+         COALESCE(c.custom_fields, '{}'::jsonb) AS custom_fields,
+         c.updated_at
+       FROM public.crm_companies c
+       WHERE c.archived_at IS NULL
+         AND (
+           (COALESCE(c.arr_cents, 0) > 0 AND NOT EXISTS (SELECT 1 FROM canonical_companies cc WHERE cc.company_id = c.id))
+           OR EXISTS (SELECT 1 FROM uncovered_won_deals uwd WHERE uwd.company_id = c.id)
+           OR EXISTS (SELECT 1 FROM uncovered_open_renewals uor WHERE uor.company_id = c.id)
+         )
+       ORDER BY COALESCE(c.arr_cents, 0) DESC, c.updated_at DESC, c.id
+       LIMIT $2
+     ),
+     uncovered_companies AS (
+       SELECT * FROM uncovered_companies_raw LIMIT $1
      ),
      combined_deals AS (
        SELECT * FROM uncovered_won_deals
