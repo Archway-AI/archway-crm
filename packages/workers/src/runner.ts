@@ -406,6 +406,16 @@ export function resolveWorkerWebhookMasterSecret(env: NodeJS.ProcessEnv = proces
   return configured || DEV_WORKER_WEBHOOK_SECRET_FALLBACK;
 }
 
+export function shouldDiscoverWorkerOrgs(
+  env: NodeJS.ProcessEnv = process.env,
+  argv: string[] = process.argv,
+): boolean {
+  if (argv.includes('--no-discover')) return false;
+  const raw = env.ARCHWAY_CRM_WORKER_DISCOVER_ORGS?.trim().toLowerCase();
+  if (raw === 'false' || raw === '0' || raw === 'no') return false;
+  return true;
+}
+
 async function main() {
   loadRootEnvIfPresent();
   const dbUrl = process.env.DATABASE_URL?.trim();
@@ -417,6 +427,7 @@ async function main() {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+  const discoverOrgs = shouldDiscoverWorkerOrgs(process.env, process.argv);
   const webhookMasterSecret = resolveWorkerWebhookMasterSecret(process.env);
   const shadow = readCrmShadowEnv(process.env);
   const intervalMs = Math.max(10_000, Number(process.env.ARCHWAY_CRM_WORKER_INTERVAL_MS ?? 120_000));
@@ -482,6 +493,7 @@ async function main() {
       version: WORKER_VERSION,
       pg_role: role,
       orgs,
+      discover_orgs: discoverOrgs,
       ai_provider: ai?.provider ?? 'deterministic',
       oauth_vault: oauthBroker.getStatus().vault_configured,
       shadow_mode: shadow.enabled,
@@ -499,7 +511,9 @@ async function main() {
   process.on('SIGTERM', shutdown);
 
   do {
-    const activeOrgs = await workerHeartbeats.discoverActiveOrgs(orgs);
+    const activeOrgs = discoverOrgs
+      ? await workerHeartbeats.discoverActiveOrgs(orgs)
+      : Array.from(new Set(orgs));
     for (const orgId of activeOrgs) {
       if (stopping) break;
       try {
