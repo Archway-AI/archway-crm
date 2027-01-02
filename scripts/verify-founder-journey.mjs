@@ -3776,7 +3776,7 @@ async function main() {
         );
         assert.equal(verifyOut.stdout.trim(), 'CRM_RESTORE_READY', `Unexpected verify-restore.sql output: ${verifyOut.stdout}`);
 
-        // Assert exact 103 FORCE RLS tables and 38 applied migrations on the RESTORED database
+        // Assert exact 111 FORCE RLS tables and 40 applied migrations on the RESTORED database
         const restoredMeta = (
           await restoreAdminPool.query(`
             SELECT
@@ -3788,8 +3788,8 @@ async function main() {
               (SELECT COUNT(*)::int FROM public.crm_schema_migrations) AS mig_count
           `)
         ).rows[0];
-        assert.equal(restoredMeta.rls_tables, 103, `Expected 103 FORCE RLS tables on restored DB, got ${restoredMeta.rls_tables}`);
-        assert.equal(restoredMeta.mig_count, 38, `Expected 38 migrations on restored DB, got ${restoredMeta.mig_count}`);
+        assert.equal(restoredMeta.rls_tables, 111, `Expected 111 FORCE RLS tables on restored DB, got ${restoredMeta.rls_tables}`);
+        assert.equal(restoredMeta.mig_count, 40, `Expected 40 migrations on restored DB, got ${restoredMeta.mig_count}`);
 
         // Connect as unprivileged crm_app to the RESTORED database & verify discovery functions + EXACT row parity
         const restoreAppUrl = new URL(restoreAdminUrl.toString());
@@ -3886,7 +3886,7 @@ async function main() {
         assert.equal(restoredManifest?.status, 'completed');
         assert.equal(Number(restoredManifest?.total_source_rows), 1);
 
-        return `pg_dump(${Math.round(dumpSizeBytes / 1024)}KB)->restore(${restoreDbName.slice(0, 22)}..)->CRM_RESTORE_READY (103 RLS, 38 migs, 11/11 tables exact parity)`;
+        return `pg_dump(${Math.round(dumpSizeBytes / 1024)}KB)->restore(${restoreDbName.slice(0, 22)}..)->CRM_RESTORE_READY (111 RLS, 40 migs, 11/11 tables exact parity)`;
       } finally {
         await restoreAppPool?.end().catch(() => {});
         await restoreAdminPool?.end().catch(() => {});
@@ -7554,9 +7554,9 @@ async function main() {
     });
 
     // -------------------------------------------------------------------------
-    // Journey 44: R5 4.5 Crash-Safe REST Idempotency + Real Incremental Upgrade (0001..0030 -> 0038)
+    // Journey 44: R5 4.5 Crash-Safe REST Idempotency + Real Incremental Upgrade (0001..0030 -> 0040)
     // -------------------------------------------------------------------------
-    await runJourney(44, 'R5 4.5 Crash-safe REST idempotency + incremental upgrade 0001..0030 -> 0038', async () => {
+    await runJourney(44, 'R5 4.5 Crash-safe REST idempotency + incremental upgrade 0001..0030 -> 0040', async () => {
       const j44Org = `org_j44_${SUFFIX}`;
       await bootstrapWorkspace(appPool, { orgId: j44Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
 
@@ -8006,8 +8006,8 @@ async function main() {
               (SELECT COUNT(*)::int FROM public.crm_schema_migrations) AS mig_count
           `)
         ).rows[0];
-        assert.equal(upgMeta.rls_tables, 103, `Expected 103 FORCE RLS tables after upgrade, got ${upgMeta.rls_tables}`);
-        assert.equal(upgMeta.mig_count, 38, `Expected 38 migrations after upgrade, got ${upgMeta.mig_count}`);
+        assert.equal(upgMeta.rls_tables, 111, `Expected 111 FORCE RLS tables after upgrade, got ${upgMeta.rls_tables}`);
+        assert.equal(upgMeta.mig_count, 40, `Expected 40 migrations after upgrade, got ${upgMeta.mig_count}`);
 
         // Verify ALL pre-upgrade records survived 0031..0036 intact under unprivileged upgradeAppRole
         const survived = (
@@ -8027,7 +8027,7 @@ async function main() {
         assert.equal(survived?.deal_title, 'PreUpgrade Renewal Deal');
         assert.equal(Number(survived?.deal_amount), 900_000);
 
-        return '4-route crash reconcile+cross-token PII safe+queued quote 409; incremental 0001..0030->0038 CRM_RESTORE_READY (103 RLS, 38 migs)';
+        return '4-route crash reconcile+cross-token PII safe+queued quote 409; incremental 0001..0030->0040 CRM_RESTORE_READY (111 RLS, 40 migs)';
       } finally {
         await upgradeAppPool?.end().catch(() => {});
         await upgradeAdminPool?.end().catch(() => {});
