@@ -60,7 +60,7 @@
     "browser_e2e_lines": 3711
   },
   "module_lines": {
-    "app.ts": 14489,
+    "app.ts": 564,
     "repository.ts": 9494,
     "route.ts": 298,
     "phase4.ts": 126
