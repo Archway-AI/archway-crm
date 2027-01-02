@@ -49,12 +49,13 @@ import {
   type RevenueAgentAskDetail,
 } from '@/lib/revenue-agent-events';
 import { NotificationBell } from './NotificationBell';
+import { shouldToggleShortcutsModalOnKeydown } from './KeyboardShortcutsModal';
 
 const CreateRecordDialog = dynamic(() => import('./CreateRecordDialog').then((m) => m.CreateRecordDialog), {
   ssr: false,
 });
-const KeyboardShortcutsDialog = dynamic(
-  () => import('./KeyboardShortcutsDialog').then((m) => m.KeyboardShortcutsDialog),
+const KeyboardShortcutsModal = dynamic(
+  () => import('./KeyboardShortcutsModal').then((m) => m.KeyboardShortcutsModal),
   { ssr: false },
 );
 const RevenueAgentDrawer = dynamic(() => import('./RevenueAgentDrawer').then((m) => m.RevenueAgentDrawer), {
@@ -318,16 +319,13 @@ function WorkspaceFrame({
         }
       }
 
-      const isQuestionKey = e.key === '?' || (e.shiftKey && e.key === '/');
-      if (isQuestionKey) {
-        if (shortcutsOpenRef.current) {
-          e.preventDefault();
-          setShortcutsOpen(false);
-          return;
-        }
-        if (hasOpenModalDialog()) return;
+      if (shouldToggleShortcutsModalOnKeydown(e, shortcutsOpenRef.current)) {
         e.preventDefault();
-        setShortcutsOpen(true);
+        if (e.key === 'Escape') {
+          setShortcutsOpen(false);
+        } else {
+          setShortcutsOpen((open) => !open);
+        }
         return;
       }
 
@@ -618,6 +616,18 @@ function WorkspaceFrame({
           <RememberRecord.Provider value={remember}>
             <TitleTools.Provider value={{create, notices}}>{children}</TitleTools.Provider>
           </RememberRecord.Provider>
+          <footer className="crm-shell-footer">
+            <button
+              type="button"
+              className="crm-btn crm-btn-ghost crm-btn-sm crm-shortcuts-trigger"
+              aria-label="Keyboard shortcuts"
+              title="Keyboard shortcuts (?)"
+              onClick={() => setShortcutsOpen(true)}
+            >
+              <span className="crm-kbd" aria-hidden="true">?</span>
+              <span>Shortcuts</span>
+            </button>
+          </footer>
         </div>
       </AppFrame>
 
@@ -652,7 +662,7 @@ function WorkspaceFrame({
       ) : null}
 
       {shortcutsOpen ? (
-        <KeyboardShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+        <KeyboardShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
       ) : null}
 
       {createOpen ? (

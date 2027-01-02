@@ -2195,6 +2195,12 @@ function Directory({
 
     const key = event.key.toLowerCase();
 
+    if (event.key === '/' && !event.shiftKey) {
+      event.preventDefault();
+      searchInput.current?.focus();
+      return;
+    }
+
     if (key === 'c') {
       if (previewEditMode || !allowNew) return;
       event.preventDefault();
@@ -2204,6 +2210,13 @@ function Directory({
     }
 
     if (viewMode !== 'table' || sortedRows.length === 0) return;
+
+    if (key === 'x') {
+      if (previewEditMode || !focusedRow) return;
+      event.preventDefault();
+      toggleSelectRow(String(focusedRow.id));
+      return;
+    }
 
     if (key === 'j' || key === 'k' || event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       if (!mayDiscard()) return;
