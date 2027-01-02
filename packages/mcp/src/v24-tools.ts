@@ -448,7 +448,7 @@ export interface CrmMcpV24Runtime {
   ) => Promise<object>;
   getRelationships?: (
     ctx: ActorContext,
-    input: { object_slug?: 'company' | 'person'; record_id?: string; limit?: number },
+    input: { object_slug?: 'company' | 'person' | 'deal'; record_id?: string; limit?: number },
   ) => Promise<unknown>;
   recomputeRelationships?: (ctx: ActorContext) => Promise<unknown>;
   clipUpsert?: (ctx: ActorContext, input: ClipperUpsertRequest) => Promise<unknown>;
@@ -716,7 +716,7 @@ async function dispatchV24Tool(
 
     case 'crm_get_relationships': {
       assertConfigured(runtime.getRelationships, toolName);
-      const objectSlug = optionalEnum(args, 'object_slug', ['company', 'person']);
+      const objectSlug = optionalEnum(args, 'object_slug', ['company', 'person', 'deal']);
       const recordId = optionalString(args, 'record_id');
       if (recordId && !objectSlug) {
         throw new CrmDomainError(422, 'INVALID_REQUEST', 'object_slug is required with record_id');

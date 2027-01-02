@@ -15,6 +15,14 @@ import {
   X,
   Database,
 } from 'lucide-react';
+import { MailboxBackfillAndDiagnosticCard } from './MailboxBackfillAndDiagnosticCard';
+
+interface ConnectedMailboxSummary {
+  id: string;
+  email_address: string;
+  provider: string;
+  status: string;
+}
 
 interface SyncReadinessPayload {
   score_pct: number;
@@ -43,6 +51,7 @@ export function FirstRunSyncCard() {
   const [visible, setVisible] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [readiness, setReadiness] = useState<SyncReadinessPayload | null>(null);
+  const [connectedMailboxes, setConnectedMailboxes] = useState<ConnectedMailboxSummary[]>([]);
   const [enablingEnrich, setEnablingEnrich] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -60,6 +69,17 @@ export function FirstRunSyncCard() {
         if (cancelled) return;
         if (json?.ok && json.readiness) {
           setReadiness(json.readiness);
+          if (json.readiness.checks.mailbox_connected) {
+            void fetch('/api/crm/mailboxes')
+              .then((mr) => (mr.ok ? mr.json() : null))
+              .then((mJson: { ok?: boolean; mailboxes?: ConnectedMailboxSummary[] } | null) => {
+                if (cancelled || !mJson?.ok || !Array.isArray(mJson.mailboxes)) return;
+                setConnectedMailboxes(
+                  mJson.mailboxes.filter((m) => m.status === 'active' && m.provider !== 'bcc'),
+                );
+              })
+              .catch(() => {});
+          }
         } else {
           setFailed(true);
         }
@@ -286,6 +306,17 @@ export function FirstRunSyncCard() {
               )}
             </div>
           ))}
+        </div>
+      )}
+
+      {expanded && connectedMailboxes.length > 0 && (
+        <div style={{ marginTop: '0.5rem' }}>
+          <MailboxBackfillAndDiagnosticCard
+            mailboxId={connectedMailboxes[0]!.id}
+            emailAddress={connectedMailboxes[0]!.email_address}
+            provider={connectedMailboxes[0]!.provider}
+            compact
+          />
         </div>
       )}
     </section>

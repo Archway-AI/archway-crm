@@ -23,6 +23,7 @@ import {
 } from '@archwayai/crm-mail';
 import { resolveCrmAiClientFromEnv } from './ai-gateway.js';
 import { scanOrgAutoCaptureSuggestions } from './auto-capture.js';
+import { runOrgMailboxBackfillTick } from './mailbox-backfill-worker.js';
 import {
   advanceRepCadenceStep,
   runOrgMailboxSyncSweep,
@@ -46,6 +47,7 @@ export interface WorkerTickSummary {
   snoozedReopened: number;
   capturesFound: number;
   queuedPlaybooksDrained: number;
+  backfillPagesProcessed?: number;
   errors: string[];
 }
 
@@ -233,6 +235,28 @@ export async function runWorkerTickForOrg(
     };
   });
 
+  // Historical mailbox backfill runs in an isolated branch so errors or rate-limits
+  // NEVER block live mailbox sync sweeps or cadence advancement.
+  const backfillTick = await runOrgMailboxBackfillTick(deps, orgId).catch((err) => {
+    recordSubsystemError('mailbox_backfill_tick', err);
+    return {
+      jobsProcessed: 0,
+      pagesProcessed: 0,
+      messagesScanned: 0,
+      messagesImported: 0,
+      messagesDeduped: 0,
+      contactsMatched: 0,
+      rateLimited: false,
+      retryAfterAt: null,
+      relationshipsRecomputed: 0,
+      job: null,
+      errors: [],
+    };
+  });
+  for (const bfErr of backfillTick.errors ?? []) {
+    errors.push(`mailbox_backfill: ${bfErr}`);
+  }
+
   return {
     orgId,
     webhooksRetried: wh.attempted,
@@ -243,6 +267,7 @@ export async function runWorkerTickForOrg(
     snoozedReopened: reopenedThreads.length,
     capturesFound: captureScan.suggestionsCreated,
     queuedPlaybooksDrained: drainedPlaybooks.completed + drainedPlaybooks.skipped,
+    backfillPagesProcessed: backfillTick.pagesProcessed,
     errors,
   };
 }

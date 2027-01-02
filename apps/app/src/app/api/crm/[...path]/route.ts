@@ -251,7 +251,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         status: upstream.status,
         headers: { 'content-type': ct,
           ...(upstream.status === 429 ? { 'Retry-After': upstream.headers.get('Retry-After') ?? '60' } : {}),
-          ...(joined==='webhooks/transcripts/config' || joined === 'bulk/csv/manifests' || joined.startsWith('bulk/csv/manifests/') || joined === 'migrations/jobs' || joined.startsWith('migrations/jobs/') || joined === 'warrants' || joined.startsWith('warrants/') || joined.startsWith('ops/delivery-health') || joined === 'subscriptions' || joined.startsWith('subscriptions/') || joined === 'analytics/saas-metrics'
+          ...(joined==='webhooks/transcripts/config' || joined === 'bulk/csv/manifests' || joined.startsWith('bulk/csv/manifests/') || joined === 'migrations/jobs' || joined.startsWith('migrations/jobs/') || joined === 'warrants' || joined.startsWith('warrants/') || joined.startsWith('ops/delivery-health') || joined === 'subscriptions' || joined.startsWith('subscriptions/') || joined === 'analytics/saas-metrics' || /^mailboxes\/[^/]+\/(?:backfill(?:\/|$)|verify-reply-routing$|reply-routing-status$)/.test(joined)
             ? {'Cache-Control':'no-store'}
             : {}) },
       });
@@ -2762,6 +2762,127 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         },
       ],
     });
+  }
+
+  const mailboxBackfillMatch = joined.match(/^mailboxes\/([^/]+)\/backfill$/);
+  if (mailboxBackfillMatch && req.method === 'GET') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        mailbox_id: mailboxBackfillMatch[1],
+        job: null,
+        recent_jobs: [],
+      },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+  if (mailboxBackfillMatch && req.method === 'POST') {
+    const windowDays = Number(parsedBody.window_days ?? 90);
+    const nowIso = new Date().toISOString();
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        created: true,
+        job: {
+          id: `bf-preview-${Date.now()}`,
+          org_id: orgId,
+          mailbox_id: mailboxBackfillMatch[1],
+          provider: 'gmail',
+          status: 'queued',
+          window_days: windowDays,
+          anchor_at: nowIso,
+          since_at: new Date(Date.now() - windowDays * 86_400_000).toISOString(),
+          max_messages: Number(parsedBody.max_messages ?? 5000),
+          checkpoint_json: { provider: 'gmail', pageToken: null },
+          pages_processed: 0,
+          messages_scanned: 0,
+          messages_imported: 0,
+          messages_deduped: 0,
+          contacts_matched: 0,
+          retry_after_at: null,
+          last_error: null,
+          started_at: null,
+          completed_at: null,
+          created_by: actorId,
+          created_at: nowIso,
+          updated_at: nowIso,
+        },
+      },
+      { status: 202, headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  const mailboxBackfillCtrlMatch = joined.match(/^mailboxes\/([^/]+)\/backfill\/([^/]+)\/(pause|resume|cancel)$/);
+  if (mailboxBackfillCtrlMatch && req.method === 'POST') {
+    const [, mailboxIdParam, jobIdParam, action] = mailboxBackfillCtrlMatch;
+    const nowIso = new Date().toISOString();
+    const status = action === 'pause' ? 'paused' : action === 'resume' ? 'queued' : 'cancelled';
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        mailbox_id: mailboxIdParam,
+        job: {
+          id: jobIdParam,
+          org_id: orgId,
+          mailbox_id: mailboxIdParam,
+          provider: 'gmail',
+          status,
+          window_days: 90,
+          anchor_at: nowIso,
+          since_at: new Date(Date.now() - 90 * 86_400_000).toISOString(),
+          max_messages: 5000,
+          checkpoint_json: { provider: 'gmail', pageToken: null },
+          pages_processed: 0,
+          messages_scanned: 0,
+          messages_imported: 0,
+          messages_deduped: 0,
+          contacts_matched: 0,
+          retry_after_at: null,
+          last_error: null,
+          started_at: nowIso,
+          completed_at: action === 'cancel' ? nowIso : null,
+          created_by: actorId,
+          created_at: nowIso,
+          updated_at: nowIso,
+        },
+      },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  const mailboxVerifyRoutingMatch = joined.match(/^mailboxes\/([^/]+)\/(verify-reply-routing|reply-routing-status)$/);
+  if (mailboxVerifyRoutingMatch && (req.method === 'POST' || req.method === 'GET')) {
+    const [, mailboxIdParam, op] = mailboxVerifyRoutingMatch;
+    const isVerify = op === 'verify-reply-routing' && req.method === 'POST';
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        mailbox_id: mailboxIdParam,
+        probe_id: isVerify ? `probe-preview-${Date.now()}` : null,
+        status: isVerify ? 'outbound_only_verified' : 'not_tested',
+        mode: 'mailbox_sync_monitored',
+        config_ok: true,
+        signing_ok: false,
+        outbound_ok: isVerify,
+        inbound_verified: false,
+        shadow_mode: true,
+        reply_to_address: 'alice@archwayai.com',
+        target_address: 'alice@archwayai.com',
+        outbound_message_id: isVerify ? 'preview_probe_msg' : null,
+        sent_at: isVerify ? new Date().toISOString() : null,
+        verified_at: null,
+        round_trip_ms: null,
+        remediation_steps: [
+          'Dedicated signed Reply-To domain is not configured; CRM monitors replies via mailbox sync. Set CRM_MAIL_REPLY_TO_DOMAIN and CRM_REPLY_SIGNING_SECRET with MX records pointing to Cloudflare Email Routing -> POST /v1/mail/inbound/reply.',
+        ],
+        probe: null,
+      },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
   }
 
   if (joined === 'mailboxes/imap' && req.method === 'POST') {

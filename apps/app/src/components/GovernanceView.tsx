@@ -21,6 +21,7 @@ import { deliveryStatusLabel } from './delivery-status';
 import { AgentEvalBenchPanel } from './AgentEvalBenchPanel';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { ImapCaldavConnectorCard } from './ImapCaldavConnectorCard';
+import { MailboxBackfillAndDiagnosticCard } from './MailboxBackfillAndDiagnosticCard';
 import { WarrantApprovalPanel } from './WarrantApprovalPanel';
 import { CadenceApprovalPanel } from './CadenceApprovalPanel';
 import type { AgentProposalRecord, LocalWarrantRecord, WarrantLedgerMode } from '@/lib/crm-api';
@@ -204,6 +205,14 @@ function agentTime(value: string, note = false) {
   today.setDate(today.getDate() - 1);
   if (note && date.toDateString() === today.toDateString()) return 'Yesterday';
   return date.toLocaleString('en-GB', {day:'numeric',month:'short',hour:'numeric',minute:'2-digit'});
+}
+
+export function selectInlineDiagnosticMailboxes<
+  T extends { id: string; status: string; provider: string },
+>(mailboxes: readonly T[], managedMailboxIds: ReadonlySet<string>): T[] {
+  return mailboxes.filter(
+    (m) => m.status === 'active' && m.provider !== 'bcc' && !managedMailboxIds.has(m.id),
+  );
 }
 
 export function GovernanceView({
@@ -1603,6 +1612,17 @@ export function GovernanceView({
                     onClick={()=>void handleRevokeBinding(a.bindings[0]!.binding_ref)}>Disconnect</Button>}
                 </>}
               />}
+              {selectInlineDiagnosticMailboxes(
+                integrations?.mailboxes ?? [],
+                new Set((managed?.mail ?? []).map((m) => m.id)),
+              ).map((m) => (
+                <MailboxBackfillAndDiagnosticCard
+                  key={`diag-${m.id}`}
+                  mailboxId={m.id}
+                  emailAddress={m.email_address}
+                  provider={m.provider}
+                />
+              ))}
               {service && <SidePanel title="Connect a mailbox" onClose={()=>setService(null)}
                 footer={<Button variant="secondary" onClick={()=>setService(null)}>Done</Button>}>
                 <form className="crm-setting-stack" onSubmit={event=>{
@@ -1677,6 +1697,16 @@ export function GovernanceView({
                     {m.daily_send_cap!=null && <p>Daily limit · {m.daily_send_cap}</p>}
                     {m.provider!=='bcc' && m.status==='active' &&
                       <Button style={{width:"100%"}} variant={managed.mail.length === 1 ? "ink" : "secondary"} disabled={busy} onClick={()=>void handleSyncMailbox(m.id)}>Check sync</Button>}
+                    {m.provider!=='bcc' && m.status==='active' && (
+                      <div style={{marginTop:'0.5rem'}}>
+                        <MailboxBackfillAndDiagnosticCard
+                          mailboxId={m.id}
+                          emailAddress={m.email_address}
+                          provider={m.provider}
+                          compact
+                        />
+                      </div>
+                    )}
                           {m.bcc_address && (
                             <div>
                               <p style={{overflowWrap:"anywhere"}}>{m.bcc_address}</p>

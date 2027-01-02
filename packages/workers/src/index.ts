@@ -7,12 +7,14 @@ import {
   buildLegacyCustomFieldsEmailMatchSql,
   CADENCE_DISPATCH_RELEASED_PREFIX,
   CrmDomainError,
+  CrmMailboxBackfillRepository,
   CrmOAuthVaultRepository,
   CrmPhase2Repository,
   CrmRepository,
   CrmV24Repository,
   extractPersonEmailIdentities,
   findSuppressedEmailsTx,
+  hasReplyProbeMarker,
   isLivePostgresPool,
   isReleasedDispatchReceipt,
   LEGACY_CUSTOM_FIELD_EMAIL_KEYS,
@@ -119,6 +121,9 @@ export interface CrmWorkerDeps {
   adapters?: Partial<Record<RepMailboxProvider, RepMailboxAdapter>>;
   shadow?: CrmShadowConfig;
   shadowFetch?: typeof fetch;
+  backfillFetch?: typeof fetch;
+  gmailBackfillBaseUrl?: string;
+  m365BackfillBaseUrl?: string;
   trackingSecret?: string;
   publicBaseUrl?: string;
   allowSandboxFallback?: boolean;
@@ -431,6 +436,31 @@ export async function runOrgMailboxSyncSweep(
     }
   };
 
+  const matchSyncedReplyProbes = async (
+    mailboxId: string,
+    rawMessages: SyncedEmailMessage[],
+  ) => {
+    if (!isLivePostgresPool(deps.pool) || rawMessages.length === 0) return;
+    const candidates = rawMessages.filter(
+      (m) => m.direction === 'inbound' && (hasReplyProbeMarker(m.subject) || Boolean(m.inReplyTo)),
+    );
+    if (candidates.length === 0) return;
+    const backfillRepo = new CrmMailboxBackfillRepository(deps.pool);
+    await backfillRepo
+      .matchInboundReplyProbesBatch(
+        actor,
+        mailboxId,
+        candidates.map((m) => ({
+          toAddresses: m.toEmails,
+          inReplyTo: m.inReplyTo ?? null,
+          references: m.references,
+          subject: m.subject,
+          receivedAt: m.occurredAt,
+        })),
+      )
+      .catch(() => []);
+  };
+
   const vault = new CrmOAuthVaultRepository(deps.pool);
   for (const mb of mailboxes) {
     if (mb.status !== 'active') continue;
@@ -466,6 +496,7 @@ export async function runOrgMailboxSyncSweep(
         messagesSynced += ingested.syncedCount;
         deduplicated += ingested.deduplicatedCount;
         surfacePartialDegradation(mailboxId, provider, nextCursor);
+        await matchSyncedReplyProbes(mailboxId, syncOut.messages);
         await classifySyncedInbound(mailboxId, provider, tier, syncOut.messages, ingested.inbound);
       } catch (err) {
         recordSyncFailure(mailboxId, provider, err);
@@ -499,6 +530,7 @@ export async function runOrgMailboxSyncSweep(
         messagesSynced += ingested.syncedCount;
         deduplicated += ingested.deduplicatedCount;
         surfacePartialDegradation(mailboxId, provider, nextCursor);
+        await matchSyncedReplyProbes(mailboxId, syncOut.messages);
         await classifySyncedInbound(mailboxId, provider, tier, syncOut.messages, ingested.inbound);
       } catch (err) {
         recordSyncFailure(mailboxId, provider, err);
@@ -522,6 +554,7 @@ export async function runOrgMailboxSyncSweep(
       messagesSynced += ingested.syncedCount;
       deduplicated += ingested.deduplicatedCount;
       surfacePartialDegradation(mailboxId, provider, nextCursor);
+      await matchSyncedReplyProbes(mailboxId, syncOut.messages);
       await classifySyncedInbound(mailboxId, provider, tier, syncOut.messages, ingested.inbound);
     } catch (err) {
       recordSyncFailure(mailboxId, provider, err);
@@ -2151,4 +2184,5 @@ export * from './slack-connector.js';
 export * from './email-tracking.js';
 export * from './enrichment-providers.js';
 export * from './relationship-intelligence.js';
+export * from './mailbox-backfill-worker.js';
 export * from './enterprise-admin.js';

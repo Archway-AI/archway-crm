@@ -1,0 +1,591 @@
+import { MailPolicyError } from './index.js';
+import {
+  buildM365DeltaSelect,
+  normalizeInboundText,
+  type MailboxPrivacyTier,
+  type SyncedEmailMessage,
+} from './lane1.js';
+
+const DEFAULT_GMAIL_BASE_URL = 'https://gmail.googleapis.com/gmail/v1';
+const DEFAULT_M365_BASE_URL = 'https://graph.microsoft.com/v1.0';
+const DEFAULT_RATE_LIMIT_RETRY_SEC = 60;
+const MAX_RATE_LIMIT_RETRY_SEC = 3600;
+const ARCHWAY_M365_RFC_MSG_ID_RE = /^<acrm\.m365\.[0-9a-f]{32}@[^>]+>$/i;
+
+function readNonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+function normalizeAddressToken(raw: string): string {
+  const m = raw.match(/<([^>]+)>/);
+  return (m ? m[1]! : raw).trim().toLowerCase();
+}
+
+function normalizeHeaderToken(raw: string | null | undefined, maxLen = 512): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\r\n\0]+/g, ' ').trim();
+  return cleaned ? cleaned.slice(0, maxLen) : null;
+}
+
+function parseReferencesHeader(raw: string | null | undefined): string[] | undefined {
+  const normalized = normalizeHeaderToken(raw, 2048);
+  if (!normalized) return undefined;
+  const seen = new Set<string>();
+  const refs: string[] = [];
+  for (const part of normalized.split(/\s+/)) {
+    const token = part.trim();
+    if (!token || seen.has(token)) continue;
+    seen.add(token);
+    refs.push(token);
+  }
+  return refs.length > 0 ? refs : undefined;
+}
+
+function normalizeM365InternetMessageId(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n\0\s]/.test(trimmed)) return null;
+  const wrapped =
+    trimmed.startsWith('<') && trimmed.endsWith('>')
+      ? trimmed
+      : `<${trimmed.replace(/^<+|>+$/g, '')}>`;
+  if (wrapped.length < 4 || !wrapped.includes('@')) return null;
+  return ARCHWAY_M365_RFC_MSG_ID_RE.test(wrapped) ? wrapped.toLowerCase() : wrapped;
+}
+
+function stripHtmlBody(html: string): string {
+  return html
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<(?:br|\/p|\/div|\/li|\/tr|\/h[1-6])\b[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+interface GmailMimePart {
+  mimeType?: string;
+  body?: { data?: string };
+  parts?: GmailMimePart[];
+}
+
+function decodeGmailPartData(data: string): string {
+  const normalized = data.replace(/-/g, '+').replace(/_/g, '/');
+  return Buffer.from(normalized, 'base64').toString('utf8');
+}
+
+function extractGmailPayloadText(payload?: GmailMimePart): string | null {
+  if (!payload) return null;
+  let plain: string | null = null;
+  let html: string | null = null;
+  const walk = (part: GmailMimePart) => {
+    const mime = (part.mimeType ?? '').toLowerCase();
+    if (part.body?.data) {
+      if (mime === 'text/plain' && plain === null) {
+        plain = decodeGmailPartData(part.body.data).trim();
+      } else if (mime === 'text/html' && html === null) {
+        html = decodeGmailPartData(part.body.data);
+      }
+    }
+    if (Array.isArray(part.parts)) {
+      for (const child of part.parts) {
+        walk(child);
+      }
+    }
+  };
+  walk(payload);
+  if (plain) return plain;
+  if (html) {
+    const stripped = stripHtmlBody(html);
+    if (stripped) return stripped;
+  }
+  return null;
+}
+
+function hasGmailLabel(labelIds: readonly string[] | undefined, target: string): boolean {
+  if (!Array.isArray(labelIds)) return false;
+  const upper = target.toUpperCase();
+  return labelIds.some((label) => typeof label === 'string' && label.trim().toUpperCase() === upper);
+}
+
+/**
+ * Parses an HTTP Retry-After header (delta-seconds or HTTP-date) into an ISO timestamp.
+ * Falls back to `nowMs + defaultSeconds * 1000` when missing or invalid on a 429 response.
+ */
+export function parseRetryAfterHeader(
+  retryAfterHeader: string | null | undefined,
+  nowMs: number = Date.now(),
+  defaultSeconds: number = DEFAULT_RATE_LIMIT_RETRY_SEC,
+): string {
+  const fallbackMs = nowMs + Math.max(1, defaultSeconds) * 1000;
+  if (typeof retryAfterHeader !== 'string' || !retryAfterHeader.trim()) {
+    return new Date(fallbackMs).toISOString();
+  }
+  const trimmed = retryAfterHeader.trim();
+  const numericSec = Number(trimmed);
+  if (Number.isFinite(numericSec) && numericSec >= 0) {
+    const clampedSec = Math.min(MAX_RATE_LIMIT_RETRY_SEC, Math.max(1, Math.ceil(numericSec)));
+    return new Date(nowMs + clampedSec * 1000).toISOString();
+  }
+  const parsedDateMs = Date.parse(trimmed);
+  if (Number.isFinite(parsedDateMs)) {
+    const deltaMs = parsedDateMs - nowMs;
+    if (deltaMs <= 0) {
+      return new Date(nowMs + 1000).toISOString();
+    }
+    const clampedMs = Math.min(MAX_RATE_LIMIT_RETRY_SEC * 1000, deltaMs);
+    return new Date(nowMs + clampedMs).toISOString();
+  }
+  return new Date(fallbackMs).toISOString();
+}
+
+export interface GmailBackfillPageInput {
+  accessToken: string;
+  anchorAt: string;
+  sinceAt: string;
+  pageToken?: string | null;
+  maxResults?: number;
+  privacyTier?: MailboxPrivacyTier;
+  baseUrl?: string;
+  fetchImpl?: typeof fetch;
+  now?: () => Date;
+}
+
+export interface GmailBackfillPageResult {
+  messages: SyncedEmailMessage[];
+  nextPageToken: string | null;
+  rateLimitedUntil: string | null;
+  scannedCount: number;
+  skippedDraftCount: number;
+  exhausted: boolean;
+}
+
+interface GmailBackfillStub {
+  id?: string;
+  threadId?: string;
+  rfcMessageId?: string;
+  inReplyTo?: string;
+  labelIds?: string[];
+  direction?: 'inbound' | 'outbound';
+  from?: string;
+  to?: string[];
+  subject?: string;
+  snippet?: string;
+  bodyText?: string;
+  internalDate?: string;
+}
+
+interface GmailBackfillListResponse {
+  messages?: GmailBackfillStub[];
+  nextPageToken?: string;
+}
+
+/**
+ * Fetches one resumable historical page from Gmail using bounded epoch queries
+ * (`before:<anchorEpoch> after:<sinceEpoch>`), skipping DRAFT messages (R9 P1-1),
+ * honoring HTTP 429 Retry-After, and NEVER reading or mutating live `historyId`.
+ */
+export async function fetchGmailBackfillPage(
+  input: GmailBackfillPageInput,
+): Promise<GmailBackfillPageResult> {
+  if (!input.accessToken || !input.accessToken.trim()) {
+    throw new MailPolicyError(
+      'MISSING_CONNECT_TOKEN',
+      'Gmail historical backfill requires a runtime OAuth access token',
+    );
+  }
+  const anchorMs = Date.parse(input.anchorAt);
+  const sinceMs = Date.parse(input.sinceAt);
+  if (!Number.isFinite(anchorMs) || !Number.isFinite(sinceMs) || anchorMs < sinceMs) {
+    throw new MailPolicyError(
+      'INVALID_BACKFILL_WINDOW',
+      'Historical backfill requires valid anchorAt >= sinceAt ISO timestamps',
+    );
+  }
+
+  const fetchImpl = input.fetchImpl ?? fetch;
+  const nowFn = input.now ?? (() => new Date());
+  const baseUrl = (input.baseUrl ?? DEFAULT_GMAIL_BASE_URL).replace(/\/+$/, '');
+  const maxResults = Math.max(1, Math.min(500, Math.trunc(input.maxResults ?? 100)));
+  const fetchFull = input.privacyTier === 'full_content';
+  const anchorEpoch = Math.max(0, Math.floor(anchorMs / 1000));
+  const sinceEpoch = Math.max(0, Math.floor(sinceMs / 1000));
+  const query = `before:${anchorEpoch} after:${sinceEpoch}`;
+
+  let listUrl = `${baseUrl}/users/me/messages?q=${encodeURIComponent(query)}&maxResults=${maxResults}`;
+  const currentPageToken = readNonEmptyString(input.pageToken);
+  if (currentPageToken) {
+    listUrl += `&pageToken=${encodeURIComponent(currentPageToken)}`;
+  }
+
+  const authHeaders = {
+    authorization: `Bearer ${input.accessToken.trim()}`,
+    accept: 'application/json',
+  };
+
+  const listRes = await fetchImpl(listUrl, { headers: authHeaders });
+  if (listRes.status === 429) {
+    const rateLimitedUntil = parseRetryAfterHeader(
+      listRes.headers?.get?.('retry-after'),
+      nowFn().getTime(),
+    );
+    return {
+      messages: [],
+      nextPageToken: currentPageToken,
+      rateLimitedUntil,
+      scannedCount: 0,
+      skippedDraftCount: 0,
+      exhausted: false,
+    };
+  }
+  if (!listRes.ok) {
+    const errText = await listRes.text().catch(() => '');
+    throw new Error(
+      `Gmail historical backfill list failed (HTTP ${listRes.status}${errText ? `: ${errText.slice(0, 200)}` : ''})`,
+    );
+  }
+
+  const listBody = (await listRes.json()) as GmailBackfillListResponse;
+  const stubs = Array.isArray(listBody.messages) ? listBody.messages : [];
+  const nextPageToken = readNonEmptyString(listBody.nextPageToken);
+  const messages: SyncedEmailMessage[] = [];
+  let scannedCount = 0;
+  let skippedDraftCount = 0;
+
+  for (const stub of stubs) {
+    const id = readNonEmptyString(stub?.id);
+    if (!id) continue;
+    scannedCount += 1;
+
+    if (hasGmailLabel(stub.labelIds, 'DRAFT')) {
+      skippedDraftCount += 1;
+      continue;
+    }
+
+    if (stub.from) {
+      const parsedTs = stub.internalDate ? Number(stub.internalDate) : Number.NaN;
+      const inlineRaw = stub.bodyText ?? stub.snippet ?? null;
+      const inlineBodyText = inlineRaw !== null ? normalizeInboundText(inlineRaw) : null;
+      const bodyAvailable = fetchFull && Boolean(inlineBodyText && inlineBodyText.trim().length > 0);
+      messages.push({
+        externalMessageId: id,
+        threadId: readNonEmptyString(stub.threadId),
+        rfcMessageId: normalizeHeaderToken(stub.rfcMessageId, 512),
+        inReplyTo: normalizeHeaderToken(stub.inReplyTo, 512),
+        direction: stub.direction ?? (hasGmailLabel(stub.labelIds, 'SENT') ? 'outbound' : 'inbound'),
+        fromEmail: normalizeAddressToken(stub.from),
+        toEmails: (stub.to ?? []).map(normalizeAddressToken).filter((e) => e.includes('@')),
+        subject: normalizeInboundText(stub.subject ?? '(no subject)'),
+        bodyText: inlineBodyText,
+        bodyAvailable,
+        bodyOmittedByPrivacyTier: !fetchFull,
+        occurredAt: Number.isFinite(parsedTs)
+          ? new Date(parsedTs).toISOString()
+          : nowFn().toISOString(),
+      });
+      continue;
+    }
+
+    const detailUrl = fetchFull
+      ? `${baseUrl}/users/me/messages/${encodeURIComponent(id)}?format=full`
+      : `${baseUrl}/users/me/messages/${encodeURIComponent(id)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=In-Reply-To&metadataHeaders=References&metadataHeaders=List-Unsubscribe`;
+
+    const detailRes = await fetchImpl(detailUrl, { headers: authHeaders });
+    if (detailRes.status === 429) {
+      const rateLimitedUntil = parseRetryAfterHeader(
+        detailRes.headers?.get?.('retry-after'),
+        nowFn().getTime(),
+      );
+      return {
+        messages,
+        nextPageToken: currentPageToken,
+        rateLimitedUntil,
+        scannedCount,
+        skippedDraftCount,
+        exhausted: false,
+      };
+    }
+    if (detailRes.status === 404) {
+      continue;
+    }
+    if (!detailRes.ok) {
+      const errText = await detailRes.text().catch(() => '');
+      throw new Error(
+        `Gmail historical backfill detail ${id} failed (HTTP ${detailRes.status}${errText ? `: ${errText.slice(0, 200)}` : ''})`,
+      );
+    }
+
+    const detail = (await detailRes.json()) as {
+      id?: string;
+      threadId?: string;
+      labelIds?: string[];
+      snippet?: string;
+      internalDate?: string;
+      payload?: GmailMimePart & { headers?: Array<{ name?: string; value?: string }> };
+    };
+
+    if (hasGmailLabel(detail.labelIds, 'DRAFT')) {
+      skippedDraftCount += 1;
+      continue;
+    }
+
+    const hdr = (name: string) =>
+      detail.payload?.headers?.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? '';
+    const fromVal = hdr('From');
+    const toVal = hdr('To');
+    const subjectVal = normalizeInboundText(hdr('Subject'));
+    const rfcMessageId = normalizeHeaderToken(hdr('Message-ID'), 512);
+    const inReplyTo = normalizeHeaderToken(hdr('In-Reply-To'), 512);
+    const references = parseReferencesHeader(hdr('References'));
+    const listUnsubscribe = normalizeHeaderToken(hdr('List-Unsubscribe'), 1024);
+    const toEmails = toVal
+      .split(',')
+      .map(normalizeAddressToken)
+      .filter((s) => s.includes('@'));
+    const isSent = hasGmailLabel(detail.labelIds, 'SENT');
+    const rawBodyText = fetchFull
+      ? extractGmailPayloadText(detail.payload) ?? detail.snippet ?? null
+      : detail.snippet ?? null;
+    const bodyText = rawBodyText !== null ? normalizeInboundText(rawBodyText) : null;
+    const bodyAvailable = fetchFull && Boolean(bodyText && bodyText.trim().length > 0);
+    const parsedTs = detail.internalDate ? Number(detail.internalDate) : Number.NaN;
+
+    messages.push({
+      externalMessageId: detail.id || id,
+      threadId: detail.threadId ?? readNonEmptyString(stub.threadId),
+      rfcMessageId,
+      inReplyTo,
+      ...(references ? { references } : {}),
+      ...(listUnsubscribe ? { listUnsubscribe } : {}),
+      direction: isSent ? 'outbound' : 'inbound',
+      fromEmail: fromVal ? normalizeAddressToken(fromVal) : 'unknown@example.com',
+      toEmails,
+      subject: subjectVal || '(no subject)',
+      bodyText,
+      bodyAvailable,
+      bodyOmittedByPrivacyTier: !fetchFull,
+      occurredAt: Number.isFinite(parsedTs)
+        ? new Date(parsedTs).toISOString()
+        : nowFn().toISOString(),
+    });
+  }
+
+  return {
+    messages,
+    nextPageToken,
+    rateLimitedUntil: null,
+    scannedCount,
+    skippedDraftCount,
+    exhausted: !nextPageToken,
+  };
+}
+
+export interface M365BackfillPageInput {
+  accessToken: string;
+  folder: 'inbox' | 'sentitems';
+  anchorAt: string;
+  sinceAt: string;
+  nextLink?: string | null;
+  pageSize?: number;
+  privacyTier?: MailboxPrivacyTier;
+  baseUrl?: string;
+  fetchImpl?: typeof fetch;
+  now?: () => Date;
+}
+
+export interface M365BackfillPageResult {
+  messages: SyncedEmailMessage[];
+  nextLink: string | null;
+  rateLimitedUntil: string | null;
+  scannedCount: number;
+  skippedDraftCount: number;
+  exhausted: boolean;
+}
+
+/**
+ * Fetches one resumable historical page from Microsoft 365 Graph (`inbox` or `sentitems`),
+ * filtering by `receivedDateTime ge <sinceAt> and receivedDateTime lt <anchorAt>`,
+ * skipping drafts (`isDraft === true`), honoring HTTP 429 Retry-After, and NEVER
+ * touching live `@odata.deltaLink` or live `syncHealth`.
+ */
+export async function fetchM365BackfillPage(
+  input: M365BackfillPageInput,
+): Promise<M365BackfillPageResult> {
+  if (!input.accessToken || !input.accessToken.trim()) {
+    throw new MailPolicyError(
+      'MISSING_CONNECT_TOKEN',
+      'Microsoft 365 historical backfill requires a runtime OAuth access token',
+    );
+  }
+  const anchorMs = Date.parse(input.anchorAt);
+  const sinceMs = Date.parse(input.sinceAt);
+  if (!Number.isFinite(anchorMs) || !Number.isFinite(sinceMs) || anchorMs < sinceMs) {
+    throw new MailPolicyError(
+      'INVALID_BACKFILL_WINDOW',
+      'Historical backfill requires valid anchorAt >= sinceAt ISO timestamps',
+    );
+  }
+
+  const fetchImpl = input.fetchImpl ?? fetch;
+  const nowFn = input.now ?? (() => new Date());
+  const baseUrl = (input.baseUrl ?? DEFAULT_M365_BASE_URL).replace(/\/+$/, '');
+  const pageSize = Math.max(1, Math.min(50, Math.trunc(input.pageSize ?? 50)));
+  const fullContent = input.privacyTier === 'full_content';
+  const currentNextLink = readNonEmptyString(input.nextLink);
+  const anchorIso = new Date(anchorMs).toISOString();
+  const sinceIso = new Date(sinceMs).toISOString();
+  const filterExpr = `receivedDateTime ge ${sinceIso} and receivedDateTime lt ${anchorIso}`;
+  const selectParam = buildM365DeltaSelect(fullContent);
+
+  const requestUrl =
+    currentNextLink ??
+    `${baseUrl}/me/mailFolders/${input.folder}/messages?$filter=${encodeURIComponent(filterExpr)}&$orderby=${encodeURIComponent('receivedDateTime desc')}&$top=${pageSize}&$select=${selectParam}`;
+
+  const res = await fetchImpl(requestUrl, {
+    headers: {
+      authorization: `Bearer ${input.accessToken.trim()}`,
+      accept: 'application/json',
+      prefer: `odata.maxpagesize=${pageSize}`,
+    },
+  });
+
+  if (res.status === 429) {
+    const rateLimitedUntil = parseRetryAfterHeader(
+      res.headers?.get?.('retry-after'),
+      nowFn().getTime(),
+    );
+    return {
+      messages: [],
+      nextLink: currentNextLink,
+      rateLimitedUntil,
+      scannedCount: 0,
+      skippedDraftCount: 0,
+      exhausted: false,
+    };
+  }
+
+  if (res.status === 404 && input.folder === 'sentitems') {
+    return {
+      messages: [],
+      nextLink: null,
+      rateLimitedUntil: null,
+      scannedCount: 0,
+      skippedDraftCount: 0,
+      exhausted: true,
+    };
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(
+      `Microsoft Graph historical backfill failed (HTTP ${res.status}${errText ? `: ${errText.slice(0, 200)}` : ''})`,
+    );
+  }
+
+  const body = (await res.json()) as {
+    '@odata.nextLink'?: string;
+    value?: Array<{
+      id?: string;
+      isDraft?: boolean;
+      '@removed'?: unknown;
+      conversationId?: string;
+      internetMessageId?: string;
+      internetMessageHeaders?: Array<{ name?: string; value?: string }>;
+      subject?: string;
+      bodyPreview?: string;
+      body?: { contentType?: string; content?: string };
+      receivedDateTime?: string;
+      sentDateTime?: string;
+      from?: { emailAddress?: { address?: string } };
+      toRecipients?: Array<{ emailAddress?: { address?: string } }>;
+    }>;
+  };
+
+  const rawItems = Array.isArray(body.value) ? body.value : [];
+  const returnedNextLink = readNonEmptyString(body['@odata.nextLink']);
+  const direction: 'inbound' | 'outbound' = input.folder === 'sentitems' ? 'outbound' : 'inbound';
+  const messages: SyncedEmailMessage[] = [];
+  let scannedCount = 0;
+  let skippedDraftCount = 0;
+
+  for (const m of rawItems) {
+    if (!m || typeof m !== 'object') continue;
+    scannedCount += 1;
+    if (m['@removed'] !== undefined && m['@removed'] !== null) {
+      continue;
+    }
+    if (m.isDraft === true) {
+      skippedDraftCount += 1;
+      continue;
+    }
+    const id = readNonEmptyString(m.id);
+    const fromAddress = readNonEmptyString(m.from?.emailAddress?.address);
+    if (!id || !fromAddress) {
+      continue;
+    }
+
+    let rawBodyText: string | null = m.bodyPreview ?? null;
+    if (fullContent && m.body?.content) {
+      rawBodyText =
+        m.body.contentType?.toLowerCase() === 'html'
+          ? stripHtmlBody(m.body.content) || m.bodyPreview || null
+          : m.body.content;
+    }
+    const bodyText = rawBodyText !== null ? normalizeInboundText(rawBodyText) : null;
+    const bodyAvailable = fullContent && Boolean(bodyText && bodyText.trim().length > 0);
+    const rawInternetMessageId = readNonEmptyString(m.internetMessageId);
+    const rfcMessageId =
+      (rawInternetMessageId ? normalizeM365InternetMessageId(rawInternetMessageId) : null) ??
+      normalizeHeaderToken(m.internetMessageId, 512);
+    const inReplyTo = normalizeHeaderToken(
+      m.internetMessageHeaders?.find((h) => h.name?.toLowerCase() === 'in-reply-to')?.value,
+      512,
+    );
+    const references = parseReferencesHeader(
+      m.internetMessageHeaders?.find((h) => h.name?.toLowerCase() === 'references')?.value,
+    );
+    const listUnsubscribe = normalizeHeaderToken(
+      m.internetMessageHeaders?.find((h) => h.name?.toLowerCase() === 'list-unsubscribe')?.value,
+      1024,
+    );
+    const threadId = readNonEmptyString(m.conversationId);
+    const externalMessageId = direction === 'outbound' && rfcMessageId ? rfcMessageId : id;
+
+    messages.push({
+      externalMessageId,
+      rfcMessageId,
+      threadId,
+      inReplyTo,
+      ...(references ? { references } : {}),
+      ...(listUnsubscribe ? { listUnsubscribe } : {}),
+      direction,
+      fromEmail: normalizeAddressToken(fromAddress),
+      toEmails: (m.toRecipients ?? [])
+        .map((r) => normalizeAddressToken(r.emailAddress?.address ?? ''))
+        .filter((e) => e.includes('@')),
+      subject: normalizeInboundText(m.subject ?? '(no subject)'),
+      bodyText,
+      bodyAvailable,
+      bodyOmittedByPrivacyTier: !fullContent,
+      occurredAt:
+        (direction === 'outbound'
+          ? m.sentDateTime ?? m.receivedDateTime
+          : m.receivedDateTime ?? m.sentDateTime) ?? nowFn().toISOString(),
+    });
+  }
+
+  return {
+    messages,
+    nextLink: returnedNextLink,
+    rateLimitedUntil: null,
+    scannedCount,
+    skippedDraftCount,
+    exhausted: !returnedNextLink,
+  };
+}
