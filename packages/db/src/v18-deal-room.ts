@@ -530,12 +530,21 @@ export class CrmDealRoomRepository {
         throw new CrmDomainError(409, 'SIGNING_IN_PROGRESS', 'Signers cannot change after someone has signed or declined');
       }
       await client.query(`DELETE FROM public.crm_quote_signers WHERE quote_id = $1`, [quoteId]);
-      for (const s of chain) {
+      if (chain.length > 0) {
         await client.query(
           `INSERT INTO public.crm_quote_signers
             (org_id, quote_id, signer_role, signer_name, signer_email, signing_order)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [ctx.orgId, quoteId, s.role, s.name, s.email, s.order],
+           SELECT $1, $2::uuid, u.role, u.name, u.email, u.ord
+           FROM unnest($3::text[], $4::text[], $5::text[], $6::int[])
+             AS u(role, name, email, ord)`,
+          [
+            ctx.orgId,
+            quoteId,
+            chain.map((s) => s.role),
+            chain.map((s) => s.name),
+            chain.map((s) => s.email),
+            chain.map((s) => s.order),
+          ],
         );
       }
       await appendQuoteAudit(client, ctx.orgId, quoteId, 'quote.signers_set', ctx, { signers: chain });

@@ -1,6 +1,6 @@
 'use client';
 
-import { evaluateFormulaField } from '@archwayai/crm-contracts';
+import { evaluateFormulaField, slugify } from '@archwayai/crm-contracts';
 import { Disclosure, Switch, RadioGroup } from '@archwayai/ui/ui';
 
 import { useSettingsReview } from './SettingsReview';
@@ -149,8 +149,6 @@ interface CapturePolicy {
   categories: ExclusionCategory[];
 }
 
-const slugify = (label: string) => label.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '_').replace(/^_+|_+$/g, '');
-
 /** Categories can be slugs, which are on, or objects with an `enabled` flag. */
 function parseCapturePolicy(json: JsonObject): CapturePolicy {
   const policy = { ...json, ...asObject(json.policy) };
@@ -190,7 +188,7 @@ function CapturePolicySection() {
   const [customLabel, setCustomLabel] = useState('');
   const dirty = JSON.stringify(policy) !== JSON.stringify(original) || !!customLabel;
   useDraftNavigation(dirty);
-  const customSlug = slugify(customLabel);
+  const customSlug = slugify(customLabel, { collapseUnderscores: true, trimTrailingAfterSlice: true });
   const duplicate = policy?.categories.some((c) => c.slug === customSlug) ?? false;
   const policyMode = policy?.mode;
   const modeOptions = useMemo<readonly CrmSelectOption[]>(() => {

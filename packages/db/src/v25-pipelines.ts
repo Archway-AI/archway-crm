@@ -361,22 +361,24 @@ export class CrmPipelineAdminRepository {
       );
       const pipelineId = pipRes.rows[0]!.id;
 
-      for (let i = 0; i < input.stages.length; i += 1) {
-        const st = input.stages[i]!;
+      if (input.stages.length > 0) {
         await client.query(
           `INSERT INTO public.crm_pipeline_stages
             (org_id, pipeline_id, slug, name, position, probability_bps, stage_category, rotting_days, stage_gate_json)
-           VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
+           SELECT $1, $2::uuid, u.slug, u.name, u.position, u.probability_bps, u.stage_category, u.rotting_days, u.stage_gate_json
+           FROM unnest(
+             $3::text[], $4::text[], $5::int[], $6::smallint[], $7::text[], $8::int[], $9::jsonb[]
+           ) AS u(slug, name, position, probability_bps, stage_category, rotting_days, stage_gate_json)`,
           [
             ctx.orgId,
             pipelineId,
-            st.slug,
-            st.name,
-            st.position ?? i,
-            st.probability_bps,
-            st.stage_category,
-            st.rotting_days ?? null,
-            JSON.stringify(st.stage_gate ?? {}),
+            input.stages.map((st) => st.slug),
+            input.stages.map((st) => st.name),
+            input.stages.map((st, i) => st.position ?? i),
+            input.stages.map((st) => st.probability_bps),
+            input.stages.map((st) => st.stage_category),
+            input.stages.map((st) => st.rotting_days ?? null),
+            input.stages.map((st) => JSON.stringify(st.stage_gate ?? {})),
           ],
         );
       }
@@ -741,10 +743,13 @@ export class CrmPipelineAdminRepository {
         const clamped = Math.max(0, Math.min(patch.position, pip.stages.length - 1));
         const ordered = pip.stages.filter((s) => s.slug !== stageSlug);
         ordered.splice(clamped, 0, existing);
-        for (let i = 0; i < ordered.length; i += 1) {
+        if (ordered.length > 0) {
           await client.query(
-            `UPDATE public.crm_pipeline_stages SET position = $2 WHERE id = $1::uuid`,
-            [ordered[i]!.id, i],
+            `UPDATE public.crm_pipeline_stages s
+             SET position = u.pos
+             FROM unnest($1::uuid[], $2::int[]) AS u(id, pos)
+             WHERE s.id = u.id`,
+            [ordered.map((s) => s.id), ordered.map((_, i) => i)],
           );
         }
       }
@@ -903,43 +908,93 @@ export class CrmPipelineAdminRepository {
       }
 
       let migratedDeals = 0;
+      const migrations = removedStages
+        .filter((rem) => rem.deal_count > 0 && rem.migrate_to_stage_slug)
+        .map((rem) => {
+          const dest = nextStageBySlug.get(rem.migrate_to_stage_slug!)!;
+          return {
+            fromSlug: rem.stage_slug,
+            toSlug: dest.slug,
+            toCategory: dest.stage_category,
+            toProb: dest.probability_bps,
+            toForecast: deriveCanonicalForecastCategory(dest.stage_category, dest.probability_bps),
+          };
+        });
 
-      for (const rem of removedStages) {
-        if (rem.deal_count > 0 && rem.migrate_to_stage_slug) {
-          const dest = nextStageBySlug.get(rem.migrate_to_stage_slug)!;
-          const destForecast = deriveCanonicalForecastCategory(dest.stage_category, dest.probability_bps);
-          const m = await client.query(
-            `UPDATE public.crm_deals
-             SET stage_slug = $3,
-                 status = CASE WHEN status = 'open' THEN $4 ELSE status END,
-                 won_at = CASE
-                   WHEN status = 'open' AND $4 = 'won' THEN COALESCE(won_at, now())
-                   WHEN status = 'open' THEN NULL
-                   ELSE won_at
-                 END,
-                 probability_bps = CASE WHEN status = 'open' THEN $5 ELSE probability_bps END,
-                 forecast_category = CASE WHEN status = 'open' THEN $6 ELSE forecast_category END,
-                 stage_entered_at = CASE WHEN status = 'open' THEN now() ELSE stage_entered_at END,
-                 updated_at = now()
-             WHERE pipeline_slug = $1 AND stage_slug = $2 AND archived_at IS NULL`,
-            [pipelineSlug, rem.stage_slug, dest.slug, dest.stage_category, dest.probability_bps, destForecast],
-          );
-          migratedDeals += m.rowCount ?? 0;
-        }
+      if (migrations.length > 0) {
+        const m = await client.query(
+          `UPDATE public.crm_deals d
+           SET stage_slug = m.to_slug,
+               status = CASE WHEN d.status = 'open' THEN m.to_category ELSE d.status END,
+               won_at = CASE
+                 WHEN d.status = 'open' AND m.to_category = 'won' THEN COALESCE(d.won_at, now())
+                 WHEN d.status = 'open' THEN NULL
+                 ELSE d.won_at
+               END,
+               probability_bps = CASE WHEN d.status = 'open' THEN m.to_prob ELSE d.probability_bps END,
+               forecast_category = CASE WHEN d.status = 'open' THEN m.to_forecast ELSE d.forecast_category END,
+               stage_entered_at = CASE WHEN d.status = 'open' THEN now() ELSE d.stage_entered_at END,
+               updated_at = now()
+           FROM unnest($2::text[], $3::text[], $4::text[], $5::smallint[], $6::text[])
+             AS m(from_slug, to_slug, to_category, to_prob, to_forecast)
+           WHERE d.pipeline_slug = $1
+             AND d.stage_slug = m.from_slug
+             AND d.archived_at IS NULL`,
+          [
+            pipelineSlug,
+            migrations.map((x) => x.fromSlug),
+            migrations.map((x) => x.toSlug),
+            migrations.map((x) => x.toCategory),
+            migrations.map((x) => x.toProb),
+            migrations.map((x) => x.toForecast),
+          ],
+        );
+        migratedDeals = m.rowCount ?? 0;
+      }
+
+      if (removedStages.length > 0) {
         await client.query(
-          `DELETE FROM public.crm_pipeline_stages WHERE pipeline_id = $1::uuid AND slug = $2`,
-          [pip.id, rem.stage_slug],
+          `DELETE FROM public.crm_pipeline_stages
+           WHERE pipeline_id = $1::uuid AND slug = ANY($2::text[])`,
+          [pip.id, removedStages.map((r) => r.stage_slug)],
         );
       }
 
+      const stageUpsertsBySlug = new Map<
+        string,
+        {
+          slug: string;
+          name: string;
+          position: number;
+          probability_bps: number;
+          stage_category: string;
+          rotting_days: number | null;
+          stage_gate_json: string;
+        }
+      >();
       for (let i = 0; i < input.stages.length; i += 1) {
         const st = input.stages[i]!;
         const prior = existingBySlug.get(st.slug);
         const gateToStore = st.stage_gate !== undefined ? st.stage_gate : (prior?.stage_gate_json ?? {});
+        stageUpsertsBySlug.set(st.slug, {
+          slug: st.slug,
+          name: st.name,
+          position: i,
+          probability_bps: st.probability_bps,
+          stage_category: st.stage_category,
+          rotting_days: st.rotting_days ?? null,
+          stage_gate_json: JSON.stringify(gateToStore),
+        });
+      }
+      const stageUpserts = [...stageUpsertsBySlug.values()];
+      if (stageUpserts.length > 0) {
         await client.query(
           `INSERT INTO public.crm_pipeline_stages
             (org_id, pipeline_id, slug, name, position, probability_bps, stage_category, rotting_days, stage_gate_json)
-           VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9::jsonb)
+           SELECT $1, $2::uuid, u.slug, u.name, u.position, u.probability_bps, u.stage_category, u.rotting_days, u.stage_gate_json
+           FROM unnest(
+             $3::text[], $4::text[], $5::int[], $6::smallint[], $7::text[], $8::int[], $9::jsonb[]
+           ) AS u(slug, name, position, probability_bps, stage_category, rotting_days, stage_gate_json)
            ON CONFLICT (org_id, pipeline_id, slug) DO UPDATE SET
              name = EXCLUDED.name,
              position = EXCLUDED.position,
@@ -950,13 +1005,13 @@ export class CrmPipelineAdminRepository {
           [
             ctx.orgId,
             pip.id,
-            st.slug,
-            st.name,
-            i,
-            st.probability_bps,
-            st.stage_category,
-            st.rotting_days ?? null,
-            JSON.stringify(gateToStore),
+            stageUpserts.map((s) => s.slug),
+            stageUpserts.map((s) => s.name),
+            stageUpserts.map((s) => s.position),
+            stageUpserts.map((s) => s.probability_bps),
+            stageUpserts.map((s) => s.stage_category),
+            stageUpserts.map((s) => s.rotting_days),
+            stageUpserts.map((s) => s.stage_gate_json),
           ],
         );
       }
