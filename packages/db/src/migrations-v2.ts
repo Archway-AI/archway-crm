@@ -3,6 +3,8 @@ import {
   CsvMalformedError,
   combineCsvChunks,
   migrationV2OptionsSchema,
+  migrationV2PlanResponseSchema,
+  migrationV2RollbackResponseSchema,
   normalizeDomain,
   normalizeEmail,
   parseCsvRecords,
@@ -43,16 +45,33 @@ import {
   getOrgQuotas,
   type OrgQuotaCache,
 } from './domains/snapshots-quotas.js';
+import { migrateActivitiesAndTasksTx } from './domains/migrations/activities-tasks.js';
 import { migrateAssociationsAndAuditTx } from './domains/migrations/associations.js';
 import { migrateCompaniesTx } from './domains/migrations/companies.js';
 import { migrateDealsTx } from './domains/migrations/deals.js';
-import { pushJobItem, pushOrphanedAssociation, recordStageDistribution } from './domains/migrations/helpers.js';
+import { pushJobItem, pushOrphanedAssociation, pushPlanDisposition, recordStageDistribution } from './domains/migrations/helpers.js';
 import { migratePeopleTx } from './domains/migrations/people.js';
+import {
+  revertSourceIdentitiesOnRollbackTx,
+  upsertSourceIdentitiesTx,
+  type SourceIdentityEntry,
+  type SourceIdentityObjectType,
+} from './domains/migrations/source-identities.js';
+import {
+  assertFrozenManifestEntryUnchanged,
+  assertFrozenMigrationOptionsUnchanged,
+  assertMigrationTransition,
+  isMigrationRollbackEligible,
+  isTerminalMigrationStatus,
+  resolvePostPlanStatus,
+  resolvePostStageStatus,
+} from './domains/migrations/state-machine.js';
 import type {
   MigrationConflict,
   MigrationDedupeConflict,
   MigrationDedupeStrategy,
   MigrationJobItemRecordInput,
+  MigrationPlanDisposition,
   MigrationStageDistributionEntry,
   MigrationTxContext,
 } from './domains/migrations/types.js';
@@ -244,6 +263,7 @@ export interface PlanMigrationJobInput {
   defaultPipelineSlug?: string;
   numberFormat?: 'auto' | 'us' | 'eu';
   dateFormat?: 'auto' | 'iso' | 'mdy' | 'dmy';
+  timezone?: string;
   confirmAmbiguousMatches?: boolean;
   preserveCustomSchema?: boolean;
   createMissingCustomFields?: boolean;
@@ -699,6 +719,7 @@ function mergeMigrationOptions(
     if (override.defaultPipelineSlug !== undefined) mergedRaw.default_pipeline_slug = override.defaultPipelineSlug;
     if (override.numberFormat !== undefined) mergedRaw.number_format = override.numberFormat;
     if (override.dateFormat !== undefined) mergedRaw.date_format = override.dateFormat;
+    if (override.timezone !== undefined) mergedRaw.timezone = override.timezone;
     if (override.confirmAmbiguousMatches !== undefined) {
       mergedRaw.confirm_ambiguous_matches = override.confirmAmbiguousMatches;
     }
@@ -950,570 +971,6 @@ async function resolveMissingCustomFieldsTx(
   return { toRegister, registered };
 }
 
-async function migrateActivitiesAndTasksTx(
-  txCtx: MigrationTxContext,
-  activities: readonly ParsedIncumbentActivity[],
-): Promise<{
-  activitiesCreated: number;
-  activitiesSkipped: number;
-  activitiesOrphaned: number;
-  tasksCreated: number;
-  tasksSkipped: number;
-  tasksOrphaned: number;
-}> {
-  if (activities.length === 0) {
-    return {
-      activitiesCreated: 0,
-      activitiesSkipped: 0,
-      activitiesOrphaned: 0,
-      tasksCreated: 0,
-      tasksSkipped: 0,
-      tasksOrphaned: 0,
-    };
-  }
-
-  const {
-    client,
-    ctx,
-    migCtx,
-    input,
-    dryRun,
-    extRefKey,
-    companyIdByDomain,
-    companyIdByExtId,
-    dryCompanyKeyByDomain,
-    dryCompanyKeyByExtId,
-    personIdByEmail,
-    personIdByExtId,
-    dryPersonKeyByEmail,
-    dryPersonKeyByExtId,
-    dealIdByExtId,
-    dryDealKeyByExtId,
-    orphanedAssociations,
-    jobItems,
-  } = txCtx;
-
-  const dealMap = dealIdByExtId ?? new Map<string, string>();
-  const dryDealMap = dryDealKeyByExtId ?? new Map<string, string>();
-
-  // Batch-lookup any pre-existing deals, people, and companies referenced by activities
-  const missingDealExtIds = new Set<string>();
-  const missingContactExtIds = new Set<string>();
-  const missingContactEmails = new Set<string>();
-  const missingCompanyExtIds = new Set<string>();
-  const missingCompanyDomains = new Set<string>();
-
-  for (const a of activities) {
-    for (const did of a.deal_external_ids) {
-      if (!dealMap.has(did) && !dryDealMap.has(did)) missingDealExtIds.add(did);
-    }
-    for (const cid of a.contact_external_ids) {
-      if (!personIdByExtId.has(cid) && !dryPersonKeyByExtId.has(cid)) missingContactExtIds.add(cid);
-    }
-    if (a.contact_email && !personIdByEmail.has(a.contact_email) && !dryPersonKeyByEmail.has(a.contact_email)) {
-      missingContactEmails.add(a.contact_email);
-    }
-    for (const coid of a.company_external_ids) {
-      if (!companyIdByExtId.has(coid) && !dryCompanyKeyByExtId.has(coid)) missingCompanyExtIds.add(coid);
-    }
-    if (a.company_domain && !companyIdByDomain.has(a.company_domain) && !dryCompanyKeyByDomain.has(a.company_domain)) {
-      missingCompanyDomains.add(a.company_domain);
-    }
-  }
-
-  if (missingDealExtIds.size > 0) {
-    const dRes = await client.query<{ id: string; ext_id: string }>(
-      `SELECT id, custom_fields->'external_refs'->>$1 AS ext_id
-       FROM public.crm_deals
-       WHERE archived_at IS NULL
-         AND custom_fields->'external_refs'->>$1 = ANY($2::text[])`,
-      [extRefKey, [...missingDealExtIds]],
-    );
-    for (const r of dRes.rows) {
-      if (r.ext_id && !dealMap.has(r.ext_id)) dealMap.set(r.ext_id, r.id);
-    }
-  }
-
-  if (missingContactExtIds.size > 0) {
-    const pRes = await client.query<{ id: string; ext_id: string }>(
-      `SELECT id, custom_fields->'external_refs'->>$1 AS ext_id
-       FROM public.crm_people
-       WHERE archived_at IS NULL
-         AND custom_fields->'external_refs'->>$1 = ANY($2::text[])`,
-      [extRefKey, [...missingContactExtIds]],
-    );
-    for (const r of pRes.rows) {
-      if (r.ext_id && !personIdByExtId.has(r.ext_id)) personIdByExtId.set(r.ext_id, r.id);
-    }
-  }
-
-  if (missingContactEmails.size > 0) {
-    const resolvedIdentities = await resolvePeopleByEmailIdentitiesTx(client, ctx.orgId, [...missingContactEmails]);
-    for (const [emailNorm, entry] of resolvedIdentities.entries()) {
-      if (entry.status === 'resolved' && entry.personId && !personIdByEmail.has(emailNorm)) {
-        personIdByEmail.set(emailNorm, entry.personId);
-      }
-    }
-  }
-
-  if (missingCompanyExtIds.size > 0 || missingCompanyDomains.size > 0) {
-    const cRes = await client.query<{ id: string; domain_norm: string | null; ext_id: string | null }>(
-      `SELECT id, domain_norm, external_refs->>$1 AS ext_id
-       FROM public.crm_companies
-       WHERE archived_at IS NULL
-         AND (
-           (cardinality($2::text[]) > 0 AND external_refs->>$1 = ANY($2::text[]))
-           OR (cardinality($3::text[]) > 0 AND domain_norm = ANY($3::text[]))
-         )`,
-      [extRefKey, [...missingCompanyExtIds], [...missingCompanyDomains]],
-    );
-    for (const r of cRes.rows) {
-      if (r.ext_id && !companyIdByExtId.has(r.ext_id)) companyIdByExtId.set(r.ext_id, r.id);
-      if (r.domain_norm && !companyIdByDomain.has(r.domain_norm.toLowerCase())) {
-        companyIdByDomain.set(r.domain_norm.toLowerCase(), r.id);
-      }
-    }
-  }
-
-  interface ResolvedTargetItem {
-    activity: ParsedIncumbentActivity;
-    objectSlug: 'deal' | 'person' | 'company';
-    recordId: string | null;
-  }
-
-  const resolvedActivities: ResolvedTargetItem[] = [];
-  const resolvedTasks: ResolvedTargetItem[] = [];
-  let activitiesOrphaned = 0;
-  let tasksOrphaned = 0;
-
-  for (const act of activities) {
-    let targetObject: 'deal' | 'person' | 'company' | null = null;
-    let targetId: string | null = null;
-    let resolvedDry = false;
-
-    for (const did of act.deal_external_ids) {
-      const id = dealMap.get(did);
-      if (id) {
-        targetObject = 'deal';
-        targetId = id;
-        break;
-      }
-      if (dryRun && dryDealMap.has(did)) {
-        targetObject = 'deal';
-        resolvedDry = true;
-        break;
-      }
-    }
-
-    if (!targetObject) {
-      for (const cid of act.contact_external_ids) {
-        const id = personIdByExtId.get(cid);
-        if (id) {
-          targetObject = 'person';
-          targetId = id;
-          break;
-        }
-        if (dryRun && dryPersonKeyByExtId.has(cid)) {
-          targetObject = 'person';
-          resolvedDry = true;
-          break;
-        }
-      }
-    }
-
-    if (!targetObject && act.contact_email) {
-      const id = personIdByEmail.get(act.contact_email);
-      if (id) {
-        targetObject = 'person';
-        targetId = id;
-      } else if (dryRun && dryPersonKeyByEmail.has(act.contact_email)) {
-        targetObject = 'person';
-        resolvedDry = true;
-      }
-    }
-
-    if (!targetObject) {
-      for (const coid of act.company_external_ids) {
-        const id = companyIdByExtId.get(coid);
-        if (id) {
-          targetObject = 'company';
-          targetId = id;
-          break;
-        }
-        if (dryRun && dryCompanyKeyByExtId.has(coid)) {
-          targetObject = 'company';
-          resolvedDry = true;
-          break;
-        }
-      }
-    }
-
-    if (!targetObject && act.company_domain) {
-      const id = companyIdByDomain.get(act.company_domain);
-      if (id) {
-        targetObject = 'company';
-        targetId = id;
-      } else if (dryRun && dryCompanyKeyByDomain.has(act.company_domain)) {
-        targetObject = 'company';
-        resolvedDry = true;
-      }
-    }
-
-    if (!targetObject || (!targetId && !resolvedDry)) {
-      const entityType: 'task' | 'activity' = act.kind === 'task' ? 'task' : 'activity';
-      if (entityType === 'task') tasksOrphaned += 1;
-      else activitiesOrphaned += 1;
-
-      const targetEntityType: MigrationV2ItemEntityType = act.deal_external_id
-        ? 'deal'
-        : act.contact_external_id || act.contact_email
-          ? 'person'
-          : 'company';
-      const targetRef =
-        act.deal_external_id ??
-        act.contact_external_id ??
-        act.contact_email ??
-        act.company_external_id ??
-        act.company_domain ??
-        '(missing association key)';
-      const reason = `No matching ${targetEntityType} found for reference "${targetRef}" on ${entityType} "${act.summary}"`;
-      pushOrphanedAssociation(txCtx, {
-        entity_type: entityType,
-        source_row_number: act.source_row_number,
-        source_external_id: act.source_external_id,
-        target_entity_type: targetEntityType,
-        target_ref: targetRef,
-        reason,
-      });
-      pushJobItem(txCtx, {
-        entityType,
-        action: 'orphaned',
-        recordId: null,
-        sourceRowNumber: act.source_row_number,
-        sourceExternalId: act.source_external_id,
-        reasonCode: 'orphaned_association',
-        errorMessage: reason,
-        beforeSnapshot: null,
-        recordUpdatedAtAfter: null,
-      });
-      continue;
-    }
-
-    if (act.kind === 'task') {
-      resolvedTasks.push({ activity: act, objectSlug: targetObject, recordId: targetId });
-    } else {
-      resolvedActivities.push({ activity: act, objectSlug: targetObject, recordId: targetId });
-    }
-  }
-
-  let activitiesCreated = 0;
-  let activitiesSkipped = 0;
-  let tasksCreated = 0;
-  let tasksSkipped = 0;
-
-  // Dedupe keyed activities within the batch before inserting/planning
-  const dedupedKeyedActivities: ResolvedTargetItem[] = [];
-  const seenActExtIds = new Set<string>();
-  const unkeyedActivities: ResolvedTargetItem[] = [];
-  for (const item of resolvedActivities) {
-    const ext = item.activity.source_external_id;
-    if (ext) {
-      if (seenActExtIds.has(ext)) {
-        activitiesSkipped += 1;
-        pushJobItem(txCtx, {
-          entityType: 'activity',
-          action: 'skipped',
-          recordId: null,
-          sourceRowNumber: item.activity.source_row_number,
-          sourceExternalId: ext,
-          reasonCode: 'duplicate_in_batch',
-          errorMessage: `Duplicate activity external ID "${ext}" within batch`,
-          beforeSnapshot: null,
-          recordUpdatedAtAfter: null,
-        });
-        continue;
-      }
-      seenActExtIds.add(ext);
-      dedupedKeyedActivities.push(item);
-    } else {
-      unkeyedActivities.push(item);
-    }
-  }
-
-  // Dedupe keyed tasks within the batch
-  const dedupedTasks: ResolvedTargetItem[] = [];
-  const seenTaskExtIds = new Set<string>();
-  for (const item of resolvedTasks) {
-    const ext = item.activity.source_external_id;
-    if (ext) {
-      if (seenTaskExtIds.has(ext)) {
-        tasksSkipped += 1;
-        pushJobItem(txCtx, {
-          entityType: 'task',
-          action: 'skipped',
-          recordId: null,
-          sourceRowNumber: item.activity.source_row_number,
-          sourceExternalId: ext,
-          reasonCode: 'duplicate_in_batch',
-          errorMessage: `Duplicate task external ID "${ext}" within batch`,
-          beforeSnapshot: null,
-          recordUpdatedAtAfter: null,
-        });
-        continue;
-      }
-      seenTaskExtIds.add(ext);
-    }
-    dedupedTasks.push(item);
-  }
-
-  if (dryRun) {
-    let existingKeyedActSet = new Set<string>();
-    if (dedupedKeyedActivities.length > 0) {
-      const exActRes = await client.query<{ source_external_id: string }>(
-        `SELECT source_external_id
-         FROM public.crm_activities
-         WHERE source_vendor = $1 AND source_external_id = ANY($2::text[])`,
-        [input.source, dedupedKeyedActivities.map((x) => x.activity.source_external_id!)],
-      );
-      existingKeyedActSet = new Set(exActRes.rows.map((r) => r.source_external_id));
-    }
-    for (const item of dedupedKeyedActivities) {
-      if (existingKeyedActSet.has(item.activity.source_external_id!)) activitiesSkipped += 1;
-      else activitiesCreated += 1;
-    }
-    activitiesCreated += unkeyedActivities.length;
-
-    const existingTasksWithId = dedupedTasks.filter((t) => Boolean(t.recordId));
-    const existingTaskSigSet = new Set<string>();
-    if (existingTasksWithId.length > 0) {
-      const exTaskRes = await client.query<{
-        object_slug: string | null;
-        record_id: string | null;
-        title: string;
-        due_at: string | null;
-      }>(
-        `SELECT object_slug, record_id, title, due_at::text
-         FROM public.crm_tasks
-         WHERE record_id = ANY($1::uuid[])`,
-        [[...new Set(existingTasksWithId.map((t) => t.recordId!))]],
-      );
-      for (const r of exTaskRes.rows) {
-        const dueKey = r.due_at ? new Date(r.due_at).toISOString() : '';
-        existingTaskSigSet.add(`${r.object_slug ?? ''}::${r.record_id ?? ''}::${r.title.trim().toLowerCase()}::${dueKey}`);
-      }
-    }
-    for (const item of dedupedTasks) {
-      const dueKey = item.activity.due_at ? new Date(item.activity.due_at).toISOString() : '';
-      const sig = `${item.objectSlug}::${item.recordId ?? ''}::${item.activity.summary.trim().toLowerCase()}::${dueKey}`;
-      if (item.recordId && existingTaskSigSet.has(sig)) tasksSkipped += 1;
-      else tasksCreated += 1;
-    }
-    return {
-      activitiesCreated,
-      activitiesSkipped,
-      activitiesOrphaned,
-      tasksCreated,
-      tasksSkipped,
-      tasksOrphaned,
-    };
-  }
-
-  // Commit path: batched inserts with ON CONFLICT DO NOTHING for keyed activities
-  if (dedupedKeyedActivities.length > 0) {
-    const insRes = await client.query<{
-      id: string;
-      source_external_id: string;
-      created_at: string;
-    }>(
-      `INSERT INTO public.crm_activities
-         (org_id, object_slug, record_id, kind, summary, body_text, visibility_level, actor_kind, actor_id, occurred_at, source_vendor, source_external_id)
-       SELECT $1, u.object_slug, u.record_id, u.kind, u.summary, u.body_text, 'workspace', $10, u.actor_id, COALESCE(u.occurred_at, now()), $11, u.source_external_id
-       FROM unnest(
-         $2::text[], $3::uuid[], $4::text[], $5::text[], $6::text[], $7::text[], $8::timestamptz[], $9::text[]
-       ) AS u(object_slug, record_id, kind, summary, body_text, actor_id, occurred_at, source_external_id)
-       ON CONFLICT (org_id, source_vendor, source_external_id)
-         WHERE source_vendor IS NOT NULL AND source_external_id IS NOT NULL
-       DO NOTHING
-       RETURNING id, source_external_id, created_at::text`,
-      [
-        ctx.orgId,
-        dedupedKeyedActivities.map((x) => x.objectSlug),
-        dedupedKeyedActivities.map((x) => x.recordId!),
-        dedupedKeyedActivities.map((x) => x.activity.kind),
-        dedupedKeyedActivities.map((x) => x.activity.summary),
-        dedupedKeyedActivities.map((x) => x.activity.body_text),
-        dedupedKeyedActivities.map((x) => x.activity.owner_id ?? migCtx.actorId),
-        dedupedKeyedActivities.map((x) => x.activity.occurred_at),
-        dedupedKeyedActivities.map((x) => x.activity.source_external_id!),
-        migCtx.actorKind,
-        input.source,
-      ],
-    );
-    const insertedByExtId = new Map(insRes.rows.map((r) => [r.source_external_id, r]));
-    for (const item of dedupedKeyedActivities) {
-      const ext = item.activity.source_external_id!;
-      const created = insertedByExtId.get(ext);
-      if (created) {
-        activitiesCreated += 1;
-        pushJobItem(txCtx, {
-          entityType: 'activity',
-          action: 'created',
-          recordId: created.id,
-          sourceRowNumber: item.activity.source_row_number,
-          sourceExternalId: ext,
-          reasonCode: null,
-          errorMessage: null,
-          beforeSnapshot: null,
-          recordUpdatedAtAfter: created.created_at,
-        });
-      } else {
-        activitiesSkipped += 1;
-        pushJobItem(txCtx, {
-          entityType: 'activity',
-          action: 'skipped',
-          recordId: null,
-          sourceRowNumber: item.activity.source_row_number,
-          sourceExternalId: ext,
-          reasonCode: 'duplicate_existing_activity',
-          errorMessage: `Activity external ID "${ext}" already exists`,
-          beforeSnapshot: null,
-          recordUpdatedAtAfter: null,
-        });
-      }
-    }
-  }
-
-  if (unkeyedActivities.length > 0) {
-    const insRes = await client.query<{ id: string; created_at: string }>(
-      `INSERT INTO public.crm_activities
-         (org_id, object_slug, record_id, kind, summary, body_text, visibility_level, actor_kind, actor_id, occurred_at, source_vendor)
-       SELECT $1, u.object_slug, u.record_id, u.kind, u.summary, u.body_text, 'workspace', $9, u.actor_id, COALESCE(u.occurred_at, now()), $10
-       FROM unnest(
-         $2::text[], $3::uuid[], $4::text[], $5::text[], $6::text[], $7::text[], $8::timestamptz[]
-       ) AS u(object_slug, record_id, kind, summary, body_text, actor_id, occurred_at)
-       RETURNING id, created_at::text`,
-      [
-        ctx.orgId,
-        unkeyedActivities.map((x) => x.objectSlug),
-        unkeyedActivities.map((x) => x.recordId!),
-        unkeyedActivities.map((x) => x.activity.kind),
-        unkeyedActivities.map((x) => x.activity.summary),
-        unkeyedActivities.map((x) => x.activity.body_text),
-        unkeyedActivities.map((x) => x.activity.owner_id ?? migCtx.actorId),
-        unkeyedActivities.map((x) => x.activity.occurred_at),
-        migCtx.actorKind,
-        input.source,
-      ],
-    );
-    insRes.rows.forEach((r, idx) => {
-      activitiesCreated += 1;
-      const src = unkeyedActivities[idx]!;
-      pushJobItem(txCtx, {
-        entityType: 'activity',
-        action: 'created',
-        recordId: r.id,
-        sourceRowNumber: src.activity.source_row_number,
-        sourceExternalId: null,
-        reasonCode: null,
-        errorMessage: null,
-        beforeSnapshot: null,
-        recordUpdatedAtAfter: r.created_at,
-      });
-    });
-  }
-
-  if (dedupedTasks.length > 0) {
-    const taskRecordIds = [...new Set(dedupedTasks.map((t) => t.recordId!).filter(Boolean))];
-    const existingTaskSigSet = new Set<string>();
-    if (taskRecordIds.length > 0) {
-      const exTaskRes = await client.query<{
-        object_slug: string | null;
-        record_id: string | null;
-        title: string;
-        due_at: string | null;
-      }>(
-        `SELECT object_slug, record_id, title, due_at::text
-         FROM public.crm_tasks
-         WHERE record_id = ANY($1::uuid[])`,
-        [taskRecordIds],
-      );
-      for (const r of exTaskRes.rows) {
-        const dueKey = r.due_at ? new Date(r.due_at).toISOString() : '';
-        existingTaskSigSet.add(`${r.object_slug ?? ''}::${r.record_id ?? ''}::${r.title.trim().toLowerCase()}::${dueKey}`);
-      }
-    }
-
-    const toInsertTasks: ResolvedTargetItem[] = [];
-    for (const item of dedupedTasks) {
-      const dueKey = item.activity.due_at ? new Date(item.activity.due_at).toISOString() : '';
-      const sig = `${item.objectSlug}::${item.recordId!}::${item.activity.summary.trim().toLowerCase()}::${dueKey}`;
-      if (existingTaskSigSet.has(sig)) {
-        tasksSkipped += 1;
-        pushJobItem(txCtx, {
-          entityType: 'task',
-          action: 'skipped',
-          recordId: null,
-          sourceRowNumber: item.activity.source_row_number,
-          sourceExternalId: item.activity.source_external_id,
-          reasonCode: 'duplicate_existing_task',
-          errorMessage: `Task "${item.activity.summary}" already exists on target record`,
-          beforeSnapshot: null,
-          recordUpdatedAtAfter: null,
-        });
-      } else {
-        existingTaskSigSet.add(sig);
-        toInsertTasks.push(item);
-      }
-    }
-
-    if (toInsertTasks.length > 0) {
-      const tRes = await client.query<{ id: string; updated_at: string }>(
-        `INSERT INTO public.crm_tasks
-           (org_id, object_slug, record_id, title, status, priority, assignee_id, due_at)
-         SELECT $1, u.object_slug, u.record_id, u.title, u.status, u.priority, u.assignee_id, u.due_at
-         FROM unnest(
-           $2::text[], $3::uuid[], $4::text[], $5::text[], $6::text[], $7::text[], $8::timestamptz[]
-         ) AS u(object_slug, record_id, title, status, priority, assignee_id, due_at)
-         RETURNING id, updated_at::text`,
-        [
-          ctx.orgId,
-          toInsertTasks.map((x) => x.objectSlug),
-          toInsertTasks.map((x) => x.recordId!),
-          toInsertTasks.map((x) => x.activity.summary),
-          toInsertTasks.map((x) => x.activity.task_status),
-          toInsertTasks.map((x) => x.activity.task_priority),
-          toInsertTasks.map((x) => x.activity.owner_id ?? migCtx.actorId),
-          toInsertTasks.map((x) => x.activity.due_at ?? x.activity.occurred_at),
-        ],
-      );
-      tRes.rows.forEach((r, idx) => {
-        tasksCreated += 1;
-        const src = toInsertTasks[idx]!;
-        pushJobItem(txCtx, {
-          entityType: 'task',
-          action: 'created',
-          recordId: r.id,
-          sourceRowNumber: src.activity.source_row_number,
-          sourceExternalId: src.activity.source_external_id,
-          reasonCode: null,
-          errorMessage: null,
-          beforeSnapshot: null,
-          recordUpdatedAtAfter: r.updated_at,
-        });
-      });
-    }
-  }
-
-  return {
-    activitiesCreated,
-    activitiesSkipped,
-    activitiesOrphaned,
-    tasksCreated,
-    tasksSkipped,
-    tasksOrphaned,
-  };
-}
-
 async function migrateStandaloneListsTx(
   txCtx: MigrationTxContext,
   rows: readonly StandaloneListRow[],
@@ -1719,11 +1176,42 @@ async function migrateStandaloneListsTx(
       for (const item of resolved) {
         const targetKey = item.recordId ?? item.row.externalId ?? item.row.email ?? item.row.domain ?? String(item.row.sourceRowNumber);
         const dedupeKey = `${item.row.listSlug}:${targetKey}`;
-        if (seenEntryKeys.has(dedupeKey)) continue;
+        if (seenEntryKeys.has(dedupeKey)) {
+          pushPlanDisposition(txCtx, {
+            entityType: 'list_entry',
+            action: 'skipped',
+            sourceRowNumber: item.row.sourceRowNumber,
+            sourceExternalId: item.row.externalId,
+            targetRecordId: item.recordId,
+            targetUpdatedAt: null,
+            reasonCode: 'duplicate_in_batch',
+          });
+          continue;
+        }
         seenEntryKeys.add(dedupeKey);
         const exListId = existingListIdBySlug.get(item.row.listSlug);
-        if (exListId && item.recordId && existingEntryKeys.has(`${exListId}:${item.recordId}`)) continue;
+        if (exListId && item.recordId && existingEntryKeys.has(`${exListId}:${item.recordId}`)) {
+          pushPlanDisposition(txCtx, {
+            entityType: 'list_entry',
+            action: 'unchanged',
+            sourceRowNumber: item.row.sourceRowNumber,
+            sourceExternalId: item.row.externalId,
+            targetRecordId: item.recordId,
+            targetUpdatedAt: null,
+            reasonCode: 'already_member',
+          });
+          continue;
+        }
         newEntriesCount += 1;
+        pushPlanDisposition(txCtx, {
+          entityType: 'list_entry',
+          action: 'created',
+          sourceRowNumber: item.row.sourceRowNumber,
+          sourceExternalId: item.row.externalId,
+          targetRecordId: item.recordId,
+          targetUpdatedAt: null,
+          reasonCode: null,
+        });
       }
       return {
         listsCreated: newListsCount,
@@ -1901,6 +1389,7 @@ async function runMigrationPipelineTx(
   dedupeConflicts: MigrationDedupeConflict[];
   warnings: string[];
   jobItems: MigrationJobItemRecordInput[];
+  planDispositions: MigrationPlanDisposition[];
   netInsertedRecords: number;
 }> {
   const combineByEntity = (entityType: MigrationV2ChunkEntityType) =>
@@ -2023,6 +1512,7 @@ async function runMigrationPipelineTx(
     validStagesByPipeline: stagesByPipeline,
     numberFormat: options.number_format,
     dateFormat: options.date_format,
+    timezone: options.timezone,
     stageMap: options.stage_map,
     ownerMap: options.owner_map,
     pipelineMap: options.pipeline_map,
@@ -2068,6 +1558,7 @@ async function runMigrationPipelineTx(
   const initialActiveRecords = !opts.dryRun ? await countActiveRecordsTx(client) : 0;
 
   const jobItems: MigrationJobItemRecordInput[] = [];
+  const planDispositions: MigrationPlanDisposition[] = [];
   const dedupeConflicts: MigrationDedupeConflict[] = [];
   const orphanedAssociations: MigrationV2OrphanedAssociation[] = [];
 
@@ -2084,6 +1575,7 @@ async function runMigrationPipelineTx(
       dryRun: opts.dryRun,
       numberFormat: options.number_format,
       dateFormat: options.date_format,
+      timezone: options.timezone,
       confirmAmbiguousMatches: options.confirm_ambiguous_matches,
       dedupeStrategy: options.dedupe_strategy,
       stageMap: options.stage_map,
@@ -2125,7 +1617,9 @@ async function runMigrationPipelineTx(
     dryPersonKeyByExtId: new Map(),
     dealIdByExtId: new Map(),
     dryDealKeyByExtId: new Map(),
+    migrationJobId: job.id,
     jobItems,
+    planDispositions,
     dedupeConflicts,
     orphanedAssociations,
     resolveRowOrigin,
@@ -2297,8 +1791,93 @@ async function runMigrationPipelineTx(
     dedupeConflicts,
     warnings: txCtx.warnings,
     jobItems,
+    planDispositions,
     netInsertedRecords: txCtx.netInsertedRecords,
   };
+}
+
+function buildPlanEstimatedCounts(
+  exec: {
+    jobItems: readonly MigrationJobItemRecordInput[];
+    activitiesSkipped: number;
+    activitiesOrphaned: number;
+    tasksSkipped: number;
+    tasksOrphaned: number;
+    listEntriesOrphaned: number;
+  },
+  wouldCreate: Record<MigrationV2ItemEntityType, number>,
+  wouldUpdate: Record<MigrationV2ItemEntityType, number>,
+): Record<MigrationV2ItemEntityType, MigrationV2EntityCounts> {
+  const estimatedCounts = emptyEntityCounts();
+  for (const item of exec.jobItems) {
+    if (
+      item.action === 'unchanged' ||
+      item.action === 'skipped' ||
+      item.action === 'rejected' ||
+      item.action === 'orphaned' ||
+      item.action === 'suppressed'
+    ) {
+      estimatedCounts[item.entityType][item.action] += 1;
+    }
+  }
+  for (const entity of ALL_ITEM_ENTITY_TYPES) {
+    estimatedCounts[entity].created = wouldCreate[entity];
+    estimatedCounts[entity].updated = wouldUpdate[entity];
+  }
+  estimatedCounts.activity.skipped = Math.max(estimatedCounts.activity.skipped, exec.activitiesSkipped);
+  estimatedCounts.activity.orphaned = Math.max(estimatedCounts.activity.orphaned, exec.activitiesOrphaned);
+  estimatedCounts.task.skipped = Math.max(estimatedCounts.task.skipped, exec.tasksSkipped);
+  estimatedCounts.task.orphaned = Math.max(estimatedCounts.task.orphaned, exec.tasksOrphaned);
+  estimatedCounts.list_entry.orphaned = Math.max(estimatedCounts.list_entry.orphaned, exec.listEntriesOrphaned);
+  return estimatedCounts;
+}
+
+/**
+ * Strengthened plan digest binding chunk hashes, normalized options, entity counts,
+ * AND every resolved target record ID, target `updated_at` version, and per-row disposition
+ * so any intervening edit to matched records invalidates `plan_sha256` before commit.
+ */
+function computeMigrationPlanHash(input: {
+  jobId: string;
+  source: MigrationV2Source;
+  fileHashes: Record<string, unknown>;
+  options: MigrationV2Options;
+  wouldCreate: Record<MigrationV2ItemEntityType, number>;
+  wouldUpdate: Record<MigrationV2ItemEntityType, number>;
+  estimatedCounts: Record<MigrationV2ItemEntityType, MigrationV2EntityCounts>;
+  dispositions: readonly MigrationPlanDisposition[];
+}): string {
+  const sortedDispositions = [...input.dispositions].sort((a, b) => {
+    const cmp = (x: string | number | null, y: string | number | null): number => {
+      if (x === y) return 0;
+      if (x === null) return -1;
+      if (y === null) return 1;
+      return x < y ? -1 : 1;
+    };
+    return (
+      cmp(a.entity_type, b.entity_type) ||
+      cmp(a.chunk_index, b.chunk_index) ||
+      cmp(a.source_row_number, b.source_row_number) ||
+      cmp(a.source_external_id, b.source_external_id) ||
+      cmp(a.action, b.action) ||
+      cmp(a.target_record_id, b.target_record_id) ||
+      cmp(a.target_updated_at, b.target_updated_at) ||
+      cmp(a.reason_code, b.reason_code)
+    );
+  });
+  return sha256Hex(
+    JSON.stringify({
+      version: 2,
+      job_id: input.jobId,
+      source: input.source,
+      file_hashes: input.fileHashes,
+      options: input.options,
+      would_create: input.wouldCreate,
+      would_update: input.wouldUpdate,
+      estimated_counts: input.estimatedCounts,
+      dispositions: sortedDispositions,
+    }),
+  );
 }
 
 function buildTotalsByEntityFromCounts(
@@ -2717,14 +2296,84 @@ export async function stageMigrationChunk(
     if (!jobRow) {
       throw new CrmDomainError(404, 'MIGRATION_JOB_NOT_FOUND', `Migration job '${jobId}' not found`);
     }
-    const status = String(jobRow.status);
-    if (status === 'completed' || status === 'rolled_back' || status === 'partially_rolled_back') {
+    const status = String(jobRow.status) as MigrationV2JobStatus;
+    if (isTerminalMigrationStatus(status)) {
       throw new CrmDomainError(
         409,
         'MIGRATION_JOB_LOCKED',
         `Cannot stage chunks on migration job '${jobId}' with status '${status}'`,
         { job_id: jobId, status },
       );
+    }
+
+    const existingOpts =
+      jobRow.options_json && typeof jobRow.options_json === 'object' && !Array.isArray(jobRow.options_json)
+        ? { ...(jobRow.options_json as Record<string, unknown>) }
+        : {};
+    const existingManifest =
+      existingOpts.manifest && typeof existingOpts.manifest === 'object' && !Array.isArray(existingOpts.manifest)
+        ? { ...(existingOpts.manifest as Record<string, Record<string, unknown>>) }
+        : {};
+
+    const stateCheckRes = await client.query<{
+      existing_chunk: Record<string, unknown> | null;
+      committed_chunks_count: number;
+      active_committed_items_count: number;
+    }>(
+      `SELECT
+         (SELECT row_to_json(ch)
+          FROM public.crm_migration_job_chunks ch
+          WHERE ch.job_id = $1::uuid AND ch.entity_type = $2 AND ch.chunk_index = $3
+          LIMIT 1) AS existing_chunk,
+         (SELECT count(*)::int
+          FROM public.crm_migration_job_chunks ch
+          WHERE ch.job_id = $1::uuid AND ch.status = 'committed') AS committed_chunks_count,
+         (SELECT count(*)::int
+          FROM public.crm_migration_job_items it
+          WHERE it.job_id = $1::uuid
+            AND it.action IN ('created', 'updated')
+            AND it.reverted_at IS NULL) AS active_committed_items_count`,
+      [jobId, input.entityType, input.chunkIndex],
+    );
+    const stateCheck = stateCheckRes.rows[0];
+    const existingChunk = stateCheck?.existing_chunk ?? null;
+    const hasCommittedWork =
+      Number(stateCheck?.committed_chunks_count ?? 0) > 0 ||
+      Number(stateCheck?.active_committed_items_count ?? 0) > 0;
+
+    if (existingChunk && String(existingChunk.status) === 'committed') {
+      const existingSha = String(existingChunk.file_sha256 ?? '').toLowerCase();
+      if (existingSha === expectedSha) {
+        if (input.totalChunks !== undefined || input.expectedRows !== undefined) {
+          assertFrozenManifestEntryUnchanged(jobId, existingManifest, input.entityType, {
+            totalChunks: input.totalChunks,
+            expectedRows: input.expectedRows,
+          });
+        }
+        return {
+          chunk: normalizeChunkRow(existingChunk),
+          job: normalizeJobRow(jobRow),
+        };
+      }
+      throw new CrmDomainError(
+        409,
+        'COMMITTED_CHUNK_IMMUTABLE',
+        `Chunk ${input.entityType}[${input.chunkIndex}] on migration job '${jobId}' is already committed and cannot be overwritten with a different payload`,
+        {
+          job_id: jobId,
+          entity_type: input.entityType,
+          chunk_index: input.chunkIndex,
+          committed_sha256: existingSha,
+          incoming_sha256: expectedSha,
+        },
+      );
+    }
+
+    if (hasCommittedWork && (input.totalChunks !== undefined || input.expectedRows !== undefined)) {
+      assertFrozenManifestEntryUnchanged(jobId, existingManifest, input.entityType, {
+        totalChunks: input.totalChunks,
+        expectedRows: input.expectedRows,
+      });
     }
 
     const chunkRes = await client.query<Record<string, unknown>>(
@@ -2739,9 +2388,18 @@ export async function stageMigrationChunk(
          status = 'staged',
          committed_at = NULL,
          payload_purged_at = NULL
+       WHERE public.crm_migration_job_chunks.status <> 'committed'
        RETURNING org_id, job_id, entity_type, chunk_index, file_sha256, row_start, row_count, status, committed_at, payload_purged_at, created_at`,
       [ctx.orgId, jobId, input.entityType, input.chunkIndex, expectedSha, rowStart, rowCount, input.csvText],
     );
+    if (!chunkRes.rows[0]) {
+      throw new CrmDomainError(
+        409,
+        'COMMITTED_CHUNK_IMMUTABLE',
+        `Chunk ${input.entityType}[${input.chunkIndex}] on migration job '${jobId}' is already committed and immutable`,
+        { job_id: jobId, entity_type: input.entityType, chunk_index: input.chunkIndex },
+      );
+    }
 
     const allChunksRes = await client.query<RawChunkRow>(
       `SELECT org_id, job_id, entity_type, chunk_index, file_sha256, row_start, row_count, ''::text AS payload_csv, status, committed_at::text, payload_purged_at::text, created_at::text
@@ -2752,15 +2410,7 @@ export async function stageMigrationChunk(
     );
     const fileHashes = buildFileHashesSummary(allChunksRes.rows);
 
-    const existingOpts =
-      jobRow.options_json && typeof jobRow.options_json === 'object' && !Array.isArray(jobRow.options_json)
-        ? { ...(jobRow.options_json as Record<string, unknown>) }
-        : {};
     if (input.totalChunks !== undefined || input.expectedRows !== undefined) {
-      const existingManifest =
-        existingOpts.manifest && typeof existingOpts.manifest === 'object' && !Array.isArray(existingOpts.manifest)
-          ? { ...(existingOpts.manifest as Record<string, Record<string, unknown>>) }
-          : {};
       existingManifest[input.entityType] = {
         ...(existingManifest[input.entityType] ?? {}),
         ...(input.totalChunks !== undefined ? { total_chunks: input.totalChunks } : {}),
@@ -2769,7 +2419,8 @@ export async function stageMigrationChunk(
       existingOpts.manifest = existingManifest;
     }
 
-    const nextStatus = status === 'partial' ? 'partial' : 'staging';
+    const nextStatus = resolvePostStageStatus(status, hasCommittedWork);
+    assertMigrationTransition(jobId, status, nextStatus, { hasCommittedWork });
     const updatedJobRes = await client.query<Record<string, unknown>>(
       `UPDATE public.crm_migration_jobs
        SET file_hashes_json = $2::jsonb,
@@ -2782,7 +2433,7 @@ export async function stageMigrationChunk(
     );
 
     return {
-      chunk: normalizeChunkRow(chunkRes.rows[0]!),
+      chunk: normalizeChunkRow(chunkRes.rows[0]),
       job: normalizeJobRow(updatedJobRes.rows[0]!),
     };
   });
@@ -2805,6 +2456,7 @@ export async function planMigrationJob(
       throw new CrmDomainError(404, 'MIGRATION_JOB_NOT_FOUND', `Migration job '${jobId}' not found`);
     }
     const job = normalizeJobRow(jobRow);
+    const storedOptions = mergeMigrationOptions(job.options_json);
     const options = mergeMigrationOptions(job.options_json, override);
 
     const chunksRes = await client.query<RawChunkRow>(
@@ -2814,11 +2466,36 @@ export async function planMigrationJob(
        ORDER BY entity_type ASC, chunk_index ASC`,
       [jobId],
     );
+    const activeItemsRes = await client.query<{ cnt: number }>(
+      `SELECT count(*)::int AS cnt
+       FROM public.crm_migration_job_items
+       WHERE job_id = $1::uuid
+         AND action IN ('created', 'updated')
+         AND reverted_at IS NULL`,
+      [jobId],
+    );
     const chunks = chunksRes.rows;
-    validateChunkManifest(chunks, options);
-    const fileHashes = buildFileHashesSummary(chunks);
+    const alreadyCommittedChunks = chunks.filter((c) => c.status === 'committed');
+    const pendingChunks = chunks
+      .filter((c) => c.status === 'staged')
+      .sort(
+        (a, b) =>
+          CHUNK_ENTITY_RANK[a.entity_type] - CHUNK_ENTITY_RANK[b.entity_type] ||
+          Number(a.chunk_index) - Number(b.chunk_index),
+      );
+    const hasCommittedWork =
+      alreadyCommittedChunks.length > 0 || Number(activeItemsRes.rows[0]?.cnt ?? 0) > 0;
 
-    const exec = await runMigrationPipelineTx(pool, client, ctx, job, chunks, options, {
+    if (hasCommittedWork) {
+      assertFrozenMigrationOptionsUnchanged(jobId, storedOptions, options);
+    }
+
+    const chunksToPlan = alreadyCommittedChunks.length > 0 ? pendingChunks : chunks;
+    validateChunkManifest(chunks, options, { requireNonPurgedFor: chunksToPlan });
+    const fileHashes = buildFileHashesSummary(chunks);
+    const planFileHashes = buildFileHashesSummary(chunksToPlan);
+
+    const exec = await runMigrationPipelineTx(pool, client, ctx, job, chunksToPlan, options, {
       dryRun: true,
       quotaCache,
     });
@@ -2838,21 +2515,7 @@ export async function planMigrationJob(
     wouldUpdate.person = exec.peopleUpdated;
     wouldUpdate.deal = exec.dealsUpdated;
 
-    const estimatedCounts = emptyEntityCounts();
-    for (const item of exec.jobItems) {
-      if (item.action === 'unchanged' || item.action === 'skipped' || item.action === 'rejected' || item.action === 'orphaned' || item.action === 'suppressed') {
-        estimatedCounts[item.entityType][item.action] += 1;
-      }
-    }
-    for (const entity of ALL_ITEM_ENTITY_TYPES) {
-      estimatedCounts[entity].created = wouldCreate[entity];
-      estimatedCounts[entity].updated = wouldUpdate[entity];
-    }
-    estimatedCounts.activity.skipped = Math.max(estimatedCounts.activity.skipped, exec.activitiesSkipped);
-    estimatedCounts.activity.orphaned = Math.max(estimatedCounts.activity.orphaned, exec.activitiesOrphaned);
-    estimatedCounts.task.skipped = Math.max(estimatedCounts.task.skipped, exec.tasksSkipped);
-    estimatedCounts.task.orphaned = Math.max(estimatedCounts.task.orphaned, exec.tasksOrphaned);
-    estimatedCounts.list_entry.orphaned = Math.max(estimatedCounts.list_entry.orphaned, exec.listEntriesOrphaned);
+    const estimatedCounts = buildPlanEstimatedCounts(exec, wouldCreate, wouldUpdate);
 
     const unmappedStages = [
       ...new Set(
@@ -2868,26 +2531,24 @@ export async function planMigrationJob(
       ),
     ).length;
 
-    const planSha = sha256Hex(
-      JSON.stringify({
-        job_id: job.id,
-        source: job.source,
-        file_hashes: fileHashes,
-        options,
-        would_create: wouldCreate,
-        would_update: wouldUpdate,
-      }),
-    );
+    const planSha = computeMigrationPlanHash({
+      jobId: job.id,
+      source: job.source,
+      fileHashes: planFileHashes,
+      options,
+      wouldCreate,
+      wouldUpdate,
+      estimatedCounts,
+      dispositions: exec.planDispositions,
+    });
 
     const storedFileHashes = {
       ...fileHashes,
       last_plan_sha256: planSha,
     };
 
-    const nextStatus: MigrationV2JobStatus =
-      job.status === 'completed' || job.status === 'rolled_back' || job.status === 'partially_rolled_back'
-        ? job.status
-        : 'planning';
+    const nextStatus = resolvePostPlanStatus(job.status, hasCommittedWork);
+    assertMigrationTransition(jobId, job.status, nextStatus, { hasCommittedWork });
 
     await client.query(
       `UPDATE public.crm_migration_jobs
@@ -2906,11 +2567,11 @@ export async function planMigrationJob(
       exec.inlineListEntriesCreated,
     );
 
-    return {
+    const planResult: MigrationV2PlanResult = {
       job_id: job.id,
       status: nextStatus,
       plan_sha256: planSha,
-      staged_chunks: chunks.length,
+      staged_chunks: chunksToPlan.length,
       dedupe_strategy: options.dedupe_strategy,
       would_create: wouldCreate,
       would_update: wouldUpdate,
@@ -2933,6 +2594,8 @@ export async function planMigrationJob(
       ambiguous_matches: ambiguousMatches,
       warnings: exec.warnings,
     };
+    migrationV2PlanResponseSchema.parse(planResult);
+    return planResult;
   });
 }
 
@@ -2977,6 +2640,13 @@ export async function commitMigrationJob(
         `Migration job '${jobId}' was already rolled back and cannot be re-committed`,
       );
     }
+    if (job.status === 'failed') {
+      throw new CrmDomainError(
+        409,
+        'MIGRATION_JOB_FAILED',
+        `Migration job '${jobId}' is in failed state and cannot be committed`,
+      );
+    }
 
     const chunksRes = await client.query<RawChunkRow>(
       `SELECT org_id, job_id, entity_type, chunk_index, file_sha256, row_start, row_count, payload_csv, status, committed_at::text, payload_purged_at::text, created_at::text
@@ -3007,55 +2677,43 @@ export async function commitMigrationJob(
     const alreadyCommittedChunks = chunks.filter((c) => c.status === 'committed');
 
     if (opts.expectedPlanSha256) {
-      const storedPlanSha =
-        typeof job.file_hashes_json?.last_plan_sha256 === 'string'
-          ? job.file_hashes_json.last_plan_sha256.toLowerCase()
-          : null;
-      if (alreadyCommittedChunks.length > 0 && storedPlanSha) {
-        if (storedPlanSha !== opts.expectedPlanSha256.toLowerCase()) {
-          throw new CrmDomainError(
-            409,
-            'PLAN_HASH_MISMATCH',
-            `Migration plan hash changed before resume commit (expected ${opts.expectedPlanSha256}, stored ${storedPlanSha})`,
-            { expected_plan_sha256: opts.expectedPlanSha256, current_plan_sha256: storedPlanSha },
-          );
-        }
-      } else {
-        const dryExec = await runMigrationPipelineTx(pool, client, ctx, job, chunks, options, {
-          dryRun: true,
-          quotaCache,
-        });
-        const dryCreate = emptyNumberByEntity();
-        dryCreate.company = dryExec.companiesCreated;
-        dryCreate.person = dryExec.peopleCreated;
-        dryCreate.deal = dryExec.dealsCreated;
-        dryCreate.activity = dryExec.activitiesCreated;
-        dryCreate.task = dryExec.tasksCreated;
-        dryCreate.list = dryExec.listsCreated;
-        dryCreate.list_entry = dryExec.listEntriesCreated;
-        dryCreate.custom_field = dryExec.customFieldsToRegister.length;
-        const dryUpdate = emptyNumberByEntity();
-        dryUpdate.company = dryExec.companiesUpdated;
-        dryUpdate.person = dryExec.peopleUpdated;
-        dryUpdate.deal = dryExec.dealsUpdated;
-        const currentPlanSha = sha256Hex(
-          JSON.stringify({
-            job_id: job.id,
-            source: job.source,
-            file_hashes: fileHashes,
-            options,
-            would_create: dryCreate,
-            would_update: dryUpdate,
-          }),
+      const planChunks = alreadyCommittedChunks.length > 0 ? pendingChunks : chunks;
+      const planFileHashes = buildFileHashesSummary(planChunks);
+      const dryExec = await runMigrationPipelineTx(pool, client, ctx, job, planChunks, options, {
+        dryRun: true,
+        quotaCache,
+      });
+      const dryCreate = emptyNumberByEntity();
+      dryCreate.company = dryExec.companiesCreated;
+      dryCreate.person = dryExec.peopleCreated;
+      dryCreate.deal = dryExec.dealsCreated;
+      dryCreate.activity = dryExec.activitiesCreated;
+      dryCreate.task = dryExec.tasksCreated;
+      dryCreate.list = dryExec.listsCreated;
+      dryCreate.list_entry = dryExec.listEntriesCreated;
+      dryCreate.custom_field = dryExec.customFieldsToRegister.length;
+      const dryUpdate = emptyNumberByEntity();
+      dryUpdate.company = dryExec.companiesUpdated;
+      dryUpdate.person = dryExec.peopleUpdated;
+      dryUpdate.deal = dryExec.dealsUpdated;
+      const dryEstimatedCounts = buildPlanEstimatedCounts(dryExec, dryCreate, dryUpdate);
+      const currentPlanSha = computeMigrationPlanHash({
+        jobId: job.id,
+        source: job.source,
+        fileHashes: planFileHashes,
+        options,
+        wouldCreate: dryCreate,
+        wouldUpdate: dryUpdate,
+        estimatedCounts: dryEstimatedCounts,
+        dispositions: dryExec.planDispositions,
+      });
+      if (currentPlanSha !== opts.expectedPlanSha256.toLowerCase()) {
+        throw new CrmDomainError(
+          409,
+          'PLAN_HASH_MISMATCH',
+          `Migration plan hash changed before commit (expected ${opts.expectedPlanSha256}, current ${currentPlanSha}); re-run /plan before committing`,
+          { expected_plan_sha256: opts.expectedPlanSha256, current_plan_sha256: currentPlanSha },
         );
-        if (currentPlanSha !== opts.expectedPlanSha256.toLowerCase()) {
-          throw new CrmDomainError(
-            409,
-            'PLAN_HASH_MISMATCH',
-            `Migration plan hash changed before commit (expected ${opts.expectedPlanSha256}, current ${currentPlanSha}); re-run /plan before committing`,
-            { expected_plan_sha256: opts.expectedPlanSha256, current_plan_sha256: currentPlanSha },
-          );
-        }
       }
     }
 
@@ -3128,6 +2786,31 @@ export async function commitMigrationJob(
           exec.jobItems.map((i) => i.recordUpdatedAtAfter),
         ],
       );
+
+      // Persist durable source-identity mappings for created/updated keyed entities in ONE batched upsert
+      const identityEntries: SourceIdentityEntry[] = [];
+      for (const item of exec.jobItems) {
+        if (item.action !== 'created' && item.action !== 'updated') continue;
+        if (!item.recordId || !item.sourceExternalId?.trim()) continue;
+        if (
+          item.entityType === 'company' ||
+          item.entityType === 'person' ||
+          item.entityType === 'deal' ||
+          item.entityType === 'list'
+        ) {
+          identityEntries.push({
+            sourceProvider: job.source,
+            sourceObjectType: item.entityType,
+            sourceRecordId: item.sourceExternalId.trim(),
+            targetEntityType: item.entityType,
+            targetRecordId: item.recordId,
+            lastJobId: jobId,
+          });
+        }
+      }
+      if (identityEntries.length > 0) {
+        await upsertSourceIdentitiesTx(client, ctx.orgId, identityEntries);
+      }
     }
 
     // Mark ONLY the committed batch of chunks as 'committed'
@@ -3217,6 +2900,7 @@ export async function commitMigrationJob(
 
     const afterTotals = await snapshotOrgTotalsTx(client);
     const nextStatus: MigrationV2JobStatus = remainingChunks > 0 ? 'partial' : 'completed';
+    assertMigrationTransition(jobId, job.status, nextStatus, { hasCommittedWork: true });
     const committedAt = nextStatus === 'completed' ? new Date().toISOString() : job.committed_at;
     const jobStub: MigrationV2Job = {
       ...job,
@@ -3705,6 +3389,227 @@ async function restoreUpdatedPeopleTx(
   return res.rows.length;
 }
 
+interface SnapshottedEmailIdentity {
+  email_norm: string;
+  is_primary: boolean;
+  source: string;
+  updated_at?: string;
+}
+
+function extractPriorEmailIdentitiesFromSnapshot(
+  snapshot: Record<string, unknown>,
+): Array<{ email_norm: string; is_primary: boolean; source: string }> {
+  if (Array.isArray(snapshot.email_identities)) {
+    const out: Array<{ email_norm: string; is_primary: boolean; source: string }> = [];
+    for (const raw of snapshot.email_identities) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const r = raw as Record<string, unknown>;
+      const emailNorm = typeof r.email_norm === 'string' ? r.email_norm.trim().toLowerCase() : '';
+      if (!emailNorm) continue;
+      out.push({
+        email_norm: emailNorm,
+        is_primary: Boolean(r.is_primary),
+        source: typeof r.source === 'string' && r.source.trim() ? r.source.trim().slice(0, 80) : 'crm',
+      });
+    }
+    return out;
+  }
+  // Fallback for pre-0043 snapshots lacking explicit email_identities: reconstruct from primary + emails_json
+  const primary =
+    typeof snapshot.primary_email_norm === 'string' ? snapshot.primary_email_norm.trim().toLowerCase() : '';
+  const all = new Set<string>();
+  if (primary) all.add(primary);
+  if (Array.isArray(snapshot.emails_json)) {
+    for (const e of snapshot.emails_json) {
+      if (typeof e === 'string' && e.trim()) all.add(e.trim().toLowerCase());
+    }
+  }
+  return [...all]
+    .sort()
+    .map((email_norm) => ({ email_norm, is_primary: email_norm === primary, source: 'crm' }));
+}
+
+/**
+ * Detects intervening manual edits to `public.crm_contact_email_identities` after migration commit
+ * in ONE batched SQL query (0 DB loops): checks added aliases, removed aliases, primary changes,
+ * and post-import `updated_at` bumps.
+ */
+async function detectModifiedEmailIdentitiesTx(
+  client: PoolClient,
+  personItems: readonly JobItemRow[],
+): Promise<MigrationV2RollbackConflict[]> {
+  if (personItems.length === 0) return [];
+  const personIds = [...new Set(personItems.map((i) => i.record_id))];
+  const curRes = await client.query<{
+    person_id: string;
+    email_norm: string;
+    is_primary: boolean;
+    source: string;
+    updated_at: string;
+  }>(
+    `SELECT person_id, email_norm, is_primary, source, updated_at::text
+     FROM public.crm_contact_email_identities
+     WHERE person_id = ANY($1::uuid[])
+     ORDER BY person_id ASC, email_norm ASC`,
+    [personIds],
+  );
+  const currentByPerson = new Map<
+    string,
+    Array<{ email_norm: string; is_primary: boolean; source: string; updated_at: string }>
+  >();
+  for (const row of curRes.rows) {
+    const list = currentByPerson.get(row.person_id) ?? [];
+    list.push({
+      email_norm: row.email_norm.toLowerCase(),
+      is_primary: Boolean(row.is_primary),
+      source: row.source,
+      updated_at: row.updated_at,
+    });
+    currentByPerson.set(row.person_id, list);
+  }
+
+  const conflicts: MigrationV2RollbackConflict[] = [];
+  for (const item of personItems) {
+    const currentRows = currentByPerson.get(item.record_id) ?? [];
+    const postSnapRaw = item.before_snapshot_json?.__post_import_email_identities;
+    if (Array.isArray(postSnapRaw)) {
+      const expectedByEmail = new Map<string, SnapshottedEmailIdentity>();
+      for (const raw of postSnapRaw) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const r = raw as Record<string, unknown>;
+        const em = typeof r.email_norm === 'string' ? r.email_norm.trim().toLowerCase() : '';
+        if (!em) continue;
+        expectedByEmail.set(em, {
+          email_norm: em,
+          is_primary: Boolean(r.is_primary),
+          source: typeof r.source === 'string' ? r.source : 'crm',
+          updated_at: typeof r.updated_at === 'string' ? r.updated_at : undefined,
+        });
+      }
+      const currentByEmail = new Map(currentRows.map((r) => [r.email_norm, r]));
+      const added: string[] = [];
+      const removed: string[] = [];
+      const modified: string[] = [];
+
+      for (const [em, cur] of currentByEmail.entries()) {
+        const exp = expectedByEmail.get(em);
+        if (!exp) {
+          added.push(em);
+        } else if (cur.is_primary !== exp.is_primary) {
+          modified.push(em);
+        } else if (exp.updated_at && new Date(cur.updated_at).getTime() > new Date(exp.updated_at).getTime()) {
+          modified.push(em);
+        }
+      }
+      for (const em of expectedByEmail.keys()) {
+        if (!currentByEmail.has(em)) removed.push(em);
+      }
+
+      const diffCount = added.length + removed.length + modified.length;
+      if (diffCount > 0) {
+        const parts: string[] = [];
+        if (added.length > 0) parts.push(`added [${added.join(', ')}]`);
+        if (removed.length > 0) parts.push(`removed [${removed.join(', ')}]`);
+        if (modified.length > 0) parts.push(`modified [${modified.join(', ')}]`);
+        conflicts.push({
+          item_id: item.id,
+          entity_type: 'person',
+          record_id: item.record_id,
+          reason: `Email identities in crm_contact_email_identities modified after import (${parts.join('; ')})`,
+          dependent_table: 'crm_contact_email_identities',
+          dependent_count: diffCount,
+        });
+      }
+    } else if (item.record_updated_at_after) {
+      const expMs = new Date(item.record_updated_at_after).getTime();
+      const newer = currentRows.filter((r) => new Date(r.updated_at).getTime() > expMs);
+      if (newer.length > 0) {
+        conflicts.push({
+          item_id: item.id,
+          entity_type: 'person',
+          record_id: item.record_id,
+          reason: `Email identities in crm_contact_email_identities modified after import (${newer.map((n) => n.email_norm).join(', ')})`,
+          dependent_table: 'crm_contact_email_identities',
+          dependent_count: newer.length,
+        });
+      }
+    }
+  }
+  return conflicts;
+}
+
+/**
+ * Restores exact prior `public.crm_contact_email_identities` rows for updated people
+ * during rollback (removing any mistakenly imported aliases so operational email routing
+ * stops resolving them to the restored contact) while NEVER touching `crm_email_suppressions`.
+ * Executes in at most 2 batched SQL statements (0 DB loops).
+ */
+async function restoreUpdatedPersonEmailIdentitiesTx(
+  client: PoolClient,
+  orgId: string,
+  items: ReadonlyArray<{ recordId: string; snapshot: Record<string, unknown> }>,
+): Promise<void> {
+  if (items.length === 0) return;
+
+  const personIds: string[] = [];
+  const allowedEmailArraysJson: string[] = [];
+  const priorRowsToRestore: Array<{
+    personId: string;
+    emailNorm: string;
+    isPrimary: boolean;
+    source: string;
+  }> = [];
+
+  for (const item of items) {
+    const prior = extractPriorEmailIdentitiesFromSnapshot(item.snapshot);
+    personIds.push(item.recordId);
+    allowedEmailArraysJson.push(JSON.stringify(prior.map((p) => p.email_norm)));
+    for (const p of prior) {
+      priorRowsToRestore.push({
+        personId: item.recordId,
+        emailNorm: p.email_norm,
+        isPrimary: p.is_primary,
+        source: p.source,
+      });
+    }
+  }
+
+  // 1. Delete any email identities added by the migration that did not exist before import
+  await client.query(
+    `DELETE FROM public.crm_contact_email_identities AS i
+     USING unnest($1::uuid[], $2::jsonb[]) AS u(person_id, allowed_emails)
+     WHERE i.person_id = u.person_id
+       AND NOT EXISTS (
+         SELECT 1
+         FROM jsonb_array_elements_text(u.allowed_emails) AS a(email_norm)
+         WHERE a.email_norm = i.email_norm
+       )`,
+    [personIds, allowedEmailArraysJson],
+  );
+
+  // 2. Restore exact prior identity rows (including original is_primary flag and source)
+  if (priorRowsToRestore.length > 0) {
+    await client.query(
+      `INSERT INTO public.crm_contact_email_identities
+         (org_id, person_id, email_norm, is_primary, source, updated_at)
+       SELECT $1, u.person_id, u.email_norm, u.is_primary, u.source, now()
+       FROM unnest($2::uuid[], $3::text[], $4::boolean[], $5::text[])
+         AS u(person_id, email_norm, is_primary, source)
+       ON CONFLICT (org_id, person_id, email_norm) DO UPDATE SET
+         is_primary = EXCLUDED.is_primary,
+         source = EXCLUDED.source,
+         updated_at = now()`,
+      [
+        orgId,
+        priorRowsToRestore.map((r) => r.personId),
+        priorRowsToRestore.map((r) => r.emailNorm),
+        priorRowsToRestore.map((r) => r.isPrimary),
+        priorRowsToRestore.map((r) => r.source),
+      ],
+    );
+  }
+}
+
 async function restoreUpdatedCompaniesTx(
   client: PoolClient,
   items: ReadonlyArray<{ recordId: string; snapshot: Record<string, unknown> }>,
@@ -4137,33 +4042,6 @@ export async function rollbackMigrationJob(
     );
     const preservedSuppressionsCount = Number(suppCountRes.rows[0]?.cnt ?? 0);
 
-    if (job.status === 'rolled_back') {
-      return {
-        result: {
-          job_id: job.id,
-          status: 'rolled_back' as MigrationV2JobStatus,
-          dry_run: dryRun,
-          reverted_created: 0,
-          reverted_updated: 0,
-          skipped_modified: 0,
-          preserved_suppressions_count: preservedSuppressionsCount,
-          reverted_by_entity: {},
-          conflicts: [],
-          skipped_conflicts: [],
-        },
-        invalidateMeta: false,
-      };
-    }
-
-    if (job.status !== 'completed' && job.status !== 'partial' && job.status !== 'partially_rolled_back') {
-      throw new CrmDomainError(
-        409,
-        'MIGRATION_NOT_COMMITTED',
-        `Migration job '${jobId}' has status '${job.status}' and cannot be rolled back`,
-        { job_id: jobId, status: job.status },
-      );
-    }
-
     const itemsRes = await client.query<JobItemRow>(
       `SELECT id, entity_type, action, record_id, before_snapshot_json, record_updated_at_after::text
        FROM public.crm_migration_job_items
@@ -4174,7 +4052,52 @@ export async function rollbackMigrationJob(
        ORDER BY created_at DESC`,
       [jobId],
     );
+    const statsRes = await client.query<{ total_committed_items: number; committed_chunks: number }>(
+      `SELECT
+         (SELECT count(*)::int
+          FROM public.crm_migration_job_items
+          WHERE job_id = $1::uuid AND action IN ('created', 'updated') AND record_id IS NOT NULL) AS total_committed_items,
+         (SELECT count(*)::int
+          FROM public.crm_migration_job_chunks
+          WHERE job_id = $1::uuid AND status = 'committed') AS committed_chunks`,
+      [jobId],
+    );
     const items = itemsRes.rows;
+    const totalCommittedItemCount = Number(statsRes.rows[0]?.total_committed_items ?? 0);
+    const committedChunkCount = Number(statsRes.rows[0]?.committed_chunks ?? 0);
+
+    if (job.status === 'rolled_back' && items.length === 0) {
+      const alreadyRolledBack: MigrationV2RollbackResult = {
+        job_id: job.id,
+        status: 'rolled_back',
+        dry_run: dryRun,
+        reverted_created: 0,
+        reverted_updated: 0,
+        skipped_modified: 0,
+        preserved_suppressions_count: preservedSuppressionsCount,
+        reverted_by_entity: {},
+        conflicts: [],
+        skipped_conflicts: [],
+      };
+      migrationV2RollbackResponseSchema.parse(alreadyRolledBack);
+      return { result: alreadyRolledBack, invalidateMeta: false };
+    }
+
+    if (
+      !isMigrationRollbackEligible({
+        status: job.status,
+        activeCommittedItemCount: items.length,
+        totalCommittedItemCount,
+        committedChunkCount,
+      })
+    ) {
+      throw new CrmDomainError(
+        409,
+        'MIGRATION_NOT_COMMITTED',
+        `Migration job '${jobId}' has status '${job.status}' with no committed journal items and cannot be rolled back`,
+        { job_id: jobId, status: job.status },
+      );
+    }
 
     // Lock affected imported parent records FOR UPDATE in deterministic order so concurrent
     // post-migration quotes/edits cannot race rollback validation and deletion.
@@ -4211,6 +4134,10 @@ export async function rollbackMigrationJob(
     const modifiedConflicts: MigrationV2RollbackConflict[] = [
       ...(await detectModifiedRecordsTx(client, 'crm_companies', byEntity('company'))),
       ...(await detectModifiedRecordsTx(client, 'crm_people', byEntity('person'))),
+      ...(await detectModifiedEmailIdentitiesTx(
+        client,
+        items.filter((i) => i.entity_type === 'person'),
+      )),
       ...(await detectModifiedRecordsTx(client, 'crm_deals', byEntity('deal'))),
       ...(await detectModifiedRecordsTx(client, 'crm_tasks', byEntity('task'))),
       ...(await detectModifiedRecordsTx(client, 'crm_lists', byEntity('list'))),
@@ -4337,21 +4264,20 @@ export async function rollbackMigrationJob(
     const skippedModified = skipModified ? new Set(skippedConflicts.map((c) => c.item_id)).size : 0;
 
     if (dryRun) {
-      return {
-        result: {
-          job_id: job.id,
-          status: job.status,
-          dry_run: true,
-          reverted_created: actionableItems.filter((i) => i.action === 'created').length,
-          reverted_updated: actionableItems.filter((i) => i.action === 'updated').length,
-          skipped_modified: skippedModified,
-          preserved_suppressions_count: preservedSuppressionsCount,
-          reverted_by_entity: {},
-          conflicts,
-          skipped_conflicts: skippedConflicts,
-        },
-        invalidateMeta: false,
+      const dryResult: MigrationV2RollbackResult = {
+        job_id: job.id,
+        status: job.status,
+        dry_run: true,
+        reverted_created: actionableItems.filter((i) => i.action === 'created').length,
+        reverted_updated: actionableItems.filter((i) => i.action === 'updated').length,
+        skipped_modified: skippedModified,
+        preserved_suppressions_count: preservedSuppressionsCount,
+        reverted_by_entity: {},
+        conflicts,
+        skipped_conflicts: skippedConflicts,
       };
+      migrationV2RollbackResponseSchema.parse(dryResult);
+      return { result: dryResult, invalidateMeta: false };
     }
 
     const createdIdsOf = (et: MigrationV2ItemEntityType) => [
@@ -4451,8 +4377,11 @@ export async function rollbackMigrationJob(
     }
     if (dealsRestored + dealsDeleted > 0) revertedByEntity.deal = dealsRestored + dealsDeleted;
 
-    // People: restore updated people (NEVER weakening consent_state = 'withdrawn'), then reverse created people
-    const peopleRestored = await restoreUpdatedPeopleTx(client, updatedOf('person'));
+    // People: restore updated people (NEVER weakening consent_state = 'withdrawn') AND
+    // restore their exact prior crm_contact_email_identities rows, then reverse created people.
+    const updatedPeopleItems = updatedOf('person');
+    const peopleRestored = await restoreUpdatedPeopleTx(client, updatedPeopleItems);
+    await restoreUpdatedPersonEmailIdentitiesTx(client, ctx.orgId, updatedPeopleItems);
     revertedUpdated += peopleRestored;
     const peopleReversed = await reverseCreatedPeopleTx(client, createdIdsOf('person'));
     revertedCreated += peopleReversed;
@@ -4476,6 +4405,32 @@ export async function rollbackMigrationJob(
       revertedCreated += r.rows.length;
     }
 
+    // Clean up durable source-identity pointers for all reverted records
+    const revertedSourceIdentityTargets: Array<{
+      entityType: SourceIdentityObjectType;
+      recordId: string;
+      wasCreated: boolean;
+    }> = [];
+    for (const item of actionableItems) {
+      if (
+        item.entity_type === 'company' ||
+        item.entity_type === 'person' ||
+        item.entity_type === 'deal' ||
+        item.entity_type === 'activity' ||
+        item.entity_type === 'task' ||
+        item.entity_type === 'list'
+      ) {
+        revertedSourceIdentityTargets.push({
+          entityType: item.entity_type,
+          recordId: item.record_id,
+          wasCreated: item.action === 'created',
+        });
+      }
+    }
+    if (revertedSourceIdentityTargets.length > 0) {
+      await revertSourceIdentitiesOnRollbackTx(client, jobId, revertedSourceIdentityTargets);
+    }
+
     if (actionableItems.length > 0) {
       await client.query(
         `UPDATE public.crm_migration_job_items
@@ -4487,6 +4442,7 @@ export async function rollbackMigrationJob(
 
     const nextRollbackStatus: MigrationV2JobStatus =
       skippedConflicts.length > 0 ? 'partially_rolled_back' : 'rolled_back';
+    assertMigrationTransition(jobId, job.status, nextRollbackStatus, { hasCommittedWork: true });
 
     if (nextRollbackStatus === 'rolled_back') {
       await client.query(
@@ -4540,19 +4496,21 @@ export async function rollbackMigrationJob(
       ],
     );
 
+    const finalResult: MigrationV2RollbackResult = {
+      job_id: job.id,
+      status: nextRollbackStatus,
+      dry_run: false,
+      reverted_created: revertedCreated,
+      reverted_updated: revertedUpdated,
+      skipped_modified: skippedModified,
+      preserved_suppressions_count: finalPreservedSuppressions,
+      reverted_by_entity: revertedByEntity,
+      conflicts: force && !skipModified ? [] : conflicts,
+      skipped_conflicts: skippedConflicts,
+    };
+    migrationV2RollbackResponseSchema.parse(finalResult);
     return {
-      result: {
-        job_id: job.id,
-        status: nextRollbackStatus,
-        dry_run: false,
-        reverted_created: revertedCreated,
-        reverted_updated: revertedUpdated,
-        skipped_modified: skippedModified,
-        preserved_suppressions_count: finalPreservedSuppressions,
-        reverted_by_entity: revertedByEntity,
-        conflicts: force && !skipModified ? [] : conflicts,
-        skipped_conflicts: skippedConflicts,
-      },
+      result: finalResult,
       invalidateMeta: customFieldIds.length > 0 || listIds.length > 0,
     };
   });
@@ -4711,6 +4669,7 @@ export async function rollbackImportManifest(
       revertedCreated = await reverseCreatedCompaniesTx(client, createdIds);
     } else if (manifest.object_slug === 'person') {
       revertedUpdated = await restoreUpdatedPeopleTx(client, updatedPairs);
+      await restoreUpdatedPersonEmailIdentitiesTx(client, ctx.orgId, updatedPairs);
       revertedCreated = await reverseCreatedPeopleTx(client, createdIds);
     } else if (manifest.object_slug === 'deal') {
       revertedUpdated = await restoreUpdatedDealsTx(client, updatedPairs);

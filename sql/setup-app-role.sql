@@ -128,6 +128,7 @@ DECLARE
     'crm_migration_jobs',
     'crm_migration_job_chunks',
     'crm_migration_job_items',
+    'crm_migration_source_identities',
     'crm_mailbox_backfill_jobs',
     'crm_mailbox_reply_probes',
     'crm_record_merge_snapshots',

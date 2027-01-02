@@ -14,6 +14,8 @@ import {
   type SelectFieldOption,
 } from '@archwayai/ui/ui';
 import {
+  DEFAULT_MIGRATION_V2_CHUNK_MAX_BYTES,
+  DEFAULT_MIGRATION_V2_CHUNK_MAX_ROWS,
   splitCsvIntoChunks,
   type MigrationDateFormat,
   type MigrationNumberFormat,
@@ -51,7 +53,8 @@ const DEDUPE_STRATEGY_OPTIONS: readonly SelectFieldOption[] = [
   { value: 'fail', label: 'Fail on duplicates (block commit when conflicts exist)' },
 ];
 
-const DEFAULT_CHUNK_ROWS = 500;
+const DEFAULT_CHUNK_ROWS = DEFAULT_MIGRATION_V2_CHUNK_MAX_ROWS;
+const DEFAULT_CHUNK_BYTES = DEFAULT_MIGRATION_V2_CHUNK_MAX_BYTES;
 
 export interface KeyValueMappingRow {
   from: string;
@@ -882,7 +885,10 @@ export function MigrationStudioDialog({
 
       const stagedBatches = entityPayloads.map((e) => ({
         ...e,
-        chunks: splitCsvIntoChunks(e.csv, DEFAULT_CHUNK_ROWS),
+        chunks: splitCsvIntoChunks(e.csv, {
+          maxRowsPerChunk: DEFAULT_CHUNK_ROWS,
+          maxBytesPerChunk: DEFAULT_CHUNK_BYTES,
+        }),
       }));
       const totalChunks = stagedBatches.reduce((sum, b) => sum + b.chunks.length, 0);
 

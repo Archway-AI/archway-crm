@@ -6,7 +6,7 @@
  * 13-27 Astra Round 2 Phase 2 workflows with real logical pg_dump/psql restore
  * in Journey 26 covering 11/11 core tables, 28-33 Astra Round 3 P0 & Section 5
  * hardening proofs, 34-38 Astra Round 4 P0 & Section 5 hardening proofs,
- * 39-44 Astra Round 5 P0/Section 4 hardening + incremental 0001..0030 -> 0042
+ * 39-44 Astra Round 5 P0/Section 4 hardening + incremental 0001..0030 -> 0043
  * upgrade proofs, 45-48 Astra Round 6 P0/Section 4 money, suppression,
  * forecast, quote lifecycle, atomic multi-signer, SES delivery safety, calendar
  * join-link separation, and strict OpenAPI 3.1 proofs, 49-52 Astra Round 7
@@ -3795,7 +3795,7 @@ async function main() {
         );
         assert.equal(verifyOut.stdout.trim(), 'CRM_RESTORE_READY', `Unexpected verify-restore.sql output: ${verifyOut.stdout}`);
 
-        // Assert exact 111 FORCE RLS tables and 42 applied migrations on the RESTORED database
+        // Assert exact 112 FORCE RLS tables and 43 applied migrations on the RESTORED database
         const restoredMeta = (
           await restoreAdminPool.query(`
             SELECT
@@ -3807,8 +3807,8 @@ async function main() {
               (SELECT COUNT(*)::int FROM public.crm_schema_migrations) AS mig_count
           `)
         ).rows[0];
-        assert.equal(restoredMeta.rls_tables, 111, `Expected 111 FORCE RLS tables on restored DB, got ${restoredMeta.rls_tables}`);
-        assert.equal(restoredMeta.mig_count, 42, `Expected 42 migrations on restored DB, got ${restoredMeta.mig_count}`);
+        assert.equal(restoredMeta.rls_tables, 112, `Expected 112 FORCE RLS tables on restored DB, got ${restoredMeta.rls_tables}`);
+        assert.equal(restoredMeta.mig_count, 43, `Expected 43 migrations on restored DB, got ${restoredMeta.mig_count}`);
 
         // Connect as unprivileged crm_app to the RESTORED database & verify discovery functions + EXACT row parity
         const restoreAppUrl = new URL(restoreAdminUrl.toString());
@@ -3905,7 +3905,7 @@ async function main() {
         assert.equal(restoredManifest?.status, 'completed');
         assert.equal(Number(restoredManifest?.total_source_rows), 1);
 
-        return `pg_dump(${Math.round(dumpSizeBytes / 1024)}KB)->restore(${restoreDbName.slice(0, 22)}..)->CRM_RESTORE_READY (111 RLS, 42 migs, 11/11 tables exact parity)`;
+        return `pg_dump(${Math.round(dumpSizeBytes / 1024)}KB)->restore(${restoreDbName.slice(0, 22)}..)->CRM_RESTORE_READY (112 RLS, 43 migs, 11/11 tables exact parity)`;
       } finally {
         await restoreAppPool?.end().catch(() => {});
         await restoreAdminPool?.end().catch(() => {});
@@ -8025,8 +8025,8 @@ async function main() {
               (SELECT COUNT(*)::int FROM public.crm_schema_migrations) AS mig_count
           `)
         ).rows[0];
-        assert.equal(upgMeta.rls_tables, 111, `Expected 111 FORCE RLS tables after upgrade, got ${upgMeta.rls_tables}`);
-        assert.equal(upgMeta.mig_count, 42, `Expected 42 migrations after upgrade, got ${upgMeta.mig_count}`);
+        assert.equal(upgMeta.rls_tables, 112, `Expected 112 FORCE RLS tables after upgrade, got ${upgMeta.rls_tables}`);
+        assert.equal(upgMeta.mig_count, 43, `Expected 43 migrations after upgrade, got ${upgMeta.mig_count}`);
 
         // Verify ALL pre-upgrade records survived 0031..0036 intact under unprivileged upgradeAppRole
         const survived = (
@@ -8046,7 +8046,7 @@ async function main() {
         assert.equal(survived?.deal_title, 'PreUpgrade Renewal Deal');
         assert.equal(Number(survived?.deal_amount), 900_000);
 
-        return '4-route crash reconcile+cross-token PII safe+queued quote 409; incremental 0001..0030->0042 CRM_RESTORE_READY (111 RLS, 42 migs)';
+        return '4-route crash reconcile+cross-token PII safe+queued quote 409; incremental 0001..0030->0043 CRM_RESTORE_READY (112 RLS, 43 migs)';
       } finally {
         await upgradeAppPool?.end().catch(() => {});
         await upgradeAdminPool?.end().catch(() => {});
@@ -9670,12 +9670,12 @@ async function main() {
           assert.doesNotMatch(String(confEmail.html ?? ''), />Join link</i);
         }
 
-        // 6. R6 4.2: Live GET /v1/openapi.json & GET /llms.txt (111 forced-RLS tables, 42 migrations, MigrationResult.stage_distribution, confirm-sent, >=50 strict /v1 ops)
+        // 6. R6 4.2: Live GET /v1/openapi.json & GET /llms.txt (112 forced-RLS tables, 43 migrations, MigrationResult.stage_distribution, confirm-sent, >=50 strict /v1 ops)
         const oaRes = await j48ResendHttp('GET', '/v1/openapi.json', { unauth: true });
         assert.equal(oaRes.status, 200);
         const spec = oaRes.json;
         assert.match(String(spec.openapi), /^3\.1\./);
-        assert.match(String(spec.info?.summary), /111 tables across 42 migrations/);
+        assert.match(String(spec.info?.summary), /112 tables across 43 migrations/);
         assert.ok(spec.components?.schemas?.MigrationStageDistributionEntry);
         assert.equal(
           spec.components?.schemas?.MigrationResult?.properties?.stage_distribution?.items?.$ref,
@@ -9715,9 +9715,9 @@ async function main() {
 
         const llmsRes = await j48ResendHttp('GET', '/llms.txt', { unauth: true });
         assert.equal(llmsRes.status, 200);
-        assert.match(llmsRes.text, /FORCE RLS \(111 tables\)/);
+        assert.match(llmsRes.text, /FORCE RLS \(112 tables\)/);
 
-        return `Resend retry=2/SES dead_letter=1+crash safe+confirm-sent RBAC, GCal+M365 pending!=Join link, OpenAPI 111/42 (${strictV1Ops} strict /v1 ops)`;
+        return `Resend retry=2/SES dead_letter=1+crash safe+confirm-sent RBAC, GCal+M365 pending!=Join link, OpenAPI 112/43 (${strictV1Ops} strict /v1 ops)`;
       } finally {
         delete process.env[gcalEnvKey];
         delete process.env[m365EnvKey];

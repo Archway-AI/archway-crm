@@ -3,6 +3,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import {
+  MAX_MIGRATION_V2_CHUNK_CSV_BYTES,
+  migrationV2ChunkUploadSchema,
+} from '@archwayai/crm-contracts';
 import { sha256Hex } from '@archwayai/crm-contracts/server';
 import { parseBooleanFlag, resolveApiUrl, runCliImportCommand } from '../dist/index.js';
 
@@ -216,6 +220,102 @@ describe('Wave 12A CLI import v2 parity (chunked upload, status, rollback, maps,
       assert.ok(rollbackCall);
       assert.equal(rollbackCall.body.force, true);
       assert.equal(rollbackCall.body.reason, 'Operator re-export');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('P1-5: splits 500 x 9,000-char notes CSV (~4.5 MB) into multiple valid <4 MiB chunks and fails cleanly on a single oversized row', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'crm-cli-w15a-bytes-'));
+    try {
+      const noteBody = 'B'.repeat(9_000);
+      const lines = ['hs_object_id,hs_engagement_type,hs_timestamp,hs_note_body,contact_email'];
+      for (let i = 1; i <= 500; i += 1) {
+        lines.push(`n_${i},NOTE,2026-06-16T15:45:00Z,"${noteBody}",ada@acme.example`);
+      }
+      const notesPath = join(dir, 'notes.csv');
+      writeFileSync(notesPath, `${lines.join('\n')}\n`, 'utf8');
+
+      const jobId = '01950000-0000-7000-8000-0000000015a5';
+      const uploadedChunks = [];
+      const mockFetch = async (url, init = {}) => {
+        const u = String(url);
+        const body = init.body ? JSON.parse(String(init.body)) : null;
+        if (u.endsWith('/v1/migrations/jobs')) {
+          return new Response(JSON.stringify({ ok: true, job: { id: jobId, status: 'staging' } }), {
+            status: 201,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (u.endsWith(`/v1/migrations/jobs/${jobId}/chunks`)) {
+          // Validate EVERY chunk against migrationV2ChunkUploadSchema & < 4 MiB limit!
+          const parsed = migrationV2ChunkUploadSchema.parse(body);
+          assert.ok(Buffer.byteLength(parsed.payload_csv, 'utf8') < MAX_MIGRATION_V2_CHUNK_CSV_BYTES);
+          uploadedChunks.push(parsed);
+          return new Response(
+            JSON.stringify({ ok: true, chunk: { chunk_index: parsed.chunk_index, status: 'staged' }, job: { id: jobId, status: 'staging' } }),
+            { status: 201, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (u.endsWith(`/v1/migrations/jobs/${jobId}/plan`)) {
+          return new Response(
+            JSON.stringify({ ok: true, plan: { job_id: jobId, status: 'planning', plan_sha256: 'c'.repeat(64) } }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        throw new Error(`Unexpected request: ${u}`);
+      };
+
+      const exitCode = await runCliImportCommand(
+        [],
+        {
+          source: 'hubspot',
+          'api-url': 'http://127.0.0.1:4201',
+          token: 'test_token_1234',
+          org: 'org_cli_w15a',
+          activities: notesPath,
+          'dry-run': true,
+        },
+        { fetchImpl: mockFetch, resolveApiUrl, parseBooleanFlag },
+      );
+      assert.equal(exitCode, 0);
+      assert.ok(uploadedChunks.length >= 2, `Expected >= 2 chunks for ~4.5 MB notes CSV, got ${uploadedChunks.length}`);
+      assert.equal(
+        uploadedChunks.reduce((sum, c) => sum + (c.row_count ?? 0), 0),
+        500,
+      );
+
+      // Single oversized row fails cleanly with exit code 1 (never sends >4 MiB chunk)
+      const hugePath = join(dir, 'huge-row.csv');
+      writeFileSync(hugePath, `hs_object_id,hs_note_body\nhuge_1,"${'Z'.repeat(2_600_000)}"\n`, 'utf8');
+      let chunkSent = false;
+      const oversizedCode = await runCliImportCommand(
+        [],
+        {
+          source: 'hubspot',
+          'api-url': 'http://127.0.0.1:4201',
+          token: 'test_token_1234',
+          org: 'org_cli_w15a',
+          activities: hugePath,
+          'dry-run': true,
+        },
+        {
+          fetchImpl: async (url) => {
+            if (String(url).endsWith('/v1/migrations/jobs')) {
+              return new Response(JSON.stringify({ ok: true, job: { id: jobId, status: 'staging' } }), {
+                status: 201,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+            chunkSent = true;
+            throw new Error('Should never upload oversized row');
+          },
+          resolveApiUrl,
+          parseBooleanFlag,
+        },
+      );
+      assert.equal(oversizedCode, 1);
+      assert.equal(chunkSent, false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

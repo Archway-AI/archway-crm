@@ -911,50 +911,152 @@ function encodeCsvRowRfc4180(cells: readonly string[]): string {
   return cells.map(encodeCsvCellRfc4180).join(',');
 }
 
+export const MAX_MIGRATION_V2_CHUNK_CSV_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_MIGRATION_V2_CHUNK_MAX_ROWS = 500;
+export const DEFAULT_MIGRATION_V2_CHUNK_MAX_BYTES = 2_500_000;
+
+export class CsvChunkRowTooLargeError extends Error {
+  readonly code = 'CSV_ROW_TOO_LARGE';
+  readonly rowNumber: number;
+  readonly byteLength: number;
+  readonly maxBytes: number;
+  readonly details: Record<string, unknown>;
+
+  constructor(rowNumber: number, byteLength: number, maxBytes: number) {
+    super(
+      rowNumber === 0
+        ? `CSV header row alone is ${byteLength} UTF-8 bytes, exceeding the ${maxBytes}-byte chunk limit`
+        : `CSV data row ${rowNumber} with header is ${byteLength} UTF-8 bytes, exceeding the ${maxBytes}-byte chunk limit`,
+    );
+    this.name = 'CsvChunkRowTooLargeError';
+    this.rowNumber = rowNumber;
+    this.byteLength = byteLength;
+    this.maxBytes = maxBytes;
+    this.details = {
+      code: 'CSV_ROW_TOO_LARGE',
+      row_number: rowNumber,
+      byte_length: byteLength,
+      max_bytes: maxBytes,
+    };
+  }
+}
+
 export interface SplitCsvChunk {
   chunkIndex: number;
   rowStart: number;
   rowCount: number;
+  byteLength: number;
   csvText: string;
 }
 
+export interface SplitCsvChunksOptions {
+  maxRowsPerChunk?: number;
+  maxBytesPerChunk?: number;
+}
+
+const UTF8_ENCODER = new TextEncoder();
+
+function utf8ByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).byteLength;
+}
+
 /**
- * Splits an RFC-4180 CSV document into header-preserving chunks of at most `maxRowsPerChunk`
- * data rows each without breaking quoted multi-line fields.
+ * Splits an RFC-4180 CSV document into header-preserving chunks bounded by BOTH
+ * `maxRowsPerChunk` (default 500) AND `maxBytesPerChunk` (default 2,500,000 UTF-8 bytes,
+ * keeping every chunk strictly below the 4 MiB API chunk payload limit) without
+ * breaking quoted multi-line fields. Throws `CsvChunkRowTooLargeError` if the header
+ * or any single data row cannot fit within `maxBytesPerChunk`.
  */
-export function splitCsvIntoChunks(csvText: string, maxRowsPerChunk = 500): SplitCsvChunk[] {
-  const limit = Math.max(1, Math.trunc(maxRowsPerChunk));
+export function splitCsvIntoChunks(
+  csvText: string,
+  maxRowsOrOptions: number | SplitCsvChunksOptions = DEFAULT_MIGRATION_V2_CHUNK_MAX_ROWS,
+): SplitCsvChunk[] {
+  const opts: SplitCsvChunksOptions =
+    typeof maxRowsOrOptions === 'number' ? { maxRowsPerChunk: maxRowsOrOptions } : maxRowsOrOptions;
+  const rowLimit = Math.max(1, Math.trunc(opts.maxRowsPerChunk ?? DEFAULT_MIGRATION_V2_CHUNK_MAX_ROWS));
+  const rawByteLimit = opts.maxBytesPerChunk ?? DEFAULT_MIGRATION_V2_CHUNK_MAX_BYTES;
+  if (!Number.isFinite(rawByteLimit) || rawByteLimit < 1) {
+    throw new RangeError(`maxBytesPerChunk must be a positive integer (received ${rawByteLimit})`);
+  }
+  const byteLimit = Math.min(MAX_MIGRATION_V2_CHUNK_CSV_BYTES, Math.trunc(rawByteLimit));
+
   const { rows: matrix, fatalError } = parseStrictCsvMatrix(csvText);
   if (fatalError) {
     throw new CsvMalformedError(fatalError.message, fatalError.line, fatalError.details);
   }
   if (matrix.length === 0) return [];
   const headerLine = encodeCsvRowRfc4180(matrix[0]!.cells);
+  const headerBytesWithNewline = utf8ByteLength(headerLine) + 1;
+  if (headerBytesWithNewline > byteLimit) {
+    throw new CsvChunkRowTooLargeError(0, headerBytesWithNewline, byteLimit);
+  }
+
   const dataRows = matrix.slice(1);
   if (dataRows.length === 0) {
-    return [{ chunkIndex: 0, rowStart: 0, rowCount: 0, csvText: `${headerLine}\n` }];
+    const onlyHeader = `${headerLine}\n`;
+    return [
+      {
+        chunkIndex: 0,
+        rowStart: 0,
+        rowCount: 0,
+        byteLength: headerBytesWithNewline,
+        csvText: onlyHeader,
+      },
+    ];
   }
-  if (dataRows.length <= limit) {
+
+  const totalInputBytes = utf8ByteLength(csvText);
+  if (dataRows.length <= rowLimit && totalInputBytes <= byteLimit) {
     return [
       {
         chunkIndex: 0,
         rowStart: 0,
         rowCount: dataRows.length,
+        byteLength: totalInputBytes,
         csvText,
       },
     ];
   }
+
   const chunks: SplitCsvChunk[] = [];
-  for (let offset = 0; offset < dataRows.length; offset += limit) {
-    const slice = dataRows.slice(offset, offset + limit);
-    const lines = [headerLine, ...slice.map((r) => encodeCsvRowRfc4180(r.cells))];
+  let currentLines: string[] = [];
+  let currentBytes = headerBytesWithNewline;
+  let chunkRowStart = 0;
+
+  const flushChunk = (): void => {
+    if (currentLines.length === 0) return;
+    const chunkCsv = `${[headerLine, ...currentLines].join('\n')}\n`;
     chunks.push({
       chunkIndex: chunks.length,
-      rowStart: offset,
-      rowCount: slice.length,
-      csvText: `${lines.join('\n')}\n`,
+      rowStart: chunkRowStart,
+      rowCount: currentLines.length,
+      byteLength: currentBytes,
+      csvText: chunkCsv,
     });
+    currentLines = [];
+    currentBytes = headerBytesWithNewline;
+  };
+
+  for (let i = 0; i < dataRows.length; i += 1) {
+    const encodedRow = encodeCsvRowRfc4180(dataRows[i]!.cells);
+    const rowBytesWithNewline = utf8ByteLength(encodedRow) + 1;
+    if (headerBytesWithNewline + rowBytesWithNewline > byteLimit) {
+      throw new CsvChunkRowTooLargeError(i + 1, headerBytesWithNewline + rowBytesWithNewline, byteLimit);
+    }
+
+    if (
+      currentLines.length > 0 &&
+      (currentLines.length >= rowLimit || currentBytes + rowBytesWithNewline > byteLimit)
+    ) {
+      flushChunk();
+      chunkRowStart = i;
+    }
+
+    currentLines.push(encodedRow);
+    currentBytes += rowBytesWithNewline;
   }
+
+  flushChunk();
   return chunks;
 }
 

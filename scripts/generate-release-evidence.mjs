@@ -91,7 +91,7 @@ const EVIDENCE_SEPARATION = {
 
 const PENDING_OPERATOR_GATES = [
   'Live third-party provider verification against real operator-held Gmail, Microsoft 365, Apollo, Slack, Resend, and AWS SES accounts',
-  'Native non-Rosetta x86_64 Linux host Docker Compose cold install, backup, and logical restore verification through migration 0042 (native linux/arm64 and Rosetta 2 OCI linux/amd64 verified at commit 7cf01de through migration 0038)',
+  'Native non-Rosetta x86_64 Linux host Docker Compose cold install, backup, and logical restore verification through migration 0043 (native linux/arm64 and Rosetta 2 OCI linux/amd64 verified at commit 7cf01de through migration 0038)',
 ];
 
 function countFileLines(filePath) {

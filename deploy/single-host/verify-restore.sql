@@ -101,17 +101,17 @@ BEGIN
       invalid_app := true;
     END IF;
   END LOOP;
-  -- Migration 0040 has 111 CRM tables. Check the sensitive relations by name too.
-  IF table_count < 111 OR EXISTS (
+  -- Migration 0043 has 112 CRM tables. Check the sensitive relations by name too.
+  IF table_count < 112 OR EXISTS (
     SELECT FROM unnest(ARRAY['crm_people','crm_companies','crm_deals','crm_audit_events',
       'crm_config_revisions','crm_cadence_dispatch_claims','crm_connections_outbox',
       'crm_local_users','crm_local_warrants','crm_rest_idempotency_keys','crm_buyer_effect_outbox',
       'crm_agent_mutation_budgets','crm_outbound_mail_intents','crm_mailbox_daily_sends',
       'crm_email_suppressions','crm_contact_email_identities','crm_import_manifests',
       'crm_import_manifest_rows','crm_import_manifest_chunks','crm_migration_jobs',
-      'crm_migration_job_chunks','crm_migration_job_items','crm_mailbox_backfill_jobs',
-      'crm_mailbox_reply_probes','crm_record_merge_snapshots','crm_subscriptions',
-      'crm_subscription_revisions']) AS expected(name)
+      'crm_migration_job_chunks','crm_migration_job_items','crm_migration_source_identities',
+      'crm_mailbox_backfill_jobs','crm_mailbox_reply_probes','crm_record_merge_snapshots',
+      'crm_subscriptions','crm_subscription_revisions']) AS expected(name)
     WHERE NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace
       AND relname = expected.name AND relkind IN ('r','p'))) THEN
     failures := failures || ARRAY['incomplete CRM schema'];
@@ -308,6 +308,13 @@ BEGIN
   IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.crm_lists')
     AND attname = 'attributes_schema_json' AND atttypid = 'jsonb'::regtype AND attnotnull AND NOT attisdropped) THEN
     failures := failures || ARRAY['list attributes schema column'];
+  END IF;
+
+  IF (SELECT count(*) FROM pg_attribute WHERE attrelid = to_regclass('public.crm_tasks')
+    AND NOT attisdropped
+    AND ((attname = 'description' AND atttypid = 'text'::regtype AND NOT attnotnull)
+      OR (attname = 'occurred_at' AND atttypid = 'timestamptz'::regtype AND NOT attnotnull))) <> 2 THEN
+    failures := failures || ARRAY['task historical columns'];
   END IF;
 
   IF cardinality(failures) > 0 THEN

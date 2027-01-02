@@ -38,6 +38,19 @@ export interface MigrationJobItemRecordInput {
   errorMessage?: string | null;
   beforeSnapshot: Record<string, unknown> | null;
   recordUpdatedAtAfter: string | null;
+  /** Optional target record updated_at observed during dry-run planning for plan_sha256 binding. */
+  targetUpdatedAt?: string | null;
+}
+
+export interface MigrationPlanDisposition {
+  entity_type: MigrationV2ItemEntityType;
+  chunk_index: number | null;
+  source_row_number: number | null;
+  source_external_id: string | null;
+  action: MigrationV2ItemAction;
+  target_record_id: string | null;
+  target_updated_at: string | null;
+  reason_code: string | null;
 }
 
 export interface MigrationConflict {
@@ -104,6 +117,7 @@ export interface ExecuteIncumbentMigrationInput {
   dryRun?: boolean;
   numberFormat?: MigrationNumberFormat;
   dateFormat?: MigrationDateFormat;
+  timezone?: string;
   confirmAmbiguousMatches?: boolean;
   dedupeStrategy?: MigrationDedupeStrategy;
   stageMap?: Readonly<Record<string, string>>;
@@ -147,9 +161,9 @@ export interface DeferredMoneyError {
 
 export interface PendingRecordLink {
   relationSlug: string;
-  sourceObjectSlug: 'person' | 'deal';
+  sourceObjectSlug: 'person' | 'deal' | 'activity' | 'task';
   sourceRecordId: string;
-  targetObjectSlug: 'company' | 'person';
+  targetObjectSlug: 'company' | 'person' | 'deal';
   targetRecordId: string;
   role: string;
   metadata: Record<string, unknown>;
@@ -190,6 +204,7 @@ export interface ExistingCompanyRow {
   ext_id: string | null;
   external_refs: Record<string, unknown> | null;
   custom_fields?: Record<string, unknown> | null;
+  updated_at?: string | null;
 }
 
 export interface PreparedPerson {
@@ -223,6 +238,7 @@ export interface ExistingPersonRow {
   ext_id: string | null;
   external_refs: Record<string, unknown> | null;
   custom_fields?: Record<string, unknown> | null;
+  updated_at?: string | null;
 }
 
 export interface PreparedDeal {
@@ -278,6 +294,7 @@ export interface ExistingDealRow {
   ext_id: string | null;
   external_refs: Record<string, unknown> | null;
   custom_fields?: Record<string, unknown> | null;
+  updated_at?: string | null;
 }
 
 export type MigrationBundle = ReturnType<typeof parseIncumbentCrmExport<MigrationImportSource>>;
@@ -317,7 +334,9 @@ export interface MigrationTxContext {
   dryPersonKeyByExtId: Map<string, string>;
   dealIdByExtId?: Map<string, string>;
   dryDealKeyByExtId?: Map<string, string>;
+  migrationJobId?: string | null;
   jobItems?: MigrationJobItemRecordInput[];
+  planDispositions?: MigrationPlanDisposition[];
   dedupeConflicts?: MigrationDedupeConflict[];
   orphanedAssociations?: MigrationV2OrphanedAssociation[];
   resolveRowOrigin?: (

@@ -25,11 +25,11 @@
       "live_third_party_provider_accounts": "pending_operator_gate"
     }
   },
-  "migrations_count": 42,
-  "migrations_sha256": "dc7d0e0d4c3bc4f7d836ae8f964ffc6602edb473fbc0025c863715c35dce40ed",
-  "migrations_range": "0001..0042",
-  "rls_tenant_tables": 111,
-  "public_tables": 112,
+  "migrations_count": 43,
+  "migrations_sha256": "1bc783355f742af7fcddf3e0179bb15f2b406c9605db0ba8b08b2c61c0e561f8",
+  "migrations_range": "0001..0043",
+  "rls_tenant_tables": 112,
+  "public_tables": 113,
   "openapi": {
     "paths": 337,
     "operations": 404,
@@ -40,10 +40,10 @@
     "mcp_rpc_2xx_operations": 0,
     "ok_only_2xx_operations": 0,
     "ok_envelope_2xx_operations": 0,
-    "hosted_raw_bytes": 462689,
-    "hosted_gzip_bytes": 54447,
-    "local_raw_bytes": 462617,
-    "local_gzip_bytes": 54420
+    "hosted_raw_bytes": 462807,
+    "hosted_gzip_bytes": 54460,
+    "local_raw_bytes": 462735,
+    "local_gzip_bytes": 54433
   },
   "mcp": {
     "total_tools": 104,
@@ -61,7 +61,7 @@
   },
   "module_lines": {
     "app.ts": 564,
-    "repository.ts": 9557,
+    "repository.ts": 9571,
     "route.ts": 298,
     "phase4.ts": 126
   },
@@ -105,6 +105,6 @@
   },
   "pending_operator_gates": [
     "Live third-party provider verification against real operator-held Gmail, Microsoft 365, Apollo, Slack, Resend, and AWS SES accounts",
-    "Native non-Rosetta x86_64 Linux host Docker Compose cold install, backup, and logical restore verification through migration 0042 (native linux/arm64 and Rosetta 2 OCI linux/amd64 verified at commit 7cf01de through migration 0038)"
+    "Native non-Rosetta x86_64 Linux host Docker Compose cold install, backup, and logical restore verification through migration 0043 (native linux/arm64 and Rosetta 2 OCI linux/amd64 verified at commit 7cf01de through migration 0038)"
   ]
 }

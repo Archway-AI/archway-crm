@@ -1,5 +1,9 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import {
+  CsvChunkRowTooLargeError,
+  DEFAULT_MIGRATION_V2_CHUNK_MAX_BYTES,
+  DEFAULT_MIGRATION_V2_CHUNK_MAX_ROWS,
+  isValidIanaTimeZone,
   slugSchema,
   splitCsvIntoChunks,
   type MigrationDateFormat,
@@ -33,7 +37,8 @@ const VALID_SOURCES = new Set<MigrationV2Source>([
   'generic',
 ]);
 
-const DEFAULT_CHUNK_ROWS = 500;
+const DEFAULT_CHUNK_ROWS = DEFAULT_MIGRATION_V2_CHUNK_MAX_ROWS;
+const DEFAULT_CHUNK_BYTES = DEFAULT_MIGRATION_V2_CHUNK_MAX_BYTES;
 
 function readJsonMapFlag(
   flagName: string,
@@ -265,6 +270,16 @@ export async function runCliImportCommand(
     dateFormat = rawFmt;
   }
 
+  let timezone: string | undefined;
+  if (flags.timezone !== undefined) {
+    const rawTz = typeof flags.timezone === 'string' ? flags.timezone.trim() : '';
+    if (!rawTz || !isValidIanaTimeZone(rawTz)) {
+      console.error(`Invalid --timezone "${rawTz}" (expected IANA timezone such as UTC or America/New_York)`);
+      return 2;
+    }
+    timezone = rawTz;
+  }
+
   const parsedDryRun = deps.parseBooleanFlag('dry-run', flags['dry-run']);
   if (!parsedDryRun.ok) {
     console.error(parsedDryRun.error);
@@ -346,6 +361,7 @@ export async function runCliImportCommand(
     ...(defaultPipelineSlug ? { default_pipeline_slug: defaultPipelineSlug } : {}),
     ...(numberFormat ? { number_format: numberFormat } : {}),
     ...(dateFormat ? { date_format: dateFormat } : {}),
+    ...(timezone ? { timezone } : {}),
     ...(dedupeStrategy ? { dedupe_strategy: dedupeStrategy } : {}),
     confirm_ambiguous_matches: parsedConfirmAmbiguous.value,
     preserve_custom_schema: parsedPreserveCustomSchema.value,
@@ -377,13 +393,49 @@ export async function runCliImportCommand(
     }
     const jobId = createJson.job.id;
 
-    // 2. Auto-chunk & upload every entity CSV with SHA-256 verification
-    let totalChunksUploaded = 0;
+    // 2. Auto-chunk (bounded by BOTH row count AND UTF-8 byte budget) & upload every entity CSV
     const entityOrder: MigrationV2ChunkEntityType[] = ['company', 'person', 'deal', 'activity', 'list'];
+    const preparedEntityChunks: Array<{
+      entityType: MigrationV2ChunkEntityType;
+      chunks: ReturnType<typeof splitCsvIntoChunks>;
+      expectedRows: number;
+    }> = [];
     for (const entityType of entityOrder) {
       const csvText = filesByEntity[entityType];
       if (!csvText || !csvText.trim()) continue;
-      const chunks = splitCsvIntoChunks(csvText, chunkRows);
+      let chunks: ReturnType<typeof splitCsvIntoChunks>;
+      try {
+        chunks = splitCsvIntoChunks(csvText, {
+          maxRowsPerChunk: chunkRows,
+          maxBytesPerChunk: DEFAULT_CHUNK_BYTES,
+        });
+      } catch (err) {
+        if (err instanceof CsvChunkRowTooLargeError) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                job_id: jobId,
+                entity_type: entityType,
+                error: { code: err.code, message: err.message, details: err.details },
+              },
+              null,
+              2,
+            ),
+          );
+          return 1;
+        }
+        throw err;
+      }
+      preparedEntityChunks.push({
+        entityType,
+        chunks,
+        expectedRows: chunks.reduce((sum, c) => sum + c.rowCount, 0),
+      });
+    }
+
+    let totalChunksUploaded = 0;
+    for (const { entityType, chunks, expectedRows } of preparedEntityChunks) {
       for (const chunk of chunks) {
         const fileSha256 = sha256Hex(chunk.csvText);
         const stageRes = await fetchFn(`${apiUrl}/v1/migrations/jobs/${encodeURIComponent(jobId)}/chunks`, {
@@ -395,6 +447,8 @@ export async function runCliImportCommand(
             file_sha256: fileSha256,
             row_start: chunk.rowStart,
             row_count: chunk.rowCount,
+            total_chunks: chunks.length,
+            expected_rows: expectedRows,
             payload_csv: chunk.csvText,
           }),
         });
@@ -565,13 +619,40 @@ export async function runCliImportCommand(
     for (const entityType of entityOrder) {
       const csvText = filesByEntity[entityType];
       if (!csvText || !csvText.trim()) continue;
-      for (const chunk of splitCsvIntoChunks(csvText, chunkRows)) {
+      let chunks: ReturnType<typeof splitCsvIntoChunks>;
+      try {
+        chunks = splitCsvIntoChunks(csvText, {
+          maxRowsPerChunk: chunkRows,
+          maxBytesPerChunk: DEFAULT_CHUNK_BYTES,
+        });
+      } catch (err) {
+        if (err instanceof CsvChunkRowTooLargeError) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                job_id: job.id,
+                entity_type: entityType,
+                error: { code: err.code, message: err.message, details: err.details },
+              },
+              null,
+              2,
+            ),
+          );
+          return 1;
+        }
+        throw err;
+      }
+      const expectedRows = chunks.reduce((sum, c) => sum + c.rowCount, 0);
+      for (const chunk of chunks) {
         await v2.stageMigrationChunk(actor, job.id, {
           entityType,
           chunkIndex: chunk.chunkIndex,
           fileSha256: sha256Hex(chunk.csvText),
           rowStart: chunk.rowStart,
           rowCount: chunk.rowCount,
+          totalChunks: chunks.length,
+          expectedRows,
           csvText: chunk.csvText,
         });
         totalChunksStaged += 1;

@@ -7296,7 +7296,7 @@ export class CrmRepository {
            'openTasks', COALESCE((
              SELECT jsonb_agg(row_to_json(t))
              FROM (
-               SELECT t.id, t.object_slug, t.record_id, t.title, t.status, t.priority, t.assignee_id, t.due_at, t.created_at,
+               SELECT t.id, t.object_slug, t.record_id, t.title, t.description, t.status, t.priority, t.assignee_id, t.due_at, t.occurred_at, t.created_at,
                       d.owner_id AS deal_owner_id
                FROM public.crm_tasks t
                LEFT JOIN public.crm_deals d ON t.object_slug = 'deal' AND d.org_id = t.org_id AND d.id = t.record_id
@@ -8186,7 +8186,7 @@ export class CrmRepository {
            ), '[]'::jsonb),
            'tasks', COALESCE((
              SELECT jsonb_agg(row_to_json(t)) FROM (
-               SELECT id, title, status, priority, assignee_id, due_at, created_at
+               SELECT id, title, description, status, priority, assignee_id, due_at, occurred_at, created_at
                FROM public.crm_tasks
                WHERE object_slug = $1 AND record_id = $2::uuid
                ORDER BY status ASC, due_at ASC NULLS LAST
@@ -8456,9 +8456,11 @@ export class CrmRepository {
       object_slug?: string;
       record_id?: string;
       title: string;
+      description?: string | null;
       priority?: string;
       assignee_id?: string;
       due_at?: string;
+      occurred_at?: string | null;
     },
   ): Promise<Record<string, unknown>> {
     // 1-RTT fast path for standalone tasks (no linked record lookup required).
@@ -8466,17 +8468,19 @@ export class CrmRepository {
       const res = await withOrgWriteQuery<Record<string, unknown>>(
         this.pool,
         ctx.orgId,
-        `INSERT INTO public.crm_tasks (org_id, object_slug, record_id, title, priority, assignee_id, due_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `INSERT INTO public.crm_tasks (org_id, object_slug, record_id, title, description, priority, assignee_id, due_at, occurred_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          RETURNING *`,
         [
           ctx.orgId,
           input.object_slug ?? null,
           input.record_id ?? null,
           input.title,
+          input.description ?? null,
           input.priority ?? 'normal',
           input.assignee_id ?? ctx.actorId,
           input.due_at ?? null,
+          input.occurred_at ?? null,
         ],
       );
       return res.rows[0]!;
@@ -8499,8 +8503,8 @@ export class CrmRepository {
            SELECT id FROM public.${targetTable} WHERE id = $3::uuid AND archived_at IS NULL LIMIT 1
          ),
          ins AS (
-           INSERT INTO public.crm_tasks (org_id, object_slug, record_id, title, priority, assignee_id, due_at)
-           SELECT $1, $2, target.id, $4, $5, $6, $7
+           INSERT INTO public.crm_tasks (org_id, object_slug, record_id, title, description, priority, assignee_id, due_at, occurred_at)
+           SELECT $1, $2, target.id, $4, $5, $6, $7, $8, $9
            FROM target
            RETURNING *
          )
@@ -8510,9 +8514,11 @@ export class CrmRepository {
           input.object_slug,
           input.record_id,
           input.title,
+          input.description ?? null,
           input.priority ?? 'normal',
           input.assignee_id ?? ctx.actorId,
           input.due_at ?? null,
+          input.occurred_at ?? null,
         ],
       );
       if (fastRes.rows[0]?.task) {
@@ -8527,17 +8533,19 @@ export class CrmRepository {
         resolvedId = String(record.id);
       }
       const res = await client.query<Record<string, unknown>>(
-        `INSERT INTO public.crm_tasks (org_id, object_slug, record_id, title, priority, assignee_id, due_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `INSERT INTO public.crm_tasks (org_id, object_slug, record_id, title, description, priority, assignee_id, due_at, occurred_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          RETURNING *`,
         [
           ctx.orgId,
           input.object_slug ?? null,
           resolvedId,
           input.title,
+          input.description ?? null,
           input.priority ?? 'normal',
           input.assignee_id ?? ctx.actorId,
           input.due_at ?? null,
+          input.occurred_at ?? null,
         ],
       );
       return res.rows[0]!;
@@ -8551,8 +8559,10 @@ export class CrmRepository {
       status?: string;
       priority?: string;
       title?: string;
+      description?: string | null;
       assignee_id?: string;
       due_at?: string | null;
+      occurred_at?: string | null;
     },
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
@@ -8569,8 +8579,10 @@ export class CrmRepository {
            status = $2,
            priority = $3,
            title = $4,
-           assignee_id = $5,
-           due_at = $6,
+           description = $5,
+           assignee_id = $6,
+           due_at = $7,
+           occurred_at = $8,
            updated_at = now()
          WHERE id = $1
          RETURNING *`,
@@ -8579,8 +8591,10 @@ export class CrmRepository {
           nextStatus,
           patch.priority ?? String(existing.priority),
           patch.title ?? String(existing.title),
+          patch.description !== undefined ? patch.description : (existing.description ?? null),
           patch.assignee_id !== undefined ? patch.assignee_id : existing.assignee_id,
           patch.due_at !== undefined ? patch.due_at : existing.due_at,
+          patch.occurred_at !== undefined ? patch.occurred_at : (existing.occurred_at ?? null),
         ],
       );
       const updated = res.rows[0]!;
