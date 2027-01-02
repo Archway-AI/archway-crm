@@ -25,7 +25,7 @@ env:
 
 jobs:
   verify-candidate:
-    name: Verify release candidate (invariants, ratchets, 56-journey PG18 & 13-flow Chromium E2E)
+    name: Verify release candidate (invariants, ratchets, 60-journey PG18 & 14-flow Chromium E2E)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -81,7 +81,7 @@ jobs:
           pnpm run test:source-grep-ratchet
           pnpm run test:canonical-helpers-ratchet
 
-      - name: Run 56-journey founder acceptance suite against PostgreSQL 18
+      - name: Run 60-journey founder acceptance suite against PostgreSQL 18
         env:
           CRM_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/postgres
           CRM_REQUIRE_PG: "1"
@@ -103,7 +103,7 @@ jobs:
             pnpm exec playwright-core install --with-deps chromium
           fi
 
-      - name: Run 13-flow production Chromium E2E suite against PostgreSQL 18
+      - name: Run 14-flow production Chromium E2E suite against PostgreSQL 18
         env:
           CRM_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/postgres
           CRM_REQUIRE_PG: "1"

@@ -534,4 +534,28 @@ describe('OpenAPI 3.1 strict core response and error contracts (Round 7 P1-4)', 
       validateAgainstOpenApiSchema(spec, getResponseSchema(spec, 'GET', '/v1/extensions/manifest', 200), { ok: true }, 'bad manifest'),
     );
   });
+
+  it('Round 9: MigrationConflictItem.reason.enum documents consent_conflict and duplicate_deal_conflict', () => {
+    const conflictSchema = spec.components?.schemas?.MigrationConflictItem;
+    const reasons = conflictSchema?.properties?.reason?.enum ?? [];
+    assert.ok(reasons.includes('consent_conflict'), 'Expected consent_conflict in MigrationConflictItem.reason.enum');
+    assert.ok(
+      reasons.includes('duplicate_deal_conflict'),
+      'Expected duplicate_deal_conflict in MigrationConflictItem.reason.enum',
+    );
+    for (const reason of ['consent_conflict', 'duplicate_deal_conflict']) {
+      validateAgainstOpenApiSchema(
+        spec,
+        conflictSchema,
+        {
+          object: reason === 'consent_conflict' ? 'person' : 'deal',
+          reason,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        },
+        `MigrationConflictItem(${reason})`,
+      );
+    }
+  });
 });

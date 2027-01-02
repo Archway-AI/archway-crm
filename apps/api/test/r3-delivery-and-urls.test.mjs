@@ -17,6 +17,7 @@ import {
   classifyMailDeliveryResult,
   createCrmApp,
   isLoopbackUrl,
+  isTruthyFlag,
   resolvePublicServiceUrls,
   synthesizePublicUrls,
   validateHostedPublicUrls,
@@ -160,14 +161,23 @@ describe('R3 P0-6: Canonical hosted public URLs & startup non-loopback preflight
       /oauth_redirect_google.*GOOGLE_OAUTH_REDIRECT_URI/,
     );
 
-    // Explicit CRM_HOSTED_MODE=1 with all loopback fails fast
-    const explicitHosted = resolvePublicServiceUrls({
-      CRM_HOSTED_MODE: '1',
-      CRM_PUBLIC_BASE_URL: 'http://127.0.0.1:4201',
-      CRM_APP_URL: 'http://127.0.0.1:3020',
-      CRM_PORTALS_URL: 'http://127.0.0.1:4321',
-    });
-    assert.throws(() => validateHostedPublicUrls(explicitHosted), /Hosted public URL preflight failed/);
+    // Explicit CRM_HOSTED_MODE=1 or true with all loopback fails fast, and isTruthyFlag matches both
+    for (const truthyVal of ['1', 'true', 'TRUE', 'yes']) {
+      assert.equal(isTruthyFlag(truthyVal), true);
+    }
+    for (const falsyVal of ['0', 'false', '', undefined]) {
+      assert.equal(isTruthyFlag(falsyVal), false);
+    }
+    for (const hostedVal of ['1', 'true']) {
+      const explicitHosted = resolvePublicServiceUrls({
+        CRM_HOSTED_MODE: hostedVal,
+        CRM_PUBLIC_BASE_URL: 'http://127.0.0.1:4201',
+        CRM_APP_URL: 'http://127.0.0.1:3020',
+        CRM_PORTALS_URL: 'http://127.0.0.1:4321',
+      });
+      assert.equal(explicitHosted.hostedMode, true);
+      assert.throws(() => validateHostedPublicUrls(explicitHosted), /Hosted public URL preflight failed/);
+    }
 
     // Explicit CRM_ALLOW_LOOPBACK_PUBLIC_URLS=1 permits local override
     const devOverride = resolvePublicServiceUrls({
