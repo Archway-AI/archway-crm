@@ -1,6 +1,8 @@
 import {
   extractContactEmailIdentitiesFromRow,
   isConsentImportColumn,
+  isExcludedOrAmbiguousEmailColumn,
+  isOwnerAttributionEmailColumn,
   isRecognizedEmailColumn,
   parseImportDate,
   resolveConsentEntries,
@@ -224,14 +226,14 @@ export function parseStrictCsvMatrix(rawText: string): StrictCsvMatrixResult {
 
     if (quoteClosed) {
       if (ch === ',') {
-        row.push(field.trim());
+        row.push(field);
         field = '';
         quoteClosed = false;
         continue;
       }
       if (ch === '\r') {
         if (text[i + 1] === '\n') i += 1;
-        row.push(field.trim());
+        row.push(field);
         if (row.some((c) => c.length > 0)) {
           rows.push({ line: rowStartLine, cells: row });
         }
@@ -243,7 +245,7 @@ export function parseStrictCsvMatrix(rawText: string): StrictCsvMatrixResult {
         continue;
       }
       if (ch === '\n') {
-        row.push(field.trim());
+        row.push(field);
         if (row.some((c) => c.length > 0)) {
           rows.push({ line: rowStartLine, cells: row });
         }
@@ -326,7 +328,7 @@ export function parseStrictCsvMatrix(rawText: string): StrictCsvMatrixResult {
     };
   }
 
-  row.push(field.trim());
+  row.push(quoteClosed ? field : field.trim());
   if (row.some((c) => c.length > 0)) {
     rows.push({ line: rowStartLine, cells: row });
   }
@@ -551,7 +553,7 @@ export function parseCsvRecords(
     };
   }
 
-  const rawHeaders = matrix[0]!.cells;
+  const rawHeaders = matrix[0]!.cells.map((c) => c.trim());
   const expectedColumns = rawHeaders.length;
   const isRawImport = objectSlug === 'raw_import';
   const aliases = DEFAULT_COLUMN_ALIASES[objectSlug] ?? {};
@@ -571,6 +573,23 @@ export function parseCsvRecords(
 
   const headerCollisions = detectNormalizedHeaderCollisions(rawHeaders);
   const warnings: string[] = headerCollisions.map((c) => c.warning);
+  if (!isRawImport && objectSlug === 'person') {
+    const warnedExcludedCols = new Set<string>();
+    for (let c = 0; c < rawHeaders.length; c++) {
+      if (hasExplicitMapping[c]) continue;
+      const rawH = rawHeaders[c] ?? '';
+      const normH = normalizeCsvHeader(rawH);
+      if (!normH || warnedExcludedCols.has(normH)) continue;
+      if (isExcludedOrAmbiguousEmailColumn(normH)) {
+        warnedExcludedCols.add(normH);
+        warnings.push(
+          isOwnerAttributionEmailColumn(normH)
+            ? `Column "${rawH}" excluded from customer email identities (owner attribution column; map explicitly via column_maps to import as contact email)`
+            : `Column "${rawH}" excluded from customer email identities (non-contact role or unsupported email column; map explicitly via column_maps to import as contact email)`,
+        );
+      }
+    }
+  }
   const errors: CsvParseRowError[] = [];
 
   const rows: Record<string, unknown>[] = [];
@@ -601,7 +620,13 @@ export function parseCsvRecords(
     const customFields: Record<string, unknown> = {};
     const rawEntries: ParsedCsvCellEntry[] = [];
     const rawConsentEntries: Array<readonly [string, unknown]> = [];
-    const personEmailEntries: Array<{ normalizedHeader: string; targetField: string; value: string; explicitPrimary?: boolean }> = [];
+    const personEmailEntries: Array<{
+      rawHeader?: string;
+      normalizedHeader: string;
+      targetField: string;
+      value: string;
+      explicitPrimary?: boolean;
+    }> = [];
     const rawMoneyFields: Record<string, CsvRawMoneyField> = {};
     const rowErrors: Array<{ code?: string; column: string; value: string; message: string }> = [];
 
@@ -673,6 +698,7 @@ export function parseCsvRecords(
       ) {
         if (rawCell !== '') {
           personEmailEntries.push({
+            rawHeader: rawHeaderOriginal,
             normalizedHeader: rawHeader,
             targetField,
             value: rawCell,
@@ -901,7 +927,7 @@ export function parseCsvRecords(
 }
 
 function encodeCsvCellRfc4180(cell: string): string {
-  if (/[",\r\n]/.test(cell)) {
+  if (/^\s|\s$|[",\r\n]/.test(cell)) {
     return `"${cell.replaceAll('"', '""')}"`;
   }
   return cell;

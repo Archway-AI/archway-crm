@@ -853,7 +853,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     ),
     MigrationConflictItem: obj(
       {
-        object: { type: 'string', enum: ['company', 'person', 'deal'] },
+        object: { type: 'string', enum: ['company', 'person', 'deal', 'activity', 'task', 'list_entry'] },
         reason: {
           type: 'string',
           enum: [
@@ -863,12 +863,16 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
             'multiple_name_matches',
             'identity_conflict',
             'consent_conflict',
+            'dedupe_conflict',
             'duplicate_deal_conflict',
+            'repeated_list_membership_unsupported',
             'invalid_currency',
             'currency_conflict',
             'CURRENCY_CHANGE_REQUIRES_AMOUNT',
             'invalid_amount',
             'ambiguous_date',
+            'invalid_timestamp',
+            'content_exceeds_limit',
             'unmapped_stage',
             'ambiguous_stage',
             'malformed_csv_row',
@@ -1024,6 +1028,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
             additionalProperties: intMap,
           },
           ambiguous_matches: { type: 'integer', minimum: 0 },
+          content_fidelity: ref('MigrationV2ContentFidelitySummary'),
           warnings: { type: 'array', items: { type: 'string' } },
         },
         required: [

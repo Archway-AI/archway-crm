@@ -8,9 +8,92 @@ from __future__ import annotations
 
 import urllib.parse
 import uuid
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, TypedDict, Union
 
 Json = Dict[str, Any]
+
+
+class MigrationV2JobOptions(TypedDict, total=False):
+    default_pipeline_slug: str
+    number_format: str
+    date_format: str
+    timezone: str
+    confirm_ambiguous_matches: bool
+    create_missing_custom_fields: bool
+    preserve_custom_schema: bool
+    dedupe_strategy: str
+    owner_map: Dict[str, str]
+    pipeline_map: Dict[str, str]
+    stage_map: Dict[str, str]
+    column_maps: Dict[str, Dict[str, str]]
+    target_list_name: str
+    list_name: str
+    list_filename: str
+    manifest: Dict[str, Dict[str, int]]
+
+
+class MigrationContentFidelitySummary(TypedDict, total=False):
+    total_rows_with_body: int
+    preserved_rows: int
+    unchanged_rows: int
+    normalized_rows: int
+    truncated_rows: int
+    rejected_over_limit_rows: int
+    original_body_length: int
+    stored_body_length: int
+    max_original_body_length: int
+    max_stored_body_length: int
+    content_preserved: bool
+
+
+class MigrationV2ReconciliationItemRow(TypedDict, total=False):
+    entity_type: str
+    chunk_index: Optional[int]
+    source_row_number: Optional[int]
+    action: str
+    reason_code: Optional[str]
+    source_external_id: Optional[str]
+    record_id: Optional[str]
+    error_message: Optional[str]
+    commit_status: str
+    match_reason: Optional[str]
+    changed_fields: List[str]
+    warnings: List[str]
+    consent_effect: Optional[str]
+    identity_source_columns: Dict[str, str]
+    source_column: Optional[str]
+    original_body_length: Optional[int]
+    stored_body_length: Optional[int]
+    content_preserved: Optional[bool]
+
+
+class MigrationReconciliationReport(TypedDict, total=False):
+    job_id: str
+    source: str
+    status: str
+    committed_at: Optional[str]
+    rolled_back_at: Optional[str]
+    file_hashes: Dict[str, Any]
+    before_totals: Dict[str, Any]
+    after_totals: Dict[str, Any]
+    deltas: Dict[str, int]
+    deal_pipeline_totals: Dict[str, Any]
+    totals_by_entity: Dict[str, Dict[str, Any]]
+    withdrawn_addresses: Dict[str, Any]
+    orphaned_associations: List[Dict[str, Any]]
+    conflicts: List[Dict[str, Any]]
+    unmapped_owners: List[str]
+    stage_distribution: List[Dict[str, Any]]
+    custom_fields_registered: List[Dict[str, Any]]
+    unconfirmed_chunks: int
+    remaining_chunks: int
+    balanced: bool
+    clean: bool
+    plan_sha256: Optional[str]
+    content_fidelity: MigrationContentFidelitySummary
+    items: List[MigrationV2ReconciliationItemRow]
+    skipped_conflicts: List[Dict[str, Any]]
+    warnings: List[str]
 
 
 def _segment(value: str) -> str:
@@ -192,9 +275,22 @@ class Wave12Mixin:
         source: str,
         *,
         options: Optional[Mapping[str, Any]] = None,
+        timezone: Optional[str] = None,
+        target_list_name: Optional[str] = None,
+        list_name: Optional[str] = None,
+        list_filename: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Json:
-        body = _present(source=source, options=options)
+        merged_options: Json = dict(options) if options is not None else {}
+        for key, val in (
+            ("timezone", timezone),
+            ("target_list_name", target_list_name),
+            ("list_name", list_name),
+            ("list_filename", list_filename),
+        ):
+            if val is not None:
+                merged_options[key] = val
+        body = _present(source=source, options=merged_options if merged_options or options is not None else None)
         return self._w12_write("POST", "/v1/migrations/jobs", body, idempotency_key)
 
     def get_migration_job(self, job_id: str) -> Json:
@@ -216,10 +312,23 @@ class Wave12Mixin:
         job_id: str,
         options: Optional[Mapping[str, Any]] = None,
         *,
+        timezone: Optional[str] = None,
+        target_list_name: Optional[str] = None,
+        list_name: Optional[str] = None,
+        list_filename: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Json:
+        body: Json = dict(options) if options is not None else {}
+        for key, val in (
+            ("timezone", timezone),
+            ("target_list_name", target_list_name),
+            ("list_name", list_name),
+            ("list_filename", list_filename),
+        ):
+            if val is not None:
+                body[key] = val
         return self._w12_write(
-            "POST", f"/v1/migrations/jobs/{_segment(job_id)}/plan", options or {}, idempotency_key
+            "POST", f"/v1/migrations/jobs/{_segment(job_id)}/plan", body, idempotency_key
         )
 
     def commit_migration_job(

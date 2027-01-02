@@ -45,6 +45,8 @@ export interface MigrationJobItemRecordInput {
   changedFields?: string[];
   warnings?: string[];
   consentEffect?: string | null;
+  identitySourceColumns?: Record<string, string>;
+  sourceColumn?: string | null;
   originalBodyLength?: number | null;
   storedBodyLength?: number | null;
   contentPreserved?: boolean | null;
@@ -64,13 +66,15 @@ export interface MigrationPlanDisposition {
   changed_fields?: string[];
   warnings?: string[];
   consent_effect?: string | null;
+  identity_source_columns?: Record<string, string>;
+  source_column?: string | null;
   original_body_length?: number | null;
   stored_body_length?: number | null;
   content_preserved?: boolean | null;
 }
 
 export interface MigrationConflict {
-  object: 'company' | 'person' | 'deal' | 'activity' | 'task';
+  object: 'company' | 'person' | 'deal' | 'activity' | 'task' | 'list_entry';
   reason:
     | 'multiple_title_matches'
     | 'existing_has_external_id'
@@ -80,6 +84,7 @@ export interface MigrationConflict {
     | 'consent_conflict'
     | 'dedupe_conflict'
     | 'duplicate_deal_conflict'
+    | 'repeated_list_membership_unsupported'
     | 'invalid_currency'
     | 'currency_conflict'
     | 'CURRENCY_CHANGE_REQUIRES_AMOUNT'
@@ -231,12 +236,14 @@ export interface PreparedPerson {
   last_name: string | null;
   primary_email_norm: string | null;
   emails_json: string[];
+  identity_source_columns: Record<string, string>;
   phones_json: string[];
   title: string | null;
   explicitCompanyId: string | null;
   fallbackCompanyId: string | null;
   secondaryCompanyIds: string[];
   owner_id: string | null;
+  owner_ref?: string | null;
   ext_id: string | null;
   consent_state: MigrationConsentState | null;
   custom_fields: Record<string, unknown>;
@@ -315,6 +322,82 @@ export interface ExistingDealRow {
   updated_at?: string | null;
 }
 
+export interface CrossChunkDealAssocRow {
+  associated_company_ids: string[];
+  company_domain: string | null;
+  company_name: string | null;
+  associated_contact_ids: string[];
+  contact_email: string | null;
+}
+
+export interface CrossChunkCompatibleDealGuard {
+  ownerChunkIndex: number;
+  title: string;
+  pipeline_slug: string | null;
+  stage_slug: string | null;
+  status: 'open' | 'won' | 'lost' | null;
+  source_stage?: string | null;
+  stage_warning_deferred: boolean;
+  amount_cents: number | null;
+  currency: string | null;
+  currency_explicit: boolean;
+  raw_amount_text: string | null;
+  amount_is_minor_units: boolean;
+  probability_bps: number | null;
+  close_date: string | null;
+  owner_id: string | null;
+  company_domain?: string | null;
+  company_name?: string | null;
+  associated_company_ids?: string[];
+  contact_email?: string | null;
+  associated_contact_ids?: string[];
+  assoc_rows?: CrossChunkDealAssocRow[];
+  has_pipeline: boolean;
+  has_stage: boolean;
+  has_amount: boolean;
+  has_currency: boolean;
+  has_probability: boolean;
+  has_close_date: boolean;
+  custom_fields: Record<string, unknown>;
+}
+
+export interface CrossChunkPersonCompanyAssocRow {
+  associated_company_ids: string[];
+  company_domain: string | null;
+  company_name: string | null;
+  primary_email_norm: string | null;
+}
+
+export interface CrossChunkCompatiblePersonGuard {
+  ownerChunkIndex: number;
+  first_name: string | null;
+  last_name: string | null;
+  primary_email_norm: string | null;
+  emails_json: string[];
+  identity_source_columns: Record<string, string>;
+  phones_json: string[];
+  title: string | null;
+  owner_id: string | null;
+  owner_ref?: string | null;
+  company_domain?: string | null;
+  company_name?: string | null;
+  associated_company_ids?: string[];
+  company_assoc_rows?: CrossChunkPersonCompanyAssocRow[];
+  consent_state: MigrationConsentState | null;
+  custom_fields: Record<string, unknown>;
+}
+
+export interface MigrationJobWideGuards {
+  quarantinedDealExtIds: Record<string, MigrationConflict>;
+  crossChunkCompatibleDeals: Record<string, CrossChunkCompatibleDealGuard>;
+  withdrawnEmails: string[];
+  withdrawnPersonExtIds: string[];
+  consentConflictEmails: Record<string, MigrationConflict>;
+  quarantinedPersonIdentityEmails: Record<string, MigrationConflict>;
+  quarantinedUnkeyedPersonEmails: Record<string, MigrationConflict>;
+  crossChunkPersonKeys: Record<string, CrossChunkCompatiblePersonGuard>;
+}
+
 export type MigrationBundle = ReturnType<typeof parseIncumbentCrmExport<MigrationImportSource>>;
 
 export interface MigrationTxContext {
@@ -361,6 +444,8 @@ export interface MigrationTxContext {
     entityType: 'company' | 'person' | 'deal' | 'activity' | 'list',
     combinedRowNumber: number | null | undefined,
   ) => { chunkIndex: number | null; sourceRowNumber: number | null };
+  jobWideGuards?: MigrationJobWideGuards | null;
+  preRecordedConflictJobItems?: WeakSet<MigrationConflict>;
   auditObjSlugs: string[];
   auditRecIds: string[];
   auditActions: string[];

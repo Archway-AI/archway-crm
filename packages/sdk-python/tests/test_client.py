@@ -521,5 +521,105 @@ class McpTests(ClientTestCase):
         self.assertEqual(len(self.server.seen), 1)
 
 
+class MigrationV2ParityTests(ClientTestCase):
+    def test_create_plan_and_reconciliation_round_trip(self):
+        plan_sha = "c" * 64
+        rec_payload = {
+            "ok": True,
+            "reconciliation": {
+                "job_id": "01950000-0000-7000-8000-0000000017a5",
+                "source": "attio",
+                "status": "completed",
+                "unconfirmed_chunks": 0,
+                "remaining_chunks": 0,
+                "balanced": True,
+                "clean": True,
+                "plan_sha256": plan_sha,
+                "content_fidelity": {
+                    "total_rows_with_body": 1,
+                    "preserved_rows": 1,
+                    "unchanged_rows": 1,
+                    "normalized_rows": 0,
+                    "truncated_rows": 0,
+                    "rejected_over_limit_rows": 0,
+                    "original_body_length": 22,
+                    "stored_body_length": 22,
+                    "max_original_body_length": 22,
+                    "max_stored_body_length": 22,
+                    "content_preserved": True,
+                },
+                "items": [
+                    {
+                        "entity_type": "person",
+                        "chunk_index": 0,
+                        "source_row_number": 1,
+                        "action": "created",
+                        "reason_code": None,
+                        "source_external_id": "hs_1",
+                        "record_id": "01950000-0000-7000-8000-0000000017a6",
+                        "error_message": None,
+                        "commit_status": "committed",
+                        "match_reason": "new_record",
+                        "changed_fields": [],
+                        "identity_source_columns": {"client@example.org": "Email"},
+                        "source_column": "Email",
+                    }
+                ],
+                "skipped_conflicts": [],
+                "warnings": [],
+            },
+        }
+        self.reply(
+            (201, {"ok": True, "job": {"id": "job_1", "status": "staging"}}),
+            (200, {"ok": True, "plan": {"job_id": "job_1", "plan_sha256": plan_sha}}),
+            (200, rec_payload),
+        )
+        self.crm.create_migration_job(
+            "attio",
+            options={"dedupe_strategy": "update"},
+            timezone="America/New_York",
+            target_list_name="Strategic Accounts",
+            list_name="Strategic Accounts",
+            list_filename="strategic-accounts.csv",
+        )
+        self.crm.plan_migration_job(
+            "job_1",
+            timezone="America/New_York",
+            target_list_name="Strategic Accounts",
+            list_filename="strategic-accounts.csv",
+        )
+        rec = self.crm.get_migration_reconciliation("job_1")
+        self.assertEqual(
+            self.server.seen[0]["body"],
+            {
+                "source": "attio",
+                "options": {
+                    "dedupe_strategy": "update",
+                    "timezone": "America/New_York",
+                    "target_list_name": "Strategic Accounts",
+                    "list_name": "Strategic Accounts",
+                    "list_filename": "strategic-accounts.csv",
+                },
+            },
+        )
+        self.assertEqual(
+            self.server.seen[1]["body"],
+            {
+                "timezone": "America/New_York",
+                "target_list_name": "Strategic Accounts",
+                "list_filename": "strategic-accounts.csv",
+            },
+        )
+        self.assertEqual(rec["reconciliation"]["plan_sha256"], plan_sha)
+        self.assertEqual(rec["reconciliation"]["content_fidelity"]["unchanged_rows"], 1)
+        self.assertEqual(rec["reconciliation"]["items"][0]["commit_status"], "committed")
+        self.assertEqual(rec["reconciliation"]["items"][0]["source_column"], "Email")
+        self.assertEqual(
+            rec["reconciliation"]["items"][0]["identity_source_columns"],
+            {"client@example.org": "Email"},
+        )
+        self.assertEqual(rec["reconciliation"]["skipped_conflicts"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

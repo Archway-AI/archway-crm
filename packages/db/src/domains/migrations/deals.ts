@@ -27,11 +27,254 @@ import {
   withExternalRefsInCustomFields,
 } from './helpers.js';
 import type {
+  CrossChunkCompatibleDealGuard,
   DeferredMoneyError,
   ExistingDealRow,
+  MigrationConflict,
   MigrationTxContext,
   PreparedDeal,
 } from './types.js';
+
+export type ReconciledKeyedDealGroup =
+  | { kind: 'conflict'; conflict: MigrationConflict; warning: string }
+  | {
+      kind: 'merged';
+      merged: PreparedDeal;
+      foldedRows: PreparedDeal[];
+      compatibleGuard: Omit<CrossChunkCompatibleDealGuard, 'ownerChunkIndex'>;
+    };
+
+/**
+ * Pure, order-independent conflict & complementary-merge evaluator for a group of keyed
+ * deal rows sharing the same external ID. Shared identically by `migrateDealsTx` AND
+ * job-wide cross-chunk pre-commit guards so single-chunk commits can never diverge from
+ * the reviewed full migration plan.
+ */
+export function evaluateKeyedDealGroup(
+  extId: string,
+  group: readonly PreparedDeal[],
+  opts: {
+    source: string;
+    numberFormat?: 'auto' | 'us' | 'eu';
+    resolveGlobalRowNumber?: (rowNum: number) => number;
+  },
+): ReconciledKeyedDealGroup {
+  const canonicalDealStageKey = (d: PreparedDeal): string =>
+    `${d.stage_slug ?? ''}::${d.status ?? ''}::${d.stage_warning_deferred ? (d.source_stage?.trim().toLowerCase() ?? '') : ''}`;
+
+  const canonicalAmountKeyUnderCurrency = (d: PreparedDeal, agreedCurrency: string | undefined): string => {
+    if (d.raw_amount_text !== null) {
+      const parsed = parseCanonicalMoney({
+        rawAmount: d.raw_amount_text,
+        rawCurrency: agreedCurrency,
+        numberFormat: opts.numberFormat,
+        alreadyMinorUnits: d.amount_is_minor_units,
+      });
+      if (parsed.ok && parsed.minorUnits !== undefined) {
+        return `minor:${parsed.minorUnits}`;
+      }
+      return `raw:${d.raw_amount_text.trim()}:${d.amount_is_minor_units ? 'minor' : 'major'}`;
+    }
+    return `minor:${d.amount_cents ?? 'null'}`;
+  };
+
+  const conflictingFields = new Set<string>();
+  const currencyRows = group.filter((r) => r.has_currency && r.currency);
+  const explicitCurrencies = new Set(currencyRows.map((r) => r.currency!));
+  const agreedCurrency = explicitCurrencies.size === 1 ? [...explicitCurrencies][0] : undefined;
+  const amountRows = group.filter((r) => r.has_amount);
+  const distinctAmountKeys = new Set(
+    amountRows.map((r) => canonicalAmountKeyUnderCurrency(r, agreedCurrency)),
+  );
+  if (explicitCurrencies.size > 1 || distinctAmountKeys.size > 1) {
+    conflictingFields.add('commercial_value');
+  }
+
+  const distinctPipelines = new Set(
+    group.filter((r) => r.has_pipeline && r.pipeline_slug).map((r) => r.pipeline_slug!),
+  );
+  const distinctStages = new Set(group.filter((r) => r.has_stage).map(canonicalDealStageKey));
+  const distinctCloseDates = new Set(
+    group.filter((r) => r.has_close_date && r.close_date).map((r) => r.close_date!),
+  );
+  const distinctProbs = new Set(
+    group.filter((r) => r.has_probability && r.probability_bps !== null).map((r) => r.probability_bps!),
+  );
+  if (
+    distinctPipelines.size > 1 ||
+    distinctStages.size > 1 ||
+    distinctCloseDates.size > 1 ||
+    distinctProbs.size > 1
+  ) {
+    conflictingFields.add('lifecycle_state');
+  }
+
+  const distinctTitles = [
+    ...new Set(
+      group
+        .map((r) => r.title.trim())
+        .filter((t) => Boolean(t) && t !== 'Untitled Deal'),
+    ),
+  ].sort();
+  if (distinctTitles.length > 1) {
+    conflictingFields.add('title');
+  }
+
+  if (conflictingFields.size > 0) {
+    const sortedConflictingFields = [...conflictingFields].sort();
+    const sourceRowIndices = group.map((r) => r.source_row_index).sort((a, b) => a - b);
+    const mapRowNum = (n: number) => (opts.resolveGlobalRowNumber ? opts.resolveGlobalRowNumber(n) : n);
+    const sourceRowNumbers = group
+      .map((r) => mapRowNum(r.source_row_number ?? r.source_row_index + 1))
+      .sort((a, b) => a - b);
+    const competingValues = group
+      .map((r) => ({
+        title: r.title,
+        amount_cents: r.has_amount ? r.amount_cents : null,
+        raw_amount: r.raw_amount_text,
+        currency: r.has_currency ? r.currency : null,
+        pipeline_slug: r.has_pipeline ? r.pipeline_slug : null,
+        stage_slug: r.has_stage ? r.stage_slug : null,
+        status: r.has_stage ? r.status : null,
+        source_stage: r.source_stage ?? null,
+        close_date: r.has_close_date ? r.close_date : null,
+        probability_bps: r.has_probability ? r.probability_bps : null,
+      }))
+      .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+    const incomingTitle = distinctTitles.length > 0 ? distinctTitles.join(' | ') : group[0]!.title;
+    const proposedResolution = `Resolve conflicting duplicate rows for deal Record ID "${extId}" so commercial value (amount, currency) and lifecycle state (pipeline, stage, status, close_date) agree before re-importing.`;
+    const msg = `${opts.source}: quarantined duplicate deal Record ID "${extId}" due to contradictory ${sortedConflictingFields.join(', ')} across ${group.length} rows (DUPLICATE_DEAL_CONFLICT)`;
+    return {
+      kind: 'conflict',
+      warning: msg,
+      conflict: {
+        object: 'deal',
+        reason: 'duplicate_deal_conflict',
+        code: 'DUPLICATE_DEAL_CONFLICT',
+        incoming_title: incomingTitle,
+        incoming_external_id: extId,
+        source_row_numbers: sourceRowNumbers,
+        source_row_indices: sourceRowIndices,
+        competing_values: competingValues,
+        conflicting_fields: sortedConflictingFields,
+        proposed_resolution: proposedResolution,
+        message: msg,
+        matched_ids: [],
+        existing_external_ids: [extId],
+        action: 'skipped',
+      },
+    };
+  }
+
+  const orderedGroup = [...group].sort((a, b) => a.source_row_index - b.source_row_index);
+  const amountSource =
+    amountRows.find((r) => r.raw_amount_text !== null && r.amount_deferred_error === null) ??
+    amountRows.find((r) => r.raw_amount_text !== null) ??
+    amountRows[0];
+  const currencySource = currencyRows[0];
+  const pipelineSource = group.find((r) => r.has_pipeline && r.pipeline_slug);
+  const stageSource = group.find((r) => r.has_stage);
+  const closeDateSource = group.find((r) => r.has_close_date && r.close_date);
+  const probSource = group.find((r) => r.has_probability && r.probability_bps !== null);
+  const allCompanyIds = [
+    ...new Set(
+      group.flatMap((r) => [
+        ...(r.company_id ? [r.company_id] : []),
+        ...r.secondaryCompanyIds,
+      ]),
+    ),
+  ].sort();
+  const allDryCompanyKeys = [
+    ...new Set(group.map((r) => r.dry_company_key).filter((v): v is string => Boolean(v))),
+  ].sort();
+  const allPersonIds = [
+    ...new Set(
+      group.flatMap((r) => [
+        ...(r.person_id ? [r.person_id] : []),
+        ...r.secondaryPersonIds,
+      ]),
+    ),
+  ].sort();
+  const mergedCustomFields: Record<string, unknown> = {};
+  const mergedExternalRefs: Record<string, unknown> = {};
+  const sortedForCustomFields = [...group].sort((a, b) =>
+    JSON.stringify(a.custom_fields).localeCompare(JSON.stringify(b.custom_fields)),
+  );
+  for (const r of sortedForCustomFields) {
+    for (const [k, v] of Object.entries(r.custom_fields)) {
+      if (k === 'external_refs' && v && typeof v === 'object' && !Array.isArray(v)) {
+        Object.assign(mergedExternalRefs, v as Record<string, unknown>);
+      } else if (v !== undefined && !(k in mergedCustomFields)) {
+        mergedCustomFields[k] = v;
+      }
+    }
+  }
+  if (Object.keys(mergedExternalRefs).length > 0) {
+    mergedCustomFields.external_refs = mergedExternalRefs;
+  }
+
+  const merged: PreparedDeal = {
+    source_row_index: Math.min(...group.map((r) => r.source_row_index)),
+    source_row_number: orderedGroup.find((r) => r.source_row_number != null)?.source_row_number ?? null,
+    title: distinctTitles[0] ?? group[0]!.title,
+    pipeline_slug: pipelineSource?.pipeline_slug ?? group.find((r) => r.pipeline_slug)?.pipeline_slug ?? null,
+    stage_slug: stageSource?.stage_slug ?? null,
+    status: stageSource?.status ?? null,
+    source_stage: stageSource?.source_stage,
+    stage_warning_deferred: stageSource?.stage_warning_deferred ?? false,
+    amount_cents: amountSource ? amountSource.amount_cents : null,
+    currency: currencySource ? currencySource.currency : null,
+    currency_explicit: Boolean(currencySource?.currency_explicit),
+    raw_amount_text: amountSource ? amountSource.raw_amount_text : null,
+    amount_is_minor_units: Boolean(amountSource?.amount_is_minor_units),
+    amount_deferred_error: amountSource ? amountSource.amount_deferred_error : null,
+    probability_bps: probSource?.probability_bps ?? null,
+    close_date: closeDateSource?.close_date ?? null,
+    company_id: allCompanyIds[0] ?? null,
+    dry_company_key: allCompanyIds.length > 0 ? null : (allDryCompanyKeys[0] ?? null),
+    secondaryCompanyIds: allCompanyIds.slice(1),
+    person_id: allPersonIds[0] ?? null,
+    secondaryPersonIds: allPersonIds.slice(1),
+    owner_id: group.find((r) => r.owner_id)?.owner_id ?? null,
+    ext_id: extId,
+    has_pipeline: Boolean(pipelineSource),
+    has_stage: Boolean(stageSource),
+    has_amount: Boolean(amountSource),
+    has_currency: Boolean(currencySource),
+    has_probability: Boolean(probSource),
+    has_close_date: Boolean(closeDateSource),
+    custom_fields: mergedCustomFields,
+  };
+
+  return {
+    kind: 'merged',
+    merged,
+    foldedRows: orderedGroup.slice(1),
+    compatibleGuard: {
+      title: merged.title,
+      pipeline_slug: merged.pipeline_slug,
+      stage_slug: merged.stage_slug,
+      status: merged.status,
+      source_stage: merged.source_stage ?? null,
+      stage_warning_deferred: merged.stage_warning_deferred,
+      amount_cents: merged.amount_cents,
+      currency: merged.currency,
+      currency_explicit: merged.currency_explicit,
+      raw_amount_text: merged.raw_amount_text,
+      amount_is_minor_units: merged.amount_is_minor_units,
+      probability_bps: merged.probability_bps,
+      close_date: merged.close_date,
+      owner_id: merged.owner_id ?? null,
+      has_pipeline: merged.has_pipeline,
+      has_stage: merged.has_stage,
+      has_amount: merged.has_amount,
+      has_currency: merged.has_currency,
+      has_probability: merged.has_probability,
+      has_close_date: merged.has_close_date,
+      custom_fields: merged.custom_fields,
+    },
+  };
+}
 
 function mergeDeal(prev: PreparedDeal, next: PreparedDeal): PreparedDeal {
   return {
@@ -393,131 +636,203 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
     }
   }
 
-  // Order-independent reconciliation for duplicate keyed vendor deal rows:
-  // (amount, currency) is ONE indivisible commercial value, and (pipeline, stage, status, close_date, probability)
-  // is ONE coherent lifecycle state. Identical or strictly complementary rows (e.g. one row supplies
-  // an unqualified amount and another supplies the sole currency or association with zero contradicting
-  // values) merge cleanly in any order; ANY contradictory currency, amount, lifecycle state, or title
-  // quarantines the deal with DUPLICATE_DEAL_CONFLICT and emits ZERO bogus deal.
-  const canonicalDealStageKey = (d: PreparedDeal): string =>
-    `${d.stage_slug ?? ''}::${d.status ?? ''}::${d.stage_warning_deferred ? (d.source_stage?.trim().toLowerCase() ?? '') : ''}`;
-
-  const canonicalAmountKeyUnderCurrency = (d: PreparedDeal, agreedCurrency: string | undefined): string => {
-    if (d.raw_amount_text !== null) {
-      const parsed = parseCanonicalMoney({
-        rawAmount: d.raw_amount_text,
-        rawCurrency: agreedCurrency,
-        numberFormat: input.numberFormat,
-        alreadyMinorUnits: d.amount_is_minor_units,
-      });
-      if (parsed.ok && parsed.minorUnits !== undefined) {
-        return `minor:${parsed.minorUnits}`;
-      }
-      return `raw:${d.raw_amount_text.trim()}:${d.amount_is_minor_units ? 'minor' : 'major'}`;
-    }
-    return `minor:${d.amount_cents ?? 'null'}`;
-  };
-
+  // Order-independent reconciliation for duplicate keyed vendor deal rows (both within this
+  // batch AND across chunks via `txCtx.jobWideGuards` when executing partial `chunk_limit` commits).
+  const jobWideGuards = txCtx.jobWideGuards ?? null;
   for (const [extId, group] of keyedDealGroups.entries()) {
+    const quarantinedGuard = jobWideGuards?.quarantinedDealExtIds[extId];
+    if (quarantinedGuard) {
+      for (const r of group) {
+        pushJobItem(txCtx, {
+          entityType: 'deal',
+          action: 'rejected',
+          recordId: null,
+          sourceRowNumber: r.source_row_number ?? r.source_row_index + 1,
+          sourceExternalId: extId,
+          reasonCode: quarantinedGuard.code ?? quarantinedGuard.reason,
+          errorMessage: quarantinedGuard.message ?? quarantinedGuard.reason,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+      }
+      const clone: MigrationConflict = { ...quarantinedGuard };
+      txCtx.preRecordedConflictJobItems?.add(clone);
+      conflicts.push(clone);
+      if (clone.message) warnings.push(clone.message);
+      continue;
+    }
+
+    const compatGuard = jobWideGuards?.crossChunkCompatibleDeals[extId];
+    if (compatGuard) {
+      const groupChunks = group.map((r) =>
+        txCtx.resolveRowOrigin
+          ? txCtx.resolveRowOrigin('deal', r.source_row_number ?? r.source_row_index + 1).chunkIndex
+          : null,
+      );
+      const isOwnerChunk = groupChunks.some((ci) => ci === compatGuard.ownerChunkIndex);
+      if (!isOwnerChunk) {
+        for (const r of group) {
+          pushJobItem(txCtx, {
+            entityType: 'deal',
+            action: 'skipped',
+            recordId: null,
+            sourceRowNumber: r.source_row_number ?? r.source_row_index + 1,
+            sourceExternalId: extId,
+            reasonCode: 'merged_duplicate_in_batch',
+            errorMessage: `Merged compatible duplicate deal row for external ID "${extId}" across job chunks`,
+            beforeSnapshot: null,
+            recordUpdatedAtAfter: null,
+          });
+        }
+        continue;
+      }
+      const evaluated =
+        group.length > 1
+          ? evaluateKeyedDealGroup(extId, group, { source: input.source, numberFormat: input.numberFormat })
+          : null;
+      if (evaluated?.kind === 'conflict') {
+        conflicts.push(evaluated.conflict);
+        warnings.push(evaluated.warning);
+        continue;
+      }
+      if (evaluated?.kind === 'merged') {
+        for (const folded of evaluated.foldedRows) {
+          pushJobItem(txCtx, {
+            entityType: 'deal',
+            action: 'skipped',
+            recordId: null,
+            sourceRowNumber: folded.source_row_number ?? folded.source_row_index + 1,
+            sourceExternalId: extId,
+            reasonCode: 'merged_duplicate_in_batch',
+            errorMessage: `Merged compatible duplicate deal row for external ID "${extId}" in the same batch`,
+            beforeSnapshot: null,
+            recordUpdatedAtAfter: null,
+          });
+        }
+      }
+      const baseDeal = evaluated?.kind === 'merged' ? evaluated.merged : group[0]!;
+      const guardAssocRows =
+        compatGuard.assoc_rows && compatGuard.assoc_rows.length > 0
+          ? compatGuard.assoc_rows
+          : [
+              {
+                associated_company_ids: compatGuard.associated_company_ids ?? [],
+                company_domain: compatGuard.company_domain ?? null,
+                company_name: compatGuard.company_name ?? null,
+                associated_contact_ids: compatGuard.associated_contact_ids ?? [],
+                contact_email: compatGuard.contact_email ?? null,
+              },
+            ];
+      const mergedCompanyIds = new Set<string>([
+        ...(baseDeal.company_id ? [baseDeal.company_id] : []),
+        ...baseDeal.secondaryCompanyIds,
+      ]);
+      const mergedDryCompanyKeys = new Set<string>(
+        baseDeal.dry_company_key ? [baseDeal.dry_company_key] : [],
+      );
+      const mergedPersonIds = new Set<string>([
+        ...(baseDeal.person_id ? [baseDeal.person_id] : []),
+        ...baseDeal.secondaryPersonIds,
+      ]);
+      for (const assocRow of guardAssocRows) {
+        const rowAssocCompanyIds: string[] = [];
+        let rowAssocDryKey: string | undefined;
+        for (const cid of assocRow.associated_company_ids) {
+          const foundId = companyIdByExtId.get(cid);
+          if (foundId) {
+            if (!rowAssocCompanyIds.includes(foundId)) rowAssocCompanyIds.push(foundId);
+            continue;
+          }
+          const dryKey = dryCompanyKeyByExtId.get(cid);
+          if (dryKey && !rowAssocDryKey) rowAssocDryKey = dryKey;
+        }
+        const rowCompDom = normalizeDomain(assocRow.company_domain);
+        const rowLowerCompName =
+          typeof assocRow.company_name === 'string' ? assocRow.company_name.trim().toLowerCase() : '';
+        const rowCompanyId =
+          rowAssocCompanyIds[0] ??
+          (rowCompDom ? companyIdByDomain.get(rowCompDom) : undefined) ??
+          (rowLowerCompName ? companyIdByName.get(rowLowerCompName) : undefined) ??
+          null;
+        const rowDryCompanyKey = rowCompanyId
+          ? null
+          : rowAssocDryKey ??
+            (rowCompDom ? dryCompanyKeyByDomain.get(rowCompDom) : undefined) ??
+            (rowLowerCompName ? dryCompanyKeyByName.get(rowLowerCompName) : undefined) ??
+            null;
+        if (rowCompanyId) mergedCompanyIds.add(rowCompanyId);
+        for (const secCid of rowAssocCompanyIds.slice(1)) mergedCompanyIds.add(secCid);
+        if (rowDryCompanyKey) mergedDryCompanyKeys.add(rowDryCompanyKey);
+
+        const rowAssocPersonIds: string[] = [];
+        for (const pid of assocRow.associated_contact_ids) {
+          const foundId = personIdByExtId.get(pid);
+          if (foundId && !rowAssocPersonIds.includes(foundId)) rowAssocPersonIds.push(foundId);
+        }
+        const rowContactEmail = normalizeEmail(assocRow.contact_email);
+        const rowPersonId =
+          rowAssocPersonIds[0] ??
+          (rowContactEmail ? (personIdByEmail.get(rowContactEmail) ?? null) : null);
+        if (rowPersonId) mergedPersonIds.add(rowPersonId);
+        for (const secPid of rowAssocPersonIds.slice(1)) mergedPersonIds.add(secPid);
+      }
+      const allCompanyIds = [...mergedCompanyIds].sort();
+      const allDryCompanyKeys = [...mergedDryCompanyKeys].sort();
+      const allPersonIds = [...mergedPersonIds].sort();
+
+      dedupedDeals.set(`ext:${extId}`, {
+        ...baseDeal,
+        title: compatGuard.title || baseDeal.title,
+        pipeline_slug: compatGuard.pipeline_slug ?? baseDeal.pipeline_slug,
+        stage_slug: compatGuard.stage_slug ?? baseDeal.stage_slug,
+        status: compatGuard.status ?? baseDeal.status,
+        source_stage: compatGuard.source_stage ?? baseDeal.source_stage,
+        stage_warning_deferred: compatGuard.stage_warning_deferred,
+        amount_cents: compatGuard.has_amount ? compatGuard.amount_cents : baseDeal.amount_cents,
+        currency: compatGuard.has_currency ? compatGuard.currency : baseDeal.currency,
+        currency_explicit: compatGuard.currency_explicit || baseDeal.currency_explicit,
+        raw_amount_text: compatGuard.has_amount ? compatGuard.raw_amount_text : baseDeal.raw_amount_text,
+        amount_is_minor_units: compatGuard.has_amount ? compatGuard.amount_is_minor_units : baseDeal.amount_is_minor_units,
+        amount_deferred_error: compatGuard.has_currency ? null : baseDeal.amount_deferred_error,
+        probability_bps: compatGuard.has_probability ? compatGuard.probability_bps : baseDeal.probability_bps,
+        close_date: compatGuard.has_close_date ? compatGuard.close_date : baseDeal.close_date,
+        company_id: allCompanyIds[0] ?? null,
+        dry_company_key: allCompanyIds.length > 0 ? null : (allDryCompanyKeys[0] ?? null),
+        secondaryCompanyIds: allCompanyIds.slice(1),
+        person_id: allPersonIds[0] ?? null,
+        secondaryPersonIds: allPersonIds.slice(1),
+        owner_id: compatGuard.owner_id ?? baseDeal.owner_id,
+        has_pipeline: compatGuard.has_pipeline || baseDeal.has_pipeline,
+        has_stage: compatGuard.has_stage || baseDeal.has_stage,
+        has_amount: compatGuard.has_amount || baseDeal.has_amount,
+        has_currency: compatGuard.has_currency || baseDeal.has_currency,
+        has_probability: compatGuard.has_probability || baseDeal.has_probability,
+        has_close_date: compatGuard.has_close_date || baseDeal.has_close_date,
+        custom_fields: {
+          ...mergeObj(baseDeal.custom_fields, compatGuard.custom_fields),
+          ...(compatGuard.custom_fields.external_refs || baseDeal.custom_fields.external_refs
+            ? { external_refs: mergeObj(baseDeal.custom_fields.external_refs, compatGuard.custom_fields.external_refs) }
+            : {}),
+        },
+      });
+      continue;
+    }
+
     if (group.length === 1) {
       dedupedDeals.set(`ext:${extId}`, group[0]!);
       continue;
     }
 
-    const conflictingFields = new Set<string>();
-
-    // 1. Indivisible commercial value (amount, currency):
-    //    - Any two distinct explicit currencies (e.g. USD vs JPY, even if one row omits Amount) -> CONFLICT
-    //    - Any two amount-bearing rows that evaluate to different amounts under the agreed currency -> CONFLICT
-    const currencyRows = group.filter((r) => r.has_currency && r.currency);
-    const explicitCurrencies = new Set(currencyRows.map((r) => r.currency!));
-    const agreedCurrency = explicitCurrencies.size === 1 ? [...explicitCurrencies][0] : undefined;
-    const amountRows = group.filter((r) => r.has_amount);
-    const distinctAmountKeys = new Set(
-      amountRows.map((r) => canonicalAmountKeyUnderCurrency(r, agreedCurrency)),
-    );
-    if (explicitCurrencies.size > 1 || distinctAmountKeys.size > 1) {
-      conflictingFields.add('commercial_value');
-    }
-
-    // 2. Coherent lifecycle state (pipeline, stage, status, close_date, probability_bps)
-    const distinctPipelines = new Set(
-      group.filter((r) => r.has_pipeline && r.pipeline_slug).map((r) => r.pipeline_slug!),
-    );
-    const distinctStages = new Set(group.filter((r) => r.has_stage).map(canonicalDealStageKey));
-    const distinctCloseDates = new Set(
-      group.filter((r) => r.has_close_date && r.close_date).map((r) => r.close_date!),
-    );
-    const distinctProbs = new Set(
-      group.filter((r) => r.has_probability && r.probability_bps !== null).map((r) => r.probability_bps!),
-    );
-    if (
-      distinctPipelines.size > 1 ||
-      distinctStages.size > 1 ||
-      distinctCloseDates.size > 1 ||
-      distinctProbs.size > 1
-    ) {
-      conflictingFields.add('lifecycle_state');
-    }
-
-    // 3. Deal title consistency (excluding blank/placeholder titles)
-    const distinctTitles = [
-      ...new Set(
-        group
-          .map((r) => r.title.trim())
-          .filter((t) => Boolean(t) && t !== 'Untitled Deal'),
-      ),
-    ].sort();
-    if (distinctTitles.length > 1) {
-      conflictingFields.add('title');
-    }
-
-    if (conflictingFields.size > 0) {
-      const sortedConflictingFields = [...conflictingFields].sort();
-      const sourceRowIndices = group.map((r) => r.source_row_index).sort((a, b) => a - b);
-      const competingValues = group
-        .map((r) => ({
-          title: r.title,
-          amount_cents: r.has_amount ? r.amount_cents : null,
-          raw_amount: r.raw_amount_text,
-          currency: r.has_currency ? r.currency : null,
-          pipeline_slug: r.has_pipeline ? r.pipeline_slug : null,
-          stage_slug: r.has_stage ? r.stage_slug : null,
-          status: r.has_stage ? r.status : null,
-          source_stage: r.source_stage ?? null,
-          close_date: r.has_close_date ? r.close_date : null,
-          probability_bps: r.has_probability ? r.probability_bps : null,
-        }))
-        .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
-      const incomingTitle = distinctTitles.length > 0 ? distinctTitles.join(' | ') : group[0]!.title;
-      const proposedResolution = `Resolve conflicting duplicate rows for deal Record ID "${extId}" so commercial value (amount, currency) and lifecycle state (pipeline, stage, status, close_date) agree before re-importing.`;
-      const msg = `${input.source}: quarantined duplicate deal Record ID "${extId}" due to contradictory ${sortedConflictingFields.join(', ')} across ${group.length} rows (DUPLICATE_DEAL_CONFLICT)`;
-      conflicts.push({
-        object: 'deal',
-        reason: 'duplicate_deal_conflict',
-        code: 'DUPLICATE_DEAL_CONFLICT',
-        incoming_title: incomingTitle,
-        incoming_external_id: extId,
-        source_row_numbers: group
-          .map((r) => r.source_row_number ?? r.source_row_index + 1)
-          .sort((a, b) => a - b),
-        source_row_indices: sourceRowIndices,
-        competing_values: competingValues,
-        conflicting_fields: sortedConflictingFields,
-        proposed_resolution: proposedResolution,
-        message: msg,
-        matched_ids: [],
-        existing_external_ids: [extId],
-        action: 'skipped',
-      });
-      warnings.push(msg);
+    const evaluated = evaluateKeyedDealGroup(extId, group, {
+      source: input.source,
+      numberFormat: input.numberFormat,
+    });
+    if (evaluated.kind === 'conflict') {
+      conflicts.push(evaluated.conflict);
+      warnings.push(evaluated.warning);
       continue;
     }
-
-    // Account for compatible extra duplicate rows folded into the merged deal
-    const orderedGroup = [...group].sort((a, b) => a.source_row_index - b.source_row_index);
-    for (let gIdx = 1; gIdx < orderedGroup.length; gIdx += 1) {
-      const folded = orderedGroup[gIdx]!;
+    for (const folded of evaluated.foldedRows) {
       pushJobItem(txCtx, {
         entityType: 'deal',
         action: 'skipped',
@@ -530,86 +845,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         recordUpdatedAtAfter: null,
       });
     }
-
-    // Compatible (identical or strictly complementary) duplicate rows: merge order-independently
-    const amountSource =
-      amountRows.find((r) => r.raw_amount_text !== null && r.amount_deferred_error === null) ??
-      amountRows.find((r) => r.raw_amount_text !== null) ??
-      amountRows[0];
-    const currencySource = currencyRows[0];
-    const pipelineSource = group.find((r) => r.has_pipeline && r.pipeline_slug);
-    const stageSource = group.find((r) => r.has_stage);
-    const closeDateSource = group.find((r) => r.has_close_date && r.close_date);
-    const probSource = group.find((r) => r.has_probability && r.probability_bps !== null);
-    const allCompanyIds = [
-      ...new Set(
-        group.flatMap((r) => [
-          ...(r.company_id ? [r.company_id] : []),
-          ...r.secondaryCompanyIds,
-        ]),
-      ),
-    ].sort();
-    const allDryCompanyKeys = [
-      ...new Set(group.map((r) => r.dry_company_key).filter((v): v is string => Boolean(v))),
-    ].sort();
-    const allPersonIds = [
-      ...new Set(
-        group.flatMap((r) => [
-          ...(r.person_id ? [r.person_id] : []),
-          ...r.secondaryPersonIds,
-        ]),
-      ),
-    ].sort();
-    const mergedCustomFields: Record<string, unknown> = {};
-    const mergedExternalRefs: Record<string, unknown> = {};
-    const sortedForCustomFields = [...group].sort((a, b) =>
-      JSON.stringify(a.custom_fields).localeCompare(JSON.stringify(b.custom_fields)),
-    );
-    for (const r of sortedForCustomFields) {
-      for (const [k, v] of Object.entries(r.custom_fields)) {
-        if (k === 'external_refs' && v && typeof v === 'object' && !Array.isArray(v)) {
-          Object.assign(mergedExternalRefs, v as Record<string, unknown>);
-        } else if (v !== undefined && !(k in mergedCustomFields)) {
-          mergedCustomFields[k] = v;
-        }
-      }
-    }
-    if (Object.keys(mergedExternalRefs).length > 0) {
-      mergedCustomFields.external_refs = mergedExternalRefs;
-    }
-
-    dedupedDeals.set(`ext:${extId}`, {
-      source_row_index: Math.min(...group.map((r) => r.source_row_index)),
-      source_row_number: group.find((r) => r.source_row_number != null)?.source_row_number ?? null,
-      title: distinctTitles[0] ?? group[0]!.title,
-      pipeline_slug: pipelineSource?.pipeline_slug ?? group.find((r) => r.pipeline_slug)?.pipeline_slug ?? null,
-      stage_slug: stageSource?.stage_slug ?? null,
-      status: stageSource?.status ?? null,
-      source_stage: stageSource?.source_stage,
-      stage_warning_deferred: stageSource?.stage_warning_deferred ?? false,
-      amount_cents: amountSource ? amountSource.amount_cents : null,
-      currency: currencySource ? currencySource.currency : null,
-      currency_explicit: Boolean(currencySource?.currency_explicit),
-      raw_amount_text: amountSource ? amountSource.raw_amount_text : null,
-      amount_is_minor_units: Boolean(amountSource?.amount_is_minor_units),
-      amount_deferred_error: amountSource ? amountSource.amount_deferred_error : null,
-      probability_bps: probSource?.probability_bps ?? null,
-      close_date: closeDateSource?.close_date ?? null,
-      company_id: allCompanyIds[0] ?? null,
-      dry_company_key: allCompanyIds.length > 0 ? null : (allDryCompanyKeys[0] ?? null),
-      secondaryCompanyIds: allCompanyIds.slice(1),
-      person_id: allPersonIds[0] ?? null,
-      secondaryPersonIds: allPersonIds.slice(1),
-      owner_id: group.find((r) => r.owner_id)?.owner_id ?? null,
-      ext_id: extId,
-      has_pipeline: Boolean(pipelineSource),
-      has_stage: Boolean(stageSource),
-      has_amount: Boolean(amountSource),
-      has_currency: Boolean(currencySource),
-      has_probability: Boolean(probSource),
-      has_close_date: Boolean(closeDateSource),
-      custom_fields: mergedCustomFields,
-    });
+    dedupedDeals.set(`ext:${extId}`, evaluated.merged);
   }
 
   for (const group of unkeyedBatchTitleGroups.values()) {

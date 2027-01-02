@@ -193,6 +193,37 @@ describe('Wave 14A Migration Studio UX, CsvImportWizardDialog completion persist
     assert.match(html, /Skipped/);
     assert.match(html, /Rejected/);
     assert.deepEqual(formatCurrencyCentsMap({ USD: 12345, EUR: 50000 }), ['EUR 500.00', 'USD 123.45']);
+    // Wave 17A P0-5A: ISO-4217 minor-unit exponents for 0-decimal (JPY), 2-decimal (USD), and 3-decimal (KWD) currencies
+    assert.deepEqual(
+      formatCurrencyCentsMap({ JPY: 120_000, USD: 12_345, KWD: 123_456 }),
+      ['JPY 120,000', 'KWD 123.456', 'USD 123.45'],
+    );
+    const multiCcyHtml = renderToStaticMarkup(
+      createElement(MigrationDryRunSummary, {
+        plan: {
+          job_id: '01950000-0000-7000-8000-0000000017a1',
+          status: 'planning',
+          plan_sha256: 'd'.repeat(64),
+          staged_chunks: 1,
+          would_create: { deal: 3 },
+          would_update: {},
+          total_deal_amount_by_currency: { JPY: 120_000, USD: 12_345, KWD: 123_456 },
+          unmapped_owners: [],
+          unmapped_stages: [],
+          stage_distribution: [],
+          custom_fields_to_register: [],
+          orphaned_associations: [],
+          conflicts: [],
+          suppressed_contacts: 0,
+          warnings: [],
+        },
+      }),
+    );
+    assert.match(multiCcyHtml, /JPY 120,000/);
+    assert.doesNotMatch(multiCcyHtml, /JPY 1,200\.00/);
+    assert.match(multiCcyHtml, /KWD 123\.456/);
+    assert.doesNotMatch(multiCcyHtml, /KWD 1,234\.56/);
+    assert.match(multiCcyHtml, /USD 123\.45/);
   });
 
   it('renders balanced vs clean badges, staged purge button, dependent-work conflict guard (no destructive force override), and partially_rolled_back details', () => {
@@ -684,6 +715,106 @@ describe('Wave 14A Migration Studio UX, CsvImportWizardDialog completion persist
       const alertNode = findElements(mountedOversized.getTree(), (el) => el?.props?.role === 'alert')[0];
       assert.ok(alertNode, 'Expected role=alert error banner for oversized CSV row');
       assert.match(flattenText(alertNode), /exceeding the \d+-byte chunk limit/i);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('Wave 17A P1-3: exposes target_list_name and timezone inputs in MigrationStudioDialog and wires them into create & plan payloads', async () => {
+    const captured = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      const urlStr = String(url);
+      const method = init.method ?? 'GET';
+      const body = init.body ? JSON.parse(String(init.body)) : undefined;
+      if (urlStr === '/api/crm/migrations/jobs' && method === 'POST') {
+        captured.push({ step: 'create', body });
+        return new Response(
+          JSON.stringify({ ok: true, job: { id: '01950000-0000-7000-8000-0000000017a9' } }),
+          { status: 201, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (urlStr.endsWith('/chunks') && method === 'POST') {
+        captured.push({ step: 'chunk', body });
+        return new Response(JSON.stringify({ ok: true, chunk: { chunk_index: 0 } }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (urlStr.endsWith('/plan') && method === 'POST') {
+        captured.push({ step: 'plan', body });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            plan: {
+              job_id: '01950000-0000-7000-8000-0000000017a9',
+              status: 'planning',
+              plan_sha256: 'e'.repeat(64),
+              staged_chunks: 1,
+              would_create: { list: 1, list_entry: 1 },
+              would_update: {},
+              unmapped_owners: [],
+              unmapped_stages: [],
+              stage_distribution: [],
+              custom_fields_to_register: [],
+              orphaned_associations: [],
+              conflicts: [],
+              suppressed_contacts: 0,
+              warnings: [],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, jobs: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    try {
+      const mounted = mountWizard(MigrationStudioDialog, { open: true, onClose: () => {} });
+      const tzInput = findElements(
+        mounted.getTree(),
+        (el) => el?.type === 'input' && el?.props?.id === 'studio-timezone',
+      )[0];
+      const listNameInput = findElements(
+        mounted.getTree(),
+        (el) => el?.type === 'input' && el?.props?.id === 'studio-target-list-name',
+      )[0];
+      const listsArea = findElements(
+        mounted.getTree(),
+        (el) => el?.type === 'textarea' && el?.props?.id === 'studio-lists',
+      )[0];
+      assert.ok(tzInput, 'Expected studio-timezone input');
+      assert.ok(listNameInput, 'Expected studio-target-list-name input');
+      assert.ok(listsArea, 'Expected studio-lists textarea');
+
+      tzInput.props.onChange({ target: { value: 'America/New_York' } });
+      listNameInput.props.onChange({ target: { value: 'Q2 Strategic Accounts' } });
+      listsArea.props.onChange({
+        target: { value: 'Entry ID,Record ID,Email addresses\nent_1,rec_1,ada@acme.example\n' },
+      });
+
+      const uploadBtn = findElements(
+        mounted.getTree(),
+        (el) => typeof el?.props?.onClick === 'function' && /Upload Chunks & Run Dry-Run Plan/.test(flattenText(el)),
+      )[0];
+      uploadBtn.props.onClick();
+
+      for (let i = 0; i < 40; i += 1) {
+        await new Promise((r) => setTimeout(r, 15));
+        if (captured.some((c) => c.step === 'plan')) break;
+      }
+
+      const createReq = captured.find((c) => c.step === 'create');
+      const planReq = captured.find((c) => c.step === 'plan');
+      assert.ok(createReq, 'Expected create migration request');
+      assert.ok(planReq, 'Expected plan migration request');
+      assert.equal(createReq.body.options.timezone, 'America/New_York');
+      assert.equal(createReq.body.options.target_list_name, 'Q2 Strategic Accounts');
+      assert.equal(planReq.body.timezone, 'America/New_York');
+      assert.equal(planReq.body.target_list_name, 'Q2 Strategic Accounts');
     } finally {
       globalThis.fetch = origFetch;
     }

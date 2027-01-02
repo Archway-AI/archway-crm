@@ -15768,11 +15768,11 @@ async function main() {
           })
         ).json.record;
 
-        // 1. Two HubSpot tasks with distinct IDs, same title/contact/timestamp (06/16/2026 15:45), no due_at, rich descriptions
+        // 1. Two HubSpot tasks with distinct IDs, same title/contact/timestamp (06/16/2026 15:45), separate hs_createdate (06/14/2026 09:00), rich descriptions
         const tasksCsv = [
-          'hs_task_id,hs_engagement_type,hs_task_subject,hs_task_body,hs_timestamp,contact_email,company_domain',
-          'j71_task_1,TASK,Follow up on MSA,Send redlined MSA section 4,06/16/2026 15:45,nora@j71-parity.example,j71-parity.example',
-          'j71_task_2,TASK,Follow up on MSA,Confirm security questionnaire signoff,06/16/2026 15:45,nora@j71-parity.example,j71-parity.example',
+          'hs_task_id,hs_engagement_type,hs_task_subject,hs_task_body,hs_timestamp,hs_createdate,contact_email,company_domain',
+          'j71_task_1,TASK,Follow up on MSA,Send redlined MSA section 4,06/16/2026 15:45,06/14/2026 09:00,nora@j71-parity.example,j71-parity.example',
+          'j71_task_2,TASK,Follow up on MSA,Confirm security questionnaire signoff,06/16/2026 15:45,06/14/2026 09:00,nora@j71-parity.example,j71-parity.example',
         ].join('\n');
 
         const taskJob1 = (
@@ -15806,12 +15806,12 @@ async function main() {
           assert.equal(rows[0].description, 'Confirm security questionnaire signoff');
           assert.equal(rows[1].description, 'Send redlined MSA section 4');
           for (const tk of rows) {
-            assert.equal(tk.due_at, null);
-            assert.equal(new Date(tk.occurred_at).toISOString(), '2026-06-16T15:45:00.000Z');
+            assert.equal(new Date(tk.due_at).toISOString(), '2026-06-16T15:45:00.000Z');
+            assert.equal(new Date(tk.occurred_at).toISOString(), '2026-06-14T09:00:00.000Z');
           }
         });
 
-        // 2. Reimport with hs_timestamp and no due_at -> 0 duplicates (keyed + unkeyed)
+        // 2. Reimport with hs_timestamp -> 0 duplicates (keyed + unkeyed)
         const taskJob2 = (
           await j71Http('POST', '/v1/migrations/jobs', {
             orgId: j71Org,

@@ -233,6 +233,7 @@ function evaluatePreviewMigrationChunks(
   const dateFormat = (
     opts.date_format === 'iso' || opts.date_format === 'mdy' || opts.date_format === 'dmy' ? opts.date_format : 'auto'
   ) as 'auto' | 'iso' | 'mdy' | 'dmy';
+  const timezone = typeof opts.timezone === 'string' && opts.timezone.trim() ? opts.timezone.trim() : undefined;
 
   let parsed: ReturnType<typeof parseIncumbentCrmExport>;
   let parsedActivities: ReturnType<typeof parseIncumbentActivitiesCsv>;
@@ -244,10 +245,10 @@ function evaluatePreviewMigrationChunks(
         peopleCsv: combinedPerson.csvText,
         dealsCsv: combinedDeal.csvText,
       },
-      { numberFormat, dateFormat },
+      { numberFormat, dateFormat, timezone },
     );
     parsedActivities = combinedActivity.csvText.trim()
-      ? parseIncumbentActivitiesCsv(parserSource, combinedActivity.csvText, { dateFormat })
+      ? parseIncumbentActivitiesCsv(parserSource, combinedActivity.csvText, { dateFormat, timezone })
       : {
           source: parserSource,
           activities: [],
@@ -258,6 +259,9 @@ function evaluatePreviewMigrationChunks(
           contentFidelity: {
             total_rows_with_body: 0,
             preserved_rows: 0,
+            unchanged_rows: 0,
+            normalized_rows: 0,
+            truncated_rows: 0,
             rejected_over_limit_rows: 0,
             original_body_length: 0,
             stored_body_length: 0,

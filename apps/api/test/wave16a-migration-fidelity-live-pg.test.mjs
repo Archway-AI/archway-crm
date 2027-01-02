@@ -1417,7 +1417,7 @@ describe(
       const listDupCsv = [
         'Entry ID,Name,Email addresses,Status',
         'leak_entry_1,Parent RecordLeakCheck,parent-leak-check@wave16a.example,Active',
-        'leak_entry_dup,Parent RecordLeakCheck,parent-leak-check@wave16a.example,Active',
+        'leak_entry_1,Parent RecordLeakCheck,parent-leak-check@wave16a.example,Active',
       ].join('\n');
 
       await stageCsvAutoChunked(leakCheckJobId, 'activity', actTaskCsv);

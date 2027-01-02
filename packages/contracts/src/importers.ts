@@ -63,6 +63,9 @@ export interface ParsedIncumbentActivity {
 export interface MigrationContentFidelitySummary {
   total_rows_with_body: number;
   preserved_rows: number;
+  unchanged_rows: number;
+  normalized_rows: number;
+  truncated_rows: number;
   rejected_over_limit_rows: number;
   original_body_length: number;
   stored_body_length: number;
@@ -1161,15 +1164,25 @@ function extractFirstDomain(raw: unknown): string | undefined {
 export const PRIMARY_EMAIL_COLUMN_KEYS = [
   'primary_email_norm',
   'email',
+  'e_mail',
   'primary_email',
   'primary_email_address',
   'email_address',
+  'contact_email',
+  'contact_email_address',
+  'person_email',
+  'person_email_address',
   'work_email',
   'work_email_address',
+  'email_work',
+  'email_primary',
   'business_email',
   'business_email_address',
+  'email_business',
   'email_1',
   'email1',
+  'e_mail_1',
+  'e_mail1',
 ] as const;
 
 export const SECONDARY_EMAIL_COLUMN_KEYS = [
@@ -1186,6 +1199,7 @@ export const SECONDARY_EMAIL_COLUMN_KEYS = [
   'additional_email',
   'hs_additional_emails',
   'alternate_email',
+  'alternate_email_address',
   'alternate_emails',
   'email_addresses',
   'emails',
@@ -1197,20 +1211,88 @@ export const SECONDARY_EMAIL_COLUMN_KEYS = [
   'email4',
 ] as const;
 
+/**
+ * Additional explicitly allowlisted customer email headers scanned in CSV column order
+ * after core primary/secondary keys (so `Billing Email`, `Backup Email`, `Recovery Email`,
+ * `Email (Personal)`, `Alt Email`, `E-mail 2`, `Finance Email`, etc. preserve source column
+ * order without relaxing the strict allowlist or non-contact role exclusion blocklist).
+ */
+export const ADDITIONAL_CONTACT_EMAIL_COLUMN_KEYS = [
+  'email_personal',
+  'home_email',
+  'home_email_address',
+  'private_email',
+  'email_secondary',
+  'other_emails',
+  'email_other',
+  'alt_email',
+  'alt_email_address',
+  'alt_emails',
+  'email_alt',
+  'backup_email',
+  'backup_email_address',
+  'recovery_email',
+  'recovery_email_address',
+  'billing_email',
+  'billing_email_address',
+  'finance_email',
+  'finance_email_address',
+  'invoice_email',
+  'invoicing_email',
+  'all_emails',
+  'contact_emails',
+  'e_mail_2',
+  'e_mail2',
+  'e_mail_3',
+  'e_mail3',
+  'e_mail_4',
+  'e_mail4',
+] as const;
+
 export const ALL_RECOGNIZED_EMAIL_COLUMN_KEYS = [
   ...PRIMARY_EMAIL_COLUMN_KEYS,
   ...SECONDARY_EMAIL_COLUMN_KEYS,
+  ...ADDITIONAL_CONTACT_EMAIL_COLUMN_KEYS,
 ] as const;
 
+export const OWNER_EMAIL_COLUMN_KEYS = [
+  'owner_email',
+  'contact_owner_email',
+  'record_owner_email',
+  'hubspot_owner_email',
+  'account_owner_email',
+  'company_owner_email',
+  'deal_owner_email',
+  'opportunity_owner_email',
+  'sales_owner_email',
+  'assigned_to_email',
+  'assignee_email',
+  'sales_rep_email',
+  'salesperson_email',
+  'ae_email',
+  'rep_email',
+] as const;
+
+const STATIC_PRIORITY_EMAIL_COLUMN_SET = new Set<string>([
+  ...PRIMARY_EMAIL_COLUMN_KEYS,
+  ...SECONDARY_EMAIL_COLUMN_KEYS,
+]);
 const RECOGNIZED_EMAIL_COLUMN_SET = new Set<string>(ALL_RECOGNIZED_EMAIL_COLUMN_KEYS);
-const NUMBERED_EMAIL_COLUMN_RE =
-  /^(?:email|work_email|business_email|personal_email|secondary_email|other_email|additional_email|alternate_email)(?:_address(?:es)?)?_?\d+$/;
+const OWNER_EMAIL_COLUMN_SET = new Set<string>(OWNER_EMAIL_COLUMN_KEYS);
+
+export const NUMBERED_EMAIL_COLUMN_PATTERN =
+  '^(?:e_?mail|work_e_?mail|business_e_?mail|personal_e_?mail|home_e_?mail|secondary_e_?mail|other_e_?mail|additional_e_?mail|alternate_e_?mail|alt_e_?mail|backup_e_?mail|recovery_e_?mail|billing_e_?mail|finance_e_?mail|contact_e_?mail|person_e_?mail)(?:_address(?:es)?)?_?\\d+$';
+
+const NUMBERED_EMAIL_COLUMN_RE = new RegExp(NUMBERED_EMAIL_COLUMN_PATTERN);
 
 export const ADDITIONAL_EMAIL_HEADER_TOKEN_PATTERN = '(?:^|_)(?:e_?mails?)(?:\\d+)?(?:$|_)';
+export const NON_CONTACT_ROLE_EMAIL_HEADER_PATTERN =
+  '(?:^|_)(?:owner|manager|assistant|rep|ae|csm|sdr|bdr|salesperson|sales_rep|assigned|assignee|created_by|updated_by|modified_by|sender|user|teammate|agent|referrer|introducer|partner|billing_contact)(?:$|_)';
 export const NON_ADDRESS_EMAIL_HEADER_PATTERN =
   '(?:^|_)(?:status|state|count|counts|num|number|verified|verification|confidence|score|quality|bounce|bounced|bounces|domain|domains|provider|opt_?out|opt_?in|opted_out|unsubscribed|quarantined|bad_address|permission|permissions|preference|preferences|consent|date|dates|time|timestamp|at|last|recent|next|opened|opens|open|clicked|clicks|click|replied|replies|reply|sent|sends|send|delivered|deliverability|delivery|subject|body|template|campaign|sequence|cadence|subscription|subscriptions|confirmation|format|language|locale|source|reason|error|flag|valid|invalid|catch_?all|risk|disposable|type|activity|engagement|name|id|has_email|is_email|for_emails|marketing_emails|sales_emails|hs_email)(?:$|_)';
 
 const EMAIL_HEADER_TOKEN_RE = new RegExp(ADDITIONAL_EMAIL_HEADER_TOKEN_PATTERN);
+const NON_CONTACT_ROLE_EMAIL_HEADER_RE = new RegExp(NON_CONTACT_ROLE_EMAIL_HEADER_PATTERN);
 const NON_ADDRESS_EMAIL_HEADER_RE = new RegExp(NON_ADDRESS_EMAIL_HEADER_PATTERN);
 
 function normalizeEmailHeaderSlug(raw: string): string {
@@ -1222,27 +1304,64 @@ function normalizeEmailHeaderSlug(raw: string): string {
 }
 
 /**
- * Canonical detector for additional email identity columns (e.g. `Billing Email`, `Backup Email`,
- * `Recovery Email`, `Email (Personal)`, `Alt Email`, `E-mail 2`, `Work Email`, `Personal Email`,
- * `Additional email addresses`) while excluding consent and email-metadata headers (`Email Status`,
- * `Email Count`, `Email Verified`, `Email Domain`, `Last Email Opened`, `Company Name for Emails`).
- * Shared across generic CSV imports, browser CSV wizard, incumbent vendor importers, and suppression extraction.
+ * Explicit non-contact role email detector (e.g. `Owner Email`, `Contact owner email`,
+ * `Manager Email`, `Assistant Email`, `Sales Rep Email`, `AE Email`, `Partner Email`,
+ * `Referrer Email`, `Introducer Email`, `Created By Email`, `Billing Contact Email`).
+ * These columns MUST NEVER be ingested as customer email identities or suppressions
+ * unless explicitly mapped by the operator via `column_maps`.
+ */
+export function isNonContactRoleEmailColumn(normalizedHeader: string): boolean {
+  const slug = normalizeEmailHeaderSlug(normalizedHeader);
+  if (!slug || isConsentImportColumn(slug)) return false;
+  if (NON_ADDRESS_EMAIL_HEADER_RE.test(slug)) return false;
+  return EMAIL_HEADER_TOKEN_RE.test(slug) && NON_CONTACT_ROLE_EMAIL_HEADER_RE.test(slug);
+}
+
+/**
+ * Detects email columns representing internal record ownership (`Owner Email`,
+ * `Contact owner email`, `Account Owner Email`, `Assigned To Email`, `Sales Rep Email`, etc.)
+ * so they map cleanly to owner attribution (`owner_ref`) instead of customer identities.
+ */
+export function isOwnerAttributionEmailColumn(normalizedHeader: string): boolean {
+  const slug = normalizeEmailHeaderSlug(normalizedHeader);
+  return Boolean(slug && OWNER_EMAIL_COLUMN_SET.has(slug));
+}
+
+/**
+ * Detects any email-bearing column that is NOT on the contact-identity allowlist and NOT a
+ * consent or email-metadata header (including role-excluded columns like `Owner Email` /
+ * `Manager Email` and ambiguous custom `*_email` columns) so importers can emit an explicit
+ * diagnostic warning rather than silently absorbing or silently dropping it.
+ */
+export function isExcludedOrAmbiguousEmailColumn(normalizedHeader: string): boolean {
+  const slug = normalizeEmailHeaderSlug(normalizedHeader);
+  if (!slug || isConsentImportColumn(slug)) return false;
+  if (NON_ADDRESS_EMAIL_HEADER_RE.test(slug)) return false;
+  if (!EMAIL_HEADER_TOKEN_RE.test(slug)) return false;
+  return !isRecognizedEmailColumn(slug);
+}
+
+/**
+ * Strict allowlist + role-exclusion detector for contact email identity columns.
+ * Recognizes ONLY explicit customer email headers (`Email`, `Work Email`, `Personal Email`,
+ * `Secondary Email`, `Additional email addresses`, `hs_additional_emails`, `Other Email`,
+ * `Alternate Email`, `Billing Email`, `Backup Email`, `Recovery Email`, `Finance Email`,
+ * `Email (Personal)`, `Alt Email`, `E-mail 2`, numbered allowlisted email columns) while
+ * rejecting consent headers, email-metadata headers, and non-contact role columns
+ * (`Owner Email`, `Manager Email`, `Assistant Email`, `Sales Rep Email`, `Partner Email`, etc.).
  */
 export function isAdditionalEmailIdentityColumn(normalizedHeader: string): boolean {
   const slug = normalizeEmailHeaderSlug(normalizedHeader);
   if (!slug || isConsentImportColumn(slug)) return false;
-  if (NON_ADDRESS_EMAIL_HEADER_RE.test(slug)) return false;
-  return EMAIL_HEADER_TOKEN_RE.test(slug);
+  if (NON_ADDRESS_EMAIL_HEADER_RE.test(slug) || NON_CONTACT_ROLE_EMAIL_HEADER_RE.test(slug)) return false;
+  return RECOGNIZED_EMAIL_COLUMN_SET.has(slug) || NUMBERED_EMAIL_COLUMN_RE.test(slug);
 }
 
 export function isRecognizedEmailColumn(normalizedHeader: string): boolean {
   const slug = normalizeEmailHeaderSlug(normalizedHeader);
-  if (!slug) return false;
-  return (
-    RECOGNIZED_EMAIL_COLUMN_SET.has(slug) ||
-    NUMBERED_EMAIL_COLUMN_RE.test(slug) ||
-    isAdditionalEmailIdentityColumn(slug)
-  );
+  if (!slug || isConsentImportColumn(slug)) return false;
+  if (NON_ADDRESS_EMAIL_HEADER_RE.test(slug) || NON_CONTACT_ROLE_EMAIL_HEADER_RE.test(slug)) return false;
+  return RECOGNIZED_EMAIL_COLUMN_SET.has(slug) || NUMBERED_EMAIL_COLUMN_RE.test(slug);
 }
 
 /**
@@ -1301,105 +1420,133 @@ export function extractAllEmails(raw: unknown): string[] {
   return out;
 }
 
+export interface ContactEmailIdentitySource {
+  email: string;
+  source_column: string;
+  is_primary: boolean;
+}
+
 export interface ContactEmailIdentitiesResult {
   primaryEmail: string | null;
   secondaryEmails: string[];
   allEmails: string[];
+  /** Map from normalized customer email address to the CSV column header that supplied it. */
+  identitySourceColumns: Record<string, string>;
+  /** Ordered proposed customer email identities with their provenance `source_column`. */
+  identities: ContactEmailIdentitySource[];
 }
 
 /**
  * Canonical multi-column email identity extractor shared across incumbent CRM migrations,
  * generic CSV imports, and suppression identity lookups.
  *
- * Scans EVERY recognized primary and secondary email column in deterministic precedence order
- * (`Email` / `Primary Email` / `Email Address` > `Work Email` / `Business Email` > `Email 1` >
- * `Personal Email` / `Secondary Email` / `Other Email` / `Additional email addresses` / `Emails` / `Email 2..N`),
- * deduplicates and lowercases all addresses, and returns `{ primaryEmail, secondaryEmails, allEmails }`.
+ * Scans ONLY allowlisted primary and secondary customer email columns in deterministic precedence order
+ * (or columns explicitly mapped by the operator to `primary_email_norm` / `emails_json`),
+ * deduplicates and lowercases all addresses, records the originating `source_column` for each
+ * email identity, and returns `{ primaryEmail, secondaryEmails, allEmails, identitySourceColumns, identities }`.
  */
 export function extractContactEmailIdentitiesFromRow(
   row: Record<string, unknown>,
-  rawEntries?: ReadonlyArray<{ normalizedHeader: string; targetField?: string; value: unknown; explicitPrimary?: boolean }>,
+  rawEntries?: ReadonlyArray<{
+    rawHeader?: string;
+    normalizedHeader: string;
+    targetField?: string;
+    value: unknown;
+    explicitPrimary?: boolean;
+  }>,
 ): ContactEmailIdentitiesResult {
   const ordered: string[] = [];
   const seen = new Set<string>();
-  const pushFrom = (val: unknown) => {
+  const identitySourceColumns: Record<string, string> = {};
+  const pushFrom = (val: unknown, sourceColumn: string) => {
     for (const email of extractAllEmails(val)) {
       if (!seen.has(email)) {
         seen.add(email);
         ordered.push(email);
+        if (sourceColumn) {
+          identitySourceColumns[email] = sourceColumn;
+        }
       }
     }
   };
 
   // Group rawEntries by normalizedHeader so duplicate headers (e.g. two Email columns) are both preserved.
-  const rawByHeader = new Map<string, unknown[]>();
-  const explicitPrimaryOverrideTargets: unknown[] = [];
-  const explicitPrimaryTargets: unknown[] = [];
-  const explicitSecondaryTargets: unknown[] = [];
+  const rawByHeader = new Map<string, Array<{ value: unknown; sourceColumn: string }>>();
+  const explicitPrimaryOverrideTargets: Array<{ value: unknown; sourceColumn: string }> = [];
+  const explicitPrimaryTargets: Array<{ value: unknown; sourceColumn: string }> = [];
+  const explicitSecondaryTargets: Array<{ value: unknown; sourceColumn: string }> = [];
   if (rawEntries) {
     for (const entry of rawEntries) {
+      const sourceColumn = (entry.rawHeader?.trim() || entry.normalizedHeader || '').trim();
       if (entry.explicitPrimary) {
-        explicitPrimaryOverrideTargets.push(entry.value);
+        explicitPrimaryOverrideTargets.push({ value: entry.value, sourceColumn });
         continue;
       }
       const list = rawByHeader.get(entry.normalizedHeader) ?? [];
-      list.push(entry.value);
+      list.push({ value: entry.value, sourceColumn });
       rawByHeader.set(entry.normalizedHeader, list);
       if (entry.targetField === 'primary_email_norm' && !isRecognizedEmailColumn(entry.normalizedHeader)) {
-        explicitPrimaryTargets.push(entry.value);
+        explicitPrimaryTargets.push({ value: entry.value, sourceColumn });
       } else if (entry.targetField === 'emails_json' && !isRecognizedEmailColumn(entry.normalizedHeader)) {
-        explicitSecondaryTargets.push(entry.value);
+        explicitSecondaryTargets.push({ value: entry.value, sourceColumn });
       }
     }
   }
 
-  for (const v of explicitPrimaryOverrideTargets) pushFrom(v);
+  for (const item of explicitPrimaryOverrideTargets) pushFrom(item.value, item.sourceColumn);
+  for (const item of explicitPrimaryTargets) pushFrom(item.value, item.sourceColumn);
 
   for (const key of PRIMARY_EMAIL_COLUMN_KEYS) {
     const rawVals = rawByHeader.get(key);
     if (rawVals) {
-      for (const v of rawVals) pushFrom(v);
+      for (const item of rawVals) pushFrom(item.value, item.sourceColumn);
     }
-    if (Object.hasOwn(row, key)) pushFrom(row[key]);
+    if (Object.hasOwn(row, key)) pushFrom(row[key], key);
   }
-  for (const v of explicitPrimaryTargets) pushFrom(v);
 
+  for (const item of explicitSecondaryTargets) pushFrom(item.value, item.sourceColumn);
   for (const key of SECONDARY_EMAIL_COLUMN_KEYS) {
     const rawVals = rawByHeader.get(key);
     if (rawVals) {
-      for (const v of rawVals) pushFrom(v);
+      for (const item of rawVals) pushFrom(item.value, item.sourceColumn);
     }
-    if (Object.hasOwn(row, key)) pushFrom(row[key]);
+    if (Object.hasOwn(row, key)) pushFrom(row[key], key);
   }
-  for (const v of explicitSecondaryTargets) pushFrom(v);
 
-  // Catch any numbered or additional email identity column beyond static keys
-  // (e.g. billing_email, backup_email, recovery_email, email_personal, alt_email, e_mail_2, email_5)
+  // Catch allowlisted additional contact email columns & numbered allowlisted columns in exact source column order
   if (rawEntries) {
     for (const entry of rawEntries) {
       const normKey = normalizeEmailHeaderSlug(entry.normalizedHeader);
       if (
         normKey &&
-        !RECOGNIZED_EMAIL_COLUMN_SET.has(normKey) &&
+        !STATIC_PRIORITY_EMAIL_COLUMN_SET.has(normKey) &&
         isRecognizedEmailColumn(normKey)
       ) {
-        pushFrom(entry.value);
+        const sourceColumn = (entry.rawHeader?.trim() || entry.normalizedHeader || normKey).trim();
+        pushFrom(entry.value, sourceColumn);
       }
     }
   }
   for (const [key, value] of Object.entries(row)) {
     const normKey = normalizeEmailHeaderSlug(key);
-    if (normKey && !RECOGNIZED_EMAIL_COLUMN_SET.has(normKey) && isRecognizedEmailColumn(normKey)) {
-      pushFrom(value);
+    if (normKey && !STATIC_PRIORITY_EMAIL_COLUMN_SET.has(normKey) && isRecognizedEmailColumn(normKey)) {
+      pushFrom(value, key);
     }
   }
 
   const primaryEmail = ordered[0] ?? null;
   const secondaryEmails = ordered.slice(1);
+  const identities: ContactEmailIdentitySource[] = ordered.map((email, idx) => ({
+    email,
+    source_column: identitySourceColumns[email] ?? 'email',
+    is_primary: idx === 0,
+  }));
   return {
     primaryEmail,
     secondaryEmails,
     allEmails: ordered,
+    identitySourceColumns,
+    identities,
   };
 }
 
@@ -1883,7 +2030,14 @@ export function parseIncumbentCrmExport<S extends MigrationImportSource = Migrat
     const companyNameKeys = [
       'name', 'account_name', 'accountname', 'company_name', 'companyname', 'company', 'record_name', 'recordname', 'organization_name',
     ] as const;
-    const companyOwnerKeys = ['owner_id', 'hubspot_owner_id', 'ownerid', 'company_owner', 'account_owner'] as const;
+    const companyOwnerKeys = [
+      'owner_id',
+      'hubspot_owner_id',
+      'ownerid',
+      'company_owner',
+      'account_owner',
+      ...OWNER_EMAIL_COLUMN_KEYS,
+    ] as const;
     const companyEmployeeKeys = ['numberofemployees', 'number_of_employees', 'employees', 'employee_count'] as const;
     const knownKeys = new Set([
       ...companyNameKeys,
@@ -2225,7 +2379,29 @@ export function parseIncumbentCrmExport<S extends MigrationImportSource = Migrat
       'phone', 'mobilephone', 'phone_number', 'mobile_phone', 'work_phone', 'direct_phone',
       'corporate_phone', 'work_direct_phone', 'first_phone',
     ] as const;
-    const personOwnerKeys = ['owner_id', 'hubspot_owner_id', 'ownerid', 'contact_owner'] as const;
+    const personOwnerKeys = [
+      'owner_id',
+      'hubspot_owner_id',
+      'ownerid',
+      'contact_owner',
+      ...OWNER_EMAIL_COLUMN_KEYS,
+    ] as const;
+    const personExplicitColMap = opts.columnMaps?.person;
+    const warnedExcludedEmailCols = new Set<string>();
+    for (const rawHeaderOriginal of parsed.rawHeaders) {
+      const normH = normalizeEmailHeaderSlug(rawHeaderOriginal);
+      if (!normH || warnedExcludedEmailCols.has(normH)) continue;
+      const mappedTarget = personExplicitColMap?.[rawHeaderOriginal] ?? personExplicitColMap?.[normH];
+      if (mappedTarget === 'primary_email_norm' || mappedTarget === 'emails_json') continue;
+      if (isExcludedOrAmbiguousEmailColumn(normH)) {
+        warnedExcludedEmailCols.add(normH);
+        warnings.push(
+          isOwnerAttributionEmailColumn(normH)
+            ? `${source}: column "${rawHeaderOriginal}" mapped to owner attribution (owner_ref) and excluded from customer email identities`
+            : `${source}: column "${rawHeaderOriginal}" excluded from customer email identities (non-contact role or unsupported email column; map explicitly via column_maps to import as contact email)`,
+        );
+      }
+    }
     const knownKeys = new Set<string>([
       ...ALL_RECOGNIZED_EMAIL_COLUMN_KEYS,
       'firstname', 'first_name', 'lastname', 'last_name', 'full_name', 'name', 'person_name',
@@ -2254,6 +2430,7 @@ export function parseIncumbentCrmExport<S extends MigrationImportSource = Migrat
       const email = identities.primaryEmail ?? undefined;
       const secondaryEmails = identities.secondaryEmails;
       const allEmails = identities.allEmails;
+      const identitySourceColumns = identities.identitySourceColumns;
       const extId = firstNonEmpty(r, personExtIdKeys);
       if (!email && !extId) {
         const msg = `${source}: skipped contact row without email`;
@@ -2387,14 +2564,15 @@ export function parseIncumbentCrmExport<S extends MigrationImportSource = Migrat
         first_name: firstName || undefined,
         last_name: lastName || undefined,
         ...(extId ? { external_id: extId } : {}),
-        primary_email_norm: email,
+        primary_email_norm: email ?? null,
         ...(allEmails.length > 0 ? { emails_json: allEmails } : {}),
+        ...(Object.keys(identitySourceColumns).length > 0 ? { identity_source_columns: identitySourceColumns } : {}),
         ...(phones.length > 0 ? { phones_json: phones } : {}),
         title,
         ...(lifecycleStage ? { lifecycle_stage: lifecycleStage } : {}),
         ...(leadStatus ? { lead_status: leadStatus } : {}),
         ...(resolvedOwnerId ? { owner_id: resolvedOwnerId } : {}),
-        ...(sourceOwnerId ? { source_owner_id: sourceOwnerId } : {}),
+        ...(sourceOwnerId ? { source_owner_id: sourceOwnerId, owner_ref: sourceOwnerId } : rawSourceOwnerId ? { owner_ref: rawSourceOwnerId } : {}),
         company_domain: companyDomain,
         company_name: companyName,
         ...(associatedCompanyIds.length > 0 ? { associated_company_ids: associatedCompanyIds } : {}),
@@ -2430,7 +2608,14 @@ export function parseIncumbentCrmExport<S extends MigrationImportSource = Migrat
     const dealStageKeys = [
       'stage_slug', 'stagename', 'deal_stage', 'dealstage', 'stage', 'status', 'pipeline_stage', 'opportunity_stage',
     ] as const;
-    const dealOwnerKeys = ['owner_id', 'hubspot_owner_id', 'ownerid', 'deal_owner', 'opportunity_owner'] as const;
+    const dealOwnerKeys = [
+      'owner_id',
+      'hubspot_owner_id',
+      'ownerid',
+      'deal_owner',
+      'opportunity_owner',
+      ...OWNER_EMAIL_COLUMN_KEYS,
+    ] as const;
     const knownKeys = new Set<string>([
       ...dealTitleKeys,
       'pipeline', 'pipeline_slug', 'deal_pipeline',
@@ -3289,6 +3474,9 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
   const emptyFidelity = (): MigrationContentFidelitySummary => ({
     total_rows_with_body: 0,
     preserved_rows: 0,
+    unchanged_rows: 0,
+    normalized_rows: 0,
+    truncated_rows: 0,
     rejected_over_limit_rows: 0,
     original_body_length: 0,
     stored_body_length: 0,
@@ -3354,8 +3542,12 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
     'hs_call_body', 'hs_email_text', 'hs_email_html', 'hs_meeting_body', 'hs_task_body', 'comments', 'text',
   ] as const;
   const occurredAtKeys = [
-    'occurred_at', 'hs_timestamp', 'activity_date', 'activitydate', 'startdatetime', 'start_date_time',
+    'occurred_at', 'hs_timestamp', 'hs_createdate', 'activity_date', 'activitydate', 'startdatetime', 'start_date_time',
     'timestamp', 'created_at', 'createddate', 'created_date', 'date', 'logged_at',
+  ] as const;
+  const hubspotTaskOccurredAtKeys = [
+    'occurred_at', 'hs_createdate', 'created_at', 'createddate', 'created_date', 'logged_at',
+    'timestamp', 'startdatetime', 'start_date_time',
   ] as const;
   const dueAtKeys = [
     'due_at', 'due_date', 'duedate', 'hs_task_due_date', 'task_due_date', 'reminder_at',
@@ -3365,6 +3557,7 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
   const ownerKeys = [
     'owner_id', 'hubspot_owner_id', 'ownerid', 'owner_raw', 'owner', 'activity_owner',
     'assignee_id', 'assignee', 'assigned_to', 'author', 'created_by',
+    ...OWNER_EMAIL_COLUMN_KEYS,
   ] as const;
   const contactExtIdKeys = [
     'contact_external_id', 'associated_contact_ids', 'associated_contact_id', 'associatedcontactid',
@@ -3457,7 +3650,8 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
     }
 
     const bodyTextRaw = firstNonEmptyVerbatim(r, bodyKeys);
-    const summaryRaw = firstNonEmpty(r, summaryKeys);
+    const summaryVerbatim = firstNonEmptyVerbatim(r, summaryKeys);
+    const summaryRaw = summaryVerbatim.trim();
 
     if (!summaryRaw && !bodyTextRaw && !extId) {
       const msg = `${source}: skipped empty activity row ${sourceRowNumber}`;
@@ -3495,7 +3689,7 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
       continue;
     }
 
-    if (summaryRaw.length > MAX_MIGRATION_ACTIVITY_SUMMARY_CHARS) {
+    if (summaryVerbatim.length > MAX_MIGRATION_ACTIVITY_SUMMARY_CHARS) {
       if (bodyTextRaw.length > 0) {
         fidelity.total_rows_with_body += 1;
         fidelity.original_body_length += bodyTextRaw.length;
@@ -3503,7 +3697,7 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
       }
       fidelity.rejected_over_limit_rows += 1;
       fidelity.content_preserved = false;
-      const msg = `${source}: activity subject/summary at row ${sourceRowNumber} is ${summaryRaw.length} chars, exceeding maximum ${MAX_MIGRATION_ACTIVITY_SUMMARY_CHARS} chars (quarantined to prevent silent truncation)`;
+      const msg = `${source}: activity subject/summary at row ${sourceRowNumber} is ${summaryVerbatim.length} chars, exceeding maximum ${MAX_MIGRATION_ACTIVITY_SUMMARY_CHARS} chars (quarantined to prevent silent truncation)`;
       warnings.push(msg);
       conflicts.push({
         object: kind === 'task' ? 'task' : 'activity',
@@ -3526,7 +3720,13 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
       (bodyText ? bodyText.split(/\r?\n/)[0]!.trim().slice(0, 120) : '') ||
       `Imported ${kind.replace('_', ' ')}`;
 
-    const occurredRaw = firstNonEmpty(r, occurredAtKeys);
+    // HubSpot Tasks API documents `hs_timestamp` as the task due date and `hs_createdate` as creation time.
+    // When no explicit `due_at` / `hs_task_due_date` column is provided on a HubSpot task, route
+    // `hs_timestamp` -> `due_at` and `hs_createdate` (or explicit `occurred_at`) -> `occurred_at`.
+    const isHubSpotTaskWithoutExplicitDue = source === 'hubspot' && kind === 'task' && !dueRaw;
+    const occurredRaw = isHubSpotTaskWithoutExplicitDue
+      ? firstNonEmpty(r, hubspotTaskOccurredAtKeys)
+      : firstNonEmpty(r, occurredAtKeys);
     let occurredAt: string | null = null;
     if (occurredRaw) {
       const parsedTs = parseImportTimestamp(occurredRaw, dateFormat, tsOpts);
@@ -3576,7 +3776,13 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
     }
 
     let dueAt: string | null = null;
-    const effectiveDueRaw = dueRaw || (kind === 'task' ? firstNonEmpty(r, ['activitydate', 'activity_date']) : '');
+    const effectiveDueRaw =
+      dueRaw ||
+      (isHubSpotTaskWithoutExplicitDue
+        ? firstNonEmpty(r, ['hs_timestamp', 'activitydate', 'activity_date'])
+        : kind === 'task'
+          ? firstNonEmpty(r, ['activitydate', 'activity_date'])
+          : '');
     if (effectiveDueRaw) {
       const parsedDue = parseImportTimestamp(effectiveDueRaw, dateFormat, tsOpts);
       if (parsedDue.ok) {
@@ -3660,19 +3866,28 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
 
     const originalBodyLength = bodyTextRaw.length;
     const storedBodyLength = bodyText ? bodyText.length : 0;
-    const originalSummaryLength = summaryRaw ? summaryRaw.length : summary.length;
+    const originalSummaryLength = summaryVerbatim ? summaryVerbatim.length : summary.length;
     const storedSummaryLength = summary.length;
-    const contentPreserved =
-      storedBodyLength === originalBodyLength && storedSummaryLength === originalSummaryLength;
+    const bodyExactMatch = bodyTextRaw === (bodyText ?? '');
+    const summaryExactMatch = !summaryVerbatim || summary === summaryVerbatim;
+    const contentPreserved = bodyExactMatch && summaryExactMatch;
 
     if (originalBodyLength > 0) {
       fidelity.total_rows_with_body += 1;
-      if (contentPreserved) fidelity.preserved_rows += 1;
-      else fidelity.content_preserved = false;
+      if (contentPreserved) {
+        fidelity.preserved_rows += 1;
+        fidelity.unchanged_rows += 1;
+      } else {
+        fidelity.normalized_rows += 1;
+        fidelity.content_preserved = false;
+      }
       fidelity.original_body_length += originalBodyLength;
       fidelity.stored_body_length += storedBodyLength;
       fidelity.max_original_body_length = Math.max(fidelity.max_original_body_length, originalBodyLength);
       fidelity.max_stored_body_length = Math.max(fidelity.max_stored_body_length, storedBodyLength);
+    } else if (summaryVerbatim.length > 0 && !summaryExactMatch) {
+      fidelity.normalized_rows += 1;
+      fidelity.content_preserved = false;
     }
 
     activities.push({

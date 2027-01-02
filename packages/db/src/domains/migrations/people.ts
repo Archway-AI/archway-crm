@@ -41,6 +41,44 @@ function mergeConsentInBatch(
   return b ?? a;
 }
 
+function mergeIdentitySourceColumns(
+  a: Record<string, string> | undefined,
+  b: Record<string, string> | undefined,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (a) {
+    for (const [k, v] of Object.entries(a)) {
+      if (k && v) out[k] = v;
+    }
+  }
+  if (b) {
+    for (const [k, v] of Object.entries(b)) {
+      if (k && v && !(k in out)) out[k] = v;
+    }
+  }
+  return out;
+}
+
+function personIdentityMeta(p: PreparedPerson): {
+  identitySourceColumns?: Record<string, string>;
+  sourceColumn: string | null;
+} {
+  const hasCols = Object.keys(p.identity_source_columns).length > 0;
+  return {
+    ...(hasCols ? { identitySourceColumns: p.identity_source_columns } : {}),
+    sourceColumn: p.primary_email_norm ? (p.identity_source_columns[p.primary_email_norm] ?? null) : null,
+  };
+}
+
+function extractIdentitySourceColumns(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === 'string' && v.trim()) out[k.toLowerCase()] = v.trim();
+  }
+  return out;
+}
+
 function mergePerson(prev: PreparedPerson, next: PreparedPerson): PreparedPerson {
   const mergedPrimary = next.primary_email_norm ?? prev.primary_email_norm;
   const mergedIdentities = extractPersonEmailIdentities({
@@ -68,12 +106,17 @@ function mergePerson(prev: PreparedPerson, next: PreparedPerson): PreparedPerson
     last_name: next.last_name ?? prev.last_name,
     primary_email_norm: mergedPrimary,
     emails_json: mergedIdentities.allEmails,
+    identity_source_columns: mergeIdentitySourceColumns(
+      prev.identity_source_columns,
+      next.identity_source_columns,
+    ),
     phones_json: mergeUniqueIds(prev.phones_json, next.phones_json),
     title: next.title ?? prev.title,
     explicitCompanyId: next.explicitCompanyId ?? prev.explicitCompanyId,
     fallbackCompanyId: next.fallbackCompanyId ?? prev.fallbackCompanyId,
     secondaryCompanyIds: mergeUniqueIds(prev.secondaryCompanyIds, next.secondaryCompanyIds),
     owner_id: next.owner_id ?? prev.owner_id,
+    owner_ref: next.owner_ref ?? prev.owner_ref ?? null,
     ext_id: next.ext_id ?? prev.ext_id,
     consent_state: mergeConsentInBatch(prev.consent_state, next.consent_state),
     custom_fields: mergedCustomFields,
@@ -175,11 +218,14 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
   const dedupeStrategy = txCtx.dedupeStrategy ?? input.dedupeStrategy ?? 'update';
 
   // Consent-first pre-scan BEFORE duplicate/conflict resolution: collect all withdrawal
-  // evidence across ALL incoming rows so duplicate/identity conflicts never drop opt-outs.
-  const batchWithdrawnEmails = new Set<string>();
-  const batchWithdrawnExtIds = new Set<string>();
+  // evidence across ALL incoming rows (plus job-wide cross-chunk guards when committing
+  // partial chunks) so duplicate/identity conflicts or chunk boundaries never drop opt-outs.
+  const jobWideGuards = txCtx.jobWideGuards ?? null;
+  const batchWithdrawnEmails = new Set<string>(jobWideGuards?.withdrawnEmails ?? []);
+  const batchWithdrawnExtIds = new Set<string>(jobWideGuards?.withdrawnPersonExtIds ?? []);
   const batchNonWithdrawnEmails = new Set<string>();
   const batchExtIdsByEmail = new Map<string, Set<string>>();
+  const chunkEmailsSeen = new Set<string>();
   for (const p of bundle.people) {
     const preIdentities = extractPersonEmailIdentities({
       primary_email_norm: p.primary_email_norm,
@@ -192,6 +238,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
         ? preRefs[extRefKey].trim()
         : null;
     for (const em of preIdentities.allEmails) {
+      chunkEmailsSeen.add(em);
       if (preExtId) {
         const set = batchExtIdsByEmail.get(em) ?? new Set<string>();
         set.add(preExtId);
@@ -209,8 +256,25 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
   }
 
   const batchConflictWithdrawnEmails = new Set<string>();
+  const batchConflictWithdrawnExtIds = new Set<string>();
+  const emittedGuardConflictKeys = new Set<string>();
+  if (jobWideGuards) {
+    for (const [email, guardConflict] of Object.entries(jobWideGuards.consentConflictEmails)) {
+      if (!chunkEmailsSeen.has(email)) continue;
+      batchConflictWithdrawnEmails.add(email);
+      batchWithdrawnEmails.add(email);
+      const cKey = `consent:${email}`;
+      if (!emittedGuardConflictKeys.has(cKey)) {
+        emittedGuardConflictKeys.add(cKey);
+        const clone = { ...guardConflict };
+        txCtx.preRecordedConflictJobItems?.add(clone);
+        conflicts.push(clone);
+        if (clone.message) warnings.push(clone.message);
+      }
+    }
+  }
   for (const email of [...batchWithdrawnEmails].sort()) {
-    if (batchNonWithdrawnEmails.has(email)) {
+    if (batchNonWithdrawnEmails.has(email) && !batchConflictWithdrawnEmails.has(email)) {
       batchConflictWithdrawnEmails.add(email);
       const extIds = [...(batchExtIdsByEmail.get(email) ?? [])].sort();
       const msg = `${input.source}: consent conflict for "${email}" — withdrawal wins fail-closed over conflicting non-withdrawn row (CONSENT_WITHDRAWN_CONFLICT)`;
@@ -304,6 +368,15 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
     if (typeof p.source_owner_id === 'string' && p.source_owner_id.trim()) {
       customFields.source_owner_id = p.source_owner_id.trim();
     }
+    const ownerRef =
+      typeof p.owner_ref === 'string' && p.owner_ref.trim()
+        ? p.owner_ref.trim()
+        : typeof p.source_owner_id === 'string' && p.source_owner_id.trim()
+          ? p.source_owner_id.trim()
+          : null;
+    if (ownerRef) {
+      customFields.owner_ref = ownerRef;
+    }
     const phonesJson = mergeUniqueIds([], asStringList(p.phones_json));
     const consentVal: MigrationConsentState | null =
       p.consent_state === 'withdrawn' || p.consent_state === 'granted' || p.consent_state === 'unknown'
@@ -315,19 +388,113 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
       last_name: typeof p.last_name === 'string' && p.last_name.trim() ? p.last_name.trim() : null,
       primary_email_norm: email ?? null,
       emails_json: identities.allEmails,
+      identity_source_columns: extractIdentitySourceColumns(p.identity_source_columns),
       phones_json: phonesJson,
       title: typeof p.title === 'string' && p.title.trim() ? p.title.trim() : null,
       explicitCompanyId,
       fallbackCompanyId,
       secondaryCompanyIds,
       owner_id: typeof p.owner_id === 'string' && p.owner_id.trim() ? p.owner_id.trim() : null,
+      owner_ref: ownerRef,
       ext_id: extId,
       consent_state: consentVal,
       custom_fields: customFields,
     };
+
+    const rowChunkIdx =
+      item.source_row_number !== null && txCtx.resolveRowOrigin
+        ? txCtx.resolveRowOrigin('person', item.source_row_number).chunkIndex
+        : null;
+
+    // Enforce job-wide cross-chunk identity conflicts before any partial commit writes
+    if (jobWideGuards && email) {
+      const idConflict = jobWideGuards.quarantinedPersonIdentityEmails[email];
+      if (idConflict && extId) {
+        if (
+          item.consent_state === 'withdrawn' ||
+          Boolean(item.ext_id && batchWithdrawnExtIds.has(item.ext_id)) ||
+          item.emails_json.some((em) => batchWithdrawnEmails.has(em))
+        ) {
+          for (const em of item.emails_json) {
+            batchWithdrawnEmails.add(em);
+            batchConflictWithdrawnEmails.add(em);
+          }
+          if (item.ext_id && (item.consent_state === 'withdrawn' || batchWithdrawnExtIds.has(item.ext_id))) {
+            batchConflictWithdrawnExtIds.add(item.ext_id);
+          }
+        }
+        pushJobItem(txCtx, {
+          entityType: 'person',
+          action: 'rejected',
+          recordId: null,
+          sourceRowNumber: item.source_row_number ?? null,
+          sourceExternalId: item.ext_id,
+          reasonCode: idConflict.code ?? idConflict.reason,
+          errorMessage: idConflict.message ?? idConflict.reason,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+          ...personIdentityMeta(item),
+        });
+        const cKey = `id:${email}`;
+        if (!emittedGuardConflictKeys.has(cKey)) {
+          emittedGuardConflictKeys.add(cKey);
+          const clone = { ...idConflict };
+          txCtx.preRecordedConflictJobItems?.add(clone);
+          conflicts.push(clone);
+          if (clone.message) warnings.push(clone.message);
+        }
+        continue;
+      }
+      const unkeyedConflict = !extId && !confirmAmbiguous ? jobWideGuards.quarantinedUnkeyedPersonEmails[email] : undefined;
+      if (unkeyedConflict) {
+        if (item.consent_state === 'withdrawn' || item.emails_json.some((em) => batchWithdrawnEmails.has(em))) {
+          for (const em of item.emails_json) {
+            batchWithdrawnEmails.add(em);
+            batchConflictWithdrawnEmails.add(em);
+          }
+        }
+        pushJobItem(txCtx, {
+          entityType: 'person',
+          action: 'rejected',
+          recordId: null,
+          sourceRowNumber: item.source_row_number ?? null,
+          sourceExternalId: null,
+          reasonCode: unkeyedConflict.code ?? unkeyedConflict.reason,
+          errorMessage: unkeyedConflict.message ?? unkeyedConflict.reason,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+          ...personIdentityMeta(item),
+        });
+        const cKey = `unkeyed:${email}`;
+        if (!emittedGuardConflictKeys.has(cKey)) {
+          emittedGuardConflictKeys.add(cKey);
+          const clone = { ...unkeyedConflict };
+          txCtx.preRecordedConflictJobItems?.add(clone);
+          conflicts.push(clone);
+          if (clone.message) warnings.push(clone.message);
+        }
+        continue;
+      }
+    }
+
     const dedupeKey = extId ? `ext:${extId}` : `email:${email!}`;
-    const prev = dedupedPeople.get(dedupeKey);
-    if (prev) {
+    const crossChunkPerson = jobWideGuards?.crossChunkPersonKeys[dedupeKey];
+    if (crossChunkPerson && rowChunkIdx !== null && rowChunkIdx !== crossChunkPerson.ownerChunkIndex) {
+      if (
+        item.consent_state === 'withdrawn' ||
+        crossChunkPerson.consent_state === 'withdrawn' ||
+        Boolean(item.ext_id && batchWithdrawnExtIds.has(item.ext_id)) ||
+        item.emails_json.some((em) => batchWithdrawnEmails.has(em)) ||
+        crossChunkPerson.emails_json.some((em) => batchWithdrawnEmails.has(em))
+      ) {
+        for (const em of [...item.emails_json, ...crossChunkPerson.emails_json]) {
+          batchWithdrawnEmails.add(em);
+          batchConflictWithdrawnEmails.add(em);
+        }
+        if (item.ext_id) {
+          batchConflictWithdrawnExtIds.add(item.ext_id);
+        }
+      }
       pushJobItem(txCtx, {
         entityType: 'person',
         action: 'skipped',
@@ -335,12 +502,112 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
         sourceRowNumber: item.source_row_number ?? null,
         sourceExternalId: item.ext_id,
         reasonCode: 'merged_duplicate_in_batch',
+        errorMessage: `Merged duplicate contact row sharing key "${dedupeKey}" across job chunks`,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: null,
+        ...personIdentityMeta(item),
+      });
+      continue;
+    }
+
+    let effectiveItem = item;
+    if (crossChunkPerson && rowChunkIdx === crossChunkPerson.ownerChunkIndex) {
+      const mergedPrimary = crossChunkPerson.primary_email_norm ?? item.primary_email_norm;
+      const mergedIdentities = extractPersonEmailIdentities({
+        primary_email_norm: mergedPrimary,
+        emails_json: crossChunkPerson.emails_json,
+        extraEmails: item.emails_json,
+      });
+      const mergedCf: Record<string, unknown> = {
+        ...mergeObj(item.custom_fields, crossChunkPerson.custom_fields),
+        ...(crossChunkPerson.custom_fields.external_refs || item.custom_fields.external_refs
+          ? { external_refs: mergeObj(item.custom_fields.external_refs, crossChunkPerson.custom_fields.external_refs) }
+          : {}),
+      };
+      if (mergedIdentities.secondaryEmails.length > 0) {
+        mergedCf.secondary_emails = mergedIdentities.secondaryEmails;
+      }
+
+      const assocRows =
+        crossChunkPerson.company_assoc_rows && crossChunkPerson.company_assoc_rows.length > 0
+          ? crossChunkPerson.company_assoc_rows
+          : [
+              {
+                associated_company_ids: crossChunkPerson.associated_company_ids ?? [],
+                company_domain: crossChunkPerson.company_domain ?? null,
+                company_name: crossChunkPerson.company_name ?? null,
+                primary_email_norm: mergedPrimary,
+              },
+            ];
+      let resolvedExplicit: string | null = item.explicitCompanyId;
+      let resolvedFallback: string | null = item.fallbackCompanyId;
+      let resolvedSecondary: string[] = item.secondaryCompanyIds;
+      if (crossChunkPerson.company_assoc_rows && crossChunkPerson.company_assoc_rows.length > 0) {
+        resolvedExplicit = null;
+        resolvedFallback = null;
+        resolvedSecondary = [];
+      }
+      for (const assocRow of assocRows) {
+        const rowAssocIds: string[] = [];
+        for (const cid of assocRow.associated_company_ids) {
+          const foundId = companyIdByExtId.get(cid);
+          if (foundId && !rowAssocIds.includes(foundId)) rowAssocIds.push(foundId);
+        }
+        const rowCompDom = normalizeDomain(assocRow.company_domain);
+        const rowExplicit =
+          rowAssocIds[0] ??
+          (rowCompDom ? companyIdByDomain.get(rowCompDom) : undefined) ??
+          (typeof assocRow.company_name === 'string' && assocRow.company_name.trim()
+            ? companyIdByName.get(assocRow.company_name.trim().toLowerCase())
+            : undefined) ??
+          null;
+        const rowEmailDom = assocRow.primary_email_norm
+          ? normalizeDomain(assocRow.primary_email_norm.split('@')[1])
+          : null;
+        const rowFallback = rowEmailDom ? (companyIdByDomain.get(rowEmailDom) ?? null) : null;
+        resolvedExplicit = rowExplicit ?? resolvedExplicit;
+        resolvedFallback = rowFallback ?? resolvedFallback;
+        resolvedSecondary = mergeUniqueIds(resolvedSecondary, rowAssocIds.slice(1));
+      }
+
+      effectiveItem = {
+        ...item,
+        first_name: crossChunkPerson.first_name ?? item.first_name,
+        last_name: crossChunkPerson.last_name ?? item.last_name,
+        primary_email_norm: mergedPrimary,
+        emails_json: mergedIdentities.allEmails,
+        identity_source_columns: mergeIdentitySourceColumns(
+          item.identity_source_columns,
+          crossChunkPerson.identity_source_columns,
+        ),
+        phones_json: mergeUniqueIds(crossChunkPerson.phones_json, item.phones_json),
+        title: crossChunkPerson.title ?? item.title,
+        explicitCompanyId: resolvedExplicit,
+        fallbackCompanyId: resolvedFallback,
+        secondaryCompanyIds: resolvedSecondary,
+        owner_id: crossChunkPerson.owner_id ?? item.owner_id,
+        owner_ref: crossChunkPerson.owner_ref ?? item.owner_ref ?? null,
+        consent_state: mergeConsentInBatch(item.consent_state, crossChunkPerson.consent_state),
+        custom_fields: mergedCf,
+      };
+    }
+
+    const prev = dedupedPeople.get(dedupeKey);
+    if (prev) {
+      pushJobItem(txCtx, {
+        entityType: 'person',
+        action: 'skipped',
+        recordId: null,
+        sourceRowNumber: effectiveItem.source_row_number ?? null,
+        sourceExternalId: effectiveItem.ext_id,
+        reasonCode: 'merged_duplicate_in_batch',
         errorMessage: `Merged duplicate contact row sharing key "${dedupeKey}" in the same batch`,
         beforeSnapshot: null,
         recordUpdatedAtAfter: null,
+        ...personIdentityMeta(effectiveItem),
       });
     }
-    dedupedPeople.set(dedupeKey, prev ? mergePerson(prev, item) : item);
+    dedupedPeople.set(dedupeKey, prev ? mergePerson(prev, effectiveItem) : effectiveItem);
   }
 
   const peopleRows = [...dedupedPeople.values()];
@@ -349,7 +616,11 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
   let peopleUnchanged = 0;
   let peopleSkipped = 0;
   let suppressedContacts = 0;
-  const suppressedEmailsSet = new Set<string>(batchWithdrawnEmails);
+  const suppressedEmailsSet = new Set<string>(
+    [...batchWithdrawnEmails].filter((em) => chunkEmailsSeen.has(em)),
+  );
+  const countedWithdrawnEmails = new Set<string>();
+  const existingPersonByEmail = new Map<string, ExistingPersonRow>();
 
   if (peopleRows.length > 0) {
     const lookupPersonEmails = [
@@ -403,6 +674,9 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
         batchConflictWithdrawnEmails.add(em);
         suppressedEmailsSet.add(em);
       }
+      if (p.ext_id && (p.consent_state === 'withdrawn' || batchWithdrawnExtIds.has(p.ext_id))) {
+        batchConflictWithdrawnExtIds.add(p.ext_id);
+      }
     };
 
     const existingPeopleRes = await client.query<ExistingPersonRow>(
@@ -425,7 +699,6 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
        ORDER BY created_at ASC`,
       [extRefKey, lookupPersonEmails, lookupPersonExtIds],
     );
-    const existingPersonByEmail = new Map<string, ExistingPersonRow>();
     const existingPersonByExtId = new Map<string, ExistingPersonRow[]>();
     for (const r of existingPeopleRes.rows) {
       if (r.primary_email_norm && !existingPersonByEmail.has(r.primary_email_norm.toLowerCase())) {
@@ -905,20 +1178,12 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           continue;
         }
 
-        const msg = `${input.source}: skipped contact row with external ID "${p.ext_id}" (no existing match and no email)`;
-        warnings.push(msg);
-        peopleSkipped += 1;
-        pushJobItem(txCtx, {
-          entityType: 'person',
-          action: 'skipped',
-          recordId: null,
-          sourceRowNumber: p.source_row_number ?? null,
-          sourceExternalId: p.ext_id,
-          reasonCode: 'missing_identity_key',
-          errorMessage: msg,
-          beforeSnapshot: null,
-          recordUpdatedAtAfter: null,
-        });
+        // Keyed contact without customer email (e.g. Record ID + First Name + Owner Email):
+        // persist cleanly with primary_email_norm = null and ZERO email identities rather than
+        // dropping the contact or hijacking a salesperson/owner address.
+        const batchWithdrawn = isPersonBatchWithdrawn(p);
+        const effectiveConsent: MigrationConsentState = batchWithdrawn ? 'withdrawn' : (p.consent_state ?? 'unknown');
+        peopleToInsert.push({ person: p, effectiveConsent });
         continue;
       }
 
@@ -1016,11 +1281,11 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           matchReason: x.matchReason,
           changedFields: [],
           consentEffect: resolvePersonConsentEffect(x.existing.consent_state, x.effectiveConsent, x.nextConsentParam),
+          ...personIdentityMeta(x.person),
         });
       }
     }
 
-    const countedWithdrawnEmails = new Set<string>();
     for (const x of stagedPeopleUpdates) {
       if (x.effectiveConsent === 'withdrawn') {
         suppressedContacts += 1;
@@ -1057,12 +1322,6 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
         }
       }
     }
-    for (const em of batchWithdrawnEmails) {
-      suppressedEmailsSet.add(em);
-      if (!countedWithdrawnEmails.has(em)) {
-        suppressedContacts += 1;
-      }
-    }
 
     peopleUpdated = peopleToUpdate.length;
     peopleCreated = peopleToInsert.length;
@@ -1080,6 +1339,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           matchReason: x.matchReason,
           changedFields: x.changedFields,
           consentEffect: resolvePersonConsentEffect(x.existing.consent_state, x.effectiveConsent, x.nextConsentParam),
+          ...personIdentityMeta(x.person),
         });
       }
       peopleToInsert.forEach((x, idx) => {
@@ -1096,6 +1356,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           reasonCode: null,
           matchReason: 'new_record',
           consentEffect: resolvePersonConsentEffect(null, x.effectiveConsent, null),
+          ...personIdentityMeta(x.person),
         });
       });
     } else {
@@ -1220,6 +1481,10 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
               custom_fields: x.existing.custom_fields ?? {},
             },
             recordUpdatedAtAfter: after.updated_at,
+            matchReason: x.matchReason,
+            changedFields: x.changedFields,
+            consentEffect: resolvePersonConsentEffect(x.existing.consent_state, x.effectiveConsent, x.nextConsentParam),
+            ...personIdentityMeta(x.person),
           });
           if (recordedUpdateItem) {
             updatedPersonJobItemById.set(after.id, recordedUpdateItem);
@@ -1300,7 +1565,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           id: string;
           first_name: string | null;
           last_name: string | null;
-          primary_email_norm: string;
+          primary_email_norm: string | null;
           title: string | null;
           company_id: string | null;
           consent_state: MigrationConsentState;
@@ -1361,7 +1626,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
             ctx.orgId,
             peopleToInsert.map((x) => x.person.first_name),
             peopleToInsert.map((x) => x.person.last_name),
-            peopleToInsert.map((x) => x.person.primary_email_norm!),
+            peopleToInsert.map((x) => x.person.primary_email_norm),
             peopleToInsert.map((x) => x.person.title),
             peopleToInsert.map((x) => x.person.explicitCompanyId ?? x.person.fallbackCompanyId),
             peopleToInsert.map((x) => x.person.owner_id ?? migCtx.actorId),
@@ -1374,17 +1639,26 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
         );
         const extractedByPrimary = new Map<string, ReturnType<typeof extractPersonEmailIdentities>>();
         const insertSourceByPrimary = new Map<string, PreparedPerson>();
+        const extractedByExtId = new Map<string, ReturnType<typeof extractPersonEmailIdentities>>();
+        const insertSourceByExtId = new Map<string, PreparedPerson>();
         peopleToInsert.forEach((x, idx) => {
           if (x.person.primary_email_norm) {
             extractedByPrimary.set(x.person.primary_email_norm.toLowerCase(), insertExtracted[idx]!);
             insertSourceByPrimary.set(x.person.primary_email_norm.toLowerCase(), x.person);
           }
+          if (x.person.ext_id) {
+            extractedByExtId.set(x.person.ext_id, insertExtracted[idx]!);
+            insertSourceByExtId.set(x.person.ext_id, x.person);
+          }
         });
         for (const r of res.rows) {
           if (r.inserted) txCtx.netInsertedRecords += 1;
-          personIdByEmail.set(r.primary_email_norm.toLowerCase(), r.id);
+          const normPrimary = r.primary_email_norm ? r.primary_email_norm.toLowerCase() : null;
+          if (normPrimary) personIdByEmail.set(normPrimary, r.id);
           if (r.ext_id) personIdByExtId.set(r.ext_id, r.id);
-          const srcPerson = insertSourceByPrimary.get(r.primary_email_norm.toLowerCase());
+          const srcPerson =
+            (normPrimary ? insertSourceByPrimary.get(normPrimary) : undefined) ??
+            (r.ext_id ? insertSourceByExtId.get(r.ext_id) : undefined);
           const recordedInsertItem = pushJobItem(txCtx, {
             entityType: 'person',
             action: r.inserted ? 'created' : 'updated',
@@ -1395,25 +1669,32 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
             errorMessage: null,
             beforeSnapshot: null,
             recordUpdatedAtAfter: r.updated_at,
+            matchReason: r.inserted ? 'new_record' : 'email',
+            consentEffect: resolvePersonConsentEffect(null, r.consent_state, null),
+            ...(srcPerson ? personIdentityMeta(srcPerson) : {}),
           });
           if (recordedInsertItem) {
             touchedPersonJobItemById.set(r.id, recordedInsertItem);
             if (!r.inserted) updatedPersonJobItemById.set(r.id, recordedInsertItem);
           }
-          const extracted = extractedByPrimary.get(r.primary_email_norm.toLowerCase());
-          identitySyncEntries.push({
-            personId: r.id,
-            primaryEmail: r.primary_email_norm,
-            secondaryEmails: extracted?.secondaryEmails ?? [],
-            source: `migration:${input.source}`,
-          });
+          const extracted =
+            (normPrimary ? extractedByPrimary.get(normPrimary) : undefined) ??
+            (r.ext_id ? extractedByExtId.get(r.ext_id) : undefined);
+          if (r.primary_email_norm || (extracted?.allEmails.length ?? 0) > 0) {
+            identitySyncEntries.push({
+              personId: r.id,
+              primaryEmail: r.primary_email_norm,
+              secondaryEmails: extracted?.secondaryEmails ?? [],
+              source: `migration:${input.source}`,
+            });
+          }
           if (r.consent_state === 'withdrawn') {
             withdrawnTargets.push({
               id: r.id,
-              email: r.primary_email_norm,
+              email: r.primary_email_norm ?? r.id,
               prevConsent: null,
               newlyWithdrawn: true,
-              extraEmails: extracted?.allEmails ?? [r.primary_email_norm],
+              extraEmails: extracted?.allEmails ?? (r.primary_email_norm ? [r.primary_email_norm] : []),
             });
           }
           auditObjSlugs.push('person');
@@ -1436,8 +1717,10 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           );
         }
         for (const x of peopleToInsert) {
-          if (x.person.secondaryCompanyIds.length === 0 || !x.person.primary_email_norm) continue;
-          const insertedId = personIdByEmail.get(x.person.primary_email_norm.toLowerCase());
+          if (x.person.secondaryCompanyIds.length === 0) continue;
+          const insertedId =
+            (x.person.primary_email_norm ? personIdByEmail.get(x.person.primary_email_norm.toLowerCase()) : undefined) ??
+            (x.person.ext_id ? personIdByExtId.get(x.person.ext_id) : undefined);
           if (!insertedId) continue;
           const primaryCoId = x.person.explicitCompanyId ?? x.person.fallbackCompanyId;
           for (const secCompanyId of x.person.secondaryCompanyIds) {
@@ -1605,7 +1888,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
            SET status = 'stopped_consent',
                stopped_reason = $2,
                updated_at = now()
-           WHERE person_id = ANY($1::uuid[]) AND status = 'active'
+           WHERE person_id = ANY($1::uuid[]) AND status IN ('active', 'paused')
            RETURNING id, person_id`,
           [withdrawnIds, reason],
         );
@@ -1663,26 +1946,49 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           }
         }
       }
-      // Persist address-level conflict suppressions unconditionally so withdrawn addresses
-      // from skipped or consent-conflicting rows can NEVER escape suppression.
-      const conflictSuppressedEmails = [...batchConflictWithdrawnEmails].sort();
-      if (conflictSuppressedEmails.length > 0) {
-        await recordEmailSuppressionsTx(
-          client,
-          ctx.orgId,
-          conflictSuppressedEmails.map((em) => ({
-            email: em,
-            reason: 'unsubscribe',
-            sourcePersonId: personIdByEmail.get(em) ?? existingPersonByEmail.get(em)?.id ?? null,
-            provenance: 'incumbent_migration_conflict_suppression',
-          })),
-        );
-        const forcedWithdrawnRes = await client.query<{ id: string }>(
-          `UPDATE public.crm_people p
-           SET consent_state = 'withdrawn', updated_at = now()
-           WHERE p.archived_at IS NULL
-             AND p.consent_state <> 'withdrawn'
-             AND (
+    }
+  }
+
+  for (const em of batchWithdrawnEmails) {
+    if (!chunkEmailsSeen.has(em) && !batchConflictWithdrawnEmails.has(em)) continue;
+    suppressedEmailsSet.add(em);
+    if (!countedWithdrawnEmails.has(em)) {
+      suppressedContacts += 1;
+      countedWithdrawnEmails.add(em);
+    }
+  }
+  for (const em of batchConflictWithdrawnEmails) {
+    suppressedEmailsSet.add(em);
+    if (!countedWithdrawnEmails.has(em)) {
+      suppressedContacts += 1;
+      countedWithdrawnEmails.add(em);
+    }
+  }
+
+  if (!dryRun && (batchConflictWithdrawnEmails.size > 0 || batchConflictWithdrawnExtIds.size > 0)) {
+    // Persist address-level conflict suppressions unconditionally so withdrawn addresses
+    // from skipped, folded, or consent-conflicting rows can NEVER escape suppression.
+    const conflictSuppressedEmails = [...batchConflictWithdrawnEmails].sort();
+    const conflictWithdrawnExtIds = [...batchConflictWithdrawnExtIds].sort();
+    if (conflictSuppressedEmails.length > 0) {
+      await recordEmailSuppressionsTx(
+        client,
+        ctx.orgId,
+        conflictSuppressedEmails.map((em) => ({
+          email: em,
+          reason: 'unsubscribe',
+          sourcePersonId: personIdByEmail.get(em) ?? existingPersonByEmail.get(em)?.id ?? null,
+          provenance: 'incumbent_migration_conflict_suppression',
+        })),
+      );
+    }
+    const forcedWithdrawnRes = await client.query<{ id: string }>(
+      `WITH matched AS (
+         SELECT p.id, p.consent_state
+         FROM public.crm_people p
+         WHERE p.archived_at IS NULL
+           AND (
+             (cardinality($1::text[]) > 0 AND (
                p.primary_email_norm = ANY($1::text[])
                OR (
                  jsonb_typeof(p.emails_json) = 'array'
@@ -1695,22 +2001,46 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
                  SELECT 1 FROM public.crm_contact_email_identities i
                  WHERE i.person_id = p.id AND i.email_norm = ANY($1::text[])
                )
+             ))
+             OR (
+               cardinality($3::text[]) > 0
+               AND p.custom_fields->'external_refs'->>$2 = ANY($3::text[])
              )
-           RETURNING p.id`,
-          [conflictSuppressedEmails],
-        );
-        const forcedIds = forcedWithdrawnRes.rows.map((r) => r.id);
-        if (forcedIds.length > 0) {
-          await client.query(
-            `UPDATE public.crm_cadence_runs
-             SET status = 'stopped_consent',
-                 stopped_reason = 'incumbent_migration_conflict_suppression',
-                 updated_at = now()
-             WHERE person_id = ANY($1::uuid[]) AND status = 'active'`,
-            [forcedIds],
-          );
-        }
-      }
+           )
+       ),
+       updated AS (
+         UPDATE public.crm_people p
+         SET consent_state = 'withdrawn', updated_at = now()
+         FROM matched m
+         WHERE p.id = m.id AND m.consent_state <> 'withdrawn'
+         RETURNING p.id
+       )
+       SELECT m.id
+       FROM matched m
+       LEFT JOIN updated u ON u.id = m.id`,
+      [conflictSuppressedEmails, extRefKey, conflictWithdrawnExtIds],
+    );
+    const forcedIds = forcedWithdrawnRes.rows.map((r) => r.id);
+    if (forcedIds.length > 0) {
+      await suppressAllPersonEmailsTx(client, ctx.orgId, forcedIds, {
+        reason: 'unsubscribe',
+        provenance: 'incumbent_migration_conflict_suppression',
+      });
+      await client.query(
+        `UPDATE public.crm_agent_proposals
+         SET status = 'expired', updated_at = now()
+         WHERE org_id = $1 AND person_id = ANY($2::uuid[]) AND status = 'pending'
+           AND (kind IN ('reply_response', 'cadence_send') OR payload_json ? 'from_email')`,
+        [ctx.orgId, forcedIds],
+      );
+      await client.query(
+        `UPDATE public.crm_cadence_runs
+         SET status = 'stopped_consent',
+             stopped_reason = 'incumbent_migration_conflict_suppression',
+             updated_at = now()
+         WHERE person_id = ANY($1::uuid[]) AND status IN ('active', 'paused')`,
+        [forcedIds],
+      );
     }
   }
 
@@ -1722,6 +2052,24 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
     }
     const email = normalizeEmail(d.contact_email);
     if (email && !personIdByEmail.has(email)) missingPersonEmails.add(email);
+  }
+  if (jobWideGuards && bundle.deals.length > 0) {
+    const collectDealPersonRef = (ref: {
+      associated_contact_ids?: readonly string[];
+      contact_email?: string | null;
+    }) => {
+      for (const pid of ref.associated_contact_ids ?? []) {
+        if (pid && !personIdByExtId.has(pid)) missingPersonExtIds.add(pid);
+      }
+      const email = normalizeEmail(ref.contact_email);
+      if (email && !personIdByEmail.has(email)) missingPersonEmails.add(email);
+    };
+    for (const guard of Object.values(jobWideGuards.crossChunkCompatibleDeals)) {
+      collectDealPersonRef(guard);
+      for (const row of guard.assoc_rows ?? []) {
+        collectDealPersonRef(row);
+      }
+    }
   }
   if (missingPersonEmails.size > 0 || missingPersonExtIds.size > 0) {
     const existingPeople = await client.query<{

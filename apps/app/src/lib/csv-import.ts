@@ -8,6 +8,7 @@ import {
   isAdditionalEmailIdentityColumn,
   isConsentImportColumn,
   isCurrencyBearingColumn,
+  isNonContactRoleEmailColumn,
   isRecognizedEmailColumn,
   minorUnitsToMajorString,
   normalizeDomain as normalizeCanonicalDomain,
@@ -859,6 +860,7 @@ export function detectDroppedEmailIdentityColumns(
     if (target === 'primary_email_norm') continue;
     if (!isGtmRouter && target === 'emails_json') continue;
     if (target === 'consent_state' || isConsentImportColumn(headerSlug)) continue;
+    if (isNonContactRoleEmailColumn(headerSlug)) continue;
 
     const isEmailHeader =
       isRecognizedEmailColumn(headerSlug) || isAdditionalEmailIdentityColumn(headerSlug);
@@ -1350,6 +1352,7 @@ export function buildNormalizedCsv(
     };
     if (emailPairs.length > 0) {
       const rowEmailEntries: Array<{
+        rawHeader?: string;
         normalizedHeader: string;
         targetField: string;
         value: string;
@@ -1359,6 +1362,7 @@ export function buildNormalizedCsv(
         const rawCell = (row[pair.idx] ?? '').trim();
         if (!rawCell) continue;
         rowEmailEntries.push({
+          rawHeader: pair.header,
           normalizedHeader: pair.headerSlug,
           targetField: pair.target,
           value: rawCell,

@@ -1024,6 +1024,7 @@ describe('Wave 17B Live PostgreSQL 18.7 End-to-End Verification (All 5 Defects)'
           [
             `DATABASE_URL=${appUrl}`,
             `ARCHWAY_CRM_WORKER_ORGS=${orgId}`,
+            'ARCHWAY_CRM_WORKER_DISCOVER_ORGS=false',
             'CRM_WEBHOOK_MASTER_SECRET=w17b_live_worker_env_secret_32bytes',
           ].join('\n') + '\n',
         );
@@ -1044,8 +1045,18 @@ describe('Wave 17B Live PostgreSQL 18.7 End-to-End Verification (All 5 Defects)'
           0,
           `Built worker runner --once must succeed in clean shell using .env (stdout=${run.stdout}, stderr=${run.stderr})`,
         );
-        assert.match(run.stdout, /archway-crm-worker/);
-        assert.match(run.stdout, new RegExp(orgId));
+        const lines = run.stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .map((line) => JSON.parse(line));
+        assert.equal(lines[0]?.service, 'archway-crm-worker');
+        assert.equal(lines[0]?.discover_orgs, false);
+        assert.deepEqual(lines[0]?.orgs, [orgId]);
+        const tickLines = lines.filter((line) => line && typeof line.tick === 'object');
+        assert.equal(tickLines.length, 1, `Expected worker with ARCHWAY_CRM_WORKER_DISCOVER_ORGS=false to tick only ${orgId}, got ${JSON.stringify(tickLines)}`);
+        assert.equal(tickLines[0].tick.orgId, orgId);
+        assert.equal(tickLines[0].status, 'ok');
       } finally {
         rmSync(cleanDir, { recursive: true, force: true });
       }
