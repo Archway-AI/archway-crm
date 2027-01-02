@@ -169,6 +169,8 @@ describe('OpenAPI 3.1 runtime parameter & Zod contract parity (Astra 4.4)', () =
       { method: 'GET', path: '/v1/analytics/revenue' },
       { method: 'GET', path: '/v1/analytics/attribution' },
       { method: 'GET', path: '/v1/analytics/threading-gaps' },
+      { method: 'GET', path: '/v1/analytics/saas-metrics' },
+      { method: 'GET', path: '/v1/subscriptions' },
       { method: 'GET', path: '/v1/forecast' },
       { method: 'GET', path: '/v1/reports/bootstrap' },
       { method: 'GET', path: '/v1/views' },

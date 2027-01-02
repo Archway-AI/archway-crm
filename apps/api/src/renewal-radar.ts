@@ -1,4 +1,9 @@
 import { formatCanonicalMoney } from '@archwayai/crm-contracts';
+import type {
+  CanonicalSaasCurrencyMetrics,
+  CanonicalSaasMetricsResult,
+  WholeOrgDealRenewalPipelineTotals,
+} from '@archwayai/crm-db';
 
 export interface RenewalRadarCompanyInput {
   id: string;
@@ -34,6 +39,8 @@ export interface RenewalRadarDealInput {
 }
 
 export interface UpcomingRenewalItem {
+  subscription_id?: string | null;
+  plan_name?: string | null;
   company_id: string | null;
   company_name: string;
   deal_id: string | null;
@@ -55,10 +62,14 @@ export interface RenewalSourceStatus {
   incomplete_reason?: string | null;
 }
 
+export type RenewalDataSource = 'canonical_subscriptions' | 'legacy_deal_fallback';
+
 export interface RenewalRadarSummary extends RenewalSourceStatus {
+  data_source?: RenewalDataSource;
   generated_at: string;
   active_arr_cents: number | null;
   active_arr_currency: string | null;
+  net_new_arr_cents?: number | null;
   one_time_won_cents: number | null;
   one_time_won_currency: string | null;
   unclassified_won_cents: number | null;
@@ -72,8 +83,10 @@ export interface RenewalRadarSummary extends RenewalSourceStatus {
   at_risk_renewal_arr_cents: number | null;
   at_risk_renewal_arr_currency: string | null;
   net_dollar_retention_bps: number | null;
+  grr_bps?: number | null;
   retention_unavailable_reason: string | null;
   customer_count: number;
+  by_currency?: CanonicalSaasCurrencyMetrics[];
   counts: {
     open_renewals: number;
     open_expansions: number;
@@ -623,11 +636,13 @@ export function computeRenewalRadar(input: {
     ? Math.round(activeArr.cents / ndrBase.cents * 10000) : null;
 
   return {
+    data_source: 'legacy_deal_fallback',
     generated_at: now.toISOString(),
     source_incomplete: incomplete,
     incomplete_reason: incompleteReason,
     active_arr_cents: activeArr.cents,
     active_arr_currency: activeArr.currency,
+    net_new_arr_cents: null,
     one_time_won_cents: oneTimeWon.cents,
     one_time_won_currency: oneTimeWon.currency,
     unclassified_won_cents: unclassifiedWon.cents,
@@ -641,10 +656,114 @@ export function computeRenewalRadar(input: {
     at_risk_renewal_arr_cents: atRisk.cents,
     at_risk_renewal_arr_currency: atRisk.currency,
     net_dollar_retention_bps: ndrBps,
+    grr_bps: null,
     retention_unavailable_reason: reason,
     customer_count: customerCompanyIds.size,
     counts,
     upcoming_renewals: upcoming.slice(0, 20),
+  };
+}
+
+/**
+ * Projects whole-org canonical subscription metrics and deal-side non-recurring/pipeline totals
+ * into the `RenewalRadarSummary` contract with `data_source: 'canonical_subscriptions'`.
+ * Never sums different ISO-4217 currencies into scalar totals.
+ */
+export function buildCanonicalRenewalRadarSummary(
+  metrics: CanonicalSaasMetricsResult,
+  dealTotals: WholeOrgDealRenewalPipelineTotals,
+): RenewalRadarSummary {
+  const arrBuckets = metrics.by_currency.filter(
+    (b) =>
+      b.active_subscriptions > 0 ||
+      b.beginning_arr_cents > 0 ||
+      b.ending_arr_cents > 0 ||
+      b.new_arr_cents > 0 ||
+      b.churn_arr_cents > 0,
+  );
+  const chosenBucket =
+    metrics.consolidated ?? (arrBuckets.length === 1 ? arrBuckets[0]! : null);
+  const isMultiCurrency = !chosenBucket && arrBuckets.length > 1;
+
+  const activeArrCents = chosenBucket ? chosenBucket.active_arr_cents : isMultiCurrency ? null : 0;
+  const activeArrCurrency = chosenBucket ? chosenBucket.currency : null;
+  const impliedMrrCents = chosenBucket ? chosenBucket.active_mrr_cents : isMultiCurrency ? null : 0;
+  const impliedMrrCurrency = chosenBucket ? chosenBucket.currency : null;
+  const netNewArrCents = chosenBucket ? chosenBucket.net_new_arr_cents : isMultiCurrency ? null : 0;
+  const ndrBps = chosenBucket ? chosenBucket.ndr_bps : null;
+  const grrBps = chosenBucket ? chosenBucket.grr_bps : null;
+  const retentionReason = isMultiCurrency
+    ? 'Multiple currencies'
+    : chosenBucket
+      ? chosenBucket.unavailable_reason
+      : 'no_starting_cohort';
+  const customerCount = chosenBucket
+    ? chosenBucket.active_customers
+    : arrBuckets.reduce((sum, b) => sum + b.active_customers, 0);
+
+  const renewalBuckets = metrics.upcoming_renewals.by_currency;
+  const atRiskArrCents =
+    renewalBuckets.length === 0
+      ? 0
+      : renewalBuckets.length === 1
+        ? renewalBuckets[0]!.at_risk_arr_cents
+        : null;
+  const atRiskArrCurrency = renewalBuckets.length === 1 ? renewalBuckets[0]!.currency : null;
+
+  const upcomingItems: UpcomingRenewalItem[] = metrics.upcoming_renewals.items.slice(0, 50).map((item) => ({
+    subscription_id: item.subscription_id,
+    plan_name: item.plan_name,
+    company_id: item.company_id,
+    company_name: item.company_name,
+    deal_id: item.deal_id,
+    deal_title: item.deal_title,
+    primary_person_id: item.primary_person_id,
+    owner_id: item.owner_id,
+    arr_cents: item.arr_cents,
+    currency: item.currency,
+    renewal_date: item.renewal_date,
+    days_until_renewal: item.days_until_renewal,
+    window: item.window,
+    risk_level: item.risk_level,
+    risk_reasons: item.risk_reasons,
+    has_open_renewal_deal: item.has_open_renewal_deal,
+  }));
+
+  return {
+    data_source: 'canonical_subscriptions',
+    generated_at: metrics.generated_at,
+    source_incomplete: false,
+    incomplete_reason: null,
+    active_arr_cents: activeArrCents,
+    active_arr_currency: activeArrCurrency,
+    net_new_arr_cents: netNewArrCents,
+    one_time_won_cents: dealTotals.one_time_won_cents,
+    one_time_won_currency: dealTotals.one_time_won_currency,
+    unclassified_won_cents: dealTotals.unclassified_won_cents,
+    unclassified_won_currency: dealTotals.unclassified_won_currency,
+    implied_mrr_cents: impliedMrrCents,
+    implied_mrr_currency: impliedMrrCurrency,
+    expansion_pipeline_cents: dealTotals.expansion_pipeline_cents,
+    expansion_pipeline_currency: dealTotals.expansion_pipeline_currency,
+    renewal_pipeline_cents: dealTotals.renewal_pipeline_cents,
+    renewal_pipeline_currency: dealTotals.renewal_pipeline_currency,
+    at_risk_renewal_arr_cents: atRiskArrCents,
+    at_risk_renewal_arr_currency: atRiskArrCurrency,
+    net_dollar_retention_bps: ndrBps,
+    grr_bps: grrBps,
+    retention_unavailable_reason: retentionReason,
+    customer_count: customerCount,
+    by_currency: metrics.by_currency,
+    counts: {
+      open_renewals: dealTotals.open_renewals,
+      open_expansions: dealTotals.open_expansions,
+      overdue: metrics.upcoming_renewals.overdue,
+      next_30d: metrics.upcoming_renewals.next_30d,
+      next_60d: metrics.upcoming_renewals.next_60d,
+      next_90d: metrics.upcoming_renewals.next_90d,
+      total_upcoming: metrics.upcoming_renewals.total_upcoming,
+    },
+    upcoming_renewals: upcomingItems,
   };
 }
 

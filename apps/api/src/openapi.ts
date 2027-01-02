@@ -32,6 +32,8 @@ import {
   createProductSchema,
   createQuoteRequestSchema,
   createSavedViewSchema,
+  createSubscriptionRequestSchema,
+  createSubscriptionRevisionRequestSchema,
   createTaskRequestSchema,
   createWebhookSubscriptionSchema,
   crmConfigPackSchema,
@@ -558,6 +560,33 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     AttributionReportResponse: reqEnv({ attribution: anyObj }),
     WebFunnelResponse: reqEnv({ funnel: { anyOf: [anyObj, { type: 'null' }] } }),
     RenewalRadarResponse: reqEnv({ renewals: { anyOf: [anyObj, { type: 'null' }] } }),
+    SubscriptionsListResponse: reqEnv({
+      subscriptions: anyArr,
+      next_cursor: { type: ['string', 'null'] },
+      total_count: { type: 'integer', minimum: 0 },
+    }),
+    SubscriptionDetailResponse: reqEnv({
+      subscription: anyObj,
+      revisions: anyArr,
+    }),
+    SubscriptionWriteResponse: reqEnv({
+      subscription: anyObj,
+      revision: anyObj,
+    }),
+    SaasMetricsResponse: reqEnv({
+      metrics: anyObj,
+    }),
+    CreateSubscriptionRequest: zodToOpenApiSchema(createSubscriptionRequestSchema),
+    CreateSubscriptionRevisionRequest: {
+      ...zodToOpenApiSchema(createSubscriptionRevisionRequestSchema),
+      properties: {
+        ...((zodToOpenApiSchema(createSubscriptionRevisionRequestSchema).properties as Record<string, unknown>) ?? {}),
+        warrant_token: {
+          type: 'string',
+          description: 'Pre-verified Action Ledger war_v1 warrant required for agent-triggered subscription revisions.',
+        },
+      },
+    },
     PipelineWaterfallResponse: reqEnv({ waterfall: anyObj }),
     ExecutiveDigestResponse: reqEnv({
       digest: anyObj,
@@ -3741,6 +3770,56 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Analytics'],
     summary: 'ARR/MRR, expansion pipeline, NRR, and renewal radar',
     response: 'RenewalRadarResponse',
+  });
+  route('get', '/v1/analytics/saas-metrics', {
+    tags: ['Analytics'],
+    summary: 'Whole-org multi-currency SaaS ARR movement waterfall, exact cohort NDR/GRR, retention matrix, bookings split, and canonical renewals',
+    params: [
+      qParam('start_date', { type: 'string', format: 'date' }),
+      qParam('end_date', { type: 'string', format: 'date' }),
+      qParam('cohort_grain', { type: 'string', enum: ['month', 'quarter'], default: 'quarter' }),
+      qParam('currency', { type: 'string', pattern: '^[A-Z]{3}$' }),
+    ],
+    response: 'SaasMetricsResponse',
+    errors: ['403', '422'],
+  });
+  route('get', '/v1/subscriptions', {
+    tags: ['Analytics'],
+    summary: 'List canonical effective-dated B2B subscriptions with cursor pagination',
+    params: [
+      qParam('company_id', { type: 'string', format: 'uuid' }),
+      qParam('status', { type: 'string', enum: ['active', 'paused', 'churned', 'pending'] }),
+      qParam('currency', { type: 'string', pattern: '^[A-Z]{3}$' }),
+      qParam('renewing_within_days', { type: 'integer', minimum: 0, maximum: 3650 }),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 200, default: 50 }),
+      qParam('cursor', { type: 'string' }),
+    ],
+    response: 'SubscriptionsListResponse',
+    errors: ['403', '422'],
+  });
+  route('get', '/v1/subscriptions/{id}', {
+    tags: ['Analytics'],
+    summary: 'Fetch a canonical subscription and its full effective-dated revision ledger',
+    params: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+    response: 'SubscriptionDetailResponse',
+    errors: ['403', '404', '422'],
+  });
+  route('post', '/v1/subscriptions', {
+    tags: ['Analytics'],
+    summary: 'Create a canonical effective-dated subscription and its initial revision',
+    body: 'CreateSubscriptionRequest',
+    status: '201',
+    response: 'SubscriptionWriteResponse',
+    errors: ['400', '403', '404', '409', '422'],
+  });
+  route('post', '/v1/subscriptions/{id}/revisions', {
+    tags: ['Analytics'],
+    summary: 'Record an effective-dated subscription revision (expansion, contraction, renewal, churn, or reactivation). Agent writes require a pre-verified Action Ledger war_v1 warrant.',
+    params: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+    body: 'CreateSubscriptionRevisionRequest',
+    status: '201',
+    response: 'SubscriptionWriteResponse',
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('post', '/v1/analytics/snapshots', {
     tags: ['Analytics'],

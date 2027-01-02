@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from 'pg';
 import { enqueueBuyerEffectTx } from '../buyer-outbox.js';
 import { withOrgTx, withOrgWriteQuery } from '../pool.js';
 import { CrmDomainError, resolvePipelineWonStageSlug } from '../repository.js';
+import { materializeSubscriptionFromQuoteTx } from '../subscriptions.js';
 import {
   recordSignerActionOnClient,
   summarizeSignerChain,
@@ -206,7 +207,15 @@ export async function acceptPublicQuoteOnClient(
 
   const ctxRes = await client.query<{
     ctx: {
-      deal: { id: string; title: string; owner_id: string | null } | null;
+      deal: {
+        id: string;
+        title: string;
+        owner_id: string | null;
+        company_id: string | null;
+        primary_person_id: string | null;
+        subscription_contract_id: string | null;
+        custom_fields: Record<string, unknown> | null;
+      } | null;
       company: { id: string; name: string; domain_norm: string | null; commerce_company_id: string | null } | null;
       line_items: Array<Record<string, unknown>>;
       signers: Array<Record<string, unknown>>;
@@ -214,7 +223,15 @@ export async function acceptPublicQuoteOnClient(
   }>(
     `SELECT jsonb_build_object(
        'deal', (
-         SELECT jsonb_build_object('id', id, 'title', title, 'owner_id', owner_id)
+         SELECT jsonb_build_object(
+           'id', id,
+           'title', title,
+           'owner_id', owner_id,
+           'company_id', company_id,
+           'primary_person_id', primary_person_id,
+           'subscription_contract_id', subscription_contract_id,
+           'custom_fields', COALESCE(custom_fields, '{}'::jsonb)
+         )
          FROM public.crm_deals WHERE id = $1 LIMIT 1
        ),
        'company', (
@@ -260,6 +277,32 @@ export async function acceptPublicQuoteOnClient(
   const handoffCtx = ctxRes.rows[0]?.ctx ?? { deal: null, company: null, line_items: [], signers: [] };
   const signedAtIso = quote.signed_at ? new Date(String(quote.signed_at)).toISOString() : new Date().toISOString();
 
+  // Wave 12D: Automatically write through accepted recurring SaaS quotes into the canonical
+  // effective-dated subscription ledger inside the same atomic transaction. Pure one-time
+  // quotes (recurring ARR = 0) never create subscription rows.
+  const dealCompanyId = handoffCtx.company?.id ?? handoffCtx.deal?.company_id ?? null;
+  if (dealCompanyId && Array.isArray(handoffCtx.line_items) && handoffCtx.line_items.length > 0) {
+    const dealCustomFields = handoffCtx.deal?.custom_fields ?? {};
+    const existingSubId =
+      typeof dealCustomFields.subscription_id === 'string' && dealCustomFields.subscription_id.trim()
+        ? dealCustomFields.subscription_id.trim()
+        : null;
+    await materializeSubscriptionFromQuoteTx(client, orgId, {
+      quoteId,
+      dealId,
+      companyId: dealCompanyId,
+      primaryPersonId: handoffCtx.deal?.primary_person_id ?? null,
+      currency: quoteCurrency,
+      signedAtIso,
+      lineItems: handoffCtx.line_items,
+      actorId: input.signer_email.toLowerCase(),
+      ownerId: handoffCtx.deal?.owner_id ?? null,
+      existingSubscriptionId: existingSubId,
+      externalContractKey: handoffCtx.deal?.subscription_contract_id ?? null,
+      planName: String(quote.title ?? handoffCtx.deal?.title ?? 'Subscription'),
+    });
+  }
+
   await enqueueBuyerEffectTx(client, {
     orgId,
     effectKey: outboxEffectKey,
@@ -274,7 +317,9 @@ export async function acceptPublicQuoteOnClient(
         signed_at: signedAtIso,
       },
       dealId,
-      deal: handoffCtx.deal,
+      deal: handoffCtx.deal
+        ? { id: handoffCtx.deal.id, title: handoffCtx.deal.title, owner_id: handoffCtx.deal.owner_id }
+        : null,
       company: handoffCtx.company,
       line_items: handoffCtx.line_items ?? [],
       signers: handoffCtx.signers ?? [],
