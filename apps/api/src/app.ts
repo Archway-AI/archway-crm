@@ -6450,23 +6450,36 @@ export function createCrmApp(cfg: CrmApiConfig) {
           .catch(() => null)
       : null;
 
-    if (matchedProbe && verified.targetKind === 'mailbox') {
-      await events.emit(actor.orgId, 'crm_mailbox_reply_probe_verified', {
-        mailbox_id: matchedProbe.mailbox_id,
-        probe_id: matchedProbe.id,
-        verified_at: matchedProbe.verified_at,
-        occurred_at: parsed.occurred_at ?? new Date().toISOString(),
-      });
+    if (verified.targetKind === 'mailbox') {
+      if (matchedProbe) {
+        await events.emit(actor.orgId, 'crm_mailbox_reply_probe_verified', {
+          mailbox_id: matchedProbe.mailbox_id,
+          probe_id: matchedProbe.id,
+          verified_at: matchedProbe.verified_at,
+          occurred_at: parsed.occurred_at ?? new Date().toISOString(),
+        });
+        return c.json({
+          ok: true,
+          org_id: verified.orgId,
+          target_kind: 'mailbox',
+          object_slug: 'mailbox',
+          record_id: verified.recordId,
+          activity_id: null,
+          probe_matched: true,
+          reply_intent: null,
+          reply_probe_verified: true,
+          reply_probe_id: matchedProbe.id,
+        });
+      }
       return c.json({
         ok: true,
         org_id: verified.orgId,
-        target_kind: verified.targetKind,
-        object_slug: 'mailbox',
+        target_kind: 'mailbox',
+        object_slug: null,
         record_id: verified.recordId,
         activity_id: null,
+        probe_matched: false,
         reply_intent: null,
-        reply_probe_verified: true,
-        reply_probe_id: matchedProbe.id,
       });
     }
 

@@ -34,10 +34,13 @@ const { createElement } = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
 const { NextRequest } = require('next/server');
 
-const { MailboxBackfillAndDiagnosticCard } = require('../src/components/MailboxBackfillAndDiagnosticCard.tsx');
+const {
+  MailboxBackfillAndDiagnosticCard,
+  loadInitialMailboxDiagnostics,
+} = require('../src/components/MailboxBackfillAndDiagnosticCard.tsx');
 const { RelationshipStrengthBadge, formatResponseRateBps } = require('../src/components/RelationshipStrengthBadge.tsx');
 const { RelationshipHealthCard } = require('../src/components/RelationshipHealthCard.tsx');
-const { GovernanceView } = require('../src/components/GovernanceView.tsx');
+const { GovernanceView, selectInlineDiagnosticMailboxes } = require('../src/components/GovernanceView.tsx');
 const crmProxy = require('../src/app/api/crm/[...path]/route.ts');
 
 describe('Wave 12B UI components & proxy routes', () => {
@@ -101,7 +104,79 @@ describe('Wave 12B UI components & proxy routes', () => {
     assert.match(html, /inbound\.yourdomain\.com/);
   });
 
-  it('mounts MailboxBackfillAndDiagnosticCard inside GovernanceView mailboxes section for active non-BCC mailboxes', () => {
+  it('surfaces mount-time fetch rejections, 200 { ok: false }, and invalid JSON via role="alert" instead of silently showing Not tested yet', async () => {
+    const rejected = await loadInitialMailboxDiagnostics({
+      mailboxId: 'mb-net-fail',
+      loadBackfill: true,
+      loadRouting: true,
+      fetchImpl: async () => {
+        throw new TypeError('Failed to fetch');
+      },
+    });
+    assert.deepEqual(rejected.backfill, { ok: false, error: 'Failed to fetch' });
+    assert.deepEqual(rejected.routing, { ok: false, error: 'Failed to fetch' });
+
+    const rejectedHtml = renderToStaticMarkup(
+      createElement(MailboxBackfillAndDiagnosticCard, {
+        mailboxId: 'mb-net-fail',
+        emailAddress: 'alice@acme.io',
+        provider: 'gmail',
+        deferLoad: true,
+        initialBackfillError: rejected.backfill.error,
+        initialRoutingError: rejected.routing.error,
+      }),
+    );
+    const alertMatches = rejectedHtml.match(/<p role="alert"/g) ?? [];
+    assert.equal(alertMatches.length, 2, 'both backfill and routing rejection alerts must render');
+    assert.match(rejectedHtml, /role="alert"[^>]*>Failed to fetch<\/p>/);
+    assert.match(rejectedHtml, /Status unavailable/);
+    assert.doesNotMatch(rejectedHtml, /Not tested yet/);
+
+    const okFalse = await loadInitialMailboxDiagnostics({
+      mailboxId: 'mb-ok-false',
+      loadBackfill: true,
+      loadRouting: true,
+      fetchImpl: async (url) => {
+        const isBackfill = String(url).endsWith('/backfill');
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: 'BACKEND_DEGRADED',
+              message: isBackfill ? 'Backfill query failed' : 'Routing probe query failed',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+    assert.deepEqual(okFalse.backfill, { ok: false, error: 'Backfill query failed (HTTP 200)' });
+    assert.deepEqual(okFalse.routing, { ok: false, error: 'Routing probe query failed (HTTP 200)' });
+
+    const okFalseHtml = renderToStaticMarkup(
+      createElement(MailboxBackfillAndDiagnosticCard, {
+        mailboxId: 'mb-ok-false',
+        emailAddress: 'alice@acme.io',
+        provider: 'gmail',
+        deferLoad: true,
+        initialBackfillError: okFalse.backfill.error,
+        initialRoutingError: okFalse.routing.error,
+      }),
+    );
+    assert.match(okFalseHtml, /role="alert"[^>]*>Backfill query failed \(HTTP 200\)<\/p>/);
+    assert.match(okFalseHtml, /role="alert"[^>]*>Routing probe query failed \(HTTP 200\)<\/p>/);
+
+    const invalidJson = await loadInitialMailboxDiagnostics({
+      mailboxId: 'mb-bad-json',
+      loadBackfill: true,
+      loadRouting: true,
+      fetchImpl: async () => new Response('<html>502 Bad Gateway</html>', { status: 200 }),
+    });
+    assert.deepEqual(invalidJson.backfill, { ok: false, error: 'Could not load backfill status (HTTP 200)' });
+    assert.deepEqual(invalidJson.routing, { ok: false, error: 'Could not load reply-routing status (HTTP 200)' });
+  });
+
+  it('mounts MailboxBackfillAndDiagnosticCard once in GovernanceView mailboxes section and excludes SidePanel-selected mailboxes from inline duplicates', () => {
     const html = renderToStaticMarkup(
       createElement(GovernanceView, {
         section: 'mailboxes',
@@ -125,8 +200,27 @@ describe('Wave 12B UI components & proxy routes', () => {
         },
       }),
     );
-    assert.match(html, /Historical backfill &amp; reply-routing check/);
+    assert.equal(
+      (html.match(/Historical backfill &amp; reply-routing check/g) ?? []).length,
+      1,
+      'must mount diagnostic card exactly once per active mailbox',
+    );
     assert.match(html, /Test Reply Routing/);
+
+    const mailboxes = [
+      { id: 'mb-1', status: 'active', provider: 'gmail' },
+      { id: 'mb-2', status: 'active', provider: 'm365' },
+      { id: 'mb-3', status: 'active', provider: 'bcc' },
+    ];
+    assert.deepEqual(
+      selectInlineDiagnosticMailboxes(mailboxes, new Set()).map((m) => m.id),
+      ['mb-1', 'mb-2'],
+    );
+    assert.deepEqual(
+      selectInlineDiagnosticMailboxes(mailboxes, new Set(['mb-1'])).map((m) => m.id),
+      ['mb-2'],
+      'selected SidePanel mailbox must not render a duplicate inline card',
+    );
   });
 
   it('renders RelationshipStrengthBadge and RelationshipHealthCard for deal, person, and company with Wave 12B metrics', () => {
@@ -191,46 +285,112 @@ describe('Wave 12B UI components & proxy routes', () => {
     assert.match(dealCardHtml, /Last outbound/);
   });
 
-  it('proxies backfill and reply-routing routes cleanly in preview mode', async () => {
-    const prevPreview = process.env.ARCHWAY_PREVIEW_MODE;
+  it('proxies backfill and reply-routing routes cleanly with Cache-Control: no-store in preview and live upstream modes', async (t) => {
+    const prevEnv = {
+      ARCHWAY_PREVIEW_MODE: process.env.ARCHWAY_PREVIEW_MODE,
+      CRM_API_URL: process.env.CRM_API_URL,
+      ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL: process.env.ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL,
+      ARCHWAY_CONSOLE_URL: process.env.ARCHWAY_CONSOLE_URL,
+    };
+    t.after(() => {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    });
+
     process.env.ARCHWAY_PREVIEW_MODE = '1';
-    try {
-      const startReq = new NextRequest('http://127.0.0.1:4200/api/crm/mailboxes/mb-1/backfill', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ window_days: 180 }),
-      });
-      const startRes = await crmProxy.POST(startReq, { params: Promise.resolve({ path: ['mailboxes', 'mb-1', 'backfill'] }) });
-      assert.equal(startRes.status, 202);
-      const startJson = await startRes.json();
-      assert.equal(startJson.ok, true);
-      assert.equal(startJson.job.window_days, 180);
+    delete process.env.CRM_API_URL;
+    delete process.env.ARCHWAY_CONSOLE_URL;
 
-      const pauseReq = new NextRequest(`http://127.0.0.1:4200/api/crm/mailboxes/mb-1/backfill/${startJson.job.id}/pause`, {
-        method: 'POST',
-      });
-      const pauseRes = await crmProxy.POST(pauseReq, {
-        params: Promise.resolve({ path: ['mailboxes', 'mb-1', 'backfill', startJson.job.id, 'pause'] }),
-      });
-      assert.equal(pauseRes.status, 200);
-      assert.equal((await pauseRes.json()).job.status, 'paused');
+    const getBackfillRes = await crmProxy.GET(
+      new NextRequest('http://127.0.0.1:4200/api/crm/mailboxes/mb-1/backfill'),
+      { params: Promise.resolve({ path: ['mailboxes', 'mb-1', 'backfill'] }) },
+    );
+    assert.equal(getBackfillRes.status, 200);
+    assert.equal(getBackfillRes.headers.get('cache-control'), 'no-store');
 
-      const verifyReq = new NextRequest('http://127.0.0.1:4200/api/crm/mailboxes/mb-1/verify-reply-routing', {
-        method: 'POST',
+    const startReq = new NextRequest('http://127.0.0.1:4200/api/crm/mailboxes/mb-1/backfill', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ window_days: 180 }),
+    });
+    const startRes = await crmProxy.POST(startReq, {
+      params: Promise.resolve({ path: ['mailboxes', 'mb-1', 'backfill'] }),
+    });
+    assert.equal(startRes.status, 202);
+    assert.equal(startRes.headers.get('cache-control'), 'no-store');
+    const startJson = await startRes.json();
+    assert.equal(startJson.ok, true);
+    assert.equal(startJson.job.window_days, 180);
+
+    const pauseReq = new NextRequest(
+      `http://127.0.0.1:4200/api/crm/mailboxes/mb-1/backfill/${startJson.job.id}/pause`,
+      { method: 'POST' },
+    );
+    const pauseRes = await crmProxy.POST(pauseReq, {
+      params: Promise.resolve({ path: ['mailboxes', 'mb-1', 'backfill', startJson.job.id, 'pause'] }),
+    });
+    assert.equal(pauseRes.status, 200);
+    assert.equal(pauseRes.headers.get('cache-control'), 'no-store');
+    assert.equal((await pauseRes.json()).job.status, 'paused');
+
+    const statusRes = await crmProxy.GET(
+      new NextRequest('http://127.0.0.1:4200/api/crm/mailboxes/mb-1/reply-routing-status'),
+      { params: Promise.resolve({ path: ['mailboxes', 'mb-1', 'reply-routing-status'] }) },
+    );
+    assert.equal(statusRes.status, 200);
+    assert.equal(statusRes.headers.get('cache-control'), 'no-store');
+
+    const verifyReq = new NextRequest('http://127.0.0.1:4200/api/crm/mailboxes/mb-1/verify-reply-routing', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    const verifyRes = await crmProxy.POST(verifyReq, {
+      params: Promise.resolve({ path: ['mailboxes', 'mb-1', 'verify-reply-routing'] }),
+    });
+    assert.equal(verifyRes.status, 200);
+    assert.equal(verifyRes.headers.get('cache-control'), 'no-store');
+    const verifyJson = await verifyRes.json();
+    assert.equal(verifyJson.ok, true);
+    assert.equal(verifyJson.mode, 'mailbox_sync_monitored');
+    assert.equal(verifyJson.outbound_ok, true);
+
+    // Live upstream proxy mode MUST also stamp Cache-Control: no-store on all backfill & reply-probe endpoints
+    delete process.env.ARCHWAY_PREVIEW_MODE;
+    process.env.CRM_API_URL = 'http://127.0.0.1:4299';
+    process.env.ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL = '1';
+    t.mock.method(globalThis, 'fetch', async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
         headers: { 'content-type': 'application/json' },
-        body: '{}',
+      }),
+    );
+
+    const liveCases = [
+      ['GET', ['mailboxes', 'mb-1', 'backfill']],
+      ['POST', ['mailboxes', 'mb-1', 'backfill']],
+      ['POST', ['mailboxes', 'mb-1', 'backfill', 'job-1', 'pause']],
+      ['POST', ['mailboxes', 'mb-1', 'backfill', 'job-1', 'resume']],
+      ['POST', ['mailboxes', 'mb-1', 'backfill', 'job-1', 'cancel']],
+      ['POST', ['mailboxes', 'mb-1', 'verify-reply-routing']],
+      ['GET', ['mailboxes', 'mb-1', 'reply-routing-status']],
+    ];
+    for (const [method, pathParts] of liveCases) {
+      const req = new NextRequest(`http://127.0.0.1:3020/api/crm/${pathParts.join('/')}`, {
+        method,
+        ...(method === 'POST'
+          ? { headers: { 'content-type': 'application/json' }, body: '{}' }
+          : {}),
       });
-      const verifyRes = await crmProxy.POST(verifyReq, {
-        params: Promise.resolve({ path: ['mailboxes', 'mb-1', 'verify-reply-routing'] }),
-      });
-      assert.equal(verifyRes.status, 200);
-      const verifyJson = await verifyRes.json();
-      assert.equal(verifyJson.ok, true);
-      assert.equal(verifyJson.mode, 'mailbox_sync_monitored');
-      assert.equal(verifyJson.outbound_ok, true);
-    } finally {
-      if (prevPreview === undefined) delete process.env.ARCHWAY_PREVIEW_MODE;
-      else process.env.ARCHWAY_PREVIEW_MODE = prevPreview;
+      const res = await crmProxy[method](req, { params: Promise.resolve({ path: pathParts }) });
+      assert.equal(res.status, 200);
+      assert.equal(
+        res.headers.get('cache-control'),
+        'no-store',
+        `expected Cache-Control: no-store for live proxy ${method} /${pathParts.join('/')}`,
+      );
     }
   });
 });

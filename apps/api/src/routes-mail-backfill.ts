@@ -4,6 +4,7 @@ import {
   createMailboxReplyProbeRequestSchema,
   startMailboxBackfillRequestSchema,
 } from '@archwayai/crm-contracts';
+import { sha256Hex } from '@archwayai/crm-contracts/server';
 import {
   CrmDomainError,
   CrmMailboxBackfillRepository,
@@ -270,9 +271,21 @@ export function registerMailBackfillRoutes(
 
   // 1. POST /v1/mailboxes/:id/backfill
   app.post('/v1/mailboxes/:id/backfill', async (c) => {
-    const { actor, mailboxId } = await loadAuthorizedMailbox(c, 'start historical mailbox backfill', {
-      write: true,
-    });
+    const { actor, mailboxId, mailbox } = await loadAuthorizedMailbox(
+      c,
+      'start historical mailbox backfill',
+      {
+        write: true,
+      },
+    );
+    const provider = String(mailbox.provider ?? '');
+    if (provider !== 'gmail' && provider !== 'm365') {
+      throw new CrmDomainError(
+        422,
+        'UNSUPPORTED_BACKFILL_PROVIDER',
+        'Historical range backfill is currently supported for Gmail and Microsoft 365 mailboxes.',
+      );
+    }
     const rawBody = await c.req.json().catch(() => ({}));
     const parsed = parseStartBackfillBody(rawBody);
     const out = await deps.backfill.startBackfillJob(actor, {
@@ -350,22 +363,6 @@ export function registerMailBackfillRoutes(
 
     let verifiedWarrant: { actionId: string; warrantToken: string } | null = null;
     if (isAgentActor(actor)) {
-      const suppliedToken =
-        parsed.warrant_token?.trim() || c.req.header('x-archway-warrant')?.trim() || '';
-      if (!suppliedToken) {
-        throw new CrmDomainError(
-          403,
-          'WARRANT_REQUIRED',
-          'Agent-triggered reply-routing verification requires a pre-verified Action Ledger war_v1 warrant',
-        );
-      }
-      if (!deps.ledger) {
-        throw new CrmDomainError(
-          403,
-          'WARRANT_REQUIRED',
-          'Action Ledger is required to verify agent warrants for reply-routing probes',
-        );
-      }
       const binding = buildWarrantBinding({
         action: 'crm.mail.verify_reply_routing',
         target: `mailbox:${mailboxId}`,
@@ -375,19 +372,124 @@ export function registerMailBackfillRoutes(
           target_address: parsed.target_address ?? null,
         },
       });
-      const verified = await deps.ledger.verifyWarrant(suppliedToken, binding.action, {
-        target: binding.target,
-        subject: binding.subject,
-        inputDigest: binding.inputDigest,
-      });
-      if (!verified.valid || !verified.actionId) {
+      const suppliedToken =
+        parsed.warrant_token?.trim() || c.req.header('x-archway-warrant')?.trim() || '';
+      if (!deps.ledger) {
         throw new CrmDomainError(
           403,
-          'INVALID_WARRANT',
-          verified.reason ?? 'Invalid Action Ledger warrant for reply-routing probe',
+          'WARRANT_REQUIRED',
+          suppliedToken
+            ? 'Action Ledger is required to verify agent warrants for reply-routing probes'
+            : 'Agent-triggered reply-routing verification requires a pre-verified Action Ledger war_v1 warrant',
         );
       }
-      verifiedWarrant = { actionId: verified.actionId, warrantToken: suppliedToken };
+
+      if (suppliedToken) {
+        const verified = await deps.ledger.verifyWarrant(suppliedToken, binding.action, {
+          target: binding.target,
+          subject: binding.subject,
+          inputDigest: binding.inputDigest,
+        });
+        if (!verified.valid || !verified.actionId) {
+          throw new CrmDomainError(
+            403,
+            'INVALID_WARRANT',
+            verified.reason ?? 'Invalid Action Ledger warrant for reply-routing probe',
+          );
+        }
+        verifiedWarrant = { actionId: verified.actionId, warrantToken: suppliedToken };
+      } else {
+        const digest = sha256Hex(
+          JSON.stringify({
+            orgId: actor.orgId,
+            action: binding.action,
+            target: binding.target,
+            input: binding.input,
+          }),
+        ).slice(0, 24);
+        const proposal = await deps.ledger.propose({
+          action: binding.action,
+          target: binding.target,
+          subject: binding.subject,
+          input: binding.input,
+          risk: 'high',
+          idempotencyKey: `crm_w12b_verify_reply_routing_${digest}`,
+          metadata: {
+            org_id: actor.orgId,
+            actor_id: actor.actorId,
+            actor_role: actor.role,
+            actor_kind: 'agent',
+            auto_approve: false,
+            summary: `Verify reply routing for mailbox ${String(mailbox.email_address)}`,
+          },
+        });
+
+        if (proposal.status === 'denied') {
+          throw new CrmDomainError(
+            403,
+            'ACTION_DENIED',
+            proposal.reason || 'Reply-routing verification probe denied by Action Ledger',
+            { action: binding.action, mailbox_id: mailboxId, actionId: proposal.actionId },
+          );
+        }
+
+        if (proposal.status === 'pending_approval') {
+          await deps.emitEvent?.(actor.orgId, 'crm_approval_requested', {
+            kind: binding.action,
+            target: binding.target,
+            action_id: proposal.actionId,
+            approval_url: proposal.approvalUrl,
+            occurred_at: new Date().toISOString(),
+          }).catch(() => null);
+
+          return c.json(
+            {
+              ok: false,
+              governed: 'pending_approval' as const,
+              actionId: proposal.actionId,
+              approvalUrl: proposal.approvalUrl,
+              error: {
+                code: 'APPROVAL_REQUIRED',
+                message:
+                  'Agent-triggered reply-routing verification requires human approval via Action Ledger',
+                details: {
+                  action: binding.action,
+                  mailbox_id: mailboxId,
+                  governed: 'pending_approval',
+                  actionId: proposal.actionId,
+                  approvalUrl: proposal.approvalUrl,
+                  requires_warrant: true,
+                },
+              },
+            },
+            403,
+          );
+        }
+
+        if (!proposal.warrantToken || !proposal.actionId) {
+          throw new CrmDomainError(
+            403,
+            'APPROVAL_REQUIRED',
+            'Agent-triggered reply-routing verification requires a pre-verified Action Ledger war_v1 warrant',
+            { action: binding.action, mailbox_id: mailboxId, requires_warrant: true },
+          );
+        }
+
+        const verified = await deps.ledger.verifyWarrant(proposal.warrantToken, binding.action, {
+          target: binding.target,
+          subject: binding.subject,
+          inputDigest: binding.inputDigest,
+        });
+        if (!verified.valid || !verified.actionId) {
+          throw new CrmDomainError(
+            403,
+            'INVALID_WARRANT',
+            verified.reason ?? 'Invalid Action Ledger warrant for reply-routing probe',
+            { action: binding.action, mailbox_id: mailboxId, reason: verified.reason ?? 'invalid_warrant' },
+          );
+        }
+        verifiedWarrant = { actionId: verified.actionId, warrantToken: proposal.warrantToken };
+      }
     }
 
     const evalOut = evaluateReplyRoutingConfig(actor, mailbox, deps);

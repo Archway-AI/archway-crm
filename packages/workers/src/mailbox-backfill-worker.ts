@@ -483,7 +483,9 @@ export async function runOrgMailboxBackfillTick(
           finishedOrStopped = true;
         }
       } else {
-        // IMAP/SMTP historical backfill completes cleanly without touching live UID cursor.
+        const unsupportedMsg =
+          'Historical range backfill is currently supported for Gmail and Microsoft 365 mailboxes.';
+        errors.push(unsupportedMsg);
         const updated = await backfillRepo.checkpointBackfillPage(actor, currentJob.id, {
           pagesDelta: 0,
           messagesScannedDelta: 0,
@@ -491,9 +493,9 @@ export async function runOrgMailboxBackfillTick(
           messagesDedupedDelta: 0,
           contactsMatchedDelta: 0,
           checkpointJson: currentJob.checkpoint_json,
-          nextStatus: 'completed',
+          nextStatus: 'failed',
           retryAfterAt: null,
-          lastError: null,
+          lastError: unsupportedMsg,
         });
         if (updated) currentJob = updated;
         finishedOrStopped = true;

@@ -69,7 +69,14 @@ export interface MailboxBackfillAndDiagnosticCardProps {
   compact?: boolean;
   initialBackfill?: MailboxBackfillJobView | null;
   initialRoutingStatus?: ReplyRoutingStatusView | null;
+  initialBackfillError?: string | null;
+  initialRoutingError?: string | null;
   deferLoad?: boolean;
+}
+
+export interface InitialMailboxDiagnosticsLoadResult {
+  backfill?: { ok: true; job: MailboxBackfillJobView | null } | { ok: false; error: string };
+  routing?: { ok: true; status: ReplyRoutingStatusView } | { ok: false; error: string };
 }
 
 function formatCountdown(isoTarget: string | null, nowMs: number): string | null {
@@ -92,6 +99,78 @@ function extractApiError(status: number, body: unknown, fallback: string): strin
   return `${fallback} (HTTP ${status})`;
 }
 
+export async function loadInitialMailboxDiagnostics(opts: {
+  mailboxId: string;
+  loadBackfill: boolean;
+  loadRouting: boolean;
+  fetchImpl?: typeof fetch;
+}): Promise<InitialMailboxDiagnosticsLoadResult> {
+  const fetcher = opts.fetchImpl ?? fetch;
+  const [bfRes, rtRes] = await Promise.allSettled([
+    opts.loadBackfill
+      ? fetcher(`/api/crm/mailboxes/${encodeURIComponent(opts.mailboxId)}/backfill`, { cache: 'no-store' })
+      : Promise.resolve(null),
+    opts.loadRouting
+      ? fetcher(`/api/crm/mailboxes/${encodeURIComponent(opts.mailboxId)}/reply-routing-status`, {
+          cache: 'no-store',
+        })
+      : Promise.resolve(null),
+  ]);
+
+  const result: InitialMailboxDiagnosticsLoadResult = {};
+
+  if (opts.loadBackfill) {
+    if (bfRes.status === 'rejected') {
+      result.backfill = {
+        ok: false,
+        error:
+          bfRes.reason instanceof Error && bfRes.reason.message
+            ? bfRes.reason.message
+            : 'Network error loading backfill status',
+      };
+    } else if (bfRes.value) {
+      const json = (await bfRes.value.json().catch(() => null)) as {
+        ok?: boolean;
+        job?: MailboxBackfillJobView | null;
+      } | null;
+      if (bfRes.value.ok && json?.ok === true) {
+        result.backfill = { ok: true, job: json.job ?? null };
+      } else {
+        result.backfill = {
+          ok: false,
+          error: extractApiError(bfRes.value.status, json, 'Could not load backfill status'),
+        };
+      }
+    }
+  }
+
+  if (opts.loadRouting) {
+    if (rtRes.status === 'rejected') {
+      result.routing = {
+        ok: false,
+        error:
+          rtRes.reason instanceof Error && rtRes.reason.message
+            ? rtRes.reason.message
+            : 'Network error loading reply-routing status',
+      };
+    } else if (rtRes.value) {
+      const json = (await rtRes.value.json().catch(() => null)) as
+        | (ReplyRoutingStatusView & { ok?: boolean })
+        | null;
+      if (rtRes.value.ok && json?.ok === true) {
+        result.routing = { ok: true, status: json };
+      } else {
+        result.routing = {
+          ok: false,
+          error: extractApiError(rtRes.value.status, json, 'Could not load reply-routing status'),
+        };
+      }
+    }
+  }
+
+  return result;
+}
+
 export function MailboxBackfillAndDiagnosticCard({
   mailboxId,
   emailAddress,
@@ -99,6 +178,8 @@ export function MailboxBackfillAndDiagnosticCard({
   compact = false,
   initialBackfill,
   initialRoutingStatus,
+  initialBackfillError = null,
+  initialRoutingError = null,
   deferLoad = false,
 }: MailboxBackfillAndDiagnosticCardProps) {
   const [windowDays, setWindowDays] = useState<BackfillWindowDays>(90);
@@ -106,8 +187,8 @@ export function MailboxBackfillAndDiagnosticCard({
   const [routing, setRouting] = useState<ReplyRoutingStatusView | null>(initialRoutingStatus ?? null);
   const [backfillBusy, setBackfillBusy] = useState(false);
   const [routingBusy, setRoutingBusy] = useState(false);
-  const [backfillError, setBackfillError] = useState<string | null>(null);
-  const [routingError, setRoutingError] = useState<string | null>(null);
+  const [backfillError, setBackfillError] = useState<string | null>(initialBackfillError);
+  const [routingError, setRoutingError] = useState<string | null>(initialRoutingError);
   const [copiedRemediation, setCopiedRemediation] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
@@ -117,34 +198,28 @@ export function MailboxBackfillAndDiagnosticCard({
     let cancelled = false;
 
     const loadInitial = async () => {
-      const [bfRes, rtRes] = await Promise.allSettled([
-        initialBackfill === undefined
-          ? fetch(`/api/crm/mailboxes/${encodeURIComponent(mailboxId)}/backfill`, { cache: 'no-store' })
-          : Promise.resolve(null),
-        initialRoutingStatus === undefined
-          ? fetch(`/api/crm/mailboxes/${encodeURIComponent(mailboxId)}/reply-routing-status`, { cache: 'no-store' })
-          : Promise.resolve(null),
-      ]);
+      const loaded = await loadInitialMailboxDiagnostics({
+        mailboxId,
+        loadBackfill: initialBackfill === undefined,
+        loadRouting: initialRoutingStatus === undefined,
+      });
       if (cancelled) return;
 
-      if (bfRes.status === 'fulfilled' && bfRes.value) {
-        const json = (await bfRes.value.json().catch(() => null)) as {
-          ok?: boolean;
-          job?: MailboxBackfillJobView | null;
-        } | null;
-        if (bfRes.value.ok && json?.ok) {
-          setJob(json.job ?? null);
-        } else if (!bfRes.value.ok) {
-          setBackfillError(extractApiError(bfRes.value.status, json, 'Could not load backfill status'));
+      if (loaded.backfill) {
+        if (loaded.backfill.ok) {
+          setJob(loaded.backfill.job);
+          setBackfillError(null);
+        } else {
+          setBackfillError(loaded.backfill.error);
         }
       }
 
-      if (rtRes.status === 'fulfilled' && rtRes.value) {
-        const json = (await rtRes.value.json().catch(() => null)) as (ReplyRoutingStatusView & { ok?: boolean }) | null;
-        if (rtRes.value.ok && json?.ok) {
-          setRouting(json);
-        } else if (!rtRes.value.ok) {
-          setRoutingError(extractApiError(rtRes.value.status, json, 'Could not load reply-routing status'));
+      if (loaded.routing) {
+        if (loaded.routing.ok) {
+          setRouting(loaded.routing.status);
+          setRoutingError(null);
+        } else {
+          setRoutingError(loaded.routing.error);
         }
       }
     };
@@ -288,12 +363,17 @@ export function MailboxBackfillAndDiagnosticCard({
     : 0;
   const countdownText = formatCountdown(job?.retry_after_at ?? null, nowMs);
 
+  const uninitializedRoutingLabel = routingError ? 'Status unavailable' : 'Not tested yet';
   const checklist = [
     {
       id: 'credentials',
       label: 'Credentials',
       ok: routing?.config_ok === true,
-      detail: routing ? (routing.config_ok ? 'Active mailbox credentials ready' : 'Reconnect mailbox credentials') : 'Not tested yet',
+      detail: routing
+        ? routing.config_ok
+          ? 'Active mailbox credentials ready'
+          : 'Reconnect mailbox credentials'
+        : uninitializedRoutingLabel,
     },
     {
       id: 'outbound',
@@ -305,7 +385,7 @@ export function MailboxBackfillAndDiagnosticCard({
             ? 'Accepted by shadow sink'
             : 'Probe email accepted by provider'
           : 'Outbound probe not yet confirmed'
-        : 'Not tested yet',
+        : uninitializedRoutingLabel,
     },
     {
       id: 'mode',
@@ -317,7 +397,7 @@ export function MailboxBackfillAndDiagnosticCard({
             ? 'Signed Reply-To domain verified'
             : 'Signed Reply-To configuration error'
           : 'Mailbox sync monitored (no custom Reply-To domain)'
-        : 'Not tested yet',
+        : uninitializedRoutingLabel,
     },
     {
       id: 'inbound',
@@ -327,7 +407,9 @@ export function MailboxBackfillAndDiagnosticCard({
         ? `Verified round-trip${routing.round_trip_ms != null ? ` (${routing.round_trip_ms}ms)` : ''}${routing.verified_at ? ` · ${formatRelativeTime(routing.verified_at)}` : ''}`
         : routing?.status === 'sent_awaiting_reply'
           ? 'Awaiting inbound probe delivery'
-          : 'Not verified yet',
+          : routingError
+            ? 'Status unavailable'
+            : 'Not verified yet',
     },
   ];
 

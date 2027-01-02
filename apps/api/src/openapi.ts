@@ -1273,14 +1273,20 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       updatedPeopleIds: strArr,
       reply_intent: { anyOf: [anyObj, { type: 'null' }] },
     }),
-    InboundReplyResponse: reqEnv({
-      org_id: { type: 'string' },
-      target_kind: { type: 'string' },
-      object_slug: { type: 'string' },
-      record_id: { type: 'string' },
-      activity_id: { type: ['string', 'null'] },
-      reply_intent: { anyOf: [anyObj, { type: 'null' }] },
-    }),
+    InboundReplyResponse: reqEnv(
+      {
+        org_id: { type: 'string' },
+        target_kind: { type: 'string' },
+        object_slug: { type: ['string', 'null'] },
+        record_id: { type: 'string' },
+        activity_id: { type: ['string', 'null'] },
+        reply_intent: { anyOf: [anyObj, { type: 'null' }] },
+        probe_matched: { type: 'boolean' },
+        reply_probe_verified: { type: 'boolean' },
+        reply_probe_id: { type: ['string', 'null'] },
+      },
+      ['org_id', 'target_kind', 'object_slug', 'record_id', 'activity_id', 'reply_intent'],
+    ),
     ResendWebhookResponse: reqEnv(
       {
         event_type: { type: 'string' },

@@ -55,12 +55,18 @@ function createRecordingMailboxAdapter(provider) {
   };
 }
 
-function createStrictWarrantLedger() {
+function createStrictWarrantLedger(opts = {}) {
   const issued = new Map();
   const completed = [];
+  const verifiedCalls = [];
   let seq = 0;
-  return {
+  let proposeMode = opts.proposeMode ?? 'pending_approval';
+  const ledger = {
     completed,
+    verifiedCalls,
+    setProposeMode(mode) {
+      proposeMode = mode;
+    },
     mintApproved(binding) {
       seq += 1;
       const actionId = `act_w12b_${seq}`;
@@ -70,9 +76,37 @@ function createStrictWarrantLedger() {
     },
     async propose(req) {
       seq += 1;
-      return { status: 'pending_approval', actionId: `act_pending_${seq}`, req };
+      if (proposeMode === 'denied') {
+        return {
+          status: 'denied',
+          actionId: `act_denied_${seq}`,
+          reason: 'Policy denied reply-routing probe',
+        };
+      }
+      if (proposeMode === 'approved') {
+        const binding = buildWarrantBinding({
+          action: req.action,
+          target: req.target,
+          subject: req.subject,
+          input: req.input,
+        });
+        const minted = ledger.mintApproved(binding);
+        return {
+          status: 'approved',
+          actionId: minted.actionId,
+          warrantToken: minted.warrantToken,
+        };
+      }
+      const actionId = `act_pending_${seq}`;
+      return {
+        status: 'pending_approval',
+        actionId,
+        approvalUrl: `http://127.0.0.1:3020/governance?warrant=${actionId}`,
+        req,
+      };
     },
     async verifyWarrant(token, expectedAction, binding) {
+      verifiedCalls.push({ token, expectedAction, binding });
       const rec = issued.get(token);
       if (!rec) return { valid: false, reason: 'unknown_warrant' };
       if (
@@ -90,6 +124,7 @@ function createStrictWarrantLedger() {
       return { receiptId: `rec_w12b_${completed.length}`, status: outcome };
     },
   };
+  return ledger;
 }
 
 describe('Wave 12B live PG 18.7: Gmail & M365 backfill, deal/person/company relationship intel, reply-routing probe, RBAC & warrants', () => {
@@ -804,7 +839,41 @@ describe('Wave 12B live PG 18.7: Gmail & M365 backfill, deal/person/company rela
     assert.equal(rawRowRes.rows[0].probe_token_hash.includes(rawProbeToken), false);
     assert.equal(rawRowRes.rows[0].checks_txt.includes(rawProbeToken), false);
 
-    // 2. Deliver inbound reply via Cloudflare webhook POST /v1/mail/inbound/reply
+    // 2. Deliver unmatched inbound reply to signed mailbox reply+ address -> clean early return, 0 bogus mailbox activities/notifications!
+    const unmatchedInboundRes = await callApp(signedApp, 'POST', '/v1/mail/inbound/reply', {
+      reply_address: probeRes.json.reply_to_address,
+      external_message_id: 'cf_probe_unmatched_1',
+      in_reply_to: '<unrelated.message@external.example>',
+      from_email: 'stranger@external.example',
+      to_emails: [probeRes.json.reply_to_address],
+      subject: 'Unrelated reply without probe token',
+      body_text: 'Should not create a bogus /records/mailbox activity or notification',
+      occurred_at: new Date(Date.now() + 100).toISOString(),
+    });
+    assert.equal(unmatchedInboundRes.status, 200, JSON.stringify(unmatchedInboundRes.json));
+    assert.equal(unmatchedInboundRes.json.ok, true);
+    assert.equal(unmatchedInboundRes.json.org_id, ORG);
+    assert.equal(unmatchedInboundRes.json.target_kind, 'mailbox');
+    assert.equal(unmatchedInboundRes.json.object_slug, null);
+    assert.equal(unmatchedInboundRes.json.record_id, gmailMailboxId);
+    assert.equal(unmatchedInboundRes.json.activity_id, null);
+    assert.equal(unmatchedInboundRes.json.probe_matched, false);
+    assert.equal(unmatchedInboundRes.json.reply_intent, null);
+
+    const bogusActivities = await withOrgReadQuery(
+      appPool,
+      ORG,
+      `SELECT COUNT(*)::int AS cnt FROM public.crm_activities WHERE object_slug = 'mailbox'`,
+    );
+    assert.equal(bogusActivities.rows[0].cnt, 0, 'unmatched mailbox reply must never create bogus mailbox activity');
+    const bogusNotifs = await withOrgReadQuery(
+      appPool,
+      ORG,
+      `SELECT COUNT(*)::int AS cnt FROM public.crm_notifications WHERE href LIKE '/records/mailbox/%'`,
+    );
+    assert.equal(bogusNotifs.rows[0].cnt, 0, 'unmatched mailbox reply must never create bogus /records/mailbox notification');
+
+    // 3. Deliver matched inbound reply via Cloudflare webhook POST /v1/mail/inbound/reply
     const inboundRes = await callApp(signedApp, 'POST', '/v1/mail/inbound/reply', {
       reply_address: probeRes.json.reply_to_address,
       external_message_id: 'cf_probe_reply_1',
@@ -817,6 +886,7 @@ describe('Wave 12B live PG 18.7: Gmail & M365 backfill, deal/person/company rela
     });
     assert.equal(inboundRes.status, 200, JSON.stringify(inboundRes.json));
     assert.equal(inboundRes.json.reply_probe_verified, true);
+    assert.equal(inboundRes.json.probe_matched, true);
 
     // 3. GET /v1/mailboxes/:id/reply-routing-status returns verified_round_trip!
     const statusRes = await callApp(signedApp, 'GET', `/v1/mailboxes/${gmailMailboxId}/reply-routing-status`);
@@ -955,20 +1025,144 @@ describe('Wave 12B live PG 18.7: Gmail & M365 backfill, deal/person/company rela
     );
     assert.equal(otherRepStatus.status, 403);
 
-    // 3. Agent actor calling verify-reply-routing MUST fail closed without war_v1 warrant!
+    // 3. Agent actor calling verify-reply-routing without a ledger configured MUST fail closed with 403 WARRANT_REQUIRED!
     const agentHeaders = {
       authorization: `Bearer ${AGENT_TOKEN}`,
       'x-connect-access-token': 'tok_live_gmail',
     };
-    const noWarrant = await callApp(
+    const noLedgerApp = createCrmApp({
+      repo,
+      mail: createStubMailTransport(),
+      events: makeEvents(),
+      disableLocalLedger: true,
+      mailboxAdapters: { gmail: createRecordingMailboxAdapter('gmail') },
+      replyToDomain: REPLY_DOMAIN,
+      replySigningSecret: REPLY_SECRET,
+      portalSigningSecret: PORTAL_SECRET,
+      auth: {
+        standaloneToken: TOKEN,
+        defaultOrgId: ORG,
+        verifyToken: async (tok) =>
+          tok === AGENT_TOKEN
+            ? {
+                orgId: ORG,
+                actorId: 'agent:ops_bot',
+                actorKind: 'agent',
+                sourceKind: 'agent',
+                role: 'admin',
+                teamIds: [],
+              }
+            : null,
+      },
+    }).app;
+    const noLedgerRes = await callApp(
+      noLedgerApp,
+      'POST',
+      `/v1/mailboxes/${gmailMailboxId}/verify-reply-routing`,
+      {},
+      agentHeaders,
+    );
+    assert.equal(noLedgerRes.status, 403);
+    assert.equal(noLedgerRes.json.error.code, 'WARRANT_REQUIRED');
+
+    // 4. With Action Ledger configured & no warrant_token, propose() runs:
+    //    a) pending_approval -> 403 APPROVAL_REQUIRED with actionId + approvalUrl
+    const pendingRes = await callApp(
       app,
       'POST',
       `/v1/mailboxes/${gmailMailboxId}/verify-reply-routing`,
       {},
       agentHeaders,
     );
-    assert.equal(noWarrant.status, 403);
-    assert.equal(noWarrant.json.error.code, 'WARRANT_REQUIRED');
+    assert.equal(pendingRes.status, 403, JSON.stringify(pendingRes.json));
+    assert.equal(pendingRes.json.error.code, 'APPROVAL_REQUIRED');
+    assert.ok(pendingRes.json.actionId, 'pending proposal must include actionId');
+    assert.ok(pendingRes.json.approvalUrl, 'pending proposal must include approvalUrl');
+
+    //    b) denied -> 403 ACTION_DENIED
+    ledger.setProposeMode('denied');
+    const deniedRes = await callApp(
+      app,
+      'POST',
+      `/v1/mailboxes/${gmailMailboxId}/verify-reply-routing`,
+      {},
+      agentHeaders,
+    );
+    assert.equal(deniedRes.status, 403, JSON.stringify(deniedRes.json));
+    assert.equal(deniedRes.json.error.code, 'ACTION_DENIED');
+
+    //    c) approved -> proceeds through verifyWarrant and executes probe!
+    ledger.setProposeMode('approved');
+    const autoApprovedRes = await callApp(
+      app,
+      'POST',
+      `/v1/mailboxes/${gmailMailboxId}/verify-reply-routing`,
+      {},
+      agentHeaders,
+    );
+    assert.equal(autoApprovedRes.status, 200, JSON.stringify(autoApprovedRes.json));
+    assert.equal(autoApprovedRes.json.outbound_ok, true);
+    assert.equal(ledger.verifiedCalls.length, 1, 'approved proposal must still pass verifyWarrant');
+    assert.equal(ledger.completed.length, 1);
+    ledger.setProposeMode('pending_approval');
+
+    // 5. Standalone PostgresLocalActionLedger propose() -> human approve -> agent retry with warrant_token
+    const standaloneAdapter = createRecordingMailboxAdapter('gmail');
+    const standaloneApp = createCrmApp({
+      repo,
+      mail: createStubMailTransport(),
+      events: makeEvents(),
+      mailboxAdapters: { gmail: standaloneAdapter },
+      replyToDomain: REPLY_DOMAIN,
+      replySigningSecret: REPLY_SECRET,
+      portalSigningSecret: PORTAL_SECRET,
+      auth: {
+        standaloneToken: TOKEN,
+        defaultOrgId: ORG,
+        verifyToken: async (tok) =>
+          tok === AGENT_TOKEN
+            ? {
+                orgId: ORG,
+                actorId: 'agent:ops_bot',
+                actorKind: 'agent',
+                sourceKind: 'agent',
+                role: 'admin',
+                teamIds: [],
+              }
+            : null,
+      },
+    }).app;
+    const localPending = await callApp(
+      standaloneApp,
+      'POST',
+      `/v1/mailboxes/${gmailMailboxId}/verify-reply-routing`,
+      {},
+      agentHeaders,
+    );
+    assert.equal(localPending.status, 403, JSON.stringify(localPending.json));
+    assert.equal(localPending.json.error.code, 'APPROVAL_REQUIRED');
+    assert.ok(localPending.json.actionId);
+    assert.match(String(localPending.json.approvalUrl), /\/governance\?warrant=/);
+
+    const localApprove = await callApp(
+      standaloneApp,
+      'POST',
+      `/v1/warrants/${encodeURIComponent(localPending.json.actionId)}/approve`,
+      {},
+    );
+    assert.equal(localApprove.status, 200, JSON.stringify(localApprove.json));
+    assert.ok(localApprove.json.warrant_token);
+
+    const localRetry = await callApp(
+      standaloneApp,
+      'POST',
+      `/v1/mailboxes/${gmailMailboxId}/verify-reply-routing`,
+      { warrant_token: localApprove.json.warrant_token },
+      agentHeaders,
+    );
+    assert.equal(localRetry.status, 200, JSON.stringify(localRetry.json));
+    assert.equal(localRetry.json.outbound_ok, true);
+    assert.equal(standaloneAdapter.sent[0].idempotencyKey, `reply_probe_${localPending.json.actionId}`);
 
     // Bogus warrant rejected
     const badWarrant = await callApp(
@@ -999,12 +1193,40 @@ describe('Wave 12B live PG 18.7: Gmail & M365 backfill, deal/person/company rela
     );
     assert.equal(okWarrant.status, 200, JSON.stringify(okWarrant.json));
     assert.equal(okWarrant.json.outbound_ok, true);
-    assert.equal(gmailAdapter.sent[0].idempotencyKey, `reply_probe_${actionId}`);
-    assert.equal(ledger.completed.length, 1);
-    assert.equal(ledger.completed[0].actionId, actionId);
-    assert.equal(ledger.completed[0].outcome, 'succeeded');
+    assert.equal(gmailAdapter.sent[1].idempotencyKey, `reply_probe_${actionId}`);
+    assert.equal(ledger.completed.length, 2);
+    assert.equal(ledger.completed[1].actionId, actionId);
+    assert.equal(ledger.completed[1].outcome, 'succeeded');
 
-    // 4. Cancel backfill job lifecycle check
+    // 6. Reject imap_smtp historical backfill honestly with 422 UNSUPPORTED_BACKFILL_PROVIDER
+    const imapMb = await phase2.createMailbox(adminActor, {
+      email_address: 'dave@acme-w12b.io',
+      provider: 'imap_smtp',
+      connect_binding_ref: 'vault:imap_smtp/dave',
+      privacy_tier: 'full_content',
+      daily_send_cap: 100,
+    });
+    const imapBackfillRes = await callApp(
+      app,
+      'POST',
+      `/v1/mailboxes/${imapMb.id}/backfill`,
+      { window_days: 90 },
+    );
+    assert.equal(imapBackfillRes.status, 422, JSON.stringify(imapBackfillRes.json));
+    assert.equal(imapBackfillRes.json.error.code, 'UNSUPPORTED_BACKFILL_PROVIDER');
+    assert.equal(
+      imapBackfillRes.json.error.message,
+      'Historical range backfill is currently supported for Gmail and Microsoft 365 mailboxes.',
+    );
+    const imapJobsRes = await withOrgReadQuery(
+      appPool,
+      ORG,
+      `SELECT COUNT(*)::int AS cnt FROM public.crm_mailbox_backfill_jobs WHERE mailbox_id = $1`,
+      [imapMb.id],
+    );
+    assert.equal(imapJobsRes.rows[0].cnt, 0, 'rejected imap_smtp backfill must create zero backfill job rows');
+
+    // 7. Cancel backfill job lifecycle check
     const startCancel = await callApp(app, 'POST', `/v1/mailboxes/${monitoredMailboxId}/backfill`, {
       window_days: 30,
     });

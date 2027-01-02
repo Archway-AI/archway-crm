@@ -207,6 +207,14 @@ function agentTime(value: string, note = false) {
   return date.toLocaleString('en-GB', {day:'numeric',month:'short',hour:'numeric',minute:'2-digit'});
 }
 
+export function selectInlineDiagnosticMailboxes<
+  T extends { id: string; status: string; provider: string },
+>(mailboxes: readonly T[], managedMailboxIds: ReadonlySet<string>): T[] {
+  return mailboxes.filter(
+    (m) => m.status === 'active' && m.provider !== 'bcc' && !managedMailboxIds.has(m.id),
+  );
+}
+
 export function GovernanceView({
   apiBaseUrl = 'http://127.0.0.1:4201',
   initialData = null,
@@ -1604,16 +1612,17 @@ export function GovernanceView({
                     onClick={()=>void handleRevokeBinding(a.bindings[0]!.binding_ref)}>Disconnect</Button>}
                 </>}
               />}
-              {(integrations?.mailboxes ?? [])
-                .filter((m) => m.status === 'active' && m.provider !== 'bcc')
-                .map((m) => (
-                  <MailboxBackfillAndDiagnosticCard
-                    key={`diag-${m.id}`}
-                    mailboxId={m.id}
-                    emailAddress={m.email_address}
-                    provider={m.provider}
-                  />
-                ))}
+              {selectInlineDiagnosticMailboxes(
+                integrations?.mailboxes ?? [],
+                new Set((managed?.mail ?? []).map((m) => m.id)),
+              ).map((m) => (
+                <MailboxBackfillAndDiagnosticCard
+                  key={`diag-${m.id}`}
+                  mailboxId={m.id}
+                  emailAddress={m.email_address}
+                  provider={m.provider}
+                />
+              ))}
               {service && <SidePanel title="Connect a mailbox" onClose={()=>setService(null)}
                 footer={<Button variant="secondary" onClick={()=>setService(null)}>Done</Button>}>
                 <form className="crm-setting-stack" onSubmit={event=>{

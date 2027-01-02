@@ -258,15 +258,11 @@ export class CrmMailboxBackfillRepository {
       if (!mailbox) {
         throw new CrmDomainError(404, 'MAILBOX_NOT_FOUND', `Mailbox '${input.mailboxId}' not found`);
       }
-      if (
-        mailbox.provider !== 'gmail' &&
-        mailbox.provider !== 'm365' &&
-        mailbox.provider !== 'imap_smtp'
-      ) {
+      if (mailbox.provider !== 'gmail' && mailbox.provider !== 'm365') {
         throw new CrmDomainError(
           422,
           'UNSUPPORTED_BACKFILL_PROVIDER',
-          `Provider '${mailbox.provider}' does not support historical mailbox backfill`,
+          'Historical range backfill is currently supported for Gmail and Microsoft 365 mailboxes.',
         );
       }
       if (mailbox.status !== 'active') {
