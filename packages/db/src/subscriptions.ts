@@ -3396,7 +3396,7 @@ export async function getUncoveredLegacyRenewalData(
        LEFT JOIN deal_lines dl ON dl.deal_id = d.id
        WHERE d.archived_at IS NULL
          AND d.status = 'open'
-         AND NOT EXISTS (SELECT 1 FROM covered_deals cd WHERE cd.deal_id = d.id)
+         AND NOT EXISTS (SELECT 1 FROM covered_and_superseded_deals csd WHERE csd.id = d.id)
          AND (
            d.company_id IS NULL
            OR NOT EXISTS (SELECT 1 FROM canonical_companies cc WHERE cc.company_id = d.company_id)
