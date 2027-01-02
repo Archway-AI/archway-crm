@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Production-backed 74-Journey Founder Acceptance Suite for Archway CRM.
+ * Production-backed 78-Journey Founder Acceptance Suite for Archway CRM.
  *
- * Runs all 74 founder & production-readiness journeys (1-12 core day-one flows,
+ * Runs all 78 founder & production-readiness journeys (1-12 core day-one flows,
  * 13-27 Astra Round 2 Phase 2 workflows with real logical pg_dump/psql restore
  * in Journey 26 covering 11/11 core tables, 28-33 Astra Round 3 P0 & Section 5
  * hardening proofs, 34-38 Astra Round 4 P0 & Section 5 hardening proofs,
@@ -42,7 +42,14 @@
  * identity + historical timestamps + byte-bounded chunking, contact email-identity
  * rollback + sticky consent, commercial deal-merge safety + concurrent quote
  * acceptance + custom-record index sync, and Gmail mid-page backfill budget +
- * multi-subscription Customer-Cohort NRR vs Subscription Retention)
+ * multi-subscription Customer-Cohort NRR vs Subscription Retention, and 75-78
+ * Astra Round 12 Wave 16A-16B migration content fidelity, 9-case activity/task
+ * classification, invalid-timestamp quarantine, unkeyed activity dedupe,
+ * pre-commit reconciliation JSON/CSV with partial replan and chunk invalidation,
+ * native Attio lists and fixtures corpus, provider-switch delivery ledger and
+ * 24h TTL guards, durable form auto-reply intents, Gmail attachmentId body
+ * retrieval and failure review holds, company merge ARR sync, person merge
+ * active cadence repoint/pause/undo, and live /v1/today onboardingCounts)
  * against real PostgreSQL 18
  * (least-privilege NOSUPERUSER
  * NOBYPASSRLS role, FORCE ROW LEVEL SECURITY) through live loopback HTTP TCP
@@ -86,10 +93,12 @@ import {
   calculateQuotePricing,
   classifyIncumbentStage,
   DEFAULT_MIGRATION_V2_CHUNK_MAX_BYTES,
+  MAX_MIGRATION_ACTIVITY_BODY_CHARS,
   MAX_MIGRATION_V2_CHUNK_CSV_BYTES,
   migrationV2ChunkUploadSchema,
   migrationV2CommitResponseSchema,
   migrationV2PlanResponseSchema,
+  migrationV2ReconciliationSchema,
   migrationV2RollbackResponseSchema,
   parseCanonicalMoney,
   parseCsvRecords,
@@ -114,6 +123,7 @@ import {
   CrmRestIdempotencyRepository,
   CrmRevenueRepository,
   CrmV17Repository,
+  CrmV20Repository,
   CrmV22Repository,
   CrmV23Repository,
   CrmV24Repository,
@@ -155,11 +165,13 @@ import {
   CalendarProviderError,
   computeDeterministicGoogleCalendarEventId,
   DEFAULT_MAILBOX_MAX_SYNC_AGE_MS,
+  fetchGmailBackfillPage,
   GmailWorkspaceAdapter,
   GoogleCalendarAdapter,
   MailTransportError,
   Microsoft365CalendarAdapter,
   Microsoft365GraphAdapter,
+  RESEND_IDEMPOTENCY_TTL_MS,
   SandboxMailTransport,
   ShadowSinkMailTransport,
   verifySignedBccAddress,
@@ -192,6 +204,7 @@ import {
   resolvePublicServiceUrls,
   validateHostedPublicUrls,
 } from '../apps/api/dist/index.js';
+import { createBuyerEffectDispatcher } from '../apps/api/dist/buyer-effects.js';
 import { buildCrmOpenApiSpec } from '../apps/api/dist/openapi.js';
 import { computeEstimatorTotals } from '../apps/api/dist/pricing-estimator.js';
 import { registerV24Routes } from '../apps/api/dist/routes-v24.js';
@@ -16430,6 +16443,1419 @@ async function main() {
       }
 
       return '100-msg Gmail backfill stopped at 2000ms (pending=80, pageToken=null) & completed in 5 ticks (0 dupes); Jan cohort 150% customer NRR vs 100% sub retention, Feb null customer NRR, exact non-overlapping ARR';
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 75: Wave 16A Historical Activity Fidelity, 9-Case Classification,
+    // Invalid-Timestamp Quarantine & Unkeyed Activity Deduplication
+    // -------------------------------------------------------------------------
+    await runJourney(75, 'Wave 16A historical activity fidelity, 9-case classification, timestamps & unkeyed dedupe', async () => {
+      const j75Org = `org_j75_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j75Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j75Repo = new CrmRepository(appPool);
+      const j75Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j75Repo,
+          mail: createStubMailTransport('resend'),
+        }).app,
+      );
+      activeExtraServers.add(j75Srv);
+      const j75Http = createHttpCaller(j75Srv.baseUrl);
+
+      const csvCell = (value) => (/[",\r\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value);
+      const makeRichBody = (targetChars, tag) => {
+        const prefix = `<div data-tag="${tag}"><p>Multilingual: 日本語テスト / Überprüfung / Café résumé</p>\n<p>Quoted: "exact byte-for-byte preservation, with commas & newlines"</p>\n`;
+        const suffix = `\n<p>Closing signature [${tag}].</p></div>`;
+        const block = '<p>Historical thread paragraph preserving HTML markup, UTF-8 characters, and embedded newlines.</p>\n';
+        let out = prefix;
+        while (out.length + block.length + suffix.length <= targetChars) out += block;
+        const rem = targetChars - (out.length + suffix.length);
+        if (rem > 0) out += 'x'.repeat(rem);
+        out += suffix;
+        assert.equal(out.length, targetChars);
+        return out;
+      };
+      const makeSubject = (targetChars, prefixLabel) => {
+        const base = `${prefixLabel} Enterprise Architecture PostgreSQL 18.7 Compliance and Renewal Addendum `;
+        const out = `${base}${'R'.repeat(Math.max(0, targetChars - base.length))}`.slice(0, targetChars);
+        assert.equal(out.length, targetChars);
+        return out;
+      };
+      const stageJ75AutoChunked = async (jobId, entityType, csvText) => {
+        const chunks = splitCsvIntoChunks(csvText, {
+          maxRowsPerChunk: 500,
+          maxBytesPerChunk: DEFAULT_MIGRATION_V2_CHUNK_MAX_BYTES,
+        });
+        const expectedRows = chunks.reduce((sum, c) => sum + c.rowCount, 0);
+        for (const ch of chunks) {
+          assert.ok(new TextEncoder().encode(ch.csvText).byteLength < MAX_MIGRATION_V2_CHUNK_CSV_BYTES);
+          const payload = migrationV2ChunkUploadSchema.parse({
+            entity_type: entityType,
+            chunk_index: ch.chunkIndex,
+            file_sha256: createHash('sha256').update(ch.csvText, 'utf8').digest('hex'),
+            row_start: ch.rowStart,
+            row_count: ch.rowCount,
+            total_chunks: chunks.length,
+            expected_rows: expectedRows,
+            payload_csv: ch.csvText,
+          });
+          const res = await j75Http('POST', `/v1/migrations/jobs/${jobId}/chunks`, { orgId: j75Org, body: payload });
+          assert.equal(res.status, 201, JSON.stringify(res.json));
+        }
+      };
+
+      try {
+        const person = (
+          await j75Http('POST', '/v1/objects/person/records', {
+            orgId: j75Org,
+            body: {
+              first_name: 'Fidelity',
+              last_name: 'Founder',
+              primary_email_norm: 'fidelity-j75@wave16c.example',
+            },
+          })
+        ).json.record;
+
+        // 1. Byte-exact 17,000-char and 100 KiB (102,400-char) bodies + 360-char subject -> 0 silent truncation
+        const body17k = makeRichBody(17_000, 'j75_17k');
+        const body100kb = makeRichBody(102_400, 'j75_100kb');
+        const subj360 = makeSubject(360, 'J75-Subject');
+        const fidelityCsv = [
+          'external_id,type,subject,body_text,occurred_at,contact_email',
+          ['j75_act_17k', 'Email', subj360, body17k, '2026-04-01T10:00:00Z', 'fidelity-j75@wave16c.example'].map(csvCell).join(','),
+          ['j75_act_100kb', 'Email', subj360, body100kb, '2026-04-02T10:00:00Z', 'fidelity-j75@wave16c.example'].map(csvCell).join(','),
+        ].join('\n');
+
+        const fidJobId = (
+          await j75Http('POST', '/v1/migrations/jobs', {
+            orgId: j75Org,
+            body: { source: 'hubspot', options: { date_format: 'iso' } },
+          })
+        ).json.job.id;
+        await stageJ75AutoChunked(fidJobId, 'activity', fidelityCsv);
+        const fidPlanRes = await j75Http('POST', `/v1/migrations/jobs/${fidJobId}/plan`, { orgId: j75Org, body: {} });
+        assert.equal(fidPlanRes.status, 200, JSON.stringify(fidPlanRes.json));
+        const fidPlan = migrationV2PlanResponseSchema.parse(fidPlanRes.json.plan);
+        assert.equal(fidPlan.would_create.activity, 2);
+        assert.equal(fidPlan.content_fidelity?.content_preserved, true);
+        assert.equal(fidPlan.content_fidelity?.max_stored_body_length, 102_400);
+
+        const fidCommit = await j75Http('POST', `/v1/migrations/jobs/${fidJobId}/commit`, {
+          orgId: j75Org,
+          body: { expected_plan_sha256: fidPlan.plan_sha256 },
+        });
+        assert.equal(fidCommit.status, 200, JSON.stringify(fidCommit.json));
+        assert.equal(fidCommit.json.reconciliation.clean, true);
+        assert.equal(fidCommit.json.reconciliation.content_fidelity?.content_preserved, true);
+
+        await withOrgRead(appPool, j75Org, async (client) => {
+          const rows = (
+            await client.query(
+              `SELECT source_external_id, kind, summary, body_text
+               FROM public.crm_activities
+               WHERE record_id = $1::uuid AND source_external_id IN ('j75_act_17k', 'j75_act_100kb')`,
+              [person.id],
+            )
+          ).rows;
+          assert.equal(rows.length, 2);
+          const byExt = new Map(rows.map((r) => [r.source_external_id, r]));
+          for (const [extId, expectedBody] of [
+            ['j75_act_17k', body17k],
+            ['j75_act_100kb', body100kb],
+          ]) {
+            const row = byExt.get(extId);
+            assert.equal(row.kind, 'email');
+            assert.equal(row.summary, subj360);
+            assert.equal(row.summary.length, 360);
+            assert.equal(row.body_text, expectedBody);
+            assert.equal(Buffer.byteLength(row.body_text, 'utf8'), Buffer.byteLength(expectedBody, 'utf8'));
+          }
+        });
+
+        const ctx360 = await j75Http('GET', `/v1/objects/person/records/${person.id}/360`, { orgId: j75Org });
+        assert.equal(ctx360.status, 200);
+        const apiAct100k = (ctx360.json.activities ?? []).find(
+          (a) => a.summary === subj360 && typeof a.body_text === 'string' && a.body_text.length === 102_400,
+        );
+        assert.ok(apiAct100k, 'Expected 100 KiB activity body intact in GET /360');
+        assert.equal(apiAct100k.body_text, body100kb);
+
+        // Over-limit body (> 1,048,576 chars) quarantines explicitly with content_exceeds_limit & clean=false
+        const overBody = 'Q'.repeat(MAX_MIGRATION_ACTIVITY_BODY_CHARS + 1);
+        const overCsv = [
+          'external_id,type,subject,body_text,occurred_at,contact_email',
+          ['j75_over_limit', 'Email', 'Over Limit Body', overBody, '2026-04-03T10:00:00Z', 'fidelity-j75@wave16c.example']
+            .map(csvCell)
+            .join(','),
+        ].join('\n');
+        const overJobId = (
+          await j75Http('POST', '/v1/migrations/jobs', {
+            orgId: j75Org,
+            body: { source: 'hubspot', options: { date_format: 'iso' } },
+          })
+        ).json.job.id;
+        await stageJ75AutoChunked(overJobId, 'activity', overCsv);
+        const overPlan = (
+          await j75Http('POST', `/v1/migrations/jobs/${overJobId}/plan`, { orgId: j75Org, body: {} })
+        ).json.plan;
+        assert.equal(overPlan.totals_by_entity.activity.rejected, 1);
+        assert.equal(overPlan.content_fidelity?.content_preserved, false);
+        assert.equal(overPlan.content_fidelity?.rejected_over_limit_rows, 1);
+        const overCommit = await j75Http('POST', `/v1/migrations/jobs/${overJobId}/commit`, {
+          orgId: j75Org,
+          body: { expected_plan_sha256: overPlan.plan_sha256 },
+        });
+        assert.equal(overCommit.status, 200);
+        assert.equal(overCommit.json.reconciliation.clean, false);
+        const overRec = (
+          await j75Http('GET', `/v1/migrations/jobs/${overJobId}/reconciliation`, { orgId: j75Org })
+        ).json.reconciliation;
+        assert.equal(overRec.items[0]?.reason_code, 'content_exceeds_limit');
+        assert.equal(overRec.items[0]?.action, 'rejected');
+
+        // 2. All 9 activity/task classification cases + malformed timestamp quarantine
+        const classifyCsv = [
+          'hs_object_id,hs_timestamp,hs_email_text,hs_call_body,hs_call_duration,hs_meeting_body,hs_task_subject,hs_task_body,hs_task_status,Type,Channel,Summary,Body,contact_email',
+          'j75_c1,2026-03-01T10:00:00Z,Email via hs_email_text,,,,,,,,,,,fidelity-j75@wave16c.example',
+          'j75_c2,2026-03-01T11:00:00Z,,Call via hs_call_body,420,,,,,,,,,fidelity-j75@wave16c.example',
+          'j75_c3,2026-03-01T12:00:00Z,,,,Meeting via hs_meeting_body,,,,,,,,fidelity-j75@wave16c.example',
+          'j75_c4,2026-03-01T13:00:00Z,,,,,Open HS Task J75,Open task desc,NOT_STARTED,,,,,fidelity-j75@wave16c.example',
+          'j75_c5,2026-03-01T14:00:00Z,,,,,Completed HS Task J75,Completed task desc,COMPLETED,,,,,fidelity-j75@wave16c.example',
+          'j75_c6,2026-03-01T15:00:00Z,,,,,,,,Call,Sales,Sales Call J75,Call details,fidelity-j75@wave16c.example',
+          'j75_c7,2026-03-01T16:00:00Z,,,,,,,,Email,Sales,Sales Email J75,Email details,fidelity-j75@wave16c.example',
+          'j75_c8,2026-03-01T17:00:00Z,,,,,,,,Meeting,Sales,Sales Meeting J75,Meeting details,fidelity-j75@wave16c.example',
+          'j75_c9,2026-03-01T18:00:00Z,,,,,,,,Task,Sales,Sales Task J75,Task details,fidelity-j75@wave16c.example',
+          'j75_bad_ts_1,not-a-date,,,,,,,,Call,Sales,Malformed ts 1,Must quarantine,fidelity-j75@wave16c.example',
+          'j75_bad_ts_2,2026-99-99,,,,,,,,Email,Sales,Malformed ts 2,Must quarantine,fidelity-j75@wave16c.example',
+        ].join('\n');
+
+        const clsJobId = (
+          await j75Http('POST', '/v1/migrations/jobs', {
+            orgId: j75Org,
+            body: { source: 'hubspot', options: { date_format: 'iso' } },
+          })
+        ).json.job.id;
+        await stageJ75AutoChunked(clsJobId, 'activity', classifyCsv);
+        const clsPlan = (
+          await j75Http('POST', `/v1/migrations/jobs/${clsJobId}/plan`, { orgId: j75Org, body: {} })
+        ).json.plan;
+        assert.equal(clsPlan.would_create.activity, 6);
+        assert.equal(clsPlan.would_create.task, 3);
+        assert.equal(clsPlan.totals_by_entity.activity.rejected, 2);
+
+        const clsCommit = await j75Http('POST', `/v1/migrations/jobs/${clsJobId}/commit`, {
+          orgId: j75Org,
+          body: { expected_plan_sha256: clsPlan.plan_sha256 },
+        });
+        assert.equal(clsCommit.status, 200);
+        assert.equal(clsCommit.json.reconciliation.clean, false);
+
+        await withOrgRead(appPool, j75Org, async (client) => {
+          const acts = (
+            await client.query(`SELECT source_external_id, kind FROM public.crm_activities WHERE record_id = $1::uuid`, [
+              person.id,
+            ])
+          ).rows;
+          const kindByExt = new Map(acts.map((r) => [r.source_external_id, r.kind]));
+          assert.equal(kindByExt.get('j75_c1'), 'email');
+          assert.equal(kindByExt.get('j75_c2'), 'call');
+          assert.equal(kindByExt.get('j75_c3'), 'meeting');
+          assert.equal(kindByExt.get('j75_c6'), 'call');
+          assert.equal(kindByExt.get('j75_c7'), 'email');
+          assert.equal(kindByExt.get('j75_c8'), 'meeting');
+          assert.equal(kindByExt.has('j75_c5'), false, 'COMPLETED task must not land in crm_activities');
+          assert.equal(kindByExt.has('j75_bad_ts_1'), false, 'Malformed timestamp must not be inserted as now()');
+          assert.equal(kindByExt.has('j75_bad_ts_2'), false);
+
+          const tasks = (
+            await client.query(`SELECT title, status FROM public.crm_tasks WHERE record_id = $1::uuid`, [person.id])
+          ).rows;
+          const statusByTitle = new Map(tasks.map((r) => [r.title, r.status]));
+          assert.equal(statusByTitle.get('Open HS Task J75'), 'open');
+          assert.equal(statusByTitle.get('Completed HS Task J75'), 'completed');
+          assert.equal(statusByTitle.get('Sales Task J75'), 'open');
+        });
+
+        const clsRec = (
+          await j75Http('GET', `/v1/migrations/jobs/${clsJobId}/reconciliation`, { orgId: j75Org })
+        ).json.reconciliation;
+        assert.equal(clsRec.items.filter((i) => i.reason_code === 'invalid_timestamp').length, 2);
+
+        // 3. Import identical unkeyed activities twice -> 0 duplicates
+        const unkeyedCsv = [
+          'Type,Channel,Summary,Body,occurred_at,contact_email',
+          'Call,Sales,Unkeyed Discovery J75,Reviewed rollout timeline.,2026-05-01T14:00:00Z,fidelity-j75@wave16c.example',
+          'Email,Sales,Unkeyed Proposal J75,Attached pricing matrix.,2026-05-02T15:00:00Z,fidelity-j75@wave16c.example',
+          'Call,Sales,Unkeyed Discovery J75,Reviewed rollout timeline.,2026-05-01T14:00:00Z,fidelity-j75@wave16c.example',
+        ].join('\n');
+
+        for (const [expectedCreated, expectedSkipped] of [
+          [2, 1],
+          [0, 3],
+        ]) {
+          const uj = (
+            await j75Http('POST', '/v1/migrations/jobs', {
+              orgId: j75Org,
+              body: { source: 'folk', options: { date_format: 'iso', dedupe_strategy: 'update' } },
+            })
+          ).json.job.id;
+          await stageJ75AutoChunked(uj, 'activity', unkeyedCsv);
+          const up = (
+            await j75Http('POST', `/v1/migrations/jobs/${uj}/plan`, { orgId: j75Org, body: {} })
+          ).json.plan;
+          assert.equal(up.would_create.activity, expectedCreated);
+          assert.equal(up.totals_by_entity.activity.skipped, expectedSkipped);
+          const uc = await j75Http('POST', `/v1/migrations/jobs/${uj}/commit`, {
+            orgId: j75Org,
+            body: { expected_plan_sha256: up.plan_sha256 },
+          });
+          assert.equal(uc.status, 200);
+          assert.equal(uc.json.reconciliation.totals_by_entity.activity.created, expectedCreated);
+          assert.equal(uc.json.reconciliation.totals_by_entity.activity.skipped, expectedSkipped);
+        }
+
+        await withOrgRead(appPool, j75Org, async (client) => {
+          const cnt = (
+            await client.query(
+              `SELECT count(*)::int AS c FROM public.crm_activities WHERE record_id = $1::uuid AND source_vendor = 'folk'`,
+              [person.id],
+            )
+          ).rows[0].c;
+          assert.equal(cnt, 2, 'Identical unkeyed activities imported twice must leave 0 duplicates');
+        });
+
+        return '17k+100KiB bodies & 360-char subject byte-exact (PG+/360), >1MiB->content_exceeds_limit (clean=false), 9/9 activity/task kinds, 2 invalid_timestamp quarantined, unkeyed reimport 0 dupes';
+      } finally {
+        await j75Srv.close();
+        activeExtraServers.delete(j75Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 76: Wave 16A Pre-Commit Reconciliation JSON/CSV, Partial Replan
+    // & Chunk Invalidation, Native Attio Lists & Anonymized fixtures/ Corpus
+    // -------------------------------------------------------------------------
+    await runJourney(76, 'Wave 16A pre-commit reconciliation JSON/CSV, native Attio lists & fixtures/ corpus', async () => {
+      const j76Org = `org_j76_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j76Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j76Repo = new CrmRepository(appPool);
+      const j76Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j76Repo,
+          mail: createStubMailTransport('resend'),
+        }).app,
+      );
+      activeExtraServers.add(j76Srv);
+      const j76Http = createHttpCaller(j76Srv.baseUrl);
+      const fixturesDir = fileURLToPath(new URL('../fixtures', import.meta.url));
+
+      const stageJ76Chunk = async (jobId, entityType, chunkIndex, rowStart, csvText) => {
+        const rowCount = Math.max(0, csvText.trim().split('\n').length - 1);
+        const res = await j76Http('POST', `/v1/migrations/jobs/${jobId}/chunks`, {
+          orgId: j76Org,
+          body: {
+            entity_type: entityType,
+            chunk_index: chunkIndex,
+            file_sha256: createHash('sha256').update(csvText, 'utf8').digest('hex'),
+            row_start: rowStart,
+            row_count: rowCount,
+            payload_csv: csvText,
+          },
+        });
+        assert.equal(res.status, 201, JSON.stringify(res.json));
+      };
+
+      try {
+        // 1. Pre-commit reconciliation JSON & CSV, record_id=null on brand-new child rows, partial replan + chunk invalidation
+        const existingCo = (
+          await j76Http('POST', '/v1/objects/company/records', {
+            orgId: j76Org,
+            body: { name: 'Preflight J76 Co', domain_norm: 'preflight-j76.example', industry: 'Legacy' },
+          })
+        ).json.record;
+        const parentPerson = (
+          await j76Http('POST', '/v1/objects/person/records', {
+            orgId: j76Org,
+            body: {
+              first_name: 'Parent',
+              last_name: 'ChildCheck',
+              primary_email_norm: 'parent-j76@preflight-j76.example',
+            },
+          })
+        ).json.record;
+
+        const jobId = (
+          await j76Http('POST', '/v1/migrations/jobs', {
+            orgId: j76Org,
+            body: { source: 'hubspot', options: { date_format: 'iso', dedupe_strategy: 'update' } },
+          })
+        ).json.job.id;
+
+        const coCsv = [
+          'Record ID,Name,Domain,Industry',
+          'j76_co_1,Preflight J76 Co,preflight-j76.example,Modern SaaS',
+          'j76_co_2,Brand New J76 Co,brandnew-j76.example,Infrastructure',
+        ].join('\n');
+        const peCsv0 = [
+          'Record ID,First Name,Last Name,Email,Opted out of email',
+          'j76_pe_1,OptOut,J76,optout-j76@brandnew-j76.example,true',
+        ].join('\n');
+        const actCsv0 = [
+          'external_id,type,subject,body_text,occurred_at,contact_email',
+          'j76_act_1,Email,Planned Child Activity,Body text,2026-06-01T10:00:00Z,parent-j76@preflight-j76.example',
+          'j76_task_1,Task,Planned Child Task,Task desc,2026-06-02T10:00:00Z,parent-j76@preflight-j76.example',
+        ].join('\n');
+
+        await stageJ76Chunk(jobId, 'company', 0, 0, coCsv);
+        await stageJ76Chunk(jobId, 'person', 0, 0, peCsv0);
+        await stageJ76Chunk(jobId, 'activity', 0, 0, actCsv0);
+
+        const plan1 = (
+          await j76Http('POST', `/v1/migrations/jobs/${jobId}/plan`, { orgId: j76Org, body: {} })
+        ).json.plan;
+        assert.ok(plan1.plan_sha256);
+
+        const preRecRes = await j76Http('GET', `/v1/migrations/jobs/${jobId}/reconciliation`, { orgId: j76Org });
+        assert.equal(preRecRes.status, 200);
+        const preRec = migrationV2ReconciliationSchema.parse(preRecRes.json.reconciliation);
+        assert.equal(preRec.status, 'planning');
+        assert.equal(preRec.plan_sha256, plan1.plan_sha256);
+        assert.equal(preRec.items?.length, 5);
+        assert.ok(preRec.items?.every((r) => r.commit_status === 'pending'));
+
+        const updCoRow = preRec.items?.find((r) => r.source_external_id === 'j76_co_1');
+        assert.equal(updCoRow?.action, 'updated');
+        assert.equal(updCoRow?.record_id, existingCo.id);
+        const plannedActRow = preRec.items?.find((r) => r.entity_type === 'activity' && r.action === 'created');
+        const plannedTaskRow = preRec.items?.find((r) => r.entity_type === 'task' && r.action === 'created');
+        assert.equal(plannedActRow?.record_id, null, `Planned child activity leaked parent UUID ${parentPerson.id}`);
+        assert.equal(plannedTaskRow?.record_id, null, `Planned child task leaked parent UUID ${parentPerson.id}`);
+
+        const preCsvRes = await j76Http('GET', `/v1/migrations/jobs/${jobId}/reconciliation?format=csv`, { orgId: j76Org });
+        assert.equal(preCsvRes.status, 200);
+        assert.equal(preCsvRes.text.trimEnd().split('\n').length, 6, 'Header + 5 pending planned rows');
+
+        // Partial commit (chunk_limit: 1 commits company[0]) -> replan updates plan_sha256 cleanly
+        const partial1 = await j76Http('POST', `/v1/migrations/jobs/${jobId}/commit`, {
+          orgId: j76Org,
+          body: { chunk_limit: 1, expected_plan_sha256: plan1.plan_sha256 },
+        });
+        assert.equal(partial1.status, 200, JSON.stringify(partial1.json));
+        assert.equal(partial1.json.job.status, 'partial');
+        assert.equal(partial1.json.remaining_chunks, 2);
+
+        const replan1 = (
+          await j76Http('POST', `/v1/migrations/jobs/${jobId}/plan`, { orgId: j76Org, body: {} })
+        ).json.plan;
+        assert.notEqual(replan1.plan_sha256, plan1.plan_sha256);
+        const recAfterReplan = migrationV2ReconciliationSchema.parse(
+          (await j76Http('GET', `/v1/migrations/jobs/${jobId}/reconciliation`, { orgId: j76Org })).json.reconciliation,
+        );
+        assert.equal(recAfterReplan.plan_sha256, replan1.plan_sha256);
+
+        const partial2 = await j76Http('POST', `/v1/migrations/jobs/${jobId}/commit`, {
+          orgId: j76Org,
+          body: { chunk_limit: 1, expected_plan_sha256: recAfterReplan.plan_sha256 },
+        });
+        assert.equal(partial2.status, 200, JSON.stringify(partial2.json));
+        assert.equal(partial2.json.remaining_chunks, 1);
+
+        // Staging a new chunk clears stale plan_sha256 until replanned
+        const peCsv1 = [
+          'Record ID,First Name,Last Name,Email,Opted out of email',
+          'j76_pe_2,Second,J76,second-j76@brandnew-j76.example,false',
+        ].join('\n');
+        await stageJ76Chunk(jobId, 'person', 1, 1, peCsv1);
+
+        const recInvalidated = migrationV2ReconciliationSchema.parse(
+          (await j76Http('GET', `/v1/migrations/jobs/${jobId}/reconciliation`, { orgId: j76Org })).json.reconciliation,
+        );
+        assert.equal(recInvalidated.plan_sha256, null, 'Staging new chunk must clear stale plan_sha256');
+        assert.equal(recInvalidated.items?.filter((r) => r.commit_status === 'pending').length ?? 0, 0);
+
+        const replan2 = (
+          await j76Http('POST', `/v1/migrations/jobs/${jobId}/plan`, { orgId: j76Org, body: {} })
+        ).json.plan;
+        const finalCommit = await j76Http('POST', `/v1/migrations/jobs/${jobId}/commit`, {
+          orgId: j76Org,
+          body: { expected_plan_sha256: replan2.plan_sha256 },
+        });
+        assert.equal(finalCommit.status, 200, JSON.stringify(finalCommit.json));
+        assert.equal(finalCommit.json.job.status, 'completed');
+        assert.equal(finalCommit.json.reconciliation.balanced, true);
+
+        // 2. Native Attio list CSV from fixtures/attio/ + Warm -> Hot update + rollback + archived target orphan
+        const attioCompanies = readFileSync(nodePath.join(fixturesDir, 'attio', 'companies.csv'), 'utf8');
+        const attioPeople = readFileSync(nodePath.join(fixturesDir, 'attio', 'people.csv'), 'utf8');
+        const attioListsPipeline = readFileSync(nodePath.join(fixturesDir, 'attio', 'lists-pipeline.csv'), 'utf8');
+
+        const attioSeedJob = (
+          await j76Http('POST', '/v1/migrations/jobs', {
+            orgId: j76Org,
+            body: { source: 'attio', options: { list_filename: 'lists-pipeline.csv' } },
+          })
+        ).json.job.id;
+        await stageJ76Chunk(attioSeedJob, 'company', 0, 0, attioCompanies);
+        await stageJ76Chunk(attioSeedJob, 'person', 0, 0, attioPeople);
+        await stageJ76Chunk(attioSeedJob, 'list', 0, 0, attioListsPipeline);
+
+        const attioPlan = (
+          await j76Http('POST', `/v1/migrations/jobs/${attioSeedJob}/plan`, { orgId: j76Org, body: {} })
+        ).json.plan;
+        assert.equal(attioPlan.lists_to_create, 1, 'Name column must not become per-person list names');
+        assert.equal(attioPlan.list_entries_to_create, 2);
+
+        const attioCommit = await j76Http('POST', `/v1/migrations/jobs/${attioSeedJob}/commit`, {
+          orgId: j76Org,
+          body: { expected_plan_sha256: attioPlan.plan_sha256 },
+        });
+        assert.equal(attioCommit.status, 200, JSON.stringify(attioCommit.json));
+        assert.equal(attioCommit.json.reconciliation.clean, true);
+
+        await withOrgRead(appPool, j76Org, async (client) => {
+          const lists = (
+            await client.query(`SELECT id, name FROM public.crm_lists WHERE slug = 'lists_pipeline'`)
+          ).rows;
+          assert.equal(lists.length, 1);
+          assert.equal(lists[0].name, 'Lists Pipeline');
+          const entries = (
+            await client.query(
+              `SELECT entry_values_json FROM public.crm_list_entries WHERE list_id = $1::uuid ORDER BY entry_values_json->>'source_entry_id' ASC`,
+              [lists[0].id],
+            )
+          ).rows;
+          assert.equal(entries.length, 2);
+          assert.equal(entries[0].entry_values_json.source_entry_id, 'attio_ent_7001');
+          assert.equal(entries[0].entry_values_json.name, undefined);
+        });
+
+        // Update entry attribute Warm -> Hot recording action='updated', then rollback restoring Warm cleanly
+        const warmCsv = [
+          'Entry ID,Record ID,Name,Email addresses,Status',
+          'attio_ent_wh_1,attio_pe_6001,Ada Lovelace,"ada.lovelace@solstice-telemetry.example, ada.alt@solstice-telemetry.example",Warm',
+        ].join('\n');
+        const hotCsv = [
+          'Entry ID,Record ID,Name,Email addresses,Status',
+          'attio_ent_wh_1,attio_pe_6001,Ada Lovelace,"ada.lovelace@solstice-telemetry.example, ada.alt@solstice-telemetry.example",Hot',
+        ].join('\n');
+
+        const warmJob = (
+          await j76Http('POST', '/v1/migrations/jobs', {
+            orgId: j76Org,
+            body: { source: 'attio', options: { target_list_name: 'Attio Heat Tracker' } },
+          })
+        ).json.job.id;
+        await stageJ76Chunk(warmJob, 'list', 0, 0, warmCsv);
+        const warmPlan = (
+          await j76Http('POST', `/v1/migrations/jobs/${warmJob}/plan`, { orgId: j76Org, body: {} })
+        ).json.plan;
+        assert.equal(
+          (
+            await j76Http('POST', `/v1/migrations/jobs/${warmJob}/commit`, {
+              orgId: j76Org,
+              body: { expected_plan_sha256: warmPlan.plan_sha256 },
+            })
+          ).status,
+          200,
+        );
+
+        const hotJob = (
+          await j76Http('POST', '/v1/migrations/jobs', {
+            orgId: j76Org,
+            body: { source: 'attio', options: { target_list_name: 'Attio Heat Tracker', dedupe_strategy: 'update' } },
+          })
+        ).json.job.id;
+        await stageJ76Chunk(hotJob, 'list', 0, 0, hotCsv);
+        const hotPlan = (
+          await j76Http('POST', `/v1/migrations/jobs/${hotJob}/plan`, { orgId: j76Org, body: {} })
+        ).json.plan;
+        assert.equal(hotPlan.would_update.list_entry, 1);
+
+        const hotPreRec = (
+          await j76Http('GET', `/v1/migrations/jobs/${hotJob}/reconciliation`, { orgId: j76Org })
+        ).json.reconciliation;
+        assert.equal(hotPreRec.items[0]?.action, 'updated');
+        assert.ok(hotPreRec.items[0]?.changed_fields?.includes('status'));
+
+        const hotCommit = await j76Http('POST', `/v1/migrations/jobs/${hotJob}/commit`, {
+          orgId: j76Org,
+          body: { expected_plan_sha256: hotPlan.plan_sha256 },
+        });
+        assert.equal(hotCommit.status, 200);
+        assert.equal(hotCommit.json.reconciliation.totals_by_entity.list_entry.updated, 1);
+
+        const hotRb = await j76Http('POST', `/v1/migrations/jobs/${hotJob}/rollback`, {
+          orgId: j76Org,
+          body: { reason: 'Restore Warm status' },
+        });
+        assert.equal(hotRb.status, 200, JSON.stringify(hotRb.json));
+        assert.equal(hotRb.json.rollback.status, 'rolled_back');
+        assert.equal(hotRb.json.rollback.reverted_updated, 1);
+
+        await withOrgRead(appPool, j76Org, async (client) => {
+          const st = (
+            await client.query(
+              `SELECT e.entry_values_json->>'status' AS status
+               FROM public.crm_list_entries e
+               JOIN public.crm_lists l ON l.id = e.list_id
+               WHERE l.slug = 'attio_heat_tracker'`,
+            )
+          ).rows[0]?.status;
+          assert.equal(st, 'Warm', 'Rollback must restore Warm cleanly');
+        });
+
+        // Archive Attio target Grace Hopper -> Attio list import orphans cleanly with 0 linked entries
+        let graceId;
+        await withOrgRead(appPool, j76Org, async (client) => {
+          graceId = (
+            await client.query(
+              `SELECT id FROM public.crm_people WHERE primary_email_norm = 'grace.hopper@harborline-logistics.example'`,
+            )
+          ).rows[0]?.id;
+        });
+        assert.ok(graceId);
+        assert.equal(
+          (await j76Http('DELETE', `/v1/objects/person/records/${graceId}`, { orgId: j76Org })).status,
+          200,
+        );
+
+        const archListJob = (
+          await j76Http('POST', '/v1/migrations/jobs', {
+            orgId: j76Org,
+            body: { source: 'attio', options: { target_list_name: 'Archived Target Check' } },
+          })
+        ).json.job.id;
+        const archListCsv = [
+          'Entry ID,Record ID,target_object,Status',
+          'attio_ent_arch_1,attio_pe_6002,person,Warm',
+        ].join('\n');
+        await stageJ76Chunk(archListJob, 'list', 0, 0, archListCsv);
+        const archPlan = (
+          await j76Http('POST', `/v1/migrations/jobs/${archListJob}/plan`, { orgId: j76Org, body: {} })
+        ).json.plan;
+        assert.equal(archPlan.totals_by_entity.list_entry.orphaned, 1);
+        assert.equal(archPlan.would_create.list_entry, 0);
+        const archCommit = await j76Http('POST', `/v1/migrations/jobs/${archListJob}/commit`, {
+          orgId: j76Org,
+          body: { expected_plan_sha256: archPlan.plan_sha256 },
+        });
+        assert.equal(archCommit.status, 200);
+        assert.equal(archCommit.json.reconciliation.totals_by_entity.list_entry.orphaned, 1);
+        assert.equal(archCommit.json.reconciliation.totals_by_entity.list_entry.created, 0);
+        assert.equal(archCommit.json.reconciliation.clean, false);
+
+        await withOrgRead(appPool, j76Org, async (client) => {
+          const linked = (
+            await client.query(
+              `SELECT count(*)::int AS c
+               FROM public.crm_list_entries e
+               JOIN public.crm_lists l ON l.id = e.list_id
+               WHERE l.slug = 'archived_target_check' AND e.record_id = $1::uuid`,
+              [graceId],
+            )
+          ).rows[0].c;
+          assert.equal(linked, 0);
+        });
+
+        return 'pre-commit JSON+CSV 5 pending rows (child record_id=null), partial replan+chunk clear plan_sha256, fixtures/attio/lists-pipeline imported, Warm->Hot updated & rolled back to Warm, archived target orphaned';
+      } finally {
+        await j76Srv.close();
+        activeExtraServers.delete(j76Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 77: Wave 16B Provider-Switch Delivery Ledger, 24h TTL, Durable
+    // Form Auto-Reply & Gmail attachmentId Content Retrieval
+    // -------------------------------------------------------------------------
+    await runJourney(77, 'Wave 16B provider-switch delivery ledger, 24h TTL, durable form auto-reply & Gmail attachmentId', async () => {
+      const j77Org = `org_j77_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j77Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j77Repo = new CrmRepository(appPool);
+      const j77Phase2 = new CrmPhase2Repository(appPool, j77Repo);
+      const j77V20 = new CrmV20Repository(appPool);
+      const j77Outbox = new CrmBuyerEffectOutboxRepository(appPool);
+      const j77Actor = { orgId: j77Org, actorId: 'founder_j77', actorKind: 'person', sourceKind: 'api', role: 'admin' };
+      const mailFrom = 'deals@j77-delivery.example';
+
+      const makeBookingPayload = () => ({
+        booking_id: randomUUID(),
+        portal_id: randomUUID(),
+        host_owner_id: 'founder_j77',
+        guest_name: 'Riley Buyer',
+        guest_email: 'riley@j77-buyer.example',
+        company_name: 'BuyerCorp',
+        notes: 'Architecture call',
+        slot_start_at: '2026-12-22T15:00:00.000Z',
+        slot_end_at: '2026-12-22T15:30:00.000Z',
+        duration_minutes: 30,
+        timezone: 'UTC',
+        person_id: null,
+      });
+
+      const sesBookingReceipts = JSON.stringify({
+        calendar_created: { completed_at: '2026-12-20T00:00:00.000Z', skipped: true, calendar_event: null },
+        mail_attempt_started: {
+          completed_at: '2026-12-20T00:00:00.000Z',
+          started_at: '2026-12-20T00:00:00.000Z',
+          provider: 'ses',
+          from_address: mailFrom,
+          supports_provider_idempotency: false,
+          state: 'dispatched_unresolved',
+        },
+      });
+
+      // 1. Unresolved SES attempt on booking_created -> switch to Resend & Sandbox -> dead-letter with 0 sends and delivery_uncertain_provider='ses'
+      const bkEffectResend = `booking_created:${randomUUID()}`;
+      await withOrgWriteQuery(
+        appPool,
+        j77Org,
+        `INSERT INTO public.crm_buyer_effect_outbox
+          (org_id, effect_key, kind, payload_json, step_receipts_json, status, attempts, lease_id, next_attempt_at)
+         VALUES ($1, $2, 'booking_created', $3::jsonb, $4::jsonb, 'retrying', 1, NULL, now() - interval '1 minute')`,
+        [j77Org, bkEffectResend, JSON.stringify(makeBookingPayload()), sesBookingReceipts],
+      );
+      let bkResendCalls = 0;
+      const bkResendDisp = createBuyerEffectDispatcher({
+        outbox: j77Outbox,
+        phase2: j77Phase2,
+        oauthBroker: { createExternalCalendarEvent: async () => null },
+        mailTransport: {
+          provider: 'resend',
+          supportsProviderIdempotency: true,
+          async send(msg) {
+            bkResendCalls += 1;
+            return { provider: 'resend', messageId: `re_j77_${bkResendCalls}`, replyTo: msg.replyTo ?? null };
+          },
+        },
+        mailFrom,
+        events,
+        notifyOwner: (a, input) => j77V20.createNotification(a, input),
+      });
+      const bkDrainResend = await bkResendDisp.drainBuyerEffectOutbox(j77Org, { forceDue: true });
+      assert.equal(bkDrainResend.deadLettered, 1);
+      assert.equal(bkResendCalls, 0);
+      const bkRowResend = await j77Outbox.getByKey(j77Org, bkEffectResend);
+      assert.equal(bkRowResend.status, 'dead_letter');
+      assert.equal(bkRowResend.payload_json.delivery_uncertain, true);
+      assert.equal(bkRowResend.payload_json.delivery_uncertain_provider, 'ses');
+
+      const bkEffectSandbox = `booking_created:${randomUUID()}`;
+      await withOrgWriteQuery(
+        appPool,
+        j77Org,
+        `INSERT INTO public.crm_buyer_effect_outbox
+          (org_id, effect_key, kind, payload_json, step_receipts_json, status, attempts, lease_id, next_attempt_at)
+         VALUES ($1, $2, 'booking_created', $3::jsonb, $4::jsonb, 'retrying', 1, NULL, now() - interval '1 minute')`,
+        [j77Org, bkEffectSandbox, JSON.stringify(makeBookingPayload()), sesBookingReceipts],
+      );
+      const bkSandbox = new SandboxMailTransport();
+      const bkSandboxDisp = createBuyerEffectDispatcher({
+        outbox: j77Outbox,
+        phase2: j77Phase2,
+        oauthBroker: { createExternalCalendarEvent: async () => null },
+        mailTransport: bkSandbox,
+        mailFrom,
+        events,
+        notifyOwner: (a, input) => j77V20.createNotification(a, input),
+      });
+      const bkDrainSandbox = await bkSandboxDisp.drainBuyerEffectOutbox(j77Org, { forceDue: true });
+      assert.equal(bkDrainSandbox.deadLettered, 1);
+      assert.equal(bkSandbox.sent.length, 0);
+      const bkRowSandbox = await j77Outbox.getByKey(j77Org, bkEffectSandbox);
+      assert.equal(bkRowSandbox.status, 'dead_letter');
+      assert.equal(bkRowSandbox.payload_json.delivery_uncertain_provider, 'ses');
+
+      // 2. Resend 502 -> Resend 422 -> SES switch AND +25h TTL expiry fail closed with 0 duplicate quote sends
+      const deal = await j77Repo.createRecord(j77Actor, 'deal', { title: 'Quote TTL Deal J77', amount_cents: 450_000 });
+      const createJ77Quote = async (title) =>
+        (
+          await j77Repo.createQuote(j77Actor, String(deal.id), {
+            title,
+            currency: 'USD',
+            recipient_email: 'cfo@j77-buyer.example',
+            line_items: [{ name: 'Pro Plan', quantity: 1, unit_price_cents: 450_000, billing_interval: 'annual' }],
+          })
+        ).quote;
+      const t0 = new Date('2026-12-20T00:00:00.000Z');
+      const t1 = new Date('2026-12-20T01:00:00.000Z');
+      const t25h = new Date(t0.getTime() + RESEND_IDEMPOTENCY_TTL_MS + 3_600_000);
+
+      for (const mode of ['ses_switch', 'ttl_25h']) {
+        const q = await createJ77Quote(`Quote ${mode} J77`);
+        const opKey = `q_${mode}_${q.id}`;
+        const digest = createHash('sha256').update(opKey).digest('hex');
+        await j77Repo.reserveQuoteIssueDispatch(j77Actor, String(q.id), {
+          provider: 'resend',
+          fromAddress: mailFrom,
+          operationKey: opKey,
+          requestDigest: digest,
+          supportsProviderIdempotency: true,
+          recipientEmail: 'cfo@j77-buyer.example',
+          attemptedAt: t0.toISOString(),
+          now: t0,
+        });
+        await j77Repo.recordQuoteDeliveryAttempt(j77Actor, String(q.id), {
+          attempted_at: t0.toISOString(),
+          provider: 'resend',
+          message_id: null,
+          delivery_status: 'failed',
+          recipient_email: 'cfo@j77-buyer.example',
+          buyer_room_url: null,
+          pdf_url: null,
+          error: 'Resend API error 502',
+          ledger_action_id: null,
+          ledger_receipt_id: null,
+          operation_key: opKey,
+          request_digest: digest,
+          supports_provider_idempotency: true,
+          attempt_state: 'dispatched_unresolved',
+        });
+        await j77Repo.reserveQuoteIssueDispatch(j77Actor, String(q.id), {
+          provider: 'resend',
+          fromAddress: mailFrom,
+          operationKey: opKey,
+          requestDigest: digest,
+          supportsProviderIdempotency: true,
+          recipientEmail: 'cfo@j77-buyer.example',
+          attemptedAt: t1.toISOString(),
+          now: t1,
+        });
+        await j77Repo.recordQuoteDeliveryAttempt(j77Actor, String(q.id), {
+          attempted_at: t1.toISOString(),
+          provider: 'resend',
+          message_id: null,
+          delivery_status: 'failed',
+          recipient_email: 'cfo@j77-buyer.example',
+          buyer_room_url: null,
+          pdf_url: null,
+          error: 'Resend API error 422',
+          ledger_action_id: null,
+          ledger_receipt_id: null,
+          operation_key: opKey,
+          request_digest: digest,
+          supports_provider_idempotency: true,
+          attempt_state: 'cleared_definite_pre_send_failure',
+        });
+        await assert.rejects(
+          () =>
+            j77Repo.reserveQuoteIssueDispatch(j77Actor, String(q.id), {
+              provider: mode === 'ses_switch' ? 'ses' : 'resend',
+              fromAddress: mailFrom,
+              operationKey: opKey,
+              requestDigest: digest,
+              supportsProviderIdempotency: mode !== 'ses_switch',
+              recipientEmail: 'cfo@j77-buyer.example',
+              attemptedAt: (mode === 'ses_switch' ? t1 : t25h).toISOString(),
+              now: mode === 'ses_switch' ? t1 : t25h,
+            }),
+          (err) => err?.code === 'QUOTE_DELIVERY_UNCERTAIN',
+        );
+      }
+
+      // 3. Public form submission auto-reply uses durable crm_outbound_mail_intents & surfaces in /v1/ops/delivery-health
+      let sesFormCalls = 0;
+      const sesFormSrv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j77Repo,
+          mail: {
+            provider: 'ses',
+            supportsProviderIdempotency: false,
+            async send() {
+              sesFormCalls += 1;
+              throw new Error('socket hang up during SES SendEmail');
+            },
+          },
+        }).app,
+      );
+      activeExtraServers.add(sesFormSrv);
+      const healthyFormSandbox = new SandboxMailTransport();
+      const sandboxFormSrv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j77Repo,
+          mail: healthyFormSandbox,
+        }).app,
+      );
+      activeExtraServers.add(sandboxFormSrv);
+
+      try {
+        const sesHttp = createHttpCaller(sesFormSrv.baseUrl);
+        const sbHttp = createHttpCaller(sandboxFormSrv.baseUrl);
+
+        const tokenRes = await sesHttp('POST', '/v1/portals/tokens', {
+          orgId: j77Org,
+          body: {
+            kind: 'lead_form',
+            slug: 'j77_demo_form',
+            config: { title: 'Request Demo', create_deal: true, auto_enrich: false },
+          },
+        });
+        assert.equal(tokenRes.status, 201);
+        const formToken = tokenRes.json.token;
+
+        const subId1 = `sub_j77_ses_${randomUUID().slice(0, 8)}`;
+        const formPayload = {
+          email: 'clara.form@j77-buyer.example',
+          first_name: 'Clara',
+          last_name: 'Form',
+          company_name: 'FormCorp J77',
+        };
+        const sub1 = await sesHttp('POST', `/v1/public/forms/${encodeURIComponent(formToken)}/submit`, {
+          unauth: true,
+          extraHeaders: { 'idempotency-key': subId1 },
+          body: formPayload,
+        });
+        assert.equal(sub1.status, 201, JSON.stringify(sub1.json));
+        assert.equal(sesFormCalls, 1);
+
+        const intentKey1 = `form_submission:${subId1}:auto_reply`;
+        const intent1 = await getOutboundMailIntent({ pool: appPool, orgId: j77Org }, intentKey1);
+        assert.ok(intent1, 'Expected durable form_submission:<id>:auto_reply intent');
+        assert.equal(intent1.state, 'delivery_uncertain');
+        assert.equal(intent1.transport_provider, 'ses');
+
+        const healthRes = await sesHttp('GET', '/v1/ops/delivery-health', { orgId: j77Org });
+        assert.equal(healthRes.status, 200);
+        assert.ok(healthRes.json.summary.uncertain_outbound_mail_intents_count >= 1);
+        assert.ok(
+          healthRes.json.uncertain_outbound_mail_intents.some(
+            (item) => item.intent_key === intentKey1 && item.state === 'delivery_uncertain',
+          ),
+        );
+
+        // Retry same form submission on healthy Sandbox -> 0 duplicate auto-reply sends
+        const sub1Retry = await sbHttp('POST', `/v1/public/forms/${encodeURIComponent(formToken)}/submit`, {
+          unauth: true,
+          extraHeaders: { 'idempotency-key': subId1 },
+          body: formPayload,
+        });
+        assert.equal(sub1Retry.status, 201);
+        assert.equal(healthyFormSandbox.sent.length, 0);
+
+        // 4. Gmail attachmentId full-content fetch decodes opt-out, while failed fetch sets bodyAvailable=false, contentStatus='retrieval_failed', and opens review hold
+        const gmailMb = await j77Phase2.createMailbox(j77Actor, {
+          email_address: 'rep@j77-gmail.example',
+          provider: 'gmail',
+          connect_binding_ref: 'connect:google/j77-att',
+          privacy_tier: 'full_content',
+        });
+        const pSyncOk = await j77Repo.createRecord(j77Actor, 'person', {
+          first_name: 'Sync',
+          last_name: 'OptOut',
+          primary_email_norm: 'sync.optout@j77-buyer.example',
+        });
+        const pSyncFail = await j77Repo.createRecord(j77Actor, 'person', {
+          first_name: 'Sync',
+          last_name: 'FailAtt',
+          primary_email_norm: 'sync.failatt@j77-buyer.example',
+        });
+        const pBfOk = await j77Repo.createRecord(j77Actor, 'person', {
+          first_name: 'Backfill',
+          last_name: 'OptOut',
+          primary_email_norm: 'bf.optout@j77-buyer.example',
+        });
+        const pBfFail = await j77Repo.createRecord(j77Actor, 'person', {
+          first_name: 'Backfill',
+          last_name: 'FailAtt',
+          primary_email_norm: 'bf.failatt@j77-buyer.example',
+        });
+
+        const optOutBody = 'Thanks for reaching out.\n\nPlease unsubscribe and stop emailing me';
+        const makeJsonResp = (obj) =>
+          new Response(JSON.stringify(obj), { status: 200, headers: { 'content-type': 'application/json' } });
+
+        const syncAdapter = new GmailWorkspaceAdapter({
+          maxRetries: 0,
+          retryBaseDelayMs: 0,
+          fetch: async (url) => {
+            const s = String(url);
+            if (s.endsWith('/users/me/profile')) return makeJsonResp({ historyId: '950' });
+            if (s.includes('/users/me/messages?')) {
+              return makeJsonResp({
+                messages: [
+                  { id: 'j77_sync_ok', threadId: 'th_j77_1' },
+                  { id: 'j77_sync_fail', threadId: 'th_j77_2' },
+                ],
+              });
+            }
+            if (s.includes('/users/me/messages/j77_sync_ok?format=full')) {
+              return makeJsonResp({
+                id: 'j77_sync_ok',
+                threadId: 'th_j77_1',
+                labelIds: ['INBOX'],
+                internalDate: String(Date.parse('2026-12-20T12:00:00.000Z')),
+                snippet: 'Thanks for reaching out.',
+                payload: {
+                  mimeType: 'text/plain',
+                  headers: [
+                    { name: 'From', value: 'sync.optout@j77-buyer.example' },
+                    { name: 'To', value: 'rep@j77-gmail.example' },
+                    { name: 'Subject', value: 'Re: Intro' },
+                  ],
+                  body: { attachmentId: 'att_j77_ok', size: Buffer.byteLength(optOutBody, 'utf8') },
+                },
+              });
+            }
+            if (s.endsWith('/users/me/messages/j77_sync_ok/attachments/att_j77_ok')) {
+              return makeJsonResp({
+                size: Buffer.byteLength(optOutBody, 'utf8'),
+                data: Buffer.from(optOutBody, 'utf8').toString('base64url'),
+              });
+            }
+            if (s.includes('/users/me/messages/j77_sync_fail?format=full')) {
+              return makeJsonResp({
+                id: 'j77_sync_fail',
+                threadId: 'th_j77_2',
+                labelIds: ['INBOX'],
+                internalDate: String(Date.parse('2026-12-20T12:05:00.000Z')),
+                snippet: 'Thanks for reaching out.',
+                payload: {
+                  mimeType: 'text/plain',
+                  headers: [
+                    { name: 'From', value: 'sync.failatt@j77-buyer.example' },
+                    { name: 'To', value: 'rep@j77-gmail.example' },
+                    { name: 'Subject', value: 'Re: Intro' },
+                  ],
+                  body: { attachmentId: 'att_j77_fail', size: 120 },
+                },
+              });
+            }
+            if (s.endsWith('/users/me/messages/j77_sync_fail/attachments/att_j77_fail')) {
+              return new Response('attachment fetch failed', { status: 500 });
+            }
+            return new Response('not found', { status: 404 });
+          },
+        });
+
+        const syncOut = await syncAdapter.sync({}, { accessToken: 'tok_j77_sync', privacyTier: 'full_content' });
+        const syncPrepared = syncOut.messages.map((m) => prepareMailboxMessage(m, 'full_content'));
+        const okPrep = syncPrepared.find((m) => m.externalMessageId === 'j77_sync_ok');
+        const failPrep = syncPrepared.find((m) => m.externalMessageId === 'j77_sync_fail');
+        assert.equal(okPrep.bodyAvailable, true);
+        assert.equal(okPrep.contentStatus, 'complete');
+        assert.equal(okPrep.explicitOptOut, true);
+        assert.equal(failPrep.bodyAvailable, false);
+        assert.equal(failPrep.contentStatus, 'retrieval_failed');
+        await j77Phase2.ingestMailboxMessages(j77Actor, String(gmailMb.id), syncPrepared, syncOut.nextCursor);
+
+        const bfPage = await fetchGmailBackfillPage({
+          accessToken: 'tok_j77_bf',
+          anchorAt: '2026-12-31T00:00:00.000Z',
+          sinceAt: '2026-12-01T00:00:00.000Z',
+          privacyTier: 'full_content',
+          fetchImpl: async (url) => {
+            const s = String(url);
+            if (s.includes('/users/me/messages?q=')) {
+              return makeJsonResp({
+                messages: [
+                  { id: 'j77_bf_ok', threadId: 'th_j77_3' },
+                  { id: 'j77_bf_fail', threadId: 'th_j77_4' },
+                ],
+              });
+            }
+            if (s.includes('/users/me/messages/j77_bf_ok?format=full')) {
+              return makeJsonResp({
+                id: 'j77_bf_ok',
+                threadId: 'th_j77_3',
+                labelIds: ['INBOX'],
+                internalDate: String(Date.parse('2026-12-18T12:00:00.000Z')),
+                snippet: 'Thanks for reaching out.',
+                payload: {
+                  mimeType: 'text/plain',
+                  headers: [
+                    { name: 'From', value: 'bf.optout@j77-buyer.example' },
+                    { name: 'To', value: 'rep@j77-gmail.example' },
+                    { name: 'Subject', value: 'Re: Backfill' },
+                  ],
+                  body: { attachmentId: 'att_j77_bf_ok', size: Buffer.byteLength(optOutBody, 'utf8') },
+                },
+              });
+            }
+            if (s.endsWith('/users/me/messages/j77_bf_ok/attachments/att_j77_bf_ok')) {
+              return makeJsonResp({
+                size: Buffer.byteLength(optOutBody, 'utf8'),
+                data: Buffer.from(optOutBody, 'utf8').toString('base64url'),
+              });
+            }
+            if (s.includes('/users/me/messages/j77_bf_fail?format=full')) {
+              return makeJsonResp({
+                id: 'j77_bf_fail',
+                threadId: 'th_j77_4',
+                labelIds: ['INBOX'],
+                internalDate: String(Date.parse('2026-12-18T12:05:00.000Z')),
+                snippet: 'Thanks for reaching out.',
+                payload: {
+                  mimeType: 'text/plain',
+                  headers: [
+                    { name: 'From', value: 'bf.failatt@j77-buyer.example' },
+                    { name: 'To', value: 'rep@j77-gmail.example' },
+                    { name: 'Subject', value: 'Re: Backfill' },
+                  ],
+                  body: { attachmentId: 'att_j77_bf_fail', size: 120 },
+                },
+              });
+            }
+            if (s.endsWith('/users/me/messages/j77_bf_fail/attachments/att_j77_bf_fail')) {
+              return new Response('attachment unavailable', { status: 502 });
+            }
+            return new Response('not found', { status: 404 });
+          },
+        });
+        await j77Phase2.ingestMailboxMessages(
+          j77Actor,
+          String(gmailMb.id),
+          bfPage.messages.map((m) => prepareMailboxMessage(m, 'full_content')),
+        );
+
+        await withOrgRead(appPool, j77Org, async (client) => {
+          for (const pid of [pSyncOk.id, pBfOk.id]) {
+            const consent = (
+              await client.query(`SELECT consent_state FROM public.crm_people WHERE id = $1::uuid`, [pid])
+            ).rows[0]?.consent_state;
+            assert.equal(consent, 'withdrawn');
+          }
+          for (const pid of [pSyncFail.id, pBfFail.id]) {
+            const holds = (
+              await client.query(
+                `SELECT intent, payload_json FROM public.crm_agent_proposals
+                 WHERE person_id = $1::uuid AND kind = 'opt_out_compliance' AND status = 'pending'`,
+                [pid],
+              )
+            ).rows;
+            assert.equal(holds.length, 1);
+            assert.equal(holds[0].intent, 'metadata_only_reply_requires_review');
+            assert.equal(holds[0].payload_json.body_available, false);
+            assert.equal(holds[0].payload_json.content_status, 'retrieval_failed');
+          }
+        });
+
+        return 'booking_created SES->Resend/Sandbox dead-letter (0 sends, provider=ses), Resend 502->422->SES/+25h fail closed, durable form auto-reply intent in delivery-health, Gmail attachmentId opt-out + retrieval_failed review hold';
+      } finally {
+        await sesFormSrv.close();
+        activeExtraServers.delete(sesFormSrv);
+        await sandboxFormSrv.close();
+        activeExtraServers.delete(sandboxFormSrv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 78: Wave 16B Company Merge ARR, Person Merge Active Cadences &
+    // Live /v1/today Onboarding Counts (Solo-Founder 5/5 = 100%)
+    // -------------------------------------------------------------------------
+    await runJourney(78, 'Wave 16B company merge ARR, person merge active cadences & live /v1/today onboardingCounts', async () => {
+      const j78Org = `org_j78_${SUFFIX}`;
+      const j78TodayOrg = `org_j78_today_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j78Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      await bootstrapWorkspace(appPool, { orgId: j78TodayOrg, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j78Repo = new CrmRepository(appPool);
+      const j78Phase2 = new CrmPhase2Repository(appPool, j78Repo);
+      const j78Actor = { orgId: j78Org, actorId: 'founder_j78', actorKind: 'person', sourceKind: 'api', role: 'admin' };
+
+      // 1. Company merge: duplicate with active $12,000 ARR subscription (no won deal) -> $0 ARR survivor === 1_200_000; undo restores both
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const nextYearIso = `${Number(todayIso.slice(0, 4)) + 1}${todayIso.slice(4)}`;
+      const coSurvivor = await j78Repo.createRecord(j78Actor, 'company', {
+        name: 'Survivor ARR J78',
+        domain_norm: 'survivor-j78.example',
+        currency: 'USD',
+        arr_cents: 0,
+      });
+      const coDuplicate = await j78Repo.createRecord(j78Actor, 'company', {
+        name: 'Duplicate ARR J78',
+        domain_norm: 'duplicate-j78.example',
+        currency: 'USD',
+        arr_cents: 0,
+      });
+      await createSubscription(appPool, j78Actor, {
+        company_id: String(coDuplicate.id),
+        plan_name: 'Annual Growth J78',
+        currency: 'USD',
+        billing_interval: 'annual',
+        status: 'active',
+        current_arr_cents: 1_200_000,
+        current_mrr_cents: 100_000,
+        started_on: todayIso,
+        current_term_start: todayIso,
+        current_term_end: nextYearIso,
+        auto_renew: true,
+        custom_fields: {},
+        line_items_snapshot: [],
+      });
+
+      const coMerged = await mergeRecordsReversible(appPool, j78Actor, {
+        objectSlug: 'company',
+        winnerId: String(coSurvivor.id),
+        loserId: String(coDuplicate.id),
+        reason: 'Deduplicate paying customer',
+      });
+      assert.equal(coMerged.repointed.subscriptions, 1);
+
+      const arrAfterMerge = new Map(
+        (
+          await withOrgReadQuery(
+            appPool,
+            j78Org,
+            `SELECT id::text AS id, arr_cents::text AS arr_cents FROM public.crm_companies WHERE id = ANY($1::uuid[])`,
+            [[coSurvivor.id, coDuplicate.id]],
+          )
+        ).rows.map((r) => [r.id, Number(r.arr_cents)]),
+      );
+      assert.equal(arrAfterMerge.get(String(coSurvivor.id)), 1_200_000);
+      assert.equal(arrAfterMerge.get(String(coDuplicate.id)), 0);
+
+      await undoRecordMerge(appPool, j78Actor, coMerged.merge_id, { reason: 'Undo company ARR merge' });
+      const arrAfterUndo = new Map(
+        (
+          await withOrgReadQuery(
+            appPool,
+            j78Org,
+            `SELECT id::text AS id, arr_cents::text AS arr_cents, archived_at FROM public.crm_companies WHERE id = ANY($1::uuid[])`,
+            [[coSurvivor.id, coDuplicate.id]],
+          )
+        ).rows.map((r) => [r.id, r]),
+      );
+      assert.equal(Number(arrAfterUndo.get(String(coSurvivor.id)).arr_cents), 0);
+      assert.equal(Number(arrAfterUndo.get(String(coDuplicate.id)).arr_cents), 1_200_000);
+      assert.equal(arrAfterUndo.get(String(coDuplicate.id)).archived_at, null);
+
+      // 2. Person merge: active non-duplicate cadence X repoints, active duplicate cadence Y pauses (0 active runs on loser), undo restores both
+      const cadMb = await j78Phase2.createMailbox(j78Actor, {
+        email_address: 'sender@j78-cadence.example',
+        provider: 'gmail',
+        connect_binding_ref: 'connect:google/j78-cad',
+        privacy_tier: 'full_content',
+      });
+      const pSurvivor = await j78Repo.createRecord(j78Actor, 'person', {
+        first_name: 'Alice',
+        last_name: 'Survivor',
+        primary_email_norm: 'alice.surv@j78.example',
+      });
+      const pDuplicate = await j78Repo.createRecord(j78Actor, 'person', {
+        first_name: 'Alice',
+        last_name: 'Duplicate',
+        primary_email_norm: 'alice.dup@j78.example',
+      });
+      const stepsJson = JSON.stringify([{ subject: 'Step 1', body: 'Hello', delay_hours: 24 }]);
+      const seedRun = async (personId, cadenceSlug) =>
+        (
+          await withOrgWriteQuery(
+            appPool,
+            j78Org,
+            `INSERT INTO public.crm_cadence_runs
+               (org_id, cadence_slug, mailbox_id, person_id, status, current_step, steps_json, next_run_at, started_by)
+             VALUES ($1, $2, $3::uuid, $4::uuid, 'active', 0, $5::jsonb, now() + interval '1 day', 'founder_j78')
+             RETURNING id::text AS id`,
+            [j78Org, cadenceSlug, cadMb.id, personId, stepsJson],
+          )
+        ).rows[0].id;
+
+      const runAY = await seedRun(pSurvivor.id, 'cadence_y');
+      const runBX = await seedRun(pDuplicate.id, 'cadence_x');
+      const runBY = await seedRun(pDuplicate.id, 'cadence_y');
+
+      const peMerged = await mergeRecordsReversible(appPool, j78Actor, {
+        objectSlug: 'person',
+        winnerId: String(pSurvivor.id),
+        loserId: String(pDuplicate.id),
+        reason: 'Deduplicate active cadence contact',
+      });
+      assert.equal(peMerged.repointed.cadence_runs_repointed, 1);
+      assert.equal(peMerged.repointed.cadence_runs_paused_duplicates, 1);
+
+      const runsAfterMerge = new Map(
+        (
+          await withOrgReadQuery(
+            appPool,
+            j78Org,
+            `SELECT id::text AS id, person_id::text AS person_id, status, stopped_reason
+             FROM public.crm_cadence_runs WHERE id = ANY($1::uuid[])`,
+            [[runAY, runBX, runBY]],
+          )
+        ).rows.map((r) => [r.id, r]),
+      );
+      assert.equal(runsAfterMerge.get(runBX).person_id, String(pSurvivor.id));
+      assert.equal(runsAfterMerge.get(runBX).status, 'active');
+      assert.equal(runsAfterMerge.get(runBY).status, 'paused');
+      assert.equal(runsAfterMerge.get(runBY).stopped_reason, 'record_merge_duplicate_cadence');
+      assert.equal(runsAfterMerge.get(runAY).status, 'active');
+
+      const activeOnLoser = (
+        await withOrgReadQuery(
+          appPool,
+          j78Org,
+          `SELECT count(*)::int AS cnt FROM public.crm_cadence_runs WHERE person_id = $1::uuid AND status = 'active'`,
+          [pDuplicate.id],
+        )
+      ).rows[0].cnt;
+      assert.equal(activeOnLoser, 0);
+
+      const peUndone = await undoRecordMerge(appPool, j78Actor, peMerged.merge_id, { reason: 'Undo cadence merge' });
+      assert.equal(peUndone.restored_counts.cadence_runs, 2);
+      const runsAfterUndo = new Map(
+        (
+          await withOrgReadQuery(
+            appPool,
+            j78Org,
+            `SELECT id::text AS id, person_id::text AS person_id, status, stopped_reason
+             FROM public.crm_cadence_runs WHERE id = ANY($1::uuid[])`,
+            [[runAY, runBX, runBY]],
+          )
+        ).rows.map((r) => [r.id, r]),
+      );
+      assert.equal(runsAfterUndo.get(runBX).person_id, String(pDuplicate.id));
+      assert.equal(runsAfterUndo.get(runBX).status, 'active');
+      assert.equal(runsAfterUndo.get(runBY).person_id, String(pDuplicate.id));
+      assert.equal(runsAfterUndo.get(runBY).status, 'active');
+      assert.equal(runsAfterUndo.get(runBY).stopped_reason, null);
+
+      // 3. Live GET /v1/today returns real persisted onboardingCounts so solo-founder onboarding reaches 5/5 (100%)
+      const j78Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j78Repo,
+          mail: createStubMailTransport('resend'),
+        }).app,
+      );
+      activeExtraServers.add(j78Srv);
+      const j78Http = createHttpCaller(j78Srv.baseUrl);
+
+      try {
+        const emptyToday = await j78Http('GET', '/v1/today', { orgId: j78TodayOrg });
+        assert.equal(emptyToday.status, 200);
+        for (const key of [
+          'companyCount',
+          'personCount',
+          'dealCount',
+          'taskCount',
+          'proposalCount',
+          'mailboxCount',
+          'agentCount',
+          'evalRunCount',
+        ]) {
+          assert.equal(emptyToday.json.onboardingCounts[key], 0, `Expected empty onboardingCounts.${key} === 0`);
+        }
+
+        const liveCo = (
+          await j78Http('POST', '/v1/objects/company/records', {
+            orgId: j78TodayOrg,
+            body: { name: 'Live Solo Co', domain_norm: 'live-solo-j78.example' },
+          })
+        ).json.record;
+        const archCo = (
+          await j78Http('POST', '/v1/objects/company/records', {
+            orgId: j78TodayOrg,
+            body: { name: 'Archived Solo Co', domain_norm: 'arch-solo-j78.example' },
+          })
+        ).json.record;
+        assert.equal(
+          (await j78Http('DELETE', `/v1/objects/company/records/${archCo.id}`, { orgId: j78TodayOrg })).status,
+          200,
+        );
+
+        const livePerson = (
+          await j78Http('POST', '/v1/objects/person/records', {
+            orgId: j78TodayOrg,
+            body: {
+              first_name: 'Nora',
+              last_name: 'Founder',
+              primary_email_norm: 'nora@live-solo-j78.example',
+              company_id: liveCo.id,
+            },
+          })
+        ).json.record;
+        const liveDeal = (
+          await j78Http('POST', '/v1/objects/deal/records', {
+            orgId: j78TodayOrg,
+            body: { title: 'Solo Founder Deal', company_id: liveCo.id, amount_cents: 120_000, currency: 'USD' },
+          })
+        ).json.record;
+
+        const liveTaskRes = await j78Http('POST', '/v1/tasks', {
+          orgId: j78TodayOrg,
+          body: { title: 'Follow up with Nora', object_slug: 'deal', record_id: liveDeal.id },
+        });
+        assert.equal(liveTaskRes.status, 201, JSON.stringify(liveTaskRes.json));
+        const cancelledTaskRes = await j78Http('POST', '/v1/tasks', {
+          orgId: j78TodayOrg,
+          body: { title: 'Cancelled task excluded', object_slug: 'deal', record_id: liveDeal.id },
+        });
+        assert.equal(cancelledTaskRes.status, 201);
+        assert.equal(
+          (
+            await j78Http('PATCH', `/v1/tasks/${cancelledTaskRes.json.task.id}`, {
+              orgId: j78TodayOrg,
+              body: { status: 'cancelled' },
+            })
+          ).status,
+          200,
+        );
+
+        const mbRes = await j78Http('POST', '/v1/mailboxes', {
+          orgId: j78TodayOrg,
+          body: { provider: 'bcc', email_address: 'founder@live-solo-j78.example' },
+        });
+        assert.equal(mbRes.status, 201, JSON.stringify(mbRes.json));
+
+        const agentRes = await j78Http('POST', '/v1/agents/principals', {
+          orgId: j78TodayOrg,
+          body: { slug: 'scout_j78', display_name: 'Scout J78', allowed_tools: ['crm_query_records'] },
+        });
+        assert.equal(agentRes.status, 201, JSON.stringify(agentRes.json));
+
+        const evalRes = await j78Http('POST', '/v1/agents/eval/runs', {
+          orgId: j78TodayOrg,
+          body: { agent_slug: 'scout_j78', mode: 'deterministic' },
+        });
+        assert.equal(evalRes.status, 201, JSON.stringify(evalRes.json));
+        assert.equal(evalRes.json.run.passed_promotion_gate, true);
+
+        const propRes = await j78Http('POST', '/v1/agent-proposals', {
+          orgId: j78TodayOrg,
+          body: {
+            kind: 'stage_move',
+            object_slug: 'deal',
+            record_id: liveDeal.id,
+            deal_id: liveDeal.id,
+            person_id: livePerson.id,
+            headline: 'Advance deal to proposal',
+            rationale: 'Buyer requested formal proposal and SOC2 summary',
+            payload: { target_stage_slug: 'proposal' },
+          },
+        });
+        assert.equal(propRes.status, 201, JSON.stringify(propRes.json));
+
+        const populatedToday = await j78Http('GET', '/v1/today', { orgId: j78TodayOrg });
+        assert.equal(populatedToday.status, 200);
+        const counts = populatedToday.json.onboardingCounts;
+        assert.deepEqual(counts, {
+          companyCount: 1,
+          personCount: 1,
+          dealCount: 1,
+          taskCount: 1,
+          proposalCount: 1,
+          mailboxCount: 1,
+          agentCount: 1,
+          evalRunCount: 1,
+        });
+
+        const checklistDone = [
+          true, // organization connected
+          counts.companyCount + counts.personCount > 0,
+          counts.mailboxCount > 0,
+          counts.dealCount + counts.taskCount > 0,
+          (counts.agentCount > 0 && counts.evalRunCount > 0) || counts.proposalCount > 0,
+        ];
+        assert.equal(checklistDone.filter(Boolean).length, 5, 'Solo-founder onboarding must reach 5 of 5 (100%)');
+
+        return 'company merge $12k ARR instant sync + undo, person merge cadence X repoint + Y pause (0 active on loser) + undo, GET /v1/today onboardingCounts exact 8/8 fields -> 5/5 (100%)';
+      } finally {
+        await j78Srv.close();
+        activeExtraServers.delete(j78Srv);
+      }
     });
 
     await events.settleHooks();

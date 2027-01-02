@@ -60,36 +60,36 @@ const DOCKER_VERIFICATION = {
   amd64_native_linux_host: 'pending_operator_gate',
 };
 
-const EVIDENCE_SEPARATION = {
-  source_inventory_fields: [
-    'version',
-    'migrations_count',
-    'migrations_sha256',
-    'migrations_range',
-    'rls_tenant_tables',
-    'public_tables',
-    'openapi',
-    'mcp',
-    'suites',
-    'module_lines',
-  ],
-  source_inventory_note:
-    'Static source inventory computed directly from checked-in SQL, TypeScript, script, and compiled dist artifacts at current HEAD. Inventory counts describe checked-in surface area and do not substitute for runtime execution receipts.',
-  execution_receipt_fields: ['docker_verification'],
-  execution_receipt_note:
-    'Commit-pinned execution receipts record historical verification runs with exact commit SHA, host label, platform, and UTC timestamp. Receipts remain pinned to their measured commit until re-run.',
-  ci_and_local_verification_scope: {
-    founder_suite:
-      'pnpm run verify:founder runs 74 journeys against live PostgreSQL 18 and loopback HTTP with deterministic local provider adapters',
-    browser_e2e_suite:
-      'CRM_REQUIRE_BROWSER=1 pnpm run verify:ui:prod runs 16 Playwright Chromium flows against live Next.js, Astro, crm-api, and PostgreSQL 18',
-    openapi_runtime_conformance:
-      'apps/api/test/openapi-runtime-conformance-live-pg.test.mjs validates live PostgreSQL 18 HTTP JSON responses against OpenAPI 3.1 component schemas across core domains',
-    release_gate:
-      'pnpm run verify:release enforces all 7 fail-closed gates with CRM_REQUIRE_PG=1 and CRM_REQUIRE_BROWSER=1',
-    live_third_party_provider_accounts: 'pending_operator_gate',
-  },
-};
+function buildEvidenceSeparation(suites) {
+  return {
+    source_inventory_fields: [
+      'version',
+      'migrations_count',
+      'migrations_sha256',
+      'migrations_range',
+      'rls_tenant_tables',
+      'public_tables',
+      'openapi',
+      'mcp',
+      'suites',
+      'module_lines',
+    ],
+    source_inventory_note:
+      'Static source inventory computed directly from checked-in SQL, TypeScript, script, and compiled dist artifacts at current HEAD. Inventory counts describe checked-in surface area and do not substitute for runtime execution receipts.',
+    execution_receipt_fields: ['docker_verification'],
+    execution_receipt_note:
+      'Commit-pinned execution receipts record historical verification runs with exact commit SHA, host label, platform, and UTC timestamp. Receipts remain pinned to their measured commit until re-run.',
+    ci_and_local_verification_scope: {
+      founder_suite: `pnpm run verify:founder runs ${suites.founder_journeys} journeys against live PostgreSQL 18 and loopback HTTP with deterministic local provider adapters`,
+      browser_e2e_suite: `CRM_REQUIRE_BROWSER=1 pnpm run verify:ui:prod runs ${suites.browser_e2e_flows} Playwright Chromium flows against live Next.js, Astro, crm-api, and PostgreSQL 18`,
+      openapi_runtime_conformance:
+        'apps/api/test/openapi-runtime-conformance-live-pg.test.mjs validates live PostgreSQL 18 HTTP JSON responses against OpenAPI 3.1 component schemas across core domains',
+      release_gate:
+        'pnpm run verify:release enforces all 7 fail-closed gates with CRM_REQUIRE_PG=1 and CRM_REQUIRE_BROWSER=1',
+      live_third_party_provider_accounts: 'pending_operator_gate',
+    },
+  };
+}
 
 const PENDING_OPERATOR_GATES = [
   'Live third-party provider verification against real operator-held Gmail, Microsoft 365, Apollo, Slack, Resend, and AWS SES accounts',
@@ -414,7 +414,7 @@ export async function computeReleaseEvidence(root = DEFAULT_ROOT, { allowMissing
   return {
     evidence: {
       version: String(pkg.version),
-      evidence_separation: EVIDENCE_SEPARATION,
+      evidence_separation: buildEvidenceSeparation(suites),
       migrations_count: migrations.migrations_count,
       migrations_sha256: migrations.migrations_sha256,
       migrations_range: migrations.migrations_range,
