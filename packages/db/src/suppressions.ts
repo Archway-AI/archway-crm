@@ -1,24 +1,29 @@
 import type { Pool, PoolClient } from 'pg';
 import {
-  ADDITIONAL_EMAIL_HEADER_TOKEN_PATTERN,
   ALL_RECOGNIZED_EMAIL_COLUMN_KEYS,
   extractAllEmails,
   isRecognizedEmailColumn,
   NON_ADDRESS_EMAIL_HEADER_PATTERN,
+  NON_CONTACT_ROLE_EMAIL_HEADER_PATTERN,
+  NUMBERED_EMAIL_COLUMN_PATTERN,
   normalizeEmail,
 } from '@archwayai/crm-contracts';
 
 export const LEGACY_CUSTOM_FIELD_EMAIL_KEYS: readonly string[] = [...ALL_RECOGNIZED_EMAIL_COLUMN_KEYS];
 
-const LEGACY_EMAIL_KEY_INCLUDE_PG_RE = ADDITIONAL_EMAIL_HEADER_TOKEN_PATTERN.replace(/\\d/g, '[0-9]');
-const LEGACY_EMAIL_KEY_EXCLUDE_PG_RE = NON_ADDRESS_EMAIL_HEADER_PATTERN.replace(/\\d/g, '[0-9]');
+const LEGACY_EMAIL_KEY_INCLUDE_PG_RE = NUMBERED_EMAIL_COLUMN_PATTERN.replace(/\\d/g, '[0-9]');
+const LEGACY_EMAIL_KEY_EXCLUDE_PG_RE = `(?:${NON_ADDRESS_EMAIL_HEADER_PATTERN}|${NON_CONTACT_ROLE_EMAIL_HEADER_PATTERN})`.replace(
+  /\\d/g,
+  '[0-9]',
+);
 
 function buildLegacyEmailKeyPredicateSql(keysParam: string): string {
+  const normKeyExpr = `btrim(lower(regexp_replace(btrim(cf.k), '[^a-zA-Z0-9_]+', '_', 'g')), '_')`;
   return `(
-      cf.k = ANY(${keysParam}::text[])
+      ${normKeyExpr} = ANY(${keysParam}::text[])
       OR (
-        lower(regexp_replace(btrim(cf.k), '[^a-zA-Z0-9_]+', '_', 'g')) ~ '${LEGACY_EMAIL_KEY_INCLUDE_PG_RE}'
-        AND lower(regexp_replace(btrim(cf.k), '[^a-zA-Z0-9_]+', '_', 'g')) !~ '${LEGACY_EMAIL_KEY_EXCLUDE_PG_RE}'
+        ${normKeyExpr} ~ '${LEGACY_EMAIL_KEY_INCLUDE_PG_RE}'
+        AND ${normKeyExpr} !~ '${LEGACY_EMAIL_KEY_EXCLUDE_PG_RE}'
       )
     )`;
 }

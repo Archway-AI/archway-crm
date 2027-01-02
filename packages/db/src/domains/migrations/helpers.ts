@@ -56,6 +56,8 @@ export function pushPlanDisposition(
     changedFields?: string[];
     warnings?: string[];
     consentEffect?: string | null;
+    identitySourceColumns?: Record<string, string>;
+    sourceColumn?: string | null;
     originalBodyLength?: number | null;
     storedBodyLength?: number | null;
     contentPreserved?: boolean | null;
@@ -89,6 +91,10 @@ export function pushPlanDisposition(
     changed_fields: input.changedFields ? [...input.changedFields] : [],
     warnings: input.warnings ? [...input.warnings] : [],
     consent_effect: input.consentEffect ?? null,
+    ...(input.identitySourceColumns && Object.keys(input.identitySourceColumns).length > 0
+      ? { identity_source_columns: { ...input.identitySourceColumns } }
+      : {}),
+    ...(input.sourceColumn !== undefined ? { source_column: input.sourceColumn } : {}),
     ...(input.originalBodyLength !== undefined ? { original_body_length: input.originalBodyLength } : {}),
     ...(input.storedBodyLength !== undefined ? { stored_body_length: input.storedBodyLength } : {}),
     ...(input.contentPreserved !== undefined ? { content_preserved: input.contentPreserved } : {}),
@@ -127,6 +133,10 @@ export function pushJobItem(
       changed_fields: item.changedFields ? [...item.changedFields] : [],
       warnings: item.warnings ? [...item.warnings] : [],
       consent_effect: item.consentEffect ?? null,
+      ...(item.identitySourceColumns && Object.keys(item.identitySourceColumns).length > 0
+        ? { identity_source_columns: { ...item.identitySourceColumns } }
+        : {}),
+      ...(item.sourceColumn !== undefined ? { source_column: item.sourceColumn } : {}),
       ...(item.originalBodyLength !== undefined ? { original_body_length: item.originalBodyLength } : {}),
       ...(item.storedBodyLength !== undefined ? { stored_body_length: item.storedBodyLength } : {}),
       ...(item.contentPreserved !== undefined ? { content_preserved: item.contentPreserved } : {}),

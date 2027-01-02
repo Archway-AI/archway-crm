@@ -4,6 +4,7 @@ import {
   combineCsvChunks,
   extractAllDomains,
   extractAllEmails,
+  isValidIsoCurrency,
   migrationV2OptionsSchema,
   migrationV2PlanResponseSchema,
   migrationV2RollbackResponseSchema,
@@ -17,6 +18,7 @@ import {
   sortWonRevenueByQuarter,
   type CombinedCsvRowOrigin,
   type InferredCustomFieldMetadata,
+  type MigrationConsentState,
   type MigrationContentFidelitySummary,
   type MigrationImportSource,
   type MigrationV2ChunkEntityType,
@@ -51,15 +53,20 @@ import {
 import { migrateActivitiesAndTasksTx } from './domains/migrations/activities-tasks.js';
 import { migrateAssociationsAndAuditTx } from './domains/migrations/associations.js';
 import { migrateCompaniesTx } from './domains/migrations/companies.js';
-import { migrateDealsTx } from './domains/migrations/deals.js';
+import { evaluateKeyedDealGroup, migrateDealsTx } from './domains/migrations/deals.js';
 import {
+  asStringList,
   listChangedJsonObjectKeys,
+  mergeObj,
+  mergePresentFields,
+  mergeUniqueIds,
   normalizeOrphanedAssociation,
   pushJobItem,
   pushOrphanedAssociation,
   pushPlanDisposition,
   recordStageDistribution,
   truncateMigrationText,
+  withExternalRefsInCustomFields,
 } from './domains/migrations/helpers.js';
 import { migratePeopleTx } from './domains/migrations/people.js';
 import {
@@ -83,15 +90,20 @@ import {
   resolvePostStageStatus,
 } from './domains/migrations/state-machine.js';
 import type {
+  CrossChunkCompatibleDealGuard,
+  CrossChunkCompatiblePersonGuard,
+  DeferredMoneyError,
   MigrationConflict,
   MigrationDedupeConflict,
   MigrationDedupeStrategy,
   MigrationJobItemRecordInput,
+  MigrationJobWideGuards,
   MigrationPlanDisposition,
   MigrationStageDistributionEntry,
   MigrationTxContext,
+  PreparedDeal,
 } from './domains/migrations/types.js';
-import { resolvePeopleByEmailIdentitiesTx } from './suppressions.js';
+import { extractPersonEmailIdentities, resolvePeopleByEmailIdentitiesTx } from './suppressions.js';
 
 export interface OrgTotalsSnapshot {
   companies: number;
@@ -137,6 +149,8 @@ export interface MigrationV2ReconciliationItemRow {
   changed_fields?: string[];
   warnings?: string[];
   consent_effect?: string | null;
+  identity_source_columns?: Record<string, string>;
+  source_column?: string | null;
   original_body_length?: number | null;
   stored_body_length?: number | null;
   content_preserved?: boolean | null;
@@ -1514,9 +1528,47 @@ async function migrateStandaloneListsTx(
     ...(row.entryExternalId ? { source_entry_id: row.entryExternalId } : {}),
   });
 
+  const emitRepeatedListMembershipConflict = (
+    item: (typeof resolved)[number],
+    existingEntryExternalId: string,
+    existingRecordId: string | null,
+  ): void => {
+    const incomingEntryId = item.row.entryExternalId!;
+    const message = `${input.source}: repeated list membership for list "${item.row.listName}" (entry "${incomingEntryId}" conflicts with entry "${existingEntryExternalId}" targeting the same record) is unsupported because Archway enforces UNIQUE (org_id, list_id, record_id) single-entry-per-record-per-list membership`;
+    const conflict: MigrationConflict = {
+      object: 'list_entry',
+      reason: 'repeated_list_membership_unsupported',
+      code: 'repeated_list_membership_unsupported',
+      incoming_title: item.row.listName,
+      incoming_external_id: incomingEntryId,
+      source_row_number: item.row.sourceRowNumber,
+      message,
+      proposed_resolution:
+        'Consolidate repeated list entries for the same record into one row per (list, record), or model multiple engagements per record as deals/custom records.',
+      matched_ids: existingRecordId ? [existingRecordId] : item.recordId ? [item.recordId] : [],
+      existing_external_ids: [existingEntryExternalId],
+      action: 'skipped',
+    };
+    txCtx.preRecordedConflictJobItems?.add(conflict);
+    txCtx.conflicts.push(conflict);
+    txCtx.warnings.push(message);
+    pushJobItem(txCtx, {
+      entityType: 'list_entry',
+      action: 'rejected',
+      recordId: existingRecordId,
+      sourceRowNumber: item.row.sourceRowNumber,
+      sourceExternalId: incomingEntryId,
+      reasonCode: 'repeated_list_membership_unsupported',
+      errorMessage: message,
+      beforeSnapshot: null,
+      recordUpdatedAtAfter: null,
+      matchReason: 'list_membership',
+    });
+  };
+
   if (dryRun) {
     const newListsCount = [...uniqueLists.keys()].filter((s) => !existingListIdBySlug.has(s)).length;
-    const seenEntryKeys = new Set<string>();
+    const seenEntryByKey = new Map<string, { entryExternalId: string | null; sourceRowNumber: number }>();
     let listEntriesCreated = 0;
     let listEntriesUpdated = 0;
     let listEntriesUnchanged = 0;
@@ -1531,7 +1583,16 @@ async function migrateStandaloneListsTx(
         item.row.domain ??
         String(item.row.sourceRowNumber);
       const dedupeKey = `${item.row.listSlug}:${targetKey}`;
-      if (seenEntryKeys.has(dedupeKey)) {
+      const seenFirst = seenEntryByKey.get(dedupeKey);
+      if (seenFirst) {
+        if (
+          seenFirst.entryExternalId &&
+          item.row.entryExternalId &&
+          seenFirst.entryExternalId !== item.row.entryExternalId
+        ) {
+          emitRepeatedListMembershipConflict(item, seenFirst.entryExternalId, null);
+          continue;
+        }
         listEntriesSkipped += 1;
         pushJobItem(txCtx, {
           entityType: 'list_entry',
@@ -1547,12 +1608,28 @@ async function migrateStandaloneListsTx(
         });
         continue;
       }
-      seenEntryKeys.add(dedupeKey);
+      seenEntryByKey.set(dedupeKey, {
+        entryExternalId: item.row.entryExternalId,
+        sourceRowNumber: item.row.sourceRowNumber,
+      });
 
       const exListId = existingListIdBySlug.get(item.row.listSlug);
       const existingEntry =
         exListId && item.recordId ? existingEntryByListRecord.get(`${exListId}:${item.recordId}`) : undefined;
       if (existingEntry) {
+        const existingSourceEntryId =
+          typeof existingEntry.entry_values_json.source_entry_id === 'string' &&
+          existingEntry.entry_values_json.source_entry_id.trim()
+            ? existingEntry.entry_values_json.source_entry_id.trim()
+            : null;
+        if (
+          existingSourceEntryId &&
+          item.row.entryExternalId &&
+          existingSourceEntryId !== item.row.entryExternalId
+        ) {
+          emitRepeatedListMembershipConflict(item, existingSourceEntryId, existingEntry.id);
+          continue;
+        }
         const semanticIncoming = buildSemanticIncomingValues(item.row);
         const changedFields = listChangedJsonObjectKeys(existingEntry.entry_values_json, semanticIncoming, {
           ignoreKeys: LIST_ENTRY_INTERNAL_META_KEYS,
@@ -1707,7 +1784,7 @@ async function migrateStandaloneListsTx(
     rowNum: number;
     extId: string | null;
   }> = [];
-  const seenCommitKeys = new Set<string>();
+  const seenCommitEntryByKey = new Map<string, { entryExternalId: string | null; sourceRowNumber: number }>();
   let listEntriesCreated = 0;
   let listEntriesUpdated = 0;
   let listEntriesUnchanged = 0;
@@ -1717,7 +1794,16 @@ async function migrateStandaloneListsTx(
     const listId = listIdBySlug.get(item.row.listSlug);
     if (!listId || !item.recordId) continue;
     const key = `${listId}:${item.recordId}`;
-    if (seenCommitKeys.has(key)) {
+    const seenFirst = seenCommitEntryByKey.get(key);
+    if (seenFirst) {
+      if (
+        seenFirst.entryExternalId &&
+        item.row.entryExternalId &&
+        seenFirst.entryExternalId !== item.row.entryExternalId
+      ) {
+        emitRepeatedListMembershipConflict(item, seenFirst.entryExternalId, null);
+        continue;
+      }
       listEntriesSkipped += 1;
       pushJobItem(txCtx, {
         entityType: 'list_entry',
@@ -1732,11 +1818,27 @@ async function migrateStandaloneListsTx(
       });
       continue;
     }
-    seenCommitKeys.add(key);
+    seenCommitEntryByKey.set(key, {
+      entryExternalId: item.row.entryExternalId,
+      sourceRowNumber: item.row.sourceRowNumber,
+    });
 
     const semanticIncoming = buildSemanticIncomingValues(item.row);
     const existingEntry = existingEntryByListRecord.get(key);
     if (existingEntry) {
+      const existingSourceEntryId =
+        typeof existingEntry.entry_values_json.source_entry_id === 'string' &&
+        existingEntry.entry_values_json.source_entry_id.trim()
+          ? existingEntry.entry_values_json.source_entry_id.trim()
+          : null;
+      if (
+        existingSourceEntryId &&
+        item.row.entryExternalId &&
+        existingSourceEntryId !== item.row.entryExternalId
+      ) {
+        emitRepeatedListMembershipConflict(item, existingSourceEntryId, existingEntry.id);
+        continue;
+      }
       const changedFields = listChangedJsonObjectKeys(existingEntry.entry_values_json, semanticIncoming, {
         ignoreKeys: LIST_ENTRY_INTERNAL_META_KEYS,
       });
@@ -1921,7 +2023,7 @@ async function runMigrationPipelineTx(
   job: MigrationV2Job,
   chunks: readonly RawChunkRow[],
   options: MigrationV2Options,
-  opts: { dryRun: boolean; quotaCache: OrgQuotaCache },
+  opts: { dryRun: boolean; quotaCache: OrgQuotaCache; jobWideGuards?: MigrationJobWideGuards | null },
 ): Promise<{
   companiesCreated: number;
   companiesUpdated: number;
@@ -2201,6 +2303,8 @@ async function runMigrationPipelineTx(
     dedupeConflicts,
     orphanedAssociations,
     resolveRowOrigin,
+    jobWideGuards: opts.jobWideGuards ?? null,
+    preRecordedConflictJobItems: new WeakSet<MigrationConflict>(),
     auditObjSlugs: [],
     auditRecIds: [],
     auditActions: [],
@@ -2271,9 +2375,10 @@ async function runMigrationPipelineTx(
     if (conflict.action !== 'skipped') continue;
     // consent_conflict is a warning/compliance record emitted alongside rows that are still processed
     if (conflict.reason === 'consent_conflict') continue;
+    if (txCtx.preRecordedConflictJobItems?.has(conflict)) continue;
     const rawObj = conflict.object as string;
     const entityType: MigrationV2ItemEntityType =
-      rawObj === 'company' || rawObj === 'person' || rawObj === 'deal' || rawObj === 'task'
+      rawObj === 'company' || rawObj === 'person' || rawObj === 'deal' || rawObj === 'task' || rawObj === 'list_entry'
         ? (rawObj as MigrationV2ItemEntityType)
         : 'activity';
     const rowNumbers =
@@ -2297,8 +2402,22 @@ async function runMigrationPipelineTx(
 
   const resolvedConflicts: MigrationConflict[] = txCtx.conflicts.map((conflict) => {
     const rawObj = conflict.object as string;
+    // Job-wide guard conflicts already carry global source_row_numbers across all chunks
+    if (
+      txCtx.preRecordedConflictJobItems?.has(conflict) &&
+      (conflict.reason === 'duplicate_deal_conflict' ||
+        conflict.reason === 'identity_conflict' ||
+        conflict.reason === 'existing_has_external_id' ||
+        conflict.reason === 'consent_conflict')
+    ) {
+      return conflict;
+    }
     const originEntity: MigrationV2ChunkEntityType =
-      rawObj === 'company' || rawObj === 'person' || rawObj === 'deal' ? rawObj : 'activity';
+      rawObj === 'company' || rawObj === 'person' || rawObj === 'deal'
+        ? rawObj
+        : rawObj === 'list_entry'
+          ? 'list'
+          : 'activity';
     const nextRowNum =
       typeof conflict.source_row_number === 'number'
         ? (resolveRowOrigin(originEntity, conflict.source_row_number).sourceRowNumber ?? conflict.source_row_number)
@@ -2393,6 +2512,9 @@ function emptyContentFidelity(): MigrationContentFidelitySummary {
   return {
     total_rows_with_body: 0,
     preserved_rows: 0,
+    unchanged_rows: 0,
+    normalized_rows: 0,
+    truncated_rows: 0,
     rejected_over_limit_rows: 0,
     original_body_length: 0,
     stored_body_length: 0,
@@ -2411,6 +2533,9 @@ function mergeContentFidelity(
   return {
     total_rows_with_body: left.total_rows_with_body + right.total_rows_with_body,
     preserved_rows: left.preserved_rows + right.preserved_rows,
+    unchanged_rows: (left.unchanged_rows ?? left.preserved_rows) + (right.unchanged_rows ?? right.preserved_rows),
+    normalized_rows: (left.normalized_rows ?? 0) + (right.normalized_rows ?? 0),
+    truncated_rows: (left.truncated_rows ?? 0) + (right.truncated_rows ?? 0),
     rejected_over_limit_rows: left.rejected_over_limit_rows + right.rejected_over_limit_rows,
     original_body_length: left.original_body_length + right.original_body_length,
     stored_body_length: left.stored_body_length + right.stored_body_length,
@@ -2469,6 +2594,10 @@ function buildPlannedReconciliationItems(
     changed_fields: d.changed_fields ?? [],
     warnings: d.warnings ?? [],
     consent_effect: d.consent_effect ?? null,
+    ...(d.identity_source_columns && Object.keys(d.identity_source_columns).length > 0
+      ? { identity_source_columns: d.identity_source_columns }
+      : {}),
+    ...(d.source_column !== undefined ? { source_column: d.source_column } : {}),
     ...(d.original_body_length !== undefined ? { original_body_length: d.original_body_length } : {}),
     ...(d.stored_body_length !== undefined ? { stored_body_length: d.stored_body_length } : {}),
     ...(d.content_preserved !== undefined ? { content_preserved: d.content_preserved } : {}),
@@ -2501,10 +2630,571 @@ function filterPlannedRowsByChunkKeys(
   return sortReconciliationItems(out);
 }
 
+interface CommittedItemMetaEntry {
+  match_reason?: string | null;
+  changed_fields?: string[];
+  warnings?: string[];
+  consent_effect?: string | null;
+  identity_source_columns?: Record<string, string>;
+  source_column?: string | null;
+  original_body_length?: number | null;
+  stored_body_length?: number | null;
+  content_preserved?: boolean | null;
+}
+
+function buildCommittedItemMetaKey(item: {
+  entity_type: string;
+  chunk_index: number | null;
+  source_row_number: number | null;
+  action: string;
+  source_external_id: string | null;
+}): string {
+  return `${item.entity_type}|${item.chunk_index ?? ''}|${item.source_row_number ?? ''}|${item.action}|${item.source_external_id ?? ''}`;
+}
+
+function extractCommittedItemMeta(rawRec: unknown): Record<string, CommittedItemMetaEntry> {
+  if (!rawRec || typeof rawRec !== 'object' || Array.isArray(rawRec)) return {};
+  const candidate = (rawRec as Record<string, unknown>).committed_item_meta;
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return {};
+  return candidate as Record<string, CommittedItemMetaEntry>;
+}
+
+function extractStoredJobWideGuards(rawRec: unknown): MigrationJobWideGuards | null {
+  if (!rawRec || typeof rawRec !== 'object' || Array.isArray(rawRec)) return null;
+  const candidate = (rawRec as Record<string, unknown>).job_wide_guards;
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return null;
+  const rec = candidate as Record<string, unknown>;
+  if (!rec.quarantinedDealExtIds || !rec.crossChunkCompatibleDeals || !Array.isArray(rec.withdrawnEmails)) {
+    return null;
+  }
+  return rec as unknown as MigrationJobWideGuards;
+}
+
+function dedupeMigrationConflicts(conflicts: readonly MigrationConflict[]): MigrationConflict[] {
+  const seen = new Set<string>();
+  const out: MigrationConflict[] = [];
+  for (const c of conflicts) {
+    const key = [
+      c.object,
+      c.reason,
+      c.code ?? '',
+      c.incoming_external_id ?? '',
+      c.incoming_email ?? '',
+      c.source_row_number ?? '',
+      Array.isArray(c.source_row_numbers) ? c.source_row_numbers.join(',') : '',
+    ].join('::');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(c);
+  }
+  return out;
+}
+
+function mergeStageDistributions(
+  prior: readonly MigrationStageDistributionEntry[],
+  next: readonly MigrationStageDistributionEntry[],
+): MigrationStageDistributionEntry[] {
+  const byKey = new Map<string, MigrationStageDistributionEntry>();
+  for (const entry of [...prior, ...next]) {
+    const key = `${entry.source_stage}::${entry.destination_pipeline}::${entry.destination_stage ?? '__unmapped__'}::${entry.status}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, {
+        ...entry,
+        amount_by_currency: { ...entry.amount_by_currency },
+      });
+    } else {
+      existing.deal_count += entry.deal_count;
+      for (const [ccy, amt] of Object.entries(entry.amount_by_currency)) {
+        existing.amount_by_currency[ccy] = (existing.amount_by_currency[ccy] ?? 0) + amt;
+      }
+    }
+  }
+  return [...byKey.values()];
+}
+
+/**
+ * Evaluates job-wide cross-chunk identity, conflict, and sticky-consent invariants across ALL
+ * chunks of a multi-chunk job BEFORE executing any partial `chunk_limit` commit writes.
+ * Guarantees that partial chunk-by-chunk commits produce identical business records, identities,
+ * consent states, conflicts, and reconciliation totals to a single complete commit.
+ */
+async function computeJobWideGuardsTx(
+  client: PoolClient,
+  job: MigrationV2Job,
+  allChunks: readonly RawChunkRow[],
+  options: MigrationV2Options,
+): Promise<MigrationJobWideGuards | null> {
+  const personChunks = allChunks
+    .filter((c) => c.entity_type === 'person' && !c.payload_purged_at && c.payload_csv.trim().length > 0)
+    .sort((a, b) => Number(a.chunk_index) - Number(b.chunk_index));
+  const dealChunks = allChunks
+    .filter((c) => c.entity_type === 'deal' && !c.payload_purged_at && c.payload_csv.trim().length > 0)
+    .sort((a, b) => Number(a.chunk_index) - Number(b.chunk_index));
+
+  if (personChunks.length < 2 && dealChunks.length < 2) {
+    return null;
+  }
+
+  const extRefKey = `${job.source}_id`;
+  const guards: MigrationJobWideGuards = {
+    quarantinedDealExtIds: {},
+    crossChunkCompatibleDeals: {},
+    withdrawnEmails: [],
+    withdrawnPersonExtIds: [],
+    consentConflictEmails: {},
+    quarantinedPersonIdentityEmails: {},
+    quarantinedUnkeyedPersonEmails: {},
+    crossChunkPersonKeys: {},
+  };
+
+  let resolvedPipelineSlug = options.default_pipeline_slug?.trim() || undefined;
+  const activePipelines: PipelineRef[] = [];
+  const stagesByPipeline = new Map<string, PipelineStageRef[]>();
+  if (dealChunks.length >= 2) {
+    const pipelineStagesRes = await client.query<{
+      pipeline_slug: string;
+      pipeline_name: string;
+      slug: string | null;
+      name: string | null;
+      stage_category: 'open' | 'won' | 'lost' | null;
+      position: number | null;
+      probability_bps: number | null;
+    }>(
+      `SELECT p.slug AS pipeline_slug, p.name AS pipeline_name,
+              s.slug, s.name, s.stage_category, s.position, s.probability_bps
+       FROM public.crm_pipelines p
+       LEFT JOIN public.crm_pipeline_stages s
+         ON s.org_id = p.org_id AND s.pipeline_id = p.id
+       WHERE p.archived_at IS NULL
+       ORDER BY ${canonicalDefaultPipelineOrderSql('p')}, s.position ASC, s.slug ASC`,
+    );
+    const seenPipelines = new Set<string>();
+    for (const row of pipelineStagesRes.rows) {
+      if (!seenPipelines.has(row.pipeline_slug)) {
+        seenPipelines.add(row.pipeline_slug);
+        activePipelines.push({ slug: row.pipeline_slug, name: row.pipeline_name });
+        stagesByPipeline.set(row.pipeline_slug, []);
+      }
+      if (row.slug !== null) {
+        const list = stagesByPipeline.get(row.pipeline_slug)!;
+        list.push({
+          slug: row.slug,
+          name: row.name ?? row.slug,
+          stage_category: row.stage_category ?? 'open',
+          position: row.position ?? list.length,
+          probability_bps: row.probability_bps !== null ? Number(row.probability_bps) : null,
+        });
+      }
+    }
+    const activeDefaultPipelineSlug = activePipelines[0]?.slug ?? 'sales';
+    if (!resolvedPipelineSlug) {
+      resolvedPipelineSlug = activeDefaultPipelineSlug;
+    } else if (activePipelines.length > 0) {
+      const matchedDefault = resolveImportedPipelineSlug(resolvedPipelineSlug, activePipelines, stagesByPipeline);
+      resolvedPipelineSlug = matchedDefault.slug ?? activeDefaultPipelineSlug;
+    }
+  }
+
+  const defaultStages = resolvedPipelineSlug ? (stagesByPipeline.get(resolvedPipelineSlug) ?? []) : [];
+  const parseOpts = {
+    defaultPipelineSlug: resolvedPipelineSlug,
+    validPipelines: activePipelines,
+    validStages: defaultStages,
+    validStagesByPipeline: stagesByPipeline,
+    numberFormat: options.number_format,
+    dateFormat: options.date_format,
+    timezone: options.timezone,
+    stageMap: options.stage_map,
+    ownerMap: options.owner_map,
+    pipelineMap: options.pipeline_map,
+    preserveCustomSchema: Boolean(options.preserve_custom_schema || options.create_missing_custom_fields),
+    columnMaps: options.column_maps,
+    confirmAmbiguousMatches: options.confirm_ambiguous_matches,
+    deferUnqualifiedMoneyPrecision: true,
+  };
+
+  // 1. Job-wide cross-chunk PEOPLE invariants (sticky consent, consent conflicts, identity conflicts, duplicate merges)
+  if (personChunks.length >= 2) {
+    const combinedPerson = combineCsvChunks(
+      personChunks.map((c) => ({
+        chunkIndex: Number(c.chunk_index),
+        csvText: c.payload_csv,
+        rowStart: Number(c.row_start),
+      })),
+      { requireMatchingHeaders: true },
+    );
+    const parsedPeople = parseIncumbentCrmExport<MigrationImportSource>(
+      job.source,
+      { peopleCsv: combinedPerson.csvText },
+      parseOpts,
+    );
+    const withdrawnEmailsSet = new Set<string>();
+    const withdrawnExtIdsSet = new Set<string>();
+    const nonWithdrawnEmailsSet = new Set<string>();
+    const extIdsByEmail = new Map<string, Set<string>>();
+
+    interface GuardPersonEntry {
+      chunkIndex: number;
+      globalRowNumber: number;
+      extId: string | null;
+      primaryEmail: string | null;
+      allEmails: string[];
+      identitySourceColumns: Record<string, string>;
+      phones: string[];
+      firstName: string | null;
+      lastName: string | null;
+      title: string | null;
+      ownerId: string | null;
+      consentState: MigrationConsentState | null;
+      customFields: Record<string, unknown>;
+      dedupeKey: string;
+    }
+
+    const entriesByDedupeKey = new Map<string, GuardPersonEntry[]>();
+    const entriesByEmail = new Map<string, GuardPersonEntry[]>();
+
+    for (const p of parsedPeople.people) {
+      const rowNum = typeof p.source_row_number === 'number' ? p.source_row_number : 1;
+      const origin = combinedPerson.rowOrigins[rowNum - 1];
+      const chunkIndex = origin?.chunkIndex ?? 0;
+      const globalRowNumber = origin?.globalRowNumber ?? rowNum;
+      const identities = extractPersonEmailIdentities({
+        primary_email_norm: p.primary_email_norm,
+        emails_json: p.emails_json,
+        custom_fields: p.custom_fields,
+      });
+      const refs = mergeObj(p.external_refs, undefined);
+      const extId =
+        typeof refs[extRefKey] === 'string' && refs[extRefKey].trim() ? refs[extRefKey].trim() : null;
+      for (const em of identities.allEmails) {
+        if (extId) {
+          const s = extIdsByEmail.get(em) ?? new Set<string>();
+          s.add(extId);
+          extIdsByEmail.set(em, s);
+        }
+        if (p.consent_state === 'withdrawn') {
+          withdrawnEmailsSet.add(em);
+        } else if (p.consent_state === 'granted' || p.consent_not_opted_out === true) {
+          nonWithdrawnEmailsSet.add(em);
+        }
+      }
+      if (p.consent_state === 'withdrawn' && extId) {
+        withdrawnExtIdsSet.add(extId);
+      }
+      if (!identities.primaryEmail && !extId) continue;
+
+      const idCols: Record<string, string> = {};
+      if (p.identity_source_columns && typeof p.identity_source_columns === 'object' && !Array.isArray(p.identity_source_columns)) {
+        for (const [k, v] of Object.entries(p.identity_source_columns as Record<string, unknown>)) {
+          if (typeof v === 'string' && v.trim()) idCols[k.toLowerCase()] = v.trim();
+        }
+      }
+      const cf = withExternalRefsInCustomFields(p.custom_fields, p.external_refs);
+      if (identities.secondaryEmails.length > 0) cf.secondary_emails = identities.secondaryEmails;
+      if (typeof p.lifecycle_stage === 'string' && p.lifecycle_stage.trim()) cf.lifecycle_stage = p.lifecycle_stage.trim();
+      if (typeof p.lead_status === 'string' && p.lead_status.trim()) cf.lead_status = p.lead_status.trim();
+      if (typeof p.source_owner_id === 'string' && p.source_owner_id.trim()) cf.source_owner_id = p.source_owner_id.trim();
+      const ownerRef =
+        typeof p.owner_ref === 'string' && p.owner_ref.trim()
+          ? p.owner_ref.trim()
+          : typeof p.source_owner_id === 'string' && p.source_owner_id.trim()
+            ? p.source_owner_id.trim()
+            : null;
+      if (ownerRef) cf.owner_ref = ownerRef;
+
+      const dedupeKey = extId ? `ext:${extId}` : `email:${identities.primaryEmail!}`;
+      const entry: GuardPersonEntry = {
+        chunkIndex,
+        globalRowNumber,
+        extId,
+        primaryEmail: identities.primaryEmail,
+        allEmails: identities.allEmails,
+        identitySourceColumns: idCols,
+        phones: mergeUniqueIds([], asStringList(p.phones_json)),
+        firstName: typeof p.first_name === 'string' && p.first_name.trim() ? p.first_name.trim() : null,
+        lastName: typeof p.last_name === 'string' && p.last_name.trim() ? p.last_name.trim() : null,
+        title: typeof p.title === 'string' && p.title.trim() ? p.title.trim() : null,
+        ownerId: typeof p.owner_id === 'string' && p.owner_id.trim() ? p.owner_id.trim() : null,
+        consentState:
+          p.consent_state === 'withdrawn' || p.consent_state === 'granted' || p.consent_state === 'unknown'
+            ? p.consent_state
+            : null,
+        customFields: cf,
+        dedupeKey,
+      };
+      const kList = entriesByDedupeKey.get(dedupeKey) ?? [];
+      kList.push(entry);
+      entriesByDedupeKey.set(dedupeKey, kList);
+      if (identities.primaryEmail) {
+        const eList = entriesByEmail.get(identities.primaryEmail) ?? [];
+        eList.push(entry);
+        entriesByEmail.set(identities.primaryEmail, eList);
+      }
+    }
+
+    guards.withdrawnEmails = [...withdrawnEmailsSet].sort();
+    guards.withdrawnPersonExtIds = [...withdrawnExtIdsSet].sort();
+    for (const email of guards.withdrawnEmails) {
+      if (nonWithdrawnEmailsSet.has(email)) {
+        const extIds = [...(extIdsByEmail.get(email) ?? [])].sort();
+        const msg = `${job.source}: consent conflict for "${email}" — withdrawal wins fail-closed over conflicting non-withdrawn row (CONSENT_WITHDRAWN_CONFLICT)`;
+        guards.consentConflictEmails[email] = {
+          object: 'person',
+          reason: 'consent_conflict',
+          code: 'CONSENT_WITHDRAWN_CONFLICT',
+          incoming_email: email,
+          message: msg,
+          proposed_resolution: `Honor opt-out withdrawal for "${email}" and remove contradictory non-withdrawn rows before re-importing.`,
+          matched_ids: [],
+          existing_external_ids: extIds,
+          action: 'skipped',
+        };
+      }
+    }
+
+    // Check cross-chunk email identity collisions against existing DB owners in ONE batched query
+    const collidingEmails = [...entriesByEmail.entries()]
+      .filter(([, group]) => {
+        const distinctChunks = new Set(group.map((g) => g.chunkIndex));
+        if (distinctChunks.size < 2) return false;
+        const distinctExt = new Set(group.map((g) => g.extId).filter((v): v is string => Boolean(v)));
+        return distinctExt.size > 1 || (distinctExt.size === 1 && group.some((g) => !g.extId));
+      })
+      .map(([email]) => email);
+
+    const existingOwnerByEmail = new Map<string, { id: string; ext_id: string | null }>();
+    if (collidingEmails.length > 0) {
+      const exRes = await client.query<{ id: string; primary_email_norm: string; ext_id: string | null }>(
+        `SELECT id, primary_email_norm, custom_fields->'external_refs'->>$1 AS ext_id
+         FROM public.crm_people
+         WHERE archived_at IS NULL AND primary_email_norm = ANY($2::text[])`,
+        [extRefKey, collidingEmails],
+      );
+      for (const r of exRes.rows) {
+        if (r.primary_email_norm && !existingOwnerByEmail.has(r.primary_email_norm.toLowerCase())) {
+          existingOwnerByEmail.set(r.primary_email_norm.toLowerCase(), { id: r.id, ext_id: r.ext_id });
+        }
+      }
+    }
+
+    for (const email of collidingEmails) {
+      const group = entriesByEmail.get(email)!;
+      const distinctExtIds = [...new Set(group.map((g) => g.extId).filter((v): v is string => Boolean(v)))].sort();
+      if (distinctExtIds.length > 1) {
+        const existingEmailOwner = existingOwnerByEmail.get(email);
+        const hasOwnerInBatch = Boolean(
+          existingEmailOwner?.ext_id && distinctExtIds.includes(existingEmailOwner.ext_id),
+        );
+        if (!hasOwnerInBatch) {
+          const msg = `${job.source}: identity conflict — multiple distinct external IDs (${distinctExtIds.join(', ')}) share email "${email}" in the same import batch (skipped)`;
+          guards.quarantinedPersonIdentityEmails[email] = {
+            object: 'person',
+            reason: 'identity_conflict',
+            incoming_email: email,
+            incoming_external_id: distinctExtIds.join(', '),
+            source_row_numbers: group.map((g) => g.globalRowNumber).sort((a, b) => a - b),
+            matched_ids: existingEmailOwner ? [existingEmailOwner.id] : [],
+            existing_external_ids: distinctExtIds,
+            message: msg,
+            action: 'skipped',
+          };
+        }
+      } else if (distinctExtIds.length === 1 && !options.confirm_ambiguous_matches) {
+        const unkeyedRows = group.filter((g) => !g.extId);
+        if (unkeyedRows.length > 0) {
+          const msg = `${job.source}: unkeyed contact "${email}" shares email with keyed contact "${distinctExtIds[0]}" in the same batch (skipped)`;
+          guards.quarantinedUnkeyedPersonEmails[email] = {
+            object: 'person',
+            reason: 'existing_has_external_id',
+            incoming_email: email,
+            source_row_number: unkeyedRows[0]!.globalRowNumber,
+            source_row_numbers: unkeyedRows.map((g) => g.globalRowNumber).sort((a, b) => a - b),
+            matched_ids: [],
+            existing_external_ids: distinctExtIds,
+            message: msg,
+            action: 'skipped',
+          };
+        }
+      }
+    }
+
+    // Cross-chunk compatible duplicate persons sharing the same dedupeKey
+    for (const [dedupeKey, group] of entriesByDedupeKey.entries()) {
+      const distinctChunks = [...new Set(group.map((g) => g.chunkIndex))].sort((a, b) => a - b);
+      if (distinctChunks.length < 2) continue;
+      // Skip if quarantined by identity_conflict
+      if (group.some((g) => g.primaryEmail && g.primaryEmail in guards.quarantinedPersonIdentityEmails)) continue;
+      const ordered = [...group].sort((a, b) => a.chunkIndex - b.chunkIndex || a.globalRowNumber - b.globalRowNumber);
+      const mergedEmails = mergeUniqueIds([], ordered.flatMap((g) => g.allEmails)).sort();
+      const primaryEmail = ordered.find((g) => g.primaryEmail)?.primaryEmail ?? mergedEmails[0] ?? null;
+      const mergedIdCols: Record<string, string> = {};
+      for (const g of ordered) {
+        for (const [k, v] of Object.entries(g.identitySourceColumns)) {
+          if (!(k in mergedIdCols)) mergedIdCols[k] = v;
+        }
+      }
+      const mergedPhones = mergeUniqueIds([], ordered.flatMap((g) => g.phones)).sort();
+      let mergedConsent: MigrationConsentState | null = null;
+      for (const g of ordered) {
+        if (g.consentState === 'withdrawn') mergedConsent = 'withdrawn';
+        else if (mergedConsent !== 'withdrawn' && g.consentState) mergedConsent = g.consentState;
+      }
+      const mergedCf: Record<string, unknown> = {};
+      const mergedExtRefs: Record<string, unknown> = {};
+      for (const g of ordered) {
+        for (const [k, v] of Object.entries(g.customFields)) {
+          if (k === 'external_refs' && v && typeof v === 'object' && !Array.isArray(v)) {
+            Object.assign(mergedExtRefs, v as Record<string, unknown>);
+          } else if (v !== undefined) {
+            mergedCf[k] = v;
+          }
+        }
+      }
+      if (Object.keys(mergedExtRefs).length > 0) mergedCf.external_refs = mergedExtRefs;
+      const secEmails = mergedEmails.filter((e) => e !== primaryEmail);
+      if (secEmails.length > 0) mergedCf.secondary_emails = secEmails;
+
+      const guard: CrossChunkCompatiblePersonGuard = {
+        ownerChunkIndex: distinctChunks[0]!,
+        first_name: ordered.find((g) => g.firstName)?.firstName ?? null,
+        last_name: ordered.find((g) => g.lastName)?.lastName ?? null,
+        primary_email_norm: primaryEmail,
+        emails_json: mergedEmails,
+        identity_source_columns: mergedIdCols,
+        phones_json: mergedPhones,
+        title: ordered.find((g) => g.title)?.title ?? null,
+        owner_id: ordered.find((g) => g.ownerId)?.ownerId ?? null,
+        consent_state: mergedConsent,
+        custom_fields: mergedCf,
+      };
+      guards.crossChunkPersonKeys[dedupeKey] = guard;
+    }
+  }
+
+  // 2. Job-wide cross-chunk DEAL invariants (DUPLICATE_DEAL_CONFLICT & compatible cross-chunk merges)
+  if (dealChunks.length >= 2) {
+    const combinedDeal = combineCsvChunks(
+      dealChunks.map((c) => ({
+        chunkIndex: Number(c.chunk_index),
+        csvText: c.payload_csv,
+        rowStart: Number(c.row_start),
+      })),
+      { requireMatchingHeaders: true },
+    );
+    const parsedDeals = parseIncumbentCrmExport<MigrationImportSource>(
+      job.source,
+      { dealsCsv: combinedDeal.csvText },
+      parseOpts,
+    );
+
+    const keyedGroups = new Map<string, Array<{ prepared: PreparedDeal; chunkIndex: number }>>();
+    for (let rowIdx = 0; rowIdx < parsedDeals.deals.length; rowIdx += 1) {
+      const d = parsedDeals.deals[rowIdx]!;
+      const refs = mergeObj(d.external_refs, undefined);
+      const extId =
+        typeof refs[extRefKey] === 'string' && refs[extRefKey].trim() ? refs[extRefKey].trim() : null;
+      if (!extId) continue;
+      const rawCurrencyStr = typeof d.currency === 'string' ? d.currency.trim().toUpperCase() : '';
+      if (rawCurrencyStr && !isValidIsoCurrency(rawCurrencyStr)) continue;
+
+      const rowNum = typeof d.source_row_number === 'number' ? d.source_row_number : rowIdx + 1;
+      const origin = combinedDeal.rowOrigins[rowNum - 1];
+      const chunkIndex = origin?.chunkIndex ?? 0;
+
+      const present = mergePresentFields(d.present_fields, undefined);
+      const amountDeferred =
+        d.amount_deferred_error && typeof d.amount_deferred_error === 'object'
+          ? (d.amount_deferred_error as DeferredMoneyError)
+          : null;
+      const hasPipeline = present.has('pipeline_slug');
+      const hasStage = present.has('stage_slug') || (d.stage_slug !== undefined && d.stage_slug !== null);
+      const hasAmount =
+        present.has('amount_cents') ||
+        (d.amount_cents !== undefined && d.amount_cents !== null) ||
+        amountDeferred !== null;
+      const hasCurrency = present.has('currency') || (rawCurrencyStr !== '' && isValidIsoCurrency(rawCurrencyStr));
+      const hasProbability = present.has('probability_bps') || (d.probability_bps !== undefined && d.probability_bps !== null);
+      const hasCloseDate = present.has('close_date') || Boolean(d.close_date);
+      const rawStatus = d.status === 'won' || d.status === 'lost' ? d.status : d.status === 'open' ? 'open' : null;
+      const title = String(d.title ?? 'Untitled Deal').trim() || 'Untitled Deal';
+      const customFields = withExternalRefsInCustomFields(d.custom_fields, d.external_refs);
+      if (typeof d.deal_type === 'string' && d.deal_type.trim()) customFields.deal_type = d.deal_type.trim();
+      if (typeof d.description === 'string' && d.description.trim()) customFields.description = d.description.trim();
+      if (typeof d.source_owner_id === 'string' && d.source_owner_id.trim()) {
+        customFields.source_owner_id = d.source_owner_id.trim();
+      }
+
+      const prepared: PreparedDeal = {
+        source_row_index: rowIdx,
+        source_row_number: rowNum,
+        title,
+        pipeline_slug: typeof d.pipeline_slug === 'string' && d.pipeline_slug.trim() ? d.pipeline_slug.trim() : null,
+        stage_slug: hasStage && typeof d.stage_slug === 'string' ? d.stage_slug : null,
+        status: hasStage ? (rawStatus ?? 'open') : null,
+        source_stage: typeof d.source_stage === 'string' ? d.source_stage : undefined,
+        stage_warning_deferred: Boolean(d.stage_warning_deferred),
+        amount_cents: d.amount_cents !== undefined && d.amount_cents !== null ? Number(d.amount_cents) : null,
+        currency: hasCurrency && typeof d.currency === 'string' ? d.currency.trim().toUpperCase() : null,
+        currency_explicit: typeof d.currency_explicit === 'boolean' ? d.currency_explicit : hasCurrency,
+        raw_amount_text: typeof d.raw_amount_text === 'string' ? d.raw_amount_text : null,
+        amount_is_minor_units: Boolean(d.amount_is_minor_units),
+        amount_deferred_error: amountDeferred,
+        probability_bps: hasProbability ? Number(d.probability_bps) : null,
+        close_date: hasCloseDate && d.close_date ? String(d.close_date) : null,
+        company_id: null,
+        dry_company_key: null,
+        secondaryCompanyIds: [],
+        person_id: null,
+        secondaryPersonIds: [],
+        owner_id: typeof d.owner_id === 'string' && d.owner_id.trim() ? d.owner_id.trim() : null,
+        ext_id: extId,
+        has_pipeline: hasPipeline,
+        has_stage: hasStage,
+        has_amount: hasAmount,
+        has_currency: hasCurrency,
+        has_probability: hasProbability,
+        has_close_date: hasCloseDate,
+        custom_fields: customFields,
+      };
+      const list = keyedGroups.get(extId) ?? [];
+      list.push({ prepared, chunkIndex });
+      keyedGroups.set(extId, list);
+    }
+
+    for (const [extId, entries] of keyedGroups.entries()) {
+      const distinctChunks = [...new Set(entries.map((e) => e.chunkIndex))].sort((a, b) => a - b);
+      if (distinctChunks.length < 2) continue;
+      const evaluated = evaluateKeyedDealGroup(
+        extId,
+        entries.map((e) => e.prepared),
+        {
+          source: job.source,
+          numberFormat: options.number_format,
+          resolveGlobalRowNumber: (n) => combinedDeal.rowOrigins[n - 1]?.globalRowNumber ?? n,
+        },
+      );
+      if (evaluated.kind === 'conflict') {
+        guards.quarantinedDealExtIds[extId] = evaluated.conflict;
+      } else {
+        const compatGuard: CrossChunkCompatibleDealGuard = {
+          ownerChunkIndex: distinctChunks[0]!,
+          ...evaluated.compatibleGuard,
+        };
+        guards.crossChunkCompatibleDeals[extId] = compatGuard;
+      }
+    }
+  }
+
+  return guards;
+}
+
 function stripInternalReconciliationFields(raw: Record<string, unknown>): MigrationV2ReconciliationReport {
   const {
     inline_list_entries_created: _ignoredInline,
     pre_commit_plan: _ignoredPreCommit,
+    job_wide_guards: _ignoredGuards,
+    committed_item_meta: _ignoredItemMeta,
     ...rest
   } = raw;
   return rest as unknown as MigrationV2ReconciliationReport;
@@ -2829,7 +3519,7 @@ export function formatMigrationReconciliationCsv(report: MigrationV2Reconciliati
     if (conflict.action !== 'skipped' || conflict.reason === 'consent_conflict') continue;
     const rawObj = conflict.object as string;
     const entityType =
-      rawObj === 'company' || rawObj === 'person' || rawObj === 'deal' || rawObj === 'task'
+      rawObj === 'company' || rawObj === 'person' || rawObj === 'deal' || rawObj === 'task' || rawObj === 'list_entry'
         ? rawObj
         : 'activity';
     const rowNums =
@@ -3233,9 +3923,12 @@ export async function planMigrationJob(
     const fileHashes = buildFileHashesSummary(chunks);
     const planFileHashes = buildFileHashesSummary(chunksToPlan);
 
+    const existingJobWideGuards =
+      alreadyCommittedChunks.length > 0 ? extractStoredJobWideGuards(job.reconciliation_json) : null;
     const exec = await runMigrationPipelineTx(pool, client, ctx, job, chunksToPlan, options, {
       dryRun: true,
       quotaCache,
+      jobWideGuards: existingJobWideGuards,
     });
 
     const wouldCreate = emptyNumberByEntity();
@@ -3372,7 +4065,9 @@ export async function planMigrationJob(
       lists_to_create: exec.listsCreated,
       list_entries_to_create: exec.listEntriesCreated,
       dedupe_conflicts: exec.dedupeConflicts,
-      has_blocking_conflicts: exec.dedupeConflicts.length > 0,
+      has_blocking_conflicts:
+        exec.dedupeConflicts.length > 0 ||
+        exec.conflicts.some((c) => c.reason === 'repeated_list_membership_unsupported'),
       unmapped_owners: exec.unmappedOwners,
       unmapped_stages: unmappedStages,
       stage_distribution: exec.stageDistribution,
@@ -3468,12 +4163,30 @@ export async function commitMigrationJob(
     const beforeTotals = parseOrgTotals(job.before_totals_json);
     const alreadyCommittedChunks = chunks.filter((c) => c.status === 'committed');
 
+    const chunkLimit =
+      opts.chunkLimit !== undefined && Number.isInteger(opts.chunkLimit) && opts.chunkLimit >= 1
+        ? opts.chunkLimit
+        : pendingChunks.length;
+    const selectedChunks = pendingChunks.slice(0, chunkLimit);
+    const remainingChunks = Math.max(0, pendingChunks.length - selectedChunks.length);
+
+    // Evaluate job-wide cross-chunk invariants BEFORE any partial chunk_limit commit writes
+    // (or reload persisted job_wide_guards when resuming after prior partial chunk commits).
+    const storedJobWideGuards =
+      alreadyCommittedChunks.length > 0 ? extractStoredJobWideGuards(job.reconciliation_json) : null;
+    const activeJobWideGuards =
+      storedJobWideGuards ??
+      (remainingChunks > 0 || alreadyCommittedChunks.length > 0
+        ? await computeJobWideGuardsTx(client, job, chunks, options)
+        : null);
+
     if (opts.expectedPlanSha256) {
       const planChunks = alreadyCommittedChunks.length > 0 ? pendingChunks : chunks;
       const planFileHashes = buildFileHashesSummary(planChunks);
       const dryExec = await runMigrationPipelineTx(pool, client, ctx, job, planChunks, options, {
         dryRun: true,
         quotaCache,
+        jobWideGuards: alreadyCommittedChunks.length > 0 ? activeJobWideGuards : null,
       });
       const dryCreate = emptyNumberByEntity();
       dryCreate.company = dryExec.companiesCreated;
@@ -3510,18 +4223,13 @@ export async function commitMigrationJob(
       }
     }
 
-    const chunkLimit =
-      opts.chunkLimit !== undefined && Number.isInteger(opts.chunkLimit) && opts.chunkLimit >= 1
-        ? opts.chunkLimit
-        : pendingChunks.length;
-    const selectedChunks = pendingChunks.slice(0, chunkLimit);
-    const remainingChunks = Math.max(0, pendingChunks.length - selectedChunks.length);
-
-    // For dedupe_strategy='fail', preflight across selected chunks BEFORE issuing ANY business-record writes!
-    if (options.dedupe_strategy === 'fail' && selectedChunks.length > 0) {
-      const preflight = await runMigrationPipelineTx(pool, client, ctx, job, selectedChunks, options, {
+    // For dedupe_strategy='fail', preflight across ALL remaining pending chunks (not just
+    // chunk_limit subset!) BEFORE issuing ANY business-record writes!
+    if (options.dedupe_strategy === 'fail' && pendingChunks.length > 0) {
+      const preflight = await runMigrationPipelineTx(pool, client, ctx, job, pendingChunks, options, {
         dryRun: true,
         quotaCache,
+        jobWideGuards: alreadyCommittedChunks.length > 0 ? activeJobWideGuards : null,
       });
       if (preflight.dedupeConflicts.length > 0) {
         throw new CrmDomainError(
@@ -3540,6 +4248,7 @@ export async function commitMigrationJob(
     const exec = await runMigrationPipelineTx(pool, client, ctx, job, selectedChunks, options, {
       dryRun: false,
       quotaCache,
+      jobWideGuards: activeJobWideGuards,
     });
 
     if (options.dedupe_strategy === 'fail' && exec.dedupeConflicts.length > 0) {
@@ -3680,7 +4389,10 @@ export async function commitMigrationJob(
       ...(priorRec?.orphaned_associations ?? []),
       ...exec.orphanedAssociations,
     ];
-    const mergedConflicts = [...(priorRec?.conflicts ?? []), ...exec.conflicts];
+    const mergedConflicts = dedupeMigrationConflicts([
+      ...(priorRec?.conflicts ?? []),
+      ...exec.conflicts,
+    ]);
     const mergedWarnings = [...new Set([...(priorRec?.warnings ?? []), ...exec.warnings])];
     const mergedUnmappedOwners = [
       ...new Set([...(priorRec?.unmapped_owners ?? []), ...exec.unmappedOwners]),
@@ -3692,13 +4404,49 @@ export async function commitMigrationJob(
       ...(priorRec?.custom_fields_registered ?? []),
       ...exec.customFieldsRegistered,
     ];
-    const mergedStageDistribution = [
-      ...(priorRec?.stage_distribution ?? []),
-      ...exec.stageDistribution,
-    ];
+    const mergedStageDistribution = mergeStageDistributions(
+      priorRec?.stage_distribution ?? [],
+      exec.stageDistribution,
+    );
     const mergedContentFidelity = mergeContentFidelity(priorRec?.content_fidelity, exec.contentFidelity);
     const cumulativeInlineListEntries =
       (priorRec?.inline_list_entries_created ?? 0) + exec.inlineListEntriesCreated;
+    const mergedCommittedItemMeta: Record<string, CommittedItemMetaEntry> = {
+      ...extractCommittedItemMeta(job.reconciliation_json),
+    };
+    for (const ji of exec.jobItems) {
+      const hasMeta =
+        ji.matchReason !== undefined ||
+        (ji.changedFields && ji.changedFields.length > 0) ||
+        (ji.warnings && ji.warnings.length > 0) ||
+        ji.consentEffect !== undefined ||
+        (ji.identitySourceColumns && Object.keys(ji.identitySourceColumns).length > 0) ||
+        ji.sourceColumn !== undefined ||
+        ji.originalBodyLength !== undefined ||
+        ji.storedBodyLength !== undefined ||
+        ji.contentPreserved !== undefined;
+      if (!hasMeta) continue;
+      const metaKey = buildCommittedItemMetaKey({
+        entity_type: ji.entityType,
+        chunk_index: ji.chunkIndex ?? null,
+        source_row_number: ji.sourceRowNumber,
+        action: ji.action,
+        source_external_id: ji.sourceExternalId,
+      });
+      mergedCommittedItemMeta[metaKey] = {
+        ...(ji.matchReason !== undefined ? { match_reason: ji.matchReason } : {}),
+        ...(ji.changedFields && ji.changedFields.length > 0 ? { changed_fields: ji.changedFields } : {}),
+        ...(ji.warnings && ji.warnings.length > 0 ? { warnings: ji.warnings } : {}),
+        ...(ji.consentEffect !== undefined ? { consent_effect: ji.consentEffect } : {}),
+        ...(ji.identitySourceColumns && Object.keys(ji.identitySourceColumns).length > 0
+          ? { identity_source_columns: ji.identitySourceColumns }
+          : {}),
+        ...(ji.sourceColumn !== undefined ? { source_column: ji.sourceColumn } : {}),
+        ...(ji.originalBodyLength !== undefined ? { original_body_length: ji.originalBodyLength } : {}),
+        ...(ji.storedBodyLength !== undefined ? { stored_body_length: ji.storedBodyLength } : {}),
+        ...(ji.contentPreserved !== undefined ? { content_preserved: ji.contentPreserved } : {}),
+      };
+    }
 
     const afterTotals = await snapshotOrgTotalsTx(client);
     const nextStatus: MigrationV2JobStatus = remainingChunks > 0 ? 'partial' : 'completed';
@@ -3752,6 +4500,7 @@ export async function commitMigrationJob(
         const remExec = await runMigrationPipelineTx(pool, client, ctx, job, remainingPendingChunks, options, {
           dryRun: true,
           quotaCache,
+          jobWideGuards: activeJobWideGuards,
         });
         const remCreate = emptyNumberByEntity();
         remCreate.company = remExec.companiesCreated;
@@ -3804,6 +4553,10 @@ export async function commitMigrationJob(
       ...reconciliation,
       inline_list_entries_created: cumulativeInlineListEntries,
       ...(remainingPreCommitPlan ? { pre_commit_plan: remainingPreCommitPlan } : {}),
+      ...(activeJobWideGuards && remainingChunks > 0 ? { job_wide_guards: activeJobWideGuards } : {}),
+      ...(Object.keys(mergedCommittedItemMeta).length > 0
+        ? { committed_item_meta: mergedCommittedItemMeta }
+        : {}),
     };
     const storedFileHashes = {
       ...fileHashes,
@@ -3935,17 +4688,22 @@ export async function getMigrationReconciliation(
          ORDER BY entity_type ASC, chunk_index ASC NULLS LAST, source_row_number ASC NULLS LAST, created_at ASC`,
         [jobId],
       );
-      committedItems = itemsRes.rows.map((r) => ({
-        entity_type: r.entity_type,
-        chunk_index: r.chunk_index !== null ? Number(r.chunk_index) : null,
-        source_row_number: r.source_row_number !== null ? Number(r.source_row_number) : null,
-        action: r.action,
-        reason_code: r.reason_code,
-        source_external_id: r.source_external_id,
-        record_id: r.record_id,
-        error_message: r.error_message,
-        commit_status: 'committed' as const,
-      }));
+      const committedMetaMap = extractCommittedItemMeta(job.reconciliation_json);
+      committedItems = itemsRes.rows.map((r) => {
+        const base: MigrationV2ReconciliationItemRow = {
+          entity_type: r.entity_type,
+          chunk_index: r.chunk_index !== null ? Number(r.chunk_index) : null,
+          source_row_number: r.source_row_number !== null ? Number(r.source_row_number) : null,
+          action: r.action,
+          reason_code: r.reason_code,
+          source_external_id: r.source_external_id,
+          record_id: r.record_id,
+          error_message: r.error_message,
+          commit_status: 'committed' as const,
+        };
+        const meta = committedMetaMap[buildCommittedItemMetaKey(base)];
+        return meta ? { ...base, ...meta } : base;
+      });
     }
 
     if (

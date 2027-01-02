@@ -74,21 +74,22 @@ describe('Wave 15A Migration v2 contracts: timestamps, byte-aware chunking, and 
     assert.equal(junkTime.ok, false);
     assert.equal(junkTime.code, 'INVALID_DATE');
 
-    // parseIncumbentActivitiesCsv recognizes hs_task_id, preserves time-of-day + description, separates occurred_at vs due_at, and warns on unmapped columns
+    // parseIncumbentActivitiesCsv recognizes hs_task_id, preserves time-of-day + description, maps HubSpot task hs_timestamp -> due_at and hs_createdate -> occurred_at, and warns on unmapped columns
     const csv = [
-      'hs_task_id,hs_engagement_type,hs_task_subject,hs_task_body,hs_timestamp,contact_email,custom_legacy_flag',
-      'hs_t_1,TASK,Follow up proposal,Send revised pricing table,06/16/2026 15:45,ada@acme.example,vip_tier',
-      'hs_t_2,TASK,Follow up proposal,Confirm legal signoff,06/17/2026 10:30,ada@acme.example,vip_tier',
+      'hs_task_id,hs_engagement_type,hs_task_subject,hs_task_body,hs_timestamp,hs_createdate,contact_email,custom_legacy_flag',
+      'hs_t_1,TASK,Follow up proposal,Send revised pricing table,06/16/2026 15:45,06/15/2026 09:00,ada@acme.example,vip_tier',
+      'hs_t_2,TASK,Follow up proposal,Confirm legal signoff,06/17/2026 10:30,,ada@acme.example,vip_tier',
     ].join('\n');
     const parsed = parseIncumbentActivitiesCsv('hubspot', csv);
     assert.equal(parsed.activities.length, 2);
     assert.equal(parsed.activities[0]?.source_external_id, 'hs_t_1');
     assert.equal(parsed.activities[0]?.kind, 'task');
     assert.equal(parsed.activities[0]?.body_text, 'Send revised pricing table');
-    assert.equal(parsed.activities[0]?.occurred_at, '2026-06-16T15:45:00.000Z');
-    assert.equal(parsed.activities[0]?.due_at, null);
+    assert.equal(parsed.activities[0]?.due_at, '2026-06-16T15:45:00.000Z');
+    assert.equal(parsed.activities[0]?.occurred_at, '2026-06-15T09:00:00.000Z');
     assert.equal(parsed.activities[1]?.source_external_id, 'hs_t_2');
-    assert.equal(parsed.activities[1]?.occurred_at, '2026-06-17T10:30:00.000Z');
+    assert.equal(parsed.activities[1]?.due_at, '2026-06-17T10:30:00.000Z');
+    assert.equal(parsed.activities[1]?.occurred_at, null);
     assert.ok(parsed.warnings.some((w) => /UTC/i.test(w)), `Expected UTC warning: ${JSON.stringify(parsed.warnings)}`);
     assert.ok(
       parsed.warnings.some((w) => w.includes('custom_legacy_flag')),

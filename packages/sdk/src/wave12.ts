@@ -138,6 +138,7 @@ export interface MigrationV2JobOptions {
   default_pipeline_slug?: string;
   number_format?: 'auto' | 'us' | 'eu';
   date_format?: 'auto' | 'iso' | 'mdy' | 'dmy';
+  timezone?: string;
   confirm_ambiguous_matches?: boolean;
   create_missing_custom_fields?: boolean;
   preserve_custom_schema?: boolean;
@@ -146,6 +147,9 @@ export interface MigrationV2JobOptions {
   pipeline_map?: Record<string, string>;
   stage_map?: Record<string, string>;
   column_maps?: Partial<Record<MigrationV2ChunkEntityType, Record<string, string>>>;
+  target_list_name?: string;
+  list_name?: string;
+  list_filename?: string;
   manifest?: Partial<Record<MigrationV2ChunkEntityType, MigrationV2EntityManifestEntry>>;
 }
 
@@ -169,6 +173,7 @@ export interface PlanMigrationJobRequest {
   default_pipeline_slug?: string;
   number_format?: 'auto' | 'us' | 'eu';
   date_format?: 'auto' | 'iso' | 'mdy' | 'dmy';
+  timezone?: string;
   confirm_ambiguous_matches?: boolean;
   preserve_custom_schema?: boolean;
   create_missing_custom_fields?: boolean;
@@ -177,6 +182,9 @@ export interface PlanMigrationJobRequest {
   pipeline_map?: Record<string, string>;
   stage_map?: Record<string, string>;
   column_maps?: Partial<Record<MigrationV2ChunkEntityType, Record<string, string>>>;
+  target_list_name?: string;
+  list_name?: string;
+  list_filename?: string;
   manifest?: Partial<Record<MigrationV2ChunkEntityType, MigrationV2EntityManifestEntry>>;
 }
 
@@ -210,13 +218,48 @@ export interface MigrationEntityCounts {
 }
 
 export interface MigrationDedupeConflict {
-  entity_type: 'company' | 'person' | 'deal';
+  entity_type: 'company' | 'person' | 'deal' | 'activity' | 'task' | 'list_entry';
   source_row_number: number | null;
   source_external_id: string | null;
   matched_record_id: string;
   match_key: string;
   reason: 'duplicate_record';
   message: string;
+}
+
+export interface MigrationContentFidelitySummary {
+  total_rows_with_body: number;
+  preserved_rows: number;
+  unchanged_rows?: number;
+  normalized_rows?: number;
+  truncated_rows?: number;
+  rejected_over_limit_rows: number;
+  original_body_length: number;
+  stored_body_length: number;
+  max_original_body_length: number;
+  max_stored_body_length: number;
+  content_preserved: boolean;
+}
+
+export interface MigrationV2ReconciliationItemRow {
+  entity_type: MigrationV2ItemEntityType;
+  chunk_index: number | null;
+  source_row_number: number | null;
+  action: MigrationV2ItemAction;
+  reason_code: string | null;
+  source_external_id: string | null;
+  record_id: string | null;
+  error_message: string | null;
+  commit_status?: 'pending' | 'committed';
+  match_reason?: string | null;
+  changed_fields?: string[];
+  warnings?: string[];
+  consent_effect?: string | null;
+  identity_source_columns?: Record<string, string>;
+  source_column?: string | null;
+  original_body_length?: number | null;
+  stored_body_length?: number | null;
+  content_preserved?: boolean | null;
 }
 
 export interface MigrationOrphanedAssociation {
@@ -244,9 +287,11 @@ export interface MigrationJobPlan {
   status: MigrationV2JobStatus;
   plan_sha256: string;
   staged_chunks: number;
+  dedupe_strategy?: 'skip' | 'update' | 'fail';
   would_create: Record<MigrationV2ItemEntityType, number>;
   would_update: Record<MigrationV2ItemEntityType, number>;
   estimated_counts: Record<MigrationV2ItemEntityType, MigrationEntityCounts>;
+  totals_by_entity?: Record<MigrationV2ItemEntityType, MigrationEntityReconciliationRow>;
   lists_to_create: number;
   list_entries_to_create: number;
   dedupe_conflicts: MigrationDedupeConflict[];
@@ -270,6 +315,7 @@ export interface MigrationJobPlan {
   total_deal_amount_by_currency: Record<string, number>;
   won_revenue_by_quarter: Record<string, Record<string, number>>;
   ambiguous_matches: number;
+  content_fidelity?: MigrationContentFidelitySummary;
   warnings: string[];
 }
 
@@ -336,6 +382,9 @@ export interface MigrationReconciliationReport {
   remaining_chunks?: number;
   balanced: boolean;
   clean: boolean;
+  plan_sha256?: string | null;
+  content_fidelity?: MigrationContentFidelitySummary;
+  items?: MigrationV2ReconciliationItemRow[];
   skipped_conflicts?: MigrationRollbackConflict[];
   warnings: string[];
 }

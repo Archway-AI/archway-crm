@@ -1024,6 +1024,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
             additionalProperties: intMap,
           },
           ambiguous_matches: { type: 'integer', minimum: 0 },
+          content_fidelity: ref('MigrationV2ContentFidelitySummary'),
           warnings: { type: 'array', items: { type: 'string' } },
         },
         required: [

@@ -455,12 +455,12 @@ describe(
         assert.equal(tasks[0].description, 'Confirm security questionnaire signoff');
         assert.equal(tasks[1].description, 'Send redlined MSA section 4');
         for (const tk of tasks) {
-          assert.equal(tk.due_at, null, 'due_at MUST remain NULL when CSV had only hs_timestamp');
           assert.equal(
-            new Date(tk.occurred_at).toISOString(),
+            new Date(tk.due_at).toISOString(),
             '2026-06-16T15:45:00.000Z',
-            'occurred_at MUST preserve exact 15:45:00.000Z time-of-day (not truncated to midnight)',
+            'HubSpot task hs_timestamp MUST map to due_at preserving exact 15:45:00.000Z time-of-day (not truncated to midnight)',
           );
+          assert.equal(tk.occurred_at, null, 'occurred_at MUST remain NULL when CSV omitted hs_createdate');
         }
 
         const links = (
@@ -576,8 +576,8 @@ describe(
         ).rows;
         assert.equal(unkeyedRow.length, 1);
         assert.equal(unkeyedRow[0].description, 'Review adoption scorecard');
-        assert.equal(unkeyedRow[0].due_at, null);
-        assert.equal(new Date(unkeyedRow[0].occurred_at).toISOString(), '2026-06-17T10:30:00.000Z');
+        assert.equal(new Date(unkeyedRow[0].due_at).toISOString(), '2026-06-17T10:30:00.000Z');
+        assert.equal(unkeyedRow[0].occurred_at, null);
       });
 
       // Roll back job1 and confirm tasks, secondary links, AND source_identities are all cleaned up!

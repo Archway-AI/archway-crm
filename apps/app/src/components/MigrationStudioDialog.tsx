@@ -16,6 +16,8 @@ import {
 import {
   DEFAULT_MIGRATION_V2_CHUNK_MAX_BYTES,
   DEFAULT_MIGRATION_V2_CHUNK_MAX_ROWS,
+  formatCanonicalMoney,
+  isValidIsoCurrency,
   splitCsvIntoChunks,
   type MigrationDateFormat,
   type MigrationNumberFormat,
@@ -222,14 +224,14 @@ interface UploadProgressState {
 export function formatCurrencyCentsMap(totals: Record<string, number> | undefined): string[] {
   if (!totals) return [];
   return Object.entries(totals)
-    .filter(([, cents]) => typeof cents === 'number' && Number.isFinite(cents))
+    .filter(([, minorUnits]) => typeof minorUnits === 'number' && Number.isFinite(minorUnits))
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([currency, cents]) => {
-      const major = (cents / 100).toLocaleString('en-US', {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2,
-      });
-      return `${currency} ${major}`;
+    .map(([currency, minorUnits]) => {
+      const code = currency.trim().toUpperCase();
+      if (isValidIsoCurrency(code)) {
+        return formatCanonicalMoney(minorUnits, code, { symbol: false, includeCode: true });
+      }
+      return `${code} ${formatCanonicalMoney(minorUnits, undefined, { symbol: false, includeCode: false })}`;
     });
 }
 
@@ -287,8 +289,16 @@ export function MigrationDryRunSummary({ plan }: { plan: StudioPlanPayload }) {
         <div className="crm-subtle-banner" role="alert" style={{ borderColor: 'var(--crm-danger, #b91c1c)' }}>
           <TriangleAlert size={16} aria-hidden />
           <span>
-            <strong>Commit blocked by duplicate conflicts.</strong> Dedupe strategy is set to <code>fail</code> and{' '}
-            {dedupeConflicts.length || plan.conflicts.length} conflicting row(s) matched existing records. Resolve duplicates or switch dedupe strategy to <code>update</code> or <code>skip</code>.
+            {dedupeConflicts.length > 0 ? (
+              <>
+                <strong>Commit blocked by duplicate conflicts.</strong> Dedupe strategy is set to <code>fail</code> and{' '}
+                {dedupeConflicts.length} conflicting row(s) matched existing records. Resolve duplicates or switch dedupe strategy to <code>update</code> or <code>skip</code>.
+              </>
+            ) : (
+              <>
+                <strong>Commit blocked by import conflicts.</strong> {plan.conflicts.length} blocking conflict(s) (such as repeated list memberships targeting the same record) must be resolved before committing.
+              </>
+            )}
           </span>
         </div>
       )}
@@ -733,6 +743,9 @@ export function MigrationStudioDialog({
   const [source, setSource] = useState<MigrationV2Source>('hubspot');
   const [numberFormat, setNumberFormat] = useState<MigrationNumberFormat>('auto');
   const [dateFormat, setDateFormat] = useState<MigrationDateFormat>('auto');
+  const [timezone, setTimezone] = useState('');
+  const [targetListName, setTargetListName] = useState('');
+  const [listFilename, setListFilename] = useState('');
   const [dedupeStrategy, setDedupeStrategy] = useState<MigrationV2DedupeStrategy>('update');
   const [preserveCustomSchema, setPreserveCustomSchema] = useState(true);
   const [confirmAmbiguousMatches, setConfirmAmbiguousMatches] = useState(false);
@@ -802,8 +815,10 @@ export function MigrationStudioDialog({
   const handleFilePick = (
     file: File | null | undefined,
     setter: (val: string) => void,
+    onFilename?: (name: string) => void,
   ) => {
     if (!file) return;
+    if (onFilename && file.name) onFilename(file.name);
     void file.text().then((text) => setter(text));
   };
 
@@ -892,23 +907,31 @@ export function MigrationStudioDialog({
       }));
       const totalChunks = stagedBatches.reduce((sum, b) => sum + b.chunks.length, 0);
 
+      const trimmedTimezone = timezone.trim();
+      const trimmedTargetListName = targetListName.trim();
+      const trimmedListFilename = listFilename.trim();
+      const createOptions: Record<string, unknown> = {
+        number_format: numberFormat,
+        date_format: dateFormat,
+        dedupe_strategy: dedupeStrategy,
+        confirm_ambiguous_matches: confirmAmbiguousMatches,
+        preserve_custom_schema: preserveCustomSchema,
+        create_missing_custom_fields: preserveCustomSchema,
+        owner_map: mappingRowsToRecord(ownerMapRows),
+        pipeline_map: mappingRowsToRecord(pipelineMapRows),
+        stage_map: mappingRowsToRecord(stageMapRows),
+        ...(trimmedTimezone ? { timezone: trimmedTimezone } : {}),
+        ...(trimmedTargetListName ? { target_list_name: trimmedTargetListName } : {}),
+        ...(trimmedListFilename ? { list_filename: trimmedListFilename } : {}),
+      };
+
       setProgress({ phase: 'Creating migration job…', uploadedChunks: 0, totalChunks, currentEntity: '' });
       const createRes = await fetch('/api/crm/migrations/jobs', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           source,
-          options: {
-            number_format: numberFormat,
-            date_format: dateFormat,
-            dedupe_strategy: dedupeStrategy,
-            confirm_ambiguous_matches: confirmAmbiguousMatches,
-            preserve_custom_schema: preserveCustomSchema,
-            create_missing_custom_fields: preserveCustomSchema,
-            owner_map: mappingRowsToRecord(ownerMapRows),
-            pipeline_map: mappingRowsToRecord(pipelineMapRows),
-            stage_map: mappingRowsToRecord(stageMapRows),
-          },
+          options: createOptions,
         }),
       });
       const createJson = (await createRes.json().catch(() => null)) as {
@@ -971,10 +994,16 @@ export function MigrationStudioDialog({
       }
 
       setProgress({ phase: 'Running dry-run plan & orphan analysis…', uploadedChunks, totalChunks, currentEntity: '' });
+      const planBody: Record<string, unknown> = {
+        dedupe_strategy: dedupeStrategy,
+        ...(trimmedTimezone ? { timezone: trimmedTimezone } : {}),
+        ...(trimmedTargetListName ? { target_list_name: trimmedTargetListName } : {}),
+        ...(trimmedListFilename ? { list_filename: trimmedListFilename } : {}),
+      };
       const planRes = await fetch(`/api/crm/migrations/jobs/${encodeURIComponent(createdJobId)}/plan`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ dedupe_strategy: dedupeStrategy }),
+        body: JSON.stringify(planBody),
       });
       const planJson = (await planRes.json().catch(() => null)) as {
         ok?: boolean;
@@ -1321,6 +1350,30 @@ export function MigrationStudioDialog({
                   onValueChange={(v) => setDateFormat(v as MigrationDateFormat)}
                 />
               </div>
+              <div className="crm-form-field">
+                <label htmlFor="studio-timezone" className="crm-form-label">Timezone (IANA)</label>
+                <input
+                  id="studio-timezone"
+                  type="text"
+                  className="crm-input"
+                  aria-label="Timezone (IANA)"
+                  placeholder="e.g. America/New_York or UTC"
+                  value={timezone}
+                  onChange={(e) => setTimezone(e.target.value)}
+                />
+              </div>
+              <div className="crm-form-field">
+                <label htmlFor="studio-target-list-name" className="crm-form-label">Target list name</label>
+                <input
+                  id="studio-target-list-name"
+                  type="text"
+                  className="crm-input"
+                  aria-label="Target list name"
+                  placeholder="e.g. Enterprise Pipeline (Attio / standalone list)"
+                  value={targetListName}
+                  onChange={(e) => setTargetListName(e.target.value)}
+                />
+              </div>
             </div>
 
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1.25rem' }}>
@@ -1360,7 +1413,13 @@ export function MigrationStudioDialog({
                         type="file"
                         accept=".csv,text/csv"
                         style={{ display: 'none' }}
-                        onChange={(e) => handleFilePick(e.target.files?.[0], slot.setter)}
+                        onChange={(e) =>
+                          handleFilePick(
+                            e.target.files?.[0],
+                            slot.setter,
+                            slot.id === 'lists' ? setListFilename : undefined,
+                          )
+                        }
                       />
                     </label>
                   </div>

@@ -517,8 +517,20 @@ describe('@archwayai/crm-sdk', () => {
     });
 
     await client.createMigrationJob({
-      source: 'hubspot',
-      options: { default_pipeline_slug: 'sales', preserve_custom_schema: true },
+      source: 'attio',
+      options: {
+        default_pipeline_slug: 'sales',
+        preserve_custom_schema: true,
+        timezone: 'America/New_York',
+        target_list_name: 'Strategic Accounts',
+        list_name: 'Strategic Accounts',
+        list_filename: 'strategic-accounts.csv',
+      },
+    });
+    await client.planMigrationJob('job_1', {
+      timezone: 'America/New_York',
+      target_list_name: 'Strategic Accounts',
+      list_filename: 'strategic-accounts.csv',
     });
     await client.commitMigrationJob('job_1', {
       chunk_limit: 50,
@@ -526,12 +538,105 @@ describe('@archwayai/crm-sdk', () => {
     });
 
     assert.deepEqual(seen[0].body, {
-      source: 'hubspot',
-      options: { default_pipeline_slug: 'sales', preserve_custom_schema: true },
+      source: 'attio',
+      options: {
+        default_pipeline_slug: 'sales',
+        preserve_custom_schema: true,
+        timezone: 'America/New_York',
+        target_list_name: 'Strategic Accounts',
+        list_name: 'Strategic Accounts',
+        list_filename: 'strategic-accounts.csv',
+      },
     });
     assert.deepEqual(seen[1].body, {
+      timezone: 'America/New_York',
+      target_list_name: 'Strategic Accounts',
+      list_filename: 'strategic-accounts.csv',
+    });
+    assert.deepEqual(seen[2].body, {
       chunk_limit: 50,
       expected_plan_sha256: 'b'.repeat(64),
     });
+  });
+
+  it('round-trips full Migration v2 reconciliation parity fields (plan_sha256, content_fidelity, items, skipped_conflicts)', async () => {
+    const sampleReconciliation = {
+      job_id: '01950000-0000-7000-8000-0000000017a5',
+      source: 'hubspot',
+      status: 'completed',
+      committed_at: '2027-01-02T12:00:00.000Z',
+      rolled_back_at: null,
+      file_hashes: {},
+      before_totals: {},
+      after_totals: {},
+      deltas: { companies: 0, people: 1 },
+      deal_pipeline_totals: {
+        before: { open: {}, won: {}, lost: {} },
+        after: { open: {}, won: {}, lost: {} },
+        delta: { open: {}, won: {}, lost: {} },
+      },
+      totals_by_entity: {},
+      withdrawn_addresses: {
+        before_suppressions: 0,
+        after_suppressions: 0,
+        newly_suppressed: 0,
+        suppressed_emails: [],
+      },
+      orphaned_associations: [],
+      conflicts: [],
+      unmapped_owners: [],
+      stage_distribution: [],
+      custom_fields_registered: [],
+      unconfirmed_chunks: 0,
+      remaining_chunks: 0,
+      balanced: true,
+      clean: true,
+      plan_sha256: 'c'.repeat(64),
+      content_fidelity: {
+        total_rows_with_body: 1,
+        preserved_rows: 1,
+        unchanged_rows: 1,
+        normalized_rows: 0,
+        truncated_rows: 0,
+        rejected_over_limit_rows: 0,
+        original_body_length: 22,
+        stored_body_length: 22,
+        max_original_body_length: 22,
+        max_stored_body_length: 22,
+        content_preserved: true,
+      },
+      items: [
+        {
+          entity_type: 'person',
+          chunk_index: 0,
+          source_row_number: 1,
+          action: 'created',
+          reason_code: null,
+          source_external_id: 'hs_1',
+          record_id: '01950000-0000-7000-8000-0000000017a6',
+          error_message: null,
+          commit_status: 'committed',
+          match_reason: 'new_record',
+          changed_fields: [],
+          identity_source_columns: { 'client@example.org': 'Email' },
+          source_column: 'Email',
+        },
+      ],
+      skipped_conflicts: [],
+      warnings: [],
+    };
+    const client = createCrmClient({
+      baseUrl: 'https://api.crm.archwayai.com',
+      token: 'tok_mig_rec',
+      fetchImpl: async () => Response.json({ ok: true, reconciliation: sampleReconciliation }),
+    });
+    const res = await client.getMigrationReconciliation('01950000-0000-7000-8000-0000000017a5');
+    assert.equal(res.reconciliation.plan_sha256, 'c'.repeat(64));
+    assert.equal(res.reconciliation.content_fidelity?.unchanged_rows, 1);
+    assert.equal(res.reconciliation.items?.[0]?.commit_status, 'committed');
+    assert.equal(res.reconciliation.items?.[0]?.source_column, 'Email');
+    assert.deepEqual(res.reconciliation.items?.[0]?.identity_source_columns, { 'client@example.org': 'Email' });
+    assert.deepEqual(res.reconciliation.skipped_conflicts, []);
+    assert.equal(res.reconciliation.remaining_chunks, 0);
   });
 });

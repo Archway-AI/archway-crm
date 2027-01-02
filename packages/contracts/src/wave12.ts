@@ -283,7 +283,7 @@ export type MigrationV2StageDistributionEntryContract = z.infer<typeof migration
 
 export const migrationV2ConflictSchema = z
   .object({
-    object: z.enum(['company', 'person', 'deal', 'activity', 'task']),
+    object: z.enum(['company', 'person', 'deal', 'activity', 'task', 'list_entry']),
     reason: z.string().min(1),
     code: z.string().optional(),
     currency_columns: z.array(z.string()).optional(),
@@ -340,6 +340,9 @@ export const migrationV2ContentFidelitySchema = z
   .object({
     total_rows_with_body: z.number().int().min(0),
     preserved_rows: z.number().int().min(0),
+    unchanged_rows: z.number().int().min(0).optional(),
+    normalized_rows: z.number().int().min(0).optional(),
+    truncated_rows: z.number().int().min(0).optional(),
     rejected_over_limit_rows: z.number().int().min(0),
     original_body_length: z.number().int().min(0),
     stored_body_length: z.number().int().min(0),
@@ -365,6 +368,8 @@ export const migrationV2ReconciliationItemRowSchema = z
     changed_fields: z.array(z.string()).optional(),
     warnings: z.array(z.string()).optional(),
     consent_effect: z.string().nullable().optional(),
+    identity_source_columns: z.record(z.string(), z.string()).optional(),
+    source_column: z.string().nullable().optional(),
     original_body_length: z.number().int().min(0).nullable().optional(),
     stored_body_length: z.number().int().min(0).nullable().optional(),
     content_preserved: z.boolean().nullable().optional(),
