@@ -5,6 +5,7 @@ import {
   collectFilterFields,
   evaluateValidationRules,
   filterAndMaskPipelineBoard,
+  filterAndMaskPipelineStageDeals,
   filterAndMaskRecordContext,
   filterAndMaskTodayBriefing,
   getObjectRule,
@@ -20,6 +21,7 @@ import {
   type CrmRepository,
   type CrmV23Repository,
   type CrmWorkspaceRepository,
+  type PipelineRbacScope,
 } from '@archwayai/crm-db';
 
 export interface RbacEnforcementDeps {
@@ -246,11 +248,24 @@ export function createRbacEnforcedRepo(deps: RbacEnforcementDeps): CrmRepository
       }));
     },
 
-    async getTodayBriefing(ctx) {
-      const [briefing, policy] = await Promise.all([
-        repo.getTodayBriefing(ctx),
-        resolveActorPolicy(ctx),
-      ]);
+    async getTodayBriefing(ctx, opts) {
+      const policy = await resolveActorPolicy(ctx);
+      const dealRule = getObjectRule(policy, 'deal');
+      const companyRule = getObjectRule(policy, 'company');
+      const rbacScope: PipelineRbacScope = {
+        rowScope: dealRule.row_scope,
+        actorId: ctx.actorId,
+        teamMemberIds: ctx.teamIds ?? [],
+        teamIds: ctx.teamIds ?? [],
+        isAdmin: ctx.role === 'admin',
+        canSearchCompanyName: companyRule.object_access.read && !companyRule.hidden_fields.includes('name'),
+        canSearchTitle: !dealRule.hidden_fields.includes('title'),
+      };
+      const briefing = await repo.getTodayBriefing(ctx, {
+        ...opts,
+        rbacScope,
+        concealAmount: opts?.concealAmount ?? dealRule.hidden_fields.includes('amount_cents'),
+      });
       return filterAndMaskTodayBriefing(
         briefing as unknown as Record<string, unknown>,
         policy,
@@ -259,17 +274,78 @@ export function createRbacEnforcedRepo(deps: RbacEnforcementDeps): CrmRepository
       ) as unknown as typeof briefing;
     },
 
-    async getPipelineBoard(ctx, pipelineSlug) {
-      const [board, policy] = await Promise.all([
-        repo.getPipelineBoard(ctx, pipelineSlug),
-        resolveActorPolicy(ctx),
-      ]);
+    async getPipelineBoard(ctx, pipelineSlug, opts) {
+      const policy = await resolveActorPolicy(ctx);
+      assertObjectAccess(policy, 'deal', 'read');
+      const dealRule = getObjectRule(policy, 'deal');
+      const companyRule = getObjectRule(policy, 'company');
+      const amountHidden = dealRule.hidden_fields.includes('amount_cents');
+      if (opts?.ownerId && dealRule.hidden_fields.includes('owner_id')) {
+        throw new RbacDeniedError('RBAC_FIELD_FORBIDDEN', "Role policy hides field 'owner_id' on 'deal'", ['owner_id']);
+      }
+      if (opts?.sort === 'amount_desc' && amountHidden) {
+        throw new RbacDeniedError(
+          'RBAC_FIELD_FORBIDDEN',
+          "Role policy hides field 'amount_cents' on 'deal'",
+          ['amount_cents'],
+        );
+      }
+      const rbacScope: PipelineRbacScope = {
+        rowScope: dealRule.row_scope,
+        actorId: ctx.actorId,
+        teamMemberIds: ctx.teamIds ?? [],
+        teamIds: ctx.teamIds ?? [],
+        isAdmin: ctx.role === 'admin',
+        canSearchCompanyName: companyRule.object_access.read && !companyRule.hidden_fields.includes('name'),
+        canSearchTitle: !dealRule.hidden_fields.includes('title'),
+      };
+      const board = await repo.getPipelineBoard(ctx, pipelineSlug, {
+        ...opts,
+        sort: opts?.sort ?? (amountHidden ? 'updated_desc' : 'amount_desc'),
+        rbacScope,
+      });
       return filterAndMaskPipelineBoard(
         board as unknown as Record<string, unknown>,
         policy,
         ctx.actorId,
         ctx.teamIds ?? [],
       ) as unknown as typeof board;
+    },
+
+    async listPipelineStageDeals(ctx, pipelineSlug, stageSlug, opts) {
+      const policy = await resolveActorPolicy(ctx);
+      assertObjectAccess(policy, 'deal', 'read');
+      const dealRule = getObjectRule(policy, 'deal');
+      const companyRule = getObjectRule(policy, 'company');
+      const amountHidden = dealRule.hidden_fields.includes('amount_cents');
+      if (opts?.ownerId && dealRule.hidden_fields.includes('owner_id')) {
+        throw new RbacDeniedError('RBAC_FIELD_FORBIDDEN', "Role policy hides field 'owner_id' on 'deal'", ['owner_id']);
+      }
+      if (opts?.sort === 'amount_desc' && amountHidden) {
+        throw new RbacDeniedError(
+          'RBAC_FIELD_FORBIDDEN',
+          "Role policy hides field 'amount_cents' on 'deal'",
+          ['amount_cents'],
+        );
+      }
+      const rbacScope: PipelineRbacScope = {
+        rowScope: dealRule.row_scope,
+        actorId: ctx.actorId,
+        teamMemberIds: ctx.teamIds ?? [],
+        teamIds: ctx.teamIds ?? [],
+        isAdmin: ctx.role === 'admin',
+        canSearchCompanyName: companyRule.object_access.read && !companyRule.hidden_fields.includes('name'),
+        canSearchTitle: !dealRule.hidden_fields.includes('title'),
+      };
+      const page = await repo.listPipelineStageDeals(ctx, pipelineSlug, stageSlug, {
+        ...opts,
+        sort: opts?.sort ?? (amountHidden ? 'updated_desc' : 'amount_desc'),
+        rbacScope,
+      });
+      return {
+        ...page,
+        deals: filterAndMaskPipelineStageDeals(page.deals, policy, ctx.actorId, ctx.teamIds ?? []),
+      };
     },
 
     async getRecordContext(ctx, objectSlug, recordId) {

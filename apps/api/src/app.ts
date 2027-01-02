@@ -50,6 +50,7 @@ import {
   filterAndMaskHybridSearchHits,
   filterAndMaskInboxThreads,
   filterAndMaskPipelineBoard,
+  filterAndMaskPipelineStageDeals,
   filterAndMaskRecordContext,
   filterAndMaskRevenueReport,
   filterAndMaskTodayBriefing,
@@ -168,6 +169,8 @@ import {
   normalizeThreadKey,
   simulateCrmAction,
   type ActorContext,
+  type PipelineBoardSort,
+  type PipelineRbacScope,
   type CaptureMode,
   type CrmRepository,
   type EffectiveCapturePolicy,
@@ -609,6 +612,69 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return v17.getEffectivePolicyForActor(actor).catch(() =>
       resolveEffectiveRolePolicy([], actor.actorId, actor.role),
     );
+  };
+  const buildDealRbacScope = (actor: ActorContext, policy: EffectiveRolePolicy): PipelineRbacScope => {
+    const dealRule = getObjectRule(policy, 'deal');
+    const companyRule = getObjectRule(policy, 'company');
+    return {
+      rowScope: dealRule.row_scope,
+      actorId: actor.actorId,
+      teamMemberIds: actor.teamIds ?? [],
+      teamIds: actor.teamIds ?? [],
+      isAdmin: actor.role === 'admin',
+      canSearchCompanyName: companyRule.object_access.read && !companyRule.hidden_fields.includes('name'),
+      canSearchTitle: !dealRule.hidden_fields.includes('title'),
+    };
+  };
+  const parsePipelineSort = (raw: string | undefined, policy: EffectiveRolePolicy): PipelineBoardSort => {
+    const amountHidden = getObjectRule(policy, 'deal').hidden_fields.includes('amount_cents');
+    const trimmed = raw?.trim();
+    if (!trimmed) return amountHidden ? 'updated_desc' : 'amount_desc';
+    if (trimmed !== 'amount_desc' && trimmed !== 'updated_desc') {
+      throw new CrmDomainError(400, 'INVALID_SORT', "sort must be 'amount_desc' or 'updated_desc'");
+    }
+    if (trimmed === 'amount_desc' && amountHidden) {
+      throw new RbacDeniedError(
+        'RBAC_FIELD_FORBIDDEN',
+        "Role policy hides field 'amount_cents' on 'deal'",
+        ['amount_cents'],
+      );
+    }
+    return trimmed;
+  };
+  const parseBoundedIntParam = (raw: string | undefined, name: string, min: number, max: number): number | undefined => {
+    if (raw === undefined || raw.trim() === '') return undefined;
+    if (!/^-?\d+$/.test(raw.trim())) {
+      throw new CrmDomainError(400, 'INVALID_QUERY_PARAM', `${name} must be an integer between ${min} and ${max}`);
+    }
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (!Number.isSafeInteger(parsed) || parsed < min) {
+      throw new CrmDomainError(400, 'INVALID_QUERY_PARAM', `${name} must be >= ${min}`);
+    }
+    return Math.min(max, parsed);
+  };
+  const parseRottingOnlyParam = (raw: string | undefined): boolean => {
+    if (!raw) return false;
+    const normalized = raw.trim().toLowerCase();
+    return normalized === 'true' || normalized === '1';
+  };
+  const parsePipelineFilterParams = (
+    c: Context,
+    policy: EffectiveRolePolicy,
+  ): { ownerId?: string; q?: string; rottingOnly: boolean; sort: PipelineBoardSort } => {
+    const rawSort = c.req.query('sort');
+    const rawOwnerId = c.req.query('owner_id')?.trim() || undefined;
+    const rawQ = c.req.query('q')?.trim().slice(0, 200) || undefined;
+    const rottingOnly = parseRottingOnlyParam(c.req.query('rotting_only'));
+    const sort = parsePipelineSort(rawSort, policy);
+    if (rawOwnerId && getObjectRule(policy, 'deal').hidden_fields.includes('owner_id')) {
+      throw new RbacDeniedError(
+        'RBAC_FIELD_FORBIDDEN',
+        "Role policy hides field 'owner_id' on 'deal'",
+        ['owner_id'],
+      );
+    }
+    return { ownerId: rawOwnerId, q: rawQ, rottingOnly, sort };
   };
   const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret ?? '';
   const standaloneAuthSecret = (cfg.standaloneAuthSecret ?? portalSecret).trim();
@@ -2289,7 +2355,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
       forecastRaw,
       raw360Focused,
     ] = await Promise.all([
-        cfg.repo.getTodayBriefing(ctx).catch(() => null),
+        cfg.repo
+          .getTodayBriefing(ctx, {
+            rbacScope: buildDealRbacScope(ctx, policy),
+            concealAmount: getObjectRule(policy, 'deal').hidden_fields.includes('amount_cents'),
+          })
+          .catch(() => null),
         canReadDeals
           ? cfg.repo.queryRecords(ctx, 'deal', { limit: 40 }).catch((err: unknown) => {
               dealQueryError = err instanceof Error ? err.message : 'Deal query failed';
@@ -5325,10 +5396,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/today', async (c) => {
     const actor = c.get('actor');
-    const [briefing, policy] = await Promise.all([
-      cfg.repo.getTodayBriefing(actor),
-      resolveActorPolicy(actor),
-    ]);
+    const policy = await resolveActorPolicy(actor);
+    const briefing = await cfg.repo.getTodayBriefing(actor, {
+      rbacScope: buildDealRbacScope(actor, policy),
+      concealAmount: getObjectRule(policy, 'deal').hidden_fields.includes('amount_cents'),
+    });
     const filtered = filterAndMaskTodayBriefing(
       briefing as unknown as Record<string, unknown>,
       policy,
@@ -5356,6 +5428,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
         const objSlug = String(p.object_slug ?? 'deal');
         if (!getObjectRule(policy, objSlug).object_access.read) return false;
         if (objSlug === 'deal' && dealRule.row_scope !== 'all') {
+          if (p.deal_owner_id !== undefined) {
+            return matchesRowScope({ owner_id: p.deal_owner_id }, policy, 'deal', actor.actorId, actor.teamIds ?? []);
+          }
           return visibleDealIds.has(String(p.record_id ?? ''));
         }
         return true;
@@ -5366,10 +5441,20 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/pipelines/board', async (c) => {
     const actor = c.get('actor');
-    const [board, policy] = await Promise.all([
-      cfg.repo.getPipelineBoard(actor, c.req.query('pipeline')),
-      resolveActorPolicy(actor),
-    ]);
+    const pipelineQuery = c.req.query('pipeline');
+    const rawStageLimit = c.req.query('stage_limit');
+    const policy = await resolveActorPolicy(actor);
+    const { ownerId, q, rottingOnly, sort } = parsePipelineFilterParams(c, policy);
+    const stageLimit = parseBoundedIntParam(rawStageLimit, 'stage_limit', 0, 200);
+    assertObjectAccess(policy, 'deal', 'read');
+    const board = await cfg.repo.getPipelineBoard(actor, pipelineQuery, {
+      stageLimit,
+      sort,
+      ownerId,
+      q,
+      rottingOnly,
+      rbacScope: buildDealRbacScope(actor, policy),
+    });
     const filtered = filterAndMaskPipelineBoard(
       board as unknown as Record<string, unknown>,
       policy,
@@ -5381,10 +5466,20 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/pipelines/:slug/board', async (c) => {
     const actor = c.get('actor');
-    const [board, policy] = await Promise.all([
-      cfg.repo.getPipelineBoard(actor, c.req.param('slug')),
-      resolveActorPolicy(actor),
-    ]);
+    const slug = c.req.param('slug');
+    const rawStageLimit = c.req.query('stage_limit');
+    const policy = await resolveActorPolicy(actor);
+    const { ownerId, q, rottingOnly, sort } = parsePipelineFilterParams(c, policy);
+    const stageLimit = parseBoundedIntParam(rawStageLimit, 'stage_limit', 0, 200);
+    assertObjectAccess(policy, 'deal', 'read');
+    const board = await cfg.repo.getPipelineBoard(actor, slug, {
+      stageLimit,
+      sort,
+      ownerId,
+      q,
+      rottingOnly,
+      rbacScope: buildDealRbacScope(actor, policy),
+    });
     const filtered = filterAndMaskPipelineBoard(
       board as unknown as Record<string, unknown>,
       policy,
@@ -5392,6 +5487,41 @@ export function createCrmApp(cfg: CrmApiConfig) {
       actor.teamIds ?? [],
     );
     return c.json({ ok: true, ...filtered });
+  });
+
+  app.get('/v1/pipelines/:slug/stages/:stageSlug/deals', async (c) => {
+    const actor = c.get('actor');
+    const slug = c.req.param('slug');
+    const stageSlug = c.req.param('stageSlug');
+    const rawLimit = c.req.query('limit');
+    const rawCursor = c.req.query('cursor');
+    const policy = await resolveActorPolicy(actor);
+    const { ownerId, q, rottingOnly, sort } = parsePipelineFilterParams(c, policy);
+    const limit = parseBoundedIntParam(rawLimit, 'limit', 1, 200);
+    assertObjectAccess(policy, 'deal', 'read');
+    const page = await cfg.repo.listPipelineStageDeals(actor, slug, stageSlug, {
+      limit,
+      cursor: rawCursor?.trim() || undefined,
+      sort,
+      ownerId,
+      q,
+      rottingOnly,
+      rbacScope: buildDealRbacScope(actor, policy),
+    });
+    const deals = filterAndMaskPipelineStageDeals(
+      page.deals,
+      policy,
+      actor.actorId,
+      actor.teamIds ?? [],
+    );
+    return c.json({
+      ok: true,
+      pipeline_slug: page.pipeline_slug,
+      stage_slug: page.stage_slug,
+      deals,
+      next_cursor: page.next_cursor,
+      has_more: page.has_more,
+    });
   });
 
   const buildContextPayload = async (actor: ActorContext, slug: string, id: string, compact: boolean) => {
@@ -13498,7 +13628,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, originSource, threadingRows, existingDreamFile] = await Promise.all([
       phase2.getRevenueAnalytics(actor, { quarter }).catch(() => null),
-      cfg.repo.getPipelineBoard(actor).catch(() => null),
+      cfg.repo
+        .getPipelineBoard(actor, undefined, {
+          stageLimit: 25,
+          sort: parsePipelineSort(undefined, policy),
+          rbacScope: buildDealRbacScope(actor, policy),
+        })
+        .catch(() => null),
       revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null),
       revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null),
       phase2.getWebsiteFunnelAnalytics(actor).catch(() => null),
@@ -13610,7 +13746,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
     const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, originSource, threadingRows, widgets, metadata] = await Promise.all([
       canViewOrgAnalytics ? phase2.getRevenueAnalytics(actor, quarter ? { quarter } : undefined).catch(() => null) : Promise.resolve(null),
-      cfg.repo.getPipelineBoard(actor).catch(() => null),
+      cfg.repo
+        .getPipelineBoard(actor, undefined, {
+          stageLimit: 25,
+          sort: parsePipelineSort(undefined, policy),
+          rbacScope: buildDealRbacScope(actor, policy),
+        })
+        .catch(() => null),
       canViewOrgAnalytics ? revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? phase2.getWebsiteFunnelAnalytics(actor).catch(() => null) : Promise.resolve(null),

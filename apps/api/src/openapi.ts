@@ -893,6 +893,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     TodayBriefingResponse: reqEnv(
       {
         generatedAt: { type: 'string', format: 'date-time' },
+        sqlScopedSummary: { type: 'boolean' },
         summary: anyObj,
         pendingQuotes: anyArr,
         agentProposals: anyArr,
@@ -1693,6 +1694,11 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     ),
     PipelineBoardEnvelope: envelope(
       {
+        sqlScopedAggregates: { type: 'boolean' },
+        paginated: { type: 'boolean' },
+        stageLimit: { type: 'integer' },
+        sort: { type: 'string', enum: ['amount_desc', 'updated_desc'] },
+        availableOwners: strArr,
         pipeline: anyObj,
         availablePipelines: anyArr,
         columns: anyArr,
@@ -1701,6 +1707,16 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
         totals_by_currency: anyObj,
       },
       ['ok', 'pipeline', 'columns', 'totals'],
+    ),
+    PipelineStageDealsResponse: envelope(
+      {
+        pipeline_slug: { type: 'string' },
+        stage_slug: { type: 'string' },
+        deals: anyArr,
+        next_cursor: { type: ['string', 'null'] },
+        has_more: { type: 'boolean' },
+      },
+      ['ok', 'pipeline_slug', 'stage_slug', 'deals', 'next_cursor', 'has_more'],
     ),
     MailboxListResponse: envelope(
       {
@@ -3095,16 +3111,44 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   });
   route('get', '/v1/pipelines/board', {
     tags: ['Pipelines'],
-    summary: 'Fetch default or query-selected pipeline board with Stage-Gate Blueprints and integer-cents totals',
-    params: [qParam('pipeline')],
+    summary: 'Fetch default or query-selected pipeline board with per-stage pagination and SQL-scoped currency totals',
+    params: [
+      qParam('pipeline'),
+      qParam('stage_limit', { type: 'integer', minimum: 0, maximum: 200 }),
+      qParam('sort', { type: 'string', enum: ['amount_desc', 'updated_desc'] }),
+      qParam('owner_id'),
+      qParam('q'),
+      qParam('rotting_only', { type: 'boolean' }),
+    ],
     response: 'PipelineBoardEnvelope',
-    errors: ['403', '404'],
+    errors: ['400', '403', '404'],
   });
   route('get', '/v1/pipelines/{slug}/board', {
     tags: ['Pipelines'],
-    summary: 'Fetch pipeline board with Stage-Gate Blueprints and integer-cents totals',
+    summary: 'Fetch pipeline board with per-stage pagination and SQL-scoped currency totals',
+    params: [
+      qParam('stage_limit', { type: 'integer', minimum: 0, maximum: 200 }),
+      qParam('sort', { type: 'string', enum: ['amount_desc', 'updated_desc'] }),
+      qParam('owner_id'),
+      qParam('q'),
+      qParam('rotting_only', { type: 'boolean' }),
+    ],
     response: 'PipelineBoardEnvelope',
-    errors: ['403', '404'],
+    errors: ['400', '403', '404'],
+  });
+  route('get', '/v1/pipelines/{slug}/stages/{stageSlug}/deals', {
+    tags: ['Pipelines'],
+    summary: 'Paginate deals in a single pipeline stage with opaque keyset cursors',
+    params: [
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 200 }),
+      qParam('cursor'),
+      qParam('sort', { type: 'string', enum: ['amount_desc', 'updated_desc'] }),
+      qParam('owner_id'),
+      qParam('q'),
+      qParam('rotting_only', { type: 'boolean' }),
+    ],
+    response: 'PipelineStageDealsResponse',
+    errors: ['400', '403', '404'],
   });
   route('get', '/v1/pipelines', {
     tags: ['Pipelines'],

@@ -16,7 +16,6 @@ import {
   parseCanonicalMoney,
   QuotePricingError,
   setCsvRowMoneyMeta,
-  summarizeDealMoney,
   type CdpCohortSyncRequest,
   type CompositeRequest,
   type CrmConfigPack,
@@ -240,6 +239,250 @@ export interface ActorContext {
   teamIds?: string[];
   ledgerReceiptId?: string | null;
   agentPrincipal?: AgentPrincipalContext;
+}
+
+export type PipelineBoardSort = 'amount_desc' | 'updated_desc';
+
+export interface PipelineCurrencyTotalsEntry {
+  dealCount: number;
+  rawCents: number;
+  weightedCents: number;
+  rottingCount?: number;
+}
+
+export type PipelineTotalsByCurrency = Record<string, PipelineCurrencyTotalsEntry>;
+
+export interface PipelineRbacScope {
+  rowScope: 'all' | 'team' | 'owned';
+  actorId?: string;
+  teamMemberIds?: readonly string[];
+  teamIds?: readonly string[];
+  isAdmin?: boolean;
+  canSearchCompanyName?: boolean;
+  canSearchTitle?: boolean;
+}
+
+export interface PipelineBoardOptions {
+  stageLimit?: number;
+  sort?: PipelineBoardSort;
+  ownerId?: string;
+  q?: string;
+  rottingOnly?: boolean;
+  rbacScope?: PipelineRbacScope;
+}
+
+export interface PipelineStageDealsOptions {
+  limit?: number;
+  cursor?: string;
+  sort?: PipelineBoardSort;
+  ownerId?: string;
+  q?: string;
+  rottingOnly?: boolean;
+  rbacScope?: PipelineRbacScope;
+}
+
+export interface TodayBriefingOptions {
+  rbacScope?: PipelineRbacScope;
+  dealsLimit?: number;
+  concealAmount?: boolean;
+}
+
+export interface PipelineStageCursor {
+  s: PipelineBoardSort;
+  v: number | string;
+  id: string;
+}
+
+const PIPELINE_CURSOR_B64_RE = /^[A-Za-z0-9_-]{1,512}$/;
+const PIPELINE_CURSOR_ISO_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+const PIPELINE_CURSOR_BIGINT_RE = /^-?\d{1,19}$/;
+const PG_BIGINT_MIN = -9223372036854775808n;
+const PG_BIGINT_MAX = 9223372036854775807n;
+
+export function encodePipelineStageCursor(cursor: PipelineStageCursor): string {
+  return Buffer.from(JSON.stringify({ s: cursor.s, v: cursor.v, id: cursor.id }), 'utf8').toString('base64url');
+}
+
+export function decodePipelineStageCursor(
+  raw: string,
+  expectedSort: PipelineBoardSort,
+): { sort: PipelineBoardSort; amountCents: string | null; updatedAt: string | null; id: string } {
+  if (typeof raw !== 'string' || !PIPELINE_CURSOR_B64_RE.test(raw)) {
+    throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid pagination cursor');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+  } catch {
+    throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid pagination cursor');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid pagination cursor');
+  }
+  const obj = parsed as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length !== 3 || !('s' in obj) || !('v' in obj) || !('id' in obj)) {
+    throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid pagination cursor');
+  }
+  if (obj.s !== expectedSort) {
+    throw new CrmDomainError(
+      400,
+      'INVALID_CURSOR',
+      `Pagination cursor sort '${String(obj.s)}' does not match requested sort '${expectedSort}'`,
+    );
+  }
+  if (typeof obj.id !== 'string' || !UUID_RE.test(obj.id)) {
+    throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid pagination cursor record identifier');
+  }
+  if (expectedSort === 'amount_desc') {
+    const validNum = typeof obj.v === 'number' && Number.isSafeInteger(obj.v);
+    const validStr = typeof obj.v === 'string' && PIPELINE_CURSOR_BIGINT_RE.test(obj.v);
+    if (!validNum && !validStr) {
+      throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid amount_desc pagination cursor value');
+    }
+    let parsedBigInt: bigint;
+    try {
+      parsedBigInt = BigInt(obj.v as number | string);
+    } catch {
+      throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid amount_desc pagination cursor value');
+    }
+    if (parsedBigInt < PG_BIGINT_MIN || parsedBigInt > PG_BIGINT_MAX) {
+      throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid amount_desc pagination cursor value');
+    }
+    return { sort: 'amount_desc', amountCents: parsedBigInt.toString(), updatedAt: null, id: obj.id };
+  }
+  if (typeof obj.v !== 'string') {
+    throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid updated_desc pagination cursor value');
+  }
+  const isoMatch = PIPELINE_CURSOR_ISO_RE.exec(obj.v);
+  if (!isoMatch) {
+    throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid updated_desc pagination cursor value');
+  }
+  const year = Number(isoMatch[1]);
+  const month = Number(isoMatch[2]);
+  const day = Number(isoMatch[3]);
+  const hour = Number(isoMatch[4]);
+  const minute = Number(isoMatch[5]);
+  const second = Number(isoMatch[6]);
+  const tzHour = isoMatch[9] !== undefined ? Number(isoMatch[9]) : 0;
+  const tzMinute = isoMatch[10] !== undefined ? Number(isoMatch[10]) : 0;
+  if (
+    year < 1 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59 ||
+    tzHour > 14 ||
+    tzMinute > 59 ||
+    !Number.isFinite(Date.parse(obj.v))
+  ) {
+    throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid updated_desc pagination cursor value');
+  }
+  const checkDate = new Date(0);
+  checkDate.setUTCFullYear(year, month - 1, day);
+  if (
+    checkDate.getUTCFullYear() !== year ||
+    checkDate.getUTCMonth() !== month - 1 ||
+    checkDate.getUTCDate() !== day
+  ) {
+    throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid updated_desc pagination cursor value');
+  }
+  return { sort: 'updated_desc', amountCents: null, updatedAt: obj.v, id: obj.id };
+}
+
+function resolvePipelineRbacParams(ctx: ActorContext, scope?: PipelineRbacScope) {
+  const rowScope: 'all' | 'team' | 'owned' = scope?.rowScope ?? 'all';
+  const isAdmin = scope?.isAdmin ?? ctx.role === 'admin';
+  const actorId = (scope?.actorId ?? ctx.actorId ?? '').trim();
+  const rawTeamIds = scope?.teamIds ?? ctx.teamIds ?? [];
+  const uuidTeamIds = rawTeamIds.filter((id) => UUID_RE.test(id));
+  const teamMemberIds = Array.from(
+    new Set(
+      [actorId, ...(scope?.teamMemberIds ?? rawTeamIds)].filter(
+        (id) => typeof id === 'string' && id.trim().length > 0,
+      ),
+    ),
+  );
+  const canSearchCompanyName = scope?.canSearchCompanyName ?? true;
+  const canSearchTitle = scope?.canSearchTitle ?? true;
+  return { rowScope, isAdmin, actorId, uuidTeamIds, teamMemberIds, canSearchCompanyName, canSearchTitle };
+}
+
+function escapeSqlLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+interface RawCurrencyTotalRow {
+  currency: string;
+  deal_count: number | string;
+  raw_cents: number | string;
+  weighted_cents: number | string;
+  rotting_count?: number | string;
+}
+
+function buildCurrencyTotalsSummary(rows: ReadonlyArray<RawCurrencyTotalRow>): {
+  dealCount: number;
+  rottingCount: number;
+  rawCents: number | null;
+  weightedCents: number | null;
+  currency: string | null;
+  totalsByCurrency: PipelineTotalsByCurrency;
+} {
+  const totalsByCurrency: PipelineTotalsByCurrency = {};
+  let dealCount = 0;
+  let rottingCount = 0;
+  for (const row of rows) {
+    const code = typeof row.currency === 'string' && row.currency.trim() ? row.currency.trim().toUpperCase() : 'USD';
+    const count = Number(row.deal_count ?? 0);
+    const raw = Number(row.raw_cents ?? 0);
+    const weighted = Number(row.weighted_cents ?? 0);
+    const rotting = Number(row.rotting_count ?? 0);
+    dealCount += count;
+    rottingCount += rotting;
+    totalsByCurrency[code] = {
+      dealCount: count,
+      rawCents: raw,
+      weightedCents: weighted,
+      rottingCount: rotting,
+    };
+  }
+  const codes = Object.keys(totalsByCurrency);
+  if (codes.length === 0) {
+    return { dealCount: 0, rottingCount: 0, rawCents: 0, weightedCents: 0, currency: 'USD', totalsByCurrency };
+  }
+  if (codes.length === 1) {
+    const only = totalsByCurrency[codes[0]!]!;
+    return {
+      dealCount,
+      rottingCount,
+      rawCents: only.rawCents,
+      weightedCents: only.weightedCents,
+      currency: codes[0]!,
+      totalsByCurrency,
+    };
+  }
+  return { dealCount, rottingCount, rawCents: null, weightedCents: null, currency: null, totalsByCurrency };
+}
+
+function hydrateBoardDealRow(raw: Record<string, unknown>): {
+  deal: Record<string, unknown>;
+  cursorUpdatedAt: string;
+} {
+  const d = hydrateNumericCols(raw);
+  if (typeof d.weighted_cents === 'string' && /^-?\d+$/.test(d.weighted_cents)) {
+    d.weighted_cents = Number(d.weighted_cents);
+  }
+  const cursorUpdatedAt = typeof d._cursor_updated_at === 'string' ? d._cursor_updated_at : String(d.updated_at ?? '');
+  delete d._cursor_updated_at;
+  delete d._rn;
+  return { deal: d, cursorUpdatedAt };
 }
 
 /** Turns an upsert's patch into the one to write, given the stored record. */
@@ -6742,8 +6985,12 @@ export class CrmRepository {
     return out;
   }
 
-  async getTodayBriefing(ctx: ActorContext): Promise<{
+  async getTodayBriefing(
+    ctx: ActorContext,
+    opts: TodayBriefingOptions = {},
+  ): Promise<{
     generatedAt: string;
+    sqlScopedSummary: true;
     summary: {
       openDealsCount: number;
       openPipelineCents: number | null;
@@ -6752,11 +6999,12 @@ export class CrmRepository {
       openTasksCount: number;
       pendingDecisionsCount: number;
       currency: string | null;
+      openTotalsByCurrency: PipelineTotalsByCurrency;
     };
     pendingQuotes: Array<Record<string, unknown>>;
     agentProposals: Array<Record<string, unknown>>;
     rottingDeals: Array<Record<string, unknown>>;
-    openDeals?: Array<Record<string, unknown>>;
+    openDeals: Array<Record<string, unknown>>;
     openTasks: Array<Record<string, unknown>>;
     recentActivities: Array<Record<string, unknown>>;
     upcomingBookings: Array<Record<string, unknown>>;
@@ -6769,9 +7017,20 @@ export class CrmRepository {
     pendingCaptureCount: number;
     meetingPreps: Array<Record<string, unknown>>;
   }> {
+    const rbac = resolvePipelineRbacParams(ctx, opts.rbacScope);
+    const dealsLimit =
+      opts.dealsLimit === undefined
+        ? 50
+        : Math.max(0, Math.min(200, Math.trunc(Number(opts.dealsLimit) || 0)));
+    const dealsOrderBySql = opts.concealAmount
+      ? 'sd.updated_at DESC, sd.id DESC'
+      : 'sd.amount_cents DESC, sd.id DESC';
+
     const res = await withOrgReadQuery<{
       payload: {
-        deals: Array<Record<string, unknown>>;
+        openCurrencyTotals: RawCurrencyTotalRow[];
+        openDeals: Array<Record<string, unknown>>;
+        rottingDeals: Array<Record<string, unknown>>;
         pendingQuotes: Array<Record<string, unknown>>;
         agentProposals: Array<Record<string, unknown>>;
         openTasks: Array<Record<string, unknown>>;
@@ -6789,22 +7048,80 @@ export class CrmRepository {
     }>(
       this.pool,
       ctx.orgId,
-      `SELECT jsonb_build_object(
-           'deals', COALESCE((
+      `WITH scoped_open_deals AS (
+           SELECT
+             d.id, d.title, d.pipeline_slug, d.stage_slug, d.status,
+             d.amount_cents,
+             UPPER(COALESCE(NULLIF(BTRIM(d.currency), ''), 'USD')) AS currency,
+             d.probability_bps,
+             d.close_date, d.owner_id, d.stage_entered_at, d.updated_at, d.company_id,
+             c.name AS company_name,
+             COALESCE(s.name, d.stage_slug) AS stage_name,
+             COALESCE(s.rotting_days, 14) AS rotting_days,
+             FLOOR(EXTRACT(EPOCH FROM (now() - d.stage_entered_at)) / 86400.0)::integer AS days_in_stage,
+             (FLOOR(EXTRACT(EPOCH FROM (now() - d.stage_entered_at)) / 86400.0) >= COALESCE(s.rotting_days, 14)) AS is_rotting,
+             ROUND((COALESCE(d.amount_cents, 0)::numeric * COALESCE(d.probability_bps, 0)::numeric) / 10000.0)::bigint AS weighted_cents
+           FROM public.crm_deals d
+           LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id
+           LEFT JOIN public.crm_pipelines p ON p.org_id = d.org_id AND p.slug = d.pipeline_slug
+           LEFT JOIN public.crm_pipeline_stages s ON s.org_id = d.org_id AND s.pipeline_id = p.id AND s.slug = d.stage_slug
+           WHERE d.archived_at IS NULL
+             AND d.status = 'open'
+             AND (
+               $4::boolean
+               OR d.visibility_scope = 'org'
+               OR ($2::text <> '' AND d.owner_id = $2::text)
+               OR (d.visibility_scope IN ('team', 'team_only') AND cardinality($5::uuid[]) > 0 AND d.team_id = ANY($5::uuid[]))
+             )
+             AND (
+               $1::text = 'all'
+               OR (
+                 d.owner_id IS NOT NULL
+                 AND d.owner_id <> ''
+                 AND (
+                   ($1::text = 'owned' AND d.owner_id = $2::text)
+                   OR ($1::text = 'team' AND (d.owner_id = $2::text OR d.owner_id = ANY($3::text[])))
+                 )
+               )
+             )
+         ),
+         open_currency_totals AS (
+           SELECT
+             currency,
+             COUNT(*)::int AS deal_count,
+             COALESCE(SUM(amount_cents), 0)::bigint::text AS raw_cents,
+             COALESCE(SUM(weighted_cents), 0)::bigint::text AS weighted_cents,
+             COUNT(*) FILTER (WHERE is_rotting)::int AS rotting_count
+           FROM scoped_open_deals
+           GROUP BY currency
+         )
+         SELECT jsonb_build_object(
+           'openCurrencyTotals', COALESCE((SELECT jsonb_agg(row_to_json(open_currency_totals)) FROM open_currency_totals), '[]'::jsonb),
+           'openDeals', COALESCE((
              SELECT jsonb_agg(row_to_json(t))
              FROM (
-               SELECT d.id, d.title, d.pipeline_slug, d.stage_slug, d.status, d.amount_cents, d.currency,
-                      d.probability_bps, d.close_date, d.owner_id, d.stage_entered_at, d.company_id,
-                      c.name AS company_name,
-                      COALESCE(s.name, d.stage_slug) AS stage_name,
-                      COALESCE(s.rotting_days, 14) AS rotting_days,
-                      EXTRACT(EPOCH FROM (now() - d.stage_entered_at)) / 86400.0 AS days_in_stage
-               FROM public.crm_deals d
-               LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id
-               LEFT JOIN public.crm_pipelines p ON p.org_id = d.org_id AND p.slug = d.pipeline_slug
-               LEFT JOIN public.crm_pipeline_stages s ON s.org_id = d.org_id AND s.pipeline_id = p.id AND s.slug = d.stage_slug
-               WHERE d.archived_at IS NULL AND d.status = 'open'
-               ORDER BY d.amount_cents DESC, d.id DESC
+               SELECT sd.id, sd.title, sd.pipeline_slug, sd.stage_slug, sd.status,
+                      sd.amount_cents::text AS amount_cents, sd.currency,
+                      sd.probability_bps, sd.close_date, sd.owner_id, sd.stage_entered_at, sd.updated_at, sd.company_id,
+                      sd.company_name, sd.stage_name, sd.rotting_days, sd.days_in_stage,
+                      sd.weighted_cents::text AS weighted_cents
+               FROM scoped_open_deals sd
+               ORDER BY ${dealsOrderBySql}
+               LIMIT $6::int
+             ) t
+           ), '[]'::jsonb),
+           'rottingDeals', COALESCE((
+             SELECT jsonb_agg(row_to_json(t))
+             FROM (
+               SELECT sd.id, sd.title, sd.pipeline_slug, sd.stage_slug, sd.status,
+                      sd.amount_cents::text AS amount_cents, sd.currency,
+                      sd.probability_bps, sd.close_date, sd.owner_id, sd.stage_entered_at, sd.updated_at, sd.company_id,
+                      sd.company_name, sd.stage_name, sd.rotting_days, sd.days_in_stage,
+                      sd.weighted_cents::text AS weighted_cents
+               FROM scoped_open_deals sd
+               WHERE sd.is_rotting
+               ORDER BY ${dealsOrderBySql}
+               LIMIT $6::int
              ) t
            ), '[]'::jsonb),
            'pendingQuotes', COALESCE((
@@ -6825,23 +7142,27 @@ export class CrmRepository {
            'openTasks', COALESCE((
              SELECT jsonb_agg(row_to_json(t))
              FROM (
-               SELECT id, object_slug, record_id, title, status, priority, assignee_id, due_at, created_at
-               FROM public.crm_tasks
-               WHERE status = 'open'
+               SELECT t.id, t.object_slug, t.record_id, t.title, t.status, t.priority, t.assignee_id, t.due_at, t.created_at,
+                      d.owner_id AS deal_owner_id
+               FROM public.crm_tasks t
+               LEFT JOIN public.crm_deals d ON t.object_slug = 'deal' AND d.org_id = t.org_id AND d.id = t.record_id
+               WHERE t.status = 'open'
                ORDER BY
-                 CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
-                 due_at ASC NULLS LAST,
-                 created_at DESC
+                 CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
+                 t.due_at ASC NULLS LAST,
+                 t.created_at DESC
                LIMIT 30
              ) t
            ), '[]'::jsonb),
            'recentActivities', COALESCE((
              SELECT jsonb_agg(row_to_json(t))
              FROM (
-               SELECT id, object_slug, record_id, kind, summary, actor_kind, actor_id,
-                      ledger_action_id, ledger_receipt_id, occurred_at
-               FROM public.crm_activities
-               ORDER BY occurred_at DESC, id DESC
+               SELECT a.id, a.object_slug, a.record_id, a.kind, a.summary, a.actor_kind, a.actor_id,
+                      a.ledger_action_id, a.ledger_receipt_id, a.occurred_at,
+                      d.owner_id AS deal_owner_id
+               FROM public.crm_activities a
+               LEFT JOIN public.crm_deals d ON a.object_slug = 'deal' AND d.org_id = a.org_id AND d.id = a.record_id
+               ORDER BY a.occurred_at DESC, a.id DESC
                LIMIT 25
              ) t
            ), '[]'::jsonb),
@@ -6890,80 +7211,112 @@ export class CrmRepository {
            'meetingPreps', COALESCE((
              SELECT jsonb_agg(row_to_json(t))
              FROM (
-               SELECT *
-               FROM public.crm_meeting_preps
-               ORDER BY updated_at DESC, id DESC
+               SELECT mp.*, d.owner_id AS deal_owner_id
+               FROM public.crm_meeting_preps mp
+               LEFT JOIN public.crm_deals d ON mp.object_slug = 'deal' AND d.org_id = mp.org_id AND d.id = mp.record_id
+               ORDER BY mp.updated_at DESC, mp.id DESC
                LIMIT 20
              ) t
            ), '[]'::jsonb)
          ) AS payload`,
-      );
+      [rbac.rowScope, rbac.actorId, rbac.teamMemberIds, rbac.isAdmin, rbac.uuidTeamIds, dealsLimit],
+    );
 
-      const p = res.rows[0]!.payload;
-      const openDeals = p.deals.map(hydrateNumericCols);
-      const money = summarizeDealMoney(openDeals);
-      const rottingDeals: Array<Record<string, unknown>> = [];
+    const p = res.rows[0]!.payload;
+    const openSummary = buildCurrencyTotalsSummary(p.openCurrencyTotals ?? []);
+    const hydrateDeal = (raw: Record<string, unknown>) => hydrateBoardDealRow(raw).deal;
+    const openDeals = (p.openDeals ?? []).map(hydrateDeal);
+    const rottingDeals = (p.rottingDeals ?? []).map(hydrateDeal);
+    const pendingQuotes = (p.pendingQuotes ?? []).map(hydrateNumericCols);
+    const agentProposals = (p.agentProposals ?? []).map(hydrateNumericCols);
 
-      for (const d of openDeals) {
-        const daysInStage = Math.floor(Number(d.days_in_stage ?? 0));
-        const rottingDays = Number(d.rotting_days ?? 14);
-        if (daysInStage >= rottingDays) {
-          rottingDeals.push({ ...d, days_in_stage: daysInStage, rotting_days: rottingDays });
-        }
-      }
-
-      const pendingQuotes = p.pendingQuotes.map(hydrateNumericCols);
-      const agentProposals = (p.agentProposals ?? []).map(hydrateNumericCols);
-
-      return {
-        generatedAt: new Date().toISOString(),
-        summary: {
-          openDealsCount: p.deals.length,
-          openPipelineCents: money.rawCents,
-          weightedPipelineCents: money.weightedCents,
-          rottingDealsCount: rottingDeals.length,
-          openTasksCount: p.openTasks.length,
-          pendingDecisionsCount: pendingQuotes.length + agentProposals.length + rottingDeals.length,
-          currency: money.currency,
-        },
-        pendingQuotes,
-        agentProposals,
-        openDeals,
-        rottingDeals,
-        openTasks: p.openTasks,
-        recentActivities: p.recentActivities,
-        upcomingBookings: p.upcomingBookings,
-        onboardingCounts: {
-          mailboxCount: Number(p.onboardingCounts?.mailboxCount ?? 0),
-          agentCount: Number(p.onboardingCounts?.agentCount ?? 0),
-          evalRunCount: Number(p.onboardingCounts?.evalRunCount ?? 0),
-        },
-        pendingCaptures: p.pendingCaptures ?? [],
-        pendingCaptureCount: Number(p.pendingCaptureCount ?? (p.pendingCaptures?.length ?? 0)),
-        meetingPreps: p.meetingPreps ?? [],
-      };
+    return {
+      generatedAt: new Date().toISOString(),
+      sqlScopedSummary: true,
+      summary: {
+        openDealsCount: openSummary.dealCount,
+        openPipelineCents: openSummary.rawCents,
+        weightedPipelineCents: openSummary.weightedCents,
+        rottingDealsCount: openSummary.rottingCount,
+        openTasksCount: p.openTasks.length,
+        pendingDecisionsCount: pendingQuotes.length + agentProposals.length + openSummary.rottingCount,
+        currency: openSummary.currency,
+        openTotalsByCurrency: openSummary.totalsByCurrency,
+      },
+      pendingQuotes,
+      agentProposals,
+      openDeals,
+      rottingDeals,
+      openTasks: p.openTasks,
+      recentActivities: p.recentActivities,
+      upcomingBookings: p.upcomingBookings,
+      onboardingCounts: {
+        mailboxCount: Number(p.onboardingCounts?.mailboxCount ?? 0),
+        agentCount: Number(p.onboardingCounts?.agentCount ?? 0),
+        evalRunCount: Number(p.onboardingCounts?.evalRunCount ?? 0),
+      },
+      pendingCaptures: p.pendingCaptures ?? [],
+      pendingCaptureCount: Number(p.pendingCaptureCount ?? (p.pendingCaptures?.length ?? 0)),
+      meetingPreps: p.meetingPreps ?? [],
+    };
   }
 
   async getPipelineBoard(
     ctx: ActorContext,
     pipelineSlug?: string,
+    opts: PipelineBoardOptions = {},
   ): Promise<{
+    sqlScopedAggregates: true;
+    paginated: true;
+    stageLimit: number;
+    sort: PipelineBoardSort;
+    availableOwners: string[];
     pipeline: Record<string, unknown>;
     availablePipelines: Array<{ slug: string; name: string; is_default: boolean }>;
-    totals: { dealCount: number } & ReturnType<typeof summarizeDealMoney>;
+    totals: {
+      dealCount: number;
+      openDealCount: number;
+      rottingCount: number;
+      rawCents: number | null;
+      weightedCents: number | null;
+      currency: string | null;
+      totalsByCurrency: PipelineTotalsByCurrency;
+      openTotalsByCurrency: PipelineTotalsByCurrency;
+    };
     columns: Array<{
       stage: Record<string, unknown>;
       dealCount: number;
+      rottingCount: number;
       rawCents: number | null;
       weightedCents: number | null;
+      totalsByCurrency: PipelineTotalsByCurrency;
+      nextCursor: string | null;
+      hasMore: boolean;
       deals: Array<Record<string, unknown>>;
     }>;
   }> {
+    const sort: PipelineBoardSort = opts.sort === 'updated_desc' ? 'updated_desc' : 'amount_desc';
+    const stageLimit =
+      opts.stageLimit === undefined
+        ? 25
+        : Math.max(0, Math.min(200, Math.trunc(Number(opts.stageLimit) || 0)));
+    const rbac = resolvePipelineRbacParams(ctx, opts.rbacScope);
+    const ownerId = opts.ownerId?.trim() || null;
+    const rawQ = opts.q?.trim() || '';
+    const qPattern = rawQ ? `%${escapeSqlLikePattern(rawQ)}%` : null;
+    const rottingOnly = Boolean(opts.rottingOnly);
+    const orderBySql =
+      sort === 'updated_desc' ? 'sd.updated_at DESC, sd.id DESC' : 'sd.amount_cents DESC, sd.id DESC';
+
     const res = await withOrgReadQuery<{
       payload: {
         availablePipelines: Array<{ id: string; slug: string; name: string; is_default: boolean }>;
         chosen: { id: string; slug: string; name: string; is_default: boolean } | null;
         stages: Array<Record<string, unknown>>;
+        availableOwners: string[];
+        stageCurrencyTotals: Array<RawCurrencyTotalRow & { stage_slug: string }>;
+        allCurrencyTotals: RawCurrencyTotalRow[];
+        openCurrencyTotals: RawCurrencyTotalRow[];
         deals: Array<Record<string, unknown>>;
       };
     }>(
@@ -6983,107 +7336,476 @@ export class CrmRepository {
            ORDER BY ${canonicalDefaultPipelineOrderSql()}
            LIMIT 1
          ),
-         deal_links AS (
-           SELECT source_record_id, COUNT(*)::int AS cnt
-           FROM public.crm_record_links
-           WHERE source_object_slug = 'deal'
-           GROUP BY source_record_id
+         chosen_stages AS (
+           SELECT s.id, s.slug, s.name, s.position, s.probability_bps, s.stage_category, s.rotting_days, s.stage_gate_json
+           FROM public.crm_pipeline_stages s
+           JOIN chosen_pip cp ON cp.id = s.pipeline_id
+           ORDER BY s.position ASC, s.slug ASC
+         ),
+         rbac_deals AS (
+           SELECT
+             d.id, d.title, d.pipeline_slug, d.stage_slug, d.status,
+             COALESCE(d.amount_cents, 0)::bigint AS amount_cents,
+             UPPER(COALESCE(NULLIF(BTRIM(d.currency), ''), 'USD')) AS currency,
+             CASE
+               WHEN COALESCE(s.stage_category, 'open') = 'lost' THEN 0
+               WHEN COALESCE(s.stage_category, 'open') = 'won' THEN 10000
+               ELSE COALESCE(d.probability_bps, s.probability_bps, 0)
+             END::integer AS probability_bps,
+             d.close_date, d.owner_id, d.company_id, d.stage_entered_at, d.updated_at,
+             to_char(d.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS _cursor_updated_at,
+             d.custom_fields,
+             c.name AS company_name,
+             c.domain_norm AS company_domain,
+             FLOOR(EXTRACT(EPOCH FROM (now() - d.stage_entered_at)) / 86400.0)::integer AS days_in_stage,
+             (
+               d.status = 'open'
+               AND COALESCE(s.stage_category, 'open') = 'open'
+               AND s.rotting_days IS NOT NULL
+               AND FLOOR(EXTRACT(EPOCH FROM (now() - d.stage_entered_at)) / 86400.0) >= s.rotting_days
+             ) AS is_rotting,
+             ROUND(
+               (
+                 COALESCE(d.amount_cents, 0)::numeric *
+                 (
+                   CASE
+                     WHEN COALESCE(s.stage_category, 'open') = 'lost' THEN 0
+                     WHEN COALESCE(s.stage_category, 'open') = 'won' THEN 10000
+                     ELSE COALESCE(d.probability_bps, s.probability_bps, 0)
+                   END
+                 )::numeric
+               ) / 10000.0
+             )::bigint AS weighted_cents
+           FROM public.crm_deals d
+           JOIN chosen_pip cp ON cp.slug = d.pipeline_slug
+           LEFT JOIN chosen_stages s ON s.slug = d.stage_slug
+           LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id
+           WHERE d.archived_at IS NULL
+             AND (
+               $5::boolean
+               OR d.visibility_scope = 'org'
+               OR ($3::text <> '' AND d.owner_id = $3::text)
+               OR (d.visibility_scope IN ('team', 'team_only') AND cardinality($6::uuid[]) > 0 AND d.team_id = ANY($6::uuid[]))
+             )
+             AND (
+               $2::text = 'all'
+               OR (
+                 d.owner_id IS NOT NULL
+                 AND d.owner_id <> ''
+                 AND (
+                   ($2::text = 'owned' AND d.owner_id = $3::text)
+                   OR ($2::text = 'team' AND (d.owner_id = $3::text OR d.owner_id = ANY($4::text[])))
+                 )
+               )
+             )
+         ),
+         available_owners AS (
+           SELECT DISTINCT owner_id
+           FROM rbac_deals
+           WHERE owner_id IS NOT NULL AND owner_id <> ''
+           ORDER BY owner_id ASC
+         ),
+         scoped_deals AS (
+           SELECT *
+           FROM rbac_deals rd
+           WHERE ($7::text IS NULL OR rd.owner_id = $7::text)
+             AND (
+               $8::text IS NULL
+               OR ($11::boolean AND rd.title ILIKE $8::text ESCAPE '\\')
+               OR ($12::boolean AND rd.company_name ILIKE $8::text ESCAPE '\\')
+             )
+             AND (NOT $9::boolean OR rd.is_rotting)
+         ),
+         stage_currency_totals AS (
+           SELECT
+             stage_slug,
+             currency,
+             COUNT(*)::int AS deal_count,
+             COALESCE(SUM(amount_cents), 0)::bigint::text AS raw_cents,
+             COALESCE(SUM(weighted_cents), 0)::bigint::text AS weighted_cents,
+             COUNT(*) FILTER (WHERE is_rotting)::int AS rotting_count
+           FROM scoped_deals
+           GROUP BY stage_slug, currency
+         ),
+         all_currency_totals AS (
+           SELECT
+             currency,
+             COUNT(*)::int AS deal_count,
+             COALESCE(SUM(amount_cents), 0)::bigint::text AS raw_cents,
+             COALESCE(SUM(weighted_cents), 0)::bigint::text AS weighted_cents,
+             COUNT(*) FILTER (WHERE is_rotting)::int AS rotting_count
+           FROM scoped_deals
+           GROUP BY currency
+         ),
+         open_currency_totals AS (
+           SELECT
+             currency,
+             COUNT(*)::int AS deal_count,
+             COALESCE(SUM(amount_cents), 0)::bigint::text AS raw_cents,
+             COALESCE(SUM(weighted_cents), 0)::bigint::text AS weighted_cents,
+             COUNT(*) FILTER (WHERE is_rotting)::int AS rotting_count
+           FROM scoped_deals
+           WHERE status = 'open'
+           GROUP BY currency
+         ),
+         page_deals AS (
+           SELECT *
+           FROM (
+             SELECT
+               sd.*,
+               ROW_NUMBER() OVER (PARTITION BY sd.stage_slug ORDER BY ${orderBySql}) AS _rn
+             FROM scoped_deals sd
+           ) ranked
+           WHERE $10::int > 0 AND ranked._rn <= ($10::int + 1)
+         ),
+         page_deal_links AS (
+           SELECT l.source_record_id, COUNT(*)::int AS cnt
+           FROM public.crm_record_links l
+           WHERE l.source_object_slug = 'deal'
+             AND l.source_record_id = ANY(ARRAY(SELECT id FROM page_deals))
+           GROUP BY l.source_record_id
          )
          SELECT jsonb_build_object(
            'availablePipelines', COALESCE((SELECT jsonb_agg(row_to_json(all_pips)) FROM all_pips), '[]'::jsonb),
            'chosen', (SELECT row_to_json(chosen_pip) FROM chosen_pip LIMIT 1),
-           'stages', COALESCE((
-             SELECT jsonb_agg(row_to_json(t))
-             FROM (
-               SELECT s.id, s.slug, s.name, s.position, s.probability_bps, s.stage_category, s.rotting_days, s.stage_gate_json
-               FROM public.crm_pipeline_stages s
-               JOIN chosen_pip cp ON cp.id = s.pipeline_id
-               ORDER BY s.position ASC, s.slug ASC
-             ) t
-           ), '[]'::jsonb),
+           'stages', COALESCE((SELECT jsonb_agg(row_to_json(chosen_stages)) FROM chosen_stages), '[]'::jsonb),
+           'availableOwners', COALESCE((SELECT jsonb_agg(owner_id ORDER BY owner_id ASC) FROM available_owners), '[]'::jsonb),
+           'stageCurrencyTotals', COALESCE((SELECT jsonb_agg(row_to_json(stage_currency_totals)) FROM stage_currency_totals), '[]'::jsonb),
+           'allCurrencyTotals', COALESCE((SELECT jsonb_agg(row_to_json(all_currency_totals)) FROM all_currency_totals), '[]'::jsonb),
+           'openCurrencyTotals', COALESCE((SELECT jsonb_agg(row_to_json(open_currency_totals)) FROM open_currency_totals), '[]'::jsonb),
            'deals', COALESCE((
-             SELECT jsonb_agg(row_to_json(t))
+             SELECT jsonb_agg(row_to_json(t) ORDER BY t.stage_slug, t._rn)
              FROM (
-               SELECT d.id, d.title, d.pipeline_slug, d.stage_slug, d.status, d.amount_cents, d.currency,
-                      d.probability_bps, d.close_date, d.owner_id, d.company_id, d.stage_entered_at,
-                      d.custom_fields,
-                      c.name AS company_name,
-                      c.domain_norm AS company_domain,
-                      EXTRACT(EPOCH FROM (now() - d.stage_entered_at)) / 86400.0 AS days_in_stage,
-                      COALESCE(dl.cnt, 0) AS linked_count
-               FROM public.crm_deals d
-               JOIN chosen_pip cp ON cp.slug = d.pipeline_slug
-               LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id
-               LEFT JOIN deal_links dl ON dl.source_record_id = d.id
-               WHERE d.archived_at IS NULL
-               ORDER BY d.amount_cents DESC, d.id DESC
+               SELECT
+                 pd.id, pd.title, pd.pipeline_slug, pd.stage_slug, pd.status,
+                 pd.amount_cents::text AS amount_cents, pd.currency, pd.probability_bps,
+                 pd.close_date, pd.owner_id, pd.company_id, pd.stage_entered_at, pd.updated_at,
+                 pd._cursor_updated_at, pd.custom_fields, pd.company_name, pd.company_domain,
+                 pd.days_in_stage, pd.is_rotting, pd.weighted_cents::text AS weighted_cents,
+                 COALESCE(dl.cnt, 0) AS linked_count,
+                 pd._rn
+               FROM page_deals pd
+               LEFT JOIN page_deal_links dl ON dl.source_record_id = pd.id
              ) t
            ), '[]'::jsonb)
          ) AS payload`,
-        [pipelineSlug ?? null],
-      );
+      [
+        pipelineSlug ?? null,
+        rbac.rowScope,
+        rbac.actorId,
+        rbac.teamMemberIds,
+        rbac.isAdmin,
+        rbac.uuidTeamIds,
+        ownerId,
+        qPattern,
+        rottingOnly,
+        stageLimit,
+        rbac.canSearchTitle,
+        rbac.canSearchCompanyName,
+      ],
+    );
 
-      const { availablePipelines, chosen, stages, deals: rawDeals } = res.rows[0]!.payload;
-      if (availablePipelines.length === 0) {
-        throw new CrmDomainError(404, 'NO_PIPELINES', 'No pipelines configured. Apply a CRM config pack first.');
-      }
-      if (!chosen) {
-        throw new CrmDomainError(404, 'PIPELINE_NOT_FOUND', `Pipeline '${pipelineSlug}' not found`);
-      }
+    const {
+      availablePipelines,
+      chosen,
+      stages,
+      availableOwners,
+      stageCurrencyTotals,
+      allCurrencyTotals,
+      openCurrencyTotals,
+      deals: rawDeals,
+    } = res.rows[0]!.payload;
 
-      const dealsByStage = new Map<string, Array<Record<string, unknown>>>();
+    if (availablePipelines.length === 0) {
+      throw new CrmDomainError(404, 'NO_PIPELINES', 'No pipelines configured. Apply a CRM config pack first.');
+    }
+    if (!chosen) {
+      throw new CrmDomainError(404, 'PIPELINE_NOT_FOUND', `Pipeline '${pipelineSlug}' not found`);
+    }
 
-      for (const raw of rawDeals) {
-        const d = hydrateNumericCols(raw);
-        const stSlug = String(d.stage_slug);
-        const list = dealsByStage.get(stSlug) ?? [];
-        list.push(d);
-        dealsByStage.set(stSlug, list);
-      }
+    const stageTotalsBySlug = new Map<string, RawCurrencyTotalRow[]>();
+    for (const row of stageCurrencyTotals ?? []) {
+      const slug = String(row.stage_slug);
+      const list = stageTotalsBySlug.get(slug) ?? [];
+      list.push(row);
+      stageTotalsBySlug.set(slug, list);
+    }
 
-      const columns = stages.map((rawStage) => {
-        const stage = hydrateNumericCols(rawStage);
-        const stSlug = String(stage.slug);
-        const stageCat = String(stage.stage_category ?? 'open');
-        const stageProb = Number(stage.probability_bps ?? 0);
-        const rottingDays = stage.rotting_days ? Number(stage.rotting_days) : null;
-        const deals: Array<Record<string, unknown>> = (dealsByStage.get(stSlug) ?? []).map((d) => {
-          const daysInStage = Math.floor(Number(d.days_in_stage ?? 0));
-          const isRotting =
-            d.status === 'open' && stageCat === 'open' && rottingDays !== null && daysInStage >= rottingDays;
-          const amount = Number(d.amount_cents ?? 0);
-          const prob =
-            stageCat === 'lost' ? 0 : stageCat === 'won' ? 10000 : Number(d.probability_bps ?? stageProb);
-          const weighted = Math.round((amount * prob) / 10000);
-          return {
-            ...d,
-            probability_bps: prob,
-            days_in_stage: daysInStage,
-            is_rotting: isRotting,
-            weighted_cents: weighted,
-          };
+    const dealsByStage = new Map<string, Array<{ deal: Record<string, unknown>; cursorUpdatedAt: string }>>();
+    for (const raw of rawDeals ?? []) {
+      const hydrated = hydrateBoardDealRow(raw);
+      const stSlug = String(hydrated.deal.stage_slug);
+      const list = dealsByStage.get(stSlug) ?? [];
+      list.push(hydrated);
+      dealsByStage.set(stSlug, list);
+    }
+
+    const columns = stages.map((rawStage) => {
+      const stage = hydrateNumericCols(rawStage);
+      const stSlug = String(stage.slug);
+      const colSummary = buildCurrencyTotalsSummary(stageTotalsBySlug.get(stSlug) ?? []);
+      const stageRows = dealsByStage.get(stSlug) ?? [];
+      const hasMore = stageLimit === 0 ? colSummary.dealCount > 0 : stageRows.length > stageLimit;
+      const pageRows = stageLimit === 0 ? [] : stageRows.slice(0, stageLimit);
+      let nextCursor: string | null = null;
+      if (stageLimit > 0 && hasMore && pageRows.length > 0) {
+        const last = pageRows[pageRows.length - 1]!;
+        nextCursor = encodePipelineStageCursor({
+          s: sort,
+          v:
+            sort === 'updated_desc'
+              ? last.cursorUpdatedAt
+              : typeof last.deal.amount_cents === 'string'
+                ? last.deal.amount_cents
+                : Number(last.deal.amount_cents ?? 0),
+          id: String(last.deal.id),
         });
-
-        const { rawCents, weightedCents } = summarizeDealMoney(deals);
-
-        return {
-          stage,
-          dealCount: deals.length,
-          rawCents,
-          weightedCents,
-          deals,
-        };
-      });
+      }
 
       return {
-        pipeline: chosen,
-        availablePipelines: availablePipelines.map(({ slug, name, is_default }) => ({ slug, name, is_default })),
-        totals: {
-          dealCount: rawDeals.length,
-          ...summarizeDealMoney(columns.flatMap((column) => column.deals)),
-        },
-        columns,
+        stage,
+        dealCount: colSummary.dealCount,
+        rottingCount: colSummary.rottingCount,
+        rawCents: colSummary.rawCents,
+        weightedCents: colSummary.weightedCents,
+        totalsByCurrency: colSummary.totalsByCurrency,
+        nextCursor,
+        hasMore,
+        deals: pageRows.map((r) => r.deal),
       };
+    });
+
+    const allSummary = buildCurrencyTotalsSummary(allCurrencyTotals ?? []);
+    const openSummary = buildCurrencyTotalsSummary(openCurrencyTotals ?? []);
+
+    return {
+      sqlScopedAggregates: true,
+      paginated: true,
+      stageLimit,
+      sort,
+      availableOwners: Array.isArray(availableOwners) ? availableOwners.map(String) : [],
+      pipeline: chosen,
+      availablePipelines: availablePipelines.map(({ slug, name, is_default }) => ({ slug, name, is_default })),
+      totals: {
+        dealCount: allSummary.dealCount,
+        openDealCount: openSummary.dealCount,
+        rottingCount: allSummary.rottingCount,
+        rawCents: allSummary.rawCents,
+        weightedCents: allSummary.weightedCents,
+        currency: allSummary.currency,
+        totalsByCurrency: allSummary.totalsByCurrency,
+        openTotalsByCurrency: openSummary.totalsByCurrency,
+      },
+      columns,
+    };
+  }
+
+  async listPipelineStageDeals(
+    ctx: ActorContext,
+    pipelineSlug: string,
+    stageSlug: string,
+    opts: PipelineStageDealsOptions = {},
+  ): Promise<{
+    pipeline_slug: string;
+    stage_slug: string;
+    deals: Array<Record<string, unknown>>;
+    next_cursor: string | null;
+    has_more: boolean;
+  }> {
+    const sort: PipelineBoardSort = opts.sort === 'updated_desc' ? 'updated_desc' : 'amount_desc';
+    const limit =
+      opts.limit === undefined ? 25 : Math.max(1, Math.min(200, Math.trunc(Number(opts.limit) || 25)));
+    const decodedCursor = opts.cursor?.trim() ? decodePipelineStageCursor(opts.cursor.trim(), sort) : null;
+    const rbac = resolvePipelineRbacParams(ctx, opts.rbacScope);
+    const ownerId = opts.ownerId?.trim() || null;
+    const rawQ = opts.q?.trim() || '';
+    const qPattern = rawQ ? `%${escapeSqlLikePattern(rawQ)}%` : null;
+    const rottingOnly = Boolean(opts.rottingOnly);
+
+    const keysetPredicateSql =
+      sort === 'updated_desc'
+        ? '($12::uuid IS NULL OR (d.updated_at, d.id) < ($13::timestamptz, $12::uuid))'
+        : '($12::uuid IS NULL OR (d.amount_cents, d.id) < ($13::bigint, $12::uuid))';
+    const cursorSortParam =
+      sort === 'updated_desc' ? (decodedCursor?.updatedAt ?? null) : (decodedCursor?.amountCents ?? null);
+    const orderBySql = sort === 'updated_desc' ? 'd.updated_at DESC, d.id DESC' : 'd.amount_cents DESC, d.id DESC';
+
+    const res = await withOrgReadQuery<{
+      payload: {
+        pipelineFound: boolean;
+        stageFound: boolean;
+        deals: Array<Record<string, unknown>>;
+      };
+    }>(
+      this.pool,
+      ctx.orgId,
+      `WITH chosen_pip AS (
+           SELECT id, slug
+           FROM public.crm_pipelines
+           WHERE archived_at IS NULL AND slug = $1::text
+           LIMIT 1
+         ),
+         chosen_stage AS (
+           SELECT s.id, s.slug, s.name, s.position, s.probability_bps, s.stage_category, s.rotting_days
+           FROM public.crm_pipeline_stages s
+           JOIN chosen_pip cp ON cp.id = s.pipeline_id
+           WHERE s.slug = $2::text
+           LIMIT 1
+         ),
+         page_deals AS (
+           SELECT
+             d.id, d.title, d.pipeline_slug, d.stage_slug, d.status,
+             COALESCE(d.amount_cents, 0)::bigint AS amount_cents,
+             UPPER(COALESCE(NULLIF(BTRIM(d.currency), ''), 'USD')) AS currency,
+             CASE
+               WHEN COALESCE(cs.stage_category, 'open') = 'lost' THEN 0
+               WHEN COALESCE(cs.stage_category, 'open') = 'won' THEN 10000
+               ELSE COALESCE(d.probability_bps, cs.probability_bps, 0)
+             END::integer AS probability_bps,
+             d.close_date, d.owner_id, d.company_id, d.stage_entered_at, d.updated_at,
+             to_char(d.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS _cursor_updated_at,
+             d.custom_fields,
+             c.name AS company_name,
+             c.domain_norm AS company_domain,
+             FLOOR(EXTRACT(EPOCH FROM (now() - d.stage_entered_at)) / 86400.0)::integer AS days_in_stage,
+             (
+               d.status = 'open'
+               AND COALESCE(cs.stage_category, 'open') = 'open'
+               AND cs.rotting_days IS NOT NULL
+               AND FLOOR(EXTRACT(EPOCH FROM (now() - d.stage_entered_at)) / 86400.0) >= cs.rotting_days
+             ) AS is_rotting,
+             ROUND(
+               (
+                 COALESCE(d.amount_cents, 0)::numeric *
+                 (
+                   CASE
+                     WHEN COALESCE(cs.stage_category, 'open') = 'lost' THEN 0
+                     WHEN COALESCE(cs.stage_category, 'open') = 'won' THEN 10000
+                     ELSE COALESCE(d.probability_bps, cs.probability_bps, 0)
+                   END
+                 )::numeric
+               ) / 10000.0
+             )::bigint AS weighted_cents,
+             ROW_NUMBER() OVER (ORDER BY ${orderBySql}) AS _rn
+           FROM public.crm_deals d
+           JOIN chosen_pip cp ON cp.slug = d.pipeline_slug
+           JOIN chosen_stage cs ON cs.slug = d.stage_slug
+           LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id
+           WHERE d.archived_at IS NULL
+             AND (
+               $6::boolean
+               OR d.visibility_scope = 'org'
+               OR ($4::text <> '' AND d.owner_id = $4::text)
+               OR (d.visibility_scope IN ('team', 'team_only') AND cardinality($7::uuid[]) > 0 AND d.team_id = ANY($7::uuid[]))
+             )
+             AND (
+               $3::text = 'all'
+               OR (
+                 d.owner_id IS NOT NULL
+                 AND d.owner_id <> ''
+                 AND (
+                   ($3::text = 'owned' AND d.owner_id = $4::text)
+                   OR ($3::text = 'team' AND (d.owner_id = $4::text OR d.owner_id = ANY($5::text[])))
+                 )
+               )
+             )
+             AND ($8::text IS NULL OR d.owner_id = $8::text)
+             AND (
+               $9::text IS NULL
+               OR ($14::boolean AND d.title ILIKE $9::text ESCAPE '\\')
+               OR ($15::boolean AND c.name ILIKE $9::text ESCAPE '\\')
+             )
+             AND (
+               NOT $10::boolean
+               OR (
+                 d.status = 'open'
+                 AND COALESCE(cs.stage_category, 'open') = 'open'
+                 AND cs.rotting_days IS NOT NULL
+                 AND FLOOR(EXTRACT(EPOCH FROM (now() - d.stage_entered_at)) / 86400.0) >= cs.rotting_days
+               )
+             )
+             AND ${keysetPredicateSql}
+           ORDER BY ${orderBySql}
+           LIMIT ($11::int + 1)
+         ),
+         page_deal_links AS (
+           SELECT l.source_record_id, COUNT(*)::int AS cnt
+           FROM public.crm_record_links l
+           WHERE l.source_object_slug = 'deal'
+             AND l.source_record_id = ANY(ARRAY(SELECT id FROM page_deals))
+           GROUP BY l.source_record_id
+         )
+         SELECT jsonb_build_object(
+           'pipelineFound', EXISTS(SELECT 1 FROM chosen_pip),
+           'stageFound', EXISTS(SELECT 1 FROM chosen_stage),
+           'deals', COALESCE((
+             SELECT jsonb_agg(row_to_json(t) ORDER BY t._rn)
+             FROM (
+               SELECT
+                 pd.id, pd.title, pd.pipeline_slug, pd.stage_slug, pd.status,
+                 pd.amount_cents::text AS amount_cents, pd.currency, pd.probability_bps,
+                 pd.close_date, pd.owner_id, pd.company_id, pd.stage_entered_at, pd.updated_at,
+                 pd._cursor_updated_at, pd.custom_fields, pd.company_name, pd.company_domain,
+                 pd.days_in_stage, pd.is_rotting, pd.weighted_cents::text AS weighted_cents,
+                 COALESCE(dl.cnt, 0) AS linked_count,
+                 pd._rn
+               FROM page_deals pd
+               LEFT JOIN page_deal_links dl ON dl.source_record_id = pd.id
+             ) t
+           ), '[]'::jsonb)
+         ) AS payload`,
+      [
+        pipelineSlug,
+        stageSlug,
+        rbac.rowScope,
+        rbac.actorId,
+        rbac.teamMemberIds,
+        rbac.isAdmin,
+        rbac.uuidTeamIds,
+        ownerId,
+        qPattern,
+        rottingOnly,
+        limit,
+        decodedCursor?.id ?? null,
+        cursorSortParam,
+        rbac.canSearchTitle,
+        rbac.canSearchCompanyName,
+      ],
+    );
+
+    const payload = res.rows[0]!.payload;
+    if (!payload.pipelineFound) {
+      throw new CrmDomainError(404, 'PIPELINE_NOT_FOUND', `Pipeline '${pipelineSlug}' not found`);
+    }
+    if (!payload.stageFound) {
+      throw new CrmDomainError(404, 'STAGE_NOT_FOUND', `Stage '${stageSlug}' not found in pipeline '${pipelineSlug}'`);
+    }
+
+    const hydrated = (payload.deals ?? []).map(hydrateBoardDealRow);
+    const hasMore = hydrated.length > limit;
+    const pageRows = hasMore ? hydrated.slice(0, limit) : hydrated;
+    let nextCursor: string | null = null;
+    if (hasMore && pageRows.length > 0) {
+      const last = pageRows[pageRows.length - 1]!;
+      nextCursor = encodePipelineStageCursor({
+        s: sort,
+        v:
+          sort === 'updated_desc'
+            ? last.cursorUpdatedAt
+            : typeof last.deal.amount_cents === 'string'
+              ? last.deal.amount_cents
+              : Number(last.deal.amount_cents ?? 0),
+        id: String(last.deal.id),
+      });
+    }
+
+    return {
+      pipeline_slug: pipelineSlug,
+      stage_slug: stageSlug,
+      deals: pageRows.map((r) => r.deal),
+      next_cursor: nextCursor,
+      has_more: hasMore,
+    };
   }
 
   async getRecordContext(

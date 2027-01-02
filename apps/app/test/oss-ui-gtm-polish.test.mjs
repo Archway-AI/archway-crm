@@ -114,8 +114,13 @@ const { EditRecordDialog } = require('../src/components/EditRecordDialog.tsx');
 const { Record360View } = require('../src/components/Record360View.tsx');
 const { CsvImportWizardDialog } = require('../src/components/CsvImportWizardDialog.tsx');
 const { validateEnrichmentDraft } = require('../src/components/EnrichmentProvidersPanel.tsx');
-const { PipelineBoard } = require('../src/components/PipelineBoard.tsx');
-const { ReportsDashboardView } = require('../src/components/ReportsDashboardView.tsx');
+const { PipelineBoard, adjustCurrencyTotals } = require('../src/components/PipelineBoard.tsx');
+const {
+  ReportsDashboardView,
+  parseBoardStages,
+  parseBoardCurrencyTotals,
+  detectMixedBoardCurrencies,
+} = require('../src/components/ReportsDashboardView.tsx');
 const { TodayWorkspace } = require('../src/components/TodayWorkspace.tsx');
 const { InboxWorkspace } = require('../src/components/InboxWorkspace.tsx');
 const { DirectoryView } = require('../src/components/DirectoryView.tsx');
@@ -429,6 +434,240 @@ describe('PipelineBoard inline filters and Today auth error banner', () => {
     );
     assert.match(html, /aria-label="Filter deals"/);
     assert.match(html, /Rotting only \(1\)/);
+  });
+
+  it('renders server-authoritative multi-currency totals, Load more buttons, and availableOwners on paginated PipelineBoard', () => {
+    const { formatTotalsByCurrency } = require('../src/lib/format.ts');
+    assert.equal(
+      formatTotalsByCurrency(
+        {
+          USD: { dealCount: 10, rawCents: 12_000_000, weightedCents: 6_000_000 },
+          EUR: { dealCount: 4, rawCents: 4_500_000, weightedCents: 2_250_000 },
+          JPY: { dealCount: 2, rawCents: 25_000, weightedCents: 12_500 },
+        },
+        'rawCents',
+      ),
+      '€45,000 · ¥25,000 · $120,000',
+    );
+    assert.equal(formatTotalsByCurrency({}, 'rawCents'), '-');
+
+    const html = renderToStaticMarkup(
+      createElement(PipelineBoard, {
+        initialBoard: {
+          source: 'live',
+          sqlScopedAggregates: true,
+          paginated: true,
+          stageLimit: 1,
+          sort: 'amount_desc',
+          availableOwners: ['alice', 'zara'],
+          pipeline: { id: 'pip_1', slug: 'sales', name: 'Sales' },
+          availablePipelines: [{ slug: 'sales', name: 'Sales', is_default: true }],
+          totals: {
+            dealCount: 40,
+            openDealCount: 35,
+            rottingCount: 6,
+            rawCents: null,
+            weightedCents: null,
+            currency: null,
+            totalsByCurrency: {
+              USD: { dealCount: 30, rawCents: 12_000_000, weightedCents: 6_000_000, rottingCount: 4 },
+              JPY: { dealCount: 10, rawCents: 25_000, weightedCents: 12_500, rottingCount: 2 },
+            },
+            openTotalsByCurrency: {
+              USD: { dealCount: 25, rawCents: 10_000_000, weightedCents: 5_000_000, rottingCount: 4 },
+              JPY: { dealCount: 10, rawCents: 25_000, weightedCents: 12_500, rottingCount: 2 },
+            },
+          },
+          columns: [
+            {
+              stage: { slug: 'proposal', name: 'Proposal', probability_bps: 5000, stage_category: 'open', rotting_days: 14 },
+              dealCount: 27,
+              rottingCount: 6,
+              rawCents: null,
+              weightedCents: null,
+              totalsByCurrency: {
+                USD: { dealCount: 17, rawCents: 8_000_000, weightedCents: 4_000_000, rottingCount: 4 },
+                JPY: { dealCount: 10, rawCents: 25_000, weightedCents: 12_500, rottingCount: 2 },
+              },
+              nextCursor: 'eyJzIjoiYW1vdW50X2Rlc2MiLCJ2IjoxMDAwMDAsImlkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIn0',
+              hasMore: true,
+              deals: [
+                {
+                  id: 'd1',
+                  title: 'Acme Pro',
+                  company_name: 'Acme',
+                  owner_id: 'alice',
+                  stage_slug: 'proposal',
+                  status: 'open',
+                  amount_cents: 100000,
+                  weighted_cents: 50000,
+                  currency: 'USD',
+                  is_rotting: true,
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    assert.match(html, /35 deals/);
+    assert.match(html, /¥25,000 · \$100,000/);
+    assert.match(html, /Rotting only \(6\)/);
+    assert.match(html, /Load more \(26 remaining\)/);
+  });
+
+  it('uses authoritative totalsByCurrency on ReportsDashboardView stage chart and detects mixed currencies past card #25', () => {
+    const usdPageDeals = Array.from({ length: 25 }, (_, i) => ({
+      id: `d_open_${i}`,
+      title: `Open Deal ${i}`,
+      status: 'open',
+      amount_cents: 200_000,
+      currency: 'USD',
+    }));
+    const wonUsdPageDeals = Array.from({ length: 25 }, (_, i) => ({
+      id: `d_won_${i}`,
+      title: `Won Deal ${i}`,
+      status: 'won',
+      amount_cents: 400_000,
+      currency: 'USD',
+    }));
+    const paginatedBoard = {
+      sqlScopedAggregates: true,
+      paginated: true,
+      stageLimit: 25,
+      totals: {
+        dealCount: 56,
+        openDealCount: 30,
+        rottingCount: 0,
+        rawCents: null,
+        weightedCents: null,
+        currency: null,
+        totalsByCurrency: {
+          USD: { dealCount: 50, rawCents: 15_000_000, weightedCents: 12_500_000 },
+          EUR: { dealCount: 5, rawCents: 2_000_000, weightedCents: 1_000_000 },
+          GBP: { dealCount: 1, rawCents: 400_000, weightedCents: 400_000 },
+        },
+        openTotalsByCurrency: {
+          USD: { dealCount: 25, rawCents: 5_000_000, weightedCents: 2_500_000 },
+          EUR: { dealCount: 5, rawCents: 2_000_000, weightedCents: 1_000_000 },
+        },
+      },
+      columns: [
+        {
+          stage: { slug: 'proposal', name: 'Proposal', probability_bps: 5000, stage_category: 'open' },
+          dealCount: 30,
+          rawCents: null,
+          weightedCents: null,
+          totalsByCurrency: {
+            USD: { dealCount: 25, rawCents: 5_000_000, weightedCents: 2_500_000 },
+            EUR: { dealCount: 5, rawCents: 2_000_000, weightedCents: 1_000_000 },
+          },
+          hasMore: true,
+          nextCursor: 'cursor_proposal_2',
+          deals: usdPageDeals,
+        },
+        {
+          stage: { slug: 'closed_won', name: 'Closed Won', probability_bps: 10000, stage_category: 'won' },
+          dealCount: 26,
+          rawCents: null,
+          weightedCents: null,
+          totalsByCurrency: {
+            USD: { dealCount: 25, rawCents: 10_000_000, weightedCents: 10_000_000 },
+            GBP: { dealCount: 1, rawCents: 400_000, weightedCents: 400_000 },
+          },
+          hasMore: true,
+          nextCursor: 'cursor_won_2',
+          deals: wonUsdPageDeals,
+        },
+      ],
+    };
+
+    const parsedStages = parseBoardStages(paginatedBoard);
+    assert.equal(parsedStages.length, 2);
+    assert.equal(parsedStages[0].deal_count, 30);
+    assert.deepEqual(parsedStages[0].amounts, ['€20,000 EUR', '$50,000 USD']);
+    assert.deepEqual(parsedStages[1].amounts, ['£4,000 GBP', '$100,000 USD']);
+
+    const mixed = detectMixedBoardCurrencies(parsedStages, parseBoardCurrencyTotals(paginatedBoard));
+    assert.deepEqual(mixed, { mixedOpen: true, mixedWon: true });
+
+    // Single-currency won + EUR closed_lost must NOT false-positive mixedWon
+    const nonMixedWonBoard = {
+      totals: {
+        totalsByCurrency: {
+          USD: { dealCount: 15, rawCents: 1_500_000, weightedCents: 1_000_000 },
+          EUR: { dealCount: 2, rawCents: 200_000, weightedCents: 0 },
+        },
+        openTotalsByCurrency: {
+          USD: { dealCount: 10, rawCents: 1_000_000, weightedCents: 500_000 },
+        },
+      },
+      columns: [
+        {
+          stage: { slug: 'proposal', name: 'Proposal', stage_category: 'open' },
+          dealCount: 10,
+          totalsByCurrency: { USD: { dealCount: 10, rawCents: 1_000_000, weightedCents: 500_000 } },
+          deals: [],
+        },
+        {
+          stage: { slug: 'closed_won', name: 'Closed Won', stage_category: 'won' },
+          dealCount: 5,
+          totalsByCurrency: { USD: { dealCount: 5, rawCents: 500_000, weightedCents: 500_000 } },
+          deals: [],
+        },
+        {
+          stage: { slug: 'closed_lost', name: 'Closed Lost', stage_category: 'lost' },
+          dealCount: 2,
+          totalsByCurrency: { EUR: { dealCount: 2, rawCents: 200_000, weightedCents: 0 } },
+          deals: [],
+        },
+      ],
+    };
+    assert.deepEqual(
+      detectMixedBoardCurrencies(parseBoardStages(nonMixedWonBoard), parseBoardCurrencyTotals(nonMixedWonBoard)),
+      { mixedOpen: false, mixedWon: false },
+    );
+
+    const html = renderToStaticMarkup(
+      createElement(ReportsDashboardView, {
+        initialData: {
+          ok: true,
+          board: paginatedBoard,
+          measures: {
+            open_pipeline_cents: 7_000_000,
+            weighted_pipeline_cents: 3_500_000,
+            closed_won_revenue_cents: 10_400_000,
+            deals_created: 56,
+            deals_won: 26,
+            deals_lost: 0,
+            win_rate_bps: 10000,
+            quotes_issued: 0,
+            quotes_accepted: 0,
+            quote_acceptance_rate_bps: null,
+            bookings_confirmed: 0,
+          },
+        },
+      }),
+    );
+    assert.match(html, /Proposal.*30 deals.*€20,000 EUR.*\$50,000 USD/s);
+    assert.match(html, /Closed Won.*26 deals.*£4,000 GBP.*\$100,000 USD/s);
+    // Open deals, Expected, and Won all trigger the multi-currency guard even though card #1-#25 were USD-only
+    assert.equal((html.match(/Multiple currencies/g) ?? []).length, 3);
+  });
+
+  it('adjustCurrencyTotals skips concealed currency or amount deltas without fabricating USD', () => {
+    const emptyHidden = {};
+    assert.deepEqual(adjustCurrencyTotals(emptyHidden, undefined, 1, 50_000, 25_000, 0, true), {});
+    assert.deepEqual(adjustCurrencyTotals(emptyHidden, '', 1, 50_000, 25_000, 0, true), {});
+    assert.deepEqual(adjustCurrencyTotals(emptyHidden, null, 1, 50_000, 25_000, 0, true), {});
+    const existing = { USD: { dealCount: 3, rawCents: 0, weightedCents: 0 } };
+    assert.deepEqual(adjustCurrencyTotals(existing, 'USD', 1, 0, 0, 0, false), existing);
+    const updated = adjustCurrencyTotals(existing, 'EUR', 1, 100_000, 50_000, 0, true);
+    assert.deepEqual(updated, {
+      USD: { dealCount: 3, rawCents: 0, weightedCents: 0 },
+      EUR: { dealCount: 1, rawCents: 100_000, weightedCents: 50_000, rottingCount: 0 },
+    });
   });
 
   it('surfaces OAuth callback ?auth= failure banners on TodayWorkspace', () => {

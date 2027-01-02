@@ -10,7 +10,7 @@ import { Button, CardContent, EmptyState, Card, CardHeader, CardTitle, SidePanel
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -38,7 +38,7 @@ import {
 } from 'lucide-react';
 import { minorUnitsToMajorString } from '@archwayai/crm-contracts';
 import { parseMoneyToCents } from '@/lib/directory-inline-csv';
-import { stageAge, pipelineSum, targetShare, stageRule, quarterLabel, percentFromBps, formatCurrencyCents, formatHumanLabel, formatShortDate, formatWorkDate, recordOwnerLabel } from '@/lib/format';
+import { stageAge, pipelineSum, formatTotalsByCurrency, targetShare, stageRule, quarterLabel, percentFromBps, formatCurrencyCents, formatHumanLabel, formatShortDate, formatWorkDate, recordOwnerLabel, type CurrencyTotalsEntry } from '@/lib/format';
 import { ensureQuarterInOptions, getCurrentQuarter, getSurroundingQuarters } from '@/lib/quarters';
 import { computeDealHealthScore } from '@/lib/deal-health';
 import { hasOpenModalDialog, isTypingTarget } from '@/lib/power-user';
@@ -57,14 +57,72 @@ const PipelineBuilderDrawer = dynamic(
 interface StageColumn {
   stage: Record<string, unknown>;
   dealCount: number;
+  rottingCount?: number;
+  rawCents?: number | null;
+  weightedCents?: number | null;
+  totalsByCurrency?: Record<string, CurrencyTotalsEntry>;
+  nextCursor?: string | null;
+  hasMore?: boolean;
   deals: Array<Record<string, unknown>>;
+}
+
+interface BoardTotals {
+  dealCount: number;
+  openDealCount?: number;
+  rottingCount?: number;
+  rawCents?: number | null;
+  weightedCents?: number | null;
+  currency?: string | null;
+  totalsByCurrency?: Record<string, CurrencyTotalsEntry>;
+  openTotalsByCurrency?: Record<string, CurrencyTotalsEntry>;
 }
 
 interface BoardData {
   source: 'live' | 'preview';
+  sqlScopedAggregates?: boolean;
+  paginated?: boolean;
+  stageLimit?: number;
+  sort?: 'amount_desc' | 'updated_desc';
+  availableOwners?: string[];
   pipeline: Record<string, unknown>;
   availablePipelines: Array<{ slug: string; name: string; is_default: boolean }>;
+  totals?: BoardTotals;
   columns: StageColumn[];
+}
+
+function hasKnownDealAmount(deal: Record<string, unknown>): boolean {
+  return deal.amount_cents !== undefined && deal.amount_cents !== null && Number.isFinite(Number(deal.amount_cents));
+}
+
+export function adjustCurrencyTotals(
+  map: Record<string, CurrencyTotalsEntry> | undefined,
+  currencyRaw: unknown,
+  deltaCount: number,
+  deltaRaw: number,
+  deltaWeighted: number,
+  deltaRotting = 0,
+  amountVisible = true,
+): Record<string, CurrencyTotalsEntry> | undefined {
+  if (!map || !amountVisible) return map;
+  const code = typeof currencyRaw === 'string' ? currencyRaw.trim().toUpperCase() : '';
+  if (!/^[A-Z]{3}$/.test(code)) return map;
+  const next: Record<string, CurrencyTotalsEntry> = { ...map };
+  const cur = next[code] ?? { dealCount: 0, rawCents: 0, weightedCents: 0, rottingCount: 0 };
+  const updatedCount = Math.max(0, cur.dealCount + deltaCount);
+  const updatedRaw = Math.max(0, cur.rawCents + deltaRaw);
+  const updatedWeighted = Math.max(0, cur.weightedCents + deltaWeighted);
+  const updatedRotting = Math.max(0, Number(cur.rottingCount ?? 0) + deltaRotting);
+  if (updatedCount === 0 && updatedRaw === 0 && updatedWeighted === 0) {
+    delete next[code];
+  } else {
+    next[code] = {
+      dealCount: updatedCount,
+      rawCents: updatedRaw,
+      weightedCents: updatedWeighted,
+      ...(cur.rottingCount !== undefined || deltaRotting !== 0 ? { rottingCount: updatedRotting } : {}),
+    };
+  }
+  return next;
 }
 
 interface SimulationSummary {
@@ -254,6 +312,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const [viewMode, setViewMode] = useState<'board' | 'list' | 'forecast'>('board');
   const [owner, setOwner] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
   const [rottingOnly, setRottingOnly] = useState(false);
   const [selectedDealId, setSelectedDealId] = useState<string | null>(null);
   const [kbdDealId, setKbdDealId] = useState<string | null>(null);
@@ -263,6 +322,13 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const [forecastAttempt, setForecastAttempt] = useState(0);
   const [loadingForecast, setLoadingForecast] = useState(false);
   const [columns, setColumns] = useState<StageColumn[]>(initialBoard.columns);
+  const [boardTotals, setBoardTotals] = useState<BoardTotals | undefined>(initialBoard.totals);
+  const [availableOwners, setAvailableOwners] = useState<string[]>(initialBoard.availableOwners ?? []);
+  const [boardSort, setBoardSort] = useState<'amount_desc' | 'updated_desc'>(initialBoard.sort ?? 'amount_desc');
+  const [loadingStages, setLoadingStages] = useState<Record<string, boolean>>({});
+  const [loadingBoard, setLoadingBoard] = useState(false);
+  const [filterRefreshNonce, setFilterRefreshNonce] = useState(0);
+  const hasServerFilterFetchedRef = useRef(false);
   const [feedback, setFeedback] = useState<GateFeedback | null>(null);
   const [remediateValues, setRemediateValues] = useState<Record<string, string>>({});
   const [remediating, setRemediating] = useState(false);
@@ -287,9 +353,77 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const refreshBoardData = useCallback(() => {
+    if (hasServerFilterFetchedRef.current) {
+      setFilterRefreshNonce((n) => n + 1);
+    } else {
+      router.refresh();
+    }
+  }, [router]);
+
   useEffect(() => {
+    if (hasServerFilterFetchedRef.current) return;
     setColumns(initialBoard.columns);
-  }, [initialBoard.columns]);
+    setBoardTotals(initialBoard.totals);
+    setAvailableOwners(initialBoard.availableOwners ?? []);
+    setBoardSort(initialBoard.sort ?? 'amount_desc');
+  }, [initialBoard.columns, initialBoard.totals, initialBoard.availableOwners, initialBoard.sort]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearchQuery(searchQuery), 250);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  const isPaginatedServerBoard = Boolean(
+    initialBoard.source === 'live' &&
+      (initialBoard.paginated || initialBoard.columns.some((col) => Boolean(col.hasMore))),
+  );
+
+  useEffect(() => {
+    const trimmedQ = debouncedSearchQuery.trim();
+    const hasFilter = Boolean(owner || trimmedQ || rottingOnly);
+    if (!isPaginatedServerBoard && !hasServerFilterFetchedRef.current) return;
+    if (!hasFilter && !hasServerFilterFetchedRef.current) return;
+    hasServerFilterFetchedRef.current = hasFilter;
+
+    const controller = new AbortController();
+    const pipelineSlug = String(initialBoard.pipeline.slug ?? '');
+    const qs = new URLSearchParams({ stage_limit: '25', sort: boardSort });
+    if (owner) qs.set('owner_id', owner);
+    if (trimmedQ) qs.set('q', trimmedQ);
+    if (rottingOnly) qs.set('rotting_only', 'true');
+    const url = pipelineSlug
+      ? `/api/crm/pipelines/${encodeURIComponent(pipelineSlug)}/board?${qs.toString()}`
+      : `/api/crm/pipelines/board?${qs.toString()}`;
+
+    setLoadingBoard(true);
+    fetch(url, { signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          ok?: boolean;
+          columns?: StageColumn[];
+          totals?: BoardTotals;
+          availableOwners?: string[];
+          sort?: 'amount_desc' | 'updated_desc';
+        };
+        if (controller.signal.aborted || !json.ok || !Array.isArray(json.columns)) return;
+        setColumns(json.columns);
+        if (json.totals) setBoardTotals(json.totals);
+        if (Array.isArray(json.availableOwners) && json.availableOwners.length > 0) {
+          setAvailableOwners(json.availableOwners);
+        }
+        if (json.sort === 'amount_desc' || json.sort === 'updated_desc') {
+          setBoardSort(json.sort);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingBoard(false);
+      });
+
+    return () => controller.abort();
+  }, [boardSort, debouncedSearchQuery, filterRefreshNonce, initialBoard.pipeline.slug, isPaginatedServerBoard, owner, rottingOnly]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -346,7 +480,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     enabled: initialBoard.source === 'live',
     onEvent: () => {
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
-      refreshTimerRef.current = setTimeout(() => router.refresh(), 300);
+      refreshTimerRef.current = setTimeout(() => refreshBoardData(), 300);
     },
   });
 
@@ -398,28 +532,46 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     extraPatch: Record<string, unknown> = {},
   ) => {
     const dealId = String(deal.id);
+    const sourceStageSlug = String(deal.stage_slug ?? '');
     const targetMeta = stageList.find((s) => s.slug === targetStageSlug);
-    const mergedAmount =
-      extraPatch.amount_cents !== undefined ? Number(extraPatch.amount_cents) : Number(deal.amount_cents ?? 0);
+    const oldAmountVisible = hasKnownDealAmount(deal);
+    const oldAmount = oldAmountVisible ? Number(deal.amount_cents) : 0;
+    const oldWeighted = Number(deal.weighted_cents ?? 0);
+    const oldCcy = deal.currency;
+    const oldStatus = String(deal.status ?? 'open');
+    const wasRotting = Boolean(deal.is_rotting);
+    const newAmountVisible =
+      extraPatch.amount_cents !== undefined
+        ? extraPatch.amount_cents !== null && Number.isFinite(Number(extraPatch.amount_cents))
+        : oldAmountVisible;
+    const mergedAmount = newAmountVisible
+      ? Number(extraPatch.amount_cents !== undefined ? extraPatch.amount_cents : deal.amount_cents)
+      : 0;
+    const newCcy = extraPatch.currency !== undefined ? extraPatch.currency : oldCcy;
     let mergedProb: number;
     let weightedCents: number;
+    let nextStatus = oldStatus;
     if (targetMeta?.stageCategory === 'lost') {
       mergedProb = 0;
       weightedCents = 0;
+      nextStatus = 'lost';
     } else if (targetMeta?.stageCategory === 'won') {
       mergedProb = 10000;
       weightedCents = mergedAmount;
+      nextStatus = 'won';
     } else {
       mergedProb =
         extraPatch.probability_bps !== undefined
           ? Number(extraPatch.probability_bps)
           : targetMeta?.probabilityBps ?? Number(deal.probability_bps ?? 0);
       weightedCents = Math.round((mergedAmount * mergedProb) / 10000);
+      nextStatus = 'open';
     }
     const updatedDeal: Record<string, unknown> = {
       ...deal,
       ...extraPatch,
       stage_slug: targetStageSlug,
+      status: nextStatus,
       probability_bps: mergedProb,
       days_in_stage: 0,
       is_rotting: false,
@@ -429,15 +581,122 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     setColumns((prev) =>
       prev.map((col) => {
         const stSlug = String(col.stage.slug);
+        const hadDeal = col.deals.some((d) => String(d.id) === dealId);
         const filtered = col.deals.filter((d) => String(d.id) !== dealId);
-        const nextDeals = stSlug === targetStageSlug ? [updatedDeal, ...filtered] : filtered;
-        return {
-          ...col,
-          dealCount: nextDeals.length,
-          deals: nextDeals,
-        };
+        if (stSlug === sourceStageSlug && stSlug === targetStageSlug) {
+          const nextDeals = [updatedDeal, ...filtered];
+          const dec = adjustCurrencyTotals(col.totalsByCurrency, oldCcy, -1, -oldAmount, -oldWeighted, wasRotting ? -1 : 0, oldAmountVisible);
+          const inc = adjustCurrencyTotals(dec, newCcy, 1, mergedAmount, weightedCents, 0, newAmountVisible);
+          return {
+            ...col,
+            rottingCount: col.rottingCount !== undefined ? Math.max(0, col.rottingCount - (wasRotting ? 1 : 0)) : undefined,
+            totalsByCurrency: inc,
+            deals: nextDeals,
+          };
+        }
+        if (stSlug === sourceStageSlug) {
+          return {
+            ...col,
+            dealCount: Math.max(0, col.dealCount - (hadDeal ? 1 : 0)),
+            rottingCount: col.rottingCount !== undefined ? Math.max(0, col.rottingCount - (wasRotting ? 1 : 0)) : undefined,
+            totalsByCurrency: hadDeal
+              ? adjustCurrencyTotals(col.totalsByCurrency, oldCcy, -1, -oldAmount, -oldWeighted, wasRotting ? -1 : 0, oldAmountVisible)
+              : col.totalsByCurrency,
+            deals: filtered,
+          };
+        }
+        if (stSlug === targetStageSlug) {
+          const nextDeals = [updatedDeal, ...filtered];
+          return {
+            ...col,
+            dealCount: col.dealCount + (hadDeal ? 0 : 1),
+            totalsByCurrency: adjustCurrencyTotals(col.totalsByCurrency, newCcy, hadDeal ? 0 : 1, mergedAmount, weightedCents, 0, newAmountVisible),
+            deals: nextDeals,
+          };
+        }
+        return col;
       }),
     );
+
+    setBoardTotals((prev) => {
+      if (!prev) return prev;
+      const nextTotalsByCurrency = adjustCurrencyTotals(
+        adjustCurrencyTotals(prev.totalsByCurrency, oldCcy, -1, -oldAmount, -oldWeighted, wasRotting ? -1 : 0, oldAmountVisible),
+        newCcy,
+        1,
+        mergedAmount,
+        weightedCents,
+        0,
+        newAmountVisible,
+      );
+      let nextOpenTotals = prev.openTotalsByCurrency;
+      let openCountDelta = 0;
+      if (oldStatus === 'open') {
+        nextOpenTotals = adjustCurrencyTotals(nextOpenTotals, oldCcy, -1, -oldAmount, -oldWeighted, wasRotting ? -1 : 0, oldAmountVisible);
+        openCountDelta -= 1;
+      }
+      if (nextStatus === 'open') {
+        nextOpenTotals = adjustCurrencyTotals(nextOpenTotals, newCcy, 1, mergedAmount, weightedCents, 0, newAmountVisible);
+        openCountDelta += 1;
+      }
+      return {
+        ...prev,
+        openDealCount: prev.openDealCount !== undefined ? Math.max(0, prev.openDealCount + openCountDelta) : undefined,
+        rottingCount: prev.rottingCount !== undefined ? Math.max(0, prev.rottingCount - (wasRotting ? 1 : 0)) : undefined,
+        totalsByCurrency: nextTotalsByCurrency,
+        openTotalsByCurrency: nextOpenTotals,
+      };
+    });
+
+    if (initialBoard.source === 'live') {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = setTimeout(() => refreshBoardData(), 400);
+    }
+  };
+
+  const handleLoadMoreStage = async (col: StageColumn) => {
+    const stageSlug = String(col.stage.slug ?? '');
+    if (!stageSlug || !col.nextCursor || loadingStages[stageSlug]) return;
+    setLoadingStages((prev) => ({ ...prev, [stageSlug]: true }));
+    try {
+      const pipelineSlug = String(initialBoard.pipeline.slug ?? '');
+      const qs = new URLSearchParams({
+        cursor: col.nextCursor,
+        limit: '25',
+        sort: boardSort,
+      });
+      if (owner) qs.set('owner_id', owner);
+      if (debouncedSearchQuery.trim()) qs.set('q', debouncedSearchQuery.trim());
+      if (rottingOnly) qs.set('rotting_only', 'true');
+      const res = await fetch(
+        `/api/crm/pipelines/${encodeURIComponent(pipelineSlug)}/stages/${encodeURIComponent(stageSlug)}/deals?${qs.toString()}`,
+      );
+      if (!res.ok) return;
+      const json = (await res.json()) as {
+        ok?: boolean;
+        deals?: Array<Record<string, unknown>>;
+        next_cursor?: string | null;
+        has_more?: boolean;
+      };
+      if (!json.ok || !Array.isArray(json.deals)) return;
+      setColumns((prev) =>
+        prev.map((c) => {
+          if (String(c.stage.slug) !== stageSlug) return c;
+          const seen = new Set(c.deals.map((d) => String(d.id)));
+          const appended = json.deals!.filter((d) => !seen.has(String(d.id)));
+          return {
+            ...c,
+            deals: [...c.deals, ...appended],
+            nextCursor: json.next_cursor ?? null,
+            hasMore: Boolean(json.has_more),
+          };
+        }),
+      );
+    } catch {
+      // keep existing deals intact on transient network failure
+    } finally {
+      setLoadingStages((prev) => ({ ...prev, [stageSlug]: false }));
+    }
   };
 
   const seedRemediationDefaults = (
@@ -676,11 +935,37 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   };
 
   const allDeals = useMemo(() => columns.flatMap((c) => c.deals), [columns]);
-  const rottingCount = useMemo(() => allDeals.filter((d) => Boolean(d.is_rotting)).length, [allDeals]);
+  const ownerNames = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const deal of allDeals) {
+      if (typeof deal.owner_id !== 'string' || !deal.owner_id) continue;
+      const label = recordOwnerLabel(deal.owner_id, deal.owner_name);
+      if (label !== 'Assigned owner' && label !== 'Unassigned') names.set(deal.owner_id, label);
+    }
+    for (const ownerId of availableOwners) {
+      if (!ownerId || names.has(ownerId)) continue;
+      const label = recordOwnerLabel(ownerId, undefined);
+      names.set(ownerId, label === 'Assigned owner' || label === 'Unassigned' ? ownerId : label);
+    }
+    return names;
+  }, [allDeals, availableOwners]);
   const normalizedSearch = searchQuery.trim().toLowerCase();
-  const hasBoardFilters = Boolean(normalizedSearch || rottingOnly || (owner && allDeals.some((deal) => deal.owner_id === owner)));
+  const hasOwnerFilter = Boolean(owner && (ownerNames.has(owner) || allDeals.some((deal) => deal.owner_id === owner)));
+  const hasBoardFilters = Boolean(normalizedSearch || rottingOnly || hasOwnerFilter);
+  const useLocalFiltering = !isPaginatedServerBoard || searchQuery !== debouncedSearchQuery;
+  const useServerTotals = Boolean(boardTotals?.openTotalsByCurrency) && !(useLocalFiltering && hasBoardFilters);
+  const rottingCount = useMemo(() => {
+    if (!useLocalFiltering && boardTotals?.rottingCount !== undefined) {
+      return boardTotals.rottingCount;
+    }
+    if (!hasBoardFilters && boardTotals?.rottingCount !== undefined) {
+      return boardTotals.rottingCount;
+    }
+    return allDeals.filter((d) => Boolean(d.is_rotting)).length;
+  }, [allDeals, boardTotals?.rottingCount, hasBoardFilters, useLocalFiltering]);
   const visibleColumns = useMemo(() => {
-    const filterByOwner = Boolean(owner && allDeals.some((deal) => deal.owner_id === owner));
+    if (!useLocalFiltering || !hasBoardFilters) return columns;
+    const filterByOwner = Boolean(owner && (ownerNames.has(owner) || allDeals.some((deal) => deal.owner_id === owner)));
     if (!filterByOwner && !normalizedSearch && !rottingOnly) return columns;
     return columns.map((column) => {
       const deals = column.deals.filter((deal) => {
@@ -693,9 +978,9 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
         }
         return true;
       });
-      return { ...column, deals, dealCount: deals.length };
+      return { ...column, deals, dealCount: deals.length, hasMore: false, nextCursor: null };
     });
-  }, [allDeals, columns, normalizedSearch, owner, rottingOnly]);
+  }, [allDeals, columns, hasBoardFilters, normalizedSearch, owner, ownerNames, rottingOnly, useLocalFiltering]);
   const visibleDealCount = useMemo(
     () => visibleColumns.reduce((sum, col) => sum + col.deals.length, 0),
     [visibleColumns],
@@ -769,6 +1054,21 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
         return;
       }
 
+      if ((key === '[' || key === ']') && !e.repeat) {
+        const activeId = viewMode === 'list' ? (activeKbdDealId ?? activeSelectedDealId) : activeKbdDealId;
+        if (!activeId) return;
+        const dealObj = allDeals.find((d) => String(d.id) === activeId);
+        if (!dealObj || busyDealId === activeId) return;
+        const currentStageSlug = String(dealObj.stage_slug ?? '');
+        const stageIdx = stageList.findIndex((s) => s.slug === currentStageSlug);
+        if (stageIdx < 0) return;
+        const targetStage = stageList[key === ']' ? stageIdx + 1 : stageIdx - 1];
+        if (!targetStage) return;
+        e.preventDefault();
+        void moveDealStage(dealObj, targetStage.slug);
+        return;
+      }
+
       if (key === 'Enter') {
         if (e.repeat) return;
         if (e.target instanceof Element && e.target.closest('a, button, [role="button"], [role="menuitem"], [role="tab"]')) return;
@@ -789,11 +1089,14 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   }, [
     activeKbdDealId,
     activeSelectedDealId,
+    allDeals,
     builderOpen,
+    busyDealId,
     createDealOpen,
     dealIds,
     menuOpen,
     router,
+    stageList,
     viewMode,
   ]);
 
@@ -807,16 +1110,19 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const handleStageChange = (deal: Record<string, unknown>, nextSlug: string) => {
     void moveDealStage(deal, nextSlug);
   };
-  const ownerNames = new Map<string, string>();
-  for (const deal of allDeals) {
-    if (typeof deal.owner_id !== 'string' || !deal.owner_id) continue;
-    const label = recordOwnerLabel(deal.owner_id, deal.owner_name);
-    if (label !== 'Assigned owner' && label !== 'Unassigned') ownerNames.set(deal.owner_id, label);
-  }
   const ownerOptions = [...ownerNames]
     .map(([value,label]) => ({value,label})).sort((a,b) => a.label.localeCompare(b.label));
   const openDeals = visibleColumns.flatMap(column => column.deals)
     .filter(deal => deal.status === 'open');
+  const metricOpenCount = useServerTotals && boardTotals?.openDealCount !== undefined
+    ? boardTotals.openDealCount
+    : openDeals.length;
+  const metricOpenAmount = useServerTotals
+    ? formatTotalsByCurrency(boardTotals?.openTotalsByCurrency, 'rawCents')
+    : pipelineSum(openDeals, 'amount_cents');
+  const metricWeightedAmount = useServerTotals
+    ? formatTotalsByCurrency(boardTotals?.openTotalsByCurrency, 'weightedCents')
+    : pipelineSum(openDeals, 'weighted_cents');
   const listRows = visibleColumns.flatMap<PipelineListRow>(column => column.deals.length ? [
     ...(outcomePrompt ? [] : [{ kind: 'stage' as const, column }]),
     ...column.deals.map(deal => ({ kind: 'deal' as const, column, deal })),
@@ -885,7 +1191,8 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                 {allDeals.length > 0 && (viewMode === 'board' || viewMode === 'list') && (
                   <Disclosure summary="Keyboard shortcuts">
                     <div className="crm-runs">
-                      <span>J / K · Move</span>
+                      <span>J / K · Select deal</span>
+                      <span>[ / ] · Move stage</span>
                       <span>Enter · Open</span>
                       <span>1 / 2 / 3 · Change view</span>
                       <span>C · New deal</span>
@@ -908,8 +1215,8 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
         <Button variant={cardMenuId || builderOpen || createDealOpen || selectedDeal || outcomePrompt || feedback ? 'secondary' : 'ink'} onClick={() => { setSelectedDealId(null); setCreateTargetStage(null); setCreateDealOpen(true); }}>New deal</Button>
       </PageActions>
       {(!selectedDeal || outcomePrompt) && <MetricStrip className="crm-pipeline-totals" data-outcome={Boolean(outcomePrompt)} data-forecast={viewMode === 'forecast'} label="Pipeline totals" items={[
-        {label:'Open deals',value:pipelineSum(openDeals, 'amount_cents'), delta: openDeals.length + (openDeals.length === 1 ? ' deal' : ' deals')},
-        {label:'Expected',value:pipelineSum(openDeals, 'weighted_cents'),
+        {label:'Open deals',value:metricOpenAmount, delta: metricOpenCount + (metricOpenCount === 1 ? ' deal' : ' deals')},
+        {label:'Expected',value:metricWeightedAmount,
           delta:'Each deal times its chance to win'},
       ]} />}
       <div className="crm-pipeline-toolbar">
@@ -1182,7 +1489,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
         );
       })()}
 
-      {viewMode !== 'forecast' && allDeals.length === 0 ? (
+      {viewMode !== 'forecast' && allDeals.length === 0 && !hasBoardFilters && !loadingBoard && (boardTotals?.dealCount ?? 0) === 0 ? (
         <div className="crm-runs">
           <EmptyState icon={<TrendingUp />} title={`Start your ${String(initialBoard.pipeline.name)} pipeline`}
             description={`${columns.length} stages are configured and ready.`} />
@@ -1195,7 +1502,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             </Link>
           </div>
         </div>
-      ) : viewMode !== 'forecast' && visibleDealCount === 0 && hasBoardFilters ? (
+      ) : viewMode !== 'forecast' && visibleDealCount === 0 && hasBoardFilters && !loadingBoard ? (
         <div className="crm-runs">
           <EmptyState
             icon={<Search />}
@@ -1257,7 +1564,11 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
 
                   <div className="crm-stage-line">
                     <strong title={String(st.name)}>{String(st.name)} <span className="crm-muted">{col.dealCount}</span></strong>
-                    <span>{pipelineSum(col.deals, 'amount_cents')}</span>
+                    <span>
+                      {col.totalsByCurrency && !(useLocalFiltering && hasBoardFilters)
+                        ? formatTotalsByCurrency(col.totalsByCurrency, 'rawCents')
+                        : pipelineSum(col.deals, 'amount_cents')}
+                    </span>
                   </div>
                   <div className="crm-stage-line crm-muted">
                     <span>{probPct}% chance to win</span>
@@ -1365,6 +1676,19 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                       </article>
                     );
                   })
+                )}
+                {col.hasMore && col.nextCursor && (
+                  <button
+                    type="button"
+                    className="crm-btn crm-btn-ghost crm-btn-sm crm-stage-load-more"
+                    style={{ width: '100%', justifyContent: 'center', marginTop: '0.25rem' }}
+                    disabled={Boolean(loadingStages[stageSlug])}
+                    onClick={() => void handleLoadMoreStage(col)}
+                  >
+                    {loadingStages[stageSlug]
+                      ? 'Loading…'
+                      : `Load more (${Math.max(0, col.dealCount - col.deals.length)} remaining)`}
+                  </button>
                 )}
               </div>
             );
@@ -1485,7 +1809,9 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             {id:'owner', label:'Owner', phone:'extra', cell:row => row.kind === 'deal' &&
               <><Initials name={recordOwnerLabel(row.deal.owner_id, row.deal.owner_name)}/>{recordOwnerLabel(row.deal.owner_id, row.deal.owner_name)}</>},
             {id:'amount', label:'Amount', phone:'value', align:'right', cell:row => row.kind === 'stage'
-              ? <strong className="crm-stage-total">{pipelineSum(row.column.deals, 'amount_cents')}</strong>
+              ? <strong className="crm-stage-total">{row.column.totalsByCurrency && !(useLocalFiltering && hasBoardFilters)
+                  ? formatTotalsByCurrency(row.column.totalsByCurrency, 'rawCents')
+                  : pipelineSum(row.column.deals, 'amount_cents')}</strong>
               : row.deal.amount_cents == null ? 'No amount'
               : formatCurrencyCents(Number(row.deal.amount_cents), String(row.deal.currency ?? ''))},
           ]}/>
@@ -1582,7 +1908,8 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
           if (slug !== "deal") return;
           const targetStage = String(rec.stage_slug ?? stageList[0]?.slug ?? 'qualification');
           const targetMeta = stageList.find((s) => s.slug === targetStage);
-          const amt = Number(rec.amount_cents ?? 0);
+          const createdAmountVisible = hasKnownDealAmount(rec);
+          const amt = createdAmountVisible ? Number(rec.amount_cents) : 0;
           const prob =
             targetMeta?.stageCategory === 'lost'
               ? 0
@@ -1595,18 +1922,63 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               : targetMeta?.stageCategory === 'won'
                 ? amt
                 : Math.round((amt * prob) / 10000);
+          const isOpen =
+            targetMeta?.stageCategory !== 'won' &&
+            targetMeta?.stageCategory !== 'lost' &&
+            String(rec.status ?? 'open') === 'open';
           setColumns((prev) =>
             prev.map((col) => {
               if (String(col.stage.slug) !== targetStage) return col;
               const nextDeals = [{ ...rec, probability_bps: prob, weighted_cents: weighted }, ...col.deals];
+              const nextTotalsByCurrency = adjustCurrencyTotals(
+                col.totalsByCurrency,
+                rec.currency,
+                1,
+                amt,
+                weighted,
+                0,
+                createdAmountVisible,
+              );
               return {
                 ...col,
                 deals: nextDeals,
-                dealCount: nextDeals.length,
+                dealCount: col.dealCount + 1,
+                ...(nextTotalsByCurrency !== undefined ? { totalsByCurrency: nextTotalsByCurrency } : {}),
               };
             }),
           );
-          router.refresh();
+          setBoardTotals((prev) => {
+            if (!prev) return prev;
+            const nextTotalsByCurrency = adjustCurrencyTotals(
+              prev.totalsByCurrency,
+              rec.currency,
+              1,
+              amt,
+              weighted,
+              0,
+              createdAmountVisible,
+            );
+            const nextOpenTotals = isOpen
+              ? adjustCurrencyTotals(
+                  prev.openTotalsByCurrency,
+                  rec.currency,
+                  1,
+                  amt,
+                  weighted,
+                  0,
+                  createdAmountVisible,
+                )
+              : prev.openTotalsByCurrency;
+            return {
+              ...prev,
+              dealCount: prev.dealCount + 1,
+              openDealCount:
+                prev.openDealCount !== undefined ? prev.openDealCount + (isOpen ? 1 : 0) : undefined,
+              totalsByCurrency: nextTotalsByCurrency,
+              openTotalsByCurrency: nextOpenTotals,
+            };
+          });
+          refreshBoardData();
         }}
       />
 
@@ -1621,7 +1993,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             if (nextSlug && nextSlug !== String(initialBoard.pipeline.slug)) {
               router.push(`/pipeline?pipeline=${encodeURIComponent(nextSlug)}`);
             } else {
-              router.refresh();
+              refreshBoardData();
             }
           }}
         />
@@ -1638,7 +2010,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
           onClose={() => setOutcomePrompt(null)}
           onRecorded={() => {
             setOutcomePrompt(null);
-            router.refresh();
+            refreshBoardData();
           }}
         />
       )}

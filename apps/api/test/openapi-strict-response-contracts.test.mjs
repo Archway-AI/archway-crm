@@ -480,10 +480,22 @@ function makeContractApp(opts = {}) {
       listViews: async () => [{ slug: 'all_deals', name: 'All Deals', object_slug: 'deal' }],
       listLists: async () => [{ slug: 'vip', name: 'VIP' }],
       getPipelineBoard: async () => ({
+        sqlScopedAggregates: true,
+        paginated: true,
+        stageLimit: 25,
+        sort: 'amount_desc',
+        availableOwners: ['standalone_operator'],
         pipeline: { slug: 'default', name: 'Default' },
         availablePipelines: [],
         columns: [],
-        totals: { raw_cents: 0, weighted_cents: 0 },
+        totals: { dealCount: 0, rawCents: 0, weightedCents: 0, currency: 'USD', totalsByCurrency: {}, openTotalsByCurrency: {} },
+      }),
+      listPipelineStageDeals: async (_ctx, slug, stageSlug) => ({
+        pipeline_slug: slug,
+        stage_slug: stageSlug,
+        deals: [],
+        next_cursor: null,
+        has_more: false,
       }),
     },
     {
@@ -662,6 +674,7 @@ describe('OpenAPI 3.1 strict 100% multi-key response and error contracts', () =>
       ['GET', '/v1/pipelines/{slug}', 200, ['ok', 'pipeline']],
       ['PATCH', '/v1/pipelines/{slug}/stages/{stageSlug}', 200, ['ok', 'pipeline', 'weakening']],
       ['GET', '/v1/pipelines/board', 200, ['ok', 'pipeline', 'columns', 'totals']],
+      ['GET', '/v1/pipelines/{slug}/stages/{stageSlug}/deals', 200, ['ok', 'pipeline_slug', 'stage_slug', 'deals', 'next_cursor', 'has_more']],
       ['GET', '/v1/forecast', 200, ['ok', 'forecast']],
       // 6. Quotes & buyer rooms
       ['POST', '/v1/deals/{dealId}/quotes', 201, ['ok', 'quote']],
@@ -797,6 +810,12 @@ describe('OpenAPI 3.1 strict 100% multi-key response and error contracts', () =>
         method: 'GET',
         oaPath: '/v1/pipelines/board',
         url: 'http://local/v1/pipelines/board',
+        expectedStatus: 200,
+      },
+      {
+        method: 'GET',
+        oaPath: '/v1/pipelines/{slug}/stages/{stageSlug}/deals',
+        url: 'http://local/v1/pipelines/sales/stages/proposal/deals?limit=25&sort=amount_desc',
         expectedStatus: 200,
       },
       {

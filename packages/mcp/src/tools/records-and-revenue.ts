@@ -228,11 +228,23 @@ export async function dispatchRecordsAndRevenueTool(
   }
 
   if (name === 'crm_get_pipeline_board') {
+    const sort =
+      args.sort === 'amount_desc' || args.sort === 'updated_desc'
+        ? (args.sort as 'amount_desc' | 'updated_desc')
+        : undefined;
+    const opts = {
+      ...(typeof args.stage_limit === 'number' ? { stageLimit: args.stage_limit } : {}),
+      ...(sort ? { sort } : {}),
+      ...(typeof args.owner_id === 'string' && args.owner_id.trim() ? { ownerId: args.owner_id.trim() } : {}),
+      ...(typeof args.q === 'string' && args.q.trim() ? { q: args.q.trim() } : {}),
+      ...(typeof args.rotting_only === 'boolean' ? { rottingOnly: args.rotting_only } : {}),
+    };
     return {
       handled: true,
       result: await runtime.repo.getPipelineBoard(
         ctx,
         args.pipeline_slug ? String(args.pipeline_slug) : undefined,
+        Object.keys(opts).length > 0 ? opts : undefined,
       ),
     };
   }
