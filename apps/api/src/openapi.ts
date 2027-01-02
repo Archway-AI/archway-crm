@@ -522,6 +522,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     RelationshipRecomputeResponse: reqEnv({
       companies_scored: { type: 'integer' },
       people_scored: { type: 'integer' },
+      deals_scored: { type: 'integer' },
       top_relationships: anyArr,
     }),
     EnrichmentPolicyResponse: reqEnv({ policy: anyObj }),
@@ -596,6 +597,28 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       ['mailbox'],
     ),
     MailboxQuotaResponse: reqEnv({ quota: anyObj }),
+    MailboxBackfillStartResponse: reqEnv({ created: { type: 'boolean' }, job: anyObj }),
+    MailboxBackfillStatusResponse: reqEnv({
+      mailbox_id: { type: 'string', format: 'uuid' },
+      job: { anyOf: [anyObj, { type: 'null' }] },
+      recent_jobs: anyArr,
+    }),
+    MailboxBackfillJobResponse: reqEnv({
+      mailbox_id: { type: 'string', format: 'uuid' },
+      job: anyObj,
+    }),
+    MailboxReplyRoutingResponse: reqEnv({
+      mailbox_id: { type: 'string', format: 'uuid' },
+      probe_id: { type: ['string', 'null'] },
+      status: { type: 'string' },
+      mode: { type: 'string', enum: ['signed_reply_domain', 'mailbox_sync_monitored'] },
+      config_ok: { type: 'boolean' },
+      signing_ok: { type: 'boolean' },
+      outbound_ok: { type: 'boolean' },
+      inbound_verified: { type: 'boolean' },
+      remediation_steps: strArr,
+      probe: { anyOf: [anyObj, { type: 'null' }] },
+    }),
     EmailTrackingStatsResponse: reqEnv({ stats: anyArr }),
     EmailTrackingEventResponse: reqEnv({ event: anyObj }),
     CalendarsListResponse: reqEnv({ calendars: anyArr }),
@@ -2147,6 +2170,24 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     ListEntryRequest: zodToOpenApiSchema(listEntryRequestSchema),
     LogAgentRunRequest: zodToOpenApiSchema(logAgentRunSchema),
     MailboxLimitsUpdateRequest: zodToOpenApiSchema(mailboxLimitsUpdateSchema),
+    StartMailboxBackfillRequest: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        window_days: { type: 'integer', enum: [30, 90, 180, 365, 730], default: 90 },
+        anchor_at: { type: 'string', format: 'date-time' },
+        max_messages: { type: 'integer', minimum: 1, maximum: 100000, default: 5000 },
+      },
+    },
+    VerifyReplyRoutingRequest: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        target_address: { type: 'string', format: 'email' },
+        ttl_minutes: { type: 'integer', minimum: 5, maximum: 1440, default: 60 },
+        warrant_token: { type: 'string', minLength: 8, maxLength: 4096 },
+      },
+    },
     MergeRecordsRequest: zodToOpenApiSchema(mergeRecordsRequestSchema),
     MigrationImportRequest: zodToOpenApiSchema(migrationImportRequestSchema),
     NlFilterRequest: zodToOpenApiSchema(nlFilterRequestSchema),
@@ -4083,6 +4124,51 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     response: 'MailboxQuotaResponse',
     errors: ['403', '404'],
   });
+  route('post', '/v1/mailboxes/{id}/backfill', {
+    tags: ['Mail'],
+    summary: 'Start a resumable historical mailbox backfill job bounded by window_days and max_messages',
+    body: 'StartMailboxBackfillRequest',
+    status: '202',
+    response: 'MailboxBackfillStartResponse',
+    errors: ['400', '403', '404', '409', '422'],
+  });
+  route('get', '/v1/mailboxes/{id}/backfill', {
+    tags: ['Mail'],
+    summary: 'Inspect active or latest historical mailbox backfill job status, progress counters, and rate-limit state',
+    response: 'MailboxBackfillStatusResponse',
+    errors: ['403', '404'],
+  });
+  route('post', '/v1/mailboxes/{id}/backfill/{jobId}/pause', {
+    tags: ['Mail'],
+    summary: 'Pause an active historical mailbox backfill job preserving its checkpoint cursor',
+    response: 'MailboxBackfillJobResponse',
+    errors: ['403', '404', '409'],
+  });
+  route('post', '/v1/mailboxes/{id}/backfill/{jobId}/resume', {
+    tags: ['Mail'],
+    summary: 'Resume a paused historical mailbox backfill job from its last committed checkpoint',
+    response: 'MailboxBackfillJobResponse',
+    errors: ['403', '404', '409'],
+  });
+  route('post', '/v1/mailboxes/{id}/backfill/{jobId}/cancel', {
+    tags: ['Mail'],
+    summary: 'Cancel an active or paused historical mailbox backfill job',
+    response: 'MailboxBackfillJobResponse',
+    errors: ['403', '404', '409'],
+  });
+  route('post', '/v1/mailboxes/{id}/verify-reply-routing', {
+    tags: ['Mail'],
+    summary: 'Run a 1-click onboarding reply-routing self-test probe (requires Action Ledger war_v1 warrant for agents)',
+    body: 'VerifyReplyRoutingRequest',
+    response: 'MailboxReplyRoutingResponse',
+    errors: ['400', '403', '404', '422'],
+  });
+  route('get', '/v1/mailboxes/{id}/reply-routing-status', {
+    tags: ['Mail'],
+    summary: 'Inspect latest reply-routing self-test probe status, mode, and round-trip verification timestamp',
+    response: 'MailboxReplyRoutingResponse',
+    errors: ['403', '404'],
+  });
   route('post', '/v1/mail/inbound/bcc', {
     tags: ['Integrations & OAuth'],
     auth: false,
@@ -4651,7 +4737,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     tags: ['Intelligence'],
     summary: 'List computed relationship strength scores and warm-intro team graphs',
     params: [
-      qParam('object_slug', { type: 'string', enum: ['company', 'person'] }),
+      qParam('object_slug', { type: 'string', enum: ['company', 'person', 'deal'] }),
       qParam('limit', { type: 'integer', minimum: 1, maximum: 500, default: 100 }),
     ],
     response: 'RelationshipScoresListResponse',

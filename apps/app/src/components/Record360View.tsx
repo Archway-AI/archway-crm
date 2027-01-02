@@ -1978,7 +1978,7 @@ export function Record360View({
                 recordId={recordId}
                 footer={signalFooter}
                 refreshCommerce={() => setSignalRefresh(value => value + 1)}
-                relationship={(slug === 'company' || slug === 'person') && isSectionVisible('relationship_health') &&
+                relationship={(slug === 'company' || slug === 'person' || slug === 'deal') && isSectionVisible('relationship_health') &&
                   <RelationshipHealthCard objectSlug={slug} recordId={recordId}
                     initialScore={initialContext.relationship ?? null} fallbackBreakdown={relationshipBreakdown}/>}
                 commerce={isSectionVisible('estate_signals') ? (expanded, warning) =>

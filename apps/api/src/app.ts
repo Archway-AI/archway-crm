@@ -147,6 +147,7 @@ import {
   findSuppressedPersonIdsTx,
   forecastOutcome,
   getAgentMutationBudgetUsage,
+  hasReplyProbeMarker,
   IDEMPOTENCY_UNCACHED_CONTENT_TYPE,
   isLivePostgresPool,
   markOutboundMailIntentAccepted,
@@ -157,6 +158,7 @@ import {
   reserveMailboxDailySendSlot,
   withOrgRead,
   withOrgReadQuery,
+  CrmMailboxBackfillRepository,
   CrmV17Repository,
   CrmV20Repository,
   CrmV21WorkerRepository,
@@ -318,6 +320,7 @@ import { mutateWithRecordEvent } from './record-events.js';
 import { storeClip } from './clipper.js';
 import { registerV24Routes } from './routes-v24.js';
 import { registerV25PipelineRoutes } from './routes-v25-pipelines.js';
+import { registerMailBackfillRoutes } from './routes-mail-backfill.js';
 import { handleCommercePaymentWebhook, registerGtmCompatRoutes } from './routes-gtm-compat.js';
 import { registerCsvExportRoutes } from './routes-export.js';
 import { registerOpsHealthRoutes } from './routes-ops-health.js';
@@ -607,6 +610,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const dealRoom = new CrmDealRoomRepository(cfg.repo.pool);
   const estateEvals = new CrmEstateEvalRepository(cfg.repo.pool);
   const oauthVault = new CrmOAuthVaultRepository(cfg.repo.pool);
+  const mailboxBackfillRepo = new CrmMailboxBackfillRepository(cfg.repo.pool);
   const resolveActorPolicy = async (actor: ActorContext) => {
     if (!cfg.repo.pool) {
       return resolveEffectiveRolePolicy([], actor.actorId, actor.role);
@@ -1455,6 +1459,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const { inbound, ...result } = await phase2.ingestMailboxMessages(actor, mailboxId, redacted, nextCursor);
     const effectiveCursor = nextCursor ?? mailbox.cursor_json;
     const syncHealth = assessMailboxSyncHealth(effectiveCursor);
+
+    if (isLivePostgresPool(cfg.repo.pool) && rawMessages.length > 0) {
+      const probeCandidates = rawMessages.filter(
+        (m) => m.direction === 'inbound' && (hasReplyProbeMarker(m.subject) || Boolean(m.inReplyTo)),
+      );
+      if (probeCandidates.length > 0) {
+        await mailboxBackfillRepo
+          .matchInboundReplyProbesBatch(
+            actor,
+            mailboxId,
+            probeCandidates.map((m) => ({
+              toAddresses: m.toEmails,
+              inReplyTo: m.inReplyTo ?? null,
+              subject: m.subject,
+              receivedAt: m.occurredAt,
+            })),
+          )
+          .catch(() => []);
+      }
+    }
 
     const inboundClassifications: Array<Record<string, unknown>> = [];
     let ordinary = 0;
@@ -2783,7 +2807,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         overwrite: input.overwrite,
       });
     },
-    getRelationships: async (ctx: ActorContext, input: { object_slug?: 'company' | 'person'; record_id?: string; limit?: number }) => {
+    getRelationships: async (ctx: ActorContext, input: { object_slug?: 'company' | 'person' | 'deal'; record_id?: string; limit?: number }) => {
       const policy = await resolveActorPolicy(ctx);
       if (input.object_slug) {
         assertObjectAccess(policy, input.object_slug, 'read');
@@ -2795,12 +2819,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
       const rawScores = await v24.listRelationshipScores(ctx, { object_slug: input.object_slug, limit: input.limit ?? 100 });
       const needCompanyScope = getObjectRule(policy, 'company').row_scope !== 'all';
       const needPersonScope = getObjectRule(policy, 'person').row_scope !== 'all';
-      const [compRows, personRows] = await Promise.all([
+      const needDealScope = getObjectRule(policy, 'deal').row_scope !== 'all';
+      const [compRows, personRows, dealRows] = await Promise.all([
         needCompanyScope
           ? cfg.repo.queryRecords(ctx, 'company', { limit: 200 }).catch(() => ({ rows: [] as Record<string, unknown>[] }))
           : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
         needPersonScope
           ? cfg.repo.queryRecords(ctx, 'person', { limit: 200 }).catch(() => ({ rows: [] as Record<string, unknown>[] }))
+          : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
+        needDealScope
+          ? cfg.repo.queryRecords(ctx, 'deal', { limit: 200 }).catch(() => ({ rows: [] as Record<string, unknown>[] }))
           : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
       ]);
       const allowedCompanies = new Set(
@@ -2813,11 +2841,18 @@ export function createCrmApp(cfg: CrmApiConfig) {
           .filter((r) => matchesRowScope(r, policy, 'person', ctx.actorId, ctx.teamIds ?? []))
           .map((r) => String(r.id)),
       );
+      const allowedDeals = new Set(
+        dealRows.rows
+          .filter((r) => matchesRowScope(r, policy, 'deal', ctx.actorId, ctx.teamIds ?? []))
+          .map((r) => String(r.id)),
+      );
       const scores = rawScores.filter((s) => {
         const rule = getObjectRule(policy, s.object_slug);
         if (!rule.object_access.read) return false;
         if (rule.row_scope === 'all') return true;
-        return s.object_slug === 'company' ? allowedCompanies.has(s.record_id) : allowedPeople.has(s.record_id);
+        if (s.object_slug === 'company') return allowedCompanies.has(s.record_id);
+        if (s.object_slug === 'deal') return allowedDeals.has(s.record_id);
+        return allowedPeople.has(s.record_id);
       });
       return { scores };
     },
@@ -5552,7 +5587,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const [out, allFormulas, relationship, recordLayout] = await Promise.all([
       buildContextPayload(actor, slug, id, compact),
       cfg.repo.pool ? v23.listFormulaFields(actor, slug).catch(() => []) : Promise.resolve([]),
-      cfg.repo.pool && (slug === 'company' || slug === 'person')
+      cfg.repo.pool && (slug === 'company' || slug === 'person' || slug === 'deal')
         ? v24.getRelationshipScore(actor, slug, id).catch(() => null)
         : Promise.resolve(null),
       cfg.repo.pool ? v24.getRecordLayout(actor, slug).catch(() => null) : Promise.resolve(null),
@@ -5876,6 +5911,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       toEmail: string;
       subject: string;
       text: string;
+      headers?: Record<string, string>;
       threadId?: string;
       inReplyTo?: string;
       references?: string[];
@@ -5925,6 +5961,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       toEmail: opts.toEmail,
       subject: opts.subject,
       text: opts.text,
+      ...(opts.headers ? { headers: opts.headers } : {}),
       ...(safeThreadId ? { threadId: safeThreadId } : {}),
       ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
       ...(safeReferences?.length ? { references: safeReferences } : {}),
@@ -6397,6 +6434,41 @@ export function createCrmApp(cfg: CrmApiConfig) {
       sourceKind: 'sync',
       role: 'admin',
     };
+
+    const matchedProbe = isLivePostgresPool(cfg.repo.pool)
+      ? await mailboxBackfillRepo
+          .matchInboundReplyProbe(
+            actor,
+            verified.targetKind === 'mailbox' ? verified.recordId : null,
+            {
+              toAddresses: [parsed.reply_address, ...parsed.to_emails],
+              inReplyTo: parsed.in_reply_to ?? null,
+              subject: parsed.subject,
+              receivedAt: parsed.occurred_at ?? new Date().toISOString(),
+            },
+          )
+          .catch(() => null)
+      : null;
+
+    if (matchedProbe && verified.targetKind === 'mailbox') {
+      await events.emit(actor.orgId, 'crm_mailbox_reply_probe_verified', {
+        mailbox_id: matchedProbe.mailbox_id,
+        probe_id: matchedProbe.id,
+        verified_at: matchedProbe.verified_at,
+        occurred_at: parsed.occurred_at ?? new Date().toISOString(),
+      });
+      return c.json({
+        ok: true,
+        org_id: verified.orgId,
+        target_kind: verified.targetKind,
+        object_slug: 'mailbox',
+        record_id: verified.recordId,
+        activity_id: null,
+        reply_intent: null,
+        reply_probe_verified: true,
+        reply_probe_id: matchedProbe.id,
+      });
+    }
 
     let targetObjectSlug: string = verified.targetKind;
     let targetRecordId: string = verified.recordId;
@@ -14141,6 +14213,36 @@ export function createCrmApp(cfg: CrmApiConfig) {
     trackingSecret,
     replySigningSecret: cfg.replySigningSecret,
     resendWebhookSecret: cfg.resendWebhookSecret,
+    emitEvent: async (orgId, eventType, payload) => {
+      await events.emit(orgId, eventType, payload);
+    },
+  });
+
+  registerMailBackfillRoutes(app, {
+    phase2,
+    backfill: mailboxBackfillRepo,
+    configuredReplyToDomain,
+    replySigningSecret: cfg.replySigningSecret,
+    shadowEnabled: Boolean(shadow?.enabled),
+    ledger: effectiveLedger,
+    executeProbeSend: async (actor, mailboxId, opts) => {
+      const sent = await executeMailboxSendForActor(actor, mailboxId, {
+        toEmail: opts.toEmail,
+        subject: opts.subject,
+        text: opts.text,
+        headers: opts.headers,
+        idempotencyKey: opts.idempotencyKey,
+        explicitAccessToken: opts.explicitAccessToken,
+        persistPendingClaim: false,
+      });
+      return {
+        provider: sent.provider,
+        externalMessageId: sent.externalMessageId,
+        rfcMessageId: sent.rfcMessageId,
+        deliveryStatus: sent.classified.delivery_status,
+        simulated: sent.classified.simulated,
+      };
+    },
     emitEvent: async (orgId, eventType, payload) => {
       await events.emit(orgId, eventType, payload);
     },

@@ -27,6 +27,7 @@ export * from './standalone-auth.js';
 export * from './agent-budgets.js';
 export * from './outbound-intents.js';
 export * from './mailbox-daily-caps.js';
+export * from './mailbox-backfill.js';
 export * from './idempotency.js';
 export * from './buyer-outbox.js';
 export * from './ops-health.js';

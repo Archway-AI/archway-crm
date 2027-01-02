@@ -939,22 +939,26 @@ export function registerV24Routes(
   app.get('/v1/intelligence/relationships', async (c) => {
     const actor = c.get('actor');
     const slug = c.req.query('object_slug');
+    const validSlug =
+      slug === 'company' || slug === 'person' || slug === 'deal' ? slug : undefined;
     const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 100;
     const [policy, rawScores] = await Promise.all([
       resolvePolicy(actor),
       v24.listRelationshipScores(actor, {
-        object_slug: slug === 'company' || slug === 'person' ? slug : undefined,
+        object_slug: validSlug,
         limit,
       }),
     ]);
-    if (slug === 'company' || slug === 'person') {
-      assertObjectAccess(policy, slug, 'read');
+    if (validSlug) {
+      assertObjectAccess(policy, validSlug, 'read');
     }
     const needCompanyScope = getObjectRule(policy, 'company').row_scope !== 'all';
     const needPersonScope = getObjectRule(policy, 'person').row_scope !== 'all';
-    const [compRows, personRows] = await Promise.all([
+    const needDealScope = getObjectRule(policy, 'deal').row_scope !== 'all';
+    const [compRows, personRows, dealRows] = await Promise.all([
       needCompanyScope ? repo.queryRecords(actor, 'company', { limit: 200 }).catch(() => ({ rows: [] as Record<string, unknown>[] })) : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
       needPersonScope ? repo.queryRecords(actor, 'person', { limit: 200 }).catch(() => ({ rows: [] as Record<string, unknown>[] })) : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
+      needDealScope ? repo.queryRecords(actor, 'deal', { limit: 200 }).catch(() => ({ rows: [] as Record<string, unknown>[] })) : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
     ]);
     const allowedCompanies = new Set(
       compRows.rows.filter((r) => matchesRowScope(r, policy, 'company', actor.actorId, actor.teamIds ?? [])).map((r) => String(r.id)),
@@ -962,11 +966,16 @@ export function registerV24Routes(
     const allowedPeople = new Set(
       personRows.rows.filter((r) => matchesRowScope(r, policy, 'person', actor.actorId, actor.teamIds ?? [])).map((r) => String(r.id)),
     );
+    const allowedDeals = new Set(
+      dealRows.rows.filter((r) => matchesRowScope(r, policy, 'deal', actor.actorId, actor.teamIds ?? [])).map((r) => String(r.id)),
+    );
     const scores = rawScores.filter((s) => {
       const rule = getObjectRule(policy, s.object_slug);
       if (!rule.object_access.read) return false;
       if (rule.row_scope === 'all') return true;
-      return s.object_slug === 'company' ? allowedCompanies.has(s.record_id) : allowedPeople.has(s.record_id);
+      if (s.object_slug === 'company') return allowedCompanies.has(s.record_id);
+      if (s.object_slug === 'deal') return allowedDeals.has(s.record_id);
+      return allowedPeople.has(s.record_id);
     });
     return c.json({ ok: true, scores });
   });
@@ -975,7 +984,7 @@ export function registerV24Routes(
     const actor = c.get('actor');
     const slug = c.req.param('slug');
     const id = c.req.param('id');
-    if (slug !== 'company' && slug !== 'person') {
+    if (slug !== 'company' && slug !== 'person' && slug !== 'deal') {
       return c.json({ ok: true, relationship: null });
     }
     const policy = await resolvePolicy(actor);

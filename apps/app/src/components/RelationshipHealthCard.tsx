@@ -5,10 +5,15 @@ import { useDirectoryAccess } from './TitleTools';
 import { Button, Popover, PopoverContent, PopoverTrigger } from '@archwayai/ui/ui';
 import { useEffect, useState } from 'react';
 import { Notice } from './Notice';
+import {
+  formatResponseRateBps,
+  RelationshipStrengthBadge,
+} from './RelationshipStrengthBadge';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 
 export type RelationshipTier = 'very_strong' | 'strong' | 'warm' | 'weak' | 'cold';
 export type RelationshipTrend = 'rising' | 'steady' | 'cooling';
+export type RelationshipObjectSlug = 'company' | 'person' | 'deal';
 
 export interface RelationshipTeamConnection {
   actor_id: string;
@@ -19,7 +24,7 @@ export interface RelationshipTeamConnection {
 
 export interface RelationshipScoreData {
   id: string;
-  object_slug: 'company' | 'person';
+  object_slug: RelationshipObjectSlug;
   record_id: string;
   score: number;
   tier: RelationshipTier;
@@ -27,8 +32,12 @@ export interface RelationshipScoreData {
   emails_received: number;
   meetings_count: number;
   calls_count: number;
+  touch_count?: number;
   median_reply_hours: number | null;
+  response_rate_bps?: number | null;
   last_interaction_at: string | null;
+  last_inbound_at?: string | null;
+  last_outbound_at?: string | null;
   strongest_actor_id: string | null;
   strongest_actor_score: number;
   team_connections: RelationshipTeamConnection[];
@@ -37,7 +46,7 @@ export interface RelationshipScoreData {
 }
 
 export interface RelationshipHealthCardProps {
-  objectSlug: 'company' | 'person';
+  objectSlug: RelationshipObjectSlug;
   recordId: string;
   owner?: string;
   initialScore?: RelationshipScoreData | null;
@@ -47,7 +56,14 @@ export interface RelationshipHealthCardProps {
 function parseRelationshipPayload(raw: unknown): RelationshipScoreData | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
-  if (typeof r.record_id !== 'string' || typeof r.score !== 'number' || !Number.isFinite(r.score) || !['company','person'].includes(String(r.object_slug))) return null;
+  if (
+    typeof r.record_id !== 'string' ||
+    typeof r.score !== 'number' ||
+    !Number.isFinite(r.score) ||
+    !['company', 'person', 'deal'].includes(String(r.object_slug))
+  ) {
+    return null;
+  }
 
   const tierRaw = String(r.tier ?? 'cold');
   const tier: RelationshipTier =
@@ -76,9 +92,12 @@ function parseRelationshipPayload(raw: unknown): RelationshipScoreData | null {
         .filter((c) => c.actor_id.length > 0 && Number.isFinite(c.score) && Number.isFinite(c.interactions))
     : [];
 
+  const slugOut: RelationshipObjectSlug =
+    r.object_slug === 'person' || r.object_slug === 'deal' ? r.object_slug : 'company';
+
   return {
     id: String(r.id ?? ''),
-    object_slug: r.object_slug === 'person' ? 'person' : 'company',
+    object_slug: slugOut,
     record_id: r.record_id,
     score: Number(r.score),
     tier,
@@ -86,12 +105,21 @@ function parseRelationshipPayload(raw: unknown): RelationshipScoreData | null {
     emails_received: typeof r.emails_received === 'number' ? r.emails_received : Number.NaN,
     meetings_count: typeof r.meetings_count === 'number' ? r.meetings_count : Number.NaN,
     calls_count: typeof r.calls_count === 'number' ? r.calls_count : Number.NaN,
+    touch_count: typeof r.touch_count === 'number' && Number.isFinite(r.touch_count) ? r.touch_count : undefined,
     median_reply_hours:
       typeof r.median_reply_hours === 'number' && Number.isFinite(r.median_reply_hours)
         ? r.median_reply_hours
         : null,
+    response_rate_bps:
+      typeof r.response_rate_bps === 'number' && Number.isFinite(r.response_rate_bps)
+        ? r.response_rate_bps
+        : null,
     last_interaction_at:
       typeof r.last_interaction_at === 'string' ? r.last_interaction_at : null,
+    last_inbound_at:
+      typeof r.last_inbound_at === 'string' ? r.last_inbound_at : null,
+    last_outbound_at:
+      typeof r.last_outbound_at === 'string' ? r.last_outbound_at : null,
     strongest_actor_id:
       typeof r.strongest_actor_id === 'string' && r.strongest_actor_id.trim().length > 0
         ? r.strongest_actor_id
@@ -240,6 +268,9 @@ export function RelationshipHealthCard({
 
   const evidence = score ? [
     ['Latest interaction',score.last_interaction_at ? formatRelativeTime(score.last_interaction_at) : '—'],
+    ...(score.last_inbound_at ? [['Last inbound', formatRelativeTime(score.last_inbound_at)]] : []),
+    ...(score.last_outbound_at ? [['Last outbound', formatRelativeTime(score.last_outbound_at)]] : []),
+    ...(score.response_rate_bps != null ? [['Response rate', formatResponseRateBps(score.response_rate_bps)]] : []),
     ['Typical reply',formatReplyHours(score.median_reply_hours)],
     ...rankedConnections.map(connection => [
       formatHumanLabel(connection.actor_id) + ' · ' + (Number.isFinite(connection.interactions) ? connection.interactions + ' interactions' : 'Interactions not known'),
@@ -248,12 +279,38 @@ export function RelationshipHealthCard({
   ] : [];
   return <section className="crm-runs" aria-label="Relationship health" aria-busy={loading || recomputing}>
     <div className="crm-section-head">
-      <h2 style={{fontSize:14,fontWeight:500}}>Relationship health</h2>
+      <div style={{display:'inline-flex',alignItems:'center',gap:'0.5rem',flexWrap:'wrap'}}>
+        <h2 style={{fontSize:14,fontWeight:500}}>Relationship health</h2>
+        {score && (
+          <RelationshipStrengthBadge
+            objectSlug={objectSlug}
+            score={score.score}
+            tier={score.tier}
+            trend={score.trend}
+            touchCount={score.touch_count}
+            lastInboundAt={score.last_inbound_at}
+            lastOutboundAt={score.last_outbound_at}
+            responseRateBps={score.response_rate_bps}
+          />
+        )}
+      </div>
       <Popover>
         <PopoverTrigger asChild><Button variant="ghost" size="sm" aria-label="More relationship details">…</Button></PopoverTrigger>
         <PopoverContent className="crm-view-options">
           {score && <dl className="crm-plain-facts">
             <dt>Score</dt><dd>{score.score}/100 · {formatHumanLabel(score.trend)}</dd>
+            {typeof score.touch_count === 'number' && Number.isFinite(score.touch_count) && (
+              <div style={{display:'contents'}}><dt>Touches</dt><dd>{score.touch_count}</dd></div>
+            )}
+            {score.response_rate_bps != null && (
+              <div style={{display:'contents'}}><dt>Response rate</dt><dd>{formatResponseRateBps(score.response_rate_bps)}</dd></div>
+            )}
+            {score.last_inbound_at && (
+              <div style={{display:'contents'}}><dt>Last inbound</dt><dd>{formatRelativeTime(score.last_inbound_at)}</dd></div>
+            )}
+            {score.last_outbound_at && (
+              <div style={{display:'contents'}}><dt>Last outbound</dt><dd>{formatRelativeTime(score.last_outbound_at)}</dd></div>
+            )}
             {Object.entries({'Emails sent':score.emails_sent,'Emails received':score.emails_received,
               Meetings:score.meetings_count,Calls:score.calls_count}).map(([key,value]) =>
               <div key={key} style={{display:'contents'}}><dt>{key}</dt><dd>{Number.isFinite(value) ? value : 'Not known'}</dd></div>)}

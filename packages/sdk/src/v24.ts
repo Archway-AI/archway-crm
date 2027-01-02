@@ -390,7 +390,7 @@ export interface EnrichBatchResponse {
 
 export interface RelationshipScore {
   id: string;
-  object_slug: 'company' | 'person';
+  object_slug: 'company' | 'person' | 'deal';
   record_id: string;
   score: number;
   tier: 'very_strong' | 'strong' | 'warm' | 'weak' | 'cold';
@@ -398,8 +398,12 @@ export interface RelationshipScore {
   emails_received: number;
   meetings_count: number;
   calls_count: number;
+  touch_count?: number;
   median_reply_hours: number | null;
+  response_rate_bps?: number | null;
   last_interaction_at: string | null;
+  last_inbound_at?: string | null;
+  last_outbound_at?: string | null;
   strongest_actor_id: string | null;
   strongest_actor_score: number;
   team_connections: Array<{
@@ -416,6 +420,7 @@ export interface RecomputeRelationshipsResponse {
   ok: true;
   companies_scored: number;
   people_scored: number;
+  deals_scored?: number;
   top_relationships: RelationshipScore[];
 }
 
@@ -798,12 +803,12 @@ export function createV24SdkMethods(req: V24Request) {
     enrichBatch: (objectSlug: string, input: EnrichBatchRequest) =>
       req<EnrichBatchResponse>('POST', `/v1/objects/${seg(objectSlug)}/enrich-batch`, input),
 
-    listRelationships: (opts: { object_slug?: 'company' | 'person'; limit?: number } = {}) =>
+    listRelationships: (opts: { object_slug?: 'company' | 'person' | 'deal'; limit?: number } = {}) =>
       req<{ ok: true; scores: RelationshipScore[] }>(
         'GET',
         withQuery('/v1/intelligence/relationships', { object_slug: opts.object_slug, limit: opts.limit }),
       ),
-    getRelationshipScore: (objectSlug: 'company' | 'person', recordId: string) =>
+    getRelationshipScore: (objectSlug: 'company' | 'person' | 'deal', recordId: string) =>
       req<{ ok: true; relationship: RelationshipScore | null }>(
         'GET',
         `/v1/objects/${seg(objectSlug)}/records/${seg(recordId)}/relationship`,

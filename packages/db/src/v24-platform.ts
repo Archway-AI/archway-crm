@@ -154,9 +154,11 @@ export interface EnrichmentPolicyRow {
   updated_at: string;
 }
 
+export type RelationshipScoreObjectSlug = 'company' | 'person' | 'deal';
+
 export interface RelationshipScoreRow {
   id: string;
-  object_slug: 'company' | 'person';
+  object_slug: RelationshipScoreObjectSlug;
   record_id: string;
   score: number;
   tier: 'very_strong' | 'strong' | 'warm' | 'weak' | 'cold';
@@ -164,8 +166,12 @@ export interface RelationshipScoreRow {
   emails_received: number;
   meetings_count: number;
   calls_count: number;
+  touch_count: number;
   median_reply_hours: number | null;
+  response_rate_bps: number | null;
   last_interaction_at: string | null;
+  last_inbound_at: string | null;
+  last_outbound_at: string | null;
   strongest_actor_id: string | null;
   strongest_actor_score: number;
   team_connections: Array<{
@@ -177,6 +183,16 @@ export interface RelationshipScoreRow {
   trend: 'rising' | 'steady' | 'cooling';
   computed_at: string;
 }
+
+export type RelationshipScoreUpsertInput = Omit<
+  RelationshipScoreRow,
+  'id' | 'computed_at' | 'touch_count' | 'response_rate_bps' | 'last_inbound_at' | 'last_outbound_at'
+> & {
+  touch_count?: number;
+  response_rate_bps?: number | null;
+  last_inbound_at?: string | null;
+  last_outbound_at?: string | null;
+};
 
 export interface RecordLayoutRow {
   org_id: string;
@@ -353,18 +369,33 @@ function mapBackfillJob(r: Record<string, unknown>): FieldBackfillJobRow {
 }
 
 function mapRelationship(r: Record<string, unknown>): RelationshipScoreRow {
+  const slugRaw = String(r.object_slug ?? 'company');
+  const object_slug: RelationshipScoreObjectSlug =
+    slugRaw === 'person' || slugRaw === 'deal' ? slugRaw : 'company';
+  const emailsSent = Number(r.emails_sent ?? 0);
+  const emailsReceived = Number(r.emails_received ?? 0);
+  const meetingsCount = Number(r.meetings_count ?? 0);
+  const callsCount = Number(r.calls_count ?? 0);
+  const touchCount =
+    r.touch_count == null
+      ? emailsSent + emailsReceived + meetingsCount + callsCount
+      : Number(r.touch_count);
   return {
     id: String(r.id),
-    object_slug: r.object_slug === 'person' ? 'person' : 'company',
+    object_slug,
     record_id: String(r.record_id),
     score: Number(r.score ?? 0),
     tier: (r.tier as RelationshipScoreRow['tier']) ?? 'cold',
-    emails_sent: Number(r.emails_sent ?? 0),
-    emails_received: Number(r.emails_received ?? 0),
-    meetings_count: Number(r.meetings_count ?? 0),
-    calls_count: Number(r.calls_count ?? 0),
+    emails_sent: emailsSent,
+    emails_received: emailsReceived,
+    meetings_count: meetingsCount,
+    calls_count: callsCount,
+    touch_count: touchCount,
     median_reply_hours: r.median_reply_hours == null ? null : Number(r.median_reply_hours),
+    response_rate_bps: r.response_rate_bps == null ? null : Number(r.response_rate_bps),
     last_interaction_at: r.last_interaction_at ? new Date(String(r.last_interaction_at)).toISOString() : null,
+    last_inbound_at: r.last_inbound_at ? new Date(String(r.last_inbound_at)).toISOString() : null,
+    last_outbound_at: r.last_outbound_at ? new Date(String(r.last_outbound_at)).toISOString() : null,
     strongest_actor_id: r.strongest_actor_id ? String(r.strongest_actor_id) : null,
     strongest_actor_score: Number(r.strongest_actor_score ?? 0),
     team_connections: Array.isArray(r.team_connections_json)
@@ -1214,7 +1245,7 @@ export class CrmV24Repository {
 
   async upsertRelationshipScores(
     ctx: ActorContext,
-    scores: Array<Omit<RelationshipScoreRow, 'id' | 'computed_at'>>,
+    scores: RelationshipScoreUpsertInput[],
   ): Promise<number> {
     if (scores.length === 0) return 0;
 
@@ -1223,13 +1254,40 @@ export class CrmV24Repository {
     // and keep native PG DISTINCT ON ... ORDER BY ..., u.orig_ord DESC as belt-and-suspenders.
     const dedupedMap = new Map<
       string,
-      { row: Omit<RelationshipScoreRow, 'id' | 'computed_at'>; canonicalRecordId: string; origOrd: number }
+      {
+        row: Omit<RelationshipScoreRow, 'id' | 'computed_at'>;
+        canonicalRecordId: string;
+        origOrd: number;
+      }
     >();
     for (let idx = 0; idx < scores.length; idx++) {
       const s = scores[idx]!;
       const canonicalRecordId = canonicalizeUuidKey(s.record_id);
+      const touchCount =
+        typeof s.touch_count === 'number' && Number.isFinite(s.touch_count) && s.touch_count >= 0
+          ? Math.trunc(s.touch_count)
+          : Math.max(
+              0,
+              Math.trunc(
+                (s.emails_sent ?? 0) +
+                  (s.emails_received ?? 0) +
+                  (s.meetings_count ?? 0) +
+                  (s.calls_count ?? 0),
+              ),
+            );
+      const responseRateBps =
+        typeof s.response_rate_bps === 'number' && Number.isFinite(s.response_rate_bps)
+          ? Math.max(0, Math.min(10000, Math.round(s.response_rate_bps)))
+          : null;
       dedupedMap.set(`${s.object_slug}\0${canonicalRecordId}`, {
-        row: { ...s, record_id: canonicalRecordId },
+        row: {
+          ...s,
+          record_id: canonicalRecordId,
+          touch_count: touchCount,
+          response_rate_bps: responseRateBps,
+          last_inbound_at: s.last_inbound_at ?? null,
+          last_outbound_at: s.last_outbound_at ?? null,
+        },
         canonicalRecordId,
         origOrd: idx,
       });
@@ -1247,8 +1305,9 @@ export class CrmV24Repository {
         await client.query(
           `INSERT INTO public.crm_relationship_scores (
              org_id, object_slug, record_id, score, tier,
-             emails_sent, emails_received, meetings_count, calls_count,
-             median_reply_hours, last_interaction_at,
+             emails_sent, emails_received, meetings_count, calls_count, touch_count,
+             median_reply_hours, response_rate_bps,
+             last_interaction_at, last_inbound_at, last_outbound_at,
              strongest_actor_id, strongest_actor_score, team_connections_json, trend, computed_at
            )
            SELECT DISTINCT ON (u.object_slug COLLATE "C", u.record_id)
@@ -1261,8 +1320,12 @@ export class CrmV24Repository {
              u.emails_received,
              u.meetings_count,
              u.calls_count,
+             u.touch_count,
              u.median_reply_hours,
+             u.response_rate_bps,
              u.last_interaction_at,
+             u.last_inbound_at,
+             u.last_outbound_at,
              u.strongest_actor_id,
              u.strongest_actor_score,
              u.team_connections_json,
@@ -1277,13 +1340,17 @@ export class CrmV24Repository {
              $7::int[],
              $8::int[],
              $9::int[],
-             $10::double precision[],
-             $11::timestamptz[],
-             $12::text[],
-             $13::int[],
-             $14::jsonb[],
-             $15::text[],
-             $16::int[]
+             $10::int[],
+             $11::double precision[],
+             $12::int[],
+             $13::timestamptz[],
+             $14::timestamptz[],
+             $15::timestamptz[],
+             $16::text[],
+             $17::int[],
+             $18::jsonb[],
+             $19::text[],
+             $20::int[]
            ) AS u(
              object_slug,
              record_id,
@@ -1293,8 +1360,12 @@ export class CrmV24Repository {
              emails_received,
              meetings_count,
              calls_count,
+             touch_count,
              median_reply_hours,
+             response_rate_bps,
              last_interaction_at,
+             last_inbound_at,
+             last_outbound_at,
              strongest_actor_id,
              strongest_actor_score,
              team_connections_json,
@@ -1309,8 +1380,12 @@ export class CrmV24Repository {
              emails_received = EXCLUDED.emails_received,
              meetings_count = EXCLUDED.meetings_count,
              calls_count = EXCLUDED.calls_count,
+             touch_count = EXCLUDED.touch_count,
              median_reply_hours = EXCLUDED.median_reply_hours,
+             response_rate_bps = EXCLUDED.response_rate_bps,
              last_interaction_at = EXCLUDED.last_interaction_at,
+             last_inbound_at = EXCLUDED.last_inbound_at,
+             last_outbound_at = EXCLUDED.last_outbound_at,
              strongest_actor_id = EXCLUDED.strongest_actor_id,
              strongest_actor_score = EXCLUDED.strongest_actor_score,
              team_connections_json = EXCLUDED.team_connections_json,
@@ -1327,8 +1402,12 @@ export class CrmV24Repository {
             batch.map((b) => b.row.emails_received),
             batch.map((b) => b.row.meetings_count),
             batch.map((b) => b.row.calls_count),
+            batch.map((b) => b.row.touch_count),
             batch.map((b) => b.row.median_reply_hours),
+            batch.map((b) => b.row.response_rate_bps),
             batch.map((b) => b.row.last_interaction_at),
+            batch.map((b) => b.row.last_inbound_at),
+            batch.map((b) => b.row.last_outbound_at),
             batch.map((b) => b.row.strongest_actor_id),
             batch.map((b) => b.row.strongest_actor_score),
             batch.map((b) => JSON.stringify(b.row.team_connections)),
@@ -1343,7 +1422,7 @@ export class CrmV24Repository {
 
   async listRelationshipScores(
     ctx: ActorContext,
-    opts: { object_slug?: 'company' | 'person'; record_ids?: string[]; limit?: number } = {},
+    opts: { object_slug?: RelationshipScoreObjectSlug; record_ids?: string[]; limit?: number } = {},
   ): Promise<RelationshipScoreRow[]> {
     const limit = Math.max(1, Math.min(opts.limit ?? 200, 500));
     const res = await withOrgReadQuery<Record<string, unknown>>(
@@ -1367,7 +1446,7 @@ export class CrmV24Repository {
 
   async getRelationshipScore(
     ctx: ActorContext,
-    objectSlug: 'company' | 'person',
+    objectSlug: RelationshipScoreObjectSlug,
     recordId: string,
   ): Promise<RelationshipScoreRow | null> {
     const res = await withOrgReadQuery<Record<string, unknown>>(
