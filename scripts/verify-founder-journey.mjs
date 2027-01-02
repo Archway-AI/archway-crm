@@ -9651,12 +9651,12 @@ async function main() {
           assert.doesNotMatch(String(confEmail.html ?? ''), />Join link</i);
         }
 
-        // 6. R6 4.2: Live GET /v1/openapi.json & GET /llms.txt (103 forced-RLS tables, 38 migrations, MigrationResult.stage_distribution, confirm-sent, >=50 strict /v1 ops)
+        // 6. R6 4.2: Live GET /v1/openapi.json & GET /llms.txt (111 forced-RLS tables, 40 migrations, MigrationResult.stage_distribution, confirm-sent, >=50 strict /v1 ops)
         const oaRes = await j48ResendHttp('GET', '/v1/openapi.json', { unauth: true });
         assert.equal(oaRes.status, 200);
         const spec = oaRes.json;
         assert.match(String(spec.openapi), /^3\.1\./);
-        assert.match(String(spec.info?.summary), /103 tables across 38 migrations/);
+        assert.match(String(spec.info?.summary), /111 tables across 40 migrations/);
         assert.ok(spec.components?.schemas?.MigrationStageDistributionEntry);
         assert.equal(
           spec.components?.schemas?.MigrationResult?.properties?.stage_distribution?.items?.$ref,
@@ -9696,9 +9696,9 @@ async function main() {
 
         const llmsRes = await j48ResendHttp('GET', '/llms.txt', { unauth: true });
         assert.equal(llmsRes.status, 200);
-        assert.match(llmsRes.text, /FORCE RLS \(103 tables\)/);
+        assert.match(llmsRes.text, /FORCE RLS \(111 tables\)/);
 
-        return `Resend retry=2/SES dead_letter=1+crash safe+confirm-sent RBAC, GCal+M365 pending!=Join link, OpenAPI 103/38 (${strictV1Ops} strict /v1 ops)`;
+        return `Resend retry=2/SES dead_letter=1+crash safe+confirm-sent RBAC, GCal+M365 pending!=Join link, OpenAPI 111/40 (${strictV1Ops} strict /v1 ops)`;
       } finally {
         delete process.env[gcalEnvKey];
         delete process.env[m365EnvKey];
