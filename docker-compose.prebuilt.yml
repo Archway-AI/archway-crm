@@ -91,8 +91,14 @@ services:
         case "$$CRM_APP_PASSWORD" in
           ""|*[!A-Za-z0-9._~-]*) echo "CRM_APP_PASSWORD must use URL-safe characters [A-Za-z0-9._~-]+ (e.g. openssl rand -hex 24)" >&2; exit 1 ;;
         esac
+        SEED_FLAG="$$(printf '%s' "$$CRM_SEED_DEMO_RECORDS" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+        case "$$SEED_FLAG" in
+          ""|0|false) SEED_DEMO="0" ;;
+          1|true) SEED_DEMO="1" ;;
+          *) echo "CRM_SEED_DEMO_RECORDS must be '0', '1', 'false', or 'true'" >&2; exit 1 ;;
+        esac
         DATABASE_URL="postgres://crm_admin:$$POSTGRES_ADMIN_PASSWORD@postgres:5432/archway_crm" node packages/cli/dist/index.js migrate
-        if [ "$$CRM_SEED_DEMO_RECORDS" = "1" ] || [ "$$CRM_SEED_DEMO_RECORDS" = "true" ]; then
+        if [ "$$SEED_DEMO" = "1" ]; then
           DATABASE_URL="postgres://crm_app:$$CRM_APP_PASSWORD@postgres:5432/archway_crm" node packages/cli/dist/index.js seed --org "$$ARCHWAY_CRM_ORG_ID"
         else
           CRM_SEED_DEMO_RECORDS="0" DATABASE_URL="postgres://crm_app:$$CRM_APP_PASSWORD@postgres:5432/archway_crm" node packages/db/dist/seed.js --org "$$ARCHWAY_CRM_ORG_ID"
