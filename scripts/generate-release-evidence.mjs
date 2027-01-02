@@ -80,9 +80,9 @@ const EVIDENCE_SEPARATION = {
     'Commit-pinned execution receipts record historical verification runs with exact commit SHA, host label, platform, and UTC timestamp. Receipts remain pinned to their measured commit until re-run.',
   ci_and_local_verification_scope: {
     founder_suite:
-      'pnpm run verify:founder runs 60 journeys against live PostgreSQL 18 and loopback HTTP with deterministic local provider adapters',
+      'pnpm run verify:founder runs 64 journeys against live PostgreSQL 18 and loopback HTTP with deterministic local provider adapters',
     browser_e2e_suite:
-      'CRM_REQUIRE_BROWSER=1 pnpm run verify:ui:prod runs 14 Playwright Chromium flows against live Next.js, Astro, crm-api, and PostgreSQL 18',
+      'CRM_REQUIRE_BROWSER=1 pnpm run verify:ui:prod runs 15 Playwright Chromium flows against live Next.js, Astro, crm-api, and PostgreSQL 18',
     release_gate:
       'pnpm run verify:release enforces all 7 fail-closed gates with CRM_REQUIRE_PG=1 and CRM_REQUIRE_BROWSER=1',
     live_third_party_provider_accounts: 'pending_operator_gate',
@@ -91,8 +91,7 @@ const EVIDENCE_SEPARATION = {
 
 const PENDING_OPERATOR_GATES = [
   'Live third-party provider verification against real operator-held Gmail, Microsoft 365, Apollo, Slack, Resend, and AWS SES accounts',
-  'Native non-Rosetta x86_64 Linux host Docker Compose cold install, backup, and logical restore verification through migration 0038 (native linux/arm64 and Rosetta 2 OCI linux/amd64 verified at commit 7cf01de)',
-  'Large-dataset multi-year activity benchmark profile (25,000+ contacts, 5,000+ deals, 500,000+ activities)',
+  'Native non-Rosetta x86_64 Linux host Docker Compose cold install, backup, and logical restore verification through migration 0041 (native linux/arm64 and Rosetta 2 OCI linux/amd64 verified at commit 7cf01de through migration 0038)',
 ];
 
 function countFileLines(filePath) {

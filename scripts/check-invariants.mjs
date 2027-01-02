@@ -663,6 +663,147 @@ export function checkReleaseEvidenceParity(
     .map((line) => (line.startsWith('[release-evidence]') ? line : `[release-evidence] ${line}`));
 }
 
+const DOC_EVIDENCE_PARITY_FILES = [
+  'README.md',
+  'docs/KNOWN-LIMITATIONS.md',
+  'docs/database.md',
+  'docs/ARCHITECTURE.md',
+  'docs/OSS-RELEASE-CHECKLIST.md',
+  'docs/COMPATIBILITY.md',
+  'docs/LAUNCH-KIT.md',
+];
+
+export function checkDocEvidenceParity(root = ROOT) {
+  const evidencePath = path.join(root, 'docs', 'RELEASE-EVIDENCE.json');
+  if (!existsSync(evidencePath)) return [];
+
+  let evidence;
+  try {
+    evidence = JSON.parse(readFileSync(evidencePath, 'utf8'));
+  } catch (err) {
+    return [`[doc-evidence-parity] Invalid docs/RELEASE-EVIDENCE.json: ${err instanceof Error ? err.message : String(err)}`];
+  }
+
+  const errors = [];
+  const migrationsCount = Number(evidence.migrations_count);
+  const migrationsSha = typeof evidence.migrations_sha256 === 'string' ? evidence.migrations_sha256 : '';
+  const rlsTables = Number(evidence.rls_tenant_tables);
+  const mcpTotal = Number(evidence.mcp?.total_tools);
+  const founderJourneys = Number(evidence.suites?.founder_journeys);
+  const browserFlows = Number(evidence.suites?.browser_e2e_flows);
+  const rawReceiptCommit =
+    typeof evidence.docker_verification?.commit === 'string' &&
+    /^[0-9a-f]{7,40}$/i.test(evidence.docker_verification.commit.trim())
+      ? evidence.docker_verification.commit.trim()
+      : '7cf01de';
+  const shortReceiptCommit = rawReceiptCommit.slice(0, 7);
+  const receiptCommitSuffix = rawReceiptCommit.slice(7);
+  const historicalReceiptCommitRe = receiptCommitSuffix
+    ? new RegExp(`\\b${shortReceiptCommit}(?:${receiptCommitSuffix})?\\b`, 'i')
+    : new RegExp(`\\b${shortReceiptCommit}\\b`, 'i');
+  const legacyDigest =
+    typeof evidence.docker_verification?.migrations_sha256 === 'string' &&
+    evidence.docker_verification.migrations_sha256 !== migrationsSha
+      ? evidence.docker_verification.migrations_sha256
+      : '9e16af7a4d8767a685488ec0b24419442a23d5ddbddc79b8e1c8cacc96902a2b';
+
+  const stalePatterns = [];
+  if (Number.isInteger(migrationsCount) && migrationsCount > 38) {
+    for (let n = 38; n < migrationsCount; n += 1) {
+      const padded = String(n).padStart(4, '0');
+      stalePatterns.push({
+        label: `stale migration count (${n})`,
+        re: new RegExp(
+          `(?:\\b${n}\`?(?:-file\\b|\\s+(?:forward-only\\s+|numbered\\s+)?(?:SQL\\s+)?migrations?\\b)|\\bmigrations?\\s+\\(?\`?0001\`?(?:\\s+(?:through|to)\\s+|\\s*\\.\\.\\s*)\`?${padded}\\b\`?)`,
+          'i',
+        ),
+      });
+    }
+  }
+  if (rlsTables !== 103) {
+    stalePatterns.push({
+      label: 'stale FORCE RLS table count (103)',
+      re: /\b103`?\s+(?:`?(?:FORCE\s+ROW\s+LEVEL\s+SECURITY|FORCE\s+RLS|forced-RLS)`?\s+)?(?:tenant\s+)?(?:crm_\*\s+)?tables?\b/i,
+    });
+  }
+  if (Number.isInteger(mcpTotal) && mcpTotal > 94) {
+    stalePatterns.push({
+      label: 'stale MCP tool count (94)',
+      re: /\b94(?:\/94)?`?(?:-tool\b|\s+(?:Zod-derived\s+)?(?:MCP\s+)?tools?\b|\s+tool\s+schemas?\b|\s+Zod-derived\b)/i,
+    });
+  }
+  if (Number.isInteger(founderJourneys) && founderJourneys > 60) {
+    stalePatterns.push({
+      label: 'stale founder journey count (60)',
+      re: /\b60`?(?:-journey\b|\s+(?:live\s+)?(?:PostgreSQL\s+18(?:\.\d+)?\s+)?(?:founder\s+)?journeys?\b)/i,
+    });
+  }
+  if (Number.isInteger(browserFlows) && browserFlows > 14) {
+    stalePatterns.push({
+      label: 'stale browser E2E flow count (14)',
+      re: /\b14`?(?:-flow\b|(?:\s+(?:production-backed|headless|Playwright|Chromium|browser|E2E|end-to-end|operator|and|buyer))*\s+flows?\b)/i,
+    });
+  }
+  if (legacyDigest && legacyDigest !== migrationsSha) {
+    stalePatterns.push({
+      label: `stale legacy migration digest (${legacyDigest.slice(0, 12)}...)`,
+      re: new RegExp(legacyDigest, 'i'),
+    });
+  }
+
+  const scanFiles = [...DOC_EVIDENCE_PARITY_FILES, ...(existsSync(path.join(root, 'SECURITY.md')) ? ['SECURITY.md'] : [])];
+  for (const relPath of scanFiles) {
+    const fullPath = path.join(root, relPath);
+    if (!existsSync(fullPath)) continue;
+    const content = readFileSync(fullPath, 'utf8');
+    const lines = content.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (historicalReceiptCommitRe.test(line)) continue;
+      for (const pat of stalePatterns) {
+        if (pat.re.test(line)) {
+          errors.push(
+            `[doc-evidence-parity] ${relPath}:${i + 1} contains ${pat.label} outside a commit-pinned historical receipt. Update it to match docs/RELEASE-EVIDENCE.json (${migrationsCount} migrations, ${rlsTables} FORCE RLS tables, ${mcpTotal} MCP tools, ${founderJourneys} journeys, ${browserFlows} flows, digest ${migrationsSha}).`,
+          );
+        }
+      }
+    }
+  }
+
+  const readmePath = path.join(root, 'README.md');
+  if (existsSync(readmePath)) {
+    const readme = readFileSync(readmePath, 'utf8');
+    if (Number.isInteger(migrationsCount) && !new RegExp(`\`?${migrationsCount}\`?\\s+(?:forward-only\\s+|numbered\\s+)?(?:SQL\\s+)?migrations?\\b`, 'i').test(readme)) {
+      errors.push(`[doc-evidence-parity] README.md must reference current migration count (${migrationsCount} migrations).`);
+    }
+    if (Number.isInteger(rlsTables) && !new RegExp(`\`?${rlsTables}\`?\\s+(?:\`?(?:FORCE\\s+ROW\\s+LEVEL\\s+SECURITY|FORCE\\s+RLS)\`?\\s+)?(?:tenant\\s+)?tables?\\b`, 'i').test(readme)) {
+      errors.push(`[doc-evidence-parity] README.md must reference current FORCE RLS table count (${rlsTables} tables).`);
+    }
+    if (Number.isInteger(mcpTotal) && !new RegExp(`\`?${mcpTotal}(?:\\/${mcpTotal})?\`?\\s+(?:Zod-derived\\s+)?(?:MCP\\s+)?tools?\\b|\\(\`?${mcpTotal}\`?\\s+tools?\\)`, 'i').test(readme)) {
+      errors.push(`[doc-evidence-parity] README.md must reference current MCP tool count (${mcpTotal} tools).`);
+    }
+    if (Number.isInteger(founderJourneys) && !new RegExp(`\`?${founderJourneys}\`?(?:-journey|\\s+(?:live\\s+)?(?:PostgreSQL\\s+18(?:\\.\\d+)?\\s+)?(?:founder\\s+)?journeys?)\\b`, 'i').test(readme)) {
+      errors.push(`[doc-evidence-parity] README.md must reference current founder journey count (${founderJourneys} journeys).`);
+    }
+    if (Number.isInteger(browserFlows) && !new RegExp(`\`?${browserFlows}\`?(?:-flow|\\s+(?:Playwright\\s+)?(?:Chromium\\s+)?flows?)\\b`, 'i').test(readme)) {
+      errors.push(`[doc-evidence-parity] README.md must reference current Chromium E2E flow count (${browserFlows} flows).`);
+    }
+  }
+
+  for (const relPath of ['docs/KNOWN-LIMITATIONS.md', 'docs/database.md']) {
+    const fullPath = path.join(root, relPath);
+    if (!existsSync(fullPath)) continue;
+    const text = readFileSync(fullPath, 'utf8');
+    if (migrationsSha && !text.includes(migrationsSha)) {
+      errors.push(
+        `[doc-evidence-parity] ${relPath} must reference the current ${migrationsCount}-file migration manifest SHA-256 digest ${migrationsSha}.`,
+      );
+    }
+  }
+
+  return errors;
+}
+
 export function checkNpmLicenses(root = ROOT) {
   const errors = [];
   const pnpmRoot = path.join(root, 'node_modules/.pnpm');
@@ -756,6 +897,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     ...checkComposeMailProviderEnvParity(rootArg),
     ...checkAgentPackIntegrity(rootArg),
     ...checkReleaseEvidenceParity(rootArg),
+    ...checkDocEvidenceParity(rootArg),
     ...npm.errors,
     ...rust.errors,
   ];
@@ -764,5 +906,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.exit(1);
   }
   const rustSummary = rust.count === null ? 'Rust license audit skipped (cargo not on PATH; set CRM_REQUIRE_CARGO=1 to require)' : `${rust.count} Rust crates`;
-  console.log(`Invariants OK: SQL FORCE RLS + frozen migrations + deploy digest + compose mail env + release evidence + role checks, 0 enterprise dirs, 0 local paths, ${npm.count} npm packages, ${rustSummary}.`);
+  console.log(`Invariants OK: SQL FORCE RLS + frozen migrations + deploy digest + compose mail env + release evidence + doc evidence parity + role checks, 0 enterprise dirs, 0 local paths, ${npm.count} npm packages, ${rustSummary}.`);
 }

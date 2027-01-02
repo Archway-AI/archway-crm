@@ -1,6 +1,6 @@
 # Migrate from HubSpot, Salesforce, Attio, Folk, or Apollo
 
-Move companies, contacts, deals, and lists into a self-hosted Archway CRM workspace with dry-run previews, non-destructive partial re-imports, operational opt-out suppression, and locale-safe currency parsing.
+Move companies, contacts, deals, historical activities, tasks, custom fields, and curated lists into a self-hosted Archway CRM workspace with dry-run planning, SHA-256 reconciliation, consent-preserving rollback, non-destructive partial re-imports, operational opt-out suppression, and locale-safe currency parsing.
 
 ## Prerequisites
 
@@ -16,7 +16,9 @@ Open `http://127.0.0.1:3020/sign-in` and create the initial workspace admin acco
 
 ## Step 1. Run a dry-run preview, then import CSV exports
 
-Use the `archway-crm import` CLI command, `POST /v1/import/migrate`, or the Workspace UI CSV importer. For the CLI and HTTP migration endpoint, pass `--source` (or JSON `source`) as one of `hubspot`, `salesforce`, `attio`, `folk`, or `apollo`.
+Use the `archway-crm import` CLI command (which drives resumable Migration v2 jobs via `--api-url` and `--token`, or direct PostgreSQL via `--database-url`), Migration Studio v2 (`/directory/company?task=import`, then **Open Migration Studio**), `POST /v1/migrations/jobs`, or `POST /v1/import/migrate`. Pass `--source` (or JSON `source`) as one of `hubspot`, `salesforce`, `attio`, `folk`, `apollo`, or `generic`.
+
+Migration v2 supports chunked uploads for companies, contacts, deals, historical activities (`--activities`), tasks, and curated lists (`--lists`), automatic custom field inference (`--preserve-custom-schema`), owner, pipeline, and stage mapping files (`--owner-map`, `--pipeline-map`, `--stage-map`), formula-neutralized reconciliation export (`GET /v1/migrations/jobs/:id/reconciliation?format=csv` or `--reconciliation-out`), and consent-preserving rollback (`archway-crm import rollback <jobId>` or `POST /v1/migrations/jobs/:id/rollback`) that reverts imported records while keeping `crm_email_suppressions` and `withdrawn` consent intact.
 
 Start with `--dry-run` to preview `would_create`, `would_update`, `conflicts`, `suppressed_contacts`, `total_deal_amount_by_currency`, and `warnings` without writing to PostgreSQL.
 
@@ -28,11 +30,22 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml run --rm
   crm-api \
   node packages/cli/dist/index.js import \
     --source hubspot \
+    --api-url http://crm-api:4201 \
+    --token "$ARCHWAY_CRM_TOKEN" \
     --dry-run \
+    --preserve-custom-schema \
     --number-format auto \
     --companies /exports/companies.csv \
     --people /exports/contacts.csv \
-    --deals /exports/deals.csv
+    --deals /exports/deals.csv \
+    --activities /exports/activities.csv
+```
+
+Inspect or roll back a Migration v2 job at any time:
+
+```sh
+node packages/cli/dist/index.js import status <jobId> --api-url http://127.0.0.1:4201 --token "$ARCHWAY_CRM_TOKEN"
+node packages/cli/dist/index.js import rollback <jobId> --api-url http://127.0.0.1:4201 --token "$ARCHWAY_CRM_TOKEN"
 ```
 
 When running from a local Node checkout against local PostgreSQL 18, invoke `packages/cli/dist/index.js` directly:
@@ -186,13 +199,20 @@ pnpm --filter @archwayai/crm-extension build
 
 All clips route through `POST /v1/mcp` (`crm_clip_upsert`) with live duplicate checks on LinkedIn profiles, LinkedIn company pages, Gmail threads, and arbitrary web pages.
 
-## Step 4. Connect Claude Desktop or Cursor over MCP
+## Step 4. Connect Claude Desktop, Cursor, or Codex over MCP
 
-Archway CRM exposes 94 tools over `/v1/mcp` (HTTP JSON-RPC 2.0) and a stdio bridge via `archway-crm mcp-stdio`. Every agent key starts with zero tools until explicitly listed in `allowed_tools`, and high-risk actions (closing deals as `closed_won`, issuing quotes, sending outbound email, bulk mutations, merges, and destructive pipeline edits) pause for a single-use approval warrant.
+Archway CRM exposes `104` tools (`48` read-only, `56` read-write, `11` warrant-annotated) over `/v1/mcp` (HTTP JSON-RPC 2.0) and a stdio bridge via `archway-crm mcp-stdio`. Every agent key starts with zero tools until explicitly listed in `allowed_tools`, and high-risk actions (closing deals as `closed_won`, issuing quotes, sending outbound email, bulk mutations, canonical subscription mutations, record merges and merge undos, and destructive pipeline edits) pause for a single-use approval warrant.
 
-### Option A. Stdio MCP bridge for Claude Desktop and Cursor
+### Option A. Generate client config or configure stdio bridge
 
-Build the CLI once with `pnpm --filter @archwayai/crm-cli... build`. Add this entry to `claude_desktop_config.json` or `.cursor/mcp.json`, and set `/path/to/archway-crm` to the absolute path of your checkout:
+Run `archway-crm mcp-config` to output ready-to-paste config for Claude Desktop, Cursor, Codex, or Streamable HTTP:
+
+```sh
+node packages/cli/dist/index.js mcp-config --client claude --api-url http://127.0.0.1:4201 --org org_demo
+node packages/cli/dist/index.js mcp-config --client cursor --api-url http://127.0.0.1:4201 --org org_demo
+```
+
+Or build the CLI with `pnpm --filter @archwayai/crm-cli... build` and add this entry to `claude_desktop_config.json` or `.cursor/mcp.json`:
 
 ```json
 {

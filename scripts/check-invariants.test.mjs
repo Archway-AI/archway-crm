@@ -321,3 +321,193 @@ test('deploy migration digest parity and Compose mail provider env parity fail o
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('doc evidence parity guard blocks stale migration/RLS counts and digests while allowing commit-pinned historical receipts', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'crm-invariants-doc-parity-'));
+  const currentSha = '7dae3d61a97909afb1f1bd768a4b94c6df862cdcb59c290392edbc4e3730847d';
+  const legacySha = '9e16af7a4d8767a685488ec0b24419442a23d5ddbddc79b8e1c8cacc96902a2b';
+  const sqlDir = path.join(dir, 'sql');
+  const runCli = () =>
+    spawnSync(process.execPath, [CHECK_SCRIPT, '--root', dir, '--sql-dir', sqlDir, '--skip-npm', '--skip-cargo'], {
+      encoding: 'utf8',
+    });
+  try {
+    mkdirSync(path.join(dir, 'docs'), { recursive: true });
+    mkdirSync(sqlDir, { recursive: true });
+    writeFileSync(
+      path.join(sqlDir, 'setup-app-role.sql'),
+      'SELECT rolsuper, rolbypassrls FROM pg_roles; CREATE ROLE crm_app LOGIN NOSUPERUSER NOBYPASSRLS;',
+    );
+    writeFileSync(
+      path.join(sqlDir, '0001_init.sql'),
+      [
+        "CREATE TABLE public.crm_items (org_id text NOT NULL CHECK (org_id ~ '^[A-Za-z0-9_-]{1,128}$'), id uuid PRIMARY KEY);",
+        'ALTER TABLE public.crm_items ENABLE ROW LEVEL SECURITY;',
+        'ALTER TABLE public.crm_items FORCE ROW LEVEL SECURITY;',
+        'CREATE POLICY tenant_isolation ON public.crm_items USING (org_id = (SELECT public.archway_org_id()));',
+      ].join('\n'),
+    );
+    writeFileSync(
+      path.join(dir, 'docs/RELEASE-EVIDENCE.json'),
+      JSON.stringify({
+        migrations_count: 41,
+        migrations_sha256: currentSha,
+        rls_tenant_tables: 111,
+        mcp: { total_tools: 104 },
+        suites: { founder_journeys: 64, browser_e2e_flows: 15 },
+        docker_verification: {
+          commit: '7cf01de9c7a4882ce3daebdebafa3b3ec8176e83',
+          migrations_count: 38,
+          migrations_sha256: legacySha,
+          rls_tenant_tables: 103,
+        },
+      }),
+    );
+
+    // 1. Stale legacy counts and missing current digest fail via CLI
+    writeFileSync(
+      path.join(dir, 'README.md'),
+      'Core CRM runs 103 FORCE RLS tables across 38 migrations with 94 tools, 60 journeys, and 14 flows.\n',
+    );
+    writeFileSync(
+      path.join(dir, 'docs/KNOWN-LIMITATIONS.md'),
+      `Current schema has 38 migrations and digest ${legacySha}.\n`,
+    );
+    writeFileSync(
+      path.join(dir, 'docs/database.md'),
+      `All 103 tenant tables across 38 migrations use digest ${legacySha}.\n`,
+    );
+    writeFileSync(path.join(dir, 'docs/ARCHITECTURE.md'), 'Topology: 103 FORCE RLS tables across 38 migrations.\n');
+    writeFileSync(
+      path.join(dir, 'docs/OSS-RELEASE-CHECKLIST.md'),
+      `Current status: 103 tenant tables across 38 migrations (${legacySha}).\n`,
+    );
+
+    const failRes = runCli();
+    assert.equal(failRes.status, 1, `expected CLI failure on stale docs, got status=${failRes.status}`);
+    const stderr = failRes.stderr;
+    assert.match(stderr, /\[doc-evidence-parity\] README\.md:1.*stale migration count/);
+    assert.match(stderr, /\[doc-evidence-parity\] README\.md:1.*stale FORCE RLS table count/);
+    assert.match(stderr, /\[doc-evidence-parity\] README\.md must reference current migration count \(41/);
+    assert.match(stderr, /\[doc-evidence-parity\] README\.md must reference current FORCE RLS table count \(111/);
+    assert.match(stderr, /\[doc-evidence-parity\] README\.md must reference current MCP tool count \(104/);
+    assert.match(stderr, /\[doc-evidence-parity\] README\.md must reference current founder journey count \(64/);
+    assert.match(stderr, /\[doc-evidence-parity\] README\.md must reference current Chromium E2E flow count \(15/);
+    assert.match(stderr, new RegExp(`\\[doc-evidence-parity\\] docs/KNOWN-LIMITATIONS\\.md.*${currentSha}`));
+    assert.match(stderr, new RegExp(`\\[doc-evidence-parity\\] docs/database\\.md.*${currentSha}`));
+    assert.match(stderr, /\[doc-evidence-parity\] docs\/ARCHITECTURE\.md:1/);
+    assert.match(stderr, /\[doc-evidence-parity\] docs\/OSS-RELEASE-CHECKLIST\.md:1/);
+
+    // 2. Synced docs + commit-pinned historical receipt citing 7cf01de pass CLI cleanly
+    writeFileSync(
+      path.join(dir, 'README.md'),
+      'Core CRM runs `111` FORCE RLS tables across `41` migrations with `104` tools, `64` live PostgreSQL 18 journeys, and `15` Chromium flows.\n',
+    );
+    writeFileSync(
+      path.join(dir, 'docs/KNOWN-LIMITATIONS.md'),
+      [
+        `Current schema: 41 migrations, 111 FORCE RLS tables, digest ${currentSha}.`,
+        `Historical Docker receipt at commit 7cf01de verified 38 migrations, 103 FORCE RLS tables, and digest ${legacySha}.`,
+      ].join('\n'),
+    );
+    writeFileSync(
+      path.join(dir, 'docs/database.md'),
+      `Current schema has 111 tenant tables across 41 migrations (digest ${currentSha}).\n`,
+    );
+    writeFileSync(path.join(dir, 'docs/ARCHITECTURE.md'), 'Topology: 111 FORCE RLS tables across 41 migrations.\n');
+    writeFileSync(
+      path.join(dir, 'docs/OSS-RELEASE-CHECKLIST.md'),
+      [
+        `Current release candidate: 111 tenant tables across 41 migrations (${currentSha}).`,
+        'Benchmark ran interleaved `0001..0038` vs `0001..0041` trials.',
+        `Docker verification at commit 7cf01de passed on 38 migrations, 103 FORCE RLS tables (${legacySha}).`,
+      ].join('\n'),
+    );
+
+    const passRes = runCli();
+    assert.equal(passRes.status, 0, `expected CLI pass on synced docs, got stderr=${passRes.stderr}`);
+    assert.match(passRes.stdout, /Invariants OK:/);
+
+    // 3. Stale 40-migration counts, compact `..` ranges, and legacy 94/60/14 suite counts fail CLI
+    writeFileSync(
+      path.join(dir, 'docs/ARCHITECTURE.md'),
+      [
+        'Schema runs `40` SQL migrations (40 migrations, 40-file digest).',
+        'Compact ranges: migrations 0001..0038 and migrations `0001..0040` and migrations 0001 through 0040.',
+        'Catalog exposes 94 MCP tools verified by 60 journeys and 14 Chromium flows.',
+      ].join('\n'),
+    );
+
+    const staleExpandedRes = runCli();
+    assert.equal(staleExpandedRes.status, 1, `expected CLI failure on expanded stale counts, got status=${staleExpandedRes.status}`);
+    const expandedErr = staleExpandedRes.stderr;
+    assert.match(expandedErr, /\[doc-evidence-parity\] docs\/ARCHITECTURE\.md:1.*stale migration count \(40\)/);
+    assert.match(expandedErr, /\[doc-evidence-parity\] docs\/ARCHITECTURE\.md:2.*stale migration count \(38\)/);
+    assert.match(expandedErr, /\[doc-evidence-parity\] docs\/ARCHITECTURE\.md:2.*stale migration count \(40\)/);
+    assert.match(expandedErr, /\[doc-evidence-parity\] docs\/ARCHITECTURE\.md:3.*stale MCP tool count \(94\)/);
+    assert.match(expandedErr, /\[doc-evidence-parity\] docs\/ARCHITECTURE\.md:3.*stale founder journey count \(60\)/);
+    assert.match(expandedErr, /\[doc-evidence-parity\] docs\/ARCHITECTURE\.md:3.*stale browser E2E flow count \(14\)/);
+
+    // 4. Individual negative assertions for compact `0001..0038`, `0001..0040`, and `40 migrations`
+    for (const [label, line, expectedPattern] of [
+      ['40 migrations', 'Schema runs 40 migrations.\n', /stale migration count \(40\)/],
+      ['backticked 40 SQL migrations', 'Schema runs `40` SQL migrations.\n', /stale migration count \(40\)/],
+      ['compact 0001..0038 range', 'Applied migrations 0001..0038 cleanly.\n', /stale migration count \(38\)/],
+      ['compact 0001..0040 range', 'Applied migrations 0001..0040 cleanly.\n', /stale migration count \(40\)/],
+      ['94 MCP tools', 'Server registers 94 MCP tools.\n', /stale MCP tool count \(94\)/],
+      ['60 journeys', 'Suite executes 60 journeys.\n', /stale founder journey count \(60\)/],
+      ['14 Chromium flows', 'Browser E2E executes 14 Chromium flows.\n', /stale browser E2E flow count \(14\)/],
+    ]) {
+      writeFileSync(path.join(dir, 'docs/ARCHITECTURE.md'), line);
+      const caseRes = runCli();
+      assert.equal(caseRes.status, 1, `expected CLI failure for "${label}", got status=${caseRes.status}`);
+      assert.match(caseRes.stderr, /\[doc-evidence-parity\] docs\/ARCHITECTURE\.md:1/);
+      assert.match(caseRes.stderr, expectedPattern);
+    }
+
+    // 5. Historical receipt commit exemption reads dynamically from docker_verification.commit
+    writeFileSync(path.join(dir, 'docs/ARCHITECTURE.md'), 'Topology: 111 FORCE RLS tables across 41 migrations.\n');
+    writeFileSync(
+      path.join(dir, 'docs/RELEASE-EVIDENCE.json'),
+      JSON.stringify({
+        migrations_count: 41,
+        migrations_sha256: currentSha,
+        rls_tenant_tables: 111,
+        mcp: { total_tools: 104 },
+        suites: { founder_journeys: 64, browser_e2e_flows: 15 },
+        docker_verification: {
+          commit: 'abcdef1234567890abcdef1234567890abcdef12',
+          migrations_count: 38,
+          migrations_sha256: legacySha,
+          rls_tenant_tables: 103,
+        },
+      }),
+    );
+
+    const wrongCommitRes = runCli();
+    assert.equal(wrongCommitRes.status, 1, `expected CLI failure when historical line cites old 7cf01de instead of docker_verification.commit, got status=${wrongCommitRes.status}`);
+    assert.match(wrongCommitRes.stderr, /\[doc-evidence-parity\] docs\/KNOWN-LIMITATIONS\.md:2/);
+    assert.match(wrongCommitRes.stderr, /\[doc-evidence-parity\] docs\/OSS-RELEASE-CHECKLIST\.md:3/);
+
+    writeFileSync(
+      path.join(dir, 'docs/KNOWN-LIMITATIONS.md'),
+      [
+        `Current schema: 41 migrations, 111 FORCE RLS tables, digest ${currentSha}.`,
+        `Historical Docker receipt at commit abcdef1 verified 38 migrations, 103 FORCE RLS tables, and digest ${legacySha}.`,
+      ].join('\n'),
+    );
+    writeFileSync(
+      path.join(dir, 'docs/OSS-RELEASE-CHECKLIST.md'),
+      [
+        `Current release candidate: 111 tenant tables across 41 migrations (${currentSha}).`,
+        'Benchmark ran interleaved `0001..0038` vs `0001..0041` trials.',
+        `Docker verification at commit abcdef1 passed on 38 migrations, 103 FORCE RLS tables (${legacySha}).`,
+      ].join('\n'),
+    );
+    const dynamicCommitPassRes = runCli();
+    assert.equal(dynamicCommitPassRes.status, 0, `expected CLI pass with dynamic docker_verification.commit, got stderr=${dynamicCommitPassRes.stderr}`);
+    assert.match(dynamicCommitPassRes.stdout, /Invariants OK:/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
