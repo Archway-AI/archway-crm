@@ -3985,7 +3985,7 @@ async function main() {
           await waitForJs(
             `(() => {
               const t = document.body?.innerText ?? '';
-              return t.includes('Migration Studio') && t.includes('Multi-Entity Incumbent Importer');
+              return t.includes('Migration Studio Multi-Entity Importer');
             })()`,
             'Flow 15 Migration Studio v2 dialog opens cleanly from ?task=import',
           );
