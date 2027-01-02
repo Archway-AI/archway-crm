@@ -134,19 +134,24 @@ export async function runCliImportCommand(
   }
 
   // =========================================================================
-  // 2. archway-crm import rollback <jobId> [--force] [--force-skip-modified] [--dry-run]
+  // 2. archway-crm import rollback <jobId> [--force] [--skip-modified] [--force-skip-modified] [--dry-run]
   // =========================================================================
   if (subcommand === 'rollback') {
     const jobId = args[1]?.trim();
     if (!jobId) {
       console.error(
-        'Usage: archway-crm import rollback <jobId> [--force] [--force-skip-modified] [--dry-run] [--reason <text>] [--warrant <token>] [--api-url <url>] [--token <token>] [--org <orgId>]',
+        'Usage: archway-crm import rollback <jobId> [--force] [--skip-modified] [--force-skip-modified] [--dry-run] [--reason <text>] [--warrant <token>] [--api-url <url>] [--token <token>] [--org <orgId>]',
       );
       return 2;
     }
     const parsedForce = deps.parseBooleanFlag('force', flags.force);
     if (!parsedForce.ok) {
       console.error(parsedForce.error);
+      return 2;
+    }
+    const parsedSkipModified = deps.parseBooleanFlag('skip-modified', flags['skip-modified']);
+    if (!parsedSkipModified.ok) {
+      console.error(parsedSkipModified.error);
       return 2;
     }
     const parsedForceSkip = deps.parseBooleanFlag('force-skip-modified', flags['force-skip-modified']);
@@ -173,11 +178,36 @@ export async function runCliImportCommand(
       headers,
       body: JSON.stringify({
         force: parsedForce.value,
+        skip_modified: parsedSkipModified.value,
         force_skip_modified: parsedForceSkip.value,
         dry_run: parsedDryRun.value,
         ...(reason ? { reason } : {}),
         ...(warrantToken ? { warrant_token: warrantToken } : {}),
       }),
+    });
+    const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    console.log(JSON.stringify(json ?? { ok: false, status: res.status }, null, 2));
+    return res.ok && json?.ok ? 0 : 1;
+  }
+
+  // =========================================================================
+  // 2b. archway-crm import purge <jobId>
+  // =========================================================================
+  if (subcommand === 'purge') {
+    const jobId = args[1]?.trim();
+    if (!jobId) {
+      console.error(
+        'Usage: archway-crm import purge <jobId> [--api-url <url>] [--token <token>] [--org <orgId>]',
+      );
+      return 2;
+    }
+    const apiUrl = deps.resolveApiUrl(flags);
+    const token = typeof flags.token === 'string' ? flags.token : (process.env.ARCHWAY_CRM_TOKEN ?? '');
+    const orgId = typeof flags.org === 'string' ? flags.org : process.env.ARCHWAY_CRM_ORG_ID;
+    const headers = buildAuthHeaders(token, orgId);
+    const res = await fetchFn(`${apiUrl}/v1/migrations/jobs/${encodeURIComponent(jobId)}/staged-payloads`, {
+      method: 'DELETE',
+      headers,
     });
     const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     console.log(JSON.stringify(json ?? { ok: false, status: res.status }, null, 2));
@@ -256,6 +286,21 @@ export async function runCliImportCommand(
     console.error(parsedPreserveCustomSchema.error);
     return 2;
   }
+  const parsedPurgeStaged = deps.parseBooleanFlag('purge-staged', flags['purge-staged']);
+  if (!parsedPurgeStaged.ok) {
+    console.error(parsedPurgeStaged.error);
+    return 2;
+  }
+
+  let dedupeStrategy: 'skip' | 'update' | 'fail' | undefined;
+  if (flags['dedupe-strategy'] !== undefined) {
+    const rawStrat = typeof flags['dedupe-strategy'] === 'string' ? flags['dedupe-strategy'].trim().toLowerCase() : '';
+    if (rawStrat !== 'skip' && rawStrat !== 'update' && rawStrat !== 'fail') {
+      console.error('Invalid --dedupe-strategy (expected skip, update, or fail)');
+      return 2;
+    }
+    dedupeStrategy = rawStrat;
+  }
 
   const ownerMapRes = readJsonMapFlag('owner-map', flags['owner-map']);
   if (!ownerMapRes.ok) {
@@ -301,6 +346,7 @@ export async function runCliImportCommand(
     ...(defaultPipelineSlug ? { default_pipeline_slug: defaultPipelineSlug } : {}),
     ...(numberFormat ? { number_format: numberFormat } : {}),
     ...(dateFormat ? { date_format: dateFormat } : {}),
+    ...(dedupeStrategy ? { dedupe_strategy: dedupeStrategy } : {}),
     confirm_ambiguous_matches: parsedConfirmAmbiguous.value,
     preserve_custom_schema: parsedPreserveCustomSchema.value,
     create_missing_custom_fields: parsedPreserveCustomSchema.value,
@@ -383,6 +429,19 @@ export async function runCliImportCommand(
     }
 
     if (parsedDryRun.value) {
+      let purgeResult: unknown = undefined;
+      if (parsedPurgeStaged.value) {
+        const purgeRes = await fetchFn(
+          `${apiUrl}/v1/migrations/jobs/${encodeURIComponent(jobId)}/staged-payloads`,
+          { method: 'DELETE', headers },
+        );
+        const purgeJson = (await purgeRes.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!purgeRes.ok || !purgeJson?.ok) {
+          console.log(JSON.stringify(purgeJson ?? { ok: false, status: purgeRes.status }, null, 2));
+          return 1;
+        }
+        purgeResult = purgeJson.purge;
+      }
       if (reconciliationOut) {
         writeFileSync(reconciliationOut, JSON.stringify(planJson.plan, null, 2), 'utf8');
       }
@@ -394,6 +453,7 @@ export async function runCliImportCommand(
             job_id: jobId,
             chunks_uploaded: totalChunksUploaded,
             plan: planJson.plan,
+            ...(purgeResult ? { purge: purgeResult } : {}),
           },
           null,
           2,
@@ -421,6 +481,20 @@ export async function runCliImportCommand(
       return 1;
     }
 
+    let purgeResult: unknown = undefined;
+    if (parsedPurgeStaged.value) {
+      const purgeRes = await fetchFn(
+        `${apiUrl}/v1/migrations/jobs/${encodeURIComponent(jobId)}/staged-payloads`,
+        { method: 'DELETE', headers },
+      );
+      const purgeJson = (await purgeRes.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!purgeRes.ok || !purgeJson?.ok) {
+        console.log(JSON.stringify(purgeJson ?? { ok: false, status: purgeRes.status }, null, 2));
+        return 1;
+      }
+      purgeResult = purgeJson.purge;
+    }
+
     if (reconciliationOut && commitJson.reconciliation) {
       writeFileSync(reconciliationOut, JSON.stringify(commitJson.reconciliation, null, 2), 'utf8');
     }
@@ -434,6 +508,7 @@ export async function runCliImportCommand(
           chunks_uploaded: totalChunksUploaded,
           job: commitJson.job,
           reconciliation: commitJson.reconciliation,
+          ...(purgeResult ? { purge: purgeResult } : {}),
         },
         null,
         2,
@@ -447,6 +522,8 @@ export async function runCliImportCommand(
     filesByEntity.activity ||
       filesByEntity.list ||
       parsedPreserveCustomSchema.value ||
+      parsedPurgeStaged.value ||
+      dedupeStrategy ||
       reconciliationOut ||
       source === 'generic',
   );
@@ -502,6 +579,7 @@ export async function runCliImportCommand(
     }
     const plan = await v2.planMigrationJob(actor, job.id);
     if (parsedDryRun.value) {
+      const purgeResult = parsedPurgeStaged.value ? await v2.purgeMigrationStagedPayloads(actor, job.id) : undefined;
       if (reconciliationOut) {
         writeFileSync(reconciliationOut, JSON.stringify(plan, null, 2), 'utf8');
       }
@@ -520,6 +598,7 @@ export async function runCliImportCommand(
               tasks: plan.would_create.task,
             },
             plan,
+            ...(purgeResult ? { purge: purgeResult } : {}),
           },
           null,
           2,
@@ -528,6 +607,7 @@ export async function runCliImportCommand(
       return 0;
     }
     const committed = await v2.commitMigrationJob(actor, job.id, { expectedPlanSha256: plan.plan_sha256 });
+    const purgeResult = parsedPurgeStaged.value ? await v2.purgeMigrationStagedPayloads(actor, job.id) : undefined;
     if (reconciliationOut) {
       writeFileSync(reconciliationOut, JSON.stringify(committed.reconciliation, null, 2), 'utf8');
     }
@@ -540,6 +620,7 @@ export async function runCliImportCommand(
           chunks_uploaded: totalChunksStaged,
           job: committed.job,
           reconciliation: committed.reconciliation,
+          ...(purgeResult ? { purge: purgeResult } : {}),
         },
         null,
         2,

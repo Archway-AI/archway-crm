@@ -1,9 +1,14 @@
 import { NextResponse } from 'next/server';
+import { sha256Hex } from '@archwayai/crm-contracts/server';
 import {
   CsvMalformedError,
+  combineCsvChunks,
   parseCsvRecords,
+  parseIncumbentActivitiesCsv,
   parseIncumbentCrmExport,
   parseNaturalLanguageFilter,
+  type MigrationV2ChunkEntityType,
+  type MigrationV2DedupeStrategy,
 } from '@archwayai/crm-contracts';
 import {
   DEMO_COMPANIES,
@@ -17,8 +22,1049 @@ import { evaluateRecordAgainstAst } from '@/lib/directory-filter-ast';
 import { buildFilteredDirectoryCsv, type DirectoryCsvColumn } from '@/lib/directory-inline-csv';
 import { evalPreviewFilter, previewError, type PreviewRequestContext } from '@/lib/preview-simulator/types';
 
+interface PreviewMigrationChunk {
+  id: string;
+  job_id: string;
+  entity_type: MigrationV2ChunkEntityType;
+  chunk_index: number;
+  file_sha256: string;
+  row_start: number;
+  row_count: number;
+  total_chunks: number | null;
+  expected_rows: number | null;
+  payload_csv: string;
+  payload_purged_at: string | null;
+  status: 'staged' | 'committed' | 'failed';
+  created_at: string;
+  committed_at: string | null;
+}
+
+interface PreviewMigrationItem {
+  entity_type: string;
+  chunk_index: number | null;
+  source_row_number: number | null;
+  action: 'created' | 'updated' | 'unchanged' | 'skipped' | 'rejected' | 'orphaned' | 'suppressed';
+  reason_code: string | null;
+  source_external_id: string | null;
+  record_id: string | null;
+  error_message: string | null;
+}
+
+interface PreviewMigrationJobRecord {
+  id: string;
+  org_id: string;
+  source: string;
+  status: string;
+  options_json: Record<string, unknown>;
+  plan_sha256: string | null;
+  plan_json: Record<string, unknown> | null;
+  reconciliation_json: Record<string, unknown> | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+  rolled_back_at: string | null;
+  chunks: PreviewMigrationChunk[];
+  items: PreviewMigrationItem[];
+  suppressed_emails: string[];
+  committed_created: number;
+  committed_updated: number;
+}
+
+const PREVIEW_MIGRATION_JOBS = new Map<string, PreviewMigrationJobRecord>();
+const MAX_PREVIEW_MIGRATION_JOBS = 50;
+const PREVIEW_MIGRATION_ENTITY_ORDER: readonly MigrationV2ChunkEntityType[] = [
+  'company',
+  'person',
+  'deal',
+  'activity',
+  'list',
+];
+const PREVIEW_MIGRATION_SOURCES = new Set(['hubspot', 'salesforce', 'folk', 'attio', 'apollo', 'generic']);
+const PREVIEW_MIGRATION_ENTITIES = new Set<string>(PREVIEW_MIGRATION_ENTITY_ORDER);
+
+function noStoreJson(payload: unknown, status = 200): NextResponse {
+  return NextResponse.json(payload, {
+    status,
+    headers: { 'Cache-Control': 'no-store' },
+  });
+}
+
+function noStoreError(
+  status: number,
+  code: string,
+  message: string,
+  details?: Record<string, unknown>,
+): NextResponse {
+  return NextResponse.json(
+    {
+      ok: false,
+      previewMode: true,
+      error: details ? { code, message, details } : { code, message },
+    },
+    { status, headers: { 'Cache-Control': 'no-store' } },
+  );
+}
+
+function neutralizePreviewCsvCell(value: string): string {
+  const safe = /^[\s]*[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return /[",\r\n]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
+}
+
+function serializePreviewJob(job: PreviewMigrationJobRecord): Record<string, unknown> {
+  return {
+    id: job.id,
+    org_id: job.org_id,
+    source: job.source,
+    status: job.status,
+    options_json: job.options_json,
+    plan_sha256: job.plan_sha256,
+    created_by: job.created_by,
+    created_at: job.created_at,
+    updated_at: job.updated_at,
+    completed_at: job.completed_at,
+    rolled_back_at: job.rolled_back_at,
+  };
+}
+
+function extractExternalId(record: Record<string, unknown>, source: string): string | null {
+  if (typeof record.external_id === 'string' && record.external_id.trim()) return record.external_id.trim();
+  const refs = record.external_refs;
+  if (refs && typeof refs === 'object' && !Array.isArray(refs)) {
+    const val = (refs as Record<string, unknown>)[`${source}_id`];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return null;
+}
+
+function evaluatePreviewMigrationChunks(
+  job: PreviewMigrationJobRecord,
+  chunks: readonly PreviewMigrationChunk[],
+  dedupeStrategy: MigrationV2DedupeStrategy,
+  evalOpts: { validateFullManifest?: boolean } = {},
+):
+  | { error: NextResponse }
+  | {
+      plan: Record<string, unknown>;
+      items: PreviewMigrationItem[];
+      reconciliation: Record<string, unknown>;
+      suppressedEmails: string[];
+      createdTotal: number;
+      updatedTotal: number;
+    } {
+  for (const chunk of chunks) {
+    if (chunk.payload_purged_at) {
+      return {
+        error: noStoreError(
+          409,
+          'STAGED_PAYLOAD_PURGED',
+          `Staged CSV payload for ${chunk.entity_type} chunk ${chunk.chunk_index} was already purged.`,
+        ),
+      };
+    }
+  }
+
+  const manifestChunks = evalOpts.validateFullManifest !== false ? job.chunks : chunks;
+  for (const entityType of PREVIEW_MIGRATION_ENTITY_ORDER) {
+    const entityChunks = manifestChunks
+      .filter((c) => c.entity_type === entityType)
+      .sort((a, b) => a.chunk_index - b.chunk_index);
+    if (entityChunks.length === 0) continue;
+    for (let i = 0; i < entityChunks.length; i += 1) {
+      if (entityChunks[i]!.chunk_index !== i) {
+        return {
+          error: noStoreError(
+            422,
+            'CHUNK_SEQUENCE_GAP',
+            `Missing ${entityType} chunk index ${i}; staged chunks must be numbered contiguously from 0.`,
+            { entity_type: entityType, expected_chunk_index: i },
+          ),
+        };
+      }
+    }
+    const declaredTotal = entityChunks.find((c) => c.total_chunks !== null)?.total_chunks ?? null;
+    if (declaredTotal !== null && entityChunks.length !== declaredTotal) {
+      return {
+        error: noStoreError(
+          422,
+          'CHUNK_MANIFEST_MISMATCH',
+          `Expected ${declaredTotal} ${entityType} chunk(s) per manifest, found ${entityChunks.length}.`,
+        ),
+      };
+    }
+  }
+
+  const combineFor = (entityType: MigrationV2ChunkEntityType) =>
+    combineCsvChunks(
+      chunks
+        .filter((c) => c.entity_type === entityType)
+        .map((c) => ({ chunkIndex: c.chunk_index, csvText: c.payload_csv, rowStart: c.row_start })),
+      { requireMatchingHeaders: true },
+    );
+
+  let combinedCompany: ReturnType<typeof combineCsvChunks>;
+  let combinedPerson: ReturnType<typeof combineCsvChunks>;
+  let combinedDeal: ReturnType<typeof combineCsvChunks>;
+  let combinedActivity: ReturnType<typeof combineCsvChunks>;
+  let combinedList: ReturnType<typeof combineCsvChunks>;
+  try {
+    combinedCompany = combineFor('company');
+    combinedPerson = combineFor('person');
+    combinedDeal = combineFor('deal');
+    combinedActivity = combineFor('activity');
+    combinedList = combineFor('list');
+  } catch (err) {
+    if (err instanceof CsvMalformedError) {
+      const details = (err as { details?: { code?: string } }).details;
+      const code = details?.code === 'INCOMPATIBLE_CHUNK_HEADERS' ? 'INCOMPATIBLE_CHUNK_HEADERS' : 'MALFORMED_CSV';
+      return { error: noStoreError(422, code, err.message) };
+    }
+    throw err;
+  }
+
+  const parserSource = (job.source === 'generic' ? 'hubspot' : job.source) as Parameters<
+    typeof parseIncumbentCrmExport
+  >[0];
+  const opts = job.options_json;
+  const numberFormat = (opts.number_format === 'us' || opts.number_format === 'eu' ? opts.number_format : 'auto') as
+    | 'auto'
+    | 'us'
+    | 'eu';
+  const dateFormat = (
+    opts.date_format === 'iso' || opts.date_format === 'mdy' || opts.date_format === 'dmy' ? opts.date_format : 'auto'
+  ) as 'auto' | 'iso' | 'mdy' | 'dmy';
+
+  let parsed: ReturnType<typeof parseIncumbentCrmExport>;
+  let parsedActivities: ReturnType<typeof parseIncumbentActivitiesCsv>;
+  try {
+    parsed = parseIncumbentCrmExport(
+      parserSource,
+      {
+        companiesCsv: combinedCompany.csvText,
+        peopleCsv: combinedPerson.csvText,
+        dealsCsv: combinedDeal.csvText,
+      },
+      { numberFormat, dateFormat },
+    );
+    parsedActivities = combinedActivity.csvText.trim()
+      ? parseIncumbentActivitiesCsv(parserSource, combinedActivity.csvText, { dateFormat })
+      : { source: parserSource, activities: [], unmappedOwners: [], skippedRows: [], conflicts: [], warnings: [] };
+  } catch (err) {
+    if (err instanceof CsvMalformedError) {
+      return { error: noStoreError(422, 'MALFORMED_CSV', err.message) };
+    }
+    throw err;
+  }
+
+  const existingCompanyDomains = new Set(
+    DEMO_COMPANIES.map((c) => String(c.domain_norm ?? '').trim().toLowerCase()).filter(Boolean),
+  );
+  const existingCompanyNames = new Set(
+    DEMO_COMPANIES.map((c) => String(c.name ?? '').trim().toLowerCase()).filter(Boolean),
+  );
+  const existingPersonEmails = new Set(
+    DEMO_PEOPLE.map((p) => String(p.primary_email_norm ?? '').trim().toLowerCase()).filter(Boolean),
+  );
+  const existingDealTitles = new Set(
+    DEMO_DEALS.map((d) => String(d.title ?? '').trim().toLowerCase()).filter(Boolean),
+  );
+
+  const items: PreviewMigrationItem[] = [];
+  const dedupeConflicts: Array<Record<string, unknown>> = [];
+  const suppressedEmails: string[] = [];
+
+  const counts = {
+    company: { source_rows: combinedCompany.totalDataRows, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, suppressed: 0 },
+    person: { source_rows: combinedPerson.totalDataRows, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, suppressed: 0 },
+    deal: { source_rows: combinedDeal.totalDataRows, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, suppressed: 0 },
+    activity: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, suppressed: 0 },
+    task: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, suppressed: 0 },
+    list: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, suppressed: 0 },
+    list_entry: { source_rows: combinedList.totalDataRows, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, suppressed: 0 },
+    record_link: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, suppressed: 0 },
+    custom_field: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, suppressed: 0 },
+  };
+
+  for (const skipped of parsed.skippedRows) {
+    const entity = skipped.object;
+    if (entity !== 'company' && entity !== 'person' && entity !== 'deal') continue;
+    const origin =
+      entity === 'company'
+        ? combinedCompany.rowOrigins[skipped.source_row_number - 1]
+        : entity === 'person'
+          ? combinedPerson.rowOrigins[skipped.source_row_number - 1]
+          : combinedDeal.rowOrigins[skipped.source_row_number - 1];
+    counts[entity].skipped += 1;
+    items.push({
+      entity_type: entity,
+      chunk_index: origin?.chunkIndex ?? 0,
+      source_row_number: origin?.globalRowNumber ?? skipped.source_row_number,
+      action: 'skipped',
+      reason_code: skipped.reason_code,
+      source_external_id: skipped.source_external_id ?? null,
+      record_id: null,
+      error_message: skipped.message,
+    });
+  }
+
+  for (const [idx, c] of parsed.companies.entries()) {
+    const dom = String(c.domain_norm ?? '').trim().toLowerCase();
+    const name = String(c.name ?? '').trim().toLowerCase();
+    const extId = extractExternalId(c, parserSource);
+    const matched = (dom && existingCompanyDomains.has(dom)) || (!dom && name && existingCompanyNames.has(name));
+    const parsedRowNum = typeof c.source_row_number === 'number' ? c.source_row_number : idx + 1;
+    const origin = combinedCompany.rowOrigins[parsedRowNum - 1];
+    const rowNum = origin?.globalRowNumber ?? parsedRowNum;
+    if (matched) {
+      if (dedupeStrategy === 'skip') {
+        counts.company.skipped += 1;
+        items.push({
+          entity_type: 'company',
+          chunk_index: origin?.chunkIndex ?? 0,
+          source_row_number: rowNum,
+          action: 'skipped',
+          reason_code: 'duplicate_skipped',
+          source_external_id: extId,
+          record_id: null,
+          error_message: 'Skipped existing company under dedupe_strategy=skip',
+        });
+      } else if (dedupeStrategy === 'fail') {
+        counts.company.rejected += 1;
+        dedupeConflicts.push({
+          entity_type: 'company',
+          source_row_number: rowNum,
+          source_external_id: extId,
+          match_key: dom || name,
+          reason: 'duplicate_conflict',
+          message: `Existing company matched "${dom || name}" under dedupe_strategy=fail`,
+        });
+        items.push({
+          entity_type: 'company',
+          chunk_index: origin?.chunkIndex ?? 0,
+          source_row_number: rowNum,
+          action: 'rejected',
+          reason_code: 'duplicate_conflict',
+          source_external_id: extId,
+          record_id: null,
+          error_message: `Existing company matched "${dom || name}"`,
+        });
+      } else {
+        counts.company.updated += 1;
+        items.push({
+          entity_type: 'company',
+          chunk_index: origin?.chunkIndex ?? 0,
+          source_row_number: rowNum,
+          action: 'updated',
+          reason_code: null,
+          source_external_id: extId,
+          record_id: `preview-company-${idx + 1}`,
+          error_message: null,
+        });
+      }
+    } else {
+      counts.company.created += 1;
+      items.push({
+        entity_type: 'company',
+        chunk_index: origin?.chunkIndex ?? 0,
+        source_row_number: rowNum,
+        action: 'created',
+        reason_code: null,
+        source_external_id: extId,
+        record_id: `preview-company-new-${idx + 1}`,
+        error_message: null,
+      });
+    }
+  }
+
+  for (const [idx, p] of parsed.people.entries()) {
+    const email = String(p.primary_email_norm ?? '').trim().toLowerCase();
+    const extId = extractExternalId(p, parserSource);
+    const matched = Boolean(email && existingPersonEmails.has(email));
+    const parsedRowNum = typeof p.source_row_number === 'number' ? p.source_row_number : idx + 1;
+    const origin = combinedPerson.rowOrigins[parsedRowNum - 1];
+    const rowNum = origin?.globalRowNumber ?? parsedRowNum;
+    if (p.consent_state === 'withdrawn' && email) {
+      suppressedEmails.push(email);
+    }
+    if (matched) {
+      if (dedupeStrategy === 'skip') {
+        counts.person.skipped += 1;
+        items.push({
+          entity_type: 'person',
+          chunk_index: origin?.chunkIndex ?? 0,
+          source_row_number: rowNum,
+          action: 'skipped',
+          reason_code: 'duplicate_skipped',
+          source_external_id: extId,
+          record_id: null,
+          error_message: 'Skipped existing person under dedupe_strategy=skip',
+        });
+      } else if (dedupeStrategy === 'fail') {
+        counts.person.rejected += 1;
+        dedupeConflicts.push({
+          entity_type: 'person',
+          source_row_number: rowNum,
+          source_external_id: extId,
+          match_key: email,
+          reason: 'duplicate_conflict',
+          message: `Existing person matched "${email}" under dedupe_strategy=fail`,
+        });
+        items.push({
+          entity_type: 'person',
+          chunk_index: origin?.chunkIndex ?? 0,
+          source_row_number: rowNum,
+          action: 'rejected',
+          reason_code: 'duplicate_conflict',
+          source_external_id: extId,
+          record_id: null,
+          error_message: `Existing person matched "${email}"`,
+        });
+      } else {
+        counts.person.updated += 1;
+        items.push({
+          entity_type: 'person',
+          chunk_index: origin?.chunkIndex ?? 0,
+          source_row_number: rowNum,
+          action: 'updated',
+          reason_code: null,
+          source_external_id: extId,
+          record_id: `preview-person-${idx + 1}`,
+          error_message: null,
+        });
+      }
+    } else {
+      counts.person.created += 1;
+      items.push({
+        entity_type: 'person',
+        chunk_index: origin?.chunkIndex ?? 0,
+        source_row_number: rowNum,
+        action: 'created',
+        reason_code: null,
+        source_external_id: extId,
+        record_id: `preview-person-new-${idx + 1}`,
+        error_message: null,
+      });
+    }
+  }
+
+  const totalDealAmountByCurrency: Record<string, number> = {};
+  for (const [idx, d] of parsed.deals.entries()) {
+    const title = String(d.title ?? '').trim().toLowerCase();
+    const extId = extractExternalId(d, parserSource);
+    const matched = Boolean(title && existingDealTitles.has(title));
+    const parsedRowNum = typeof d.source_row_number === 'number' ? d.source_row_number : idx + 1;
+    const origin = combinedDeal.rowOrigins[parsedRowNum - 1];
+    const rowNum = origin?.globalRowNumber ?? parsedRowNum;
+    const ccy = typeof d.currency === 'string' && d.currency.trim() ? d.currency.trim().toUpperCase() : 'USD';
+    const cents = typeof d.amount_cents === 'number' && Number.isFinite(d.amount_cents) ? Math.round(d.amount_cents) : 0;
+    totalDealAmountByCurrency[ccy] = (totalDealAmountByCurrency[ccy] ?? 0) + cents;
+    if (matched) {
+      if (dedupeStrategy === 'skip') {
+        counts.deal.skipped += 1;
+        items.push({
+          entity_type: 'deal',
+          chunk_index: origin?.chunkIndex ?? 0,
+          source_row_number: rowNum,
+          action: 'skipped',
+          reason_code: 'duplicate_skipped',
+          source_external_id: extId,
+          record_id: null,
+          error_message: 'Skipped existing deal under dedupe_strategy=skip',
+        });
+      } else if (dedupeStrategy === 'fail') {
+        counts.deal.rejected += 1;
+        dedupeConflicts.push({
+          entity_type: 'deal',
+          source_row_number: rowNum,
+          source_external_id: extId,
+          match_key: title,
+          reason: 'duplicate_conflict',
+          message: `Existing deal matched "${title}" under dedupe_strategy=fail`,
+        });
+        items.push({
+          entity_type: 'deal',
+          chunk_index: origin?.chunkIndex ?? 0,
+          source_row_number: rowNum,
+          action: 'rejected',
+          reason_code: 'duplicate_conflict',
+          source_external_id: extId,
+          record_id: null,
+          error_message: `Existing deal matched "${title}"`,
+        });
+      } else {
+        counts.deal.updated += 1;
+        items.push({
+          entity_type: 'deal',
+          chunk_index: origin?.chunkIndex ?? 0,
+          source_row_number: rowNum,
+          action: 'updated',
+          reason_code: null,
+          source_external_id: extId,
+          record_id: `preview-deal-${idx + 1}`,
+          error_message: null,
+        });
+      }
+    } else {
+      counts.deal.created += 1;
+      items.push({
+        entity_type: 'deal',
+        chunk_index: origin?.chunkIndex ?? 0,
+        source_row_number: rowNum,
+        action: 'created',
+        reason_code: null,
+        source_external_id: extId,
+        record_id: `preview-deal-new-${idx + 1}`,
+        error_message: null,
+      });
+    }
+  }
+
+  for (const skippedAct of parsedActivities.skippedRows) {
+    counts.activity.skipped += 1;
+    items.push({
+      entity_type: 'activity',
+      chunk_index: 0,
+      source_row_number: skippedAct.source_row_number,
+      action: 'skipped',
+      reason_code: skippedAct.reason_code,
+      source_external_id: skippedAct.source_external_id ?? null,
+      record_id: null,
+      error_message: skippedAct.message,
+    });
+  }
+  for (const [idx, act] of parsedActivities.activities.entries()) {
+    const isTask = act.kind === 'task' || act.kind === 'task_done';
+    const bucket = isTask ? counts.task : counts.activity;
+    bucket.created += 1;
+    items.push({
+      entity_type: isTask ? 'task' : 'activity',
+      chunk_index: 0,
+      source_row_number: act.source_row_number ?? idx + 1,
+      action: 'created',
+      reason_code: null,
+      source_external_id: act.source_external_id ?? null,
+      record_id: `preview-${isTask ? 'task' : 'activity'}-${idx + 1}`,
+      error_message: null,
+    });
+  }
+  counts.task.source_rows = counts.task.created + counts.task.skipped;
+  counts.activity.source_rows = Math.max(0, combinedActivity.totalDataRows - counts.task.source_rows);
+
+  const plannedLists = new Set<string>();
+  const plannedMemberships = new Set<string>();
+  for (const assign of parsed.listAssignments) {
+    plannedLists.add(assign.listSlug);
+    plannedMemberships.add(`${assign.listSlug}:${assign.email.toLowerCase()}`);
+  }
+  counts.list.created = plannedLists.size;
+  counts.list.source_rows = plannedLists.size;
+  counts.list_entry.created = plannedMemberships.size + combinedList.totalDataRows;
+  counts.list_entry.source_rows = plannedMemberships.size + combinedList.totalDataRows;
+
+  const totalsByEntity: Record<string, Record<string, unknown>> = {};
+  let allBalanced = true;
+  let allClean = true;
+  for (const [entity, c] of Object.entries(counts)) {
+    const accounted = c.created + c.updated + c.unchanged + c.skipped + c.rejected + c.orphaned + c.suppressed;
+    const unaccounted = Math.max(0, c.source_rows - accounted);
+    const balanced = accounted === c.source_rows;
+    if (!balanced) allBalanced = false;
+    if (!balanced || c.skipped > 0 || c.rejected > 0 || c.orphaned > 0) allClean = false;
+    totalsByEntity[entity] = { ...c, unaccounted, balanced };
+  }
+
+  const fileHashes: Record<string, { chunk_count: number; total_rows: number; combined_sha256: string }> = {};
+  for (const entityType of PREVIEW_MIGRATION_ENTITY_ORDER) {
+    const ec = chunks.filter((c) => c.entity_type === entityType);
+    if (ec.length === 0) continue;
+    fileHashes[entityType] = {
+      chunk_count: ec.length,
+      total_rows: ec.reduce((sum, c) => sum + c.row_count, 0),
+      combined_sha256: sha256Hex(ec.map((c) => c.file_sha256).join(':')),
+    };
+  }
+
+  const uniqueSuppressed = [...new Set(suppressedEmails)].sort();
+  const warnings = [...parsed.warnings, ...parsedActivities.warnings];
+  const hasBlockingConflicts = dedupeStrategy === 'fail' && dedupeConflicts.length > 0;
+  const planBody = {
+    job_id: job.id,
+    status: 'planned',
+    staged_chunks: chunks.length,
+    dedupe_strategy: dedupeStrategy,
+    has_blocking_conflicts: hasBlockingConflicts,
+    would_create: {
+      company: counts.company.created,
+      person: counts.person.created,
+      deal: counts.deal.created,
+      activity: counts.activity.created,
+      task: counts.task.created,
+      list: counts.list.created,
+      list_entry: counts.list_entry.created,
+      custom_field: 0,
+    },
+    would_update: {
+      company: counts.company.updated,
+      person: counts.person.updated,
+      deal: counts.deal.updated,
+      activity: 0,
+      task: 0,
+      list: 0,
+      list_entry: 0,
+      custom_field: 0,
+    },
+    would_unchanged: {
+      company: counts.company.unchanged,
+      person: counts.person.unchanged,
+      deal: counts.deal.unchanged,
+    },
+    would_skip: {
+      company: counts.company.skipped,
+      person: counts.person.skipped,
+      deal: counts.deal.skipped,
+      activity: counts.activity.skipped,
+    },
+    would_reject: {
+      company: counts.company.rejected,
+      person: counts.person.rejected,
+      deal: counts.deal.rejected,
+    },
+    totals_by_entity: totalsByEntity,
+    lists_to_create: counts.list.created,
+    list_entries_to_create: counts.list_entry.created,
+    total_deal_amount_by_currency: totalDealAmountByCurrency,
+    unmapped_owners: [] as string[],
+    unmapped_stages: [] as string[],
+    stage_distribution: [] as Array<Record<string, unknown>>,
+    custom_fields_to_register: [] as Array<Record<string, unknown>>,
+    orphaned_associations: [] as Array<Record<string, unknown>>,
+    conflicts: parsed.conflicts,
+    dedupe_conflicts: dedupeConflicts,
+    suppressed_contacts: uniqueSuppressed.length,
+    suppressed_emails: uniqueSuppressed,
+    warnings,
+  };
+  const planSha256 = sha256Hex(JSON.stringify(planBody));
+  const plan = { ...planBody, plan_sha256: planSha256 };
+
+  const reconciliation = {
+    job_id: job.id,
+    source: job.source,
+    status: job.status,
+    balanced: allBalanced,
+    clean: allClean,
+    file_hashes: fileHashes,
+    before_totals: {
+      companies: DEMO_COMPANIES.length,
+      people: DEMO_PEOPLE.length,
+      deals: DEMO_DEALS.length,
+      activities: 0,
+      tasks: 0,
+    },
+    after_totals: {
+      companies: DEMO_COMPANIES.length + counts.company.created,
+      people: DEMO_PEOPLE.length + counts.person.created,
+      deals: DEMO_DEALS.length + counts.deal.created,
+      activities: counts.activity.created,
+      tasks: counts.task.created,
+    },
+    deltas: {
+      companies: counts.company.created,
+      people: counts.person.created,
+      deals: counts.deal.created,
+      activities: counts.activity.created,
+      tasks: counts.task.created,
+      lists: counts.list.created,
+      list_entries: counts.list_entry.created,
+    },
+    totals_by_entity: totalsByEntity,
+    withdrawn_addresses: {
+      before_suppressions: 0,
+      after_suppressions: uniqueSuppressed.length,
+      newly_suppressed: uniqueSuppressed.length,
+      suppressed_emails: uniqueSuppressed,
+    },
+    orphaned_associations: [] as Array<Record<string, unknown>>,
+    custom_fields_registered: [] as Array<Record<string, unknown>>,
+    warnings,
+  };
+
+  return {
+    plan,
+    items,
+    reconciliation,
+    suppressedEmails: uniqueSuppressed,
+    createdTotal:
+      counts.company.created +
+      counts.person.created +
+      counts.deal.created +
+      counts.activity.created +
+      counts.task.created,
+    updatedTotal: counts.company.updated + counts.person.updated + counts.deal.updated,
+  };
+}
+
+function handleMigrationV2Preview(ctx: PreviewRequestContext): Response | null {
+  const { req, joined, parsedBody, orgId, actorId } = ctx;
+
+  if (joined === 'migrations/jobs' && req.method === 'GET') {
+    const rawLimit = Number(req.nextUrl.searchParams.get('limit') ?? 20);
+    const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 20;
+    const jobs = [...PREVIEW_MIGRATION_JOBS.values()]
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .slice(0, limit)
+      .map(serializePreviewJob);
+    return noStoreJson({ ok: true, previewMode: true, jobs });
+  }
+
+  if (joined === 'migrations/jobs' && req.method === 'POST') {
+    const source = String(parsedBody.source ?? '').trim().toLowerCase();
+    if (!PREVIEW_MIGRATION_SOURCES.has(source)) {
+      return noStoreError(400, 'INVALID_SOURCE', `Unsupported migration source "${source}".`);
+    }
+    const now = new Date().toISOString();
+    const id = crypto.randomUUID();
+    const options =
+      parsedBody.options && typeof parsedBody.options === 'object' && !Array.isArray(parsedBody.options)
+        ? (parsedBody.options as Record<string, unknown>)
+        : {};
+    const job: PreviewMigrationJobRecord = {
+      id,
+      org_id: orgId,
+      source,
+      status: 'staged',
+      options_json: options,
+      plan_sha256: null,
+      plan_json: null,
+      reconciliation_json: null,
+      created_by: actorId,
+      created_at: now,
+      updated_at: now,
+      completed_at: null,
+      rolled_back_at: null,
+      chunks: [],
+      items: [],
+      suppressed_emails: [],
+      committed_created: 0,
+      committed_updated: 0,
+    };
+    if (PREVIEW_MIGRATION_JOBS.size >= MAX_PREVIEW_MIGRATION_JOBS) {
+      const oldestKey = PREVIEW_MIGRATION_JOBS.keys().next().value;
+      if (oldestKey) PREVIEW_MIGRATION_JOBS.delete(oldestKey);
+    }
+    PREVIEW_MIGRATION_JOBS.set(id, job);
+    return noStoreJson({ ok: true, previewMode: true, job: serializePreviewJob(job) }, 201);
+  }
+
+  const jobMatch = joined.match(/^migrations\/jobs\/([^/]+)(?:\/([a-z-]+))?$/);
+  if (!jobMatch) return null;
+
+  const jobId = decodeURIComponent(jobMatch[1]!);
+  const sub = jobMatch[2] ?? '';
+  const job = PREVIEW_MIGRATION_JOBS.get(jobId);
+  if (!job) {
+    return noStoreError(404, 'NOT_FOUND', `Migration job "${jobId}" was not found.`);
+  }
+
+  if (sub === '' && req.method === 'GET') {
+    return noStoreJson({
+      ok: true,
+      previewMode: true,
+      job: serializePreviewJob(job),
+      chunks: job.chunks.map((c) => ({
+        id: c.id,
+        entity_type: c.entity_type,
+        chunk_index: c.chunk_index,
+        file_sha256: c.file_sha256,
+        row_start: c.row_start,
+        row_count: c.row_count,
+        status: c.status,
+        payload_purged_at: c.payload_purged_at,
+        created_at: c.created_at,
+        committed_at: c.committed_at,
+      })),
+    });
+  }
+
+  if (sub === 'chunks' && req.method === 'POST') {
+    const entityType = String(parsedBody.entity_type ?? '').trim();
+    if (!PREVIEW_MIGRATION_ENTITIES.has(entityType)) {
+      return noStoreError(400, 'INVALID_ENTITY_TYPE', `Unsupported entity_type "${entityType}".`);
+    }
+    const chunkIndex = Number(parsedBody.chunk_index);
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0) {
+      return noStoreError(400, 'INVALID_CHUNK_INDEX', 'chunk_index must be a non-negative integer.');
+    }
+    const payloadCsv = String(parsedBody.payload_csv ?? '');
+    const fileSha256 = String(parsedBody.file_sha256 ?? '').trim().toLowerCase();
+    const computedSha = sha256Hex(payloadCsv);
+    if (fileSha256 !== computedSha) {
+      return noStoreError(422, 'CHECKSUM_MISMATCH', 'Uploaded chunk SHA-256 does not match payload_csv.');
+    }
+    const existing = job.chunks.find((c) => c.entity_type === entityType && c.chunk_index === chunkIndex);
+    if (existing) {
+      if (existing.file_sha256 !== fileSha256) {
+        return noStoreError(
+          409,
+          'CHUNK_CONFLICT',
+          `Chunk ${entityType}[${chunkIndex}] was already staged with a different SHA-256 digest.`,
+        );
+      }
+      return noStoreJson({ ok: true, previewMode: true, chunk: existing }, 200);
+    }
+    const now = new Date().toISOString();
+    const chunk: PreviewMigrationChunk = {
+      id: crypto.randomUUID(),
+      job_id: job.id,
+      entity_type: entityType as MigrationV2ChunkEntityType,
+      chunk_index: chunkIndex,
+      file_sha256: fileSha256,
+      row_start:
+        typeof parsedBody.row_start === 'number' && Number.isInteger(parsedBody.row_start) && parsedBody.row_start >= 0
+          ? parsedBody.row_start
+          : 0,
+      row_count:
+        typeof parsedBody.row_count === 'number' && Number.isInteger(parsedBody.row_count) && parsedBody.row_count >= 0
+          ? parsedBody.row_count
+          : 0,
+      total_chunks:
+        typeof parsedBody.total_chunks === 'number' && Number.isInteger(parsedBody.total_chunks)
+          ? parsedBody.total_chunks
+          : null,
+      expected_rows:
+        typeof parsedBody.expected_rows === 'number' && Number.isInteger(parsedBody.expected_rows)
+          ? parsedBody.expected_rows
+          : null,
+      payload_csv: payloadCsv,
+      payload_purged_at: null,
+      status: 'staged',
+      created_at: now,
+      committed_at: null,
+    };
+    job.chunks.push(chunk);
+    job.updated_at = now;
+    return noStoreJson({ ok: true, previewMode: true, chunk }, 201);
+  }
+
+  if (sub === 'plan' && req.method === 'POST') {
+    const rawDedupe = parsedBody.dedupe_strategy ?? job.options_json.dedupe_strategy ?? 'update';
+    const dedupeStrategy = (
+      rawDedupe === 'skip' || rawDedupe === 'fail' ? rawDedupe : 'update'
+    ) as MigrationV2DedupeStrategy;
+    const evaluated = evaluatePreviewMigrationChunks(job, job.chunks, dedupeStrategy);
+    if ('error' in evaluated) return evaluated.error;
+    job.options_json = { ...job.options_json, dedupe_strategy: dedupeStrategy };
+    job.status = 'planned';
+    job.plan_sha256 = String(evaluated.plan.plan_sha256);
+    job.plan_json = evaluated.plan;
+    job.reconciliation_json = { ...evaluated.reconciliation, status: 'planned' };
+    job.items = evaluated.items;
+    job.suppressed_emails = evaluated.suppressedEmails;
+    job.updated_at = new Date().toISOString();
+    return noStoreJson({ ok: true, previewMode: true, plan: evaluated.plan });
+  }
+
+  if (sub === 'commit' && req.method === 'POST') {
+    if (job.status === 'completed' && job.reconciliation_json) {
+      return noStoreJson({
+        ok: true,
+        previewMode: true,
+        job: serializePreviewJob(job),
+        reconciliation: job.reconciliation_json,
+        committed_chunks: 0,
+        remaining_chunks: 0,
+      });
+    }
+    if (
+      typeof parsedBody.expected_plan_sha256 === 'string' &&
+      job.plan_sha256 &&
+      parsedBody.expected_plan_sha256 !== job.plan_sha256
+    ) {
+      return noStoreError(409, 'PLAN_HASH_MISMATCH', 'expected_plan_sha256 does not match the latest plan.');
+    }
+    const rawDedupe = job.options_json.dedupe_strategy ?? 'update';
+    const dedupeStrategy = (
+      rawDedupe === 'skip' || rawDedupe === 'fail' ? rawDedupe : 'update'
+    ) as MigrationV2DedupeStrategy;
+    const alreadyCommittedChunks = job.chunks.filter((c) => c.status === 'committed');
+    const pendingChunks = [...job.chunks]
+      .filter((c) => c.status !== 'committed')
+      .sort((a, b) => {
+        const orderDiff =
+          PREVIEW_MIGRATION_ENTITY_ORDER.indexOf(a.entity_type) -
+          PREVIEW_MIGRATION_ENTITY_ORDER.indexOf(b.entity_type);
+        return orderDiff !== 0 ? orderDiff : a.chunk_index - b.chunk_index;
+      });
+    const chunkLimit =
+      typeof parsedBody.chunk_limit === 'number' && Number.isInteger(parsedBody.chunk_limit) && parsedBody.chunk_limit > 0
+        ? parsedBody.chunk_limit
+        : pendingChunks.length;
+    const selectedChunks = pendingChunks.slice(0, chunkLimit);
+    const evaluated = evaluatePreviewMigrationChunks(
+      job,
+      selectedChunks.length > 0 ? selectedChunks : job.chunks,
+      dedupeStrategy,
+    );
+    if ('error' in evaluated) return evaluated.error;
+    if (evaluated.plan.has_blocking_conflicts === true) {
+      return noStoreError(
+        409,
+        'DEDUPE_CONFLICT',
+        'Commit aborted because dedupe_strategy is set to fail and duplicate records were found.',
+        { dedupe_conflicts: evaluated.plan.dedupe_conflicts },
+      );
+    }
+
+    const now = new Date().toISOString();
+    for (const chunk of selectedChunks) {
+      chunk.status = 'committed';
+      chunk.committed_at = now;
+    }
+    const remainingChunks = job.chunks.filter((c) => c.status !== 'committed').length;
+    job.status = remainingChunks > 0 ? 'partial' : 'completed';
+    if (remainingChunks === 0) job.completed_at = now;
+    job.updated_at = now;
+
+    const itemKey = (it: PreviewMigrationItem) =>
+      `${it.entity_type}|${it.chunk_index ?? ''}|${it.source_row_number ?? ''}|${it.action}|${it.source_external_id ?? ''}`;
+    const mergedItems: PreviewMigrationItem[] = alreadyCommittedChunks.length > 0 ? [...job.items] : [];
+    const seenItemKeys = new Set(mergedItems.map(itemKey));
+    for (const item of evaluated.items) {
+      const k = itemKey(item);
+      if (seenItemKeys.has(k)) continue;
+      seenItemKeys.add(k);
+      mergedItems.push(item);
+    }
+    job.items = mergedItems;
+
+    const allCommittedChunks = job.chunks.filter((c) => c.status === 'committed');
+    const cumulativeEval =
+      alreadyCommittedChunks.length > 0 && allCommittedChunks.length > 0
+        ? evaluatePreviewMigrationChunks(job, allCommittedChunks, dedupeStrategy)
+        : evaluated;
+    const finalEval = 'error' in cumulativeEval ? evaluated : cumulativeEval;
+    job.suppressed_emails = [
+      ...new Set([...(alreadyCommittedChunks.length > 0 ? job.suppressed_emails : []), ...finalEval.suppressedEmails]),
+    ].sort();
+    job.committed_created = finalEval.createdTotal;
+    job.committed_updated = finalEval.updatedTotal;
+    const reconciliation = { ...finalEval.reconciliation, status: job.status };
+    job.reconciliation_json = reconciliation;
+
+    return noStoreJson({
+      ok: true,
+      previewMode: true,
+      job: serializePreviewJob(job),
+      reconciliation,
+      committed_chunks: selectedChunks.length,
+      remaining_chunks: remainingChunks,
+    });
+  }
+
+  if (sub === 'reconciliation' && req.method === 'GET') {
+    const format = req.nextUrl.searchParams.get('format') ?? 'json';
+    if (format === 'csv') {
+      const header =
+        'entity_type,chunk_index,source_row_number,action,reason_code,source_external_id,record_id,error_message,target_entity_type,target_ref';
+      const lines = [header];
+      for (const item of job.items) {
+        lines.push(
+          [
+            item.entity_type,
+            item.chunk_index === null ? '' : String(item.chunk_index),
+            item.source_row_number === null ? '' : String(item.source_row_number),
+            item.action,
+            item.reason_code ?? '',
+            item.source_external_id ?? '',
+            item.record_id ?? '',
+            item.error_message ?? '',
+            '',
+            '',
+          ]
+            .map(neutralizePreviewCsvCell)
+            .join(','),
+        );
+      }
+      return new Response(`${lines.join('\n')}\n`, {
+        status: 200,
+        headers: {
+          'content-type': 'text/csv; charset=utf-8',
+          'content-disposition': `attachment; filename="migration-${job.id}-reconciliation.csv"`,
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        },
+      });
+    }
+    if (!job.reconciliation_json) {
+      return noStoreError(409, 'NOT_PLANNED', 'Run plan or commit before requesting reconciliation.');
+    }
+    return noStoreJson({
+      ok: true,
+      previewMode: true,
+      reconciliation: { ...job.reconciliation_json, status: job.status },
+    });
+  }
+
+  if (sub === 'rollback' && req.method === 'POST') {
+    const dryRun = Boolean(parsedBody.dry_run);
+    const skipModified = Boolean(parsedBody.skip_modified || parsedBody.force_skip_modified);
+    const now = new Date().toISOString();
+    const nextStatus = skipModified && job.status === 'partial' ? 'partially_rolled_back' : 'rolled_back';
+    if (!dryRun) {
+      job.status = nextStatus;
+      job.rolled_back_at = now;
+      job.updated_at = now;
+    }
+    return noStoreJson({
+      ok: true,
+      previewMode: true,
+      rollback: {
+        job_id: job.id,
+        status: dryRun ? job.status : nextStatus,
+        dry_run: dryRun,
+        reverted_created: job.committed_created,
+        reverted_updated: job.committed_updated,
+        skipped_modified: 0,
+        preserved_suppressions_count: job.suppressed_emails.length,
+        conflicts: [],
+        skipped_conflicts: [],
+      },
+    });
+  }
+
+  if (sub === 'staged-payloads' && req.method === 'DELETE') {
+    const now = new Date().toISOString();
+    let purgedChunks = 0;
+    for (const chunk of job.chunks) {
+      if (!chunk.payload_purged_at) {
+        chunk.payload_csv = '';
+        chunk.payload_purged_at = now;
+        purgedChunks += 1;
+      }
+    }
+    job.updated_at = now;
+    return noStoreJson({
+      ok: true,
+      previewMode: true,
+      purge: {
+        job_id: job.id,
+        purged_chunks: purgedChunks,
+        total_chunks: job.chunks.length,
+        purged_at: now,
+        reconciliation_retained: true,
+      },
+    });
+  }
+
+  return null;
+}
+
 export function handleRecordsAndImportsPreview(ctx: PreviewRequestContext): Response | null {
   const { req, path, joined, parsedBody, actorId } = ctx;
+
+  if (joined === 'migrations/jobs' || joined.startsWith('migrations/jobs/')) {
+    return handleMigrationV2Preview(ctx);
+  }
 
   if (joined === 'metadata' && req.method === 'GET') {
     return NextResponse.json({ ok: true, previewMode: true, ...DEMO_METADATA });

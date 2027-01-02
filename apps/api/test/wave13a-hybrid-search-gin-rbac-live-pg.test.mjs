@@ -789,10 +789,10 @@ describe(
         );
         assert.ok(preSearch.hits.some((h) => h.record_id === co.id));
 
-        // Upgrade to 0001..0041 (without re-running setup-app-role by passing only sqlDir first to verify 0041's grant loop!)
+        // Upgrade to 0001..0042 (without re-running setup-app-role by passing only sqlDir first to verify 0041's grant loop and 0042's incremental migration!)
         await applyCrmMigrations(upgAdmin);
         const postCount = (await upgAdmin.query(`SELECT count(*)::int AS c FROM public.crm_schema_migrations`)).rows[0].c;
-        assert.equal(postCount, 41);
+        assert.equal(postCount, 42);
 
         // Verify least-privilege role immediately has EXECUTE and fresh repository uses 0041 helper cleanly
         const postWave6 = new CrmWave6Repository(upgApp);

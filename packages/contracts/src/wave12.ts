@@ -33,6 +33,7 @@ export const migrationV2JobStatusSchema = z.enum([
   'completed',
   'partial',
   'rolled_back',
+  'partially_rolled_back',
   'failed',
 ]);
 export type MigrationV2JobStatus = z.infer<typeof migrationV2JobStatusSchema>;
@@ -70,11 +71,24 @@ export type MigrationV2ItemEntityType = z.infer<typeof migrationV2ItemEntityType
 export const migrationV2ItemActionSchema = z.enum([
   'created',
   'updated',
+  'unchanged',
   'skipped',
   'rejected',
   'orphaned',
+  'suppressed',
 ]);
 export type MigrationV2ItemAction = z.infer<typeof migrationV2ItemActionSchema>;
+
+export const migrationV2EntityManifestEntrySchema = z
+  .object({
+    total_chunks: z.number().int().min(1).optional(),
+    expected_rows: z.number().int().min(0).optional(),
+  })
+  .strict();
+export type MigrationV2EntityManifestEntry = z.infer<typeof migrationV2EntityManifestEntrySchema>;
+
+export const migrationV2DedupeStrategySchema = z.enum(['skip', 'update', 'fail']);
+export type MigrationV2DedupeStrategy = z.infer<typeof migrationV2DedupeStrategySchema>;
 
 export const migrationV2OptionsSchema = z
   .object({
@@ -84,13 +98,14 @@ export const migrationV2OptionsSchema = z
     confirm_ambiguous_matches: z.boolean().default(false),
     create_missing_custom_fields: z.boolean().default(false),
     preserve_custom_schema: z.boolean().default(false),
-    dedupe_strategy: z.enum(['skip', 'update', 'fail']).default('update'),
+    dedupe_strategy: migrationV2DedupeStrategySchema.default('update'),
     owner_map: z.record(z.string().min(1).max(160), z.string().min(1).max(160)).default({}),
     pipeline_map: z.record(z.string().min(1).max(160), z.string().min(1).max(160)).default({}),
     stage_map: z.record(z.string().min(1).max(160), z.string().min(1).max(160)).default({}),
     column_maps: z
       .record(migrationV2ChunkEntityTypeSchema, z.record(z.string().min(1).max(160), z.string().min(1).max(160)))
       .default({}),
+    manifest: z.record(migrationV2ChunkEntityTypeSchema, migrationV2EntityManifestEntrySchema).optional(),
   })
   .strict();
 export type MigrationV2Options = z.infer<typeof migrationV2OptionsSchema>;
@@ -110,6 +125,8 @@ export const stageMigrationV2ChunkRequestSchema = z
     file_sha256: sha256HexSchema,
     row_start: z.number().int().min(0).default(0),
     row_count: z.number().int().min(0).optional(),
+    total_chunks: z.number().int().min(1).optional(),
+    expected_rows: z.number().int().min(0).optional(),
     payload_csv: z.string().min(1).max(MAX_WAVE12_CHUNK_CSV_BYTES),
   })
   .strict()
@@ -133,12 +150,14 @@ export const planMigrationV2JobRequestSchema = z
     confirm_ambiguous_matches: z.boolean().optional(),
     preserve_custom_schema: z.boolean().optional(),
     create_missing_custom_fields: z.boolean().optional(),
+    dedupe_strategy: z.enum(['skip', 'update', 'fail']).optional(),
     owner_map: z.record(z.string().min(1).max(160), z.string().min(1).max(160)).optional(),
     pipeline_map: z.record(z.string().min(1).max(160), z.string().min(1).max(160)).optional(),
     stage_map: z.record(z.string().min(1).max(160), z.string().min(1).max(160)).optional(),
     column_maps: z
       .record(migrationV2ChunkEntityTypeSchema, z.record(z.string().min(1).max(160), z.string().min(1).max(160)))
       .optional(),
+    manifest: z.record(migrationV2ChunkEntityTypeSchema, migrationV2EntityManifestEntrySchema).optional(),
   })
   .strict();
 export type PlanMigrationV2JobRequest = z.infer<typeof planMigrationV2JobRequestSchema>;
@@ -156,6 +175,7 @@ export const rollbackMigrationV2JobRequestSchema = z
   .object({
     reason: z.string().trim().max(500).optional(),
     force: z.boolean().default(false),
+    skip_modified: z.boolean().default(false),
     force_skip_modified: z.boolean().default(false),
     dry_run: z.boolean().default(false),
     warrant_token: z.string().min(8).max(4096).optional(),
@@ -192,9 +212,11 @@ export const migrationV2EntityCountsSchema = z
   .object({
     created: z.number().int().min(0),
     updated: z.number().int().min(0),
+    unchanged: z.number().int().min(0).default(0),
     skipped: z.number().int().min(0),
     rejected: z.number().int().min(0),
     orphaned: z.number().int().min(0),
+    suppressed: z.number().int().min(0).default(0),
   })
   .strict();
 export type MigrationV2EntityCounts = z.infer<typeof migrationV2EntityCountsSchema>;
@@ -244,6 +266,7 @@ export const migrationV2JobChunkSchema = z
     row_count: z.number().int().min(0),
     status: migrationV2ChunkStatusSchema,
     committed_at: z.string().datetime().nullable(),
+    payload_purged_at: z.string().datetime().nullable().optional(),
     created_at: z.string().datetime(),
   })
   .strict();
@@ -257,8 +280,11 @@ export const migrationV2JobItemSchema = z
     entity_type: migrationV2ItemEntityTypeSchema,
     action: migrationV2ItemActionSchema,
     record_id: z.string().uuid().nullable(),
+    chunk_index: z.number().int().min(0).nullable().optional(),
     source_row_number: z.number().int().min(1).nullable(),
     source_external_id: z.string().nullable(),
+    reason_code: z.string().nullable().optional(),
+    error_message: z.string().nullable().optional(),
     before_snapshot_json: z.record(z.unknown()).nullable(),
     record_updated_at_after: z.string().datetime().nullable(),
     reverted_at: z.string().datetime().nullable(),
@@ -266,6 +292,18 @@ export const migrationV2JobItemSchema = z
   })
   .strict();
 export type MigrationV2JobItem = z.infer<typeof migrationV2JobItemSchema>;
+
+export const migrationV2RollbackConflictSchema = z
+  .object({
+    item_id: z.string().uuid(),
+    entity_type: migrationV2ItemEntityTypeSchema,
+    record_id: z.string().uuid(),
+    reason: z.string().min(1).max(500),
+    dependent_table: z.string().min(1).max(128).optional(),
+    dependent_count: z.number().int().min(1).optional(),
+  })
+  .strict();
+export type MigrationV2RollbackConflictContract = z.infer<typeof migrationV2RollbackConflictSchema>;
 
 export const migrationV2PlanResponseSchema = z
   .object({
@@ -276,6 +314,9 @@ export const migrationV2PlanResponseSchema = z
     estimated_counts: z.record(migrationV2ItemEntityTypeSchema, migrationV2EntityCountsSchema),
     unmapped_stages: z.array(z.string()),
     ambiguous_matches: z.number().int().min(0),
+    lists_to_create: z.number().int().min(0).optional(),
+    list_entries_to_create: z.number().int().min(0).optional(),
+    has_blocking_conflicts: z.boolean().optional(),
     warnings: z.array(z.string()),
   })
   .strict();
@@ -290,16 +331,8 @@ export const migrationV2RollbackResponseSchema = z
     reverted_updated: z.number().int().min(0),
     skipped_modified: z.number().int().min(0),
     preserved_suppressions_count: z.number().int().min(0),
-    conflicts: z.array(
-      z
-        .object({
-          item_id: z.string().uuid(),
-          entity_type: migrationV2ItemEntityTypeSchema,
-          record_id: z.string().uuid(),
-          reason: z.string().min(1).max(300),
-        })
-        .strict(),
-    ),
+    conflicts: z.array(migrationV2RollbackConflictSchema),
+    skipped_conflicts: z.array(migrationV2RollbackConflictSchema).optional(),
   })
   .strict();
 export type MigrationV2RollbackResponse = z.infer<typeof migrationV2RollbackResponseSchema>;

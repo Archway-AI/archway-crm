@@ -1,6 +1,115 @@
-import { toFiscalQuarter } from '@archwayai/crm-contracts';
+import {
+  toFiscalQuarter,
+  type MigrationV2ChunkEntityType,
+  type MigrationV2ItemEntityType,
+  type MigrationV2OrphanedAssociation,
+} from '@archwayai/crm-contracts';
 import { CrmDomainError } from '../../repository.js';
-import type { MigrationTxContext, PendingRecordLink } from './types.js';
+import type { MigrationJobItemRecordInput, MigrationTxContext, PendingRecordLink } from './types.js';
+
+function resolveOriginEntity(entityType: MigrationV2ItemEntityType): MigrationV2ChunkEntityType | null {
+  if (
+    entityType === 'company' ||
+    entityType === 'person' ||
+    entityType === 'deal' ||
+    entityType === 'activity'
+  ) {
+    return entityType;
+  }
+  if (entityType === 'task') return 'activity';
+  if (entityType === 'list_entry' || entityType === 'list') return 'list';
+  return null;
+}
+
+export function pushJobItem(
+  txCtx: MigrationTxContext,
+  item: MigrationJobItemRecordInput,
+): void {
+  if (!txCtx.jobItems) return;
+  const originEntity = resolveOriginEntity(item.entityType);
+  let chunkIndex = item.chunkIndex ?? null;
+  let sourceRowNumber = item.sourceRowNumber ?? null;
+  if (originEntity && txCtx.resolveRowOrigin && sourceRowNumber !== null) {
+    const resolved = txCtx.resolveRowOrigin(originEntity, sourceRowNumber);
+    if (chunkIndex === null) chunkIndex = resolved.chunkIndex;
+    if (resolved.sourceRowNumber !== null) sourceRowNumber = resolved.sourceRowNumber;
+  }
+  txCtx.jobItems.push({
+    ...item,
+    chunkIndex,
+    sourceRowNumber,
+    reasonCode: item.reasonCode ?? null,
+    errorMessage: item.errorMessage ?? null,
+  });
+}
+
+export function pushOrphanedAssociation(
+  txCtx: MigrationTxContext,
+  orphan: MigrationV2OrphanedAssociation,
+): void {
+  if (!txCtx.orphanedAssociations) return;
+  const originEntity = resolveOriginEntity(orphan.entity_type);
+  let sourceRowNumber = orphan.source_row_number ?? null;
+  if (originEntity && txCtx.resolveRowOrigin && sourceRowNumber !== null) {
+    const resolved = txCtx.resolveRowOrigin(originEntity, sourceRowNumber);
+    if (resolved.sourceRowNumber !== null) sourceRowNumber = resolved.sourceRowNumber;
+  }
+  txCtx.orphanedAssociations.push({
+    ...orphan,
+    source_row_number: sourceRowNumber,
+  });
+}
+
+function stableJsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a === undefined || b === undefined) return false;
+  if (typeof a !== typeof b) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!stableJsonEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (typeof a === 'object' && typeof b === 'object') {
+    const ao = a as Record<string, unknown>;
+    const bo = b as Record<string, unknown>;
+    const aKeys = Object.keys(ao).filter((k) => ao[k] !== undefined);
+    const bKeys = Object.keys(bo).filter((k) => bo[k] !== undefined);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const k of aKeys) {
+      if (!Object.prototype.hasOwnProperty.call(bo, k)) return false;
+      if (!stableJsonEqual(ao[k], bo[k])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true if shallow-merging `incoming` (with nested `external_refs` merge)
+ * into `existing` would modify at least one key/value.
+ */
+export function jsonObjectMergeWouldChange(
+  existingRaw: Record<string, unknown> | null | undefined,
+  incomingRaw: Record<string, unknown> | null | undefined,
+): boolean {
+  if (!incomingRaw || typeof incomingRaw !== 'object' || Array.isArray(incomingRaw)) return false;
+  const existing = existingRaw && typeof existingRaw === 'object' && !Array.isArray(existingRaw) ? existingRaw : {};
+  for (const [k, v] of Object.entries(incomingRaw)) {
+    if (v === undefined) continue;
+    if (k === 'external_refs' && v && typeof v === 'object' && !Array.isArray(v)) {
+      const exRefs =
+        existing.external_refs && typeof existing.external_refs === 'object' && !Array.isArray(existing.external_refs)
+          ? (existing.external_refs as Record<string, unknown>)
+          : {};
+      if (jsonObjectMergeWouldChange(exRefs, v as Record<string, unknown>)) return true;
+      continue;
+    }
+    if (!stableJsonEqual(existing[k], v)) return true;
+  }
+  return false;
+}
 
 export function recordWonRevenue(
   txCtx: MigrationTxContext,

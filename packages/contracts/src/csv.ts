@@ -958,29 +958,52 @@ export function splitCsvIntoChunks(csvText: string, maxRowsPerChunk = 500): Spli
   return chunks;
 }
 
+export interface CombinedCsvRowOrigin {
+  chunkIndex: number;
+  chunkRowNumber: number;
+  globalRowNumber: number;
+}
+
 /**
  * Reassembles ordered CSV chunks (each carrying the header row, or continuation data rows)
  * into a single canonical RFC-4180 CSV document for deterministic parsing and planning.
  */
 export function combineCsvChunks(
-  chunks: ReadonlyArray<{ chunkIndex: number; csvText: string }>,
-): { csvText: string; totalDataRows: number } {
-  if (chunks.length === 0) return { csvText: '', totalDataRows: 0 };
+  chunks: ReadonlyArray<{ chunkIndex: number; csvText: string; rowStart?: number }>,
+  opts: { requireMatchingHeaders?: boolean } = {},
+): { csvText: string; totalDataRows: number; headers: string[]; rowOrigins: CombinedCsvRowOrigin[] } {
+  if (chunks.length === 0) return { csvText: '', totalDataRows: 0, headers: [], rowOrigins: [] };
   const ordered = [...chunks].sort((a, b) => a.chunkIndex - b.chunkIndex);
   if (ordered.length === 1) {
-    const { rows: matrix, fatalError } = parseStrictCsvMatrix(ordered[0]!.csvText);
+    const only = ordered[0]!;
+    const { rows: matrix, fatalError } = parseStrictCsvMatrix(only.csvText);
     if (fatalError) {
       throw new CsvMalformedError(fatalError.message, fatalError.line, fatalError.details);
     }
+    const headers = matrix.length > 0 ? matrix[0]!.cells.map((c) => c.trim()) : [];
+    const dataCount = Math.max(0, matrix.length - 1);
+    const rowStart = Math.max(0, Math.trunc(only.rowStart ?? 0));
+    const rowOrigins: CombinedCsvRowOrigin[] = [];
+    for (let i = 0; i < dataCount; i += 1) {
+      rowOrigins.push({
+        chunkIndex: only.chunkIndex,
+        chunkRowNumber: i + 1,
+        globalRowNumber: rowStart + i + 1,
+      });
+    }
     return {
-      csvText: ordered[0]!.csvText,
-      totalDataRows: Math.max(0, matrix.length - 1),
+      csvText: only.csvText,
+      totalDataRows: dataCount,
+      headers,
+      rowOrigins,
     };
   }
 
   let headerCells: string[] | null = null;
   let normalizedHeaderSig = '';
+  let normalizedHeaders: string[] = [];
   const allDataLines: string[] = [];
+  const rowOrigins: CombinedCsvRowOrigin[] = [];
 
   for (const chunk of ordered) {
     const { rows: matrix, fatalError } = parseStrictCsvMatrix(chunk.csvText);
@@ -992,21 +1015,47 @@ export function combineCsvChunks(
     }
     if (matrix.length === 0) continue;
     const firstRow = matrix[0]!.cells;
-    const firstSig = firstRow.map((c) => c.trim().toLowerCase()).join('\u0000');
+    const firstNorm = firstRow.map((c) => c.trim().toLowerCase());
+    const firstSig = firstNorm.join('\u0000');
     let startIdx = 0;
     if (headerCells === null) {
       headerCells = firstRow;
+      normalizedHeaders = firstNorm;
       normalizedHeaderSig = firstSig;
       startIdx = 1;
     } else if (firstSig === normalizedHeaderSig) {
       startIdx = 1;
+    } else if (opts.requireMatchingHeaders) {
+      throw new CsvMalformedError(
+        `Chunk ${chunk.chunkIndex} has incompatible CSV headers (${firstRow.map((c) => c.trim()).join(', ')}) compared to chunk ${ordered[0]!.chunkIndex} (${headerCells.map((c) => c.trim()).join(', ')})`,
+        1,
+        {
+          code: 'INCOMPATIBLE_CHUNK_HEADERS',
+          chunk_index: chunk.chunkIndex,
+          expected_headers: normalizedHeaders,
+          actual_headers: firstNorm,
+        },
+      );
     }
+    const rowStart = Math.max(0, Math.trunc(chunk.rowStart ?? allDataLines.length));
+    let localRow = 0;
     for (let i = startIdx; i < matrix.length; i += 1) {
+      localRow += 1;
       allDataLines.push(encodeCsvRowRfc4180(matrix[i]!.cells));
+      rowOrigins.push({
+        chunkIndex: chunk.chunkIndex,
+        chunkRowNumber: localRow,
+        globalRowNumber: rowStart + localRow,
+      });
     }
   }
 
-  if (!headerCells) return { csvText: '', totalDataRows: 0 };
+  if (!headerCells) return { csvText: '', totalDataRows: 0, headers: [], rowOrigins: [] };
   const csvText = `${[encodeCsvRowRfc4180(headerCells), ...allDataLines].join('\n')}\n`;
-  return { csvText, totalDataRows: allDataLines.length };
+  return {
+    csvText,
+    totalDataRows: allDataLines.length,
+    headers: headerCells.map((c) => c.trim()),
+    rowOrigins,
+  };
 }

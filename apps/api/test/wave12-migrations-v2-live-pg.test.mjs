@@ -193,14 +193,17 @@ describe('Wave 12A Migration v2 reconciliation CSV formula neutralization (unit)
     });
 
     const lines = csv.trimEnd().split('\n');
-    assert.equal(lines[0], 'category,entity_type,source_row_number,source_external_id,target_entity_type,target_ref,reason');
-    assert.equal(lines[1], "orphaned_association,activity,1,'=1+1,deal,'=CMD|' /C calc'!A0,'+SUM(A1:A2)");
-    assert.equal(lines[2], "orphaned_association,activity,2,'-2+3,deal,'@IMPORTXML(),' \t=HYPERLINK()");
+    assert.equal(
+      lines[0],
+      'entity_type,chunk_index,source_row_number,action,reason_code,source_external_id,record_id,error_message,target_entity_type,target_ref',
+    );
+    assert.equal(lines[1], "activity,,1,orphaned,orphaned_association,'=1+1,,'+SUM(A1:A2),deal,'=CMD|' /C calc'!A0");
+    assert.equal(lines[2], "activity,,2,orphaned,orphaned_association,'-2+3,,' \t=HYPERLINK(),deal,'@IMPORTXML()");
     assert.equal(
       lines[3],
-      `orphaned_association,activity,3,'=1+1,deal,"'=HYPERLINK(""https://evil.example"",""click"")",Safe reason text`,
+      `activity,,3,orphaned,orphaned_association,'=1+1,,Safe reason text,deal,"'=HYPERLINK(""https://evil.example"",""click"")"`,
     );
-    assert.equal(lines[4], `orphaned_association,activity,4,'\t=1+1,deal,"'\r=1+1",grace@existing.example`);
+    assert.equal(lines[4], `activity,,4,orphaned,orphaned_association,'\t=1+1,,grace@existing.example,deal,"'\r=1+1"`);
   });
 });
 
@@ -581,7 +584,7 @@ describe(
       const recCsv = await apiJson(`/v1/migrations/jobs/${jobId}/reconciliation?format=csv`, { headers: humanHeaders });
       assert.equal(recCsv.status, 200);
       assert.match(recCsv.headers.get('content-type') ?? '', /text\/csv/);
-      assert.match(recCsv.text, /orphaned_association,activity,5,hs_act_orphan_1,deal,d_ghost_999/);
+      assert.match(recCsv.text, /activity,0,5,orphaned,orphaned_association,hs_act_orphan_1,,.*deal,d_ghost_999/);
 
       // Verify historical occurred_at & custom_fields registered in live Postgres
       await withOrgRead(appPool, ORG_ID, async (client) => {
@@ -1003,10 +1006,13 @@ describe(
 
       const lines = recCsvRes.text.trimEnd().split('\n');
       assert.equal(lines.length, 5, recCsvRes.text);
-      assert.ok(lines[1].includes(",'=CMD|' /C calc'!A0,deal,'=1+1,"), lines[1]);
-      assert.ok(lines[2].includes(",'+SUM(A1:A2),deal,'-2+3,"), lines[2]);
-      assert.ok(lines[3].includes(",'@IMPORTXML(),deal,'=HYPERLINK(),"), lines[3]);
-      assert.equal(lines[4], "orphaned_association,activity,4,' \t=HYPERLINK(),deal,' \t=HYPERLINK(),'=1+1");
+      assert.ok(lines[1].includes(",'=CMD|' /C calc'!A0,") && lines[1].endsWith(",deal,'=1+1"), lines[1]);
+      assert.ok(lines[2].includes(",'+SUM(A1:A2),") && lines[2].endsWith(",deal,'-2+3"), lines[2]);
+      assert.ok(lines[3].includes(",'@IMPORTXML(),") && lines[3].endsWith(",deal,'=HYPERLINK()"), lines[3]);
+      assert.equal(
+        lines[4],
+        "activity,,4,orphaned,orphaned_association,' \t=HYPERLINK(),,'=1+1,deal,' \t=HYPERLINK()",
+      );
     });
 
     it('4. enforces admin-only 403 FORBIDDEN for rep and read_only actors across all 9 org-wide migration v2 & manifest rollback routes', async () => {
@@ -1057,6 +1063,7 @@ describe(
         { method: 'GET', path: `/v1/migrations/jobs/${jobId}/reconciliation` },
         { method: 'GET', path: `/v1/migrations/jobs/${jobId}/reconciliation?format=csv` },
         { method: 'POST', path: `/v1/migrations/jobs/${jobId}/rollback`, body: {} },
+        { method: 'DELETE', path: `/v1/migrations/jobs/${jobId}/staged-payloads` },
         { method: 'POST', path: `/v1/bulk/csv/manifests/${manifestId}/rollback`, body: {} },
       ];
 

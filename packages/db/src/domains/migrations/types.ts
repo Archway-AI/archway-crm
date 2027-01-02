@@ -15,12 +15,27 @@ import type {
 import type { ActorContext } from '../../repository.js';
 import type { OrgQuotaPolicy } from '../snapshots-quotas.js';
 
+export type MigrationDedupeStrategy = 'skip' | 'update' | 'fail';
+
+export interface MigrationDedupeConflict {
+  entity_type: 'company' | 'person' | 'deal';
+  source_row_number: number | null;
+  source_external_id: string | null;
+  matched_record_id: string;
+  match_key: string;
+  reason: 'duplicate_record';
+  message: string;
+}
+
 export interface MigrationJobItemRecordInput {
   entityType: MigrationV2ItemEntityType;
   action: MigrationV2ItemAction;
   recordId: string | null;
+  chunkIndex?: number | null;
   sourceRowNumber: number | null;
   sourceExternalId: string | null;
+  reasonCode?: string | null;
+  errorMessage?: string | null;
   beforeSnapshot: Record<string, unknown> | null;
   recordUpdatedAtAfter: string | null;
 }
@@ -34,6 +49,7 @@ export interface MigrationConflict {
     | 'multiple_name_matches'
     | 'identity_conflict'
     | 'consent_conflict'
+    | 'dedupe_conflict'
     | 'duplicate_deal_conflict'
     | 'invalid_currency'
     | 'currency_conflict'
@@ -55,6 +71,7 @@ export interface MigrationConflict {
   incoming_stage?: string;
   incoming_close_date?: string;
   source_row_number?: number;
+  source_row_numbers?: number[];
   source_row_indices?: number[];
   competing_values?: Array<Record<string, unknown>>;
   conflicting_fields?: string[];
@@ -88,6 +105,7 @@ export interface ExecuteIncumbentMigrationInput {
   numberFormat?: MigrationNumberFormat;
   dateFormat?: MigrationDateFormat;
   confirmAmbiguousMatches?: boolean;
+  dedupeStrategy?: MigrationDedupeStrategy;
   stageMap?: Readonly<Record<string, string>>;
   ownerMap?: Readonly<Record<string, string>>;
   pipelineMap?: Readonly<Record<string, string>>;
@@ -253,6 +271,7 @@ export interface ExistingDealRow {
   close_date: string | null;
   won_date: string | null;
   won_at?: string | null;
+  stage_entered_at?: string | null;
   company_id: string | null;
   primary_person_id: string | null;
   owner_id?: string | null;
@@ -270,6 +289,7 @@ export interface MigrationTxContext {
   input: ExecuteIncumbentMigrationInput;
   dryRun: boolean;
   confirmAmbiguous: boolean;
+  dedupeStrategy?: MigrationDedupeStrategy;
   importBatchId: string;
   extRefKey: string;
   resolvedPipelineSlug: string | undefined;
@@ -298,7 +318,12 @@ export interface MigrationTxContext {
   dealIdByExtId?: Map<string, string>;
   dryDealKeyByExtId?: Map<string, string>;
   jobItems?: MigrationJobItemRecordInput[];
+  dedupeConflicts?: MigrationDedupeConflict[];
   orphanedAssociations?: MigrationV2OrphanedAssociation[];
+  resolveRowOrigin?: (
+    entityType: 'company' | 'person' | 'deal' | 'activity' | 'list',
+    combinedRowNumber: number | null | undefined,
+  ) => { chunkIndex: number | null; sourceRowNumber: number | null };
   auditObjSlugs: string[];
   auditRecIds: string[];
   auditActions: string[];

@@ -345,6 +345,7 @@ PYTHON_METHOD_CALLS: Dict[str, Callable[[ArchwayCrmClient], Any]] = {
     ),
     "get_migration_reconciliation": lambda c: c.get_migration_reconciliation("job_1", format="json"),
     "rollback_migration_job": lambda c: c.rollback_migration_job("job_1", dry_run=True, reason="revert"),
+    "purge_migration_staged_payloads": lambda c: c.purge_migration_staged_payloads("job_1"),
     "get_saas_metrics": lambda c: c.get_saas_metrics(
         start_date="2026-01-01", end_date="2026-12-31", cohort_grain="quarter", currency="USD"
     ),
@@ -592,7 +593,7 @@ class OpenApiAndTsParityTests(unittest.TestCase):
         self.assertEqual(missing_in_python, [], f"TS SDK methods missing from Python SDK: {missing_in_python}")
         self.assertEqual(extra_in_python, [], f"Python SDK methods missing from TS SDK: {extra_in_python}")
         self.assertEqual(len(py_methods), len(self.ts_methods))
-        self.assertEqual(len(py_methods), 339)
+        self.assertEqual(len(py_methods), 340)
 
     def test_100_percent_python_sdk_routes_exist_in_openapi_3_1(self) -> None:
         client = ArchwayCrmClient("https://api.crm.archwayai.com", "tok_parity", org_id="org_parity")
