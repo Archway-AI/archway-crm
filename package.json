@@ -9,6 +9,7 @@
     "pnpm": ">=10.0.0"
   },
   "scripts": {
+    "setup": "node scripts/setup-local.mjs",
     "dev": "pnpm --parallel --filter @archwayai/crm-api --filter @archwayai/crm-workers --filter @archwayai/crm-app --filter @archwayai/crm-portals dev",
     "dev:api": "pnpm --filter @archwayai/crm-api dev",
     "dev:worker": "pnpm --filter @archwayai/crm-workers dev",

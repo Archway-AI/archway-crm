@@ -9,6 +9,7 @@ import type {
 import type { TransactionalMailTransport } from '@archwayai/crm-mail';
 import type { ActionLedgerPort } from './ledger.js';
 import type { McpToolDefinition } from './schema.js';
+import type { CrmMcpWave12Runtime } from './tools/wave12-tools.js';
 import type { CrmMcpV24Runtime } from './v24-tools.js';
 import type { V25PipelineToolRuntime } from './v25-pipeline-tools.js';
 
@@ -27,7 +28,10 @@ export interface McpPromptDefinition {
   arguments?: Array<{ name: string; description: string; required?: boolean }>;
 }
 
-export interface CrmMcpRuntime extends CrmMcpV24Runtime, V25PipelineToolRuntime {
+export interface CrmMcpRuntime
+  extends CrmMcpV24Runtime,
+    V25PipelineToolRuntime,
+    CrmMcpWave12Runtime {
   repo: CrmRepository;
   phase2?: CrmPhase2Repository;
   mail: TransactionalMailTransport;

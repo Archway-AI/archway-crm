@@ -384,7 +384,7 @@ function makeContractBoundaryRuntime() {
   });
 }
 
-describe('MCP 94-tool schema-to-runtime contract parity (Astra 4.1 & 4.2)', () => {
+describe('MCP 104-tool schema-to-runtime contract parity (Astra 4.1 & 4.2)', () => {
   const adminCtx = {
     orgId: 'org_contract_parity',
     actorId: 'admin_1',
@@ -393,8 +393,8 @@ describe('MCP 94-tool schema-to-runtime contract parity (Astra 4.1 & 4.2)', () =
     role: 'admin',
   };
 
-  it('accepts minimally valid payloads generated purely from inputSchema across ALL 94 tools and all oneOf/anyOf branches', async () => {
-    assert.equal(CRM_MCP_TOOLS.length, 94, `expected 94 MCP tools, got ${CRM_MCP_TOOLS.length}`);
+  it('accepts minimally valid payloads generated purely from inputSchema across ALL 104 tools and all oneOf/anyOf branches', async () => {
+    assert.equal(CRM_MCP_TOOLS.length, 104, `expected 104 MCP tools, got ${CRM_MCP_TOOLS.length}`);
     const runtime = makeContractBoundaryRuntime();
     const failures = [];
     let exercisedCases = 0;
@@ -430,7 +430,7 @@ describe('MCP 94-tool schema-to-runtime contract parity (Astra 4.1 & 4.2)', () =
     );
   });
 
-  it('accepts maximally populated payloads generated purely from inputSchema across ALL 94 tools and branches (catches .strict() key drift and range/enum mismatches)', async () => {
+  it('accepts maximally populated payloads generated purely from inputSchema across ALL 104 tools and branches (catches .strict() key drift and range/enum mismatches)', async () => {
     const runtime = makeContractBoundaryRuntime();
     const failures = [];
     let exercisedCases = 0;

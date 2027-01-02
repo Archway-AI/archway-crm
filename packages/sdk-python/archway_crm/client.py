@@ -14,8 +14,10 @@ import uuid
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 from .gtm import GtmMixin
 from .platform import PlatformMixin
+from .platform_extended import PlatformExtendedMixin
 from .v24 import V24Mixin
 from .v25 import V25Mixin
+from .wave12 import Wave12Mixin
 
 __version__ = "2.7.0"
 
@@ -66,7 +68,14 @@ def _present(**values: Any) -> Json:
     return {key: value for key, value in values.items() if value is not None}
 
 
-class ArchwayCrmClient(V24Mixin, V25Mixin, GtmMixin, PlatformMixin):
+class ArchwayCrmClient(
+    Wave12Mixin,
+    PlatformExtendedMixin,
+    V24Mixin,
+    V25Mixin,
+    GtmMixin,
+    PlatformMixin,
+):
     """Client for one Archway CRM workspace.
 
     Methods return the decoded JSON response and raise :class:`ArchwayCrmError` on failure.

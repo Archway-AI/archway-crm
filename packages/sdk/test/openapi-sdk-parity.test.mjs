@@ -343,6 +343,268 @@ const SDK_METHOD_CALLS = {
     c.transferDealPipeline('deal_1', { pipeline_slug: 'enterprise', stage_slug: 'discovery' }),
   applyAskPipelineProposal: (c) =>
     c.applyAskPipelineProposal({ action: 'create_pipeline', pipeline_slug: 'partners' }),
+
+  // Wave 11-12 methods
+  getPipelineStageDeals: (c) =>
+    c.getPipelineStageDeals('new_business', 'discovery', { limit: 25, sort: 'amount_desc' }),
+  listRecordMerges: (c) => c.listRecordMerges({ object_slug: 'company', status: 'applied', limit: 20 }),
+  undoRecordMerge: (c) => c.undoRecordMerge('merge_1', { reason: 'incorrect match', force: false }),
+  listLists: (c) => c.listLists(),
+  getList: (c) => c.getList('vip_accounts'),
+  updateListAttributes: (c) =>
+    c.updateListAttributes('vip_accounts', {
+      name: 'VIP Accounts',
+      attributes_schema: [{ slug: 'tier', label: 'Tier', type: 'text' }],
+    }),
+  listListEntries: (c) => c.listListEntries('vip_accounts', { sort_by: 'score', sort_dir: 'desc' }),
+  upsertListEntry: (c) => c.upsertListEntry('vip_accounts', { record_id: 'co_1', entry_values: { tier: 'gold' } }),
+  patchListEntryValues: (c) =>
+    c.patchListEntryValues('vip_accounts', 'co_1', { entry_values: { tier: 'platinum' }, mode: 'merge' }),
+  deleteListEntry: (c) => c.deleteListEntry('vip_accounts', 'co_1'),
+  listMigrationJobs: (c) => c.listMigrationJobs({ status: 'completed', limit: 10 }),
+  createMigrationJob: (c) => c.createMigrationJob({ source: 'hubspot', options: { pipeline_slug: 'sales' } }),
+  getMigrationJob: (c) => c.getMigrationJob('job_1'),
+  uploadMigrationChunk: (c) =>
+    c.uploadMigrationChunk('job_1', {
+      entity_type: 'company',
+      chunk_index: 0,
+      file_sha256: 'a'.repeat(64),
+      row_start: 1,
+      row_count: 1,
+      payload_csv: 'name,domain\nAcme,acme.test\n',
+    }),
+  planMigrationJob: (c) => c.planMigrationJob('job_1', { preserve_custom_schema: true }),
+  commitMigrationJob: (c) => c.commitMigrationJob('job_1', { apply_schema_changes: true }),
+  getMigrationReconciliation: (c) => c.getMigrationReconciliation('job_1', { format: 'json' }),
+  rollbackMigrationJob: (c) => c.rollbackMigrationJob('job_1', { dry_run: true, reason: 'revert' }),
+  getSaasMetrics: (c) =>
+    c.getSaasMetrics({ start_date: '2026-01-01', end_date: '2026-12-31', cohort_grain: 'quarter', currency: 'USD' }),
+  listSubscriptions: (c) => c.listSubscriptions({ status: 'active', currency: 'USD', limit: 20 }),
+  createSubscription: (c) =>
+    c.createSubscription({
+      company_id: 'co_1',
+      plan_name: 'Enterprise Annual',
+      currency: 'USD',
+      billing_interval: 'annual',
+      current_arr_cents: 1200000,
+      current_mrr_cents: 100000,
+      started_on: '2026-01-01',
+      current_term_start: '2026-01-01',
+      current_term_end: '2026-12-31',
+    }),
+  getSubscription: (c) => c.getSubscription('sub_1'),
+  createSubscriptionRevision: (c) =>
+    c.createSubscriptionRevision('sub_1', {
+      event_type: 'expansion',
+      effective_from: '2026-06-01',
+      currency: 'USD',
+      new_arr_cents: 1800000,
+      new_mrr_cents: 150000,
+    }),
+  verifyMailboxReplyRouting: (c) => c.verifyMailboxReplyRouting('mb_1', { ttl_minutes: 15 }),
+  getMailboxReplyRoutingStatus: (c) => c.getMailboxReplyRoutingStatus('mb_1'),
+  startMailboxBackfill: (c) => c.startMailboxBackfill('mb_1', { window_days: 90, max_messages: 500 }),
+  getMailboxBackfillStatus: (c) => c.getMailboxBackfillStatus('mb_1'),
+  pauseMailboxBackfill: (c) => c.pauseMailboxBackfill('mb_1', 'bf_1'),
+  resumeMailboxBackfill: (c) => c.resumeMailboxBackfill('mb_1', 'bf_1'),
+  cancelMailboxBackfill: (c) => c.cancelMailboxBackfill('mb_1', 'bf_1'),
+
+  // Extended core platform methods
+  getAuthMe: (c) => c.getAuthMe(),
+  listStandaloneUsers: (c) => c.listStandaloneUsers(),
+  createStandaloneUser: (c) => c.createStandaloneUser({ email: 'rep@acme.test', name: 'Rep', role: 'rep' }),
+  listPendingWarrants: (c) => c.listPendingWarrants({ status: 'pending', limit: 20 }),
+  getWarrant: (c) => c.getWarrant('act_1'),
+  approveWarrant: (c) => c.approveWarrant('act_1'),
+  rejectWarrant: (c) => c.rejectWarrant('act_1', { reason: 'not ready' }),
+  getConfig: (c) => c.getConfig(),
+  putConfig: (c) => c.putConfig({ dryRun: true, pack: {} }),
+  getTodayBriefing: (c) => c.getTodayBriefing(),
+  getMetadata: (c) => c.getMetadata(),
+  getPipelineBoard: (c) => c.getPipelineBoard({ stage_limit: 25, sort: 'amount_desc' }),
+  getPipelineBoardBySlug: (c) => c.getPipelineBoardBySlug('new_business', { stage_limit: 25 }),
+  requestDealStageApproval: (c) => c.requestDealStageApproval('deal_1', { target_stage_slug: 'closed_won' }),
+  upsertRecord: (c) => c.upsertRecord('company', 'domain', 'acme.test', { name: 'Acme' }),
+  batchUpsertRecords: (c) => c.batchUpsertRecords('company', { unique_field: 'domain', records: [{ name: 'Acme' }] }),
+  getRecordHistory: (c) => c.getRecordHistory('deal', 'deal_1', { field: 'stage_slug' }),
+  composeRecordEmail: (c) =>
+    c.composeRecordEmail('deal', 'deal_1', { to: 'buyer@acme.test', subject: 'Hi', text: 'Follow up' }),
+  listRecordDocuments: (c) => c.listRecordDocuments('deal', 'deal_1'),
+  attachRecordDocument: (c) =>
+    c.attachRecordDocument('deal', 'deal_1', { title: 'MSA', doc_kind: 'msa', storage_ref: 's3://doc' }),
+  enrichRecord: (c) => c.enrichRecord('company', 'co_1', { domain: 'acme.test', apply_fields: false }),
+  executeComposite: (c) => c.executeComposite({ operations: [] }),
+  createRecordLink: (c) =>
+    c.createRecordLink({ from_object: 'person', from_id: 'p1', to_object: 'deal', to_id: 'd1', role: 'champion' }),
+  deleteRecordLink: (c) => c.deleteRecordLink('lnk_1'),
+  createActivity: (c) => c.createActivity({ object_slug: 'deal', record_id: 'deal_1', kind: 'note', summary: 'Called' }),
+  createTask: (c) => c.createTask({ title: 'Follow up', object_slug: 'deal', record_id: 'deal_1' }),
+  updateTask: (c) => c.updateTask('task_1', { status: 'done' }),
+  runBulkJob: (c) => c.runBulkJob({ object_slug: 'deal', operations: [] }),
+  importCsv: (c) => c.importCsv({ object_slug: 'company', csv_text: 'name\nAcme\n', dry_run: true }),
+  importCsvChunked: (c) =>
+    c.importCsvChunked({ object_slug: 'company', chunk_index: 0, csv_text: 'name\nAcme\n', file_sha256: 'b'.repeat(64) }),
+  listCsvImportManifests: (c) => c.listCsvImportManifests({ object_slug: 'company', limit: 10 }),
+  rollbackCsvImportManifest: (c) => c.rollbackCsvImportManifest('man_1', { dry_run: true }),
+  importMigrate: (c) => c.importMigrate({ source: 'hubspot', dry_run: true }),
+  routeInboundLead: (c) => c.routeInboundLead({ email: 'lead@acme.test', company_name: 'Acme' }),
+  createQuote: (c) => c.createQuote('deal_1', { title: 'Quote v1', currency: 'USD', line_items: [] }),
+  decideQuote: (c) => c.decideQuote('quote_1', { decision: 'approve' }),
+  issueQuote: (c) => c.issueQuote('quote_1', { recipient_email: 'buyer@acme.test' }),
+  listQuoteSigners: (c) => c.listQuoteSigners('quote_1'),
+  updateDealMilestone: (c) => c.updateDealMilestone('deal_1', 'ms_1', { status: 'completed' }),
+  listProducts: (c) => c.listProducts(),
+  createProduct: (c) => c.createProduct({ sku: 'PLAT-ANNUAL', name: 'Platform Annual', unit_price_cents: 100000 }),
+  listPriceBooks: (c) => c.listPriceBooks(),
+  createPriceBook: (c) => c.createPriceBook({ slug: 'std', name: 'Standard', currency: 'USD' }),
+  previewQuotePrice: (c) => c.previewQuotePrice({ items: [{ sku: 'PLAT-ANNUAL', quantity: 1 }] }),
+  listFxRates: (c) => c.listFxRates(),
+  upsertFxRate: (c) => c.upsertFxRate({ from_currency: 'EUR', to_currency: 'USD', rate_micros: 1100000 }),
+  upsertForecastQuota: (c) => c.upsertForecastQuota({ quarter: '2027-Q1', target_cents: 50000000 }),
+  recordDealAttribution: (c) => c.recordDealAttribution('deal_1', { channel: 'organic', campaign: 'launch' }),
+  getWebFunnelAnalytics: (c) => c.getWebFunnelAnalytics(),
+  capturePipelineSnapshot: (c) => c.capturePipelineSnapshot({ snapshot_date: '2027-01-01' }),
+  getPipelineWaterfall: (c) => c.getPipelineWaterfall({ from_date: '2026-12-01', to_date: '2027-01-01' }),
+  reorderReportWidgets: (c) => c.reorderReportWidgets({ widget_slugs: ['w1'] }),
+  previewDashboardDigest: (c) => c.previewDashboardDigest('exec'),
+  listMailboxes: (c) => c.listMailboxes(),
+  createMailbox: (c) => c.createMailbox({ provider: 'bcc', email_address: 'rep@acme.test' }),
+  connectImapMailbox: (c) => c.connectImapMailbox({ email_address: 'rep@acme.test', imap_host: 'imap.acme.test' }),
+  syncMailbox: (c) => c.syncMailbox('mb_1'),
+  sendMailboxEmail: (c) => c.sendMailboxEmail('mb_1', { to: 'buyer@acme.test', subject: 'Hi', text: 'Hello' }),
+  listCalendars: (c) => c.listCalendars(),
+  upsertCalendar: (c) => c.upsertCalendar({ provider: 'google', timezone: 'UTC' }),
+  listCadences: (c) => c.listCadences(),
+  enrollCadence: (c) => c.enrollCadence({ sequence_slug: 'seq_1', person_id: 'p1' }),
+  advanceCadence: (c) => c.advanceCadence('cad_1'),
+  listStarterPacks: (c) => c.listStarterPacks(),
+  applyStarterPack: (c) => c.applyStarterPack('b2b_saas'),
+  listPortalTokens: (c) => c.listPortalTokens({ kind: 'lead_form' }),
+  revokePortalToken: (c) => c.revokePortalToken('pt_1'),
+  compileNlFilter: (c) => c.compileNlFilter({ object_slug: 'deal', query: 'open deals over 50k' }),
+  listMemories: (c) => c.listMemories({ object_slug: 'deal', record_id: 'deal_1', limit: 10 }),
+  createMemory: (c) =>
+    c.createMemory({ object_slug: 'deal', record_id: 'deal_1', category: 'objection', summary: 'Needs SOC2' }),
+  searchApolloProspects: (c) => c.searchApolloProspects({ q_organization_domains: ['acme.test'] }),
+  enrichApolloProspects: (c) => c.enrichApolloProspects({ confirm_credits: false, people: [] }),
+  listWebhooks: (c) => c.listWebhooks(),
+  createWebhook: (c) => c.createWebhook({ url: 'https://hooks.acme.test/crm', events: ['crm_deal_won'] }),
+  updateWebhook: (c) => c.updateWebhook('wh_1', { enabled: false }),
+  deleteWebhook: (c) => c.deleteWebhook('wh_1'),
+  listWebhookDeliveries: (c) => c.listWebhookDeliveries({ status: 'failed', limit: 10 }),
+  replayWebhookDelivery: (c) => c.replayWebhookDelivery('del_1'),
+  testWebhook: (c) => c.testWebhook('wh_1'),
+  listSlackDeliveries: (c) => c.listSlackDeliveries({ limit: 10 }),
+  listWorkerSpecs: (c) => c.listWorkerSpecs(),
+  runRottingSweep: (c) => c.runRottingSweep({ dry_run: true }),
+  getDeliveryHealth: (c) => c.getDeliveryHealth({ limit: 20 }),
+  resolveCadenceDispatch: (c) => c.resolveCadenceDispatch('cad_1', 0, { action: 'release' }),
+  retryBuyerOutboxItem: (c) => c.retryBuyerOutboxItem('eff_1'),
+  confirmBuyerOutboxSent: (c) => c.confirmBuyerOutboxSent('eff_1', { provider_message_id: 'msg_1' }),
+  confirmQuoteDeliverySent: (c) => c.confirmQuoteDeliverySent('quote_1', { provider_message_id: 'msg_2' }),
+  releaseQuoteDeliveryForRetry: (c) => c.releaseQuoteDeliveryForRetry('quote_1', { reason: 'not sent' }),
+  listAgentPrincipals: (c) => c.listAgentPrincipals(),
+  createAgentPrincipal: (c) => c.createAgentPrincipal({ slug: 'scout', display_name: 'Scout', allowed_tools: [] }),
+  updateAgentPrincipal: (c) => c.updateAgentPrincipal('ag_1', { autonomy_rung: 'human_approved' }),
+  triggerAgentKillSwitch: (c) => c.triggerAgentKillSwitch({ reason: 'audit' }),
+  classifyReply: (c) => c.classifyReply({ from_email: 'buyer@acme.test', subject: 'Re: Quote', body_text: 'Yes' }),
+  ingestTranscript: (c) => c.ingestTranscript({ deal_id: 'deal_1', transcript_text: 'We like the annual plan' }),
+  getAgentBrief: (c) => c.getAgentBrief('deal', 'deal_1'),
+  inferMagicFields: (c) => c.inferMagicFields('deal', 'deal_1'),
+  listAgentProposals: (c) => c.listAgentProposals({ status: 'pending', limit: 20 }),
+  decideAgentProposal: (c) => c.decideAgentProposal('prop_1', { decision: 'approve' }),
+  runAgentEvalSuite: (c) => c.runAgentEvalSuite({ mode: 'deterministic' }),
+  getBackfillJob: (c) => c.getBackfillJob('job_1'),
+  renameFilesystemPath: (c) => c.renameFilesystemPath('knowledge/workspace/icp.md', { new_path: 'knowledge/workspace/icp-v2.md' }),
+  listPlaybooks: (c) => c.listPlaybooks({ limit: 20 }),
+  getAdminQuotas: (c) => c.getAdminQuotas(),
+  updateAdminQuotas: (c) => c.updateAdminQuotas({ max_requests_per_minute: 600 }),
+};
+
+/**
+ * Documented, justified allowlist of OpenAPI 3.1 `/v1/*` routes intentionally excluded from the
+ * authenticated CRM SDK client surface. Every entry MUST remain non-empty with an explicit reason.
+ * Adding any new authenticated `/v1/*` route without a matching TS + Python SDK method fails CI.
+ */
+export const NON_SDK_ROUTE_ALLOWLIST = {
+  // Unauthenticated public buyer portal, form, estimator, tracker, booking, unsubscribe & webhook routes
+  'GET /v1/public/unsubscribe/{token}': 'Public unauthenticated email unsubscribe landing route',
+  'POST /v1/public/unsubscribe/{token}': 'Public RFC 8058 one-click unsubscribe callback',
+  'GET /v1/public/track/open/{token}': 'Public HMAC-signed 1x1 open-tracking pixel',
+  'GET /v1/public/track/click/{token}': 'Public HMAC-signed link click redirect',
+  'GET /v1/public/forms/{token}': 'Public unauthenticated website lead form config',
+  'POST /v1/public/forms/{token}/submit': 'Public unauthenticated website lead form submission',
+  'GET /v1/public/tracker/{token}/archway.js': 'Public browser tracking script asset',
+  'POST /v1/public/tracker/{token}/events': 'Public browser intent event ingestion',
+  'GET /v1/public/estimator/{token}': 'Public interactive pricing estimator config',
+  'POST /v1/public/estimator/{token}/submit': 'Public interactive pricing estimator submission',
+  'GET /v1/public/bookings/{token}': 'Public booking portal metadata',
+  'POST /v1/public/bookings/{token}': 'Public booking slot reservation',
+  'GET /v1/public/bookings/{token}/slots': 'Public booking free-busy slot lookup',
+  'GET /v1/public/quotes/{token}': 'Public Buyer Quote Room read payload',
+  'GET /v1/public/quotes/{token}/pdf': 'Public Buyer Quote Room PDF download',
+  'POST /v1/public/quotes/{token}/accept': 'Public Buyer Quote Room e-signature acceptance',
+  'POST /v1/public/quotes/{token}/checkout': 'Public Buyer Quote Room settlement intent',
+  'POST /v1/public/quotes/{token}/documents': 'Public Buyer Quote Room buyer document upload',
+  'GET /v1/public/quotes/{token}/documents/{docId}/download': 'Public Buyer Quote Room document download',
+  'POST /v1/public/quotes/{token}/comments': 'Public Buyer Quote Room comment submission',
+  'POST /v1/public/quotes/{token}/milestones/{milestoneId}': 'Public Buyer Quote Room milestone toggle',
+  'POST /v1/public/slack/interactions/{orgId}': 'Inbound HMAC-verified Slack interactive callback',
+  'POST /v1/public/webhooks/transcripts/{orgId}/{provider}': 'Inbound HMAC-verified public transcript webhook',
+
+  // Inbound third-party webhooks & OAuth browser redirect callback
+  'POST /v1/commerce/payments/webhook': 'Inbound HMAC-verified Commerce/Stripe settlement webhook',
+  'POST /v1/mail/inbound/bcc': 'Inbound Cloudflare Email Routing bcc+ webhook',
+  'POST /v1/mail/inbound/reply': 'Inbound Cloudflare Email Routing reply+ webhook',
+  'POST /v1/mail/webhooks/resend': 'Inbound Svix-signed Resend delivery webhook',
+  'GET /v1/oauth/{provider}/callback': 'Browser OAuth 2.0 PKCE redirect callback',
+
+  // Interactive HTML docs, full markdown dump & raw SSE streams
+  'GET /v1/docs': 'Interactive HTML OpenAPI explorer UI',
+  'GET /v1/llms-full.txt': 'Full plain-text LLM specification bundle (agent discovery alias)',
+  'GET /v1/events/stream': 'Raw Server-Sent Events (SSE) persistent stream',
+  'POST /v1/agent/ask/stream': 'Raw Server-Sent Events (SSE) Ask streaming endpoint',
+
+  // Unauthenticated standalone browser login/setup flow
+  'GET /v1/auth/standalone/status': 'Pre-login standalone setup status check',
+  'POST /v1/auth/standalone/setup': 'Initial standalone browser admin bootstrap',
+  'POST /v1/auth/standalone/login': 'Standalone browser email/password login',
+
+  // First-party Next.js 1-RTT UI page bootstrap bundles
+  'GET /v1/shell': 'First-party Next.js navigation shell badge bundle',
+  'GET /v1/ask/bootstrap': 'First-party Next.js /ask 1-RTT page bootstrap',
+  'GET /v1/governance/bootstrap': 'First-party Next.js /governance 1-RTT page bootstrap',
+  'GET /v1/inbox/bootstrap': 'First-party Next.js /inbox 1-RTT page bootstrap',
+  'GET /v1/catalog/bootstrap': 'First-party Next.js /catalog 1-RTT page bootstrap',
+  'GET /v1/reports/bootstrap': 'First-party Next.js /reports 1-RTT page bootstrap',
+
+  // RFC 7644 SCIM 2.0 IdP protocol endpoints (invoked by Okta/Entra, not CRM SDKs)
+  'POST /v1/scim/v2/Users': 'SCIM 2.0 IdP user provisioning protocol endpoint',
+  'PATCH /v1/scim/v2/Users/{id}': 'SCIM 2.0 IdP PatchOp protocol endpoint',
+  'DELETE /v1/scim/v2/Users/{id}': 'SCIM 2.0 IdP deprovisioning protocol endpoint',
+  'GET /v1/scim/v2/Groups': 'SCIM 2.0 IdP groups protocol endpoint',
+
+  // Archway Estate & Flows internal service-to-service ingestion / catalog hooks
+  'GET /v1/extensions/manifest': 'Archway Flows internal extension manifest',
+  'GET /v1/extensions/templates': 'Archway Flows internal workflow template catalog',
+  'POST /v1/estate/commerce/order': 'Archway Estate Commerce service-to-service ingestion hook',
+  'POST /v1/estate/subscriptions/renewal': 'Archway Estate Subscriptions service-to-service ingestion hook',
+  'POST /v1/estate/helpdesk/ticket': 'Archway Estate Helpdesk service-to-service ingestion hook',
+  'POST /v1/cdp/cohort-sync': 'Archway Connections CDP service-to-service cohort sync hook',
+
+  // Streaming raw flat-file exports & internal tracking ingestion
+  'POST /v1/objects/{slug}/export.csv': 'Streaming RFC 4180 CSV file export download',
+  'GET /v1/analytics/snapshots/export.ndjson': 'Streaming NDJSON pipeline snapshot export',
+  'GET /v1/audit/export.jsonl': 'Streaming JSONL audit log export',
+  'POST /v1/email-tracking/events': 'Internal email open/click tracking collector hook',
+
+  // Exact REST aliases already covered by canonical SDK methods
+  'GET /v1/objects/{slug}/records/{id}/context': 'Alias of GET /v1/objects/{slug}/records/{id}/360 (covered by getRecord360)',
+  'DELETE /v1/agents/leases/{objectSlug}/{recordId}': 'Alias of POST /v1/agents/leases/release (covered by releaseLease)',
+  'GET /v1/config/export': 'Estate alias of GET /v1/config (covered by getConfig)',
+  'POST /v1/config/plan': 'Estate alias of PUT /v1/config?dryRun=true (covered by putConfig)',
+  'POST /v1/config/apply': 'Estate alias of PUT /v1/config (covered by putConfig)',
+  'POST /v1/cadences/enroll-reviewed': 'Alias of POST /v1/cadences/enroll-batch (covered by enrollCadenceBatch)',
 };
 
 describe('@archwayai/crm-sdk OpenAPI 3.1 route parity', () => {
@@ -409,7 +671,71 @@ describe('@archwayai/crm-sdk OpenAPI 3.1 route parity', () => {
       [],
       `Found SDK endpoints not present in OpenAPI 3.1 spec:\n${unmatched.join('\n')}`,
     );
-    assert.equal(liveMethods.length, 205);
-    assert.ok(verifiedTemplates.size >= 195, `Expected >=195 unique OpenAPI operations covered, got ${verifiedTemplates.size}`);
+    assert.equal(liveMethods.length, 339);
+
+    // Bidirectional parity: every OpenAPI 3.1 /v1/* operation must be covered by an SDK method
+    // OR explicitly justified in NON_SDK_ROUTE_ALLOWLIST.
+    const allV1Ops = new Set();
+    for (const [routePath, methods] of Object.entries(spec.paths ?? {})) {
+      if (!routePath.startsWith('/v1/')) continue;
+      for (const method of Object.keys(methods ?? {})) {
+        const upper = method.toUpperCase();
+        if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(upper)) continue;
+        allV1Ops.add(`${upper} ${routePath}`);
+      }
+    }
+
+    const uncoveredV1Ops = [...allV1Ops]
+      .filter((op) => !verifiedTemplates.has(op) && !(op in NON_SDK_ROUTE_ALLOWLIST))
+      .sort();
+    assert.deepEqual(
+      uncoveredV1Ops,
+      [],
+      `Found OpenAPI /v1/* operations missing from @archwayai/crm-sdk (add typed TS + Python SDK methods or justify in NON_SDK_ROUTE_ALLOWLIST):\n${uncoveredV1Ops.join('\n')}`,
+    );
+
+    const staleAllowlist = Object.keys(NON_SDK_ROUTE_ALLOWLIST)
+      .filter((op) => !allV1Ops.has(op))
+      .sort();
+    assert.deepEqual(
+      staleAllowlist,
+      [],
+      `Found stale NON_SDK_ROUTE_ALLOWLIST entries not in OpenAPI 3.1:\n${staleAllowlist.join('\n')}`,
+    );
+
+    const redundantAllowlist = Object.keys(NON_SDK_ROUTE_ALLOWLIST)
+      .filter((op) => verifiedTemplates.has(op))
+      .sort();
+    assert.deepEqual(
+      redundantAllowlist,
+      [],
+      `Found NON_SDK_ROUTE_ALLOWLIST entries already covered by SDK methods (remove from allowlist):\n${redundantAllowlist.join('\n')}`,
+    );
+
+    for (const [op, reason] of Object.entries(NON_SDK_ROUTE_ALLOWLIST)) {
+      assert.ok(typeof reason === 'string' && reason.trim().length >= 10, `Allowlist entry ${op} needs a clear justification`);
+    }
+
+    assert.equal(
+      verifiedTemplates.size + Object.keys(NON_SDK_ROUTE_ALLOWLIST).length - 1, // -1 for GET /healthz (non-/v1)
+      allV1Ops.size,
+      'Covered /v1/* operations + NON_SDK_ROUTE_ALLOWLIST must partition 100% of OpenAPI /v1/* operations',
+    );
+  });
+
+  it('supports CSV reconciliation text download via getMigrationReconciliation({ format: "csv" })', async () => {
+    const csvSample = 'entity_type,row_number,reason\ncompany,4,ambiguous_domain\n';
+    const client = createCrmClient({
+      baseUrl: BASE_URL,
+      token: 'tok_parity_test',
+      fetchImpl: async (url) => {
+        const parsed = new URL(String(url));
+        assert.equal(parsed.pathname, '/v1/migrations/jobs/job_1/reconciliation');
+        assert.equal(parsed.searchParams.get('format'), 'csv');
+        return new Response(csvSample, { status: 200, headers: { 'content-type': 'text/csv; charset=utf-8' } });
+      },
+    });
+    const out = await client.getMigrationReconciliation('job_1', { format: 'csv' });
+    assert.equal(out, csvSample);
   });
 });

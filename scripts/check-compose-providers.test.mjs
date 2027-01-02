@@ -317,3 +317,35 @@ test('R3 P0-6: deploy/docker-compose.prod.yml resolves canonical hosted URLs wit
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('root docker-compose.yml starts postgres alone by default and gates temporal behind profiles: ["temporal"]', () => {
+  const rootComposeFile = path.join(ROOT, 'docker-compose.yml');
+
+  const defaultRendered = JSON.parse(
+    execFileSync(
+      'docker',
+      ['compose', '-f', rootComposeFile, 'config', '--format', 'json'],
+      { cwd: ROOT, encoding: 'utf8' },
+    ),
+  );
+  assert.deepEqual(
+    Object.keys(defaultRendered.services ?? {}).sort(),
+    ['postgres'],
+    'Default `docker compose up` must start PostgreSQL 18 alone without Temporal',
+  );
+  assert.equal(defaultRendered.services.postgres.image, 'postgres:18-alpine');
+
+  const temporalRendered = JSON.parse(
+    execFileSync(
+      'docker',
+      ['compose', '-f', rootComposeFile, '--profile', 'temporal', 'config', '--format', 'json'],
+      { cwd: ROOT, encoding: 'utf8' },
+    ),
+  );
+  assert.deepEqual(
+    Object.keys(temporalRendered.services ?? {}).sort(),
+    ['postgres', 'temporal'],
+    'Opting into `--profile temporal` must include temporal alongside postgres',
+  );
+  assert.deepEqual(temporalRendered.services.temporal.profiles, ['temporal']);
+});

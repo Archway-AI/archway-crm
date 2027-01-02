@@ -343,6 +343,7 @@ import {
   assertRecordWritableAndValidate,
   createRbacEnforcedRepo,
 } from './mcp-rbac.js';
+import { buildWave12McpRuntime } from './mcp-wave12-runtime.js';
 import {
   buildAgentCard,
   buildErrorRemediation,
@@ -2963,6 +2964,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
           return { users: await v24.listScimUsers(ctx) };
       }
     },
+    ...buildWave12McpRuntime({
+      repo: cfg.repo,
+      mcpRepo,
+      phase2,
+      mailboxBackfillRepo,
+      events,
+      resolveActorPolicy,
+      configuredReplyToDomain,
+      replySigningSecret: cfg.replySigningSecret,
+      shadowEnabled: Boolean(shadow?.enabled),
+    }),
   });
 
   const runGroundedAskForActor = async (

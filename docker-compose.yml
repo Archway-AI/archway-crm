@@ -14,6 +14,7 @@ services:
       retries: 15
 
   temporal:
+    profiles: ["temporal"]
     image: temporalio/temporal:latest
     command: ["server", "start-dev", "--ip", "0.0.0.0", "--port", "7235", "--ui-port", "8235"]
     ports:

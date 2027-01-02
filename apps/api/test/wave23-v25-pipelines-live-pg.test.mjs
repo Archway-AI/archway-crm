@@ -464,7 +464,7 @@ describe('Wave 23 Live Postgres 18 FORCE RLS v2.5.0 Multi-Pipeline Customization
     assert.equal(repExport.status, 403);
   });
 
-  it('4. enforces two-tier agent governance: shadow-mode queueing, Stage-Gate weakening warrants, workspace channel policy, and 94-tool MCP', async () => {
+  it('4. enforces two-tier agent governance: shadow-mode queueing, Stage-Gate weakening warrants, workspace channel policy, and 104-tool MCP', async () => {
     // 4a. Shadow-mode agent can read pipelines, but direct mutations are blocked with 403 SHADOW_MODE_ONLY
     const shadowRead = await apiJson('/v1/pipelines', { headers: agentHeaders(shadowAgentKey) });
     assert.equal(shadowRead.status, 200);
@@ -531,14 +531,14 @@ describe('Wave 23 Live Postgres 18 FORCE RLS v2.5.0 Multi-Pipeline Customization
       }),
     });
 
-    // 4d. MCP tools/list returns 94 tools and crm_list_pipelines + crm_manage_pipeline work end to end
+    // 4d. MCP tools/list returns 104 tools and crm_list_pipelines + crm_manage_pipeline work end to end
     const mcpList = await apiJson('/v1/mcp', {
       method: 'POST',
       headers: agentHeaders(activeAgentKey),
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     });
     assert.equal(mcpList.status, 200);
-    assert.equal(mcpList.json.result.tools.length, 94, 'Expected 94 MCP tools');
+    assert.equal(mcpList.json.result.tools.length, 104, 'Expected 104 MCP tools');
 
     const mcpCreate = await apiJson('/v1/mcp', {
       method: 'POST',

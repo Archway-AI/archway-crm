@@ -21,7 +21,7 @@ describe('@archwayai/crm-mcp', () => {
     role: 'rep',
   };
 
-  it('advertises all 94 risk-tiered tools, 6 resources, and 4 workflow prompts with accurate Action Ledger annotations', async () => {
+  it('advertises all 104 risk-tiered tools, 6 resources, and 4 workflow prompts with accurate Action Ledger annotations', async () => {
     const runtime = {
       repo: {
         getTodayBriefing: async () => ({ openDeals: 3 }),
@@ -91,7 +91,7 @@ describe('@archwayai/crm-mcp', () => {
     assert.ok(initRes.result.capabilities.prompts);
 
     const listRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    assert.equal(listRes.result.tools.length, 94);
+    assert.equal(listRes.result.tools.length, 104);
     assert.equal(listRes.result.tools.length, CRM_MCP_TOOLS.length);
 
     const cadenceCtrlCall = await handleCrmMcpRequest(runtime, baseCtx, {
@@ -359,6 +359,8 @@ describe('@archwayai/crm-mcp', () => {
       'crm_manage_pipeline',
       'crm_manage_pipeline_stages',
       'crm_transfer_deal_pipeline',
+      'crm_create_subscription',
+      'crm_undo_record_merge',
     ]);
 
     const searchRes = await handleCrmMcpRequest(runtime, baseCtx, {

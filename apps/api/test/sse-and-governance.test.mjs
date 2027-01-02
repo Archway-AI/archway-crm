@@ -344,7 +344,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     );
     assert.equal(mcpRes.status, 200);
     const mcpBody = await mcpRes.json();
-    assert.equal(mcpBody.result.tools.length, 94);
+    assert.equal(mcpBody.result.tools.length, 104);
 
     // Reply-intent classification endpoint returns structured classification + SSE event
     const classifyRes = await app.fetch(
@@ -380,7 +380,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(cardRes.status, 200);
     const cardJson = await cardRes.json();
     assert.equal(cardJson.version, '2.7.0');
-    assert.equal(cardJson.capabilities.mcp_tools, 94);
+    assert.equal(cardJson.capabilities.mcp_tools, 104);
     assert.equal(cardJson.endpoints.mcp, 'https://api.crm.archwayai.com/v1/mcp');
     assert.equal(cardJson.authentication.schemes[0].mint_ui, 'http://127.0.0.1:3020/governance');
 
@@ -392,7 +392,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     const llmsTxt = await llmsRes.text();
     assert.ok(llmsTxt.includes('/v1/mcp'));
     assert.ok(llmsTxt.includes('Idempotency-Key'));
-    assert.ok(llmsTxt.includes('94-tool MCP'));
+    assert.ok(llmsTxt.includes('104-tool MCP'));
     assert.equal(llmsTxt.includes('75 tables'), false);
 
     // Interactive OpenAPI explorer renders without Bearer auth and /docs redirects to /v1/docs
