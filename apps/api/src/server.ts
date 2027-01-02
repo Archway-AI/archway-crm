@@ -19,7 +19,7 @@ import { resolveCrmAiClientFromEnv } from '@archwayai/crm-workers';
 import { createCrmApp } from './app.js';
 import { drainDueBuyerEffectsAcrossOrgs } from './buyer-effects.js';
 import { ConnectionsEventEmitter } from './events.js';
-import { resolvePublicServiceUrls, validateHostedPublicUrls } from './public-urls.js';
+import { isTruthyFlag, resolvePublicServiceUrls, validateHostedPublicUrls } from './public-urls.js';
 import { resolveApiSecretsFromEnv } from './runtime-config.js';
 
 export { drainDueBuyerEffectsAcrossOrgs };
@@ -71,7 +71,7 @@ async function main() {
     shadow,
     mailFrom: nonEmpty(process.env.CRM_MAIL_FROM) ?? 'quotes@crm.archway.local',
     replyToDomain: nonEmpty(process.env.CRM_MAIL_REPLY_TO_DOMAIN) ?? nonEmpty(process.env.CRM_REPLY_TO_DOMAIN) ?? null,
-    allowArchwayHostedReplyDomain: process.env.CRM_HOSTED_MODE === '1',
+    allowArchwayHostedReplyDomain: isTruthyFlag(process.env.CRM_HOSTED_MODE),
     replySigningSecret: secrets.replySigningSecret,
     portalSigningSecret: secrets.portalSigningSecret,
     standaloneAuthSecret: secrets.standaloneAuthSecret,

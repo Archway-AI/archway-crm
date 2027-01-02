@@ -70,17 +70,25 @@ describe('Round 8 P0-3 & P0-4: Typed proposal execution, Ask idempotency, and op
     appRole = `crm_r8_app_${randomBytes(4).toString('hex')}`;
     appPass = `r8_${randomBytes(16).toString('hex')}`;
     serverPool = createCrmPool(ADMIN_URL, { max: 2, pipeline: false });
+    serverPool.on('error', () => {});
     await serverPool.query(`CREATE DATABASE ${dbName}`);
 
     const adminDbUrl = new URL(ADMIN_URL);
     adminDbUrl.pathname = `/${dbName}`;
     adminPool = createCrmPool(adminDbUrl.toString(), { max: 4, pipeline: false });
-    await applyCrmMigrations(adminPool, { appRole, appPassword: appPass });
+    adminPool.on('error', () => {});
+    try {
+      await applyCrmMigrations(adminPool, { appRole, appPassword: appPass });
+    } finally {
+      await adminPool.end().catch(() => {});
+      adminPool = null;
+    }
 
     const appDbUrl = new URL(adminDbUrl.toString());
     appDbUrl.username = appRole;
     appDbUrl.password = appPass;
     appPool = createCrmPool(appDbUrl.toString(), { max: 8, pipeline: false });
+    appPool.on('error', () => {});
 
     repo = new CrmRepository(appPool);
     phase2 = new CrmPhase2Repository(appPool, repo);
@@ -1258,6 +1266,7 @@ describe('Round 8 P0-3 & P0-4: Typed proposal execution, Ask idempotency, and op
       const upgUrl = new URL(ADMIN_URL);
       upgUrl.pathname = `/${upgDbName}`;
       upgAdminPool = createCrmPool(upgUrl.toString(), { max: 4, pipeline: false });
+      upgAdminPool.on('error', () => {});
 
       // Apply only 0001..0037 first
       await applyCrmMigrations(upgAdminPool, {

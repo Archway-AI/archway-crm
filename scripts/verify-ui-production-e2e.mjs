@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 /**
- * Production-backed 13-Flow Headless Chromium E2E Release Gate for Archway CRM.
+ * Production-backed 14-Flow Headless Chromium E2E Release Gate for Archway CRM.
  *
  * Boots a real isolated PostgreSQL 18 database (all 38 migrations + least-privilege
  * NOSUPERUSER NOBYPASSRLS role with FORCE ROW LEVEL SECURITY), a real loopback HTTP
  * crm-api server, a local loopback Apollo stub server, a real production Next.js
  * `apps/app` server with `CRM_API_URL` configured (ZERO preview/sample mode fallback),
  * AND a real compiled Astro `apps/portals` server (`dist/server/entry.mjs`). Drives
- * 13 real operator + buyer end-to-end flows (including Flow 12 continuous golden-path
+ * 14 real operator + buyer end-to-end flows (including Flow 12 continuous golden-path
  * founder lineage from empty org through CSV import, deal, quote, warrant approval,
  * Astro buyer signature, won deal, forecast, and logical pg_dump/psql restore
- * reconciliation, plus Flow 13 JPY buyer-room deal protection, mixed SaaS annual+setup
- * Astro portal billing labels, and Ask stage_move approval in /today) through headless
+ * reconciliation, Flow 13 JPY buyer-room deal protection, mixed SaaS annual+setup
+ * Astro portal billing labels, and Ask stage_move approval in /today, plus Flow 14
+ * multi-page Ask pipeline accuracy, mixed JPY/USD artifact rendering, and canonical
+ * SaaS ARR / one-time deal separation in live UI) through headless
  * Chromium via portable Apache-2.0 `playwright-core` (default) with optional
  * `gstack/browse` fallback.
  *
@@ -169,6 +171,7 @@ const BACKUP_PASSWORD = `ui_prod_bkp_${randomBytes(16).toString('hex')}`;
 const ORG_ID = `org_uiprod_${SUFFIX}`;
 const GOLDEN_ORG_ID = `org_uiprod_golden_${SUFFIX}`;
 const R8_ORG_ID = `org_uiprod_r8_${SUFFIX}`;
+const R9_ORG_ID = `org_uiprod_r9_${SUFFIX}`;
 const STATIC_TOKEN = `uiprod_static_${randomBytes(24).toString('hex')}`;
 const STANDALONE_AUTH_SECRET = `uiprod_auth_${randomBytes(24).toString('hex')}`;
 const SESSION_SECRET = `uiprod_sess_${randomBytes(24).toString('hex')}`;
@@ -688,6 +691,7 @@ async function main() {
   let apiServer;
   let goldenApiServer;
   let r8ApiServer;
+  let r9ApiServer;
   let apolloStub;
   let nextChild;
   let portalsChild;
@@ -695,6 +699,7 @@ async function main() {
   let goldenPortalsChild;
   let r8NextChild;
   let r8PortalsChild;
+  let r9NextChild;
   let activeRestoreDbName = null;
   let activeRestoreDumpFile = null;
   let cleanupPromise = null;
@@ -720,6 +725,12 @@ async function main() {
       } else if (browserSessionStarted) {
         await runB('goto', 'about:blank').catch(() => {});
         await runB('closetab').catch(() => {});
+      }
+      await killChildCleanly(r9NextChild);
+      r9NextChild = undefined;
+      if (r9ApiServer) {
+        await new Promise((resolve) => r9ApiServer.close(() => resolve()));
+        r9ApiServer = undefined;
       }
       await killChildCleanly(r8PortalsChild);
       r8PortalsChild = undefined;
@@ -3349,6 +3360,321 @@ async function main() {
           if (r8ApiServer) {
             await new Promise((resolve) => r8ApiServer.close(() => resolve()));
             r8ApiServer = undefined;
+          }
+        }
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // Step 14: Multi-Page Ask Pipeline Accuracy, Mixed JPY/USD Artifacts & Canonical SaaS ARR in Live UI
+    // -------------------------------------------------------------------------
+    await runStep(
+      14,
+      'Multi-page Ask pipeline accuracy, mixed JPY/USD artifacts & canonical SaaS ARR / one-time separation in live UI',
+      async () => {
+        const r9Boot = await bootstrapWorkspace(appPool, {
+          orgId: R9_ORG_ID,
+          env: { CRM_SEED_DEMO_RECORDS: '0' },
+        });
+        assert.equal(r9Boot.ok, true);
+        assert.equal(r9Boot.seededDemoRecords, false);
+
+        const r9StaticToken = `uiprod_r9_static_${randomBytes(24).toString('hex')}`;
+        const r9AuthSecret = `uiprod_r9_auth_${randomBytes(24).toString('hex')}`;
+        const r9SessionSecret = `uiprod_r9_sess_${randomBytes(24).toString('hex')}`;
+        const r9AdminEmail = 'founder@r9-flow14.test';
+        const r9AdminPassword = 'RoundNineFlow14!Strong';
+        const r9AppPort = await findFreePort();
+        const r9AppBaseUrl = `http://127.0.0.1:${r9AppPort}`;
+        const r9ApiStatusLog = [];
+
+        let r9ApiFetch = null;
+        r9ApiServer = http.createServer(
+          getRequestListener(async (request, env) => {
+            if (!r9ApiFetch) return new Response('Initializing', { status: 503 });
+            const res = await r9ApiFetch(request, env);
+            const u = new URL(request.url);
+            r9ApiStatusLog.push({ method: request.method, path: u.pathname, status: res.status });
+            return res;
+          }),
+        );
+        await new Promise((resolve, reject) => {
+          r9ApiServer.once('error', reject);
+          r9ApiServer.listen(0, '127.0.0.1', resolve);
+        });
+        const r9ApiAddr = r9ApiServer.address();
+        if (!r9ApiAddr || typeof r9ApiAddr === 'string') {
+          throw new Error('Failed to bind Flow 14 crm-api loopback port');
+        }
+        const r9ApiBaseUrl = `http://127.0.0.1:${r9ApiAddr.port}`;
+
+        const r9Repo = new CrmRepository(appPool);
+        const r9Mail = createStubMailTransport();
+        const { app: r9App } = createCrmApp({
+          repo: r9Repo,
+          mail: r9Mail,
+          events: new ConnectionsEventEmitter(),
+          mailFrom: 'quotes@r9-flow14.test',
+          replyToDomain: null,
+          replySigningSecret: 'r9_flow14_reply_secret_32_bytes_min',
+          portalSigningSecret: 'r9_flow14_portal_secret_32_bytes_min',
+          standaloneAuthSecret: r9AuthSecret,
+          publicBaseUrl: r9ApiBaseUrl,
+          portalsBaseUrl: r9AppBaseUrl,
+          appBaseUrl: r9AppBaseUrl,
+          auth: {
+            standaloneToken: r9StaticToken,
+            defaultOrgId: R9_ORG_ID,
+          },
+        });
+        r9ApiFetch = r9App.fetch;
+
+        const r9ApiCall = async (method, apiPath, { body, bearer = r9StaticToken, unauth = false } = {}) => {
+          const headers = { 'x-archway-org-id': R9_ORG_ID };
+          if (!unauth) {
+            if (bearer) headers.authorization = `Bearer ${bearer}`;
+            if (bearer === r9StaticToken) {
+              headers['x-archway-actor-id'] = 'r9_flow14_admin';
+              headers['x-archway-role'] = 'admin';
+            }
+          }
+          if (body !== undefined) headers['content-type'] = 'application/json';
+          const res = await fetch(`${r9ApiBaseUrl}${apiPath}`, {
+            method,
+            headers,
+            body: body === undefined ? undefined : JSON.stringify(body),
+          });
+          const json = await res.json().catch(() => null);
+          return { status: res.status, json };
+        };
+
+        try {
+          const r9Setup = await r9ApiCall('POST', '/v1/auth/standalone/setup', {
+            unauth: true,
+            body: {
+              email: r9AdminEmail,
+              display_name: 'Round 9 Founder',
+              password: r9AdminPassword,
+            },
+          });
+          assert.equal(r9Setup.status, 201, JSON.stringify(r9Setup.json));
+          r9ApiStatusLog.length = 0;
+
+          // 1. Seed 43 open deals (>40):
+          //    - 1 x $100,000 USD on page 2 (older updated_at, negotiation)
+          //    - 40 x $100 USD in qualification ($4,000)
+          //    - 1 x $100 USD + 1 x ¥25,000 JPY open renewal in proposal (same stage!)
+          //    Total open pipeline = $104,100 USD + ¥25,000 JPY (NEVER truncated $4,000, NEVER $350!)
+          // 2. Seed a won $10,000 one-time implementation deal (one_time line item -> $0 ARR)
+          const jpyRenewalDate = new Date(Date.now() + 20 * 86_400_000).toISOString().slice(0, 10);
+          await withOrgTx(appPool, R9_ORG_ID, async (client) => {
+            await client.query(
+              `INSERT INTO public.crm_deals
+                 (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, owner_id, created_at, updated_at)
+               VALUES ($1, 'Page-2 Enterprise Mega Deal', 'sales', 'negotiation', 'open', 10000000, 'USD', 7000, 'r9_flow14_admin', now() - interval '10 days', now() - interval '10 days')`,
+              [R9_ORG_ID],
+            );
+
+            await client.query(
+              `INSERT INTO public.crm_deals
+                 (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, owner_id, created_at, updated_at)
+               SELECT $1, 'Small Qual Deal ' || i, 'sales', 'qualification', 'open', 10000, 'USD', 2500, 'r9_flow14_admin', now() - ((50 - i) || ' minutes')::interval, now() - ((50 - i) || ' minutes')::interval
+               FROM generate_series(1, 40) AS i`,
+              [R9_ORG_ID],
+            );
+
+            await client.query(
+              `INSERT INTO public.crm_deals
+                 (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, owner_id, close_date)
+               VALUES
+                 ($1, 'Austin Proposal USD', 'sales', 'proposal', 'open', 10000, 'USD', 5000, 'r9_flow14_admin', NULL),
+                 ($1, 'Tokyo Cloud Renewal', 'sales', 'proposal', 'open', 25000, 'JPY', 5000, 'r9_flow14_admin', $2::date)`,
+              [R9_ORG_ID, jpyRenewalDate],
+            );
+
+            const implComp = await client.query(
+              `INSERT INTO public.crm_companies (org_id, name, currency, arr_cents, lifecycle_stage)
+               VALUES ($1, 'One-Time Services Co', 'USD', 0, 'customer') RETURNING id`,
+              [R9_ORG_ID],
+            );
+            const implDeal = await client.query(
+              `INSERT INTO public.crm_deals
+                 (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, company_id, close_date, won_at)
+               VALUES ($1, 'One-Time Implementation Project', 'sales', 'closed_won', 'won', 1000000, 'USD', 10000, $2, '2026-08-15', '2026-08-15T12:00:00Z')
+               RETURNING id`,
+              [R9_ORG_ID, implComp.rows[0].id],
+            );
+            await client.query(
+              `INSERT INTO public.crm_deal_line_items (org_id, deal_id, name, sku, quantity, unit_price_cents, discount_bps, billing_interval)
+               VALUES ($1, $2, 'Implementation Setup', 'IMPL-F14', 1, 1000000, 0, 'one_time')`,
+              [R9_ORG_ID, implDeal.rows[0].id],
+            );
+          });
+
+          // 3. Create, issue, and accept a mixed SaaS quote ($2,500 one-time setup + $1,200/yr annual + $100/mo monthly = $2,400/yr ARR)
+          const saasComp = (
+            await r9ApiCall('POST', '/v1/objects/company/records', {
+              body: { name: 'Cascade Cloud Flow14', currency: 'USD', arr_cents: 0 },
+            })
+          ).json.record;
+          const saasDeal = (
+            await r9ApiCall('POST', '/v1/objects/deal/records', {
+              body: {
+                title: 'Cascade Recurring SaaS Order',
+                company_id: saasComp.id,
+                pipeline_slug: 'sales',
+                stage_slug: 'proposal',
+                amount_cents: 380_000,
+                currency: 'USD',
+              },
+            })
+          ).json.record;
+          const saasQuote = (
+            await r9ApiCall('POST', `/v1/deals/${saasDeal.id}/quotes`, {
+              body: {
+                title: 'Cascade Mixed SaaS Quote',
+                currency: 'USD',
+                recipient_email: 'cfo@cascade-f14.test',
+                line_items: [
+                  { name: 'Onboarding Fee', sku: 'ONB-F14', quantity: 1, unit_price_cents: 250_000, billing_interval: 'one_time' },
+                  { name: 'Core Platform Annual', sku: 'CORE-F14', quantity: 1, unit_price_cents: 120_000, billing_interval: 'annual' },
+                  { name: 'Analytics Add-on Monthly', sku: 'ADD-F14', quantity: 1, unit_price_cents: 10_000, billing_interval: 'monthly' },
+                ],
+              },
+            })
+          ).json.quote;
+          await withOrgTx(appPool, R9_ORG_ID, async (client) => {
+            await client.query(`UPDATE public.crm_quotes SET status = 'sent' WHERE id = $1::uuid`, [saasQuote.id]);
+          });
+          const tokRes = await r9ApiCall('POST', '/v1/portals/tokens', {
+            body: { kind: 'quote_room', target_object_slug: 'quote', target_record_id: saasQuote.id },
+          });
+          assert.equal(tokRes.status, 201, JSON.stringify(tokRes.json));
+          const acceptRes = await r9ApiCall('POST', `/v1/public/quotes/${encodeURIComponent(tokRes.json.token)}/accept`, {
+            unauth: true,
+            body: {
+              signer_name: 'Elena Cho',
+              signer_email: 'cfo@cascade-f14.test',
+              signer_title: 'CFO',
+              mark_deal_won: true,
+            },
+          });
+          assert.equal(acceptRes.status, 200, JSON.stringify(acceptRes.json));
+          assert.equal(acceptRes.json.quote.status, 'accepted');
+
+          // Boot Flow 14 isolated production Next.js server
+          r9NextChild = spawn(
+            path.join(APP_DIR, 'node_modules/.bin/next'),
+            ['start', '-H', '127.0.0.1', '-p', String(r9AppPort)],
+            {
+              cwd: APP_DIR,
+              env: {
+                ...process.env,
+                NODE_ENV: 'production',
+                CRM_API_URL: r9ApiBaseUrl,
+                ARCHWAY_CRM_API_URL: r9ApiBaseUrl,
+                CRM_PUBLIC_API_URL: r9ApiBaseUrl,
+                CRM_APP_URL: r9AppBaseUrl,
+                ARCHWAY_CRM_ORG_ID: R9_ORG_ID,
+                ARCHWAY_CRM_SESSION_SECRET: r9SessionSecret,
+                ARCHWAY_PREVIEW_MODE: '0',
+                ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL: '0',
+                ARCHWAY_CONSOLE_URL: '',
+                ARCHWAY_CONSOLE_ISSUER: '',
+                ARCHWAY_CONSOLE_COOKIE_KEYS: '',
+              },
+              stdio: ['ignore', 'pipe', 'pipe'],
+            },
+          );
+          r9NextChild.stderr?.on('data', (chunk) => {
+            nextStderrLines.push(`[r9-next] ${chunk.toString('utf8')}`);
+          });
+          await waitForHttp(`${r9AppBaseUrl}/api/health`, 25000);
+
+          await runB('console', '--clear');
+          await runB('network', '--clear');
+
+          // Sign into Flow 14 isolated workspace in Chromium
+          await runB('goto', `${r9AppBaseUrl}/sign-in`);
+          await waitForJs(
+            `Boolean(document.querySelector('input[name="email"]:not([disabled])') && document.body.innerText.includes('Sign in to CRM'))`,
+            'Flow 14 /sign-in ready',
+          );
+          await runB('fill', 'input[name="email"]', r9AdminEmail);
+          await runB('fill', 'input[name="password"]', r9AdminPassword);
+          await runB('click', 'button[type="submit"]');
+          await waitForJs(`location.pathname !== '/sign-in' && location.pathname.startsWith('/')`, 'Flow 14 login redirect');
+          await runB('wait', '--load');
+          await assertNoPreviewMode('r9-flow14');
+
+          // 4. Open /ask in real Chromium -> ask pipeline breakdown -> verify multi-page $104,100 + ¥25,000 prose & AskRichArtifacts
+          await runB('goto', `${r9AppBaseUrl}/ask`);
+          await waitForJs(
+            `Boolean(document.querySelector('textarea[aria-label="Ask the Assistant"]:not([disabled])'))`,
+            'Flow 14 /ask composer ready',
+          );
+          await runB('fill', 'textarea[aria-label="Ask the Assistant"]', 'Show open pipeline breakdown by stage and largest deal');
+          await waitForJs(
+            `Boolean(document.querySelector('form.crm-question-field button[type="submit"]:not([disabled])'))`,
+            'Flow 14 Ask submit button enabled',
+          );
+          await runB('click', 'form.crm-question-field button[type="submit"]');
+          await waitForJs(
+            `(() => {
+              const t = document.body?.innerText ?? '';
+              const bars = [...document.querySelectorAll('.crm-stage-bar')].map((el) => el.textContent ?? '');
+              return t.includes('$104,100') &&
+                t.includes('¥25,000') &&
+                bars.some((b) => b.includes('Proposal (JPY)') && b.includes('¥25,000')) &&
+                bars.some((b) => b.includes('Proposal (USD)') && b.includes('$100')) &&
+                bars.some((b) => b.includes('Negotiation (USD)') && b.includes('$100,000'));
+            })()`,
+            'Flow 14 /ask renders full 43-deal $104,100 USD + ¥25,000 JPY prose and separated AskRichArtifacts bars',
+            30000,
+          );
+          const askBodyText = stripUntrustedEnvelope(await runB('js', `document.body?.innerText ?? ''`));
+          assert.ok(askBodyText.includes('$104,100'), 'Ask prose must include full $104,100 USD total (including page-2 $100k deal)');
+          assert.ok(askBodyText.includes('¥25,000'), 'Ask prose/chart must include ¥25,000 JPY');
+          assert.ok(askBodyText.includes('Page-2 Enterprise Mega Deal'), 'Ask prose must cite page-2 $100,000 mega deal');
+          assert.ok(!askBodyText.includes('$350'), 'Ask must NEVER combine JPY and USD into $350');
+          assert.ok(!/\b¥250\b/.test(askBodyText), 'Ask must NEVER divide JPY ¥25,000 by 100 into ¥250');
+          await snap('21-prod-r9-ask-multipage-currency.png');
+
+          // 5. Open /reports?tab=renewals in real Chromium -> verify ARR is ONLY $2,400 (NOT inflated by $10k one-time deal) & JPY renders ¥25,000
+          await runB('goto', `${r9AppBaseUrl}/reports?tab=renewals`);
+          await waitForJs(
+            `(() => {
+              const t = document.body?.innerText ?? '';
+              return t.includes('Yearly supply, now') &&
+                t.includes('$2,400') &&
+                t.includes('$200') &&
+                t.includes('¥25,000');
+            })()`,
+            'Flow 14 /reports?tab=renewals displays canonical $2,400 ARR, $200 MRR, and ¥25,000 JPY renewal',
+            25000,
+          );
+          const renewalsBodyText = stripUntrustedEnvelope(await runB('js', `document.body?.innerText ?? ''`));
+          assert.ok(renewalsBodyText.includes('$2,400'), 'Renewal Radar active ARR must equal exact $2,400 recurring component');
+          assert.ok(!renewalsBodyText.includes('$12,400') && !renewalsBodyText.includes('$14,900') && !renewalsBodyText.includes('$10,000'), 'One-time implementation deal must NEVER inflate active ARR');
+          assert.ok(renewalsBodyText.includes('¥25,000'), 'Upcoming JPY renewal must render ¥25,000');
+          assert.ok(!/\b¥250\b/.test(renewalsBodyText), 'Upcoming JPY renewal must NEVER render ¥250');
+          await snap('22-prod-r9-renewals-saas-arr-jpy.png');
+
+          const r9Console = stripUntrustedEnvelope(await runB('console', '--errors'));
+          assert.ok(
+            !r9Console || r9Console.includes('(no console errors)'),
+            `Unexpected browser console errors in Flow 14:\n${r9Console}`,
+          );
+          const r9Unexpected5xx = r9ApiStatusLog.filter((e) => e.status >= 500);
+          assert.deepEqual(r9Unexpected5xx, [], `Unexpected Flow 14 crm-api 5xx: ${JSON.stringify(r9Unexpected5xx)}`);
+
+          return 'Ask /ask rendered 43-deal $104,100 USD + ¥25,000 JPY (page-2 $100k + split Proposal bars), /reports?tab=renewals rendered $2,400 ARR ($10k one-time excluded) + ¥25,000 JPY (0 console/5xx)';
+        } finally {
+          await killChildCleanly(r9NextChild);
+          r9NextChild = undefined;
+          if (r9ApiServer) {
+            await new Promise((resolve) => r9ApiServer.close(() => resolve()));
+            r9ApiServer = undefined;
           }
         }
       },
