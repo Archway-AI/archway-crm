@@ -73,10 +73,12 @@ function explainSaveFailure(err, clip) {
     err.code = 'INVALID_REQUEST';
     err.message = `Nothing was saved. The CRM did not accept ${refused}.`;
   } else if (outcomeUnknown(err)) {
+    err.saveUnconfirmed = true;
     err.message = `This may have been saved. Check in the CRM before saving again. ${err.message}`;
   } else if (refusalMessage(err.code, SAVE_TOOL)) {
     err.message = `${err.message} Nothing was saved.`;
   } else if (err.code !== 'MCP_ERROR' && err.status === 200 && ((clip.company && clip.person) || clip.note)) {
+    err.saveUnconfirmed = true;
     err.message = `Part of this may have been saved. Check before saving again. ${err.message}`;
   }
   return err;

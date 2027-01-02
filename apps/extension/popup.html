@@ -23,7 +23,7 @@
         </div>
       </header>
 
-        <div id="submit-status" class="status-banner hidden" role="status" aria-live="polite"></div>
+      <div id="submit-status" class="status-banner" role="status" aria-live="polite" aria-atomic="true" tabindex="-1"></div>
       <section id="settings-panel" class="card hidden" aria-label="Connection settings">
         <div class="form-grid">
           <label class="field field-full">
@@ -48,6 +48,7 @@
         </div>
       </section>
 
+      <a id="saved-record" class="hidden" target="_blank" rel="noopener noreferrer">Open CRM</a>
       <section class="card" aria-label="Detected page context">
 
 
@@ -141,9 +142,8 @@
           </label>
 
 </details>
-        <a id="saved-record" class="hidden" target="_blank" rel="noopener noreferrer">Open CRM</a>
         <div class="row-gap"><button id="save-clip-btn" type="submit" class="btn btn-primary">
-          Save contact
+          Save record
         </button>
           <button id="open-sidepanel-btn" type="button" class="btn btn-sm" title="Open Record 360 Sidebar">
             Open sidebar

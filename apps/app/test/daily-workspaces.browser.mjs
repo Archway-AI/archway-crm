@@ -324,15 +324,28 @@ export async function checkDailyChanges(browser, origin) {
     });
     await check('/records/deal/01944444-3000-7000-8000-000000000001?tab=quotes', async () => {
       const url = '**/api/crm/quotes/price-preview';
+      const products = '**/api/crm/products';
+      await page.route(products, route => route.fulfill({json:{products:[{
+        id:'catalog', sku:'test-1', name:'Test service', billing_interval:'one_time',
+        default_unit_price_cents:100, currency:'USD',
+      }]}}));
       await page.route(url, route => route.fulfill({json:{ok:true,pricing:{
         total_cents:100, line_items:[{line_total_cents:null, line_subtotal_cents:100}],
       }}}));
       await button('New quote').click();
       assert.equal(await page.getByRole('tablist',{name:'Record sections'}).count(), 0);
       await page.getByRole('combobox',{name:'Price list'}).waitFor();
+      const product = page.getByRole('combobox',{name:'Line 1 catalog SKU'});
+      await product.waitFor();
+      assert.equal(await page.getByLabel('Line 1 unit price').inputValue(), '');
+      assert.ok(await button('Save draft').isDisabled());
+      await product.click();
+      await page.getByRole('option',{name:/Test service/}).click();
+      await page.getByText(/Unable to compute CPQ preview/).waitFor();
       await page.getByText('Total unavailable',{exact:true}).waitFor();
       assert.ok(await button('Save draft').isDisabled());
       await page.unroute(url);
+      await page.unroute(products);
     });
     await check('/records/person/01944444-2000-7000-8000-000000000001', async () => {
       await page.route('**/api/crm/objects/person/records/*/relationship', route =>

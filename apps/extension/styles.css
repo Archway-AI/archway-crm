@@ -534,6 +534,9 @@ body.popup-surface, body.sidepanel-surface {max-width:100%;background:var(--arch
 #settings-status:empty { display:none; }
 .popup-surface .auto-check { background:var(--archway-text); color:var(--archway-card); padding:0 3px; border-radius:4px; }
 .popup-surface :is(.input,.textarea) { border-color:var(--archway-muted); }
+/* Keep the empty announcement region available between submissions. */
+#submit-status:empty { position: absolute; clip-path: inset(50%); }
+#clipper-form > .row-gap { flex-wrap: wrap; }
 #saved-record { color:var(--archway-text); font-size:13px; justify-self:start; }
 
 .sidepanel-surface .card {border:0;box-shadow:none;padding:0}

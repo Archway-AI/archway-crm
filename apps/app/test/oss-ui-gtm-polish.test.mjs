@@ -820,6 +820,9 @@ describe('Inbox standalone compose, Directory lists + Load more, Governance sect
     assert.ok(disabledComposeBtn, 'Compose email button missing for inactive mailboxes');
     assert.match(disabledComposeBtn, /\sdisabled(?:=|\s|>)/);
 
+  });
+
+  it('opens the new quote with empty fields and no ready-to-save example', () => {
     const quoteHtml = renderToStaticMarkup(
       createElement(CpqQuoteBuilder, {
         dealId: 'd1',
@@ -830,7 +833,16 @@ describe('Inbox standalone compose, Directory lists + Load more, Governance sect
         onCancel: () => {},
       }),
     );
-    assert.ok(quoteHtml.includes('Annual Platform Subscription'));
+    assert.doesNotMatch(quoteHtml, /Annual Platform Subscription|value="12000"/);
+    const inputs = quoteHtml.match(/<input\b[^>]*>/g);
+    for (const label of ['Line item description', 'Line 1 unit price']) {
+      const input = inputs.find(tag => tag.includes(label));
+      assert.ok(input, label);
+      assert.match(input, /value=""/);
+      assert.match(input, /required/);
+    }
+    assert.match(quoteHtml, /<button[^>]*disabled[^>]*>Save draft<\/button>/);
+    assert.match(quoteHtml, /Total unavailable/);
     assert.doesNotMatch(quoteHtml, /Annual Wholesale Package/);
   });
 

@@ -5,6 +5,7 @@ import { ToastProvider, useToast } from '@archwayai/ui/ui';
 import { CustomValueInput } from './CustomValueInput';
 
 import { Notice } from './Notice';
+import { BuyerLinkAccess, buyerLinkExpiry, buyerRoomChanges } from './BuyerLinkAccess';
 import { Disclosure } from '@archwayai/ui/ui';
 import { useConfirmationKey } from './SettingsReview';
 import { useDraftNavigation } from '@/lib/draft-navigation';
@@ -1128,7 +1129,7 @@ function Directory({
     entries: Array<{id: string; title: string; company?: string; detail?: string}>;
     submit?: () => Promise<void>;
   } | null>(null);
-  const [bulkRooms, setBulkRooms] = useState<Array<{id: string; title: string; url: string | null; reason?: string}>>([]);
+  const [bulkRooms, setBulkRooms] = useState<Array<{id: string; title: string; url: string | null; reason?: string; expiry?: string | null}>>([]);
   const selectedListSlug = params.get('list') ?? '';
 
   const [cadenceName, setCadenceName] = useState('');
@@ -3214,6 +3215,7 @@ function Directory({
         const json = (await res?.json().catch(() => null)) as {
           ok?: boolean;
           portal_url?: unknown;
+          portal?: unknown;
           error?: { code?: unknown; message?: unknown };
         } | null;
         const outcome = classifyBulkBuyerRoomOutcome({
@@ -3222,7 +3224,10 @@ function Directory({
           errorCode: json?.error?.code,
           errorMessage: json?.error?.message,
         });
-        results.push({ id, title, url: outcome.url, reason: outcome.reason });
+        const portal = json?.portal;
+        const expires = portal && typeof portal === 'object' && 'expires_at' in portal ? portal.expires_at : null;
+        const expiry = typeof expires === 'string' ? buyerLinkExpiry(expires) : null;
+        results.push({ id, title, url: outcome.url, reason: outcome.reason, expiry });
       }
       setBulkRooms(results);
       setSelectedIds([]);
@@ -4906,12 +4911,14 @@ function Directory({
               <Button variant="secondary" onClick={() => setBulkRooms([])}>Done</Button>
             </div>}>
             {recovery}
-            <Notice title="Anyone with a link can open the room.">Share each link only with the intended buyer.</Notice>
+            {bulkRooms.some(room => room.url) && <Notice warning title="Share each link only with the intended buyer.">
+              <BuyerLinkAccess bulk />
+            </Notice>}
             <p>CRM issues links for up to the first 5 selected {activeSlug === 'company' ? 'companies' : 'deals'} with an eligible open quote. Records without a draft quote are skipped without modifying deal values.</p>
             <div className="crm-work-table"><table className="crm-table" aria-label="Room results" style={{overflowWrap:'anywhere'}}>
               <thead><tr><th scope="col">{activeSlug === 'company' ? 'Company' : 'Deal'}</th><th scope="col">Result</th></tr></thead>
-              <tbody>{bulkRooms.map(({id, title, url, reason}) => <tr key={id}>
-                <td>{title}</td>
+              <tbody>{bulkRooms.map(({id, title, url, reason, expiry}) => <tr key={id}>
+                <td>{title}{url && <p className="crm-help">{expiry ? 'Expires ' + expiry : 'Expiry date unavailable'}</p>}</td>
                 <td style={{width:'55%'}}>{url ? (
                   <span className="crm-panel-buttons">
                     <Button variant="secondary" size="sm" onClick={() => void navigator.clipboard.writeText(url)
@@ -4922,7 +4929,6 @@ function Directory({
                 ) : <span className="crm-result-error">{reason ?? 'Could not create. Check the record before trying again.'}</span>}</td>
               </tr>)}</tbody>
             </table></div>
-            <p className="crm-help">Share a room only with the people who need it.</p>
           </SidePanel>}
 
           {selectedIds.length > 0 && (
@@ -5008,7 +5014,7 @@ function Directory({
                 {(activeSlug === 'company' || activeSlug === 'deal') && (
                   <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy || !selectedRows.length} onClick={() => setBulkReview({
                     title: 'Create buyer room links?',
-                    description: 'Create rooms for up to five selected records with an existing open quote. Records without a quote or already closed are skipped without changing deal values.',
+                    description: `Create rooms for up to five selected records with an existing open quote. Records without a quote or already closed are skipped without changing deal values. ${buyerRoomChanges} Anyone with a link can read the quote and may be able to view shared files, sign and pay.`,
                     confirm: 'Create links',
                     entries: previewSelectedRows(5),
                     submit: runBulkCreateAbmRooms,

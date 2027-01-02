@@ -43,7 +43,15 @@ const {
 const crmProxy = require('../src/app/api/crm/[...path]/route.ts');
 
 describe('Round 7 P0-4: CpqQuoteBuilder & CatalogSettingsView currency exponents + opt-in sync_to_deal', () => {
-  it('parses and renders JPY (0-decimal) and KWD (3-decimal) amounts without 100x scaling drift', () => {
+  it('parses and renders JPY (0-decimal) and KWD (3-decimal) amounts without 100x scaling drift', (t) => {
+    // A new draft opens blank, so this test supplies the priced line it renders.
+    const React = require('react');
+    const useState = React.useState;
+    t.mock.method(React, 'useState', (initial) => useState(
+      Array.isArray(initial) && initial[0]?.key === 'line-1'
+        ? [{ ...initial[0], name: 'Annual Platform Subscription', unitDollars: '12000' }]
+        : initial,
+    ));
     assert.equal(customUnitCents('12000', 'USD'), 1_200_000);
     assert.equal(customUnitCents('12000', 'JPY'), 12_000);
     assert.equal(customUnitCents('12000', 'KWD'), 12_000_000);

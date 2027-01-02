@@ -82,12 +82,44 @@ interface ForecastData {
   }>;
 }
 
-interface AttributionRow {
-  channel: string;
-  touch_count: number;
-  deal_count: number;
-  closed_won_credit_cents: number;
-  open_pipeline_credit_cents: number;
+function reportedInteger(value: unknown) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function readChannelCredit(report?: Record<string, unknown> | null) {
+  const data = report?.attribution;
+  if (report?.ok !== true || !data || typeof data !== 'object' ||
+      !('by_channel' in data) || !Array.isArray(data.by_channel)) return null;
+
+  const code = 'currency' in data && typeof data.currency === 'string' ? data.currency.trim().toUpperCase() : '';
+  const currency = Intl.supportedValuesOf?.('currency').includes(code) &&
+    new Intl.NumberFormat('en-US', { style: 'currency', currency: code }).resolvedOptions().maximumFractionDigits === 2
+    ? code : null;
+  const rows = [];
+  const channels = new Set<string>();
+  for (const row of data.by_channel) {
+    const channel: unknown = row?.channel;
+    if (typeof channel !== 'string' || !channel.trim() || channels.has(channel)) return null;
+    channels.add(channel);
+    const won = reportedInteger(row.closed_won_credit_cents);
+    const open = reportedInteger(row.open_pipeline_credit_cents);
+    rows.push({
+      channel, deals: reportedInteger(row.deal_count), touches: reportedInteger(row.touch_count),
+      won, open, total: windowTotal([won, open], 2),
+    });
+  }
+  // The server ranks channels before hiding amounts. Only show that order when every total is visible.
+  if (!currency || rows.some(row => row.total === null)) {
+    rows.sort((a, b) => a.channel.localeCompare(b.channel, 'en'));
+  }
+  return { currency, rows, sample: report.previewMode === true };
+}
+
+function creditAmount(cents: number | null, currency: string | null) {
+  if (cents === null || !currency) return '—';
+  // Preserve the last cent even at the largest safe integer.
+  const value = BigInt(cents);
+  return currency + ' ' + (value / 100n).toLocaleString('en-US') + '.' + String(value % 100n).padStart(2, '0');
 }
 
 interface WebsiteFunnelData {
@@ -585,7 +617,7 @@ export function DeliveryRefusal({pipelineReadable, loading, refresh, missingFore
 
 /**
  * Resolves the currency used for revivable pipeline amounts without inheriting the
- * quarterly forecast currency, because attribution and revival totals convert to USD.
+ * quarterly forecast currency. Revival totals default to USD.
  */
 export function resolveRevivalCurrency(
   source?: { revivable_pipeline_currency?: string | null; currency?: string | null } | null,
@@ -652,7 +684,6 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
   const view = tabs.get(useSearchParams()?.get('tab') ?? '') ?? 'Sales';
   const requestId = useRef(0);
   const hasInitial = Boolean(initialData?.ok);
-  const initAttr = (initialData?.attribution as { by_channel?: AttributionRow[] } | null | undefined)?.by_channel;
 
   const initialQuarter =
     (typeof (initialData?.forecast as { quarter?: unknown; fiscal_quarter?: unknown } | undefined)?.quarter === 'string'
@@ -682,9 +713,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
   const [forecast, setForecast] = useState<ForecastData | null>(
     hasInitial && initialData?.forecast ? (initialData.forecast as ForecastData) : null,
   );
-  const [attribution, setAttribution] = useState<AttributionRow[] | null>(
-    hasInitial && Array.isArray(initAttr) ? initAttr : null,
-  );
+  const [attribution, setAttribution] = useState(() => readChannelCredit(initialData));
   const [funnel, setFunnel] = useState<WebsiteFunnelData | null>(
     hasInitial && initialData?.funnel ? (initialData.funnel as WebsiteFunnelData) : null,
   );
@@ -762,7 +791,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         setBoardTotals(parseBoardCurrencyTotals(bootRes.board));
         setOverdueDeals(readOverdueDeals(bootRes.board));
         setForecast(bootRes.forecast ?? null);
-        setAttribution(bootRes.attribution?.by_channel ?? null);
+        setAttribution(readChannelCredit(bootRes));
         setFunnel(bootRes.funnel ?? null);
         setRenewals(bootRes.renewals ?? null);
         setOriginBuckets(bootRes.origin_buckets ?? null);
@@ -796,7 +825,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       setBoardTotals(parseBoardCurrencyTotals(boardRes));
       setOverdueDeals(readOverdueDeals(boardRes));
       setForecast(fcRes?.forecast ?? null);
-      setAttribution(attrRes?.attribution?.by_channel ?? null);
+      setAttribution(readChannelCredit(attrRes));
       setFunnel(funnelRes?.funnel ?? null);
       setRenewals(renewalRes?.renewals ?? null);
       setOriginBuckets(originRes?.origin_buckets ?? null);
@@ -1183,7 +1212,11 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         </div>}
       </SidePanel>}
 
-      {view !== 'Your charts' && <small className="crm-help">All time unless dated. Time sets the forecast and summary quarter. Open and won totals are unavailable across currencies. Other unlabelled amounts may combine currencies without conversion.</small>}
+      <small className="crm-help">
+        {view === 'Your charts'
+          ? 'Time sets the forecast and sales summary quarter. Charts use their own date filters.'
+          : 'All time unless dated. Time sets the forecast and summary quarter. Open and won totals are unavailable across currencies. Other unlabelled amounts may combine currencies without conversion.'}
+      </small>
       {notice && !denied && (
         <div
           className="crm-subtle-banner"
@@ -1409,7 +1442,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
               <thead>
                 <tr>
                   <th>Came from</th><th>Leads</th><th>Won</th><th>Lost</th><th>Win rate</th>
-                  <th>Won amount</th><th>Per lead</th><th>Days to close</th>
+                  <th>Won amount</th><th>Per lead</th><th>Avg. days to close</th>
                 </tr>
               </thead>
               <tbody>
@@ -1431,12 +1464,13 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                     <td data-label="Per lead" className="crm-num" style={{ textAlign: 'right' }}>
                       {row.leads_count > 0 ? amount(row.revenue_per_lead_cents, originBuckets.currency ?? 'USD') : '—'}
                     </td>
-                    <td data-label="Days to close" className="crm-num" style={{ textAlign: 'right' }}>
-                      {row.avg_won_days_in_motion !== null
-                        ? <span title="Won deals">{row.avg_won_days_in_motion}</span>
-                        : row.avg_lost_days_in_motion !== null
-                          ? <span title="Lost deals">{row.avg_lost_days_in_motion}</span>
-                          : '—'}
+                    <td data-label="Avg. days to close" className="crm-num" style={{ textAlign: 'right' }}>
+                      {row.avg_won_days_in_motion == null && row.avg_lost_days_in_motion == null ? '—' : (
+                        <div>
+                          {row.avg_won_days_in_motion != null && <div>Won {row.avg_won_days_in_motion}</div>}
+                          {row.avg_lost_days_in_motion != null && <div>Lost {row.avg_lost_days_in_motion}</div>}
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -1444,29 +1478,40 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
             </table>
           </div>
         )}
-        <div className="crm-source-tables">
-          <section className="crm-card">
-            <div className="crm-section-head"><h2>How people say they heard of you</h2><span className="crm-muted">From your forms</span></div>
-            {!funnel?.self_reported_sources?.length && <p>{funnel ? 'No responses recorded.' : 'Responses unavailable.'}</p>}
-            <table className="crm-table"><tbody>
-              {funnel?.self_reported_sources?.map(src=><tr key={src.bucket}>
-                <td>{formatHumanLabel(src.bucket)}</td><td style={{textAlign:'right'}} title={src.tier_1_count + ' top priority'}>{src.count}</td>
-              </tr>)}
-            </tbody></table>
-          </section>
-          <section className="crm-card">
-            <div className="crm-section-head"><h2>Which leads go to a person</h2><Link href="/catalog?tab=forms" className="crm-btn crm-btn-sm">Change limits</Link></div>
-            <table className="crm-table"><tbody>
-              <tr><td>Top score, a person at once</td><td>{originBuckets.motion_lanes.high_count}</td></tr>
-              <tr><td>Middle, a sequence</td><td>{originBuckets.motion_lanes.mid_count}</td></tr>
-              <tr><td>Low, newsletter only</td><td>{originBuckets.motion_lanes.low_count}</td></tr>
-
-            </tbody></table>
-          </section>
-        </div>
+        {originBuckets.buckets.length > 0 && (
+          <p className="crm-help crm-report-note">
+            All dates, excluding archived deals. We use recorded days to close when available.
+            Otherwise we count from first contact or record creation to the closing date or last update.
+            Invalid dates can count as zero days.
+          </p>
+        )}
       </>
       ) : unavailable('Sources')}
-      {funnel && <div className="crm-table-wrap">
+      {(originBuckets || funnel) && <div className="crm-source-tables">
+        {funnel && <section className="crm-card">
+          <div className="crm-section-head"><h2>How people say they heard of you</h2></div>
+          {!Array.isArray(funnel.self_reported_sources) ? <p>Responses unavailable.</p>
+            : !funnel.self_reported_sources.length ? <p>No responses recorded.</p>
+            : <>
+              <p className="crm-help crm-report-note">Up to 8 sources by response count, across all dates.</p>
+              <table className="crm-table"><tbody>
+                {funnel.self_reported_sources.map(src => <tr key={src.bucket}>
+                  <td>{formatHumanLabel(src.bucket)}</td>
+                  <td style={{ textAlign: 'right' }} title={src.tier_1_count == null ? undefined : src.tier_1_count + ' top priority'}>{src.count ?? '—'}</td>
+                </tr>)}
+              </tbody></table>
+            </>}
+        </section>}
+        {originBuckets && <section className="crm-card">
+          <div className="crm-section-head"><h2>Which leads go to a person</h2><Link href="/catalog?tab=forms" className="crm-btn crm-btn-sm">Change limits</Link></div>
+          <table className="crm-table"><tbody>
+            <tr><td>Top score, a person at once</td><td>{originBuckets.motion_lanes.high_count}</td></tr>
+            <tr><td>Middle, a sequence</td><td>{originBuckets.motion_lanes.mid_count}</td></tr>
+            <tr><td>Low, newsletter only</td><td>{originBuckets.motion_lanes.low_count}</td></tr>
+          </tbody></table>
+        </section>}
+      </div>}
+      {funnel ? <div className="crm-table-wrap">
         <table className="crm-table crm-link-access" aria-label="Page and link access">
           <thead><tr><th>Page or link</th><th>Type</th><th style={{textAlign:"right"}}>Access events</th><th>Last activity</th></tr></thead>
           <tbody>{funnel.top_forms.map(item => <tr key={item.id}>
@@ -1476,9 +1521,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
             <td data-label="Last activity">{item.last_accessed_at ? formatRelativeTime(item.last_accessed_at) : '—'}</td>
           </tr>)}</tbody>
         </table>
-        <p className="crm-help crm-report-note">Access events can include repeat visits.</p>
-        {!funnel.top_forms.length && <p>No active capture links yet.</p>}
-      </div>}
+        <p className="crm-help crm-report-note">Up to 8 links by access count across all dates, excluding revoked links. Access events can include repeat visits.</p>
+        {!funnel.top_forms.length && <p>No links to show.</p>}
+      </div> : unavailable('Website activity and form responses')}
       <Disclosure id="web-signals" summary="More source details">
         {originBuckets && <>
           {originBuckets.calibration_alerts.filter(alert => alert.severity !== 'warn').map(alert =>
@@ -1545,7 +1590,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
           </div>
         )}
         </>}
-      {funnel ? (
+      {funnel && (
       <div className="crm-card" style={{ gap: '0.875rem' }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
           <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
@@ -1632,13 +1677,25 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
 
         </div>
       </div>
-      ) : unavailable('Website activity')}
+      )}
       {attribution ? <section className="crm-card">
-        <h2>Revenue credited to channels · USD</h2>
-        {!attribution.length && <p>No recorded touches.</p>}
-        {attribution.map(row => <div key={row.channel} className="crm-section-head">
-          <span>{formatHumanLabel(row.channel)} · {row.deal_count} {row.deal_count === 1 ? 'deal' : 'deals'} · {row.touch_count} touches</span>
-          <span>Won {formatCurrencyCents(row.closed_won_credit_cents)} · Open {formatCurrencyCents(row.open_pipeline_credit_cents)} · Total {formatCurrencyCents(row.closed_won_credit_cents + row.open_pipeline_credit_cents)}</span>
+        <h2>Channel credit · All dates{attribution.sample && ' · Sample data'}</h2>
+        <p className="crm-help">
+          Credit splits deal value across touches. Lost deals count toward activity but add no credit.
+          Archived deals and deals missing a required exchange rate are excluded.
+        </p>
+        <p className="crm-help">
+          Missing prices count as zero. Missing deal currencies default to USD.
+          A dash means the figure or reporting currency is unavailable.
+        </p>
+        {!attribution.rows.length && <p>No channel credit to show.</p>}
+        {attribution.rows.map(row => <div key={row.channel} className="crm-section-head">
+          <span style={{ overflowWrap: 'anywhere' }}>
+            {formatHumanLabel(row.channel)} · {row.deals ?? '—'} {row.deals === 1 ? 'deal' : 'deals'} · {row.touches ?? '—'} {row.touches === 1 ? 'touch' : 'touches'}
+          </span>
+          <span style={{ overflowWrap: 'anywhere' }}>
+            Won {creditAmount(row.won, attribution.currency)} · Open {creditAmount(row.open, attribution.currency)} · Total {creditAmount(row.total, attribution.currency)}
+          </span>
         </div>)}
       </section> : unavailable('Channel attribution')}
       </Disclosure>
