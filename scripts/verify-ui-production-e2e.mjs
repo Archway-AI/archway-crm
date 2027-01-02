@@ -455,7 +455,7 @@ async function runB(...args) {
       return '';
     }
     case 'goto': {
-      await page.goto(String(rest[0]), { waitUntil: 'domcontentloaded', timeout: 25000 });
+      await page.goto(String(rest[0]), { waitUntil: 'load', timeout: 25000 });
       return '';
     }
     case 'wait': {
@@ -1592,7 +1592,7 @@ async function main() {
       // Navigate to focused warrant URL and approve in the browser
       await runB('goto', `${appBaseUrl}/governance?warrant=${encodeURIComponent(pendingActionId)}`);
       await waitForJs(
-        `Boolean(document.querySelector('article[data-warrant-id="${pendingActionId}"][data-warrant-status="pending"]'))`,
+        `Boolean(document.querySelector('section[aria-label="Standalone warrant approvals"][data-hydrated="true"] article[data-warrant-id="${pendingActionId}"][data-warrant-status="pending"]'))`,
         'focused pending warrant card rendered',
       );
       await runB(
@@ -2072,7 +2072,7 @@ async function main() {
 
         await runB('goto', `${appBaseUrl}/governance?proposal=${encodeURIComponent(proposalId)}`);
         await waitForJs(
-          `Boolean(document.querySelector('[data-testid="cadence-approval-panel"] [data-proposal-id="${proposalId}"]'))`,
+          `Boolean(document.querySelector('[data-testid="cadence-approval-panel"][data-hydrated="true"] [data-proposal-id="${proposalId}"]'))`,
           'CadenceApprovalPanel focused proposal card rendered',
         );
         await assertNoPreviewMode('/governance?proposal=');
@@ -2597,7 +2597,7 @@ async function main() {
         // Approve THAT EXACT warrant in Chromium at /governance?warrant=<actionId>
         await runB('goto', `${goldenAppBaseUrl}/governance?warrant=${encodeURIComponent(goldenActionId)}`);
         await waitForJs(
-          `Boolean(document.querySelector('article[data-warrant-id="${goldenActionId}"][data-warrant-status="pending"]'))`,
+          `Boolean(document.querySelector('section[aria-label="Standalone warrant approvals"][data-hydrated="true"] article[data-warrant-id="${goldenActionId}"][data-warrant-status="pending"]'))`,
           'golden pending warrant card rendered in /governance',
         );
         await runB(

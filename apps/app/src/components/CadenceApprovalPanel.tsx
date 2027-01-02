@@ -218,6 +218,11 @@ export function CadenceApprovalPanel({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<CadenceDecisionNotice | null>(initialNotice);
   const [loaded, setLoaded] = useState(initialProposals !== undefined);
+  const [hydrated, setHydrated] = useState(false);
+
+  useEffect(() => {
+    setHydrated(true);
+  }, []);
 
   const loadProposals = async () => {
     try {
@@ -283,7 +288,7 @@ export function CadenceApprovalPanel({
   };
 
   return (
-    <Card className="crm-cadence-approvals-card" data-testid="cadence-approval-panel">
+    <Card className="crm-cadence-approvals-card" data-testid="cadence-approval-panel" data-hydrated={hydrated ? 'true' : 'false'}>
       <CardHeader>
         <CardTitle>Cadence Send Approvals</CardTitle>
         <CardDescription>
