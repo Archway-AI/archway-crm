@@ -3,15 +3,23 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 COMPOSE_FILE="${ROOT_DIR}/deploy/docker-compose.prod.yml"
+COMPOSE_DISPLAY="deploy/docker-compose.prod.yml"
 ENV_FILE="${CRM_ENV_FILE:-${ROOT_DIR}/deploy/.env}"
 SEED_DEMO=0
+PREBUILT=0
 
 for arg in "$@"; do
   case "${arg}" in
     --seed) SEED_DEMO=1 ;;
+    --prebuilt)
+      PREBUILT=1
+      COMPOSE_FILE="${ROOT_DIR}/docker-compose.prebuilt.yml"
+      COMPOSE_DISPLAY="docker-compose.prebuilt.yml"
+      ;;
     -h|--help)
-      echo "Usage: ./deploy/single-host/up.sh [--seed]"
+      echo "Usage: ./deploy/single-host/up.sh [--prebuilt] [--seed]"
       echo "Generates deploy/.env if absent, migrates Postgres 18 as crm_admin to provision least-privilege crm_app, bootstraps the default empty B2B workspace pipeline (or adds sample records with --seed), and starts the CRM stack."
+      echo "Pass --prebuilt to pull prebuilt GHCR images via docker-compose.prebuilt.yml (pull + up --no-build; requires published public or authenticated GHCR images for CRM_IMAGE_TAG) instead of building locally."
       exit 0
       ;;
     *)
@@ -57,9 +65,17 @@ set +a
 
 ORG_ID="${ARCHWAY_CRM_ORG_ID:-org_demo}"
 
-echo "Starting Postgres 18 and waiting for healthy status..."
-docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --wait postgres
-docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" build crm-api
+if [[ "${PREBUILT}" -eq 1 ]]; then
+  echo "Pulling prebuilt GHCR images via ${COMPOSE_DISPLAY}..."
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" pull
+
+  echo "Starting Postgres 18 and waiting for healthy status..."
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --no-build --wait postgres
+else
+  echo "Starting Postgres 18 and waiting for healthy status..."
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --wait postgres
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" build crm-api
+fi
 
 echo "Applying schema migrations and bootstrapping least-privilege crm_app role..."
 docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" run --rm --no-deps \
@@ -88,8 +104,13 @@ else
     sh -c 'node packages/db/dist/seed.js --database-url "$APP_DATABASE_URL" --org "$SEED_ORG_ID"'
 fi
 
-echo "Starting crm-api, crm-worker, crm-app, and crm-portals..."
-docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --build --wait
+if [[ "${PREBUILT}" -eq 1 ]]; then
+  echo "Starting crm-api, crm-worker, crm-app, and crm-portals (prebuilt)..."
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --no-build --wait
+else
+  echo "Starting crm-api, crm-worker, crm-app, and crm-portals..."
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --build --wait
+fi
 
 STOP_ENV_FILE="${CRM_ENV_FILE:-deploy/.env}"
 
@@ -101,5 +122,5 @@ echo "  API Explorer       ${CRM_PUBLIC_BASE_URL:-http://127.0.0.1:4201}/v1/docs
 echo "  OpenAPI 3.1 JSON   ${CRM_PUBLIC_BASE_URL:-http://127.0.0.1:4201}/v1/openapi.json"
 echo "  Public Portals     ${CRM_PORTALS_URL:-http://127.0.0.1:4321}/"
 echo "  Secrets file       ${ENV_FILE}"
-echo "  Stop stack         docker compose --env-file ${STOP_ENV_FILE} -f deploy/docker-compose.prod.yml down"
-echo "  Optional Temporal  docker compose --env-file ${STOP_ENV_FILE} -f deploy/docker-compose.prod.yml --profile temporal up -d temporal"
+echo "  Stop stack         docker compose --env-file ${STOP_ENV_FILE} -f ${COMPOSE_DISPLAY} down"
+echo "  Optional Temporal  docker compose --env-file ${STOP_ENV_FILE} -f ${COMPOSE_DISPLAY} --profile temporal up -d temporal"
