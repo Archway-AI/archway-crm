@@ -394,4 +394,96 @@ describe('Round 9 P1-2: Apollo apollo_id match separated from attribute & confid
     assert.equal(m.provenance.low_confidence_email_withheld, true);
     assert.equal(m.provenance.email_confidence, 0.1);
   });
+
+  it('Wave 15B P1-6: classifies same apollo_id + matching name + changed employer domain (alpha.example -> beta.example) as probable_employment_change (NOT verified), employer_conflict without name, and ambiguous_identity on partial name conflict', async () => {
+    const empChange = await enrichApolloProspects({
+      apiKey: 'apollo-w15b-key',
+      targets: [
+        {
+          person_id: 'p-emp-change',
+          apollo_id: 'ap_jane_1',
+          first_name: 'Jane',
+          last_name: 'Doe',
+          domain: 'alpha.example',
+        },
+      ],
+      fetchImpl: async () =>
+        jsonResponse({
+          person: {
+            id: 'ap_jane_1',
+            first_name: 'Jane',
+            last_name: 'Doe',
+            title: 'VP Engineering',
+            email: 'jane.doe@beta.example',
+            email_status: 'verified',
+            match_confidence: 'high',
+            email_confidence: 0.95,
+            organization: { name: 'Beta Corp', primary_domain: 'beta.example' },
+          },
+        }),
+    });
+
+    const m1 = empChange.matches[0];
+    assert.equal(m1.matched, false, 'employer change must not auto-overwrite active contact');
+    assert.equal(m1.disposition, 'probable_employment_change');
+    assert.equal(m1.email, null);
+    assert.equal(m1.provenance.disposition, 'probable_employment_change');
+    assert.equal(m1.provenance.requires_review, true);
+    assert.equal(m1.provenance.prior_domain, 'alpha.example');
+    assert.equal(m1.provenance.returned_domain, 'beta.example');
+    assert.equal(m1.provenance.candidate_email, 'jane.doe@beta.example');
+    assert.equal(m1.identity_conflict?.reason, 'employer_domain_changed');
+
+    const empConflictNoName = await enrichApolloProspects({
+      apiKey: 'apollo-w15b-key',
+      targets: [
+        {
+          person_id: 'p-emp-conflict',
+          apollo_id: 'ap_id_only',
+          domain: 'alpha.example',
+        },
+      ],
+      fetchImpl: async () =>
+        jsonResponse({
+          person: {
+            id: 'ap_id_only',
+            first_name: 'Jane',
+            last_name: 'Doe',
+            email: 'jane@beta.example',
+            email_status: 'verified',
+            organization: { primary_domain: 'beta.example' },
+          },
+        }),
+    });
+    assert.equal(empConflictNoName.matches[0].matched, false);
+    assert.equal(empConflictNoName.matches[0].disposition, 'employer_conflict');
+    assert.equal(empConflictNoName.matches[0].email, null);
+
+    const partialNameConflict = await enrichApolloProspects({
+      apiKey: 'apollo-w15b-key',
+      targets: [
+        {
+          person_id: 'p-ambig',
+          apollo_id: 'ap_ambig_1',
+          first_name: 'Sam',
+          last_name: 'Smith',
+          domain: 'alpha.example',
+        },
+      ],
+      fetchImpl: async () =>
+        jsonResponse({
+          person: {
+            id: 'ap_ambig_1',
+            first_name: 'Jordan',
+            last_name: 'Smith',
+            email: 'jordan.smith@alpha.example',
+            email_status: 'verified',
+            organization: { primary_domain: 'alpha.example' },
+          },
+        }),
+    });
+    assert.equal(partialNameConflict.matches[0].matched, false);
+    assert.equal(partialNameConflict.matches[0].disposition, 'ambiguous_identity');
+    assert.equal(partialNameConflict.matches[0].email, null);
+  });
 });

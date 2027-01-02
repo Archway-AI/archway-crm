@@ -72,6 +72,7 @@ export interface ApolloEnrichmentMergeInput {
   person_id?: string | null;
   apollo_id?: string | null;
   matched: boolean;
+  disposition?: string | null;
   first_name?: string | null;
   last_name?: string | null;
   title?: string | null;
@@ -1235,7 +1236,12 @@ export async function mergeApolloEnrichmentResults(
         [...(Array.isArray(match.phones) ? match.phones : []), ...(match.phone ? [match.phone] : [])],
       );
 
-      if (!match.matched || (!revealedEmail && revealedPhones.length === 0)) {
+      const nonVerifiedDisposition =
+        typeof match.disposition === 'string' && match.disposition.trim() && match.disposition !== 'verified'
+          ? match.disposition.trim()
+          : null;
+
+      if (!match.matched || nonVerifiedDisposition !== null || (!revealedEmail && revealedPhones.length === 0)) {
         unresolved += 1;
         outcomes.push({
           person_id: target.id,
@@ -1243,6 +1249,7 @@ export async function mergeApolloEnrichmentResults(
           status: 'unresolved',
           email: target.primary_email_norm,
           phone: null,
+          ...(nonVerifiedDisposition ? { reason: nonVerifiedDisposition } : {}),
         });
         continue;
       }

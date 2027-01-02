@@ -208,6 +208,45 @@ export function parseFilterList(raw: string, separator: RegExp = /[,\n]+/): stri
   return out;
 }
 
+export const APOLLO_MAX_SEARCH_PAGES = 100;
+
+export interface ApolloPaginationState {
+  currentPage: number;
+  reachablePages: number;
+  totalPages: number;
+  totalEntries: number;
+  perPage: number;
+  maxReachableResults: number;
+  isCapped: boolean;
+  canPrev: boolean;
+  canNext: boolean;
+}
+
+export function getApolloPaginationState(pagination: {
+  page: number;
+  per_page: number;
+  total_entries: number;
+  total_pages: number;
+}): ApolloPaginationState {
+  const perPage = Math.max(1, Math.round(pagination.per_page || 20));
+  const totalPages = Math.max(1, Math.round(pagination.total_pages || 1));
+  const reachablePages = Math.max(1, Math.min(totalPages, APOLLO_MAX_SEARCH_PAGES));
+  const currentPage = Math.max(1, Math.min(reachablePages, Math.round(pagination.page || 1)));
+  const totalEntries = Math.max(0, Math.round(pagination.total_entries || 0));
+  const isCapped = totalPages > APOLLO_MAX_SEARCH_PAGES;
+  return {
+    currentPage,
+    reachablePages,
+    totalPages,
+    totalEntries,
+    perPage,
+    maxReachableResults: reachablePages * perPage,
+    isCapped,
+    canPrev: currentPage > 1,
+    canNext: currentPage < reachablePages,
+  };
+}
+
 export function buildApolloSearchPayload(
   filters: ApolloSearchFilters,
   opts: {
@@ -218,7 +257,7 @@ export function buildApolloSearchPayload(
   } = {},
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = {
-    page: Math.max(1, Math.min(100, Math.round(opts.page ?? 1))),
+    page: Math.max(1, Math.min(APOLLO_MAX_SEARCH_PAGES, Math.round(opts.page ?? 1))),
     per_page: Math.max(1, Math.min(50, Math.round(opts.perPage ?? 20))),
     import_to_crm: Boolean(opts.importToCrm),
   };
@@ -741,12 +780,13 @@ export function ApolloProspectWorkflow({
 
   const executeSearch = useCallback(
     async (page = 1) => {
+      const clampedPage = Math.max(1, Math.min(APOLLO_MAX_SEARCH_PAGES, Math.round(page)));
       flushPendingImport();
       setPhase('searching');
       setErrorState(null);
       try {
         const res = await runApolloSearchRequest(filters, {
-          page,
+          page: clampedPage,
           perPage: 20,
           importToCrm: false,
           fetchImpl,
@@ -1213,31 +1253,44 @@ export function ApolloProspectWorkflow({
                 </div>
               )}
 
-              {searchResult.pagination.total_pages > 1 && (
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={busy || searchResult.pagination.page <= 1}
-                    onClick={() => void executeSearch(searchResult.pagination.page - 1)}
-                  >
-                    Previous page
-                  </Button>
-                  <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
-                    Page {searchResult.pagination.page} of {searchResult.pagination.total_pages}
-                  </span>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={busy || searchResult.pagination.page >= searchResult.pagination.total_pages}
-                    onClick={() => void executeSearch(searchResult.pagination.page + 1)}
-                  >
-                    Next page
-                  </Button>
-                </div>
-              )}
+              {searchResult.pagination.total_pages > 1 && (() => {
+                const pageState = getApolloPaginationState(searchResult.pagination);
+                return (
+                  <div style={{ display: 'grid', gap: '0.375rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy || !pageState.canPrev}
+                        onClick={() => void executeSearch(pageState.currentPage - 1)}
+                      >
+                        Previous page
+                      </Button>
+                      <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
+                        Page {pageState.currentPage} of {pageState.reachablePages}
+                        {pageState.isCapped
+                          ? ` (Apollo ${APOLLO_MAX_SEARCH_PAGES}-page / ${pageState.maxReachableResults.toLocaleString()}-result cap)`
+                          : ''}
+                      </span>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy || !pageState.canNext}
+                        onClick={() => void executeSearch(pageState.currentPage + 1)}
+                      >
+                        Next page
+                      </Button>
+                    </div>
+                    {pageState.isCapped && (
+                      <p className="crm-dim" role="note" style={{ margin: 0, fontSize: '0.75rem' }}>
+                        Apollo search only returns up to {APOLLO_MAX_SEARCH_PAGES} pages ({pageState.maxReachableResults.toLocaleString()} results out of {pageState.totalEntries.toLocaleString()} matching prospects). Narrow your titles, domains, locations, seniority, or company size filters to reach more prospects.
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
 
               <DialogFooter className="justify-between">
                 <Button type="button" variant="secondary" disabled={busy} onClick={handleClose}>

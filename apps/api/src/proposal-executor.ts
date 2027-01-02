@@ -13,8 +13,10 @@ import {
   type CrmWave6Repository,
 } from '@archwayai/crm-db';
 import {
+  classifyMailSendError,
   MailPolicyError,
   resolveOutboundRecordReplyTo,
+  transportSupportsProviderIdempotency,
   type TransactionalMailTransport,
 } from '@archwayai/crm-mail';
 import type { AskProposedAction } from '@archwayai/crm-workers';
@@ -595,12 +597,13 @@ export async function executeClaimedProposalEffect(
         : `Approved & sent Reply Agent response (${String(proposal.intent)}) to ${approval.recipient} via ${mailResult.provider}`,
     };
   } catch (err) {
-    const blocked = err instanceof MailPolicyError;
+    const classified = classifyMailSendError(err);
+    const definitePreSend = err instanceof MailPolicyError || classified.definitePreSendFailure;
     return markFailedAndThrow(
       err,
-      blocked ? 'failed' : 'delivery_uncertain',
-      blocked ? 'failed' : 'unknown',
-      blocked
+      definitePreSend ? 'failed' : 'delivery_uncertain',
+      definitePreSend ? 'failed' : 'unknown',
+      definitePreSend
         ? undefined
         : new CrmDomainError(
             502,

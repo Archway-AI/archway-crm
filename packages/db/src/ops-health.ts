@@ -46,6 +46,7 @@ export interface DeliveryHealthSummary {
   pending_buyer_effects_count: number;
   dead_letter_buyer_effects_count: number;
   uncertain_quote_deliveries_count: number;
+  uncertain_outbound_mail_intents_count: number;
   unhealthy_mailboxes_count: number;
   pending_approvals_count: number;
   consent_suppressed_people_count: number;
@@ -162,6 +163,19 @@ export interface UpcomingCadenceItem {
   mailbox_email: string | null;
 }
 
+export interface UncertainOutboundMailIntentHealthItem {
+  intent_key: string;
+  state: 'delivery_uncertain' | 'dispatching';
+  transport_provider: string | null;
+  mailbox_id: string | null;
+  recipient_email: string;
+  provider_message_id: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  recommended_action: string;
+}
+
 export interface DeliveryHealthSnapshot {
   generated_at: string;
   stale_claim_ms: number;
@@ -169,6 +183,7 @@ export interface DeliveryHealthSnapshot {
   cadence_dispatches: CadenceDispatchHealthItem[];
   buyer_effects: BuyerEffectHealthItem[];
   uncertain_quote_deliveries: UncertainQuoteDeliveryHealthItem[];
+  uncertain_outbound_mail_intents: UncertainOutboundMailIntentHealthItem[];
   mailboxes: MailboxHealthItem[];
   pending_approvals: PendingApprovalHealthItem[];
   upcoming_cadences: UpcomingCadenceItem[];
@@ -719,6 +734,7 @@ export async function getDeliveryHealthSnapshot(
         pending_buyer_effects_count: number;
         dead_letter_buyer_effects_count: number;
         uncertain_quote_deliveries_count: number;
+        uncertain_outbound_mail_intents_count: number;
         pending_approvals_count: number;
         consent_suppressed_people_count: number;
         consent_stopped_cadences_count: number;
@@ -772,6 +788,11 @@ export async function getDeliveryHealthSnapshot(
             WHERE delivery_status = 'delivery_uncertain'
                OR (delivery_status = 'queued' AND updated_at <= ($1::timestamptz - make_interval(secs => $2::double precision)))
            ) AS uncertain_quote_deliveries_count,
+           (SELECT count(*)::int
+            FROM public.crm_outbound_mail_intents
+            WHERE state = 'delivery_uncertain'
+               OR (state = 'dispatching' AND updated_at <= ($1::timestamptz - make_interval(secs => $2::double precision)))
+           ) AS uncertain_outbound_mail_intents_count,
            (SELECT count(*)::int
             FROM public.crm_local_warrants
             WHERE status = 'pending' AND expires_at > $1::timestamptz
@@ -920,6 +941,35 @@ export async function getDeliveryHealthSnapshot(
          WHERE q.delivery_status = 'delivery_uncertain'
             OR (q.delivery_status = 'queued' AND q.updated_at <= ($2::timestamptz - make_interval(secs => $3::double precision)))
          ORDER BY (q.delivery_status = 'delivery_uncertain') DESC, q.updated_at DESC, q.id ASC
+         LIMIT $1`,
+        [limit, nowIso, staleSeconds],
+      );
+
+      const uncertainOutboundIntentsRes = await client.query<{
+        intent_key: string;
+        state: 'delivery_uncertain' | 'dispatching';
+        transport_provider: string | null;
+        mailbox_id: string | null;
+        recipient_email: string;
+        provider_message_id: string | null;
+        last_error: string | null;
+        created_at: unknown;
+        updated_at: unknown;
+      }>(
+        `SELECT
+           intent_key,
+           state,
+           transport_provider,
+           mailbox_id,
+           recipient_email,
+           provider_message_id,
+           last_error,
+           created_at,
+           updated_at
+         FROM public.crm_outbound_mail_intents
+         WHERE state = 'delivery_uncertain'
+            OR (state = 'dispatching' AND updated_at <= ($2::timestamptz - make_interval(secs => $3::double precision)))
+         ORDER BY (state = 'delivery_uncertain') DESC, updated_at DESC, intent_key ASC
          LIMIT $1`,
         [limit, nowIso, staleSeconds],
       );
@@ -1125,6 +1175,23 @@ export async function getDeliveryHealthSnapshot(
         };
       });
 
+      const uncertainOutboundMailIntents: UncertainOutboundMailIntentHealthItem[] =
+        uncertainOutboundIntentsRes.rows.map((row) => ({
+          intent_key: String(row.intent_key),
+          state: row.state,
+          transport_provider: row.transport_provider ? String(row.transport_provider) : null,
+          mailbox_id: row.mailbox_id ? String(row.mailbox_id) : null,
+          recipient_email: String(row.recipient_email),
+          provider_message_id: row.provider_message_id ? String(row.provider_message_id) : null,
+          last_error: row.last_error ? String(row.last_error) : null,
+          created_at: toIso(row.created_at),
+          updated_at: toIso(row.updated_at),
+          recommended_action:
+            row.state === 'delivery_uncertain'
+              ? 'Outbound email outcome is uncertain (non-idempotent provider). Check provider/SES logs first: confirm sent if delivered, or release for retry if verified not sent.'
+              : 'Outbound email remained in dispatching state past timeout without a provider receipt. Verify provider logs before confirming sent or releasing for retry.',
+        }));
+
       const mailboxes: MailboxHealthItem[] = mailboxesRes.rows
         .map((row) =>
           buildMailboxHealthItem(row, assessSync, {
@@ -1171,6 +1238,7 @@ export async function getDeliveryHealthSnapshot(
         pending_buyer_effects_count: Number(rawSummary?.pending_buyer_effects_count ?? 0),
         dead_letter_buyer_effects_count: Number(rawSummary?.dead_letter_buyer_effects_count ?? 0),
         uncertain_quote_deliveries_count: Number(rawSummary?.uncertain_quote_deliveries_count ?? 0),
+        uncertain_outbound_mail_intents_count: Number(rawSummary?.uncertain_outbound_mail_intents_count ?? 0),
         unhealthy_mailboxes_count: unhealthyMailboxesCount,
         pending_approvals_count: Number(rawSummary?.pending_approvals_count ?? 0),
         consent_suppressed_people_count: Number(rawSummary?.consent_suppressed_people_count ?? 0),
@@ -1185,6 +1253,7 @@ export async function getDeliveryHealthSnapshot(
         cadence_dispatches: cadenceDispatches,
         buyer_effects: buyerEffects,
         uncertain_quote_deliveries: uncertainQuoteDeliveries,
+        uncertain_outbound_mail_intents: uncertainOutboundMailIntents,
         mailboxes,
         pending_approvals: pendingApprovals,
         upcoming_cadences: upcomingCadences,

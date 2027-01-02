@@ -50,9 +50,11 @@ import {
 } from '@archwayai/crm-db';
 import type { CursorSpec, FilterNode, SortSpec } from '@archwayai/crm-kernel-wasm';
 import {
+  classifyMailSendError,
   type MailboxDeliveryStatus,
   MailPolicyError,
   resolveOutboundRecordReplyTo,
+  transportSupportsProviderIdempotency,
 } from '@archwayai/crm-mail';
 import { buildRecordUpdateWarrantBinding } from '@archwayai/crm-mcp';
 import {
@@ -1056,7 +1058,15 @@ export function registerRecordsRoutes(app: ApiApp, appCtx: CrmAppContext): void 
     const stableKey = headerIdemKey || `compose_${requestDigest.slice(0, 32)}`;
     const useDurableIntent = isLivePostgresPool(cfg.repo.pool);
 
-    let transportProvider = '';
+    let initialTransportProvider: string = parsed.mailbox_id ? 'mailbox' : mailTransport.provider;
+    if (parsed.mailbox_id && useDurableIntent) {
+      const mb = await phase2.getMailbox(actor, parsed.mailbox_id).catch(() => null);
+      if (mb && typeof mb.provider === 'string' && mb.provider.trim()) {
+        initialTransportProvider = mb.provider.trim();
+      }
+    }
+
+    let transportProvider = initialTransportProvider;
     let providerMessageId = '';
     let senderEmail = '';
     let mailboxId: string | null = parsed.mailbox_id ?? null;
@@ -1075,6 +1085,7 @@ export function registerRecordsRoutes(app: ApiApp, appCtx: CrmAppContext): void 
           requestDigest,
           recipientEmail: parsed.to_email,
           mailboxId: parsed.mailbox_id ?? null,
+          transportProvider: initialTransportProvider,
         },
       );
       if (intentRes.kind === 'conflict') {
@@ -1089,12 +1100,16 @@ export function registerRecordsRoutes(app: ApiApp, appCtx: CrmAppContext): void 
         throw new CrmDomainError(
           409,
           'EMAIL_DELIVERY_UNCERTAIN',
-          'A prior outbound email with this Idempotency-Key is still in flight or has an uncertain delivery status. Reconcile sent mail before retrying with a fresh key.',
+          'A prior outbound email with this Idempotency-Key is still in flight or has an uncertain delivery status. Reconcile sent mail before retrying.',
           {
             intent_key: intentKey,
             state: intentRes.intent.state,
+            transport_provider: intentRes.intent.transport_provider,
             provider_message_id: intentRes.intent.provider_message_id,
+            last_error: intentRes.intent.last_error,
             reconciliation_required: true,
+            reconciliation_guidance:
+              'Check provider/SES delivery logs first. Confirm delivery via POST /v1/ops/delivery-health/outbound-mail/:intentKey/confirm-sent or release for retry via POST /v1/ops/delivery-health/outbound-mail/:intentKey/release-for-retry.',
           },
         );
       }
@@ -1207,25 +1222,56 @@ export function registerRecordsRoutes(app: ApiApp, appCtx: CrmAppContext): void 
           });
         }
       } catch (transportErr) {
+        const errCode =
+          transportErr instanceof CrmDomainError || transportErr instanceof MailPolicyError
+            ? transportErr.code
+            : null;
+        const classifiedErr = classifyMailSendError(transportErr);
+        const isMailboxPreSendBlock =
+          errCode === 'MAILBOX_CREDENTIALS_UNAVAILABLE' ||
+          errCode === 'MAILBOX_INSUFFICIENT_SCOPE' ||
+          errCode === 'MAILBOX_NOT_FOUND';
+        const isExplicitUncertain =
+          errCode === 'MAILBOX_DELIVERY_UNCONFIRMED' ||
+          errCode === 'MAILBOX_SEND_DELIVERY_UNCERTAIN' ||
+          errCode === 'EMAIL_DELIVERY_UNCERTAIN' ||
+          errCode === 'DELIVERY_UNCERTAIN';
+        const isDefinitePreSend =
+          !isExplicitUncertain && (isMailboxPreSendBlock || classifiedErr.definitePreSendFailure);
+        const supportsIdem = parsed.mailbox_id
+          ? false
+          : transportSupportsProviderIdempotency(mailTransport);
+        const isUncertain = isExplicitUncertain || (!supportsIdem && !isDefinitePreSend);
+        const errMsg = transportErr instanceof Error ? transportErr.message : String(transportErr);
+        const effectiveProvider = transportProvider || initialTransportProvider || null;
+
         if (useDurableIntent) {
-          const errCode =
-            transportErr instanceof CrmDomainError || transportErr instanceof MailPolicyError
-              ? transportErr.code
-              : null;
-          const isUncertain =
-            errCode === 'MAILBOX_DELIVERY_UNCONFIRMED' || errCode === 'MAILBOX_SEND_DELIVERY_UNCERTAIN';
-          const errMsg = transportErr instanceof Error ? transportErr.message : String(transportErr);
           if (isUncertain) {
             await markOutboundMailIntentUncertain(
               { pool: cfg.repo.pool, orgId: actor.orgId },
-              { intentKey, error: errMsg, transportProvider: transportProvider || null },
+              { intentKey, error: errMsg, transportProvider: effectiveProvider },
             ).catch(() => {});
           } else {
             await markOutboundMailIntentFailed(
               { pool: cfg.repo.pool, orgId: actor.orgId },
-              { intentKey, error: errMsg, transportProvider: transportProvider || null },
+              { intentKey, error: errMsg, transportProvider: effectiveProvider },
             ).catch(() => {});
           }
+        }
+        if (useDurableIntent && isUncertain && !isExplicitUncertain) {
+          throw new CrmDomainError(
+            502,
+            'EMAIL_DELIVERY_UNCERTAIN',
+            `Outbound email delivery outcome is uncertain via non-idempotent provider '${effectiveProvider ?? 'unknown'}': ${errMsg}. Reconcile provider logs before retrying.`,
+            {
+              intent_key: intentKey,
+              state: 'delivery_uncertain',
+              transport_provider: effectiveProvider,
+              reconciliation_required: true,
+              reconciliation_guidance:
+                'Check provider/SES delivery logs first. Confirm delivery via POST /v1/ops/delivery-health/outbound-mail/:intentKey/confirm-sent or release for retry via POST /v1/ops/delivery-health/outbound-mail/:intentKey/release-for-retry.',
+            },
+          );
         }
         throw transportErr;
       }

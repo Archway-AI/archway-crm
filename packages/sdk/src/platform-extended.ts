@@ -3,7 +3,19 @@ export type PlatformExtendedRequest = <T>(
   method: string,
   path: string,
   body?: unknown,
+  opts?: { idempotencyKey?: string },
 ) => Promise<T>;
+
+export type IdempotencyKeyOption = string | { idempotencyKey?: string };
+
+function resolveIdemOpts(idempotencyKeyOrOpts?: IdempotencyKeyOption): { idempotencyKey?: string } | undefined {
+  if (typeof idempotencyKeyOrOpts === 'string') {
+    const trimmed = idempotencyKeyOrOpts.trim();
+    return trimmed ? { idempotencyKey: trimmed } : undefined;
+  }
+  const trimmed = idempotencyKeyOrOpts?.idempotencyKey?.trim();
+  return trimmed ? { idempotencyKey: trimmed } : undefined;
+}
 
 export interface PipelineBoardOptions {
   pipeline?: string;
@@ -117,11 +129,13 @@ export function createPlatformExtendedSdkMethods(req: PlatformExtendedRequest) {
       objectSlug: string,
       recordId: string,
       input: Record<string, unknown>,
+      idempotencyKeyOrOpts?: IdempotencyKeyOption,
     ) =>
       req<Record<string, unknown>>(
         'POST',
         `/v1/objects/${seg(objectSlug)}/records/${seg(recordId)}/compose-email`,
         input,
+        resolveIdemOpts(idempotencyKeyOrOpts),
       ),
     listRecordDocuments: (objectSlug: string, recordId: string) =>
       req<Record<string, unknown>>(
@@ -201,8 +215,17 @@ export function createPlatformExtendedSdkMethods(req: PlatformExtendedRequest) {
       req<Record<string, unknown>>('POST', `/v1/deals/${seg(dealId)}/quotes`, input),
     decideQuote: (quoteId: string, input: Record<string, unknown>) =>
       req<Record<string, unknown>>('POST', `/v1/quotes/${seg(quoteId)}/decide`, input),
-    issueQuote: (quoteId: string, input: Record<string, unknown> = {}) =>
-      req<Record<string, unknown>>('POST', `/v1/quotes/${seg(quoteId)}/issue`, input),
+    issueQuote: (
+      quoteId: string,
+      input: Record<string, unknown> = {},
+      idempotencyKeyOrOpts?: IdempotencyKeyOption,
+    ) =>
+      req<Record<string, unknown>>(
+        'POST',
+        `/v1/quotes/${seg(quoteId)}/issue`,
+        input,
+        resolveIdemOpts(idempotencyKeyOrOpts),
+      ),
     listQuoteSigners: (quoteId: string) =>
       req<Record<string, unknown>>('GET', `/v1/quotes/${seg(quoteId)}/signers`),
     updateDealMilestone: (
@@ -379,6 +402,28 @@ export function createPlatformExtendedSdkMethods(req: PlatformExtendedRequest) {
         'POST',
         `/v1/ops/delivery-health/quotes/${seg(quoteId)}/release-for-retry`,
         input,
+      ),
+    confirmOutboundMailDeliverySent: (
+      intentKey: string,
+      input: Record<string, unknown>,
+      idempotencyKeyOrOpts?: IdempotencyKeyOption,
+    ) =>
+      req<Record<string, unknown>>(
+        'POST',
+        `/v1/ops/delivery-health/outbound-mail/${seg(intentKey)}/confirm-sent`,
+        input,
+        resolveIdemOpts(idempotencyKeyOrOpts),
+      ),
+    releaseOutboundMailDeliveryForRetry: (
+      intentKey: string,
+      input: Record<string, unknown>,
+      idempotencyKeyOrOpts?: IdempotencyKeyOption,
+    ) =>
+      req<Record<string, unknown>>(
+        'POST',
+        `/v1/ops/delivery-health/outbound-mail/${seg(intentKey)}/release-for-retry`,
+        input,
+        resolveIdemOpts(idempotencyKeyOrOpts),
       ),
 
     // -- Agent principals, proposals, evals, filesystem, playbooks & quotas

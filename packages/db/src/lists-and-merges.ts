@@ -13,6 +13,7 @@ import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
 import {
   CrmDomainError,
   preserveImmutableOriginInCustomFields,
+  syncCustomFieldIndexes,
   type ActorContext,
 } from './repository.js';
 import { loadObjectMeta } from './schema-meta.js';
@@ -1191,6 +1192,178 @@ export async function mergeRecordsReversible(
       throw new CrmDomainError(404, 'RECORD_NOT_FOUND', `Loser ${objectSlug} record '${loserId}' not found or archived`);
     }
 
+    // Commercial dependency merge guard for deals: never archive a losing deal that still owns
+    // sent/accepted/in-flight quotes, active buyer rooms, pending e-signers, or linked subscriptions.
+    if (objectSlug === 'deal') {
+      const blockingQuotesRes = await client.query<{
+        id: string;
+        version_num: number;
+        title: string;
+        status: string;
+        delivery_status: string;
+        has_active_buyer_room: boolean;
+        has_pending_signers: boolean;
+      }>(
+        `SELECT
+           q.id,
+           q.version_num,
+           q.title,
+           q.status,
+           q.delivery_status,
+           EXISTS (
+             SELECT 1
+             FROM public.crm_portal_tokens pt
+             WHERE pt.org_id = q.org_id
+               AND pt.kind = 'quote_room'
+               AND pt.target_record_id = q.id
+               AND pt.revoked_at IS NULL
+               AND (pt.expires_at IS NULL OR pt.expires_at > now())
+           ) AS has_active_buyer_room,
+           EXISTS (
+             SELECT 1
+             FROM public.crm_quote_signers qs
+             WHERE qs.org_id = q.org_id
+               AND qs.quote_id = q.id
+               AND qs.status = 'pending'
+           ) AS has_pending_signers
+         FROM public.crm_quotes q
+         WHERE q.deal_id = $1
+           AND (
+             q.status IN ('sent', 'accepted')
+             OR q.delivery_status IN ('queued', 'delivery_uncertain', 'provider_accepted', 'delivered')
+             OR (
+               q.status NOT IN ('expired', 'superseded')
+               AND (
+                 EXISTS (
+                   SELECT 1
+                   FROM public.crm_portal_tokens pt
+                   WHERE pt.org_id = q.org_id
+                     AND pt.kind = 'quote_room'
+                     AND pt.target_record_id = q.id
+                     AND pt.revoked_at IS NULL
+                     AND (pt.expires_at IS NULL OR pt.expires_at > now())
+                 )
+                 OR EXISTS (
+                   SELECT 1
+                   FROM public.crm_quote_signers qs
+                   WHERE qs.org_id = q.org_id
+                     AND qs.quote_id = q.id
+                     AND qs.status = 'pending'
+                 )
+               )
+             )
+           )
+         ORDER BY q.version_num ASC, q.id ASC`,
+        [loserId],
+      );
+
+      const blockingSubsRes = await client.query<{
+        id: string;
+        plan_name: string;
+        status: string;
+        origin_deal_id: string | null;
+        latest_quote_id: string | null;
+      }>(
+        `SELECT DISTINCT
+           s.id,
+           s.plan_name,
+           s.status,
+           s.origin_deal_id,
+           s.latest_quote_id
+         FROM public.crm_subscriptions s
+         WHERE s.origin_deal_id = $1
+            OR s.latest_quote_id IN (SELECT id FROM public.crm_quotes WHERE deal_id = $1)
+            OR EXISTS (
+              SELECT 1
+              FROM public.crm_subscription_revisions sr
+              WHERE sr.org_id = s.org_id
+                AND sr.subscription_id = s.id
+                AND (
+                  sr.source_deal_id = $1
+                  OR sr.source_quote_id IN (SELECT id FROM public.crm_quotes WHERE deal_id = $1)
+                )
+            )
+         ORDER BY s.id ASC`,
+        [loserId],
+      );
+
+      const directDealRoomTokensRes = await client.query<{ id: string }>(
+        `SELECT id
+         FROM public.crm_portal_tokens
+         WHERE kind = 'quote_room'
+           AND target_object_slug = 'deal'
+           AND target_record_id = $1
+           AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > now())
+         ORDER BY id ASC`,
+        [loserId],
+      );
+
+      const blockingQuotes = blockingQuotesRes.rows;
+      const blockingSubscriptions = blockingSubsRes.rows;
+      const activeDealRoomTokenIds = directDealRoomTokensRes.rows.map((r) => String(r.id));
+
+      if (
+        blockingQuotes.length > 0 ||
+        blockingSubscriptions.length > 0 ||
+        activeDealRoomTokenIds.length > 0
+      ) {
+        const parts: string[] = [];
+        if (blockingQuotes.length > 0) {
+          const statuses = [...new Set(blockingQuotes.map((q) => String(q.status)))].join('/');
+          parts.push(
+            `${blockingQuotes.length} active or sent/accepted quote${blockingQuotes.length === 1 ? '' : 's'} (${statuses})`,
+          );
+        }
+        const activeRoomsCount =
+          blockingQuotes.filter((q) => q.has_active_buyer_room).length + activeDealRoomTokenIds.length;
+        if (activeRoomsCount > 0) {
+          parts.push(`${activeRoomsCount} active buyer room${activeRoomsCount === 1 ? '' : 's'}`);
+        }
+        const pendingSignerQuotesCount = blockingQuotes.filter((q) => q.has_pending_signers).length;
+        if (pendingSignerQuotesCount > 0) {
+          parts.push(
+            `${pendingSignerQuotesCount} quote${pendingSignerQuotesCount === 1 ? '' : 's'} with pending signers`,
+          );
+        }
+        if (blockingSubscriptions.length > 0) {
+          parts.push(
+            `${blockingSubscriptions.length} linked subscription${blockingSubscriptions.length === 1 ? '' : 's'}`,
+          );
+        }
+
+        throw new CrmDomainError(
+          409,
+          'MERGE_COMMERCIAL_DEPENDENCY',
+          `Cannot merge deal because the deal being archived has ${parts.join(', ')}. Keep that deal as the survivor, or void/resolve its quotes, buyer rooms, and subscriptions before merging.`,
+          {
+            object_slug: 'deal',
+            winner_id: winnerId,
+            loser_id: loserId,
+            blocking_quotes: blockingQuotes.map((q) => ({
+              id: String(q.id),
+              version_num: Number(q.version_num),
+              title: String(q.title),
+              status: String(q.status),
+              delivery_status: String(q.delivery_status),
+              has_active_buyer_room: Boolean(q.has_active_buyer_room),
+              has_pending_signers: Boolean(q.has_pending_signers),
+            })),
+            blocking_quote_ids: blockingQuotes.map((q) => String(q.id)),
+            blocking_subscriptions: blockingSubscriptions.map((s) => ({
+              id: String(s.id),
+              plan_name: String(s.plan_name),
+              status: String(s.status),
+              origin_deal_id: s.origin_deal_id ? String(s.origin_deal_id) : null,
+              latest_quote_id: s.latest_quote_id ? String(s.latest_quote_id) : null,
+            })),
+            blocking_subscription_ids: blockingSubscriptions.map((s) => String(s.id)),
+            active_buyer_room_token_ids: activeDealRoomTokenIds,
+          },
+        );
+      }
+    }
+
     const winnerBefore = serializeSnapshotRow(winnerRow);
     const loserBefore = serializeSnapshotRow(loserRow);
 
@@ -1636,6 +1809,7 @@ export async function mergeRecordsReversible(
     } else {
       const sets: string[] = [];
       const vals: unknown[] = [];
+      let nextCustomValues: Record<string, unknown> | null = null;
       if (winningFields && Object.keys(winningFields).length > 0) {
         if (typeof winningFields.display_name === 'string') {
           vals.push(winningFields.display_name);
@@ -1648,7 +1822,8 @@ export async function mergeRecordsReversible(
           appliedFields.push('owner_id');
         }
         if (winningFields.values_json && typeof winningFields.values_json === 'object' && !Array.isArray(winningFields.values_json)) {
-          vals.push(JSON.stringify(winningFields.values_json));
+          nextCustomValues = winningFields.values_json as Record<string, unknown>;
+          vals.push(JSON.stringify(nextCustomValues));
           sets.push(`values_json = $${vals.length}::jsonb`);
           appliedFields.push('values_json');
         }
@@ -1663,6 +1838,22 @@ export async function mergeRecordsReversible(
         vals,
       );
       winnerUpdatedAtAfterRaw = updCustomRes.rows[0]!.updated_at_raw;
+
+      if (nextCustomValues !== null) {
+        try {
+          await syncCustomFieldIndexes(client, ctx.orgId, meta, winnerId, nextCustomValues);
+        } catch (err) {
+          const pgErr = err as { code?: string; constraint?: string };
+          if (pgErr?.code === '23505') {
+            throw new CrmDomainError(
+              409,
+              'DUPLICATE_VALUE',
+              `Cannot apply winning custom field values because another active record claims a unique value (${pgErr.constraint ?? 'unique_violation'})`,
+            );
+          }
+          throw err;
+        }
+      }
     }
 
     // 7. Record redirect tombstone
@@ -2236,6 +2427,15 @@ export async function undoRecordMerge(
           ],
         );
       } else {
+        const winnerBeforeValues =
+          winnerBefore.values_json && typeof winnerBefore.values_json === 'object' && !Array.isArray(winnerBefore.values_json)
+            ? (winnerBefore.values_json as Record<string, unknown>)
+            : {};
+        const loserBeforeValues =
+          loserBefore.values_json && typeof loserBefore.values_json === 'object' && !Array.isArray(loserBefore.values_json)
+            ? (loserBefore.values_json as Record<string, unknown>)
+            : {};
+
         await client.query(
           `UPDATE public.crm_custom_records
            SET display_name = $2, owner_id = $3, team_id = $4, visibility_scope = $5,
@@ -2247,7 +2447,7 @@ export async function undoRecordMerge(
             winnerBefore.owner_id ?? null,
             winnerBefore.team_id ?? null,
             String(winnerBefore.visibility_scope ?? 'org'),
-            JSON.stringify(winnerBefore.values_json ?? {}),
+            JSON.stringify(winnerBeforeValues),
           ],
         );
 
@@ -2262,9 +2462,14 @@ export async function undoRecordMerge(
             loserBefore.owner_id ?? null,
             loserBefore.team_id ?? null,
             String(loserBefore.visibility_scope ?? 'org'),
-            JSON.stringify(loserBefore.values_json ?? {}),
+            JSON.stringify(loserBeforeValues),
           ],
         );
+
+        // Synchronize both crm_field_index and crm_field_unique inside the same transaction
+        // (winner first so any unique value temporarily taken from loser is released before restoring loser).
+        await syncCustomFieldIndexes(client, ctx.orgId, meta, winnerId, winnerBeforeValues);
+        await syncCustomFieldIndexes(client, ctx.orgId, meta, loserId, loserBeforeValues);
       }
     } catch (err) {
       const pgErr = err as { code?: string; constraint?: string; detail?: string };

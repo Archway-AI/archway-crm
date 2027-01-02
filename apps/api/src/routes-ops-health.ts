@@ -2,9 +2,11 @@ import type { Hono } from 'hono';
 import type { Pool } from 'pg';
 import {
   confirmBuyerEffectMailSent,
+  confirmOutboundMailIntentDelivered,
   confirmQuoteDeliverySent,
   CrmDomainError,
   getDeliveryHealthSnapshot,
+  releaseOutboundMailIntentForRetry,
   releaseQuoteDeliveryForRetry,
   requeueBuyerEffectForImmediateRetry,
   resolveCadenceDispatchClaim,
@@ -335,6 +337,87 @@ export function registerOpsHealthRoutes(
       reason: record.reason,
       actorId: actor.actorId,
     });
+    return c.json({ ok: true, ...result });
+  });
+
+  app.post('/v1/ops/delivery-health/outbound-mail/:intentKey/confirm-sent', async (c) => {
+    const actor = c.get('actor');
+    assertOpsAdminPrivilege(actor, 'perform delivery health recovery actions');
+
+    const intentKey = c.req.param('intentKey').trim();
+    if (!intentKey) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'intentKey is required');
+    }
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      throw new CrmDomainError(400, 'INVALID_JSON', 'Malformed JSON body');
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'Request body must be a JSON object');
+    }
+    const record = body as Record<string, unknown>;
+    if (
+      record.provider_message_id !== undefined &&
+      record.provider_message_id !== null &&
+      typeof record.provider_message_id !== 'string'
+    ) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'provider_message_id must be a string');
+    }
+    if (typeof record.reason !== 'string' || !record.reason.trim()) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'reason must be a non-empty string');
+    }
+
+    const result = await confirmOutboundMailIntentDelivered(
+      { pool: deps.pool, orgId: actor.orgId },
+      {
+        intentKey,
+        providerMessageId:
+          typeof record.provider_message_id === 'string' ? record.provider_message_id : undefined,
+        reason: record.reason,
+        actorId: actor.actorId,
+        sourceKind: actor.sourceKind,
+        actorKind: actor.actorKind,
+      },
+    );
+    return c.json({ ok: true, ...result });
+  });
+
+  app.post('/v1/ops/delivery-health/outbound-mail/:intentKey/release-for-retry', async (c) => {
+    const actor = c.get('actor');
+    assertOpsAdminPrivilege(actor, 'perform delivery health recovery actions');
+
+    const intentKey = c.req.param('intentKey').trim();
+    if (!intentKey) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'intentKey is required');
+    }
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      throw new CrmDomainError(400, 'INVALID_JSON', 'Malformed JSON body');
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'Request body must be a JSON object');
+    }
+    const record = body as Record<string, unknown>;
+    if (typeof record.reason !== 'string' || !record.reason.trim()) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'reason must be a non-empty string');
+    }
+
+    const result = await releaseOutboundMailIntentForRetry(
+      { pool: deps.pool, orgId: actor.orgId },
+      {
+        intentKey,
+        reason: record.reason,
+        actorId: actor.actorId,
+        sourceKind: actor.sourceKind,
+        actorKind: actor.actorKind,
+      },
+    );
     return c.json({ ok: true, ...result });
   });
 }

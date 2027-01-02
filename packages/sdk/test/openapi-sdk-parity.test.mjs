@@ -505,6 +505,10 @@ const SDK_METHOD_CALLS = {
   confirmBuyerOutboxSent: (c) => c.confirmBuyerOutboxSent('eff_1', { provider_message_id: 'msg_1' }),
   confirmQuoteDeliverySent: (c) => c.confirmQuoteDeliverySent('quote_1', { provider_message_id: 'msg_2' }),
   releaseQuoteDeliveryForRetry: (c) => c.releaseQuoteDeliveryForRetry('quote_1', { reason: 'not sent' }),
+  confirmOutboundMailDeliverySent: (c) =>
+    c.confirmOutboundMailDeliverySent('compose:idem_1', { provider_message_id: 'ses_1', reason: 'verified in SES' }),
+  releaseOutboundMailDeliveryForRetry: (c) =>
+    c.releaseOutboundMailDeliveryForRetry('compose:idem_1', { reason: 'verified not sent in SES' }),
   listAgentPrincipals: (c) => c.listAgentPrincipals(),
   createAgentPrincipal: (c) => c.createAgentPrincipal({ slug: 'scout', display_name: 'Scout', allowed_tools: [] }),
   updateAgentPrincipal: (c) => c.updateAgentPrincipal('ag_1', { autonomy_rung: 'human_approved' }),
@@ -673,7 +677,7 @@ describe('@archwayai/crm-sdk OpenAPI 3.1 route parity', () => {
       [],
       `Found SDK endpoints not present in OpenAPI 3.1 spec:\n${unmatched.join('\n')}`,
     );
-    assert.equal(liveMethods.length, 340);
+    assert.equal(liveMethods.length, 342);
 
     // Bidirectional parity: every OpenAPI 3.1 /v1/* operation must be covered by an SDK method
     // OR explicitly justified in NON_SDK_ROUTE_ALLOWLIST.

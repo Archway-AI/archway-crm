@@ -36,11 +36,24 @@ export interface SaasCurrencyBucketView {
   churn_arr_cents: number | null;
   net_new_arr_cents: number | null;
   ending_arr_cents: number | null;
+  new_business_mrr_cents?: number | null;
+  expansion_mrr_cents?: number | null;
+  reactivation_mrr_cents?: number | null;
+  contraction_mrr_cents?: number | null;
+  churn_mrr_cents?: number | null;
   cohort_starting_arr_cents: number | null;
   cohort_ending_arr_cents: number | null;
+  customer_cohort_ending_arr_cents?: number | null;
+  subscription_cohort_ending_arr_cents?: number | null;
   ndr_bps: number | null;
   grr_bps: number | null;
+  customer_cohort_nrr_bps?: number | null;
+  customer_cohort_nrr_pct?: number | null;
+  subscription_cohort_retention_bps?: number | null;
+  subscription_cohort_retention_pct?: number | null;
+  gross_retention_pct?: number | null;
   logo_retention_bps: number | null;
+  customer_logo_retention_bps?: number | null;
   unavailable_reason: 'no_starting_cohort' | null;
   recurring_bookings_cents: number | null;
   one_time_bookings_cents: number | null;
@@ -60,8 +73,14 @@ export interface SaasCohortPeriodCellView {
   retained_subscriptions: number;
   retained_customers: number;
   retained_arr_cents: number | null;
+  customer_cohort_retained_arr_cents?: number | null;
   ndr_bps: number | null;
   grr_bps: number | null;
+  customer_cohort_nrr_bps?: number | null;
+  customer_cohort_nrr_pct?: number | null;
+  subscription_cohort_retention_bps?: number | null;
+  subscription_cohort_retention_pct?: number | null;
+  gross_retention_pct?: number | null;
 }
 
 export interface SaasCohortRowView {
@@ -74,9 +93,15 @@ export interface SaasCohortRowView {
   retained_subscriptions: number;
   retained_customers: number;
   current_arr_cents: number | null;
+  customer_cohort_current_arr_cents?: number | null;
   logo_retention_bps: number | null;
   grr_bps: number | null;
   ndr_bps: number | null;
+  customer_cohort_nrr_bps?: number | null;
+  customer_cohort_nrr_pct?: number | null;
+  subscription_cohort_retention_bps?: number | null;
+  subscription_cohort_retention_pct?: number | null;
+  gross_retention_pct?: number | null;
   periods: SaasCohortPeriodCellView[];
 }
 
@@ -210,6 +235,16 @@ export function formatSignedSaasMoney(minorUnits: number | null | undefined, cur
 export function formatRetentionBps(bps: number | null | undefined): string {
   if (bps === null || bps === undefined || !Number.isFinite(bps)) return 'Unavailable';
   return `${(bps / 100).toFixed(1)}%`;
+}
+
+export function formatRetentionPct(
+  pct: number | null | undefined,
+  fallbackBps?: number | null | undefined,
+): string {
+  if (typeof pct === 'number' && Number.isFinite(pct)) {
+    return `${pct.toFixed(1)}%`;
+  }
+  return formatRetentionBps(fallbackBps);
 }
 
 function sumNullableCents(
@@ -855,20 +890,34 @@ export function SubscriptionsAndNdrPanel({
                     caption: `From ${formatSaasMoney(bucket.beginning_arr_cents, bucket.currency)}`,
                   },
                   {
-                    label: 'Cohort NDR',
-                    value: formatRetentionBps(bucket.ndr_bps),
+                    label: 'Customer Cohort NRR',
+                    value: formatRetentionPct(
+                      bucket.customer_cohort_nrr_pct,
+                      bucket.customer_cohort_nrr_bps ?? bucket.ndr_bps,
+                    ),
                     caption:
                       bucket.unavailable_reason === 'no_starting_cohort'
                         ? 'No starting cohort'
-                        : `Cohort ${formatSaasMoney(bucket.cohort_starting_arr_cents, bucket.currency)} -> ${formatSaasMoney(bucket.cohort_ending_arr_cents, bucket.currency)}`,
+                        : `All active subs of starting customers: ${formatSaasMoney(bucket.cohort_starting_arr_cents, bucket.currency)} -> ${formatSaasMoney(bucket.customer_cohort_ending_arr_cents ?? bucket.cohort_ending_arr_cents, bucket.currency)}`,
                   },
                   {
-                    label: 'Cohort GRR',
-                    value: formatRetentionBps(bucket.grr_bps),
+                    label: 'Subscription Retention',
+                    value: formatRetentionPct(
+                      bucket.subscription_cohort_retention_pct,
+                      bucket.subscription_cohort_retention_bps ?? bucket.ndr_bps,
+                    ),
                     caption:
                       bucket.unavailable_reason === 'no_starting_cohort'
                         ? 'No starting cohort'
-                        : 'Capped at starting ARR',
+                        : `Starting subscription IDs only: ${formatSaasMoney(bucket.cohort_starting_arr_cents, bucket.currency)} -> ${formatSaasMoney(bucket.subscription_cohort_ending_arr_cents ?? bucket.cohort_ending_arr_cents, bucket.currency)}`,
+                  },
+                  {
+                    label: 'Gross Retention (GRR)',
+                    value: formatRetentionPct(bucket.gross_retention_pct, bucket.grr_bps),
+                    caption:
+                      bucket.unavailable_reason === 'no_starting_cohort'
+                        ? 'No starting cohort'
+                        : 'Capped at customer starting ARR',
                   },
                   {
                     label: 'Closed-Won Bookings',
@@ -938,9 +987,24 @@ export function SubscriptionsAndNdrPanel({
                         if (!cell) return <td key={idx}>—</td>;
                         return (
                           <td key={idx}>
-                            <div>{formatRetentionBps(cell.ndr_bps)}</div>
+                            <div>
+                              {formatRetentionPct(
+                                cell.customer_cohort_nrr_pct,
+                                cell.customer_cohort_nrr_bps ?? cell.ndr_bps,
+                              )}
+                            </div>
+                            <span className="crm-help block">
+                              Cust NRR · Sub{' '}
+                              {formatRetentionPct(
+                                cell.subscription_cohort_retention_pct,
+                                cell.subscription_cohort_retention_bps ?? cell.ndr_bps,
+                              )}
+                            </span>
                             <span className="crm-help">
-                              {formatSaasMoney(cell.retained_arr_cents, row.currency)}
+                              {formatSaasMoney(
+                                cell.customer_cohort_retained_arr_cents ?? cell.retained_arr_cents,
+                                row.currency,
+                              )}
                             </span>
                           </td>
                         );

@@ -178,19 +178,34 @@ export interface SaasArrWaterfall {
   net_new_arr_cents: number;
   ending_arr_cents: number;
   ending_mrr_cents: number;
+  new_business_mrr_cents: number;
+  expansion_mrr_cents: number;
+  reactivation_mrr_cents: number;
+  contraction_mrr_cents: number;
+  churn_mrr_cents: number;
 }
 
 export interface SaasCohortRetentionSummary {
   cohort_starting_arr_cents: number;
   cohort_ending_arr_cents: number;
   cohort_grr_retained_arr_cents: number;
+  customer_cohort_ending_arr_cents: number;
+  customer_cohort_grr_retained_arr_cents: number;
+  subscription_cohort_ending_arr_cents: number;
+  subscription_cohort_grr_retained_arr_cents: number;
   cohort_starting_subscriptions: number;
   cohort_retained_subscriptions: number;
   cohort_starting_customers: number;
   cohort_retained_customers: number;
   ndr_bps: number | null;
   grr_bps: number | null;
+  customer_cohort_nrr_bps: number | null;
+  customer_cohort_nrr_pct: number | null;
+  subscription_cohort_retention_bps: number | null;
+  subscription_cohort_retention_pct: number | null;
+  gross_retention_pct: number | null;
   logo_retention_bps: number | null;
+  customer_logo_retention_bps: number | null;
   unavailable_reason: 'no_starting_cohort' | null;
 }
 
@@ -213,11 +228,24 @@ export interface CanonicalSaasCurrencyMetrics {
   churn_arr_cents: number;
   net_new_arr_cents: number;
   ending_arr_cents: number;
+  new_business_mrr_cents: number;
+  expansion_mrr_cents: number;
+  reactivation_mrr_cents: number;
+  contraction_mrr_cents: number;
+  churn_mrr_cents: number;
   cohort_starting_arr_cents: number;
   cohort_ending_arr_cents: number;
+  customer_cohort_ending_arr_cents: number;
+  subscription_cohort_ending_arr_cents: number;
   ndr_bps: number | null;
   grr_bps: number | null;
+  customer_cohort_nrr_bps: number | null;
+  customer_cohort_nrr_pct: number | null;
+  subscription_cohort_retention_bps: number | null;
+  subscription_cohort_retention_pct: number | null;
+  gross_retention_pct: number | null;
   logo_retention_bps: number | null;
+  customer_logo_retention_bps: number | null;
   unavailable_reason: 'no_starting_cohort' | null;
   recurring_bookings_cents: number;
   one_time_bookings_cents: number;
@@ -230,8 +258,14 @@ export interface CanonicalCohortPeriodCell {
   retained_subscriptions: number;
   retained_customers: number;
   retained_arr_cents: number;
+  customer_cohort_retained_arr_cents: number;
   ndr_bps: number | null;
   grr_bps: number | null;
+  customer_cohort_nrr_bps: number | null;
+  customer_cohort_nrr_pct: number | null;
+  subscription_cohort_retention_bps: number | null;
+  subscription_cohort_retention_pct: number | null;
+  gross_retention_pct: number | null;
 }
 
 export interface CanonicalCohortRow {
@@ -244,9 +278,15 @@ export interface CanonicalCohortRow {
   retained_subscriptions: number;
   retained_customers: number;
   current_arr_cents: number;
+  customer_cohort_current_arr_cents: number;
   logo_retention_bps: number | null;
   grr_bps: number | null;
   ndr_bps: number | null;
+  customer_cohort_nrr_bps: number | null;
+  customer_cohort_nrr_pct: number | null;
+  subscription_cohort_retention_bps: number | null;
+  subscription_cohort_retention_pct: number | null;
+  gross_retention_pct: number | null;
   periods: CanonicalCohortPeriodCell[];
 }
 
@@ -3014,13 +3054,20 @@ interface RawCurrencyMetricsRow {
   reactivation_arr_cents: string;
   contraction_arr_cents: string;
   churn_arr_cents: string;
+  new_business_mrr_cents: string;
+  expansion_mrr_cents: string;
+  reactivation_mrr_cents: string;
+  contraction_mrr_cents: string;
+  churn_mrr_cents: string;
   ending_arr_cents: string;
   ending_mrr_cents: string;
   active_subscriptions: number;
   active_customers: number;
   cohort_starting_arr_cents: string;
-  cohort_ending_arr_cents: string;
-  cohort_grr_retained_arr_cents: string;
+  subscription_cohort_ending_arr_cents: string;
+  subscription_cohort_grr_retained_arr_cents: string;
+  customer_cohort_ending_arr_cents: string;
+  customer_cohort_grr_retained_arr_cents: string;
   cohort_starting_subscriptions: number;
   cohort_retained_subscriptions: number;
   cohort_starting_customers: number;
@@ -3032,6 +3079,10 @@ interface RawCurrencyMetricsRow {
   unclassified_bookings_cents: string;
 }
 
+function bpsToPct(bps: number | null): number | null {
+  return bps === null ? null : Math.round(bps) / 100;
+}
+
 function buildCurrencyMetricsFromRow(row: RawCurrencyMetricsRow): CanonicalSaasCurrencyMetrics {
   const beginningArr = toSafeInt(row.beginning_arr_cents);
   const beginningMrr = toSafeInt(row.beginning_mrr_cents);
@@ -3040,6 +3091,11 @@ function buildCurrencyMetricsFromRow(row: RawCurrencyMetricsRow): CanonicalSaasC
   const reactivationArr = toSafeInt(row.reactivation_arr_cents);
   const contractionArr = toSafeInt(row.contraction_arr_cents);
   const churnArr = toSafeInt(row.churn_arr_cents);
+  const newBusinessMrr = toSafeInt(row.new_business_mrr_cents);
+  const expansionMrr = toSafeInt(row.expansion_mrr_cents);
+  const reactivationMrr = toSafeInt(row.reactivation_mrr_cents);
+  const contractionMrr = toSafeInt(row.contraction_mrr_cents);
+  const churnMrr = toSafeInt(row.churn_mrr_cents);
   const netNewArr = newArr + expansionArr + reactivationArr - contractionArr - churnArr;
   const endingArr = toSafeInt(row.ending_arr_cents);
   const endingMrr = toSafeInt(row.ending_mrr_cents);
@@ -3048,18 +3104,34 @@ function buildCurrencyMetricsFromRow(row: RawCurrencyMetricsRow): CanonicalSaasC
   const arpaCents = activeCustomers > 0 ? Math.round(endingArr / activeCustomers) : 0;
 
   const cohortStartingArr = toSafeInt(row.cohort_starting_arr_cents);
-  const cohortEndingArr = toSafeInt(row.cohort_ending_arr_cents);
-  const cohortGrrRetainedArr = toSafeInt(row.cohort_grr_retained_arr_cents);
+  const subCohortEndingArr = toSafeInt(row.subscription_cohort_ending_arr_cents);
+  const subCohortGrrRetainedArr = toSafeInt(row.subscription_cohort_grr_retained_arr_cents);
+  const customerCohortEndingArr = toSafeInt(row.customer_cohort_ending_arr_cents);
+  const customerCohortGrrRetainedArr = toSafeInt(row.customer_cohort_grr_retained_arr_cents);
   const cohortStartingSubs = toSafeInt(row.cohort_starting_subscriptions);
   const cohortRetainedSubs = toSafeInt(row.cohort_retained_subscriptions);
   const cohortStartingCustomers = toSafeInt(row.cohort_starting_customers);
   const cohortRetainedCustomers = toSafeInt(row.cohort_retained_customers);
 
   const hasStartingCohort = cohortStartingArr > 0;
-  const ndrBps = hasStartingCohort ? computeBpsExact(cohortEndingArr, cohortStartingArr) : null;
-  const grrBps = hasStartingCohort ? computeBpsExact(cohortGrrRetainedArr, cohortStartingArr) : null;
+  const customerCohortNrrBps = hasStartingCohort
+    ? computeBpsExact(customerCohortEndingArr, cohortStartingArr)
+    : null;
+  const customerCohortGrrBps = hasStartingCohort
+    ? computeBpsExact(customerCohortGrrRetainedArr, cohortStartingArr)
+    : null;
+  const subCohortRetentionBps = hasStartingCohort
+    ? computeBpsExact(subCohortEndingArr, cohortStartingArr)
+    : null;
+  const customerCohortNrrPct = bpsToPct(customerCohortNrrBps);
+  const subCohortRetentionPct = bpsToPct(subCohortRetentionBps);
+  const grossRetentionPct = bpsToPct(customerCohortGrrBps);
   const logoRetentionBps =
     hasStartingCohort && cohortStartingSubs > 0 ? computeBpsExact(cohortRetainedSubs, cohortStartingSubs) : null;
+  const customerLogoRetentionBps =
+    hasStartingCohort && cohortStartingCustomers > 0
+      ? computeBpsExact(cohortRetainedCustomers, cohortStartingCustomers)
+      : null;
   const unavailableReason: 'no_starting_cohort' | null = hasStartingCohort ? null : 'no_starting_cohort';
 
   const recurringBookings = toSafeInt(row.recurring_bookings_cents);
@@ -3087,19 +3159,34 @@ function buildCurrencyMetricsFromRow(row: RawCurrencyMetricsRow): CanonicalSaasC
     net_new_arr_cents: netNewArr,
     ending_arr_cents: endingArr,
     ending_mrr_cents: endingMrr,
+    new_business_mrr_cents: newBusinessMrr,
+    expansion_mrr_cents: expansionMrr,
+    reactivation_mrr_cents: reactivationMrr,
+    contraction_mrr_cents: contractionMrr,
+    churn_mrr_cents: churnMrr,
   };
 
   const retention: SaasCohortRetentionSummary = {
     cohort_starting_arr_cents: cohortStartingArr,
-    cohort_ending_arr_cents: cohortEndingArr,
-    cohort_grr_retained_arr_cents: cohortGrrRetainedArr,
+    cohort_ending_arr_cents: customerCohortEndingArr,
+    cohort_grr_retained_arr_cents: customerCohortGrrRetainedArr,
+    customer_cohort_ending_arr_cents: customerCohortEndingArr,
+    customer_cohort_grr_retained_arr_cents: customerCohortGrrRetainedArr,
+    subscription_cohort_ending_arr_cents: subCohortEndingArr,
+    subscription_cohort_grr_retained_arr_cents: subCohortGrrRetainedArr,
     cohort_starting_subscriptions: cohortStartingSubs,
     cohort_retained_subscriptions: cohortRetainedSubs,
     cohort_starting_customers: cohortStartingCustomers,
     cohort_retained_customers: cohortRetainedCustomers,
-    ndr_bps: ndrBps,
-    grr_bps: grrBps,
+    ndr_bps: customerCohortNrrBps,
+    grr_bps: customerCohortGrrBps,
+    customer_cohort_nrr_bps: customerCohortNrrBps,
+    customer_cohort_nrr_pct: customerCohortNrrPct,
+    subscription_cohort_retention_bps: subCohortRetentionBps,
+    subscription_cohort_retention_pct: subCohortRetentionPct,
+    gross_retention_pct: grossRetentionPct,
     logo_retention_bps: logoRetentionBps,
+    customer_logo_retention_bps: customerLogoRetentionBps,
     unavailable_reason: unavailableReason,
   };
 
@@ -3121,11 +3208,24 @@ function buildCurrencyMetricsFromRow(row: RawCurrencyMetricsRow): CanonicalSaasC
     churn_arr_cents: churnArr,
     net_new_arr_cents: netNewArr,
     ending_arr_cents: endingArr,
+    new_business_mrr_cents: newBusinessMrr,
+    expansion_mrr_cents: expansionMrr,
+    reactivation_mrr_cents: reactivationMrr,
+    contraction_mrr_cents: contractionMrr,
+    churn_mrr_cents: churnMrr,
     cohort_starting_arr_cents: cohortStartingArr,
-    cohort_ending_arr_cents: cohortEndingArr,
-    ndr_bps: ndrBps,
-    grr_bps: grrBps,
+    cohort_ending_arr_cents: customerCohortEndingArr,
+    customer_cohort_ending_arr_cents: customerCohortEndingArr,
+    subscription_cohort_ending_arr_cents: subCohortEndingArr,
+    ndr_bps: customerCohortNrrBps,
+    grr_bps: customerCohortGrrBps,
+    customer_cohort_nrr_bps: customerCohortNrrBps,
+    customer_cohort_nrr_pct: customerCohortNrrPct,
+    subscription_cohort_retention_bps: subCohortRetentionBps,
+    subscription_cohort_retention_pct: subCohortRetentionPct,
+    gross_retention_pct: grossRetentionPct,
     logo_retention_bps: logoRetentionBps,
+    customer_logo_retention_bps: customerLogoRetentionBps,
     unavailable_reason: unavailableReason,
     recurring_bookings_cents: recurringBookings,
     one_time_bookings_cents: oneTimeBookings,
@@ -3143,6 +3243,8 @@ interface RawCohortCellRow {
   current_retained_customers: number;
   current_arr_cents: string;
   current_grr_retained_arr_cents: string;
+  current_customer_cohort_arr_cents: string;
+  current_customer_cohort_grr_arr_cents: string;
   period_idx: number;
   period_label: string;
   as_of_date: string;
@@ -3150,6 +3252,8 @@ interface RawCohortCellRow {
   retained_customers: number;
   retained_arr_cents: string;
   grr_retained_arr_cents: string;
+  customer_cohort_retained_arr_cents: string;
+  customer_cohort_grr_retained_arr_cents: string;
 }
 
 function assembleCohortRows(rows: ReadonlyArray<RawCohortCellRow>): CanonicalCohortRow[] {
@@ -3162,17 +3266,24 @@ function assembleCohortRows(rows: ReadonlyArray<RawCohortCellRow>): CanonicalCoh
     const startingCustomers = toSafeInt(r.starting_customers);
     const currentRetainedSubs = toSafeInt(r.current_retained_subscriptions);
     const currentRetainedCustomers = toSafeInt(r.current_retained_customers);
-    const currentArr = toSafeInt(r.current_arr_cents);
-    const currentGrrRetainedArr = toSafeInt(r.current_grr_retained_arr_cents);
+    const currentSubArr = toSafeInt(r.current_arr_cents);
+    const currentCustomerArr = toSafeInt(r.current_customer_cohort_arr_cents);
+    const currentCustomerGrrArr = toSafeInt(r.current_customer_cohort_grr_arr_cents);
     const retainedSubs = toSafeInt(r.retained_subscriptions);
     const retainedCustomers = toSafeInt(r.retained_customers);
-    const retainedArr = toSafeInt(r.retained_arr_cents);
-    const grrRetainedArr = toSafeInt(r.grr_retained_arr_cents);
-    const ndrBps = computeBpsExact(retainedArr, startingArr);
-    const grrBps = computeBpsExact(grrRetainedArr, startingArr);
+    const retainedSubArr = toSafeInt(r.retained_arr_cents);
+    const retainedCustomerArr = toSafeInt(r.customer_cohort_retained_arr_cents);
+    const customerGrrRetainedArr = toSafeInt(r.customer_cohort_grr_retained_arr_cents);
+
+    const cellCustomerNrrBps = computeBpsExact(retainedCustomerArr, startingArr);
+    const cellCustomerGrrBps = computeBpsExact(customerGrrRetainedArr, startingArr);
+    const cellSubRetentionBps = computeBpsExact(retainedSubArr, startingArr);
 
     let cohort = byKey.get(key);
     if (!cohort) {
+      const rowCustomerNrrBps = computeBpsExact(currentCustomerArr, startingArr);
+      const rowCustomerGrrBps = computeBpsExact(currentCustomerGrrArr, startingArr);
+      const rowSubRetentionBps = computeBpsExact(currentSubArr, startingArr);
       cohort = {
         cohort_period: r.cohort_period,
         cohort_start: r.cohort_start.slice(0, 10),
@@ -3182,10 +3293,16 @@ function assembleCohortRows(rows: ReadonlyArray<RawCohortCellRow>): CanonicalCoh
         starting_arr_cents: startingArr,
         retained_subscriptions: currentRetainedSubs,
         retained_customers: currentRetainedCustomers,
-        current_arr_cents: currentArr,
+        current_arr_cents: currentCustomerArr,
+        customer_cohort_current_arr_cents: currentCustomerArr,
         logo_retention_bps: startingSubs > 0 ? computeBpsExact(currentRetainedSubs, startingSubs) : null,
-        grr_bps: computeBpsExact(currentGrrRetainedArr, startingArr),
-        ndr_bps: computeBpsExact(currentArr, startingArr),
+        grr_bps: rowCustomerGrrBps,
+        ndr_bps: rowCustomerNrrBps,
+        customer_cohort_nrr_bps: rowCustomerNrrBps,
+        customer_cohort_nrr_pct: bpsToPct(rowCustomerNrrBps),
+        subscription_cohort_retention_bps: rowSubRetentionBps,
+        subscription_cohort_retention_pct: bpsToPct(rowSubRetentionBps),
+        gross_retention_pct: bpsToPct(rowCustomerGrrBps),
         periods: [],
       };
       byKey.set(key, cohort);
@@ -3197,9 +3314,15 @@ function assembleCohortRows(rows: ReadonlyArray<RawCohortCellRow>): CanonicalCoh
       as_of_date: r.as_of_date.slice(0, 10),
       retained_subscriptions: retainedSubs,
       retained_customers: retainedCustomers,
-      retained_arr_cents: retainedArr,
-      ndr_bps: ndrBps,
-      grr_bps: grrBps,
+      retained_arr_cents: retainedSubArr,
+      customer_cohort_retained_arr_cents: retainedCustomerArr,
+      ndr_bps: cellCustomerNrrBps,
+      grr_bps: cellCustomerGrrBps,
+      customer_cohort_nrr_bps: cellCustomerNrrBps,
+      customer_cohort_nrr_pct: bpsToPct(cellCustomerNrrBps),
+      subscription_cohort_retention_bps: cellSubRetentionBps,
+      subscription_cohort_retention_pct: bpsToPct(cellSubRetentionBps),
+      gross_retention_pct: bpsToPct(cellCustomerGrrBps),
     });
   }
   return [...byKey.values()];
@@ -3324,7 +3447,8 @@ export async function getCanonicalSaasMetrics(
            r.subscription_id,
            UPPER(r.currency) AS currency,
            r.event_type,
-           r.delta_arr_cents::bigint AS delta_arr_cents
+           r.delta_arr_cents::bigint AS delta_arr_cents,
+           (r.new_mrr_cents::bigint - r.previous_mrr_cents::bigint)::bigint AS delta_mrr_cents
          FROM public.crm_subscription_revisions r
          JOIN eligible_subs s ON s.id = r.subscription_id
          WHERE r.effective_from > $1::date
@@ -3345,7 +3469,20 @@ export async function getCanonicalSaasMetrics(
              WHEN event_type = 'renewal' AND delta_arr_cents < 0 THEN -delta_arr_cents
              ELSE 0
            END), 0)::bigint AS contraction_arr_cents,
-           COALESCE(SUM(CASE WHEN event_type = 'churn' THEN -delta_arr_cents ELSE 0 END), 0)::bigint AS churn_arr_cents
+           COALESCE(SUM(CASE WHEN event_type = 'churn' THEN -delta_arr_cents ELSE 0 END), 0)::bigint AS churn_arr_cents,
+           COALESCE(SUM(CASE WHEN event_type = 'new' THEN delta_mrr_cents ELSE 0 END), 0)::bigint AS new_business_mrr_cents,
+           COALESCE(SUM(CASE
+             WHEN event_type = 'expansion' THEN delta_mrr_cents
+             WHEN event_type = 'renewal' AND delta_mrr_cents > 0 THEN delta_mrr_cents
+             ELSE 0
+           END), 0)::bigint AS expansion_mrr_cents,
+           COALESCE(SUM(CASE WHEN event_type = 'reactivation' THEN delta_mrr_cents ELSE 0 END), 0)::bigint AS reactivation_mrr_cents,
+           COALESCE(SUM(CASE
+             WHEN event_type = 'contraction' THEN -delta_mrr_cents
+             WHEN event_type = 'renewal' AND delta_mrr_cents < 0 THEN -delta_mrr_cents
+             ELSE 0
+           END), 0)::bigint AS contraction_mrr_cents,
+           COALESCE(SUM(CASE WHEN event_type = 'churn' THEN -delta_mrr_cents ELSE 0 END), 0)::bigint AS churn_mrr_cents
          FROM period_revs
          GROUP BY currency
        ),
@@ -3369,20 +3506,48 @@ export async function getCanonicalSaasMetrics(
          FROM end_snap
          GROUP BY currency
        ),
-       cohort_ndr_by_ccy AS (
+       sub_cohort_by_ccy AS (
          SELECT
            st.currency,
            COALESCE(SUM(st.arr_cents), 0)::bigint AS cohort_starting_arr_cents,
-           COALESCE(SUM(COALESCE(en.arr_cents, 0)), 0)::bigint AS cohort_ending_arr_cents,
-           COALESCE(SUM(LEAST(COALESCE(en.arr_cents, 0), st.arr_cents)), 0)::bigint AS cohort_grr_retained_arr_cents,
+           COALESCE(SUM(COALESCE(en.arr_cents, 0)), 0)::bigint AS subscription_cohort_ending_arr_cents,
+           COALESCE(SUM(LEAST(COALESCE(en.arr_cents, 0), st.arr_cents)), 0)::bigint AS subscription_cohort_grr_retained_arr_cents,
            COUNT(*)::int AS cohort_starting_subscriptions,
-           COUNT(*) FILTER (WHERE COALESCE(en.arr_cents, 0) > 0)::int AS cohort_retained_subscriptions,
-           COUNT(DISTINCT st.company_id)::int AS cohort_starting_customers,
-           COUNT(DISTINCT st.company_id) FILTER (WHERE COALESCE(en.arr_cents, 0) > 0)::int AS cohort_retained_customers
+           COUNT(*) FILTER (WHERE COALESCE(en.arr_cents, 0) > 0)::int AS cohort_retained_subscriptions
          FROM start_snap st
          LEFT JOIN end_snap en ON en.subscription_id = st.subscription_id
          WHERE st.arr_cents > 0
          GROUP BY st.currency
+       ),
+       start_customers_by_ccy AS (
+         SELECT
+           currency,
+           company_id,
+           COALESCE(SUM(arr_cents), 0)::bigint AS start_arr_cents
+         FROM start_snap
+         GROUP BY currency, company_id
+         HAVING COALESCE(SUM(arr_cents), 0) > 0
+       ),
+       end_customers_by_ccy AS (
+         SELECT
+           currency,
+           company_id,
+           COALESCE(SUM(arr_cents), 0)::bigint AS end_arr_cents
+         FROM end_snap
+         GROUP BY currency, company_id
+       ),
+       customer_cohort_by_ccy AS (
+         SELECT
+           sc.currency,
+           COALESCE(SUM(COALESCE(ec.end_arr_cents, 0)), 0)::bigint AS customer_cohort_ending_arr_cents,
+           COALESCE(SUM(LEAST(COALESCE(ec.end_arr_cents, 0), sc.start_arr_cents)), 0)::bigint AS customer_cohort_grr_retained_arr_cents,
+           COUNT(*)::int AS cohort_starting_customers,
+           COUNT(*) FILTER (WHERE COALESCE(ec.end_arr_cents, 0) > 0)::int AS cohort_retained_customers
+         FROM start_customers_by_ccy sc
+         LEFT JOIN end_customers_by_ccy ec
+           ON ec.currency = sc.currency
+          AND ec.company_id = sc.company_id
+         GROUP BY sc.currency
        ),
        deal_line_agg AS (
          SELECT
@@ -3473,17 +3638,24 @@ export async function getCanonicalSaasMetrics(
          COALESCE(wf.reactivation_arr_cents, 0)::text AS reactivation_arr_cents,
          COALESCE(wf.contraction_arr_cents, 0)::text AS contraction_arr_cents,
          COALESCE(wf.churn_arr_cents, 0)::text AS churn_arr_cents,
+         COALESCE(wf.new_business_mrr_cents, 0)::text AS new_business_mrr_cents,
+         COALESCE(wf.expansion_mrr_cents, 0)::text AS expansion_mrr_cents,
+         COALESCE(wf.reactivation_mrr_cents, 0)::text AS reactivation_mrr_cents,
+         COALESCE(wf.contraction_mrr_cents, 0)::text AS contraction_mrr_cents,
+         COALESCE(wf.churn_mrr_cents, 0)::text AS churn_mrr_cents,
          COALESCE(eb.ending_arr_cents, 0)::text AS ending_arr_cents,
          COALESCE(eb.ending_mrr_cents, 0)::text AS ending_mrr_cents,
          COALESCE(eb.active_subscriptions, 0) AS active_subscriptions,
          COALESCE(eb.active_customers, 0) AS active_customers,
          COALESCE(cn.cohort_starting_arr_cents, 0)::text AS cohort_starting_arr_cents,
-         COALESCE(cn.cohort_ending_arr_cents, 0)::text AS cohort_ending_arr_cents,
-         COALESCE(cn.cohort_grr_retained_arr_cents, 0)::text AS cohort_grr_retained_arr_cents,
+         COALESCE(cn.subscription_cohort_ending_arr_cents, 0)::text AS subscription_cohort_ending_arr_cents,
+         COALESCE(cn.subscription_cohort_grr_retained_arr_cents, 0)::text AS subscription_cohort_grr_retained_arr_cents,
+         COALESCE(ccn.customer_cohort_ending_arr_cents, 0)::text AS customer_cohort_ending_arr_cents,
+         COALESCE(ccn.customer_cohort_grr_retained_arr_cents, 0)::text AS customer_cohort_grr_retained_arr_cents,
          COALESCE(cn.cohort_starting_subscriptions, 0) AS cohort_starting_subscriptions,
          COALESCE(cn.cohort_retained_subscriptions, 0) AS cohort_retained_subscriptions,
-         COALESCE(cn.cohort_starting_customers, 0) AS cohort_starting_customers,
-         COALESCE(cn.cohort_retained_customers, 0) AS cohort_retained_customers,
+         COALESCE(ccn.cohort_starting_customers, 0) AS cohort_starting_customers,
+         COALESCE(ccn.cohort_retained_customers, 0) AS cohort_retained_customers,
          COALESCE(bk.closed_won_deals_count, 0) AS closed_won_deals_count,
          COALESCE(bk.closed_won_bookings_cents, 0)::text AS closed_won_bookings_cents,
          COALESCE(bk.recurring_bookings_cents, 0)::text AS recurring_bookings_cents,
@@ -3493,7 +3665,8 @@ export async function getCanonicalSaasMetrics(
        LEFT JOIN start_by_ccy sb ON sb.currency = c.currency
        LEFT JOIN end_by_ccy eb ON eb.currency = c.currency
        LEFT JOIN waterfall_by_ccy wf ON wf.currency = c.currency
-       LEFT JOIN cohort_ndr_by_ccy cn ON cn.currency = c.currency
+       LEFT JOIN sub_cohort_by_ccy cn ON cn.currency = c.currency
+       LEFT JOIN customer_cohort_by_ccy ccn ON ccn.currency = c.currency
        LEFT JOIN bookings_by_ccy bk ON bk.currency = c.currency
        ORDER BY COALESCE(eb.ending_arr_cents, 0) DESC, c.currency ASC`,
       [startDate, endDate],
@@ -3549,12 +3722,11 @@ export async function getCanonicalSaasMetrics(
            bs.currency,
            bs.cohort_start,
            COUNT(*) FILTER (WHERE COALESCE(end_snap.arr_cents, 0) > 0)::int AS current_retained_subscriptions,
-           COUNT(DISTINCT bs.company_id) FILTER (WHERE COALESCE(end_snap.arr_cents, 0) > 0)::int AS current_retained_customers,
            COALESCE(SUM(COALESCE(end_snap.arr_cents, 0)), 0)::bigint AS current_arr_cents,
            COALESCE(SUM(LEAST(COALESCE(end_snap.arr_cents, 0), bs.initial_arr_cents)), 0)::bigint AS current_grr_retained_arr_cents
          FROM base_subs bs
          LEFT JOIN LATERAL (
-           SELECT r.new_arr_cents::bigint AS arr_cents
+           SELECT CASE WHEN r.event_type = 'churn' THEN 0::bigint ELSE r.new_arr_cents::bigint END AS arr_cents
            FROM public.crm_subscription_revisions r
            WHERE r.subscription_id = bs.subscription_id
              AND r.effective_from <= $1::date
@@ -3562,6 +3734,43 @@ export async function getCanonicalSaasMetrics(
            LIMIT 1
          ) end_snap ON true
          GROUP BY bs.currency, bs.cohort_start
+       ),
+       cohort_customers AS (
+         SELECT
+           currency,
+           cohort_start,
+           company_id,
+           COALESCE(SUM(initial_arr_cents), 0)::bigint AS start_arr_cents
+         FROM base_subs
+         GROUP BY currency, cohort_start, company_id
+       ),
+       cohort_customer_summary AS (
+         SELECT
+           cc.currency,
+           cc.cohort_start,
+           COUNT(*) FILTER (WHERE COALESCE(cur.arr_cents, 0) > 0)::int AS current_retained_customers,
+           COALESCE(SUM(COALESCE(cur.arr_cents, 0)), 0)::bigint AS current_customer_cohort_arr_cents,
+           COALESCE(SUM(LEAST(COALESCE(cur.arr_cents, 0), cc.start_arr_cents)), 0)::bigint AS current_customer_cohort_grr_arr_cents
+         FROM cohort_customers cc
+         LEFT JOIN LATERAL (
+           SELECT COALESCE(SUM(
+             CASE WHEN latest.event_type = 'churn' THEN 0::bigint ELSE COALESCE(latest.new_arr_cents, 0)::bigint END
+           ), 0)::bigint AS arr_cents
+           FROM public.crm_subscriptions s2
+           LEFT JOIN LATERAL (
+             SELECT r2.event_type, r2.new_arr_cents
+             FROM public.crm_subscription_revisions r2
+             WHERE r2.subscription_id = s2.id
+               AND r2.effective_from <= $1::date
+             ORDER BY r2.effective_from DESC, r2.revision_num DESC
+             LIMIT 1
+           ) latest ON true
+           WHERE s2.company_id = cc.company_id
+             AND UPPER(s2.currency) = cc.currency
+             AND s2.status <> 'paused'
+             AND NOT (s2.status = 'pending' AND s2.current_arr_cents > 0)
+         ) cur ON true
+         GROUP BY cc.currency, cc.cohort_start
        ),
        cohort_periods AS (
          SELECT
@@ -3598,29 +3807,35 @@ export async function getCanonicalSaasMetrics(
          cp.starting_customers,
          cp.starting_arr_cents::text AS starting_arr_cents,
          COALESCE(cs.current_retained_subscriptions, 0)::int AS current_retained_subscriptions,
-         COALESCE(cs.current_retained_customers, 0)::int AS current_retained_customers,
+         COALESCE(ccs.current_retained_customers, 0)::int AS current_retained_customers,
          COALESCE(cs.current_arr_cents, 0)::text AS current_arr_cents,
          COALESCE(cs.current_grr_retained_arr_cents, 0)::text AS current_grr_retained_arr_cents,
+         COALESCE(ccs.current_customer_cohort_arr_cents, 0)::text AS current_customer_cohort_arr_cents,
+         COALESCE(ccs.current_customer_cohort_grr_arr_cents, 0)::text AS current_customer_cohort_grr_arr_cents,
          cp.period_idx,
          cp.period_label,
          cp.as_of_date::text AS as_of_date,
          COALESCE(agg.retained_subscriptions, 0)::int AS retained_subscriptions,
-         COALESCE(agg.retained_customers, 0)::int AS retained_customers,
+         COALESCE(cagg.retained_customers, 0)::int AS retained_customers,
          COALESCE(agg.retained_arr_cents, 0)::text AS retained_arr_cents,
-         COALESCE(agg.grr_retained_arr_cents, 0)::text AS grr_retained_arr_cents
+         COALESCE(agg.grr_retained_arr_cents, 0)::text AS grr_retained_arr_cents,
+         COALESCE(cagg.customer_cohort_retained_arr_cents, 0)::text AS customer_cohort_retained_arr_cents,
+         COALESCE(cagg.customer_cohort_grr_retained_arr_cents, 0)::text AS customer_cohort_grr_retained_arr_cents
        FROM cohort_periods cp
        JOIN cohort_summary cs
          ON cs.currency = cp.currency
         AND cs.cohort_start = cp.cohort_start
+       JOIN cohort_customer_summary ccs
+         ON ccs.currency = cp.currency
+        AND ccs.cohort_start = cp.cohort_start
        LEFT JOIN LATERAL (
          SELECT
            COUNT(*) FILTER (WHERE COALESCE(snap.arr_cents, 0) > 0)::int AS retained_subscriptions,
-           COUNT(DISTINCT bs.company_id) FILTER (WHERE COALESCE(snap.arr_cents, 0) > 0)::int AS retained_customers,
            COALESCE(SUM(COALESCE(snap.arr_cents, 0)), 0)::bigint AS retained_arr_cents,
            COALESCE(SUM(LEAST(COALESCE(snap.arr_cents, 0), bs.initial_arr_cents)), 0)::bigint AS grr_retained_arr_cents
          FROM base_subs bs
          LEFT JOIN LATERAL (
-           SELECT r.new_arr_cents::bigint AS arr_cents
+           SELECT CASE WHEN r.event_type = 'churn' THEN 0::bigint ELSE r.new_arr_cents::bigint END AS arr_cents
            FROM public.crm_subscription_revisions r
            WHERE r.subscription_id = bs.subscription_id
              AND r.effective_from <= cp.as_of_date
@@ -3630,6 +3845,33 @@ export async function getCanonicalSaasMetrics(
          WHERE bs.currency = cp.currency
            AND bs.cohort_start = cp.cohort_start
        ) agg ON true
+       LEFT JOIN LATERAL (
+         SELECT
+           COUNT(*) FILTER (WHERE COALESCE(csnap.arr_cents, 0) > 0)::int AS retained_customers,
+           COALESCE(SUM(COALESCE(csnap.arr_cents, 0)), 0)::bigint AS customer_cohort_retained_arr_cents,
+           COALESCE(SUM(LEAST(COALESCE(csnap.arr_cents, 0), cc.start_arr_cents)), 0)::bigint AS customer_cohort_grr_retained_arr_cents
+         FROM cohort_customers cc
+         LEFT JOIN LATERAL (
+           SELECT COALESCE(SUM(
+             CASE WHEN latest.event_type = 'churn' THEN 0::bigint ELSE COALESCE(latest.new_arr_cents, 0)::bigint END
+           ), 0)::bigint AS arr_cents
+           FROM public.crm_subscriptions s2
+           LEFT JOIN LATERAL (
+             SELECT r2.event_type, r2.new_arr_cents
+             FROM public.crm_subscription_revisions r2
+             WHERE r2.subscription_id = s2.id
+               AND r2.effective_from <= cp.as_of_date
+             ORDER BY r2.effective_from DESC, r2.revision_num DESC
+             LIMIT 1
+           ) latest ON true
+           WHERE s2.company_id = cc.company_id
+             AND UPPER(s2.currency) = cc.currency
+             AND s2.status <> 'paused'
+             AND NOT (s2.status = 'pending' AND s2.current_arr_cents > 0)
+         ) csnap ON true
+         WHERE cc.currency = cp.currency
+           AND cc.cohort_start = cp.cohort_start
+       ) cagg ON true
        ORDER BY cp.currency ASC, cp.cohort_start ASC, cp.period_idx ASC`,
       [endDate, cohortGrain],
     );
@@ -3887,13 +4129,20 @@ export async function getCanonicalSaasMetrics(
           reactivation_arr_cents: '0',
           contraction_arr_cents: '0',
           churn_arr_cents: '0',
+          new_business_mrr_cents: '0',
+          expansion_mrr_cents: '0',
+          reactivation_mrr_cents: '0',
+          contraction_mrr_cents: '0',
+          churn_mrr_cents: '0',
           ending_arr_cents: '0',
           ending_mrr_cents: '0',
           active_subscriptions: 0,
           active_customers: 0,
           cohort_starting_arr_cents: '0',
-          cohort_ending_arr_cents: '0',
-          cohort_grr_retained_arr_cents: '0',
+          subscription_cohort_ending_arr_cents: '0',
+          subscription_cohort_grr_retained_arr_cents: '0',
+          customer_cohort_ending_arr_cents: '0',
+          customer_cohort_grr_retained_arr_cents: '0',
           cohort_starting_subscriptions: 0,
           cohort_retained_subscriptions: 0,
           cohort_starting_customers: 0,
@@ -3949,7 +4198,11 @@ export async function getCanonicalSaasMetrics(
                (
                  ROUND((r.new_arr_cents::numeric * fx.mult_num) / fx.mult_den)::bigint
                  - ROUND((r.previous_arr_cents::numeric * fx.mult_num) / fx.mult_den)::bigint
-               )::bigint AS delta_arr_cents
+               )::bigint AS delta_arr_cents,
+               (
+                 ROUND((r.new_mrr_cents::numeric * fx.mult_num) / fx.mult_den)::bigint
+                 - ROUND((r.previous_mrr_cents::numeric * fx.mult_num) / fx.mult_den)::bigint
+               )::bigint AS delta_mrr_cents
              FROM public.crm_subscription_revisions r
              JOIN eligible_subs s ON s.id = r.subscription_id
              JOIN fx_tbl fx ON fx.ccy = UPPER(r.currency)
@@ -3970,7 +4223,20 @@ export async function getCanonicalSaasMetrics(
                  WHEN event_type = 'renewal' AND delta_arr_cents < 0 THEN -delta_arr_cents
                  ELSE 0
                END), 0)::bigint AS contraction_arr_cents,
-               COALESCE(SUM(CASE WHEN event_type = 'churn' THEN -delta_arr_cents ELSE 0 END), 0)::bigint AS churn_arr_cents
+               COALESCE(SUM(CASE WHEN event_type = 'churn' THEN -delta_arr_cents ELSE 0 END), 0)::bigint AS churn_arr_cents,
+               COALESCE(SUM(CASE WHEN event_type = 'new' THEN delta_mrr_cents ELSE 0 END), 0)::bigint AS new_business_mrr_cents,
+               COALESCE(SUM(CASE
+                 WHEN event_type = 'expansion' THEN delta_mrr_cents
+                 WHEN event_type = 'renewal' AND delta_mrr_cents > 0 THEN delta_mrr_cents
+                 ELSE 0
+               END), 0)::bigint AS expansion_mrr_cents,
+               COALESCE(SUM(CASE WHEN event_type = 'reactivation' THEN delta_mrr_cents ELSE 0 END), 0)::bigint AS reactivation_mrr_cents,
+               COALESCE(SUM(CASE
+                 WHEN event_type = 'contraction' THEN -delta_mrr_cents
+                 WHEN event_type = 'renewal' AND delta_mrr_cents < 0 THEN -delta_mrr_cents
+                 ELSE 0
+               END), 0)::bigint AS contraction_mrr_cents,
+               COALESCE(SUM(CASE WHEN event_type = 'churn' THEN -delta_mrr_cents ELSE 0 END), 0)::bigint AS churn_mrr_cents
              FROM period_revs
            ),
            sb AS (
@@ -3992,15 +4258,37 @@ export async function getCanonicalSaasMetrics(
            cn AS (
              SELECT
                COALESCE(SUM(st.arr_cents), 0)::bigint AS cohort_starting_arr_cents,
-               COALESCE(SUM(COALESCE(en.arr_cents, 0)), 0)::bigint AS cohort_ending_arr_cents,
-               COALESCE(SUM(LEAST(COALESCE(en.arr_cents, 0), st.arr_cents)), 0)::bigint AS cohort_grr_retained_arr_cents,
+               COALESCE(SUM(COALESCE(en.arr_cents, 0)), 0)::bigint AS subscription_cohort_ending_arr_cents,
+               COALESCE(SUM(LEAST(COALESCE(en.arr_cents, 0), st.arr_cents)), 0)::bigint AS subscription_cohort_grr_retained_arr_cents,
                COUNT(*)::int AS cohort_starting_subscriptions,
-               COUNT(*) FILTER (WHERE COALESCE(en.arr_cents, 0) > 0)::int AS cohort_retained_subscriptions,
-               COUNT(DISTINCT st.company_id)::int AS cohort_starting_customers,
-               COUNT(DISTINCT st.company_id) FILTER (WHERE COALESCE(en.arr_cents, 0) > 0)::int AS cohort_retained_customers
+               COUNT(*) FILTER (WHERE COALESCE(en.arr_cents, 0) > 0)::int AS cohort_retained_subscriptions
              FROM start_snap st
              LEFT JOIN end_snap en ON en.subscription_id = st.subscription_id
              WHERE st.arr_cents > 0
+           ),
+           start_customers AS (
+             SELECT
+               company_id,
+               COALESCE(SUM(arr_cents), 0)::bigint AS start_arr_cents
+             FROM start_snap
+             GROUP BY company_id
+             HAVING COALESCE(SUM(arr_cents), 0) > 0
+           ),
+           end_customers AS (
+             SELECT
+               company_id,
+               COALESCE(SUM(arr_cents), 0)::bigint AS end_arr_cents
+             FROM end_snap
+             GROUP BY company_id
+           ),
+           ccn AS (
+             SELECT
+               COALESCE(SUM(COALESCE(ec.end_arr_cents, 0)), 0)::bigint AS customer_cohort_ending_arr_cents,
+               COALESCE(SUM(LEAST(COALESCE(ec.end_arr_cents, 0), sc.start_arr_cents)), 0)::bigint AS customer_cohort_grr_retained_arr_cents,
+               COUNT(*)::int AS cohort_starting_customers,
+               COUNT(*) FILTER (WHERE COALESCE(ec.end_arr_cents, 0) > 0)::int AS cohort_retained_customers
+             FROM start_customers sc
+             LEFT JOIN end_customers ec ON ec.company_id = sc.company_id
            )
            SELECT
              $6::text AS currency,
@@ -4013,23 +4301,30 @@ export async function getCanonicalSaasMetrics(
              wf.reactivation_arr_cents::text AS reactivation_arr_cents,
              wf.contraction_arr_cents::text AS contraction_arr_cents,
              wf.churn_arr_cents::text AS churn_arr_cents,
+             wf.new_business_mrr_cents::text AS new_business_mrr_cents,
+             wf.expansion_mrr_cents::text AS expansion_mrr_cents,
+             wf.reactivation_mrr_cents::text AS reactivation_mrr_cents,
+             wf.contraction_mrr_cents::text AS contraction_mrr_cents,
+             wf.churn_mrr_cents::text AS churn_mrr_cents,
              eb.ending_arr_cents::text AS ending_arr_cents,
              eb.ending_mrr_cents::text AS ending_mrr_cents,
              eb.active_subscriptions,
              eb.active_customers,
              cn.cohort_starting_arr_cents::text AS cohort_starting_arr_cents,
-             cn.cohort_ending_arr_cents::text AS cohort_ending_arr_cents,
-             cn.cohort_grr_retained_arr_cents::text AS cohort_grr_retained_arr_cents,
+             cn.subscription_cohort_ending_arr_cents::text AS subscription_cohort_ending_arr_cents,
+             cn.subscription_cohort_grr_retained_arr_cents::text AS subscription_cohort_grr_retained_arr_cents,
+             ccn.customer_cohort_ending_arr_cents::text AS customer_cohort_ending_arr_cents,
+             ccn.customer_cohort_grr_retained_arr_cents::text AS customer_cohort_grr_retained_arr_cents,
              cn.cohort_starting_subscriptions,
              cn.cohort_retained_subscriptions,
-             cn.cohort_starting_customers,
-             cn.cohort_retained_customers,
+             ccn.cohort_starting_customers,
+             ccn.cohort_retained_customers,
              0 AS closed_won_deals_count,
              '0' AS closed_won_bookings_cents,
              '0' AS recurring_bookings_cents,
              '0' AS one_time_bookings_cents,
              '0' AS unclassified_bookings_cents
-           FROM sb, eb, wf, cn`,
+           FROM sb, eb, wf, cn, ccn`,
           [startDate, endDate, spec.currencies, spec.multNums, spec.multDens, targetCurrency],
         );
 
@@ -4113,12 +4408,11 @@ export async function getCanonicalSaasMetrics(
              SELECT
                bs.cohort_start,
                COUNT(*) FILTER (WHERE COALESCE(end_snap.arr_cents, 0) > 0)::int AS current_retained_subscriptions,
-               COUNT(DISTINCT bs.company_id) FILTER (WHERE COALESCE(end_snap.arr_cents, 0) > 0)::int AS current_retained_customers,
                COALESCE(SUM(COALESCE(end_snap.arr_cents, 0)), 0)::bigint AS current_arr_cents,
                COALESCE(SUM(LEAST(COALESCE(end_snap.arr_cents, 0), bs.initial_arr_cents)), 0)::bigint AS current_grr_retained_arr_cents
              FROM base_subs bs
              LEFT JOIN LATERAL (
-               SELECT ROUND((r.new_arr_cents::numeric * bs.mult_num) / bs.mult_den)::bigint AS arr_cents
+               SELECT CASE WHEN r.event_type = 'churn' THEN 0::bigint ELSE ROUND((r.new_arr_cents::numeric * bs.mult_num) / bs.mult_den)::bigint END AS arr_cents
                FROM public.crm_subscription_revisions r
                WHERE r.subscription_id = bs.subscription_id
                  AND r.effective_from <= $1::date
@@ -4126,6 +4420,41 @@ export async function getCanonicalSaasMetrics(
                LIMIT 1
              ) end_snap ON true
              GROUP BY bs.cohort_start
+           ),
+           cohort_customers AS (
+             SELECT
+               cohort_start,
+               company_id,
+               COALESCE(SUM(initial_arr_cents), 0)::bigint AS start_arr_cents
+             FROM base_subs
+             GROUP BY cohort_start, company_id
+           ),
+           cohort_customer_summary AS (
+             SELECT
+               cc.cohort_start,
+               COUNT(*) FILTER (WHERE COALESCE(cur.arr_cents, 0) > 0)::int AS current_retained_customers,
+               COALESCE(SUM(COALESCE(cur.arr_cents, 0)), 0)::bigint AS current_customer_cohort_arr_cents,
+               COALESCE(SUM(LEAST(COALESCE(cur.arr_cents, 0), cc.start_arr_cents)), 0)::bigint AS current_customer_cohort_grr_arr_cents
+             FROM cohort_customers cc
+             LEFT JOIN LATERAL (
+               SELECT COALESCE(SUM(
+                 CASE WHEN latest.event_type = 'churn' THEN 0::bigint ELSE COALESCE(ROUND((latest.new_arr_cents::numeric * fx2.mult_num) / fx2.mult_den)::bigint, 0) END
+               ), 0)::bigint AS arr_cents
+               FROM public.crm_subscriptions s2
+               JOIN fx_tbl fx2 ON fx2.ccy = UPPER(s2.currency)
+               LEFT JOIN LATERAL (
+                 SELECT r2.event_type, r2.new_arr_cents
+                 FROM public.crm_subscription_revisions r2
+                 WHERE r2.subscription_id = s2.id
+                   AND r2.effective_from <= $1::date
+                 ORDER BY r2.effective_from DESC, r2.revision_num DESC
+                 LIMIT 1
+               ) latest ON true
+               WHERE s2.company_id = cc.company_id
+                 AND s2.status <> 'paused'
+                 AND NOT (s2.status = 'pending' AND s2.current_arr_cents > 0)
+             ) cur ON true
+             GROUP BY cc.cohort_start
            ),
            cohort_periods AS (
              SELECT
@@ -4161,27 +4490,31 @@ export async function getCanonicalSaasMetrics(
              cp.starting_customers,
              cp.starting_arr_cents::text AS starting_arr_cents,
              COALESCE(cs.current_retained_subscriptions, 0)::int AS current_retained_subscriptions,
-             COALESCE(cs.current_retained_customers, 0)::int AS current_retained_customers,
+             COALESCE(ccs.current_retained_customers, 0)::int AS current_retained_customers,
              COALESCE(cs.current_arr_cents, 0)::text AS current_arr_cents,
              COALESCE(cs.current_grr_retained_arr_cents, 0)::text AS current_grr_retained_arr_cents,
+             COALESCE(ccs.current_customer_cohort_arr_cents, 0)::text AS current_customer_cohort_arr_cents,
+             COALESCE(ccs.current_customer_cohort_grr_arr_cents, 0)::text AS current_customer_cohort_grr_arr_cents,
              cp.period_idx,
              cp.period_label,
              cp.as_of_date::text AS as_of_date,
              COALESCE(agg.retained_subscriptions, 0)::int AS retained_subscriptions,
-             COALESCE(agg.retained_customers, 0)::int AS retained_customers,
+             COALESCE(cagg.retained_customers, 0)::int AS retained_customers,
              COALESCE(agg.retained_arr_cents, 0)::text AS retained_arr_cents,
-             COALESCE(agg.grr_retained_arr_cents, 0)::text AS grr_retained_arr_cents
+             COALESCE(agg.grr_retained_arr_cents, 0)::text AS grr_retained_arr_cents,
+             COALESCE(cagg.customer_cohort_retained_arr_cents, 0)::text AS customer_cohort_retained_arr_cents,
+             COALESCE(cagg.customer_cohort_grr_retained_arr_cents, 0)::text AS customer_cohort_grr_retained_arr_cents
            FROM cohort_periods cp
            JOIN cohort_summary cs ON cs.cohort_start = cp.cohort_start
+           JOIN cohort_customer_summary ccs ON ccs.cohort_start = cp.cohort_start
            LEFT JOIN LATERAL (
              SELECT
                COUNT(*) FILTER (WHERE COALESCE(snap.arr_cents, 0) > 0)::int AS retained_subscriptions,
-               COUNT(DISTINCT bs.company_id) FILTER (WHERE COALESCE(snap.arr_cents, 0) > 0)::int AS retained_customers,
                COALESCE(SUM(COALESCE(snap.arr_cents, 0)), 0)::bigint AS retained_arr_cents,
                COALESCE(SUM(LEAST(COALESCE(snap.arr_cents, 0), bs.initial_arr_cents)), 0)::bigint AS grr_retained_arr_cents
              FROM base_subs bs
              LEFT JOIN LATERAL (
-               SELECT ROUND((r.new_arr_cents::numeric * bs.mult_num) / bs.mult_den)::bigint AS arr_cents
+               SELECT CASE WHEN r.event_type = 'churn' THEN 0::bigint ELSE ROUND((r.new_arr_cents::numeric * bs.mult_num) / bs.mult_den)::bigint END AS arr_cents
                FROM public.crm_subscription_revisions r
                WHERE r.subscription_id = bs.subscription_id
                  AND r.effective_from <= cp.as_of_date
@@ -4190,6 +4523,32 @@ export async function getCanonicalSaasMetrics(
              ) snap ON true
              WHERE bs.cohort_start = cp.cohort_start
            ) agg ON true
+           LEFT JOIN LATERAL (
+             SELECT
+               COUNT(*) FILTER (WHERE COALESCE(csnap.arr_cents, 0) > 0)::int AS retained_customers,
+               COALESCE(SUM(COALESCE(csnap.arr_cents, 0)), 0)::bigint AS customer_cohort_retained_arr_cents,
+               COALESCE(SUM(LEAST(COALESCE(csnap.arr_cents, 0), cc.start_arr_cents)), 0)::bigint AS customer_cohort_grr_retained_arr_cents
+             FROM cohort_customers cc
+             LEFT JOIN LATERAL (
+               SELECT COALESCE(SUM(
+                 CASE WHEN latest.event_type = 'churn' THEN 0::bigint ELSE COALESCE(ROUND((latest.new_arr_cents::numeric * fx2.mult_num) / fx2.mult_den)::bigint, 0) END
+               ), 0)::bigint AS arr_cents
+               FROM public.crm_subscriptions s2
+               JOIN fx_tbl fx2 ON fx2.ccy = UPPER(s2.currency)
+               LEFT JOIN LATERAL (
+                 SELECT r2.event_type, r2.new_arr_cents
+                 FROM public.crm_subscription_revisions r2
+                 WHERE r2.subscription_id = s2.id
+                   AND r2.effective_from <= cp.as_of_date
+                 ORDER BY r2.effective_from DESC, r2.revision_num DESC
+                 LIMIT 1
+               ) latest ON true
+               WHERE s2.company_id = cc.company_id
+                 AND s2.status <> 'paused'
+                 AND NOT (s2.status = 'pending' AND s2.current_arr_cents > 0)
+             ) csnap ON true
+             WHERE cc.cohort_start = cp.cohort_start
+           ) cagg ON true
            ORDER BY cp.cohort_start ASC, cp.period_idx ASC`,
           [endDate, cohortGrain, spec.currencies, spec.multNums, spec.multDens, targetCurrency],
         );
