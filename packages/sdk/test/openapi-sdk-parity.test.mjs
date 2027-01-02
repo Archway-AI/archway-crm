@@ -362,7 +362,7 @@ const SDK_METHOD_CALLS = {
     c.patchListEntryValues('vip_accounts', 'co_1', { entry_values: { tier: 'platinum' }, mode: 'merge' }),
   deleteListEntry: (c) => c.deleteListEntry('vip_accounts', 'co_1'),
   listMigrationJobs: (c) => c.listMigrationJobs({ status: 'completed', limit: 10 }),
-  createMigrationJob: (c) => c.createMigrationJob({ source: 'hubspot', options: { pipeline_slug: 'sales' } }),
+  createMigrationJob: (c) => c.createMigrationJob({ source: 'hubspot', options: { default_pipeline_slug: 'sales' } }),
   getMigrationJob: (c) => c.getMigrationJob('job_1'),
   uploadMigrationChunk: (c) =>
     c.uploadMigrationChunk('job_1', {
@@ -374,7 +374,8 @@ const SDK_METHOD_CALLS = {
       payload_csv: 'name,domain\nAcme,acme.test\n',
     }),
   planMigrationJob: (c) => c.planMigrationJob('job_1', { preserve_custom_schema: true }),
-  commitMigrationJob: (c) => c.commitMigrationJob('job_1', { apply_schema_changes: true }),
+  commitMigrationJob: (c) =>
+    c.commitMigrationJob('job_1', { chunk_limit: 50, expected_plan_sha256: 'b'.repeat(64) }),
   getMigrationReconciliation: (c) => c.getMigrationReconciliation('job_1', { format: 'json' }),
   rollbackMigrationJob: (c) => c.rollbackMigrationJob('job_1', { dry_run: true, reason: 'revert' }),
   getSaasMetrics: (c) =>

@@ -7,6 +7,13 @@ import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
+  commitMigrationV2JobRequestSchema,
+  createMigrationV2JobRequestSchema,
+  createSubscriptionRequestSchema,
+  planMigrationV2JobRequestSchema,
+  stageMigrationV2ChunkRequestSchema,
+} from '../packages/contracts/dist/index.js';
+import {
   createWebhookServer,
   signWebhookPayload,
   verifyWebhookSignature,
@@ -15,6 +22,103 @@ import {
 const execFileAsync = promisify(execFile);
 const EXAMPLES_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(EXAMPLES_DIR, '..');
+const EXAMPLE_PLAN_SHA256 = 'b'.repeat(64);
+const EXAMPLE_MIGRATION_JOB_ID = '22222222-2222-4222-8222-222222222222';
+
+function makeCanonicalSaasMetricsFixture() {
+  const usdBucket = {
+    currency: 'USD',
+    active_subscriptions: 12,
+    active_customers: 10,
+    active_arr_cents: 48000000,
+    active_mrr_cents: 4000000,
+    arpa_cents: 4800000,
+    bookings: {
+      closed_won_deals_count: 4,
+      closed_won_bookings_cents: 12000000,
+      recurring_bookings_cents: 10000000,
+      one_time_bookings_cents: 2000000,
+      unclassified_bookings_cents: 0,
+    },
+    waterfall: {
+      beginning_arr_cents: 40000000,
+      beginning_mrr_cents: 3333333,
+      new_arr_cents: 6000000,
+      expansion_arr_cents: 3400000,
+      reactivation_arr_cents: 0,
+      contraction_arr_cents: 400000,
+      churn_arr_cents: 1000000,
+      net_new_arr_cents: 8000000,
+      ending_arr_cents: 48000000,
+      ending_mrr_cents: 4000000,
+    },
+    retention: {
+      cohort_starting_arr_cents: 40000000,
+      cohort_ending_arr_cents: 47400000,
+      cohort_grr_retained_arr_cents: 38600000,
+      cohort_starting_subscriptions: 10,
+      cohort_retained_subscriptions: 9,
+      cohort_starting_customers: 8,
+      cohort_retained_customers: 8,
+      ndr_bps: 11850,
+      grr_bps: 9650,
+      logo_retention_bps: 10000,
+      unavailable_reason: null,
+    },
+    beginning_arr_cents: 40000000,
+    new_arr_cents: 6000000,
+    expansion_arr_cents: 3400000,
+    reactivation_arr_cents: 0,
+    contraction_arr_cents: 400000,
+    churn_arr_cents: 1000000,
+    net_new_arr_cents: 8000000,
+    ending_arr_cents: 48000000,
+    cohort_starting_arr_cents: 40000000,
+    cohort_ending_arr_cents: 47400000,
+    ndr_bps: 11850,
+    grr_bps: 9650,
+    logo_retention_bps: 10000,
+    unavailable_reason: null,
+    recurring_bookings_cents: 10000000,
+    one_time_bookings_cents: 2000000,
+  };
+  return {
+    generated_at: '2026-12-31T00:00:00.000Z',
+    start_date: '2026-01-01',
+    end_date: '2026-12-31',
+    cohort_grain: 'quarter',
+    target_currency: 'USD',
+    fx_conversion_complete: true,
+    missing_fx_pairs: [],
+    data_source: 'canonical_subscriptions',
+    by_currency: [usdBucket],
+    consolidated: usdBucket,
+    cohorts: [],
+    consolidated_cohorts: [],
+    upcoming_renewals: {
+      overdue: 0,
+      next_30d: 1,
+      next_60d: 1,
+      next_90d: 2,
+      total_upcoming: 4,
+      by_currency: [],
+      items: [],
+    },
+  };
+}
+
+function rejectSchemaViolation(res, schemaName, issues) {
+  res.statusCode = 422;
+  res.end(
+    JSON.stringify({
+      ok: false,
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: `${schemaName}: ${issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; ')}`,
+      },
+    }),
+  );
+}
 
 describe('Runnable examples end-to-end suite', () => {
   let server;
@@ -60,11 +164,16 @@ describe('Runnable examples end-to-end suite', () => {
           return;
         }
         if (req.method === 'POST' && parsed.pathname === '/v1/subscriptions') {
+          const check = createSubscriptionRequestSchema.safeParse(body);
+          if (!check.success) {
+            rejectSchemaViolation(res, 'createSubscriptionRequestSchema', check.error.issues);
+            return;
+          }
           res.statusCode = 201;
           res.end(
             JSON.stringify({
               ok: true,
-              subscription: { id: 'sub_example_1', company_id: body.company_id, plan_name: body.plan_name },
+              subscription: { id: 'sub_example_1', company_id: check.data.company_id, plan_name: check.data.plan_name },
               revision: { id: 'rev_example_1', event_type: 'new' },
             }),
           );
@@ -74,48 +183,78 @@ describe('Runnable examples end-to-end suite', () => {
           res.end(
             JSON.stringify({
               ok: true,
-              metrics: { net_dollar_retention_bps: 11850, gross_retention_bps: 9650 },
+              metrics: makeCanonicalSaasMetricsFixture(),
             }),
           );
           return;
         }
 
-        // Example 02 Migration v2 routes
+        // Example 02 Migration v2 routes (strictly validated against real Zod contracts)
         if (req.method === 'POST' && parsed.pathname === '/v1/migrations/jobs') {
+          const check = createMigrationV2JobRequestSchema.safeParse(body);
+          if (!check.success) {
+            rejectSchemaViolation(res, 'createMigrationV2JobRequestSchema', check.error.issues);
+            return;
+          }
           res.statusCode = 201;
-          res.end(JSON.stringify({ ok: true, job: { id: 'mig_example_1', status: 'staging' } }));
+          res.end(JSON.stringify({ ok: true, job: { id: EXAMPLE_MIGRATION_JOB_ID, status: 'staging' } }));
           return;
         }
-        if (req.method === 'POST' && parsed.pathname === '/v1/migrations/jobs/mig_example_1/chunks') {
+        if (req.method === 'POST' && parsed.pathname === `/v1/migrations/jobs/${EXAMPLE_MIGRATION_JOB_ID}/chunks`) {
+          const check = stageMigrationV2ChunkRequestSchema.safeParse(body);
+          if (!check.success) {
+            rejectSchemaViolation(res, 'stageMigrationV2ChunkRequestSchema', check.error.issues);
+            return;
+          }
           res.statusCode = 201;
           res.end(
             JSON.stringify({
               ok: true,
-              chunk: { id: 'chk_1', status: 'staged', file_sha256: body.file_sha256 },
-              job: { id: 'mig_example_1', status: 'staging' },
+              chunk: { id: 'chk_1', status: 'staged', file_sha256: check.data.file_sha256 },
+              job: { id: EXAMPLE_MIGRATION_JOB_ID, status: 'staging' },
             }),
           );
           return;
         }
-        if (req.method === 'POST' && parsed.pathname === '/v1/migrations/jobs/mig_example_1/plan') {
+        if (req.method === 'POST' && parsed.pathname === `/v1/migrations/jobs/${EXAMPLE_MIGRATION_JOB_ID}/plan`) {
+          const check = planMigrationV2JobRequestSchema.safeParse(body ?? {});
+          if (!check.success) {
+            rejectSchemaViolation(res, 'planMigrationV2JobRequestSchema', check.error.issues);
+            return;
+          }
           res.end(
             JSON.stringify({
               ok: true,
-              plan: { total_rows: 1, unresolved_rows: 0 },
-              job: { id: 'mig_example_1', status: 'planning' },
+              plan: {
+                job_id: EXAMPLE_MIGRATION_JOB_ID,
+                status: 'planning',
+                plan_sha256: EXAMPLE_PLAN_SHA256,
+                staged_chunks: 1,
+                estimated_counts: {
+                  company: { created: 1, updated: 0, skipped: 0, rejected: 0, orphaned: 0 },
+                },
+                unmapped_stages: [],
+                ambiguous_matches: 0,
+                warnings: [],
+              },
             }),
           );
           return;
         }
-        if (req.method === 'POST' && parsed.pathname === '/v1/migrations/jobs/mig_example_1/commit') {
-          res.end(JSON.stringify({ ok: true, job: { id: 'mig_example_1', status: 'completed' } }));
+        if (req.method === 'POST' && parsed.pathname === `/v1/migrations/jobs/${EXAMPLE_MIGRATION_JOB_ID}/commit`) {
+          const check = commitMigrationV2JobRequestSchema.safeParse(body ?? {});
+          if (!check.success) {
+            rejectSchemaViolation(res, 'commitMigrationV2JobRequestSchema', check.error.issues);
+            return;
+          }
+          res.end(JSON.stringify({ ok: true, job: { id: EXAMPLE_MIGRATION_JOB_ID, status: 'completed' } }));
           return;
         }
-        if (req.method === 'GET' && parsed.pathname === '/v1/migrations/jobs/mig_example_1/reconciliation') {
+        if (req.method === 'GET' && parsed.pathname === `/v1/migrations/jobs/${EXAMPLE_MIGRATION_JOB_ID}/reconciliation`) {
           res.end(
             JSON.stringify({
               ok: true,
-              reconciliation: { job_id: 'mig_example_1', balanced: true, unresolved_count: 0 },
+              reconciliation: { job_id: EXAMPLE_MIGRATION_JOB_ID, balanced: true, unconfirmed_chunks: 0 },
             }),
           );
           return;
@@ -150,7 +289,7 @@ describe('Runnable examples end-to-end suite', () => {
             return;
           }
           if (method === 'tools/call' && params?.name === 'crm_get_saas_metrics') {
-            const structured = { metrics: { net_dollar_retention_bps: 11850 } };
+            const structured = { metrics: makeCanonicalSaasMetricsFixture() };
             res.end(
               JSON.stringify({
                 jsonrpc: '2.0',
@@ -243,12 +382,24 @@ describe('Runnable examples end-to-end suite', () => {
     );
     const out = JSON.parse(stdout);
     assert.equal(out.ok, true);
-    assert.equal(out.job_id, 'mig_example_1');
+    assert.equal(out.job_id, EXAMPLE_MIGRATION_JOB_ID);
     assert.match(out.chunk_sha256, /^[0-9a-f]{64}$/);
     assert.equal(out.chunk_status, 'staged');
+    assert.equal(out.plan_sha256, EXAMPLE_PLAN_SHA256);
     assert.equal(out.planned_rows, 1);
     assert.equal(out.commit_status, 'completed');
     assert.equal(out.balanced, true);
+
+    const createReq = requests.find((r) => r.method === 'POST' && r.pathname === '/v1/migrations/jobs');
+    const commitReq = requests.find(
+      (r) => r.method === 'POST' && r.pathname === `/v1/migrations/jobs/${EXAMPLE_MIGRATION_JOB_ID}/commit`,
+    );
+    assert.equal(createReq.body.options.default_pipeline_slug, 'sales');
+    assert.equal('pipeline_slug' in createReq.body.options, false);
+    assert.equal(commitReq.body.chunk_limit, 50);
+    assert.equal(commitReq.body.expected_plan_sha256, EXAMPLE_PLAN_SHA256);
+    assert.equal('apply_schema_changes' in commitReq.body, false);
+    assert.equal('confirm_ambiguous_matches' in commitReq.body, false);
   });
 
   it('executes 03-mcp-agent-warrant-flow.mjs end to end over MCP 2025-06-18 JSON-RPC', async () => {

@@ -31,7 +31,7 @@ def run_migration_v2_example() -> dict:
 
     created = client.create_migration_job(
         "hubspot",
-        options={"pipeline_slug": "sales", "preserve_custom_schema": True},
+        options={"default_pipeline_slug": "sales", "preserve_custom_schema": True},
     )
     job_id = created["job"]["id"]
 
@@ -44,15 +44,27 @@ def run_migration_v2_example() -> dict:
             "entity_type": "company",
             "chunk_index": 0,
             "file_sha256": file_sha256,
-            "row_start": 1,
+            "row_start": 0,
             "row_count": 1,
             "payload_csv": csv_payload,
         },
     )
 
     plan = client.plan_migration_job(job_id, {"preserve_custom_schema": True})
-    committed = client.commit_migration_job(job_id, apply_schema_changes=True)
+    plan_body = plan["plan"]
+    plan_sha256 = plan_body["plan_sha256"]
+    committed = client.commit_migration_job(
+        job_id,
+        chunk_limit=50,
+        expected_plan_sha256=plan_sha256,
+    )
     reconciliation = client.get_migration_reconciliation(job_id, format="json")
+    estimated_counts = plan_body.get("estimated_counts") or {}
+    planned_rows = sum(
+        int(counts.get("created", 0)) + int(counts.get("updated", 0))
+        for counts in estimated_counts.values()
+        if isinstance(counts, dict)
+    )
 
     return {
         "ok": True,
@@ -60,7 +72,8 @@ def run_migration_v2_example() -> dict:
         "job_id": job_id,
         "chunk_sha256": file_sha256,
         "chunk_status": staged["chunk"]["status"],
-        "planned_rows": plan["plan"]["total_rows"],
+        "plan_sha256": plan_sha256,
+        "planned_rows": planned_rows,
         "commit_status": committed["job"]["status"],
         "balanced": reconciliation["reconciliation"]["balanced"],
     }

@@ -49,7 +49,7 @@ export async function runPipelineAndNdrExample({
     queried_deals: dealsPage.rows.length,
     stage_deals: stagePage.deals.length,
     subscription_id: created.subscription.id,
-    ndr_bps: saas.metrics.net_dollar_retention_bps,
+    ndr_bps: saas.metrics?.consolidated?.ndr_bps ?? saas.metrics?.by_currency?.[0]?.ndr_bps ?? null,
   };
 }
 

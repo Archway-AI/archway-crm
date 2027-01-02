@@ -114,6 +114,22 @@ export const CRM_WAVE12_MCP_TOOLS: McpToolDefinition[] = [
 
 const WAVE12_TOOL_NAMES = new Set(CRM_WAVE12_MCP_TOOLS.map((t) => t.name));
 
+export interface PreparedCreateSubscription {
+  effectiveOwnerId?: string | null;
+}
+
+export interface PreparedUndoRecordMerge {
+  merge_id: string;
+  object_slug: string;
+  winner_id: string;
+  loser_id: string;
+  replayConsumedWarrant?: (
+    warrantActionId: string,
+    warrantInputDigest: string,
+    opts: { reason?: string; force: boolean },
+  ) => Promise<Record<string, unknown> | null> | Record<string, unknown> | null;
+}
+
 export interface CrmMcpWave12Runtime {
   ledger?: ActionLedgerPort;
   getPipelineStageDeals?: (
@@ -149,6 +165,10 @@ export interface CrmMcpWave12Runtime {
       cursor?: string;
     },
   ) => Promise<Record<string, unknown>>;
+  prepareCreateSubscription?: (
+    ctx: ActorContext,
+    input: CreateSubscriptionRequest,
+  ) => Promise<PreparedCreateSubscription | void>;
   createSubscription?: (
     ctx: ActorContext,
     input: CreateSubscriptionRequest,
@@ -163,6 +183,10 @@ export interface CrmMcpWave12Runtime {
       limit?: number;
     },
   ) => Promise<Record<string, unknown>>;
+  prepareUndoRecordMerge?: (
+    ctx: ActorContext,
+    mergeId: string,
+  ) => Promise<PreparedUndoRecordMerge>;
   undoRecordMerge?: (
     ctx: ActorContext,
     mergeId: string,
@@ -275,15 +299,38 @@ async function runWave12WarrantGated(
   runtime: CrmMcpWave12Runtime,
   ctx: ActorContext,
   toolName: string,
-  rawWarrantToken: unknown,
+  warrantInput: { provided: boolean; rawToken: unknown },
   spec: {
     action: string;
     target: string;
     input: Record<string, unknown>;
     providerRef: (result: Record<string, unknown>) => string;
+    onConsumedWarrantReplay?: (verified: {
+      actionId: string;
+      inputDigest: string;
+    }) => Promise<Record<string, unknown> | null> | Record<string, unknown> | null;
   },
   execute: (verified: { actionId: string; inputDigest: string }) => Promise<Record<string, unknown>>,
 ): Promise<Record<string, unknown>> {
+  let token = '';
+  if (warrantInput.provided) {
+    if (typeof warrantInput.rawToken !== 'string' || !warrantInput.rawToken.trim()) {
+      throw new CrmDomainError(
+        403,
+        'INVALID_WARRANT',
+        'Approval warrant token must be a non-empty string',
+      );
+    }
+    token = warrantInput.rawToken.trim();
+    if (token.length > 4096) {
+      throw new CrmDomainError(
+        403,
+        'INVALID_WARRANT',
+        'Approval warrant token exceeds maximum allowed length',
+      );
+    }
+  }
+
   const { ledger } = runtime;
   if (!ledger) {
     throw new CrmDomainError(
@@ -300,7 +347,6 @@ async function runWave12WarrantGated(
     input: spec.input,
   });
 
-  let token = typeof rawWarrantToken === 'string' ? rawWarrantToken.trim() : '';
   if (!token) {
     const day = new Date().toISOString().slice(0, 10);
     const decision = await ledger.propose({
@@ -331,6 +377,22 @@ async function runWave12WarrantGated(
     inputDigest: binding.inputDigest,
   });
   if (!verified.valid || !verified.actionId) {
+    if (
+      verified.actionId &&
+      verified.reason === 'Warrant already consumed' &&
+      spec.onConsumedWarrantReplay
+    ) {
+      const replayed = await spec.onConsumedWarrantReplay({
+        actionId: verified.actionId,
+        inputDigest: binding.inputDigest,
+      });
+      if (replayed) {
+        return {
+          ...replayed,
+          ledgerActionId: verified.actionId,
+        };
+      }
+    }
     throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? `Invalid warrant for ${toolName}`);
   }
 
@@ -450,6 +512,10 @@ export async function handleWave12McpTool(
     case 'crm_create_subscription': {
       assertCanMutate(ctx, name);
       assertConfigured(runtime.createSubscription, name);
+      assertConfigured(runtime.prepareCreateSubscription, name);
+      const warrantTokenProvided =
+        Object.prototype.hasOwnProperty.call(args, 'warrant_token') &&
+        args.warrant_token !== undefined;
       const { warrant_token: rawWarrantToken, ...createRaw } = args;
       const parsed = createSubscriptionRequestSchema.safeParse(createRaw);
       if (!parsed.success) {
@@ -459,12 +525,13 @@ export async function handleWave12McpTool(
           parsed.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '),
         );
       }
+      await runtime.prepareCreateSubscription(ctx, parsed.data);
       const { createSubscription } = runtime;
       const result = await runWave12WarrantGated(
         runtime,
         ctx,
         name,
-        rawWarrantToken,
+        { provided: warrantTokenProvided, rawToken: rawWarrantToken },
         {
           action: 'crm.create_subscription',
           target: `company:${parsed.data.company_id}`,
@@ -517,8 +584,12 @@ export async function handleWave12McpTool(
     case 'crm_undo_record_merge': {
       assertCanMutate(ctx, name);
       assertConfigured(runtime.undoRecordMerge, name);
+      assertConfigured(runtime.prepareUndoRecordMerge, name);
       const mergeId = assertUuid(args.merge_id, 'merge_id');
-      const { merge_id: _ignoredId, ...undoRaw } = args;
+      const warrantTokenProvided =
+        Object.prototype.hasOwnProperty.call(args, 'warrant_token') &&
+        args.warrant_token !== undefined;
+      const { merge_id: _ignoredId, warrant_token: rawWarrantToken, ...undoRaw } = args;
       const parsed = undoRecordMergeRequestSchema.safeParse(undoRaw);
       if (!parsed.success) {
         throw new CrmDomainError(
@@ -527,22 +598,33 @@ export async function handleWave12McpTool(
           parsed.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '),
         );
       }
+      const prepared = await runtime.prepareUndoRecordMerge(ctx, mergeId);
       const effectiveForce = Boolean(parsed.data.force || parsed.data.force_overwrite_modified);
       const { undoRecordMerge } = runtime;
       const result = await runWave12WarrantGated(
         runtime,
         ctx,
         name,
-        parsed.data.warrant_token,
+        { provided: warrantTokenProvided, rawToken: rawWarrantToken },
         {
           action: 'crm.record.merge_undo',
           target: `merge:${mergeId}`,
           input: {
             merge_id: mergeId,
+            object_slug: prepared.object_slug,
+            winner_id: prepared.winner_id,
+            loser_id: prepared.loser_id,
             force: effectiveForce,
             reason: parsed.data.reason ?? null,
           },
           providerRef: () => mergeId,
+          onConsumedWarrantReplay: prepared.replayConsumedWarrant
+            ? ({ actionId, inputDigest }) =>
+                prepared.replayConsumedWarrant!(actionId, inputDigest, {
+                  force: effectiveForce,
+                  reason: parsed.data.reason,
+                })
+            : undefined,
         },
         ({ actionId, inputDigest }) =>
           undoRecordMerge(ctx, mergeId, {

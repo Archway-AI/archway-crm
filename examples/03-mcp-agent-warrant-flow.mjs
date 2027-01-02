@@ -111,10 +111,11 @@ export async function runMcpWarrantFlowExample({
     redeemed = redeemCall.structuredContent;
   }
 
+  const saasMetrics = metricsCall.structuredContent?.metrics;
   return {
     protocol_version: init.protocolVersion,
     tool_count: listed.tools.length,
-    ndr_bps: metricsCall.structuredContent.metrics.net_dollar_retention_bps,
+    ndr_bps: saasMetrics?.consolidated?.ndr_bps ?? saasMetrics?.by_currency?.[0]?.ndr_bps ?? null,
     governed: proposalCall.structuredContent.governed,
     action_id: proposalCall.structuredContent.actionId,
     approval_url: proposalCall.structuredContent.approvalUrl,

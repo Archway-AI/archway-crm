@@ -326,7 +326,7 @@ PYTHON_METHOD_CALLS: Dict[str, Callable[[ArchwayCrmClient], Any]] = {
     "patch_list_entry_values": lambda c: c.patch_list_entry_values("vip_accounts", "co_1", {"tier": "platinum"}, mode="merge"),
     "delete_list_entry": lambda c: c.delete_list_entry("vip_accounts", "co_1"),
     "list_migration_jobs": lambda c: c.list_migration_jobs(status="completed", limit=10),
-    "create_migration_job": lambda c: c.create_migration_job("hubspot", options={"pipeline_slug": "sales"}),
+    "create_migration_job": lambda c: c.create_migration_job("hubspot", options={"default_pipeline_slug": "sales"}),
     "get_migration_job": lambda c: c.get_migration_job("job_1"),
     "upload_migration_chunk": lambda c: c.upload_migration_chunk(
         "job_1",
@@ -340,7 +340,9 @@ PYTHON_METHOD_CALLS: Dict[str, Callable[[ArchwayCrmClient], Any]] = {
         },
     ),
     "plan_migration_job": lambda c: c.plan_migration_job("job_1", {"preserve_custom_schema": True}),
-    "commit_migration_job": lambda c: c.commit_migration_job("job_1", apply_schema_changes=True),
+    "commit_migration_job": lambda c: c.commit_migration_job(
+        "job_1", chunk_limit=50, expected_plan_sha256="b" * 64
+    ),
     "get_migration_reconciliation": lambda c: c.get_migration_reconciliation("job_1", format="json"),
     "rollback_migration_job": lambda c: c.rollback_migration_job("job_1", dry_run=True, reason="revert"),
     "get_saas_metrics": lambda c: c.get_saas_metrics(
@@ -689,6 +691,38 @@ class OpenApiAndTsParityTests(unittest.TestCase):
         with mock.patch.object(client, "_send_with_headers", side_effect=fake_send_with_headers):
             out = client.get_migration_reconciliation("job_1", format="csv")
         self.assertEqual(out, csv_body)
+
+    def test_commit_migration_job_matches_contract_schema(self) -> None:
+        client = ArchwayCrmClient("https://api.crm.archwayai.com", "tok_parity", org_id="org_parity")
+        captured: Dict[str, Any] = {}
+
+        def fake_send_with_headers(method: str, url: str, data: bytes | None, headers: Dict[str, str]):
+            captured["method"] = method
+            captured["path"] = urllib.parse.urlsplit(url).path
+            captured["body"] = json.loads(data.decode("utf-8")) if data else None
+            return 200, b'{"ok": true, "job": {"id": "job_1", "status": "completed"}}', {}
+
+        with mock.patch.object(client, "_send_with_headers", side_effect=fake_send_with_headers):
+            client.commit_migration_job(
+                "job_1",
+                chunk_limit=25,
+                expected_plan_sha256="c" * 64,
+                warrant_token="war_v1.valid_token",
+            )
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["path"], "/v1/migrations/jobs/job_1/commit")
+        self.assertEqual(
+            captured["body"],
+            {
+                "chunk_limit": 25,
+                "expected_plan_sha256": "c" * 64,
+                "warrant_token": "war_v1.valid_token",
+            },
+        )
+        with self.assertRaises(TypeError):
+            client.commit_migration_job("job_1", apply_schema_changes=True)  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            client.commit_migration_job("job_1", confirm_ambiguous_matches=True)  # type: ignore[call-arg]
 
 
 if __name__ == "__main__":

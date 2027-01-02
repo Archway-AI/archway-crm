@@ -424,12 +424,18 @@ export function createPlatformExtendedSdkMethods(req: PlatformExtendedRequest) {
       req<Record<string, unknown>>('POST', '/v1/agents/eval', input),
     getBackfillJob: (jobId: string) =>
       req<Record<string, unknown>>('GET', `/v1/agents/backfill-jobs/${seg(jobId)}`),
-    renameFilesystemPath: (path: string, input: Record<string, unknown>) =>
-      req<Record<string, unknown>>(
-        'PATCH',
-        `/v1/filesystem/${path.replace(/^\/+/, '')}`,
-        input,
-      ),
+    renameFilesystemPath: (path: string, input: Record<string, unknown>) => {
+      const clean = path.replace(/^\/+/, '');
+      if (!clean) {
+        throw new Error('Invalid filesystem path');
+      }
+      const segments = clean.split('/');
+      if (segments.some((part) => !part || part === '.' || part === '..')) {
+        throw new Error(`Invalid filesystem path: ${path}`);
+      }
+      const encoded = segments.map((part) => seg(part)).join('/');
+      return req<Record<string, unknown>>('PATCH', `/v1/filesystem/${encoded}`, input);
+    },
     listPlaybooks: (opts: { limit?: number } = {}) =>
       req<Record<string, unknown>>('GET', withQuery('/v1/playbooks', { limit: opts.limit })),
     getAdminQuotas: () => req<Record<string, unknown>>('GET', '/v1/admin/quotas'),

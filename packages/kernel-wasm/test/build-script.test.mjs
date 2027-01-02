@@ -10,6 +10,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
+  assertSafePrebuiltWasmUrl,
   ensureKernelWasm,
   getCargoBuildArgs,
   getLatestRustInputMtimeMs,
@@ -408,5 +409,103 @@ describe('packages/kernel-wasm/scripts/build.mjs', () => {
       },
     );
     assert.equal(existsSync(wasmOut), false);
+  });
+
+  it('CRM_WASM_PREBUILT=1 rejects remote non-HTTPS release and checksum URLs before issuing any network fetch', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'crm-kernel-wasm-insecure-url-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const wasmOut = join(dir, 'packages', 'kernel-wasm', 'dist', 'crm_kernel.wasm');
+
+    const serverRequests = [];
+    const server = createServer((req, res) => {
+      serverRequests.push(req.url);
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(`${'a'.repeat(64)}  crm_kernel.wasm\n`);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => server.close());
+    const { port } = server.address();
+
+    // 1. Remote plaintext HTTP release URL fails closed BEFORE fetching even a reachable loopback checksumsUrl
+    await assert.rejects(
+      () =>
+        execFileAsync(process.execPath, [BUILD_SCRIPT, '--if-missing'], {
+          env: {
+            ...process.env,
+            CRM_WASM_PREBUILT: '1',
+            CRM_WASM_RELEASE_URL: 'http://attacker.example/crm_kernel.wasm',
+            CRM_WASM_CHECKSUMS_URL: `http://127.0.0.1:${port}/SHA256SUMS.txt`,
+            CRM_WASM_ROOT_DIR: dir,
+            CRM_WASM_OUT: wasmOut,
+          },
+        }),
+      (err) => {
+        assert.match(String(err.stderr ?? err.message), /insecure URL/i);
+        return true;
+      },
+    );
+    assert.equal(serverRequests.length, 0, 'Must fail closed before issuing any network fetch');
+    assert.equal(existsSync(wasmOut), false);
+
+    // 2. Remote plaintext HTTP release URL with explicit CRM_WASM_SHA256 also fails closed
+    await assert.rejects(
+      () =>
+        execFileAsync(process.execPath, [BUILD_SCRIPT, '--if-missing'], {
+          env: {
+            ...process.env,
+            CRM_WASM_PREBUILT: '1',
+            CRM_WASM_RELEASE_URL: 'http://attacker.example/crm_kernel.wasm',
+            CRM_WASM_SHA256: 'a'.repeat(64),
+            CRM_WASM_ROOT_DIR: dir,
+            CRM_WASM_OUT: wasmOut,
+          },
+        }),
+      (err) => {
+        assert.match(String(err.stderr ?? err.message), /insecure URL/i);
+        return true;
+      },
+    );
+    assert.equal(existsSync(wasmOut), false);
+
+    // 3. Remote plaintext HTTP checksums URL fails closed BEFORE fetching even a reachable loopback release URL
+    await assert.rejects(
+      () =>
+        execFileAsync(process.execPath, [BUILD_SCRIPT, '--if-missing'], {
+          env: {
+            ...process.env,
+            CRM_WASM_PREBUILT: '1',
+            CRM_WASM_RELEASE_URL: `http://127.0.0.1:${port}/crm_kernel.wasm`,
+            CRM_WASM_CHECKSUMS_URL: 'http://attacker.example/SHA256SUMS.txt',
+            CRM_WASM_SHA256: 'a'.repeat(64),
+            CRM_WASM_ROOT_DIR: dir,
+            CRM_WASM_OUT: wasmOut,
+          },
+        }),
+      (err) => {
+        assert.match(String(err.stderr ?? err.message), /insecure URL/i);
+        return true;
+      },
+    );
+    assert.equal(serverRequests.length, 0, 'Must fail closed before issuing any network fetch');
+    assert.equal(existsSync(wasmOut), false);
+
+    // 4. Direct URL policy checks reject non-HTTP(S) schemes and spoofed loopback hosts, while allowing HTTPS and loopback
+    for (const badUrl of [
+      'http://attacker.example/crm_kernel.wasm',
+      'http://127.0.0.1.attacker.example/crm_kernel.wasm',
+      'file:///etc/passwd',
+      'ftp://attacker.example/crm_kernel.wasm',
+    ]) {
+      assert.throws(() => assertSafePrebuiltWasmUrl(badUrl), /insecure URL/i);
+    }
+    assert.equal(
+      assertSafePrebuiltWasmUrl('https://github.com/Archway-AI/archway-crm/releases/download/v2.7.0/crm_kernel.wasm')
+        .protocol,
+      'https:',
+    );
+    assert.equal(assertSafePrebuiltWasmUrl('http://127.0.0.1:8080/crm_kernel.wasm').hostname, '127.0.0.1');
+    assert.equal(assertSafePrebuiltWasmUrl('http://localhost:8080/crm_kernel.wasm').hostname, 'localhost');
+    assert.equal(assertSafePrebuiltWasmUrl('http://[::1]:8080/crm_kernel.wasm').hostname, '[::1]');
   });
 });

@@ -25,6 +25,27 @@ export const DEFAULT_GITHUB_RELEASE_BASE =
   'https://github.com/Archway-AI/archway-crm/releases/download';
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+export function assertSafePrebuiltWasmUrl(rawUrl, envName = 'CRM_WASM_RELEASE_URL') {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(
+      `[crm-kernel-wasm] Refusing to download prebuilt WASM: ${envName} is not a valid URL ("${rawUrl}").`,
+    );
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const isHttps = parsed.protocol === 'https:';
+  const isLoopbackHttp = parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(hostname);
+  if (!isHttps && !isLoopbackHttp) {
+    throw new Error(
+      `[crm-kernel-wasm] Refusing to download prebuilt WASM over insecure URL (${envName}="${rawUrl}"): only https:// URLs (or http:// loopback hosts for local testing) are allowed.`,
+    );
+  }
+  return parsed;
+}
 
 function walkMaxMtimeMs(dirPath) {
   let maxMtime = 0;
@@ -222,11 +243,17 @@ export function resolvePrebuiltWasmUrls({ rootDir = DEFAULT_ROOT_DIR, env = proc
   const wasmUrl =
     env.CRM_WASM_RELEASE_URL?.trim() ||
     `${DEFAULT_GITHUB_RELEASE_BASE}/v${version}/crm_kernel.wasm`;
-  const parsed = new URL(wasmUrl);
+  const parsed = assertSafePrebuiltWasmUrl(wasmUrl, 'CRM_WASM_RELEASE_URL');
   const assetFilename = basename(parsed.pathname) || 'crm_kernel.wasm';
   const checksumsUrl =
     env.CRM_WASM_CHECKSUMS_URL?.trim() || new URL('./SHA256SUMS.txt', parsed).toString();
-  return { wasmUrl, checksumsUrl, assetFilename, version };
+  const parsedChecksums = assertSafePrebuiltWasmUrl(checksumsUrl, 'CRM_WASM_CHECKSUMS_URL');
+  return {
+    wasmUrl: parsed.toString(),
+    checksumsUrl: parsedChecksums.toString(),
+    assetFilename,
+    version,
+  };
 }
 
 export function parseSha256Sums(content, targetFilename = 'crm_kernel.wasm') {

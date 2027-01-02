@@ -158,8 +158,12 @@ export function generateLocalEnvContent(
       if (eq === -1) return line;
       const key = line.slice(0, eq).trim();
       const val = line.slice(eq + 1);
-      if (key === 'CRM_APP_PASSWORD' || key === 'DATABASE_URL') {
-        const replaced = val.replace(placeholderPattern, crmAppPassword);
+      if (key === 'DATABASE_URL') {
+        const replaced = val.replace(placeholderPattern, () => encodeURIComponent(crmAppPassword));
+        return `${line.slice(0, eq + 1)}${replaced}`;
+      }
+      if (key === 'CRM_APP_PASSWORD') {
+        const replaced = val.replace(placeholderPattern, () => crmAppPassword);
         return `${line.slice(0, eq + 1)}${replaced}`;
       }
       const replaced = val.replace(placeholderPattern, () => randomHex());
@@ -244,17 +248,64 @@ export function needsWorkspaceBuild(rootDir = DEFAULT_ROOT) {
   return requiredArtifacts.some((p) => !existsSync(p));
 }
 
-function runCommand(cmd, args, { cwd, env, spawnSyncImpl = spawnSync }) {
+const SENSITIVE_FLAGS = new Set([
+  '--database-url',
+  '--app-password',
+  '--portal-secret',
+  '--token',
+  '--password',
+  '--secret',
+  '--api-key',
+]);
+
+const URL_USERINFO_RE =
+  /([a-z][a-z0-9+.-]*:\/\/)([^\s]+?)@((?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d+)?)(?=[/?#\s]|$)/gi;
+
+function redactUrlUserinfo(text) {
+  return String(text ?? '').replace(URL_USERINFO_RE, (full, scheme, userinfo, host) => {
+    if (/^[^:]*[/?#]/.test(userinfo)) return full;
+    return `${scheme}[REDACTED]@${host}`;
+  });
+}
+
+export function redactCommandForError(cmd, args = []) {
+  const redactedArgs = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const raw = String(args[i]);
+    const eq = raw.indexOf('=');
+    if (eq !== -1) {
+      const flag = raw.slice(0, eq);
+      if (SENSITIVE_FLAGS.has(flag)) {
+        redactedArgs.push(`${flag}=[REDACTED]`);
+        continue;
+      }
+    }
+    if (SENSITIVE_FLAGS.has(raw)) {
+      redactedArgs.push(raw);
+      if (i + 1 < args.length) {
+        redactedArgs.push('[REDACTED]');
+        i += 1;
+      }
+      continue;
+    }
+    redactedArgs.push(redactUrlUserinfo(raw));
+  }
+  return [redactUrlUserinfo(cmd), ...redactedArgs].join(' ');
+}
+
+export function runCommand(cmd, args, { cwd, env, spawnSyncImpl = spawnSync }) {
   const res = spawnSyncImpl(cmd, args, {
     cwd,
     env,
     stdio: 'inherit',
   });
   if (res.error) {
-    throw new Error(`Failed to execute ${cmd} ${args.join(' ')}: ${res.error.message}`);
+    throw new Error(
+      `Failed to execute ${redactCommandForError(cmd, args)}: ${redactUrlUserinfo(res.error.message)}`,
+    );
   }
   if (res.status !== 0) {
-    throw new Error(`Command exited with code ${res.status}: ${cmd} ${args.join(' ')}`);
+    throw new Error(`Command exited with code ${res.status}: ${redactCommandForError(cmd, args)}`);
   }
 }
 
@@ -386,56 +437,50 @@ export async function runLocalSetup(
   }
 
   const cliEntry = path.join(rootDir, 'packages', 'cli', 'dist', 'index.js');
-  const migrateArgs = [cliEntry, 'migrate', '--database-url', adminUrl];
-  if (appPassword) migrateArgs.push('--app-password', appPassword);
+  const migrateArgs = [cliEntry, 'migrate'];
+  const migrateEnv = {
+    ...mergedEnv,
+    DATABASE_URL: adminUrl,
+    ...(appPassword ? { CRM_APP_PASSWORD: appPassword } : {}),
+  };
 
   if (opts.dryRun) {
     steps.push('migrate:would_run');
     log('[setup] [dry-run] Would run PostgreSQL 18 migrations and crm_app role provisioning');
   } else {
     log('[setup] Running PostgreSQL 18 migrations and provisioning crm_app...');
-    runCommand(process.execPath, migrateArgs, { cwd: rootDir, env: mergedEnv, spawnSyncImpl });
+    runCommand(process.execPath, migrateArgs, { cwd: rootDir, env: migrateEnv, spawnSyncImpl });
     steps.push('migrate:completed');
   }
 
   const packFile = path.join(rootDir, 'packs', 'b2b-core.crm.json');
   if (opts.mode === 'seed') {
-    const seedArgs = [
-      cliEntry,
-      'seed',
-      '--database-url',
-      appUrl,
-      '--org',
-      orgId,
-      '--pack',
-      'b2b-core',
-    ];
-    if (portalSecret) seedArgs.push('--portal-secret', portalSecret);
+    const seedArgs = [cliEntry, 'seed', '--org', orgId, '--pack', 'b2b-core'];
+    const seedEnv = {
+      ...mergedEnv,
+      DATABASE_URL: appUrl,
+      ...(portalSecret ? { CRM_PORTAL_SIGNING_SECRET: portalSecret } : {}),
+    };
     if (opts.dryRun) {
       steps.push('seed:would_run');
       log(`[setup] [dry-run] Would seed realistic B2B SaaS dataset (org=${orgId}, pack=b2b-core)`);
     } else {
       log(`[setup] Seeding realistic B2B SaaS dataset (org=${orgId})...`);
-      runCommand(process.execPath, seedArgs, { cwd: rootDir, env: mergedEnv, spawnSyncImpl });
+      runCommand(process.execPath, seedArgs, { cwd: rootDir, env: seedEnv, spawnSyncImpl });
       steps.push('seed:completed');
     }
   } else {
-    const applyArgs = [
-      cliEntry,
-      'apply',
-      packFile,
-      '--database-url',
-      appUrl,
-      '--org',
-      orgId,
-      '--dry-run=false',
-    ];
+    const applyArgs = [cliEntry, 'apply', packFile, '--org', orgId, '--dry-run=false'];
+    const applyEnv = {
+      ...mergedEnv,
+      DATABASE_URL: appUrl,
+    };
     if (opts.dryRun) {
       steps.push('empty_bootstrap:would_run');
       log(`[setup] [dry-run] Would bootstrap empty schema and pipeline (org=${orgId}, zero demo records)`);
     } else {
       log(`[setup] Bootstrapping empty schema and default pipeline (org=${orgId})...`);
-      runCommand(process.execPath, applyArgs, { cwd: rootDir, env: mergedEnv, spawnSyncImpl });
+      runCommand(process.execPath, applyArgs, { cwd: rootDir, env: applyEnv, spawnSyncImpl });
       steps.push('empty_bootstrap:completed');
     }
   }

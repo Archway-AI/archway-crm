@@ -226,14 +226,14 @@ class Wave12Mixin:
         self,
         job_id: str,
         *,
-        apply_schema_changes: Optional[bool] = None,
-        confirm_ambiguous_matches: Optional[bool] = None,
+        chunk_limit: Optional[int] = None,
+        expected_plan_sha256: Optional[str] = None,
         warrant_token: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Json:
         body = _present(
-            apply_schema_changes=apply_schema_changes,
-            confirm_ambiguous_matches=confirm_ambiguous_matches,
+            chunk_limit=chunk_limit,
+            expected_plan_sha256=expected_plan_sha256,
             warrant_token=warrant_token,
         )
         return self._w12_write(

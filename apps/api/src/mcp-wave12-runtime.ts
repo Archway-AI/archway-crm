@@ -1,9 +1,11 @@
 import {
   applyReadFieldMask,
   assertObjectAccess,
+  filterAndMaskRevenueReport,
   getObjectRule,
   matchesRowScope,
   RbacDeniedError,
+  type CreateSubscriptionRequest,
   type EffectiveRolePolicy,
 } from '@archwayai/crm-contracts';
 import {
@@ -37,6 +39,19 @@ import {
   evaluateReplyRoutingConfig,
 } from './routes-mail-backfill.js';
 
+export interface Wave12McpDbOps {
+  getCanonicalSaasMetrics: typeof getCanonicalSaasMetrics;
+  listSubscriptions: typeof listSubscriptions;
+  assertSubscriptionCreateTargetAccessible: typeof assertSubscriptionCreateTargetAccessible;
+  createSubscription: typeof createSubscription;
+  listMergeSnapshots: typeof listMergeSnapshots;
+  getMergeSnapshotById: typeof getMergeSnapshotById;
+  getMergeSurvivorRow: typeof getMergeSurvivorRow;
+  undoRecordMerge: typeof undoRecordMerge;
+  getListWithSchema: typeof getListWithSchema;
+  updateListSchema: typeof updateListSchema;
+}
+
 export interface Wave12McpRuntimeDeps {
   repo: CrmRepository;
   mcpRepo: CrmRepository;
@@ -47,6 +62,7 @@ export interface Wave12McpRuntimeDeps {
   configuredReplyToDomain: string | null;
   replySigningSecret: string;
   shadowEnabled: boolean;
+  db?: Partial<Wave12McpDbOps>;
 }
 
 function buildSubscriptionRbacScope(
@@ -76,6 +92,88 @@ export function buildWave12McpRuntime(
     shadowEnabled,
   } = deps;
   const migrationsV2 = new CrmMigrationV2Repository(repo.pool, repo);
+  const db: Wave12McpDbOps = {
+    getCanonicalSaasMetrics,
+    listSubscriptions,
+    assertSubscriptionCreateTargetAccessible,
+    createSubscription,
+    listMergeSnapshots,
+    getMergeSnapshotById,
+    getMergeSurvivorRow,
+    undoRecordMerge,
+    getListWithSchema,
+    updateListSchema,
+    ...deps.db,
+  };
+
+  const authorizeCreateSubscription = async (
+    ctx: ActorContext,
+    input: CreateSubscriptionRequest,
+  ) => {
+    const policy = await resolveActorPolicy(ctx);
+    assertObjectAccess(policy, 'deal', 'create');
+    assertObjectAccess(policy, 'company', 'read');
+    const rbacScope = buildSubscriptionRbacScope(ctx, policy);
+    const { effectiveOwnerId } = await db.assertSubscriptionCreateTargetAccessible(
+      repo.pool,
+      ctx,
+      input.company_id,
+      input.origin_deal_id,
+      input.owner_id,
+      rbacScope,
+    );
+    return { rbacScope, effectiveOwnerId };
+  };
+
+  const authorizeUndoRecordMerge = async (ctx: ActorContext, mergeId: string) => {
+    const snapshot = await db.getMergeSnapshotById(repo.pool, ctx, mergeId);
+    const policy = await resolveActorPolicy(ctx);
+    assertObjectAccess(policy, snapshot.object_slug, 'update');
+    assertObjectAccess(policy, snapshot.object_slug, 'delete');
+
+    const rule = getObjectRule(policy, snapshot.object_slug);
+    const teamMemberIds = ctx.teamIds ?? [];
+    if (rule.row_scope !== 'all') {
+      const canWinner = matchesRowScope(
+        snapshot.winner_before_json,
+        policy,
+        snapshot.object_slug,
+        ctx.actorId,
+        teamMemberIds,
+      );
+      const canLoser = matchesRowScope(
+        snapshot.loser_before_json,
+        policy,
+        snapshot.object_slug,
+        ctx.actorId,
+        teamMemberIds,
+      );
+      if (!canWinner || !canLoser) {
+        throw new CrmDomainError(
+          403,
+          'RBAC_ROW_FORBIDDEN',
+          `Role policy restricts undoing merge '${mergeId}' on '${snapshot.object_slug}'`,
+        );
+      }
+      const currentWinner = await db.getMergeSurvivorRow(
+        repo.pool,
+        ctx,
+        snapshot.object_slug,
+        snapshot.winner_id,
+      );
+      if (
+        !currentWinner ||
+        !matchesRowScope(currentWinner, policy, snapshot.object_slug, ctx.actorId, teamMemberIds)
+      ) {
+        throw new RbacDeniedError(
+          'RBAC_OBJECT_FORBIDDEN',
+          `Role policy restricts undoing merge '${mergeId}' because survivor '${snapshot.winner_id}' is outside your row scope`,
+        );
+      }
+    }
+
+    return { snapshot, policy, rule, teamMemberIds };
+  };
 
   return {
     getPipelineStageDeals: async (ctx, input) => {
@@ -111,13 +209,20 @@ export function buildWave12McpRuntime(
       }
       const defaultRange = fiscalQuarterRange(currentFiscalQuarter());
       const todayUtc = new Date().toISOString().slice(0, 10);
-      const metrics = await getCanonicalSaasMetrics(repo.pool, ctx, {
+      const metricsRaw = await db.getCanonicalSaasMetrics(repo.pool, ctx, {
         startDate: input.start_date ?? defaultRange.start,
         endDate: input.end_date ?? todayUtc,
         cohortGrain: input.cohort_grain ?? 'quarter',
         targetCurrency: input.currency ?? null,
       });
-      return { metrics };
+      const filtered = filterAndMaskRevenueReport(
+        { metrics: metricsRaw } as unknown as Record<string, unknown>,
+        policy,
+      ) as { metrics: unknown; redacted_fields?: string[] };
+      return {
+        metrics: filtered.metrics,
+        ...(filtered.redacted_fields ? { redacted_fields: filtered.redacted_fields } : {}),
+      };
     },
 
     listSubscriptions: async (ctx, input) => {
@@ -125,7 +230,7 @@ export function buildWave12McpRuntime(
       assertObjectAccess(policy, 'deal', 'read');
       assertObjectAccess(policy, 'company', 'read');
       const rbacScope = buildSubscriptionRbacScope(ctx, policy);
-      const result = await listSubscriptions(repo.pool, ctx, {
+      const result = await db.listSubscriptions(repo.pool, ctx, {
         companyId: input.company_id,
         status: input.status,
         currency: input.currency,
@@ -137,20 +242,14 @@ export function buildWave12McpRuntime(
       return { ...result };
     },
 
+    prepareCreateSubscription: async (ctx, input) => {
+      const { effectiveOwnerId } = await authorizeCreateSubscription(ctx, input);
+      return { effectiveOwnerId };
+    },
+
     createSubscription: async (ctx, input, opts) => {
-      const policy = await resolveActorPolicy(ctx);
-      assertObjectAccess(policy, 'deal', 'create');
-      assertObjectAccess(policy, 'company', 'read');
-      const rbacScope = buildSubscriptionRbacScope(ctx, policy);
-      const { effectiveOwnerId } = await assertSubscriptionCreateTargetAccessible(
-        repo.pool,
-        ctx,
-        input.company_id,
-        input.origin_deal_id,
-        input.owner_id,
-        rbacScope,
-      );
-      const result = await createSubscription(
+      const { rbacScope, effectiveOwnerId } = await authorizeCreateSubscription(ctx, input);
+      const result = await db.createSubscription(
         repo.pool,
         ctx,
         { ...input, owner_id: effectiveOwnerId },
@@ -186,7 +285,7 @@ export function buildWave12McpRuntime(
       if (input.object_slug) {
         assertObjectAccess(policy, input.object_slug, 'read');
       }
-      const rawMerges = await listMergeSnapshots(repo.pool, ctx, {
+      const rawMerges = await db.listMergeSnapshots(repo.pool, ctx, {
         objectSlug: input.object_slug,
         recordId: input.record_id,
         status: input.status,
@@ -217,55 +316,47 @@ export function buildWave12McpRuntime(
       return { merges };
     },
 
-    undoRecordMerge: async (ctx, mergeId, input) => {
-      const snapshot = await getMergeSnapshotById(repo.pool, ctx, mergeId);
-      const policy = await resolveActorPolicy(ctx);
-      assertObjectAccess(policy, snapshot.object_slug, 'update');
-      assertObjectAccess(policy, snapshot.object_slug, 'delete');
+    prepareUndoRecordMerge: async (ctx, mergeId) => {
+      const { snapshot } = await authorizeUndoRecordMerge(ctx, mergeId);
+      return {
+        merge_id: mergeId,
+        object_slug: snapshot.object_slug,
+        winner_id: snapshot.winner_id,
+        loser_id: snapshot.loser_id,
+        replayConsumedWarrant: async (warrantActionId, warrantInputDigest, replayOpts) => {
+          const latest =
+            snapshot.status === 'undone'
+              ? snapshot
+              : await db.getMergeSnapshotById(repo.pool, ctx, mergeId);
+          if (latest.status !== 'undone') return null;
+          const rep = latest.repointed_json;
+          if (
+            typeof rep._undo_warrant_action_id !== 'string' ||
+            rep._undo_warrant_action_id !== warrantActionId ||
+            typeof rep._undo_warrant_input_digest !== 'string' ||
+            rep._undo_warrant_input_digest !== warrantInputDigest ||
+            !rep._undo_result ||
+            typeof rep._undo_result !== 'object'
+          ) {
+            return null;
+          }
+          const effectiveActor: ActorContext = { ...ctx, ledgerReceiptId: warrantActionId };
+          const replayed = await db.undoRecordMerge(repo.pool, effectiveActor, mergeId, {
+            force: replayOpts.force,
+            reason: replayOpts.reason,
+            warrantActionId,
+            warrantInputDigest,
+          });
+          return { ...replayed, already_undone: true };
+        },
+      };
+    },
 
-      const rule = getObjectRule(policy, snapshot.object_slug);
-      const teamMemberIds = ctx.teamIds ?? [];
-      if (rule.row_scope !== 'all') {
-        const canWinner = matchesRowScope(
-          snapshot.winner_before_json,
-          policy,
-          snapshot.object_slug,
-          ctx.actorId,
-          teamMemberIds,
-        );
-        const canLoser = matchesRowScope(
-          snapshot.loser_before_json,
-          policy,
-          snapshot.object_slug,
-          ctx.actorId,
-          teamMemberIds,
-        );
-        if (!canWinner || !canLoser) {
-          throw new CrmDomainError(
-            403,
-            'RBAC_ROW_FORBIDDEN',
-            `Role policy restricts undoing merge '${mergeId}' on '${snapshot.object_slug}'`,
-          );
-        }
-        const currentWinner = await getMergeSurvivorRow(
-          repo.pool,
-          ctx,
-          snapshot.object_slug,
-          snapshot.winner_id,
-        );
-        if (
-          !currentWinner ||
-          !matchesRowScope(currentWinner, policy, snapshot.object_slug, ctx.actorId, teamMemberIds)
-        ) {
-          throw new RbacDeniedError(
-            'RBAC_OBJECT_FORBIDDEN',
-            `Role policy restricts undoing merge '${mergeId}' because survivor '${snapshot.winner_id}' is outside your row scope`,
-          );
-        }
-      }
+    undoRecordMerge: async (ctx, mergeId, input) => {
+      const { snapshot, policy, rule, teamMemberIds } = await authorizeUndoRecordMerge(ctx, mergeId);
 
       const effectiveActor: ActorContext = { ...ctx, ledgerReceiptId: input.warrantActionId };
-      const result = await undoRecordMerge(repo.pool, effectiveActor, mergeId, {
+      const result = await db.undoRecordMerge(repo.pool, effectiveActor, mergeId, {
         force: input.force,
         reason: input.reason,
         warrantActionId: input.warrantActionId,
@@ -312,10 +403,17 @@ export function buildWave12McpRuntime(
     },
 
     updateListAttributes: async (ctx, slug, input) => {
-      const existing = await getListWithSchema(repo.pool, ctx, slug);
+      if (ctx.role !== 'admin') {
+        throw new CrmDomainError(
+          403,
+          'FORBIDDEN',
+          'Admin role is required to update list attribute schemas',
+        );
+      }
+      const existing = await db.getListWithSchema(repo.pool, ctx, slug);
       const policy = await resolveActorPolicy(ctx);
       assertObjectAccess(policy, existing.target_object_slug, 'update');
-      const list = await updateListSchema(repo.pool, ctx, slug, input);
+      const list = await db.updateListSchema(repo.pool, ctx, slug, input);
       repo.invalidateOrgCache?.(ctx.orgId);
       await events
         .emit(ctx.orgId, 'crm_list_schema_updated', {
@@ -330,6 +428,9 @@ export function buildWave12McpRuntime(
     },
 
     listMigrationJobs: async (ctx, input) => {
+      if (ctx.role !== 'admin') {
+        throw new CrmDomainError(403, 'FORBIDDEN', 'Admin role is required to list migration jobs');
+      }
       const jobs = await migrationsV2.listMigrationJobs(ctx, {
         status: input.status,
         limit: input.limit ?? 25,
@@ -338,6 +439,13 @@ export function buildWave12McpRuntime(
     },
 
     getMigrationReconciliation: async (ctx, jobId) => {
+      if (ctx.role !== 'admin') {
+        throw new CrmDomainError(
+          403,
+          'FORBIDDEN',
+          'Admin role is required to view migration reconciliation reports',
+        );
+      }
       const reconciliation = await migrationsV2.getMigrationReconciliation(ctx, jobId);
       return { reconciliation };
     },

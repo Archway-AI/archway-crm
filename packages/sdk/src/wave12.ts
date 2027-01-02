@@ -44,9 +44,12 @@ export interface UndoRecordMergeRequest {
 export type ListAttributeType =
   | 'text'
   | 'number'
+  | 'currency'
   | 'money'
-  | 'date'
+  | 'checkbox'
   | 'boolean'
+  | 'date'
+  | 'timestamptz'
   | 'select'
   | 'multi_select'
   | 'url'
@@ -105,40 +108,50 @@ export interface ListMigrationJobsOptions {
   limit?: number;
 }
 
+export interface MigrationV2JobOptions {
+  default_pipeline_slug?: string;
+  number_format?: 'auto' | 'us' | 'eu';
+  date_format?: 'auto' | 'iso' | 'mdy' | 'dmy';
+  confirm_ambiguous_matches?: boolean;
+  create_missing_custom_fields?: boolean;
+  preserve_custom_schema?: boolean;
+  dedupe_strategy?: 'skip' | 'update' | 'fail';
+  owner_map?: Record<string, string>;
+  pipeline_map?: Record<string, string>;
+  stage_map?: Record<string, string>;
+  column_maps?: Partial<Record<MigrationV2ChunkEntityType, Record<string, string>>>;
+}
+
 export interface CreateMigrationJobRequest {
   source: MigrationV2Source;
-  options?: {
-    pipeline_slug?: string;
-    number_format?: 'auto' | 'us' | 'eu';
-    date_format?: 'auto' | 'iso' | 'mdy' | 'dmy';
-    preserve_custom_schema?: boolean;
-    confirm_ambiguous_matches?: boolean;
-    owner_map?: Record<string, string>;
-    pipeline_map?: Record<string, string>;
-    stage_map?: Record<string, string>;
-  };
+  options?: MigrationV2JobOptions;
 }
 
 export interface UploadMigrationChunkRequest {
   entity_type: MigrationV2ChunkEntityType;
   chunk_index: number;
   file_sha256: string;
-  row_start: number;
-  row_count: number;
+  row_start?: number;
+  row_count?: number;
   payload_csv: string;
 }
 
 export interface PlanMigrationJobRequest {
-  preserve_custom_schema?: boolean;
+  default_pipeline_slug?: string;
+  number_format?: 'auto' | 'us' | 'eu';
+  date_format?: 'auto' | 'iso' | 'mdy' | 'dmy';
   confirm_ambiguous_matches?: boolean;
+  preserve_custom_schema?: boolean;
+  create_missing_custom_fields?: boolean;
   owner_map?: Record<string, string>;
   pipeline_map?: Record<string, string>;
   stage_map?: Record<string, string>;
+  column_maps?: Partial<Record<MigrationV2ChunkEntityType, Record<string, string>>>;
 }
 
 export interface CommitMigrationJobRequest {
-  apply_schema_changes?: boolean;
-  confirm_ambiguous_matches?: boolean;
+  chunk_limit?: number;
+  expected_plan_sha256?: string;
   warrant_token?: string;
 }
 

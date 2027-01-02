@@ -344,4 +344,66 @@ describe('@archwayai/crm-sdk', () => {
     assert.equal(reorderCalls, 2);
     assert.deepEqual(reorderIds, ['p1', 'p2']);
   });
+
+  it('encodes each segment in renameFilesystemPath and rejects traversal or empty paths', async () => {
+    const seen = [];
+    const client = createCrmClient({
+      baseUrl: 'https://api.crm.archwayai.com',
+      token: 'tok_fs_test',
+      fetchImpl: async (url, init) => {
+        seen.push({ url: String(url), method: init.method, body: JSON.parse(String(init.body)) });
+        return Response.json({ ok: true, path: 'renamed' });
+      },
+    });
+
+    await client.renameFilesystemPath('/knowledge/workspace/q2 plan & pricing?v=1#top.md', {
+      new_path: 'knowledge/workspace/q2.md',
+    });
+    assert.equal(seen.length, 1);
+    assert.equal(
+      seen[0].url,
+      'https://api.crm.archwayai.com/v1/filesystem/knowledge/workspace/q2%20plan%20%26%20pricing%3Fv%3D1%23top.md',
+    );
+
+    assert.throws(() => client.renameFilesystemPath('', { new_path: 'a.md' }), /Invalid filesystem path/);
+    assert.throws(() => client.renameFilesystemPath('///', { new_path: 'a.md' }), /Invalid filesystem path/);
+    assert.throws(
+      () => client.renameFilesystemPath('knowledge/../secret.md', { new_path: 'a.md' }),
+      /Invalid filesystem path/,
+    );
+    assert.throws(
+      () => client.renameFilesystemPath('knowledge//secret.md', { new_path: 'a.md' }),
+      /Invalid filesystem path/,
+    );
+  });
+
+  it('sends contract-aligned Migration v2 create and commit payloads', async () => {
+    const seen = [];
+    const client = createCrmClient({
+      baseUrl: 'https://api.crm.archwayai.com',
+      token: 'tok_mig_test',
+      fetchImpl: async (url, init) => {
+        seen.push({ url: String(url), method: init.method, body: JSON.parse(String(init.body)) });
+        return Response.json({ ok: true, job: { id: 'job_1', status: 'completed' } });
+      },
+    });
+
+    await client.createMigrationJob({
+      source: 'hubspot',
+      options: { default_pipeline_slug: 'sales', preserve_custom_schema: true },
+    });
+    await client.commitMigrationJob('job_1', {
+      chunk_limit: 50,
+      expected_plan_sha256: 'b'.repeat(64),
+    });
+
+    assert.deepEqual(seen[0].body, {
+      source: 'hubspot',
+      options: { default_pipeline_slug: 'sales', preserve_custom_schema: true },
+    });
+    assert.deepEqual(seen[1].body, {
+      chunk_limit: 50,
+      expected_plan_sha256: 'b'.repeat(64),
+    });
+  });
 });

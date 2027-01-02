@@ -11,6 +11,8 @@ import {
   LOCAL_URLS,
   parseDotEnv,
   parseSetupArgs,
+  redactCommandForError,
+  runCommand,
 } from './setup-local.mjs';
 
 const SETUP_SCRIPT = fileURLToPath(new URL('./setup-local.mjs', import.meta.url));
@@ -141,5 +143,170 @@ describe('scripts/setup-local.mjs', () => {
     });
     assert.match(stdout, /Workspace dist and crm_kernel\.wasm already present; skipping build/);
     assert.match(stdout, /Would bootstrap empty schema and pipeline/);
+  });
+
+  it('percent-encodes special characters in DATABASE_URL and preserves exact CRM_APP_PASSWORD without $ replacement corruption', () => {
+    const trickyPassword = 'p@ss:/#?%$&word_1234';
+    let calls = 0;
+    const generated = generateLocalEnvContent(SAMPLE_ENV_EXAMPLE, () => {
+      calls += 1;
+      if (calls === 1) return trickyPassword;
+      return `sec_${calls}_$&`;
+    });
+
+    const parsed = parseDotEnv(generated);
+    assert.equal(parsed.CRM_APP_PASSWORD, trickyPassword);
+    assert.equal(
+      parsed.DATABASE_URL,
+      `postgresql://crm_app:${encodeURIComponent(trickyPassword)}@127.0.0.1:5441/archway_crm_dev`,
+    );
+    const parsedUrl = new URL(parsed.DATABASE_URL);
+    assert.equal(parsedUrl.username, 'crm_app');
+    assert.equal(decodeURIComponent(parsedUrl.password), trickyPassword);
+    assert.equal(parsedUrl.hostname, '127.0.0.1');
+    assert.equal(parsedUrl.port, '5441');
+    assert.equal(parsedUrl.pathname, '/archway_crm_dev');
+  });
+
+  it('redacts database URLs, passwords, portal secrets, and tokens in runCommand errors and passes credentials via env', async (t) => {
+    const rawDbSecret = 'SuperSecretAdminPass99';
+    const rawAppPass = 'AppSecretPass!@#88';
+    const rawPortalSecret = 'PortalSignSecret77';
+    const rawToken = 'acrm_tok_secret_66';
+
+    const redacted = redactCommandForError('node', [
+      'cli.js',
+      'migrate',
+      '--database-url',
+      `postgresql://crm_admin:${rawDbSecret}@127.0.0.1:5441/archway_crm_dev`,
+      '--app-password',
+      rawAppPass,
+      '--portal-secret=PortalInline55',
+      `--token=${rawToken}`,
+      `https://user:${rawDbSecret}@example.com/hook`,
+    ]);
+    for (const secret of [rawDbSecret, rawAppPass, 'PortalInline55', rawToken]) {
+      assert.equal(redacted.includes(secret), false, `Redacted string must not contain ${secret}`);
+    }
+    assert.match(redacted, /--database-url \[REDACTED\]/);
+    assert.match(redacted, /--app-password \[REDACTED\]/);
+    assert.match(redacted, /--portal-secret=\[REDACTED\]/);
+    assert.match(redacted, /--token=\[REDACTED\]/);
+    assert.match(redacted, /https:\/\/\[REDACTED\]@example\.com\/hook/);
+
+    // runCommand non-zero exit must redact secrets
+    assert.throws(
+      () =>
+        runCommand(
+          'node',
+          [
+            'cli.js',
+            'seed',
+            '--database-url',
+            `postgresql://crm_app:${rawAppPass}@127.0.0.1:5441/archway_crm_dev`,
+            '--portal-secret',
+            rawPortalSecret,
+          ],
+          {
+            cwd: process.cwd(),
+            env: {},
+            spawnSyncImpl: () => ({ status: 1 }),
+          },
+        ),
+      (err) => {
+        assert.match(err.message, /Command exited with code 1/);
+        assert.equal(err.message.includes(rawAppPass), false);
+        assert.equal(err.message.includes(rawPortalSecret), false);
+        return true;
+      },
+    );
+
+    // runCommand spawn error must also redact URL userinfo
+    assert.throws(
+      () =>
+        runCommand('node', [`postgresql://crm_app:${rawAppPass}@127.0.0.1:5441/archway_crm_dev`], {
+          cwd: process.cwd(),
+          env: {},
+          spawnSyncImpl: () => ({
+            status: null,
+            error: new Error(`connect failed postgresql://crm_app:${rawAppPass}@127.0.0.1:5441/archway_crm_dev`),
+          }),
+        }),
+      (err) => {
+        assert.equal(err.message.includes(rawAppPass), false);
+        assert.match(err.message, /postgresql:\/\/\[REDACTED\]@127\.0\.0\.1:5441/);
+        return true;
+      },
+    );
+
+    // End-to-end CLI run must pass credentials via child env rather than CLI argv
+    const dir = mkdtempSync(path.join(tmpdir(), 'crm-setup-env-pass-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const captureLog = path.join(dir, 'captured-cli-calls.jsonl');
+    const cliDir = path.join(dir, 'packages', 'cli', 'dist');
+    mkdirSync(cliDir, { recursive: true });
+    writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}\n', 'utf8');
+    writeFileSync(
+      path.join(cliDir, 'index.js'),
+      [
+        "import { appendFileSync } from 'node:fs';",
+        'const record = {',
+        '  argv: process.argv.slice(2),',
+        '  env: {',
+        '    DATABASE_URL: process.env.DATABASE_URL ?? null,',
+        '    CRM_APP_PASSWORD: process.env.CRM_APP_PASSWORD ?? null,',
+        '    CRM_PORTAL_SIGNING_SECRET: process.env.CRM_PORTAL_SIGNING_SECRET ?? null,',
+        '  },',
+        '};',
+        "appendFileSync(process.env.CAPTURE_LOG, JSON.stringify(record) + '\\n', 'utf8');",
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      path.join(dir, '.env'),
+      [
+        `POSTGRES_ADMIN_URL=postgresql://crm_admin:${rawDbSecret}@127.0.0.1:5441/archway_crm_dev`,
+        `DATABASE_URL=postgresql://crm_app:${encodeURIComponent(rawAppPass)}@127.0.0.1:5441/archway_crm_dev`,
+        `CRM_APP_PASSWORD=${rawAppPass}`,
+        `CRM_PORTAL_SIGNING_SECRET=${rawPortalSecret}`,
+        'ARCHWAY_CRM_ORG_ID=org_test',
+      ].join('\n'),
+      'utf8',
+    );
+
+    execFileSync(process.execPath, [SETUP_SCRIPT, '--skip-docker', '--skip-build', '--seed'], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        CRM_SETUP_ROOT_DIR: dir,
+        CAPTURE_LOG: captureLog,
+      },
+    });
+    const spawned = readFileSync(captureLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    assert.equal(spawned.length, 2);
+    for (const call of spawned) {
+      const joinedArgs = call.argv.join(' ');
+      assert.equal(joinedArgs.includes(rawDbSecret), false, 'Admin secret must not appear in argv');
+      assert.equal(joinedArgs.includes(rawAppPass), false, 'App password must not appear in argv');
+      assert.equal(
+        joinedArgs.includes(encodeURIComponent(rawAppPass)),
+        false,
+        'Encoded app password must not appear in argv',
+      );
+      assert.equal(joinedArgs.includes(rawPortalSecret), false, 'Portal secret must not appear in argv');
+    }
+    assert.equal(spawned[0].argv[0], 'migrate');
+    assert.equal(spawned[0].env.DATABASE_URL, `postgresql://crm_admin:${rawDbSecret}@127.0.0.1:5441/archway_crm_dev`);
+    assert.equal(spawned[0].env.CRM_APP_PASSWORD, rawAppPass);
+    assert.equal(spawned[1].argv[0], 'seed');
+    assert.equal(
+      spawned[1].env.DATABASE_URL,
+      `postgresql://crm_app:${encodeURIComponent(rawAppPass)}@127.0.0.1:5441/archway_crm_dev`,
+    );
+    assert.equal(spawned[1].env.CRM_PORTAL_SIGNING_SECRET, rawPortalSecret);
   });
 });
