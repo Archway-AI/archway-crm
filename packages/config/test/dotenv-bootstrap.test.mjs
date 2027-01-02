@@ -6,6 +6,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadRootEnvIfPresent, parseDotEnvContent } from '../dist/index.js';
+import { parseDotEnv as parseLauncherDotEnv } from '../../../scripts/dev-launcher.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const API_SERVER_JS = path.join(REPO_ROOT, 'apps', 'api', 'dist', 'server.js');
@@ -27,6 +28,30 @@ describe('Wave 17B P1-4: Zero-dependency root .env bootstrap without clobbering 
     assert.equal(parsed.SINGLE_QUOTED, 'literal\\nvalue');
     assert.equal(parsed.DOUBLE_QUOTED, 'line1\nline2');
     assert.equal(parsed.EMPTY_VAL, '');
+  });
+
+  it('supports physical multiline double-quoted values in both parseDotEnvContent and dev-launcher', () => {
+    const multilineEnv = [
+      'BEFORE_KEY=before_val',
+      'TLS_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----',
+      'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw',
+      '-----END PRIVATE KEY-----" # inline comment after closing quote',
+      'ESCAPED_MULTI="first \\"quoted\\" line\r',
+      'second line\\nwith escape"',
+      'AFTER_KEY=after_val',
+    ].join('\n');
+
+    const parsed = parseDotEnvContent(multilineEnv);
+    const launcherParsed = parseLauncherDotEnv(multilineEnv);
+    for (const out of [parsed, launcherParsed]) {
+      assert.equal(out.BEFORE_KEY, 'before_val');
+      assert.equal(
+        out.TLS_PRIVATE_KEY,
+        '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----',
+      );
+      assert.equal(out.ESCAPED_MULTI, 'first "quoted" line\nsecond line\nwith escape');
+      assert.equal(out.AFTER_KEY, 'after_val');
+    }
   });
 
   it('walks up from nested workspace dir to root .env and preserves explicit shell overrides (including empty string)', () => {

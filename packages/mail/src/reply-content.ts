@@ -66,11 +66,12 @@ const HTML_TAG_RE = /<(\/?)([a-z][a-z0-9:-]*)(\s[^<>]*?)?(\/?)>/gi;
 const LIKELY_HTML_RE = /<(?:!doctype|html|body|p|div|blockquote|br|hr|table|tr|td|span|a|font)\b[^>]*>/i;
 
 const QUOTE_CLASS_RE =
-  /\b(?:gmail_quote|gmail_extra|gmail_attr|yahoo_quoted|moz-cite-prefix|outlook_quote|protonmail_quote)\b/i;
+  /\b(?:gmail_quote_container|gmail_quote|gmail_extra|gmail_attr|yahoo_quoted|moz-cite-prefix|outlook_quote|protonmail_quote)\b/i;
 const QUOTE_ID_RE =
   /^(?:divRplyFwdMsg|mail-editor-reference-message-container|isForwardContent|OLK_SRC_BODY_SECTION)$/i;
 const CUTOFF_ID_RE = /^(?:appendonsend|divRplyFwdMsg|mail-editor-reference-message-container)$/i;
-const BORDER_TOP_STYLE_RE = /border-top\s*:\s*solid\b/i;
+const BORDER_TOP_STYLE_RE =
+  /border-top\s*:\s*(?:(?:(?:[1-9]\d*(?:\.\d+)?|0?\.\d+)(?:px|pt|em|rem)|thin|medium|thick|#[0-9a-f]{3,8}|rgba?\([^)]*\))\s+){0,2}solid\b/i;
 const REPLY_HEADER_PREVIEW_RE =
   /\b(?:from\s*:[\s\S]{0,200}\b(?:sent|date|to|subject)\s*:|on\s+.{3,160}\s+wrote\s*:|original\s+message|\/v1\/public\/unsubscribe\/)/i;
 
@@ -93,6 +94,58 @@ function isQuotedContainerStart(tagName: string, attrs: string): 'container' | '
     if (style && BORDER_TOP_STYLE_RE.test(style)) return 'cutoff';
   }
   return null;
+}
+
+const ON_WROTE_SINGLE_LINE_RE = /^On\s+.+\s+wrote:\s*$/i;
+const ON_WROTE_START_RE = /^On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|[A-Z][a-z]{2,8},?\s|\d)/i;
+const TRAILING_QUOTE_HEADER_RE =
+  /^(?:-{2,}\s*(?:Original Message|Forwarded message)\s*-{2,}|Begin forwarded message:\s*|_+)\s*$/i;
+
+function matchOnWroteAttributionSpan(rawLines: readonly string[], idx: number): number {
+  const line = rawLines[idx]!.trim();
+  if (ON_WROTE_SINGLE_LINE_RE.test(line)) return 1;
+  if (ON_WROTE_START_RE.test(line)) {
+    for (let offset = 1; offset <= 2 && idx + offset < rawLines.length; offset += 1) {
+      if (/wrote:\s*$/i.test(rawLines[idx + offset]!.trim())) {
+        return offset + 1;
+      }
+    }
+  }
+  return 0;
+}
+
+function splitTrailingQuoteAttribution(text: string): { authoredBefore: string; attribution: string } {
+  if (!text) return { authoredBefore: '', attribution: '' };
+  const lines = text.split(/\r?\n/);
+  let end = lines.length;
+  while (end > 0 && !lines[end - 1]!.trim()) end -= 1;
+  if (end === 0) return { authoredBefore: '', attribution: '' };
+
+  const lastLine = lines[end - 1]!.trim();
+  let cutIdx = -1;
+
+  if (ON_WROTE_SINGLE_LINE_RE.test(lastLine)) {
+    cutIdx = end - 1;
+  } else if (/wrote:\s*$/i.test(lastLine)) {
+    for (let back = 1; back <= 2 && end - 1 - back >= 0; back += 1) {
+      if (ON_WROTE_START_RE.test(lines[end - 1 - back]!.trim())) {
+        cutIdx = end - 1 - back;
+        break;
+      }
+    }
+  } else if (
+    (TRAILING_QUOTE_HEADER_RE.test(lastLine) && (!/^_+$/.test(lastLine) || lastLine.length >= 8))
+  ) {
+    cutIdx = end - 1;
+  }
+
+  if (cutIdx < 0) {
+    return { authoredBefore: text, attribution: '' };
+  }
+  return {
+    authoredBefore: lines.slice(0, cutIdx).join('\n').trim(),
+    attribution: lines.slice(cutIdx, end).join('\n').trim(),
+  };
 }
 
 export interface ExtractedHtmlReply {
@@ -150,13 +203,17 @@ export function extractAuthoredReplyFromHtml(html: string): ExtractedHtmlReply {
       const isReplyDivider =
         REPLY_HEADER_PREVIEW_RE.test(trailingText) ||
         /\bid\s*=\s*["']?divRplyFwdMsg\b/i.test(trailingHtml) ||
-        /\bclass\s*=\s*["'][^"']*\bgmail_quote\b/i.test(trailingHtml) ||
+        /\bclass\s*=\s*["'][^"']*\bgmail_quote(?:_container)?\b/i.test(trailingHtml) ||
         ARCHWAY_UNSUB_URL_RE.test(trailingHtml);
       if (isReplyDivider) {
         const beforePlain = flattenHtmlFragment(cleaned.slice(cursor, tagStart));
-        if (beforePlain) {
-          authoredChunks.push(beforePlain);
-          fullChunks.push(beforePlain);
+        const { authoredBefore, attribution } = splitTrailingQuoteAttribution(beforePlain);
+        if (authoredBefore) {
+          authoredChunks.push(authoredBefore);
+          fullChunks.push(authoredBefore);
+        }
+        if (attribution) {
+          fullChunks.push(quotePlainLines(attribution));
         }
         hasQuotedHistory = true;
         if (trailingText) {
@@ -174,11 +231,17 @@ export function extractAuthoredReplyFromHtml(html: string): ExtractedHtmlReply {
       continue;
     }
 
-    // Flush authored content preceding this quote boundary
+    // Flush authored content preceding this quote boundary, moving any trailing quote attribution
+    // header (e.g. Apple Mail `On Jan 1, 2027, Rep wrote:`) into the quoted block so bottom-posted
+    // or inline authored text after `</blockquote>` is preserved cleanly.
     const beforePlain = flattenHtmlFragment(cleaned.slice(cursor, tagStart));
-    if (beforePlain) {
-      authoredChunks.push(beforePlain);
-      fullChunks.push(beforePlain);
+    const { authoredBefore, attribution } = splitTrailingQuoteAttribution(beforePlain);
+    if (authoredBefore) {
+      authoredChunks.push(authoredBefore);
+      fullChunks.push(authoredBefore);
+    }
+    if (attribution) {
+      fullChunks.push(quotePlainLines(attribution));
     }
 
     hasQuotedHistory = true;
@@ -268,13 +331,7 @@ export function stripHtmlToPlainText(html: string): string {
 
 function isPlainTextQuoteBoundary(rawLines: readonly string[], idx: number): boolean {
   const line = rawLines[idx]!.trim();
-  if (/^On\s+.+\s+wrote:\s*$/i.test(line)) return true;
-  if (
-    /^On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|[A-Z][a-z]{2},?\s|\d)/i.test(line) &&
-    rawLines.slice(idx + 1, idx + 3).some((next) => /wrote:\s*$/i.test(next.trim()))
-  ) {
-    return true;
-  }
+  if (matchOnWroteAttributionSpan(rawLines, idx) > 0) return true;
   if (/^-{2,}\s*(?:Original Message|Forwarded message)\s*-{2,}$/i.test(line)) return true;
   if (/^Begin forwarded message:\s*$/i.test(line)) return true;
   if (/^_{8,}\s*$/.test(line)) return true;
@@ -306,6 +363,19 @@ function extractPlainAuthoredLines(text: string): { authoredLines: string[]; has
 
   for (let i = 0; i < rawLines.length; i += 1) {
     const line = rawLines[i]!.trim();
+    const onWroteSpan = matchOnWroteAttributionSpan(rawLines, i);
+    if (onWroteSpan > 0) {
+      hasQuotedHistory = true;
+      let nextIdx = i + onWroteSpan;
+      while (nextIdx < rawLines.length && !rawLines[nextIdx]!.trim()) {
+        nextIdx += 1;
+      }
+      if (nextIdx < rawLines.length && rawLines[nextIdx]!.trim().startsWith('>')) {
+        i = i + onWroteSpan - 1;
+        continue;
+      }
+      break;
+    }
     if (isPlainTextQuoteBoundary(rawLines, i)) {
       hasQuotedHistory = true;
       break;

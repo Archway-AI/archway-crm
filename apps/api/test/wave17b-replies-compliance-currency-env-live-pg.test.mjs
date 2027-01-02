@@ -614,12 +614,26 @@ describe('Wave 17B Live PostgreSQL 18.7 End-to-End Verification (All 5 Defects)'
       assert.equal(ledgerCalls.length, ledgerLenBefore, 'Compliance hold must block BEFORE minting Action Ledger warrant');
       assert.equal(sentEmails.length, sentBefore);
 
-      // 3d. Bare approve without compliance_resolution fails closed (422); non-admin rep cannot clear_hold (403)
+      // 3d. Bare approve without compliance_resolution fails closed (422); mismatched decision/resolution fails closed (422); non-admin rep cannot clear_hold (403)
       const bareApprove = await api(orgId, 'POST', `/v1/agent-proposals/${clearProposalId}/decide`, {
         decision: 'approve',
       });
       assert.equal(bareApprove.status, 422);
       assert.equal(bareApprove.json.error.code, 'UNSUPPORTED_PROPOSAL_ACTION');
+
+      const badClearDecision = await api(orgId, 'POST', `/v1/agent-proposals/${clearProposalId}/decide`, {
+        decision: 'approve',
+        compliance_resolution: 'clear_hold',
+      });
+      assert.equal(badClearDecision.status, 422);
+      assert.equal(badClearDecision.json.error.code, 'INVALID_PROPOSAL_ACTION');
+
+      const badConfirmDecision = await api(orgId, 'POST', `/v1/agent-proposals/${withdrawProposalId}/decide`, {
+        decision: 'decline',
+        compliance_resolution: 'confirm_withdrawal',
+      });
+      assert.equal(badConfirmDecision.status, 422);
+      assert.equal(badConfirmDecision.json.error.code, 'INVALID_PROPOSAL_ACTION');
 
       const repClear = await api(
         orgId,
@@ -660,7 +674,18 @@ describe('Wave 17B Live PostgreSQL 18.7 End-to-End Verification (All 5 Defects)'
       assert.equal(postClearAdv.json.outcome, 'completed');
       assert.equal(sentEmails.length, sentBefore + 1);
 
-      // 3f. Operator resolves confirm_withdrawal -> withdraws consent, suppresses durably, blocks future enrollment permanently
+      // 3f. Operator resolves confirm_withdrawal -> withdraws consent, stops PAUSED cadences too, suppresses durably, blocks future enrollment AND resume permanently
+      const pausedBeforeWithdrawRunId = await withOrgTx(appPool, orgId, async (client) => {
+        const ins = await client.query(
+          `INSERT INTO public.crm_cadence_runs
+             (org_id, cadence_slug, mailbox_id, person_id, status, current_step, steps_json, started_at, next_run_at, started_by, variant_key, origin_actor_type, stopped_reason)
+           VALUES ($1, 'paused_before_withdraw_seq', $2, $3, 'paused', 0, $4::jsonb, now() - interval '1 hour', now() + interval '1 day', 'usr_admin', 'A', 'human', 'Paused by rep')
+           RETURNING id`,
+          [orgId, mb.id, withdrawContact.id, JSON.stringify([{ delay_hours: 0, subject: 'Paused step', body_text: 'Must stop on withdraw' }])],
+        );
+        return ins.rows[0].id;
+      });
+
       const confirmWithdraw = await api(orgId, 'POST', `/v1/agent-proposals/${withdrawProposalId}/decide`, {
         decision: 'approve',
         compliance_resolution: 'confirm_withdrawal',
@@ -669,6 +694,17 @@ describe('Wave 17B Live PostgreSQL 18.7 End-to-End Verification (All 5 Defects)'
       assert.equal(confirmWithdraw.status, 200, confirmWithdraw.text);
       assert.equal(confirmWithdraw.json.status, 'executed');
       assert.equal(confirmWithdraw.json.compliance_resolution, 'confirm_withdrawal');
+      assert.ok(
+        confirmWithdraw.json.stopped_cadence_ids.includes(pausedBeforeWithdrawRunId),
+        `Expected paused cadence to be stopped by confirm_withdrawal: ${JSON.stringify(confirmWithdraw.json)}`,
+      );
+      const stoppedPausedRun = await withOrgReadQuery(
+        appPool,
+        orgId,
+        `SELECT status FROM public.crm_cadence_runs WHERE id = $1`,
+        [pausedBeforeWithdrawRunId],
+      );
+      assert.equal(stoppedPausedRun.rows[0].status, 'stopped_consent');
       assert.equal((await checkEmailSuppression(appPool, orgId, 'taylor.withdraw@buyer.example')).suppressed, true);
       assert.equal((await repo.getRecord(actor, 'person', String(withdrawContact.id))).record.consent_state, 'withdrawn');
 
@@ -680,6 +716,131 @@ describe('Wave 17B Live PostgreSQL 18.7 End-to-End Verification (All 5 Defects)'
       });
       assert.equal(enrollAfterWithdraw.status, 403);
       assert.equal(enrollAfterWithdraw.json.error.code, 'CONSENT_WITHDRAWN');
+
+      // 3f-2. Resuming a paused cadence for a withdrawn OR durably suppressed contact fails closed (409 CONSENT_WITHDRAWN)
+      const pausedWithdrawnRunId = await withOrgTx(appPool, orgId, async (client) => {
+        const ins = await client.query(
+          `INSERT INTO public.crm_cadence_runs
+             (org_id, cadence_slug, mailbox_id, person_id, status, current_step, steps_json, started_at, next_run_at, started_by, variant_key, origin_actor_type, stopped_reason)
+           VALUES ($1, 'paused_withdrawn_resume_seq', $2, $3, 'paused', 0, $4::jsonb, now() - interval '1 hour', now() + interval '1 day', 'usr_admin', 'A', 'human', 'Paused earlier')
+           RETURNING id`,
+          [orgId, mb.id, withdrawContact.id, JSON.stringify([{ delay_hours: 0, subject: 'Should not resume', body_text: 'Withdrawn' }])],
+        );
+        return ins.rows[0].id;
+      });
+      const resumeWithdrawn = await api(orgId, 'POST', `/v1/cadences/${pausedWithdrawnRunId}/resume`, {});
+      assert.equal(resumeWithdrawn.status, 409, resumeWithdrawn.text);
+      assert.equal(resumeWithdrawn.json.error.code, 'CONSENT_WITHDRAWN');
+
+      const suppressedEmailContact = await repo.createRecord(actor, 'person', {
+        first_name: 'Jordan',
+        last_name: 'SuppressedSecondary',
+        primary_email_norm: 'jordan.primary@buyer.example',
+        custom_fields: { secondary_emails: ['taylor.withdraw@buyer.example'] },
+        consent_state: 'granted',
+      });
+      const pausedSuppressedRunId = await withOrgTx(appPool, orgId, async (client) => {
+        const ins = await client.query(
+          `INSERT INTO public.crm_cadence_runs
+             (org_id, cadence_slug, mailbox_id, person_id, status, current_step, steps_json, started_at, next_run_at, started_by, variant_key, origin_actor_type, stopped_reason)
+           VALUES ($1, 'paused_suppressed_resume_seq', $2, $3, 'paused', 0, $4::jsonb, now() - interval '1 hour', now() + interval '1 day', 'usr_admin', 'A', 'human', 'Paused earlier')
+           RETURNING id`,
+          [orgId, mb.id, suppressedEmailContact.id, JSON.stringify([{ delay_hours: 0, subject: 'Should not resume', body_text: 'Suppressed email' }])],
+        );
+        return ins.rows[0].id;
+      });
+      const resumeSuppressed = await api(orgId, 'POST', `/v1/cadences/${pausedSuppressedRunId}/resume`, {});
+      assert.equal(resumeSuppressed.status, 409, resumeSuppressed.text);
+      assert.equal(resumeSuppressed.json.error.code, 'CONSENT_WITHDRAWN');
+
+      // 3f-3. Ambiguous opt-out review matching multiple active contacts persists ambiguous_person_ids and confirm_withdrawal withdraws + stops active/paused cadences for ALL matching contacts
+      const ambigA = await repo.createRecord(actor, 'person', {
+        first_name: 'Casey',
+        last_name: 'SharedOne',
+        primary_email_norm: 'casey.one@buyer.example',
+        custom_fields: { secondary_emails: ['shared.ambig@buyer.example'] },
+        consent_state: 'granted',
+      });
+      const ambigB = await repo.createRecord(actor, 'person', {
+        first_name: 'Casey',
+        last_name: 'SharedTwo',
+        primary_email_norm: 'casey.two@buyer.example',
+        custom_fields: { secondary_emails: ['shared.ambig@buyer.example'] },
+        consent_state: 'granted',
+      });
+      const ambigEnrollA = await api(orgId, 'POST', '/v1/cadences/enroll', {
+        cadence_slug: 'ambig_active_seq',
+        mailbox_id: String(mb.id),
+        person_id: String(ambigA.id),
+        steps: [{ delay_hours: 24, subject: 'Active step', body_text: 'Active' }],
+      });
+      assert.equal(ambigEnrollA.status, 201, ambigEnrollA.text);
+      const ambigEnrollB = await api(orgId, 'POST', '/v1/cadences/enroll', {
+        cadence_slug: 'ambig_paused_seq',
+        mailbox_id: String(mb.id),
+        person_id: String(ambigB.id),
+        steps: [{ delay_hours: 24, subject: 'Paused step', body_text: 'Paused' }],
+      });
+      assert.equal(ambigEnrollB.status, 201, ambigEnrollB.text);
+      const ambigPauseB = await api(orgId, 'POST', `/v1/cadences/${ambigEnrollB.json.run.id}/pause`, {
+        reason: 'Paused prior to ambiguous reply',
+      });
+      assert.equal(ambigPauseB.status, 200, ambigPauseB.text);
+
+      const ambigPrepared = prepareMailboxMessage(
+        {
+          externalMessageId: 'ambig_opt_out_review_1',
+          direction: 'inbound',
+          fromEmail: 'shared.ambig@buyer.example',
+          toEmails: ['cadence@w17b-hold.example'],
+          subject: 'Re: Outreach',
+          bodyText: 'How do I unsubscribe from your product notifications?',
+          bodyAvailable: true,
+          bodyOmittedByPrivacyTier: false,
+          occurredAt: '2027-01-02T12:00:00Z',
+        },
+        'full_content',
+      );
+      assert.equal(ambigPrepared.complianceReviewRequired, true);
+      const ambigIngest = await phase2.ingestMailboxMessages(actor, String(mb.id), [ambigPrepared]);
+      const ambigProposalId = ambigIngest.inbound.get('ambig_opt_out_review_1')?.complianceReviewProposalId;
+      assert.ok(ambigProposalId, 'Expected complianceReviewProposalId for ambiguous opt-out review');
+
+      const ambigPropRow = await withOrgReadQuery(
+        appPool,
+        orgId,
+        `SELECT payload_json FROM public.crm_agent_proposals WHERE id = $1`,
+        [ambigProposalId],
+      );
+      const storedAmbigIds = ambigPropRow.rows[0].payload_json.ambiguous_person_ids;
+      assert.deepEqual([...storedAmbigIds].sort(), [String(ambigA.id), String(ambigB.id)].sort());
+
+      const confirmAmbig = await api(orgId, 'POST', `/v1/agent-proposals/${ambigProposalId}/decide`, {
+        decision: 'approve',
+        compliance_resolution: 'confirm_withdrawal',
+        note: 'Withdraw all matching contacts',
+      });
+      assert.equal(confirmAmbig.status, 200, confirmAmbig.text);
+      assert.deepEqual(
+        [...confirmAmbig.json.withdrawn_person_ids].sort(),
+        [String(ambigA.id), String(ambigB.id)].sort(),
+      );
+      assert.deepEqual(
+        [...confirmAmbig.json.stopped_cadence_ids].sort(),
+        [String(ambigEnrollA.json.run.id), String(ambigEnrollB.json.run.id)].sort(),
+      );
+      assert.equal((await repo.getRecord(actor, 'person', String(ambigA.id))).record.consent_state, 'withdrawn');
+      assert.equal((await repo.getRecord(actor, 'person', String(ambigB.id))).record.consent_state, 'withdrawn');
+      const ambigRunsAfter = await withOrgReadQuery(
+        appPool,
+        orgId,
+        `SELECT id, status FROM public.crm_cadence_runs WHERE id = ANY($1::uuid[])`,
+        [[ambigEnrollA.json.run.id, ambigEnrollB.json.run.id]],
+      );
+      assert.equal(ambigRunsAfter.rows.length, 2);
+      for (const row of ambigRunsAfter.rows) {
+        assert.equal(row.status, 'stopped_consent');
+      }
 
       // 3g. M365 Graph bodyPreview-only on full_content sets bodyAvailable=false, contentStatus='snippet_only',
       //     opens compliance hold in mailboxes.ts, and blocks cadence sends!

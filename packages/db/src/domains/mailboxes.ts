@@ -657,6 +657,9 @@ export async function ingestMailboxMessages(
                   subject: t.item.msg.subjectMetadata ?? null,
                   external_message_id: t.item.msg.externalMessageId,
                   requires_compliance_review: true,
+                  ...(t.item.ambiguousPersonIds.length > 0
+                    ? { ambiguous_person_ids: t.item.ambiguousPersonIds }
+                    : {}),
                   ...(t.item.msg.complianceReviewPhrase
                     ? { compliance_review_phrase: t.item.msg.complianceReviewPhrase }
                     : {}),
@@ -806,6 +809,9 @@ export async function ingestMailboxMessages(
                   body_available: false,
                   body_omitted_by_privacy_tier: omittedByPrivacy,
                   paused_cadence_ids: [],
+                  ...(t.item.ambiguousPersonIds.length > 0
+                    ? { ambiguous_person_ids: t.item.ambiguousPersonIds }
+                    : {}),
                 });
               }),
             ],

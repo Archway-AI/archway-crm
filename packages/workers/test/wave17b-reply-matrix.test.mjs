@@ -188,4 +188,102 @@ describe('Wave 17B P0-3A: Astra 6.3 Round 13 5-case reply opt-out matrix across 
       assert.match(classified.rationale, /quoted historical content|insufficient newly authored/i);
     }
   });
+
+  it('Bottom-posted and inline layouts across Apple Mail HTML (raw + stripped) and plain text pass ALL 5 matrix cases', () => {
+    const buildLayouts = (authored) => {
+      const appleBottom =
+        `<div>On Jan 1, 2027, Rep wrote:</div>` +
+        `<blockquote type="cite"><div>Here is an intro</div><div>---</div><div>Unsubscribe: https://crm.example/v1/public/unsubscribe/example</div></blockquote>` +
+        (authored ? `<div>${authored}</div>` : '');
+      const appleInline =
+        `<div>On Jan 1, 2027, Rep wrote:</div>` +
+        `<blockquote type="cite"><div>Here is an intro</div></blockquote>` +
+        (authored ? `<div>${authored}</div>` : '') +
+        `<blockquote type="cite"><div>---</div><div>Unsubscribe: https://crm.example/v1/public/unsubscribe/example</div></blockquote>`;
+      const plainBottom = [
+        'On Mon, Jan 1, 2027, Rep wrote:',
+        '> Here is an intro',
+        '> ---',
+        '> Unsubscribe: https://crm.example/v1/public/unsubscribe/example',
+        '',
+        ...(authored ? [authored] : []),
+      ].join('\n');
+      const plainInline = [
+        'On Mon, Jan 1, 2027, Rep wrote:',
+        '> Here is an intro',
+        '',
+        ...(authored ? [authored, ''] : []),
+        '> ---',
+        '> Unsubscribe: https://crm.example/v1/public/unsubscribe/example',
+      ].join('\n');
+
+      return [
+        { label: 'Apple Mail HTML bottom-posted (raw)', bodyText: appleBottom },
+        { label: 'Apple Mail HTML bottom-posted (stripped)', bodyText: stripHtmlToPlainText(appleBottom) },
+        { label: 'Apple Mail HTML inline (raw)', bodyText: appleInline },
+        { label: 'Apple Mail HTML inline (stripped)', bodyText: stripHtmlToPlainText(appleInline) },
+        { label: 'Plain text bottom-posted', bodyText: plainBottom },
+        { label: 'Plain text inline', bodyText: plainInline },
+      ];
+    };
+
+    const runCase = (bodyText) => ({
+      prepared: prepareMailboxMessage(
+        {
+          externalMessageId: 'msg_layout_matrix',
+          direction: 'inbound',
+          fromEmail: base.fromEmail,
+          toEmails: ['rep@archway.example'],
+          subject: base.subject,
+          bodyText,
+          bodyAvailable: true,
+          bodyOmittedByPrivacyTier: false,
+          occurredAt: '2027-01-02T10:00:00Z',
+        },
+        'full_content',
+      ),
+      classified: classifyBuyerReplyIntent({ ...base, bodyText }),
+    });
+
+    // Case 1: Positive reply + quoted unsubscribe footer
+    for (const v of buildLayouts('Yes, send the contract.')) {
+      const { prepared, classified } = runCase(v.bodyText);
+      assert.notEqual(prepared.explicitOptOut, true, `${v.label}: Case 1 must not set explicitOptOut`);
+      assert.notEqual(prepared.complianceReviewRequired, true, `${v.label}: Case 1 must not require compliance review`);
+      assert.equal(classified.intent, 'ready_to_sign', `${v.label}: Case 1 intent`);
+    }
+
+    // Case 2: "Please unsubscribe me"
+    for (const v of buildLayouts('Please unsubscribe me')) {
+      const { prepared, classified } = runCase(v.bodyText);
+      assert.equal(prepared.explicitOptOut, true, `${v.label}: Case 2 must detect explicitOptOut`);
+      assert.equal(classified.intent, 'unsubscribe_optout', `${v.label}: Case 2 intent`);
+    }
+
+    // Case 3: "STOP"
+    for (const v of buildLayouts('STOP')) {
+      const { prepared, classified } = runCase(v.bodyText);
+      assert.equal(prepared.explicitOptOut, true, `${v.label}: Case 3 must detect explicitOptOut`);
+      assert.equal(classified.intent, 'unsubscribe_optout', `${v.label}: Case 3 intent`);
+    }
+
+    // Case 4: "How do I unsubscribe from your product notifications?"
+    for (const v of buildLayouts('How do I unsubscribe from your product notifications?')) {
+      const { prepared, classified } = runCase(v.bodyText);
+      assert.notEqual(prepared.explicitOptOut, true, `${v.label}: Case 4 must not immediately suppress`);
+      assert.equal(prepared.complianceReviewRequired, true, `${v.label}: Case 4 must require compliance review`);
+      assert.notEqual(classified.intent, 'unsubscribe_optout', `${v.label}: Case 4 must not be unsubscribe_optout`);
+      assert.equal(classified.requiresComplianceReview, true, `${v.label}: Case 4 requiresComplianceReview`);
+      assert.equal(classified.proposalKind, 'opt_out_compliance', `${v.label}: Case 4 proposalKind`);
+    }
+
+    // Case 5: Quoted-only
+    for (const v of buildLayouts('')) {
+      const { prepared, classified } = runCase(v.bodyText);
+      assert.notEqual(prepared.explicitOptOut, true, `${v.label}: Case 5 must not set explicitOptOut`);
+      assert.notEqual(prepared.complianceReviewRequired, true, `${v.label}: Case 5 must not require compliance review`);
+      assert.notEqual(classified.intent, 'unsubscribe_optout', `${v.label}: Case 5 must not be unsubscribe_optout`);
+      assert.notEqual(classified.requiresComplianceReview, true, `${v.label}: Case 5 must not require compliance review`);
+    }
+  });
 });

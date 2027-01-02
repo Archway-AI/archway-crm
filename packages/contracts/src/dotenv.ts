@@ -50,49 +50,94 @@ function unescapeDoubleQuoted(raw: string): string {
   return out;
 }
 
-function parseQuotedValue(raw: string, quote: '"' | "'"): string {
-  let i = 1;
-  while (i < raw.length) {
-    const ch = raw[i]!;
-    if (quote === '"' && ch === '\\' && i + 1 < raw.length) {
-      i += 2;
-      continue;
-    }
-    if (ch === quote) {
-      const inner = raw.slice(1, i);
-      return quote === '"' ? unescapeDoubleQuoted(inner) : inner;
-    }
+function skipToNextLine(text: string, start: number): number {
+  let i = start;
+  while (i < text.length && text[i] !== '\n') {
     i += 1;
   }
-  const inner = raw.slice(1);
-  return quote === '"' ? unescapeDoubleQuoted(inner) : inner;
+  return i < text.length ? i + 1 : i;
 }
 
 export function parseDotEnvContent(content: string): Record<string, string> {
   const out: Record<string, string> = {};
   const normalized = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
-  for (const rawLine of normalized.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const withoutExport = trimmed.startsWith('export ') || trimmed.startsWith('export\t')
-      ? trimmed.slice(6).trimStart()
-      : trimmed;
-    const eqIdx = withoutExport.indexOf('=');
-    if (eqIdx <= 0) continue;
-    const key = withoutExport.slice(0, eqIdx).trim();
-    if (!VALID_ENV_KEY_RE.test(key)) continue;
-    const rawValue = withoutExport.slice(eqIdx + 1).trim();
-    if (!rawValue) {
+  const len = normalized.length;
+  let i = 0;
+
+  while (i < len) {
+    while (i < len && (normalized[i] === ' ' || normalized[i] === '\t' || normalized[i] === '\r' || normalized[i] === '\n')) {
+      i += 1;
+    }
+    if (i >= len) break;
+    if (normalized[i] === '#') {
+      i = skipToNextLine(normalized, i);
+      continue;
+    }
+    if (
+      normalized.startsWith('export', i) &&
+      i + 6 < len &&
+      (normalized[i + 6] === ' ' || normalized[i + 6] === '\t')
+    ) {
+      i += 6;
+      while (i < len && (normalized[i] === ' ' || normalized[i] === '\t')) {
+        i += 1;
+      }
+    }
+
+    let eqIdx = -1;
+    let lineEnd = i;
+    while (lineEnd < len && normalized[lineEnd] !== '\n' && normalized[lineEnd] !== '\r') {
+      if (eqIdx === -1 && normalized[lineEnd] === '=') {
+        eqIdx = lineEnd;
+      }
+      lineEnd += 1;
+    }
+    if (eqIdx <= i) {
+      i = skipToNextLine(normalized, lineEnd);
+      continue;
+    }
+
+    const key = normalized.slice(i, eqIdx).trim();
+    if (!VALID_ENV_KEY_RE.test(key)) {
+      i = skipToNextLine(normalized, lineEnd);
+      continue;
+    }
+
+    let valStart = eqIdx + 1;
+    while (valStart < lineEnd && (normalized[valStart] === ' ' || normalized[valStart] === '\t')) {
+      valStart += 1;
+    }
+    if (valStart >= lineEnd) {
       out[key] = '';
+      i = skipToNextLine(normalized, lineEnd);
       continue;
     }
-    if (rawValue[0] === '"' || rawValue[0] === "'") {
-      out[key] = parseQuotedValue(rawValue, rawValue[0]);
+
+    const quote = normalized[valStart];
+    if (quote === '"' || quote === "'") {
+      let j = valStart + 1;
+      while (j < len) {
+        const ch = normalized[j]!;
+        if (quote === '"' && ch === '\\' && j + 1 < len && normalized[j + 1] !== '\n' && normalized[j + 1] !== '\r') {
+          j += 2;
+          continue;
+        }
+        if (ch === quote) {
+          break;
+        }
+        j += 1;
+      }
+      const inner = normalized.slice(valStart + 1, j).replace(/\r\n/g, '\n');
+      out[key] = quote === '"' ? unescapeDoubleQuoted(inner) : inner;
+      i = skipToNextLine(normalized, j < len ? j + 1 : j);
       continue;
     }
+
+    const rawValue = normalized.slice(valStart, lineEnd).trim();
     // Strip inline comments only when '#' is preceded by whitespace so URL fragments/passwords stay intact.
     const commentMatch = /\s+#/.exec(rawValue);
     out[key] = (commentMatch ? rawValue.slice(0, commentMatch.index) : rawValue).trim();
+    i = skipToNextLine(normalized, lineEnd);
   }
   return out;
 }

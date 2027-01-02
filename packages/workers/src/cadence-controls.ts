@@ -3,6 +3,7 @@ import type { Pool } from 'pg';
 import {
   checkRecipientComplianceHoldTx,
   CrmDomainError,
+  findSuppressedPersonIdsTx,
   isLivePostgresPool,
   withOrgTx,
   type ActorContext,
@@ -66,8 +67,18 @@ export async function transitionRepCadenceRun(
     const status = assertCadenceTransition(run.status, action);
     if (action === 'resume') {
       if (isLivePostgresPool(pool) && run.person_id) {
+        const personId = String(run.person_id);
+        const suppressedIds = await findSuppressedPersonIdsTx(client, [personId]);
+        if (suppressedIds.has(personId)) {
+          throw new CrmDomainError(
+            409,
+            'CONSENT_WITHDRAWN',
+            'Cannot resume cadence for a contact whose consent is withdrawn or whose email address is suppressed.',
+            { person_id: personId },
+          );
+        }
         const complianceHold = await checkRecipientComplianceHoldTx(client, ctx.orgId, {
-          personId: String(run.person_id),
+          personId,
         });
         if (complianceHold.held) {
           const leadHold = complianceHold.holds[0]!;

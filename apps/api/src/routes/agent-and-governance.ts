@@ -400,6 +400,13 @@ export function registerAgentAndGovernanceRoutes(app: ApiApp, appCtx: CrmAppCont
         });
       }
       if (explicitResolution === 'clear_hold' || (parsed.decision === 'decline' && !explicitResolution)) {
+        if (explicitResolution === 'clear_hold' && parsed.decision !== 'decline') {
+          throw new CrmDomainError(
+            422,
+            'INVALID_PROPOSAL_ACTION',
+            "Use decision 'decline' with compliance_resolution 'clear_hold'.",
+          );
+        }
         if (actor.role !== 'admin') {
           throw new CrmDomainError(
             403,

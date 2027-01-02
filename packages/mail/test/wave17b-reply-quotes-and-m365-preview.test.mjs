@@ -104,6 +104,112 @@ describe('Wave 17B P0-3A: Reply-aware HTML and plain-text quote extraction', () 
     assert.deepEqual(res2.authoredLines, []);
     assert.equal(res2.hasQuotedHistory, true);
   });
+  it('recognizes .gmail_quote_container (without .gmail_quote) and flexible border-top: 1px solid styles', () => {
+    const gmailContainerHtml = `
+      <div dir="ltr">Yes, send the contract.</div>
+      <div class="gmail_quote_container">
+        <div class="gmail_attr">On Mon, Jan 1, 2027 Rep wrote:</div>
+        <div>Here is an intro</div>
+        <div>Unsubscribe: https://crm.example/v1/public/unsubscribe/gmail_container</div>
+      </div>
+    `;
+    const gmailRes = extractAuthoredReplyFromHtml(gmailContainerHtml);
+    assert.equal(gmailRes.authoredText, 'Yes, send the contract.');
+    assert.equal(gmailRes.hasQuotedHistory, true);
+
+    const flexibleBorderTopHtml = `
+      <p>Yes, send the contract.</p>
+      <div style="border-top: 1px solid #E1E1E1; padding-top: 4px;">
+        <p>From: Rep<br>Sent: Tuesday</p>
+      </div>
+      <p>Unsubscribe: https://crm.example/v1/public/unsubscribe/border_flex</p>
+    `;
+    const borderRes = extractAuthoredReplyFromHtml(flexibleBorderTopHtml);
+    assert.equal(borderRes.authoredText, 'Yes, send the contract.');
+    assert.equal(borderRes.hasQuotedHistory, true);
+  });
+
+  it('preserves authored text in bottom-posted and inline Apple Mail HTML and plain-text replies after On ... wrote:', () => {
+    const cases = [
+      { label: 'positive', authored: 'Yes, send the contract.' },
+      { label: 'explicit unsub', authored: 'Please unsubscribe me' },
+      { label: 'explicit STOP', authored: 'STOP' },
+      { label: 'contextual question', authored: 'How do I unsubscribe from your product notifications?' },
+      { label: 'quoted-only', authored: '' },
+    ];
+
+    for (const tc of cases) {
+      const expectedLines = tc.authored ? [tc.authored] : [];
+
+      // 1. Apple Mail bottom-posted HTML (raw + stripHtmlToPlainText roundtrip)
+      const appleBottom =
+        `<div>On Jan 1, 2027, Rep wrote:</div>` +
+        `<blockquote type="cite"><div>Here is an intro</div><div>---</div><div>Unsubscribe: https://crm.example/v1/public/unsubscribe/apple_bottom</div></blockquote>` +
+        (tc.authored ? `<div>${tc.authored}</div>` : '');
+      for (const payload of [appleBottom, stripHtmlToPlainText(appleBottom)]) {
+        const res = extractAuthoredReplyText(payload);
+        assert.deepEqual(res.authoredLines, expectedLines, `Apple Mail bottom-posted (${tc.label})`);
+        assert.equal(res.hasQuotedHistory, true);
+      }
+
+      // 2. Apple Mail inline HTML (raw + stripHtmlToPlainText roundtrip)
+      const appleInline =
+        `<div>On Jan 1, 2027, at 10:00 AM,<br>Rep &lt;rep@acme.example&gt; wrote:</div>` +
+        `<blockquote type="cite"><div>Here is an intro</div></blockquote>` +
+        (tc.authored ? `<div>${tc.authored}</div>` : '') +
+        `<blockquote type="cite"><div>---</div><div>Unsubscribe: https://crm.example/v1/public/unsubscribe/apple_inline</div></blockquote>`;
+      for (const payload of [appleInline, stripHtmlToPlainText(appleInline)]) {
+        const res = extractAuthoredReplyText(payload);
+        assert.deepEqual(res.authoredLines, expectedLines, `Apple Mail inline (${tc.label})`);
+        assert.equal(res.hasQuotedHistory, true);
+      }
+
+      // 3. Plain-text bottom-posted after On ... wrote: + > block
+      const plainBottom = [
+        'On Mon, Jan 1, 2027, Rep wrote:',
+        '> Here is an intro',
+        '> ---',
+        '> Unsubscribe: https://crm.example/v1/public/unsubscribe/plain_bottom',
+        '',
+        ...(tc.authored ? [tc.authored] : []),
+      ].join('\n');
+      const plainBottomRes = extractAuthoredReplyText(plainBottom);
+      assert.deepEqual(plainBottomRes.authoredLines, expectedLines, `Plain bottom-posted (${tc.label})`);
+      assert.equal(plainBottomRes.hasQuotedHistory, true);
+
+      // 4. Plain-text inline between > blocks
+      const plainInline = [
+        'On Mon, Jan 1, 2027, Rep wrote:',
+        '> Here is an intro',
+        '',
+        ...(tc.authored ? [tc.authored, ''] : []),
+        '> ---',
+        '> Unsubscribe: https://crm.example/v1/public/unsubscribe/plain_inline',
+      ].join('\n');
+      const plainInlineRes = extractAuthoredReplyText(plainInline);
+      assert.deepEqual(plainInlineRes.authoredLines, expectedLines, `Plain inline (${tc.label})`);
+      assert.equal(plainInlineRes.hasQuotedHistory, true);
+    }
+
+    // Unquoted history after On ... wrote: or -----Original Message----- still cuts off cleanly
+    const unquotedAfterOnWrote = [
+      'Yes, send the contract.',
+      '',
+      'On Mon, Jan 1, 2027, Rep wrote:',
+      'Here is an intro',
+      'Unsubscribe: https://crm.example/v1/public/unsubscribe/unquoted',
+    ].join('\n');
+    assert.deepEqual(extractAuthoredReplyText(unquotedAfterOnWrote).authoredLines, ['Yes, send the contract.']);
+
+    const unquotedAfterOrigMsg = [
+      'Yes, send the contract.',
+      '',
+      '-----Original Message-----',
+      'From: Rep <rep@acme.example>',
+      'Unsubscribe: https://crm.example/v1/public/unsubscribe/origmsg',
+    ].join('\n');
+    assert.deepEqual(extractAuthoredReplyText(unquotedAfterOrigMsg).authoredLines, ['Yes, send the contract.']);
+  });
 });
 
 describe('Wave 17B P0-4C: M365 Graph bodyPreview-only completeness rule', () => {

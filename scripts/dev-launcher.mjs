@@ -79,42 +79,91 @@ function unescapeDoubleQuoted(raw) {
   return out;
 }
 
-function parseDotEnv(content) {
+function skipToNextLine(text, start) {
+  let i = start;
+  while (i < text.length && text[i] !== '\n') {
+    i += 1;
+  }
+  return i < text.length ? i + 1 : i;
+}
+
+export function parseDotEnv(content) {
   const out = {};
   const normalized = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
-  for (const rawLine of normalized.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const withoutExport =
-      trimmed.startsWith('export ') || trimmed.startsWith('export\t')
-        ? trimmed.slice(6).trimStart()
-        : trimmed;
-    const eq = withoutExport.indexOf('=');
-    if (eq <= 0) continue;
-    const key = withoutExport.slice(0, eq).trim();
-    if (!VALID_ENV_KEY_RE.test(key)) continue;
-    const rawValue = withoutExport.slice(eq + 1).trim();
-    if (!rawValue) {
-      out[key] = '';
+  const len = normalized.length;
+  let i = 0;
+
+  while (i < len) {
+    while (i < len && (normalized[i] === ' ' || normalized[i] === '\t' || normalized[i] === '\r' || normalized[i] === '\n')) {
+      i += 1;
+    }
+    if (i >= len) break;
+    if (normalized[i] === '#') {
+      i = skipToNextLine(normalized, i);
       continue;
     }
-    if (rawValue[0] === '"' || rawValue[0] === "'") {
-      const quote = rawValue[0];
-      let i = 1;
-      while (i < rawValue.length) {
-        if (quote === '"' && rawValue[i] === '\\' && i + 1 < rawValue.length) {
-          i += 2;
-          continue;
-        }
-        if (rawValue[i] === quote) break;
+    if (
+      normalized.startsWith('export', i) &&
+      i + 6 < len &&
+      (normalized[i + 6] === ' ' || normalized[i + 6] === '\t')
+    ) {
+      i += 6;
+      while (i < len && (normalized[i] === ' ' || normalized[i] === '\t')) {
         i += 1;
       }
-      const inner = rawValue.slice(1, i);
-      out[key] = quote === '"' ? unescapeDoubleQuoted(inner) : inner;
+    }
+
+    let eq = -1;
+    let lineEnd = i;
+    while (lineEnd < len && normalized[lineEnd] !== '\n' && normalized[lineEnd] !== '\r') {
+      if (eq === -1 && normalized[lineEnd] === '=') {
+        eq = lineEnd;
+      }
+      lineEnd += 1;
+    }
+    if (eq <= i) {
+      i = skipToNextLine(normalized, lineEnd);
       continue;
     }
+
+    const key = normalized.slice(i, eq).trim();
+    if (!VALID_ENV_KEY_RE.test(key)) {
+      i = skipToNextLine(normalized, lineEnd);
+      continue;
+    }
+
+    let valStart = eq + 1;
+    while (valStart < lineEnd && (normalized[valStart] === ' ' || normalized[valStart] === '\t')) {
+      valStart += 1;
+    }
+    if (valStart >= lineEnd) {
+      out[key] = '';
+      i = skipToNextLine(normalized, lineEnd);
+      continue;
+    }
+
+    const quote = normalized[valStart];
+    if (quote === '"' || quote === "'") {
+      let j = valStart + 1;
+      while (j < len) {
+        const ch = normalized[j];
+        if (quote === '"' && ch === '\\' && j + 1 < len && normalized[j + 1] !== '\n' && normalized[j + 1] !== '\r') {
+          j += 2;
+          continue;
+        }
+        if (ch === quote) break;
+        j += 1;
+      }
+      const inner = normalized.slice(valStart + 1, j).replace(/\r\n/g, '\n');
+      out[key] = quote === '"' ? unescapeDoubleQuoted(inner) : inner;
+      i = skipToNextLine(normalized, j < len ? j + 1 : j);
+      continue;
+    }
+
+    const rawValue = normalized.slice(valStart, lineEnd).trim();
     const commentMatch = /\s+#/.exec(rawValue);
     out[key] = (commentMatch ? rawValue.slice(0, commentMatch.index) : rawValue).trim();
+    i = skipToNextLine(normalized, lineEnd);
   }
   return out;
 }

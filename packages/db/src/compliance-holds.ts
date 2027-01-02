@@ -5,6 +5,7 @@ import { CrmDomainError, type ActorContext } from './repository.js';
 import {
   extractPersonEmailIdentities,
   recordEmailSuppressionsTx,
+  resolvePeopleByEmailIdentitiesTx,
 } from './suppressions.js';
 import { withdrawConsent } from './withdraw-consent.js';
 
@@ -436,6 +437,17 @@ export async function resolveComplianceReviewProposal(
       for (const rawId of payload.ambiguous_person_ids) {
         if (typeof rawId === 'string' && UUID_RE.test(rawId.trim())) {
           targetPersonIds.add(rawId.trim());
+        }
+      }
+    }
+    if (fromEmail) {
+      const resolvedMap = await resolvePeopleByEmailIdentitiesTx(client, ctx.orgId, [fromEmail]);
+      const match = resolvedMap.get(fromEmail);
+      if (match) {
+        for (const pid of match.personIds) {
+          if (UUID_RE.test(pid)) {
+            targetPersonIds.add(pid);
+          }
         }
       }
     }

@@ -748,6 +748,7 @@ export async function processInboundReplyIntent(
           body_available: false,
           body_omitted_by_privacy_tier: omittedByPrivacy,
           paused_cadence_ids: opts.mailboxEvent.pausedCadenceIds ?? [],
+          ...(ambiguousPersonIds.length > 0 ? { ambiguous_person_ids: ambiguousPersonIds } : {}),
         },
       });
     }
@@ -943,7 +944,15 @@ export async function processInboundReplyIntent(
   let proposal: Record<string, unknown> | null = null;
   let createdTaskId: string | null = null;
 
-  if (targetObjectSlug && targetRecordId) {
+  const proposalPersonId =
+    resolvedPersonId ??
+    (classification.requiresComplianceReview && ambiguousPersonIds.length > 0
+      ? ambiguousPersonIds[0]!
+      : null);
+  const proposalObjectSlug = targetObjectSlug ?? (proposalPersonId ? 'person' : null);
+  const proposalRecordId = targetRecordId ?? proposalPersonId;
+
+  if (proposalObjectSlug && proposalRecordId) {
     const proposalIntent = classification.requiresComplianceReview ? 'opt_out_review' : classification.intent;
     if (classification.requiresComplianceReview && opts.mailboxEvent?.complianceReviewProposalId) {
       proposal = {
@@ -959,10 +968,10 @@ export async function processInboundReplyIntent(
         confidenceBps: classification.confidenceBps,
         risk: classification.risk,
         status: 'pending',
-        objectSlug: targetObjectSlug,
-        recordId: targetRecordId,
+        objectSlug: proposalObjectSlug,
+        recordId: proposalRecordId,
         dealId: resolvedDealId,
-        personId: resolvedPersonId,
+        personId: proposalPersonId,
         headline: classification.headline,
         rationale: classification.rationale,
         draftReplySubject: classification.draftReplySubject,
@@ -975,33 +984,38 @@ export async function processInboundReplyIntent(
           ai_provider: aiMeta.provider,
           ai_model: aiMeta.model,
           ...(classification.requiresComplianceReview ? { requires_compliance_review: true } : {}),
+          ...(classification.requiresComplianceReview && ambiguousPersonIds.length > 0
+            ? { ambiguous_person_ids: ambiguousPersonIds }
+            : {}),
           extracted_signals: classification.extractedSignals,
         },
       });
     }
 
-    await deps.repo.createActivity(agentCtx, {
-      object_slug: targetObjectSlug,
-      record_id: targetRecordId,
-      kind: 'note',
-      summary: `[Reply Agent · ${classification.intent}] ${classification.headline}`,
-      body_text: `${classification.rationale}\n\nInbound message (${input.fromEmail}): ${input.bodyText.slice(0, 600)}`,
-    });
-
-    if (
-      classification.intent === 'ready_to_sign' ||
-      classification.intent === 'pricing_objection' ||
-      classification.intent === 'procurement_handoff'
-    ) {
-      const task = await deps.repo.createTask(agentCtx, {
+    if (targetObjectSlug && targetRecordId) {
+      await deps.repo.createActivity(agentCtx, {
         object_slug: targetObjectSlug,
         record_id: targetRecordId,
-        title: `[Reply Agent] ${classification.headline}`,
-        priority: classification.urgency === 'urgent' ? 'urgent' : 'high',
-        assignee_id: deal?.owner_id ? String(deal.owner_id) : ctx.actorId,
-        due_at: new Date(Date.now() + 8 * 3_600_000).toISOString(),
+        kind: 'note',
+        summary: `[Reply Agent · ${classification.intent}] ${classification.headline}`,
+        body_text: `${classification.rationale}\n\nInbound message (${input.fromEmail}): ${input.bodyText.slice(0, 600)}`,
       });
-      createdTaskId = String(task.id);
+
+      if (
+        classification.intent === 'ready_to_sign' ||
+        classification.intent === 'pricing_objection' ||
+        classification.intent === 'procurement_handoff'
+      ) {
+        const task = await deps.repo.createTask(agentCtx, {
+          object_slug: targetObjectSlug,
+          record_id: targetRecordId,
+          title: `[Reply Agent] ${classification.headline}`,
+          priority: classification.urgency === 'urgent' ? 'urgent' : 'high',
+          assignee_id: deal?.owner_id ? String(deal.owner_id) : ctx.actorId,
+          due_at: new Date(Date.now() + 8 * 3_600_000).toISOString(),
+        });
+        createdTaskId = String(task.id);
+      }
     }
   }
 
