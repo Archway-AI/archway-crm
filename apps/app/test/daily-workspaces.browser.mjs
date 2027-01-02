@@ -697,7 +697,7 @@ export async function checkReview(browser, origin, name) {
       await page.goto(origin + '/pipeline');
       await button('New deal').click();
       await button('More record types').click();
-      await button('Subscription').waitFor();
+      await button('Workspace Deployment').waitFor();
       await page.keyboard.press('Escape');
       await page.getByLabel('Open after saving').check();
       const currency = page.getByRole('combobox', {name:'Currency', exact:true});
