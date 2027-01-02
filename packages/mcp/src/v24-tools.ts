@@ -25,10 +25,8 @@ import {
   type TerritoryRuleUpsert,
 } from '@archwayai/crm-contracts';
 import { CrmDomainError, type ActorContext } from '@archwayai/crm-db';
-// Type-only, so index.ts can import this module without a runtime cycle.
-import type { McpToolDefinition } from './index.js';
 import { computeCanonicalInputDigest, type ActionLedgerPort } from './ledger.js';
-import { zodToJsonSchema, zodToMcpInputSchema } from './schema.js';
+import { zodToJsonSchema, zodToMcpInputSchema, type McpToolDefinition } from './schema.js';
 
 const SOURCE_KINDS = { type: 'array', items: { type: 'string', enum: semanticSourceKindSchema.options } };
 const WARRANT_TOKEN = {

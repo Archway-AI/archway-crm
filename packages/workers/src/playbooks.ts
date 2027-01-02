@@ -68,6 +68,34 @@ export async function evaluateAndRunPlaybooks(
   const matching = CRM_BUILTIN_PLAYBOOKS.filter((pb) => pb.event_names.includes(event.event_name));
   if (matching.length === 0) return [];
 
+  const uniqueSlugs = [...new Set(matching.map((pb) => pb.slug))];
+  const claimedBySlug = await withOrgTx(deps.pool, event.org_id, async (client) => {
+    const ins = await client.query<{ id: string; playbook_slug: string }>(
+      `INSERT INTO public.crm_playbook_runs
+        (org_id, playbook_slug, trigger_event_id, trigger_event_name, status)
+       SELECT $1, u.slug, $2, $3, 'running'
+       FROM unnest($4::text[]) AS u(slug)
+       ON CONFLICT (org_id, playbook_slug, trigger_event_id) DO UPDATE
+         SET status = 'running',
+             error_message = NULL,
+             started_at = now(),
+             finished_at = NULL
+       WHERE public.crm_playbook_runs.status = 'failed'
+          OR (public.crm_playbook_runs.status = 'running' AND public.crm_playbook_runs.started_at < now() - interval '5 minutes')
+       RETURNING id, playbook_slug`,
+      [event.org_id, event.event_id, event.event_name, uniqueSlugs],
+    );
+    return new Map(ins.rows.map((r) => [r.playbook_slug, r.id]));
+  });
+
+  if (claimedBySlug.size === 0) {
+    return matching.map((pb) => ({
+      playbook_slug: pb.slug,
+      status: 'skipped',
+      actions_executed: ['already_executed'],
+    }));
+  }
+
   const actor: ActorContext = {
     orgId: event.org_id,
     actorId: 'crm-playbook-engine',
@@ -76,146 +104,170 @@ export async function evaluateAndRunPlaybooks(
     role: 'admin',
   };
   const workspace = new CrmWorkspaceRepository(deps.pool);
-  const outcomes: PlaybookExecutionOutcome[] = [];
+  const resultsBySlug = new Map<
+    string,
+    { runId: string; status: 'completed' | 'skipped' | 'failed'; actions: string[]; errorMessage: string | null }
+  >();
 
-  for (const pb of matching) {
-    const runId = await withOrgTx(deps.pool, event.org_id, async (client) => {
-      const ins = await client.query<{ id: string }>(
-        `INSERT INTO public.crm_playbook_runs
-          (org_id, playbook_slug, trigger_event_id, trigger_event_name, status)
-         VALUES ($1, $2, $3, $4, 'running')
-         ON CONFLICT (org_id, playbook_slug, trigger_event_id) DO UPDATE
-           SET status = 'running',
-               error_message = NULL,
-               started_at = now(),
-               finished_at = NULL
-         WHERE public.crm_playbook_runs.status = 'failed'
-            OR (public.crm_playbook_runs.status = 'running' AND public.crm_playbook_runs.started_at < now() - interval '5 minutes')
-         RETURNING id`,
-        [event.org_id, pb.slug, event.event_id, event.event_name],
-      );
-      return ins.rows[0]?.id ?? null;
-    });
-
-    if (!runId) {
-      outcomes.push({ playbook_slug: pb.slug, status: 'skipped', actions_executed: ['already_executed'] });
-      continue;
-    }
-
+  const runClaimed = async (
+    slug: string,
+    fn: (actions: string[]) => Promise<'completed' | 'skipped'>,
+  ): Promise<void> => {
+    const runId = claimedBySlug.get(slug);
+    if (!runId) return;
     const actions: string[] = [];
     let status: 'completed' | 'skipped' | 'failed' = 'completed';
     let errorMessage: string | null = null;
-
     try {
-      if (pb.slug === 'helpdesk_vip_escalation') {
-        const companyId = typeof event.properties.company_id === 'string' ? event.properties.company_id : null;
-        const ticketId = String(event.properties.ticket_id ?? event.event_id);
-        if (companyId) {
-          const paused = await withOrgTx(deps.pool, event.org_id, async (client) => {
-            const res = await client.query<{ id: string }>(
-              `UPDATE public.crm_cadence_runs r
-               SET status = 'paused', stopped_reason = $2, updated_at = now()
-               FROM public.crm_people p
-               WHERE p.id = r.person_id AND p.company_id = $1 AND r.status = 'active'
-               RETURNING r.id`,
-              [companyId, `Paused by Helpdesk VIP escalation (${ticketId})`],
-            );
-            return res.rowCount ?? 0;
-          });
-          if (paused > 0) actions.push(`paused_${paused}_active_cadences`);
-
-          await deps.repo.createTask(actor, {
-            object_slug: 'company',
-            record_id: companyId,
-            title: `[Playbook] Coordinate VIP Helpdesk escalation ${ticketId} before next sales touch`,
-            priority: 'urgent',
-          });
-          actions.push('created_urgent_task');
-
-          await workspace.createAccountMemory(actor, {
-            object_slug: 'company',
-            record_id: companyId,
-            category: 'objection',
-            summary: `Active VIP Helpdesk escalation (${ticketId}) triggered sales outreach pause.`,
-            details: event.properties,
-            confidence_bps: 9500,
-          });
-          actions.push('recorded_escalation_memory');
-        } else {
-          status = 'skipped';
-          actions.push('no_company_id_in_event');
-        }
-      } else if (pb.slug === 'deal_won_provision') {
-        const dealId = typeof event.properties.deal_id === 'string' ? event.properties.deal_id : null;
-        if (dealId) {
-          const amountCents = Number(event.properties.amount_cents ?? 0);
-          const currency = String(event.properties.currency ?? 'USD');
-          await deps.repo.createTask(actor, {
-            object_slug: 'deal',
-            record_id: dealId,
-            title: `[Playbook] Kick off Archway Commerce / Subscriptions onboarding (${formatCanonicalMoney(amountCents, currency, { symbol: false, includeCode: true, trimTrailingZeroDecimals: true })})`,
-            priority: 'high',
-          });
-          actions.push('created_onboarding_task');
-
-          await workspace.createAccountMemory(actor, {
-            object_slug: 'deal',
-            record_id: dealId,
-            category: 'commitment',
-            summary: `Buyer commitment confirmed via ${event.event_name} (${formatCanonicalMoney(amountCents, currency, { symbol: false, includeCode: true })}).`,
-            details: event.properties,
-            confidence_bps: 10000,
-          });
-          actions.push('recorded_commitment_memory');
-        } else {
-          status = 'skipped';
-          actions.push('no_deal_id_in_event');
-        }
-      } else if (pb.slug === 'rotting_high_value_deal') {
-        const dealId = typeof event.properties.deal_id === 'string' ? event.properties.deal_id : null;
-        const amountCents = Number(event.properties.amount_cents ?? 0);
-        const currency = String(event.properties.currency ?? 'USD');
-        if (dealId && amountCents >= 2_500_000) {
-          await workspace.createAccountMemory(actor, {
-            object_slug: 'deal',
-            record_id: dealId,
-            category: 'objection',
-            summary: `High-value deal (${formatCanonicalMoney(amountCents, currency, { trimTrailingZeroDecimals: true })}) breached stage rotting SLA (${String(event.properties.days_in_stage ?? '?')}d in ${String(event.properties.stage_slug ?? 'stage')}).`,
-            details: event.properties,
-            confidence_bps: 9000,
-          });
-          actions.push('recorded_rotting_risk_memory');
-        } else {
-          status = 'skipped';
-          actions.push('below_high_value_threshold');
-        }
-      }
+      status = await fn(actions);
     } catch (err) {
       status = 'failed';
       errorMessage = err instanceof Error ? err.message : String(err);
     }
+    resultsBySlug.set(slug, { runId, status, actions, errorMessage });
+  };
 
-    await withOrgTx(deps.pool, event.org_id, async (client) => {
-      await client.query(
-        `UPDATE public.crm_playbook_runs
-         SET status = $2,
-             actions_executed_json = $3::jsonb,
-             error_message = $4,
-             finished_at = now()
-         WHERE id = $1`,
-        [runId, status, JSON.stringify(actions), errorMessage],
-      );
+  let outerErr: unknown = null;
+  try {
+    await runClaimed('helpdesk_vip_escalation', async (actions) => {
+      const companyId = typeof event.properties.company_id === 'string' ? event.properties.company_id : null;
+      const ticketId = String(event.properties.ticket_id ?? event.event_id);
+      if (!companyId) {
+        actions.push('no_company_id_in_event');
+        return 'skipped';
+      }
+      const paused = await withOrgTx(deps.pool, event.org_id, async (client) => {
+        const res = await client.query<{ id: string }>(
+          `UPDATE public.crm_cadence_runs r
+           SET status = 'paused', stopped_reason = $2, updated_at = now()
+           FROM public.crm_people p
+           WHERE p.id = r.person_id AND p.company_id = $1 AND r.status = 'active'
+           RETURNING r.id`,
+          [companyId, `Paused by Helpdesk VIP escalation (${ticketId})`],
+        );
+        return res.rowCount ?? 0;
+      });
+      if (paused > 0) actions.push(`paused_${paused}_active_cadences`);
+
+      await deps.repo.createTask(actor, {
+        object_slug: 'company',
+        record_id: companyId,
+        title: `[Playbook] Coordinate VIP Helpdesk escalation ${ticketId} before next sales touch`,
+        priority: 'urgent',
+      });
+      actions.push('created_urgent_task');
+
+      await workspace.createAccountMemory(actor, {
+        object_slug: 'company',
+        record_id: companyId,
+        category: 'objection',
+        summary: `Active VIP Helpdesk escalation (${ticketId}) triggered sales outreach pause.`,
+        details: event.properties,
+        confidence_bps: 9500,
+      });
+      actions.push('recorded_escalation_memory');
+      return 'completed';
     });
 
-    outcomes.push({
-      playbook_slug: pb.slug,
-      status,
-      actions_executed: actions,
-      ...(errorMessage ? { error_message: errorMessage } : {}),
+    await runClaimed('deal_won_provision', async (actions) => {
+      const dealId = typeof event.properties.deal_id === 'string' ? event.properties.deal_id : null;
+      if (!dealId) {
+        actions.push('no_deal_id_in_event');
+        return 'skipped';
+      }
+      const amountCents = Number(event.properties.amount_cents ?? 0);
+      const currency = String(event.properties.currency ?? 'USD');
+      await deps.repo.createTask(actor, {
+        object_slug: 'deal',
+        record_id: dealId,
+        title: `[Playbook] Kick off Archway Commerce / Subscriptions onboarding (${formatCanonicalMoney(amountCents, currency, { symbol: false, includeCode: true, trimTrailingZeroDecimals: true })})`,
+        priority: 'high',
+      });
+      actions.push('created_onboarding_task');
+
+      await workspace.createAccountMemory(actor, {
+        object_slug: 'deal',
+        record_id: dealId,
+        category: 'commitment',
+        summary: `Buyer commitment confirmed via ${event.event_name} (${formatCanonicalMoney(amountCents, currency, { symbol: false, includeCode: true })}).`,
+        details: event.properties,
+        confidence_bps: 10000,
+      });
+      actions.push('recorded_commitment_memory');
+      return 'completed';
     });
+
+    await runClaimed('rotting_high_value_deal', async (actions) => {
+      const dealId = typeof event.properties.deal_id === 'string' ? event.properties.deal_id : null;
+      const amountCents = Number(event.properties.amount_cents ?? 0);
+      const currency = String(event.properties.currency ?? 'USD');
+      if (!dealId || amountCents < 2_500_000) {
+        actions.push('below_high_value_threshold');
+        return 'skipped';
+      }
+      await workspace.createAccountMemory(actor, {
+        object_slug: 'deal',
+        record_id: dealId,
+        category: 'objection',
+        summary: `High-value deal (${formatCanonicalMoney(amountCents, currency, { trimTrailingZeroDecimals: true })}) breached stage rotting SLA (${String(event.properties.days_in_stage ?? '?')}d in ${String(event.properties.stage_slug ?? 'stage')}).`,
+        details: event.properties,
+        confidence_bps: 9000,
+      });
+      actions.push('recorded_rotting_risk_memory');
+      return 'completed';
+    });
+
+    for (const [slug, runId] of claimedBySlug) {
+      if (!resultsBySlug.has(slug)) {
+        resultsBySlug.set(slug, { runId, status: 'completed', actions: [], errorMessage: null });
+      }
+    }
+  } catch (err) {
+    outerErr = err;
+    throw err;
+  } finally {
+    const toFinalize = [...claimedBySlug.entries()].map(([slug, runId]) => {
+      const r = resultsBySlug.get(slug);
+      return r ?? { runId, status: 'failed' as const, actions: [], errorMessage: 'Aborted before playbook completion' };
+    });
+    if (toFinalize.length > 0) {
+      try {
+        await withOrgTx(deps.pool, event.org_id, async (client) => {
+          await client.query(
+            `UPDATE public.crm_playbook_runs r
+             SET status = u.status,
+                 actions_executed_json = u.actions_json,
+                 error_message = u.error_message,
+                 finished_at = now()
+             FROM unnest($1::uuid[], $2::text[], $3::jsonb[], $4::text[])
+               AS u(id, status, actions_json, error_message)
+             WHERE r.id = u.id`,
+            [
+              toFinalize.map((u) => u.runId),
+              toFinalize.map((u) => u.status),
+              toFinalize.map((u) => JSON.stringify(u.actions)),
+              toFinalize.map((u) => u.errorMessage),
+            ],
+          );
+        });
+      } catch (flushErr) {
+        if (!outerErr) throw flushErr;
+      }
+    }
   }
 
-  return outcomes;
+  return matching.map((pb) => {
+    const res = resultsBySlug.get(pb.slug);
+    if (!res) {
+      return { playbook_slug: pb.slug, status: 'skipped', actions_executed: ['already_executed'] };
+    }
+    return {
+      playbook_slug: pb.slug,
+      status: res.status,
+      actions_executed: res.actions,
+      ...(res.errorMessage ? { error_message: res.errorMessage } : {}),
+    };
+  });
 }
 
 export async function listPlaybookRuns(

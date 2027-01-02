@@ -1,10 +1,8 @@
 {
   "schemaVersion": 1,
   "description": "Monotonic ratchet baseline for local re-implementations of canonical @archwayai/crm-contracts normalizers (normalizeEmail, normalizeDomain, slugify) and @archwayai/crm-contracts/server sha256Hex. Never increase counts; shrink counts as remaining callers migrate.",
-  "maxTotalHits": 4,
+  "maxTotalHits": 2,
   "files": {
-    "apps/app/src/components/CaptureRulesStudioPanel.tsx": 1,
-    "apps/extension/src/extractors.js": 2,
-    "packages/workers/src/public-transcript-ingress.ts": 1
+    "apps/extension/src/extractors.js": 2
   }
 }
