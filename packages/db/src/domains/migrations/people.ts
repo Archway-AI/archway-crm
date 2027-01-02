@@ -1,0 +1,1276 @@
+import {
+  normalizeDomain,
+  normalizeEmail,
+  type MigrationConsentState,
+} from '@archwayai/crm-contracts';
+import {
+  extractPersonEmailIdentities,
+  findSuppressedEmailsTx,
+  recordEmailSuppressionsTx,
+  suppressAllPersonEmailsTx,
+  syncContactEmailIdentitiesTx,
+  type ContactEmailIdentitySyncEntry,
+} from '../../suppressions.js';
+import {
+  asStringList,
+  assertNetNewQuota,
+  collectExternalIds,
+  hasAnyExternalId,
+  mergeObj,
+  mergeUniqueIds,
+  queueSecondaryLink,
+  withExternalRefsInCustomFields,
+} from './helpers.js';
+import type {
+  ExistingPersonRow,
+  MigrationTxContext,
+  PreparedPerson,
+} from './types.js';
+
+function mergeConsentInBatch(
+  a: MigrationConsentState | null,
+  b: MigrationConsentState | null,
+): MigrationConsentState | null {
+  if (a === 'withdrawn' || b === 'withdrawn') return 'withdrawn';
+  return b ?? a;
+}
+
+function mergePerson(prev: PreparedPerson, next: PreparedPerson): PreparedPerson {
+  const mergedPrimary = next.primary_email_norm ?? prev.primary_email_norm;
+  const mergedIdentities = extractPersonEmailIdentities({
+    primary_email_norm: mergedPrimary,
+    emails_json: [...prev.emails_json, ...next.emails_json],
+    custom_fields: prev.custom_fields,
+    extraEmails: [
+      ...(prev.primary_email_norm ? [prev.primary_email_norm] : []),
+      ...(next.primary_email_norm ? [next.primary_email_norm] : []),
+      ...extractPersonEmailIdentities({ custom_fields: next.custom_fields }).allEmails,
+    ],
+  });
+  const mergedCustomFields: Record<string, unknown> = {
+    ...mergeObj(prev.custom_fields, next.custom_fields),
+    ...(prev.custom_fields.external_refs || next.custom_fields.external_refs
+      ? { external_refs: mergeObj(prev.custom_fields.external_refs, next.custom_fields.external_refs) }
+      : {}),
+  };
+  if (mergedIdentities.secondaryEmails.length > 0) {
+    mergedCustomFields.secondary_emails = mergedIdentities.secondaryEmails;
+  }
+  return {
+    first_name: next.first_name ?? prev.first_name,
+    last_name: next.last_name ?? prev.last_name,
+    primary_email_norm: mergedPrimary,
+    emails_json: mergedIdentities.allEmails,
+    phones_json: mergeUniqueIds(prev.phones_json, next.phones_json),
+    title: next.title ?? prev.title,
+    explicitCompanyId: next.explicitCompanyId ?? prev.explicitCompanyId,
+    fallbackCompanyId: next.fallbackCompanyId ?? prev.fallbackCompanyId,
+    secondaryCompanyIds: mergeUniqueIds(prev.secondaryCompanyIds, next.secondaryCompanyIds),
+    owner_id: next.owner_id ?? prev.owner_id,
+    ext_id: next.ext_id ?? prev.ext_id,
+    consent_state: mergeConsentInBatch(prev.consent_state, next.consent_state),
+    custom_fields: mergedCustomFields,
+  };
+}
+
+export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
+  peopleCreated: number;
+  peopleUpdated: number;
+  suppressedContacts: number;
+  suppressedEmails: string[];
+}> {
+  const {
+    client,
+    ctx,
+    migCtx,
+    input,
+    dryRun,
+    confirmAmbiguous,
+    importBatchId,
+    extRefKey,
+    bundle,
+    warnings,
+    conflicts,
+    companyIdByDomain,
+    companyIdByName,
+    companyIdByExtId,
+    dryCompanyKeyByExtId,
+    personIdByEmail,
+    personIdByExtId,
+    dryPersonKeyByEmail,
+    dryPersonKeyByExtId,
+    auditObjSlugs,
+    auditRecIds,
+    auditActions,
+    auditChanges,
+  } = txCtx;
+
+  // Consent-first pre-scan BEFORE duplicate/conflict resolution: collect all withdrawal
+  // evidence across ALL incoming rows so duplicate/identity conflicts never drop opt-outs.
+  const batchWithdrawnEmails = new Set<string>();
+  const batchWithdrawnExtIds = new Set<string>();
+  const batchNonWithdrawnEmails = new Set<string>();
+  const batchExtIdsByEmail = new Map<string, Set<string>>();
+  for (const p of bundle.people) {
+    const preIdentities = extractPersonEmailIdentities({
+      primary_email_norm: p.primary_email_norm,
+      emails_json: p.emails_json,
+      custom_fields: p.custom_fields,
+    });
+    const preRefs = mergeObj(p.external_refs, undefined);
+    const preExtId =
+      typeof preRefs[extRefKey] === 'string' && preRefs[extRefKey].trim()
+        ? preRefs[extRefKey].trim()
+        : null;
+    for (const em of preIdentities.allEmails) {
+      if (preExtId) {
+        const set = batchExtIdsByEmail.get(em) ?? new Set<string>();
+        set.add(preExtId);
+        batchExtIdsByEmail.set(em, set);
+      }
+      if (p.consent_state === 'withdrawn') {
+        batchWithdrawnEmails.add(em);
+      } else if (p.consent_state === 'granted' || p.consent_not_opted_out === true) {
+        batchNonWithdrawnEmails.add(em);
+      }
+    }
+    if (p.consent_state === 'withdrawn' && preExtId) {
+      batchWithdrawnExtIds.add(preExtId);
+    }
+  }
+
+  const batchConflictWithdrawnEmails = new Set<string>();
+  for (const email of [...batchWithdrawnEmails].sort()) {
+    if (batchNonWithdrawnEmails.has(email)) {
+      batchConflictWithdrawnEmails.add(email);
+      const extIds = [...(batchExtIdsByEmail.get(email) ?? [])].sort();
+      const msg = `${input.source}: consent conflict for "${email}" — withdrawal wins fail-closed over conflicting non-withdrawn row (CONSENT_WITHDRAWN_CONFLICT)`;
+      conflicts.push({
+        object: 'person',
+        reason: 'consent_conflict',
+        code: 'CONSENT_WITHDRAWN_CONFLICT',
+        incoming_email: email,
+        message: msg,
+        proposed_resolution: `Honor opt-out withdrawal for "${email}" and remove contradictory non-withdrawn rows before re-importing.`,
+        matched_ids: [],
+        existing_external_ids: extIds,
+        action: 'skipped',
+      });
+      warnings.push(msg);
+    }
+  }
+
+  const dedupedPeople = new Map<string, PreparedPerson>();
+  for (const p of bundle.people) {
+    const identities = extractPersonEmailIdentities({
+      primary_email_norm: p.primary_email_norm,
+      emails_json: p.emails_json,
+      custom_fields: p.custom_fields,
+    });
+    const email = identities.primaryEmail;
+    const refs = mergeObj(p.external_refs, undefined);
+    const extId = typeof refs[extRefKey] === 'string' && refs[extRefKey].trim() ? refs[extRefKey].trim() : null;
+    if (!email && !extId) continue;
+
+    const assocCompanyIds = asStringList(p.associated_company_ids);
+    const resolvedAssocCompanyIds: string[] = [];
+    const unresolvedAssocCompanyIds: string[] = [];
+    for (const cid of assocCompanyIds) {
+      const foundId = companyIdByExtId.get(cid);
+      if (foundId) {
+        if (!resolvedAssocCompanyIds.includes(foundId)) resolvedAssocCompanyIds.push(foundId);
+      } else if (!dryCompanyKeyByExtId.has(cid)) {
+        unresolvedAssocCompanyIds.push(cid);
+      }
+    }
+    const assocCompanyId = resolvedAssocCompanyIds[0];
+    const secondaryCompanyIds = resolvedAssocCompanyIds.slice(1);
+    if (unresolvedAssocCompanyIds.length > 0) {
+      warnings.push(
+        `${input.source}: unresolved associated company ID(s) "${unresolvedAssocCompanyIds.join(', ')}" for contact "${email ?? extId}" (additional_associations_unlinked=${unresolvedAssocCompanyIds.length})`,
+      );
+    }
+
+    const emailDom = email ? normalizeDomain(email.split('@')[1]) : null;
+    const compDom = normalizeDomain(p.company_domain);
+    const explicitCompanyId =
+      assocCompanyId ??
+      (compDom ? companyIdByDomain.get(compDom) : undefined) ??
+      (typeof p.company_name === 'string' ? companyIdByName.get(p.company_name.trim().toLowerCase()) : undefined) ??
+      null;
+    const fallbackCompanyId = emailDom ? (companyIdByDomain.get(emailDom) ?? null) : null;
+    const customFields = withExternalRefsInCustomFields(p.custom_fields, p.external_refs);
+    if (identities.secondaryEmails.length > 0) {
+      customFields.secondary_emails = identities.secondaryEmails;
+    }
+    if (typeof p.lifecycle_stage === 'string' && p.lifecycle_stage.trim()) {
+      customFields.lifecycle_stage = p.lifecycle_stage.trim();
+    }
+    if (typeof p.lead_status === 'string' && p.lead_status.trim()) {
+      customFields.lead_status = p.lead_status.trim();
+    }
+    if (typeof p.source_owner_id === 'string' && p.source_owner_id.trim()) {
+      customFields.source_owner_id = p.source_owner_id.trim();
+    }
+    const phonesJson = mergeUniqueIds([], asStringList(p.phones_json));
+    const consentVal: MigrationConsentState | null =
+      p.consent_state === 'withdrawn' || p.consent_state === 'granted' || p.consent_state === 'unknown'
+        ? p.consent_state
+        : null;
+    const item: PreparedPerson = {
+      first_name: typeof p.first_name === 'string' && p.first_name.trim() ? p.first_name.trim() : null,
+      last_name: typeof p.last_name === 'string' && p.last_name.trim() ? p.last_name.trim() : null,
+      primary_email_norm: email ?? null,
+      emails_json: identities.allEmails,
+      phones_json: phonesJson,
+      title: typeof p.title === 'string' && p.title.trim() ? p.title.trim() : null,
+      explicitCompanyId,
+      fallbackCompanyId,
+      secondaryCompanyIds,
+      owner_id: typeof p.owner_id === 'string' && p.owner_id.trim() ? p.owner_id.trim() : null,
+      ext_id: extId,
+      consent_state: consentVal,
+      custom_fields: customFields,
+    };
+    const dedupeKey = extId ? `ext:${extId}` : `email:${email!}`;
+    const prev = dedupedPeople.get(dedupeKey);
+    dedupedPeople.set(dedupeKey, prev ? mergePerson(prev, item) : item);
+  }
+
+  const peopleRows = [...dedupedPeople.values()];
+  let peopleCreated = 0;
+  let peopleUpdated = 0;
+  let suppressedContacts = 0;
+  const suppressedEmailsSet = new Set<string>(batchWithdrawnEmails);
+
+  if (peopleRows.length > 0) {
+    const lookupPersonEmails = [
+      ...new Set(peopleRows.map((p) => p.primary_email_norm).filter((v): v is string => Boolean(v))),
+    ];
+    const lookupPersonExtIds = [
+      ...new Set(peopleRows.map((p) => p.ext_id).filter((v): v is string => Boolean(v))),
+    ];
+
+    const allIncomingPersonEmails = [
+      ...new Set(
+        peopleRows.flatMap((p) =>
+          extractPersonEmailIdentities({
+            primary_email_norm: p.primary_email_norm,
+            emails_json: p.emails_json,
+            custom_fields: p.custom_fields,
+          }).allEmails,
+        ),
+      ),
+    ];
+    const durablySuppressedEmails = await findSuppressedEmailsTx(client, allIncomingPersonEmails);
+    const isPersonEmailDurablySuppressed = (p: PreparedPerson, existingEmail?: string | null): boolean => {
+      const all = extractPersonEmailIdentities({
+        primary_email_norm: p.primary_email_norm,
+        emails_json: p.emails_json,
+        custom_fields: p.custom_fields,
+        extraEmails: existingEmail ? [existingEmail] : [],
+      }).allEmails;
+      return all.some((em) => durablySuppressedEmails.has(em));
+    };
+    const isPersonBatchWithdrawn = (p: PreparedPerson, existingEmail?: string | null): boolean => {
+      if (p.consent_state === 'withdrawn') return true;
+      if (p.ext_id && batchWithdrawnExtIds.has(p.ext_id)) return true;
+      const all = extractPersonEmailIdentities({
+        primary_email_norm: p.primary_email_norm,
+        emails_json: p.emails_json,
+        custom_fields: p.custom_fields,
+        extraEmails: existingEmail ? [existingEmail] : [],
+      }).allEmails;
+      return all.some((em) => batchWithdrawnEmails.has(em));
+    };
+    const recordSkippedWithdrawnPerson = (p: PreparedPerson): void => {
+      if (!isPersonBatchWithdrawn(p)) return;
+      const all = extractPersonEmailIdentities({
+        primary_email_norm: p.primary_email_norm,
+        emails_json: p.emails_json,
+        custom_fields: p.custom_fields,
+      }).allEmails;
+      for (const em of all) {
+        batchWithdrawnEmails.add(em);
+        batchConflictWithdrawnEmails.add(em);
+        suppressedEmailsSet.add(em);
+      }
+    };
+
+    const existingPeopleRes = await client.query<ExistingPersonRow>(
+      `SELECT id, first_name, last_name, primary_email_norm, title, company_id, consent_state,
+              custom_fields->'external_refs'->>$1 AS ext_id,
+              CASE
+                WHEN jsonb_typeof(custom_fields->'external_refs') = 'object'
+                  AND custom_fields->'external_refs' <> '{}'::jsonb
+                THEN custom_fields->'external_refs'
+                ELSE NULL
+              END AS external_refs
+       FROM public.crm_people
+       WHERE archived_at IS NULL
+         AND (
+           (cardinality($2::text[]) > 0 AND primary_email_norm = ANY($2::text[]))
+           OR (cardinality($3::text[]) > 0 AND custom_fields->'external_refs'->>$1 = ANY($3::text[]))
+         )
+       ORDER BY created_at ASC`,
+      [extRefKey, lookupPersonEmails, lookupPersonExtIds],
+    );
+    const existingPersonByEmail = new Map<string, ExistingPersonRow>();
+    const existingPersonByExtId = new Map<string, ExistingPersonRow[]>();
+    for (const r of existingPeopleRes.rows) {
+      if (r.primary_email_norm && !existingPersonByEmail.has(r.primary_email_norm.toLowerCase())) {
+        existingPersonByEmail.set(r.primary_email_norm.toLowerCase(), r);
+      }
+      if (r.ext_id) {
+        const list = existingPersonByExtId.get(r.ext_id) ?? [];
+        list.push(r);
+        existingPersonByExtId.set(r.ext_id, list);
+        if (!personIdByExtId.has(r.ext_id)) personIdByExtId.set(r.ext_id, r.id);
+      }
+    }
+
+    // Detect intra-batch email collisions across distinct external IDs
+    const batchEmailGroups = new Map<string, Array<{ idx: number; item: PreparedPerson }>>();
+    peopleRows.forEach((item, idx) => {
+      if (!item.primary_email_norm) return;
+      const list = batchEmailGroups.get(item.primary_email_norm) ?? [];
+      list.push({ idx, item });
+      batchEmailGroups.set(item.primary_email_norm, list);
+    });
+    const skippedBatchPersonIndices = new Set<number>();
+    for (const [email, group] of batchEmailGroups.entries()) {
+      if (group.length <= 1) continue;
+      const distinctExtIds = [...new Set(group.map((g) => g.item.ext_id).filter((v): v is string => Boolean(v)))];
+      if (distinctExtIds.length > 1) {
+        const existingEmailOwner = existingPersonByEmail.get(email);
+        const ownerEntry = existingEmailOwner?.ext_id
+          ? group.find((g) => g.item.ext_id === existingEmailOwner.ext_id)
+          : undefined;
+        if (!ownerEntry) {
+          for (const g of group) {
+            skippedBatchPersonIndices.add(g.idx);
+            recordSkippedWithdrawnPerson(g.item);
+          }
+          conflicts.push({
+            object: 'person',
+            reason: 'identity_conflict',
+            incoming_email: email,
+            incoming_external_id: distinctExtIds.join(', '),
+            matched_ids: existingEmailOwner ? [existingEmailOwner.id] : [],
+            existing_external_ids: distinctExtIds,
+            action: 'skipped',
+          });
+          warnings.push(
+            `${input.source}: identity conflict — multiple distinct external IDs (${distinctExtIds.join(', ')}) share email "${email}" in the same import batch (skipped)`,
+          );
+        }
+      } else if (distinctExtIds.length === 1 && group.length > 1) {
+        const keyed = group.find((g) => Boolean(g.item.ext_id))!;
+        for (const g of group) {
+          if (g.idx === keyed.idx) continue;
+          if (confirmAmbiguous) {
+            keyed.item = mergePerson(g.item, keyed.item);
+            peopleRows[keyed.idx] = keyed.item;
+            skippedBatchPersonIndices.add(g.idx);
+          } else {
+            skippedBatchPersonIndices.add(g.idx);
+            recordSkippedWithdrawnPerson(g.item);
+            conflicts.push({
+              object: 'person',
+              reason: 'existing_has_external_id',
+              incoming_email: email,
+              matched_ids: [],
+              existing_external_ids: [keyed.item.ext_id!],
+              action: 'skipped',
+            });
+            warnings.push(
+              `${input.source}: unkeyed contact "${email}" shares email with keyed contact "${keyed.item.ext_id}" in the same batch (skipped)`,
+            );
+          }
+        }
+      }
+    }
+
+    const peopleUpdatesById = new Map<
+      string,
+      {
+        existing: ExistingPersonRow;
+        person: PreparedPerson;
+        nextCompanyId: string | null;
+        effectiveConsent: MigrationConsentState;
+        nextConsentParam: MigrationConsentState | null;
+      }
+    >();
+    const peopleToInsert: Array<{
+      person: PreparedPerson;
+      effectiveConsent: MigrationConsentState;
+    }> = [];
+    const claimedEmailTargets = new Map<string, string>();
+
+    const stagePersonUpdate = (existing: ExistingPersonRow, p: PreparedPerson) => {
+      const prevStaged = peopleUpdatesById.get(existing.id);
+      const mergedP = !prevStaged
+        ? p
+        : prevStaged.person.ext_id && !p.ext_id
+          ? mergePerson(p, prevStaged.person)
+          : mergePerson(prevStaged.person, p);
+      let effectiveConsent: MigrationConsentState = existing.consent_state;
+      let nextConsentParam: MigrationConsentState | null = null;
+      const durablySuppressed = isPersonEmailDurablySuppressed(mergedP, existing.primary_email_norm);
+      const batchWithdrawn = isPersonBatchWithdrawn(mergedP, existing.primary_email_norm);
+      if (existing.consent_state === 'withdrawn' || durablySuppressed || batchWithdrawn) {
+        effectiveConsent = 'withdrawn';
+        if (existing.consent_state !== 'withdrawn') {
+          nextConsentParam = 'withdrawn';
+        }
+        if ((existing.consent_state === 'withdrawn' || durablySuppressed) && mergedP.consent_state === 'granted') {
+          warnings.push(
+            `${input.source}: preserved existing 'withdrawn' consent for ${mergedP.primary_email_norm ?? existing.primary_email_norm ?? existing.id} (re-import cannot downgrade withdrawn consent)`,
+          );
+        }
+      } else if (mergedP.consent_state === 'granted') {
+        effectiveConsent = 'granted';
+        nextConsentParam = 'granted';
+      }
+      const nextCompanyId = mergedP.explicitCompanyId ?? (existing.company_id ? null : mergedP.fallbackCompanyId);
+      const effectiveEmail = mergedP.primary_email_norm ?? existing.primary_email_norm;
+      if (effectiveEmail) {
+        claimedEmailTargets.set(effectiveEmail.toLowerCase(), existing.id);
+        personIdByEmail.set(effectiveEmail.toLowerCase(), existing.id);
+      }
+      if (existing.ext_id) personIdByExtId.set(existing.ext_id, existing.id);
+      if (mergedP.ext_id) personIdByExtId.set(mergedP.ext_id, existing.id);
+      peopleUpdatesById.set(existing.id, {
+        existing,
+        person: mergedP,
+        nextCompanyId,
+        effectiveConsent,
+        nextConsentParam,
+      });
+    };
+
+    const personMovedOffEmail = (row: ExistingPersonRow): boolean => {
+      const staged = peopleUpdatesById.get(row.id);
+      if (!staged) return false;
+      const oldEmail = row.primary_email_norm?.toLowerCase() ?? null;
+      const nextEmail = staged.person.primary_email_norm?.toLowerCase() ?? oldEmail;
+      return Boolean(oldEmail && nextEmail && nextEmail !== oldEmail);
+    };
+
+    const findPersonEmailCollision = (target: ExistingPersonRow, incomingEmail: string | null) => {
+      if (!incomingEmail) return null;
+      const emailOwner = existingPersonByEmail.get(incomingEmail);
+      const claimedBy = claimedEmailTargets.get(incomingEmail);
+      if ((emailOwner && emailOwner.id !== target.id) || (claimedBy && claimedBy !== target.id)) {
+        return {
+          emailOwner: emailOwner && emailOwner.id !== target.id ? emailOwner : undefined,
+          claimedBy: claimedBy && claimedBy !== target.id ? claimedBy : undefined,
+        };
+      }
+      return null;
+    };
+
+    // Process existing-keyed rows first, then new-keyed rows, then unkeyed rows so same-batch
+    // email moves via authoritative external ID are visible before resolving freed emails.
+    const orderedPersonIndices: number[] = [];
+    for (let idx = 0; idx < peopleRows.length; idx++) {
+      if (skippedBatchPersonIndices.has(idx)) continue;
+      const item = peopleRows[idx]!;
+      if (item.ext_id && (existingPersonByExtId.get(item.ext_id)?.length ?? 0) > 0) orderedPersonIndices.push(idx);
+    }
+    for (let idx = 0; idx < peopleRows.length; idx++) {
+      if (skippedBatchPersonIndices.has(idx)) continue;
+      const item = peopleRows[idx]!;
+      if (item.ext_id && (existingPersonByExtId.get(item.ext_id)?.length ?? 0) === 0) orderedPersonIndices.push(idx);
+    }
+    for (let idx = 0; idx < peopleRows.length; idx++) {
+      if (skippedBatchPersonIndices.has(idx)) continue;
+      const item = peopleRows[idx]!;
+      if (!item.ext_id) orderedPersonIndices.push(idx);
+    }
+
+    for (const idx of orderedPersonIndices) {
+      const p = peopleRows[idx]!;
+
+      // 1. Authoritative external ID match BEFORE email match
+      if (p.ext_id) {
+        const extMatches = existingPersonByExtId.get(p.ext_id) ?? [];
+        if (extMatches.length === 1) {
+          const existing = extMatches[0]!;
+          const collision = findPersonEmailCollision(existing, p.primary_email_norm);
+          if (collision) {
+            recordSkippedWithdrawnPerson(p);
+            conflicts.push({
+              object: 'person',
+              reason: 'identity_conflict',
+              incoming_email: p.primary_email_norm ?? undefined,
+              incoming_external_id: p.ext_id,
+              matched_ids: [existing.id, ...(collision.emailOwner ? [collision.emailOwner.id] : [])],
+              existing_external_ids: [
+                ...collectExternalIds(extRefKey, existing.external_refs, existing.ext_id),
+                ...(collision.emailOwner
+                  ? collectExternalIds(extRefKey, collision.emailOwner.external_refs, collision.emailOwner.ext_id)
+                  : []),
+              ],
+              action: 'skipped',
+            });
+            warnings.push(
+              `${input.source}: identity conflict — contact external ID "${p.ext_id}" cannot update email to "${p.primary_email_norm}" because another contact already owns that email (skipped)`,
+            );
+            continue;
+          }
+          stagePersonUpdate(existing, p);
+          continue;
+        }
+        if (extMatches.length > 1) {
+          if (!confirmAmbiguous) {
+            recordSkippedWithdrawnPerson(p);
+            conflicts.push({
+              object: 'person',
+              reason: 'multiple_external_id_matches',
+              incoming_email: p.primary_email_norm ?? undefined,
+              incoming_external_id: p.ext_id,
+              matched_ids: extMatches.map((r) => r.id),
+              existing_external_ids: extMatches.map((r) => r.ext_id).filter((v): v is string => Boolean(v)),
+              action: 'skipped',
+            });
+            warnings.push(
+              `${input.source}: contact external ID "${p.ext_id}" matched ${extMatches.length} existing contacts (skipped)`,
+            );
+            continue;
+          }
+          const target = extMatches[0]!;
+          const collision = findPersonEmailCollision(target, p.primary_email_norm);
+          if (collision) {
+            recordSkippedWithdrawnPerson(p);
+            conflicts.push({
+              object: 'person',
+              reason: 'identity_conflict',
+              incoming_email: p.primary_email_norm ?? undefined,
+              incoming_external_id: p.ext_id,
+              matched_ids: [
+                ...new Set([
+                  ...extMatches.map((r) => r.id),
+                  ...(collision.emailOwner ? [collision.emailOwner.id] : []),
+                ]),
+              ],
+              existing_external_ids: [
+                ...new Set([
+                  ...extMatches.flatMap((r) => collectExternalIds(extRefKey, r.external_refs, r.ext_id)),
+                  ...(collision.emailOwner
+                    ? collectExternalIds(extRefKey, collision.emailOwner.external_refs, collision.emailOwner.ext_id)
+                    : []),
+                ]),
+              ],
+              action: 'skipped',
+            });
+            warnings.push(
+              `${input.source}: identity conflict — contact external ID "${p.ext_id}" matched ${extMatches.length} existing contacts and cannot update target contact to email "${p.primary_email_norm}" because another contact already owns or claimed that email (skipped)`,
+            );
+            continue;
+          }
+          conflicts.push({
+            object: 'person',
+            reason: 'multiple_external_id_matches',
+            incoming_email: p.primary_email_norm ?? undefined,
+            incoming_external_id: p.ext_id,
+            matched_ids: extMatches.map((r) => r.id),
+            existing_external_ids: extMatches.map((r) => r.ext_id).filter((v): v is string => Boolean(v)),
+            action: 'updated_confirmed',
+          });
+          warnings.push(
+            `${input.source}: contact external ID "${p.ext_id}" matched ${extMatches.length} existing contacts (updated_confirmed)`,
+          );
+          stagePersonUpdate(target, p);
+          continue;
+        }
+
+        // Incoming ext_id not found in DB yet: check email collision
+        if (p.primary_email_norm) {
+          const rawByEmail = existingPersonByEmail.get(p.primary_email_norm);
+          const byEmail = rawByEmail && !personMovedOffEmail(rawByEmail) ? rawByEmail : undefined;
+          if (byEmail) {
+            if (byEmail.ext_id && byEmail.ext_id !== p.ext_id) {
+              // NEVER silently merge ID 2 into ID 1
+              recordSkippedWithdrawnPerson(p);
+              conflicts.push({
+                object: 'person',
+                reason: 'identity_conflict',
+                incoming_email: p.primary_email_norm,
+                incoming_external_id: p.ext_id,
+                matched_ids: [byEmail.id],
+                existing_external_ids: collectExternalIds(extRefKey, byEmail.external_refs, byEmail.ext_id),
+                action: 'skipped',
+              });
+              warnings.push(
+                `${input.source}: identity conflict — incoming contact external ID "${p.ext_id}" collides with existing contact "${p.primary_email_norm}" (external ID "${byEmail.ext_id}") (skipped)`,
+              );
+              continue;
+            }
+            if (hasAnyExternalId(extRefKey, byEmail.external_refs, byEmail.ext_id)) {
+              const collision = confirmAmbiguous ? findPersonEmailCollision(byEmail, p.primary_email_norm) : null;
+              const action = confirmAmbiguous && !collision ? 'updated_confirmed' : 'skipped';
+              if (action === 'skipped') recordSkippedWithdrawnPerson(p);
+              conflicts.push({
+                object: 'person',
+                reason: 'identity_conflict',
+                incoming_email: p.primary_email_norm,
+                incoming_external_id: p.ext_id,
+                matched_ids: [byEmail.id],
+                existing_external_ids: collectExternalIds(extRefKey, byEmail.external_refs, byEmail.ext_id),
+                action,
+              });
+              warnings.push(
+                `${input.source}: identity conflict — incoming contact external ID "${p.ext_id}" collides with existing externally-keyed contact "${p.primary_email_norm}" (${action})`,
+              );
+              if (action === 'updated_confirmed') stagePersonUpdate(byEmail, p);
+              continue;
+            }
+            const collision = findPersonEmailCollision(byEmail, p.primary_email_norm);
+            if (collision) {
+              recordSkippedWithdrawnPerson(p);
+              conflicts.push({
+                object: 'person',
+                reason: 'identity_conflict',
+                incoming_email: p.primary_email_norm,
+                incoming_external_id: p.ext_id,
+                matched_ids: [byEmail.id],
+                existing_external_ids: [p.ext_id],
+                action: 'skipped',
+              });
+              warnings.push(
+                `${input.source}: identity conflict — email "${p.primary_email_norm}" already claimed in this batch for external ID "${p.ext_id}" (skipped)`,
+              );
+              continue;
+            }
+            stagePersonUpdate(byEmail, p);
+            continue;
+          }
+          if (claimedEmailTargets.has(p.primary_email_norm)) {
+            recordSkippedWithdrawnPerson(p);
+            conflicts.push({
+              object: 'person',
+              reason: 'identity_conflict',
+              incoming_email: p.primary_email_norm,
+              incoming_external_id: p.ext_id,
+              matched_ids: [],
+              existing_external_ids: [p.ext_id],
+              action: 'skipped',
+            });
+            warnings.push(
+              `${input.source}: identity conflict — email "${p.primary_email_norm}" already claimed in this batch for external ID "${p.ext_id}" (skipped)`,
+            );
+            continue;
+          }
+          claimedEmailTargets.set(p.primary_email_norm, `insert:${p.ext_id}`);
+          const durablySuppressed = isPersonEmailDurablySuppressed(p);
+          const batchWithdrawn = isPersonBatchWithdrawn(p);
+          const effectiveConsent: MigrationConsentState =
+            durablySuppressed || batchWithdrawn ? 'withdrawn' : (p.consent_state ?? 'unknown');
+          if (durablySuppressed && p.consent_state === 'granted') {
+            warnings.push(
+              `${input.source}: preserved durable email suppression for ${p.primary_email_norm} (re-import cannot clear suppression)`,
+            );
+          }
+          peopleToInsert.push({ person: p, effectiveConsent });
+          continue;
+        }
+
+        warnings.push(
+          `${input.source}: skipped contact row with external ID "${p.ext_id}" (no existing match and no email)`,
+        );
+        continue;
+      }
+
+      // 2. Unkeyed contact (no ext_id): match by primary_email_norm
+      if (!p.primary_email_norm) continue;
+      const rawExisting = existingPersonByEmail.get(p.primary_email_norm);
+      const existing = rawExisting && !personMovedOffEmail(rawExisting) ? rawExisting : undefined;
+      if (existing) {
+        const stagedByKey = peopleUpdatesById.get(existing.id);
+        if (stagedByKey?.person.ext_id) {
+          const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
+          if (action === 'skipped') recordSkippedWithdrawnPerson(p);
+          conflicts.push({
+            object: 'person',
+            reason: 'existing_has_external_id',
+            incoming_email: p.primary_email_norm,
+            matched_ids: [existing.id],
+            existing_external_ids: collectExternalIds(extRefKey, existing.external_refs, stagedByKey.person.ext_id),
+            action,
+          });
+          warnings.push(
+            `${input.source}: unkeyed contact "${p.primary_email_norm}" matched externally-keyed contact "${stagedByKey.person.ext_id}" updated in the same batch (${action})`,
+          );
+          if (confirmAmbiguous) stagePersonUpdate(existing, p);
+          continue;
+        }
+        stagePersonUpdate(existing, p);
+      } else {
+        if (claimedEmailTargets.has(p.primary_email_norm)) {
+          recordSkippedWithdrawnPerson(p);
+          conflicts.push({
+            object: 'person',
+            reason: 'identity_conflict',
+            incoming_email: p.primary_email_norm,
+            matched_ids: [],
+            existing_external_ids: [],
+            action: 'skipped',
+          });
+          warnings.push(
+            `${input.source}: identity conflict — unkeyed contact "${p.primary_email_norm}" collides with email already claimed in this batch (skipped)`,
+          );
+          continue;
+        }
+        claimedEmailTargets.set(p.primary_email_norm, `insert:email:${p.primary_email_norm}`);
+        const durablySuppressed = isPersonEmailDurablySuppressed(p);
+        const batchWithdrawn = isPersonBatchWithdrawn(p);
+        const effectiveConsent: MigrationConsentState =
+          durablySuppressed || batchWithdrawn ? 'withdrawn' : (p.consent_state ?? 'unknown');
+        if (durablySuppressed && p.consent_state === 'granted') {
+          warnings.push(
+            `${input.source}: preserved durable email suppression for ${p.primary_email_norm} (re-import cannot clear suppression)`,
+          );
+        }
+        peopleToInsert.push({ person: p, effectiveConsent });
+      }
+    }
+
+    const peopleToUpdate = [...peopleUpdatesById.values()];
+    const countedWithdrawnEmails = new Set<string>();
+    for (const x of peopleToUpdate) {
+      if (x.effectiveConsent === 'withdrawn') {
+        suppressedContacts += 1;
+        const emails = extractPersonEmailIdentities({
+          primary_email_norm: x.person.primary_email_norm ?? x.existing.primary_email_norm,
+          emails_json: x.person.emails_json,
+          custom_fields: x.person.custom_fields,
+          extraEmails: x.existing.primary_email_norm ? [x.existing.primary_email_norm] : [],
+        }).allEmails;
+        for (const em of emails) {
+          suppressedEmailsSet.add(em);
+          countedWithdrawnEmails.add(em);
+        }
+      }
+    }
+    for (const x of peopleToInsert) {
+      if (x.effectiveConsent === 'withdrawn') {
+        suppressedContacts += 1;
+        const emails = extractPersonEmailIdentities({
+          primary_email_norm: x.person.primary_email_norm,
+          emails_json: x.person.emails_json,
+          custom_fields: x.person.custom_fields,
+        }).allEmails;
+        for (const em of emails) {
+          suppressedEmailsSet.add(em);
+          countedWithdrawnEmails.add(em);
+        }
+      }
+    }
+    for (const em of batchWithdrawnEmails) {
+      suppressedEmailsSet.add(em);
+      if (!countedWithdrawnEmails.has(em)) {
+        suppressedContacts += 1;
+      }
+    }
+
+    peopleUpdated = peopleToUpdate.length;
+    peopleCreated = peopleToInsert.length;
+
+    if (dryRun) {
+      peopleToInsert.forEach((x, idx) => {
+        const key = `dry_pe:${idx}`;
+        if (x.person.primary_email_norm) dryPersonKeyByEmail.set(x.person.primary_email_norm, key);
+        if (x.person.ext_id) dryPersonKeyByExtId.set(x.person.ext_id, key);
+      });
+    } else {
+      const withdrawnTargets: Array<{
+        id: string;
+        email: string;
+        prevConsent: MigrationConsentState | null;
+        newlyWithdrawn: boolean;
+        extraEmails: string[];
+      }> = [];
+      const identitySyncEntries: ContactEmailIdentitySyncEntry[] = [];
+
+      if (peopleToUpdate.length > 0) {
+        const updateEmailsJson = peopleToUpdate.map((x) =>
+          JSON.stringify(
+            extractPersonEmailIdentities({
+              primary_email_norm: x.person.primary_email_norm ?? x.existing.primary_email_norm,
+              emails_json: x.person.emails_json,
+              custom_fields: x.person.custom_fields,
+              extraEmails: x.existing.primary_email_norm ? [x.existing.primary_email_norm] : [],
+            }).allEmails,
+          ),
+        );
+        const res = await client.query<{
+          id: string;
+          first_name: string | null;
+          last_name: string | null;
+          primary_email_norm: string | null;
+          title: string | null;
+          company_id: string | null;
+          consent_state: MigrationConsentState;
+          ext_id: string | null;
+        }>(
+          `UPDATE public.crm_people AS p
+           SET first_name = COALESCE(u.first_name, p.first_name),
+               last_name = COALESCE(u.last_name, p.last_name),
+               primary_email_norm = COALESCE(u.primary_email_norm, p.primary_email_norm),
+               emails_json = COALESCE((
+                 SELECT jsonb_agg(DISTINCT v ORDER BY v)
+                 FROM jsonb_array_elements_text(
+                   COALESCE(p.emails_json, '[]'::jsonb) || COALESCE(u.emails_json, '[]'::jsonb)
+                 ) AS t(v)
+               ), '[]'::jsonb),
+               phones_json = COALESCE((
+                 SELECT jsonb_agg(v ORDER BY first_ord)
+                 FROM (
+                   SELECT v, min(ord) AS first_ord
+                   FROM jsonb_array_elements_text(
+                     (CASE WHEN jsonb_typeof(p.phones_json) = 'array' THEN p.phones_json ELSE '[]'::jsonb END) ||
+                     (CASE WHEN jsonb_typeof(u.phones_json) = 'array' THEN u.phones_json ELSE '[]'::jsonb END)
+                   ) WITH ORDINALITY AS t(v, ord)
+                   WHERE btrim(v) <> ''
+                   GROUP BY v
+                 ) dedup
+               ), '[]'::jsonb),
+               title = COALESCE(u.title, p.title),
+               company_id = COALESCE(u.company_id, p.company_id),
+               consent_state = CASE
+                 WHEN p.consent_state = 'withdrawn' THEN 'withdrawn'
+                 ELSE COALESCE(u.consent_state, p.consent_state)
+               END,
+               custom_fields = CASE
+                 WHEN u.custom_fields ? 'external_refs' THEN
+                   (p.custom_fields || u.custom_fields) ||
+                   jsonb_build_object(
+                     'external_refs',
+                     COALESCE(p.custom_fields->'external_refs', '{}'::jsonb) ||
+                     COALESCE(u.custom_fields->'external_refs', '{}'::jsonb)
+                   )
+                 ELSE p.custom_fields || u.custom_fields
+               END,
+               updated_at = now()
+           FROM unnest(
+             $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::jsonb[], $10::jsonb[], $11::jsonb[]
+           ) AS u(id, first_name, last_name, primary_email_norm, title, company_id, consent_state, custom_fields, emails_json, phones_json)
+           WHERE p.id = u.id
+           RETURNING p.id, p.first_name, p.last_name, p.primary_email_norm, p.title, p.company_id, p.consent_state,
+                     p.custom_fields->'external_refs'->>$9 AS ext_id`,
+          [
+            peopleToUpdate.map((x) => x.existing.id),
+            peopleToUpdate.map((x) => x.person.first_name),
+            peopleToUpdate.map((x) => x.person.last_name),
+            peopleToUpdate.map((x) => x.person.primary_email_norm),
+            peopleToUpdate.map((x) => x.person.title),
+            peopleToUpdate.map((x) => x.nextCompanyId),
+            peopleToUpdate.map((x) => x.nextConsentParam),
+            peopleToUpdate.map((x) => JSON.stringify(x.person.custom_fields)),
+            extRefKey,
+            updateEmailsJson,
+            peopleToUpdate.map((x) => JSON.stringify(x.person.phones_json)),
+          ],
+        );
+        const afterById = new Map(res.rows.map((r) => [r.id, r]));
+        for (const x of peopleToUpdate) {
+          const after = afterById.get(x.existing.id);
+          if (!after) continue;
+          if (after.primary_email_norm) personIdByEmail.set(after.primary_email_norm.toLowerCase(), after.id);
+          if (after.ext_id) personIdByExtId.set(after.ext_id, after.id);
+          const extracted = extractPersonEmailIdentities({
+            primary_email_norm: after.primary_email_norm,
+            emails_json: x.person.emails_json,
+            custom_fields: x.person.custom_fields,
+            extraEmails: x.existing.primary_email_norm ? [x.existing.primary_email_norm] : [],
+          });
+          identitySyncEntries.push({
+            personId: after.id,
+            primaryEmail: after.primary_email_norm,
+            secondaryEmails: extracted.secondaryEmails,
+            previousPrimaryEmail: x.existing.primary_email_norm,
+            source: `migration:${input.source}`,
+          });
+          for (const secCompanyId of x.person.secondaryCompanyIds) {
+            if (secCompanyId === after.company_id) continue;
+            queueSecondaryLink(txCtx, {
+              relationSlug: 'associated_company',
+              sourceObjectSlug: 'person',
+              sourceRecordId: after.id,
+              targetObjectSlug: 'company',
+              targetRecordId: secCompanyId,
+              role: 'secondary',
+              metadata: { migrated_from: input.source, import_batch_id: importBatchId },
+            });
+          }
+          if (after.consent_state === 'withdrawn') {
+            withdrawnTargets.push({
+              id: after.id,
+              email: after.primary_email_norm ?? x.existing.primary_email_norm ?? after.id,
+              prevConsent: x.existing.consent_state,
+              newlyWithdrawn: x.existing.consent_state !== 'withdrawn',
+              extraEmails: extracted.allEmails,
+            });
+          }
+          auditObjSlugs.push('person');
+          auditRecIds.push(after.id);
+          auditActions.push('record.updated');
+          auditChanges.push(
+            JSON.stringify({
+              import_batch_id: importBatchId,
+              migration_source: input.source,
+              before: {
+                first_name: x.existing.first_name,
+                last_name: x.existing.last_name,
+                primary_email_norm: x.existing.primary_email_norm,
+                title: x.existing.title,
+                company_id: x.existing.company_id,
+                consent_state: x.existing.consent_state,
+              },
+              after: {
+                first_name: after.first_name,
+                last_name: after.last_name,
+                primary_email_norm: after.primary_email_norm,
+                title: after.title,
+                company_id: after.company_id,
+                consent_state: after.consent_state,
+              },
+            }),
+          );
+        }
+      }
+
+      if (peopleToInsert.length > 0) {
+        assertNetNewQuota(txCtx, peopleToInsert.length);
+        const insertExtracted = peopleToInsert.map((x) =>
+          extractPersonEmailIdentities({
+            primary_email_norm: x.person.primary_email_norm,
+            emails_json: x.person.emails_json,
+            custom_fields: x.person.custom_fields,
+          }),
+        );
+        const res = await client.query<{
+          id: string;
+          first_name: string | null;
+          last_name: string | null;
+          primary_email_norm: string;
+          title: string | null;
+          company_id: string | null;
+          consent_state: MigrationConsentState;
+          ext_id: string | null;
+          inserted: boolean;
+        }>(
+          `INSERT INTO public.crm_people
+            (org_id, first_name, last_name, primary_email_norm, emails_json, phones_json, title, company_id, owner_id, visibility_scope, consent_state, custom_fields)
+           SELECT $1, u.first_name, u.last_name, u.email, u.emails_json, u.phones_json, u.title, u.company_id, u.owner_id, 'org', u.consent_state, u.custom_fields
+           FROM unnest(
+             $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::text[], $9::jsonb[], $11::jsonb[], $12::jsonb[]
+           ) AS u(first_name, last_name, email, title, company_id, owner_id, consent_state, custom_fields, emails_json, phones_json)
+           ON CONFLICT (org_id, primary_email_norm) WHERE primary_email_norm IS NOT NULL AND archived_at IS NULL
+           DO UPDATE SET
+             first_name = COALESCE(EXCLUDED.first_name, public.crm_people.first_name),
+             last_name = COALESCE(EXCLUDED.last_name, public.crm_people.last_name),
+             emails_json = COALESCE((
+               SELECT jsonb_agg(DISTINCT v ORDER BY v)
+               FROM jsonb_array_elements_text(
+                 COALESCE(public.crm_people.emails_json, '[]'::jsonb) || COALESCE(EXCLUDED.emails_json, '[]'::jsonb)
+               ) AS t(v)
+             ), '[]'::jsonb),
+             phones_json = COALESCE((
+               SELECT jsonb_agg(v ORDER BY first_ord)
+               FROM (
+                 SELECT v, min(ord) AS first_ord
+                 FROM jsonb_array_elements_text(
+                   (CASE WHEN jsonb_typeof(public.crm_people.phones_json) = 'array' THEN public.crm_people.phones_json ELSE '[]'::jsonb END) ||
+                   (CASE WHEN jsonb_typeof(EXCLUDED.phones_json) = 'array' THEN EXCLUDED.phones_json ELSE '[]'::jsonb END)
+                 ) WITH ORDINALITY AS t(v, ord)
+                 WHERE btrim(v) <> ''
+                 GROUP BY v
+               ) dedup
+             ), '[]'::jsonb),
+             title = COALESCE(EXCLUDED.title, public.crm_people.title),
+             company_id = COALESCE(EXCLUDED.company_id, public.crm_people.company_id),
+             consent_state = CASE
+               WHEN public.crm_people.consent_state = 'withdrawn' THEN 'withdrawn'
+               WHEN EXCLUDED.consent_state = 'withdrawn' THEN 'withdrawn'
+               WHEN EXCLUDED.consent_state = 'granted' THEN 'granted'
+               ELSE public.crm_people.consent_state
+             END,
+             custom_fields = CASE
+               WHEN EXCLUDED.custom_fields ? 'external_refs' THEN
+                 (public.crm_people.custom_fields || EXCLUDED.custom_fields) ||
+                 jsonb_build_object(
+                   'external_refs',
+                   COALESCE(public.crm_people.custom_fields->'external_refs', '{}'::jsonb) ||
+                   COALESCE(EXCLUDED.custom_fields->'external_refs', '{}'::jsonb)
+                 )
+               ELSE public.crm_people.custom_fields || EXCLUDED.custom_fields
+             END,
+             updated_at = now()
+           RETURNING id, first_name, last_name, primary_email_norm, title, company_id, consent_state,
+                     custom_fields->'external_refs'->>$10 AS ext_id, (xmax = 0) AS inserted`,
+          [
+            ctx.orgId,
+            peopleToInsert.map((x) => x.person.first_name),
+            peopleToInsert.map((x) => x.person.last_name),
+            peopleToInsert.map((x) => x.person.primary_email_norm!),
+            peopleToInsert.map((x) => x.person.title),
+            peopleToInsert.map((x) => x.person.explicitCompanyId ?? x.person.fallbackCompanyId),
+            peopleToInsert.map((x) => x.person.owner_id ?? migCtx.actorId),
+            peopleToInsert.map((x) => x.effectiveConsent),
+            peopleToInsert.map((x) => JSON.stringify(x.person.custom_fields)),
+            extRefKey,
+            insertExtracted.map((ex) => JSON.stringify(ex.allEmails)),
+            peopleToInsert.map((x) => JSON.stringify(x.person.phones_json)),
+          ],
+        );
+        const extractedByPrimary = new Map<string, ReturnType<typeof extractPersonEmailIdentities>>();
+        peopleToInsert.forEach((x, idx) => {
+          if (x.person.primary_email_norm) {
+            extractedByPrimary.set(x.person.primary_email_norm.toLowerCase(), insertExtracted[idx]!);
+          }
+        });
+        for (const r of res.rows) {
+          if (r.inserted) txCtx.netInsertedRecords += 1;
+          personIdByEmail.set(r.primary_email_norm.toLowerCase(), r.id);
+          if (r.ext_id) personIdByExtId.set(r.ext_id, r.id);
+          const extracted = extractedByPrimary.get(r.primary_email_norm.toLowerCase());
+          identitySyncEntries.push({
+            personId: r.id,
+            primaryEmail: r.primary_email_norm,
+            secondaryEmails: extracted?.secondaryEmails ?? [],
+            source: `migration:${input.source}`,
+          });
+          if (r.consent_state === 'withdrawn') {
+            withdrawnTargets.push({
+              id: r.id,
+              email: r.primary_email_norm,
+              prevConsent: null,
+              newlyWithdrawn: true,
+              extraEmails: extracted?.allEmails ?? [r.primary_email_norm],
+            });
+          }
+          auditObjSlugs.push('person');
+          auditRecIds.push(r.id);
+          auditActions.push(r.inserted ? 'record.created' : 'record.updated');
+          auditChanges.push(
+            JSON.stringify({
+              import_batch_id: importBatchId,
+              migration_source: input.source,
+              before: null,
+              after: {
+                first_name: r.first_name,
+                last_name: r.last_name,
+                primary_email_norm: r.primary_email_norm,
+                title: r.title,
+                company_id: r.company_id,
+                consent_state: r.consent_state,
+              },
+            }),
+          );
+        }
+        for (const x of peopleToInsert) {
+          if (x.person.secondaryCompanyIds.length === 0 || !x.person.primary_email_norm) continue;
+          const insertedId = personIdByEmail.get(x.person.primary_email_norm.toLowerCase());
+          if (!insertedId) continue;
+          const primaryCoId = x.person.explicitCompanyId ?? x.person.fallbackCompanyId;
+          for (const secCompanyId of x.person.secondaryCompanyIds) {
+            if (secCompanyId === primaryCoId) continue;
+            queueSecondaryLink(txCtx, {
+              relationSlug: 'associated_company',
+              sourceObjectSlug: 'person',
+              sourceRecordId: insertedId,
+              targetObjectSlug: 'company',
+              targetRecordId: secCompanyId,
+              role: 'secondary',
+              metadata: { migrated_from: input.source, import_batch_id: importBatchId },
+            });
+          }
+        }
+      }
+
+      if (identitySyncEntries.length > 0) {
+        await syncContactEmailIdentitiesTx(client, ctx.orgId, identitySyncEntries);
+      }
+
+      // Bulk operational opt-out side effects matching withdraw-consent.ts (zero N+1 queries)
+      if (withdrawnTargets.length > 0) {
+        const withdrawnIds = withdrawnTargets.map((w) => w.id);
+        const reason = `migration_opt_out:${input.source}`;
+        const extraEmailsByPersonId = new Map<string, string[]>();
+        for (const w of withdrawnTargets) {
+          const prev = extraEmailsByPersonId.get(w.id) ?? [];
+          extraEmailsByPersonId.set(w.id, [...new Set([...prev, ...w.extraEmails])]);
+        }
+        await suppressAllPersonEmailsTx(client, ctx.orgId, withdrawnIds, {
+          reason: 'consent_withdrawn',
+          provenance: reason,
+          extraEmailsByPersonId,
+        });
+
+        const expiredPropsRes = await client.query<{ id: string; person_id: string }>(
+          `UPDATE public.crm_agent_proposals
+           SET status = 'expired', updated_at = now()
+           WHERE org_id = $1 AND person_id = ANY($2::uuid[]) AND status = 'pending'
+             AND (kind IN ('reply_response', 'cadence_send') OR payload_json ? 'from_email')
+           RETURNING id, person_id`,
+          [ctx.orgId, withdrawnIds],
+        );
+        const stoppedCadencesRes = await client.query<{ id: string; person_id: string }>(
+          `UPDATE public.crm_cadence_runs
+           SET status = 'stopped_consent',
+               stopped_reason = $2,
+               updated_at = now()
+           WHERE person_id = ANY($1::uuid[]) AND status = 'active'
+           RETURNING id, person_id`,
+          [withdrawnIds, reason],
+        );
+
+        const expiredByPerson = new Map<string, string[]>();
+        for (const row of expiredPropsRes.rows) {
+          const list = expiredByPerson.get(row.person_id) ?? [];
+          list.push(row.id);
+          expiredByPerson.set(row.person_id, list);
+        }
+        const stoppedByPerson = new Map<string, string[]>();
+        for (const row of stoppedCadencesRes.rows) {
+          const list = stoppedByPerson.get(row.person_id) ?? [];
+          list.push(row.id);
+          stoppedByPerson.set(row.person_id, list);
+        }
+
+        const toLog = withdrawnTargets.filter(
+          (w) =>
+            w.newlyWithdrawn ||
+            (stoppedByPerson.get(w.id)?.length ?? 0) > 0 ||
+            (expiredByPerson.get(w.id)?.length ?? 0) > 0,
+        );
+        if (toLog.length > 0) {
+          await client.query(
+            `INSERT INTO public.crm_activities
+               (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id)
+             SELECT $1, 'person', u.person_id, 'note', u.summary, $4, $5
+             FROM unnest($2::uuid[], $3::text[]) AS u(person_id, summary)`,
+            [
+              ctx.orgId,
+              toLog.map((w) => w.id),
+              toLog.map((w) => {
+                const stoppedCount = stoppedByPerson.get(w.id)?.length ?? 0;
+                return `Auto-enforced opt-out compliance (migration ${input.source}, batch ${importBatchId}): consent set to 'withdrawn' (${stoppedCount} active cadence(s) stopped)`;
+              }),
+              migCtx.actorKind,
+              migCtx.actorId,
+            ],
+          );
+          for (const w of toLog) {
+            auditObjSlugs.push('person');
+            auditRecIds.push(w.id);
+            auditActions.push('person.consent_withdrawn');
+            auditChanges.push(
+              JSON.stringify({
+                import_batch_id: importBatchId,
+                migration_source: input.source,
+                consent_state: { before: w.prevConsent, after: 'withdrawn' },
+                stopped_cadence_ids: stoppedByPerson.get(w.id) ?? [],
+                expired_proposal_ids: expiredByPerson.get(w.id) ?? [],
+                reason,
+              }),
+            );
+          }
+        }
+      }
+      // Persist address-level conflict suppressions unconditionally so withdrawn addresses
+      // from skipped or consent-conflicting rows can NEVER escape suppression.
+      const conflictSuppressedEmails = [...batchConflictWithdrawnEmails].sort();
+      if (conflictSuppressedEmails.length > 0) {
+        await recordEmailSuppressionsTx(
+          client,
+          ctx.orgId,
+          conflictSuppressedEmails.map((em) => ({
+            email: em,
+            reason: 'unsubscribe',
+            sourcePersonId: personIdByEmail.get(em) ?? existingPersonByEmail.get(em)?.id ?? null,
+            provenance: 'incumbent_migration_conflict_suppression',
+          })),
+        );
+        const forcedWithdrawnRes = await client.query<{ id: string }>(
+          `UPDATE public.crm_people p
+           SET consent_state = 'withdrawn', updated_at = now()
+           WHERE p.archived_at IS NULL
+             AND p.consent_state <> 'withdrawn'
+             AND (
+               p.primary_email_norm = ANY($1::text[])
+               OR (
+                 jsonb_typeof(p.emails_json) = 'array'
+                 AND EXISTS (
+                   SELECT 1 FROM jsonb_array_elements_text(p.emails_json) AS el(val)
+                   WHERE lower(btrim(el.val)) = ANY($1::text[])
+                 )
+               )
+               OR EXISTS (
+                 SELECT 1 FROM public.crm_contact_email_identities i
+                 WHERE i.person_id = p.id AND i.email_norm = ANY($1::text[])
+               )
+             )
+           RETURNING p.id`,
+          [conflictSuppressedEmails],
+        );
+        const forcedIds = forcedWithdrawnRes.rows.map((r) => r.id);
+        if (forcedIds.length > 0) {
+          await client.query(
+            `UPDATE public.crm_cadence_runs
+             SET status = 'stopped_consent',
+                 stopped_reason = 'incumbent_migration_conflict_suppression',
+                 updated_at = now()
+             WHERE person_id = ANY($1::uuid[]) AND status = 'active'`,
+            [forcedIds],
+          );
+        }
+      }
+    }
+  }
+
+  const missingPersonEmails = new Set<string>();
+  const missingPersonExtIds = new Set<string>();
+  for (const d of bundle.deals) {
+    for (const pid of asStringList(d.associated_contact_ids)) {
+      if (!personIdByExtId.has(pid)) missingPersonExtIds.add(pid);
+    }
+    const email = normalizeEmail(d.contact_email);
+    if (email && !personIdByEmail.has(email)) missingPersonEmails.add(email);
+  }
+  if (missingPersonEmails.size > 0 || missingPersonExtIds.size > 0) {
+    const existingPeople = await client.query<{
+      id: string;
+      primary_email_norm: string | null;
+      ext_id: string | null;
+    }>(
+      `SELECT id, primary_email_norm, custom_fields->'external_refs'->>$1 AS ext_id
+       FROM public.crm_people
+       WHERE archived_at IS NULL
+         AND (
+           (cardinality($2::text[]) > 0 AND primary_email_norm = ANY($2::text[]))
+           OR (cardinality($3::text[]) > 0 AND custom_fields->'external_refs'->>$1 = ANY($3::text[]))
+         )
+       ORDER BY created_at ASC`,
+      [extRefKey, [...missingPersonEmails], [...missingPersonExtIds]],
+    );
+    for (const r of existingPeople.rows) {
+      if (r.primary_email_norm) {
+        const email = r.primary_email_norm.toLowerCase();
+        if (!personIdByEmail.has(email)) personIdByEmail.set(email, r.id);
+      }
+      if (r.ext_id && !personIdByExtId.has(r.ext_id)) {
+        personIdByExtId.set(r.ext_id, r.id);
+      }
+    }
+  }
+
+  return {
+    peopleCreated,
+    peopleUpdated,
+    suppressedContacts,
+    suppressedEmails: [...suppressedEmailsSet].sort(),
+  };
+}

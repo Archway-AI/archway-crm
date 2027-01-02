@@ -63,7 +63,7 @@
     "app.ts": 14067,
     "repository.ts": 7786,
     "route.ts": 4265,
-    "phase4.ts": 4562
+    "phase4.ts": 126
   },
   "docker_verification": {
     "receipt_kind": "commit_pinned_execution_receipt",

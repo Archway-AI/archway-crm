@@ -1,0 +1,1181 @@
+import {
+  deriveImportedDealProbabilityBps,
+  isImportedDealStageMatched,
+  isValidIsoCurrency,
+  normalizeDomain,
+  normalizeEmail,
+  parseCanonicalMoney,
+  resolveImportedDealStage,
+} from '@archwayai/crm-contracts';
+import { deriveCanonicalForecastCategory, type DealForecastCategory } from '../../deal-stage.js';
+import {
+  asStringList,
+  assertNetNewQuota,
+  collectExternalIds,
+  hasAnyExternalId,
+  mergeObj,
+  mergePresentFields,
+  mergeUniqueIds,
+  queueSecondaryLink,
+  recordStageDistribution,
+  recordWonRevenue,
+  withExternalRefsInCustomFields,
+} from './helpers.js';
+import type {
+  DeferredMoneyError,
+  ExistingDealRow,
+  MigrationTxContext,
+  PreparedDeal,
+} from './types.js';
+
+function mergeDeal(prev: PreparedDeal, next: PreparedDeal): PreparedDeal {
+  return {
+    source_row_index: prev.source_row_index,
+    title: next.title || prev.title,
+    pipeline_slug: next.has_pipeline
+      ? next.pipeline_slug
+      : prev.has_pipeline
+        ? prev.pipeline_slug
+        : (next.pipeline_slug ?? prev.pipeline_slug),
+    stage_slug: next.has_stage ? next.stage_slug : prev.stage_slug,
+    status: next.has_stage ? next.status : prev.status,
+    source_stage: next.has_stage ? next.source_stage : prev.source_stage,
+    stage_warning_deferred: next.has_stage ? next.stage_warning_deferred : prev.stage_warning_deferred,
+    amount_cents: next.has_amount ? next.amount_cents : prev.amount_cents,
+    currency: next.has_currency ? next.currency : prev.currency,
+    currency_explicit: prev.currency_explicit || next.currency_explicit,
+    raw_amount_text: next.has_amount ? next.raw_amount_text : prev.raw_amount_text,
+    amount_is_minor_units: next.has_amount ? next.amount_is_minor_units : prev.amount_is_minor_units,
+    amount_deferred_error: next.has_amount ? next.amount_deferred_error : prev.amount_deferred_error,
+    probability_bps: next.has_probability ? next.probability_bps : prev.probability_bps,
+    close_date: next.has_close_date ? next.close_date : prev.close_date,
+    company_id: next.company_id ?? prev.company_id,
+    dry_company_key: next.dry_company_key ?? prev.dry_company_key,
+    secondaryCompanyIds: mergeUniqueIds(prev.secondaryCompanyIds, next.secondaryCompanyIds),
+    person_id: next.person_id ?? prev.person_id,
+    secondaryPersonIds: mergeUniqueIds(prev.secondaryPersonIds, next.secondaryPersonIds),
+    ext_id: next.ext_id ?? prev.ext_id,
+    has_pipeline: prev.has_pipeline || next.has_pipeline,
+    has_stage: prev.has_stage || next.has_stage,
+    has_amount: prev.has_amount || next.has_amount,
+    has_currency: prev.has_currency || next.has_currency,
+    has_probability: prev.has_probability || next.has_probability,
+    has_close_date: prev.has_close_date || next.has_close_date,
+    custom_fields: {
+      ...mergeObj(prev.custom_fields, next.custom_fields),
+      ...(prev.custom_fields.external_refs || next.custom_fields.external_refs
+        ? { external_refs: mergeObj(prev.custom_fields.external_refs, next.custom_fields.external_refs) }
+        : {}),
+    },
+  };
+}
+
+export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
+  dealsCreated: number;
+  dealsUpdated: number;
+}> {
+  const {
+    client,
+    ctx,
+    migCtx,
+    input,
+    dryRun,
+    confirmAmbiguous,
+    importBatchId,
+    extRefKey,
+    resolvedPipelineSlug,
+    stagesByPipeline,
+    bundle,
+    warnings,
+    conflicts,
+    totalDealAmountByCurrency,
+    companyIdByDomain,
+    companyIdByName,
+    companyIdByExtId,
+    dryCompanyKeyByDomain,
+    dryCompanyKeyByName,
+    dryCompanyKeyByExtId,
+    personIdByEmail,
+    personIdByExtId,
+    dryPersonKeyByExtId,
+    auditObjSlugs,
+    auditRecIds,
+    auditActions,
+    auditChanges,
+  } = txCtx;
+
+  let dealsCreated = 0;
+  let dealsUpdated = 0;
+
+  if (bundle.deals.length === 0) {
+    return { dealsCreated, dealsUpdated };
+  }
+
+  const defaultPipeline = resolvedPipelineSlug ?? 'sales';
+
+  const resolveStageAndProb = (
+    pipelineSlug: string,
+    stageSlug: string,
+    status: 'open' | 'won' | 'lost',
+    sourceStage?: string,
+  ): { stageSlug: string; status: 'open' | 'won' | 'lost'; probabilityBps: number } => {
+    const pStages = stagesByPipeline.get(pipelineSlug) ?? [];
+    const resolved = resolveImportedDealStage(
+      { stageSlug, status, rawStage: sourceStage, pipelineSlug, stageMap: input.stageMap },
+      pStages,
+    );
+    const stageMeta = pStages.find((s) => s.slug === resolved.stageSlug);
+    return {
+      stageSlug: resolved.stageSlug,
+      status: resolved.status,
+      probabilityBps: deriveImportedDealProbabilityBps(resolved.status, stageMeta?.probability_bps),
+    };
+  };
+
+  const dedupedDeals = new Map<string, PreparedDeal>();
+  const keyedDealGroups = new Map<string, PreparedDeal[]>();
+  const unkeyedBatchTitleGroups = new Map<string, { title: string; count: number }>();
+  for (let rowIdx = 0; rowIdx < bundle.deals.length; rowIdx++) {
+    const d = bundle.deals[rowIdx]!;
+    const title = String(d.title ?? 'Untitled Deal').trim() || 'Untitled Deal';
+    const assocCompanyIds = asStringList(d.associated_company_ids);
+    const assocContactIds = asStringList(d.associated_contact_ids);
+    const resolvedAssocCompanyIds: string[] = [];
+    const unresolvedAssocCompanyIds: string[] = [];
+    let assocDryCompanyKey: string | undefined;
+    for (const cid of assocCompanyIds) {
+      const foundId = companyIdByExtId.get(cid);
+      if (foundId) {
+        if (!resolvedAssocCompanyIds.includes(foundId)) resolvedAssocCompanyIds.push(foundId);
+        continue;
+      }
+      const dryKey = dryCompanyKeyByExtId.get(cid);
+      if (dryKey) {
+        if (!assocDryCompanyKey) assocDryCompanyKey = dryKey;
+        continue;
+      }
+      unresolvedAssocCompanyIds.push(cid);
+    }
+    const assocCompanyId = resolvedAssocCompanyIds[0];
+    const secondaryCompanyIds = resolvedAssocCompanyIds.slice(1);
+    if (unresolvedAssocCompanyIds.length > 0) {
+      warnings.push(
+        `${input.source}: unresolved associated company ID(s) "${unresolvedAssocCompanyIds.join(', ')}" for deal "${title}" (additional_associations_unlinked=${unresolvedAssocCompanyIds.length})`,
+      );
+    }
+
+    const resolvedAssocPersonIds: string[] = [];
+    const unresolvedAssocPersonIds: string[] = [];
+    for (const pid of assocContactIds) {
+      const foundId = personIdByExtId.get(pid);
+      if (foundId) {
+        if (!resolvedAssocPersonIds.includes(foundId)) resolvedAssocPersonIds.push(foundId);
+        continue;
+      }
+      if (dryPersonKeyByExtId.has(pid)) {
+        continue;
+      }
+      unresolvedAssocPersonIds.push(pid);
+    }
+    const assocPersonId = resolvedAssocPersonIds[0];
+    const secondaryPersonIds = resolvedAssocPersonIds.slice(1);
+    if (unresolvedAssocPersonIds.length > 0) {
+      warnings.push(
+        `${input.source}: unresolved associated contact ID(s) "${unresolvedAssocPersonIds.join(', ')}" for deal "${title}" (additional_associations_unlinked=${unresolvedAssocPersonIds.length})`,
+      );
+    }
+
+    const compDom = normalizeDomain(d.company_domain);
+    const lowerCompName = typeof d.company_name === 'string' ? d.company_name.trim().toLowerCase() : '';
+    const companyId =
+      assocCompanyId ??
+      (compDom ? companyIdByDomain.get(compDom) : undefined) ??
+      (lowerCompName ? companyIdByName.get(lowerCompName) : undefined) ??
+      null;
+    const dryCompanyKey = companyId
+      ? null
+      : assocDryCompanyKey ??
+        (compDom ? dryCompanyKeyByDomain.get(compDom) : undefined) ??
+        (lowerCompName ? dryCompanyKeyByName.get(lowerCompName) : undefined) ??
+        null;
+    const contactEmail = normalizeEmail(d.contact_email);
+    const personId =
+      assocPersonId ??
+      (contactEmail ? (personIdByEmail.get(contactEmail) ?? null) : null);
+    const refs = mergeObj(d.external_refs, undefined);
+    const extId = typeof refs[extRefKey] === 'string' && refs[extRefKey].trim() ? refs[extRefKey].trim() : null;
+    const customFields = withExternalRefsInCustomFields(d.custom_fields, d.external_refs);
+    if (typeof d.deal_type === 'string' && d.deal_type.trim()) {
+      customFields.deal_type = d.deal_type.trim();
+    }
+    if (typeof d.description === 'string' && d.description.trim()) {
+      customFields.description = d.description.trim();
+    }
+    if (typeof d.source_owner_id === 'string' && d.source_owner_id.trim()) {
+      customFields.source_owner_id = d.source_owner_id.trim();
+    }
+    const present = mergePresentFields(d.present_fields, undefined);
+
+    const rawCurrencyStr = typeof d.currency === 'string' ? d.currency.trim().toUpperCase() : '';
+    if (rawCurrencyStr && !isValidIsoCurrency(rawCurrencyStr)) {
+      conflicts.push({
+        object: 'deal',
+        reason: 'invalid_currency',
+        incoming_title: title,
+        incoming_external_id: extId,
+        incoming_currency: rawCurrencyStr,
+        company_id: companyId,
+        matched_ids: [],
+        existing_external_ids: [],
+        action: 'skipped',
+      });
+      warnings.push(
+        `${input.source}: quarantined deal "${title}" with invalid currency "${rawCurrencyStr}" (skipped; not coerced to USD)`,
+      );
+      continue;
+    }
+
+    const amountDeferred =
+      d.amount_deferred_error && typeof d.amount_deferred_error === 'object'
+        ? (d.amount_deferred_error as DeferredMoneyError)
+        : null;
+    const hasPipeline = present.has('pipeline_slug');
+    const hasStage = present.has('stage_slug') || (d.stage_slug !== undefined && d.stage_slug !== null);
+    const hasAmount =
+      present.has('amount_cents') ||
+      (d.amount_cents !== undefined && d.amount_cents !== null) ||
+      amountDeferred !== null;
+    const hasCurrency = present.has('currency') || (rawCurrencyStr !== '' && isValidIsoCurrency(rawCurrencyStr));
+    const hasProbability = present.has('probability_bps') || (d.probability_bps !== undefined && d.probability_bps !== null);
+    const hasCloseDate = present.has('close_date') || Boolean(d.close_date);
+
+    const rawStatus = d.status === 'won' || d.status === 'lost' ? d.status : (d.status === 'open' ? 'open' : null);
+    const prepared: PreparedDeal = {
+      source_row_index: rowIdx,
+      title,
+      pipeline_slug: typeof d.pipeline_slug === 'string' && d.pipeline_slug.trim() ? d.pipeline_slug.trim() : null,
+      stage_slug: hasStage && typeof d.stage_slug === 'string' ? d.stage_slug : null,
+      status: hasStage ? (rawStatus ?? 'open') : null,
+      source_stage: typeof d.source_stage === 'string' ? d.source_stage : undefined,
+      stage_warning_deferred: Boolean(d.stage_warning_deferred),
+      amount_cents: d.amount_cents !== undefined && d.amount_cents !== null ? Number(d.amount_cents) : null,
+      currency: hasCurrency && typeof d.currency === 'string' ? d.currency.trim().toUpperCase() : null,
+      currency_explicit: typeof d.currency_explicit === 'boolean' ? d.currency_explicit : hasCurrency,
+      raw_amount_text: typeof d.raw_amount_text === 'string' ? d.raw_amount_text : null,
+      amount_is_minor_units: Boolean(d.amount_is_minor_units),
+      amount_deferred_error: amountDeferred,
+      probability_bps: hasProbability ? Number(d.probability_bps) : null,
+      close_date: hasCloseDate && d.close_date ? String(d.close_date) : null,
+      company_id: companyId,
+      dry_company_key: dryCompanyKey,
+      secondaryCompanyIds,
+      person_id: personId,
+      secondaryPersonIds,
+      ext_id: extId,
+      has_pipeline: hasPipeline,
+      has_stage: hasStage,
+      has_amount: hasAmount,
+      has_currency: hasCurrency,
+      has_probability: hasProbability,
+      has_close_date: hasCloseDate,
+      custom_fields: customFields,
+    };
+
+    // Authoritative external IDs group by ext_id for order-independent conflict verification;
+    // unkeyed deal rows each keep a unique source-row key so duplicate deal titles never silently collapse.
+    if (extId) {
+      const list = keyedDealGroups.get(extId) ?? [];
+      list.push(prepared);
+      keyedDealGroups.set(extId, list);
+    } else {
+      dedupedDeals.set(`row:${rowIdx}`, prepared);
+      const titleGroupKey = `${companyId ?? dryCompanyKey ?? ''}::${title.toLowerCase()}`;
+      const existingGroup = unkeyedBatchTitleGroups.get(titleGroupKey);
+      if (existingGroup) {
+        existingGroup.count += 1;
+      } else {
+        unkeyedBatchTitleGroups.set(titleGroupKey, { title, count: 1 });
+      }
+    }
+  }
+
+  // Order-independent reconciliation for duplicate keyed vendor deal rows:
+  // (amount, currency) is ONE indivisible commercial value, and (pipeline, stage, status, close_date, probability)
+  // is ONE coherent lifecycle state. Identical or strictly complementary rows (e.g. one row supplies
+  // an unqualified amount and another supplies the sole currency or association with zero contradicting
+  // values) merge cleanly in any order; ANY contradictory currency, amount, lifecycle state, or title
+  // quarantines the deal with DUPLICATE_DEAL_CONFLICT and emits ZERO bogus deal.
+  const canonicalDealStageKey = (d: PreparedDeal): string =>
+    `${d.stage_slug ?? ''}::${d.status ?? ''}::${d.stage_warning_deferred ? (d.source_stage?.trim().toLowerCase() ?? '') : ''}`;
+
+  const canonicalAmountKeyUnderCurrency = (d: PreparedDeal, agreedCurrency: string | undefined): string => {
+    if (d.raw_amount_text !== null) {
+      const parsed = parseCanonicalMoney({
+        rawAmount: d.raw_amount_text,
+        rawCurrency: agreedCurrency,
+        numberFormat: input.numberFormat,
+        alreadyMinorUnits: d.amount_is_minor_units,
+      });
+      if (parsed.ok && parsed.minorUnits !== undefined) {
+        return `minor:${parsed.minorUnits}`;
+      }
+      return `raw:${d.raw_amount_text.trim()}:${d.amount_is_minor_units ? 'minor' : 'major'}`;
+    }
+    return `minor:${d.amount_cents ?? 'null'}`;
+  };
+
+  for (const [extId, group] of keyedDealGroups.entries()) {
+    if (group.length === 1) {
+      dedupedDeals.set(`ext:${extId}`, group[0]!);
+      continue;
+    }
+
+    const conflictingFields = new Set<string>();
+
+    // 1. Indivisible commercial value (amount, currency):
+    //    - Any two distinct explicit currencies (e.g. USD vs JPY, even if one row omits Amount) -> CONFLICT
+    //    - Any two amount-bearing rows that evaluate to different amounts under the agreed currency -> CONFLICT
+    const currencyRows = group.filter((r) => r.has_currency && r.currency);
+    const explicitCurrencies = new Set(currencyRows.map((r) => r.currency!));
+    const agreedCurrency = explicitCurrencies.size === 1 ? [...explicitCurrencies][0] : undefined;
+    const amountRows = group.filter((r) => r.has_amount);
+    const distinctAmountKeys = new Set(
+      amountRows.map((r) => canonicalAmountKeyUnderCurrency(r, agreedCurrency)),
+    );
+    if (explicitCurrencies.size > 1 || distinctAmountKeys.size > 1) {
+      conflictingFields.add('commercial_value');
+    }
+
+    // 2. Coherent lifecycle state (pipeline, stage, status, close_date, probability_bps)
+    const distinctPipelines = new Set(
+      group.filter((r) => r.has_pipeline && r.pipeline_slug).map((r) => r.pipeline_slug!),
+    );
+    const distinctStages = new Set(group.filter((r) => r.has_stage).map(canonicalDealStageKey));
+    const distinctCloseDates = new Set(
+      group.filter((r) => r.has_close_date && r.close_date).map((r) => r.close_date!),
+    );
+    const distinctProbs = new Set(
+      group.filter((r) => r.has_probability && r.probability_bps !== null).map((r) => r.probability_bps!),
+    );
+    if (
+      distinctPipelines.size > 1 ||
+      distinctStages.size > 1 ||
+      distinctCloseDates.size > 1 ||
+      distinctProbs.size > 1
+    ) {
+      conflictingFields.add('lifecycle_state');
+    }
+
+    // 3. Deal title consistency (excluding blank/placeholder titles)
+    const distinctTitles = [
+      ...new Set(
+        group
+          .map((r) => r.title.trim())
+          .filter((t) => Boolean(t) && t !== 'Untitled Deal'),
+      ),
+    ].sort();
+    if (distinctTitles.length > 1) {
+      conflictingFields.add('title');
+    }
+
+    if (conflictingFields.size > 0) {
+      const sortedConflictingFields = [...conflictingFields].sort();
+      const sourceRowIndices = group.map((r) => r.source_row_index).sort((a, b) => a - b);
+      const competingValues = group
+        .map((r) => ({
+          title: r.title,
+          amount_cents: r.has_amount ? r.amount_cents : null,
+          raw_amount: r.raw_amount_text,
+          currency: r.has_currency ? r.currency : null,
+          pipeline_slug: r.has_pipeline ? r.pipeline_slug : null,
+          stage_slug: r.has_stage ? r.stage_slug : null,
+          status: r.has_stage ? r.status : null,
+          source_stage: r.source_stage ?? null,
+          close_date: r.has_close_date ? r.close_date : null,
+          probability_bps: r.has_probability ? r.probability_bps : null,
+        }))
+        .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+      const incomingTitle = distinctTitles.length > 0 ? distinctTitles.join(' | ') : group[0]!.title;
+      const proposedResolution = `Resolve conflicting duplicate rows for deal Record ID "${extId}" so commercial value (amount, currency) and lifecycle state (pipeline, stage, status, close_date) agree before re-importing.`;
+      const msg = `${input.source}: quarantined duplicate deal Record ID "${extId}" due to contradictory ${sortedConflictingFields.join(', ')} across ${group.length} rows (DUPLICATE_DEAL_CONFLICT)`;
+      conflicts.push({
+        object: 'deal',
+        reason: 'duplicate_deal_conflict',
+        code: 'DUPLICATE_DEAL_CONFLICT',
+        incoming_title: incomingTitle,
+        incoming_external_id: extId,
+        source_row_indices: sourceRowIndices,
+        competing_values: competingValues,
+        conflicting_fields: sortedConflictingFields,
+        proposed_resolution: proposedResolution,
+        message: msg,
+        matched_ids: [],
+        existing_external_ids: [extId],
+        action: 'skipped',
+      });
+      warnings.push(msg);
+      continue;
+    }
+
+    // Compatible (identical or strictly complementary) duplicate rows: merge order-independently
+    const amountSource =
+      amountRows.find((r) => r.raw_amount_text !== null && r.amount_deferred_error === null) ??
+      amountRows.find((r) => r.raw_amount_text !== null) ??
+      amountRows[0];
+    const currencySource = currencyRows[0];
+    const pipelineSource = group.find((r) => r.has_pipeline && r.pipeline_slug);
+    const stageSource = group.find((r) => r.has_stage);
+    const closeDateSource = group.find((r) => r.has_close_date && r.close_date);
+    const probSource = group.find((r) => r.has_probability && r.probability_bps !== null);
+    const allCompanyIds = [
+      ...new Set(
+        group.flatMap((r) => [
+          ...(r.company_id ? [r.company_id] : []),
+          ...r.secondaryCompanyIds,
+        ]),
+      ),
+    ].sort();
+    const allDryCompanyKeys = [
+      ...new Set(group.map((r) => r.dry_company_key).filter((v): v is string => Boolean(v))),
+    ].sort();
+    const allPersonIds = [
+      ...new Set(
+        group.flatMap((r) => [
+          ...(r.person_id ? [r.person_id] : []),
+          ...r.secondaryPersonIds,
+        ]),
+      ),
+    ].sort();
+    const mergedCustomFields: Record<string, unknown> = {};
+    const mergedExternalRefs: Record<string, unknown> = {};
+    const sortedForCustomFields = [...group].sort((a, b) =>
+      JSON.stringify(a.custom_fields).localeCompare(JSON.stringify(b.custom_fields)),
+    );
+    for (const r of sortedForCustomFields) {
+      for (const [k, v] of Object.entries(r.custom_fields)) {
+        if (k === 'external_refs' && v && typeof v === 'object' && !Array.isArray(v)) {
+          Object.assign(mergedExternalRefs, v as Record<string, unknown>);
+        } else if (v !== undefined && !(k in mergedCustomFields)) {
+          mergedCustomFields[k] = v;
+        }
+      }
+    }
+    if (Object.keys(mergedExternalRefs).length > 0) {
+      mergedCustomFields.external_refs = mergedExternalRefs;
+    }
+
+    dedupedDeals.set(`ext:${extId}`, {
+      source_row_index: Math.min(...group.map((r) => r.source_row_index)),
+      title: distinctTitles[0] ?? group[0]!.title,
+      pipeline_slug: pipelineSource?.pipeline_slug ?? group.find((r) => r.pipeline_slug)?.pipeline_slug ?? null,
+      stage_slug: stageSource?.stage_slug ?? null,
+      status: stageSource?.status ?? null,
+      source_stage: stageSource?.source_stage,
+      stage_warning_deferred: stageSource?.stage_warning_deferred ?? false,
+      amount_cents: amountSource ? amountSource.amount_cents : null,
+      currency: currencySource ? currencySource.currency : null,
+      currency_explicit: Boolean(currencySource?.currency_explicit),
+      raw_amount_text: amountSource ? amountSource.raw_amount_text : null,
+      amount_is_minor_units: Boolean(amountSource?.amount_is_minor_units),
+      amount_deferred_error: amountSource ? amountSource.amount_deferred_error : null,
+      probability_bps: probSource?.probability_bps ?? null,
+      close_date: closeDateSource?.close_date ?? null,
+      company_id: allCompanyIds[0] ?? null,
+      dry_company_key: allCompanyIds.length > 0 ? null : (allDryCompanyKeys[0] ?? null),
+      secondaryCompanyIds: allCompanyIds.slice(1),
+      person_id: allPersonIds[0] ?? null,
+      secondaryPersonIds: allPersonIds.slice(1),
+      ext_id: extId,
+      has_pipeline: Boolean(pipelineSource),
+      has_stage: Boolean(stageSource),
+      has_amount: Boolean(amountSource),
+      has_currency: Boolean(currencySource),
+      has_probability: Boolean(probSource),
+      has_close_date: Boolean(closeDateSource),
+      custom_fields: mergedCustomFields,
+    });
+  }
+
+  for (const group of unkeyedBatchTitleGroups.values()) {
+    if (group.count > 1) {
+      warnings.push(
+        `${input.source}: preserved ${group.count} unkeyed deals with duplicate title "${group.title}" as distinct records (supply a Record ID / external_id to match or update existing deals)`,
+      );
+    }
+  }
+
+  const preparedDeals = [...dedupedDeals.values()].sort((a, b) => a.source_row_index - b.source_row_index);
+  const lookupDealExtIds = [...new Set(preparedDeals.map((d) => d.ext_id).filter((v): v is string => Boolean(v)))];
+  const lookupDealTitles = [...new Set(preparedDeals.filter((d) => !d.ext_id).map((d) => d.title.toLowerCase()))];
+
+  const existingDealsRes =
+    lookupDealExtIds.length > 0 || lookupDealTitles.length > 0
+      ? await client.query<ExistingDealRow>(
+          `SELECT id, title, pipeline_slug, stage_slug, status, forecast_category, amount_cents::text, currency,
+                  probability_bps, close_date::text,
+                  CASE WHEN won_at IS NOT NULL THEN to_char(won_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') ELSE NULL END AS won_date,
+                  company_id, primary_person_id,
+                  custom_fields->'external_refs'->>$1 AS ext_id,
+                  CASE
+                    WHEN jsonb_typeof(custom_fields->'external_refs') = 'object'
+                      AND custom_fields->'external_refs' <> '{}'::jsonb
+                    THEN custom_fields->'external_refs'
+                    ELSE NULL
+                  END AS external_refs
+           FROM public.crm_deals
+           WHERE archived_at IS NULL
+             AND (
+               (cardinality($2::text[]) > 0 AND custom_fields->'external_refs'->>$1 = ANY($2::text[]))
+               OR (cardinality($3::text[]) > 0 AND lower(title) = ANY($3::text[]))
+             )
+           ORDER BY created_at ASC`,
+          [extRefKey, lookupDealExtIds, lookupDealTitles],
+        )
+      : { rows: [] as ExistingDealRow[] };
+
+  const existingDealByExtId = new Map<string, ExistingDealRow[]>();
+  const existingDealsByCompanyTitle = new Map<string, ExistingDealRow[]>();
+  for (const row of existingDealsRes.rows) {
+    if (row.ext_id) {
+      const list = existingDealByExtId.get(row.ext_id) ?? [];
+      list.push(row);
+      existingDealByExtId.set(row.ext_id, list);
+    }
+    const ctKey = `${row.company_id ?? ''}::${row.title.toLowerCase()}`;
+    const ctList = existingDealsByCompanyTitle.get(ctKey) ?? [];
+    ctList.push(row);
+    existingDealsByCompanyTitle.set(ctKey, ctList);
+  }
+
+  const dealsToUpdateById = new Map<string, { existing: ExistingDealRow; deal: PreparedDeal }>();
+  const dealsToInsert: PreparedDeal[] = [];
+
+  const stageDealUpdate = (existing: ExistingDealRow, deal: PreparedDeal) => {
+    const prev = dealsToUpdateById.get(existing.id);
+    dealsToUpdateById.set(existing.id, {
+      existing,
+      deal: prev ? mergeDeal(prev.deal, deal) : deal,
+    });
+  };
+
+  for (const deal of preparedDeals) {
+    if (deal.ext_id) {
+      // Authoritative external ID: NEVER fall back to (company_id, lower(title))
+      const extMatches = existingDealByExtId.get(deal.ext_id) ?? [];
+      if (extMatches.length === 1) {
+        stageDealUpdate(extMatches[0]!, deal);
+      } else if (extMatches.length > 1) {
+        const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
+        conflicts.push({
+          object: 'deal',
+          reason: 'multiple_external_id_matches',
+          incoming_title: deal.title,
+          incoming_external_id: deal.ext_id,
+          company_id: deal.company_id,
+          matched_ids: extMatches.map((r) => r.id),
+          existing_external_ids: extMatches.map((r) => r.ext_id).filter((v): v is string => Boolean(v)),
+          action,
+        });
+        warnings.push(
+          `${input.source}: deal external ID "${deal.ext_id}" matched ${extMatches.length} existing deals (${action})`,
+        );
+        if (confirmAmbiguous) stageDealUpdate(extMatches[0]!, deal);
+      } else {
+        dealsToInsert.push(deal);
+      }
+      continue;
+    }
+
+    // Incoming deal has NO external ID
+    const ctGroupKey = `${deal.company_id ?? deal.dry_company_key ?? ''}::${deal.title.toLowerCase()}`;
+    const batchUnkeyedCount = unkeyedBatchTitleGroups.get(ctGroupKey)?.count ?? 1;
+    const candidates = deal.dry_company_key
+      ? []
+      : (existingDealsByCompanyTitle.get(`${deal.company_id ?? ''}::${deal.title.toLowerCase()}`) ?? []);
+    if (candidates.length === 0) {
+      dealsToInsert.push(deal);
+    } else if (
+      candidates.length === 1 &&
+      batchUnkeyedCount === 1 &&
+      !hasAnyExternalId(extRefKey, candidates[0]!.external_refs, candidates[0]!.ext_id)
+    ) {
+      stageDealUpdate(candidates[0]!, deal);
+    } else {
+      const reason =
+        candidates.length > 1 || batchUnkeyedCount > 1
+          ? 'multiple_title_matches'
+          : 'existing_has_external_id';
+      const action = confirmAmbiguous && batchUnkeyedCount === 1 ? 'updated_confirmed' : 'skipped';
+      conflicts.push({
+        object: 'deal',
+        reason,
+        incoming_title: deal.title,
+        company_id: deal.company_id,
+        matched_ids: candidates.map((r) => r.id),
+        existing_external_ids: candidates.flatMap((r) => collectExternalIds(extRefKey, r.external_refs, r.ext_id)),
+        action,
+      });
+      warnings.push(
+        `${input.source}: ambiguous unkeyed deal match for "${deal.title}" (${reason}; ${action}). Supply a Record ID or set confirm_ambiguous_matches=true.`,
+      );
+      if (action === 'updated_confirmed') stageDealUpdate(candidates[0]!, deal);
+    }
+  }
+
+  const resolvedUpdates: Array<{
+    existing: ExistingDealRow;
+    deal: PreparedDeal;
+    nextPipelineSlug: string | null;
+    nextStageSlug: string | null;
+    nextStatus: 'open' | 'won' | 'lost' | null;
+    nextForecastCategory: DealForecastCategory | null;
+    stageChanged: boolean;
+    nextAmountCents: number | null;
+    nextCurrency: string | null;
+    nextProbabilityBps: number | null;
+    nextCloseDate: string | null;
+  }> = [];
+  for (const { existing, deal } of dealsToUpdateById.values()) {
+    const nextPipelineSlug = deal.has_pipeline ? deal.pipeline_slug : null;
+    const effectivePipeline = nextPipelineSlug ?? existing.pipeline_slug;
+    let nextStageSlug: string | null = null;
+    let nextStatus: 'open' | 'won' | 'lost' | null = null;
+    let nextProbabilityBps: number | null = deal.has_probability ? deal.probability_bps : null;
+
+    // Reject currency-only update when persisted deal has non-zero amount to prevent silent minor-unit reinterpretation.
+    if (
+      !deal.has_amount &&
+      deal.has_currency &&
+      deal.currency &&
+      deal.currency !== existing.currency &&
+      Number(existing.amount_cents) > 0
+    ) {
+      const msg = `${input.source}: quarantined deal "${deal.title}" — changing currency from ${existing.currency} to ${deal.currency} requires an explicit amount (existing amount_cents=${existing.amount_cents})`;
+      warnings.push(msg);
+      conflicts.push({
+        object: 'deal',
+        reason: 'CURRENCY_CHANGE_REQUIRES_AMOUNT',
+        incoming_title: deal.title,
+        incoming_external_id: deal.ext_id,
+        incoming_currency: deal.currency,
+        company_id: deal.company_id,
+        message: msg,
+        matched_ids: [existing.id],
+        existing_external_ids: collectExternalIds(extRefKey, existing.external_refs, existing.ext_id),
+        action: 'skipped',
+      });
+      continue;
+    }
+
+    let nextAmountCents = deal.has_amount ? deal.amount_cents : null;
+    if (deal.has_amount && deal.raw_amount_text !== null) {
+      const targetCcy = deal.has_currency && deal.currency ? deal.currency : existing.currency;
+      const reparsed = parseCanonicalMoney({
+        rawAmount: deal.raw_amount_text,
+        rawCurrency: targetCcy,
+        numberFormat: input.numberFormat,
+        alreadyMinorUnits: deal.amount_is_minor_units,
+      });
+      if (!reparsed.ok || reparsed.minorUnits === undefined) {
+        const msg = `${input.source}: deal "${deal.title}" (amount): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`;
+        warnings.push(msg);
+        conflicts.push({
+          object: 'deal',
+          reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+          incoming_title: deal.title,
+          incoming_external_id: deal.ext_id,
+          incoming_currency: targetCcy,
+          incoming_amount: deal.raw_amount_text,
+          company_id: deal.company_id,
+          message: msg,
+          matched_ids: [existing.id],
+          existing_external_ids: collectExternalIds(extRefKey, existing.external_refs, existing.ext_id),
+          action: 'skipped',
+        });
+        continue;
+      }
+      nextAmountCents = reparsed.minorUnits;
+    } else if (deal.amount_deferred_error) {
+      const err = deal.amount_deferred_error;
+      warnings.push(err.message);
+      conflicts.push({
+        object: 'deal',
+        reason: err.reason,
+        incoming_title: deal.title,
+        incoming_external_id: deal.ext_id,
+        incoming_currency: deal.currency ?? existing.currency,
+        incoming_amount: err.rawAmount ?? err.amount,
+        company_id: deal.company_id,
+        message: err.message,
+        matched_ids: [existing.id],
+        existing_external_ids: collectExternalIds(extRefKey, existing.external_refs, existing.ext_id),
+        action: 'skipped',
+      });
+      continue;
+    }
+
+    if (deal.has_stage) {
+      if (
+        deal.stage_warning_deferred &&
+        deal.source_stage &&
+        !isImportedDealStageMatched(
+          deal.source_stage,
+          effectivePipeline,
+          stagesByPipeline.get(effectivePipeline),
+          input.stageMap,
+        )
+      ) {
+        const msg = `${input.source}: quarantined deal "${deal.title}" with unmapped stage "${deal.source_stage}" for pipeline "${effectivePipeline}" (provide explicit stage_map)`;
+        warnings.push(msg);
+        conflicts.push({
+          object: 'deal',
+          reason: 'unmapped_stage',
+          incoming_title: deal.title,
+          incoming_external_id: deal.ext_id,
+          incoming_stage: deal.source_stage,
+          company_id: deal.company_id,
+          message: msg,
+          matched_ids: [existing.id],
+          existing_external_ids: collectExternalIds(extRefKey, existing.external_refs, existing.ext_id),
+          action: 'skipped',
+        });
+        continue;
+      }
+      const resolved = resolveStageAndProb(
+        effectivePipeline,
+        deal.stage_slug ?? 'qualification',
+        deal.status ?? 'open',
+        deal.source_stage,
+      );
+      nextStageSlug = resolved.stageSlug;
+      nextStatus = resolved.status;
+      const stageChanged =
+        resolved.stageSlug !== existing.stage_slug || effectivePipeline !== existing.pipeline_slug;
+      if (!deal.has_probability && stageChanged) {
+        nextProbabilityBps = resolved.probabilityBps;
+      }
+    } else if (nextPipelineSlug !== null && nextPipelineSlug !== existing.pipeline_slug) {
+      const targetStages = [...(stagesByPipeline.get(effectivePipeline) ?? [])].sort(
+        (a, b) => (a.position ?? 0) - (b.position ?? 0),
+      );
+      const firstOpen =
+        targetStages.find((st) => st.stage_category !== 'won' && st.stage_category !== 'lost') ??
+        targetStages[0];
+      if (firstOpen) {
+        nextStageSlug = firstOpen.slug;
+        nextStatus =
+          firstOpen.stage_category === 'won' || firstOpen.stage_category === 'lost'
+            ? firstOpen.stage_category
+            : 'open';
+        if (!deal.has_probability) {
+          nextProbabilityBps = deriveImportedDealProbabilityBps(nextStatus, firstOpen.probability_bps);
+        }
+        warnings.push(
+          `${input.source}: deal "${deal.title}" changed pipeline from "${existing.pipeline_slug}" to "${effectivePipeline}" without a stage; defaulted stage to "${firstOpen.slug}"`,
+        );
+      } else {
+        warnings.push(
+          `${input.source}: deal "${deal.title}" changed pipeline from "${existing.pipeline_slug}" to "${effectivePipeline}" without a stage, and target pipeline has no configured stages`,
+        );
+      }
+    }
+
+    const nextCurrency = deal.has_currency ? deal.currency : null;
+    const nextCloseDate = deal.has_close_date ? deal.close_date : null;
+    const stageChanged =
+      (nextStageSlug !== null && nextStageSlug !== existing.stage_slug) ||
+      (nextPipelineSlug !== null && nextPipelineSlug !== existing.pipeline_slug);
+    const effStatus = nextStatus ?? existing.status;
+    const effProb = nextProbabilityBps ?? Number(existing.probability_bps);
+    const nextForecastCategory: DealForecastCategory | null =
+      stageChanged || nextStatus !== null || (effStatus === 'open' && existing.forecast_category === 'closed')
+        ? deriveCanonicalForecastCategory(effStatus, effProb)
+        : null;
+
+    const effCurrency = nextCurrency ?? existing.currency;
+    const effAmount = nextAmountCents ?? Number(existing.amount_cents);
+    const effWonDate = nextCloseDate ?? existing.won_date ?? existing.close_date ?? null;
+    totalDealAmountByCurrency[effCurrency] = (totalDealAmountByCurrency[effCurrency] ?? 0) + effAmount;
+    recordWonRevenue(txCtx, effStatus, effWonDate, effCurrency, effAmount);
+    recordStageDistribution(txCtx, {
+      sourceStage: deal.source_stage ?? existing.stage_slug,
+      pipelineSlug: effectivePipeline,
+      stageSlug: nextStageSlug ?? existing.stage_slug,
+      status: effStatus,
+      currency: effCurrency,
+      amountCents: effAmount,
+    });
+
+    resolvedUpdates.push({
+      existing,
+      deal,
+      nextPipelineSlug,
+      nextStageSlug,
+      nextStatus,
+      nextForecastCategory,
+      stageChanged,
+      nextAmountCents,
+      nextCurrency,
+      nextProbabilityBps,
+      nextCloseDate,
+    });
+  }
+
+  const resolvedInserts: Array<{
+    deal: PreparedDeal;
+    pipelineSlug: string;
+    stageSlug: string;
+    status: 'open' | 'won' | 'lost';
+    forecastCategory: DealForecastCategory;
+    amountCents: number;
+    currency: string;
+    probabilityBps: number;
+  }> = [];
+  for (const deal of dealsToInsert) {
+    let reconciledAmountCents = deal.has_amount ? deal.amount_cents : 0;
+    if (deal.has_amount && deal.raw_amount_text !== null) {
+      const targetCcy = deal.has_currency && deal.currency ? deal.currency : undefined;
+      const reparsed = parseCanonicalMoney({
+        rawAmount: deal.raw_amount_text,
+        rawCurrency: targetCcy,
+        numberFormat: input.numberFormat,
+        alreadyMinorUnits: deal.amount_is_minor_units,
+      });
+      if (!reparsed.ok || reparsed.minorUnits === undefined) {
+        const msg = `${input.source}: deal "${deal.title}" (amount): ${reparsed.error ?? reparsed.warning ?? 'invalid monetary value'}`;
+        warnings.push(msg);
+        conflicts.push({
+          object: 'deal',
+          reason: reparsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+          incoming_title: deal.title,
+          incoming_external_id: deal.ext_id,
+          incoming_currency: targetCcy ?? 'USD',
+          incoming_amount: deal.raw_amount_text,
+          company_id: deal.company_id,
+          message: msg,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
+      }
+      reconciledAmountCents = reparsed.minorUnits;
+    } else if (deal.amount_deferred_error) {
+      const err = deal.amount_deferred_error;
+      warnings.push(err.message);
+      conflicts.push({
+        object: 'deal',
+        reason: err.reason,
+        incoming_title: deal.title,
+        incoming_external_id: deal.ext_id,
+        incoming_currency: deal.currency ?? 'USD',
+        incoming_amount: err.rawAmount ?? err.amount ?? deal.raw_amount_text ?? undefined,
+        company_id: deal.company_id,
+        message: err.message,
+        matched_ids: [],
+        existing_external_ids: [],
+        action: 'skipped',
+      });
+      continue;
+    }
+    const insertPipeline = deal.pipeline_slug ?? defaultPipeline;
+    if (
+      deal.stage_warning_deferred &&
+      deal.source_stage &&
+      !isImportedDealStageMatched(
+        deal.source_stage,
+        insertPipeline,
+        stagesByPipeline.get(insertPipeline),
+        input.stageMap,
+      )
+    ) {
+      const msg = `${input.source}: quarantined deal "${deal.title}" with unmapped stage "${deal.source_stage}" for pipeline "${insertPipeline}" (provide explicit stage_map)`;
+      warnings.push(msg);
+      conflicts.push({
+        object: 'deal',
+        reason: 'unmapped_stage',
+        incoming_title: deal.title,
+        incoming_external_id: deal.ext_id,
+        incoming_stage: deal.source_stage,
+        company_id: deal.company_id,
+        message: msg,
+        matched_ids: [],
+        existing_external_ids: [],
+        action: 'skipped',
+      });
+      continue;
+    }
+    const resolved = resolveStageAndProb(
+      insertPipeline,
+      deal.stage_slug ?? 'qualification',
+      deal.status ?? 'open',
+      deal.source_stage,
+    );
+    const insertProbabilityBps = deal.has_probability ? deal.probability_bps! : resolved.probabilityBps;
+    const insertAmountCents = deal.has_amount ? (reconciledAmountCents ?? 0) : 0;
+    const insertCurrency = deal.has_currency ? deal.currency! : 'USD';
+    const insertForecastCategory = deriveCanonicalForecastCategory(resolved.status, insertProbabilityBps);
+
+    totalDealAmountByCurrency[insertCurrency] =
+      (totalDealAmountByCurrency[insertCurrency] ?? 0) + insertAmountCents;
+    recordWonRevenue(txCtx, resolved.status, deal.close_date, insertCurrency, insertAmountCents);
+    recordStageDistribution(txCtx, {
+      sourceStage: deal.source_stage,
+      pipelineSlug: insertPipeline,
+      stageSlug: resolved.stageSlug,
+      status: resolved.status,
+      currency: insertCurrency,
+      amountCents: insertAmountCents,
+    });
+
+    resolvedInserts.push({
+      deal,
+      pipelineSlug: insertPipeline,
+      stageSlug: resolved.stageSlug,
+      status: resolved.status,
+      forecastCategory: insertForecastCategory,
+      amountCents: insertAmountCents,
+      currency: insertCurrency,
+      probabilityBps: insertProbabilityBps,
+    });
+  }
+
+  dealsUpdated = resolvedUpdates.length;
+  dealsCreated = resolvedInserts.length;
+
+  if (!dryRun) {
+    if (resolvedUpdates.length > 0) {
+      const res = await client.query<{
+        id: string;
+        title: string;
+        pipeline_slug: string;
+        stage_slug: string;
+        status: string;
+        forecast_category: string;
+        amount_cents: string;
+        currency: string;
+        probability_bps: number;
+        close_date: string | null;
+        company_id: string | null;
+        primary_person_id: string | null;
+      }>(
+        `UPDATE public.crm_deals AS d
+         SET title = COALESCE(NULLIF(u.title, ''), d.title),
+             pipeline_slug = COALESCE(u.pipeline_slug, d.pipeline_slug),
+             stage_slug = COALESCE(u.stage_slug, d.stage_slug),
+             status = COALESCE(u.status, d.status),
+             won_at = CASE
+               WHEN COALESCE(u.status, d.status) = 'won' THEN
+                 CASE
+                   WHEN u.close_date IS NOT NULL THEN (u.close_date::timestamp AT TIME ZONE 'UTC')
+                   ELSE COALESCE(
+                     d.won_at,
+                     CASE WHEN d.close_date IS NOT NULL THEN (d.close_date::timestamp AT TIME ZONE 'UTC') ELSE NULL END
+                   )
+                 END
+               ELSE NULL
+             END,
+             forecast_category = COALESCE(u.forecast_category, d.forecast_category),
+             amount_cents = COALESCE(u.amount_cents, d.amount_cents),
+             currency = COALESCE(u.currency, d.currency),
+             probability_bps = COALESCE(u.probability_bps, d.probability_bps),
+             close_date = COALESCE(u.close_date, d.close_date),
+             company_id = COALESCE(u.company_id, d.company_id),
+             primary_person_id = COALESCE(u.person_id, d.primary_person_id),
+             stage_entered_at = CASE WHEN u.stage_changed THEN now() ELSE d.stage_entered_at END,
+             custom_fields = CASE
+               WHEN u.custom_fields ? 'external_refs' THEN
+                 (d.custom_fields || u.custom_fields) ||
+                 jsonb_build_object(
+                   'external_refs',
+                   COALESCE(d.custom_fields->'external_refs', '{}'::jsonb) ||
+                   COALESCE(u.custom_fields->'external_refs', '{}'::jsonb)
+                 )
+               ELSE d.custom_fields || u.custom_fields
+             END,
+             updated_at = now()
+         FROM unnest(
+           $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::text[], $8::smallint[], $9::date[], $10::uuid[], $11::uuid[], $12::jsonb[], $13::text[], $14::boolean[]
+         ) AS u(id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, person_id, custom_fields, forecast_category, stage_changed)
+         WHERE d.id = u.id
+         RETURNING d.id, d.title, d.pipeline_slug, d.stage_slug, d.status, d.forecast_category, d.amount_cents::text, d.currency, d.probability_bps, d.close_date::text, d.company_id, d.primary_person_id`,
+        [
+          resolvedUpdates.map((x) => x.existing.id),
+          resolvedUpdates.map((x) => x.deal.title),
+          resolvedUpdates.map((x) => x.nextPipelineSlug),
+          resolvedUpdates.map((x) => x.nextStageSlug),
+          resolvedUpdates.map((x) => x.nextStatus),
+          resolvedUpdates.map((x) => x.nextAmountCents),
+          resolvedUpdates.map((x) => x.nextCurrency),
+          resolvedUpdates.map((x) => x.nextProbabilityBps),
+          resolvedUpdates.map((x) => x.nextCloseDate),
+          resolvedUpdates.map((x) => x.deal.company_id),
+          resolvedUpdates.map((x) => x.deal.person_id),
+          resolvedUpdates.map((x) => JSON.stringify(x.deal.custom_fields)),
+          resolvedUpdates.map((x) => x.nextForecastCategory),
+          resolvedUpdates.map((x) => x.stageChanged),
+        ],
+      );
+      const afterById = new Map(res.rows.map((r) => [r.id, r]));
+      for (const x of resolvedUpdates) {
+        const after = afterById.get(x.existing.id);
+        if (!after) continue;
+        for (const secCompanyId of x.deal.secondaryCompanyIds) {
+          if (secCompanyId === after.company_id) continue;
+          queueSecondaryLink(txCtx, {
+            relationSlug: 'associated_company',
+            sourceObjectSlug: 'deal',
+            sourceRecordId: after.id,
+            targetObjectSlug: 'company',
+            targetRecordId: secCompanyId,
+            role: 'secondary',
+            metadata: { migrated_from: input.source, import_batch_id: importBatchId },
+          });
+        }
+        for (const secPersonId of x.deal.secondaryPersonIds) {
+          if (secPersonId === after.primary_person_id) continue;
+          queueSecondaryLink(txCtx, {
+            relationSlug: 'deal_buying_committee',
+            sourceObjectSlug: 'deal',
+            sourceRecordId: after.id,
+            targetObjectSlug: 'person',
+            targetRecordId: secPersonId,
+            role: 'stakeholder',
+            metadata: { migrated_from: input.source, import_batch_id: importBatchId },
+          });
+        }
+        auditObjSlugs.push('deal');
+        auditRecIds.push(after.id);
+        auditActions.push('record.updated');
+        auditChanges.push(
+          JSON.stringify({
+            import_batch_id: importBatchId,
+            migration_source: input.source,
+            before: {
+              title: x.existing.title,
+              pipeline_slug: x.existing.pipeline_slug,
+              stage_slug: x.existing.stage_slug,
+              status: x.existing.status,
+              amount_cents: Number(x.existing.amount_cents),
+              currency: x.existing.currency,
+              probability_bps: Number(x.existing.probability_bps),
+              close_date: x.existing.close_date,
+              company_id: x.existing.company_id,
+              primary_person_id: x.existing.primary_person_id,
+            },
+            after: {
+              title: after.title,
+              pipeline_slug: after.pipeline_slug,
+              stage_slug: after.stage_slug,
+              status: after.status,
+              amount_cents: Number(after.amount_cents),
+              currency: after.currency,
+              probability_bps: Number(after.probability_bps),
+              close_date: after.close_date,
+              company_id: after.company_id,
+              primary_person_id: after.primary_person_id,
+            },
+          }),
+        );
+      }
+    }
+
+    if (resolvedInserts.length > 0) {
+      assertNetNewQuota(txCtx, resolvedInserts.length);
+      const res = await client.query<{
+        id: string;
+        title: string;
+        pipeline_slug: string;
+        stage_slug: string;
+        status: string;
+        forecast_category: string;
+        amount_cents: string;
+        currency: string;
+        probability_bps: number;
+        close_date: string | null;
+        company_id: string | null;
+        primary_person_id: string | null;
+      }>(
+        `INSERT INTO public.crm_deals
+          (org_id, title, pipeline_slug, stage_slug, status, won_at, forecast_category, amount_cents, currency, probability_bps, close_date, company_id, primary_person_id, owner_id, visibility_scope, custom_fields)
+         SELECT $1, u.title, u.pipeline_slug, u.stage_slug, u.status,
+                CASE WHEN u.status = 'won' AND u.close_date IS NOT NULL THEN (u.close_date::timestamp AT TIME ZONE 'UTC') ELSE NULL END,
+                u.forecast_category, u.amount_cents, u.currency, u.probability_bps, u.close_date, u.company_id, u.person_id, u.owner_id, 'org', u.custom_fields
+         FROM unnest(
+           $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::text[], $8::smallint[], $9::date[], $10::uuid[], $11::uuid[], $12::text[], $13::jsonb[], $14::text[]
+         ) AS u(title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, person_id, owner_id, custom_fields, forecast_category)
+         RETURNING id, title, pipeline_slug, stage_slug, status, forecast_category, amount_cents::text, currency, probability_bps, close_date::text, company_id, primary_person_id`,
+        [
+          ctx.orgId,
+          resolvedInserts.map((x) => x.deal.title),
+          resolvedInserts.map((x) => x.pipelineSlug),
+          resolvedInserts.map((x) => x.stageSlug),
+          resolvedInserts.map((x) => x.status),
+          resolvedInserts.map((x) => x.amountCents),
+          resolvedInserts.map((x) => x.currency),
+          resolvedInserts.map((x) => x.probabilityBps),
+          resolvedInserts.map((x) => x.deal.close_date),
+          resolvedInserts.map((x) => x.deal.company_id),
+          resolvedInserts.map((x) => x.deal.person_id),
+          resolvedInserts.map(() => migCtx.actorId),
+          resolvedInserts.map((x) => JSON.stringify(x.deal.custom_fields)),
+          resolvedInserts.map((x) => x.forecastCategory),
+        ],
+      );
+      res.rows.forEach((r, idx) => {
+        txCtx.netInsertedRecords += 1;
+        const srcDeal = resolvedInserts[idx]?.deal;
+        if (srcDeal) {
+          for (const secCompanyId of srcDeal.secondaryCompanyIds) {
+            if (secCompanyId === r.company_id) continue;
+            queueSecondaryLink(txCtx, {
+              relationSlug: 'associated_company',
+              sourceObjectSlug: 'deal',
+              sourceRecordId: r.id,
+              targetObjectSlug: 'company',
+              targetRecordId: secCompanyId,
+              role: 'secondary',
+              metadata: { migrated_from: input.source, import_batch_id: importBatchId },
+            });
+          }
+          for (const secPersonId of srcDeal.secondaryPersonIds) {
+            if (secPersonId === r.primary_person_id) continue;
+            queueSecondaryLink(txCtx, {
+              relationSlug: 'deal_buying_committee',
+              sourceObjectSlug: 'deal',
+              sourceRecordId: r.id,
+              targetObjectSlug: 'person',
+              targetRecordId: secPersonId,
+              role: 'stakeholder',
+              metadata: { migrated_from: input.source, import_batch_id: importBatchId },
+            });
+          }
+        }
+        auditObjSlugs.push('deal');
+        auditRecIds.push(r.id);
+        auditActions.push('record.created');
+        auditChanges.push(
+          JSON.stringify({
+            import_batch_id: importBatchId,
+            migration_source: input.source,
+            before: null,
+            after: {
+              title: r.title,
+              pipeline_slug: r.pipeline_slug,
+              stage_slug: r.stage_slug,
+              status: r.status,
+              amount_cents: Number(r.amount_cents),
+              currency: r.currency,
+              probability_bps: Number(r.probability_bps),
+              close_date: r.close_date,
+              company_id: r.company_id,
+              primary_person_id: r.primary_person_id,
+            },
+          }),
+        );
+      });
+    }
+  }
+
+  return { dealsCreated, dealsUpdated };
+}
