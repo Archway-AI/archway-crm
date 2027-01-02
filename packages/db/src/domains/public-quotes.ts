@@ -55,6 +55,46 @@ export async function acceptPublicQuoteOnClient(
   const dealId = String(existing.deal_id);
   const outboxEffectKey = `quote_accept:${quoteId}`;
 
+  // Lock linked deal FOR UPDATE and fail closed if archived or merged before mutating quote/deal.
+  const dealRes = await client.query<{
+    id: string;
+    pipeline_slug: string | null;
+    status: string;
+    archived_at: Date | string | null;
+    merged_into_id: string | null;
+  }>(
+    `SELECT d.id,
+            d.pipeline_slug,
+            d.status,
+            d.archived_at,
+            (
+              SELECT r.merged_into_id::text
+              FROM public.crm_record_redirects r
+              WHERE r.org_id = d.org_id
+                AND r.object_slug = 'deal'
+                AND r.merged_from_id = d.id
+              LIMIT 1
+            ) AS merged_into_id
+     FROM public.crm_deals d
+     WHERE d.id = $1
+     FOR UPDATE`,
+    [dealId],
+  );
+  const lockedDeal = dealRes.rows[0];
+  if (!lockedDeal || lockedDeal.archived_at != null || lockedDeal.merged_into_id != null) {
+    throw new CrmDomainError(
+      409,
+      'DEAL_ARCHIVED_OR_MERGED',
+      `Quote '${quoteId}' cannot be accepted because its linked deal has been archived or merged`,
+      {
+        quote_id: quoteId,
+        deal_id: dealId,
+        archived_at: lockedDeal?.archived_at ? new Date(String(lockedDeal.archived_at)).toISOString() : null,
+        merged_into_id: lockedDeal?.merged_into_id ?? null,
+      },
+    );
+  }
+
   const qRes = await client.query<Record<string, unknown>>(
     `UPDATE public.crm_quotes
      SET status = 'accepted', signed_at = now(), updated_at = now()
@@ -111,13 +151,8 @@ export async function acceptPublicQuoteOnClient(
   let dealTransitionedToWon = false;
   let wonStageSlug: string | null = null;
   if (input.mark_deal_won !== false) {
-    const dealRes = await client.query<{ id: string; pipeline_slug: string | null; status: string }>(
-      `SELECT id, pipeline_slug, status FROM public.crm_deals WHERE id = $1 FOR UPDATE`,
-      [dealId],
-    );
-    const deal = dealRes.rows[0];
-    if (deal && String(deal.status) !== 'won') {
-      wonStageSlug = await resolvePipelineWonStageSlug(client, deal.pipeline_slug);
+    if (String(lockedDeal.status) !== 'won') {
+      wonStageSlug = await resolvePipelineWonStageSlug(client, lockedDeal.pipeline_slug);
       await client.query(
         `UPDATE public.crm_deals
          SET status = 'won',
@@ -129,7 +164,8 @@ export async function acceptPublicQuoteOnClient(
              currency = $4,
              stage_entered_at = now(),
              updated_at = now()
-         WHERE id = $1`,
+         WHERE id = $1
+           AND archived_at IS NULL`,
         [dealId, wonStageSlug, Number(quote.total_cents), quoteCurrency],
       );
       dealTransitionedToWon = true;
@@ -526,18 +562,32 @@ export async function acceptPublicQuote(
 
   const txResult = await withOrgTx(pool, orgId, async (client) => {
     // Lock the parent deal row FIRST (then all sibling quotes in deterministic ID order)
-    // to serialize competing quote acceptances / declines on the same deal without deadlocks.
-    const dealLockRes = await client.query<{ deal_id: string }>(
-      `SELECT d.id AS deal_id
+    // to serialize competing quote acceptances / declines / deal merges without deadlocks.
+    const dealLockRes = await client.query<{
+      deal_id: string;
+      archived_at: Date | string | null;
+      merged_into_id: string | null;
+    }>(
+      `SELECT d.id AS deal_id,
+              d.archived_at,
+              (
+                SELECT r.merged_into_id::text
+                FROM public.crm_record_redirects r
+                WHERE r.org_id = d.org_id
+                  AND r.object_slug = 'deal'
+                  AND r.merged_from_id = d.id
+                LIMIT 1
+              ) AS merged_into_id
        FROM public.crm_deals d
        WHERE d.id = (SELECT q.deal_id FROM public.crm_quotes q WHERE q.id = $1)
        FOR UPDATE`,
       [quoteId],
     );
-    if (dealLockRes.rows[0]?.deal_id) {
+    const dealLock = dealLockRes.rows[0];
+    if (dealLock?.deal_id) {
       await client.query(
         `SELECT id FROM public.crm_quotes WHERE deal_id = $1 ORDER BY id ASC FOR UPDATE`,
-        [dealLockRes.rows[0].deal_id],
+        [dealLock.deal_id],
       );
     }
 
@@ -550,6 +600,19 @@ export async function acceptPublicQuote(
 
     const existingStatus = String(existing.status ?? '');
     const dealId = String(existing.deal_id);
+    if (!dealLock || dealLock.archived_at != null || dealLock.merged_into_id != null) {
+      throw new CrmDomainError(
+        409,
+        'DEAL_ARCHIVED_OR_MERGED',
+        `Quote '${quoteId}' cannot be accepted because its linked deal has been archived or merged`,
+        {
+          quote_id: quoteId,
+          deal_id: dealId,
+          archived_at: dealLock?.archived_at ? new Date(String(dealLock.archived_at)).toISOString() : null,
+          merged_into_id: dealLock?.merged_into_id ?? null,
+        },
+      );
+    }
     if (existingStatus === 'accepted') {
       const existingSignersRes = await client.query<QuoteSignerRow>(
         `SELECT * FROM public.crm_quote_signers WHERE quote_id = $1 ORDER BY signing_order, id`,

@@ -47,8 +47,17 @@ export interface QueryRecordsResponse<T = Record<string, unknown>> {
 }
 
 export interface IterateRecordsOptions extends QueryRecordsOptions {
-  /** Maximum pages to fetch before stopping (default 100). */
+  /**
+   * Optional upper bound on pages fetched. Omit to exhaust all pages.
+   * When set and the server still returns a `nextCursor` on the final allowed page,
+   * throws `PaginationLimitExceededError` (carrying `nextCursor`) unless `allowTruncate: true`.
+   */
   maxPages?: number;
+  /**
+   * When `true` alongside `maxPages`, stops silently at `maxPages` instead of throwing
+   * `PaginationLimitExceededError`. Defaults to `false`.
+   */
+  allowTruncate?: boolean;
 }
 
 export interface ListInboxThreadsOptions {
@@ -81,6 +90,39 @@ export class CrmApiError extends Error {
   ) {
     super(message);
     this.name = 'CrmApiError';
+  }
+}
+
+export class PaginationCursorLoopError extends Error {
+  readonly code = 'PAGINATION_CURSOR_LOOP' as const;
+  constructor(
+    public readonly cursor: RecordQueryCursor | string,
+    public readonly pagesFetched: number,
+    public readonly itemsYielded: number,
+    message?: string,
+  ) {
+    super(
+      message ??
+        `Pagination aborted after ${pagesFetched} page(s) (${itemsYielded} items): server returned a repeating cursor`,
+    );
+    this.name = 'PaginationCursorLoopError';
+  }
+}
+
+export class PaginationLimitExceededError extends Error {
+  readonly code = 'PAGINATION_LIMIT_EXCEEDED' as const;
+  constructor(
+    public readonly maxPages: number,
+    public readonly nextCursor: RecordQueryCursor | string,
+    public readonly pagesFetched: number,
+    public readonly itemsYielded: number,
+    message?: string,
+  ) {
+    super(
+      message ??
+        `Pagination stopped at maxPages=${maxPages} after yielding ${itemsYielded} item(s) with more pages remaining; pass nextCursor to resume or allowTruncate: true`,
+    );
+    this.name = 'PaginationLimitExceededError';
   }
 }
 
@@ -223,27 +265,52 @@ export function createCrmClient(cfg: CrmClientConfig) {
       slug: string,
       opts: IterateRecordsOptions = {},
     ): AsyncGenerator<T, void, undefined> {
-      const { maxPages = 100, cursor: initialCursor, ...rest } = opts;
-      const cap = Math.max(1, Math.floor(maxPages));
+      const { maxPages, allowTruncate = false, cursor: initialCursor, ...rest } = opts;
+      let cap: number | null = null;
+      if (maxPages !== undefined) {
+        if (!Number.isInteger(maxPages) || maxPages < 1) {
+          throw new RangeError('maxPages must be a positive integer');
+        }
+        cap = maxPages;
+      }
+
       let cursor: RecordQueryCursor | string | null | undefined = initialCursor;
-      let prevCursorKey: string | null =
-        initialCursor != null && initialCursor !== '' ? canonicalJsonKey(initialCursor) : null;
-      for (let page = 0; page < cap; page += 1) {
+      const seenCursorKeys = new Set<string>();
+      if (initialCursor != null && initialCursor !== '') {
+        seenCursorKeys.add(canonicalJsonKey(initialCursor));
+      }
+
+      let pagesFetched = 0;
+      let itemsYielded = 0;
+      while (true) {
         const body: QueryRecordsOptions = cursor !== undefined ? { ...rest, cursor } : { ...rest };
         const res = await request<QueryRecordsResponse<T>>(
           'POST',
           `/v1/objects/${encodeURIComponent(slug)}/query`,
           { body },
         );
+        pagesFetched += 1;
         const rows = Array.isArray(res.rows) ? res.rows : [];
         for (const row of rows) {
+          itemsYielded += 1;
           yield row;
         }
-        if (!res.nextCursor) break;
-        const nextCursorKey = canonicalJsonKey(res.nextCursor);
-        if (nextCursorKey === prevCursorKey) break;
-        prevCursorKey = nextCursorKey;
-        cursor = res.nextCursor;
+        const nextCursor =
+          res.nextCursor ??
+          ((res as unknown as { next_cursor?: RecordQueryCursor | null }).next_cursor ?? null);
+        if (!nextCursor) break;
+
+        const nextCursorKey = canonicalJsonKey(nextCursor);
+        if (seenCursorKeys.has(nextCursorKey)) {
+          throw new PaginationCursorLoopError(nextCursor, pagesFetched, itemsYielded);
+        }
+        seenCursorKeys.add(nextCursorKey);
+
+        if (cap !== null && pagesFetched >= cap) {
+          if (allowTruncate) break;
+          throw new PaginationLimitExceededError(cap, nextCursor, pagesFetched, itemsYielded);
+        }
+        cursor = nextCursor;
       }
     },
     createRecord: (slug: string, data: Record<string, unknown>, idempotencyKey?: string) =>
@@ -747,8 +814,16 @@ export function createCrmClient(cfg: CrmClientConfig) {
       path: string,
       opts?: { body?: unknown; expectText?: boolean },
     ) => request<T>(method, path, opts ?? {})),
-    ...createPlatformExtendedSdkMethods(<T>(method: string, path: string, body?: unknown) =>
-      request<T>(method, path, body !== undefined ? { body } : {}),
+    ...createPlatformExtendedSdkMethods(<T>(
+      method: string,
+      path: string,
+      body?: unknown,
+      opts?: { idempotencyKey?: string },
+    ) =>
+      request<T>(method, path, {
+        ...(body !== undefined ? { body } : {}),
+        ...(opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}),
+      }),
     ),
   };
 }

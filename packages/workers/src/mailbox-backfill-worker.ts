@@ -39,10 +39,18 @@ export interface MailboxBackfillTickResult {
   rateLimited: boolean;
   retryAfterAt: string | null;
   timeBudgetExceeded: boolean;
+  budget_exceeded: boolean;
   elapsedMs: number;
   relationshipsRecomputed: number;
   job: MailboxBackfillJobRow | null;
   errors: string[];
+}
+
+interface GmailCheckpointState {
+  provider: 'gmail';
+  pageToken: string | null;
+  pending_message_ids: string[];
+  pending_next_page_token: string | null;
 }
 
 interface M365CheckpointState {
@@ -69,8 +77,27 @@ function readM365Checkpoint(raw: Record<string, unknown>): M365CheckpointState {
   };
 }
 
-function readGmailPageToken(raw: Record<string, unknown>): string | null {
-  return typeof raw.pageToken === 'string' && raw.pageToken.trim() ? raw.pageToken.trim() : null;
+function readGmailCheckpoint(raw: Record<string, unknown>): GmailCheckpointState {
+  const pageToken =
+    typeof raw.pageToken === 'string' && raw.pageToken.trim() ? raw.pageToken.trim() : null;
+  const rawPending = Array.isArray(raw.pending_message_ids) ? raw.pending_message_ids : [];
+  const pending_message_ids = [
+    ...new Set(
+      rawPending
+        .map((id) => (typeof id === 'string' ? id.trim() : ''))
+        .filter((id) => id.length > 0),
+    ),
+  ];
+  const pending_next_page_token =
+    typeof raw.pending_next_page_token === 'string' && raw.pending_next_page_token.trim()
+      ? raw.pending_next_page_token.trim()
+      : null;
+  return {
+    provider: 'gmail',
+    pageToken,
+    pending_message_ids,
+    pending_next_page_token,
+  };
 }
 
 /**
@@ -94,6 +121,7 @@ export async function runOrgMailboxBackfillTick(
   const nowFn = opts.now ?? (() => new Date());
   const monotonicNowMs = opts.monotonicNowMs ?? (() => performance.now());
   const tickStartMs = monotonicNowMs();
+  const deadlineMs = tickStartMs + maxTickDurationMs;
   const elapsedMs = () => Math.max(0, Math.round(monotonicNowMs() - tickStartMs));
   const fetchImpl = opts.fetchImpl ?? deps.backfillFetch;
   const gmailBaseUrl = opts.gmailBaseUrl ?? deps.gmailBackfillBaseUrl;
@@ -125,6 +153,7 @@ export async function runOrgMailboxBackfillTick(
       rateLimited: false,
       retryAfterAt: null,
       timeBudgetExceeded: false,
+      budget_exceeded: false,
       elapsedMs: elapsedMs(),
       relationshipsRecomputed: 0,
       job: null,
@@ -160,6 +189,7 @@ export async function runOrgMailboxBackfillTick(
       rateLimited: false,
       retryAfterAt: null,
       timeBudgetExceeded: false,
+      budget_exceeded: false,
       elapsedMs: elapsedMs(),
       relationshipsRecomputed: 0,
       job: failed ?? currentJob,
@@ -188,6 +218,7 @@ export async function runOrgMailboxBackfillTick(
       rateLimited: false,
       retryAfterAt: null,
       timeBudgetExceeded: false,
+      budget_exceeded: false,
       elapsedMs: elapsedMs(),
       relationshipsRecomputed: 0,
       job: failed ?? currentJob,
@@ -227,6 +258,7 @@ export async function runOrgMailboxBackfillTick(
         rateLimited: false,
         retryAfterAt: null,
         timeBudgetExceeded: false,
+        budget_exceeded: false,
         elapsedMs: elapsedMs(),
         relationshipsRecomputed: 0,
         job: failed ?? currentJob,
@@ -255,6 +287,7 @@ export async function runOrgMailboxBackfillTick(
         rateLimited: false,
         retryAfterAt: null,
         timeBudgetExceeded: false,
+        budget_exceeded: false,
         elapsedMs: elapsedMs(),
         relationshipsRecomputed: 0,
         job: failed ?? currentJob,
@@ -280,7 +313,7 @@ export async function runOrgMailboxBackfillTick(
     currentJob.messages_imported < currentJob.max_messages &&
     !finishedOrStopped
   ) {
-    if (pagesProcessed > 0 && monotonicNowMs() - tickStartMs >= maxTickDurationMs) {
+    if (pagesProcessed > 0 && monotonicNowMs() >= deadlineMs) {
       timeBudgetExceeded = true;
       finishedOrStopped = true;
       break;
@@ -291,14 +324,18 @@ export async function runOrgMailboxBackfillTick(
 
     try {
       if (currentJob.provider === 'gmail') {
-        const pageToken = readGmailPageToken(currentJob.checkpoint_json);
+        const gmailCp = readGmailCheckpoint(currentJob.checkpoint_json);
         const page = await fetchGmailBackfillPage({
           accessToken: accessToken!,
           anchorAt: currentJob.anchor_at,
           sinceAt: currentJob.since_at,
-          pageToken,
+          pageToken: gmailCp.pageToken,
+          pendingMessageIds: gmailCp.pending_message_ids,
+          pendingNextPageToken: gmailCp.pending_next_page_token,
           maxResults: Math.min(100, pageBudget),
           privacyTier: tier,
+          deadlineMs,
+          monotonicNowMs,
           baseUrl: gmailBaseUrl,
           fetchImpl,
           now: nowFn,
@@ -321,16 +358,26 @@ export async function runOrgMailboxBackfillTick(
           for (const pid of ingested.updatedPeopleIds) touchedPersonIds.add(pid);
         }
 
-        const nextCheckpoint: Record<string, unknown> = {
-          provider: 'gmail',
-          pageToken: page.nextPageToken,
-        };
+        const hasPendingIds = Array.isArray(page.pendingMessageIds) && page.pendingMessageIds.length > 0;
+        const nextCheckpoint: Record<string, unknown> = hasPendingIds
+          ? {
+              provider: 'gmail',
+              pageToken: gmailCp.pageToken,
+              pending_message_ids: page.pendingMessageIds,
+              pending_next_page_token: page.pendingNextPageToken,
+            }
+          : {
+              provider: 'gmail',
+              pageToken: page.nextPageToken,
+              pending_message_ids: [],
+              pending_next_page_token: null,
+            };
 
         if (page.rateLimitedUntil) {
           rateLimited = true;
           retryAfterAt = page.rateLimitedUntil;
           const updated = await backfillRepo.checkpointBackfillPage(actor, currentJob.id, {
-            pagesDelta: page.scannedCount > 0 ? 1 : 0,
+            pagesDelta: !hasPendingIds && page.scannedCount > 0 ? 1 : 0,
             messagesScannedDelta: page.scannedCount,
             messagesImportedDelta: syncedCount,
             messagesDedupedDelta: dedupCount,
@@ -349,20 +396,26 @@ export async function runOrgMailboxBackfillTick(
           break;
         }
 
-        pagesProcessed += 1;
+        const completedFullPage = !hasPendingIds && !page.budgetExceeded;
+        if (completedFullPage) {
+          pagesProcessed += 1;
+        }
         messagesScanned += page.scannedCount;
         messagesImported += syncedCount;
         messagesDeduped += dedupCount;
         contactsMatched += matchedCount;
 
         const reachedCap = currentJob.messages_imported + syncedCount >= currentJob.max_messages;
-        const budgetHit = monotonicNowMs() - tickStartMs >= maxTickDurationMs;
-        if (budgetHit && !page.exhausted && !reachedCap) {
+        const budgetHit = Boolean(page.budgetExceeded) || monotonicNowMs() >= deadlineMs;
+        const isDone = (!hasPendingIds && page.exhausted) || reachedCap;
+        if (budgetHit && !isDone) {
           timeBudgetExceeded = true;
         }
         const reachedTickLimit =
-          pagesProcessed >= maxPagesPerTick || messagesScanned >= maxMessagesPerTick || budgetHit;
-        const isDone = page.exhausted || reachedCap;
+          pagesProcessed >= maxPagesPerTick ||
+          messagesScanned >= maxMessagesPerTick ||
+          budgetHit ||
+          hasPendingIds;
         const nextStatus: 'queued' | 'running' | 'completed' = isDone
           ? 'completed'
           : reachedTickLimit
@@ -370,7 +423,7 @@ export async function runOrgMailboxBackfillTick(
             : 'running';
 
         const updated = await backfillRepo.checkpointBackfillPage(actor, currentJob.id, {
-          pagesDelta: 1,
+          pagesDelta: completedFullPage ? 1 : 0,
           messagesScannedDelta: page.scannedCount,
           messagesImportedDelta: syncedCount,
           messagesDedupedDelta: dedupCount,
@@ -418,10 +471,30 @@ export async function runOrgMailboxBackfillTick(
           nextLink: activeNextLink,
           pageSize: Math.min(50, pageBudget),
           privacyTier: tier,
+          deadlineMs,
+          monotonicNowMs,
           baseUrl: m365BaseUrl,
           fetchImpl,
           now: nowFn,
         });
+
+        if (page.budgetExceeded && page.messages.length === 0 && page.scannedCount === 0) {
+          timeBudgetExceeded = true;
+          const updated = await backfillRepo.checkpointBackfillPage(actor, currentJob.id, {
+            pagesDelta: 0,
+            messagesScannedDelta: 0,
+            messagesImportedDelta: 0,
+            messagesDedupedDelta: 0,
+            contactsMatchedDelta: 0,
+            checkpointJson: cp as unknown as Record<string, unknown>,
+            nextStatus: 'queued',
+            retryAfterAt: null,
+            lastError: null,
+          });
+          if (updated) currentJob = updated;
+          finishedOrStopped = true;
+          break;
+        }
 
         let syncedCount = 0;
         let dedupCount = 0;
@@ -603,6 +676,7 @@ export async function runOrgMailboxBackfillTick(
     rateLimited,
     retryAfterAt,
     timeBudgetExceeded,
+    budget_exceeded: timeBudgetExceeded,
     elapsedMs: elapsedMs(),
     relationshipsRecomputed,
     job: currentJob,

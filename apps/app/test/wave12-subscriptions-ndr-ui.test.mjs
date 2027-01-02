@@ -302,4 +302,67 @@ describe('Wave 12D UI: SubscriptionsAndNdrPanel multi-currency ISO-4217 formatti
     assert.equal(computeDefaultTermEndIso('2026-01-15', 'annual'), '2027-01-15');
     assert.equal(computeDefaultTermEndIso('2026-01-15', 'multi_year'), '2028-01-15');
   });
+
+  it('Wave 15B P1-7: explicitly renders Customer Cohort NRR separately from Subscription Retention and Gross Retention (GRR)', () => {
+    const html = renderToStaticMarkup(
+      createElement(SubscriptionsAndNdrPanel, {
+        mode: 'org',
+        initialMetrics: {
+          generated_at: '2026-06-30T00:00:00.000Z',
+          start_date: '2026-01-01',
+          end_date: '2026-06-30',
+          cohort_grain: 'quarter',
+          target_currency: null,
+          fx_conversion_complete: true,
+          missing_fx_pairs: [],
+          data_source: 'canonical_subscriptions',
+          by_currency: [
+            {
+              currency: 'USD',
+              active_subscriptions: 2,
+              active_customers: 1,
+              active_arr_cents: 180_000,
+              active_mrr_cents: 15_000,
+              arpa_cents: 180_000,
+              beginning_arr_cents: 120_000,
+              new_arr_cents: 60_000,
+              expansion_arr_cents: 0,
+              reactivation_arr_cents: 0,
+              contraction_arr_cents: 0,
+              churn_arr_cents: 0,
+              net_new_arr_cents: 60_000,
+              ending_arr_cents: 180_000,
+              cohort_starting_arr_cents: 120_000,
+              cohort_ending_arr_cents: 180_000,
+              customer_cohort_ending_arr_cents: 180_000,
+              subscription_cohort_ending_arr_cents: 120_000,
+              ndr_bps: 15000,
+              grr_bps: 10000,
+              customer_cohort_nrr_bps: 15000,
+              customer_cohort_nrr_pct: 150,
+              subscription_cohort_retention_bps: 10000,
+              subscription_cohort_retention_pct: 100,
+              gross_retention_pct: 100,
+              logo_retention_bps: 10000,
+              unavailable_reason: null,
+              recurring_bookings_cents: 180_000,
+              one_time_bookings_cents: 0,
+            },
+          ],
+          consolidated: null,
+          cohorts: [],
+          consolidated_cohorts: null,
+        },
+        initialSubscriptions: [],
+      }),
+    );
+
+    assert.match(html, /Customer Cohort NRR/);
+    assert.match(html, /150\.0%/);
+    assert.match(html, /Subscription Retention/);
+    assert.match(html, /100\.0%/);
+    assert.match(html, /Gross Retention \(GRR\)/);
+    assert.match(html, /All active subs of starting customers/);
+    assert.match(html, /Starting subscription IDs only/);
+  });
 });

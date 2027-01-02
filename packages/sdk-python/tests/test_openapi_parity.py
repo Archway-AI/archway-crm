@@ -471,6 +471,12 @@ PYTHON_METHOD_CALLS: Dict[str, Callable[[ArchwayCrmClient], Any]] = {
     "confirm_buyer_outbox_sent": lambda c: c.confirm_buyer_outbox_sent("eff_1", {"provider_message_id": "msg_1"}),
     "confirm_quote_delivery_sent": lambda c: c.confirm_quote_delivery_sent("quote_1", {"provider_message_id": "msg_2"}),
     "release_quote_delivery_for_retry": lambda c: c.release_quote_delivery_for_retry("quote_1", {"reason": "not sent"}),
+    "confirm_outbound_mail_delivery_sent": lambda c: c.confirm_outbound_mail_delivery_sent(
+        "compose:idem_1", {"provider_message_id": "ses_1", "reason": "verified in SES"}
+    ),
+    "release_outbound_mail_delivery_for_retry": lambda c: c.release_outbound_mail_delivery_for_retry(
+        "compose:idem_1", {"reason": "verified not sent in SES"}
+    ),
     "list_agent_principals": lambda c: c.list_agent_principals(),
     "create_agent_principal": lambda c: c.create_agent_principal({"slug": "scout", "display_name": "Scout", "allowed_tools": []}),
     "update_agent_principal": lambda c: c.update_agent_principal("ag_1", {"autonomy_rung": "human_approved"}),
@@ -593,7 +599,7 @@ class OpenApiAndTsParityTests(unittest.TestCase):
         self.assertEqual(missing_in_python, [], f"TS SDK methods missing from Python SDK: {missing_in_python}")
         self.assertEqual(extra_in_python, [], f"Python SDK methods missing from TS SDK: {extra_in_python}")
         self.assertEqual(len(py_methods), len(self.ts_methods))
-        self.assertEqual(len(py_methods), 340)
+        self.assertEqual(len(py_methods), 342)
 
     def test_100_percent_python_sdk_routes_exist_in_openapi_3_1(self) -> None:
         client = ArchwayCrmClient("https://api.crm.archwayai.com", "tok_parity", org_id="org_parity")

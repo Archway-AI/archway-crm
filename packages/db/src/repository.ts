@@ -1156,7 +1156,7 @@ async function appendAuditEvent(
   );
 }
 
-async function syncCustomFieldIndexes(
+export async function syncCustomFieldIndexes(
   client: PoolClient,
   orgId: string,
   meta: LoadedObjectMeta,
@@ -4718,13 +4718,36 @@ export class CrmRepository {
     } = {},
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      // Lock linked deal FOR UPDATE first (matching merge & public accept lock order) so
+      // concurrent deal merges cannot race with quote issuance.
+      const dealLockRes = await client.query<{
+        id: string;
+        archived_at: Date | string | null;
+        merged_into_id: string | null;
+      }>(
+        `SELECT d.id,
+                d.archived_at,
+                (
+                  SELECT r.merged_into_id::text
+                  FROM public.crm_record_redirects r
+                  WHERE r.org_id = d.org_id
+                    AND r.object_slug = 'deal'
+                    AND r.merged_from_id = d.id
+                  LIMIT 1
+                ) AS merged_into_id
+         FROM public.crm_deals d
+         WHERE d.id = (SELECT q.deal_id FROM public.crm_quotes q WHERE q.id = $1)
+         FOR UPDATE`,
+        [quoteId],
+      );
       const prevRes = await client.query<{
+        deal_id: string;
         status: string;
         delivery_status: string;
         recipient_email: string | null;
         rest_idempotency_key: string | null;
       }>(
-        `SELECT status, delivery_status, recipient_email, rest_idempotency_key
+        `SELECT deal_id, status, delivery_status, recipient_email, rest_idempotency_key
          FROM public.crm_quotes
          WHERE id = $1
          FOR UPDATE`,
@@ -4732,6 +4755,20 @@ export class CrmRepository {
       );
       const prev = prevRes.rows[0];
       if (!prev) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+      const dealLock = dealLockRes.rows[0];
+      if (!dealLock || dealLock.archived_at != null || dealLock.merged_into_id != null) {
+        throw new CrmDomainError(
+          409,
+          'DEAL_ARCHIVED_OR_MERGED',
+          `Quote '${quoteId}' cannot be issued because its linked deal has been archived or merged`,
+          {
+            quote_id: quoteId,
+            deal_id: prev.deal_id,
+            archived_at: dealLock?.archived_at ? new Date(String(dealLock.archived_at)).toISOString() : null,
+            merged_into_id: dealLock?.merged_into_id ?? null,
+          },
+        );
+      }
       if (isTerminalQuoteStatus(prev.status)) {
         throw new CrmDomainError(
           409,
@@ -4801,16 +4838,51 @@ export class CrmRepository {
     },
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const dealLockRes = await client.query<{
+        id: string;
+        archived_at: Date | string | null;
+        merged_into_id: string | null;
+      }>(
+        `SELECT d.id,
+                d.archived_at,
+                (
+                  SELECT r.merged_into_id::text
+                  FROM public.crm_record_redirects r
+                  WHERE r.org_id = d.org_id
+                    AND r.object_slug = 'deal'
+                    AND r.merged_from_id = d.id
+                  LIMIT 1
+                ) AS merged_into_id
+         FROM public.crm_deals d
+         WHERE d.id = (SELECT q.deal_id FROM public.crm_quotes q WHERE q.id = $1)
+         FOR UPDATE`,
+        [quoteId],
+      );
       const prevRes = await client.query<{
+        deal_id: string;
         status: string;
         recipient_email: string | null;
         delivery_attempts_json: unknown;
       }>(
-        `SELECT status, recipient_email, delivery_attempts_json FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
+        `SELECT deal_id, status, recipient_email, delivery_attempts_json FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
         [quoteId],
       );
       const prev = prevRes.rows[0];
       if (!prev) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+      const dealLock = dealLockRes.rows[0];
+      if (!dealLock || dealLock.archived_at != null || dealLock.merged_into_id != null) {
+        throw new CrmDomainError(
+          409,
+          'DEAL_ARCHIVED_OR_MERGED',
+          `Quote '${quoteId}' cannot be issued because its linked deal has been archived or merged`,
+          {
+            quote_id: quoteId,
+            deal_id: prev.deal_id,
+            archived_at: dealLock?.archived_at ? new Date(String(dealLock.archived_at)).toISOString() : null,
+            merged_into_id: dealLock?.merged_into_id ?? null,
+          },
+        );
+      }
       if (prev.status === 'accepted' || prev.status === 'expired' || prev.status === 'superseded') {
         throw new CrmDomainError(
           409,
@@ -5030,12 +5102,46 @@ export class CrmRepository {
     opts: { ledgerActionId: string; approvalUrl?: string },
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      const prevRes = await client.query<{ status: string }>(
-        `SELECT status FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
+      const dealLockRes = await client.query<{
+        id: string;
+        archived_at: Date | string | null;
+        merged_into_id: string | null;
+      }>(
+        `SELECT d.id,
+                d.archived_at,
+                (
+                  SELECT r.merged_into_id::text
+                  FROM public.crm_record_redirects r
+                  WHERE r.org_id = d.org_id
+                    AND r.object_slug = 'deal'
+                    AND r.merged_from_id = d.id
+                  LIMIT 1
+                ) AS merged_into_id
+         FROM public.crm_deals d
+         WHERE d.id = (SELECT q.deal_id FROM public.crm_quotes q WHERE q.id = $1)
+         FOR UPDATE`,
+        [quoteId],
+      );
+      const prevRes = await client.query<{ deal_id: string; status: string }>(
+        `SELECT deal_id, status FROM public.crm_quotes WHERE id = $1 FOR UPDATE`,
         [quoteId],
       );
       const prev = prevRes.rows[0];
       if (!prev) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+      const dealLock = dealLockRes.rows[0];
+      if (!dealLock || dealLock.archived_at != null || dealLock.merged_into_id != null) {
+        throw new CrmDomainError(
+          409,
+          'DEAL_ARCHIVED_OR_MERGED',
+          `Quote '${quoteId}' cannot be submitted for approval because its linked deal has been archived or merged`,
+          {
+            quote_id: quoteId,
+            deal_id: prev.deal_id,
+            archived_at: dealLock?.archived_at ? new Date(String(dealLock.archived_at)).toISOString() : null,
+            merged_into_id: dealLock?.merged_into_id ?? null,
+          },
+        );
+      }
       if (prev.status === 'accepted' || prev.status === 'expired' || prev.status === 'superseded') {
         throw new CrmDomainError(
           409,

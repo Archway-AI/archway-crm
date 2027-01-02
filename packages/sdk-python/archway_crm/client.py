@@ -49,6 +49,66 @@ class ArchwayCrmError(Exception):
         self.remediation = remediation
 
 
+class ArchwayPaginationError(ArchwayCrmError):
+    """Raised when cursor pagination encounters a broken/repeating cursor loop."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cursor: Any = None,
+        pages_fetched: int = 0,
+        items_yielded: int = 0,
+        code: str = "PAGINATION_CURSOR_LOOP",
+    ) -> None:
+        super().__init__(
+            0,
+            code,
+            message,
+            details={
+                "cursor": cursor,
+                "pages_fetched": pages_fetched,
+                "items_yielded": items_yielded,
+            },
+        )
+        self.cursor = cursor
+        self.pages_fetched = pages_fetched
+        self.items_yielded = items_yielded
+
+
+class ArchwayPaginationLimitError(ArchwayPaginationError):
+    """Raised when ``iter_records(..., max_pages=N)`` reaches ``max_pages`` with more pages left."""
+
+    def __init__(
+        self,
+        *,
+        max_pages: int,
+        next_cursor: Any,
+        pages_fetched: int,
+        items_yielded: int,
+        message: Optional[str] = None,
+    ) -> None:
+        text = message or (
+            f"Pagination stopped at max_pages={max_pages} after yielding {items_yielded} item(s) "
+            "with more pages remaining; pass cursor=err.next_cursor to resume or allow_truncate=True"
+        )
+        super().__init__(
+            text,
+            cursor=next_cursor,
+            pages_fetched=pages_fetched,
+            items_yielded=items_yielded,
+            code="PAGINATION_LIMIT_EXCEEDED",
+        )
+        self.max_pages = max_pages
+        self.next_cursor = next_cursor
+        self.details = {
+            "max_pages": max_pages,
+            "next_cursor": next_cursor,
+            "pages_fetched": pages_fetched,
+            "items_yielded": items_yielded,
+        }
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """urllib would send the bearer token on to whatever host a redirect names."""
 
@@ -298,13 +358,30 @@ class ArchwayCrmClient(
         limit: Optional[int] = None,
         fields: Optional[Sequence[str]] = None,
         compact: Optional[bool] = None,
-        max_pages: int = 100,
+        max_pages: Optional[int] = None,
+        allow_truncate: bool = False,
     ) -> Iterator[Json]:
-        """Yields matching records across keyset-paginated pages until ``nextCursor`` is exhausted."""
-        cap = max(1, int(max_pages))
+        """Yields matching records across keyset-paginated pages until ``nextCursor`` is exhausted.
+
+        Omit ``max_pages`` to fetch all pages. If ``max_pages`` is set and the server returns a
+        further cursor on the final allowed page, raises :class:`ArchwayPaginationLimitError`
+        (carrying ``next_cursor``) unless ``allow_truncate=True``. Raises
+        :class:`ArchwayPaginationError` if the server returns a repeating cursor.
+        """
+        cap: Optional[int] = None
+        if max_pages is not None:
+            if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1:
+                raise ValueError("max_pages must be a positive integer")
+            cap = max_pages
+
         next_cursor = cursor
-        prev_cursor_key: Optional[str] = json.dumps(cursor, sort_keys=True) if cursor else None
-        for _ in range(cap):
+        seen_cursors: set[str] = set()
+        if cursor is not None and cursor != "":
+            seen_cursors.add(json.dumps(cursor, sort_keys=True, separators=(",", ":")))
+
+        pages_fetched = 0
+        items_yielded = 0
+        while True:
             page = self.query_records(
                 object_slug,
                 filter=filter,
@@ -314,17 +391,34 @@ class ArchwayCrmClient(
                 fields=fields,
                 compact=compact,
             )
+            pages_fetched += 1
             rows = page.get("rows")
             if isinstance(rows, list):
                 for row in rows:
+                    items_yielded += 1
                     yield row
-            next_cursor = page.get("nextCursor")
+            next_cursor = page.get("nextCursor") or page.get("next_cursor")
             if not next_cursor:
                 break
-            cursor_key = json.dumps(next_cursor, sort_keys=True)
-            if cursor_key == prev_cursor_key:
-                break
-            prev_cursor_key = cursor_key
+            cursor_key = json.dumps(next_cursor, sort_keys=True, separators=(",", ":"))
+            if cursor_key in seen_cursors:
+                raise ArchwayPaginationError(
+                    f"Pagination aborted after {pages_fetched} page(s) ({items_yielded} items): "
+                    "server returned a repeating cursor",
+                    cursor=next_cursor,
+                    pages_fetched=pages_fetched,
+                    items_yielded=items_yielded,
+                )
+            seen_cursors.add(cursor_key)
+            if cap is not None and pages_fetched >= cap:
+                if allow_truncate:
+                    break
+                raise ArchwayPaginationLimitError(
+                    max_pages=cap,
+                    next_cursor=next_cursor,
+                    pages_fetched=pages_fetched,
+                    items_yielded=items_yielded,
+                )
 
     def get_record(self, object_slug: str, record_id: str) -> Json:
         return self._request("GET", self._record_path(object_slug, record_id))

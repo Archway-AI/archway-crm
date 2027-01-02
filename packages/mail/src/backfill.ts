@@ -159,6 +159,14 @@ export interface GmailBackfillPageInput {
   detailConcurrency?: number;
   /** Per-request timeout in ms applied via AbortSignal.timeout (default: 15000). */
   requestTimeoutMs?: number;
+  /** Optional absolute monotonic deadline in ms (same clock as `monotonicNowMs`). */
+  deadlineMs?: number | null;
+  /** Injectable monotonic clock in ms for deterministic deadline tests. */
+  monotonicNowMs?: () => number;
+  /** Remaining unprocessed message IDs from a previously partial page. */
+  pendingMessageIds?: string[] | null;
+  /** The provider nextPageToken to advance to once `pendingMessageIds` are drained. */
+  pendingNextPageToken?: string | null;
   baseUrl?: string;
   fetchImpl?: typeof fetch;
   now?: () => Date;
@@ -171,6 +179,15 @@ export interface GmailBackfillPageResult {
   scannedCount: number;
   skippedDraftCount: number;
   exhausted: boolean;
+  budgetExceeded: boolean;
+  pendingMessageIds: string[];
+  pendingNextPageToken: string | null;
+}
+
+function isAbortOrTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = 'name' in err ? String((err as { name?: unknown }).name ?? '') : '';
+  return name === 'AbortError' || name === 'TimeoutError';
 }
 
 interface GmailBackfillStub {
@@ -218,6 +235,13 @@ export async function fetchGmailBackfillPage(
 
   const fetchImpl = input.fetchImpl ?? fetch;
   const nowFn = input.now ?? (() => new Date());
+  const monotonicNowMs = input.monotonicNowMs ?? (() => performance.now());
+  const deadlineMs =
+    typeof input.deadlineMs === 'number' && Number.isFinite(input.deadlineMs)
+      ? input.deadlineMs
+      : null;
+  const remainingBudgetMs = (): number =>
+    deadlineMs === null ? Number.POSITIVE_INFINITY : deadlineMs - monotonicNowMs();
   const baseUrl = (input.baseUrl ?? DEFAULT_GMAIL_BASE_URL).replace(/\/+$/, '');
   const maxResults = Math.max(1, Math.min(500, Math.trunc(input.maxResults ?? 100)));
   const detailConcurrency = Math.max(
@@ -232,46 +256,12 @@ export async function fetchGmailBackfillPage(
   const anchorEpoch = Math.max(0, Math.floor(anchorMs / 1000));
   const sinceEpoch = Math.max(0, Math.floor(sinceMs / 1000));
   const query = `before:${anchorEpoch} after:${sinceEpoch}`;
-
-  let listUrl = `${baseUrl}/users/me/messages?q=${encodeURIComponent(query)}&maxResults=${maxResults}`;
   const currentPageToken = readNonEmptyString(input.pageToken);
-  if (currentPageToken) {
-    listUrl += `&pageToken=${encodeURIComponent(currentPageToken)}`;
-  }
 
   const authHeaders = {
     authorization: `Bearer ${input.accessToken.trim()}`,
     accept: 'application/json',
   };
-
-  const listRes = await fetchImpl(listUrl, {
-    headers: authHeaders,
-    signal: AbortSignal.timeout(requestTimeoutMs),
-  });
-  if (listRes.status === 429) {
-    const rateLimitedUntil = parseRetryAfterHeader(
-      listRes.headers?.get?.('retry-after'),
-      nowFn().getTime(),
-    );
-    return {
-      messages: [],
-      nextPageToken: currentPageToken,
-      rateLimitedUntil,
-      scannedCount: 0,
-      skippedDraftCount: 0,
-      exhausted: false,
-    };
-  }
-  if (!listRes.ok) {
-    const errText = await listRes.text().catch(() => '');
-    throw new Error(
-      `Gmail historical backfill list failed (HTTP ${listRes.status}${errText ? `: ${errText.slice(0, 200)}` : ''})`,
-    );
-  }
-
-  const listBody = (await listRes.json()) as GmailBackfillListResponse;
-  const stubs = Array.isArray(listBody.messages) ? listBody.messages : [];
-  const nextPageToken = readNonEmptyString(listBody.nextPageToken);
 
   interface SlotOutcome {
     message?: SyncedEmailMessage;
@@ -279,168 +269,274 @@ export async function fetchGmailBackfillPage(
     scanned?: boolean;
   }
 
-  const outcomes: Array<SlotOutcome | undefined> = new Array(stubs.length);
-  const detailTasks: Array<{ slotIdx: number; stub: GmailBackfillStub; id: string }> = [];
-
-  for (let i = 0; i < stubs.length; i += 1) {
-    const stub = stubs[i]!;
-    const id = readNonEmptyString(stub?.id);
-    if (!id) continue;
-
-    if (hasGmailLabel(stub.labelIds, 'DRAFT')) {
-      outcomes[i] = { scanned: true, skippedDraft: true };
-      continue;
-    }
-
-    if (stub.from) {
-      const parsedTs = stub.internalDate ? Number(stub.internalDate) : Number.NaN;
-      const inlineRaw = stub.bodyText ?? stub.snippet ?? null;
-      const inlineBodyText = inlineRaw !== null ? normalizeInboundText(inlineRaw) : null;
-      const bodyAvailable = fetchFull && Boolean(inlineBodyText && inlineBodyText.trim().length > 0);
-      outcomes[i] = {
-        scanned: true,
-        message: {
-          externalMessageId: id,
-          threadId: readNonEmptyString(stub.threadId),
-          rfcMessageId: normalizeHeaderToken(stub.rfcMessageId, 512),
-          inReplyTo: normalizeHeaderToken(stub.inReplyTo, 512),
-          direction: stub.direction ?? (hasGmailLabel(stub.labelIds, 'SENT') ? 'outbound' : 'inbound'),
-          fromEmail: normalizeAddressToken(stub.from),
-          toEmails: (stub.to ?? []).map(normalizeAddressToken).filter((e) => e.includes('@')),
-          subject: normalizeInboundText(stub.subject ?? '(no subject)'),
-          bodyText: inlineBodyText,
-          bodyAvailable,
-          bodyOmittedByPrivacyTier: !fetchFull,
-          occurredAt: Number.isFinite(parsedTs)
-            ? new Date(parsedTs).toISOString()
-            : nowFn().toISOString(),
-        },
-      };
-      continue;
-    }
-
-    detailTasks.push({ slotIdx: i, stub, id });
+  interface DetailTask {
+    slotIdx: number;
+    stub: GmailBackfillStub;
+    id: string;
+    completed: boolean;
   }
 
-  // Fetch Gmail message details with bounded concurrency (default 5) and per-request timeout,
-  // stopping new dispatches immediately on HTTP 429 Retry-After or fatal errors while preserving
-  // deterministic stub order.
-  let nextTaskIdx = 0;
-  let rateLimitedUntil: string | null = null;
-  let fatalError: Error | null = null;
+  const incomingPendingIds = Array.isArray(input.pendingMessageIds)
+    ? [...new Set(input.pendingMessageIds.map((id) => readNonEmptyString(id)).filter((id): id is string => Boolean(id)))]
+    : [];
+  const hasIncomingPending = incomingPendingIds.length > 0;
+  const deferredPendingIds = hasIncomingPending ? incomingPendingIds.slice(maxResults) : [];
+  const activePendingIds = hasIncomingPending ? incomingPendingIds.slice(0, maxResults) : [];
 
-  const runDetailWorker = async (): Promise<void> => {
-    while (true) {
-      if (rateLimitedUntil || fatalError) return;
-      const taskIdx = nextTaskIdx;
-      if (taskIdx >= detailTasks.length) return;
-      nextTaskIdx += 1;
-      const { slotIdx, stub, id } = detailTasks[taskIdx]!;
+  let pageNextToken: string | null = readNonEmptyString(input.pendingNextPageToken);
+  let outcomes: Array<SlotOutcome | undefined> = [];
+  const detailTasks: DetailTask[] = [];
 
-      const detailUrl = fetchFull
-        ? `${baseUrl}/users/me/messages/${encodeURIComponent(id)}?format=full`
-        : `${baseUrl}/users/me/messages/${encodeURIComponent(id)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=In-Reply-To&metadataHeaders=References&metadataHeaders=List-Unsubscribe`;
-
-      let detailRes: Response;
-      try {
-        detailRes = await fetchImpl(detailUrl, {
-          headers: authHeaders,
-          signal: AbortSignal.timeout(requestTimeoutMs),
-        });
-      } catch (err) {
-        if (!fatalError) {
-          fatalError = err instanceof Error ? err : new Error(String(err));
-        }
-        return;
-      }
-
-      if (detailRes.status === 429) {
-        outcomes[slotIdx] = { scanned: true };
-        const until = parseRetryAfterHeader(
-          detailRes.headers?.get?.('retry-after'),
-          nowFn().getTime(),
-        );
-        if (!rateLimitedUntil || Date.parse(until) > Date.parse(rateLimitedUntil)) {
-          rateLimitedUntil = until;
-        }
-        return;
-      }
-      if (detailRes.status === 404) {
-        outcomes[slotIdx] = { scanned: true };
-        continue;
-      }
-      if (!detailRes.ok) {
-        const errText = await detailRes.text().catch(() => '');
-        if (!fatalError) {
-          fatalError = new Error(
-            `Gmail historical backfill detail ${id} failed (HTTP ${detailRes.status}${errText ? `: ${errText.slice(0, 200)}` : ''})`,
-          );
-        }
-        return;
-      }
-
-      const detail = (await detailRes.json()) as {
-        id?: string;
-        threadId?: string;
-        labelIds?: string[];
-        snippet?: string;
-        internalDate?: string;
-        payload?: GmailMimePart & { headers?: Array<{ name?: string; value?: string }> };
-      };
-
-      if (hasGmailLabel(detail.labelIds, 'DRAFT')) {
-        outcomes[slotIdx] = { scanned: true, skippedDraft: true };
-        continue;
-      }
-
-      const hdr = (name: string) =>
-        detail.payload?.headers?.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? '';
-      const fromVal = hdr('From');
-      const toVal = hdr('To');
-      const subjectVal = normalizeInboundText(hdr('Subject'));
-      const rfcMessageId = normalizeHeaderToken(hdr('Message-ID'), 512);
-      const inReplyTo = normalizeHeaderToken(hdr('In-Reply-To'), 512);
-      const references = parseReferencesHeader(hdr('References'));
-      const listUnsubscribe = normalizeHeaderToken(hdr('List-Unsubscribe'), 1024);
-      const toEmails = toVal
-        .split(',')
-        .map(normalizeAddressToken)
-        .filter((s) => s.includes('@'));
-      const isSent = hasGmailLabel(detail.labelIds, 'SENT');
-      const rawBodyText = fetchFull
-        ? extractGmailPayloadText(detail.payload) ?? detail.snippet ?? null
-        : detail.snippet ?? null;
-      const bodyText = rawBodyText !== null ? normalizeInboundText(rawBodyText) : null;
-      const bodyAvailable = fetchFull && Boolean(bodyText && bodyText.trim().length > 0);
-      const parsedTs = detail.internalDate ? Number(detail.internalDate) : Number.NaN;
-
-      outcomes[slotIdx] = {
-        scanned: true,
-        message: {
-          externalMessageId: detail.id || id,
-          threadId: detail.threadId ?? readNonEmptyString(stub.threadId),
-          rfcMessageId,
-          inReplyTo,
-          ...(references ? { references } : {}),
-          ...(listUnsubscribe ? { listUnsubscribe } : {}),
-          direction: isSent ? 'outbound' : 'inbound',
-          fromEmail: fromVal ? normalizeAddressToken(fromVal) : 'unknown@example.com',
-          toEmails,
-          subject: subjectVal || '(no subject)',
-          bodyText,
-          bodyAvailable,
-          bodyOmittedByPrivacyTier: !fetchFull,
-          occurredAt: Number.isFinite(parsedTs)
-            ? new Date(parsedTs).toISOString()
-            : nowFn().toISOString(),
-        },
+  if (hasIncomingPending) {
+    outcomes = new Array(activePendingIds.length);
+    for (let i = 0; i < activePendingIds.length; i += 1) {
+      const id = activePendingIds[i]!;
+      detailTasks.push({ slotIdx: i, stub: { id }, id, completed: false });
+    }
+  } else {
+    if (remainingBudgetMs() <= 0) {
+      return {
+        messages: [],
+        nextPageToken: currentPageToken,
+        rateLimitedUntil: null,
+        scannedCount: 0,
+        skippedDraftCount: 0,
+        exhausted: false,
+        budgetExceeded: true,
+        pendingMessageIds: [],
+        pendingNextPageToken: null,
       };
     }
+
+    let listUrl = `${baseUrl}/users/me/messages?q=${encodeURIComponent(query)}&maxResults=${maxResults}`;
+    if (currentPageToken) {
+      listUrl += `&pageToken=${encodeURIComponent(currentPageToken)}`;
+    }
+
+    const listTimeoutMs =
+      deadlineMs !== null
+        ? Math.min(requestTimeoutMs, Math.max(1, Math.floor(remainingBudgetMs())))
+        : requestTimeoutMs;
+    let listRes: Response;
+    try {
+      listRes = await fetchImpl(listUrl, {
+        headers: authHeaders,
+        signal: AbortSignal.timeout(listTimeoutMs),
+      });
+    } catch (err) {
+      if (deadlineMs !== null && (remainingBudgetMs() <= 0 || isAbortOrTimeoutError(err))) {
+        return {
+          messages: [],
+          nextPageToken: currentPageToken,
+          rateLimitedUntil: null,
+          scannedCount: 0,
+          skippedDraftCount: 0,
+          exhausted: false,
+          budgetExceeded: true,
+          pendingMessageIds: [],
+          pendingNextPageToken: null,
+        };
+      }
+      throw err;
+    }
+
+    if (listRes.status === 429) {
+      const rateLimitedUntil = parseRetryAfterHeader(
+        listRes.headers?.get?.('retry-after'),
+        nowFn().getTime(),
+      );
+      return {
+        messages: [],
+        nextPageToken: currentPageToken,
+        rateLimitedUntil,
+        scannedCount: 0,
+        skippedDraftCount: 0,
+        exhausted: false,
+        budgetExceeded: false,
+        pendingMessageIds: [],
+        pendingNextPageToken: null,
+      };
+    }
+    if (!listRes.ok) {
+      const errText = await listRes.text().catch(() => '');
+      throw new Error(
+        `Gmail historical backfill list failed (HTTP ${listRes.status}${errText ? `: ${errText.slice(0, 200)}` : ''})`,
+      );
+    }
+
+    const listBody = (await listRes.json()) as GmailBackfillListResponse;
+    const stubs = Array.isArray(listBody.messages) ? listBody.messages : [];
+    pageNextToken = readNonEmptyString(listBody.nextPageToken);
+    outcomes = new Array(stubs.length);
+
+    for (let i = 0; i < stubs.length; i += 1) {
+      const stub = stubs[i]!;
+      const id = readNonEmptyString(stub?.id);
+      if (!id) continue;
+
+      if (hasGmailLabel(stub.labelIds, 'DRAFT')) {
+        outcomes[i] = { scanned: true, skippedDraft: true };
+        continue;
+      }
+
+      if (stub.from) {
+        const parsedTs = stub.internalDate ? Number(stub.internalDate) : Number.NaN;
+        const inlineRaw = stub.bodyText ?? stub.snippet ?? null;
+        const inlineBodyText = inlineRaw !== null ? normalizeInboundText(inlineRaw) : null;
+        const bodyAvailable = fetchFull && Boolean(inlineBodyText && inlineBodyText.trim().length > 0);
+        outcomes[i] = {
+          scanned: true,
+          message: {
+            externalMessageId: id,
+            threadId: readNonEmptyString(stub.threadId),
+            rfcMessageId: normalizeHeaderToken(stub.rfcMessageId, 512),
+            inReplyTo: normalizeHeaderToken(stub.inReplyTo, 512),
+            direction: stub.direction ?? (hasGmailLabel(stub.labelIds, 'SENT') ? 'outbound' : 'inbound'),
+            fromEmail: normalizeAddressToken(stub.from),
+            toEmails: (stub.to ?? []).map(normalizeAddressToken).filter((e) => e.includes('@')),
+            subject: normalizeInboundText(stub.subject ?? '(no subject)'),
+            bodyText: inlineBodyText,
+            bodyAvailable,
+            bodyOmittedByPrivacyTier: !fetchFull,
+            occurredAt: Number.isFinite(parsedTs)
+              ? new Date(parsedTs).toISOString()
+              : nowFn().toISOString(),
+          },
+        };
+        continue;
+      }
+
+      detailTasks.push({ slotIdx: i, stub, id, completed: false });
+    }
+  }
+
+  // Fetch Gmail message details in bounded concurrent batches (default 5), checking the
+  // absolute execution deadline BEFORE every batch so large ID-only pages yield on budget
+  // and checkpoint remaining unprocessed message IDs without advancing pageToken.
+  let rateLimitedUntil: string | null = null;
+  let fatalError: Error | null = null;
+  let budgetExceeded = false;
+
+  const runDetailTask = async (task: DetailTask, timeoutMs: number): Promise<void> => {
+    const { slotIdx, stub, id } = task;
+    const detailUrl = fetchFull
+      ? `${baseUrl}/users/me/messages/${encodeURIComponent(id)}?format=full`
+      : `${baseUrl}/users/me/messages/${encodeURIComponent(id)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=In-Reply-To&metadataHeaders=References&metadataHeaders=List-Unsubscribe`;
+
+    let detailRes: Response;
+    try {
+      detailRes = await fetchImpl(detailUrl, {
+        headers: authHeaders,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      if (deadlineMs !== null && (remainingBudgetMs() <= 0 || isAbortOrTimeoutError(err))) {
+        budgetExceeded = true;
+        return;
+      }
+      if (!fatalError) {
+        fatalError = err instanceof Error ? err : new Error(String(err));
+      }
+      return;
+    }
+
+    if (detailRes.status === 429) {
+      outcomes[slotIdx] = { scanned: true };
+      const until = parseRetryAfterHeader(
+        detailRes.headers?.get?.('retry-after'),
+        nowFn().getTime(),
+      );
+      if (!rateLimitedUntil || Date.parse(until) > Date.parse(rateLimitedUntil)) {
+        rateLimitedUntil = until;
+      }
+      return;
+    }
+    if (detailRes.status === 404) {
+      outcomes[slotIdx] = { scanned: true };
+      task.completed = true;
+      return;
+    }
+    if (!detailRes.ok) {
+      const errText = await detailRes.text().catch(() => '');
+      if (!fatalError) {
+        fatalError = new Error(
+          `Gmail historical backfill detail ${id} failed (HTTP ${detailRes.status}${errText ? `: ${errText.slice(0, 200)}` : ''})`,
+        );
+      }
+      return;
+    }
+
+    const detail = (await detailRes.json()) as {
+      id?: string;
+      threadId?: string;
+      labelIds?: string[];
+      snippet?: string;
+      internalDate?: string;
+      payload?: GmailMimePart & { headers?: Array<{ name?: string; value?: string }> };
+    };
+
+    if (hasGmailLabel(detail.labelIds, 'DRAFT')) {
+      outcomes[slotIdx] = { scanned: true, skippedDraft: true };
+      task.completed = true;
+      return;
+    }
+
+    const hdr = (name: string) =>
+      detail.payload?.headers?.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? '';
+    const fromVal = hdr('From');
+    const toVal = hdr('To');
+    const subjectVal = normalizeInboundText(hdr('Subject'));
+    const rfcMessageId = normalizeHeaderToken(hdr('Message-ID'), 512);
+    const inReplyTo = normalizeHeaderToken(hdr('In-Reply-To'), 512);
+    const references = parseReferencesHeader(hdr('References'));
+    const listUnsubscribe = normalizeHeaderToken(hdr('List-Unsubscribe'), 1024);
+    const toEmails = toVal
+      .split(',')
+      .map(normalizeAddressToken)
+      .filter((s) => s.includes('@'));
+    const isSent = hasGmailLabel(detail.labelIds, 'SENT');
+    const rawBodyText = fetchFull
+      ? extractGmailPayloadText(detail.payload) ?? detail.snippet ?? null
+      : detail.snippet ?? null;
+    const bodyText = rawBodyText !== null ? normalizeInboundText(rawBodyText) : null;
+    const bodyAvailable = fetchFull && Boolean(bodyText && bodyText.trim().length > 0);
+    const parsedTs = detail.internalDate ? Number(detail.internalDate) : Number.NaN;
+
+    outcomes[slotIdx] = {
+      scanned: true,
+      message: {
+        externalMessageId: detail.id || id,
+        threadId: detail.threadId ?? readNonEmptyString(stub.threadId),
+        rfcMessageId,
+        inReplyTo,
+        ...(references ? { references } : {}),
+        ...(listUnsubscribe ? { listUnsubscribe } : {}),
+        direction: isSent ? 'outbound' : 'inbound',
+        fromEmail: fromVal ? normalizeAddressToken(fromVal) : 'unknown@example.com',
+        toEmails,
+        subject: subjectVal || '(no subject)',
+        bodyText,
+        bodyAvailable,
+        bodyOmittedByPrivacyTier: !fetchFull,
+        occurredAt: Number.isFinite(parsedTs)
+          ? new Date(parsedTs).toISOString()
+          : nowFn().toISOString(),
+      },
+    };
+    task.completed = true;
   };
 
-  if (detailTasks.length > 0) {
-    const workerCount = Math.min(detailConcurrency, detailTasks.length);
-    await Promise.all(Array.from({ length: workerCount }, () => runDetailWorker()));
+  for (let batchStart = 0; batchStart < detailTasks.length; batchStart += detailConcurrency) {
+    if (rateLimitedUntil || fatalError) break;
+    const remMs = remainingBudgetMs();
+    if (remMs <= 0) {
+      budgetExceeded = true;
+      break;
+    }
+    const batch = detailTasks.slice(batchStart, batchStart + detailConcurrency);
+    const batchTimeoutMs =
+      deadlineMs !== null ? Math.min(requestTimeoutMs, Math.max(1, Math.floor(remMs))) : requestTimeoutMs;
+    await Promise.all(batch.map((task) => runDetailTask(task, batchTimeoutMs)));
   }
 
   if (fatalError && !rateLimitedUntil) {
@@ -457,6 +553,11 @@ export async function fetchGmailBackfillPage(
     if (outcome.message) messages.push(outcome.message);
   }
 
+  const remainingPendingIds = [
+    ...detailTasks.filter((t) => !t.completed).map((t) => t.id),
+    ...deferredPendingIds,
+  ];
+
   if (rateLimitedUntil) {
     return {
       messages,
@@ -465,16 +566,36 @@ export async function fetchGmailBackfillPage(
       scannedCount,
       skippedDraftCount,
       exhausted: false,
+      budgetExceeded: false,
+      pendingMessageIds: remainingPendingIds,
+      pendingNextPageToken: remainingPendingIds.length > 0 ? pageNextToken : null,
+    };
+  }
+
+  if (remainingPendingIds.length > 0) {
+    return {
+      messages,
+      nextPageToken: currentPageToken,
+      rateLimitedUntil: null,
+      scannedCount,
+      skippedDraftCount,
+      exhausted: false,
+      budgetExceeded: budgetExceeded || remainingBudgetMs() <= 0,
+      pendingMessageIds: remainingPendingIds,
+      pendingNextPageToken: pageNextToken,
     };
   }
 
   return {
     messages,
-    nextPageToken,
+    nextPageToken: pageNextToken,
     rateLimitedUntil: null,
     scannedCount,
     skippedDraftCount,
-    exhausted: !nextPageToken,
+    exhausted: !pageNextToken,
+    budgetExceeded,
+    pendingMessageIds: [],
+    pendingNextPageToken: null,
   };
 }
 
@@ -487,6 +608,8 @@ export interface M365BackfillPageInput {
   pageSize?: number;
   privacyTier?: MailboxPrivacyTier;
   requestTimeoutMs?: number;
+  deadlineMs?: number | null;
+  monotonicNowMs?: () => number;
   baseUrl?: string;
   fetchImpl?: typeof fetch;
   now?: () => Date;
@@ -499,6 +622,7 @@ export interface M365BackfillPageResult {
   scannedCount: number;
   skippedDraftCount: number;
   exhausted: boolean;
+  budgetExceeded?: boolean;
 }
 
 /**
@@ -544,14 +668,52 @@ export async function fetchM365BackfillPage(
     100,
     Math.min(60_000, Math.trunc(input.requestTimeoutMs ?? DEFAULT_BACKFILL_REQUEST_TIMEOUT_MS)),
   );
-  const res = await fetchImpl(requestUrl, {
-    headers: {
-      authorization: `Bearer ${input.accessToken.trim()}`,
-      accept: 'application/json',
-      prefer: `odata.maxpagesize=${pageSize}`,
-    },
-    signal: AbortSignal.timeout(requestTimeoutMs),
-  });
+  const monotonicNowMs = input.monotonicNowMs ?? (() => performance.now());
+  const deadlineMs =
+    typeof input.deadlineMs === 'number' && Number.isFinite(input.deadlineMs)
+      ? input.deadlineMs
+      : null;
+  const remainingMs = deadlineMs === null ? Number.POSITIVE_INFINITY : deadlineMs - monotonicNowMs();
+  if (remainingMs <= 0) {
+    return {
+      messages: [],
+      nextLink: currentNextLink,
+      rateLimitedUntil: null,
+      scannedCount: 0,
+      skippedDraftCount: 0,
+      exhausted: false,
+      budgetExceeded: true,
+    };
+  }
+  const effectiveTimeoutMs =
+    deadlineMs !== null ? Math.min(requestTimeoutMs, Math.max(1, Math.floor(remainingMs))) : requestTimeoutMs;
+  let res: Response;
+  try {
+    res = await fetchImpl(requestUrl, {
+      headers: {
+        authorization: `Bearer ${input.accessToken.trim()}`,
+        accept: 'application/json',
+        prefer: `odata.maxpagesize=${pageSize}`,
+      },
+      signal: AbortSignal.timeout(effectiveTimeoutMs),
+    });
+  } catch (err) {
+    if (
+      deadlineMs !== null &&
+      (deadlineMs - monotonicNowMs() <= 0 || isAbortOrTimeoutError(err))
+    ) {
+      return {
+        messages: [],
+        nextLink: currentNextLink,
+        rateLimitedUntil: null,
+        scannedCount: 0,
+        skippedDraftCount: 0,
+        exhausted: false,
+        budgetExceeded: true,
+      };
+    }
+    throw err;
+  }
 
   if (res.status === 429) {
     const rateLimitedUntil = parseRetryAfterHeader(
@@ -685,5 +847,6 @@ export async function fetchM365BackfillPage(
     scannedCount,
     skippedDraftCount,
     exhausted: !returnedNextLink,
+    budgetExceeded: false,
   };
 }

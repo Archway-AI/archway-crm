@@ -36,10 +36,12 @@ const { NextRequest } = require('next/server');
 
 const {
   APOLLO_EMPLOYEE_BAND_OPTIONS,
+  APOLLO_MAX_SEARCH_PAGES,
   APOLLO_SETUP_HREF,
   ApolloProspectWorkflow,
   buildApolloSearchPayload,
   formatProspectDisplayName,
+  getApolloPaginationState,
   matchExistingCrmRecord,
   parseApolloApiError,
   resolveApolloEnrichOutcome,
@@ -872,5 +874,62 @@ describe('BFF preview-mode Apollo routes (/api/crm/enrichment/apollo/*)', () => 
     const json = await res.json();
     assert.equal(json.error.code, 'APOLLO_NOT_CONFIGURED');
     assert.equal(json.previewMode, undefined);
+  });
+
+  it('Wave 15B P1-6: aligns pagination controls with Apollo 100-page (2,000-result) cap, disables Next at page 100, and renders filter-narrowing guidance', () => {
+    assert.equal(APOLLO_MAX_SEARCH_PAGES, 100);
+
+    const uncapped = getApolloPaginationState({ page: 2, per_page: 20, total_entries: 120, total_pages: 6 });
+    assert.equal(uncapped.reachablePages, 6);
+    assert.equal(uncapped.isCapped, false);
+    assert.equal(uncapped.canPrev, true);
+    assert.equal(uncapped.canNext, true);
+
+    const cappedMid = getApolloPaginationState({ page: 99, per_page: 20, total_entries: 10000, total_pages: 500 });
+    assert.equal(cappedMid.reachablePages, 100);
+    assert.equal(cappedMid.isCapped, true);
+    assert.equal(cappedMid.canNext, true);
+    assert.equal(cappedMid.maxReachableResults, 2000);
+
+    const cappedEnd = getApolloPaginationState({ page: 100, per_page: 20, total_entries: 10000, total_pages: 500 });
+    assert.equal(cappedEnd.currentPage, 100);
+    assert.equal(cappedEnd.reachablePages, 100);
+    assert.equal(cappedEnd.isCapped, true);
+    assert.equal(cappedEnd.canPrev, true);
+    assert.equal(cappedEnd.canNext, false, 'Next must be disabled at page 100 even when total_pages=500');
+
+    const html = renderToStaticMarkup(
+      createElement(ApolloProspectWorkflow, {
+        activeSlug: 'person',
+        existingRecords: [],
+        onClose: () => {},
+        initialState: {
+          step: 'search',
+          searchResult: {
+            ok: true,
+            prospects: [
+              {
+                apollo_id: 'ap_cap_1',
+                first_name: 'Maya',
+                last_name: 'Chen',
+                title: 'VP Ops',
+                has_email: true,
+                has_phone: false,
+                enrichment_required: true,
+                company: { name: 'Northstar', domain: 'northstar.example', employee_band: '51-200' },
+                hq_region: 'Seattle, WA',
+              },
+            ],
+            pagination: { page: 100, per_page: 20, total_entries: 10000, total_pages: 500 },
+            credits_estimated_to_enrich: 1,
+          },
+        },
+      }),
+    );
+
+    assert.match(html, /Page 100 of 100/);
+    assert.match(html, /100-page \/ 2,000-result cap/);
+    assert.match(html, /Narrow your titles, domains, locations, seniority, or company size filters/);
+    assert.match(html, /<button[^>]*disabled=""[^>]*>Next page<\/button>/);
   });
 });
