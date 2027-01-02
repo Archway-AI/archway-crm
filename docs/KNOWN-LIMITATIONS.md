@@ -68,7 +68,10 @@ Automated CI tests run against real PostgreSQL 18, real loopback HTTP, and real 
 
 ### Benchmark scale boundaries
 
-Published measurements in [BENCHMARKS.md](BENCHMARKS.md) test single-host workspaces up to `5,000` companies, `2,000` people, `600` deals, and `15` activities with warm PostgreSQL buffers. `GET /v1/pipelines/board` returns the full board payload without per-stage pagination and gets slower as open deal counts grow. Workloads at `25,000` contacts, `5,000` deals, and `500,000+` activities (and `50,000` companies / `1,000,000` activities) have not been benchmarked yet.
+Published measurements in [BENCHMARKS.md](BENCHMARKS.md) now cover both mid-sized LAN-tunneled workspaces (`5,000` companies, `2,000` people, `600` deals) and a single-host PostgreSQL 18.7 scale benchmark at `5,000` companies, `25,000` people, `5,000` deals, `500,000` activities, `10,000` links, `2,500` deal line items, `2,000` custom `subscription` records, and `8,000` `crm_field_index` rows under `FORCE ROW LEVEL SECURITY` (`scripts/benchmark-scale.mjs`). Full-board Kanban hydration has been replaced by per-stage keyset cursor pagination (`GET /v1/pipelines/:slug/board?stage_limit=25` at `22.88 ms` p50 across 5,000 deals and `GET /v1/pipelines/:slug/stages/:stageSlug/deals?limit=25&cursor=...` at `1.89 ms` to `2.95 ms` p50 on deep page-20 cursors). Two scale boundaries remain open:
+
+- **`POST /v1/search/hybrid` at 500,000 activities.** `EXPLAIN (ANALYZE, BUFFERS)` shows `hybridSearch` currently falls back to a sequential scan of `crm_activities` (`1.80 s` p50) because its parameterized boolean `OR` and `CROSS JOIN q` predicate shape prevent PostgreSQL 18 from selecting the `crm_activities_fts_idx` and `crm_activities_summary_trgm_idx` GIN indexes.
+- **Million-row multi-tenant and cold-disk workloads.** Workloads at `50,000` companies, `250,000` contacts, and `1,000,000+` activities across multiple concurrent tenants with cold-disk cache eviction have not been benchmarked yet.
 
 ### Large core source files
 

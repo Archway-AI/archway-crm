@@ -164,33 +164,39 @@ export function buildCanonicalEmailIdentityMatchesSql(
         AND p.archived_at IS NULL
        UNION ALL
        SELECT t.email_norm, p.id AS person_id, p.company_id, 'emails_json'::text AS match_source
-       FROM ${targetsCte} t
-       JOIN public.crm_people p
-         ON p.org_id = ${orgIdParam}
-        AND p.archived_at IS NULL
-        AND jsonb_typeof(p.emails_json) = 'array'
-        AND EXISTS (
-          SELECT 1
-          FROM jsonb_array_elements_text(p.emails_json) AS el(val)
-          WHERE lower(btrim(el.val)) = t.email_norm
-        )
+       FROM public.crm_people p
+       CROSS JOIN LATERAL jsonb_array_elements_text(
+         CASE WHEN jsonb_typeof(p.emails_json) = 'array' THEN p.emails_json ELSE '[]'::jsonb END
+       ) AS el(val)
+       JOIN ${targetsCte} t
+         ON lower(btrim(el.val)) = t.email_norm
+       WHERE p.org_id = ${orgIdParam}
+         AND p.archived_at IS NULL
+         AND p.emails_json <> '[]'::jsonb
+         AND jsonb_typeof(p.emails_json) = 'array'
        UNION ALL
        SELECT t.email_norm, p.id AS person_id, p.company_id, 'custom_fields'::text AS match_source
-       FROM ${targetsCte} t
-       JOIN public.crm_people p
-         ON p.org_id = ${orgIdParam}
-        AND p.archived_at IS NULL
-        AND (
-          (
-            jsonb_typeof(p.custom_fields->'secondary_emails') = 'array'
-            AND EXISTS (
-              SELECT 1
-              FROM jsonb_array_elements_text(p.custom_fields->'secondary_emails') AS el(val)
-              WHERE lower(btrim(el.val)) = t.email_norm
-            )
-          )
-          OR ${buildLegacyCustomFieldsEmailMatchSql('t.email_norm', keysParam, 'p')}
-        )`;
+       FROM public.crm_people p
+       CROSS JOIN LATERAL jsonb_array_elements_text(
+         CASE WHEN jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' THEN p.custom_fields->'secondary_emails' ELSE '[]'::jsonb END
+       ) AS el(val)
+       JOIN ${targetsCte} t
+         ON lower(btrim(el.val)) = t.email_norm
+       WHERE p.org_id = ${orgIdParam}
+         AND p.archived_at IS NULL
+         AND p.custom_fields <> '{}'::jsonb
+         AND jsonb_typeof(p.custom_fields->'secondary_emails') = 'array'
+       UNION ALL
+       SELECT t.email_norm, p.id AS person_id, p.company_id, 'custom_fields'::text AS match_source
+       FROM public.crm_people p
+       CROSS JOIN LATERAL (
+         ${buildLegacyCustomFieldsEmailExtractSql(keysParam, 'p')}
+       ) AS leg
+       JOIN ${targetsCte} t
+         ON leg.email_norm = t.email_norm
+       WHERE p.org_id = ${orgIdParam}
+         AND p.archived_at IS NULL
+         AND p.custom_fields <> '{}'::jsonb`;
 }
 
 /**
