@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   formatCanonicalMoney,
   getCurrencyMinorUnitExponent,
@@ -443,6 +443,53 @@ export async function fetchSubscriptionsPanelData(
   return { nextCursor: null, hasMore: false, totalCount: null, error: null };
 }
 
+export interface SubscriptionLoadGuardState {
+  initialHydrated: boolean;
+}
+
+export interface SubscriptionLoadGuardOptions {
+  mode: 'org' | 'company';
+  initialError?: string | null;
+  initialMetrics?: CanonicalSaasMetricsView | null;
+  initialSubscriptions?: SubscriptionRowView[] | null;
+  statusFilter: SubscriptionStatusFilter;
+  cohortGrain: 'quarter' | 'month';
+  targetCurrency: string;
+}
+
+/**
+ * Pure one-shot SSR hydration guard for `SubscriptionsAndNdrPanel`.
+ * Only the very first mount skips `loadData()` when initial props already match
+ * the initial filter state. Every subsequent filter/grain/currency change—including
+ * resetting `paused` back to `""` ("All statuses") or toggling grain/currency back
+ * to initial props—always re-fetches cleanly.
+ */
+export function shouldSkipInitialSubscriptionLoad(
+  state: SubscriptionLoadGuardState,
+  opts: SubscriptionLoadGuardOptions,
+): { skip: boolean; nextInitialHydrated: boolean } {
+  if (!state.initialHydrated) {
+    return { skip: false, nextInitialHydrated: false };
+  }
+  if (opts.initialError) {
+    return { skip: true, nextInitialHydrated: false };
+  }
+  const matchesInitialOrg =
+    opts.mode === 'org' &&
+    Boolean(opts.initialMetrics || opts.initialSubscriptions) &&
+    opts.statusFilter === '' &&
+    opts.cohortGrain === (opts.initialMetrics?.cohort_grain ?? 'quarter') &&
+    opts.targetCurrency === (opts.initialMetrics?.target_currency ?? '');
+  const matchesInitialCompany =
+    opts.mode === 'company' &&
+    Boolean(opts.initialSubscriptions) &&
+    opts.statusFilter === '';
+  return {
+    skip: matchesInitialOrg || matchesInitialCompany,
+    nextInitialHydrated: false,
+  };
+}
+
 export function SubscriptionsAndNdrPanel({
   mode,
   companyId,
@@ -542,23 +589,25 @@ export function SubscriptionsAndNdrPanel({
     }
   }, [companyId, loadingMore, mode, nextCursor, statusFilter]);
 
+  const initialHydratedRef = useRef(
+    Boolean(initialError || initialSubscriptions || initialMetrics),
+  );
+
   useEffect(() => {
-    if (initialError) {
-      return;
-    }
-    if (
-      mode === 'org' &&
-      initialMetrics &&
-      initialSubscriptions &&
-      statusFilter === '' &&
-      cohortGrain === initialMetrics.cohort_grain &&
-      targetCurrency === (initialMetrics.target_currency ?? '')
-    ) {
-      return;
-    }
-    if (mode === 'company' && initialSubscriptions && statusFilter === '') {
-      return;
-    }
+    const decision = shouldSkipInitialSubscriptionLoad(
+      { initialHydrated: initialHydratedRef.current },
+      {
+        mode,
+        initialError,
+        initialMetrics,
+        initialSubscriptions,
+        statusFilter,
+        cohortGrain,
+        targetCurrency,
+      },
+    );
+    initialHydratedRef.current = decision.nextInitialHydrated;
+    if (decision.skip) return;
     void loadData();
   }, [mode, initialMetrics, initialSubscriptions, initialError, cohortGrain, targetCurrency, statusFilter, loadData]);
 

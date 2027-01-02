@@ -3,9 +3,12 @@ import { describe, it } from 'node:test';
 import { assessMailboxSyncHealth, Microsoft365GraphAdapter } from '@archwayai/crm-mail';
 import {
   advanceRepCadenceStep,
+  DEFAULT_SUBSCRIPTION_RECONCILE_INTERVAL_MS,
+  resetSubscriptionReconcileThrottle,
   runOrgMailboxBackfillTick,
   runOrgMailboxSyncSweep,
   runWorkerTickForOrg,
+  shouldRunSubscriptionReconcile,
 } from '../dist/index.js';
 
 describe('Wave 14B P1-06: Worker M365 410 recovery deferral & backfill time-budget isolation', () => {
@@ -413,5 +416,70 @@ describe('Wave 14B P1-06: Worker M365 410 recovery deferral & backfill time-budg
     const syncIdx = order.indexOf('realtime_mailbox_sync');
     const backfillIdx = order.indexOf('backfill_claim');
     assert.ok(syncIdx >= 0 && backfillIdx > syncIdx, `expected realtime mailbox sync before backfill, got order=${JSON.stringify(order)}`);
+  });
+
+  it('reconciles effective-dated subscriptions under interval guard and immediately on UTC day rollover', async () => {
+    resetSubscriptionReconcileThrottle();
+    const orgId = 'org_sub_reconcile_guard';
+
+    // Pure guard behavior
+    assert.equal(shouldRunSubscriptionReconcile(undefined, 1_000, '2027-02-28'), true);
+    assert.equal(
+      shouldRunSubscriptionReconcile({ atMs: 1_000, asOfDate: '2027-02-28' }, 1_000 + 60_000, '2027-02-28'),
+      false,
+    );
+    assert.equal(
+      shouldRunSubscriptionReconcile(
+        { atMs: 1_000, asOfDate: '2027-02-28' },
+        1_000 + DEFAULT_SUBSCRIPTION_RECONCILE_INTERVAL_MS,
+        '2027-02-28',
+      ),
+      true,
+    );
+    // Day rollover triggers immediately even 1ms later
+    assert.equal(
+      shouldRunSubscriptionReconcile({ atMs: 1_000, asOfDate: '2027-02-28' }, 1_001, '2027-03-01'),
+      true,
+    );
+
+    let subReconcileQueries = 0;
+    const subPool = {
+      connect: async () => ({
+        query: async (sql) => {
+          const text = String(sql);
+          if (text.includes('FROM public.crm_subscriptions s') && text.includes('FOR UPDATE OF s SKIP LOCKED')) {
+            subReconcileQueries += 1;
+          }
+          return { rows: [] };
+        },
+        release: () => {},
+      }),
+    };
+    const deps = {
+      pool: subPool,
+      phase2: { listMailboxes: async () => [] },
+    };
+    const enterprise = {
+      sweepRetryableWebhookDeliveries: async () => ({ attempted: 0, delivered: 0, failed: 0 }),
+    };
+
+    const baseMs = Date.parse('2027-02-28T23:55:00.000Z');
+    // Tick 1 (first run): executes reconciliation
+    await runWorkerTickForOrg(deps, enterprise, orgId, 'secret_32_bytes_minimum_length_1234', {
+      subscriptionReconcileNowMs: () => baseMs,
+    });
+    assert.equal(subReconcileQueries, 1);
+
+    // Tick 2 (2 minutes later, same UTC day): skipped by 15m interval guard
+    await runWorkerTickForOrg(deps, enterprise, orgId, 'secret_32_bytes_minimum_length_1234', {
+      subscriptionReconcileNowMs: () => baseMs + 120_000,
+    });
+    assert.equal(subReconcileQueries, 1);
+
+    // Tick 3 (6 minutes later, crossed 00:00 UTC into 2027-03-01): runs immediately on UTC day rollover!
+    await runWorkerTickForOrg(deps, enterprise, orgId, 'secret_32_bytes_minimum_length_1234', {
+      subscriptionReconcileNowMs: () => baseMs + 360_000,
+    });
+    assert.equal(subReconcileQueries, 2);
   });
 });

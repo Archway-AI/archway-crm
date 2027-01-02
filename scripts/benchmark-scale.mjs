@@ -193,7 +193,7 @@ async function seedScaleDataset(adminPool, repo, phase2, phase4, pack, orgId, pr
   const subCodeFieldId = String(subFieldIds.deployment_code);
   const planTierFieldId = String(subFieldIds.environment_tier);
   const mrrFieldId = String(subFieldIds.region);
-  const seatsFieldId = String(subFieldIds.seat_limit);
+  const seatsFieldId = String(subFieldIds.seat_capacity);
 
   const client = await adminPool.connect();
   try {
@@ -421,7 +421,7 @@ async function seedScaleDataset(adminPool, repo, phase2, phase4, pack, orgId, pr
              END,
            'environment_tier', (ARRAY['starter', 'growth', 'enterprise'])[(g % 3) + 1],
            'region', (ARRAY['us_east', 'us_west', 'eu_central', 'ap_northeast'])[(g % 4) + 1],
-           'seat_limit', (5 + (g % 95))
+           'seat_capacity', (5 + (g % 95))
          ),
          now() - ((g * 71) || ' seconds')::interval,
          now() - ((g * 53) || ' seconds')::interval

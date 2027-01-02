@@ -418,7 +418,7 @@ async function seedScaleWorkspace({ repo, phase2, phase4, pack, orgId, companyCo
   const deployments = Array.from({ length: customCount }, (_, i) => ({
     deployment_code: `DEP-${String(i + 1).padStart(4, '0')}`,
     display_name: i % 15 === 0 ? `Shared Tier ${i % 3}` : `Deployment ${i + 1}`,
-    seat_limit: i < 150 ? seatBuckets[i % seatBuckets.length] : null,
+    seat_capacity: i < 150 ? seatBuckets[i % seatBuckets.length] : null,
     environment_tier: i < 175 ? tierBuckets[i % tierBuckets.length] : null,
     active: i % 2 === 0,
   }));
@@ -588,7 +588,7 @@ async function main() {
           const r = await fetch(`${baseUrl}/v1/objects/workspace_deployment/query`, {
             method: 'POST',
             headers,
-            body: JSON.stringify({ sort: { field: 'seat_limit', dir: 'desc' }, limit: 50 }),
+            body: JSON.stringify({ sort: { field: 'seat_capacity', dir: 'desc' }, limit: 50 }),
           });
           if (r.status !== 200) throw new Error(`workspace_deployment query -> ${r.status}`);
           const body = await r.json();

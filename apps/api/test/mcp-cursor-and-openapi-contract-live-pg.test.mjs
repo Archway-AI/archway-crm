@@ -345,7 +345,7 @@ describe(
         const rec = await repo.createRecord(customActor, 'workspace_deployment', {
           display_name: `Deployment ${i + 1}`,
           deployment_code: `DEP-${String(i + 1).padStart(3, '0')}`,
-          ...(seatValues[i] !== null ? { seat_limit: seatValues[i] } : {}),
+          ...(seatValues[i] !== null ? { seat_capacity: seatValues[i] } : {}),
           environment_tier: i % 2 === 0 ? 'growth' : 'enterprise',
         });
         customIds.add(String(rec.id));
@@ -363,7 +363,7 @@ describe(
             name: 'crm_query_records',
             arguments: {
               object: 'workspace_deployment',
-              sort: { field: 'seat_limit', dir: 'desc' },
+              sort: { field: 'seat_capacity', dir: 'desc' },
               limit: 3,
               ...(customCursor !== null ? { cursor: customCursor } : {}),
             },
@@ -386,8 +386,8 @@ describe(
       assert.deepEqual(customSeen, customIds);
       // Last 4 custom rows must be NULLS LAST
       for (let i = seatValues.length - 4; i < seatValues.length; i += 1) {
-        const seats = customCollected[i].values_json?.seat_limit ?? customCollected[i].seat_limit ?? null;
-        assert.equal(seats, null, `custom row ${i} should have null seat_limit`);
+        const seats = customCollected[i].values_json?.seat_capacity ?? customCollected[i].seat_capacity ?? null;
+        assert.equal(seats, null, `custom row ${i} should have null seat_capacity`);
       }
 
       // 5. Also validate live REST POST /v1/objects/deal/query nextCursor against OpenAPI ListEnvelope!

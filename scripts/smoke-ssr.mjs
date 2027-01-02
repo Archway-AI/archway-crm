@@ -69,7 +69,8 @@ try {
     ['/directory/person', 'Maya Chen'],
     ['/directory/people', 'Maya Chen'],
     ['/directory/lists', 'Q1 Target Wholesale Accounts'],
-    ['/directory/subscription', 'SUB-2026-014'],
+    ['/subscriptions', 'Canonical SaaS ARR'],
+    ['/directory/workspace_deployment', 'DEP-2026-014'],
     ['/reports', 'Reports'],
     ['/catalog', 'CRM settings'],
     ['/catalog?tab=forms', 'Web forms'],
@@ -77,7 +78,7 @@ try {
     ['/records/deal/01944444-3000-7000-8000-000000000001', 'Buying Committee'],
     ['/records/company/01944444-1000-7000-8000-000000000001', 'example.com'],
     ['/records/person/01944444-2000-7000-8000-000000000001', 'See relationship details'],
-    ['/records/subscription/01944444-4000-7000-8000-000000000001', 'Subscription Code'],
+    ['/records/workspace_deployment/01944444-4000-7000-8000-000000000001', 'Deployment Code'],
   ];
 
   for (const [route, expectedText] of routes) {

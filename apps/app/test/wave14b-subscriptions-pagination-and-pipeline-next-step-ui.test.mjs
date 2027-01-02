@@ -13,6 +13,7 @@ const {
   fetchSubscriptionsPanelData,
   formatScheduledRevisionNotice,
   mergeSubscriptionPages,
+  shouldSkipInitialSubscriptionLoad,
 } = require('../src/components/SubscriptionsAndNdrPanel.tsx');
 const { deriveDealNextStep } = require('../src/components/PipelineBoard.tsx');
 
@@ -230,5 +231,118 @@ describe('Wave 14B UI: Scheduled subscription revisions, 51-row pagination & der
     const emptyDerived = deriveDealNextStep({ status: 'open', custom_fields: {} });
     assert.equal(emptyDerived, 'Schedule next step');
     assert.notEqual(emptyDerived, 'No next step listed');
+  });
+
+  it('skips only the first SSR-hydrated mount and ALWAYS re-fetches when resetting filters back to initial props', () => {
+    const initialSubscriptions = [
+      {
+        id: '0198c0de-0000-7000-8000-000000000301',
+        company_id: '0198c0de-0000-7000-8000-000000000401',
+        plan_name: 'Core Annual',
+        currency: 'USD',
+        billing_interval: 'annual',
+        status: 'active',
+        current_arr_cents: 120_000,
+        current_mrr_cents: 10_000,
+        seat_count: 10,
+        started_on: '2026-01-01',
+        current_term_start: '2026-01-01',
+        current_term_end: '2027-01-01',
+        auto_renew: true,
+        churned_on: null,
+        churn_reason_code: null,
+      },
+    ];
+    const initialMetrics = {
+      generated_at: '2027-01-02T00:00:00.000Z',
+      start_date: '2026-01-01',
+      end_date: '2027-01-02',
+      cohort_grain: 'quarter',
+      target_currency: null,
+      fx_conversion_complete: true,
+      missing_fx_pairs: [],
+      data_source: 'canonical_subscriptions',
+      by_currency: [],
+      consolidated: null,
+      cohorts: [],
+      consolidated_cohorts: null,
+    };
+
+    // Company mode: '' (mount -> skip) -> 'paused' (fetch) -> '' (All statuses reset -> MUST fetch!)
+    let companyState = { initialHydrated: true };
+    const companyMount = shouldSkipInitialSubscriptionLoad(companyState, {
+      mode: 'company',
+      initialSubscriptions,
+      statusFilter: '',
+      cohortGrain: 'quarter',
+      targetCurrency: '',
+    });
+    assert.equal(companyMount.skip, true);
+    assert.equal(companyMount.nextInitialHydrated, false);
+    companyState = { initialHydrated: companyMount.nextInitialHydrated };
+
+    const companyPaused = shouldSkipInitialSubscriptionLoad(companyState, {
+      mode: 'company',
+      initialSubscriptions,
+      statusFilter: 'paused',
+      cohortGrain: 'quarter',
+      targetCurrency: '',
+    });
+    assert.equal(companyPaused.skip, false);
+    companyState = { initialHydrated: companyPaused.nextInitialHydrated };
+
+    const companyResetAll = shouldSkipInitialSubscriptionLoad(companyState, {
+      mode: 'company',
+      initialSubscriptions,
+      statusFilter: '',
+      cohortGrain: 'quarter',
+      targetCurrency: '',
+    });
+    assert.equal(companyResetAll.skip, false, 'Resetting paused -> All statuses ("") must re-fetch');
+
+    // Org mode: mount skips, then toggling statusFilter, cohortGrain, or targetCurrency back to initial props ALWAYS fetches
+    let orgState = { initialHydrated: true };
+    const orgMount = shouldSkipInitialSubscriptionLoad(orgState, {
+      mode: 'org',
+      initialMetrics,
+      initialSubscriptions,
+      statusFilter: '',
+      cohortGrain: 'quarter',
+      targetCurrency: '',
+    });
+    assert.equal(orgMount.skip, true);
+    orgState = { initialHydrated: orgMount.nextInitialHydrated };
+
+    for (const step of [
+      { statusFilter: 'paused', cohortGrain: 'quarter', targetCurrency: '' },
+      { statusFilter: '', cohortGrain: 'quarter', targetCurrency: '' },
+      { statusFilter: '', cohortGrain: 'month', targetCurrency: '' },
+      { statusFilter: '', cohortGrain: 'quarter', targetCurrency: '' },
+      { statusFilter: '', cohortGrain: 'quarter', targetCurrency: 'USD' },
+      { statusFilter: '', cohortGrain: 'quarter', targetCurrency: '' },
+    ]) {
+      const res = shouldSkipInitialSubscriptionLoad(orgState, {
+        mode: 'org',
+        initialMetrics,
+        initialSubscriptions,
+        ...step,
+      });
+      assert.equal(res.skip, false, `Expected re-fetch for ${JSON.stringify(step)}`);
+      orgState = { initialHydrated: res.nextInitialHydrated };
+    }
+
+    // Without initial props: first mount fetches immediately
+    const unhydratedMount = shouldSkipInitialSubscriptionLoad(
+      { initialHydrated: false },
+      {
+        mode: 'org',
+        initialMetrics: null,
+        initialSubscriptions: null,
+        statusFilter: '',
+        cohortGrain: 'quarter',
+        targetCurrency: '',
+      },
+    );
+    assert.equal(unhydratedMount.skip, false);
   });
 });

@@ -96,8 +96,8 @@ describe(
       const regionBuckets = ['us_east', 'us_west', 'eu_central', 'ap_northeast'];
       const records = [];
       for (let i = 0; i < TOTAL_RECORDS; i++) {
-        // 150 non-null seat_limit (hits exact page boundary before 55 NULLs) + 55 NULLs
-        const seatLimit = i < 150 ? seatBuckets[i % seatBuckets.length] : null;
+        // 150 non-null seat_capacity (hits exact page boundary before 55 NULLs) + 55 NULLs
+        const seatCapacity = i < 150 ? seatBuckets[i % seatBuckets.length] : null;
         // 175 non-null environment_tier (hits mid-page transition before 30 NULLs) + 30 NULLs
         const envTier = i < 175 ? tierBuckets[i % tierBuckets.length] : null;
         // 175 non-null go_live_date with tied groups and microsecond offsets + 30 NULLs
@@ -112,7 +112,7 @@ describe(
           deployment_code: `DEP-${String(i + 1).padStart(4, '0')}`,
           display_name: i % 15 === 0 ? `Shared Tier Account ${i % 3}` : `Deployment Record ${String(i + 1).padStart(4, '0')}`,
           region: regionBuckets[i % regionBuckets.length],
-          seat_limit: seatLimit,
+          seat_capacity: seatCapacity,
           environment_tier: envTier,
           go_live_date: goLiveDate,
           active: i % 2 === 0,
@@ -124,7 +124,7 @@ describe(
 
       // Shape created_at timestamps with deterministic ties spanning page boundaries
       // AND sub-millisecond (microsecond) differences across consecutive rows,
-      // plus remove crm_field_index rows for 10 NULL-seat_limit records so LEFT JOIN handles
+      // plus remove crm_field_index rows for 10 NULL-seat_capacity records so LEFT JOIN handles
       // missing index rows identically to NULL index values.
       await withOrgTx(appPool, ctx.orgId, async (client) => {
         const ids = upserted.results.map((r) => r.id);
@@ -150,14 +150,14 @@ describe(
           [ids, createdAtValues],
         );
 
-        // Delete crm_field_index rows for 10 of the NULL-seat_limit records to simulate
+        // Delete crm_field_index rows for 10 of the NULL-seat_capacity records to simulate
         // records created before a custom indexed field existed.
         const missingIndexIds = ids.slice(195, 205);
         await client.query(
           `DELETE FROM public.crm_field_index fi
            USING public.crm_field_definitions fd
            WHERE fi.field_id = fd.id
-             AND fd.slug = 'seat_limit'
+             AND fd.slug = 'seat_capacity'
              AND fi.record_id = ANY($1::uuid[])`,
           [missingIndexIds],
         );
@@ -201,25 +201,25 @@ describe(
       );
     });
 
-    it('paginates all 205 custom records on indexed numeric field (seat_limit) ASC and DESC with ties, zeros, and NULLS LAST', async () => {
+    it('paginates all 205 custom records on indexed numeric field (seat_capacity) ASC and DESC with ties, zeros, and NULLS LAST', async () => {
       for (const dir of ['desc', 'asc']) {
         const dirSql = dir.toUpperCase();
         const { allRows, pageSizes, cursors } = await drainAllPages('workspace_deployment', {
-          sort: { field: 'seat_limit', dir },
+          sort: { field: 'seat_capacity', dir },
         });
-        assert.deepEqual(pageSizes, [50, 50, 50, 50, 5], `seat_limit ${dir} page sizes`);
+        assert.deepEqual(pageSizes, [50, 50, 50, 50, 5], `seat_capacity ${dir} page sizes`);
         assert.equal(allRows.length, TOTAL_RECORDS);
         assert.equal(new Set(allRows.map((r) => String(r.id))).size, TOTAL_RECORDS);
 
         // Cursor after page 4 (row 200) must be inside the NULL tail with sort_value === null
-        assert.equal(cursors[3]?.sort_value, null, `seat_limit ${dir} page 4 cursor should have null sort_value`);
+        assert.equal(cursors[3]?.sort_value, null, `seat_capacity ${dir} page 4 cursor should have null sort_value`);
 
         const expectedIds = await withOrgTx(appPool, ctx.orgId, async (client) => {
           const res = await client.query(
             `SELECT r.id
              FROM public.crm_custom_records r
              JOIN public.crm_object_definitions o ON o.id = r.object_id AND o.org_id = r.org_id
-             JOIN public.crm_field_definitions fd ON fd.object_id = o.id AND fd.org_id = o.org_id AND fd.slug = 'seat_limit'
+             JOIN public.crm_field_definitions fd ON fd.object_id = o.id AND fd.org_id = o.org_id AND fd.slug = 'seat_capacity'
              LEFT JOIN public.crm_field_index fi
                ON fi.org_id = r.org_id AND fi.object_id = r.object_id AND fi.field_id = fd.id AND fi.record_id = r.id
              WHERE o.slug = 'workspace_deployment' AND r.archived_at IS NULL
@@ -230,14 +230,14 @@ describe(
         assert.deepEqual(
           allRows.map((r) => String(r.id)),
           expectedIds,
-          `seat_limit ${dir} order mismatch`,
+          `seat_capacity ${dir} order mismatch`,
         );
 
-        // Last 55 rows must all have null seat_limit
+        // Last 55 rows must all have null seat_capacity
         const tail = allRows.slice(150);
         assert.equal(tail.length, 55);
         for (const r of tail) {
-          assert.equal(r.values_json?.seat_limit ?? null, null);
+          assert.equal(r.values_json?.seat_capacity ?? null, null);
         }
       }
     });

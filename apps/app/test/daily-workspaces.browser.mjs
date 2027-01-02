@@ -606,13 +606,13 @@ export async function checkDailyChanges(browser, origin) {
     await directoryReviews(page, origin);
     await refusedListRead(page, origin);
     await reviewImportOptions(page, origin);
-    await check('/directory/subscription', async () => {
+    await check('/directory/workspace_deployment', async () => {
       await button(/^Quick preview/).click();
       await button('Edit').click();
       await page.getByLabel('Open after saving').check();
       let writes = 0;
       let id;
-      await page.route('**/api/crm/objects/subscription/records/*', route => {
+      await page.route('**/api/crm/objects/workspace_deployment/records/*', route => {
         const request = route.request();
         if (request.method() !== 'PATCH') return route.continue();
         writes++;
@@ -620,8 +620,8 @@ export async function checkDailyChanges(browser, origin) {
         return route.fulfill({json:{ok:true,record:{...request.postDataJSON(),id}}});
       });
       await button('Save').click();
-      await page.waitForURL('**/records/subscription/*');
-      assert.equal(new URL(page.url()).pathname, '/records/subscription/' + id);
+      await page.waitForURL('**/records/workspace_deployment/*');
+      assert.equal(new URL(page.url()).pathname, '/records/workspace_deployment/' + id);
       assert.equal(writes, 1);
     });
     await page.setViewportSize({width:390,height:844});

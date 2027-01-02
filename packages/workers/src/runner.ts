@@ -8,6 +8,7 @@ import {
   CrmRepository,
   CrmV21WorkerRepository,
   CrmV22Repository,
+  reconcileDueSubscriptionsAndCompanyArr,
   withOrgReadQuery,
   withOrgWriteQuery,
   type ActorContext,
@@ -40,6 +41,26 @@ import {
   runCustomPlaybookRulesForEvent,
 } from './playbooks.js';
 
+export const DEFAULT_SUBSCRIPTION_RECONCILE_INTERVAL_MS = 15 * 60 * 1000;
+const MAX_TRACKED_SUBSCRIPTION_RECONCILE_ORGS = 10_000;
+const lastSubscriptionReconcileByOrg = new Map<string, { atMs: number; asOfDate: string }>();
+
+export function shouldRunSubscriptionReconcile(
+  lastRun: { atMs: number; asOfDate: string } | undefined,
+  nowMs: number,
+  asOfDate: string,
+  intervalMs: number = DEFAULT_SUBSCRIPTION_RECONCILE_INTERVAL_MS,
+): boolean {
+  if (!lastRun) return true;
+  if (lastRun.asOfDate !== asOfDate) return true;
+  if (intervalMs <= 0) return true;
+  return nowMs - lastRun.atMs >= intervalMs;
+}
+
+export function resetSubscriptionReconcileThrottle(): void {
+  lastSubscriptionReconcileByOrg.clear();
+}
+
 export interface WorkerTickSummary {
   orgId: string;
   webhooksRetried: number;
@@ -50,6 +71,8 @@ export interface WorkerTickSummary {
   snoozedReopened: number;
   capturesFound: number;
   queuedPlaybooksDrained: number;
+  subscriptionsReconciled?: number;
+  subscriptionCompaniesSynced?: number;
   backfillPagesProcessed?: number;
   backfillTimeBudgetExceeded?: boolean;
   errors: string[];
@@ -58,6 +81,12 @@ export interface WorkerTickSummary {
 export interface RunWorkerTickOptions {
   shadow?: CrmShadowConfig;
   shadowFetch?: typeof fetch;
+  /** Minimum interval between per-org effective-date subscription reconciliations (default: 15 min; always runs immediately on UTC day rollover). */
+  subscriptionReconcileIntervalMs?: number;
+  /** Optional YYYY-MM-DD override for deterministic subscription rollover testing. */
+  subscriptionReconcileAsOfDate?: string;
+  /** Injectable wall-clock ms provider for deterministic interval tests. */
+  subscriptionReconcileNowMs?: () => number;
   /** Strict per-tick wall-clock budget for historical mailbox backfill (default: 2000 ms). */
   backfillMaxTickDurationMs?: number;
   /** Bounded backfill pages per worker tick (default: 2) so backfill never starves realtime work. */
@@ -89,8 +118,20 @@ export async function runWorkerTickForOrg(
     console.error(JSON.stringify({ worker_subsystem_error: subsystem, orgId, error: message }));
   };
 
+  const subNowMs = opts.subscriptionReconcileNowMs ? opts.subscriptionReconcileNowMs() : Date.now();
+  const subAsOfDate =
+    opts.subscriptionReconcileAsOfDate ?? new Date(subNowMs).toISOString().slice(0, 10);
+  const subIntervalMs =
+    opts.subscriptionReconcileIntervalMs ?? DEFAULT_SUBSCRIPTION_RECONCILE_INTERVAL_MS;
+  const runSubReconcile = shouldRunSubscriptionReconcile(
+    lastSubscriptionReconcileByOrg.get(orgId),
+    subNowMs,
+    subAsOfDate,
+    subIntervalMs,
+  );
+
   let mailboxSweepFailed = false;
-  const [wh, rot, mail, dueCadences, reopenedThreads, drainedPlaybooks] = await Promise.all([
+  const [wh, rot, mail, dueCadences, reopenedThreads, drainedPlaybooks, subReconcile] = await Promise.all([
     enterprise
       .sweepRetryableWebhookDeliveries(orgId, webhookMasterSecret, {
         ...(effectiveShadow ? { shadow: effectiveShadow } : {}),
@@ -160,6 +201,21 @@ export async function runWorkerTickForOrg(
       recordSubsystemError('drain_queued_playbooks', err);
       return { claimed: 0, completed: 0, skipped: 0, failed: 0, errors: [] };
     }),
+    runSubReconcile
+      ? reconcileDueSubscriptionsAndCompanyArr(deps.pool, orgId, subAsOfDate)
+          .then((res) => {
+            if (lastSubscriptionReconcileByOrg.size >= MAX_TRACKED_SUBSCRIPTION_RECONCILE_ORGS) {
+              const oldestKey = lastSubscriptionReconcileByOrg.keys().next().value;
+              if (oldestKey !== undefined) lastSubscriptionReconcileByOrg.delete(oldestKey);
+            }
+            lastSubscriptionReconcileByOrg.set(orgId, { atMs: subNowMs, asOfDate: subAsOfDate });
+            return res;
+          })
+          .catch((err) => {
+            recordSubsystemError('subscription_reconciliation', err);
+            return null;
+          })
+      : Promise.resolve(null),
   ]);
 
   const failedMailboxIds = new Set<string>(mail.failedMailboxIds ?? []);
@@ -292,6 +348,8 @@ export async function runWorkerTickForOrg(
     snoozedReopened: reopenedThreads.length,
     capturesFound: captureScan.suggestionsCreated,
     queuedPlaybooksDrained: drainedPlaybooks.completed + drainedPlaybooks.skipped,
+    subscriptionsReconciled: subReconcile?.subscriptions_reconciled ?? 0,
+    subscriptionCompaniesSynced: subReconcile?.companies_synced ?? 0,
     backfillPagesProcessed: backfillTick.pagesProcessed,
     backfillTimeBudgetExceeded: backfillTick.timeBudgetExceeded,
     errors,

@@ -12,12 +12,15 @@ import {
   getSubscriptionWithRevisions,
   listSubscriptions,
   projectSubscriptionStateAsOf,
+  reconcileDueSubscriptionsAndCompanyArr,
   recordSubscriptionRevision,
   syncCompanyArrFromSubscriptions,
   withOrgReadQuery,
   withOrgTx,
 } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
+import { CrmEnterpriseRepository } from '@archwayai/crm-db';
+import { resetSubscriptionReconcileThrottle, runWorkerTickForOrg } from '@archwayai/crm-workers';
 import { createCrmApp } from '../dist/app.js';
 
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
@@ -429,6 +432,274 @@ describe(
         false,
         'Churned subscription must exit renewal radar on effective date 2027-03-01',
       );
+    });
+
+    it('P1-03B: reconcileDueSubscriptionsAndCompanyArr and worker rollover converge crm_subscriptions + crm_companies.arr_cents automatically and materialize scheduled future renewal term dates', async () => {
+      const orgId = await provisionOrg('p103b');
+      const ctx = actorFor(orgId);
+
+      // 1. Future churn effective 2027-03-01: keeps company ARR = 120_000 on 2027-02-28, converges both tables to 0 on 2027-03-01 with zero manual writes
+      const compChurn = (
+        await api('POST', '/v1/objects/company/records', { name: 'Rollover Churn Co', currency: 'USD', arr_cents: 0 }, orgId)
+      ).json.record;
+      const churnSub = await createSubscription(
+        appPool,
+        ctx,
+        {
+          company_id: compChurn.id,
+          plan_name: 'Enterprise Annual',
+          currency: 'USD',
+          billing_interval: 'annual',
+          status: 'active',
+          current_arr_cents: 120_000,
+          current_mrr_cents: 10_000,
+          seat_count: 20,
+          started_on: '2026-03-01',
+          current_term_start: '2026-03-01',
+          current_term_end: '2027-03-01',
+          auto_renew: false,
+          custom_fields: {},
+          line_items_snapshot: [],
+        },
+        { asOfDate: '2027-01-15' },
+      );
+
+      await recordSubscriptionRevision(
+        appPool,
+        ctx,
+        churnSub.subscription.id,
+        {
+          event_type: 'churn',
+          effective_from: '2027-03-01',
+          currency: 'USD',
+          new_arr_cents: 0,
+          new_mrr_cents: 0,
+          one_time_cents: 0,
+          churn_reason_code: 'customer_notice',
+          line_items_snapshot: [],
+        },
+        { asOfDate: '2027-01-15' },
+      );
+
+      // 2. Future renewal recorded on 2027-02-15 effective 2027-03-01 with new_term_start='2027-03-01', new_term_end='2028-03-01'
+      const compRenew = (
+        await api('POST', '/v1/objects/company/records', { name: 'Early Renewal Co', currency: 'USD', arr_cents: 0 }, orgId)
+      ).json.record;
+      const renewSub = await createSubscription(
+        appPool,
+        ctx,
+        {
+          company_id: compRenew.id,
+          plan_name: 'Platform Annual',
+          currency: 'USD',
+          billing_interval: 'annual',
+          status: 'active',
+          current_arr_cents: 120_000,
+          current_mrr_cents: 10_000,
+          seat_count: 15,
+          started_on: '2026-03-01',
+          current_term_start: '2026-03-01',
+          current_term_end: '2027-03-01',
+          auto_renew: true,
+          custom_fields: { tier: 'gold' },
+          line_items_snapshot: [],
+        },
+        { asOfDate: '2027-02-15' },
+      );
+
+      const scheduledRenewal = await recordSubscriptionRevision(
+        appPool,
+        ctx,
+        renewSub.subscription.id,
+        {
+          event_type: 'renewal',
+          effective_from: '2027-03-01',
+          currency: 'USD',
+          new_arr_cents: 120_000,
+          new_mrr_cents: 10_000,
+          one_time_cents: 0,
+          new_term_start: '2027-03-01',
+          new_term_end: '2028-03-01',
+          line_items_snapshot: [],
+        },
+        { asOfDate: '2027-02-15' },
+      );
+      assert.equal(scheduledRenewal.subscription.current_term_start, '2026-03-01');
+      assert.equal(scheduledRenewal.subscription.current_term_end, '2027-03-01');
+
+      // On 2027-02-28 (day before rollover): reconcile is a no-op, company ARR stays 120_000, renewal term_end stays 2027-03-01
+      const recBefore = await reconcileDueSubscriptionsAndCompanyArr(appPool, orgId, '2027-02-28');
+      assert.equal(recBefore.subscriptions_reconciled, 0);
+      assert.equal(recBefore.companies_synced, 0);
+
+      const churnCompBefore = await withOrgReadQuery(
+        appPool,
+        orgId,
+        `SELECT arr_cents::text AS arr_cents FROM public.crm_companies WHERE id = $1::uuid`,
+        [compChurn.id],
+      );
+      assert.equal(Number(churnCompBefore.rows[0].arr_cents), 120_000);
+
+      const renewBefore = await getSubscriptionWithRevisions(appPool, ctx, renewSub.subscription.id, {
+        asOfDate: '2027-02-28',
+      });
+      assert.equal(renewBefore.subscription.current_term_end, '2027-03-01');
+
+      // On 2027-03-01 BEFORE reconcile: live projection + listSubscriptions + Renewal Radar ALREADY see renewed term 2028-03-01!
+      const renewLiveProj = await getSubscriptionWithRevisions(appPool, ctx, renewSub.subscription.id, {
+        asOfDate: '2027-03-01',
+      });
+      assert.equal(renewLiveProj.subscription.current_term_start, '2027-03-01');
+      assert.equal(renewLiveProj.subscription.current_term_end, '2028-03-01');
+      assert.equal(renewLiveProj.subscription.scheduled_revision, null);
+
+      const renewListProj = await listSubscriptions(appPool, ctx, {
+        companyId: compRenew.id,
+        asOfDate: '2027-03-01',
+      });
+      assert.equal(renewListProj.subscriptions.length, 1);
+      assert.equal(renewListProj.subscriptions[0].current_term_start, '2027-03-01');
+      assert.equal(renewListProj.subscriptions[0].current_term_end, '2028-03-01');
+
+      const metricsLiveOnMar1 = await getCanonicalSaasMetrics(appPool, ctx, {
+        startDate: '2027-01-01',
+        endDate: '2027-03-01',
+        cohortGrain: 'quarter',
+        renewalsAnchorDate: '2027-03-01',
+      });
+      assert.equal(
+        metricsLiveOnMar1.upcoming_renewals.items.some((i) => i.subscription_id === renewSub.subscription.id),
+        false,
+        'Renewed subscription must NOT be flagged overdue in Renewal Radar on 2027-03-01 (pre-reconcile)',
+      );
+
+      // Run bulk reconcileDueSubscriptionsAndCompanyArr on 2027-03-01 with ZERO manual writes!
+      const recOnMar1 = await reconcileDueSubscriptionsAndCompanyArr(appPool, orgId, '2027-03-01');
+      assert.equal(recOnMar1.subscriptions_reconciled, 2);
+      assert.equal(recOnMar1.companies_synced, 1);
+      assert.ok(recOnMar1.reconciled_subscription_ids.includes(churnSub.subscription.id));
+      assert.ok(recOnMar1.reconciled_subscription_ids.includes(renewSub.subscription.id));
+      assert.deepEqual(recOnMar1.synced_company_ids, [compChurn.id]);
+
+      // Verify materialized crm_subscriptions + crm_companies rows directly in PostgreSQL 18.7
+      const materializedSubs = await withOrgReadQuery(
+        appPool,
+        orgId,
+        `SELECT id, status, current_arr_cents::text, current_mrr_cents::text,
+                current_term_start::text, current_term_end::text, churned_on::text,
+                churn_reason_code, custom_fields
+         FROM public.crm_subscriptions
+         WHERE id = ANY($1::uuid[])`,
+        [[churnSub.subscription.id, renewSub.subscription.id]],
+      );
+      const subById = new Map(materializedSubs.rows.map((r) => [String(r.id), r]));
+
+      const matChurn = subById.get(churnSub.subscription.id);
+      assert.equal(matChurn.status, 'churned');
+      assert.equal(Number(matChurn.current_arr_cents), 0);
+      assert.equal(Number(matChurn.current_mrr_cents), 0);
+      assert.equal(String(matChurn.churned_on).slice(0, 10), '2027-03-01');
+      assert.equal(matChurn.churn_reason_code, 'customer_notice');
+
+      const churnCompAfter = await withOrgReadQuery(
+        appPool,
+        orgId,
+        `SELECT arr_cents::text AS arr_cents FROM public.crm_companies WHERE id = $1::uuid`,
+        [compChurn.id],
+      );
+      assert.equal(Number(churnCompAfter.rows[0].arr_cents), 0, 'crm_companies.arr_cents must automatically converge to 0 on 2027-03-01');
+
+      const matRenew = subById.get(renewSub.subscription.id);
+      assert.equal(matRenew.status, 'active');
+      assert.equal(Number(matRenew.current_arr_cents), 120_000);
+      assert.equal(String(matRenew.current_term_start).slice(0, 10), '2027-03-01');
+      assert.equal(String(matRenew.current_term_end).slice(0, 10), '2028-03-01');
+      assert.equal(matRenew.custom_fields.tier, 'gold', 'User custom fields must be preserved');
+      assert.equal(
+        matRenew.custom_fields._scheduled_term_updates,
+        undefined,
+        'Applied _scheduled_term_updates entries must be pruned after materialization',
+      );
+
+      // Post-reconcile Renewal Radar on 2027-03-05 must NEVER flag the renewed contract as overdue
+      const metricsAfterMar5 = await getCanonicalSaasMetrics(appPool, ctx, {
+        startDate: '2027-01-01',
+        endDate: '2027-03-05',
+        cohortGrain: 'quarter',
+        renewalsAnchorDate: '2027-03-05',
+      });
+      assert.equal(
+        metricsAfterMar5.upcoming_renewals.items.some((i) => i.subscription_id === renewSub.subscription.id),
+        false,
+        'Materialized renewed subscription must NOT appear overdue on 2027-03-05',
+      );
+
+      // Idempotency: re-running reconciliation on 2027-03-01 performs 0 updates
+      const recRepeat = await reconcileDueSubscriptionsAndCompanyArr(appPool, orgId, '2027-03-01');
+      assert.equal(recRepeat.subscriptions_reconciled, 0);
+      assert.equal(recRepeat.companies_synced, 0);
+
+      // 3. Verify runWorkerTickForOrg invokes effective-date reconciliation automatically on rollover
+      const compWorker = (
+        await api('POST', '/v1/objects/company/records', { name: 'Worker Expansion Co', currency: 'USD', arr_cents: 0 }, orgId)
+      ).json.record;
+      const workerSub = await createSubscription(
+        appPool,
+        ctx,
+        {
+          company_id: compWorker.id,
+          plan_name: 'Worker Growth',
+          currency: 'USD',
+          billing_interval: 'annual',
+          status: 'active',
+          current_arr_cents: 100_000,
+          current_mrr_cents: 8_333,
+          started_on: '2026-06-01',
+          current_term_start: '2026-06-01',
+          current_term_end: '2027-06-01',
+          auto_renew: true,
+          custom_fields: {},
+          line_items_snapshot: [],
+        },
+        { asOfDate: '2027-03-01' },
+      );
+      await recordSubscriptionRevision(
+        appPool,
+        ctx,
+        workerSub.subscription.id,
+        {
+          event_type: 'expansion',
+          effective_from: '2027-04-01',
+          currency: 'USD',
+          new_arr_cents: 160_000,
+          new_mrr_cents: 13_333,
+          one_time_cents: 0,
+          line_items_snapshot: [],
+        },
+        { asOfDate: '2027-03-01' },
+      );
+
+      resetSubscriptionReconcileThrottle();
+      const enterprise = new CrmEnterpriseRepository(appPool);
+      const tickSummary = await runWorkerTickForOrg(
+        { pool: appPool, repo, phase2 },
+        enterprise,
+        orgId,
+        'w14b_worker_test_webhook_secret_32_bytes_min',
+        {
+          subscriptionReconcileAsOfDate: '2027-04-01',
+          subscriptionReconcileIntervalMs: 0,
+        },
+      );
+      assert.equal(tickSummary.subscriptionsReconciled, 1);
+      assert.equal(tickSummary.subscriptionCompaniesSynced, 1);
+      const workerCompAfter = await withOrgReadQuery(
+        appPool,
+        orgId,
+        `SELECT arr_cents::text AS arr_cents FROM public.crm_companies WHERE id = $1::uuid`,
+        [compWorker.id],
+      );
+      assert.equal(Number(workerCompAfter.rows[0].arr_cents), 160_000);
     });
 
     it('P1-04: 51 canonical subscriptions paginate cleanly across pages with exact total_count=51 and no duplicate custom subscription object', async () => {

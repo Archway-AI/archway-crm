@@ -36,6 +36,10 @@ const JOINED_FIELDS: Readonly<Record<string, readonly [objectSlug: string, field
   deal_owner_id: ['deal', 'owner_id'],
   person_email: ['person', 'primary_email_norm'],
   person_name: ['person', 'last_name'],
+  pending_quote_title: ['quote', 'title'],
+  pending_quote_status: ['quote', 'status'],
+  next_task_title: ['task', 'title'],
+  next_task_due_at: ['task', 'due_at'],
 };
 
 /** Fields shown as a search hit's title. Any other object's title is free text. */
@@ -87,18 +91,42 @@ function concealedDealMoney(policy: EffectiveRolePolicy): { amount: boolean; wei
   };
 }
 
+function isJoinedFieldConcealed(key: string, value: unknown, policy: EffectiveRolePolicy): boolean {
+  if (key === 'pending_quote') {
+    return !canRead(policy, 'quote') || (typeof value === 'string' && isFieldConcealed(policy, 'quote', 'title'));
+  }
+  if (key === 'next_task_title') {
+    return !canRead(policy, 'activity') || isFieldConcealed(policy, 'task', 'title');
+  }
+  if (key === 'next_task_due_at') {
+    return !canRead(policy, 'activity') || isFieldConcealed(policy, 'task', 'due_at');
+  }
+  if (key === 'next_activity_summary') {
+    return !canRead(policy, 'activity') || getObjectRule(policy, 'activity').hidden_fields.length > 0;
+  }
+  const source = Object.hasOwn(JOINED_FIELDS, key) ? JOINED_FIELDS[key] : undefined;
+  return Boolean(source && isFieldConcealed(policy, ...source));
+}
+
 function maskJoinedFields(row: Row, policy: EffectiveRolePolicy): Row {
   return Object.fromEntries(
-    Object.entries(row).filter(([key]) => {
-      const source = Object.hasOwn(JOINED_FIELDS, key) ? JOINED_FIELDS[key] : undefined;
-      return !source || !isFieldConcealed(policy, ...source);
-    }),
+    Object.entries(row).filter(([key, value]) => !isJoinedFieldConcealed(key, value, policy)),
   );
 }
 
 function maskRecord(record: Row, policy: EffectiveRolePolicy, objectSlug: string): Row {
   const out = maskJoinedFields(applyReadFieldMask(record, policy, objectSlug), policy);
-  if (objectSlug === 'deal' && concealedDealMoney(policy).weighted) delete out.weighted_cents;
+  if (objectSlug === 'deal') {
+    if (concealedDealMoney(policy).weighted) delete out.weighted_cents;
+    if (isRow(out.custom_fields)) {
+      const entries = Object.entries(out.custom_fields);
+      if (entries.some(([key, value]) => isJoinedFieldConcealed(key, value, policy))) {
+        out.custom_fields = Object.fromEntries(
+          entries.filter(([key, value]) => !isJoinedFieldConcealed(key, value, policy)),
+        );
+      }
+    }
+  }
   return out;
 }
 

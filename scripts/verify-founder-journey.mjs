@@ -1952,7 +1952,7 @@ async function main() {
       const records = Array.from({ length: TOTAL }, (_, i) => ({
         deployment_code: `DEP-${String(i + 1).padStart(4, '0')}`,
         display_name: i % 15 === 0 ? `Shared Tier ${i % 3}` : `Deployment ${i + 1}`,
-        seat_limit: i < 150 ? seatBuckets[i % seatBuckets.length] : null,
+        seat_capacity: i < 150 ? seatBuckets[i % seatBuckets.length] : null,
         environment_tier: i < 175 ? tierBuckets[i % tierBuckets.length] : null,
         active: i % 2 === 0,
       }));
@@ -2011,21 +2011,21 @@ async function main() {
       assert.equal(defaultWalk.rows.length, TOTAL);
       assert.equal(new Set(defaultWalk.rows.map((r) => r.id)).size, TOTAL);
 
-      const seatDescWalk = await drain({ field: 'seat_limit', dir: 'desc' });
+      const seatDescWalk = await drain({ field: 'seat_capacity', dir: 'desc' });
       assert.deepEqual(seatDescWalk.pageSizes, [50, 50, 50, 50, 5]);
       assert.equal(seatDescWalk.rows.length, TOTAL);
       assert.equal(new Set(seatDescWalk.rows.map((r) => r.id)).size, TOTAL);
       const nonNullSeatRows = seatDescWalk.rows.slice(0, 150);
       for (let i = 0; i < nonNullSeatRows.length; i += 1) {
-        const val = nonNullSeatRows[i].values_json?.seat_limit;
-        assert.equal(typeof val, 'number', `Expected non-null numeric seat_limit at index ${i}, got ${String(val)}`);
+        const val = nonNullSeatRows[i].values_json?.seat_capacity;
+        assert.equal(typeof val, 'number', `Expected non-null numeric seat_capacity at index ${i}, got ${String(val)}`);
         if (i > 0) {
-          const prev = nonNullSeatRows[i - 1].values_json.seat_limit;
-          assert.ok(val <= prev, `Expected non-increasing seat_limit at index ${i}: ${val} > ${prev}`);
+          const prev = nonNullSeatRows[i - 1].values_json.seat_capacity;
+          assert.ok(val <= prev, `Expected non-increasing seat_capacity at index ${i}: ${val} > ${prev}`);
         }
       }
       for (const tailRow of seatDescWalk.rows.slice(150)) {
-        assert.equal(tailRow.values_json?.seat_limit ?? null, null, 'NULLs must sort last');
+        assert.equal(tailRow.values_json?.seat_capacity ?? null, null, 'NULLs must sort last');
       }
 
       return '205 unique records across [50,50,50,50,5] pages (non-increasing 0..149 & NULLS LAST 150..204)';
