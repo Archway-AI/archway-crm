@@ -9,8 +9,10 @@ import {
   assertNetNewQuota,
   collectExternalIds,
   hasAnyExternalId,
+  jsonObjectMergeWouldChange,
   mergeObj,
   mergePresentFields,
+  pushJobItem,
 } from './helpers.js';
 import type {
   DeferredMoneyError,
@@ -46,9 +48,25 @@ function mergeCompany(prev: PreparedCompany, next: PreparedCompany): PreparedCom
   };
 }
 
+function companyWouldChange(existing: ExistingCompanyRow, incoming: PreparedCompany): boolean {
+  if (incoming.name && incoming.name !== existing.name) return true;
+  if (incoming.domain_norm !== null && incoming.domain_norm !== existing.domain_norm) return true;
+  if (incoming.industry !== null && incoming.industry !== existing.industry) return true;
+  const existingArr = existing.arr_cents !== null ? Number(existing.arr_cents) : null;
+  if (incoming.arr_cents !== null && incoming.arr_cents !== existingArr) return true;
+  if (incoming.currency !== null && incoming.currency !== existing.currency) return true;
+  if (incoming.owner_id !== null && incoming.owner_id !== (existing.owner_id ?? null)) return true;
+  if (incoming.lifecycle_stage !== null && incoming.lifecycle_stage !== existing.lifecycle_stage) return true;
+  if (jsonObjectMergeWouldChange(existing.external_refs, incoming.external_refs)) return true;
+  if (jsonObjectMergeWouldChange(existing.custom_fields, incoming.custom_fields)) return true;
+  return false;
+}
+
 export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
   companiesCreated: number;
   companiesUpdated: number;
+  companiesUnchanged: number;
+  companiesSkipped: number;
 }> {
   const {
     client,
@@ -73,6 +91,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
     auditActions,
     auditChanges,
   } = txCtx;
+  const dedupeStrategy = txCtx.dedupeStrategy ?? input.dedupeStrategy ?? 'update';
 
   const dedupedCompanies = new Map<string, PreparedCompany>();
   for (const c of bundle.companies) {
@@ -89,6 +108,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
         incoming_domain: normDom ?? undefined,
         incoming_external_id: extId,
         incoming_currency: rawCurrencyStr,
+        source_row_number: typeof c.source_row_number === 'number' ? c.source_row_number : undefined,
         matched_ids: [],
         existing_external_ids: [],
         action: 'skipped',
@@ -160,12 +180,27 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
         ? `dom:${normDom}`
         : `name:${(rawName ?? '').toLowerCase()}`;
     const prev = dedupedCompanies.get(dedupeKey);
+    if (prev) {
+      pushJobItem(txCtx, {
+        entityType: 'company',
+        action: 'skipped',
+        recordId: null,
+        sourceRowNumber: item.source_row_number ?? null,
+        sourceExternalId: item.ext_id,
+        reasonCode: 'merged_duplicate_in_batch',
+        errorMessage: `Merged duplicate company row sharing key "${dedupeKey}" in the same batch`,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: null,
+      });
+    }
     dedupedCompanies.set(dedupeKey, prev ? mergeCompany(prev, item) : item);
   }
 
   const preparedCompanies = [...dedupedCompanies.values()];
   let companiesCreated = 0;
   let companiesUpdated = 0;
+  let companiesUnchanged = 0;
+  let companiesSkipped = 0;
 
   if (preparedCompanies.length > 0) {
     const lookupDomains = [...new Set(preparedCompanies.map((c) => c.domain_norm).filter((v): v is string => Boolean(v)))];
@@ -237,6 +272,9 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
             incoming_name: group.map((g) => g.item.name).filter(Boolean).join(' / ') || undefined,
             incoming_domain: dom,
             incoming_external_id: distinctExtIds.join(', '),
+            source_row_numbers: group
+              .map((g) => g.item.source_row_number)
+              .filter((n): n is number => typeof n === 'number'),
             matched_ids: existingDomOwner ? [existingDomOwner.id] : [],
             existing_external_ids: distinctExtIds,
             action: 'skipped',
@@ -251,6 +289,17 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
         for (const g of group) {
           if (g.idx === keyed.idx) continue;
           if (confirmAmbiguous) {
+            pushJobItem(txCtx, {
+              entityType: 'company',
+              action: 'skipped',
+              recordId: null,
+              sourceRowNumber: g.item.source_row_number ?? null,
+              sourceExternalId: g.item.ext_id,
+              reasonCode: 'merged_duplicate_in_batch',
+              errorMessage: `Merged unkeyed company row sharing domain "${dom}" into keyed row "${keyed.item.ext_id}"`,
+              beforeSnapshot: null,
+              recordUpdatedAtAfter: null,
+            });
             keyed.item = mergeCompany(g.item, keyed.item);
             preparedCompanies[keyed.idx] = keyed.item;
             skippedBatchCoIndices.add(g.idx);
@@ -261,6 +310,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
               reason: 'existing_has_external_id',
               incoming_name: g.item.name ?? undefined,
               incoming_domain: dom,
+              source_row_number: g.item.source_row_number ?? undefined,
               matched_ids: [],
               existing_external_ids: [keyed.item.ext_id!],
               action: 'skipped',
@@ -277,8 +327,71 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
     const coInserts: PreparedCompany[] = [];
     const claimedDomainTargets = new Map<string, string>();
 
-    const stageCoUpdate = (existing: ExistingCompanyRow, company: PreparedCompany) => {
+    const stageCoUpdate = (existing: ExistingCompanyRow, company: PreparedCompany, matchKey: string) => {
+      if (existing.domain_norm) {
+        companyIdByDomain.set(existing.domain_norm.toLowerCase(), existing.id);
+      }
+      companyIdByName.set(existing.name.toLowerCase(), existing.id);
+      if (existing.ext_id) companyIdByExtId.set(existing.ext_id, existing.id);
+
+      if (dedupeStrategy === 'skip') {
+        if (company.ext_id) companyIdByExtId.set(company.ext_id, existing.id);
+        if (company.domain_norm) companyIdByDomain.set(company.domain_norm.toLowerCase(), existing.id);
+        if (company.name) companyIdByName.set(company.name.toLowerCase(), existing.id);
+        companiesSkipped += 1;
+        pushJobItem(txCtx, {
+          entityType: 'company',
+          action: 'skipped',
+          recordId: existing.id,
+          sourceRowNumber: company.source_row_number ?? null,
+          sourceExternalId: company.ext_id ?? existing.ext_id ?? null,
+          reasonCode: 'duplicate_skipped',
+          errorMessage: `Skipped duplicate company "${company.name ?? company.domain_norm ?? existing.name}" matched existing company ${existing.id} (${matchKey})`,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+        return;
+      }
+
+      if (dedupeStrategy === 'fail') {
+        const message = `${input.source}: duplicate company "${company.name ?? company.domain_norm ?? company.ext_id ?? existing.name}" matched existing company ${existing.id} (${matchKey}) under dedupe_strategy=fail`;
+        txCtx.dedupeConflicts?.push({
+          entity_type: 'company',
+          source_row_number: company.source_row_number ?? null,
+          source_external_id: company.ext_id ?? null,
+          matched_record_id: existing.id,
+          match_key: matchKey,
+          reason: 'duplicate_record',
+          message,
+        });
+        pushJobItem(txCtx, {
+          entityType: 'company',
+          action: 'rejected',
+          recordId: existing.id,
+          sourceRowNumber: company.source_row_number ?? null,
+          sourceExternalId: company.ext_id ?? null,
+          reasonCode: 'dedupe_conflict',
+          errorMessage: message,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+        return;
+      }
+
       const prev = coUpdatesById.get(existing.id);
+      if (prev) {
+        pushJobItem(txCtx, {
+          entityType: 'company',
+          action: 'skipped',
+          recordId: existing.id,
+          sourceRowNumber: company.source_row_number ?? null,
+          sourceExternalId: company.ext_id ?? existing.ext_id ?? null,
+          reasonCode: 'merged_duplicate_in_batch',
+          errorMessage: `Merged duplicate company update targeting existing company ${existing.id}`,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+      }
       const merged = !prev
         ? company
         : prev.company.ext_id && !company.ext_id
@@ -355,6 +468,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
               incoming_name: c.name ?? undefined,
               incoming_domain: c.domain_norm ?? undefined,
               incoming_external_id: c.ext_id,
+              source_row_number: c.source_row_number ?? undefined,
               matched_ids: [existing.id, ...(collision.domOwner ? [collision.domOwner.id] : [])],
               existing_external_ids: [
                 ...collectExternalIds(extRefKey, existing.external_refs, existing.ext_id),
@@ -369,7 +483,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
             );
             continue;
           }
-          stageCoUpdate(existing, c);
+          stageCoUpdate(existing, c, `external_id:${c.ext_id}`);
           continue;
         }
         if (extMatches.length > 1) {
@@ -380,6 +494,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
               incoming_name: c.name ?? undefined,
               incoming_domain: c.domain_norm ?? undefined,
               incoming_external_id: c.ext_id,
+              source_row_number: c.source_row_number ?? undefined,
               matched_ids: extMatches.map((r) => r.id),
               existing_external_ids: extMatches.map((r) => r.ext_id).filter((v): v is string => Boolean(v)),
               action: 'skipped',
@@ -398,6 +513,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
               incoming_name: c.name ?? undefined,
               incoming_domain: c.domain_norm ?? undefined,
               incoming_external_id: c.ext_id,
+              source_row_number: c.source_row_number ?? undefined,
               matched_ids: [
                 ...new Set([
                   ...extMatches.map((r) => r.id),
@@ -425,6 +541,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
             incoming_name: c.name ?? undefined,
             incoming_domain: c.domain_norm ?? undefined,
             incoming_external_id: c.ext_id,
+            source_row_number: c.source_row_number ?? undefined,
             matched_ids: extMatches.map((r) => r.id),
             existing_external_ids: extMatches.map((r) => r.ext_id).filter((v): v is string => Boolean(v)),
             action: 'updated_confirmed',
@@ -432,7 +549,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           warnings.push(
             `${input.source}: company external ID "${c.ext_id}" matched ${extMatches.length} existing companies (updated_confirmed)`,
           );
-          stageCoUpdate(target, c);
+          stageCoUpdate(target, c, `external_id:${c.ext_id}`);
           continue;
         }
 
@@ -449,6 +566,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
                 incoming_name: c.name ?? undefined,
                 incoming_domain: c.domain_norm,
                 incoming_external_id: c.ext_id,
+                source_row_number: c.source_row_number ?? undefined,
                 matched_ids: [byDom.id],
                 existing_external_ids: collectExternalIds(extRefKey, byDom.external_refs, byDom.ext_id),
                 action: 'skipped',
@@ -467,6 +585,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
                 incoming_name: c.name ?? undefined,
                 incoming_domain: c.domain_norm,
                 incoming_external_id: c.ext_id,
+                source_row_number: c.source_row_number ?? undefined,
                 matched_ids: [byDom.id],
                 existing_external_ids: collectExternalIds(extRefKey, byDom.external_refs, byDom.ext_id),
                 action,
@@ -474,7 +593,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
               warnings.push(
                 `${input.source}: identity conflict — incoming company external ID "${c.ext_id}" collides with existing externally-keyed company "${byDom.name}" on domain "${c.domain_norm}" (${action})`,
               );
-              if (action === 'updated_confirmed') stageCoUpdate(byDom, c);
+              if (action === 'updated_confirmed') stageCoUpdate(byDom, c, `domain:${c.domain_norm}`);
               continue;
             }
             const collision = findCompanyDomainCollision(byDom, c.domain_norm);
@@ -485,6 +604,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
                 incoming_name: c.name ?? undefined,
                 incoming_domain: c.domain_norm,
                 incoming_external_id: c.ext_id,
+                source_row_number: c.source_row_number ?? undefined,
                 matched_ids: [byDom.id],
                 existing_external_ids: [c.ext_id],
                 action: 'skipped',
@@ -495,7 +615,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
               continue;
             }
             // Existing company has no external_refs yet: adopt and attach ext_id
-            stageCoUpdate(byDom, c);
+            stageCoUpdate(byDom, c, `domain:${c.domain_norm}`);
             continue;
           }
           if (claimedDomainTargets.has(c.domain_norm)) {
@@ -505,6 +625,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
               incoming_name: c.name ?? undefined,
               incoming_domain: c.domain_norm,
               incoming_external_id: c.ext_id,
+              source_row_number: c.source_row_number ?? undefined,
               matched_ids: [],
               existing_external_ids: [c.ext_id],
               action: 'skipped',
@@ -522,7 +643,20 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
         if (c.name) {
           coInserts.push(c);
         } else {
-          warnings.push(`${input.source}: skipped company row with external ID "${c.ext_id}" (no existing match and no name/domain)`);
+          const msg = `${input.source}: skipped company row with external ID "${c.ext_id}" (no existing match and no name/domain)`;
+          warnings.push(msg);
+          companiesSkipped += 1;
+          pushJobItem(txCtx, {
+            entityType: 'company',
+            action: 'skipped',
+            recordId: null,
+            sourceRowNumber: c.source_row_number ?? null,
+            sourceExternalId: c.ext_id,
+            reasonCode: 'missing_required_fields',
+            errorMessage: msg,
+            beforeSnapshot: null,
+            recordUpdatedAtAfter: null,
+          });
         }
         continue;
       }
@@ -540,6 +674,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
               reason: 'existing_has_external_id',
               incoming_name: c.name ?? undefined,
               incoming_domain: c.domain_norm,
+              source_row_number: c.source_row_number ?? undefined,
               matched_ids: [byDom.id],
               existing_external_ids: collectExternalIds(extRefKey, byDom.external_refs, stagedByKey.company.ext_id),
               action,
@@ -547,10 +682,10 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
             warnings.push(
               `${input.source}: unkeyed company row "${c.name ?? c.domain_norm}" matched externally-keyed company "${stagedByKey.company.ext_id}" updated in the same batch (${action})`,
             );
-            if (confirmAmbiguous) stageCoUpdate(byDom, c);
+            if (confirmAmbiguous) stageCoUpdate(byDom, c, `domain:${c.domain_norm}`);
             continue;
           }
-          stageCoUpdate(byDom, c);
+          stageCoUpdate(byDom, c, `domain:${c.domain_norm}`);
           continue;
         }
         if (claimedDomainTargets.has(c.domain_norm)) {
@@ -559,6 +694,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
             reason: 'identity_conflict',
             incoming_name: c.name ?? undefined,
             incoming_domain: c.domain_norm,
+            source_row_number: c.source_row_number ?? undefined,
             matched_ids: [],
             existing_external_ids: [],
             action: 'skipped',
@@ -576,9 +712,24 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
       const lowerName = (c.name ?? '').toLowerCase();
       const candidates = lowerName ? (existingByLowerName.get(lowerName) ?? []) : [];
       if (candidates.length === 0) {
-        if (c.name) coInserts.push(c);
+        if (c.name) {
+          coInserts.push(c);
+        } else {
+          companiesSkipped += 1;
+          pushJobItem(txCtx, {
+            entityType: 'company',
+            action: 'skipped',
+            recordId: null,
+            sourceRowNumber: c.source_row_number ?? null,
+            sourceExternalId: null,
+            reasonCode: 'missing_required_fields',
+            errorMessage: `${input.source}: skipped company row without name or domain`,
+            beforeSnapshot: null,
+            recordUpdatedAtAfter: null,
+          });
+        }
       } else if (candidates.length === 1 && !hasAnyExternalId(extRefKey, candidates[0]!.external_refs, candidates[0]!.ext_id)) {
-        stageCoUpdate(candidates[0]!, c);
+        stageCoUpdate(candidates[0]!, c, `name:${lowerName}`);
       } else {
         const reason = candidates.length > 1 ? 'multiple_name_matches' : 'existing_has_external_id';
         const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
@@ -586,6 +737,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           object: 'company',
           reason,
           incoming_name: c.name ?? undefined,
+          source_row_number: c.source_row_number ?? undefined,
           matched_ids: candidates.map((r) => r.id),
           existing_external_ids: candidates.flatMap((r) => collectExternalIds(extRefKey, r.external_refs, r.ext_id)),
           action,
@@ -593,7 +745,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
         warnings.push(
           `${input.source}: ambiguous unkeyed company match for "${c.name ?? ''}" (${reason}; ${action})`,
         );
-        if (confirmAmbiguous) stageCoUpdate(candidates[0]!, c);
+        if (confirmAmbiguous) stageCoUpdate(candidates[0]!, c, `name:${lowerName}`);
       }
     }
 
@@ -718,13 +870,29 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
         continue;
       }
 
+      const resolvedCompany: PreparedCompany = {
+        ...company,
+        arr_cents: resolvedArrCents,
+        custom_fields: nextCustomFields,
+      };
+      if (!companyWouldChange(existing, resolvedCompany)) {
+        companiesUnchanged += 1;
+        pushJobItem(txCtx, {
+          entityType: 'company',
+          action: 'unchanged',
+          recordId: existing.id,
+          sourceRowNumber: resolvedCompany.source_row_number ?? null,
+          sourceExternalId: resolvedCompany.ext_id ?? existing.ext_id ?? null,
+          reasonCode: 'identical_existing_record',
+          errorMessage: null,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+        continue;
+      }
       coUpdates.push({
         existing,
-        company: {
-          ...company,
-          arr_cents: resolvedArrCents,
-          custom_fields: nextCustomFields,
-        },
+        company: resolvedCompany,
       });
     }
 
@@ -890,12 +1058,14 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           if (after.domain_norm) companyIdByDomain.set(after.domain_norm.toLowerCase(), after.id);
           if (after.ext_id) companyIdByExtId.set(after.ext_id, after.id);
           companyIdByName.set(after.name.toLowerCase(), after.id);
-          txCtx.jobItems?.push({
+          pushJobItem(txCtx, {
             entityType: 'company',
             action: 'updated',
             recordId: after.id,
             sourceRowNumber: x.company.source_row_number ?? null,
             sourceExternalId: x.company.ext_id ?? after.ext_id ?? null,
+            reasonCode: null,
+            errorMessage: null,
             beforeSnapshot: {
               name: x.existing.name,
               domain_norm: x.existing.domain_norm,
@@ -991,12 +1161,14 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           if (r.ext_id) companyIdByExtId.set(r.ext_id, r.id);
           companyIdByName.set(r.name.toLowerCase(), r.id);
           const srcCo = domainInsertByDomain.get(r.domain_norm.toLowerCase());
-          txCtx.jobItems?.push({
+          pushJobItem(txCtx, {
             entityType: 'company',
             action: r.inserted ? 'created' : 'updated',
             recordId: r.id,
             sourceRowNumber: srcCo?.source_row_number ?? null,
             sourceExternalId: r.ext_id ?? srcCo?.ext_id ?? null,
+            reasonCode: null,
+            errorMessage: null,
             beforeSnapshot: null,
             recordUpdatedAtAfter: r.updated_at,
           });
@@ -1057,12 +1229,14 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           companyIdByName.set(r.name.toLowerCase(), r.id);
           if (r.ext_id) companyIdByExtId.set(r.ext_id, r.id);
           const srcCo = noDomainInserts[idx];
-          txCtx.jobItems?.push({
+          pushJobItem(txCtx, {
             entityType: 'company',
             action: 'created',
             recordId: r.id,
             sourceRowNumber: srcCo?.source_row_number ?? null,
             sourceExternalId: r.ext_id ?? srcCo?.ext_id ?? null,
+            reasonCode: null,
+            errorMessage: null,
             beforeSnapshot: null,
             recordUpdatedAtAfter: r.updated_at,
           });
@@ -1148,5 +1322,5 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
     }
   }
 
-  return { companiesCreated, companiesUpdated };
+  return { companiesCreated, companiesUpdated, companiesUnchanged, companiesSkipped };
 }

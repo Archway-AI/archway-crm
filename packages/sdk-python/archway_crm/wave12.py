@@ -258,6 +258,7 @@ class Wave12Mixin:
         *,
         reason: Optional[str] = None,
         force: Optional[bool] = None,
+        skip_modified: Optional[bool] = None,
         force_skip_modified: Optional[bool] = None,
         dry_run: Optional[bool] = None,
         warrant_token: Optional[str] = None,
@@ -266,12 +267,26 @@ class Wave12Mixin:
         body = _present(
             reason=reason,
             force=force,
+            skip_modified=skip_modified,
             force_skip_modified=force_skip_modified,
             dry_run=dry_run,
             warrant_token=warrant_token,
         )
         return self._w12_write(
             "POST", f"/v1/migrations/jobs/{_segment(job_id)}/rollback", body, idempotency_key
+        )
+
+    def purge_migration_staged_payloads(
+        self,
+        job_id: str,
+        *,
+        idempotency_key: Optional[str] = None,
+    ) -> Json:
+        return self._w12_write(
+            "DELETE",
+            f"/v1/migrations/jobs/{_segment(job_id)}/staged-payloads",
+            None,
+            idempotency_key,
         )
 
     # -- Canonical SaaS metrics & subscriptions ---------------------------

@@ -1595,7 +1595,6 @@ export function CsvImportWizardDialog({
           open={studioOpen}
           onClose={() => setStudioOpen(false)}
           onCompleted={(summary) => {
-            setStudioOpen(false);
             onImported(summary);
           }}
         />

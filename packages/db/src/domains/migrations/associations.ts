@@ -101,13 +101,44 @@ export async function migrateAssociationsAndAuditTx(txCtx: MigrationTxContext): 
   }
 
   if (dryRun) {
+    const existingListSlugs = new Set<string>();
+    const existingListIdBySlug = new Map<string, string>();
+    if (resolvedListAssignments.length > 0) {
+      const exRes = await client.query<{ id: string; slug: string }>(
+        `SELECT id, slug FROM public.crm_lists WHERE slug = ANY($1::text[])`,
+        [[...new Set(resolvedListAssignments.map((a) => a.listSlug))]],
+      );
+      for (const r of exRes.rows) {
+        existingListSlugs.add(r.slug);
+        existingListIdBySlug.set(r.slug, r.id);
+      }
+    }
+    const existingEntryKeys = new Set<string>();
+    const existingListIds = [...existingListIdBySlug.values()];
+    if (existingListIds.length > 0) {
+      const exEntryRes = await client.query<{ list_id: string; record_id: string }>(
+        `SELECT list_id, record_id FROM public.crm_list_entries WHERE list_id = ANY($1::uuid[])`,
+        [existingListIds],
+      );
+      for (const r of exEntryRes.rows) {
+        existingEntryKeys.add(`${r.list_id}:${r.record_id}`);
+      }
+    }
+
     const plannedLists = new Map<string, string>();
     const plannedMemberships = new Set<string>();
     for (const assign of resolvedListAssignments) {
       const lowerEmail = assign.email.toLowerCase();
-      const personKey = personIdByEmail.get(lowerEmail) ?? dryPersonKeyByEmail.get(lowerEmail);
+      const existingPersonId = personIdByEmail.get(lowerEmail);
+      const personKey = existingPersonId ?? dryPersonKeyByEmail.get(lowerEmail);
       if (!personKey) continue;
-      plannedLists.set(assign.listSlug, assign.listName);
+      if (!existingListSlugs.has(assign.listSlug)) {
+        plannedLists.set(assign.listSlug, assign.listName);
+      }
+      const existingListId = existingListIdBySlug.get(assign.listSlug);
+      if (existingListId && existingPersonId && existingEntryKeys.has(`${existingListId}:${existingPersonId}`)) {
+        continue;
+      }
       plannedMemberships.add(`${assign.listSlug}:${personKey}`);
     }
     listsPlanned = plannedLists.size;
@@ -230,7 +261,7 @@ export async function migrateAssociationsAndAuditTx(txCtx: MigrationTxContext): 
             recordUpdatedAtAfter: er.updated_at,
           });
         }
-        listEntries = entries.length;
+        listEntries = entryRes.rows.length;
       }
       listsCount = listIdBySlug.size;
     }

@@ -951,13 +951,85 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       chunk: anyObj,
       job: anyObj,
     }),
-    MigrationV2PlanResponse: reqEnv({ plan: anyObj }),
+    MigrationV2PlanResponse: reqEnv({
+      plan: {
+        type: 'object',
+        properties: {
+          job_id: { type: 'string', format: 'uuid' },
+          status: { type: 'string' },
+          plan_sha256: { type: 'string' },
+          staged_chunks: { type: 'integer', minimum: 0 },
+          would_create: anyObj,
+          would_update: anyObj,
+          estimated_counts: anyObj,
+          lists_to_create: { type: 'integer', minimum: 0 },
+          list_entries_to_create: { type: 'integer', minimum: 0 },
+          dedupe_conflicts: anyArr,
+          has_blocking_conflicts: { type: 'boolean' },
+          suppressed_contacts: { type: 'integer', minimum: 0 },
+          suppressed_emails: { type: 'array', items: { type: 'string' } },
+          total_deal_amount_by_currency: anyObj,
+          warnings: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['job_id', 'status', 'plan_sha256', 'staged_chunks', 'would_create', 'would_update', 'estimated_counts'],
+        additionalProperties: true,
+      },
+    }),
     MigrationV2CommitResponse: reqEnv({
       job: anyObj,
       reconciliation: anyObj,
+      committed_chunks: { type: 'integer', minimum: 0 },
+      remaining_chunks: { type: 'integer', minimum: 0 },
     }),
-    MigrationV2ReconciliationResponse: reqEnv({ reconciliation: anyObj }),
-    MigrationV2RollbackResponse: reqEnv({ rollback: anyObj }),
+    MigrationV2ReconciliationResponse: reqEnv({
+      reconciliation: {
+        type: 'object',
+        properties: {
+          job_id: { type: 'string', format: 'uuid' },
+          source: { type: 'string' },
+          status: { type: 'string' },
+          totals_by_entity: anyObj,
+          unconfirmed_chunks: { type: 'integer', minimum: 0 },
+          balanced: { type: 'boolean' },
+          clean: { type: 'boolean' },
+          warnings: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['job_id', 'source', 'status', 'totals_by_entity', 'unconfirmed_chunks', 'balanced', 'clean'],
+        additionalProperties: true,
+      },
+    }),
+    MigrationV2RollbackResponse: reqEnv({
+      rollback: {
+        type: 'object',
+        properties: {
+          job_id: { type: 'string', format: 'uuid' },
+          status: { type: 'string' },
+          dry_run: { type: 'boolean' },
+          reverted_created: { type: 'integer', minimum: 0 },
+          reverted_updated: { type: 'integer', minimum: 0 },
+          skipped_modified: { type: 'integer', minimum: 0 },
+          preserved_suppressions_count: { type: 'integer', minimum: 0 },
+          conflicts: anyArr,
+          skipped_conflicts: anyArr,
+        },
+        required: ['status', 'dry_run', 'reverted_created', 'reverted_updated', 'skipped_modified', 'preserved_suppressions_count', 'conflicts'],
+        additionalProperties: true,
+      },
+    }),
+    MigrationV2PurgeStagedPayloadsResponse: reqEnv({
+      purge: {
+        type: 'object',
+        properties: {
+          job_id: { type: 'string', format: 'uuid' },
+          purged_chunks: { type: 'integer', minimum: 0 },
+          total_chunks: { type: 'integer', minimum: 0 },
+          purged_at: { type: 'string', format: 'date-time' },
+          reconciliation_retained: { type: 'boolean', const: true },
+        },
+        required: ['job_id', 'purged_chunks', 'total_chunks', 'purged_at', 'reconciliation_retained'],
+        additionalProperties: false,
+      },
+    }),
     // Group 1 — Admin, Warrants & Config-as-Code
     WarrantsListResponse: reqEnv({
       mode: { type: 'string', enum: ['local', 'external'] },
@@ -3756,7 +3828,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     params: [
       qParam('status', {
         type: 'string',
-        enum: ['staging', 'planning', 'running', 'completed', 'partial', 'rolled_back', 'failed'],
+        enum: ['staging', 'planning', 'running', 'completed', 'partial', 'rolled_back', 'partially_rolled_back', 'failed'],
       }),
       qParam('limit', { type: 'integer', minimum: 1, maximum: 100, default: 25 }),
     ],
@@ -3810,11 +3882,17 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   });
   route('post', '/v1/migrations/jobs/{id}/rollback', {
     tags: ['Migration'],
-    summary: 'Atomically roll back a committed Migration v2 job in reverse dependency order while preserving withdrawn email suppressions (warrant-gated for agents)',
+    summary: 'Atomically roll back a committed Migration v2 job in reverse dependency order while preserving post-migration dependent work and withdrawn email suppressions (warrant-gated for agents)',
     body: 'RollbackMigrationV2JobRequest',
     bodyRequired: false,
     response: 'MigrationV2RollbackResponse',
     errors: ['400', '403', '404', '409', '422'],
+  });
+  route('delete', '/v1/migrations/jobs/{id}/staged-payloads', {
+    tags: ['Migration'],
+    summary: 'Purge staged raw CSV payloads for a Migration v2 job while retaining reconciliation metadata (admin-only)',
+    response: 'MigrationV2PurgeStagedPayloadsResponse',
+    errors: ['403', '404', '409', '422'],
   });
   route('post', '/v1/import/migrate', {
     tags: ['Migration'],
@@ -6045,7 +6123,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       title: 'Archway CRM API',
       version: '2.7.0',
       summary:
-        'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 104-tool MCP, enforced by PostgreSQL 18 FORCE RLS (111 tables across 41 migrations) and Action Ledger approvals.',
+        'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 104-tool MCP, enforced by PostgreSQL 18 FORCE RLS (111 tables across 42 migrations) and Action Ledger approvals.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers:

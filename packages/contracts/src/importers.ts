@@ -51,10 +51,19 @@ export interface ParsedIncumbentActivity {
   deal_external_ids: string[];
 }
 
+export interface SkippedMigrationRow {
+  object: 'company' | 'person' | 'deal' | 'activity' | 'task';
+  source_row_number: number;
+  source_external_id: string | null;
+  reason_code: 'missing_identity_key' | 'empty_row' | 'missing_title';
+  message: string;
+}
+
 export interface ParsedIncumbentActivitiesResult<S extends MigrationImportSource = MigrationImportSource> {
   source: S;
   activities: ParsedIncumbentActivity[];
   unmappedOwners: string[];
+  skippedRows: SkippedMigrationRow[];
   conflicts: MigrationParseConflict[];
   warnings: string[];
 }
@@ -129,6 +138,7 @@ export interface NormalizedMigrationBundle<S extends MigrationImportSource = Mig
   unattributed_won_cents: number;
   unmappedOwners: string[];
   inferredCustomFields: InferredCustomFieldMetadata[];
+  skippedRows: SkippedMigrationRow[];
   conflicts: MigrationParseConflict[];
   warnings: string[];
 }
@@ -1761,6 +1771,7 @@ export function parseIncumbentCrmExport<S extends MigrationImportSource = Migrat
     string,
     { objectSlug: 'company' | 'person' | 'deal'; slug: string; rawHeader?: string; values: string[] }
   >();
+  const skippedRows: SkippedMigrationRow[] = [];
   const conflicts: MigrationParseConflict[] = [];
   const warnings: string[] = [];
 
@@ -1876,7 +1887,15 @@ export function parseIncumbentCrmExport<S extends MigrationImportSource = Migrat
       const secondaryDomains = allDomains.slice(1);
       const extId = firstNonEmpty(r, companyExtIdKeys);
       if (!name && !domain && !extId) {
-        warnings.push(`${source}: skipped empty company row`);
+        const msg = `${source}: skipped empty company row`;
+        warnings.push(msg);
+        skippedRows.push({
+          object: 'company',
+          source_row_number: sourceRowNumber,
+          source_external_id: null,
+          reason_code: 'empty_row',
+          message: msg,
+        });
         continue;
       }
 
@@ -2212,7 +2231,15 @@ export function parseIncumbentCrmExport<S extends MigrationImportSource = Migrat
       const allEmails = identities.allEmails;
       const extId = firstNonEmpty(r, personExtIdKeys);
       if (!email && !extId) {
-        warnings.push(`${source}: skipped contact row without email`);
+        const msg = `${source}: skipped contact row without email`;
+        warnings.push(msg);
+        skippedRows.push({
+          object: 'person',
+          source_row_number: sourceRowNumber,
+          source_external_id: null,
+          reason_code: 'missing_identity_key',
+          message: msg,
+        });
         continue;
       }
       let firstName = firstNonEmpty(r, ['firstname', 'first_name']);
@@ -2401,11 +2428,19 @@ export function parseIncumbentCrmExport<S extends MigrationImportSource = Migrat
       const sourceRowNumber = parsed.rowSourceNumbers[rowIdx] ?? rowIdx + 1;
       const lineNumber = parsed.rowLineNumbers[rowIdx];
       const title = firstNonEmpty(r, dealTitleKeys);
+      const extId = firstNonEmpty(r, dealExtIdKeys);
       if (!title) {
-        warnings.push(`${source}: skipped deal row without title`);
+        const msg = `${source}: skipped deal row without title`;
+        warnings.push(msg);
+        skippedRows.push({
+          object: 'deal',
+          source_row_number: sourceRowNumber,
+          source_external_id: extId || null,
+          reason_code: 'missing_title',
+          message: msg,
+        });
         continue;
       }
-      const extId = firstNonEmpty(r, dealExtIdKeys);
 
       const rawPipelineInput = firstNonEmpty(r, ['pipeline', 'pipeline_slug', 'deal_pipeline']);
       const rawPipeline = lookupCaseInsensitiveMap(rawPipelineInput, opts.pipelineMap) ?? rawPipelineInput;
@@ -2763,6 +2798,7 @@ export function parseIncumbentCrmExport<S extends MigrationImportSource = Migrat
     unattributed_won_cents: unattributedWonCents,
     unmappedOwners: [...unmappedOwnersSet].sort((a, b) => a.localeCompare(b)),
     inferredCustomFields,
+    skippedRows,
     conflicts,
     warnings,
   };
@@ -2867,11 +2903,12 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
   const dateFormat: MigrationDateFormat = opts.dateFormat ?? 'auto';
   const activities: ParsedIncumbentActivity[] = [];
   const unmappedOwnersSet = new Set<string>();
+  const skippedRows: SkippedMigrationRow[] = [];
   const conflicts: MigrationParseConflict[] = [];
   const warnings: string[] = [];
 
   if (!csvText.trim()) {
-    return { source, activities, unmappedOwners: [], conflicts, warnings };
+    return { source, activities, unmappedOwners: [], skippedRows, conflicts, warnings };
   }
 
   const colMap = opts.columnMaps?.activity ? { ...opts.columnMaps.activity } : undefined;
@@ -2981,7 +3018,15 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
     ).slice(0, 300);
 
     if (!summaryRaw && !bodyText && !extId) {
-      warnings.push(`${source}: skipped empty activity row ${sourceRowNumber}`);
+      const msg = `${source}: skipped empty activity row ${sourceRowNumber}`;
+      warnings.push(msg);
+      skippedRows.push({
+        object: kind === 'task' ? 'task' : 'activity',
+        source_row_number: sourceRowNumber,
+        source_external_id: null,
+        reason_code: 'empty_row',
+        message: msg,
+      });
       continue;
     }
 
@@ -3104,6 +3149,7 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
     source,
     activities,
     unmappedOwners: [...unmappedOwnersSet].sort((a, b) => a.localeCompare(b)),
+    skippedRows,
     conflicts,
     warnings,
   };

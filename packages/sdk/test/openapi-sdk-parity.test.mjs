@@ -378,6 +378,7 @@ const SDK_METHOD_CALLS = {
     c.commitMigrationJob('job_1', { chunk_limit: 50, expected_plan_sha256: 'b'.repeat(64) }),
   getMigrationReconciliation: (c) => c.getMigrationReconciliation('job_1', { format: 'json' }),
   rollbackMigrationJob: (c) => c.rollbackMigrationJob('job_1', { dry_run: true, reason: 'revert' }),
+  purgeMigrationStagedPayloads: (c) => c.purgeMigrationStagedPayloads('job_1'),
   getSaasMetrics: (c) =>
     c.getSaasMetrics({ start_date: '2026-01-01', end_date: '2026-12-31', cohort_grain: 'quarter', currency: 'USD' }),
   listSubscriptions: (c) => c.listSubscriptions({ status: 'active', currency: 'USD', limit: 20 }),
@@ -672,7 +673,7 @@ describe('@archwayai/crm-sdk OpenAPI 3.1 route parity', () => {
       [],
       `Found SDK endpoints not present in OpenAPI 3.1 spec:\n${unmatched.join('\n')}`,
     );
-    assert.equal(liveMethods.length, 339);
+    assert.equal(liveMethods.length, 340);
 
     // Bidirectional parity: every OpenAPI 3.1 /v1/* operation must be covered by an SDK method
     // OR explicitly justified in NON_SDK_ROUTE_ALLOWLIST.

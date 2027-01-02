@@ -1,6 +1,6 @@
 # Migrate from HubSpot, Salesforce, Attio, Folk, or Apollo
 
-Move companies, contacts, deals, historical activities, tasks, custom fields, and curated lists into a self-hosted Archway CRM workspace with dry-run planning, SHA-256 reconciliation, consent-preserving rollback, non-destructive partial re-imports, operational opt-out suppression, and locale-safe currency parsing.
+Move companies, contacts, deals, historical activities, tasks, custom fields, and curated lists into a self-hosted Archway CRM workspace with dry-run planning, SHA-256 verification, explicit row-level reconciliation, staged payload purge, conflict-aware rollback, non-destructive partial re-imports, operational opt-out suppression, and locale-safe currency parsing.
 
 ## Prerequisites
 
@@ -14,15 +14,25 @@ Start the local stack with an **empty production workspace** before importing re
 
 Open `http://127.0.0.1:3020/sign-in` and create the initial workspace admin account. Export CSV files for companies, contacts, and deals from your current CRM.
 
-## Step 1. Run a dry-run preview, then import CSV exports
+## Step 1. Choose Migration v2 or legacy single-request import
 
-Use the `archway-crm import` CLI command (which drives resumable Migration v2 jobs via `--api-url` and `--token`, or direct PostgreSQL via `--database-url`), Migration Studio v2 (`/directory/company?task=import`, then **Open Migration Studio**), `POST /v1/migrations/jobs`, or `POST /v1/import/migrate`. Pass `--source` (or JSON `source`) as one of `hubspot`, `salesforce`, `attio`, `folk`, `apollo`, or `generic`.
+Archway CRM provides two distinct migration paths with different dry-run storage behavior.
 
-Migration v2 supports chunked uploads for companies, contacts, deals, historical activities (`--activities`), tasks, and curated lists (`--lists`), automatic custom field inference (`--preserve-custom-schema`), owner, pipeline, and stage mapping files (`--owner-map`, `--pipeline-map`, `--stage-map`), formula-neutralized reconciliation export (`GET /v1/migrations/jobs/:id/reconciliation?format=csv` or `--reconciliation-out`), and consent-preserving rollback (`archway-crm import rollback <jobId>` or `POST /v1/migrations/jobs/:id/rollback`) that reverts imported records while keeping `crm_email_suppressions` and `withdrawn` consent intact.
+### Migration v2 resumable jobs (`/v1/migrations/jobs`, `archway-crm import`, Migration Studio)
 
-Start with `--dry-run` to preview `would_create`, `would_update`, `conflicts`, `suppressed_contacts`, `total_deal_amount_by_currency`, and `warnings` without writing to PostgreSQL.
+Use Migration v2 for multi-file migrations, large CSVs, curated lists, historical activities and tasks, custom field registration, explicit row-level accounting, and 1-click rollback.
 
-When running the single-host Docker Compose stack, execute the CLI through `crm-api`. The container reads `DATABASE_URL` and `ARCHWAY_CRM_ORG_ID` from `deploy/.env` (pass `--org <org_id>` to target another workspace):
+- **Dry-run storage disclosure**: A Migration v2 dry run (`POST /v1/migrations/jobs`, chunk uploads via `POST /v1/migrations/jobs/:id/chunks`, and `POST /v1/migrations/jobs/:id/plan`) leaves CRM business tables (`crm_companies`, `crm_people`, `crm_deals`, `crm_activities`, `crm_tasks`, `crm_lists`) untouched. Uploaded CSV chunks and plan metadata are staged in PostgreSQL (`crm_migration_jobs` and `crm_migration_job_chunks`) so planning and commit can verify SHA-256 digests and resume cleanly.
+- **Purging staged CSVs**: After a dry run or completed import, clear staged CSV payloads from PostgreSQL at any time via `DELETE /v1/migrations/jobs/:id/staged-payloads`, the **Purge Staged CSVs** button in Migration Studio, or `archway-crm import --dry-run --purge-staged` (or `archway-crm import purge <jobId>`). Purging clears `payload_csv` on staged chunks while keeping reconciliation audit metadata intact.
+- **Dedupe strategy (`update` | `skip` | `fail`)**: Pass `--dedupe-strategy` (or `options.dedupe_strategy`) to enforce identical matching behavior across both `/plan` and `/commit`:
+  - `update` (default) updates matched records when mapped fields change and records identical rows as `unchanged` without issuing redundant writes.
+  - `skip` leaves matched records untouched while still enforcing sticky `withdrawn` consent and `crm_email_suppressions` when an incoming contact is opted out.
+  - `fail` surfaces `dedupe_conflicts` with `has_blocking_conflicts: true` in `/plan` and rejects `/commit` with HTTP `409 DEDUPE_CONFLICT` before writing any business records.
+- **Explicit row accounting (`balanced` vs `clean`)**: Every source row produces a persisted item row (`created`, `updated`, `unchanged`, `skipped`, `rejected`, `orphaned`, or `suppressed`) with `chunk_index`, `source_row_number`, and `reason_code`. `balanced: true` means every source row is accounted for (`unaccounted === 0`). `clean: true` means the job is balanced and has zero `skipped`, `rejected`, or `orphaned` rows. Download the formula-neutralized per-row CSV via `GET /v1/migrations/jobs/:id/reconciliation?format=csv`.
+- **Chunk integrity and incremental `chunk_limit` commit**: Chunks must be numbered contiguously per entity (`0, 1, ..., N-1`) with compatible headers. Passing `chunk_limit` to `POST /v1/migrations/jobs/:id/commit` commits only the next `chunk_limit` pending chunks, sets job status to `partial`, and returns `remaining_chunks` so the caller can resume cleanly until `status: "completed"`.
+- **Conflict-aware, consent-preserving rollback**: `POST /v1/migrations/jobs/:id/rollback` locks imported records and checks every dependent table (`crm_quotes`, `crm_deal_line_items`, `crm_deal_room_milestones`, `crm_deal_room_comments`, `crm_activities`, `crm_tasks`, `crm_record_links`, `crm_subscriptions`, `crm_list_entries`, `crm_cadence_runs`, child `crm_deals`, and child `crm_people`). If post-migration work exists, rollback aborts with HTTP `409 ROLLBACK_CONFLICT` without deleting anything. Pass `skip_modified: true` (`--skip-modified`) to preserve records with dependent work or edits, roll back only safe unmodified records, and transition the job to `partially_rolled_back`. Rollback restores `stage_entered_at` on updated deals and never weakens `crm_email_suppressions` or `withdrawn` consent.
+
+When running the single-host Docker Compose stack, execute the CLI through `crm-api`:
 
 ```sh
 docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml run --rm --no-deps \
@@ -33,22 +43,29 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml run --rm
     --api-url http://crm-api:4201 \
     --token "$ARCHWAY_CRM_TOKEN" \
     --dry-run \
+    --dedupe-strategy update \
     --preserve-custom-schema \
     --number-format auto \
     --companies /exports/companies.csv \
     --people /exports/contacts.csv \
     --deals /exports/deals.csv \
-    --activities /exports/activities.csv
+    --activities /exports/activities.csv \
+    --purge-staged
 ```
 
-Inspect or roll back a Migration v2 job at any time:
+Inspect, purge staged CSVs, or roll back a Migration v2 job at any time:
 
 ```sh
 node packages/cli/dist/index.js import status <jobId> --api-url http://127.0.0.1:4201 --token "$ARCHWAY_CRM_TOKEN"
-node packages/cli/dist/index.js import rollback <jobId> --api-url http://127.0.0.1:4201 --token "$ARCHWAY_CRM_TOKEN"
+node packages/cli/dist/index.js import purge <jobId> --api-url http://127.0.0.1:4201 --token "$ARCHWAY_CRM_TOKEN"
+node packages/cli/dist/index.js import rollback <jobId> --skip-modified --api-url http://127.0.0.1:4201 --token "$ARCHWAY_CRM_TOKEN"
 ```
 
-When running from a local Node checkout against local PostgreSQL 18, invoke `packages/cli/dist/index.js` directly:
+### Legacy single-request migration (`POST /v1/import/migrate`)
+
+For small single-request imports without chunk staging, `POST /v1/import/migrate` accepts `companies_csv`, `people_csv`, and `deals_csv` in one JSON request (up to 4 MiB combined CSV payload). Passing `dry_run: true` runs parsing, matching, conflict detection, and suppression counting inside a read-only pass with zero PostgreSQL writes and no staged chunks.
+
+When running from a local Node checkout against local PostgreSQL 18 directly via `--database-url`, `packages/cli/dist/index.js import` executes the direct single-request importer:
 
 ```sh
 node packages/cli/dist/index.js import \
@@ -63,20 +80,21 @@ node packages/cli/dist/index.js import \
 
 ### Migration CLI flags and HTTP parameters
 
-Every CLI flag maps directly to a field on `POST /v1/import/migrate`:
+| CLI flag | Migration v2 (`/v1/migrations/jobs`) | Legacy (`POST /v1/import/migrate`) | Behavior |
+| --- | --- | --- | --- |
+| `--source <provider>` | `source` | `source` | Selects header normalization and `external_refs.<source>_id` key (`hubspot`, `salesforce`, `attio`, `folk`, `apollo`, or `generic` in v2). |
+| `--pipeline <slug>` | `options.default_pipeline_slug` | `default_pipeline_slug` | Overrides the workspace default pipeline for deals that omit a `Pipeline` column. Must match an active workspace pipeline when pipelines exist. |
+| `--dry-run` | Stages chunks and runs `/plan` without mutating business records | `dry_run: true` (zero DB writes) | Previews `would_create`, `would_update`, `unchanged`, `skipped`, `conflicts`, `dedupe_conflicts`, `suppressed_contacts`, planned lists, currency totals, and `warnings`. |
+| `--dedupe-strategy update\|skip\|fail` | `options.dedupe_strategy` | n/a | Controls duplicate handling across plan and commit (`update`, `skip`, or `fail`). |
+| `--purge-staged` | Calls `DELETE /v1/migrations/jobs/:id/staged-payloads` | n/a | Clears staged CSV payloads from PostgreSQL after a dry run or completed import while retaining reconciliation metadata. |
+| `--skip-modified` | `skip_modified: true` on `/rollback` | n/a | Preserves records with post-migration edits or dependent work and rolls back safe unmodified records into `partially_rolled_back`. |
+| `--number-format auto\|us\|eu` | `options.number_format` | `number_format` | Controls decimal and thousands separator parsing for monetary fields (`auto` warns on ambiguous 3-digit separators such as `1.234` or `1,234`; pass `us` or `eu` to resolve them deterministically). |
+| `--confirm-ambiguous-matches` | `options.confirm_ambiguous_matches` | `confirm_ambiguous_matches` | Allows unkeyed rows that collide with existing records to update the earliest match instead of being skipped. |
+| `--companies`, `--people`, `--deals`, `--activities`, `--lists` | Chunk uploads by `entity_type` | `companies_csv`, `people_csv`, `deals_csv` | Uploads one or more entity CSVs in any order (activities and standalone lists are supported in Migration v2). |
 
-| CLI flag | HTTP JSON field | Behavior |
-| --- | --- | --- |
-| `--source <provider>` | `source` | Selects header normalization and `external_refs.<source>_id` key (`hubspot`, `salesforce`, `attio`, `folk`, or `apollo`). |
-| `--pipeline <slug>` | `default_pipeline_slug` | Overrides the workspace default pipeline for deals that omit a `Pipeline` column. Must match an active workspace pipeline when pipelines exist. |
-| `--dry-run` | `dry_run` | Runs parsing, matching, conflict detection, and suppression counting inside a read-only pass with zero writes. Returns `would_create` and `would_update`. |
-| `--number-format auto\|us\|eu` | `number_format` | Controls decimal and thousands separator parsing for monetary fields (`auto` warns on ambiguous 3-digit separators such as `1.234` or `1,234`; pass `us` or `eu` to resolve them deterministically). |
-| `--confirm-ambiguous-matches` | `confirm_ambiguous_matches` | Allows unkeyed rows that collide with existing records (multiple name or title matches, or an existing record that already carries an external ID) to update the earliest match instead of being skipped. |
-| `--companies`, `--people`, `--deals` | `companies_csv`, `people_csv`, `deals_csv` | Uploads one, two, or all three object CSVs in any order. |
+### Workspace UI CSV presets and Migration Studio
 
-### Workspace UI CSV presets
-
-Open `/directory/company`, `/directory/person`, or `/directory/deal` and select **Import** to upload CSVs in the browser. The Workspace UI offers six presets:
+Open `/directory/company`, `/directory/person`, or `/directory/deal` and select **Import** to upload CSVs in the browser. Choose **Open Migration Studio** for multi-entity Migration v2 jobs (with full dry-run summary, dedupe strategy, persistent history, staged payload purge, row-level reconciliation CSV download, and conflict-aware rollback), or use one of the six single-file presets:
 
 - **Generic** (`Any CSV, columns matched for you`), direct spreadsheet column mapping using the shared monetary and consent normalizers (`Annual Revenue` maps to company profile `annual_revenue_cents`, never customer `arr_cents`; `Unsubscribed`, `Do Not Contact`, and subscription opt-out columns combine into operational `consent_state`). Generic deal imports default to **Create new deals** (`unique_field: "none"`, allowing duplicate deal names) or **Update by external ID** (`unique_field: "external_id"`).
 - **HubSpot** (`HubSpot Export CSV`), runs a server-backed `dry_run: true` preview before apply, preserving HubSpot Record IDs, associated company/contact IDs, opt-out flags (including subscription-specific opt-out columns), and extra columns.
@@ -85,7 +103,7 @@ Open `/directory/company`, `/directory/person`, or `/directory/deal` and select 
 - **Attio** (`Attio Export CSV`), runs a server-backed dry-run preview before apply, extracts primary domains and emails from multi-value cells, and converts Attio `lists` into CRM lists.
 - **Apollo** (`Apollo.io Export CSV`), runs a server-backed dry-run preview before apply and maps `Apollo Contact Id` / `apollo_id`, `Email Status`, and company links into contacts and accounts.
 
-For every incumbent preset, Step 3 calls `POST /api/crm/import/migrate` with `dry_run: true` and displays server-computed creates, updates, skipped rows, conflicts, suppressed contacts, warnings, and deal monetary totals by currency (with an `auto | us | eu` number-format selector) before requiring explicit confirmation to apply.
+For every single-file incumbent preset, Step 3 calls `POST /api/crm/import/migrate` with `dry_run: true` and displays server-computed creates, updates, skipped rows, conflicts, suppressed contacts, warnings, and deal monetary totals by currency (with an `auto | us | eu` number-format selector) before requiring explicit confirmation to apply.
 
 ### Non-destructive partial re-imports and authoritative external IDs
 

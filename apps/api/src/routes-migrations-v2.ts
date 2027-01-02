@@ -344,6 +344,8 @@ export function registerMigrationV2Routes(
       fileSha256: parsed.file_sha256,
       rowStart: parsed.row_start,
       rowCount: parsed.row_count,
+      totalChunks: parsed.total_chunks,
+      expectedRows: parsed.expected_rows,
       csvText: parsed.payload_csv,
     });
     return c.json({ ok: true, chunk: out.chunk, job: out.job }, 201);
@@ -364,10 +366,12 @@ export function registerMigrationV2Routes(
       confirmAmbiguousMatches: parsed.confirm_ambiguous_matches,
       preserveCustomSchema: parsed.preserve_custom_schema,
       createMissingCustomFields: parsed.create_missing_custom_fields,
+      dedupeStrategy: parsed.dedupe_strategy,
       ownerMap: parsed.owner_map,
       pipelineMap: parsed.pipeline_map,
       stageMap: parsed.stage_map,
       columnMaps: parsed.column_maps,
+      manifest: parsed.manifest,
     });
     return c.json({ ok: true, plan });
   });
@@ -415,12 +419,21 @@ export function registerMigrationV2Routes(
       source: out.job.source,
       status: out.job.status,
       balanced: out.reconciliation.balanced,
+      clean: out.reconciliation.clean,
+      committed_chunks: out.committed_chunks,
+      remaining_chunks: out.remaining_chunks,
       actor_id: actor.actorId,
       warrant_action_id: verifiedWarrant?.actionId ?? null,
       occurred_at: new Date().toISOString(),
     });
 
-    return c.json({ ok: true, job: out.job, reconciliation: out.reconciliation });
+    return c.json({
+      ok: true,
+      job: out.job,
+      reconciliation: out.reconciliation,
+      committed_chunks: out.committed_chunks,
+      remaining_chunks: out.remaining_chunks,
+    });
   });
 
   // =========================================================================
@@ -434,14 +447,16 @@ export function registerMigrationV2Routes(
     if (formatRaw !== 'json' && formatRaw !== 'csv') {
       throw new CrmDomainError(422, 'INVALID_REQUEST', `Unsupported reconciliation format '${formatRaw}' (expected json or csv)`);
     }
-    const reconciliation = await migrationsV2.getMigrationReconciliation(actor, jobId);
+    const reconciliation = await migrationsV2.getMigrationReconciliation(actor, jobId, {
+      includeItems: formatRaw === 'csv',
+    });
     if (formatRaw === 'csv') {
       const csv = formatMigrationReconciliationCsv(reconciliation);
       return new Response(csv, {
         status: 200,
         headers: {
           'content-type': 'text/csv; charset=utf-8',
-          'content-disposition': `attachment; filename="migration-${jobId}-unresolved.csv"`,
+          'content-disposition': `attachment; filename="migration-${jobId}-reconciliation.csv"`,
           'cache-control': 'no-store',
           'x-content-type-options': 'nosniff',
         },
@@ -459,6 +474,7 @@ export function registerMigrationV2Routes(
     assertMigrationAdminRole(actor, 'rollback migration jobs');
     const jobId = assertUuidParam(c.req.param('id'), 'migration job id');
     const parsed = rollbackMigrationV2JobRequestSchema.parse(await readJsonObject(c, { allowEmpty: true }));
+    const effectiveSkipModified = Boolean(parsed.skip_modified || parsed.force_skip_modified);
 
     let verifiedWarrant: VerifiedWarrant | null = null;
     if (!parsed.dry_run && isAgentActor(actor)) {
@@ -471,10 +487,10 @@ export function registerMigrationV2Routes(
         input: {
           job_id: jobId,
           force: parsed.force,
-          force_skip_modified: parsed.force_skip_modified,
+          force_skip_modified: effectiveSkipModified,
           reason: parsed.reason ?? null,
         },
-        details: { job_id: jobId, force: parsed.force },
+        details: { job_id: jobId, force: parsed.force, skip_modified: effectiveSkipModified },
       });
       if (!gate.allowed) return gate.response;
       verifiedWarrant = gate.warrant;
@@ -488,6 +504,7 @@ export function registerMigrationV2Routes(
       migrationsV2.rollbackMigrationJob(effectiveActor, jobId, {
         reason: parsed.reason,
         force: parsed.force,
+        skipModified: parsed.skip_modified,
         forceSkipModified: parsed.force_skip_modified,
         dryRun: parsed.dry_run,
       }),
@@ -510,13 +527,26 @@ export function registerMigrationV2Routes(
   });
 
   // =========================================================================
-  // 9. POST /v1/bulk/csv/manifests/:id/rollback (warrant-gated for agent actors)
+  // 9. DELETE /v1/migrations/jobs/:id/staged-payloads (admin-only purge)
+  // =========================================================================
+  app.delete('/v1/migrations/jobs/:id/staged-payloads', async (c) => {
+    const actor = c.get('actor');
+    assertMigrationAdminRole(actor, 'purge staged migration payloads');
+    const jobId = assertUuidParam(c.req.param('id'), 'migration job id');
+    c.header('cache-control', 'no-store');
+    const purge = await migrationsV2.purgeMigrationStagedPayloads(actor, jobId);
+    return c.json({ ok: true, purge });
+  });
+
+  // =========================================================================
+  // 10. POST /v1/bulk/csv/manifests/:id/rollback (warrant-gated for agent actors)
   // =========================================================================
   app.post('/v1/bulk/csv/manifests/:id/rollback', async (c) => {
     const actor = c.get('actor');
     assertMigrationAdminRole(actor, 'rollback CSV import manifests');
     const manifestId = assertUuidParam(c.req.param('id'), 'import manifest id');
     const parsed = rollbackMigrationV2JobRequestSchema.parse(await readJsonObject(c, { allowEmpty: true }));
+    const effectiveSkipModified = Boolean(parsed.skip_modified || parsed.force_skip_modified);
 
     let verifiedWarrant: VerifiedWarrant | null = null;
     if (!parsed.dry_run && isAgentActor(actor)) {
@@ -529,10 +559,10 @@ export function registerMigrationV2Routes(
         input: {
           manifest_id: manifestId,
           force: parsed.force,
-          force_skip_modified: parsed.force_skip_modified,
+          force_skip_modified: effectiveSkipModified,
           reason: parsed.reason ?? null,
         },
-        details: { manifest_id: manifestId, force: parsed.force },
+        details: { manifest_id: manifestId, force: parsed.force, skip_modified: effectiveSkipModified },
       });
       if (!gate.allowed) return gate.response;
       verifiedWarrant = gate.warrant;
@@ -546,6 +576,7 @@ export function registerMigrationV2Routes(
       migrationsV2.rollbackImportManifest(effectiveActor, manifestId, {
         reason: parsed.reason,
         force: parsed.force,
+        skipModified: parsed.skip_modified,
         forceSkipModified: parsed.force_skip_modified,
         dryRun: parsed.dry_run,
       }),

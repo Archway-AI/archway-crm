@@ -13,9 +13,11 @@ import {
   assertNetNewQuota,
   collectExternalIds,
   hasAnyExternalId,
+  jsonObjectMergeWouldChange,
   mergeObj,
   mergePresentFields,
   mergeUniqueIds,
+  pushJobItem,
   queueSecondaryLink,
   recordStageDistribution,
   recordWonRevenue,
@@ -72,9 +74,53 @@ function mergeDeal(prev: PreparedDeal, next: PreparedDeal): PreparedDeal {
   };
 }
 
+function dealWouldChange(
+  existing: ExistingDealRow,
+  candidate: {
+    deal: PreparedDeal;
+    nextPipelineSlug: string | null;
+    nextStageSlug: string | null;
+    nextStatus: 'open' | 'won' | 'lost' | null;
+    nextForecastCategory: DealForecastCategory | null;
+    nextAmountCents: number | null;
+    nextCurrency: string | null;
+    nextProbabilityBps: number | null;
+    nextCloseDate: string | null;
+  },
+): boolean {
+  const { deal } = candidate;
+  if (deal.title && deal.title !== existing.title) return true;
+  if (candidate.nextPipelineSlug !== null && candidate.nextPipelineSlug !== existing.pipeline_slug) return true;
+  if (candidate.nextStageSlug !== null && candidate.nextStageSlug !== existing.stage_slug) return true;
+  if (candidate.nextStatus !== null && candidate.nextStatus !== existing.status) return true;
+  if (candidate.nextForecastCategory !== null && candidate.nextForecastCategory !== existing.forecast_category) {
+    return true;
+  }
+  if (candidate.nextAmountCents !== null && candidate.nextAmountCents !== Number(existing.amount_cents)) return true;
+  if (candidate.nextCurrency !== null && candidate.nextCurrency !== existing.currency) return true;
+  if (candidate.nextProbabilityBps !== null && candidate.nextProbabilityBps !== Number(existing.probability_bps)) {
+    return true;
+  }
+  const existingClose = existing.close_date ? existing.close_date.slice(0, 10) : null;
+  if (candidate.nextCloseDate !== null && candidate.nextCloseDate !== existingClose) return true;
+  if (deal.company_id !== null && deal.company_id !== existing.company_id) return true;
+  if (deal.person_id !== null && deal.person_id !== existing.primary_person_id) return true;
+  if (deal.owner_id !== null && deal.owner_id !== undefined && deal.owner_id !== (existing.owner_id ?? null)) {
+    return true;
+  }
+  const effStatus = candidate.nextStatus ?? existing.status;
+  if (effStatus === 'won' && !existing.won_at && (candidate.nextCloseDate ?? existingClose)) return true;
+  if (jsonObjectMergeWouldChange(existing.custom_fields, deal.custom_fields)) return true;
+  if (deal.secondaryCompanyIds.some((cid) => cid !== (deal.company_id ?? existing.company_id))) return true;
+  if (deal.secondaryPersonIds.some((pid) => pid !== (deal.person_id ?? existing.primary_person_id))) return true;
+  return false;
+}
+
 export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
   dealsCreated: number;
   dealsUpdated: number;
+  dealsUnchanged: number;
+  dealsSkipped: number;
 }> {
   const {
     client,
@@ -105,12 +151,15 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
     auditActions,
     auditChanges,
   } = txCtx;
+  const dedupeStrategy = txCtx.dedupeStrategy ?? input.dedupeStrategy ?? 'update';
 
   let dealsCreated = 0;
   let dealsUpdated = 0;
+  let dealsUnchanged = 0;
+  let dealsSkipped = 0;
 
   if (bundle.deals.length === 0) {
-    return { dealsCreated, dealsUpdated };
+    return { dealsCreated, dealsUpdated, dealsUnchanged, dealsSkipped };
   }
 
   const defaultPipeline = resolvedPipelineSlug ?? 'sales';
@@ -248,6 +297,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         incoming_title: title,
         incoming_external_id: extId,
         incoming_currency: rawCurrencyStr,
+        source_row_number: typeof d.source_row_number === 'number' ? d.source_row_number : rowIdx + 1,
         company_id: companyId,
         matched_ids: [],
         existing_external_ids: [],
@@ -430,6 +480,9 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         code: 'DUPLICATE_DEAL_CONFLICT',
         incoming_title: incomingTitle,
         incoming_external_id: extId,
+        source_row_numbers: group
+          .map((r) => r.source_row_number ?? r.source_row_index + 1)
+          .sort((a, b) => a - b),
         source_row_indices: sourceRowIndices,
         competing_values: competingValues,
         conflicting_fields: sortedConflictingFields,
@@ -441,6 +494,23 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
       });
       warnings.push(msg);
       continue;
+    }
+
+    // Account for compatible extra duplicate rows folded into the merged deal
+    const orderedGroup = [...group].sort((a, b) => a.source_row_index - b.source_row_index);
+    for (let gIdx = 1; gIdx < orderedGroup.length; gIdx += 1) {
+      const folded = orderedGroup[gIdx]!;
+      pushJobItem(txCtx, {
+        entityType: 'deal',
+        action: 'skipped',
+        recordId: null,
+        sourceRowNumber: folded.source_row_number ?? folded.source_row_index + 1,
+        sourceExternalId: extId,
+        reasonCode: 'merged_duplicate_in_batch',
+        errorMessage: `Merged compatible duplicate deal row for external ID "${extId}" in the same batch`,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: null,
+      });
     }
 
     // Compatible (identical or strictly complementary) duplicate rows: merge order-independently
@@ -543,6 +613,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
                   probability_bps, close_date::text,
                   CASE WHEN won_at IS NOT NULL THEN to_char(won_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') ELSE NULL END AS won_date,
                   won_at::text,
+                  stage_entered_at::text,
                   company_id, primary_person_id, owner_id,
                   custom_fields->'external_refs'->>$1 AS ext_id,
                   CASE
@@ -583,8 +654,65 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
   const dealsToUpdateById = new Map<string, { existing: ExistingDealRow; deal: PreparedDeal }>();
   const dealsToInsert: PreparedDeal[] = [];
 
-  const stageDealUpdate = (existing: ExistingDealRow, deal: PreparedDeal) => {
+  const stageDealUpdate = (existing: ExistingDealRow, deal: PreparedDeal, matchKey: string) => {
+    if (existing.ext_id && txCtx.dealIdByExtId) txCtx.dealIdByExtId.set(existing.ext_id, existing.id);
+    if (deal.ext_id && txCtx.dealIdByExtId) txCtx.dealIdByExtId.set(deal.ext_id, existing.id);
+
+    if (dedupeStrategy === 'skip') {
+      dealsSkipped += 1;
+      pushJobItem(txCtx, {
+        entityType: 'deal',
+        action: 'skipped',
+        recordId: existing.id,
+        sourceRowNumber: deal.source_row_number ?? deal.source_row_index + 1,
+        sourceExternalId: deal.ext_id ?? existing.ext_id ?? null,
+        reasonCode: 'duplicate_skipped',
+        errorMessage: `Skipped duplicate deal "${deal.title}" matched existing deal ${existing.id} (${matchKey})`,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: null,
+      });
+      return;
+    }
+
+    if (dedupeStrategy === 'fail') {
+      const message = `${input.source}: duplicate deal "${deal.title}" matched existing deal ${existing.id} (${matchKey}) under dedupe_strategy=fail`;
+      txCtx.dedupeConflicts?.push({
+        entity_type: 'deal',
+        source_row_number: deal.source_row_number ?? deal.source_row_index + 1,
+        source_external_id: deal.ext_id ?? null,
+        matched_record_id: existing.id,
+        match_key: matchKey,
+        reason: 'duplicate_record',
+        message,
+      });
+      pushJobItem(txCtx, {
+        entityType: 'deal',
+        action: 'rejected',
+        recordId: existing.id,
+        sourceRowNumber: deal.source_row_number ?? deal.source_row_index + 1,
+        sourceExternalId: deal.ext_id ?? null,
+        reasonCode: 'dedupe_conflict',
+        errorMessage: message,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: null,
+      });
+      return;
+    }
+
     const prev = dealsToUpdateById.get(existing.id);
+    if (prev) {
+      pushJobItem(txCtx, {
+        entityType: 'deal',
+        action: 'skipped',
+        recordId: existing.id,
+        sourceRowNumber: deal.source_row_number ?? deal.source_row_index + 1,
+        sourceExternalId: deal.ext_id ?? existing.ext_id ?? null,
+        reasonCode: 'merged_duplicate_in_batch',
+        errorMessage: `Merged duplicate deal update targeting existing deal ${existing.id}`,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: null,
+      });
+    }
     dealsToUpdateById.set(existing.id, {
       existing,
       deal: prev ? mergeDeal(prev.deal, deal) : deal,
@@ -596,7 +724,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
       // Authoritative external ID: NEVER fall back to (company_id, lower(title))
       const extMatches = existingDealByExtId.get(deal.ext_id) ?? [];
       if (extMatches.length === 1) {
-        stageDealUpdate(extMatches[0]!, deal);
+        stageDealUpdate(extMatches[0]!, deal, `external_id:${deal.ext_id}`);
       } else if (extMatches.length > 1) {
         const action = confirmAmbiguous ? 'updated_confirmed' : 'skipped';
         conflicts.push({
@@ -604,6 +732,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
           reason: 'multiple_external_id_matches',
           incoming_title: deal.title,
           incoming_external_id: deal.ext_id,
+          source_row_number: deal.source_row_number ?? deal.source_row_index + 1,
           company_id: deal.company_id,
           matched_ids: extMatches.map((r) => r.id),
           existing_external_ids: extMatches.map((r) => r.ext_id).filter((v): v is string => Boolean(v)),
@@ -612,7 +741,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         warnings.push(
           `${input.source}: deal external ID "${deal.ext_id}" matched ${extMatches.length} existing deals (${action})`,
         );
-        if (confirmAmbiguous) stageDealUpdate(extMatches[0]!, deal);
+        if (confirmAmbiguous) stageDealUpdate(extMatches[0]!, deal, `external_id:${deal.ext_id}`);
       } else {
         dealsToInsert.push(deal);
       }
@@ -632,7 +761,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
       batchUnkeyedCount === 1 &&
       !hasAnyExternalId(extRefKey, candidates[0]!.external_refs, candidates[0]!.ext_id)
     ) {
-      stageDealUpdate(candidates[0]!, deal);
+      stageDealUpdate(candidates[0]!, deal, `title:${deal.title.toLowerCase()}`);
     } else {
       const reason =
         candidates.length > 1 || batchUnkeyedCount > 1
@@ -643,6 +772,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         object: 'deal',
         reason,
         incoming_title: deal.title,
+        source_row_number: deal.source_row_number ?? deal.source_row_index + 1,
         company_id: deal.company_id,
         matched_ids: candidates.map((r) => r.id),
         existing_external_ids: candidates.flatMap((r) => collectExternalIds(extRefKey, r.external_refs, r.ext_id)),
@@ -651,7 +781,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
       warnings.push(
         `${input.source}: ambiguous unkeyed deal match for "${deal.title}" (${reason}; ${action}). Supply a Record ID or set confirm_ambiguous_matches=true.`,
       );
-      if (action === 'updated_confirmed') stageDealUpdate(candidates[0]!, deal);
+      if (action === 'updated_confirmed') stageDealUpdate(candidates[0]!, deal, `title:${deal.title.toLowerCase()}`);
     }
   }
 
@@ -839,7 +969,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
       amountCents: effAmount,
     });
 
-    resolvedUpdates.push({
+    const candidateUpdate = {
       existing,
       deal,
       nextPipelineSlug,
@@ -851,7 +981,25 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
       nextCurrency,
       nextProbabilityBps,
       nextCloseDate,
-    });
+    };
+
+    if (!dealWouldChange(existing, candidateUpdate)) {
+      dealsUnchanged += 1;
+      pushJobItem(txCtx, {
+        entityType: 'deal',
+        action: 'unchanged',
+        recordId: existing.id,
+        sourceRowNumber: deal.source_row_number ?? deal.source_row_index + 1,
+        sourceExternalId: deal.ext_id ?? existing.ext_id ?? null,
+        reasonCode: 'identical_existing_record',
+        errorMessage: null,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: null,
+      });
+      continue;
+    }
+
+    resolvedUpdates.push(candidateUpdate);
   }
 
   const resolvedInserts: Array<{
@@ -1068,18 +1216,21 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         if (!after) continue;
         if (after.ext_id && txCtx.dealIdByExtId) txCtx.dealIdByExtId.set(after.ext_id, after.id);
         if (x.deal.ext_id && txCtx.dealIdByExtId) txCtx.dealIdByExtId.set(x.deal.ext_id, after.id);
-        txCtx.jobItems?.push({
+        pushJobItem(txCtx, {
           entityType: 'deal',
           action: 'updated',
           recordId: after.id,
           sourceRowNumber: x.deal.source_row_number ?? null,
           sourceExternalId: x.deal.ext_id ?? after.ext_id ?? null,
+          reasonCode: null,
+          errorMessage: null,
           beforeSnapshot: {
             title: x.existing.title,
             pipeline_slug: x.existing.pipeline_slug,
             stage_slug: x.existing.stage_slug,
             status: x.existing.status,
             won_at: x.existing.won_at ?? null,
+            stage_entered_at: x.existing.stage_entered_at ?? null,
             forecast_category: x.existing.forecast_category,
             amount_cents: Number(x.existing.amount_cents),
             currency: x.existing.currency,
@@ -1201,12 +1352,14 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         if (srcDeal?.ext_id && txCtx.dealIdByExtId) {
           txCtx.dealIdByExtId.set(srcDeal.ext_id, r.id);
         }
-        txCtx.jobItems?.push({
+        pushJobItem(txCtx, {
           entityType: 'deal',
           action: 'created',
           recordId: r.id,
           sourceRowNumber: srcDeal?.source_row_number ?? null,
           sourceExternalId: srcDeal?.ext_id ?? null,
+          reasonCode: null,
+          errorMessage: null,
           beforeSnapshot: null,
           recordUpdatedAtAfter: r.updated_at,
         });
@@ -1262,5 +1415,5 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
     }
   }
 
-  return { dealsCreated, dealsUpdated };
+  return { dealsCreated, dealsUpdated, dealsUnchanged, dealsSkipped };
 }

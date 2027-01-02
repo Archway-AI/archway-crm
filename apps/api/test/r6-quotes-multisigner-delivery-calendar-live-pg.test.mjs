@@ -887,7 +887,7 @@ describe(
 
     it('4.2: OpenAPI reports 111 forced-RLS tables, declares MigrationResult.stage_distribution, and enforces strict top-30 required response schemas against live PG18', async () => {
       const spec = buildCrmOpenApiSpec('http://127.0.0.1:4201');
-      assert.match(spec.info.summary, /111 tables across 41 migrations/);
+      assert.match(spec.info.summary, /111 tables across 42 migrations/);
       assert.doesNotMatch(spec.info.summary, /98 tables/);
 
       // MigrationResult.stage_distribution & BulkCsv string warnings schemas

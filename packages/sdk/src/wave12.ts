@@ -99,9 +99,35 @@ export type MigrationV2JobStatus =
   | 'completed'
   | 'partial'
   | 'rolled_back'
+  | 'partially_rolled_back'
   | 'failed';
 
 export type MigrationV2ChunkEntityType = 'company' | 'person' | 'deal' | 'activity' | 'list';
+
+export type MigrationV2ItemEntityType =
+  | 'company'
+  | 'person'
+  | 'deal'
+  | 'activity'
+  | 'task'
+  | 'record_link'
+  | 'list'
+  | 'list_entry'
+  | 'custom_field';
+
+export type MigrationV2ItemAction =
+  | 'created'
+  | 'updated'
+  | 'unchanged'
+  | 'skipped'
+  | 'rejected'
+  | 'orphaned'
+  | 'suppressed';
+
+export interface MigrationV2EntityManifestEntry {
+  total_chunks?: number;
+  expected_rows?: number;
+}
 
 export interface ListMigrationJobsOptions {
   status?: MigrationV2JobStatus;
@@ -120,6 +146,7 @@ export interface MigrationV2JobOptions {
   pipeline_map?: Record<string, string>;
   stage_map?: Record<string, string>;
   column_maps?: Partial<Record<MigrationV2ChunkEntityType, Record<string, string>>>;
+  manifest?: Partial<Record<MigrationV2ChunkEntityType, MigrationV2EntityManifestEntry>>;
 }
 
 export interface CreateMigrationJobRequest {
@@ -133,6 +160,8 @@ export interface UploadMigrationChunkRequest {
   file_sha256: string;
   row_start?: number;
   row_count?: number;
+  total_chunks?: number;
+  expected_rows?: number;
   payload_csv: string;
 }
 
@@ -143,10 +172,12 @@ export interface PlanMigrationJobRequest {
   confirm_ambiguous_matches?: boolean;
   preserve_custom_schema?: boolean;
   create_missing_custom_fields?: boolean;
+  dedupe_strategy?: 'skip' | 'update' | 'fail';
   owner_map?: Record<string, string>;
   pipeline_map?: Record<string, string>;
   stage_map?: Record<string, string>;
   column_maps?: Partial<Record<MigrationV2ChunkEntityType, Record<string, string>>>;
+  manifest?: Partial<Record<MigrationV2ChunkEntityType, MigrationV2EntityManifestEntry>>;
 }
 
 export interface CommitMigrationJobRequest {
@@ -158,6 +189,7 @@ export interface CommitMigrationJobRequest {
 export interface RollbackMigrationJobRequest {
   reason?: string;
   force?: boolean;
+  skip_modified?: boolean;
   force_skip_modified?: boolean;
   dry_run?: boolean;
   warrant_token?: string;
@@ -165,6 +197,189 @@ export interface RollbackMigrationJobRequest {
 
 export interface GetMigrationReconciliationOptions {
   format?: 'json' | 'csv';
+}
+
+export interface MigrationEntityCounts {
+  created: number;
+  updated: number;
+  unchanged: number;
+  skipped: number;
+  rejected: number;
+  orphaned: number;
+  suppressed?: number;
+}
+
+export interface MigrationDedupeConflict {
+  entity_type: 'company' | 'person' | 'deal';
+  source_row_number: number | null;
+  source_external_id: string | null;
+  matched_record_id: string;
+  match_key: string;
+  reason: 'duplicate_record';
+  message: string;
+}
+
+export interface MigrationOrphanedAssociation {
+  entity_type: MigrationV2ItemEntityType;
+  source_row_number?: number | null;
+  source_external_id?: string | null;
+  target_entity_type: MigrationV2ItemEntityType;
+  target_ref: string;
+  reason: string;
+}
+
+export interface MigrationStageDistributionEntry {
+  source_stage: string;
+  destination_pipeline: string;
+  destination_stage: string | null;
+  destination_status: 'open' | 'won' | 'lost' | 'unmapped';
+  status: 'open' | 'won' | 'lost' | 'unmapped';
+  requires_mapping: boolean;
+  deal_count: number;
+  amount_by_currency: Record<string, number>;
+}
+
+export interface MigrationJobPlan {
+  job_id: string;
+  status: MigrationV2JobStatus;
+  plan_sha256: string;
+  staged_chunks: number;
+  would_create: Record<MigrationV2ItemEntityType, number>;
+  would_update: Record<MigrationV2ItemEntityType, number>;
+  estimated_counts: Record<MigrationV2ItemEntityType, MigrationEntityCounts>;
+  lists_to_create: number;
+  list_entries_to_create: number;
+  dedupe_conflicts: MigrationDedupeConflict[];
+  has_blocking_conflicts: boolean;
+  unmapped_owners: string[];
+  unmapped_stages: string[];
+  stage_distribution: MigrationStageDistributionEntry[];
+  custom_fields_to_register: Array<{
+    object_slug: 'company' | 'person' | 'deal';
+    slug: string;
+    label: string;
+    inferred_field_type: 'text' | 'number' | 'date' | 'boolean' | 'select';
+    sample_values: string[];
+    non_null_count: number;
+    options?: string[];
+  }>;
+  orphaned_associations: MigrationOrphanedAssociation[];
+  conflicts: Array<Record<string, unknown>>;
+  suppressed_contacts: number;
+  suppressed_emails: string[];
+  total_deal_amount_by_currency: Record<string, number>;
+  won_revenue_by_quarter: Record<string, Record<string, number>>;
+  ambiguous_matches: number;
+  warnings: string[];
+}
+
+export interface MigrationJobPlanResponse {
+  ok: true;
+  plan: MigrationJobPlan;
+}
+
+export interface MigrationEntityReconciliationRow {
+  source_rows: number;
+  created: number;
+  updated: number;
+  unchanged: number;
+  skipped: number;
+  rejected: number;
+  orphaned: number;
+  suppressed?: number;
+  unaccounted: number;
+  balanced: boolean;
+}
+
+export interface MigrationRollbackConflict {
+  item_id: string;
+  entity_type: MigrationV2ItemEntityType;
+  record_id: string;
+  reason: string;
+  dependent_table?: string;
+  dependent_count?: number;
+}
+
+export interface MigrationReconciliationReport {
+  job_id: string;
+  source: MigrationV2Source;
+  status: MigrationV2JobStatus;
+  committed_at: string | null;
+  rolled_back_at: string | null;
+  file_hashes: Record<string, unknown>;
+  before_totals: Record<string, unknown>;
+  after_totals: Record<string, unknown>;
+  deltas: Record<string, number>;
+  deal_pipeline_totals: {
+    before: Record<'open' | 'won' | 'lost', Record<string, number>>;
+    after: Record<'open' | 'won' | 'lost', Record<string, number>>;
+    delta: Record<'open' | 'won' | 'lost', Record<string, number>>;
+  };
+  totals_by_entity: Record<MigrationV2ItemEntityType, MigrationEntityReconciliationRow>;
+  withdrawn_addresses: {
+    before_suppressions: number;
+    after_suppressions: number;
+    newly_suppressed: number;
+    suppressed_emails: string[];
+  };
+  orphaned_associations: MigrationOrphanedAssociation[];
+  conflicts: Array<Record<string, unknown>>;
+  unmapped_owners: string[];
+  stage_distribution: MigrationStageDistributionEntry[];
+  custom_fields_registered: Array<{
+    object_slug: string;
+    slug: string;
+    label: string;
+    field_type: string;
+  }>;
+  unconfirmed_chunks: number;
+  remaining_chunks?: number;
+  balanced: boolean;
+  clean: boolean;
+  skipped_conflicts?: MigrationRollbackConflict[];
+  warnings: string[];
+}
+
+export interface MigrationCommitResponse {
+  ok: true;
+  job: Record<string, unknown>;
+  reconciliation: MigrationReconciliationReport;
+  committed_chunks: number;
+  remaining_chunks: number;
+}
+
+export interface MigrationReconciliationResponse {
+  ok: true;
+  reconciliation: MigrationReconciliationReport;
+}
+
+export interface MigrationRollbackResult {
+  job_id: string;
+  status: MigrationV2JobStatus;
+  dry_run: boolean;
+  reverted_created: number;
+  reverted_updated: number;
+  skipped_modified: number;
+  preserved_suppressions_count: number;
+  reverted_by_entity: Record<string, number>;
+  conflicts: MigrationRollbackConflict[];
+  skipped_conflicts: MigrationRollbackConflict[];
+}
+
+export interface MigrationRollbackResponse {
+  ok: true;
+  rollback: MigrationRollbackResult;
+}
+
+export interface MigrationPurgeStagedPayloadsResponse {
+  ok: true;
+  purge: {
+    job_id: string;
+    purged_chunks: number;
+    total_chunks: number;
+    purged_at: string;
+    reconciliation_retained: true;
+  };
 }
 
 export interface GetSaasMetricsOptions {
@@ -368,12 +583,12 @@ export function createWave12SdkMethods(req: Wave12Request) {
       ),
 
     planMigrationJob: (jobId: string, input: PlanMigrationJobRequest = {}) =>
-      req<Record<string, unknown>>('POST', `/v1/migrations/jobs/${seg(jobId)}/plan`, {
+      req<MigrationJobPlanResponse>('POST', `/v1/migrations/jobs/${seg(jobId)}/plan`, {
         body: input,
       }),
 
     commitMigrationJob: (jobId: string, input: CommitMigrationJobRequest = {}) =>
-      req<Record<string, unknown>>('POST', `/v1/migrations/jobs/${seg(jobId)}/commit`, {
+      req<MigrationCommitResponse>('POST', `/v1/migrations/jobs/${seg(jobId)}/commit`, {
         body: input,
       }),
 
@@ -386,13 +601,19 @@ export function createWave12SdkMethods(req: Wave12Request) {
       if (format === 'csv') {
         return req<string>('GET', path, { expectText: true });
       }
-      return req<{ ok: true; reconciliation: Record<string, unknown> }>('GET', path);
+      return req<MigrationReconciliationResponse>('GET', path);
     },
 
     rollbackMigrationJob: (jobId: string, input: RollbackMigrationJobRequest = {}) =>
-      req<Record<string, unknown>>('POST', `/v1/migrations/jobs/${seg(jobId)}/rollback`, {
+      req<MigrationRollbackResponse>('POST', `/v1/migrations/jobs/${seg(jobId)}/rollback`, {
         body: input,
       }),
+
+    purgeMigrationStagedPayloads: (jobId: string) =>
+      req<MigrationPurgeStagedPayloadsResponse>(
+        'DELETE',
+        `/v1/migrations/jobs/${seg(jobId)}/staged-payloads`,
+      ),
 
     // -- Canonical SaaS metrics & subscriptions ---------------------------
     getSaasMetrics: (opts: GetSaasMetricsOptions = {}) =>

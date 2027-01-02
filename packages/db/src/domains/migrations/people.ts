@@ -16,8 +16,10 @@ import {
   assertNetNewQuota,
   collectExternalIds,
   hasAnyExternalId,
+  jsonObjectMergeWouldChange,
   mergeObj,
   mergeUniqueIds,
+  pushJobItem,
   queueSecondaryLink,
   withExternalRefsInCustomFields,
 } from './helpers.js';
@@ -74,9 +76,46 @@ function mergePerson(prev: PreparedPerson, next: PreparedPerson): PreparedPerson
   };
 }
 
+function personWouldChange(
+  existing: ExistingPersonRow,
+  incoming: PreparedPerson,
+  nextCompanyId: string | null,
+  nextConsentParam: MigrationConsentState | null,
+): boolean {
+  if (incoming.first_name !== null && incoming.first_name !== existing.first_name) return true;
+  if (incoming.last_name !== null && incoming.last_name !== existing.last_name) return true;
+  if (incoming.primary_email_norm !== null && incoming.primary_email_norm !== existing.primary_email_norm) return true;
+  if (incoming.title !== null && incoming.title !== existing.title) return true;
+  if (nextCompanyId !== null && nextCompanyId !== existing.company_id) return true;
+  if (incoming.owner_id !== null && incoming.owner_id !== (existing.owner_id ?? null)) return true;
+  if (nextConsentParam !== null && nextConsentParam !== existing.consent_state) return true;
+  const existingEmails = new Set(
+    (Array.isArray(existing.emails_json) ? existing.emails_json : [])
+      .map((e) => (typeof e === 'string' ? e.trim().toLowerCase() : ''))
+      .filter(Boolean),
+  );
+  if (existing.primary_email_norm) existingEmails.add(existing.primary_email_norm.toLowerCase());
+  for (const em of incoming.emails_json) {
+    if (!existingEmails.has(em.toLowerCase())) return true;
+  }
+  const existingPhones = new Set(
+    (Array.isArray(existing.phones_json) ? existing.phones_json : [])
+      .map((ph) => (typeof ph === 'string' ? ph.trim() : ''))
+      .filter(Boolean),
+  );
+  for (const ph of incoming.phones_json) {
+    if (ph.trim() && !existingPhones.has(ph.trim())) return true;
+  }
+  if (jsonObjectMergeWouldChange(existing.custom_fields, incoming.custom_fields)) return true;
+  if (incoming.secondaryCompanyIds.some((cid) => cid !== (nextCompanyId ?? existing.company_id))) return true;
+  return false;
+}
+
 export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
   peopleCreated: number;
   peopleUpdated: number;
+  peopleUnchanged: number;
+  peopleSkipped: number;
   suppressedContacts: number;
   suppressedEmails: string[];
 }> {
@@ -105,6 +144,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
     auditActions,
     auditChanges,
   } = txCtx;
+  const dedupeStrategy = txCtx.dedupeStrategy ?? input.dedupeStrategy ?? 'update';
 
   // Consent-first pre-scan BEFORE duplicate/conflict resolution: collect all withdrawal
   // evidence across ALL incoming rows so duplicate/identity conflicts never drop opt-outs.
@@ -171,7 +211,20 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
     const email = identities.primaryEmail;
     const refs = mergeObj(p.external_refs, undefined);
     const extId = typeof refs[extRefKey] === 'string' && refs[extRefKey].trim() ? refs[extRefKey].trim() : null;
-    if (!email && !extId) continue;
+    if (!email && !extId) {
+      pushJobItem(txCtx, {
+        entityType: 'person',
+        action: 'skipped',
+        recordId: null,
+        sourceRowNumber: typeof p.source_row_number === 'number' ? p.source_row_number : null,
+        sourceExternalId: null,
+        reasonCode: 'missing_identity_key',
+        errorMessage: `${input.source}: skipped contact row without email or external ID`,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: null,
+      });
+      continue;
+    }
 
     const assocCompanyIds = asStringList(p.associated_company_ids);
     const resolvedAssocCompanyIds: string[] = [];
@@ -246,12 +299,27 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
     };
     const dedupeKey = extId ? `ext:${extId}` : `email:${email!}`;
     const prev = dedupedPeople.get(dedupeKey);
+    if (prev) {
+      pushJobItem(txCtx, {
+        entityType: 'person',
+        action: 'skipped',
+        recordId: null,
+        sourceRowNumber: item.source_row_number ?? null,
+        sourceExternalId: item.ext_id,
+        reasonCode: 'merged_duplicate_in_batch',
+        errorMessage: `Merged duplicate contact row sharing key "${dedupeKey}" in the same batch`,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: null,
+      });
+    }
     dedupedPeople.set(dedupeKey, prev ? mergePerson(prev, item) : item);
   }
 
   const peopleRows = [...dedupedPeople.values()];
   let peopleCreated = 0;
   let peopleUpdated = 0;
+  let peopleUnchanged = 0;
+  let peopleSkipped = 0;
   let suppressedContacts = 0;
   const suppressedEmailsSet = new Set<string>(batchWithdrawnEmails);
 
@@ -369,6 +437,9 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
             reason: 'identity_conflict',
             incoming_email: email,
             incoming_external_id: distinctExtIds.join(', '),
+            source_row_numbers: group
+              .map((g) => g.item.source_row_number)
+              .filter((n): n is number => typeof n === 'number'),
             matched_ids: existingEmailOwner ? [existingEmailOwner.id] : [],
             existing_external_ids: distinctExtIds,
             action: 'skipped',
@@ -382,6 +453,17 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
         for (const g of group) {
           if (g.idx === keyed.idx) continue;
           if (confirmAmbiguous) {
+            pushJobItem(txCtx, {
+              entityType: 'person',
+              action: 'skipped',
+              recordId: null,
+              sourceRowNumber: g.item.source_row_number ?? null,
+              sourceExternalId: g.item.ext_id,
+              reasonCode: 'merged_duplicate_in_batch',
+              errorMessage: `Merged unkeyed contact "${email}" into keyed contact "${keyed.item.ext_id}"`,
+              beforeSnapshot: null,
+              recordUpdatedAtAfter: null,
+            });
             keyed.item = mergePerson(g.item, keyed.item);
             peopleRows[keyed.idx] = keyed.item;
             skippedBatchPersonIndices.add(g.idx);
@@ -392,6 +474,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
               object: 'person',
               reason: 'existing_has_external_id',
               incoming_email: email,
+              source_row_number: g.item.source_row_number ?? undefined,
               matched_ids: [],
               existing_external_ids: [keyed.item.ext_id!],
               action: 'skipped',
@@ -418,10 +501,93 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
       person: PreparedPerson;
       effectiveConsent: MigrationConsentState;
     }> = [];
+    const skippedWithdrawnEnforcements: Array<{
+      existing: ExistingPersonRow;
+      person: PreparedPerson;
+      extraEmails: string[];
+    }> = [];
     const claimedEmailTargets = new Map<string, string>();
 
-    const stagePersonUpdate = (existing: ExistingPersonRow, p: PreparedPerson) => {
+    const stagePersonUpdate = (existing: ExistingPersonRow, p: PreparedPerson, matchKey: string) => {
+      if (existing.primary_email_norm) {
+        personIdByEmail.set(existing.primary_email_norm.toLowerCase(), existing.id);
+      }
+      if (existing.ext_id) personIdByExtId.set(existing.ext_id, existing.id);
+
+      if (dedupeStrategy === 'skip') {
+        if (p.primary_email_norm) personIdByEmail.set(p.primary_email_norm.toLowerCase(), existing.id);
+        if (p.ext_id) personIdByExtId.set(p.ext_id, existing.id);
+        const durablySuppressed = isPersonEmailDurablySuppressed(p, existing.primary_email_norm);
+        const batchWithdrawn = isPersonBatchWithdrawn(p, existing.primary_email_norm);
+        const mustWithdraw = existing.consent_state === 'withdrawn' || durablySuppressed || batchWithdrawn;
+        peopleSkipped += 1;
+        if (mustWithdraw) {
+          const allEmails = extractPersonEmailIdentities({
+            primary_email_norm: existing.primary_email_norm ?? p.primary_email_norm,
+            emails_json: p.emails_json,
+            custom_fields: p.custom_fields,
+            extraEmails: [
+              ...(p.primary_email_norm ? [p.primary_email_norm] : []),
+              ...(existing.primary_email_norm ? [existing.primary_email_norm] : []),
+            ],
+          }).allEmails;
+          skippedWithdrawnEnforcements.push({ existing, person: p, extraEmails: allEmails });
+        }
+        pushJobItem(txCtx, {
+          entityType: 'person',
+          action: 'skipped',
+          recordId: existing.id,
+          sourceRowNumber: p.source_row_number ?? null,
+          sourceExternalId: p.ext_id ?? existing.ext_id ?? null,
+          reasonCode: mustWithdraw ? 'duplicate_skipped_consent_enforced' : 'duplicate_skipped',
+          errorMessage: mustWithdraw
+            ? `Skipped duplicate contact profile update (${matchKey}) while enforcing sticky withdrawn consent`
+            : `Skipped duplicate contact "${p.primary_email_norm ?? p.ext_id ?? existing.id}" matched existing person ${existing.id} (${matchKey})`,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+        return;
+      }
+
+      if (dedupeStrategy === 'fail') {
+        const message = `${input.source}: duplicate contact "${p.primary_email_norm ?? p.ext_id ?? existing.id}" matched existing person ${existing.id} (${matchKey}) under dedupe_strategy=fail`;
+        txCtx.dedupeConflicts?.push({
+          entity_type: 'person',
+          source_row_number: p.source_row_number ?? null,
+          source_external_id: p.ext_id ?? null,
+          matched_record_id: existing.id,
+          match_key: matchKey,
+          reason: 'duplicate_record',
+          message,
+        });
+        pushJobItem(txCtx, {
+          entityType: 'person',
+          action: 'rejected',
+          recordId: existing.id,
+          sourceRowNumber: p.source_row_number ?? null,
+          sourceExternalId: p.ext_id ?? null,
+          reasonCode: 'dedupe_conflict',
+          errorMessage: message,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+        return;
+      }
+
       const prevStaged = peopleUpdatesById.get(existing.id);
+      if (prevStaged) {
+        pushJobItem(txCtx, {
+          entityType: 'person',
+          action: 'skipped',
+          recordId: existing.id,
+          sourceRowNumber: p.source_row_number ?? null,
+          sourceExternalId: p.ext_id ?? existing.ext_id ?? null,
+          reasonCode: 'merged_duplicate_in_batch',
+          errorMessage: `Merged duplicate contact update targeting existing person ${existing.id}`,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+      }
       const mergedP = !prevStaged
         ? p
         : prevStaged.person.ext_id && !p.ext_id
@@ -518,6 +684,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
               reason: 'identity_conflict',
               incoming_email: p.primary_email_norm ?? undefined,
               incoming_external_id: p.ext_id,
+              source_row_number: p.source_row_number ?? undefined,
               matched_ids: [existing.id, ...(collision.emailOwner ? [collision.emailOwner.id] : [])],
               existing_external_ids: [
                 ...collectExternalIds(extRefKey, existing.external_refs, existing.ext_id),
@@ -532,7 +699,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
             );
             continue;
           }
-          stagePersonUpdate(existing, p);
+          stagePersonUpdate(existing, p, `external_id:${p.ext_id}`);
           continue;
         }
         if (extMatches.length > 1) {
@@ -543,6 +710,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
               reason: 'multiple_external_id_matches',
               incoming_email: p.primary_email_norm ?? undefined,
               incoming_external_id: p.ext_id,
+              source_row_number: p.source_row_number ?? undefined,
               matched_ids: extMatches.map((r) => r.id),
               existing_external_ids: extMatches.map((r) => r.ext_id).filter((v): v is string => Boolean(v)),
               action: 'skipped',
@@ -561,6 +729,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
               reason: 'identity_conflict',
               incoming_email: p.primary_email_norm ?? undefined,
               incoming_external_id: p.ext_id,
+              source_row_number: p.source_row_number ?? undefined,
               matched_ids: [
                 ...new Set([
                   ...extMatches.map((r) => r.id),
@@ -587,6 +756,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
             reason: 'multiple_external_id_matches',
             incoming_email: p.primary_email_norm ?? undefined,
             incoming_external_id: p.ext_id,
+            source_row_number: p.source_row_number ?? undefined,
             matched_ids: extMatches.map((r) => r.id),
             existing_external_ids: extMatches.map((r) => r.ext_id).filter((v): v is string => Boolean(v)),
             action: 'updated_confirmed',
@@ -594,7 +764,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           warnings.push(
             `${input.source}: contact external ID "${p.ext_id}" matched ${extMatches.length} existing contacts (updated_confirmed)`,
           );
-          stagePersonUpdate(target, p);
+          stagePersonUpdate(target, p, `external_id:${p.ext_id}`);
           continue;
         }
 
@@ -611,6 +781,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
                 reason: 'identity_conflict',
                 incoming_email: p.primary_email_norm,
                 incoming_external_id: p.ext_id,
+                source_row_number: p.source_row_number ?? undefined,
                 matched_ids: [byEmail.id],
                 existing_external_ids: collectExternalIds(extRefKey, byEmail.external_refs, byEmail.ext_id),
                 action: 'skipped',
@@ -629,6 +800,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
                 reason: 'identity_conflict',
                 incoming_email: p.primary_email_norm,
                 incoming_external_id: p.ext_id,
+                source_row_number: p.source_row_number ?? undefined,
                 matched_ids: [byEmail.id],
                 existing_external_ids: collectExternalIds(extRefKey, byEmail.external_refs, byEmail.ext_id),
                 action,
@@ -636,7 +808,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
               warnings.push(
                 `${input.source}: identity conflict — incoming contact external ID "${p.ext_id}" collides with existing externally-keyed contact "${p.primary_email_norm}" (${action})`,
               );
-              if (action === 'updated_confirmed') stagePersonUpdate(byEmail, p);
+              if (action === 'updated_confirmed') stagePersonUpdate(byEmail, p, `email:${p.primary_email_norm}`);
               continue;
             }
             const collision = findPersonEmailCollision(byEmail, p.primary_email_norm);
@@ -647,6 +819,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
                 reason: 'identity_conflict',
                 incoming_email: p.primary_email_norm,
                 incoming_external_id: p.ext_id,
+                source_row_number: p.source_row_number ?? undefined,
                 matched_ids: [byEmail.id],
                 existing_external_ids: [p.ext_id],
                 action: 'skipped',
@@ -656,7 +829,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
               );
               continue;
             }
-            stagePersonUpdate(byEmail, p);
+            stagePersonUpdate(byEmail, p, `email:${p.primary_email_norm}`);
             continue;
           }
           if (claimedEmailTargets.has(p.primary_email_norm)) {
@@ -666,6 +839,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
               reason: 'identity_conflict',
               incoming_email: p.primary_email_norm,
               incoming_external_id: p.ext_id,
+              source_row_number: p.source_row_number ?? undefined,
               matched_ids: [],
               existing_external_ids: [p.ext_id],
               action: 'skipped',
@@ -689,14 +863,39 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           continue;
         }
 
-        warnings.push(
-          `${input.source}: skipped contact row with external ID "${p.ext_id}" (no existing match and no email)`,
-        );
+        const msg = `${input.source}: skipped contact row with external ID "${p.ext_id}" (no existing match and no email)`;
+        warnings.push(msg);
+        peopleSkipped += 1;
+        pushJobItem(txCtx, {
+          entityType: 'person',
+          action: 'skipped',
+          recordId: null,
+          sourceRowNumber: p.source_row_number ?? null,
+          sourceExternalId: p.ext_id,
+          reasonCode: 'missing_identity_key',
+          errorMessage: msg,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
         continue;
       }
 
       // 2. Unkeyed contact (no ext_id): match by primary_email_norm
-      if (!p.primary_email_norm) continue;
+      if (!p.primary_email_norm) {
+        peopleSkipped += 1;
+        pushJobItem(txCtx, {
+          entityType: 'person',
+          action: 'skipped',
+          recordId: null,
+          sourceRowNumber: p.source_row_number ?? null,
+          sourceExternalId: null,
+          reasonCode: 'missing_identity_key',
+          errorMessage: `${input.source}: skipped contact row without email`,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+        continue;
+      }
       const rawExisting = existingPersonByEmail.get(p.primary_email_norm);
       const existing = rawExisting && !personMovedOffEmail(rawExisting) ? rawExisting : undefined;
       if (existing) {
@@ -708,6 +907,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
             object: 'person',
             reason: 'existing_has_external_id',
             incoming_email: p.primary_email_norm,
+            source_row_number: p.source_row_number ?? undefined,
             matched_ids: [existing.id],
             existing_external_ids: collectExternalIds(extRefKey, existing.external_refs, stagedByKey.person.ext_id),
             action,
@@ -715,10 +915,10 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           warnings.push(
             `${input.source}: unkeyed contact "${p.primary_email_norm}" matched externally-keyed contact "${stagedByKey.person.ext_id}" updated in the same batch (${action})`,
           );
-          if (confirmAmbiguous) stagePersonUpdate(existing, p);
+          if (confirmAmbiguous) stagePersonUpdate(existing, p, `email:${p.primary_email_norm}`);
           continue;
         }
-        stagePersonUpdate(existing, p);
+        stagePersonUpdate(existing, p, `email:${p.primary_email_norm}`);
       } else {
         if (claimedEmailTargets.has(p.primary_email_norm)) {
           recordSkippedWithdrawnPerson(p);
@@ -726,6 +926,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
             object: 'person',
             reason: 'identity_conflict',
             incoming_email: p.primary_email_norm,
+            source_row_number: p.source_row_number ?? undefined,
             matched_ids: [],
             existing_external_ids: [],
             action: 'skipped',
@@ -749,9 +950,31 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
       }
     }
 
-    const peopleToUpdate = [...peopleUpdatesById.values()];
+    const stagedPeopleUpdates = [...peopleUpdatesById.values()];
+    const peopleToUpdate: typeof stagedPeopleUpdates = [];
+    const peopleUnchangedList: typeof stagedPeopleUpdates = [];
+    for (const x of stagedPeopleUpdates) {
+      if (personWouldChange(x.existing, x.person, x.nextCompanyId, x.nextConsentParam)) {
+        peopleToUpdate.push(x);
+      } else {
+        peopleUnchangedList.push(x);
+        peopleUnchanged += 1;
+        pushJobItem(txCtx, {
+          entityType: 'person',
+          action: 'unchanged',
+          recordId: x.existing.id,
+          sourceRowNumber: x.person.source_row_number ?? null,
+          sourceExternalId: x.person.ext_id ?? x.existing.ext_id ?? null,
+          reasonCode: 'identical_existing_record',
+          errorMessage: null,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+      }
+    }
+
     const countedWithdrawnEmails = new Set<string>();
-    for (const x of peopleToUpdate) {
+    for (const x of stagedPeopleUpdates) {
       if (x.effectiveConsent === 'withdrawn') {
         suppressedContacts += 1;
         const emails = extractPersonEmailIdentities({
@@ -764,6 +987,13 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           suppressedEmailsSet.add(em);
           countedWithdrawnEmails.add(em);
         }
+      }
+    }
+    for (const x of skippedWithdrawnEnforcements) {
+      suppressedContacts += 1;
+      for (const em of x.extraEmails) {
+        suppressedEmailsSet.add(em);
+        countedWithdrawnEmails.add(em);
       }
     }
     for (const x of peopleToInsert) {
@@ -895,12 +1125,14 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           if (!after) continue;
           if (after.primary_email_norm) personIdByEmail.set(after.primary_email_norm.toLowerCase(), after.id);
           if (after.ext_id) personIdByExtId.set(after.ext_id, after.id);
-          txCtx.jobItems?.push({
+          pushJobItem(txCtx, {
             entityType: 'person',
             action: 'updated',
             recordId: after.id,
             sourceRowNumber: x.person.source_row_number ?? null,
             sourceExternalId: x.person.ext_id ?? after.ext_id ?? null,
+            reasonCode: null,
+            errorMessage: null,
             beforeSnapshot: {
               first_name: x.existing.first_name,
               last_name: x.existing.last_name,
@@ -1075,12 +1307,14 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           personIdByEmail.set(r.primary_email_norm.toLowerCase(), r.id);
           if (r.ext_id) personIdByExtId.set(r.ext_id, r.id);
           const srcPerson = insertSourceByPrimary.get(r.primary_email_norm.toLowerCase());
-          txCtx.jobItems?.push({
+          pushJobItem(txCtx, {
             entityType: 'person',
             action: r.inserted ? 'created' : 'updated',
             recordId: r.id,
             sourceRowNumber: srcPerson?.source_row_number ?? null,
             sourceExternalId: r.ext_id ?? srcPerson?.ext_id ?? null,
+            reasonCode: null,
+            errorMessage: null,
             beforeSnapshot: null,
             recordUpdatedAtAfter: r.updated_at,
           });
@@ -1136,6 +1370,50 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
               metadata: { migrated_from: input.source, import_batch_id: importBatchId },
             });
           }
+        }
+      }
+
+      // Enforce sticky withdrawn consent even for unchanged or dedupe_strategy=skip matched people
+      for (const x of peopleUnchangedList) {
+        if (x.effectiveConsent === 'withdrawn') {
+          const extracted = extractPersonEmailIdentities({
+            primary_email_norm: x.existing.primary_email_norm,
+            emails_json: x.person.emails_json,
+            custom_fields: x.person.custom_fields,
+          });
+          withdrawnTargets.push({
+            id: x.existing.id,
+            email: x.existing.primary_email_norm ?? x.existing.id,
+            prevConsent: x.existing.consent_state,
+            newlyWithdrawn: x.existing.consent_state !== 'withdrawn',
+            extraEmails: extracted.allEmails,
+          });
+        }
+      }
+      if (skippedWithdrawnEnforcements.length > 0) {
+        const toWithdrawIds = [
+          ...new Set(
+            skippedWithdrawnEnforcements
+              .filter((x) => x.existing.consent_state !== 'withdrawn')
+              .map((x) => x.existing.id),
+          ),
+        ];
+        if (toWithdrawIds.length > 0) {
+          await client.query(
+            `UPDATE public.crm_people
+             SET consent_state = 'withdrawn', updated_at = now()
+             WHERE id = ANY($1::uuid[]) AND consent_state <> 'withdrawn'`,
+            [toWithdrawIds],
+          );
+        }
+        for (const x of skippedWithdrawnEnforcements) {
+          withdrawnTargets.push({
+            id: x.existing.id,
+            email: x.existing.primary_email_norm ?? x.person.primary_email_norm ?? x.existing.id,
+            prevConsent: x.existing.consent_state,
+            newlyWithdrawn: x.existing.consent_state !== 'withdrawn',
+            extraEmails: x.extraEmails,
+          });
         }
       }
 
@@ -1319,6 +1597,8 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
   return {
     peopleCreated,
     peopleUpdated,
+    peopleUnchanged,
+    peopleSkipped,
     suppressedContacts,
     suppressedEmails: [...suppressedEmailsSet].sort(),
   };

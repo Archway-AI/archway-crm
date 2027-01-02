@@ -2414,6 +2414,7 @@ CREATE TABLE public.crm_migration_job_chunks (
     status text DEFAULT 'staged'::text NOT NULL,
     committed_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    payload_purged_at timestamp with time zone,
     CONSTRAINT crm_migration_job_chunks_chunk_index_check CHECK ((chunk_index >= 0)),
     CONSTRAINT crm_migration_job_chunks_entity_type_check CHECK ((entity_type = ANY (ARRAY['company'::text, 'person'::text, 'deal'::text, 'activity'::text, 'list'::text]))),
     CONSTRAINT crm_migration_job_chunks_file_sha256_check CHECK ((file_sha256 ~ '^[0-9a-f]{64}$'::text)),
@@ -2432,6 +2433,12 @@ ALTER TABLE ONLY public.crm_migration_job_chunks FORCE ROW LEVEL SECURITY;
 COMMENT ON TABLE public.crm_migration_job_chunks IS 'Staged CSV chunks for resumable multi-entity Migration v2 jobs keyed by (org_id, job_id, entity_type, chunk_index).';
 
 --
+-- Name: COLUMN crm_migration_job_chunks.payload_purged_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_migration_job_chunks.payload_purged_at IS 'Timestamp when staged CSV payload text was purged via DELETE /v1/migrations/jobs/:id/staged-payloads.';
+
+--
 -- Name: crm_migration_job_items; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2448,7 +2455,11 @@ CREATE TABLE public.crm_migration_job_items (
     record_updated_at_after timestamp with time zone,
     reverted_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT crm_migration_job_items_action_check CHECK ((action = ANY (ARRAY['created'::text, 'updated'::text, 'skipped'::text, 'rejected'::text, 'orphaned'::text]))),
+    chunk_index integer,
+    reason_code text,
+    error_message text,
+    CONSTRAINT crm_migration_job_items_action_check CHECK ((action = ANY (ARRAY['created'::text, 'updated'::text, 'unchanged'::text, 'skipped'::text, 'rejected'::text, 'orphaned'::text, 'suppressed'::text]))),
+    CONSTRAINT crm_migration_job_items_chunk_index_check CHECK (((chunk_index IS NULL) OR (chunk_index >= 0))),
     CONSTRAINT crm_migration_job_items_entity_type_check CHECK ((entity_type = ANY (ARRAY['company'::text, 'person'::text, 'deal'::text, 'activity'::text, 'task'::text, 'record_link'::text, 'list'::text, 'list_entry'::text, 'custom_field'::text]))),
     CONSTRAINT crm_migration_job_items_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
     CONSTRAINT crm_migration_job_items_source_row_number_check CHECK (((source_row_number IS NULL) OR (source_row_number >= 1)))
@@ -2461,6 +2472,24 @@ ALTER TABLE ONLY public.crm_migration_job_items FORCE ROW LEVEL SECURITY;
 --
 
 COMMENT ON TABLE public.crm_migration_job_items IS 'Per-record Migration v2 execution ledger storing source provenance, pre-mutation snapshots, and rollback status for safe reversal.';
+
+--
+-- Name: COLUMN crm_migration_job_items.chunk_index; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_migration_job_items.chunk_index IS 'Zero-based Migration v2 chunk index from which this source row originated.';
+
+--
+-- Name: COLUMN crm_migration_job_items.reason_code; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_migration_job_items.reason_code IS 'Machine-readable disposition reason code (e.g., identical_existing_record, duplicate_skipped, missing_identity_key, dedupe_conflict).';
+
+--
+-- Name: COLUMN crm_migration_job_items.error_message; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_migration_job_items.error_message IS 'Human-readable diagnostic message for skipped, rejected, or orphaned source rows.';
 
 --
 -- Name: crm_migration_jobs; Type: TABLE; Schema: public; Owner: -
@@ -2492,7 +2521,7 @@ CREATE TABLE public.crm_migration_jobs (
     CONSTRAINT crm_migration_jobs_orphaned_associations_json_check CHECK ((jsonb_typeof(orphaned_associations_json) = 'array'::text)),
     CONSTRAINT crm_migration_jobs_reconciliation_json_check CHECK ((jsonb_typeof(reconciliation_json) = 'object'::text)),
     CONSTRAINT crm_migration_jobs_source_check CHECK ((source = ANY (ARRAY['salesforce'::text, 'hubspot'::text, 'folk'::text, 'attio'::text, 'apollo'::text, 'generic'::text]))),
-    CONSTRAINT crm_migration_jobs_status_check CHECK ((status = ANY (ARRAY['staging'::text, 'planning'::text, 'running'::text, 'completed'::text, 'partial'::text, 'rolled_back'::text, 'failed'::text])))
+    CONSTRAINT crm_migration_jobs_status_check CHECK ((status = ANY (ARRAY['staging'::text, 'planning'::text, 'running'::text, 'completed'::text, 'partial'::text, 'rolled_back'::text, 'partially_rolled_back'::text, 'failed'::text])))
 );
 
 ALTER TABLE ONLY public.crm_migration_jobs FORCE ROW LEVEL SECURITY;

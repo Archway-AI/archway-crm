@@ -25,25 +25,25 @@
       "live_third_party_provider_accounts": "pending_operator_gate"
     }
   },
-  "migrations_count": 41,
-  "migrations_sha256": "7dae3d61a97909afb1f1bd768a4b94c6df862cdcb59c290392edbc4e3730847d",
-  "migrations_range": "0001..0041",
+  "migrations_count": 42,
+  "migrations_sha256": "dc7d0e0d4c3bc4f7d836ae8f964ffc6602edb473fbc0025c863715c35dce40ed",
+  "migrations_range": "0001..0042",
   "rls_tenant_tables": 111,
   "public_tables": 112,
   "openapi": {
-    "paths": 336,
-    "operations": 403,
-    "v1_operations": 397,
-    "schemas": 489,
-    "v1_json_2xx_operations": 381,
-    "strict_multi_key_2xx_operations": 381,
+    "paths": 337,
+    "operations": 404,
+    "v1_operations": 398,
+    "schemas": 490,
+    "v1_json_2xx_operations": 382,
+    "strict_multi_key_2xx_operations": 382,
     "mcp_rpc_2xx_operations": 0,
     "ok_only_2xx_operations": 0,
     "ok_envelope_2xx_operations": 0,
-    "hosted_raw_bytes": 458633,
-    "hosted_gzip_bytes": 53978,
-    "local_raw_bytes": 458561,
-    "local_gzip_bytes": 53952
+    "hosted_raw_bytes": 462689,
+    "hosted_gzip_bytes": 54447,
+    "local_raw_bytes": 462617,
+    "local_gzip_bytes": 54420
   },
   "mcp": {
     "total_tools": 104,
@@ -105,6 +105,6 @@
   },
   "pending_operator_gates": [
     "Live third-party provider verification against real operator-held Gmail, Microsoft 365, Apollo, Slack, Resend, and AWS SES accounts",
-    "Native non-Rosetta x86_64 Linux host Docker Compose cold install, backup, and logical restore verification through migration 0041 (native linux/arm64 and Rosetta 2 OCI linux/amd64 verified at commit 7cf01de through migration 0038)"
+    "Native non-Rosetta x86_64 Linux host Docker Compose cold install, backup, and logical restore verification through migration 0042 (native linux/arm64 and Rosetta 2 OCI linux/amd64 verified at commit 7cf01de through migration 0038)"
   ]
 }
