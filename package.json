@@ -30,6 +30,7 @@
     "test:canonical-helpers-ratchet:unit": "node --test scripts/check-canonical-helpers.test.mjs",
     "check": "node scripts/check-invariants.mjs",
     "check:test": "node --test scripts/check-invariants.test.mjs",
+    "bench:scale": "node scripts/benchmark-scale.mjs",
     "verify:estate": "node scripts/verify-estate-contracts.mjs",
     "smoke:app": "node scripts/smoke-ssr.mjs",
     "smoke:portals": "node scripts/smoke-portals.mjs",
